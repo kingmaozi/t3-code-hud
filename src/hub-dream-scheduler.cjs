@@ -147,9 +147,41 @@ function createDreamScheduler(options = {}) {
     return work;
   }
 
+  function isDreamConfigDisabled() {
+    let vault = null;
+    try {
+      vault = getVault();
+    } catch {
+      return false;
+    }
+    if (!vault || typeof vault !== "object") return false;
+    try {
+      if (typeof vault.getDreamConfig === "function") {
+        const cfg = vault.getDreamConfig();
+        return Boolean(cfg && (cfg.enabled === false || cfg.config?.enabled === false));
+      }
+      if (typeof vault.getDreamStatus === "function") {
+        const st = vault.getDreamStatus();
+        return Boolean(st && (st.enabled === false || st.config?.enabled === false || st.scheduler?.enabled === false));
+      }
+      if (typeof vault.getAutoDreamStatus === "function") {
+        const st = vault.getAutoDreamStatus();
+        return Boolean(st && (st.enabled === false || st.scheduler?.enabled === false));
+      }
+      if (typeof vault.getDreamState === "function") {
+        const st = vault.getDreamState();
+        return Boolean(st && (st.config?.enabled === false || st.runtime?.scheduler?.enabled === false));
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
   function start() {
     if (started) return true;
     if (isDisabled()) return false;
+    if (isDreamConfigDisabled()) return false;
     started = true;
     nextCheckAt = new Date(Number(now()) + wakeDelayMs).toISOString();
     try {

@@ -140,14 +140,14 @@ test('unreadable AGENTS files return an error rather than pretending to be empty
 test('legacy detection distinguishes clean, residual and damaged host markers without writing',t=>{
  const home=fixture(t),hub=path.join(home,'.t3/hub'),file=path.join(home,'AGENTS.md');fs.mkdirSync(hub,{recursive:true});fs.writeFileSync(file,'# user\n');const mgr=createSubagentsManager({homeDir:home,hubDir:hub});
  assert.equal(mgr.inspectOrchestrationTargets({hosts:[file]}).state,'clear');
- const residual='# user\n'+buildOrchestrationDirective({orchestratorMode:'carbon'});fs.writeFileSync(file,residual);assert.equal(mgr.getOrchestrationConfig().orchestratorMode,'off');assert.equal(mgr.inspectOrchestrationTargets({hosts:[file]}).state,'present');assert.equal(fs.readFileSync(file,'utf8'),residual);
+ const residual='# user\n'+buildOrchestrationDirective({orchestratorMode:'carbon'});fs.writeFileSync(file,residual);assert.equal(mgr.getOrchestrationConfig().orchestratorMode,undefined);assert.equal(mgr.inspectOrchestrationTargets({hosts:[file]}).state,'present');assert.equal(fs.readFileSync(file,'utf8'),residual);
  fs.writeFileSync(file,'# user\n<!-- T3_HUB_ORCHESTRATOR_START -->\n');assert.equal(mgr.inspectOrchestrationTargets({hosts:[file]}).state,'unknown');
  const before=fs.readFileSync(file,'utf8'),rev=mgr.getOrchestrationState({hosts:[file]}).modeRevision;const out=mgr.updateOrchestrationConfig({swarmMode:'off',expectedRevision:rev},{hostRulePaths:[file]});assert.equal(out.ok,false);assert.equal(fs.readFileSync(file,'utf8'),before);
 });
 test('soft memory route preserves the exact existing project text and role block',t=>{
  const home=fixture(t),hub=path.join(home,'.t3/hub'),project=path.join(home,'project');fs.mkdirSync(project,{recursive:true});const file=path.join(project,'AGENTS.md');
  const before='# user rules  \n<!-- t3-hub-project-subagents:start -->\nroute\n<!-- t3-hub-project-subagents:end -->\n \n';fs.writeFileSync(file,before);
- const mgr=createSkillsManager({homeDir:home,hubDir:hub});mgr.injectSoftRoute({projectRoot:project});const after=fs.readFileSync(file,'utf8');assert.ok(after.startsWith(before));assert.match(after,/memory_search/);assert.match(after,/project-subagents:start/);
+ const mgr=createSkillsManager({homeDir:home,hubDir:hub});const res=mgr.injectSoftRoute({projectRoot:project});assert.equal(res.ok,true);assert.equal(res.deprecated,true);assert.equal(res.skipped,true);assert.equal(res.reason,'soft-route-deprecated');assert.equal(res.content,before);const after=fs.readFileSync(file,'utf8');assert.equal(after,before);assert.match(after,/project-subagents:start/);assert.equal(fs.existsSync(path.join(project,'AGENTS.md.bak-t3hub')),false);
 });
 test('stale host rule draft and changed symlink target never overwrite managed content',t=>{
  const {createHostSettingsManager}=require('../src/hub-host-settings.cjs');const home=fixture(t),file=path.join(home,'.codex/AGENTS.md'),dest1=path.join(home,'one.md'),dest2=path.join(home,'two.md');fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(dest1,'# before\n');fs.writeFileSync(dest2,'# before\n');fs.symlinkSync(dest1,file);

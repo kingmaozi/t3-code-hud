@@ -219,8 +219,8 @@ test("all composite markers and multi-skill bundles are separated from standalon
   const bundle = path.join(f.hubDir, "plugins", "multi"); skill(path.join(bundle, "skills", "a")); skill(path.join(bundle, "skills", "b"));
   skill(path.join(f.homeDir, ".agents", "skills", "standalone"));
   const { skills, manager } = managers(f);
-  // Hub v3 增量：内置市场目录新增 6 条（universal + 5 原生）与扫描合并，故总数 9 -> 15
-  assert.equal(manager.listPlugins().items.length, 15);
+  // PR 2B: 清除 6 个虚假占位包后仅保留 1 个真实内置 t3-memory-vault + 8 个扫描到的复合插件
+  assert.equal(manager.listPlugins().items.length, 9);
   assert.deepEqual(skills.listAssets({}).items.map(x => x.id), ["standalone"]);
   const bundled = skills.listAssets({ includePluginBundled: true }).items.filter(x => x.id !== "standalone");
   assert.equal(bundled.length, 9); assert.ok(bundled.every(x => x.fromCompositePlugin));
@@ -265,23 +265,28 @@ test("installs a local git composite plugin and applies scope without shell inte
   await assert.rejects(manager.installPluginFromGitHub({ input: source }), /already exists/);
 });
 
-test("direct catalog supplies all seven upstream templates without Magpie and expands plugin roots", t => {
+test("direct catalog supplies all seven upstream templates on demand without Magpie and expands plugin roots", t => {
   const f = fixture(t);
   const root = plugin(path.join(f.homeDir, ".zcode", "cli", "plugins", "marketplaces", "acme", "plugins", "upstream"), "upstream");
   write(path.join(root, ".mcp.json"), { mcpServers: { direct: { command: process.execPath, args: ["${CLAUDE_PLUGIN_ROOT}/one.js", "${ZCODE_PLUGIN_ROOT}/two.js"], env: { ROOT: "${CODEX_PLUGIN_ROOT}" } } } });
   const local = path.join(f.homeDir, "plugins", "local"); write(path.join(local, ".mcp.json"), { mcpServers: { local: { command: process.execPath, args: ["${PLUGIN_ROOT}/local.js"] } } });
   const router = createMcpRouter(f), definitions = router.discoverServerDefinitions(), items = router.listMcpServers().items;
+  const templates = router.listBuiltinTemplates(), templatesByName = new Map(templates.map(x => [x.name, x]));
   assert.equal(BUILTIN_UPSTREAM_MCPS.length, 7);
+  assert.equal(templates.length, 7);
   for (const name of ["chrome-devtools", "codegraph", "context7", "playwright", "lcu", "fetch", "github"]) {
-    const item = items.find(x => x.name === name); assert.ok(item, name); assert.equal(item.builtin, true); assert.equal(item.installed, false);
+    assert.equal(items.some(x => x.name === name), false, `${name} must not auto-mix into default listServers()`);
+    assert.equal(definitions.has(name), false, `${name} must not auto-mix into discoverServerDefinitions()`);
+    const tpl = templatesByName.get(name);
+    assert.ok(tpl, name); assert.equal(tpl.builtin, true); assert.equal(tpl.installed, false);
   }
-  assert.deepEqual(definitions.get("chrome-devtools").args, ["-y", "chrome-devtools-mcp@latest"]);
-  assert.deepEqual(definitions.get("codegraph").args, ["serve", "--mcp"]);
-  assert.equal(definitions.get("context7").url, "https://mcp.context7.com/mcp");
-  assert.deepEqual(definitions.get("playwright").args, ["-y", "@playwright/mcp@latest"]);
-  assert.equal(definitions.get("lcu").command, path.join(f.homeDir, ".local", "share", "lcu"));
-  assert.deepEqual(definitions.get("fetch").args, ["mcp-server-fetch"]);
-  assert.equal(definitions.get("github").url, "https://api.githubcopilot.com/mcp/");
+  assert.deepEqual(templatesByName.get("chrome-devtools").args, ["-y", "chrome-devtools-mcp@latest"]);
+  assert.deepEqual(templatesByName.get("codegraph").args, ["serve", "--mcp"]);
+  assert.equal(templatesByName.get("context7").url, "https://mcp.context7.com/mcp");
+  assert.deepEqual(templatesByName.get("playwright").args, ["-y", "@playwright/mcp@latest"]);
+  assert.equal(templatesByName.get("lcu").command, path.join(f.homeDir, ".local", "share", "lcu"));
+  assert.deepEqual(templatesByName.get("fetch").args, ["mcp-server-fetch"]);
+  assert.equal(templatesByName.get("github").url, "https://api.githubcopilot.com/mcp/");
   assert.equal(definitions.get("direct").args[0], path.join(root, "one.js"));
   assert.equal(definitions.get("direct").env.ROOT, root);
   assert.equal(definitions.get("local").args[0], path.join(local, "local.js"));
@@ -434,10 +439,11 @@ test("autoSyncHosts skips absent CLI directories and malformed configurations", 
 
 test("registry overrides change transport cleanly instead of inheriting stale upstream endpoints", t => {
   const f = fixture(t), router = createMcpRouter(f);
+  write(path.join(f.homeDir, ".claude", "mcp.json"), { mcpServers: { context7: { url: "https://mcp.context7.com/mcp" } } });
   router.upsertMcpServer({ jsonRaw: JSON.stringify({ mcpServers: { context7: { command: process.execPath, args: [] } } }) });
   const raw = router.discoverServerDefinitions().get("context7");
   assert.equal(raw.url, null); assert.equal(raw.transport, "stdio");
-  assert.equal(raw.command, process.execPath); assert.equal(row(router, "context7").builtin, true);
+  assert.equal(raw.command, process.execPath); assert.equal(row(router, "context7").builtin, false);
 });
 
 test("broken directory links never hide healthy packages", t => {

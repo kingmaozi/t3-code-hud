@@ -212,7 +212,7 @@ test("a four-file transition upgrades the baseline validator before optional AGY
   const transition = { ...createBundle(repo, { includeOptional: false }), version: target };
   const full = { ...createBundle(repo), version: "1.0.11" };
   assert.equal(Object.keys(transition.files).length, 4);
-  assert.equal(Object.keys(full.files).length, 12);
+  assert.equal(Object.keys(full.files).length, 14);
 
   const updaterPath = path.join(f.pluginDir, "hub-update.cjs");
   const includedUpdater = transition.files["hub-update.cjs"];
@@ -378,7 +378,9 @@ test("full hot-update bundle updates hub-drawer-ui.js and optional modules, asse
   const f = fixture(t);
   const fullBundle = createBundle(repo, { includeOptional: true });
   assert.ok(Object.hasOwn(fullBundle.files, "hub-drawer-ui.js"));
+  assert.ok(Object.hasOwn(fullBundle.files, "hub-host-rules.cjs"));
   assert.ok(Object.hasOwn(fullBundle.files, "hub-memory-access.cjs"));
+  assert.ok(Object.hasOwn(fullBundle.files, "hub-model-rates.cjs"));
   assert.ok(Object.hasOwn(fullBundle.files, "hud-config.cjs"));
   const customDrawer = "window.upgradedDrawerMarker = 'v1.0.10-hot';\n";
   const candidate = {
@@ -899,8 +901,10 @@ test("P1 #4: build-hud-update.cjs --transition builds a v1.1.5-compatible 4-file
   const builtTransition = JSON.parse(fs.readFileSync(outTransition, "utf8"));
   const builtFull = JSON.parse(fs.readFileSync(outFull, "utf8"));
   assert.equal(Object.keys(builtTransition.files).length, 4);
-  assert.equal(Object.keys(builtFull.files).length, 12);
+  assert.equal(Object.keys(builtFull.files).length, 14);
   assert.ok(Object.hasOwn(builtFull.files, "hub-drawer-ui.js"));
+  assert.ok(Object.hasOwn(builtFull.files, "hub-host-rules.cjs"));
+  assert.ok(Object.hasOwn(builtFull.files, "hub-model-rates.cjs"));
   assert.ok(Object.hasOwn(builtFull.files, "hud-config.cjs"));
 
   // Exercise real two-step upgrade from v1.1.5 baseline 4-file validator

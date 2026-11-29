@@ -208,7 +208,7 @@ describe("hub-skills AGENTS.md", () => {
     assert.match(fs.readFileSync(path.join(home, ".codex", "AGENTS.md"), "utf8"), /^ORIGINAL-CODE\n[\s\S]*# New global v2\n/);
   });
 
-  it("writes project AGENTS.md and injects soft route idempotently", () => {
+  it("writes project AGENTS.md and keeps deprecated injectSoftRoute read-only", () => {
     const home = makeTmp("home");
     const hub = path.join(home, ".t3", "hub");
     const mgr = createSkillsManager({ homeDir: home, hubDir: hub });
@@ -216,19 +216,24 @@ describe("hub-skills AGENTS.md", () => {
     fs.writeFileSync(path.join(proj, "CLAUDE.md"), "# Claude\n", "utf8");
     mgr.saveAgentsMd({ target: "project", content: "# Proj\n", expectedContent: "", projectRoot: proj });
     assert.equal(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8"), "# Proj\n");
-    mgr.injectSoftRoute({ projectRoot: proj });
-    mgr.injectSoftRoute({ projectRoot: proj });
+    const res1 = mgr.injectSoftRoute({ projectRoot: proj });
+    const res2 = mgr.injectSoftRoute({ projectRoot: proj });
+    for (const res of [res1, res2]) {
+      assert.equal(res.ok, true);
+      assert.equal(res.deprecated, true);
+      assert.equal(res.skipped, true);
+      assert.equal(res.reason, "soft-route-deprecated");
+      assert.equal(res.content, "# Proj\n");
+    }
     const content = fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8");
-    assert.equal((content.match(/t3-hub-memory-route/g) || []).length, 1);
-    assert.ok(content.includes("memory_search") && content.includes("memory_write"));
-    const lines = content.split("\n").filter((l) => l.trim());
-    assert.ok(lines.length <= 12);
+    assert.equal(content, "# Proj\n");
+    assert.equal(content.includes("t3-hub-memory-route"), false);
     mgr.syncProjectRuleReference({ projectRoot: proj });
     const claude = fs.readFileSync(path.join(proj, "CLAUDE.md"), "utf8");
     assert.equal((claude.match(/@AGENTS\.md/g) || []).length, 1);
     const got = mgr.getAgentsMd({ projectRoot: proj });
     assert.equal(got.projectExists, true);
-    assert.ok(got.projectContent.includes("memory_search"));
+    assert.equal(got.projectContent, "# Proj\n");
   });
 });
 
@@ -663,18 +668,22 @@ describe("mcp-router.cjs", () => {
       const sendFramed = (msg) => { const body = JSON.stringify(msg); proc.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`); };
       const chunks = [];
       const res = await new Promise((resolve, reject) => {
-        let buf = "";
+        let buf = Buffer.alloc(0);
         proc.stdout.on("data", (c) => {
-          buf += c.toString("utf8");
-          const hm = buf.match(/Content-Length:\s*(\d+)/i);
+          buf = Buffer.concat([buf, Buffer.isBuffer(c) ? c : Buffer.from(c)]);
+          const sepCRLF = buf.indexOf("\r\n\r\n");
+          const sepLF = buf.indexOf("\n\n");
+          let headEnd = -1, sepLen = 0;
+          if (sepCRLF !== -1 && (sepLF === -1 || sepCRLF < sepLF)) { headEnd = sepCRLF; sepLen = 4; }
+          else if (sepLF !== -1) { headEnd = sepLF; sepLen = 2; }
+          if (headEnd === -1) return;
+          const header = buf.subarray(0, headEnd).toString("utf8");
+          const hm = header.match(/Content-Length:\s*(\d+)/i);
           if (!hm) return;
           const len = parseInt(hm[1], 10);
-          const headEnd = buf.search(/\r?\n\r?\n/);
-          if (headEnd === -1) return;
-          const hm2 = buf.slice(headEnd).match(/^(\r?\n){2}/);
-          const bodyStart = headEnd + (hm2 ? hm2[0].length : 0);
-          const body = buf.slice(bodyStart, bodyStart + len);
-          if (body.length < len) return;
+          const bodyStart = headEnd + sepLen;
+          if (buf.length < bodyStart + len) return;
+          const body = buf.subarray(bodyStart, bodyStart + len).toString("utf8");
           try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
         });
         sendFramed({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05" } });

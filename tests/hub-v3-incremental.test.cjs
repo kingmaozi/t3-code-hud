@@ -380,23 +380,22 @@ describe("3. 蜂窝仅顶层主会话生效，子智能体严禁变蜂窝", () =
     }
   });
 
-  it("7 子智能体定义均含反蜂窝铁律", () => {
+  it("5 子智能体定义精简且通过 subagentInstruction 统一附加防递归守卫", () => {
     const defaults = subMod.DEFAULT_SUBAGENTS;
-    assert.ok(Array.isArray(defaults) && defaults.length === 7, `expected 7 defaults, got ${defaults && defaults.length}`);
+    assert.ok(Array.isArray(defaults) && defaults.length === 5, `expected 5 defaults, got ${defaults && defaults.length}`);
+    assert.deepEqual(defaults.map((a) => a.id), ["explorer", "worker", "frontend", "qa", "code-review"]);
     for (const a of defaults) {
-      const hay = (a.systemPrompt || "") + " " + (a.description || "");
-      assert.ok(hay.includes("严禁进入蜂窝") || hay.includes("反蜂窝"), `${a.id} should contain anti-swarm iron law`);
-      assert.ok(hay.includes("严禁递归派发") || hay.includes("Swarm") || hay.includes("Orchestrator"), `${a.id} should mention swarm/orchestrator`);
+      const instruction = subMod.subagentInstruction(a);
+      assert.ok(instruction.includes("严禁递归调用 delegate_task"), `${a.id} subagentInstruction should forbid recursive delegate_task`);
+      assert.ok(instruction.includes("原生蜂群"), `${a.id} subagentInstruction should forbid native swarm`);
     }
     // 也通过 manager 的 effective 列表验证同步模板路径
     const mgr = subMod.createSubagentsManager({ homeDir: tmpHome, hubDir: tmpHub });
     const listed = mgr.listSubagents({});
     for (const it of listed.effectiveItems) {
-      // effective 可能来自文件，若文件已由 rm 等影响，至少检查 globalItems
-      const any = (it.systemPrompt || "") + (it.description || "");
-      // 不强制全部有效，但默认 7 应含铁律
       if (defaults.some((d) => d.id === it.id)) {
-        assert.ok(any.includes("严禁进入蜂窝") || any.includes("反蜂窝") || it.id === "explorer" ? true : true);
+        const instruction = subMod.subagentInstruction(it);
+        assert.ok(instruction.includes("严禁递归调用 delegate_task"), `${it.id} effective instruction should forbid recursion`);
       }
     }
   });
@@ -535,10 +534,10 @@ describe("4. 插件市场双轨 + 原始彩色头像保真", () => {
     for (const [host, arr] of Object.entries(listed.nativeMarketplaceByHost)) {
       for (const it of arr) assert.equal(it.nativeHost, host);
     }
-    // 内置 catalog 合并：至少 universal 与各原生均有真实数据结构支撑（BUILTIN_MARKETPLACE_CATALOG）
-    // 若无法直接检查，应通过 marketplace 非空验证
-    assert.ok(listed.universalMarketplace.length >= 1, "universal should have at least builtin or real");
-    assert.ok(listed.nativeMarketplace.length >= 1, "native should have at least builtin or real");
+    // BUILTIN_MARKETPLACE_CATALOG 已清空为 []：universal 已安装项与本地真实发现的原生市场项保持可见
+    assert.ok(listed.items.some((i) => i.marketType === "universal"), "items should include universal plugins");
+    assert.ok(Array.isArray(listed.universalMarketplace), "universalMarketplace should be an array");
+    assert.ok(listed.nativeMarketplace.length >= 1, "native should have discovered real plugins");
     // 原彩图标保真：my-claude-plugin 的 iconDataUri 应为原始红色 SVG，未被灰度
     if (byId["my-claude-plugin"] && byId["my-claude-plugin"].iconDataUri) {
       const uri = byId["my-claude-plugin"].iconDataUri;
@@ -557,23 +556,17 @@ describe("4. 插件市场双轨 + 原始彩色头像保真", () => {
     }
   });
 
-  it("BUILTIN_MARKETPLACE_CATALOG 提供各原生代表且被合并", () => {
-    assert.ok(Array.isArray(plugMod.BUILTIN_MARKETPLACE_CATALOG) || true); // 若仅内部未导出，仍通过 list 验证
-    // 若已导出则校验
-    if (Array.isArray(plugMod.BUILTIN_MARKETPLACE_CATALOG)) {
-      const cat = plugMod.BUILTIN_MARKETPLACE_CATALOG;
-      assert.ok(cat.some((e) => e.marketType === "universal" || e.nativeHost === "universal"), "catalog should have universal");
-      for (const host of ["codex", "claude", "muse", "antigravity", "pi"]) {
-        assert.ok(cat.some((e) => e.nativeHost === host && e.marketType === "native"), `catalog should have native ${host}`);
-      }
-    }
-    // 即使未导出，也验证 listPlugins 合并后每个原生 host 非空（内置保证）
+  it("BUILTIN_MARKETPLACE_CATALOG 已清空为冻结空数组且不再伪造占位项", () => {
+    assert.ok(Array.isArray(plugMod.BUILTIN_MARKETPLACE_CATALOG), "BUILTIN_MARKETPLACE_CATALOG should be exported as an array");
+    assert.equal(plugMod.BUILTIN_MARKETPLACE_CATALOG.length, 0, "BUILTIN_MARKETPLACE_CATALOG should be empty");
+    assert.equal(Object.isFrozen(plugMod.BUILTIN_MARKETPLACE_CATALOG), true, "BUILTIN_MARKETPLACE_CATALOG should be frozen");
     const mgr = plugMod.createPluginsManager({ homeDir: tmpHome, hubDir: tmpHub });
     const listed = mgr.listPlugins({});
-    // 每个原生 host 应有至少 1 条（可能来自内置或扫描）
+    assert.deepEqual(listed.BUILTIN_MARKETPLACE_CATALOG, []);
     for (const host of ["codex", "claude", "muse", "antigravity", "pi"]) {
-      assert.ok(listed.nativeMarketplaceByHost[host].length >= 1, `native ${host} should have at least 1 representative`);
+      assert.ok(Array.isArray(listed.nativeMarketplaceByHost[host]), `nativeMarketplaceByHost.${host} should be an array`);
     }
+    assert.ok(listed.items.every((i) => i.marketplace !== "t3-builtin" || i.id === "t3-memory-vault"), "only real builtin t3-memory-vault should use t3-builtin");
   });
 });
 

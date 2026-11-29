@@ -698,7 +698,7 @@
     ];
     const effortNames = { max: "最高", xhigh: "超高", high: "高", medium: "中", low: "低", minimal: "极简" };
     const subagentRoles = { research: ["search", "var(--hud-emerald)", "只读调查"], implementation: ["bolt", "var(--hud-blue)", "全部工具"], general: ["hub", "var(--hud-blue)", "全部工具"], design: ["spark", "var(--hud-violet)", "界面+截图"], test: ["check", "var(--hud-amber)", "LCU+测试"], review: ["edit", "var(--hud-fg)", "只读审查"] };
-    const builtinSubagents = new Set(["explorer", "worker", "worker-pro", "frontend", "qa", "code-review", "general-purpose"]);
+    const builtinSubagents = new Set(["explorer", "worker", "frontend", "qa", "code-review"]);
     function subagentId(item) { return String(item?.id || item?.name || ""); }
     function subagentKey(id, scope = state.subagentScope, projectRoot = state.projectRoot) { return `${scope}:${scope === "project" ? projectRoot || "" : ""}\u0000${id}`; }
     function tierLevel(id) {
@@ -1841,8 +1841,7 @@
     function renderAgents() {
  const draft = agentDraft();
  const blocked = state.agentsTarget === "project" && !projectContextReady();
- content.innerHTML = `${button("back-to-settings", tr("返回宿主设置", "Back to settings"), { small: true })}<div class="hub-section-heading"><span>${esc(tr("把协作方式写下来", "Make your preferences explicit"))}</span></div><p class="hub-description">${esc(tr("规则轻一点，记忆深一点。让每个助手都懂你的习惯。", "Keep rules lean and memory deep. Help every assistant work your way."))}</p><div class="hub-agents-targets">${[["global", "globe", tr("全局 AGENTS.md", "Global AGENTS.md"), tr("写入已发现宿主的托管区块", "Sync managed blocks to discovered hosts")], ["project", "folder", tr("当前项目 AGENTS.md", "Project AGENTS.md"), state.projectRoot ? tr("仅应用于当前项目", "Applies to the current project") : projectTitle()]].map(([target, name, label, hint]) => `<button type="button" class="hub-agents-target ${state.agentsTarget === target ? "is-active" : ""}" data-action="agents-target" data-target="${target}" aria-pressed="${state.agentsTarget === target}" ${target === "project" && projectDisabled() ? `disabled title="${esc(projectTitle())}"` : ""}>${icon(name, 16)}<span><strong>${esc(label)}</strong><small>${esc(hint)}</small></span><span class="hub-radio"></span></button>`).join("")}</div>${state.agentsTarget === "project" && !blocked && cache.agents ? `<p class="hub-hint">${esc(cache.agents.projectExists ? tr("项目 AGENTS.md 已存在；Codex / Pi 按各自规则发现文件，AGY / Muse 当前会话加载状态未知。", "Project AGENTS.md exists; loading depends on each host.") : tr("项目尚无 AGENTS.md，编辑后保存即可创建。", "No project AGENTS.md; save to create it."))} ${esc(cache.agents.projectClaudeReference ? tr("Claude 规则含引用，当前会话是否加载未知。", "Claude rules contain a reference; session loading is unknown.") : tr("Claude 尚未发现引用。", "No Claude reference found."))}</p>${!cache.agents.projectClaudeReference ? button("sync-project-rule-reference", tr("为 Claude 添加项目规则引用", "Add Claude project rule reference"), { small: true, disabled: !cache.agents.projectExists }) : ""}` : ""}${blocked ? empty(projectTitle(), "", "folder") : errors.agents ? inlineError(errors.agents) : !draft ? loading() : `${state.agentsTarget === "project" ? button("inject-soft-route", tr("注入记忆库软路由模板", "Insert memory routing template"), { icon: "spark", attrs: 'title="AGENTS.md"' }) : ""}<div class="hub-token-bar"><strong>AGENTS.md</strong><span id="t3-hub-token-count" class="hub-token"></span></div><p id="t3-hub-token-warning" class="hub-token-warning" hidden>${esc(tr("建议把详细知识放进记忆库，AGENTS.md 保留简洁入口。", "Move detailed knowledge into memory; keep AGENTS.md a lean entry point."))}</p><textarea class="hub-editor hub-agents-editor" name="agents-content" spellcheck="false" aria-label="AGENTS.md Markdown" placeholder="${esc(tr("写下你希望所有助手遵守的协作规则…", "How would you like your assistants to work?"))}">${esc(draft.content)}</textarea><div class="hub-agents-save"><span id="t3-hub-agents-dirty" class="hub-saved-hint"></span>${button("save-agents", tr("保存并同步", "Save & sync"), { primary: true, icon: "save" })}</div><div id="t3-hub-sync-badges" class="hub-sync-badges"></div><div class="hub-hint" style="margin-top:11px">${icon("info", 12)}${esc(tr("Tab 缩进 · ⌘S / Ctrl+S 保存", "Tab to indent · ⌘S / Ctrl+S to save"))}</div>`}`;
- content.querySelector('[data-action="inject-soft-route"]')?.classList.add("hub-soft-route");
+ content.innerHTML = `${button("back-to-settings", tr("返回宿主设置", "Back to settings"), { small: true })}<div class="hub-section-heading"><span>${esc(tr("把协作方式写下来", "Make your preferences explicit"))}</span></div><p class="hub-description">${esc(tr("规则轻一点，记忆深一点。让每个助手都懂你的习惯。", "Keep rules lean and memory deep. Help every assistant work your way."))}</p><div class="hub-agents-targets">${[["global", "globe", tr("全局 AGENTS.md", "Global AGENTS.md"), tr("写入已发现宿主的托管区块", "Sync managed blocks to discovered hosts")], ["project", "folder", tr("当前项目 AGENTS.md", "Project AGENTS.md"), state.projectRoot ? tr("仅应用于当前项目", "Applies to the current project") : projectTitle()]].map(([target, name, label, hint]) => `<button type="button" class="hub-agents-target ${state.agentsTarget === target ? "is-active" : ""}" data-action="agents-target" data-target="${target}" aria-pressed="${state.agentsTarget === target}" ${target === "project" && projectDisabled() ? `disabled title="${esc(projectTitle())}"` : ""}>${icon(name, 16)}<span><strong>${esc(label)}</strong><small>${esc(hint)}</small></span><span class="hub-radio"></span></button>`).join("")}</div>${state.agentsTarget === "project" && !blocked && cache.agents ? `<p class="hub-hint">${esc(cache.agents.projectExists ? tr("项目 AGENTS.md 已存在；Codex / Pi 按各自规则发现文件，AGY / Muse 当前会话加载状态未知。", "Project AGENTS.md exists; loading depends on each host.") : tr("项目尚无 AGENTS.md，编辑后保存即可创建。", "No project AGENTS.md; save to create it."))} ${esc(cache.agents.projectClaudeReference ? tr("Claude 规则含引用，当前会话是否加载未知。", "Claude rules contain a reference; session loading is unknown.") : tr("Claude 尚未发现引用。", "No Claude reference found."))}</p>${!cache.agents.projectClaudeReference ? button("sync-project-rule-reference", tr("为 Claude 添加项目规则引用", "Add Claude project rule reference"), { small: true, disabled: !cache.agents.projectExists }) : ""}` : ""}${blocked ? empty(projectTitle(), "", "folder") : errors.agents ? inlineError(errors.agents) : !draft ? loading() : `<div class="hub-token-bar"><strong>AGENTS.md</strong><span id="t3-hub-token-count" class="hub-token"></span></div><p id="t3-hub-token-warning" class="hub-token-warning" hidden>${esc(tr("建议把详细知识放进记忆库，AGENTS.md 保留简洁入口。", "Move detailed knowledge into memory; keep AGENTS.md a lean entry point."))}</p><textarea class="hub-editor hub-agents-editor" name="agents-content" spellcheck="false" aria-label="AGENTS.md Markdown" placeholder="${esc(tr("写下你希望所有助手遵守的协作规则…", "How would you like your assistants to work?"))}">${esc(draft.content)}</textarea><div class="hub-agents-save"><span id="t3-hub-agents-dirty" class="hub-saved-hint"></span>${button("save-agents", tr("保存并同步", "Save & sync"), { primary: true, icon: "save" })}</div><div id="t3-hub-sync-badges" class="hub-sync-badges"></div><div class="hub-hint" style="margin-top:11px">${icon("info", 12)}${esc(tr("Tab 缩进 · ⌘S / Ctrl+S 保存", "Tab to indent · ⌘S / Ctrl+S to save"))}</div>`}`;
  updateAgentCounter();
  renderSyncBadges();
     }
@@ -3599,12 +3598,10 @@
 
     function orchestrationValues() {
  const data = state.orchestrationDraft || cache.orchestration?.orchestration || cache.orchestration?.config || cache.orchestration || {};
- const orchestrator = data.orchestratorMode || data.orchestrator?.mode || (typeof data.orchestrator === "string" ? data.orchestrator : "") || data.mode || "off";
  return {
- orchestratorMode: /argon/i.test(orchestrator) ? "argon" : /carbon/i.test(orchestrator) ? "carbon" : "off",
  swarmMode: ["auto", "on", "off"].includes(data.swarmMode) ? data.swarmMode : data.swarmEnabled === true ? "on" : "auto",
  maxParallelAgents: Math.max(1, Math.min(20, Number(data.maxParallelAgents ?? data.maxConcurrency ?? 6) || 6)),
- strictCommanderOnly: typeof data.strictCommanderOnly === "boolean" ? data.strictCommanderOnly : /carbon|argon/i.test(orchestrator) || data.swarmMode === "on",
+ strictCommanderOnly: typeof data.strictCommanderOnly === "boolean" ? data.strictCommanderOnly : data.swarmMode === "on",
  autoWorktreeIsolation: (data.autoWorktreeIsolation ?? data.worktreeIsolation ?? data.swarm?.worktreeIsolation ?? true) !== false,
  };
     }
@@ -3648,7 +3645,7 @@
  const version = contextVersion, projectRoot = state.projectRoot;
  const expectedRevision = cache.orchestration?.modeRevision ?? cache.orchestration?.config?.modeRevision ?? cache.orchestration?.orchestration?.modeRevision;
  await busy("orchestration-save", element, async () => {
- const result = await hubRpc("subagents:orchestration:update", { orchestratorMode: "off", swarmMode: "off", strictCommanderOnly: false, projectRoot, ...(expectedRevision ? { expectedRevision } : {}) });
+ const result = await hubRpc("subagents:orchestration:update", { swarmMode: "off", strictCommanderOnly: false, projectRoot, ...(expectedRevision ? { expectedRevision } : {}) });
  if (disposed || version !== contextVersion) return;
  cache.orchestration = await request("subagents:orchestration:get", { projectRoot });
  if (disposed || version !== contextVersion) return;
@@ -4529,7 +4526,6 @@
  else if (action === "open-project-agents") { state.agentsTarget = projectDisabled() ? "global" : "project"; switchTab("agents"); }
  else if (action === "back-to-settings") switchTab("settings");
  else if (action === "save-agents") saveAgents(target);
- else if (action === "inject-soft-route") injectSoftRoute(target);
  else if (action === "sync-project-rule-reference") syncProjectRuleReference(target);
     }
     function onInput(event) {
@@ -4966,25 +4962,6 @@
  if (key === agentKey() && state.tab === "agents") renderAgents();
  if (result?.ok === false) throw new Error(result.error || tr("规则已保存，但部分宿主同步失败", "Rules saved but some hosts could not be synced"));
  toast(tr("已保存并同步", "Saved and synchronized"));
- });
-    }
-    async function injectSoftRoute(element) {
- const projectRoot = state.projectRoot, version = contextVersion;
- if (!projectWriteReady()) return;
- const draft = agentDraft();
- if (draft && draft.content !== draft.saved) { toast(tr("请先保存当前修改，再注入模板", "Save your edits before inserting the template"), true); return; }
- await busy("inject-route", element, async () => {
- if (!projectContextReady() || version !== contextVersion || projectRoot !== state.projectRoot) return;
- const result = await request("agentsMd:injectSoftRoute", { projectRoot });
- if (disposed || !projectContextReady() || version !== contextVersion || projectRoot !== state.projectRoot) return;
- const key = `project:${projectRoot}`;
- if (typeof result.content === "string") {
- const latest = state.agentDrafts[key];
- state.agentDrafts[key] = { content: latest && latest.content !== latest.saved ? latest.content : result.content, saved: result.content, syncedTargets: ["project"] };
- }
- else { cache.agents = null; if (state.tab === "agents") await loadTab(true); }
- if (projectRoot === state.projectRoot && state.tab === "agents") renderAgents();
- toast(tr("记忆库软路由已写入", "Memory routing template inserted"));
  });
     }
     async function syncProjectRuleReference(element) {

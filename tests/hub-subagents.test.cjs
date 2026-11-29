@@ -58,16 +58,16 @@ describe("hub-subagents catalog", () => {
 });
 
 describe("hub-subagents global seeding and listing", () => {
-  it("seeds seven builtin agents and exposes two virtual review tiers", () => {
+  it("seeds five core builtin agents without virtual review tiers", () => {
     const home = makeTmp("home");
     const hub = path.join(home, ".t3", "hub");
     const mgr = createSubagentsManager({ homeDir: home, hubDir: hub });
     const res = mgr.listSubagents({});
     assert.equal(res.ok, true);
     assert.equal(res.projectRoot, null);
-    assert.equal(res.globalItems.length, 9);
+    assert.equal(res.globalItems.length, 5);
     const ids = res.globalItems.map((i) => i.id).sort();
-    assert.deepEqual(ids, ["code-review", "default", "explorer", "frontend", "qa", "review-fast", "review-pro", "worker", "worker-pro"]);
+    assert.deepEqual(ids, ["code-review", "explorer", "frontend", "qa", "worker"]);
     for (const id of ids) {
       const item = res.globalItems.find((x) => x.id === id);
       assert.equal(item.builtin, true);
@@ -79,7 +79,7 @@ describe("hub-subagents global seeding and listing", () => {
     // catalog present
     assert.ok(res.catalog.muse && res.catalog.codex);
     assert.ok(Array.isArray(res.effectiveItems));
-    assert.equal(res.effectiveItems.length, 9);
+    assert.equal(res.effectiveItems.length, 5);
   });
 
   it("listSubagents with projectRoot returns projectItems and effective merge", () => {
@@ -204,7 +204,8 @@ describe("hub-subagents save/delete and auto-injection", () => {
     assert.ok(content.includes("<!-- t3-hub-project-subagents:start -->"));
     assert.ok(content.includes("<!-- t3-hub-project-subagents:end -->"));
     assert.ok(content.includes("proj-agent"));
-    assert.ok(content.includes("proj prompt"));
+    assert.ok(content.includes("proj agent"));
+    assert.ok(!content.includes("proj prompt"), "AGENTS.md lean table must not dump systemPrompt");
     // .claude/agents file
     const agentFile = path.join(proj, ".claude", "agents", "proj-agent.md");
     assert.ok(fs.existsSync(agentFile));

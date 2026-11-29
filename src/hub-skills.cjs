@@ -6,6 +6,13 @@ const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const execFileAsync = promisify(execFile);
 
+let _hostRules = null;
+try {
+  _hostRules = require("./hub-host-rules.cjs");
+} catch (e) {
+  if (!e || e.code !== "MODULE_NOT_FOUND" || !String(e.message || "").includes("hub-host-rules.cjs")) throw e;
+}
+
 function safeMkdir(dir) { fs.mkdirSync(dir, { recursive: true }); }
 function readJsonFile(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; }
@@ -1274,22 +1281,90 @@ function createSkillsManager(opts = {}) {
     }
   }
   function globalRulesTargets() {
-    const candidates = [
-      path.join(codexDir, "AGENTS.md"),
-      path.join(homeDir, ".pi", "agent", "AGENTS.md"),
-      path.join(homeDir, ".config", "muse", "AGENTS.md"),
-      path.join(homeDir, ".claude", "CLAUDE.md"),
-      ...listDirs(agyRoot).map((instance) => path.join(instance, "config", "rules", "AGENTS.md")),
-    ];
+    const agyRuleTargets = listDirs(agyRoot).map((instance) => path.join(instance, "config", "rules", "AGENTS.md"));
+    const candidates = _hostRules && typeof _hostRules.resolveGlobalRuleTargets === "function"
+      ? _hostRules.resolveGlobalRuleTargets({ homeDir, hubDir: null, agyRuleTargets })
+      : [
+          path.join(codexDir, "AGENTS.md"),
+          path.join(homeDir, ".pi", "agent", "AGENTS.md"),
+          path.join(homeDir, ".config", "muse", "AGENTS.md"),
+          path.join(homeDir, ".claude", "CLAUDE.md"),
+          ...agyRuleTargets,
+        ];
     return candidates.filter((p, i) => i === 0 || dirExists(path.dirname(p)));
   }
+  const MAX_RULE_DOCUMENT_BYTES = 2 * 1024 * 1024;
+  function isMacSystemAlias(linkPath, realPath) {
+    const link = path.resolve(String(linkPath));
+    const real = path.resolve(String(realPath));
+    return (link === "/tmp" && real === "/private/tmp") || (link === "/var" && real === "/private/var");
+  }
+  function hasUnsafeRuleSymlinkPath(targetPath, checkLeaf = true) {
+    let current = path.resolve(String(targetPath));
+    if (!checkLeaf) {
+      const parent = path.dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+    while (true) {
+      let st = null;
+      try { st = fs.lstatSync(current); }
+      catch (e) { if (!e || e.code !== "ENOENT") return true; }
+      if (st && st.isSymbolicLink()) {
+        let real = null;
+        try { real = fs.realpathSync(current); } catch { real = null; }
+        if (real === null || !isMacSystemAlias(current, real)) return true;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+  }
   function readRuleDocument(file) {
+    if (typeof file !== "string" || !file.trim() || !path.isAbsolute(file)) {
+      throw new Error("规则文件不可安全读取，请检查文件类型和权限");
+    }
+    if (hasUnsafeRuleSymlinkPath(file, true)) {
+      throw new Error("规则文件不可安全读取，请检查文件类型和权限");
+    }
     let st;
     try { st = fs.lstatSync(file); }
     catch (e) { if (e.code === "ENOENT") return { exists: false, content: "" }; throw new Error("规则文件不可读取，请检查权限"); }
-    if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o444) === 0) throw new Error("规则文件不可安全读取，请检查文件类型和权限");
-    try { return { exists: true, content: fs.readFileSync(file, "utf8") }; }
-    catch { throw new Error("规则文件不可读取，请检查权限"); }
+    if (!st.isFile() || st.isSymbolicLink() || (st.mode & 0o444) === 0 || st.size > MAX_RULE_DOCUMENT_BYTES) {
+      throw new Error("规则文件不可安全读取，请检查文件类型和权限");
+    }
+    let fd = null;
+    try {
+      const nofollow = fs.constants.O_NOFOLLOW || 0;
+      fd = fs.openSync(file, fs.constants.O_RDONLY | nofollow);
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile() || fst.dev !== st.dev || fst.ino !== st.ino || fst.size > MAX_RULE_DOCUMENT_BYTES) {
+        throw new Error("UNSAFE_RULE_FILE");
+      }
+      if (fst.size === 0) return { exists: true, content: "" };
+      const chunks = [];
+      let total = 0;
+      const buf = Buffer.allocUnsafe(Math.min(Math.max(fst.size, 4096), 65536));
+      while (true) {
+        const n = fs.readSync(fd, buf, 0, buf.length, total);
+        if (n <= 0) break;
+        total += n;
+        if (total > MAX_RULE_DOCUMENT_BYTES) throw new Error("UNSAFE_RULE_FILE");
+        chunks.push(Buffer.from(buf.subarray(0, n)));
+      }
+      const post = fs.fstatSync(fd);
+      if (!post.isFile() || post.dev !== st.dev || post.ino !== st.ino) {
+        throw new Error("UNSAFE_RULE_FILE");
+      }
+      return { exists: true, content: Buffer.concat(chunks).toString("utf8") };
+    } catch (e) {
+      if (e && (e.message === "UNSAFE_RULE_FILE" || e.code === "ELOOP")) {
+        throw new Error("规则文件不可安全读取，请检查文件类型和权限");
+      }
+      throw new Error("规则文件不可读取，请检查权限");
+    } finally {
+      try { if (fd !== null) fs.closeSync(fd); } catch {}
+    }
   }
   function getAgentsMd(args = {}) {
     const projectRoot = args.projectRoot || null;
@@ -1358,24 +1433,23 @@ function createSkillsManager(opts = {}) {
   }
   function injectSoftRoute(args = {}) {
     const { projectRoot } = args;
-    if (!projectRoot || !dirExists(projectRoot)) throw new Error("projectRoot required");
+    if (typeof projectRoot !== "string" || !projectRoot.trim() || !path.isAbsolute(projectRoot)) {
+      throw new Error("projectRoot required");
+    }
+    if (hasUnsafeRuleSymlinkPath(projectRoot, true)) {
+      throw new Error("规则文件不可安全读取，请检查文件类型和权限");
+    }
+    if (!dirExists(projectRoot)) throw new Error("projectRoot required");
     const p = path.join(projectRoot, "AGENTS.md");
-    const section = [
-      "<!-- t3-hub-memory-route -->",
-      "## Shared memory (T3 Hub)",
-      "1. Before debugging or architectural edits, call `memory_search` (or `node ~/.t3/hub/bin/pc-lite.mjs recall --query \"...\"`) to read shared project rules & pitfalls.",
-      "2. Record verified non-obvious pitfalls or durable constraints with `memory_write`; never store unverified chatter or secrets.",
-    ].join("\n");
-    const marker = "<!-- t3-hub-memory-route -->";
-    backupProjectAgentsMd(projectRoot);
-    const writer = require("./hub-subagents.cjs").createSubagentsManager({ homeDir, hubDir });
-    writer.transformRuleDocument(p, (current) => {
-      if (current.indexOf(marker) !== current.lastIndexOf(marker)) throw new Error("记忆软路由标记重复，请先修复");
-      if (current.includes(marker)) return current.replace(/<!-- t3-hub-memory-route -->[\s\S]*?(?=\n<!-- |\n## |\n# |$)/, section);
-      return current + (current && !current.endsWith("\n") ? "\n" : "") + (current ? "\n" : "") + section + "\n";
-    });
-    const content = fs.readFileSync(p, "utf8");
-    return { ok: true, content, tokens: estimateTokens(content) };
+    const { content } = readRuleDocument(p);
+    return {
+      ok: true,
+      deprecated: true,
+      skipped: true,
+      reason: "soft-route-deprecated",
+      content,
+      tokens: estimateTokens(content),
+    };
   }
 
   function syncProjectRuleReference(args = {}) {

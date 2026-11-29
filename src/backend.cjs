@@ -26,6 +26,13 @@ const { createHudUpdater, sha256 } = require("./hub-update.cjs");
 const { readInstalledVersion } = require("./hud-release.cjs");
 const { createDreamScheduler, beginDreamRun } = require("./hub-dream-scheduler.cjs");
 
+let _modelRates = null;
+try {
+  _modelRates = require("./hub-model-rates.cjs");
+} catch (e) {
+  if (!e || e.code !== "MODULE_NOT_FOUND" || !String(e.message || "").includes("hub-model-rates.cjs")) throw e;
+}
+
 const execFileAsync = promisify(execFile);
 const loadedBackendHash = sha256(fs.readFileSync(__filename));
 const hudUpdater = createHudUpdater({
@@ -394,14 +401,38 @@ function resolveModelRate(model, provider, promptTokens = 0) {
     }
   }
 
-  // Muse Wonder 灯塔最贵费率（kyma/muse-wonder 真实费率 $5.40/$27.00）
+  if (_modelRates && typeof _modelRates.resolveFallbackModelRate === "function") {
+    return _modelRates.resolveFallbackModelRate(norm || model, provider, { mode: "hud" });
+  }
+  // MODULE_NOT_FOUND safety fallback for 4-file transition / partial hot-update bundles.
   const MUSE_WONDER_RATE = { input: 5.4 / 1e6, output: 27.0 / 1e6, cacheRead: 0.54 / 1e6, cacheWrite: 5.4 / 1e6 };
-  // Safe fallback rates (USD per token) if model is absent from catalog
+  const prov = typeof provider === "string" ? provider.trim().toLowerCase() : "";
+  const slash = norm.lastIndexOf("/");
+  const bare = slash !== -1 ? norm.slice(slash + 1) : norm;
+  if (prov === "local" || norm === "local" || bare === "local" || norm.includes("mlx-vector-only") || norm.includes("local/")) {
+    return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  }
   if (norm.includes("muse-ember")) {
     return { input: 0.1 / 1e6, output: 0.5 / 1e6, cacheRead: 0.004 / 1e6, cacheWrite: 0.1 / 1e6 };
   }
   if (norm.includes("muse-wonder")) {
     return { ...MUSE_WONDER_RATE };
+  }
+  if (norm.includes("deepseek-v4.1-flash") || norm.includes("deepseek-flash")) {
+    return { input: 0.15 / 1e6, output: 0.6 / 1e6, cacheRead: 0.015 / 1e6, cacheWrite: 0.15 / 1e6 };
+  }
+  if (norm.includes("gpt-6.1-terra")) {
+    return { input: 1.0 / 1e6, output: 5.0 / 1e6, cacheRead: 0.05 / 1e6, cacheWrite: 1.0 / 1e6 };
+  }
+  if (
+    norm === "sol" || bare === "sol" ||
+    norm.includes("gemini-4-neon") || norm.includes("gpt-6.2-sol") || norm.includes("gpt-6.1-sol") ||
+    norm.includes("gpt-6") || norm.includes("carbon") || norm.includes("argon")
+  ) {
+    return { input: 2.0 / 1e6, output: 10.0 / 1e6, cacheRead: 0.1 / 1e6, cacheWrite: 2.0 / 1e6 };
+  }
+  if (norm.includes("hydrogen")) {
+    return { input: 1.5 / 1e6, output: 7.5 / 1e6, cacheRead: 0.075 / 1e6, cacheWrite: 1.5 / 1e6 };
   }
   if (norm.includes("opus")) {
     return { input: 5.0 / 1e6, output: 25.0 / 1e6, cacheRead: 0.5 / 1e6, cacheWrite: 6.25 / 1e6 };
@@ -409,17 +440,22 @@ function resolveModelRate(model, provider, promptTokens = 0) {
   if (norm.includes("sonnet")) {
     return { input: 3.0 / 1e6, output: 15.0 / 1e6, cacheRead: 0.3 / 1e6, cacheWrite: 3.75 / 1e6 };
   }
-  if (norm.includes("gpt-6.1-terra")) {
-    return { input: 1.0 / 1e6, output: 5.0 / 1e6, cacheRead: 0.05 / 1e6, cacheWrite: 1.0 / 1e6 };
+  if (norm.includes("haiku")) {
+    return { input: 0.8 / 1e6, output: 4.0 / 1e6, cacheRead: 0.08 / 1e6, cacheWrite: 1.0 / 1e6 };
   }
-  if (norm.includes("gpt-6") || norm.includes("carbon") || norm.includes("argon")) {
-    return { input: 2.0 / 1e6, output: 10.0 / 1e6, cacheRead: 0.1 / 1e6, cacheWrite: 2.0 / 1e6 };
+  if (norm === "pi" || bare === "pi" || norm.includes("magpie")) {
+    return { input: 0.8 / 1e6, output: 4.0 / 1e6, cacheRead: 0.08 / 1e6, cacheWrite: 0.8 / 1e6 };
   }
-  if (norm.includes("hydrogen")) {
-    return { input: 1.5 / 1e6, output: 7.5 / 1e6, cacheRead: 0.075 / 1e6, cacheWrite: 1.5 / 1e6 };
-  }
-  // 未知模型一律按最贵 muse-wonder 计费，替换旧 $2/$10 兜底
   return { ...MUSE_WONDER_RATE, isWonderFallback: true };
+}
+
+function getFallbackModelRateRules() {
+  if (!_modelRates) return [];
+  if (typeof _modelRates.cloneFallbackModelRateRules === "function") {
+    return _modelRates.cloneFallbackModelRateRules();
+  }
+  if (!Array.isArray(_modelRates.FALLBACK_MODEL_RATE_RULES)) return [];
+  return _modelRates.FALLBACK_MODEL_RATE_RULES.map((rule) => ({ ...rule }));
 }
 
 const MUSE_WONDER_RATES_EXPORT = { input: 5.4 / 1e6, output: 27.0 / 1e6, cacheRead: 0.54 / 1e6, cacheWrite: 5.4 / 1e6 };
@@ -3951,6 +3987,7 @@ async function hubCall(action, payload = {}) {
         }
       }
       case "hub:update:runtime": return { ok: true, backendHash: loadedBackendHash };
+      case "hud:modelRates": return { ok: true, fallbackModelRateRules: getFallbackModelRateRules() };
       case "hub:getDrawerScript": {
         const code = fs.readFileSync(path.join(__dirname, "hub-drawer-ui.js"), "utf8");
         return { ok: true, code };
@@ -4260,7 +4297,7 @@ async function hubCall(action, payload = {}) {
         if (new Set(seenScopes).size > 1) {
           return { ok: false, error: "conflicting orchestration scope" };
         }
-        for (const key of ["swarmMode", "orchestratorMode", "expectedRevision", "projectRoot"]) {
+        for (const key of ["swarmMode", "expectedRevision", "projectRoot"]) {
           const seenVals = [];
           for (const obj of [p, cfgObj, patchObj]) {
             if (!obj || !Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === undefined) continue;
@@ -4270,8 +4307,16 @@ async function hubCall(action, payload = {}) {
             return { ok: false, error: `conflicting orchestration ${key}` };
           }
         }
+        for (const obj of [p, cfgObj, patchObj]) {
+          if (!obj || !Object.prototype.hasOwnProperty.call(obj, "orchestratorMode")) continue;
+          if (obj.orchestratorMode === undefined) continue;
+          if (obj.orchestratorMode !== "off") {
+            return { ok: false, error: "请选择常规协作或总指挥模式" };
+          }
+        }
         const hasNestedPatch = Boolean(cfgObj || patchObj);
-        const patch = hasNestedPatch ? { ...(cfgObj || {}), ...(patchObj || {}) } : p;
+        const patch = hasNestedPatch ? { ...(cfgObj || {}), ...(patchObj || {}) } : { ...p };
+        delete patch.orchestratorMode;
         const explicitScope = seenScopes.length ? seenScopes[0] : undefined;
         const isProject = explicitScope === "project";
         // Extract host hints for sync
@@ -5122,9 +5167,9 @@ function getConfig() {
     }
     const langUpdatedAt = Number(parsed?.langUpdatedAt);
     if (Number.isFinite(langUpdatedAt) && langUpdatedAt > 0) out.langUpdatedAt = Math.round(langUpdatedAt);
-    return { ok: true, ...out };
+    return { ok: true, ...out, fallbackModelRateRules: getFallbackModelRateRules() };
   } catch {
-    return { ok: true, defaultLang: "zh" };
+    return { ok: true, defaultLang: "zh", fallbackModelRateRules: getFallbackModelRateRules() };
   }
 }
 
@@ -5163,6 +5208,7 @@ module.exports = {
   lookupCatalogContextMax,
   resolveModelRate,
   resolveModelRateWithWonderFallback,
+  getFallbackModelRateRules,
   getWonderFallbackRate,
   getMuseWonderRate,
   MUSE_WONDER_RATES: MUSE_WONDER_RATES_EXPORT,

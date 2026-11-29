@@ -2660,7 +2660,7 @@ test('project rule and role writes stay blocked while a new route is resolving',
   ui.cache.subagents = { globalItems: [item], projectItems: [item] };
   ui.sandbox.location.href = 'https://fixture.test/threads/thread-b'; ui.sandbox.location.pathname = '/threads/thread-b'; ui.state.tab = 'agents';
   ui.checkRoute();
-  for (const action of ['save-agents', 'inject-soft-route', 'sync-project-rule-reference', 'save-subagent', 'clone-subagent', 'confirm-delete-subagent']) clickSettingsAction(ui, { action, id: 'explorer' });
+  for (const action of ['save-agents', 'sync-project-rule-reference', 'save-subagent', 'clone-subagent', 'confirm-delete-subagent']) clickSettingsAction(ui, { action, id: 'explorer' });
   await new Promise(setImmediate);
   assert.deepEqual(writes, []);
 });

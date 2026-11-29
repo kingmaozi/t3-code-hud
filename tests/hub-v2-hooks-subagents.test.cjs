@@ -24,9 +24,12 @@ function projectRoutePath(f) {
   return path.join(f.hubDir, "project-subagents", `${path.basename(canonical)}-${crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 20)}.json`);
 }
 function run(f, script, payload, env = {}) {
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.T3_SUBAGENT_ROLE;
+  delete cleanEnv.T3_PARENT_THREAD_ID;
   const result = spawnSync(process.execPath, [path.join(root, "scripts", script)], {
     input: typeof payload === "string" ? payload : JSON.stringify(payload), encoding: "utf8", timeout: 4000,
-    cwd: f.projectRoot, env: { ...process.env, HOME: f.homeDir, T3_HUB_DIR: f.hubDir, ...env },
+    cwd: f.projectRoot, env: { ...cleanEnv, HOME: f.homeDir, T3_HUB_DIR: f.hubDir, ...env },
   });
   assert.ifError(result.error); assert.equal(result.status, 0, result.stderr);
   return result.stdout.trim() ? JSON.parse(result.stdout) : null;
@@ -41,6 +44,9 @@ test("hooks: defaults synchronize losslessly, expose LCU read-only, back up once
   const original = { permissions: { allow: ["Read"] }, sandbox: { enabled: true }, hooks: { PreToolUse: [lcu], Stop: [{ hooks: [{ type: "command", command: "codegraph-index" }] }] } };
   write(claude, original); write(codex, { sandbox: "preserve", hooks: { PreToolUse: [lcu] } });
   const mgr = hookManager(f);
+  const initialBuiltins = mgr.listHooks({ projectRoot: f.projectRoot }).items.filter(x => x.builtin);
+  assert.equal(initialBuiltins.length, 4);
+  assert.ok(initialBuiltins.every(x => x.scope === "off" && x.enabled === false));
   mgr.toggleHook({ id: "memory-stop-guard", scope: "global" });
   mgr.toggleHook({ id: "subagent-route-guard", scope: "global" });
   const listed = mgr.listHooks({ projectRoot: f.projectRoot });
@@ -144,9 +150,9 @@ test("hooks: generated commands execute with the configured Hub and flattened bi
   const doc = read(path.join(f.homeDir, ".codex/hooks.json"));
   write(path.join(f.hubDir, "subagents.json"), [agent("worker")]);
   const command = managed(doc, "PreToolUse")[0].hooks[0].command;
-  const env = { ...process.env, HOME: f.homeDir }; delete env.T3_HUB_DIR;
+  const env = { ...process.env, HOME: f.homeDir }; delete env.T3_HUB_DIR; delete env.T3_SUBAGENT_ROLE; delete env.T3_PARENT_THREAD_ID;
   const call = () => {
-    const result = spawnSync("/bin/sh", ["-c", command], { input: JSON.stringify({ cwd: f.projectRoot, tool_name: "mcp__t3_code__delegate_task", tool_input: { title: "worker · task", target: { options: { reasoningEffort: "medium" } } } }), env, encoding: "utf8", timeout: 3000 });
+    const result = spawnSync("/bin/sh", ["-c", command], { input: JSON.stringify({ cwd: f.projectRoot, tool_name: "mcp__t3_code__delegate_task", tool_input: { title: "worker · task", target: {} } }), env, encoding: "utf8", timeout: 3000 });
     assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout).hookSpecificOutput.updatedInput.target;
   };
   assert.equal(call().options.reasoningEffort, "high");
@@ -191,7 +197,9 @@ test("stop: concurrently invoked guard nudges only once", async t => {
   const f = fixture(t); write(path.join(f.projectRoot, "change.py"), "x = 1");
   const payload = JSON.stringify({ cwd: f.projectRoot, session_id: "race" });
   const results = await Promise.all(Array.from({ length: 4 }, () => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [path.join(root, "scripts/memory-stop-hook.mjs")], { env: { ...process.env, HOME: f.homeDir, T3_HUB_DIR: f.hubDir } });
+    const cleanEnv = { ...process.env, HOME: f.homeDir, T3_HUB_DIR: f.hubDir };
+    delete cleanEnv.T3_SUBAGENT_ROLE; delete cleanEnv.T3_PARENT_THREAD_ID;
+    const child = spawn(process.execPath, [path.join(root, "scripts/memory-stop-hook.mjs")], { env: cleanEnv });
     let output = ""; child.stdout.on("data", chunk => output += chunk); child.on("error", reject); child.on("close", code => code === 0 ? resolve(output) : reject(new Error(String(code)))); child.stdin.end(payload);
   })));
   assert.equal(results.filter(Boolean).length, 1);
@@ -210,9 +218,9 @@ test("scripts: malformed and absent input exit quietly without waiting for EOF",
 });
 
 function agent(id, patch = {}) { return { id, name: id, role: "implementation", providerInstanceId: "codex", model: "gpt-6.1-sol", effort: "high", enabled: true, ...patch }; }
-test("route: old sessions get current provider/model/effort and reread disk next call", t => {
+test("route: missing target gets current provider/model/effort and rereads disk next call without overwriting explicit targets", t => {
   const f = fixture(t), config = path.join(f.hubDir, "subagents.json"); setGlobalOrchestration(f, "on"); write(config, [agent("worker"), agent("worker-pro", { model: "pro" })]);
-  const input = { title: "worker · 修复问题", task: "keep task", target: { providerInstanceId: "muse", model: "old", options: { reasoningEffort: "medium" } } };
+  const input = { title: "worker · 修复问题", task: "keep task", target: {} };
   const payload = { tool_name: "mcp__t3_code__delegate_task", tool_input: input, cwd: f.projectRoot };
   const first = run(f, "subagent-route-guard.mjs", payload).hookSpecificOutput;
   assert.equal(first.hookEventName, "PreToolUse"); assert.equal(first.permissionDecision, undefined);
@@ -220,8 +228,11 @@ test("route: old sessions get current provider/model/effort and reread disk next
   assert.match(first.updatedInput.task, /t3-hub-subagent-prompt:start/);
   assert.match(first.updatedInput.task, /keep task$/);
   assert.equal(run(f, "subagent-route-guard.mjs", { ...payload, tool_input: first.updatedInput }), null);
-  write(config, [agent("worker", { providerInstanceId: "antigravity", model: "gemini-4-carbon", effort: "xhigh" })]);
+  write(config, [agent("worker", { providerInstanceId: "antigravity", model: "gemini-4-neon", effort: "xhigh" })]);
   assert.deepEqual(run(f, "subagent-route-guard.mjs", payload).hookSpecificOutput.updatedInput.target.options, { thinking_level: "xhigh" });
+  const explicitTarget = { providerInstanceId: "muse", model: "muse-ember-1.0", options: { reasoningEffort: "medium" } };
+  const kept = run(f, "subagent-route-guard.mjs", { ...payload, tool_input: { ...input, target: explicitTarget } }).hookSpecificOutput;
+  assert.deepEqual(kept.updatedInput.target, explicitTarget);
 });
 
 test("route: project overrides, nested cwd, wrapper, custom id, disabled and ambiguous routes", t => {
@@ -258,9 +269,11 @@ test("route: provider effort mappings, role lookup, partial project overrides an
 
 test("subagents: memory policy defaults, validation, partial updates and real-time resolution", t => {
   const f = fixture(t), mgr = createSubagentsManager(f), initial = mgr.listSubagents({});
-  assert.equal(initial.globalItems.find(x => x.id === "explorer").memoryPolicy, "readonly");
-  assert.equal(initial.globalItems.find(x => x.id === "code-review").memoryPolicy, "readonly");
+  assert.equal(initial.globalItems.find(x => x.id === "explorer").memoryPolicy, "off");
+  assert.equal(initial.globalItems.find(x => x.id === "qa").memoryPolicy, "off");
+  assert.equal(initial.globalItems.find(x => x.id === "code-review").memoryPolicy, "off");
   assert.equal(initial.globalItems.find(x => x.id === "worker").memoryPolicy, "readwrite");
+  assert.equal(initial.globalItems.find(x => x.id === "frontend").memoryPolicy, "readwrite");
   const saved = mgr.saveSubagent({ item: agent("custom", { memoryPolicy: "off", avatarColor: "pink" }) });
   assert.equal(saved.item.memoryPolicy, "off"); assert.equal(saved.item.avatarColor, "pink");
   mgr.saveSubagent({ item: agent("custom", { model: "updated" }) });
@@ -280,9 +293,14 @@ test("subagents: explicit extra sync targets, default no AGY writes, memory inst
   const res = mgr.saveSubagent({ item: agent("custom") });
   assert.ok(fs.existsSync(extra)); assert.ok(!fs.existsSync(agy));
   assert.match(res.renderedMarkdownBlock, /子智能体路由与系统提示词 \(T3 Hub Sub-Agents\)/);
-  assert.match(res.renderedMarkdownBlock, /派发任何子智能体前，若会话较长或用户刚调整过配置/);
-  assert.match(res.renderedMarkdownBlock, /memory_search/); assert.match(res.renderedMarkdownBlock, /已验证/); assert.match(res.renderedMarkdownBlock, /memory_write/);
-  assert.match(fs.readFileSync(path.join(f.homeDir, ".claude/agents/explorer.md"), "utf8"), /只读检索.*不.*写/);
+  assert.match(res.renderedMarkdownBlock, /\|\s*id\s*\|\s*role\s*\|\s*target\s*\|\s*memoryPolicy\s*\|\s*summary\s*\|/);
+  assert.match(res.renderedMarkdownBlock, /t3-subagent-routing/);
+  const workerAgent = fs.readFileSync(path.join(f.homeDir, ".claude/agents/worker.md"), "utf8");
+  assert.match(workerAgent, /memory_search/); assert.match(workerAgent, /已验证/); assert.match(workerAgent, /memory_write/);
+  const explorerAgent = fs.readFileSync(path.join(f.homeDir, ".claude/agents/explorer.md"), "utf8");
+  assert.doesNotMatch(explorerAgent, /memory_search|memory_write/);
+  mgr.saveSubagent({ item: agent("ro-custom", { memoryPolicy: "readonly" }) });
+  assert.match(fs.readFileSync(path.join(f.homeDir, ".claude/agents/ro-custom.md"), "utf8"), /只读检索.*禁/);
   assert.ok(res.renderedMarkdownBlock.includes("<!-- t3-hub-subagents:start -->"));
   const perCallExtra = path.join(f.dir, "per-call/AGENTS.md");
   mgr.saveSubagent({ item: agent("another"), extraSyncPaths: [perCallExtra] });

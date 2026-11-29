@@ -875,15 +875,52 @@
   if (typeof window !== "undefined") window.__t3HudRemoteProject = getHudRemoteProject;
 
   function fallbackModelRate(model) {
-    const m = String(model || "").trim().toLowerCase();
+    const DEFAULT_RATE = { input: 5.4 / 1e6, output: 27 / 1e6, cacheRead: 0.54 / 1e6, cacheWrite: 5.4 / 1e6 };
+    const raw = typeof model === "string" ? model.trim().toLowerCase() : "";
+    const bracket = raw.indexOf("[");
+    const m = (bracket !== -1 ? raw.slice(0, bracket) : raw).trim();
+    const slash = m.lastIndexOf("/");
+    const bare = slash !== -1 ? m.slice(slash + 1) : m;
+    const validNum = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+    const toSafeRate = (r) => (r && validNum(r.input) && validNum(r.output) && validNum(r.cacheRead) && validNum(r.cacheWrite))
+      ? { input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite }
+      : null;
+    const rules = (typeof window !== "undefined" && Array.isArray(window.__t3HudFallbackModelRateRules))
+      ? window.__t3HudFallbackModelRateRules
+      : (typeof globalThis !== "undefined" && Array.isArray(globalThis.__t3HudFallbackModelRateRules)
+        ? globalThis.__t3HudFallbackModelRateRules
+        : null);
+    if (rules && rules.length) {
+      if (m) {
+        for (const rule of rules) {
+          if (!rule || typeof rule !== "object") continue;
+          const exactHit = Array.isArray(rule.exact) && rule.exact.some((k) => typeof k === "string" && k && (m === k || bare === k));
+          const patternHit = Array.isArray(rule.patterns) && rule.patterns.some((p) => typeof p === "string" && p && m.includes(p));
+          if (exactHit || patternHit) {
+            const safe = toSafeRate(rule);
+            if (safe) return safe;
+          }
+        }
+      }
+      return { ...DEFAULT_RATE };
+    }
+    // Offline / partial hot-update fallback before backend getConfig() delivers fallbackModelRateRules.
+    if (m === "local" || bare === "local" || m.includes("mlx-vector-only") || m.includes("local/")) {
+      return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    }
     if (m.includes("muse-ember")) return { input: 0.1 / 1e6, output: 0.5 / 1e6, cacheRead: 0.004 / 1e6, cacheWrite: 0.1 / 1e6 };
-    if (m.includes("muse-wonder")) return { input: 5.4 / 1e6, output: 27 / 1e6, cacheRead: 0.54 / 1e6, cacheWrite: 5.4 / 1e6 };
+    if (m.includes("muse-wonder")) return { ...DEFAULT_RATE };
+    if (m.includes("deepseek-v4.1-flash") || m.includes("deepseek-flash")) return { input: 0.15 / 1e6, output: 0.6 / 1e6, cacheRead: 0.015 / 1e6, cacheWrite: 0.15 / 1e6 };
+    if (m.includes("gpt-6.1-terra")) return { input: 1.0 / 1e6, output: 5.0 / 1e6, cacheRead: 0.05 / 1e6, cacheWrite: 1.0 / 1e6 };
+    if (m === "sol" || bare === "sol" || m.includes("gemini-4-neon") || m.includes("gpt-6.2-sol") || m.includes("gpt-6.1-sol") || m.includes("gpt-6") || m.includes("carbon") || m.includes("argon")) {
+      return { input: 2.0 / 1e6, output: 10.0 / 1e6, cacheRead: 0.1 / 1e6, cacheWrite: 2.0 / 1e6 };
+    }
+    if (m.includes("hydrogen")) return { input: 1.5 / 1e6, output: 7.5 / 1e6, cacheRead: 0.075 / 1e6, cacheWrite: 1.5 / 1e6 };
     if (m.includes("opus")) return { input: 5.0 / 1e6, output: 25.0 / 1e6, cacheRead: 0.5 / 1e6, cacheWrite: 6.25 / 1e6 };
     if (m.includes("sonnet")) return { input: 3.0 / 1e6, output: 15.0 / 1e6, cacheRead: 0.3 / 1e6, cacheWrite: 3.75 / 1e6 };
-    if (m.includes("gpt-6.1-terra")) return { input: 1.0 / 1e6, output: 5.0 / 1e6, cacheRead: 0.05 / 1e6, cacheWrite: 1.0 / 1e6 };
-    if (m.includes("gpt-6") || m.includes("carbon") || m.includes("argon")) return { input: 2.0 / 1e6, output: 10.0 / 1e6, cacheRead: 0.1 / 1e6, cacheWrite: 2.0 / 1e6 };
-    if (m.includes("hydrogen")) return { input: 1.5 / 1e6, output: 7.5 / 1e6, cacheRead: 0.075 / 1e6, cacheWrite: 1.5 / 1e6 };
-    return { input: 5.4 / 1e6, output: 27 / 1e6, cacheRead: 0.54 / 1e6, cacheWrite: 5.4 / 1e6 };
+    if (m.includes("haiku")) return { input: 0.8 / 1e6, output: 4.0 / 1e6, cacheRead: 0.08 / 1e6, cacheWrite: 1.0 / 1e6 };
+    if (m === "pi" || bare === "pi" || m.includes("magpie")) return { input: 0.8 / 1e6, output: 4.0 / 1e6, cacheRead: 0.08 / 1e6, cacheWrite: 0.8 / 1e6 };
+    return { ...DEFAULT_RATE };
   }
 
   function buildLocalProjectionFallback(remotePayload) {
@@ -1791,6 +1828,9 @@
     try {
       const cfg = await callBackend("getConfig");
       if (!cfg || !cfg.ok) return;
+      if (Array.isArray(cfg.fallbackModelRateRules) && cfg.fallbackModelRateRules.length) {
+        window.__t3HudFallbackModelRateRules = cfg.fallbackModelRateRules;
+      }
       hudConfig = { defaultLang: cfg.defaultLang === "en" ? "en" : "zh", userLang: cfg.userLang };
       const remoteTs = Number(cfg.langUpdatedAt);
       if (!Number.isFinite(remoteTs) || remoteTs <= 0) return;
