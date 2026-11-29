@@ -4260,7 +4260,7 @@ async function hubCall(action, payload = {}) {
         if (new Set(seenScopes).size > 1) {
           return { ok: false, error: "conflicting orchestration scope" };
         }
-        for (const key of ["swarmMode", "orchestratorMode", "expectedRevision", "projectRoot"]) {
+        for (const key of ["swarmMode", "expectedRevision", "projectRoot"]) {
           const seenVals = [];
           for (const obj of [p, cfgObj, patchObj]) {
             if (!obj || !Object.prototype.hasOwnProperty.call(obj, key) || obj[key] === undefined) continue;
@@ -4270,8 +4270,16 @@ async function hubCall(action, payload = {}) {
             return { ok: false, error: `conflicting orchestration ${key}` };
           }
         }
+        for (const obj of [p, cfgObj, patchObj]) {
+          if (!obj || !Object.prototype.hasOwnProperty.call(obj, "orchestratorMode")) continue;
+          if (obj.orchestratorMode === undefined) continue;
+          if (obj.orchestratorMode !== "off") {
+            return { ok: false, error: "请选择常规协作或总指挥模式" };
+          }
+        }
         const hasNestedPatch = Boolean(cfgObj || patchObj);
-        const patch = hasNestedPatch ? { ...(cfgObj || {}), ...(patchObj || {}) } : p;
+        const patch = hasNestedPatch ? { ...(cfgObj || {}), ...(patchObj || {}) } : { ...p };
+        delete patch.orchestratorMode;
         const explicitScope = seenScopes.length ? seenScopes[0] : undefined;
         const isProject = explicitScope === "project";
         // Extract host hints for sync

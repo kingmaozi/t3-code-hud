@@ -160,6 +160,9 @@ test("legacy ensureDreamScheduler stops timers and reports status without restar
     assert.equal(created.length, 0, 'the vault getter must not create a process-local scheduler');
     assert.equal(backend.getDreamSchedulerStatus().started, false);
     const scheduler = globalThis[Symbol.for('t3.hud.memory.dream-scheduler.v1')];
+    assert.equal(scheduler.start(), false, 'disabled default dream config must register zero timers');
+    assert.equal(created.length, 0);
+    backend.getMemoryVault().updateDreamConfig({ enabled: true });
     assert.equal(scheduler.start(), true, 'simulate a legacy scheduler without real timers or Dream execution');
     assert.equal(created.length, 2);
     const compatibilityStatus = backend.ensureDreamScheduler();
@@ -172,7 +175,7 @@ test("legacy ensureDreamScheduler stops timers and reports status without restar
   `;
   const result = spawnSync(process.execPath, ["-e", code], {
     encoding: "utf8", timeout: 5000,
-    env: { HOME: home, T3CODE_HOME: path.join(home, "userdata"), PATH: process.env.PATH || "/usr/bin:/bin" },
+    env: { HOME: home, T3CODE_HOME: path.join(home, "userdata"), T3_HUB_TEST: "1", PATH: process.env.PATH || "/usr/bin:/bin" },
   });
   assert.equal(result.error, undefined, result.stderr);
   assert.equal(result.status, 0, result.stderr);

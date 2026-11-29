@@ -96,9 +96,11 @@ test("overlapping bridge instances isolate per-watchPid records, clean up on wat
 
   const rec1 = await waitJson(f1);
   assert.ok(rec1);
+  const sharedRec1 = await waitJson(shared);
+  assert.ok(sharedRec1);
   assert.equal(fs.statSync(f1).mode & 0o777, 0o600);
   assert.equal(fs.statSync(shared).mode & 0o777, 0o600);
-  assert.equal(JSON.parse(fs.readFileSync(shared, "utf8")).pid, bridge1.pid);
+  assert.equal(sharedRec1.pid, bridge1.pid);
 
   // Start bridge2 while bridge1 & watched1 are still alive
   bridge2 = spawn(process.execPath, [BRIDGE], {

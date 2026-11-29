@@ -246,7 +246,7 @@ describe("backend hubCall v3 integration", () => {
     assert.equal(saved.ok, true, JSON.stringify(saved));
     const savedId = saved.item.id;
     // promote
-    const promoted = await backend.hubCall("memory:promote", { id: savedId });
+    const promoted = await backend.hubCall("memory:promote", { id: savedId, projectRoot: PROJECT_ROOT });
     assert.equal(promoted.ok, true, JSON.stringify(promoted));
     assert.equal(promoted.item.scope, "shared");
   });
@@ -258,7 +258,7 @@ describe("backend hubCall v3 integration", () => {
     assert.match(upd.error, /请选择/);
     const got = await backend.hubCall("subagents:orchestration:get", {});
     const gotCfg = got.config || got;
-    assert.equal(gotCfg.orchestratorMode, "off");
+    assert.ok(gotCfg.orchestratorMode === undefined || gotCfg.orchestratorMode === "off");
     assert.equal(gotCfg.swarmMode, "auto");
     const slash = await backend.hubCall("subagents:slashPrompt", { mode: "swarm" });
     assert.ok(slash.prompt && slash.prompt.includes("角色"));
@@ -287,41 +287,17 @@ describe("backend hubCall v3 integration", () => {
     assert.equal(bad.ok, false);
   });
 
-  it("memory:dream:get / update / run", async () => {
+  it("memory:dream:get reports disabled stopped state and update/run fail closed", async () => {
     const state0 = await backend.hubCall("memory:dream:get", {});
     assert.equal(state0.ok, true, JSON.stringify(state0));
-    assert.ok(state0.config);
-    assert.ok(Array.isArray(state0.journal));
-    assert.equal(state0.config.dreamTime, "03:00");
-    // invalid dreamTime
-    const bad = await backend.hubCall("memory:dream:update", { dreamTime: "bad" });
-    assert.equal(bad.ok, false, JSON.stringify(bad));
-    assert.equal(bad.error, "invalid dreamTime (expected HH:MM)");
-    // valid update
+    assert.deepEqual(state0.config, { enabled: false });
+    assert.equal(state0.runtime?.scheduler?.started, false);
     const upd = await backend.hubCall("memory:dream:update", { dreamTime: "04:00", enabled: true, catchUpOnWake: true });
-    assert.equal(upd.ok, true, JSON.stringify(upd));
-    assert.equal(upd.config.dreamTime, "04:00");
-    const state1 = await backend.hubCall("memory:dream:get", {});
-    assert.equal(state1.config.dreamTime, "04:00");
-    // seed a memory so dream cycle has work
-    const saved = await backend.hubCall("memory:save", { projectRoot: PROJECT_ROOT, module: "topics", kind: "topic", title: "dream-backend-" + Date.now(), content: "dream backend e2e content " + Math.random(), autoEvolve: false });
-    assert.equal(saved.ok, true, JSON.stringify(saved));
-    // run manual dream
+    assert.equal(upd.ok, false, JSON.stringify(upd));
+    assert.equal(upd.error, "dream_disabled_project_memory_only");
     const run = await backend.hubCall("memory:dream:run", { reason: "manual", projectRoot: PROJECT_ROOT });
-    assert.equal(run.ok, true, JSON.stringify(run));
-    assert.ok(run.report);
-    assert.equal(run.report.reason, "manual");
-    assert.ok(Array.isArray(run.journal));
-    const state2 = await backend.hubCall("memory:dream:get", {});
-    assert.ok(state2.config.lastReport);
-    assert.equal(state2.config.lastReport.at, run.report.at);
-    assert.ok(state2.config.dreamCount >= 1);
-    // overview carries dream field via memory:overview
-    const ov = await backend.hubCall("memory:overview", { projectRoot: PROJECT_ROOT });
-    assert.equal(ov.ok, true, JSON.stringify(ov));
-    assert.ok(ov.dream);
-    assert.ok(ov.dream.lastReport);
-    assert.equal(ov.dream.lastReport.at, run.report.at);
+    assert.equal(run.ok, false, JSON.stringify(run));
+    assert.equal(run.error, "dream_disabled_project_memory_only");
   });
 
   it("automation:list returns unknown action (cleaned up)", async () => {

@@ -3289,7 +3289,7 @@ function createMemoryVault(opts = {}) {
     { id: "muse-ember", dreamMode: "agent", providerInstanceId: "muse", model: "muse-ember-1.0", reasoningEffort: "medium", label: "Muse · muse-ember-1.0（推荐 · 约 $0.002/晚）", estCostPerNightUsd: 0.0018 },
     { id: "codex-terra", dreamMode: "agent", providerInstanceId: "codex", model: "gpt-6.1-terra", reasoningEffort: "medium", label: "Codex · gpt-6.1-terra（精炼 · 约 $0.012/晚）", estCostPerNightUsd: 0.012 },
     { id: "codex-sol", dreamMode: "agent", providerInstanceId: "codex", model: "gpt-6.1-sol", reasoningEffort: "medium", label: "Codex · gpt-6.1-sol（深度 · 约 $0.018/晚）", estCostPerNightUsd: 0.018 },
-    { id: "claude-sonnet", dreamMode: "agent", providerInstanceId: "claude", model: "claude-sonnet-4-6", reasoningEffort: "medium", label: "Claude · claude-sonnet-4-6（约 $0.015/晚）", estCostPerNightUsd: 0.015 },
+    { id: "claude-sonnet", dreamMode: "agent", providerInstanceId: "claude", model: "claude-sonnet-5-5", reasoningEffort: "medium", label: "Claude · claude-sonnet-5-5（约 $0.015/晚）", estCostPerNightUsd: 0.015 },
     { id: "pi-magpie", dreamMode: "agent", providerInstanceId: "pi", model: "magpie/group/code", reasoningEffort: "medium", label: "Pi · magpie/group/code（约 $0.005/晚）", estCostPerNightUsd: 0.005 },
   ];
   const DREAM_MODES = ["local", "agent"];
@@ -5828,6 +5828,7 @@ function createMemoryVault(opts = {}) {
     triggerBatchEmbedding,
     invalidateEmbedHealthCache,
     runHygiene,
+    getDreamConfig: readDreamConfig,
     getDreamState,
     getDreamOverview,
     getAutoDreamStatus,
@@ -5941,7 +5942,7 @@ const DREAM_AGENT_PRESETS_SHARED = [
   { id: "muse-ember", dreamMode: "agent", providerInstanceId: "muse", model: "muse-ember-1.0", reasoningEffort: "medium", label: "Muse · muse-ember-1.0（推荐 · 约 $0.002/晚）", estCostPerNightUsd: 0.0018 },
   { id: "codex-terra", dreamMode: "agent", providerInstanceId: "codex", model: "gpt-6.1-terra", reasoningEffort: "medium", label: "Codex · gpt-6.1-terra（精炼 · 约 $0.012/晚）", estCostPerNightUsd: 0.012 },
   { id: "codex-sol", dreamMode: "agent", providerInstanceId: "codex", model: "gpt-6.1-sol", reasoningEffort: "medium", label: "Codex · gpt-6.1-sol（深度 · 约 $0.018/晚）", estCostPerNightUsd: 0.018 },
-  { id: "claude-sonnet", dreamMode: "agent", providerInstanceId: "claude", model: "claude-sonnet-4-6", reasoningEffort: "medium", label: "Claude · claude-sonnet-4-6（约 $0.015/晚）", estCostPerNightUsd: 0.015 },
+  { id: "claude-sonnet", dreamMode: "agent", providerInstanceId: "claude", model: "claude-sonnet-5-5", reasoningEffort: "medium", label: "Claude · claude-sonnet-5-5（约 $0.015/晚）", estCostPerNightUsd: 0.015 },
   { id: "pi-magpie", dreamMode: "agent", providerInstanceId: "pi", model: "magpie/group/code", reasoningEffort: "medium", label: "Pi · magpie/group/code（约 $0.005/晚）", estCostPerNightUsd: 0.005 },
 ];
 module.exports = {

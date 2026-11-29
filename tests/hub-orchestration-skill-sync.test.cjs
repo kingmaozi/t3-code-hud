@@ -130,13 +130,14 @@ test('ON→OFF→ON 同步 6处规则+ACTIVE+4处SKILL，SHA一致、9角色max�
     assert.match(skill, /Muse/);
     assert.match(skill, /Codex/);
     assert.match(skill, /Pi/);
-    // 9 角色动态：描述中逐个出现 id -> provider model (effort)
-    for (const id of ['explorer', 'worker', 'default', 'worker-pro', 'frontend', 'qa', 'code-review', 'review-fast', 'review-pro']) {
+    // 5 核心角色动态：描述中逐个出现 id -> provider model (effort)
+    for (const id of ['explorer', 'worker', 'frontend', 'qa', 'code-review']) {
       assert.ok(skill.includes(id), 'SKILL 应含角色 ' + id);
     }
-    assert.match(skill, /code-review -> codex gpt-6\.1-terra \(max\)/);
-    assert.match(skill, /review-fast/);
-    assert.match(skill, /review-pro/);
+    assert.match(skill, /code-review -> codex gpt-6\.2-sol \(high\)/);
+    for (const removed of ['default', 'worker-pro', 'review-fast', 'review-pro', '-contributor']) {
+      assert.equal(skill.includes(removed), false, 'SKILL 不应硬编码已移除项 ' + removed);
+    }
     // frontmatter description 动态：含当前模式与 9 角色
     const fm = skill.match(/^---\n([\s\S]*?)\n---/);
     assert.ok(fm, 'frontmatter 必须存在');
@@ -318,14 +319,14 @@ test('saveSubagent/deleteSubagent 保持 SKILL 动态同步（effort 变化即�
   let st = f.mgr.getOrchestrationState({ hosts: [f.host] });
   assert.equal(f.mgr.updateOrchestrationConfig({ swarmMode: 'on', expectedRevision: st.modeRevision }, { hostRulePaths: [f.host], extraSkillPaths: [] }).ok, true);
   const skill = skillPaths(f)[0];
-  assert.match(fs.readFileSync(skill, 'utf8'), /code-review -> codex gpt-6\.1-terra \(max\)/);
+  assert.match(fs.readFileSync(skill, 'utf8'), /code-review -> codex gpt-6\.2-sol \(high\)/);
   // 改 effort 后 SKILL 必须跟随（证明非硬编码）
-  const saved = f.mgr.saveSubagent({ scope: 'global', item: { id: 'code-review', effort: 'high' } });
+  const saved = f.mgr.saveSubagent({ scope: 'global', item: { id: 'code-review', effort: 'max' } });
   assert.equal(saved.ok, true, JSON.stringify(saved));
-  assert.match(fs.readFileSync(skill, 'utf8'), /code-review -> codex gpt-6\.1-terra \(high\)/);
-  // 改回 max
-  f.mgr.saveSubagent({ scope: 'global', item: { id: 'code-review', effort: 'max' } });
-  assert.match(fs.readFileSync(skill, 'utf8'), /code-review -> codex gpt-6\.1-terra \(max\)/);
+  assert.match(fs.readFileSync(skill, 'utf8'), /code-review -> codex gpt-6\.2-sol \(max\)/);
+  // 改回 high
+  f.mgr.saveSubagent({ scope: 'global', item: { id: 'code-review', effort: 'high' } });
+  assert.match(fs.readFileSync(skill, 'utf8'), /code-review -> codex gpt-6\.2-sol \(high\)/);
 });
 
 // ---- Issue #6 code-review 11 项回归（先红后绿） ----
@@ -498,7 +499,7 @@ test('R3 saveSubagent/deleteSubagent 与 SKILL 同事务：SKILL 失败必须全
     return rename.apply(this, arguments);
   };
   let threw = null, res = null;
-  try { res = f.mgr.saveSubagent({ scope: 'global', item: { id: 'code-review', effort: 'high' } }); }
+  try { res = f.mgr.saveSubagent({ scope: 'global', item: { id: 'code-review', effort: 'max' } }); }
   catch (e) { threw = e; }
   finally { fs.renameSync = rename; }
   assert.equal(fired, true, '必须触发 SKILL 注入');
@@ -825,7 +826,7 @@ function prepareRoleMutation(f, operation) {
 }
 function roleMutation(f, operation, extra = {}) {
   return operation === 'save'
-    ? f.mgr.saveSubagent({ scope: 'global', item: { id: 'code-review', effort: 'high' }, ...extra })
+    ? f.mgr.saveSubagent({ scope: 'global', item: { id: 'code-review', effort: 'max' }, ...extra })
     : f.mgr.deleteSubagent({ scope: 'global', id: 'code-review', ...extra });
 }
 function captureError(fn) { try { fn(); } catch (e) { return e; } return null; }
@@ -1047,7 +1048,7 @@ test('N1b 缺失配置仅 ENOENT 可用默认九角色；显式哈希可接管 f
   fs.unlinkSync(file);
   const first = f.mgr.syncRoutingSkillTargets(); assert.equal(first.ok, true);
   assert.equal(fs.existsSync(file), false, 'direct Skill sync must not seed configuration');
-  const generated = fs.readFileSync(skill, 'utf8'); assert.match(generated, /9 个已启用角色/);
+  const generated = fs.readFileSync(skill, 'utf8'); assert.match(generated, /5 个已启用角色/);
   const custom = '---\nname: t3-subagent-routing\nt3_hub_managed: false\n---\nCUSTOM\n';
   fs.writeFileSync(skill, custom);
   const wrongPath = f.mgr.syncRoutingSkillTargets({ adoptUnmanagedSkillHashes: { [path.dirname(skill) + '/./SKILL.md']: sha256(custom) } });

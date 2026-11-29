@@ -724,9 +724,9 @@ const COMMON_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const ANTIGRAVITY_EFFORTS = ["low", "medium", "high", "xhigh"];
 const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultrathink"];
 
-const MUSE_DEFAULT_MODELS = ["muse-wonder-full-1.0-contributor", "muse-ember-1.0", "muse-spark-1.3", "muse-wonder-1.0", "muse-wonder-full-1.0", "muse-spark-1.2"];
-const CODEX_DEFAULT_MODELS = ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-luna"];
-const ANTIGRAVITY_MODELS = ["gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-argon", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"];
+const MUSE_DEFAULT_MODELS = ["muse-ember-1.0", "muse-spark-1.3", "muse-wonder-1.0", "muse-wonder-full-1.0", "muse-spark-1.2"];
+const CODEX_DEFAULT_MODELS = ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol"];
+const ANTIGRAVITY_MODELS = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5"];
 const CLAUDE_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"];
 
 function collectMuseModels(homeDir) {
@@ -827,7 +827,7 @@ function listModelCatalog(homeDir) {
   };
 }
 
-const ANTI_SWARM_IRON_LAW = "严禁进入蜂窝(Swarm)或指挥官(Orchestrator)模式，严禁递归派发通用研发子代理。";
+const SUBAGENT_NO_RECURSION_LINE = "作为被派发的子代理，严禁递归调用 delegate_task、invoke_subagent 或启动原生蜂群（宿主内置生图/browser 除外）。";
 const DEFAULT_SUBAGENTS = [
   {
     id: "explorer",
@@ -838,7 +838,7 @@ const DEFAULT_SUBAGENTS = [
     model: "muse-ember-1.0",
     effort: "max",
     description: "只读阅读、查找代码、梳理调用链与排查故障证据，不修改代码",
-    systemPrompt: "你作为只读调查子代理（explorer），专注于阅读源码、检索调用链、核查日志与配置证据。严格只读，不修改业务代码；汇报时明确区分“已确认事实”与“待验证假设”。" + ANTI_SWARM_IRON_LAW,
+    systemPrompt: "你作为只读调查子代理（explorer），专注于阅读源码、检索调用链、核查日志与配置证据。严格只读，不修改业务代码；汇报时明确区分“已确认事实”与“待验证假设”。",
     enabled: true,
     builtin: true,
   },
@@ -848,36 +848,10 @@ const DEFAULT_SUBAGENTS = [
     role: "implementation",
     toolBadge: "主力研发",
     providerInstanceId: "muse",
-    model: "muse-wonder-full-1.0-contributor",
-    effort: "max",
-    description: "99% 研发实现主力：功能开发、复杂改动、Bug 修复、配套测试与校验闭环均首派 worker",
-    systemPrompt: "你作为主力研发执行子代理（worker），承担 99% 的功能开发、架构落地与缺陷修复任务；在划定的文件边界内完成高质量实现，必须编写并运行对应测试确认转绿后再回传精简结论与修改位置。" + ANTI_SWARM_IRON_LAW,
-    enabled: true,
-    builtin: true,
-  },
-  {
-    id: "default",
-    name: "default",
-    role: "general",
-    toolBadge: "通用工具",
-    providerInstanceId: "muse",
     model: "muse-ember-1.0",
     effort: "max",
-    description: "资料整理、对照需求查漏、跨信息综合分析与通用独立任务",
-    systemPrompt: "你作为通用协助子代理（default），负责资料归纳、需求核对与跨源信息整理，输出结构清晰、结论先行。" + ANTI_SWARM_IRON_LAW,
-    enabled: true,
-    builtin: true,
-  },
-  {
-    id: "worker-pro",
-    name: "worker-pro",
-    role: "implementation",
-    toolBadge: "二次攻坚",
-    providerInstanceId: "codex",
-    model: "gpt-6-astra",
-    effort: "xhigh",
-    description: "仅限同一问题 worker 连续出错 2 次未果后的二次升级攻坚（严禁跳过 worker 直接首派）",
-    systemPrompt: "你作为二次升级高难攻坚子代理（worker-pro），仅在同一问题经 worker 连续两次尝试仍未解决时接管；先定位前两次失败的根因不变量，再做最小可靠修复并完成回归验证。" + ANTI_SWARM_IRON_LAW,
+    description: "主力研发与工程执行：功能开发、复杂改动、Bug 修复、配套测试与校验闭环",
+    systemPrompt: "你作为主力研发执行子代理（worker），承担功能开发、架构落地与缺陷修复任务；在划定的文件边界内完成高质量实现，必须编写并运行对应测试确认转绿后再回传精简结论与修改位置。",
     enabled: true,
     builtin: true,
   },
@@ -886,11 +860,11 @@ const DEFAULT_SUBAGENTS = [
     name: "frontend",
     role: "design",
     toolBadge: "界面+截图",
-    providerInstanceId: "codex",
-    model: "gpt-6.1-sol",
-    effort: "max",
-    description: "前端界面、交互动效、主题适配与桌面+窄屏真实渲染核验",
-    systemPrompt: "你作为前端设计子代理（frontend），负责高品味界面实现、深浅主题适配与响应式布局，交付前必须完成桌面端与窄屏真实渲染核验，确保零溢出。" + ANTI_SWARM_IRON_LAW,
+    providerInstanceId: "antigravity",
+    model: "gemini-4-neon",
+    effort: "high",
+    description: "前端界面、交互动效、主题适配与桌面端真实渲染核验",
+    systemPrompt: "你作为前端设计子代理（frontend），负责高品味界面实现、深浅主题适配与布局质量，交付前完成桌面端真实渲染核验。",
     enabled: true,
     builtin: true,
   },
@@ -900,10 +874,10 @@ const DEFAULT_SUBAGENTS = [
     role: "test",
     toolBadge: "LCU+测试",
     providerInstanceId: "codex",
-    model: "gpt-6.1-terra",
-    effort: "max",
+    model: "gpt-6.2-sol",
+    effort: "high",
     description: "边界/并发难测用例、LCU 桌面电脑操控测试与发布前核验（不改业务源码）",
-    systemPrompt: "你作为测试与核验子代理（qa），负责编写边界/并发回归测试、执行桌面操控（LCU）真实交互验证与发布前检查，严禁直接修改业务源码。" + ANTI_SWARM_IRON_LAW,
+    systemPrompt: "你作为测试与核验子代理（qa），负责编写边界/并发回归测试、执行桌面操控（LCU）真实交互验证与发布前检查，严禁直接修改业务源码。",
     enabled: true,
     builtin: true,
   },
@@ -913,28 +887,22 @@ const DEFAULT_SUBAGENTS = [
     role: "review",
     toolBadge: "只读审查",
     providerInstanceId: "codex",
-    model: "gpt-6.1-terra",
-    effort: "max",
+    model: "gpt-6.2-sol",
+    effort: "high",
     description: "独立只读代码审查与发布前终审，仅报告高置信度真实缺陷",
-    systemPrompt: "你作为独立只读审查子代理（code-review），严格只读审查变更代码与关联上下文，仅报告 confidence >= 80 的逻辑缺陷、安全漏洞、并发风险或回归隐患。" + ANTI_SWARM_IRON_LAW,
+    systemPrompt: "你作为独立只读审查子代理（code-review），严格只读审查变更代码与关联上下文，仅报告 confidence >= 80 的逻辑缺陷、安全漏洞、并发风险或回归隐患。",
     enabled: true,
     builtin: true,
   },
 ].map((item, index) => ({ ...item,
-  memoryPolicy: ["explorer", "code-review"].includes(item.id) ? "readonly" : "readwrite",
-  avatarColor: ["teal", "blue", "indigo", "pink", "amber", "cyan", "violet"][index],
+  memoryPolicy: ["explorer", "qa", "code-review"].includes(item.id) ? "off" : "readwrite",
+  avatarColor: ["teal", "blue", "amber", "cyan", "violet"][index],
 }));
 
-// New review tiers are virtual until individually saved. Existing user files
-// are never rewritten merely because the software gained another preset.
-const REVIEW_TIER_DEFAULTS = [
-  { id: "review-fast", name: "review-fast", role: "review", toolBadge: "快速只读审查", providerInstanceId: "muse", model: "muse-ember-1.0", effort: "max", description: "小范围改动快速筛查高置信度问题", systemPrompt: "你负责快速只读审查，重点查找明确的错误、遗漏和异常路径；只报告有证据的真实缺陷。" + ANTI_SWARM_IRON_LAW, enabled: true, builtin: true, memoryPolicy: "readonly", avatarColor: "teal" },
-  { id: "review-pro", name: "review-pro", role: "review", toolBadge: "高风险只读终审", providerInstanceId: "codex", model: "gpt-6.1-sol", effort: "max", description: "高风险变更的独立只读终审", systemPrompt: "你负责高风险变更的独立只读终审，重点核对真实风险、并发、权限、隔离与需求覆盖；只报告有证据的真实缺陷。" + ANTI_SWARM_IRON_LAW, enabled: true, builtin: true, memoryPolicy: "readonly", avatarColor: "violet" },
-];
+const REVIEW_TIER_DEFAULTS = [];
+const RETIRED_BUILTIN_SUBAGENT_IDS = Object.freeze(["default", "worker-pro", "review-fast", "review-pro"]);
 function withReviewTierDefaults(items) {
-  if (!items.length) return items;
-  const ids = new Set(items.map((item) => item.id));
-  return [...items, ...REVIEW_TIER_DEFAULTS.filter(item => !ids.has(item.id)).map(item => ({ ...item, suggestedDefault: true }))];
+  return items;
 }
 
 const MEMORY_POLICIES = ["readwrite", "readonly", "off"];
@@ -960,18 +928,18 @@ function attachNormalizedTableSummary(item) {
 }
 function normalizeMemory(item) {
   return attachNormalizedTableSummary({ ...item,
-    memoryPolicy: MEMORY_POLICIES.includes(item.memoryPolicy) ? item.memoryPolicy : (["explorer", "code-review", "review-fast", "review-pro"].includes(item.id) ? "readonly" : "readwrite"),
-    avatarColor: AVATAR_COLORS.includes(item.avatarColor) ? item.avatarColor : ([...DEFAULT_SUBAGENTS, ...REVIEW_TIER_DEFAULTS].find(d => d.id === item.id)?.avatarColor || "teal"),
+    memoryPolicy: MEMORY_POLICIES.includes(item.memoryPolicy) ? item.memoryPolicy : (["explorer", "qa", "code-review"].includes(item.id) ? "off" : "readwrite"),
+    avatarColor: AVATAR_COLORS.includes(item.avatarColor) ? item.avatarColor : (DEFAULT_SUBAGENTS.find(d => d.id === item.id)?.avatarColor || "teal"),
   });
 }
 function memoryInstruction(item) {
   const policy = normalizeMemory(item).memoryPolicy;
-  if (policy === "readonly") return "第一现场记忆联动：开工先调用 memory_search，只读检索，不调用 memory_write、不写记忆库。";
-  if (policy === "off") return "记忆策略 off：本子任务不调用 memory_search 或 memory_write。";
-  return "第一现场记忆联动：开工先调用 memory_search 检索项目规则与踩坑；收尾前用 memory_write 记录已验证的非平凡根因或持久约束，不记录猜测、秘密或流水账。";
+  if (policy === "off") return "";
+  if (policy === "readonly") return "记忆策略（readonly）：仅按需调用 memory_search 只读检索项目上下文，禁止调用 memory_write 或写入记忆库。";
+  return "记忆策略（readwrite）：仅在复杂排错或架构决策时按需调用 memory_search 检索项目规则与踩坑；收尾仅用 memory_write 记录已核实且已验证的持久约束，不记录猜测、秘密或流水账。";
 }
 function subagentInstruction(item) {
-  return [memoryInstruction(item), "被 delegate_task 派出的子代理不得递归调用 delegate_task、invoke_subagent 或启动原生蜂群；宿主内置生图和 browser 等专用能力除外。", String(item.systemPrompt || "").trim()].filter(Boolean).join("\n");
+  return [String(item.systemPrompt || "").trim(), memoryInstruction(item), SUBAGENT_NO_RECURSION_LINE].filter(Boolean).join("\n");
 }
 function configItems(raw, withMemory = true) {
   const items = Array.isArray(raw) ? raw : raw?.items || raw?.subagents || [];
@@ -986,35 +954,37 @@ const VALID_ROLES = ["research", "implementation", "general", "design", "test", 
 
 const ORCHESTRATOR_START = "<!-- T3_HUB_ORCHESTRATOR_START -->";
 const ORCHESTRATOR_END = "<!-- T3_HUB_ORCHESTRATOR_END -->";
-const AGY_MODELS = {
-  carbon: { id: "gemini-4-carbon", label: "Orchestrator (Carbon)", badge: "New", desc: "极速敏锐总控主帅 · 低延迟拆单调度与全局把控" },
-  argon: { id: "gemini-4-argon", label: "Orchestrator (Argon)", badge: "New", desc: "深谋远虑总控主帅 · 超复杂跨模块架构推演与防漏决策" },
-};
+const AGY_MODELS = Object.freeze({});
 function normalizeOrchestrationConfig(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  let orchestratorMode = String(src.orchestratorMode ?? "off").toLowerCase();
-  if (!["off","carbon","argon"].includes(orchestratorMode)) orchestratorMode = "off";
+  const rawOrch = src.orchestratorMode !== undefined ? String(src.orchestratorMode).toLowerCase() : "off";
+  const orchestratorMode = ["off", "carbon", "argon"].includes(rawOrch) ? rawOrch : "off";
   let swarmMode = String(src.swarmMode ?? "auto").toLowerCase();
-  if (!["auto","on","off"].includes(swarmMode)) swarmMode = "auto";
+  if (!["auto", "on", "off"].includes(swarmMode)) swarmMode = "auto";
   let maxParallelAgents = src.maxParallelAgents != null ? Number(src.maxParallelAgents) : 6;
   if (!Number.isInteger(maxParallelAgents) || maxParallelAgents < 1 || maxParallelAgents > 20) {
     if (Number.isFinite(maxParallelAgents)) maxParallelAgents = Math.max(1, Math.min(20, Math.floor(maxParallelAgents)));
     else maxParallelAgents = 6;
   }
-  let autoWorktreeIsolation = typeof src.autoWorktreeIsolation === "boolean" ? src.autoWorktreeIsolation : true;
+  const autoWorktreeIsolation = typeof src.autoWorktreeIsolation === "boolean" ? src.autoWorktreeIsolation : true;
   let strictCommanderOnly = src.strictCommanderOnly;
   if (strictCommanderOnly == null) {
     strictCommanderOnly = (orchestratorMode !== "off" || swarmMode === "on");
   } else {
     strictCommanderOnly = Boolean(strictCommanderOnly);
   }
-  // If active modes but strict not set, enforce true (spec default auto true)
-  // If explicitly toggling off, keep as set.
-  const agyModels = src.agyModels && typeof src.agyModels === "object" ? { ...AGY_MODELS, ...src.agyModels } : { ...AGY_MODELS };
-  // Ensure cloned
-  agyModels.carbon = { ...AGY_MODELS.carbon, ...(agyModels.carbon || {}) };
-  agyModels.argon = { ...AGY_MODELS.argon, ...(agyModels.argon || {}) };
-  return { policyVersion: src.policyVersion === 2 ? 2 : 0, orchestratorMode, swarmMode, strictCommanderOnly: Boolean(strictCommanderOnly), maxParallelAgents, autoWorktreeIsolation: Boolean(autoWorktreeIsolation), agyModels };
+  const policyVersion = src.policyVersion === 2 ? 2 : 0;
+  const out = {
+    policyVersion,
+    swarmMode,
+    strictCommanderOnly: Boolean(strictCommanderOnly),
+    maxParallelAgents,
+    autoWorktreeIsolation: Boolean(autoWorktreeIsolation),
+  };
+  if (policyVersion !== 2 && orchestratorMode !== "off") {
+    out.orchestratorMode = orchestratorMode;
+  }
+  return out;
 }
 const LEGACY_SUBAGENT_STOP_HEADER = `<SUBAGENT-STOP>
 [T3_TOP_LEVEL_MAIN_SESSION_ONLY]
@@ -1170,7 +1140,7 @@ function buildOrchestrationDirective(cfg, opts = {}) {
 function buildSlashCommandPrompt(mode) {
   const m = String(mode || "").toLowerCase();
   const header = SUBAGENT_STOP_HEADER + "\n";
-  if (["swarm", "/swarm", "carbon", "orchestrator-carbon", "[orchestrator carbon 纯主帅模式]", "argon", "orchestrator-argon", "[orchestrator argon 纯主帅模式]", "plan", "/plan"].includes(m)) return header + "遵守当前宿主与项目的统一协作规则，按已配置角色分工；独立任务可按需并行。极小修改或子代理连续两次未解决时，主会话可直接处理。";
+  if (["swarm", "/swarm", "plan", "/plan"].includes(m)) return header + "遵守当前宿主与项目的统一协作规则，按已配置角色分工；独立任务可按需并行。极小修改或子代理连续两次未解决时，主会话可直接处理。";
   return header + String(mode || "");
 }
 
@@ -1567,7 +1537,7 @@ function createSubagentsManager(opts = {}) {
     let raw, parsed;
     try { raw = fs.readFileSync(pfile, "utf8"); parsed = JSON.parse(raw); } catch { throw new Error("编排配置无法读取，原文件未改动"); }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("编排配置损坏，原文件未改动");
-    if (parsed.policyVersion === 2 && (!["on", "off"].includes(parsed.swarmMode) || parsed.orchestratorMode !== "off")) throw new Error("统一协作模式配置无效，原文件未改动");
+    if (parsed.policyVersion === 2 && (!["on", "off"].includes(parsed.swarmMode) || (parsed.orchestratorMode !== undefined && parsed.orchestratorMode !== "off"))) throw new Error("统一协作模式配置无效，原文件未改动");
     return { config: normalizeOrchestrationConfig(parsed), raw, revision: crypto.createHash("sha256").update(raw).digest("hex") };
   }
   function getOrchestrationConfig() { return readOrchestrationSnapshot().config; }
@@ -2309,7 +2279,7 @@ function createSubagentsManager(opts = {}) {
   }
   function buildProjectOrchestrationDirective(effectiveSwarmMode) {
     const base = buildOrchestrationDirective(
-      { policyVersion: 2, orchestratorMode: "off", swarmMode: effectiveSwarmMode, strictCommanderOnly: effectiveSwarmMode === "on" },
+      { policyVersion: 2, swarmMode: effectiveSwarmMode, strictCommanderOnly: effectiveSwarmMode === "on" },
       { useCustomTemplate: false }
     );
     const note = "项目级覆盖：本项目总指挥模式为 " + effectiveSwarmMode + "（项目 AGENTS.md 托管块）。\n";
@@ -2332,7 +2302,7 @@ function createSubagentsManager(opts = {}) {
   }
   function syncOrchestrationDirectiveToHostsRaw(args = {}) {
     const cfg = args.configOverride ? normalizeOrchestrationConfig(args.configOverride) : getOrchestrationConfig();
-    if (cfg.policyVersion !== 2 || cfg.orchestratorMode !== "off" || !["on", "off"].includes(cfg.swarmMode)) throw new Error("旧编排指引已退役，请先明确选择统一协作模式");
+    if (cfg.policyVersion !== 2 || (cfg.orchestratorMode && cfg.orchestratorMode !== "off") || !["on", "off"].includes(cfg.swarmMode)) throw new Error("旧编排指引已退役，请先明确选择统一协作模式");
     const active = cfg.swarmMode === "on";
     let directive = typeof args._plannedDirective === "string" ? args._plannedDirective : null;
     if (!args.journal) {
@@ -2562,6 +2532,16 @@ function createSubagentsManager(opts = {}) {
     const transactionLock = path.join(hubDir, ".orchestration-mode.lock");
     acquireT3HubLock(transactionLock);
     try {
+    const assertNoRetiredOrchestratorMode = (obj) => {
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+      if (Object.prototype.hasOwnProperty.call(obj, "orchestratorMode") && obj.orchestratorMode !== undefined && obj.orchestratorMode !== "off") {
+        throw new Error("请选择常规协作或总指挥模式");
+      }
+    };
+    assertNoRetiredOrchestratorMode(patch);
+    assertNoRetiredOrchestratorMode(patch?.config);
+    assertNoRetiredOrchestratorMode(patch?.patch);
+    assertNoRetiredOrchestratorMode(opts);
     // Project orchestration override branch (does not touch global config).
     const hasPatchScope = Boolean(patch && Object.prototype.hasOwnProperty.call(patch, "scope") && patch.scope !== undefined);
     const hasOptsScope = Boolean(opts && Object.prototype.hasOwnProperty.call(opts, "scope") && opts.scope !== undefined);
@@ -2651,7 +2631,7 @@ function createSubagentsManager(opts = {}) {
     const snapshot = readOrchestrationSnapshot(), current = snapshot.config;
     const globalExpectedRev = hasPatchRev ? patch.expectedRevision : opts?.expectedRevision;
     if (typeof globalExpectedRev !== "string" || globalExpectedRev !== snapshot.revision) throw new Error("协作模式已变更，请重新读取后再保存");
-    if (!["on", "off"].includes(patch.swarmMode) || patch.orchestratorMode && patch.orchestratorMode !== "off") throw new Error("请选择常规协作或总指挥模式");
+    if (!["on", "off"].includes(patch.swarmMode)) throw new Error("请选择常规协作或总指挥模式");
     const merged = { ...current, ...(patch || {}) };
     // Remove hostRulePaths/hosts from merged before persisting
     const hostRulePaths = opts.hostRulePaths || opts.hosts || opts.extraSyncPaths || merged.hostRulePaths || merged.hosts || null;
@@ -2660,8 +2640,9 @@ function createSubagentsManager(opts = {}) {
     delete merged.host;
     delete merged.expectedRevision;
     delete merged.scope;
+    delete merged.orchestratorMode;
+    delete merged.agyModels;
     merged.policyVersion = 2;
-    merged.orchestratorMode = "off";
     merged.strictCommanderOnly = merged.swarmMode === "on";
     // Also remove nested hostRulePaths key if present
     const normalized = normalizeOrchestrationConfig(merged);
@@ -3082,7 +3063,8 @@ function createSubagentsManager(opts = {}) {
   }
   function generateClaudeAgentContent(item) {
     const modelLine = item.model ? `\nmodel: ${yamlDoubleQuotedScalar(item.model)}` : "";
-    return `---\nname: ${yamlDoubleQuotedScalar(item.id)}\ndescription: ${yamlDoubleQuotedScalar(item.description || item.id)}${modelLine}\n${HUB_AGENT_MARKER}\n---\n\n${item.systemPrompt || ""}\n\n${memoryInstruction(item)}\n`;
+    const body = [String(item.systemPrompt || "").trim(), memoryInstruction(item)].filter(Boolean).join("\n\n");
+    return `---\nname: ${yamlDoubleQuotedScalar(item.id)}\ndescription: ${yamlDoubleQuotedScalar(item.description || item.id)}${modelLine}\n${HUB_AGENT_MARKER}\n---\n\n${body}\n`;
   }
 
   // Shared global rules are a bounded block inside each host's own file. The
@@ -3766,14 +3748,18 @@ function createSubagentsManager(opts = {}) {
       if (matches.length === 1) { item = matches[0]; break; }
     }
     if (!item && hints.length) {
-      const known = [...globals, ...projects, ...DEFAULT_SUBAGENTS, ...REVIEW_TIER_DEFAULTS];
-      const explicitUnavailable = hints.some(hint => known.some(entry => [entry.id, entry.name].some(value => {
-        const id = String(value || "").toLowerCase();
-        return id && (hint === id || hint.startsWith(id) && /^(?:\s*[·:：|/]|\s+-\s)/.test(hint.slice(id.length)));
-      })));
-      if (explicitUnavailable) return { ok: true, matched: false, explicitUnavailable: true, item: null, target: null, orchestration };
+      const knownIds = [
+        ...RETIRED_BUILTIN_SUBAGENT_IDS,
+        ...[...globals, ...projects, ...DEFAULT_SUBAGENTS, ...REVIEW_TIER_DEFAULTS].flatMap(entry => [entry.id, entry.name]),
+      ].map(value => String(value || "").toLowerCase()).filter(Boolean);
+      let requestedId = null;
+      for (const hint of hints) {
+        const hit = knownIds.find(id => hint === id || (hint.startsWith(id) && /^(?:\s*[·:：|/]|\s+-\s)/.test(hint.slice(id.length))));
+        if (hit) { requestedId = hit; break; }
+      }
+      if (requestedId) return { ok: true, matched: false, explicitUnavailable: true, requestedId, item: null, target: null, orchestration };
     }
-    const roleDefault = { research: "explorer", implementation: "worker", general: "default", design: "frontend", test: "qa", review: "code-review" };
+    const roleDefault = { research: "explorer", implementation: "worker", design: "frontend", test: "qa", review: "code-review" };
     if (!item && roleDefault[role] && (!hints.length || hints.length === 1 && hints[0] === String(role).toLowerCase())) item = items.find(i => i.id === roleDefault[role]);
     // A role fallback is safe only when it is unambiguous and no explicit identity was supplied.
     if (!item && !hints.length && role) {
@@ -3833,7 +3819,10 @@ module.exports = {
   createSubagentsManager,
   listModelCatalog,
   DEFAULT_SUBAGENTS,
+  RETIRED_BUILTIN_SUBAGENT_IDS,
   optionsForSubagent,
+  memoryInstruction,
+  subagentInstruction,
   resolveSubagentRoute: a => getDefaultSubagentsManager().resolveSubagentRoute(a),
   getDefaultSubagentsManager,
   listSubagents,

@@ -56,8 +56,9 @@ try {
   const hints = [input.clientRequestId, input.title].filter(x => typeof x === 'string' && x.trim());
   // Role can itself be an agent id; a generic role may select only a single route.
   let resolved = manager.resolveSubagentRoute({ idOrTitle: hints, role: input.role, projectRoot: payload.cwd || process.cwd() });
-  if (!resolved.matched && !resolved.explicitUnavailable && input.role) resolved = manager.resolveSubagentRoute({ idOrTitle: input.role, role: input.role, projectRoot: payload.cwd || process.cwd() });
-  if (!resolved.matched || (input.role && resolved.item?.role && input.role !== resolved.item.role)) process.exit(0);
+  if (resolved.explicitUnavailable) process.exit(0);
+  if (!resolved.matched && input.role) resolved = manager.resolveSubagentRoute({ idOrTitle: input.role, role: input.role, projectRoot: payload.cwd || process.cwd() });
+  if (resolved.explicitUnavailable || !resolved.matched || (input.role && resolved.item?.role && input.role !== resolved.item.role)) process.exit(0);
   const orch = resolved.orchestration && typeof resolved.orchestration === 'object' ? resolved.orchestration : { swarmMode: 'off', source: 'global' };
   // Hub route rewriting is opt-in. An effective off/auto mode must leave the
   // host's original delegate_task input and permission path entirely alone.
@@ -74,18 +75,31 @@ try {
     process.exit(0);
   }
   const oldOptions = optionsArray ? Object.fromEntries(rawOptions.map(entry => [entry.id, entry.value])) : { ...(rawOptions || {}) };
-  const changedProvider = Boolean(oldTarget.providerInstanceId && oldTarget.providerInstanceId !== resolved.target.providerInstanceId);
-  const changedModel = Boolean(oldTarget.model && oldTarget.model !== resolved.target.model);
+  const hasExplicitProvider = typeof oldTarget.providerInstanceId === 'string' && oldTarget.providerInstanceId.trim() !== '';
+  const hasExplicitModel = typeof oldTarget.model === 'string' && oldTarget.model.trim() !== '';
+  const changedProvider = hasExplicitProvider && oldTarget.providerInstanceId !== resolved.target.providerInstanceId;
+  const changedModel = hasExplicitModel && oldTarget.model !== resolved.target.model;
+  const driverMismatch = Boolean(oldTarget.driverKind && oldTarget.driverKind !== resolved.target.providerInstanceId);
   const unknownOptions = Object.keys(oldOptions).filter(key => !['reasoningEffort', 'thinking', 'thinking_level', 'effort'].includes(key));
-  if ((oldTarget.driverKind && oldTarget.providerInstanceId !== resolved.target.providerInstanceId) || ((changedProvider || changedModel) && unknownOptions.length)) {
+  if (driverMismatch || ((changedProvider || changedModel) && unknownOptions.length)) {
     console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: '目标含无法确认兼容性的 driver 或选项，已保留原派单；请确认后手动选择角色。' + orchNote, updatedInput: input } }));
     process.exit(0);
   }
-  for (const key of ['reasoningEffort', 'thinking', 'thinking_level', 'effort']) delete oldOptions[key];
-  const mergedOptions = { ...oldOptions, ...resolved.target.options };
-  const options = optionsArray ? Object.entries(mergedOptions).map(([id, value]) => ({ id, value })) : mergedOptions;
-  const nextTarget = { ...oldTarget, ...resolved.target, options };
-  if (!isDeepStrictEqual(input.target, nextTarget)) updated.target = nextTarget;
+  if ((!hasExplicitProvider || !hasExplicitModel) && !changedProvider && !changedModel) {
+    // Fill missing target fields and option keys only; never delete or overwrite explicit caller options.
+    const mergedOptions = { ...oldOptions };
+    for (const [key, value] of Object.entries(resolved.target.options || {})) {
+      if (!Object.prototype.hasOwnProperty.call(mergedOptions, key)) mergedOptions[key] = value;
+    }
+    const options = optionsArray ? Object.entries(mergedOptions).map(([id, value]) => ({ id, value })) : mergedOptions;
+    const nextTarget = {
+      ...oldTarget,
+      ...(hasExplicitProvider ? {} : { providerInstanceId: resolved.target.providerInstanceId }),
+      ...(hasExplicitModel ? {} : { model: resolved.target.model }),
+      options,
+    };
+    if (!isDeepStrictEqual(input.target, nextTarget)) updated.target = nextTarget;
+  }
   // T3's delegate_task schema calls the task text `task`. Do not guess another
   // field when it is absent. Replace only our complete, leading block so a
   // second hook pass is idempotent and a changed prompt takes effect.
@@ -93,20 +107,24 @@ try {
   const end = '<!-- t3-hub-subagent-prompt:end -->';
   const instruction = String(resolved.instruction || '').trim();
   let warning = '';
-  if (typeof input.task !== 'string' || !input.task.trim()) warning = '未识别到非空 task 字符串，未注入角色提示词。';
-  else if (!instruction || instruction.includes(start) || instruction.includes(end)) warning = '角色提示词包含无效标记或为空，未注入任务。';
-  if (typeof input.task === 'string' && input.task.trim() && instruction && !instruction.includes(start) && !instruction.includes(end)) {
-    let original = input.task;
-    if (original.startsWith(start + '\n')) {
-      const endIndex = original.indexOf('\n' + end + '\n\n', start.length);
-      if (endIndex >= 0) original = original.slice(endIndex + end.length + 3);
-      else original = null; // An incomplete foreign/user block is not ours to rewrite.
+  if (instruction) {
+    if (instruction.includes(start) || instruction.includes(end)) {
+      warning = '角色提示词包含无效标记，未注入任务。';
+    } else if (typeof input.task !== 'string' || !input.task.trim()) {
+      if (!isDeepStrictEqual(updated, input)) warning = '未识别到非空 task 字符串，未注入角色提示词。';
+    } else {
+      let original = input.task;
+      if (original.startsWith(start + '\n')) {
+        const endIndex = original.indexOf('\n' + end + '\n\n', start.length);
+        if (endIndex >= 0) original = original.slice(endIndex + end.length + 3);
+        else original = null; // An incomplete foreign/user block is not ours to rewrite.
+      }
+      if (original !== null) {
+        const candidate = start + '\n' + instruction + '\n' + end + '\n\n' + original;
+        if (candidate.length <= 120000) updated.task = candidate;
+        else warning = '任务加上该角色提示词会超过 120000 字符，未添加提示词；请缩短提示词或任务。';
+      } else warning = '任务开头的角色提示标记不完整，未更改任务文字。';
     }
-    if (original !== null) {
-      const candidate = start + '\n' + instruction + '\n' + end + '\n\n' + original;
-      if (candidate.length <= 120000) updated.task = candidate;
-      else warning = '任务加上该角色提示词会超过 120000 字符，未添加提示词；请缩短提示词或任务。';
-    } else warning = '任务开头的角色提示标记不完整，未更改任务文字。';
   }
   if (isDeepStrictEqual(updated, input) && !warning) process.exit(0);
   console.log(JSON.stringify({ hookSpecificOutput: {

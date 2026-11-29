@@ -219,8 +219,8 @@ test("all composite markers and multi-skill bundles are separated from standalon
   const bundle = path.join(f.hubDir, "plugins", "multi"); skill(path.join(bundle, "skills", "a")); skill(path.join(bundle, "skills", "b"));
   skill(path.join(f.homeDir, ".agents", "skills", "standalone"));
   const { skills, manager } = managers(f);
-  // Hub v3 增量：内置市场目录新增 6 条（universal + 5 原生）与扫描合并，故总数 9 -> 15
-  assert.equal(manager.listPlugins().items.length, 15);
+  // PR 2B: 清除 6 个虚假占位包后仅保留 1 个真实内置 t3-memory-vault + 8 个扫描到的复合插件
+  assert.equal(manager.listPlugins().items.length, 9);
   assert.deepEqual(skills.listAssets({}).items.map(x => x.id), ["standalone"]);
   const bundled = skills.listAssets({ includePluginBundled: true }).items.filter(x => x.id !== "standalone");
   assert.equal(bundled.length, 9); assert.ok(bundled.every(x => x.fromCompositePlugin));

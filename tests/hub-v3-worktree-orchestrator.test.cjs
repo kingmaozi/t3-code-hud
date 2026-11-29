@@ -240,39 +240,35 @@ describe("ensureProjectMemoryLink", () => {
   });
 });
 
-describe("hub-subagents orchestration Carbon/Argon + /swarm", () => {
-  it("persists config, 7-role override, idempotent directive and cleanup", () => {
+describe("hub-subagents orchestration 5-role defaults + retired v1 cleanup", () => {
+  it("persists clean v2 config, 5-role override, idempotent directive and fail-closed v1 rejection", () => {
     const subHome = path.join(tmpRoot, "sub-home");
     const subHub = path.join(subHome, ".t3", "hub");
     fs.mkdirSync(subHub, { recursive: true });
     const mgr = createSubagentsManager({ homeDir: subHome, hubDir: subHub });
-    // default config
+    // default config (retired orchestratorMode/agyModels omitted)
     const def = mgr.getOrchestrationConfig();
-    assert.equal(def.orchestratorMode, "off");
+    assert.equal(def.orchestratorMode, undefined);
+    assert.equal(def.agyModels, undefined);
     assert.equal(def.swarmMode, "auto");
     assert.equal(def.maxParallelAgents, 6);
-    assert.ok(def.agyModels.carbon);
-    assert.equal(def.agyModels.carbon.id, "gemini-4-carbon");
-    assert.equal(def.agyModels.carbon.label, "Orchestrator (Carbon)");
-    assert.equal(def.agyModels.carbon.badge, "New");
-    assert.equal(def.agyModels.argon.id, "gemini-4-argon");
 
-    // 7 role defaults
+    // 5 core role defaults
     const list = mgr.listSubagents({});
     const ids = list.globalItems.map((i) => i.id).sort();
-    assert.deepEqual(ids, ["code-review", "default", "explorer", "frontend", "qa", "review-fast", "review-pro", "worker", "worker-pro"]);
+    assert.deepEqual(ids, ["code-review", "explorer", "frontend", "qa", "worker"]);
     const explorer = list.globalItems.find((i) => i.id === "explorer");
     assert.equal(explorer.providerInstanceId, "muse");
     assert.equal(explorer.model, "muse-ember-1.0");
     assert.equal(explorer.effort, "max");
-    const workerPro = list.globalItems.find((i) => i.id === "worker-pro");
-    assert.equal(workerPro.providerInstanceId, "codex");
-    assert.equal(workerPro.model, "gpt-6-astra");
-    assert.equal(workerPro.effort, "xhigh");
+    const frontend = list.globalItems.find((i) => i.id === "frontend");
+    assert.equal(frontend.providerInstanceId, "antigravity");
+    assert.equal(frontend.model, "gemini-4-neon");
+    assert.equal(frontend.effort, "high");
     const codeReview = list.globalItems.find((i) => i.id === "code-review");
     assert.equal(codeReview.providerInstanceId, "codex");
-    assert.equal(codeReview.model, "gpt-6.1-terra");
-    assert.equal(codeReview.effort, "max");
+    assert.equal(codeReview.model, "gpt-6.2-sol");
+    assert.equal(codeReview.effort, "high");
 
     // Custom override for one role
     mgr.saveSubagent({ scope: "global", item: { id: "explorer", role: "research", providerInstanceId: "codex", model: "gpt-6.1-sol", effort: "high", description: "custom explorer", systemPrompt: "custom", enabled: true } });
@@ -282,8 +278,6 @@ describe("hub-subagents orchestration Carbon/Argon + /swarm", () => {
     const route = mgr.resolveSubagentRoute({ idOrTitle: "explorer", projectRoot: wt.mainRoot });
     assert.equal(route.matched, true);
     assert.equal(route.target.model, "gpt-6.1-sol");
-    // Reset explorer to default for later? Not needed; restore default via delete reset?
-    // Keep override for further asserts but clean later not required.
     mgr.saveSubagent({ scope: "global", item: { id: "explorer", role: "research", providerInstanceId: "muse", model: "muse-ember-1.0", effort: "max", description: "只读阅读、查找代码、梳理调用链与排查故障证据，不修改代码", systemPrompt: "你作为只读调查子代理（explorer），专注于阅读源码、检索调用链、核查日志与配置证据。严格只读，不修改业务代码；汇报时明确区分“已确认事实”与“待验证假设”。", enabled: true } });
 
     // Legacy commander/swarm can be read but cannot be reactivated.
@@ -294,13 +288,16 @@ describe("hub-subagents orchestration Carbon/Argon + /swarm", () => {
     assert.throws(() => mgr.updateOrchestrationConfig({ orchestratorMode: "carbon", swarmMode: "on", expectedRevision: rev }, { hostRulePaths: [fakeAgents] }), /请选择/);
     assert.equal(fs.readFileSync(fakeAgents, "utf8"), original);
     assert.throws(() => mgr.updateOrchestrationConfig({ orchestratorMode: "argon", swarmMode: "on", expectedRevision: rev }, { hostRulePaths: [fakeAgents] }), /请选择/);
-    for (const mode of ["swarm", "carbon", "argon", "plan"]) {
+    for (const mode of ["swarm", "plan"]) {
       const prompt = mgr.buildSlashCommandPrompt(mode);
       assert.match(prompt, /角色/);
       assert.doesNotMatch(prompt, /严禁亲自改业务代码/);
     }
     const disabled = mgr.updateOrchestrationConfig({ orchestratorMode: "off", swarmMode: "off", expectedRevision: rev }, { hostRulePaths: [fakeAgents] });
     assert.equal(disabled.ok, true);
+    const savedCfg = JSON.parse(fs.readFileSync(path.join(subHub, "orchestration-config.json"), "utf8"));
+    assert.equal(Object.hasOwn(savedCfg, "orchestratorMode"), false);
+    assert.equal(Object.hasOwn(savedCfg, "agyModels"), false);
     assert.ok(fs.readFileSync(fakeAgents, "utf8").startsWith(original));
     assert.match(fs.readFileSync(fakeAgents, "utf8"), /常规协作/);
 
