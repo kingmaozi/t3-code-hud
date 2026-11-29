@@ -153,7 +153,7 @@ test("first list in an empty home is read-only and does not report default guard
 
   const result = manager.listHooks();
 
-  for (const id of ["memory-stop-guard", "subagent-route-guard"]) {
+  for (const id of ["memory-stop-guard", "subagent-route-guard", "secret-commit-guard", "js-syntax-postcheck"]) {
     const item = result.items.find(entry => entry.id === id);
     assert.equal(item.scope, "off");
     assert.equal(item.enabled, false);

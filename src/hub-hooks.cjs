@@ -54,8 +54,8 @@ function validateHook(item) {
 function createHooksManager({ homeDir = process.env.HOME || os.homedir(), hubDir = process.env.T3_HUB_DIR || path.join(homeDir, ".t3", "hub"), binDir = path.join(homeDir, ".t3", "bin") } = {}) {
   const statePath = path.join(hubDir, "hooks-state.json");
   const defaults = [
-    { id: "memory-stop-guard", title: "收尾再记忆守门员 (热缓存防漏记)", events: ["Stop", "SubagentStop"], command: `node ${quotePath(path.join(binDir, "memory-stop-hook.mjs"))}`, scope: "global" },
-    { id: "subagent-route-guard", title: "子智能体配置实时生效拦截器", events: ["PreToolUse"], matcher: ".*delegate_task.*", command: `node ${quotePath(path.join(binDir, "subagent-route-guard.mjs"))}`, scope: "global" },
+    { id: "memory-stop-guard", title: "收尾再记忆守门员 (热缓存防漏记)", events: ["Stop", "SubagentStop"], command: `node ${quotePath(path.join(binDir, "memory-stop-hook.mjs"))}`, scope: "off" },
+    { id: "subagent-route-guard", title: "子智能体配置实时生效拦截器", events: ["PreToolUse"], matcher: ".*delegate_task.*", command: `node ${quotePath(path.join(binDir, "subagent-route-guard.mjs"))}`, scope: "off" },
     { id: "secret-commit-guard", title: "敏感文件提交守门员", events: ["PreToolUse"], matcher: "Bash", command: `node ${quotePath(__filename)} --builtin secret`, scope: "off" },
     { id: "js-syntax-postcheck", title: "JavaScript 编辑后语法检查", events: ["PostToolUse"], matcher: "Write|Edit", command: `node ${quotePath(__filename)} --builtin syntax`, scope: "off" },
   ].map(h => ({ ...h, builtin: true, readonly: false, source: "hub" }));
@@ -358,8 +358,81 @@ async function runBuiltin(kind) {
   if (kind === "secret") {
     const command = input.command || "";
     if (!/\bgit\b[\s\S]*\b(?:add|commit)\b/.test(command)) return;
-    const secret = p => /(?:^|[\/\\])(?:\.env(?:\.[^\/\\]+)?|keys\.env|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.[^\/\\]+)?|[^\/\\]*\.(?:pem|key|p12|pfx))$/i.test(p);
-    const privateKey = text => /-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----/.test(text);
+    const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+    const MAX_FIXTURE_INSPECT_BYTES = 1024 * 1024;
+    const TEST_FIXTURE_DIRS = new Set(["tests", "test", "fixtures", "__fixtures__", "__tests__"]);
+    const baseName = p => (process.platform === "win32" ? path.win32.basename(String(p || "")) : path.posix.basename(String(p || "")));
+    const isAlwaysSecretName = p => /^(?:\.env(?:\..+)?|keys\.env|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..+)?|.*\.(?:p12|pfx))$/i.test(baseName(p));
+    const isPemOrKeyName = p => /\.(?:pem|key)$/i.test(baseName(p));
+    const privateKey = text => /-----BEGIN (?:[A-Z0-9-]+ ){0,3}PRIVATE KEY-----/.test(text);
+    const hasBinaryOrControlChar = text => /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(text);
+    const isCleanFixtureBuffer = buf => {
+      if (!Buffer.isBuffer(buf) || buf.length > MAX_FIXTURE_INSPECT_BYTES) return false;
+      if (buf.includes(0)) return false;
+      let decoded;
+      try { decoded = STRICT_UTF8_DECODER.decode(buf); } catch { return false; }
+      if (hasBinaryOrControlChar(decoded)) return false;
+      return !privateKey(decoded);
+    };
+    const readWorktreeFull = (baseDir, targetPath) => {
+      let fd = null;
+      try {
+        const file = path.resolve(baseDir, targetPath);
+        const st = fs.lstatSync(file);
+        if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_FIXTURE_INSPECT_BYTES) return null;
+        fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+        const opened = fs.fstatSync(fd);
+        if (!opened.isFile() || opened.dev !== st.dev || opened.ino !== st.ino || opened.size > MAX_FIXTURE_INSPECT_BYTES) return null;
+        const buf = Buffer.allocUnsafe(opened.size);
+        let total = 0;
+        while (total < opened.size) {
+          const n = fs.readSync(fd, buf, total, opened.size - total, total);
+          if (n <= 0) break;
+          total += n;
+        }
+        const extra = Buffer.allocUnsafe(1);
+        if (fs.readSync(fd, extra, 0, 1, total) > 0) return null;
+        return buf.subarray(0, total);
+      } catch {
+        return null;
+      } finally {
+        if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+      }
+    };
+    const readWorktreePrefixText = (baseDir, targetPath) => {
+      let fd = null;
+      try {
+        const file = path.resolve(baseDir, targetPath);
+        if (!fs.statSync(file).isFile()) return null;
+        fd = fs.openSync(file, "r");
+        const buffer = Buffer.alloc(65536);
+        return buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0)).toString();
+      } catch {
+        return null;
+      } finally {
+        if (fd !== null) { try { fs.closeSync(fd); } catch {} }
+      }
+    };
+    const readStagedFull = (gitDir, name) => {
+      try {
+        const buf = execFileSync("git", ["-C", gitDir, "show", ":" + name], {
+          encoding: "buffer",
+          timeout: 1000,
+          maxBuffer: MAX_FIXTURE_INSPECT_BYTES + 1,
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        return Buffer.isBuffer(buf) && buf.length <= MAX_FIXTURE_INSPECT_BYTES ? buf : null;
+      } catch {
+        return null;
+      }
+    };
+    const hasFixtureDirSegment = (rel, usePosixSep) => {
+      if (!rel || rel === ".") return false;
+      const parts = usePosixSep ? rel.split("/") : (process.platform === "win32" ? rel.split(/[\/\\]/) : rel.split("/"));
+      if (parts.length < 2) return false;
+      if (parts.some(seg => seg === "..")) return false;
+      return parts.slice(0, -1).some(seg => TEST_FIXTURE_DIRS.has(seg));
+    };
     const tokens = (command.match(/"[^"]*"|'[^']*'|&&|\|\||[;&|]|[^\s;&|]+/g) || []).map(s => s.replace(/^["']|["']$/g, ""));
     let workingDir = cwd, blocked = false;
     const segments = [[]];
@@ -381,32 +454,92 @@ async function runBuiltin(kind) {
       const gitNames = gitArgs => {
         try { return execFileSync("git", ["-C", gitCwd, ...gitArgs], { encoding: "utf8", timeout: 1000, maxBuffer: 2 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean); } catch { return []; }
       };
+      let repoRoot;
+      const getRepoRoot = () => {
+        if (repoRoot === undefined) {
+          try {
+            const rawRoot = execFileSync("git", ["-C", gitCwd, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+            repoRoot = rawRoot ? fs.realpathSync(rawRoot) : "";
+          } catch { repoRoot = ""; }
+        }
+        return repoRoot;
+      };
+      const isFixtureCandidate = (p, repoRelativeAlready = false) => {
+        const root = getRepoRoot();
+        if (!root) return false;
+        if (isAlwaysSecretName(p) || !isPemOrKeyName(p)) return false;
+        if (repoRelativeAlready) {
+          const normalized = path.posix.normalize(String(p || ""));
+          if (!normalized || normalized.startsWith("..") || path.posix.isAbsolute(normalized)) return false;
+          return hasFixtureDirSegment(normalized, true);
+        }
+        let resolvedCwd;
+        try { resolvedCwd = fs.realpathSync(gitCwd); } catch { return false; }
+        let abs = path.resolve(resolvedCwd, p);
+        if (path.isAbsolute(p)) {
+          try { abs = fs.realpathSync(p); }
+          catch {
+            try { abs = path.join(fs.realpathSync(path.dirname(p)), path.basename(p)); } catch { return false; }
+          }
+        }
+        const rel = path.relative(root, abs);
+        if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+        return hasFixtureDirSegment(rel, false);
+      };
       const staged = gitNames(["diff", "--cached", "--name-only", "-z"]);
+      const stagedSet = new Set(staged);
+      const isCommitAll = operation === "commit" && args.some(a => a === "--all" || /^-[^-]*a/.test(a));
+      const unstaged = isCommitAll ? gitNames(["diff", "--name-only", "-z"]) : [];
       let candidates = staged;
       if (operation === "add") {
         let afterDash = false;
         const specs = args.filter(a => { if (a === "--") { afterDash = true; return false; } return afterDash || !a.startsWith("-"); });
         candidates = gitNames(["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ...specs]);
-        if (specs.some(secret)) blocked = true;
-      } else if (args.some(a => a === "--all" || /^-[^-]*a/.test(a))) {
-        candidates = [...staged, ...gitNames(["diff", "--name-only", "-z"])];
+        for (const spec of specs) {
+          if (isAlwaysSecretName(spec)) { blocked = true; break; }
+          if (isPemOrKeyName(spec)) {
+            if (!isFixtureCandidate(spec, false) || !isCleanFixtureBuffer(readWorktreeFull(gitCwd, spec))) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+        if (blocked) break;
+      } else if (isCommitAll) {
+        candidates = [...new Set([...staged, ...unstaged])];
       }
       for (const name of candidates) {
-        if (secret(name)) { blocked = true; break; }
-        // Also recognize a PEM private key disguised under an ordinary filename.
-        if (operation === "commit" && staged.includes(name)) {
-          try {
-            const content = execFileSync("git", ["-C", gitCwd, "show", ":" + name], { encoding: "utf8", timeout: 1000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
-            if (privateKey(content)) { blocked = true; break; }
-          } catch {}
+        if (isAlwaysSecretName(name)) { blocked = true; break; }
+        const pemOrKey = isPemOrKeyName(name);
+        const fixtureCandidate = pemOrKey ? isFixtureCandidate(name, operation !== "add") : false;
+        if (pemOrKey && !fixtureCandidate) { blocked = true; break; }
+        if (operation === "commit") {
+          if (stagedSet.has(name)) {
+            if (fixtureCandidate) {
+              if (!isCleanFixtureBuffer(readStagedFull(gitCwd, name))) { blocked = true; break; }
+            } else {
+              try {
+                const content = execFileSync("git", ["-C", gitCwd, "show", ":" + name], { encoding: "utf8", timeout: 1000, maxBuffer: 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+                if (privateKey(content)) { blocked = true; break; }
+              } catch {}
+            }
+          }
+          if (isCommitAll) {
+            const root = getRepoRoot();
+            if (fixtureCandidate) {
+              if (!root || !isCleanFixtureBuffer(readWorktreeFull(root, name))) { blocked = true; break; }
+            } else {
+              const worktreeText = readWorktreePrefixText(root || gitCwd, name);
+              if (worktreeText !== null && privateKey(worktreeText)) { blocked = true; break; }
+            }
+          }
         } else {
-          let fd;
-          try {
-            const file = path.resolve(gitCwd, name);
-            if (!fs.statSync(file).isFile()) continue;
-            fd = fs.openSync(file, "r"); const buffer = Buffer.alloc(65536);
-            if (privateKey(buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, 0)).toString())) { blocked = true; break; }
-          } catch {} finally { if (fd != null) fs.closeSync(fd); }
+          if (fixtureCandidate) {
+            if (!isCleanFixtureBuffer(readWorktreeFull(gitCwd, name))) { blocked = true; break; }
+          } else {
+            const worktreeText = readWorktreePrefixText(gitCwd, name);
+            if (worktreeText !== null && privateKey(worktreeText)) { blocked = true; break; }
+          }
         }
       }
       if (blocked) break;

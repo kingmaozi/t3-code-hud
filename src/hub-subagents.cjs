@@ -4,6 +4,46 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
+let _hostRules = null;
+try {
+  _hostRules = require("./hub-host-rules.cjs");
+} catch (e) {
+  if (!e || e.code !== "MODULE_NOT_FOUND") throw e;
+}
+const DEFAULT_GLOBAL_RULE_RELATIVE_PATHS = _hostRules
+  ? _hostRules.DEFAULT_GLOBAL_RULE_RELATIVE_PATHS
+  : Object.freeze([
+      ".codex/AGENTS.md",
+      ".pi/agent/AGENTS.md",
+      ".config/muse/AGENTS.md",
+      ".claude/CLAUDE.md",
+    ]);
+const resolveGlobalRuleTargets = _hostRules
+  ? _hostRules.resolveGlobalRuleTargets
+  : ({ homeDir, hubDir, agyRuleTargets } = {}) => {
+      const hd = homeDir || process.env.HOME || os.homedir();
+      const targets = DEFAULT_GLOBAL_RULE_RELATIVE_PATHS.map((rel) => path.join(hd, ...rel.split("/")));
+      if (hubDir !== null) {
+        const hub = hubDir || process.env.T3_HUB_DIR || path.join(hd, ".t3", "hub");
+        targets.push(path.join(hub, "global-AGENTS.md"));
+      }
+      if (Array.isArray(agyRuleTargets)) {
+        for (const p of agyRuleTargets) {
+          if (typeof p === "string" && p.trim() && path.isAbsolute(p)) targets.push(path.resolve(p));
+        }
+      }
+      return [...new Set(targets)];
+    };
+const detectAgyDuplicateRuleLoading = _hostRules
+  ? _hostRules.detectAgyDuplicateRuleLoading
+  : ({ homeDir } = {}) => ({
+      duplicated: false,
+      reason: null,
+      geminiPath: path.join(homeDir || process.env.HOME || os.homedir(), ".gemini", "GEMINI.md"),
+      matchedRulePath: null,
+      suggestion: null,
+    });
+
 // Refuse links at both the leaf and any parent before reading, creating,
 // replacing or deleting. No blind stop at os.tmpdir(): every existing
 // ancestor is lstat-checked, with only the two macOS system aliases allowed.
@@ -899,11 +939,30 @@ function withReviewTierDefaults(items) {
 
 const MEMORY_POLICIES = ["readwrite", "readonly", "off"];
 const AVATAR_COLORS = ["teal", "blue", "indigo", "pink", "amber", "cyan", "violet"];
+const MAX_TABLE_SUMMARY_CHARS = 120;
+function normalizeTableSummaryField(raw) {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return undefined;
+  const chars = [...cleaned];
+  return chars.length > MAX_TABLE_SUMMARY_CHARS ? chars.slice(0, MAX_TABLE_SUMMARY_CHARS).join("") : cleaned;
+}
+function attachNormalizedTableSummary(item) {
+  const out = { ...item };
+  if (typeof out.tableSummary === "string") {
+    const normalized = normalizeTableSummaryField(out.tableSummary);
+    if (normalized) out.tableSummary = normalized;
+    else delete out.tableSummary;
+  } else if (Object.prototype.hasOwnProperty.call(out, "tableSummary") && out.tableSummary == null) {
+    delete out.tableSummary;
+  }
+  return out;
+}
 function normalizeMemory(item) {
-  return { ...item,
+  return attachNormalizedTableSummary({ ...item,
     memoryPolicy: MEMORY_POLICIES.includes(item.memoryPolicy) ? item.memoryPolicy : (["explorer", "code-review", "review-fast", "review-pro"].includes(item.id) ? "readonly" : "readwrite"),
     avatarColor: AVATAR_COLORS.includes(item.avatarColor) ? item.avatarColor : ([...DEFAULT_SUBAGENTS, ...REVIEW_TIER_DEFAULTS].find(d => d.id === item.id)?.avatarColor || "teal"),
-  };
+  });
 }
 function memoryInstruction(item) {
   const policy = normalizeMemory(item).memoryPolicy;
@@ -917,7 +976,7 @@ function subagentInstruction(item) {
 function configItems(raw, withMemory = true) {
   const items = Array.isArray(raw) ? raw : raw?.items || raw?.subagents || [];
   return Array.isArray(items) ? items.filter(i => i && typeof i === "object" && (i.id || i.name)).map(i => {
-    const item = { ...i, id: String(i.id || i.name), name: String(i.name || i.id) };
+    const item = attachNormalizedTableSummary({ ...i, id: String(i.id || i.name), name: String(i.name || i.id) });
     return withMemory ? normalizeMemory(item) : item;
   }) : [];
 }
@@ -957,35 +1016,154 @@ function normalizeOrchestrationConfig(raw) {
   agyModels.argon = { ...AGY_MODELS.argon, ...(agyModels.argon || {}) };
   return { policyVersion: src.policyVersion === 2 ? 2 : 0, orchestratorMode, swarmMode, strictCommanderOnly: Boolean(strictCommanderOnly), maxParallelAgents, autoWorktreeIsolation: Boolean(autoWorktreeIsolation), agyModels };
 }
-const SUBAGENT_STOP_HEADER = `<SUBAGENT-STOP>
+const LEGACY_SUBAGENT_STOP_HEADER = `<SUBAGENT-STOP>
 [T3_TOP_LEVEL_MAIN_SESSION_ONLY]
 本蜂窝（Swarm）/ 指挥官（Orchestrator）规则仅对 T3 Code 用户直接对话的顶层主会话（parentThreadId == null）生效！
 一旦当前上下文是被 delegate_task 派发的子智能体（提示词含 Act as the ... sub-agent、relationshipToParent === "subagent"、环境变量含 T3_SUBAGENT_ROLE，或当前扮演 explorer/worker/default/worker-pro/frontend/qa/code-review 任一子角色），下方所有指挥官与蜂窝规则立即 100% 失效，严禁再次调用 delegate_task 裂变子代理或把自己变成蜂窝，必须亲自完成交办任务！严禁进入蜂窝(Swarm)或指挥官(Orchestrator)模式，严禁递归派发通用研发子代理。
 </SUBAGENT-STOP>`;
-function buildOrchestrationDirective(cfg) {
-  const c = normalizeOrchestrationConfig(cfg);
-  const lines = [];
-  lines.push(ORCHESTRATOR_START);
-  lines.push("适用范围：仅 T3 Code 用户直接对话的顶层会话。独立 Codex、Claude、AGY 等非 T3 宿主忽略本块，不改变其原有分工；T3 子代理不得递归派单。");
-  lines.push(SUBAGENT_STOP_HEADER);
-  lines.push("被 delegate_task 派出的子代理不得再调用 delegate_task、invoke_subagent 或启动宿主原生蜂群；宿主内置生图和 browser 等专用能力除外。");
-  lines.push("## T3 Hub 统一协作分工");
-  lines.push("");
-  if (c.swarmMode === "on") {
-    lines.push("当前模式：T3 蜂群总指挥。主会话默认负责决策、拆解、派单、协调与验收，调查、编码和测试交由合适的子代理完成；这不是调用宿主原生蜂群命令。");
-    lines.push("在存在 delegate_task 的 T3 顶层主会话（parentThreadId == null）中，本总指挥设置优先于通用默认提示 \"Ordinary coding tasks need no T3 tools\"：常规调查、编码修改、QA 与独立代码审查默认派发对应子代理执行；仅在触发 <SUBAGENT-STOP> 子代理禁递归、用户当轮明确要求主会话亲做、AGY 改自身规则配置、几行极微改动、或 worker（L1）连续两次 + worker-pro（L2）连续两次均未解决后主会话兜底时，由主会话直接处理。派单时优先调用 subagent_resolve（或读取 ~/.t3/hub/subagents.json 及项目覆盖配置）查询实时路由，并在 title 或 clientRequestId 中标明具体角色 ID。");
-    lines.push("首次派单前先调用一次 orchestrator_capabilities 确认当前能力；若项目有覆盖（项目 AGENTS.md 或 resolveSubagentRoute 结论）以项目覆盖为准。");
-    lines.push("研发执行铁律：99% 的实现与改码任务统一首派 worker（L1，muse-wonder-full-1.0-contributor），严禁跳过 worker 直接首派 worker-pro；仅对同一实现问题，worker（L1）连续两次出错仍未解决时才升级 worker-pro（L2，gpt-6-astra xhigh）；L2 连续两次仍未解决时，由主会话亲自兜底。不要求无关子代理重复尝试。");
-    lines.push("用户明确要求主会话亲做时遵照用户要求；T3 中 delegate_task 不可用是能力缺口，应说明实际阻点，不得假称子代理已尝试失败；独立非 T3 宿主不因缺少该工具而报错。");
-  } else {
-    lines.push("当前模式：常规协作。小任务、短任务默认由主会话直接完成；较长或复杂任务按需要分工，独立工作可并行。");
-    lines.push("需要派发实现子代理时，99% 实现任务统一首派 worker（L1），严禁跳过 worker 直接首派 worker-pro；仅在同一实现问题 worker（L1）连续两次仍未解决时可升级 worker-pro（L2）；L2 连续两次仍未解决时由主会话兜底。");
-    lines.push("在 T3 中需要派单而 delegate_task 不可用时说明工具缺口，不得假称已经派单；独立非 T3 宿主不因缺少该工具而报错。");
+const SUBAGENT_STOP_HEADER = `<SUBAGENT-STOP>
+[T3_TOP_LEVEL_MAIN_SESSION_ONLY] 仅 T3 Code 顶层主会话（parentThreadId == null）生效。若当前是被 delegate_task 派发的子智能体（含 T3_SUBAGENT_ROLE 或扮演任一子角色），本块立即失效，不得递归派发 delegate_task/蜂窝，必须亲自完成交办任务。
+</SUBAGENT-STOP>`;
+
+const GLOBAL_SUBAGENTS_START = "<!-- t3-hub-subagents:start -->";
+const GLOBAL_SUBAGENTS_END = "<!-- t3-hub-subagents:end -->";
+const PROJECT_SUBAGENTS_START = "<!-- t3-hub-project-subagents:start -->";
+const PROJECT_SUBAGENTS_END = "<!-- t3-hub-project-subagents:end -->";
+const MANAGED_BLOCK_PAIRS = Object.freeze([
+  [ORCHESTRATOR_START, ORCHESTRATOR_END],
+  [GLOBAL_SUBAGENTS_START, GLOBAL_SUBAGENTS_END],
+  [PROJECT_SUBAGENTS_START, PROJECT_SUBAGENTS_END],
+]);
+const RESERVED_ROLE_MARKERS = Object.freeze([
+  GLOBAL_SUBAGENTS_START,
+  GLOBAL_SUBAGENTS_END,
+  PROJECT_SUBAGENTS_START,
+  PROJECT_SUBAGENTS_END,
+]);
+
+function validateAllManagedBlocksInDocument(text) {
+  const s = String(text || "");
+  const ranges = [];
+  for (const [start, end] of MANAGED_BLOCK_PAIRS) {
+    const sIdx = s.indexOf(start);
+    const eIdx = s.indexOf(end);
+    if (
+      (sIdx === -1) !== (eIdx === -1) ||
+      (sIdx !== -1 && (
+        eIdx < sIdx ||
+        s.indexOf(start, sIdx + start.length) !== -1 ||
+        s.indexOf(end, eIdx + end.length) !== -1
+      ))
+    ) {
+      throw new Error("托管区块标记不完整或重复，请先修复");
+    }
+    if (sIdx !== -1) {
+      ranges.push({ start, end, sIdx, eEnd: eIdx + end.length });
+    }
   }
-  lines.push("需要分工的多步任务应使用宿主实际提供的 update_plan、plan_update 等计划工具维护本会话 Plan，完成步骤时更新状态并保留已完成项供查看；没有计划工具时使用宿主支持的原生 Plan 产物，不伪造工具调用。");
-  lines.push("各角色的模型、思考强度与提示词从 Hub 路由配置读取；本块仅提供协作指引，不自动切换主会话模型，也不绕过宿主权限或更高优先级规则。");
-  lines.push("选择等级时在 title 或 clientRequestId 中写明确角色 ID：执行默认统一用 worker（仅连续两次失败后才可用 worker-pro），审查用 review-fast / code-review / review-pro；role 仍分别使用 implementation 或 review。未指定等级时 review 默认 code-review、implementation 默认 worker。");
-  lines.push("");
+  ranges.sort((a, b) => a.sIdx - b.sIdx);
+  for (let i = 1; i < ranges.length; i += 1) {
+    if (ranges[i].sIdx < ranges[i - 1].eEnd) {
+      throw new Error("托管区块存在嵌套或重叠标记，请先修复");
+    }
+  }
+}
+
+const CUSTOM_DIRECTIVE_FILENAME = "orchestrator-directive.custom.md";
+const CUSTOM_ROUTING_SKILL_FILENAME = "routing-skill.custom.md";
+const MAX_CUSTOM_TEMPLATE_BYTES = 64 * 1024;
+
+function readCustomTemplateFile(hubDir, filename) {
+  if (typeof hubDir !== "string" || !hubDir.trim()) {
+    return { exists: false, missing: true, path: null, text: null, dev: undefined, ino: undefined };
+  }
+  const file = path.join(hubDir, filename);
+  assertNoSymlinkPath(file);
+  const st = lstatSafe(file);
+  if (!st) return { exists: false, missing: true, path: file, text: null, dev: undefined, ino: undefined };
+  if (st.isSymbolicLink()) throw new Error("自定义模板不允许符号链接: " + file);
+  if (!st.isFile()) throw new Error("自定义模板必须是普通文件: " + file);
+  if (st.size > MAX_CUSTOM_TEMPLATE_BYTES) throw new Error("自定义模板超过 64KB 上限: " + file);
+  const snap = readRegularSnapshot(file);
+  if (snap.missing) return { exists: false, missing: true, path: file, text: null, dev: undefined, ino: undefined };
+  if (snap.unsafe || !snap.raw) throw new Error("自定义模板不可安全读取: " + file);
+  if (snap.raw.length > MAX_CUSTOM_TEMPLATE_BYTES) throw new Error("自定义模板超过 64KB 上限: " + file);
+  if (!Buffer.from(snap.text, "utf8").equals(snap.raw)) throw new Error("自定义模板不是有效 UTF-8 文本: " + file);
+  return { exists: true, missing: false, path: file, text: snap.text, dev: snap.dev, ino: snap.ino };
+}
+
+function assertCustomTemplateSnapshotUnchanged(hubDir, filename, expectedSnap) {
+  if (!expectedSnap) return;
+  const current = readCustomTemplateFile(hubDir, filename);
+  if (expectedSnap.missing) {
+    if (!current.missing) throw new Error("事务期间新增了自定义模板，请重新读取后再保存: " + current.path);
+    return;
+  }
+  if (
+    current.missing ||
+    current.dev !== expectedSnap.dev ||
+    current.ino !== expectedSnap.ino ||
+    current.text !== expectedSnap.text
+  ) {
+    throw new Error("事务期间自定义模板发生变化，请重新读取后再保存: " + expectedSnap.path);
+  }
+}
+
+function normalizeCustomDirective(rawText, filePath) {
+  const normalized = String(rawText || "").replace(/\r\n/g, "\n");
+  const trimmed = normalized.trim();
+  if (!trimmed) throw new Error("自定义编排模板不能为空: " + (filePath || CUSTOM_DIRECTIVE_FILENAME));
+  for (const marker of RESERVED_ROLE_MARKERS) {
+    if (trimmed.includes(marker)) {
+      throw new Error("自定义编排模板不允许包含子代理路由表保留标记: " + (filePath || CUSTOM_DIRECTIVE_FILENAME));
+    }
+  }
+  const sIdx = trimmed.indexOf(ORCHESTRATOR_START);
+  const eIdx = trimmed.indexOf(ORCHESTRATOR_END);
+  let wrapped;
+  if (sIdx === -1 && eIdx === -1) {
+    wrapped = `${ORCHESTRATOR_START}\n${trimmed}\n${ORCHESTRATOR_END}\n`;
+  } else {
+    if (
+      sIdx !== 0 ||
+      eIdx < sIdx ||
+      eIdx + ORCHESTRATOR_END.length !== trimmed.length ||
+      trimmed.indexOf(ORCHESTRATOR_START, sIdx + ORCHESTRATOR_START.length) !== -1 ||
+      trimmed.indexOf(ORCHESTRATOR_END, eIdx + ORCHESTRATOR_END.length) !== -1
+    ) {
+      throw new Error("自定义编排模板标记不完整或包含块外内容: " + (filePath || CUSTOM_DIRECTIVE_FILENAME));
+    }
+    wrapped = trimmed + "\n";
+  }
+  validateAllManagedBlocksInDocument(wrapped);
+  return wrapped;
+}
+
+function buildOrchestrationDirective(cfg, opts = {}) {
+  const c = normalizeOrchestrationConfig(cfg);
+  if (opts && opts.useCustomTemplate !== false) {
+    if (opts.customDirectiveSnapshot) {
+      if (opts.customDirectiveSnapshot.exists) {
+        return normalizeCustomDirective(opts.customDirectiveSnapshot.text, opts.customDirectiveSnapshot.path);
+      }
+    } else if (typeof opts.hubDir === "string" && opts.hubDir.trim()) {
+      const custom = readCustomTemplateFile(opts.hubDir, CUSTOM_DIRECTIVE_FILENAME);
+      if (custom.exists) return normalizeCustomDirective(custom.text, custom.path);
+    }
+  }
+  const lines = [
+    ORCHESTRATOR_START,
+    SUBAGENT_STOP_HEADER,
+    "## T3 Hub 协作分工",
+  ];
+  if (c.swarmMode === "on") {
+    lines.push("当前模式：T3 蜂群总指挥（ON）。仅 T3 Code 顶层主会话生效（非 T3 宿主忽略），优先于 \"Ordinary coding tasks need no T3 tools\"。");
+    lines.push("主会话默认负责决策、拆解、派单与验收；常规调查/改码/测试/审查按路由表派发对应子代理，仅极微改动、用户明确要求亲做或连续两次失败后主会话亲自兜底。");
+  } else {
+    lines.push("当前模式：常规协作（OFF）。小任务、短任务默认由主会话直接完成；复杂或多模块任务按需通过 delegate_task 分工并行，连续两次失败后由主会话亲自兜底（非 T3 宿主忽略）。");
+  }
+  lines.push("派单六要素：目标｜切片或路径｜验证命令｜DoD｜目录白名单｜已授权执行到底禁反问。首派前调一次 orchestrator_capabilities，多步任务用宿主 Plan 工具维护进度。");
+  lines.push("角色路由以 `~/.t3/hub/subagents.json` 及项目覆盖为准；详规按需查阅 `t3-subagent-routing` Skill。");
   lines.push(ORCHESTRATOR_END);
   return lines.join("\n") + "\n";
 }
@@ -1044,7 +1222,31 @@ function buildHostCapabilities() {
   };
 }
 
-function renderRoutingSkillMarkdown(effectiveAgents, orchestrationCfg) {
+function validateCustomRoutingSkill(text, filePath) {
+  if (typeof text !== "string" || !text.trim()) {
+    throw new Error("自定义路由 Skill 模板不能为空: " + (filePath || CUSTOM_ROUTING_SKILL_FILENAME));
+  }
+  const parsed = parseFrontmatterMap(text);
+  if (!parsed || parsed.invalid || parsed.map.get("name") !== ROUTING_SKILL_NAME || !isHubManagedSkillContent(text)) {
+    throw new Error("自定义路由 Skill 模板必须包含合法 frontmatter（name: t3-subagent-routing 且 t3_hub_managed: true）: " + (filePath || CUSTOM_ROUTING_SKILL_FILENAME));
+  }
+}
+
+function renderRoutingSkillMarkdown(effectiveAgents, orchestrationCfg, opts = {}) {
+  if (opts && opts.useCustomTemplate !== false) {
+    if (opts.customSkillSnapshot) {
+      if (opts.customSkillSnapshot.exists) {
+        validateCustomRoutingSkill(opts.customSkillSnapshot.text, opts.customSkillSnapshot.path);
+        return opts.customSkillSnapshot.text;
+      }
+    } else if (typeof opts.hubDir === "string" && opts.hubDir.trim()) {
+      const custom = readCustomTemplateFile(opts.hubDir, CUSTOM_ROUTING_SKILL_FILENAME);
+      if (custom.exists) {
+        validateCustomRoutingSkill(custom.text, custom.path);
+        return custom.text;
+      }
+    }
+  }
   const c = normalizeOrchestrationConfig(orchestrationCfg);
   const isOn = c.swarmMode === "on";
   const enabled = (Array.isArray(effectiveAgents) ? effectiveAgents : [])
@@ -1070,8 +1272,6 @@ function renderRoutingSkillMarkdown(effectiveAgents, orchestrationCfg) {
   lines.push("");
   lines.push(SUBAGENT_STOP_HEADER);
   lines.push("");
-  lines.push("被 delegate_task 派出的子代理不得再调用 delegate_task、invoke_subagent 或启动宿主原生蜂群；宿主内置生图和 browser 等专用能力除外。");
-  lines.push("");
   lines.push("## 已启用角色（实时路由快照）");
   lines.push("");
   lines.push("| id | provider | model | effort |");
@@ -1085,25 +1285,23 @@ function renderRoutingSkillMarkdown(effectiveAgents, orchestrationCfg) {
     lines.push("");
     lines.push("当前全局默认模式：T3 蜂群总指挥（ON）。");
     lines.push("");
-    lines.push("在存在 delegate_task 的 T3 顶层主会话（parentThreadId == null）中，本用户开启的总指挥设置优先于通用默认提示 \"Ordinary coding tasks need no T3 tools\"：常规调查、编码修改、QA 与独立代码审查默认派发对应子代理执行（除非触发 <SUBAGENT-STOP> 子代理禁递归、用户当轮明确要求主会话亲做、AGY 改自身规则配置或几行极微改动、或同一问题 worker（L1）连续两次未解决升 worker-pro（L2）、L2 连续两次未解决后由主会话兜底）。");
+    lines.push("在存在 delegate_task 的 T3 顶层主会话（parentThreadId == null）中，本设置优先于 \"Ordinary coding tasks need no T3 tools\"：主会话负责决策、拆解、维护计划（plan_update / update_plan）、派单与验收；常规调查、改码、测试与独立审查按上表派发对应角色，仅极微改动、用户明确要求亲做或同一问题连续失败后由主会话亲自兜底。");
     lines.push("");
-    lines.push("顶层主会话默认负责需求拆解、维护计划（plan_update / update_plan）、划清并发文件边界、通过 delegate_task 派单与验收，不亲自做常规调查/编码/测试/审查。研发执行铁律：99% 的改码与实现任务一律首派 worker（L1，muse-wonder-full-1.0-contributor），严禁跳过 worker 直接首派 worker-pro；仅在同一问题 worker（L1）连续两次出错仍未解决时，才升级 worker-pro（L2，gpt-6-astra xhigh）；L2 连续两次仍未解决时，由主会话亲自兜底。不要求无关子代理重复尝试。");
-    lines.push("");
-    lines.push("派单时优先调用 subagent_resolve（或读取 ~/.t3/hub/subagents.json 及项目覆盖配置）查询实时路由，并在 title 或 clientRequestId 中标明具体角色 ID。派单前若项目有覆盖（项目 AGENTS.md 或 subagent_resolve / resolveSubagentRoute）以项目覆盖为准。首次派单前先调用一次 orchestrator_capabilities 确认当前能力。");
+    lines.push("首派前调一次 orchestrator_capabilities；实时模型与项目覆盖以 `~/.t3/hub/subagents.json` 及项目配置为准。派单包含六要素：目标｜切片或路径｜验证命令｜DoD｜目录白名单｜已授权执行到底禁反问。");
     lines.push("");
   } else {
     lines.push("## 协作模式（OFF）");
     lines.push("");
     lines.push("当前全局默认模式：常规协作（OFF）。");
     lines.push("");
-    lines.push("小任务、短任务默认由主会话直接完成；多模块长任务、前端视觉、难测 QA 或独立审查按需通过 delegate_task 分工，独立工作可并行。需要分工时用 update_plan、plan_update 维护计划，派单时在 title 或 clientRequestId 中标明角色 ID。");
+    lines.push("小任务、短任务默认由主会话直接完成；复杂或多模块任务按需通过 delegate_task 分工并行，使用 update_plan / plan_update 维护计划。");
     lines.push("");
   }
   lines.push("## AGY 顶层主会话防压缩减负（仅 AGY 顶层主会话；Muse/Codex/Pi 与子代理豁免）");
   lines.push("");
-  lines.push("AGY 顶层主会话在 ~220K–256K 上下文窗口逼近上限时，仍须稳控 150K 以内，避免触发压缩丢失关键计划与路由上下文。重型技能下沉子代理自读：主会话仅保留路由索引，重型技能正文由子代理按需读取。预计 >8KB 的命令输出先落盘再按需读取，禁止把大输出直接灌入主会话上下文。压缩后重读源码硬锁：压缩后必须重读当前源码与计划状态再继续，不得凭压缩摘要继续修改。以上规则仅约束 AGY 顶层主会话；Muse/Codex/Pi 与全体子代理豁免，不因本节改变原有上下文策略。");
+  lines.push("AGY 顶层主会话在 ~220K–256K 窗口下须稳控 150K 以内：重型技能交子代理自读；预计 >8KB 的命令输出先落盘过滤；压缩后必须重读最新源码再继续。Muse/Codex/Pi 与全体子代理豁免。");
   lines.push("");
-  lines.push("各宿主（AGY/Codex/Muse/Claude/Pi）均依赖新会话读取静态规则与本 Skill，当前运行中会话不会自动热注入；PreToolUse 路由守卫仅在 delegate_task 已触发后纠偏目标模型/档位，不会凭空触发派单。");
+  lines.push("各宿主（AGY/Codex/Muse/Claude/Pi）依赖新会话读取静态规则与本 Skill，运行中会话不会热注入；PreToolUse 守卫仅在 delegate_task 触发后纠偏，不会凭空派单。");
   lines.push("");
   return lines.join("\n") + "\n";
 }
@@ -1244,13 +1442,13 @@ function createSubagentsManager(opts = {}) {
         if (!it || typeof it !== "object") return null;
         const id = it.id || it.name;
         if (!id) return null;
-        return { ...it, id: String(id), name: String(it.name || id), enabled: it.enabled !== false, overridesGlobal: it.overridesGlobal !== false };
+        return attachNormalizedTableSummary({ ...it, id: String(id), name: String(it.name || id), enabled: it.enabled !== false, overridesGlobal: it.overridesGlobal !== false });
       }).filter(Boolean);
       if (items.length !== raw.length) throw new Error("项目子代理路由配置包含无效项目，原文件未改动");
       return items;
     }
     if (raw && typeof raw === "object" && Array.isArray(raw.items)) {
-      const items = configItems(raw, false).map(it => ({ ...it, enabled: it.enabled !== false, overridesGlobal: it.overridesGlobal !== false }));
+      const items = configItems(raw, false).map(it => attachNormalizedTableSummary({ ...it, enabled: it.enabled !== false, overridesGlobal: it.overridesGlobal !== false }));
       if (items.length !== raw.items.length) throw new Error("项目子代理路由配置包含无效项目，原文件未改动");
       return items;
     }
@@ -1281,6 +1479,7 @@ function createSubagentsManager(opts = {}) {
     if (item.systemPrompt != null && typeof item.systemPrompt !== "string") throw new Error("systemPrompt must be string");
     if (subagentInstruction(item).length + "<!-- t3-hub-subagent-prompt:start -->".length + "<!-- t3-hub-subagent-prompt:end -->".length + 4 >= 120000) throw new Error("角色提示词过长，无法保留派单任务空间");
     if (item.description != null && typeof item.description !== "string") throw new Error("description must be string");
+    if (item.tableSummary != null && typeof item.tableSummary !== "string") throw new Error("tableSummary must be string");
   }
 
   function projectSlug(projectRoot) {
@@ -1328,11 +1527,9 @@ function createSubagentsManager(opts = {}) {
 
   const orchestrationConfigPath = () => path.join(hubDir, "orchestration-config.json");
   const activeOrchestrationPath = () => path.join(hubDir, "ACTIVE_ORCHESTRATION_MODE.md");
-  const defaultOrchestrationHosts = () => [
-    path.join(homeDir, ".codex", "AGENTS.md"), path.join(homeDir, ".pi", "agent", "AGENTS.md"),
-    path.join(homeDir, ".config", "muse", "AGENTS.md"), path.join(homeDir, ".claude", "CLAUDE.md"),
-    path.join(hubDir, "global-AGENTS.md"),
-  ];
+  const defaultOrchestrationHosts = () => resolveGlobalRuleTargets({ homeDir, hubDir });
+  const STOP_HEADERS_FOR_DETECTION = [SUBAGENT_STOP_HEADER, LEGACY_SUBAGENT_STOP_HEADER];
+  const containsKnownStopHeader = (text) => STOP_HEADERS_FOR_DETECTION.some((h) => text.includes(h));
   function inspectOrchestrationTargets(args = {}) {
     let discoveredRules = [], treeFailed = false;
     if (!Array.isArray(args.hosts)) {
@@ -1352,7 +1549,7 @@ function createSubagentsManager(opts = {}) {
         if (!st) continue;
         if (!st.isFile() || !(st.mode & 0o444) || st.size > 2 * 1024 * 1024) { items.push({ path: file, state: "unknown" }); continue; }
         const text = fs.readFileSync(file, "utf8"), s = text.indexOf(ORCHESTRATOR_START), e = text.indexOf(ORCHESTRATOR_END);
-        if (s < 0 && e < 0 && !text.includes(SUBAGENT_STOP_HEADER)) continue;
+        if (s < 0 && e < 0 && !containsKnownStopHeader(text)) continue;
         if (s < 0 || e < s || text.indexOf(ORCHESTRATOR_START, s + 1) >= 0 || text.indexOf(ORCHESTRATOR_END, e + 1) >= 0) items.push({ path: file, state: "unknown" });
         else items.push({ path: file, state: "present" });
       } catch { items.push({ path: file, state: "unknown" }); }
@@ -1388,13 +1585,42 @@ function createSubagentsManager(opts = {}) {
     } catch {
       treeFailed = true;
     }
+    let hasCustomDirective = false;
+    let hasCustomRoutingSkill = false;
+    let directiveTemplateFailed = false;
+    let customDirectiveSnap = null;
+    try {
+      customDirectiveSnap = readCustomTemplateFile(hubDir, CUSTOM_DIRECTIVE_FILENAME);
+      if (customDirectiveSnap.exists) {
+        normalizeCustomDirective(customDirectiveSnap.text, customDirectiveSnap.path);
+        hasCustomDirective = true;
+      }
+    } catch {
+      directiveTemplateFailed = true;
+    }
+    let routingSkillTemplateFailed = false;
+    let customSkillSnap = null;
+    try {
+      customSkillSnap = readCustomTemplateFile(hubDir, CUSTOM_ROUTING_SKILL_FILENAME);
+      if (customSkillSnap.exists) {
+        validateCustomRoutingSkill(customSkillSnap.text, customSkillSnap.path);
+        hasCustomRoutingSkill = true;
+      }
+    } catch {
+      routingSkillTemplateFailed = true;
+    }
     const hosts = Array.isArray(args.hosts)
       ? args.hosts
       : [...defaultOrchestrationHosts(), ...discoveredRules, ...(Array.isArray(args.additionalHosts) ? args.additionalHosts : [])];
     const discoveredSet = new Set(discoveredRules);
-    const directive = cfg.policyVersion === 2 ? buildOrchestrationDirective(cfg).trimEnd() : null;
+    let directive = null;
+    if (cfg.policyVersion === 2 && !directiveTemplateFailed) {
+      try { directive = buildOrchestrationDirective(cfg, { customDirectiveSnapshot: customDirectiveSnap }).trimEnd(); }
+      catch { directiveTemplateFailed = true; }
+    }
     const hostResults = [];
     if (treeFailed) hostResults.push({ path: "agy-provider-tree", state: "unknown" });
+    if (directiveTemplateFailed) hostResults.push({ path: path.join(hubDir, CUSTOM_DIRECTIVE_FILENAME), state: "unknown" });
     for (const file of new Set(hosts)) {
       if (typeof file !== "string" || !path.isAbsolute(file)) continue;
       try {
@@ -1404,7 +1630,7 @@ function createSubagentsManager(opts = {}) {
         if (!st) { hostResults.push({ path: file, state: "missing" }); continue; }
         if (!st.isFile() || !(st.mode & 0o444) || st.size > 2 * 1024 * 1024) { hostResults.push({ path: file, state: "unknown" }); continue; }
         const text = fs.readFileSync(file, "utf8"), s = text.indexOf(ORCHESTRATOR_START), e = text.indexOf(ORCHESTRATOR_END);
-        if (s < 0 && e < 0) { hostResults.push({ path: file, state: text.includes(SUBAGENT_STOP_HEADER) ? "unknown" : "missing" }); continue; }
+        if (s < 0 && e < 0) { hostResults.push({ path: file, state: containsKnownStopHeader(text) ? "unknown" : "missing" }); continue; }
         if (s < 0 || e < s || text.indexOf(ORCHESTRATOR_START, s + 1) >= 0 || text.indexOf(ORCHESTRATOR_END, e + 1) >= 0) { hostResults.push({ path: file, state: "unknown" }); continue; }
         const block = text.slice(s, e + ORCHESTRATOR_END.length);
         hostResults.push({ path: file, state: directive && block === directive ? "applied" : "different" });
@@ -1413,27 +1639,59 @@ function createSubagentsManager(opts = {}) {
     const skillResults = [];
     let skillsApplied = false;
     if (cfg.policyVersion === 2 && !treeFailed) {
-      try {
-        const desiredSkill = renderRoutingSkillMarkdown(effectiveAgentsForSkill(), cfg);
-        for (const sf of skillTargets) {
-          try {
-            const snap = readRegularSnapshot(sf);
-            if (snap.missing) skillResults.push({ path: sf, state: "missing" });
-            else if (snap.unsafe) skillResults.push({ path: sf, state: "unknown" });
-            else if (snap.text === desiredSkill) skillResults.push({ path: sf, state: "applied" });
-            else skillResults.push({ path: sf, state: isHubManagedSkillContent(snap.text) ? "different" : "unmanaged" });
-          } catch {
-            skillResults.push({ path: sf, state: "unknown" });
-          }
-        }
-        skillsApplied = skillResults.length > 0 && skillResults.every((item) => item.state === "applied");
-      } catch {
-        skillResults.push({ path: globalPath, state: "unknown" });
+      if (routingSkillTemplateFailed) {
+        skillResults.push({ path: path.join(hubDir, CUSTOM_ROUTING_SKILL_FILENAME), state: "unknown" });
         skillsApplied = false;
+      } else {
+        try {
+          const desiredSkill = renderRoutingSkillMarkdown(effectiveAgentsForSkill(), cfg, { customSkillSnapshot: customSkillSnap });
+          for (const sf of skillTargets) {
+            try {
+              const snap = readRegularSnapshot(sf);
+              if (snap.missing) skillResults.push({ path: sf, state: "missing" });
+              else if (snap.unsafe) skillResults.push({ path: sf, state: "unknown" });
+              else if (isHubManagedSkillContent(snap.text) && snap.text === desiredSkill) skillResults.push({ path: sf, state: "applied" });
+              else {
+                const flag = explicitManagedFlag(snap.text);
+                if (flag === true) skillResults.push({ path: sf, state: "different" });
+                else if (flag === false) skillResults.push({ path: sf, state: "unmanaged", explicitOptOut: true });
+                else skillResults.push({ path: sf, state: "unmanaged" });
+              }
+            } catch {
+              skillResults.push({ path: sf, state: "unknown" });
+            }
+          }
+          skillsApplied = skillResults.length > 0 && skillResults.every((item) => item.state === "applied" || item.explicitOptOut === true);
+        } catch {
+          skillResults.push({ path: globalPath, state: "unknown" });
+          skillsApplied = false;
+        }
       }
     }
+    const agyTargetsForDuplicate = [
+      ...new Set([
+        ...discoveredRules,
+        ...(Array.isArray(args.agyRuleTargets) ? args.agyRuleTargets : []),
+      ]),
+    ];
+    const agyDuplicateWarning = detectAgyDuplicateRuleLoading({
+      homeDir,
+      agyRuleTargets: agyTargetsForDuplicate,
+    });
     const globalEffective = cfg.swarmMode === "on" ? "on" : "off";
-    const base = { ...cfg, effectiveSwarmMode: globalEffective, modeRevision: snapshot.revision, hostResults, skillResults, skillsApplied, modeApplied: cfg.policyVersion === 2 && !treeFailed && hostResults.length > 0 && hostResults.every(item => item.state === "applied") && skillsApplied, legacyStatus: inspectOrchestrationTargets(args), hostCapabilities: buildHostCapabilities() };
+    const base = {
+      ...cfg,
+      effectiveSwarmMode: globalEffective,
+      modeRevision: snapshot.revision,
+      hostResults,
+      skillResults,
+      skillsApplied,
+      modeApplied: cfg.policyVersion === 2 && !treeFailed && !directiveTemplateFailed && hostResults.length > 0 && hostResults.every(item => item.state === "applied") && skillsApplied,
+      legacyStatus: inspectOrchestrationTargets(args),
+      hostCapabilities: buildHostCapabilities(),
+      customTemplates: { directive: hasCustomDirective, routingSkill: hasCustomRoutingSkill },
+      agyDuplicateWarning,
+    };
     const projectRoot = args.scope === "global" ? null : (args.projectRoot || args.project);
     if (args.scope === "project" && (typeof projectRoot !== "string" || !projectRoot.trim())) {
       throw new Error("projectRoot required for project scope");
@@ -1452,17 +1710,33 @@ function createSubagentsManager(opts = {}) {
       const eIdx = existing.indexOf(ORCHESTRATOR_END);
       if ((sIdx === -1) !== (eIdx === -1) || (sIdx !== -1 && (eIdx < sIdx || existing.indexOf(ORCHESTRATOR_START, sIdx + 1) !== -1 || existing.indexOf(ORCHESTRATOR_END, eIdx + 1) !== -1))) throw new Error("orchestration markers are incomplete or duplicated");
       if (sIdx === -1) {
-        if (existing.includes(SUBAGENT_STOP_HEADER)) throw new Error("发现没有边界标记的旧提示，请先手动检查");
-        return directive ? existing + (existing && !existing.endsWith("\n") ? "\n" : "") + (existing ? "\n" : "") + directive : null;
+        if (containsKnownStopHeader(existing)) throw new Error("发现没有边界标记的旧提示，请先手动检查");
+        if (!directive) {
+          validateAllManagedBlocksInDocument(existing);
+          return null;
+        }
+        const next = existing + (existing && !existing.endsWith("\n") ? "\n" : "") + (existing ? "\n" : "") + directive;
+        validateAllManagedBlocksInDocument(next);
+        return next;
       }
       let before = existing.slice(0, sIdx);
       // Older releases put our exact STOP header outside the managed markers.
       // Remove only copies immediately adjacent to our own block.
-      while (before.endsWith(SUBAGENT_STOP_HEADER + "\n")) before = before.slice(0, -(SUBAGENT_STOP_HEADER.length + 1));
+      let stripped = true;
+      while (stripped) {
+        stripped = false;
+        for (const stopHeader of STOP_HEADERS_FOR_DETECTION) {
+          if (before.endsWith(stopHeader + "\n")) {
+            before = before.slice(0, -(stopHeader.length + 1));
+            stripped = true;
+          }
+        }
+      }
       let after = existing.slice(eIdx + ORCHESTRATOR_END.length);
       if (after.startsWith("\r\n")) after = after.slice(2);
       else if (after.startsWith("\n")) after = after.slice(1);
       const next = before + (directive || "") + after;
+      validateAllManagedBlocksInDocument(next);
       return next === existing ? null : next;
   }
   function writeOrchestratorBlock(filePath, directive, expected) {
@@ -1865,19 +2139,27 @@ function createSubagentsManager(opts = {}) {
     const snap = readRegularSnapshot(file);
     if (snap.missing) return { file, action: "create", snap: { missing: true, text: "" } };
     if (snap.unsafe) throw new Error("unsafe skill snapshot: " + file + (snap.error ? " (" + String(snap.error.message || snap.error) + ")" : ""));
-    if ((isHubManagedSkillContent(snap.text) || Object.hasOwn(adoptUnmanagedSkillHashes, file)) && !Buffer.from(snap.text, "utf8").equals(snap.raw)) throw new Error("Skill 不是可安全回滚的 UTF-8 文件: " + file);
-    if (isHubManagedSkillContent(snap.text)) return { file, action: "update", snap: { missing: false, text: snap.text, dev: snap.dev, ino: snap.ino } };
+    const managedFlag = explicitManagedFlag(snap.text);
+    if ((managedFlag === true || Object.hasOwn(adoptUnmanagedSkillHashes, file)) && !Buffer.from(snap.text, "utf8").equals(snap.raw)) throw new Error("Skill 不是可安全回滚的 UTF-8 文件: " + file);
+    if (managedFlag === true) return { file, action: "update", snap: { missing: false, text: snap.text, dev: snap.dev, ino: snap.ino } };
     const expectedHash = Object.hasOwn(adoptUnmanagedSkillHashes, file) ? adoptUnmanagedSkillHashes[file] : null;
     if (typeof expectedHash === "string" && /^[a-f0-9]{64}$/.test(expectedHash) && crypto.createHash("sha256").update(snap.raw).digest("hex") === expectedHash) {
       return { file, action: "adopt", snap: { missing: false, text: snap.text, dev: snap.dev, ino: snap.ino } };
     }
-    return { file, action: "skip", reason: "unmanaged-user-file", skippedUnmanaged: true };
+    return {
+      file,
+      action: "skip",
+      reason: "unmanaged-user-file",
+      skippedUnmanaged: true,
+      ...(managedFlag === false ? { explicitOptOut: true } : {}),
+    };
   }
   function planRoutingSkillSync(effectiveAgents, orchestrationCfg, extraSkillPaths, adoptUnmanagedSkillHashes) {
-    const desired = renderRoutingSkillMarkdown(effectiveAgents, orchestrationCfg);
+    const skillTemplateSnap = readCustomTemplateFile(hubDir, CUSTOM_ROUTING_SKILL_FILENAME);
+    const desired = renderRoutingSkillMarkdown(effectiveAgents, orchestrationCfg, { customSkillSnapshot: skillTemplateSnap });
     const paths = defaultRoutingSkillTargets(extraSkillPaths);
     const plans = paths.map((p) => classifyRoutingSkillFile(p, adoptUnmanagedSkillHashes));
-    return { desired, paths, plans };
+    return { desired, paths, plans, skillTemplateSnap };
   }
   function applyRoutingSkillSync(planned, syncArgs = {}) {
     const { desired, plans } = planned;
@@ -1886,7 +2168,13 @@ function createSubagentsManager(opts = {}) {
       const file = plan.file;
       if (plan.action === "skip") {
         skippedUnmanaged.push(file);
-        results.push({ path: file, ok: false, skippedUnmanaged: true, error: plan.reason || "unmanaged-user-file" });
+        results.push({
+          path: file,
+          ok: false,
+          skippedUnmanaged: true,
+          ...(plan.explicitOptOut ? { explicitOptOut: true } : {}),
+          error: plan.reason || "unmanaged-user-file",
+        });
         continue;
       }
       try {
@@ -1971,6 +2259,7 @@ function createSubagentsManager(opts = {}) {
           const current = policySnapshot(entry.path);
           if (current.missing || current.dev !== entry.dev || current.ino !== entry.ino || current.text !== entry.after) throw new Error("Skill 同步后被并发修改: " + entry.path);
         }
+        assertCustomTemplateSnapshotUnchanged(hubDir, CUSTOM_ROUTING_SKILL_FILENAME, planned.skillTemplateSnap);
       } catch (e) { result.ok = false; result.errors.push({ path: null, error: String(e?.message || e) }); }
     }
     if (!result.ok && ownTransaction) {
@@ -2019,7 +2308,10 @@ function createSubagentsManager(opts = {}) {
     return { swarmMode: "inherit", overridesGlobal: false, effectiveSwarmMode: globalEffective, source: "global", canonicalProjectRoot: current, projectModeRevision };
   }
   function buildProjectOrchestrationDirective(effectiveSwarmMode) {
-    const base = buildOrchestrationDirective({ policyVersion: 2, orchestratorMode: "off", swarmMode: effectiveSwarmMode, strictCommanderOnly: effectiveSwarmMode === "on" });
+    const base = buildOrchestrationDirective(
+      { policyVersion: 2, orchestratorMode: "off", swarmMode: effectiveSwarmMode, strictCommanderOnly: effectiveSwarmMode === "on" },
+      { useCustomTemplate: false }
+    );
     const note = "项目级覆盖：本项目总指挥模式为 " + effectiveSwarmMode + "（项目 AGENTS.md 托管块）。\n";
     return base.replace(ORCHESTRATOR_END, note + ORCHESTRATOR_END);
   }
@@ -2042,7 +2334,7 @@ function createSubagentsManager(opts = {}) {
     const cfg = args.configOverride ? normalizeOrchestrationConfig(args.configOverride) : getOrchestrationConfig();
     if (cfg.policyVersion !== 2 || cfg.orchestratorMode !== "off" || !["on", "off"].includes(cfg.swarmMode)) throw new Error("旧编排指引已退役，请先明确选择统一协作模式");
     const active = cfg.swarmMode === "on";
-    const directive = buildOrchestrationDirective(cfg);
+    let directive = typeof args._plannedDirective === "string" ? args._plannedDirective : null;
     if (!args.journal) {
       const hasExplicitHosts = Array.isArray(args.hosts) || Array.isArray(args.hostRulePaths) || Array.isArray(args.extraSyncPaths) || Array.isArray(args.host);
       const rawHosts = Array.isArray(args.hosts) ? args.hosts
@@ -2054,9 +2346,12 @@ function createSubagentsManager(opts = {}) {
       const activePath = activeOrchestrationPath();
       const snapshots = new Map(), expectedContents = new Map();
       const journal = [], journalConflicts = [], backupJournal = [], validations = [];
-      let preflightPath = null, preflightTree = null, effAgents = null, skillPlanned = null;
+      let preflightPath = null, preflightTree = null, effAgents = null, skillPlanned = null, directiveTemplateSnap = null;
       let effectiveAdditionalHosts = Array.isArray(args.additionalHosts) ? [...args.additionalHosts] : [];
       try {
+        preflightPath = path.join(hubDir, CUSTOM_DIRECTIVE_FILENAME);
+        directiveTemplateSnap = args._directiveTemplateSnap || readCustomTemplateFile(hubDir, CUSTOM_DIRECTIVE_FILENAME);
+        if (directive === null) directive = buildOrchestrationDirective(cfg, { customDirectiveSnapshot: directiveTemplateSnap });
         effAgents = args.effectiveAgents || effectiveAgentsForSkill();
         preflightPath = "agy-provider-tree";
         preflightTree = inspectAntigravityProviderTree(extraSkills);
@@ -2104,6 +2399,8 @@ function createSubagentsManager(opts = {}) {
         configOverride: cfg,
         additionalHosts: effectiveAdditionalHosts,
         effectiveAgents: effAgents,
+        _plannedDirective: directive,
+        _directiveTemplateSnap: directiveTemplateSnap,
         _skillPlanned: skillPlanned,
         expectedSnapshots: snapshots,
         expectedContents,
@@ -2124,6 +2421,8 @@ function createSubagentsManager(opts = {}) {
         innerRes = syncOrchestrationDirectiveToHostsRaw(txArgs);
         if (!innerRes.ok) throw new Error("部分宿主规则同步失败");
         validatePolicyTransaction(txArgs);
+        assertCustomTemplateSnapshotUnchanged(hubDir, CUSTOM_DIRECTIVE_FILENAME, directiveTemplateSnap);
+        assertCustomTemplateSnapshotUnchanged(hubDir, CUSTOM_ROUTING_SKILL_FILENAME, skillPlanned.skillTemplateSnap);
         const postTree = inspectAntigravityProviderTree(extraSkills);
         assertPostAntigravityTreeUnchanged(preflightTree, postTree, txArgs);
         return innerRes;
@@ -2143,11 +2442,12 @@ function createSubagentsManager(opts = {}) {
       }
     }
     // Always update hub managed file ACTIVE_ORCHESTRATION_MODE.md
+    if (directive === null) throw new Error("缺少事务预检编排指引");
     const results = [];
     try {
       safeMkdir(path.dirname(activeOrchestrationPath()));
-      const content = "# T3 Hub 协作分工\n\n" + directive;
       const activePath = activeOrchestrationPath(), expected = args.expectedSnapshots?.get(activePath);
+      const content = args.expectedContents?.has(activePath) ? args.expectedContents.get(activePath) : ("# T3 Hub 协作分工\n\n" + directive);
       if (args.expectedSnapshots && !expected) throw new Error("缺少事务快照");
       if (args.journal) writePolicySnapshot(activePath, expected, content, args, { createIfMissing: true });
       else transformTextFileAtomic(activePath, (existing) => {
@@ -2380,13 +2680,20 @@ function createSubagentsManager(opts = {}) {
       return { ok: false, error: String((e && e.message) || e), config: current, desiredConfig: normalized, hostResults: [{ path: globalPath, ok: false, error: String((e && e.message) || e) }], rolledBack: true, rollbackFailures: [], skillSync: { ok: false, updated: [], skippedUnmanaged: [], errors: [{ path: globalPath, error: String((e && e.message) || e) }], results: [] } };
     }
     syncArgs._skillPlanned = null;
-    const directive = buildOrchestrationDirective(normalized), snapshots = new Map(), expectedContents = new Map(), journal = [], journalConflicts = [], backupJournal = [], validations = [];
+    let directive = null;
+    let directiveTemplateSnap = null;
+    const snapshots = new Map(), expectedContents = new Map(), journal = [], journalConflicts = [], backupJournal = [], validations = [];
     syncArgs.backupJournal = backupJournal;
     syncArgs.validations = validations;
     let preflightPath = null;
     let pfileSnap;
     let preflightTree = null;
     try {
+      preflightPath = path.join(hubDir, CUSTOM_DIRECTIVE_FILENAME);
+      directiveTemplateSnap = readCustomTemplateFile(hubDir, CUSTOM_DIRECTIVE_FILENAME);
+      directive = buildOrchestrationDirective(normalized, { customDirectiveSnapshot: directiveTemplateSnap });
+      syncArgs._plannedDirective = directive;
+      syncArgs._directiveTemplateSnap = directiveTemplateSnap;
       preflightPath = "agy-provider-tree";
       preflightTree = inspectAntigravityProviderTree(skillExtraPaths);
       if (!Array.isArray(syncArgs.hosts)) {
@@ -2431,15 +2738,26 @@ function createSubagentsManager(opts = {}) {
       if (!syncResult.ok) throw new Error("部分宿主规则同步失败");
       writePolicySnapshot(pfile, pfileSnap, JSON.stringify(normalized, null, 2) + "\n", syncArgs, { createIfMissing: true, defaultMode: 0o600 });
       validatePolicyTransaction(syncArgs);
+      assertCustomTemplateSnapshotUnchanged(hubDir, CUSTOM_DIRECTIVE_FILENAME, directiveTemplateSnap);
+      assertCustomTemplateSnapshotUnchanged(hubDir, CUSTOM_ROUTING_SKILL_FILENAME, syncArgs._skillPlanned.skillTemplateSnap);
       const postTree = inspectAntigravityProviderTree(skillExtraPaths);
       assertPostAntigravityTreeUnchanged(preflightTree, postTree, syncArgs);
       // A successful transaction may deliberately preserve an unmanaged Skill.
-      // Only targets written and verified by this transaction count as applied.
+      // Explicit t3_hub_managed: false opt-outs count as satisfied; legacy
+      // unmanaged files without frontmatter opt-out still keep skillsApplied=false.
       const skillResults = postTree.skillTargets.map((file) => {
         const result = syncResult.skillSync.results.find((item) => item.path === file);
-        return { path: file, state: result?.ok ? "applied" : result?.skippedUnmanaged ? "unmanaged" : "unknown" };
+        if (result?.ok) return { path: file, state: "applied" };
+        if (result?.skippedUnmanaged) {
+          return {
+            path: file,
+            state: "unmanaged",
+            ...(result.explicitOptOut ? { explicitOptOut: true } : {}),
+          };
+        }
+        return { path: file, state: "unknown" };
       });
-      const skillsApplied = skillResults.length > 0 && skillResults.every((item) => item.state === "applied");
+      const skillsApplied = skillResults.length > 0 && skillResults.every((item) => item.state === "applied" || item.explicitOptOut === true);
       const modeApplied = skillsApplied && syncResult.hostResults.length > 0 && syncResult.hostResults.every((item) => item.ok);
       return { ...syncResult, config: normalized, skillResults, skillsApplied, modeApplied };
     } catch (e) {
@@ -2457,41 +2775,50 @@ function createSubagentsManager(opts = {}) {
     return updateOrchestrationConfig({ swarmMode: state.swarmMode, expectedRevision: state.modeRevision }, { adoptUnmanagedSkillHashes: args.adoptUnmanagedSkillHashes, ...(Array.isArray(hosts) ? { hostRulePaths: hosts } : {}), ...(Array.isArray(args.additionalHosts) ? { additionalHosts: args.additionalHosts } : {}), ...(Array.isArray(extraSkills) ? { extraSkillPaths: extraSkills } : {}) });
   }
 
+  function sanitizeTableCell(text) {
+    return String(text || "")
+      .replace(/\r?\n/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/<!--/g, "&lt;!--")
+      .replace(/-->/g, "--&gt;")
+      .replace(/\|/g, "\\|");
+  }
+
+  function formatTableSummary(it) {
+    const custom = normalizeTableSummaryField(it.tableSummary);
+    if (custom) return sanitizeTableCell(custom);
+    const desc = String(it.description || "").replace(/\r?\n/g, " ").replace(/\s+/g, " ").trim();
+    if (!desc) return "";
+    const chars = [...desc];
+    const truncated = chars.length > 80 ? chars.slice(0, 79).join("") + "…" : desc;
+    return sanitizeTableCell(truncated);
+  }
+
   function renderBlock(items, isProject) {
     const enabled = items.filter((i) => i.enabled !== false).slice().sort((a, b) => a.id.localeCompare(b.id));
     const start = isProject ? PROJECT_START : GLOBAL_START;
     const end = isProject ? PROJECT_END : GLOBAL_END;
-    const lines = [];
-    lines.push(start);
-    lines.push("## 子智能体路由与系统提示词 (T3 Hub Sub-Agents)" + (isProject ? " · 项目" : " · 全局"));
-    lines.push("派发任何子智能体前，若会话较长或用户刚调整过配置，优先以 ~/.t3/hub/subagents.json（及项目覆盖配置）中的实时模型与思考强度为准；可调用 resolveSubagentRoute 查询，PreToolUse 路由守卫会在派单时重新读取磁盘。");
-    lines.push("选择等级时在 title 或 clientRequestId 中写明确 ID：执行用 worker / worker-pro，审查用 review-fast / code-review / review-pro；role 仍使用 T3 原生 implementation 或 review。未指定等级时分别默认 worker 与 code-review。");
-    lines.push("");
-    lines.push("| id | role | providerInstanceId | model | options | description |");
-    lines.push("|---|---|---|---|---|---|");
+    const lines = [
+      start,
+      "## 子智能体路由与系统提示词 (T3 Hub Sub-Agents)" + (isProject ? " · 项目" : " · 全局"),
+      "| id | role | target | memoryPolicy | summary |",
+      "|---|---|---|---|---|",
+    ];
     for (const it of enabled) {
-      const opts = JSON.stringify(optionsForSubagent(it));
-      const desc = String(it.description || "").replace(/\|/g, "\\|").replace(/\n/g, " ");
-      lines.push(`| ${it.id} | ${it.role || ""} | ${it.providerInstanceId} | ${it.model} | \`${opts}\` | ${desc} |`);
+      const idCell = sanitizeTableCell(it.id);
+      const roleCell = sanitizeTableCell(it.role || "");
+      const targetRaw = `${it.providerInstanceId} / ${it.model} ${JSON.stringify(optionsForSubagent(it))}`;
+      const targetCell = sanitizeTableCell(targetRaw).replace(/`/g, "'");
+      const mem = sanitizeTableCell(normalizeMemory(it).memoryPolicy);
+      const summary = formatTableSummary(it);
+      lines.push(`| ${idCell} | ${roleCell} | \`${targetCell}\` | ${mem} | ${summary} |`);
     }
-    lines.push("");
-    for (const it of enabled) {
-      lines.push(`### ${it.id}`);
-      lines.push(`- role: \`${it.role || ""}\``);
-      lines.push(`- target: \`{ providerInstanceId: "${it.providerInstanceId}", model: "${it.model}", options: ${JSON.stringify(optionsForSubagent(it))} }\``);
-      lines.push(`- toolBadge: ${it.toolBadge || ""}`);
-      if (it.description) lines.push(`- description: ${String(it.description).replace(/\n/g, " ")}`);
-      lines.push(`- memoryPolicy: ${normalizeMemory(it).memoryPolicy}`);
-      lines.push(`- systemPrompt: >`);
-      lines.push("  > " + memoryInstruction(it));
-      if (it.systemPrompt) {
-        for (const l of String(it.systemPrompt).split("\n")) lines.push("  > " + l);
-      }
-      lines.push("");
-    }
-    lines.push("When dispatching via `delegate_task`, always use the exact `target` (`providerInstanceId`, `model`, `options`) resolved from the current disk configuration (the table above is a snapshot) and prepend the configured `systemPrompt` to the task.");
+    lines.push("完整角色提示词与实时配置以 `~/.t3/hub/subagents.json`（及项目覆盖）为准；派单规范按需查阅 `t3-subagent-routing` Skill。");
     lines.push(end);
-    return lines.join("\n") + "\n";
+    const rendered = lines.join("\n") + "\n";
+    validateAllManagedBlocksInDocument(rendered);
+    return rendered;
   }
 
   function backupOnce(file) {
@@ -2730,6 +3057,7 @@ function createSubagentsManager(opts = {}) {
     if ((s < 0) !== (e < 0) || (s >= 0 && (e < s || existing.indexOf(startMarker, s + startMarker.length) >= 0 || existing.indexOf(endMarker, e + endMarker.length) >= 0))) {
       throw new Error("子代理托管区块标记不完整或重复，请先修复");
     }
+    validateAllManagedBlocksInDocument(existing);
   }
 
   function composeRoleBlockText(existing, block, startMarker, endMarker) {
@@ -2746,6 +3074,7 @@ function createSubagentsManager(opts = {}) {
     } else {
       next = (existing.trim() ? existing.replace(/\s+$/, "") + "\n\n" : "") + block;
     }
+    validateAllManagedBlocksInDocument(next);
     return next === existing ? null : next;
   }
   function injectIntoFile(filePath, block, startMarker, endMarker) {
@@ -2925,12 +3254,7 @@ function createSubagentsManager(opts = {}) {
   }
 
   function globalRoleTargets(extraSyncPaths = opts.extraSyncPaths || []) {
-    const targets = [
-      path.join(homeDir, ".codex", "AGENTS.md"),
-      path.join(homeDir, ".pi", "agent", "AGENTS.md"),
-      path.join(homeDir, ".config", "muse", "AGENTS.md"),
-      path.join(homeDir, ".claude", "CLAUDE.md"),
-    ];
+    const targets = DEFAULT_GLOBAL_RULE_RELATIVE_PATHS.map((rel) => path.join(homeDir, ...rel.split("/")));
     if (!Array.isArray(extraSyncPaths) || extraSyncPaths.some(p => typeof p !== "string" || !path.isAbsolute(p))) throw new Error("extraSyncPaths must contain absolute file paths");
     const extras = extraSyncPaths.map(p => path.resolve(p));
     return [...new Set([globalAgentsMdPath, ...targets.filter(t => fileExists(t) || dirExists(path.dirname(t))), ...extras])];
@@ -3238,6 +3562,7 @@ function createSubagentsManager(opts = {}) {
         const current = policySnapshot(entry.path);
         if (entry.deleted ? !current.missing : current.missing || current.dev !== entry.dev || current.ino !== entry.ino || current.text !== entry.after) throw new Error("事务文件已被其他操作修改: " + entry.path);
       }
+      assertCustomTemplateSnapshotUnchanged(hubDir, CUSTOM_ROUTING_SKILL_FILENAME, plannedForTx.skillTemplateSnap);
       const postRoleTree = inspectAntigravityProviderTree(extraSkillsForTx);
       assertPostAntigravityTreeUnchanged(preflightRoleTree, postRoleTree, tx);
       return { block, skippedUnmanaged, conflicts, skillSync };
@@ -3276,6 +3601,7 @@ function createSubagentsManager(opts = {}) {
     const item = { ...previous, ...input };
     const catalog = listModelCatalog(homeDir);
     // Support being called as saveSubagent({scope, projectRoot, item}) or flat.
+    const rawTableSummary = item.tableSummary;
     const normalized = {
       id: String(item.id || item.name || "").trim(),
       name: String(item.name || item.id || "").trim(),
@@ -3291,10 +3617,18 @@ function createSubagentsManager(opts = {}) {
       overridesGlobal: scope === "project" ? item.overridesGlobal !== false : Boolean(item.overridesGlobal),
       memoryPolicy: item.memoryPolicy ?? normalizeMemory({ id: item.id || item.name }).memoryPolicy,
       avatarColor: item.avatarColor ?? normalizeMemory({ id: item.id || item.name }).avatarColor,
+      ...(rawTableSummary !== undefined ? { tableSummary: rawTableSummary } : {}),
     };
     if (!normalized.id) throw new Error("item.id required");
     if (!normalized.name) normalized.name = normalized.id;
     validateItem(normalized, catalog);
+    if (typeof normalized.tableSummary === "string") {
+      const cleanedTs = normalizeTableSummaryField(normalized.tableSummary);
+      if (cleanedTs) normalized.tableSummary = cleanedTs;
+      else delete normalized.tableSummary;
+    } else if (Object.prototype.hasOwnProperty.call(normalized, "tableSummary")) {
+      delete normalized.tableSummary;
+    }
     let saved;
     let renderedMarkdownBlock;
     let syncSkippedUnmanaged = [];
@@ -3311,7 +3645,9 @@ function createSubagentsManager(opts = {}) {
       }
       if (idx >= 0) {
         if (items[idx].builtin) normalized.builtin = true;
-        items[idx] = { ...items[idx], ...normalized, id: normalized.id, name: normalized.name };
+        const mergedItem = { ...items[idx], ...normalized, id: normalized.id, name: normalized.name };
+        if (!Object.prototype.hasOwnProperty.call(normalized, "tableSummary")) delete mergedItem.tableSummary;
+        items[idx] = mergedItem;
       } else {
         if (isDefaultId) normalized.builtin = true;
         items.push(normalized);
@@ -3328,7 +3664,9 @@ function createSubagentsManager(opts = {}) {
       const idx = items.findIndex((x) => x.id === normalized.id);
       // If overridesGlobal, ensure global exists with that id? Allow anyway but mark override.
       if (idx >= 0) {
-        items[idx] = { ...items[idx], ...normalized, id: normalized.id, name: normalized.name };
+        const mergedItem = { ...items[idx], ...normalized, id: normalized.id, name: normalized.name };
+        if (!Object.prototype.hasOwnProperty.call(normalized, "tableSummary")) delete mergedItem.tableSummary;
+        items[idx] = mergedItem;
       } else {
         items.push(normalized);
       }
@@ -3446,7 +3784,32 @@ function createSubagentsManager(opts = {}) {
     return { ok: true, matched: true, item, instruction: subagentInstruction(item), target: { providerInstanceId: item.providerInstanceId, model: item.model, options: optionsForSubagent(item) }, orchestration };
   }
 
-  return { homeDir, hubDir, globalPath, projectDir, resolveSubagentRoute, renderMarkdownBlock: renderBlock, renderRoutingSkillMarkdown, syncRoutingSkillTargets, buildHostCapabilities, listSubagents, saveSubagent, deleteSubagent, getOrchestrationConfig, getOrchestrationState, inspectOrchestrationTargets, updateOrchestrationConfig, syncOrchestrationDirectiveToHosts, syncOrchestrationDirectiveToHostsRaw: (args = {}) => syncOrchestrationDirectiveToHostsRaw(args), syncManagedRuleBlock, replaceRuleDocument, transformRuleDocument, buildOrchestrationDirective, buildSlashCommandPrompt: (mode) => buildSlashCommandPrompt(mode), listModelCatalog: () => listModelCatalog(homeDir) };
+  return {
+    homeDir,
+    hubDir,
+    globalPath,
+    projectDir,
+    resolveSubagentRoute,
+    renderMarkdownBlock: renderBlock,
+    renderRoutingSkillMarkdown: (agents, cfg, callOpts) => renderRoutingSkillMarkdown(agents, cfg, { hubDir, ...(callOpts || {}) }),
+    syncRoutingSkillTargets,
+    buildHostCapabilities,
+    listSubagents,
+    saveSubagent,
+    deleteSubagent,
+    getOrchestrationConfig,
+    getOrchestrationState,
+    inspectOrchestrationTargets,
+    updateOrchestrationConfig,
+    syncOrchestrationDirectiveToHosts,
+    syncOrchestrationDirectiveToHostsRaw: (args = {}) => syncOrchestrationDirectiveToHostsRaw(args),
+    syncManagedRuleBlock,
+    replaceRuleDocument,
+    transformRuleDocument,
+    buildOrchestrationDirective: (cfg, callOpts) => buildOrchestrationDirective(cfg, { hubDir, ...(callOpts || {}) }),
+    buildSlashCommandPrompt: (mode) => buildSlashCommandPrompt(mode),
+    listModelCatalog: () => listModelCatalog(homeDir),
+  };
 }
 
 let _singleton = null;
@@ -3482,8 +3845,8 @@ module.exports = {
   updateOrchestrationConfig: updateOrchestrationConfigExport,
   syncOrchestrationDirectiveToHosts: syncOrchestrationDirectiveToHostsExport,
   buildSlashCommandPrompt: (mode) => buildSlashCommandPrompt(mode),
-  buildOrchestrationDirective: (cfg) => buildOrchestrationDirective(cfg),
-  renderRoutingSkillMarkdown,
+  buildOrchestrationDirective: (cfg, opts) => buildOrchestrationDirective(cfg, opts),
+  renderRoutingSkillMarkdown: (effectiveAgents, orchestrationCfg, opts) => renderRoutingSkillMarkdown(effectiveAgents, orchestrationCfg, opts),
   isHubManagedSkillContent,
   buildHostCapabilities,
   SUBAGENT_STOP_HEADER,

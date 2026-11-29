@@ -1069,12 +1069,12 @@ function projectRole(f, operation = 'save') {
   return operation === 'delete'
     ? f.mgr.deleteSubagent({ scope: 'project', projectRoot: f.projectA, id: 'worker' })
     : f.mgr.saveSubagent({ scope: 'project', projectRoot: f.projectA,
-      item: { ...DEFAULT_SUBAGENTS.find(x => x.id === 'worker'), systemPrompt: 'PROJECT-NEW-PROMPT' } });
+      item: { ...DEFAULT_SUBAGENTS.find(x => x.id === 'worker'), description: 'PROJECT-NEW-DESC', systemPrompt: 'PROJECT-NEW-PROMPT' } });
 }
 function seedProjectRole(f) {
   fs.mkdirSync(path.join(f.projectA, '.git/info'), { recursive: true });
   f.mgr.saveSubagent({ scope: 'project', projectRoot: f.projectA,
-    item: { ...DEFAULT_SUBAGENTS.find(x => x.id === 'worker'), systemPrompt: 'PROJECT-OLD-PROMPT' } });
+    item: { ...DEFAULT_SUBAGENTS.find(x => x.id === 'worker'), description: 'PROJECT-OLD-DESC', systemPrompt: 'PROJECT-OLD-PROMPT' } });
   return fs.readdirSync(f.mgr.projectDir).map(x => path.join(f.mgr.projectDir, x)).find(x => x.endsWith('.json'));
 }
 function ioError(code = 'EIO') { return Object.assign(new Error('injected ' + code), { code }); }
@@ -1185,7 +1185,7 @@ test('S3 项目角色严格读取、固定快照 CAS、全事务回滚与提交�
       const f = fixture(st), json = seedProjectRole(f), host = path.join(f.projectA, 'AGENTS.md');
       // Ensure save changes Claude, host and JSON; delete changes exclude too.
       if (operation === 'save') {
-        const old = JSON.parse(fs.readFileSync(json, 'utf8')); old[0].systemPrompt = 'PROJECT-OLD-PROMPT';
+        const old = JSON.parse(fs.readFileSync(json, 'utf8')); old[0].description = 'PROJECT-OLD-DESC'; old[0].systemPrompt = 'PROJECT-OLD-PROMPT';
         fs.writeFileSync(json, JSON.stringify(old));
       }
       const files = [json, host, path.join(f.projectA, '.claude/agents/worker.md'), path.join(f.projectA, '.git/info/exclude')];
