@@ -410,7 +410,7 @@ describe("review #6 AGENTS.md backup", () => {
     assert.equal(fs.readFileSync(path.join(proj, "AGENTS.md.bak-t3hub"), "utf8"), "ORIGINAL-PROJ\n", "backup must remain one-time original");
   });
 
-  it("backs up before injectSoftRoute", () => {
+  it("injectSoftRoute is deprecated read-only (no AGENTS.md edit and no backup created)", () => {
     const home = makeTmp("home");
     const hub = path.join(home, ".t3", "hub");
     const mgr = createSkillsManager({ homeDir: home, hubDir: hub });
@@ -418,9 +418,14 @@ describe("review #6 AGENTS.md backup", () => {
     fs.mkdirSync(path.join(proj, ".git", "info"), { recursive: true });
     fs.writeFileSync(path.join(proj, ".git", "info", "exclude"), "", "utf8");
     fs.writeFileSync(path.join(proj, "AGENTS.md"), "BEFORE-ROUTE\n", "utf8");
-    mgr.injectSoftRoute({ projectRoot: proj });
-    assert.equal(fs.readFileSync(path.join(proj, "AGENTS.md.bak-t3hub"), "utf8"), "BEFORE-ROUTE\n");
-    assert.ok(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8").includes("t3-hub-memory-route"));
+    const res = mgr.injectSoftRoute({ projectRoot: proj });
+    assert.equal(res.ok, true);
+    assert.equal(res.deprecated, true);
+    assert.equal(res.skipped, true);
+    assert.equal(res.reason, "soft-route-deprecated");
+    assert.equal(res.content, "BEFORE-ROUTE\n");
+    assert.equal(fs.existsSync(path.join(proj, "AGENTS.md.bak-t3hub")), false);
+    assert.equal(fs.readFileSync(path.join(proj, "AGENTS.md"), "utf8"), "BEFORE-ROUTE\n");
   });
 });
 

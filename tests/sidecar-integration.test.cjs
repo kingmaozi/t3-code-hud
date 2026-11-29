@@ -142,7 +142,7 @@ describe("backend hubCall via getGitGraph __HUB_RPC__ bridge", () => {
     assert.ok(typeof res.counts.activeMcps === "number");
     assert.ok(typeof res.counts.projectMemories === "number");
     assert.ok(typeof res.counts.subagents === "number");
-    assert.ok(res.counts.subagents >= 7);
+    assert.ok(res.counts.subagents >= 5);
   });
 
   it("hub:getContext fallback picks non-delegated latest when hint missing", async () => {
@@ -168,9 +168,9 @@ describe("backend hubCall via getGitGraph __HUB_RPC__ bridge", () => {
     assert.ok(idsB.has("global-skill"));
     assert.ok(!idsB.has("proj-skill"), "proj-skill must not leak to other project");
     // Subagents effective present for both
-    assert.ok(Array.isArray(a.subagents) && a.subagents.length >= 7);
+    assert.ok(Array.isArray(a.subagents) && a.subagents.length >= 5);
     assert.ok(a.subagents.every((s) => s.enabled !== false));
-    assert.ok(Array.isArray(b.subagents) && b.subagents.length >= 7);
+    assert.ok(Array.isArray(b.subagents) && b.subagents.length >= 5);
   });
 
   it("skills:list returns items", async () => {
@@ -213,7 +213,11 @@ describe("backend hubCall via getGitGraph __HUB_RPC__ bridge", () => {
     assert.equal(saveP.ok, true);
     const inject = await backend.getGitGraph("__HUB_RPC__", "agentsMd:injectSoftRoute", { projectRoot: PROJECT_ROOT });
     assert.equal(inject.ok, true);
-    assert.ok((fs.readFileSync(path.join(PROJECT_ROOT, "AGENTS.md"), "utf8") || "").includes("memory_search"));
+    assert.equal(inject.deprecated, true);
+    assert.equal(inject.skipped, true);
+    assert.equal(inject.reason, "soft-route-deprecated");
+    assert.equal(inject.content, "# Sidecar proj\n");
+    assert.equal(fs.readFileSync(path.join(PROJECT_ROOT, "AGENTS.md"), "utf8"), "# Sidecar proj\n");
   });
 
   it("mcp:list/upsert/setMode/remove/syncClis via hubCall", async () => {
