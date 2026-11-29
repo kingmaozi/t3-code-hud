@@ -7,7 +7,7 @@ const { spawn } = require("node:child_process");
 
 const PLAN_UPDATE_TOOL = {
   name: "plan_update",
-  description: "Update or clear the live T3 Hub checklist. Pass the current threadId explicitly when available so the changes appear immediately in that thread's header.",
+  description: "Update/clear T3 Hub checklist; pass threadId for immediate header sync.",
   inputSchema: {
     type: "object",
     properties: {
@@ -23,7 +23,7 @@ const PLAN_UPDATE_TOOL = {
       },
       clear: { type: "boolean" },
       projectRoot: { type: "string" },
-      threadId: { type: "string", description: "The current thread ID. Defaults to T3_THREAD_ID if the host supplies it." },
+      threadId: { type: "string", description: "Defaults to T3_THREAD_ID." },
     },
   },
 };
@@ -1220,10 +1220,22 @@ function createMcpRouter(opts = {}) {
     // Keep old imports readable, but upstream templates and plugin discovery never depend on Magpie.
     const magpie = readJsonFile(path.join(homeDir, ".config", "magpie", "library.json"), null);
     if (Array.isArray(magpie?.mcp)) for (const server of magpie.mcp) add({ ...server, installed: true, __source: "magpie", __sourceLabel: "magpie" });
-    for (const server of BUILTIN_UPSTREAM_MCPS) {
-      add({ ...server, command: server.command?.replace(/^~(?=\/)/, () => homeDir), title: server.title || server.name, groupTitle: "官方上游 MCP", builtin: true, __source: "builtin", __sourceLabel: "builtin" });
-    }
     return suppressShadowedPluginAliases(byName, readRegistry());
+  }
+  function listBuiltinTemplates() {
+    return BUILTIN_UPSTREAM_MCPS.map((server) => ({
+      ...server,
+      args: Array.isArray(server.args) ? [...server.args] : [],
+      command: server.command ? server.command.replace(/^~(?=\/)/, () => homeDir) : null,
+      url: server.url || null,
+      transport: server.transport || (server.url ? "http" : "stdio"),
+      title: server.title || server.name,
+      groupTitle: "官方上游 MCP",
+      builtin: true,
+      installed: false,
+      __source: "builtin",
+      __sourceLabel: "builtin",
+    }));
   }
   function discoverServerDefinitions(overrides = {}) {
     if ((overrides.homeDir && overrides.homeDir !== homeDir) || (overrides.hubDir && overrides.hubDir !== hubDir)) {
@@ -2123,12 +2135,13 @@ function createMcpRouter(opts = {}) {
   }
   const autoSyncHosts = syncRouterToClis;
 
-  return { homeDir, hubDir, statePath, registryPath, listMcpServers, listServers, getAgentMatrix, toggleServerForAgent, setServerAgents, setPluginMcpScope, setMcpMode, setServerMode, upsertMcpServer, removeMcpServer, syncRouterToClis, autoSyncHosts, probeMcpServers, discoverServerDefinitions, discoverDefinitions };
+  return { homeDir, hubDir, statePath, registryPath, listMcpServers, listServers, listBuiltinTemplates, getAgentMatrix, toggleServerForAgent, setServerAgents, setPluginMcpScope, setMcpMode, setServerMode, upsertMcpServer, removeMcpServer, syncRouterToClis, autoSyncHosts, probeMcpServers, discoverServerDefinitions, discoverDefinitions };
 }
 
 let _router = null;
 function getDefaultMcpRouter() { if (!_router) _router = createMcpRouter(); return _router; }
 function listMcpServers(a) { return getDefaultMcpRouter().listMcpServers(a || {}); }
+function listBuiltinTemplates() { return getDefaultMcpRouter().listBuiltinTemplates(); }
 function setMcpMode(a) { return getDefaultMcpRouter().setMcpMode(a || {}); }
 function setServerMode(a) { return getDefaultMcpRouter().setServerMode(a || {}); }
 function upsertMcpServer(a) { return getDefaultMcpRouter().upsertMcpServer(a || {}); }
@@ -2144,7 +2157,7 @@ function toggleServerForAgent(args) { return getDefaultMcpRouter().toggleServerF
 function setServerAgents(args) { return getDefaultMcpRouter().setServerAgents(args || {}); }
 module.exports = {
   PLAN_UPDATE_TOOL, handlePlanUpdate,
-  createMcpRouter, redactSummary, redactArgs, redactUrl, ALLOWED_MODES, BUILTIN_UPSTREAM_MCPS, probeMcpServers, autoSyncHosts,
+  createMcpRouter, redactSummary, redactArgs, redactUrl, ALLOWED_MODES, BUILTIN_UPSTREAM_MCPS, listBuiltinTemplates, probeMcpServers, autoSyncHosts,
   listMcpServers, listServers, getAgentMatrix, toggleServerForAgent, setServerAgents, setMcpMode, setServerMode, upsertMcpServer, removeMcpServer, syncRouterToClis,
   discoverServerDefinitions, getDefaultMcpRouter, parseTomlTableHeader, CANONICAL_HOSTS, normalizeAgentHost,
 };

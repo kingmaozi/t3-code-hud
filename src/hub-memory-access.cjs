@@ -27,8 +27,8 @@ const DEFAULT_T3_RUNTIME_HINTS = Object.freeze({
   version: CONFIG_VERSION,
   enabled: true,
   scope: RUNTIME_HINTS_SCOPE,
-  planUpdateHint: "仅 T3 Code 顶层主会话执行 >=3 步复杂多步任务时，开干前及关键阶段变化时顺手调一次 plan_update(title, steps:[{text,status}])（status 用 pending|in_progress|completed）点亮顶栏蓝环进度；简单问答、<=2 步小活及所有子代理不调。",
-  acp48kFallbackHint: "若 antigravity-acp 因 48KiB 上限截断 t3-code 原生工具（delegate_task / html_render / t3_thread_launch / schedule_task / t3_project_update），必须以单条直连命令直接执行 ELECTRON_RUN_AS_NODE=1 \"$T3_ACP_MCP_NODE\" ${T3_ACP_MCP_ENTRYPOINT:+\"$T3_ACP_MCP_ENTRYPOINT\"} acp-mcp-call <tool> '<json>'（严禁外包 node -e / python3 / 脚本套壳或尾部串联其他命令，否则 T3 正则失配、html_render 不会内嵌卡片；按需读 <appDataDir>/mcp/t3-code/<tool>.json 核对参数）。",
+  planUpdateHint: "仅 T3 顶层主会话执行 >=3 步复杂任务时调 plan_update(title, steps:[{text,status}])（pending|in_progress|completed）点亮顶栏蓝环；简单问答、<=2 步及子代理不调。",
+  acp48kFallbackHint: "若 48KiB 截断 t3-code 工具，须单条直连执行 ELECTRON_RUN_AS_NODE=1 \"$T3_ACP_MCP_NODE\" ${T3_ACP_MCP_ENTRYPOINT:+\"$T3_ACP_MCP_ENTRYPOINT\"} acp-mcp-call <tool> '<json>'，严禁套壳或串联命令。",
 });
 const SUMMARY_STATES = ["configured", "missing", "conflict", "unsupported", "unknown", "pending"];
 const MAX_CONFIG_BYTES = 2 * 1024 * 1024;

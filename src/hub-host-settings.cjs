@@ -13,6 +13,13 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
+let _hostRules = null;
+try {
+  _hostRules = require("./hub-host-rules.cjs");
+} catch (e) {
+  if (!e || e.code !== "MODULE_NOT_FOUND" || !String(e.message || "").includes("hub-host-rules.cjs")) throw e;
+}
+
 const CODEX_TOP_KEYS = ["model", "model_reasoning_effort", "approval_policy", "sandbox_mode", "max_concurrent_threads"];
 const CODEX_EDITABLE_KEYS = ["model", "model_reasoning_effort", "approval_policy", "sandbox_mode"];
 const MUSE_KEYS = ["model", "defaultModel", "permissionMode", "reasoningEffort", "effort", "defaultEffort"];
@@ -844,6 +851,21 @@ function createHostSettingsManager(opts = {}) {
     if (!matches.length) return null;
     return { path: targetPath, matches, excerpt: outside.slice(0, 400) };
   }
+  const defaultGlobalRuleTargets = _hostRules && typeof _hostRules.resolveGlobalRuleTargets === "function"
+    ? _hostRules.resolveGlobalRuleTargets({ homeDir, hubDir: null })
+    : [
+        path.join(homeDir, ".codex", "AGENTS.md"),
+        path.join(homeDir, ".pi", "agent", "AGENTS.md"),
+        path.join(homeDir, ".config", "muse", "AGENTS.md"),
+        path.join(homeDir, ".claude", "CLAUDE.md"),
+      ];
+  const resolveDefaultHostRulePath = (suffixParts, fallback) => {
+    const suffix = path.sep + path.join(...suffixParts);
+    return defaultGlobalRuleTargets.find((p) => p === fallback || p.endsWith(suffix)) || fallback;
+  };
+  const defaultCodexRulePath = resolveDefaultHostRulePath([".codex", "AGENTS.md"], path.join(homeDir, ".codex", "AGENTS.md"));
+  const defaultMuseRulePath = resolveDefaultHostRulePath([".config", "muse", "AGENTS.md"], path.join(homeDir, ".config", "muse", "AGENTS.md"));
+  const defaultPiRulePath = resolveDefaultHostRulePath([".pi", "agent", "AGENTS.md"], path.join(homeDir, ".pi", "agent", "AGENTS.md"));
   const agyRulePath = () => {
     if (opts.agyAgentsPath) return expandTilde(opts.agyAgentsPath);
     if (opts.agyConfigDir) return path.join(agyConfigDir, "rules", "AGENTS.md");
@@ -853,10 +875,10 @@ function createHostSettingsManager(opts = {}) {
     return existingOr(path.join(agyConfigDir, "rules", "AGENTS.md"), path.join(homeDir, ".gemini", "GEMINI.md"));
   };
   const rulesPaths = {
-    codex: opts.codexAgentsPath ? expandTilde(opts.codexAgentsPath) : path.join(homeDir, ".codex", "AGENTS.md"),
+    codex: opts.codexAgentsPath ? expandTilde(opts.codexAgentsPath) : defaultCodexRulePath,
     get antigravity() { return agyRulePath(); },
-    get muse() { return opts.museAgentsPath ? expandTilde(opts.museAgentsPath) : existingOr(path.join(homeDir, ".config", "muse", "AGENTS.md"), path.join(homeDir, "AGENTS.md")); },
-    get pi() { return opts.piAgentsPath ? expandTilde(opts.piAgentsPath) : existingOr(path.join(homeDir, ".pi", "agent", "AGENTS.md"), path.join(homeDir, ".pi", "AGENTS.md")); },
+    get muse() { return opts.museAgentsPath ? expandTilde(opts.museAgentsPath) : existingOr(defaultMuseRulePath, path.join(homeDir, "AGENTS.md")); },
+    get pi() { return opts.piAgentsPath ? expandTilde(opts.piAgentsPath) : existingOr(defaultPiRulePath, path.join(homeDir, ".pi", "AGENTS.md")); },
   };
 
   function getCodexSnapshot() {
@@ -963,6 +985,7 @@ function createHostSettingsManager(opts = {}) {
     const skillErrors = routingSkills.filter((s) => Boolean(s.error) && s.error !== "enumeration_failed");
     const routingSkillsEnumerationError = routing.errors.length ? routing.errors.map(e => e.path + ": " + e.detail).join("; ") : null;
     const routingSkillsErrorSummary = routingSkillsEnumerationError || (skillErrors.length ? skillErrors.map((s) => s.path + ": " + s.error).join("; ") : null);
+    const providerRules = agyProviderRules();
     let unmanagedConflictWarning = null;
     const conflictCandidates = [...new Set([rulePath, path.join(agyConfigDir, "rules", "AGENTS.md")])].filter(Boolean);
     for (const cp of conflictCandidates) {
@@ -970,12 +993,26 @@ function createHostSettingsManager(opts = {}) {
       if (w) { unmanagedConflictWarning = w; break; }
     }
     if (!unmanagedConflictWarning) {
-      for (const cp of agyProviderRules()) {
+      for (const cp of providerRules) {
         const w = detectUnmanagedConflictForPath(cp);
         if (w) { unmanagedConflictWarning = w; break; }
       }
     }
-    const ruleCandidates = [...new Set([...agyProviderRules(), path.join(homeDir, ".gemini", "GEMINI.md"), path.join(agyConfigDir, "rules", "AGENTS.md")])].map((p) => {
+    const duplicateRuleTargets = [...new Set([
+      ...providerRules,
+      ...(opts.agyAgentsPath ? [expandTilde(opts.agyAgentsPath)] : []),
+      path.join(agyConfigDir, "rules", "AGENTS.md"),
+    ].filter(Boolean))];
+    const duplicateRuleWarning = _hostRules && typeof _hostRules.detectAgyDuplicateRuleLoading === "function"
+      ? _hostRules.detectAgyDuplicateRuleLoading({ homeDir, agyRuleTargets: duplicateRuleTargets })
+      : {
+          duplicated: false,
+          reason: null,
+          geminiPath: path.join(homeDir, ".gemini", "GEMINI.md"),
+          matchedRulePath: null,
+          suggestion: null,
+        };
+    const ruleCandidates = [...new Set([...providerRules, path.join(homeDir, ".gemini", "GEMINI.md"), path.join(agyConfigDir, "rules", "AGENTS.md")])].map((p) => {
       const candidate = probeNoSymlinkText(p);
       return { path: p, exists: !candidate.missing, error: candidate.error, corrupted: candidate.corrupted };
     });
@@ -997,6 +1034,7 @@ function createHostSettingsManager(opts = {}) {
       routingSkillsComplete: routing.errors.length === 0 && skillErrors.length === 0,
       routingSkillsEnumerationError,
       unmanagedConflictWarning,
+      duplicateRuleWarning,
       error: effectiveError,
       corrupted: isCorrupted,
     };

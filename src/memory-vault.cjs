@@ -12,6 +12,24 @@ const crypto = require("node:crypto");
 const { spawn, spawnSync } = require("node:child_process");
 const { StringDecoder } = require("node:string_decoder");
 const { DatabaseSync } = require("node:sqlite");
+
+let _modelRates = null;
+try {
+  _modelRates = require("./hub-model-rates.cjs");
+} catch (e) {
+  if (!e || e.code !== "MODULE_NOT_FOUND" || !String(e.message || "").includes("hub-model-rates.cjs")) throw e;
+}
+
+function resolveDreamAgentRate(providerInstanceId, model) {
+  if (_modelRates && typeof _modelRates.resolveFallbackModelRate === "function") {
+    const r = _modelRates.resolveFallbackModelRate(model, providerInstanceId, { mode: "dream" });
+    return { input: r.input, output: r.output };
+  }
+  const prov = String(providerInstanceId || "").toLowerCase();
+  const m = String(model || "").toLowerCase();
+  if (prov === "local" || m === "mlx-vector-only") return { input: 0, output: 0 };
+  return { input: 0.1 / 1e6, output: 0.5 / 1e6 };
+}
 const RAW_FS = Object.freeze({
   mkdirSync: fs.mkdirSync.bind(fs),
   openSync: fs.openSync.bind(fs),
@@ -4446,16 +4464,7 @@ function createMemoryVault(opts = {}) {
     });
   }
   function dreamAgentRate(providerInstanceId, model) {
-    const prov = String(providerInstanceId || "").toLowerCase();
-    const m = String(model || "").toLowerCase();
-    if (prov === "local" || m === "mlx-vector-only") return { input: 0, output: 0 };
-    if (prov === "muse" || m.includes("muse-ember")) return { input: 0.1 / 1e6, output: 0.5 / 1e6 };
-    if (m.includes("gpt-6.1-terra")) return { input: 1.0 / 1e6, output: 5.0 / 1e6 };
-    if (m.includes("gpt-6.1-sol") || m.includes("sol")) return { input: 2.0 / 1e6, output: 10.0 / 1e6 };
-    if (m.includes("sonnet") || prov === "claude") return { input: 3.0 / 1e6, output: 15.0 / 1e6 };
-    if (m.includes("magpie") || prov === "pi") return { input: 0.8 / 1e6, output: 4.0 / 1e6 };
-    if (prov === "antigravity" || m.includes("carbon") || m.includes("argon")) return { input: 2.0 / 1e6, output: 10.0 / 1e6 };
-    return { input: 0.1 / 1e6, output: 0.5 / 1e6 };
+    return resolveDreamAgentRate(providerInstanceId, model);
   }
   function summarizeMemoryForDream(item) {
     const content = String(item.content || "");
@@ -5974,6 +5983,7 @@ module.exports = {
   runDreamCycle,
   checkAndRunDueDream,
   estimateDreamTokens,
+  dreamAgentRate: resolveDreamAgentRate,
   estimateTokensForText,
   buildDreamPrompt,
   runDreamAgentCli,

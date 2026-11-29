@@ -22,8 +22,10 @@ const HOT_SOURCES = Object.freeze({
 const OPTIONAL_HOT_SOURCES = Object.freeze({
   "hub-agy-quota.cjs": "src/hub-agy-quota.cjs",
   "hub-drawer-ui.js": "src/hub-drawer-ui.js",
+  "hub-host-rules.cjs": "src/hub-host-rules.cjs",
   "hub-memory-access.cjs": "src/hub-memory-access.cjs",
   "hub-memory-connections.cjs": "src/hub-memory-connections.cjs",
+  "hub-model-rates.cjs": "src/hub-model-rates.cjs",
   "hub-task-board.cjs": "src/hub-task-board.cjs",
   "hub-telemetry-guard.cjs": "src/hub-telemetry-guard.cjs",
   "hub-devin-quota.cjs": "src/hub-devin-quota.cjs",

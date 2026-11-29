@@ -316,24 +316,24 @@ describe("embed-manager ceilingMb + health passthrough + log rotation", () => {
 // pinned shield + runelay meta tools (subprocess router)
 // ---------------------------------------------------------------------------
 describe("t3-mcp-router pinned shield + context/skill meta tools", () => {
-  it("exposes context_search/skill_read/skill_read_file and memory_write pinned field", async () => {
+  it("exposes slimmed skill_read(relativePath) and memory_write pinned field while hiding deprecated aliases from tools/list", async () => {
     const fx = setupRouterFixture();
     const r = startRouter({ homeDir: fx.homeDir, hubDir: fx.hubDir, vaultPath: fx.vaultPath, recordPath: fx.recordPath, cwd: fx.projDir });
     try {
       const list = await r.listTools(8000);
       assert.ok(list.result && Array.isArray(list.result.tools), "tools/list result");
       const names = list.result.tools.map((t) => t.name);
-      for (const n of ["context_search", "skill_read", "skill_read_file", "memory_write"]) {
+      for (const n of ["skill_read", "memory_write"]) {
         assert.ok(names.includes(n), "missing tool " + n + " got " + names.join(","));
       }
+      assert.ok(!names.includes("context_search"), "context_search hidden from tools/list");
+      assert.ok(!names.includes("skill_read_file"), "skill_read_file merged into skill_read and hidden from tools/list");
       const mw = list.result.tools.find((t) => t.name === "memory_write");
       assert.ok(mw.inputSchema && mw.inputSchema.properties && mw.inputSchema.properties.pinned, "memory_write schema has pinned");
-      // schemas stay tiny (runelay token budget): each new tool < 6 props
-      for (const n of ["context_search", "skill_read", "skill_read_file"]) {
-        const t = list.result.tools.find((x) => x.name === n);
-        const props = Object.keys(t.inputSchema.properties || {});
-        assert.ok(props.length <= 5, n + " schema props " + props.length + " must stay minimal");
-      }
+      const sr = list.result.tools.find((t) => t.name === "skill_read");
+      assert.ok(sr.inputSchema && sr.inputSchema.properties && sr.inputSchema.properties.relativePath, "skill_read schema has optional relativePath");
+      const props = Object.keys(sr.inputSchema.properties || {});
+      assert.ok(props.length <= 5, "skill_read schema props " + props.length + " must stay minimal");
     } finally {
       r.kill();
       setTimeout(() => { try { fs.rmSync(fx.tmp, { recursive: true, force: true }); } catch {} }, 300);
@@ -645,15 +645,15 @@ describe("project-only Agent memory", () => {
       const read = tools.find((tool) => tool.name === "memory_read");
       const write = tools.find((tool) => tool.name === "memory_write");
       assert.match(tools.find((tool) => tool.name === "memory_status").description, /projectBound.*projectRoot/s);
-      for (const name of ["memory_search", "memory_read", "memory_write", "memory_consolidate", "memory_rollback", "context_search"]) {
-        assert.match(tools.find((tool) => tool.name === name).description, /memory_status first.*exact path automatically/i, `${name} guides the Agent to read the bound path`);
+      for (const name of ["memory_search", "memory_read", "memory_write", "memory_consolidate", "memory_rollback"]) {
+        assert.match(tools.find((tool) => tool.name === name).description, /projectRoot from memory_status/i, `${name} guides the Agent to read the bound path`);
       }
       assert.equal(search.inputSchema.properties.includeGlobal, undefined);
       assert.deepEqual(search.inputSchema.properties.scope.enum, ["shared", "worktree"]);
       assert.deepEqual(search.inputSchema.properties.scopeFilter.enum, ["auto", "shared", "worktree", "all"]);
       assert.ok(read.inputSchema.properties.scopeFilter, "ID reads can use the originating search scope");
       assert.deepEqual(write.inputSchema.properties.scope.enum, ["shared", "worktree"]);
-      for (const name of ["memory_search", "memory_read", "memory_write", "memory_consolidate", "memory_rollback", "context_search"]) {
+      for (const name of ["memory_search", "memory_read", "memory_write", "memory_consolidate", "memory_rollback"]) {
         assert.ok(tools.find((tool) => tool.name === name).inputSchema.required.includes("projectRoot"), `${name} requires projectRoot`);
       }
       const missingRoot = await r.callTool("memory_search", { query: "deploy" });
@@ -903,7 +903,10 @@ describe("project-only Agent memory", () => {
     };
     const output = [];
     const common = { cwd: project, vault, accessManager: { isAccessEnabled: () => true }, stdout: (s) => output.push(s), stderr: (s) => output.push(s) };
+    const fakeHome = path.join(tmp, "home");
+    fs.mkdirSync(fakeHome, { recursive: true });
     const previousEnv = { HOME: process.env.HOME, T3CODE_HOME: process.env.T3CODE_HOME, T3CODE_THREAD_ID: process.env.T3CODE_THREAD_ID };
+    process.env.HOME = fakeHome;
     process.env.T3CODE_HOME = userDataDir;
     delete process.env.T3CODE_THREAD_ID;
     try {

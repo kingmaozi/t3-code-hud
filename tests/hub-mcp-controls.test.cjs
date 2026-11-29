@@ -73,7 +73,7 @@ function clickResourceHost(ui, { name, agent, enabled }) {
   const row = fakeNode();
   const target = fakeNode();
   target.dataset = { action: "resource-toggle", domain: "mcp", id: name, name, agent, enabled: String(enabled) };
-  target.closest = (selector) => selector === "[data-action],#t3-hub-handle" ? target : selector === ".hub-resource-toggle" ? row : null;
+  target.closest = (selector) => (selector === "[data-action]" || selector === "[data-action],#t3-hub-handle") ? target : selector === ".hub-resource-toggle" ? row : null;
   ui.onClick({ target });
   return row;
 }
@@ -87,7 +87,7 @@ function clickMcpMode(ui, { name, scope, mode }) {
   controls.querySelector = (selector) => selected[selector] || null;
   const target = fakeNode();
   target.dataset = { action: "save-mcp-mode", name };
-  target.closest = (selector) => selector === "[data-action],#t3-hub-handle" ? target : selector === ".hub-mcp-mode-controls" ? controls : null;
+  target.closest = (selector) => (selector === "[data-action]" || selector === "[data-action],#t3-hub-handle") ? target : selector === ".hub-mcp-mode-controls" ? controls : null;
   ui.onClick({ target });
   return target;
 }
@@ -185,11 +185,12 @@ async function waitUntil(predicate) {
 
 test("Agent-native switches stay independent while Hub mode controls explain scope and forwarding", (t) => {
   const { home } = tempHome(t), router = createMcpRouter({ homeDir: home });
-  router.upsertMcpServer({ name: "sample", transport: "stdio", command: "node", args: ["/tmp/sample-mcp.js"] });
+  router.upsertMcpServer({ name: "sample", transport: "stdio", command: process.execPath, args: ["/tmp/sample-mcp.js"] });
   const { ui, nodes } = mountUi(async (action, payload) => {
     if (action === "mcp:list") return router.listMcpServers(payload);
     throw new Error(`Unexpected action: ${action}`);
   });
+  ui.state.projectRoot = home;
   ui.cache.mcp = router.listMcpServers({ projectRoot: ui.state.projectRoot });
   ui.renderMcpList();
   const markup = nodes.get("#t3-hub-mcp-list").innerHTML;
@@ -496,7 +497,7 @@ test("MCP market separates source, launchability, Agent state, Hub mode, and pro
 
   const filter = fakeNode();
   filter.dataset = { action: "mcp-filter", filter: "magpie" };
-  filter.closest = (selector) => selector === "[data-action],#t3-hub-handle" ? filter : null;
+  filter.closest = (selector) => (selector === "[data-action]" || selector === "[data-action],#t3-hub-handle") ? filter : null;
   ui.onClick({ target: filter });
   markup = nodes.get("#t3-hub-mcp-list").innerHTML;
   assert.equal((markup.match(/data-mcp-name=/g) || []).length, 1);
@@ -530,7 +531,7 @@ test("Magpie source filter retains entries merged with native and Hub definition
 
   const filter = fakeNode();
   filter.dataset = { action: "mcp-filter", filter: "magpie" };
-  filter.closest = selector => selector === "[data-action],#t3-hub-handle" ? filter : null;
+  filter.closest = selector => (selector === "[data-action]" || selector === "[data-action],#t3-hub-handle") ? filter : null;
   ui.onClick({ target: filter });
   const markup = nodes.get("#t3-hub-mcp-list").innerHTML;
   assert.deepEqual(namesFromMarkup(markup).sort(), ["magpie-only", "shared-hub", "shared-native"]);

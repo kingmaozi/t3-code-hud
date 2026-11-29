@@ -30,8 +30,8 @@ const DEFAULT_T3_RUNTIME_HINTS_FALLBACK = Object.freeze({
   version: 1,
   enabled: true,
   scope: T3_RUNTIME_HINTS_SCOPE,
-  planUpdateHint: "仅 T3 Code 顶层主会话执行 >=3 步复杂多步任务时，开干前及关键阶段变化时顺手调一次 plan_update(title, steps:[{text,status}])（status 用 pending|in_progress|completed）点亮顶栏蓝环进度；简单问答、<=2 步小活及所有子代理不调。",
-  acp48kFallbackHint: "若 antigravity-acp 因 48KiB 上限截断 t3-code 原生工具（delegate_task / html_render / t3_thread_launch / schedule_task / t3_project_update），必须以单条直连命令直接执行 ELECTRON_RUN_AS_NODE=1 \"$T3_ACP_MCP_NODE\" ${T3_ACP_MCP_ENTRYPOINT:+\"$T3_ACP_MCP_ENTRYPOINT\"} acp-mcp-call <tool> '<json>'（严禁外包 node -e / python3 / 脚本套壳或尾部串联其他命令，否则 T3 正则失配、html_render 不会内嵌卡片；按需读 <appDataDir>/mcp/t3-code/<tool>.json 核对参数）。",
+  planUpdateHint: "仅 T3 顶层主会话执行 >=3 步复杂任务时调 plan_update(title, steps:[{text,status}])（pending|in_progress|completed）点亮顶栏蓝环；简单问答、<=2 步及子代理不调。",
+  acp48kFallbackHint: "若 48KiB 截断 t3-code 工具，须单条直连执行 ELECTRON_RUN_AS_NODE=1 \"$T3_ACP_MCP_NODE\" ${T3_ACP_MCP_ENTRYPOINT:+\"$T3_ACP_MCP_ENTRYPOINT\"} acp-mcp-call <tool> '<json>'，严禁套壳或串联命令。",
 });
 let memoryAccessMod = null;
 let memoryAccess = null;
@@ -47,6 +47,7 @@ for (const cand of [
     break;
   } catch {}
 }
+const DEFAULT_T3_RUNTIME_HINTS = memoryAccessMod?.DEFAULT_T3_RUNTIME_HINTS || DEFAULT_T3_RUNTIME_HINTS_FALLBACK;
 const MEMORY_ONLY_MODE = process.argv.includes("--memory-only");
 
 const METADATA_TRUSTED_TOP_LEVEL_KEYS = Object.freeze([
@@ -154,7 +155,7 @@ function assertNoSymlinkPathBin(target, { allowMissing = true, includeTarget = t
   return absolute;
 }
 function readT3RuntimeHintsFallback(hintsPath = path.join(HUB_DIR, T3_RUNTIME_HINTS_FILE)) {
-  const defaults = memoryAccessMod?.DEFAULT_T3_RUNTIME_HINTS || DEFAULT_T3_RUNTIME_HINTS_FALLBACK;
+  const defaults = DEFAULT_T3_RUNTIME_HINTS;
   const untrusted = (warning) => ({
     trusted: false,
     enabled: false,
@@ -252,8 +253,21 @@ function memoryAccessStatus() {
   try { return memoryAccess ? memoryAccess.readMemoryOnlyStatus() : { ok: false, enabled: false, state: "unknown", serverVersion: "1", vaultAvailable: false }; }
   catch { return { ok: false, enabled: false, state: "unknown", serverVersion: "1", vaultAvailable: false }; }
 }
+const MEMORY_TOOL_NAMES = Object.freeze(new Set([
+  "memory_search",
+  "memory_read",
+  "memory_write",
+  "memory_consolidate",
+  "memory_rollback",
+]));
+const MEMORY_ONLY_ALLOWED_TOOLS = Object.freeze(new Set([
+  "memory_status",
+  "plan_update",
+  ...MEMORY_TOOL_NAMES,
+]));
 function agentMemoryEnabled() { return memoryAccessStatus().state === "enabled"; }
-function isMemoryTool(name) { return typeof name === "string" && name.startsWith("memory_") && name !== "memory_status"; }
+function isMemoryTool(name) { return typeof name === "string" && MEMORY_TOOL_NAMES.has(name); }
+function isAllowedInMemoryOnlyMode(name) { return typeof name === "string" && MEMORY_ONLY_ALLOWED_TOOLS.has(name); }
 
 let memoryVault = null;
 let memoryVaultLoaded = false;
@@ -405,7 +419,7 @@ function projectModeFor(projects, root, name) {
 }
 function parseSkillMeta(skillFile) {
   let raw = "";
-  try { raw = fs.readFileSync(skillFile, "utf8"); } catch { return { name: "", description: "" }; }
+  try { raw = readSkillFileLimited(path.dirname(skillFile), skillFile, SKILL_READ_MAX_BYTES).content; } catch { return { name: "", description: "" }; }
   let name = "", description = "";
   const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (fm) {
@@ -428,10 +442,11 @@ function parseSkillMeta(skillFile) {
   }
   return { name, description };
 }
-function findSkillDirsRecursive(root, maxDepth = 4) {
+function findSkillDirsRecursive(root, maxDepth = 4, realRoot = realpathOrNull(root)) {
   const out = [];
-  if (!dirExistsBin(root)) return out;
-  const stack = [{ dir: root, depth: 0 }];
+  if (!realRoot || !dirExistsBin(realRoot)) return out;
+  const visited = new Set([realRoot]);
+  const stack = [{ dir: realRoot, depth: 0 }];
   while (stack.length) {
     const { dir, depth } = stack.pop();
     let entries = [];
@@ -439,50 +454,108 @@ function findSkillDirsRecursive(root, maxDepth = 4) {
     for (const ent of entries) {
       if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
       const full = path.join(dir, ent.name);
-      if (skillFileExists(path.join(full, "SKILL.md"))) out.push(full);
-      if (depth < maxDepth) stack.push({ dir: full, depth: depth + 1 });
+      const realFull = realpathOrNull(full);
+      if (!realFull || !dirExistsBin(realFull) || !isStrictlyInside(realRoot, realFull)) continue;
+      if (skillFileExists(path.join(realFull, "SKILL.md"))) out.push(realFull);
+      if (depth < maxDepth && !visited.has(realFull)) {
+        visited.add(realFull);
+        stack.push({ dir: realFull, depth: depth + 1 });
+      }
     }
   }
   return out;
 }
-function discoverSkills(projectRoot) {
-  const roots = [
-    path.join(HUB_DIR, "skills"),
-    path.join(HUB_DIR, "packages"),
-    path.join(HOME_DIR, ".agents", "skills"),
-    path.join(HOME_DIR, ".zcode", "skills"),
-    path.join(HOME_DIR, ".claude", "skills"),
-    path.join(HOME_DIR, ".config", "muse", "skills"),
-    path.join(HOME_DIR, ".pi", "agent", "skills"),
-    path.join(HOME_DIR, ".codex", "skills"),
-  ];
-  try {
-    const agyRoot = path.join(HOME_DIR, ".t3", "userdata", "providers", "antigravity");
-    for (const inst of listDirsBin(agyRoot)) roots.push(path.join(inst, "config", "skills"));
-  } catch {}
-  if (projectRoot) {
-    roots.push(path.join(projectRoot, ".agents", "skills"));
-    roots.push(path.join(projectRoot, ".claude", "skills"));
-    roots.push(path.join(projectRoot, ".codex", "skills"));
-  }
-  const byId = new Map();
-  function addDir(dir) {
+function hasNoSymlinkSegmentsWithin(baseDir, candidateDir) {
+  const base = path.resolve(baseDir);
+  const candidate = path.resolve(candidateDir);
+  const rel = path.relative(base, candidate);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  let cur = base;
+  for (const part of rel.split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, part);
     try {
-      if (!skillFileExists(path.join(dir, "SKILL.md"))) return;
-      const id = path.basename(dir);
-      if (!id || id.startsWith(".")) return;
-      const meta = parseSkillMeta(path.join(dir, "SKILL.md"));
-      byId.set(id, { id, name: meta.name || id, description: meta.description || "", dir, path: path.join(dir, "SKILL.md") });
+      const st = fs.lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+function discoverSkills(projectRoot) {
+  const realHome = realpathOrNull(HOME_DIR);
+  const realHub = realpathOrNull(HUB_DIR);
+  const rootSpecs = [];
+  if (realHub && dirExistsBin(realHub)) {
+    rootSpecs.push(
+      { root: path.join(realHub, "skills"), owner: realHub, isPackages: false },
+      { root: path.join(realHub, "packages"), owner: realHub, isPackages: true },
+    );
+  }
+  if (realHome && dirExistsBin(realHome)) {
+    for (const rel of [
+      [".agents", "skills"],
+      [".zcode", "skills"],
+      [".claude", "skills"],
+      [".config", "muse", "skills"],
+      [".pi", "agent", "skills"],
+      [".codex", "skills"],
+    ]) {
+      rootSpecs.push({ root: path.join(realHome, ...rel), owner: realHome, isPackages: false });
+    }
+    try {
+      const agyRoot = path.join(realHome, ".t3", "userdata", "providers", "antigravity");
+      if (hasNoSymlinkSegmentsWithin(realHome, agyRoot)) {
+        const realAgyRoot = realpathOrNull(agyRoot);
+        if (realAgyRoot && dirExistsBin(realAgyRoot) && isStrictlyInside(realHome, realAgyRoot)) {
+          for (const inst of listDirsBin(realAgyRoot)) {
+            const realInst = realpathOrNull(inst);
+            if (realInst && isStrictlyInside(realAgyRoot, realInst)) {
+              rootSpecs.push({ root: path.join(realInst, "config", "skills"), owner: realInst, isPackages: false });
+            }
+          }
+        }
+      }
     } catch {}
   }
-  for (const root of roots) {
-    if (!dirExistsBin(root)) continue;
-    const isPackages = root.endsWith("packages");
+  if (typeof projectRoot === "string" && projectRoot.trim() && path.isAbsolute(projectRoot)) {
+    try {
+      const projSt = fs.lstatSync(projectRoot);
+      if (!projSt.isSymbolicLink() && projSt.isDirectory()) {
+        const realProject = realpathOrNull(projectRoot);
+        if (realProject && dirExistsBin(realProject)) {
+          rootSpecs.push(
+            { root: path.join(realProject, ".agents", "skills"), owner: realProject, isPackages: false },
+            { root: path.join(realProject, ".claude", "skills"), owner: realProject, isPackages: false },
+            { root: path.join(realProject, ".codex", "skills"), owner: realProject, isPackages: false },
+          );
+        }
+      }
+    } catch {}
+  }
+  const byId = new Map();
+  function addDir(dir, realRoot) {
+    try {
+      const realDir = realpathOrNull(dir);
+      if (!realDir || !dirExistsBin(realDir) || !isStrictlyInside(realRoot, realDir)) return;
+      const skillFile = path.join(realDir, "SKILL.md");
+      const realSkillFile = realpathOrNull(skillFile);
+      if (!realSkillFile || !skillFileExists(realSkillFile) || !isStrictlyInside(realDir, realSkillFile)) return;
+      const id = path.basename(dir);
+      if (!id || id.startsWith(".")) return;
+      const meta = parseSkillMeta(realSkillFile);
+      byId.set(id, { id, name: meta.name || id, description: meta.description || "", dir: realDir, path: realSkillFile });
+    } catch {}
+  }
+  for (const { root, owner, isPackages } of rootSpecs) {
+    if (!hasNoSymlinkSegmentsWithin(owner, root)) continue;
+    const realRoot = realpathOrNull(root);
+    if (!realRoot || !dirExistsBin(realRoot) || !isStrictlyInside(owner, realRoot)) continue;
     if (isPackages) {
-      for (const d of listDirsBin(root)) addDir(d);
-      for (const d of findSkillDirsRecursive(root, 4)) addDir(d);
+      for (const d of listDirsBin(realRoot)) addDir(d, realRoot);
+      for (const d of findSkillDirsRecursive(realRoot, 4, realRoot)) addDir(d, realRoot);
     } else {
-      for (const d of listDirsBin(root)) addDir(d);
+      for (const d of listDirsBin(realRoot)) addDir(d, realRoot);
     }
   }
   return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
@@ -500,22 +573,23 @@ function findSkill(slug, projectRoot) {
   if (found) return found;
   throw new Error("skill not found: " + slug);
 }
-function readSkillFileLimited(dir, filePath, maxBytes) {
-  const st = fs.statSync(filePath);
-  if (!st.isFile()) throw new Error("not a file: " + filePath);
-  const truncated = st.size > maxBytes;
-  let buf;
-  if (truncated) {
-    const fd = fs.openSync(filePath, "r");
-    try {
-      buf = Buffer.alloc(maxBytes);
-      const n = fs.readSync(fd, buf, 0, maxBytes, 0);
-      buf = buf.subarray(0, n);
-    } finally { fs.closeSync(fd); }
-  } else {
-    buf = fs.readFileSync(filePath);
-  }
-  return { content: buf.toString("utf8"), truncated, size: st.size };
+function readSkillFileLimited(dir, filePath, maxBytes = SKILL_READ_MAX_BYTES) {
+  const limit = Number.isInteger(maxBytes) && maxBytes > 0 ? maxBytes : SKILL_READ_MAX_BYTES;
+  const fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) throw new Error("not a file: " + filePath);
+    const truncated = st.size > limit;
+    const toRead = Math.min(st.size, limit);
+    const buf = Buffer.alloc(toRead);
+    let offset = 0;
+    while (offset < toRead) {
+      const n = fs.readSync(fd, buf, offset, toRead - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    return { content: buf.subarray(0, offset).toString("utf8"), truncated, size: st.size };
+  } finally { fs.closeSync(fd); }
 }
 function mcpRouterCandidates() {
   return [
@@ -736,24 +810,20 @@ function memoizeVault(names) {
 }
 function memoryTools() {
   const tools = [
-    { name: "memory_status", description: "Report Agent memory access and the project bound to this T3 process without creating a vault. Before using memory, call this first and confirm projectBound is true and projectRoot matches the current T3 project; then pass that exact projectRoot automatically on every memory call. If unbound, stop: tool arguments cannot choose a project.", inputSchema: { type: "object", properties: {} } },
+    { name: "memory_status", description: "Report Agent memory access and bound T3 project (no vault creation). Call first, confirm projectBound=true and projectRoot, then pass that exact projectRoot on every memory call; if unbound, stop.", inputSchema: { type: "object", properties: {} } },
+    { name: "memory_search", description: "Search bound project memories (projectRoot from memory_status; no global).", inputSchema: { type: "object", properties: { query: { type: "string" }, module: { type: "string" }, limit: { type: "number", minimum: 1, maximum: 20, default: 6 }, scope: { type: "string", enum: ["shared", "worktree"] }, scopeFilter: { type: "string", enum: ["auto", "shared", "worktree", "all"] }, projectRoot: { type: "string" } }, required: ["query", "projectRoot"] } },
+    { name: "memory_read", description: "Read memory by id with full content/history (projectRoot from memory_status).", inputSchema: { type: "object", properties: { module: { type: "string" }, id: { type: "string" }, scope: { type: "string", enum: ["shared", "worktree"] }, scopeFilter: { type: "string", enum: ["auto", "shared", "worktree", "all"] }, projectRoot: { type: "string" } }, required: ["id", "projectRoot"] } },
+    { name: "memory_write", description: "Write/evolve pitfall or constraint (projectRoot from memory_status; no global; pinned/core human-only).", inputSchema: { type: "object", properties: { module: { type: "string" }, title: { type: "string" }, content: { type: "string" }, kind: { type: "string" }, tags: { type: "array" }, agent: { type: "string" }, supersedesId: { type: "string" }, autoEvolve: { type: "boolean" }, pinned: { type: "boolean" }, scope: { type: "string", enum: ["shared", "worktree"] }, scopeFilter: { type: "string", enum: ["auto", "shared", "worktree", "all"] }, projectRoot: { type: "string" } }, required: ["module", "title", "content", "projectRoot"] } },
+    { name: "memory_consolidate", description: "Consolidate unprotected memories (projectRoot from memory_status; no global).", inputSchema: { type: "object", properties: { projectRoot: { type: "string" }, projectSlug: { type: "string", description: "Slug check (_global rejected)." }, dryRun: { type: "boolean" } }, required: ["projectRoot"] } },
+    { name: "memory_rollback", description: "Roll back unprotected memory (projectRoot from memory_status; no global).", inputSchema: { type: "object", properties: { id: { type: "string" }, targetVersion: { type: "number" }, revisionId: { type: "string" }, projectRoot: { type: "string" }, projectSlug: { type: "string", description: "Slug check (_global rejected)." } }, required: ["id", "projectRoot"] } },
   ];
-  tools.push(
-      { name: "memory_search", description: "Call memory_status first, confirm its projectRoot is the current T3 project, then pass that exact path automatically. Search only that project's shared/worktree memories; global memory is never included. Shared means shared by worktrees of this same project.", inputSchema: { type: "object", properties: { query: { type: "string" }, module: { type: "string" }, limit: { type: "number", minimum: 1, maximum: 20, default: 6 }, scope: { type: "string", enum: ["shared", "worktree"] }, scopeFilter: { type: "string", enum: ["auto", "shared", "worktree", "all"] }, projectRoot: { type: "string" } }, required: ["query", "projectRoot"] } },
-      { name: "memory_read", description: "Call memory_status first, confirm its projectRoot is the current T3 project, then pass that exact path automatically. Read an item by ID only inside that project and requested scope; full content and revision history are returned.", inputSchema: { type: "object", properties: { module: { type: "string" }, id: { type: "string" }, scope: { type: "string", enum: ["shared", "worktree"] }, scopeFilter: { type: "string", enum: ["auto", "shared", "worktree", "all"] }, projectRoot: { type: "string" } }, required: ["id", "projectRoot"] } },
-      { name: "memory_write", description: "Call memory_status first, confirm its projectRoot is the current T3 project, then pass that exact path automatically. Write or evolve a verified non-obvious pitfall or durable constraint only in that project. Shared means shared by worktrees of the same project. Pinned/core tags and entries are human-only.", inputSchema: { type: "object", properties: { module: { type: "string" }, title: { type: "string" }, content: { type: "string" }, kind: { type: "string" }, tags: { type: "array" }, agent: { type: "string" }, supersedesId: { type: "string" }, autoEvolve: { type: "boolean" }, pinned: { type: "boolean" }, scope: { type: "string", enum: ["shared", "worktree"] }, scopeFilter: { type: "string", enum: ["auto", "shared", "worktree", "all"] }, projectRoot: { type: "string" } }, required: ["module", "title", "content", "projectRoot"] } },
-      { name: "memory_consolidate", description: "Call memory_status first, confirm its projectRoot is the current T3 project, then pass that exact path automatically. Consolidate overlapping unprotected memories only in that project.", inputSchema: { type: "object", properties: { projectRoot: { type: "string" }, projectSlug: { type: "string", description: "Optional identity check; must match projectRoot. _global is rejected." }, dryRun: { type: "boolean" } }, required: ["projectRoot"] } },
-      { name: "memory_rollback", description: "Call memory_status first, confirm its projectRoot is the current T3 project, then pass that exact path automatically. Roll back an unprotected item only inside that project.", inputSchema: { type: "object", properties: { id: { type: "string" }, targetVersion: { type: "number" }, revisionId: { type: "string" }, projectRoot: { type: "string" }, projectSlug: { type: "string", description: "Optional identity check; must match projectRoot. _global is rejected." } }, required: ["id", "projectRoot"] } },
-  );
   if (hubSubagentsMod && typeof hubSubagentsMod.resolveSubagentRoute === "function") {
-    tools.push({ name: "subagent_resolve", description: "Resolve live sub-agent provider/model/effort route from ~/.t3/hub/subagents.json + project overrides before delegate_task.", inputSchema: { type: "object", properties: { idOrTitle: { type: "string" }, role: { type: "string" }, projectRoot: { type: "string" } } } });
+    tools.push({ name: "subagent_resolve", description: "Resolve live sub-agent route from Hub config before delegate_task.", inputSchema: { type: "object", properties: { idOrTitle: { type: "string" }, role: { type: "string" }, projectRoot: { type: "string" } } } });
   }
   // plan_update is available even without memoryVault for Pi/general hosts
   if (hubTaskBoardMod && planUpdateRouter) tools.push(planUpdateRouter.PLAN_UPDATE_TOOL);
   tools.push(
-    { name: "context_search", description: "Call memory_status first, confirm its projectRoot is the current T3 project, then pass that exact path automatically. Search only that project's memories and available skills. Shared means shared by worktrees of this same project.", inputSchema: { type: "object", properties: { query: { type: "string" }, projectRoot: { type: "string" }, limit: { type: "number", minimum: 1, maximum: 20, default: 6 }, scopeFilter: { type: "string", enum: ["auto", "shared", "worktree", "all"] } }, required: ["query", "projectRoot"] } },
-    { name: "skill_read", description: "Read a skill SKILL.md on demand (Runelay read_skill).", inputSchema: { type: "object", properties: { slug: { type: "string" }, projectRoot: { type: "string" } }, required: ["slug"] } },
-    { name: "skill_read_file", description: "Read a file inside a skill dir (Runelay read_skill_file).", inputSchema: { type: "object", properties: { slug: { type: "string" }, relativePath: { type: "string" }, projectRoot: { type: "string" } }, required: ["slug", "relativePath"] } },
+    { name: "skill_read", description: "Read a skill SKILL.md, or a relative file inside its dir via relativePath.", inputSchema: { type: "object", properties: { slug: { type: "string" }, relativePath: { type: "string" }, projectRoot: { type: "string" } }, required: ["slug"] } },
   );
   return tools;
 }
@@ -1097,9 +1167,37 @@ function writeResponse(res, framed) {
     process.stdout.write(body + "\n");
   }
 }
+function readSkillRelativeFile(skill, relativePath) {
+  if (relativePath === undefined || relativePath === null || relativePath === "") throw new Error("relativePath required");
+  if (typeof relativePath !== "string" || relativePath.includes("\0")) throw new Error("invalid relativePath: " + relativePath);
+  if (path.isAbsolute(relativePath)) throw new Error("invalid relativePath (must be relative): " + relativePath);
+  const target = path.resolve(skill.dir, relativePath);
+  const rel = path.relative(skill.dir, target);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) throw new Error("path traversal blocked: " + relativePath);
+  const realSkill = fs.realpathSync(skill.dir);
+  const realTarget = fs.realpathSync(target);
+  const realRel = path.relative(realSkill, realTarget);
+  if (!realRel || realRel.startsWith("..") || path.isAbsolute(realRel)) throw new Error("path traversal blocked: " + relativePath);
+  const { content, truncated, size } = readSkillFileLimited(skill.dir, realTarget, SKILL_READ_MAX_BYTES);
+  return { content: [{ type: "text", text: JSON.stringify({ slug: skill.id, relativePath, path: target, content, truncated, size }) }] };
+}
+function sanitizeMemoryError(raw) {
+  let msg = typeof raw === "string"
+    ? raw
+    : (raw && typeof raw.message === "string" ? raw.message : (raw && typeof raw.code === "string" ? raw.code : "memory_search_failed"));
+  msg = msg.replace(/[\r\n\0]+/g, " ").trim();
+  msg = msg.replace(/(\/\/)[^@\s/:]+:[^@\s/]+@/g, "$1***:***@");
+  msg = msg.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer ***");
+  msg = msg.replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/g, "***");
+  msg = msg.replace(/\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*)\S+/gi, "$1***");
+  msg = msg.replace(/(?:\/(?:Users|home|private|var|tmp|etc|opt|Library|Volumes)\/[^\s'",:;)\]]+|[A-Za-z]:\\[^\s'",:;)\]]+)/g, "<path>");
+  msg = msg.replace(/\s+/g, " ").trim().slice(0, 160);
+  return msg || "memory_search_failed";
+}
 async function handleToolsList() {
   const enabled = agentMemoryEnabled();
   const memoryOnlyTools = memoryTools().filter((tool) => {
+    if (!isAllowedInMemoryOnlyMode(tool.name)) return false;
     if (tool.name === "memory_status" || tool.name === "plan_update") return true;
     return enabled && isMemoryTool(tool.name);
   });
@@ -1124,7 +1222,7 @@ async function handleToolsList() {
 async function handleToolsCall(params) {
   const name = params?.name;
   const args = params?.arguments || {};
-  if (MEMORY_ONLY_MODE && name !== "memory_status" && name !== "plan_update" && !isMemoryTool(name)) {
+  if (MEMORY_ONLY_MODE && !isAllowedInMemoryOnlyMode(name)) {
     throw new Error("tool unavailable in memory-only mode");
   }
   if (name === "memory_status") {
@@ -1177,18 +1275,37 @@ async function handleToolsCall(params) {
     const scopes = memoryScopeOptions(args);
     const startedAt = Date.now();
     let memories = [];
-    if (getMemoryVault()) {
+    let memoryError = null;
+    if (!getMemoryVault()) {
+      memoryError = "memory_vault_unavailable";
+    } else {
       try {
         const res = await vaultSearch({ projectRoot, query, module: args.module, includeGlobal: false, limit, ...scopes });
-        if (res && Array.isArray(res.items)) memories = res.items;
-        else if (res && Array.isArray(res.content)) {
-          try {
-            const first = res.content.find((c) => c && typeof c.text === "string");
-            const parsed = first ? JSON.parse(first.text) : null;
-            if (parsed && Array.isArray(parsed.items)) memories = parsed.items;
-          } catch {}
-        } else if (Array.isArray(res)) memories = res;
-      } catch { memories = []; }
+        if (res && res.ok === false) {
+          memoryError = sanitizeMemoryError(res.error || "memory_search_failed");
+        } else if (res && Array.isArray(res.items)) {
+          memories = res.items;
+        } else if (res && Array.isArray(res.content)) {
+          const first = res.content.find((c) => c && typeof c.text === "string");
+          if (res.isError === true) {
+            memoryError = sanitizeMemoryError(first ? first.text : "memory_search_failed");
+          } else if (first) {
+            let parsed = null;
+            try { parsed = JSON.parse(first.text); }
+            catch { memoryError = "memory_search_invalid_response"; }
+            if (!memoryError) {
+              if (parsed && parsed.ok === false) memoryError = sanitizeMemoryError(parsed.error || "memory_search_failed");
+              else if (parsed && Array.isArray(parsed.items)) memories = parsed.items;
+              else if (Array.isArray(parsed)) memories = parsed;
+            }
+          }
+        } else if (Array.isArray(res)) {
+          memories = res;
+        }
+      } catch (err) {
+        memories = [];
+        memoryError = sanitizeMemoryError(err);
+      }
     }
     const memoriesOut = memories.slice(0, limit).map((m) => {
       const text = String((m && (m.content || m.snippet || m.text)) || "");
@@ -1206,34 +1323,24 @@ async function handleToolsCall(params) {
       const hay = (s.id + " " + s.name + " " + s.description + " " + s.dir + " " + s.path).toLowerCase();
       return hay.includes(ql);
     }).slice(0, limit).map((s) => ({ slug: s.id, id: s.id, name: s.name, description: s.description, path: s.path }));
-    const payload = { query, memories: memoriesOut, skills, tookMs: Date.now() - startedAt };
+    const payload = memoryError
+      ? { ok: false, memoryError, query, memories: memoriesOut, skills, tookMs: Date.now() - startedAt }
+      : { ok: true, query, memories: memoriesOut, skills, tookMs: Date.now() - startedAt };
     return { content: [{ type: "text", text: JSON.stringify(payload) }] };
   }
   if (name === "skill_read") {
     const projectRoot = args.projectRoot || resolveProjectRoot();
     const skill = findSkill(args.slug, projectRoot);
+    if (args.relativePath !== undefined && args.relativePath !== null && args.relativePath !== "") {
+      return readSkillRelativeFile(skill, args.relativePath);
+    }
     const { content, truncated, size } = readSkillFileLimited(skill.dir, skill.path, SKILL_READ_MAX_BYTES);
     return { content: [{ type: "text", text: JSON.stringify({ slug: skill.id, name: skill.name, description: skill.description, path: skill.path, content, truncated, size }) }] };
   }
   if (name === "skill_read_file") {
     const projectRoot = args.projectRoot || resolveProjectRoot();
     const skill = findSkill(args.slug, projectRoot);
-    const relativePath = args.relativePath;
-    if (typeof relativePath !== "string" || !relativePath) throw new Error("relativePath required");
-    if (path.isAbsolute(relativePath)) throw new Error("invalid relativePath (must be relative): " + relativePath);
-    const target = path.resolve(skill.dir, relativePath);
-    const rel = path.relative(skill.dir, target);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) throw new Error("path traversal blocked: " + relativePath);
-    try {
-      const realTarget = fs.realpathSync(target);
-      const realSkill = fs.realpathSync(skill.dir);
-      const realRel = path.relative(realSkill, realTarget);
-      if (realRel.startsWith("..") || path.isAbsolute(realRel)) throw new Error("path traversal blocked: " + relativePath);
-    } catch (e) {
-      if (e && String(e.message).includes("traversal")) throw e;
-    }
-    const { content, truncated, size } = readSkillFileLimited(skill.dir, target, SKILL_READ_MAX_BYTES);
-    return { content: [{ type: "text", text: JSON.stringify({ slug: skill.id, relativePath, path: target, content, truncated, size }) }] };
+    return readSkillRelativeFile(skill, args.relativePath);
   }
   if (name === "memory_consolidate") {
     if (!getMemoryVault()) throw new Error("memory-vault not available");
@@ -1357,7 +1464,7 @@ if (require.main === module) {
   process.stdin.on("end", () => { for (const k of [...stdioPool.keys()]) killPoolEntry(k); });
 }
 if (require.main !== module) {
-  module.exports = { handleToolsCall, handleToolsList, handleMessage, memoryTools, withTimeout, spawnStdioUpstream, killPoolEntry, sendToStdio, stdioPool, discoverSkills, findSkill, isT3CodeRuntime, isTrustedT3ProviderPath, metadataPointsUnderT3Providers, readT3RuntimeHints, readT3RuntimeHintsFallback, buildT3RuntimeHintsPayload, MAX_BUFFER_BYTES, SKILL_READ_MAX_BYTES };
+  module.exports = { handleToolsCall, handleToolsList, handleMessage, memoryTools, withTimeout, spawnStdioUpstream, killPoolEntry, sendToStdio, stdioPool, discoverSkills, findSkill, isT3CodeRuntime, isTrustedT3ProviderPath, metadataPointsUnderT3Providers, readT3RuntimeHints, readT3RuntimeHintsFallback, buildT3RuntimeHintsPayload, DEFAULT_T3_RUNTIME_HINTS, DEFAULT_T3_RUNTIME_HINTS_FALLBACK, MAX_BUFFER_BYTES, SKILL_READ_MAX_BYTES };
 }
 
 
