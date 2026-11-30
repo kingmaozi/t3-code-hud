@@ -104,9 +104,11 @@ function getAgyQuotaReader() {
   const key = `${t3Paths.homeDir}\0${t3Paths.baseDir}\0${t3Paths.userDataDir}\0${t3Paths.toolsDir}\0${pluginDir}`;
   if (_agyQuotaInstance && _agyQuotaKey === key) return _agyQuotaInstance;
   try {
-    const { createAgyQuotaReader } = require(agyQuotaModule);
-    if (typeof createAgyQuotaReader !== "function") return null;
-    _agyQuotaInstance = createAgyQuotaReader({
+    const mod = require(agyQuotaModule);
+    if (mod?.SUPPORTS_MANUAL_PROBE_GATE !== true || typeof mod?.createAgyQuotaReader !== "function") {
+      return null;
+    }
+    const reader = mod.createAgyQuotaReader({
       homeDir: t3Paths.homeDir,
       t3CodeHome: process.env.T3CODE_HOME || "",
       baseDir: t3Paths.baseDir,
@@ -114,6 +116,10 @@ function getAgyQuotaReader() {
       toolsDir: t3Paths.toolsDir,
       pluginDir,
     });
+    if (reader?.supportsManualProbeGate !== true || typeof reader?.readAgyQuotas !== "function") {
+      return null;
+    }
+    _agyQuotaInstance = reader;
     _agyQuotaKey = key;
     return _agyQuotaInstance;
   } catch {
@@ -4393,6 +4399,7 @@ async function hubCall(action, payload = {}) {
       }
       case "quota:external": {
         const force = payload?.force === true;
+        const manualAgyProbe = payload?.manualAgyProbe === true;
         const localEnvId = readHudLocalEnvironmentId();
         const rawObserved = payload?.observedEnvId ?? payload?.environmentId;
         const observed = typeof rawObserved === "string" ? rawObserved.trim() : "";
@@ -4411,7 +4418,7 @@ async function hubCall(action, payload = {}) {
         const agyReader = skipAgy ? null : getAgyQuotaReader();
         const [devinRes, agyRes] = await Promise.allSettled([
           getDevinQuotaReader().readDevinQuota({ force }),
-          agyReader ? agyReader.readAgyQuotas({ force }) : Promise.resolve(null),
+          agyReader ? agyReader.readAgyQuotas({ allowProbe: manualAgyProbe }) : Promise.resolve(null),
         ]);
         const devin = devinRes.status === "fulfilled" ? devinRes.value : null;
         const agy = agyRes.status === "fulfilled" ? agyRes.value : null;
@@ -4422,18 +4429,17 @@ async function hubCall(action, payload = {}) {
             if (p) providers.push(p);
           }
         }
-        if (!skipAgy && !isTestEnv() && localEnvId && agy?.available && Array.isArray(agy.providers) && agy.providers.length > 0) {
-          try {
-            agyReader?.queueQuotaMirror?.({ environmentId: localEnvId, providers: agy.providers });
-          } catch {}
-        }
         if (!skipLocalAgy) sweepHostPlanMirrors();
         return {
           ok: true,
           providers,
           t3EnvironmentId: localEnvId,
+          agyManualOnly: true,
           ...(isRemoteObserved ? { agySkippedRemote: true } : {}),
           ...(skipAgyForNative ? { agySkippedNative: true } : {}),
+          ...(agy?.canProbe === true ? { agyCanProbe: true } : {}),
+          ...(Number.isFinite(agy?.cooldownUntil) ? { agyCooldownUntil: agy.cooldownUntil } : {}),
+          ...(agy?.latched === true ? { agyLatched: true } : {}),
           ...(agy?.pending === true ? { pending: true } : {}),
         };
       }

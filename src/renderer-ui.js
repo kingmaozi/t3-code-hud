@@ -1976,6 +1976,19 @@
     .t3-qcard-fill.mid { background: #d97706; }
     .t3-qcard-fill.err { background: #dc2626; }
     .t3-qcard-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 11px; color: var(--hud-muted); font-variant-numeric: tabular-nums; }
+    .t3-qcard-manual-empty { display: flex; flex-direction: column; gap: 10px; }
+    .t3-qcard-manual-hint { font-size: 11.5px; line-height: 1.45; color: var(--hud-muted); }
+    .t3-qcard-manual-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--hud-border); }
+    .t3-qcard-manual-status { font-size: 10.5px; color: var(--hud-muted); line-height: 1.3; min-width: 0; }
+    .t3-qcard-manual-btn { flex: none; padding: 3px 9px; border-radius: 6px; border: 1px solid var(--hud-border); background: color-mix(in srgb, var(--hud-fg) 6%, transparent); color: var(--hud-fg); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 0.12s ease, opacity 0.12s ease; }
+    .t3-qcard-manual-btn:hover:not(:disabled) { background: var(--hud-hover); }
+    .t3-qcard-manual-btn:focus-visible { outline: 2px solid var(--hud-fg); outline-offset: 1px; }
+    .t3-qcard-manual-btn:disabled { opacity: 0.52; cursor: not-allowed; }
+    .t3-qcard-manual-btn.is-primary { align-self: flex-start; padding: 5px 12px; }
+    .t3-qcard-manual-error { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 6px; margin-top: 8px; padding: 6px 8px; border-radius: 6px; background: color-mix(in srgb, #dc2626 10%, transparent); border: 1px solid color-mix(in srgb, #dc2626 28%, transparent); color: #dc2626; font-size: 11px; line-height: 1.4; word-break: break-word; }
+    .t3-qcard-manual-empty .t3-qcard-manual-error { margin-top: 0; }
+    .t3-qcard-manual-error-code { font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 10px; font-weight: 650; }
+    .t3-qcard-manual-error-msg { color: var(--hud-fg); }
     #t3-hud-topbar.is-hidden {
       display: none !important;
     }
@@ -2885,6 +2898,10 @@
   let externalQuotaNeedsRecheck = false;
   let externalQuotaPendingTimer = null;
   let externalQuotaPendingRetries = 0;
+  let agyManualState = { canProbe: false, cooldownUntil: null, latched: false, probing: false, lastError: null };
+  let agyManualProbeSeq = 0;
+  let agyManualPendingTimer = null;
+  let agyManualPendingRetries = 0;
   let lastExternalQuotaEnvId = "";
   let lastLocalHasNativeAgy = false;
   let externalQuotaSkippedLocalAgy = false;
@@ -2894,10 +2911,64 @@
   const REMOTE_EXTERNAL_QUOTA_POLL_MS = 60_000;
   const EXTERNAL_QUOTA_PENDING_MAX_RETRIES = 3;
   const EXTERNAL_QUOTA_PENDING_DELAY_MS = 6_000;
+  const AGY_MANUAL_PENDING_MAX_RETRIES = 4;
+  const AGY_MANUAL_PENDING_DELAY_MS = 4_000;
   function clearExternalQuotaPendingTimer() {
     if (externalQuotaPendingTimer) {
       if (typeof clearTimeout === "function") clearTimeout(externalQuotaPendingTimer);
       externalQuotaPendingTimer = null;
+    }
+  }
+  function clearAgyManualPendingTimer() {
+    if (agyManualPendingTimer) {
+      if (typeof clearTimeout === "function") clearTimeout(agyManualPendingTimer);
+      agyManualPendingTimer = null;
+    }
+  }
+  function invalidateAgyManualProbe() {
+    if (typeof agyManualProbeSeq === "number") agyManualProbeSeq += 1;
+    clearAgyManualPendingTimer();
+    agyManualPendingRetries = 0;
+    if (typeof agyManualState === "object" && agyManualState) {
+      agyManualState.probing = false;
+    }
+  }
+  function isCurrentAgyManualProbe(seq, targetEnvId) {
+    if (disposed || document?.hidden) return false;
+    if (seq !== agyManualProbeSeq) return false;
+    if (!isConfirmedLocalQuotaEnv(targetEnvId)) return false;
+    const obs = readExternalQuotaObservation();
+    if (obs.hasNativeAgy) return false;
+    const liveEnvId = String(obs.environmentId || "").trim().toLowerCase();
+    return liveEnvId === targetEnvId.toLowerCase();
+  }
+  function syncAgyManualStateFromResponse(res) {
+    if (!res || typeof res !== "object" || typeof agyManualState !== "object" || !agyManualState) return;
+    if (res.agySkippedRemote === true || res.agySkippedNative === true) return;
+    const isManualProtocol = res.agyManualOnly === true;
+    if (typeof res.agyCanProbe === "boolean") {
+      agyManualState.canProbe = res.agyCanProbe;
+    } else if (isManualProtocol) {
+      agyManualState.canProbe = false;
+    }
+    if (res.agyCooldownUntil !== undefined) {
+      if (res.agyCooldownUntil === null || res.agyCooldownUntil === "") {
+        agyManualState.cooldownUntil = null;
+      } else if (typeof res.agyCooldownUntil === "number" && Number.isFinite(res.agyCooldownUntil)) {
+        agyManualState.cooldownUntil = res.agyCooldownUntil;
+      } else if (typeof res.agyCooldownUntil === "string" && res.agyCooldownUntil.trim()) {
+        const parsedCooldown = Date.parse(res.agyCooldownUntil);
+        agyManualState.cooldownUntil = Number.isFinite(parsedCooldown) ? parsedCooldown : null;
+      } else {
+        agyManualState.cooldownUntil = null;
+      }
+    } else if (isManualProtocol || typeof res.agyCanProbe === "boolean") {
+      agyManualState.cooldownUntil = null;
+    }
+    if (typeof res.agyLatched === "boolean") {
+      agyManualState.latched = res.agyLatched;
+    } else if (isManualProtocol) {
+      agyManualState.latched = false;
     }
   }
   function isConfirmedLocalQuotaEnv(envId) {
@@ -3000,64 +3071,10 @@
     const cached = remoteExternalQuotaByEnv.get(envId.toLowerCase());
     return Array.isArray(cached?.providers) ? cached.providers : [];
   }
-  function refreshRemoteExternalQuotas(force = false) {
-    if (disposed || document.hidden) return;
-    const observation = readExternalQuotaObservation();
-    const currentEnvId = typeof observation.environmentId === "string" ? observation.environmentId.trim() : "";
-    const localEnvId = typeof hudLocalQuotaEnvironmentId === "string" ? hudLocalQuotaEnvironmentId.trim() : "";
-    if (!currentEnvId || !localEnvId || currentEnvId.toLowerCase() === localEnvId.toLowerCase()) return;
-    if (typeof window === "undefined" || typeof window.__t3HudRemoteRpc !== "function") return;
-    const routeHint = typeof getRouteHint === "function" ? getRouteHint() : "";
-    const threadId = typeof extractLastThreadIdFromHint === "function" ? extractLastThreadIdFromHint(routeHint) : "";
-    if (!threadId || threadId === "__NEW__" || threadId.startsWith("__ROUTE_")) return;
-    const remoteProject = typeof getHudRemoteProject === "function"
-      ? getHudRemoteProject({ environmentId: currentEnvId, threadId })
-      : null;
-    const cwd = typeof remoteProject?.projectRoot === "string" ? remoteProject.projectRoot : "";
-    if (!cwd) return;
-    const envKey = currentEnvId.toLowerCase();
-    if (remoteExternalQuotaInFlight.has(envKey)) return;
-    const now = Date.now();
-    const lastFetchAt = remoteExternalQuotaLastFetchAt.get(envKey) || 0;
-    if (!force && now - lastFetchAt < REMOTE_EXTERNAL_QUOTA_POLL_MS) return;
-    remoteExternalQuotaInFlight.add(envKey);
-    remoteExternalQuotaLastFetchAt.set(envKey, now);
-    window.__t3HudRemoteRpc(
-      currentEnvId,
-      "projects.readFile",
-      { cwd, relativePath: ".t3-hub/quota/snapshot.json", allowMissing: true },
-      4500
-    )
-      .then((res) => {
-        if (disposed) return;
-        const fetchedAt = Date.now();
-        remoteExternalQuotaLastFetchAt.set(envKey, fetchedAt);
-        if (!res?.ok) return;
-        const fileValue = res.value ?? res.data ?? res;
-        const contents = typeof fileValue?.contents === "string" ? fileValue.contents : "";
-        const parsed = parseRemoteQuotaMirror(contents, currentEnvId, fetchedAt);
-        if (parsed.length > 0) {
-          const checkedTimes = parsed
-            .map((p) => p?.usageLimits?.checkedAt)
-            .filter((t) => typeof t === "number" && Number.isFinite(t));
-          const observedAt = checkedTimes.length ? Math.min(fetchedAt, ...checkedTimes) : fetchedAt;
-          remoteExternalQuotaByEnv.set(envKey, { providers: parsed, fetchedAt, observedAt });
-        } else {
-          remoteExternalQuotaByEnv.delete(envKey);
-        }
-        const currentObs = readExternalQuotaObservation();
-        if (String(currentObs.environmentId || "").trim().toLowerCase() === envKey) {
-          const quota = computeQuotaAndContext(latestStats);
-          renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
-          scheduleLayoutSync();
-        }
-      })
-      .catch(() => {
-        remoteExternalQuotaLastFetchAt.set(envKey, Date.now());
-      })
-      .finally(() => {
-        remoteExternalQuotaInFlight.delete(envKey);
-      });
+  function refreshRemoteExternalQuotas() {
+    // Remote quota mirror polling (.t3-hub/quota/snapshot.json via projects.readFile) is disabled;
+    // remote environments render T3 native Fiber quota data only.
+    return;
   }
   function hasNativeAgyQuotaWindows(liveState = null) {
     try {
@@ -3095,6 +3112,13 @@
       if (currentEnvId) lastExternalQuotaEnvId = currentEnvId;
       clearExternalQuotaPendingTimer();
       externalQuotaPendingRetries = 0;
+      if (typeof invalidateAgyManualProbe === "function") {
+        invalidateAgyManualProbe();
+      } else {
+        if (typeof clearAgyManualPendingTimer === "function") clearAgyManualPendingTimer();
+        if (typeof agyManualPendingRetries !== "undefined") agyManualPendingRetries = 0;
+        if (typeof agyManualState === "object" && agyManualState) agyManualState.probing = false;
+      }
       refreshRemoteExternalQuotas(force);
       return;
     }
@@ -3154,20 +3178,40 @@
           } else if (isConfirmedLocalQuotaEnv(currentEnvId)) {
             externalQuotaSkippedLocalAgy = false;
           }
+          if (!isRemoteNow && !sentSkipLocalAgy) {
+            if (typeof syncAgyManualStateFromResponse === "function") {
+              syncAgyManualStateFromResponse(res);
+            } else if (typeof agyManualState === "object" && agyManualState && res.agySkippedRemote !== true) {
+              if (typeof res.agyCanProbe === "boolean") agyManualState.canProbe = res.agyCanProbe;
+              if (res.agyCooldownUntil !== undefined) {
+                if (typeof res.agyCooldownUntil === "number" && Number.isFinite(res.agyCooldownUntil)) {
+                  agyManualState.cooldownUntil = res.agyCooldownUntil;
+                } else if (typeof res.agyCooldownUntil === "string" && res.agyCooldownUntil.trim()) {
+                  const parsedCooldown = Date.parse(res.agyCooldownUntil);
+                  agyManualState.cooldownUntil = Number.isFinite(parsedCooldown) ? parsedCooldown : null;
+                } else {
+                  agyManualState.cooldownUntil = null;
+                }
+              } else if (typeof res.agyCanProbe === "boolean") {
+                agyManualState.cooldownUntil = null;
+              }
+              if (typeof res.agyLatched === "boolean") agyManualState.latched = res.agyLatched;
+            }
+          }
           if (!(isRemoteNow && res.providers.length === 0)) {
             const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || sentSkipLocalAgy || (isRemoteNow && !res.providers.some(isAgy));
             externalQuotaProviders = preserveAgy
               ? [...res.providers, ...externalQuotaProviders.filter(isAgy)]
               : res.providers;
           }
-          if (activeIsRemote) {
-            refreshRemoteExternalQuotas(true);
-          }
-          if (latestStats) renderTopbarStats(latestStats);
+          if (latestStats && typeof renderTopbarStats === "function") renderTopbarStats(latestStats);
           else {
             const quota = computeQuotaAndContext(null);
             renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
             scheduleLayoutSync();
+            if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider && typeof renderQuotaRingPopover === "function") {
+              renderQuotaRingPopover(currentPopoverProvider);
+            }
           }
         }
         if (!activeIsRemote && res?.pending === true && !disposed && externalQuotaPendingRetries < EXTERNAL_QUOTA_PENDING_MAX_RETRIES) {
@@ -3195,6 +3239,210 @@
         if (!disposed && recheck && isConfirmedLocalQuotaEnv(current.environmentId)) {
           refreshExternalQuotas(false, false, true);
         }
+      });
+  }
+
+  function scheduleAgyManualPendingPoll(seq, targetEnvId, baselineAgySig = "[]") {
+    if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+      if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+      return;
+    }
+    const maxRetries = typeof AGY_MANUAL_PENDING_MAX_RETRIES === "number" ? AGY_MANUAL_PENDING_MAX_RETRIES : 4;
+    const delayMs = typeof AGY_MANUAL_PENDING_DELAY_MS === "number" ? AGY_MANUAL_PENDING_DELAY_MS : 4_000;
+    const rerenderAll = () => {
+      if (latestStats && typeof renderTopbarStats === "function") {
+        renderTopbarStats(latestStats);
+      } else {
+        const quota = computeQuotaAndContext(null);
+        renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+        scheduleLayoutSync();
+        if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider && typeof renderQuotaRingPopover === "function") {
+          renderQuotaRingPopover(currentPopoverProvider);
+        }
+      }
+    };
+    if (agyManualPendingRetries >= maxRetries) {
+      clearAgyManualPendingTimer();
+      agyManualPendingRetries = 0;
+      agyManualState.probing = false;
+      rerenderAll();
+      return;
+    }
+    agyManualPendingRetries += 1;
+    clearAgyManualPendingTimer();
+    agyManualPendingTimer = setTimeout(() => {
+      agyManualPendingTimer = null;
+      if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+        if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+        return;
+      }
+      const readOnlyPayload = { environmentId: targetEnvId };
+      window.__t3HubRpc("quota:external", readOnlyPayload)
+        .then((res) => {
+          if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+            if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+            return;
+          }
+          externalQuotaFetchedAt = Date.now();
+          if (!res || res.ok !== true) {
+            const rawCode = typeof res?.code === "string" && res.code.trim() ? res.code.trim() : null;
+            const rawMsg = typeof res?.error === "string" && res.error.trim()
+              ? res.error.trim()
+              : (typeof hudLang !== "undefined" && hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry.");
+            agyManualState.lastError = { code: rawCode, message: rawMsg };
+            clearAgyManualPendingTimer();
+            agyManualPendingRetries = 0;
+            agyManualState.probing = false;
+            rerenderAll();
+            return;
+          }
+          const isAgy = (p) => String(p?.driver || "").toLowerCase() === "antigravity";
+          if (Array.isArray(res.providers)) {
+            if (typeof res.t3EnvironmentId === "string" && res.t3EnvironmentId) {
+              hudLocalQuotaEnvironmentId = res.t3EnvironmentId;
+            }
+            if (typeof syncAgyManualStateFromResponse === "function") {
+              syncAgyManualStateFromResponse(res);
+            }
+            const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || (res.pending === true && !res.providers.some(isAgy));
+            externalQuotaProviders = preserveAgy
+              ? [...res.providers, ...externalQuotaProviders.filter(isAgy)]
+              : res.providers;
+          }
+          const nextAgySig = JSON.stringify((Array.isArray(res.providers) ? res.providers : []).filter(isAgy));
+          const gotNewData = Boolean(nextAgySig && nextAgySig !== "[]" && nextAgySig !== baselineAgySig);
+          if (res.pending === true && !gotNewData && agyManualPendingRetries < maxRetries) {
+            rerenderAll();
+            scheduleAgyManualPendingPoll(seq, targetEnvId, baselineAgySig);
+          } else {
+            agyManualState.lastError = null;
+            clearAgyManualPendingTimer();
+            agyManualPendingRetries = 0;
+            agyManualState.probing = false;
+            rerenderAll();
+          }
+        })
+        .catch((err) => {
+          if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+            if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+            return;
+          }
+          const rawCode = typeof err?.code === "string" && err.code.trim() ? err.code.trim() : null;
+          const rawMsg = typeof err?.message === "string" && err.message.trim()
+            ? err.message.trim()
+            : (typeof err === "string" && err.trim()
+                ? err.trim()
+                : (typeof hudLang !== "undefined" && hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry."));
+          agyManualState.lastError = { code: rawCode, message: rawMsg };
+          clearAgyManualPendingTimer();
+          agyManualPendingRetries = 0;
+          agyManualState.probing = false;
+          rerenderAll();
+        });
+    }, delayMs);
+  }
+
+  function triggerManualAgyQuotaProbe() {
+    if (disposed || document?.hidden) return;
+    if (typeof window === "undefined" || typeof window.__t3HubRpc !== "function") return;
+    if (typeof agyManualState !== "object" || !agyManualState) return;
+    const observation = readExternalQuotaObservation();
+    const currentEnvId = typeof observation.environmentId === "string" ? observation.environmentId.trim() : "";
+    if (!isConfirmedLocalQuotaEnv(currentEnvId)) return;
+    if (observation.hasNativeAgy) return;
+    if (agyManualState.probing) return;
+    const now = Date.now();
+    if (typeof agyManualState.cooldownUntil === "number" && Number.isFinite(agyManualState.cooldownUntil) && now < agyManualState.cooldownUntil) {
+      return;
+    }
+
+    const seq = ++agyManualProbeSeq;
+    const targetEnvId = currentEnvId;
+    const isAgy = (p) => String(p?.driver || "").toLowerCase() === "antigravity";
+    const baselineAgySig = JSON.stringify(Array.isArray(externalQuotaProviders) ? externalQuotaProviders.filter(isAgy) : []);
+    const rerenderPopover = () => {
+      if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider && typeof renderQuotaRingPopover === "function") {
+        renderQuotaRingPopover(currentPopoverProvider);
+      }
+    };
+    const rerenderAll = () => {
+      if (latestStats && typeof renderTopbarStats === "function") {
+        renderTopbarStats(latestStats);
+      } else {
+        const quota = computeQuotaAndContext(null);
+        renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+        scheduleLayoutSync();
+        rerenderPopover();
+      }
+    };
+
+    clearAgyManualPendingTimer();
+    agyManualPendingRetries = 0;
+    agyManualState.lastError = null;
+    agyManualState.probing = true;
+    rerenderPopover();
+
+    const maxRetries = typeof AGY_MANUAL_PENDING_MAX_RETRIES === "number" ? AGY_MANUAL_PENDING_MAX_RETRIES : 4;
+    window.__t3HubRpc("quota:external", { environmentId: targetEnvId, manualAgyProbe: true })
+      .then((res) => {
+        if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+          if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+          return;
+        }
+        externalQuotaFetchedAt = Date.now();
+        if (!res || res.ok !== true) {
+          const rawCode = typeof res?.code === "string" && res.code.trim() ? res.code.trim() : null;
+          const rawMsg = typeof res?.error === "string" && res.error.trim()
+            ? res.error.trim()
+            : (typeof hudLang !== "undefined" && hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry.");
+          agyManualState.lastError = { code: rawCode, message: rawMsg };
+          clearAgyManualPendingTimer();
+          agyManualPendingRetries = 0;
+          agyManualState.probing = false;
+          rerenderAll();
+          return;
+        }
+        if (Array.isArray(res.providers)) {
+          if (typeof res.t3EnvironmentId === "string" && res.t3EnvironmentId) {
+            hudLocalQuotaEnvironmentId = res.t3EnvironmentId;
+          }
+          if (typeof syncAgyManualStateFromResponse === "function") {
+            syncAgyManualStateFromResponse(res);
+          }
+          const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || (res.pending === true && !res.providers.some(isAgy));
+          externalQuotaProviders = preserveAgy
+            ? [...res.providers, ...externalQuotaProviders.filter(isAgy)]
+            : res.providers;
+        }
+        const nextAgySig = JSON.stringify((Array.isArray(res.providers) ? res.providers : []).filter(isAgy));
+        const gotNewData = Boolean(nextAgySig && nextAgySig !== "[]" && nextAgySig !== baselineAgySig);
+        if (res.pending === true && !gotNewData && maxRetries > 0) {
+          rerenderAll();
+          scheduleAgyManualPendingPoll(seq, targetEnvId, baselineAgySig);
+        } else {
+          agyManualState.lastError = null;
+          clearAgyManualPendingTimer();
+          agyManualPendingRetries = 0;
+          agyManualState.probing = false;
+          rerenderAll();
+        }
+      })
+      .catch((err) => {
+        if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+          if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+          return;
+        }
+        const rawCode = typeof err?.code === "string" && err.code.trim() ? err.code.trim() : null;
+        const rawMsg = typeof err?.message === "string" && err.message.trim()
+          ? err.message.trim()
+          : (typeof err === "string" && err.trim()
+              ? err.trim()
+              : (typeof hudLang !== "undefined" && hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry."));
+        agyManualState.lastError = { code: rawCode, message: rawMsg };
+        clearAgyManualPendingTimer();
+        agyManualPendingRetries = 0;
+        agyManualState.probing = false;
+        rerenderAll();
       });
   }
 
@@ -4360,8 +4608,46 @@
     const remoteExtProviders = typeof getValidRemoteExternalQuotas === "function" ? getValidRemoteExternalQuotas(environmentId) : [];
     const mergedProviders = typeof readHudQuotaProviders === "function" ?
       readHudQuotaProviders(live, environmentId, localEnvironmentId, extProviders, Date.now(), remoteExtProviders) : [];
+    const isLocalForManualAgy =
+      environmentId === undefined
+        ? true
+        : Boolean(
+            typeof environmentId === "string" &&
+            environmentId.length > 0 &&
+            localEnvironmentId &&
+            environmentId.toLowerCase() === localEnvironmentId.toLowerCase()
+          );
+    const isAgyWithWindows = (p) =>
+      String(p?.driver || "").toLowerCase() === "antigravity" &&
+      Array.isArray(p?.usageLimits?.windows) &&
+      p.usageLimits.windows.length > 0;
+    let nativeHasAgy = false;
+    if (typeof mergeUsageLimitProviders === "function") {
+      const nativeDirect = mergeUsageLimitProviders(
+        Array.isArray(live?.providers) ? live.providers : [],
+        typeof hudUsageSources === "function" ? hudUsageSources(live) : []
+      );
+      if (nativeDirect.some(isAgyWithWindows)) {
+        nativeHasAgy = true;
+      } else if (environmentId !== undefined && environmentId !== null && typeof hudQuotaSnapshots !== "undefined") {
+        const snapKey = environmentId || localEnvironmentId || "";
+        const cachedNative = hudQuotaSnapshots.get(snapKey)?.providers;
+        if (Array.isArray(cachedNative) && cachedNative.some(isAgyWithWindows)) {
+          nativeHasAgy = true;
+        }
+      }
+    }
+    const manualState = typeof agyManualState === "object" && agyManualState
+      ? agyManualState
+      : { canProbe: false, cooldownUntil: null, latched: false, probing: false, lastError: null };
+    const shouldShowManualPlaceholder = Boolean(
+      isLocalForManualAgy &&
+      !nativeHasAgy &&
+      manualState.canProbe === true &&
+      !mergedProviders.some(isAgyWithWindows)
+    );
 
-    if (!mergedProviders.length) {
+    if (!mergedProviders.length && !shouldShowManualPlaceholder) {
       return {
         primaryWeekly: null,
         primaryFiveHour: null,
@@ -4475,6 +4761,17 @@
         const gemFive = selectHudFiveHourWindow(geminiPool);
         const claudeWeekly = claudePool.find(isWeeklyWindow) || null;
         const claudeFive = selectHudFiveHourWindow(claudePool);
+        const agyManualEligible = Boolean(isLocalForManualAgy && !nativeHasAgy);
+        const agyCheckedAt = p.usageLimits?.checkedAt ?? p.checkedAt ?? null;
+        const agyManualMeta = agyManualEligible
+          ? {
+              manualProbeEligible: true,
+              checkedAt: agyCheckedAt,
+              cooldownUntil: manualState.cooldownUntil ?? null,
+              probing: Boolean(manualState.probing),
+              manualError: manualState.lastError || null,
+            }
+          : { manualProbeEligible: false };
         if (gemWeekly || gemFive) {
           providerQuotas.push({
             instanceId: claudePool.length ? `${instanceId}:gemini` : instanceId,
@@ -4484,6 +4781,7 @@
             name: claudePool.length ? `${pName} · Gemini` : pName,
             weekly: gemWeekly,
             fiveHour: gemFive,
+            ...agyManualMeta,
           });
         }
         if (claudeWeekly || claudeFive) {
@@ -4495,6 +4793,7 @@
             name: `${pName} · Claude`,
             weekly: claudeWeekly,
             fiveHour: claudeFive,
+            ...agyManualMeta,
           });
         }
         if (p === activeProv) {
@@ -4527,6 +4826,28 @@
           const item = toWinItem(w, pName, scopeKey);
           if (item) otherWindows.push(item);
         }
+      }
+    }
+
+    const hasAgyRing = providerQuotas.some((q) => q.driver === "antigravity" || q.driver === "antigravity-claude");
+    if (!hasAgyRing && isLocalForManualAgy && !nativeHasAgy && manualState.canProbe === true) {
+      providerQuotas.push({
+        instanceId: "antigravity:manual",
+        providerInstanceId: "antigravity",
+        driver: "antigravity",
+        logoKey: "antigravity",
+        name: "AGY",
+        weekly: null,
+        fiveHour: null,
+        manualPlaceholder: true,
+        manualProbeEligible: true,
+        checkedAt: null,
+        cooldownUntil: manualState.cooldownUntil ?? null,
+        probing: Boolean(manualState.probing),
+        manualError: manualState.lastError || null,
+      });
+      if (!activeQuotaRingId && activeProviderRaw === "antigravity") {
+        activeQuotaRingId = "antigravity:manual";
       }
     }
 
@@ -4973,6 +5294,49 @@
     if (!provider) {
       return `<div class="t3-qcard-hdr"><span class="t3-qcard-title">${escapeHtml(hudLang === "zh" ? "引擎额度" : "Provider Quota")}</span></div><div style="color:var(--hud-muted);font-size:11px">${escapeHtml(hudLang === "zh" ? "暂无额度数据" : "No quota data yet")}</div>`;
     }
+    const nowMs = Date.now();
+    const isProbing = provider.probing === true;
+    const cooldownUntil = typeof provider.cooldownUntil === "number" && Number.isFinite(provider.cooldownUntil)
+      ? provider.cooldownUntil
+      : null;
+    const cooldownRemainingMs = cooldownUntil != null ? cooldownUntil - nowMs : 0;
+    const isCoolingDown = !isProbing && cooldownRemainingMs > 0;
+    const cooldownMins = isCoolingDown ? Math.max(1, Math.ceil(cooldownRemainingMs / 60_000)) : 0;
+    const probeDisabled = isProbing || isCoolingDown;
+    const renderManualErrorHtml = (err) => {
+      if (!err || typeof err !== "object") return "";
+      const code = typeof err.code === "string" && err.code.trim() ? err.code.trim() : "";
+      const msg = typeof err.message === "string" && err.message.trim() ? err.message.trim() : "";
+      if (!code && !msg) return "";
+      const codeBadge = code ? `<span class="t3-qcard-manual-error-code">${escapeHtml(code)}</span>` : "";
+      const msgSpan = msg ? `<span class="t3-qcard-manual-error-msg">${escapeHtml(msg)}</span>` : "";
+      return `<div class="t3-qcard-manual-error" role="alert">${codeBadge}${msgSpan}</div>`;
+    };
+    const manualErrorHtml = renderManualErrorHtml(provider.manualError);
+
+    if (provider.manualPlaceholder) {
+      const badgeText = hudLang === "zh" ? "仅手动查询" : "Manual Only";
+      const hintText = hudLang === "zh"
+        ? "已关闭后台自动轮询，点击下方按钮手动调用一次官方 /usage 查询当前额度"
+        : "Background polling is off. Click below to run one official /usage check for current quota.";
+      const btnText = isProbing
+        ? (hudLang === "zh" ? "查询中…" : "Checking…")
+        : isCoolingDown
+          ? (hudLang === "zh" ? `${cooldownMins} 分钟后可刷` : `Retry in ${cooldownMins}m`)
+          : (hudLang === "zh" ? "手动查询额度" : "Check Quota");
+      return `
+        <div class="t3-qcard-hdr">
+          <span class="t3-qcard-title">Antigravity</span>
+          <span class="t3-qcard-badge">${escapeHtml(badgeText)}</span>
+        </div>
+        <div class="t3-qcard-manual-empty">
+          <div class="t3-qcard-manual-hint">${escapeHtml(hintText)}</div>
+          ${manualErrorHtml}
+          <button class="t3-qcard-manual-btn is-primary" type="button" data-hud-agy-probe="1"${probeDisabled ? " disabled" : ""}>${escapeHtml(btnText)}</button>
+        </div>
+      `;
+    }
+
     const isDualClaude = provider.logoKey === "antigravity-claude" || provider.driver === "antigravity-claude";
     const isAgyGemini = provider.instanceId === `${provider.providerInstanceId || "antigravity"}:gemini`;
     const title = isDualClaude
@@ -5012,6 +5376,24 @@
       return hudLang === "zh" ? "5 小时（内圈）" : "5-hour (inner)";
     };
 
+    const formatManualAge = (ts) => {
+      let ms = null;
+      if (typeof ts === "number" && Number.isFinite(ts)) ms = ts;
+      else if (typeof ts === "string" && ts.trim()) {
+        const parsed = Date.parse(ts);
+        if (Number.isFinite(parsed)) ms = parsed;
+      }
+      if (ms == null) return "";
+      const diffMs = Math.max(0, nowMs - ms);
+      const mins = Math.floor(diffMs / 60_000);
+      if (mins < 1) return hudLang === "zh" ? "刚刚" : "just now";
+      if (mins < 60) return hudLang === "zh" ? `${mins} 分钟前` : `${mins}m ago`;
+      const hrs = Math.floor(mins / 60);
+      if (hrs < 24) return hudLang === "zh" ? `${hrs} 小时前` : `${hrs}h ago`;
+      const days = Math.floor(hrs / 24);
+      return hudLang === "zh" ? `${days} 天前` : `${days}d ago`;
+    };
+
     const renderWin = (q, label) => {
       const pct = Math.max(0, Math.min(100, Math.round(Number(q.remainingPct) || 0)));
       const tone = q.tone === "err" ? "err" : q.tone === "mid" ? "mid" : "ok";
@@ -5049,12 +5431,33 @@
     if (provider.fiveHour) {
       sections.push(renderWin(provider.fiveHour, innerLabelFor(provider.fiveHour)));
     }
+    const manualFooter = provider.manualProbeEligible === true && sections.length
+      ? (() => {
+          const age = formatManualAge(provider.checkedAt);
+          const statusText = hudLang === "zh"
+            ? (age ? `手动快照 · ${age} · 零后台轮询` : "手动快照 · 零后台轮询")
+            : (age ? `Manual snapshot · ${age} · No polling` : "Manual snapshot · No polling");
+          const btnText = isProbing
+            ? (hudLang === "zh" ? "查询中…" : "Checking…")
+            : isCoolingDown
+              ? (hudLang === "zh" ? `${cooldownMins} 分钟后可刷` : `Retry in ${cooldownMins}m`)
+              : (hudLang === "zh" ? "手动刷新" : "Refresh");
+          return `
+            <div class="t3-qcard-manual-bar">
+              <span class="t3-qcard-manual-status">${escapeHtml(statusText)}</span>
+              <button class="t3-qcard-manual-btn" type="button" data-hud-agy-probe="1"${probeDisabled ? " disabled" : ""}>${escapeHtml(btnText)}</button>
+            </div>
+            ${manualErrorHtml}
+          `;
+        })()
+      : "";
     return `
       <div class="t3-qcard-hdr">
         <span class="t3-qcard-title">${escapeHtml(title)}</span>
         <span class="t3-qcard-badge">${escapeHtml(badge)}</span>
       </div>
       ${sections.length ? sections.join("") : `<div style="color:var(--hud-muted);font-size:11px">${escapeHtml(hudLang === "zh" ? "暂无额度数据" : "No quota data yet")}</div>`}
+      ${manualFooter}
     `;
   }
 
@@ -5064,7 +5467,11 @@
     const list = Array.isArray(qInfo.providerQuotas) ? qInfo.providerQuotas : [];
     const target = list.find((p) => p.instanceId === providerId)
       || list.find((p) => p.providerInstanceId === providerId)
+      || (providerId === "antigravity:manual" ? list.find((p) => p.providerInstanceId === "antigravity" || p.driver === "antigravity") : null)
       || null;
+    if (providerId === "antigravity:manual" && target && target.instanceId !== providerId) {
+      currentPopoverProvider = target.instanceId;
+    }
     popover.innerHTML = renderQuotaRingCardHtml(target);
   }
 
@@ -5144,7 +5551,15 @@
   popover.addEventListener("mouseleave", () => hidePopoverDelayed());
   popover.addEventListener("focusin", () => clearTimeout(popoverHideTimer));
   popover.addEventListener("focusout", () => hidePopoverDelayed());
-  popover.addEventListener("click", onHudUpdateClick);
+  popover.addEventListener("click", (event) => {
+    const agyProbeBtn = event.target.closest?.("[data-hud-agy-probe]");
+    if (agyProbeBtn) {
+      event.stopPropagation();
+      triggerManualAgyQuotaProbe();
+      return;
+    }
+    onHudUpdateClick(event);
+  });
   statsTrigger.addEventListener("click", () => {
     showPopoverAbove(statsTrigger, "stats");
     const control = popover.querySelector('[data-t3-hud-update="check"]') || popover.querySelector(".t3-lang-switch");
@@ -5170,8 +5585,44 @@
   HUD_PROVIDER_LOGOS.acpregistry_devin = HUD_DEVIN_LOGO;
 
   function hudQuotaRingMarkup(provider) {
+    const key = String(provider.logoKey || provider.driver || provider.instanceId || "").toLowerCase();
+    const logo = HUD_PROVIDER_LOGOS[key] || escapeHtml(String(provider.name || "?").slice(0, 1).toUpperCase());
+    const dualClass = key === "antigravity-claude" ? " is-dual" : "";
+    if (provider.manualPlaceholder) {
+      const placeholderText = escapeHtml(
+        hudLang === "zh"
+          ? "AGY · 仅手动查询（点击手动刷新额度）"
+          : "AGY · Manual check only (click to check)"
+      );
+      const track = `<circle class="quota-manual-track" cx="16" cy="16" r="13.5" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 22%, transparent)" stroke-width="2" stroke-dasharray="3 3"/>`;
+      return `<button class="t3-hud-quota-ring is-manual-placeholder" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}" title="${placeholderText}" aria-label="${placeholderText}"><svg viewBox="0 0 32 32" aria-hidden="true">${track}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
+    }
+    const outerLabelFor = (q) => {
+      if (!q) return "";
+      const raw = String(q.label || "").trim();
+      if (!raw || q.kind === "weekly" || /weekly|周/i.test(raw)) {
+        return hudLang === "zh" ? "周额度（外圈）" : "Weekly quota (outer)";
+      }
+      return hudLang === "zh" ? `${raw}（外圈）` : `${raw} (outer)`;
+    };
+    const innerLabelFor = (q) => {
+      if (!q) return "";
+      if (String(q.kind || "").toLowerCase() === "daily" || Number(q.windowDurationMins) === 1440) {
+        return hudLang === "zh" ? "日额度（内圈）" : "Daily quota (inner)";
+      }
+      if (provider.driver === "muse" || (q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || "")))) {
+        const mins = Number(q.windowDurationMins);
+        if (Number.isFinite(mins) && mins > 0) {
+          const hrs = mins % 60 === 0 ? `${mins / 60}` : (mins / 60).toFixed(1);
+          return hudLang === "zh" ? `${hrs} 小时额度（内圈）` : `${hrs}h quota (inner)`;
+        }
+        const raw = String(q.label || "").trim();
+        if (raw) return hudLang === "zh" ? `${raw}（内圈）` : `${raw} (inner)`;
+      }
+      return hudLang === "zh" ? "5 小时额度（内圈）" : "5-hour quota (inner)";
+    };
     const description = (quota, label) => quota && `${label}: ${quota.remainingPct}% ${hudLang === "zh" ? "剩余" : "remaining"}${quota.reset ? ` · ${quota.reset}` : ""}`;
-    const parts = [provider.name, description(provider.weekly, hudLang === "zh" ? "周额度（外圈）" : "Weekly quota (outer)"), description(provider.fiveHour, hudLang === "zh" ? "5 小时额度（内圈）" : "5-hour quota (inner)")].filter(Boolean);
+    const parts = [provider.name, description(provider.weekly, outerLabelFor(provider.weekly)), description(provider.fiveHour, innerLabelFor(provider.fiveHour))].filter(Boolean);
     const arc = (quota, kind, radius) => {
       if (!quota || !Number.isFinite(quota.remainingPct)) return "";
       const circumference = 2 * Math.PI * radius;
@@ -5179,9 +5630,6 @@
       const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : "#10a37f";
       return `<circle cx="16" cy="16" r="${radius}" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 14%, transparent)" stroke-width="2"/><circle class="quota-arc quota-${kind}-arc" cx="16" cy="16" r="${radius}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"/>`;
     };
-    const key = String(provider.logoKey || provider.driver || provider.instanceId || "").toLowerCase();
-    const logo = HUD_PROVIDER_LOGOS[key] || escapeHtml(String(provider.name || "?").slice(0, 1).toUpperCase());
-    const dualClass = key === "antigravity-claude" ? " is-dual" : "";
     const text = escapeHtml(parts.join(" · "));
     return `<button class="t3-hud-quota-ring" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}" title="${text}" aria-label="${text}"><svg viewBox="0 0 32 32" aria-hidden="true">${arc(provider.weekly, "week", 13.5)}${arc(provider.fiveHour, "five", 9.5)}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
   }
@@ -5986,6 +6434,12 @@
     }
   }
   window.addEventListener("keydown", onKeyDown);
+  function onHudVisibilityChange() {
+    if (document.hidden) {
+      invalidateAgyManualProbe();
+    }
+  }
+  document.addEventListener("visibilitychange", onHudVisibilityChange);
 
   let layoutSyncTimer = null;
   let layoutRafId = 0;
@@ -6264,6 +6718,7 @@
     clearInterval(streamWatchTimer);
     clearExternalQuotaPendingTimer();
     externalQuotaPendingRetries = 0;
+    invalidateAgyManualProbe();
     if (pollTimer && typeof clearTimeout === "function") clearTimeout(pollTimer);
     if (trailingFastRefreshTimer) {
       if (typeof clearTimeout === "function") clearTimeout(trailingFastRefreshTimer);
@@ -6278,6 +6733,7 @@
     stopSelectionObservers();
     setComposerTopSpacing(null);
     window.removeEventListener("keydown", onKeyDown);
+    document.removeEventListener("visibilitychange", onHudVisibilityChange);
     window.removeEventListener("hashchange", onRouteMaybeChanged);
     window.removeEventListener("popstate", onRouteMaybeChanged);
     window.removeEventListener("storage", onRouteMaybeChanged);

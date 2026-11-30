@@ -336,7 +336,7 @@ test("the external quota RPC identifies the local T3 environment without a confi
     env: { ...process.env, HOME: home, T3CODE_HOME: home, XDG_DATA_HOME: home }, encoding: "utf8", timeout: 10_000,
   });
   assert.equal(run.status, 0, run.stderr || String(run.error || ""));
-  assert.deepEqual(JSON.parse(run.stdout), { ok: true, providers: [], t3EnvironmentId: envA });
+  assert.deepEqual(JSON.parse(run.stdout), { ok: true, providers: [], t3EnvironmentId: envA, agyManualOnly: true });
 });
 
 test("native, legacy, draft and new routes retain exact thread and project identity", () => {
@@ -613,28 +613,13 @@ test("readHudQuotaProviders merges remote mirror AGY on remote envs, yields to n
   ]);
 });
 
-test("refreshExternalQuotas skips local quota:external on confirmed remote envs and fetches remote snapshot with throttle", async () => {
-  const now = Date.parse("2026-11-28T12:00:00.000Z");
+test("refreshExternalQuotas skips local quota:external on confirmed remote envs and never polls remote mirror via projects.readFile", async () => {
   let currentEnv = envB;
   let currentRoute = `/${envB}/thread-remote`;
-  let remoteCwd = "/studio/project";
   const localRpcCalls = [];
   const remoteRpcCalls = [];
   let renderRingCount = 0;
   let layoutSyncCount = 0;
-
-  const mirrorContents = JSON.stringify({
-    schemaVersion: 1,
-    source: "hub-quota-mirror",
-    environmentId: envB,
-    updatedAt: new Date(Date.now() - 10_000).toISOString(),
-    providers: [{
-      instanceId: "antigravity",
-      driver: "antigravity",
-      displayName: "Antigravity",
-      usageLimits: { checkedAt: new Date(Date.now() - 10_000).toISOString(), windows: [{ id: "gemini-5h", kind: "session", label: "Gemini 5h", usedPercent: 35, windowDurationMins: 300 }] },
-    }],
-  });
 
   const globals = {
     disposed: false,
@@ -647,6 +632,9 @@ test("refreshExternalQuotas skips local quota:external on confirmed remote envs 
     externalQuotaNeedsRecheck: false,
     externalQuotaPendingTimer: null,
     externalQuotaPendingRetries: 0,
+    agyManualState: { canProbe: false, cooldownUntil: null, latched: false, probing: false },
+    agyManualPendingTimer: null,
+    agyManualPendingRetries: 0,
     lastExternalQuotaEnvId: "",
     lastLocalHasNativeAgy: false,
     externalQuotaSkippedLocalAgy: false,
@@ -660,11 +648,7 @@ test("refreshExternalQuotas skips local quota:external on confirmed remote envs 
     hudQuotaSnapshots: new Map(),
     getRouteHint: () => currentRoute,
     readLiveT3State: () => ({ environmentId: currentEnv, usage: null }),
-    getHudRemoteProject: ({ environmentId, threadId }) => (
-      remoteCwd && environmentId === envB && threadId === "thread-remote"
-        ? { environmentId, threadId, projectRoot: remoteCwd }
-        : null
-    ),
+    getHudRemoteProject: ({ environmentId, threadId }) => ({ environmentId, threadId, projectRoot: "/studio/project" }),
     computeQuotaAndContext: () => ({ providerQuotas: [], activeQuotaRingId: null }),
     renderQuotaRing: () => { renderRingCount += 1; },
     scheduleLayoutSync: () => { layoutSyncCount += 1; },
@@ -672,12 +656,12 @@ test("refreshExternalQuotas skips local quota:external on confirmed remote envs 
     clearTimeout,
     window: {
       __t3HubRpc: async (action, payload) => {
-        localRpcCalls.push({ action, payload });
-        return { ok: true, providers: [], t3EnvironmentId: envA };
+        localRpcCalls.push({ action, payload: plain(payload) });
+        return { ok: true, providers: [], t3EnvironmentId: envA, agyCanProbe: true, agyCooldownUntil: null, agyLatched: false };
       },
       __t3HudRemoteRpc: async (envId, tag, payload, timeoutMs) => {
         remoteRpcCalls.push({ envId, tag, payload, timeoutMs });
-        return { ok: true, value: { contents: mirrorContents } };
+        return { ok: true, value: { contents: "" } };
       },
     },
   };
@@ -688,6 +672,8 @@ test("refreshExternalQuotas skips local quota:external on confirmed remote envs 
     "hudUsageSources",
     "mergeUsageLimitProviders",
     "clearExternalQuotaPendingTimer",
+    "clearAgyManualPendingTimer",
+    "syncAgyManualStateFromResponse",
     "isConfirmedLocalQuotaEnv",
     "parseRemoteQuotaMirror",
     "getValidRemoteExternalQuotas",
@@ -698,67 +684,35 @@ test("refreshExternalQuotas skips local quota:external on confirmed remote envs 
     "refreshExternalQuotas",
   ], globals);
 
-  // First call with unknown local env discovers envA via quota:external and immediately triggers remote snapshot read
+  // First call with unknown local env discovers envA via quota:external; remote mirror polling via projects.readFile is disabled
   dom.refreshExternalQuotas();
   await new Promise((resolve) => setImmediate(resolve));
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(localRpcCalls.length, 1);
-  assert.equal(remoteRpcCalls.length, 1);
-  assert.equal(remoteRpcCalls[0].envId, envB);
-  assert.equal(remoteRpcCalls[0].tag, "projects.readFile");
-  assert.deepEqual(plain(remoteRpcCalls[0].payload), {
-    cwd: "/studio/project",
-    relativePath: ".t3-hub/quota/snapshot.json",
-    allowMissing: true,
-  });
-  assert.equal(plain(dom.getValidRemoteExternalQuotas(envB)).length, 1);
+  assert.equal(localRpcCalls[0].payload.manualAgyProbe, undefined, "regular refreshExternalQuotas must NEVER send manualAgyProbe:true");
+  assert.equal(remoteRpcCalls.length, 0, "remote env must NOT poll .t3-hub/quota/snapshot.json via projects.readFile");
+  assert.deepEqual(plain(dom.getValidRemoteExternalQuotas(envB)), []);
   assert.ok(renderRingCount >= 1 && layoutSyncCount >= 1);
 
-  // Subsequent calls while on remote envB must make ZERO local quota:external calls and respect 60s throttle
+  // Subsequent calls (including direct refreshRemoteExternalQuotas) while on remote envB must make ZERO local or remote RPCs
   dom.refreshExternalQuotas();
-  dom.refreshExternalQuotas();
+  dom.refreshExternalQuotas(true);
+  dom.refreshRemoteExternalQuotas(true);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(localRpcCalls.length, 1, "must NOT call local quota:external while on confirmed remote env");
-  assert.equal(remoteRpcCalls.length, 1, "must throttle remote snapshot reads within 60s");
+  assert.equal(remoteRpcCalls.length, 0, "must NEVER invoke projects.readFile for remote quota mirror");
 
-  // Force refresh skips when remote cwd cannot be resolved (never guesses)
-  remoteCwd = "";
-  dom.refreshExternalQuotas(true);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(localRpcCalls.length, 1);
-  assert.equal(remoteRpcCalls.length, 1, "must skip remote RPC when cwd is unavailable");
-
-  // Switching back to local envA immediately triggers local quota:external refresh
+  // Switching back to local envA immediately triggers local quota:external (still without manualAgyProbe:true) and syncs agyManualState
   currentEnv = envA;
   currentRoute = `/${envA}/thread-local`;
   dom.refreshExternalQuotas();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(localRpcCalls.length, 2, "switching back to local must trigger local refresh immediately");
-  assert.equal(now > 0, true);
+  assert.equal(localRpcCalls[1].payload.manualAgyProbe, undefined, "local refreshExternalQuotas must NEVER send manualAgyProbe:true");
+  assert.equal(globals.agyManualState.canProbe, true);
 });
 
-test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately on local switch; cold-start remote preserves agySkippedRemote and fetches mirror", async () => {
-  const mirrorContents = JSON.stringify({
-    schemaVersion: 1,
-    source: "hub-quota-mirror",
-    environmentId: envB,
-    updatedAt: new Date(Date.now() - 5_000).toISOString(),
-    providers: [{
-      instanceId: "antigravity",
-      driver: "antigravity",
-      displayName: "AGY",
-      usageLimits: {
-        checkedAt: new Date(Date.now() - 5_000).toISOString(),
-        windows: [
-          { id: "gemini-5h", kind: "session", label: "Gemini 5h", usedPercent: 20, windowDurationMins: 300 },
-          { id: "gemini-weekly", kind: "weekly", label: "Gemini Weekly", usedPercent: 40, windowDurationMins: 10080 },
-          { id: "3p-5h", kind: "session", label: "Claude 5h", usedPercent: 55, windowDurationMins: 300 },
-          { id: "3p-weekly", kind: "weekly", label: "Claude Weekly", usedPercent: 70, windowDurationMins: 10080 },
-        ],
-      },
-    }],
-  });
-
+test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately on local switch; cold-start remote preserves agySkippedRemote without mirror polling", async () => {
   // Case 1: Cold start with unrecognized route (environmentId: "") -> sends skipLocalAgy: true, then resolves while switched to local envA -> immediate recheck without skipLocalAgy
   let currentEnv1 = "";
   const localCalls1 = [];
@@ -774,6 +728,9 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
     externalQuotaNeedsRecheck: false,
     externalQuotaPendingTimer: null,
     externalQuotaPendingRetries: 0,
+    agyManualState: { canProbe: false, cooldownUntil: null, latched: false, probing: false },
+    agyManualPendingTimer: null,
+    agyManualPendingRetries: 0,
     lastExternalQuotaEnvId: "",
     lastLocalHasNativeAgy: false,
     externalQuotaSkippedLocalAgy: false,
@@ -802,6 +759,7 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
         return Promise.resolve({
           ok: true,
           t3EnvironmentId: envA,
+          agyCanProbe: true,
           providers: [provider("antigravity", "antigravity", [quota(12, { id: "gemini-5h", windowDurationMins: 300 })])],
         });
       },
@@ -814,6 +772,8 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
     "hudUsageSources",
     "mergeUsageLimitProviders",
     "clearExternalQuotaPendingTimer",
+    "clearAgyManualPendingTimer",
+    "syncAgyManualStateFromResponse",
     "isConfirmedLocalQuotaEnv",
     "parseRemoteQuotaMirror",
     "getValidRemoteExternalQuotas",
@@ -827,6 +787,7 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
   dom1.refreshExternalQuotas();
   assert.equal(localCalls1.length, 1);
   assert.equal(localCalls1[0].payload.skipLocalAgy, true, "cold start with empty environmentId must send skipLocalAgy: true");
+  assert.equal(localCalls1[0].payload.manualAgyProbe, undefined);
   // Route resolves to local envA before identity probe completes
   currentEnv1 = envA;
   resolveFirst({ ok: true, providers: [], t3EnvironmentId: envA });
@@ -834,9 +795,10 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(localCalls1.length, 2, "must immediately recheck local quota after skipLocalAgy cold start lands on local env");
   assert.equal(localCalls1[1].payload.skipLocalAgy, undefined);
+  assert.equal(localCalls1[1].payload.manualAgyProbe, undefined);
   assert.equal(localCalls1[1].payload.environmentId, envA);
 
-  // Case 2: Cold start directly on remote envB -> sends environmentId: envB (no skipLocalAgy), backend returns agySkippedRemote: true -> preserves existing local AGY and immediately reads remote canonical mirror
+  // Case 2: Cold start directly on remote envB -> sends environmentId: envB (no skipLocalAgy, no manualAgyProbe), preserves local AGY on agySkippedRemote: true, and makes ZERO remote mirror readFile calls
   const existingLocalAgy = provider("antigravity", "antigravity", [quota(10, { id: "gemini-weekly" })]);
   const localCalls2 = [];
   const remoteCalls2 = [];
@@ -851,6 +813,9 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
     externalQuotaNeedsRecheck: false,
     externalQuotaPendingTimer: null,
     externalQuotaPendingRetries: 0,
+    agyManualState: { canProbe: false, cooldownUntil: null, latched: false, probing: false },
+    agyManualPendingTimer: null,
+    agyManualPendingRetries: 0,
     lastExternalQuotaEnvId: "",
     lastLocalHasNativeAgy: false,
     externalQuotaSkippedLocalAgy: false,
@@ -886,7 +851,7 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
       },
       __t3HudRemoteRpc: async (envId, tag, payload) => {
         remoteCalls2.push({ envId, tag, payload: plain(payload) });
-        return { ok: true, value: { contents: mirrorContents } };
+        return { ok: true, value: { contents: "" } };
       },
     },
   };
@@ -896,6 +861,8 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
     "hudUsageSources",
     "mergeUsageLimitProviders",
     "clearExternalQuotaPendingTimer",
+    "clearAgyManualPendingTimer",
+    "syncAgyManualStateFromResponse",
     "isConfirmedLocalQuotaEnv",
     "parseRemoteQuotaMirror",
     "getValidRemoteExternalQuotas",
@@ -912,13 +879,399 @@ test("cold-start unknown route sends skipLocalAgy:true and rechecks immediately 
   assert.equal(localCalls2.length, 1);
   assert.equal(localCalls2[0].payload.environmentId, envB);
   assert.equal(localCalls2[0].payload.skipLocalAgy, undefined);
+  assert.equal(localCalls2[0].payload.manualAgyProbe, undefined);
   assert.ok(globals2.externalQuotaProviders.some((p) => p.driver === "antigravity"), "agySkippedRemote: true must preserve cached local AGY state");
-  assert.equal(remoteCalls2.length, 1, "cold-start remote must immediately fetch remote quota mirror");
-  const remoteCached = plain(dom2.getValidRemoteExternalQuotas(envB));
-  assert.equal(remoteCached.length, 1);
-  assert.equal(remoteCached[0].instanceId, "antigravity");
-  assert.equal(remoteCached[0].displayName, "AGY");
-  assert.deepEqual(remoteCached[0].usageLimits.windows.map((w) => w.id), [
-    "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly",
-  ]);
+  assert.equal(remoteCalls2.length, 0, "remote env must NOT poll .t3-hub/quota/snapshot.json via projects.readFile");
+  assert.deepEqual(plain(dom2.getValidRemoteExternalQuotas(envB)), []);
+});
+
+test("only triggerManualAgyQuotaProbe sends manualAgyProbe:true, enforces guards, and runs bounded 4x4000ms read-only follow-ups on pending", async () => {
+  let currentEnv = envA;
+  let currentUsage = { providers: [] };
+  const rpcCalls = [];
+  const timers = [];
+  const popoverRenders = [];
+  let nextResponse = { ok: true, providers: [], t3EnvironmentId: envA, agyCanProbe: true, agyCooldownUntil: null, agyLatched: false };
+
+  const globals = {
+    disposed: false,
+    document: { hidden: false },
+    latestStats: null,
+    externalQuotaProviders: [],
+    hudLocalQuotaEnvironmentId: envA,
+    externalQuotaFetchedAt: 0,
+    externalQuotaInFlight: null,
+    externalQuotaNeedsRecheck: false,
+    externalQuotaPendingTimer: null,
+    externalQuotaPendingRetries: 0,
+    agyManualState: { canProbe: true, cooldownUntil: null, latched: false, probing: false, lastError: null },
+    agyManualProbeSeq: 0,
+    agyManualPendingTimer: null,
+    agyManualPendingRetries: 0,
+    lastExternalQuotaEnvId: "",
+    lastLocalHasNativeAgy: false,
+    externalQuotaSkippedLocalAgy: false,
+    EXTERNAL_QUOTA_PENDING_MAX_RETRIES: 3,
+    EXTERNAL_QUOTA_PENDING_DELAY_MS: 6_000,
+    AGY_MANUAL_PENDING_MAX_RETRIES: 4,
+    AGY_MANUAL_PENDING_DELAY_MS: 4_000,
+    currentPopoverMode: "quota",
+    currentPopoverProvider: "antigravity:manual",
+    popover: { classList: { contains: (cls) => cls === "visible" } },
+    renderQuotaRingPopover: (id) => { popoverRenders.push({ id, probing: globals.agyManualState.probing }); },
+    readLiveT3State: () => ({ environmentId: currentEnv, usage: currentUsage }),
+    computeQuotaAndContext: () => ({ providerQuotas: [], activeQuotaRingId: null }),
+    renderQuotaRing: () => {},
+    scheduleLayoutSync: () => {},
+    setTimeout: (fn, ms) => {
+      const entry = { id: timers.length + 1, fn, ms, cleared: false };
+      timers.push(entry);
+      return entry.id;
+    },
+    clearTimeout: (id) => {
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    window: {
+      __t3HubRpc: (action, payload) => {
+        rpcCalls.push({ action, payload: plain(payload) });
+        return Promise.resolve(typeof nextResponse === "function" ? nextResponse(payload) : nextResponse);
+      },
+    },
+  };
+
+  const dom = renderer([
+    "toEpochMs",
+    "hudUsageSources",
+    "mergeUsageLimitProviders",
+    "clearExternalQuotaPendingTimer",
+    "clearAgyManualPendingTimer",
+    "invalidateAgyManualProbe",
+    "isCurrentAgyManualProbe",
+    "syncAgyManualStateFromResponse",
+    "isConfirmedLocalQuotaEnv",
+    "refreshRemoteExternalQuotas",
+    "hasNativeAgyQuotaWindows",
+    "readExternalQuotaObservation",
+    "quotaObservationChanged",
+    "refreshExternalQuotas",
+    "scheduleAgyManualPendingPoll",
+    "triggerManualAgyQuotaProbe",
+  ], globals);
+
+  // Regular refreshExternalQuotas(true) must NEVER send manualAgyProbe:true
+  dom.refreshExternalQuotas(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0].payload.manualAgyProbe, undefined);
+
+  // Guard 1: remote environment -> no RPC
+  currentEnv = envB;
+  dom.triggerManualAgyQuotaProbe();
+  assert.equal(rpcCalls.length, 1, "remote env must block manual AGY probe");
+
+  // Guard 2: native AGY quota already present -> no RPC
+  currentEnv = envA;
+  currentUsage = { providers: [provider("antigravity", "antigravity", [quota(25)])] };
+  dom.triggerManualAgyQuotaProbe();
+  assert.equal(rpcCalls.length, 1, "native AGY must block manual AGY probe");
+
+  // Guard 3: cooldown active -> no RPC
+  currentUsage = { providers: [] };
+  globals.agyManualState.cooldownUntil = Date.now() + 120_000;
+  dom.triggerManualAgyQuotaProbe();
+  assert.equal(rpcCalls.length, 1, "active cooldown must block manual AGY probe");
+  globals.agyManualState.cooldownUntil = null;
+
+  // Eligible manual click with pending:true -> sends manualAgyProbe:true, re-renders popover as probing immediately,
+  // then runs bounded read-only follow-ups at 4000ms WITHOUT manualAgyProbe:true and stops as soon as new data arrives
+  let pollCount = 0;
+  const freshAgy = provider("antigravity", "antigravity", [quota(33, { id: "gem-wk", label: "Gemini · Weekly" })], Date.now());
+  nextResponse = (payload) => {
+    if (payload.manualAgyProbe === true) {
+      return { ok: true, providers: [], pending: true, t3EnvironmentId: envA, agyCanProbe: true, agyCooldownUntil: Date.now() + 300_000, agyLatched: false };
+    }
+    pollCount += 1;
+    if (pollCount === 1) {
+      return { ok: true, providers: [], pending: true, t3EnvironmentId: envA, agyCanProbe: true, agyCooldownUntil: Date.now() + 300_000, agyLatched: false };
+    }
+    return { ok: true, providers: [freshAgy], pending: false, t3EnvironmentId: envA, agyCanProbe: true, agyCooldownUntil: Date.now() + 300_000, agyLatched: false };
+  };
+
+  popoverRenders.length = 0;
+  dom.triggerManualAgyQuotaProbe();
+  assert.equal(globals.agyManualState.probing, true);
+  assert.equal(popoverRenders.length, 1);
+  assert.equal(popoverRenders[0].probing, true, "popover must re-render immediately in probing state");
+  // Guard 4: second click while probing -> ignored
+  dom.triggerManualAgyQuotaProbe();
+  assert.equal(rpcCalls.length, 2, "duplicate click while probing must be ignored");
+  assert.deepEqual(rpcCalls[1].payload, { environmentId: envA, manualAgyProbe: true });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 4000);
+
+  // Tick 1: still pending -> schedules tick 2 without manualAgyProbe:true
+  timers[0].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rpcCalls.length, 3);
+  assert.equal(rpcCalls[2].payload.manualAgyProbe, undefined, "follow-up poll must be read-only (no manualAgyProbe:true)");
+  assert.equal(rpcCalls[2].payload.force, undefined);
+  assert.equal(timers.length, 2);
+  assert.equal(timers[1].ms, 4000);
+
+  // Tick 2: returns fresh AGY data & pending:false -> stops timer and clears probing
+  timers[1].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rpcCalls.length, 4);
+  assert.equal(rpcCalls[3].payload.manualAgyProbe, undefined);
+  assert.equal(timers.length, 2, "must stop scheduling follow-up timers once pending ends or data arrives");
+  assert.equal(globals.agyManualState.probing, false);
+  assert.equal(globals.externalQuotaProviders.length, 1);
+
+  // Persistent pending:true stops cleanly after max 4 read-only follow-ups (1 manual + 4 read-only)
+  globals.agyManualState.cooldownUntil = null;
+  globals.externalQuotaProviders = [];
+  const startCalls = rpcCalls.length;
+  const startTimers = timers.length;
+  nextResponse = () => ({ ok: true, providers: [], pending: true, t3EnvironmentId: envA, agyCanProbe: true, agyCooldownUntil: null, agyLatched: false });
+  dom.triggerManualAgyQuotaProbe();
+  await new Promise((resolve) => setImmediate(resolve));
+  for (let i = 0; i < 4; i++) {
+    const t = timers[startTimers + i];
+    assert.ok(t && t.ms === 4000, `follow-up timer #${i + 1} must use 4000ms interval`);
+    t.fn();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(timers.length - startTimers, 4, "must cap manual pending follow-up at 4 timers");
+  assert.equal(rpcCalls.length - startCalls, 5, "1 manual probe + 4 read-only follow-ups");
+  assert.equal(rpcCalls[startCalls].payload.manualAgyProbe, true);
+  for (let i = 1; i <= 4; i++) {
+    assert.equal(rpcCalls[startCalls + i].payload.manualAgyProbe, undefined);
+  }
+  assert.equal(globals.agyManualState.probing, false);
+
+  // Source contract: popover click listener routes [data-hud-agy-probe] to triggerManualAgyQuotaProbe(),
+  // and visibilitychange invalidates in-flight manual probes and cleans up on dispose.
+  assert.match(source, /closest\?\.\("\[data-hud-agy-probe\]"\)/);
+  assert.match(source, /triggerManualAgyQuotaProbe\(\)/);
+  assert.match(source, /document\.addEventListener\("visibilitychange", onHudVisibilityChange\)/);
+  assert.match(source, /document\.removeEventListener\("visibilitychange", onHudVisibilityChange\)/);
+});
+
+test("manual AGY probe counterexamples: stale request A never disrupts B, hidden/remote drops late pending, and RPC/follow-up errors surface cleanly while preserving cached quota", async () => {
+  let currentEnv = envA;
+  let currentUsage = { providers: [] };
+  const rpcCalls = [];
+  const timers = [];
+  const popoverRenders = [];
+  let rpcHandler = () => Promise.resolve({ ok: true, providers: [], t3EnvironmentId: envA });
+
+  const cachedAgy = provider("antigravity", "antigravity", [
+    quota(22, { id: "gem-wk", label: "Gemini · Weekly", windowDurationMins: 10080 }),
+  ], Date.now() - 120_000);
+
+  const globals = {
+    disposed: false,
+    document: { hidden: false },
+    hudLang: "zh",
+    latestStats: null,
+    externalQuotaProviders: [cachedAgy],
+    hudLocalQuotaEnvironmentId: envA,
+    externalQuotaFetchedAt: 0,
+    externalQuotaInFlight: null,
+    externalQuotaNeedsRecheck: false,
+    externalQuotaPendingTimer: null,
+    externalQuotaPendingRetries: 0,
+    agyManualState: { canProbe: true, cooldownUntil: null, latched: false, probing: false, lastError: null },
+    agyManualProbeSeq: 0,
+    agyManualPendingTimer: null,
+    agyManualPendingRetries: 0,
+    lastExternalQuotaEnvId: "",
+    lastLocalHasNativeAgy: false,
+    externalQuotaSkippedLocalAgy: false,
+    EXTERNAL_QUOTA_PENDING_MAX_RETRIES: 3,
+    EXTERNAL_QUOTA_PENDING_DELAY_MS: 6_000,
+    AGY_MANUAL_PENDING_MAX_RETRIES: 4,
+    AGY_MANUAL_PENDING_DELAY_MS: 4_000,
+    currentPopoverMode: "quota",
+    currentPopoverProvider: "antigravity:gemini",
+    popover: { classList: { contains: (cls) => cls === "visible" } },
+    renderQuotaRingPopover: (id) => {
+      popoverRenders.push({
+        id,
+        probing: globals.agyManualState.probing,
+        lastError: globals.agyManualState.lastError ? { ...globals.agyManualState.lastError } : null,
+      });
+    },
+    readLiveT3State: () => ({ environmentId: currentEnv, usage: currentUsage }),
+    computeQuotaAndContext: () => ({ providerQuotas: [], activeQuotaRingId: null }),
+    renderQuotaRing: () => {},
+    scheduleLayoutSync: () => {},
+    setTimeout: (fn, ms) => {
+      const entry = { id: timers.length + 1, fn, ms, cleared: false };
+      timers.push(entry);
+      return entry.id;
+    },
+    clearTimeout: (id) => {
+      const entry = timers.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    window: {
+      __t3HubRpc: (action, payload) => {
+        rpcCalls.push({ action, payload: plain(payload) });
+        return rpcHandler(payload);
+      },
+    },
+  };
+
+  const dom = renderer([
+    "toEpochMs",
+    "hudUsageSources",
+    "mergeUsageLimitProviders",
+    "clearExternalQuotaPendingTimer",
+    "clearAgyManualPendingTimer",
+    "invalidateAgyManualProbe",
+    "isCurrentAgyManualProbe",
+    "syncAgyManualStateFromResponse",
+    "isConfirmedLocalQuotaEnv",
+    "refreshRemoteExternalQuotas",
+    "hasNativeAgyQuotaWindows",
+    "readExternalQuotaObservation",
+    "quotaObservationChanged",
+    "refreshExternalQuotas",
+    "scheduleAgyManualPendingPoll",
+    "triggerManualAgyQuotaProbe",
+  ], globals);
+
+  // Counterexample 1: Local request A -> switch remote -> back to local request B (pending:true) -> stale A resolves/rejects late
+  let resolveA;
+  rpcHandler = () => new Promise((resolve) => { resolveA = resolve; });
+  dom.triggerManualAgyQuotaProbe();
+  assert.equal(globals.agyManualState.probing, true);
+
+  // Switch to remote invalidates A
+  currentEnv = envB;
+  dom.refreshExternalQuotas();
+  assert.equal(globals.agyManualState.probing, false);
+
+  // Return to local and start B (returns pending:true -> schedules follow-up timer)
+  currentEnv = envA;
+  rpcHandler = () => Promise.resolve({ ok: true, providers: [], pending: true, t3EnvironmentId: envA, agyCanProbe: true });
+  dom.triggerManualAgyQuotaProbe();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(globals.agyManualState.probing, true);
+  assert.equal(timers.length, 1);
+  const timerB = timers[0];
+  assert.equal(timerB.cleared, false);
+
+  // Stale A resolves late (even with ok:false or ok:true pending:false) -> MUST NOT cancel B's timer or clear probing!
+  resolveA({ ok: false, code: "STALE_A", error: "should be ignored" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timerB.cleared, false, "stale request A must NOT cancel B's pending follow-up timer");
+  assert.equal(globals.agyManualState.probing, true, "stale request A must NOT prematurely unlock B's probing state");
+  assert.equal(globals.agyManualState.lastError, null, "stale request A error must be dropped silently");
+
+  // Also test stale rejection before finishing B
+  let rejectStale;
+  dom.invalidateAgyManualProbe();
+  assert.equal(timerB.cleared, true);
+  rpcHandler = () => new Promise((_, reject) => { rejectStale = reject; });
+  dom.triggerManualAgyQuotaProbe();
+  dom.invalidateAgyManualProbe();
+  const timersBeforeB2 = timers.length;
+  rpcHandler = () => Promise.resolve({ ok: true, providers: [], pending: true, t3EnvironmentId: envA, agyCanProbe: true });
+  dom.triggerManualAgyQuotaProbe();
+  await new Promise((resolve) => setImmediate(resolve));
+  const timerB2 = timers[timersBeforeB2];
+  assert.ok(timerB2 && !timerB2.cleared);
+  rejectStale(new Error("stale timeout"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timerB2.cleared, false, "stale rejected A must NOT cancel B2's timer");
+  assert.equal(globals.agyManualState.probing, true);
+  assert.equal(globals.agyManualState.lastError, null);
+  dom.invalidateAgyManualProbe();
+
+  // Counterexample 2: Window becomes hidden (or switches to remote) while probe is in flight -> late pending:true schedules 0 timers & 0 read-only polls
+  let resolveHidden;
+  const timersBeforeHidden = timers.length;
+  const callsBeforeHidden = rpcCalls.length;
+  rpcHandler = () => new Promise((resolve) => { resolveHidden = resolve; });
+  dom.triggerManualAgyQuotaProbe();
+  assert.equal(rpcCalls.length, callsBeforeHidden + 1);
+  globals.document.hidden = true;
+  resolveHidden({ ok: true, providers: [], pending: true, t3EnvironmentId: envA, agyCanProbe: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers.length, timersBeforeHidden, "hidden window must NOT schedule any follow-up timer");
+  assert.equal(rpcCalls.length, callsBeforeHidden + 1, "hidden window must trigger 0 extra read-only polls");
+  assert.equal(globals.agyManualState.probing, false);
+  globals.document.hidden = false;
+
+  // Same check when switching directly to remote envB before late pending:true response
+  let resolveRemoteSwitch;
+  const timersBeforeRemote = timers.length;
+  const callsBeforeRemote = rpcCalls.length;
+  rpcHandler = () => new Promise((resolve) => { resolveRemoteSwitch = resolve; });
+  dom.triggerManualAgyQuotaProbe();
+  currentEnv = envB;
+  resolveRemoteSwitch({ ok: true, providers: [], pending: true, t3EnvironmentId: envA, agyCanProbe: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers.length, timersBeforeRemote, "switched remote env must NOT schedule follow-up timers");
+  assert.equal(rpcCalls.length, callsBeforeRemote + 1);
+  assert.equal(globals.agyManualState.probing, false);
+  currentEnv = envA;
+
+  // Counterexample 3: { ok: false, code, error } and .catch(err) surface lastError, preserve cached AGY snapshot, and clear on next click
+  globals.externalQuotaProviders = [cachedAgy];
+  popoverRenders.length = 0;
+  rpcHandler = () => Promise.resolve({ ok: false, code: "CLI_FAILED", error: "usage timeout <script>" });
+  dom.triggerManualAgyQuotaProbe();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(globals.agyManualState.probing, false);
+  assert.deepEqual(plain(globals.agyManualState.lastError), { code: "CLI_FAILED", message: "usage timeout <script>" });
+  assert.equal(globals.externalQuotaProviders.length, 1, "cached AGY snapshot must be preserved on error");
+  assert.equal(globals.externalQuotaProviders[0].usageLimits.windows[0].usedPercent, 22);
+  assert.deepEqual(popoverRenders.at(-1).lastError, { code: "CLI_FAILED", message: "usage timeout <script>" });
+
+  // Next click immediately clears old error before RPC completes, then .catch(err) surfaces transport timeout
+  popoverRenders.length = 0;
+  let rejectTimeout;
+  rpcHandler = () => new Promise((_, reject) => { rejectTimeout = reject; });
+  dom.triggerManualAgyQuotaProbe();
+  assert.equal(globals.agyManualState.lastError, null, "next click must immediately clear previous error");
+  assert.equal(popoverRenders[0].lastError, null);
+  assert.equal(popoverRenders[0].probing, true);
+
+  rejectTimeout(new Error("HUD RPC timed out"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(globals.agyManualState.probing, false);
+  assert.deepEqual(plain(globals.agyManualState.lastError), { code: null, message: "HUD RPC timed out" });
+  assert.equal(globals.externalQuotaProviders.length, 1, "cached AGY snapshot must be preserved on rejected RPC");
+
+  // Follow-up read-only poll returning { ok: false } also surfaces error, stops retries, and preserves cached snapshot
+  const timersBeforePollErr = timers.length;
+  rpcHandler = (payload) => payload.manualAgyProbe
+    ? Promise.resolve({ ok: true, providers: [], pending: true, t3EnvironmentId: envA, agyCanProbe: true })
+    : Promise.resolve({ ok: false, code: "POLL_FAILED", error: "backend unavailable" });
+  dom.triggerManualAgyQuotaProbe();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(timers.length, timersBeforePollErr + 1);
+  timers[timersBeforePollErr].fn();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(globals.agyManualState.probing, false);
+  assert.equal(timers.length, timersBeforePollErr + 1, "failed follow-up must stop scheduling further retries");
+  assert.deepEqual(plain(globals.agyManualState.lastError), { code: "POLL_FAILED", message: "backend unavailable" });
+  assert.equal(globals.externalQuotaProviders.length, 1);
+
+  // Subsequent successful probe clears lastError
+  const refreshedAgy = provider("antigravity", "antigravity", [
+    quota(18, { id: "gem-wk", label: "Gemini · Weekly", windowDurationMins: 10080 }),
+  ], Date.now());
+  rpcHandler = () => Promise.resolve({ ok: true, providers: [refreshedAgy], pending: false, t3EnvironmentId: envA, agyCanProbe: true });
+  dom.triggerManualAgyQuotaProbe();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(globals.agyManualState.lastError, null);
+  assert.equal(globals.agyManualState.probing, false);
+  assert.equal(globals.externalQuotaProviders[0].usageLimits.windows[0].usedPercent, 18);
 });
