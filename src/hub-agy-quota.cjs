@@ -30,6 +30,7 @@ const { spawn, execFile } = require("node:child_process");
 const { DatabaseSync } = require("node:sqlite");
 
 const MIN_USAGE_CLI_VERSION = "1.1.11";
+const SUPPORTS_MANUAL_PROBE_GATE = true;
 const DEFAULT_CACHE_TTL_MS = 600_000;
 const DEFAULT_ERROR_BACKOFF_MS = 300_000;
 const DEFAULT_SIGNED_OUT_BACKOFF_MS = 600_000;
@@ -938,6 +939,7 @@ function persistLatchKeys(runDir, keysToAdd) {
 function isBinaryLatched(runDir, { canonicalKey, realPath }) {
   const memory = getGlobalLatchSet();
   if (memory.has(canonicalKey) || memory.has(realPath)) return true;
+  if (!runDir) return false;
   const disk = readLatchKeys(runDir);
   if (!disk.has(canonicalKey) && !disk.has(realPath)) return false;
   memory.add(canonicalKey);
@@ -1864,6 +1866,14 @@ function createAgyQuotaReader({
   const resolveBinary = (instance) => resolveManagedAgyBinary({ ...binaryOptions, binaryPath: instance.binaryPath });
   const checkProfile = (instance) => assertNoSymlinkSegments(userDataAnchor, instance.profileDir, { expectFinalType: "dir" });
 
+  function checkRunDirReadOnly() {
+    const plugin = assertNoSymlinkSegments(pluginAnchor, resolvedPluginDir, { expectFinalType: "dir" });
+    if (!plugin.ok) throw new Error("unsafe_quota_plugin");
+    const run = assertNoSymlinkSegments(pluginAnchor, runDir, { expectFinalType: "dir", allowMissingFinal: true });
+    if (!run.ok) throw new Error("unsafe_quota_run");
+    return run.missing ? null : run.realPath;
+  }
+
   function prepareRunDir() {
     const plugin = assertNoSymlinkSegments(pluginAnchor, resolvedPluginDir, { expectFinalType: "dir" });
     if (!plugin.ok) throw new Error("unsafe_quota_plugin");
@@ -1999,29 +2009,44 @@ function createAgyQuotaReader({
     }
   }
 
-  async function readAgyQuotas() {
-    // A caller's force flag never bypasses either persisted cooldown.
+  async function readAgyQuotas(options = {}) {
+    const allowProbe = options?.allowProbe === true;
+    // A caller's force flag never bypasses either persisted cooldown or the manualOnly gate.
+    const emptyResult = (extra = {}) => ({
+      ok: true,
+      available: false,
+      manualOnly: true,
+      canProbe: false,
+      latched: false,
+      cooldownUntil: null,
+      ...extra,
+      providers: [],
+    });
+
     const enabledCheck = isEnabled();
     if (!enabledCheck.enabled) {
-      return { ok: true, available: false, reason: enabledCheck.reason, providers: [] };
+      return emptyResult({ reason: enabledCheck.reason });
     }
 
     const instances = resolveAgyInstances(instanceOptions);
-    if (!instances.length) return { ok: true, available: false, providers: [] };
+    if (!instances.length) return emptyResult();
 
     try {
       const base = assertNoSymlinkSegments(resolvedBaseDir, resolvedBaseDir, { expectFinalType: "dir" });
       const data = assertNoSymlinkSegments(userDataAnchor, resolvedUserDataDir, { expectFinalType: "dir" });
-      if (!base.ok || !data.ok) return { ok: true, available: false, providers: [] };
-      const runPath = prepareRunDir();
-      const records = readQuotaRecords(runPath);
+      if (!base.ok || !data.ok) return emptyResult();
+      const runPath = allowProbe ? prepareRunDir() : checkRunDirReadOnly();
+      const records = runPath ? readQuotaRecords(runPath) : {};
       const candidates = [];
       const activePromises = [];
+      let configuredBinaryCount = 0;
 
       for (const instance of instances) {
         const profile = checkProfile(instance);
         const binary = profile.ok ? resolveBinary(instance) : null;
-        if (!binary || isBinaryLatched(runPath, binary)) continue;
+        if (!binary) continue;
+        configuredBinaryCount += 1;
+        if (isBinaryLatched(runPath, binary)) continue;
 
         const key = crypto.createHash("sha256")
           .update(JSON.stringify([base.realPath, data.realPath, instance.instanceId])).digest("hex");
@@ -2029,11 +2054,13 @@ function createAgyQuotaReader({
         const record = readInstanceRecord(records, key, state);
         const candidate = { instance, profile, binary, key, state };
         candidates.push(candidate);
-        if (!state.inFlight && (!record || now() >= record.nextProbeAt)) {
-          state.inFlight = withProbeQueue(runPath, () => probeInstance(runPath, candidate))
-            .finally(() => { state.inFlight = null; });
+        if (allowProbe) {
+          if (!state.inFlight && (!record || now() >= record.nextProbeAt)) {
+            state.inFlight = withProbeQueue(runPath, () => probeInstance(runPath, candidate))
+              .finally(() => { state.inFlight = null; });
+          }
+          if (state.inFlight) activePromises.push(state.inFlight);
         }
-        if (state.inFlight) activePromises.push(state.inFlight);
       }
 
       let settled = [];
@@ -2051,17 +2078,29 @@ function createAgyQuotaReader({
 
       const postCheck = isEnabled();
       if (!postCheck.enabled) {
-        return { ok: true, available: false, reason: postCheck.reason, providers: [] };
+        return emptyResult({ reason: postCheck.reason });
       }
 
-      const latest = readQuotaRecords(runPath);
-      const owner = lockOwner(runPath);
+      const latest = runPath ? (activePromises.length ? readQuotaRecords(runPath) : records) : {};
+      const owner = runPath ? lockOwner(runPath) : null;
       let pending = settled.some(result => result.value === "busy");
       const providers = [];
+      const currentNow = now();
+      let unlatchedCandidateCount = 0;
+      let allCoolingDown = true;
+      let earliestCooldown = Infinity;
+
       for (const { instance, binary, key, state } of candidates) {
         if (isBinaryLatched(runPath, binary)) continue;
+        unlatchedCandidateCount += 1;
         const record = readInstanceRecord(latest, key, state);
-        if (state.inFlight || (owner?.alive && owner.name === record?.owner)) pending = true;
+        const instanceInFlight = Boolean(state.inFlight || (owner?.alive && owner.name === record?.owner));
+        if (instanceInFlight) pending = true;
+        if (!instanceInFlight && record && Number.isFinite(record.nextProbeAt) && currentNow < record.nextProbeAt) {
+          if (record.nextProbeAt < earliestCooldown) earliestCooldown = record.nextProbeAt;
+        } else {
+          allCoolingDown = false;
+        }
         if (record?.usageLimits) {
           providers.push({
             instanceId: instance.instanceId,
@@ -2072,15 +2111,26 @@ function createAgyQuotaReader({
         }
       }
 
+      const canProbe = unlatchedCandidateCount > 0;
+      const latched = configuredBinaryCount > 0 && unlatchedCandidateCount === 0;
+      const cooldownUntil =
+        unlatchedCandidateCount > 0 && !pending && allCoolingDown && Number.isFinite(earliestCooldown)
+          ? earliestCooldown
+          : null;
+
       return {
         ok: true,
         available: providers.length > 0,
         cached: !activePromises.length && !pending,
+        manualOnly: true,
+        canProbe,
+        latched,
+        cooldownUntil,
         ...(pending ? { pending: true } : {}),
         providers,
       };
     } catch {
-      return { ok: true, available: false, providers: [] };
+      return emptyResult();
     }
   }
 
@@ -2096,6 +2146,7 @@ function createAgyQuotaReader({
   });
 
   return {
+    supportsManualProbeGate: SUPPORTS_MANUAL_PROBE_GATE,
     readAgyQuotas,
     queueQuotaMirror: quotaMirror.queueQuotaMirror,
     flushQuotaMirrors: quotaMirror.flushQuotaMirrors,
@@ -2105,6 +2156,7 @@ function createAgyQuotaReader({
 
 module.exports = {
   MIN_USAGE_CLI_VERSION,
+  SUPPORTS_MANUAL_PROBE_GATE,
   DEFAULT_CACHE_TTL_MS,
   DEFAULT_ERROR_BACKOFF_MS,
   DEFAULT_SIGNED_OUT_BACKOFF_MS,

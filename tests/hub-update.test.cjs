@@ -338,9 +338,15 @@ test("a four-file transition upgrades the baseline validator before optional AGY
     delete process.env.T3_HUB_TEST;
     (async () => {
       const native = await hubCall("quota:external", { observedEnvId: localId, hasNativeAgyQuota: true });
-      assert.deepEqual(native, { ok: true, providers: [], t3EnvironmentId: localId, agySkippedNative: true });
+      assert.deepEqual(native, { ok: true, providers: [], t3EnvironmentId: localId, agyManualOnly: true, agySkippedNative: true });
       assert.deepEqual(starts, [], "Cold local native quota must prevent any CLI spawn");
-      const result = await hubCall("quota:external", { observedEnvId: remoteId, hasNativeAgyQuota: true });
+      const nativeManual = await hubCall("quota:external", { observedEnvId: localId, hasNativeAgyQuota: true, manualAgyProbe: true });
+      assert.deepEqual(nativeManual, { ok: true, providers: [], t3EnvironmentId: localId, agyManualOnly: true, agySkippedNative: true });
+      assert.deepEqual(starts, [], "Local native quota must also block manualAgyProbe:true");
+      const passive = await hubCall("quota:external", { observedEnvId: remoteId, hasNativeAgyQuota: true });
+      assert.equal(passive.agyManualOnly, true);
+      assert.deepEqual(starts, [], "Passive quota:external must never spawn AGY CLI");
+      const result = await hubCall("quota:external", { observedEnvId: remoteId, hasNativeAgyQuota: true, manualAgyProbe: true });
       assert.equal(result.agySkippedNative, undefined);
       const expectedStarts = source === "primary" ? ["--version", "/usage"] : [];
       assert.deepEqual(starts, expectedStarts);
@@ -1121,4 +1127,110 @@ test("v1.1.6 P1 #2: writerless FIFO at config.json returns AUTO_UPDATE_DISABLED 
   assert.equal(result.ok, false);
   assert.equal(result.code, "AUTO_UPDATE_DISABLED");
   assert.equal(fetchCalls, 0);
+});
+
+test("four-file transition fails closed when a legacy hub-agy-quota.cjs without manual probe gate remains installed", async t => {
+  for (const variant of ["legacy-no-flag", "partial-reader-no-flag"]) {
+    const f = fixture(t);
+    const transition = { ...createBundle(repo, { includeOptional: false }), version: target };
+    assert.equal(Object.keys(transition.files).length, 4);
+
+    // Pre-install legacy optional hub-agy-quota.cjs lacking full manual probe gate capability
+    const markerPath = path.join(f.root, `legacy-called-${variant}.txt`);
+    const legacyModule =
+      variant === "legacy-no-flag"
+        ? `"use strict";
+const fs = require("node:fs");
+module.exports = {
+  createAgyQuotaReader() {
+    return {
+      async readAgyQuotas() {
+        fs.writeFileSync(${JSON.stringify(markerPath)}, "called");
+        throw new Error("legacy readAgyQuotas must never be invoked");
+      },
+    };
+  },
+};
+`
+        : `"use strict";
+const fs = require("node:fs");
+module.exports = {
+  SUPPORTS_MANUAL_PROBE_GATE: true,
+  createAgyQuotaReader() {
+    return {
+      async readAgyQuotas() {
+        fs.writeFileSync(${JSON.stringify(markerPath)}, "called");
+        throw new Error("partial reader without supportsManualProbeGate must never be invoked");
+      },
+    };
+  },
+};
+`;
+    f.put("hub-agy-quota.cjs", legacyModule);
+
+    const runtime = {
+      async ready() {},
+      async reload(expectedHash) {
+        assert.equal(expectedHash, sha256(f.read("backend.cjs")));
+      },
+    };
+    const updater = createHudUpdater({ pluginDir: f.pluginDir, getRuntime: () => runtime });
+    assert.deepEqual(await updater.activateLocal(transition, target), {
+      ok: true,
+      status: "updated",
+      currentVersion: target,
+    });
+    // Confirm the four-file transition preserved the pre-installed legacy optional module
+    assert.equal(f.read("hub-agy-quota.cjs"), legacyModule);
+
+    // Copy remaining sibling .cjs modules (without overwriting installed backend.cjs or legacy hub-agy-quota.cjs)
+    const src = path.join(repo, "src");
+    for (const name of fs.readdirSync(src)) {
+      const installed = path.join(f.pluginDir, name);
+      if (name.endsWith(".cjs") && !fs.existsSync(installed)) {
+        fs.copyFileSync(path.join(src, name), installed);
+      }
+    }
+
+    const home = path.join(f.root, "home");
+    const data = path.join(home, ".t3", "userdata");
+    const envId = "66666666-6666-4666-8666-666666666666";
+    fs.mkdirSync(data, { recursive: true });
+    fs.writeFileSync(path.join(data, "environment-id"), envId + "\n");
+
+    const script = `
+      const assert = require("node:assert/strict");
+      const [backend, envId] = process.argv.slice(1);
+      let spawns = 0;
+      require("node:child_process").spawn = () => {
+        spawns++;
+        throw new Error("unexpected spawn with legacy hub-agy-quota.cjs");
+      };
+      const { hubCall } = require(backend);
+      delete process.env.T3_HUB_TEST;
+      (async () => {
+        for (const payload of [{}, { force: true }, { manualAgyProbe: true }]) {
+          const res = await hubCall("quota:external", payload);
+          assert.deepEqual(res, {
+            ok: true,
+            providers: [],
+            t3EnvironmentId: envId,
+            agyManualOnly: true,
+          });
+        }
+        assert.equal(spawns, 0);
+      })().catch(err => { console.error(err); process.exitCode = 1; });
+    `;
+    const run = spawnSync(
+      process.execPath,
+      ["-e", script, path.join(f.pluginDir, "backend.cjs"), envId],
+      {
+        env: { HOME: home, T3_HUB_DIR: path.join(f.root, "hub"), T3_HUD_DIR: f.pluginDir, T3_HUB_TEST: "1" },
+        encoding: "utf8",
+        timeout: 10_000,
+      }
+    );
+    assert.equal(run.status, 0, `${variant}: ${run.stderr || String(run.error || "")}`);
+    assert.equal(fs.existsSync(markerPath), false, `${variant}: legacy readAgyQuotas must not be called`);
+  }
 });

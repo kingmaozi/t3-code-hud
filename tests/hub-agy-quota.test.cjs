@@ -12,6 +12,7 @@ const vm = require("node:vm");
 
 const {
   MIN_USAGE_CLI_VERSION,
+  SUPPORTS_MANUAL_PROBE_GATE,
   DEFAULT_CACHE_TTL_MS,
   DEFAULT_ERROR_BACKOFF_MS,
   DEFAULT_SIGNED_OUT_BACKOFF_MS,
@@ -159,7 +160,7 @@ function runIsolatedReader(homeDir, clock) {
       now: () => Number(process.argv[3]),
       spawnImpl() { spawns++; throw new Error("unexpected spawn in second process"); },
     });
-    reader.readAgyQuotas({ force: true }).then(result => {
+    reader.readAgyQuotas({ allowProbe: true, force: true }).then(result => {
       process.stdout.write(JSON.stringify({ spawns, result }));
     });
   `;
@@ -311,7 +312,7 @@ test("Fix #1: resolves verified T3-managed binary only, rejects arbitrary binary
     homeDir: fxArbitrary.root,
     spawnImpl: () => { spawns++; return makeFakeChild(); },
   });
-  assert.equal((await rArb.readAgyQuotas()).available, false);
+  assert.equal((await rArb.readAgyQuotas({ allowProbe: true })).available, false);
   assert.equal(spawns, 0, "Unverified binaryPath must trigger 0 spawns");
 
   // Parent directory symlink (tools/antigravity-acp -> external dir) rejected before spawn
@@ -328,7 +329,7 @@ test("Fix #1: resolves verified T3-managed binary only, rejects arbitrary binary
     homeDir: fxParentSym.root,
     spawnImpl: () => { spawns++; return makeFakeChild(); },
   });
-  assert.equal((await rParentSym.readAgyQuotas()).available, false);
+  assert.equal((await rParentSym.readAgyQuotas({ allowProbe: true })).available, false);
   assert.equal(spawns, 0, "Parent symlink in tools path must trigger 0 spawns");
 
   // Malformed releaseId, path traversal in executable.name, and leaf symlink executable rejected
@@ -359,7 +360,7 @@ test("Fix #1: resolves verified T3-managed binary only, rejects arbitrary binary
     homeDir: fxCorrupt.root,
     spawnImpl: () => { spawns++; return makeFakeChild(); },
   });
-  const corruptRes = await rCorrupt.readAgyQuotas();
+  const corruptRes = await rCorrupt.readAgyQuotas({ allowProbe: true });
   assert.equal(corruptRes.available, false);
   assert.equal(corruptRes.reason, "config_invalid");
   assert.equal(spawns, 0, "Corrupt config.json must fail closed with 0 spawns");
@@ -373,7 +374,7 @@ test("Fix #1: resolves verified T3-managed binary only, rejects arbitrary binary
     homeDir: fxSymConfig.root,
     spawnImpl: () => { spawns++; return makeFakeChild(); },
   });
-  const symCfgRes = await rSymCfg.readAgyQuotas();
+  const symCfgRes = await rSymCfg.readAgyQuotas({ allowProbe: true });
   assert.equal(symCfgRes.available, false);
   assert.equal(symCfgRes.reason, "config_unsafe");
   assert.equal(spawns, 0, "Symlink config.json must fail closed with 0 spawns");
@@ -385,7 +386,15 @@ test("Fix #1: resolves verified T3-managed binary only, rejects arbitrary binary
     homeDir: emptyHome,
     spawnImpl: () => { spawns++; return makeFakeChild(); },
   });
-  assert.deepEqual(await emptyReader.readAgyQuotas(), { ok: true, available: false, providers: [] });
+  assert.deepEqual(await emptyReader.readAgyQuotas(), {
+    ok: true,
+    available: false,
+    manualOnly: true,
+    canProbe: false,
+    latched: false,
+    cooldownUntil: null,
+    providers: [],
+  });
 
   const fxDisabled = createFixture(t, { pluginConfig: { agyCliQuotaEnabled: false } });
   const disabledReader = createAgyQuotaReader({
@@ -395,6 +404,10 @@ test("Fix #1: resolves verified T3-managed binary only, rejects arbitrary binary
   assert.deepEqual(await disabledReader.readAgyQuotas(), {
     ok: true,
     available: false,
+    manualOnly: true,
+    canProbe: false,
+    latched: false,
+    cooldownUntil: null,
     reason: "disabled_by_config",
     providers: [],
   });
@@ -417,7 +430,7 @@ test("trust checks start above custom anchors and enforce the managed executable
   ];
   for (const options of unsafePaths) {
     const reader = createAgyQuotaReader({ homeDir: fx.root, ...options, spawnImpl });
-    assert.equal((await reader.readAgyQuotas()).available, false, JSON.stringify(options));
+    assert.equal((await reader.readAgyQuotas({ allowProbe: true })).available, false, JSON.stringify(options));
   }
 
   const complete = path.join(path.dirname(fx.managedBinPath), ".install-complete.json");
@@ -428,7 +441,7 @@ test("trust checks start above custom anchors and enforce the managed executable
   record.executable.bytes += 1;
   fs.writeFileSync(complete, JSON.stringify(record));
   assert.equal(resolveManagedAgyBinary({ homeDir: fx.root }), null);
-  assert.equal((await createAgyQuotaReader({ homeDir: fx.root, spawnImpl }).readAgyQuotas()).available, false);
+  assert.equal((await createAgyQuotaReader({ homeDir: fx.root, spawnImpl }).readAgyQuotas({ allowProbe: true })).available, false);
   assert.deepEqual(calls, []);
 });
 
@@ -452,7 +465,7 @@ test("rechecks a queued executable before version and rechecks the active record
       return child;
     },
   });
-  assert.equal((await reader.readAgyQuotas()).available, false);
+  assert.equal((await reader.readAgyQuotas({ allowProbe: true })).available, false);
   assert.deepEqual(calls, [["--version", fx.profileDir]]);
 
   const changed = createFixture(t);
@@ -473,7 +486,7 @@ test("rechecks a queued executable before version and rechecks the active record
       return child;
     },
   });
-  assert.equal((await metadataReader.readAgyQuotas()).available, false);
+  assert.equal((await metadataReader.readAgyQuotas({ allowProbe: true })).available, false);
   assert.deepEqual(phases, ["--version"]);
 });
 
@@ -497,9 +510,9 @@ test("a version process with valid stdout and a login prompt on stderr stops and
       return child;
     },
   };
-  assert.equal((await createAgyQuotaReader(options).readAgyQuotas()).available, false);
+  assert.equal((await createAgyQuotaReader(options).readAgyQuotas({ allowProbe: true })).available, false);
   clock += DEFAULT_SIGNED_OUT_BACKOFF_MS - 1;
-  assert.equal((await createAgyQuotaReader(options).readAgyQuotas({ force: true })).available, false);
+  assert.equal((await createAgyQuotaReader(options).readAgyQuotas({ allowProbe: true, force: true })).available, false);
   assert.equal(runIsolatedReader(fx.root, clock).available, false);
   assert.deepEqual(starts, ["--version"]);
 });
@@ -515,7 +528,7 @@ test("Fix #2: skips missing/symlink profileDir with 0 spawns and uses minimal en
     homeDir: fxMissingProfile.root,
     spawnImpl: () => { spawns++; return makeFakeChild(); },
   });
-  assert.equal((await rMissing.readAgyQuotas()).available, false);
+  assert.equal((await rMissing.readAgyQuotas({ allowProbe: true })).available, false);
   assert.equal(spawns, 0, "Missing profileDir must never spawn CLI");
 
   // Symlinked profileDir -> 0 spawns
@@ -528,7 +541,7 @@ test("Fix #2: skips missing/symlink profileDir with 0 spawns and uses minimal en
     homeDir: fxSymProfile.root,
     spawnImpl: () => { spawns++; return makeFakeChild(); },
   });
-  assert.equal((await rSymProf.readAgyQuotas()).available, false);
+  assert.equal((await rSymProf.readAgyQuotas({ allowProbe: true })).available, false);
   assert.equal(spawns, 0, "Symlinked profileDir must never spawn CLI");
 
   // Symlinked parent directory (providers/antigravity) -> 0 spawns
@@ -541,7 +554,7 @@ test("Fix #2: skips missing/symlink profileDir with 0 spawns and uses minimal en
     homeDir: fxSymParent.root,
     spawnImpl: () => { spawns++; return makeFakeChild(); },
   });
-  assert.equal((await rSymParent.readAgyQuotas()).available, false);
+  assert.equal((await rSymParent.readAgyQuotas({ allowProbe: true })).available, false);
   assert.equal(spawns, 0, "Symlinked providers/antigravity parent must never spawn CLI");
 
   // Minimal allowlist env check: arbitrary custom credentials MUST NOT leak into child env
@@ -618,7 +631,7 @@ test("Fix #2: skips missing/symlink profileDir with 0 spawns and uses minimal en
     },
   });
 
-  await reader.readAgyQuotas();
+  await reader.readAgyQuotas({ allowProbe: true });
   assert.ok(capturedUsageCall);
   assert.deepEqual(capturedVersionCall, capturedUsageCall.opts, "Both phases use the same isolated environment and closed stdin");
   assert.deepEqual(capturedUsageCall.args, [
@@ -671,7 +684,7 @@ test("Fix #3: strict version parsing rejects embedded numbers in unrelated text 
       return child;
     },
   });
-  assert.equal((await noiseReader.readAgyQuotas()).available, false);
+  assert.equal((await noiseReader.readAgyQuotas({ allowProbe: true })).available, false);
   assert.deepEqual(noiseCalls, [["--version"]], "Must reject non-official version text before /usage");
 
   // Old binary (< 1.1.11) blocked before /usage
@@ -689,7 +702,7 @@ test("Fix #3: strict version parsing rejects embedded numbers in unrelated text 
       return child;
     },
   });
-  assert.equal((await oldReader.readAgyQuotas()).available, false);
+  assert.equal((await oldReader.readAgyQuotas({ allowProbe: true })).available, false);
   assert.deepEqual(oldCalls, [["--version"]], "Must NEVER invoke /usage on < 1.1.11");
 });
 
@@ -736,8 +749,12 @@ test("Fix #3: streaming model-turn kill persists latch across reader reload and 
     },
   });
 
-  const res1 = await reader1.readAgyQuotas();
+  const res1 = await reader1.readAgyQuotas({ allowProbe: true });
   assert.equal(res1.available, false);
+  assert.equal(res1.manualOnly, true);
+  assert.equal(res1.canProbe, false);
+  assert.equal(res1.latched, true);
+  assert.equal(res1.cooldownUntil, null);
   assert.equal(usageCalls, 1, "Queued second instance sharing binary must be blocked by latch");
   assert.equal(usageChild.killed, true, "Streaming model turn must kill child immediately");
 
@@ -751,7 +768,7 @@ test("Fix #3: streaming model-turn kill persists latch across reader reload and 
     homeDir: fx.root,
     spawnImpl: () => { usageCalls++; return makeFakeChild(); },
   });
-  assert.equal((await reader2.readAgyQuotas({ force: true })).available, false);
+  assert.equal((await reader2.readAgyQuotas({ allowProbe: true, force: true })).available, false);
   assert.equal(usageCalls, 1, "New reader after hot reload must stay latched off");
 
   // Simulate full process restart (clear globalThis latch, keep disk latch file)
@@ -762,7 +779,7 @@ test("Fix #3: streaming model-turn kill persists latch across reader reload and 
     homeDir: fx.root,
     spawnImpl: () => { usageCalls++; return makeFakeChild(); },
   });
-  assert.equal((await reader3.readAgyQuotas({ force: true })).available, false);
+  assert.equal((await reader3.readAgyQuotas({ allowProbe: true, force: true })).available, false);
   assert.equal(usageCalls, 1, "New reader after process restart must stay latched off via disk file");
   assert.equal(runIsolatedReader(fx.root, Date.now() + DEFAULT_CACHE_TTL_MS).available, false);
 
@@ -787,7 +804,7 @@ test("Fix #3: streaming model-turn kill persists latch across reader reload and 
       return child;
     },
   });
-  assert.equal((await mutateReader.readAgyQuotas()).available, false);
+  assert.equal((await mutateReader.readAgyQuotas({ allowProbe: true })).available, false);
   assert.equal(mutateUsageCalls, 0, "Binary modified between --version and /usage must not spawn /usage");
 
   // Hard kill deadline: child that ignores SIGTERM AND SIGKILL (never emits close) still settles cleanly
@@ -809,7 +826,7 @@ test("Fix #3: streaming model-turn kill persists latch across reader reload and 
       return unkillableChild;
     },
   });
-  const unkillRes = await unkillableReader.readAgyQuotas();
+  const unkillRes = await unkillableReader.readAgyQuotas({ allowProbe: true });
   assert.equal(unkillRes.ok, true);
   assert.equal(unkillRes.available, false);
   assert.equal(unkillRes.pending, undefined, "Single-flight must settle cleanly past hard kill deadline");
@@ -864,14 +881,17 @@ test("Fix #4: 600s TTL & 600s signed-out backoff apply even to force:true, and m
     },
   });
 
-  const [a, b] = await Promise.all([reader.readAgyQuotas(), reader.readAgyQuotas({ force: true })]);
+  const [a, b] = await Promise.all([
+    reader.readAgyQuotas({ allowProbe: true }),
+    reader.readAgyQuotas({ allowProbe: true, force: true }),
+  ]);
   assert.equal(a.available, true);
   assert.equal(b.available, true);
   assert.equal(usageCalls, 1, "Concurrent normal + force:true must trigger only 1 probe");
 
   // Force calls inside 600s cache TTL must NOT bypass rate limit
   clock += DEFAULT_CACHE_TTL_MS - 1_000;
-  const forcedWithinTtl = await reader.readAgyQuotas({ force: true });
+  const forcedWithinTtl = await reader.readAgyQuotas({ allowProbe: true, force: true });
   assert.equal(forcedWithinTtl.available, true);
   assert.equal(forcedWithinTtl.cached, true);
   assert.equal(usageCalls, 1, "force:true within 600s TTL must not trigger another /usage");
@@ -879,19 +899,19 @@ test("Fix #4: 600s TTL & 600s signed-out backoff apply even to force:true, and m
   // Past 600s TTL, trigger signed-out -> 600s backoff blocks even force:true
   clock += 2_000;
   nextSignedOut = true;
-  const signedOutRes = await reader.readAgyQuotas();
+  const signedOutRes = await reader.readAgyQuotas({ allowProbe: true });
   assert.equal(signedOutRes.available, false);
   assert.equal(usageCalls, 2);
 
   clock += DEFAULT_SIGNED_OUT_BACKOFF_MS - 5_000;
-  const forcedDuringSignedOut = await reader.readAgyQuotas({ force: true });
+  const forcedDuringSignedOut = await reader.readAgyQuotas({ allowProbe: true, force: true });
   assert.equal(forcedDuringSignedOut.available, false);
   assert.equal(usageCalls, 2, "force:true within 600s signed-out backoff must not re-probe");
 
   // Past 600s signed-out backoff -> allowed again
   clock += 6_000;
   nextSignedOut = false;
-  const recovered = await reader.readAgyQuotas();
+  const recovered = await reader.readAgyQuotas({ allowProbe: true });
   assert.equal(recovered.available, true);
   assert.equal(usageCalls, 3);
 
@@ -913,7 +933,7 @@ test("Fix #4: 600s TTL & 600s signed-out backoff apply even to force:true, and m
       return child;
     },
   });
-  const pVer = rDisableVer.readAgyQuotas();
+  const pVer = rDisableVer.readAgyQuotas({ allowProbe: true });
   await new Promise((r) => setTimeout(r, 10));
   fs.writeFileSync(path.join(fxDisableVer.pluginDir, "config.json"), JSON.stringify({ agyCliQuotaEnabled: false }));
   const resDisableVer = await pVer;
@@ -939,7 +959,7 @@ test("Fix #4: 600s TTL & 600s signed-out backoff apply even to force:true, and m
       return child;
     },
   });
-  const pUsage = rDisableUsage.readAgyQuotas();
+  const pUsage = rDisableUsage.readAgyQuotas({ allowProbe: true });
   await new Promise((r) => setTimeout(r, 20));
   assert.ok(activeUsageChild, "/usage child should be running");
   fs.writeFileSync(path.join(fxDisableUsage.pluginDir, "config.json"), JSON.stringify({ agyCliQuotaEnabled: false }));
@@ -973,8 +993,8 @@ test("shares in-flight probes, successful samples, and errors across readers and
     },
   };
   const reader = createAgyQuotaReader(options);
-  assert.equal((await reader.readAgyQuotas()).pending, true);
-  assert.equal((await createAgyQuotaReader(options).readAgyQuotas({ force: true })).pending, true);
+  assert.equal((await reader.readAgyQuotas({ allowProbe: true })).pending, true);
+  assert.equal((await createAgyQuotaReader(options).readAgyQuotas({ allowProbe: true, force: true })).pending, true);
   assert.equal(runIsolatedReader(fx.root, clock).pending, true);
   assert.equal(calls, 1);
 
@@ -985,7 +1005,7 @@ test("shares in-flight probes, successful samples, and errors across readers and
   const file = path.join(fx.pluginDir, "run", "agy-quota-state.json");
   assert.equal(fs.lstatSync(file).mode & 0o777, 0o600);
   clock += DEFAULT_CACHE_TTL_MS - 1;
-  const cached = await createAgyQuotaReader(options).readAgyQuotas({ force: true });
+  const cached = await createAgyQuotaReader(options).readAgyQuotas({ allowProbe: true, force: true });
   assert.equal(cached.cached, true);
   assert.equal(cached.available, true);
   assert.deepEqual(runIsolatedReader(fx.root, clock).providers, cached.providers);
@@ -993,11 +1013,11 @@ test("shares in-flight probes, successful samples, and errors across readers and
 
   clock += 1;
   fail = true;
-  assert.deepEqual((await reader.readAgyQuotas()).providers, cached.providers);
+  assert.deepEqual((await reader.readAgyQuotas({ allowProbe: true })).providers, cached.providers);
   assert.equal(calls, 2);
   clock += DEFAULT_ERROR_BACKOFF_MS - 1;
   assert.deepEqual(runIsolatedReader(fx.root, clock).providers, cached.providers);
-  assert.equal((await createAgyQuotaReader(options).readAgyQuotas({ force: true })).cached, true);
+  assert.equal((await createAgyQuotaReader(options).readAgyQuotas({ allowProbe: true, force: true })).cached, true);
   assert.equal(calls, 2);
 });
 
@@ -1012,7 +1032,7 @@ test("a symlinked quota state, latch or lock prevents all managed CLI spawns", a
       homeDir: fx.root,
       spawnImpl() { calls++; throw new Error("unexpected spawn"); },
     });
-    assert.equal((await reader.readAgyQuotas()).available, false);
+    assert.equal((await reader.readAgyQuotas({ allowProbe: true })).available, false);
     assert.equal(calls, 0, name);
   }
 });
@@ -1139,7 +1159,10 @@ test("non-blocking rpcWaitMs returns pending:true on slow cold start and 5-minut
     },
   });
 
-  const [c1, c2] = await Promise.all([reader.readAgyQuotas(), reader.readAgyQuotas()]);
+  const [c1, c2] = await Promise.all([
+    reader.readAgyQuotas({ allowProbe: true }),
+    reader.readAgyQuotas({ allowProbe: true }),
+  ]);
   assert.equal(usageCalls, 1);
   assert.equal(c1.pending, true);
   assert.equal(c2.pending, true);
@@ -1149,7 +1172,7 @@ test("non-blocking rpcWaitMs returns pending:true on slow cold start and 5-minut
   await new Promise((r) => setTimeout(r, 10));
 
   clock += 60_000;
-  const cached = await reader.readAgyQuotas();
+  const cached = await reader.readAgyQuotas({ allowProbe: true });
   assert.equal(cached.available, true);
   assert.equal(cached.cached, true);
   assert.equal(cached.pending, undefined);
@@ -1157,12 +1180,12 @@ test("non-blocking rpcWaitMs returns pending:true on slow cold start and 5-minut
 
   clock += DEFAULT_CACHE_TTL_MS;
   failNext = true;
-  const afterErr = await reader.readAgyQuotas();
+  const afterErr = await reader.readAgyQuotas({ allowProbe: true });
   assert.equal(usageCalls, 2);
   assert.equal(afterErr.available, true, "Stale cache preserved on transient error");
 
   clock += DEFAULT_ERROR_BACKOFF_MS - 30_000;
-  const duringBackoff = await reader.readAgyQuotas({ force: true });
+  const duringBackoff = await reader.readAgyQuotas({ allowProbe: true, force: true });
   assert.equal(usageCalls, 2, "5m error backoff applies even with force:true");
   assert.equal(duringBackoff.cached, true);
 });
@@ -1216,8 +1239,8 @@ test("Fix #6: resolveT3Paths and backend share unified default, custom T3CODE_HO
     assert.equal(run.status, 0, run.stderr || String(run.error || ""));
     return JSON.parse(run.stdout);
   };
-  assert.deepEqual(readEnv(""), { ok: true, providers: [], t3EnvironmentId: defaultEnvId });
-  assert.deepEqual(readEnv(customBase), { ok: true, providers: [], t3EnvironmentId: customEnvId });
+  assert.deepEqual(readEnv(""), { ok: true, providers: [], t3EnvironmentId: defaultEnvId, agyManualOnly: true });
+  assert.deepEqual(readEnv(customBase), { ok: true, providers: [], t3EnvironmentId: customEnvId, agyManualOnly: true });
 
   // 3. Direct data-dir fixture (like hub-v0112-regressions.test.cjs:339)
   const directDir = path.join(root, "direct-userdata");
@@ -1232,7 +1255,7 @@ test("Fix #6: resolveT3Paths and backend share unified default, custom T3CODE_HO
     null,
     "Direct data-dir T3CODE_HOME must NEVER fall back to default ~/.t3/tools"
   );
-  assert.deepEqual(readEnv(directDir), { ok: true, providers: [], t3EnvironmentId: directEnvId });
+  assert.deepEqual(readEnv(directDir), { ok: true, providers: [], t3EnvironmentId: directEnvId, agyManualOnly: true });
   const customId = path.join(customBase, "userdata", "environment-id");
   fs.unlinkSync(customId);
   fs.symlinkSync(path.join(directDir, "environment-id"), customId);
@@ -1845,7 +1868,221 @@ test("passive quota mirror discovers SQLite roots, enforces Git exclude/negation
   assert.equal(agySpawns, 0);
 });
 
-test("backend quota:external supports skipLocalAgy with zero AGY spawns and passively mirrors live AGY quota", (t) => {
+test("readAgyQuotas defaults to allowProbe:false with zero spawns while returning persisted cache, cooldownUntil, and latched metadata", async (t) => {
+  const fx = createFixture(t);
+  let clock = SAMPLE_REQUESTED_AT;
+  let totalSpawns = 0;
+  let inFlightChild = null;
+  let holdUsage = false;
+
+  const makeReader = () =>
+    createAgyQuotaReader({
+      homeDir: fx.root,
+      now: () => clock,
+      rpcWaitMs: 30,
+      spawnImpl: (bin, args) => {
+        totalSpawns++;
+        const child = makeFakeChild();
+        if (args[0] === "--version") {
+          queueMicrotask(() => {
+            child.stdout.emit("data", "1.5.15\n");
+            child.finish(0);
+          });
+        } else if (holdUsage) {
+          inFlightChild = child;
+        } else {
+          queueMicrotask(() => {
+            child.stdout.emit("data", makeUsageEnvelope({ requestedAt: clock }) + "\n");
+            child.finish(0);
+          });
+        }
+        return child;
+      },
+    });
+
+  const reader = makeReader();
+  assert.equal(SUPPORTS_MANUAL_PROBE_GATE, true);
+  assert.equal(reader.supportsManualProbeGate, true);
+
+  // 1. Default readAgyQuotas() and { force: true } without allowProbe:true -> 0 spawns, canProbe:true, cooldownUntil:null
+  const initial = await reader.readAgyQuotas();
+  assert.equal(totalSpawns, 0, "Default allowProbe:false must spawn 0 processes");
+  assert.deepEqual(initial, {
+    ok: true,
+    available: false,
+    cached: true,
+    manualOnly: true,
+    canProbe: true,
+    latched: false,
+    cooldownUntil: null,
+    providers: [],
+  });
+
+  const forcedNoAllow = await reader.readAgyQuotas({ force: true });
+  assert.equal(totalSpawns, 0, "force:true without allowProbe:true must still spawn 0 processes");
+  assert.equal(forcedNoAllow.manualOnly, true);
+  assert.equal(forcedNoAllow.canProbe, true);
+  assert.equal(forcedNoAllow.cooldownUntil, null);
+
+  // 2. While manual probe is in-flight, default readAgyQuotas() spawns 0 and reports pending:true, cooldownUntil:null
+  holdUsage = true;
+  const pendingRes = await reader.readAgyQuotas({ allowProbe: true });
+  assert.equal(pendingRes.pending, true);
+  assert.equal(pendingRes.cooldownUntil, null);
+  assert.equal(pendingRes.canProbe, true);
+  const spawnsDuringInFlight = totalSpawns;
+
+  const passiveDuringInFlight = await reader.readAgyQuotas();
+  assert.equal(totalSpawns, spawnsDuringInFlight, "Passive read during in-flight probe must not spawn");
+  assert.equal(passiveDuringInFlight.pending, true);
+  assert.equal(passiveDuringInFlight.cooldownUntil, null);
+  assert.equal(passiveDuringInFlight.manualOnly, true);
+  assert.equal(passiveDuringInFlight.canProbe, true);
+
+  inFlightChild.stdout.emit("data", makeUsageEnvelope({ requestedAt: clock }) + "\n");
+  inFlightChild.finish(0);
+  await new Promise((r) => setTimeout(r, 15));
+  holdUsage = false;
+
+  // 3. Brand-new reader reading persisted disk cache with default allowProbe:false -> 0 spawns, returns providers + cooldownUntil
+  const expectedCooldown = clock + DEFAULT_CACHE_TTL_MS;
+  clock += 30_000;
+  const freshDiskReader = makeReader();
+  const cachedRes = await freshDiskReader.readAgyQuotas();
+  assert.equal(totalSpawns, spawnsDuringInFlight, "Reading disk cache with default allowProbe:false must spawn 0");
+  assert.equal(cachedRes.available, true);
+  assert.equal(cachedRes.cached, true);
+  assert.equal(cachedRes.manualOnly, true);
+  assert.equal(cachedRes.canProbe, true);
+  assert.equal(cachedRes.latched, false);
+  assert.equal(cachedRes.cooldownUntil, expectedCooldown);
+  assert.equal(cachedRes.providers.length, 1);
+
+  // 4. After cooldown expires, default readAgyQuotas() still spawns 0, keeps cached providers, and clears cooldownUntil to null
+  clock = expectedCooldown;
+  const expiredRes = await freshDiskReader.readAgyQuotas();
+  assert.equal(totalSpawns, spawnsDuringInFlight, "Expired cache with default allowProbe:false must still spawn 0");
+  assert.equal(expiredRes.available, true);
+  assert.equal(expiredRes.manualOnly, true);
+  assert.equal(expiredRes.canProbe, true);
+  assert.equal(expiredRes.latched, false);
+  assert.equal(expiredRes.cooldownUntil, null);
+  assert.equal(expiredRes.providers.length, 1);
+
+  // 5. Multi-instance cooldownUntil returns earliest nextProbeAt only when ALL unlatched candidates are in cooldown
+  const fxMulti = createFixture(t, {
+    instanceId: "agy-a",
+    extraInstances: {
+      "agy-b": { driver: "antigravity", displayName: "AGY B", enabled: true },
+    },
+  });
+  const profileB = path.join(
+    fxMulti.userDataDir,
+    "providers",
+    "antigravity",
+    crypto.createHash("sha256").update("agy-b", "utf8").digest("hex")
+  );
+  fs.mkdirSync(profileB, { recursive: true });
+  const multiRunDir = path.join(fxMulti.pluginDir, "run");
+  fs.mkdirSync(multiRunDir, { recursive: true, mode: 0o700 });
+  const realBase = fs.realpathSync(fxMulti.t3Dir);
+  const realUserData = fs.realpathSync(fxMulti.userDataDir);
+  const keyA = crypto.createHash("sha256").update(JSON.stringify([realBase, realUserData, "agy-a"])).digest("hex");
+  const keyB = crypto.createHash("sha256").update(JSON.stringify([realBase, realUserData, "agy-b"])).digest("hex");
+  const statePath = path.join(multiRunDir, "agy-quota-state.json");
+
+  let multiClock = SAMPLE_REQUESTED_AT;
+  let multiSpawns = 0;
+  const multiReader = createAgyQuotaReader({
+    homeDir: fxMulti.root,
+    now: () => multiClock,
+    spawnImpl: () => {
+      multiSpawns++;
+      throw new Error("unexpected spawn");
+    },
+  });
+
+  // Only agy-a in cooldown, agy-b has no record -> cooldownUntil must be null
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      version: 1,
+      instances: {
+        [keyA]: { usageLimits: null, nextProbeAt: multiClock + 600_000, owner: null },
+      },
+    }) + "\n",
+    { mode: 0o600 }
+  );
+  const partialCooldown = await multiReader.readAgyQuotas();
+  assert.equal(partialCooldown.canProbe, true);
+  assert.equal(partialCooldown.cooldownUntil, null);
+
+  // Both agy-a and agy-b in cooldown -> returns earliest nextProbeAt (agy-b)
+  fs.writeFileSync(
+    statePath,
+    JSON.stringify({
+      version: 1,
+      instances: {
+        [keyA]: { usageLimits: null, nextProbeAt: multiClock + 600_000, owner: null },
+        [keyB]: { usageLimits: null, nextProbeAt: multiClock + 250_000, owner: null },
+      },
+    }) + "\n",
+    { mode: 0o600 }
+  );
+  const fullCooldown = await multiReader.readAgyQuotas();
+  assert.equal(fullCooldown.canProbe, true);
+  assert.equal(fullCooldown.cooldownUntil, multiClock + 250_000);
+  assert.equal(multiSpawns, 0);
+
+  // 6. Latched binary (from disk latch file after clearing global latch) -> default readAgyQuotas() reports latched:true, canProbe:false, 0 spawns
+  const fxLatched = createFixture(t);
+  let latchSpawns = 0;
+  const latchTrigger = createAgyQuotaReader({
+    homeDir: fxLatched.root,
+    spawnImpl: (bin, args) => {
+      latchSpawns++;
+      const child = makeFakeChild();
+      if (args[0] === "--version") {
+        queueMicrotask(() => { child.stdout.emit("data", "1.5.15\n"); child.finish(0); });
+      } else {
+        queueMicrotask(() => {
+          child.stdout.emit("data", '{"num_turns":1,"conversation_id":"conv-latch"}\n');
+          child.finish(0);
+        });
+      }
+      return child;
+    },
+  });
+  const triggered = await latchTrigger.readAgyQuotas({ allowProbe: true });
+  assert.equal(triggered.latched, true);
+  assert.equal(triggered.canProbe, false);
+  assert.equal(triggered.cooldownUntil, null);
+
+  const savedGlobal = globalThis.__t3HubAgyQuotaLatch;
+  t.after(() => { globalThis.__t3HubAgyQuotaLatch = savedGlobal; });
+  globalThis.__t3HubAgyQuotaLatch = new Set();
+  const spawnsAfterLatch = latchSpawns;
+  const passiveLatched = await createAgyQuotaReader({
+    homeDir: fxLatched.root,
+    spawnImpl: () => {
+      latchSpawns++;
+      throw new Error("unexpected spawn on latched binary");
+    },
+  }).readAgyQuotas();
+  assert.equal(latchSpawns, spawnsAfterLatch);
+  assert.deepEqual(passiveLatched, {
+    ok: true,
+    available: false,
+    cached: true,
+    manualOnly: true,
+    canProbe: false,
+    latched: true,
+    cooldownUntil: null,
+    providers: [],
+  });
+});
+
+test("backend quota:external enforces manual-only AGY probing, zero repo mirror writes, and cooldown metadata", (t) => {
   const { DatabaseSync } = require("node:sqlite");
   const { execFileSync } = require("node:child_process");
 
@@ -1856,6 +2093,8 @@ test("backend quota:external supports skipLocalAgy with zero AGY spawns and pass
   const repo = path.join(fs.realpathSync(fx.root), "mirror-repo");
   fs.mkdirSync(repo);
   execFileSync("git", ["init", "-q"], { cwd: repo, stdio: "ignore" });
+  const excludePath = path.join(repo, ".git", "info", "exclude");
+  const excludeBefore = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : null;
 
   const dbPath = path.join(fx.userDataDir, "statev2.sqlite");
   const db = new DatabaseSync(dbPath);
@@ -1863,11 +2102,13 @@ test("backend quota:external supports skipLocalAgy with zero AGY spawns and pass
   db.prepare("INSERT INTO projection_projects VALUES (?, ?, ?, NULL)").run("p1", repo, "2026-11-28T10:00:00.000Z");
   db.close();
 
-  const spawnMarker = path.join(fx.root, "agy-was-spawned");
+  const spawnLog = path.join(fx.root, "agy-spawn.log");
+  const readSpawnLines = () =>
+    fs.existsSync(spawnLog) ? fs.readFileSync(spawnLog, "utf8").split(/\r?\n/).filter(Boolean) : [];
   const usageJson = makeUsageEnvelope({ requestedAt: Date.now() });
   const fakeScript = [
     "#!/bin/sh",
-    `touch "${spawnMarker}"`,
+    `printf '%s\\n' "$1" >> "${spawnLog}"`,
     'if [ "$1" = "--version" ]; then',
     '  echo "1.5.15"',
     "  exit 0",
@@ -1886,72 +2127,110 @@ test("backend quota:external supports skipLocalAgy with zero AGY spawns and pass
     T3_HUD_DIR: fx.pluginDir,
     T3_HUB_DIR: path.join(fx.t3Dir, "hub"),
   };
+  const callBackend = (payload, waitMs = 0) => {
+    const run = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        `require(process.argv[1]).hubCall("quota:external", JSON.parse(process.argv[2])).then(async r => {
+          const ms = Number(process.argv[3]) || 0;
+          if (ms > 0) await new Promise(res => setTimeout(res, ms));
+          process.stdout.write(JSON.stringify(r));
+          process.exit(0);
+        });`,
+        backendPath,
+        JSON.stringify(payload),
+        String(waitMs),
+      ],
+      { env: baseSubEnv, encoding: "utf8", timeout: 10_000 }
+    );
+    assert.equal(run.status, 0, run.stderr || String(run.error || ""));
+    return JSON.parse(run.stdout);
+  };
 
-  // 1. skipLocalAgy: true -> zero AGY CLI spawns, still returns t3EnvironmentId
-  const skipRun = spawnSync(
-    process.execPath,
-    [
-      "-e",
-      `require(process.argv[1]).hubCall("quota:external", { skipLocalAgy: true }).then(r => { process.stdout.write(JSON.stringify(r)); process.exit(0); });`,
-      backendPath,
-    ],
-    { env: baseSubEnv, encoding: "utf8", timeout: 10_000 }
-  );
-  assert.equal(skipRun.status, 0, skipRun.stderr || String(skipRun.error || ""));
-  assert.deepEqual(JSON.parse(skipRun.stdout), { ok: true, providers: [], t3EnvironmentId: envId });
-  assert.equal(fs.existsSync(spawnMarker), false, "skipLocalAgy:true must never spawn local AGY CLI");
+  const mirrorFile = path.join(repo, ".t3-hub", "quota", "snapshot.json");
 
-  // 1b. Cold-start remote environmentId !== localEnvId -> zero AGY CLI spawns, returns agySkippedRemote: true
-  const remoteEnvId = "55555555-5555-4555-8555-555555555555";
-  const remoteSkipRun = spawnSync(
-    process.execPath,
-    [
-      "-e",
-      `require(process.argv[1]).hubCall("quota:external", { environmentId: process.argv[2] }).then(r => { process.stdout.write(JSON.stringify(r)); process.exit(0); });`,
-      backendPath,
-      remoteEnvId,
-    ],
-    { env: baseSubEnv, encoding: "utf8", timeout: 10_000 }
-  );
-  assert.equal(remoteSkipRun.status, 0, remoteSkipRun.stderr || String(remoteSkipRun.error || ""));
-  assert.deepEqual(JSON.parse(remoteSkipRun.stdout), {
+  // 1. skipLocalAgy: true -> zero AGY CLI spawns, still returns t3EnvironmentId + agyManualOnly: true
+  assert.deepEqual(callBackend({ skipLocalAgy: true }), {
     ok: true,
     providers: [],
     t3EnvironmentId: envId,
+    agyManualOnly: true,
+  });
+  assert.deepEqual(readSpawnLines(), [], "skipLocalAgy:true must never spawn local AGY CLI");
+
+  // 1b. Cold-start remote environmentId !== localEnvId -> zero AGY CLI spawns, returns agySkippedRemote: true
+  const remoteEnvId = "55555555-5555-4555-8555-555555555555";
+  assert.deepEqual(callBackend({ environmentId: remoteEnvId }), {
+    ok: true,
+    providers: [],
+    t3EnvironmentId: envId,
+    agyManualOnly: true,
     agySkippedRemote: true,
   });
-  assert.equal(fs.existsSync(spawnMarker), false, "Remote observed environmentId must never spawn local AGY CLI");
+  assert.deepEqual(readSpawnLines(), [], "Remote observed environmentId must never spawn local AGY CLI");
 
-  // 2. Normal local call -> returns providers AND fire-and-forget mirrors into repo/.t3-hub/quota/snapshot.json
-  const liveRun = spawnSync(
-    process.execPath,
-    [
-      "-e",
-      `const b = require(process.argv[1]);
-       const q = require(process.argv[2]);
-       b.hubCall("quota:external", {}).then(async r => {
-         await new Promise(res => setTimeout(res, 600));
-         process.stdout.write(JSON.stringify(r));
-         process.exit(0);
-       });`,
-      backendPath,
-      path.join(__dirname, "../src/hub-agy-quota.cjs"),
-    ],
-    { env: baseSubEnv, encoding: "utf8", timeout: 10_000 }
-  );
-  assert.equal(liveRun.status, 0, liveRun.stderr || String(liveRun.error || ""));
-  const liveRes = JSON.parse(liveRun.stdout);
-  assert.equal(liveRes.ok, true);
-  assert.equal(liveRes.t3EnvironmentId, envId);
-  assert.equal(liveRes.providers.length, 1);
-  assert.equal(fs.existsSync(spawnMarker), true);
+  // 1c. Local native AGY quota + manualAgyProbe: true -> blocked with 0 spawns and agySkippedNative: true
+  assert.deepEqual(callBackend({ observedEnvId: envId, hasNativeAgyQuota: true, manualAgyProbe: true }), {
+    ok: true,
+    providers: [],
+    t3EnvironmentId: envId,
+    agyManualOnly: true,
+    agySkippedNative: true,
+  });
+  assert.deepEqual(readSpawnLines(), [], "Local native AGY quota must block even manualAgyProbe:true");
 
-  const mirrorFile = path.join(repo, ".t3-hub", "quota", "snapshot.json");
-  assert.equal(fs.existsSync(mirrorFile), true, "quota:external must trigger passive quota mirror");
-  const mirrorData = JSON.parse(fs.readFileSync(mirrorFile, "utf8"));
-  assert.equal(mirrorData.schemaVersion, 1);
-  assert.equal(mirrorData.source, "hub-quota-mirror");
-  assert.equal(mirrorData.environmentId, envId);
-  assert.equal(mirrorData.providers[0].driver, "antigravity");
+  // 2. Normal local {} call (and even { force: true }) -> 0 AGY spawns, no repo mirror, returns agyManualOnly + agyCanProbe
+  const passiveRes = callBackend({}, 150);
+  assert.deepEqual(passiveRes, {
+    ok: true,
+    providers: [],
+    t3EnvironmentId: envId,
+    agyManualOnly: true,
+    agyCanProbe: true,
+  });
+  assert.deepEqual(readSpawnLines(), [], "Regular quota:external {} must spawn 0 AGY processes");
+  assert.equal(fs.existsSync(mirrorFile), false, "Regular quota:external {} must not create repo mirror");
+
+  const forcedPassiveRes = callBackend({ force: true }, 100);
+  assert.equal(forcedPassiveRes.agyManualOnly, true);
+  assert.equal(forcedPassiveRes.agyCanProbe, true);
+  assert.deepEqual(readSpawnLines(), [], "quota:external { force: true } without manualAgyProbe must spawn 0 AGY processes");
+
+  // 3. Explicit { manualAgyProbe: true } -> triggers fake CLI once, returns providers + agyCooldownUntil, STILL zero repo mirror writes
+  const manualRes = callBackend({ manualAgyProbe: true }, 300);
+  assert.equal(manualRes.ok, true);
+  assert.equal(manualRes.t3EnvironmentId, envId);
+  assert.equal(manualRes.agyManualOnly, true);
+  assert.equal(manualRes.agyCanProbe, true);
+  assert.equal(Number.isFinite(manualRes.agyCooldownUntil), true);
+  assert.ok(manualRes.agyCooldownUntil > Date.now() - 5_000);
+  assert.equal(manualRes.providers.length, 1);
+  assert.equal(manualRes.providers[0].driver, "antigravity");
+  const spawnsAfterManual = readSpawnLines();
+  assert.deepEqual(spawnsAfterManual, ["--version", "-p"], "manualAgyProbe:true must invoke fake CLI once");
+  assert.equal(fs.existsSync(mirrorFile), false, "quota:external must NEVER write .t3-hub/quota/snapshot.json");
+  assert.equal(fs.existsSync(path.join(repo, ".t3-hub")), false, "quota:external must NEVER create .t3-hub in local repo");
+  const excludeAfter = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : null;
+  assert.equal(excludeAfter, excludeBefore, "quota:external must NEVER modify .git/info/exclude");
+
+  // 4. Subsequent { manualAgyProbe: true } during cooldown -> 0 new spawns, returns cached providers + agyCooldownUntil
+  const cooldownRes = callBackend({ manualAgyProbe: true });
+  assert.equal(cooldownRes.ok, true);
+  assert.equal(cooldownRes.agyManualOnly, true);
+  assert.equal(cooldownRes.agyCanProbe, true);
+  assert.equal(cooldownRes.agyCooldownUntil, manualRes.agyCooldownUntil);
+  assert.equal(cooldownRes.providers.length, 1);
+  assert.deepEqual(readSpawnLines(), spawnsAfterManual, "manualAgyProbe:true during cooldown must trigger 0 new spawns");
+  assert.equal(fs.existsSync(mirrorFile), false);
+
+  // 5. Subsequent normal {} call reads persisted cache with 0 new spawns and returns agyCooldownUntil
+  const cachedPassiveRes = callBackend({});
+  assert.equal(cachedPassiveRes.ok, true);
+  assert.equal(cachedPassiveRes.agyManualOnly, true);
+  assert.equal(cachedPassiveRes.agyCanProbe, true);
+  assert.equal(cachedPassiveRes.agyCooldownUntil, manualRes.agyCooldownUntil);
+  assert.equal(cachedPassiveRes.providers.length, 1);
+  assert.deepEqual(readSpawnLines(), spawnsAfterManual);
   assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }), "");
 });
