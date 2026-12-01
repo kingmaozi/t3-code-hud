@@ -426,6 +426,239 @@ function extractMemoryLinks(text) {
   }
   return found;
 }
+const NEG_POLARITY_RE = /(?:严禁|禁止|不得|关闭|禁用|不能|不要|取消|不可|不再|停用|停止|切勿|不许|不允许|不开启|不启用|(?<![a-z0-9_])(?:forbid|forbidden|disable|disabled|disallow|disallowed|prohibit|prohibited|ban|banned|never|must\s+not|do\s+not|don't|cannot|can't|turn\s+off)(?![a-z0-9_]))/iu;
+const NEGATED_POS_RE = /(?:严禁|禁止|不得|不能|不要|不可|不再|切勿|不许|不|勿)\s*(?:允许|开启|启用|可以|恢复|放开|打开)/gu;
+const POS_POLARITY_RE = /(?:允许|开启|启用|可以|恢复|放开|打开|(?<![a-z0-9_])(?:allow|allowed|enable|enabled|permit|permitted|resume|turn\s+on)(?![a-z0-9_]))/iu;
+const STRIP_POLARITY_RE = /(?:严禁|禁止|不得|关闭|禁用|不能|不要|取消|不可|不再|停用|停止|切勿|不许|不允许|不开启|不启用|允许|开启|启用|可以|恢复|放开|打开|(?<![a-z0-9_])(?:forbid|forbidden|disable|disabled|disallow|disallowed|prohibit|prohibited|ban|banned|never|must\s+not|do\s+not|don't|cannot|can't|turn\s+off|allow|allowed|enable|enabled|permit|permitted|resume|turn\s+on)(?![a-z0-9_]))/giu;
+const CLAUSE_SPLIT_RE = /[。！？；;\n,，、]+|\s*(?:但是|但|而是|不过|除非)\s*|\b(?:but|however|except|instead)\b/iu;
+function extractClausesWithPolarity(text) {
+  const out = [];
+  for (const raw of String(text || "").split(CLAUSE_SPLIT_RE)) {
+    const clause = raw.trim();
+    if (!clause) continue;
+    const neg = NEG_POLARITY_RE.test(clause);
+    const pos = POS_POLARITY_RE.test(clause.replace(NEGATED_POS_RE, " "));
+    const polarity = neg && !pos ? -1 : pos && !neg ? 1 : 0;
+    const actionTokens = lexicalTokens(clause.replace(STRIP_POLARITY_RE, " "));
+    out.push({ clause, neg, pos, polarity, actionTokens });
+  }
+  return out;
+}
+function hasPolarityFlip(a, b) {
+  const sA = String(a || "");
+  const sB = String(b || "");
+  const clausesA = extractClausesWithPolarity(sA);
+  const clausesB = extractClausesWithPolarity(sB);
+  const checkDirectional = (srcList, dstList) => {
+    for (const ca of srcList) {
+      if (!ca.actionTokens.size) continue;
+      let best = null;
+      let bestScore = 0;
+      for (const cb of dstList) {
+        if (!cb.actionTokens.size) continue;
+        const score = jaccard(ca.actionTokens, cb.actionTokens);
+        if (score > bestScore) {
+          bestScore = score;
+          best = cb;
+        }
+      }
+      if (!best || bestScore < 0.25) continue;
+      if (ca.polarity !== 0 && best.polarity !== 0 && ca.polarity !== best.polarity) return true;
+      if ((ca.polarity === -1 && best.polarity === 0) || (ca.polarity === 0 && best.polarity === -1)) return true;
+    }
+    return false;
+  };
+  if (checkDirectional(clausesA, clausesB) || checkDirectional(clausesB, clausesA)) return true;
+  const negA = NEG_POLARITY_RE.test(sA);
+  const negB = NEG_POLARITY_RE.test(sB);
+  if (negA !== negB) return true;
+  if (negA && negB) {
+    const posA = POS_POLARITY_RE.test(sA.replace(NEGATED_POS_RE, " "));
+    const posB = POS_POLARITY_RE.test(sB.replace(NEGATED_POS_RE, " "));
+    if (posA !== posB) return true;
+  }
+  return false;
+}
+function sanitizeVaultError(raw) {
+  let msg = typeof raw === "string"
+    ? raw
+    : (raw && typeof raw.message === "string" ? raw.message : (raw && typeof raw.code === "string" ? raw.code : "memory_vault_error"));
+  msg = msg.replace(/[\r\n\0]+/g, " ").trim();
+  msg = msg.replace(/(\/\/)[^@\s/:]+:[^@\s/]+@/g, "$1***:***@");
+  msg = msg.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer ***");
+  msg = msg.replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/g, "***");
+  msg = msg.replace(/\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password)\s*[:=]\s*)\S+/gi, "$1***");
+  msg = msg.replace(/(?:\/(?:Users|home|private|var|tmp|etc|opt|Library|Volumes)\/[^\s'",:;)\]]+|[A-Za-z]:\\[^\s'",:;)\]]+)/g, "<path>");
+  msg = msg.replace(/\s+/g, " ").trim().slice(0, 160);
+  return msg || "memory_vault_error";
+}
+function isPathInsideOrEqual(parentReal, childReal) {
+  const rel = path.relative(parentReal, childReal);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+function isPathStrictlyInside(parentReal, childReal) {
+  const rel = path.relative(parentReal, childReal);
+  return Boolean(rel) && rel !== "." && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+function assertNoSymlinksUnder(baseReal, targetAbs, { allowMissingLeaf = false } = {}) {
+  const rel = path.relative(baseReal, targetAbs);
+  if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error("index target outside vault directory");
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = baseReal;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (allowMissingLeaf && i === parts.length - 1 && err && err.code === "ENOENT") return cur;
+      throw err;
+    }
+    if (st.isSymbolicLink()) throw new Error("symlink path rejected for INDEX.md");
+    if (i < parts.length - 1 && !st.isDirectory()) throw new Error("non-directory parent for INDEX.md");
+    if (i === parts.length - 1 && !st.isFile()) throw new Error("INDEX.md target is not a regular file");
+  }
+  return cur;
+}
+const CODE_ANCHOR_RE = /(?<![A-Za-z0-9_./\\:-])((?:src|bin|docs|tests)\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)/g;
+function extractCodeAnchors(text) {
+  if (typeof text !== "string" || !text) return [];
+  const found = [];
+  const seen = new Set();
+  CODE_ANCHOR_RE.lastIndex = 0;
+  let m;
+  while ((m = CODE_ANCHOR_RE.exec(text)) !== null) {
+    const rel = String(m[1] || "").replace(/\.+$/g, "");
+    if (!rel || rel.endsWith("/")) continue;
+    const parts = rel.split("/");
+    if (parts.length < 2 || parts.some((p) => !p || p === "." || p === "..")) continue;
+    if (seen.has(rel)) continue;
+    seen.add(rel);
+    found.push(rel);
+  }
+  return found;
+}
+function checkRelativePathNoSymlink(realRoot, rel) {
+  const parts = String(rel || "").split("/").filter(Boolean);
+  if (!parts.length || parts.some((p) => p === "." || p === "..")) return "skip";
+  let cur = realRoot;
+  for (let i = 0; i < parts.length; i++) {
+    cur = path.join(cur, parts[i]);
+    const checkRel = path.relative(realRoot, cur);
+    if (!checkRel || checkRel.startsWith("..") || path.isAbsolute(checkRel)) return "skip";
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && err.code === "ENOENT") return "missing";
+      return "skip";
+    }
+    if (st.isSymbolicLink()) return "skip";
+    if (i < parts.length - 1 && !st.isDirectory()) return "missing";
+  }
+  return "exists";
+}
+function attachCodeAnchorDriftWarnings(items, projectRoot) {
+  if (!Array.isArray(items) || !items.length || typeof projectRoot !== "string" || !projectRoot) return;
+  let realRoot;
+  try { realRoot = fs.realpathSync(projectRoot); } catch { return; }
+  for (const item of items) {
+    const anchors = extractCodeAnchors(String(item && item.content || ""));
+    if (!anchors.length) continue;
+    const missing = [];
+    for (const rel of anchors) {
+      if (checkRelativePathNoSymlink(realRoot, rel) === "missing") missing.push(rel);
+    }
+    if (missing.length) {
+      item.driftWarning = `引用的源码路径不存在（可能已重命名或删除）: ${missing.join(", ")}`;
+    }
+  }
+}
+function truncateCompact(text, maxLen) {
+  const s = normalizeSpace(text);
+  if (!s) return "";
+  if (s.length <= maxLen) return s;
+  if (maxLen <= 1) return s.slice(0, maxLen);
+  return s.slice(0, maxLen - 1) + "…";
+}
+function isPinnedOrCoreItem(item) {
+  const tags = Array.isArray(item && item.tags) ? item.tags : [];
+  return tags.some((tag) => ["pinned", "core"].includes(String(tag).trim().toLowerCase()));
+}
+function formatProjectMicroIndex(items, maxChars = 450) {
+  const limitChars = Math.max(80, Math.floor(Number(maxChars) || 450));
+  const header = "[Project Memory Index]";
+  const footer = "提示: 记忆仅作线索，以当前源码为准；需详情调 memory_read。";
+  const l0Items = items
+    .filter((it) => isPinnedOrCoreItem(it) || it.module === "constraints")
+    .sort((a, b) => {
+      const pa = isPinnedOrCoreItem(a) ? 1 : 0;
+      const pb = isPinnedOrCoreItem(b) ? 1 : 0;
+      if (pb !== pa) return pb - pa;
+      return String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")) || String(a.id || "").localeCompare(String(b.id || ""));
+    })
+    .slice(0, 5);
+  const l0Ids = new Set(l0Items.map((it) => it.id));
+  let l1Items = items
+    .filter((it) => !l0Ids.has(it.id) && (it.module === "pitfalls" || it.module === "architecture"))
+    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")) || String(a.id || "").localeCompare(String(b.id || "")))
+    .slice(0, 6);
+  if (!l0Items.length && !l1Items.length) {
+    l1Items = items
+      .filter((it) => !l0Ids.has(it.id))
+      .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")) || String(a.id || "").localeCompare(String(b.id || "")))
+      .slice(0, 6);
+  }
+  if (!l0Items.length && !l1Items.length) return { text: "", pinnedIds: [], recentIds: [] };
+  const fixedLen = header.length + 1 + footer.length + 1;
+  const bodyBudget = Math.max(0, limitChars - fixedLen);
+  function packLine(prefix, rawEntries, budget) {
+    if (!rawEntries.length || budget <= prefix.length + 2) return "";
+    let line = prefix;
+    for (let i = 0; i < rawEntries.length; i++) {
+      const sep = i === 0 ? "" : "；";
+      const entry = rawEntries[i];
+      if (!entry) continue;
+      const next = line + sep + entry;
+      if (next.length <= budget) {
+        line = next;
+      } else if (i === 0) {
+        const avail = budget - line.length;
+        if (avail >= 2) line += truncateCompact(entry, avail);
+        break;
+      } else {
+        break;
+      }
+    }
+    return line === prefix ? "" : line;
+  }
+  const l0Entries = l0Items.map((it) => {
+    const tag = isPinnedOrCoreItem(it) ? "[核]" : "";
+    return tag + truncateCompact(it.title || it.id, 38);
+  });
+  const l1Entries = l1Items.map((it) => {
+    const modTag = it.module === "pitfalls" ? "[坑]" : it.module === "architecture" ? "[架]" : "[题]";
+    return modTag + truncateCompact(it.title || it.id, 26);
+  });
+  const hasBoth = l0Entries.length > 0 && l1Entries.length > 0;
+  const l0Budget = hasBoth ? Math.floor(bodyBudget * 0.56) : bodyBudget;
+  const l0Line = packLine("L0约束: ", l0Entries, l0Budget);
+  const usedByL0 = l0Line ? l0Line.length + 1 : 0;
+  const l1Budget = Math.max(0, bodyBudget - usedByL0);
+  const l1Line = packLine("L1线索: ", l1Entries, l1Budget);
+  const parts = [header];
+  if (l0Line) parts.push(l0Line);
+  if (l1Line) parts.push(l1Line);
+  parts.push(footer);
+  const out = parts.join("\n");
+  return {
+    text: out.length <= limitChars ? out : out.slice(0, limitChars),
+    pinnedIds: l0Items.map((it) => String(it.id)),
+    recentIds: l1Items.map((it) => String(it.id)),
+  };
+}
 function parseMarkdownEntries(text, fallbackKind) {
   const entries = [];
   if (typeof text !== "string" || !text) return entries;
@@ -564,6 +797,10 @@ function createMemoryVault(opts = {}) {
       try { db.exec("ALTER TABLE memories ADD COLUMN " + column); }
       catch (e) { if (!/duplicate column name/i.test(e.message)) { db.close(); throw e; } }
     }
+    db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_memories_slug_scope_updated ON memories(project_slug, memory_scope, updated_at DESC, id ASC);" +
+      "CREATE INDEX IF NOT EXISTS idx_memories_slug_root ON memories(project_slug, project_root);"
+    );
     return db;
   }
   function worktreeDirFor(slug, worktreeId) {
@@ -1337,14 +1574,15 @@ function createMemoryVault(opts = {}) {
     if (!projectSlug || String(projectSlug).toLowerCase() === GLOBAL_SLUG) return { ok: false, error: "project memory scope required" };
     const lock = heldLock || requireDreamTxLock();
     let db;
+    let changedFiles = 0;
+    let boundRoot = null;
     try {
       recoverPendingDreamJournal(lock);
       db = openDb();
-      const boundRoot = projectRoot || readMetaFor(projectSlug)?.projectRoot;
+      boundRoot = projectRoot || readMetaFor(projectSlug)?.projectRoot;
       if (!boundRoot) throw new Error("项目记忆归属无法确认，已暂停访问；原有数据保留");
       assertProjectRowsBound(db, projectSlug, scopeWorktreeId, canonicalProjectPath(boundRoot));
       const slugs = projectSlug ? [String(projectSlug)] : discoverSlugs(db);
-      let changedFiles = 0;
       let upserted = 0;
       let deleted = 0;
       for (const slug of slugs) {
@@ -1366,7 +1604,10 @@ function createMemoryVault(opts = {}) {
       }
       return { ok: true, synced: changedFiles > 0, changedFiles, upserted, deleted };
     } finally {
-      try { if (db) db.close(); } finally { if (!heldLock) releaseDreamTxLock(lock); }
+      try {
+        if (db) db.close();
+        if (changedFiles > 0 && boundRoot) syncProjectIndexFile(String(projectSlug), boundRoot);
+      } finally { if (!heldLock) releaseDreamTxLock(lock); }
     }
   }
   function embedTextsSync(texts, embedOpts = {}) {
@@ -1686,7 +1927,8 @@ function createMemoryVault(opts = {}) {
       const projectRoot = args.projectRoot;
       const slug = resolveSlug(args.projectSlug, projectRoot);
       // Determine scope up-front: explicit scope or smart default by kind/tags.
-      const explicitScope = args.scope || args.memory_scope || args.memoryScope || null;
+      const explicitScopeRaw = args.scope ?? args.memory_scope ?? args.memoryScope ?? null;
+      const explicitScope = explicitScopeRaw != null && String(explicitScopeRaw).trim() !== "" ? String(explicitScopeRaw).trim().toLowerCase() : null;
       const inferredScope = inferScopeFromKindAndTags(args.kind, args.tags);
       let determinedScope = explicitScope ? String(explicitScope) : inferredScope;
       if (!["shared","worktree","global"].includes(determinedScope)) determinedScope = "shared";
@@ -1727,6 +1969,7 @@ function createMemoryVault(opts = {}) {
         branch_name: _saveBranch,
         createdAt: nowIso(), updatedAt: nowIso(), ...revisionMeta(),
       };
+      let saveResult = null;
       const db = openDb();
       try {
         let existing = null, action = "created", reason = null;
@@ -1739,6 +1982,19 @@ function createMemoryVault(opts = {}) {
           existing = row ? rowToItem(row) : null;
           if (args.rejectProtectedSupersedes === true && args.supersedesId && existing && isAutoEvolveProtectedItem(existing)) {
             return { ok: false, error: "protected memory requires a human edit" };
+          }
+          if (args.supersedesId && existing) {
+            const existingScope = String(existing.scope || existing.memoryScope || existing.memory_scope || "shared").trim().toLowerCase() || "shared";
+            if (explicitScope && explicitScope !== existingScope) {
+              return { ok: false, error: "supersedesId cannot change memory scope" };
+            }
+            incoming.scope = existingScope;
+            incoming.memory_scope = existingScope;
+            incoming.memoryScope = existingScope;
+            incoming.worktreeId = existing.worktreeId || "";
+            incoming.worktree_id = existing.worktreeId || "";
+            incoming.branchName = existing.branchName || incoming.branchName || "";
+            incoming.branch_name = existing.branchName || incoming.branch_name || "";
           }
           incoming.id = String(targetId);
           action = args.supersedesId && !args.id ? "superseded" : "updated";
@@ -1774,8 +2030,27 @@ function createMemoryVault(opts = {}) {
             const match = ranked.find((c) => isNearDuplicate(c.sim)) ||
               ranked.find((c) => c.item.module === mod && isSameTopic(c.sim));
             if (match) {
+              if (args.conflictGuard === true) {
+                const matchedItems = [
+                  match,
+                  ...ranked.filter((c) => c !== match && (isNearDuplicate(c.sim) || (c.item.module === mod && isSameTopic(c.sim)))),
+                ].slice(0, 5);
+                return {
+                  ok: false,
+                  conflict: true,
+                  error: "similar-memory-conflict",
+                  candidates: matchedItems.map((c) => ({
+                    id: c.item.id,
+                    title: c.item.title,
+                    module: c.item.module,
+                    excerpt: String(c.item.content || "").slice(0, 160),
+                  })),
+                };
+              }
               existing = match.item;
-              action = isNearDuplicate(match.sim) ? "merged" : "evolved";
+              const nearDup = isNearDuplicate(match.sim);
+              const polarityFlipped = nearDup && hasPolarityFlip(existing.title + "\n" + existing.content, incoming.title + "\n" + incoming.content);
+              action = nearDup && !polarityFlipped ? "merged" : "evolved";
               reason = action === "merged" ? "auto-merge" : "auto-evolve";
             }
           }
@@ -1841,9 +2116,13 @@ function createMemoryVault(opts = {}) {
             }
           }
         } catch {}
-        return { ok: true, deduplicated: action === "merged", action,
+        saveResult = { ok: true, deduplicated: action === "merged", action,
           ...(evolvedFromVersion != null ? { evolvedFromVersion } : {}), item: { ...item, score: 0 } };
-      } finally { db.close(); }
+        return saveResult;
+      } finally {
+        db.close();
+        if (saveResult && saveResult.ok) syncProjectIndexFile(slug, projectRoot);
+      }
       } finally { releaseDreamTxLock(saveTxLock); }
     } catch (e) { return { ok: false, error: e.message || String(e) }; }
   }
@@ -1857,6 +2136,7 @@ function createMemoryVault(opts = {}) {
       if (!id) return { ok: false, error: "id required" };
       delTxLock = requireDreamTxLock();
       syncFromMarkdownIfChanged(slug, delTxLock, worktreeId, args.projectRoot);
+      let deletedOk = false;
       const db = openDb();
       try {
         const row = db.prepare(`SELECT * FROM memories WHERE id=? AND project_slug=? AND ${projectVisibleScope()}`).get(id, slug, worktreeId);
@@ -1867,9 +2147,11 @@ function createMemoryVault(opts = {}) {
         // Rewrite scope-aware modules (shared + per-worktree) without the deleted entry.
         // P1-A: 删除前已记录 widHint，空 worktree 同步清空防止复活
         try { rewriteModules(db, slug, [mod], null, widHint, worktreeId); } catch {}
+        deletedOk = true;
         return { ok: true, deleted: true };
       } finally {
         db.close();
+        if (deletedOk) syncProjectIndexFile(slug, args.projectRoot);
       }
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
@@ -1985,8 +2267,12 @@ function createMemoryVault(opts = {}) {
       // For legacy callers that pass scopeFilter explicitly as separate param "scope", treat same.
       const ctxForFilter = args.projectRoot ? resolveWorktreeContext(String(args.projectRoot)) : null;
       const worktreeIdForFilter = ctxForFilter && ctxForFilter.worktreeId ? ctxForFilter.worktreeId : "";
+      const explicitIdFilter = args.id != null && String(args.id).trim() !== "";
+      const wantsTrackRead = args.trackRead === true && explicitIdFilter;
+      const readTxLock = wantsTrackRead ? requireDreamTxLock() : null;
+      try {
       // A failed ownership check must not return stale or cross-project data.
-      syncFromMarkdownIfChanged(slug, null, worktreeIdForFilter, args.projectRoot);
+      syncFromMarkdownIfChanged(slug, readTxLock, worktreeIdForFilter, args.projectRoot);
       const db = openDb();
       try {
         const expectedRoot = canonicalProjectPath(args.projectRoot);
@@ -2042,6 +2328,28 @@ function createMemoryVault(opts = {}) {
           }
           return false;
         }
+        function bumpRecallStats(itemsToBump) {
+          if (!itemsToBump || !itemsToBump.length) return;
+          const t = nowIso();
+          const touched = new Map();
+          const update = db.prepare("UPDATE memories SET hit_count=hit_count+1, last_recalled_at=? WHERE id=?");
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            for (const item of itemsToBump) {
+              update.run(t, item.id);
+              item.hitCount++;
+              item.lastRecalledAt = t;
+              if (!touched.has(item.projectSlug)) touched.set(item.projectSlug, new Set());
+              touched.get(item.projectSlug).add(item.module);
+            }
+            db.exec("COMMIT");
+          } catch (err) {
+            try { db.exec("ROLLBACK"); } catch {}
+            throw err;
+          }
+          for (const [project, modules] of touched) rewriteModules(db, project, modules, null, null, worktreeIdForFilter);
+        }
+        const minCosine = typeof args.minCosine === "number" && Number.isFinite(args.minCosine) ? args.minCosine : null;
         if (!query || !query.trim()) {
           const { conds, params } = buildFilter();
           const where = conds.length ? " WHERE " + conds.join(" AND ") : "";
@@ -2051,6 +2359,12 @@ function createMemoryVault(opts = {}) {
             it.score = 0;
             return it;
           });
+          if (args.checkCodeAnchors === true && items.length) {
+            attachCodeAnchorDriftWarnings(items, args.projectRoot);
+          }
+          if (args.trackRead === true && explicitIdFilter && items.length === 1) {
+            bumpRecallStats(items);
+          }
           return { ok: true, projectSlug: slug, items };
         }
         // Hybrid search: lexical (FTS BM25 + CJK LIKE) + semantic RRF.
@@ -2144,7 +2458,7 @@ function createMemoryVault(opts = {}) {
                 continue;
               }
               const sim = cosine(qv, vec);
-              if (sim <= 0) continue;
+              if (!Number.isFinite(sim) || sim <= 0) continue;
               cand.push({ id: vr.id, row, sim });
             }
             cand.sort((a, b) => b.sim - a.sim);
@@ -2155,12 +2469,22 @@ function createMemoryVault(opts = {}) {
           }
         } catch {}
         const union = new Map();
-        for (const [id, v] of lexMap) union.set(id, { row: v.row, lexRank: v.rank, vecRank: vecMap.has(id) ? vecMap.get(id).rank : null });
-        for (const [id, v] of vecMap) {
-          if (!union.has(id)) union.set(id, { row: v.row, lexRank: null, vecRank: v.rank });
-          else union.get(id).vecRank = v.rank;
+        for (const [id, v] of lexMap) {
+          const vm = vecMap.get(id);
+          union.set(id, { row: v.row, lexRank: v.rank, vecRank: vm ? vm.rank : null, vecSim: vm ? vm.sim : null });
         }
-        const items = [...union.values()].map((u) => {
+        for (const [id, v] of vecMap) {
+          if (!union.has(id)) union.set(id, { row: v.row, lexRank: null, vecRank: v.rank, vecSim: v.sim });
+          else {
+            union.get(id).vecRank = v.rank;
+            union.get(id).vecSim = v.sim;
+          }
+        }
+        const filteredUnion = [...union.values()].filter((u) => {
+          if (minCosine !== null && !u.lexRank && (typeof u.vecSim !== "number" || !Number.isFinite(u.vecSim) || u.vecSim < minCosine)) return false;
+          return true;
+        });
+        const items = filteredUnion.map((u) => {
           const lexPart = u.lexRank ? 1 / (60 + u.lexRank) : 0;
           const vecPart = u.vecRank ? 1.2 / (60 + u.vecRank) : 0;
           const it = rowToItem(u.row);
@@ -2169,22 +2493,20 @@ function createMemoryVault(opts = {}) {
         });
         items.sort((a, b) => b.score - a.score);
         const hits = items.slice(0, limit);
+        if (args.checkCodeAnchors === true && hits.length) {
+          attachCodeAnchorDriftWarnings(hits, args.projectRoot);
+        }
         if (args.trackHits !== false && hits.length) {
-          const t = nowIso();
-          const touched = new Map();
-          const update = db.prepare("UPDATE memories SET hit_count=hit_count+1, last_recalled_at=? WHERE id=?");
-          for (const item of hits) {
-            update.run(t, item.id);
-            item.hitCount++;
-            item.lastRecalledAt = t;
-            if (!touched.has(item.projectSlug)) touched.set(item.projectSlug, new Set());
-            touched.get(item.projectSlug).add(item.module);
-          }
-          for (const [project, modules] of touched) rewriteModules(db, project, modules, null, null, worktreeIdForFilter);
+          bumpRecallStats(hits);
+        } else if (wantsTrackRead && hits.length === 1) {
+          bumpRecallStats(hits);
         }
         return { ok: true, projectSlug: slug, items: hits };
       } finally {
         db.close();
+      }
+      } finally {
+        releaseDreamTxLock(readTxLock);
       }
     } catch (e) {
       return { ok: false, error: e.message || String(e) };
@@ -2198,6 +2520,7 @@ function createMemoryVault(opts = {}) {
       const worktreeId = projectWorktreeId(args.projectRoot);
       lock = requireDreamTxLock();
       syncFromMarkdownIfChanged(slug, lock, worktreeId, args.projectRoot);
+      let consolidatedOk = false;
       const db = openDb();
       try {
         // Consolidation is always an automated rewrite/removal operation,
@@ -2216,7 +2539,11 @@ function createMemoryVault(opts = {}) {
         const referenced = args.exactOnly === true ? referencedDreamIds(db, slug, worktreeId) : new Set();
         const normalizeExact = (value) => String(value ?? "").replace(/\r\n/g, "\n");
         const overlaps = (sim, a, b) => {
-          if (args.exactOnly !== true) return sim.cosine >= 0.82 || sim.titleSim >= 0.75 || sim.lexicalSim >= 0.60;
+          if (args.exactOnly !== true) {
+            if (!(sim.cosine >= 0.82 || sim.titleSim >= 0.75 || sim.lexicalSim >= 0.60)) return false;
+            if (hasPolarityFlip(a.title + "\n" + a.content, b.title + "\n" + b.content)) return false;
+            return true;
+          }
           const rootA = roots.get(a.id), rootB = roots.get(b.id);
           const sameRoot = a.projectSlug === GLOBAL_SLUG ? rootA === rootB : Boolean(rootA && rootA === rootB);
           if (!sameRoot || a.module !== b.module || a.kind !== b.kind || a.branchName !== b.branchName || a.supersedesId !== b.supersedesId ||
@@ -2342,8 +2669,12 @@ function createMemoryVault(opts = {}) {
           touchProject(slug, nowIso());
           for (const item of changed.values()) triggerBackgroundEmbedding(item.id, item.title, item.content);
         }
+        consolidatedOk = true;
         return { ok: true, mergedCount, retainedExactDuplicates: retainedExactPairs.size, retainedReferencedDuplicates: retainedReferencedPairs.size, retainedExactConflicts, items: [...changed.values()] };
-      } finally { db.close(); }
+      } finally {
+        db.close();
+        if (consolidatedOk) syncProjectIndexFile(slug, args.projectRoot);
+      }
     } catch (e) { if (e.dreamTxFatal) throw e; return { ok: false, error: e.message || String(e) }; }
     finally { releaseDreamTxLock(lock); }
   }
@@ -2356,6 +2687,7 @@ function createMemoryVault(opts = {}) {
       if (!args.id) return { ok: false, error: "id required" };
       rbTxLock = requireDreamTxLock();
       syncFromMarkdownIfChanged(slug, rbTxLock, worktreeId, args.projectRoot);
+      let rolledBackOk = false;
       const db = openDb();
       try {
         db.exec("BEGIN IMMEDIATE");
@@ -2392,8 +2724,12 @@ function createMemoryVault(opts = {}) {
         rewriteModules(db, slug, [item.module], null, null, worktreeId);
         touchProject(slug, item.updatedAt);
         triggerBackgroundEmbedding(item.id, item.title, item.content);
+        rolledBackOk = true;
         return { ok: true, action: "rolled-back", restoredFromVersion: target.version, restoredFromRevisionId: target.revisionId, item };
-      } finally { db.close(); }
+      } finally {
+        db.close();
+        if (rolledBackOk) syncProjectIndexFile(slug, args.projectRoot);
+      }
     } catch (e) { return { ok: false, error: e.message || String(e) }; }
     finally { releaseDreamTxLock(rbTxLock); }
   }
@@ -2742,6 +3078,7 @@ function createMemoryVault(opts = {}) {
       if (!id) return { ok: false, error: "id required" };
       txLock = requireDreamTxLock();
       syncFromMarkdownIfChanged(slug, txLock, worktreeId, args.projectRoot);
+      let promotedOk = false;
       const db = openDb();
       try {
         const row = db.prepare("SELECT * FROM memories WHERE id=? AND project_slug=? AND memory_scope='worktree' AND worktree_id=?").get(id, slug, worktreeId);
@@ -2757,8 +3094,12 @@ function createMemoryVault(opts = {}) {
         try { rewriteModules(db, slug, [mod], null, [wid], worktreeId); } catch {}
         try { touchProject(slug, nowIso()); } catch {}
         const updated = db.prepare("SELECT * FROM memories WHERE id=?").get(id);
+        promotedOk = true;
         return { ok: true, promoted: true, item: rowToItem(updated), fromWorktreeId: wid };
-      } finally { db.close(); }
+      } finally {
+        db.close();
+        if (promotedOk) syncProjectIndexFile(slug, args.projectRoot);
+      }
     } catch (e) { return { ok: false, error: e.message || String(e) }; }
     finally { releaseDreamTxLock(txLock); }
   }
@@ -5806,6 +6147,194 @@ function createMemoryVault(opts = {}) {
       return { ok: false, error: String(error.message || "").startsWith("项目记忆归属无法确认") ? error.message : "记忆库统计不可用，请检查项目和索引数据库" };
     }
   }
+  function buildProjectMicroIndex(args = {}) {
+    const emptyCounts = () => ({ total: 0, constraints: 0, architecture: 0, pitfalls: 0, topics: 0 });
+    try {
+      rejectGlobalScope(args);
+      const projectRoot = args.projectRoot;
+      if (typeof projectRoot !== "string" || !path.isAbsolute(projectRoot) || !dirExists(projectRoot)) {
+        return { ok: false, error: "valid absolute projectRoot required" };
+      }
+      try {
+        fs.lstatSync(dreamTxJournalPath());
+        return { ok: false, error: "pending legacy memory transaction requires review" };
+      } catch (e) {
+        if (e && e.code !== "ENOENT") return { ok: false, error: sanitizeVaultError(e) };
+      }
+      const expectedRoot = canonicalProjectPath(projectRoot);
+      const slug = resolveVaultSlug(projectRoot);
+      if (!slug || slug === GLOBAL_SLUG) return { ok: false, error: "project memory scope required" };
+      if (args.projectSlug && String(args.projectSlug) !== slug) return { ok: false, error: "project memory identity mismatch" };
+      if (!fileExists(indexDbPath)) {
+        return { ok: true, empty: true, projectSlug: slug, text: "", pinnedIds: [], recentIds: [], counts: emptyCounts() };
+      }
+      const dir = projectDirFor(slug);
+      let stat;
+      try { stat = fs.lstatSync(dir); }
+      catch (e) {
+        if (e && e.code === "ENOENT") {
+          return { ok: true, empty: true, projectSlug: slug, text: "", pinnedIds: [], recentIds: [], counts: emptyCounts() };
+        }
+        return { ok: false, error: sanitizeVaultError(e) };
+      }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return { ok: false, error: "unsafe project memory directory" };
+      const meta = readJsonFile(path.join(dir, "_meta.json"), null) || readJsonFile(path.join(dir, "meta.json"), null);
+      if (!projectMetaMatchesRoot(meta, expectedRoot)) return { ok: false, error: "project memory identity mismatch" };
+      const worktreeId = projectWorktreeId(projectRoot);
+      const sharedOnly = args._sharedOnly === true;
+      const maxChars = Math.max(80, Math.floor(Number(args.maxChars) || 450));
+      const sqlLimit = Math.min(200, Math.max(20, Math.floor(Number(args.limit) || 100)));
+      const db = new DatabaseSync(indexDbPath, { readOnly: true });
+      try {
+        const present = db.prepare("SELECT 1 AS present FROM sqlite_master WHERE type='table' AND name='memories'").get();
+        if (!present) {
+          return { ok: true, empty: true, projectSlug: slug, text: "", pinnedIds: [], recentIds: [], counts: emptyCounts() };
+        }
+        const owners = assertProjectRowsBound(db, slug, worktreeId, expectedRoot);
+        if (!owners.length) {
+          return { ok: true, empty: true, projectSlug: slug, text: "", pinnedIds: [], recentIds: [], counts: emptyCounts() };
+        }
+        const ownerSet = new Set(owners);
+        const selectSharedStmt = db.prepare(
+          "SELECT id, module, title, tags_json, updated_at, memory_scope, worktree_id, project_root FROM memories WHERE project_slug=? AND memory_scope=? ORDER BY updated_at DESC, id ASC LIMIT ?"
+        );
+        const selectWtStmt = db.prepare(
+          "SELECT id, module, title, tags_json, updated_at, memory_scope, worktree_id, project_root FROM memories WHERE project_slug=? AND memory_scope='worktree' AND worktree_id=? ORDER BY updated_at DESC, id ASC LIMIT ?"
+        );
+        const rawRows = [
+          ...selectSharedStmt.all(slug, "shared", sqlLimit),
+          ...selectSharedStmt.all(slug, "", sqlLimit),
+          ...(!sharedOnly && worktreeId ? selectWtStmt.all(slug, worktreeId, sqlLimit) : []),
+        ].filter((r) => ownerSet.has(r.project_root) && rowProjectMatches(r, expectedRoot));
+        if (!rawRows.length) {
+          return { ok: true, empty: true, projectSlug: slug, text: "", pinnedIds: [], recentIds: [], counts: emptyCounts() };
+        }
+        const seenIds = new Set();
+        const items = [];
+        for (const row of rawRows) {
+          if (seenIds.has(row.id)) continue;
+          seenIds.add(row.id);
+          let tags = [];
+          try {
+            const parsed = JSON.parse(row.tags_json || "[]");
+            if (Array.isArray(parsed)) tags = parsed.map(String);
+          } catch {}
+          if (containsSecret(row.title) || tags.some(containsSecret)) continue;
+          items.push({
+            id: String(row.id),
+            module: String(row.module || "topics"),
+            title: String(row.title || ""),
+            tags,
+            updatedAt: String(row.updated_at || ""),
+            memoryScope: String(row.memory_scope || "shared"),
+            worktreeId: String(row.worktree_id || ""),
+          });
+        }
+        if (!items.length) {
+          return { ok: true, empty: true, projectSlug: slug, text: "", pinnedIds: [], recentIds: [], counts: emptyCounts() };
+        }
+        // Accurate module counts via idx_memories_module (project_slug, module), zero Temp B-Tree.
+        const counts = emptyCounts();
+        const countSharedStmt = db.prepare(
+          "SELECT module, COUNT(*) AS c FROM memories WHERE project_slug=? AND memory_scope=? GROUP BY module"
+        );
+        const countWtStmt = db.prepare(
+          "SELECT module, COUNT(*) AS c FROM memories WHERE project_slug=? AND memory_scope='worktree' AND worktree_id=? GROUP BY module"
+        );
+        const countRows = [
+          ...countSharedStmt.all(slug, "shared"),
+          ...countSharedStmt.all(slug, ""),
+          ...(!sharedOnly && worktreeId ? countWtStmt.all(slug, worktreeId) : []),
+        ];
+        for (const cr of countRows) {
+          const mod = String(cr.module || "");
+          const n = Number(cr.c) || 0;
+          if (Object.prototype.hasOwnProperty.call(counts, mod)) counts[mod] += n;
+          counts.total += n;
+        }
+        const formatted = formatProjectMicroIndex(items, maxChars);
+        if (!formatted.text) {
+          return { ok: true, empty: true, projectSlug: slug, text: "", pinnedIds: [], recentIds: [], counts };
+        }
+        return {
+          ok: true,
+          empty: false,
+          projectSlug: slug,
+          text: formatted.text,
+          pinnedIds: formatted.pinnedIds,
+          recentIds: formatted.recentIds,
+          counts,
+        };
+      } finally {
+        db.close();
+      }
+    } catch (err) {
+      return { ok: false, error: sanitizeVaultError(err) };
+    }
+  }
+  function syncProjectIndexFile(slug, projectRoot) {
+    try {
+      if (!slug || slug === GLOBAL_SLUG) return { ok: false, error: "project memory scope required" };
+      if (typeof projectRoot !== "string" || !path.isAbsolute(projectRoot) || !dirExists(projectRoot)) {
+        return { ok: false, error: "valid absolute projectRoot required" };
+      }
+      const built = buildProjectMicroIndex({ projectRoot, projectSlug: slug, maxChars: 450, _sharedOnly: true });
+      if (!built || built.ok !== true) {
+        return { ok: false, error: sanitizeVaultError(built && built.error ? built.error : "micro_index_build_failed") };
+      }
+      const vaultStat = fs.lstatSync(vaultDir);
+      if (vaultStat.isSymbolicLink() || !vaultStat.isDirectory()) {
+        return { ok: false, error: "unsafe vault directory" };
+      }
+      const realVault = fs.realpathSync(vaultDir);
+      const realProject = fs.realpathSync(projectRoot);
+      const projectsRoot = projectsDir();
+      const prStat = fs.lstatSync(projectsRoot);
+      if (prStat.isSymbolicLink() || !prStat.isDirectory()) {
+        return { ok: false, error: "unsafe vault projects directory" };
+      }
+      const dir = projectDirFor(slug);
+      const dirStat = fs.lstatSync(dir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        return { ok: false, error: "unsafe project vault directory" };
+      }
+      const realDir = fs.realpathSync(dir);
+      if (!isPathStrictlyInside(realVault, realDir)) {
+        return { ok: false, error: "index directory outside vault boundary" };
+      }
+      if (isPathInsideOrEqual(realProject, realDir)) {
+        return { ok: false, error: "index directory inside project repository" };
+      }
+      const indexPath = path.join(realDir, "INDEX.md");
+      assertNoSymlinksUnder(realVault, indexPath, { allowMissingLeaf: true });
+      if (isPathInsideOrEqual(realProject, indexPath)) {
+        return { ok: false, error: "index path inside project repository" };
+      }
+      try {
+        const realCanon = fs.realpathSync(canonicalProjectPath(projectRoot));
+        if (isPathInsideOrEqual(realCanon, indexPath)) {
+          return { ok: false, error: "index path inside canonical repository" };
+        }
+      } catch {}
+      const content = built.empty ? "# Project Memory Index\n" : (built.text + "\n");
+      const tmp = path.join(realDir, `.INDEX.md.tmp-${process.pid}-${crypto.randomBytes(6).toString("hex")}`);
+      try {
+        fs.writeFileSync(tmp, content, { flag: "wx", mode: 0o600, encoding: "utf8" });
+        try {
+          const curLeaf = fs.lstatSync(indexPath);
+          if (curLeaf.isSymbolicLink() || !curLeaf.isFile()) throw new Error("symlink path rejected for INDEX.md");
+        } catch (e) {
+          if (!e || e.code !== "ENOENT") throw e;
+        }
+        fs.renameSync(tmp, indexPath);
+      } finally {
+        try { fs.unlinkSync(tmp); } catch (e) { if (e && e.code !== "ENOENT") throw e; }
+      }
+      return { ok: true, empty: Boolean(built.empty), path: indexPath };
+    } catch (err) {
+      return { ok: false, error: sanitizeVaultError(err) };
+    }
+  }
   // Old multi-project Dream journals are left untouched for explicit review.
   return {
     vaultDir,
@@ -5814,6 +6343,8 @@ function createMemoryVault(opts = {}) {
     getOverview,
     listMemories,
     saveMemory,
+    buildProjectMicroIndex,
+    syncProjectIndexFile,
     getMemoryHealth,
     importHostMemories,
     promoteWorktreeMemory,
@@ -5873,6 +6404,12 @@ function listMemories(a) {
 }
 function saveMemory(a) {
   return getDefaultMemoryVault().saveMemory(a || {});
+}
+function buildProjectMicroIndex(a) {
+  return getDefaultMemoryVault().buildProjectMicroIndex(a || {});
+}
+function syncProjectIndexFile(slug, projectRoot) {
+  return getDefaultMemoryVault().syncProjectIndexFile(slug, projectRoot);
 }
 function consolidateMemories(a) {
   return getDefaultMemoryVault().consolidateMemories(a || {});
@@ -5964,6 +6501,8 @@ module.exports = {
   extractMemoryLinks,
   listMemories,
   saveMemory,
+  buildProjectMicroIndex,
+  syncProjectIndexFile,
   promoteWorktreeMemory: promoteWorktreeMemoryExport,
   ensureProjectMemoryLink: ensureProjectMemoryLinkExport,
   resolveWorktreeContext: resolveWorktreeContextExport,
