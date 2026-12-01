@@ -742,14 +742,22 @@ const vaultRead = (...args) => {
   if (fn) return fn(...args);
   if (memoryVault && typeof memoryVault.listMemories === "function") {
     const a = args[0] || {};
-    const listArgs = { projectRoot: a.projectRoot, module: a.module || "all", includeGlobal: false, id: a.id, scope: a.scope, scopeFilter: a.scopeFilter };
+    const listArgs = {
+      projectRoot: a.projectRoot,
+      module: a.module || "all",
+      includeGlobal: false,
+      id: a.id,
+      scope: a.scope,
+      scopeFilter: a.scopeFilter,
+      ...(a.trackRead !== undefined ? { trackRead: a.trackRead } : {}),
+    };
     const res = memoryVault.listMemories({ ...listArgs, limit: a.id ? 1 : 200 });
     if (a.id && res && Array.isArray(res.items)) {
       const found = res.items.find((it) => it.id === a.id);
       if (found) return { ok: true, projectSlug: res.projectSlug, item: found };
       // Older adapters may ignore the new id filter. Retry within the same
       // bounded project/scope listing so existing adapters remain compatible.
-      const { id, ...legacyArgs } = listArgs;
+      const { id, trackRead, ...legacyArgs } = listArgs;
       const legacy = memoryVault.listMemories({ ...legacyArgs, limit: 200 });
       const legacyFound = legacy && Array.isArray(legacy.items)
         ? legacy.items.find((it) => it.id === a.id)
@@ -1238,7 +1246,7 @@ async function handleToolsCall(params) {
     if (!getMemoryVault()) throw new Error("memory-vault not available");
     const projectRoot = resolveMemoryProjectRoot(args.projectRoot);
     const scopes = memoryScopeOptions(args);
-    const res = compactMemorySearchResult(await vaultSearch({ projectRoot, query: args.query, module: args.module, includeGlobal: false, limit: boundedMemoryLimit(args.limit), ...scopes }));
+    const res = compactMemorySearchResult(await vaultSearch({ projectRoot, query: args.query, module: args.module, includeGlobal: false, limit: boundedMemoryLimit(args.limit), trackHits: false, minCosine: 0.40, checkCodeAnchors: true, ...scopes }));
     if (res && Array.isArray(res.content)) return res;
     return { content: [{ type: "text", text: JSON.stringify(res ?? null) }] };
   }
@@ -1247,7 +1255,7 @@ async function handleToolsCall(params) {
     if (typeof args.id !== "string" || !args.id.trim()) throw new Error("memory id required");
     if (!getMemoryVault()) throw new Error("memory-vault not available");
     const scopes = memoryScopeOptions(args);
-    const res = await vaultRead({ projectRoot, module: args.module, id: args.id.trim(), includeGlobal: false, ...scopes });
+    const res = await vaultRead({ projectRoot, module: args.module, id: args.id.trim(), includeGlobal: false, trackRead: true, ...scopes });
     if (res && Array.isArray(res.content)) return res;
     return { content: [{ type: "text", text: JSON.stringify(res ?? null) }] };
   }
@@ -1263,7 +1271,8 @@ async function handleToolsCall(params) {
     if (reservedTags) {
       return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: "pinned/core tags are human-only" }) }] };
     }
-    const res = await vaultWrite({ projectRoot, module: args.module, title: args.title, content: args.content, kind: args.kind, tags: args.tags, agent: args.agent, supersedesId: args.supersedesId, autoEvolve: args.autoEvolve, pinned: false, rejectProtectedSupersedes: true, scope: agentWriteScope(args, scopes) });
+    const writeScope = args.supersedesId && !scopes.scope ? undefined : agentWriteScope(args, scopes);
+    const res = await vaultWrite({ projectRoot, module: args.module, title: args.title, content: args.content, kind: args.kind, tags: args.tags, agent: args.agent, supersedesId: args.supersedesId, autoEvolve: args.autoEvolve, conflictGuard: true, pinned: false, rejectProtectedSupersedes: true, ...(writeScope !== undefined ? { scope: writeScope } : {}) });
     if (res && Array.isArray(res.content)) return res;
     return { content: [{ type: "text", text: JSON.stringify(res ?? true) }] };
   }
@@ -1280,7 +1289,7 @@ async function handleToolsCall(params) {
       memoryError = "memory_vault_unavailable";
     } else {
       try {
-        const res = await vaultSearch({ projectRoot, query, module: args.module, includeGlobal: false, limit, ...scopes });
+        const res = await vaultSearch({ projectRoot, query, module: args.module, includeGlobal: false, limit, trackHits: false, minCosine: 0.40, checkCodeAnchors: true, ...scopes });
         if (res && res.ok === false) {
           memoryError = sanitizeMemoryError(res.error || "memory_search_failed");
         } else if (res && Array.isArray(res.items)) {
@@ -1315,6 +1324,7 @@ async function handleToolsCall(params) {
         module: String((m && m.module) || ""),
         snippet: text.slice(0, 240),
         ...(text.length > 240 ? { snippetTruncated: true } : {}),
+        ...(m && m.driftWarning ? { driftWarning: m.driftWarning } : {}),
         score: typeof (m && m.score) === "number" ? m.score : undefined,
       };
     });
@@ -1404,6 +1414,23 @@ async function handleToolsCall(params) {
   }
   throw new Error("unknown tool: " + name);
 }
+function buildTrustedMicroIndexInstruction(res) {
+  if (!res || res.ok !== true || res.empty === true) return null;
+  const slug = String(res.projectSlug || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80);
+  if (!slug) return null;
+  const safeId = (v) => (typeof v === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(v) ? v : null);
+  const pinnedIds = (Array.isArray(res.pinnedIds) ? res.pinnedIds : []).map(safeId).filter(Boolean).slice(0, 5);
+  const recentIds = (Array.isArray(res.recentIds) ? res.recentIds : []).map(safeId).filter(Boolean).slice(0, 6);
+  const c = res.counts && typeof res.counts === "object" ? res.counts : {};
+  const countsStr = `total=${Number(c.total) || 0},constraints=${Number(c.constraints) || 0},architecture=${Number(c.architecture) || 0},pitfalls=${Number(c.pitfalls) || 0},topics=${Number(c.topics) || 0}`;
+  const lines = [
+    `[T3 Memory Index] projectSlug=${slug} (${countsStr})`,
+    ...(pinnedIds.length ? [`pinnedIds: ${pinnedIds.join(", ")}`] : []),
+    ...(recentIds.length ? [`recentIds: ${recentIds.join(", ")}`] : []),
+    "Use memory_read(id, projectRoot) or memory_search(query, projectRoot); treat memory as hints only and verify against current source code.",
+  ];
+  return lines.join("\n");
+}
 async function handleMessage(msg, framed) {
   const isNotification = msg.id === undefined || msg.id === null;
   if (String(msg.method || "").startsWith("notifications/")) return;
@@ -1413,8 +1440,23 @@ async function handleMessage(msg, framed) {
     if (msg.method === "initialize") {
       const ver = msg.params?.protocolVersion || "2024-11-05";
       const initResult = { protocolVersion: ver, capabilities: { tools: {} }, serverInfo: { name: "t3-mcp-router", version: "1.0.0" } };
+      const instructionParts = [];
       const runtimeHints = buildT3RuntimeHintsPayload(process.env);
-      if (runtimeHints?.instructions) initResult.instructions = runtimeHints.instructions;
+      if (runtimeHints?.instructions) instructionParts.push(runtimeHints.instructions);
+      if (agentMemoryEnabled()) {
+        const binding = memoryProjectBindingStatus();
+        if (binding.projectBound && binding.projectRoot) {
+          try {
+            const vault = getMemoryVault();
+            if (vault && typeof vault.buildProjectMicroIndex === "function") {
+              const microRes = vault.buildProjectMicroIndex({ projectRoot: binding.projectRoot, maxChars: 450 });
+              const trustedBlock = buildTrustedMicroIndexInstruction(microRes);
+              if (trustedBlock) instructionParts.push(trustedBlock);
+            }
+          } catch {}
+        }
+      }
+      if (instructionParts.length) initResult.instructions = instructionParts.join("\n\n");
       reply(initResult);
     } else if (msg.method === "ping") { reply({}); }
     else if (msg.method === "tools/list") { reply(await handleToolsList()); }
