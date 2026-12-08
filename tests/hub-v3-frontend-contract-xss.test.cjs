@@ -431,8 +431,8 @@ test("title controls follow the native Thread actions heading while plan pill do
   assert.doesNotMatch(drawerSource, /<button type="button" id="t3-hub-handle"/);
   assert.doesNotMatch(drawerSource, /#t3-hub-handle\{position:fixed/);
   ui.applyTheme("dark");
-  assert.equal(entry.style.getPropertyValue("--hub-ink"), "#f8fafc");
-  assert.equal(controls.style.getPropertyValue("--hub-ink"), "#f8fafc");
+  assert.equal(entry.style.getPropertyValue("--hub-ink"), "#fafafa");
+  assert.equal(controls.style.getPropertyValue("--hub-ink"), "#fafafa");
   ui.destroy();
   assert.equal(entry.removed, true, "destroy removes the plan handle");
   assert.equal(ui.planDock.removed, true, "destroy removes the plan dock");
@@ -3234,5 +3234,168 @@ test("XSS hardening: Resources pane (malicious MCP/Skill names & descriptions) a
   assert.match(popoverHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.match(popoverHtml, /&lt;script&gt;alert\(&quot;xss&quot;\)&lt;\/script&gt;/);
   assert.match(popoverHtml, /&lt;svg onload=alert\(1\)&gt;/);
+  ui.destroy();
+});
+
+test("floating #t3-hub-plan-dock auto-shifts left to avoid centered Scroll-to-bottom button, falls back right if cramped, and re-centers when hidden", () => {
+  const container = node();
+  const { shell, editor } = composerMock({ left: 240, right: 1040, top: 620, bottom: 760, width: 800, height: 140 });
+  shell.parentElement = container;
+  const scrollBtn = node();
+  scrollBtn.textContent = "Scroll to bottom";
+  scrollBtn.parentElement = container;
+  let scrollRect = { left: 600, right: 680, top: 582, bottom: 614, width: 80, height: 32 };
+  scrollBtn.getBoundingClientRect = () => scrollRect;
+  scrollBtn.getClientRects = () => (scrollBtn.hidden ? [] : [scrollRect]);
+
+  const msgBtn = node();
+  msgBtn.parentElement = container;
+  msgBtn.closest = (sel) => (sel.includes("data-message-id") ? msgBtn : null);
+  msgBtn.getBoundingClientRect = () => ({ left: 600, right: 680, top: 582, bottom: 614, width: 80, height: 32 });
+  msgBtn.getClientRects = () => [{ width: 80, height: 32 }];
+
+  container.appendChild(scrollBtn);
+  container.appendChild(msgBtn);
+  container.appendChild(shell);
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [scrollBtn, msgBtn] : [shell]);
+
+  const ui = harness(undefined, {
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+  });
+  let scrollStyle = { display: "inline-flex", visibility: "visible", opacity: "1" };
+  ui.setStyle((el) => (el === scrollBtn ? scrollStyle : { visibility: "visible", opacity: "1" }));
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.cache.board = { steps: [{ id: "1", text: "Avoid overlap", status: "in-progress" }] };
+  ui.planHandle.getBoundingClientRect = () => ({ left: 0, right: 112, top: 584, bottom: 612, width: 112, height: 28 });
+
+  // 1. Centered Scroll-to-bottom button -> pill auto-shifts left with >= 8px gap
+  ui.renderLiveBoard();
+  assert.equal(ui.planHandle.dataset.docked, "floating");
+  assert.equal(ui.planHandle.dataset.avoided, "left");
+  assert.equal(ui.planDock.style.transform, "none");
+  const shiftedLeft = parseFloat(ui.planDock.style.left);
+  assert.ok(shiftedLeft + 112 + 8 <= scrollRect.left, `expected left (${shiftedLeft}) + 112 + 8 <= ${scrollRect.left}`);
+
+  // 2. When left space is insufficient (< surfaceRect.left + 4), falls back to right of obstruction
+  scrollRect = { left: 260, right: 680, top: 582, bottom: 614, width: 420, height: 32 };
+  ui.placePlanHandle(true);
+  assert.equal(ui.planHandle.dataset.avoided, "right");
+  assert.equal(ui.planDock.style.left, "688px");
+  assert.equal(ui.planDock.style.transform, "none");
+
+  // 3. When Scroll-to-bottom fades out (opacity <= 0.05) or hides, pill returns to center (msgBtn ignored)
+  scrollRect = { left: 600, right: 680, top: 582, bottom: 614, width: 80, height: 32 };
+  scrollStyle = { display: "inline-flex", visibility: "visible", opacity: "0" };
+  ui.placePlanHandle(true);
+  assert.equal(ui.planHandle.dataset.avoided, undefined);
+  assert.equal(ui.planDock.style.left, "640px");
+  assert.equal(ui.planDock.style.transform, "translateX(-50%)");
+
+  scrollStyle = { display: "inline-flex", visibility: "visible", opacity: "1" };
+  scrollBtn.hidden = true;
+  ui.placePlanHandle(true);
+  assert.equal(ui.planHandle.dataset.avoided, undefined);
+  assert.equal(ui.planDock.style.left, "640px");
+  assert.equal(ui.planDock.style.transform, "translateX(-50%)");
+
+  // 4. Static contract: smooth transition + 120ms throttled scroll avoidance + destroy cleanup
+  assert.match(drawerSource, /#t3-hub-plan-dock\{[^}]*transition:left \.14s ease,transform \.14s ease/);
+  assert.match(drawerSource, /scheduleFloatingAvoidance\(\)/);
+  assert.match(drawerSource, /cancelTimer\(avoidTimer\)/);
+  ui.destroy();
+});
+
+test("monochrome design contract: zero legacy blue hexes in drawer & memory UI and no duplicate '已完成' in completed plan popover", () => {
+  const bannedBlueRe = /#(?:2563eb|3980f6|3b82f6|1d4ed8|eff6ff|dbeafe|bfdbfe|60a5fa|93c5fd|dbe4f0|f1f6ff|c8dcff)\b/i;
+  assert.doesNotMatch(drawerSource, bannedBlueRe, "src/hub-drawer-ui.js must contain zero banned blue hex codes");
+  assert.doesNotMatch(memoryPluginSource, bannedBlueRe, "plugins/t3-hub-memory/ui.js must contain zero banned blue hex codes");
+
+  const { editor } = composerMock();
+  const ui = harness(undefined, {
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+  });
+  ui.ready();
+  assert.equal(ui.hubThemes.white.accent, "#111111");
+  assert.equal(ui.hubThemes.dark.accent, "#fafafa");
+  assert.equal(ui.hubThemes.dark.onActive, "#0a0a0a");
+
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.cache.board = {
+    steps: [
+      { id: "1", text: "A", status: "completed" },
+      { id: "2", text: "B", status: "completed" },
+      { id: "3", text: "C", status: "completed" },
+      { id: "4", text: "D", status: "completed" },
+    ],
+    progress: { completed: 4, total: 4 },
+  };
+  ui.setPlanPopover(true);
+  const summaryHtml = ui.liveBoard.innerHTML.match(/<div class="hub-plan-summary">[\s\S]*?<\/div>/)?.[0] || "";
+  assert.match(summaryHtml, /已完成 · 4\/4/);
+  assert.equal([...summaryHtml.matchAll(/已完成/g)].length, 1, "completed plan summary must not repeat '已完成'");
+  assert.equal(ui.hubThemes.white.muted, "#636369");
+  assert.equal(ui.hubThemes.dark.muted, "#a1a1aa");
+  ui.destroy();
+});
+
+test("composer avoidance handles multi-obstruction stepping, narrow viewport clamp, [data-message-role] exclusion, and undefined getComputedStyle", () => {
+  const { shell, editor } = composerMock({ left: 40, right: 760, top: 620, bottom: 720, width: 720, height: 100 });
+  const container = node();
+  shell.parentElement = container;
+
+  const obsCenter = node();
+  obsCenter.parentElement = container;
+  let rCenter = { left: 360, right: 440, top: 582, bottom: 614, width: 80, height: 32 };
+  obsCenter.getBoundingClientRect = () => rCenter;
+  obsCenter.getClientRects = () => [rCenter];
+
+  const obsSecondLeft = node();
+  obsSecondLeft.parentElement = container;
+  let rSecond = { left: 230, right: 340, top: 582, bottom: 614, width: 110, height: 32 };
+  obsSecondLeft.getBoundingClientRect = () => rSecond;
+  obsSecondLeft.getClientRects = () => (obsSecondLeft.hidden ? [] : [rSecond]);
+
+  const roleMsgBtn = node();
+  roleMsgBtn.parentElement = container;
+  roleMsgBtn.closest = (sel) => (sel.includes("data-message-role") ? roleMsgBtn : null);
+  roleMsgBtn.getBoundingClientRect = () => ({ left: 360, right: 440, top: 582, bottom: 614, width: 80, height: 32 });
+  roleMsgBtn.getClientRects = () => [{ width: 80, height: 32 }];
+
+  container.appendChild(obsCenter);
+  container.appendChild(obsSecondLeft);
+  container.appendChild(roleMsgBtn);
+  container.appendChild(shell);
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [obsCenter, obsSecondLeft, roleMsgBtn] : [shell]);
+
+  const ui = harness(undefined, {
+    innerWidth: 800,
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.cache.board = { steps: [{ id: "1", text: "Multi-obs", status: "in-progress" }] };
+  ui.planHandle.getBoundingClientRect = () => ({ left: 0, right: 112, top: 584, bottom: 612, width: 112, height: 28 });
+
+  // 1. Two obstructions: left shift steps past obsSecondLeft instead of overlapping it
+  ui.placePlanHandle(true);
+  const leftX = parseFloat(ui.planDock.style.left);
+  assert.equal(ui.planHandle.dataset.avoided, "left");
+  assert.ok(leftX + 112 + 8 <= rSecond.left, `must clear second obstruction (${leftX} + 120 <= ${rSecond.left})`);
+  assert.ok(leftX >= 44 && leftX + 112 <= 792);
+
+  // 2. Narrow viewport right-edge clamp: wide obstruction near right edge never pushes pill outside 800px window
+  obsSecondLeft.hidden = true;
+  rCenter = { left: 90, right: 740, top: 582, bottom: 614, width: 650, height: 32 };
+  ui.placePlanHandle(true);
+  const clampedX = parseFloat(ui.planDock.style.left);
+  assert.ok(clampedX >= 44 && clampedX + 112 <= 792, `clampedX ${clampedX} must stay strictly within viewport`);
+
+  // 3. [data-message-role] button alone must NOT trigger avoidance; undefined getComputedStyle must NOT throw
+  obsCenter.hidden = true;
+  ui.setStyle(() => undefined);
+  assert.doesNotThrow(() => ui.placePlanHandle(true));
+  assert.equal(ui.planHandle.dataset.avoided, undefined);
+  assert.equal(ui.planDock.style.transform, "translateX(-50%)");
   ui.destroy();
 });
