@@ -1640,6 +1640,20 @@
       modified: "改",
       newFiles: "新",
       remoteWorkspace: "当前会话运行在远程服务器，本地无法直接读取远端 Git 仓库",
+      diffCode: "代码",
+      diffTest: "测试",
+      diffTotal: "总计",
+      branchChanges: "改动",
+      worktreeChanges: "工作区改动",
+      compareVs: "对比",
+      clickToInspect: "点击体检",
+      codeHealth: "代码体检",
+      insightOverDefensive: "过度防御",
+      insightOptimizable: "可优化",
+      insightClean: "未检出明显过度防御或冗余信号",
+      insightUnavailable: "补丁未加载或已截断，代码体检不可用",
+      insightHits: "项",
+      loadingBranchDiff: "加载改动体检中...",
     },
     en: {
       cache: "Turn Cache",
@@ -1743,6 +1757,20 @@
       modified: "mod",
       newFiles: "new",
       remoteWorkspace: "This thread runs on a remote server; its Git repo is not mounted locally",
+      diffCode: "Code",
+      diffTest: "Tests",
+      diffTotal: "Total",
+      branchChanges: "Changes",
+      worktreeChanges: "Working tree",
+      compareVs: "vs",
+      clickToInspect: "Inspect",
+      codeHealth: "Code Health",
+      insightOverDefensive: "Over-defensive",
+      insightOptimizable: "Optimizable",
+      insightClean: "No obvious over-defensive or redundant patterns",
+      insightUnavailable: "Patch unavailable or truncated — code health check skipped",
+      insightHits: "hits",
+      loadingBranchDiff: "Loading diff insights...",
     },
   };
 
@@ -1816,6 +1844,7 @@
     } catch {}
     hudLang = resolveLang();
     applyLangToDom();
+    hideGitStatPopover();
     if (latestStats) renderTopbarStats(latestStats);
     if (drawerOpen) renderGitGraphList();
     if (selectedCommitDetail) renderCommitDetail(selectedCommitDetail);
@@ -2113,16 +2142,35 @@
       flex: none;
     }
     .t3-hud-dot.running {
-      background: var(--hud-fg);
-      box-shadow: 0 0 0 2px color-mix(in srgb, var(--hud-fg) 16%, transparent);
-      animation: t3HudPulse 1.2s ease-in-out infinite;
+      background: #10b981;
+      box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.52), 0 0 6px rgba(16, 185, 129, 0.42);
+      animation: t3HudBreath 1.6s ease-in-out infinite;
+    }
+    html.dark .t3-hud-dot.running,
+    #t3-hud-root[data-theme="dark"] .t3-hud-dot.running {
+      background: #34d399;
     }
     .t3-hud-dot.ready {
       background: var(--hud-fg);
+      animation: none;
     }
-    @keyframes t3HudPulse {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.45; transform: scale(0.85); }
+    @keyframes t3HudBreath {
+      0%, 100% {
+        box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.52), 0 0 6px rgba(16, 185, 129, 0.42);
+        transform: scale(1);
+        opacity: 1;
+      }
+      50% {
+        box-shadow: 0 0 0 4.5px rgba(16, 185, 129, 0), 0 0 10px rgba(16, 185, 129, 0.22);
+        transform: scale(1.1);
+        opacity: 0.85;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .t3-hud-dot.running {
+        animation: none;
+        box-shadow: 0 0 6px rgba(16, 185, 129, 0.42);
+      }
     }
 
     #t3-hud-git-btn {
@@ -2475,6 +2523,146 @@
       font-variant-numeric: tabular-nums;
     }
 
+    .t3-git-branch-diff-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex: none;
+      padding: 6px 14px;
+      border-bottom: 1px solid var(--hud-border);
+      background: color-mix(in srgb, var(--hud-surface) 30%, var(--hud-bg-solid));
+      min-width: 0;
+    }
+    .t3-git-branch-diff-bar.hidden {
+      display: none;
+    }
+    .t3-git-branch-diff-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      max-width: calc(100% - 84px);
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--hud-border);
+      background: var(--hud-bg-solid);
+      color: var(--hud-fg);
+      font: inherit;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+    }
+    .t3-git-branch-diff-pill:hover {
+      background: var(--hud-hover);
+      border-color: color-mix(in srgb, var(--hud-fg) 28%, var(--hud-border));
+    }
+    .t3-git-branch-diff-pill.active {
+      border-color: var(--hud-fg);
+      background: var(--hud-hover);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--hud-fg) 14%, transparent);
+    }
+    .t3-git-branch-diff-sym {
+      flex: none;
+      font-weight: 600;
+      color: var(--hud-muted);
+    }
+    .t3-git-branch-diff-label {
+      flex: none;
+      font-weight: 600;
+      color: var(--hud-fg);
+      white-space: nowrap;
+    }
+    .t3-git-branch-diff-base {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--hud-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+    .t3-git-branch-diff-nums {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: 2px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .t3-git-branch-diff-hint {
+      flex: none;
+      font-size: 11px;
+      color: var(--hud-muted);
+      white-space: nowrap;
+      user-select: none;
+    }
+
+    #t3-git-stat-popover {
+      box-sizing: border-box;
+      position: fixed;
+      z-index: 2147483002;
+      pointer-events: none;
+      min-width: 196px;
+      max-width: 280px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--hud-border);
+      background: var(--hud-bg-solid);
+      box-shadow: var(--hud-shadow);
+      color: var(--hud-fg);
+      font-size: 12px;
+      line-height: 1.45;
+      font-variant-numeric: tabular-nums;
+      opacity: 0;
+      visibility: hidden;
+      transform: translateY(2px);
+      transition: opacity 0.1s ease, transform 0.1s ease;
+    }
+    #t3-git-stat-popover.visible {
+      opacity: 1;
+      visibility: visible;
+      transform: translateY(0);
+    }
+    .t3-git-stat-pop-grid {
+      display: grid;
+      grid-template-columns: minmax(48px, 1fr) auto auto;
+      align-items: baseline;
+      gap: 4px 14px;
+    }
+    .t3-git-stat-pop-lbl {
+      color: var(--hud-muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .t3-git-stat-pop-num {
+      text-align: right;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+    .t3-git-stat-pop-sep {
+      grid-column: 1 / -1;
+      height: 1px;
+      background: var(--hud-border);
+      margin: 4px 0;
+    }
+    .t3-git-stat-pop-total-lbl {
+      color: var(--hud-fg);
+      font-weight: 600;
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .t3-git-stat-pop-total-num {
+      font-weight: 600;
+    }
+
     .t3-git-list {
       flex: 1 1 0;
       min-height: 0;
@@ -2601,6 +2789,26 @@
       text-overflow: ellipsis;
       color: var(--hud-fg);
     }
+    .t3-git-row-stat {
+      flex: none;
+      margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      transition: background 0.1s ease, border-color 0.1s ease;
+    }
+    .t3-git-row-stat:hover {
+      background: var(--hud-bg-solid);
+      border-color: var(--hud-border);
+    }
     .t3-git-date,
     .t3-git-author,
     .t3-git-sha {
@@ -2637,9 +2845,9 @@
     #t3-hud-commit-pane {
       border-top: 1px solid var(--hud-border);
       background: var(--hud-surface);
-      flex: 0 0 44%;
+      flex: 0 0 48%;
       min-height: 0;
-      max-height: 44%;
+      max-height: 48%;
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -2652,7 +2860,7 @@
       justify-content: space-between;
       align-items: flex-start;
       gap: 8px;
-      padding: 8px 10px 6px;
+      padding: 8px 12px 6px;
       border-bottom: 1px solid var(--hud-border);
       font-size: 11.5px;
       flex: none;
@@ -2673,39 +2881,407 @@
       flex: 1;
       min-height: 0;
       overflow: auto;
-      padding: 6px 10px 10px;
+      padding: 8px 12px 12px;
       font-size: 11px;
+    }
+    .t3-commit-summary-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+      border-radius: 8px;
+      border: 1px solid var(--hud-border);
+      background: var(--hud-bg-solid);
+      font-variant-numeric: tabular-nums;
+    }
+    .t3-commit-summary-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 16px;
+      font-size: 11.5px;
+    }
+    .t3-commit-summary-item {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .t3-commit-summary-lbl {
+      color: var(--hud-muted);
+      font-weight: 500;
+    }
+    .t3-commit-summary-item.is-total .t3-commit-summary-lbl {
+      color: var(--hud-fg);
+      font-weight: 600;
+    }
+    .t3-commit-summary-nums {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .t3-commit-ratio-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .t3-commit-ratio-bar {
+      flex: 1;
+      height: 4px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--hud-fg) 10%, transparent);
+      overflow: hidden;
+      display: flex;
+    }
+    .t3-commit-ratio-code {
+      height: 100%;
+      background: var(--hud-fg);
+      transition: width 0.2s ease;
+    }
+    .t3-commit-ratio-test {
+      height: 100%;
+      background: color-mix(in srgb, var(--hud-fg) 30%, transparent);
+      transition: width 0.2s ease;
+    }
+    .t3-commit-ratio-meta {
+      flex: none;
+      font-size: 10px;
+      color: var(--hud-muted);
+      white-space: nowrap;
+    }
+    .t3-insights-panel {
+      padding: 8px 10px;
+      margin-bottom: 8px;
+      border-radius: 8px;
+      border: 1px solid var(--hud-border);
+      background: var(--hud-bg-solid);
+    }
+    .t3-insights-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .t3-insights-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--hud-fg);
+    }
+    .t3-insights-count {
+      font-size: 10.5px;
+      color: var(--hud-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .t3-insights-clean {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      color: #059669;
+    }
+    html.dark .t3-insights-clean,
+    #t3-hud-root[data-theme="dark"] .t3-insights-clean {
+      color: #34d399;
+    }
+    .t3-insight-unavailable {
+      font-size: 11px;
+      line-height: 1.45;
+      color: #b45309;
+      background: rgba(217, 119, 6, 0.08);
+      border: 1px solid rgba(217, 119, 6, 0.24);
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+    html.dark .t3-insight-unavailable,
+    #t3-hud-root[data-theme="dark"] .t3-insight-unavailable {
+      color: #fbbf24;
+      background: rgba(251, 191, 36, 0.1);
+      border-color: rgba(251, 191, 36, 0.26);
+    }
+    .t3-insights-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .t3-insight-item {
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--hud-border);
+      background: color-mix(in srgb, var(--hud-surface) 42%, var(--hud-bg-solid));
+    }
+    .t3-insight-item-hdr {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .t3-insight-tag {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      height: 17px;
+      padding: 0 6px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+      border: 1px solid var(--hud-border);
+    }
+    .t3-insight-tag.over-defensive {
+      background: rgba(217, 119, 6, 0.12);
+      border-color: rgba(217, 119, 6, 0.32);
+      color: #b45309;
+    }
+    html.dark .t3-insight-tag.over-defensive,
+    #t3-hud-root[data-theme="dark"] .t3-insight-tag.over-defensive {
+      background: rgba(251, 191, 36, 0.14);
+      border-color: rgba(251, 191, 36, 0.34);
+      color: #fbbf24;
+    }
+    .t3-insight-tag.optimizable {
+      background: rgba(100, 116, 139, 0.11);
+      border-color: rgba(100, 116, 139, 0.28);
+      color: #475569;
+    }
+    html.dark .t3-insight-tag.optimizable,
+    #t3-hud-root[data-theme="dark"] .t3-insight-tag.optimizable {
+      background: rgba(148, 163, 184, 0.14);
+      border-color: rgba(148, 163, 184, 0.30);
+      color: #cbd5e1;
+    }
+    .t3-insight-item-title {
+      flex: 1;
+      min-width: 0;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--hud-fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .t3-insight-item-cnt {
+      flex: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      color: var(--hud-muted);
+      padding: 0 5px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--hud-fg) 6%, transparent);
+    }
+    .t3-insight-detail {
+      margin-top: 3px;
+      font-size: 10.5px;
+      line-height: 1.45;
+      color: var(--hud-muted);
+      word-break: break-word;
+    }
+    .t3-insight-locs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 6px;
+      margin-top: 5px;
+    }
+    .t3-insight-loc-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      max-width: 100%;
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid var(--hud-border);
+      background: var(--hud-bg-solid);
+      color: var(--hud-fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10px;
+      line-height: 1.35;
+      cursor: pointer;
+      transition: background 0.1s ease, border-color 0.1s ease;
+    }
+    .t3-insight-loc-btn:hover {
+      background: var(--hud-hover);
+      border-color: color-mix(in srgb, var(--hud-fg) 30%, var(--hud-border));
+    }
+    .t3-insight-loc-btn.is-active {
+      border-color: var(--hud-fg);
+      background: color-mix(in srgb, var(--hud-fg) 9%, var(--hud-bg-solid));
+    }
+    .t3-insight-loc-ref {
+      flex: none;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .t3-insight-loc-snippet {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--hud-muted);
+      max-width: 240px;
+    }
+    .t3-insight-loc-btn:focus-visible,
+    .t3-commit-file:focus-visible,
+    .t3-git-branch-diff-pill:focus-visible {
+      outline: 2px solid var(--hud-fg);
+      outline-offset: 1px;
+    }
+    .t3-commit-files {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
     }
     .t3-commit-file {
       display: flex;
+      align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 2px 0;
+      width: 100%;
+      padding: 3px 6px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: inherit;
+      text-align: left;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 11px;
+      cursor: pointer;
+      transition: background 0.1s ease, border-color 0.1s ease;
+    }
+    .t3-commit-file:hover {
+      background: var(--hud-hover);
+    }
+    .t3-commit-file.is-active {
+      background: var(--hud-hover);
+      border-color: color-mix(in srgb, var(--hud-fg) 32%, transparent);
+    }
+    .t3-commit-file-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .t3-file-cat-badge {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: 4px;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+      font-size: 9.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      border: 1px solid var(--hud-border);
+    }
+    .t3-file-cat-badge.code {
+      background: color-mix(in srgb, var(--hud-fg) 7%, transparent);
+      color: var(--hud-fg);
+    }
+    .t3-file-cat-badge.test {
+      background: transparent;
+      color: var(--hud-muted);
     }
     .t3-commit-file-path {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      min-width: 0;
     }
-    .t3-diff-add { color: #5d5d5d; }
-    .t3-diff-del { color: #5d5d5d; }
-    html.dark .t3-diff-add { color: #5d5d5d; }
-    html.dark .t3-diff-del { color: #5d5d5d; }
+    .t3-commit-file-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex: none;
+      font-variant-numeric: tabular-nums;
+    }
+    .t3-file-insight-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: 999px;
+      border: 1px solid rgba(217, 119, 6, 0.30);
+      background: rgba(217, 119, 6, 0.10);
+      color: #b45309;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", system-ui, sans-serif;
+      font-size: 9.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    html.dark .t3-file-insight-badge,
+    #t3-hud-root[data-theme="dark"] .t3-file-insight-badge {
+      border-color: rgba(251, 191, 36, 0.32);
+      background: rgba(251, 191, 36, 0.13);
+      color: #fbbf24;
+    }
+    .t3-diff-add { color: #059669; }
+    .t3-diff-del { color: #dc2626; }
+    html.dark .t3-diff-add,
+    #t3-hud-root[data-theme="dark"] .t3-diff-add { color: #34d399; }
+    html.dark .t3-diff-del,
+    #t3-hud-root[data-theme="dark"] .t3-diff-del { color: #f87171; }
     .t3-patch-box {
       margin-top: 8px;
-      padding: 6px 8px;
-      border-radius: 6px;
+      padding: 4px 0;
+      border-radius: 8px;
       border: 1px solid var(--hud-border);
       background: var(--hud-bg-solid);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 10.5px;
-      line-height: 1.45;
+      line-height: 1.48;
       overflow-x: auto;
-      white-space: pre;
     }
-    .t3-patch-hunk { color: #5d5d5d; }
+    .t3-patch-file {
+      border-left: 2px solid transparent;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+    .t3-patch-file + .t3-patch-file {
+      border-top: 1px solid var(--hud-border);
+      margin-top: 4px;
+      padding-top: 4px;
+    }
+    .t3-patch-file.is-highlighted {
+      border-left-color: var(--hud-fg);
+      background: color-mix(in srgb, var(--hud-fg) 2.5%, transparent);
+    }
+    .t3-patch-line {
+      display: block;
+      padding: 0 10px;
+      white-space: pre;
+      min-height: 1.48em;
+    }
+    .t3-patch-line.t3-diff-add {
+      background: rgba(5, 150, 105, 0.08);
+    }
+    .t3-patch-line.t3-diff-del {
+      background: rgba(220, 38, 38, 0.08);
+    }
+    html.dark .t3-patch-line.t3-diff-add,
+    #t3-hud-root[data-theme="dark"] .t3-patch-line.t3-diff-add {
+      background: rgba(52, 211, 153, 0.12);
+    }
+    html.dark .t3-patch-line.t3-diff-del,
+    #t3-hud-root[data-theme="dark"] .t3-patch-line.t3-diff-del {
+      background: rgba(248, 113, 113, 0.12);
+    }
+    .t3-patch-hunk {
+      color: var(--hud-muted);
+      background: color-mix(in srgb, var(--hud-fg) 4%, transparent);
+    }
+    .t3-patch-meta {
+      color: var(--hud-muted);
+      font-weight: 600;
+    }
+    .t3-patch-line.is-line-highlighted {
+      box-shadow: inset 3px 0 0 var(--hud-fg);
+      background: color-mix(in srgb, var(--hud-fg) 10%, transparent);
+    }
     .t3-empty-msg {
       padding: 28px 16px;
       text-align: center;
@@ -2724,6 +3300,9 @@
       .t3-git-hdr { padding: 0 10px; }
       .t3-git-hdr-left { gap: 6px; }
       .t3-git-hdr-actions { gap: 2px; }
+      .t3-git-branch-diff-bar { padding: 5px 10px; }
+      .t3-git-branch-diff-pill { max-width: 100%; }
+      .t3-git-branch-diff-hint { display: none; }
       .t3-git-main-cell { padding: 0 9px; gap: 5px; }
       .t3-git-date, .t3-git-sha { padding: 0 9px; font-size: 11px; }
       .t3-git-refs { max-width: 55%; }
@@ -2813,6 +3392,7 @@
     </button>
 
     <div id="t3-hud-popover"></div>
+    <div id="t3-git-stat-popover" role="tooltip" aria-hidden="true"></div>
 
     <aside id="t3-hud-git-drawer" class="closed" aria-label="Git 图谱" aria-hidden="true">
       <div class="t3-git-hdr" id="t3-git-drag-handle">
@@ -2831,6 +3411,7 @@
           <button class="t3-git-icon-btn" id="t3-git-close" type="button" title="关闭 (Esc)" aria-label="关闭 (Esc)">${CLOSE_ICON}</button>
         </div>
       </div>
+      <div class="t3-git-branch-diff-bar hidden" id="t3-git-branch-diff-bar"></div>
       <div class="t3-git-list" id="t3-git-list" role="table" aria-label="Git 图谱">
         <div class="t3-empty-msg">正在加载 Git 图谱...</div>
       </div>
@@ -2893,6 +3474,8 @@
   const gitLangBtn = document.getElementById("t3-git-lang");
 
   const drawer = document.getElementById("t3-hud-git-drawer");
+  const branchDiffBarEl = document.getElementById("t3-git-branch-diff-bar");
+  const gitStatPopoverEl = document.getElementById("t3-git-stat-popover");
   const repoTitleEl = document.getElementById("t3-git-repo-title");
   const branchPillEl = document.getElementById("t3-git-branch-pill");
   const statusBadgeEl = document.getElementById("t3-git-worktree-status");
@@ -2903,6 +3486,7 @@
   const commitMetaEl = document.getElementById("t3-commit-meta");
   const commitBodyEl = document.getElementById("t3-commit-body");
 
+  const BRANCH_DIFF_SELECTION_KEY = "__t3_branch_diff__";
   let currentPathHint = getRouteHint();
   let latestStats = null;
   let lastRemotePayload = null;
@@ -2913,6 +3497,10 @@
   let drawerOpen = false;
   let selectedCommitHash = null;
   let selectedCommitDetail = null;
+  let activeStatPopoverTrigger = null;
+  let activeDetailJumpKey = null;
+  let detailReqSeq = 0;
+  let branchDiffReqSeq = 0;
   let lastLoadedGraphThreadId = null;
   let customDrawerPos = null;
   let spacedComposerStack = null;
@@ -4230,6 +4818,7 @@
 
     handle.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || e.target.closest("button, input")) return;
+      hideGitStatPopover();
       const rect = drawer.getBoundingClientRect();
       startX = e.clientX;
       startY = e.clientY;
@@ -5931,6 +6520,257 @@
     return commit.relTime || "--";
   }
 
+  function isTestFilePath(filePath) {
+    let p = String(filePath || "").trim();
+    if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
+    p = p.replace(/\\/g, "/");
+    if (!p) return false;
+    if (/\{[^{}]*? => ([^{}]*)\}/.test(p)) {
+      p = p.replace(/\{[^{}]*? => ([^{}]*)\}/g, "$1");
+    } else if (p.includes(" => ")) {
+      p = p.slice(p.lastIndexOf(" => ") + 4);
+    }
+    p = p.replace(/\/+/g, "/").replace(/^\/+/, "");
+    if (!p) return false;
+    return (
+      /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs?|e2e|cypress|playwright)\//i.test(p) ||
+      /(?:^|\/)(?:test|spec)\.[a-z0-9]+$/i.test(p) ||
+      /(?:^|\/)test_[^/]+\.[a-z0-9]+$/i.test(p) ||
+      /(?:\.|_|-)(?:test|spec|tests|specs|e2e)\.[a-z0-9]+$/i.test(p) ||
+      /(?:Test|Tests|Spec|Specs)\.(?:java|kt|swift|cs|go|rb|php)$/i.test(p)
+    );
+  }
+
+  function normalizeDiffBucket(bucket) {
+    return {
+      added: Math.max(0, Number(bucket?.added) || 0),
+      deleted: Math.max(0, Number(bucket?.deleted) || 0),
+      files: Math.max(0, Number(bucket?.files) || 0),
+    };
+  }
+
+  function hasValidDiffStats(stats) {
+    return !!(
+      stats &&
+      typeof stats === "object" &&
+      stats.total &&
+      typeof stats.total === "object" &&
+      (stats.total.added != null || stats.total.deleted != null || stats.total.files != null)
+    );
+  }
+
+  function computeDiffStatsFromFiles(files) {
+    const list = Array.isArray(files) ? files : [];
+    const code = { added: 0, deleted: 0, files: 0 };
+    const test = { added: 0, deleted: 0, files: 0 };
+    for (const f of list) {
+      if (!f || typeof f !== "object") continue;
+      const isTest = f.category === "test" || (f.category !== "code" && isTestFilePath(f.path));
+      const bucket = isTest ? test : code;
+      bucket.added += Math.max(0, Number(f.added) || 0);
+      bucket.deleted += Math.max(0, Number(f.deleted) || 0);
+      bucket.files += 1;
+    }
+    return {
+      code,
+      test,
+      total: {
+        added: code.added + test.added,
+        deleted: code.deleted + test.deleted,
+        files: code.files + test.files,
+      },
+    };
+  }
+
+  function resolveDiffStats(rawStats, files) {
+    if (hasValidDiffStats(rawStats)) {
+      return {
+        code: normalizeDiffBucket(rawStats.code),
+        test: normalizeDiffBucket(rawStats.test),
+        total: normalizeDiffBucket(rawStats.total),
+      };
+    }
+    if (Array.isArray(files) && files.length > 0) {
+      return computeDiffStatsFromFiles(files);
+    }
+    return null;
+  }
+
+  function computeGitStatPopoverPos(triggerRect, popSize, viewport) {
+    const vw = Math.max(1, Number(viewport?.width) || 1024);
+    const vh = Math.max(1, Number(viewport?.height) || 768);
+    const pw = Math.max(0, Number(popSize?.width) || 200);
+    const ph = Math.max(0, Number(popSize?.height) || 100);
+    const gap = 6;
+    const margin = 8;
+    const rawLeft = triggerRect.left + (triggerRect.width - pw) / 2;
+    const maxLeft = Math.max(margin, vw - pw - margin);
+    const left = Math.min(maxLeft, Math.max(margin, Math.round(rawLeft)));
+    let top = Math.round(triggerRect.bottom + gap);
+    let flipped = false;
+    if (top + ph > vh - margin) {
+      const above = Math.round(triggerRect.top - ph - gap);
+      if (above >= margin || triggerRect.top > vh - triggerRect.bottom) {
+        top = Math.max(margin, above);
+        flipped = true;
+      } else {
+        top = Math.max(margin, vh - ph - margin);
+      }
+    }
+    return { left, top, flipped };
+  }
+
+  function buildGitStatPopoverHtml(stats) {
+    const resolved = resolveDiffStats(stats, null);
+    if (!resolved) return "";
+    const { code, test, total } = resolved;
+    return `<div class="t3-git-stat-pop-grid">
+      <span class="t3-git-stat-pop-lbl">${escapeHtml(t("diffCode"))}</span>
+      <span class="t3-git-stat-pop-num t3-diff-add">+${code.added}</span>
+      <span class="t3-git-stat-pop-num t3-diff-del">-${code.deleted}</span>
+      <span class="t3-git-stat-pop-lbl">${escapeHtml(t("diffTest"))}</span>
+      <span class="t3-git-stat-pop-num t3-diff-add">+${test.added}</span>
+      <span class="t3-git-stat-pop-num t3-diff-del">-${test.deleted}</span>
+      <div class="t3-git-stat-pop-sep"></div>
+      <span class="t3-git-stat-pop-total-lbl">${escapeHtml(t("diffTotal"))}</span>
+      <span class="t3-git-stat-pop-num t3-git-stat-pop-total-num t3-diff-add">+${total.added}</span>
+      <span class="t3-git-stat-pop-num t3-git-stat-pop-total-num t3-diff-del">-${total.deleted}</span>
+    </div>`;
+  }
+
+  function hideGitStatPopover() {
+    activeStatPopoverTrigger = null;
+    if (!gitStatPopoverEl) return;
+    gitStatPopoverEl.classList.remove("visible");
+    gitStatPopoverEl.setAttribute("aria-hidden", "true");
+  }
+
+  function showGitStatPopover(triggerEl, stats) {
+    if (!gitStatPopoverEl || !triggerEl) return;
+    const html = buildGitStatPopoverHtml(stats);
+    if (!html) {
+      hideGitStatPopover();
+      return;
+    }
+    activeStatPopoverTrigger = triggerEl;
+    gitStatPopoverEl.innerHTML = html;
+    gitStatPopoverEl.classList.add("visible");
+    gitStatPopoverEl.setAttribute("aria-hidden", "false");
+    const rect = triggerEl.getBoundingClientRect();
+    const popRect = gitStatPopoverEl.getBoundingClientRect();
+    const pos = computeGitStatPopoverPos(
+      rect,
+      { width: popRect.width || gitStatPopoverEl.offsetWidth || 200, height: popRect.height || gitStatPopoverEl.offsetHeight || 100 },
+      { width: window.innerWidth, height: window.innerHeight }
+    );
+    gitStatPopoverEl.style.left = `${pos.left}px`;
+    gitStatPopoverEl.style.top = `${pos.top}px`;
+  }
+
+  function renderBranchDiffBar() {
+    if (!branchDiffBarEl) return;
+    const bd = latestGraph?.ok && !latestGraph.isRemoteGit && !latestGraph.remoteOnly ? latestGraph.branchDiff : null;
+    const stats = bd?.diffStats ? resolveDiffStats(bd.diffStats, null) : null;
+    if (!bd || !stats || !String(bd.baseRef || "").trim()) {
+      branchDiffBarEl.classList.add("hidden");
+      branchDiffBarEl.innerHTML = "";
+      return;
+    }
+    const isWorktree = bd.kind === "worktree";
+    const label = isWorktree ? t("worktreeChanges") : t("branchChanges");
+    const baseRef = String(bd.baseRef || "").trim();
+    const baseHtml = baseRef
+      ? `<span class="t3-git-branch-diff-base" title="${escapeHtml(baseRef)}">${escapeHtml(t("compareVs"))} ${escapeHtml(baseRef)}</span>`
+      : "";
+    const active = selectedCommitHash === BRANCH_DIFF_SELECTION_KEY && !commitPane.classList.contains("hidden");
+    branchDiffBarEl.classList.remove("hidden");
+    branchDiffBarEl.innerHTML = `
+      <button type="button" class="t3-git-branch-diff-pill${active ? " active" : ""}" data-git-stat-trigger="branch-diff" aria-pressed="${active}">
+        <span class="t3-git-branch-diff-sym" aria-hidden="true">±</span>
+        <span class="t3-git-branch-diff-label">${escapeHtml(label)}</span>
+        ${baseHtml}
+        <span class="t3-git-branch-diff-nums">
+          <span class="t3-diff-add">+${stats.total.added}</span>
+          <span class="t3-diff-del">-${stats.total.deleted}</span>
+        </span>
+      </button>
+      <span class="t3-git-branch-diff-hint">${escapeHtml(t("clickToInspect"))}</span>
+    `;
+  }
+
+  async function openBranchDiffDetail() {
+    if (
+      !latestGraph?.ok ||
+      latestGraph.isRemoteGit ||
+      latestGraph.remoteOnly ||
+      !String(latestGraph.branchDiff?.baseRef || "").trim()
+    ) {
+      return;
+    }
+    const bd = latestGraph.branchDiff;
+    if (!bd.diffStats) return;
+    hideGitStatPopover();
+    if (selectedCommitHash === BRANCH_DIFF_SELECTION_KEY && !commitPane.classList.contains("hidden")) {
+      clearCommitPaneDom();
+      renderGitGraphList();
+      return;
+    }
+    const reqSeq = ++detailReqSeq;
+    const branchReqSeq = ++branchDiffReqSeq;
+    selectedCommitHash = BRANCH_DIFF_SELECTION_KEY;
+    selectedCommitDetail = null;
+    activeDetailJumpKey = null;
+    commitPane.classList.remove("hidden");
+    renderGitGraphList();
+    const isWorktree = bd.kind === "worktree";
+    const baseRef = String(bd.baseRef || "").trim();
+    commitMsgEl.textContent = t("loadingBranchDiff");
+    commitMetaEl.textContent = baseRef ? `${t("compareVs")} ${baseRef}` : (isWorktree ? t("worktreeChanges") : t("branchChanges"));
+    commitBodyEl.textContent = "";
+
+    const hintSnap = getRouteHint();
+    const fallbackSnap = typeof getFallbackCwd === "function" ? getFallbackCwd() : null;
+    const envSnap = fallbackSnap?.environmentId || lastRemotePayload?.environmentId || "";
+    const threadSnap = lastRemotePayload?.threadId || null;
+    let res;
+    try {
+      res = await callBackend("getGitGraph", "__HUB_RPC__", "git:branchDiffDetail", {
+        threadHint: hintSnap,
+        baseRef: bd.baseRef,
+        fallbackCwd: fallbackSnap,
+        ...(envSnap ? { environmentId: envSnap } : {}),
+      });
+    } catch (err) {
+      res = { ok: false, error: String(err?.message || err || t("readFail")) };
+    }
+    const curFallback = typeof getFallbackCwd === "function" ? getFallbackCwd() : null;
+    const curEnv = curFallback?.environmentId || lastRemotePayload?.environmentId || "";
+    if (
+      branchReqSeq !== branchDiffReqSeq ||
+      reqSeq !== detailReqSeq ||
+      selectedCommitHash !== BRANCH_DIFF_SELECTION_KEY ||
+      !drawerOpen ||
+      getRouteHint() !== hintSnap ||
+      curEnv !== envSnap ||
+      (lastRemotePayload?.threadId || null) !== threadSnap
+    ) {
+      return;
+    }
+    if (!res || !res.ok) {
+      commitMsgEl.textContent = res?.error || t("readFail");
+      return;
+    }
+    const detail = {
+      ...res,
+      isBranchDiff: true,
+      kind: res.kind || bd.kind || "branch",
+      baseRef: res.baseRef || bd.baseRef || "",
+      diffStats: resolveDiffStats(res.diffStats, res.files) || resolveDiffStats(bd.diffStats, null),
+    };
+    selectedCommitDetail = detail;
+    renderCommitDetail(detail);
+  }
+
   function gitTableHeader() {
     return `<div class="t3-git-table-head" role="row">
       <div role="columnheader">${escapeHtml(t("graphColumn"))}</div>
@@ -5943,9 +6783,11 @@
 
   function renderGitGraphList() {
     if (!latestGraph) return;
+    hideGitStatPopover();
     repoTitleEl.textContent = t("gitGraph");
     const header = gitTableHeader();
     if (!latestGraph.ok) {
+      renderBranchDiffBar();
       branchPillEl.textContent = "--";
       branchPillEl.title = "";
       statusBadgeEl.textContent = "";
@@ -5968,6 +6810,7 @@
     branchPillEl.textContent = latestGraph.projectTitle || latestGraph.currentBranch || "HEAD";
     branchPillEl.title = [latestGraph.repoPath, latestGraph.currentBranch].filter(Boolean).join(" · ");
     branchBtnText.textContent = t(window.innerWidth < 640 ? "graph" : "gitGraph");
+    renderBranchDiffBar();
 
     const wt = latestGraph.workingTree;
     if (wt && !wt.clean) {
@@ -6011,9 +6854,13 @@
       ).join("")}</span>` : "";
       const selected = c.hash === selectedCommitHash;
       const shortHash = String(c.shortHash || c.hash || "").slice(0, 7);
+      const rowStats = resolveDiffStats(c.diffStats, null);
+      const rowStatHtml = rowStats && (rowStats.total.added > 0 || rowStats.total.deleted > 0)
+        ? `<span class="t3-git-row-stat" data-git-stat-trigger="commit" data-stat-hash="${escapeHtml(c.hash)}"><span class="t3-diff-add">+${rowStats.total.added}</span><span class="t3-diff-del">-${rowStats.total.deleted}</span></span>`
+        : "";
       return `<div class="t3-git-row${selected ? " selected" : ""}" role="row" tabindex="0" aria-selected="${selected}" data-hash="${escapeHtml(c.hash)}">
         <div class="t3-git-graph-cell" role="cell">${q ? "" : buildRowSvg(c, latestGraph.maxLanes)}</div>
-        <div class="t3-git-main-cell" role="cell">${refsHtml}<span class="t3-git-subj" title="${escapeHtml(c.subject)}">${escapeHtml(c.subject)}</span></div>
+        <div class="t3-git-main-cell" role="cell">${refsHtml}<span class="t3-git-subj" title="${escapeHtml(c.subject)}">${escapeHtml(c.subject)}</span>${rowStatHtml}</div>
         <div class="t3-git-date" role="cell"><span class="t3-git-cell-text" title="${escapeHtml(c.relTime)}">${escapeHtml(formatCommitDate(c))}</span></div>
         <div class="t3-git-author" role="cell"><span class="t3-git-cell-text" title="${escapeHtml(c.author)}">${escapeHtml(c.author)}</span></div>
         <div class="t3-git-sha" role="cell"><span class="t3-git-cell-text" title="${escapeHtml(c.hash)}">${escapeHtml(shortHash)}</span></div>
@@ -6023,24 +6870,124 @@
 
   function formatColoredPatch(patch) {
     if (!patch) return "";
-    return patch
-      .split("\n")
-      .map((line) => {
-        const esc = escapeHtml(line);
-        if (line.startsWith("+++") || line.startsWith("---")) {
-          return `<span style="color:var(--hud-muted)">${esc}</span>`;
+    const stripDiffPrefix = (raw, prefix) => {
+      let s = String(raw || "").trim();
+      if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) s = s.slice(1, -1);
+      if (s.startsWith(prefix)) s = s.slice(prefix.length);
+      return s;
+    };
+    const sections = [];
+    let current = null;
+    let newLine = null;
+    let inHunk = false;
+    let remainingOld = 0;
+    let remainingNew = 0;
+    const ensureSection = (file) => {
+      if (!current) {
+        current = { file: file || "", lines: [], sawDiffHeader: false, sawHunk: false };
+        sections.push(current);
+      }
+      return current;
+    };
+    for (const line of String(patch).split("\n")) {
+      if (line.startsWith("diff --git ")) {
+        const m = line.match(/^diff --git\s+(?:"a\/([^"]+)"|a\/(\S+))\s+(?:"b\/([^"]+)"|b\/(.+))$/);
+        const initialFile = m ? (m[3] || m[4] || m[1] || m[2] || "") : "";
+        current = { file: initialFile, lines: [], sawDiffHeader: true, sawHunk: false };
+        sections.push(current);
+        newLine = null;
+        inHunk = false;
+        remainingOld = 0;
+        remainingNew = 0;
+        current.lines.push(`<div class="t3-patch-line t3-patch-meta">${escapeHtml(line)}</div>`);
+        continue;
+      }
+      const insideHunk = inHunk && (remainingOld > 0 || remainingNew > 0);
+      if (!insideHunk && line.startsWith("--- ")) {
+        inHunk = false;
+        remainingOld = 0;
+        remainingNew = 0;
+        const oldPath = stripDiffPrefix(line.slice(4), "a/");
+        if (!current || (!current.sawDiffHeader && current.sawHunk)) {
+          current = { file: oldPath && oldPath !== "/dev/null" ? oldPath : "", lines: [], sawDiffHeader: false, sawHunk: false };
+          sections.push(current);
+          newLine = null;
+        } else if (!current.file && oldPath && oldPath !== "/dev/null") {
+          current.file = oldPath;
         }
-        if (line.startsWith("+")) return `<span class="t3-diff-add">${esc}</span>`;
-        if (line.startsWith("-")) return `<span class="t3-diff-del">${esc}</span>`;
-        if (line.startsWith("@@")) return `<span class="t3-patch-hunk">${esc}</span>`;
-        return esc;
+        current.lines.push(`<div class="t3-patch-line t3-patch-meta">${escapeHtml(line)}</div>`);
+        continue;
+      }
+      const sec = ensureSection("");
+      const esc = escapeHtml(line);
+      if (!insideHunk && line.startsWith("+++ ")) {
+        inHunk = false;
+        remainingOld = 0;
+        remainingNew = 0;
+        const newPath = stripDiffPrefix(line.slice(4), "b/");
+        if (newPath && newPath !== "/dev/null") sec.file = newPath;
+        sec.lines.push(`<div class="t3-patch-line t3-patch-meta">${esc}</div>`);
+        continue;
+      }
+      if (line.startsWith("@@")) {
+        const m = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
+        if (m) {
+          remainingOld = m[2] !== undefined ? Number(m[2]) : 1;
+          newLine = Number(m[3]);
+          remainingNew = m[4] !== undefined ? Number(m[4]) : 1;
+          inHunk = remainingOld > 0 || remainingNew > 0;
+        } else {
+          newLine = null;
+          inHunk = false;
+          remainingOld = 0;
+          remainingNew = 0;
+        }
+        sec.sawHunk = true;
+        sec.lines.push(`<div class="t3-patch-line t3-patch-hunk">${esc}</div>`);
+        continue;
+      }
+      if (line.startsWith("+")) {
+        const lineAttr = newLine != null ? ` data-patch-line="${newLine}"` : "";
+        if (newLine != null) newLine += 1;
+        if (inHunk && remainingNew > 0) remainingNew -= 1;
+        if (inHunk && remainingOld <= 0 && remainingNew <= 0) inHunk = false;
+        sec.lines.push(`<div class="t3-patch-line t3-diff-add"${lineAttr}>${esc}</div>`);
+        continue;
+      }
+      if (line.startsWith("-")) {
+        if (inHunk && remainingOld > 0) remainingOld -= 1;
+        if (inHunk && remainingOld <= 0 && remainingNew <= 0) inHunk = false;
+        sec.lines.push(`<div class="t3-patch-line t3-diff-del">${esc}</div>`);
+        continue;
+      }
+      if (line.startsWith("\\")) {
+        sec.lines.push(`<div class="t3-patch-line t3-patch-meta">${esc}</div>`);
+        continue;
+      }
+      const lineAttr = insideHunk && newLine != null ? ` data-patch-line="${newLine}"` : "";
+      if (insideHunk) {
+        if (newLine != null) newLine += 1;
+        if (remainingOld > 0) remainingOld -= 1;
+        if (remainingNew > 0) remainingNew -= 1;
+        if (remainingOld <= 0 && remainingNew <= 0) inHunk = false;
+      }
+      sec.lines.push(`<div class="t3-patch-line"${lineAttr}>${esc || " "}</div>`);
+    }
+    return sections
+      .map((sec) => {
+        const escFile = escapeHtml(sec.file);
+        return `<div class="t3-patch-file" data-diff-file="${escFile}" data-patch-file="${escFile}">${sec.lines.join("")}</div>`;
       })
-      .join("\n");
+      .join("");
   }
 
   function clearCommitPaneDom() {
+    detailReqSeq += 1;
+    if (typeof branchDiffReqSeq === "number") branchDiffReqSeq += 1;
+    if (typeof hideGitStatPopover === "function") hideGitStatPopover();
     selectedCommitHash = null;
     selectedCommitDetail = null;
+    activeDetailJumpKey = null;
     commitPane.classList.add("hidden");
     commitMsgEl.textContent = "";
     commitMetaEl.textContent = "";
@@ -6048,9 +6995,14 @@
   }
 
   function clearGitDrawerDom() {
+    hideGitStatPopover();
     clearCommitPaneDom();
     latestGraph = null;
     lastLoadedGraphThreadId = null;
+    if (branchDiffBarEl) {
+      branchDiffBarEl.classList.add("hidden");
+      branchDiffBarEl.innerHTML = "";
+    }
     gitListEl.textContent = "";
   }
 
@@ -6180,15 +7132,19 @@
   }
 
   async function openCommitDetail(hash) {
+    hideGitStatPopover();
     if (selectedCommitHash === hash && !commitPane.classList.contains("hidden")) {
       clearCommitPaneDom();
       renderGitGraphList();
       return;
     }
+    const reqSeq = ++detailReqSeq;
+    if (typeof branchDiffReqSeq === "number") branchDiffReqSeq += 1;
     selectedCommitHash = hash;
     selectedCommitDetail = null;
-    renderGitGraphList();
+    activeDetailJumpKey = null;
     commitPane.classList.remove("hidden");
+    renderGitGraphList();
     commitMsgEl.textContent = t("loadingDetail");
     commitMetaEl.textContent = hash.slice(0, 10);
     commitBodyEl.textContent = "";
@@ -6204,13 +7160,13 @@
       const envId = fb?.environmentId || lastRemotePayload?.environmentId || "";
       const entry = (graphSnap.commits || []).find((c) => c.hash === hash) || {};
       const previewResult = await fetchRemoteCommitPreview(envId, cwd, branchSnap, threadSnap, hash);
-      if (selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap ||
+      if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap ||
           getFallbackCwd()?.environmentId !== envId || getFallbackCwd()?.cwd !== cwd ||
           (lastRemotePayload?.threadId || null) !== threadSnap || (lastRemotePayload?.branch || null) !== branchSnap) return;
       const sources = Array.isArray(previewResult?.value?.sources) ? previewResult.value.sources : [];
       const source = previewResult?.ok && sources.find((item) => item?.kind === "commit" && typeof item.headRef === "string" && item.headRef.toLowerCase() === hash.toLowerCase());
       if (source) {
-        res = { ok: true, hash, authorName: entry.author || "", authorEmail: "", message: source.commitSubject || entry.subject || "", files: (source.files || []).map((f) => ({ path: f.path, added: f.additions, deleted: f.deletions })), patch: source.diff || "", diffUnavailable: !!(source.truncated || source.patchesDeferred || previewResult.value.incomplete) };
+        res = { ok: true, hash, authorName: entry.author || "", authorEmail: "", message: source.commitSubject || entry.subject || "", files: (source.files || []).map((f) => ({ path: f.path, added: f.additions, deleted: f.deletions })), patch: source.diff || "", diffUnavailable: !!(source.truncated || source.patchesDeferred || previewResult.value.incomplete), remoteUnanalyzed: true };
       } else res = await callBackend("getRemoteCommitDetail", {
         githubRepo: graphSnap.githubRepo || null,
         hash,
@@ -6221,7 +7177,7 @@
     } else {
       res = await callBackend("getCommitDetail", getRouteHint(), hash, getFallbackCwd());
     }
-    if (selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || (lastRemotePayload?.threadId || null) !== threadSnap) return;
+    if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || (lastRemotePayload?.threadId || null) !== threadSnap) return;
     if (!res || !res.ok) {
       commitMsgEl.textContent = res?.error || t("readFail");
       return;
@@ -6231,30 +7187,229 @@
   }
 
   function renderCommitDetail(res) {
-    commitMsgEl.textContent = res.message || t("noMessage");
-    const countSuffix = res.diffUnavailable ? "" : ` · ${(res.files || []).length} ${t("filesCount")}`;
-    const emailPart = res.authorEmail ? ` <${res.authorEmail}>` : "";
-    commitMetaEl.textContent = `${res.authorName || ""}${emailPart} · ${String(res.hash || "").slice(0, 10)}${countSuffix}`;
+    const isEn = hudLang === "en";
+    const label = (key, zh, en) => {
+      const val = typeof t === "function" ? t(key) : key;
+      return val && val !== key ? val : (isEn ? en : zh);
+    };
+    const isTestPath = (filePath) => {
+      if (typeof isTestFilePath === "function") return isTestFilePath(filePath);
+      let p = String(filePath || "").trim();
+      if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
+      p = p.replace(/\\/g, "/");
+      if (!p) return false;
+      if (/\{[^{}]*? => ([^{}]*)\}/.test(p)) {
+        p = p.replace(/\{[^{}]*? => ([^{}]*)\}/g, "$1");
+      } else if (p.includes(" => ")) {
+        p = p.slice(p.lastIndexOf(" => ") + 4);
+      }
+      p = p.replace(/\/+/g, "/").replace(/^\/+/, "");
+      if (!p) return false;
+      return (
+        /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs?|e2e|cypress|playwright)\//i.test(p) ||
+        /(?:^|\/)(?:test|spec)\.[a-z0-9]+$/i.test(p) ||
+        /(?:^|\/)test_[^/]+\.[a-z0-9]+$/i.test(p) ||
+        /(?:\.|_|-)(?:test|spec|tests|specs|e2e)\.[a-z0-9]+$/i.test(p) ||
+        /(?:Test|Tests|Spec|Specs)\.(?:java|kt|swift|cs|go|rb|php)$/i.test(p)
+      );
+    };
+    const files = Array.isArray(res?.files) ? res.files : [];
+    const resolveStats = () => {
+      if (typeof resolveDiffStats === "function") return resolveDiffStats(res?.diffStats, files);
+      const raw = res?.diffStats;
+      if (raw && typeof raw === "object" && raw.total && typeof raw.total === "object") {
+        const norm = (b) => ({ added: Math.max(0, Number(b?.added) || 0), deleted: Math.max(0, Number(b?.deleted) || 0), files: Math.max(0, Number(b?.files) || 0) });
+        return { code: norm(raw.code), test: norm(raw.test), total: norm(raw.total) };
+      }
+      if (!files.length) return null;
+      const code = { added: 0, deleted: 0, files: 0 };
+      const test = { added: 0, deleted: 0, files: 0 };
+      for (const f of files) {
+        if (!f || typeof f !== "object") continue;
+        const b = f.category === "test" || (f.category !== "code" && isTestPath(f.path)) ? test : code;
+        b.added += Math.max(0, Number(f.added) || 0);
+        b.deleted += Math.max(0, Number(f.deleted) || 0);
+        b.files += 1;
+      }
+      return { code, test, total: { added: code.added + test.added, deleted: code.deleted + test.deleted, files: code.files + test.files } };
+    };
 
-    const filesHtml = (res.files || [])
-      .map(
-        (f) => `
-        <div class="t3-commit-file">
-          <span class="t3-commit-file-path" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
-          <span style="flex:none">
-            ${f.added != null ? `<span class="t3-diff-add">+${escapeHtml(f.added)}</span>` : ""}
-            ${f.deleted != null ? ` <span class="t3-diff-del">-${escapeHtml(f.deleted)}</span>` : ""}
-          </span>
-        </div>`
-      )
-      .join("");
+    if (res?.isBranchDiff) {
+      const isWorktree = res.kind === "worktree";
+      const baseRef = String(res.baseRef || "").trim();
+      const baseText = baseRef ? `${label("compareVs", "对比", "vs")} ${baseRef}` : "";
+      const fallbackTitle = isWorktree
+        ? label("worktreeChanges", "工作区改动", "Working tree")
+        : [label("branchChanges", "改动", "Changes"), baseText].filter(Boolean).join(" ");
+      commitMsgEl.textContent = res.message || fallbackTitle || t("noMessage");
+      const metaParts = [];
+      if (baseText) metaParts.push(baseText);
+      if (!res.diffUnavailable) metaParts.push(`${files.length} ${t("filesCount")}`);
+      commitMetaEl.textContent = metaParts.join(" · ");
+    } else {
+      commitMsgEl.textContent = res.message || t("noMessage");
+      const countSuffix = res.diffUnavailable ? "" : ` · ${files.length} ${t("filesCount")}`;
+      const emailPart = res.authorEmail ? ` <${res.authorEmail}>` : "";
+      commitMetaEl.textContent = `${res.authorName || ""}${emailPart} · ${String(res.hash || "").slice(0, 10)}${countSuffix}`;
+    }
+
+    const stats = resolveStats();
+    let summaryHtml = "";
+    if (stats && (stats.total.added > 0 || stats.total.deleted > 0 || stats.total.files > 0)) {
+      const codeLines = stats.code.added + stats.code.deleted;
+      const testLines = stats.test.added + stats.test.deleted;
+      const totalLines = codeLines + testLines;
+      const codePct = totalLines > 0
+        ? Math.round((codeLines / totalLines) * 100)
+        : (stats.total.files > 0 ? Math.round((stats.code.files / stats.total.files) * 100) : 0);
+      const testPct = totalLines > 0 || stats.total.files > 0 ? Math.max(0, 100 - codePct) : 0;
+      const codeLbl = label("diffCode", "代码", "Code");
+      const testLbl = label("diffTest", "测试", "Tests");
+      const totalLbl = label("diffTotal", "总计", "Total");
+      summaryHtml = `
+        <div class="t3-commit-summary-card">
+          <div class="t3-commit-summary-row">
+            <span class="t3-commit-summary-item">
+              <span class="t3-commit-summary-lbl">${escapeHtml(codeLbl)}</span>
+              <span class="t3-commit-summary-nums"><span class="t3-diff-add">+${stats.code.added}</span><span class="t3-diff-del">-${stats.code.deleted}</span></span>
+            </span>
+            <span class="t3-commit-summary-item">
+              <span class="t3-commit-summary-lbl">${escapeHtml(testLbl)}</span>
+              <span class="t3-commit-summary-nums"><span class="t3-diff-add">+${stats.test.added}</span><span class="t3-diff-del">-${stats.test.deleted}</span></span>
+            </span>
+            <span class="t3-commit-summary-item is-total">
+              <span class="t3-commit-summary-lbl">${escapeHtml(totalLbl)}</span>
+              <span class="t3-commit-summary-nums"><span class="t3-diff-add">+${stats.total.added}</span><span class="t3-diff-del">-${stats.total.deleted}</span></span>
+            </span>
+          </div>
+          <div class="t3-commit-ratio-wrap">
+            <div class="t3-commit-ratio-bar" aria-hidden="true">
+              <div class="t3-commit-ratio-code" style="width:${codePct}%"></div>
+              <div class="t3-commit-ratio-test" style="width:${testPct}%"></div>
+            </div>
+            <span class="t3-commit-ratio-meta">${escapeHtml(codeLbl)} ${codePct}% · ${escapeHtml(testLbl)} ${testPct}%</span>
+          </div>
+        </div>`;
+    }
+
+    const rawInsights = Array.isArray(res?.insights) ? res.insights : null;
+    const insightHitsByFile = new Map();
+    if (rawInsights) {
+      for (const item of rawInsights) {
+        const locs = Array.isArray(item?.locations) ? item.locations : [];
+        for (const loc of locs) {
+          const fp = String(loc?.file || "").trim();
+          if (!fp) continue;
+          insightHitsByFile.set(fp, (insightHitsByFile.get(fp) || 0) + 1);
+        }
+      }
+    }
+
+    let insightsHtml = "";
+    const panelTitle = label("codeHealth", "代码体检", "Code Health");
+    if (res?.insightsUnavailable || res?.diffUnavailable) {
+      const unavailableLbl = label(
+        "insightUnavailable",
+        "补丁未加载或已截断，代码体检不可用",
+        "Patch unavailable or truncated — code health check skipped"
+      );
+      insightsHtml = `
+        <div class="t3-insights-panel is-unavailable">
+          <div class="t3-insights-hdr">
+            <span class="t3-insights-title">${escapeHtml(panelTitle)}</span>
+          </div>
+          <div class="t3-insight-unavailable">${escapeHtml(unavailableLbl)}</div>
+        </div>`;
+    } else if (!res?.remoteUnanalyzed && (rawInsights !== null || res?.isBranchDiff)) {
+      const list = (rawInsights || []).filter((item) => item && typeof item === "object");
+      const sorted = list.slice().sort((a, b) => {
+        const rank = (x) => (x.category === "over_defensive" ? 0 : 1);
+        return rank(a) - rank(b);
+      });
+      const overLbl = label("insightOverDefensive", "过度防御", "Over-defensive");
+      const optLbl = label("insightOptimizable", "可优化", "Optimizable");
+      const cleanLbl = label("insightClean", "未检出明显过度防御或冗余信号", "No obvious over-defensive or redundant patterns");
+      const hitsUnit = label("insightHits", "项", "hits");
+      if (sorted.length === 0) {
+        insightsHtml = `
+          <div class="t3-insights-panel">
+            <div class="t3-insights-hdr">
+              <span class="t3-insights-title">${escapeHtml(panelTitle)}</span>
+              <span class="t3-insights-clean">✓ ${escapeHtml(cleanLbl)}</span>
+            </div>
+          </div>`;
+      } else {
+        const itemsHtml = sorted.map((item) => {
+          const isOver = item.category === "over_defensive";
+          const catClass = isOver ? "over-defensive" : "optimizable";
+          const catText = isOver ? overLbl : optLbl;
+          const titleText = isEn ? (item.titleEn || item.titleZh || item.id || "") : (item.titleZh || item.titleEn || item.id || "");
+          const detailText = isEn ? (item.detailEn || item.detailZh || "") : (item.detailZh || item.detailEn || "");
+          const locs = Array.isArray(item.locations) ? item.locations : [];
+          const cnt = Math.max(0, Number(item.count) || locs.length);
+          const locsHtml = locs.length
+            ? `<div class="t3-insight-locs">${locs.map((loc) => {
+                const lf = String(loc?.file || "").trim();
+                const ll = loc?.line != null && String(loc.line).trim() !== "" ? String(loc.line).trim() : "";
+                const refText = ll ? `${lf}:${ll}` : lf;
+                const snippet = String(loc?.snippet || "").trim();
+                const tip = snippet ? `${refText} — ${snippet}` : refText;
+                return `<button type="button" class="t3-insight-loc-btn" data-jump-file="${escapeHtml(lf)}" data-jump-line="${escapeHtml(ll)}" title="${escapeHtml(tip)}"><span class="t3-insight-loc-ref">${escapeHtml(refText)}</span>${snippet ? `<span class="t3-insight-loc-snippet">${escapeHtml(snippet)}</span>` : ""}</button>`;
+              }).join("")}</div>`
+            : "";
+          return `
+            <div class="t3-insight-item">
+              <div class="t3-insight-item-hdr">
+                <span class="t3-insight-tag ${catClass}">${escapeHtml(catText)}</span>
+                <span class="t3-insight-item-title" title="${escapeHtml(titleText)}">${escapeHtml(titleText)}</span>
+                ${cnt > 0 ? `<span class="t3-insight-item-cnt">×${cnt}</span>` : ""}
+              </div>
+              ${detailText ? `<div class="t3-insight-detail">${escapeHtml(detailText)}</div>` : ""}
+              ${locsHtml}
+            </div>`;
+        }).join("");
+        insightsHtml = `
+          <div class="t3-insights-panel">
+            <div class="t3-insights-hdr">
+              <span class="t3-insights-title">${escapeHtml(panelTitle)} · ${escapeHtml(overLbl)} / ${escapeHtml(optLbl)}</span>
+              <span class="t3-insights-count">${sorted.length} ${escapeHtml(hitsUnit)}</span>
+            </div>
+            <div class="t3-insights-list">${itemsHtml}</div>
+          </div>`;
+      }
+    }
+
+    const codeBadgeLbl = label("diffCode", "代码", "Code");
+    const testBadgeLbl = label("diffTest", "测试", "Tests");
+    const fileHitsUnit = label("insightHits", "项", "hits");
+    const filesHtml = files.length
+      ? `<div class="t3-commit-files">${files
+          .map((f) => {
+            const cat = f.category === "test" || f.category === "code" ? f.category : (isTestPath(f.path) ? "test" : "code");
+            const catLbl = cat === "test" ? testBadgeLbl : codeBadgeLbl;
+            const hits = f.insightCount != null ? Math.max(0, Number(f.insightCount) || 0) : (insightHitsByFile.get(String(f.path || "")) || 0);
+            return `
+              <div class="t3-commit-file" role="button" tabindex="0" data-file-path="${escapeHtml(f.path)}">
+                <span class="t3-commit-file-left">
+                  <span class="t3-file-cat-badge ${cat}">${escapeHtml(catLbl)}</span>
+                  <span class="t3-commit-file-path" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
+                </span>
+                <span class="t3-commit-file-right">
+                  ${hits > 0 ? `<span class="t3-file-insight-badge">${hits} ${escapeHtml(fileHitsUnit)}</span>` : ""}
+                  ${f.added != null ? `<span class="t3-diff-add">+${escapeHtml(f.added)}</span>` : ""}
+                  ${f.deleted != null ? `<span class="t3-diff-del">-${escapeHtml(f.deleted)}</span>` : ""}
+                </span>
+              </div>`;
+          })
+          .join("")}</div>`
+      : "";
 
     const patchHtml = res.patch
       ? `<div class="t3-patch-box">${formatColoredPatch(res.patch)}</div>`
       : "";
 
-    const notice = res.diffUnavailable ? `<div class="t3-empty-msg">${escapeHtml(hudLang === "en" ? "Diff unavailable or incomplete." : "变更详情不可用或不完整。")}</div>` : "";
-    commitBodyEl.innerHTML = notice + filesHtml + patchHtml;
+    const notice = res.diffUnavailable ? `<div class="t3-empty-msg">${escapeHtml(isEn ? "Diff unavailable or incomplete." : "变更详情不可用或不完整。")}</div>` : "";
+    commitBodyEl.innerHTML = notice + summaryHtml + insightsHtml + filesHtml + patchHtml;
   }
 
   gitListEl.addEventListener("click", (e) => {
@@ -6271,6 +7426,133 @@
     e.preventDefault();
     const hash = row.getAttribute("data-hash");
     if (hash) openCommitDetail(hash);
+  });
+
+  gitListEl.addEventListener("mouseover", (e) => {
+    const trigger = e.target.closest?.('[data-git-stat-trigger="commit"]');
+    if (!trigger) return;
+    if (trigger === activeStatPopoverTrigger) return;
+    const hash = trigger.getAttribute("data-stat-hash");
+    const entry = (latestGraph?.commits || []).find((c) => c.hash === hash);
+    if (entry?.diffStats) showGitStatPopover(trigger, entry.diffStats);
+  });
+
+  gitListEl.addEventListener("mouseout", (e) => {
+    if (!activeStatPopoverTrigger || !gitListEl.contains(activeStatPopoverTrigger)) return;
+    const related = e.relatedTarget;
+    if (!related || !activeStatPopoverTrigger.contains(related)) hideGitStatPopover();
+  });
+
+  gitListEl.addEventListener("mouseleave", hideGitStatPopover);
+  gitListEl.addEventListener("scroll", hideGitStatPopover, { passive: true });
+
+  if (branchDiffBarEl) {
+    branchDiffBarEl.addEventListener("click", (e) => {
+      const pill = e.target.closest?.(".t3-git-branch-diff-pill");
+      if (pill) openBranchDiffDetail();
+    });
+    branchDiffBarEl.addEventListener("mouseover", (e) => {
+      const trigger = e.target.closest?.('[data-git-stat-trigger="branch-diff"]');
+      if (!trigger || trigger === activeStatPopoverTrigger) return;
+      if (latestGraph?.ok && !latestGraph.isRemoteGit && !latestGraph.remoteOnly && latestGraph.branchDiff?.diffStats) {
+        showGitStatPopover(trigger, latestGraph.branchDiff.diffStats);
+      }
+    });
+    branchDiffBarEl.addEventListener("mouseout", (e) => {
+      if (!activeStatPopoverTrigger || !branchDiffBarEl.contains(activeStatPopoverTrigger)) return;
+      const related = e.relatedTarget;
+      if (!related || !activeStatPopoverTrigger.contains(related)) hideGitStatPopover();
+    });
+    branchDiffBarEl.addEventListener("mouseleave", hideGitStatPopover);
+    branchDiffBarEl.addEventListener("focusin", (e) => {
+      const trigger = e.target.closest?.('[data-git-stat-trigger="branch-diff"]');
+      if (!trigger) return;
+      if (latestGraph?.ok && !latestGraph.isRemoteGit && !latestGraph.remoteOnly && latestGraph.branchDiff?.diffStats) {
+        showGitStatPopover(trigger, latestGraph.branchDiff.diffStats);
+      }
+    });
+    branchDiffBarEl.addEventListener("focusout", (e) => {
+      if (!activeStatPopoverTrigger || !branchDiffBarEl.contains(activeStatPopoverTrigger)) return;
+      const related = e.relatedTarget;
+      if (!related || !activeStatPopoverTrigger.contains(related)) hideGitStatPopover();
+    });
+  }
+  drawer.addEventListener("mouseleave", hideGitStatPopover);
+
+  function clearPatchJumpHighlight() {
+    activeDetailJumpKey = null;
+    commitBodyEl.querySelectorAll(".is-active").forEach((el) => el.classList.remove("is-active"));
+    commitBodyEl.querySelectorAll(".is-highlighted").forEach((el) => el.classList.remove("is-highlighted"));
+    commitBodyEl.querySelectorAll(".is-line-highlighted").forEach((el) => el.classList.remove("is-line-highlighted"));
+  }
+
+  function jumpToPatchLocation(filePath, lineNum, clickedEl) {
+    const targetFile = String(filePath || "").trim();
+    const targetLine = lineNum != null && String(lineNum).trim() !== "" ? String(lineNum).trim() : "";
+    if (!targetFile) return;
+    const key = `${targetFile}:${targetLine}`;
+    if (activeDetailJumpKey === key) {
+      clearPatchJumpHighlight();
+      return;
+    }
+    clearPatchJumpHighlight();
+    activeDetailJumpKey = key;
+
+    const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/^(?:\.\/|[ab]\/)/, "");
+    const targetNorm = norm(targetFile);
+
+    if (clickedEl) clickedEl.classList.add("is-active");
+    commitBodyEl.querySelectorAll(".t3-commit-file").forEach((el) => {
+      const fp = el.getAttribute("data-file-path") || "";
+      if (fp === targetFile || norm(fp) === targetNorm) el.classList.add("is-active");
+    });
+
+    let matchedSection = null;
+    for (const sec of commitBodyEl.querySelectorAll(".t3-patch-file")) {
+      const pf = sec.getAttribute("data-diff-file") || sec.getAttribute("data-patch-file") || "";
+      if (pf === targetFile || (targetNorm && norm(pf) === targetNorm)) {
+        matchedSection = sec;
+        break;
+      }
+    }
+    if (!matchedSection) return;
+    matchedSection.classList.add("is-highlighted");
+
+    let matchedLine = null;
+    if (targetLine) {
+      for (const ln of matchedSection.querySelectorAll(".t3-patch-line")) {
+        if (ln.getAttribute("data-patch-line") === targetLine) {
+          matchedLine = ln;
+          break;
+        }
+      }
+    }
+    if (matchedLine) {
+      matchedLine.classList.add("is-line-highlighted");
+      if (typeof matchedLine.scrollIntoView === "function") matchedLine.scrollIntoView({ block: "nearest" });
+    } else if (typeof matchedSection.scrollIntoView === "function") {
+      matchedSection.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  commitBodyEl.addEventListener("click", (e) => {
+    const locBtn = e.target.closest?.(".t3-insight-loc-btn");
+    if (locBtn) {
+      jumpToPatchLocation(locBtn.getAttribute("data-jump-file"), locBtn.getAttribute("data-jump-line"), locBtn);
+      return;
+    }
+    const fileRow = e.target.closest?.(".t3-commit-file");
+    if (fileRow) {
+      jumpToPatchLocation(fileRow.getAttribute("data-file-path"), "", fileRow);
+    }
+  });
+
+  commitBodyEl.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const fileRow = e.target.closest?.(".t3-commit-file");
+    if (!fileRow) return;
+    e.preventDefault();
+    jumpToPatchLocation(fileRow.getAttribute("data-file-path"), "", fileRow);
   });
 
   document.getElementById("t3-commit-close").addEventListener("click", () => {
@@ -6357,6 +7639,14 @@
       latestStats = null;
       lastRemotePayload = null;
       lastTopbarSig = "";
+      if (typeof hideGitStatPopover === "function") hideGitStatPopover();
+      if (typeof clearCommitPaneDom === "function") clearCommitPaneDom();
+      if (typeof branchDiffReqSeq === "number") branchDiffReqSeq += 1;
+      if (typeof latestGraph !== "undefined") latestGraph = null;
+      if (typeof branchDiffBarEl !== "undefined" && branchDiffBarEl) {
+        branchDiffBarEl.classList.add("hidden");
+        branchDiffBarEl.innerHTML = "";
+      }
       renderTopbarStats({ ok: false });
     }
     try {
@@ -6433,9 +7723,15 @@
       // Sync Git Graph only if drawer is open; clear stale hidden graph when switching threads while closed
       if (routeChanged || (stats?.ok && lastLoadedGraphThreadId && stats.threadId !== lastLoadedGraphThreadId)) {
         if (drawerOpen) {
+          if (typeof hideGitStatPopover === "function") hideGitStatPopover();
           clearCommitPaneDom();
+          latestGraph = null;
+          if (branchDiffBarEl) {
+            branchDiffBarEl.classList.add("hidden");
+            branchDiffBarEl.innerHTML = "";
+          }
           refreshGitGraph(true);
-        } else if (latestGraph || gitListEl.childElementCount > 0) {
+        } else if (latestGraph || gitListEl.childElementCount > 0 || (branchDiffBarEl && !branchDiffBarEl.classList.contains("hidden"))) {
           clearGitDrawerDom();
         }
       }
@@ -6551,6 +7847,8 @@
   window.addEventListener("popstate", onRouteMaybeChanged);
   window.addEventListener("storage", onRouteMaybeChanged);
   window.addEventListener("resize", scheduleLayoutSync);
+  window.addEventListener("resize", hideGitStatPopover);
+  window.addEventListener("blur", hideGitStatPopover);
 
   let lastPickerSig = "";
   let lastPickerModelSig = "";
@@ -6796,6 +8094,8 @@
     window.removeEventListener("popstate", onRouteMaybeChanged);
     window.removeEventListener("storage", onRouteMaybeChanged);
     window.removeEventListener("resize", scheduleLayoutSync);
+    window.removeEventListener("resize", hideGitStatPopover);
+    window.removeEventListener("blur", hideGitStatPopover);
     window.removeEventListener("t3-hub-theme-change", syncHudTheme);
     window.removeEventListener("t3-hud-update-state", onExternalHudUpdateState);
     window.removeEventListener("storage", syncHudTheme);
