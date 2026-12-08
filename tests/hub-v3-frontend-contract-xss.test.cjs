@@ -3399,3 +3399,56 @@ test("composer avoidance handles multi-obstruction stepping, narrow viewport cla
   assert.equal(ui.planDock.style.transform, "translateX(-50%)");
   ui.destroy();
 });
+
+test("floating plan pill matches native Scroll-to-bottom height, typography, and exact vertical baseline without jumping on hide", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  const container = node();
+  shell.parentElement = container;
+
+  const nativeScrollBtn = node();
+  nativeScrollBtn.parentElement = container;
+  nativeScrollBtn.textContent = "滚动到底部";
+  const scrollRect = { left: 550, right: 650, top: 578, bottom: 602, width: 100, height: 24 };
+  nativeScrollBtn.getBoundingClientRect = () => scrollRect;
+  nativeScrollBtn.getClientRects = () => (nativeScrollBtn.hidden ? [] : [scrollRect]);
+
+  container.appendChild(nativeScrollBtn);
+  container.appendChild(shell);
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [nativeScrollBtn] : [shell]);
+
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+  });
+  ui.ready();
+  ui.setStyle((el) => (el === nativeScrollBtn ? { display: "inline-flex", visibility: "visible", opacity: "1", fontSize: "12px", paddingLeft: "10px", paddingRight: "10px" } : { display: "block", visibility: "visible", opacity: "1" }));
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.cache.board = { steps: [{ id: "1", text: "Align", status: "completed" }] };
+  ui.planHandle.getBoundingClientRect = () => ({ left: 0, right: 98, top: 578, bottom: 602, width: 98, height: 24 });
+
+  // 1. Alongside native Scroll-to-bottom button: exact height, padding, font-size, and bottom alignment (900 - 602 = 298px)
+  ui.placePlanHandle(true);
+  assert.equal(ui.planHandle.dataset.avoided, "left");
+  assert.equal(ui.planHandle.style.height, "24px");
+  assert.equal(ui.planHandle.style.fontSize, "12px");
+  assert.equal(ui.planHandle.style.paddingLeft, "10px");
+  assert.equal(ui.planHandle.style.paddingRight, "10px");
+  assert.equal(ui.planDock.style.bottom, "298px");
+
+  // 2. When native button hides: stays at identical height and vertical baseline (zero vertical jump) while re-centering
+  nativeScrollBtn.hidden = true;
+  ui.placePlanHandle(true);
+  assert.equal(ui.planHandle.dataset.avoided, undefined);
+  assert.equal(ui.planDock.style.transform, "translateX(-50%)");
+  assert.equal(ui.planHandle.style.height, "24px");
+  assert.equal(ui.planDock.style.bottom, "298px");
+
+  // 3. When hiding plan pill: inline metric overrides reset cleanly
+  ui.placePlanHandle(false);
+  assert.equal(ui.planHandle.style.height, "");
+  assert.equal(ui.planHandle.style.fontSize, "");
+  assert.equal(ui.planHandle.style.paddingLeft, "");
+  assert.equal(ui.planHandle.style.paddingRight, "");
+  ui.destroy();
+});
