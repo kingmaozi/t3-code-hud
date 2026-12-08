@@ -5027,6 +5027,37 @@ async function hubCall(action, payload = {}, ctx = { trustedLocalAdmin: false })
       }
       case "settings:getRule": return getHostSettingsManager().getRuleContent(payload?.host);
       case "settings:saveRule": return getHostSettingsManager().saveRuleContent(payload?.host, payload?.content, payload?.expectedContent, payload?.expectedTarget);
+      case "git:branchDiffDetail": {
+        const p = payload && typeof payload === "object" ? payload : {};
+        const rawCwd = p.cwd || p.repoPath || p.projectRoot || null;
+        const topEnv = typeof p.environmentId === "string" ? p.environmentId.trim() : "";
+        const fbObj = p.fallbackCwd && typeof p.fallbackCwd === "object" ? p.fallbackCwd : null;
+        const fbEnv =
+          fbObj && typeof fbObj.environmentId === "string" ? fbObj.environmentId.trim() : "";
+        if (topEnv && fbEnv && topEnv !== fbEnv) {
+          return { ok: false, error: "Conflicting environmentId" };
+        }
+        const effectiveEnv = topEnv || fbEnv;
+        let fb;
+        if (p.fallbackCwd !== undefined) {
+          if (effectiveEnv) {
+            const cwdVal =
+              typeof p.fallbackCwd === "string"
+                ? p.fallbackCwd
+                : typeof fbObj?.cwd === "string"
+                  ? fbObj.cwd
+                  : rawCwd;
+            fb = fbObj
+              ? { ...fbObj, cwd: cwdVal, environmentId: effectiveEnv }
+              : { cwd: cwdVal, environmentId: effectiveEnv };
+          } else {
+            fb = p.fallbackCwd;
+          }
+        } else {
+          fb = effectiveEnv ? { cwd: rawCwd, environmentId: effectiveEnv } : rawCwd;
+        }
+        return await getBranchDiffDetail(p.threadHint ?? p.threadId ?? null, p.baseRef, fb);
+      }
       default: return { ok: false, error: "unknown action: " + action };
     }
   } catch (err) {
@@ -5041,31 +5072,805 @@ async function hubCall(action, payload = {}, ctx = { trustedLocalAdmin: false })
   }
 }
 
-async function getGitGraph(threadHint, maxCommits = 90, fallbackCwd = null) {
-  if (threadHint === "__HUB_RPC__") {
-    try {
-      return await hubCall(maxCommits, fallbackCwd || {}, { trustedLocalAdmin: false });
-    } catch (err) {
-      return { ok: false, error: err?.message || String(err), ...safeErrorFields(err) };
+const TEST_FILE_PATTERNS = [
+  /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs?|e2e|cypress|playwright)\//i,
+  /(?:^|\/)(?:test|spec)\.[a-z0-9]+$/i,
+  /(?:^|\/)test_[^/]+\.[a-z0-9]+$/i,
+  /(?:\.|_|-)(?:test|spec|tests|specs|e2e)\.[a-z0-9]+$/i,
+  /(?:Test|Tests|Spec|Specs)\.(?:java|kt|swift|cs|go|rb|php)$/i,
+];
+
+const INSIGHT_SOURCE_EXT_RE =
+  /\.(?:c|m)?[jt]sx?$|\.(?:py|go|rs|java|kt|swift|rb|php|cs|cpp|c|h|sh)$/i;
+const INSIGHT_SKIP_PATH_RE =
+  /(?:^|\/)(?:package-lock\.json|dist\/|vendor\/)|\.lock$|\.min\.js$/i;
+const INSIGHT_MAX_PATTERN_LINE_LEN = 4000;
+const INSIGHT_TYPE_GUARD_RE =
+  /\btypeof\s+[\w.$]+\s*[!=]==?\s*["']|Array\.isArray\(|Number\.isFinite\(|!=\s*null|!==\s*undefined/g;
+const INSIGHT_LONG_EXCLUDE_RE = /https?:\/\/|data:|<path|#t3-/i;
+const INSIGHT_DEBUG_SKIP_DIR_RE = /(?:^|\/)(?:bin|scripts)\//i;
+const INSIGHT_DEBUG_STMT_RE =
+  /\bconsole\.(?:log|debug|trace)\s*\(|(?<![.\w$])debugger\b(?=\s*(?:;|\}|$|\/\/|\/\*))/;
+const ALLOWED_BASE_REF_RE = /^(?:HEAD|origin\/main|origin\/master|main|master)$/;
+const BRANCH_DIFF_CANDIDATES = ["origin/main", "origin/master", "main", "master"];
+
+function normalizeGitDiffPath(filePath) {
+  if (typeof filePath !== "string") return "";
+  let p = filePath.trim();
+  if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) {
+    p = p.slice(1, -1);
+  }
+  p = p.replace(/\\/g, "/");
+  if (!p) return "";
+  const braceRe = /\{[^{}]*? => ([^{}]*)\}/;
+  if (braceRe.test(p)) {
+    p = p.replace(/\{[^{}]*? => ([^{}]*)\}/g, "$1");
+  } else if (p.includes(" => ")) {
+    p = p.slice(p.lastIndexOf(" => ") + 4);
+  }
+  return p.replace(/\/+/g, "/").replace(/^\/+/, "");
+}
+
+function isTestFilePath(filePath) {
+  const norm = normalizeGitDiffPath(filePath);
+  if (!norm) return false;
+  return TEST_FILE_PATTERNS.some((re) => re.test(norm));
+}
+
+function toSafeLineCount(val) {
+  if (val === null || val === undefined || val === "" || val === "-") return 0;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+function computeDiffStats(files) {
+  const code = { added: 0, deleted: 0, files: 0 };
+  const test = { added: 0, deleted: 0, files: 0 };
+  if (Array.isArray(files)) {
+    for (const f of files) {
+      if (!f || typeof f !== "object") continue;
+      const bucket = isTestFilePath(f.path) ? test : code;
+      bucket.added += toSafeLineCount(f.added);
+      bucket.deleted += toSafeLineCount(f.deleted);
+      bucket.files += 1;
     }
   }
-  const selectedEnvironment = typeof fallbackCwd === "object" && typeof fallbackCwd?.environmentId === "string" ? fallbackCwd.environmentId.trim() : "";
-  if (selectedEnvironment) {
-    let localEnvironment = "";
-    try { localEnvironment = fs.readFileSync(path.join(T3_USERDATA, "environment-id"), "utf8").trim(); } catch {}
-    if (selectedEnvironment !== localEnvironment) return { ok: false, remoteOnly: true, remoteCwd: fallbackCwd.cwd || "(remote)", error: "Remote workspace" };
+  return {
+    code,
+    test,
+    total: {
+      added: code.added + test.added,
+      deleted: code.deleted + test.deleted,
+      files: code.files + test.files,
+    },
+  };
+}
+
+function parseNumstatLines(text) {
+  if (typeof text !== "string" || !text) return [];
+  const files = [];
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.replace(/\r$/, "");
+    if (!line.trim()) continue;
+    const tab1 = line.indexOf("\t");
+    if (tab1 === -1) continue;
+    const tab2 = line.indexOf("\t", tab1 + 1);
+    if (tab2 === -1) continue;
+    const addStr = line.slice(0, tab1);
+    const delStr = line.slice(tab1 + 1, tab2);
+    const filePath = line.slice(tab2 + 1);
+    if (!filePath) continue;
+    const added = addStr === "-" ? null : /^\d+$/.test(addStr) ? Number(addStr) : undefined;
+    const deleted = delStr === "-" ? null : /^\d+$/.test(delStr) ? Number(delStr) : undefined;
+    if (added === undefined || deleted === undefined) continue;
+    files.push({ added, deleted, path: filePath });
   }
+  return files;
+}
+
+function escapeRegExpForInsight(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function truncateInsightSnippet(content) {
+  const trimmed = String(content || "").trim();
+  return trimmed.length > 120 ? trimmed.slice(0, 117) + "..." : trimmed;
+}
+
+function isRedundantGuardLine(content) {
+  if (!/\btypeof\b/.test(content)) return false;
+  const fnMatch = content.match(/\btypeof\s+([\w.$]+)\s*===?\s*["'`]function["'`]/);
+  if (fnMatch) {
+    const expr = fnMatch[1];
+    const tail = content.slice(fnMatch.index + fnMatch[0].length);
+    const lastSeg = expr.split(".").pop();
+    if (
+      tail.includes(expr + "?.(") ||
+      (lastSeg && new RegExp("\\b" + escapeRegExpForInsight(lastSeg) + "\\?\\.\\(").test(tail))
+    ) {
+      return true;
+    }
+  }
+  if (
+    /\btypeof\s+[\w.$]+\s*[!=]==?\s*["'`]undefined["'`]/.test(content) &&
+    /[!=]==?\s*undefined\b/.test(content)
+  ) {
+    return true;
+  }
+  const primMatch = content.match(
+    /\btypeof\s+([\w.$]+)\s*===?\s*["'`](?:string|number|boolean|function)["'`]/
+  );
+  if (primMatch) {
+    const expr = primMatch[1];
+    const lastSeg = expr.split(".").pop();
+    const exprRe = escapeRegExpForInsight(expr);
+    const segRe = lastSeg ? escapeRegExpForInsight(lastSeg) : exprRe;
+    const targetPat = `(?:${exprRe}|\\b${segRe})`;
+    if (
+      new RegExp(`${targetPat}\\s*(?:\\?\\?|[!=]==?\\s*(?:null|undefined)\\b)`).test(content) ||
+      new RegExp(`\\b(?:null|undefined)\\s*[!=]==?\\s*${targetPat}`).test(content) ||
+      /\?\s*[^:?]+:\s*(?:""|''|0|false)\s*\)?\s*\?\?/.test(content)
+    ) {
+      return true;
+    }
+  }
+  // Duplicate null + undefined checks alongside typeof (e.g., typeof x === "object" && x !== null && x !== undefined)
+  if (/[!=]==?\s*null\b/.test(content) && /[!=]==?\s*undefined\b/.test(content)) {
+    return true;
+  }
+  // Stacked nullish/empty fallbacks alongside typeof (e.g., (typeof x === "string" ? x : "") ?? "" || "")
+  const fallbackOps =
+    content.match(/\?\?|\|\|\s*(?:""|''|``|null\b|undefined\b|\{\}|\[\])/g) || [];
+  return fallbackOps.length >= 2;
+}
+
+function isInsightIdentCharCode(code) {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function isInsightSpaceCharCode(code) {
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 13 ||
+    code === 10 ||
+    code === 12 ||
+    code === 11 ||
+    code === 160
+  );
+}
+
+// Pure O(n) linear scanner for single-line empty catch or multi-line open catch (zero regex backtracking)
+function inspectCatchOnLine(content) {
+  const len = content.length;
+  let searchFrom = 0;
+  let sawOpen = false;
+  while (searchFrom < len) {
+    const idx = content.indexOf("catch", searchFrom);
+    if (idx === -1) break;
+    const beforeOk = idx === 0 || !isInsightIdentCharCode(content.charCodeAt(idx - 1));
+    const afterPos = idx + 5;
+    const afterOk = afterPos >= len || !isInsightIdentCharCode(content.charCodeAt(afterPos));
+    if (!beforeOk || !afterOk) {
+      searchFrom = afterPos;
+      continue;
+    }
+
+    let pos = afterPos;
+    while (pos < len && isInsightSpaceCharCode(content.charCodeAt(pos))) pos++;
+
+    // Optional catch parameter: (...)
+    if (pos < len && content.charCodeAt(pos) === 40) {
+      pos++;
+      let depth = 1;
+      while (pos < len && depth > 0) {
+        const ch = content.charCodeAt(pos);
+        if (ch === 40) depth++;
+        else if (ch === 41) depth--;
+        pos++;
+      }
+      if (depth !== 0) {
+        searchFrom = pos;
+        continue;
+      }
+      while (pos < len && isInsightSpaceCharCode(content.charCodeAt(pos))) pos++;
+    }
+
+    // Require opening brace '{'
+    if (pos >= len || content.charCodeAt(pos) !== 123) {
+      searchFrom = pos > afterPos ? pos : afterPos;
+      continue;
+    }
+    pos++; // skip '{'
+
+    // Skip whitespace and /* ... */ or // ... comments inside '{'
+    let unclosedBlockComment = false;
+    while (pos < len) {
+      while (pos < len && isInsightSpaceCharCode(content.charCodeAt(pos))) pos++;
+      if (pos >= len) break;
+      if (content.charCodeAt(pos) === 47 && pos + 1 < len) {
+        const next = content.charCodeAt(pos + 1);
+        if (next === 47) {
+          pos = len;
+          break;
+        }
+        if (next === 42) {
+          const closeIdx = content.indexOf("*/", pos + 2);
+          if (closeIdx === -1) {
+            unclosedBlockComment = true;
+            pos = len;
+            break;
+          }
+          pos = closeIdx + 2;
+          continue;
+        }
+      }
+      break;
+    }
+
+    if (unclosedBlockComment) {
+      searchFrom = len;
+      break;
+    }
+    if (pos < len && content.charCodeAt(pos) === 125) {
+      return "empty";
+    }
+    if (pos >= len) {
+      sawOpen = true;
+      break;
+    }
+
+    searchFrom = pos;
+  }
+  return sawOpen ? "open" : null;
+}
+
+function isCommentOnlyCatchBodyLine(trimmed) {
+  if (!trimmed) return true;
+  if (trimmed.startsWith("//")) return true;
+  if (trimmed.startsWith("/*") && trimmed.endsWith("*/") && trimmed.length >= 4) {
+    return trimmed.indexOf("*/", 2) === trimmed.length - 2;
+  }
+  return false;
+}
+
+function analyzeCommitDiff(files, rawDiff) {
+  const safeFiles = Array.isArray(files) ? files : [];
+  const diffStats = computeDiffStats(safeFiles);
+  const insights = [];
+  const fileInsightCounts = {};
+
+  const recordFileHit = (filePath) => {
+    if (!filePath) return;
+    fileInsightCounts[filePath] = (fileInsightCounts[filePath] || 0) + 1;
+  };
+
+  // Parse added lines for non-test, non-skipped source files using hunk line-count state machine
+  const addedByFile = new Map();
+  if (typeof rawDiff === "string" && rawDiff) {
+    let currentFile = null;
+    let currentNewLine = 0;
+    let inHunk = false;
+    let remainingOld = 0;
+    let remainingNew = 0;
+    const lines = rawDiff.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].replace(/\r$/, "");
+      if (line.startsWith("diff --git ")) {
+        currentFile = null;
+        currentNewLine = 0;
+        inHunk = false;
+        remainingOld = 0;
+        remainingNew = 0;
+        const m =
+          line.match(/^diff --git "a\/.+?" "b\/(.+)"$/) ||
+          line.match(/^diff --git a\/.+? b\/(.+)$/);
+        if (m) currentFile = normalizeGitDiffPath(m[1]);
+        continue;
+      }
+
+      const insideActiveHunk = inHunk && (remainingOld > 0 || remainingNew > 0);
+      if (!insideActiveHunk) {
+        if (line.startsWith("--- ")) {
+          inHunk = false;
+          remainingOld = 0;
+          remainingNew = 0;
+          continue;
+        }
+        if (line.startsWith("+++ ")) {
+          inHunk = false;
+          remainingOld = 0;
+          remainingNew = 0;
+          const target = line.slice(4).split("\t")[0].trim();
+          if (target === "/dev/null") {
+            currentFile = null;
+          } else if (target.startsWith("b/")) {
+            currentFile = normalizeGitDiffPath(target.slice(2));
+          } else if (target.startsWith('"b/') && target.endsWith('"')) {
+            currentFile = normalizeGitDiffPath(target.slice(3, -1));
+          }
+          continue;
+        }
+        if (line.startsWith("@@ ")) {
+          const hm = line.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+          if (hm) {
+            remainingOld = hm[1] === undefined ? 1 : Number(hm[1]);
+            currentNewLine = Number(hm[2]) || 1;
+            remainingNew = hm[3] === undefined ? 1 : Number(hm[3]);
+            inHunk = remainingOld > 0 || remainingNew > 0;
+          }
+          continue;
+        }
+        continue;
+      }
+
+      if (line.startsWith("\\ No newline at end of file")) {
+        continue;
+      }
+      if (line.startsWith("+")) {
+        const lineNo = currentNewLine++;
+        if (remainingNew > 0) remainingNew--;
+        if (remainingOld <= 0 && remainingNew <= 0) inHunk = false;
+        if (
+          currentFile &&
+          !isTestFilePath(currentFile) &&
+          !INSIGHT_SKIP_PATH_RE.test(currentFile) &&
+          INSIGHT_SOURCE_EXT_RE.test(currentFile)
+        ) {
+          let list = addedByFile.get(currentFile);
+          if (!list) {
+            list = [];
+            addedByFile.set(currentFile, list);
+          }
+          list.push({ line: lineNo, content: line.slice(1) });
+        }
+      } else if (line.startsWith("-")) {
+        if (remainingOld > 0) remainingOld--;
+        if (remainingOld <= 0 && remainingNew <= 0) inHunk = false;
+      } else if (line.startsWith(" ")) {
+        currentNewLine++;
+        if (remainingOld > 0) remainingOld--;
+        if (remainingNew > 0) remainingNew--;
+        if (remainingOld <= 0 && remainingNew <= 0) inHunk = false;
+      } else if (line.startsWith("@@ ")) {
+        const hm = line.match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+        if (hm) {
+          remainingOld = hm[1] === undefined ? 1 : Number(hm[1]);
+          currentNewLine = Number(hm[2]) || 1;
+          remainingNew = hm[3] === undefined ? 1 : Number(hm[3]);
+          inHunk = remainingOld > 0 || remainingNew > 0;
+        }
+      }
+    }
+  }
+
+  const deepChainHits = [];
+  const emptyCatchHits = [];
+  const redundantGuardHits = [];
+  const repeatedGuardHits = [];
+  let repeatedGuardTotal = 0;
+  let repeatedGuardFiles = 0;
+  const longOrDeepHits = [];
+  const debugStmtHits = [];
+
+  for (const [file, addedLines] of addedByFile.entries()) {
+    const fileTypeGuardHits = [];
+    let fileTypeGuardCount = 0;
+    const isDebugSkippedDir = INSIGHT_DEBUG_SKIP_DIR_RE.test(file);
+
+    for (let idx = 0; idx < addedLines.length; idx++) {
+      const { line, content } = addedLines[idx];
+      const trimmed = content.trim();
+      if (!trimmed) continue;
+
+      // 7. long-or-deep-code (always evaluated before line-length cap for pattern rules)
+      if (!INSIGHT_LONG_EXCLUDE_RE.test(content)) {
+        let leadSpaces = 0;
+        let leadTabs = 0;
+        for (let k = 0; k < content.length; k++) {
+          const ch = content.charCodeAt(k);
+          if (ch === 32) leadSpaces++;
+          else if (ch === 9) leadTabs++;
+          else break;
+        }
+        if (
+          content.length > 220 ||
+          leadSpaces >= 14 ||
+          leadTabs >= 7 ||
+          leadSpaces + leadTabs * 2 >= 14
+        ) {
+          longOrDeepHits.push({ file, line, snippet: truncateInsightSnippet(content) });
+        }
+      }
+
+      if (content.length > INSIGHT_MAX_PATTERN_LINE_LEN) continue;
+
+      const isCommentOnly = /^\s*(?:\/\/|\/\*|\*|#)/.test(content);
+
+      // 1. deep-defensive-chain
+      if (!isCommentOnly) {
+        const optChainCount = (content.match(/\?\./g) || []).length;
+        const fallbackCount = (content.match(/\?\?|\|\|/g) || []).length;
+        if (optChainCount >= 4 || (optChainCount >= 2 && fallbackCount >= 2)) {
+          deepChainHits.push({ file, line, snippet: truncateInsightSnippet(content) });
+        }
+      }
+
+      // 2. empty-catch (single-line or consecutive multi-line added block, pure O(n) scan)
+      if (!isCommentOnly) {
+        const catchKind = inspectCatchOnLine(content);
+        if (catchKind === "empty") {
+          emptyCatchHits.push({ file, line, snippet: truncateInsightSnippet(content) });
+        } else if (catchKind === "open") {
+          let j = idx + 1;
+          let expectedLine = line + 1;
+          while (j < addedLines.length && addedLines[j].line === expectedLine && j <= idx + 3) {
+            const nextTrim = addedLines[j].content.trim();
+            if (nextTrim === "}" || /^\}\s*(?:finally\b|;|$)/.test(nextTrim)) {
+              emptyCatchHits.push({ file, line, snippet: truncateInsightSnippet(content) });
+              break;
+            }
+            if (isCommentOnlyCatchBodyLine(nextTrim)) {
+              j++;
+              expectedLine++;
+              continue;
+            }
+            break;
+          }
+        }
+      }
+
+      // 3. redundant-guard
+      if (!isCommentOnly && isRedundantGuardLine(content)) {
+        redundantGuardHits.push({ file, line, snippet: truncateInsightSnippet(content) });
+      }
+
+      // 4. repeated-type-guards (per-file count >= 6)
+      if (!isCommentOnly) {
+        const tgMatches = content.match(INSIGHT_TYPE_GUARD_RE);
+        if (tgMatches && tgMatches.length > 0) {
+          fileTypeGuardCount += tgMatches.length;
+          fileTypeGuardHits.push({ file, line, snippet: truncateInsightSnippet(content) });
+        }
+      }
+
+      // 8. debug-statements
+      if (!isDebugSkippedDir && !isCommentOnly && INSIGHT_DEBUG_STMT_RE.test(content)) {
+        debugStmtHits.push({ file, line, snippet: truncateInsightSnippet(content) });
+      }
+    }
+
+    if (fileTypeGuardCount >= 6) {
+      repeatedGuardFiles += 1;
+      repeatedGuardTotal += fileTypeGuardCount;
+      for (const hit of fileTypeGuardHits) {
+        repeatedGuardHits.push(hit);
+      }
+    }
+  }
+
+  if (deepChainHits.length > 0) {
+    for (const h of deepChainHits) recordFileHit(h.file);
+    insights.push({
+      id: "deep-defensive-chain",
+      category: "over_defensive",
+      severity: "warn",
+      titleZh: "深层防御链式判空",
+      titleEn: "Deep defensive optional-chaining",
+      detailZh: `发现 ${deepChainHits.length} 处单行密集 ?. / ?? / || 兜底链，建议在入口边界统一归一化数据结构。`,
+      detailEn: `Found ${deepChainHits.length} line(s) with dense ?. / ?? / || fallback chains; consider normalizing data at the boundary.`,
+      count: deepChainHits.length,
+      locations: deepChainHits.slice(0, 6),
+    });
+  }
+
+  if (emptyCatchHits.length > 0) {
+    for (const h of emptyCatchHits) recordFileHit(h.file);
+    insights.push({
+      id: "empty-catch",
+      category: "over_defensive",
+      severity: "warn",
+      titleZh: "空 catch 静默吞错",
+      titleEn: "Empty catch block swallowing errors",
+      detailZh: `发现 ${emptyCatchHits.length} 处新增空 catch 块，可能掩盖真实异常；建议记录日志或限定预期错误码。`,
+      detailEn: `Found ${emptyCatchHits.length} added empty catch block(s) that may hide failures; consider logging or narrowing expected errors.`,
+      count: emptyCatchHits.length,
+      locations: emptyCatchHits.slice(0, 6),
+    });
+  }
+
+  if (redundantGuardHits.length > 0) {
+    for (const h of redundantGuardHits) recordFileHit(h.file);
+    insights.push({
+      id: "redundant-guard",
+      category: "over_defensive",
+      severity: "warn",
+      titleZh: "冗余类型与空值守卫",
+      titleEn: "Redundant type and nullish guard",
+      detailZh: `发现 ${redundantGuardHits.length} 处单行重复 typeof / ?.() / 空值兜底叠加，可精简为单次明确校验。`,
+      detailEn: `Found ${redundantGuardHits.length} line(s) stacking redundant typeof / ?.() / nullish guards; simplify to a single clear check.`,
+      count: redundantGuardHits.length,
+      locations: redundantGuardHits.slice(0, 6),
+    });
+  }
+
+  if (repeatedGuardTotal > 0) {
+    for (const h of repeatedGuardHits) recordFileHit(h.file);
+    insights.push({
+      id: "repeated-type-guards",
+      category: "over_defensive",
+      severity: "info",
+      titleZh: "单文件高频重复类型守卫",
+      titleEn: "Repeated type guards in a single file",
+      detailZh: `${repeatedGuardFiles} 个业务文件内新增 ${repeatedGuardTotal} 处类型/空值守卫，建议抽取公共校验或依赖前置契约。`,
+      detailEn: `${repeatedGuardTotal} type/nullish guards added across ${repeatedGuardFiles} source file(s); consider centralizing validation.`,
+      count: repeatedGuardTotal,
+      locations: repeatedGuardHits.slice(0, 6),
+    });
+  }
+
+  // 5. test-heavy-ratio
+  const codeAdded = diffStats.code.added;
+  const testAdded = diffStats.test.added;
+  if (
+    (codeAdded >= 10 && testAdded >= 80 && testAdded >= codeAdded * 2) ||
+    (codeAdded === 0 && testAdded >= 150)
+  ) {
+    const testLocations = safeFiles
+      .filter((f) => f && isTestFilePath(f.path))
+      .map((f) => ({
+        file: normalizeGitDiffPath(f.path),
+        added: toSafeLineCount(f.added),
+        deleted: toSafeLineCount(f.deleted),
+      }))
+      .filter((f) => f.file && f.added > 0)
+      .sort((a, b) => b.added - a.added)
+      .map((f) => ({ file: f.file, line: null, snippet: `+${f.added} / -${f.deleted}` }));
+    for (const h of testLocations) recordFileHit(h.file);
+    const ratioStr = codeAdded > 0 ? `${(testAdded / codeAdded).toFixed(1)}x` : "∞";
+    insights.push({
+      id: "test-heavy-ratio",
+      category: "optimizable",
+      severity: "warn",
+      titleZh: "测试代码占比偏高",
+      titleEn: "High test-to-code addition ratio",
+      detailZh: `业务代码新增 ${codeAdded} 行，测试新增 ${testAdded} 行（比例 ${ratioStr}），可检查是否存在重复样板测试。`,
+      detailEn: `Added ${testAdded} test lines vs ${codeAdded} code lines (${ratioStr} ratio); check for repetitive test boilerplate.`,
+      count: Math.max(1, diffStats.test.files),
+      locations: testLocations.slice(0, 6),
+    });
+  }
+
+  // 6. large-net-growth
+  const netCodeGrowth = diffStats.code.added - diffStats.code.deleted;
+  const commitWideGrowth =
+    netCodeGrowth >= 180 && diffStats.code.deleted < diffStats.code.added * 0.12;
+  const normalizedBizFiles = safeFiles
+    .filter((f) => f && typeof f.path === "string")
+    .map((f) => {
+      const normPath = normalizeGitDiffPath(f.path);
+      return {
+        normPath,
+        isTest: isTestFilePath(f.path),
+        added: toSafeLineCount(f.added),
+        deleted: toSafeLineCount(f.deleted),
+      };
+    })
+    .filter((f) => f.normPath && !f.isTest && !INSIGHT_SKIP_PATH_RE.test(f.normPath));
+  const largeBizFiles = normalizedBizFiles
+    .filter((f) => f.added >= 150 && f.deleted <= 10)
+    .sort((a, b) => b.added - a.added);
+  if (commitWideGrowth || largeBizFiles.length > 0) {
+    const targetFiles =
+      largeBizFiles.length > 0
+        ? largeBizFiles
+        : normalizedBizFiles
+            .filter((f) => f.added - f.deleted > 0)
+            .sort((a, b) => b.added - b.deleted - (a.added - a.deleted));
+    const growthLocations = targetFiles.map((f) => ({
+      file: f.normPath,
+      line: null,
+      snippet: `+${f.added} / -${f.deleted}`,
+    }));
+    for (const h of growthLocations) recordFileHit(h.file);
+    insights.push({
+      id: "large-net-growth",
+      category: "optimizable",
+      severity: "info",
+      titleZh: "业务代码大块净增长",
+      titleEn: "Large net code growth",
+      detailZh: `业务代码净增 +${netCodeGrowth} 行（+${diffStats.code.added} / -${diffStats.code.deleted}），可评估是否能复用现有逻辑或拆分模块。`,
+      detailEn: `Net code growth of +${netCodeGrowth} lines (+${diffStats.code.added} / -${diffStats.code.deleted}); consider reusing helpers or splitting modules.`,
+      count: largeBizFiles.length > 0 ? largeBizFiles.length : 1,
+      locations: growthLocations.slice(0, 6),
+    });
+  }
+
+  // 7. long-or-deep-code
+  if (longOrDeepHits.length >= 3) {
+    for (const h of longOrDeepHits) recordFileHit(h.file);
+    insights.push({
+      id: "long-or-deep-code",
+      category: "optimizable",
+      severity: "info",
+      titleZh: "超长代码行或过深嵌套",
+      titleEn: "Long lines or deep nesting",
+      detailZh: `发现 ${longOrDeepHits.length} 处超长（>220 字符）或深层缩进代码行，建议提取早返回或辅助函数提升可读性。`,
+      detailEn: `Found ${longOrDeepHits.length} long (>220 chars) or deeply indented source line(s); consider early returns or helper extraction.`,
+      count: longOrDeepHits.length,
+      locations: longOrDeepHits.slice(0, 6),
+    });
+  }
+
+  // 8. debug-statements
+  if (debugStmtHits.length > 0) {
+    for (const h of debugStmtHits) recordFileHit(h.file);
+    insights.push({
+      id: "debug-statements",
+      category: "optimizable",
+      severity: "warn",
+      titleZh: "疑似残留调试语句",
+      titleEn: "Leftover debug statements",
+      detailZh: `在业务源码中发现 ${debugStmtHits.length} 处新增 console.log/debug/trace 或 debugger，发布前建议清理。`,
+      detailEn: `Found ${debugStmtHits.length} added console.log/debug/trace or debugger statement(s) in source code; consider removing before release.`,
+      count: debugStmtHits.length,
+      locations: debugStmtHits.slice(0, 6),
+    });
+  }
+
+  return { diffStats, insights, fileInsightCounts };
+}
+
+async function probeBranchDiff(repoPath) {
+  const deadline = Date.now() + 2500;
+  const runWithBudget = async (args) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 50) throw new Error("timeout");
+    return await execFileAsync("git", args, {
+      cwd: repoPath,
+      timeout: remaining,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+  };
+
+  let timer = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), 2500);
+    if (typeof timer.unref === "function") timer.unref();
+  });
+
+  const probe = (async () => {
+    let headSha = "";
+    try {
+      const headRes = await runWithBudget(["rev-parse", "--verify", "--quiet", "HEAD"]);
+      headSha = (headRes.stdout || "").trim();
+    } catch {
+      return null;
+    }
+    if (!headSha) return null;
+
+    let matchedBaseRef = null;
+    let matchedBaseSha = "";
+    for (const ref of BRANCH_DIFF_CANDIDATES) {
+      try {
+        const res = await runWithBudget(["rev-parse", "--verify", "--quiet", ref]);
+        const sha = (res.stdout || "").trim();
+        if (sha) {
+          matchedBaseRef = ref;
+          matchedBaseSha = sha;
+          break;
+        }
+      } catch {
+        // candidate ref does not exist; try next
+      }
+    }
+
+    if (matchedBaseRef && matchedBaseSha !== headSha) {
+      try {
+        const diffRes = await runWithBudget(["diff", "--numstat", matchedBaseRef, "--"]);
+        const stats = computeDiffStats(parseNumstatLines(diffRes.stdout || ""));
+        if (stats.total.files > 0) {
+          return { baseRef: matchedBaseRef, kind: "branch", diffStats: stats };
+        }
+      } catch {
+        // ignore and fall back to worktree diff
+      }
+    }
+
+    try {
+      const wtRes = await runWithBudget(["diff", "--numstat", "HEAD", "--"]);
+      const wtStats = computeDiffStats(parseNumstatLines(wtRes.stdout || ""));
+      if (wtStats.total.files > 0) {
+        return { baseRef: "HEAD", kind: "worktree", diffStats: wtStats };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  })().catch(() => null);
+
+  try {
+    return await Promise.race([probe, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function extractRouteEnvironmentId(threadHint) {
+  if (typeof threadHint !== "string" || !threadHint.trim()) return "";
+  const route = normalizeT3RouteHint(threadHint);
+  if (!route) return "";
+  const scopedMatch = route.match(/^\/_t3_env_\/([^/]+)\//i);
+  if (scopedMatch) {
+    try {
+      const env = decodeURIComponent(scopedMatch[1]).trim();
+      const rest = route.slice(scopedMatch[0].length);
+      const isProjectDraft =
+        /^(?:projects?|workspaces?)$/i.test(env) &&
+        /^[^/]+\/(?:new|draft)(?:\/|$)/i.test(rest);
+      if (env && !isProjectDraft) return env;
+    } catch {
+      return "";
+    }
+  }
+  const uuidMatch = route.match(
+    /^\/?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//i
+  );
+  if (uuidMatch) return uuidMatch[1];
+  return "";
+}
+
+async function resolveGitRepoPath(threadHint, fallbackCwd = null) {
+  const fbCwd =
+    typeof fallbackCwd === "string"
+      ? fallbackCwd
+      : typeof fallbackCwd?.cwd === "string"
+        ? fallbackCwd.cwd
+        : null;
+  const selectedEnvironment =
+    typeof fallbackCwd === "object" && typeof fallbackCwd?.environmentId === "string"
+      ? fallbackCwd.environmentId.trim()
+      : "";
+  let localEnvironment = "";
+  try {
+    localEnvironment = fs.readFileSync(path.join(T3_USERDATA, "environment-id"), "utf8").trim();
+  } catch {}
+
+  if (
+    selectedEnvironment &&
+    (!localEnvironment || selectedEnvironment.toLowerCase() !== localEnvironment.toLowerCase())
+  ) {
+    return {
+      ok: false,
+      remoteOnly: true,
+      remoteCwd: fbCwd || "(remote)",
+      error: "Remote workspace",
+    };
+  }
+
+  const routeEnv = extractRouteEnvironmentId(threadHint);
+  if (
+    routeEnv &&
+    (!localEnvironment || routeEnv.toLowerCase() !== localEnvironment.toLowerCase())
+  ) {
+    return {
+      ok: false,
+      remoteOnly: true,
+      remoteCwd: fbCwd || "(remote)",
+      error: "Remote workspace",
+    };
+  }
+
   const stats = getThreadStats(threadHint);
   let repoPath = stats?.repoPath || null;
 
   if (!repoPath && fallbackCwd) {
-    const fbCwd = typeof fallbackCwd === "string" ? fallbackCwd : typeof fallbackCwd?.cwd === "string" ? fallbackCwd.cwd : null;
-    const fbEnvId = typeof fallbackCwd === "object" && typeof fallbackCwd?.environmentId === "string" ? fallbackCwd.environmentId.trim() : "";
-    let localEnvId = "";
-    try { localEnvId = fs.readFileSync(path.join(T3_USERDATA, "environment-id"), "utf8").trim(); } catch {}
-    if (fbEnvId && (!localEnvId || fbEnvId !== localEnvId)) {
-      return { ok: false, remoteOnly: true, remoteCwd: fbCwd || "(remote)", error: "Remote workspace" };
-    }
     if (fbCwd) {
       if (fs.existsSync(fbCwd)) {
         repoPath = fbCwd;
@@ -5102,28 +5907,59 @@ async function getGitGraph(threadHint, maxCommits = 90, fallbackCwd = null) {
     return { ok: false, repoPath, error: "当前项目目录尚未初始化 Git 仓库" };
   }
 
+  return { ok: true, repoPath, stats };
+}
+
+async function getGitGraph(threadHint, maxCommits = 90, fallbackCwd = null) {
+  if (threadHint === "__HUB_RPC__") {
+    try {
+      return await hubCall(maxCommits, fallbackCwd || {}, { trustedLocalAdmin: false });
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err), ...safeErrorFields(err) };
+    }
+  }
+  const repoInfo = await resolveGitRepoPath(threadHint, fallbackCwd);
+  if (!repoInfo.ok) {
+    return repoInfo;
+  }
+  const { repoPath, stats } = repoInfo;
+
   try {
     const limit = Math.min(Math.max(Number(maxCommits) || 100, 20), 250);
     const sep = "\x1f";
     const recSep = "\x1e";
-    const format = `%H${sep}%h${sep}%P${sep}%D${sep}%an${sep}%ar${sep}%ct${sep}%s${recSep}`;
+    const format = `${recSep}%H${sep}%h${sep}%P${sep}%D${sep}%an${sep}%ar${sep}%ct${sep}%s${sep}`;
 
-    const [logRes, statusRes, branchRes] = await Promise.all([
-      execFileAsync(
-        "git",
-        [
-          "log",
-          "--branches",
-          "--remotes",
-          "--tags",
-          "HEAD",
-          "--topo-order",
-          `-n`,
-          String(limit),
-          `--pretty=format:${format}`,
-        ],
-        { cwd: repoPath, timeout: 6000, maxBuffer: 6 * 1024 * 1024 }
-      ),
+    const baseLogArgs = [
+      "log",
+      "--branches",
+      "--remotes",
+      "--tags",
+      "HEAD",
+      "--topo-order",
+    ];
+    const logFormatArgs = [`-n`, String(limit), `--pretty=format:${format}`];
+
+    let statsDegraded = false;
+    const fetchLog = async () => {
+      try {
+        return await execFileAsync(
+          "git",
+          [...baseLogArgs, "--numstat", ...logFormatArgs],
+          { cwd: repoPath, timeout: 6000, maxBuffer: 12 * 1024 * 1024 }
+        );
+      } catch {
+        statsDegraded = true;
+        return await execFileAsync(
+          "git",
+          [...baseLogArgs, ...logFormatArgs],
+          { cwd: repoPath, timeout: 5000, maxBuffer: 4 * 1024 * 1024 }
+        );
+      }
+    };
+
+    const [logRes, statusRes, branchRes, branchDiff] = await Promise.all([
+      fetchLog(),
       execFileAsync("git", ["status", "--porcelain"], {
         cwd: repoPath,
         timeout: 4000,
@@ -5134,6 +5970,7 @@ async function getGitGraph(threadHint, maxCommits = 90, fallbackCwd = null) {
         timeout: 3000,
         maxBuffer: 2 * 1024 * 1024,
       }).catch(() => ({ stdout: "" })),
+      probeBranchDiff(repoPath).catch(() => null),
     ]);
 
     const statusLines = (statusRes.stdout || "").split("\n").filter(Boolean);
@@ -5151,21 +5988,27 @@ async function getGitGraph(threadHint, maxCommits = 90, fallbackCwd = null) {
 
     const rawRecords = (logRes.stdout || "")
       .split(recSep)
-      .map((s) => s.trim())
-      .filter(Boolean);
+      .filter((s) => s && s.trim());
 
     const parsedCommits = rawRecords.map((rec) => {
-      const [hash, shortHash, parentsRaw, decorateRaw, author, relTime, unixTs, subject] =
-        rec.split(sep);
+      const parts = rec.split(sep);
+      const [hash, shortHash, parentsRaw, decorateRaw, author, relTime, unixTs, subject] = parts;
+      let diffStats = null;
+      if (!statsDegraded) {
+        const numstatTail = parts.length > 8 ? parts.slice(8).join(sep) : "";
+        const commitStats = computeDiffStats(parseNumstatLines(numstatTail));
+        if (commitStats.total.files > 0) diffStats = commitStats;
+      }
       return {
-        hash,
-        shortHash,
+        hash: (hash || "").trim(),
+        shortHash: (shortHash || "").trim(),
         parents: (parentsRaw || "").split(" ").filter(Boolean),
         refs: parseRefs(decorateRaw),
         author: author || "",
         relTime: relTime || "",
         timestamp: Number(unixTs) || 0,
         subject: subject || "(no message)",
+        diffStats,
       };
     });
 
@@ -5185,6 +6028,8 @@ async function getGitGraph(threadHint, maxCommits = 90, fallbackCwd = null) {
         modified,
         untracked,
       },
+      branchDiff: branchDiff || null,
+      ...(statsDegraded ? { statsDegraded: true } : {}),
       maxLanes,
       commits,
     };
@@ -5201,13 +6046,13 @@ async function getCommitDetail(threadHint, commitHash, fallbackCwd = null) {
   if (!commitHash || !/^[0-9a-f]{6,40}$/i.test(commitHash)) {
     return { ok: false, error: "非法 Commit SHA" };
   }
-  const graphInfo = await getGitGraph(threadHint, 20, fallbackCwd);
-  if (!graphInfo.ok || !graphInfo.repoPath) {
+  const repoInfo = await resolveGitRepoPath(threadHint, fallbackCwd);
+  if (!repoInfo.ok || !repoInfo.repoPath) {
     return {
       ok: false,
-      remoteOnly: Boolean(graphInfo.remoteOnly),
-      remoteCwd: graphInfo.remoteCwd || (typeof fallbackCwd === "string" ? fallbackCwd : fallbackCwd?.cwd) || null,
-      error: graphInfo.error || "找不到仓库路径",
+      remoteOnly: Boolean(repoInfo.remoteOnly),
+      remoteCwd: repoInfo.remoteCwd || (typeof fallbackCwd === "string" ? fallbackCwd : fallbackCwd?.cwd) || null,
+      error: repoInfo.error || "找不到仓库路径",
     };
   }
 
@@ -5216,41 +6061,45 @@ async function getCommitDetail(threadHint, commitHash, fallbackCwd = null) {
       execFileAsync(
         "git",
         ["show", "-s", "--format=%H%x1f%an%x1f%ae%x1f%ai%x1f%B", commitHash],
-        { cwd: graphInfo.repoPath, timeout: 4000, maxBuffer: 2 * 1024 * 1024 }
+        { cwd: repoInfo.repoPath, timeout: 4000, maxBuffer: 2 * 1024 * 1024 }
       ),
       execFileAsync("git", ["show", "--numstat", "--format=", commitHash], {
-        cwd: graphInfo.repoPath,
+        cwd: repoInfo.repoPath,
         timeout: 4000,
         maxBuffer: 2 * 1024 * 1024,
       }),
       execFileAsync("git", ["show", "--unified=2", "--format=", commitHash], {
-        cwd: graphInfo.repoPath,
+        cwd: repoInfo.repoPath,
         timeout: 5000,
         maxBuffer: 4 * 1024 * 1024,
-      }).catch(() => ({ stdout: "" })),
+      }).catch((err) => ({ stdout: "", failed: true, error: err?.message || "diff_unavailable" })),
     ]);
 
     const [fullHash, authorName, authorEmail, authorDate, fullMsg] = (metaRes.stdout || "").split(
       "\x1f"
     );
 
-    const files = (statRes.stdout || "")
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .slice(0, 80)
-      .map((line) => {
-        const [add, del, ...rest] = line.split("\t");
-        return {
-          added: add === "-" ? null : Number(add) || 0,
-          deleted: del === "-" ? null : Number(del) || 0,
-          path: rest.join("\t"),
-        };
-      });
+    const allFiles = parseNumstatLines(statRes.stdout || "");
+    const patchFailed = Boolean(diffRes?.failed);
+    const rawDiff = patchFailed ? "" : diffRes?.stdout || "";
+    const { diffStats, insights, fileInsightCounts } = patchFailed
+      ? { diffStats: computeDiffStats(allFiles), insights: [], fileInsightCounts: {} }
+      : analyzeCommitDiff(allFiles, rawDiff);
 
-    const rawDiff = diffRes.stdout || "";
-    const truncatedDiff =
-      rawDiff.length > 36000 ? rawDiff.slice(0, 36000) + "\n\n... (Diff 已截断)" : rawDiff;
+    const files = allFiles.slice(0, 80).map((f) => {
+      const norm = normalizeGitDiffPath(f.path);
+      return {
+        ...f,
+        category: isTestFilePath(f.path) ? "test" : "code",
+        insightCount: patchFailed ? 0 : fileInsightCounts[norm] || fileInsightCounts[f.path] || 0,
+      };
+    });
+
+    const truncatedDiff = patchFailed
+      ? ""
+      : rawDiff.length > 36000
+        ? rawDiff.slice(0, 36000) + "\n\n... (Diff 已截断)"
+        : rawDiff;
 
     return {
       ok: true,
@@ -5260,10 +6109,108 @@ async function getCommitDetail(threadHint, commitHash, fallbackCwd = null) {
       authorDate: (authorDate || "").trim(),
       message: (fullMsg || "").trim(),
       files,
+      diffStats,
+      insights,
       patch: truncatedDiff,
+      ...(patchFailed
+        ? {
+            diffUnavailable: true,
+            insightsUnavailable: true,
+            patchError: diffRes.error || "diff_unavailable",
+          }
+        : {}),
     };
   } catch (err) {
     return { ok: false, error: err?.message || "读取提交详情失败" };
+  }
+}
+
+async function getBranchDiffDetail(threadHint, baseRef, fallbackCwd = null) {
+  if (typeof baseRef !== "string" || !ALLOWED_BASE_REF_RE.test(baseRef)) {
+    return { ok: false, error: "非法基线引用 baseRef" };
+  }
+  const repoInfo = await resolveGitRepoPath(threadHint, fallbackCwd);
+  if (!repoInfo.ok || !repoInfo.repoPath) {
+    return {
+      ok: false,
+      remoteOnly: Boolean(repoInfo.remoteOnly),
+      remoteCwd:
+        repoInfo.remoteCwd ||
+        (typeof fallbackCwd === "string" ? fallbackCwd : fallbackCwd?.cwd) ||
+        null,
+      error: repoInfo.error || "找不到仓库路径",
+    };
+  }
+
+  try {
+    const [statRes, diffRes, branchRes] = await Promise.all([
+      execFileAsync("git", ["diff", "--numstat", baseRef, "--"], {
+        cwd: repoInfo.repoPath,
+        timeout: 4000,
+        maxBuffer: 2 * 1024 * 1024,
+      }),
+      execFileAsync("git", ["diff", "--unified=2", baseRef, "--"], {
+        cwd: repoInfo.repoPath,
+        timeout: 5000,
+        maxBuffer: 4 * 1024 * 1024,
+      }).catch((err) => ({ stdout: "", failed: true, error: err?.message || "diff_unavailable" })),
+      execFileAsync("git", ["branch", "--show-current"], {
+        cwd: repoInfo.repoPath,
+        timeout: 3000,
+        maxBuffer: 2 * 1024 * 1024,
+      }).catch(() => ({ stdout: "" })),
+    ]);
+
+    const allFiles = parseNumstatLines(statRes.stdout || "");
+    const patchFailed = Boolean(diffRes?.failed);
+    const rawDiff = patchFailed ? "" : diffRes?.stdout || "";
+    const { diffStats, insights, fileInsightCounts } = patchFailed
+      ? { diffStats: computeDiffStats(allFiles), insights: [], fileInsightCounts: {} }
+      : analyzeCommitDiff(allFiles, rawDiff);
+
+    const files = allFiles.slice(0, 80).map((f) => {
+      const norm = normalizeGitDiffPath(f.path);
+      return {
+        ...f,
+        category: isTestFilePath(f.path) ? "test" : "code",
+        insightCount: patchFailed ? 0 : fileInsightCounts[norm] || fileInsightCounts[f.path] || 0,
+      };
+    });
+
+    const truncatedDiff = patchFailed
+      ? ""
+      : rawDiff.length > 36000
+        ? rawDiff.slice(0, 36000) + "\n\n... (Diff 已截断)"
+        : rawDiff;
+    const branchLabel = (branchRes.stdout || "").trim() || repoInfo.stats?.branch || "HEAD";
+    const message =
+      baseRef === "HEAD"
+        ? `工作区未提交改动 (${branchLabel} vs HEAD)`
+        : `分支累计改动 (${branchLabel} vs ${baseRef})`;
+
+    return {
+      ok: true,
+      hash: baseRef,
+      isBranchDiff: true,
+      baseRef,
+      authorName: "",
+      authorEmail: "",
+      authorDate: "",
+      message,
+      files,
+      diffStats,
+      insights,
+      patch: truncatedDiff,
+      ...(patchFailed
+        ? {
+            diffUnavailable: true,
+            insightsUnavailable: true,
+            patchError: diffRes.error || "diff_unavailable",
+          }
+        : {}),
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || "读取分支差异详情失败" };
   }
 }
 
@@ -5782,8 +6729,13 @@ module.exports = {
   priceRemoteProjection,
   mergeToolIntervals,
   subtractToolWait,
+  resolveGitRepoPath,
   getGitGraph,
   getCommitDetail,
+  getBranchDiffDetail,
+  isTestFilePath,
+  computeDiffStats,
+  analyzeCommitDiff,
   getRemoteGitGraph,
   getRemoteCommitDetail,
   getConfig,
