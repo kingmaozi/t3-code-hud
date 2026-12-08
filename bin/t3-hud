@@ -314,6 +314,19 @@ do_reload() {
       const base = fs.readFileSync(fs.existsSync(basePath) ? basePath : ruiPath, "utf8");
       let drawer = "";
       try { drawer = fs.readFileSync(path.join(pluginDir, "hub-drawer-ui.js"), "utf8"); } catch {}
+      try {
+        const hostModPath = path.join(pluginDir, "hub-plugin-host.cjs");
+        if (fs.existsSync(hostModPath)) {
+          const { createHubPluginHost } = require(hostModPath);
+          const pluginHost = createHubPluginHost({ bundledPluginsDir: path.join(pluginDir, "plugins") });
+          const pluginScripts = pluginHost.getEnabledPluginUiScripts();
+          for (const ps of pluginScripts) {
+            if (ps && typeof ps.code === "string" && ps.code) {
+              drawer += `\n;(function(){try{\n${ps.code}\n}catch(e){console.error("[t3-hub-plugin]",${JSON.stringify(ps.id)},e);}})();\n`;
+            }
+          }
+        }
+      } catch {}
       const assembled = assembleRenderer(base, drawer, { version: readInstalledVersion(pluginDir), bridge });
       const tempDir = fs.mkdtempSync(path.join(pluginDir, ".t3-hud-reload-"));
       try {

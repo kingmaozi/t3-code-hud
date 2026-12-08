@@ -115,6 +115,26 @@ function allowedOrigin(origin) {
   return null;
 }
 
+function extractSafeErrorFields(err) {
+  if (!err || typeof err !== "object") return {};
+  const out = {};
+  if (typeof err.code === "string" && err.code) out.code = err.code;
+  if (typeof err.retryable === "boolean") out.retryable = err.retryable;
+  if (typeof err.partial === "boolean") out.partial = err.partial;
+  if (Array.isArray(err.syncedFiles)) out.syncedFiles = err.syncedFiles.filter((f) => typeof f === "string");
+  if (Array.isArray(err.failedFiles)) out.failedFiles = err.failedFiles.filter((f) => typeof f === "string");
+  if (Array.isArray(err.failures)) {
+    out.failures = err.failures
+      .filter((item) => item && typeof item === "object")
+      .map((item) => ({
+        ...(typeof item.file === "string" ? { file: item.file } : {}),
+        ...(typeof item.code === "string" ? { code: item.code } : {}),
+        ...(typeof item.message === "string" ? { message: item.message } : {}),
+      }));
+  }
+  return out;
+}
+
 const server = http.createServer((req, res) => {
   const reqOrigin = req.headers.origin || "";
   const cors = reqOrigin ? allowedOrigin(reqOrigin) : strippedDesktopOrigin();
@@ -170,7 +190,7 @@ const server = http.createServer((req, res) => {
       }
       if (req.method === "POST" && req.url === "/hub-rpc") {
         const { action, payload } = JSON.parse(body || "{}");
-        const out = await backend.hubCall(action, payload || {});
+        const out = await backend.hubCall(action, payload || {}, { trustedLocalAdmin: false });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(out));
         return;
@@ -178,8 +198,11 @@ const server = http.createServer((req, res) => {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "Not found" }));
     } catch (err) {
+      const extra = typeof backend?.safeErrorFields === "function"
+        ? backend.safeErrorFields(err)
+        : extractSafeErrorFields(err);
       res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: err?.message || String(err) }));
+      res.end(JSON.stringify({ ok: false, error: err?.message || String(err), ...extra }));
     }
   });
 });

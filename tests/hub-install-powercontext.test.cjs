@@ -69,6 +69,7 @@ ps() {
   const env = {
     HOME: profile, PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
     BASH_ENV: shellHook, T3_APP_PATH: app, T3_TEST_JS: process.execPath,
+    T3_HUD_SKIP_LAUNCHCTL: "1",
     T3_TEST_FAIL_LAUNCHER: String(Number(failLauncher)),
     T3_TEST_CHECK_INSTALL_LOCK: String(Number(checkInstallLock)),
   };

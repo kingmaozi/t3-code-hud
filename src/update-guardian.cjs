@@ -299,6 +299,8 @@ function createGuardianManager({
 
   const runLaunchctl = (args) => {
     if (typeof launchctl === "function") return launchctl(args);
+    if (process.env.T3_HUD_SKIP_LAUNCHCTL === "1") return { ok: false, error: "launchctl_skipped" };
+    if (path.resolve(homeDir) !== path.resolve(os.homedir())) return { ok: false, error: "launchctl_isolated_home" };
     if (process.platform !== "darwin") return { ok: false, error: "unsupported_platform" };
     const r = spawnSync("/bin/launchctl", args, { encoding: "utf8", timeout: 4000 });
     return { ok: r.status === 0, status: r.status, stdout: r.stdout || "", stderr: r.stderr || "" };
@@ -480,7 +482,9 @@ function defaultSpawnBootstrap({ runtime, bootstrapPath, childEnv, timeoutMs = 3
 
 async function evaluateAndHandoff({
   homeDir = os.homedir(),
-  pluginDir = process.env.T3_HUD_DIR || path.join(homeDir, ".t3", "hud-plugin"),
+  pluginDir = (path.resolve(homeDir) === path.resolve(os.homedir()) && process.env.T3_HUD_DIR)
+    ? process.env.T3_HUD_DIR
+    : path.join(homeDir, ".t3", "hud-plugin"),
   coldBootMaxAgeSec = COLD_BOOT_MAX_AGE_SEC,
   hudColdWaitMs = 2500,
   quitPollIntervalMs = 200,

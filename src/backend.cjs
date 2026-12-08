@@ -3,19 +3,16 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const http = require("node:http");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { StringDecoder } = require("node:string_decoder");
 const { DatabaseSync } = require("node:sqlite");
 const hubSkills = require("./hub-skills.cjs");
 const mcpRouter = require("./mcp-router.cjs");
-const memoryVault = require("./memory-vault.cjs");
-const { createMemoryAccessManager } = require("./hub-memory-access.cjs");
-const embedManager = require("./embed-manager.cjs");
 const hubSubagents = require("./hub-subagents.cjs");
 const hubPlugins = require("./hub-plugins.cjs");
 const hubHooks = require("./hub-hooks.cjs");
-const hubMemoryConnections = require("./hub-memory-connections.cjs");
 const hubTaskBoard = require("./hub-task-board.cjs");
 const { createArtifactAccess } = require("./hub-artifact-access.cjs");
 const { createProviderResourcesManager } = require("./hub-provider-resources.cjs");
@@ -25,6 +22,7 @@ const hubHostSettings = require("./hub-host-settings.cjs");
 const { createHudUpdater, sha256 } = require("./hub-update.cjs");
 const { readInstalledVersion } = require("./hud-release.cjs");
 const { createDreamScheduler, beginDreamRun } = require("./hub-dream-scheduler.cjs");
+const { isPidAlive, readRegularFileNoFollow } = require("./hud-runtime.cjs");
 
 let _modelRates = null;
 try {
@@ -159,44 +157,446 @@ function isTestEnv() {
   return !!(process.env.NODE_ENV === "test" || process.env.T3_HUB_TEST || process.env.UNDER_TEST);
 }
 
+function createUnavailablePluginHostStub(hubDir) {
+  const fail = () => ({ ok: false, error: "plugin_host_unavailable", code: "PLUGIN_HOST_UNAVAILABLE" });
+  return {
+    unavailable: true,
+    hubDir,
+    stateFile: path.join(hubDir, "installed-plugins.json"),
+    pluginsDir: path.join(hubDir, "plugins"),
+    bundledPluginsDirs: [],
+    checkPluginGuard: (id) => ({ allowed: true, ok: true, stateStatus: "unavailable", pluginId: id }),
+    getStateStatus: fail,
+    getPluginState: fail,
+    isOfficialBundledPlugin: fail,
+    isTrustedForCdpInject: fail,
+    verifyCdpInjectPlugin: fail,
+    listPlugins: fail,
+    installPlugin: fail,
+    setPluginEnabled: fail,
+    uninstallPlugin: fail,
+    isPluginEnabled: fail,
+    isExplicitlyDisabled: fail,
+    getEnabledPluginUiScripts: fail,
+    getPluginUiScript: fail,
+  };
+}
+
+let _hubPluginHost = null;
+let _hubPluginHostKey = "";
+function getHubPluginHost() {
+  const homeDir = process.env.HOME || os.homedir();
+  const hubDir = process.env.T3_HUB_DIR || path.join(homeDir, ".t3", "hub");
+  const hudDir = process.env.T3_HUD_DIR || path.join(homeDir, ".t3", "hud-plugin");
+  const key = `${homeDir}\0${hubDir}\0${hudDir}`;
+  if (_hubPluginHost && _hubPluginHostKey === key) return _hubPluginHost;
+  let mod = null;
+  try {
+    mod = require("./hub-plugin-host.cjs");
+  } catch (e) {
+    if (!e || e.code !== "MODULE_NOT_FOUND" || !String(e.message || "").includes("hub-plugin-host")) throw e;
+  }
+  if (!mod || typeof mod.createHubPluginHost !== "function") {
+    _hubPluginHost = createUnavailablePluginHostStub(hubDir);
+    _hubPluginHostKey = key;
+    return _hubPluginHost;
+  }
+  _hubPluginHost = mod.createHubPluginHost({
+    homeDir,
+    hubDir,
+    bundledPluginsDirs: [
+      path.join(hudDir, "plugins"),
+      path.resolve(__dirname, "plugins"),
+      path.resolve(__dirname, "..", "plugins"),
+    ],
+  });
+  _hubPluginHostKey = key;
+  return _hubPluginHost;
+}
+
+function safeErrorFields(err) {
+  if (!err || typeof err !== "object") return {};
+  const out = {};
+  if (typeof err.code === "string" && err.code) out.code = err.code;
+  if (typeof err.retryable === "boolean") out.retryable = err.retryable;
+  if (typeof err.partial === "boolean") out.partial = err.partial;
+  if (Array.isArray(err.syncedFiles)) {
+    out.syncedFiles = err.syncedFiles.filter((f) => typeof f === "string");
+  }
+  if (Array.isArray(err.failedFiles)) {
+    out.failedFiles = err.failedFiles.filter((f) => typeof f === "string");
+  }
+  if (Array.isArray(err.failures)) {
+    out.failures = err.failures
+      .filter((item) => item && typeof item === "object")
+      .map((item) => ({
+        ...(typeof item.file === "string" ? { file: item.file } : {}),
+        ...(typeof item.code === "string" ? { code: item.code } : {}),
+        ...(typeof item.message === "string" ? { message: item.message } : {}),
+      }));
+  }
+  return out;
+}
+
+const _providerResourcesManagers = new Map();
+function getProviderResourcesManager() {
+  const homeDir = path.resolve(process.env.HOME || os.homedir());
+  const xdgConfigHome = process.env.XDG_CONFIG_HOME ? path.resolve(process.env.XDG_CONFIG_HOME) : "";
+  const xdgDataHome = process.env.XDG_DATA_HOME ? path.resolve(process.env.XDG_DATA_HOME) : "";
+  const key = `${homeDir}\0${xdgConfigHome}\0${xdgDataHome}`;
+  let mgr = _providerResourcesManagers.get(key);
+  if (!mgr) {
+    if (_providerResourcesManagers.size >= 16) {
+      const oldestKey = _providerResourcesManagers.keys().next().value;
+      _providerResourcesManagers.delete(oldestKey);
+    }
+    mgr = createProviderResourcesManager({
+      homeDir,
+      ...(xdgConfigHome ? { xdgConfigHome } : {}),
+      ...(xdgDataHome ? { xdgDataHome } : {}),
+    });
+    _providerResourcesManagers.set(key, mgr);
+  }
+  return mgr;
+}
+
+function postCdpPluginEndpoint(url, adminToken, endpointPath, bodyObj, timeoutMs = 2500) {
+  return new Promise((resolve) => {
+    let parsedUrl;
+    try { parsedUrl = new URL(endpointPath, url); } catch {
+      resolve({ ok: false, statusCode: null, injected: false, mounted: false, unmounted: false, aborted: null, error: "invalid_cdp_url", targets: [] });
+      return;
+    }
+    const body = JSON.stringify(bodyObj || {});
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const req = http.request({
+      hostname: parsedUrl.hostname,
+      port: parsedUrl.port,
+      path: parsedUrl.pathname,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        "X-T3-Hud-Token": adminToken,
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      let raw = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => { raw += chunk; });
+      res.on("end", () => {
+        let parsed = null;
+        try { parsed = JSON.parse(raw || "{}"); } catch {}
+        const targets = Array.isArray(parsed?.targets) ? parsed.targets : [];
+        if (res.statusCode !== 200) {
+          if (
+            res.statusCode === 404 &&
+            parsed?.error !== "plugin_ui_not_found" &&
+            parsed?.error !== "target_not_found"
+          ) {
+            finish({
+              ok: true,
+              statusCode: 404,
+              hotReload: "restart_required",
+              injected: false,
+              mounted: null,
+              unmounted: false,
+              aborted: null,
+              error: null,
+              injectError: null,
+              targets: [],
+            });
+            return;
+          }
+          const detail = parsed?.error || parsed?.code || `http_${res.statusCode}`;
+          finish({
+            ok: false,
+            statusCode: res.statusCode,
+            injected: false,
+            mounted: false,
+            unmounted: false,
+            aborted: parsed?.aborted || null,
+            error: `http_${res.statusCode}:${detail}`,
+            targets,
+          });
+          return;
+        }
+        if (!parsed || typeof parsed !== "object") {
+          finish({ ok: false, statusCode: 200, injected: false, mounted: false, unmounted: false, aborted: null, error: "invalid_cdp_response", targets: [] });
+          return;
+        }
+        const injected = parsed.injected === true || targets.some((t) => t && t.injected === true);
+        const mounted = targets.length > 0 ? targets.every((t) => t && t.mounted === true) : parsed.mounted === true;
+        const unmounted = parsed.unmounted === true || targets.some((t) => t && t.unmounted === true);
+        const errMsg = parsed.error || parsed.aborted || targets.find((t) => t && t.error)?.error || (parsed.ok === false ? "cdp_plugin_action_failed" : null);
+        finish({
+          ok: parsed.ok === true && !errMsg,
+          statusCode: 200,
+          injected,
+          mounted,
+          unmounted,
+          aborted: parsed.aborted || null,
+          error: errMsg,
+          targets,
+        });
+      });
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      finish({ ok: false, statusCode: null, injected: false, mounted: false, unmounted: false, aborted: null, error: "cdp_timeout", targets: [] });
+    });
+    req.on("error", (err) => {
+      finish({ ok: false, statusCode: null, injected: false, mounted: false, unmounted: false, aborted: null, error: `cdp_error:${err?.code || err?.message || "network"}`, targets: [] });
+    });
+    req.end(body);
+  });
+}
+
+function discoverLiveCdpHosts(opts = {}) {
+  const homeDir = process.env.HOME || os.homedir();
+  const hudDir = process.env.T3_HUD_DIR || path.join(homeDir, ".t3", "hud-plugin");
+  const runDir = opts.runDir || path.join(hudDir, "run");
+  const candidates = [];
+  const watchPid = Number(process.env.T3_WATCH_PID || 0);
+  if (Number.isSafeInteger(watchPid) && watchPid > 0) {
+    candidates.push(path.join(runDir, `rpc-${watchPid}.json`));
+  }
+  try {
+    for (const name of fs.readdirSync(runDir)) {
+      if (name === "rpc.json" || /^rpc-\d+\.json$/.test(name)) {
+        const full = path.join(runDir, name);
+        if (!candidates.includes(full)) candidates.push(full);
+      }
+    }
+  } catch {
+    return [];
+  }
+  const hosts = [];
+  const seenUrls = new Set();
+  for (const filePath of candidates) {
+    let rec;
+    try { rec = JSON.parse(readRegularFileNoFollow(filePath)); } catch { continue; }
+    if (!rec || typeof rec.url !== "string" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(rec.url)) continue;
+    if (typeof rec.adminToken !== "string" || !rec.adminToken) continue;
+    if (rec.hostPid != null && !isPidAlive(Number(rec.hostPid))) continue;
+    if (seenUrls.has(rec.url)) continue;
+    seenUrls.add(rec.url);
+    hosts.push({ url: rec.url, adminToken: rec.adminToken });
+  }
+  return hosts;
+}
+
+async function triggerCdpInjectPlugin(pluginId, opts = {}) {
+  try {
+    const hosts = discoverLiveCdpHosts(opts);
+    if (!hosts.length) {
+      return { ok: true, injected: false, mounted: false, injectError: null, targets: [], hostsAttempted: 0 };
+    }
+    const allTargets = [];
+    const errors = [];
+    let aborted = null;
+    let restartRequired = false;
+    const reqBody = {
+      id: pluginId,
+      ...(Number.isInteger(opts.revision) ? { revision: opts.revision } : {}),
+      ...(typeof opts.version === "string" && opts.version ? { version: opts.version } : {}),
+      ...(typeof opts.sha256 === "string" && opts.sha256 ? { sha256: opts.sha256 } : {}),
+      ...(typeof opts.targetId === "string" && opts.targetId ? { targetId: opts.targetId } : {}),
+    };
+    for (const host of hosts) {
+      const r = await postCdpPluginEndpoint(host.url, host.adminToken, "/inject-plugin", reqBody, opts.timeoutMs || 2500);
+      if (r.hotReload === "restart_required") {
+        restartRequired = true;
+        continue;
+      }
+      if (Array.isArray(r.targets)) allTargets.push(...r.targets);
+      if (r.aborted && !aborted) aborted = r.aborted;
+      if (!r.ok && r.error) errors.push(r.error);
+    }
+    if (restartRequired && allTargets.length === 0 && errors.length === 0 && !aborted) {
+      return {
+        ok: true,
+        hotReload: "restart_required",
+        injected: false,
+        mounted: null,
+        injectError: null,
+        targets: [],
+        hostsAttempted: hosts.length,
+      };
+    }
+    const injected = allTargets.some((t) => t && t.injected === true);
+    const mounted = allTargets.length > 0 && allTargets.every((t) => t && t.mounted === true);
+    const injectError = errors[0] || allTargets.find((t) => t && t.error)?.error || null;
+    return {
+      ok: !injectError,
+      ...(restartRequired ? { hotReload: "restart_required" } : {}),
+      injected,
+      mounted,
+      injectError,
+      ...(aborted ? { aborted } : {}),
+      targets: allTargets,
+      hostsAttempted: hosts.length,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      injected: false,
+      mounted: false,
+      injectError: err?.message || String(err),
+      targets: [],
+      hostsAttempted: 0,
+    };
+  }
+}
+
+async function triggerCdpUnmountPlugin(pluginId, revision = null, opts = {}) {
+  try {
+    const hosts = discoverLiveCdpHosts(opts);
+    if (!hosts.length) {
+      return { ok: true, unmounted: false, unmountError: null, targets: [], hostsAttempted: 0 };
+    }
+    const allTargets = [];
+    const errors = [];
+    let aborted = null;
+    let restartRequired = false;
+    const reqBody = {
+      id: pluginId,
+      ...(Number.isInteger(revision) ? { revision } : {}),
+    };
+    for (const host of hosts) {
+      const r = await postCdpPluginEndpoint(host.url, host.adminToken, "/unmount-plugin", reqBody, opts.timeoutMs || 2500);
+      if (r.hotReload === "restart_required") {
+        restartRequired = true;
+        continue;
+      }
+      if (Array.isArray(r.targets)) allTargets.push(...r.targets);
+      if (r.aborted && !aborted) aborted = r.aborted;
+      if (!r.ok && r.error) errors.push(r.error);
+    }
+    if (restartRequired && allTargets.length === 0 && errors.length === 0 && !aborted) {
+      return {
+        ok: true,
+        hotReload: "restart_required",
+        injected: false,
+        mounted: null,
+        injectError: null,
+        unmounted: false,
+        unmountError: null,
+        targets: [],
+        hostsAttempted: hosts.length,
+      };
+    }
+    const unmounted = allTargets.some((t) => t && t.unmounted === true);
+    const unmountError = errors[0] || allTargets.find((t) => t && t.error)?.error || null;
+    return {
+      ok: !unmountError,
+      ...(restartRequired ? { hotReload: "restart_required" } : {}),
+      unmounted,
+      unmountError,
+      ...(aborted ? { aborted } : {}),
+      targets: allTargets,
+      hostsAttempted: hosts.length,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      unmounted: false,
+      unmountError: err?.message || String(err),
+      targets: [],
+      hostsAttempted: 0,
+    };
+  }
+}
+
 const MEMORY_ACCESS_RUNTIME_KEY = Symbol.for("t3.hud.memory.agent-access.v1");
 const priorMemoryAccessRuntime = globalThis[MEMORY_ACCESS_RUNTIME_KEY];
 try { priorMemoryAccessRuntime?.stopWatching?.(); } catch {}
-let memoryAccessRuntime = null;
-let memoryAccessRuntimeKey = "";
-function getMemoryAccessRuntime() {
+
+let _memoryPluginBackend = null;
+function getMemoryPluginBackend() {
+  if (_memoryPluginBackend) return _memoryPluginBackend;
   const homeDir = process.env.HOME || os.homedir();
-  const hubDir = process.env.T3_HUB_DIR || path.join(homeDir, ".t3", "hub");
-  const userDataDir = process.env.T3CODE_HOME || path.join(homeDir, ".t3", "userdata");
-  const key = `${homeDir}\0${hubDir}\0${userDataDir}`;
-  if (memoryAccessRuntime && memoryAccessRuntimeKey === key) return memoryAccessRuntime;
-  try { memoryAccessRuntime?.stopWatching?.(); } catch {}
-  memoryAccessRuntime = createMemoryAccessManager({ homeDir, hubDir, userDataDir });
-  memoryAccessRuntimeKey = key;
-  globalThis[MEMORY_ACCESS_RUNTIME_KEY] = memoryAccessRuntime;
-  return memoryAccessRuntime;
+  const hudDir = process.env.T3_HUD_DIR || path.join(homeDir, ".t3", "hud-plugin");
+  const candidates = [
+    path.resolve(__dirname, "plugins", "t3-hub-memory", "backend.cjs"),
+    path.resolve(hudDir, "plugins", "t3-hub-memory", "backend.cjs"),
+    path.resolve(__dirname, "..", "plugins", "t3-hub-memory", "backend.cjs"),
+  ];
+  for (const modPath of candidates) {
+    if (fs.existsSync(modPath)) {
+      const mod = require(modPath);
+      if (typeof mod?.createMemoryPluginBackend === "function") {
+        _memoryPluginBackend = mod.createMemoryPluginBackend({ srcDir: __dirname, isTestEnv });
+        return _memoryPluginBackend;
+      }
+    }
+  }
+  // Fallback adapter if plugins/t3-hub-memory/backend.cjs is absent in a legacy hot-update bundle
+  let accessRuntime = null;
+  let accessRuntimeKey = "";
+  _memoryPluginBackend = {
+    activate: () => ({ ok: true, id: "t3-hub-memory", activated: true }),
+    dispose: () => {
+      try { accessRuntime?.stopWatching?.(); } catch {}
+      accessRuntime = null;
+      accessRuntimeKey = "";
+      return { ok: true, id: "t3-hub-memory", activated: false, dataPreserved: true };
+    },
+    getMemoryVaultModule: () => require("./memory-vault.cjs"),
+    getMemoryVault: () => {
+      const mv = require("./memory-vault.cjs");
+      return typeof mv.getDefaultMemoryVault === "function" ? mv.getDefaultMemoryVault() : mv;
+    },
+    getEmbedManager: () => require("./embed-manager.cjs"),
+    getMemoryConnections: (p, o) => require("./hub-memory-connections.cjs").getMemoryConnections(p || {}, o),
+    getMemoryAccessRuntime: () => {
+      const homeDir = process.env.HOME || os.homedir();
+      const hubDir = process.env.T3_HUB_DIR || path.join(homeDir, ".t3", "hub");
+      const userDataDir = process.env.T3CODE_HOME || path.join(homeDir, ".t3", "userdata");
+      const key = `${homeDir}\0${hubDir}\0${userDataDir}`;
+      if (accessRuntime && accessRuntimeKey === key) return accessRuntime;
+      try { accessRuntime?.stopWatching?.(); } catch {}
+      accessRuntime = require("./hub-memory-access.cjs").createMemoryAccessManager({ homeDir, hubDir, userDataDir });
+      accessRuntimeKey = key;
+      globalThis[MEMORY_ACCESS_RUNTIME_KEY] = accessRuntime;
+      return accessRuntime;
+    },
+    startMemoryAccessRuntime: () => {
+      const runtime = _memoryPluginBackend.getMemoryAccessRuntime();
+      if (!isTestEnv()) runtime.startWatching({ reconcileOnStart: true });
+      return runtime;
+    },
+  };
+  return _memoryPluginBackend;
+}
+function getMemoryVaultModule() {
+  return getMemoryPluginBackend().getMemoryVaultModule();
+}
+function getEmbedManager() {
+  return getMemoryPluginBackend().getEmbedManager();
+}
+function getMemoryAccessRuntime() {
+  return getMemoryPluginBackend().getMemoryAccessRuntime();
 }
 function startMemoryAccessRuntime() {
-  const runtime = getMemoryAccessRuntime();
-  if (!isTestEnv()) runtime.startWatching({ reconcileOnStart: true });
-  return runtime;
+  return getMemoryPluginBackend().startMemoryAccessRuntime();
 }
-if (!isTestEnv()) startMemoryAccessRuntime();
+if (!isTestEnv() && getHubPluginHost().checkPluginGuard("t3-hub-memory").allowed) startMemoryAccessRuntime();
 
 function getMemoryVault() {
-  try {
-    if (memoryVault && typeof memoryVault.getDefaultMemoryVault === "function") return memoryVault.getDefaultMemoryVault();
-  } catch {}
-  return memoryVault;
+  return getMemoryPluginBackend().getMemoryVault();
 }
 
 const DREAM_SCHEDULER_KEY = Symbol.for("t3.hud.memory.dream-scheduler.v1");
 const priorDreamScheduler = globalThis[DREAM_SCHEDULER_KEY];
 try { if (priorDreamScheduler && typeof priorDreamScheduler.stop === "function") priorDreamScheduler.stop(); } catch {}
 const dreamScheduler = createDreamScheduler({
-  getVault: () => memoryVault && typeof memoryVault.getDefaultMemoryVault === "function"
-    ? memoryVault.getDefaultMemoryVault()
-    : memoryVault,
+  getVault: () => getMemoryVault(),
 });
 globalThis[DREAM_SCHEDULER_KEY] = dreamScheduler;
 function ensureDreamScheduler() {
@@ -3670,11 +4070,24 @@ function resolveHubContext(args = {}) {
       }
       if (!projectRow || projectRow.deleted_at || !String(projectRow.workspace_root || "").trim()) return { ok: false, error: "无法确认会话所属项目，请检查连接" };
       const worktreeRoot = typeof payload.worktreePath === "string" ? payload.worktreePath.trim() : "";
-      const projectRoot = memoryVault.resolveSessionProjectRoot({ projectRoot: projectRow.workspace_root, worktreePath: worktreeRoot || undefined });
+      const memoryDisabled = typeof getHubPluginHost === "function"
+        ? !getHubPluginHost().checkPluginGuard("t3-hub-memory").allowed
+        : false;
+      // Strict project/worktree validation is always enforced independently of t3-hub-memory plugin state.
+      const resolveSessionRoot = typeof memoryVault !== "undefined" && typeof memoryVault?.resolveSessionProjectRoot === "function"
+        ? memoryVault.resolveSessionProjectRoot
+        : require("./memory-vault.cjs").resolveSessionProjectRoot;
+      const projectRoot = resolveSessionRoot({ projectRoot: projectRow.workspace_root, worktreePath: worktreeRoot || undefined });
       const projectTitle = projectRow?.title || path.basename(projectRoot || "") || threadRow.title || "";
       const projectSlug = (() => {
         if (projectRoot) {
-          try { return require("./memory-vault.cjs").slugFromProjectRoot(projectRoot); } catch { return path.basename(projectRoot); }
+          try {
+            const slugFn = typeof memoryVault !== "undefined" && typeof memoryVault?.slugFromProjectRoot === "function"
+              ? memoryVault.slugFromProjectRoot
+              : require("./memory-vault.cjs").slugFromProjectRoot;
+            if (typeof slugFn === "function") return slugFn(projectRoot);
+          } catch {}
+          return path.basename(projectRoot);
         }
         return null;
       })();
@@ -3717,13 +4130,16 @@ function resolveHubContext(args = {}) {
         activeMcps = (m.items || []).filter((x) => x.mode && x.mode !== "off").length;
       } catch {}
       try {
-        if (projectRoot) {
-          const ov = memoryVault.getOverview({ projectRoot });
-          const entry = (ov.projects || []).find((p) => p.slug === projectSlug) || (ov.projects || []).find((p) => p.projectRoot === projectRoot);
-          projectMemories = entry ? Number(entry.total) || 0 : 0;
-        } else {
-          const ov = memoryVault.getOverview({});
-          projectMemories = Number(ov.totalMemories) || 0;
+        if (!memoryDisabled) {
+          const mv = typeof memoryVault !== "undefined" ? memoryVault : getMemoryVaultModule();
+          if (projectRoot) {
+            const ov = mv.getOverview({ projectRoot });
+            const entry = (ov.projects || []).find((p) => p.slug === projectSlug) || (ov.projects || []).find((p) => p.projectRoot === projectRoot);
+            projectMemories = entry ? Number(entry.total) || 0 : 0;
+          } else {
+            const ov = mv.getOverview({});
+            projectMemories = Number(ov.totalMemories) || 0;
+          }
         }
       } catch {}
       try {
@@ -3910,10 +4326,165 @@ function assertHudConfigNoSymlink(filePath) {
   }
 }
 
-async function hubCall(action, payload = {}) {
+async function hubCall(action, payload = {}, ctx = { trustedLocalAdmin: false }) {
   try {
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      payload = { ...payload };
+      delete payload._trustedLocalAdmin;
+      delete payload.allowUntrustedLocalInstall;
+    }
+    if (typeof action === "string" && (action.startsWith("memory:") || action.startsWith("embed:"))) {
+      const guard = getHubPluginHost().checkPluginGuard("t3-hub-memory");
+      if (!guard.allowed) {
+        return guard.code === "PLUGIN_STATE_CORRUPT"
+          ? { ok: false, error: "plugin_state_corrupt", code: "PLUGIN_STATE_CORRUPT", pluginId: "t3-hub-memory" }
+          : { ok: false, error: "plugin_disabled", pluginId: "t3-hub-memory" };
+      }
+    }
     if (PROJECT_MEMORY_ACTIONS.has(action)) payload = projectMemoryPayload(payload);
     switch (action) {
+      case "hubPlugins:list": return getHubPluginHost().listPlugins();
+      case "hubPlugins:install": {
+        const host = getHubPluginHost();
+        const isTrustedLocalAdmin = ctx?.trustedLocalAdmin === true;
+        const res = host.installPlugin(payload || {}, {
+          requireTrustedAdmin: true,
+          trustedLocalAdmin: isTrustedLocalAdmin,
+          adminApproved: isTrustedLocalAdmin,
+        });
+        if (!res.ok) return res;
+        if (res.id === "t3-hub-memory") {
+          try { getMemoryPluginBackend().activate({ startWatcher: !isTestEnv() }); } catch {}
+        }
+        if (res.plugin?.hasUi === false) {
+          return {
+            ...res,
+            ok: true,
+            id: res.id,
+            plugin: res.plugin,
+            revision: res.revision,
+            hotReload: "not_required",
+            injected: false,
+            mounted: null,
+            injectError: null,
+            targets: [],
+          };
+        }
+        const cdpRes = await triggerCdpInjectPlugin(res.id, {
+          revision: res.revision,
+          version: res.plugin?.version,
+          sha256: res.uiSha256 || undefined,
+          targetId: typeof payload?.targetId === "string" ? payload.targetId : undefined,
+        });
+        return {
+          ...res,
+          ok: true,
+          id: res.id,
+          plugin: res.plugin,
+          revision: res.revision,
+          ...(cdpRes.hotReload ? { hotReload: cdpRes.hotReload } : {}),
+          injected: cdpRes.injected,
+          mounted: cdpRes.mounted,
+          injectError: cdpRes.injectError,
+          targets: cdpRes.targets,
+        };
+      }
+      case "hubPlugins:setEnabled": {
+        const res = getHubPluginHost().setPluginEnabled(payload || {});
+        if (!res.ok) return res;
+        if (res.id === "t3-hub-memory") {
+          try {
+            if (res.enabled) getMemoryPluginBackend().activate({ startWatcher: !isTestEnv() });
+            else getMemoryPluginBackend().dispose();
+          } catch {}
+        }
+        if (res.enabled) {
+          if (res.plugin?.hasUi === false) {
+            return {
+              ...res,
+              ok: true,
+              id: res.id,
+              plugin: res.plugin,
+              revision: res.revision,
+              hotReload: "not_required",
+              injected: false,
+              mounted: null,
+              injectError: null,
+              targets: [],
+            };
+          }
+          const cdpRes = await triggerCdpInjectPlugin(res.id, {
+            revision: res.revision,
+            version: res.plugin?.version,
+            sha256: res.uiSha256 || undefined,
+            targetId: typeof payload?.targetId === "string" ? payload.targetId : undefined,
+          });
+          return {
+            ...res,
+            ok: true,
+            id: res.id,
+            plugin: res.plugin,
+            revision: res.revision,
+            ...(cdpRes.hotReload ? { hotReload: cdpRes.hotReload } : {}),
+            injected: cdpRes.injected,
+            mounted: cdpRes.mounted,
+            injectError: cdpRes.injectError,
+            targets: cdpRes.targets,
+          };
+        }
+        const unmountRes = await triggerCdpUnmountPlugin(res.id, res.revision);
+        return {
+          ...res,
+          ok: true,
+          id: res.id,
+          plugin: res.plugin,
+          revision: res.revision,
+          ...(unmountRes.hotReload ? { hotReload: unmountRes.hotReload } : {}),
+          injected: false,
+          mounted: unmountRes.hotReload === "restart_required" ? null : false,
+          injectError: unmountRes.unmountError,
+          unmounted: unmountRes.unmounted,
+          targets: unmountRes.targets,
+        };
+      }
+      case "hubPlugins:uninstall": {
+        const res = getHubPluginHost().uninstallPlugin(payload || {});
+        if (!res.ok) return res;
+        if (res.id === "t3-hub-memory") {
+          try { getMemoryPluginBackend().dispose(); } catch {}
+        }
+        const unmountRes = await triggerCdpUnmountPlugin(res.id, res.revision);
+        return {
+          ok: true,
+          id: res.id,
+          revision: res.revision,
+          ...(unmountRes.hotReload ? { hotReload: unmountRes.hotReload } : {}),
+          dataPreserved: true,
+          unmounted: unmountRes.unmounted,
+          unmountError: unmountRes.unmountError,
+          targets: unmountRes.targets,
+        };
+      }
+      case "hubPlugins:openDir": {
+        const host = getHubPluginHost();
+        if (host.unavailable) return { ok: false, error: "plugin_host_unavailable", code: "PLUGIN_HOST_UNAVAILABLE" };
+        const pluginsDir = host.pluginsDir;
+        fs.mkdirSync(pluginsDir, { recursive: true, mode: 0o700 });
+        const shouldOpen = process.platform === "darwin" && payload?.openInFinder !== false && !isTestEnv();
+        if (shouldOpen) {
+          try { execFile("open", [pluginsDir], () => {}); } catch {}
+        }
+        return { ok: true, pluginsDir, opened: shouldOpen };
+      }
+      case "hubPlugins:getUiBundle": {
+        const host = getHubPluginHost();
+        if (host.unavailable) return { ok: false, error: "plugin_host_unavailable", code: "PLUGIN_HOST_UNAVAILABLE" };
+        if (payload?.id) {
+          const item = host.getPluginUiScript(payload.id);
+          return { ok: true, plugins: item ? [item] : [], plugin: item || null };
+        }
+        return { ok: true, plugins: host.getEnabledPluginUiScripts() };
+      }
       case "hub:update:check": return await hudUpdater.check({ background: payload?.background === true });
       case "hub:update:apply": return await hudUpdater.apply(payload?.expectedVersion, { auto: payload?.auto === true });
       case "hub:update:config:get": {
@@ -4061,7 +4632,7 @@ async function hubCall(action, payload = {}) {
       case "hooks:delete":
       case "hooks:remove": return hubHooks.deleteCustomHook(payload);
       case "hooks:setPlugin": return hubHooks.setPluginHooks(payload);
-      case "memory:connections": return hubMemoryConnections.getMemoryConnections(payload || {});
+      case "memory:connections": return getMemoryPluginBackend().getMemoryConnections(payload || {});
       case "memory:agentAccess:get": return getMemoryAccessRuntime().getAgentAccess();
       case "memory:agentAccess:set": {
         const runtime = getMemoryAccessRuntime();
@@ -4077,16 +4648,16 @@ async function hubCall(action, payload = {}) {
       }
       case "memory:runtimeHints:get": return getMemoryAccessRuntime().getT3RuntimeHints();
       case "memory:runtimeHints:set": return getMemoryAccessRuntime().setT3RuntimeHints(payload || {});
-      case "memory:overview": return memoryVault.getOverview(payload);
+      case "memory:overview": return getMemoryVaultModule().getOverview(payload);
       case "memory:list":
-      case "memory:search": return await memoryVault.listMemories(payload);
+      case "memory:search": return await getMemoryVaultModule().listMemories(payload);
       case "memory:write":
-      case "memory:save": return await memoryVault.saveMemory(payload);
-      case "memory:worktreeInfo": return memoryVault.resolveWorktreeContext(payload.projectRoot);
-      case "memory:promote": return memoryVault.promoteWorktreeMemory(payload);
-      case "memory:ensureLink": return memoryVault.ensureProjectMemoryLink(payload?.projectRoot);
+      case "memory:save": return await getMemoryVaultModule().saveMemory(payload);
+      case "memory:worktreeInfo": return getMemoryVaultModule().resolveWorktreeContext(payload.projectRoot);
+      case "memory:promote": return getMemoryVaultModule().promoteWorktreeMemory(payload);
+      case "memory:ensureLink": return getMemoryVaultModule().ensureProjectMemoryLink(payload?.projectRoot);
       case "memory:openFolder": {
-        const linkRes = memoryVault.ensureProjectMemoryLink(payload?.projectRoot);
+        const linkRes = getMemoryVaultModule().ensureProjectMemoryLink(payload?.projectRoot);
         const vaultPath = linkRes?.vaultPath || null;
         const linkPath = linkRes?.linkPath || null;
         if (!vaultPath) return { ok: false, error: linkRes?.error || "vaultPath unavailable" };
@@ -4096,24 +4667,24 @@ async function hubCall(action, payload = {}) {
         }
         return { ok: true, vaultPath, linkPath };
       }
-      case "memory:consolidate": return await memoryVault.consolidateMemories(payload);
-      case "memory:rollback": return await memoryVault.rollbackMemory(payload);
-      case "memory:delete": return memoryVault.deleteMemory(payload);
-      case "memory:pinToAgentsMd": return memoryVault.pinToAgentsMd(payload);
-      case "memory:migratePowerContext": return await memoryVault.migrateFromPowerContext(payload);
-      case "memory:importHostMemories": return await memoryVault.importHostMemories(payload || {});
-      case "memory:health": return memoryVault.getMemoryHealth(payload || {});
+      case "memory:consolidate": return await getMemoryVaultModule().consolidateMemories(payload);
+      case "memory:rollback": return await getMemoryVaultModule().rollbackMemory(payload);
+      case "memory:delete": return getMemoryVaultModule().deleteMemory(payload);
+      case "memory:pinToAgentsMd": return getMemoryVaultModule().pinToAgentsMd(payload);
+      case "memory:migratePowerContext": return await getMemoryVaultModule().migrateFromPowerContext(payload);
+      case "memory:importHostMemories": return await getMemoryVaultModule().importHostMemories(payload || {});
+      case "memory:health": return getMemoryVaultModule().getMemoryHealth(payload || {});
       case "memory:stats": {
-        const s = memoryVault.getStats(payload || {});
+        const s = getMemoryVaultModule().getStats(payload || {});
         try { await enrichWithEmbedMetrics(s); if (s.vectorStats) await enrichWithEmbedMetrics(s.vectorStats); } catch {}
         return s;
       }
       case "memory:vectorStats": {
-        const vs = memoryVault.getStats(payload || {});
+        const vs = getMemoryVaultModule().getStats(payload || {});
         try { await enrichWithEmbedMetrics(vs); if (vs.vectorStats) await enrichWithEmbedMetrics(vs.vectorStats); } catch {}
         return vs;
       }
-      case "memory:hygiene": return memoryVault.runHygiene(payload || {});
+      case "memory:hygiene": return getMemoryVaultModule().runHygiene(payload || {});
       case "memory:dream:get": {
         // Legacy diagnostics may inspect the stopped service, never cross-project journals.
         return { ok: true, config: { enabled: false }, runtime: { scheduler: getDreamSchedulerStatus() } };
@@ -4122,18 +4693,18 @@ async function hubCall(action, payload = {}) {
       case "memory:dream:update":
       case "memory:dream:run": return { ok: false, error: "dream_disabled_project_memory_only" };
       case "embed:status": {
-        const status = await embedManager.getStatus();
+        const status = await getEmbedManager().getStatus();
         delete status.vectorStats;
         delete status.vectorStatsError;
         if (payload?.projectRoot != null) try {
-          const stats = memoryVault.getStats(projectMemoryPayload(payload));
+          const stats = getMemoryVaultModule().getStats(projectMemoryPayload(payload));
           if (stats?.ok === false) { delete status.vectorStats; status.vectorStatsError = stats.error || "记忆库统计不可用"; }
           else if (stats?.vectorStats) { status.vectorStats = stats.vectorStats; delete status.vectorStatsError; }
         } catch { delete status.vectorStats; status.vectorStatsError = "记忆库统计不可用"; }
         try { await enrichWithEmbedMetrics(status); if (status.vectorStats) await enrichWithEmbedMetrics(status.vectorStats); } catch {}
         return status;
       }
-      case "embed:test": return await embedManager.testEmbedding();
+      case "embed:test": return await getEmbedManager().testEmbedding();
       case "embed:trim": {
         try {
           const beforeHealth = await fetchEmbedHealthJson().catch(() => null);
@@ -4165,18 +4736,19 @@ async function hubCall(action, payload = {}) {
       }
       case "embed:switch": {
         const project = payload?.projectRoot != null ? projectMemoryPayload(payload) : null;
-        try { memoryVault.invalidateEmbedHealthCache?.(); } catch {}
-        const switchResult = await embedManager.switchModel({
+        const mv = getMemoryVaultModule();
+        try { mv.invalidateEmbedHealthCache?.(); } catch {}
+        const switchResult = await getEmbedManager().switchModel({
           ...(payload || {}),
           onReadyReindex: () => {
-            try { memoryVault.invalidateEmbedHealthCache?.(); } catch {}
-            return project ? memoryVault.reindexVectors({ ...project, forceModelSync: true }) : { ok: false, error: "project_memory_context_required" };
+            try { mv.invalidateEmbedHealthCache?.(); } catch {}
+            return project ? mv.reindexVectors({ ...project, forceModelSync: true }) : { ok: false, error: "project_memory_context_required" };
           },
         });
         try {
           if (project && switchResult && switchResult.ok && switchResult.mode === "mlx") {
-            try { memoryVault.invalidateEmbedHealthCache?.(); } catch {}
-            memoryVault.reindexVectors({ ...project, forceModelSync: true });
+            try { mv.invalidateEmbedHealthCache?.(); } catch {}
+            mv.reindexVectors({ ...project, forceModelSync: true });
           }
         } catch {}
         return switchResult;
@@ -4383,9 +4955,9 @@ async function hubCall(action, payload = {}) {
       case "artifact:openWith":
         return await createArtifactAccess({ board: getTaskBoard(), homeDir: process.env.HOME || os.homedir() })({ ...(payload || {}), operation: "open-with" });
       case "providerResources:list":
-        return createProviderResourcesManager({ homeDir: process.env.HOME || os.homedir() }).listProviderResources();
+        return getProviderResourcesManager().listProviderResources();
       case "providerResources:toggle":
-        return createProviderResourcesManager({ homeDir: process.env.HOME || os.homedir() }).toggleProviderResource(payload || {});
+        return getProviderResourcesManager().toggleProviderResource(payload || {});
       case "guardian:status": {
         const homeDir = process.env.HOME || os.homedir();
         const pluginDir = process.env.T3_HUD_DIR || path.join(homeDir, ".t3", "hud-plugin");
@@ -4461,6 +5033,7 @@ async function hubCall(action, payload = {}) {
     return {
       ok: false,
       error: err?.message || String(err),
+      ...safeErrorFields(err),
       ...(typeof err?.rolledBack === "boolean" ? { rolledBack: err.rolledBack } : {}),
       ...(Array.isArray(err?.rollbackFailures) ? { rollbackFailures: err.rollbackFailures } : {}),
       ...(typeof err?.preservedPath === "string" && err.preservedPath ? { preservedPath: err.preservedPath } : {}),
@@ -4470,7 +5043,11 @@ async function hubCall(action, payload = {}) {
 
 async function getGitGraph(threadHint, maxCommits = 90, fallbackCwd = null) {
   if (threadHint === "__HUB_RPC__") {
-    return hubCall(maxCommits, fallbackCwd || {});
+    try {
+      return await hubCall(maxCommits, fallbackCwd || {}, { trustedLocalAdmin: false });
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err), ...safeErrorFields(err) };
+    }
   }
   const selectedEnvironment = typeof fallbackCwd === "object" && typeof fallbackCwd?.environmentId === "string" ? fallbackCwd.environmentId.trim() : "";
   if (selectedEnvironment) {
@@ -5220,10 +5797,16 @@ module.exports = {
   MUSE_WONDER_RATES: MUSE_WONDER_RATES_EXPORT,
   resolveHubContext,
   hubCall,
+  safeErrorFields,
   ensureDreamScheduler,
   stopDreamScheduler,
   getDreamSchedulerStatus,
   getMemoryVault,
+  getHubPluginHost,
+  getMemoryPluginBackend,
+  getProviderResourcesManager,
+  triggerCdpInjectPlugin,
+  triggerCdpUnmountPlugin,
   // Test exposure for leak guards (TDD)
   _fileParseCache: fileParseCache,
   _childSubagentCache: childSubagentCache,

@@ -28,6 +28,7 @@ const REPO = path.resolve(__dirname, "..");
 const ROUTER_PATH = path.join(REPO, "bin", "t3-mcp-router");
 const MEMORY_ACCESS_PATH = path.join(REPO, "src", "hub-memory-access.cjs");
 const drawerSource = fs.readFileSync(path.join(REPO, "src", "hub-drawer-ui.js"), "utf8");
+const memoryPluginSource = fs.readFileSync(path.join(REPO, "plugins", "t3-hub-memory", "ui.js"), "utf8");
 const rendererSource = fs.readFileSync(path.join(REPO, "src", "renderer-ui.js"), "utf8");
 
 function fixture() {
@@ -178,19 +179,20 @@ function drawerHarness(rpc = async () => ({}), environment = {}) {
   const expose = `if (opts.__testHarness) {
     root = opts.root; content = opts.content;
     settingsPanel = root.querySelector("#t3-hub-settings-panel"); settingsPanel.querySelector = root.querySelector;
-    handle = null; titleControls = root.querySelector("#t3-hub-title-controls"); memoryHandle = root.querySelector("#t3-hub-memory-handle"); memoryToggle = root.querySelector("#t3-hub-memory-toggle"); planHandle = root.querySelector("#t3-hub-plan-handle"); drawer = root.querySelector("#t3-hub-drawer"); liveBoard = root.querySelector("#t3-hub-live-board");
+    titleControls = root.querySelector("#t3-hub-title-controls"); titleSlot = root.querySelector("#t3-hub-plugin-title-slot"); updateHandle = root.querySelector("#t3-hub-update-handle"); planDock = root.querySelector("#t3-hub-plan-dock"); planHandle = root.querySelector("#t3-hub-plan-handle"); drawer = root.querySelector("#t3-hub-drawer"); liveBoard = root.querySelector("#t3-hub-live-board");
     return {
-      state, cache, errors, onInput, onChange, onClick, request, esc, memorySetupPrompt,
-      setHubSettingsOpen, renderHubSettingsPanel, ensureMemorySettingsLoaded,
-      refreshMemoryRuntimeHints, renderMemoryRuntimeHints, toggleMemoryRuntimeHintsEnabled, saveMemoryRuntimeHints, resetMemoryRuntimeHints,
-      copyMemorySetupPrompt,
-      destroy: () => { disposed = true; liveBoard?.remove(); titleControls?.remove(); planHandle?.remove(); }
+      state, cache, errors, onInput, onChange, onClick, request, esc, pluginHost,
+      setHubSettingsOpen, renderHubSettingsPanel,
+      destroy: () => { disposed = true; for (const pid of pluginHost.listMounted()) pluginHost.unmount(pid); liveBoard?.remove(); titleControls?.remove(); planDock?.remove(); planHandle?.remove(); }
     };
   }`;
   vm.runInNewContext(drawerSource.replace("    const api = {", expose + "\n    const api = {"), sandbox, { filename: "hub-drawer-ui.js" });
-  const ui = sandbox.window.__t3MountSidecarHub({ __testHarness: true, root, content, hubRpc: rpc });
+  const coreUi = sandbox.window.__t3MountSidecarHub({ __testHarness: true, root, content, hubRpc: rpc });
+  vm.runInNewContext(memoryPluginSource, sandbox, { filename: "plugins/t3-hub-memory/ui.js" });
+  const memPlugin = sandbox.window.__t3HubPluginHost.getPlugin("t3-hub-memory");
+  assert.ok(memPlugin, "t3-hub-memory plugin must mount into __t3HubPluginHost");
   if (!sandbox.document.body) sandbox.document.body = stubNode();
-  return { ...ui, root, content, nodes, sandbox };
+  return { ...memPlugin, ...coreUi, root, content, nodes, sandbox };
 }
 
 test("persistence: defaults, 0600 atomic write, partial update, reset, and strict validation", (t) => {
@@ -605,7 +607,7 @@ test("backend RPC memory:runtimeHints:get/set, renderer allowlist, and assembleR
 });
 
 test("frontend card: initial-load gate, decoupled switch/draft saves, corrupted reset, and XSS escaping", async () => {
-  assert.match(drawerSource, /id="t3-hub-settings-memory-pane"[\s\S]*id="t3-hub-memory-access"[\s\S]*id="t3-hub-memory-runtime-hints"/);
+  assert.match(memoryPluginSource, /id="t3-hub-settings-memory-pane"[\s\S]*id="t3-hub-memory-access"[\s\S]*id="t3-hub-memory-runtime-hints"/);
 
   let serverHints = {
     ok: true,

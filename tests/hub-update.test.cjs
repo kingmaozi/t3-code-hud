@@ -21,7 +21,7 @@ const leaseToken = "4".repeat(64);
 const bridgeToken = "7".repeat(64);
 
 function fixture(t, options = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3-hub-update-"));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-hub-update-")));
   const pluginDir = path.join(root, "hud-plugin");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(pluginDir, "run"), { recursive: true });
@@ -212,7 +212,7 @@ test("a four-file transition upgrades the baseline validator before optional AGY
   const transition = { ...createBundle(repo, { includeOptional: false }), version: target };
   const full = { ...createBundle(repo), version: "1.0.11" };
   assert.equal(Object.keys(transition.files).length, 4);
-  assert.equal(Object.keys(full.files).length, 14);
+  assert.equal(Object.keys(full.files).length, 19);
 
   const updaterPath = path.join(f.pluginDir, "hub-update.cjs");
   const includedUpdater = transition.files["hub-update.cjs"];
@@ -242,7 +242,7 @@ test("a four-file transition upgrades the baseline validator before optional AGY
   });
   assert.equal(fs.existsSync(optional), false);
 
-  delete require.cache[updaterPath];
+  delete require.cache[require.resolve(updaterPath)];
   const upgradedUpdater = require(updaterPath).createHudUpdater({ pluginDir: f.pluginDir, getRuntime });
   const unknown = { ...full, files: { ...full.files, "unexpected.cjs": "module.exports = {};" } };
   assert.equal((await upgradedUpdater.activateLocal(unknown, full.version)).code, "UPDATE_INVALID");
@@ -387,7 +387,11 @@ test("full hot-update bundle updates hub-drawer-ui.js and optional modules, asse
   assert.ok(Object.hasOwn(fullBundle.files, "hub-host-rules.cjs"));
   assert.ok(Object.hasOwn(fullBundle.files, "hub-memory-access.cjs"));
   assert.ok(Object.hasOwn(fullBundle.files, "hub-model-rates.cjs"));
+  assert.ok(Object.hasOwn(fullBundle.files, "hub-plugin-host.cjs"));
   assert.ok(Object.hasOwn(fullBundle.files, "hud-config.cjs"));
+  assert.ok(Object.hasOwn(fullBundle.files, "plugins/t3-hub-memory/plugin.json"));
+  assert.ok(Object.hasOwn(fullBundle.files, "plugins/t3-hub-memory/backend.cjs"));
+  assert.ok(Object.hasOwn(fullBundle.files, "plugins/t3-hub-memory/ui.js"));
   const customDrawer = "window.upgradedDrawerMarker = 'v1.0.10-hot';\n";
   const candidate = {
     ...fullBundle,
@@ -407,19 +411,26 @@ test("full hot-update bundle updates hub-drawer-ui.js and optional modules, asse
   };
   const updater = createHudUpdater({ pluginDir: f.pluginDir, getRuntime: () => runtime });
 
-  // Failed activation rolls back hub-drawer-ui.js and removes newly-added optional modules
+  // Failed activation rolls back hub-drawer-ui.js and removes newly-added optional modules + bundled plugin files
   assert.equal((await updater.activateLocal(candidate, target)).code, "UPDATE_FAILED");
   assert.equal(f.read("hub-drawer-ui.js"), "window.localDrawer = true;");
   assert.equal(fs.existsSync(path.join(f.pluginDir, "hub-memory-access.cjs")), false);
+  assert.equal(fs.existsSync(path.join(f.pluginDir, "hub-plugin-host.cjs")), false);
+  assert.equal(fs.existsSync(path.join(f.pluginDir, "plugins/t3-hub-memory/plugin.json")), false);
+  assert.equal(fs.existsSync(path.join(f.pluginDir, "plugins/t3-hub-memory/ui.js")), false);
   assert.equal(f.read("hud-release.json"), '{"version":"1.0.9"}');
 
-  // Successful activation updates hub-drawer-ui.js + hub-memory-access.cjs and assembles new drawer
+  // Successful activation updates hub-drawer-ui.js + hub-memory-access.cjs + hub-plugin-host.cjs + bundled memory plugin
   failReload = false;
   assert.deepEqual(await updater.activateLocal(candidate, target), {
     ok: true, status: "updated", currentVersion: target,
   });
   assert.equal(f.read("hub-drawer-ui.js"), customDrawer);
   assert.equal(f.read("hub-memory-access.cjs"), fullBundle.files["hub-memory-access.cjs"]);
+  assert.equal(f.read("hub-plugin-host.cjs"), fullBundle.files["hub-plugin-host.cjs"]);
+  assert.equal(f.read("plugins/t3-hub-memory/plugin.json"), fullBundle.files["plugins/t3-hub-memory/plugin.json"]);
+  assert.equal(f.read("plugins/t3-hub-memory/backend.cjs"), fullBundle.files["plugins/t3-hub-memory/backend.cjs"]);
+  assert.equal(f.read("plugins/t3-hub-memory/ui.js"), fullBundle.files["plugins/t3-hub-memory/ui.js"]);
   assert.match(f.read("renderer-ui.js"), /window\.upgradedDrawerMarker = 'v1\.0\.10-hot';/);
   assert.doesNotMatch(f.read("renderer-ui.js"), /window\.localDrawer = true;/);
 });
@@ -907,11 +918,15 @@ test("P1 #4: build-hud-update.cjs --transition builds a v1.1.5-compatible 4-file
   const builtTransition = JSON.parse(fs.readFileSync(outTransition, "utf8"));
   const builtFull = JSON.parse(fs.readFileSync(outFull, "utf8"));
   assert.equal(Object.keys(builtTransition.files).length, 4);
-  assert.equal(Object.keys(builtFull.files).length, 14);
+  assert.equal(Object.keys(builtFull.files).length, 19);
   assert.ok(Object.hasOwn(builtFull.files, "hub-drawer-ui.js"));
   assert.ok(Object.hasOwn(builtFull.files, "hub-host-rules.cjs"));
   assert.ok(Object.hasOwn(builtFull.files, "hub-model-rates.cjs"));
+  assert.ok(Object.hasOwn(builtFull.files, "hub-plugin-host.cjs"));
   assert.ok(Object.hasOwn(builtFull.files, "hud-config.cjs"));
+  assert.ok(Object.hasOwn(builtFull.files, "plugins/t3-hub-memory/plugin.json"));
+  assert.ok(Object.hasOwn(builtFull.files, "plugins/t3-hub-memory/backend.cjs"));
+  assert.ok(Object.hasOwn(builtFull.files, "plugins/t3-hub-memory/ui.js"));
 
   // Exercise real two-step upgrade from v1.1.5 baseline 4-file validator
   const step1 = { ...builtTransition, version: "1.0.10" };
@@ -936,7 +951,7 @@ test("P1 #4: build-hud-update.cjs --transition builds a v1.1.5-compatible 4-file
     ok: true, status: "updated", currentVersion: step1.version,
   });
 
-  delete require.cache[updaterPath];
+  delete require.cache[require.resolve(updaterPath)];
   const upgradedUpdater = require(updaterPath).createHudUpdater({ pluginDir: f.pluginDir, getRuntime: () => runtime });
   assert.deepEqual(await upgradedUpdater.activateLocal(step2, step2.version), {
     ok: true, status: "updated", currentVersion: step2.version,
@@ -1233,4 +1248,58 @@ module.exports = {
     assert.equal(run.status, 0, `${variant}: ${run.stderr || String(run.error || "")}`);
     assert.equal(fs.existsSync(markerPath), false, `${variant}: legacy readAgyQuotas must not be called`);
   }
+});
+
+test("four-file transition without hub-plugin-host.cjs keeps backend loadable and memory:* functional while hubPlugins:list returns PLUGIN_HOST_UNAVAILABLE", async t => {
+  const f = fixture(t);
+  const transition = { ...createBundle(repo, { includeOptional: false }), version: target };
+  assert.equal(Object.keys(transition.files).length, 4);
+
+  const runtime = {
+    async ready() {},
+    async reload(expectedHash) {
+      assert.equal(expectedHash, sha256(f.read("backend.cjs")));
+    },
+  };
+  const updater = createHudUpdater({ pluginDir: f.pluginDir, getRuntime: () => runtime });
+  assert.deepEqual(await updater.activateLocal(transition, target), {
+    ok: true,
+    status: "updated",
+    currentVersion: target,
+  });
+
+  // Copy all sibling .cjs modules EXCEPT hub-plugin-host.cjs to simulate legacy 4-file transition
+  const src = path.join(repo, "src");
+  for (const name of fs.readdirSync(src)) {
+    if (name === "hub-plugin-host.cjs") continue;
+    const installed = path.join(f.pluginDir, name);
+    if (name.endsWith(".cjs") && !fs.existsSync(installed)) {
+      fs.copyFileSync(path.join(src, name), installed);
+    }
+  }
+  assert.equal(fs.existsSync(path.join(f.pluginDir, "hub-plugin-host.cjs")), false);
+
+  const home = path.join(f.root, "home");
+  fs.mkdirSync(path.join(home, ".t3", "userdata"), { recursive: true });
+  const script = `
+    const assert = require("node:assert/strict");
+    const backend = require(process.argv[1]);
+    (async () => {
+      const mem = await backend.hubCall("memory:agentAccess:get", {});
+      assert.equal(mem.ok, true);
+      const list = await backend.hubCall("hubPlugins:list", {});
+      assert.equal(list.ok, false);
+      assert.equal(list.code, "PLUGIN_HOST_UNAVAILABLE");
+    })().catch(err => { console.error(err); process.exitCode = 1; });
+  `;
+  const run = spawnSync(
+    process.execPath,
+    ["-e", script, path.join(f.pluginDir, "backend.cjs")],
+    {
+      env: { HOME: home, T3_HUB_DIR: path.join(f.root, "hub"), T3_HUD_DIR: f.pluginDir, NODE_ENV: "test", T3_HUB_TEST: "1" },
+      encoding: "utf8",
+      timeout: 10_000,
+    }
+  );
+  assert.equal(run.status, 0, run.stderr || String(run.error || ""));
 });

@@ -1561,6 +1561,8 @@
       otherEngineQuota: "其他引擎额度速览",
       hudStatsDetails: "HUD 统计详情",
       hudVersion: "HUD 版本",
+      hudSettings: "设置",
+      hudSettingsTitle: "打开 T3 Hub 设置",
       hudUpdateCheck: "检查更新",
       hudUpdateChecking: "正在检查更新…",
       hudUpdateCurrent: "已是最新版本",
@@ -1662,6 +1664,8 @@
       otherEngineQuota: "Other engines at a glance",
       hudStatsDetails: "HUD statistics details",
       hudVersion: "HUD version",
+      hudSettings: "Settings",
+      hudSettingsTitle: "Open T3 Hub Settings",
       hudUpdateCheck: "Check for updates",
       hudUpdateChecking: "Checking for updates…",
       hudUpdateCurrent: "Up to date",
@@ -2014,6 +2018,7 @@
       cursor: pointer;
     }
     .t3-hud-metric[data-hud-stats-trigger]:focus-visible,
+    .t3-hud-settings-button:focus-visible,
     .t3-hud-update-button:focus-visible,
     .t3-hud-update-release:focus-visible {
       outline: 2px solid var(--hud-fg);
@@ -2202,12 +2207,30 @@
       justify-content: space-between;
       align-items: center;
     }
+    [data-t3-hud-version] .t3-pop-sec-hdr {
+      flex-wrap: wrap;
+      gap: 4px 8px;
+    }
+    .t3-hud-version-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
     .t3-hud-version-actions, .t3-hud-update-info {
       display: flex;
       align-items: center;
       gap: 8px;
     }
-    .t3-hud-version-actions { font-variant-numeric: tabular-nums; }
+    .t3-hud-version-actions {
+      max-width: 100%;
+      margin-inline-start: auto;
+      font-variant-numeric: tabular-nums;
+    }
+    .t3-hud-version-actions > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .t3-hud-update-info {
       justify-content: space-between;
       color: var(--hud-muted);
@@ -2286,7 +2309,7 @@
     .t3-pop-row span:last-child {
       font-weight: 500;
     }
-    .t3-lang-switch, .t3-hud-update-button {
+    .t3-lang-switch, .t3-hud-update-button, .t3-hud-settings-button {
       border: 1px solid var(--hud-border);
       background: var(--hud-surface);
       color: var(--hud-fg);
@@ -2300,7 +2323,13 @@
       line-height: 1.2;
       transition: background 0.12s ease;
     }
-    .t3-lang-switch:hover, .t3-hud-update-button:not([aria-disabled="true"]):hover {
+    .t3-hud-settings-button {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .t3-hud-settings-button svg { flex: none; }
+    .t3-lang-switch:hover, .t3-hud-settings-button:hover, .t3-hud-update-button:not([aria-disabled="true"]):hover {
       background: var(--hud-hover);
     }
 
@@ -3836,20 +3865,41 @@
     spacedComposerStack = stackEl || null;
   }
 
+  let composerShell = null;
+  let composerSurface = null;
+  let composerSurfaceEditor = null;
+  let composerSurfaceShell = null;
+
+  function findComposerShell() {
+    if (!composerShell?.isConnected) composerShell = document.querySelector('[data-slot="composer-shell"]');
+    return composerShell;
+  }
+
   function findComposerSurface(shell) {
+    if (shell === composerSurfaceShell && composerSurface?.isConnected &&
+        shell.contains(composerSurface) && composerSurfaceEditor?.isConnected &&
+        composerSurface.contains(composerSurfaceEditor)) return composerSurface;
+    composerSurface = null;
+    composerSurfaceEditor = null;
+    composerSurfaceShell = null;
     const editor = shell.querySelector('textarea,[contenteditable="true"],[contenteditable="plaintext-only"]');
     for (let node = editor?.parentElement; node && shell.contains(node); node = node.parentElement) {
       const css = getComputedStyle(node), rect = node.getBoundingClientRect();
       const background = css.backgroundColor && !/^(transparent|rgba\(0,\s*0,\s*0,\s*0\))$/.test(css.backgroundColor);
       const border = parseFloat(css.borderTopWidth) > 0 && css.borderTopStyle !== "none";
-      if (parseFloat(css.borderRadius || css.borderTopLeftRadius) >= 6 && (background || border) && rect.width >= 180 && rect.height >= 28) return node;
+      if (parseFloat(css.borderRadius || css.borderTopLeftRadius) >= 6 && (background || border) && rect.width >= 180 && rect.height >= 28) {
+        composerSurface = node;
+        composerSurfaceEditor = editor;
+        composerSurfaceShell = shell;
+        return node;
+      }
       if (node === shell) break;
     }
     return shell;
   }
 
   // Audit: NEVER cover Settings, Non-Chat Routes, or Modals/Dialogs
-  function isChatComposerVisibleAndUncovered() {
+  function isChatComposerVisibleAndUncovered(shell) {
     // 1) Route check
     try {
       const hint = getRouteHint();
@@ -3859,7 +3909,7 @@
       if (check(path)) return null;
     } catch {}
     // 2) Composer check: bounds are needed to distinguish inline popovers.
-    const shell = document.querySelector('[data-slot="composer-shell"]');
+    if (shell === undefined) shell = document.querySelector('[data-slot="composer-shell"]');
     if (!shell) return null;
     const surface = findComposerSurface(shell);
     let sRect = null;
@@ -3908,8 +3958,8 @@
     return { shell, surface, sRect };
   }
 
-  function syncUiVisibility() {
-    const vis = isChatComposerVisibleAndUncovered();
+  function syncUiVisibility(composer) {
+    const vis = isChatComposerVisibleAndUncovered(composer);
     drawer.classList.toggle("occluded", !vis);
     drawer.setAttribute("aria-hidden", String(!vis || !drawerOpen));
     if (!vis) {
@@ -4123,10 +4173,10 @@
     }
     const header = document.querySelector("header[data-chat-header]");
     const chatCol = document.querySelector("[data-chat-column]");
-    const composer = document.querySelector('[data-slot="composer-shell"]');
+    const composer = findComposerShell();
     ensureLayoutObservers(header, chatCol, composer);
 
-    if (!syncUiVisibility()) return;
+    if (!syncUiVisibility(composer)) return;
 
     setComposerTopSpacing(null);
     const model = composer?.querySelector('[data-chat-provider-model-picker]');
@@ -4986,10 +5036,6 @@
       </div>
       ${showAgyNote ? `<div style="margin-top:6px;font-size:10.5px;color:var(--hud-muted)">${escapeHtml(t("agyNote"))}</div>` : ""}
     `;
-    popover.querySelector(".t3-lang-switch")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      switchLang(langSwitchTarget());
-    });
   }
 
   function resolveModelAvgSpeed(stats, activeModelRaw) {
@@ -5167,22 +5213,27 @@
   function renderStatsPopover() {
     popover.style.width = "324px";
     const version = window.__t3HudReleaseVersion;
-    const versionHtml = typeof version === "string" && version
-      ? `<div data-t3-hud-version>
+    const hasVersion = typeof version === "string" && version.length > 0;
+    const settingsSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+      <path d="M10 2h4l.7 3 1.8 1 3-.9 2 3.5-2.3 2.1v2.6l2.3 2.1-2 3.5-3-.9-1.8 1-.7 3h-4l-.7-3-1.8-1-3 .9-2-3.5 2.3-2.1v-2.6L2.5 8.6l2-3.5 3 .9 1.8-1 .7-3Z"/>
+      <circle cx="12" cy="12" r="3"/>
+    </svg>`;
+    const versionHtml = `<div data-t3-hud-version>
           <div class="t3-pop-sec-hdr">
-            <span>${escapeHtml(t("hudVersion"))}</span>
+            <span class="t3-hud-version-label">
+              <span>${escapeHtml(t("hudVersion"))}</span>
+              <button class="t3-hud-settings-button" type="button" data-t3-hud-settings="open" title="${escapeHtml(t("hudSettingsTitle"))}">${settingsSvg}<span>${escapeHtml(t("hudSettings"))}</span></button>
+            </span>
             <span class="t3-hud-version-actions">
-              <span>v${escapeHtml(version)}</span>
-              <button class="t3-hud-update-button" type="button" data-t3-hud-update="check">${escapeHtml(t("hudUpdateCheck"))}</button>
+              ${hasVersion ? `<span>v${escapeHtml(version)}</span><button class="t3-hud-update-button" type="button" data-t3-hud-update="check">${escapeHtml(t("hudUpdateCheck"))}</button>` : ""}
             </span>
           </div>
-          <div class="t3-hud-update-info">
+          ${hasVersion ? `<div class="t3-hud-update-info">
             <button class="t3-hud-update-button" type="button" data-t3-hud-update="apply" hidden></button>
             <span data-t3-hud-update-status role="status"></span>
             <a class="t3-hud-update-release" data-t3-hud-update-release href="https://github.com/kingmaozi/t3-code-hud/releases" target="_blank" rel="noopener noreferrer" hidden>${escapeHtml(t("hudUpdateReleases"))}</a>
-          </div>
-        </div>`
-      : "";
+          </div>` : ""}
+        </div>`;
     const qInfo = computeQuotaAndContext(latestStats);
     const allQuotasHtml =
       qInfo.currentWindows.length || qInfo.otherWindows.length
@@ -5208,10 +5259,6 @@
         ${allQuotasHtml}
         ${versionHtml}`;
       syncHudUpdateFooter();
-      popover.querySelector(".t3-lang-switch")?.addEventListener("click", (e) => {
-        e.stopPropagation();
-        switchLang(langSwitchTarget());
-      });
       return;
     }
 
@@ -5284,10 +5331,6 @@
       ${versionHtml}
     `;
     syncHudUpdateFooter();
-    popover.querySelector(".t3-lang-switch")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      switchLang(langSwitchTarget());
-    });
   }
 
   function renderQuotaRingCardHtml(provider) {
@@ -5481,20 +5524,26 @@
     if (mode === "context") renderContextRingPopover();
     else if (mode === "quota") renderQuotaRingPopover(providerId);
     else renderStatsPopover();
-    const popW = mode === "context" ? 268 : mode === "quota" ? 276 : 324;
     const anchorRect = anchorEl.getBoundingClientRect();
     const centerX = anchorRect.left + anchorRect.width / 2;
-    const leftPos = Math.max(12, Math.min(window.innerWidth - popW - 14, Math.round(centerX - popW / 2)));
+    const popW = Math.min(parseFloat(popover.style.width), window.innerWidth - 24);
+    const leftPos = Math.max(12, Math.min(window.innerWidth - popW - 12, Math.round(centerX - popW / 2)));
     popover.style.left = `${leftPos}px`;
-    if (anchorRect.top > 260) {
-      popover.style.top = "auto";
-      popover.style.bottom = `${Math.round(window.innerHeight - anchorRect.top + 8)}px`;
-      popover.style.maxHeight = `${Math.floor(anchorRect.top - 20)}px`;
-    } else {
-      popover.style.bottom = "auto";
-      popover.style.top = `${Math.round(anchorRect.bottom + 6)}px`;
-      popover.style.maxHeight = `${Math.max(0, Math.floor(window.innerHeight - anchorRect.bottom - 18))}px`;
-    }
+    const viewportHeight = window.innerHeight;
+    const minHeight = 120;
+    const edge = Math.min(12, Math.max(0, Math.floor((viewportHeight - minHeight) / 2)));
+    const aboveEdge = Math.min(viewportHeight - edge, Math.floor(anchorRect.top - 8));
+    const belowEdge = Math.max(edge, Math.ceil(anchorRect.bottom + 6));
+    const above = aboveEdge - edge;
+    const below = viewportHeight - edge - belowEdge;
+    const fitsAbove = above >= minHeight && (anchorRect.top > 260 || below < minHeight);
+    const fitsBelow = below >= minHeight;
+    // If neither side can fit the controls, let the card overlap its anchor.
+    const maxHeight = fitsAbove ? above : fitsBelow ? below : Math.max(1, viewportHeight - 2 * edge);
+    popover.style.top = fitsAbove ? "auto" : `${fitsBelow ? belowEdge : edge}px`;
+    popover.style.bottom = fitsAbove ? `${viewportHeight - aboveEdge}px` : "auto";
+    popover.style.maxHeight = `${Math.max(minHeight, maxHeight)}px`;
+    popover.style.height = maxHeight < minHeight ? `${maxHeight}px` : "";
     popover.classList.add("visible");
     window.dispatchEvent(new CustomEvent("t3-hud-popover-change", { detail: { visible: true } }));
   }
@@ -5552,6 +5601,20 @@
   popover.addEventListener("focusin", () => clearTimeout(popoverHideTimer));
   popover.addEventListener("focusout", () => hidePopoverDelayed());
   popover.addEventListener("click", (event) => {
+    if (event.target.closest?.('[data-t3-hud-settings="open"]') &&
+        currentPopoverMode === "stats" && popover.classList.contains("visible")) {
+      event.stopPropagation();
+      clearTimeout(popoverHideTimer);
+      popover.classList.remove("visible");
+      window.dispatchEvent(new CustomEvent("t3-hud-popover-change", { detail: { visible: false } }));
+      window.dispatchEvent(new CustomEvent("t3-hub-open-settings", { detail: { tab: "general", toggle: true } }));
+      return;
+    }
+    if (event.target.closest?.(".t3-lang-switch")) {
+      event.stopPropagation();
+      switchLang(langSwitchTarget());
+      return;
+    }
     const agyProbeBtn = event.target.closest?.("[data-hud-agy-probe]");
     if (agyProbeBtn) {
       event.stopPropagation();
@@ -6405,7 +6468,7 @@
 
   function toggleDrawer(forceState) {
     const nextOpen = typeof forceState === "boolean" ? forceState : !drawerOpen;
-    if (nextOpen && !isChatComposerVisibleAndUncovered()) return;
+    if (nextOpen && !isChatComposerVisibleAndUncovered(findComposerShell())) return;
     drawerOpen = nextOpen;
     drawer.classList.toggle("closed", !drawerOpen);
     drawer.setAttribute("aria-hidden", String(!drawerOpen));
@@ -6551,14 +6614,9 @@
   // Observe structural mounts without attribute storms on every streaming token
   const domObserver = new MutationObserver((records) => {
     if (disposed || document.hidden) return;
-    refreshStats._observeSelection?.(readLiveT3State());
-    let relevant = false;
-    for (let i = 0; i < records.length; i++) {
-      if (!isHudOwnNode(records[i].target)) {
-        relevant = true;
-        break;
-      }
-    }
+    const relevant = records.some(({ target }) => !isHudOwnNode(target));
+    // Keep selection tracking during requests so a stale response stays rejectable.
+    if (relevant || statsInFlight) refreshStats._observeSelection?.(readLiveT3State());
     if (!relevant) return;
     const next = getRouteHint();
     if (next !== currentPathHint) {
