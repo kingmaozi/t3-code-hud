@@ -26,10 +26,15 @@ const OPTIONAL_HOT_SOURCES = Object.freeze({
   "hub-memory-access.cjs": "src/hub-memory-access.cjs",
   "hub-memory-connections.cjs": "src/hub-memory-connections.cjs",
   "hub-model-rates.cjs": "src/hub-model-rates.cjs",
+  "hub-plugin-host.cjs": "src/hub-plugin-host.cjs",
+  "hub-provider-resources.cjs": "src/hub-provider-resources.cjs",
   "hub-task-board.cjs": "src/hub-task-board.cjs",
   "hub-telemetry-guard.cjs": "src/hub-telemetry-guard.cjs",
   "hub-devin-quota.cjs": "src/hub-devin-quota.cjs",
   "hud-config.cjs": "src/hud-config.cjs",
+  "plugins/t3-hub-memory/plugin.json": "plugins/t3-hub-memory/plugin.json",
+  "plugins/t3-hub-memory/backend.cjs": "plugins/t3-hub-memory/backend.cjs",
+  "plugins/t3-hub-memory/ui.js": "plugins/t3-hub-memory/ui.js",
 });
 const ALL_HOT_SOURCES = Object.freeze({
   ...HOT_SOURCES,
@@ -73,8 +78,14 @@ function validateBundle(bundle, expectedVersion) {
   for (const name of names) {
     const code = bundle.files[name];
     if (typeof code !== "string" || !code.trim()) throw invalidPackage();
-    try { new Script(name.endsWith(".cjs") ? wrap(code) : code, { filename: name }); }
-    catch { throw invalidPackage(); }
+    if (name.endsWith(".json")) {
+      let parsed;
+      try { parsed = JSON.parse(code); } catch { throw invalidPackage(); }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw invalidPackage();
+    } else {
+      try { new Script(name.endsWith(".cjs") ? wrap(code) : code, { filename: name }); }
+      catch { throw invalidPackage(); }
+    }
   }
   return bundle;
 }
@@ -260,10 +271,39 @@ function readOriginal(filename) {
   return { data: fs.readFileSync(filename), mode: info.mode & 0o777 };
 }
 
+function ensureSafeSubdir(rootDir, relPath) {
+  const dirRel = path.dirname(relPath);
+  if (!dirRel || dirRel === ".") return;
+  const parts = dirRel.split("/").filter(Boolean);
+  let cur = rootDir;
+  for (const part of parts) {
+    if (part === "." || part === "..") throw new UpdateError("UPDATE_FAILED", "Invalid update target path.");
+    cur = path.join(cur, part);
+    const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        throw new UpdateError("UPDATE_FAILED", "An installed HUD directory is not a regular directory.");
+      }
+    } else {
+      fs.mkdirSync(cur, { mode: 0o700 });
+    }
+  }
+}
+
 function restoreOriginal(pluginDir, directory, name, original) {
   const destination = path.join(pluginDir, name);
-  if (!original) return fs.rmSync(destination, { force: true });
-  const temporary = path.join(directory, "restore-" + name);
+  if (!original) {
+    fs.rmSync(destination, { force: true });
+    const resolvedRoot = path.resolve(pluginDir);
+    let cur = path.dirname(destination);
+    while (cur && path.resolve(cur) !== resolvedRoot && path.resolve(cur).startsWith(resolvedRoot + path.sep)) {
+      try { fs.rmdirSync(cur); } catch { break; }
+      cur = path.dirname(cur);
+    }
+    return;
+  }
+  ensureSafeSubdir(pluginDir, name);
+  const temporary = path.join(directory, "restore-" + name.replace(/[\\/]/g, "__"));
   fs.writeFileSync(temporary, original.data, { mode: original.mode, flag: "wx" });
   fs.renameSync(temporary, destination);
 }
@@ -352,7 +392,11 @@ async function activateBundle(bundle, pluginDir, runtime, pending, currentVersio
   try {
     for (const [name, data] of Object.entries(files)) {
       const original = originals.get(name);
-      if (original) fs.writeFileSync(path.join(backup, name), original.data, { mode: 0o600, flag: "wx" });
+      if (original) {
+        ensureSafeSubdir(backup, name);
+        fs.writeFileSync(path.join(backup, name), original.data, { mode: 0o600, flag: "wx" });
+      }
+      ensureSafeSubdir(stage, name);
       fs.writeFileSync(path.join(stage, name), data, { mode: 0o600, flag: "wx" });
     }
     const transaction = {
@@ -367,6 +411,7 @@ async function activateBundle(bundle, pluginDir, runtime, pending, currentVersio
     fs.renameSync(stagedJournal, pending);
     journal = transaction;
     for (const name of Object.keys(files)) {
+      ensureSafeSubdir(pluginDir, name);
       fs.renameSync(path.join(stage, name), path.join(pluginDir, name));
     }
     await runtime.reload(sha256(bundle.files["backend.cjs"]));

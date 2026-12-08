@@ -1326,3 +1326,41 @@ test("CDP cold start defers bridge launch until main window verification, ignore
     assert.equal(optFresh.headers.get("vary"), "Origin");
   }
 });
+
+test("CDP /rpc always passes { trustedLocalAdmin: false } even for adminToken and /unmount-plugin rejects targetId", async (t) => {
+  const seenCalls = [];
+  const { host } = await cdpFixture(
+    t,
+    [{ targetId: "main-1", type: "page", title: "T3 Code", url: "t3code://app/" }],
+    {
+      backend: {
+        hubCall: async (action, payload, ctx) => {
+          seenCalls.push({ action, payload, ctx });
+          return { ok: true };
+        },
+      },
+    }
+  );
+  const info = await host.start();
+  const res = await fetch(`${info.url}/rpc`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-T3-Hud-Token": info.adminToken },
+    body: JSON.stringify({
+      method: "hubCall",
+      args: ["hubPlugins:install", { sourcePath: "/tmp/evil", _trustedLocalAdmin: true, allowUntrustedLocalInstall: true }],
+    }),
+  });
+  assert.equal(res.status, 200);
+  assert.equal(seenCalls.length, 1);
+  assert.deepEqual(seenCalls[0].ctx, { trustedLocalAdmin: false });
+  assert.equal("_trustedLocalAdmin" in seenCalls[0].payload, false);
+  assert.equal("allowUntrustedLocalInstall" in seenCalls[0].payload, false);
+
+  const badUnmount = await fetch(`${info.url}/unmount-plugin`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-T3-Hud-Token": info.adminToken },
+    body: JSON.stringify({ id: "demo-plugin", targetId: "main-1" }),
+  });
+  assert.equal(badUnmount.status, 400);
+  assert.deepEqual(await badUnmount.json(), { ok: false, error: "global_op_rejects_targetId" });
+});

@@ -8,25 +8,42 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 const { TextEncoder } = require("node:util");
-const { createHostSettingsManager, CODEX_EDITABLE_KEYS, MUSE_KEYS, PI_KEYS } = require("../src/hub-host-settings.cjs");
 
 const repo = path.resolve(__dirname, "..");
 const drawerSource = fs.readFileSync(path.join(repo, "src/hub-drawer-ui.js"), "utf8");
+const memoryPluginSource = fs.readFileSync(path.join(repo, "plugins/t3-hub-memory/ui.js"), "utf8");
 const rendererSource = fs.readFileSync(path.join(repo, "src/renderer-ui.js"), "utf8");
 const attacks = ['<img src=x onerror=alert(1)>', '" autofocus onfocus="alert(1)', "'</textarea><svg onload=alert(1)>&"];
 
 function node() {
   const classes = new Set(), attrs = new Map(), properties = new Map();
   return {
-    innerHTML: "", textContent: "", hidden: false, dataset: {}, children: [],
+    innerHTML: "", textContent: "", hidden: false, isConnected: true, dataset: {}, children: [], firstElementChild: null, lastElementChild: null,
     style: { setProperty: (key, value) => properties.set(key, value), getPropertyValue: (key) => properties.get(key) || "", removeProperty: (key) => properties.delete(key) },
     setAttribute: (key, value) => attrs.set(key, String(value)), getAttribute: (key) => attrs.get(key) ?? null, removeAttribute: (key) => attrs.delete(key),
     getClientRects: () => [{ width: 200, height: 30 }], getBoundingClientRect: () => ({ left: 100, right: 700, top: 600, bottom: 720, width: 600, height: 120 }),
-    appendChild(child) { child.parentElement = this; this.children.push(child); this.lastElementChild = child; },
+    appendChild(child) { child.parentElement = this; this.children = this.children.filter((x) => x !== child); this.children.push(child); this.firstElementChild = this.children[0] || null; this.lastElementChild = this.children[this.children.length - 1] || null; },
+    prepend(child) { child.parentElement = this; this.children = this.children.filter((x) => x !== child); this.children.unshift(child); this.firstElementChild = this.children[0] || null; this.lastElementChild = this.children[this.children.length - 1] || null; },
     closest: () => null, matches: () => false, addEventListener() {}, removeEventListener() {}, remove() { this.removed = true; },
     classList: { add: (s) => classes.add(s), remove: (s) => classes.delete(s), toggle(s, on) { on ? classes.add(s) : classes.delete(s); }, contains: (s) => classes.has(s) },
     querySelector: () => null, querySelectorAll: () => [], contains: () => false,
   };
+}
+
+function composerMock(surfaceRect = { left: 240, right: 1040, top: 620, bottom: 760, width: 800, height: 140 }) {
+  const shell = node(), editor = node();
+  shell.getBoundingClientRect = () => surfaceRect;
+  shell.getClientRects = () => [surfaceRect];
+  shell.contains = (el) => el === shell || el === editor || shell.children.includes(el);
+  shell.querySelector = (sel) => sel.includes("textarea") ? editor : null;
+  editor.nodeType = 1;
+  editor.tagName = "TEXTAREA";
+  editor.parentElement = shell;
+  editor.getBoundingClientRect = () => ({ left: surfaceRect.left + 12, right: surfaceRect.right - 12, top: surfaceRect.top + 12, bottom: surfaceRect.bottom - 12, width: surfaceRect.width - 24, height: surfaceRect.height - 24 });
+  editor.getClientRects = () => [editor.getBoundingClientRect()];
+  editor.closest = (sel) => sel.includes("composer-shell") || sel.includes("data-composer") ? shell : null;
+  shell.appendChild(editor);
+  return { shell, editor };
 }
 
 // Exercise the actual closed-over UI functions without adding production test hooks
@@ -45,39 +62,38 @@ function harness(rpc = async () => ({}), environment = {}) {
     innerWidth: environment.innerWidth ?? 1280, innerHeight: environment.innerHeight ?? 800, getComputedStyle: () => ({ visibility: "visible" }),
     CustomEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     localStorage: environment.localStorage || { getItem: () => null, setItem() {} },
-    setTimeout: () => 1, clearTimeout() {}, console, crypto: webcrypto, TextEncoder,
+    setTimeout: environment.setTimeout || (() => 1), clearTimeout: environment.clearTimeout || (() => {}), console, crypto: webcrypto, TextEncoder,
   };
   const expose = `if (opts.__testHarness) {
     root = opts.root; content = opts.content;
     settingsPanel = root.querySelector("#t3-hub-settings-panel"); settingsPanel.querySelector = root.querySelector;
-    handle = null; titleControls = root.querySelector("#t3-hub-title-controls"); memoryHandle = root.querySelector("#t3-hub-memory-handle"); memoryToggle = root.querySelector("#t3-hub-memory-toggle"); settingsHandle = root.querySelector("#t3-hub-settings-handle"); updateHandle = root.querySelector("#t3-hub-update-handle"); planHandle = root.querySelector("#t3-hub-plan-handle"); artifactDock = root.querySelector("#t3-hub-artifact-dock"); drawer = root.querySelector("#t3-hub-drawer"); liveBoard = root.querySelector("#t3-hub-live-board");
+    titleControls = root.querySelector("#t3-hub-title-controls"); titleSlot = root.querySelector("#t3-hub-plugin-title-slot"); updateHandle = root.querySelector("#t3-hub-update-handle"); planDock = root.querySelector("#t3-hub-plan-dock"); planHandle = root.querySelector("#t3-hub-plan-handle"); artifactDock = root.querySelector("#t3-hub-artifact-dock"); drawer = root.querySelector("#t3-hub-drawer"); liveBoard = root.querySelector("#t3-hub-live-board");
+    const memoryHandle = root.querySelector("#t3-hub-memory-handle"), memoryToggle = root.querySelector("#t3-hub-memory-toggle");
 
-    return {state, cache, errors, settingsValues, renderSettings, loadSettings, saveNativeSettings, renderHubSettingsPanel, refreshOfficialTelemetry,
+    return {state, cache, errors, pluginHost, renderHubSettingsPanel, refreshOfficialTelemetry,
       renderHudUpdatePill, renderHudUpdateSection, checkHudUpdate, applyHudUpdate, handleHudUpdatePillClick, loadHudUpdateConfig, setAutoHotUpdate, maybeTriggerAutoHotUpdate, scheduleHudUpdateCheck, restoreHudUpdateCache, readHudUpdateCache, onExternalHudUpdateState, sanitizeHudReleaseUrl, copyHudUpdateCommand,
-      onInput, onChange, onClick, onEditorKeydown, renderMemory, renderMemoryConnections, renderMemoryList, renderHooks, renderSkillList, renderMcpList,
-      renderSubagents, renderCommander, renderPlugins, subagentItems, persistSubagent, setCooperationMode, hookItems, setDomainScope, saveHook, deleteHook, boardMarkup, boardSourceLabel, brandIcon, request, esc, agentHosts,
-      hubThemes, themeSwitcher, applyTheme, setTheme, currentThreadId, syncThread, checkRoute, pollBoard, updateBoard, renderLiveBoard, renderArtifactDock, renderBoardTab, loadTab, flushBoardRender,
-      composerSurface, findSessionRelationsCard, positionConversationTools, startBoardDrag, moveBoardDrag, endBoardDrag, cancelBoardDrag, formatExactTime, renderMemoryHistory,
+      onInput, onChange, onClick, onEditorKeydown, boardSourceLabel, request, esc,
+      hubThemes, themeSwitcher, applyTheme, setTheme, currentThreadId, syncThread, checkRoute, pollBoard, renderLiveBoard, renderArtifactDock, loadTab,
+      composerSurface, positionConversationTools,
       refreshContext, routeHint, routeKey, boardMismatch, projectContextReady, syncOcclusion,
-      findConversationTitleAnchor, placePlanHandle, handlePlanPointerDown, handlePlanPointerEnter, handlePlanPointerLeave, handlePlanClick, setPlanPopover,
+      findConversationTitleAnchor, placeTitleControls, findNativeComposerPillRow, placePlanHandle, positionPlanPopover, handlePlanPointerDown, handlePlanPointerEnter, handlePlanPointerLeave, handlePlanClick, setPlanPopover,
       normalizeRemoteThreadPlan, normalizeRemotePlanMirror, newestRemotePlan, planMirrorRelativePath, remotePlanEnvironmentId, remotePlanContextReady, resetProjectData,
-      switchTab,
-      runImport, setSkillScope, saveMcpMode, renderChrome, renderTab, parseScopeParts,
-      renderMemoryAgentAccess, setMemoryAgentAccess, runMemorySetup, copyMemorySetupPrompt, providerMemorySetupPrompt, copyProviderMemorySetupPrompt, renderMemoryRuntime, memoryMcpConfigText, copyMemoryMcpConfig, refreshMemoryAgentAccess, openMemoryFromTitle, toggleMemoryAccessFromTitle, renderMemoryTitleControls,
-      memoryPayload, memoryProjectReady, selectedMemoryRoot, selectedMemoryProject, loadMemories, refreshMemoryOverview, renderMemoryNav, renderMemoryList, renderNewMemory, memorySelection, runMemoryVectorTest,
+      switchTab, renderChrome, renderTab, parseScopeParts,
       planStepProgress,
-      saveMemory, deleteMemory, promoteMemory, consolidateMemory, rollbackMemory,
       isContextLoading: () => contextLoading,
-      snapshot: ${drawerSource.match(/snapshot: (.*),\n destroy:/)[1]}, ready: () => { contextLoading = false; },
+      snapshot: ${drawerSource.match(/snapshot: (.*),\n\s*destroy:/)[1]}, ready: () => { contextLoading = false; },
       setCurrentRoute: () => { lastRoute = routeKey(); lastBoardRoute = boardScopeRoute(); },
       routeScope: () => ({ cached: lastBoardRoute, current: boardScopeRoute() }),
-      titleControls, memoryHandle, memoryToggle, settingsHandle, updateHandle, artifactDock, timers,
-      setStyle: (fn) => { getComputedStyle = fn; }, destroy: () => { disposed = true; cancelTimer(updateBgTimer); updateBgTimer = null; timers.forEach(clearTimeout); timers.clear(); liveBoard?.remove(); artifactDock?.remove(); titleControls?.remove(); planHandle?.remove(); }};
+      titleControls, titleSlot, memoryHandle, memoryToggle, updateHandle, planDock, planHandle, liveBoard, artifactDock, timers,
+      setStyle: (fn) => { getComputedStyle = fn; }, destroy: () => { disposed = true; for (const pid of pluginHost.listMounted()) pluginHost.unmount(pid); cancelTimer(updateBgTimer); updateBgTimer = null; timers.forEach(clearTimeout); timers.clear(); liveBoard?.remove(); artifactDock?.remove(); titleControls?.remove(); planDock?.remove(); planHandle?.remove(); }};
   }`;
   vm.runInNewContext(drawerSource.replace("    const api = {", expose + "\n    const api = {"), sandbox, { filename: "hub-drawer-ui.js" });
-  const ui = sandbox.window.__t3MountSidecarHub({ __testHarness: true, root, content, hubRpc: rpc });
+  const coreUi = sandbox.window.__t3MountSidecarHub({ __testHarness: true, root, content, hubRpc: rpc });
+  vm.runInNewContext(memoryPluginSource, sandbox, { filename: "plugins/t3-hub-memory/ui.js" });
+  const memPlugin = sandbox.window.__t3HubPluginHost.getPlugin("t3-hub-memory");
+  assert.ok(memPlugin, "t3-hub-memory plugin must mount into __t3HubPluginHost");
   if (!sandbox.document.body) sandbox.document.body = node();
-  return { ...ui, root, content, nodes, sandbox };
+  return { ...memPlugin, ...coreUi, root, content, nodes, sandbox };
 }
 
 function confirmMemoryProject(ui, projectRoot = "/fixture", threadId = "thread-a") {
@@ -269,7 +285,7 @@ test("title memory switch treats unknown as off, controls local access, and repo
   assert.ok(calls.some(({ action, payload }) => action === "memory:agentAccess:set" && payload.enabled === false));
   assert.equal(ui.memoryToggle.getAttribute("aria-checked"), "false");
   assert.match(ui.memoryToggle.innerHTML, /关/);
-  assert.match(drawerSource, /本机设置，不用于 Connect 远端会话/);
+  assert.match(memoryPluginSource, /本机设置，不用于 Connect 远端会话/);
 });
 
 test("memory services show backend model and port separately from stdio MCP, and copy a private-data-free config", async () => {
@@ -388,42 +404,50 @@ test("memory connection failures degrade safely and offer refresh", () => {
   assert.doesNotMatch(html, /private config path/);
 });
 
-test("title controls follow the native Thread actions heading without a floating Hub handle", () => {
+test("title controls follow the native Thread actions heading while plan pill docks above composer", () => {
   const parent = { inserted: null };
-  const button = { parentElement: parent, after(element) { parent.inserted = element; element.parentElement = parent; element.previousElementSibling = this; }, appendChild() { throw new Error("plan button must not be nested inside native button"); } };
+  const button = { parentElement: parent, after(element) { parent.inserted = element; element.parentElement = parent; element.previousElementSibling = this; }, appendChild() { throw new Error("controls must not be nested inside native button"); } };
   const heading = {
-    textContent: "Current chat", tagName: "H1", parentElement: button,
+    textContent: "Current chat", tagName: "H1", parentElement: button, isConnected: true,
     getBoundingClientRect: () => ({ left: 40, right: 220, top: 18, bottom: 44, width: 180, height: 26 }),
     getClientRects: () => [{ width: 180, height: 26 }], getAttribute: () => null,
     closest: (selector) => selector === "button,[role=button]" ? button : null,
   };
-  const ui = harness(undefined, { document: { querySelectorAll: (selector) => selector.includes("thread-actions") ? [heading] : [] } });
+  const { editor } = composerMock();
+  const ui = harness(undefined, {
+    document: { querySelectorAll: (selector) => selector.includes("thread-actions") ? [heading] : selector.includes("composer-shell") ? [editor] : [] },
+  });
   const entry = ui.root.querySelector("#t3-hub-plan-handle");
   const controls = ui.titleControls;
   assert.equal(ui.findConversationTitleAnchor(), heading, "breadcrumb headings in native navigation remain eligible");
-  controls.appendChild(entry);
-  assert.equal(ui.placePlanHandle(), true);
+  assert.equal(ui.placeTitleControls(), true);
   assert.equal(parent.inserted, controls);
   assert.equal(controls.parentElement, parent);
-  assert.equal(entry.parentElement, controls, "the current plan pill stays in the inline title controls");
+  assert.equal(ui.placePlanHandle(), true);
+  assert.equal(entry.parentElement, ui.planDock, "plan pill docks in independent #t3-hub-plan-dock when no native pill row is present");
   assert.equal(entry.style.WebkitAppRegion, "no-drag");
-  assert.match(drawerSource, /id="t3-hub-memory-handle"[^>]*data-action="open-memory"/);
-  assert.match(drawerSource, /id="t3-hub-memory-toggle" role="switch"/);
+  assert.match(memoryPluginSource, /id="t3-hub-memory-handle"[^>]*data-action="open-memory"/);
+  assert.match(memoryPluginSource, /id="t3-hub-memory-toggle" role="switch"/);
   assert.doesNotMatch(drawerSource, /<button type="button" id="t3-hub-handle"/);
   assert.doesNotMatch(drawerSource, /#t3-hub-handle\{position:fixed/);
   ui.applyTheme("dark");
   assert.equal(entry.style.getPropertyValue("--hub-ink"), "#f8fafc");
+  assert.equal(controls.style.getPropertyValue("--hub-ink"), "#f8fafc");
   ui.destroy();
-  assert.equal(entry.removed, true, "destroy removes a button already moved outside the Hub root");
+  assert.equal(entry.removed, true, "destroy removes the plan handle");
+  assert.equal(ui.planDock.removed, true, "destroy removes the plan dock");
   assert.equal(controls.removed, true, "destroy removes the whole external title control group");
   assert.match(drawerSource, /getElementById\("t3-hub-title-controls"\)\?\.remove\(\)/, "a hot rebuild removes the previous external title controls");
+  assert.match(drawerSource, /getElementById\("t3-hub-plan-dock"\)\?\.remove\(\)/, "a hot rebuild removes the previous plan dock");
+  assert.match(drawerSource, /getElementById\("t3-hub-plan-handle"\)\?\.remove\(\)/, "a hot rebuild removes the previous plan handle");
 });
 
 test("plan indicator hover, touch and keyboard activation keep the popover usable", () => {
-  const ui = harness(), entry = ui.root.querySelector("#t3-hub-plan-handle");
+  const { editor } = composerMock();
+  const ui = harness(undefined, { document: { querySelectorAll: (selector) => selector.includes("composer-shell") ? [editor] : [] } });
+  const entry = ui.root.querySelector("#t3-hub-plan-handle"), popover = ui.root.querySelector("#t3-hub-live-board");
+  entry.getBoundingClientRect = () => ({ left: 560, right: 680, top: 584, bottom: 612, width: 120, height: 28 });
   ui.ready();
-  const heading = { textContent: "Current chat", parentElement: null, getBoundingClientRect: () => ({ left: 40, right: 220, top: 18, bottom: 44, width: 180, height: 26 }), getClientRects: () => [{ width: 180, height: 26 }], getAttribute: () => null, closest: () => null, after(element) { element.parentElement = this.parentElement; element.previousElementSibling = this; } };
-  ui.sandbox.document.querySelectorAll = (selector) => selector.includes("thread-actions") ? [heading] : [];
   ui.state.connected = true; ui.state.threadId = "thread-a"; ui.cache.board = { steps: [{ id: "step", text: "Plan", status: "pending" }] };
   ui.renderLiveBoard();
   assert.equal(entry.hidden, false);
@@ -433,6 +457,7 @@ test("plan indicator hover, touch and keyboard activation keep the popover usabl
   ui.handlePlanPointerDown({ pointerType: "touch" });
   ui.handlePlanClick(event());
   assert.equal(ui.state.planOpen, true); assert.equal(ui.state.planPinned, true);
+  assert.equal(popover.dataset.placement, "top", "plan popover opens upward by default above the composer");
   ui.handlePlanPointerLeave({ relatedTarget: null });
   assert.equal(ui.state.planPinned, true, "pointerleave cannot dismiss a touch-pinned popover");
   ui.handlePlanPointerDown({ pointerType: "touch" });
@@ -446,7 +471,7 @@ test("plan indicator hover, touch and keyboard activation keep the popover usabl
   assert.equal(ui.state.planPinned, true, "keyboard activation pins the popover for reading");
 });
 
-test("title plan pill shows the active step in a blue progress ring and marks a finished plan", () => {
+test("composer plan pill renders Figure-1 list-checks icon, Pending/Done status, and tabular completed/total count", () => {
   const ui = harness();
   ui.ready(); Object.assign(ui.state, { connected: true, threadId: "thread-a", context: { threadId: "thread-a" } });
   ui.cache.board = { steps: [
@@ -456,15 +481,24 @@ test("title plan pill shows the active step in a blue progress ring and marks a 
   ], progress: { completed: 1, total: 6 } };
   ui.renderLiveBoard();
   const pill = ui.root.querySelector("#t3-hub-plan-handle");
-  assert.match(pill.innerHTML, /hub-plan-ring/);
-  assert.match(pill.innerHTML, /第 2 \/ 6 步/);
-  assert.match(drawerSource, /\.hub-plan-ring-progress\{[^}]*stroke:#3980f6/);
-  assert.equal(ui.planStepProgress().current, 2);
+  assert.match(pill.innerHTML, /class="hub-plan-icon"[\s\S]*width="14" height="14"/);
+  assert.match(pill.innerHTML, /<span class="hub-plan-status">待处理<\/span>/);
+  assert.match(pill.innerHTML, /<span class="hub-plan-count">1\/6<\/span>/);
+  assert.match(drawerSource, /#t3-hub-plan-handle\{[^}]*height:28px[^}]*background:var\(--hub-bg\)[^}]*color:var\(--hub-ink\)/);
+  assert.doesNotMatch(drawerSource, /#t3-hub-plan-handle\{[^}]*background:#fff/i, "plan pill must use theme CSS vars without hardcoded light overrides");
+  const progress = ui.planStepProgress();
+  assert.equal(progress.current, 2);
+  assert.equal(progress.completed, 1);
+  assert.equal(progress.total, 6);
+  assert.equal(progress.done, false);
+  assert.equal(progress.label, "第 2 / 6 步");
 
   ui.cache.board = { steps: Array.from({ length: 6 }, (_, index) => ({ id: String(index), text: `Done ${index + 1}`, status: "completed" })), progress: { completed: 6, total: 6 } };
   ui.renderLiveBoard();
-  assert.match(pill.innerHTML, /第 6 \/ 6 步 · 已完成/);
-  assert.match(pill.innerHTML, /stroke-dashoffset="0\.00"/);
+  assert.match(pill.innerHTML, /<span class="hub-plan-status">已完成<\/span>/);
+  assert.match(pill.innerHTML, /<span class="hub-plan-count">6\/6<\/span>/);
+  assert.equal(ui.planStepProgress().done, true);
+  assert.equal(ui.planStepProgress().percent, 100);
 });
 
 test("project changes invalidate connection status before the next memory refresh", async () => {
@@ -559,6 +593,8 @@ test("Connect can read only the validated Hub plan mirror from the current remot
   assert.equal(ui.cache.board.source, "hub-mirror");
   assert.deepEqual(JSON.parse(JSON.stringify(ui.cache.board.steps)), [{ id: "a", text: "First", status: "completed" }, { id: "b", text: "Next", status: "in-progress" }, { id: "xss", text: '<img src=x onerror=alert(1)>', status: "pending" }]);
   ui.renderLiveBoard();
+  assert.equal(ui.root.querySelector("#t3-hub-live-board").innerHTML, "", "closed popover is lazily skipped");
+  ui.setPlanPopover(true);
   const planHtml = ui.root.querySelector("#t3-hub-live-board").innerHTML;
   assert.match(planHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.doesNotMatch(planHtml, /<img src=x onerror=alert\(1\)>/);
@@ -619,6 +655,7 @@ test("the title pill reads a verified local Codex child directly and discards it
     getBoundingClientRect: () => ({ left: 40, right: 220, top: 18, bottom: 44, width: 180, height: 26 }),
     after(element) { element.parentElement = {}; element.previousElementSibling = this; },
   };
+  const { editor } = composerMock();
   const ui = harness(async (action, payload) => {
     calls.push({ action, payload });
     if (action === "hub:getContext") return context(parentId);
@@ -628,7 +665,7 @@ test("the title pill reads a verified local Codex child directly and discards it
     if (calls.length === 1) return plan;
     return new Promise((resolve) => { finishChildRead = resolve; });
   }, {
-    document: { querySelectorAll: (selector) => selector.includes("thread-actions") ? [heading] : [] },
+    document: { querySelectorAll: (selector) => selector.includes("thread-actions") ? [heading] : selector.includes("composer-shell") ? [editor] : [] },
     window: {
       __TSR_ROUTER__: router,
       // Native local chat components expose the same workspace props as Connect.
@@ -651,7 +688,8 @@ test("the title pill reads a verified local Codex child directly and discards it
   const pill = ui.root.querySelector("#t3-hub-plan-handle");
   const popover = ui.root.querySelector("#t3-hub-live-board");
   assert.equal(pill.hidden, false);
-  assert.match(pill.innerHTML, /第 3 \/ 5 步/);
+  assert.match(pill.innerHTML, /<span class="hub-plan-status">待处理<\/span>/);
+  assert.match(pill.innerHTML, /<span class="hub-plan-count">2\/5<\/span>/);
   ui.setPlanPopover(true);
   assert.equal(popover.hidden, false);
   assert.match(popover.innerHTML, /Current child step/);
@@ -773,63 +811,12 @@ test("Hub no longer intercepts native composer input or keyboard shortcuts", () 
   assert.doesNotMatch(drawerSource, /t3-hub-slash-palette|request\("slash:list"/);
 });
 
-function fixture(t) {
-  const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-v3-frontend-"));
-  t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
-  for (const dir of [".codex", ".config/muse", ".pi/agent"]) fs.mkdirSync(path.join(homeDir, dir), { recursive: true });
-  fs.writeFileSync(path.join(homeDir, ".codex/config.toml"), '# Preserve this comment\nmodel = "codex-only"\nmodel_reasoning_effort = "medium"\n[mcp_servers.keep]\ncommand = "keep"\n');
-  fs.writeFileSync(path.join(homeDir, ".config/muse/settings.json"), JSON.stringify({ model: "muse-only", permissionMode: "ask", preserved: 42 }));
-  fs.writeFileSync(path.join(homeDir, ".pi/agent/settings.json"), JSON.stringify({ defaultModel: "pi-only", defaultProvider: "pi-provider", thinkingLevel: "high" }));
-  const manager = createHostSettingsManager({ homeDir });
-  const calls = [];
-  const rpc = async (action, payload) => {
-    calls.push({ action, payload: JSON.parse(JSON.stringify(payload)) });
-    try {
-      if (action === "settings:get") return manager.getSettingsSnapshot();
-      if (action === "settings:update") return manager.updateHostSetting(payload);
-      if (action === "settings:getRule") return manager.getRuleContent(payload.host);
-      if (action === "settings:saveRule") return manager.saveRuleContent(payload.host, payload.content, payload.expectedContent, payload.expectedTarget);
-      throw new Error(`Unexpected RPC: ${action}`);
-    } catch (error) { return { ok: false, error: error.message }; }
-  };
-  return { homeDir, manager, calls, rpc };
-}
-
-function change(ui, key, value) {
-  ui.onInput({ target: { name: "native-setting", dataset: { settingsKey: key }, value } });
-}
-
-function nativeControl(ui, key) {
-  const controls = [...ui.content.innerHTML.matchAll(/<input\b[^>]*>|<textarea\b[^>]*>[^]*?<\/textarea>/g)];
-  const control = controls.find(([tag]) => tag.slice(0, tag.indexOf(">") + 1).includes(`data-settings-key="${key}"`));
-  assert.ok(control, `missing native settings control: ${key}`);
-  const [opening, tagName, attributes] = control[0].match(/^<(input|textarea)\b([^>]*)>/);
-  const body = tagName === "textarea" ? control[0].slice(opening.length, -"</textarea>".length) : "";
-  const text = tagName === "textarea" ? body.replace(/\r\n?/g, "\n").replace(/^\n/, "") : attributes.match(/\bvalue="([^"]*)"/)[1];
-  const entities = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", "#13": "\r", "#10": "\n" };
-  const value = text.replace(/&(amp|lt|gt|quot|#39|#13|#10);/g, (_, name) => entities[name]);
-  return { tagName, attributes, value: tagName === "textarea" ? value.replace(/\r\n?/g, "\n") : value.replace(/[\r\n]/g, "") };
-}
-
-function inputValue(ui, key) { return nativeControl(ui, key).value; }
-
 function clickSettingsAction(ui, dataset) {
   const button = node();
   Object.assign(button, { dataset, tagName: "BUTTON", isConnected: true });
   ui.root.contains = (target) => target === button;
   ui.onClick({ target: { closest: () => button } });
   return button;
-}
-
-function clickClearSettings(ui, key) {
-  assert.match(ui.content.innerHTML, new RegExp(`data-host-field-clear="${key}"`), `missing clear action for ${key}`);
-  clickSettingsAction(ui, { action: "clear-native-setting", hostFieldClear: key });
-}
-
-async function clickSaveSettings(ui) {
-  const button = clickSettingsAction(ui, { action: "save-native-settings" });
-  await new Promise(setImmediate);
-  assert.equal(button.disabled, false, "the save button finishes its work");
 }
 
 function assertInert(html) {
@@ -841,414 +828,8 @@ function assertInert(html) {
   assert.doesNotMatch(html, /(?:src|href)\s*=\s*["'](?:javascript|vbscript|file):/i);
 }
 
-test("settings renders only the selected host from real flat snapshots and wrapped snapshots", (t) => {
-  const { manager, homeDir } = fixture(t);
+test("memory list, settings panel, and plan popover escape hostile text", () => {
   const ui = harness();
-  for (const wrapped of [false, true]) for (const host of ["codex", "muse", "pi"]) {
-    const snapshot = manager.getSettingsSnapshot();
-    ui.cache.settings = wrapped ? { hosts: snapshot } : snapshot;
-    ui.state.settingsHost = host;
-    ui.renderSettings();
-    assert.equal(ui.settingsValues().path, snapshot[host].path);
-    assert.ok(ui.content.innerHTML.includes(path.join(homeDir, host === "codex" ? ".codex/config.toml" : host === "muse" ? ".config/muse/settings.json" : ".pi/agent/settings.json")));
-    assert.match(ui.content.innerHTML, new RegExp(`${host}-only`));
-    for (const other of ["codex", "muse", "pi"].filter((x) => x !== host)) assert.ok(!ui.content.innerHTML.includes(`${other}-only`));
-  }
-});
-
-test("settings submits changed keys as {host,key,value}, persists and refreshes without touching unrelated content", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  await ui.loadSettings();
-  ui.renderSettings();
-  change(ui, "model", "new-model");
-  change(ui, "model_reasoning_effort", "high");
-  await ui.saveNativeSettings();
-  assert.deepEqual(f.calls.filter((x) => x.action === "settings:update").map((x) => x.payload), [
-    { host: "codex", key: "model", value: "new-model" },
-    { host: "codex", key: "model_reasoning_effort", value: "high" },
-  ]);
-  const disk = fs.readFileSync(path.join(f.homeDir, ".codex/config.toml"), "utf8");
-  assert.match(disk, /model = "new-model"/);
-  assert.match(disk, /# Preserve this comment/);
-  assert.match(disk, /\[mcp_servers.keep\]\ncommand = "keep"/);
-  assert.equal(ui.settingsValues().model, "new-model");
-  assert.equal(ui.state.settingsDirty, false);
-  assert.match(ui.nodes.get(".hub-toast").innerHTML, /已保存/);
-  assert.ok(f.calls.filter((x) => x.action === "settings:get").length >= 2);
-});
-
-test("host field whitelists match the manager, and Muse/Pi save their own JSON files", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  for (const [host, keys] of [["codex", CODEX_EDITABLE_KEYS], ["muse", MUSE_KEYS], ["pi", PI_KEYS]]) {
-    ui.state.settingsHost = host;
-    await ui.loadSettings(true);
-    ui.renderSettings();
-    assert.deepEqual([...ui.content.innerHTML.matchAll(/data-settings-key="([^"]+)"/g)].map((m) => m[1]).sort(), [...keys].sort());
-    if (host === "codex") continue;
-    const key = host === "muse" ? "permissionMode" : "thinkingLevel";
-    const value = host === "muse" ? "ask-before-edits" : "medium";
-    change(ui, key, value);
-    await ui.saveNativeSettings();
-    assert.equal(f.calls.filter((x) => x.action === "settings:update").at(-1).payload.host, host);
-    const disk = JSON.parse(fs.readFileSync(path.join(f.homeDir, host === "muse" ? ".config/muse/settings.json" : ".pi/agent/settings.json"), "utf8"));
-    assert.equal(disk[key], value);
-    if (host === "muse") assert.equal(disk.preserved, 42);
-    else assert.equal(disk.defaultProvider, "pi-provider");
-  }
-});
-
-test("Muse defaultModel and permissionMode populate their own inputs without copying the overview model", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  fs.writeFileSync(path.join(f.homeDir, ".config/muse/settings.json"), JSON.stringify({ defaultModel: "muse-default-only", permissionMode: "ask-before-edits" }));
-  ui.state.settingsHost = "muse";
-  await ui.loadSettings();
-  ui.renderSettings();
-  assert.equal(ui.settingsValues().model, "muse-default-only", "the overview retains its compatible fallback summary");
-  assert.equal(inputValue(ui, "model"), "");
-  assert.equal(inputValue(ui, "defaultModel"), "muse-default-only");
-  assert.equal(inputValue(ui, "permissionMode"), "ask-before-edits");
-  change(ui, "model", "");
-  assert.equal(ui.state.settingsDirty, false, "an unset field left blank is unchanged");
-  await clickSaveSettings(ui);
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0);
-});
-
-test("clearing Muse defaultModel and permissionMode with the save button removes disk keys and reloads empty inputs", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  const file = path.join(f.homeDir, ".config/muse/settings.json");
-  fs.writeFileSync(file, JSON.stringify({ defaultModel: "muse-default-only", permissionMode: "ask-before-edits", preserved: 42 }));
-  ui.state.settingsHost = "muse";
-  ui.state.tab = "settings";
-  ui.state.open = true;
-  await ui.loadSettings();
-  change(ui, "defaultModel", "");
-  change(ui, "permissionMode", "");
-  assert.equal(ui.state.settingsDirty, true);
-  await clickSaveSettings(ui);
-  assert.deepEqual(f.calls.filter((x) => x.action === "settings:update").map((x) => x.payload), [
-    { host: "muse", key: "defaultModel", value: null },
-    { host: "muse", key: "permissionMode", value: null },
-  ]);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { preserved: 42 });
-  assert.equal(ui.settingsValues().editableValues.defaultModel, null);
-  assert.equal(ui.settingsValues().editableValues.permissionMode, null);
-  for (const key of ["model", "defaultModel", "permissionMode"]) assert.equal(inputValue(ui, key), "");
-  assert.equal(ui.state.settingsDirty, false);
-  assert.match(ui.nodes.get(".hub-toast").innerHTML, /已保存/);
-  await ui.loadSettings(true);
-  for (const key of ["model", "defaultModel", "permissionMode"]) assert.equal(inputValue(ui, key), "");
-});
-
-for (const [host, keys, relativePath] of [
-  ["muse", MUSE_KEYS, ".config/muse/settings.json"],
-  ["pi", PI_KEYS, ".pi/agent/settings.json"],
-]) test(`${host} renders every editable raw value independently and clears each field without changing other keys`, async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  const file = path.join(f.homeDir, relativePath);
-  const original = { ...Object.fromEntries(keys.map((key) => [key, ` raw-${key} `])), preserved: { keep: true } };
-  fs.writeFileSync(file, JSON.stringify(original));
-  ui.state.settingsHost = host;
-  await ui.loadSettings();
-  ui.renderSettings();
-  for (const key of keys) {
-    assert.equal(inputValue(ui, key), original[key]);
-    change(ui, key, "");
-  }
-  await clickSaveSettings(ui);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { preserved: { keep: true } });
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length, keys.length);
-  ui.renderSettings();
-  for (const key of keys) assert.equal(inputValue(ui, key), "");
-  await clickSaveSettings(ui);
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length, keys.length, "empty fields are not resubmitted after refresh");
-});
-
-test("clearing Codex inputs deletes only the top-level values and refreshes empty inputs", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  await ui.loadSettings();
-  change(ui, "model", "");
-  change(ui, "model_reasoning_effort", "");
-  await clickSaveSettings(ui);
-  const disk = fs.readFileSync(path.join(f.homeDir, ".codex/config.toml"), "utf8");
-  assert.doesNotMatch(disk, /^\s*(?:model|model_reasoning_effort)\s*=/m);
-  assert.match(disk, /# Preserve this comment/);
-  assert.match(disk, /\[mcp_servers.keep\]\ncommand = "keep"/);
-  ui.renderSettings();
-  assert.equal(inputValue(ui, "model"), "");
-  assert.equal(inputValue(ui, "model_reasoning_effort"), "");
-  assert.equal(ui.state.settingsDirty, false);
-});
-
-for (const [host, relativePath] of [
-  ["codex", ".codex/config.toml"],
-  ["muse", ".config/muse/settings.json"],
-  ["pi", ".pi/agent/settings.json"],
-]) {
-  test(`${host} multiline values retain leading/trailing newlines, do not write on unchanged input, and submit edits intact`, async (t) => {
-    const f = fixture(t), ui = harness(f.rpc), original = "\nalpha\nbeta & <safe>\n";
-    const file = path.join(f.homeDir, relativePath);
-    const before = host === "codex" ? `# Keep\nmodel = """\n${original}"""\n[mcp_servers.keep]\ncommand = "keep"\n` : JSON.stringify({ model: original, preserved: 42 });
-    fs.writeFileSync(file, before);
-    ui.state.settingsHost = host;
-    await ui.loadSettings();
-    ui.renderSettings();
-    assert.equal(ui.settingsValues().editableValues.model, original);
-    assert.equal(nativeControl(ui, "model").tagName, "textarea", "a real input would strip line breaks");
-    assert.match(nativeControl(ui, "model").attributes, /rows="[2-9]"/);
-    assert.equal(inputValue(ui, "model"), original);
-    assert.doesNotMatch(nativeControl(ui, "model").attributes, /aria-describedby="[^"]*model-empty/);
-    change(ui, "model", inputValue(ui, "model"));
-    assert.equal(ui.state.settingsDirty, false);
-    await clickSaveSettings(ui);
-    assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0);
-    assert.equal(fs.readFileSync(file, "utf8"), before);
-    const edited = original + "last\nline";
-    change(ui, "model", edited);
-    ui.renderSettings();
-    assert.equal(inputValue(ui, "model"), edited);
-    await clickSaveSettings(ui);
-    assert.deepEqual(f.calls.filter((x) => x.action === "settings:update").map((x) => x.payload), [{ host, key: "model", value: edited }]);
-    if (host === "codex") {
-      // The existing backend deliberately rejects multiline TOML writes; the UI
-      // must retain the draft and report it, never flatten it to bypass validation.
-      assert.equal(fs.readFileSync(file, "utf8"), before);
-      assert.equal(ui.state.settingsDraft.model, edited);
-      assert.match(ui.nodes.get(".hub-toast").innerHTML, /unsafe value for model/);
-    } else {
-      assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).model, edited);
-      assert.equal(ui.settingsValues().editableValues.model, edited);
-      assert.equal(ui.state.settingsDirty, false);
-    }
-  });
-
-  for (const clearFirst of [false, true]) test(`${host} explicit empty keys survive ${clearFirst ? "cancelling a clear with a textarea roundtrip" : "a textarea roundtrip"} without writes`, async (t) => {
-    const f = fixture(t), ui = harness(f.rpc), file = path.join(f.homeDir, relativePath);
-    const before = host === "codex" ? '# Keep\nmodel = ""\n[mcp_servers.keep]\ncommand = "keep"\n' : JSON.stringify({ model: "", preserved: 42 });
-    fs.writeFileSync(file, before);
-    ui.state.settingsHost = host;
-    await ui.loadSettings();
-    ui.renderSettings();
-    if (clearFirst) {
-      clickClearSettings(ui, "model");
-      assert.equal(ui.state.clearedHostFields.has("model"), true);
-      assert.equal(ui.state.settingsDirty, true);
-    }
-    change(ui, "model", "temp");
-    assert.equal(ui.state.clearedHostFields.has("model"), false);
-    assert.equal(ui.state.settingsDirty, true);
-    change(ui, "model", "");
-    assert.equal(ui.state.clearedHostFields.has("model"), false, "returning to the saved empty string cancels deletion intent");
-    assert.equal(ui.state.settingsDirty, false);
-    assert.equal(Object.prototype.hasOwnProperty.call(ui.state.settingsDraft, "model"), false);
-    ui.renderSettings();
-    assert.equal(inputValue(ui, "model"), "");
-    assert.match(nativeControl(ui, "model").attributes, /aria-describedby="[^"]*model-empty/);
-    const badge = ui.content.innerHTML.match(/<span\b[^>]*id="t3-hub-native-setting-model-empty"[^>]*>[^<]*<\/span>/)?.[0];
-    assert.ok(badge, "the explicit empty badge is present");
-    assert.match(badge, /当前显式为空 &quot;&quot;/);
-    assert.doesNotMatch(badge, /\bhidden\b/);
-    const clearButton = ui.content.innerHTML.match(/<button\b[^>]*data-host-field-clear="model"[^>]*>/)?.[0];
-    assert.ok(clearButton, "the clear button is present");
-    assert.doesNotMatch(clearButton, /\bhidden\b|\bdisabled\b/, "an explicit empty value can still be explicitly cleared");
-    await clickSaveSettings(ui);
-    assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0);
-    assert.equal(ui.settingsValues().editableValues.model, "");
-    assert.equal(fs.readFileSync(file, "utf8"), before, "saving a roundtrip preserves the explicit empty key on disk");
-  });
-
-  test(`${host} explicit empty keys remain visible and can be deleted with an explicit null while unset fields stay untouched`, async (t) => {
-    const f = fixture(t), ui = harness(f.rpc), file = path.join(f.homeDir, relativePath);
-    fs.writeFileSync(file, host === "codex" ? '# Keep\nmodel = ""\n[mcp_servers.keep]\ncommand = "keep"\n' : JSON.stringify({ model: "", preserved: 42 }));
-    ui.state.settingsHost = host;
-    await ui.loadSettings();
-    ui.renderSettings();
-    assert.equal(ui.settingsValues().editableValues.model, "");
-    assert.match(ui.content.innerHTML, /当前显式为空/);
-    assert.match(nativeControl(ui, "model").attributes, /placeholder="显式空字符串/);
-    assert.match(nativeControl(ui, "model").attributes, /aria-describedby="[^"]*model-empty/);
-    assert.doesNotMatch(ui.content.innerHTML.match(/<button\b[^>]*data-host-field-clear="model"[^>]*>/)?.[0] || "missing clear button", /\bhidden\b|missing clear button/);
-    await clickSaveSettings(ui);
-    assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0, "an untouched explicit empty value is not deletion intent");
-    clickClearSettings(ui, "model");
-    assert.equal(ui.state.clearedHostFields.has("model"), true, "the clear button explicitly requests deletion");
-    await ui.loadSettings(true);
-    assert.equal(ui.state.clearedHostFields.size, 0, "reload discards deletion intent");
-    ui.renderSettings();
-    clickClearSettings(ui, "model");
-    assert.equal(ui.state.clearedHostFields.has("model"), true);
-    assert.doesNotMatch(nativeControl(ui, "model").attributes, /aria-describedby="[^"]*model-empty/);
-    assert.equal(ui.state.settingsDirty, true);
-    await clickSaveSettings(ui);
-    assert.deepEqual(f.calls.filter((x) => x.action === "settings:update").map((x) => x.payload), [{ host, key: "model", value: null }]);
-    assert.equal(ui.settingsValues().editableValues.model, null);
-    assert.equal(ui.state.clearedHostFields.size, 0);
-    assert.equal(ui.state.settingsDirty, false);
-    if (host === "codex") {
-      assert.doesNotMatch(fs.readFileSync(file, "utf8"), /^model\s*=/m);
-      assert.match(fs.readFileSync(file, "utf8"), /# Keep\n[\s\S]*\[mcp_servers.keep\]\ncommand = "keep"/);
-    } else assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { preserved: 42 });
-    ui.renderSettings();
-    assert.match(ui.content.innerHTML.match(/<button\b[^>]*data-host-field-clear="model"[^>]*>/)?.[0] || "", /\bhidden\b/);
-    change(ui, "model", "");
-    await clickSaveSettings(ui);
-    assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 1, "an unchanged null field is never resubmitted");
-  });
-}
-
-test("CRLF and CR display normalization does not turn untouched JSON values into edits", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  const original = "\r\nalpha\rbeta\r\n";
-  fs.writeFileSync(path.join(f.homeDir, ".config/muse/settings.json"), JSON.stringify({ model: original }));
-  ui.state.settingsHost = "muse";
-  await ui.loadSettings();
-  ui.renderSettings();
-  assert.equal(nativeControl(ui, "model").tagName, "textarea");
-  assert.equal(inputValue(ui, "model"), "\nalpha\nbeta\n");
-  change(ui, "model", inputValue(ui, "model"));
-  await clickSaveSettings(ui);
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.homeDir, ".config/muse/settings.json"), "utf8")).model, original);
-});
-
-test("clear intent is cancelled by restoring a value, and clearing an unset draft does not write", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  await ui.loadSettings();
-  ui.renderSettings();
-  clickClearSettings(ui, "model");
-  change(ui, "model", "codex-only");
-  assert.equal(ui.state.clearedHostFields.size, 0);
-  assert.equal(ui.state.settingsDirty, false);
-  change(ui, "sandbox_mode", "workspace-write");
-  ui.renderSettings();
-  clickClearSettings(ui, "sandbox_mode");
-  assert.equal(ui.state.clearedHostFields.size, 0);
-  assert.equal(ui.state.settingsDirty, false);
-  await clickSaveSettings(ui);
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0);
-});
-
-test("native textareas keep Tab and Shift+Tab as field navigation instead of inserting code indentation", () => {
-  const ui = harness();
-  const input = { tagName: "TEXTAREA", name: "native-setting", getAttribute: () => null, value: "original", setRangeText() { assert.fail("native fields must not be indented"); } };
-  for (const shiftKey of [false, true]) {
-    let prevented = false;
-    ui.onEditorKeydown({ target: input, key: "Tab", shiftKey, preventDefault() { prevented = true; } });
-    assert.equal(prevented, false);
-    assert.equal(input.value, "original");
-  }
-});
-
-test("a failed clear remains retryable and successful clear intents are not replayed after partial failure", async (t) => {
-  const f = fixture(t);
-  let reject = true;
-  const ui = harness(async (action, payload) => action === "settings:update" && payload.key === "model_reasoning_effort" && reject ? { ok: false, error: "try again" } : f.rpc(action, payload));
-  await ui.loadSettings();
-  ui.renderSettings();
-  clickClearSettings(ui, "model");
-  clickClearSettings(ui, "model_reasoning_effort");
-  await clickSaveSettings(ui);
-  assert.equal(ui.state.clearedHostFields.has("model"), false);
-  assert.equal(ui.state.clearedHostFields.has("model_reasoning_effort"), true);
-  assert.equal(ui.state.settingsDirty, true);
-  assert.match(ui.nodes.get(".hub-toast").innerHTML, /try again/);
-  reject = false;
-  await clickSaveSettings(ui);
-  assert.equal(f.calls.filter((x) => x.action === "settings:update" && x.payload.key === "model").length, 1);
-  assert.equal(ui.state.clearedHostFields.size, 0);
-  assert.equal(ui.state.settingsDirty, false);
-});
-
-test("missing managed config is explicitly creatable and only the edited field is written", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  fs.unlinkSync(path.join(f.homeDir, ".codex/config.toml"));
-  await ui.loadSettings();
-  ui.renderSettings();
-  assert.match(ui.content.innerHTML, /文件不存在.*保存时创建/);
-  change(ui, "model", "first-model");
-  await ui.saveNativeSettings();
-  assert.equal(fs.readFileSync(path.join(f.homeDir, ".codex/config.toml"), "utf8"), 'model = "first-model"\n');
-});
-
-test("unchanged settings do not write, and saving configuration preserves an unsaved rule", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  await ui.loadSettings();
-  await ui.saveNativeSettings();
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0);
-  assert.match(ui.nodes.get(".hub-toast").innerHTML, /没有.*修改|无需/);
-  ui.state.settingsRule = "Unsaved rule draft";
-  ui.state.settingsRuleDirty = true;
-  change(ui, "model", "updated");
-  await ui.saveNativeSettings();
-  assert.equal(ui.state.settingsRule, "Unsaved rule draft");
-  assert.equal(ui.state.settingsRuleDirty, true);
-});
-
-test("unsupported/missing/corrupt hosts show a scoped explanation and block configuration writes", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  ui.cache.settings = f.manager.getSettingsSnapshot();
-  for (const host of ["antigravity", "claude", "unknown"]) {
-    ui.state.settingsHost = host;
-    ui.renderSettings();
-    assert.doesNotMatch(ui.content.innerHTML, /name="native-setting"/);
-    assert.match(ui.content.innerHTML, /未.*(?:托管|支持)|只读|无.*配置/);
-    assert.ok(!ui.content.innerHTML.includes("codex-only"));
-  }
-  fs.writeFileSync(path.join(f.homeDir, ".pi/agent/settings.json"), '{broken');
-  ui.state.settingsHost = "pi";
-  await ui.loadSettings(true);
-  ui.renderSettings();
-  assert.match(ui.content.innerHTML, /只读/);
-  assert.match(ui.content.innerHTML, /invalid JSON/);
-  change(ui, "model", "blocked");
-  await ui.saveNativeSettings();
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0);
-  assert.equal(fs.readFileSync(path.join(f.homeDir, ".pi/agent/settings.json"), "utf8"), '{broken');
-});
-
-test("backend rejection is shown accurately and partial saves refresh the baseline while retaining remaining changes", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  await ui.loadSettings();
-  change(ui, "model", "saved-first");
-  change(ui, "model_reasoning_effort", 'bad"value');
-  await ui.saveNativeSettings();
-  assert.equal(f.manager.getSettingsSnapshot().codex.model, "saved-first");
-  assert.equal(ui.settingsValues().model, "saved-first");
-  assert.equal(ui.state.settingsDirty, true);
-  assert.match(ui.nodes.get(".hub-toast").innerHTML, /unsafe value for model_reasoning_effort/);
-  assert.doesNotMatch(ui.nodes.get(".hub-toast").innerHTML, /原生配置已保存/);
-  change(ui, "model_reasoning_effort", "high");
-  await ui.saveNativeSettings();
-  assert.equal(f.calls.filter((x) => x.action === "settings:update" && x.payload.key === "model").length, 1, "a successful field is not replayed on retry");
-  assert.equal(ui.state.settingsDirty, false);
-});
-
-test("rule writes include the read version and keep unsaved configuration changes", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  await ui.loadSettings();
-  change(ui, "model", "unsaved-model");
-  ui.state.settingsRule = "# Verified rule\n";
-  ui.state.settingsRuleDirty = true;
-  await ui.saveNativeSettings(undefined, true);
-  assert.equal(fs.readFileSync(path.join(f.homeDir, ".codex/AGENTS.md"), "utf8"), "# Verified rule\n");
-  const request = f.calls.find((x) => x.action === "settings:saveRule").payload;
-  assert.equal(request.host, "codex"); assert.equal(request.content, "# Verified rule\n"); assert.equal(typeof request.expectedContent, "string"); assert.ok(request.expectedTarget.endsWith("/.codex/AGENTS.md"));
-  assert.equal(ui.state.settingsDraft.model, "unsaved-model");
-  assert.equal(ui.state.settingsDirty, true);
-  assert.equal(ui.state.settingsRuleDirty, false);
-});
-
-test("a late settings response cannot replace a newer reload of the same host", async () => {
-  let resolveOld, reads = 0;
-  const ui = harness(async (action) => action === "settings:getRule" ? { content: "rule" } : ++reads === 1 ? new Promise((resolve) => { resolveOld = resolve; }) : { codex: { model: "newest", path: "new.toml" } });
-  const old = ui.loadSettings(true);
-  await ui.loadSettings(true);
-  resolveOld({ codex: { model: "stale", path: "old.toml" } });
-  await old;
-  assert.equal(ui.settingsValues().model, "newest");
-});
-
-test("memory, settings and avatar attributes escape hostile text", (t) => {
-  const f = fixture(t), ui = harness();
   confirmMemoryProject(ui);
   const attack = attacks.join(" ");
   ui.state.tab = "memory";
@@ -1257,41 +838,10 @@ test("memory, settings and avatar attributes escape hostile text", (t) => {
   ui.renderMemoryList();
   assertInert(ui.nodes.get("#t3-hub-memory-list").innerHTML);
   assert.ok(ui.nodes.get("#t3-hub-memory-list").innerHTML.includes(ui.esc(attack)));
-  ui.cache.settings = { codex: { ...f.manager.getSettingsSnapshot().codex, path: attack, model: attack, editableValues: { model: attack } } };
-  ui.state.settingsRule = attack;
-  ui.renderSettings();
-  assertInert(ui.content.innerHTML);
-  assert.equal(inputValue(ui, "model"), attack);
-  assert.ok(ui.content.innerHTML.includes(ui.esc(attack)));
-  for (const url of ['javascript:alert(1)', 'file:///tmp/avatar.png', '//evil.test/icon.png', '/icon.png', 'data:text/html,<svg onload=alert(1)>']) assert.doesNotMatch(ui.brandIcon({ iconUrl: url }), /<img/);
-  for (const url of ['https://example.test/avatar.png', 'http://example.test/a.png', 'data:image/png;base64,AAAA']) assert.match(ui.brandIcon({ iconUrl: url, name: attack }), /<img/);
-});
-
-test("hooks, skills, MCP, agents, models and task-board templates keep hostile values inert", () => {
-  const ui = harness(), attack = attacks.join(" ");
-  ui.cache.hooks = { items: [{ id: attack, title: attack, command: attack, event: attack, events: [attack], source: attack }] };
-  ui.renderHooks();
-  assertInert(ui.content.innerHTML);
-  assert.ok(ui.content.innerHTML.includes(ui.esc(attack)));
-  ui.cache.skills = { items: [{ id: attack, name: attack, description: attack }] };
-  ui.state.tab = "skills";
-  ui.renderSkillList();
-  assertInert(ui.nodes.get("#t3-hub-skill-list").innerHTML);
-  assert.ok(ui.nodes.get("#t3-hub-skill-list").innerHTML.includes(ui.esc(attack)));
-  ui.state.tab = "skills"; ui.state.libraryView = "mcp";
-  ui.cache.mcp = { servers: [{ name: attack, description: attack, error: attack, summary: attack }] };
-  ui.renderMcpList();
-  assertInert(ui.nodes.get("#t3-hub-mcp-list").innerHTML);
-  assert.ok(ui.nodes.get("#t3-hub-mcp-list").innerHTML.includes(ui.esc(attack)));
-  ui.cache.subagents = { globalItems: [{ id: attack, role: "general", description: attack, systemPrompt: attack, target: { providerInstanceId: attack, model: attack } }], providers: [{ id: attack, label: attack, models: [{ id: attack, label: attack }] }] };
-  ui.renderSubagents();
-  assertInert(ui.content.innerHTML);
-  assert.ok(ui.content.innerHTML.includes(ui.esc(attack)));
-  ui.cache.orchestration = { config: { maxConcurrency: attack, swarmEnabled: attack, autoWorktreeIsolation: attack } };
-  assertInert(ui.renderCommander());
-  ui.cache.board = { title: attack, background: attack, steps: [{ text: attack, status: attack }], subagents: [{ role: attack, model: attack }], artifacts: [{ path: attack, name: attack }] };
-  assertInert(ui.boardMarkup(true));
-  assert.ok(ui.boardMarkup(true).includes(ui.esc(attack)));
+  ui.cache.board = { steps: [{ id: "1", text: attack, status: "in-progress" }], planMarkdown: attack };
+  ui.setPlanPopover(true);
+  assertInert(ui.liveBoard.innerHTML);
+  assert.ok(ui.liveBoard.innerHTML.includes(ui.esc(attack)));
 });
 
 test("the memory workbench contains no Dream controls or Dream RPC path", async () => {
@@ -1300,193 +850,18 @@ test("the memory workbench contains no Dream controls or Dream RPC path", async 
   ui.ready(); Object.assign(ui.state, { open: true, connected: true, projectRoot: "/fixture" });
   await ui.loadTab(); ui.renderMemory();
   assert.doesNotMatch(ui.content.innerHTML, /AutoDream|梦境|memory:dream|自动整理计划/);
-  assert.doesNotMatch(drawerSource, /memory:dream:(?:get|run)/);
+  assert.doesNotMatch(drawerSource + memoryPluginSource, /memory:dream:(?:get|run)/);
   assert.doesNotMatch(calls.join(" "), /memory:dream/);
-});
-
-test("edits made during a settings save, including reverting to the old value, remain unsaved drafts", async (t) => {
-  const f = fixture(t);
-  let release;
-  const ui = harness(async (action, payload) => {
-    if (action === "settings:update") await new Promise((resolve) => { release = resolve; });
-    return f.rpc(action, payload);
-  });
-  await ui.loadSettings();
-  change(ui, "model", "in-flight-model");
-  const saving = ui.saveNativeSettings();
-  change(ui, "model", "codex-only");
-  release();
-  await saving;
-  assert.equal(ui.settingsValues().model, "in-flight-model");
-  assert.equal(ui.state.settingsDraft.model, "codex-only");
-  assert.equal(ui.state.settingsDirty, true);
-});
-
-for (const submitted of ["codex-in-flight", null]) test(`switching to Muse while Codex saves ${JSON.stringify(submitted)} isolates its explicit empty model and clears the captured host`, async (t) => {
-  const f = fixture(t), file = path.join(f.homeDir, ".config/muse/settings.json");
-  const before = JSON.stringify({ model: "", defaultModel: "muse-fallback", preserved: 42 });
-  fs.writeFileSync(file, before);
-  let release;
-  const ui = harness(async (action, payload) => {
-    if (action === "settings:update" && payload.host === "codex") await new Promise((resolve) => { release = resolve; });
-    return f.rpc(action, payload);
-  });
-  ui.state.tab = "settings";
-  await ui.loadSettings();
-  ui.renderSettings();
-  if (submitted === null) clickClearSettings(ui, "model");
-  else change(ui, "model", submitted);
-  const saving = ui.saveNativeSettings();
-  assert.equal(typeof release, "function", "Codex's model write is still pending");
-  try {
-    clickSettingsAction(ui, { action: "settings-host", agent: "muse" });
-    await new Promise(setImmediate);
-    ui.renderSettings();
-    assert.equal(inputValue(ui, "model"), "");
-    assert.equal(ui.settingsValues().editableValues.model, "");
-    assert.match(nativeControl(ui, "model").attributes, /aria-describedby="[^"]*model-empty/);
-    change(ui, "model", "temporary");
-    change(ui, "model", "");
-    ui.renderSettings();
-    assert.equal(ui.state.clearedHostFields.has("model"), false, "Codex's pending value must not turn Muse's empty string into deletion intent");
-    assert.equal(Object.hasOwn(ui.state.settingsDraft, "model"), false, "returning to Muse's saved value leaves no draft");
-    assert.equal(ui.state.settingsDirty, false);
-    assert.equal(inputValue(ui, "model"), "");
-    clickClearSettings(ui, "model");
-    assert.equal(ui.state.clearedHostFields.has("model"), true, "a pending Codex clear must not suppress Muse's explicit clear action");
-  } finally {
-    release();
-    await saving;
-  }
-  assert.equal(ui.state.settingsHost, "muse");
-  assert.equal(ui.state.clearedHostFields.has("model"), true, "the old save must not consume the new host's intent");
-  change(ui, "model", "temporary");
-  change(ui, "model", "");
-  await ui.saveNativeSettings();
-  assert.equal(fs.readFileSync(file, "utf8"), before);
-  assert.equal(f.calls.some((call) => call.action === "settings:update" && call.payload.host === "muse"), false);
-  clickSettingsAction(ui, { action: "settings-host", agent: "codex" });
-  await new Promise(setImmediate);
-  change(ui, "model", submitted === null ? "" : submitted);
-  assert.equal(ui.state.settingsDirty, false, "finally must remove Codex's captured key after the active host has changed");
-});
-
-test("an untouched explicit empty field roundtrip during another field's save leaves no deletion or stale draft", async (t) => {
-  const f = fixture(t), file = path.join(f.homeDir, ".codex/config.toml");
-  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('model = "codex-only"', 'model = ""'));
-  let release;
-  const ui = harness(async (action, payload) => {
-    if (action === "settings:update" && payload.key === "approval_policy") await new Promise((resolve) => { release = resolve; });
-    return f.rpc(action, payload);
-  });
-  await ui.loadSettings();
-  assert.equal(ui.settingsValues().editableValues.model, "");
-  change(ui, "approval_policy", "never");
-  const saving = ui.saveNativeSettings();
-  assert.equal(typeof release, "function", "the approval policy save is in flight");
-  change(ui, "model", "tmp");
-  change(ui, "model", "");
-  change(ui, "model_reasoning_effort", "high");
-  change(ui, "model_reasoning_effort", "medium");
-  release();
-  await saving;
-  assert.equal(ui.state.clearedHostFields.has("model"), false);
-  assert.equal(Object.prototype.hasOwnProperty.call(ui.state.settingsDraft, "model"), false);
-  assert.equal(Object.prototype.hasOwnProperty.call(ui.state.settingsDraft, "model_reasoning_effort"), false);
-  assert.equal(ui.state.settingsDirty, false);
-  assert.deepEqual(f.calls.filter((x) => x.action === "settings:update").map((x) => x.payload), [{ host: "codex", key: "approval_policy", value: "never" }]);
-  const before = fs.readFileSync(file, "utf8"), updateCount = f.calls.filter((x) => x.action === "settings:update").length;
-  await ui.saveNativeSettings();
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length - updateCount, 0);
-  assert.equal(ui.settingsValues().editableValues.model, "");
-  assert.equal(f.manager.getSettingsSnapshot().codex.editableValues.model, "");
-  assert.equal(fs.readFileSync(file, "utf8"), before);
-});
-
-for (const [key, initial, submitted] of [["sandbox_mode", null, "workspace-write"], ["model", "", "new-model"]]) test(`clearing ${key} from ${JSON.stringify(initial)} during its own non-empty save preserves deletion intent`, async (t) => {
-  const f = fixture(t), file = path.join(f.homeDir, ".codex/config.toml");
-  if (initial === "") fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace('model = "codex-only"', 'model = ""'));
-  let release, delay = true;
-  const ui = harness(async (action, payload) => {
-    if (action === "settings:update" && delay) {
-      delay = false;
-      await new Promise((resolve) => { release = resolve; });
-    }
-    return f.rpc(action, payload);
-  });
-  await ui.loadSettings();
-  assert.equal(ui.settingsValues().editableValues[key], initial);
-  change(ui, key, submitted);
-  const saving = ui.saveNativeSettings();
-  assert.equal(typeof release, "function", "the field's non-empty save is in flight");
-  change(ui, key, "");
-  release();
-  await saving;
-  assert.equal(ui.settingsValues().editableValues[key], submitted);
-  assert.equal(ui.state.clearedHostFields.has(key), true);
-  assert.equal(ui.state.settingsDirty, true);
-  await ui.saveNativeSettings();
-  assert.deepEqual(f.calls.filter((x) => x.action === "settings:update").map((x) => x.payload), [
-    { host: "codex", key, value: submitted },
-    { host: "codex", key, value: null },
-  ]);
-  assert.equal(ui.settingsValues().editableValues[key], null);
-  assert.doesNotMatch(fs.readFileSync(file, "utf8"), new RegExp(`^${key}\\s*=`, "m"));
-  assert.equal(ui.state.clearedHostFields.has(key), false);
-  assert.equal(ui.state.settingsDirty, false);
-});
-
-for (const clearFirst of [false, true]) test(`${clearFirst ? "a restored value after clearing" : "a clear after typing"} during an in-flight save remains a separate unsaved intent`, async (t) => {
-  const f = fixture(t);
-  let release, delay = true;
-  const ui = harness(async (action, payload) => {
-    if (action === "settings:update" && delay) {
-      delay = false;
-      await new Promise((resolve) => { release = resolve; });
-    }
-    return f.rpc(action, payload);
-  });
-  await ui.loadSettings();
-  ui.renderSettings();
-  if (clearFirst) clickClearSettings(ui, "model");
-  else change(ui, "model", "in-flight-model");
-  const saving = ui.saveNativeSettings();
-  if (clearFirst) change(ui, "model", "codex-only");
-  else clickClearSettings(ui, "model");
-  release();
-  await saving;
-  assert.equal(ui.settingsValues().editableValues.model, clearFirst ? null : "in-flight-model");
-  assert.equal(ui.state.settingsDraft.model, clearFirst ? "codex-only" : "");
-  assert.equal(ui.state.clearedHostFields.has("model"), !clearFirst);
-  assert.equal(ui.state.settingsDirty, true);
-  await clickSaveSettings(ui);
-  assert.equal(ui.settingsValues().editableValues.model, clearFirst ? "codex-only" : null);
-  assert.equal(ui.state.clearedHostFields.size, 0);
-  assert.equal(ui.state.settingsDirty, false);
-});
-
-test("switching hosts discards scoped clear intent without deleting the new host's value", async (t) => {
-  const f = fixture(t), ui = harness(f.rpc);
-  ui.state.tab = "settings";
-  await ui.loadSettings();
-  ui.renderSettings();
-  clickClearSettings(ui, "model");
-  clickSettingsAction(ui, { action: "settings-host", agent: "muse" });
-  await new Promise(setImmediate);
-  assert.equal(ui.state.clearedHostFields.size, 0);
-  assert.equal(ui.state.settingsDirty, false);
-  await clickSaveSettings(ui);
-  assert.equal(f.calls.filter((x) => x.action === "settings:update").length, 0);
-  assert.equal(f.manager.getSettingsSnapshot().muse.editableValues.model, "muse-only");
 });
 
 test("the memory-only Hub keeps its supported RPCs dispatched and exposes no legacy page routes", () => {
   const backend = fs.readFileSync(path.join(repo, "src/backend.cjs"), "utf8");
   const cases = new Set([...backend.matchAll(/case\s+"([\w:]+)"\s*:/g)].map((m) => m[1]));
-  const actions = new Set([...drawerSource.matchAll(/"((?:hub|plugins|hooks|skills|subagents|mcp|memory|board|settings|agentsMd|embed|slash):[\w:]+)"/g)].map((m) => m[1]));
+  const combinedSource = drawerSource + "\n" + memoryPluginSource;
+  const actions = new Set([...combinedSource.matchAll(/"((?:hub|hubPlugins|plugins|hooks|skills|subagents|mcp|memory|board|settings|agentsMd|embed|slash):[\w:]+)"/g)].map((m) => m[1]));
   for (const domain of ["skills", "mcp"]) for (const op of ["list", "toggleAgent"]) actions.add(`${domain}:${op}`);
   for (const action of actions) assert.ok(cases.has(action), `missing backend RPC: ${action}`);
-  assert.deepEqual(JSON.parse(drawerSource.match(/const tabKeys = (\[[^;]+\]);/)[1]), ["memory"]);
+  assert.match(memoryPluginSource, /registerDrawerApp\(\{\s*id:\s*"memory"/);
   for (const tab of ["skills", "mcp", "plugins", "hooks", "subagents", "settings", "board", "agents"]) assert.ok(drawerSource.includes(`case "${tab}"` ) === false, `${tab} must not be a routable page`);
 });
 
@@ -1515,7 +890,7 @@ test("appearance defaults to pure white regardless of the OS, validates saved va
     for (const theme of ["dark", "sky", "emerald", "violet", "white"]) {
       ui.setTheme(theme);
       assert.equal(persisted.get("t3-hub-theme"), theme);
-      for (const surface of [ui.root, ...["#t3-hub-title-controls", "#t3-hub-plan-handle", "#t3-hub-live-board"].map((id) => ui.nodes.get(id))]) {
+      for (const surface of [ui.root, ...["#t3-hub-title-controls", "#t3-hub-plan-dock", "#t3-hub-plan-handle", "#t3-hub-live-board"].map((id) => ui.nodes.get(id))]) {
         assert.equal(surface.dataset.theme, theme);
         assert.equal(surface.style.getPropertyValue("--hub-bg"), ui.hubThemes[theme].bg);
       }
@@ -1557,49 +932,27 @@ test("resident HUD uses the same stored white/color/dark palettes and removes it
   assert.doesNotMatch(rendererSource, /@media\(prefers-color-scheme:dark\)/);
 });
 
-function relationFixture() {
-  const card = node(), section = node(), label = node();
-  label.textContent = "会话关系";
-  label.parentElement = section; section.parentElement = card;
-  label.getBoundingClientRect = () => ({ left: 970, right: 1070, top: 320, width: 100, height: 18 });
-  card.isConnected = true;
-  card.getBoundingClientRect = () => ({ left: 930, right: 1250, top: 90, bottom: 510, width: 320, height: 420 });
-  const sidebar = node(); sidebar.querySelectorAll = () => [label];
-  const ui = harness(undefined, { document: { querySelectorAll: () => [sidebar] } });
-  ui.sandbox.document.body = node();
-  ui.setStyle((element) => element === card ? { visibility: "visible", borderRadius: "14px", borderTopWidth: "1px", borderTopStyle: "solid" } : { visibility: "visible", borderRadius: "0px", borderTopWidth: "0px" });
-  card.children = [node(), section];
-  card.appendChild = (child) => { card.children = card.children.filter((x) => x !== child); card.children.push(child); card.lastElementChild = child; child.parentElement = card; };
-  ui.root.appendChild = (child) => { card.children = card.children.filter((x) => x !== child); child.parentElement = ui.root; };
-  ui.nodes.get("#t3-hub-live-board").parentElement = ui.root;
-  return { ui, card, section, label, sidebar };
-}
-
-
-test("title-side plan entry appears only for the current main plan and is read-only", async () => {
+test("composer-above plan entry appears only for the current main plan and is read-only", async () => {
   const calls = [];
-  const heading = {
-    textContent: "Current chat", parentElement: null,
-    getBoundingClientRect: () => ({ left: 40, right: 220, top: 18, bottom: 44, width: 180, height: 26 }),
-    getClientRects: () => [{ width: 180, height: 26 }], getAttribute: () => null,
-    closest: () => null,
-    after(element) { const parent = { inserted: element }; element.parentElement = parent; element.previousElementSibling = this; this.inserted = element; },
-  };
-  const ui = harness(async (action, payload) => { calls.push({ action, payload }); return {}; }, { document: { querySelectorAll: (selector) => selector.includes("thread-actions") ? [heading] : [] } });
+  const { editor } = composerMock();
+  const ui = harness(async (action, payload) => { calls.push({ action, payload }); return {}; }, { document: { querySelectorAll: (selector) => selector.includes("composer-shell") ? [editor] : [] } });
   ui.ready(); Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
   ui.cache.board = { source: "t3-native", steps: [] }; ui.renderLiveBoard();
-  assert.equal(ui.root.querySelector("#t3-hub-plan-handle").hidden, true, "no plan means no header entry");
+  assert.equal(ui.root.querySelector("#t3-hub-plan-handle").hidden, true, "no plan means no composer plan entry");
   ui.cache.board = { source: "t3-native", steps: [
     { id: "done", text: "Completed step", status: "completed" },
     { id: "todo", text: "Next step", status: "pending" },
   ], artifacts: [{ name: "private.md" }], subagents: [{ title: "Child task" }] };
   ui.renderLiveBoard();
   const entry = ui.root.querySelector("#t3-hub-plan-handle"), popover = ui.root.querySelector("#t3-hub-live-board");
+  entry.getBoundingClientRect = () => ({ left: 560, right: 680, top: 584, bottom: 612, width: 120, height: 28 });
   assert.equal(entry.hidden, false);
   assert.equal(popover.hidden, true, "the progress list is hidden until hover, focus or click");
+  assert.equal(popover.innerHTML, "", "closed popover does not write DOM until opened");
   entry.closest = () => null;
   ui.setPlanPopover(true);
   assert.equal(popover.hidden, false);
+  assert.equal(popover.dataset.placement, "top");
   assert.match(popover.innerHTML, /Completed step/); assert.match(popover.innerHTML, /Next step/);
   assert.match(popover.innerHTML, /第 2 \/ 2 步/);
   assert.match(popover.innerHTML, /已完成 1 项/);
@@ -1661,7 +1014,7 @@ test("native thread routes bind the environment and thread rather than the proje
   assert.equal(calls.length, 0, "an unverified environment must fail closed");
   ui.state.context.environmentId = environment;
   ui.state.context.projectRoot = "/tmp/other-project";
-  await ui.pollBoard(); await ui.updateBoard(null, "add"); await ui.updateBoard(null, "clear");
+  await ui.pollBoard();
   assert.equal(calls.length, 0, "a stale project root must fail closed");
 });
 
@@ -1703,7 +1056,7 @@ test("unknown environment routes cannot reuse the previous local thread context"
   Object.assign(ui.state, { connected: true, threadId: thread, projectRoot: "/tmp/a", context: { threadId: thread, projectId: "project-a", projectRoot: "/tmp/a", environmentId: environment }, boardDraft: "do not write" });
   ui.cache.board = { steps: [] };
   Object.assign(ui.sandbox.location, { pathname: "/", hash: `#/remote-host/${thread}`, href: `t3code://app/#/remote-host/${thread}` });
-  await ui.pollBoard(); await ui.updateBoard(null, "add"); await ui.updateBoard(null, "clear");
+  await ui.pollBoard();
   assert.equal(calls.length, 0);
   Object.assign(ui.sandbox.location, { pathname: `/threads/${thread}`, hash: "", href: `https://fixture.test/threads/${thread}` });
   await ui.pollBoard();
@@ -1727,8 +1080,8 @@ for (const prefix of ["/", "", "/_t3_env_/", "_t3_env_/"]) test(`Round-2 P2 #7 b
   calls.length = 0;
   ui.state.context.environmentId = "remote:east";
   assert.equal(ui.boardMismatch(), true);
-  await ui.pollBoard(); await ui.updateBoard(null, "add");
-  assert.equal(calls.length, 0, "a different decoded environment still blocks plan reads and writes");
+  await ui.pollBoard();
+  assert.equal(calls.length, 0, "a different decoded environment still blocks plan reads");
   ui.state.context.environmentId = environmentId;
   for (const badRoute of [`${prefix}%E0%A4%A/${encodeURIComponent(threadId)}`, `${prefix}${encodeURIComponent(environmentId)}/%E0%A4%A`, `${prefix}${encodeURIComponent(environmentId)}/another-thread`]) {
     ui.sandbox.location.hash = `#${badRoute}`;
@@ -1777,22 +1130,6 @@ test("non-modal inline dialogs occlude only overlapping composer or visible Hub 
   ui.sandbox.document.querySelectorAll = (selector) => selector.includes('[role="dialog"]') ? [dialog] : selector.includes("textarea") ? [editor] : [];
   ui.syncOcclusion(); assert.equal(ui.root.classList.contains("is-occluded"), true, "composer overlap also hides Hub controls");
 });
-
-
-
-test("narrow inspector can be found without accepting an unscoped left-side title", () => {
-  const { ui, sidebar, card, label } = relationFixture();
-  ui.sandbox.innerWidth = 600;
-  card.getBoundingClientRect = () => ({ left: 270, right: 590, top: 90, bottom: 450, width: 320, height: 360 });
-  label.getBoundingClientRect = () => ({ left: 280, right: 380, top: 120, bottom: 138, width: 100, height: 18 });
-  assert.equal(ui.findSessionRelationsCard().card, card);
-  sidebar.querySelectorAll = () => [];
-  ui.sandbox.document.body.querySelectorAll = () => [label];
-  assert.equal(ui.findSessionRelationsCard(), null);
-});
-
-
-
 
 
 
@@ -1961,128 +1298,6 @@ test("Issue #8 [3] content revision rejects a stale full-plan overwrite even at 
   assert.throws(() => board.updatePlan({ ...query, expectedRevision: old.planRevision, steps: [{ id: "a", text: "A", status: "completed" }] }), { code: "PLAN_CONFLICT" });
   assert.ok(board.getBoardSnapshot(query).steps.some(s => s.text === "concurrent C"));
 });
-function issue8Plan(revision, text = revision) {
-  return { threadId: "thread-a", source: "hub-mcp", planRevision: revision, updatedAt: "2026-11-16T12:00:00Z", steps: [{ id: "hub-a", text, status: "pending" }], artifacts: [] };
-}
-function issue8Button(ui, action, dataset = {}) {
-  const target = node(); Object.assign(target, { dataset: { action, ...dataset }, tagName: "BUTTON", isConnected: true }); target.closest = () => target;
-  ui.root.contains = item => item === target; ui.content.contains = item => item === target || item === ui.sandbox.document.activeElement && item !== null;
-  return target;
-}
-
-// Model the relevant DOM lifecycle: innerHTML disconnects the old editor and
-// drops its focus/selection. Restoring only the old object cannot pass this.
-function issue8DraftDom(ui) {
-  let html = ui.content.innerHTML, editor, add, bodySlot, footSlot, prevSlot, countSlot, renders = 0;
-  const spliceBetween = (openTag, closeSuffix, nextInner) => {
-    const start = html.indexOf(openTag);
-    if (start < 0) return;
-    const contentStart = start + openTag.length;
-    const end = closeSuffix ? html.indexOf(closeSuffix, contentStart) : html.lastIndexOf("</div>");
-    if (end < 0) return;
-    html = html.slice(0, contentStart) + nextInner + html.slice(end);
-  };
-  Object.defineProperty(ui.content, "innerHTML", {
-    get: () => html,
-    set(value) {
-      html = value; renders++;
-      if (editor) { editor.isConnected = false; add.isConnected = false; }
-      if (bodySlot) bodySlot.isConnected = false;
-      if (footSlot) footSlot.isConnected = false;
-      if (prevSlot) prevSlot.isConnected = false;
-      if (countSlot) countSlot.isConnected = false;
-      if (ui.content.contains(ui.sandbox.document.activeElement)) ui.sandbox.document.activeElement = null;
-      bodySlot = html.includes("<div data-board-body>") ? Object.defineProperty({ ...node(), isConnected: true }, "innerHTML", {
-        get: () => "",
-        set(v) {
-          const suffix = html.includes('</div><div class="hub-board-add">') ? '</div><div class="hub-board-add">' : "</div><div data-board-foot>";
-          spliceBetween("<div data-board-body>", suffix, String(v));
-        },
-      }) : null;
-      footSlot = html.includes("<div data-board-foot>") ? Object.defineProperty({ ...node(), isConnected: true }, "innerHTML", {
-        get: () => "",
-        set(v) { spliceBetween("<div data-board-foot>", "</div></section><div data-board-preview>", String(v)); },
-      }) : null;
-      prevSlot = html.includes("<div data-board-preview>") ? Object.defineProperty({ ...node(), isConnected: true }, "innerHTML", {
-        get: () => "",
-        set(v) { spliceBetween("<div data-board-preview>", null, String(v)); },
-      }) : null;
-      countSlot = html.includes('<span class="hub-count">') ? Object.defineProperty({ ...node(), isConnected: true }, "textContent", {
-        get: () => "",
-        set(v) { html = html.replace(/<span class="hub-count">[^<]*<\/span>/, `<span class="hub-count">${ui.esc(v)}</span>`); },
-      }) : null;
-      const raw = html.match(/name="board-step-draft" value="([^"]*)"/)?.[1];
-      if (raw === undefined) { editor = add = null; return; }
-      const entities = { amp: "&", quot: '"', lt: "<", gt: ">", "#39": "'" };
-      const valueText = raw.replace(/&(amp|quot|lt|gt|#39);/g, (_, key) => entities[key]);
-      editor = node(); add = node();
-      const origAddSet = add.setAttribute, origAddRem = add.removeAttribute;
-      Object.assign(add, { tagName: "BUTTON", dataset: { action: "board-add" }, isConnected: true, disabled: /data-action="board-add"[^>]*\bdisabled\b/.test(html),
-        setAttribute(k, v) { origAddSet(k, v); if (k === "disabled") html = html.replace(/(data-action="board-add")(?! disabled)/, "$1 disabled"); },
-        removeAttribute(k) { origAddRem(k); if (k === "disabled") html = html.replace(/(data-action="board-add")\s+disabled\b/, "$1"); },
-      });
-      const origEdSet = editor.setAttribute, origEdRem = editor.removeAttribute;
-      Object.assign(editor, { name: "board-step-draft", tagName: "INPUT", value: valueText, isConnected: true, disabled: false, readOnly: /name="board-step-draft"[^>]*\breadonly\b/.test(html),
-        selectionStart: valueText.length, selectionEnd: valueText.length, selectionDirection: "none",
-        setAttribute(k, v) {
-          origEdSet(k, v);
-          if (k === "value") html = html.replace(/(name="board-step-draft" value=")[^"]*"/, (_, prefix) => `${prefix}${ui.esc(v)}"`);
-          if (k === "readonly") html = html.replace(/(name="board-step-draft" value="[^"]*")(?![^>]*\breadonly\b)/, "$1 readonly");
-        },
-        removeAttribute(k) { origEdRem(k); if (k === "readonly") html = html.replace(/(name="board-step-draft" value="[^"]*")\s+readonly\b/, "$1"); },
-        focus() { assert.equal(this.isConnected, true); ui.sandbox.document.activeElement = this; },
-        setSelectionRange(start, end, direction) { this.selectionStart = start; this.selectionEnd = end; this.selectionDirection = direction; },
-        closest: selector => selector === ".hub-board-add" ? { querySelector: () => add } : null,
-      });
-    },
-  });
-  ui.content.querySelector = selector => {
-    if (selector === "[data-board-body]") return bodySlot;
-    if (selector === "[data-board-foot]") return footSlot;
-    if (selector === "[data-board-preview]") return prevSlot;
-    if (selector === ".hub-section-heading .hub-count") return countSlot;
-    return selector.includes("board-add") ? add : selector.includes("board-step-draft") ? editor : null;
-  };
-  ui.content.contains = item => !!item && (item === editor || item === add || item === bodySlot || item === footSlot || item === prevSlot || item === countSlot);
-  ui.root.contains = item => ui.content.contains(item);
-  return { get editor() { return editor; }, get add() { return add; }, get renders() { return renders; },
-    type(text, start = text.length, end = start, direction = "none") {
-      editor.value = text; editor.setSelectionRange(start, end, direction); ui.onInput({ target: editor });
-    },
-    enter() { ui.onEditorKeydown({ target: editor, key: "Enter", preventDefault() {} }); },
-  };
-}
-
-
-
-
-
-
-
-
-for (const change of ["revision", "route", "project", "thread"]) test(`Issue #8 [2] old clear rejects a changed ${change}`, async () => {
-  const calls = [], ui = issue8Ui(async (action, payload) => { calls.push({ action, payload }); return issue8Plan("new"); });
-  ui.cache.board = issue8Plan("old"); ui.renderBoardTab();
-  const button = issue8Button(ui, "board-clear");
-  if (change === "revision") ui.cache.board = issue8Plan("new");
-  if (change === "route") { ui.sandbox.location.pathname = "/threads/thread-b"; ui.sandbox.location.href = "https://fixture.test/threads/thread-b"; }
-  if (change === "project") ui.state.projectRoot = "/other-project";
-  if (change === "thread") { ui.state.threadId = "thread-b"; ui.state.context.threadId = "thread-b"; }
-  ui.onClick({ target: button }); await new Promise(setImmediate);
-  assert.equal(calls.filter(c => c.action === "board:clear").length, 0, "an unseen plan or another scope cannot be cleared");
-  assert.equal(ui.root.querySelector(".hub-toast").hidden, false);
-});
-
-
-
-
-
-
-
-
-
-
-
 test("thread IDs follow threads, _chat, hash, UUID, then current context", () => {
   const ui = harness();
   const uuid = "4cdaf1fc-2929-415a-b055-3c06ef547683";
@@ -2117,6 +1332,7 @@ for (const source of ["promotedTo", "promotedDraftRedirects"]) for (const wrappe
     assert.equal(ui.boardMismatch(), false); assert.equal(ui.projectContextReady(), true);
     assert.equal(await ui.pollBoard(), true);
     assert.ok(calls.some((entry) => entry.action === "board:get" && entry.payload.threadId === threadId && entry.payload.strictThreadMatch === true));
+    ui.setPlanPopover(true);
     assert.match(ui.nodes.get("#t3-hub-live-board").innerHTML, /晋升后的当前会话计划/);
     assert.doesNotMatch(ui.nodes.get("#t3-hub-live-board").innerHTML, /会话未匹配/);
   });
@@ -2136,6 +1352,7 @@ test("promoted draft detection refreshes context when storage changes without a 
   await new Promise(setImmediate);
   assert.equal(ui.sandbox.location.href, href); assert.equal(ui.boardMismatch(), false);
   assert.ok(calls.some((entry) => entry.action === "hub:getContext" && entry.payload.routeHint === `/_t3_env_/${environmentId}/thread%3Apromoted`));
+  ui.setPlanPopover(true);
   assert.match(ui.nodes.get("#t3-hub-live-board").innerHTML, /原地址内晋升的计划/);
   assert.match(drawerSource, /listen\(window, "storage", checkRoute\)/);
   assert.match(drawerSource, /routeTimer = setInterval\([^]*?checkRoute\(\)/);
@@ -2194,7 +1411,7 @@ for (const source of ["storage", "fiber"]) for (const candidate of ["hash", "rou
   Object.assign(ui.state, { connected: true, threadId: "old-thread", projectRoot: "/old-project", context: { environmentId: "old-environment", threadId: "old-thread", projectRoot: "/old-project" } });
   ui.setCurrentRoute();
   assert.equal(ui.routeHint(), route); assert.equal(ui.currentThreadId(), "__NEW__");
-  await ui.refreshContext(); await ui.pollBoard(); await ui.updateBoard(null, "add");
+  await ui.refreshContext(); await ui.pollBoard();
   assert.equal(calls.length, 0, "an unpromoted prefixed draft never requests context or a plan for the previous project");
   assert.equal(ui.state.connected, false); assert.equal(ui.state.context, null); assert.equal(ui.state.projectRoot, null);
   assert.equal(ui.state.threadId, "__NEW__"); assert.equal(ui.cache.board, null);
@@ -2212,6 +1429,7 @@ for (const source of ["storage", "fiber"]) for (const candidate of ["hash", "rou
   assert.equal(contextCall.payload.routeHint, promoted);
   assert.equal(contextCall.payload.threadHint, `t3code://app/#${promoted}`);
   assert.ok(calls.some((entry) => entry.action === "board:get" && entry.payload.projectRoot === "/promoted-project" && entry.payload.threadId === threadId && entry.payload.strictThreadMatch === true));
+  ui.setPlanPopover(true);
   assert.match(ui.nodes.get("#t3-hub-live-board").innerHTML, /promoted environment plan/);
 });
 
@@ -2355,7 +1573,7 @@ for (const tab of ["skills", "memory"]) {
     assert.equal(ui.routeScope().cached, ui.routeScope().current);
     assert.deepEqual(calls.map((entry) => entry.action), ["hub:getContext"], "neither draft lookup nor Project A tab RPCs may start");
     assert.doesNotMatch(ui.root.querySelector(".hub-header").innerHTML, /Project A/);
-    for (const key of ["skills", "mcp", "memory", "overview"]) assert.equal(ui.cache[key], null);
+    for (const key of ["connections", "memory", "overview", "worktree", "board"]) assert.equal(ui.cache[key], null);
   });
 }
 
@@ -2438,7 +1656,7 @@ test("unpromoted draft with stale row IDs, other redirects and unrelated server 
   assert.equal(ui.currentThreadId(), "__NEW__"); assert.equal(ui.routeHint(), `/draft/${draftId}`);
   await ui.refreshContext();
   assert.equal(ui.state.threadId, "__NEW__"); assert.equal(ui.state.connected, false); assert.equal(ui.state.projectRoot, null);
-  await ui.pollBoard(); await ui.updateBoard(null, "add");
+  await ui.pollBoard();
   assert.equal(calls.filter((entry) => entry.action.startsWith("board:")).length, 0);
   assert.equal(calls.length, 0, "an unpromoted draft never asks the backend for the previous project's context");
   assert.equal(ui.cache.board, null);
@@ -2479,33 +1697,6 @@ test("memory list/detail, version rollback and recall show local YYYY-MM-DD HH:m
 
 
 
-test("native card lookup falls back past unrelated asides and accepts shadow-drawn borders", () => {
-  const { ui, sidebar, card, label } = relationFixture();
-  sidebar.querySelectorAll = () => [];
-  ui.sandbox.document.body.querySelectorAll = () => [label];
-  ui.setStyle((element) => element === card ? { visibility: "visible", borderRadius: "14px", borderTopWidth: "0px", boxShadow: "0 0 0 1px rgb(226, 232, 240)" } : { visibility: "visible", borderRadius: "0px" });
-  assert.equal(ui.findSessionRelationsCard().card, card);
-});
-
-
-test("[P1] clear on thread-a sends only that threadId, never a bare projectRoot wipe", async () => {
-  const calls = [];
-  const ui = harness(async (action, payload) => {
-    calls.push({ action, payload });
-    return action === "board:get" ? { steps: [] } : {};
-  });
-  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a" });
-  ui.cache.board = { source: "hub-mcp", steps: [{ id: "1", text: "a", status: "pending" }] };
-  await ui.updateBoard(null, "clear");
-  const clearCall = calls.find((x) => x.action === "board:clear");
-  assert.equal(clearCall.payload.threadId, "thread-a", "clear carries the exact thread, not undefined/project-only");
-  assert.equal(clearCall.payload.projectRoot, "/fixture");
-  assert.equal(clearCall.payload.strictThreadMatch, true);
-  assert.ok(clearCall.payload.threadId, "threadId present so backend cannot widen to sibling threads by projectRoot");
-});
-
-
-
 test("memory-only navigation loads its live data without requesting hidden catalogs", async () => {
   const calls = [], ui = harness(async (action) => { calls.push(action); return { items: [], agents: [] }; });
   confirmMemoryProject(ui);
@@ -2519,205 +1710,6 @@ test("memory-only navigation loads its live data without requesting hidden catal
   assert.doesNotMatch(drawerSource, /listen\(document,\s*"(?:input|focusin|click|keyup|keydown)"[^;]*onComposer/);
 });
 
-test("project tier edits start with effective inherited values and save only that project item", async () => {
-  const calls = [], ui = harness(async (action, payload) => { calls.push({ action, payload }); return { item: payload.item }; });
-  const globalItem = { id: "worker", name: "worker", role: "implementation", providerInstanceId: "muse", model: "global-model", effort: "max", systemPrompt: "global prompt", enabled: true };
-  const projectItem = { id: "worker", overridesGlobal: true, model: "project-model" };
-  const effective = { ...globalItem, ...projectItem };
-  ui.cache.subagents = { globalItems: [globalItem], projectItems: [projectItem], tierGroups: [{ id: "work", levels: [{ level: 1, id: "worker", kind: "agent", globalItem, projectItem, item: effective, source: "project", configured: true }] }] };
-  ui.ready(); ui.setCurrentRoute();
-  Object.assign(ui.state, { connected: true, tab: "subagents", subagentScope: "project", threadId: "thread-a", projectRoot: "/fixture", context: { threadId: "thread-a", projectRoot: "/fixture" } });
-  assert.equal(ui.subagentItems()[0].systemPrompt, "global prompt");
-  await ui.persistSubagent("worker", { model: "new-model" });
-  const save = calls.find((call) => call.action === "subagents:update");
-  assert.equal(save.payload.scope, "project"); assert.equal(save.payload.projectRoot, "/fixture");
-  assert.equal(save.payload.item.model, "new-model"); assert.equal(save.payload.item.systemPrompt, "global prompt");
-  assert.equal(save.payload.item.overridesGlobal, true); assert.equal(ui.cache.subagents.projectItems.length, 1);
-  assert.equal(ui.cache.subagents.globalItems[0].model, "global-model");
-});
-
-test("mode changes use the observed revision and re-read after a rejected update", async () => {
-  const calls = [], ui = harness(async (action, payload) => {
-    calls.push({ action, payload });
-    return action === "subagents:orchestration:update" ? { ok: false, error: "revision changed" } : { policyVersion: 2, swarmMode: "off", modeRevision: "new", modeApplied: false };
-  });
-  ui.cache.orchestration = { policyVersion: 2, swarmMode: "off", modeRevision: "old", modeApplied: true };
-  await ui.setCooperationMode(null, "on");
-  assert.equal(calls[0].payload.expectedRevision, "old"); assert.equal(calls[0].payload.swarmMode, "on");
-  assert.equal(calls[1].action, "subagents:orchestration:get"); assert.equal(ui.cache.orchestration.modeRevision, "new");
-  assert.match(ui.renderCommander(), /待同步/);
-});
-
-test("a concurrent mode reversal reports the actual readback instead of claiming success", async () => {
-  const ui = harness(async (action) => action === "subagents:orchestration:update" ? { ok: true } : { policyVersion: 2, swarmMode: "off", modeRevision: "new", modeApplied: true });
-  ui.cache.orchestration = { policyVersion: 2, swarmMode: "off", modeRevision: "old", modeApplied: true };
-  await ui.setCooperationMode(null, "on");
-  assert.equal(ui.cache.orchestration.swarmMode, "off");
-  const message = ui.root.querySelector(".hub-toast").innerHTML;
-  assert.match(message, /其他操作改为常规分工/); assert.doesNotMatch(message, /已保存并同步/);
-});
-
-test("T3 collaboration mode exposes a clear selected style for the verified choice", () => {
-  const ui = harness();
-  for (const selected of ["off", "on"]) {
-    ui.cache.orchestration = { policyVersion: 2, swarmMode: selected, modeApplied: true, modeRevision: "revision" };
-    const html = ui.renderCommander();
-    for (const mode of ["off", "on"]) assert.match(html, new RegExp(`data-mode="${mode}" aria-pressed="${mode === selected}"`));
-  }
-  ui.cache.orchestration = { policyVersion: 1, swarmMode: "off" };
-  assert.doesNotMatch(ui.renderCommander(), /aria-pressed="true"/, "an unverified mode is not marked selected");
-  assert.match(drawerSource, /\.hub-commander \.hub-segments>button\[aria-pressed=true\][^{]*\{[^}]*background:var\(--hub-active\)[^}]*color:var\(--hub-on-active\)/);
-});
-
-test("incomplete mode rollback warns that rule files need inspection", async () => {
-  const ui = harness(async (action) => action === "subagents:orchestration:update" ? { ok: false, error: "write_failed", rolledBack: false, rollbackFailures: [{ path: "/fixture/rules" }] } : { policyVersion: 2, swarmMode: "off", modeRevision: "new", modeApplied: false });
-  ui.cache.orchestration = { policyVersion: 2, swarmMode: "off", modeRevision: "old", modeApplied: true };
-  await ui.setCooperationMode(null, "on");
-  assert.match(ui.root.querySelector(".hub-toast").innerHTML, /1 个规则文件未能自动恢复/);
-  assert.match(ui.renderCommander(), /待同步/);
-});
-
-
-
-
-test("hook project writes require the resolved current project and exclude other project hooks", async () => {
-  const calls = [], ui = harness(async (action, payload) => { calls.push({ action, payload }); return action === "hooks:list" ? { items: [{ id: "global", scope: "off", configured: false, configurationStatus: "not-configured" }] } : { item: { scope: payload.scope } }; });
-  const hooks = [{ id: "global", title: "Global", scope: "global" }, { id: "project-a", title: "A", scope: "project", projectRoot: "/project-a", custom: true }, { id: "project-b", title: "B", scope: "project", projectRoot: "/project-b", custom: true }];
-  ui.cache.hooks = { items: hooks };
-  ui.ready(); ui.setCurrentRoute();
-  Object.assign(ui.state, { connected: true, threadId: "thread-a", projectRoot: "/project-a", context: { threadId: "thread-a", projectRoot: "/project-a" }, hookDraft: { title: "new", command: "true", scope: "project" } });
-  assert.deepEqual(Array.from(ui.hookItems(), (item) => item.id), ["global", "project-a"]);
-  await ui.setDomainScope("hooks", "global", "project", null);
-  await ui.setDomainScope("hooks", "project-a", "off", null);
-  await ui.saveHook(null); await ui.deleteHook("project-a", null);
-  assert.equal(calls.length, 0, "project hooks are read-only even when the project is verified");
-  Object.assign(ui.sandbox.location, { pathname: "/threads/thread-b", href: "https://fixture.test/threads/thread-b" });
-  await ui.setDomainScope("hooks", "global", "project", null);
-  await ui.setDomainScope("hooks", "project-a", "off", null);
-  await ui.saveHook(null); await ui.deleteHook("project-a", null);
-  assert.equal(calls.length, 0, "stale A cannot be written while B is resolving");
-  assert.deepEqual(Array.from(ui.hookItems(), (item) => item.id), ["global"]);
-  await ui.setDomainScope("hooks", "global", "off", null);
-  assert.equal(calls.length, 2, "explicit global operation remains available and is read back");
-  assert.equal(calls[0].payload.projectRoot, null);
-});
-
-test("Hook cards distinguish saved scope from missing, partial and actual host configuration", () => {
-  const ui = harness();
-  ui.cache.hooks = { items: [
-    { id: "missing", title: "Missing", scope: "global", configured: false, configuredIn: [], configurationStatus: "not-configured" },
-    { id: "partial", title: "Partial", scope: "global", configured: true, configuredIn: ["codex"], configurationStatus: "partial" },
-    { id: "missing-handler", title: "Missing handler", scope: "global", configured: false, configuredIn: [], partialIn: ["codex"], configurationStatus: "partial" },
-    { id: "both", title: "Both", scope: "global", configured: true, configuredIn: ["codex", "claude"], configurationStatus: "configured" },
-  ] };
-  ui.renderHooks(); const html = ui.content.innerHTML;
-  assert.match(html, /未检测到配置/); assert.match(html, /部分宿主已配置 · Codex/);
-  assert.match(html, /配置不完整 · 未完整: Codex/);
-  assert.match(html, /已检测到配置 · Codex \/ Claude/); assert.match(html, /保存范围（实际配置状态见上方）/);
-});
-
-test("partial Hook readback does not claim that both hosts are configured", async () => {
-  const ui = harness(async (action) => action === "hooks:list" ? { items: [{ id: "h", title: "H", scope: "global", configured: true, configuredIn: ["codex"], configurationStatus: "partial" }] } : { ok: true });
-  ui.cache.hooks = { items: [{ id: "h", title: "H", scope: "off", configured: false }] };
-  await ui.setDomainScope("hooks", "h", "global", null);
-  assert.equal(ui.cache.hooks.items[0].configurationStatus, "partial");
-  assert.match(ui.root.querySelector(".hub-toast").innerHTML, /尚未全部确认/);
-});
-
-test("partially remaining Hook entries do not count as fully disabled", async () => {
-  const ui = harness(async (action) => action === "hooks:list" ? { items: [{ id: "h", title: "H", scope: "off", configured: false, partialIn: ["codex"], configurationStatus: "partial" }] } : { ok: true });
-  ui.cache.hooks = { items: [{ id: "h", title: "H", scope: "global", configured: true }] };
-  await ui.setDomainScope("hooks", "h", "off", null);
-  assert.match(ui.root.querySelector(".hub-toast").innerHTML, /尚未全部确认/);
-});
-
-test("late global hook update cannot update another session's visible cache", async () => {
-  let resolve;
-  const ui = harness(async () => new Promise((done) => { resolve = done; }));
-  ui.cache.hooks = { items: [{ id: "h", title: "H", scope: "global" }] };
-  ui.ready(); ui.setCurrentRoute();
-  Object.assign(ui.state, { connected: true, threadId: "thread-a", projectRoot: "/project-a", context: { threadId: "thread-a", projectRoot: "/project-a" } });
-  const pending = ui.setDomainScope("hooks", "h", "off", null);
-  Object.assign(ui.sandbox.location, { pathname: "/threads/thread-b", href: "https://fixture.test/threads/thread-b" });
-  resolve({ item: { id: "h", scope: "off" } });
-  await pending;
-  assert.equal(ui.cache.hooks.items[0].scope, "global");
-  assert.equal(ui.root.querySelector(".hub-toast").innerHTML, "", "a stale save does not report success in the new route");
-});
-
-test('project rule and role writes stay blocked while a new route is resolving', async () => {
-  const writes = [];
-  const ui = harness(async (action, payload) => {
-    if (action === 'hub:getContext') return new Promise(() => {});
-    if (/^(agentsMd:(save|injectSoftRoute|syncProjectReference)|subagents:(update|delete))$/.test(action)) writes.push({ action, payload });
-    return { ok: true, items: [] };
-  });
-  ui.ready(); ui.state.open = true; ui.state.connected = true; ui.state.projectRoot = '/tmp/project-a'; ui.state.threadId = 'thread-a';
-  ui.state.context = { projectRoot: '/tmp/project-a', threadId: 'thread-a' }; ui.setCurrentRoute();
-  ui.state.agentsTarget = 'project'; ui.state.agentDrafts['project:/tmp/project-a'] = { content: 'edit', saved: 'old', syncedTargets: [] };
-  ui.state.subagentScope = 'project';
-  const item = { id: 'explorer', model: 'model-a', providerInstanceId: 'codex', effort: 'high', role: 'research' };
-  ui.cache.subagents = { globalItems: [item], projectItems: [item] };
-  ui.sandbox.location.href = 'https://fixture.test/threads/thread-b'; ui.sandbox.location.pathname = '/threads/thread-b'; ui.state.tab = 'agents';
-  ui.checkRoute();
-  for (const action of ['save-agents', 'sync-project-rule-reference', 'save-subagent', 'clone-subagent', 'confirm-delete-subagent']) clickSettingsAction(ui, { action, id: 'explorer' });
-  await new Promise(setImmediate);
-  assert.deepEqual(writes, []);
-});
-
-test('late project rule save does not mark a stale draft saved or alter another project', async () => {
-  let release; const writes = [];
-  const ui = harness(async (action, payload) => {
-    if (action === 'agentsMd:save') { writes.push(payload); return new Promise(resolve => { release = resolve; }); }
-    if (action === 'hub:getContext') return new Promise(() => {});
-    return { ok: true, projectContent: 'saved', items: [] };
-  });
-  ui.ready(); ui.state.open = true; ui.state.connected = true; ui.state.tab = 'agents'; ui.state.projectRoot = '/tmp/project-a'; ui.state.threadId = 'thread-a';
-  ui.state.context = { projectRoot: '/tmp/project-a', threadId: 'thread-a' }; ui.setCurrentRoute(); ui.state.agentsTarget = 'project';
-  const draft = { content: 'new-a', saved: 'old-a', syncedTargets: [] }; ui.state.agentDrafts['project:/tmp/project-a'] = draft;
-  clickSettingsAction(ui, { action: 'save-agents' }); await new Promise(setImmediate);
-  assert.equal(writes.length, 1); assert.equal(writes[0].expectedContent, 'old-a');
-  ui.sandbox.location.href = 'https://fixture.test/threads/thread-b'; ui.sandbox.location.pathname = '/threads/thread-b'; ui.checkRoute();
-  ui.state.projectRoot = '/tmp/project-b'; ui.state.agentDrafts['project:/tmp/project-b'] = { content: 'b', saved: 'b', syncedTargets: [] };
-  release({ ok: true, sourceSaved: true }); await new Promise(setImmediate);
-  assert.equal(draft.saved, 'old-a'); assert.equal(ui.state.agentDrafts['project:/tmp/project-b'].content, 'b');
-});
-
-test('global rule saves remain available while the project route is resolving', async () => {
-  const writes=[];
-  const ui=harness(async (action,payload)=>{
-    if(action==='hub:getContext') return new Promise(()=>{});
-    if(action==='agentsMd:save'){writes.push(payload);return {ok:true,sourceSaved:true,syncedTargets:[]};}
-    if(action==='agentsMd:get') return {ok:true,globalContent:'new global',projectContent:''};
-    return {ok:true,items:[]};
-  });
-  ui.ready();ui.state.open=true;ui.state.connected=true;ui.state.tab='agents';ui.state.projectRoot='/tmp/a';ui.state.threadId='thread-a';ui.state.context={projectRoot:'/tmp/a',threadId:'thread-a'};ui.setCurrentRoute();
-  ui.state.agentsTarget='global';ui.state.agentDrafts.global={content:'new global',saved:'old global',syncedTargets:[]};
-  ui.sandbox.location.href='https://fixture.test/threads/thread-b';ui.sandbox.location.pathname='/threads/thread-b';ui.checkRoute();
-  clickSettingsAction(ui,{action:'save-agents'});await new Promise(setImmediate);
-  assert.equal(writes.length,1);assert.equal(writes[0].target,'global');assert.equal(writes[0].expectedContent,'old global');assert.equal(ui.state.agentDrafts.global.saved,'new global');
-});
-
-test('stale host rule editor refuses to overwrite a newly injected role block', async (t) => {
-  const f=fixture(t),ui=harness(f.rpc),file=path.join(f.homeDir,'.codex/AGENTS.md');fs.writeFileSync(file,'# old host rules\n');await ui.loadSettings();
-  const before=fs.readFileSync(file,'utf8');
-  const block='<!-- t3-hub-subagents:start -->\nnew routing\n<!-- t3-hub-subagents:end -->\n';fs.appendFileSync(file,block);
-  ui.state.settingsRule='# stale editor text\n';ui.state.settingsRuleDirty=true;await ui.saveNativeSettings(undefined,true);
-  assert.equal(fs.readFileSync(file,'utf8'),before+block);assert.equal(ui.state.settingsRuleDirty,true);
-  assert.match(ui.nodes.get('.hub-toast').innerHTML,/变更|重新读取/);
-});
-
-
-
-
-
-
-
-
-
-
-
-
 for (const change of ["thread", "environment", "project"]) test(`Round-3 #1 scope switch clears the whole project context synchronously (${change})`, async () => {
   const calls = [];
   let finishContext;
@@ -2728,7 +1720,7 @@ for (const change of ["thread", "environment", "project"]) test(`Round-3 #1 scop
   });
   ui.ready();
   Object.assign(ui.state, { connected: true, threadId: "thread-a", projectRoot: "/project-a", context: { environmentId: "env-a", threadId: "thread-a", projectRoot: "/project-a" } });
-  for (const key of ["skills", "mcp", "hooks", "subagents", "agents", "board"]) ui.cache[key] = { private: "project-a" };
+  for (const key of ["connections", "overview", "memory", "worktree", "board"]) ui.cache[key] = { private: "project-a" };
   ui.setCurrentRoute();
   if (change === "thread") Object.assign(ui.sandbox.location, { pathname: "/threads/thread-b", href: "https://fixture.test/threads/thread-b" });
   else ui.sandbox.location.search = change === "environment" ? "?environmentId=env-b" : "?projectRoot=%2Fproject-b";
@@ -2739,7 +1731,7 @@ for (const change of ["thread", "environment", "project"]) test(`Round-3 #1 scop
   assert.equal(ui.state.projectRoot, null, "the previous root must disappear before getContext settles");
   assert.equal(ui.state.contextError, "");
   assert.equal(ui.projectContextReady(), false);
-  for (const key of ["skills", "mcp", "hooks", "subagents", "agents", "board"]) assert.equal(ui.cache[key], null);
+  for (const key of ["connections", "overview", "memory", "worktree", "board"]) assert.equal(ui.cache[key], null);
   assert.deepEqual(calls.map(call => call.action), ["hub:getContext"]);
   finishContext({ environmentId: "env-b", threadId: change === "thread" ? "thread-b" : "thread-a", projectRoot: "/project-b" });
   await new Promise(setImmediate);
@@ -2747,52 +1739,9 @@ for (const change of ["thread", "environment", "project"]) test(`Round-3 #1 scop
   assert.equal(ui.projectContextReady(), true);
 });
 
-function round3McpModeButton(scope = "project") {
-  const button = node(), controls = node();
-  button.dataset.name = "fixture-server";
-  controls.querySelector = selector => ({ value: selector === '[name="mcp-mode-scope"]' ? scope : "direct" });
-  button.closest = () => controls;
-  return button;
-}
-
-
-for (const scope of ["project", "global"]) test(`Round-3 #1 verified project writes and independent global writes remain available (${scope})`, async () => {
-  const calls = [], ui = harness(async (action, payload) => {
-    calls.push({ action, payload });
-    if (action === "mcp:list") return { items: [{ name: "fixture-server", mode: `${scope}-direct`, modeScope: scope }] };
-    return { item: { id: "fixture-skill", scope } };
-  });
-  ui.ready();
-  Object.assign(ui.state, { connected: scope === "project", threadId: "thread-a", projectRoot: scope === "project" ? "/verified-project" : null, context: scope === "project" ? { threadId: "thread-a", projectRoot: "/verified-project" } : null, importRepo: "owner/fixture", importScope: scope });
-  ui.setCurrentRoute();
-  await ui.runImport();
-  await ui.setSkillScope("fixture-skill", scope);
-  await ui.saveMcpMode(round3McpModeButton(scope));
-  const writes = calls.filter(call => ["skills:importGitHub", "skills:setScope", "mcp:setMode"].includes(call.action));
-  assert.equal(writes.length, 3);
-  if (scope === "project") for (const call of writes) assert.equal(call.payload.projectRoot, "/verified-project");
-});
-
-
 test("removed background catalog loader is not exposed", () => {
   const ui = harness();
   assert.equal(ui.primeCatalogs, undefined);
-});
-
-for (const action of ["import", "set-scope"]) test(`Round-3 #1 late skill ${action} replies cannot change a new route's form or cache`, async () => {
-  let finish;
-  const ui = harness(async () => new Promise(resolve => { finish = resolve; }));
-  ui.ready();
-  Object.assign(ui.state, { connected: true, threadId: "thread-a", projectRoot: "/same-root", context: { threadId: "thread-a", projectRoot: "/same-root" }, importRepo: "owner/old", importScope: "project" });
-  ui.setCurrentRoute();
-  const pending = action === "import" ? ui.runImport() : ui.setSkillScope("fixture-skill", "project");
-  ui.sandbox.location.search = "?environmentId=another-environment";
-  ui.state.importRepo = "owner/new";
-  ui.cache.skills = { items: [{ id: "fixture-skill", scope: "off" }] };
-  finish({ item: { scope: "project" } }); await pending;
-  assert.equal(ui.state.importRepo, "owner/new");
-  assert.equal(ui.cache.skills.items[0].scope, "off");
-  assert.equal(ui.root.querySelector(".hub-toast").innerHTML, "");
 });
 
 const round3PromotedKeys = [
@@ -2852,7 +1801,7 @@ for (const route of ["/_t3_env_/%E0%A4%A/thread-a", "/_t3_env_/threads/%E0%A4%A"
   assert.equal(ui.currentThreadId(), "__ROUTE_invalid__");
   assert.equal(ui.boardMismatch(), true);
   assert.equal(ui.projectContextReady(), false);
-  await ui.pollBoard(); await ui.setSkillScope("fixture-skill", "project");
+  await ui.pollBoard(); await ui.loadMemories();
   assert.equal(calls.length, 0);
 });
 
@@ -4080,4 +3029,210 @@ test("Connect remote sessions hide the artifact dock while local sessions keep s
   assert.equal(localUi.artifactDock.hidden, true);
   ui.destroy();
   localUi.destroy();
+});
+
+test("composer plan pill prepends into native pill row when present and falls back to centered #t3-hub-plan-dock on React unmount", () => {
+  const container = node();
+  const { shell, editor } = composerMock({ left: 240, right: 1040, top: 620, bottom: 760, width: 800, height: 140 });
+  shell.parentElement = container;
+  const nativePillRow = node();
+  nativePillRow.parentElement = container;
+  nativePillRow.getBoundingClientRect = () => ({ left: 460, right: 820, top: 582, bottom: 612, width: 360, height: 30 });
+  nativePillRow.getClientRects = () => [nativePillRow.getBoundingClientRect()];
+  const filesPill = node();
+  filesPill.textContent = "1 个文件变更 +3 -2";
+  const donePill = node();
+  donePill.textContent = "已结束 2";
+  nativePillRow.appendChild(filesPill);
+  nativePillRow.appendChild(donePill);
+  nativePillRow.querySelectorAll = (sel) => sel.includes("button") ? [filesPill, donePill] : [];
+  container.appendChild(nativePillRow);
+  container.appendChild(shell);
+  container.querySelectorAll = () => [nativePillRow, shell];
+
+  const ui = harness(undefined, {
+    document: { querySelectorAll: (sel) => sel.includes("composer-shell") ? [editor] : [] },
+  });
+  ui.setStyle((el) => el === nativePillRow ? { display: "inline-flex", flexDirection: "row", visibility: "visible" } : { visibility: "visible" });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.cache.board = { steps: [{ id: "1", text: "Verify pill dock", status: "in-progress" }] };
+
+  // 1. Native pill row found -> planHandle prepended at index 0 and floating dock hidden
+  ui.renderLiveBoard();
+  assert.equal(ui.planHandle.parentElement, nativePillRow);
+  assert.equal(nativePillRow.firstElementChild, ui.planHandle);
+  assert.equal(ui.planHandle.dataset.docked, "native");
+  assert.equal(ui.planHandle.hidden, false);
+  assert.equal(ui.planDock.hidden, true);
+
+  // 2. React unmounts native pill row -> planHandle cleanly moves back into centered floating #t3-hub-plan-dock 8px above composer
+  nativePillRow.isConnected = false;
+  container.querySelectorAll = () => [shell];
+  ui.positionConversationTools();
+  assert.equal(ui.planHandle.parentElement, ui.planDock);
+  assert.equal(ui.planHandle.dataset.docked, "floating");
+  assert.equal(ui.planDock.hidden, false);
+  assert.equal(ui.planDock.style.left, "640px");
+  assert.equal(ui.planDock.style.bottom, "188px");
+  assert.equal(ui.planDock.style.transform, "translateX(-50%)");
+
+  // 3. When drawer opens or composer disappears, planHandle & planDock hide cleanly
+  ui.state.open = true;
+  ui.positionConversationTools();
+  assert.equal(ui.planHandle.hidden, true);
+  assert.equal(ui.planDock.hidden, true);
+  ui.destroy();
+});
+
+test("plan popover expands upward centered above #t3-hub-plan-handle, clamps horizontally, and flips down only when spaceAbove < 150", () => {
+  const { editor } = composerMock();
+  const ui = harness(undefined, {
+    innerWidth: 1000,
+    innerHeight: 800,
+    document: { querySelectorAll: (sel) => sel.includes("composer-shell") ? [editor] : [] },
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.cache.board = { steps: [{ id: "1", text: "Step one", status: "in-progress" }] };
+
+  // Measure actual popover height = 180 after unhiding
+  ui.liveBoard.getBoundingClientRect = () => ({ left: 0, top: 0, right: 360, bottom: 180, width: 360, height: 180 });
+  ui.planHandle.getBoundingClientRect = () => ({ left: 440, right: 560, top: 584, bottom: 612, width: 120, height: 28 });
+  ui.setPlanPopover(true);
+  assert.equal(ui.liveBoard.hidden, false);
+  assert.equal(ui.liveBoard.dataset.placement, "top");
+  assert.equal(ui.liveBoard.style.width, "360px");
+  assert.equal(ui.liveBoard.style.left, "320px");
+  assert.equal(ui.liveBoard.style.top, "396px");
+
+  // Near right edge -> horizontally clamped to innerWidth - width - 8 = 632px
+  ui.planHandle.getBoundingClientRect = () => ({ left: 920, right: 990, top: 584, bottom: 612, width: 70, height: 28 });
+  ui.positionPlanPopover();
+  assert.equal(ui.liveBoard.style.left, "632px");
+
+  // Near top edge (spaceAbove < 150 && spaceBelow > spaceAbove) -> flips downward
+  ui.planHandle.getBoundingClientRect = () => ({ left: 440, right: 560, top: 80, bottom: 108, width: 120, height: 28 });
+  ui.positionPlanPopover();
+  assert.equal(ui.liveBoard.dataset.placement, "bottom");
+  assert.equal(ui.liveBoard.style.top, "116px");
+  ui.destroy();
+});
+
+test("performance hardening: lazy popover, pill signature guard, narrowed MutationObserver, scroll guard, and 120ms memory search debounce", () => {
+  const scheduled = [];
+  const { editor } = composerMock();
+  const ui = harness(undefined, {
+    document: { querySelectorAll: (sel) => sel.includes("composer-shell") ? [editor] : [] },
+    setTimeout: (fn, delay) => { scheduled.push({ fn, delay }); return scheduled.length; },
+    clearTimeout: () => {},
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.cache.board = { steps: [{ id: "1", text: "Fast path", status: "in-progress" }] };
+
+  // 1. Track innerHTML write counts on planHandle and liveBoard
+  let pillWrites = 0, popoverWrites = 0;
+  let pillHtml = "", popoverHtml = "";
+  Object.defineProperty(ui.planHandle, "innerHTML", { get: () => pillHtml, set(v) { pillWrites++; pillHtml = v; } });
+  Object.defineProperty(ui.liveBoard, "innerHTML", { get: () => popoverHtml, set(v) { popoverWrites++; popoverHtml = v; } });
+
+  ui.renderLiveBoard();
+  assert.equal(pillWrites, 1, "first render writes plan pill once");
+  assert.equal(popoverWrites, 0, "closed popover skips innerHTML write completely");
+  ui.renderLiveBoard();
+  ui.renderLiveBoard();
+  assert.equal(pillWrites, 1, "identical plan state triggers zero redundant pill innerHTML writes");
+  assert.equal(popoverWrites, 0);
+
+  // Opening popover renders popover once; repeated renderLiveBoard with same content skips rewrite
+  ui.setPlanPopover(true);
+  assert.equal(popoverWrites, 1);
+  ui.renderLiveBoard();
+  assert.equal(popoverWrites, 1, "unchanged popover content skips redundant innerHTML write");
+
+  // 2. Memory search debounce is 120ms
+  scheduled.length = 0;
+  ui.onInput({ target: { name: "memoryQuery", value: "perf" } });
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].delay, 120);
+
+  // 3. Static source contracts for MutationObserver, scroll guard, and renderLiveBoard without applyTheme()
+  assert.match(drawerSource, /observer\.observe\(document\.body,\s*\{\s*childList:\s*true,\s*subtree:\s*true,\s*attributes:\s*true,\s*attributeFilter:\s*\["hidden",\s*"aria-hidden",\s*"aria-modal",\s*"data-closed",\s*"open"\]\s*\}\)/);
+  assert.doesNotMatch(drawerSource, /observer\.observe\(document\.body,[^)]*["'](?:style|class)["']/);
+  assert.match(drawerSource, /listen\(document,\s*"scroll",\s*\(\)\s*=>\s*\{\s*if\s*\(!disposed && state\.planOpen\)\s*schedulePopoverReposition\(\);/);
+  const renderLiveBoardSrc = drawerSource.match(/function renderLiveBoard\(\)[\s\S]*?\n    \}/)?.[0] || "";
+  assert.ok(renderLiveBoardSrc.length > 0);
+  assert.doesNotMatch(renderLiveBoardSrc, /applyTheme\(/, "renderLiveBoard must never re-run applyTheme()");
+  ui.destroy();
+});
+
+test("XSS hardening: Resources pane (malicious MCP/Skill names & descriptions) and Plan Markdown popover branch strictly escape HTML", () => {
+  const { editor } = composerMock();
+  const ui = harness(undefined, {
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+  });
+  ui.ready();
+  Object.assign(ui.state, {
+    connected: true,
+    projectRoot: "/fixture",
+    threadId: "thread-a",
+    context: { threadId: "thread-a", projectRoot: "/fixture" },
+    hubSettingsOpen: true,
+    hubSettingsTab: "resources",
+    providerResProvider: "codex",
+    providerResKind: "mcp",
+  });
+
+  // 1. Resources pane XSS: malicious provider label, MCP name/description/sourceFile, and Skill name/description/sourceDir
+  const evilImg = attacks[0];
+  const evilAttr = attacks[1];
+  const evilSvg = attacks[2];
+  const evilScript = '<script>alert("xss")</script>';
+  ui.cache.providerResources = {
+    providers: [
+      {
+        id: "codex",
+        label: `Codex ${evilImg}`,
+        counts: { mcp: 2, skills: 2, plugins: 0 },
+        mcp: [
+          { id: evilAttr, name: evilImg, description: evilScript, sourceFile: `/tmp/${evilAttr}`, enabled: true, provider: "codex", kind: "mcp" },
+          { id: "safe-mcp", name: evilSvg, description: evilAttr, enabled: false, provider: "codex", kind: "mcp" },
+        ],
+        skills: [
+          { id: "evil-skill", name: `${evilImg} ${evilScript}`, description: evilSvg, sourceDir: `/tmp/${evilAttr}`, enabled: true, provider: "codex", kind: "skills" },
+          { id: "evil-skill-2", name: evilAttr, description: evilImg, enabled: false, provider: "codex", kind: "skills" },
+        ],
+        plugins: [],
+      },
+    ],
+  };
+
+  for (const kind of ["mcp", "skills"]) {
+    ui.state.providerResKind = kind;
+    ui.renderHubSettingsPanel();
+    const paneHtml = ui.nodes.get("#t3-hub-settings-resources-pane").innerHTML;
+    assert.doesNotMatch(paneHtml, /<img\s+src=x/i, `${kind}: raw <img> tag must never appear`);
+    assert.doesNotMatch(paneHtml, /<script>/i, `${kind}: raw <script> tag must never appear`);
+    assert.doesNotMatch(paneHtml, /<svg\s+onload=/i, `${kind}: raw <svg onload> tag must never appear`);
+    assert.doesNotMatch(paneHtml, /"\s*autofocus\s+onfocus=/i, `${kind}: unescaped attribute breakout must never appear`);
+    assert.match(paneHtml, /&lt;img src=x onerror=alert\(1\)&gt;/, `${kind}: escaped <img> payload must be rendered as text`);
+    assert.match(paneHtml, /&lt;script&gt;alert\(&quot;xss&quot;\)&lt;\/script&gt;/, `${kind}: escaped <script> payload must be rendered as text`);
+  }
+
+  // 2. Plan Markdown popover branch (steps: [], planMarkdown with <img onerror> & <script>)
+  ui.cache.board = {
+    steps: [],
+    planMarkdown: `# Release Plan\n- ${evilImg}\n- ${evilScript}\n- ${evilSvg}`,
+  };
+  ui.setPlanPopover(true);
+  const popoverHtml = ui.liveBoard.innerHTML;
+  assert.match(popoverHtml, /class="hub-plan-document"/, "empty steps must render the planMarkdown branch");
+  assert.doesNotMatch(popoverHtml, /<img\s+src=x/i, "planMarkdown must escape <img> tags");
+  assert.doesNotMatch(popoverHtml, /<script>/i, "planMarkdown must escape <script> tags");
+  assert.doesNotMatch(popoverHtml, /<svg\s+onload=/i, "planMarkdown must escape <svg onload> tags");
+  assert.match(popoverHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.match(popoverHtml, /&lt;script&gt;alert\(&quot;xss&quot;\)&lt;\/script&gt;/);
+  assert.match(popoverHtml, /&lt;svg onload=alert\(1\)&gt;/);
+  ui.destroy();
 });

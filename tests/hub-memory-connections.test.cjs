@@ -176,13 +176,9 @@ test("backend RPC is connected and installer fallback includes the new sidecar",
   assert.deepEqual(JSON.parse(run.stdout).agents.map((agent) => agent.id), ["t3", "codex", "muse", "agy", "claude", "pi"]);
 
   const installer = fs.readFileSync(path.join(repo, "install.sh"), "utf8");
-  const loop = installer.match(/for f in hub-plugins\.cjs[^\n]*\n[^\n]*\ndone/);
-  assert.ok(loop, "installer sidecar fallback loop must exist");
-  assert.match(loop[0], /hub-memory-connections\.cjs/);
-  const sourceRoot = path.join(temp, "source"), source = path.join(sourceRoot, "src"), dest = path.join(temp, "installed");
-  fs.mkdirSync(source, { recursive: true }); fs.mkdirSync(dest);
-  fs.copyFileSync(path.join(repo, "src/hub-memory-connections.cjs"), path.join(source, "hub-memory-connections.cjs"));
-  const copy = spawnSync("/bin/bash", ["-c", loop[0]], { encoding: "utf8", env: { ...process.env, SCRIPT_DIR: sourceRoot, DEST_DIR: dest } });
-  assert.equal(copy.status, 0, copy.stderr);
-  assert.deepEqual(fs.readFileSync(path.join(dest, "hub-memory-connections.cjs")), fs.readFileSync(path.join(source, "hub-memory-connections.cjs")));
+  const coreBlock = installer.match(/CORE_SRC_MODULES=\(([\s\S]*?)\)/);
+  assert.ok(coreBlock, "installer CORE_SRC_MODULES staging manifest must exist");
+  assert.match(coreBlock[1], /\bhub-memory-connections\.cjs\b/);
+  assert.match(installer, /stage_add_file "\$SCRIPT_DIR\/src\/\$f" "\$f"/);
+  assert.match(installer, /plugins\/t3-hub-memory/);
 });

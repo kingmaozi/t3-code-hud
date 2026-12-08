@@ -10,10 +10,47 @@ fi
 TMP_CLONE=""
 TMP_RENDERER=""
 TMP_LAUNCHER=""
+DEST_DIR=""
+STAGE_DIR=""
+ROLLBACK_DIR=""
+STAGE_COMMIT_ACTIVE=0
+STAGE_COMMITTED_LIST=""
 INSTALL_LOCK="$HOME/.t3/hud-install.lock"
 INSTALL_LOCK_ACQUIRED=0
 INSTALL_OWNER=""
+rollback_staged_install() {
+  if [[ "$STAGE_COMMIT_ACTIVE" == 1 && -n "$DEST_DIR" ]]; then
+    if [[ -n "$STAGE_COMMITTED_LIST" && -f "$STAGE_COMMITTED_LIST" ]]; then
+      local rel=""
+      while IFS= read -r rel; do
+        [[ -n "$rel" ]] || continue
+        if [[ -n "$ROLLBACK_DIR" && ( -e "$ROLLBACK_DIR/$rel" || -L "$ROLLBACK_DIR/$rel" ) ]]; then
+          mkdir -p "$(dirname "$DEST_DIR/$rel")" 2>/dev/null || true
+          command mv -f "$ROLLBACK_DIR/$rel" "$DEST_DIR/$rel" 2>/dev/null || true
+        else
+          rm -rf -- "$DEST_DIR/$rel" 2>/dev/null || true
+        fi
+      done < "$STAGE_COMMITTED_LIST"
+    fi
+    if [[ -n "$ROLLBACK_DIR" && -d "$ROLLBACK_DIR" ]]; then
+      local rb_file=""
+      while IFS= read -r rb_file; do
+        [[ -n "$rb_file" ]] || continue
+        local rel_rb="${rb_file#"$ROLLBACK_DIR"/}"
+        mkdir -p "$(dirname "$DEST_DIR/$rel_rb")" 2>/dev/null || true
+        command mv -f "$rb_file" "$DEST_DIR/$rel_rb" 2>/dev/null || true
+      done < <(find "$ROLLBACK_DIR" \( -type f -o -type l \) 2>/dev/null || true)
+    fi
+  fi
+  if [[ -n "$STAGE_DIR" && -e "$STAGE_DIR" ]]; then
+    rm -rf -- "$STAGE_DIR" 2>/dev/null || true
+  fi
+  if [[ -n "$ROLLBACK_DIR" && -e "$ROLLBACK_DIR" ]]; then
+    rm -rf -- "$ROLLBACK_DIR" 2>/dev/null || true
+  fi
+}
 cleanup() {
+  rollback_staged_install
   local temp_dir
   for temp_dir in "$TMP_LAUNCHER" "$TMP_RENDERER" "$TMP_CLONE"; do
     if [[ -n "$temp_dir" ]]; then rm -rf -- "$temp_dir" || true; fi
@@ -224,28 +261,125 @@ if [[ -L "$DEST_DIR" ]]; then
 fi
 mkdir -p "$DEST_DIR"
 
-cp "$SCRIPT_DIR/src/"*.cjs "$SCRIPT_DIR/src/"*.py "$SCRIPT_DIR/src/hub-drawer-ui.js" "$DEST_DIR/" 2>/dev/null || \
-cp "$SCRIPT_DIR/src/backend.cjs" \
-   "$SCRIPT_DIR/src/main-hook.cjs" \
-   "$SCRIPT_DIR/src/hud-cdp-host.cjs" \
-   "$SCRIPT_DIR/src/hud-runtime.cjs" \
-   "$SCRIPT_DIR/src/preload-bridge.cjs" \
-   "$SCRIPT_DIR/src/bootstrap.cjs" \
-   "$SCRIPT_DIR/src/hud-health.cjs" \
-   "$SCRIPT_DIR/src/hud-release.cjs" \
-   "$SCRIPT_DIR/src/hud-config.cjs" \
-   "$SCRIPT_DIR/src/hub-telemetry-guard.cjs" \
-   "$SCRIPT_DIR/src/hub-host-settings.cjs" \
-   "$SCRIPT_DIR/src/hub-host-rules.cjs" \
-   "$SCRIPT_DIR/src/hub-model-rates.cjs" \
-   "$SCRIPT_DIR/src/hub-update.cjs" \
-   "$SCRIPT_DIR/src/hub-drawer-ui.js" \
-   "$DEST_DIR/"
+STAGE_DIR="$DEST_DIR/.staging-$$"
+ROLLBACK_DIR="$DEST_DIR/.rollback-$$"
+rm -rf -- "$STAGE_DIR" "$ROLLBACK_DIR"
+mkdir -p "$STAGE_DIR" "$ROLLBACK_DIR"
+chmod 0700 "$STAGE_DIR" "$ROLLBACK_DIR" 2>/dev/null || true
 
-# Ensure sidecar modules present (explicit list for older clones)
-for f in hub-plugins.cjs hud-cdp-host.cjs hud-runtime.cjs hub-hooks.cjs hub-bridge.cjs hub-subagents.cjs hub-skills.cjs hub-memory-access.cjs hub-memory-connections.cjs hub-provider-resources.cjs hub-devin-quota.cjs hub-agy-quota.cjs update-guardian.cjs mcp-router.cjs memory-vault.cjs embed-manager.cjs hub-drawer-ui.js hub-task-board.cjs hub-artifact-access.cjs hub-host-settings.cjs hub-host-rules.cjs hub-model-rates.cjs hub-dream-scheduler.cjs; do
-  if [[ -f "$SCRIPT_DIR/src/$f" && ! -f "$DEST_DIR/$f" ]]; then cp "$SCRIPT_DIR/src/$f" "$DEST_DIR/"; fi
+STAGE_REL_LIST="$STAGE_DIR/.stage-files.list"
+STAGE_COMMITTED_LIST="$STAGE_DIR/.committed-files.list"
+: > "$STAGE_REL_LIST"
+: > "$STAGE_COMMITTED_LIST"
+
+stage_add_file() {
+  local src_file="$1"
+  local rel_path="$2"
+  if [[ ! -f "$src_file" ]]; then
+    echo "[t3-hud] Missing required file: $src_file" >&2
+    return 1
+  fi
+  mkdir -p "$STAGE_DIR/$(dirname "$rel_path")"
+  cp "$src_file" "$STAGE_DIR/$rel_path"
+  printf '%s\n' "$rel_path" >> "$STAGE_REL_LIST"
+}
+
+# Stage all required core .cjs / .js modules unconditionally (never skip existing old copies)
+CORE_SRC_MODULES=(
+  backend.cjs
+  main-hook.cjs
+  hud-cdp-host.cjs
+  hud-runtime.cjs
+  preload-bridge.cjs
+  bootstrap.cjs
+  hud-health.cjs
+  hud-release.cjs
+  hud-config.cjs
+  hub-telemetry-guard.cjs
+  hub-host-settings.cjs
+  hub-host-rules.cjs
+  hub-model-rates.cjs
+  hub-plugin-host.cjs
+  hub-update.cjs
+  hub-plugins.cjs
+  hub-hooks.cjs
+  hub-bridge.cjs
+  hub-subagents.cjs
+  hub-skills.cjs
+  hub-memory-access.cjs
+  hub-memory-connections.cjs
+  hub-memory-project-context.cjs
+  hub-provider-resources.cjs
+  hub-devin-quota.cjs
+  hub-agy-quota.cjs
+  update-guardian.cjs
+  mcp-router.cjs
+  memory-vault.cjs
+  embed-manager.cjs
+  hub-task-board.cjs
+  hub-artifact-access.cjs
+  hub-dream-scheduler.cjs
+  hub-drawer-ui.js
+)
+for f in "${CORE_SRC_MODULES[@]}"; do
+  stage_add_file "$SCRIPT_DIR/src/$f" "$f"
 done
+
+# Stage any additional src/*.cjs and src/*.py files not already listed above
+for src_extra in "$SCRIPT_DIR/src/"*.cjs "$SCRIPT_DIR/src/"*.py; do
+  [[ -f "$src_extra" ]] || continue
+  extra_base="$(basename "$src_extra")"
+  if ! grep -Fxq "$extra_base" "$STAGE_REL_LIST"; then
+    stage_add_file "$src_extra" "$extra_base"
+  fi
+done
+
+# Stage official bundled plugins (plugins/t3-hub-memory/) — mandatory
+if [[ ! -d "$SCRIPT_DIR/plugins/t3-hub-memory" ]]; then
+  echo "[t3-hud] Missing required official plugin directory: $SCRIPT_DIR/plugins/t3-hub-memory" >&2
+  exit 1
+fi
+for pf in plugin.json backend.cjs ui.js; do
+  stage_add_file "$SCRIPT_DIR/plugins/t3-hub-memory/$pf" "plugins/t3-hub-memory/$pf"
+done
+
+# Validate syntax of every staged .cjs and .js file with node --check before touching DEST_DIR
+while IFS= read -r rel_path; do
+  [[ -n "$rel_path" ]] || continue
+  case "$rel_path" in
+    *.cjs|*.js)
+      if ! run_js_runner --check "$STAGE_DIR/$rel_path"; then
+        echo "[t3-hud] Syntax check failed for $rel_path" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done < "$STAGE_REL_LIST"
+
+if [[ -L "$DEST_DIR/plugins" ]]; then rm -f "$DEST_DIR/plugins"; fi
+if [[ -L "$DEST_DIR/plugins/t3-hub-memory" ]]; then rm -f "$DEST_DIR/plugins/t3-hub-memory"; fi
+
+# Atomic commit: back up existing files into $ROLLBACK_DIR, then mv -f from $STAGE_DIR
+STAGE_COMMIT_ACTIVE=1
+while IFS= read -r rel_path; do
+  [[ -n "$rel_path" ]] || continue
+  dst_file="$DEST_DIR/$rel_path"
+  rb_file="$ROLLBACK_DIR/$rel_path"
+  mkdir -p "$(dirname "$dst_file")"
+  if [[ -e "$dst_file" || -L "$dst_file" ]]; then
+    mkdir -p "$(dirname "$rb_file")"
+    mv -f "$dst_file" "$rb_file"
+  fi
+  mv -f "$STAGE_DIR/$rel_path" "$dst_file"
+  printf '%s\n' "$rel_path" >> "$STAGE_COMMITTED_LIST"
+done < "$STAGE_REL_LIST"
+
+# Commit complete: disarm rollback and remove temporary staging + rollback directories
+STAGE_COMMIT_ACTIVE=0
+rm -rf -- "$STAGE_DIR" "$ROLLBACK_DIR"
+STAGE_DIR=""
+ROLLBACK_DIR=""
+STAGE_COMMITTED_LIST=""
 
 # ---------------------------------------------------------------------------
 # Upgraded embed-server.py with five dynamic memory-ceiling guards.
