@@ -914,3 +914,51 @@ test("P2 #2: frontend isTestFilePath matches unified backend 5-rule test classif
   assert.match(standaloneCtx.commitBodyEl.innerHTML, /data-file-path="core\.e2e\.ts"[\s\S]*?t3-file-cat-badge test/);
   assert.match(standaloneCtx.commitBodyEl.innerHTML, /data-file-path="src\/app\.ts"[\s\S]*?t3-file-cat-badge code/);
 });
+
+test("compact context popover preserves internal HUD z-index order, emits mode on popover-change, and focuses only on context ratio and cache", () => {
+  const popMatch = rendererSource.match(/#t3-hud-popover\s*\{[\s\S]*?z-index:\s*(\d+)\s*;/);
+  assert.ok(popMatch, "#t3-hud-popover must define z-index");
+  assert.equal(Number(popMatch[1]), 60, "#t3-hud-popover stays below Git drawer and #t3-git-stat-popover inside #t3-hud-root");
+  assert.match(rendererSource, /#t3-hud-popover\.is-context-compact\s*\{/);
+  assert.match(rendererSource, /if \(mode === "context"\) popover\.classList\.add\("is-context-compact"\);\s*else popover\.classList\.remove\("is-context-compact"\);/);
+  assert.match(rendererSource, /if \(popover\.dataset\) popover\.dataset\.mode = mode;/);
+  assert.match(rendererSource, /new CustomEvent\("t3-hud-popover-change",\s*\{\s*detail:\s*\{\s*visible:\s*true,\s*mode\s*\}\s*\}\)/);
+  assert.match(rendererSource, /new CustomEvent\("t3-hud-popover-change",\s*\{\s*detail:\s*\{\s*visible:\s*false\s*\}\s*\}\)/);
+
+  const fnStart = rendererSource.indexOf("function renderContextRingPopover()");
+  const fnEnd = rendererSource.indexOf("function resolveModelAvgSpeed(");
+  assert.ok(fnStart > 0 && fnEnd > fnStart);
+  const fnBody = rendererSource.slice(fnStart, fnEnd);
+  assert.match(fnBody, /popover\.style\.width = "232px"/);
+  assert.doesNotMatch(fnBody, /t3-lang-switch/, "compact context popover omits language switch clutter");
+  assert.doesNotMatch(fnBody, /agyNote/, "compact context popover omits unknown compaction footer text");
+  assert.doesNotMatch(fnBody, /t3-cache-bar-track/, "compact context popover uses single progress bar for context only");
+  assert.match(fnBody, /contextCapacity/);
+  assert.match(fnBody, /平均缓存命中率/);
+});
+
+test("HUD capsule prefers last-turn cache (including prevTurnRate during running) and last-turn speed with provider-switch reset", () => {
+  const start = rendererSource.indexOf("  function isValidHudCacheRate(");
+  const end = rendererSource.indexOf("  function cacheColor(", start);
+  const ctx = vm.createContext({});
+  vm.runInContext(`${rendererSource.slice(start, end)}; this.resolve = resolveHudCacheDisplay;`, ctx);
+  const resolve = (s) => JSON.parse(JSON.stringify(ctx.resolve(s)));
+
+  assert.deepEqual(
+    resolve({ ok: true, isRunning: true, cache: { turnRate: null, prevTurnRate: 0.96, withSubagentsSessionRate: 0.88 } }),
+    { kind: "prevTurn", rate: 0.96 }
+  );
+  assert.deepEqual(
+    resolve({ ok: true, isRunning: false, cache: { turnRate: 0.91, prevTurnRate: 0.96, sessionRate: 0.88 } }),
+    { kind: "prevTurn", rate: 0.96 }
+  );
+  assert.deepEqual(
+    resolve({ ok: true, isRunning: false, cache: { turnRate: 0.91, prevTurnRate: null, sessionRate: 0.88 } }),
+    { kind: "turn", rate: 0.91 }
+  );
+  const topbar = rendererSource.match(/  function renderTopbarStats\([\s\S]*?\n  \}/)?.[0] || "";
+  assert.match(topbar, /stats\.speed\?\.prevDecodeTps[\s\S]*stats\.speed\?\.lastDecodeTps/);
+  assert.match(topbar, /sessionSpeed\.kind === "last" \? "" :/);
+  assert.match(rendererSource, /cache:\s*"缓存"/);
+  assert.match(rendererSource, /prevDecodeTps:\s*null[\s\S]*prevTurnRate:\s*null/);
+});

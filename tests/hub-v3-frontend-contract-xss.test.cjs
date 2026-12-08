@@ -24,6 +24,7 @@ function node() {
     getClientRects: () => [{ width: 200, height: 30 }], getBoundingClientRect: () => ({ left: 100, right: 700, top: 600, bottom: 720, width: 600, height: 120 }),
     appendChild(child) { child.parentElement = this; this.children = this.children.filter((x) => x !== child); this.children.push(child); this.firstElementChild = this.children[0] || null; this.lastElementChild = this.children[this.children.length - 1] || null; },
     prepend(child) { child.parentElement = this; this.children = this.children.filter((x) => x !== child); this.children.unshift(child); this.firstElementChild = this.children[0] || null; this.lastElementChild = this.children[this.children.length - 1] || null; },
+    after(child) { const p = this.parentElement; if (!p || !Array.isArray(p.children)) return; child.parentElement = p; p.children = p.children.filter((x) => x !== child); const idx = p.children.indexOf(this); p.children.splice(idx >= 0 ? idx + 1 : p.children.length, 0, child); child.previousElementSibling = this; p.firstElementChild = p.children[0] || null; p.lastElementChild = p.children[p.children.length - 1] || null; },
     closest: () => null, matches: () => false, addEventListener() {}, removeEventListener() {}, remove() { this.removed = true; },
     classList: { add: (s) => classes.add(s), remove: (s) => classes.delete(s), toggle(s, on) { on ? classes.add(s) : classes.delete(s); }, contains: (s) => classes.has(s) },
     querySelector: () => null, querySelectorAll: () => [], contains: () => false,
@@ -62,12 +63,13 @@ function harness(rpc = async () => ({}), environment = {}) {
     innerWidth: environment.innerWidth ?? 1280, innerHeight: environment.innerHeight ?? 800, getComputedStyle: () => ({ visibility: "visible" }),
     CustomEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     localStorage: environment.localStorage || { getItem: () => null, setItem() {} },
-    setTimeout: environment.setTimeout || (() => 1), clearTimeout: environment.clearTimeout || (() => {}), console, crypto: webcrypto, TextEncoder,
+    setTimeout: environment.setTimeout || (() => 1), clearTimeout: environment.clearTimeout || (() => {}),
+    setInterval: environment.setInterval || (() => 1), clearInterval: environment.clearInterval || (() => {}), console, crypto: webcrypto, TextEncoder,
   };
   const expose = `if (opts.__testHarness) {
     root = opts.root; content = opts.content;
     settingsPanel = root.querySelector("#t3-hub-settings-panel"); settingsPanel.querySelector = root.querySelector;
-    titleControls = root.querySelector("#t3-hub-title-controls"); titleSlot = root.querySelector("#t3-hub-plugin-title-slot"); updateHandle = root.querySelector("#t3-hub-update-handle"); planDock = root.querySelector("#t3-hub-plan-dock"); planHandle = root.querySelector("#t3-hub-plan-handle"); artifactDock = root.querySelector("#t3-hub-artifact-dock"); drawer = root.querySelector("#t3-hub-drawer"); liveBoard = root.querySelector("#t3-hub-live-board");
+    titleControls = root.querySelector("#t3-hub-title-controls"); titleSlot = root.querySelector("#t3-hub-plugin-title-slot"); updateHandle = root.querySelector("#t3-hub-update-handle"); planDock = root.querySelector("#t3-hub-plan-dock"); planHandle = root.querySelector("#t3-hub-plan-handle"); runtimePill = root.querySelector("#t3-hub-runtime-pill"); artifactDock = root.querySelector("#t3-hub-artifact-dock"); drawer = root.querySelector("#t3-hub-drawer"); liveBoard = root.querySelector("#t3-hub-live-board");
     const memoryHandle = root.querySelector("#t3-hub-memory-handle"), memoryToggle = root.querySelector("#t3-hub-memory-toggle");
 
     return {state, cache, errors, pluginHost, renderHubSettingsPanel, refreshOfficialTelemetry,
@@ -79,13 +81,14 @@ function harness(rpc = async () => ({}), environment = {}) {
       findConversationTitleAnchor, placeTitleControls, findNativeComposerPillRow, placePlanHandle, positionPlanPopover, handlePlanPointerDown, handlePlanPointerEnter, handlePlanPointerLeave, handlePlanClick, setPlanPopover,
       normalizeRemoteThreadPlan, normalizeRemotePlanMirror, newestRemotePlan, planMirrorRelativePath, remotePlanEnvironmentId, remotePlanContextReady, resetProjectData,
       switchTab, renderChrome, renderTab, parseScopeParts,
-      planStepProgress,
+      planStepProgress, formatRuntimeMs, onTaskRuntimeEvent, renderRuntimePill, clearTaskRuntime,
+      getTaskRuntime: () => taskRuntime, getRuntimeTimer: () => runtimeTimer,
       isContextLoading: () => contextLoading,
       snapshot: ${drawerSource.match(/snapshot: (.*),\n\s*destroy:/)[1]}, ready: () => { contextLoading = false; },
       setCurrentRoute: () => { lastRoute = routeKey(); lastBoardRoute = boardScopeRoute(); },
       routeScope: () => ({ cached: lastBoardRoute, current: boardScopeRoute() }),
-      titleControls, titleSlot, memoryHandle, memoryToggle, updateHandle, planDock, planHandle, liveBoard, artifactDock, timers,
-      setStyle: (fn) => { getComputedStyle = fn; }, destroy: () => { disposed = true; for (const pid of pluginHost.listMounted()) pluginHost.unmount(pid); cancelTimer(updateBgTimer); updateBgTimer = null; timers.forEach(clearTimeout); timers.clear(); liveBoard?.remove(); artifactDock?.remove(); titleControls?.remove(); planDock?.remove(); planHandle?.remove(); }};
+      titleControls, titleSlot, memoryHandle, memoryToggle, updateHandle, planDock, planHandle, runtimePill, liveBoard, artifactDock, timers,
+      setStyle: (fn) => { getComputedStyle = fn; }, destroy: () => { disposed = true; for (const pid of pluginHost.listMounted()) pluginHost.unmount(pid); stopRuntimeTimer(); taskRuntime = null; cancelTimer(updateBgTimer); updateBgTimer = null; timers.forEach(clearTimeout); timers.clear(); liveBoard?.remove(); artifactDock?.remove(); titleControls?.remove(); planDock?.remove(); planHandle?.remove(); runtimePill?.remove(); }};
   }`;
   vm.runInNewContext(drawerSource.replace("    const api = {", expose + "\n    const api = {"), sandbox, { filename: "hub-drawer-ui.js" });
   const coreUi = sandbox.window.__t3MountSidecarHub({ __testHarness: true, root, content, hubRpc: rpc });
@@ -3436,13 +3439,98 @@ test("floating plan pill matches native Scroll-to-bottom height, typography, and
   assert.equal(ui.planHandle.style.paddingRight, "10px");
   assert.equal(ui.planDock.style.bottom, "298px");
 
-  // 2. When native button hides: stays at identical height and vertical baseline (zero vertical jump) while re-centering
+  // 2. When native button hides: keeps 24px height and lowers smoothly to +8px above composer (288px) to clear waiting-subagents row
   nativeScrollBtn.hidden = true;
   ui.placePlanHandle(true);
   assert.equal(ui.planHandle.dataset.avoided, undefined);
   assert.equal(ui.planDock.style.transform, "translateX(-50%)");
   assert.equal(ui.planHandle.style.height, "24px");
+  assert.equal(ui.planDock.style.bottom, "288px");
+
+  // 2a. Right-aligned waiting-subagents status buttons ("详情" / "停止") above composer must NOT lift plan dock up onto that row
+  const detailsBtn = node();
+  detailsBtn.parentElement = container;
+  detailsBtn.textContent = "详情";
+  const detailsRect = { left: 910, right: 944, top: 568, bottom: 590, width: 34, height: 22 };
+  detailsBtn.getBoundingClientRect = () => detailsRect;
+  detailsBtn.getClientRects = () => [detailsRect];
+  const stopBtn = node();
+  stopBtn.parentElement = container;
+  stopBtn.textContent = "停止";
+  const stopRect = { left: 950, right: 984, top: 568, bottom: 590, width: 34, height: 22 };
+  stopBtn.getBoundingClientRect = () => stopRect;
+  stopBtn.getClientRects = () => [stopRect];
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [detailsBtn, stopBtn, nativeScrollBtn] : [shell]);
+  ui.placePlanHandle(true);
+  assert.equal(ui.planDock.style.bottom, "288px", "status-row 详情/停止 buttons must NOT hijack refEntry or lift plan dock");
+  assert.equal(ui.planDock.style.transform, "translateX(-50%)");
+  assert.equal(ui.planDock.style.gap, "");
+
+  // 2a2. When Scroll-to-bottom IS visible with BOTH plan pill and runtime pill: flank left & right (plan left, runtime right)
+  nativeScrollBtn.hidden = false;
+  ui.runtimePill.getBoundingClientRect = () => ({ left: 0, right: 68, top: 578, bottom: 602, width: 68, height: 24 });
+  ui.placePlanHandle(true, { plan: true, runtime: true });
   assert.equal(ui.planDock.style.bottom, "298px");
+  assert.equal(ui.planDock.style.left, "444px", "plan pill placed 8px left of scroll button (550 - 98 - 8)");
+  assert.equal(ui.planDock.style.gap, "116px", "transparent gap spans scroll button width + 2*8px (100 + 16)");
+  assert.equal(ui.planDock.style.transform, "none");
+  assert.equal(ui.planHandle.dataset.avoided, "left");
+  assert.equal(ui.runtimePill.dataset.avoided, "right");
+
+  // And hiding Scroll-to-bottom collapses them back together centered at +8px with default gap
+  nativeScrollBtn.hidden = true;
+  ui.placePlanHandle(true, { plan: true, runtime: true });
+  assert.equal(ui.planDock.style.bottom, "288px");
+  assert.equal(ui.planDock.style.transform, "translateX(-50%)");
+  assert.equal(ui.planDock.style.gap, "");
+  assert.equal(ui.planHandle.dataset.avoided, undefined);
+  assert.equal(ui.runtimePill.dataset.avoided, undefined);
+
+  // 2a3. An ordinary centered button (NOT Scroll-to-bottom) must NOT lift bottom or trigger flanking
+  const genericCenterBtn = node();
+  genericCenterBtn.parentElement = container;
+  genericCenterBtn.textContent = "查看日志";
+  const genericRect = { left: 550, right: 650, top: 568, bottom: 590, width: 100, height: 22 };
+  genericCenterBtn.getBoundingClientRect = () => genericRect;
+  genericCenterBtn.getClientRects = () => [genericRect];
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [genericCenterBtn] : [shell]);
+  ui.placePlanHandle(true, { plan: true, runtime: true });
+  assert.equal(ui.planDock.style.bottom, "288px", "ordinary centered button must NOT lift plan dock above +8px");
+  assert.equal(ui.planDock.style.gap, "", "ordinary centered button must NOT trigger flanking gap");
+
+  // 2a4. Direct placePlanHandle() call while drawer is open must respect visibility guard and keep nodes hidden
+  ui.state.open = true;
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, true);
+  assert.equal(ui.planHandle.hidden, true);
+  assert.equal(ui.runtimePill.hidden, true);
+  ui.placePlanHandle(true, { plan: true, runtime: true });
+  assert.equal(ui.planDock.hidden, true, "direct placePlanHandle must not unhide planDock when drawer is open");
+  assert.equal(ui.planHandle.hidden, true);
+  assert.equal(ui.runtimePill.hidden, true);
+  ui.state.open = false;
+
+  // 2a5. Narrow composer near left edge clamps combined pills strictly within viewport (>= 8px)
+  const narrowRect = { left: 10, right: 160, top: 620, bottom: 740, width: 150, height: 120 };
+  const origShellRect = shell.getBoundingClientRect;
+  shell.getBoundingClientRect = () => narrowRect;
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [] : [shell]);
+  ui.placePlanHandle(true, { plan: true, runtime: true });
+  assert.equal(ui.planDock.style.transform, "none");
+  assert.ok(parseFloat(ui.planDock.style.left) >= 8, `clamped left (${ui.planDock.style.left}) must stay >= 8px`);
+  shell.getBoundingClientRect = origShellRect;
+
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [nativeScrollBtn] : [shell]);
+
+  // 2b. Focusing a subagent composer outside [data-chat-column] must NOT steal the main plan dock
+  const sub = composerMock({ left: 900, right: 1180, top: 620, bottom: 740, width: 280, height: 120 });
+  const mainCol = node();
+  mainCol.contains = (el) => el === shell || el === editor;
+  mainCol.querySelectorAll = () => [editor];
+  ui.sandbox.document.querySelector = (sel) => (sel === "[data-chat-column]" ? mainCol : null);
+  ui.sandbox.document.activeElement = sub.editor;
+  ui.placePlanHandle(true);
+  assert.equal(ui.planDock.style.left, "600px", "plan dock stays centered on main composer, never stolen by subagent pane");
 
   // 3. When hiding plan pill: inline metric overrides reset cleanly
   ui.placePlanHandle(false);
@@ -3450,5 +3538,427 @@ test("floating plan pill matches native Scroll-to-bottom height, typography, and
   assert.equal(ui.planHandle.style.fontSize, "");
   assert.equal(ui.planHandle.style.paddingLeft, "");
   assert.equal(ui.planHandle.style.paddingRight, "");
+  ui.destroy();
+});
+
+test("plan dock yields to bottom HUD context/stats popovers so it never overlaps them, while staying visible for top-right quota popovers", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  const container = node();
+  shell.parentElement = container;
+  container.appendChild(shell);
+  container.querySelectorAll = () => [shell];
+
+  const hudPop = node();
+  hudPop.id = "t3-hud-popover";
+
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    document: {
+      querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []),
+      getElementById: (id) => (id === "t3-hud-popover" ? hudPop : null),
+    },
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.cache.board = { steps: [{ id: "1", text: "Done", status: "completed" }] };
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, false);
+  assert.equal(ui.planHandle.hidden, false);
+
+  // 1. Bottom context popover opens -> plan dock hides cleanly (never covers context card across stacking contexts)
+  hudPop.dataset.mode = "context";
+  hudPop.classList.add("visible");
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, true);
+  assert.equal(ui.planHandle.hidden, true);
+
+  // 2. Context popover closes -> plan dock immediately returns
+  hudPop.classList.remove("visible");
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, false);
+  assert.equal(ui.planHandle.hidden, false);
+
+  // 3. Top-right quota popover opens -> plan dock stays visible
+  hudPop.dataset.mode = "quota";
+  hudPop.classList.add("visible");
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, false);
+  assert.equal(ui.planHandle.hidden, false);
+
+  // 4. Stats popover hides plan dock; removing visible class without event immediately restores on next layout pass
+  hudPop.dataset.mode = "stats";
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, true);
+  hudPop.classList.remove("visible");
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, false);
+  ui.destroy();
+});
+
+test("runtime pill docks beside plan pill (floating & native), breathes while running with 1s timer & subagent tooltip, and freezes on completion", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  const container = node();
+  shell.parentElement = container;
+
+  const nativeScrollBtn = node();
+  nativeScrollBtn.parentElement = container;
+  nativeScrollBtn.textContent = "滚动到底部";
+  const scrollRect = { left: 550, right: 650, top: 578, bottom: 602, width: 100, height: 24 };
+  nativeScrollBtn.getBoundingClientRect = () => scrollRect;
+  nativeScrollBtn.getClientRects = () => (nativeScrollBtn.hidden ? [] : [scrollRect]);
+
+  const nativePillRow = node();
+  nativePillRow.parentElement = container;
+  nativePillRow.isConnected = false;
+  nativePillRow.getBoundingClientRect = () => ({ left: 200, right: 600, top: 584, bottom: 612, width: 400, height: 28 });
+  nativePillRow.getClientRects = () => [{ width: 400, height: 28 }];
+  const filesPill = node();
+  filesPill.textContent = "3 个文件变更";
+  nativePillRow.appendChild(filesPill);
+  nativePillRow.querySelectorAll = (sel) => (sel.includes("button") ? [filesPill] : []);
+
+  container.appendChild(nativeScrollBtn);
+  container.appendChild(shell);
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [nativeScrollBtn] : nativePillRow.isConnected ? [nativePillRow, shell] : [shell]);
+
+  const intervals = new Map();
+  let nextIntervalId = 1, clearedIds = [];
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+    setInterval: (fn, ms) => { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval: (id) => { clearedIds.push(id); intervals.delete(id); },
+  });
+  ui.ready();
+  ui.setStyle((el) => (
+    el === nativeScrollBtn ? { display: "inline-flex", visibility: "visible", opacity: "1", fontSize: "12px", paddingLeft: "10px", paddingRight: "10px" }
+      : el === nativePillRow ? { display: "inline-flex", flexDirection: "row", visibility: "visible" }
+      : { display: "block", visibility: "visible", opacity: "1" }
+  ));
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.setCurrentRoute();
+  ui.cache.board = { steps: [{ id: "1", text: "Step", status: "completed" }, { id: "2", text: "Step 2", status: "completed" }, { id: "3", text: "Step 3", status: "completed" }], progress: { completed: 3, total: 3 } };
+  ui.planHandle.getBoundingClientRect = () => ({ left: 0, right: 104, top: 578, bottom: 602, width: 104, height: 24 });
+  ui.runtimePill.getBoundingClientRect = () => ({ left: 0, right: 64, top: 578, bottom: 602, width: 64, height: 24 });
+
+  // Format check across all ranges
+  assert.equal(ui.formatRuntimeMs(0), "0s");
+  assert.equal(ui.formatRuntimeMs(18400), "18s");
+  assert.equal(ui.formatRuntimeMs(128000), "2m 08s");
+  assert.equal(ui.formatRuntimeMs(3665000), "1h 01m");
+
+  // 1. Running with 2 subagents alongside plan pill in floating dock
+  const startedAtMs = Date.now() - 18000;
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: true, taskRuntime: { isRunning: true, mainRunning: false, activeSubagentCount: 2, startedAtMs, completedAtMs: null, elapsedMs: 18000 } } });
+  assert.equal(ui.planDock.hidden, false);
+  assert.equal(ui.planHandle.hidden, false);
+  assert.equal(ui.runtimePill.hidden, false);
+  assert.equal(ui.runtimePill.parentElement, ui.planDock);
+  assert.deepEqual(ui.planDock.children, [ui.planHandle, ui.runtimePill], "runtime pill sits directly right of plan pill in floating dock");
+  assert.equal(ui.runtimePill.classList.contains("is-running"), true, "emerald breathing class active while running");
+  assert.match(ui.runtimePill.innerHTML, /class="hub-runtime-dot"[\s\S]*class="hub-runtime-text">1[89]s<\/span>/);
+  assert.equal(ui.runtimePill.title, "运行时长 · 2 个子代理运行中");
+  assert.equal(ui.runtimePill.dataset.docked, "floating");
+  assert.equal(ui.runtimePill.style.height, "24px", "runtime pill syncs floating height with Scroll-to-bottom button");
+  assert.equal(ui.runtimePill.style.fontSize, "12px");
+  assert.equal(ui.runtimePill.style.paddingLeft, "10px");
+  // Flanking layout: plan pill sits 8px left of Scroll-to-bottom, runtime pill sits 8px right
+  const shiftedLeft = parseFloat(ui.planDock.style.left);
+  assert.equal(ui.planHandle.dataset.avoided, "left");
+  assert.equal(ui.runtimePill.dataset.avoided, "right");
+  assert.equal(shiftedLeft, scrollRect.left - 104 - 8);
+  assert.equal(ui.planDock.style.gap, `${scrollRect.width + 16}px`);
+  // Single 1000ms timer started
+  assert.equal(intervals.size, 1);
+  const firstTimerId = ui.getRuntimeTimer();
+  assert.equal(intervals.get(firstTimerId).ms, 1000);
+  // Repeating render must not spawn duplicate intervals; 1s tick refreshes elapsed text in place
+  ui.positionConversationTools();
+  assert.equal(intervals.size, 1);
+  ui.getTaskRuntime().startedAtMs = Date.now() - 25000;
+  intervals.get(firstTimerId).fn();
+  assert.match(ui.runtimePill.innerHTML, /class="hub-runtime-text">2[56]s<\/span>/);
+  assert.equal(intervals.size, 1);
+
+  // English tooltip check
+  ui.state.lang = "en";
+  ui.renderRuntimePill(false);
+  assert.equal(ui.runtimePill.title, "Runtime · 2 subagents running");
+  ui.state.lang = "zh";
+  ui.renderRuntimePill(false);
+
+  // 2. Native pill row appears -> runtimePill placed right after planHandle with 28px native mode
+  nativeScrollBtn.hidden = true;
+  nativePillRow.isConnected = true;
+  container.appendChild(nativePillRow);
+  ui.positionConversationTools();
+  assert.equal(ui.planHandle.parentElement, nativePillRow);
+  assert.equal(ui.runtimePill.parentElement, nativePillRow);
+  assert.deepEqual(nativePillRow.children.slice(0, 2), [ui.planHandle, ui.runtimePill], "runtime pill docks immediately after planHandle in native pillRow");
+  assert.equal(ui.runtimePill.dataset.docked, "native");
+  assert.equal(ui.runtimePill.style.height, "", "native mode resets inline floating height override so CSS 28px applies");
+  assert.equal(ui.planDock.hidden, true);
+
+  // 3. Completion -> freezes final elapsed time, removes .is-running breathing dot, and clears timer
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: true, taskRuntime: { isRunning: false, mainRunning: false, activeSubagentCount: 0, startedAtMs, completedAtMs: startedAtMs + 128000, elapsedMs: 128000 } } });
+  assert.equal(ui.runtimePill.hidden, false);
+  assert.equal(ui.runtimePill.classList.contains("is-running"), false, "completed pill switches to silent monochrome dot");
+  assert.match(ui.runtimePill.innerHTML, /class="hub-runtime-text">2m 08s<\/span>/);
+  assert.equal(ui.runtimePill.title, "运行时长 · 已完成");
+  assert.equal(ui.getRuntimeTimer(), null, "timer stops immediately on completion");
+  assert.equal(intervals.size, 0);
+  assert.ok(clearedIds.includes(firstTimerId));
+
+  // Static CSS contract: emerald breathing dot, dark variant, reduced-motion, hot-reload cleanup
+  assert.match(drawerSource, /#t3-hub-runtime-pill\.is-running \.hub-runtime-dot\{[^}]*background:#10b981[^}]*animation:hub-rt-breath 1\.6s ease-in-out infinite/);
+  assert.match(drawerSource, /#t3-hub-runtime-pill\.is-dark\.is-running \.hub-runtime-dot\{background:#34d399\}/);
+  assert.match(drawerSource, /@keyframes hub-rt-breath\{/);
+  assert.match(drawerSource, /@media\(prefers-reduced-motion:reduce\)\{[^\n]*#t3-hub-runtime-pill\.is-running \.hub-runtime-dot\{animation:none!important/);
+  assert.match(drawerSource, /getElementById\("t3-hub-runtime-pill"\)\?\.remove\(\)/);
+  assert.match(drawerSource, /listen\(window, "t3-hud-task-runtime", onTaskRuntimeEvent\)/);
+  assert.match(drawerSource, /__t3HudLastTaskRuntime/);
+
+  ui.applyTheme("dark");
+  assert.equal(ui.runtimePill.classList.contains("is-dark"), true);
+  assert.equal(ui.runtimePill.style.getPropertyValue("--hub-ink"), "#fafafa");
+  ui.destroy();
+  assert.equal(ui.runtimePill.removed, true);
+});
+
+test("runtime pill displays solo without a plan, clears on route switch / nonThreadRoute=new / destroy, and yields to bottom HUD popovers", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  const container = node();
+  shell.parentElement = container;
+  container.appendChild(shell);
+  container.querySelectorAll = () => [shell];
+
+  const hudPop = node();
+  hudPop.id = "t3-hud-popover";
+
+  const intervals = new Map();
+  let nextIntervalId = 1;
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    document: {
+      querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []),
+      getElementById: (id) => (id === "t3-hud-popover" ? hudPop : null),
+    },
+    setInterval: (fn, ms) => { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval: (id) => { intervals.delete(id); },
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.setCurrentRoute();
+  ui.cache.board = { steps: [] }; // No plan!
+
+  // 1. Solo display without any plan checklist
+  const startedAtMs = Date.now() - 5000;
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: true, taskRuntime: { isRunning: true, mainRunning: true, activeSubagentCount: 0, startedAtMs, completedAtMs: null, elapsedMs: 5000 } } });
+  assert.equal(ui.planHandle.hidden, true, "plan pill stays hidden when there is no plan");
+  assert.equal(ui.runtimePill.hidden, false, "runtime pill renders solo when taskRuntime is valid");
+  assert.equal(ui.planDock.hidden, false, "floating dock stays visible for solo runtime pill");
+  assert.equal(ui.runtimePill.title, "运行时长 · 运行中");
+  assert.equal(intervals.size, 1);
+
+  // Stale cross-thread payload is ignored
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-other", ok: true, taskRuntime: { isRunning: false, mainRunning: false, activeSubagentCount: 0, startedAtMs: 1000, completedAtMs: 99000, elapsedMs: 98000 } } });
+  assert.equal(ui.runtimePill.classList.contains("is-running"), true, "stale event from another thread must not overwrite active thread");
+
+  // 2. Bottom HUD popover opens -> runtime pill yields and pauses its 1s timer; quota popover leaves it visible
+  hudPop.dataset.mode = "context";
+  hudPop.classList.add("visible");
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, true);
+  assert.equal(ui.runtimePill.hidden, true);
+  assert.equal(intervals.size, 0, "hidden runtime pill stops its interval timer");
+
+  hudPop.dataset.mode = "quota";
+  ui.positionConversationTools();
+  assert.equal(ui.planDock.hidden, false);
+  assert.equal(ui.runtimePill.hidden, false);
+  assert.equal(intervals.size, 1, "re-shown running pill restarts its interval timer");
+
+  // 3. nonThreadRoute === "new" immediately clears runtime & timer
+  ui.onTaskRuntimeEvent({ detail: { threadId: null, ok: true, nonThreadRoute: "new", taskRuntime: null } });
+  assert.equal(ui.getTaskRuntime(), null);
+  assert.equal(ui.runtimePill.hidden, true);
+  assert.equal(ui.planDock.hidden, true);
+  assert.equal(intervals.size, 0);
+
+  // 4. Route switch via checkRoute() clears previous thread runtime & timer immediately
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: true, taskRuntime: { isRunning: true, mainRunning: true, activeSubagentCount: 1, startedAtMs, completedAtMs: null, elapsedMs: 5000 } } });
+  assert.equal(ui.runtimePill.hidden, false);
+  assert.equal(intervals.size, 1);
+  Object.assign(ui.sandbox.location, { pathname: "/threads/thread-b", href: "https://fixture.test/threads/thread-b" });
+  ui.checkRoute();
+  assert.equal(ui.getTaskRuntime(), null, "route switch clears old thread taskRuntime");
+  assert.equal(ui.runtimePill.hidden, true);
+  assert.equal(ui.planDock.hidden, true);
+  assert.equal(intervals.size, 0, "route switch clears running interval timer");
+
+  // 5. destroy() clears active runtime timer cleanly
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-b", context: { threadId: "thread-b", projectRoot: "/fixture" } });
+  ui.setCurrentRoute();
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-b", ok: true, taskRuntime: { isRunning: true, mainRunning: true, activeSubagentCount: 0, startedAtMs: Date.now() - 3000, completedAtMs: null, elapsedMs: 3000 } } });
+  assert.equal(intervals.size, 1);
+  ui.destroy();
+  assert.equal(intervals.size, 0, "destroy() must clear active runtime interval timer");
+  assert.equal(ui.getRuntimeTimer(), null);
+});
+
+test("onTaskRuntimeEvent ignores stale HUD instanceId and mismatched environmentId broadcasts", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  const container = node();
+  shell.parentElement = container;
+  container.appendChild(shell);
+  container.querySelectorAll = () => [shell];
+
+  const intervals = new Map();
+  let nextIntervalId = 1;
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    location: { pathname: "/_t3_env_/env-remote-2/thread-a", hash: "", href: "https://fixture.test/_t3_env_/env-remote-2/thread-a" },
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+    setInterval: (fn, ms) => { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval: (id) => { intervals.delete(id); },
+  });
+  ui.ready();
+  ui.sandbox.window.__t3HudActiveInstanceId = "hud-active-2";
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture", environmentId: "env-remote-2" } });
+  ui.setCurrentRoute();
+
+  // 1. Valid event matching active instanceId and environmentId (case-insensitive)
+  const startedAtMs = Date.now() - 12000;
+  ui.onTaskRuntimeEvent({
+    detail: {
+      instanceId: "hud-active-2",
+      environmentId: "ENV-REMOTE-2",
+      threadId: "thread-a",
+      ok: true,
+      taskRuntime: { isRunning: false, mainRunning: false, activeSubagentCount: 0, startedAtMs, completedAtMs: startedAtMs + 12000, elapsedMs: 12000 },
+    },
+  });
+  assert.equal(ui.runtimePill.hidden, false);
+  assert.equal(ui.runtimePill.classList.contains("is-running"), false);
+  assert.match(ui.runtimePill.innerHTML, />12s<\/span>/);
+  assert.equal(intervals.size, 0);
+
+  // 2. Stale old HUD instanceId -> MUST be ignored!
+  ui.onTaskRuntimeEvent({
+    detail: {
+      instanceId: "hud-stale-1",
+      environmentId: "env-remote-2",
+      threadId: "thread-a",
+      ok: true,
+      taskRuntime: { isRunning: true, mainRunning: true, activeSubagentCount: 3, startedAtMs: Date.now() - 90000, completedAtMs: null, elapsedMs: 90000 },
+    },
+  });
+  assert.equal(ui.runtimePill.classList.contains("is-running"), false, "stale instanceId must not restart running dot");
+  assert.match(ui.runtimePill.innerHTML, />12s<\/span>/, "stale instanceId must not overwrite elapsed time");
+  assert.equal(intervals.size, 0, "stale instanceId must not start timer");
+
+  // 3. Mismatched environmentId -> MUST be ignored!
+  ui.onTaskRuntimeEvent({
+    detail: {
+      instanceId: "hud-active-2",
+      environmentId: "env-local-1",
+      threadId: "thread-a",
+      ok: true,
+      taskRuntime: { isRunning: true, mainRunning: true, activeSubagentCount: 1, startedAtMs: Date.now() - 50000, completedAtMs: null, elapsedMs: 50000 },
+    },
+  });
+  assert.equal(ui.runtimePill.classList.contains("is-running"), false, "mismatched environmentId must not overwrite active thread");
+  assert.match(ui.runtimePill.innerHTML, />12s<\/span>/);
+  assert.equal(intervals.size, 0);
+
+  ui.destroy();
+});
+
+test("P1-4b: main column placePlanHandle scopes native pill row and top obstruction scan strictly inside [data-chat-column]", () => {
+  const sharedParent = node();
+  const mainCol = node();
+  const siblingPane = node();
+
+  const { shell, editor } = composerMock({ left: 100, right: 640, top: 620, bottom: 740, width: 540, height: 120 });
+  shell.closest = (sel) => (
+    sel.includes("data-chat-column") ? mainCol
+      : sel.includes("main") ? sharedParent
+      : null
+  );
+  mainCol.appendChild(shell);
+  mainCol.contains = (el) => el === mainCol || el === shell || el === editor;
+  mainCol.querySelectorAll = (sel) => (
+    sel.includes("composer-shell") ? [editor]
+      : sel.includes("button") ? []
+      : [shell]
+  );
+
+  // Adjacent split pane under sharedParent has a native status row ("2 个文件变更") and a top button
+  const siblingPillRow = node();
+  siblingPillRow.getBoundingClientRect = () => ({ left: 660, right: 1120, top: 584, bottom: 612, width: 460, height: 28 });
+  siblingPillRow.getClientRects = () => [{ width: 460, height: 28 }];
+  const siblingFilesBtn = node();
+  siblingFilesBtn.textContent = "2 个文件变更";
+  siblingFilesBtn.getBoundingClientRect = () => ({ left: 668, right: 768, top: 586, bottom: 610, width: 100, height: 24 });
+  siblingFilesBtn.getClientRects = () => [{ width: 100, height: 24 }];
+  siblingPillRow.appendChild(siblingFilesBtn);
+  siblingPillRow.querySelectorAll = (sel) => (sel.includes("button") ? [siblingFilesBtn] : []);
+
+  const siblingObstructionBtn = node();
+  siblingObstructionBtn.textContent = "回到底部";
+  siblingObstructionBtn.getBoundingClientRect = () => ({ left: 320, right: 420, top: 584, bottom: 608, width: 100, height: 24 });
+  siblingObstructionBtn.getClientRects = () => [{ width: 100, height: 24 }];
+
+  siblingPane.appendChild(siblingPillRow);
+  siblingPane.appendChild(siblingObstructionBtn);
+  sharedParent.appendChild(mainCol);
+  sharedParent.appendChild(siblingPane);
+  sharedParent.querySelectorAll = (sel) => (
+    sel.includes("button") ? [siblingFilesBtn, siblingObstructionBtn] : [siblingPillRow, shell]
+  );
+
+  const ui = harness(undefined, {
+    innerWidth: 1280,
+    innerHeight: 900,
+    document: {
+      querySelector: (sel) => (sel === "[data-chat-column]" ? mainCol : null),
+      querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []),
+    },
+  });
+  ui.ready();
+  ui.setStyle((el) => (
+    el === siblingPillRow ? { display: "inline-flex", flexDirection: "row", visibility: "visible", opacity: "1" }
+      : { display: "inline-flex", visibility: "visible", opacity: "1" }
+  ));
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.setCurrentRoute();
+  ui.cache.board = { steps: [{ id: "1", text: "Step", status: "completed" }], progress: { completed: 1, total: 1 } };
+  ui.planHandle.getBoundingClientRect = () => ({ left: 0, right: 104, top: 578, bottom: 602, width: 104, height: 24 });
+  ui.runtimePill.getBoundingClientRect = () => ({ left: 0, right: 64, top: 578, bottom: 602, width: 64, height: 24 });
+  ui.onTaskRuntimeEvent({
+    detail: {
+      threadId: "thread-a",
+      ok: true,
+      taskRuntime: { isRunning: false, mainRunning: false, activeSubagentCount: 0, startedAtMs: 1000, completedAtMs: 6000, elapsedMs: 5000 },
+    },
+  });
+
+  // Main column must NEVER scan past [data-chat-column] into siblingPane
+  assert.equal(ui.findNativeComposerPillRow(shell, shell.getBoundingClientRect(), shell, editor), null);
+  ui.placePlanHandle(true, { plan: true, runtime: true });
+  assert.equal(ui.planHandle.parentElement, ui.planDock, "main plan handle must stay in floating planDock, never docked into sibling pane");
+  assert.equal(ui.runtimePill.parentElement, ui.planDock, "main runtime pill must stay in floating planDock, never docked into sibling pane");
+  assert.equal(ui.planHandle.dataset.docked, "floating");
+  assert.equal(ui.runtimePill.dataset.docked, "floating");
+  assert.equal(ui.planDock.hidden, false);
+  assert.equal(ui.planHandle.dataset.avoided, undefined, "sibling pane button outside [data-chat-column] must not trigger main dock avoidance");
+  assert.equal(ui.planDock.style.transform, "translateX(-50%)");
+  assert.equal(siblingPillRow.children.includes(ui.planHandle), false);
+  assert.equal(siblingPillRow.children.includes(ui.runtimePill), false);
+
   ui.destroy();
 });

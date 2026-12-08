@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
+const https = require("node:https");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { StringDecoder } = require("node:string_decoder");
@@ -51,6 +52,419 @@ function getDevinQuotaReader() {
   _devinQuotaInstance = createDevinQuotaReader({ homeDir: curHome });
   _devinQuotaHome = curHome;
   return _devinQuotaInstance;
+}
+
+const OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage";
+const OPENCODE_GO_CACHE_TTL_MS = 120_000;
+const OPENCODE_GO_ERROR_BACKOFF_MS = 300_000;
+const OPENCODE_GO_TIMEOUT_MS = 4_000;
+const OPENCODE_GO_MAX_FILE_BYTES = 256 * 1024;
+
+function readOpencodeTextSafe(filePath, maxBytes = OPENCODE_GO_MAX_FILE_BYTES, trustedBaseDir = null) {
+  let fd = null;
+  try {
+    if (trustedBaseDir) {
+      const dirPath = path.dirname(filePath);
+      if (fs.lstatSync(trustedBaseDir).isSymbolicLink()) return null;
+      if (fs.lstatSync(dirPath).isSymbolicLink()) return null;
+      const realBase = fs.realpathSync(trustedBaseDir);
+      const realDir = fs.realpathSync(dirPath);
+      const rel = path.relative(realBase, realDir);
+      if (rel.startsWith("..") || path.isAbsolute(rel)) return null;
+    }
+    const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0);
+    fd = fs.openSync(filePath, flags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    const buf = Buffer.allocUnsafe(Math.min(maxBytes + 1, Math.max(1, st.size + 1)));
+    let total = 0;
+    while (total <= maxBytes) {
+      const n = fs.readSync(fd, buf, total, buf.length - total, null);
+      if (n <= 0) break;
+      total += n;
+      if (total > maxBytes) return null;
+      if (total === buf.length) {
+        const probe = Buffer.allocUnsafe(1);
+        const extra = fs.readSync(fd, probe, 0, 1, null);
+        if (extra > 0) return null;
+        break;
+      }
+    }
+    return buf.subarray(0, total).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd != null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function isOpencodeEnabledInT3(homeDir, userDataDir) {
+  const candidates = [];
+  if (typeof userDataDir === "string" && userDataDir.trim()) {
+    const resolvedUserDataDir = path.resolve(userDataDir);
+    candidates.push({
+      filePath: path.join(resolvedUserDataDir, "settings.json"),
+      trustedBaseDir: resolvedUserDataDir,
+    });
+  }
+  const stdUserDataDir = path.join(homeDir, ".t3", "userdata");
+  const stdPath = path.join(stdUserDataDir, "settings.json");
+  if (!candidates.some((c) => c.filePath === stdPath)) {
+    candidates.push({
+      filePath: stdPath,
+      trustedBaseDir: stdUserDataDir,
+    });
+  }
+  for (const { filePath: settingsPath, trustedBaseDir } of candidates) {
+    const text = readOpencodeTextSafe(settingsPath, 2 * 1024 * 1024, trustedBaseDir);
+    if (!text) continue;
+    try {
+      const parsed = JSON.parse(text);
+      if (!parsed || typeof parsed !== "object") return true;
+      if (parsed.providers && typeof parsed.providers === "object") {
+        const entry = parsed.providers.opencode;
+        if (entry && typeof entry === "object" && entry.enabled === false) return false;
+      }
+      if (parsed.providerInstances && typeof parsed.providerInstances === "object") {
+        const entry = parsed.providerInstances.opencode;
+        if (entry && typeof entry === "object" && entry.enabled === false) return false;
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  }
+  return true;
+}
+
+function readOpencodeGoApiKey(filePath, trustedBaseDir = null) {
+  const baseDir = trustedBaseDir || path.dirname(path.dirname(filePath));
+  const text = readOpencodeTextSafe(filePath, OPENCODE_GO_MAX_FILE_BYTES, baseDir);
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    const rawKey = parsed?.["opencode-go"]?.key;
+    if (typeof rawKey !== "string") return null;
+    const trimmed = rawKey.trim();
+    return trimmed || null;
+  } catch {
+    return null;
+  }
+}
+
+function parseOpencodeFiniteNumber(val) {
+  if (val == null || typeof val === "boolean") return null;
+  if (typeof val === "string" && !val.trim()) return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function clampOpencodePercent(val) {
+  return Math.round(Math.max(0, Math.min(100, val)) * 10) / 10;
+}
+
+function parseOpencodeUsedPercent(win) {
+  if (!win || typeof win !== "object") return null;
+  for (const candidate of [win.percent, win.usedPercent, win.used_percent]) {
+    const n = parseOpencodeFiniteNumber(candidate);
+    if (n != null) return clampOpencodePercent(n);
+  }
+  for (const candidate of [win.remainingPercent, win.remaining_percent]) {
+    const rem = parseOpencodeFiniteNumber(candidate);
+    if (rem != null) return clampOpencodePercent(100 - rem);
+  }
+  return null;
+}
+
+function parseOpencodeIsoTimestamp(val) {
+  if (val == null || typeof val === "boolean") return null;
+  if (typeof val === "number") {
+    if (!Number.isFinite(val) || val <= 0) return null;
+    const ms = val > 1e12 ? val : val * 1000;
+    const d = new Date(ms);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      const ms = n > 1e12 ? n : n * 1000;
+      const d = new Date(ms);
+      return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+    }
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  if (val instanceof Date) {
+    return Number.isFinite(val.getTime()) ? val.toISOString() : null;
+  }
+  return null;
+}
+
+function normalizeOpencodeGoUsageResponse(data, checkedAt) {
+  if (!data || typeof data !== "object") return null;
+  const usage = data.usage && typeof data.usage === "object" ? data.usage : data;
+  const specs = [
+    { key: "weekly", id: "opencode-go-weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080 },
+    { key: "rolling", id: "opencode-go-5h", kind: "5h", label: "5h", windowDurationMins: 300 },
+    { key: "monthly", id: "opencode-go-monthly", kind: "monthly", label: "Monthly", windowDurationMins: 43200 },
+  ];
+  const windows = [];
+  for (const spec of specs) {
+    const rawWin = usage[spec.key];
+    const usedPercent = parseOpencodeUsedPercent(rawWin);
+    if (usedPercent == null) continue;
+    windows.push({
+      id: spec.id,
+      kind: spec.kind,
+      label: spec.label,
+      windowDurationMins: spec.windowDurationMins,
+      usedPercent,
+      resetsAt: parseOpencodeIsoTimestamp(rawWin.resetsAt ?? rawWin.resets_at),
+    });
+  }
+  if (!windows.length) return null;
+  const checkedAtIso = parseOpencodeIsoTimestamp(checkedAt) || new Date().toISOString();
+  return {
+    instanceId: "opencode-go",
+    driver: "opencode",
+    displayName: "OpenCode Go",
+    planName: "Go",
+    usageLimits: {
+      source: "opencode-go-api",
+      checkedAt: checkedAtIso,
+      windows,
+    },
+  };
+}
+
+function defaultFetchOpencodeGoUsage(urlStr, apiKey, timeoutMs = OPENCODE_GO_TIMEOUT_MS, { httpsRequest = https.request } = {}) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let deadlineTimer = null;
+    let req = null;
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      if (deadlineTimer != null) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      fn(val);
+    };
+    const safeTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : OPENCODE_GO_TIMEOUT_MS;
+    const u = new URL(urlStr);
+    req = httpsRequest({
+      hostname: u.hostname,
+      port: u.port || 443,
+      path: u.pathname + u.search,
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: "application/json",
+      },
+      timeout: safeTimeout,
+    }, (res) => {
+      const status = Number(res.statusCode) || 0;
+      if (status < 200 || status >= 300) {
+        res.resume?.();
+        res.destroy?.();
+        req.destroy?.();
+        const err = new Error(`http_${status}`);
+        err.statusCode = status;
+        done(reject, err);
+        return;
+      }
+      let raw = "";
+      let ended = false;
+      res.setEncoding?.("utf8");
+      res.on("data", (chunk) => {
+        raw += chunk;
+        if (raw.length > 512 * 1024) {
+          req.destroy?.(new Error("response_too_large"));
+          done(reject, new Error("response_too_large"));
+        }
+      });
+      res.on("aborted", () => done(reject, new Error("aborted")));
+      res.on("error", (err) => done(reject, err || new Error("response_error")));
+      res.on("close", () => {
+        if (!ended && res.complete !== true) done(reject, new Error("aborted"));
+      });
+      res.on("end", () => {
+        ended = true;
+        try {
+          done(resolve, { status, data: JSON.parse(raw) });
+        } catch {
+          done(reject, new Error("invalid_json"));
+        }
+      });
+    });
+    deadlineTimer = setTimeout(() => {
+      req?.destroy?.(new Error("timeout"));
+      done(reject, new Error("timeout"));
+    }, safeTimeout);
+    deadlineTimer.unref?.();
+    req.on("error", (err) => done(reject, err));
+    req.on("timeout", () => {
+      req.destroy?.(new Error("timeout"));
+      done(reject, new Error("timeout"));
+    });
+    req.end();
+  });
+}
+
+function createOpencodeGoQuotaReader({
+  homeDir = os.homedir(),
+  xdgDataHome,
+  userDataDir,
+  endpoint = OPENCODE_GO_USAGE_URL,
+  fetchUsage = defaultFetchOpencodeGoUsage,
+  now = () => Date.now(),
+  cacheTtlMs = OPENCODE_GO_CACHE_TTL_MS,
+  errorBackoffMs = OPENCODE_GO_ERROR_BACKOFF_MS,
+  timeoutMs = OPENCODE_GO_TIMEOUT_MS,
+  checkT3Enabled = true,
+} = {}) {
+  let cachedProvider = null;
+  let cacheExpiresAt = 0;
+  let errorBackoffUntil = 0;
+  let lastApiKey = null;
+  let configGen = 0;
+  let inFlight = null;
+  let inFlightGen = 0;
+
+  function resolveAuthPaths() {
+    const rawXdg = typeof xdgDataHome === "string"
+      ? xdgDataHome.trim()
+      : (path.resolve(homeDir) === path.resolve(os.homedir()) && process.env.XDG_DATA_HOME
+        ? String(process.env.XDG_DATA_HOME).trim()
+        : "");
+    const dataHome = rawXdg
+      ? path.resolve(rawXdg)
+      : path.join(homeDir, ".local", "share");
+    return {
+      dataHome,
+      filePath: path.join(dataHome, "opencode", "auth.json"),
+    };
+  }
+
+  function invalidateCache() {
+    cachedProvider = null;
+    cacheExpiresAt = 0;
+    errorBackoffUntil = 0;
+    configGen += 1;
+  }
+
+  async function readOpencodeGoQuota({ force = false } = {}) {
+    if (checkT3Enabled && !isOpencodeEnabledInT3(homeDir, userDataDir)) {
+      lastApiKey = null;
+      invalidateCache();
+      return { ok: true, available: false, reason: "disabled", provider: null };
+    }
+    const { dataHome, filePath } = resolveAuthPaths();
+    const apiKey = readOpencodeGoApiKey(filePath, dataHome);
+    if (!apiKey) {
+      lastApiKey = null;
+      invalidateCache();
+      return { ok: true, available: false, reason: "no_credentials", provider: null };
+    }
+    if (apiKey !== lastApiKey) {
+      lastApiKey = apiKey;
+      invalidateCache();
+    }
+
+    const ts = now();
+    if (ts < errorBackoffUntil) {
+      return { ok: true, available: false, cached: true, provider: null };
+    }
+    if (!force && ts < cacheExpiresAt) {
+      return { ok: true, available: Boolean(cachedProvider), cached: true, provider: cachedProvider };
+    }
+    if (inFlight && inFlightGen === configGen) return inFlight;
+
+    const reqGen = configGen;
+    const reqKey = apiKey;
+    const isStillValid = () => {
+      if (reqGen !== configGen) return false;
+      if (checkT3Enabled && !isOpencodeEnabledInT3(homeDir, userDataDir)) return false;
+      const latestAuth = resolveAuthPaths();
+      if (readOpencodeGoApiKey(latestAuth.filePath, latestAuth.dataHome) !== reqKey) return false;
+      return true;
+    };
+    const discardStale = () => {
+      if (reqGen === configGen) {
+        lastApiKey = null;
+        invalidateCache();
+      }
+      return { ok: true, available: false, provider: null };
+    };
+
+    const taskPromise = (async () => {
+      try {
+        const resp = await fetchUsage(endpoint, reqKey, timeoutMs);
+        if (!isStillValid()) return discardStale();
+        const status = resp && typeof resp === "object"
+          ? (typeof resp.status === "number" ? resp.status : typeof resp.statusCode === "number" ? resp.statusCode : 200)
+          : 200;
+        if (status < 200 || status >= 300) {
+          cachedProvider = null;
+          cacheExpiresAt = 0;
+          errorBackoffUntil = now() + errorBackoffMs;
+          return { ok: true, available: false, cached: false, provider: null };
+        }
+        const body = resp && typeof resp === "object" && "data" in resp ? resp.data : resp;
+        const normalized = normalizeOpencodeGoUsageResponse(body, now());
+        if (!isStillValid()) return discardStale();
+        if (!normalized) {
+          cachedProvider = null;
+          cacheExpiresAt = 0;
+          errorBackoffUntil = now() + errorBackoffMs;
+          return { ok: true, available: false, cached: false, provider: null };
+        }
+        cachedProvider = normalized;
+        errorBackoffUntil = 0;
+        cacheExpiresAt = now() + cacheTtlMs;
+        return { ok: true, available: true, cached: false, provider: normalized };
+      } catch {
+        if (!isStillValid()) return discardStale();
+        cachedProvider = null;
+        cacheExpiresAt = 0;
+        errorBackoffUntil = now() + errorBackoffMs;
+        return { ok: true, available: false, cached: false, provider: null };
+      } finally {
+        if (inFlight === taskPromise) {
+          inFlight = null;
+          inFlightGen = 0;
+        }
+      }
+    })();
+
+    inFlight = taskPromise;
+    inFlightGen = reqGen;
+    return taskPromise;
+  }
+
+  return { readOpencodeGoQuota };
+}
+
+let _opencodeGoQuotaInstance = null;
+let _opencodeGoQuotaKey = null;
+function getOpencodeGoQuotaReader() {
+  const t3Paths = resolveActiveT3Paths();
+  const xdg = process.env.XDG_DATA_HOME || "";
+  const key = `${t3Paths.homeDir}\0${t3Paths.userDataDir}\0${xdg}`;
+  if (_opencodeGoQuotaInstance && _opencodeGoQuotaKey === key) return _opencodeGoQuotaInstance;
+  _opencodeGoQuotaInstance = createOpencodeGoQuotaReader({
+    homeDir: t3Paths.homeDir,
+    userDataDir: t3Paths.userDataDir,
+    ...(xdg ? { xdgDataHome: xdg } : {}),
+  });
+  _opencodeGoQuotaKey = key;
+  return _opencodeGoQuotaInstance;
 }
 const agyQuotaModule = path.join(__dirname, "hub-agy-quota.cjs");
 function resolveActiveT3Paths() {
@@ -1809,6 +2223,15 @@ function driversCompatible(a, b) {
   return (sa === "acpRegistry" && sb.startsWith("acpRegistry_")) || (sb === "acpRegistry" && sa.startsWith("acpRegistry_"));
 }
 
+function driversMatchForAttribution(a, b) {
+  if (!a || !b) return false;
+  const sa = String(a);
+  const sb = String(b);
+  if (sa === sb) return true;
+  if (sa.startsWith("acpRegistry_") || sb.startsWith("acpRegistry_")) return false;
+  return driversCompatible(sa, sb);
+}
+
 function findDevinSessionsDb() {
   const home = process.env.HOME || os.homedir();
   const dataRoot = process.env.DEVIN_DATA_DIR
@@ -2149,6 +2572,52 @@ function itemBelongsToCurrentTurn(p, row, latestTurnIds, effDriver) {
   return false;
 }
 
+const TABLE_COLUMN_WHITELIST = new Set([
+  "orchestration_v2_projection_messages",
+  "orchestration_v2_projection_subagents",
+  "orchestration_v2_projection_provider_turns",
+  "orchestration_v2_projection_turn_items",
+]);
+
+function isMissingSchemaError(err) {
+  const msg = String(err?.message || err || "");
+  return /no such (table|column)/i.test(msg);
+}
+
+function getTableColumns(db, tableName) {
+  if (!db || !TABLE_COLUMN_WHITELIST.has(tableName)) {
+    throw new Error(`Disallowed table for column inspection: ${tableName}`);
+  }
+  let rows;
+  try {
+    rows = db.prepare(`PRAGMA table_info("${tableName}")`).all();
+  } catch (err) {
+    if (isMissingSchemaError(err)) return null;
+    throw err;
+  }
+  if (!Array.isArray(rows) || rows.length === 0) return null;
+  return new Set(rows.map((r) => r && r.name).filter(Boolean));
+}
+
+function isTurnRowCompleted(tr, p, sMs, eMs) {
+  const st = String(tr?.status || p?.status || "").trim().toLowerCase();
+  if (st === "completed") return true;
+  if (
+    st === "running" ||
+    st === "pending" ||
+    st === "starting" ||
+    st === "in_progress" ||
+    st === "interrupted" ||
+    st === "failed" ||
+    st === "error" ||
+    st === "cancelled" ||
+    st === "canceled"
+  ) {
+    return false;
+  }
+  return Number.isFinite(eMs) && (!Number.isFinite(sMs) || eMs >= sMs);
+}
+
 function safeTurnItemRows(db, threadId) {
   try {
     const colsRows = db.prepare('PRAGMA table_info("orchestration_v2_projection_turn_items")').all();
@@ -2178,7 +2647,8 @@ function isDbTurnStaticallyActive(latestTurn, effDriver) {
     if (Number.isFinite(ms)) return false;
     if (typeof completedAt === "string" && completedAt.trim() !== "") return false;
   }
-  const d = payload?.nativeTurnRef?.driver || payload?.driver || row?.driver || null;
+  const rawD = payload?.nativeTurnRef?.driver || payload?.driver || row?.driver || null;
+  const d = normalizeEffectiveDriver(rawD, payload?.providerInstanceId || payload?.nativeTurnRef?.providerInstanceId || payload?.provider);
   if (d != null && effDriver != null && !driversCompatible(d, effDriver)) return false;
   return true;
 }
@@ -2378,19 +2848,21 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
     )
     .all(threadId);
 
-  let rawTurnRows;
-  try {
-    const colsRows = db.prepare('PRAGMA table_info("orchestration_v2_projection_provider_turns")').all();
-    const cols = new Set((colsRows || []).map((r) => r.name));
-    if (cols.size === 0) throw new Error("no cols");
+  let rawTurnRows = [];
+  const turnCols = getTableColumns(db, "orchestration_v2_projection_provider_turns");
+  if (turnCols && turnCols.has("thread_id")) {
     const sel = ["rowid AS row_order"];
     for (const c of ["provider_turn_id", "ordinal", "status", "started_at", "completed_at", "payload_json"]) {
-      if (cols.has(c)) sel.push(c);
+      if (turnCols.has(c)) sel.push(c);
     }
-    if (!cols.has("payload_json")) sel.push("payload_json");
-    rawTurnRows = db.prepare(`SELECT ${sel.join(", ")} FROM orchestration_v2_projection_provider_turns WHERE thread_id = ? ORDER BY rowid ASC`).all(threadId);
-  } catch {
-    rawTurnRows = db.prepare("SELECT rowid AS row_order, ordinal, status, started_at, completed_at, payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ? ORDER BY rowid ASC").all(threadId);
+    try {
+      rawTurnRows = db
+        .prepare(`SELECT ${sel.join(", ")} FROM orchestration_v2_projection_provider_turns WHERE thread_id = ? ORDER BY rowid ASC`)
+        .all(threadId);
+    } catch (err) {
+      if (!isMissingSchemaError(err)) throw err;
+      rawTurnRows = [];
+    }
   }
   // Provider ordinals reset across resumed sessions. Use event time, with the
   // stable insertion order for ties and for a newly inserted undated turn.
@@ -2399,6 +2871,10 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
     const stamp = Date.parse(row.started_at || payload?.startedAt || row.completed_at || payload?.completedAt || "");
     return { row, payload, stamp, order: Number.isFinite(row.row_order) ? row.row_order : index };
   });
+  const turnTimeline = turnEvidence.map(({ row, payload }) => ({
+    startedMs: parseTaskTimestampMs(row?.started_at) ?? parseTaskTimestampMs(payload?.startedAt),
+    completedMs: parseTaskTimestampMs(row?.completed_at) ?? parseTaskTimestampMs(payload?.completedAt),
+  }));
   const dated = turnEvidence.filter((entry) => Number.isFinite(entry.stamp)).sort((a, b) => a.stamp - b.stamp || a.order - b.order);
   let latestTurn = dated[dated.length - 1] || null;
   for (const entry of turnEvidence) {
@@ -2441,16 +2917,20 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
   }
   const resolveTurnDriver = (payload) => {
     const raw = payload?.nativeTurnRef?.driver || payload?.driver || null;
+    const rawInstance = payload?.providerInstanceId || payload?.nativeTurnRef?.providerInstanceId || payload?.provider || null;
+    if (raw === "acpRegistry" && rawInstance && String(rawInstance).startsWith("acpRegistry_")) {
+      return normalizeEffectiveDriver(raw, rawInstance);
+    }
     if (raw === "acpRegistry" && payload?.providerThreadId && providerThreadDriverById.has(payload.providerThreadId)) {
       return providerThreadDriverById.get(payload.providerThreadId);
     }
-    if (raw === "acpRegistry" && fallbackProvider && String(fallbackProvider).startsWith("acpRegistry_")) {
-      return fallbackProvider;
+    if (!raw && rawInstance) {
+      return String(rawInstance);
     }
     return raw;
   };
   const latestTurnDriver = resolveTurnDriver(latestTurn?.payload);
-  const providerChanged = Boolean(fallbackProvider && (latestTurnDriver || latestDriver) && !driversCompatible(fallbackProvider, latestTurnDriver || latestDriver));
+  const providerChanged = Boolean(fallbackProvider && (latestTurnDriver || latestDriver) && !driversMatchForAttribution(latestTurnDriver || latestDriver, fallbackProvider));
   isRunning = !providerChanged && isDbTurnStaticallyActive(latestTurn, fallbackProvider || latestTurnDriver);
   if (fallbackProvider || latestTurnDriver) {
     // Historical accumulation keeps its driver; only the returned current-provider fields are replaced below.
@@ -2461,10 +2941,10 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
     contextMaxSource = contextMax != null ? "reported" : null;
   }
   const currentProviderTelemetry = (telemetry) => {
-    if (!providerChanged && (!fallbackProvider || driversCompatible(telemetry.provider, fallbackProvider))) return telemetry;
+    if (!providerChanged && (!fallbackProvider || driversMatchForAttribution(telemetry.provider, fallbackProvider))) return telemetry;
     return { ...telemetry, provider: fallbackProvider, model: fallbackModel || null,
-      isRunning: false, turnCacheRate: null, lastTurnCacheRate: null, lastCallCacheRate: null,
-      contextCacheRate: null, lastDecodeTps: null, currentTurnEstimateTps: null, durationSec: null,
+      isRunning: false, turnCacheRate: null, lastTurnCacheRate: null, prevTurnCacheRate: null, lastCallCacheRate: null,
+      contextCacheRate: null, lastDecodeTps: null, prevDecodeTps: null, currentTurnEstimateTps: null, durationSec: null,
       contextUsed: contextsByDriver.get(fallbackProvider)?.used ?? null,
       contextMax: contextsByDriver.get(fallbackProvider)?.max ?? null,
       contextMaxSource: contextsByDriver.get(fallbackProvider)?.max != null ? "reported" : null };
@@ -2678,7 +3158,7 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
           ? uncoveredOut / uncoveredNetSec
           : null;
 
-    const matchingParts = latestTurnDriver ? nativeParts.filter((part) => driversCompatible(part.driver, latestTurnDriver)) : nativeParts;
+    const matchingParts = latestTurnDriver ? nativeParts.filter((part) => driversMatchForAttribution(part.driver, latestTurnDriver)) : nativeParts;
     const expectedActiveNativeId = (() => {
       const targetDrv = latestTurnDriver || latestDriver;
       if (latestTurnDriver && typeof latestTurn?.payload?.nativeTurnRef?.nativeId === "string" && targetDrv === "antigravity") {
@@ -2688,7 +3168,7 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
         ? pThreadRows.find((pt) => pt.provider_thread_id === activeProviderThreadId)
         : null;
       const activePtDrv = activePt ? normalizeEffectiveDriver(activePt.driver, safeJsonParse(activePt.payload_json)?.providerInstanceId || activePt.provider) : null;
-      if (activePt && (!targetDrv || driversCompatible(activePtDrv, targetDrv))) {
+      if (activePt && (!targetDrv || driversMatchForAttribution(activePtDrv, targetDrv))) {
         const nid = safeJsonParse(activePt.payload_json)?.nativeThreadRef?.nativeId;
         if (nid && !String(nid).startsWith("pending:")) {
           return targetDrv === "antigravity" ? String(nid).split(":")[0] : String(nid);
@@ -2739,7 +3219,7 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
     }
     const completedDriverTurns = turnRows.reduce((cnt, tr) => {
       const p = safeJsonParse(tr.payload_json);
-      if (!driversCompatible(resolveTurnDriver(p), effDriver)) return cnt;
+      if (!driversMatchForAttribution(resolveTurnDriver(p), effDriver)) return cnt;
       return (tr.status === "completed" || Boolean(tr.completed_at || p?.completedAt)) ? cnt + 1 : cnt;
     }, 0);
     const latestTurnCompleted = latestTurn && (String(latestTurn.row.status || latestTurn.payload?.status) === "completed" || Boolean(latestTurn.row.completed_at || latestTurn.payload?.completedAt));
@@ -2768,7 +3248,7 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
       lastPart.mtimeMs < latestTurnStartMs - 1000;
     const latestSameDriverPThread = [...pThreadRows].reverse().find((pt) => {
       const p = safeJsonParse(pt.payload_json);
-      return driversCompatible(normalizeEffectiveDriver(pt.driver, p?.providerInstanceId || pt.provider), effDriver);
+      return driversMatchForAttribution(normalizeEffectiveDriver(pt.driver, p?.providerInstanceId || pt.provider), effDriver);
     });
     const latestSameDriverNativeId = (() => {
       const turnNid = latestTurnDriver === effDriver && typeof latestTurn?.payload?.nativeTurnRef?.nativeId === "string"
@@ -2786,8 +3266,8 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
       !staleByUsageTime && !pendingNativeCall && !missingExpectedLatestNativePart && (
         !latestTurn ||
         !latestTurnCompleted ||
-        (latestTurnDriver && !driversCompatible(latestTurnDriver, effDriver)) ||
-        (driversCompatible(lastPart.driver, effDriver) &&
+        (latestTurnDriver && !driversMatchForAttribution(latestTurnDriver, effDriver)) ||
+        (driversMatchForAttribution(lastPart.driver, effDriver) &&
           matchingStepsSum >= Math.max(1, completedDriverTurns) &&
           !staleByEventTime &&
           !staleByMtime)
@@ -2844,7 +3324,7 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
       !staleBySpeedTime &&
       lastPart.lastDecodeTps != null
     );
-    const currentTurnSpeedKnown = !latestTurn || (latestTurnCompleted && (latestTurnHasOutput || latestTurnHasNativeOutput) && (!latestTurnDriver || driversCompatible(latestTurnDriver, effDriver)));
+    const currentTurnSpeedKnown = !latestTurn || (latestTurnCompleted && (latestTurnHasOutput || latestTurnHasNativeOutput) && (!latestTurnDriver || driversMatchForAttribution(latestTurnDriver, effDriver)));
     const latestTurnActive = isDbTurnStaticallyActive(latestTurn, effDriver);
     const runningWithoutActiveTurn = Boolean(isRunning && !latestTurnActive);
 
@@ -2935,6 +3415,114 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
     if (effectiveNativeTurnCacheRate == null && latestTurnUsageUnavailable && nativeWeightedTurnCacheRate != null) {
       effectiveNativeTurnCacheRate = nativeWeightedTurnCacheRate;
     }
+
+    // Independently extract the most recent completed same-provider turn's cache rate & speed
+    // so running/unmetered new turns keep previous completed telemetry without cross-provider bleed.
+    const matchingEffParts = nativeParts.filter((part) => driversMatchForAttribution(part.driver, effDriver));
+    const hasOtherProviderEvidence =
+      Array.from(providerThreadDriverById.values()).some((drv) => drv && effDriver && !driversMatchForAttribution(drv, effDriver)) ||
+      nativeParts.some((part) => part.driver && effDriver && !driversMatchForAttribution(part.driver, effDriver));
+    const completedCompatibleTurns = [];
+    for (const tr of turnRows) {
+      const p = safeJsonParse(tr.payload_json);
+      const sMs = parseTaskTimestampMs(tr.started_at) ?? parseTaskTimestampMs(p?.startedAt);
+      const eMs = parseTaskTimestampMs(tr.completed_at) ?? parseTaskTimestampMs(p?.completedAt);
+      if (!isTurnRowCompleted(tr, p, sMs, eMs)) continue;
+      const trDriver =
+        resolveTurnDriver(p) ||
+        tr.driver ||
+        (p?.providerThreadId ? providerThreadDriverById.get(p.providerThreadId) : null) ||
+        null;
+      const trCompatible = trDriver ? driversMatchForAttribution(trDriver, effDriver) : !hasOtherProviderEvidence;
+      if (!trCompatible) continue;
+      completedCompatibleTurns.push({ tr, p, sMs, eMs, trDriver });
+    }
+    const candidateSpeedParts =
+      lastPart && driversMatchForAttribution(lastPart.driver, effDriver)
+        ? [lastPart, ...matchingEffParts.filter((part) => part !== lastPart).reverse()]
+        : [...matchingEffParts].reverse();
+
+    let prevTurnCacheRate = null;
+    for (let i = completedCompatibleTurns.length - 1; i >= 0; i--) {
+      const { p, sMs, eMs, trDriver } = completedCompatibleTurns[i];
+      let rate = cacheRateForTurnUsage(p?.turnTokenUsage, trDriver || effDriver);
+      if (Number.isFinite(sMs) && candidateSpeedParts.length > 0) {
+        const tSteps = [];
+        for (const part of candidateSpeedParts) {
+          if (!Array.isArray(part.usageSteps)) continue;
+          for (const st of part.usageSteps) {
+            if (
+              Number.isFinite(st.eventMs) &&
+              st.eventMs >= sMs - 50 &&
+              (!Number.isFinite(eMs) || st.eventMs <= eMs + 2000)
+            ) {
+              tSteps.push(st);
+            }
+          }
+        }
+        if (tSteps.length > 0) {
+          const pSum = tSteps.reduce((acc, st) => acc + (st.prompt || 0), 0);
+          const cSum = tSteps.reduce((acc, st) => acc + (st.cached || 0), 0);
+          if (effDriver === "antigravity" && pSum > 0 && p?.turnTokenUsage) {
+            const u = p.turnTokenUsage;
+            if (u.usageStatus !== "unavailable" && Number.isFinite(u.inputTokens) && u.inputTokens > 0 && Number.isFinite(u.cachedInputTokens)) {
+              const directMatch = Math.abs(u.inputTokens - pSum) <= Math.max(100, pSum * 0.02);
+              const doubledMatch = Math.abs(u.inputTokens - (pSum + cSum)) <= Math.max(100, pSum * 0.02);
+              if (directMatch && !doubledMatch) {
+                rate = Math.min(u.inputTokens, Math.max(0, u.cachedInputTokens)) / u.inputTokens;
+              }
+            }
+          }
+          if (rate == null && p?.turnTokenUsage?.usageStatus === "unavailable" && pSum > 0) {
+            rate = Math.min(pSum, cSum) / pSum;
+          }
+        }
+      }
+      if (rate != null) {
+        prevTurnCacheRate = rate;
+        break;
+      }
+    }
+
+    let prevDecodeTps = null;
+    for (let i = completedCompatibleTurns.length - 1; i >= 0; i--) {
+      const { tr, p, sMs, eMs, trDriver } = completedCompatibleTurns[i];
+      const isMostRecentCompleted = i === completedCompatibleTurns.length - 1;
+      const isLatestTurnRow = Boolean(latestTurn && tr === latestTurn.row);
+      if (!useOverride && candidateSpeedParts.length > 0) {
+        for (const part of candidateSpeedParts) {
+          if (part.lastDecodeTps == null) continue;
+          const spMs = Number.isFinite(part.lastSpeedEventMs) && part.lastSpeedEventMs >= epochFloorMs ? part.lastSpeedEventMs : null;
+          if (spMs != null && Number.isFinite(sMs)) {
+            const afterStart = spMs >= sMs - 50;
+            const beforeEnd = !Number.isFinite(eMs) || spMs <= eMs + 5000;
+            const beforeNewTurn = isLatestTurnRow || !hasLatestTurnStart || spMs < latestTurnStartMs - 50;
+            if (afterStart && beforeEnd && beforeNewTurn) {
+              prevDecodeTps = part.lastDecodeTps;
+              break;
+            }
+          } else if (spMs == null && isMostRecentCompleted && (!latestTurnCompleted || lastPartCoversLatestTurn) && !missingExpectedLatestNativePart) {
+            prevDecodeTps = part.lastDecodeTps;
+            break;
+          }
+        }
+        if (prevDecodeTps != null) break;
+      }
+      const out = Math.max(0, Number(p?.turnTokenUsage?.outputTokens) || 0);
+      if (out >= 15 && Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs) {
+        const toolIntervals = buildTurnToolIntervals(latestTurnIdentityIds({ row: tr, payload: p }), trDriver || effDriver);
+        const netSec = subtractToolWait(sMs, eMs, toolIntervals);
+        const tps = out / netSec;
+        if (netSec > 0.05 && Number.isFinite(tps) && tps <= 1500) {
+          prevDecodeTps = tps;
+          break;
+        }
+      }
+    }
+    if (prevDecodeTps == null && turnRows.length === 0 && !useOverride && driversMatchForAttribution(lastPart.driver, effDriver) && lastPart.lastDecodeTps != null) {
+      prevDecodeTps = lastPart.lastDecodeTps;
+    }
+
     return currentProviderTelemetry({
       source: "native",
       provider: effDriver,
@@ -2951,8 +3539,9 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
       usd,
       savedUsd,
       sessionCacheRate,
-      turnCacheRate: runningWithoutActiveTurn ? null : latestTurnDriver && !driversCompatible(latestTurnDriver, effDriver) ? null : effectiveNativeTurnCacheRate,
-      lastTurnCacheRate: runningWithoutActiveTurn ? null : latestTurnDriver && !driversCompatible(latestTurnDriver, effDriver) ? null : effectiveNativeTurnCacheRate,
+      turnCacheRate: runningWithoutActiveTurn ? null : latestTurnDriver && !driversMatchForAttribution(latestTurnDriver, effDriver) ? null : effectiveNativeTurnCacheRate,
+      lastTurnCacheRate: runningWithoutActiveTurn ? null : latestTurnDriver && !driversMatchForAttribution(latestTurnDriver, effDriver) ? null : effectiveNativeTurnCacheRate,
+      prevTurnCacheRate,
       lastCallCacheRate: latestCallCacheRate,
       contextCacheRate: effectiveNativeTurnCacheRate ?? latestCallCacheRate ?? sessionCacheRate,
       tokPerSec: sessionAvgTps ?? lastPart.tokPerSec,
@@ -2960,12 +3549,15 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
       // Use the latest uncovered turn's own effective duration when it wins the
       // mixed-provider freshness check; never reuse a prior turn's native rate.
       lastDecodeTps: runningWithoutActiveTurn ? null : !currentTurnSpeedKnown ? null : useOverride && !coveredDrivers.has(overrideDriver) ? latestUncoveredTps : !lastPartCoversLatestTurn || staleBySpeedTime ? latestSameDriverFallbackTps : lastPart.lastDecodeTps,
+      prevDecodeTps,
       currentTurnEstimateTps: runningWithoutActiveTurn ? null : currentTurnEstimateTps,
       e2eTokPerSec: lastPart.e2eTokPerSec,
       durationSec: runningWithoutActiveTurn ? null : !currentTurnSpeedKnown ? null : useOverride && !coveredDrivers.has(overrideDriver) ? latestUncoveredDurationSec : !lastPartCoversLatestTurn || staleBySpeedTime ? latestSameDriverFallbackDurationSec : lastPart.durationSec,
       contextUsed: resolvedContextUsed,
       contextMax: resolvedContextMax,
       contextMaxSource: resolvedContextMaxSource,
+      turnTimeline,
+      _turnEvidence: turnEvidence,
     });
   }
 
@@ -2987,22 +3579,34 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
   let lastTurnTps = null;
   let lastTurnNetSec = null;
   let lastTurnCacheRate = null;
+  let prevTurnCacheRate = null;
+  let prevDecodeTps = null;
+  const fallbackHasOtherProviderEvidence = Array.from(providerThreadDriverById.values()).some(
+    (drv) => drv && latestDriver && !driversMatchForAttribution(drv, latestDriver)
+  );
 
   for (const tr of turnRows) {
     const p = safeJsonParse(tr.payload_json);
     const sMs = Date.parse(tr.started_at || p?.startedAt || "");
     const eMs = Date.parse(tr.completed_at || p?.completedAt || "");
     const completed = tr.status === "completed" || (Number.isFinite(eMs) && (!Number.isFinite(sMs) || eMs >= sMs));
-    if (completed) {
-      // Every completed turn replaces the prior turn sample, even when this
-      // one has no usage or a zero-duration/zero-token result.
-      lastTurnTps = null;
-      lastTurnNetSec = null;
-    }
+    const strictlyCompleted = isTurnRowCompleted(tr, p, sMs, eMs);
+    // Every newer turn (whether running, interrupted, or completed) supersedes
+    // the prior turn's live lastDecodeTps; prevDecodeTps retains the last completed sample.
+    lastTurnTps = null;
+    lastTurnNetSec = null;
     const u = p?.turnTokenUsage;
     if (!u || u.usageStatus === "unavailable" || typeof u.inputTokens !== "number") continue;
 
-    const trDriver = resolveTurnDriver(p) || tr.driver || latestDriver || null;
+    const explicitTrDriver =
+      resolveTurnDriver(p) ||
+      tr.driver ||
+      (p?.providerThreadId ? providerThreadDriverById.get(p.providerThreadId) : null) ||
+      null;
+    const trDriver = explicitTrDriver || latestDriver || null;
+    const trCompatible = explicitTrDriver
+      ? driversMatchForAttribution(explicitTrDriver, latestDriver)
+      : !fallbackHasOtherProviderEvidence;
     // Guard against legacy T3's geminiPromptUsage double-adding cachedInputTokens
     let inp = Math.max(0, u.inputTokens || 0);
     const cr = Math.max(0, u.cachedInputTokens || 0);
@@ -3023,14 +3627,18 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
     const priced = priceStep({ uncached: unc, cached: cr, cacheWrite: cw, output: out }, latestModel, trDriver || latestDriver);
     usd += priced.usd;
     savedUsd += priced.savedUsd;
-    if (inp > 0 && Number.isFinite(u.cachedInputTokens)) lastTurnCacheRate = Math.min(inp, cr) / inp;
+    if (inp > 0 && Number.isFinite(u.cachedInputTokens)) {
+      const rate = Math.min(inp, cr) / inp;
+      lastTurnCacheRate = rate;
+      if (strictlyCompleted && trCompatible) prevTurnCacheRate = rate;
+    }
 
     if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs) {
       turnDurSum += (eMs - sMs) / 1000;
       const trIds = latestTurnIdentityIds({ row: tr, payload: p });
-      const trDriver = p?.nativeTurnRef?.driver || p?.driver || tr.driver || latestDriver || null;
+      const itemTrDriver = p?.nativeTurnRef?.driver || p?.driver || tr.driver || latestDriver || null;
       const trToolIntervals = rawToolRows
-        .filter(({ row, payload }) => payload && payload.startedAt && payload.completedAt && payload.type !== "assistant_message" && payload.type !== "reasoning" && itemBelongsToCurrentTurn(payload, row, trIds, trDriver))
+        .filter(({ row, payload }) => payload && payload.startedAt && payload.completedAt && payload.type !== "assistant_message" && payload.type !== "reasoning" && itemBelongsToCurrentTurn(payload, row, trIds, itemTrDriver))
         .map(({ payload }) => [Date.parse(payload.startedAt), Date.parse(payload.completedAt)])
         .filter(([startMs, endMs]) => Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs && endMs - startMs < 600000);
       const netSec = subtractToolWait(sMs, eMs, trToolIntervals);
@@ -3038,6 +3646,7 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
       if (completed && out >= 15 && netSec > 0.05 && out / netSec <= 1500) {
         lastTurnTps = out / netSec;
         lastTurnNetSec = netSec;
+        if (strictlyCompleted && trCompatible) prevDecodeTps = lastTurnTps;
       }
     }
   }
@@ -3088,16 +3697,20 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
     sessionCacheRate,
     turnCacheRate: fallbackRunningWithoutActive ? null : turnCacheRate,
     lastTurnCacheRate: fallbackRunningWithoutActive ? null : turnCacheRate,
+    prevTurnCacheRate,
     lastCallCacheRate: null,
     contextCacheRate: turnCacheRate ?? lastTurnCacheRate ?? sessionCacheRate,
     tokPerSec: turnDurSum > 0.2 && output > 0 ? output / netGenSec : null,
     lastDecodeTps: fallbackRunningWithoutActive ? null : lastTurnTps,
+    prevDecodeTps,
     currentTurnEstimateTps: fallbackRunningWithoutActive ? null : currentTurnEstimateTpsFallback,
     e2eTokPerSec: turnDurSum > 0.2 && output > 0 ? output / netGenSec : null,
     durationSec: fallbackRunningWithoutActive ? null : lastTurnNetSec,
     contextUsed,
     contextMax: effectiveMax,
     contextMaxSource: effectiveMaxSource,
+    turnTimeline,
+    _turnEvidence: turnEvidence,
   });
 }
 
@@ -3139,6 +3752,296 @@ function getCachedChildTelemetry(db, childThreadId, fallbackModel, fallbackProvi
     lruSet(childSubagentCache, childThreadId, { sig, data: cTel });
   }
   return cTel;
+}
+
+function parseTaskTimestampMs(val) {
+  if (val == null || val === "") return null;
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (typeof val === "string") {
+    const s = val.trim();
+    if (!s) return null;
+    if (/^-?\d+(\.\d+)?$/.test(s)) {
+      const n = Number(s);
+      return Number.isFinite(n) ? n : null;
+    }
+    const ms = Date.parse(s);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function subagentBelongsToTask(sub, currentRunId, startedAtMs) {
+  if (!sub || typeof sub !== "object") return false;
+  const rawSubRunId = sub.run_id ?? sub.runId ?? null;
+  const subRunId = rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null;
+  if (currentRunId && subRunId) {
+    return subRunId === currentRunId;
+  }
+  if (startedAtMs != null) {
+    const subStartMs = parseTaskTimestampMs(sub.started_at ?? sub.startedAt);
+    if (subStartMs != null) {
+      return subStartMs >= startedAtMs - 2000;
+    }
+    if (currentRunId) return false;
+  }
+  return true;
+}
+
+function computeTaskRuntime(db, threadId, mainRunning, descendantSubagents, nowMs = Date.now(), turnTimeline = null) {
+  const mainRun = Boolean(mainRunning);
+  const subs = Array.isArray(descendantSubagents) ? descendantSubagents : [];
+
+  let startedAtMs = null;
+  let currentRunId = null;
+  if (db && threadId) {
+    const msgCols = getTableColumns(db, "orchestration_v2_projection_messages");
+    if (msgCols && msgCols.has("thread_id") && msgCols.has("role")) {
+      const msgSel = [];
+      for (const c of ["message_id", "run_id", "created_at", "payload_json"]) {
+        if (msgCols.has(c)) msgSel.push(c);
+      }
+      if (msgSel.length > 0) {
+        const hasPayload = msgCols.has("payload_json");
+        const payloadFilter = hasPayload
+          ? " AND (payload_json IS NULL OR NOT json_valid(payload_json) OR (COALESCE(json_extract(payload_json, '$.createdBy'), 'user') != 'agent' AND (json_extract(payload_json, '$.delegatedCompletion') IS NULL OR json_extract(payload_json, '$.delegatedCompletion') = 0)))"
+          : "";
+        const orderBy = msgCols.has("created_at")
+          ? (msgCols.has("message_id") ? " ORDER BY created_at DESC, message_id DESC" : " ORDER BY created_at DESC")
+          : "";
+        let msgRows = [];
+        try {
+          msgRows = db
+            .prepare(
+              `SELECT ${msgSel.join(", ")} FROM orchestration_v2_projection_messages WHERE thread_id = ? AND role = 'user'${payloadFilter}${orderBy} LIMIT 20`
+            )
+            .all(threadId);
+        } catch (err) {
+          if (!isMissingSchemaError(err)) throw err;
+          msgRows = [];
+        }
+
+        const extractHumanMsg = (row) => {
+          const payload = safeJsonParse(row?.payload_json) || {};
+          if (payload.createdBy === "agent") return null;
+          if (payload.delegatedCompletion != null && payload.delegatedCompletion !== false) return null;
+          if (payload.createdBy !== "user") {
+            const text = typeof payload.text === "string" ? payload.text : "";
+            if (text.trimStart().startsWith("Delegated task ")) return null;
+          }
+          const createdMs = parseTaskTimestampMs(row?.created_at) ?? parseTaskTimestampMs(payload.createdAt);
+          if (createdMs == null) return null;
+          const rawRunId = row?.run_id ?? payload.runId ?? null;
+          const runId = rawRunId != null && String(rawRunId).trim() !== "" ? String(rawRunId).trim() : null;
+          return { createdMs, runId };
+        };
+
+        const humanMsgs = [];
+        for (const row of msgRows || []) {
+          const parsed = extractHumanMsg(row);
+          if (parsed) humanMsgs.push(parsed);
+        }
+
+        if (humanMsgs.length > 0) {
+          humanMsgs.sort((a, b) => b.createdMs - a.createdMs);
+          const latestHuman = humanMsgs[0];
+          currentRunId = latestHuman.runId || null;
+          if (latestHuman.runId) {
+            let earliest = latestHuman.createdMs;
+            for (const m of humanMsgs) {
+              if (m.runId === latestHuman.runId && m.createdMs < earliest) {
+                earliest = m.createdMs;
+              }
+            }
+            if (msgCols.has("run_id") && (msgRows || []).length >= 20) {
+              let runRows = [];
+              try {
+                runRows = db
+                  .prepare(
+                    `SELECT ${msgSel.join(", ")} FROM orchestration_v2_projection_messages WHERE run_id = ? AND thread_id = ? AND role = 'user'${payloadFilter}`
+                  )
+                  .all(latestHuman.runId, threadId);
+              } catch (err) {
+                if (!isMissingSchemaError(err)) throw err;
+                runRows = [];
+              }
+              for (const row of runRows || []) {
+                const parsed = extractHumanMsg(row);
+                if (parsed && parsed.createdMs < earliest) {
+                  earliest = parsed.createdMs;
+                }
+              }
+            }
+            startedAtMs = earliest;
+          } else {
+            startedAtMs = latestHuman.createdMs;
+          }
+        }
+      }
+    }
+  }
+
+  let normalizedTurns = null;
+  const loadTurnTimeline = () => {
+    if (normalizedTurns !== null) return normalizedTurns;
+    if (Array.isArray(turnTimeline)) {
+      normalizedTurns = turnTimeline.map((t) => ({
+        startedMs: parseTaskTimestampMs(t?.startedMs ?? t?.started_at ?? t?.startedAt),
+        completedMs: parseTaskTimestampMs(t?.completedMs ?? t?.completed_at ?? t?.completedAt),
+      }));
+      return normalizedTurns;
+    }
+    normalizedTurns = [];
+    if (!db || !threadId) return normalizedTurns;
+    const turnCols = getTableColumns(db, "orchestration_v2_projection_provider_turns");
+    if (!turnCols || !turnCols.has("thread_id")) return normalizedTurns;
+    const turnSel = [];
+    for (const c of ["started_at", "completed_at", "payload_json"]) {
+      if (turnCols.has(c)) turnSel.push(c);
+    }
+    if (turnSel.length === 0) return normalizedTurns;
+    let rows;
+    try {
+      rows = db
+        .prepare(`SELECT ${turnSel.join(", ")} FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?`)
+        .all(threadId);
+    } catch (err) {
+      if (isMissingSchemaError(err)) return normalizedTurns;
+      throw err;
+    }
+    normalizedTurns = (rows || []).map((tr) => {
+      const tp = safeJsonParse(tr?.payload_json);
+      return {
+        startedMs: parseTaskTimestampMs(tr?.started_at) ?? parseTaskTimestampMs(tp?.startedAt),
+        completedMs: parseTaskTimestampMs(tr?.completed_at) ?? parseTaskTimestampMs(tp?.completedAt),
+      };
+    });
+    return normalizedTurns;
+  };
+
+  if (startedAtMs == null) {
+    currentRunId = null;
+    let latestTurnStart = null;
+    for (const tr of loadTurnTimeline()) {
+      if (tr.startedMs != null && (latestTurnStart == null || tr.startedMs > latestTurnStart)) {
+        latestTurnStart = tr.startedMs;
+      }
+    }
+    startedAtMs = latestTurnStart;
+  }
+
+  const scopedSubs = subs.filter((sub) => subagentBelongsToTask(sub, currentRunId, startedAtMs));
+  let activeSubagentCount = 0;
+  for (const sub of scopedSubs) {
+    const st = typeof sub.status === "string" ? sub.status.trim().toLowerCase() : "";
+    const doneRaw = sub.completed_at ?? sub.completedAt ?? null;
+    const hasCompleted = doneRaw != null && String(doneRaw).trim() !== "";
+    if (st === "running" && !hasCompleted) {
+      activeSubagentCount++;
+    }
+  }
+
+  const isRunning = Boolean(mainRun || activeSubagentCount > 0);
+
+  let completedAtMs = null;
+  if (!isRunning && startedAtMs != null) {
+    const threshold = startedAtMs - 2000;
+    let maxCompleted = null;
+    for (const tr of loadTurnTimeline()) {
+      const sMs = tr.startedMs;
+      const cMs = tr.completedMs;
+      if (sMs != null && sMs >= threshold && cMs != null && cMs >= startedAtMs) {
+        if (maxCompleted == null || cMs > maxCompleted) maxCompleted = cMs;
+      }
+    }
+    for (const sub of scopedSubs) {
+      const sMs = parseTaskTimestampMs(sub.started_at ?? sub.startedAt);
+      const cMs = parseTaskTimestampMs(sub.completed_at ?? sub.completedAt);
+      if ((sMs != null ? sMs >= threshold : Boolean(currentRunId)) && cMs != null && cMs >= startedAtMs) {
+        if (maxCompleted == null || cMs > maxCompleted) maxCompleted = cMs;
+      }
+    }
+    completedAtMs = maxCompleted;
+  }
+
+  const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  let elapsedMs = null;
+  if (startedAtMs != null) {
+    if (isRunning) {
+      elapsedMs = Math.max(0, safeNowMs - startedAtMs);
+    } else if (completedAtMs != null) {
+      elapsedMs = Math.max(0, completedAtMs - startedAtMs);
+    }
+  }
+
+  return {
+    isRunning,
+    mainRunning: mainRun,
+    activeSubagentCount,
+    startedAtMs,
+    completedAtMs,
+    elapsedMs,
+  };
+}
+
+function buildRemoteTaskRuntime(payload, turns) {
+  const mainRunning = Boolean(payload?.isRunning);
+  const rawSubs = Array.isArray(payload?.subagents) ? payload.subagents : [];
+  const rawTaskRunId = payload?.taskRunId ?? null;
+  const currentRunId =
+    rawTaskRunId != null && String(rawTaskRunId).trim() !== "" ? String(rawTaskRunId).trim() : null;
+  let startedAtMs = parseTaskTimestampMs(payload?.taskStartedAtMs);
+  if (startedAtMs == null) {
+    for (const t of Array.isArray(turns) ? turns : []) {
+      const sMs = parseTaskTimestampMs(t?.startedMs ?? t?.startedAt);
+      if (sMs != null && (startedAtMs == null || sMs > startedAtMs)) startedAtMs = sMs;
+    }
+  }
+  const scopedSubs = rawSubs.filter((sub) => subagentBelongsToTask(sub, currentRunId, startedAtMs));
+  let activeSubagentCount = 0;
+  for (const sub of scopedSubs) {
+    const st = typeof sub.status === "string" ? sub.status.trim().toLowerCase() : "";
+    const doneRaw = sub.completed_at ?? sub.completedAt ?? null;
+    const hasCompleted = doneRaw != null && String(doneRaw).trim() !== "";
+    if (st === "running" && !hasCompleted) activeSubagentCount++;
+  }
+  if (rawSubs.length === 0 && Number.isFinite(Number(payload?.activeSubagentCount))) {
+    activeSubagentCount = Math.max(0, Math.floor(Number(payload.activeSubagentCount)));
+  }
+  const isRunning = Boolean(mainRunning || activeSubagentCount > 0);
+  let completedAtMs = null;
+  if (!isRunning && startedAtMs != null) {
+    const threshold = startedAtMs - 2000;
+    let maxCompleted = null;
+    for (const t of Array.isArray(turns) ? turns : []) {
+      const sMs = parseTaskTimestampMs(t?.startedMs ?? t?.startedAt);
+      const cMs = parseTaskTimestampMs(t?.completedMs ?? t?.completedAt);
+      if (sMs != null && sMs >= threshold && cMs != null && cMs >= startedAtMs) {
+        if (maxCompleted == null || cMs > maxCompleted) maxCompleted = cMs;
+      }
+    }
+    for (const sub of scopedSubs) {
+      const sMs = parseTaskTimestampMs(sub.started_at ?? sub.startedAt);
+      const cMs = parseTaskTimestampMs(sub.completed_at ?? sub.completedAt);
+      if ((sMs != null ? sMs >= threshold : Boolean(currentRunId)) && cMs != null && cMs >= startedAtMs) {
+        if (maxCompleted == null || cMs > maxCompleted) maxCompleted = cMs;
+      }
+    }
+    completedAtMs = maxCompleted;
+  }
+  const nowMs = Number.isFinite(payload?.sampledAtMs) ? payload.sampledAtMs : Date.now();
+  let elapsedMs = null;
+  if (startedAtMs != null) {
+    if (isRunning) elapsedMs = Math.max(0, nowMs - startedAtMs);
+    else if (completedAtMs != null) elapsedMs = Math.max(0, completedAtMs - startedAtMs);
+  }
+  return {
+    isRunning,
+    mainRunning,
+    activeSubagentCount,
+    startedAtMs,
+    completedAtMs,
+    elapsedMs,
+  };
 }
 
 function getThreadStats(threadHint) {
@@ -3217,7 +4120,8 @@ function getThreadStats(threadHint) {
           .all(threadId);
         return (tRows || []).some((tr) => {
           const tp = safeJsonParse(tr.payload_json);
-          const drv = tp?.nativeTurnRef?.driver || tp?.driver || null;
+          const rawDrv = tp?.nativeTurnRef?.driver || tp?.driver || null;
+          const drv = normalizeEffectiveDriver(rawDrv, tp?.providerInstanceId || tp?.nativeTurnRef?.providerInstanceId || tp?.provider);
           if (!drv) return false;
           if (targetDriver ? !driversCompatible(drv, targetDriver) : driversCompatible(drv, selectedProvider)) return false;
           return turnEvidenceAfterSelection(tr, tp);
@@ -3253,7 +4157,7 @@ function getThreadStats(threadHint) {
     // A cross-driver session can supersede selection only when an actual turn on that driver ran after selection.
     const selectionWins = Boolean(
       selectedProvider &&
-      !driversCompatible(psProvider, selectedProvider) &&
+      !driversMatchForAttribution(psProvider, selectedProvider) &&
       !(psProvider ? hasTurnAfterSelection(psProvider) : (hasTurnAfterSelection(null) || hasSupersededDefaultWithoutSession()))
     );
     const modelSelectionWins = Boolean(
@@ -3271,12 +4175,30 @@ function getThreadStats(threadHint) {
     const mainTel = aggregateSingleThreadTelemetry(db, threadId, baseModel, baseProvider, threadPayload.activeProviderThreadId);
 
     // Recursively aggregate ALL child & grandchild subagents (both app_owned delegate_task & provider_native)
-    const subStmt = db.prepare(
-      "SELECT subagent_id, driver, child_thread_id FROM orchestration_v2_projection_subagents WHERE thread_id = ?"
-    );
+    let subStmt = null;
+    const subCols = getTableColumns(db, "orchestration_v2_projection_subagents");
+    if (subCols && subCols.has("thread_id")) {
+      const subSel = [];
+      for (const c of ["subagent_id", "run_id", "driver", "child_thread_id", "status", "started_at", "completed_at"]) {
+        if (subCols.has(c)) subSel.push(c);
+      }
+      if (subSel.length > 0) {
+        try {
+          subStmt = db.prepare(
+            `SELECT ${subSel.join(", ")} FROM orchestration_v2_projection_subagents WHERE thread_id = ?`
+          );
+        } catch (err) {
+          if (!isMissingSchemaError(err)) throw err;
+          subStmt = null;
+        }
+      }
+    }
     const visitedThreads = new Set([threadId]);
+    const descendantChildThreadIds = [];
     const visitedMuseNative = new Set();
-    const queue = [threadId];
+    const visitedSubagentIds = new Set();
+    const descendantSubagents = [];
+    const queue = [{ tid: threadId, parentRunId: null }];
 
     let subagentUsd = 0;
     let subagentSavedUsd = 0;
@@ -3286,16 +4208,37 @@ function getThreadStats(threadHint) {
     let subagentReasoning = 0;
     let subagentCount = 0;
 
-    while (queue.length > 0 && visitedThreads.size < 2000) {
-      const curParent = queue.shift();
+    while (subStmt && queue.length > 0 && visitedThreads.size < 2000) {
+      const { tid: curParent, parentRunId } = queue.shift();
       const rows = subStmt.all(curParent);
       for (const sr of rows) {
-        if (sr.child_thread_id) {
-          if (visitedThreads.has(sr.child_thread_id)) continue;
-          visitedThreads.add(sr.child_thread_id);
-          queue.push(sr.child_thread_id);
+        const effectiveRunId = curParent === threadId ? (sr.run_id ?? null) : (parentRunId ?? sr.run_id ?? null);
+        const subKey = sr.subagent_id || sr.child_thread_id || null;
+        if (!subKey || !visitedSubagentIds.has(subKey)) {
+          if (subKey) visitedSubagentIds.add(subKey);
+          descendantSubagents.push({
+            subagent_id: sr.subagent_id ?? null,
+            run_id: effectiveRunId,
+            child_thread_id: sr.child_thread_id ?? null,
+            driver: sr.driver ?? null,
+            status: sr.status ?? null,
+            started_at: sr.started_at ?? null,
+            completed_at: sr.completed_at ?? null,
+          });
+        }
+        const childTid =
+          typeof sr.child_thread_id === "string"
+            ? sr.child_thread_id.trim()
+            : sr.child_thread_id != null
+              ? String(sr.child_thread_id).trim()
+              : "";
+        if (childTid) {
+          if (visitedThreads.has(childTid)) continue;
+          visitedThreads.add(childTid);
+          descendantChildThreadIds.push(childTid);
+          queue.push({ tid: childTid, parentRunId: effectiveRunId });
           subagentCount++;
-          const cTel = getCachedChildTelemetry(db, sr.child_thread_id, baseModel, baseProvider);
+          const cTel = getCachedChildTelemetry(db, childTid, baseModel, baseProvider);
           subagentUsd += cTel.usd;
           subagentSavedUsd += cTel.savedUsd || 0;
           subagentInput += cTel.input || 0;
@@ -3348,25 +4291,7 @@ function getThreadStats(threadHint) {
     let activeTurnIds = [];
     if (effectiveIsRunning) {
       try {
-        let rows;
-        try {
-          const colsRows = db.prepare('PRAGMA table_info("orchestration_v2_projection_provider_turns")').all();
-          const cols = new Set((colsRows || []).map((r) => r.name));
-          if (cols.size === 0) throw new Error("no cols");
-          const sel = ["rowid AS row_order"];
-          for (const c of ["provider_turn_id", "ordinal", "status", "started_at", "completed_at", "payload_json"]) {
-            if (cols.has(c)) sel.push(c);
-          }
-          if (!cols.has("payload_json")) sel.push("payload_json");
-          rows = db.prepare(`SELECT ${sel.join(", ")} FROM orchestration_v2_projection_provider_turns WHERE thread_id = ? ORDER BY rowid ASC`).all(threadId);
-        } catch {
-          rows = db.prepare("SELECT rowid AS row_order, ordinal, status, started_at, completed_at, payload_json FROM orchestration_v2_projection_provider_turns WHERE thread_id = ? ORDER BY rowid ASC").all(threadId);
-        }
-        const evidence = (rows || []).map((row, index) => {
-          const payload = safeJsonParse(row.payload_json);
-          const stamp = Date.parse(row.started_at || payload?.startedAt || row.completed_at || payload?.completedAt || "");
-          return { row, payload, stamp, order: Number.isFinite(row.row_order) ? row.row_order : index };
-        });
+        const evidence = Array.isArray(mainTel._turnEvidence) ? mainTel._turnEvidence : [];
         const dated = evidence.filter((e) => Number.isFinite(e.stamp)).sort((a, b) => a.stamp - b.stamp || a.order - b.order);
         let latest = dated[dated.length - 1] || null;
         for (const e of evidence) {
@@ -3374,7 +4299,11 @@ function getThreadStats(threadHint) {
         }
         // A completed current-provider turn at/after the session observation wins
         // over a stale session 'running' flag, even when another driver is older.
-        const sameProvider = evidence.filter(e => driversCompatible(e.payload?.nativeTurnRef?.driver || e.payload?.driver || null, resolvedProvider));
+        const sameProvider = evidence.filter((e) => {
+          const rawD = e.payload?.nativeTurnRef?.driver || e.payload?.driver || null;
+          const d = normalizeEffectiveDriver(rawD, e.payload?.providerInstanceId || e.payload?.nativeTurnRef?.providerInstanceId || e.payload?.provider);
+          return driversCompatible(d, resolvedProvider);
+        });
         const currentDated = sameProvider.filter(e => Number.isFinite(e.stamp)).sort((a, b) => a.stamp - b.stamp || a.order - b.order);
         let currentLatest = currentDated[currentDated.length - 1] || null;
         for (const e of sameProvider) {
@@ -3391,6 +4320,7 @@ function getThreadStats(threadHint) {
         runningWithoutActiveTurn = !mainTel.isRunning;
       }
     }
+    const taskRuntime = computeTaskRuntime(db, threadId, effectiveIsRunning, descendantSubagents, Date.now(), mainTel.turnTimeline);
     let resolvedContextMax = mainTel.contextMax ?? null;
     let resolvedContextMaxSource = mainTel.contextMaxSource ?? null;
     if (resolvedContextMax == null) {
@@ -3423,6 +4353,8 @@ function getThreadStats(threadHint) {
       model: resolvedModel,
       telemetrySource: mainTel.source,
       isRunning: effectiveIsRunning,
+      taskRuntime,
+      descendantChildThreadIds,
       activeTurnIds,
       turnCount: mainTel.turnCount,
       stepCount: mainTel.stepCount,
@@ -3451,6 +4383,7 @@ function getThreadStats(threadHint) {
         mainSessionRate: mainTel.sessionCacheRate,
         withSubagentsSessionRate: combinedSessionCacheRate,
         lastTurnRate: runningWithoutActiveTurn ? null : mainTel.turnCacheRate ?? null,
+        prevTurnRate: mainTel.prevTurnCacheRate ?? null,
         lastCallRate: runningWithoutActiveTurn ? null : mainTel.lastCallCacheRate ?? null,
         savedUsd: mainTel.savedUsd + subagentSavedUsd,
       },
@@ -3460,6 +4393,7 @@ function getThreadStats(threadHint) {
         lastDecodeTps: runningWithoutActiveTurn
           ? null
           : mainTel.lastDecodeTps != null ? Math.round(mainTel.lastDecodeTps * 10) / 10 : null,
+        prevDecodeTps: mainTel.prevDecodeTps != null ? Math.round(mainTel.prevDecodeTps * 10) / 10 : null,
         currentTurnEstimateTps: runningWithoutActiveTurn
           ? null
           : mainTel.currentTurnEstimateTps != null ? Math.round(mainTel.currentTurnEstimateTps * 10) / 10 : null,
@@ -3543,14 +4477,20 @@ function priceRemoteProjection(payload) {
   let turnCacheRate = null;
   let lastTurnDriver = null;
   let lastTurnModel = null;
+  const completedPrevCacheByDriver = new Map();
+  const completedPrevSpeedByDriver = new Map();
   const byModel = {};
   const resolveTurnDriverForPricing = (t) => {
+    const rawInstance = t?.providerInstanceId || t?.provider || null;
     if (t && Object.prototype.hasOwnProperty.call(t, "driver")) {
-      return t.driver ? String(t.driver) : "unknown";
+      if (!t.driver) return rawInstance ? String(rawInstance) : "unknown";
+      return normalizeEffectiveDriver(String(t.driver), rawInstance);
     }
-    return payload.provider || "unknown";
+    return rawInstance ? String(rawInstance) : (payload.provider || "unknown");
   };
+  let turnOrder = 0;
   for (const t of turns) {
+    turnOrder++;
     const u = t?.usage;
     turnCacheRate = null;
     lastTurnTps = null;
@@ -3628,6 +4568,28 @@ function priceRemoteProjection(payload) {
         }
       }
     }
+    const tStatus = typeof t?.status === "string" ? t.status.trim().toLowerCase() : "";
+    const isTurnCompleted =
+      tStatus === "completed" ||
+      (tStatus !== "running" &&
+        tStatus !== "pending" &&
+        tStatus !== "starting" &&
+        tStatus !== "in_progress" &&
+        tStatus !== "interrupted" &&
+        tStatus !== "failed" &&
+        tStatus !== "error" &&
+        tStatus !== "cancelled" &&
+        tStatus !== "canceled" &&
+        Number.isFinite(t?.completedMs));
+    if (isTurnCompleted) {
+      if (turnCacheRate != null) {
+        completedPrevCacheByDriver.set(driver, { value: turnCacheRate, order: turnOrder });
+      }
+      const turnSpeed = lastTurnDecodeTps ?? lastTurnTps;
+      if (turnSpeed != null && Number.isFinite(turnSpeed)) {
+        completedPrevSpeedByDriver.set(driver, { value: turnSpeed, order: turnOrder });
+      }
+    }
   }
   let promptTotal = sumUncached + sumCached + sumCacheWrite;
   let uncachedOut = sumUncached;
@@ -3695,7 +4657,20 @@ function priceRemoteProjection(payload) {
       .filter(([, v]) => v.sec > 0.1)
       .map(([k, v]) => [k, Math.round((v.tok / v.sec) * 10) / 10])
   );
+  const pickLatestCompatibleCompleted = (map, targetDriver) => {
+    if (!targetDriver || targetDriver === "unknown") return map.get(targetDriver)?.value ?? null;
+    let best = null;
+    for (const [drv, entry] of map.entries()) {
+      if (driversMatchForAttribution(drv, targetDriver) && (!best || entry.order >= best.order)) {
+        best = entry;
+      }
+    }
+    return best ? best.value : null;
+  };
   const lastDecodeTps = providerSwitched ? null : (lastTurnDecodeTps ?? lastTurnTps);
+  const prevTurnRate = providerSwitched ? null : pickLatestCompatibleCompleted(completedPrevCacheByDriver, effDriver);
+  const rawPrevDecodeTps = providerSwitched ? null : pickLatestCompatibleCompleted(completedPrevSpeedByDriver, effDriver);
+  const prevDecodeTps = rawPrevDecodeTps != null ? Math.round(rawPrevDecodeTps * 10) / 10 : null;
   const lastDurationSec = providerSwitched ? null : (lastStreamSec ?? lastTurnNetSec);
   const remoteLatest = turns[turns.length - 1] || null;
   const remoteSelectedProvider = payload.provider || effDriver;
@@ -3724,6 +4699,7 @@ function priceRemoteProjection(payload) {
     }
   }
   const subagentCount = Math.max(0, Number(payload.subagentCount) || 0);
+  const taskRuntime = buildRemoteTaskRuntime(payload, turns);
   return {
     ok: true,
     telemetrySource: "remote-projection",
@@ -3736,6 +4712,7 @@ function priceRemoteProjection(payload) {
     repoPath: payload.repoPath || null,
     branch: payload.branch || null,
     isRunning: Boolean(payload.isRunning),
+    taskRuntime,
     activeTurnIds: remoteActiveTurnIds,
     turnCount: turns.length,
     stepCount: pricedTurns,
@@ -3743,6 +4720,7 @@ function priceRemoteProjection(payload) {
       tokPerSec: tokPerSec != null ? Math.round(tokPerSec * 10) / 10 : null,
       byModel: byModelSpeed,
       lastDecodeTps: remoteRunningWithoutActive ? null : lastDecodeTps != null ? Math.round(lastDecodeTps * 10) / 10 : null,
+      prevDecodeTps,
       currentTurnEstimateTps: remoteRunningWithoutActive ? null : currentTurnEstimateTpsRemote != null ? Math.round(currentTurnEstimateTpsRemote * 10) / 10 : null,
       e2eTokPerSec: e2eTokPerSec != null ? Math.round(e2eTokPerSec * 10) / 10 : null,
       durationSec: remoteRunningWithoutActive ? null : lastDurationSec != null ? Math.round(lastDurationSec * 10) / 10 : null,
@@ -3774,6 +4752,7 @@ function priceRemoteProjection(payload) {
         withSubagentsSessionRate: sessionCacheRate,
         turnRate: remoteRunningWithoutActive ? null : effectiveTurnCacheRate,
         lastTurnRate: remoteRunningWithoutActive ? null : effectiveTurnCacheRate,
+        prevTurnRate,
         lastCallRate: null,
         displayRate: effectiveTurnCacheRate ?? sessionCacheRate,
       savedUsd: totalSavedUsd,
@@ -4988,12 +5967,19 @@ async function hubCall(action, payload = {}, ctx = { trustedLocalAdmin: false })
           observed.toLowerCase() === localEnvId.toLowerCase();
         const skipAgy = skipLocalAgy || skipAgyForNative || isTestEnv();
         const agyReader = skipAgy ? null : getAgyQuotaReader();
-        const [devinRes, agyRes] = await Promise.allSettled([
+        const opencodeEnv = targetEnv || observed;
+        const isOpencodeRemote = Boolean(
+          opencodeEnv && (!localEnvId || opencodeEnv.toLowerCase() !== localEnvId.toLowerCase())
+        );
+        const skipOpencodeGo = isTestEnv() || isRemoteObserved || isOpencodeRemote;
+        const [devinRes, agyRes, opencodeGoRes] = await Promise.allSettled([
           getDevinQuotaReader().readDevinQuota({ force }),
           agyReader ? agyReader.readAgyQuotas({ allowProbe: manualAgyProbe }) : Promise.resolve(null),
+          skipOpencodeGo ? Promise.resolve(null) : getOpencodeGoQuotaReader().readOpencodeGoQuota({ force }),
         ]);
         const devin = devinRes.status === "fulfilled" ? devinRes.value : null;
         const agy = agyRes.status === "fulfilled" ? agyRes.value : null;
+        const opencodeGo = opencodeGoRes.status === "fulfilled" ? opencodeGoRes.value : null;
         const providers = [];
         if (devin?.available && devin.provider) providers.push(devin.provider);
         if (agy?.available && Array.isArray(agy.providers)) {
@@ -5001,6 +5987,7 @@ async function hubCall(action, payload = {}, ctx = { trustedLocalAdmin: false })
             if (p) providers.push(p);
           }
         }
+        if (opencodeGo?.available && opencodeGo.provider) providers.push(opencodeGo.provider);
         if (!skipLocalAgy) sweepHostPlanMirrors();
         return {
           ok: true,
@@ -6726,6 +7713,9 @@ function setConfig(patch) {
 
 module.exports = {
   getThreadStats,
+  computeTaskRuntime,
+  buildRemoteTaskRuntime,
+  getTableColumns,
   priceRemoteProjection,
   mergeToolIntervals,
   subtractToolWait,
@@ -6774,4 +7764,7 @@ module.exports = {
   readDevinSessionDb,
   normalizeEffectiveDriver,
   driversCompatible,
+  normalizeOpencodeGoUsageResponse,
+  defaultFetchOpencodeGoUsage,
+  createOpencodeGoQuotaReader,
 };
