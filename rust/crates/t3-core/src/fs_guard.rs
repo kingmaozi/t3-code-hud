@@ -88,6 +88,42 @@ impl SafePathGuard {
         })
     }
 
+    /// Walks `abs_dest` component-by-component from `/` using `openat(...,
+    /// O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`, creating any missing
+    /// directories via `mkdirat(..., 0o700)` + `fchmod(fd, 0o700)`, and constructs
+    /// a [`SafePathGuard`] directly from the final pinned `OwnedFd` + `fstat`.
+    ///
+    /// On macOS, normalizes the leading system aliases `/tmp` -> `/private/tmp`
+    /// and `/var` -> `/private/var` before walking so every subsequent user path
+    /// segment is opened with strict `O_NOFOLLOW`, rejecting any symbolic link
+    /// without TOCTOU races.
+    #[cfg(unix)]
+    pub fn open_or_create_dir_no_follow(abs_dest: &Path) -> T3Result<Self> {
+        walk_abs_dir_no_follow(abs_dest, true)
+    }
+
+    /// Opens or creates `abs_dest` without traversing symbolic links (non-Unix fallback).
+    #[cfg(not(unix))]
+    pub fn open_or_create_dir_no_follow(abs_dest: &Path) -> T3Result<Self> {
+        walk_abs_dir_no_follow_non_unix(abs_dest, true)
+    }
+
+    /// Walks an existing absolute directory `abs_dir` component-by-component from
+    /// `/` using `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (without
+    /// creating missing directories) and constructs a [`SafePathGuard`] directly
+    /// from the pinned `OwnedFd` + `fstat`.
+    #[cfg(unix)]
+    pub fn open_existing_dir_no_follow(abs_dir: &Path) -> T3Result<Self> {
+        walk_abs_dir_no_follow(abs_dir, false)
+    }
+
+    /// Opens an existing absolute directory without traversing symbolic links
+    /// (non-Unix fallback).
+    #[cfg(not(unix))]
+    pub fn open_existing_dir_no_follow(abs_dir: &Path) -> T3Result<Self> {
+        walk_abs_dir_no_follow_non_unix(abs_dir, false)
+    }
+
     /// Returns the canonicalized anchor root directory.
     #[must_use]
     pub fn anchor(&self) -> &Path {
@@ -589,6 +625,117 @@ fn c_segment(seg: &OsStr) -> T3Result<CString> {
 }
 
 #[cfg(unix)]
+fn open_root_dirfd() -> T3Result<OwnedFd> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    loop {
+        // SAFETY: `c"/"` is a valid NUL-terminated path literal and `flags` does not
+        // include `O_CREAT`, so `open` takes two arguments.
+        let raw = unsafe { libc::open(c"/".as_ptr(), flags) };
+        if raw >= 0 {
+            // SAFETY: `raw` is a newly opened owned descriptor returned by `open`.
+            return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(T3Error::Io(err));
+    }
+}
+
+#[cfg(unix)]
+fn fchmod_dir_0700(fd: BorrowedFd<'_>) -> T3Result<()> {
+    loop {
+        // SAFETY: `fd` is a valid open directory file descriptor owned by the caller.
+        let rc = unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(T3Error::Io(err));
+    }
+}
+
+#[cfg(unix)]
+fn walk_abs_dir_no_follow(abs_path: &Path, create_missing: bool) -> T3Result<SafePathGuard> {
+    if abs_path.as_os_str().is_empty() {
+        return Err(T3Error::InvalidProjectScope(
+            "directory path must not be empty".to_owned(),
+        ));
+    }
+    if abs_path.as_os_str().as_bytes().contains(&0) {
+        return Err(T3Error::InvalidProjectScope(
+            "directory path must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if !abs_path.is_absolute() {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "directory path must be absolute: {}",
+            abs_path.display()
+        )));
+    }
+
+    let mut raw_segments: Vec<&OsStr> = Vec::new();
+    for comp in abs_path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                let bytes = seg.as_bytes();
+                if bytes.is_empty() || bytes.contains(&b'/') || bytes.contains(&0) {
+                    return Err(T3Error::InvalidProjectScope(format!(
+                        "invalid path segment in {}",
+                        abs_path.display()
+                    )));
+                }
+                raw_segments.push(seg);
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(T3Error::PathOutsideRoot {
+                    path: abs_path.to_path_buf(),
+                    root: PathBuf::from("/"),
+                });
+            }
+        }
+    }
+
+    let mut walk_segments: Vec<&OsStr> = Vec::with_capacity(raw_segments.len() + 1);
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(first) = raw_segments.first()
+            && matches!(first.as_bytes(), b"tmp" | b"var")
+        {
+            walk_segments.push(OsStr::new("private"));
+        }
+    }
+    walk_segments.extend(raw_segments);
+
+    let mut cur_fd = open_root_dirfd()?;
+    let mut canonical = PathBuf::from("/");
+    for seg in walk_segments {
+        canonical.push(seg);
+        let (next_fd, created) =
+            open_child_dir_nofollow_track_created(cur_fd.as_fd(), seg, &canonical, create_missing)?;
+        if created {
+            fchmod_dir_0700(next_fd.as_fd())?;
+            fsync_dir_best_effort(cur_fd.as_fd());
+        }
+        cur_fd = next_fd;
+    }
+
+    let (dev, ino) = fstat_dir_dev_ino(cur_fd.as_fd(), &canonical)?;
+    Ok(SafePathGuard {
+        anchor: canonical,
+        raw_anchor: abs_path.to_path_buf(),
+        dev,
+        ino,
+        anchor_fd: Arc::new(cur_fd),
+    })
+}
+
+#[cfg(unix)]
 fn open_anchor_dirfd(canonical: &Path) -> T3Result<OwnedFd> {
     let c_root = c_path(canonical)?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -711,9 +858,19 @@ fn open_child_dir_nofollow(
     display_path: &Path,
     create: bool,
 ) -> T3Result<OwnedFd> {
+    open_child_dir_nofollow_track_created(parent, name, display_path, create).map(|(fd, _)| fd)
+}
+
+#[cfg(unix)]
+fn open_child_dir_nofollow_track_created(
+    parent: BorrowedFd<'_>,
+    name: &OsStr,
+    display_path: &Path,
+    create: bool,
+) -> T3Result<(OwnedFd, bool)> {
     let c_name = c_segment(name)?;
     match open_dir_at_once(parent, &c_name, display_path) {
-        Ok(fd) => Ok(fd),
+        Ok(fd) => Ok((fd, false)),
         Err(OpenDirAtErr::Fatal(err)) => Err(err),
         Err(OpenDirAtErr::NotFound(not_found)) => {
             if !create {
@@ -722,14 +879,17 @@ fn open_child_dir_nofollow(
             // SAFETY: `parent` is a valid open directory fd and `c_name` is a
             // NUL-terminated single-segment directory name.
             let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c_name.as_ptr(), 0o700) };
-            if rc != 0 {
+            let created = if rc == 0 {
+                true
+            } else {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() != Some(libc::EEXIST) {
                     return Err(T3Error::Io(err));
                 }
-            }
+                false
+            };
             match open_dir_at_once(parent, &c_name, display_path) {
-                Ok(fd) => Ok(fd),
+                Ok(fd) => Ok((fd, created)),
                 Err(OpenDirAtErr::Fatal(err)) => Err(err),
                 Err(OpenDirAtErr::NotFound(err)) => Err(T3Error::Io(err)),
             }
@@ -1252,6 +1412,68 @@ fn resolve_anchor_dir_non_unix(anchor: &Path) -> T3Result<PathBuf> {
         )));
     }
     Ok(canonical)
+}
+
+#[cfg(not(unix))]
+fn walk_abs_dir_no_follow_non_unix(
+    abs_path: &Path,
+    create_missing: bool,
+) -> T3Result<SafePathGuard> {
+    if abs_path.as_os_str().is_empty() {
+        return Err(T3Error::InvalidProjectScope(
+            "directory path must not be empty".to_owned(),
+        ));
+    }
+    if abs_path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(T3Error::InvalidProjectScope(
+            "directory path must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if !abs_path.is_absolute() {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "directory path must be absolute: {}",
+            abs_path.display()
+        )));
+    }
+
+    let mut cur = PathBuf::new();
+    for comp in abs_path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => cur.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(T3Error::PathOutsideRoot {
+                    path: abs_path.to_path_buf(),
+                    root: PathBuf::from("/"),
+                });
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(T3Error::SymlinkEscape { path: cur });
+                        }
+                        if !meta.file_type().is_dir() {
+                            return Err(T3Error::Io(io::Error::new(
+                                io::ErrorKind::NotADirectory,
+                                format!("path segment is not a directory: {}", cur.display()),
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        if !create_missing {
+                            return Err(T3Error::Io(err));
+                        }
+                        fs::create_dir(&cur)?;
+                    }
+                    Err(err) => return Err(T3Error::Io(err)),
+                }
+            }
+        }
+    }
+
+    SafePathGuard::new(&cur)
 }
 
 #[cfg(not(unix))]
@@ -1783,5 +2005,96 @@ mod tests {
         let guard = SafePathGuard::new(&root.0).unwrap();
         let err = guard.read_regular_limited("trap.fifo", 1024);
         assert!(matches!(err, Err(T3Error::Io(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_or_create_dir_no_follow_creates_0700_pins_dirfd_and_rejects_symlinks() -> T3Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = TestDir::new("open-or-create");
+        let canonical_root = fs::canonicalize(&root.0)?;
+
+        // 1. Creates nested missing directories with 0700 mode and pins dirfd + (dev, ino).
+        let nested = canonical_root.join("level1/level2/target");
+        let guard = SafePathGuard::open_or_create_dir_no_follow(&nested)?;
+        assert_eq!(guard.anchor(), nested.as_path());
+        let meta = fs::symlink_metadata(&nested)?;
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+        assert_eq!(guard.dev(), meta.dev());
+        assert_eq!(guard.ino(), meta.ino());
+
+        // 2. Survives subsequent directory swap TOCTOU (dirfd remains pinned to original inode).
+        let decoy = canonical_root.join("decoy");
+        let relocated = canonical_root.join("relocated");
+        fs::create_dir(&decoy)?;
+        fs::rename(&nested, &relocated)?;
+        fs::rename(&decoy, &nested)?;
+        guard.atomic_write_0600("pinned.txt", b"safe")?;
+        assert_eq!(fs::read(relocated.join("pinned.txt"))?, b"safe");
+        assert!(!nested.join("pinned.txt").exists());
+
+        // 3. Rejects leaf symlink and intermediate symlink with SymlinkEscape.
+        let real_dir = canonical_root.join("real-dir");
+        fs::create_dir(&real_dir)?;
+        let sym_dir = canonical_root.join("sym-dir");
+        symlink(&real_dir, &sym_dir)?;
+        assert!(matches!(
+            SafePathGuard::open_or_create_dir_no_follow(&sym_dir),
+            Err(T3Error::SymlinkEscape { .. })
+        ));
+        assert!(matches!(
+            SafePathGuard::open_or_create_dir_no_follow(&sym_dir.join("child/grandchild")),
+            Err(T3Error::SymlinkEscape { .. })
+        ));
+        assert!(!real_dir.join("child").exists());
+
+        // 4. Rejects non-directory segment, relative path, and `..` traversal.
+        let regular_file = canonical_root.join("plain-file");
+        fs::write(&regular_file, b"x")?;
+        assert!(SafePathGuard::open_or_create_dir_no_follow(&regular_file).is_err());
+        assert!(SafePathGuard::open_or_create_dir_no_follow(&regular_file.join("sub")).is_err());
+        assert!(SafePathGuard::open_or_create_dir_no_follow(Path::new("relative/dir")).is_err());
+        assert!(matches!(
+            SafePathGuard::open_or_create_dir_no_follow(&canonical_root.join("a/../b")),
+            Err(T3Error::PathOutsideRoot { .. })
+        ));
+
+        // 5. `open_existing_dir_no_follow` does not create missing dirs and rejects symlinks.
+        let missing_dir = canonical_root.join("must-not-create");
+        assert!(SafePathGuard::open_existing_dir_no_follow(&missing_dir).is_err());
+        assert!(!missing_dir.exists());
+        assert!(matches!(
+            SafePathGuard::open_existing_dir_no_follow(&sym_dir),
+            Err(T3Error::SymlinkEscape { .. })
+        ));
+
+        // 6. On macOS, `/tmp/...` and `/var/...` aliases map to `/private/...` while user symlinks inside are still blocked.
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(rel_var) = canonical_root.strip_prefix("/private/var") {
+                let var_alias_target = Path::new("/var").join(rel_var).join("via-var-alias/nested");
+                let var_guard = SafePathGuard::open_or_create_dir_no_follow(&var_alias_target)?;
+                assert!(var_guard.anchor().starts_with("/private/var/"));
+                assert!(var_guard.anchor().ends_with("via-var-alias/nested"));
+            }
+
+            let tmp_alias_base =
+                PathBuf::from(format!("/tmp/t3-core-macos-alias-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp_alias_base);
+            let tmp_alias_target = tmp_alias_base.join("nested/out");
+            let alias_guard = SafePathGuard::open_or_create_dir_no_follow(&tmp_alias_target)?;
+            assert!(alias_guard.anchor().starts_with("/private/tmp/"));
+            assert!(alias_guard.anchor().ends_with("nested/out"));
+
+            let user_sym = tmp_alias_base.join("user-link");
+            symlink(&real_dir, &user_sym)?;
+            let sym_res = SafePathGuard::open_or_create_dir_no_follow(&user_sym.join("sub"));
+            let _ = fs::remove_dir_all(&tmp_alias_base);
+            assert!(matches!(sym_res, Err(T3Error::SymlinkEscape { .. })));
+        }
+
+        Ok(())
     }
 }

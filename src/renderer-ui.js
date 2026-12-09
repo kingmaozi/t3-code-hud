@@ -1397,21 +1397,12 @@
   // Unified RPC caller: supports live hot-swap override RPC, Electron IPC preload bridge, and loopback HTTP
   async function callBackend(method, ...args) {
     const RPC_TIMEOUT_MS = 8000;
-    const READ_ONLY_HUB_ACTIONS = new Set([
-      "hub:getContext", "slash:list", "skills:list",
-      "agentsMd:get", "mcp:list", "mcp:matrix", "plugins:list", "plugins:catalog",
-      "hooks:list", "memory:overview", "memory:list", "memory:search",
-      "memory:worktreeInfo", "memory:health", "memory:stats", "memory:vectorStats",
-      "memory:dream:get", "memory:runtimeHints:get", "embed:status", "subagents:list", "subagents:resolveRoute",
-      "subagents:resolve", "subagents:orchestration:get", "subagents:slashPrompt",
-      "board:get", "board:readArtifact", "settings:get", "settings:getRule", "quota:external",
-    ]);
     const isHubTunnel = method === "getGitGraph" && args[0] === "__HUB_RPC__";
     const hubAction = isHubTunnel ? String(args[1] || "") : "";
     const isMutatingBackendMethod = /^(?:set|save|update|delete|clear|write|reset|toggle)[A-Z]/.test(String(method || ""));
     const useReadDeadline = isHubTunnel
       ? (
-        READ_ONLY_HUB_ACTIONS.has(hubAction) ||
+        hubAction === "quota:external" ||
         /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(hubAction)
       )
       : !isMutatingBackendMethod;
@@ -1458,15 +1449,6 @@
   window.__t3HubRpc = async (action, payload) => {
     // Keep this dispatcher self-contained for standalone sidecar/VM extraction.
     const HUB_RPC_TIMEOUT_MS = 8000;
-    const HUB_READ_ONLY_ACTIONS = new Set([
-      "hub:getContext", "slash:list", "skills:list",
-      "agentsMd:get", "mcp:list", "mcp:matrix", "plugins:list", "plugins:catalog",
-      "hooks:list", "memory:overview", "memory:list", "memory:search",
-      "memory:worktreeInfo", "memory:health", "memory:stats", "memory:vectorStats",
-      "memory:dream:get", "memory:runtimeHints:get", "embed:status", "subagents:list", "subagents:resolveRoute",
-      "subagents:resolve", "subagents:orchestration:get", "subagents:slashPrompt",
-      "board:get", "board:readArtifact", "settings:get", "settings:getRule", "quota:external",
-    ]);
     const bridge = window.__t3HubSidecarBridge;
     const normalizedPayload = payload || {};
     if (action === "hub:update:apply") {
@@ -1487,19 +1469,9 @@
     }
     const scheduleTimer = typeof setTimeout === "function" ? setTimeout : null;
     const cancelTimer = typeof clearTimeout === "function" ? clearTimeout : null;
+    // Legacy Dream clients use the sidecar exclusively, even if a reply is lost.
     if (typeof action === "string" && action.startsWith("memory:dream:")) {
       const english = typeof hudLang !== "undefined" && hudLang === "en";
-      const unknownRun = (detail) => ({
-        ok: false,
-        status: "unknown",
-        error: english
-          ? `Dream run result is not yet known. Check the latest record before deciding whether to retry. (${detail})`
-          : `整理结果暂无法确认，请先查看最近记录，再决定是否重试。(${detail})`,
-      });
-      const safeErrorKind = (error) => {
-        const value = String(error?.code || error?.name || "NetworkError");
-        return /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(value) ? value : "NetworkError";
-      };
       if (!bridge || !bridge.url || !bridge.token) {
         return {
           ok: false,
@@ -1507,6 +1479,18 @@
           error: english ? "Dream service is not connected. Try again later." : "梦境服务未连接，请稍后重试。",
         };
       }
+      const failure = (status, detail, enMessage, zhMessage) => {
+        if (action !== "memory:dream:run") {
+          return { ok: false, status, error: english ? `${enMessage} (${detail}).` : `${zhMessage}（${detail}）。` };
+        }
+        return {
+          ok: false,
+          status: "unknown",
+          error: english
+            ? `Dream run result is not yet known. Check the latest record before deciding whether to retry. (${detail})`
+            : `整理结果暂无法确认，请先查看最近记录，再决定是否重试。(${detail})`,
+        };
+      };
       let response;
       let sidecarResult;
       let jsonReadFailed = false;
@@ -1546,52 +1530,26 @@
           await doDreamFetchAndParse();
         }
       } catch (error) {
-        const detail = safeErrorKind(error);
-        return action === "memory:dream:run"
-          ? unknownRun(detail)
-          : {
-              ok: false,
-              status: "unavailable",
-              error: english ? `Dream service connection failed (${detail}).` : `梦境服务连接失败（${detail}）。`,
-            };
+        const kind = String(error?.code || error?.name || "NetworkError");
+        const detail = /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(kind) ? kind : "NetworkError";
+        return failure("unavailable", detail, "Dream service connection failed", "梦境服务连接失败");
       } finally {
         if (dreamTimer !== undefined && cancelTimer) cancelTimer(dreamTimer);
       }
-      if (jsonReadFailed) {
-        const detail = `HTTP ${Number(response?.status) || 0}, invalid JSON`;
-        return action === "memory:dream:run"
-          ? unknownRun(detail)
-          : {
-              ok: false,
-              status: "invalid_response",
-              error: english ? `Dream service returned an unreadable response (${detail}).` : `梦境服务返回了无法读取的响应（${detail}）。`,
-            };
-      }
-      if (!sidecarResult || typeof sidecarResult !== "object" || Array.isArray(sidecarResult)) {
-        const detail = `HTTP ${Number(response?.status) || 0}, invalid response`;
-        return action === "memory:dream:run"
-          ? unknownRun(detail)
-          : {
-              ok: false,
-              status: "invalid_response",
-              error: english ? `Dream service returned an unreadable response (${detail}).` : `梦境服务返回了无法读取的响应（${detail}）。`,
-            };
+      if (jsonReadFailed || !sidecarResult || typeof sidecarResult !== "object" || Array.isArray(sidecarResult)) {
+        const reason = jsonReadFailed ? "invalid JSON" : "invalid response";
+        const detail = `HTTP ${Number(response?.status) || 0}, ${reason}`;
+        return failure("invalid_response", detail, "Dream service returned an unreadable response", "梦境服务返回了无法读取的响应");
       }
       if (!response.ok) {
         const detail = `HTTP ${Number(response?.status) || 0}`;
-        return action === "memory:dream:run"
-          ? unknownRun(detail)
-          : {
-              ok: false,
-              status: "sidecar_error",
-              error: english ? `Dream service request failed (${detail}).` : `梦境服务请求失败（${detail}）。`,
-            };
+        return failure("sidecar_error", detail, "Dream service request failed", "梦境服务请求失败");
       }
       return sidecarResult;
     }
     const actionStr = String(action || "");
     const isReadOnlyHub = Boolean(scheduleTimer) && (
-      HUB_READ_ONLY_ACTIONS.has(actionStr) ||
+      actionStr === "quota:external" ||
       /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(actionStr)
     );
     const monoNow = () => {

@@ -2,6 +2,9 @@
 //!
 //! Subcommands:
 //! - `t3-hub --version` / `-V`
+//! - `t3-hub version`
+//! - `t3-hub assets hash`
+//! - `t3-hub assets export --dest <dir> [--assemble] [--version <v>] [--bridge-file <path> | --bridge-url <url> --bridge-token-stdin]`
 //! - `t3-hub mcp [--project <path> | --project-root <path>] [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]`
 //! - `t3-hub hook session-start [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]`
 //! - `t3-hub hook pre-invocation [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]`
@@ -21,14 +24,26 @@ use adapter::{
     open_vault, resolve_mcp_binding,
 };
 use hook_cmd::{HookKind, run_hook_cli};
+use serde::Deserialize;
 use std::env;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use t3_daemon::{DaemonConfig, HubDaemon, install_signal_handlers, uds_call};
+use t3_control::{BridgeInfo, SUPPORTS_MANUAL_PROBE_GATE};
+use t3_core::SafePathGuard;
+use t3_daemon::{
+    AssembleExportOptions, DaemonConfig, HubDaemon, embedded_assets_summary, embedded_version,
+    export_embedded_assets, install_signal_handlers, uds_call,
+};
 use t3_mcp::McpServer;
+
+const MAX_BRIDGE_FILE_BYTES: u64 = 16 * 1024;
+const MAX_STDIN_BRIDGE_TOKEN_BYTES: usize = 4 * 1024;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -37,6 +52,8 @@ fn main() -> ExitCode {
             println!("t3-hub {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("version") => run_version_cmd(&args[1..]),
+        Some("assets") => run_assets_cmd(&args[1..]),
         Some("--help" | "-h") | None => {
             print_help();
             ExitCode::SUCCESS
@@ -56,8 +73,9 @@ fn main() -> ExitCode {
 
 fn print_help() {
     println!(
-        "t3-hub {} (modules: {}, mcp-tools: {}, memory: {}, mcp: {}, jsonrpc: {})",
+        "t3-hub {} (hud: {}, modules: {}, mcp-tools: {}, memory: {}, mcp: {}, jsonrpc: {})",
         env!("CARGO_PKG_VERSION"),
+        embedded_version(),
         t3_core::MODULES.len(),
         t3_mcp::active_tools().len(),
         t3_memory::CRATE_VERSION,
@@ -66,6 +84,11 @@ fn print_help() {
     );
     println!("Usage:");
     println!("  t3-hub --version | -V");
+    println!("  t3-hub version");
+    println!("  t3-hub assets hash");
+    println!(
+        "  t3-hub assets export --dest <dir> [--assemble] [--version <v>] [--bridge-file <path> | --bridge-url <url> --bridge-token-stdin]"
+    );
     println!(
         "  t3-hub mcp [--project <path> | --project-root <path>] [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]"
     );
@@ -89,6 +112,410 @@ fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, Stri
     args.get(*idx)
         .cloned()
         .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn build_version_payload() -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "version": embedded_version(),
+        "binary": "t3-hub",
+        "capabilities": {
+            "rustMemory": true,
+            "rustDaemon": true,
+            "embeddedAssets": true,
+            "supportsManualAgyProbeGate": SUPPORTS_MANUAL_PROBE_GATE,
+        },
+        "assets": embedded_assets_summary(),
+    })
+}
+
+fn run_version_cmd(args: &[String]) -> ExitCode {
+    if let Some(arg) = args.first() {
+        if matches!(arg.as_str(), "--help" | "-h") && args.len() == 1 {
+            println!("Usage: t3-hub version");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("t3-hub version: unknown argument: {arg}");
+        return ExitCode::from(2);
+    }
+
+    let payload = build_version_payload();
+    match serde_json::to_string(&payload) {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("t3-hub version: failed to serialize output: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn build_assets_hash_payload() -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "version": embedded_version(),
+        "assets": embedded_assets_summary(),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AssetsExportBridgeSource {
+    None,
+    File(PathBuf),
+    UrlWithStdinToken(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AssetsExportCliArgs {
+    Help,
+    Run {
+        dest: PathBuf,
+        assemble: bool,
+        version: Option<String>,
+        bridge_source: AssetsExportBridgeSource,
+    },
+}
+
+#[derive(Deserialize)]
+struct BridgeFilePayload {
+    url: String,
+    token: String,
+}
+
+fn parse_assets_export_args(args: &[String]) -> Result<AssetsExportCliArgs, String> {
+    let mut dest: Option<PathBuf> = None;
+    let mut assemble = false;
+    let mut version: Option<String> = None;
+    let mut bridge_file: Option<PathBuf> = None;
+    let mut bridge_url: Option<String> = None;
+    let mut bridge_token_stdin = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--bridge-token" || arg.starts_with("--bridge-token=") {
+            return Err(
+                "--bridge-token is not supported to avoid exposing secrets in CLI arguments; use --bridge-file <path> or --bridge-token-stdin instead"
+                    .to_owned(),
+            );
+        }
+        match arg {
+            "--dest" => {
+                dest = Some(PathBuf::from(next_arg(args, &mut i, "--dest")?));
+            }
+            "--assemble" => {
+                assemble = true;
+            }
+            "--version" => {
+                version = Some(next_arg(args, &mut i, "--version")?);
+            }
+            "--bridge-file" => {
+                bridge_file = Some(PathBuf::from(next_arg(args, &mut i, "--bridge-file")?));
+            }
+            "--bridge-url" => {
+                bridge_url = Some(next_arg(args, &mut i, "--bridge-url")?);
+            }
+            "--bridge-token-stdin" => {
+                bridge_token_stdin = true;
+            }
+            "--help" | "-h" => return Ok(AssetsExportCliArgs::Help),
+            other => return Err(format!("unknown argument: {other}")),
+        }
+        i += 1;
+    }
+
+    let Some(dest) = dest else {
+        return Err("missing required flag --dest <dir>".to_owned());
+    };
+
+    let bridge_source = match (bridge_file, bridge_url, bridge_token_stdin) {
+        (Some(path), None, false) => {
+            if path.as_os_str().is_empty() {
+                return Err("--bridge-file path must not be empty".to_owned());
+            }
+            AssetsExportBridgeSource::File(path)
+        }
+        (Some(_), _, _) => {
+            return Err(
+                "--bridge-file cannot be combined with --bridge-url or --bridge-token-stdin"
+                    .to_owned(),
+            );
+        }
+        (None, Some(url), true) => AssetsExportBridgeSource::UrlWithStdinToken(url),
+        (None, Some(_), false) => {
+            return Err(
+                "--bridge-url requires --bridge-token-stdin (or use --bridge-file <path>)"
+                    .to_owned(),
+            );
+        }
+        (None, None, true) => {
+            return Err("--bridge-token-stdin requires --bridge-url <url>".to_owned());
+        }
+        (None, None, false) => AssetsExportBridgeSource::None,
+    };
+
+    if !assemble && (version.is_some() || !matches!(bridge_source, AssetsExportBridgeSource::None))
+    {
+        return Err(
+            "--version/--bridge-file/--bridge-url/--bridge-token-stdin require --assemble"
+                .to_owned(),
+        );
+    }
+
+    Ok(AssetsExportCliArgs::Run {
+        dest,
+        assemble,
+        version,
+        bridge_source,
+    })
+}
+
+fn read_bridge_file(path: &Path) -> Result<BridgeInfo, String> {
+    if path.as_os_str().is_empty() {
+        return Err("--bridge-file path must not be empty".to_owned());
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err("--bridge-file path must not contain NUL bytes".to_owned());
+    }
+    if path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return Err(format!(
+            "--bridge-file path must not contain parent traversal ('..'): {}",
+            path.display()
+        ));
+    }
+
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        let cwd = env::current_dir()
+            .and_then(fs::canonicalize)
+            .map_err(|err| format!("failed to resolve current directory: {err}"))?;
+        cwd.join(path)
+    };
+
+    let Some(parent) = abs_path.parent() else {
+        return Err(format!(
+            "--bridge-file must include a parent directory: {}",
+            path.display()
+        ));
+    };
+    let Some(file_name) = abs_path.file_name() else {
+        return Err(format!(
+            "--bridge-file must include a filename: {}",
+            path.display()
+        ));
+    };
+
+    let guard = SafePathGuard::open_existing_dir_no_follow(parent)
+        .map_err(|err| format!("failed to open --bridge-file directory safely: {err}"))?;
+    let file = guard
+        .open_regular_nofollow(Path::new(file_name))
+        .map_err(|err| format!("failed to open --bridge-file safely: {err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("failed to inspect --bridge-file metadata: {err}"))?;
+
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "--bridge-file must have 0600 permissions (found {mode:04o}): {}",
+                path.display()
+            ));
+        }
+    }
+
+    if meta.len() > MAX_BRIDGE_FILE_BYTES {
+        return Err(format!(
+            "--bridge-file exceeds maximum size of {MAX_BRIDGE_FILE_BYTES} bytes"
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_BRIDGE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("failed to read --bridge-file: {err}"))?;
+    if bytes.len() as u64 > MAX_BRIDGE_FILE_BYTES {
+        return Err(format!(
+            "--bridge-file exceeds maximum size of {MAX_BRIDGE_FILE_BYTES} bytes"
+        ));
+    }
+
+    let payload: BridgeFilePayload = serde_json::from_slice(&bytes)
+        .map_err(|err| format!("invalid JSON in --bridge-file (expected {{url, token}}): {err}"))?;
+    let url = payload.url.trim();
+    let token = payload.token.trim();
+    if url.is_empty() || token.is_empty() {
+        return Err("--bridge-file must contain non-empty url and token fields".to_owned());
+    }
+    if token.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return Err("--bridge-file token must not contain control characters".to_owned());
+    }
+
+    Ok(BridgeInfo {
+        url: url.to_owned(),
+        token: token.to_owned(),
+    })
+}
+
+fn read_bridge_token_from_reader<R: BufRead>(reader: &mut R) -> Result<String, String> {
+    let mut line = String::new();
+    reader
+        .take((MAX_STDIN_BRIDGE_TOKEN_BYTES + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|err| format!("failed to read bridge token from stdin: {err}"))?;
+    if line.len() > MAX_STDIN_BRIDGE_TOKEN_BYTES {
+        return Err(format!(
+            "bridge token from stdin exceeds maximum length of {MAX_STDIN_BRIDGE_TOKEN_BYTES} bytes"
+        ));
+    }
+    let token = line.trim_end_matches(['\r', '\n']).trim();
+    if token.is_empty() {
+        return Err("bridge token from stdin must not be empty".to_owned());
+    }
+    if token.bytes().any(|b| b <= 0x1F || b == 0x7F) {
+        return Err("bridge token from stdin must not contain control characters".to_owned());
+    }
+    Ok(token.to_owned())
+}
+
+fn resolve_assets_export_options<R: BufRead>(
+    assemble: bool,
+    version: Option<String>,
+    bridge_source: &AssetsExportBridgeSource,
+    stdin_reader: &mut R,
+) -> Result<Option<AssembleExportOptions>, String> {
+    if !assemble {
+        return Ok(None);
+    }
+
+    let bridge = match bridge_source {
+        AssetsExportBridgeSource::None => None,
+        AssetsExportBridgeSource::File(path) => Some(read_bridge_file(path)?),
+        AssetsExportBridgeSource::UrlWithStdinToken(url) => {
+            let token = read_bridge_token_from_reader(stdin_reader)?;
+            Some(BridgeInfo {
+                url: url.clone(),
+                token,
+            })
+        }
+    };
+
+    Ok(Some(AssembleExportOptions { version, bridge }))
+}
+
+fn run_assets_cmd(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("hash") => run_assets_hash_cmd(&args[1..]),
+        Some("export") => run_assets_export_cmd(&args[1..]),
+        Some("--help" | "-h") => {
+            println!("Usage:");
+            println!("  t3-hub assets hash");
+            println!(
+                "  t3-hub assets export --dest <dir> [--assemble] [--version <v>] [--bridge-file <path> | --bridge-url <url> --bridge-token-stdin]"
+            );
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("t3-hub assets: missing subcommand (expected hash|export)");
+            ExitCode::from(2)
+        }
+        Some(other) => {
+            eprintln!("t3-hub assets: unknown subcommand: {other}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_assets_hash_cmd(args: &[String]) -> ExitCode {
+    if let Some(arg) = args.first() {
+        if matches!(arg.as_str(), "--help" | "-h") && args.len() == 1 {
+            println!("Usage: t3-hub assets hash");
+            return ExitCode::SUCCESS;
+        }
+        eprintln!("t3-hub assets hash: unknown argument: {arg}");
+        return ExitCode::from(2);
+    }
+
+    let payload = build_assets_hash_payload();
+    match serde_json::to_string(&payload) {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("t3-hub assets hash: failed to serialize output: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_assets_export_cmd(args: &[String]) -> ExitCode {
+    let parsed = match parse_assets_export_args(args) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("t3-hub assets export: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let (dest, assemble, version, bridge_source) = match parsed {
+        AssetsExportCliArgs::Help => {
+            println!(
+                "Usage: t3-hub assets export --dest <dir> [--assemble] [--version <v>] [--bridge-file <path> | --bridge-url <url> --bridge-token-stdin]"
+            );
+            return ExitCode::SUCCESS;
+        }
+        AssetsExportCliArgs::Run {
+            dest,
+            assemble,
+            version,
+            bridge_source,
+        } => (dest, assemble, version, bridge_source),
+    };
+
+    let stdin = io::stdin();
+    let mut stdin_lock = stdin.lock();
+    let assemble_opts =
+        match resolve_assets_export_options(assemble, version, &bridge_source, &mut stdin_lock) {
+            Ok(opts) => opts,
+            Err(err) => {
+                eprintln!("t3-hub assets export: {err}");
+                return ExitCode::from(2);
+            }
+        };
+
+    match export_embedded_assets(&dest, assemble_opts.as_ref()) {
+        Ok(report) => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "destDir": report.dest_dir,
+                "version": report.version,
+                "assembled": report.assembled,
+                "files": report.files,
+            });
+            match serde_json::to_string(&payload) {
+                Ok(line) => {
+                    println!("{line}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("t3-hub assets export: failed to serialize output: {err}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("t3-hub assets export: {err}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn run_mcp_cmd(args: &[String]) -> ExitCode {
@@ -1035,6 +1462,201 @@ mod tests {
         assert_eq!(report["count"], 16);
         assert_eq!(report["dim"], 64);
         assert_eq!(report["hybridSearch"]["indexedVectors"], 16);
+        Ok(())
+    }
+
+    #[test]
+    fn version_and_assets_cli_commands_roundtrip_and_guard_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ver = build_version_payload();
+        assert_eq!(ver["ok"], true);
+        assert_eq!(ver["binary"], "t3-hub");
+        assert_eq!(ver["version"], embedded_version());
+        assert_eq!(ver["capabilities"]["rustMemory"], true);
+        assert_eq!(ver["capabilities"]["rustDaemon"], true);
+        assert_eq!(ver["capabilities"]["embeddedAssets"], true);
+        assert_eq!(ver["capabilities"]["supportsManualAgyProbeGate"], true);
+        assert_eq!(ver["assets"].as_array().map(Vec::len), Some(4));
+
+        let hash_payload = build_assets_hash_payload();
+        assert_eq!(hash_payload["ok"], true);
+        assert_eq!(hash_payload["version"], embedded_version());
+        assert_eq!(hash_payload["assets"], ver["assets"]);
+
+        // Argument validation: missing --dest, plaintext --bridge-token rejected, half-specified
+        // bridge, conflicting bridge flags, and missing --assemble.
+        assert!(parse_assets_export_args(&[]).is_err());
+
+        let rejected_plaintext = parse_assets_export_args(&[
+            "--dest".to_owned(),
+            "/tmp/x".to_owned(),
+            "--assemble".to_owned(),
+            "--bridge-url".to_owned(),
+            "http://127.0.0.1:41234".to_owned(),
+            "--bridge-token".to_owned(),
+            "leaked-secret".to_owned(),
+        ]);
+        let Err(plaintext_err) = rejected_plaintext else {
+            return Err("expected --bridge-token to be rejected".into());
+        };
+        assert!(plaintext_err.contains("--bridge-file"));
+        assert!(plaintext_err.contains("--bridge-token-stdin"));
+
+        let rejected_eq = parse_assets_export_args(&[
+            "--dest".to_owned(),
+            "/tmp/x".to_owned(),
+            "--assemble".to_owned(),
+            "--bridge-token=leaked-secret".to_owned(),
+        ]);
+        assert!(rejected_eq.is_err());
+
+        assert!(
+            parse_assets_export_args(&[
+                "--dest".to_owned(),
+                "/tmp/x".to_owned(),
+                "--assemble".to_owned(),
+                "--bridge-url".to_owned(),
+                "http://127.0.0.1:41234".to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_assets_export_args(&[
+                "--dest".to_owned(),
+                "/tmp/x".to_owned(),
+                "--assemble".to_owned(),
+                "--bridge-token-stdin".to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_assets_export_args(&[
+                "--dest".to_owned(),
+                "/tmp/x".to_owned(),
+                "--assemble".to_owned(),
+                "--bridge-file".to_owned(),
+                "/tmp/bridge.json".to_owned(),
+                "--bridge-url".to_owned(),
+                "http://127.0.0.1:41234".to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_assets_export_args(&[
+                "--dest".to_owned(),
+                "/tmp/x".to_owned(),
+                "--version".to_owned(),
+                "2.0.0".to_owned(),
+            ])
+            .is_err()
+        );
+
+        let root = TestDir::new("assets-cli")?;
+
+        // 1. --bridge-file (0600 JSON { url, token }) assembles cleanly.
+        let bridge_json_path = root.0.join("hub-bridge.json");
+        let root_guard = SafePathGuard::new(&root.0)?;
+        root_guard.atomic_write_0600(
+            Path::new("hub-bridge.json"),
+            br#"{"url":"http://127.0.0.1:45678","token":"filetoken01234567","pid":1234}"#,
+        )?;
+
+        let dest_from_file = root.0.join("exported-from-file");
+        let parsed_file = parse_assets_export_args(&[
+            "--dest".to_owned(),
+            dest_from_file.to_string_lossy().into_owned(),
+            "--assemble".to_owned(),
+            "--version".to_owned(),
+            "2.3.4".to_owned(),
+            "--bridge-file".to_owned(),
+            bridge_json_path.to_string_lossy().into_owned(),
+        ])
+        .map_err(std::io::Error::other)?;
+        let AssetsExportCliArgs::Run {
+            dest: parsed_dest,
+            assemble,
+            version,
+            bridge_source,
+        } = parsed_file
+        else {
+            return Err("expected Run variant for --bridge-file".into());
+        };
+        let mut empty_stdin = Cursor::new(Vec::<u8>::new());
+        let file_opts =
+            resolve_assets_export_options(assemble, version, &bridge_source, &mut empty_stdin)
+                .map_err(std::io::Error::other)?;
+        let report_file = export_embedded_assets(&parsed_dest, file_opts.as_ref())?;
+        assert!(report_file.assembled);
+        assert_eq!(report_file.version, "2.3.4");
+        assert_eq!(report_file.files.len(), 6);
+        assert_eq!(
+            t3_control::read_installed_version(&parsed_dest).as_deref(),
+            Some("2.3.4")
+        );
+        let file_renderer = fs::read_to_string(parsed_dest.join("renderer-ui.js"))?;
+        assert!(file_renderer.contains("http://127.0.0.1:45678"));
+        assert!(file_renderer.contains("filetoken01234567"));
+
+        // Non-0600 permissions and symlink --bridge-file must be rejected on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let loose_bridge = root.0.join("loose-bridge.json");
+            fs::write(
+                &loose_bridge,
+                br#"{"url":"http://127.0.0.1:45678","token":"loosetoken012345"}"#,
+            )?;
+            fs::set_permissions(&loose_bridge, fs::Permissions::from_mode(0o644))?;
+            assert!(read_bridge_file(&loose_bridge).is_err());
+
+            let sym_bridge = root.0.join("sym-bridge.json");
+            symlink(&bridge_json_path, &sym_bridge)?;
+            assert!(read_bridge_file(&sym_bridge).is_err());
+        }
+
+        // 2. --bridge-url + --bridge-token-stdin assembles cleanly from single-line stdin.
+        let dest_from_stdin = root.0.join("exported-from-stdin");
+        let parsed_stdin = parse_assets_export_args(&[
+            "--dest".to_owned(),
+            dest_from_stdin.to_string_lossy().into_owned(),
+            "--assemble".to_owned(),
+            "--version".to_owned(),
+            "2.3.5".to_owned(),
+            "--bridge-url".to_owned(),
+            "http://127.0.0.1:45679".to_owned(),
+            "--bridge-token-stdin".to_owned(),
+        ])
+        .map_err(std::io::Error::other)?;
+        let AssetsExportCliArgs::Run {
+            dest: stdin_dest,
+            assemble: stdin_assemble,
+            version: stdin_version,
+            bridge_source: stdin_bridge_source,
+        } = parsed_stdin
+        else {
+            return Err("expected Run variant for --bridge-token-stdin".into());
+        };
+        let mut token_stdin = Cursor::new(b"stdintoken98765432\nignored-second-line\n".to_vec());
+        let stdin_opts = resolve_assets_export_options(
+            stdin_assemble,
+            stdin_version,
+            &stdin_bridge_source,
+            &mut token_stdin,
+        )
+        .map_err(std::io::Error::other)?;
+        let report_stdin = export_embedded_assets(&stdin_dest, stdin_opts.as_ref())?;
+        assert!(report_stdin.assembled);
+        assert_eq!(report_stdin.version, "2.3.5");
+        assert_eq!(report_stdin.files.len(), 6);
+        let stdin_renderer = fs::read_to_string(stdin_dest.join("renderer-ui.js"))?;
+        assert!(stdin_renderer.contains("http://127.0.0.1:45679"));
+        assert!(stdin_renderer.contains("stdintoken98765432"));
+        assert!(!stdin_renderer.contains("ignored-second-line"));
+
+        // Empty stdin token must fail.
+        let mut blank_stdin = Cursor::new(b"   \n".to_vec());
+        assert!(read_bridge_token_from_reader(&mut blank_stdin).is_err());
+
         Ok(())
     }
 }

@@ -1,12 +1,18 @@
 //! Single-instance Sync-First UDS (`0600`) + loopback HTTP/1.1 + SSE daemon (`t3-hub daemon`)
 //! unifying all active T3 Hub backend domains and sidecar bridge functionality.
 
+pub mod assets;
 pub mod auth;
 pub mod daemon;
 pub mod http_server;
 pub mod router;
 pub mod uds_server;
 
+pub use assets::{
+    AssembleExportOptions, EmbeddedAssetInfo, ExportedAssetsReport, embedded_assets_summary,
+    embedded_drawer_script, embedded_drawer_script_sha256, embedded_memory_plugin_manifest,
+    embedded_memory_plugin_ui, embedded_renderer_base, embedded_version, export_embedded_assets,
+};
 pub use auth::{
     EXACT_T3_ORIGINS, OriginPolicy, TOKEN_HEX_LEN, constant_time_eq, generate_token,
     normalize_desktop_origin, normalize_loopback_origin, verify_token,

@@ -1461,21 +1461,17 @@ fn verify_git_repo(repo_path: &Path) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-/// Executes a hardened, read-only `git` subprocess in `repo_dir` with strict timeout and
-/// stdout/stderr byte limits.
-///
-/// Forces `--no-optional-locks`, disables `core.fsmonitor`, `diff.external`, `core.textconv`,
-/// and `core.hooksPath`, passes `--no-ext-diff` / `--no-textconv` for `diff`/`log`/`show`,
-/// closes stdin, sets `GIT_TERMINAL_PROMPT=0` and `GIT_OPTIONAL_LOCKS=0`, and kills + reaps
-/// the child process immediately on timeout or output-limit overflow.
-pub fn run_git_bounded(
-    repo_dir: &Path,
-    args: &[&str],
-    timeout: Duration,
-    max_stdout_bytes: usize,
-    max_stderr_bytes: usize,
-) -> Result<String, String> {
+const GIT_ALLOWED_PASSTHROUGH_ENV_VARS: [&str; 6] =
+    ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"];
+
+fn build_git_command(repo_dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
+    cmd.env_clear();
+    for var in GIT_ALLOWED_PASSTHROUGH_ENV_VARS {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
     cmd.arg("--no-optional-locks")
         .arg("-c")
         .arg("core.fsmonitor=false")
@@ -1488,7 +1484,8 @@ pub fn run_git_bounded(
         .current_dir(repo_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_EXTERNAL_DIFF");
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
 
     if let Some((&subcmd, rest)) = args.split_first() {
         cmd.arg(subcmd);
@@ -1498,6 +1495,27 @@ pub fn run_git_bounded(
         cmd.args(rest);
     }
 
+    cmd
+}
+
+/// Executes a hardened, read-only `git` subprocess in `repo_dir` with strict timeout and
+/// stdout/stderr byte limits.
+///
+/// Clears the inherited environment (`env_clear()`), passes through only the minimal
+/// whitelist (`PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`), pins
+/// `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_CONFIG_NOSYSTEM=1`, and
+/// `GIT_CONFIG_GLOBAL=/dev/null`, forces `--no-optional-locks`, disables `core.fsmonitor`,
+/// `diff.external`, `core.textconv`, and `core.hooksPath`, passes `--no-ext-diff` /
+/// `--no-textconv` for `diff`/`log`/`show`, closes stdin, and kills + reaps the child
+/// process immediately on timeout or output-limit overflow.
+pub fn run_git_bounded(
+    repo_dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<String, String> {
+    let cmd = build_git_command(repo_dir, args);
     run_command_bounded(cmd, timeout, max_stdout_bytes, max_stderr_bytes)
 }
 
@@ -2552,5 +2570,281 @@ mod tests {
 
         let _ = fs::remove_dir_all(&repo);
         Ok(())
+    }
+
+    #[test]
+    fn git_graph_ignores_external_git_dir_env_hijack() -> T3Result<()> {
+        // Child branch: runs with GIT_DIR / GIT_WORK_TREE poisoned in the process environment.
+        if let Some(target_os) = std::env::var_os("T3_GIT_DIR_HIJACK_TARGET") {
+            let target_repo = PathBuf::from(target_os);
+            assert!(
+                std::env::var_os("GIT_DIR").is_some(),
+                "child process must have GIT_DIR set"
+            );
+
+            // Prove that an unhardened `git` subprocess IS hijacked by ambient GIT_DIR.
+            let raw_out = Command::new("git")
+                .args(["log", "-1", "--format=%s"])
+                .current_dir(&target_repo)
+                .output()?;
+            assert!(raw_out.status.success());
+            let raw_subject = String::from_utf8_lossy(&raw_out.stdout).trim().to_owned();
+            assert_eq!(raw_subject, "decoy-repo-commit");
+
+            // Hardened `get_git_graph` must scrub GIT_DIR / GIT_WORK_TREE and read target_repo.
+            let graph = get_git_graph(&target_repo, 50);
+            assert!(graph.ok, "get_git_graph failed: {:?}", graph.error);
+            assert_eq!(graph.current_branch.as_deref(), Some("main"));
+            assert_eq!(graph.commits.len(), 1);
+            assert_eq!(graph.commits[0].subject, "target-repo-only-commit");
+            return Ok(());
+        }
+
+        // Verify command builder uses a strict env_clear() whitelist rather than a blacklist.
+        let target_repo = unique_temp_repo("env-target");
+        let decoy_repo = unique_temp_repo("env-decoy");
+        fs::create_dir_all(&target_repo)?;
+        fs::create_dir_all(&decoy_repo)?;
+
+        let cleanup = || {
+            let _ = fs::remove_dir_all(&target_repo);
+            let _ = fs::remove_dir_all(&decoy_repo);
+        };
+
+        let setup_res: T3Result<()> = (|| {
+            let cmd = build_git_command(&target_repo, &["status"]);
+            let env_map: HashMap<String, Option<String>> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            let fixed_git_envs = [
+                ("GIT_TERMINAL_PROMPT", "0"),
+                ("GIT_OPTIONAL_LOCKS", "0"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ];
+            for (var, expected) in fixed_git_envs {
+                assert_eq!(
+                    env_map.get(var).and_then(|v| v.as_deref()),
+                    Some(expected),
+                    "expected build_git_command to pin {var}={expected}"
+                );
+            }
+            for key in env_map.keys() {
+                let allowed = GIT_ALLOWED_PASSTHROUGH_ENV_VARS.contains(&key.as_str())
+                    || fixed_git_envs.iter().any(|(k, _)| k == &key.as_str());
+                assert!(
+                    allowed,
+                    "unexpected non-whitelisted env var in build_git_command: {key}"
+                );
+            }
+            for blocked in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_TRACE",
+                "GIT_TRACE2_EVENT",
+                "GIT_SHALLOW_FILE",
+                "GIT_EXTERNAL_DIFF",
+                "GIT_CONFIG_PARAMETERS",
+            ] {
+                assert!(
+                    !env_map.contains_key(blocked),
+                    "blocked env var {blocked} must not be present in whitelisted Command"
+                );
+            }
+
+            git_ok(&target_repo, &["init", "-b", "main"])?;
+            fs::write(target_repo.join("target.txt"), "target\n")?;
+            git_ok(&target_repo, &["add", "."])?;
+            git_ok(&target_repo, &["commit", "-m", "target-repo-only-commit"])?;
+
+            git_ok(&decoy_repo, &["init", "-b", "decoy-branch"])?;
+            fs::write(decoy_repo.join("decoy.txt"), "decoy\n")?;
+            git_ok(&decoy_repo, &["add", "."])?;
+            git_ok(&decoy_repo, &["commit", "-m", "decoy-repo-commit"])?;
+
+            let exe = std::env::current_exe()?;
+            let child_out = Command::new(exe)
+                .args([
+                    "--exact",
+                    "git_graph::tests::git_graph_ignores_external_git_dir_env_hijack",
+                    "--nocapture",
+                ])
+                .env("T3_GIT_DIR_HIJACK_TARGET", &target_repo)
+                .env("GIT_DIR", decoy_repo.join(".git"))
+                .env("GIT_WORK_TREE", &decoy_repo)
+                .env("GIT_CONFIG_PARAMETERS", "'diff.external=false'")
+                .output()?;
+
+            let stdout = String::from_utf8_lossy(&child_out.stdout);
+            let stderr = String::from_utf8_lossy(&child_out.stderr);
+            assert!(
+                child_out.status.success(),
+                "child hijack test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "expected child test to execute exactly 1 test, stdout:\n{stdout}"
+            );
+            Ok(())
+        })();
+
+        cleanup();
+        setup_res
+    }
+
+    #[test]
+    fn git_graph_and_branch_diff_block_git_trace_and_shallow_file_env_injection() -> T3Result<()> {
+        // Child branch: runs with GIT_TRACE, GIT_TRACE2_EVENT, and GIT_SHALLOW_FILE poisoned.
+        if let Some(target_os) = std::env::var_os("T3_GIT_WHITELIST_TARGET") {
+            let target_repo = PathBuf::from(target_os);
+            let trace_file = PathBuf::from(
+                std::env::var_os("T3_GIT_WHITELIST_TRACE")
+                    .ok_or_else(|| T3Error::Other("missing trace env path".to_owned()))?,
+            );
+            let trace2_file = PathBuf::from(
+                std::env::var_os("T3_GIT_WHITELIST_TRACE2")
+                    .ok_or_else(|| T3Error::Other("missing trace2 env path".to_owned()))?,
+            );
+            assert!(
+                std::env::var_os("GIT_TRACE").is_some()
+                    && std::env::var_os("GIT_TRACE2_EVENT").is_some()
+                    && std::env::var_os("GIT_SHALLOW_FILE").is_some(),
+                "child process must have poisoned GIT_TRACE, GIT_TRACE2_EVENT, and GIT_SHALLOW_FILE"
+            );
+
+            // 1. Hardened `get_git_graph` must NOT create trace files and must return all 4 commits.
+            let graph = get_git_graph(&target_repo, 50);
+            assert!(graph.ok, "get_git_graph failed: {:?}", graph.error);
+            assert_eq!(
+                graph.commits.len(),
+                4,
+                "GIT_SHALLOW_FILE must not truncate graph commit history"
+            );
+            assert!(
+                !trace_file.exists(),
+                "GIT_TRACE file must not be created by get_git_graph"
+            );
+            assert!(
+                !trace2_file.exists(),
+                "GIT_TRACE2_EVENT file must not be created by get_git_graph"
+            );
+
+            // 2. Hardened `get_branch_diff_detail` must NOT create trace files and must diff cleanly.
+            let detail = get_branch_diff_detail(&BranchDiffDetailRequest {
+                repo_path: target_repo.clone(),
+                base_ref: "main".to_owned(),
+            });
+            assert!(
+                detail.ok,
+                "get_branch_diff_detail failed: {:?}",
+                detail.error
+            );
+            assert_eq!(detail.files.len(), 1);
+            assert_eq!(detail.files[0].path, "src/app.js");
+            assert!(
+                !trace_file.exists(),
+                "GIT_TRACE file must not be created by get_branch_diff_detail"
+            );
+            assert!(
+                !trace2_file.exists(),
+                "GIT_TRACE2_EVENT file must not be created by get_branch_diff_detail"
+            );
+
+            // 3. Negative control: prove an unhardened `git` subprocess IS affected by all three vars.
+            let raw_out = Command::new("git")
+                .args(["rev-list", "--count", "HEAD"])
+                .current_dir(&target_repo)
+                .output()?;
+            assert!(raw_out.status.success());
+            let raw_count = String::from_utf8_lossy(&raw_out.stdout).trim().to_owned();
+            assert_eq!(
+                raw_count, "1",
+                "unhardened git should see shallow truncation to 1 commit"
+            );
+            assert!(
+                trace_file.exists(),
+                "unhardened git should create GIT_TRACE file"
+            );
+            assert!(
+                trace2_file.exists(),
+                "unhardened git should create GIT_TRACE2_EVENT file"
+            );
+            return Ok(());
+        }
+
+        let sandbox = unique_temp_repo("trace-shallow");
+        let repo = sandbox.join("repo");
+        let trace_file = sandbox.join("evil.trace");
+        let trace2_file = sandbox.join("evil.trace2");
+        let shallow_file = sandbox.join("evil.shallow");
+        fs::create_dir_all(&repo)?;
+
+        let cleanup = || {
+            let _ = fs::remove_dir_all(&sandbox);
+        };
+
+        let run_res: T3Result<()> = (|| {
+            git_ok(&repo, &["init", "-b", "main"])?;
+            fs::create_dir_all(repo.join("src"))?;
+
+            for idx in 1..=3u8 {
+                fs::write(
+                    repo.join("src/app.js"),
+                    format!("export const v = {idx};\n"),
+                )?;
+                git_ok(&repo, &["add", "."])?;
+                git_ok(&repo, &["commit", "-m", &format!("main commit {idx}")])?;
+            }
+
+            git_ok(&repo, &["checkout", "-b", "feat/whitelist"])?;
+            fs::write(repo.join("src/app.js"), "export const v = 4;\n")?;
+            git_ok(&repo, &["add", "."])?;
+            git_ok(&repo, &["commit", "-m", "feat commit 4"])?;
+
+            let head_out = Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&repo)
+                .output()?;
+            assert!(head_out.status.success());
+            let head_sha = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
+            assert_eq!(head_sha.len(), 40);
+            fs::write(&shallow_file, format!("{head_sha}\n"))?;
+
+            let exe = std::env::current_exe()?;
+            let child_out = Command::new(exe)
+                .args([
+                    "--exact",
+                    "git_graph::tests::git_graph_and_branch_diff_block_git_trace_and_shallow_file_env_injection",
+                    "--nocapture",
+                ])
+                .env("T3_GIT_WHITELIST_TARGET", &repo)
+                .env("T3_GIT_WHITELIST_TRACE", &trace_file)
+                .env("T3_GIT_WHITELIST_TRACE2", &trace2_file)
+                .env("GIT_TRACE", &trace_file)
+                .env("GIT_TRACE2_EVENT", &trace2_file)
+                .env("GIT_SHALLOW_FILE", &shallow_file)
+                .output()?;
+
+            let stdout = String::from_utf8_lossy(&child_out.stdout);
+            let stderr = String::from_utf8_lossy(&child_out.stderr);
+            assert!(
+                child_out.status.success(),
+                "child whitelist test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "expected child test to execute exactly 1 test, stdout:\n{stdout}"
+            );
+            Ok(())
+        })();
+
+        cleanup();
+        run_res
     }
 }

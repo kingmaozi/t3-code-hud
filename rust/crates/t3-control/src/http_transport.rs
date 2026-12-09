@@ -500,13 +500,30 @@ fn parse_status_line(line: &str) -> T3Result<(u16, &str)> {
     Ok((status, reason))
 }
 
+/// Proxy environment variables removed before spawning `curl` unless
+/// [`CurlStdinTransport::with_allow_env_proxy`] is explicitly enabled.
+pub const PROXY_ENV_VARS: [&str; 8] = [
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
+
 /// Production [`HttpTransport`] backed by `curl --config -` over stdin.
 ///
 /// Guarantees that URLs, API keys, Bearer tokens, headers, and request bodies
-/// are never passed on the command line (`argv`).
+/// are never passed on the command line (`argv`), and strips ambient proxy
+/// environment variables by default (`allow_env_proxy = false`) to match Node
+/// `fetch` semantics and prevent credential headers from unexpectedly traversing
+/// shell proxies.
 #[derive(Debug, Clone)]
 pub struct CurlStdinTransport {
     curl_bin: String,
+    allow_env_proxy: bool,
 }
 
 impl Default for CurlStdinTransport {
@@ -516,20 +533,52 @@ impl Default for CurlStdinTransport {
 }
 
 impl CurlStdinTransport {
-    /// Creates a transport using `/usr/bin/curl`.
+    /// Creates a transport using `/usr/bin/curl` with ambient proxy env vars stripped.
     #[must_use]
     pub fn new() -> Self {
         Self {
             curl_bin: "/usr/bin/curl".to_owned(),
+            allow_env_proxy: false,
         }
     }
 
-    /// Creates a transport pointing to an explicit `curl` binary path.
+    /// Creates a transport pointing to an explicit `curl` binary path with ambient
+    /// proxy env vars stripped by default.
     #[must_use]
     pub fn with_binary(curl_bin: impl Into<String>) -> Self {
         Self {
             curl_bin: curl_bin.into(),
+            allow_env_proxy: false,
         }
+    }
+
+    /// Controls whether ambient proxy environment variables (`http_proxy`,
+    /// `https_proxy`, `all_proxy`, `no_proxy` and uppercase variants) are
+    /// inherited by the `curl` subprocess (default: `false`).
+    #[must_use]
+    pub const fn with_allow_env_proxy(mut self, allow_env_proxy: bool) -> Self {
+        self.allow_env_proxy = allow_env_proxy;
+        self
+    }
+
+    /// Returns `true` if ambient proxy environment variables are allowed for `curl`.
+    #[must_use]
+    pub const fn allow_env_proxy(&self) -> bool {
+        self.allow_env_proxy
+    }
+
+    fn build_command(&self, inv: &CurlInvocation) -> Command {
+        let mut cmd = Command::new(&self.curl_bin);
+        cmd.args(&inv.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !self.allow_env_proxy {
+            for var in PROXY_ENV_VARS {
+                cmd.env_remove(var);
+            }
+        }
+        cmd
     }
 }
 
@@ -537,12 +586,7 @@ impl HttpTransport for CurlStdinTransport {
     fn request(&self, req: &HttpRequest) -> T3Result<HttpResponse> {
         const HEADER_HEADROOM_BYTES: usize = 64 * 1024;
         let inv = build_curl_invocation(req)?;
-        let mut child = Command::new(&self.curl_bin)
-            .args(&inv.args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut child = self.build_command(&inv).spawn()?;
 
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(&inv.stdin_config)?;
@@ -754,6 +798,149 @@ mod tests {
         let resp3 = parse_curl_include_response(regular_body, 1024)?;
         assert_eq!(resp3.status, 200);
         assert_eq!(resp3.body, b"HTTP/1.1 500 Fake\r\n\r\nbody");
+        Ok(())
+    }
+
+    #[test]
+    fn curl_transport_scrubs_proxy_env_vars_by_default_and_allows_opt_in() -> T3Result<()> {
+        let req = HttpRequest::get(
+            "https://example.com/status",
+            Duration::from_secs(3),
+            64 * 1024,
+        );
+
+        // Child branch: runs with all 8 proxy env vars set in the process environment.
+        #[cfg(unix)]
+        if let Some(script_os) = std::env::var_os("T3_CURL_PROXY_TEST_SCRIPT") {
+            let script = script_os.to_string_lossy().into_owned();
+            let scrubbed_transport = CurlStdinTransport::with_binary(&script);
+            assert!(!scrubbed_transport.allow_env_proxy());
+            let scrubbed_resp = scrubbed_transport.request(&req)?;
+            assert_eq!(scrubbed_resp.status, 200);
+            let scrubbed_body = scrubbed_resp.text()?;
+            for var in PROXY_ENV_VARS {
+                let expected_line = format!("{var}=");
+                assert!(
+                    scrubbed_body.lines().any(|line| line == expected_line),
+                    "expected {var} to be scrubbed, got:\n{scrubbed_body}"
+                );
+            }
+
+            let passthrough_transport =
+                CurlStdinTransport::with_binary(&script).with_allow_env_proxy(true);
+            assert!(passthrough_transport.allow_env_proxy());
+            let passthrough_resp = passthrough_transport.request(&req)?;
+            assert_eq!(passthrough_resp.status, 200);
+            let passthrough_body = passthrough_resp.text()?;
+            for var in PROXY_ENV_VARS {
+                let expected_line = format!("{var}=proxy-val-{var}");
+                assert!(
+                    passthrough_body.lines().any(|line| line == expected_line),
+                    "expected {var} to pass through when allow_env_proxy=true, got:\n{passthrough_body}"
+                );
+            }
+            return Ok(());
+        }
+
+        let inv = build_curl_invocation(&req)?;
+
+        // Default transport strips all 8 proxy env vars from the constructed Command.
+        let default_transport = CurlStdinTransport::new();
+        assert!(!default_transport.allow_env_proxy());
+        assert!(!CurlStdinTransport::default().allow_env_proxy());
+        let scrubbed_envs: std::collections::HashMap<String, Option<String>> = default_transport
+            .build_command(&inv)
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for var in PROXY_ENV_VARS {
+            assert_eq!(
+                scrubbed_envs.get(var),
+                Some(&None),
+                "expected default CurlStdinTransport to env_remove({var})"
+            );
+        }
+
+        // Opt-in transport preserves ambient proxy env vars.
+        let opt_in_transport = CurlStdinTransport::new().with_allow_env_proxy(true);
+        assert!(opt_in_transport.allow_env_proxy());
+        let opt_in_envs: std::collections::HashMap<String, Option<String>> = opt_in_transport
+            .build_command(&inv)
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for var in PROXY_ENV_VARS {
+            assert!(
+                !opt_in_envs.contains_key(var),
+                "expected opt-in CurlStdinTransport not to scrub {var}"
+            );
+        }
+
+        // End-to-end spawn verification with a fake curl script on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir()
+                .join(format!("t3-ctrl-proxy-test-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir)?;
+            let script_path = dir.join("fake-curl.sh");
+            let script_body = concat!(
+                "#!/bin/sh\n",
+                "cat >/dev/null\n",
+                "printf 'HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\n\\r\\n'\n",
+                "printf 'http_proxy=%s\\n' \"$http_proxy\"\n",
+                "printf 'https_proxy=%s\\n' \"$https_proxy\"\n",
+                "printf 'all_proxy=%s\\n' \"$all_proxy\"\n",
+                "printf 'HTTP_PROXY=%s\\n' \"$HTTP_PROXY\"\n",
+                "printf 'HTTPS_PROXY=%s\\n' \"$HTTPS_PROXY\"\n",
+                "printf 'ALL_PROXY=%s\\n' \"$ALL_PROXY\"\n",
+                "printf 'no_proxy=%s\\n' \"$no_proxy\"\n",
+                "printf 'NO_PROXY=%s\\n' \"$NO_PROXY\"\n",
+            );
+            std::fs::write(&script_path, script_body)?;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))?;
+
+            let exe = std::env::current_exe()?;
+            let mut cmd = Command::new(exe);
+            cmd.args([
+                "--exact",
+                "http_transport::tests::curl_transport_scrubs_proxy_env_vars_by_default_and_allows_opt_in",
+                "--nocapture",
+            ])
+            .env("T3_CURL_PROXY_TEST_SCRIPT", &script_path);
+            for var in PROXY_ENV_VARS {
+                cmd.env(var, format!("proxy-val-{var}"));
+            }
+            let child_out = cmd.output()?;
+            let _ = std::fs::remove_dir_all(&dir);
+
+            let stdout = String::from_utf8_lossy(&child_out.stdout);
+            let stderr = String::from_utf8_lossy(&child_out.stderr);
+            assert!(
+                child_out.status.success(),
+                "child proxy test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "expected child test to run 1 test, stdout:\n{stdout}"
+            );
+        }
+
         Ok(())
     }
 }

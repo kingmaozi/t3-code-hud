@@ -44,6 +44,21 @@ resolve_t3_app() {
 }
 
 cmd="${1:-launch}"
+case "$cmd" in
+  rust|daemon|bench|version)
+    native_bin="$HOME/.t3/bin/t3-hub"
+    if [[ ! -f "$native_bin" || ! -x "$native_bin" ]]; then
+      echo "[t3-hud] 未安装可执行的 $native_bin。请先运行 cargo build --release --manifest-path rust/Cargo.toml，再运行 bash install.sh，或用 T3_HUB_RUST_BIN 指定已有二进制执行安装。" >&2
+      exit 1
+    fi
+    shift
+    case "$cmd" in
+      rust) exec "$native_bin" "$@" ;;
+      version) exec "$native_bin" --version "$@" ;;
+      *) exec "$native_bin" "$cmd" "$@" ;;
+    esac
+    ;;
+esac
 T3_APP="$(resolve_t3_app || true)"
 T3_BIN=""
 if [[ -n "$T3_APP" ]]; then
@@ -440,7 +455,7 @@ case "$cmd" in
     fi
     ;;
   *)
-    echo "用法: t3-hud [start|restart|reload|status|lang zh|en|auto|telemetry status|off|on|guardian enable|disable|status]"
+    echo "用法: t3-hud [start|restart|reload|status|lang zh|en|auto|telemetry status|off|on|guardian enable|disable|status|rust|daemon|bench|version]"
     exit 1
     ;;
 esac

@@ -22,7 +22,7 @@ const { createGuardianManager } = require("./update-guardian.cjs");
 const hubHostSettings = require("./hub-host-settings.cjs");
 const { createHudUpdater, sha256 } = require("./hub-update.cjs");
 const { readInstalledVersion } = require("./hud-release.cjs");
-const { createDreamScheduler, beginDreamRun } = require("./hub-dream-scheduler.cjs");
+const { createDreamScheduler } = require("./hub-dream-scheduler.cjs");
 const { isPidAlive, readRegularFileNoFollow } = require("./hud-runtime.cjs");
 
 let _modelRates = null;
@@ -1007,17 +1007,14 @@ function getMemoryVault() {
 }
 
 const DREAM_SCHEDULER_KEY = Symbol.for("t3.hud.memory.dream-scheduler.v1");
-const priorDreamScheduler = globalThis[DREAM_SCHEDULER_KEY];
-try { if (priorDreamScheduler && typeof priorDreamScheduler.stop === "function") priorDreamScheduler.stop(); } catch {}
-const dreamScheduler = createDreamScheduler({
-  getVault: () => getMemoryVault(),
-});
+// Stop any timer owned by an older backend during a hot reload.
+try { globalThis[DREAM_SCHEDULER_KEY]?.stop?.(); } catch {}
+const dreamScheduler = createDreamScheduler({ getVault: getMemoryVault });
 globalThis[DREAM_SCHEDULER_KEY] = dreamScheduler;
 function ensureDreamScheduler() {
-  // Older bridge instances may still call this during a hot reload. Keep the
-  // export for compatibility, but never restart Dream automation from Hub.
-  dreamScheduler.stop();
-  return dreamScheduler.getStatus();
+  // Legacy bridge entry point. Dream automation is retired.
+  stopDreamScheduler();
+  return getDreamSchedulerStatus();
 }
 function stopDreamScheduler() {
   return dreamScheduler.stop();

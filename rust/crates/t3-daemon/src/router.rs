@@ -285,8 +285,9 @@ impl HubRouter {
         }
 
         match action {
-            // Health / Meta
+            // Health / Meta & Embedded UI Assets
             "daemon:health" | "daemon:status" => self.handle_daemon_status(),
+            "hub:getDrawerScript" => self.handle_get_drawer_script(),
 
             // Telemetry & Git
             "hud:modelRates" => to_json_or_err(hud_model_rates_response()),
@@ -398,6 +399,17 @@ impl HubRouter {
             "version": meta.version,
             "socketPath": meta.socket_path.to_string_lossy(),
             "httpUrl": meta.http_url,
+        })
+    }
+
+    fn handle_get_drawer_script(&self) -> Value {
+        let script = crate::assets::embedded_drawer_script();
+        json!({
+            "ok": true,
+            "script": script,
+            "code": script,
+            "sha256": crate::assets::embedded_drawer_script_sha256(),
+            "version": crate::assets::embedded_version(),
         })
     }
 
@@ -1715,6 +1727,26 @@ mod tests {
         assert_eq!(fs::read_to_string(&release_path)?, release_before);
         assert_eq!(fs::read_to_string(&journal_path)?, journal_before);
         assert!(!run_dir.join("hud-update.lock").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn router_serves_embedded_drawer_script_with_sha256_and_version() -> T3Result<()> {
+        let dir = TestDir::new("drawer")?;
+        let builtin = dir.0.join("builtin");
+        fs::create_dir_all(&builtin)?;
+        let (router, _agy) = make_test_router(&dir.0, &builtin)?;
+
+        let res = router.dispatch("hub:getDrawerScript", json!({}), false);
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["script"], crate::assets::embedded_drawer_script());
+        assert_eq!(res["code"], crate::assets::embedded_drawer_script());
+        assert_eq!(
+            res["sha256"],
+            crate::assets::embedded_drawer_script_sha256()
+        );
+        assert_eq!(res["version"], crate::assets::embedded_version());
+        assert!(res["script"].as_str().is_some_and(|s| !s.trim().is_empty()));
         Ok(())
     }
 }
