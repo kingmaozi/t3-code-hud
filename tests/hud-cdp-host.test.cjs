@@ -1,12 +1,25 @@
 "use strict";
 
-const { test } = require("node:test");
+const { test, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
+
+let isolatedHubDir = null;
+let prevT3HubDir = undefined;
+before(() => {
+  prevT3HubDir = process.env.T3_HUB_DIR;
+  isolatedHubDir = fs.mkdtempSync(path.join(os.tmpdir(), "hud-cdp-host-hub-"));
+  process.env.T3_HUB_DIR = isolatedHubDir;
+});
+after(() => {
+  if (prevT3HubDir === undefined) delete process.env.T3_HUB_DIR;
+  else process.env.T3_HUB_DIR = prevT3HubDir;
+  if (isolatedHubDir) fs.rmSync(isolatedHubDir, { recursive: true, force: true });
+});
 const {
   MOUNT_CHECK,
   extractT3CandidateOrigin,

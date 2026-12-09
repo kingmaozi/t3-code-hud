@@ -28,7 +28,12 @@ function resolveEffectiveRustBridgeKey(opts, bridgeModule) {
 }
 
 function defaultIsTestEnv() {
-  return Boolean(process.env.NODE_ENV === "test" || process.env.T3_HUB_TEST || process.env.UNDER_TEST);
+  return Boolean(
+    process.env.NODE_ENV === "test" ||
+    process.env.NODE_TEST_CONTEXT ||
+    process.env.T3_HUB_TEST ||
+    process.env.UNDER_TEST
+  );
 }
 
 function resolveCoreModulePath(filename, customSrcDir) {
@@ -68,8 +73,27 @@ function createMemoryPluginBackend(ctx = {}) {
     bridge?.dispose();
   }
 
+  function readRustConfigFlag(key) {
+    if (isTestEnv() && !ctx?.configPath) return false;
+    const cfgPath = ctx?.configPath || path.join(process.env.T3_HUD_DIR || path.join(os.homedir(), ".t3", "hud-plugin"), "config.json");
+    try {
+      const { readRegularFileNoFollow } = require(resolveCoreModulePath("hud-runtime.cjs", srcDir));
+      const raw = readRegularFileNoFollow(cfgPath, { maxBytes: 64 * 1024 });
+      const parsed = JSON.parse(raw);
+      return parsed?.[key] === true;
+    } catch {
+      return false;
+    }
+  }
+
   function rustEnabled() {
-    if (process.env.T3_HUB_RUST_MEMORY === "1") return true;
+    const raw = process.env.T3_HUB_RUST_MEMORY;
+    if (raw === "0" || raw === "false") {
+      releaseRustBridge();
+      jsFallback = null;
+      return false;
+    }
+    if (raw === "1" || raw === "true" || readRustConfigFlag("rustMemory")) return true;
     releaseRustBridge();
     jsFallback = null;
     return false;

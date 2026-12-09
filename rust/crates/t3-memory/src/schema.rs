@@ -184,8 +184,10 @@ impl VaultDb {
         let conn = Connection::open_with_flags(&resolved_path, flags).map_err(sqlite_err)?;
 
         verify_parent_dir_unchanged(guard, &rel_parent, before_dev_ino)?;
-        configure_pragmas(&conn)?;
-        ensure_schema(&conn)?;
+        retry_sqlite_busy(|| {
+            configure_pragmas(&conn)?;
+            ensure_schema(&conn)
+        })?;
         Ok(Self {
             conn,
             db_path: resolved_path,
@@ -425,12 +427,41 @@ pub fn sqlite_err(err: rusqlite::Error) -> T3Error {
     T3Error::Sqlite(err.to_string())
 }
 
+fn is_sqlite_busy(err: &T3Error) -> bool {
+    let T3Error::Sqlite(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("database schema is locked")
+}
+
+fn retry_sqlite_busy<T, F>(mut f: F) -> T3Result<T>
+where
+    F: FnMut() -> T3Result<T>,
+{
+    const MAX_ATTEMPTS: u32 = 12;
+    let mut delay_ms = 20_u64;
+    for attempt in 0..MAX_ATTEMPTS {
+        match f() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_sqlite_busy(&err) && attempt + 1 < MAX_ATTEMPTS => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                delay_ms = delay_ms.saturating_mul(2).min(200);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    f()
+}
+
 fn configure_pragmas(conn: &Connection) -> T3Result<()> {
     conn.execute_batch(
         "
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
-        PRAGMA busy_timeout = 5000;
         PRAGMA foreign_keys = ON;
         PRAGMA journal_size_limit = 4194304;
         PRAGMA cache_size = -16000;

@@ -915,3 +915,120 @@ test("auth, origin allowlist, OPTIONS CORS preflight, _trustedLocalAdmin strippi
   assert.equal(cliStopped.ok, false);
   assert.equal(cliStopped.running, false);
 });
+
+test("hub-bridge isolates per-watchPid Rust daemons on shared HUD dir and keeps hub:update:runtime on JS Sidecar", async (t) => {
+  const fx = makeIsolatedEnv(t);
+  fs.writeFileSync(path.join(fx.pluginDir, "config.json"), JSON.stringify({ rustDaemon: true }), "utf8");
+  const expectedBackendHash = "a".repeat(64);
+  fs.writeFileSync(
+    path.join(fx.pluginDir, "backend.cjs"),
+    `module.exports = {
+      hubCall: async (action) => ({ ok: true, action, source: "js-sidecar", backendHash: ${JSON.stringify(expectedBackendHash)} }),
+      stopDreamScheduler: () => {},
+    };\n`,
+    "utf8"
+  );
+
+  // Spawn two lightweight sleeper processes as distinct watched PIDs
+  const watcher1 = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000);"], { stdio: "ignore" });
+  const watcher2 = spawn(process.execPath, ["-e", "setInterval(() => {}, 10000);"], { stdio: "ignore" });
+  t.after(() => {
+    try { watcher1.kill("SIGKILL"); } catch {}
+    try { watcher2.kill("SIGKILL"); } catch {}
+  });
+
+  const spawnSidecar = (watchPid) => {
+    const child = spawn(process.execPath, [path.join(REPO_ROOT, "src", "hub-bridge.cjs")], {
+      env: {
+        ...process.env,
+        T3_WATCH_PID: String(watchPid),
+        T3_HUD_DIR: fx.pluginDir,
+        T3_HUB_DIR: fx.hubDir,
+        T3_HUB_MEMORY_DIR: fx.vaultDir,
+        T3_HUB_RUST_BIN: RELEASE_BIN,
+        T3_EMBED_URL: "none",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    t.after(() => {
+      try { child.kill("SIGTERM"); } catch {}
+    });
+    return child;
+  };
+
+  const sc1 = spawnSidecar(watcher1.pid);
+  const sc2 = spawnSidecar(watcher2.pid);
+
+  const waitForBridgeFile = async (filePath) => {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        if (parsed?.url && parsed?.token) return parsed;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    throw new Error(`Timed out waiting for ${filePath}`);
+  };
+
+  const runDir = path.join(fx.pluginDir, "run");
+  const [info1, info2] = await Promise.all([
+    waitForBridgeFile(path.join(runDir, `hub-bridge-${watcher1.pid}.json`)),
+    waitForBridgeFile(path.join(runDir, `hub-bridge-${watcher2.pid}.json`)),
+  ]);
+
+  const callSidecar = async (info, action, payload = {}) => {
+    const body = JSON.stringify({ action, payload });
+    const parsedUrl = new URL("/hub-rpc", info.url);
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: parsedUrl.hostname,
+          port: parsedUrl.port,
+          path: parsedUrl.pathname,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(body),
+            "X-T3-Hud-Token": info.token,
+          },
+        },
+        (res) => {
+          let raw = "";
+          res.setEncoding("utf8");
+          res.on("data", (c) => { raw += c; });
+          res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(raw) }));
+        }
+      );
+      req.on("error", reject);
+      req.end(body);
+    });
+  };
+
+  // Both sidecars run isolated Rust daemons concurrently without lock/socket collision
+  const [st1, st2] = await Promise.all([
+    callSidecar(info1, "daemon:status"),
+    callSidecar(info2, "daemon:status"),
+  ]);
+  assert.equal(st1.status, 200, `st1 failed: ${JSON.stringify(st1.body)}`);
+  assert.equal(st2.status, 200, `st2 failed: ${JSON.stringify(st2.body)}`);
+  assert.equal(st1.body.ok, true);
+  assert.equal(st2.body.ok, true);
+  assert.notEqual(st1.body.pid, st2.body.pid, "two watched instances must run distinct Rust daemon processes");
+
+  // hub:update:runtime stays on JS Sidecar and reports the real backend.cjs SHA-256
+  const [rt1, rt2] = await Promise.all([
+    callSidecar(info1, "hub:update:runtime"),
+    callSidecar(info2, "hub:update:runtime"),
+  ]);
+  assert.equal(rt1.status, 200);
+  assert.equal(rt2.status, 200);
+  assert.equal(rt1.body.ok, true);
+  assert.equal(rt2.body.ok, true);
+  assert.equal(rt1.body.backendHash, expectedBackendHash);
+  assert.equal(rt2.body.backendHash, expectedBackendHash);
+
+  sc1.kill("SIGTERM");
+  sc2.kill("SIGTERM");
+  await Promise.all([once(sc1, "exit"), once(sc2, "exit")]);
+});

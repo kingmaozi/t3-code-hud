@@ -44,24 +44,35 @@ function loadRustDaemonBridgeModule() {
   }
 }
 
+const JS_SIDECAR_ONLY_ACTIONS = new Set(["hub:update:runtime"]);
+
 function resolveRustDaemonRunDir() {
   if (process.env.T3_HUB_RUST_RUN_DIR && process.env.T3_HUB_RUST_RUN_DIR.trim()) {
     return path.resolve(process.env.T3_HUB_RUST_RUN_DIR.trim());
   }
-  const preferred = path.join(runDir, "rust-daemon");
+  const instanceTag = watchPid > 0 ? `rust-daemon-${watchPid}` : `rust-daemon-p${process.pid}`;
+  const preferred = path.join(runDir, instanceTag);
   const sockCandidate = path.join(preferred, "hubd.sock");
   if (Buffer.byteLength(sockCandidate, "utf8") <= 100) {
     return preferred;
   }
-  const digest = crypto.createHash("sha256").update(runDir).digest("hex").slice(0, 16);
+  const digest = crypto.createHash("sha256").update(`${runDir}\0${instanceTag}`).digest("hex").slice(0, 16);
   return path.join("/tmp", `t3rd-${digest}`);
 }
 
+function isRustDaemonConfigured() {
+  const raw = process.env.T3_HUB_RUST_DAEMON;
+  if (raw === "0" || raw === "false") return false;
+  if (raw === "1" || raw === "true") return true;
+  const cfg = readJsonNoFollow(path.join(pluginDir, "config.json"));
+  return cfg?.rustDaemon === true;
+}
+
 function getRustDaemonBridge() {
-  if (process.env.T3_HUB_RUST_DAEMON !== "1") return null;
+  if (!isRustDaemonConfigured()) return null;
   if (rustDaemonBridge) return rustDaemonBridge;
   const mod = loadRustDaemonBridgeModule();
-  if (!mod || !mod.isRustDaemonEnabled(process.env)) return null;
+  if (!mod) return null;
   const binPath = mod.resolveRustBinaryPath({ binaryPath: process.env.T3_HUB_RUST_BIN });
   if (!binPath) return null;
   const daemonRunDir = resolveRustDaemonRunDir();
@@ -264,7 +275,7 @@ const server = http.createServer((req, res) => {
       }
       if (req.method === "POST" && req.url === "/hub-rpc") {
         const { action, payload } = JSON.parse(body || "{}");
-        const rustBridge = getRustDaemonBridge();
+        const rustBridge = JS_SIDECAR_ONLY_ACTIONS.has(action) ? null : getRustDaemonBridge();
         const out = rustBridge
           ? await rustBridge.hubRpc(action, payload || {})
           : await backend.hubCall(action, payload || {}, { trustedLocalAdmin: false });

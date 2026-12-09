@@ -1243,3 +1243,68 @@ test("5. Release performance benchmark (1000x768 SIMD vector + SQLite FTS5 hybri
   );
   console.log("===========================================\n");
 });
+
+test("7. config.json rustMemory flag uses O_NOFOLLOW|O_NONBLOCK, fails closed on symlink/FIFO, and yields to env=0", (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t3-rust-mem-cfg-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const vaultDir = path.join(tmpDir, "vault");
+  fs.mkdirSync(vaultDir, { recursive: true });
+  const prevFlag = process.env.T3_HUB_RUST_MEMORY;
+  t.after(() => {
+    if (prevFlag === undefined) delete process.env.T3_HUB_RUST_MEMORY;
+    else process.env.T3_HUB_RUST_MEMORY = prevFlag;
+  });
+
+  // 1) Regular config.json with rustMemory:true enables Rust bridge when env is unset
+  delete process.env.T3_HUB_RUST_MEMORY;
+  const realCfg = path.join(tmpDir, "config.json");
+  fs.writeFileSync(realCfg, JSON.stringify({ rustMemory: true }), "utf8");
+  const pluginOn = createMemoryPluginBackend({
+    srcDir: path.join(REPO, "src"),
+    vaultDir,
+    embedUrl: "none",
+    rustBinPath: RELEASE_BIN,
+    configPath: realCfg,
+  });
+  t.after(() => pluginOn.dispose());
+  pluginOn.getMemoryVaultModule();
+  assert.ok(pluginOn.getRustBridge(), "explicit config.json rustMemory:true should enable Rust bridge");
+
+  // 2) T3_HUB_RUST_MEMORY=0 overrides config.json
+  process.env.T3_HUB_RUST_MEMORY = "0";
+  pluginOn.getMemoryVaultModule();
+  assert.equal(pluginOn.getRustBridge(), null, "T3_HUB_RUST_MEMORY=0 must override config.json");
+  delete process.env.T3_HUB_RUST_MEMORY;
+
+  // 3) Symlink config.json fails closed
+  const linkCfg = path.join(tmpDir, "config-link.json");
+  fs.symlinkSync(realCfg, linkCfg);
+  const pluginLink = createMemoryPluginBackend({
+    srcDir: path.join(REPO, "src"),
+    vaultDir,
+    embedUrl: "none",
+    rustBinPath: RELEASE_BIN,
+    configPath: linkCfg,
+  });
+  t.after(() => pluginLink.dispose());
+  pluginLink.getMemoryVaultModule();
+  assert.equal(pluginLink.getRustBridge(), null, "symlink config.json must fail closed");
+
+  // 4) Writerless FIFO config.json fails closed immediately without blocking
+  const fifoCfg = path.join(tmpDir, "config-fifo.json");
+  const mkfifo = spawnSync("mkfifo", [fifoCfg], { encoding: "utf8" });
+  if (mkfifo.status === 0) {
+    const t0 = Date.now();
+    const pluginFifo = createMemoryPluginBackend({
+      srcDir: path.join(REPO, "src"),
+      vaultDir,
+      embedUrl: "none",
+      rustBinPath: RELEASE_BIN,
+      configPath: fifoCfg,
+    });
+    t.after(() => pluginFifo.dispose());
+    pluginFifo.getMemoryVaultModule();
+    assert.equal(pluginFifo.getRustBridge(), null, "writerless FIFO config.json must fail closed");
+    assert.ok(Date.now() - t0 < 1000, "writerless FIFO config read must not block");
+  }
+});
