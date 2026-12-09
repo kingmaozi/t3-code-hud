@@ -9,8 +9,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use t3_control::{MAX_PLAN_BYTES, acquire_task_board_lock};
 use t3_core::{
-    FlockGuard, SafePathGuard, T3Error, T3Result, VerifiedProjectIdentity, canonical_project_path,
+    SafePathGuard, T3Error, T3Result, VerifiedProjectIdentity, canonical_project_path,
     normalize_project_root, resolve_worktree_context, sha256_hex,
 };
 use t3_mcp::{MemoryBackend, PlanBackend, SkillBackend};
@@ -23,7 +24,6 @@ use t3_protocol::memory::{
 };
 
 const SKILL_READ_MAX_BYTES: u64 = 64 * 1024;
-const PLAN_LOCK_FILENAME: &str = ".t3-hub-plans.flock";
 
 /// Result of resolving a trusted T3 project identity for `t3-hub mcp`.
 #[derive(Debug, Clone)]
@@ -1118,8 +1118,9 @@ impl PlanBackend for LocalPlanBackend {
         let (thread_id, project_root) = self.resolve_plan_scope(identity, args)?;
         fs::create_dir_all(&self.plans_dir)?;
         let guard = SafePathGuard::new(&self.plans_dir)?;
-        let _lock = FlockGuard::lock_exclusive_in_guard(&guard, Path::new(PLAN_LOCK_FILENAME))?;
-        let filename = format!("{}.json", plan_file_key(&thread_id, &project_root));
+        let key = plan_file_key(&thread_id, &project_root);
+        let _lock = acquire_task_board_lock(&guard, &key)?;
+        let filename = format!("{key}.json");
 
         if args.get("clear").and_then(Value::as_bool) == Some(true) {
             let deleted = match guard.remove_file_safe(&filename) {
@@ -1212,6 +1213,11 @@ impl PlanBackend for LocalPlanBackend {
         let mut encoded = serde_json::to_vec_pretty(&Value::Object(doc.clone()))
             .map_err(|err| T3Error::Protocol(format!("failed to encode plan JSON: {err}")))?;
         encoded.push(b'\n');
+        if encoded.len() > MAX_PLAN_BYTES {
+            return Err(T3Error::Protocol(format!(
+                "plan payload exceeds maximum size of {MAX_PLAN_BYTES} bytes"
+            )));
+        }
         guard.write_atomic_private(&filename, &encoded, 0o600)?;
 
         Ok(json!({
@@ -1309,5 +1315,76 @@ impl SkillBackend for LocalSkillBackend {
         }
 
         Err(T3Error::Other(format!("skill not found: {clean_slug}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use t3_control::{TASK_BOARD_LOCK_FILE, plan_write_lock_sqlite_name};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> T3Result<Self> {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!("t3cli-adp-{label}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir)?;
+            Ok(Self(fs::canonicalize(&dir)?))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn local_plan_backend_shares_task_board_lock_and_enforces_max_plan_bytes() -> T3Result<()> {
+        let dir = TempDir::new("plan-lock")?;
+        let plans_dir = dir.0.join("task-plans");
+        let proj_dir = dir.0.join("proj");
+        fs::create_dir_all(&proj_dir)?;
+
+        let backend = LocalPlanBackend::new(plans_dir.clone(), None)
+            .with_trusted_thread_id(Some("thr-shared-lock".to_owned()));
+
+        let ok_res = backend.update_plan(
+            None,
+            &json!({
+                "projectRoot": proj_dir.to_string_lossy(),
+                "title": "Shared Lock Plan",
+                "steps": [{ "text": "Verify lock parity", "status": "in_progress" }]
+            }),
+        )?;
+        assert_eq!(ok_res["ok"], true);
+
+        let key = plan_file_key("thr-shared-lock", &proj_dir.to_string_lossy());
+        assert!(plans_dir.join(TASK_BOARD_LOCK_FILE).is_file());
+        assert!(plans_dir.join(plan_write_lock_sqlite_name(&key)).is_file());
+        assert!(plans_dir.join(format!("{key}.json")).is_file());
+
+        // Oversized plan (> 1 MiB MAX_PLAN_BYTES) must be rejected before writing.
+        let huge_text = "x".repeat(MAX_PLAN_BYTES + 1024);
+        let oversized = backend.update_plan(
+            None,
+            &json!({
+                "projectRoot": proj_dir.to_string_lossy(),
+                "title": "Too Big",
+                "steps": [{ "text": huge_text, "status": "pending" }]
+            }),
+        );
+        assert!(oversized.is_err());
+
+        // Original small plan file remains intact.
+        let stored: Value =
+            serde_json::from_slice(&fs::read(plans_dir.join(format!("{key}.json")))?)
+                .map_err(|e| T3Error::Protocol(e.to_string()))?;
+        assert_eq!(stored["title"], "Shared Lock Plan");
+        Ok(())
     }
 }

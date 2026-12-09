@@ -1,0 +1,30 @@
+//! Single-instance Sync-First UDS (`0600`) + loopback HTTP/1.1 + SSE daemon (`t3-hub daemon`)
+//! unifying all active T3 Hub backend domains and sidecar bridge functionality.
+
+pub mod auth;
+pub mod daemon;
+pub mod http_server;
+pub mod router;
+pub mod uds_server;
+
+pub use auth::{
+    EXACT_T3_ORIGINS, OriginPolicy, TOKEN_HEX_LEN, constant_time_eq, generate_token,
+    normalize_desktop_origin, normalize_loopback_origin, verify_token,
+};
+pub use daemon::{
+    DaemonConfig, DaemonHandle, HubDaemon, install_signal_handlers, is_pid_alive,
+    signal_shutdown_requested,
+};
+pub use http_server::{
+    DEFAULT_REQUEST_DEADLINE, DEFAULT_WRITE_TIMEOUT, HTTP_SHUTDOWN_DRAIN_TIMEOUT, HttpServerHandle,
+    MAX_BODY_BYTES, MAX_HEADER_BYTES, MAX_HEADERS, MAX_HTTP_WORKERS, MAX_SSE_WORKERS,
+    MAX_TRAILER_BYTES, OriginChangedCallback, SSE_HEARTBEAT_INTERVAL,
+};
+pub use router::{
+    DaemonRuntimeMeta, GuardianDispatch, HubRouter, HubRouterServices, QuotaDispatch,
+    TelemetryGuardDispatch, UpdaterDispatch, is_retired_domain, sanitize_payload,
+};
+pub use uds_server::{
+    MAX_UDS_LINE_BYTES, MAX_UDS_WORKERS, UDS_READ_TIMEOUT, UDS_SHUTDOWN_DRAIN_TIMEOUT,
+    UDS_WRITE_TIMEOUT, UdsServerHandle, uds_call,
+};

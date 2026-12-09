@@ -3,8 +3,9 @@
 
 use crate::schema::{
     HistoryUnknownFields, MEMORY_SELECT_COLS, delete_record_by_id, get_raw_history_json_by_ids,
-    get_vault_sync, parse_history_json_with_extras, put_vault_sync, row_to_record,
-    serialize_history_preserving_extras, sqlite_err, upsert_record_with_history_extras,
+    get_vault_sync, history_has_secret_branch, parse_history_json_with_extras, put_vault_sync,
+    row_to_record, serialize_history_preserving_extras, sqlite_err,
+    upsert_record_with_history_extras,
 };
 use crate::time::{deterministic_md_entry_id, now_iso};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -183,11 +184,14 @@ pub fn unescape_markdown_body_line(line: &str) -> &str {
 fn entry_contains_secret(entry: &ParsedMarkdownEntry) -> bool {
     contains_secret(&entry.title)
         || contains_secret(&entry.content)
+        || contains_secret(&entry.kind)
+        || contains_secret(&entry.agent)
+        || entry.branch_name.as_deref().is_some_and(contains_secret)
         || entry.tags.iter().any(|t| contains_secret(t))
-        || entry
-            .history
-            .iter()
-            .any(|h| contains_secret(&h.title) || contains_secret(&h.content))
+        || entry.history.iter().any(|h| {
+            contains_secret(&h.title) || contains_secret(&h.content) || contains_secret(&h.agent)
+        })
+        || history_has_secret_branch(&entry.history_extras)
 }
 
 fn extract_revision_meta(
@@ -646,9 +650,10 @@ fn is_markdown_file_changed_fast(
     let Some(snap) = get_vault_sync(conn, &check.path_str)? else {
         return Ok(true);
     };
-    // Compare content hash directly so:
-    // - Same-mtime replacements (size or byte change) are NEVER missed;
-    // - Touching mtime without changing content does NOT trigger write locks or rewrites.
+    // Verify SHA-256 content hash alongside `(size, mtime_ms)` metadata so:
+    // - Same-mtime / same-size replacements are NEVER missed;
+    // - Unchanged content (including `touch`-only mtime bumps) returns `false`
+    //   with zero write locks and zero SQLite writes.
     Ok(snap.content_hash != check.content_hash)
 }
 
@@ -656,8 +661,9 @@ fn is_markdown_file_changed_fast(
 /// Markdown file for `(slug, worktree_id)` differs from `vault_sync`.
 ///
 /// Acquires **ZERO write locks** and executes **ZERO SQLite write statements**.
-/// Short-circuits on exact `mtime_ms` match so unmodified large Markdown files
-/// are never read or hashed during hot search paths.
+/// Inspects `(size, mtime_ms)` metadata and verifies SHA-256 `content_hash`
+/// against `vault_sync` so same-mtime / same-size replacements are never missed;
+/// when content matches, returns `false` with zero write locks and zero SQL writes.
 pub fn has_any_markdown_changed(
     conn: &Connection,
     guard: &SafePathGuard,
@@ -856,8 +862,7 @@ fn sync_one_scope_file(
     let mut entries = parse_markdown_entries(&check.text, fallback_kind);
     assert_markdown_ownership(conn, &entries, slug, module, scope, worktree_id)?;
 
-    // Full-field secret validation (title + content + tags + history) MUST pass for
-    // EVERY entry in the file BEFORE any upsert or delta deletion is executed!
+    // Validate every entry and its history before applying any Markdown changes.
     if entries.iter().any(entry_contains_secret) {
         return Err(T3Error::SecretDetected {
             context: SECRET_ERROR.to_owned(),

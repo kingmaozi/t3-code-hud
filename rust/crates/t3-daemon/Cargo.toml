@@ -1,0 +1,20 @@
+[package]
+name = "t3-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+t3-control.workspace = true
+t3-core.workspace = true
+t3-memory.workspace = true
+t3-plugin-host.workspace = true
+t3-protocol.workspace = true
+t3-telemetry.workspace = true
+
+[lints]
+workspace = true

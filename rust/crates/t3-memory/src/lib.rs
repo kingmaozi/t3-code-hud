@@ -30,8 +30,8 @@ pub use schema::{HistoryUnknownFields, RecordOwnership, VaultDb, VaultSyncRow};
 pub use vault::{
     ConflictCandidate, ConsolidatePair, ConsolidateRequest, ConsolidateResponse, HealthRequest,
     MemoryVault, MicroIndexCounts, MicroIndexRequest, MicroIndexResponse, ReindexRequest,
-    ReindexResponse, SaveDetailedResponse, SaveOptions, SearchDetailedResponse, SyncResult,
-    VaultConfig,
+    ReindexResponse, RollbackResponse, SaveDetailedResponse, SaveOptions, SearchDetailedResponse,
+    SyncResult, VaultConfig,
 };
 pub use vector_index::{
     BucketKey, VectorHit, VectorIndex, cosine_similarity, dot_product_f32_8wide, normalize_f32,

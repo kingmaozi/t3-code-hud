@@ -16,8 +16,8 @@ use crate::schema::{
     MEMORY_SELECT_COLS, MEMORY_SELECT_COLS_M, RecordOwnership, VaultDb, cleanup_orphan_vectors,
     delete_meta, delete_record_by_id, delete_record_by_id_scoped, delete_vector, get_meta,
     get_records_by_ids, get_scoped_record_by_id, inspect_record_ownership, is_global_identifier,
-    list_meta_by_prefix, parse_scope_strict, put_meta, put_vector, query_data_version,
-    row_to_record, slug_has_rows, sqlite_err, upsert_record,
+    list_meta_by_prefix, parse_scope_strict, put_meta, put_vector, put_vector_if_current,
+    query_data_version, row_to_record, slug_has_rows, sqlite_err, upsert_record,
 };
 use crate::time::{
     generate_mem_id, generate_revision_id, now_epoch_ms, now_iso, parse_iso_to_epoch_ms,
@@ -26,7 +26,9 @@ use crate::vector_index::{
     LEGACY_GEMMA_ALIASES, LEGACY_GEMMA_DIM, LEGACY_GEMMA_MODEL_ID, VectorIndex, cosine_similarity,
     dot_product_f32_8wide, normalize_f32,
 };
-use rusqlite::{Connection, OptionalExtension, params, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OptionalExtension, TransactionBehavior, params, types::Value as SqlValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -45,8 +47,8 @@ pub use t3_protocol::memory::ConsolidateRequest;
 use t3_protocol::memory::{
     CeilingStatus, DeleteRequest, DeleteResponse, HealthResponse, MemoryModule, MemoryRecord,
     MemoryRevision, MemoryScope, ModuleCounts, OverviewResponse, ProjectSummary, RollbackRequest,
-    RollbackResponse, SaveRequest, SaveResponse, ScopeFilter, SearchRequest, SearchResponse,
-    VectorStats, VectorStatsResponse,
+    RollbackResponse as ProtocolRollbackResponse, SaveRequest, SaveResponse, ScopeFilter,
+    SearchRequest, SearchResponse, VectorStats, VectorStatsResponse,
 };
 
 const EMBED_HEALTH_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -143,6 +145,25 @@ pub struct SaveDetailedResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<ConflictCandidate>,
     /// `true` when SQLite committed but Markdown/INDEX publication is still pending in the outbox.
+    #[serde(default)]
+    pub markdown_pending: bool,
+}
+
+/// Rollback response including the status of its committed Markdown projection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from_revision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<MemoryRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(default)]
     pub markdown_pending: bool,
 }
@@ -1749,10 +1770,13 @@ impl MemoryVault {
             return Ok(save_detailed_err("content required"));
         }
 
-        // Hard SECRET_PATTERN gate before acquiring any write lock.
+        // Hard SECRET_PATTERN gate before acquiring any write lock or calling embedder.
         if contains_secret(&title)
             || contains_secret(&content)
             || req.tags.iter().any(|t| contains_secret(t))
+            || req.kind.as_deref().is_some_and(contains_secret)
+            || req.agent.as_deref().is_some_and(contains_secret)
+            || req.branch_name.as_deref().is_some_and(contains_secret)
         {
             return Err(T3Error::SecretDetected {
                 context: SECRET_ERROR.to_owned(),
@@ -1801,6 +1825,11 @@ impl MemoryVault {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| bound.branch_name.clone());
+        if contains_secret(&save_branch) {
+            return Err(T3Error::SecretDetected {
+                context: SECRET_ERROR.to_owned(),
+            });
+        }
 
         let module = req.module.unwrap_or_else(|| {
             req.kind
@@ -1829,6 +1858,12 @@ impl MemoryVault {
 
         let effective_auto_evolve = req.auto_evolve.unwrap_or(options.auto_evolve);
         let conflict_guard = req.conflict_guard == Some(true);
+
+        // Pre-compute incoming embedding (and resolved model ID) BEFORE acquiring
+        // `_state/vault.lock` + `dream-tx.lock` and BEFORE `BEGIN IMMEDIATE`, so
+        // loopback HTTP latency never blocks other writers.
+        let incoming_embed_text = embedding_text(&title, &content);
+        let precomputed = self.embed_document(&incoming_embed_text);
 
         let _locks = self.acquire_write_locks()?;
         let _ = self.sync_under_lock(bound)?;
@@ -1859,46 +1894,40 @@ impl MemoryVault {
             score: Some(0.0),
         };
 
-        // Pre-compute incoming embedding BEFORE opening BEGIN IMMEDIATE so loopback HTTP
-        // never holds a SQLite write lock.
-        let mut incoming_vec_cache: Option<(Vec<f32>, Option<String>)> =
-            if target_id.is_none() && (effective_auto_evolve || conflict_guard) {
-                let inc_text = embedding_text(&base_incoming.title, &base_incoming.content);
-                self.embed_provider
-                    .embed(&[inc_text], Some("document"))
-                    .ok()
-                    .and_then(|b| {
-                        let mid = b.model_id;
-                        b.vectors.into_iter().next().map(|v| (v, mid))
-                    })
-            } else {
-                None
-            };
+        enum VectorUpdate {
+            Unchanged,
+            Invalidate,
+            Precomputed(Vec<f32>, String),
+            Reembed,
+        }
+
+        struct CommittedSave {
+            item: MemoryRecord,
+            action: String,
+            evolved_from_version: Option<u32>,
+            vector_update: VectorUpdate,
+            projection: PendingProjection,
+        }
 
         enum SaveTxOutcome {
             EarlyReturn(Box<SaveDetailedResponse>),
-            Committed {
-                item: Box<MemoryRecord>,
-                action: String,
-                evolved_from_version: Option<u32>,
-                text_changed: bool,
-                projection: PendingProjection,
-            },
+            Committed(Box<CommittedSave>),
         }
 
-        let db = self.lock_db()?;
+        let mut db = self.lock_db()?;
         let _ = self.refresh_vector_index_if_stale(db.conn())?;
 
         // Merge target read, ownership/protection/scope checks, duplicate/conflict check,
-        // upsert, vector deletion, and transactional outbox marker into ONE `BEGIN IMMEDIATE` tx!
-        db.conn()
-            .execute_batch("BEGIN IMMEDIATE")
+        // upsert, vector update, and transactional outbox marker in one transaction.
+        let tx = db
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
         let tx_res: T3Result<SaveTxOutcome> = (|| -> T3Result<SaveTxOutcome> {
             bound.identity.verify_unchanged()?;
             let _owners = assert_project_rows_bound(
-                db.conn(),
+                &tx,
                 &bound.slug,
                 &bound.worktree_id,
                 &bound.canonical_root,
@@ -1910,10 +1939,10 @@ impl MemoryVault {
             let mut reason: Option<&'static str> = None;
 
             if let Some(tid) = target_id {
-                if let Some(own) = inspect_record_ownership(db.conn(), tid)? {
+                if let Some(own) = inspect_record_ownership(&tx, tid)? {
                     assert_record_ownership_for_bound(&own, bound)?;
                 }
-                let row = get_scoped_record_by_id(db.conn(), tid, &bound.slug, &bound.worktree_id)?;
+                let row = get_scoped_record_by_id(&tx, tid, &bound.slug, &bound.worktree_id)?;
                 if row.is_none() && supersedes_id.is_some() {
                     return Ok(SaveTxOutcome::EarlyReturn(Box::new(save_detailed_err(
                         format!("memory not found: {tid}"),
@@ -1963,7 +1992,7 @@ impl MemoryVault {
             } else {
                 // Exact content_hash dedup inside same (slug, module, scope, worktree_id).
                 if let Some(mut dup) = find_exact_hash_duplicate(
-                    db.conn(),
+                    &tx,
                     &bound.slug,
                     module,
                     incoming.scope,
@@ -1991,7 +2020,7 @@ impl MemoryVault {
 
                 if effective_auto_evolve || conflict_guard {
                     let all_scope_candidates = load_scope_candidates(
-                        db.conn(),
+                        &tx,
                         &bound.slug,
                         incoming.scope,
                         &incoming.worktree_id,
@@ -2009,17 +2038,12 @@ impl MemoryVault {
                     };
 
                     if !candidates.is_empty() {
-                        let inc_unit = incoming_vec_cache
+                        let inc_unit_and_model = precomputed
                             .as_ref()
-                            .and_then(|(v, _)| normalize_f32(v));
+                            .and_then(|(v, mid)| normalize_f32(v).map(|u| (u, mid.as_str())));
                         let inc_title_toks = lexical_tokens(&incoming.title);
                         let inc_body_toks =
                             lexical_tokens(&format!("{} {}", incoming.title, incoming.content));
-                        let active_model = self.resolve_stored_model_id(
-                            incoming_vec_cache
-                                .as_ref()
-                                .and_then(|(_, mid)| mid.as_deref()),
-                        );
                         let vec_guard = self.vector_index.read().ok();
 
                         struct RankedCand {
@@ -2033,11 +2057,11 @@ impl MemoryVault {
                         let new_pair = format!("{}\n{}", incoming.title, incoming.content);
                         let mut ranked: Vec<RankedCand> = Vec::with_capacity(candidates.len());
                         for cand in candidates {
-                            let cos = if let (Some(u_inc), Some(vidx)) =
-                                (inc_unit.as_deref(), vec_guard.as_ref())
+                            let cos = if let (Some((u_inc, active_model)), Some(vidx)) =
+                                (inc_unit_and_model.as_ref(), vec_guard.as_ref())
                             {
                                 vidx.get_unit_vector(&cand.id).and_then(|(bkey, u_cand)| {
-                                    if model_compatible(&bkey.model_id, &active_model, bkey.dim)
+                                    if model_compatible(&bkey.model_id, active_model, bkey.dim)
                                         && u_cand.len() == u_inc.len()
                                     {
                                         let d = f64::from(dot_product_f32_8wide(u_inc, u_cand));
@@ -2237,9 +2261,10 @@ impl MemoryVault {
             item.content_hash = Some(content_hash_for(&item.content));
             item.project_root = Some(bound.canonical_root_str.clone());
 
-            let text_changed = existing.as_ref().is_none_or(|ex| {
-                embedding_text(&ex.title, &ex.content) != embedding_text(&item.title, &item.content)
-            });
+            let final_embed_text = embedding_text(&item.title, &item.content);
+            let text_changed = existing
+                .as_ref()
+                .is_none_or(|ex| embedding_text(&ex.title, &ex.content) != final_embed_text);
 
             let mut affected_mods = vec![item.module];
             if let Some(ref ex) = existing
@@ -2264,121 +2289,137 @@ impl MemoryVault {
                 updated_at: item.updated_at.clone(),
             };
 
-            upsert_record(db.conn(), &item)?;
-            if text_changed {
-                delete_vector(db.conn(), &item.id)?;
-            }
-            Self::record_pending_projection_in_tx(db.conn(), &projection)?;
+            upsert_record(&tx, &item)?;
+            let vector_update = if text_changed {
+                delete_vector(&tx, &item.id)?;
+                if final_embed_text != incoming_embed_text {
+                    VectorUpdate::Reembed
+                } else if let Some((vector, model)) = precomputed {
+                    put_vector(&tx, &item.id, &model, &vector, &item.updated_at)?;
+                    VectorUpdate::Precomputed(vector, model)
+                } else {
+                    VectorUpdate::Invalidate
+                }
+            } else {
+                VectorUpdate::Unchanged
+            };
+            Self::record_pending_projection_in_tx(&tx, &projection)?;
 
-            Ok(SaveTxOutcome::Committed {
-                item: Box::new(item),
-                action,
-                evolved_from_version,
-                text_changed,
-                projection,
-            })
-        })();
-
-        let (mut item, action, evolved_from_version, text_changed, projection) = match tx_res {
-            Ok(SaveTxOutcome::EarlyReturn(resp)) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
-                return Ok(*resp);
-            }
-            Ok(SaveTxOutcome::Committed {
+            Ok(SaveTxOutcome::Committed(Box::new(CommittedSave {
                 item,
                 action,
                 evolved_from_version,
-                text_changed,
+                vector_update,
                 projection,
-            }) => {
-                db.conn().execute_batch("COMMIT").map_err(sqlite_err)?;
-                (
-                    *item,
-                    action,
-                    evolved_from_version,
-                    text_changed,
-                    projection,
-                )
-            }
-            Err(err) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
-                return Err(err);
-            }
+            })))
+        })();
+
+        let CommittedSave {
+            mut item,
+            action,
+            evolved_from_version,
+            vector_update,
+            projection,
+        } = match tx_res? {
+            SaveTxOutcome::EarlyReturn(response) => return Ok(*response),
+            SaveTxOutcome::Committed(committed) => *committed,
         };
+        tx.commit().map_err(sqlite_err)?;
 
-        // Update vector storage + in-memory VectorIndex ONLY AFTER SQLite commit succeeded!
-        if text_changed {
-            let item_embed_text = embedding_text(&item.title, &item.content);
-            let incoming_embed_text = embedding_text(&base_incoming.title, &base_incoming.content);
-            let embed_opt =
-                if item_embed_text == incoming_embed_text && incoming_vec_cache.is_some() {
-                    incoming_vec_cache.take()
-                } else {
-                    self.embed_provider
-                        .embed(&[item_embed_text], Some("document"))
-                        .ok()
-                        .and_then(|b| {
-                            let mid = b.model_id;
-                            b.vectors.into_iter().next().map(|v| (v, mid))
-                        })
-                };
-
-            if let Some((vec, batch_model_id)) = embed_opt {
-                let stored_model = self.resolve_stored_model_id(batch_model_id.as_deref());
-                let ts = now_iso();
-                put_vector(db.conn(), &item.id, &stored_model, &vec, &ts)?;
-                if let Ok(mut idx) = self.vector_index.write() {
+        if let Ok(mut idx) = self.vector_index.write() {
+            match &vector_update {
+                VectorUpdate::Precomputed(vector, model) => {
+                    idx.remove(&item.id);
                     idx.upsert_scoped(
                         &bound.slug,
-                        &stored_model,
+                        model,
                         &item.id,
                         item.scope,
                         &item.worktree_id,
-                        &vec,
+                        vector,
                     );
                 }
-            } else if let Ok(mut idx) = self.vector_index.write() {
-                idx.remove(&item.id);
-            }
-        } else {
-            // Even when text did not change, scope/worktree may have changed; keep VectorIndex aligned.
-            if let Ok(mut idx) = self.vector_index.write()
-                && let Some((bkey, unit)) = idx.get_unit_vector(&item.id)
-            {
-                let slug = bkey.project_slug.clone();
-                let mid = bkey.model_id.clone();
-                let unit_owned = unit.to_vec();
-                idx.upsert_normalized_scoped(
-                    slug,
-                    mid,
-                    item.id.clone(),
-                    item.scope,
-                    item.worktree_id.clone(),
-                    &unit_owned,
-                );
+                VectorUpdate::Invalidate | VectorUpdate::Reembed => {
+                    idx.remove(&item.id);
+                }
+                VectorUpdate::Unchanged => {
+                    // A metadata-only update can still change the scope of the cached vector.
+                    if let Some((key, unit)) = idx.get_unit_vector(&item.id) {
+                        let slug = key.project_slug.clone();
+                        let model = key.model_id.clone();
+                        let unit = unit.to_vec();
+                        idx.upsert_normalized_scoped(
+                            slug,
+                            model,
+                            item.id.clone(),
+                            item.scope,
+                            item.worktree_id.clone(),
+                            &unit,
+                        );
+                    }
+                }
             }
         }
 
-        // Flush transactional outbox projection (Markdown modules + vault_sync + INDEX.md + _meta.json).
-        self.publish_projection_after_commit(db.conn(), &projection)?;
+        let publish_warning = self
+            .publish_projection_after_commit(db.conn(), &projection)
+            .err()
+            .map(|err| err.to_string());
+        let markdown_pending = publish_warning.is_some();
+        drop(db);
+        drop(_locks);
+
+        if matches!(vector_update, VectorUpdate::Reembed) {
+            self.refresh_committed_embedding(&item);
+        }
 
         item.score = Some(0.0);
+        let is_merged = action == "merged";
         Ok(SaveDetailedResponse {
             response: SaveResponse {
                 ok: true,
-                action: Some(action.clone()),
-                deduplicated: Some(action == "merged"),
+                action: Some(action),
+                deduplicated: Some(is_merged),
                 evolved_from_version,
                 item: Some(item),
-                error: None,
+                error: publish_warning,
             },
             conflict: false,
             saved: true,
             existing_id: None,
             conflict_reason: None,
             candidates: Vec::new(),
-            markdown_pending: false,
+            markdown_pending,
         })
+    }
+
+    fn embed_document(&self, text: &str) -> Option<(Vec<f32>, String)> {
+        let batch = self
+            .embed_provider
+            .embed(&[text.to_owned()], Some("document"))
+            .ok()?;
+        let vector = batch.vectors.into_iter().next()?;
+        let model = self.resolve_stored_model_id(batch.model_id.as_deref());
+        Some((vector, model))
+    }
+
+    fn refresh_committed_embedding(&self, item: &MemoryRecord) {
+        let text = embedding_text(&item.title, &item.content);
+        if let Some((vector, model)) = self.embed_document(&text)
+            && let Ok(mut db) = self.lock_db()
+            && let Ok(Some((scope, worktree_id))) =
+                put_vector_if_current(db.conn_mut(), item, &model, &vector, &now_iso())
+            && let Ok(mut idx) = self.vector_index.write()
+        {
+            idx.upsert_scoped(
+                &item.project_slug,
+                model,
+                &item.id,
+                scope,
+                worktree_id,
+                &vector,
+            );
+        }
     }
 
     /// Rolls a memory record back to a historical revision from `history`.
@@ -2390,6 +2431,23 @@ impl MemoryVault {
 
     /// Rolls a memory record back using a pre-verified [`VerifiedProjectIdentity`].
     pub fn rollback_with_identity(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &RollbackRequest,
+    ) -> T3Result<ProtocolRollbackResponse> {
+        let result = self.rollback_detailed_with_identity(identity, req)?;
+        Ok(ProtocolRollbackResponse {
+            ok: result.ok,
+            action: result.action,
+            restored_from_version: result.restored_from_version,
+            restored_from_revision_id: result.restored_from_revision_id,
+            item: result.item,
+            error: result.error,
+        })
+    }
+
+    /// Rolls back using a verified identity and returns Markdown projection status.
+    pub fn rollback_detailed_with_identity(
         &self,
         identity: &VerifiedProjectIdentity,
         req: &RollbackRequest,
@@ -2412,26 +2470,27 @@ impl MemoryVault {
         let _locks = self.acquire_write_locks()?;
         let _ = self.sync_under_lock(bound)?;
 
-        let db = self.lock_db()?;
-        db.conn()
-            .execute_batch("BEGIN IMMEDIATE")
+        let mut db = self.lock_db()?;
+        let tx = db
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
         let tx_outcome =
             (|| -> T3Result<Result<(MemoryRecord, MemoryRevision, PendingProjection), String>> {
                 bound.identity.verify_unchanged()?;
                 let _owners = assert_project_rows_bound(
-                    db.conn(),
+                    &tx,
                     &bound.slug,
                     &bound.worktree_id,
                     &bound.canonical_root,
                 )?;
 
-                if let Some(own) = inspect_record_ownership(db.conn(), id)? {
+                if let Some(own) = inspect_record_ownership(&tx, id)? {
                     assert_record_ownership_for_bound(&own, bound)?;
                 }
                 let Some(current) =
-                    get_scoped_record_by_id(db.conn(), id, &bound.slug, &bound.worktree_id)?
+                    get_scoped_record_by_id(&tx, id, &bound.slug, &bound.worktree_id)?
                 else {
                     return Ok(Err(format!("memory not found: {id}")));
                 };
@@ -2465,7 +2524,11 @@ impl MemoryVault {
                 let Some(&target) = matches.first() else {
                     return Ok(Err("history version not found".to_owned()));
                 };
-                if contains_secret(&target.title) || contains_secret(&target.content) {
+                if contains_secret(&target.title)
+                    || contains_secret(&target.content)
+                    || contains_secret(&target.agent)
+                    || contains_secret(&current.branch_name)
+                {
                     return Err(T3Error::SecretDetected {
                         context: SECRET_ERROR.to_owned(),
                     });
@@ -2489,50 +2552,28 @@ impl MemoryVault {
                     updated_at: updated.updated_at.clone(),
                 };
 
-                upsert_record(db.conn(), &updated)?;
-                delete_vector(db.conn(), &updated.id)?;
-                Self::record_pending_projection_in_tx(db.conn(), &projection)?;
+                upsert_record(&tx, &updated)?;
+                delete_vector(&tx, &updated.id)?;
+                Self::record_pending_projection_in_tx(&tx, &projection)?;
                 Ok(Ok((updated, target.clone(), projection)))
             })();
 
-        let (item, target, projection) = match tx_outcome {
-            Ok(Ok(triple)) => {
-                db.conn().execute_batch("COMMIT").map_err(sqlite_err)?;
-                triple
-            }
-            Ok(Err(domain_err)) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
-                return Ok(rollback_err(domain_err));
-            }
-            Err(err) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
-                return Err(err);
-            }
+        let (item, target, projection) = match tx_outcome? {
+            Ok(triple) => triple,
+            Err(domain_err) => return Ok(rollback_err(domain_err)),
         };
+        tx.commit().map_err(sqlite_err)?;
 
-        // Refresh in-memory vector cache ONLY AFTER SQLite commit succeeded!
-        if let Ok(batch) = self.embed_provider.embed(
-            &[embedding_text(&item.title, &item.content)],
-            Some("document"),
-        ) && let Some(vec) = batch.vectors.into_iter().next()
-        {
-            let stored_model = self.resolve_stored_model_id(batch.model_id.as_deref());
-            put_vector(db.conn(), &item.id, &stored_model, &vec, &now_iso())?;
-            if let Ok(mut idx) = self.vector_index.write() {
-                idx.upsert_scoped(
-                    &bound.slug,
-                    &stored_model,
-                    &item.id,
-                    item.scope,
-                    &item.worktree_id,
-                    &vec,
-                );
-            }
-        } else if let Ok(mut idx) = self.vector_index.write() {
-            idx.remove(&item.id);
-        }
+        self.apply_vector_invalidations(std::slice::from_ref(&item.id));
+        let publish_warning = self
+            .publish_projection_after_commit(db.conn(), &projection)
+            .err()
+            .map(|err| err.to_string());
+        let markdown_pending = publish_warning.is_some();
+        drop(db);
+        drop(_locks);
 
-        self.publish_projection_after_commit(db.conn(), &projection)?;
+        self.refresh_committed_embedding(&item);
 
         Ok(RollbackResponse {
             ok: true,
@@ -2540,7 +2581,8 @@ impl MemoryVault {
             restored_from_version: Some(target.version),
             restored_from_revision_id: Some(target.revision_id),
             item: Some(item),
-            error: None,
+            error: publish_warning,
+            markdown_pending,
         })
     }
 
@@ -3768,6 +3810,7 @@ fn rollback_err(msg: impl Into<String>) -> RollbackResponse {
         restored_from_revision_id: None,
         item: None,
         error: Some(msg.into()),
+        markdown_pending: false,
     }
 }
 
@@ -5884,5 +5927,698 @@ mod tests {
                 .is_err()
         );
         assert!(!state_dir.exists());
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn required_item(item: Option<MemoryRecord>) -> std::io::Result<MemoryRecord> {
+        item.ok_or_else(|| std::io::Error::other("expected committed memory record"))
+    }
+
+    struct ObservedEmbed<F> {
+        vault_dir: PathBuf,
+        vault: Arc<Mutex<std::sync::Weak<MemoryVault>>>,
+        inner: Arc<MockEmbedProvider>,
+        after_compute: F,
+    }
+
+    impl<F> EmbedProvider for ObservedEmbed<F>
+    where
+        F: Fn(&str) -> T3Result<()> + Send + Sync,
+    {
+        fn embed(&self, texts: &[String], input_type: Option<&str>) -> T3Result<EmbedBatch> {
+            {
+                let _vault_lock =
+                    FlockGuard::try_lock_exclusive(self.vault_dir.join("_state/vault.lock"))?;
+                let _dream_lock =
+                    FlockGuard::try_lock_exclusive(self.vault_dir.join("_state/dream-tx.lock"))?;
+                let bound_vault = self
+                    .vault
+                    .lock()
+                    .map_err(|_| T3Error::Other("test vault reference poisoned".to_owned()))?;
+                if let Some(vault) = bound_vault.upgrade() {
+                    let _db = vault.db.try_lock().map_err(|_| {
+                        T3Error::Other("database mutex held during embedding".to_owned())
+                    })?;
+                }
+            }
+            let batch = self.inner.embed(texts, input_type)?;
+            for text in texts {
+                (self.after_compute)(text)?;
+            }
+            Ok(batch)
+        }
+
+        fn health(&self) -> Option<EmbedHealth> {
+            self.inner.health()
+        }
+    }
+
+    fn merge_requests(env: &TestEnv) -> (SaveRequest, SaveRequest) {
+        (
+            base_save(
+                &env.primary_repo,
+                "SQLite WAL Lock Discipline",
+                "Keep SQLite WAL mode enabled and avoid holding file locks over HTTP calls.",
+            ),
+            base_save(
+                &env.primary_repo,
+                "SQLite WAL Lock Discipline Note",
+                "Keep SQLite WAL mode enabled and avoid holding file locks over HTTP calls in production workers.",
+            ),
+        )
+    }
+
+    #[test]
+    fn nit_2_precompute_embed_runs_before_write_locks_and_merged_reembed_runs_after_unlock()
+    -> TestResult {
+        let env = TestEnv::new("nit-2-preembed");
+        let (seed, incoming) = merge_requests(&env);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let embed = Arc::new(ObservedEmbed {
+            vault_dir: env.vault_dir.clone(),
+            vault: Arc::default(),
+            inner: MockEmbedProvider::new("mock-lock-check", 8),
+            after_compute: move |text: &str| {
+                observed
+                    .lock()
+                    .map_err(|_| T3Error::Other("test calls poisoned".to_owned()))?
+                    .push(text.to_owned());
+                Ok(())
+            },
+        });
+        let vault = MemoryVault::open(&env.vault_dir, embed)?;
+        let identity = vault.bind_identity(&env.primary_repo)?;
+        let r1 = vault.save_detailed_with_identity(&identity, &seed, SaveOptions::default())?;
+        assert!(r1.response.ok && r1.saved && !r1.markdown_pending);
+        assert_eq!(vault.indexed_vector_count(), 1);
+
+        let r2 = vault.save_detailed_with_identity(&identity, &incoming, SaveOptions::default())?;
+        assert!(r2.response.ok && r2.saved);
+        assert_eq!(r2.response.action.as_deref(), Some("merged"));
+        let item = required_item(r2.response.item)?;
+        assert_eq!(item.title, seed.title);
+        assert_eq!(item.content, incoming.content);
+        assert_eq!(
+            *calls
+                .lock()
+                .map_err(|_| std::io::Error::other("test calls poisoned"))?,
+            [
+                embedding_text(&seed.title, &seed.content),
+                embedding_text(&incoming.title, &incoming.content),
+                embedding_text(&seed.title, &incoming.content),
+            ]
+        );
+        assert_eq!(vault.indexed_vector_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn merged_embedding_cas_skips_a_concurrent_version_change_or_delete() -> TestResult {
+        for deleted in [false, true] {
+            let env = TestEnv::new("merged-embed-cas");
+            let (seed, incoming) = merge_requests(&env);
+            let final_text = embedding_text(&seed.title, &incoming.content);
+            let db_path = env.vault_dir.join("index.sqlite");
+            let other_path = db_path.clone();
+            let title = seed.title.clone();
+            let ran = Arc::new(AtomicBool::new(false));
+            let mutation_ran = Arc::clone(&ran);
+            let embed = Arc::new(ObservedEmbed {
+                vault_dir: env.vault_dir.clone(),
+                vault: Arc::default(),
+                inner: MockEmbedProvider::new("merge-model", 8),
+                after_compute: move |text: &str| {
+                    if text != final_text {
+                        return Ok(());
+                    }
+                    let mut conn = Connection::open(&other_path).map_err(sqlite_err)?;
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(sqlite_err)?;
+                    let id: String = tx
+                        .query_row(
+                            "SELECT id FROM memories WHERE title = ?1",
+                            [&title],
+                            |row| row.get(0),
+                        )
+                        .map_err(sqlite_err)?;
+                    if deleted {
+                        delete_record_by_id(&tx, &id)?;
+                    } else {
+                        // Keep identical text and hash to catch a comparison missing version.
+                        tx.execute(
+                            "UPDATE memories SET version = version + 1 WHERE id = ?1",
+                            [&id],
+                        )
+                        .map_err(sqlite_err)?;
+                        put_vector(&tx, &id, "concurrent-model", &[1.0, 0.0], &now_iso())?;
+                    }
+                    tx.commit().map_err(sqlite_err)?;
+                    mutation_ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            });
+            let vault = MemoryVault::open(&env.vault_dir, embed)?;
+            assert!(vault.save(&seed)?.ok);
+            let merged = vault.save(&incoming)?;
+            assert_eq!(merged.action.as_deref(), Some("merged"));
+            let item = required_item(merged.item)?;
+            assert!(ran.load(Ordering::SeqCst));
+            assert_eq!(vault.indexed_vector_count(), 0);
+            let other = Connection::open(&db_path)?;
+            let version: Option<u32> = other
+                .query_row(
+                    "SELECT version FROM memories WHERE id = ?1",
+                    [&item.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let model: Option<String> = other
+                .query_row(
+                    "SELECT model_id FROM memory_vectors WHERE id = ?1",
+                    [&item.id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            assert_eq!(version, (!deleted).then_some(item.version + 1));
+            assert_eq!(model.as_deref(), (!deleted).then_some("concurrent-model"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn precomputed_vector_failure_rolls_back_the_record_update() -> TestResult {
+        let env = TestEnv::new("save-atomic-vector");
+        let vault = MemoryVault::open(&env.vault_dir, MockEmbedProvider::new("save-model", 8))?;
+        let original = required_item(
+            vault
+                .save(&base_save(&env.primary_repo, "Seed", "First body"))?
+                .item,
+        )?;
+        let conn = Connection::open(env.vault_dir.join("index.sqlite"))?;
+        conn.execute_batch(
+            "CREATE TRIGGER reject_vector BEFORE INSERT ON memory_vectors
+             BEGIN SELECT RAISE(ABORT, 'test vector write failure'); END;",
+        )?;
+        let mut update = base_save(&env.primary_repo, "Seed", "Different body");
+        update.id = Some(original.id.clone());
+        assert!(vault.save(&update).is_err());
+
+        let (version, content): (u32, String) = conn.query_row(
+            "SELECT version, content FROM memories WHERE id = ?1",
+            [&original.id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((version, content), (original.version, original.content));
+        assert!(
+            get_meta(
+                &conn,
+                &format!("{PENDING_PROJECTION_PREFIX}{}", original.project_slug)
+            )?
+            .is_none()
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM memory_vectors WHERE id = ?1",
+                [&original.id],
+                |row| row.get::<_, u32>(0),
+            )?,
+            1
+        );
+        assert_eq!(vault.indexed_vector_count(), 1);
+        Ok(())
+    }
+
+    fn rollback_to_first(env: &TestEnv, id: &str) -> RollbackRequest {
+        RollbackRequest {
+            project_root: Some(env.primary_repo.to_string_lossy().into_owned()),
+            project_slug: None,
+            id: id.to_owned(),
+            revision_id: None,
+            target_version: Some(1),
+            reject_protected_rollback: None,
+        }
+    }
+
+    #[test]
+    fn rollback_reports_pending_markdown_and_reembeds_after_releasing_all_locks() -> TestResult {
+        let env = TestEnv::new("rollback-pending");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let weak_vault = Arc::new(Mutex::new(std::sync::Weak::new()));
+        let embed = Arc::new(ObservedEmbed {
+            vault_dir: env.vault_dir.clone(),
+            vault: Arc::clone(&weak_vault),
+            inner: MockEmbedProvider::new("rollback-model", 8),
+            after_compute: move |text: &str| {
+                observed
+                    .lock()
+                    .map_err(|_| T3Error::Other("test calls poisoned".to_owned()))?
+                    .push(text.to_owned());
+                Ok(())
+            },
+        });
+        let vault = Arc::new(MemoryVault::open(&env.vault_dir, embed)?);
+        *weak_vault
+            .lock()
+            .map_err(|_| std::io::Error::other("test vault reference poisoned"))? =
+            Arc::downgrade(&vault);
+        let original = required_item(
+            vault
+                .save(&base_save(&env.primary_repo, "Seed", "Original body"))?
+                .item,
+        )?;
+        let mut edit = base_save(&env.primary_repo, "Seed", "New body");
+        edit.id = Some(original.id.clone());
+        assert_eq!(required_item(vault.save(&edit)?.item)?.version, 2);
+        calls
+            .lock()
+            .map_err(|_| std::io::Error::other("test calls poisoned"))?
+            .clear();
+
+        let md_path = module_file_for(
+            &env.vault_dir,
+            &original.project_slug,
+            MemoryModule::Constraints,
+        );
+        fs::remove_file(&md_path)?;
+        fs::create_dir(&md_path)?;
+        fs::write(md_path.join("blocker"), b"block atomic rename")?;
+        let rollback = vault.rollback(&rollback_to_first(&env, &original.id))?;
+        assert!(rollback.ok);
+        assert!(rollback.markdown_pending);
+        assert!(
+            rollback
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("sqlite committed, markdown pending publication"))
+        );
+        let wire = serde_json::to_value(&rollback)?;
+        assert_eq!(wire["markdownPending"], true);
+        assert!(
+            !serde_json::from_value::<RollbackResponse>(serde_json::json!({"ok": true}))?
+                .markdown_pending
+        );
+        let restored = required_item(rollback.item)?;
+        assert_eq!(restored.version, 3);
+        assert_eq!(restored.content, original.content);
+        assert_eq!(
+            *calls
+                .lock()
+                .map_err(|_| std::io::Error::other("test calls poisoned"))?,
+            [embedding_text(&original.title, &original.content)]
+        );
+        assert_eq!(vault.indexed_vector_count(), 1);
+
+        let outbox_key = format!("{PENDING_PROJECTION_PREFIX}{}", original.project_slug);
+        assert!(get_meta(vault.lock_db()?.conn(), &outbox_key)?.is_some());
+        drop(vault);
+        fs::remove_dir_all(&md_path)?;
+        let reopened = MemoryVault::open_offline(&env.vault_dir)?;
+        let markdown = fs::read_to_string(&md_path)?;
+        assert!(markdown.contains("Original body"));
+        let db = reopened.lock_db()?;
+        assert!(get_meta(db.conn(), &outbox_key)?.is_none());
+        assert_eq!(
+            db.conn().query_row(
+                "SELECT version FROM memories WHERE id = ?1",
+                [&original.id],
+                |row| row.get::<_, u32>(0),
+            )?,
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn save_rejects_secret_branch_names_from_the_request_git_and_existing_record() -> TestResult {
+        let env = TestEnv::new("save-secret-branch");
+        let vault = MemoryVault::open_offline(&env.vault_dir)?;
+        let mut request = base_save(&env.primary_repo, "Seed", "Safe body");
+        let github = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+        let openai = "sk-1234567890abcdef";
+        for secret in [github, openai] {
+            request.branch_name = Some(format!("feature/{secret}"));
+            assert!(matches!(
+                vault.save(&request),
+                Err(T3Error::SecretDetected { .. })
+            ));
+        }
+        request.branch_name = None;
+        let head_path = env.primary_repo.join(".git/HEAD");
+        fs::write(&head_path, format!("ref: refs/heads/feature/{github}\n"))?;
+        assert!(matches!(
+            vault.save(&request),
+            Err(T3Error::SecretDetected { .. })
+        ));
+        let conn = Connection::open(env.vault_dir.join("index.sqlite"))?;
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM memories", [], |row| row
+                .get::<_, u32>(0))?,
+            0
+        );
+
+        fs::write(&head_path, "ref: refs/heads/main\n")?;
+        let saved = required_item(vault.save(&request)?.item)?;
+        conn.execute(
+            "UPDATE memories SET branch_name = ?1 WHERE id = ?2",
+            params![openai, saved.id],
+        )?;
+        fs::write(head_path, "ref: refs/tags/fixture\n")?;
+        assert!(
+            vault
+                .bind_identity(&env.primary_repo)?
+                .worktree()
+                .branch_name
+                .is_empty()
+        );
+        request.id = Some(saved.id.clone());
+        request.content = "Updated body".to_owned();
+        assert!(matches!(
+            vault.save(&request),
+            Err(T3Error::SecretDetected { .. })
+        ));
+        assert_eq!(
+            conn.query_row(
+                "SELECT content FROM memories WHERE id = ?1",
+                [&saved.id],
+                |row| row.get::<_, String>(0),
+            )?,
+            saved.content
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_rejects_legacy_secret_branches_on_the_record_and_its_history() -> TestResult {
+        let env = TestEnv::new("rollback-secret-branch");
+        let vault = MemoryVault::open_offline(&env.vault_dir)?;
+        let original = required_item(
+            vault
+                .save(&base_save(&env.primary_repo, "Seed", "First body"))?
+                .item,
+        )?;
+        let mut edit = base_save(&env.primary_repo, "Seed", "Second body");
+        edit.id = Some(original.id.clone());
+        assert_eq!(required_item(vault.save(&edit)?.item)?.version, 2);
+        let rollback = rollback_to_first(&env, &original.id);
+        let conn = Connection::open(env.vault_dir.join("index.sqlite"))?;
+        let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+        conn.execute(
+            "UPDATE memories SET branch_name = ?1 WHERE id = ?2",
+            params![secret, original.id],
+        )?;
+        assert!(matches!(
+            vault.rollback(&rollback),
+            Err(T3Error::SecretDetected { .. })
+        ));
+        conn.execute(
+            "UPDATE memories SET branch_name = 'main', history_json = json_set(history_json, '$[0].branch_name', ?1)
+             WHERE id = ?2",
+            params![secret, original.id],
+        )?;
+        assert!(matches!(
+            vault.rollback(&rollback),
+            Err(T3Error::SecretDetected { .. })
+        ));
+        assert_eq!(
+            conn.query_row(
+                "SELECT version FROM memories WHERE id = ?1",
+                [&original.id],
+                |row| row.get::<_, u32>(0),
+            )?,
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn markdown_sync_rejects_secret_branch_metadata_before_writing_any_rows() -> TestResult {
+        let env = TestEnv::new("markdown-secret-branch");
+        let vault = MemoryVault::open_offline(&env.vault_dir)?;
+        let original = required_item(
+            vault
+                .save(&base_save(&env.primary_repo, "Seed", "First body"))?
+                .item,
+        )?;
+        let md_path = module_file_for(
+            &env.vault_dir,
+            &original.project_slug,
+            MemoryModule::Constraints,
+        );
+        let conn = Connection::open(env.vault_dir.join("index.sqlite"))?;
+        let secret = "sk-1234567890abcdef";
+        for history_only in [false, true] {
+            let marker = serde_json::json!({
+                "branch": if history_only { "main" } else { secret },
+                "history": [{ "version": 1, "branchName": if history_only { secret } else { "main" } }]
+            });
+            fs::write(
+                &md_path,
+                format!("## Forged Rule\n<!-- mem:{marker} -->\nClean body\n"),
+            )?;
+            assert!(matches!(
+                vault.sync_from_markdown_if_changed(&env.primary_repo, None),
+                Err(T3Error::SecretDetected { .. })
+            ));
+            let rows: Vec<String> = conn
+                .prepare("SELECT id FROM memories")?
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(rows, std::slice::from_ref(&original.id));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nit_3_markdown_publish_failure_returns_markdown_pending_and_self_heals_on_reopen() {
+        let env = TestEnv::new("nit-3-md-pending");
+        let slug: String;
+        let pending_id: String;
+
+        {
+            let vault = MemoryVault::open_offline(&env.vault_dir).unwrap();
+            let identity = vault.bind_identity(&env.primary_repo).unwrap();
+
+            // Seed initial record so project directory exists.
+            let seed = vault
+                .save_detailed_with_identity(
+                    &identity,
+                    &base_save(&env.primary_repo, "Seed Rule", "Initial safe content."),
+                    SaveOptions::default(),
+                )
+                .unwrap();
+            assert!(seed.response.ok && seed.saved && !seed.markdown_pending);
+            slug = seed.response.item.unwrap().project_slug;
+
+            // Replace `constraints.md` with a non-empty directory so Markdown projection fails
+            // deterministically after SQLite COMMIT while read-only sync pre-check skips it.
+            let md_path = module_file_for(vault.vault_dir(), &slug, MemoryModule::Constraints);
+            fs::remove_file(&md_path).unwrap();
+            fs::create_dir_all(&md_path).unwrap();
+            fs::write(md_path.join("blocker"), b"block atomic rename").unwrap();
+
+            let mut req2 = base_save(
+                &env.primary_repo,
+                "Committed Pending Rule",
+                "Committed in SQLite while Markdown publication fails.",
+            );
+            req2.auto_evolve = Some(false);
+            let detailed = vault
+                .save_detailed_with_identity(&identity, &req2, SaveOptions::default())
+                .unwrap();
+            assert!(detailed.response.ok);
+            assert!(detailed.saved);
+            assert!(detailed.markdown_pending);
+            assert!(
+                detailed
+                    .response
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("sqlite committed, markdown pending publication")),
+                "unexpected publish warning: {:?}",
+                detailed.response.error
+            );
+            pending_id = detailed.response.item.unwrap().id;
+
+            // Outbox marker MUST remain intact in SQLite `meta`.
+            let db = vault.lock_db().unwrap();
+            assert!(
+                get_meta(db.conn(), &format!("{PENDING_PROJECTION_PREFIX}{slug}"))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        // Remove the blocking directory and reopen vault -> startup MUST self-heal outbox!
+        let md_path = module_file_for(&env.vault_dir, &slug, MemoryModule::Constraints);
+        fs::remove_dir_all(&md_path).unwrap();
+
+        let reopened = MemoryVault::open_offline(&env.vault_dir).unwrap();
+        assert!(md_path.is_file());
+        let md_text = fs::read_to_string(&md_path).unwrap();
+        assert!(md_text.contains(&pending_id));
+        assert!(md_text.contains("Committed Pending Rule"));
+
+        let index_text =
+            fs::read_to_string(project_dir_for(reopened.vault_dir(), &slug).join("INDEX.md"))
+                .unwrap();
+        assert!(index_text.contains("Committed Pending Rule"));
+
+        let db = reopened.lock_db().unwrap();
+        assert!(
+            get_meta(db.conn(), &format!("{PENDING_PROJECTION_PREFIX}{slug}"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn nit_4_embed_failure_on_content_update_deletes_stale_sqlite_vector_for_cross_process_refresh()
+    {
+        use std::sync::atomic::AtomicBool;
+
+        struct ToggleEmbed {
+            fail_embed: AtomicBool,
+        }
+
+        impl EmbedProvider for ToggleEmbed {
+            fn embed(&self, texts: &[String], _input_type: Option<&str>) -> T3Result<EmbedBatch> {
+                if self.fail_embed.load(Ordering::SeqCst) {
+                    return Err(T3Error::Other("simulated embed outage".to_owned()));
+                }
+                Ok(EmbedBatch {
+                    vectors: texts
+                        .iter()
+                        .map(|t| {
+                            if t.contains("quantum") {
+                                vec![1.0, 0.0, 0.0, 0.0]
+                            } else {
+                                vec![0.0, 1.0, 0.0, 0.0]
+                            }
+                        })
+                        .collect(),
+                    model_id: Some("toggle-model-v1".to_owned()),
+                })
+            }
+
+            fn health(&self) -> Option<EmbedHealth> {
+                Some(EmbedHealth {
+                    model_id: Some("toggle-model-v1".to_owned()),
+                    dim: Some(4),
+                })
+            }
+        }
+
+        let env = TestEnv::new("nit-4-stale-vec");
+        let embed = Arc::new(ToggleEmbed {
+            fail_embed: AtomicBool::new(false),
+        });
+        let vault_a = MemoryVault::open(&env.vault_dir, embed.clone()).unwrap();
+        let vault_b = MemoryVault::open(&env.vault_dir, embed.clone()).unwrap();
+
+        // 1. Save record via vault_b while embedding works.
+        let saved = vault_b
+            .save(&base_save(
+                &env.primary_repo,
+                "Quantum Cache",
+                "Special quantum semantic entry",
+            ))
+            .unwrap()
+            .item
+            .unwrap();
+
+        // vault_a caches the old vector via PRAGMA data_version refresh.
+        let initial_hits = vault_a
+            .search(&SearchRequest {
+                project_root: Some(env.primary_repo.to_string_lossy().into_owned()),
+                query: Some("quantum".to_owned()),
+                ..SearchRequest::default()
+            })
+            .unwrap();
+        assert_eq!(initial_hits.items.len(), 1);
+        assert_eq!(vault_a.indexed_vector_count(), 1);
+
+        // 2. Simulate embed outage and update the record's content via vault_b.
+        embed.fail_embed.store(true, Ordering::SeqCst);
+        let mut update = base_save(
+            &env.primary_repo,
+            "Ordinary Note",
+            "Completely unrelated plain text after update",
+        );
+        update.id = Some(saved.id.clone());
+        let updated = vault_b.save(&update).unwrap();
+        assert!(updated.ok);
+        assert_eq!(vault_b.indexed_vector_count(), 0);
+
+        // SQLite `memory_vectors` MUST have zero rows for the updated ID!
+        {
+            let db = vault_b.lock_db().unwrap();
+            let vec_count: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_vectors WHERE id = ?1",
+                    params![&saved.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(vec_count, 0);
+        }
+
+        // 3. Re-enable embed provider for query encoding on vault_a; PRAGMA data_version refresh
+        //    MUST drop the stale vector and NEVER resurrect the old "quantum" hit!
+        embed.fail_embed.store(false, Ordering::SeqCst);
+        let after_hits = vault_a
+            .search(&SearchRequest {
+                project_root: Some(env.primary_repo.to_string_lossy().into_owned()),
+                query: Some("quantum".to_owned()),
+                min_cosine: Some(0.5),
+                ..SearchRequest::default()
+            })
+            .unwrap();
+        assert_eq!(vault_a.indexed_vector_count(), 0);
+        assert!(
+            after_hits.items.is_empty(),
+            "stale vector must never resurrect across processes: {:?}",
+            after_hits.items
+        );
+    }
+
+    #[test]
+    fn nit_5_secret_gate_blocks_secrets_in_kind_and_agent_fields() {
+        let env = TestEnv::new("nit-5-secret-fields");
+        let vault = MemoryVault::open_offline(&env.vault_dir).unwrap();
+
+        let mut bad_kind = base_save(
+            &env.primary_repo,
+            "Clean Title",
+            "Completely clean body content.",
+        );
+        bad_kind.kind = Some("api_key=sk-1234567890abcdef".to_owned());
+        assert!(matches!(
+            vault.save(&bad_kind),
+            Err(T3Error::SecretDetected { .. })
+        ));
+
+        let mut bad_agent = base_save(
+            &env.primary_repo,
+            "Clean Title",
+            "Completely clean body content.",
+        );
+        bad_agent.agent = Some("ghp_1234567890abcdefghijklmnopqrstuvwxyz".to_owned());
+        assert!(matches!(
+            vault.save(&bad_agent),
+            Err(T3Error::SecretDetected { .. })
+        ));
+
+        let listed = vault
+            .search(&SearchRequest {
+                project_root: Some(env.primary_repo.to_string_lossy().into_owned()),
+                ..SearchRequest::default()
+            })
+            .unwrap();
+        assert!(listed.items.is_empty());
     }
 }

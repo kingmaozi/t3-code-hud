@@ -14,10 +14,16 @@ use t3_core::{T3Error, T3Result};
 
 /// Default local embedding service URL (`embed-server.py`).
 pub const DEFAULT_EMBED_URL: &str = "http://127.0.0.1:8001/v1/embeddings";
-/// Default HTTP connect timeout.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
-/// Default HTTP read/write timeout.
-pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_millis(2_000);
+/// Default HTTP connect timeout (`1.5s`, giving loopback cold-start headroom).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Default HTTP single read/write IO timeout (clamped by remaining total deadline).
+pub const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default single-request end-to-end total timeout (`10s`, aligned with Node.js 10,000ms).
+pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default elastic upper bound for multi-text batch embedding requests (`30s`).
+pub const DEFAULT_MAX_BATCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Incremental per-extra-text budget added to multi-text batches up to [`DEFAULT_MAX_BATCH_TOTAL_TIMEOUT`].
+const BATCH_EXTRA_ITEM_TIMEOUT: Duration = Duration::from_secs(1);
 /// Default maximum HTTP response body size (16 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum HTTP header block size (64 KiB).
@@ -251,7 +257,8 @@ pub struct LoopbackEmbedConfig {
     /// Socket read/write timeout.
     pub io_timeout: Duration,
     /// Optional single end-to-end deadline budget covering connect, write, read, and reconnect.
-    /// Defaults to `connect_timeout + io_timeout` when `None`.
+    /// When `None`, defaults to `io_timeout.max(connect_timeout)` (`10s` with defaults) for
+    /// single-item requests and scales elastically with batch size up to `30s`.
     pub total_timeout: Option<Duration>,
     /// Maximum allowed HTTP response body bytes.
     pub max_response_bytes: usize,
@@ -345,6 +352,12 @@ fn remaining_deadline(deadline: Instant) -> T3Result<Duration> {
         })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RequestBudget {
+    deadline: Instant,
+    io_timeout: Duration,
+}
+
 /// Pure-Rust HTTP/1.1 Keep-Alive client restricted strictly to loopback addresses.
 pub struct LoopbackHttpEmbedClient {
     endpoint: LoopbackEndpoint,
@@ -353,6 +366,7 @@ pub struct LoopbackHttpEmbedClient {
     connect_timeout: Duration,
     io_timeout: Duration,
     total_timeout: Duration,
+    explicit_total_timeout: Option<Duration>,
     max_response_bytes: usize,
     pool: Mutex<Option<PooledStream>>,
 }
@@ -365,6 +379,7 @@ impl std::fmt::Debug for LoopbackHttpEmbedClient {
             .field("connect_timeout", &self.connect_timeout)
             .field("io_timeout", &self.io_timeout)
             .field("total_timeout", &self.total_timeout)
+            .field("explicit_total_timeout", &self.explicit_total_timeout)
             .finish()
     }
 }
@@ -391,16 +406,23 @@ impl LoopbackHttpEmbedClient {
             Some(url) => parse_loopback_url(url)?,
             None => endpoint.clone(),
         };
-        let total_timeout = config
+        let explicit_total_timeout = config
             .total_timeout
-            .unwrap_or_else(|| config.connect_timeout.saturating_add(config.io_timeout));
+            .map(|d| d.max(Duration::from_millis(1)));
+        let total_timeout = explicit_total_timeout.unwrap_or_else(|| {
+            config
+                .io_timeout
+                .max(config.connect_timeout)
+                .max(Duration::from_millis(1))
+        });
         Ok(Self {
             endpoint,
             health_endpoint,
             model_name: config.model_name,
             connect_timeout: config.connect_timeout,
             io_timeout: config.io_timeout,
-            total_timeout: total_timeout.max(Duration::from_millis(1)),
+            total_timeout,
+            explicit_total_timeout,
             max_response_bytes: config.max_response_bytes.max(1024),
             pool: Mutex::new(None),
         })
@@ -412,17 +434,48 @@ impl LoopbackHttpEmbedClient {
         &self.endpoint
     }
 
-    fn connect_fresh(&self, addr: SocketAddr, deadline: Instant) -> T3Result<TcpStream> {
+    /// Computes the effective end-to-end total timeout for a request of `batch_len` texts.
+    #[must_use]
+    pub fn effective_total_timeout(&self, batch_len: usize) -> Duration {
+        if let Some(explicit) = self.explicit_total_timeout {
+            return explicit;
+        }
+        if batch_len <= 1 {
+            return self.total_timeout;
+        }
+        let extra_items = u32::try_from(batch_len.saturating_sub(1)).unwrap_or(u32::MAX);
+        let extra = BATCH_EXTRA_ITEM_TIMEOUT.saturating_mul(extra_items);
+        let cap = self.total_timeout.max(DEFAULT_MAX_BATCH_TOTAL_TIMEOUT);
+        self.total_timeout.saturating_add(extra).min(cap)
+    }
+
+    fn request_budget(&self, batch_len: usize) -> RequestBudget {
+        let total_budget = self.effective_total_timeout(batch_len);
+        let io_timeout = if batch_len > 1
+            && self.explicit_total_timeout.is_none()
+            && self.io_timeout >= self.total_timeout
+        {
+            total_budget
+        } else {
+            self.io_timeout.min(total_budget)
+        };
+        RequestBudget {
+            deadline: Instant::now() + total_budget,
+            io_timeout: io_timeout.max(Duration::from_millis(1)),
+        }
+    }
+
+    fn connect_fresh(&self, addr: SocketAddr, budget: RequestBudget) -> T3Result<TcpStream> {
         if !addr.ip().is_loopback() {
             return Err(T3Error::Protocol(format!(
                 "refusing non-loopback socket target: {addr}"
             )));
         }
-        let rem = remaining_deadline(deadline)?;
+        let rem = remaining_deadline(budget.deadline)?;
         let connect_budget = rem.min(self.connect_timeout);
         let stream = TcpStream::connect_timeout(&addr, connect_budget)?;
         let _ = stream.set_nodelay(true);
-        let io_rem = remaining_deadline(deadline)?.min(self.io_timeout);
+        let io_rem = remaining_deadline(budget.deadline)?.min(budget.io_timeout);
         stream.set_read_timeout(Some(io_rem))?;
         stream.set_write_timeout(Some(io_rem))?;
         Ok(stream)
@@ -434,13 +487,14 @@ impl LoopbackHttpEmbedClient {
         method: &str,
         path: &str,
         body: Option<&[u8]>,
+        batch_len: usize,
     ) -> T3Result<HttpResponse> {
-        let deadline = Instant::now() + self.total_timeout;
+        let budget = self.request_budget(batch_len);
         let can_reuse_pool = ep.socket_addr == self.endpoint.socket_addr;
 
         // First attempt: reuse pooled keep-alive socket if available (within shared deadline).
         if can_reuse_pool && let Some(pooled) = self.take_pooled() {
-            match self.exchange_on_stream(pooled.stream, ep, method, path, body, deadline) {
+            match self.exchange_on_stream(pooled.stream, ep, method, path, body, budget) {
                 Ok((resp, returned_stream)) => {
                     if let Some(s) = returned_stream {
                         self.put_pooled(s);
@@ -449,7 +503,7 @@ impl LoopbackHttpEmbedClient {
                 }
                 Err(err) => {
                     // If total deadline is already exhausted, do NOT reconnect.
-                    if remaining_deadline(deadline).is_err() {
+                    if remaining_deadline(budget.deadline).is_err() {
                         return Err(err);
                     }
                     // Stale keep-alive socket closed by peer; fall through to fresh connect
@@ -459,9 +513,9 @@ impl LoopbackHttpEmbedClient {
         }
 
         // Fresh connection attempt sharing the exact same total deadline.
-        let fresh = self.connect_fresh(ep.socket_addr, deadline)?;
+        let fresh = self.connect_fresh(ep.socket_addr, budget)?;
         let (resp, returned_stream) =
-            self.exchange_on_stream(fresh, ep, method, path, body, deadline)?;
+            self.exchange_on_stream(fresh, ep, method, path, body, budget)?;
         if can_reuse_pool && let Some(s) = returned_stream {
             self.put_pooled(s);
         }
@@ -485,7 +539,7 @@ impl LoopbackHttpEmbedClient {
         method: &str,
         path: &str,
         body: Option<&[u8]>,
-        deadline: Instant,
+        budget: RequestBudget,
     ) -> T3Result<(HttpResponse, Option<TcpStream>)> {
         let mut req_buf = String::with_capacity(256);
         req_buf.push_str(method);
@@ -504,8 +558,8 @@ impl LoopbackHttpEmbedClient {
 
         let mut dstream = DeadlineStream {
             stream,
-            deadline,
-            io_timeout: self.io_timeout,
+            deadline: budget.deadline,
+            io_timeout: budget.io_timeout,
         };
         dstream.write_all(req_buf.as_bytes())?;
         if let Some(payload) = body {
@@ -877,6 +931,7 @@ impl EmbedProvider for LoopbackHttpEmbedClient {
             "POST",
             &self.endpoint.embed_path,
             Some(&body_bytes),
+            texts.len(),
         )?;
         if !(200..300).contains(&resp.status) {
             return Err(T3Error::Protocol(format!(
@@ -988,7 +1043,7 @@ impl EmbedProvider for LoopbackHttpEmbedClient {
             self.health_endpoint.health_path.as_str()
         };
 
-        if let Ok(resp) = self.send_http(&self.health_endpoint, "GET", health_path, None)
+        if let Ok(resp) = self.send_http(&self.health_endpoint, "GET", health_path, None, 1)
             && (200..300).contains(&resp.status)
             && let Ok(val) = serde_json::from_slice::<Value>(&resp.body)
             && let Some(parsed) = parse_health_json(&val)
@@ -998,7 +1053,7 @@ impl EmbedProvider for LoopbackHttpEmbedClient {
 
         // Fallback for OpenAI/oMLX servers (`127.0.0.1:8000`) that expose `/v1/models`
         // without a custom `/health` JSON body.
-        if let Ok(resp) = self.send_http(&self.endpoint, "GET", &self.endpoint.models_path, None)
+        if let Ok(resp) = self.send_http(&self.endpoint, "GET", &self.endpoint.models_path, None, 1)
             && (200..300).contains(&resp.status)
             && let Ok(val) = serde_json::from_slice::<Value>(&resp.body)
             && let Some(parsed) = parse_models_json(&val)
@@ -1345,5 +1400,52 @@ mod tests {
             "slow-drip request took {elapsed:?}, exceeding total_timeout=120ms budget"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn default_timeouts_scale_for_batches_and_respect_explicit_override() {
+        let default_client = LoopbackHttpEmbedClient::new(DEFAULT_EMBED_URL).unwrap();
+        assert_eq!(default_client.connect_timeout, Duration::from_millis(1_500));
+        assert_eq!(
+            default_client.effective_total_timeout(1),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            default_client.effective_total_timeout(16),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            default_client.effective_total_timeout(64),
+            Duration::from_secs(30)
+        );
+        // Single read/write IO budget tracks the scaled batch budget while remaining bounded.
+        assert_eq!(
+            default_client.request_budget(1).io_timeout,
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            default_client.request_budget(64).io_timeout,
+            Duration::from_secs(30)
+        );
+
+        // Explicit total_timeout override MUST remain strictly enforced even for large batches.
+        let custom_client = LoopbackHttpEmbedClient::with_config(LoopbackEmbedConfig {
+            embed_url: DEFAULT_EMBED_URL.to_owned(),
+            total_timeout: Some(Duration::from_millis(250)),
+            ..LoopbackEmbedConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            custom_client.effective_total_timeout(1),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            custom_client.effective_total_timeout(64),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            custom_client.request_budget(64).io_timeout,
+            Duration::from_millis(250)
+        );
     }
 }

@@ -344,10 +344,25 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "t3-control",
  "t3-core",
+ "t3-daemon",
  "t3-mcp",
  "t3-memory",
  "t3-protocol",
+]
+
+[[package]]
+name = "t3-control"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "t3-core",
+ "toml_edit",
 ]
 
 [[package]]
@@ -358,6 +373,21 @@ dependencies = [
  "regex",
  "sha2",
  "thiserror",
+]
+
+[[package]]
+name = "t3-daemon"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "t3-control",
+ "t3-core",
+ "t3-memory",
+ "t3-plugin-host",
+ "t3-protocol",
+ "t3-telemetry",
 ]
 
 [[package]]
@@ -384,11 +414,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "t3-plugin-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "t3-core",
+ "t3-protocol",
+]
+
+[[package]]
 name = "t3-protocol"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "t3-telemetry"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "t3-core",
+ "t3-protocol",
 ]
 
 [[package]]

@@ -31,9 +31,72 @@ const token = crypto.randomBytes(32).toString("hex");
 const bridgeLockFile = path.join(runDir, "hub-bridge.lock");
 const waitWord = new Int32Array(new SharedArrayBuffer(4));
 let backend = null;
+let rustDaemonBridge = null;
 let shuttingDown = false;
 let watchTimer = null;
 const disposedBackends = new WeakSet();
+
+function loadRustDaemonBridgeModule() {
+  try {
+    return require("./rust-daemon-bridge.cjs");
+  } catch {
+    return null;
+  }
+}
+
+function resolveRustDaemonRunDir() {
+  if (process.env.T3_HUB_RUST_RUN_DIR && process.env.T3_HUB_RUST_RUN_DIR.trim()) {
+    return path.resolve(process.env.T3_HUB_RUST_RUN_DIR.trim());
+  }
+  const preferred = path.join(runDir, "rust-daemon");
+  const sockCandidate = path.join(preferred, "hubd.sock");
+  if (Buffer.byteLength(sockCandidate, "utf8") <= 100) {
+    return preferred;
+  }
+  const digest = crypto.createHash("sha256").update(runDir).digest("hex").slice(0, 16);
+  return path.join("/tmp", `t3rd-${digest}`);
+}
+
+function getRustDaemonBridge() {
+  if (process.env.T3_HUB_RUST_DAEMON !== "1") return null;
+  if (rustDaemonBridge) return rustDaemonBridge;
+  const mod = loadRustDaemonBridgeModule();
+  if (!mod || !mod.isRustDaemonEnabled(process.env)) return null;
+  const binPath = mod.resolveRustBinaryPath({ binaryPath: process.env.T3_HUB_RUST_BIN });
+  if (!binPath) return null;
+  const daemonRunDir = resolveRustDaemonRunDir();
+  const builtinPluginsDir = [
+    path.join(pluginDir, "plugins"),
+    path.resolve(__dirname, "..", "plugins"),
+  ].find((dir) => {
+    try { return fs.statSync(dir).isDirectory(); } catch { return false; }
+  });
+  rustDaemonBridge = mod.createRustDaemonBridge({
+    binaryPath: binPath,
+    hubDir: process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub"),
+    runDir: daemonRunDir,
+    socketPath: path.join(daemonRunDir, "hubd.sock"),
+    vaultDir: process.env.T3_MEMORY_VAULT_DIR || process.env.T3_HUB_MEMORY_DIR,
+    builtinPluginsDir,
+    desktopOrigin: strippedDesktopOrigin() || undefined,
+    loopbackOrigin: allowedLoopbackOrigin || undefined,
+    embedUrl: process.env.T3_EMBED_URL,
+  });
+  return rustDaemonBridge;
+}
+
+function disposeRustDaemonBridge() {
+  const current = rustDaemonBridge;
+  rustDaemonBridge = null;
+  if (!current || typeof current.dispose !== "function") {
+    return Promise.resolve();
+  }
+  try {
+    return Promise.resolve(current.dispose()).catch(() => {});
+  } catch {
+    return Promise.resolve();
+  }
+}
 
 function readJsonNoFollow(filePath) {
   try { return JSON.parse(readRegularFileNoFollow(filePath)); }
@@ -180,7 +243,13 @@ const server = http.createServer((req, res) => {
           }
         }
         if (parsed?.originOnly !== true) {
+          await disposeRustDaemonBridge();
           backend = loadBackend();
+        } else if (originChanged && rustDaemonBridge?.isRunning?.()) {
+          await rustDaemonBridge.reload({
+            desktopOrigin: strippedDesktopOrigin(),
+            loopbackOrigin: allowedLoopbackOrigin,
+          }).catch(() => {});
         }
         if (originChanged) {
           publishBridgeRecords();
@@ -195,7 +264,10 @@ const server = http.createServer((req, res) => {
       }
       if (req.method === "POST" && req.url === "/hub-rpc") {
         const { action, payload } = JSON.parse(body || "{}");
-        const out = await backend.hubCall(action, payload || {}, { trustedLocalAdmin: false });
+        const rustBridge = getRustDaemonBridge();
+        const out = rustBridge
+          ? await rustBridge.hubRpc(action, payload || {})
+          : await backend.hubCall(action, payload || {}, { trustedLocalAdmin: false });
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(out?.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { ...out, outcomeUnknown: true } : out));
         return;
@@ -231,6 +303,7 @@ function shutdown(exitCode = 0) {
     clearInterval(watchTimer);
     watchTimer = null;
   }
+  disposeRustDaemonBridge();
   disposeBackend();
   cleanupFiles();
   try {
@@ -244,9 +317,11 @@ function shutdown(exitCode = 0) {
 }
 
 server.once("close", () => {
+  disposeRustDaemonBridge();
   disposeBackend();
 });
 process.once("beforeExit", () => {
+  disposeRustDaemonBridge();
   disposeBackend();
   cleanupFiles();
 });

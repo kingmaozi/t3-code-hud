@@ -4,13 +4,16 @@
 //! virtual table, indexes, and little-endian `f32` vector BLOB layout.
 
 use crate::time::{deterministic_legacy_revision_id, split_compact_json_array_elements};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params,
+    types::Value as SqlValue,
+};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use t3_core::{SafePathGuard, T3Error, T3Result, content_hash_for};
+use t3_core::{SECRET_ERROR, SafePathGuard, T3Error, T3Result, contains_secret, content_hash_for};
 use t3_protocol::memory::{MemoryModule, MemoryRecord, MemoryRevision, MemoryScope, ScopeFilter};
 
 const SCHEMA_BASE_SQL: &str = "
@@ -637,6 +640,13 @@ pub fn parse_history_json(mem_id: &str, raw: &str) -> Vec<MemoryRevision> {
     parse_history_json_with_extras(mem_id, raw).0
 }
 
+pub(crate) fn history_has_secret_branch(extras: &HistoryUnknownFields) -> bool {
+    extras.values().flatten().any(|(key, value)| {
+        matches!(key.as_str(), "branch" | "branchName" | "branch_name")
+            && value.as_str().is_some_and(contains_secret)
+    })
+}
+
 /// Parses revision history JSON and simultaneously extracts any unknown fields
 /// attached to each history entry (keyed by `revision_id`) so round-trips never
 /// drop unknown fields or alter legacy selectors.
@@ -911,6 +921,14 @@ pub fn upsert_record_with_history_extras(
             None => HashMap::new(),
         }
     };
+    if contains_secret(&record.branch_name)
+        || history_has_secret_branch(&merged_extras)
+        || caller_extras.is_some_and(history_has_secret_branch)
+    {
+        return Err(T3Error::SecretDetected {
+            context: SECRET_ERROR.to_owned(),
+        });
+    }
     if let Some(extra) = caller_extras {
         for (rev_id, pairs) in extra {
             merged_extras.insert(rev_id.clone(), pairs.clone());
@@ -1102,6 +1120,44 @@ pub fn put_vector(
     stmt.execute(params![id, model_id, dim, blob, updated_at])
         .map_err(sqlite_err)?;
     Ok(())
+}
+
+/// Writes a deferred embedding only while the computed snapshot is still
+/// current. The SQLite writer lock covers both the comparison and the write.
+pub(crate) fn put_vector_if_current(
+    conn: &mut Connection,
+    snapshot: &MemoryRecord,
+    model: &str,
+    vector: &[f32],
+    updated_at: &str,
+) -> T3Result<Option<(MemoryScope, String)>> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sqlite_err)?;
+    let current: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT memory_scope, worktree_id FROM memories
+             WHERE id = ?1 AND project_slug = ?2 AND version = ?3 AND content_hash = ?4
+               AND title = ?5 AND content = ?6",
+            params![
+                snapshot.id,
+                snapshot.project_slug,
+                snapshot.version,
+                snapshot.content_hash,
+                snapshot.title,
+                snapshot.content,
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sqlite_err)?;
+    let Some((scope, worktree_id)) = current else {
+        return Ok(None);
+    };
+    let scope = parse_scope_strict(scope.as_deref())?;
+    put_vector(&tx, &snapshot.id, model, vector, updated_at)?;
+    tx.commit().map_err(sqlite_err)?;
+    Ok(Some((scope, worktree_id.unwrap_or_default())))
 }
 
 /// Deletes a vector row by memory ID.

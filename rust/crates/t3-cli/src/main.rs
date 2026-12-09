@@ -7,6 +7,8 @@
 //! - `t3-hub hook pre-invocation [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]`
 //! - `t3-hub memory rpc [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]`
 //! - `t3-hub memory <search|save|overview|health|vector-stats|delete|rollback> [flags]`
+//! - `t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]`
+//! - `t3-hub status [--socket <path>] [--run-dir <path>]`
 //! - `t3-hub bench [--count 1000] [--dim 768]`
 
 mod adapter;
@@ -20,10 +22,12 @@ use adapter::{
 };
 use hook_cmd::{HookKind, run_hook_cli};
 use std::env;
-use std::io;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
+use t3_daemon::{DaemonConfig, HubDaemon, install_signal_handlers, uds_call};
 use t3_mcp::McpServer;
 
 fn main() -> ExitCode {
@@ -40,6 +44,8 @@ fn main() -> ExitCode {
         Some("mcp") => run_mcp_cmd(&args[1..]),
         Some("hook") => run_hook_dispatch(&args[1..]),
         Some("memory") => run_memory_cmd(&args[1..]),
+        Some("daemon") => run_daemon_cmd(&args[1..]),
+        Some("status") => run_status_cmd(&args[1..]),
         Some("bench") => run_bench_cmd(&args[1..]),
         Some(other) => {
             eprintln!("t3-hub: unknown subcommand: {other}");
@@ -71,6 +77,10 @@ fn print_help() {
     println!(
         "  t3-hub memory <search|save|overview|health|vector-stats|delete|rollback> [--vault <dir> | --vault-dir <dir>] [--embed-url <url>] [options]"
     );
+    println!(
+        "  t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
+    );
+    println!("  t3-hub status [--socket <path>] [--run-dir <path>]");
     println!("  t3-hub bench [--count 1000] [--dim 768]");
 }
 
@@ -285,6 +295,248 @@ fn run_memory_cmd(args: &[String]) -> ExitCode {
         Err(err) => {
             eprintln!("t3-hub memory {subcmd}: {err}");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_daemon_cmd(args: &[String]) -> ExitCode {
+    let mut cfg = DaemonConfig::from_env();
+    let mut explicit_hub_dir = false;
+    let mut explicit_run_dir = false;
+    let mut explicit_vault = false;
+    let mut explicit_socket = false;
+    let mut ready_json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--hub-dir" => match next_arg(args, &mut i, "--hub-dir") {
+                Ok(v) => {
+                    cfg.hub_dir = PathBuf::from(v);
+                    explicit_hub_dir = true;
+                }
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--run-dir" => match next_arg(args, &mut i, "--run-dir") {
+                Ok(v) => {
+                    cfg.run_dir = PathBuf::from(v);
+                    explicit_run_dir = true;
+                }
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--vault" | "--vault-dir" => {
+                let flag = args[i].as_str();
+                match next_arg(args, &mut i, flag) {
+                    Ok(v) => {
+                        cfg.vault_dir = PathBuf::from(v);
+                        explicit_vault = true;
+                    }
+                    Err(err) => {
+                        eprintln!("t3-hub daemon: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--builtin-plugins" => match next_arg(args, &mut i, "--builtin-plugins") {
+                Ok(v) => cfg.builtin_plugins_dir = PathBuf::from(v),
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--socket" => match next_arg(args, &mut i, "--socket") {
+                Ok(v) => {
+                    cfg.socket_path = PathBuf::from(v);
+                    explicit_socket = true;
+                }
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--http-port" => match next_arg(args, &mut i, "--http-port") {
+                Ok(raw) => match raw.parse::<u16>() {
+                    Ok(port) => cfg.http_port = port,
+                    Err(_) => {
+                        eprintln!("t3-hub daemon: invalid --http-port: {raw}");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--watch-pid" => match next_arg(args, &mut i, "--watch-pid") {
+                Ok(raw) => match raw.parse::<u32>() {
+                    Ok(pid) => cfg.watch_pid = (pid > 0).then_some(pid),
+                    Err(_) => {
+                        eprintln!("t3-hub daemon: invalid --watch-pid: {raw}");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--desktop-origin" => match next_arg(args, &mut i, "--desktop-origin") {
+                Ok(v) => cfg.desktop_origin = Some(v),
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--loopback-origin" => match next_arg(args, &mut i, "--loopback-origin") {
+                Ok(v) => cfg.loopback_origin = Some(v),
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--embed-url" => match next_arg(args, &mut i, "--embed-url") {
+                Ok(v) => cfg.embed_url = Some(v),
+                Err(err) => {
+                    eprintln!("t3-hub daemon: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--ready-json" => {
+                ready_json = true;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
+                );
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("t3-hub daemon: unknown argument: {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    if explicit_hub_dir && !explicit_vault {
+        cfg.vault_dir = cfg.hub_dir.join("memory");
+    }
+    if explicit_run_dir && !explicit_socket {
+        cfg.socket_path = cfg.run_dir.join("hubd.sock");
+    } else if explicit_socket
+        && !explicit_run_dir
+        && let Some(parent) = cfg.socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        cfg.run_dir = parent.to_path_buf();
+    }
+
+    install_signal_handlers();
+    let handle = match HubDaemon::start(cfg) {
+        Ok(h) => h,
+        Err(err) => {
+            eprintln!("t3-hub daemon: failed to start: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if ready_json {
+        let ready = serde_json::json!({
+            "ok": true,
+            "pid": handle.pid(),
+            "url": handle.http_url(),
+            "token": handle.token(),
+            "socketPath": handle.socket_path().to_string_lossy(),
+        });
+        match serde_json::to_string(&ready) {
+            Ok(line) => {
+                let mut out = io::stdout().lock();
+                if writeln!(out, "{line}").is_err() || out.flush().is_err() {
+                    handle.shutdown();
+                    return ExitCode::from(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("t3-hub daemon: failed to serialize ready JSON: {err}");
+                handle.shutdown();
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    handle.wait_until_shutdown();
+    ExitCode::SUCCESS
+}
+
+fn run_status_cmd(args: &[String]) -> ExitCode {
+    let mut socket_path: Option<PathBuf> = None;
+    let mut run_dir: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--socket" => match next_arg(args, &mut i, "--socket") {
+                Ok(v) => socket_path = Some(PathBuf::from(v)),
+                Err(err) => {
+                    eprintln!("t3-hub status: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--run-dir" => match next_arg(args, &mut i, "--run-dir") {
+                Ok(v) => run_dir = Some(PathBuf::from(v)),
+                Err(err) => {
+                    eprintln!("t3-hub status: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--help" | "-h" => {
+                println!("Usage: t3-hub status [--socket <path>] [--run-dir <path>]");
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("t3-hub status: unknown argument: {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let resolved_socket = socket_path.unwrap_or_else(|| {
+        if let Some(dir) = run_dir {
+            dir.join("hubd.sock")
+        } else {
+            DaemonConfig::from_env().socket_path
+        }
+    });
+
+    let payload = match uds_call(
+        &resolved_socket,
+        "daemon:status",
+        serde_json::json!({}),
+        Duration::from_secs(3),
+    ) {
+        Ok(val) => val,
+        Err(_) => serde_json::json!({
+            "ok": false,
+            "running": false,
+            "socketPath": resolved_socket.to_string_lossy(),
+        }),
+    };
+
+    match serde_json::to_string(&payload) {
+        Ok(line) => {
+            println!("{line}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("t3-hub status: failed to serialize output: {err}");
+            ExitCode::from(1)
         }
     }
 }

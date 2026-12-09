@@ -5,6 +5,10 @@ members = [
     "crates/t3-protocol",
     "crates/t3-memory",
     "crates/t3-mcp",
+    "crates/t3-telemetry",
+    "crates/t3-plugin-host",
+    "crates/t3-control",
+    "crates/t3-daemon",
     "crates/t3-cli",
 ]
 
@@ -29,6 +33,10 @@ t3-core = { version = "0.1.0", path = "crates/t3-core" }
 t3-protocol = { version = "0.1.0", path = "crates/t3-protocol" }
 t3-memory = { version = "0.1.0", path = "crates/t3-memory" }
 t3-mcp = { version = "0.1.0", path = "crates/t3-mcp" }
+t3-telemetry = { version = "0.1.0", path = "crates/t3-telemetry" }
+t3-plugin-host = { version = "0.1.0", path = "crates/t3-plugin-host" }
+t3-control = { version = "0.1.0", path = "crates/t3-control" }
+t3-daemon = { version = "0.1.0", path = "crates/t3-daemon" }
 
 # Zero-trust gate: weakening any lint here must be reviewed in PR.
 [workspace.lints.rust]
