@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/t3-core",
+    "crates/t3-protocol",
+    "crates/t3-memory",
+    "crates/t3-mcp",
+    "crates/t3-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+repository = "https://github.com/kingmaozi/t3-code-hud"
+
+[workspace.dependencies]
+libc = "0.2"
+regex = "1"
+rusqlite = { version = "0.43", features = ["bundled", "modern_sqlite"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+toml_edit = "0.25"
+
+t3-core = { version = "0.1.0", path = "crates/t3-core" }
+t3-protocol = { version = "0.1.0", path = "crates/t3-protocol" }
+t3-memory = { version = "0.1.0", path = "crates/t3-memory" }
+t3-mcp = { version = "0.1.0", path = "crates/t3-mcp" }
+
+# Zero-trust gate: weakening any lint here must be reviewed in PR.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "forbid"
+expect_used = "forbid"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+await_holding_lock = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+redundant_clone = "deny"
+clone_on_copy = "deny"

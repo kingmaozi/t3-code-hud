@@ -55,6 +55,7 @@ function createMockCdpServer(initialTargets = []) {
   const injectedTargetIds = [];
   const injectedPayloads = [];
   const injectedContextIds = [];
+  const mountCheckedTargetIds = [];
   let injectException = null;
   let injectDelayMs = 0;
   let onRootCheckHook = null;
@@ -203,6 +204,11 @@ function createMockCdpServer(initialTargets = []) {
         return;
       }
       if (expr === MOUNT_CHECK) {
+        mountCheckedTargetIds.push(targetId);
+        if (st.dropNextMountCheck) {
+          st.dropNextMountCheck = false;
+          return;
+        }
         reply({ result: { type: "boolean", value: Boolean(st.mounted && st.drawerMounted) } });
         return;
       }
@@ -215,10 +221,11 @@ function createMockCdpServer(initialTargets = []) {
         injectedTargetIds.push(targetId);
         injectedPayloads.push(expr);
         injectedContextIds.push(params.uniqueContextId ?? params.contextId);
-        if (injectException) {
+        const error = st.injectException || injectException;
+        if (error) {
           reply({
             result: { type: "object", subtype: "error" },
-            exceptionDetails: { text: "Uncaught", exception: { description: injectException } },
+            exceptionDetails: { text: "Uncaught", exception: { description: error } },
           });
           return;
         }
@@ -388,6 +395,7 @@ function createMockCdpServer(initialTargets = []) {
     injectedTargetIds,
     injectedPayloads,
     injectedContextIds,
+    mountCheckedTargetIds,
     rejectedContextIds,
   };
 }
@@ -963,6 +971,88 @@ test("CDP force reload with a successful evaluation fails if the drawer did not 
   assert.deepEqual(response.results, [{ id: "main-1", injected: false }]);
   assert.equal(response.lastInjectError, "HUD mount incomplete");
   assert.equal(await checkHud({ rpcFile: info.rpcInfoFile, pid: process.pid }), false);
+});
+
+test("CDP status and reload preserve one window's injection error while the other is healthy", async (t) => {
+  const failed = { targetId: "main-b", type: "page", title: "B", url: "t3code://app/" };
+  const healthy = { ...failed, targetId: "main-a", title: "A" };
+  const { server, host } = await cdpFixture(t, [failed, healthy]);
+  server.setPageState(failed.targetId, { injectException: "window B injection failed" });
+  const info = await host.start();
+  const headers = { "X-T3-Hud-Token": info.adminToken };
+  const status = () => fetch(info.url + "/admin/status", { headers }).then((res) => res.json());
+  const verifyWindows = (result) => {
+    assert.equal(result.mounted, false);
+    assert.equal(result.lastInjectError, "window B injection failed");
+    assert.deepEqual(result.windows.map(({ id, mounted, lastInjectError }) => ({ id, mounted, lastInjectError })), [
+      { id: failed.targetId, mounted: false, lastInjectError: "window B injection failed" },
+      { id: healthy.targetId, mounted: true, lastInjectError: null },
+    ]);
+  };
+  // Wait for A's steady-state health check after both windows' first injection attempts.
+  assert.equal(await waitFor(() => server.mountCheckedTargetIds.filter((id) => id === healthy.targetId).length >= 2), true);
+  verifyWindows(await status());
+  assert.equal(server.injectedTargetIds.filter((id) => id === healthy.targetId).length, 1);
+  verifyWindows(await fetch(info.url + "/admin/reload-ui", { method: "POST", headers }).then((res) => res.json()));
+
+  server.setPageState(failed.targetId, { injectException: null });
+  server.navigateTopFrame(failed.targetId, "t3code://app/new-context");
+  assert.equal(await waitFor(async () => (await status()).mounted), true);
+  assert.equal((await status()).lastInjectError, null);
+});
+
+test("a timed-out CDP mount probe heals on the same window's next healthy poll", async (t) => {
+  const targetId = "main-timeout";
+  const { server, host } = await cdpFixture(t, [
+    { targetId, type: "page", title: "", url: "t3code://app/" },
+  ], { pollIntervalMs: 450 });
+  const info = await host.start();
+  const headers = { "X-T3-Hud-Token": info.adminToken };
+  const status = () => fetch(info.url + "/admin/status", { headers }).then((res) => res.json());
+  assert.equal((await status()).mounted, true);
+  server.setPageState(targetId, { dropNextMountCheck: true });
+  assert.equal(await waitFor(() => /timeout/i.test(host.getState().lastInjectError || "")), true);
+  const failed = await status();
+  assert.match(failed.windows[0].lastInjectError, /timeout/i);
+  assert.equal(failed.mounted, false);
+  assert.equal(await waitFor(async () => (await status()).mounted), true);
+  assert.equal((await status()).windows[0].lastInjectError, null);
+  assert.deepEqual(server.injectedTargetIds, [targetId]);
+});
+
+test("CDP backend replacement disposes the old memory plugin owner exactly once", async (t) => {
+  let disposals = 0;
+  const oldBackend = {
+    getMemoryPluginBackend: () => ({ disposeRustBridges: () => disposals++ }),
+    hubCall: () => ({ ok: false, code: "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN", retryable: false }),
+  };
+  const { host, pluginDir } = await cdpFixture(t, [], { backend: oldBackend, allowBackendReload: true });
+  const info = await host.start();
+  const result = await fetch(info.url + "/rpc", {
+    method: "POST",
+    headers: { "X-T3-Hud-Token": info.rpcToken },
+    body: JSON.stringify({ method: "hubCall", args: ["memory:save"] }),
+  }).then((res) => res.json());
+  assert.equal(result.outcomeUnknown, true);
+  assert.equal(result.retryable, false);
+  const reload = () => fetch(info.url + "/admin/reload-ui", {
+    method: "POST",
+    headers: { "X-T3-Hud-Token": info.adminToken },
+  });
+  fs.writeFileSync(path.join(pluginDir, "backend.cjs"), "throw new Error('load failed');\n");
+  const failedReload = await reload();
+  assert.equal(failedReload.status, 500);
+  assert.equal((await failedReload.json()).lastInjectError, "load failed");
+  assert.equal(disposals, 0);
+  fs.writeFileSync(path.join(pluginDir, "backend.cjs"), "module.exports = {};\n");
+  const reloaded = await reload().then((res) => res.json());
+  assert.equal(reloaded.ok, true);
+  assert.equal(reloaded.mounted, false);
+  assert.equal(reloaded.lastInjectError, null);
+  assert.deepEqual(reloaded.windows, []);
+  assert.equal(disposals, 1);
+  await host.stop();
+  assert.equal(disposals, 1);
 });
 
 test("CDP startup surfaces backend load errors before publishing an RPC lease", async (t) => {

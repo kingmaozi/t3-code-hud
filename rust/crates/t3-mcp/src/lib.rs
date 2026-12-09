@@ -1,0 +1,37 @@
+//! Zero-trust T3 Hub MCP JSON-RPC 2.0 stdio server, `<5ms` read-only silent
+//! memory recall hook engine, and lossless multi-host MCP configuration syncer.
+
+pub mod backend;
+pub mod hook;
+pub mod host_sync;
+pub mod server;
+
+pub use backend::{MemoryBackend, PlanBackend, SkillBackend};
+pub use hook::{
+    DEDUP_LOCK_TIMEOUT, MAX_SESSION_DEDUP_HASHES, MIN_PRE_INVOCATION_PROMPT_CHARS,
+    PRE_INVOCATION_CHAR_BUDGET, SESSION_START_CHAR_BUDGET, fact_hash, run_pre_invocation,
+    run_pre_invocation_with_host, run_session_start, session_dedup_filename,
+    session_dedup_filename_for,
+};
+pub use host_sync::{
+    DEFAULT_SERVER_NAME as DEFAULT_SYNC_SERVER_NAME, HostConfigFormat, MAX_HOST_CONFIG_BYTES,
+    McpServerSpec, SyncOutcome, remove_host_config, remove_json_host, remove_toml_host,
+    sync_host_config, sync_json_host, sync_toml_host,
+};
+pub use server::{
+    DEFAULT_FRAME_BODY_TIMEOUT, DEFAULT_MEMORY_LIMIT, DEFAULT_PROTOCOL_VERSION,
+    DEFAULT_SERVER_NAME, FrameMode, MAX_FRAME_BYTES, MAX_MEMORY_LIMIT, MIN_MEMORY_LIMIT, McpServer,
+    MemoryAccessStatus, agent_write_scope, bounded_memory_limit, read_frame,
+    read_frame_with_timeout, read_memory_access, tool_definitions, write_frame,
+};
+
+use t3_protocol::mcp::ACTIVE_TOOL_NAMES;
+
+/// Crate version exported for CLI diagnostics and `initialize.serverInfo`.
+pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Returns the list of active T3 Hub MCP tool names.
+#[must_use]
+pub const fn active_tools() -> &'static [&'static str] {
+    &ACTIVE_TOOL_NAMES
+}

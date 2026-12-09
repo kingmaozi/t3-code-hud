@@ -58,14 +58,18 @@ function unlinkIfOwned(filePath) {
   if (record?.pid === process.pid && record.token === token) unlinkIfRegular(filePath);
 }
 
-function stopBackendScheduler(target = backend) {
+function disposeBackend(target = backend) {
   if (!target || (typeof target !== "object" && typeof target !== "function") || disposedBackends.has(target)) return;
   disposedBackends.add(target);
-  try { if (typeof target.stopDreamScheduler === "function") target.stopDreamScheduler(); } catch {}
+  try { target.stopDreamScheduler?.(); } catch {}
+  try {
+    const owner = target.dispose || target.disposeRustBridges ? target : target.getMemoryPluginBackend?.();
+    if (typeof owner?.dispose === "function") owner.dispose();
+    else owner?.disposeRustBridges?.();
+  } catch {}
 }
 
 function loadBackend() {
-  stopBackendScheduler();
   let cacheRoot = path.resolve(pluginDir);
   try { cacheRoot = fs.realpathSync(pluginDir); } catch {}
   let backendPath = path.resolve(pluginDir, "backend.cjs");
@@ -74,6 +78,7 @@ function loadBackend() {
     if (k === backendPath || k.startsWith(cacheRoot + path.sep)) delete require.cache[k];
   }
   const next = require(backendPath);
+  if (next !== backend) disposeBackend();
   backend = next;
   return next;
 }
@@ -192,7 +197,7 @@ const server = http.createServer((req, res) => {
         const { action, payload } = JSON.parse(body || "{}");
         const out = await backend.hubCall(action, payload || {}, { trustedLocalAdmin: false });
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(out));
+        res.end(JSON.stringify(out?.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { ...out, outcomeUnknown: true } : out));
         return;
       }
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -202,7 +207,10 @@ const server = http.createServer((req, res) => {
         ? backend.safeErrorFields(err)
         : extractSafeErrorFields(err);
       res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: err?.message || String(err), ...extra }));
+      res.end(JSON.stringify({
+        ok: false, error: err?.message || String(err), ...extra,
+        ...(extra.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { outcomeUnknown: true } : {}),
+      }));
     }
   });
 });
@@ -223,7 +231,7 @@ function shutdown(exitCode = 0) {
     clearInterval(watchTimer);
     watchTimer = null;
   }
-  stopBackendScheduler();
+  disposeBackend();
   cleanupFiles();
   try {
     if (typeof server.closeAllConnections === "function") server.closeAllConnections();
@@ -236,10 +244,10 @@ function shutdown(exitCode = 0) {
 }
 
 server.once("close", () => {
-  stopBackendScheduler();
+  disposeBackend();
 });
 process.once("beforeExit", () => {
-  stopBackendScheduler();
+  disposeBackend();
   cleanupFiles();
 });
 for (const signal of ["SIGINT", "SIGTERM"]) {

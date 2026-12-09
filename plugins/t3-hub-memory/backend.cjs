@@ -6,6 +6,26 @@ const path = require("node:path");
 
 const PLUGIN_ID = "t3-hub-memory";
 const MEMORY_ACCESS_RUNTIME_KEY = Symbol.for("t3.hud.memory.agent-access.v1");
+const DEFAULT_EMBED_URL = "http://127.0.0.1:8001/v1/embeddings";
+const RUST_MEMORY_METHODS = new Set([
+  "listMemories", "saveMemory", "rollbackMemory", "deleteMemory", "consolidateMemories",
+  "getMemoryHealth", "reindexVectors", "getVectorStats",
+]);
+const rustBridgeCleanups = new Set();
+
+function disposeRustBridges() {
+  for (const cleanup of rustBridgeCleanups) cleanup();
+}
+
+function resolveEffectiveRustBridgeKey(opts, bridgeModule) {
+  const hubDir = process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub");
+  const explicitVault = typeof opts?.vaultDir === "string" ? opts.vaultDir.trim() : "";
+  const explicitEmbed = typeof opts?.embedUrl === "string" ? opts.embedUrl.trim() : "";
+  const vaultDir = path.resolve(explicitVault || process.env.T3_HUB_MEMORY_DIR?.trim() || path.join(hubDir, "memory"));
+  const embedUrl = explicitEmbed || process.env.T3_EMBED_URL?.trim() || DEFAULT_EMBED_URL;
+  const binaryPath = bridgeModule?.resolveRustBinaryPath({ binPath: opts?.binaryPath || opts?.rustBinPath }) || null;
+  return { vaultDir, embedUrl, binaryPath, key: JSON.stringify([vaultDir, embedUrl, binaryPath]) };
+}
 
 function defaultIsTestEnv() {
   return Boolean(process.env.NODE_ENV === "test" || process.env.T3_HUB_TEST || process.env.UNDER_TEST);
@@ -32,7 +52,90 @@ function createMemoryPluginBackend(ctx = {}) {
   let modules = null;
   let accessRuntime = null;
   let accessRuntimeKey = "";
+  let rustBridge = null;
+  let rustBridgeKey = "";
+  let lastRustFallbackReason = null;
+  let rustVaultProxy = null;
+  let jsFallback = null;
   const cleanups = new Set();
+
+  function releaseRustBridge() {
+    const bridge = rustBridge;
+    rustBridge = null;
+    rustBridgeKey = "";
+    lastRustFallbackReason = null;
+    rustBridgeCleanups.delete(releaseRustBridge);
+    bridge?.dispose();
+  }
+
+  function rustEnabled() {
+    if (process.env.T3_HUB_RUST_MEMORY === "1") return true;
+    releaseRustBridge();
+    jsFallback = null;
+    return false;
+  }
+
+  function selectRustBridge() {
+    let bridgeModule;
+    let config;
+    try {
+      bridgeModule = require(resolveCoreModulePath("rust-memory-bridge.cjs", srcDir));
+      config = resolveEffectiveRustBridgeKey(ctx, bridgeModule);
+      if (rustBridge && !rustBridge.isDisposed() && rustBridgeKey === config.key) {
+        return { bridge: rustBridge, config };
+      }
+      releaseRustBridge();
+      if (!config.binaryPath) {
+        lastRustFallbackReason = "BINARY_MISSING";
+        return { bridge: null, config };
+      }
+      rustBridge = bridgeModule.createRustMemoryBridge({
+        binPath: config.binaryPath,
+        vaultDir: config.vaultDir,
+        embedUrl: config.embedUrl,
+        timeoutMs: ctx?.rustTimeoutMs,
+        verifyStartup: true,
+      });
+      rustBridgeKey = config.key;
+      rustBridgeCleanups.add(releaseRustBridge);
+      return { bridge: rustBridge, config };
+    } catch {
+      releaseRustBridge();
+      lastRustFallbackReason = "BRIDGE_INIT_FAILED";
+      return { bridge: null, config: config || resolveEffectiveRustBridgeKey(ctx) };
+    }
+  }
+
+  function callJs(base, method, args, config) {
+    let vault = base;
+    if (config && typeof base.createMemoryVault === "function") {
+      if (jsFallback?.key !== config.key) {
+        const { vaultDir, embedUrl, key } = config;
+        jsFallback = { key, vault: base.createMemoryVault({ vaultDir, embeddingUrl: embedUrl }) };
+      }
+      vault = jsFallback.vault;
+    }
+    const out = vault[method](args);
+    return method === "getMemoryHealth"
+      ? { ...out, rustBackend: "js", rustFallbackReason: lastRustFallbackReason }
+      : out;
+  }
+
+  async function callRust(base, method, args) {
+    const { bridge, config } = selectRustBridge();
+    if (!bridge) return callJs(base, method, args, config);
+    try {
+      const out = await bridge[method](args);
+      if (bridge === rustBridge) lastRustFallbackReason = null;
+      return method === "getMemoryHealth" ? { ...out, rustBackend: "rust", rustFallbackReason: null } : out;
+    } catch (err) {
+      // The startup probe runs before dispatch. Only its failure permits fallback.
+      if (err?.code !== "RUST_RPC_INIT_FAILED" || bridge !== rustBridge) throw err;
+      if (!rustEnabled()) throw err;
+      lastRustFallbackReason = "BRIDGE_INIT_FAILED";
+      return callJs(base, method, args, config);
+    }
+  }
 
   function loadModules() {
     if (modules) return modules;
@@ -102,9 +205,12 @@ function createMemoryPluginBackend(ctx = {}) {
     return { ok: true, id: PLUGIN_ID, activated: true };
   }
 
-  // Safely release timers and watchers only; NEVER delete or modify ~/.t3/hub/memory/ user data.
+  // Safely release timers, watchers, and Rust bridge subprocess only; NEVER delete or modify ~/.t3/hub/memory/ user data.
   function dispose() {
     stopMemoryAccessRuntime();
+    releaseRustBridge();
+    jsFallback = null;
+    rustVaultProxy = null;
     for (const fn of [...cleanups]) {
       cleanups.delete(fn);
       try { fn(); } catch {}
@@ -119,7 +225,22 @@ function createMemoryPluginBackend(ctx = {}) {
   }
 
   function getMemoryVaultModule() {
-    return ensureActivated().memoryVault;
+    const base = ensureActivated().memoryVault;
+    if (rustEnabled()) selectRustBridge();
+    if (rustVaultProxy) return rustVaultProxy;
+
+    const proxy = new Proxy(base, {
+      get(target, prop, receiver) {
+        if (!RUST_MEMORY_METHODS.has(prop)) return Reflect.get(target, prop, receiver);
+        return (args = {}) => {
+          if (rustVaultProxy !== proxy) throw new Error("memory plugin backend is disposed");
+          if (rustEnabled()) return callRust(base, prop, args || {});
+          return callJs(base, prop, args || {});
+        };
+      },
+    });
+    rustVaultProxy = proxy;
+    return proxy;
   }
 
   function getMemoryVault() {
@@ -152,6 +273,8 @@ function createMemoryPluginBackend(ctx = {}) {
     getModules: ensureActivated,
     getMemoryVaultModule,
     getMemoryVault,
+    getRustBridge: () => rustEnabled() && rustBridge && !rustBridge.isDisposed() ? rustBridge : null,
+    disposeRustBridges: releaseRustBridge,
     getEmbedManager,
     getMemoryConnections,
     resolveMemoryProjectContext,
@@ -164,4 +287,5 @@ function createMemoryPluginBackend(ctx = {}) {
 module.exports = {
   PLUGIN_ID,
   createMemoryPluginBackend,
+  disposeRustBridges,
 };

@@ -4,3 +4,7 @@ __pycache__/
 
 # Local handoff evidence may contain private project data. Never publish.
 .handoff-local/
+
+# Rust workspace build artifacts
+rust/target/
+

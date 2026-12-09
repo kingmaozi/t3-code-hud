@@ -1,0 +1,18 @@
+[package]
+name = "t3-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+description = "T3 Hub Memory Vault storage and search engine (Phase 0 skeleton)."
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+t3-core.workspace = true
+t3-protocol.workspace = true
+
+[lints]
+workspace = true

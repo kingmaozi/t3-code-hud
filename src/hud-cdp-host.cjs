@@ -362,17 +362,19 @@ function createCdpHost(options = {}) {
   const disposedBackends = new WeakSet();
   let backend = options.backend || null;
 
-  function stopBackendScheduler(target = backend) {
+  function disposeBackend(target = backend) {
     if (!target || (typeof target !== "object" && typeof target !== "function") || disposedBackends.has(target)) return;
     disposedBackends.add(target);
+    try { target.stopDreamScheduler?.(); } catch {}
     try {
-      if (typeof target.stopDreamScheduler === "function") target.stopDreamScheduler();
+      const owner = target.dispose || target.disposeRustBridges ? target : target.getMemoryPluginBackend?.();
+      if (typeof owner?.dispose === "function") owner.dispose();
+      else owner?.disposeRustBridges?.();
     } catch {}
   }
 
   function loadBackend() {
     if (options.backend && !options.allowBackendReload) return options.backend;
-    stopBackendScheduler();
     let cacheRoot = path.resolve(pluginDir);
     try { cacheRoot = fs.realpathSync(pluginDir); } catch {}
     let backendPath = path.resolve(pluginDir, "backend.cjs");
@@ -383,16 +385,28 @@ function createCdpHost(options = {}) {
         delete require.cache[k];
       }
     }
-    const next = require(backendPath);
-    backend = next;
-    return next;
+    try {
+      const next = require(backendPath);
+      if (next !== backend) disposeBackend();
+      if (pluginHost && !options.pluginHost) {
+        disposeBackend(pluginHost);
+        pluginHost = null;
+      }
+      backend = next;
+      backendLastError = null;
+      return next;
+    } catch (err) {
+      backendLastError = err?.message || String(err);
+      throw err;
+    }
   }
 
   let httpServer = null;
   let httpFallbackConfig = null;
   let rpcToken = null;
   let adminToken = null;
-  let lastInjectError = null;
+  let backendLastError = null;
+  let connectionLastError = null;
   let cdp = null;
   let connGen = 0;
   let connectPromise = null;
@@ -471,6 +485,8 @@ function createCdpHost(options = {}) {
     sess.context = null;
     sess.verifiedContext = null;
     sess.mountedConfig = null;
+    sess.lastInjectError = null;
+    sess.lastInjectErrorContextId = null;
   }
 
   function removeSessionIfMatch(targetId, sessionId, expectedGen) {
@@ -638,14 +654,48 @@ function createCdpHost(options = {}) {
     return res?.result?.value;
   }
 
-  async function isTargetMounted(targetId) {
-    const sess = sessions.get(targetId);
-    if (!sess?.verifiedContext || sess.loading) return false;
-    try {
-      return (await evaluateValue(sess, sess.verifiedContext, MOUNT_CHECK, 400)) === true && !sess.loading;
-    } catch {
-      return false;
+  function currentInjectError(sess) {
+    return sess?.lastInjectError && sess.lastInjectErrorContextId === sess.context?.uniqueId &&
+      isCurrentContext(sess, sess.context) ? sess.lastInjectError : null;
+  }
+
+  function setInjectError(sess, context, error) {
+    if (!isCurrentContext(sess, context)) return;
+    sess.lastInjectError = error;
+    sess.lastInjectErrorContextId = error ? context.uniqueId : null;
+  }
+
+  async function getWindowState(info) {
+    const sess = sessions.get(info.targetId);
+    const context = sess?.verifiedContext;
+    let mounted = false;
+    if (context && !sess.loading) {
+      try { mounted = (await evaluateValue(sess, context, MOUNT_CHECK, 400)) === true; } catch {}
     }
+    const currentSession = sessions.get(info.targetId);
+    const lastInjectError = currentInjectError(currentSession);
+    return {
+      id: info.targetId,
+      title: info.title || "",
+      url: info.url || "",
+      loading: Boolean(currentSession?.loading),
+      mounted: mounted && sess.verifiedContext === context && isCurrentContext(sess, context) && !sess.loading && !lastInjectError,
+      lastInjectError,
+    };
+  }
+
+  function getHostError() {
+    return backendLastError || connectionLastError;
+  }
+
+  async function getMountStatus() {
+    const windows = await Promise.all(getMainTargets().map(getWindowState));
+    const hostLastError = getHostError();
+    return {
+      lastInjectError: hostLastError || windows.find((w) => w.lastInjectError)?.lastInjectError || null,
+      mounted: !hostLastError && windows.length > 0 && windows.every((w) => w.mounted),
+      windows,
+    };
   }
 
   async function attachTarget(targetId) {
@@ -676,6 +726,8 @@ function createCdpHost(options = {}) {
         context: null,
         verifiedContext: null,
         mountedConfig: null,
+        lastInjectError: null,
+        lastInjectErrorContextId: null,
         activeInject: null,
         queuedForce: null,
       };
@@ -726,7 +778,11 @@ function createCdpHost(options = {}) {
       const previousConfig = sess.mountedConfig;
       if (!forceReload && previousConfig?.bridgeUrl === validBridge?.url &&
           previousConfig?.bridgeToken === validBridge?.token && previousConfig?.rpcToken === rpcToken) {
-        if ((await evaluateValue(sess, context, MOUNT_CHECK, 1500)) === true) return true;
+        if ((await evaluateValue(sess, context, MOUNT_CHECK, 1500)) === true) {
+          if (!isCurrentContext(sess, context)) return false;
+          setInjectError(sess, context, null);
+          return true;
+        }
       }
 
       const rendererPath = path.join(pluginDir, "renderer-ui.js");
@@ -760,7 +816,7 @@ function createCdpHost(options = {}) {
         const msg = evalRes.exceptionDetails.exception?.description ||
           evalRes.exceptionDetails.text ||
           "Runtime.evaluate exception";
-        lastInjectError = String(msg);
+        setInjectError(sess, context, String(msg));
         return false;
       }
 
@@ -769,7 +825,7 @@ function createCdpHost(options = {}) {
       sess.mountedConfig = mounted === true ? {
         bridgeUrl: validBridge?.url, bridgeToken: validBridge?.token, rpcToken,
       } : null;
-      lastInjectError = mounted === true ? null : "HUD mount incomplete";
+      setInjectError(sess, context, mounted === true ? null : "HUD mount incomplete");
       if (mounted !== true) return false;
 
       // Inject each enabled & trusted plugin in its own isolated Runtime.evaluate so a syntax/runtime
@@ -804,8 +860,7 @@ function createCdpHost(options = {}) {
 
       return true;
     } catch (err) {
-      if (!isCurrentContext(sess, context)) return false;
-      lastInjectError = err && err.message ? err.message : String(err);
+      setInjectError(sess, context, err?.message || String(err));
       return false;
     }
   }
@@ -1066,11 +1121,16 @@ function createCdpHost(options = {}) {
         sessions.clear();
         sessionToTarget.clear();
         if (!shuttingDown) {
+          connectionLastError ||= "CDP connection closed";
           scheduleReconnect();
         }
       });
 
-      client.on("error", () => {});
+      client.on("error", (err) => {
+        if (cdp === client && myGen === connGen && !shuttingDown) {
+          connectionLastError = err?.message || String(err);
+        }
+      });
 
       try {
         await client.connect();
@@ -1079,10 +1139,12 @@ function createCdpHost(options = {}) {
           return;
         }
         reconnectAttempt = 0;
+        connectionLastError = null;
         await client.send("Target.setDiscoverTargets", { discover: true }, undefined, 4000).catch(() => {});
         if (cdp === client && myGen === connGen) await syncTargetsAndInject();
-      } catch {
+      } catch (err) {
         if (cdp === client && myGen === connGen) {
+          connectionLastError = err?.message || String(err);
           try { client.close(); } catch {}
           cdp = null;
         }
@@ -1175,7 +1237,8 @@ function createCdpHost(options = {}) {
     sessionToTarget.clear();
 
     cleanupOwnRpcInfo();
-    stopBackendScheduler();
+    disposeBackend();
+    disposeBackend(pluginHost);
 
     if (httpServer) {
       const srv = httpServer;
@@ -1242,25 +1305,14 @@ function createCdpHost(options = {}) {
             res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
             return;
           }
-          const wins = await Promise.all(getMainTargets().map(async (info) => {
-            const sess = sessions.get(info.targetId);
-            return {
-              id: info.targetId,
-              title: info.title || "",
-              url: info.url || "",
-              loading: Boolean(sess?.loading),
-              mounted: await isTargetMounted(info.targetId),
-            };
-          }));
+          const mountStatus = await getMountStatus();
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({
             ok: true,
             pid: targetPid,
             hostPid: process.pid,
             transport: "cdp",
-            lastInjectError,
-            mounted: wins.some((w) => w.mounted),
-            windows: wins,
+            ...mountStatus,
           }));
           return;
         }
@@ -1276,12 +1328,13 @@ function createCdpHost(options = {}) {
               try {
                 loadBackend();
               } catch (reloadErr) {
+                const mountStatus = await getMountStatus();
                 res.writeHead(500, { "Content-Type": "application/json" });
                 res.end(JSON.stringify({
                   ok: false,
                   error: reloadErr?.message || "Backend reload failed",
                   results: [],
-                  lastInjectError,
+                  ...mountStatus,
                 }));
                 return;
               }
@@ -1289,8 +1342,9 @@ function createCdpHost(options = {}) {
               for (const info of getMainTargets()) {
                 results.push({ id: info.targetId, injected: await injectTarget(info.targetId, { forceReload: true }) });
               }
+              const mountStatus = await getMountStatus();
               res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ ok: true, results, lastInjectError }));
+              res.end(JSON.stringify({ ok: true, results, ...mountStatus }));
               return;
             }
 
@@ -1585,6 +1639,7 @@ function createCdpHost(options = {}) {
                   delete callPayload.allowUntrustedLocalInstall;
                 }
                 out = await backend.hubCall(action, callPayload, { trustedLocalAdmin: false });
+                if (out?.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN") out = { ...out, outcomeUnknown: true };
               } else {
                 out = { ok: false, error: "Unknown method" };
               }
@@ -1600,7 +1655,10 @@ function createCdpHost(options = {}) {
               ? backend.safeErrorFields(err)
               : extractSafeErrorFields(err);
             res.writeHead(500, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: err?.message || "RPC failed", ...extra }));
+            res.end(JSON.stringify({
+              ok: false, error: err?.message || "RPC failed", ...extra,
+              ...(extra.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { outcomeUnknown: true } : {}),
+            }));
           }
         });
       });
@@ -1666,7 +1724,7 @@ function createCdpHost(options = {}) {
     getState: () => ({
       targetPid,
       capturedT3Origin: getMainTargets().map((info) => extractT3CandidateOrigin(info.url))[0] || null,
-      lastInjectError,
+      lastInjectError: getHostError() || [...sessions.values()].map(currentInjectError).find(Boolean) || null,
       rpcInfoFile,
       url: httpFallbackConfig?.url || null,
       rpcToken,
