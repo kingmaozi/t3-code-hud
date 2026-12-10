@@ -778,10 +778,13 @@ function createCdpHost(options = {}) {
       bootstrapCfg = (validBridge
         ? `window.__t3HubSidecarBridge = ${JSON.stringify(validBridge)};\n`
         : "delete window.__t3HubSidecarBridge;\n") + bootstrapCfg;
-      if (!uiCode.includes("__T3_HUB_DRAWER_EMBED_START__")) {
+      if (uiCode.includes("__T3_HUB_DRAWER_EMBED_START__")) {
+        bootstrapCfg += "window.__t3HubDrawerEmbedded = true;\n";
+      } else {
         const drawerPath = path.join(pluginDir, "hub-drawer-ui.js");
         if (fs.existsSync(drawerPath)) {
           const drawerCode = fs.readFileSync(drawerPath, "utf8");
+          bootstrapCfg += "window.__t3HubDrawerEmbedded = true;\n";
           uiCode += ";\nwindow.__t3HubDrawerEmbedded = true;\n" + drawerCode;
         }
       }

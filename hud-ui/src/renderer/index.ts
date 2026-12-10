@@ -1,0 +1,24 @@
+// T3 Code HUD Renderer — modular TypeScript entry point (bundled to ../src/renderer-ui.js)
+import "./ws-rpc";
+import "./router-hint";
+import "./projection";
+import "./projection-fallback";
+import "./backend-rpc";
+import "./i18n-format";
+import "./styles-core";
+import "./styles-popovers";
+import "./styles-git";
+import "./speed-streamer";
+import "./dom-shell";
+import "./quota-external";
+import "./layout";
+import "./subagent-pane-dom";
+import "./subagent-pane-render";
+import "./context-live";
+import "./quota-compute";
+import "./update-popover";
+import "./quota-popover";
+import "./stats-render";
+import "./git-graph";
+import "./git-detail";
+import "./lifecycle";

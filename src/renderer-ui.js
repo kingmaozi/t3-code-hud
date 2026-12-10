@@ -1,172 +1,219 @@
-// Install in the main world on every UI injection, including hot reloads of
-// windows whose preload was created by an older HUD version.
-(function installT3HudWsRpc() {
-  "use strict";
-  if (window.__t3HudWsRpcState?.version === 4) return;
-  let NativeWS = window.WebSocket;
-  while (typeof NativeWS === "function" && Object.prototype.hasOwnProperty.call(NativeWS, "__t3HudTracked")) {
-    NativeWS = NativeWS.__t3HudOriginal || Object.getPrototypeOf(NativeWS);
-  }
-  if (typeof NativeWS !== "function" || typeof NativeWS.prototype?.send !== "function") return;
-  const sockets = new Set();
-  const tracked = new WeakSet();
-  const byEnvironment = new Map();
-  const pending = new Map();
-  const socketWaiters = new Set();
-  const frameParts = new WeakMap();
-  const originalSend = NativeWS.prototype.send;
-  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  let sequence = 0;
-  let discovery = null;
-
-  function unwrap(exit) {
-    const value = exit?.value;
-    return value?._tag === "Success" && "value" in value ? value.value : value;
-  }
-  function failureMessage(node, depth = 0) {
-    if (!node || depth > 5) return "RPC failure";
-    if (typeof node === "string") return node.slice(0, 400);
-    if (typeof node.message === "string") return node.message.slice(0, 400);
-    for (const key of ["error", "cause", "failure", "reasons", "errors"]) {
-      const child = node[key];
-      if (child) return failureMessage(Array.isArray(child) ? child[0] : child, depth + 1);
-    }
-    return "RPC failure";
-  }
-  function receive(socket, text) {
-    // T3 splitSocketFrame prefixes every non-final part with ASCII RS.
-    // Buffer per socket: server.getConfig and patches often exceed 48 KiB.
-    const previous = frameParts.get(socket) || "";
-    if (text.charCodeAt(0) === 30) {
-      const combined = previous + text.slice(1);
-      if (combined.length <= 16 * 1024 * 1024) frameParts.set(socket, combined);
-      else frameParts.delete(socket);
-      return;
-    }
-    if (previous) { text = previous + text; frameParts.delete(socket); }
-    let frames;
-    try { const parsed = JSON.parse(text); frames = Array.isArray(parsed) ? parsed : [parsed]; }
-    catch { return; }
-    for (const frame of frames) {
-      if (frame?._tag !== "Exit") continue;
-      const id = String(frame.requestId);
-      const entry = pending.get(id);
-      if (!entry || entry.socket !== socket) continue;
-      pending.delete(id);
-      clearTimeout(entry.timer);
-      if (frame.exit?._tag === "Success") {
-        const value = unwrap(frame.exit);
-        const environmentId = value?.environment?.environmentId;
-        if (entry.tag === "server.getConfig" && uuid.test(environmentId || "")) byEnvironment.set(environmentId, socket);
-        entry.resolve({ ok: true, value });
-      } else entry.resolve({ ok: false, error: failureMessage(frame.exit) });
-    }
-  }
-  function track(socket) {
-    if (!socket || tracked.has(socket)) return;
-    tracked.add(socket);
-    sockets.add(socket);
-    const notify = () => { if (socket.readyState === 1) for (const fn of socketWaiters) fn(); };
-    socket.addEventListener("open", notify, { once: true });
-    socket.addEventListener("close", () => {
-      sockets.delete(socket);
-      frameParts.delete(socket);
-      for (const [id, value] of byEnvironment) if (value === socket) byEnvironment.delete(id);
-      for (const [id, entry] of pending) if (entry.socket === socket) {
-        pending.delete(id); clearTimeout(entry.timer); entry.resolve({ ok: false, error: "socket closed" });
-      }
-    }, { once: true });
-    let incoming = Promise.resolve();
-    socket.addEventListener("message", event => {
-      const data = event?.data;
-      incoming = incoming.then(async () => {
-        if (typeof data === "string") receive(socket, data);
-        else if (typeof ArrayBuffer !== "undefined" && data instanceof ArrayBuffer) receive(socket, new TextDecoder().decode(data));
-        else if (typeof data?.arrayBuffer === "function") receive(socket, new TextDecoder().decode(await data.arrayBuffer()));
-      }).catch(() => {});
-    });
-    notify();
-  }
-  NativeWS.prototype.send = function () {
-    track(this);
-    return originalSend.apply(this, arguments);
-  };
-  class T3HudTrackedWebSocket extends NativeWS {
-    constructor(url, protocols) { super(url, protocols); track(this); }
-  }
-  T3HudTrackedWebSocket.__t3HudTracked = true;
-  T3HudTrackedWebSocket.__t3HudOriginal = NativeWS;
-  window.WebSocket = T3HudTrackedWebSocket;
-
-  function request(socket, tag, payload, timeoutMs) {
-    return new Promise(resolve => {
-      const id = String(1000000000000 + Math.floor(Math.random() * 8000000000000) + (++sequence));
-      const timer = setTimeout(() => { pending.delete(id); resolve({ ok: false, error: "RPC timeout" }); }, timeoutMs);
-      pending.set(id, { socket, tag, resolve, timer });
-      try { socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] })); }
-      catch (error) { pending.delete(id); clearTimeout(timer); resolve({ ok: false, error: error?.message || String(error) }); }
-    });
-  }
-  window.__t3HudRemoteRpc = async (environmentId, tag, payload, timeoutMs = 4500) => {
-    const env = String(environmentId || "");
-    if (!uuid.test(env)) return { ok: false, error: "environment id missing or invalid" };
-    let socket = byEnvironment.get(env);
-    if (socket?.readyState === 1) return request(socket, tag, payload, timeoutMs);
-    if (![...sockets].some(value => value.readyState === 1)) await new Promise(resolve => {
-      const finish = () => { clearTimeout(timer); socketWaiters.delete(finish); resolve(); };
-      const timer = setTimeout(finish, Math.min(timeoutMs, 1800));
-      socketWaiters.add(finish);
-    });
-    const open = [...sockets].filter(value => value.readyState === 1);
-    if (!open.length) return { ok: false, error: "waiting for an active T3 Connect WebSocket" };
-    if (!discovery) discovery = Promise.all(open.map(value => request(value, "server.getConfig", {}, timeoutMs))).finally(() => { discovery = null; });
-    await discovery;
-    socket = byEnvironment.get(env);
-    if (socket?.readyState === 1) return request(socket, tag, payload, timeoutMs);
-    return { ok: false, error: "requested environment is not connected" };
-  };
-  window.__t3HudWsRpcInstalled = true;
-  window.__t3HudWsRpcState = {
-    version: 4,
-    snapshot: () => ({ version: 4, openSockets: [...sockets].filter(value => value.readyState === 1).length, environments: [...byEnvironment.keys()] }),
-  };
-})();
-
+"use strict";
 (() => {
-  "use strict";
-
+  // src/renderer/ws-rpc.ts
+  (function installT3HudWsRpc() {
+    if (window.__t3HudWsRpcState?.version === 4) return;
+    let NativeWS = window.WebSocket;
+    while (typeof NativeWS === "function" && Object.prototype.hasOwnProperty.call(NativeWS, "__t3HudTracked")) {
+      NativeWS = NativeWS.__t3HudOriginal || Object.getPrototypeOf(NativeWS);
+    }
+    if (typeof NativeWS !== "function" || typeof NativeWS.prototype?.send !== "function") return;
+    const sockets = new Set();
+    const tracked = new WeakSet();
+    const byEnvironment = new Map();
+    const pending = new Map();
+    const socketWaiters = new Set();
+    const frameParts = new WeakMap();
+    const originalSend = NativeWS.prototype.send;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    let sequence = 0;
+    let discovery = null;
+    function unwrap(exit) {
+      const value = exit?.value;
+      return value?._tag === "Success" && "value" in value ? value.value : value;
+    }
+    function failureMessage(node, depth = 0) {
+      if (!node || depth > 5) return "RPC failure";
+      if (typeof node === "string") return node.slice(0, 400);
+      const rec = node;
+      if (typeof rec.message === "string") return rec.message.slice(0, 400);
+      for (const key of ["error", "cause", "failure", "reasons", "errors"]) {
+        const child = rec[key];
+        if (child) return failureMessage(Array.isArray(child) ? child[0] : child, depth + 1);
+      }
+      return "RPC failure";
+    }
+    function receive(socket, text) {
+      const previous = frameParts.get(socket) || "";
+      if (text.charCodeAt(0) === 30) {
+        const combined = previous + text.slice(1);
+        if (combined.length <= 16 * 1024 * 1024) frameParts.set(socket, combined);
+        else frameParts.delete(socket);
+        return;
+      }
+      if (previous) {
+        text = previous + text;
+        frameParts.delete(socket);
+      }
+      let frames;
+      try {
+        const parsed = JSON.parse(text);
+        frames = Array.isArray(parsed) ? parsed : [parsed];
+      } catch {
+        return;
+      }
+      for (const frame of frames) {
+        if (frame?._tag !== "Exit") continue;
+        const id = String(frame.requestId);
+        const entry = pending.get(id);
+        if (!entry || entry.socket !== socket) continue;
+        pending.delete(id);
+        clearTimeout(entry.timer);
+        const exitObj = frame.exit;
+        if (exitObj?._tag === "Success") {
+          const value = unwrap(exitObj);
+          const envObj = value?.environment;
+          const environmentId = typeof envObj?.environmentId === "string" ? envObj.environmentId : "";
+          if (entry.tag === "server.getConfig" && uuid.test(environmentId)) byEnvironment.set(environmentId, socket);
+          entry.resolve({ ok: true, value });
+        } else {
+          entry.resolve({ ok: false, error: failureMessage(frame.exit) });
+        }
+      }
+    }
+    function track(socket) {
+      if (!socket || tracked.has(socket)) return;
+      tracked.add(socket);
+      sockets.add(socket);
+      const notify = () => {
+        if (socket.readyState === 1) for (const fn of socketWaiters) fn();
+      };
+      socket.addEventListener("open", notify, { once: true });
+      socket.addEventListener(
+        "close",
+        () => {
+          sockets.delete(socket);
+          frameParts.delete(socket);
+          for (const [id, value] of byEnvironment) if (value === socket) byEnvironment.delete(id);
+          for (const [id, entry] of pending) {
+            if (entry.socket === socket) {
+              pending.delete(id);
+              clearTimeout(entry.timer);
+              entry.resolve({ ok: false, error: "socket closed" });
+            }
+          }
+        },
+        { once: true }
+      );
+      let incoming = Promise.resolve();
+      socket.addEventListener("message", (event) => {
+        const data = event?.data;
+        incoming = incoming.then(async () => {
+          if (typeof data === "string") receive(socket, data);
+          else if (typeof ArrayBuffer !== "undefined" && data instanceof ArrayBuffer) {
+            receive(socket, new TextDecoder().decode(data));
+          } else if (data && typeof data.arrayBuffer === "function") {
+            receive(socket, new TextDecoder().decode(await data.arrayBuffer()));
+          }
+        }).catch(() => {
+        });
+      });
+      notify();
+    }
+    NativeWS.prototype.send = function(...args) {
+      track(this);
+      return originalSend.apply(this, args);
+    };
+    const BaseWS = NativeWS;
+    class T3HudTrackedWebSocket extends BaseWS {
+      constructor(url, protocols) {
+        super(url, protocols);
+        track(this);
+      }
+    }
+    T3HudTrackedWebSocket.__t3HudTracked = true;
+    T3HudTrackedWebSocket.__t3HudOriginal = BaseWS;
+    window.WebSocket = T3HudTrackedWebSocket;
+    function request(socket, tag, payload, timeoutMs) {
+      return new Promise((resolve) => {
+        const id = String(1e12 + Math.floor(Math.random() * 8e12) + ++sequence);
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          resolve({ ok: false, error: "RPC timeout" });
+        }, timeoutMs);
+        pending.set(id, { socket, tag, resolve, timer });
+        try {
+          socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+        } catch (error) {
+          pending.delete(id);
+          clearTimeout(timer);
+          const msg = error instanceof Error ? error.message : String(error);
+          resolve({ ok: false, error: msg });
+        }
+      });
+    }
+    window.__t3HudRemoteRpc = async (environmentId, tag, payload, timeoutMs = 4500) => {
+      const env = String(environmentId || "");
+      if (!uuid.test(env)) return { ok: false, error: "environment id missing or invalid" };
+      let socket = byEnvironment.get(env);
+      if (socket?.readyState === 1) return request(socket, tag, payload, timeoutMs);
+      if (![...sockets].some((value) => value.readyState === 1)) {
+        await new Promise((resolve) => {
+          const finish = () => {
+            clearTimeout(timer);
+            socketWaiters.delete(finish);
+            resolve();
+          };
+          const timer = setTimeout(finish, Math.min(timeoutMs, 1800));
+          socketWaiters.add(finish);
+        });
+      }
+      const open = [...sockets].filter((value) => value.readyState === 1);
+      if (!open.length) return { ok: false, error: "waiting for an active T3 Connect WebSocket" };
+      if (!discovery) {
+        discovery = Promise.all(open.map((value) => request(value, "server.getConfig", {}, timeoutMs))).finally(() => {
+          discovery = null;
+        });
+      }
+      await discovery;
+      socket = byEnvironment.get(env);
+      if (socket?.readyState === 1) return request(socket, tag, payload, timeoutMs);
+      return { ok: false, error: "requested environment is not connected" };
+    };
+    window.__t3HudWsRpcInstalled = true;
+    window.__t3HudWsRpcState = {
+      version: 4,
+      snapshot: () => ({
+        version: 4,
+        openSockets: [...sockets].filter((value) => value.readyState === 1).length,
+        environments: [...byEnvironment.keys()]
+      })
+    };
+  })();
   if (typeof window.__t3HudCleanup === "function") {
     try {
       window.__t3HudCleanup();
-    } catch {}
+    } catch {
+    }
   }
   if (!document.getElementById("root")) return;
-  let disposed = false;
-  const hudInstanceId = `hud-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  var disposed = false;
+  var hudInstanceId = `hud-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   window.__t3HudActiveInstanceId = hudInstanceId;
-  const isActiveHudInstance = () =>
-    !disposed && (!window.__t3HudActiveInstanceId || window.__t3HudActiveInstanceId === hudInstanceId);
+  var isActiveHudInstance = () => !disposed && (!window.__t3HudActiveInstanceId || window.__t3HudActiveInstanceId === hudInstanceId);
   window.__t3HudInitialized = true;
 
-  // --- Route hint (hash routing + TanStack in-memory + pathname fallback) ---
-  let cachedRouter = null;
-  let unsubscribeRouter = null;
+  // src/renderer/forward.ts
 
+  // src/renderer/router-hint.ts
+  var cachedRouter = null;
+  var unsubscribeRouter = null;
   function getRouterPathname(router) {
     try {
       const p = router?.state?.location?.pathname;
       if (typeof p === "string" && p) return p;
-    } catch {}
+    } catch {
+    }
     return null;
   }
-
   function findTanStackRouter() {
     try {
       if (window.__TSR_ROUTER__) {
         cachedRouter = window.__TSR_ROUTER__;
         return cachedRouter;
       }
-    } catch {}
+    } catch {
+    }
     if (cachedRouter) return cachedRouter;
     try {
       const rootEl = document.getElementById("root");
@@ -191,10 +238,10 @@
         if (f.child) stack.push(f.child);
         if (f.sibling) stack.push(f.sibling);
       }
-    } catch {}
+    } catch {
+    }
     return cachedRouter;
   }
-
   function ensureRouterSubscription() {
     if (unsubscribeRouter) return;
     try {
@@ -206,15 +253,17 @@
       } catch {
         try {
           unsub = r.subscribe(onRouteMaybeChanged);
-        } catch {}
+        } catch {
+        }
       }
       if (typeof unsub === "function") unsubscribeRouter = unsub;
       else if (unsub && typeof unsub.unsubscribe === "function") {
-        unsubscribeRouter = () => unsub.unsubscribe();
+        const fn = unsub.unsubscribe.bind(unsub);
+        unsubscribeRouter = () => fn();
       }
-    } catch {}
+    } catch {
+    }
   }
-
   function resolvePromotedDraftRoute(rawRoute) {
     if (rawRoute === "__NEW__" || rawRoute === "__ROUTE_invalid__") return rawRoute;
     const norm = String(rawRoute || "").startsWith("/") ? String(rawRoute) : "/" + String(rawRoute || "");
@@ -225,28 +274,36 @@
     try {
       if (envFromPath) envFromPath = decodeURIComponent(envFromPath);
       draftId = decodeURIComponent(draftId);
-    } catch { return "__ROUTE_invalid__"; }
+    } catch {
+      return "__ROUTE_invalid__";
+    }
     if (!draftId) return "__NEW__";
+    const hasControlChars = (id) => {
+      for (let i = 0; i < id.length; i++) {
+        const code = id.charCodeAt(i);
+        if (code <= 31 || code === 127) return true;
+      }
+      return false;
+    };
     const routeFor = (ref) => {
-      const tid = ref?.threadId;
-      const env = ref?.environmentId == null || ref.environmentId === "" ? envFromPath : ref.environmentId;
-      const validId = (id) => typeof id === "string" && id.trim().length > 0 && !/[\u0000-\u001f\u007f]/.test(id) && id !== "." && id !== "..";
-      if (!validId(tid) || (env != null && env !== "" && !validId(env))) return null;
+      const rec = ref && typeof ref === "object" ? ref : null;
+      const tid = rec?.threadId;
+      const env = rec?.environmentId == null || rec.environmentId === "" ? envFromPath : rec.environmentId;
+      const validId = (id) => typeof id === "string" && id.trim().length > 0 && !hasControlChars(id) && id !== "." && id !== "..";
+      if (!validId(tid) || env != null && env !== "" && !validId(env)) return null;
       return env ? `/_t3_env_/${encodeURIComponent(env)}/${encodeURIComponent(tid)}` : `/${encodeURIComponent(tid)}`;
     };
-    const routeFromState = (p) => {
-      // All promotion fields must belong to this exact draft on one state
-      // object; unrelated/stale chat state is not evidence of promotion.
+    const routeFromState = (raw) => {
+      const p = raw && typeof raw === "object" ? raw : null;
       if (p?.draftId !== draftId || p.isServerThread !== true) return null;
       let active = p.activeThreadKey;
+      const pThread = p.thread && typeof p.thread === "object" ? p.thread : null;
       if (typeof active === "string") {
-        const explicitEnv = p.environmentId || p.thread?.environmentId || envFromPath || "";
+        const explicitEnv = String(p.environmentId || pThread?.environmentId || envFromPath || "");
         let env = explicitEnv;
         let tid = active;
         const colon = active.indexOf(":");
         const slash = active.indexOf("/");
-        // Match known environments before splitting: environment IDs can
-        // contain ':', and raw thread IDs can contain '/'.
         if (explicitEnv && (active.startsWith(`${explicitEnv}:`) || active.startsWith(`${explicitEnv}/`))) {
           tid = active.slice(explicitEnv.length + 1);
         } else if (active.startsWith("thread:")) {
@@ -260,27 +317,28 @@
         }
         active = { environmentId: env, threadId: tid };
       }
-      return routeFor(p) || routeFor(p.threadRef) || routeFor(active) || routeFor({ environmentId: p.environmentId, threadId: p.thread?.id });
+      return routeFor(p) || routeFor(p.threadRef) || routeFor(active) || routeFor({ environmentId: p.environmentId, threadId: pThread?.id });
     };
     try {
       const parsed = JSON.parse(localStorage.getItem("t3code:composer-drafts:v1") || "null");
       const state = parsed?.state || parsed;
-      // A draft entry's own threadId is not proof of promotion.
-      const route = routeFor(state?.promotedDraftRedirects?.[draftId]) || routeFor(state?.drafts?.[draftId]?.promotedTo) || routeFor(state?.draftThreadsByThreadKey?.[draftId]?.promotedTo);
+      const promotedRedirects = state?.promotedDraftRedirects;
+      const draftsMap = state?.drafts;
+      const draftThreadsMap = state?.draftThreadsByThreadKey;
+      const route = routeFor(promotedRedirects?.[draftId]) || routeFor(draftsMap?.[draftId]?.promotedTo) || routeFor(draftThreadsMap?.[draftId]?.promotedTo);
       if (route) return route;
-    } catch {}
+    } catch {
+    }
     try {
       const rootEl = document.getElementById("root");
       const key = rootEl && Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
-      let entry = key ? rootEl[key] : null;
+      let entry = key && rootEl ? rootEl[key] : null;
       const ancestors = new Set();
       while (entry?.return && !entry.stateNode?.current && ancestors.size < 400 && !ancestors.has(entry)) {
         ancestors.add(entry);
         entry = entry.return;
       }
       if (entry?.return && !entry.stateNode?.current) return "__NEW__";
-      // HostRoot's expando may point at the alternate; only inspect the
-      // committed tree, never stale/unmounted alternate chat props.
       const committed = entry?.stateNode?.current || entry?.current || entry;
       const stack = committed ? [committed] : [];
       const seen = new Set();
@@ -290,7 +348,6 @@
         seen.add(f);
         const route = routeFromState(f.memoizedProps) || routeFromState(f.pendingProps);
         if (route) return route;
-        // v0.1.10 can keep the same fields in hook state instead of props.
         let hook = f.memoizedState;
         const hooks = new Set();
         while (hook && typeof hook === "object" && !hooks.has(hook) && hooks.size < 100) {
@@ -302,67 +359,70 @@
         if (f.sibling) stack.push(f.sibling);
         if (f.child) stack.push(f.child);
       }
-    } catch {}
+    } catch {
+    }
     return "__NEW__";
   }
-
   function getRouteHint() {
-    // The app may keep its hash on /draft/<id> after promoting a draft. In
-    // that case the router's resolved pathname is the current conversation;
-    // use it before falling back to the unchanged hash.
     try {
       const rp = getRouterPathname(findTanStackRouter());
       if (typeof rp === "string" && rp) return rp === "/" ? "__NEW__" : resolvePromotedDraftRoute(rp);
-    } catch {}
+    } catch {
+    }
     const hash = window.location.hash || "";
     if (hash.startsWith("#/") || hash.length > 1) {
       return resolvePromotedDraftRoute(hash.slice(1));
     }
     return resolvePromotedDraftRoute(window.location.pathname || "/");
   }
-
   function toEpochMs(v) {
     if (v == null || v === "") return null;
     if (typeof v === "number") return v;
-    if (typeof v === "object" && typeof v.epochMilliseconds === "number") return v.epochMilliseconds;
+    if (typeof v === "object" && typeof v.epochMilliseconds === "number") {
+      return v.epochMilliseconds;
+    }
     if (typeof v === "string") {
       const m = v.match(/\(([^)]+)\)/);
-      const t = Date.parse(m ? m[1] : v);
-      return Number.isFinite(t) ? t : null;
+      const parsed = Date.parse(m && m[1] ? m[1] : v);
+      return Number.isFinite(parsed) ? parsed : null;
     }
     return null;
   }
-
   function extractLastThreadIdFromHint(rawHint) {
-    const clean = String(rawHint || "").split(/[?#]/, 1)[0];
+    const clean = String(rawHint || "").split(/[?#]/, 1)[0] || "";
     if (clean === "__NEW__" || clean === "__ROUTE_invalid__" || /^\/?(?:_t3_env_\/[^/]+\/)?draft(?:\/|$)/i.test(clean) || /^\/?new\/?$/i.test(clean)) return "__NEW__";
     if (!clean) return null;
     const parts = clean.split("/").filter(Boolean);
-    if ((parts[0] === "_t3_env_" && parts.length === 3) ||
-        (parts.length === 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parts[0]))) {
-      try { return decodeURIComponent(parts.at(-1)); } catch { return "__ROUTE_invalid__"; }
+    const first = parts[0] || "";
+    if (first === "_t3_env_" && parts.length === 3 || parts.length === 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(first)) {
+      try {
+        return decodeURIComponent(parts.at(-1) || "");
+      } catch {
+        return "__ROUTE_invalid__";
+      }
     }
     for (let i = parts.length - 1; i >= 0; i--) {
-      let seg = parts[i];
-      // Delegated subagent ids are literally `thread:delegated-task:command%3A...`:
-      // decoding them would turn the inner `%3A` into `:` and break every match.
+      const seg = parts[i];
+      if (!seg) continue;
       if (seg.startsWith("thread:")) return seg;
       if (seg.toLowerCase().startsWith("thread%3a")) {
-        try { return decodeURIComponent(seg); } catch { return seg; }
+        try {
+          return decodeURIComponent(seg);
+        } catch {
+          return seg;
+        }
       }
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return seg;
     }
     return null;
   }
 
+  // src/renderer/projection.ts
   function buildProjectionPayload(p, stEnvId, uhProps) {
+    const thread = p.thread && typeof p.thread === "object" ? p.thread : null;
+    const modelSel = thread?.modelSelection && typeof thread.modelSelection === "object" ? thread.modelSelection : null;
     const ctxList = Array.isArray(p.providerThreads) ? p.providerThreads : [];
-    const activeDriver = String(
-      p.thread?.modelSelection?.provider ||
-      p.thread?.modelSelection?.instanceId ||
-      p.thread?.providerInstanceId ||
-      ""
-    );
+    const activeDriver = String(modelSel?.provider || modelSel?.instanceId || thread?.providerInstanceId || "");
     const normalizeProjDriver = (driver, providerOrInstance) => {
       const d = String(driver || "").trim();
       const pId = String(providerOrInstance || "").trim();
@@ -374,45 +434,60 @@
       const lb = String(b || "").trim().toLowerCase();
       if (!la || !lb) return false;
       if (la === lb) return true;
-      return (la === "acpregistry" && lb.startsWith("acpregistry_")) || (lb === "acpregistry" && la.startsWith("acpregistry_"));
+      return la === "acpregistry" && lb.startsWith("acpregistry_") || lb === "acpregistry" && la.startsWith("acpregistry_");
     };
     let lastUsage = null;
     let driverUsage = null;
     for (const pt of ctxList) {
       if (!pt || !pt.contextUsage) continue;
-      const drv = normalizeProjDriver(pt.driver || pt.providerThreadRef?.driver, pt.providerInstanceId || pt.provider);
-      if (!drv) lastUsage = pt.contextUsage;
+      const ptRef = pt.providerThreadRef;
+      const drv = normalizeProjDriver(pt.driver || ptRef?.driver, pt.providerInstanceId || pt.provider);
+      const cu = pt.contextUsage;
+      if (!drv) lastUsage = cu;
       if (activeDriver) {
-        if (driversMatch(drv, activeDriver)) driverUsage = pt.contextUsage;
+        if (driversMatch(drv, activeDriver)) driverUsage = cu;
       } else {
-        lastUsage = pt.contextUsage;
+        lastUsage = cu;
       }
     }
     const contextUsage = activeDriver ? driverUsage : lastUsage;
     const isRunningStatus = (st) => st === "running" || st === "starting" || st === "in_progress";
     const isActiveTurnStatus = (st) => st === "running" || st === "pending" || st === "starting" || st === "in_progress";
+    const providerSessions = Array.isArray(p.providerSessions) ? p.providerSessions : [];
+    const providerTurns = Array.isArray(p.providerTurns) ? p.providerTurns : [];
+    const runs = Array.isArray(p.runs) ? p.runs : [];
     const sessionDriverOf = (s) => normalizeProjDriver(s?.driver, s?.providerInstanceId || s?.provider);
     const linkedSessionDriverOf = (pt) => {
       const sid = pt?.providerSessionId ?? pt?.sessionId ?? null;
       if (sid == null || String(sid) === "") return "";
-      const sess = (p.providerSessions || []).find((s) => String(s?.id ?? s?.providerSessionId ?? "") === String(sid));
+      const sess = providerSessions.find((s) => String(s?.id ?? s?.providerSessionId ?? "") === String(sid));
       return sess ? sessionDriverOf(sess) : "";
     };
-    const turnDriverOf = (pt) => normalizeProjDriver(pt?.nativeTurnRef?.driver || pt?.driver, pt?.providerInstanceId || pt?.provider || linkedSessionDriverOf(pt));
+    const turnDriverOf = (pt) => {
+      const nativeTurnRef = pt?.nativeTurnRef;
+      return normalizeProjDriver(nativeTurnRef?.driver || pt?.driver, pt?.providerInstanceId || pt?.provider || linkedSessionDriverOf(pt));
+    };
     const itemDriverOf = (it) => {
       const drivers = new Set();
-      const add = (v) => { if (v != null && String(v).trim() !== "") drivers.add(String(v).trim()); };
-      add(it?.nativeTurnRef?.driver);
-      add(it?.nativeItemRef?.driver);
-      add(it?.payload?.nativeTurnRef?.driver);
-      add(it?.payload?.nativeItemRef?.driver);
+      const add = (v) => {
+        if (v != null && String(v).trim() !== "") drivers.add(String(v).trim());
+      };
+      const ntr = it?.nativeTurnRef;
+      const nir = it?.nativeItemRef;
+      const pay = it?.payload;
+      const payNtr = pay?.nativeTurnRef;
+      const payNir = pay?.nativeItemRef;
+      add(ntr?.driver);
+      add(nir?.driver);
+      add(payNtr?.driver);
+      add(payNir?.driver);
       add(it?.driver);
       add(it?.provider);
-      add(it?.payload?.driver);
-      add(it?.payload?.provider);
+      add(pay?.driver);
+      add(pay?.provider);
       if (drivers.size === 0) return "";
       if (drivers.size > 1) return "__conflicting_driver__";
-      return [...drivers][0];
+      return [...drivers][0] || "";
     };
     const recordStampMs = (rec) => {
       for (const v of [rec?.updatedAt, rec?.completedAt, rec?.completedMs, rec?.startedAt, rec?.startedMs, rec?.createdAt]) {
@@ -424,22 +499,18 @@
     const pickLatestRecord = (list, filterFn) => {
       let best = null;
       let bestMs = null;
-      for (const item of list || []) {
-        if (!item || (filterFn && !filterFn(item))) continue;
+      for (const item of list) {
+        if (!item || filterFn && !filterFn(item)) continue;
         const ms = recordStampMs(item);
-        if (!best || (ms != null && (bestMs == null || ms >= bestMs)) || (ms == null && bestMs == null)) {
+        if (!best || ms != null && (bestMs == null || ms >= bestMs) || ms == null && bestMs == null) {
           best = item;
           if (ms != null) bestMs = ms;
         }
       }
       return best;
     };
-    const latestDriverSession = activeDriver
-      ? pickLatestRecord(p.providerSessions, (s) => driversMatch(sessionDriverOf(s), activeDriver))
-      : pickLatestRecord(p.providerSessions, Boolean);
-    const latestDriverTurn = activeDriver
-      ? pickLatestRecord(p.providerTurns, (pt) => driversMatch(turnDriverOf(pt), activeDriver))
-      : pickLatestRecord(p.providerTurns, Boolean);
+    const latestDriverSession = activeDriver ? pickLatestRecord(providerSessions, (s) => driversMatch(sessionDriverOf(s), activeDriver)) : pickLatestRecord(providerSessions, Boolean);
+    const latestDriverTurn = activeDriver ? pickLatestRecord(providerTurns, (pt) => driversMatch(turnDriverOf(pt), activeDriver)) : pickLatestRecord(providerTurns, Boolean);
     const latestSessionRunning = (() => {
       if (!latestDriverSession || !isRunningStatus(String(latestDriverSession.status || ""))) return false;
       if (latestDriverTurn && !isActiveTurnStatus(String(latestDriverTurn.status || ""))) {
@@ -449,30 +520,25 @@
       }
       return true;
     })();
-    const hasActiveDriverTurn = Boolean(activeDriver) && Boolean(
-      latestDriverTurn && isActiveTurnStatus(String(latestDriverTurn.status || ""))
-    );
+    const hasActiveDriverTurn = Boolean(activeDriver) && Boolean(latestDriverTurn && isActiveTurnStatus(String(latestDriverTurn.status || "")));
     const hasActiveDriverWork = Boolean(activeDriver) && (latestSessionRunning || hasActiveDriverTurn);
     const resolveRunDriver = (run) => {
-      let rDrv = String(run?.driver || run?.provider || run?.providerInstanceId || run?.nativeTurnRef?.driver || "").trim();
+      const ntr = run?.nativeTurnRef;
+      let rDrv = String(run?.driver || run?.provider || run?.providerInstanceId || ntr?.driver || "").trim();
       if (!rDrv) {
         const rTurnId = run?.providerTurnId ?? run?.turnId ?? run?.id ?? null;
         if (rTurnId != null && String(rTurnId) !== "") {
-          const linked = (p.providerTurns || []).find((pt) => String(pt?.id ?? pt?.providerTurnId ?? "") === String(rTurnId));
+          const linked = providerTurns.find((pt) => String(pt?.id ?? pt?.providerTurnId ?? "") === String(rTurnId));
           if (linked) rDrv = turnDriverOf(linked);
         }
       }
       return rDrv;
     };
-    const latestRelevantRun = activeDriver
-      ? pickLatestRecord(p.runs, (r) => {
-          const d = resolveRunDriver(r);
-          return d ? driversMatch(d, activeDriver) : hasActiveDriverWork;
-        })
-      : pickLatestRecord(p.runs, Boolean);
+    const latestRelevantRun = activeDriver ? pickLatestRecord(runs, (r) => {
+      const d = resolveRunDriver(r);
+      return d ? driversMatch(d, activeDriver) : hasActiveDriverWork;
+    }) : pickLatestRecord(runs, Boolean);
     const latestRunRunning = Boolean(latestRelevantRun && isRunningStatus(String(latestRelevantRun.status || "")));
-    // Everything that is not conversational content counts as tool wait
-    // (file_search / web_search / mcp / dynamic tools included).
     const CONTENT_EXCLUDE = new Set(["root_turn", "assistant_message", "reasoning", "user_message", "checkpoint", "notification"]);
     const matchTid = (a, b) => {
       if (!a || !b) return false;
@@ -484,7 +550,9 @@
             const nxt = decodeURIComponent(cur);
             if (nxt === cur) break;
             cur = nxt;
-          } catch { break; }
+          } catch {
+            break;
+          }
         }
         return cur;
       };
@@ -502,8 +570,8 @@
       let other = 0;
       for (let i = 0; i < str.length; i++) {
         const cp = str.charCodeAt(i);
-        if (cp >= 0x4e00 && cp <= 0x9fff) cjk++;
-        else if (cp <= 0x7f) ascii++;
+        if (cp >= 19968 && cp <= 40959) cjk++;
+        else if (cp <= 127) ascii++;
         else other++;
       }
       return Math.round(cjk * 0.88 + ascii * 0.33 + other * 0.75);
@@ -515,31 +583,34 @@
       if (completedMs != null) return completedMs;
       const status = String(it.status || "").toLowerCase();
       if (status && !["running", "pending", "in_progress", "starting"].includes(status)) return null;
-      if (turn && (toEpochMs(turn.completedAt ?? turn.completedMs) != null ||
-        ["completed", "cancelled", "canceled", "failed", "error", "interrupted"].includes(turn.status))) return null;
-      const running = turn ? ["running", "pending", "starting", "in_progress"].includes(turn.status) || threadRunning : threadRunning;
+      const turnStatus = String(turn?.status || "");
+      if (turn && (toEpochMs(turn.completedAt ?? turn.completedMs) != null || ["completed", "cancelled", "canceled", "failed", "error", "interrupted"].includes(turnStatus))) {
+        return null;
+      }
+      const running = turn ? ["running", "pending", "starting", "in_progress"].includes(turnStatus) || threadRunning : threadRunning;
       const s = itemStartedMs(it);
       if (!running || s == null) return null;
       const updated = toEpochMs(it.updatedAt);
       const obsMs = updated != null && updated > s ? Math.max(sampledAtMs, updated) : sampledAtMs;
-      return obsMs > s && obsMs - s < 600000 ? obsMs : null;
+      return obsMs > s && obsMs - s < 6e5 ? obsMs : null;
     };
-    const rawItems = (Array.isArray(p.turnItems) && p.turnItems) || (Array.isArray(p.items) && p.items) || null;
+    const rawItems = Array.isArray(p.turnItems) && p.turnItems || Array.isArray(p.items) && p.items || null;
+    const nodeItems = rawItems || (Array.isArray(p.nodes) ? p.nodes : []);
     const toolIntervals = [];
-    for (const n of rawItems || p.nodes || []) {
+    for (const n of nodeItems) {
       if (!n) continue;
-      if (n.threadId != null && !matchTid(String(n.threadId), String(p.thread?.id || ""))) continue;
+      if (n.threadId != null && !matchTid(String(n.threadId), String(thread?.id || ""))) continue;
       const nTurnId = itemTurnId(n);
       if (nTurnId == null || String(nTurnId) === "") continue;
       const itemDriver = itemDriverOf(n);
       if (itemDriver === "__conflicting_driver__") continue;
       if (itemDriver && activeDriver && itemDriver !== activeDriver) continue;
       if (!CONTENT_EXCLUDE.has(itemKind(n))) {
-        const owner = (p.providerTurns || []).find(pt => String(pt?.id ?? pt?.providerTurnId ?? "") === String(nTurnId));
+        const owner = providerTurns.find((pt) => String(pt?.id ?? pt?.providerTurnId ?? "") === String(nTurnId));
         if (!owner) continue;
         const ownerDriver = turnDriverOf(owner);
         if (ownerDriver && activeDriver && ownerDriver !== activeDriver) continue;
-        if (!ownerDriver && activeDriver && p.thread?.modelSelection?.provider) continue;
+        if (!ownerDriver && activeDriver && modelSel?.provider) continue;
         if (itemDriver && ownerDriver && itemDriver !== ownerDriver) continue;
         const s = itemStartedMs(n);
         const e = toolObservedEnd(n, owner);
@@ -547,23 +618,21 @@
         if (s != null && e != null && e > s) toolIntervals.push([s, e, ownerId, ownerDriver || itemDriver || null]);
       }
     }
-    const turns = (p.providerTurns || []).map((pt) => {
+    const turns = providerTurns.map((pt) => {
       const ptId = pt?.id ?? pt?.providerTurnId ?? null;
       const turnId = ptId == null ? null : String(ptId);
       const startedMs = toEpochMs(pt?.startedAt ?? pt?.startedMs);
       const resolvedTurnDriver = turnDriverOf(pt);
-      const driver = resolvedTurnDriver || (!p.thread?.modelSelection?.provider && !p.thread?.modelSelection?.instanceId ? (activeDriver || null) : null);
+      const driver = resolvedTurnDriver || (!modelSel?.provider && !modelSel?.instanceId ? activeDriver || null : null);
       const effectiveItemGuardDriver = driver || activeDriver || null;
-      // Pure streaming decode window: final assistant_message span after last tool end.
       let streamDecode = null;
       if (turnId) {
-        const items = rawItems || p.nodes || [];
         let lastToolEndMs = -Infinity;
         let toolsInTurn = 0;
         let asstCount = 0;
         const assts = [];
-        const pTid = String(p.thread?.id || "");
-        for (const it of items) {
+        const pTid = String(thread?.id || "");
+        for (const it of nodeItems) {
           if (!it) continue;
           if (pTid && it.threadId != null && !matchTid(String(it.threadId), pTid)) continue;
           const itTurnId = itemTurnId(it);
@@ -589,7 +658,7 @@
           if (cands.length) {
             cands.sort((a, b) => a.e - b.e || a.s - b.s);
             const last = cands[cands.length - 1];
-            const streamSec = (last.e - last.s) / 1000;
+            const streamSec = (last.e - last.s) / 1e3;
             if (streamSec >= 0.18) {
               let visFraction = null;
               const turnHasText = assts.some((a) => a.it?.text != null);
@@ -598,7 +667,7 @@
                 let allWeight = 0;
                 for (const a of assts) allWeight += weightTextTokens(a.it?.text);
                 let toolArgWeight = 0;
-                for (const it of items) {
+                for (const it of nodeItems) {
                   if (!it) continue;
                   if (pTid && it.threadId != null && !matchTid(String(it.threadId), pTid)) continue;
                   const itTurnId = itemTurnId(it);
@@ -623,19 +692,19 @@
       let lastItemMs = null;
       let itemOutput = 0;
       const waits = [];
-      for (const it of rawItems || p.nodes || []) {
+      for (const it of nodeItems) {
         if (!it || !turnId || String(itemTurnId(it) ?? "") !== turnId) continue;
-        if (it.threadId != null && !matchTid(String(it.threadId), String(p.thread?.id || ""))) continue;
+        if (it.threadId != null && !matchTid(String(it.threadId), String(thread?.id || ""))) continue;
         const itemDriver = itemDriverOf(it);
         if (itemDriver === "__conflicting_driver__") continue;
         if (itemDriver && effectiveItemGuardDriver && itemDriver !== effectiveItemGuardDriver) continue;
         const itemStart = itemStartedMs(it);
         if (startedMs != null && itemStart != null && itemStart < startedMs) continue;
-        const stamps = [itemCompletedMs(it), toEpochMs(it.updatedAt), itemStart].filter(Number.isFinite);
-        const explicit = Number(it.outputTokens ?? it.usage?.outputTokens ?? it.tokenCount);
+        const stamps = [itemCompletedMs(it), toEpochMs(it.updatedAt), itemStart].filter((v) => Number.isFinite(v));
+        const itUsage = it.usage;
+        const explicit = Number(it.outputTokens ?? itUsage?.outputTokens ?? it.tokenCount);
         const contentOutput = explicit > 0 ? explicit : weightTextTokens(it.text || it.content || it.delta || "") || Math.max(0, Number(it.charCount) || 0) * 0.28;
-        if (toEpochMs(pt?.completedAt ?? pt?.completedMs) == null && itemCompletedMs(it) == null &&
-          (contentOutput > 0 || ["running", "in_progress", "starting"].includes(it.status) || itemStart != null)) {
+        if (toEpochMs(pt?.completedAt ?? pt?.completedMs) == null && itemCompletedMs(it) == null && (contentOutput > 0 || ["running", "in_progress", "starting"].includes(String(it.status || "")) || itemStart != null)) {
           const observed = toEpochMs(it.updatedAt) ?? sampledAtMs;
           if (itemStart == null || observed >= itemStart) stamps.push(observed);
         }
@@ -648,8 +717,9 @@
         }
       }
       let itemEstimateTps = null;
-      const output = Number(pt?.turnTokenUsage?.outputTokens) > 0 ? Number(pt.turnTokenUsage.outputTokens) : itemOutput;
-      if (Number.isFinite(startedMs) && lastItemMs > startedMs + 50 && output > 0) {
+      const turnUsage = pt?.turnTokenUsage;
+      const output = Number(turnUsage?.outputTokens) > 0 ? Number(turnUsage?.outputTokens) : itemOutput;
+      if (startedMs != null && Number.isFinite(startedMs) && lastItemMs != null && lastItemMs > startedMs + 50 && output > 0) {
         let cursor = startedMs;
         let waitMs = 0;
         for (const [start, end] of waits.sort((a, b) => a[0] - b[0])) {
@@ -658,23 +728,24 @@
           if (right > left) waitMs += right - left;
           cursor = Math.max(cursor, right);
         }
-        const netSec = (lastItemMs - startedMs - waitMs) / 1000;
+        const netSec = (lastItemMs - startedMs - waitMs) / 1e3;
         const rate = output / netSec;
         if (netSec > 0.05 && Number.isFinite(rate) && rate > 0 && rate <= 1500) itemEstimateTps = Math.round(rate * 10) / 10;
       }
+      const nativeTurnRef = pt?.nativeTurnRef;
       return {
         id: turnId,
         providerTurnId: pt?.providerTurnId != null && String(pt.providerTurnId) !== "" ? String(pt.providerTurnId) : null,
-        nativeTurnId: pt?.nativeTurnRef?.nativeId != null && String(pt.nativeTurnRef.nativeId) !== "" ? String(pt.nativeTurnRef.nativeId) : null,
-        status: pt?.status || null,
+        nativeTurnId: nativeTurnRef?.nativeId != null && String(nativeTurnRef.nativeId) !== "" ? String(nativeTurnRef.nativeId) : null,
+        status: typeof pt?.status === "string" ? pt.status : null,
         driver,
         startedMs,
         lastItemMs,
         itemEstimateTps,
         itemOutputTokens: itemOutput,
         completedMs: toEpochMs(pt?.completedAt),
-        usage: pt?.turnTokenUsage || null,
-        streamDecode,
+        usage: turnUsage || null,
+        streamDecode
       };
     });
     const rawSubagents = Array.isArray(p.subagents) ? p.subagents : [];
@@ -682,39 +753,30 @@
       const rawSubRunId = s?.runId ?? s?.run_id ?? null;
       return {
         runId: rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null,
-        status: s?.status ?? null,
+        status: typeof s?.status === "string" ? s.status : null,
         startedAt: s?.startedAt ?? s?.started_at ?? null,
-        completedAt: s?.completedAt ?? s?.completed_at ?? null,
+        completedAt: s?.completedAt ?? s?.completed_at ?? null
       };
     });
-    const rawMessages = Array.isArray(p.messages) && p.messages.length
-      ? p.messages
-      : Array.isArray(p.thread?.messages)
-        ? p.thread.messages
-        : [];
+    const rawMessages = Array.isArray(p.messages) && p.messages.length ? p.messages : Array.isArray(thread?.messages) ? thread.messages : [];
     const humanMsgs = [];
     for (const m of rawMessages) {
       if (!m || typeof m !== "object") continue;
-      const role = String(m.role ?? m.payload?.role ?? "").trim().toLowerCase();
+      const pay = m.payload;
+      const role = String(m.role ?? pay?.role ?? "").trim().toLowerCase();
       if (role !== "user") continue;
-      const createdBy = m.createdBy ?? m.payload?.createdBy ?? null;
+      const createdBy = m.createdBy ?? pay?.createdBy ?? null;
       if (createdBy === "agent") continue;
-      const delegatedCompletion = m.delegatedCompletion ?? m.payload?.delegatedCompletion;
+      const delegatedCompletion = m.delegatedCompletion ?? pay?.delegatedCompletion;
       if (delegatedCompletion != null && delegatedCompletion !== false) continue;
       const hasCreatedBy = createdBy != null && String(createdBy).trim() !== "";
       if (!hasCreatedBy) {
-        const rawText = typeof m.text === "string"
-          ? m.text
-          : typeof m.payload?.text === "string"
-            ? m.payload.text
-            : typeof m.content === "string"
-              ? m.content
-              : "";
+        const rawText = typeof m.text === "string" ? m.text : typeof pay?.text === "string" ? pay.text : typeof m.content === "string" ? m.content : "";
         if (rawText.trimStart().startsWith("Delegated task ")) continue;
       }
-      const createdMs = toEpochMs(m.createdAt ?? m.created_at ?? m.timestamp ?? m.payload?.createdAt ?? m.payload?.created_at);
+      const createdMs = toEpochMs(m.createdAt ?? m.created_at ?? m.timestamp ?? pay?.createdAt ?? pay?.created_at);
       if (createdMs == null || !Number.isFinite(createdMs)) continue;
-      const rawRunId = m.runId ?? m.run_id ?? m.payload?.runId ?? m.payload?.run_id ?? null;
+      const rawRunId = m.runId ?? m.run_id ?? pay?.runId ?? pay?.run_id ?? null;
       const runId = rawRunId != null && String(rawRunId).trim() !== "" ? String(rawRunId).trim() : null;
       humanMsgs.push({ createdMs, runId });
     }
@@ -742,22 +804,22 @@
       if (taskRunId && s.runId && s.runId !== taskRunId) continue;
       if (taskStartedAtMs != null) {
         const sMs = toEpochMs(s.startedAt);
-        if (sMs != null && sMs < taskStartedAtMs - 2000) continue;
+        if (sMs != null && sMs < taskStartedAtMs - 2e3) continue;
       }
       activeSubagentCount++;
     }
-    const tid = String(p.thread?.id || "");
-    const uhMatches = uhProps && (!tid || !uhProps.threadId || String(uhProps.threadId) === tid);
+    const tid = String(thread?.id || "");
+    const uhMatches = Boolean(uhProps && (!tid || !uhProps.threadId || String(uhProps.threadId) === tid));
     return {
       sampledAtMs,
-      environmentId: String(stEnvId || (uhMatches ? uhProps.environmentId : "") || ""),
-      threadId: tid || (uhMatches ? String(uhProps.threadId || "") : ""),
-      title: String(p.thread?.title || ""),
+      environmentId: String(stEnvId || (uhMatches && uhProps ? uhProps.environmentId : "") || ""),
+      threadId: tid || (uhMatches && uhProps ? String(uhProps.threadId || "") : ""),
+      title: String(thread?.title || ""),
       provider: activeDriver,
-      model: String(p.thread?.modelSelection?.model || ""),
-      branch: p.thread?.branch || null,
-      repoPath: (uhMatches && uhProps.gitCwd) || p.thread?.worktreePath || null,
-      isServerThread: uhMatches ? Boolean(uhProps.isServerThread) : true,
+      model: String(modelSel?.model || ""),
+      branch: typeof thread?.branch === "string" ? thread.branch : null,
+      repoPath: uhMatches && uhProps?.gitCwd || (typeof thread?.worktreePath === "string" ? thread.worktreePath : null),
+      isServerThread: uhMatches && uhProps ? Boolean(uhProps.isServerThread) : true,
       isRunning: threadRunning,
       subagentCount: rawSubagents.length,
       subagents,
@@ -767,10 +829,9 @@
       contextUsage,
       toolIntervals,
       turns,
-      gitCwd: (uhMatches && uhProps.gitCwd) || p.thread?.worktreePath || null,
+      gitCwd: uhMatches && uhProps?.gitCwd || (typeof thread?.worktreePath === "string" ? thread.worktreePath : null)
     };
   }
-
   function readFiberThreadProjection(expectedThreadId) {
     const expected = extractLastThreadIdFromHint(expectedThreadId);
     if (expected === "__NEW__" || expected === "__ROUTE_invalid__") return null;
@@ -795,7 +856,6 @@
         return String(v || "");
       }
     };
-    // Delegated ids mix raw `%3A`, single- and double-encoded forms; all must match.
     const sameThreadId = (a, b) => {
       const x = String(a || "");
       const y = String(b || "");
@@ -804,8 +864,9 @@
       return fullyDecode(x) === fullyDecode(y);
     };
     const fiberItemsOf = (st) => {
+      const proj = st?.projection;
       if (Array.isArray(st?.turnItems) && st.turnItems.length) return st.turnItems;
-      if (Array.isArray(st?.projection?.turnItems) && st.projection.turnItems.length) return st.projection.turnItems;
+      if (Array.isArray(proj?.turnItems) && proj.turnItems.length) return proj.turnItems;
       if (Array.isArray(st?.items) && st.items.length) return st.items;
       return null;
     };
@@ -825,14 +886,12 @@
     try {
       const rootEl = document.getElementById("root");
       if (!rootEl) return null;
-      const fk = Object.keys(rootEl).find(
-        (k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber")
-      );
+      const fk = Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
       if (!fk) return null;
       const stack = [rootEl[fk]];
       const seen = new Set();
       let visited = 0;
-      while (stack.length && visited < 20000) {
+      while (stack.length && visited < 2e4) {
         const f = stack.pop();
         if (!f || seen.has(f)) continue;
         seen.add(f);
@@ -841,25 +900,28 @@
           const mp = f.memoizedProps;
           if (mp && typeof mp === "object" && "gitCwd" in mp && "isServerThread" in mp) {
             const candTid = String(mp.threadId || "");
-            if (!uhProps || (expected && sameThreadId(candTid, expected))) {
+            if (!uhProps || expected && sameThreadId(candTid, expected)) {
               uhProps = {
                 environmentId: mp.environmentId,
                 threadId: mp.threadId,
                 isServerThread: Boolean(mp.isServerThread),
-                gitCwd: mp.gitCwd || null,
+                gitCwd: typeof mp.gitCwd === "string" ? mp.gitCwd : null,
                 isGitRepo: Boolean(mp.isGitRepo),
-                activeProjectName: mp.activeProjectName || null,
+                activeProjectName: typeof mp.activeProjectName === "string" ? mp.activeProjectName : null
               };
             }
           }
-        } catch {}
+        } catch {
+        }
         try {
           let h = f.memoizedState;
           let d = 0;
           while (h && d < 10) {
             const st = h.memoizedState;
-            if (st && typeof st === "object" && st.projection && Array.isArray(st.projection.providerTurns)) {
-              const pid = String(st.projection.thread?.id || "");
+            const proj = st?.projection;
+            if (st && typeof st === "object" && proj && Array.isArray(proj.providerTurns)) {
+              const pThread = proj.thread;
+              const pid = String(pThread?.id || "");
               if (!fallbackSt) {
                 fallbackSt = st;
                 fallbackItems = fiberItemsOf(st);
@@ -872,13 +934,14 @@
             h = h.next;
             d++;
           }
-        } catch {}
+        } catch {
+        }
         if (matchedSt && uhProps && (!expected || sameThreadId(String(uhProps.threadId || ""), expected))) break;
         if (f.child) stack.push(f.child);
         if (f.sibling) stack.push(f.sibling);
       }
-    } catch {}
-
+    } catch {
+    }
     if (matchedSt) {
       return buildProjectionPayload(withFiberItems(matchedSt.projection, matchedItems), matchedSt.environmentId, uhProps);
     }
@@ -900,45 +963,58 @@
         contextUsage: null,
         toolIntervals: [],
         turns: [],
-        gitCwd: uhProps.gitCwd || null,
+        gitCwd: uhProps.gitCwd || null
       };
     }
     return null;
   }
-
   function getHudRemoteProject(request = {}) {
     const wantedEnv = typeof request.environmentId === "string" ? request.environmentId : "";
     const wantedThread = typeof request.threadId === "string" ? request.threadId : "";
     if (!wantedEnv || !wantedThread) return null;
     const routeHint = getRouteHint();
-    const route = String(routeHint || "").split(/[?#]/, 1)[0];
+    const route = String(routeHint || "").split(/[?#]/, 1)[0] || "";
     const parts = route.split("/").filter(Boolean);
     let envPart = null;
-    if (parts[0] === "_t3_env_" && parts.length === 3) envPart = parts[1];
-    else if (parts.length === 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parts[0])) envPart = parts[0];
+    const first = parts[0] || "";
+    if (first === "_t3_env_" && parts.length === 3) envPart = parts[1] || null;
+    else if (parts.length === 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(first)) envPart = first;
     if (!envPart) return null;
     let routeEnv;
-    try { routeEnv = decodeURIComponent(envPart); } catch { return null; }
+    try {
+      routeEnv = decodeURIComponent(envPart);
+    } catch {
+      return null;
+    }
     if (routeEnv !== wantedEnv || extractLastThreadIdFromHint(route) !== wantedThread) return null;
+    const hasControlChars = (s) => {
+      for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code <= 31 || code === 127) return true;
+      }
+      return false;
+    };
     try {
       const rootEl = document.getElementById("root");
       const key = rootEl && Object.keys(rootEl).find((name) => name.startsWith("__reactContainer") || name.startsWith("__reactFiber"));
-      let entry = key ? rootEl[key] : null;
+      let entry = key && rootEl ? rootEl[key] : null;
       const ancestors = new Set();
       while (entry?.return && !entry.stateNode?.current && ancestors.size < 400 && !ancestors.has(entry)) {
-        ancestors.add(entry); entry = entry.return;
+        ancestors.add(entry);
+        entry = entry.return;
       }
       if (entry?.return && !entry.stateNode?.current) return null;
       const committed = entry?.stateNode?.current || entry?.current || entry;
-      const stack = committed ? [committed] : [], seen = new Set();
-      while (stack.length && seen.size < 20000) {
+      const stack = committed ? [committed] : [];
+      const seen = new Set();
+      while (stack.length && seen.size < 2e4) {
         const fiber = stack.pop();
         if (!fiber || seen.has(fiber)) continue;
         seen.add(fiber);
         const props = fiber.memoizedProps;
         const cwd = props?.gitCwd;
-        const absolute = typeof cwd === "string" && (/^\//.test(cwd) || /^[A-Za-z]:[\\\\/]/.test(cwd));
-        const safe = absolute && !/[\u0000-\u001f\u007f]/.test(cwd) && !cwd.split(/[\\\\/]+/).includes("..");
+        const absolute = typeof cwd === "string" && (cwd.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cwd));
+        const safe = absolute && !hasControlChars(cwd) && !cwd.split(/[\\/]+/).includes("..");
         if (props?.isServerThread === true && props.environmentId === wantedEnv && props.threadId === wantedThread && safe) {
           if (getRouteHint() !== routeHint) return null;
           return { environmentId: wantedEnv, threadId: wantedThread, projectRoot: cwd };
@@ -946,12 +1022,13 @@
         if (fiber.sibling) stack.push(fiber.sibling);
         if (fiber.child) stack.push(fiber.child);
       }
-    } catch {}
+    } catch {
+    }
     return null;
   }
-
   if (typeof window !== "undefined") window.__t3HudRemoteProject = getHudRemoteProject;
 
+  // src/renderer/projection-fallback.ts
   function fallbackModelRate(model) {
     const DEFAULT_RATE = { input: 5.4 / 1e6, output: 27 / 1e6, cacheRead: 0.54 / 1e6, cacheWrite: 5.4 / 1e6 };
     const raw = typeof model === "string" ? model.trim().toLowerCase() : "";
@@ -960,14 +1037,8 @@
     const slash = m.lastIndexOf("/");
     const bare = slash !== -1 ? m.slice(slash + 1) : m;
     const validNum = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
-    const toSafeRate = (r) => (r && validNum(r.input) && validNum(r.output) && validNum(r.cacheRead) && validNum(r.cacheWrite))
-      ? { input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite }
-      : null;
-    const rules = (typeof window !== "undefined" && Array.isArray(window.__t3HudFallbackModelRateRules))
-      ? window.__t3HudFallbackModelRateRules
-      : (typeof globalThis !== "undefined" && Array.isArray(globalThis.__t3HudFallbackModelRateRules)
-        ? globalThis.__t3HudFallbackModelRateRules
-        : null);
+    const toSafeRate = (r) => r && validNum(r.input) && validNum(r.output) && validNum(r.cacheRead) && validNum(r.cacheWrite) ? { input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite } : null;
+    const rules = typeof window !== "undefined" && Array.isArray(window.__t3HudFallbackModelRateRules) ? window.__t3HudFallbackModelRateRules : typeof globalThis !== "undefined" && Array.isArray(globalThis.__t3HudFallbackModelRateRules) ? globalThis.__t3HudFallbackModelRateRules : null;
     if (rules && rules.length) {
       if (m) {
         for (const rule of rules) {
@@ -982,37 +1053,35 @@
       }
       return { ...DEFAULT_RATE };
     }
-    // Offline / partial hot-update fallback before backend getConfig() delivers fallbackModelRateRules.
     if (m === "local" || bare === "local" || m.includes("mlx-vector-only") || m.includes("local/")) {
       return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
     }
-    if (m.includes("muse-ember")) return { input: 0.1 / 1e6, output: 0.5 / 1e6, cacheRead: 0.004 / 1e6, cacheWrite: 0.1 / 1e6 };
+    if (m.includes("muse-ember")) return { input: 0.1 / 1e6, output: 0.5 / 1e6, cacheRead: 4e-3 / 1e6, cacheWrite: 0.1 / 1e6 };
     if (m.includes("muse-wonder")) return { ...DEFAULT_RATE };
     if (m.includes("deepseek-v4.1-flash") || m.includes("deepseek-flash")) return { input: 0.15 / 1e6, output: 0.6 / 1e6, cacheRead: 0.015 / 1e6, cacheWrite: 0.15 / 1e6 };
-    if (m.includes("gpt-6.1-terra")) return { input: 1.0 / 1e6, output: 5.0 / 1e6, cacheRead: 0.05 / 1e6, cacheWrite: 1.0 / 1e6 };
+    if (m.includes("gpt-6.1-terra")) return { input: 1 / 1e6, output: 5 / 1e6, cacheRead: 0.05 / 1e6, cacheWrite: 1 / 1e6 };
     if (m === "sol" || bare === "sol" || m.includes("gemini-4-neon") || m.includes("gpt-6.2-sol") || m.includes("gpt-6.1-sol") || m.includes("gpt-6") || m.includes("carbon") || m.includes("argon")) {
-      return { input: 2.0 / 1e6, output: 10.0 / 1e6, cacheRead: 0.1 / 1e6, cacheWrite: 2.0 / 1e6 };
+      return { input: 2 / 1e6, output: 10 / 1e6, cacheRead: 0.1 / 1e6, cacheWrite: 2 / 1e6 };
     }
     if (m.includes("hydrogen")) return { input: 1.5 / 1e6, output: 7.5 / 1e6, cacheRead: 0.075 / 1e6, cacheWrite: 1.5 / 1e6 };
-    if (m.includes("opus")) return { input: 5.0 / 1e6, output: 25.0 / 1e6, cacheRead: 0.5 / 1e6, cacheWrite: 6.25 / 1e6 };
-    if (m.includes("sonnet")) return { input: 3.0 / 1e6, output: 15.0 / 1e6, cacheRead: 0.3 / 1e6, cacheWrite: 3.75 / 1e6 };
-    if (m.includes("haiku")) return { input: 0.8 / 1e6, output: 4.0 / 1e6, cacheRead: 0.08 / 1e6, cacheWrite: 1.0 / 1e6 };
-    if (m === "pi" || bare === "pi" || m.includes("magpie")) return { input: 0.8 / 1e6, output: 4.0 / 1e6, cacheRead: 0.08 / 1e6, cacheWrite: 0.8 / 1e6 };
+    if (m.includes("opus")) return { input: 5 / 1e6, output: 25 / 1e6, cacheRead: 0.5 / 1e6, cacheWrite: 6.25 / 1e6 };
+    if (m.includes("sonnet")) return { input: 3 / 1e6, output: 15 / 1e6, cacheRead: 0.3 / 1e6, cacheWrite: 3.75 / 1e6 };
+    if (m.includes("haiku")) return { input: 0.8 / 1e6, output: 4 / 1e6, cacheRead: 0.08 / 1e6, cacheWrite: 1 / 1e6 };
+    if (m === "pi" || bare === "pi" || m.includes("magpie")) return { input: 0.8 / 1e6, output: 4 / 1e6, cacheRead: 0.08 / 1e6, cacheWrite: 0.8 / 1e6 };
     return { ...DEFAULT_RATE };
   }
-
   function buildLocalProjectionFallback(remotePayload) {
     const payload = remotePayload && typeof remotePayload === "object" ? remotePayload : null;
     if (!payload) return { ok: false, error: "Invalid remote payload" };
     const turns = Array.isArray(payload.turns) ? payload.turns : [];
     const rawToolIntervals = Array.isArray(payload.toolIntervals) ? payload.toolIntervals : [];
-    const isLegacySingleFixture = payload.sampledAtMs == null && turns.length === 1 && turns[0] && typeof turns[0] === "object"
-      && !("id" in turns[0]) && !("providerTurnId" in turns[0]) && !("nativeTurnId" in turns[0]);
+    const firstTurn = turns[0];
+    const isLegacySingleFixture = payload.sampledAtMs == null && turns.length === 1 && Boolean(firstTurn && typeof firstTurn === "object") && !("id" in firstTurn) && !("providerTurnId" in firstTurn) && !("nativeTurnId" in firstTurn);
     const subtractWait = (startMs, endMs, turnId, turnDriver) => {
       if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return 0;
       const hasTid = turnId != null && String(turnId) !== "";
       const allowLegacySingle = !hasTid && isLegacySingleFixture && turnDriver && turnDriver !== "unknown" && (!payload.provider || String(turnDriver) === String(payload.provider));
-      if (!hasTid && !allowLegacySingle) return Math.max(0, endMs - startMs) / 1000;
+      if (!hasTid && !allowLegacySingle) return Math.max(0, endMs - startMs) / 1e3;
       const intervals = [];
       for (const iv of rawToolIntervals) {
         if (!Array.isArray(iv) || !Number.isFinite(iv[0]) || !Number.isFinite(iv[1]) || iv[1] <= iv[0]) continue;
@@ -1043,7 +1112,7 @@
         const oe = Math.min(endMs, e);
         if (oe > os) waitMs += oe - os;
       }
-      return Math.max(0, endMs - startMs - waitMs) / 1000;
+      return Math.max(0, endMs - startMs - waitMs) / 1e3;
     };
     let sumUncached = 0;
     let sumCached = 0;
@@ -1069,21 +1138,21 @@
     let lastTurnModel = null;
     const byModel = {};
     const decodeByModel = {};
-    const resolveLocalTurnDriver = (t) => {
-      if (t && Object.prototype.hasOwnProperty.call(t, "driver")) {
-        return t.driver ? String(t.driver) : "unknown";
+    const resolveLocalTurnDriver = (t2) => {
+      if (t2 && Object.prototype.hasOwnProperty.call(t2, "driver")) {
+        return t2.driver ? String(t2.driver) : "unknown";
       }
       return payload.provider || "unknown";
     };
-    for (const t of turns) {
-      const u = t?.usage;
+    for (const t2 of turns) {
+      const u = t2?.usage;
       turnCacheRate = null;
       lastTurnTps = null;
       lastTurnNetSec = null;
       lastTurnDecodeTps = null;
       lastStreamSec = null;
-      lastTurnDriver = resolveLocalTurnDriver(t);
-      lastTurnModel = u?.models?.[0] || t?.model || payload.model || null;
+      lastTurnDriver = resolveLocalTurnDriver(t2);
+      lastTurnModel = u?.models?.[0] || t2?.model || payload.model || null;
       if (!u || typeof u.inputTokens !== "number" || u.usageStatus === "unavailable") {
         continue;
       }
@@ -1091,7 +1160,7 @@
       lastTurnNetSec = null;
       lastTurnDecodeTps = null;
       lastStreamSec = null;
-      const driver = resolveLocalTurnDriver(t);
+      const driver = resolveLocalTurnDriver(t2);
       let inp = Math.max(0, u.inputTokens || 0);
       const cr = Math.max(0, u.cachedInputTokens || 0);
       const cw = Math.max(0, u.cacheCreationTokens || 0);
@@ -1100,7 +1169,7 @@
       const unc = Math.max(0, inp - cr - cw);
       const out = Math.max(0, u.outputTokens || 0);
       const reas = Math.min(out, Math.max(0, u.reasoningTokens || 0));
-      const turnModel = (Array.isArray(u.models) && u.models[0]) || payload.model || null;
+      const turnModel = Array.isArray(u.models) && u.models[0] || payload.model || null;
       const r = fallbackModelRate(turnModel || driver);
       sumUsd += unc * r.input + cr * r.cacheRead + cw * r.cacheWrite + out * r.output;
       sumSavedUsd += cr * Math.max(0, r.input - r.cacheRead);
@@ -1113,13 +1182,13 @@
       lastPromptTotal = inp + out;
       lastTurnDriver = driver;
       lastTurnModel = turnModel;
-      if (Number.isFinite(t.startedMs) && Number.isFinite(t.completedMs) && t.completedMs > t.startedMs && out > 0) {
+      if (t2.startedMs != null && t2.completedMs != null && Number.isFinite(t2.startedMs) && Number.isFinite(t2.completedMs) && t2.completedMs > t2.startedMs && out > 0) {
         wallOutSum += out;
-        wallSecSum += (t.completedMs - t.startedMs) / 1000;
+        wallSecSum += (t2.completedMs - t2.startedMs) / 1e3;
       }
       const visOut = Math.max(0, out - reas);
-      const sd = t?.streamDecode;
-      if (sd && Number.isFinite(sd.streamSec) && sd.streamSec >= 0.18 && Number.isFinite(sd.visFraction) && sd.visFraction > 0) {
+      const sd = t2?.streamDecode;
+      if (sd && Number.isFinite(sd.streamSec) && sd.streamSec >= 0.18 && sd.visFraction != null && Number.isFinite(sd.visFraction) && sd.visFraction > 0) {
         const streamTok = Math.round(visOut * Math.min(1, sd.visFraction));
         if (streamTok >= 12 && streamTok / sd.streamSec < 900) {
           decodeTokSum += streamTok;
@@ -1127,21 +1196,21 @@
           lastTurnDecodeTps = streamTok / sd.streamSec;
           lastStreamSec = sd.streamSec;
           if (turnModel) {
-            const cur = (decodeByModel[turnModel] ||= { tok: 0, sec: 0 });
+            const cur = decodeByModel[turnModel] ||= { tok: 0, sec: 0 };
             cur.tok += streamTok;
             cur.sec += sd.streamSec;
           }
         }
       }
-      if (Number.isFinite(t.startedMs) && Number.isFinite(t.completedMs) && t.completedMs > t.startedMs + 50 && out >= 15) {
-        const netSec = subtractWait(t.startedMs, t.completedMs, t.id ?? t.providerTurnId ?? null, driver);
+      if (t2.startedMs != null && t2.completedMs != null && Number.isFinite(t2.startedMs) && Number.isFinite(t2.completedMs) && t2.completedMs > t2.startedMs + 50 && out >= 15) {
+        const netSec = subtractWait(t2.startedMs, t2.completedMs, t2.id ?? t2.providerTurnId ?? null, driver);
         if (netSec > 0.05) {
           netOutSum += out;
           netSecSum += netSec;
           lastTurnTps = out / netSec;
           lastTurnNetSec = netSec;
           if (turnModel) {
-            const cur = (byModel[turnModel] ||= { tok: 0, sec: 0 });
+            const cur = byModel[turnModel] ||= { tok: 0, sec: 0 };
             cur.tok += out;
             cur.sec += netSec;
           }
@@ -1156,28 +1225,23 @@
     let estimated = false;
     const sessionCacheRate = promptTotal > 0 ? sumCached / promptTotal : null;
     const providerSwitched = Boolean(payload.provider && lastTurnDriver && payload.provider !== lastTurnDriver);
-    const effDriver = providerSwitched ? payload.provider : (lastTurnDriver || payload.provider || "unknown");
-    const effModel = providerSwitched ? (payload.model || null) : (lastTurnModel || payload.model || null);
+    const effDriver = providerSwitched ? payload.provider : lastTurnDriver || payload.provider || "unknown";
+    const effModel = providerSwitched ? payload.model || null : lastTurnModel || payload.model || null;
     const effectiveLastPrompt = providerSwitched ? null : lastPromptTotal;
     const effectiveTurnCacheRate = providerSwitched ? null : turnCacheRate;
     let contextUsed = payload.contextUsage?.usedTokens ?? effectiveLastPrompt;
-    if (effDriver === "antigravity" && payload.contextUsage?.usedTokens > 0) {
+    if (effDriver === "antigravity" && payload.contextUsage && payload.contextUsage.usedTokens > 0) {
       const agyCacheRatio = effectiveTurnCacheRate ?? sessionCacheRate ?? 0;
-      const deduped =
-        agyCacheRatio > 0.01
-          ? Math.round(payload.contextUsage.usedTokens / (1 + Math.min(1, agyCacheRatio)))
-          : payload.contextUsage.usedTokens;
+      const deduped = agyCacheRatio > 0.01 ? Math.round(payload.contextUsage.usedTokens / (1 + Math.min(1, agyCacheRatio))) : payload.contextUsage.usedTokens;
       contextUsed = deduped;
       if (!payload.isRunning && effectiveLastPrompt != null && deduped > effectiveLastPrompt * 2.5) {
         contextUsed = effectiveLastPrompt;
       }
     }
-    let contextMax = Number.isFinite(payload.contextUsage?.maxTokens) && payload.contextUsage.maxTokens > 0
-      ? payload.contextUsage.maxTokens
-      : null;
+    let contextMax = payload.contextUsage?.maxTokens != null && Number.isFinite(payload.contextUsage.maxTokens) && payload.contextUsage.maxTokens > 0 ? payload.contextUsage.maxTokens : null;
     let contextMaxSource = contextMax != null ? "reported" : null;
     if (contextMax == null && effDriver === "antigravity") {
-      contextMax = /opus|sonnet|haiku|claude/i.test(String(effModel || "")) ? 1000000 : 1048576;
+      contextMax = /opus|sonnet|haiku|claude/i.test(String(effModel || "")) ? 1e6 : 1048576;
       contextMaxSource = "estimated";
     }
     if (contextMax == null && effDriver === "muse") {
@@ -1185,10 +1249,10 @@
       contextMaxSource = "estimated";
     }
     if (contextMax == null && effDriver === "acpRegistry_devin" && /swe-2/i.test(String(effModel || ""))) {
-      contextMax = 262000;
+      contextMax = 262e3;
       contextMaxSource = "estimated";
     }
-    if (pricedTurns === 0 && Number.isFinite(contextUsed) && contextUsed > 0) {
+    if (pricedTurns === 0 && contextUsed != null && Number.isFinite(contextUsed) && contextUsed > 0) {
       promptTotal = contextUsed;
       uncachedOut = contextUsed;
       outputOut = 0;
@@ -1201,12 +1265,10 @@
     const tokPerSec = hasDecode ? decodeTokSum / decodeSecSum : netSecSum > 0.2 ? netOutSum / netSecSum : null;
     const e2eTokPerSec = wallSecSum > 0.2 && wallOutSum > 0 ? wallOutSum / wallSecSum : tokPerSec;
     const byModelSpeed = Object.fromEntries(
-      Object.entries(hasDecode ? decodeByModel : byModel)
-        .filter(([, v]) => v.sec > 0.1)
-        .map(([k, v]) => [k, Math.round((v.tok / v.sec) * 10) / 10])
+      Object.entries(hasDecode ? decodeByModel : byModel).filter(([, v]) => v.sec > 0.1).map(([k, v]) => [k, Math.round(v.tok / v.sec * 10) / 10])
     );
-    const lastDecodeTps = providerSwitched ? null : (lastTurnDecodeTps ?? lastTurnTps);
-    const lastDurationSec = providerSwitched ? null : (lastStreamSec ?? lastTurnNetSec);
+    const lastDecodeTps = providerSwitched ? null : lastTurnDecodeTps ?? lastTurnTps;
+    const lastDurationSec = providerSwitched ? null : lastStreamSec ?? lastTurnNetSec;
     const isLocalTurnActive = (last, selectedProvider) => {
       if (!last) return false;
       const s = String(last.status || "").toLowerCase();
@@ -1226,23 +1288,26 @@
     const localSelectedProvider = payload.provider || effDriver;
     const localActive = isLocalTurnActive(localLatest, localSelectedProvider);
     const localRunningWithoutActive = Boolean(payload.isRunning && !localActive);
-    const localActiveTurnIds = Boolean(payload.isRunning) && !localRunningWithoutActive && localActive && localLatest
-      ? Array.from(new Set([localLatest.id, localLatest.providerTurnId, localLatest.nativeTurnId].filter((v) => v != null && String(v) !== "").map(String)))
-      : [];
+    const localActiveTurnIds = Boolean(payload.isRunning) && !localRunningWithoutActive && localActive && localLatest ? Array.from(
+      new Set(
+        [localLatest.id, localLatest.providerTurnId, localLatest.nativeTurnId].filter((v) => v != null && String(v) !== "").map(String)
+      )
+    ) : [];
     const localEstimateTps = (() => {
-      // Only expose an estimate for the strictly current running turn when its own sub-step sample exists.
       if (!payload.isRunning || turns.length === 0) return null;
       if (localRunningWithoutActive || providerSwitched) return null;
       const last = turns[turns.length - 1];
       const drv = last?.driver || payload.provider || null;
       if (drv && drv !== effDriver) return null;
-      const direct = [lastTurnDecodeTps, last?.itemEstimateTps].find(rate => Number.isFinite(rate) && rate > 0 && rate <= 1500);
+      const direct = [lastTurnDecodeTps, last?.itemEstimateTps].find(
+        (rate) => typeof rate === "number" && Number.isFinite(rate) && rate > 0 && rate <= 1500
+      );
       if (direct != null) return Math.round(direct * 10) / 10;
       const out = Number(last?.usage?.outputTokens ?? last?.itemOutputTokens);
       if (!Number.isFinite(out) || out <= 0) return null;
       const sMs = last?.startedMs;
       const eMs = last?.completedMs ?? last?.lastItemMs ?? payload.sampledAtMs ?? Date.now();
-      if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs <= sMs + 50) return null;
+      if (sMs == null || eMs == null || !Number.isFinite(sMs) || !Number.isFinite(eMs) || eMs <= sMs + 50) return null;
       const net = subtractWait(sMs, eMs, last?.id ?? last?.providerTurnId ?? null, drv || effDriver);
       if (!(net > 0.05)) return null;
       const raw = out / net;
@@ -1261,8 +1326,8 @@
       const taskRunId = rawTaskRunId != null && String(rawTaskRunId).trim() !== "" ? String(rawTaskRunId).trim() : null;
       let startedAtMs = parseTs(payload.taskStartedAtMs);
       if (startedAtMs == null) {
-        for (const t of turns) {
-          const sMs = parseTs(t?.startedMs ?? t?.startedAt);
+        for (const t2 of turns) {
+          const sMs = parseTs(t2?.startedMs ?? t2?.startedAt);
           if (sMs != null && (startedAtMs == null || sMs > startedAtMs)) startedAtMs = sMs;
         }
       }
@@ -1272,7 +1337,7 @@
         if (taskRunId && subRunId && subRunId !== taskRunId) return false;
         if (startedAtMs != null) {
           const sMs = parseTs(sub?.started_at ?? sub?.startedAt);
-          if (sMs != null && sMs < startedAtMs - 2000) return false;
+          if (sMs != null && sMs < startedAtMs - 2e3) return false;
         }
         return true;
       };
@@ -1290,11 +1355,11 @@
       const isRunning = Boolean(mainRunning || activeSubagentCount > 0);
       let completedAtMs = null;
       if (!isRunning && startedAtMs != null) {
-        const threshold = startedAtMs - 2000;
+        const threshold = startedAtMs - 2e3;
         let maxCompleted = null;
-        for (const t of turns) {
-          const sMs = parseTs(t?.startedMs ?? t?.startedAt);
-          const cMs = parseTs(t?.completedMs ?? t?.completedAt);
+        for (const t2 of turns) {
+          const sMs = parseTs(t2?.startedMs ?? t2?.startedAt);
+          const cMs = parseTs(t2?.completedMs ?? t2?.completedAt);
           if (sMs != null && sMs >= threshold && cMs != null && cMs >= startedAtMs) {
             if (maxCompleted == null || cMs > maxCompleted) maxCompleted = cMs;
           }
@@ -1309,7 +1374,7 @@
         }
         completedAtMs = maxCompleted;
       }
-      const nowMs = Number.isFinite(payload.sampledAtMs) ? payload.sampledAtMs : Date.now();
+      const nowMs = payload.sampledAtMs != null && Number.isFinite(payload.sampledAtMs) ? payload.sampledAtMs : Date.now();
       let elapsedMs = null;
       if (startedAtMs != null) {
         if (isRunning) elapsedMs = Math.max(0, nowMs - startedAtMs);
@@ -1322,6 +1387,7 @@
       telemetrySource: "remote-projection",
       isRemote: true,
       threadId: String(payload.threadId || ""),
+      projectId: null,
       title: String(payload.title || ""),
       provider: effDriver,
       model: effModel,
@@ -1339,7 +1405,7 @@
         lastDecodeTps: localRunningWithoutActive ? null : lastDecodeTps != null ? Math.round(lastDecodeTps * 10) / 10 : null,
         currentTurnEstimateTps: localEstimateTps,
         e2eTokPerSec: e2eTokPerSec != null ? Math.round(e2eTokPerSec * 10) / 10 : null,
-        durationSec: localRunningWithoutActive ? null : lastDurationSec != null ? Math.round(lastDurationSec * 10) / 10 : null,
+        durationSec: localRunningWithoutActive ? null : lastDurationSec != null ? Math.round(lastDurationSec * 10) / 10 : null
       },
       tokens: {
         input: promptTotal,
@@ -1347,6 +1413,7 @@
         uncachedInput: uncachedOut,
         cached: sumCached,
         cachedInput: sumCached,
+        cacheRead: sumCached,
         cacheWrite: sumCacheWrite,
         cacheWriteInput: sumCacheWrite,
         output: outputOut,
@@ -1356,7 +1423,7 @@
         total: promptTotal + outputOut,
         contextUsed: contextUsed ?? null,
         contextMax: contextMax ?? null,
-        contextMaxSource,
+        contextMaxSource
       },
       cache: {
         cachedTokens: sumCached,
@@ -1370,42 +1437,33 @@
         lastTurnRate: localRunningWithoutActive ? null : effectiveTurnCacheRate,
         lastCallRate: null,
         displayRate: effectiveTurnCacheRate ?? sessionCacheRate,
-        savedUsd: totalSavedUsd,
+        savedUsd: totalSavedUsd
       },
       cost: {
         sessionUsd: totalUsd,
         subagentUsd: 0,
         withSubagentsUsd: totalUsd,
         subagentCount: Math.max(0, Number(payload.subagentCount) || 0),
-        estimated,
-      },
+        estimated
+      }
     };
   }
 
-  // Distinct, clean Git swimlane colors that work well on both stock Light (#fff) and stock Dark (#000/#141414)
-  const LANE_COLORS = ["var(--hud-fg)", "var(--hud-muted)", "#8e8e8e", "#b5b5b5", "#999999", "#666666"];
-
+  // src/renderer/backend-rpc.ts
+  var LANE_COLORS = ["var(--hud-fg)", "var(--hud-muted)", "#8e8e8e", "#b5b5b5", "#999999", "#666666"];
   function laneColor(lane) {
-    return LANE_COLORS[Math.abs(lane) % LANE_COLORS.length];
+    return LANE_COLORS[Math.abs(lane) % LANE_COLORS.length] ?? "var(--hud-fg)";
   }
-
-  const GIT_GRAPH_ICON = `<svg class="t3-git-symbol" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true"><circle cx="3.5" cy="4" r="1.7"/><circle cx="3.5" cy="12" r="1.7"/><path d="M3.5 5.7V10.3M8 2.2V13.8"/><circle cx="12.5" cy="4.5" r="1.7"/><path d="M12.5 6.2C12.5 9.2 11.3 10.6 9.8 11.5"/></svg>`;
-  const GIT_BRANCH_ICON = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><circle cx="4" cy="12" r="2"/><circle cx="12" cy="4" r="2"/><path d="M4 2V10M4 10C4 4 10 8 10 4"/></svg>`;
-  const REFRESH_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7V3M20 7H16M4 17V21M4 17H8M5.5 8A7.5 7.5 0 0 1 18 5.5L20 7M4 17L6 18.5A7.5 7.5 0 0 0 18.5 16"/></svg>`;
-  const CLOSE_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12"/></svg>`;
-
-  // Unified RPC caller: supports live hot-swap override RPC, Electron IPC preload bridge, and loopback HTTP
+  var GIT_GRAPH_ICON = `<svg class="t3-git-symbol" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true"><circle cx="3.5" cy="4" r="1.7"/><circle cx="3.5" cy="12" r="1.7"/><path d="M3.5 5.7V10.3M8 2.2V13.8"/><circle cx="12.5" cy="4.5" r="1.7"/><path d="M12.5 6.2C12.5 9.2 11.3 10.6 9.8 11.5"/></svg>`;
+  var GIT_BRANCH_ICON = `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" aria-hidden="true"><circle cx="4" cy="12" r="2"/><circle cx="12" cy="4" r="2"/><path d="M4 2V10M4 10C4 4 10 8 10 4"/></svg>`;
+  var REFRESH_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7V3M20 7H16M4 17V21M4 17H8M5.5 8A7.5 7.5 0 0 1 18 5.5L20 7M4 17L6 18.5A7.5 7.5 0 0 0 18.5 16"/></svg>`;
+  var CLOSE_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12"/></svg>`;
   async function callBackend(method, ...args) {
-    const RPC_TIMEOUT_MS = 8000;
+    const RPC_TIMEOUT_MS = 8e3;
     const isHubTunnel = method === "getGitGraph" && args[0] === "__HUB_RPC__";
     const hubAction = isHubTunnel ? String(args[1] || "") : "";
     const isMutatingBackendMethod = /^(?:set|save|update|delete|clear|write|reset|toggle)[A-Z]/.test(String(method || ""));
-    const useReadDeadline = isHubTunnel
-      ? (
-        hubAction === "quota:external" ||
-        /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(hubAction)
-      )
-      : !isMutatingBackendMethod;
+    const useReadDeadline = isHubTunnel ? hubAction === "quota:external" || /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(hubAction) : !isMutatingBackendMethod;
     const scheduleBackendTimer = typeof setTimeout === "function" ? setTimeout : null;
     const cancelBackendTimer = typeof clearTimeout === "function" ? clearTimeout : null;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -1416,16 +1474,20 @@
           method: "POST",
           headers: { "Content-Type": "application/json", "X-T3-Hud-Token": cfg.token },
           body: JSON.stringify({ method, args }),
-          ...(controller ? { signal: controller.signal } : {}),
+          ...controller ? { signal: controller.signal } : {}
         });
-        return res.json();
+        return await res.json();
       };
       const overrideCfg = window.__t3HudOverrideRpc;
       if (overrideCfg?.url && overrideCfg.token) {
-        try { return await post(overrideCfg); }
-        catch (error) { if (controller?.signal?.aborted) throw error; }
+        try {
+          return await post(overrideCfg);
+        } catch (error) {
+          if (controller?.signal?.aborted) throw error;
+        }
       }
-      if (typeof window.__t3HudBridge?.[method] === "function") return window.__t3HudBridge[method](...args);
+      const bridgeFn = window.__t3HudBridge?.[method];
+      if (typeof bridgeFn === "function") return await bridgeFn(...args);
       const httpCfg = window.__t3HudHttpConfig;
       if (httpCfg?.url && httpCfg.token) return post(httpCfg);
       return { ok: false, error: "HUD bridge unavailable" };
@@ -1439,44 +1501,40 @@
             reject(new Error(`HUD RPC timed out: ${method}`));
             controller?.abort();
           }, RPC_TIMEOUT_MS);
-        }),
+        })
       ]);
-    } finally { if (timer !== undefined && cancelBackendTimer) cancelBackendTimer(timer); }
+    } finally {
+      if (timer !== void 0 && cancelBackendTimer) cancelBackendTimer(timer);
+    }
   }
-
-  // Keep Sidecar Hub on the same authenticated transport as the resident HUD.
-  const callRpc = (method, ...args) => callBackend(method, ...args);
+  var callRpc = (method, ...args) => callBackend(method, ...args);
   window.__t3HubRpc = async (action, payload) => {
-    // Keep this dispatcher self-contained for standalone sidecar/VM extraction.
-    const HUB_RPC_TIMEOUT_MS = 8000;
+    const HUB_RPC_TIMEOUT_MS = 8e3;
     const bridge = window.__t3HubSidecarBridge;
     const normalizedPayload = payload || {};
     if (action === "hub:update:apply") {
-      // A lost response can follow a successful update. Never resend through another transport.
       const config = window.__t3HudHttpConfig;
-      if (typeof config?.url !== "string" || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(config.url) ||
-          typeof config.token !== "string" || !config.token) {
+      if (typeof config?.url !== "string" || !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(config.url) || typeof config.token !== "string" || !config.token) {
         return { ok: false, code: "HUD_UNAVAILABLE" };
       }
       const response = await fetch(config.url + "/rpc", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-T3-Hud-Token": config.token },
         body: JSON.stringify({ method: "hubCall", args: [action, normalizedPayload] }),
-        redirect: "error",
+        redirect: "error"
       });
       if (!response.ok) throw new Error("HUD update response unavailable");
       return response.json();
     }
     const scheduleTimer = typeof setTimeout === "function" ? setTimeout : null;
     const cancelTimer = typeof clearTimeout === "function" ? clearTimeout : null;
-    // Legacy Dream clients use the sidecar exclusively, even if a reply is lost.
     if (typeof action === "string" && action.startsWith("memory:dream:")) {
       const english = typeof hudLang !== "undefined" && hudLang === "en";
       if (!bridge || !bridge.url || !bridge.token) {
         return {
           ok: false,
           status: "unavailable",
-          error: english ? "Dream service is not connected. Try again later." : "梦境服务未连接，请稍后重试。",
+          error: english ? "Dream service is not connected. Try again later." : "梦境服务未连接，请稍后重试。"
         };
       }
       const failure = (status, detail, enMessage, zhMessage) => {
@@ -1486,9 +1544,7 @@
         return {
           ok: false,
           status: "unknown",
-          error: english
-            ? `Dream run result is not yet known. Check the latest record before deciding whether to retry. (${detail})`
-            : `整理结果暂无法确认，请先查看最近记录，再决定是否重试。(${detail})`,
+          error: english ? `Dream run result is not yet known. Check the latest record before deciding whether to retry. (${detail})` : `整理结果暂无法确认，请先查看最近记录，再决定是否重试。(${detail})`
         };
       };
       let response;
@@ -1504,7 +1560,7 @@
             method: "POST",
             headers: { "Content-Type": "application/json", "X-T3-Hud-Token": bridge.token },
             body: JSON.stringify({ action, payload: normalizedPayload }),
-            ...(dreamController ? { signal: dreamController.signal } : {}),
+            ...dreamController ? { signal: dreamController.signal } : {}
           });
           try {
             sidecarResult = await response.json();
@@ -1513,7 +1569,7 @@
             jsonReadFailed = true;
           }
         };
-        if (isDreamRead) {
+        if (isDreamRead && scheduleTimer) {
           await Promise.race([
             doDreamFetchAndParse(),
             new Promise((_, reject) => {
@@ -1524,37 +1580,34 @@
                 reject(timeoutErr);
                 dreamController?.abort();
               }, HUB_RPC_TIMEOUT_MS);
-            }),
+            })
           ]);
         } else {
           await doDreamFetchAndParse();
         }
       } catch (error) {
-        const kind = String(error?.code || error?.name || "NetworkError");
+        const errObj = error;
+        const kind = String(errObj?.code || errObj?.name || "NetworkError");
         const detail = /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(kind) ? kind : "NetworkError";
         return failure("unavailable", detail, "Dream service connection failed", "梦境服务连接失败");
       } finally {
-        if (dreamTimer !== undefined && cancelTimer) cancelTimer(dreamTimer);
+        if (dreamTimer !== void 0 && cancelTimer) cancelTimer(dreamTimer);
       }
       if (jsonReadFailed || !sidecarResult || typeof sidecarResult !== "object" || Array.isArray(sidecarResult)) {
         const reason = jsonReadFailed ? "invalid JSON" : "invalid response";
         const detail = `HTTP ${Number(response?.status) || 0}, ${reason}`;
         return failure("invalid_response", detail, "Dream service returned an unreadable response", "梦境服务返回了无法读取的响应");
       }
-      if (!response.ok) {
+      if (!response?.ok) {
         const detail = `HTTP ${Number(response?.status) || 0}`;
         return failure("sidecar_error", detail, "Dream service request failed", "梦境服务请求失败");
       }
       return sidecarResult;
     }
     const actionStr = String(action || "");
-    const isReadOnlyHub = Boolean(scheduleTimer) && (
-      actionStr === "quota:external" ||
-      /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(actionStr)
-    );
+    const isReadOnlyHub = Boolean(scheduleTimer) && (actionStr === "quota:external" || /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(actionStr));
     const monoNow = () => {
-      const ms = typeof performance === "object" && performance !== null && typeof performance.now === "function"
-        ? performance.now() : NaN;
+      const ms = typeof performance === "object" && performance !== null && typeof performance.now === "function" ? performance.now() : NaN;
       return Number.isFinite(ms) ? ms : Date.now();
     };
     const hubRpcStartedAt = monoNow();
@@ -1564,9 +1617,7 @@
     if (bridge && bridge.url && bridge.token) {
       const monoElapsed = monoNow() - hubRpcStartedAt;
       const wallElapsed = Date.now() - hubRpcWallStartedAt;
-      const remainingMs = HUB_RPC_TIMEOUT_MS - Math.max(0,
-        Number.isFinite(monoElapsed) ? monoElapsed : 0,
-        Number.isFinite(wallElapsed) ? wallElapsed : 0);
+      const remainingMs = HUB_RPC_TIMEOUT_MS - Math.max(0, Number.isFinite(monoElapsed) ? monoElapsed : 0, Number.isFinite(wallElapsed) ? wallElapsed : 0);
       if (isReadOnlyHub && remainingMs <= 0) {
         throw new Error(`HUD RPC timed out: ${actionStr}`);
       }
@@ -1579,50 +1630,47 @@
             method: "POST",
             headers: { "Content-Type": "application/json", "X-T3-Hud-Token": bridge.token },
             body: JSON.stringify({ action, payload: normalizedPayload }),
-            ...(fbController ? { signal: fbController.signal } : {}),
+            ...fbController ? { signal: fbController.signal } : {}
           });
           return r.ok ? await r.json() : null;
         };
-        const parsed = isReadOnlyHub
-          ? await Promise.race([
-              doFallback(),
-              new Promise((_, reject) => {
-                fbTimer = scheduleTimer(() => {
-                  fbTimedOut = true;
-                  reject(new Error(`HUD RPC timed out: ${actionStr}`));
-                  fbController?.abort();
-                }, remainingMs);
-              }),
-            ])
-          : await doFallback();
+        const parsed = isReadOnlyHub && scheduleTimer ? await Promise.race([
+          doFallback(),
+          new Promise((_, reject) => {
+            fbTimer = scheduleTimer(() => {
+              fbTimedOut = true;
+              reject(new Error(`HUD RPC timed out: ${actionStr}`));
+              fbController?.abort();
+            }, remainingMs);
+          })
+        ]) : await doFallback();
         if (parsed) return parsed;
       } catch (fbErr) {
         if (fbTimedOut) throw fbErr;
       } finally {
-        if (fbTimer !== undefined && cancelTimer) cancelTimer(fbTimer);
+        if (fbTimer !== void 0 && cancelTimer) cancelTimer(fbTimer);
       }
     }
     return res;
   };
 
+  // src/renderer/i18n-format.ts
   function formatCompactTokens(n) {
     if (n == null || !Number.isFinite(n)) return "--";
-    if (n >= 1e9) return (n / 1e9).toFixed(n >= 10e9 ? 1 : 2) + "B";
-    if (n >= 1e6) return (n / 1e6).toFixed(n >= 100e6 ? 0 : n >= 10e6 ? 1 : 2) + "M";
-    if (n >= 1e3) return (n / 1e3).toFixed(n >= 100e3 ? 0 : 1) + "k";
+    if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 1 : 2) + "B";
+    if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e8 ? 0 : n >= 1e7 ? 1 : 2) + "M";
+    if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + "k";
     return String(Math.round(n));
   }
-
   function formatWanTokens(n) {
     if (n == null || !Number.isFinite(n)) return "--";
     if (n >= 1e8) return (n / 1e8).toFixed(2).replace(/\.?0+$/, "") + "亿";
-    if (n >= 10000) {
-      const wan = n / 10000;
+    if (n >= 1e4) {
+      const wan = n / 1e4;
       return (wan >= 100 ? Math.round(wan) : wan.toFixed(1).replace(/\.0$/, "")) + "万";
     }
     return Math.round(n).toLocaleString("en-US");
   }
-
   function formatUsd(v) {
     if (v == null || !Number.isFinite(v)) return "$0.00";
     if (v === 0) return "$0.00";
@@ -1630,19 +1678,10 @@
     if (v < 1) return "$" + v.toFixed(3);
     return "$" + v.toFixed(2);
   }
-
   function escapeHtml(s) {
-    return String(s ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
+    return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
-
-  // ============================================================================
   // Bilingual i18n (zh / en) with auto-detection
-  // ============================================================================
   const I18N = {
     zh: {
       cache: "缓存",
@@ -1759,7 +1798,7 @@
       insightClean: "未检出明显过度防御或冗余信号",
       insightUnavailable: "补丁未加载或已截断，代码体检不可用",
       insightHits: "项",
-      loadingBranchDiff: "加载改动体检中...",
+      loadingBranchDiff: "加载改动体检中..."
     },
     en: {
       cache: "Cache",
@@ -1876,24 +1915,20 @@
       insightClean: "No obvious over-defensive or redundant patterns",
       insightUnavailable: "Patch unavailable or truncated — code health check skipped",
       insightHits: "hits",
-      loadingBranchDiff: "Loading diff insights...",
-    },
+      loadingBranchDiff: "Loading diff insights..."
+    }
   };
-
   let hudLang = null;
-  let hudConfig = { defaultLang: "zh" };
-
+  var hudConfig = { defaultLang: "zh" };
   function t(key) {
     const dict = I18N[hudLang || "zh"] || I18N.zh;
     return dict[key] || key;
   }
-
   function detectLangFromDom() {
     try {
       const docLang = (document.documentElement.lang || "").toLowerCase();
       if (docLang.startsWith("zh")) return "zh";
       if (docLang.startsWith("en")) return "en";
-      // Check composer placeholder
       const bodyText = document.body ? document.body.innerText || "" : "";
       const zhMarkers = ["想问什么", "本地工作副本", "新会话", "设置", "累计缓存", "图谱"];
       const enMarkers = ["Ask anything", "Local working copy", "New thread", "Settings"];
@@ -1901,39 +1936,36 @@
       let enHits = 0;
       for (const m of zhMarkers) if (bodyText.includes(m)) zhHits++;
       for (const m of enMarkers) if (bodyText.includes(m)) enHits++;
-      // Placeholder attribute check
       try {
-        const ph = document.querySelector('[data-slot="composer-shell"] textarea')?.placeholder || "";
+        const textarea = document.querySelector('[data-slot="composer-shell"] textarea');
+        const ph = textarea?.placeholder || "";
         if (zhMarkers.some((m) => ph.includes(m))) zhHits += 2;
         if (enMarkers.some((m) => ph.includes(m))) enHits += 2;
-      } catch {}
+      } catch {
+      }
       if (zhHits > 0 && zhHits > enHits) return "zh";
       if (enHits > 0 && enHits > zhHits) return "en";
-    } catch {}
+    } catch {
+    }
     return null;
   }
-
   function resolveLang() {
-    // a) explicit localStorage or userLang
     try {
       const ls = localStorage.getItem("t3-hud-lang");
       if (ls === "zh" || ls === "en") return ls;
-    } catch {}
+    } catch {
+    }
     if (hudConfig && (hudConfig.userLang === "zh" || hudConfig.userLang === "en")) {
       return hudConfig.userLang;
     }
-    // b) DOM detection
     const domLang = detectLangFromDom();
     if (domLang) return domLang;
-    // c) config.defaultLang
     if (hudConfig && (hudConfig.defaultLang === "en" || hudConfig.defaultLang === "zh")) {
       return hudConfig.defaultLang;
     }
     return "zh";
   }
-
   async function switchLang(target) {
-    // target: "zh" | "en" | "auto"
     try {
       const nowTs = Date.now();
       if (target === "auto") {
@@ -1947,7 +1979,8 @@
         await callBackend("setConfig", { userLang: target, langUpdatedAt: nowTs });
         hudConfig.userLang = target;
       }
-    } catch {}
+    } catch {
+    }
     hudLang = resolveLang();
     applyLangToDom();
     hideGitStatPopover();
@@ -1960,9 +1993,6 @@
       updateLangSwitchButtons();
     }
   }
-
-  // Pull config.json language + timestamp (CLI `t3-hud lang` writes both);
-  // when newer than our localStorage timestamp, adopt its language and re-render.
   async function syncConfigLang() {
     try {
       const cfg = await callBackend("getConfig");
@@ -1983,9 +2013,9 @@
       }
       hudLang = resolveLang();
       applyLangToDom();
-    } catch {}
+    } catch {
+    }
   }
-
   function langSwitchLabel() {
     return hudLang === "zh" ? "EN" : "中文";
   }
@@ -1993,10 +2023,8 @@
     return hudLang === "zh" ? "en" : "zh";
   }
 
-  // Inject stock-themed styles matching T3 Code's original light & dark CSS variables
-  const styleEl = document.createElement("style");
-  styleEl.id = "t3-hud-styles";
-  styleEl.textContent = `
+  // src/renderer/styles-core.ts
+  var HUD_CSS_CORE = `
     .t3-hud-composer-spaced {
       padding-top: var(--t3-hud-composer-space, 29px) !important;
     }
@@ -2537,7 +2565,10 @@
       opacity: 0;
       pointer-events: none;
     }
+`;
 
+  // src/renderer/styles-popovers.ts
+  var HUD_CSS_POPOVERS = `
     .t3-git-hdr {
       display: flex;
       align-items: center;
@@ -3127,7 +3158,10 @@
       color: #fbbf24;
       background: rgba(251, 191, 36, 0.1);
       border-color: rgba(251, 191, 36, 0.26);
-    }
+`;
+
+  // src/renderer/styles-git.ts
+  var HUD_CSS_GIT = `
     .t3-insights-list {
       display: flex;
       flex-direction: column;
@@ -3691,14 +3725,324 @@
     @media(max-width:639px){#t3-hud-popover{max-height:calc(100dvh - 120px);overflow:auto}}
     @media(prefers-reduced-motion:reduce){#t3-hud-root *,#t3-hud-root *:before,#t3-hud-root *:after{animation:none!important;transition:none!important}}
 
-  `;
+`;
+
+  // src/renderer/speed-streamer.ts
+  function createHudTurnSpeedState(routeKey) {
+    return {
+      route: String(routeKey || ""),
+      active: false,
+      awaitingFreshSample: false,
+      baselineStepCount: null,
+      lastIdleStepCount: null,
+      baselineMessageId: "",
+      baselineCaptured: false,
+      baselineProvider: ""
+    };
+  }
+  function resolveHudTurnSpeed(state, stats, liveTps, routeKey, liveSample) {
+    const route = String(routeKey ?? stats?.threadId ?? stats?.nonThreadRoute ?? "");
+    const routeChanged = state.route !== route;
+    if (routeChanged) {
+      state.route = route;
+      state.active = false;
+      state.awaitingFreshSample = false;
+      state.baselineStepCount = null;
+      state.lastIdleStepCount = null;
+      state.baselineMessageId = "";
+      state.baselineCaptured = false;
+      state.baselineProvider = "";
+    }
+    let liveMessageId = "";
+    let liveSampleConfirmedNewTurn = null;
+    if (typeof liveSample === "boolean") {
+      liveSampleConfirmedNewTurn = liveSample;
+    } else if (liveSample && typeof liveSample === "object") {
+      liveMessageId = String(liveSample.messageId || "");
+      if (typeof liveSample.liveSampleConfirmedNewTurn === "boolean") liveSampleConfirmedNewTurn = liveSample.liveSampleConfirmedNewTurn;
+      else if (typeof liveSample.confirmedNewTurn === "boolean") liveSampleConfirmedNewTurn = liveSample.confirmedNewTurn;
+      else if (typeof liveSample.confirmed === "boolean") liveSampleConfirmedNewTurn = liveSample.confirmed;
+    }
+    const currentProvider = String(stats?.provider || stats?.driver || "");
+    const stepCount = typeof stats?.stepCount === "number" && Number.isFinite(stats.stepCount) ? stats.stepCount : null;
+    const running = Boolean(stats?.ok && stats.isRunning);
+    const providerMatches = !state.baselineProvider || !currentProvider || state.baselineProvider === currentProvider;
+    const liveRate = !routeChanged && providerMatches && typeof liveTps === "number" && Number.isFinite(liveTps) && liveTps > 0 ? liveTps : null;
+    let started = false;
+    if (running && !state.active) {
+      state.active = true;
+      state.awaitingFreshSample = false;
+      state.baselineStepCount = state.lastIdleStepCount ?? stepCount;
+      started = true;
+    }
+    if (!running && state.active) {
+      state.active = false;
+      state.awaitingFreshSample = true;
+    }
+    if (running) {
+      if (liveRate != null) {
+        const baselineMessageId = state.baselineMessageId ? String(state.baselineMessageId) : "";
+        const baselineProvider = state.baselineProvider ? String(state.baselineProvider) : "";
+        if (started) {
+          const confirmed = state.baselineCaptured === true && liveSampleConfirmedNewTurn === true && liveMessageId !== "" && liveMessageId !== baselineMessageId && (!baselineProvider || !currentProvider || baselineProvider === currentProvider);
+          if (confirmed) return { kind: "estimated", value: liveRate, routeChanged, started };
+        } else if (!(state.baselineCaptured === true && baselineMessageId !== "" && liveMessageId !== "" && liveMessageId === baselineMessageId)) {
+          return { kind: "estimated", value: liveRate, routeChanged, started };
+        }
+      }
+      const currentEstimate = Number(stats?.speed?.currentTurnEstimateTps);
+      if (Number.isFinite(currentEstimate) && currentEstimate > 0) return { kind: "estimated", value: currentEstimate, routeChanged, started };
+      return { kind: "waiting", value: null, routeChanged, started };
+    }
+    if (liveRate != null) {
+      if (!state.active && !state.awaitingFreshSample) {
+        state.active = true;
+        state.baselineStepCount = state.lastIdleStepCount ?? stepCount;
+        started = true;
+      }
+      return { kind: "estimated", value: liveRate, routeChanged, started };
+    }
+    if (state.awaitingFreshSample) {
+      const freshTurn = stepCount != null && state.baselineStepCount != null && stepCount > state.baselineStepCount;
+      if (!freshTurn) return { kind: "none", value: null, routeChanged, started };
+      state.awaitingFreshSample = false;
+    }
+    const lastTurnTps = Number(stats?.speed?.lastDecodeTps);
+    const view = Number.isFinite(lastTurnTps) && lastTurnTps > 0 ? { kind: "turn", value: lastTurnTps, routeChanged, started } : { kind: "none", value: null, routeChanged, started };
+    if (!state.active && !state.awaitingFreshSample && stepCount != null) state.lastIdleStepCount = stepCount;
+    return view;
+  }
+  function createHudSessionSpeedState() {
+    return { route: "", threadId: "", provider: "", kind: "unknown", value: null };
+  }
+  function resolveHudSessionSpeed(state, stats, routeKey) {
+    const route = String(routeKey || "");
+    const clear = () => {
+      state.threadId = "";
+      state.provider = "";
+      state.kind = "unknown";
+      state.value = null;
+    };
+    if (state.route !== route) {
+      state.route = route;
+      clear();
+    }
+    if (stats?.nonThreadRoute === "new") {
+      clear();
+      state.kind = "new";
+      state.value = 0;
+    } else if (stats?.ok) {
+      const threadId = String(stats.threadId || "");
+      const provider = String(stats.provider || "");
+      if (state.threadId && threadId && state.threadId !== threadId) clear();
+      if (state.kind === "new") {
+        state.kind = "unknown";
+        state.value = null;
+      }
+      if (state.kind === "last" && state.provider && provider && state.provider !== provider) {
+        state.kind = "unknown";
+        state.value = null;
+      }
+      if (threadId) state.threadId = threadId;
+      if (provider) state.provider = provider;
+      const valid = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
+      if (valid(stats.speed?.tokPerSec)) {
+        state.kind = "average";
+        state.value = stats.speed.tokPerSec;
+      } else if (state.kind !== "average" && valid(stats.speed?.lastDecodeTps)) {
+        state.kind = "last";
+        state.value = stats.speed.lastDecodeTps;
+      } else if (state.kind === "unknown" && stats.turnCount === 0 && stats.tokens?.output === 0) {
+        state.kind = "new";
+        state.value = 0;
+      }
+    }
+    return { kind: state.kind, value: state.value };
+  }
+  function isCurrentStatsSnapshot(requestId, latestRequestId, requestedRoute, currentRoute) {
+    if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return false;
+    return requestId === latestRequestId && String(requestedRoute ?? "") === String(currentRoute ?? "");
+  }
+  function isHiddenStreamNode(el, root2) {
+    let cur = el;
+    for (let guard = 0; cur && guard < 128; guard++) {
+      try {
+        if (cur.hidden === true || cur.getAttribute?.("hidden") != null || cur.getAttribute?.("aria-hidden") === "true") return true;
+        const tag = String(cur.tagName || cur.localName || cur.nodeName || "").toLowerCase();
+        if (tag === "details" && cur.open !== true && cur.getAttribute?.("open") == null) return true;
+        const style = cur.style;
+        if (style && typeof style !== "string") {
+          if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return true;
+        } else if (typeof style === "string" && /display\s*:\s*none|visibility\s*:\s*(hidden|collapse)/i.test(style)) {
+          return true;
+        }
+        const view = cur.ownerDocument?.defaultView;
+        const computed = typeof view?.getComputedStyle === "function" ? view.getComputedStyle(cur) : typeof getComputedStyle === "function" ? getComputedStyle(cur) : null;
+        if (computed?.display === "none" || computed?.visibility === "hidden" || computed?.visibility === "collapse") return true;
+      } catch {
+      }
+      if (cur === root2) break;
+      cur = cur.parentElement || cur.parentNode || cur.parent || null;
+    }
+    return false;
+  }
+  function visibleStreamText(el, root2) {
+    const collect = (node) => {
+      if (!node || isHiddenStreamNode(node, root2)) return "";
+      if (node.nodeType === 3) return String(node.textContent || node.nodeValue || "");
+      const kids = node.childNodes?.length ? node.childNodes : node.children;
+      if (kids?.length) return Array.from(kids, (k) => collect(k)).join("");
+      try {
+        return typeof node.innerText !== "string" ? String(node.textContent || "") : node.innerText;
+      } catch {
+        return "";
+      }
+    };
+    return collect(el);
+  }
+  function getAssistantStreamSnapshot(chatCol) {
+    if (!chatCol || typeof chatCol.querySelectorAll !== "function") return null;
+    let nodes;
+    try {
+      nodes = Array.from(chatCol.querySelectorAll('[data-message-role], [data-timeline-row-kind="thinking"]'));
+    } catch {
+      return null;
+    }
+    const attr = (node, name, key) => node?.getAttribute?.(name) || node?.dataset?.[key] || "";
+    const role = (node) => attr(node, "data-message-role", "messageRole");
+    const fiberTurnId = (node) => {
+      try {
+        const rec = node;
+        for (const k of Object.keys(rec || {})) {
+          if (!k.startsWith("__reactFiber$") && !k.startsWith("__reactProps$")) continue;
+          let cur = rec?.[k];
+          for (let depth = 0; cur && depth < 5; depth++) {
+            const props = cur.memoizedProps || cur;
+            const row = props?.row;
+            const message = props?.message;
+            const item = props?.item;
+            const tid = props?.turnId || props?.providerTurnId || row?.turnId || row?.providerTurnId || message?.turnId || item?.providerTurnId;
+            if (typeof tid === "string" && tid.trim()) return tid.trim();
+            cur = cur.return || null;
+          }
+        }
+      } catch {
+      }
+      return "";
+    };
+    const nodeTurnId = (node) => attr(node, "data-turn-id", "turnId") || attr(node, "data-provider-turn-id", "providerTurnId") || fiberTurnId(node);
+    let lastUserIdx = -1;
+    for (let i = 0; i < nodes.length; i++) if (role(nodes[i]) === "user") lastUserIdx = i;
+    let turnNodes = nodes.slice(lastUserIdx + 1).filter((node) => role(node) === "assistant" || attr(node, "data-timeline-row-kind", "timelineRowKind") === "thinking");
+    let visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol));
+    if (!visible.length) return null;
+    let unboundedNoUser = false;
+    const tail = visible[visible.length - 1];
+    const tailTurnId = nodeTurnId(tail);
+    let lockedTurnId = tailTurnId || null;
+    let start = nodes.indexOf(tail);
+    while (start > lastUserIdx + 1) {
+      const prev = nodes[start - 1];
+      const rowTurnId = nodeTurnId(prev);
+      if (lockedTurnId && rowTurnId !== lockedTurnId) break;
+      if (!lockedTurnId && rowTurnId) lockedTurnId = rowTurnId;
+      start--;
+    }
+    if (lastUserIdx === -1 && !lockedTurnId) {
+      if (nodes.length !== 1 || visible.length !== 1) return null;
+      unboundedNoUser = true;
+    }
+    const tailIdx = nodes.indexOf(tail);
+    turnNodes = turnNodes.filter((node) => nodes.indexOf(node) >= start && nodes.indexOf(node) <= tailIdx);
+    visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol));
+    const rowId = (node) => attr(node, "data-message-id", "messageId") || attr(node, "data-timeline-row-id", "timelineRowId");
+    const messageId = String(rowId(turnNodes.find((node) => rowId(node)) || visible[0]));
+    const snapshotTurnId = lockedTurnId;
+    const texts = [];
+    for (const node of visible) {
+      let text = visibleStreamText(node, chatCol);
+      const extras = node.querySelectorAll?.('[data-streaming="true"], [data-thinking="true"], [class*="streaming"], [class*="thinking"]') || [];
+      for (const extra of extras) {
+        const extraText = visibleStreamText(extra, chatCol);
+        if (extraText && !text.includes(extraText)) text += extraText;
+      }
+      texts.push(text);
+    }
+    return { messageId, turnId: snapshotTurnId, text: texts.join("\n"), unboundedNoUser, hasUserAnchor: lastUserIdx >= 0 };
+  }
+  function canSampleHudStream(stats, snapshot) {
+    if (!(stats?.ok === true && stats.isRunning === true && Boolean(snapshot))) return false;
+    const hasExplicitList = Array.isArray(stats.activeTurnIds);
+    const activeIds = hasExplicitList ? (stats.activeTurnIds || []).filter(Boolean).map(String) : stats.activeTurnId != null && String(stats.activeTurnId) !== "" ? [String(stats.activeTurnId)] : null;
+    const snapTurnId = String(snapshot?.turnId || "");
+    if (hasExplicitList) {
+      if (!activeIds || activeIds.length === 0 || !snapTurnId || !activeIds.includes(snapTurnId)) return false;
+    } else if (activeIds) {
+      if (!snapTurnId || !activeIds.includes(snapTurnId)) return false;
+    } else if (snapTurnId) {
+      return false;
+    }
+    return true;
+  }
+  function createHudStreamSampler() {
+    return { samples: [], messageId: "", provider: "", lastGrowthAt: 0, liveTps: null };
+  }
+  function advanceHudStreamSampler(sampler, snapshot, now, enabled, estimateTokens) {
+    const previousRate = sampler.liveTps;
+    const clear = (stalled = false) => {
+      const changed = sampler.liveTps != null || sampler.samples.length > 0;
+      sampler.samples = [];
+      sampler.messageId = "";
+      sampler.provider = "";
+      sampler.lastGrowthAt = 0;
+      sampler.liveTps = null;
+      return { liveTps: null, changed, stalled };
+    };
+    if (!enabled || !snapshot) return clear();
+    const messageId = String(snapshot.messageId || "");
+    if (sampler.messageId && messageId && sampler.messageId !== messageId) {
+      sampler.samples = [];
+      sampler.lastGrowthAt = 0;
+      sampler.liveTps = null;
+    }
+    if (messageId) sampler.messageId = messageId;
+    const estTok = estimateTokens(snapshot.text);
+    if (sampler.samples.length > 0) {
+      const prev = sampler.samples[sampler.samples.length - 1];
+      if (estTok > prev.tok + 1.2) {
+        sampler.lastGrowthAt = now;
+      } else if (estTok < prev.tok - 20) {
+        sampler.samples = [{ t: now, tok: estTok }];
+        sampler.lastGrowthAt = 0;
+        sampler.liveTps = null;
+        return { liveTps: null, changed: previousRate != null, stalled: false };
+      }
+    }
+    sampler.samples.push({ t: now, tok: estTok });
+    while (sampler.samples.length > 1 && now - sampler.samples[0].t > 1600) sampler.samples.shift();
+    if (sampler.lastGrowthAt > 0 && now - sampler.lastGrowthAt <= 1300 && sampler.samples.length >= 2) {
+      const first = sampler.samples[0];
+      const last = sampler.samples[sampler.samples.length - 1];
+      const dt = (last.t - first.t) / 1e3;
+      const dTok = last.tok - first.tok;
+      if (dt >= 0.22 && dTok >= 1.8) {
+        const inst = Math.min(950, dTok / dt);
+        sampler.liveTps = sampler.liveTps != null ? sampler.liveTps * 0.55 + inst * 0.45 : inst;
+      }
+    } else if (sampler.liveTps != null && now - sampler.lastGrowthAt > 1400) {
+      return clear(true);
+    }
+    return { liveTps: sampler.liveTps, changed: sampler.liveTps !== previousRate, stalled: false };
+  }
+
+  // src/renderer/dom-shell.ts
+  var styleEl = document.createElement("style");
+  styleEl.id = "t3-hud-styles";
+  styleEl.textContent = [HUD_CSS_CORE, HUD_CSS_POPOVERS, HUD_CSS_GIT].join("\n");
   document.head.appendChild(styleEl);
-
-  const root = document.createElement("div");
+  var root = document.createElement("div");
   root.id = "t3-hud-root";
-  // Circumference for r=5.2 circle: 2 * pi * 5.2 = 32.67
-  const RING_CIRC = 32.67;
-
+  var RING_CIRC = 32.67;
   root.innerHTML = `
     <div id="t3-hud-topbar" class="is-hidden">
       <button class="t3-hud-metric" data-hud-hover="stats" data-hud-stats-trigger type="button" aria-controls="t3-hud-popover" title="${escapeHtml(t("hudStatsDetails"))}">
@@ -3801,21 +4145,36 @@
     </aside>
   `;
   document.body.appendChild(root);
-
   const hudThemes = {
     white: ["#ffffff", "#f8fafc", "#e2e8f0", "#0f172a", "#475569", "#2563eb"],
     dark: ["#14161a", "#1e2128", "#2e333d", "#f8fafc", "#94a3b8", "#60a5fa"],
     sky: ["#f4f9ff", "#eaf3ff", "#bfdbfe", "#0c4a6e", "#0369a1", "#0284c7"],
     emerald: ["#f2fdf7", "#e6faef", "#a7f3d0", "#064e3b", "#047857", "#059669"],
-    violet: ["#faf7ff", "#f3e8ff", "#ddd6fe", "#3b0764", "#6d28d9", "#7c3aed"],
+    violet: ["#faf7ff", "#f3e8ff", "#ddd6fe", "#3b0764", "#6d28d9", "#7c3aed"]
   };
   function syncHudTheme(event) {
-    let theme = event?.detail?.theme;
-    if (!theme) { try { theme = localStorage.getItem("t3-hub-theme"); } catch {} }
-    if (!Object.hasOwn(hudThemes, theme)) theme = "white";
-    const [bg, surface, border, ink, muted, accent] = hudThemes[theme];
-    const variables = { "hud-bg": bg, "hud-bg-solid": bg, "hud-surface": surface, "hud-border": border, "hud-fg": ink, "hud-muted": muted, "hud-accent": accent,
-      "hud-hover": theme === "dark" ? "#ffffff0f" : "#0f172a08", "hud-shadow": theme === "dark" ? "0 14px 40px #00000066" : "0 8px 30px #0f172a14,0 1px 3px #0f172a08" };
+    const customDetail = event?.detail;
+    let theme = customDetail?.theme;
+    if (!theme) {
+      try {
+        theme = localStorage.getItem("t3-hub-theme");
+      } catch {
+      }
+    }
+    if (!theme || !Object.hasOwn(hudThemes, theme)) theme = "white";
+    const tuple = hudThemes[theme];
+    const [bg, surface, border, ink, muted, accent] = tuple;
+    const variables = {
+      "hud-bg": bg,
+      "hud-bg-solid": bg,
+      "hud-surface": surface,
+      "hud-border": border,
+      "hud-fg": ink,
+      "hud-muted": muted,
+      "hud-accent": accent,
+      "hud-hover": theme === "dark" ? "#ffffff0f" : "#0f172a08",
+      "hud-shadow": theme === "dark" ? "0 14px 40px #00000066" : "0 8px 30px #0f172a14,0 1px 3px #0f172a08"
+    };
     for (const [key, value] of Object.entries(variables)) root.style.setProperty(`--${key}`, value);
     for (const color of ["emerald", "blue", "cyan", "violet"]) root.style.setProperty(`--hud-${color}`, accent);
     root.dataset.theme = theme;
@@ -3826,93 +4185,93 @@
   window.addEventListener("t3-hud-update-state", onExternalHudUpdateState);
   window.addEventListener("storage", syncHudTheme);
   document.querySelectorAll(".t3-hud-details-section").forEach((el) => el.remove());
+  var topbar = document.getElementById("t3-hud-topbar");
+  var dotEl = document.getElementById("t3-hud-dot");
+  var speedEl = document.getElementById("t3-hud-speed");
+  var speedLabelEl = document.getElementById("t3-hud-speed-label");
+  var cacheEl = document.getElementById("t3-hud-cache");
+  var cacheLblEl = document.getElementById("t3-hud-cache-lbl");
+  var tokensEl = document.getElementById("t3-hud-tokens");
+  var costEl = document.getElementById("t3-hud-cost");
+  var subBar = document.getElementById("t3-hud-sub-bar");
+  var subDotEl = document.getElementById("t3-hud-sub-dot");
+  var subSpeedEl = document.getElementById("t3-hud-sub-speed");
+  var subCacheLblEl = document.getElementById("t3-hud-sub-cache-lbl");
+  var subCacheEl = document.getElementById("t3-hud-sub-cache");
+  var subTokensEl = document.getElementById("t3-hud-sub-tokens");
+  var subCostEl = document.getElementById("t3-hud-sub-cost");
+  var subPlanDock = document.getElementById("t3-hud-sub-plan-dock");
+  var subPlanHandle = document.getElementById("t3-hud-sub-plan-handle");
+  var subPlanBoard = document.getElementById("t3-hud-sub-plan-board");
+  var headerTools = document.getElementById("t3-hud-header-tools");
+  var quotaRings = document.getElementById("t3-hud-quota-rings");
+  var contextControl = document.getElementById("t3-hud-context-control");
+  var ringArcEl = document.getElementById("t3-hud-ring-arc");
+  var branchBtnText = document.getElementById("t3-hud-branch");
+  var dirtyBadge = document.getElementById("t3-hud-dirty");
+  var gitBtn = document.getElementById("t3-hud-git-btn");
+  var popover = document.getElementById("t3-hud-popover");
+  var statsTrigger = root.querySelector("[data-hud-stats-trigger]");
+  var gitLangBtn = document.getElementById("t3-git-lang");
+  var drawer = document.getElementById("t3-hud-git-drawer");
+  var branchDiffBarEl = document.getElementById("t3-git-branch-diff-bar");
+  var gitStatPopoverEl = document.getElementById("t3-git-stat-popover");
+  var repoTitleEl = document.getElementById("t3-git-repo-title");
+  var branchPillEl = document.getElementById("t3-git-branch-pill");
+  var statusBadgeEl = document.getElementById("t3-git-worktree-status");
+  var gitListEl = document.getElementById("t3-git-list");
+  var searchInput = document.getElementById("t3-git-search-input");
+  var commitPane = document.getElementById("t3-hud-commit-pane");
+  var commitMsgEl = document.getElementById("t3-commit-msg");
+  var commitMetaEl = document.getElementById("t3-commit-meta");
+  var commitBodyEl = document.getElementById("t3-commit-body");
+  var BRANCH_DIFF_SELECTION_KEY = "__t3_branch_diff__";
+  var currentPathHint = getRouteHint();
+  var latestStats = null;
+  var lastRemotePayload = null;
+  var liveStreamTps = null;
+  var turnSpeedState = createHudTurnSpeedState(currentPathHint);
+  var sessionSpeedState = createHudSessionSpeedState();
+  var latestGraph = null;
+  var drawerOpen = false;
+  var selectedCommitHash = null;
+  var selectedCommitDetail = null;
+  var activeStatPopoverTrigger = null;
+  var activeDetailJumpKey = null;
+  var detailReqSeq = 0;
+  var branchDiffReqSeq = 0;
+  var lastLoadedGraphThreadId = null;
+  var customDrawerPos = null;
+  var spacedComposerStack = null;
+  var currentPopoverMode = "stats";
+  var currentPopoverProvider = null;
+  var popoverHideTimer;
+  var hudUpdateState = {};
+  var externalQuotaProviders = [];
+  var hudLocalQuotaEnvironmentId = "";
+  var externalQuotaFetchedAt = 0;
+  var externalQuotaInFlight = null;
+  var externalQuotaNeedsRecheck = false;
+  var externalQuotaPendingTimer = null;
+  var externalQuotaPendingRetries = 0;
+  var agyManualState = { canProbe: false, cooldownUntil: null, latched: false, probing: false, lastError: null };
+  var agyManualProbeSeq = 0;
+  var agyManualPendingTimer = null;
+  var agyManualPendingRetries = 0;
+  var lastExternalQuotaEnvId = "";
+  var lastLocalHasNativeAgy = false;
+  var externalQuotaSkippedLocalAgy = false;
+  var remoteExternalQuotaByEnv = new Map();
+  var EXTERNAL_QUOTA_PENDING_MAX_RETRIES = 3;
+  var EXTERNAL_QUOTA_PENDING_DELAY_MS = 6e3;
+  var AGY_MANUAL_PENDING_MAX_RETRIES = 4;
+  var AGY_MANUAL_PENDING_DELAY_MS = 4e3;
+  var streamSampler = createHudStreamSampler();
+  var lastIdleMessageId = "";
+  var lastIdleTextLen = 0;
 
-  const topbar = document.getElementById("t3-hud-topbar");
-  const dotEl = document.getElementById("t3-hud-dot");
-  const speedEl = document.getElementById("t3-hud-speed");
-  const speedLabelEl = document.getElementById("t3-hud-speed-label");
-  const cacheEl = document.getElementById("t3-hud-cache");
-  const cacheLblEl = document.getElementById("t3-hud-cache-lbl");
-  const tokensEl = document.getElementById("t3-hud-tokens");
-  const costEl = document.getElementById("t3-hud-cost");
-  const subBar = document.getElementById("t3-hud-sub-bar");
-  const subDotEl = document.getElementById("t3-hud-sub-dot");
-  const subSpeedEl = document.getElementById("t3-hud-sub-speed");
-  const subCacheLblEl = document.getElementById("t3-hud-sub-cache-lbl");
-  const subCacheEl = document.getElementById("t3-hud-sub-cache");
-  const subTokensEl = document.getElementById("t3-hud-sub-tokens");
-  const subCostEl = document.getElementById("t3-hud-sub-cost");
-  const subPlanDock = document.getElementById("t3-hud-sub-plan-dock");
-  const subPlanHandle = document.getElementById("t3-hud-sub-plan-handle");
-  const subPlanBoard = document.getElementById("t3-hud-sub-plan-board");
-  const headerTools = document.getElementById("t3-hud-header-tools");
-  const quotaRings = document.getElementById("t3-hud-quota-rings");
-  const contextControl = document.getElementById("t3-hud-context-control");
-  const ringArcEl = document.getElementById("t3-hud-ring-arc");
-  const branchBtnText = document.getElementById("t3-hud-branch");
-  const dirtyBadge = document.getElementById("t3-hud-dirty");
-  const gitBtn = document.getElementById("t3-hud-git-btn");
-  const popover = document.getElementById("t3-hud-popover");
-  const statsTrigger = root.querySelector("[data-hud-stats-trigger]");
-  const gitLangBtn = document.getElementById("t3-git-lang");
-
-  const drawer = document.getElementById("t3-hud-git-drawer");
-  const branchDiffBarEl = document.getElementById("t3-git-branch-diff-bar");
-  const gitStatPopoverEl = document.getElementById("t3-git-stat-popover");
-  const repoTitleEl = document.getElementById("t3-git-repo-title");
-  const branchPillEl = document.getElementById("t3-git-branch-pill");
-  const statusBadgeEl = document.getElementById("t3-git-worktree-status");
-  const gitListEl = document.getElementById("t3-git-list");
-  const searchInput = document.getElementById("t3-git-search-input");
-  const commitPane = document.getElementById("t3-hud-commit-pane");
-  const commitMsgEl = document.getElementById("t3-commit-msg");
-  const commitMetaEl = document.getElementById("t3-commit-meta");
-  const commitBodyEl = document.getElementById("t3-commit-body");
-
-  const BRANCH_DIFF_SELECTION_KEY = "__t3_branch_diff__";
-  let currentPathHint = getRouteHint();
-  let latestStats = null;
-  let lastRemotePayload = null;
-  let liveStreamTps = null;
-  let turnSpeedState = createHudTurnSpeedState(currentPathHint);
-  let sessionSpeedState = createHudSessionSpeedState();
-  let latestGraph = null;
-  let drawerOpen = false;
-  let selectedCommitHash = null;
-  let selectedCommitDetail = null;
-  let activeStatPopoverTrigger = null;
-  let activeDetailJumpKey = null;
-  let detailReqSeq = 0;
-  let branchDiffReqSeq = 0;
-  let lastLoadedGraphThreadId = null;
-  let customDrawerPos = null;
-  let spacedComposerStack = null;
-  let currentPopoverMode = "stats";
-  let currentPopoverProvider = null;
-  let popoverHideTimer = null;
-  let hudUpdateState = {};
-  let externalQuotaProviders = [];
-  let hudLocalQuotaEnvironmentId = "";
-  let externalQuotaFetchedAt = 0;
-  let externalQuotaInFlight = null;
-  let externalQuotaNeedsRecheck = false;
-  let externalQuotaPendingTimer = null;
-  let externalQuotaPendingRetries = 0;
-  let agyManualState = { canProbe: false, cooldownUntil: null, latched: false, probing: false, lastError: null };
-  let agyManualProbeSeq = 0;
-  let agyManualPendingTimer = null;
-  let agyManualPendingRetries = 0;
-  let lastExternalQuotaEnvId = "";
-  let lastLocalHasNativeAgy = false;
-  let externalQuotaSkippedLocalAgy = false;
-  const remoteExternalQuotaByEnv = new Map();
-  const remoteExternalQuotaInFlight = new Set();
-  const remoteExternalQuotaLastFetchAt = new Map();
-  const REMOTE_EXTERNAL_QUOTA_POLL_MS = 60_000;
-  const EXTERNAL_QUOTA_PENDING_MAX_RETRIES = 3;
-  const EXTERNAL_QUOTA_PENDING_DELAY_MS = 6_000;
-  const AGY_MANUAL_PENDING_MAX_RETRIES = 4;
-  const AGY_MANUAL_PENDING_DELAY_MS = 4_000;
+  // src/renderer/quota-external.ts
+  var QUOTA_SNAPSHOT_TTL_MS = 30 * 6e4;
   function clearExternalQuotaPendingTimer() {
     if (externalQuotaPendingTimer) {
       if (typeof clearTimeout === "function") clearTimeout(externalQuotaPendingTimer);
@@ -3926,7 +4285,7 @@
     }
   }
   function invalidateAgyManualProbe() {
-    if (typeof agyManualProbeSeq === "number") agyManualProbeSeq += 1;
+    if (typeof agyManualProbeSeq === "number") agyManualProbeSeq = agyManualProbeSeq + 1;
     clearAgyManualPendingTimer();
     agyManualPendingRetries = 0;
     if (typeof agyManualState === "object" && agyManualState) {
@@ -3951,7 +4310,7 @@
     } else if (isManualProtocol) {
       agyManualState.canProbe = false;
     }
-    if (res.agyCooldownUntil !== undefined) {
+    if (res.agyCooldownUntil !== void 0) {
       if (res.agyCooldownUntil === null || res.agyCooldownUntil === "") {
         agyManualState.cooldownUntil = null;
       } else if (typeof res.agyCooldownUntil === "number" && Number.isFinite(res.agyCooldownUntil)) {
@@ -3972,94 +4331,10 @@
     }
   }
   function isConfirmedLocalQuotaEnv(envId) {
-    return (
-      typeof envId === "string" &&
-      envId.length > 0 &&
-      typeof hudLocalQuotaEnvironmentId === "string" &&
-      hudLocalQuotaEnvironmentId.length > 0 &&
-      envId.toLowerCase() === hudLocalQuotaEnvironmentId.toLowerCase()
-    );
-  }
-  function parseRemoteQuotaMirror(contents, expectedEnvironmentId, now = Date.now()) {
-    if (typeof contents !== "string" || !contents.trim() || contents.length > 65536) return [];
-    if (typeof expectedEnvironmentId !== "string" || !expectedEnvironmentId.trim()) return [];
-    let data;
-    try { data = JSON.parse(contents); } catch { return []; }
-    if (!data || typeof data !== "object" || Array.isArray(data)) return [];
-    if (data.schemaVersion !== 1 || data.source !== "hub-quota-mirror") return [];
-    if (typeof data.environmentId !== "string" || !data.environmentId.trim()) return [];
-    if (data.environmentId.toLowerCase() !== expectedEnvironmentId.toLowerCase()) return [];
-    const ttlMs = typeof HUD_QUOTA_SNAPSHOT_TTL_MS === "number" ? HUD_QUOTA_SNAPSHOT_TTL_MS : 30 * 60_000;
-    const maxFutureSkewMs = 5 * 60_000;
-    const parseTs = (value) => {
-      if (typeof value === "number") return Number.isFinite(value) ? value : null;
-      if (typeof value === "string" && value.trim()) {
-        const ms = Date.parse(value);
-        return Number.isFinite(ms) ? ms : null;
-      }
-      return null;
-    };
-    const updatedMs = parseTs(data.updatedAt);
-    if (updatedMs == null || updatedMs > now + maxFutureSkewMs || now - updatedMs >= ttlMs) return [];
-    if (!Array.isArray(data.providers) || !data.providers.length) return [];
-    const providers = [];
-    for (const rawProvider of data.providers.slice(0, 8)) {
-      if (!rawProvider || typeof rawProvider !== "object" || Array.isArray(rawProvider)) continue;
-      const driver = typeof rawProvider.driver === "string" ? rawProvider.driver.trim().toLowerCase() : "";
-      if (driver !== "antigravity") continue;
-      const rawLimits = rawProvider.usageLimits;
-      if (!rawLimits || typeof rawLimits !== "object" || Array.isArray(rawLimits) || !Array.isArray(rawLimits.windows) || !rawLimits.windows.length) continue;
-      const rawCheckedAt = rawLimits.checkedAt !== undefined ? rawLimits.checkedAt : rawProvider.checkedAt;
-      let checkedMs = null;
-      if (rawCheckedAt != null) {
-        checkedMs = parseTs(rawCheckedAt);
-        if (checkedMs == null || checkedMs > now + maxFutureSkewMs || now - checkedMs >= ttlMs) continue;
-      }
-      const sanitizeText = (value, maxLen) => (
-        typeof value === "string" ? value.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, maxLen) : ""
-      );
-      const windows = [];
-      for (const rawWin of rawLimits.windows.slice(0, 16)) {
-        if (!rawWin || typeof rawWin !== "object" || Array.isArray(rawWin)) continue;
-        if (typeof rawWin.usedPercent !== "number" || !Number.isFinite(rawWin.usedPercent) || rawWin.usedPercent < 0 || rawWin.usedPercent > 100) continue;
-        let resetsAt = null;
-        if (typeof rawWin.resetsAt === "string" && rawWin.resetsAt.trim()) {
-          const parsedReset = Date.parse(rawWin.resetsAt);
-          if (Number.isFinite(parsedReset)) resetsAt = rawWin.resetsAt.trim().slice(0, 64);
-        } else if (typeof rawWin.resetsAt === "number" && Number.isFinite(rawWin.resetsAt)) {
-          resetsAt = new Date(rawWin.resetsAt).toISOString();
-        }
-        const windowDurationMins = (typeof rawWin.windowDurationMins === "number" && Number.isFinite(rawWin.windowDurationMins) && rawWin.windowDurationMins > 0 && rawWin.windowDurationMins <= 525600)
-          ? rawWin.windowDurationMins
-          : null;
-        windows.push({
-          id: sanitizeText(rawWin.id, 120),
-          kind: sanitizeText(rawWin.kind, 64),
-          label: sanitizeText(rawWin.label, 160),
-          usedPercent: rawWin.usedPercent,
-          resetsAt,
-          windowDurationMins,
-        });
-      }
-      if (!windows.length) continue;
-      const instanceId = sanitizeText(rawProvider.instanceId, 120) ||
-        sanitizeText(rawProvider.providerInstanceId, 120) ||
-        "antigravity";
-      const displayName = sanitizeText(rawProvider.displayName, 120) || "AGY";
-      providers.push({
-        instanceId,
-        driver: "antigravity",
-        displayName,
-        usageLimits: {
-          checkedAt: checkedMs ?? updatedMs,
-          windows,
-        },
-      });
-    }
-    return providers;
+    return typeof envId === "string" && envId.length > 0 && typeof hudLocalQuotaEnvironmentId === "string" && hudLocalQuotaEnvironmentId.length > 0 && envId.toLowerCase() === hudLocalQuotaEnvironmentId.toLowerCase();
   }
   function getValidRemoteExternalQuotas(environmentId, now = Date.now()) {
-    const ttlMs = typeof HUD_QUOTA_SNAPSHOT_TTL_MS === "number" ? HUD_QUOTA_SNAPSHOT_TTL_MS : 30 * 60_000;
+    const ttlMs = QUOTA_SNAPSHOT_TTL_MS;
     for (const [envKey, entry] of remoteExternalQuotaByEnv) {
       if (!entry || !Number.isFinite(entry.observedAt) || now - entry.observedAt >= ttlMs) {
         remoteExternalQuotaByEnv.delete(envKey);
@@ -4072,15 +4347,13 @@
     return Array.isArray(cached?.providers) ? cached.providers : [];
   }
   function refreshRemoteExternalQuotas() {
-    // Remote quota mirror polling (.t3-hub/quota/snapshot.json via projects.readFile) is disabled;
-    // remote environments render T3 native Fiber quota data only.
     return;
   }
   function hasNativeAgyQuotaWindows(liveState = null) {
     try {
       const state = liveState || readLiveT3State();
       const envId = typeof state?.environmentId === "string" ? state.environmentId : "";
-      if (!envId || (hudLocalQuotaEnvironmentId && !isConfirmedLocalQuotaEnv(envId))) return false;
+      if (!envId || hudLocalQuotaEnvironmentId && !isConfirmedLocalQuotaEnv(envId)) return false;
       const live = state?.usage;
       const providers = Array.isArray(live?.providers) ? live.providers : [];
       const sources = hudUsageSources(live);
@@ -4093,10 +4366,16 @@
     }
   }
   function readExternalQuotaObservation() {
-    const state = (() => { try { return readLiveT3State(); } catch { return null; } })();
+    const state = (() => {
+      try {
+        return readLiveT3State();
+      } catch {
+        return null;
+      }
+    })();
     return {
       environmentId: typeof state?.environmentId === "string" ? state.environmentId : "",
-      hasNativeAgy: Boolean(state) && hasNativeAgyQuotaWindows(state),
+      hasNativeAgy: Boolean(state) && hasNativeAgyQuotaWindows(state)
     };
   }
   function quotaObservationChanged(before, after) {
@@ -4112,14 +4391,8 @@
       if (currentEnvId) lastExternalQuotaEnvId = currentEnvId;
       clearExternalQuotaPendingTimer();
       externalQuotaPendingRetries = 0;
-      if (typeof invalidateAgyManualProbe === "function") {
-        invalidateAgyManualProbe();
-      } else {
-        if (typeof clearAgyManualPendingTimer === "function") clearAgyManualPendingTimer();
-        if (typeof agyManualPendingRetries !== "undefined") agyManualPendingRetries = 0;
-        if (typeof agyManualState === "object" && agyManualState) agyManualState.probing = false;
-      }
-      refreshRemoteExternalQuotas(force);
+      invalidateAgyManualProbe();
+      refreshRemoteExternalQuotas();
       return;
     }
     if (externalQuotaInFlight) {
@@ -4131,10 +4404,9 @@
     const localNativeAgyChanged = isLocal && lastLocalHasNativeAgy !== hasNativeAgy;
     const needsInitialLocalAgy = isLocal && externalQuotaSkippedLocalAgy;
     if (currentEnvId) lastExternalQuotaEnvId = currentEnvId;
-
     const now = Date.now();
     const bypassThrottle = force || fromPendingFollowUp || fromEnvironmentRecheck || switchedBackToLocal || localNativeAgyChanged || needsInitialLocalAgy;
-    if (!bypassThrottle && now - externalQuotaFetchedAt < 115_000) return;
+    if (!bypassThrottle && now - externalQuotaFetchedAt < 115e3) return;
     if (typeof window.__t3HubRpc !== "function") return;
     if (!fromPendingFollowUp) {
       externalQuotaPendingRetries = 0;
@@ -4153,110 +4425,90 @@
       rpcPayload.hasNativeAgyQuota = true;
     }
     const sentSkipLocalAgy = rpcPayload.skipLocalAgy === true;
-    window.__t3HubRpc("quota:external", rpcPayload)
-      .then((res) => {
-        if (disposed) return;
-        externalQuotaFetchedAt = Date.now();
-        let activeIsRemote = false;
-        if (res && res.ok && Array.isArray(res.providers)) {
-          if (typeof res.t3EnvironmentId === "string") {
-            if (hudLocalQuotaEnvironmentId && res.t3EnvironmentId.toLowerCase() !== hudLocalQuotaEnvironmentId.toLowerCase()) {
-              externalQuotaProviders = externalQuotaProviders.filter(p => String(p?.driver || "").toLowerCase() !== "antigravity");
-            }
-            hudLocalQuotaEnvironmentId = res.t3EnvironmentId;
+    void window.__t3HubRpc("quota:external", rpcPayload).then((raw) => {
+      const res = raw;
+      if (disposed) return;
+      externalQuotaFetchedAt = Date.now();
+      let activeIsRemote = false;
+      if (res && res.ok && Array.isArray(res.providers)) {
+        if (typeof res.t3EnvironmentId === "string") {
+          if (hudLocalQuotaEnvironmentId && res.t3EnvironmentId.toLowerCase() !== hudLocalQuotaEnvironmentId.toLowerCase()) {
+            externalQuotaProviders = externalQuotaProviders.filter((p) => String(p?.driver || "").toLowerCase() !== "antigravity");
           }
-          if (isConfirmedLocalQuotaEnv(currentEnvId)) lastLocalHasNativeAgy = hasNativeAgy;
-          const isRemoteNow = Boolean(currentEnvId && hudLocalQuotaEnvironmentId && currentEnvId.toLowerCase() !== hudLocalQuotaEnvironmentId.toLowerCase());
-          const latestEnvId = readExternalQuotaObservation().environmentId || currentEnvId;
-          activeIsRemote = Boolean(latestEnvId && hudLocalQuotaEnvironmentId && latestEnvId.toLowerCase() !== hudLocalQuotaEnvironmentId.toLowerCase());
-          const isAgy = p => String(p?.driver || "").toLowerCase() === "antigravity";
-          if (sentSkipLocalAgy) {
-            externalQuotaSkippedLocalAgy = true;
-            if (isConfirmedLocalQuotaEnv(latestEnvId)) {
-              externalQuotaNeedsRecheck = true;
-            }
-          } else if (isConfirmedLocalQuotaEnv(currentEnvId)) {
-            externalQuotaSkippedLocalAgy = false;
+          hudLocalQuotaEnvironmentId = res.t3EnvironmentId;
+        }
+        if (isConfirmedLocalQuotaEnv(currentEnvId)) lastLocalHasNativeAgy = hasNativeAgy;
+        const isRemoteNow = Boolean(currentEnvId && hudLocalQuotaEnvironmentId && currentEnvId.toLowerCase() !== hudLocalQuotaEnvironmentId.toLowerCase());
+        const latestEnvId = readExternalQuotaObservation().environmentId || currentEnvId;
+        activeIsRemote = Boolean(latestEnvId && hudLocalQuotaEnvironmentId && latestEnvId.toLowerCase() !== hudLocalQuotaEnvironmentId.toLowerCase());
+        const isAgy = (p) => String(p?.driver || "").toLowerCase() === "antigravity";
+        if (sentSkipLocalAgy) {
+          externalQuotaSkippedLocalAgy = true;
+          if (isConfirmedLocalQuotaEnv(latestEnvId)) {
+            externalQuotaNeedsRecheck = true;
           }
-          if (!isRemoteNow && !sentSkipLocalAgy) {
-            if (typeof syncAgyManualStateFromResponse === "function") {
-              syncAgyManualStateFromResponse(res);
-            } else if (typeof agyManualState === "object" && agyManualState && res.agySkippedRemote !== true) {
-              if (typeof res.agyCanProbe === "boolean") agyManualState.canProbe = res.agyCanProbe;
-              if (res.agyCooldownUntil !== undefined) {
-                if (typeof res.agyCooldownUntil === "number" && Number.isFinite(res.agyCooldownUntil)) {
-                  agyManualState.cooldownUntil = res.agyCooldownUntil;
-                } else if (typeof res.agyCooldownUntil === "string" && res.agyCooldownUntil.trim()) {
-                  const parsedCooldown = Date.parse(res.agyCooldownUntil);
-                  agyManualState.cooldownUntil = Number.isFinite(parsedCooldown) ? parsedCooldown : null;
-                } else {
-                  agyManualState.cooldownUntil = null;
-                }
-              } else if (typeof res.agyCanProbe === "boolean") {
-                agyManualState.cooldownUntil = null;
-              }
-              if (typeof res.agyLatched === "boolean") agyManualState.latched = res.agyLatched;
-            }
-          }
-          if (!(isRemoteNow && res.providers.length === 0)) {
-            const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || sentSkipLocalAgy || (isRemoteNow && !res.providers.some(isAgy));
-            externalQuotaProviders = preserveAgy
-              ? [...res.providers, ...externalQuotaProviders.filter(isAgy)]
-              : res.providers;
-          }
-          if (latestStats && typeof renderTopbarStats === "function") renderTopbarStats(latestStats);
-          else {
-            const quota = computeQuotaAndContext(null);
-            renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
-            scheduleLayoutSync();
-            if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider && typeof renderQuotaRingPopover === "function") {
-              renderQuotaRingPopover(currentPopoverProvider);
-            }
+        } else if (isConfirmedLocalQuotaEnv(currentEnvId)) {
+          externalQuotaSkippedLocalAgy = false;
+        }
+        if (!isRemoteNow && !sentSkipLocalAgy) {
+          syncAgyManualStateFromResponse(res);
+        }
+        if (!(isRemoteNow && res.providers.length === 0)) {
+          const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || sentSkipLocalAgy || isRemoteNow && !res.providers.some(isAgy);
+          externalQuotaProviders = preserveAgy ? [...res.providers, ...externalQuotaProviders.filter(isAgy)] : res.providers;
+        }
+        if (latestStats) renderTopbarStats(latestStats);
+        else {
+          const quota = computeQuotaAndContext(null);
+          renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+          scheduleLayoutSync();
+          if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider) {
+            renderQuotaRingPopover(currentPopoverProvider);
           }
         }
-        if (!activeIsRemote && res?.pending === true && !disposed && externalQuotaPendingRetries < EXTERNAL_QUOTA_PENDING_MAX_RETRIES) {
-          externalQuotaPendingRetries += 1;
-          clearExternalQuotaPendingTimer();
-          externalQuotaPendingTimer = setTimeout(() => {
+      }
+      if (!activeIsRemote && res?.pending === true && !disposed && externalQuotaPendingRetries < EXTERNAL_QUOTA_PENDING_MAX_RETRIES) {
+        externalQuotaPendingRetries = externalQuotaPendingRetries + 1;
+        clearExternalQuotaPendingTimer();
+        externalQuotaPendingTimer = 
+          setTimeout(() => {
             externalQuotaPendingTimer = null;
             refreshExternalQuotas(false, true);
-          }, EXTERNAL_QUOTA_PENDING_DELAY_MS);
-        } else {
-          clearExternalQuotaPendingTimer();
-          externalQuotaPendingRetries = 0;
-        }
-      })
-      .catch(() => {
-        externalQuotaFetchedAt = Date.now();
+          }, EXTERNAL_QUOTA_PENDING_DELAY_MS)
+        ;
+      } else {
         clearExternalQuotaPendingTimer();
         externalQuotaPendingRetries = 0;
-      })
-      .finally(() => {
-        externalQuotaInFlight = null;
-        const current = readExternalQuotaObservation();
-        const recheck = externalQuotaNeedsRecheck || quotaObservationChanged(observation, current);
-        externalQuotaNeedsRecheck = false;
-        if (!disposed && recheck && isConfirmedLocalQuotaEnv(current.environmentId)) {
-          refreshExternalQuotas(false, false, true);
-        }
-      });
+      }
+    }).catch(() => {
+      externalQuotaFetchedAt = Date.now();
+      clearExternalQuotaPendingTimer();
+      externalQuotaPendingRetries = 0;
+    }).finally(() => {
+      externalQuotaInFlight = null;
+      const current = readExternalQuotaObservation();
+      const recheck = externalQuotaNeedsRecheck || quotaObservationChanged(observation, current);
+      externalQuotaNeedsRecheck = false;
+      if (!disposed && recheck && isConfirmedLocalQuotaEnv(current.environmentId)) {
+        refreshExternalQuotas(false, false, true);
+      }
+    });
   }
-
   function scheduleAgyManualPendingPoll(seq, targetEnvId, baselineAgySig = "[]") {
     if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
       if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
       return;
     }
-    const maxRetries = typeof AGY_MANUAL_PENDING_MAX_RETRIES === "number" ? AGY_MANUAL_PENDING_MAX_RETRIES : 4;
-    const delayMs = typeof AGY_MANUAL_PENDING_DELAY_MS === "number" ? AGY_MANUAL_PENDING_DELAY_MS : 4_000;
+    const maxRetries = AGY_MANUAL_PENDING_MAX_RETRIES;
+    const delayMs = AGY_MANUAL_PENDING_DELAY_MS;
     const rerenderAll = () => {
-      if (latestStats && typeof renderTopbarStats === "function") {
+      if (latestStats) {
         renderTopbarStats(latestStats);
       } else {
         const quota = computeQuotaAndContext(null);
         renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
         scheduleLayoutSync();
-        if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider && typeof renderQuotaRingPopover === "function") {
+        if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider) {
           renderQuotaRingPopover(currentPopoverProvider);
         }
       }
@@ -4268,17 +4520,19 @@
       rerenderAll();
       return;
     }
-    agyManualPendingRetries += 1;
+    agyManualPendingRetries = agyManualPendingRetries + 1;
     clearAgyManualPendingTimer();
-    agyManualPendingTimer = setTimeout(() => {
-      agyManualPendingTimer = null;
-      if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
-        if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
-        return;
-      }
-      const readOnlyPayload = { environmentId: targetEnvId };
-      window.__t3HubRpc("quota:external", readOnlyPayload)
-        .then((res) => {
+    agyManualPendingTimer = 
+      setTimeout(() => {
+        agyManualPendingTimer = null;
+        if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+          if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+          return;
+        }
+        if (typeof window.__t3HubRpc !== "function") return;
+        const readOnlyPayload = { environmentId: targetEnvId };
+        void window.__t3HubRpc("quota:external", readOnlyPayload).then((raw) => {
+          const res = raw;
           if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
             if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
             return;
@@ -4286,9 +4540,7 @@
           externalQuotaFetchedAt = Date.now();
           if (!res || res.ok !== true) {
             const rawCode = typeof res?.code === "string" && res.code.trim() ? res.code.trim() : null;
-            const rawMsg = typeof res?.error === "string" && res.error.trim()
-              ? res.error.trim()
-              : (typeof hudLang !== "undefined" && hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry.");
+            const rawMsg = typeof res?.error === "string" && res.error.trim() ? res.error.trim() : hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry.";
             agyManualState.lastError = { code: rawCode, message: rawMsg };
             clearAgyManualPendingTimer();
             agyManualPendingRetries = 0;
@@ -4301,13 +4553,9 @@
             if (typeof res.t3EnvironmentId === "string" && res.t3EnvironmentId) {
               hudLocalQuotaEnvironmentId = res.t3EnvironmentId;
             }
-            if (typeof syncAgyManualStateFromResponse === "function") {
-              syncAgyManualStateFromResponse(res);
-            }
-            const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || (res.pending === true && !res.providers.some(isAgy));
-            externalQuotaProviders = preserveAgy
-              ? [...res.providers, ...externalQuotaProviders.filter(isAgy)]
-              : res.providers;
+            syncAgyManualStateFromResponse(res);
+            const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || res.pending === true && !res.providers.some(isAgy);
+            externalQuotaProviders = preserveAgy ? [...res.providers, ...externalQuotaProviders.filter(isAgy)] : res.providers;
           }
           const nextAgySig = JSON.stringify((Array.isArray(res.providers) ? res.providers : []).filter(isAgy));
           const gotNewData = Boolean(nextAgySig && nextAgySig !== "[]" && nextAgySig !== baselineAgySig);
@@ -4321,27 +4569,23 @@
             agyManualState.probing = false;
             rerenderAll();
           }
-        })
-        .catch((err) => {
+        }).catch((err) => {
           if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
             if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
             return;
           }
-          const rawCode = typeof err?.code === "string" && err.code.trim() ? err.code.trim() : null;
-          const rawMsg = typeof err?.message === "string" && err.message.trim()
-            ? err.message.trim()
-            : (typeof err === "string" && err.trim()
-                ? err.trim()
-                : (typeof hudLang !== "undefined" && hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry."));
+          const errObj = err;
+          const rawCode = typeof errObj?.code === "string" && errObj.code.trim() ? errObj.code.trim() : null;
+          const rawMsg = typeof errObj?.message === "string" && errObj.message.trim() ? errObj.message.trim() : typeof err === "string" && err.trim() ? err.trim() : hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry.";
           agyManualState.lastError = { code: rawCode, message: rawMsg };
           clearAgyManualPendingTimer();
           agyManualPendingRetries = 0;
           agyManualState.probing = false;
           rerenderAll();
         });
-    }, delayMs);
+      }, delayMs)
+    ;
   }
-
   function triggerManualAgyQuotaProbe() {
     if (disposed || document?.hidden) return;
     if (typeof window === "undefined" || typeof window.__t3HubRpc !== "function") return;
@@ -4355,18 +4599,18 @@
     if (typeof agyManualState.cooldownUntil === "number" && Number.isFinite(agyManualState.cooldownUntil) && now < agyManualState.cooldownUntil) {
       return;
     }
-
-    const seq = ++agyManualProbeSeq;
+    const seq = agyManualProbeSeq + 1;
+    agyManualProbeSeq = seq;
     const targetEnvId = currentEnvId;
     const isAgy = (p) => String(p?.driver || "").toLowerCase() === "antigravity";
     const baselineAgySig = JSON.stringify(Array.isArray(externalQuotaProviders) ? externalQuotaProviders.filter(isAgy) : []);
     const rerenderPopover = () => {
-      if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider && typeof renderQuotaRingPopover === "function") {
+      if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider) {
         renderQuotaRingPopover(currentPopoverProvider);
       }
     };
     const rerenderAll = () => {
-      if (latestStats && typeof renderTopbarStats === "function") {
+      if (latestStats) {
         renderTopbarStats(latestStats);
       } else {
         const quota = computeQuotaAndContext(null);
@@ -4375,448 +4619,82 @@
         rerenderPopover();
       }
     };
-
     clearAgyManualPendingTimer();
     agyManualPendingRetries = 0;
     agyManualState.lastError = null;
     agyManualState.probing = true;
     rerenderPopover();
-
-    const maxRetries = typeof AGY_MANUAL_PENDING_MAX_RETRIES === "number" ? AGY_MANUAL_PENDING_MAX_RETRIES : 4;
-    window.__t3HubRpc("quota:external", { environmentId: targetEnvId, manualAgyProbe: true })
-      .then((res) => {
-        if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
-          if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
-          return;
-        }
-        externalQuotaFetchedAt = Date.now();
-        if (!res || res.ok !== true) {
-          const rawCode = typeof res?.code === "string" && res.code.trim() ? res.code.trim() : null;
-          const rawMsg = typeof res?.error === "string" && res.error.trim()
-            ? res.error.trim()
-            : (typeof hudLang !== "undefined" && hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry.");
-          agyManualState.lastError = { code: rawCode, message: rawMsg };
-          clearAgyManualPendingTimer();
-          agyManualPendingRetries = 0;
-          agyManualState.probing = false;
-          rerenderAll();
-          return;
-        }
-        if (Array.isArray(res.providers)) {
-          if (typeof res.t3EnvironmentId === "string" && res.t3EnvironmentId) {
-            hudLocalQuotaEnvironmentId = res.t3EnvironmentId;
-          }
-          if (typeof syncAgyManualStateFromResponse === "function") {
-            syncAgyManualStateFromResponse(res);
-          }
-          const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || (res.pending === true && !res.providers.some(isAgy));
-          externalQuotaProviders = preserveAgy
-            ? [...res.providers, ...externalQuotaProviders.filter(isAgy)]
-            : res.providers;
-        }
-        const nextAgySig = JSON.stringify((Array.isArray(res.providers) ? res.providers : []).filter(isAgy));
-        const gotNewData = Boolean(nextAgySig && nextAgySig !== "[]" && nextAgySig !== baselineAgySig);
-        if (res.pending === true && !gotNewData && maxRetries > 0) {
-          rerenderAll();
-          scheduleAgyManualPendingPoll(seq, targetEnvId, baselineAgySig);
-        } else {
-          agyManualState.lastError = null;
-          clearAgyManualPendingTimer();
-          agyManualPendingRetries = 0;
-          agyManualState.probing = false;
-          rerenderAll();
-        }
-      })
-      .catch((err) => {
-        if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
-          if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
-          return;
-        }
-        const rawCode = typeof err?.code === "string" && err.code.trim() ? err.code.trim() : null;
-        const rawMsg = typeof err?.message === "string" && err.message.trim()
-          ? err.message.trim()
-          : (typeof err === "string" && err.trim()
-              ? err.trim()
-              : (typeof hudLang !== "undefined" && hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry."));
+    const maxRetries = AGY_MANUAL_PENDING_MAX_RETRIES;
+    void window.__t3HubRpc("quota:external", { environmentId: targetEnvId, manualAgyProbe: true }).then((raw) => {
+      const res = raw;
+      if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+        if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+        return;
+      }
+      externalQuotaFetchedAt = Date.now();
+      if (!res || res.ok !== true) {
+        const rawCode = typeof res?.code === "string" && res.code.trim() ? res.code.trim() : null;
+        const rawMsg = typeof res?.error === "string" && res.error.trim() ? res.error.trim() : hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry.";
         agyManualState.lastError = { code: rawCode, message: rawMsg };
         clearAgyManualPendingTimer();
         agyManualPendingRetries = 0;
         agyManualState.probing = false;
         rerenderAll();
-      });
-  }
-
-  function createHudTurnSpeedState(routeKey) {
-    return {
-      route: String(routeKey || ""),
-      active: false,
-      awaitingFreshSample: false,
-      baselineStepCount: null,
-      lastIdleStepCount: null,
-      baselineMessageId: "",
-      baselineCaptured: false,
-      baselineProvider: "",
-    };
-  }
-
-  function resolveHudTurnSpeed(state, stats, liveTps, routeKey, liveSample) {
-    const route = String(routeKey ?? stats?.threadId ?? stats?.nonThreadRoute ?? "");
-    const routeChanged = state.route !== route;
-    if (routeChanged) {
-      state.route = route;
-      state.active = false;
-      state.awaitingFreshSample = false;
-      state.baselineStepCount = null;
-      state.lastIdleStepCount = null;
-      state.baselineMessageId = "";
-      state.baselineCaptured = false;
-      state.baselineProvider = "";
-    }
-    // Unwrap live sample provenance: messageId + confirmation flag.
-    // liveSample may be { messageId, liveSampleConfirmedNewTurn } /
-    // { messageId, confirmedNewTurn } / { messageId, confirmed } / boolean.
-    let liveMessageId = "";
-    let liveSampleConfirmedNewTurn = null;
-    if (typeof liveSample === "boolean") {
-      liveSampleConfirmedNewTurn = liveSample;
-    } else if (liveSample && typeof liveSample === "object") {
-      liveMessageId = String(liveSample.messageId || "");
-      if (typeof liveSample.liveSampleConfirmedNewTurn === "boolean") liveSampleConfirmedNewTurn = liveSample.liveSampleConfirmedNewTurn;
-      else if (typeof liveSample.confirmedNewTurn === "boolean") liveSampleConfirmedNewTurn = liveSample.confirmedNewTurn;
-      else if (typeof liveSample.confirmed === "boolean") liveSampleConfirmedNewTurn = liveSample.confirmed;
-    }
-    const currentProvider = String(stats?.provider || stats?.driver || "");
-
-    const stepCount = Number.isFinite(stats?.stepCount) ? stats.stepCount : null;
-    const running = Boolean(stats?.ok && stats.isRunning);
-    const providerMatches = !state.baselineProvider || !currentProvider || state.baselineProvider === currentProvider;
-    const liveRate = !routeChanged && providerMatches && Number.isFinite(liveTps) && liveTps > 0 ? liveTps : null;
-    let started = false;
-
-    if (running && !state.active) {
-      state.active = true;
-      state.awaitingFreshSample = false;
-      state.baselineStepCount = state.lastIdleStepCount ?? stepCount;
-      started = true;
-    }
-    if (!running && state.active) {
-      state.active = false;
-      state.awaitingFreshSample = true;
-    }
-
-    if (running) {
-      if (liveRate != null) {
-        const baselineMessageId = state.baselineMessageId ? String(state.baselineMessageId) : "";
-        const baselineProvider = state.baselineProvider ? String(state.baselineProvider) : "";
-        if (started) {
-          // First frame of a new turn: only keep liveRate when it is provably
-          // from a new assistant message of this turn.
-          const confirmed = state.baselineCaptured === true &&
-            liveSampleConfirmedNewTurn === true && liveMessageId !== "" &&
-            liveMessageId !== baselineMessageId &&
-            (!baselineProvider || !currentProvider || baselineProvider === currentProvider);
-          if (confirmed) return { kind: "estimated", value: liveRate, routeChanged, started };
-        } else if (!(state.baselineCaptured === true && baselineMessageId !== "" && liveMessageId !== "" && liveMessageId === baselineMessageId)) {
-          return { kind: "estimated", value: liveRate, routeChanged, started };
+        return;
+      }
+      if (Array.isArray(res.providers)) {
+        if (typeof res.t3EnvironmentId === "string" && res.t3EnvironmentId) {
+          hudLocalQuotaEnvironmentId = res.t3EnvironmentId;
         }
+        syncAgyManualStateFromResponse(res);
+        const preserveAgy = res.agySkippedNative === true || res.agySkippedRemote === true || res.pending === true && !res.providers.some(isAgy);
+        externalQuotaProviders = preserveAgy ? [...res.providers, ...externalQuotaProviders.filter(isAgy)] : res.providers;
       }
-      const currentEstimate = Number(stats?.speed?.currentTurnEstimateTps);
-      if (Number.isFinite(currentEstimate) && currentEstimate > 0) return { kind: "estimated", value: currentEstimate, routeChanged, started };
-      return { kind: "waiting", value: null, routeChanged, started };
-    }
-
-    if (liveRate != null) {
-      if (!state.active && !state.awaitingFreshSample) {
-        state.active = true;
-        state.baselineStepCount = state.lastIdleStepCount ?? stepCount;
-        started = true;
+      const nextAgySig = JSON.stringify((Array.isArray(res.providers) ? res.providers : []).filter(isAgy));
+      const gotNewData = Boolean(nextAgySig && nextAgySig !== "[]" && nextAgySig !== baselineAgySig);
+      if (res.pending === true && !gotNewData && maxRetries > 0) {
+        rerenderAll();
+        scheduleAgyManualPendingPoll(seq, targetEnvId, baselineAgySig);
+      } else {
+        agyManualState.lastError = null;
+        clearAgyManualPendingTimer();
+        agyManualPendingRetries = 0;
+        agyManualState.probing = false;
+        rerenderAll();
       }
-      return { kind: "estimated", value: liveRate, routeChanged, started };
-    }
-
-    if (state.awaitingFreshSample) {
-      const freshTurn = stepCount != null && state.baselineStepCount != null && stepCount > state.baselineStepCount;
-      if (!freshTurn) return { kind: "none", value: null, routeChanged, started };
-      state.awaitingFreshSample = false;
-    }
-
-    const lastTurnTps = Number(stats?.speed?.lastDecodeTps);
-    const view = Number.isFinite(lastTurnTps) && lastTurnTps > 0
-      ? { kind: "turn", value: lastTurnTps, routeChanged, started }
-      : { kind: "none", value: null, routeChanged, started };
-    if (!state.active && !state.awaitingFreshSample && stepCount != null) state.lastIdleStepCount = stepCount;
-    return view;
-  }
-
-  function formatHudTurnSpeed(view, labels) {
-    if (view?.kind === "estimated") return `${labels.approx}${view.value.toFixed(1)} tok/s`;
-    if (view?.kind === "turn") return `${labels.turn} ${view.value.toFixed(1)} tok/s`;
-    if (view?.kind === "waiting") return labels.waiting;
-    return "-- tok/s";
-  }
-
-  function createHudSessionSpeedState() {
-    return { route: "", threadId: "", provider: "", kind: "unknown", value: null };
-  }
-
-  function resolveHudSessionSpeed(state, stats, routeKey) {
-    const route = String(routeKey || "");
-    const clear = () => { state.threadId = ""; state.provider = ""; state.kind = "unknown"; state.value = null; };
-    if (state.route !== route) { state.route = route; clear(); }
-    if (stats?.nonThreadRoute === "new") {
-      clear(); state.kind = "new"; state.value = 0;
-    } else if (stats?.ok) {
-      const threadId = String(stats.threadId || ""), provider = String(stats.provider || "");
-      if (state.threadId && threadId && state.threadId !== threadId) clear();
-      if (state.kind === "new") { state.kind = "unknown"; state.value = null; }
-      if (state.kind === "last" && state.provider && provider && state.provider !== provider) { state.kind = "unknown"; state.value = null; }
-      if (threadId) state.threadId = threadId;
-      if (provider) state.provider = provider;
-      const valid = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
-      if (valid(stats.speed?.tokPerSec)) { state.kind = "average"; state.value = stats.speed.tokPerSec; }
-      else if (state.kind !== "average" && valid(stats.speed?.lastDecodeTps)) { state.kind = "last"; state.value = stats.speed.lastDecodeTps; }
-      else if (state.kind === "unknown" && stats.turnCount === 0 && stats.tokens?.output === 0) { state.kind = "new"; state.value = 0; }
-    }
-    return { kind: state.kind, value: state.value };
-  }
-
-  function isCurrentStatsSnapshot(requestId, latestRequestId, requestedRoute, currentRoute) {
-    if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return false;
-    return requestId === latestRequestId && String(requestedRoute ?? "") === String(currentRoute ?? "");
-  }
-
-  function isHiddenStreamNode(el, root) {
-    let cur = el;
-    for (let guard = 0; cur && guard < 128; guard++) {
-      try {
-        if (cur.hidden === true || cur.getAttribute?.("hidden") != null || cur.getAttribute?.("aria-hidden") === "true") return true;
-        const tag = String(cur.tagName || cur.localName || cur.nodeName || "").toLowerCase();
-        if (tag === "details" && cur.open !== true && cur.getAttribute?.("open") == null) return true;
-        const style = cur.style;
-        if (style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse") return true;
-        if (typeof style === "string" && /display\s*:\s*none|visibility\s*:\s*(hidden|collapse)/i.test(style)) return true;
-        const view = cur.ownerDocument?.defaultView;
-        const computed = typeof view?.getComputedStyle === "function" ? view.getComputedStyle(cur)
-          : typeof getComputedStyle === "function" ? getComputedStyle(cur) : null;
-        if (computed?.display === "none" || computed?.visibility === "hidden" || computed?.visibility === "collapse") return true;
-      } catch {}
-      if (cur === root) break;
-      cur = cur.parentElement || cur.parentNode || cur.parent || null;
-    }
-    return false;
-  }
-
-  function visibleStreamText(el, root) {
-    const collect = (node) => {
-      if (!node || isHiddenStreamNode(node, root)) return "";
-      if (node.nodeType === 3) return String(node.textContent || node.nodeValue || "");
-      const kids = node.childNodes?.length ? node.childNodes : node.children;
-      // DOM NodeLists are array-like, not Arrays. Never fall back to container text after filtering.
-      if (kids?.length) return Array.from(kids, collect).join("");
-      try {
-        const lacksInnerText = typeof node.innerText !== "string";
-        return lacksInnerText ? String(node.textContent || "") : node.innerText;
-      } catch { return ""; }
-    };
-    return collect(el);
-  }
-
-  function getAssistantStreamSnapshot(chatCol) {
-    function isHiddenStreamNode(el, root) {
-      let cur = el;
-      for (let guard = 0; cur && guard < 128; guard++) {
-        try {
-          if (cur.hidden === true || cur.getAttribute?.("hidden") != null || cur.getAttribute?.("aria-hidden") === "true") return true;
-          const tag = String(cur.tagName || cur.localName || cur.nodeName || "").toLowerCase();
-          if (tag === "details" && cur.open !== true && cur.getAttribute?.("open") == null) return true;
-          const style = cur.style;
-          if (style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse") return true;
-          if (typeof style === "string" && /display\s*:\s*none|visibility\s*:\s*(hidden|collapse)/i.test(style)) return true;
-          const view = cur.ownerDocument?.defaultView;
-          const computed = typeof view?.getComputedStyle === "function" ? view.getComputedStyle(cur)
-            : typeof getComputedStyle === "function" ? getComputedStyle(cur) : null;
-          if (computed?.display === "none" || computed?.visibility === "hidden" || computed?.visibility === "collapse") return true;
-        } catch {}
-        if (cur === root) break;
-        cur = cur.parentElement || cur.parentNode || cur.parent || null;
+    }).catch((err) => {
+      if (!isCurrentAgyManualProbe(seq, targetEnvId)) {
+        if (!disposed && seq === agyManualProbeSeq) invalidateAgyManualProbe();
+        return;
       }
-      return false;
-    }
-    function visibleStreamText(el, root) {
-      const collect = (node) => {
-        if (!node || isHiddenStreamNode(node, root)) return "";
-        if (node.nodeType === 3) return String(node.textContent || node.nodeValue || "");
-        const kids = node.childNodes?.length ? node.childNodes : node.children;
-        // DOM NodeLists are array-like, not Arrays. Never fall back to container text after filtering.
-        if (kids?.length) return Array.from(kids, collect).join("");
-        try {
-          const lacksInnerText = typeof node.innerText !== "string";
-          return lacksInnerText ? String(node.textContent || "") : node.innerText;
-        } catch { return ""; }
-      };
-      return collect(el);
-    }
-
-    if (!chatCol || typeof chatCol.querySelectorAll !== "function") return null;
-    let nodes;
-    try { nodes = Array.from(chatCol.querySelectorAll('[data-message-role], [data-timeline-row-kind="thinking"]')); }
-    catch { return null; }
-    const attr = (node, name, key) => node?.getAttribute?.(name) || node?.dataset?.[key] || "";
-    const role = (node) => attr(node, "data-message-role", "messageRole");
-    const fiberTurnId = (node) => {
-      try {
-        for (const k of Object.keys(node || {})) {
-          if (!k.startsWith("__reactFiber$") && !k.startsWith("__reactProps$")) continue;
-          let cur = node[k];
-          for (let depth = 0; cur && depth < 5; depth++) {
-            const props = cur.memoizedProps || cur;
-            const tid = props?.turnId || props?.providerTurnId || props?.row?.turnId || props?.row?.providerTurnId || props?.message?.turnId || props?.item?.providerTurnId;
-            if (typeof tid === "string" && tid.trim()) return tid.trim();
-            cur = cur.return || null;
-          }
-        }
-      } catch {}
-      return "";
-    };
-    const nodeTurnId = (node) => attr(node, "data-turn-id", "turnId") || attr(node, "data-provider-turn-id", "providerTurnId") || fiberTurnId(node);
-    let lastUserIdx = -1;
-    for (let i = 0; i < nodes.length; i++) if (role(nodes[i]) === "user") lastUserIdx = i;
-    let turnNodes = nodes.slice(lastUserIdx + 1).filter(node => role(node) === "assistant" ||
-      attr(node, "data-timeline-row-kind", "timelineRowKind") === "thinking");
-    let visible = turnNodes.filter(node => !isHiddenStreamNode(node, chatCol));
-    if (!visible.length) return null;
-    let unboundedNoUser = false;
-    const tail = visible[visible.length - 1];
-    const tailTurnId = nodeTurnId(tail);
-    let lockedTurnId = tailTurnId || null;
-    let start = nodes.indexOf(tail);
-    // Unidentified tail blocks can accompany the current answer. Once an ID
-    // is found, every earlier row must prove the same identity, even hidden rows.
-    while (start > lastUserIdx + 1) {
-      const prev = nodes[start - 1];
-      const rowTurnId = nodeTurnId(prev);
-      if (lockedTurnId && rowTurnId !== lockedTurnId) break;
-      if (!lockedTurnId && rowTurnId) lockedTurnId = rowTurnId;
-      start--;
-    }
-    if (lastUserIdx === -1 && !lockedTurnId) {
-      if (nodes.length !== 1 || visible.length !== 1) return null;
-      unboundedNoUser = true;
-    }
-    turnNodes = turnNodes.filter(node => nodes.indexOf(node) >= start && nodes.indexOf(node) <= nodes.indexOf(tail));
-    visible = turnNodes.filter(node => !isHiddenStreamNode(node, chatCol));
-    // Keep the first turn row as anchor even if its thinking text is later collapsed.
-    const rowId = (node) => attr(node, "data-message-id", "messageId") || attr(node, "data-timeline-row-id", "timelineRowId");
-    const messageId = String(rowId(turnNodes.find(node => rowId(node)) || visible[0]));
-    const snapshotTurnId = lockedTurnId;
-    const texts = [];
-    for (const node of visible) {
-      let text = visibleStreamText(node, chatCol);
-      // Some virtual stream surfaces expose extra children only via selectors.
-      for (const extra of node.querySelectorAll?.('[data-streaming="true"], [data-thinking="true"], [class*="streaming"], [class*="thinking"]') || []) {
-        const extraText = visibleStreamText(extra, chatCol);
-        if (extraText && !text.includes(extraText)) text += extraText;
-      }
-      texts.push(text);
-    }
-    return { messageId, turnId: snapshotTurnId, text: texts.join("\n"), unboundedNoUser, hasUserAnchor: lastUserIdx >= 0 };
+      const errObj = err;
+      const rawCode = typeof errObj?.code === "string" && errObj.code.trim() ? errObj.code.trim() : null;
+      const rawMsg = typeof errObj?.message === "string" && errObj.message.trim() ? errObj.message.trim() : typeof err === "string" && err.trim() ? err.trim() : hudLang === "zh" ? "手动查询失败，请稍后重试" : "Manual quota check failed. Please retry.";
+      agyManualState.lastError = { code: rawCode, message: rawMsg };
+      clearAgyManualPendingTimer();
+      agyManualPendingRetries = 0;
+      agyManualState.probing = false;
+      rerenderAll();
+    });
   }
 
-  function canSampleHudStream(stats, snapshot) {
-    if (!(stats?.ok === true && stats.isRunning === true && Boolean(snapshot))) return false;
-    const hasExplicitList = Array.isArray(stats.activeTurnIds);
-    const activeIds = hasExplicitList
-      ? stats.activeTurnIds.filter(Boolean).map(String)
-      : stats.activeTurnId != null && String(stats.activeTurnId) !== ""
-        ? [String(stats.activeTurnId)]
-        : null;
-    const snapTurnId = String(snapshot.turnId || "");
-    if (hasExplicitList) {
-      if (activeIds.length === 0 || !snapTurnId || !activeIds.includes(snapTurnId)) return false;
-    } else if (activeIds) {
-      if (!snapTurnId || !activeIds.includes(snapTurnId)) return false;
-    } else if (snapTurnId) {
-      return false;
-    }
-    return true;
-  }
-
-  function createHudStreamSampler() {
-    return { samples: [], messageId: "", provider: "", lastGrowthAt: 0, liveTps: null };
-  }
-
-  function advanceHudStreamSampler(sampler, snapshot, now, enabled, estimateTokens) {
-    const previousRate = sampler.liveTps;
-    const clear = (stalled = false) => {
-      const changed = sampler.liveTps != null || sampler.samples.length > 0;
-      sampler.samples = [];
-      sampler.messageId = "";
-      sampler.provider = "";
-      sampler.lastGrowthAt = 0;
-      sampler.liveTps = null;
-      return { liveTps: null, changed, stalled };
-    };
-    if (!enabled || !snapshot) return clear();
-
-    const messageId = String(snapshot.messageId || "");
-    if (sampler.messageId && messageId && sampler.messageId !== messageId) {
-      sampler.samples = [];
-      sampler.lastGrowthAt = 0;
-      sampler.liveTps = null;
-    }
-    if (messageId) sampler.messageId = messageId;
-
-    const estTok = estimateTokens(snapshot.text);
-    if (sampler.samples.length > 0) {
-      const prev = sampler.samples[sampler.samples.length - 1];
-      if (estTok > prev.tok + 1.2) {
-        sampler.lastGrowthAt = now;
-      } else if (estTok < prev.tok - 20) {
-        sampler.samples = [{ t: now, tok: estTok }];
-        sampler.lastGrowthAt = 0;
-        sampler.liveTps = null;
-        return { liveTps: null, changed: previousRate != null, stalled: false };
-      }
-    }
-    sampler.samples.push({ t: now, tok: estTok });
-    while (sampler.samples.length > 1 && now - sampler.samples[0].t > 1600) sampler.samples.shift();
-
-    if (sampler.lastGrowthAt > 0 && now - sampler.lastGrowthAt <= 1300 && sampler.samples.length >= 2) {
-      const first = sampler.samples[0];
-      const last = sampler.samples[sampler.samples.length - 1];
-      const dt = (last.t - first.t) / 1000;
-      const dTok = last.tok - first.tok;
-      if (dt >= 0.22 && dTok >= 1.8) {
-        const inst = Math.min(950, dTok / dt);
-        sampler.liveTps = sampler.liveTps != null ? sampler.liveTps * 0.55 + inst * 0.45 : inst;
-      }
-    } else if (sampler.liveTps != null && now - sampler.lastGrowthAt > 1400) {
-      return clear(true);
-    }
-
-    return { liveTps: sampler.liveTps, changed: sampler.liveTps !== previousRate, stalled: false };
-  }
-
-  let lastLayoutState = { hidden: null, top: "", left: "", right: "" };
-  let observedHeader = null;
-  let observedChatCol = null;
-  let observedComposer = null;
-  let observedSubComposer = null;
-  const layoutResizeObserver =
-    typeof ResizeObserver === "function"
-      ? new ResizeObserver(() => {
-          scheduleLayoutSync();
-        })
-      : null;
-
+  // src/renderer/layout.ts
+  var lastLayoutState = {
+    hidden: null,
+    top: "",
+    left: "",
+    right: ""
+  };
+  var observedHeader = null;
+  var observedChatCol = null;
+  var observedComposer = null;
+  var observedSubComposer = null;
+  var layoutResizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+    scheduleLayoutSync();
+  }) : null;
   function ensureLayoutObservers(header, chatCol, composer, subComposer = null) {
     if (!layoutResizeObserver) return;
-    if (
-      header !== observedHeader ||
-      chatCol !== observedChatCol ||
-      composer !== observedComposer ||
-      subComposer !== observedSubComposer
-    ) {
+    if (header !== observedHeader || chatCol !== observedChatCol || composer !== observedComposer || subComposer !== observedSubComposer) {
       layoutResizeObserver.disconnect();
       observedHeader = header || null;
       observedChatCol = chatCol || null;
@@ -4828,7 +4706,6 @@
       if (observedSubComposer) layoutResizeObserver.observe(observedSubComposer);
     }
   }
-
   function setComposerTopSpacing(stackEl) {
     if (spacedComposerStack && spacedComposerStack !== stackEl) {
       spacedComposerStack.classList.remove("t3-hud-composer-spaced");
@@ -4840,31 +4717,31 @@
     }
     if (stackEl) {
       const spacing = `${(topbar.offsetHeight || 26) + 2}px`;
-      if (stackEl.style.getPropertyValue("--t3-hud-composer-space") !== spacing) stackEl.style.setProperty("--t3-hud-composer-space", spacing);
+      if (stackEl.style.getPropertyValue("--t3-hud-composer-space") !== spacing) {
+        stackEl.style.setProperty("--t3-hud-composer-space", spacing);
+      }
     }
     spacedComposerStack = stackEl || null;
   }
-
   let composerShell = null;
-  let composerSurface = null;
-  let composerSurfaceEditor = null;
-  let composerSurfaceShell = null;
-
+  var composerSurface = null;
+  var composerSurfaceEditor = null;
+  var composerSurfaceShell = null;
   function findComposerShell() {
     if (!composerShell?.isConnected) composerShell = document.querySelector('[data-slot="composer-shell"]');
     return composerShell;
   }
-
   function findComposerSurface(shell) {
-    if (shell === composerSurfaceShell && composerSurface?.isConnected &&
-        shell.contains(composerSurface) && composerSurfaceEditor?.isConnected &&
-        composerSurface.contains(composerSurfaceEditor)) return composerSurface;
+    if (shell === composerSurfaceShell && composerSurface?.isConnected && shell.contains(composerSurface) && composerSurfaceEditor?.isConnected && composerSurface.contains(composerSurfaceEditor)) {
+      return composerSurface;
+    }
     composerSurface = null;
     composerSurfaceEditor = null;
     composerSurfaceShell = null;
     const editor = shell.querySelector('textarea,[contenteditable="true"],[contenteditable="plaintext-only"]');
     for (let node = editor?.parentElement; node && shell.contains(node); node = node.parentElement) {
-      const css = getComputedStyle(node), rect = node.getBoundingClientRect();
+      const css = getComputedStyle(node);
+      const rect = node.getBoundingClientRect();
       const background = css.backgroundColor && !/^(transparent|rgba\(0,\s*0,\s*0,\s*0\))$/.test(css.backgroundColor);
       const border = parseFloat(css.borderTopWidth) > 0 && css.borderTopStyle !== "none";
       if (parseFloat(css.borderRadius || css.borderTopLeftRadius) >= 6 && (background || border) && rect.width >= 180 && rect.height >= 28) {
@@ -4877,33 +4754,32 @@
     }
     return shell;
   }
-
   // Audit: NEVER cover Settings, Non-Chat Routes, or Modals/Dialogs
   function isChatComposerVisibleAndUncovered(shell) {
-    // 1) Route check
     try {
       const hint = getRouteHint();
       const check = (s) => s === "/settings" || s.startsWith("/settings/") || s === "/usage" || s.startsWith("/usage/") || s === "/pair" || s.startsWith("/pair/");
       if (check(hint)) return null;
       const path = window.location.pathname || "";
       if (check(path)) return null;
-    } catch {}
-    // 2) Composer check: bounds are needed to distinguish inline popovers.
-    if (shell === undefined) shell = document.querySelector('[data-slot="composer-shell"]');
+    } catch {
+    }
+    if (shell === void 0) shell = document.querySelector('[data-slot="composer-shell"]');
     if (!shell) return null;
     const surface = findComposerSurface(shell);
     let sRect = null;
     try {
       sRect = surface.getBoundingClientRect();
-    } catch {}
+    } catch {
+    }
     if (!sRect) return null;
     if (!(sRect.width >= 180 && sRect.height >= 28 && sRect.top > 40 && sRect.bottom <= window.innerHeight + 4)) {
       return null;
     }
-    // 3) Visible modals always cover the chat; inline popovers only block
-    // the HUD when they overlap its composer surface.
     try {
-      const dialogs = document.querySelectorAll('[role="dialog"], [role="alertdialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], [data-slot="drawer-popup"]');
+      const dialogs = document.querySelectorAll(
+        '[role="dialog"], [role="alertdialog"], [data-slot="dialog-popup"], [data-slot="sheet-popup"], [data-slot="drawer-popup"]'
+      );
       for (const d of dialogs) {
         try {
           if (d.hasAttribute("data-closed")) continue;
@@ -4919,31 +4795,31 @@
           if (invisible) continue;
           const r = d.getBoundingClientRect();
           if (!(r.width > 100 && r.height > 80)) continue;
-          const modal = d.getAttribute("aria-modal") === "true" || d.getAttribute("role") === "alertdialog" || ["dialog-popup", "sheet-popup"].includes(d.getAttribute("data-slot"));
+          const slot = d.getAttribute("data-slot") || "";
+          const modal = d.getAttribute("aria-modal") === "true" || d.getAttribute("role") === "alertdialog" || ["dialog-popup", "sheet-popup"].includes(slot);
           const overlaps = r.left < sRect.right && r.right > sRect.left && r.top < sRect.bottom && r.bottom > sRect.top;
           if (modal || overlaps) return null;
-        } catch {}
+        } catch {
+        }
       }
-    } catch {}
-    // 4) Occlusion check
+    } catch {
+    }
     try {
       const hit = document.elementFromPoint(sRect.left + sRect.width / 2, Math.max(4, sRect.top + 10));
       if (hit && !shell.contains(hit) && !root.contains(hit)) {
-        // Ignore hits that are our own topbar/popover
         if (hit !== popover && !popover.contains(hit) && hit !== topbar && !topbar.contains(hit)) {
           return null;
         }
       }
-    } catch {}
+    } catch {
+    }
     return { shell, surface, sRect };
   }
-
   function syncUiVisibility(composer) {
     const vis = isChatComposerVisibleAndUncovered(composer);
     drawer.classList.toggle("occluded", !vis);
     drawer.setAttribute("aria-hidden", String(!vis || !drawerOpen));
     if (!vis) {
-      // Hide topbar, popover; close drawer if navigating to /settings
       if (lastLayoutState.hidden !== true) {
         topbar.classList.add("is-hidden");
         lastLayoutState.hidden = true;
@@ -4960,14 +4836,12 @@
         if ((hint === "/settings" || hint.startsWith("/settings/")) && drawerOpen) {
           toggleDrawer(false);
         }
-      } catch {}
+      } catch {
+      }
       return false;
     }
     return true;
   }
-
-  // Select an actually free horizontal interval instead of covering native
-  // controls. The injected surfaces stay in our root and never mutate React.
   function hudFreeIntervals(left, right, obstacles) {
     let intervals = [{ left, right }];
     for (const item of obstacles || []) {
@@ -4976,18 +4850,30 @@
         if (item.right <= gap.left || item.left >= gap.right) return [gap];
         return [
           { left: gap.left, right: Math.min(gap.right, item.left - 3) },
-          { left: Math.max(gap.left, item.right + 3), right: gap.right },
+          { left: Math.max(gap.left, item.right + 3), right: gap.right }
         ].filter((part) => part.right > part.left);
       });
     }
     return intervals;
   }
-
   function calculateHudLayout({
-    header, title, headerObstacles, attach, model, footerObstacles, viewportWidth,
-    headerFullWidth = 152, headerCompactWidth = 96, headerCompactGitWidth = headerCompactWidth, ringCount = 0,
+    header,
+    title,
+    headerObstacles,
+    attach,
+    model,
+    footerObstacles,
+    viewportWidth,
+    headerFullWidth = 152,
+    headerCompactWidth = 96,
+    headerCompactGitWidth = headerCompactWidth,
+    ringCount = 0
   }) {
-    const result = { header: null, context: null, stats: null };
+    const result = {
+      header: null,
+      context: null,
+      stats: null
+    };
     if (header && header.width >= 120) {
       const left = Math.max(header.left + 8, title ? title.right + 8 : header.left + 8);
       const gaps = hudFreeIntervals(left, Math.min(header.right - 8, viewportWidth - 8), headerObstacles);
@@ -4995,28 +4881,26 @@
       for (const gap of gaps) {
         const available = gap.right - gap.left;
         const gitFits = available >= headerCompactGitWidth;
-        const ringsWithGit = !gitFits ? 0 : available >= headerCompactWidth ? ringCount :
-          Math.min(ringCount, Math.floor((available - headerCompactGitWidth) / 36));
+        const ringsWithGit = !gitFits ? 0 : available >= headerCompactWidth ? ringCount : Math.min(ringCount, Math.floor((available - headerCompactGitWidth) / 36));
         const quotaOnly = ringCount > 0 && ringsWithGit === 0 && available >= 32;
         if (!gitFits && !quotaOnly) continue;
         const compact = quotaOnly || available < headerFullWidth;
         const maxVisibleRings = quotaOnly ? 1 : ringsWithGit;
         const width = quotaOnly ? 32 : !compact ? headerFullWidth : headerCompactGitWidth + maxVisibleRings * 36;
-        // Prefer more rings, then keep Git if it fits, then show its full label.
         const priority = maxVisibleRings * 3 + (quotaOnly ? 0 : compact ? 1 : 2);
-        if (priority > bestPriority || (priority === bestPriority && gap.right > result.header.left + result.header.width)) {
+        if (priority > bestPriority || priority === bestPriority && result.header && gap.right > result.header.left + result.header.width) {
           bestPriority = priority;
           result.header = { left: gap.right - width, top: header.top + (header.height - 32) / 2, width, compact, quotaOnly, maxVisibleRings };
         }
       }
     }
     if (attach && model && model.left > attach.right && model.width > 0 && attach.width > 0) {
-      const contextRight = model.left - 3, contextLeft = contextRight - 22;
+      const contextRight = model.left - 3;
+      const contextLeft = contextRight - 22;
       const occupied = (footerObstacles || []).some((rect) => rect.right > contextLeft && rect.left < contextRight);
       if (!occupied && contextLeft > attach.right + 3) {
         result.context = { left: contextLeft, top: model.top + (model.height - 28) / 2, width: 22 };
-        const gaps = hudFreeIntervals(attach.right + 5, contextLeft - 4, footerObstacles)
-          .filter((gap) => gap.right - gap.left >= 42).sort((a, b) => (b.right - b.left) - (a.right - a.left));
+        const gaps = hudFreeIntervals(attach.right + 5, contextLeft - 4, footerObstacles).filter((gap) => gap.right - gap.left >= 42).sort((a, b) => b.right - b.left - (a.right - a.left));
         if (gaps.length) {
           const gap = gaps[0];
           result.stats = { left: gap.left, top: model.top + (model.height - 27) / 2, width: gap.right - gap.left };
@@ -5025,40 +4909,41 @@
     }
     return result;
   }
-
   function visibleHudRect(node, includeAriaHiddenSpacer = false) {
-    if (!node || node.hidden || node.closest?.('[hidden], [inert]') ||
-        (includeAriaHiddenSpacer ? node.parentElement : node)?.closest?.('[aria-hidden="true"]')) return null;
-    const rect = node.getBoundingClientRect();
+    const el = node;
+    if (!el || el.hidden || el.closest?.("[hidden], [inert]") || (includeAriaHiddenSpacer ? el.parentElement : el)?.closest?.('[aria-hidden="true"]')) {
+      return null;
+    }
+    const rect = el.getBoundingClientRect();
     if (!(rect.width > 0 && rect.height > 0)) return null;
-    if (!includeAriaHiddenSpacer && typeof getComputedStyle === "function" && /^(hidden|collapse)$/.test(getComputedStyle(node).visibility)) return null;
+    if (!includeAriaHiddenSpacer && typeof getComputedStyle === "function" && /^(hidden|collapse)$/.test(getComputedStyle(el).visibility)) {
+      return null;
+    }
     return rect;
   }
-
   function measureHudTitleRect(title) {
     const rect = visibleHudRect(title);
-    if (!rect || title.closest?.('button, [role="button"]') || title.tagName === "INPUT") return rect;
+    if (!rect || !title || title.closest?.('button, [role="button"]') || title.tagName === "INPUT") return rect;
     const textRects = [];
     try {
       const range = document.createRange();
-      const walker = document.createTreeWalker(title, 4); // NodeFilter.SHOW_TEXT
+      const walker = document.createTreeWalker(title, 4);
       for (let text = walker.nextNode(); text; text = walker.nextNode()) {
         if (!text.data.trim() || text.parentElement?.closest('[hidden], [aria-hidden="true"]')) continue;
         range.selectNodeContents(text);
-        textRects.push(...range.getClientRects());
+        textRects.push(...Array.from(range.getClientRects()));
       }
-    } catch {}
+    } catch {
+    }
     let content = textRects.filter((part) => part.width > 0 && part.height > 0);
     if (!content.length) {
-      content = [...(title.querySelectorAll?.("span, b, em, i, strong") || [])]
-        .map((node) => visibleHudRect(node)).filter(Boolean);
+      content = [...title.querySelectorAll?.("span, b, em, i, strong") || []].map((node) => visibleHudRect(node)).filter((r) => Boolean(r));
     }
     if (!content.length) return rect;
     const left = Math.max(rect.left, Math.min(...content.map((part) => part.left)));
     const right = Math.min(rect.right, Math.max(...content.map((part) => part.right)));
     return right > left ? { top: rect.top, bottom: rect.bottom, height: rect.height, left, right, width: right - left } : rect;
   }
-
   function placeHudElement(element, layout) {
     element.classList.toggle("is-hidden", !layout);
     if (!layout) return;
@@ -5066,10 +4951,7 @@
     element.style.top = `${Math.round(layout.top)}px`;
     element.style.right = "auto";
   }
-
   function measureHudHeaderWidths() {
-    // Measure a hidden clone outside the possibly hidden/compact header, including
-    // the current dirty badge. Never guess a width when measurement is unavailable.
     const clone = gitBtn.cloneNode(true);
     clone.style.position = "fixed";
     clone.style.left = "-10000px";
@@ -5084,38 +4966,27 @@
     const compact = clone.getBoundingClientRect().width;
     clone.remove();
     const count = quotaRings.children.length;
-    const ringSpace = count * 36; // 32px each plus 4px gaps, including the gap to Git.
+    const ringSpace = count * 36;
     return {
       headerFullWidth: full > 0 ? Math.ceil(full + ringSpace) + 2 : Infinity,
       headerCompactWidth: compact > 0 ? Math.ceil(compact + ringSpace) + 2 : Infinity,
       headerCompactGitWidth: compact > 0 ? Math.ceil(compact) + 2 : Infinity,
-      ringCount: count,
+      ringCount: count
     };
   }
-
   function findHudLayoutAnchors(header, composer, footer) {
-    // T3 v0.1.11 translates the control labels. The icon and chevron survive a language change.
-    const title = header?.querySelector('input[aria-label="Thread title"]') ||
-      header?.querySelector("input.min-w-0.flex-1") ||
-      header?.querySelector("[data-thread-title-chevron]")?.closest('button[aria-haspopup="menu"]') ||
-      header?.querySelector('[aria-label^="Thread actions for"], h1, h2');
-    const attach = (footer || composer)?.querySelector("svg.lucide-paperclip")?.closest("button") ||
-      composer?.querySelector('button[aria-label="Attach files"]');
+    const title = header?.querySelector('input[aria-label="Thread title"]') || header?.querySelector("input.min-w-0.flex-1") || header?.querySelector("[data-thread-title-chevron]")?.closest('button[aria-haspopup="menu"]') || header?.querySelector('[aria-label^="Thread actions for"], h1, h2');
+    const attach = (footer || composer)?.querySelector("svg.lucide-paperclip")?.closest("button") || composer?.querySelector('button[aria-label="Attach files"]');
     return { title, attach };
   }
-
   function collectHudLayoutObstacles(container, selector, row, excluded, spacerSelector) {
     if (!row) return [];
-    return [...(container?.querySelectorAll(selector) || [])]
-      .filter((node) => !excluded.some((anchor) => anchor && (node.contains(anchor) || anchor.contains(node))))
-      .map((node) => visibleHudRect(node, spacerSelector && node.matches(spacerSelector)))
-      .filter((rect) => rect && rect.top < row.bottom && rect.bottom > row.top);
+    return [...container?.querySelectorAll(selector) || []].filter((node) => !excluded.some((anchor) => anchor && (node.contains(anchor) || anchor.contains(node)))).map((node) => visibleHudRect(node, Boolean(spacerSelector && node.matches(spacerSelector)))).filter((rect) => Boolean(rect && rect.top < row.bottom && rect.bottom > row.top));
   }
-
   function fitHudStatsBar(element, layout) {
     if (!layout) return null;
     const available = layout.left + layout.width - Math.round(layout.left);
-    const metrics = ["cache", "tokens", "cost"].map((key) => element.querySelector(`[data-hud-metric="${key}"]`));
+    const metrics = ["cache", "tokens", "cost"].map((key) => element.querySelector(`[data-hud-metric="${key}"]`)).filter((m) => Boolean(m));
     const hide = (metric, hidden) => {
       metric.classList.toggle("is-overflow-hidden", hidden);
       metric.previousElementSibling?.classList.toggle("is-overflow-hidden", hidden);
@@ -5134,16 +5005,12 @@
     }
     return null;
   }
-
   function fitHudQuotaRings(rings, maxVisibleRings) {
     const ordered = [...rings.children];
-    const active = ordered.filter((button) => button.hasAttribute("data-hud-quota-active"))
-      .sort((a, b) => Number(b.hasAttribute("data-hud-quota-primary")) - Number(a.hasAttribute("data-hud-quota-primary")));
+    const active = ordered.filter((button) => button.hasAttribute("data-hud-quota-active")).sort((a, b) => Number(b.hasAttribute("data-hud-quota-primary")) - Number(a.hasAttribute("data-hud-quota-primary")));
     const visible = new Set([...active, ...ordered.filter((button) => !active.includes(button))].slice(0, maxVisibleRings));
     for (const button of ordered) button.classList.toggle("is-overflow-hidden", !visible.has(button));
   }
-
-  // Anchor to the native title/composer controls without altering them.
   function updateLayoutPosition() {
     if (document.hidden) return;
     const graphLabel = t(window.innerWidth < 640 ? "graph" : "gitGraph");
@@ -5158,27 +5025,38 @@
     const header = document.querySelector("header[data-chat-header]");
     const chatCol = document.querySelector("[data-chat-column]");
     const composer = findComposerShell();
-
     if (!syncUiVisibility(composer)) {
       ensureLayoutObservers(header, chatCol, composer, null);
       return;
     }
-
     const subShell = syncSubagentPane(composer, chatCol);
     ensureLayoutObservers(header, chatCol, composer, subShell);
-
     setComposerTopSpacing(null);
-    const model = composer?.querySelector('[data-chat-provider-model-picker]');
+    const model = composer?.querySelector("[data-chat-provider-model-picker]");
     const footer = composer?.querySelector('[data-chat-composer-footer="true"]');
     const { title, attach } = findHudLayoutAnchors(header, composer, footer);
-    const hRect = visibleHudRect(header), titleRect = measureHudTitleRect(title);
-    const modelRect = visibleHudRect(model), attachRect = visibleHudRect(attach);
+    const hRect = visibleHudRect(header);
+    const titleRect = measureHudTitleRect(title);
+    const modelRect = visibleHudRect(model);
+    const attachRect = visibleHudRect(attach);
     const headerSpacer = ':scope > span[aria-hidden="true"]';
     const headerObstacles = collectHudLayoutObstacles(header, `button, [role="button"], ${headerSpacer}`, hRect, [title], 'span[aria-hidden="true"]');
-    const footerObstacles = collectHudLayoutObstacles(footer,
+    const footerObstacles = collectHudLayoutObstacles(
+      footer,
       'button, [role="button"], [data-resting-block], [data-resting-controls-separator], [data-resting-controls-overflow]',
-      modelRect, [attach, model]);
-    const layout = calculateHudLayout({ header: hRect, title: titleRect, headerObstacles, attach: attachRect, model: modelRect, footerObstacles, viewportWidth: window.innerWidth, ...measureHudHeaderWidths() });
+      modelRect,
+      [attach, model]
+    );
+    const layout = calculateHudLayout({
+      header: hRect,
+      title: titleRect,
+      headerObstacles,
+      attach: attachRect,
+      model: modelRect,
+      footerObstacles,
+      viewportWidth: window.innerWidth,
+      ...measureHudHeaderWidths()
+    });
     headerTools.classList.toggle("is-compact", !!layout.header?.compact);
     headerTools.classList.toggle("is-quota-only", !!layout.header?.quotaOnly);
     const visibleRings = layout.header?.maxVisibleRings || 0;
@@ -5191,24 +5069,24 @@
     lastLayoutState.hidden = !statsLayout;
   }
 
+  // src/renderer/subagent-pane-dom.ts
   // --- Subagent split-pane HUD (speed/cache/tok/cost + independent plan) ---
-  const SUB_PLAN_LIST_CHECKS_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 7 2 2 4-4"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>';
-  let subPaneThreadId = null;
-  let subPaneReqSeq = 0;
-  let subPanePollTimer = null;
-  let subPaneInFlight = false;
-  let subPaneStats = null;
-  let subPaneBoard = null;
-  let subPanePlanOpen = false;
-  let subPanePlanPinned = false;
-  let subPanePlanHovering = false;
-  let subPanePlanHideTimer = null;
-  let subPaneLastBarSig = "";
-  let subPaneLastPlanPillSig = "";
-  let subPaneLastPlanBoardSig = "";
-  let subPaneActiveShell = null;
-  let subPaneActiveSurface = null;
-
+  var SUB_PLAN_LIST_CHECKS_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 7 2 2 4-4"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>';
+  var subPaneThreadId = null;
+  var subPaneReqSeq = 0;
+  var subPanePollTimer = null;
+  var subPaneInFlight = false;
+  var subPaneStats = null;
+  var subPaneBoard = null;
+  var subPanePlanOpen = false;
+  var subPanePlanPinned = false;
+  var subPanePlanHovering = false;
+  var subPanePlanHideTimer = null;
+  var subPaneLastBarSig = "";
+  var subPaneLastPlanPillSig = "";
+  var subPaneLastPlanBoardSig = "";
+  var subPaneActiveShell = null;
+  var subPaneActiveSurface = null;
   function sameSubagentThreadId(a, b) {
     const x = String(a ?? "").trim();
     const y = String(b ?? "").trim();
@@ -5229,7 +5107,6 @@
     };
     return decodeAll(x) === decodeAll(y);
   }
-
   function isSubagentNodeVisible(el) {
     if (!el) return false;
     let cur = el;
@@ -5244,12 +5121,12 @@
             return false;
           }
         }
-      } catch {}
+      } catch {
+      }
       if (cur === document.body) break;
     }
     return true;
   }
-
   function findSubagentComposerSurface(shell) {
     if (!shell) return null;
     const editor = shell.querySelector?.('textarea,[contenteditable="true"],[contenteditable="plaintext-only"]') || null;
@@ -5262,12 +5139,12 @@
         if (rect && parseFloat(css.borderRadius || css.borderTopLeftRadius) >= 6 && (background || border) && rect.width >= 180 && rect.height >= 28) {
           return node;
         }
-      } catch {}
+      } catch {
+      }
       if (node === shell) break;
     }
     return shell;
   }
-
   function isSubagentSurfaceCovered(shell, surface, sRect) {
     if (!shell || !sRect) return true;
     try {
@@ -5278,65 +5155,56 @@
           if (!isSubagentNodeVisible(d)) continue;
           const r = d.getBoundingClientRect?.();
           if (!(r && r.width > 100 && r.height > 80)) continue;
-          const modal = d.getAttribute?.("aria-modal") === "true" ||
-            d.getAttribute?.("role") === "alertdialog" ||
-            ["dialog-popup", "sheet-popup"].includes(d.getAttribute?.("data-slot"));
+          const slot = d.getAttribute?.("data-slot") || "";
+          const modal = d.getAttribute?.("aria-modal") === "true" || d.getAttribute?.("role") === "alertdialog" || ["dialog-popup", "sheet-popup"].includes(slot);
           const overlaps = r.left < sRect.right && r.right > sRect.left && r.top < sRect.bottom && r.bottom > sRect.top;
           if (modal || overlaps) return true;
-        } catch {}
+        } catch {
+        }
       }
-    } catch {}
+    } catch {
+    }
     try {
       if (typeof document.elementFromPoint === "function") {
         const hit = document.elementFromPoint(sRect.left + sRect.width / 2, Math.max(4, sRect.top + 10));
-        if (
-          hit &&
-          hit !== shell &&
-          !shell.contains?.(hit) &&
-          (!surface || (hit !== surface && !surface.contains?.(hit))) &&
-          (!root || (hit !== root && !root.contains?.(hit)))
-        ) {
+        if (hit && hit !== shell && !shell.contains?.(hit) && (!surface || hit !== surface && !surface.contains?.(hit)) && (!root || hit !== root && !root.contains?.(hit))) {
           return true;
         }
       }
-    } catch {}
+    } catch {
+    }
     return false;
   }
-
-  const SUBPANE_EXPLICIT_MARKER_SEL = "[data-subagent-pane], [data-subagent-thread-id]";
-  const SUBPANE_EXCLUDED_CONTAINER_SEL = 'aside, nav, [data-sidebar], [data-slot="sidebar"], [role="dialog"], [aria-modal="true"], [data-slot="dialog"], [data-slot="sheet"]';
-
+  var SUBPANE_EXPLICIT_MARKER_SEL = "[data-subagent-pane], [data-subagent-thread-id]";
+  var SUBPANE_EXCLUDED_CONTAINER_SEL = 'aside, nav, [data-sidebar], [data-slot="sidebar"], [role="dialog"], [aria-modal="true"], [data-slot="dialog"], [data-slot="sheet"]';
   function crossesSubagentBoundary(el, resolvedMainCol) {
     if (!el || typeof el !== "object") return false;
     if (el === document.body || el === document.documentElement) return true;
     if (resolvedMainCol && (el === resolvedMainCol || el.contains?.(resolvedMainCol))) return true;
     return false;
   }
-
   function hasExplicitSubagentPaneAncestor(startNode, resolvedMainCol, sel = SUBPANE_EXPLICIT_MARKER_SEL) {
     for (let node = startNode, depth = 0; node && depth < 24; node = node.parentElement, depth++) {
       if (crossesSubagentBoundary(node, resolvedMainCol)) break;
       try {
         if (node.matches?.(sel)) return true;
-      } catch {}
+      } catch {
+      }
     }
     return false;
   }
-
   function findSubagentComposerShell(mainShell = null, mainCol = null, mainThreadId = null) {
     const resolvedMainCol = mainCol ?? document.querySelector?.("[data-chat-column]") ?? null;
-    const resolvedMainShell = mainShell ?? (
-      resolvedMainCol?.querySelector?.('[data-slot="composer-shell"], [data-composer]') ||
-      (typeof findComposerShell === "function" ? findComposerShell() : null)
-    );
-    const resolvedMainTid = (typeof mainThreadId === "string" && mainThreadId.trim())
-      ? mainThreadId.trim()
-      : getMainThreadIdForSubagentGuard();
+    const resolvedMainShell = mainShell ?? (resolvedMainCol?.querySelector?.('[data-slot="composer-shell"], [data-composer]') || (typeof findComposerShell === "function" ? findComposerShell() : null));
+    const resolvedMainTid = typeof mainThreadId === "string" && mainThreadId.trim() ? mainThreadId.trim() : getMainThreadIdForSubagentGuard();
     const seen = new Set();
     const candidates = [];
     for (const sel of ['[data-slot="composer-shell"]', "[data-composer]"]) {
       let list = [];
-      try { list = Array.from(document.querySelectorAll?.(sel) || []); } catch {}
+      try {
+        list = Array.from(document.querySelectorAll?.(sel) || []);
+      } catch {
+      }
       for (const el of list) {
         if (!el || seen.has(el)) continue;
         seen.add(el);
@@ -5354,7 +5222,10 @@
       if (!isSubagentNodeVisible(cand)) continue;
       const surface = findSubagentComposerSurface(cand);
       let sRect = null;
-      try { sRect = surface?.getBoundingClientRect?.() || null; } catch {}
+      try {
+        sRect = surface?.getBoundingClientRect?.() || null;
+      } catch {
+      }
       if (!sRect) continue;
       if (!(sRect.width >= 180 && sRect.height >= 28 && sRect.top > 40 && (vh <= 0 || sRect.bottom <= vh + 4))) continue;
       if (isSubagentSurfaceCovered(cand, surface, sRect)) continue;
@@ -5364,7 +5235,6 @@
     }
     return null;
   }
-
   function resolveSubagentThreadId(subShell, mainThreadId, mainCol = null) {
     if (!subShell) return null;
     const resolvedMainCol = mainCol ?? document.querySelector?.("[data-chat-column]") ?? null;
@@ -5373,20 +5243,21 @@
     }
     const mainNorm = typeof mainThreadId === "string" ? mainThreadId.trim() : "";
     const hasAuthoritativeDescendants = Boolean(
-      latestStats?.ok === true &&
-      Array.isArray(latestStats.descendantChildThreadIds) &&
-      (!mainNorm || !latestStats.threadId || sameSubagentThreadId(latestStats.threadId, mainNorm))
+      latestStats?.ok === true && Array.isArray(latestStats.descendantChildThreadIds) && (!mainNorm || !latestStats.threadId || sameSubagentThreadId(latestStats.threadId, mainNorm))
     );
-    const descendantIds = Array.isArray(latestStats?.descendantChildThreadIds)
-      ? latestStats.descendantChildThreadIds
-      : [];
-    const isKnownDescendant = (id) =>
-      descendantIds.some((d) => typeof d === "string" && sameSubagentThreadId(d, id));
+    const descendantIds = Array.isArray(latestStats?.descendantChildThreadIds) ? latestStats.descendantChildThreadIds : [];
+    const isKnownDescendant = (id) => descendantIds.some((d) => typeof d === "string" && sameSubagentThreadId(d, id));
     const inExplicitSubPane = hasExplicitSubagentPaneAncestor(subShell, resolvedMainCol, SUBPANE_EXPLICIT_MARKER_SEL);
     let bestId = null;
     let bestTier = 0;
     let parentMismatch = false;
-
+    const hasControlChars = (s) => {
+      for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code <= 31 || code === 127) return true;
+      }
+      return false;
+    };
     const checkParentThreadId = (rawParent) => {
       if (typeof rawParent !== "string") return false;
       const pv = rawParent.trim();
@@ -5397,115 +5268,113 @@
       }
       return false;
     };
-
     const consider = (raw, explicitSubKey) => {
       if (typeof raw !== "string") return false;
       const val = raw.trim();
-      if (!val || val === "__NEW__" || val.startsWith("__ROUTE_") || /[\u0000-\u001f\u007f]/.test(val) || val === "." || val === "..") {
+      if (!val || val === "__NEW__" || val.startsWith("__ROUTE_") || hasControlChars(val) || val === "." || val === "..") {
         return false;
       }
       if (mainNorm && sameSubagentThreadId(val, mainNorm)) return false;
       const lower = val.toLowerCase();
-      const isDelegated = lower.startsWith("thread:delegated-task:") ||
-        lower.startsWith("thread%3adelegated-task%3a") ||
-        lower.startsWith("thread:subagent") ||
-        lower.startsWith("thread%3asubagent") ||
-        lower.startsWith("thread:child") ||
-        lower.startsWith("thread%3achild");
+      const isDelegated = lower.startsWith("thread:delegated-task:") || lower.startsWith("thread%3adelegated-task%3a") || lower.startsWith("thread:subagent") || lower.startsWith("thread%3asubagent") || lower.startsWith("thread:child") || lower.startsWith("thread%3achild");
       const knownDescendant = isKnownDescendant(val);
       if (hasAuthoritativeDescendants && !isDelegated && !knownDescendant) return false;
       const hasStrongEvidence = knownDescendant || isDelegated || Boolean(explicitSubKey) || inExplicitSubPane;
       if (!hasStrongEvidence) return false;
-      const tier = (knownDescendant && isDelegated) ? 4 : (isDelegated || knownDescendant) ? 3 : explicitSubKey ? 2 : 1;
+      const tier = knownDescendant && isDelegated ? 4 : isDelegated || knownDescendant ? 3 : explicitSubKey ? 2 : 1;
       if (tier > bestTier) {
         bestTier = tier;
         bestId = val;
       }
       return false;
     };
-
-    const inspectProps = (p) => {
-      if (!p || typeof p !== "object") return false;
-      const parentVals = [
-        p.parentThreadId,
-        p.subagent?.parentThreadId,
-        p.task?.parentThreadId,
-        p.delegatedTask?.parentThreadId,
-        p.thread?.parentThreadId,
-      ];
+    const inspectProps = (raw) => {
+      const p = raw && typeof raw === "object" ? raw : null;
+      if (!p) return false;
+      const subagent = p.subagent;
+      const task = p.task;
+      const delegatedTask = p.delegatedTask;
+      const thread = p.thread;
+      const threadRef = p.threadRef;
+      const parentVals = [p.parentThreadId, subagent?.parentThreadId, task?.parentThreadId, delegatedTask?.parentThreadId, thread?.parentThreadId];
       for (const pv of parentVals) {
         if (checkParentThreadId(pv)) return true;
       }
       const explicitVals = [
         p.childThreadId,
-        p.subagent?.childThreadId,
-        p.task?.childThreadId,
+        subagent?.childThreadId,
+        task?.childThreadId,
         p.activeSubagentThreadId,
         p.subagentThreadId,
-        p.delegatedTask?.childThreadId,
-        p.subagent?.threadId,
-        p.task?.threadId,
+        delegatedTask?.childThreadId,
+        subagent?.threadId,
+        task?.threadId
       ];
       for (const v of explicitVals) {
         consider(v, true);
       }
-      const genericVals = [
-        p.threadId,
-        p.thread?.id,
-        p.threadRef?.threadId,
-      ];
+      const genericVals = [p.threadId, thread?.id, threadRef?.threadId];
       for (const v of genericVals) {
         consider(v, false);
       }
       return false;
     };
-
     const visitedFibers = new Set();
     for (let node = subShell, depth = 0; node && depth < 24; node = node.parentElement, depth++) {
       if (crossesSubagentBoundary(node, resolvedMainCol)) break;
+      const hNode = node;
       try {
-        if (checkParentThreadId(node.getAttribute?.("data-parent-thread-id") ?? node.dataset?.parentThreadId)) return null;
-        consider(node.getAttribute?.("data-subagent-thread-id") ?? node.dataset?.subagentThreadId, true);
-        consider(node.getAttribute?.("data-thread-id") ?? node.dataset?.threadId, false);
-      } catch {}
+        if (checkParentThreadId(hNode.getAttribute?.("data-parent-thread-id") ?? hNode.dataset?.parentThreadId)) return null;
+        consider(hNode.getAttribute?.("data-subagent-thread-id") ?? hNode.dataset?.subagentThreadId, true);
+        consider(hNode.getAttribute?.("data-thread-id") ?? hNode.dataset?.threadId, false);
+      } catch {
+      }
       try {
-        const keys = Object.keys(node);
+        const rec = node;
+        const keys = Object.keys(rec);
         for (const k of keys) {
           if (k.startsWith("__reactProps")) {
-            if (inspectProps(node[k])) return null;
+            if (inspectProps(rec[k])) return null;
           } else if (k.startsWith("__reactFiber")) {
-            let cur = node[k];
+            let cur = rec[k];
             for (let step = 0; cur && step < 80; step++, cur = cur.return) {
               if (visitedFibers.has(cur)) break;
               visitedFibers.add(cur);
-              if (cur.stateNode && typeof cur.stateNode === "object" && cur.stateNode.nodeType === 1) {
-                if (crossesSubagentBoundary(cur.stateNode, resolvedMainCol)) break;
+              const sn = cur.stateNode;
+              if (sn && typeof sn === "object" && sn.nodeType === 1) {
+                if (crossesSubagentBoundary(sn, resolvedMainCol)) break;
               }
               if (inspectProps(cur.memoizedProps)) return null;
             }
           }
         }
-      } catch {}
+      } catch {
+      }
     }
-
     return parentMismatch ? null : bestId;
   }
-
   function extractEnvironmentIdFromRouteHint(rawHint) {
     const src = String(rawHint || "");
-    const clean = (src.includes("#") ? src.slice(src.lastIndexOf("#") + 1) : src).split(/[?#]/, 1)[0];
+    const clean = (src.includes("#") ? src.slice(src.lastIndexOf("#") + 1) : src).split(/[?#]/, 1)[0] || "";
     if (!clean) return "";
     const envMatch = clean.match(/^\/?_t3_env_\/([^/?#]+)(?:[/?#]|$)/i);
-    if (envMatch) {
-      try { return decodeURIComponent(envMatch[1]).trim(); } catch { return envMatch[1].trim(); }
+    if (envMatch && envMatch[1]) {
+      try {
+        return decodeURIComponent(envMatch[1]).trim();
+      } catch {
+        return envMatch[1].trim();
+      }
     }
     const uuidMatch = clean.match(/^\/?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^/?#]+)(?:[/?#]|$)/i);
-    if (uuidMatch) {
-      try { return decodeURIComponent(uuidMatch[1]).trim(); } catch { return uuidMatch[1].trim(); }
+    if (uuidMatch && uuidMatch[1]) {
+      try {
+        return decodeURIComponent(uuidMatch[1]).trim();
+      } catch {
+        return uuidMatch[1].trim();
+      }
     }
     return "";
   }
-
   function isRemoteMainSession() {
     if (latestStats?.isRemote === true || latestStats?.telemetrySource === "remote-projection") return true;
     const localEnv = typeof hudLocalQuotaEnvironmentId === "string" ? hudLocalQuotaEnvironmentId.trim().toLowerCase() : "";
@@ -5514,29 +5383,28 @@
     try {
       const liveEnv = typeof readLiveT3State === "function" ? String(readLiveT3State()?.environmentId || "").trim().toLowerCase() : "";
       if (liveEnv && localEnv && liveEnv !== localEnv) return true;
-    } catch {}
+    } catch {
+    }
     return false;
   }
-
   function isConfirmedLocalMainSession() {
     if (isRemoteMainSession()) return false;
     const localEnv = typeof hudLocalQuotaEnvironmentId === "string" ? hudLocalQuotaEnvironmentId.trim().toLowerCase() : "";
     let routeEnv = "";
     try {
       routeEnv = typeof getRouteHint === "function" ? extractEnvironmentIdFromRouteHint(getRouteHint()).toLowerCase() : "";
-    } catch {}
+    } catch {
+    }
     let liveEnv = "";
     try {
       liveEnv = typeof readLiveT3State === "function" ? String(readLiveT3State()?.environmentId || "").trim().toLowerCase() : "";
-    } catch {}
+    } catch {
+    }
     const statsConfirmedLocal = Boolean(
-      latestStats?.ok === true &&
-      latestStats.isRemote !== true &&
-      latestStats.telemetrySource !== "remote-projection"
+      latestStats?.ok === true && latestStats.isRemote !== true && latestStats.telemetrySource !== "remote-projection"
     );
     const hasRemoteProjectionEvidence = Boolean(
-      lastRemotePayload &&
-      (!localEnv || !lastRemotePayload.environmentId || String(lastRemotePayload.environmentId).trim().toLowerCase() !== localEnv)
+      lastRemotePayload && (!localEnv || !lastRemotePayload.environmentId || String(lastRemotePayload.environmentId).trim().toLowerCase() !== localEnv)
     );
     if (localEnv) {
       if (routeEnv && routeEnv !== localEnv) return false;
@@ -5549,24 +5417,22 @@
     }
     return !hasRemoteProjectionEvidence;
   }
-
   function getMainThreadIdForSubagentGuard() {
     const fromStats = typeof latestStats?.threadId === "string" ? latestStats.threadId.trim() : "";
     if (fromStats && fromStats !== "__NEW__" && !fromStats.startsWith("__ROUTE_")) return fromStats;
     try {
-      const fromHint = typeof extractLastThreadIdFromHint === "function" && typeof getRouteHint === "function"
-        ? extractLastThreadIdFromHint(getRouteHint())
-        : null;
+      const fromHint = typeof extractLastThreadIdFromHint === "function" && typeof getRouteHint === "function" ? extractLastThreadIdFromHint(getRouteHint()) : null;
       if (typeof fromHint === "string" && fromHint && fromHint !== "__NEW__" && !fromHint.startsWith("__ROUTE_")) {
         return fromHint.trim();
       }
-    } catch {}
+    } catch {
+    }
     return "";
   }
-
   function normalizeSubagentBoard(rawRes, expectedChildThreadId) {
-    if (!rawRes || typeof rawRes !== "object" || rawRes.ok === false || rawRes.success === false) return null;
-    let board = rawRes.data ?? rawRes.result ?? rawRes;
+    const env = rawRes && typeof rawRes === "object" ? rawRes : null;
+    if (!env || env.ok === false || env.success === false) return null;
+    let board = env.data ?? env.result ?? env;
     if (board && typeof board === "object" && board.board && typeof board.board === "object") {
       board = board.board;
     }
@@ -5579,17 +5445,13 @@
     const rawSteps = Array.isArray(board.steps) ? board.steps : [];
     const steps = [];
     for (let i = 0; i < rawSteps.length; i++) {
-      let st = rawSteps[i];
-      if (typeof st === "string") st = { text: st };
-      if (!st || typeof st !== "object") continue;
+      const item = rawSteps[i];
+      const st = typeof item === "string" ? { text: item } : item && typeof item === "object" ? item : null;
+      if (!st) continue;
       const text = String(st.text || st.title || st.content || st.step || "").trim();
       if (!text) continue;
       const rawStatus = String(st.status || st.state || (st.completed ? "completed" : "pending")).toLowerCase().trim().replace(/_/g, "-");
-      const status = /^(completed|done|success|succeeded)$/.test(rawStatus)
-        ? "completed"
-        : /^(in-progress|running|active|started)$/.test(rawStatus)
-          ? "in-progress"
-          : "pending";
+      const status = /^(completed|done|success|succeeded)$/.test(rawStatus) ? "completed" : /^(in-progress|running|active|started)$/.test(rawStatus) ? "in-progress" : "pending";
       steps.push({ id: String(st.id ?? i), text, status });
     }
     const planMarkdown = typeof board.planMarkdown === "string" ? board.planMarkdown.trim() : "";
@@ -5603,19 +5465,22 @@
       planMarkdown,
       completed,
       total,
-      done,
+      done
     };
   }
 
+  // src/renderer/subagent-pane-render.ts
   function computeSubagentBarLayout(subShell, subSurface) {
     if (!subShell || !subSurface) return null;
     let sRect = null;
-    try { sRect = subSurface.getBoundingClientRect?.() || null; } catch {}
+    try {
+      sRect = subSurface.getBoundingClientRect?.() || null;
+    } catch {
+    }
     if (!sRect || !(sRect.width >= 180 && sRect.height >= 28)) return null;
     const footer = subShell.querySelector?.('[data-chat-composer-footer="true"]') || null;
-    const model = subShell.querySelector?.('[data-chat-provider-model-picker]') || null;
-    const attach = (footer || subShell).querySelector?.("svg.lucide-paperclip")?.closest?.("button") ||
-      subShell.querySelector?.('button[aria-label="Attach files"]') || null;
+    const model = subShell.querySelector?.("[data-chat-provider-model-picker]") || null;
+    const attach = (footer || subShell).querySelector?.("svg.lucide-paperclip")?.closest?.("button") || subShell.querySelector?.('button[aria-label="Attach files"]') || null;
     const modelRect = visibleHudRect(model);
     const attachRect = visibleHudRect(attach);
     const footerRect = visibleHudRect(footer);
@@ -5625,7 +5490,7 @@
       top: sRect.bottom - 34,
       bottom: sRect.bottom,
       width: sRect.width,
-      height: 34,
+      height: 34
     };
     const footerObstacles = collectHudLayoutObstacles(
       footer || subShell,
@@ -5633,34 +5498,20 @@
       rowRect,
       [attach, model]
     );
-    const leftBound = attachRect && attachRect.right < sRect.right - 40
-      ? attachRect.right + 5
-      : sRect.left + 8;
-    const rightBound = modelRect && modelRect.left > leftBound
-      ? modelRect.left - 6
-      : sRect.right - 8;
+    const leftBound = attachRect && attachRect.right < sRect.right - 40 ? attachRect.right + 5 : sRect.left + 8;
+    const rightBound = modelRect && modelRect.left > leftBound ? modelRect.left - 6 : sRect.right - 8;
     if (rightBound - leftBound < 42) return null;
-    const gaps = hudFreeIntervals(leftBound, rightBound, footerObstacles)
-      .filter((gap) => gap.right - gap.left >= 42)
-      .sort((a, b) => (b.right - b.left) - (a.right - a.left));
+    const gaps = hudFreeIntervals(leftBound, rightBound, footerObstacles).filter((gap2) => gap2.right - gap2.left >= 42).sort((a, b) => b.right - b.left - (a.right - a.left));
     if (!gaps.length) return null;
     const gap = gaps[0];
-    const top = modelRect
-      ? modelRect.top + (modelRect.height - 27) / 2
-      : attachRect
-        ? attachRect.top + (attachRect.height - 27) / 2
-        : sRect.bottom - 27 - 6;
+    const top = modelRect ? modelRect.top + (modelRect.height - 27) / 2 : attachRect ? attachRect.top + (attachRect.height - 27) / 2 : sRect.bottom - 27 - 6;
     return { left: gap.left, top, width: gap.right - gap.left };
   }
-
   function fitSubagentStatsBar(element, layout) {
     if (!element || !layout) return null;
     const available = layout.left + layout.width - Math.round(layout.left);
     if (available < 42) return null;
-    // Drop $cost first, then tok, then cache so narrow panes keep speed/cache without colliding with the model picker.
-    const metrics = ["cost", "tokens", "cache"]
-      .map((key) => element.querySelector?.(`[data-hud-metric="${key}"]`))
-      .filter(Boolean);
+    const metrics = ["cost", "tokens", "cache"].map((key) => element.querySelector?.(`[data-hud-metric="${key}"]`)).filter((m) => Boolean(m));
     const hideMetric = (metric, hidden) => {
       metric.classList.toggle("is-overflow-hidden", hidden);
       metric.previousElementSibling?.classList.toggle("is-overflow-hidden", hidden);
@@ -5682,28 +5533,13 @@
     }
     return null;
   }
-
   function renderSubagentBar(stats) {
     if (!subBar) return;
     const validTps = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
     const isRunning = Boolean(stats?.ok && (stats.isRunning || stats.taskRuntime?.isRunning));
-    const nextDotClass = !stats?.ok
-      ? "t3-hud-dot"
-      : isRunning
-        ? "t3-hud-dot running"
-        : "t3-hud-dot ready";
-
-    const rawTps = stats?.ok
-      ? (validTps(stats.speed?.prevDecodeTps)
-          ? stats.speed.prevDecodeTps
-          : validTps(stats.speed?.lastDecodeTps)
-            ? stats.speed.lastDecodeTps
-            : validTps(stats.speed?.tokPerSec)
-              ? stats.speed.tokPerSec
-              : null)
-      : null;
+    const nextDotClass = !stats?.ok ? "t3-hud-dot" : isRunning ? "t3-hud-dot running" : "t3-hud-dot ready";
+    const rawTps = stats?.ok ? validTps(stats.speed?.prevDecodeTps) ? stats.speed.prevDecodeTps : validTps(stats.speed?.lastDecodeTps) ? stats.speed.lastDecodeTps : validTps(stats.speed?.tokPerSec) ? stats.speed.tokPerSec : null : null;
     const nextSpeed = rawTps != null ? `${rawTps.toFixed(1)} tok/s` : "-- tok/s";
-
     let nextCacheLabel = t("cache");
     let nextCache = "--%";
     let nextTokens = "0 tok";
@@ -5717,7 +5553,6 @@
       const costVal = stats.cost?.sessionUsd ?? stats.cost?.withSubagentsUsd;
       nextCost = formatUsd(costVal);
     }
-
     const sig = `${nextDotClass}|${nextSpeed}|${nextCacheLabel}|${nextCache}|${nextTokens}|${nextCost}|${hudLang}`;
     if (sig !== subPaneLastBarSig) {
       subPaneLastBarSig = sig;
@@ -5729,7 +5564,6 @@
       if (subCostEl) subCostEl.textContent = nextCost;
     }
   }
-
   function buildSubagentPlanBoardHtml(board) {
     if (!board) return "";
     const isEn = hudLang === "en";
@@ -5751,17 +5585,14 @@
         summaryHtml = `<div class="t3-sub-plan-summary"><strong>${escapeHtml(stepLbl)}</strong><span>${escapeHtml(compLbl)}</span></div>`;
       }
     }
-    const bodyHtml = steps.length > 0
-      ? `<ol class="t3-sub-plan-steps">${steps.map((s) => {
-          const stClass = s.status === "completed" ? "completed" : s.status === "in-progress" ? "in-progress" : "pending";
-          const glyph = stClass === "completed" ? "✓" : stClass === "in-progress" ? "•" : "";
-          return `<li class="t3-sub-plan-step is-${stClass}"><span class="t3-sub-plan-step-icon" aria-hidden="true">${glyph}</span><span class="t3-sub-plan-step-text">${escapeHtml(s.text)}</span></li>`;
-        }).join("")}</ol>`
-      : `<div class="t3-sub-plan-doc">${escapeHtml(String(board.planMarkdown || "").slice(0, 1800))}</div>`;
+    const bodyHtml = steps.length > 0 ? `<ol class="t3-sub-plan-steps">${steps.map((s) => {
+      const stClass = s.status === "completed" ? "completed" : s.status === "in-progress" ? "in-progress" : "pending";
+      const glyph = stClass === "completed" ? "✓" : stClass === "in-progress" ? "•" : "";
+      return `<li class="t3-sub-plan-step is-${stClass}"><span class="t3-sub-plan-step-icon" aria-hidden="true">${glyph}</span><span class="t3-sub-plan-step-text">${escapeHtml(s.text)}</span></li>`;
+    }).join("")}</ol>` : `<div class="t3-sub-plan-doc">${escapeHtml(String(board.planMarkdown || "").slice(0, 1800))}</div>`;
     const regionLabel = isEn ? "Subagent plan progress" : "子智能体计划进度";
     return `<div class="t3-sub-plan-popover" role="region" aria-label="${escapeHtml(regionLabel)}">${summaryHtml}${bodyHtml}</div>`;
   }
-
   function positionSubagentPlanBoard() {
     if (!subPlanBoard || !subPlanHandle || !subPaneBoard || !subPanePlanOpen) return;
     subPlanBoard.hidden = false;
@@ -5784,7 +5615,6 @@
     subPlanBoard.style.top = `${top}px`;
     subPlanBoard.style.bottom = "auto";
   }
-
   function renderSubagentPlanUi(subSurface) {
     if (!subPlanDock || !subPlanHandle || !subPlanBoard) return;
     const board = subPaneBoard;
@@ -5800,14 +5630,10 @@
       return;
     }
     const isEn = hudLang === "en";
-    const statusText = board.total > 0
-      ? (board.done ? (isEn ? "Done" : "已完成") : (isEn ? "Pending" : "待处理"))
-      : (isEn ? "Plan" : "计划");
+    const statusText = board.total > 0 ? board.done ? isEn ? "Done" : "已完成" : isEn ? "Pending" : "待处理" : isEn ? "Plan" : "计划";
     const countHtml = board.total > 0 ? `<span class="t3-sub-plan-count">${board.completed}/${board.total}</span>` : "";
     const pillHtml = `<span class="t3-sub-plan-indicator" aria-hidden="true"><span class="t3-sub-plan-icon">${SUB_PLAN_LIST_CHECKS_ICON}</span><span class="t3-sub-plan-status">${escapeHtml(statusText)}</span>${countHtml}</span>`;
-    const ariaLabel = board.total > 0
-      ? (isEn ? `Subagent plan: ${statusText} ${board.completed}/${board.total}` : `子智能体计划：${statusText} ${board.completed}/${board.total}`)
-      : (isEn ? "View subagent plan" : "查看子智能体计划");
+    const ariaLabel = board.total > 0 ? isEn ? `Subagent plan: ${statusText} ${board.completed}/${board.total}` : `子智能体计划：${statusText} ${board.completed}/${board.total}` : isEn ? "View subagent plan" : "查看子智能体计划";
     const pillSig = `${pillHtml}\0${ariaLabel}`;
     if (pillSig !== subPaneLastPlanPillSig) {
       subPaneLastPlanPillSig = pillSig;
@@ -5815,7 +5641,6 @@
       subPlanHandle.setAttribute?.("aria-label", ariaLabel);
       subPlanHandle.title = ariaLabel;
     }
-
     const sRect = subSurface.getBoundingClientRect?.();
     if (!sRect || !(sRect.width >= 180 && sRect.height >= 28)) {
       subPlanDock.hidden = true;
@@ -5833,7 +5658,6 @@
     subPlanDock.hidden = false;
     subPlanHandle.hidden = false;
     subPlanHandle.setAttribute?.("aria-expanded", String(Boolean(subPanePlanOpen)));
-
     if (subPanePlanOpen) {
       const boardHtml = buildSubagentPlanBoardHtml(board);
       if (boardHtml !== subPaneLastPlanBoardSig) {
@@ -5845,7 +5669,6 @@
       subPlanBoard.hidden = true;
     }
   }
-
   function clearSubagentTimers() {
     if (subPanePollTimer != null) {
       if (typeof clearTimeout === "function") clearTimeout(subPanePollTimer);
@@ -5856,9 +5679,8 @@
       subPanePlanHideTimer = null;
     }
   }
-
   function resetSubagentPaneState(hideDom = true) {
-    subPaneReqSeq += 1;
+    subPaneReqSeq = subPaneReqSeq + 1;
     clearSubagentTimers();
     subPaneInFlight = false;
     subPaneThreadId = null;
@@ -5885,85 +5707,91 @@
       }
     }
   }
-
   function setSubagentPlanOpen(open, pinned = false) {
-    subPanePlanOpen = Boolean(open) && Boolean(subPaneBoard);
-    subPanePlanPinned = subPanePlanOpen && Boolean(pinned);
-    if (!subPanePlanOpen) subPanePlanHovering = false;
+    const nextOpen = Boolean(open) && Boolean(subPaneBoard);
+    subPanePlanOpen = nextOpen;
+    subPanePlanPinned = nextOpen && Boolean(pinned);
+    if (!nextOpen) subPanePlanHovering = false;
     renderSubagentPlanUi(subPaneActiveSurface);
   }
-
   function scheduleSubagentPlanClose() {
     if (subPanePlanHideTimer != null && typeof clearTimeout === "function") {
       clearTimeout(subPanePlanHideTimer);
     }
     if (typeof setTimeout !== "function") return;
-    subPanePlanHideTimer = setTimeout(() => {
-      subPanePlanHideTimer = null;
-      if (!subPanePlanPinned && !subPanePlanHovering) {
-        setSubagentPlanOpen(false, false);
-      }
-    }, 120);
+    subPanePlanHideTimer = 
+      setTimeout(() => {
+        subPanePlanHideTimer = null;
+        if (!subPanePlanPinned && !subPanePlanHovering) {
+          setSubagentPlanOpen(false, false);
+        }
+      }, 120)
+    ;
   }
-
   function scheduleSubagentPoll() {
     if (subPanePollTimer != null && typeof clearTimeout === "function") {
       clearTimeout(subPanePollTimer);
       subPanePollTimer = null;
     }
-    if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || !subPaneThreadId || !isConfirmedLocalMainSession()) return;
+    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !subPaneThreadId || !isConfirmedLocalMainSession()) {
+      return;
+    }
     if (typeof setTimeout !== "function") return;
     const expectedTid = subPaneThreadId;
     const isRunning = Boolean(subPaneStats?.ok && (subPaneStats.isRunning || subPaneStats.taskRuntime?.isRunning));
-    const delay = isRunning ? 1500 : 4000;
-    subPanePollTimer = setTimeout(() => {
-      subPanePollTimer = null;
-      if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || subPaneThreadId !== expectedTid) return;
-      if (!isConfirmedLocalMainSession()) {
-        resetSubagentPaneState(true);
-        return;
-      }
-      const mainTid = getMainThreadIdForSubagentGuard();
-      const liveShell = findSubagentComposerShell(null, null, mainTid);
-      if (!liveShell) {
-        resetSubagentPaneState(true);
-        return;
-      }
-      const liveTid = resolveSubagentThreadId(liveShell, mainTid);
-      if (!liveTid) {
-        resetSubagentPaneState(true);
-        return;
-      }
-      if (!sameSubagentThreadId(liveTid, expectedTid)) {
-        syncSubagentPane();
-        return;
-      }
-      subPaneActiveShell = liveShell;
-      subPaneActiveSurface = findSubagentComposerSurface(liveShell);
-      fetchSubagentPaneData(expectedTid);
-    }, delay);
+    const delay = isRunning ? 1500 : 4e3;
+    subPanePollTimer = 
+      setTimeout(() => {
+        subPanePollTimer = null;
+        if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || subPaneThreadId !== expectedTid) {
+          return;
+        }
+        if (!isConfirmedLocalMainSession()) {
+          resetSubagentPaneState(true);
+          return;
+        }
+        const mainTid = getMainThreadIdForSubagentGuard();
+        const liveShell = findSubagentComposerShell(null, null, mainTid);
+        if (!liveShell) {
+          resetSubagentPaneState(true);
+          return;
+        }
+        const liveTid = resolveSubagentThreadId(liveShell, mainTid);
+        if (!liveTid) {
+          resetSubagentPaneState(true);
+          return;
+        }
+        if (!sameSubagentThreadId(liveTid, expectedTid)) {
+          syncSubagentPane();
+          return;
+        }
+        subPaneActiveShell = liveShell;
+        subPaneActiveSurface = findSubagentComposerSurface(liveShell);
+        void fetchSubagentPaneData(expectedTid);
+      }, delay)
+    ;
   }
-
   async function fetchSubagentPaneData(childThreadId) {
-    if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || !childThreadId || !isConfirmedLocalMainSession()) return;
+    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !childThreadId || !isConfirmedLocalMainSession()) {
+      return;
+    }
     if (subPanePollTimer != null && typeof clearTimeout === "function") {
       clearTimeout(subPanePollTimer);
       subPanePollTimer = null;
     }
-    const reqSeq = ++subPaneReqSeq;
+    const reqSeq = subPaneReqSeq + 1;
+    subPaneReqSeq = reqSeq;
     const reqRoute = typeof getRouteHint === "function" ? getRouteHint() : "";
     const reqMainTid = getMainThreadIdForSubagentGuard();
     subPaneInFlight = true;
     try {
       const [statsRes, boardRes] = await Promise.all([
-        Promise.resolve()
-          .then(() => callBackend("getThreadStats", childThreadId))
-          .catch(() => null),
-        Promise.resolve()
-          .then(() => callBackend("getGitGraph", "__HUB_RPC__", "board:get", { threadId: childThreadId, strictThreadMatch: true }))
-          .catch(() => null),
+        Promise.resolve().then(() => callBackend("getThreadStats", childThreadId)).catch(() => null),
+        Promise.resolve().then(() => callBackend("getGitGraph", "__HUB_RPC__", "board:get", { threadId: childThreadId, strictThreadMatch: true })).catch(() => null)
       ]);
-      if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || reqSeq !== subPaneReqSeq || subPaneThreadId !== childThreadId) return;
+      if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || reqSeq !== subPaneReqSeq || subPaneThreadId !== childThreadId) {
+        return;
+      }
       if (!isConfirmedLocalMainSession()) {
         resetSubagentPaneState(true);
         return;
@@ -6017,10 +5845,9 @@
       if (reqSeq === subPaneReqSeq) subPaneInFlight = false;
     }
   }
-
   function syncSubagentPane(mainShell = null, mainCol = null) {
-    if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || !isConfirmedLocalMainSession()) {
-      if (subPaneThreadId !== null || (subBar && !subBar.classList.contains("is-hidden"))) {
+    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !isConfirmedLocalMainSession()) {
+      if (subPaneThreadId !== null || subBar && !subBar.classList.contains("is-hidden")) {
         resetSubagentPaneState(true);
       }
       return null;
@@ -6028,7 +5855,7 @@
     const mainTid = getMainThreadIdForSubagentGuard();
     const subShell = findSubagentComposerShell(mainShell, mainCol, mainTid);
     if (!subShell) {
-      if (subPaneThreadId !== null || (subBar && !subBar.classList.contains("is-hidden"))) {
+      if (subPaneThreadId !== null || subBar && !subBar.classList.contains("is-hidden")) {
         resetSubagentPaneState(true);
       }
       return null;
@@ -6047,9 +5874,9 @@
       renderSubagentBar(null);
       renderSubagentPlanUi(null);
       const initialBarLayout = computeSubagentBarLayout(subShell, subSurface);
-      const fitted = fitSubagentStatsBar(subBar, initialBarLayout);
-      if (subBar) placeHudElement(subBar, fitted);
-      fetchSubagentPaneData(childThreadId);
+      const fitted2 = fitSubagentStatsBar(subBar, initialBarLayout);
+      if (subBar) placeHudElement(subBar, fitted2);
+      void fetchSubagentPaneData(childThreadId);
       return subShell;
     }
     subPaneActiveShell = subShell;
@@ -6064,8 +5891,7 @@
     }
     return subShell;
   }
-
-  let unbindSubagentPlanEvents = null;
+  var unbindSubagentPlanEvents = null;
   function bindSubagentPlanEvents() {
     if (unbindSubagentPlanEvents) unbindSubagentPlanEvents();
     if (!subPlanHandle || !subPlanBoard) return;
@@ -6078,7 +5904,8 @@
       setSubagentPlanOpen(true, subPanePlanPinned);
     };
     const onHandleLeave = (e) => {
-      if (e?.relatedTarget && (subPlanHandle.contains?.(e.relatedTarget) || subPlanBoard.contains?.(e.relatedTarget))) return;
+      const rel = e?.relatedTarget;
+      if (rel && (subPlanHandle.contains?.(rel) || subPlanBoard.contains?.(rel))) return;
       subPanePlanHovering = false;
       scheduleSubagentPlanClose();
     };
@@ -6100,13 +5927,15 @@
       subPanePlanHovering = true;
     };
     const onBoardLeave = (e) => {
-      if (e?.relatedTarget && (subPlanHandle.contains?.(e.relatedTarget) || subPlanBoard.contains?.(e.relatedTarget))) return;
+      const rel = e?.relatedTarget;
+      if (rel && (subPlanHandle.contains?.(rel) || subPlanBoard.contains?.(rel))) return;
       subPanePlanHovering = false;
       scheduleSubagentPlanClose();
     };
     const onDocPointerDown = (e) => {
       if (!subPanePlanOpen) return;
-      if (subPlanHandle.contains?.(e.target) || subPlanBoard.contains?.(e.target)) return;
+      const target = e.target;
+      if (target && (subPlanHandle.contains?.(target) || subPlanBoard.contains?.(target))) return;
       setSubagentPlanOpen(false, false);
     };
     subPlanHandle.addEventListener("mouseenter", onHandleEnter);
@@ -6132,15 +5961,15 @@
   }
   // --- End subagent split-pane HUD ---
 
-  // Draggable floating drawer support
-  let cleanupDragListeners = null;
+  // src/renderer/context-live.ts
+  var cleanupDragListeners = null;
   (() => {
     const handle = document.getElementById("t3-git-drag-handle");
+    if (!handle) return;
     let startX = 0;
     let startY = 0;
     let origLeft = 0;
     let origTop = 0;
-
     function onPointerMove(e) {
       const rect = drawer.getBoundingClientRect();
       const nextLeft = Math.max(8, Math.min(window.innerWidth - rect.width - 8, origLeft + (e.clientX - startX)));
@@ -6150,16 +5979,15 @@
       drawer.style.top = `${nextTop}px`;
       drawer.style.right = "auto";
     }
-
     function stopDrag() {
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", stopDrag);
       window.removeEventListener("pointercancel", stopDrag);
       cleanupDragListeners = null;
     }
-
     handle.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("button, input")) return;
+      const target = e.target;
+      if (e.button !== 0 || target?.closest("button, input")) return;
       hideGitStatPopover();
       const rect = drawer.getBoundingClientRect();
       startX = e.clientX;
@@ -6174,8 +6002,6 @@
       e.preventDefault();
     });
   })();
-
-  // Live reader of T3's in-memory usageLimits, contextWindow, AND active composer model picker!
   function readLiveT3State() {
     let usage = null;
     let contextWindow = null;
@@ -6183,31 +6009,26 @@
     let selectedProvider = null;
     let environmentId = null;
     try {
-      // Keep the raw draft ID even though the telemetry route collapses
-      // unpromoted drafts to __NEW__. Only this draft can supply its environment.
-      const location = typeof window !== "undefined" ? window.location : null;
-      const raw = (typeof getRouterPathname === "function" ? getRouterPathname(findTanStackRouter()) : "") ||
-        location?.hash?.replace(/^#/, "") || location?.pathname || "";
-      const parts = raw.split(/[?#]/, 1)[0].split("/").filter(Boolean);
-      const scoped = parts[0] === "_t3_env_" && (parts.length === 3 || (parts.length === 4 && parts[2] === "draft"));
-      if (parts[0] === "_t3_env_" && !scoped) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
-      const native = parts.length === 2 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(parts[0]);
-      const routeEnv = scoped || native ? decodeURIComponent(parts[scoped ? 1 : 0]) : "";
+      const loc = typeof window !== "undefined" ? window.location : null;
+      const raw = (typeof getRouterPathname === "function" ? getRouterPathname(findTanStackRouter()) : "") || loc?.hash?.replace(/^#/, "") || loc?.pathname || "";
+      const parts = (raw.split(/[?#]/, 1)[0] || "").split("/").filter(Boolean);
+      const firstPart = parts[0] || "";
+      const scoped = firstPart === "_t3_env_" && (parts.length === 3 || parts.length === 4 && parts[2] === "draft");
+      if (firstPart === "_t3_env_" && !scoped) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
+      const native = parts.length === 2 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(firstPart);
+      const routeEnv = scoped || native ? decodeURIComponent(parts[scoped ? 1 : 0] || "") : "";
       const routeParts = scoped ? parts.slice(2) : parts;
       const isDraft = routeParts[0]?.toLowerCase() === "draft";
       const draftId = isDraft && routeParts[1] ? decodeURIComponent(routeParts[1]) : "";
-      const isLauncher = Boolean(raw) && (!parts.length || (/^new$/i.test(parts[0]) && parts.length === 1));
-      const threadId = isDraft || isLauncher ? "" : scoped || native ? decodeURIComponent(parts.at(-1)) :
-        parts.length === 1 && typeof extractLastThreadIdFromHint === "function" ? extractLastThreadIdFromHint(raw) : "";
+      const isLauncher = Boolean(raw) && (!parts.length || /^new$/i.test(firstPart) && parts.length === 1);
+      const threadId = isDraft || isLauncher ? "" : scoped || native ? decodeURIComponent(parts.at(-1) || "") : parts.length === 1 && typeof extractLastThreadIdFromHint === "function" ? extractLastThreadIdFromHint(raw) || "" : "";
       const explicitDraft = scoped && isDraft;
       let needsOwner = Boolean(routeEnv || isDraft || isLauncher || threadId);
       environmentId = routeEnv || (isDraft || isLauncher ? null : "");
       const header = document.querySelector?.("header[data-chat-header]");
       const rootEl = document.getElementById("root");
       if (!rootEl) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
-      const fk = Object.keys(rootEl).find(
-        (k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber")
-      );
+      const fk = Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
       if (!fk) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
       let entry = rootEl[fk];
       const ancestors = new Set();
@@ -6215,38 +6036,40 @@
         ancestors.add(entry);
         entry = entry.return;
       }
-      if (entry?.return && !entry.stateNode?.current) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
+      if (entry?.return && !entry.stateNode?.current) {
+        return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
+      }
       const stack = [entry?.stateNode?.current || entry?.current || entry];
       const seen = new Set();
-      while (stack.length && seen.size < 20000) {
+      while (stack.length && seen.size < 2e4) {
         const f = stack.pop();
         if (!f || seen.has(f)) continue;
         seen.add(f);
         const p = f.memoizedProps;
         if (p) {
-          const scopeMatches = threadId ? p.isServerThread === true && p.threadId === threadId :
-            draftId ? p.draftId === draftId :
-            explicitDraft || isLauncher ? p.isServerThread === false : !isDraft;
-          const ownerMatches = (!routeEnv || p.environmentId === routeEnv) &&
-            scopeMatches && (!header || !p.anchor || p.anchor.current === header);
+          const scopeMatches = threadId ? p.isServerThread === true && p.threadId === threadId : draftId ? p.draftId === draftId : explicitDraft || isLauncher ? p.isServerThread === false : !isDraft;
+          const pAnchor = p.anchor;
+          const ownerMatches = (!routeEnv || p.environmentId === routeEnv) && scopeMatches && (!header || !pAnchor || pAnchor.current === header);
           if (!usage && ownerMatches && typeof p.isServerThread === "boolean") {
             environmentId = routeEnv || (typeof p.environmentId === "string" ? p.environmentId : "");
             needsOwner = false;
           }
-          if (!usage && ownerMatches && p.usage && !needsOwner &&
-              (Array.isArray(p.usage.providers) || Array.isArray(p.usage.sources) || Array.isArray(p.usage.usageLimitSources))) {
-            usage = p.usage;
+          const pUsage = p.usage;
+          if (!usage && ownerMatches && pUsage && !needsOwner && (Array.isArray(pUsage.providers) || Array.isArray(pUsage.sources) || Array.isArray(pUsage.usageLimitSources))) {
+            usage = pUsage;
           }
-          const matchesSelection = p.isServerThread === undefined || ownerMatches;
-          if (!contextWindow && matchesSelection && typeof p.contextWindow?.usedTokens === "number") {
-            contextWindow = p.contextWindow;
+          const matchesSelection = p.isServerThread === void 0 || ownerMatches;
+          const pCtxWin = p.contextWindow;
+          if (!contextWindow && matchesSelection && typeof pCtxWin?.usedTokens === "number") {
+            contextWindow = pCtxWin;
           }
+          const pModelSel = p.modelSelection;
           if (!selectedModel && matchesSelection && typeof p.selectedModel === "string") {
             selectedModel = p.selectedModel;
-            selectedProvider = p.selectedProvider || selectedProvider;
-          } else if (!selectedModel && matchesSelection && typeof p.modelSelection?.model === "string") {
-            selectedModel = p.modelSelection.model;
-            selectedProvider = p.modelSelection.instanceId || p.modelSelection.provider || selectedProvider;
+            selectedProvider = (typeof p.selectedProvider === "string" ? p.selectedProvider : null) || selectedProvider;
+          } else if (!selectedModel && matchesSelection && typeof pModelSel?.model === "string") {
+            selectedModel = pModelSel.model;
+            selectedProvider = (typeof pModelSel.instanceId === "string" ? pModelSel.instanceId : typeof pModelSel.provider === "string" ? pModelSel.provider : null) || selectedProvider;
           }
         }
         if (usage && selectedModel && (contextWindow || usage.contextWindow)) break;
@@ -6258,45 +6081,39 @@
         selectedProvider = null;
         contextWindow = null;
       }
-      // A promoted draft can keep its raw URL after its draft Fiber unmounts.
-      // Recover only the environment proven by that draft's promotion.
       if (environmentId === null && draftId && typeof getRouteHint === "function") {
         const promotedEnv = /^\/_t3_env_\/([^/]+)\/[^/]+$/.exec(getRouteHint())?.[1];
         if (promotedEnv) environmentId = decodeURIComponent(promotedEnv);
       }
       selectedModel ||= typeof usage?.model === "string" ? usage.model : null;
       selectedProvider ||= typeof usage?.providerInstanceId === "string" ? usage.providerInstanceId : null;
-    } catch {}
-    finally {
-      if (typeof refreshStats === "function") refreshStats._observeSelection?.({ selectedProvider, selectedModel });
+    } catch {
+    } finally {
+      if (typeof refreshStats === "function") {
+        refreshStats._observeSelection?.({ usage, contextWindow, selectedModel, selectedProvider, environmentId });
+      }
     }
     return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
   }
-
   function formatResetShort(isoStr) {
     if (!isoStr) return "";
     const ms = Date.parse(isoStr) - Date.now();
     if (!Number.isFinite(ms) || ms <= 0) return "";
-    const mins = Math.round(ms / 60000);
+    const mins = Math.round(ms / 6e4);
     if (mins < 60) return `${mins}m`;
     const hrs = Math.floor(mins / 60);
     if (hrs < 48) {
       const remM = mins % 60;
       return remM > 0 && hrs < 12 ? `${hrs}h${remM}m` : `${hrs}h`;
     }
-    return `${(ms / 86400000).toFixed(1)}d`;
+    return `${(ms / 864e5).toFixed(1)}d`;
   }
-
-  function contextTone(pct) {
-    return pct >= 90 ? "err" : pct >= 75 ? "warn" : pct >= 50 ? "mid" : "ok";
+  function contextColor(_pct) {
+    return "var(--hud-fg)";
   }
-
-  // Context, cache, running state and Git stay monochrome. Only quota carries semantic color.
-  function contextColor() { return "var(--hud-fg)"; }
   function isValidHudCacheRate(rate) {
     return typeof rate === "number" && Number.isFinite(rate) && rate >= 0 && rate <= 1;
   }
-
   function resolveHudCacheDisplay(stats) {
     if (!stats?.ok || stats.nonThreadRoute === "new") return { kind: "unknown", rate: null };
     const prevTurnRate = stats.cache?.prevTurnRate;
@@ -6307,32 +6124,36 @@
     if (sessionRate != null) return isValidHudCacheRate(sessionRate) ? { kind: "session", rate: sessionRate } : { kind: "unknown", rate: null };
     return { kind: "unknown", rate: null };
   }
-
   function refreshHudStatsPopover(popoverElement, mode, activeElement, renderStats) {
     if (mode !== "stats" || !popoverElement?.classList?.contains("visible")) return false;
     if (typeof renderStats !== "function") return false;
     const selector = activeElement?.tagName === "A" ? "a" : "button";
-    const controls = popoverElement.contains?.(activeElement)
-      ? Array.from(popoverElement.querySelectorAll?.(selector) || [])
-      : [];
-    const focusIndex = controls.indexOf(activeElement);
+    const controls = activeElement && popoverElement.contains?.(activeElement) ? Array.from(popoverElement.querySelectorAll?.(selector) || []) : [];
+    const focusIndex = activeElement ? controls.indexOf(activeElement) : -1;
     const scrollTop = popoverElement.scrollTop;
     renderStats();
     popoverElement.scrollTop = scrollTop;
     if (focusIndex >= 0) {
       const nextControl = popoverElement.querySelectorAll?.(selector)?.[focusIndex];
-      try { nextControl?.focus?.({ preventScroll: true }); }
-      catch { try { nextControl?.focus?.(); } catch {} }
+      try {
+        nextControl?.focus?.({ preventScroll: true });
+      } catch {
+        try {
+          nextControl?.focus?.();
+        } catch {
+        }
+      }
     }
     return true;
   }
+  function cacheColor(_rate) {
+    return "var(--hud-fg)";
+  }
 
-  function cacheColor() { return "var(--hud-fg)"; }
-
+  // src/renderer/quota-compute.ts
   const quotaBurnSamples = new Map();
-  const QUOTA_BURN_WINDOW_MS = 60 * 60 * 1000;
-  const QUOTA_BURN_MIN_SPAN_MS = 5 * 60 * 1000;
-
+  var QUOTA_BURN_WINDOW_MS = 60 * 60 * 1e3;
+  var QUOTA_BURN_MIN_SPAN_MS = 5 * 60 * 1e3;
   function recordQuotaBurnEstimate(sampleKey, usedPercent, nowMs = Date.now()) {
     if (!sampleKey || typeof usedPercent !== "number" || !Number.isFinite(usedPercent)) return { burnShort: null, justReset: false };
     const clamped = Math.max(0, Math.min(100, usedPercent));
@@ -6347,7 +6168,7 @@
       justReset = true;
       list.length = 0;
     }
-    if (!prev || nowMs - prev.ts >= 30_000 || Math.abs(clamped - prev.usedPercent) >= 0.5) {
+    if (!prev || nowMs - prev.ts >= 3e4 || Math.abs(clamped - prev.usedPercent) >= 0.5) {
       list.push({ ts: nowMs, usedPercent: clamped });
     }
     const cutoff = nowMs - QUOTA_BURN_WINDOW_MS;
@@ -6361,7 +6182,7 @@
     if (spanMs < QUOTA_BURN_MIN_SPAN_MS || deltaUsed < 0.5) return { burnShort: null, justReset };
     const remaining = Math.max(0, 100 - clamped);
     if (remaining <= 0) return { burnShort: "0m", justReset };
-    const ratePerHour = deltaUsed / (spanMs / 3_600_000);
+    const ratePerHour = deltaUsed / (spanMs / 36e5);
     if (!Number.isFinite(ratePerHour) || ratePerHour <= 0) return { burnShort: null, justReset };
     const hoursLeft = remaining / ratePerHour;
     let burnShort = null;
@@ -6371,58 +6192,51 @@
     else if (hoursLeft < 24 * 14) burnShort = `~${(hoursLeft / 24).toFixed(1)}d`;
     return { burnShort, justReset };
   }
-
   function selectHudFiveHourWindow(windows) {
     return windows.find((w) => {
-      // T3's native usage contract reports the authoritative duration in minutes.
-      // A generic Session label alone does not establish a five-hour window.
       if (w.windowDurationMins != null) return w.windowDurationMins === 300;
       return /(?:^|[^\d])(?:5\s*[-_ ]?\s*(?:h|hours?|小时)|five\s*[-_ ]?\s*hours?)(?:$|[^a-z])/i.test(`${w.kind || ""} ${w.id || ""} ${w.label || ""}`);
     }) || null;
   }
-
   function mergeUsageLimitProviders(providers, sources, externalProviders = []) {
     const providerKey = (provider) => String(provider?.instanceId || provider?.providerInstanceId || provider?.driver || "").toLowerCase();
     const driverKey = (provider) => String(provider?.driver || "").toLowerCase();
     const timestamp = (value) => value == null ? null : toEpochMs(value);
     const agyPool = (text) => /claude|gpt|3p/i.test(text) ? "Claude" : /gemini/i.test(text) ? "Gemini" : "";
-    const windowKey = (window, pool) => {
-      const duration = window.windowDurationMins;
-      let id = String(window.id || window.label || window.kind || "").trim().toLowerCase();
+    const windowKey = (win, pool) => {
+      const duration = win.windowDurationMins;
+      let id = String(win.id || win.label || win.kind || "").trim().toLowerCase();
       if (pool) id = id.replace(/^(?:gemini|gem|claude|gpt|3p)[\s_-]+/, "");
       id = id.replace(/[\s_-]+/g, "");
       if (/^(?:wk|week|weekly)$/.test(id)) id = "weekly";
-      if (/^(?:5h|5hour|fivehour)$/.test(id) || (id === "session" && duration === 300)) id = "5h";
-      const standardDuration = id === "5h" ? 300 : id === "weekly" || window.kind === "weekly" ? 10080 : null;
+      if (/^(?:5h|5hour|fivehour)$/.test(id) || id === "session" && duration === 300) id = "5h";
+      const standardDuration = id === "5h" ? 300 : id === "weekly" || win.kind === "weekly" ? 10080 : null;
       return JSON.stringify([pool, id, duration === standardDuration ? null : duration ?? null]);
     };
     const byInstance = new Map();
     const add = (provider, accountPool = "") => {
       const key = providerKey(provider);
       if (!key) return;
-      const windows = Array.isArray(provider.usageLimits?.windows) ? provider.usageLimits.windows.filter((window) =>
-        Number.isFinite(window?.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100) : [];
+      const windows = Array.isArray(provider.usageLimits?.windows) ? provider.usageLimits.windows.filter((win) => Number.isFinite(win?.usedPercent) && win.usedPercent >= 0 && win.usedPercent <= 100) : [];
       const checkedAt = timestamp(provider.usageLimits?.checkedAt ?? provider.checkedAt) ?? 0;
-      const entry = byInstance.get(key) || { windows: new Map() };
-      if (!entry.provider || (windows.length && (!entry.windows.size || checkedAt > entry.checkedAt))) {
+      const entry = byInstance.get(key) || { checkedAt: 0, windows: new Map() };
+      if (!entry.provider || windows.length && (!entry.windows.size || checkedAt > entry.checkedAt)) {
         const instanceId = provider.instanceId || provider.providerInstanceId || entry.provider?.instanceId || provider.driver;
         entry.provider = { ...entry.provider, ...provider, instanceId };
         entry.checkedAt = checkedAt;
       }
       byInstance.set(key, entry);
-
       const isAgy = driverKey(entry.provider) === "antigravity";
-      for (const window of windows) {
-        const windowPool = isAgy ? agyPool(`${window.id || ""} ${window.label || ""}`) : "";
+      for (const win of windows) {
+        const windowPool = isAgy ? agyPool(`${win.id || ""} ${win.label || ""}`) : "";
         const pool = windowPool || accountPool;
-        const id = windowKey(window, pool || (isAgy ? "Gemini" : ""));
+        const id = windowKey(win, pool || (isAgy ? "Gemini" : ""));
         const previous = entry.windows.get(id);
-        const sampleTime = timestamp(window.checkedAt) ?? checkedAt;
+        const sampleTime = timestamp(win.checkedAt) ?? checkedAt;
         if (previous && sampleTime <= previous.checkedAt) continue;
-
-        let sample = window;
+        let sample = win;
         if (!windowPool && accountPool) {
-          sample = { ...sample, label: `${accountPool} · ${window.label || window.id || window.kind || "Quota"}` };
+          sample = { ...sample, label: `${accountPool} · ${win.label || win.id || win.kind || "Quota"}` };
         }
         const priorDuration = previous?.window.windowDurationMins;
         if (sample.windowDurationMins == null && priorDuration != null) {
@@ -6436,19 +6250,25 @@
       if (!Array.isArray(usageLimits?.windows) || !usageLimits.windows.length) return;
       const instanceId = account.providerInstanceId || account.instanceId;
       const driver = driverKey(account);
-      const existing = byInstance.get(String(instanceId || account.id || "").toLowerCase())?.provider ||
-        (!instanceId && driver ? [...byInstance.values()].find((entry) => driverKey(entry.provider) === driver)?.provider : null);
-      const resolvedDriver = existing?.driver || account.driver || instanceId;
-      const accountPool = String(resolvedDriver || "").toLowerCase() === "antigravity" ?
-        agyPool(account.label || "") || agyPool(account.id || "") : "";
-      add({
-        instanceId: instanceId || existing?.instanceId || driver || account.id,
-        driver: resolvedDriver,
-        displayName: existing?.displayName || account.displayName || (accountPool ? undefined : account.label),
-        usageLimits: { ...usageLimits, checkedAt: usageLimits.checkedAt ?? account.checkedAt ?? source.checkedAt },
-      }, accountPool);
+      const existing = byInstance.get(String(instanceId || account.id || "").toLowerCase())?.provider || (!instanceId && driver ? [...byInstance.values()].find((entry) => driverKey(entry.provider) === driver)?.provider : null);
+      const resolvedDriver = String(existing?.driver || account.driver || instanceId || "");
+      const accountPool = resolvedDriver.toLowerCase() === "antigravity" ? agyPool(String(account.label || "")) || agyPool(String(account.id || "")) : "";
+      add(
+        {
+          instanceId: String(instanceId || existing?.instanceId || driver || account.id || ""),
+          driver: resolvedDriver,
+          displayName: existing?.displayName || (typeof account.displayName === "string" ? account.displayName : void 0) || (accountPool ? void 0 : typeof account.label === "string" ? account.label : void 0),
+          usageLimits: {
+            ...usageLimits,
+            windows: usageLimits.windows,
+            checkedAt: usageLimits.checkedAt ?? account.checkedAt ?? source.checkedAt
+          }
+        },
+        accountPool
+      );
     };
-    for (const source of sources) {
+    for (const rawSource of sources) {
+      const source = rawSource && typeof rawSource === "object" ? rawSource : null;
       if (!source) continue;
       if (source.kind === "http" && Array.isArray(source.quotaAccounts)) {
         for (const account of source.quotaAccounts) {
@@ -6463,45 +6283,38 @@
     }
     for (const provider of externalProviders) {
       const key = providerKey(provider);
-      if (!key || [...byInstance].some(([id, entry]) => entry.windows.size &&
-          (id === key || (key.includes("devin") && id.includes("devin"))))) continue;
+      if (!key || [...byInstance].some(([id, entry]) => entry.windows.size && (id === key || key.includes("devin") && id.includes("devin")))) {
+        continue;
+      }
       add(provider);
     }
-    return [...byInstance.values()].filter((entry) => entry.windows.size).map(({ provider, windows }) => ({
+    return [...byInstance.values()].filter((entry) => Boolean(entry.provider) && entry.windows.size > 0).map(({ provider, windows }) => ({
       ...provider,
-      usageLimits: { ...provider.usageLimits, windows: [...windows.values()].map((sample) => sample.window) },
+      usageLimits: { ...provider.usageLimits, windows: [...windows.values()].map((sample) => sample.window) }
     }));
   }
-
-  const hudQuotaSnapshots = new Map();
-  const HUD_QUOTA_SNAPSHOT_TTL_MS = 30 * 60_000;
-
+  var hudQuotaSnapshots = new Map();
+  var HUD_QUOTA_SNAPSHOT_TTL_MS = 30 * 6e4;
   function hudUsageSources(usage) {
     if (Array.isArray(usage?.sources) && usage.sources.length) return usage.sources;
     return Array.isArray(usage?.usageLimitSources) ? usage.usageLimitSources : [];
   }
-
   function readHudQuotaProviders(usage, environmentId, localEnvironmentId, externalProviders, now = Date.now(), remoteExternalProviders = []) {
     if (environmentId === null) return [];
     const providers = Array.isArray(usage?.providers) ? usage.providers : [];
     const sources = hudUsageSources(usage);
-    // Legacy usage without a reported environment can render its current
-    // observations; only an explicit environment key can use the cache.
-    if (environmentId === undefined) return mergeUsageLimitProviders(providers, sources, externalProviders);
-    const local = !environmentId || (typeof localEnvironmentId === "string" && localEnvironmentId.length > 0 && environmentId.toLowerCase() === localEnvironmentId.toLowerCase());
+    if (environmentId === void 0) return mergeUsageLimitProviders(providers, sources, externalProviders);
+    const local = !environmentId || typeof localEnvironmentId === "string" && localEnvironmentId.length > 0 && environmentId.toLowerCase() === localEnvironmentId.toLowerCase();
     const key = environmentId || localEnvironmentId || "";
     for (const [id, snapshot] of hudQuotaSnapshots) {
       if (now - snapshot.observedAt >= HUD_QUOTA_SNAPSHOT_TTL_MS) hudQuotaSnapshots.delete(id);
     }
-    // A verified local UUID and a legacy unscoped local route use one bucket.
     const unscoped = hudQuotaSnapshots.get("");
     if (localEnvironmentId && unscoped) {
       const scoped = hudQuotaSnapshots.get(localEnvironmentId);
       if (!scoped || unscoped.observedAt > scoped.observedAt) hudQuotaSnapshots.set(localEnvironmentId, unscoped);
       hudQuotaSnapshots.delete("");
     }
-    // Only remember native data here. External quota belongs to the local host
-    // and follows its existing refresh policy independently of the chat.
     const merged = mergeUsageLimitProviders(providers, sources);
     if (merged.length) hudQuotaSnapshots.set(key, { observedAt: now, providers: merged });
     const current = merged.length ? merged : hudQuotaSnapshots.get(key)?.providers || [];
@@ -6510,47 +6323,23 @@
       const nativeHasAgy = current.some(
         (p) => String(p?.driver || "").toLowerCase() === "antigravity" && Array.isArray(p?.usageLimits?.windows) && p.usageLimits.windows.length > 0
       );
-      const eligibleRemote = nativeHasAgy
-        ? remoteExternalProviders.filter((p) => String(p?.driver || "").toLowerCase() !== "antigravity")
-        : remoteExternalProviders;
+      const eligibleRemote = nativeHasAgy ? remoteExternalProviders.filter((p) => String(p?.driver || "").toLowerCase() !== "antigravity") : remoteExternalProviders;
       return eligibleRemote.length ? mergeUsageLimitProviders(current, [], eligibleRemote) : current;
     }
     if (!Array.isArray(externalProviders) || !externalProviders.length) return current;
-    const eligible = environmentId ? externalProviders :
-      externalProviders.filter(provider => String(provider?.driver || "").toLowerCase() !== "antigravity");
+    const eligible = environmentId ? externalProviders : externalProviders.filter((provider) => String(provider?.driver || "").toLowerCase() !== "antigravity");
     return mergeUsageLimitProviders(current, [], eligible);
   }
-
   function computeQuotaAndContext(stats) {
     const { usage: live, contextWindow: liveCtx, selectedModel, selectedProvider, environmentId } = readLiveT3State();
     const rawLiveContext = live?.contextWindow ?? liveCtx ?? null;
-    const activeProviderRaw = (
-      selectedProvider ||
-      live?.providerInstanceId ||
-      stats?.provider ||
-      ""
-    ).toLowerCase();
+    const activeProviderRaw = (selectedProvider || live?.providerInstanceId || stats?.provider || "").toLowerCase();
     const rawLiveCtxDrv = String(rawLiveContext?.driver || "").toLowerCase();
     const rawLiveCtxInst = String(rawLiveContext?.providerInstanceId || rawLiveContext?.provider || "").toLowerCase();
-    const liveCtxProvider = (
-      (rawLiveCtxDrv === "acpregistry" && rawLiveCtxInst.startsWith("acpregistry_") ? rawLiveCtxInst : "") ||
-      rawLiveCtxDrv ||
-      rawLiveCtxInst ||
-      (live?.contextWindow ? String(live?.providerInstanceId || live?.provider || "").toLowerCase() : "") ||
-      ""
-    );
-    const liveCtxMatches = !activeProviderRaw || rawLiveCtxInst === activeProviderRaw || (liveCtxProvider
-      ? (liveCtxProvider === activeProviderRaw ||
-         (liveCtxProvider === "acpregistry" && activeProviderRaw.startsWith("acpregistry_")) ||
-         (activeProviderRaw === "acpregistry" && liveCtxProvider.startsWith("acpregistry_")))
-      : !selectedProvider);
-    const liveContext = rawLiveContext && liveCtxMatches
-      ? rawLiveContext
-      : null;
-    // Prefer live composer-selected model so switching Gemini <-> Opus/Sonnet updates 周余 immediately!
+    const liveCtxProvider = (rawLiveCtxDrv === "acpregistry" && rawLiveCtxInst.startsWith("acpregistry_") ? rawLiveCtxInst : "") || rawLiveCtxDrv || rawLiveCtxInst || (live?.contextWindow ? String(live?.providerInstanceId || live?.provider || "").toLowerCase() : "") || "";
+    const liveCtxMatches = !activeProviderRaw || rawLiveCtxInst === activeProviderRaw || (liveCtxProvider ? liveCtxProvider === activeProviderRaw || liveCtxProvider === "acpregistry" && activeProviderRaw.startsWith("acpregistry_") || activeProviderRaw === "acpregistry" && liveCtxProvider.startsWith("acpregistry_") : !selectedProvider);
+    const liveContext = rawLiveContext && liveCtxMatches ? rawLiveContext : null;
     const activeModelRaw = (selectedModel || stats?.model || "").toLowerCase();
-
-    // Antigravity live contextWindow carries the same 1+cache double-count.
     const dedupeLiveAgy = (usedTokens, displayRate) => {
       const rate = Number(displayRate);
       if (activeProviderRaw === "antigravity" && Number.isFinite(rate)) {
@@ -6566,9 +6355,8 @@
       if (!stats?.nonThreadRoute && stats?.tokens?.contextUsed == null && liveContext && liveContext.usedTokens > 0) {
         ctxUsed = dedupeLiveAgy(liveContext.usedTokens, stats?.cache?.displayRate);
         ctxMax = stats?.tokens?.contextMax ?? liveContext.maxTokens ?? null;
-        ctxMaxSource = stats?.tokens?.contextMaxSource || (liveContext.maxTokens > 0 ? "reported" : null);
-        ctxPct =
-          ctxUsed != null && ctxMax > 0 ? Math.max(0, Math.min(100, (ctxUsed / ctxMax) * 100)) : null;
+        ctxMaxSource = stats?.tokens?.contextMaxSource || (liveContext.maxTokens && liveContext.maxTokens > 0 ? "reported" : null);
+        ctxPct = ctxUsed != null && ctxMax != null && ctxMax > 0 ? Math.max(0, Math.min(100, ctxUsed / ctxMax * 100)) : null;
       } else {
         ctxUsed = 0;
         ctxMax = stats?.tokens?.contextMax ?? null;
@@ -6577,33 +6365,19 @@
       }
     } else {
       const rawUsed = stats?.tokens?.contextUsed ?? liveContext?.usedTokens ?? null;
-      ctxUsed = rawUsed != null && stats?.tokens?.contextUsed == null
-        ? dedupeLiveAgy(rawUsed, stats?.cache?.displayRate)
-        : rawUsed;
+      ctxUsed = rawUsed != null && stats?.tokens?.contextUsed == null ? dedupeLiveAgy(rawUsed, stats?.cache?.displayRate) : rawUsed;
       ctxMax = stats?.tokens?.contextMax ?? liveContext?.maxTokens ?? null;
-      ctxMaxSource = stats?.tokens?.contextMaxSource || (liveContext?.maxTokens > 0 ? "reported" : null);
-      ctxPct =
-        ctxUsed != null && ctxMax > 0 ? Math.max(0, Math.min(100, (ctxUsed / ctxMax) * 100)) : null;
+      ctxMaxSource = stats?.tokens?.contextMaxSource || (liveContext?.maxTokens && liveContext.maxTokens > 0 ? "reported" : null);
+      ctxPct = ctxUsed != null && ctxMax != null && ctxMax > 0 ? Math.max(0, Math.min(100, ctxUsed / ctxMax * 100)) : null;
     }
-
     const extProviders = typeof externalQuotaProviders !== "undefined" && Array.isArray(externalQuotaProviders) ? externalQuotaProviders : [];
     const localEnvironmentId = typeof hudLocalQuotaEnvironmentId === "string" ? hudLocalQuotaEnvironmentId : "";
     const remoteExtProviders = typeof getValidRemoteExternalQuotas === "function" ? getValidRemoteExternalQuotas(environmentId) : [];
-    const mergedProviders = typeof readHudQuotaProviders === "function" ?
-      readHudQuotaProviders(live, environmentId, localEnvironmentId, extProviders, Date.now(), remoteExtProviders) : [];
-    const isLocalForManualAgy =
-      environmentId === undefined
-        ? true
-        : Boolean(
-            typeof environmentId === "string" &&
-            environmentId.length > 0 &&
-            localEnvironmentId &&
-            environmentId.toLowerCase() === localEnvironmentId.toLowerCase()
-          );
-    const isAgyWithWindows = (p) =>
-      String(p?.driver || "").toLowerCase() === "antigravity" &&
-      Array.isArray(p?.usageLimits?.windows) &&
-      p.usageLimits.windows.length > 0;
+    const mergedProviders = typeof readHudQuotaProviders === "function" ? readHudQuotaProviders(live, environmentId, localEnvironmentId, extProviders, Date.now(), remoteExtProviders) : [];
+    const isLocalForManualAgy = environmentId === void 0 ? true : Boolean(
+      typeof environmentId === "string" && environmentId.length > 0 && localEnvironmentId && environmentId.toLowerCase() === localEnvironmentId.toLowerCase()
+    );
+    const isAgyWithWindows = (p) => String(p?.driver || "").toLowerCase() === "antigravity" && Array.isArray(p?.usageLimits?.windows) && p.usageLimits.windows.length > 0;
     let nativeHasAgy = false;
     if (typeof mergeUsageLimitProviders === "function") {
       const nativeDirect = mergeUsageLimitProviders(
@@ -6612,7 +6386,7 @@
       );
       if (nativeDirect.some(isAgyWithWindows)) {
         nativeHasAgy = true;
-      } else if (environmentId !== undefined && environmentId !== null && typeof hudQuotaSnapshots !== "undefined") {
+      } else if (environmentId !== void 0 && environmentId !== null && typeof hudQuotaSnapshots !== "undefined") {
         const snapKey = environmentId || localEnvironmentId || "";
         const cachedNative = hudQuotaSnapshots.get(snapKey)?.providers;
         if (Array.isArray(cachedNative) && cachedNative.some(isAgyWithWindows)) {
@@ -6620,16 +6394,10 @@
         }
       }
     }
-    const manualState = typeof agyManualState === "object" && agyManualState
-      ? agyManualState
-      : { canProbe: false, cooldownUntil: null, latched: false, probing: false, lastError: null };
+    const manualState = typeof agyManualState === "object" && agyManualState ? agyManualState : { canProbe: false, cooldownUntil: null, latched: false, probing: false, lastError: null };
     const shouldShowManualPlaceholder = Boolean(
-      isLocalForManualAgy &&
-      !nativeHasAgy &&
-      manualState.canProbe === true &&
-      !mergedProviders.some(isAgyWithWindows)
+      isLocalForManualAgy && !nativeHasAgy && manualState.canProbe === true && !mergedProviders.some(isAgyWithWindows)
     );
-
     if (!mergedProviders.length && !shouldShowManualPlaceholder) {
       return {
         primaryWeekly: null,
@@ -6642,28 +6410,17 @@
         ctxMaxSource: ctxMaxSource || "unknown",
         ctxPct,
         activeModelRaw,
-        activeProviderRaw,
+        activeProviderRaw
       };
     }
-
-    const activeProv =
-      mergedProviders.find(
-        (p) => p.instanceId?.toLowerCase() === activeProviderRaw && p.usageLimits?.windows?.length
-      ) ||
-      mergedProviders.find(
-        (p) => p.driver?.toLowerCase() === activeProviderRaw && p.usageLimits?.windows?.length
-      ) ||
-      null;
-
+    const activeProv = mergedProviders.find((p) => p.instanceId?.toLowerCase() === activeProviderRaw && p.usageLimits?.windows?.length) || mergedProviders.find((p) => p.driver?.toLowerCase() === activeProviderRaw && p.usageLimits?.windows?.length) || null;
     const toWinItem = (w, prefix = "", burnScope = "") => {
       if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100) return null;
       const rem = Math.round(100 - w.usedPercent);
       const tone = rem >= 50 ? "ok" : rem >= 20 ? "mid" : "err";
       const reset = formatResetShort(w.resetsAt);
       const rawLbl = String(w.label || w.id || "Quota").replace(" (shared)", "");
-      const burnInfo = typeof recordQuotaBurnEstimate === "function" && burnScope
-        ? recordQuotaBurnEstimate(`${burnScope}:${w.id || ""}:${rawLbl}`, w.usedPercent)
-        : { burnShort: null, justReset: false };
+      const burnInfo = typeof recordQuotaBurnEstimate === "function" && burnScope ? recordQuotaBurnEstimate(`${burnScope}:${w.id || ""}:${rawLbl}`, w.usedPercent) : { burnShort: null, justReset: false };
       return {
         id: String(w.id || ""),
         kind: w.kind,
@@ -6673,31 +6430,27 @@
         tone,
         reset,
         burnShort: burnInfo.burnShort,
-        justReset: burnInfo.justReset,
+        justReset: burnInfo.justReset
       };
     };
-
     const quotaEnvironment = environmentId || localEnvironmentId;
     const activeScopeKey = activeProv ? `${quotaEnvironment}:${String(activeProv.instanceId || activeProv.driver || "active").toLowerCase()}` : "";
-    const currentWindows = (activeProv?.usageLimits?.windows || []).map((w) => toWinItem(w, "", activeScopeKey)).filter(Boolean);
-
+    const currentWindows = (activeProv?.usageLimits?.windows || []).map((w) => toWinItem(w, "", activeScopeKey)).filter((w) => Boolean(w));
     const isWeeklyWindow = (w) => w.kind === "weekly" || /weekly|周/i.test(String(w.label || ""));
     const isAgyClaudeWindow = (w) => /claude|gpt|3p/i.test(String(w.label || "")) || /claude|gpt|3p/i.test(String(w.id || ""));
     const isAgyGeminiWindow = (w) => /gemini/i.test(String(w.label || "")) || /gemini/i.test(String(w.id || ""));
-
     const isThirdPartyModel = /opus|sonnet|haiku|claude|gpt|o1\b|o3\b|o4\b/i.test(activeModelRaw);
     let primaryWeekly = null;
     const weeklyCandidates = currentWindows.filter(isWeeklyWindow);
     if (weeklyCandidates.length === 1) {
-      primaryWeekly = weeklyCandidates[0];
+      primaryWeekly = weeklyCandidates[0] || null;
     } else if (weeklyCandidates.length > 1) {
       if (isThirdPartyModel) {
-        primaryWeekly = weeklyCandidates.find(isAgyClaudeWindow) || weeklyCandidates[0];
+        primaryWeekly = weeklyCandidates.find(isAgyClaudeWindow) || weeklyCandidates[0] || null;
       } else {
-        primaryWeekly = weeklyCandidates.find(isAgyGeminiWindow) || weeklyCandidates[0];
+        primaryWeekly = weeklyCandidates.find(isAgyGeminiWindow) || weeklyCandidates[0] || null;
       }
     }
-
     const otherWindows = [];
     const providerQuotas = [];
     let activeQuotaRingId = "";
@@ -6711,7 +6464,7 @@
       opencode: "OpenCode",
       "opencode-go": "OpenCode Go",
       devin: "Devin",
-      acpregistry_devin: "Devin",
+      acpregistry_devin: "Devin"
     };
     const resolveLogoKey = (instanceId, driver) => {
       const idLow = String(instanceId || "").toLowerCase();
@@ -6736,7 +6489,7 @@
       const pName = typeof p.displayName === "string" && p.displayName.trim() ? p.displayName.trim() : resolveDisplayName(instanceId, driver);
       const logoKey = resolveLogoKey(instanceId, driver);
       const scopeKey = `${quotaEnvironment}:${instanceId.toLowerCase() || driver}`;
-      const windows = p === activeProv ? currentWindows : p.usageLimits.windows.map((w) => toWinItem(w, "", scopeKey)).filter(Boolean);
+      const windows = p === activeProv ? currentWindows : p.usageLimits.windows.map((w) => toWinItem(w, "", scopeKey)).filter((w) => Boolean(w));
       if (driver === "antigravity") {
         const claudePool = windows.filter(isAgyClaudeWindow);
         const geminiPool = windows.filter((w) => isAgyGeminiWindow(w) || !isAgyClaudeWindow(w));
@@ -6746,15 +6499,13 @@
         const claudeFive = selectHudFiveHourWindow(claudePool);
         const agyManualEligible = Boolean(isLocalForManualAgy && !nativeHasAgy);
         const agyCheckedAt = p.usageLimits?.checkedAt ?? p.checkedAt ?? null;
-        const agyManualMeta = agyManualEligible
-          ? {
-              manualProbeEligible: true,
-              checkedAt: agyCheckedAt,
-              cooldownUntil: manualState.cooldownUntil ?? null,
-              probing: Boolean(manualState.probing),
-              manualError: manualState.lastError || null,
-            }
-          : { manualProbeEligible: false };
+        const agyManualMeta = agyManualEligible ? {
+          manualProbeEligible: true,
+          checkedAt: agyCheckedAt,
+          cooldownUntil: manualState.cooldownUntil ?? null,
+          probing: Boolean(manualState.probing),
+          manualError: manualState.lastError || null
+        } : { manualProbeEligible: false };
         if (gemWeekly || gemFive) {
           providerQuotas.push({
             instanceId: claudePool.length ? `${instanceId}:gemini` : instanceId,
@@ -6764,7 +6515,7 @@
             name: claudePool.length ? `${pName} · Gemini` : pName,
             weekly: gemWeekly,
             fiveHour: gemFive,
-            ...agyManualMeta,
+            ...agyManualMeta
           });
         }
         if (claudeWeekly || claudeFive) {
@@ -6776,7 +6527,7 @@
             name: `${pName} · Claude`,
             weekly: claudeWeekly,
             fiveHour: claudeFive,
-            ...agyManualMeta,
+            ...agyManualMeta
           });
         }
         if (p === activeProv) {
@@ -6790,12 +6541,8 @@
           fiveHour = windows.find((w) => String(w.kind || "").toLowerCase() === "daily" || w.windowDurationMins === 1440) || null;
         }
         if (!weekly && !fiveHour && windows.length) {
-          const isExplicitBudgetWindow = (w) =>
-            ["monthly", "daily", "credits", "acu"].includes(String(w.kind || "").toLowerCase()) ||
-            /monthly|month|daily|acu|credit|月/i.test(`${w.id || ""} ${w.label || ""}`);
-          const budgetWindows = windows
-            .filter(isExplicitBudgetWindow)
-            .sort((a, b) => (Number(b.windowDurationMins) || 0) - (Number(a.windowDurationMins) || 0));
+          const isExplicitBudgetWindow = (w) => ["monthly", "daily", "credits", "acu"].includes(String(w.kind || "").toLowerCase()) || /monthly|month|daily|acu|credit|月/i.test(`${w.id || ""} ${w.label || ""}`);
+          const budgetWindows = windows.filter(isExplicitBudgetWindow).sort((a, b) => (Number(b.windowDurationMins) || 0) - (Number(a.windowDurationMins) || 0));
           weekly = budgetWindows[0] || null;
           fiveHour = budgetWindows[1] || null;
         }
@@ -6811,7 +6558,6 @@
         }
       }
     }
-
     const hasAgyRing = providerQuotas.some((q) => q.driver === "antigravity" || q.driver === "antigravity-claude");
     if (!hasAgyRing && isLocalForManualAgy && !nativeHasAgy && manualState.canProbe === true) {
       providerQuotas.push({
@@ -6827,13 +6573,12 @@
         checkedAt: null,
         cooldownUntil: manualState.cooldownUntil ?? null,
         probing: Boolean(manualState.probing),
-        manualError: manualState.lastError || null,
+        manualError: manualState.lastError || null
       });
       if (!activeQuotaRingId && activeProviderRaw === "antigravity") {
         activeQuotaRingId = "antigravity:manual";
       }
     }
-
     return {
       primaryWeekly,
       primaryFiveHour: selectHudFiveHourWindow(currentWindows),
@@ -6846,31 +6591,25 @@
       ctxMaxSource: ctxMaxSource || "unknown",
       ctxPct,
       activeModelRaw,
-      activeProviderRaw,
+      activeProviderRaw
     };
   }
-
   function renderQuotaRowsHtml(items) {
-    return items
-      .map((q) => {
-        const metaParts = [];
-        if (q.justReset) metaParts.push(hudLang === "zh" ? "已重置" : "reset");
-        else if (q.burnShort) metaParts.push(`${hudLang === "zh" ? "约" : ""}${q.burnShort}`);
-        if (q.reset) metaParts.push(q.reset);
-        const rstTxt = metaParts.length
-          ? ` <span style="color:var(--hud-muted);font-weight:400;font-size:10px">(${escapeHtml(metaParts.join(" · "))})</span>`
-          : "";
-        return `
+    return items.map((q) => {
+      const metaParts = [];
+      if (q.justReset) metaParts.push(hudLang === "zh" ? "已重置" : "reset");
+      else if (q.burnShort) metaParts.push(`${hudLang === "zh" ? "约" : ""}${q.burnShort}`);
+      if (q.reset) metaParts.push(q.reset);
+      const rstTxt = metaParts.length ? ` <span style="color:var(--hud-muted);font-weight:400;font-size:10px">(${escapeHtml(metaParts.join(" · "))})</span>` : "";
+      return `
           <div class="t3-quota-row">
             <span class="t3-quota-lbl" title="${escapeHtml(q.label)}">${escapeHtml(q.label)}</span>
             <div class="t3-quota-track"><div class="t3-quota-fill ${q.tone}" style="width:${q.remainingPct}%"></div></div>
             <span class="t3-quota-val ${q.tone}">${q.remainingPct}%${rstTxt}</span>
           </div>
         `;
-      })
-      .join("");
+    }).join("");
   }
-
   function formatContextPair(used, max) {
     if (hudLang === "en") {
       const u = formatCompactTokens(used);
@@ -6880,6 +6619,7 @@
     return `${formatWanTokens(used)} / ${formatWanTokens(max)}`;
   }
 
+  // src/renderer/update-popover.ts
   function updateLangSwitchButtons() {
     const lbl = langSwitchLabel();
     const titleZh = t("switchLanguage");
@@ -6894,7 +6634,6 @@
       b.textContent = lbl;
     });
   }
-
   function applyLangToDom() {
     if (cacheLblEl) cacheLblEl.textContent = t("cache");
     if (subCacheLblEl) subCacheLblEl.textContent = t("cache");
@@ -6918,7 +6657,12 @@
     const refresh = document.getElementById("t3-git-refresh");
     const close = document.getElementById("t3-git-close");
     const cclose = document.getElementById("t3-commit-close");
-    for (const [button, key] of [[refresh, "refreshGraph"], [close, "close"], [cclose, "collapse"]]) {
+    const pairs = [
+      [refresh, "refreshGraph"],
+      [close, "close"],
+      [cclose, "collapse"]
+    ];
+    for (const [button, key] of pairs) {
       if (button) {
         button.title = t(key);
         button.setAttribute("aria-label", t(key));
@@ -6926,29 +6670,26 @@
     }
     updateLangSwitchButtons();
   }
-
   function renderContextRingPopover() {
     const qInfo = computeQuotaAndContext(latestStats);
     const s = latestStats && latestStats.ok ? latestStats : null;
     const usedTxt = qInfo.ctxUsed != null ? formatContextPair(qInfo.ctxUsed, qInfo.ctxMax) : "0";
     const pctNum = qInfo.ctxPct != null ? qInfo.ctxPct : 0;
     const pctTxt = qInfo.ctxPct != null ? `${qInfo.ctxPct.toFixed(1)}%` : "0.0%";
-    const contextSourceKey = {
+    const sourceMap = {
       reported: "contextSourceReported",
       "local-catalog": "contextSourceLocalCatalog",
       estimated: "contextSourceEstimated",
-      unknown: "contextSourceUnknown",
-    }[qInfo.ctxMaxSource] || "contextSourceUnknown";
-    const contextCapacityText = qInfo.ctxMax != null
-      ? `${formatCompactTokens(qInfo.ctxMax)} · ${t(contextSourceKey)}`
-      : `-- · ${t("contextSourceUnknown")}`;
+      unknown: "contextSourceUnknown"
+    };
+    const contextSourceKey = sourceMap[qInfo.ctxMaxSource] || "contextSourceUnknown";
+    const contextCapacityText = qInfo.ctxMax != null ? `${formatCompactTokens(qInfo.ctxMax)} · ${t(contextSourceKey)}` : `-- · ${t("contextSourceUnknown")}`;
     const avgCacheRate = s?.cache.withSubagentsSessionRate ?? s?.cache.sessionRate;
     const avgCacheValid = isValidHudCacheRate(avgCacheRate);
     const compactUsedTxt = usedTxt.replace(/\s*\/\s*/, "/");
     const avgCacheTxt = s && avgCacheValid ? `${(avgCacheRate * 100).toFixed(1)}%` : "--";
     const cacheLbl = hudLang === "en" ? "Avg Cache Hit" : "平均缓存命中率";
     const capTitle = `${t("contextMaxLabel")}: ${contextCapacityText}`;
-
     popover.style.width = "232px";
     popover.innerHTML = `
       <div class="t3-ctx-heading" title="${escapeHtml(capTitle)}">
@@ -6964,19 +6705,17 @@
       </div>
     `;
   }
-
   function resolveModelAvgSpeed(stats, activeModelRaw) {
     if (!stats || !stats.speed) return null;
     const bm = stats.speed.byModel;
     const m = (activeModelRaw || stats.model || "").toLowerCase().trim().replace(/\s+/g, "-");
     if (bm && m) {
-      if (bm[m] != null) return bm[m];
+      if (bm[m] != null) return bm[m] ?? null;
       const hit = Object.keys(bm).find((k) => k === m || k.startsWith(m + "-") || m.startsWith(k + "-") || k.includes(m) || m.includes(k));
-      if (hit) return bm[hit];
+      if (hit) return bm[hit] ?? null;
     }
     return stats.speed.tokPerSec ?? stats.speed.lastDecodeTps ?? null;
   }
-
   function syncHudUpdateFooter() {
     const check = popover.querySelector('[data-t3-hud-update="check"]');
     if (!check) return;
@@ -6985,17 +6724,22 @@
     const releases = popover.querySelector("[data-t3-hud-update-release]");
     const { busy, availableVersion, installedVersion, recoverable, message } = hudUpdateState;
     check.setAttribute("aria-disabled", String(Boolean(busy)));
-    apply.setAttribute("aria-disabled", String(Boolean(busy)));
+    apply?.setAttribute("aria-disabled", String(Boolean(busy)));
     if (!availableVersion && document.activeElement === apply && popover.classList.contains("visible")) {
       check.focus({ preventScroll: true });
     }
-    apply.hidden = !availableVersion;
-    const applyLabel = recoverable ? "hudUpdateRecover" : "hudUpdateApply";
-    apply.textContent = availableVersion ? t(applyLabel).replace("{version}", `v${availableVersion}`) : "";
-    status.textContent = message ? t(message).replace("{version}", `v${installedVersion || ""}`) : "";
-    releases.hidden = message !== "hudUpdateUnsupported";
+    if (apply) {
+      apply.hidden = !availableVersion;
+      const applyLabel = recoverable ? "hudUpdateRecover" : "hudUpdateApply";
+      apply.textContent = availableVersion ? t(applyLabel).replace("{version}", `v${availableVersion}`) : "";
+    }
+    if (status) {
+      status.textContent = message ? t(message).replace("{version}", `v${installedVersion || ""}`) : "";
+    }
+    if (releases) {
+      releases.hidden = message !== "hudUpdateUnsupported";
+    }
   }
-
   function hudUpdateResult(result, expectedVersion, recovering) {
     if (result?.ok === true) {
       if (expectedVersion && result.currentVersion === expectedVersion) {
@@ -7006,36 +6750,39 @@
         if (result.status === "current") return { message: "hudUpdateCurrent" };
         if (result.status === "unsupported") return { message: "hudUpdateUnsupported" };
         const recoverable = result.status === "recoverable";
-        if ((recoverable || result.status === "available") && typeof result.availableVersion === "string" &&
-            /^(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})$/.test(result.availableVersion)) {
+        if ((recoverable || result.status === "available") && typeof result.availableVersion === "string" && /^(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})$/.test(result.availableVersion)) {
           return {
             message: recoverable ? "hudUpdateInterrupted" : "hudUpdateAvailable",
             availableVersion: result.availableVersion,
-            recoverable,
+            recoverable
           };
         }
       }
     }
     if (result?.ok === false) {
       switch (result.code) {
-        case "UPDATE_BUSY": return { message: "hudUpdateBusy" };
-        case "UPDATE_CHANGED": return { message: "hudUpdateChanged" };
-        case "UPDATE_INVALID": return { message: "hudUpdateInvalid" };
+        case "UPDATE_BUSY":
+          return { message: "hudUpdateBusy" };
+        case "UPDATE_CHANGED":
+          return { message: "hudUpdateChanged" };
+        case "UPDATE_INVALID":
+          return { message: "hudUpdateInvalid" };
         case "HUD_UNAVAILABLE":
-        case "UPDATE_UNAVAILABLE": return { message: "hudUpdateUnavailable" };
-        default: return { message: expectedVersion ? "hudUpdateFailed" : "hudUpdateCheckFailed" };
+        case "UPDATE_UNAVAILABLE":
+          return { message: "hudUpdateUnavailable" };
+        default:
+          return { message: expectedVersion ? "hudUpdateFailed" : "hudUpdateCheckFailed" };
       }
     }
     return { message: expectedVersion ? "hudUpdateUnconfirmed" : "hudUpdateCheckFailed" };
   }
-
   function emitHudUpdateState(detail) {
     if (typeof window.dispatchEvent !== "function" || typeof CustomEvent !== "function") return;
     try {
       window.dispatchEvent(new CustomEvent("t3-hud-update-state", { detail: { source: "renderer", ...detail } }));
-    } catch {}
+    } catch {
+    }
   }
-
   function onExternalHudUpdateState(event) {
     if (disposed) return;
     const detail = event?.detail;
@@ -7045,16 +6792,15 @@
       const applying = detail.busyKind === "apply" || recovering;
       hudUpdateState = {
         busy: true,
-        availableVersion: detail.availableVersion || undefined,
+        availableVersion: typeof detail.availableVersion === "string" ? detail.availableVersion || void 0 : void 0,
         recoverable: recovering,
-        message: applying ? (recovering ? "hudUpdateRecovering" : "hudUpdateApplying") : "hudUpdateChecking",
+        message: applying ? recovering ? "hudUpdateRecovering" : "hudUpdateApplying" : "hudUpdateChecking"
       };
       syncHudUpdateFooter();
       return;
     }
     const status = detail.status;
-    const semverOk = typeof detail.availableVersion === "string" &&
-      /^(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})$/.test(detail.availableVersion);
+    const semverOk = typeof detail.availableVersion === "string" && /^(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})$/.test(detail.availableVersion);
     if (status === "current") hudUpdateState = { message: "hudUpdateCurrent" };
     else if (status === "unsupported") hudUpdateState = { message: "hudUpdateUnsupported" };
     else if (status === "available" && semverOk) {
@@ -7062,52 +6808,62 @@
     } else if (status === "recoverable" && semverOk) {
       hudUpdateState = { message: "hudUpdateInterrupted", availableVersion: detail.availableVersion, recoverable: true };
     } else if (status === "updated") {
-      hudUpdateState = { message: "hudUpdateDone", installedVersion: detail.currentVersion || "" };
+      hudUpdateState = { message: "hudUpdateDone", installedVersion: typeof detail.currentVersion === "string" ? detail.currentVersion : "" };
     } else if (status === "recovered") {
       hudUpdateState = { message: "hudUpdateRecovered" };
     } else if (status === "error") {
       switch (detail.errorCode) {
-        case "UPDATE_BUSY": hudUpdateState = { message: "hudUpdateBusy" }; break;
-        case "UPDATE_CHANGED": hudUpdateState = { message: "hudUpdateChanged" }; break;
-        case "UPDATE_INVALID": hudUpdateState = { message: "hudUpdateInvalid" }; break;
+        case "UPDATE_BUSY":
+          hudUpdateState = { message: "hudUpdateBusy" };
+          break;
+        case "UPDATE_CHANGED":
+          hudUpdateState = { message: "hudUpdateChanged" };
+          break;
+        case "UPDATE_INVALID":
+          hudUpdateState = { message: "hudUpdateInvalid" };
+          break;
         case "HUD_UNAVAILABLE":
-        case "UPDATE_UNAVAILABLE": hudUpdateState = { message: "hudUpdateUnavailable" }; break;
-        default: hudUpdateState = { message: detail.failedAction === "apply" ? "hudUpdateFailed" : "hudUpdateCheckFailed" }; break;
+        case "UPDATE_UNAVAILABLE":
+          hudUpdateState = { message: "hudUpdateUnavailable" };
+          break;
+        default:
+          hudUpdateState = { message: detail.failedAction === "apply" ? "hudUpdateFailed" : "hudUpdateCheckFailed" };
+          break;
       }
     } else {
       return;
     }
     syncHudUpdateFooter();
   }
-
   async function onHudUpdateClick(event) {
-    const button = event.target.closest?.("[data-t3-hud-update]");
+    const target = event.target;
+    const button = target?.closest?.("[data-t3-hud-update]");
     if (!button || currentPopoverMode !== "stats" || !popover.classList.contains("visible")) return;
     event.stopPropagation();
     if (hudUpdateState.busy) return;
     const apply = button.getAttribute("data-t3-hud-update") === "apply";
     const expectedVersion = apply ? hudUpdateState.availableVersion : null;
     if (apply && !expectedVersion) return;
-    const recovering = apply && hudUpdateState.recoverable;
+    const recovering = Boolean(apply && hudUpdateState.recoverable);
     const applyMessage = recovering ? "hudUpdateRecovering" : "hudUpdateApplying";
     hudUpdateState = {
       busy: true,
       availableVersion: expectedVersion,
       recoverable: recovering,
-      message: apply ? applyMessage : "hudUpdateChecking",
+      message: apply ? applyMessage : "hudUpdateChecking"
     };
     syncHudUpdateFooter();
     emitHudUpdateState({
       busy: true,
-      busyKind: apply ? (recovering ? "recover" : "apply") : "check",
+      busyKind: apply ? recovering ? "recover" : "apply" : "check",
       availableVersion: expectedVersion || "",
-      currentVersion: window.__t3HudReleaseVersion || "",
+      currentVersion: window.__t3HudReleaseVersion || ""
     });
     const action = apply ? "hub:update:apply" : "hub:update:check";
     let next;
     let rawResult = null;
     try {
-      rawResult = await window.__t3HubRpc(action, apply ? { expectedVersion } : {});
+      rawResult = await window.__t3HubRpc?.(action, apply ? { expectedVersion } : {});
       next = hudUpdateResult(rawResult, expectedVersion, recovering);
     } catch {
       next = { message: apply ? "hudUpdateUnconfirmed" : "hudUpdateConnectionFailed" };
@@ -7133,10 +6889,9 @@
       availableVersion: next.availableVersion || (broadcastStatus === "unsupported" && typeof rawResult?.availableVersion === "string" ? rawResult.availableVersion : ""),
       releaseUrl: typeof rawResult?.releaseUrl === "string" ? rawResult.releaseUrl : "",
       errorCode: rawResult?.ok === false && typeof rawResult.code === "string" ? rawResult.code : "",
-      failedAction: apply ? "apply" : "check",
+      failedAction: apply ? "apply" : "check"
     });
   }
-
   function renderStatsPopover() {
     popover.style.width = "324px";
     const version = window.__t3HudReleaseVersion;
@@ -7162,24 +6917,12 @@
           </div>` : ""}
         </div>`;
     const qInfo = computeQuotaAndContext(latestStats);
-    const allQuotasHtml =
-      qInfo.currentWindows.length || qInfo.otherWindows.length
-        ? `
-          ${
-            qInfo.currentWindows.length
-              ? `<div class="t3-pop-sec-hdr"><span>${escapeHtml(t("currentEngineQuota"))}</span><span>${escapeHtml(t("resetIn"))}</span></div>
-                 ${renderQuotaRowsHtml(qInfo.currentWindows)}`
-              : ""
-          }
-          ${
-            qInfo.otherWindows.length
-              ? `<div class="t3-pop-sec-hdr"><span>${escapeHtml(t("otherEngineQuota"))}</span><span>${escapeHtml(t("remaining"))}</span></div>
-                 ${renderQuotaRowsHtml(qInfo.otherWindows)}`
-              : ""
-          }
-        `
-        : "";
-
+    const allQuotasHtml = qInfo.currentWindows.length || qInfo.otherWindows.length ? `
+          ${qInfo.currentWindows.length ? `<div class="t3-pop-sec-hdr"><span>${escapeHtml(t("currentEngineQuota"))}</span><span>${escapeHtml(t("resetIn"))}</span></div>
+                 ${renderQuotaRowsHtml(qInfo.currentWindows)}` : ""}
+          ${qInfo.otherWindows.length ? `<div class="t3-pop-sec-hdr"><span>${escapeHtml(t("otherEngineQuota"))}</span><span>${escapeHtml(t("remaining"))}</span></div>
+                 ${renderQuotaRowsHtml(qInfo.otherWindows)}` : ""}
+        ` : "";
     if (!latestStats || !latestStats.ok) {
       popover.innerHTML = `<div class="t3-pop-title"><span>${escapeHtml(t("newSessionTitle"))}</span><button class="t3-lang-switch" type="button">${escapeHtml(langSwitchLabel())}</button></div>
         <div style="color:var(--hud-muted)">${escapeHtml(t("newSessionDesc"))}</div>
@@ -7188,15 +6931,10 @@
       syncHudUpdateFooter();
       return;
     }
-
     const s = latestStats;
     const shownModel = qInfo.activeModelRaw || s.model;
     const providerBadge = [qInfo.activeProviderRaw || s.provider, shownModel].filter(Boolean).join(" · ") || t("unknownModel");
-    const ctxLine =
-      qInfo.ctxUsed != null
-        ? `${formatContextPair(qInfo.ctxUsed, qInfo.ctxMax)}${qInfo.ctxPct != null ? ` (${qInfo.ctxPct.toFixed(1)}%)` : ""}`
-        : "--";
-
+    const ctxLine = qInfo.ctxUsed != null ? `${formatContextPair(qInfo.ctxUsed, qInfo.ctxMax)}${qInfo.ctxPct != null ? ` (${qInfo.ctxPct.toFixed(1)}%)` : ""}` : "--";
     const cacheText = (rate) => isValidHudCacheRate(rate) ? `${(rate * 100).toFixed(1)}%` : "--";
     const cacheView = resolveHudCacheDisplay(s);
     const turnCacheRateValid = isValidHudCacheRate(s.cache?.turnRate);
@@ -7206,21 +6944,12 @@
     const mainSessionCache = cacheText(s.cache.mainSessionRate);
     const inclusiveSessionCache = cacheText(s.cache.withSubagentsSessionRate ?? s.cache.sessionRate);
     const avgSpeed = resolveModelAvgSpeed(s, qInfo.activeModelRaw);
-    const speedColor = (value) => value >= 150 ? "var(--hud-cyan)" : "var(--hud-fg)";
+    const speedColor = (value) => value != null && value >= 150 ? "var(--hud-cyan)" : "var(--hud-fg)";
     const formatSpeed = (value) => value != null ? `${value.toFixed(1)} tok/s` : "--";
-    const liveSpeedValue = liveStreamTps != null ? liveStreamTps : (Number.isFinite(Number(s.speed.currentTurnEstimateTps)) && Number(s.speed.currentTurnEstimateTps) > 0 ? Number(s.speed.currentTurnEstimateTps) : null);
-    const liveSpeedLine = liveSpeedValue != null
-      ? `<div class="t3-pop-row"><span>${escapeHtml(t("streamSpeed"))}</span><span style="color:var(--hud-blue)">≈${formatSpeed(liveSpeedValue)}</span></div>`
-      : "";
-    const e2eLine =
-      s.speed.e2eTokPerSec != null
-        ? `<div class="t3-pop-row"><span>${escapeHtml(t("e2eSpeed"))}</span><span>${s.speed.e2eTokPerSec.toFixed(1)} tok/s</span></div>`
-        : "";
-    const subTokLine =
-      s.cost.subagentCount > 0 && s.tokens.subagentTokens > 0
-        ? `<div class="t3-pop-row"><span>${escapeHtml(t("mainSubPrefix"))} (${escapeHtml(s.cost.subagentCount)})</span><span>${formatCompactTokens(s.tokens.mainTotal)} / +${formatCompactTokens(s.tokens.subagentTokens)}</span></div>`
-        : "";
-
+    const liveSpeedValue = liveStreamTps != null ? liveStreamTps : Number.isFinite(Number(s.speed.currentTurnEstimateTps)) && Number(s.speed.currentTurnEstimateTps) > 0 ? Number(s.speed.currentTurnEstimateTps) : null;
+    const liveSpeedLine = liveSpeedValue != null ? `<div class="t3-pop-row"><span>${escapeHtml(t("streamSpeed"))}</span><span style="color:var(--hud-blue)">≈${formatSpeed(liveSpeedValue)}</span></div>` : "";
+    const e2eLine = s.speed.e2eTokPerSec != null ? `<div class="t3-pop-row"><span>${escapeHtml(t("e2eSpeed"))}</span><span>${s.speed.e2eTokPerSec.toFixed(1)} tok/s</span></div>` : "";
+    const subTokLine = s.cost.subagentCount > 0 && s.tokens.subagentTokens > 0 ? `<div class="t3-pop-row"><span>${escapeHtml(t("mainSubPrefix"))} (${escapeHtml(s.cost.subagentCount)})</span><span>${formatCompactTokens(s.tokens.mainTotal)} / +${formatCompactTokens(s.tokens.subagentTokens)}</span></div>` : "";
     popover.innerHTML = `
       <div class="t3-pop-title">
         <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(s.title || t("untitled"))}</span>
@@ -7248,30 +6977,25 @@
       <div class="t3-pop-row" style="border-top:1px solid var(--hud-border);margin-top:4px;padding-top:4px">
         <span>${escapeHtml(t("mainSessionCost"))}</span><span>${formatUsd(s.cost.sessionUsd)}${s.cost.estimated ? escapeHtml(t("est")) : ""}</span>
       </div>
-      ${
-        s.cost.subagentCount > 0
-          ? `<div class="t3-pop-row"><span>${escapeHtml(t("subagents"))} (${escapeHtml(s.cost.subagentCount)})</span><span style="color:var(--hud-violet)">+${formatUsd(s.cost.subagentUsd)}</span></div>
-             <div class="t3-pop-row"><span>${escapeHtml(t("totalCost"))}</span><span style="font-weight:700">${formatUsd(s.cost.withSubagentsUsd)}</span></div>`
-          : ""
-      }
+      ${s.cost.subagentCount > 0 ? `<div class="t3-pop-row"><span>${escapeHtml(t("subagents"))} (${escapeHtml(s.cost.subagentCount)})</span><span style="color:var(--hud-violet)">+${formatUsd(s.cost.subagentUsd)}</span></div>
+             <div class="t3-pop-row"><span>${escapeHtml(t("totalCost"))}</span><span style="font-weight:700">${formatUsd(s.cost.withSubagentsUsd)}</span></div>` : ""}
       ${allQuotasHtml}
       ${versionHtml}
     `;
     syncHudUpdateFooter();
   }
 
+  // src/renderer/quota-popover.ts
   function renderQuotaRingCardHtml(provider) {
     if (!provider) {
       return `<div class="t3-qcard-hdr"><span class="t3-qcard-title">${escapeHtml(hudLang === "zh" ? "引擎额度" : "Provider Quota")}</span></div><div style="color:var(--hud-muted);font-size:11px">${escapeHtml(hudLang === "zh" ? "暂无额度数据" : "No quota data yet")}</div>`;
     }
     const nowMs = Date.now();
     const isProbing = provider.probing === true;
-    const cooldownUntil = typeof provider.cooldownUntil === "number" && Number.isFinite(provider.cooldownUntil)
-      ? provider.cooldownUntil
-      : null;
+    const cooldownUntil = typeof provider.cooldownUntil === "number" && Number.isFinite(provider.cooldownUntil) ? provider.cooldownUntil : null;
     const cooldownRemainingMs = cooldownUntil != null ? cooldownUntil - nowMs : 0;
     const isCoolingDown = !isProbing && cooldownRemainingMs > 0;
-    const cooldownMins = isCoolingDown ? Math.max(1, Math.ceil(cooldownRemainingMs / 60_000)) : 0;
+    const cooldownMins = isCoolingDown ? Math.max(1, Math.ceil(cooldownRemainingMs / 6e4)) : 0;
     const probeDisabled = isProbing || isCoolingDown;
     const renderManualErrorHtml = (err) => {
       if (!err || typeof err !== "object") return "";
@@ -7283,17 +7007,10 @@
       return `<div class="t3-qcard-manual-error" role="alert">${codeBadge}${msgSpan}</div>`;
     };
     const manualErrorHtml = renderManualErrorHtml(provider.manualError);
-
     if (provider.manualPlaceholder) {
       const badgeText = hudLang === "zh" ? "仅手动查询" : "Manual Only";
-      const hintText = hudLang === "zh"
-        ? "已关闭后台自动轮询，点击下方按钮手动调用一次官方 /usage 查询当前额度"
-        : "Background polling is off. Click below to run one official /usage check for current quota.";
-      const btnText = isProbing
-        ? (hudLang === "zh" ? "查询中…" : "Checking…")
-        : isCoolingDown
-          ? (hudLang === "zh" ? `${cooldownMins} 分钟后可刷` : `Retry in ${cooldownMins}m`)
-          : (hudLang === "zh" ? "手动查询额度" : "Check Quota");
+      const hintText = hudLang === "zh" ? "已关闭后台自动轮询，点击下方按钮手动调用一次官方 /usage 查询当前额度" : "Background polling is off. Click below to run one official /usage check for current quota.";
+      const btnText = isProbing ? hudLang === "zh" ? "查询中…" : "Checking…" : isCoolingDown ? hudLang === "zh" ? `${cooldownMins} 分钟后可刷` : `Retry in ${cooldownMins}m` : hudLang === "zh" ? "手动查询额度" : "Check Quota";
       return `
         <div class="t3-qcard-hdr">
           <span class="t3-qcard-title">Antigravity</span>
@@ -7306,22 +7023,10 @@
         </div>
       `;
     }
-
     const isDualClaude = provider.logoKey === "antigravity-claude" || provider.driver === "antigravity-claude";
     const isAgyGemini = provider.instanceId === `${provider.providerInstanceId || "antigravity"}:gemini`;
-    const title = isDualClaude
-      ? "Antigravity · Claude / 3P"
-      : isAgyGemini
-        ? "Antigravity · Gemini"
-        : (provider.name || provider.instanceId || "Quota");
-    const badge = isDualClaude
-      ? (hudLang === "zh" ? "双标独立池" : "Dual Pool")
-      : isAgyGemini
-        ? (hudLang === "zh" ? "Gemini 独立池" : "Gemini Pool")
-        : (provider.weekly && provider.fiveHour
-            ? (hudLang === "zh" ? "双环额度" : "Dual Ring")
-            : (hudLang === "zh" ? "额度" : "Quota"));
-
+    const title = isDualClaude ? "Antigravity · Claude / 3P" : isAgyGemini ? "Antigravity · Gemini" : provider.name || provider.instanceId || "Quota";
+    const badge = isDualClaude ? hudLang === "zh" ? "双标独立池" : "Dual Pool" : isAgyGemini ? hudLang === "zh" ? "Gemini 独立池" : "Gemini Pool" : provider.weekly && provider.fiveHour ? hudLang === "zh" ? "双环额度" : "Dual Ring" : hudLang === "zh" ? "额度" : "Quota";
     const outerLabelFor = (q) => {
       const raw = String(q.label || "").trim();
       if (!raw || q.kind === "weekly" || /weekly|周/i.test(raw)) {
@@ -7329,12 +7034,11 @@
       }
       return hudLang === "zh" ? `${raw}（外圈）` : `${raw} (outer)`;
     };
-
     const innerLabelFor = (q) => {
       if (String(q.kind || "").toLowerCase() === "daily" || Number(q.windowDurationMins) === 1440) {
         return hudLang === "zh" ? "日额度（内圈）" : "Daily (inner)";
       }
-      if (provider.driver === "muse" || (q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || "")))) {
+      if (provider.driver === "muse" || q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || ""))) {
         const mins = Number(q.windowDurationMins);
         if (Number.isFinite(mins) && mins > 0) {
           const hrs = mins % 60 === 0 ? `${mins / 60}` : (mins / 60).toFixed(1);
@@ -7345,7 +7049,6 @@
       }
       return hudLang === "zh" ? "5 小时（内圈）" : "5-hour (inner)";
     };
-
     const formatManualAge = (ts) => {
       let ms = null;
       if (typeof ts === "number" && Number.isFinite(ts)) ms = ts;
@@ -7355,7 +7058,7 @@
       }
       if (ms == null) return "";
       const diffMs = Math.max(0, nowMs - ms);
-      const mins = Math.floor(diffMs / 60_000);
+      const mins = Math.floor(diffMs / 6e4);
       if (mins < 1) return hudLang === "zh" ? "刚刚" : "just now";
       if (mins < 60) return hudLang === "zh" ? `${mins} 分钟前` : `${mins}m ago`;
       const hrs = Math.floor(mins / 60);
@@ -7363,7 +7066,6 @@
       const days = Math.floor(hrs / 24);
       return hudLang === "zh" ? `${days} 天前` : `${days}d ago`;
     };
-
     const renderWin = (q, label) => {
       const pct = Math.max(0, Math.min(100, Math.round(Number(q.remainingPct) || 0)));
       const tone = q.tone === "err" ? "err" : q.tone === "mid" ? "mid" : "ok";
@@ -7372,16 +7074,10 @@
         leftMeta = hudLang === "zh" ? "已重置" : "Just reset";
       } else if (q.burnShort) {
         const dur = String(q.burnShort).replace(/^~/, "");
-        leftMeta = hudLang === "zh"
-          ? (tone === "err" ? `偏快 · 约 ${dur} 触顶` : `约 ${dur} 用完`)
-          : (tone === "err" ? `Fast · ~${dur} to cap` : `~${dur} left`);
+        leftMeta = hudLang === "zh" ? tone === "err" ? `偏快 · 约 ${dur} 触顶` : `约 ${dur} 用完` : tone === "err" ? `Fast · ~${dur} to cap` : `~${dur} left`;
       }
-      const rightMeta = q.reset
-        ? (hudLang === "zh" ? `${q.reset} 重置` : `Resets in ${q.reset}`)
-        : "";
-      const metaRow = (leftMeta || rightMeta)
-        ? `<div class="t3-qcard-meta"><span>${escapeHtml(leftMeta)}</span><span>${escapeHtml(rightMeta)}</span></div>`
-        : "";
+      const rightMeta = q.reset ? hudLang === "zh" ? `${q.reset} 重置` : `Resets in ${q.reset}` : "";
+      const metaRow = leftMeta || rightMeta ? `<div class="t3-qcard-meta"><span>${escapeHtml(leftMeta)}</span><span>${escapeHtml(rightMeta)}</span></div>` : "";
       return `
         <div class="t3-qcard-win">
           <div class="t3-qcard-row">
@@ -7393,7 +7089,6 @@
         </div>
       `;
     };
-
     const sections = [];
     if (provider.weekly) {
       sections.push(renderWin(provider.weekly, outerLabelFor(provider.weekly)));
@@ -7401,26 +7096,18 @@
     if (provider.fiveHour) {
       sections.push(renderWin(provider.fiveHour, innerLabelFor(provider.fiveHour)));
     }
-    const manualFooter = provider.manualProbeEligible === true && sections.length
-      ? (() => {
-          const age = formatManualAge(provider.checkedAt);
-          const statusText = hudLang === "zh"
-            ? (age ? `手动快照 · ${age} · 零后台轮询` : "手动快照 · 零后台轮询")
-            : (age ? `Manual snapshot · ${age} · No polling` : "Manual snapshot · No polling");
-          const btnText = isProbing
-            ? (hudLang === "zh" ? "查询中…" : "Checking…")
-            : isCoolingDown
-              ? (hudLang === "zh" ? `${cooldownMins} 分钟后可刷` : `Retry in ${cooldownMins}m`)
-              : (hudLang === "zh" ? "手动刷新" : "Refresh");
-          return `
+    const manualFooter = provider.manualProbeEligible === true && sections.length ? (() => {
+      const age = formatManualAge(provider.checkedAt);
+      const statusText = hudLang === "zh" ? age ? `手动快照 · ${age} · 零后台轮询` : "手动快照 · 零后台轮询" : age ? `Manual snapshot · ${age} · No polling` : "Manual snapshot · No polling";
+      const btnText = isProbing ? hudLang === "zh" ? "查询中…" : "Checking…" : isCoolingDown ? hudLang === "zh" ? `${cooldownMins} 分钟后可刷` : `Retry in ${cooldownMins}m` : hudLang === "zh" ? "手动刷新" : "Refresh";
+      return `
             <div class="t3-qcard-manual-bar">
               <span class="t3-qcard-manual-status">${escapeHtml(statusText)}</span>
               <button class="t3-qcard-manual-btn" type="button" data-hud-agy-probe="1"${probeDisabled ? " disabled" : ""}>${escapeHtml(btnText)}</button>
             </div>
             ${manualErrorHtml}
           `;
-        })()
-      : "";
+    })() : "";
     return `
       <div class="t3-qcard-hdr">
         <span class="t3-qcard-title">${escapeHtml(title)}</span>
@@ -7430,21 +7117,16 @@
       ${manualFooter}
     `;
   }
-
   function renderQuotaRingPopover(providerId) {
     popover.style.width = "276px";
     const qInfo = computeQuotaAndContext(latestStats);
     const list = Array.isArray(qInfo.providerQuotas) ? qInfo.providerQuotas : [];
-    const target = list.find((p) => p.instanceId === providerId)
-      || list.find((p) => p.providerInstanceId === providerId)
-      || (providerId === "antigravity:manual" ? list.find((p) => p.providerInstanceId === "antigravity" || p.driver === "antigravity") : null)
-      || null;
+    const target = list.find((p) => p.instanceId === providerId) || list.find((p) => p.providerInstanceId === providerId) || (providerId === "antigravity:manual" ? list.find((p) => p.providerInstanceId === "antigravity" || p.driver === "antigravity") : null) || null;
     if (providerId === "antigravity:manual" && target && target.instanceId !== providerId) {
       currentPopoverProvider = target.instanceId;
     }
     popover.innerHTML = renderQuotaRingCardHtml(target);
   }
-
   function showPopoverAbove(anchorEl, mode, providerId = null) {
     currentPopoverMode = mode;
     currentPopoverProvider = mode === "quota" ? providerId : null;
@@ -7468,7 +7150,6 @@
     const below = viewportHeight - edge - belowEdge;
     const fitsAbove = above >= minHeight && (anchorRect.top > 260 || below < minHeight);
     const fitsBelow = below >= minHeight;
-    // If neither side can fit the controls, let the card overlap its anchor.
     const maxHeight = fitsAbove ? above : fitsBelow ? below : Math.max(1, viewportHeight - 2 * edge);
     popover.style.top = fitsAbove ? "auto" : `${fitsBelow ? belowEdge : edge}px`;
     popover.style.bottom = fitsAbove ? `${viewportHeight - aboveEdge}px` : "auto";
@@ -7477,51 +7158,52 @@
     popover.classList.add("visible");
     window.dispatchEvent(new CustomEvent("t3-hud-popover-change", { detail: { visible: true, mode } }));
   }
-
   function hidePopoverDelayed() {
     clearTimeout(popoverHideTimer);
-    popoverHideTimer = setTimeout(() => {
-      if (!popover.matches(":hover") && !popover.contains(document.activeElement)) {
-        popover.classList.remove("visible");
-        window.dispatchEvent(new CustomEvent("t3-hud-popover-change", { detail: { visible: false } }));
-      }
-    }, 140);
+    popoverHideTimer = 
+      setTimeout(() => {
+        if (!popover.matches(":hover") && !popover.contains(document.activeElement)) {
+          popover.classList.remove("visible");
+          window.dispatchEvent(new CustomEvent("t3-hud-popover-change", { detail: { visible: false } }));
+        }
+      }, 140)
+    ;
   }
-
   root.querySelectorAll("[data-hud-hover]").forEach((el) => {
-    const mode = el.getAttribute("data-hud-hover");
+    const mode = el.getAttribute("data-hud-hover") || "stats";
     el.addEventListener("mouseenter", () => {
       clearTimeout(popoverHideTimer);
       showPopoverAbove(el, mode);
     });
     el.addEventListener("mouseleave", () => hidePopoverDelayed());
-    el.addEventListener("focus", () => { clearTimeout(popoverHideTimer); showPopoverAbove(el, mode); });
+    el.addEventListener("focus", () => {
+      clearTimeout(popoverHideTimer);
+      showPopoverAbove(el, mode);
+    });
     el.addEventListener("blur", () => hidePopoverDelayed());
   });
-  // Provider buttons are updated dynamically; keep hover and keyboard focus
-  // behavior attached to the stable parent rather than to replaced children.
   quotaRings.addEventListener("mouseover", (event) => {
-    const button = event.target.closest?.(".t3-hud-quota-ring");
+    const button = event.target?.closest?.(".t3-hud-quota-ring");
     if (!button || button.contains(event.relatedTarget)) return;
     clearTimeout(popoverHideTimer);
     showPopoverAbove(button, "quota", button.getAttribute("data-hud-provider"));
   });
   quotaRings.addEventListener("mouseout", (event) => {
-    const button = event.target.closest?.(".t3-hud-quota-ring");
+    const button = event.target?.closest?.(".t3-hud-quota-ring");
     if (button && !button.contains(event.relatedTarget)) hidePopoverDelayed();
   });
   quotaRings.addEventListener("focusin", (event) => {
-    const button = event.target.closest?.(".t3-hud-quota-ring");
+    const button = event.target?.closest?.(".t3-hud-quota-ring");
     if (!button) return;
     clearTimeout(popoverHideTimer);
     showPopoverAbove(button, "quota", button.getAttribute("data-hud-provider"));
   });
   quotaRings.addEventListener("focusout", (event) => {
-    const button = event.target.closest?.(".t3-hud-quota-ring");
+    const button = event.target?.closest?.(".t3-hud-quota-ring");
     if (button && !button.contains(event.relatedTarget)) hidePopoverDelayed();
   });
   quotaRings.addEventListener("click", (event) => {
-    const button = event.target.closest?.(".t3-hud-quota-ring");
+    const button = event.target?.closest?.(".t3-hud-quota-ring");
     if (!button) return;
     clearTimeout(popoverHideTimer);
     showPopoverAbove(button, "quota", button.getAttribute("data-hud-provider"));
@@ -7531,8 +7213,8 @@
   popover.addEventListener("focusin", () => clearTimeout(popoverHideTimer));
   popover.addEventListener("focusout", () => hidePopoverDelayed());
   popover.addEventListener("click", (event) => {
-    if (event.target.closest?.('[data-t3-hud-settings="open"]') &&
-        currentPopoverMode === "stats" && popover.classList.contains("visible")) {
+    const target = event.target;
+    if (target?.closest?.('[data-t3-hud-settings="open"]') && currentPopoverMode === "stats" && popover.classList.contains("visible")) {
       event.stopPropagation();
       clearTimeout(popoverHideTimer);
       popover.classList.remove("visible");
@@ -7540,34 +7222,30 @@
       window.dispatchEvent(new CustomEvent("t3-hub-open-settings", { detail: { tab: "general", toggle: true } }));
       return;
     }
-    if (event.target.closest?.(".t3-lang-switch")) {
+    if (target?.closest?.(".t3-lang-switch")) {
       event.stopPropagation();
-      switchLang(langSwitchTarget());
+      void switchLang(langSwitchTarget());
       return;
     }
-    const agyProbeBtn = event.target.closest?.("[data-hud-agy-probe]");
+    const agyProbeBtn = target?.closest?.("[data-hud-agy-probe]");
     if (agyProbeBtn) {
       event.stopPropagation();
       triggerManualAgyQuotaProbe();
       return;
     }
-    onHudUpdateClick(event);
+    void onHudUpdateClick(event);
   });
   statsTrigger.addEventListener("click", () => {
     showPopoverAbove(statsTrigger, "stats");
     const control = popover.querySelector('[data-t3-hud-update="check"]') || popover.querySelector(".t3-lang-switch");
     control?.focus();
   });
-
-  gitLangBtn?.addEventListener("click", () => switchLang(langSwitchTarget()));
-
-  // Provider artwork follows the icons shipped with T3 Code.
-  const HUD_PROVIDER_LOGOS = {"codex":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"100 100 411 411\" fill=\"currentColor\"><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z\"/></svg>","openai":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"100 100 411 411\" fill=\"currentColor\"><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z\"/></svg>","muse":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 287.56 191\" fill=\"none\"><defs><linearGradient id=\"muse-a\" x1=\"61\" y1=\"117\" x2=\"259\" y2=\"127\" gradientUnits=\"userSpaceOnUse\"><stop offset=\"0\" stop-color=\"#0064e1\"/><stop offset=\".4\" stop-color=\"#0064e1\"/><stop offset=\".83\" stop-color=\"#0073ee\"/><stop offset=\"1\" stop-color=\"#0082fb\"/></linearGradient><linearGradient id=\"muse-b\" x1=\"45\" y1=\"139\" x2=\"45\" y2=\"66\" gradientUnits=\"userSpaceOnUse\"><stop offset=\"0\" stop-color=\"#0082fb\"/><stop offset=\"1\" stop-color=\"#0064e0\"/></linearGradient></defs><path fill=\"#0081fb\" d=\"m31.06,125.96c0,10.98 2.41,19.41 5.56,24.51 4.13,6.68 10.29,9.51 16.57,9.51 8.1,0 15.51-2.01 29.79-21.76 11.44-15.83 24.92-38.05 33.99-51.98l15.36-23.6c10.67-16.39 23.02-34.61 37.18-46.96 11.56-10.08 24.03-15.68 36.58-15.68 21.07,0 41.14,12.21 56.5,35.11 16.81,25.08 24.97,56.67 24.97,89.27 0,19.38-3.82,33.62-10.32,44.87-6.28,10.88-18.52,21.75-39.11,21.75l0-31.02c17.63,0 22.03-16.2 22.03-34.74 0-26.42-6.16-55.74-19.73-76.69-9.63-14.86-22.11-23.94-35.84-23.94-14.85,0-26.8,11.2-40.23,31.17-7.14,10.61-14.47,23.54-22.7,38.13l-9.06,16.05c-18.2,32.27-22.81,39.62-31.91,51.75-15.95,21.24-29.57,29.29-47.5,29.29-21.27,0-34.72-9.21-43.05-23.09-6.8-11.31-10.14-26.15-10.14-43.06z\"/><path fill=\"url(#muse-a)\" d=\"m24.49,37.3c14.24-21.95 34.79-37.3 58.36-37.3 13.65,0 27.22,4.04 41.39,15.61 15.5,12.65 32.02,33.48 52.63,67.81l7.39,12.32c17.84,29.72 27.99,45.01 33.93,52.22 7.64,9.26 12.99,12.02 19.94,12.02 17.63,0 22.03-16.2 22.03-34.74l27.4-.86c0,19.38-3.82,33.62-10.32,44.87-6.28,10.88-18.52,21.75-39.11,21.75-12.8,0-24.14-2.78-36.68-14.61-9.64-9.08-20.91-25.21-29.58-39.71l-25.79-43.08c-12.94-21.62-24.81-37.74-31.68-45.04-7.39-7.85-16.89-17.33-32.05-17.33-12.27,0-22.69,8.61-31.41,21.78z\"/><path fill=\"url(#muse-b)\" d=\"m82.35,31.23c-12.27,0-22.69,8.61-31.41,21.78-12.33,18.61-19.88,46.33-19.88,72.95 0,10.98 2.41,19.41 5.56,24.51l-26.48,17.44c-6.8-11.31-10.14-26.15-10.14-43.06 0-30.75 8.44-62.8 24.49-87.55 14.24-21.95 34.79-37.3 58.36-37.3z\"/></svg>","antigravity":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><image href=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAIKADAAQAAAABAAAAIAAAAACshmLzAAAGPElEQVRYCcVXbYidxRU+Z2be73u3G9JUsQ0EtXGNaZtWGyKtdRuJWEVRaegfK6Kl4g8Ff9TEWOhCo2lLE/pDWrXW/GgsrYJCCc2Psn4QE02IKKn4hWLElDTIxmT37r3vOzPnHM+Vpppd1/2I0IGX+84wM88z5zznmfcC/J8bLhT/xMMXnItjsAKOGwMT8PrA/f96fSF7zZvAO08OLbPRbknH5crkGA7YY1bMuJuw4+YpW2cb88f3vDEfIvMicGD0wnOSIDvLngzhmDTJB0jZCUvpCYNuHCvbM4dcwGuyJ/e+MlcScyawd+/FRe3NTlfD2qQjE8kJ4WwcuTwOkh1HzDuIySS0rIcXq164HHftG58LCTeXSf05R6T9ExRYiwzjiUBMEahE4WAFqgSQnNg8kU4aeHUndbfrknvnsvecIvDo7qsW1Zi+wI1ZCj2s3STGbBKpmpD+A60JwlaHbNklW3QpSz2PZURrWn8fPTobiTlFYMx+4WoK+NUmJhNAjlEsZ2CoMsCVIWgsQXRByHqhxENB8SwGvk7BHzhtAiMyYiaeO3yDgrOnFIiyfrxBIw6FoLSQpLEBvAsQkhoCNcjcNNH79TI8/DA+80z8LBKzRqDZfWSoptaans98TaVEJQCcgqMEckCoDYO3UYJtmNJGCXSZuFdX0v3Gq4uLryn4S6dFoBcHrwict7sh79ZNhSGUIDFDqyRSNqZBoWCipkBPH3vg065E6XKUyVZu/LrTJtCJ1eV1qKTxldS+ghgqFCWBMbGJWAqAJmLoRwAprYFhUqj/4GQoQ3dYYOS3CCM8UxQ+MwU3jm7+8mS3+mbt26H2LQVvQ/BKIBZGCxEStkBgkFUDpCJkqbVKK4zQxYidMGA7K/9xCy+FP8G7CyLQmVh0cZRyifet2vfBYxtIwSXkqoNcxWYNiQgjixh9NA2MJRL2QAtSYiwXF2m9RsEXRqAXB9ZS1Lz7lgQlQEE1HwvQ02sBpqiICg+gBiWAAcRmIpiBYA5sco1KYSpuLlUCf5spAjMa0fD27Tlkgy+wb63U0DekGuBYAXMuegOoFxo0WopGK8EpgRRYMiCp2EMlnlvcwAD1korrN5e4o5fcOnJ199NIzKiBxpxxvkr6XPFt3wcWavXBPzq9SKq1aNR+sNFjS0TFVgII0jPGalCcAZuy2JQi52f3uFih4AfmRcDH8vuG80pC1VVwAcq14DILkjgF/aee/nESfA1AJSB2ORlzvQe5ClGNAZxyCipOx2JclUreT8M8CGgm40P715lYRqAW40lwSknB73ypzh6EERX8x22fvv75u7+WH6sh3w+IhVZnALA67CiHcJmKZRuiqmVK+1QNrHzwwDkmpnuRWqXeeWq9qUXOUhF7x8sb8t9P2eOU7iW/am6wmGxPUE1bmDIkdczYQaq/s+PuL711ymTtmKkD/b4uW8dUDjIVDOr/qvgCyPxlNvD+2t0bsx1amn+M6LIGranB6QWaLA5p1XfFaW06gZGnnYTses25ukvSB9ecu3fJyKZpq2caYPOLwPJ2FEw9WlQS3Ejyw+ERmSb6aQRWfHHZhSD5Kj25B+4TMFrcZuvBDeXhmfCmju/ehO9rhWyJxhjPoJe0iY3g6nYbLpo6dxoB9uZmo98UwJmqO01VdPvFHntk6sLZ+oMF7IgMewhNGgTVpmzhmX86dd0pBM773XtfV9B1+tRaZgaUubC55+DPzpycunC2/q47sGGJG1UPdQS0GongBa4d/o2s+uTajwk8JtaKu9NwUiA7NRVXqtf94eA9yegnF8znfd/G5Dmt6G1sIFHPANVEW33j5+vXq4X+t/2PwPmHj96kwN9DSRojSQFsn+3B8V+enLjQ31DDvUQwSgh5FPBK4sr/XMS3ndzvIx8Y2nbkUstuq+GsheIGjbj31PHWv3w3Hjo58XR+v71ZlqKDXbrHBWrUHTR6XwPftmeDewKHtr6/XL+st6mdf0XDv0hzf8iy3PripmxBf7VmIrr6PlmuWfirpmCVQRw3ImN6wdxsLNvbjeRnGrZWw74zmORHnzd4n9T+Tfim3hI/UEt+hPTTgQCWMNq7cNWWD5axLbX28d8H70r2qY9P8+uZTrXQ8W9tljXOwdl6VTy/0D0+t3UfAoMJQboJ7md2AAAAAElFTkSuQmCC\" width=\"32\" height=\"32\"/></svg>"};
-
-  const HUD_CLAUDE_LOGO = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><g transform=\"translate(12 12)\" stroke=\"#d97757\" stroke-width=\"2.1\" stroke-linecap=\"round\"><line x1=\"0\" y1=\"-7.5\" x2=\"0\" y2=\"7.5\"/><line x1=\"-7.5\" y1=\"0\" x2=\"7.5\" y2=\"0\"/><line x1=\"-5.3\" y1=\"-5.3\" x2=\"5.3\" y2=\"5.3\"/><line x1=\"-5.3\" y1=\"5.3\" x2=\"5.3\" y2=\"-5.3\"/></g></svg>";
-  const HUD_AGY_CLAUDE_DUAL_LOGO = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><defs><linearGradient id=\"t3-agy-dual\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#ea4335\"/><stop offset=\"48%\" stop-color=\"#fbbc05\"/><stop offset=\"100%\" stop-color=\"#4285f4\"/></linearGradient></defs><path d=\"M2.4 14.8C5.1 13.8 6.9 4.8 8.9 4.8s3.3 9 5.6 10\" stroke=\"url(#t3-agy-dual)\" stroke-width=\"2.5\" stroke-linecap=\"round\"/><circle cx=\"15.8\" cy=\"14.8\" r=\"5.8\" fill=\"var(--hud-bg, #ffffff)\"/><g transform=\"translate(15.8 14.8)\" stroke=\"#d97757\" stroke-width=\"1.7\" stroke-linecap=\"round\"><line x1=\"0\" y1=\"-4.4\" x2=\"0\" y2=\"4.4\"/><line x1=\"-4.4\" y1=\"0\" x2=\"4.4\" y2=\"0\"/><line x1=\"-3.1\" y1=\"-3.1\" x2=\"3.1\" y2=\"3.1\"/><line x1=\"-3.1\" y1=\"3.1\" x2=\"3.1\" y2=\"-3.1\"/></g></svg>";
-  const HUD_OPENCODE_LOGO = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\"><path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M4.5 2h15v20h-15V2zm3.8 3.8v12.4h7.4V5.8H8.3z\" fill=\"currentColor\"/><rect x=\"8.3\" y=\"11.4\" width=\"7.4\" height=\"6.8\" fill=\"currentColor\" fill-opacity=\"0.3\"/></svg>";
-  const HUD_DEVIN_LOGO = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><polygon points=\"7.8,1.4 12.1,3.9 12.1,8.8 7.8,11.3 3.5,8.8 3.5,3.9\"/><polygon points=\"7.8,12.7 12.1,15.2 12.1,20.1 7.8,22.6 3.5,20.1 3.5,15.2\"/><polygon points=\"15.8,7.1 20.1,9.6 20.1,14.5 15.8,17.0 11.5,14.5 11.5,9.6\"/></svg>";
+  gitLangBtn?.addEventListener("click", () => void switchLang(langSwitchTarget()));
+  const HUD_PROVIDER_LOGOS = { "codex": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 411 411" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z"/></svg>', "openai": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="100 100 411 411" fill="currentColor"><path fill-rule="evenodd" clip-rule="evenodd" d="M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z"/></svg>', "muse": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 287.56 191" fill="none"><defs><linearGradient id="muse-a" x1="61" y1="117" x2="259" y2="127" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#0064e1"/><stop offset=".4" stop-color="#0064e1"/><stop offset=".83" stop-color="#0073ee"/><stop offset="1" stop-color="#0082fb"/></linearGradient><linearGradient id="muse-b" x1="45" y1="139" x2="45" y2="66" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#0082fb"/><stop offset="1" stop-color="#0064e0"/></linearGradient></defs><path fill="#0081fb" d="m31.06,125.96c0,10.98 2.41,19.41 5.56,24.51 4.13,6.68 10.29,9.51 16.57,9.51 8.1,0 15.51-2.01 29.79-21.76 11.44-15.83 24.92-38.05 33.99-51.98l15.36-23.6c10.67-16.39 23.02-34.61 37.18-46.96 11.56-10.08 24.03-15.68 36.58-15.68 21.07,0 41.14,12.21 56.5,35.11 16.81,25.08 24.97,56.67 24.97,89.27 0,19.38-3.82,33.62-10.32,44.87-6.28,10.88-18.52,21.75-39.11,21.75l0-31.02c17.63,0 22.03-16.2 22.03-34.74 0-26.42-6.16-55.74-19.73-76.69-9.63-14.86-22.11-23.94-35.84-23.94-14.85,0-26.8,11.2-40.23,31.17-7.14,10.61-14.47,23.54-22.7,38.13l-9.06,16.05c-18.2,32.27-22.81,39.62-31.91,51.75-15.95,21.24-29.57,29.29-47.5,29.29-21.27,0-34.72-9.21-43.05-23.09-6.8-11.31-10.14-26.15-10.14-43.06z"/><path fill="url(#muse-a)" d="m24.49,37.3c14.24-21.95 34.79-37.3 58.36-37.3 13.65,0 27.22,4.04 41.39,15.61 15.5,12.65 32.02,33.48 52.63,67.81l7.39,12.32c17.84,29.72 27.99,45.01 33.93,52.22 7.64,9.26 12.99,12.02 19.94,12.02 17.63,0 22.03-16.2 22.03-34.74l27.4-.86c0,19.38-3.82,33.62-10.32,44.87-6.28,10.88-18.52,21.75-39.11,21.75-12.8,0-24.14-2.78-36.68-14.61-9.64-9.08-20.91-25.21-29.58-39.71l-25.79-43.08c-12.94-21.62-24.81-37.74-31.68-45.04-7.39-7.85-16.89-17.33-32.05-17.33-12.27,0-22.69,8.61-31.41,21.78z"/><path fill="url(#muse-b)" d="m82.35,31.23c-12.27,0-22.69,8.61-31.41,21.78-12.33,18.61-19.88,46.33-19.88,72.95 0,10.98 2.41,19.41 5.56,24.51l-26.48,17.44c-6.8-11.31-10.14-26.15-10.14-43.06 0-30.75 8.44-62.8 24.49-87.55 14.24-21.95 34.79-37.3 58.36-37.3z"/></svg>', "antigravity": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><image href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAERlWElmTU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAIKADAAQAAAABAAAAIAAAAACshmLzAAAGPElEQVRYCcVXbYidxRU+Z2be73u3G9JUsQ0EtXGNaZtWGyKtdRuJWEVRaegfK6Kl4g8Ff9TEWOhCo2lLE/pDWrXW/GgsrYJCCc2Psn4QE02IKKn4hWLElDTIxmT37r3vOzPnHM+Vpppd1/2I0IGX+84wM88z5zznmfcC/J8bLhT/xMMXnItjsAKOGwMT8PrA/f96fSF7zZvAO08OLbPRbknH5crkGA7YY1bMuJuw4+YpW2cb88f3vDEfIvMicGD0wnOSIDvLngzhmDTJB0jZCUvpCYNuHCvbM4dcwGuyJ/e+MlcScyawd+/FRe3NTlfD2qQjE8kJ4WwcuTwOkh1HzDuIySS0rIcXq164HHftG58LCTeXSf05R6T9ExRYiwzjiUBMEahE4WAFqgSQnNg8kU4aeHUndbfrknvnsvecIvDo7qsW1Zi+wI1ZCj2s3STGbBKpmpD+A60JwlaHbNklW3QpSz2PZURrWn8fPTobiTlFYMx+4WoK+NUmJhNAjlEsZ2CoMsCVIWgsQXRByHqhxENB8SwGvk7BHzhtAiMyYiaeO3yDgrOnFIiyfrxBIw6FoLSQpLEBvAsQkhoCNcjcNNH79TI8/DA+80z8LBKzRqDZfWSoptaans98TaVEJQCcgqMEckCoDYO3UYJtmNJGCXSZuFdX0v3Gq4uLryn4S6dFoBcHrwict7sh79ZNhSGUIDFDqyRSNqZBoWCipkBPH3vg065E6XKUyVZu/LrTJtCJ1eV1qKTxldS+ghgqFCWBMbGJWAqAJmLoRwAprYFhUqj/4GQoQ3dYYOS3CCM8UxQ+MwU3jm7+8mS3+mbt26H2LQVvQ/BKIBZGCxEStkBgkFUDpCJkqbVKK4zQxYidMGA7K/9xCy+FP8G7CyLQmVh0cZRyifet2vfBYxtIwSXkqoNcxWYNiQgjixh9NA2MJRL2QAtSYiwXF2m9RsEXRqAXB9ZS1Lz7lgQlQEE1HwvQ02sBpqiICg+gBiWAAcRmIpiBYA5sco1KYSpuLlUCf5spAjMa0fD27Tlkgy+wb63U0DekGuBYAXMuegOoFxo0WopGK8EpgRRYMiCp2EMlnlvcwAD1korrN5e4o5fcOnJ199NIzKiBxpxxvkr6XPFt3wcWavXBPzq9SKq1aNR+sNFjS0TFVgII0jPGalCcAZuy2JQi52f3uFih4AfmRcDH8vuG80pC1VVwAcq14DILkjgF/aee/nESfA1AJSB2ORlzvQe5ClGNAZxyCipOx2JclUreT8M8CGgm40P715lYRqAW40lwSknB73ypzh6EERX8x22fvv75u7+WH6sh3w+IhVZnALA67CiHcJmKZRuiqmVK+1QNrHzwwDkmpnuRWqXeeWq9qUXOUhF7x8sb8t9P2eOU7iW/am6wmGxPUE1bmDIkdczYQaq/s+PuL711ymTtmKkD/b4uW8dUDjIVDOr/qvgCyPxlNvD+2t0bsx1amn+M6LIGranB6QWaLA5p1XfFaW06gZGnnYTses25ukvSB9ecu3fJyKZpq2caYPOLwPJ2FEw9WlQS3Ejyw+ERmSb6aQRWfHHZhSD5Kj25B+4TMFrcZuvBDeXhmfCmju/ehO9rhWyJxhjPoJe0iY3g6nYbLpo6dxoB9uZmo98UwJmqO01VdPvFHntk6sLZ+oMF7IgMewhNGgTVpmzhmX86dd0pBM773XtfV9B1+tRaZgaUubC55+DPzpycunC2/q47sGGJG1UPdQS0GongBa4d/o2s+uTajwk8JtaKu9NwUiA7NRVXqtf94eA9yegnF8znfd/G5Dmt6G1sIFHPANVEW33j5+vXq4X+t/2PwPmHj96kwN9DSRojSQFsn+3B8V+enLjQ31DDvUQwSgh5FPBK4sr/XMS3ndzvIx8Y2nbkUstuq+GsheIGjbj31PHWv3w3Hjo58XR+v71ZlqKDXbrHBWrUHTR6XwPftmeDewKHtr6/XL+st6mdf0XDv0hzf8iy3PripmxBf7VmIrr6PlmuWfirpmCVQRw3ImN6wdxsLNvbjeRnGrZWw74zmORHnzd4n9T+Tfim3hI/UEt+hPTTgQCWMNq7cNWWD5axLbX28d8H70r2qY9P8+uZTrXQ8W9tljXOwdl6VTy/0D0+t3UfAoMJQboJ7md2AAAAAElFTkSuQmCC" width="32" height="32"/></svg>' };
+  var HUD_CLAUDE_LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><g transform="translate(12 12)" stroke="#d97757" stroke-width="2.1" stroke-linecap="round"><line x1="0" y1="-7.5" x2="0" y2="7.5"/><line x1="-7.5" y1="0" x2="7.5" y2="0"/><line x1="-5.3" y1="-5.3" x2="5.3" y2="5.3"/><line x1="-5.3" y1="5.3" x2="5.3" y2="-5.3"/></g></svg>';
+  var HUD_AGY_CLAUDE_DUAL_LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><defs><linearGradient id="t3-agy-dual" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ea4335"/><stop offset="48%" stop-color="#fbbc05"/><stop offset="100%" stop-color="#4285f4"/></linearGradient></defs><path d="M2.4 14.8C5.1 13.8 6.9 4.8 8.9 4.8s3.3 9 5.6 10" stroke="url(#t3-agy-dual)" stroke-width="2.5" stroke-linecap="round"/><circle cx="15.8" cy="14.8" r="5.8" fill="var(--hud-bg, #ffffff)"/><g transform="translate(15.8 14.8)" stroke="#d97757" stroke-width="1.7" stroke-linecap="round"><line x1="0" y1="-4.4" x2="0" y2="4.4"/><line x1="-4.4" y1="0" x2="4.4" y2="0"/><line x1="-3.1" y1="-3.1" x2="3.1" y2="3.1"/><line x1="-3.1" y1="3.1" x2="3.1" y2="-3.1"/></g></svg>';
+  var HUD_OPENCODE_LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"><path fill-rule="evenodd" clip-rule="evenodd" d="M4.5 2h15v20h-15V2zm3.8 3.8v12.4h7.4V5.8H8.3z" fill="currentColor"/><rect x="8.3" y="11.4" width="7.4" height="6.8" fill="currentColor" fill-opacity="0.3"/></svg>';
+  var HUD_DEVIN_LOGO = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><polygon points="7.8,1.4 12.1,3.9 12.1,8.8 7.8,11.3 3.5,8.8 3.5,3.9"/><polygon points="7.8,12.7 12.1,15.2 12.1,20.1 7.8,22.6 3.5,20.1 3.5,15.2"/><polygon points="15.8,7.1 20.1,9.6 20.1,14.5 15.8,17.0 11.5,14.5 11.5,9.6"/></svg>';
   HUD_PROVIDER_LOGOS.claude = HUD_CLAUDE_LOGO;
   HUD_PROVIDER_LOGOS.claudeagent = HUD_CLAUDE_LOGO;
   HUD_PROVIDER_LOGOS["antigravity-claude"] = HUD_AGY_CLAUDE_DUAL_LOGO;
@@ -7576,18 +7254,15 @@
   HUD_PROVIDER_LOGOS.opencodego = HUD_OPENCODE_LOGO;
   HUD_PROVIDER_LOGOS.devin = HUD_DEVIN_LOGO;
   HUD_PROVIDER_LOGOS.acpregistry_devin = HUD_DEVIN_LOGO;
-
   function hudQuotaRingMarkup(provider) {
     const key = String(provider.logoKey || provider.driver || provider.instanceId || "").toLowerCase();
     const logo = HUD_PROVIDER_LOGOS[key] || escapeHtml(String(provider.name || "?").slice(0, 1).toUpperCase());
     const dualClass = key === "antigravity-claude" ? " is-dual" : "";
     if (provider.manualPlaceholder) {
       const placeholderText = escapeHtml(
-        hudLang === "zh"
-          ? "AGY · 仅手动查询（点击手动刷新额度）"
-          : "AGY · Manual check only (click to check)"
+        hudLang === "zh" ? "AGY · 仅手动查询（点击手动刷新额度）" : "AGY · Manual check only (click to check)"
       );
-      const track = `<circle class="quota-manual-track" cx="16" cy="16" r="13.5" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 22%, transparent)" stroke-width="2" stroke-dasharray="3 3"/>`;
+      const track = '<circle class="quota-manual-track" cx="16" cy="16" r="13.5" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 22%, transparent)" stroke-width="2" stroke-dasharray="3 3"/>';
       return `<button class="t3-hud-quota-ring is-manual-placeholder" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}" title="${placeholderText}" aria-label="${placeholderText}"><svg viewBox="0 0 32 32" aria-hidden="true">${track}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
     }
     const outerLabelFor = (q) => {
@@ -7603,7 +7278,7 @@
       if (String(q.kind || "").toLowerCase() === "daily" || Number(q.windowDurationMins) === 1440) {
         return hudLang === "zh" ? "日额度（内圈）" : "Daily quota (inner)";
       }
-      if (provider.driver === "muse" || (q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || "")))) {
+      if (provider.driver === "muse" || q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || ""))) {
         const mins = Number(q.windowDurationMins);
         if (Number.isFinite(mins) && mins > 0) {
           const hrs = mins % 60 === 0 ? `${mins / 60}` : (mins / 60).toFixed(1);
@@ -7614,8 +7289,12 @@
       }
       return hudLang === "zh" ? "5 小时额度（内圈）" : "5-hour quota (inner)";
     };
-    const description = (quota, label) => quota && `${label}: ${quota.remainingPct}% ${hudLang === "zh" ? "剩余" : "remaining"}${quota.reset ? ` · ${quota.reset}` : ""}`;
-    const parts = [provider.name, description(provider.weekly, outerLabelFor(provider.weekly)), description(provider.fiveHour, innerLabelFor(provider.fiveHour))].filter(Boolean);
+    const description = (quota, label) => quota ? `${label}: ${quota.remainingPct}% ${hudLang === "zh" ? "剩余" : "remaining"}${quota.reset ? ` · ${quota.reset}` : ""}` : null;
+    const parts = [
+      provider.name,
+      description(provider.weekly, outerLabelFor(provider.weekly)),
+      description(provider.fiveHour, innerLabelFor(provider.fiveHour))
+    ].filter(Boolean);
     const arc = (quota, kind, radius) => {
       if (!quota || !Number.isFinite(quota.remainingPct)) return "";
       const circumference = 2 * Math.PI * radius;
@@ -7626,35 +7305,39 @@
     const text = escapeHtml(parts.join(" · "));
     return `<button class="t3-hud-quota-ring" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}" title="${text}" aria-label="${text}"><svg viewBox="0 0 32 32" aria-hidden="true">${arc(provider.weekly, "week", 13.5)}${arc(provider.fiveHour, "five", 9.5)}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
   }
-
   let lastQuotaRingsSig = "";
   function renderQuotaRing(providers, activeQuotaRingId) {
     const signature = JSON.stringify([hudLang, providers]);
     if (signature !== lastQuotaRingsSig) {
       lastQuotaRingsSig = signature;
       const activeButton = document.activeElement?.closest?.(".t3-hud-quota-ring");
-      const activeProvider = activeButton && quotaRings.contains(activeButton) ? activeButton.getAttribute("data-hud-provider") : null;
+      const activeProvider2 = activeButton && quotaRings.contains(activeButton) ? activeButton.getAttribute("data-hud-provider") : null;
       quotaRings.innerHTML = providers.map(hudQuotaRingMarkup).join("");
-      if (activeProvider != null) {
-        const replacement = [...quotaRings.children].find((button) => button.getAttribute("data-hud-provider") === activeProvider);
-        try { replacement?.focus({ preventScroll: true }); } catch { replacement?.focus(); }
+      if (activeProvider2 != null) {
+        const replacement = [...quotaRings.children].find((button) => button.getAttribute("data-hud-provider") === activeProvider2);
+        try {
+          replacement?.focus({ preventScroll: true });
+        } catch {
+          replacement?.focus();
+        }
       }
     }
     const primary = providers.find((provider) => provider.instanceId === activeQuotaRingId);
     const activeProvider = primary?.providerInstanceId || primary?.instanceId;
     [...quotaRings.children].forEach((button, index) => {
       const provider = providers[index];
+      if (!provider) return;
       button.toggleAttribute("data-hud-quota-active", (provider.providerInstanceId || provider.instanceId) === activeProvider);
       button.toggleAttribute("data-hud-quota-primary", provider === primary);
     });
   }
 
+  // src/renderer/stats-render.ts
   let lastTopbarSig = "";
-  let lastTaskRuntimeSig = "";
+  var lastTaskRuntimeSig = "";
   function renderTopbarStats(stats) {
     if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
     latestStats = stats;
-    // Reset route state before taking an idle snapshot, so resolve does not erase the new baseline.
     if (turnSpeedState.route !== String(currentPathHint || "")) {
       resolveHudTurnSpeed(turnSpeedState, { ok: false }, null, currentPathHint);
       resetLiveStreamSampler(currentPathHint);
@@ -7662,14 +7345,12 @@
     const nextProvider = String(stats?.provider || "");
     const samplerProvider = String(streamSampler?.provider || "");
     const providerChanged = Boolean(
-      nextProvider && (
-        (turnSpeedState.baselineProvider && turnSpeedState.baselineProvider !== nextProvider) ||
-        (samplerProvider && samplerProvider !== nextProvider)
-      )
+      nextProvider && (turnSpeedState.baselineProvider && turnSpeedState.baselineProvider !== nextProvider || samplerProvider && samplerProvider !== nextProvider)
     );
     if (!(stats?.ok && stats.isRunning) || providerChanged) {
-      // Capture the final DOM synchronously: a new turn can start before the next sampler tick.
-      if (providerChanged || turnSpeedState.active || liveStreamTps != null || streamSampler.samples.length > 0) clearActiveStreamSamples();
+      if (providerChanged || turnSpeedState.active || liveStreamTps != null || streamSampler.samples.length > 0) {
+        clearActiveStreamSamples();
+      }
       const idleSnapshot = getAssistantStreamSnapshot(document.querySelector("[data-chat-column]"));
       turnSpeedState.baselineMessageId = String(idleSnapshot?.messageId || "");
       turnSpeedState.baselineCaptured = true;
@@ -7685,21 +7366,15 @@
     const statsProvider = nextProvider;
     const activeSamplerProvider = streamSampler?.provider ? String(streamSampler.provider) : "";
     const liveSampleConfirmedNewTurn = Boolean(
-      turnSpeedState.baselineCaptured === true && samplerMessageId !== "" &&
-        samplerMessageId !== baselineMessageId &&
-        streamSampler.liveTps != null && streamSampler.messageId === samplerMessageId &&
-        (!baselineProvider || !statsProvider || baselineProvider === statsProvider) &&
-        (!activeSamplerProvider || !statsProvider || activeSamplerProvider === statsProvider)
+      turnSpeedState.baselineCaptured === true && samplerMessageId !== "" && samplerMessageId !== baselineMessageId && streamSampler.liveTps != null && streamSampler.messageId === samplerMessageId && (!baselineProvider || !statsProvider || baselineProvider === statsProvider) && (!activeSamplerProvider || !statsProvider || activeSamplerProvider === statsProvider)
     );
     const speedView = resolveHudTurnSpeed(turnSpeedState, stats, liveStreamTps, currentPathHint, {
       messageId: samplerMessageId,
-      liveSampleConfirmedNewTurn,
+      liveSampleConfirmedNewTurn
     });
     if (speedView.routeChanged) {
       resetLiveStreamSampler(currentPathHint);
     } else if (speedView.started && stats?.isRunning) {
-      // First frame of a new turn: keep only a sampler proven to be from a new
-      // assistant message of this turn; otherwise drop any stale live rate.
       if (liveStreamTps != null && !liveSampleConfirmedNewTurn) {
         clearActiveStreamSamples();
       } else if (liveStreamTps == null) {
@@ -7711,7 +7386,6 @@
     renderQuotaRing(qInfo.providerQuotas, qInfo.activeQuotaRingId);
     refreshExternalQuotas();
     refreshRemoteExternalQuotas();
-
     let nextDotClass;
     let nextSpeed;
     let nextCache;
@@ -7724,18 +7398,13 @@
     const nextCtxTxt = ctxPctNum != null ? `${ctxPctNum}%` : "--";
     const nextRingOffset = (RING_CIRC * (1 - Math.max(0, Math.min(100, qInfo.ctxPct || 0)) / 100)).toFixed(2);
     const nextRingColor = contextColor(qInfo.ctxPct);
-    let nextBranch = t(window.innerWidth < 640 ? "graph" : "gitGraph");
+    const nextBranch = t(window.innerWidth < 640 ? "graph" : "gitGraph");
     let hideDirty = false;
     const validTps = (value) => typeof value === "number" && Number.isFinite(value) && value > 0;
-    const lastTurnTps = stats?.ok && stats.nonThreadRoute !== "new"
-      ? (validTps(stats.speed?.prevDecodeTps) ? stats.speed.prevDecodeTps
-        : validTps(stats.speed?.lastDecodeTps) ? stats.speed.lastDecodeTps : null)
-      : null;
+    const lastTurnTps = stats?.ok && stats.nonThreadRoute !== "new" ? validTps(stats.speed?.prevDecodeTps) ? stats.speed.prevDecodeTps : validTps(stats.speed?.lastDecodeTps) ? stats.speed.lastDecodeTps : null : null;
     const sessionSpeed = lastTurnTps != null ? { kind: "last", value: lastTurnTps } : baseSessionSpeed;
-    const speedLabel = sessionSpeed.kind === "last" ? "" :
-      sessionSpeed.kind === "average" ? (hudLang === "zh" ? "均速 " : "Avg ") : "";
+    const speedLabel = sessionSpeed.kind === "last" ? "" : sessionSpeed.kind === "average" ? hudLang === "zh" ? "均速 " : "Avg " : "";
     nextSpeed = sessionSpeed.value == null ? "-- tok/s" : `${sessionSpeed.value.toFixed(1)} tok/s`;
-
     if (!stats || !stats.ok) {
       nextDotClass = "t3-hud-dot";
       nextCache = "--%";
@@ -7758,7 +7427,6 @@
       const totalUsd = stats.cost.withSubagentsUsd;
       nextCost = formatUsd(totalUsd);
     }
-
     const sig = `${nextDotClass}|${speedLabel}${nextSpeed}|${nextCacheLabel}|${nextCache}|${nextCacheTitle}|${nextCacheColor}|${nextTokens}|${nextCost}|${nextCtxTxt}|${nextRingOffset}|${nextRingColor}|${nextBranch}|${hideDirty}|${hudLang}`;
     if (sig !== lastTopbarSig) {
       lastTopbarSig = sig;
@@ -7780,20 +7448,16 @@
       branchBtnText.textContent = nextBranch;
       if (hideDirty) dirtyBadge.style.display = "none";
     }
-
     if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
     const tr = stats?.taskRuntime && typeof stats.taskRuntime === "object" ? stats.taskRuntime : null;
     const rtEnvId = String(
-      stats?.environmentId ||
-      (typeof lastRemotePayload === "object" && lastRemotePayload?.environmentId) ||
-      (typeof readLiveT3State === "function" ? readLiveT3State()?.environmentId : "") ||
-      ""
+      stats?.environmentId || typeof lastRemotePayload === "object" && lastRemotePayload?.environmentId || (typeof readLiveT3State === "function" ? readLiveT3State()?.environmentId : "") || ""
     ).trim();
     const runtimeDetail = {
       threadId: stats?.threadId || null,
       ok: Boolean(stats?.ok),
       nonThreadRoute: stats?.nonThreadRoute || null,
-      taskRuntime: tr,
+      taskRuntime: tr
     };
     if (typeof hudInstanceId === "string" && hudInstanceId) runtimeDetail.instanceId = hudInstanceId;
     if (rtEnvId) runtimeDetail.environmentId = rtEnvId;
@@ -7804,18 +7468,21 @@
       runtimeDetail.environmentId || null,
       tr ? Boolean(tr.isRunning) : null,
       tr ? Number(tr.activeSubagentCount || 0) : null,
-      tr ? (tr.startedAtMs ?? null) : null,
-      tr ? (tr.completedAtMs ?? null) : null,
+      tr ? tr.startedAtMs ?? null : null,
+      tr ? tr.completedAtMs ?? null : null
     ]);
     if (runtimeSig !== lastTaskRuntimeSig) {
       if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
       lastTaskRuntimeSig = runtimeSig;
-      try { window.__t3HudLastTaskRuntime = runtimeDetail; } catch {}
+      try {
+        window.__t3HudLastTaskRuntime = runtimeDetail;
+      } catch {
+      }
       try {
         window.dispatchEvent(new CustomEvent("t3-hud-task-runtime", { detail: runtimeDetail }));
-      } catch {}
+      } catch {
+      }
     }
-
     updateLayoutPosition();
     if (popover.classList.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider) {
       renderQuotaRingPopover(currentPopoverProvider);
@@ -7824,15 +7491,13 @@
     }
   }
 
+  // src/renderer/git-graph.ts
   function graphLaneCount(maxLanes) {
     return Math.max(1, Math.min(64, Math.floor(Number(maxLanes) || 1)));
   }
-
   function graphColumnWidth(maxLanes) {
     return Math.max(52, Math.min(130, graphLaneCount(maxLanes) * 16 + 28));
   }
-
-  // One 38px SVG per row, flush with its neighbors so swimlanes stay continuous.
   function buildRowSvg(commit, maxLanes) {
     const lanesShown = graphLaneCount(maxLanes);
     const width = graphColumnWidth(maxLanes) - 1;
@@ -7844,7 +7509,6 @@
     const lane = laneIndex(commit.lane);
     const cx = xFor(lane);
     let paths = "";
-
     for (const l of commit.passThroughLanes || []) {
       const x = xFor(l);
       paths += `<line x1="${x}" y1="0" x2="${x}" y2="${rowH}" stroke="${laneColor(laneIndex(l))}" stroke-width="1.6" stroke-opacity="0.6" />`;
@@ -7852,26 +7516,17 @@
     for (const inLane of commit.incomingLanes || []) {
       const ix = xFor(inLane);
       const col = laneColor(laneIndex(inLane));
-      paths += ix === cx
-        ? `<line x1="${cx}" y1="0" x2="${cx}" y2="${midY}" stroke="${col}" stroke-width="1.6" stroke-opacity="0.6" />`
-        : `<path d="M ${ix} 0 C ${ix} 10, ${cx} 9, ${cx} ${midY}" fill="none" stroke="${col}" stroke-width="1.6" stroke-opacity="0.75" />`;
+      paths += ix === cx ? `<line x1="${cx}" y1="0" x2="${cx}" y2="${midY}" stroke="${col}" stroke-width="1.6" stroke-opacity="0.6" />` : `<path d="M ${ix} 0 C ${ix} 10, ${cx} 9, ${cx} ${midY}" fill="none" stroke="${col}" stroke-width="1.6" stroke-opacity="0.75" />`;
     }
     for (const conn of commit.parentConnections || []) {
       const tx = xFor(conn.toLane);
       const col = laneColor(conn.type === "branch-parent" ? laneIndex(conn.toLane) : lane);
-      paths += tx === cx
-        ? `<line x1="${cx}" y1="${midY}" x2="${cx}" y2="${rowH}" stroke="${col}" stroke-width="1.6" stroke-opacity="0.6" />`
-        : `<path d="M ${cx} ${midY} C ${cx} 29, ${tx} 28, ${tx} ${rowH}" fill="none" stroke="${col}" stroke-width="1.6" stroke-opacity="0.75" />`;
+      paths += tx === cx ? `<line x1="${cx}" y1="${midY}" x2="${cx}" y2="${rowH}" stroke="${col}" stroke-width="1.6" stroke-opacity="0.6" />` : `<path d="M ${cx} ${midY} C ${cx} 29, ${tx} 28, ${tx} ${rowH}" fill="none" stroke="${col}" stroke-width="1.6" stroke-opacity="0.75" />`;
     }
-
     const isHead = (commit.refs || []).some((r) => r.isHead || r.kind === "head");
-    const nodeSvg = isHead
-      ? `<circle cx="${cx}" cy="${midY}" r="5.5" fill="var(--git-lane-bg)" stroke="#5d5d5d" stroke-width="1.5" /><circle cx="${cx}" cy="${midY}" r="2.6" fill="#5d5d5d" />`
-      : `<circle cx="${cx}" cy="${midY}" r="3.2" fill="${laneColor(lane)}" />`;
+    const nodeSvg = isHead ? `<circle cx="${cx}" cy="${midY}" r="5.5" fill="var(--git-lane-bg)" stroke="#5d5d5d" stroke-width="1.5" /><circle cx="${cx}" cy="${midY}" r="2.6" fill="#5d5d5d" />` : `<circle cx="${cx}" cy="${midY}" r="3.2" fill="${laneColor(lane)}" />`;
     return `<svg width="${width}" height="${rowH}" viewBox="0 0 ${width} ${rowH}" style="display:block" aria-hidden="true">${paths}${nodeSvg}</svg>`;
   }
-
-  // Accept both existing backend HEAD-as-branch records and separately emitted HEAD refs.
   function displayCommitRefs(refs) {
     const expanded = [];
     for (const ref of refs || []) {
@@ -7881,7 +7536,8 @@
         const branch = label.replace(/^HEAD\s*(?:->|→)\s*/, "");
         if (branch && branch !== "HEAD") expanded.push({ kind: "branch", label: branch, isHead: false });
       } else {
-        expanded.push({ kind: ["branch", "remote", "tag"].includes(ref.kind) ? ref.kind : "branch", label, isHead: false });
+        const kind = ref.kind === "branch" || ref.kind === "remote" || ref.kind === "tag" ? ref.kind : "branch";
+        expanded.push({ kind, label, isHead: false });
       }
     }
     const seen = new Set();
@@ -7891,10 +7547,9 @@
       return true;
     });
   }
-
   function formatCommitDate(commit) {
     if (Number(commit.timestamp) > 0) {
-      const date = new Date(Number(commit.timestamp) * 1000);
+      const date = new Date(Number(commit.timestamp) * 1e3);
       if (Number.isFinite(date.getTime())) {
         const two = (n) => String(n).padStart(2, "0");
         return `${two(date.getMonth() + 1)}/${two(date.getDate())} ${two(date.getHours())}:${two(date.getMinutes())}`;
@@ -7902,7 +7557,6 @@
     }
     return commit.relTime || "--";
   }
-
   function isTestFilePath(filePath) {
     let p = String(filePath || "").trim();
     if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
@@ -7915,40 +7569,25 @@
     }
     p = p.replace(/\/+/g, "/").replace(/^\/+/, "");
     if (!p) return false;
-    return (
-      /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs?|e2e|cypress|playwright)\//i.test(p) ||
-      /(?:^|\/)(?:test|spec)\.[a-z0-9]+$/i.test(p) ||
-      /(?:^|\/)test_[^/]+\.[a-z0-9]+$/i.test(p) ||
-      /(?:\.|_|-)(?:test|spec|tests|specs|e2e)\.[a-z0-9]+$/i.test(p) ||
-      /(?:Test|Tests|Spec|Specs)\.(?:java|kt|swift|cs|go|rb|php)$/i.test(p)
-    );
+    return /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs?|e2e|cypress|playwright)\//i.test(p) || /(?:^|\/)(?:test|spec)\.[a-z0-9]+$/i.test(p) || /(?:^|\/)test_[^/]+\.[a-z0-9]+$/i.test(p) || /(?:\.|_|-)(?:test|spec|tests|specs|e2e)\.[a-z0-9]+$/i.test(p) || /(?:Test|Tests|Spec|Specs)\.(?:java|kt|swift|cs|go|rb|php)$/i.test(p);
   }
-
   function normalizeDiffBucket(bucket) {
     return {
       added: Math.max(0, Number(bucket?.added) || 0),
       deleted: Math.max(0, Number(bucket?.deleted) || 0),
-      files: Math.max(0, Number(bucket?.files) || 0),
+      files: Math.max(0, Number(bucket?.files) || 0)
     };
   }
-
   function hasValidDiffStats(stats) {
-    return !!(
-      stats &&
-      typeof stats === "object" &&
-      stats.total &&
-      typeof stats.total === "object" &&
-      (stats.total.added != null || stats.total.deleted != null || stats.total.files != null)
-    );
+    return !!(stats && typeof stats === "object" && stats.total && typeof stats.total === "object" && (stats.total.added != null || stats.total.deleted != null || stats.total.files != null));
   }
-
   function computeDiffStatsFromFiles(files) {
     const list = Array.isArray(files) ? files : [];
     const code = { added: 0, deleted: 0, files: 0 };
     const test = { added: 0, deleted: 0, files: 0 };
     for (const f of list) {
       if (!f || typeof f !== "object") continue;
-      const isTest = f.category === "test" || (f.category !== "code" && isTestFilePath(f.path));
+      const isTest = f.category === "test" || f.category !== "code" && isTestFilePath(f.path);
       const bucket = isTest ? test : code;
       bucket.added += Math.max(0, Number(f.added) || 0);
       bucket.deleted += Math.max(0, Number(f.deleted) || 0);
@@ -7960,17 +7599,16 @@
       total: {
         added: code.added + test.added,
         deleted: code.deleted + test.deleted,
-        files: code.files + test.files,
-      },
+        files: code.files + test.files
+      }
     };
   }
-
   function resolveDiffStats(rawStats, files) {
     if (hasValidDiffStats(rawStats)) {
       return {
         code: normalizeDiffBucket(rawStats.code),
         test: normalizeDiffBucket(rawStats.test),
-        total: normalizeDiffBucket(rawStats.total),
+        total: normalizeDiffBucket(rawStats.total)
       };
     }
     if (Array.isArray(files) && files.length > 0) {
@@ -7978,7 +7616,6 @@
     }
     return null;
   }
-
   function computeGitStatPopoverPos(triggerRect, popSize, viewport) {
     const vw = Math.max(1, Number(viewport?.width) || 1024);
     const vh = Math.max(1, Number(viewport?.height) || 768);
@@ -8002,7 +7639,6 @@
     }
     return { left, top, flipped };
   }
-
   function buildGitStatPopoverHtml(stats) {
     const resolved = resolveDiffStats(stats, null);
     if (!resolved) return "";
@@ -8020,14 +7656,12 @@
       <span class="t3-git-stat-pop-num t3-git-stat-pop-total-num t3-diff-del">-${total.deleted}</span>
     </div>`;
   }
-
   function hideGitStatPopover() {
     activeStatPopoverTrigger = null;
     if (!gitStatPopoverEl) return;
     gitStatPopoverEl.classList.remove("visible");
     gitStatPopoverEl.setAttribute("aria-hidden", "true");
   }
-
   function showGitStatPopover(triggerEl, stats) {
     if (!gitStatPopoverEl || !triggerEl) return;
     const html = buildGitStatPopoverHtml(stats);
@@ -8049,7 +7683,6 @@
     gitStatPopoverEl.style.left = `${pos.left}px`;
     gitStatPopoverEl.style.top = `${pos.top}px`;
   }
-
   function renderBranchDiffBar() {
     if (!branchDiffBarEl) return;
     const bd = latestGraph?.ok && !latestGraph.isRemoteGit && !latestGraph.remoteOnly ? latestGraph.branchDiff : null;
@@ -8062,9 +7695,7 @@
     const isWorktree = bd.kind === "worktree";
     const label = isWorktree ? t("worktreeChanges") : t("branchChanges");
     const baseRef = String(bd.baseRef || "").trim();
-    const baseHtml = baseRef
-      ? `<span class="t3-git-branch-diff-base" title="${escapeHtml(baseRef)}">${escapeHtml(t("compareVs"))} ${escapeHtml(baseRef)}</span>`
-      : "";
+    const baseHtml = baseRef ? `<span class="t3-git-branch-diff-base" title="${escapeHtml(baseRef)}">${escapeHtml(t("compareVs"))} ${escapeHtml(baseRef)}</span>` : "";
     const active = selectedCommitHash === BRANCH_DIFF_SELECTION_KEY && !commitPane.classList.contains("hidden");
     branchDiffBarEl.classList.remove("hidden");
     branchDiffBarEl.innerHTML = `
@@ -8080,26 +7711,22 @@
       <span class="t3-git-branch-diff-hint">${escapeHtml(t("clickToInspect"))}</span>
     `;
   }
-
   async function openBranchDiffDetail() {
-    if (
-      !latestGraph?.ok ||
-      latestGraph.isRemoteGit ||
-      latestGraph.remoteOnly ||
-      !String(latestGraph.branchDiff?.baseRef || "").trim()
-    ) {
+    if (!latestGraph?.ok || latestGraph.isRemoteGit || latestGraph.remoteOnly || !String(latestGraph.branchDiff?.baseRef || "").trim()) {
       return;
     }
     const bd = latestGraph.branchDiff;
-    if (!bd.diffStats) return;
+    if (!bd || !bd.diffStats) return;
     hideGitStatPopover();
     if (selectedCommitHash === BRANCH_DIFF_SELECTION_KEY && !commitPane.classList.contains("hidden")) {
       clearCommitPaneDom();
       renderGitGraphList();
       return;
     }
-    const reqSeq = ++detailReqSeq;
-    const branchReqSeq = ++branchDiffReqSeq;
+    const reqSeq = detailReqSeq + 1;
+    detailReqSeq = reqSeq;
+    const branchReqSeq = branchDiffReqSeq + 1;
+    branchDiffReqSeq = branchReqSeq;
     selectedCommitHash = BRANCH_DIFF_SELECTION_KEY;
     selectedCommitDetail = null;
     activeDetailJumpKey = null;
@@ -8108,9 +7735,8 @@
     const isWorktree = bd.kind === "worktree";
     const baseRef = String(bd.baseRef || "").trim();
     commitMsgEl.textContent = t("loadingBranchDiff");
-    commitMetaEl.textContent = baseRef ? `${t("compareVs")} ${baseRef}` : (isWorktree ? t("worktreeChanges") : t("branchChanges"));
+    commitMetaEl.textContent = baseRef ? `${t("compareVs")} ${baseRef}` : isWorktree ? t("worktreeChanges") : t("branchChanges");
     commitBodyEl.textContent = "";
-
     const hintSnap = getRouteHint();
     const fallbackSnap = typeof getFallbackCwd === "function" ? getFallbackCwd() : null;
     const envSnap = fallbackSnap?.environmentId || lastRemotePayload?.environmentId || "";
@@ -8121,22 +7747,15 @@
         threadHint: hintSnap,
         baseRef: bd.baseRef,
         fallbackCwd: fallbackSnap,
-        ...(envSnap ? { environmentId: envSnap } : {}),
+        ...envSnap ? { environmentId: envSnap } : {}
       });
     } catch (err) {
-      res = { ok: false, error: String(err?.message || err || t("readFail")) };
+      const errMsg = err instanceof Error ? err.message : String(err || t("readFail"));
+      res = { ok: false, error: errMsg };
     }
     const curFallback = typeof getFallbackCwd === "function" ? getFallbackCwd() : null;
     const curEnv = curFallback?.environmentId || lastRemotePayload?.environmentId || "";
-    if (
-      branchReqSeq !== branchDiffReqSeq ||
-      reqSeq !== detailReqSeq ||
-      selectedCommitHash !== BRANCH_DIFF_SELECTION_KEY ||
-      !drawerOpen ||
-      getRouteHint() !== hintSnap ||
-      curEnv !== envSnap ||
-      (lastRemotePayload?.threadId || null) !== threadSnap
-    ) {
+    if (branchReqSeq !== branchDiffReqSeq || reqSeq !== detailReqSeq || selectedCommitHash !== BRANCH_DIFF_SELECTION_KEY || !drawerOpen || getRouteHint() !== hintSnap || curEnv !== envSnap || (lastRemotePayload?.threadId || null) !== threadSnap) {
       return;
     }
     if (!res || !res.ok) {
@@ -8148,12 +7767,11 @@
       isBranchDiff: true,
       kind: res.kind || bd.kind || "branch",
       baseRef: res.baseRef || bd.baseRef || "",
-      diffStats: resolveDiffStats(res.diffStats, res.files) || resolveDiffStats(bd.diffStats, null),
+      diffStats: resolveDiffStats(res.diffStats, res.files) || resolveDiffStats(bd.diffStats, null) || void 0
     };
     selectedCommitDetail = detail;
     renderCommitDetail(detail);
   }
-
   function gitTableHeader() {
     return `<div class="t3-git-table-head" role="row">
       <div role="columnheader">${escapeHtml(t("graphColumn"))}</div>
@@ -8163,7 +7781,6 @@
       <div class="t3-git-sha" role="columnheader">${escapeHtml(t("commitColumn"))}</div>
     </div>`;
   }
-
   function renderGitGraphList() {
     if (!latestGraph) return;
     hideGitStatPopover();
@@ -8178,23 +7795,18 @@
       dirtyBadge.style.display = "none";
       if (latestGraph.remoteOnly) {
         const remoteCwd = latestGraph.remoteCwd || "";
-        const msg =
-          hudLang === "en"
-            ? `This thread runs on a remote server (${remoteCwd}); its Git repo is not mounted locally`
-            : `当前会话运行在远程服务器 (${remoteCwd})，本地无法直接读取远端 Git 仓库`;
+        const msg = hudLang === "en" ? `This thread runs on a remote server (${remoteCwd}); its Git repo is not mounted locally` : `当前会话运行在远程服务器 (${remoteCwd})，本地无法直接读取远端 Git 仓库`;
         gitListEl.innerHTML = header + `<div class="t3-empty-msg">${escapeHtml(msg)}</div>`;
         return;
       }
       gitListEl.innerHTML = header + `<div class="t3-empty-msg">${escapeHtml(latestGraph.error || t("noCommits"))}</div>`;
       return;
     }
-
     drawer.style.setProperty("--git-graph-width", `${graphColumnWidth(latestGraph.maxLanes)}px`);
     branchPillEl.textContent = latestGraph.projectTitle || latestGraph.currentBranch || "HEAD";
     branchPillEl.title = [latestGraph.repoPath, latestGraph.currentBranch].filter(Boolean).join(" · ");
     branchBtnText.textContent = t(window.innerWidth < 640 ? "graph" : "gitGraph");
     renderBranchDiffBar();
-
     const wt = latestGraph.workingTree;
     if (wt && !wt.clean) {
       statusBadgeEl.textContent = `${wt.total} ${t("uncommitted")}`;
@@ -8211,38 +7823,31 @@
       dirtyBadge.style.display = "none";
     }
     scheduleLayoutSync();
-
     const q = (searchInput.value || "").trim().toLowerCase();
     const commits = (latestGraph.commits || []).filter((c) => {
       if (!q) return true;
-      return [c.subject, c.shortHash, c.hash, c.author, ...displayCommitRefs(c.refs).map((r) => r.label)]
-        .some((value) => String(value || "").toLowerCase().includes(q));
+      return [c.subject, c.shortHash, c.hash, c.author, ...displayCommitRefs(c.refs).map((r) => r.label)].some(
+        (value) => String(value || "").toLowerCase().includes(q)
+      );
     });
-
     if (commits.length === 0) {
       gitListEl.innerHTML = header + `<div class="t3-empty-msg">${escapeHtml(t(q ? "noMatch" : "noCommits"))}</div>`;
       return;
     }
-
-    const historyText = latestGraph.partialHistory
-      ? latestGraph.historyScope === "repo-activity"
-        ? (hudLang === "en" ? "Recent repository activity may include other branches; relationships are unknown." : "最近仓库活动可能包含其他分支；提交关系未知。")
-        : (hudLang === "en" ? "Showing available history; commit relationships may be unknown." : "显示当前可用历史；提交之间的关系可能未知。")
-      : latestGraph.firstParentOnly ? (hudLang === "en" ? "Remote history follows first parents; merge connections may be incomplete." : "远端提交历史；合并分支的连线可能不完整。") : "";
+    const historyText = latestGraph.partialHistory ? latestGraph.historyScope === "repo-activity" ? hudLang === "en" ? "Recent repository activity may include other branches; relationships are unknown." : "最近仓库活动可能包含其他分支；提交关系未知。" : hudLang === "en" ? "Showing available history; commit relationships may be unknown." : "显示当前可用历史；提交之间的关系可能未知。" : latestGraph.firstParentOnly ? hudLang === "en" ? "Remote history follows first parents; merge connections may be incomplete." : "远端提交历史；合并分支的连线可能不完整。" : "";
     const historyNotice = historyText ? `<div class="t3-empty-msg">${escapeHtml(historyText)}</div>` : "";
+    const maxLanes = latestGraph.maxLanes;
     gitListEl.innerHTML = header + historyNotice + commits.map((c) => {
       const refs = displayCommitRefs(c.refs);
-      const refsHtml = refs.length ? `<span class="t3-git-refs">${refs.map((r) =>
-        `<span class="t3-git-ref ${r.kind}${r.label.length <= 18 ? " short" : ""}" title="${escapeHtml(r.label)}">${GIT_BRANCH_ICON}<span class="t3-git-ref-label">${escapeHtml(r.label)}</span></span>`
+      const refsHtml = refs.length ? `<span class="t3-git-refs">${refs.map(
+        (r) => `<span class="t3-git-ref ${r.kind}${r.label.length <= 18 ? " short" : ""}" title="${escapeHtml(r.label)}">${GIT_BRANCH_ICON}<span class="t3-git-ref-label">${escapeHtml(r.label)}</span></span>`
       ).join("")}</span>` : "";
       const selected = c.hash === selectedCommitHash;
       const shortHash = String(c.shortHash || c.hash || "").slice(0, 7);
       const rowStats = resolveDiffStats(c.diffStats, null);
-      const rowStatHtml = rowStats && (rowStats.total.added > 0 || rowStats.total.deleted > 0)
-        ? `<span class="t3-git-row-stat" data-git-stat-trigger="commit" data-stat-hash="${escapeHtml(c.hash)}"><span class="t3-diff-add">+${rowStats.total.added}</span><span class="t3-diff-del">-${rowStats.total.deleted}</span></span>`
-        : "";
+      const rowStatHtml = rowStats && (rowStats.total.added > 0 || rowStats.total.deleted > 0) ? `<span class="t3-git-row-stat" data-git-stat-trigger="commit" data-stat-hash="${escapeHtml(c.hash)}"><span class="t3-diff-add">+${rowStats.total.added}</span><span class="t3-diff-del">-${rowStats.total.deleted}</span></span>` : "";
       return `<div class="t3-git-row${selected ? " selected" : ""}" role="row" tabindex="0" aria-selected="${selected}" data-hash="${escapeHtml(c.hash)}">
-        <div class="t3-git-graph-cell" role="cell">${q ? "" : buildRowSvg(c, latestGraph.maxLanes)}</div>
+        <div class="t3-git-graph-cell" role="cell">${q ? "" : buildRowSvg(c, maxLanes)}</div>
         <div class="t3-git-main-cell" role="cell">${refsHtml}<span class="t3-git-subj" title="${escapeHtml(c.subject)}">${escapeHtml(c.subject)}</span>${rowStatHtml}</div>
         <div class="t3-git-date" role="cell"><span class="t3-git-cell-text" title="${escapeHtml(c.relTime)}">${escapeHtml(formatCommitDate(c))}</span></div>
         <div class="t3-git-author" role="cell"><span class="t3-git-cell-text" title="${escapeHtml(c.author)}">${escapeHtml(c.author)}</span></div>
@@ -8250,7 +7855,6 @@
       </div>`;
     }).join("");
   }
-
   function formatColoredPatch(patch) {
     if (!patch) return "";
     const stripDiffPrefix = (raw, prefix) => {
@@ -8275,7 +7879,7 @@
     for (const line of String(patch).split("\n")) {
       if (line.startsWith("diff --git ")) {
         const m = line.match(/^diff --git\s+(?:"a\/([^"]+)"|a\/(\S+))\s+(?:"b\/([^"]+)"|b\/(.+))$/);
-        const initialFile = m ? (m[3] || m[4] || m[1] || m[2] || "") : "";
+        const initialFile = m ? m[3] || m[4] || m[1] || m[2] || "" : "";
         current = { file: initialFile, lines: [], sawDiffHeader: true, sawHunk: false };
         sections.push(current);
         newLine = null;
@@ -8291,7 +7895,7 @@
         remainingOld = 0;
         remainingNew = 0;
         const oldPath = stripDiffPrefix(line.slice(4), "a/");
-        if (!current || (!current.sawDiffHeader && current.sawHunk)) {
+        if (!current || !current.sawDiffHeader && current.sawHunk) {
           current = { file: oldPath && oldPath !== "/dev/null" ? oldPath : "", lines: [], sawDiffHeader: false, sawHunk: false };
           sections.push(current);
           newLine = null;
@@ -8315,9 +7919,9 @@
       if (line.startsWith("@@")) {
         const m = line.match(/^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/);
         if (m) {
-          remainingOld = m[2] !== undefined ? Number(m[2]) : 1;
+          remainingOld = m[2] !== void 0 ? Number(m[2]) : 1;
           newLine = Number(m[3]);
-          remainingNew = m[4] !== undefined ? Number(m[4]) : 1;
+          remainingNew = m[4] !== void 0 ? Number(m[4]) : 1;
           inHunk = remainingOld > 0 || remainingNew > 0;
         } else {
           newLine = null;
@@ -8330,11 +7934,11 @@
         continue;
       }
       if (line.startsWith("+")) {
-        const lineAttr = newLine != null ? ` data-patch-line="${newLine}"` : "";
+        const lineAttr2 = newLine != null ? ` data-patch-line="${newLine}"` : "";
         if (newLine != null) newLine += 1;
         if (inHunk && remainingNew > 0) remainingNew -= 1;
         if (inHunk && remainingOld <= 0 && remainingNew <= 0) inHunk = false;
-        sec.lines.push(`<div class="t3-patch-line t3-diff-add"${lineAttr}>${esc}</div>`);
+        sec.lines.push(`<div class="t3-patch-line t3-diff-add"${lineAttr2}>${esc}</div>`);
         continue;
       }
       if (line.startsWith("-")) {
@@ -8356,17 +7960,14 @@
       }
       sec.lines.push(`<div class="t3-patch-line"${lineAttr}>${esc || " "}</div>`);
     }
-    return sections
-      .map((sec) => {
-        const escFile = escapeHtml(sec.file);
-        return `<div class="t3-patch-file" data-diff-file="${escFile}" data-patch-file="${escFile}">${sec.lines.join("")}</div>`;
-      })
-      .join("");
+    return sections.map((sec) => {
+      const escFile = escapeHtml(sec.file);
+      return `<div class="t3-patch-file" data-diff-file="${escFile}" data-patch-file="${escFile}">${sec.lines.join("")}</div>`;
+    }).join("");
   }
-
   function clearCommitPaneDom() {
-    detailReqSeq += 1;
-    if (typeof branchDiffReqSeq === "number") branchDiffReqSeq += 1;
+    detailReqSeq = detailReqSeq + 1;
+    if (typeof branchDiffReqSeq === "number") branchDiffReqSeq = branchDiffReqSeq + 1;
     if (typeof hideGitStatPopover === "function") hideGitStatPopover();
     selectedCommitHash = null;
     selectedCommitDetail = null;
@@ -8376,7 +7977,6 @@
     commitMetaEl.textContent = "";
     commitBodyEl.textContent = "";
   }
-
   function clearGitDrawerDom() {
     hideGitStatPopover();
     clearCommitPaneDom();
@@ -8388,7 +7988,6 @@
     }
     gitListEl.textContent = "";
   }
-
   function getFallbackCwd() {
     if (!lastRemotePayload) return null;
     const cwd = lastRemotePayload.gitCwd || lastRemotePayload.repoPath || null;
@@ -8397,123 +7996,155 @@
     return { cwd, environmentId };
   }
 
-  // Remote Git bundle over the T3 Connect WebSocket relay: pulls the raw git
-  // metadata files out of the remote repo and lets the backend assemble them.
+  // src/renderer/git-detail.ts
   async function fetchRemoteGitBundle(envId, cwd, branch, options = {}) {
     if (typeof window.__t3HudRemoteRpc !== "function" || !envId || !cwd) return null;
+    const self = fetchRemoteGitBundle;
     const identity = JSON.stringify([envId, cwd, branch || "", options.threadId || ""]);
-    const inFlight = fetchRemoteGitBundle.inFlight ||= new Map();
-    if (inFlight.has(identity)) return inFlight.get(identity);
+    const inFlight = self.inFlight ||= new Map();
+    if (inFlight.has(identity)) return inFlight.get(identity) ?? null;
     const work = (async () => {
-      const rpc = (tag, payload) => window.__t3HudRemoteRpc(envId, tag, payload, 4500)
-        .then((result) => result?.ok ? result.value : null).catch(() => null);
+      const rpc = (tag, payload) => window.__t3HudRemoteRpc(envId, tag, payload, 4500).then((result2) => result2?.ok ? result2.value : null).catch(() => null);
       const readFile = (relativePath) => rpc("projects.readFile", { cwd, relativePath, allowMissing: true });
       const toText = (value) => {
         if (typeof value === "string") return value;
-        if (value && typeof value === "object" && !value.truncated && value.exists !== false) return value.contents ?? value.content ?? value.text ?? value.fileContent ?? null;
+        const rec = value && typeof value === "object" ? value : null;
+        if (rec && !rec.truncated && rec.exists !== false) {
+          const candidate = rec.contents ?? rec.content ?? rec.text ?? rec.fileContent ?? null;
+          return typeof candidate === "string" ? candidate : null;
+        }
         return null;
       };
       const [headRaw, packedRaw, logRaw, configRaw, refs, status, branchResult] = await Promise.all([
-        readFile(".git/HEAD"), readFile(".git/packed-refs"), readFile(".git/logs/HEAD"), readFile(".git/config"),
-        rpc("vcs.listRefs", { cwd, limit: 50 }), rpc("vcs.refreshStatus", { cwd }),
-        rpc("review.getBranchCommits", { cwd }),
+        readFile(".git/HEAD"),
+        readFile(".git/packed-refs"),
+        readFile(".git/logs/HEAD"),
+        readFile(".git/config"),
+        rpc("vcs.listRefs", { cwd, limit: 50 }),
+        rpc("vcs.refreshStatus", { cwd }),
+        rpc("review.getBranchCommits", { cwd })
       ]);
       let branchCommits = branchResult;
       if (!toText(logRaw) && (!Array.isArray(branchResult?.commits) || !branchResult.commits.length)) {
         const range = await rpc("review.getBranchCommits", { cwd, baseRef: "HEAD~1" });
         if (Array.isArray(range?.commits) && range.commits.length) branchCommits = range;
       }
-      // Existing reflog/branch rows are displayed as partial history. Reflog
-      // entries are never treated as parent edges; no per-commit requests run
-      // until a user opens a commit's detail.
       const bundle = {
-        environmentId: envId, cwd, branch: branch || null,
-        gitConfig: null, gitHead: toText(headRaw), packedRefs: toText(packedRaw), headLog: toText(logRaw),
-        vcsRefs: refs ?? null, vcsStatus: status ?? null, branchCommits: branchCommits ?? null,
-        nativeCommits: [], nativeHistoryTruncated: true,
+        environmentId: envId,
+        cwd,
+        branch: branch || null,
+        gitConfig: null,
+        gitHead: toText(headRaw),
+        packedRefs: toText(packedRaw),
+        headLog: toText(logRaw),
+        vcsRefs: refs ?? null,
+        vcsStatus: status ?? null,
+        branchCommits: branchCommits ?? null,
+        nativeCommits: [],
+        nativeHistoryTruncated: true
       };
-      // Reflogs can outlive or be edited independently of the actual ref.
-      // Only a detached HEAD or a verified loose/packed ref proves the tip.
-      const headText = (bundle.gitHead || "").trim();
+      const headText = String(bundle.gitHead || "").trim();
       const refMatch = headText.match(/^ref:\s*(refs\/heads\/[A-Za-z0-9_./-]+)$/);
-      const headRef = refMatch && !refMatch[1].split("/").some((part) => part === "." || part === "..") ? refMatch[1] : null;
+      const headRef = refMatch && refMatch[1] && !refMatch[1].split("/").some((part) => part === "." || part === "..") ? refMatch[1] : null;
       const headBranch = headRef ? headRef.slice("refs/heads/".length) : null;
       const looseRaw = headRef ? await readFile(`.git/${headRef}`) : null;
       const loose = toText(looseRaw)?.trim() || "";
-      const packed = headRef && looseRaw?.exists === false ? bundle.packedRefs?.split("\n").find((line) => line.endsWith(` ${headRef}`))?.split(/\s+/)[0] : null;
+      const packed = headRef && looseRaw?.exists === false ? String(bundle.packedRefs || "").split("\n").find((line) => line.endsWith(` ${headRef}`))?.split(/\s+/)[0] || null : null;
       const headSha = (/^[a-f0-9]{40}$/i.test(headText) ? headText : /^[a-f0-9]{40}$/i.test(loose) ? loose : packed || "").toLowerCase();
       const verifiedHead = /^[a-f0-9]{40}$/.test(headSha) && !/^0{40}$/.test(headSha) ? headSha : null;
       bundle.resolvedHeadSha = verifiedHead;
       const origin = toText(configRaw)?.match(/\[remote\s+"origin"\]\s*\n([\s\S]*?)(?:\n\s*\[[^\]\n]+\]\s*\n|$)/i)?.[1]?.match(/^\s*url\s*=\s*(.+?)\s*$/im)?.[1]?.trim();
       const github = origin?.match(/^(?:https:\/\/github\.com\/|git@github\.com:)([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/i);
       const githubRepo = github ? `${github[1]}/${github[2]}` : null;
-      // Revalidate HEAD, refs, status and available commit rows before reuse;
-      // cache is in-memory, bounded and scoped to this exact chat/repository.
-      const cache = fetchRemoteGitBundle.cache ||= new Map();
+      const cache = self.cache ||= new Map();
       const now = Date.now();
-      for (const [key, value] of cache) if (now - value.at > 120000) cache.delete(key);
+      for (const [k, value] of cache) if (now - value.at > 12e4) cache.delete(k);
       const key = JSON.stringify([identity, bundle.gitHead, bundle.packedRefs, bundle.headLog, verifiedHead, githubRepo, refs, status, branchCommits]);
       const safeToCache = key.length <= 65536 && headRaw != null && (!headRef || looseRaw != null) && packedRaw != null && logRaw != null && configRaw != null && refs != null && status != null && branchCommits != null;
       const hit = safeToCache && cache.get(key);
       if (hit) return JSON.parse(hit.value);
       let result = await callBackend("getRemoteGitGraph", bundle) || null;
       if (result?.ok && Array.isArray(result.commits)) {
-        const historyScope = bundle.headLog?.split("\n").some((line) => /\t(?:commit|merge\b)/i.test(line)) ? "repo-activity" : "branch-range";
-        result = { ...result, githubRepo, historyScope, commits: result.commits.map((commit) => {
-          const refs = Array.isArray(commit.refs) ? commit.refs : [];
-          const falselyMarked = refs.some((ref) => ref?.isHead === true || ref?.kind === "head");
-          const cleanRefs = refs.filter((ref) => ref?.isHead !== true && ref?.kind !== "head" &&
-            !(headBranch && ref?.kind === "branch" && ref?.label === headBranch) &&
-            !(falselyMarked && ref?.kind === "branch" && ref?.label === result.branch));
-          if (verifiedHead && String(commit.hash || "").toLowerCase() === verifiedHead) {
-            cleanRefs.unshift({ kind: "head", label: "HEAD", isHead: true });
-            if (headBranch && !cleanRefs.some((ref) => ref?.kind === "branch" && ref.label === headBranch)) cleanRefs.splice(1, 0, { kind: "branch", label: headBranch, isHead: false });
-          }
-          return { ...commit, refs: cleanRefs };
-        }) };
+        const historyScope = String(bundle.headLog || "").split("\n").some((line) => /\t(?:commit|merge\b)/i.test(line)) ? "repo-activity" : "branch-range";
+        const resultBranch = result.branch;
+        result = {
+          ...result,
+          githubRepo,
+          historyScope,
+          commits: result.commits.map((commit) => {
+            const commitRefs = Array.isArray(commit.refs) ? commit.refs : [];
+            const falselyMarked = commitRefs.some((ref) => ref?.isHead === true || ref?.kind === "head");
+            const cleanRefs = commitRefs.filter(
+              (ref) => ref?.isHead !== true && ref?.kind !== "head" && !(headBranch && ref?.kind === "branch" && ref?.label === headBranch) && !(falselyMarked && ref?.kind === "branch" && ref?.label === resultBranch)
+            );
+            if (verifiedHead && String(commit.hash || "").toLowerCase() === verifiedHead) {
+              cleanRefs.unshift({ kind: "head", label: "HEAD", isHead: true });
+              if (headBranch && !cleanRefs.some((ref) => ref?.kind === "branch" && ref.label === headBranch)) {
+                cleanRefs.splice(1, 0, { kind: "branch", label: headBranch, isHead: false });
+              }
+            }
+            return { ...commit, refs: cleanRefs };
+          })
+        };
       }
       if (safeToCache && result?.ok) {
         const value = JSON.stringify(result);
         if (value.length <= 512 * 1024) {
           cache.set(key, { at: Date.now(), value });
-          while (cache.size > 8) cache.delete(cache.keys().next().value);
+          while (cache.size > 8) {
+            const firstKey = cache.keys().next().value;
+            if (firstKey !== void 0) cache.delete(firstKey);
+            else break;
+          }
         }
       }
       return result;
     })();
     if (inFlight.size < 8) inFlight.set(identity, work);
-    try { return await work; }
-    finally { if (inFlight.get(identity) === work) inFlight.delete(identity); }
+    try {
+      return await work;
+    } finally {
+      if (inFlight.get(identity) === work) inFlight.delete(identity);
+    }
   }
-
   async function fetchRemoteCommitPreview(envId, cwd, branch, threadId, hash) {
     if (!envId || !cwd || !/^[a-f0-9]{6,40}$/i.test(hash || "") || typeof window.__t3HudRemoteRpc !== "function") return null;
+    const self = fetchRemoteCommitPreview;
     const identity = JSON.stringify([envId, cwd, branch || "", threadId || "", hash.toLowerCase()]);
-    const cache = fetchRemoteCommitPreview.cache ||= new Map();
-    const inFlight = fetchRemoteCommitPreview.inFlight ||= new Map();
+    const cache = self.cache ||= new Map();
+    const inFlight = self.inFlight ||= new Map();
     const now = Date.now();
-    for (const [key, value] of cache) if (now - value.at > 30000) cache.delete(key);
+    for (const [k, value] of cache) if (now - value.at > 3e4) cache.delete(k);
     const hit = cache.get(identity);
     if (hit) return JSON.parse(hit.value);
-    if (inFlight.has(identity)) return inFlight.get(identity);
+    if (inFlight.has(identity)) return inFlight.get(identity) ?? null;
     const work = (async () => {
-      const result = await window.__t3HudRemoteRpc(envId, "review.getDiffPreview", { cwd, commitSha: hash }, 4500).catch(() => null);
-      const sources = Array.isArray(result?.value?.sources) ? result.value.sources : [];
+      const result = await window.__t3HudRemoteRpc(envId, "review.getDiffPreview", { cwd, commitSha: hash }, 4500).catch(
+        () => null
+      );
+      const valObj = result?.value;
+      const sources = Array.isArray(valObj?.sources) ? valObj.sources : [];
       const source = sources.find((item) => item?.kind === "commit" && typeof item.headRef === "string" && item.headRef.toLowerCase() === hash.toLowerCase());
       if (result?.ok && source) {
         const value = JSON.stringify(result);
         if (value.length <= 512 * 1024) {
           cache.set(identity, { at: Date.now(), value });
-          while (cache.size > 8) cache.delete(cache.keys().next().value);
+          while (cache.size > 8) {
+            const firstKey = cache.keys().next().value;
+            if (firstKey !== void 0) cache.delete(firstKey);
+            else break;
+          }
         }
       }
       return result;
     })();
     if (inFlight.size < 8) inFlight.set(identity, work);
-    try { return await work; }
-    finally { if (inFlight.get(identity) === work) inFlight.delete(identity); }
+    try {
+      return await work;
+    } finally {
+      if (inFlight.get(identity) === work) inFlight.delete(identity);
+    }
   }
-
   async function openCommitDetail(hash) {
     hideGitStatPopover();
     if (selectedCommitHash === hash && !commitPane.classList.contains("hidden")) {
@@ -8521,8 +8152,9 @@
       renderGitGraphList();
       return;
     }
-    const reqSeq = ++detailReqSeq;
-    if (typeof branchDiffReqSeq === "number") branchDiffReqSeq += 1;
+    const reqSeq = detailReqSeq + 1;
+    detailReqSeq = reqSeq;
+    if (typeof branchDiffReqSeq === "number") branchDiffReqSeq = branchDiffReqSeq + 1;
     selectedCommitHash = hash;
     selectedCommitDetail = null;
     activeDetailJumpKey = null;
@@ -8531,7 +8163,6 @@
     commitMsgEl.textContent = t("loadingDetail");
     commitMetaEl.textContent = hash.slice(0, 10);
     commitBodyEl.textContent = "";
-
     let res;
     const hintSnap = getRouteHint();
     const graphSnap = latestGraph;
@@ -8541,26 +8172,46 @@
       const fb = getFallbackCwd();
       const cwd = fb?.cwd || graphSnap.repoPath || "";
       const envId = fb?.environmentId || lastRemotePayload?.environmentId || "";
-      const entry = (graphSnap.commits || []).find((c) => c.hash === hash) || {};
+      const entry = (graphSnap.commits || []).find((c) => c.hash === hash);
       const previewResult = await fetchRemoteCommitPreview(envId, cwd, branchSnap, threadSnap, hash);
-      if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap ||
-          getFallbackCwd()?.environmentId !== envId || getFallbackCwd()?.cwd !== cwd ||
-          (lastRemotePayload?.threadId || null) !== threadSnap || (lastRemotePayload?.branch || null) !== branchSnap) return;
-      const sources = Array.isArray(previewResult?.value?.sources) ? previewResult.value.sources : [];
-      const source = previewResult?.ok && sources.find((item) => item?.kind === "commit" && typeof item.headRef === "string" && item.headRef.toLowerCase() === hash.toLowerCase());
+      if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || getFallbackCwd()?.environmentId !== envId || getFallbackCwd()?.cwd !== cwd || (lastRemotePayload?.threadId || null) !== threadSnap || (lastRemotePayload?.branch || null) !== branchSnap) {
+        return;
+      }
+      const valObj = previewResult?.value;
+      const sources = Array.isArray(valObj?.sources) ? valObj.sources : [];
+      const source = previewResult?.ok ? sources.find((item) => item?.kind === "commit" && typeof item.headRef === "string" && item.headRef.toLowerCase() === hash.toLowerCase()) || null : null;
       if (source) {
-        res = { ok: true, hash, authorName: entry.author || "", authorEmail: "", message: source.commitSubject || entry.subject || "", files: (source.files || []).map((f) => ({ path: f.path, added: f.additions, deleted: f.deletions })), patch: source.diff || "", diffUnavailable: !!(source.truncated || source.patchesDeferred || previewResult.value.incomplete), remoteUnanalyzed: true };
-      } else res = await callBackend("getRemoteCommitDetail", {
-        githubRepo: graphSnap.githubRepo || null,
-        hash,
-        cwd,
-        environmentId: envId,
-        commitMeta: { author: entry.author || "", subject: entry.subject || "", relTime: entry.relTime || "" },
-      });
+        const rawFiles = Array.isArray(source.files) ? source.files : [];
+        res = {
+          ok: true,
+          hash,
+          authorName: entry?.author || "",
+          authorEmail: "",
+          message: (typeof source.commitSubject === "string" ? source.commitSubject : "") || entry?.subject || "",
+          files: rawFiles.map((f) => ({
+            path: String(f.path || ""),
+            added: typeof f.additions === "number" ? f.additions : null,
+            deleted: typeof f.deletions === "number" ? f.deletions : null
+          })),
+          patch: typeof source.diff === "string" ? source.diff : "",
+          diffUnavailable: !!(source.truncated || source.patchesDeferred || valObj?.incomplete),
+          remoteUnanalyzed: true
+        };
+      } else {
+        res = await callBackend("getRemoteCommitDetail", {
+          githubRepo: graphSnap.githubRepo || null,
+          hash,
+          cwd,
+          environmentId: envId,
+          commitMeta: { author: entry?.author || "", subject: entry?.subject || "", relTime: entry?.relTime || "" }
+        });
+      }
     } else {
       res = await callBackend("getCommitDetail", getRouteHint(), hash, getFallbackCwd());
     }
-    if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || (lastRemotePayload?.threadId || null) !== threadSnap) return;
+    if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || (lastRemotePayload?.threadId || null) !== threadSnap) {
+      return;
+    }
     if (!res || !res.ok) {
       commitMsgEl.textContent = res?.error || t("readFail");
       return;
@@ -8568,12 +8219,11 @@
     selectedCommitDetail = res;
     renderCommitDetail(res);
   }
-
   function renderCommitDetail(res) {
     const isEn = hudLang === "en";
     const label = (key, zh, en) => {
       const val = typeof t === "function" ? t(key) : key;
-      return val && val !== key ? val : (isEn ? en : zh);
+      return val && val !== key ? val : isEn ? en : zh;
     };
     const isTestPath = (filePath) => {
       if (typeof isTestFilePath === "function") return isTestFilePath(filePath);
@@ -8588,20 +8238,18 @@
       }
       p = p.replace(/\/+/g, "/").replace(/^\/+/, "");
       if (!p) return false;
-      return (
-        /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs?|e2e|cypress|playwright)\//i.test(p) ||
-        /(?:^|\/)(?:test|spec)\.[a-z0-9]+$/i.test(p) ||
-        /(?:^|\/)test_[^/]+\.[a-z0-9]+$/i.test(p) ||
-        /(?:\.|_|-)(?:test|spec|tests|specs|e2e)\.[a-z0-9]+$/i.test(p) ||
-        /(?:Test|Tests|Spec|Specs)\.(?:java|kt|swift|cs|go|rb|php)$/i.test(p)
-      );
+      return /(?:^|\/)(?:__tests__|__mocks__|__fixtures__|tests?|specs?|e2e|cypress|playwright)\//i.test(p) || /(?:^|\/)(?:test|spec)\.[a-z0-9]+$/i.test(p) || /(?:^|\/)test_[^/]+\.[a-z0-9]+$/i.test(p) || /(?:\.|_|-)(?:test|spec|tests|specs|e2e)\.[a-z0-9]+$/i.test(p) || /(?:Test|Tests|Spec|Specs)\.(?:java|kt|swift|cs|go|rb|php)$/i.test(p);
     };
     const files = Array.isArray(res?.files) ? res.files : [];
     const resolveStats = () => {
       if (typeof resolveDiffStats === "function") return resolveDiffStats(res?.diffStats, files);
       const raw = res?.diffStats;
       if (raw && typeof raw === "object" && raw.total && typeof raw.total === "object") {
-        const norm = (b) => ({ added: Math.max(0, Number(b?.added) || 0), deleted: Math.max(0, Number(b?.deleted) || 0), files: Math.max(0, Number(b?.files) || 0) });
+        const norm = (b) => ({
+          added: Math.max(0, Number(b?.added) || 0),
+          deleted: Math.max(0, Number(b?.deleted) || 0),
+          files: Math.max(0, Number(b?.files) || 0)
+        });
         return { code: norm(raw.code), test: norm(raw.test), total: norm(raw.total) };
       }
       if (!files.length) return null;
@@ -8609,21 +8257,22 @@
       const test = { added: 0, deleted: 0, files: 0 };
       for (const f of files) {
         if (!f || typeof f !== "object") continue;
-        const b = f.category === "test" || (f.category !== "code" && isTestPath(f.path)) ? test : code;
+        const b = f.category === "test" || f.category !== "code" && isTestPath(f.path) ? test : code;
         b.added += Math.max(0, Number(f.added) || 0);
         b.deleted += Math.max(0, Number(f.deleted) || 0);
         b.files += 1;
       }
-      return { code, test, total: { added: code.added + test.added, deleted: code.deleted + test.deleted, files: code.files + test.files } };
+      return {
+        code,
+        test,
+        total: { added: code.added + test.added, deleted: code.deleted + test.deleted, files: code.files + test.files }
+      };
     };
-
     if (res?.isBranchDiff) {
       const isWorktree = res.kind === "worktree";
       const baseRef = String(res.baseRef || "").trim();
       const baseText = baseRef ? `${label("compareVs", "对比", "vs")} ${baseRef}` : "";
-      const fallbackTitle = isWorktree
-        ? label("worktreeChanges", "工作区改动", "Working tree")
-        : [label("branchChanges", "改动", "Changes"), baseText].filter(Boolean).join(" ");
+      const fallbackTitle = isWorktree ? label("worktreeChanges", "工作区改动", "Working tree") : [label("branchChanges", "改动", "Changes"), baseText].filter(Boolean).join(" ");
       commitMsgEl.textContent = res.message || fallbackTitle || t("noMessage");
       const metaParts = [];
       if (baseText) metaParts.push(baseText);
@@ -8635,16 +8284,13 @@
       const emailPart = res.authorEmail ? ` <${res.authorEmail}>` : "";
       commitMetaEl.textContent = `${res.authorName || ""}${emailPart} · ${String(res.hash || "").slice(0, 10)}${countSuffix}`;
     }
-
     const stats = resolveStats();
     let summaryHtml = "";
     if (stats && (stats.total.added > 0 || stats.total.deleted > 0 || stats.total.files > 0)) {
       const codeLines = stats.code.added + stats.code.deleted;
       const testLines = stats.test.added + stats.test.deleted;
       const totalLines = codeLines + testLines;
-      const codePct = totalLines > 0
-        ? Math.round((codeLines / totalLines) * 100)
-        : (stats.total.files > 0 ? Math.round((stats.code.files / stats.total.files) * 100) : 0);
+      const codePct = totalLines > 0 ? Math.round(codeLines / totalLines * 100) : stats.total.files > 0 ? Math.round(stats.code.files / stats.total.files * 100) : 0;
       const testPct = totalLines > 0 || stats.total.files > 0 ? Math.max(0, 100 - codePct) : 0;
       const codeLbl = label("diffCode", "代码", "Code");
       const testLbl = label("diffTest", "测试", "Tests");
@@ -8674,7 +8320,6 @@
           </div>
         </div>`;
     }
-
     const rawInsights = Array.isArray(res?.insights) ? res.insights : null;
     const insightHitsByFile = new Map();
     if (rawInsights) {
@@ -8687,7 +8332,6 @@
         }
       }
     }
-
     let insightsHtml = "";
     const panelTitle = label("codeHealth", "代码体检", "Code Health");
     if (res?.insightsUnavailable || res?.diffUnavailable) {
@@ -8706,7 +8350,7 @@
     } else if (!res?.remoteUnanalyzed && (rawInsights !== null || res?.isBranchDiff)) {
       const list = (rawInsights || []).filter((item) => item && typeof item === "object");
       const sorted = list.slice().sort((a, b) => {
-        const rank = (x) => (x.category === "over_defensive" ? 0 : 1);
+        const rank = (x) => x.category === "over_defensive" ? 0 : 1;
         return rank(a) - rank(b);
       });
       const overLbl = label("insightOverDefensive", "过度防御", "Over-defensive");
@@ -8726,20 +8370,18 @@
           const isOver = item.category === "over_defensive";
           const catClass = isOver ? "over-defensive" : "optimizable";
           const catText = isOver ? overLbl : optLbl;
-          const titleText = isEn ? (item.titleEn || item.titleZh || item.id || "") : (item.titleZh || item.titleEn || item.id || "");
-          const detailText = isEn ? (item.detailEn || item.detailZh || "") : (item.detailZh || item.detailEn || "");
+          const titleText = isEn ? item.titleEn || item.titleZh || item.id || "" : item.titleZh || item.titleEn || item.id || "";
+          const detailText = isEn ? item.detailEn || item.detailZh || "" : item.detailZh || item.detailEn || "";
           const locs = Array.isArray(item.locations) ? item.locations : [];
           const cnt = Math.max(0, Number(item.count) || locs.length);
-          const locsHtml = locs.length
-            ? `<div class="t3-insight-locs">${locs.map((loc) => {
-                const lf = String(loc?.file || "").trim();
-                const ll = loc?.line != null && String(loc.line).trim() !== "" ? String(loc.line).trim() : "";
-                const refText = ll ? `${lf}:${ll}` : lf;
-                const snippet = String(loc?.snippet || "").trim();
-                const tip = snippet ? `${refText} — ${snippet}` : refText;
-                return `<button type="button" class="t3-insight-loc-btn" data-jump-file="${escapeHtml(lf)}" data-jump-line="${escapeHtml(ll)}" title="${escapeHtml(tip)}"><span class="t3-insight-loc-ref">${escapeHtml(refText)}</span>${snippet ? `<span class="t3-insight-loc-snippet">${escapeHtml(snippet)}</span>` : ""}</button>`;
-              }).join("")}</div>`
-            : "";
+          const locsHtml = locs.length ? `<div class="t3-insight-locs">${locs.map((loc) => {
+            const lf = String(loc?.file || "").trim();
+            const ll = loc?.line != null && String(loc.line).trim() !== "" ? String(loc.line).trim() : "";
+            const refText = ll ? `${lf}:${ll}` : lf;
+            const snippet = String(loc?.snippet || "").trim();
+            const tip = snippet ? `${refText} — ${snippet}` : refText;
+            return `<button type="button" class="t3-insight-loc-btn" data-jump-file="${escapeHtml(lf)}" data-jump-line="${escapeHtml(ll)}" title="${escapeHtml(tip)}"><span class="t3-insight-loc-ref">${escapeHtml(refText)}</span>${snippet ? `<span class="t3-insight-loc-snippet">${escapeHtml(snippet)}</span>` : ""}</button>`;
+          }).join("")}</div>` : "";
           return `
             <div class="t3-insight-item">
               <div class="t3-insight-item-hdr">
@@ -8761,17 +8403,14 @@
           </div>`;
       }
     }
-
     const codeBadgeLbl = label("diffCode", "代码", "Code");
     const testBadgeLbl = label("diffTest", "测试", "Tests");
     const fileHitsUnit = label("insightHits", "项", "hits");
-    const filesHtml = files.length
-      ? `<div class="t3-commit-files">${files
-          .map((f) => {
-            const cat = f.category === "test" || f.category === "code" ? f.category : (isTestPath(f.path) ? "test" : "code");
-            const catLbl = cat === "test" ? testBadgeLbl : codeBadgeLbl;
-            const hits = f.insightCount != null ? Math.max(0, Number(f.insightCount) || 0) : (insightHitsByFile.get(String(f.path || "")) || 0);
-            return `
+    const filesHtml = files.length ? `<div class="t3-commit-files">${files.map((f) => {
+      const cat = f.category === "test" || f.category === "code" ? f.category : isTestPath(f.path) ? "test" : "code";
+      const catLbl = cat === "test" ? testBadgeLbl : codeBadgeLbl;
+      const hits = f.insightCount != null ? Math.max(0, Number(f.insightCount) || 0) : insightHitsByFile.get(String(f.path || "")) || 0;
+      return `
               <div class="t3-commit-file" role="button" tabindex="0" data-file-path="${escapeHtml(f.path)}">
                 <span class="t3-commit-file-left">
                   <span class="t3-file-cat-badge ${cat}">${escapeHtml(catLbl)}</span>
@@ -8783,59 +8422,47 @@
                   ${f.deleted != null ? `<span class="t3-diff-del">-${escapeHtml(f.deleted)}</span>` : ""}
                 </span>
               </div>`;
-          })
-          .join("")}</div>`
-      : "";
-
-    const patchHtml = res.patch
-      ? `<div class="t3-patch-box">${formatColoredPatch(res.patch)}</div>`
-      : "";
-
+    }).join("")}</div>` : "";
+    const patchHtml = res.patch ? `<div class="t3-patch-box">${formatColoredPatch(res.patch)}</div>` : "";
     const notice = res.diffUnavailable ? `<div class="t3-empty-msg">${escapeHtml(isEn ? "Diff unavailable or incomplete." : "变更详情不可用或不完整。")}</div>` : "";
     commitBodyEl.innerHTML = notice + summaryHtml + insightsHtml + filesHtml + patchHtml;
   }
-
   gitListEl.addEventListener("click", (e) => {
-    const row = e.target.closest(".t3-git-row");
+    const row = e.target?.closest(".t3-git-row");
     if (!row) return;
     const hash = row.getAttribute("data-hash");
-    if (hash) openCommitDetail(hash);
+    if (hash) void openCommitDetail(hash);
   });
-
   gitListEl.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" && e.key !== " ") return;
-    const row = e.target.closest(".t3-git-row");
+    const row = e.target?.closest(".t3-git-row");
     if (!row) return;
     e.preventDefault();
     const hash = row.getAttribute("data-hash");
-    if (hash) openCommitDetail(hash);
+    if (hash) void openCommitDetail(hash);
   });
-
   gitListEl.addEventListener("mouseover", (e) => {
-    const trigger = e.target.closest?.('[data-git-stat-trigger="commit"]');
+    const trigger = e.target?.closest?.('[data-git-stat-trigger="commit"]');
     if (!trigger) return;
     if (trigger === activeStatPopoverTrigger) return;
     const hash = trigger.getAttribute("data-stat-hash");
     const entry = (latestGraph?.commits || []).find((c) => c.hash === hash);
     if (entry?.diffStats) showGitStatPopover(trigger, entry.diffStats);
   });
-
   gitListEl.addEventListener("mouseout", (e) => {
     if (!activeStatPopoverTrigger || !gitListEl.contains(activeStatPopoverTrigger)) return;
     const related = e.relatedTarget;
     if (!related || !activeStatPopoverTrigger.contains(related)) hideGitStatPopover();
   });
-
   gitListEl.addEventListener("mouseleave", hideGitStatPopover);
   gitListEl.addEventListener("scroll", hideGitStatPopover, { passive: true });
-
   if (branchDiffBarEl) {
     branchDiffBarEl.addEventListener("click", (e) => {
-      const pill = e.target.closest?.(".t3-git-branch-diff-pill");
-      if (pill) openBranchDiffDetail();
+      const pill = e.target?.closest?.(".t3-git-branch-diff-pill");
+      if (pill) void openBranchDiffDetail();
     });
     branchDiffBarEl.addEventListener("mouseover", (e) => {
-      const trigger = e.target.closest?.('[data-git-stat-trigger="branch-diff"]');
+      const trigger = e.target?.closest?.('[data-git-stat-trigger="branch-diff"]');
       if (!trigger || trigger === activeStatPopoverTrigger) return;
       if (latestGraph?.ok && !latestGraph.isRemoteGit && !latestGraph.remoteOnly && latestGraph.branchDiff?.diffStats) {
         showGitStatPopover(trigger, latestGraph.branchDiff.diffStats);
@@ -8848,7 +8475,7 @@
     });
     branchDiffBarEl.addEventListener("mouseleave", hideGitStatPopover);
     branchDiffBarEl.addEventListener("focusin", (e) => {
-      const trigger = e.target.closest?.('[data-git-stat-trigger="branch-diff"]');
+      const trigger = e.target?.closest?.('[data-git-stat-trigger="branch-diff"]');
       if (!trigger) return;
       if (latestGraph?.ok && !latestGraph.isRemoteGit && !latestGraph.remoteOnly && latestGraph.branchDiff?.diffStats) {
         showGitStatPopover(trigger, latestGraph.branchDiff.diffStats);
@@ -8861,14 +8488,12 @@
     });
   }
   drawer.addEventListener("mouseleave", hideGitStatPopover);
-
   function clearPatchJumpHighlight() {
     activeDetailJumpKey = null;
     commitBodyEl.querySelectorAll(".is-active").forEach((el) => el.classList.remove("is-active"));
     commitBodyEl.querySelectorAll(".is-highlighted").forEach((el) => el.classList.remove("is-highlighted"));
     commitBodyEl.querySelectorAll(".is-line-highlighted").forEach((el) => el.classList.remove("is-line-highlighted"));
   }
-
   function jumpToPatchLocation(filePath, lineNum, clickedEl) {
     const targetFile = String(filePath || "").trim();
     const targetLine = lineNum != null && String(lineNum).trim() !== "" ? String(lineNum).trim() : "";
@@ -8880,27 +8505,23 @@
     }
     clearPatchJumpHighlight();
     activeDetailJumpKey = key;
-
     const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/^(?:\.\/|[ab]\/)/, "");
     const targetNorm = norm(targetFile);
-
     if (clickedEl) clickedEl.classList.add("is-active");
     commitBodyEl.querySelectorAll(".t3-commit-file").forEach((el) => {
       const fp = el.getAttribute("data-file-path") || "";
       if (fp === targetFile || norm(fp) === targetNorm) el.classList.add("is-active");
     });
-
     let matchedSection = null;
     for (const sec of commitBodyEl.querySelectorAll(".t3-patch-file")) {
       const pf = sec.getAttribute("data-diff-file") || sec.getAttribute("data-patch-file") || "";
-      if (pf === targetFile || (targetNorm && norm(pf) === targetNorm)) {
+      if (pf === targetFile || targetNorm && norm(pf) === targetNorm) {
         matchedSection = sec;
         break;
       }
     }
     if (!matchedSection) return;
     matchedSection.classList.add("is-highlighted");
-
     let matchedLine = null;
     if (targetLine) {
       for (const ln of matchedSection.querySelectorAll(".t3-patch-line")) {
@@ -8917,37 +8538,33 @@
       matchedSection.scrollIntoView({ block: "nearest" });
     }
   }
-
   commitBodyEl.addEventListener("click", (e) => {
-    const locBtn = e.target.closest?.(".t3-insight-loc-btn");
+    const target = e.target;
+    const locBtn = target?.closest?.(".t3-insight-loc-btn");
     if (locBtn) {
       jumpToPatchLocation(locBtn.getAttribute("data-jump-file"), locBtn.getAttribute("data-jump-line"), locBtn);
       return;
     }
-    const fileRow = e.target.closest?.(".t3-commit-file");
+    const fileRow = target?.closest?.(".t3-commit-file");
     if (fileRow) {
       jumpToPatchLocation(fileRow.getAttribute("data-file-path"), "", fileRow);
     }
   });
-
   commitBodyEl.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" && e.key !== " ") return;
-    const fileRow = e.target.closest?.(".t3-commit-file");
+    const fileRow = e.target?.closest?.(".t3-commit-file");
     if (!fileRow) return;
     e.preventDefault();
     jumpToPatchLocation(fileRow.getAttribute("data-file-path"), "", fileRow);
   });
-
-  document.getElementById("t3-commit-close").addEventListener("click", () => {
+  document.getElementById("t3-commit-close")?.addEventListener("click", () => {
     clearCommitPaneDom();
     renderGitGraphList();
   });
-
   searchInput.addEventListener("input", () => {
     if (drawerOpen) renderGitGraphList();
   });
-
-  let gitGraphReqSeq = 0;
+  var gitGraphReqSeq = 0;
   async function refreshGitGraph(force = false) {
     if (!drawerOpen && !force) return;
     const reqSeq = ++gitGraphReqSeq;
@@ -8963,15 +8580,14 @@
       if (envId && cwd) {
         try {
           const remote = await fetchRemoteGitBundle(envId, cwd, branchSnap, { threadId: threadSnap });
-          if (reqSeq !== gitGraphReqSeq || !drawerOpen || getRouteHint() !== hint ||
-              getFallbackCwd()?.environmentId !== envId || getFallbackCwd()?.cwd !== cwd ||
-              (lastRemotePayload?.threadId || null) !== threadSnap || (lastRemotePayload?.branch || null) !== branchSnap) return;
+          if (reqSeq !== gitGraphReqSeq || !drawerOpen || getRouteHint() !== hint || getFallbackCwd()?.environmentId !== envId || getFallbackCwd()?.cwd !== cwd || (lastRemotePayload?.threadId || null) !== threadSnap || (lastRemotePayload?.branch || null) !== branchSnap) {
+            return;
+          }
           if (remote) {
             if (!remote.threadId && threadSnap) remote.threadId = threadSnap;
             graph = remote;
           }
         } catch {
-          // Keep the remoteOnly message when the relay bundle fails.
         }
         if (reqSeq !== gitGraphReqSeq || !drawerOpen || getRouteHint() !== hint) return;
       }
@@ -8981,30 +8597,30 @@
     renderGitGraphList();
   }
 
+  // src/renderer/lifecycle.ts
   let statsInFlight = false;
-  let statsRequestSeq = 0;
+  var statsRequestSeq = 0;
   async function refreshStats(routeChanged = false) {
     if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
-    // Promotion can update Zustand/storage while #/draft/<id> stays put.
-    // Re-enter once with routeChanged=true before the in-flight guard.
     if (onRouteMaybeChanged()) return;
-    const readLive = () => (typeof readLiveT3State === "function" ? readLiveT3State() : null);
+    const self = refreshStats;
+    const readLive = () => typeof readLiveT3State === "function" ? readLiveT3State() : null;
     const observeSelection = (live) => {
       const p = String(live?.selectedProvider || "");
       const m = String(live?.selectedModel || "");
       const sig = p || m ? `${p}:${m}` : "";
-      if (refreshStats._selectionSeq == null) refreshStats._selectionSeq = 0;
-      if (refreshStats._lastSelectionSig == null) refreshStats._lastSelectionSig = sig;
-      else if (sig !== refreshStats._lastSelectionSig) {
-        refreshStats._selectionSeq++;
-        refreshStats._lastSelectionSig = sig;
+      if (self._selectionSeq == null) self._selectionSeq = 0;
+      if (self._lastSelectionSig == null) self._lastSelectionSig = sig;
+      else if (sig !== self._lastSelectionSig) {
+        self._selectionSeq++;
+        self._lastSelectionSig = sig;
       }
       return sig;
     };
-    refreshStats._observeSelection = observeSelection;
+    self._observeSelection = observeSelection;
     const entrySelectionSig = observeSelection(readLive());
     if (statsInFlight && !routeChanged) {
-      if (refreshStats._activeSelectionSeq !== refreshStats._selectionSeq || refreshStats._activeSelectionSig !== entrySelectionSig) {
+      if (self._activeSelectionSeq !== self._selectionSeq || self._activeSelectionSig !== entrySelectionSig) {
         pendingFastRefresh = true;
       }
       return;
@@ -9014,9 +8630,9 @@
     const hint = getRouteHint();
     const requestedProvider = String(readLive()?.selectedProvider || "");
     const requestedSelectionSig = observeSelection(readLive());
-    const requestedSelectionSeq = refreshStats._selectionSeq;
-    refreshStats._activeSelectionSig = requestedSelectionSig;
-    refreshStats._activeSelectionSeq = requestedSelectionSeq;
+    const requestedSelectionSeq = self._selectionSeq;
+    self._activeSelectionSig = requestedSelectionSig;
+    self._activeSelectionSeq = requestedSelectionSeq;
     if (routeChanged) {
       resetLiveStreamSampler(hint);
       resolveHudTurnSpeed(turnSpeedState, { ok: false }, null, hint);
@@ -9026,7 +8642,7 @@
       if (typeof hideGitStatPopover === "function") hideGitStatPopover();
       if (typeof clearCommitPaneDom === "function") clearCommitPaneDom();
       if (typeof resetSubagentPaneState === "function") resetSubagentPaneState(true);
-      if (typeof branchDiffReqSeq === "number") branchDiffReqSeq += 1;
+      if (typeof branchDiffReqSeq === "number") branchDiffReqSeq = branchDiffReqSeq + 1;
       if (typeof latestGraph !== "undefined") latestGraph = null;
       if (typeof branchDiffBarEl !== "undefined" && branchDiffBarEl) {
         branchDiffBarEl.classList.add("hidden");
@@ -9036,8 +8652,12 @@
     }
     try {
       let stats = null;
-      try { stats = await callBackend("getThreadStats", hint); }
-      catch (err) { stats = { ok: false, error: String(err?.message || err || "rpc_failed") }; }
+      try {
+        stats = await callBackend("getThreadStats", hint);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || "rpc_failed");
+        stats = { ok: false, error: msg };
+      }
       if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
       if (!isCurrentStatsSnapshot(requestId, statsRequestSeq, hint, getRouteHint())) return;
       let remotePayloadCandidate = null;
@@ -9046,17 +8666,20 @@
           const proj = readFiberThreadProjection(hint);
           remotePayloadCandidate = proj;
           if (proj) {
-            if (proj.isServerThread === false || (!proj.isRunning && !(proj.contextUsage?.usedTokens > 0) && Array.isArray(proj.turns) && proj.turns.length === 0)) {
+            if (proj.isServerThread === false || !proj.isRunning && !(proj.contextUsage && proj.contextUsage.usedTokens > 0) && Array.isArray(proj.turns) && proj.turns.length === 0) {
               stats = { ok: false, nonThreadRoute: "new", isDraftThread: true };
             } else {
               let priced = null;
-              try { priced = await callBackend("priceRemoteProjection", proj); } catch { priced = null; }
+              try {
+                priced = await callBackend("priceRemoteProjection", proj);
+              } catch {
+                priced = null;
+              }
               if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
               stats = priced && priced.ok ? priced : buildLocalProjectionFallback(proj);
             }
           }
         } catch {
-          // Keep original stats on fiber read failure
         }
       }
       if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
@@ -9064,11 +8687,7 @@
       const liveAfter = readLive();
       const afterSelectionSig = observeSelection(liveAfter);
       const currentSelectedProvider = String(liveAfter?.selectedProvider || "");
-      if (
-        refreshStats._selectionSeq !== requestedSelectionSeq ||
-        (afterSelectionSig && requestedSelectionSig !== afterSelectionSig) ||
-        (currentSelectedProvider && requestedProvider !== currentSelectedProvider)
-      ) {
+      if (self._selectionSeq !== requestedSelectionSeq || afterSelectionSig && requestedSelectionSig !== afterSelectionSig || currentSelectedProvider && requestedProvider !== currentSelectedProvider) {
         pendingFastRefresh = true;
         return;
       }
@@ -9077,40 +8696,34 @@
         const lb = String(b || "").trim().toLowerCase();
         if (!la || !lb) return false;
         if (la === lb) return true;
-        return (la === "acpregistry" && lb.startsWith("acpregistry_")) || (lb === "acpregistry" && la.startsWith("acpregistry_"));
+        return la === "acpregistry" && lb.startsWith("acpregistry_") || lb === "acpregistry" && la.startsWith("acpregistry_");
       };
       if (currentSelectedProvider && stats?.ok && stats?.provider && !hudProvidersCompat(stats.provider, currentSelectedProvider)) {
         const mismatchKey = `${hint}:${currentSelectedProvider}`;
-        if (refreshStats._mismatchKey !== mismatchKey) {
-          refreshStats._mismatchKey = mismatchKey;
+        if (self._mismatchKey !== mismatchKey) {
+          self._mismatchKey = mismatchKey;
           pendingFastRefresh = true;
           return;
         }
         const selModel = liveAfter?.selectedModel || null;
-        const estMax = currentSelectedProvider === "antigravity"
-          ? (/opus|sonnet|haiku|claude/i.test(String(selModel || "")) ? 1000000 : 1048576)
-          : currentSelectedProvider === "muse"
-            ? 1007997
-            : null;
+        const estMax = currentSelectedProvider === "antigravity" ? /opus|sonnet|haiku|claude/i.test(String(selModel || "")) ? 1e6 : 1048576 : currentSelectedProvider === "muse" ? 1007997 : null;
         stats = {
           ...stats,
           provider: currentSelectedProvider,
           model: selModel,
           isRunning: false,
           activeTurnIds: [],
-          speed: { ...(stats.speed || {}), lastDecodeTps: null, prevDecodeTps: null, currentTurnEstimateTps: null, durationSec: null },
-          cache: { ...(stats.cache || {}), turnRate: null, lastTurnRate: null, prevTurnRate: null, lastCallRate: null, displayRate: stats.cache?.sessionRate ?? null },
-          tokens: { ...(stats.tokens || {}), contextUsed: null, contextMax: estMax, contextMaxSource: estMax != null ? "estimated" : null },
+          speed: { ...stats.speed, lastDecodeTps: null, prevDecodeTps: null, currentTurnEstimateTps: null, durationSec: null },
+          cache: { ...stats.cache, turnRate: null, lastTurnRate: null, prevTurnRate: null, lastCallRate: null, displayRate: stats.cache?.sessionRate ?? null },
+          tokens: { ...stats.tokens, contextUsed: null, contextMax: estMax, contextMaxSource: estMax != null ? "estimated" : null }
         };
       } else {
-        refreshStats._mismatchKey = "";
+        self._mismatchKey = "";
       }
       if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
       lastRemotePayload = remotePayloadCandidate;
-      renderTopbarStats(stats);
-
-      // Sync Git Graph only if drawer is open; clear stale hidden graph when switching threads while closed
-      if (routeChanged || (stats?.ok && lastLoadedGraphThreadId && stats.threadId !== lastLoadedGraphThreadId)) {
+      renderTopbarStats(stats || { ok: false });
+      if (routeChanged || stats?.ok && lastLoadedGraphThreadId && stats.threadId !== lastLoadedGraphThreadId) {
         if (drawerOpen) {
           if (typeof hideGitStatPopover === "function") hideGitStatPopover();
           clearCommitPaneDom();
@@ -9119,30 +8732,30 @@
             branchDiffBarEl.classList.add("hidden");
             branchDiffBarEl.innerHTML = "";
           }
-          refreshGitGraph(true);
-        } else if (latestGraph || gitListEl.childElementCount > 0 || (branchDiffBarEl && !branchDiffBarEl.classList.contains("hidden"))) {
+          void refreshGitGraph(true);
+        } else if (latestGraph || gitListEl.childElementCount > 0 || branchDiffBarEl && !branchDiffBarEl.classList.contains("hidden")) {
           clearGitDrawerDom();
         }
       }
     } catch {
-      // Ignore transient query errors
     } finally {
       if (requestId === statsRequestSeq) {
         statsInFlight = false;
-        if (pendingFastRefresh && (typeof isActiveHudInstance === "function" ? isActiveHudInstance() : !disposed) && !document.hidden && typeof scheduleTrailingFastRefresh === "function") scheduleTrailingFastRefresh();
+        if (pendingFastRefresh && (typeof isActiveHudInstance === "function" ? isActiveHudInstance() : !disposed) && !document.hidden && typeof scheduleTrailingFastRefresh === "function") {
+          scheduleTrailingFastRefresh();
+        }
       }
     }
   }
-
   function installHudSelectionObservers() {
     const events = ["click", "keydown", "input", "change"];
+    const self = refreshStats;
     const observe = () => {
       if (disposed) return;
-      refreshStats._observeSelection?.(readLiveT3State());
+      self._observeSelection?.(readLiveT3State());
     };
     const onSelectionEvent = () => {
       observe();
-      // Capture runs before React's handlers; observe again after their commit.
       if (typeof queueMicrotask === "function") queueMicrotask(observe);
     };
     for (const event of events) document.addEventListener(event, onSelectionEvent, true);
@@ -9150,7 +8763,6 @@
       for (const event of events) document.removeEventListener(event, onSelectionEvent, true);
     };
   }
-
   function toggleDrawer(forceState) {
     const nextOpen = typeof forceState === "boolean" ? forceState : !drawerOpen;
     if (nextOpen && !isChatComposerVisibleAndUncovered(findComposerShell())) return;
@@ -9162,17 +8774,14 @@
     updateLayoutPosition();
     if (drawerOpen) {
       if (!latestGraph) gitListEl.innerHTML = gitTableHeader() + `<div class="t3-empty-msg">${escapeHtml(t("loadingGraph"))}</div>`;
-      refreshGitGraph(true);
+      void refreshGitGraph(true);
     } else {
-      // Release 120 SVG rows + diff DOM nodes when drawer is closed
       clearGitDrawerDom();
     }
   }
-
   gitBtn.addEventListener("click", () => toggleDrawer());
-  document.getElementById("t3-git-close").addEventListener("click", () => toggleDrawer(false));
-  document.getElementById("t3-git-refresh").addEventListener("click", () => refreshGitGraph(true));
-
+  document.getElementById("t3-git-close")?.addEventListener("click", () => toggleDrawer(false));
+  document.getElementById("t3-git-refresh")?.addEventListener("click", () => void refreshGitGraph(true));
   function onKeyDown(e) {
     if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === "KeyG") {
       e.preventDefault();
@@ -9197,15 +8806,13 @@
     }
   }
   document.addEventListener("visibilitychange", onHudVisibilityChange);
-
   let layoutSyncTimer = null;
-  let layoutRafId = 0;
+  var layoutRafId = 0;
   function runLayoutSync() {
     layoutRafId = 0;
     if (disposed || document.hidden) return;
     updateLayoutPosition();
   }
-
   function scheduleLayoutSync() {
     if (disposed || document.hidden || layoutSyncTimer || layoutRafId) return;
     layoutSyncTimer = setTimeout(() => {
@@ -9215,31 +8822,26 @@
       }
     }, 160);
   }
-
-  // Hook SPA navigation (both hash routing in Electron and pathname in Web)
   function onRouteMaybeChanged() {
     const next = getRouteHint();
     if (next !== currentPathHint) {
       currentPathHint = next;
-      refreshStats(true);
+      void refreshStats(true);
       scheduleLayoutSync();
       return true;
     }
     scheduleLayoutSync();
     return false;
   }
-
-  const origPushState = history.pushState;
-  history.pushState = function (...args) {
-    const ret = origPushState.apply(this, args);
+  var origPushState = history.pushState;
+  history.pushState = function(...args) {
+    origPushState.apply(this, args);
     onRouteMaybeChanged();
-    return ret;
   };
-  const origReplaceState = history.replaceState;
-  history.replaceState = function (...args) {
-    const ret = origReplaceState.apply(this, args);
+  var origReplaceState = history.replaceState;
+  history.replaceState = function(...args) {
+    origReplaceState.apply(this, args);
     onRouteMaybeChanged();
-    return ret;
   };
   window.addEventListener("hashchange", onRouteMaybeChanged);
   window.addEventListener("popstate", onRouteMaybeChanged);
@@ -9247,21 +8849,19 @@
   window.addEventListener("resize", scheduleLayoutSync);
   window.addEventListener("resize", hideGitStatPopover);
   window.addEventListener("blur", hideGitStatPopover);
-
-  let lastPickerSig = "";
-  let lastPickerModelSig = "";
-  let lastQuotaInput = null;
-  const stopSelectionObservers = installHudSelectionObservers();
-  const routeWatchTimer = setInterval(() => {
+  var lastPickerSig = "";
+  var lastPickerModelSig = "";
+  var lastQuotaInput = null;
+  var stopSelectionObservers = installHudSelectionObservers();
+  var routeWatchTimer = setInterval(() => {
     if (document.hidden) return;
     if (!unsubscribeRouter) ensureRouterSubscription();
     const next = getRouteHint();
     if (next !== currentPathHint) {
       currentPathHint = next;
-      refreshStats(true);
+      void refreshStats(true);
       return;
     }
-    // Instant sync when user switches model in composer dropdown (e.g., Gemini <-> Opus/Sonnet)
     const live = readLiveT3State();
     refreshStats._observeSelection?.(live);
     const mSig = `${live.selectedProvider || ""}:${live.selectedModel || ""}`;
@@ -9279,67 +8879,56 @@
           const lb = String(b || "").trim().toLowerCase();
           if (!la || !lb) return false;
           if (la === lb) return true;
-          return (la === "acpregistry" && lb.startsWith("acpregistry_")) || (lb === "acpregistry" && la.startsWith("acpregistry_"));
+          return la === "acpregistry" && lb.startsWith("acpregistry_") || lb === "acpregistry" && la.startsWith("acpregistry_");
         };
-        if (pickerChanged && live.selectedProvider && latestStats.provider && !pickerCompat(latestStats.provider, live.selectedProvider)) {
+        if (latestStats.ok && pickerChanged && live.selectedProvider && latestStats.provider && !pickerCompat(latestStats.provider, live.selectedProvider)) {
           latestStats = {
             ...latestStats,
             provider: String(live.selectedProvider),
             model: live.selectedModel || null,
             isRunning: false,
-            speed: { ...(latestStats.speed || {}), lastDecodeTps: null, prevDecodeTps: null, currentTurnEstimateTps: null, durationSec: null },
-            cache: { ...(latestStats.cache || {}), turnRate: null, lastTurnRate: null, prevTurnRate: null, lastCallRate: null, displayRate: latestStats.cache?.sessionRate ?? null },
-            tokens: { ...(latestStats.tokens || {}), contextUsed: null, contextMax: null, contextMaxSource: null },
+            speed: { ...latestStats.speed, lastDecodeTps: null, prevDecodeTps: null, currentTurnEstimateTps: null, durationSec: null },
+            cache: { ...latestStats.cache, turnRate: null, lastTurnRate: null, prevTurnRate: null, lastCallRate: null, displayRate: latestStats.cache?.sessionRate ?? null },
+            tokens: { ...latestStats.tokens, contextUsed: null, contextMax: null, contextMaxSource: null }
           };
-        } else if (pickerChanged && live.selectedModel && (!live.selectedProvider || String(latestStats.provider || "") === String(live.selectedProvider))) {
+        } else if (latestStats.ok && pickerChanged && live.selectedModel && (!live.selectedProvider || String(latestStats.provider || "") === String(live.selectedProvider))) {
           latestStats = { ...latestStats, model: live.selectedModel };
         }
-        renderTopbarStats(latestStats);
+        if (latestStats) renderTopbarStats(latestStats);
       }
-      if (pickerChanged) refreshStats(false);
+      if (pickerChanged) void refreshStats(false);
     }
   }, 600);
-
   function isHudOwnNode(node) {
     if (!node) return false;
     const el = node.nodeType === 1 ? node : node.parentElement;
     if (!el) return false;
     return root.contains(el);
   }
-
-  // Observe structural mounts without attribute storms on every streaming token
-  const domObserver = new MutationObserver((records) => {
+  var domObserver = new MutationObserver((records) => {
     if (disposed || document.hidden) return;
     const relevant = records.some(({ target }) => !isHudOwnNode(target));
-    // Keep selection tracking during requests so a stale response stays rejectable.
     if (relevant || statsInFlight) refreshStats._observeSelection?.(readLiveT3State());
     if (!relevant) return;
     const next = getRouteHint();
     if (next !== currentPathHint) {
       currentPathHint = next;
-      refreshStats(true);
+      void refreshStats(true);
     }
     scheduleLayoutSync();
   });
   domObserver.observe(document.body, {
     childList: true,
-    subtree: true,
+    subtree: true
   });
-
-  // Real-time streaming speed sampler (ticks live every 260ms while text/thinking streams into chat!)
-  let streamSampler = createHudStreamSampler();
-  let streamRouteSnap = currentPathHint;
-  let lastIdleMessageId = "";
-  let lastIdleTextLen = 0;
-  let lastFastRefreshAt = 0;
-  let pendingFastRefresh = false;
-  let trailingFastRefreshTimer = null;
-
+  var streamRouteSnap = currentPathHint;
+  var lastFastRefreshAt = 0;
+  var pendingFastRefresh = false;
+  var trailingFastRefreshTimer = null;
   function clearActiveStreamSamples() {
     streamSampler = createHudStreamSampler();
     liveStreamTps = null;
   }
-
   function resetLiveStreamSampler(route = currentPathHint) {
     if (route === streamRouteSnap) return;
     clearActiveStreamSamples();
@@ -9347,9 +8936,7 @@
     lastIdleMessageId = "";
     lastIdleTextLen = 0;
     lastFastRefreshAt = 0;
-    // Full identity/throttle reset is reserved for actual route changes.
   }
-
   function scheduleTrailingFastRefresh() {
     if (typeof setTimeout !== "function") {
       pendingFastRefresh = true;
@@ -9376,21 +8963,19 @@
       }
       pendingFastRefresh = false;
       lastFastRefreshAt = now();
-      refreshStats(false);
+      void refreshStats(false);
     }, remaining + 10);
   }
-
   function estimateRenderedTokens(str) {
     if (!str) return 0;
     let cjk = 0;
     const len = str.length;
     for (let i = 0; i < len; i++) {
-      if (str.charCodeAt(i) > 0x2e80) cjk++;
+      if (str.charCodeAt(i) > 11904) cjk++;
     }
     return cjk * 0.72 + (len - cjk) * 0.27;
   }
-
-  const streamWatchTimer = setInterval(() => {
+  var streamWatchTimer = setInterval(() => {
     if (disposed || document.hidden) return;
     const routeNow = getRouteHint();
     if (routeNow !== streamRouteSnap) {
@@ -9399,14 +8984,12 @@
       latestStats = null;
       lastTopbarSig = "";
       renderTopbarStats({ ok: false });
-      refreshStats(true);
+      void refreshStats(true);
       return;
     }
-
     const chatCol = document.querySelector("[data-chat-column]");
     const assistantSnapshot = getAssistantStreamSnapshot(chatCol);
     const now = performance.now();
-    // Capture an idle snapshot even when empty; never confuse "not captured" with an empty turn.
     if (!(latestStats?.ok && latestStats.isRunning)) {
       const isNewMessage = String(assistantSnapshot?.messageId || "") !== lastIdleMessageId;
       const isGrowing = (assistantSnapshot?.text.length || 0) > lastIdleTextLen;
@@ -9418,19 +9001,16 @@
       lastIdleTextLen = assistantSnapshot?.text.length || 0;
       if (latestStats && assistantSnapshot && (isNewMessage || isGrowing)) {
         pendingFastRefresh = true;
-        scheduleTrailingFastRefresh(); // completion of an in-flight request resumes the pending refresh
+        scheduleTrailingFastRefresh();
       }
     }
-    // When running, keep idle baseline in sync so a future idle does not mis-detect the same message.
     if (latestStats?.isRunning === true && assistantSnapshot) {
       lastIdleMessageId = assistantSnapshot.messageId;
       lastIdleTextLen = Math.max(lastIdleTextLen, assistantSnapshot.text.length);
     }
     const isUnboundedUntrusted = Boolean(assistantSnapshot?.unboundedNoUser);
     const isBaselineMessage = Boolean(
-      turnSpeedState.baselineCaptured &&
-        turnSpeedState.baselineMessageId &&
-        assistantSnapshot?.messageId === turnSpeedState.baselineMessageId
+      turnSpeedState.baselineCaptured && turnSpeedState.baselineMessageId && assistantSnapshot?.messageId === turnSpeedState.baselineMessageId
     );
     const sample = advanceHudStreamSampler(
       streamSampler,
@@ -9444,10 +9024,9 @@
     }
     liveStreamTps = sample.liveTps;
     if (sample.changed && latestStats) renderTopbarStats(latestStats);
-    if (sample.stalled) refreshStats(false);
+    if (sample.stalled) void refreshStats(false);
   }, 260);
-
-  let pollTimer = null;
+  var pollTimer = null;
   async function pollLoop() {
     if (disposed) return;
     if (!document.hidden) {
@@ -9455,20 +9034,18 @@
     }
     if (disposed) return;
     const delay = latestStats?.isRunning || latestStats?.taskRuntime?.isRunning || liveStreamTps != null ? 850 : 3500;
-    pollTimer = setTimeout(pollLoop, delay);
+    pollTimer = setTimeout(() => void pollLoop(), delay);
   }
-
   window.__t3HudCleanup = () => {
     disposed = true;
     statsRequestSeq += 1;
     if (window.__t3HudActiveInstanceId === hudInstanceId) {
       window.__t3HudActiveInstanceId = null;
     }
-    // Hub owns its lifecycle: the next drawer script snapshots drafts/open state.
-    // Leave window.__t3SidecarHub intact across /admin/reload-ui.
     try {
       if (typeof unsubscribeRouter === "function") unsubscribeRouter();
-    } catch {}
+    } catch {
+    }
     unsubscribeRouter = null;
     cachedRouter = null;
     clearInterval(routeWatchTimer);
@@ -9511,27 +9088,46 @@
     styleEl.remove();
     window.__t3HudInitialized = false;
   };
-
   // Boot: load language config, resolve language, then start polling
-  (async () => {
-    // Fetch on every injection, so reload-ui never reuses an embedded stale drawer.
-    // Keep telemetry boot independent if an older Hub backend is slow or missing.
+  void (async () => {
     void (async () => {
       try {
-        // Embedded drawer (same executeJavaScript payload) mounts directly
-        // without eval, which is blocked by script-src CSP in t3code://app.
-        if (!window.__t3HubDrawerEmbedded) {
+        if (disposed || window.__t3SidecarHub) return;
+        if (!window.__t3HubDrawerEmbedded && typeof window.__t3HubRpc === "function") {
           const res = await window.__t3HubRpc("hub:getDrawerScript", {});
-          if (disposed) return;
-          if (res?.ok && res.code) {
+          if (disposed || window.__t3SidecarHub || window.__t3HubDrawerEmbedded) return;
+          if (res?.ok && typeof res.code === "string" && res.code) {
+            const hadMountFn = typeof window.__t3MountSidecarHub === "function";
+            const prevMountFn = window.__t3MountSidecarHub;
             window.__t3HubDrawerLoading = true;
-            try { (0, eval)(res.code); }
-            finally { delete window.__t3HubDrawerLoading; }
+            try {
+              const hostInject = window.__t3HubInjectDrawerScript ?? window.__t3HudBridge?.injectDrawerScript;
+              if (typeof hostInject === "function") {
+                await hostInject(res.code);
+              } else {
+                const scriptEl = document.createElement("script");
+                scriptEl.textContent = res.code;
+                (document.head || document.documentElement || document.body)?.appendChild(scriptEl);
+                scriptEl.remove();
+              }
+            } finally {
+              delete window.__t3HubDrawerLoading;
+            }
+            if (disposed || window.__t3SidecarHub) return;
+            const mountReady = typeof window.__t3MountSidecarHub === "function" && (!hadMountFn || window.__t3MountSidecarHub !== prevMountFn);
+            if (!mountReady) {
+              console.warn("[T3 HUD] Sidecar Hub inline script did not execute (possibly blocked by CSP); mount skipped.");
+              return;
+            }
           }
         }
-        window.__t3MountSidecarHub?.({ hubRpc: window.__t3HubRpc });
+        if (disposed || window.__t3SidecarHub) return;
+        if (typeof window.__t3MountSidecarHub === "function") {
+          window.__t3MountSidecarHub({ hubRpc: window.__t3HubRpc });
+        }
       } catch (error) {
-        if (!disposed) console.warn("[T3 HUD] Sidecar Hub could not be refreshed:", error?.message || error);
+        const msg = error instanceof Error ? error.message : String(error);
+        if (!disposed) console.warn("[T3 HUD] Sidecar Hub could not be refreshed:", msg);
       }
     })();
     if (disposed) return;
@@ -9540,7 +9136,7 @@
     hudLang = resolveLang();
     applyLangToDom();
     ensureRouterSubscription();
-    refreshStats(true);
-    pollTimer = setTimeout(pollLoop, 1200);
+    void refreshStats(true);
+    pollTimer = setTimeout(() => void pollLoop(), 1200);
   })();
 })();

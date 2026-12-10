@@ -8,3 +8,7 @@ __pycache__/
 # Rust workspace build artifacts
 rust/target/
 
+# Frontend TypeScript build workspace
+hud-ui/node_modules/
+
+

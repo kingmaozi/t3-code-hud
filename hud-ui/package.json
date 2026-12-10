@@ -1,0 +1,19 @@
+{
+  "name": "t3-code-hud-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint src",
+    "build:drawer": "node build.mjs --drawer",
+    "build:renderer": "node build.mjs --renderer",
+    "build": "node build.mjs",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run build"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "oxlint": "^0.16.0",
+    "typescript": "^5.8.0"
+  }
+}

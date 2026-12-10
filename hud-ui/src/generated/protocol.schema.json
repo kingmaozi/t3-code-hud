@@ -1,0 +1,3648 @@
+{
+  "$defs": {
+    "HubRpcActionMap": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact:listApps": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudArtifactAccessRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudArtifactListAppsResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "artifact:openDefault": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudArtifactAccessRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudArtifactOpenResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "artifact:openWith": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudArtifactOpenWithRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudArtifactOpenResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "artifact:preview": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudArtifactAccessRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudArtifactPreviewResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "board:get": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudBoardGetRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudBoardSnapshot"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "board:openArtifact": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudArtifactOpenWithRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudArtifactOpenResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "board:readArtifact": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudArtifactAccessRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudArtifactPreviewResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "daemon:health": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudDaemonStatusResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "daemon:status": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudDaemonStatusResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "embed:status": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudEmbedStatusResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "git:branchDiffDetail": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudGitBranchDiffDetailRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudGitCommitDetailResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "git:commitDetail": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudGitCommitDetailRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudGitCommitDetailResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "git:graph": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudGitGraphRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudGitGraphResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "guardian:set": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudGuardianSetRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudGuardianStatusResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "guardian:status": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudGuardianStatusResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "hub:getContext": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudHubContextRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudHubContextResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "hub:update:check": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudUpdateCheckRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudUpdateCheckResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "hub:update:runtime": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudUpdateRuntimeResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "hubPlugins:list": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudPluginsListResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "hud:modelRates": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudModelRatesResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "memory:agentAccess:get": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudMemoryAccessStatus"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "memory:agentAccess:set": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudMemoryAccessSetRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudMemoryAccessStatus"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "memory:runtimeHints:get": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudRuntimeHintsResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "memory:runtimeHints:set": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudRuntimeHintsSetRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudRuntimeHintsResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "memory:setup": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudMemorySetupResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "providerResources:list": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudProviderResourcesListResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "quota:external": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudExternalQuotaRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudExternalQuotaResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "settings:officialTelemetry:get": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudEmptyRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudOfficialTelemetryStatusResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "settings:officialTelemetry:update": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudOfficialTelemetryUpdateRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/HudOfficialTelemetryStatusResponse"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        },
+        "telemetry:thread": {
+          "additionalProperties": false,
+          "properties": {
+            "request": {
+              "$ref": "#/$defs/HudThreadStatsRequest"
+            },
+            "response": {
+              "$ref": "#/$defs/RawThreadTelemetrySnapshot"
+            }
+          },
+          "required": [
+            "request",
+            "response"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "daemon:health",
+        "daemon:status",
+        "hub:getContext",
+        "hud:modelRates",
+        "telemetry:thread",
+        "git:graph",
+        "git:commitDetail",
+        "git:branchDiffDetail",
+        "quota:external",
+        "board:get",
+        "board:readArtifact",
+        "artifact:preview",
+        "board:openArtifact",
+        "artifact:openDefault",
+        "artifact:listApps",
+        "artifact:openWith",
+        "hubPlugins:list",
+        "providerResources:list",
+        "settings:officialTelemetry:get",
+        "settings:officialTelemetry:update",
+        "guardian:status",
+        "guardian:set",
+        "hub:update:check",
+        "hub:update:runtime",
+        "memory:agentAccess:get",
+        "memory:agentAccess:set",
+        "memory:setup",
+        "memory:runtimeHints:get",
+        "memory:runtimeHints:set",
+        "embed:status"
+      ],
+      "type": "object"
+    },
+    "HudArtifactAccessRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "operation": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "projectRoot": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "projectRoot",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "HudArtifactApp": {
+      "additionalProperties": false,
+      "properties": {
+        "isDefault": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "isDefault"
+      ],
+      "type": "object"
+    },
+    "HudArtifactEntityEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "dev": {
+          "type": "integer"
+        },
+        "directory": {
+          "type": "boolean"
+        },
+        "ino": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "dev",
+        "ino",
+        "directory"
+      ],
+      "type": "object"
+    },
+    "HudArtifactIdentity": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor": {
+          "type": "string"
+        },
+        "entries": {
+          "items": {
+            "$ref": "#/$defs/HudArtifactEntityEntry"
+          },
+          "type": "array"
+        },
+        "realRoot": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "anchor",
+        "root",
+        "realRoot",
+        "entries"
+      ],
+      "type": "object"
+    },
+    "HudArtifactListAppsResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "apps": {
+          "items": {
+            "$ref": "#/$defs/HudArtifactApp"
+          },
+          "type": "array"
+        },
+        "isExecutable": {
+          "type": "boolean"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "kind",
+        "path",
+        "isExecutable",
+        "apps"
+      ],
+      "type": "object"
+    },
+    "HudArtifactOpenResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "appName": {
+          "type": "string"
+        },
+        "appPath": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "openedWith": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "kind",
+        "path"
+      ],
+      "type": "object"
+    },
+    "HudArtifactOpenWithRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "appPath": {
+          "type": "string"
+        },
+        "chooseApp": {
+          "type": "boolean"
+        },
+        "operation": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "projectRoot": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "projectRoot",
+        "threadId"
+      ],
+      "type": "object"
+    },
+    "HudArtifactPreviewResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "openedWith": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "kind",
+        "path"
+      ],
+      "type": "object"
+    },
+    "HudBoardArtifact": {
+      "additionalProperties": false,
+      "properties": {
+        "accessIdentity": {
+          "$ref": "#/$defs/HudArtifactIdentity"
+        },
+        "ext": {
+          "type": "string"
+        },
+        "isDirectory": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "sizeBytes": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "path",
+        "summary",
+        "updatedAt",
+        "sizeBytes",
+        "isDirectory",
+        "ext"
+      ],
+      "type": "object"
+    },
+    "HudBoardGetRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "excludeSubagentInference": {
+          "type": "boolean"
+        },
+        "projectRoot": {
+          "type": "string"
+        },
+        "strictThreadMatch": {
+          "type": "boolean"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "strictThreadMatch",
+        "excludeSubagentInference"
+      ],
+      "type": "object"
+    },
+    "HudBoardSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactScopeError": {
+          "type": "string"
+        },
+        "artifacts": {
+          "items": {
+            "$ref": "#/$defs/HudBoardArtifact"
+          },
+          "type": "array"
+        },
+        "background": {
+          "type": "string"
+        },
+        "emptyPlanReason": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "planMarkdown": {
+          "type": "string"
+        },
+        "planReadError": {
+          "type": "string"
+        },
+        "planRevision": {
+          "type": "string"
+        },
+        "planStatus": {
+          "type": "string"
+        },
+        "progress": {
+          "$ref": "#/$defs/HudPlanProgress"
+        },
+        "progressKnown": {
+          "type": "boolean"
+        },
+        "projectRoot": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/HudPlanStep"
+          },
+          "type": "array"
+        },
+        "subagents": {
+          "items": {
+            "$ref": "#/$defs/HudBoardSubagentSummary"
+          },
+          "type": "array"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "threadId",
+        "projectRoot",
+        "title",
+        "background",
+        "steps",
+        "planMarkdown",
+        "planStatus",
+        "planReadError",
+        "progressKnown",
+        "subagents",
+        "artifacts",
+        "source",
+        "planRevision",
+        "progress",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "HudBoardSubagentSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "createdAt": {
+          "type": "string"
+        },
+        "elapsedSec": {
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "providerInstanceId": {
+          "type": "string"
+        },
+        "rawStatus": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/HudPlanStepStatus"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threadId",
+        "title",
+        "status",
+        "rawStatus",
+        "providerInstanceId",
+        "model",
+        "createdAt",
+        "updatedAt",
+        "elapsedSec"
+      ],
+      "type": "object"
+    },
+    "HudCacheMetrics": {
+      "additionalProperties": false,
+      "properties": {
+        "cacheWriteTokens": {
+          "type": "integer"
+        },
+        "cachedTokens": {
+          "type": "integer"
+        },
+        "displayRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lastCallRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lastTurnRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mainCachedTokens": {
+          "type": "integer"
+        },
+        "mainSessionRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "prevTurnRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "savedUsd": {
+          "type": "number"
+        },
+        "sessionRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "turnRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "withSubagentsCachedTokens": {
+          "type": "integer"
+        },
+        "withSubagentsSessionRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "cachedTokens",
+        "mainCachedTokens",
+        "withSubagentsCachedTokens",
+        "cacheWriteTokens",
+        "displayRate",
+        "turnRate",
+        "lastTurnRate",
+        "prevTurnRate",
+        "lastCallRate",
+        "sessionRate",
+        "mainSessionRate",
+        "withSubagentsSessionRate",
+        "savedUsd"
+      ],
+      "type": "object"
+    },
+    "HudContextUsage": {
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxSource": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "used": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "used",
+        "max",
+        "maxSource"
+      ],
+      "type": "object"
+    },
+    "HudCostBreakdown": {
+      "additionalProperties": false,
+      "properties": {
+        "estimated": {
+          "type": "boolean"
+        },
+        "mainUsd": {
+          "type": "number"
+        },
+        "sessionUsd": {
+          "type": "number"
+        },
+        "subagentCount": {
+          "type": "integer"
+        },
+        "subagentUsd": {
+          "type": "number"
+        },
+        "withSubagentsUsd": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "sessionUsd",
+        "mainUsd",
+        "subagentUsd",
+        "subagentCount",
+        "withSubagentsUsd",
+        "estimated"
+      ],
+      "type": "object"
+    },
+    "HudDaemonStatusResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "httpUrl": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "pid": {
+          "type": "integer"
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "socketPath": {
+          "type": "string"
+        },
+        "uptimeMs": {
+          "type": "integer"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "running",
+        "pid",
+        "uptimeMs",
+        "version",
+        "socketPath",
+        "httpUrl"
+      ],
+      "type": "object"
+    },
+    "HudEmbedPreset": {
+      "additionalProperties": false,
+      "properties": {
+        "ceilingMb": {
+          "type": "integer"
+        },
+        "dim": {
+          "type": "integer"
+        },
+        "estRamMb": {
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "modelId",
+        "label",
+        "dim",
+        "estRamMb",
+        "ceilingMb",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "HudEmbedStatusResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "activeMb": {
+          "type": "number"
+        },
+        "activeModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "autoTrimmedCount": {
+          "type": "integer"
+        },
+        "baseActiveMb": {
+          "type": "number"
+        },
+        "cacheLimitMb": {
+          "type": "number"
+        },
+        "cacheMb": {
+          "type": "number"
+        },
+        "ceilingMb": {
+          "type": "number"
+        },
+        "configuredModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "customModelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dim": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "presets": {
+          "items": {
+            "$ref": "#/$defs/HudEmbedPreset"
+          },
+          "type": "array"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "rssMb": {
+          "type": "number"
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        },
+        "useMirror": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "ready",
+        "running",
+        "mode",
+        "url",
+        "port",
+        "modelId",
+        "activeModelId",
+        "configuredModelId",
+        "customModelId",
+        "useMirror",
+        "dim",
+        "presets"
+      ],
+      "type": "object"
+    },
+    "HudEmptyRequest": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "HudExternalQuotaRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "environmentId": {
+          "type": "string"
+        },
+        "force": {
+          "type": "boolean"
+        },
+        "hasNativeAgyQuota": {
+          "type": "boolean"
+        },
+        "manualAgyProbe": {
+          "type": "boolean"
+        },
+        "observedEnvId": {
+          "type": "string"
+        },
+        "skipLocalAgy": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "force",
+        "manualAgyProbe",
+        "skipLocalAgy",
+        "hasNativeAgyQuota"
+      ],
+      "type": "object"
+    },
+    "HudExternalQuotaResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "agyCanProbe": {
+          "type": "boolean"
+        },
+        "agyCooldownUntil": {
+          "type": "integer"
+        },
+        "agyLatched": {
+          "type": "boolean"
+        },
+        "agyManualOnly": {
+          "type": "boolean"
+        },
+        "agySkippedNative": {
+          "type": "boolean"
+        },
+        "agySkippedRemote": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/HudSingleProviderQuota"
+          },
+          "type": "array"
+        },
+        "t3EnvironmentId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "providers",
+        "t3EnvironmentId",
+        "agyManualOnly"
+      ],
+      "type": "object"
+    },
+    "HudFallbackModelRateRule": {
+      "additionalProperties": false,
+      "properties": {
+        "cacheRead": {
+          "type": "number"
+        },
+        "cacheWrite": {
+          "type": "number"
+        },
+        "exact": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "input": {
+          "type": "number"
+        },
+        "matchProviderInModes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "output": {
+          "type": "number"
+        },
+        "patterns": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "providers": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "patterns",
+        "exact",
+        "providers",
+        "matchProviderInModes",
+        "input",
+        "output",
+        "cacheRead",
+        "cacheWrite"
+      ],
+      "type": "object"
+    },
+    "HudGitBranchDiffDetailRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "baseRef": {
+          "type": "string"
+        },
+        "repoPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repoPath",
+        "baseRef"
+      ],
+      "type": "object"
+    },
+    "HudGitBranchDiffSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "baseRef": {
+          "type": "string"
+        },
+        "diffStats": {
+          "$ref": "#/$defs/HudGitDiffStats"
+        },
+        "kind": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "baseRef",
+        "kind",
+        "diffStats"
+      ],
+      "type": "object"
+    },
+    "HudGitCommitDetailRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "commitSha": {
+          "type": "string"
+        },
+        "repoPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repoPath",
+        "commitSha"
+      ],
+      "type": "object"
+    },
+    "HudGitCommitDetailResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "authorDate": {
+          "type": "string"
+        },
+        "authorEmail": {
+          "type": "string"
+        },
+        "authorName": {
+          "type": "string"
+        },
+        "baseRef": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "diff": {
+          "type": "string"
+        },
+        "diffStats": {
+          "$ref": "#/$defs/HudGitDiffStats"
+        },
+        "diffUnavailable": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/HudGitDiffFile"
+          },
+          "type": "array"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "insights": {
+          "items": {
+            "$ref": "#/$defs/HudGitDiffInsight"
+          },
+          "type": "array"
+        },
+        "insightsUnavailable": {
+          "type": "boolean"
+        },
+        "isBranchDiff": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "patch": {
+          "type": "string"
+        },
+        "patchError": {
+          "type": "string"
+        },
+        "shortHash": {
+          "type": "string"
+        },
+        "stats": {
+          "$ref": "#/$defs/HudGitDiffStats"
+        },
+        "subject": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "files",
+        "insights",
+        "diff",
+        "patch"
+      ],
+      "type": "object"
+    },
+    "HudGitCommitNode": {
+      "additionalProperties": false,
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "diffStats": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HudGitDiffStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hash": {
+          "type": "string"
+        },
+        "incomingLanes": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "lane": {
+          "type": "integer"
+        },
+        "parentConnections": {
+          "items": {
+            "$ref": "#/$defs/HudGitParentConnection"
+          },
+          "type": "array"
+        },
+        "parents": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "passThroughLanes": {
+          "items": {
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "refs": {
+          "items": {
+            "$ref": "#/$defs/HudGitRef"
+          },
+          "type": "array"
+        },
+        "relTime": {
+          "type": "string"
+        },
+        "shortHash": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "timestamp": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hash",
+        "shortHash",
+        "parents",
+        "refs",
+        "author",
+        "relTime",
+        "timestamp",
+        "subject",
+        "diffStats",
+        "lane",
+        "incomingLanes",
+        "passThroughLanes",
+        "parentConnections"
+      ],
+      "type": "object"
+    },
+    "HudGitDiffFile": {
+      "additionalProperties": false,
+      "properties": {
+        "added": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "category": {
+          "$ref": "#/$defs/HudGitFileCategory"
+        },
+        "deleted": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "insightCount": {
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "added",
+        "deleted",
+        "path",
+        "category",
+        "insightCount"
+      ],
+      "type": "object"
+    },
+    "HudGitDiffInsight": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "detailEn": {
+          "type": "string"
+        },
+        "detailZh": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "locations": {
+          "items": {
+            "$ref": "#/$defs/HudGitInsightLocation"
+          },
+          "type": "array"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "titleEn": {
+          "type": "string"
+        },
+        "titleZh": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "category",
+        "severity",
+        "titleZh",
+        "titleEn",
+        "detailZh",
+        "detailEn",
+        "count",
+        "locations"
+      ],
+      "type": "object"
+    },
+    "HudGitDiffStatBucket": {
+      "additionalProperties": false,
+      "properties": {
+        "added": {
+          "type": "integer"
+        },
+        "deleted": {
+          "type": "integer"
+        },
+        "files": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "added",
+        "deleted",
+        "files"
+      ],
+      "type": "object"
+    },
+    "HudGitDiffStats": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/HudGitDiffStatBucket"
+        },
+        "test": {
+          "$ref": "#/$defs/HudGitDiffStatBucket"
+        },
+        "total": {
+          "$ref": "#/$defs/HudGitDiffStatBucket"
+        }
+      },
+      "required": [
+        "code",
+        "test",
+        "total"
+      ],
+      "type": "object"
+    },
+    "HudGitFileCategory": {
+      "enum": [
+        "code",
+        "test"
+      ],
+      "type": "string"
+    },
+    "HudGitGraphRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "maxCommits": {
+          "type": "integer"
+        },
+        "repoPath": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repoPath"
+      ],
+      "type": "object"
+    },
+    "HudGitGraphResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "branchDiff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HudGitBranchDiffSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "commits": {
+          "items": {
+            "$ref": "#/$defs/HudGitCommitNode"
+          },
+          "type": "array"
+        },
+        "currentBranch": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "maxLanes": {
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "projectTitle": {
+          "type": "string"
+        },
+        "repoPath": {
+          "type": "string"
+        },
+        "statsDegraded": {
+          "type": "boolean"
+        },
+        "workingTree": {
+          "$ref": "#/$defs/HudGitWorkingTreeStatus"
+        }
+      },
+      "required": [
+        "ok",
+        "branchDiff",
+        "maxLanes",
+        "commits"
+      ],
+      "type": "object"
+    },
+    "HudGitInsightLocation": {
+      "additionalProperties": false,
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "snippet": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "file",
+        "line",
+        "snippet"
+      ],
+      "type": "object"
+    },
+    "HudGitParentConnection": {
+      "additionalProperties": false,
+      "properties": {
+        "fromLane": {
+          "type": "integer"
+        },
+        "toLane": {
+          "type": "integer"
+        },
+        "type": {
+          "$ref": "#/$defs/HudGitParentConnectionKind"
+        }
+      },
+      "required": [
+        "fromLane",
+        "toLane",
+        "type"
+      ],
+      "type": "object"
+    },
+    "HudGitParentConnectionKind": {
+      "enum": [
+        "primary",
+        "merge-into",
+        "branch-parent"
+      ],
+      "type": "string"
+    },
+    "HudGitRef": {
+      "additionalProperties": false,
+      "properties": {
+        "isHead": {
+          "type": "boolean"
+        },
+        "kind": {
+          "$ref": "#/$defs/HudGitRefKind"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "label",
+        "isHead"
+      ],
+      "type": "object"
+    },
+    "HudGitRefKind": {
+      "enum": [
+        "head",
+        "tag",
+        "remote",
+        "branch"
+      ],
+      "type": "string"
+    },
+    "HudGitWorkingTreeStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "clean": {
+          "type": "boolean"
+        },
+        "modified": {
+          "type": "integer"
+        },
+        "staged": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "untracked": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "clean",
+        "total",
+        "staged",
+        "modified",
+        "untracked"
+      ],
+      "type": "object"
+    },
+    "HudGuardianSetRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "HudGuardianStatusResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "label": {
+          "type": "string"
+        },
+        "loadError": {
+          "type": "string"
+        },
+        "loaded": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "plistPath": {
+          "type": "string"
+        },
+        "watchPaths": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "enabled",
+        "loaded",
+        "label",
+        "plistPath",
+        "watchPaths"
+      ],
+      "type": "object"
+    },
+    "HudHubContextCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "activeHooks": {
+          "type": "integer"
+        },
+        "activeMcps": {
+          "type": "integer"
+        },
+        "activePlugins": {
+          "type": "integer"
+        },
+        "activeSkills": {
+          "type": "integer"
+        },
+        "projectMemories": {
+          "type": "integer"
+        },
+        "subagents": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "activePlugins",
+        "activeSkills",
+        "activeMcps",
+        "activeHooks",
+        "projectMemories",
+        "subagents"
+      ],
+      "type": "object"
+    },
+    "HudHubContextRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "projectRoot": {
+          "type": "string"
+        },
+        "routeHint": {
+          "type": "string"
+        },
+        "threadHint": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "HudHubContextResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "activeModel": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "activeProvider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "counts": {
+          "$ref": "#/$defs/HudHubContextCounts"
+        },
+        "draftProjectVerified": {
+          "type": "boolean"
+        },
+        "environmentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": "string"
+        },
+        "isRemote": {
+          "type": "boolean"
+        },
+        "localEnvironmentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectRoot": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectSlug": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectTitle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ok",
+        "isRemote"
+      ],
+      "type": "object"
+    },
+    "HudMemoryAccessSetRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "enabled"
+      ],
+      "type": "object"
+    },
+    "HudMemoryAccessStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "connections": {
+          "items": {
+            "$ref": "#/$defs/HudProviderAccessStatus"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "error": {
+          "type": "string"
+        },
+        "hosts": {
+          "items": {
+            "$ref": "#/$defs/HudProviderAccessStatus"
+          },
+          "type": "array"
+        },
+        "legacyDefault": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pending": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "persisted": {
+          "type": "boolean"
+        },
+        "registered": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "setupOk": {
+          "type": "boolean"
+        },
+        "setupSummary": {
+          "$ref": "#/$defs/HudMemorySetupSummary"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "enabled",
+        "state",
+        "registered",
+        "pending",
+        "hosts",
+        "connections",
+        "setupSummary"
+      ],
+      "type": "object"
+    },
+    "HudMemorySetupResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "connections": {
+          "items": {
+            "$ref": "#/$defs/HudProviderAccessStatus"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": "string"
+        },
+        "hosts": {
+          "items": {
+            "$ref": "#/$defs/HudProviderAccessStatus"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pending": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "persisted": {
+          "type": "boolean"
+        },
+        "registered": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "setupOk": {
+          "type": "boolean"
+        },
+        "setupSummary": {
+          "$ref": "#/$defs/HudMemorySetupSummary"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "state",
+        "registered",
+        "pending",
+        "hosts",
+        "connections",
+        "setupSummary"
+      ],
+      "type": "object"
+    },
+    "HudMemorySetupSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "checkedAt": {
+          "type": "string"
+        },
+        "configured": {
+          "type": "integer"
+        },
+        "conflict": {
+          "type": "integer"
+        },
+        "missing": {
+          "type": "integer"
+        },
+        "pending": {
+          "type": "integer"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/HudProviderAccessStatus"
+          },
+          "type": "array"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "unknown": {
+          "type": "integer"
+        },
+        "unsupported": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "configured",
+        "missing",
+        "conflict",
+        "unsupported",
+        "unknown",
+        "pending",
+        "providers",
+        "runtime",
+        "checkedAt"
+      ],
+      "type": "object"
+    },
+    "HudModelRatesResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "fallbackModelRateRules": {
+          "items": {
+            "$ref": "#/$defs/HudFallbackModelRateRule"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "fallbackModelRateRules"
+      ],
+      "type": "object"
+    },
+    "HudOfficialTelemetryConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "disableOfficialTelemetry": {
+          "type": "boolean"
+        },
+        "syncShellProfileTelemetryOptOut": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "disableOfficialTelemetry",
+        "syncShellProfileTelemetryOptOut"
+      ],
+      "type": "object"
+    },
+    "HudOfficialTelemetryRuntime": {
+      "additionalProperties": false,
+      "properties": {
+        "injected": {
+          "type": "boolean"
+        },
+        "otelOff": {
+          "type": "boolean"
+        },
+        "productOff": {
+          "type": "boolean"
+        },
+        "restartRequired": {
+          "type": "boolean"
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "restartRequired"
+      ],
+      "type": "object"
+    },
+    "HudOfficialTelemetryStatusResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "config": {
+          "$ref": "#/$defs/HudOfficialTelemetryConfig"
+        },
+        "configurationError": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "policy": {
+          "type": "string"
+        },
+        "profile": {
+          "type": "string"
+        },
+        "runtime": {
+          "$ref": "#/$defs/HudOfficialTelemetryRuntime"
+        }
+      },
+      "required": [
+        "ok",
+        "config",
+        "configurationError",
+        "profile",
+        "policy",
+        "runtime"
+      ],
+      "type": "object"
+    },
+    "HudOfficialTelemetryUpdateRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "disableOfficialTelemetry": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "disableOfficialTelemetry"
+      ],
+      "type": "object"
+    },
+    "HudPlanProgress": {
+      "additionalProperties": false,
+      "properties": {
+        "completed": {
+          "type": "integer"
+        },
+        "inProgress": {
+          "type": "integer"
+        },
+        "label": {
+          "type": "string"
+        },
+        "pending": {
+          "type": "integer"
+        },
+        "percent": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "completed",
+        "inProgress",
+        "pending",
+        "total",
+        "label",
+        "percent"
+      ],
+      "type": "object"
+    },
+    "HudPlanStep": {
+      "additionalProperties": false,
+      "properties": {
+        "durationMs": {
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/HudPlanStepStatus"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "status"
+      ],
+      "type": "object"
+    },
+    "HudPlanStepStatus": {
+      "enum": [
+        "completed",
+        "in_progress",
+        "pending",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "HudPluginInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "author": {
+          "type": "string"
+        },
+        "backend": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "category": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "descriptionEn": {
+          "type": "string"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "hasBackend": {
+          "type": "boolean"
+        },
+        "hasUi": {
+          "type": "boolean"
+        },
+        "icon": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "installedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "official": {
+          "type": "boolean"
+        },
+        "pluginDir": {
+          "type": "string"
+        },
+        "repoUrl": {
+          "type": "string"
+        },
+        "revision": {
+          "type": "integer"
+        },
+        "slots": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source": {
+          "type": "string"
+        },
+        "trustLevel": {
+          "type": "string"
+        },
+        "ui": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "displayName",
+        "version",
+        "author",
+        "category",
+        "official",
+        "description",
+        "descriptionEn",
+        "icon",
+        "repoUrl",
+        "slots",
+        "backend",
+        "ui",
+        "capabilities",
+        "installed",
+        "enabled",
+        "revision",
+        "installedAt",
+        "source",
+        "trustLevel",
+        "pluginDir",
+        "hasUi",
+        "hasBackend"
+      ],
+      "type": "object"
+    },
+    "HudPluginsListResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "catalog": {
+          "items": {
+            "$ref": "#/$defs/HudPluginInfo"
+          },
+          "type": "array"
+        },
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "installed": {
+          "items": {
+            "$ref": "#/$defs/HudPluginInfo"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "pluginsDir": {
+          "type": "string"
+        },
+        "stateFile": {
+          "type": "string"
+        },
+        "stateStatus": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "stateStatus",
+        "pluginsDir",
+        "stateFile",
+        "installed",
+        "catalog"
+      ],
+      "type": "object"
+    },
+    "HudProviderAccessStatus": {
+      "additionalProperties": false,
+      "properties": {
+        "customConfigDir": {
+          "type": "boolean"
+        },
+        "displayName": {
+          "type": "string"
+        },
+        "driver": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "instanceId",
+        "displayName",
+        "driver",
+        "host",
+        "status",
+        "reason",
+        "runtime",
+        "customConfigDir"
+      ],
+      "type": "object"
+    },
+    "HudProviderResourceCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "mcp": {
+          "type": "integer"
+        },
+        "plugins": {
+          "type": "integer"
+        },
+        "skills": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mcp",
+        "skills",
+        "plugins"
+      ],
+      "type": "object"
+    },
+    "HudProviderResourceGroup": {
+      "additionalProperties": false,
+      "properties": {
+        "counts": {
+          "$ref": "#/$defs/HudProviderResourceCounts"
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "mcp": {
+          "items": {
+            "$ref": "#/$defs/HudProviderResourceItem"
+          },
+          "type": "array"
+        },
+        "plugins": {
+          "items": {
+            "$ref": "#/$defs/HudProviderResourceItem"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "items": {
+            "$ref": "#/$defs/HudProviderResourceItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "mcp",
+        "skills",
+        "plugins",
+        "counts"
+      ],
+      "type": "object"
+    },
+    "HudProviderResourceItem": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string"
+        },
+        "readonly": {
+          "type": "boolean"
+        },
+        "sourceDir": {
+          "type": "string"
+        },
+        "sourceDirs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sourceFile": {
+          "type": "string"
+        },
+        "sourceFiles": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "description",
+        "enabled",
+        "provider",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "HudProviderResourcesListResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/HudProviderResourceGroup"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "providers"
+      ],
+      "type": "object"
+    },
+    "HudQuotaUsageLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "checkedAt": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "windows": {
+          "items": {
+            "$ref": "#/$defs/HudQuotaWindow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "windows"
+      ],
+      "type": "object"
+    },
+    "HudQuotaWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "resetsAt": {
+          "type": "string"
+        },
+        "usedPercent": {
+          "type": "number"
+        },
+        "windowDurationMins": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label",
+        "usedPercent"
+      ],
+      "type": "object"
+    },
+    "HudRuntimeHintsDefaults": {
+      "additionalProperties": false,
+      "properties": {
+        "acp48kFallbackHint": {
+          "type": "string"
+        },
+        "planUpdateHint": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "planUpdateHint",
+        "acp48kFallbackHint"
+      ],
+      "type": "object"
+    },
+    "HudRuntimeHintsResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "acp48kFallbackHint": {
+          "type": "string"
+        },
+        "corrupted": {
+          "type": "boolean"
+        },
+        "defaults": {
+          "$ref": "#/$defs/HudRuntimeHintsDefaults"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "fallback": {
+          "type": "boolean"
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "maxLength": {
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "persisted": {
+          "type": "boolean"
+        },
+        "planUpdateHint": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "trusted": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "integer"
+        },
+        "warning": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "trusted",
+        "version",
+        "enabled",
+        "scope",
+        "planUpdateHint",
+        "acp48kFallbackHint",
+        "updatedAt",
+        "persisted",
+        "isDefault",
+        "fallback",
+        "corrupted",
+        "maxLength",
+        "defaults"
+      ],
+      "type": "object"
+    },
+    "HudRuntimeHintsSetRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "acp48kFallbackHint": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "planUpdateHint": {
+          "type": "string"
+        },
+        "reset": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "HudSingleProviderQuota": {
+      "additionalProperties": false,
+      "properties": {
+        "displayName": {
+          "type": "string"
+        },
+        "driver": {
+          "type": "string"
+        },
+        "instanceId": {
+          "type": "string"
+        },
+        "planName": {
+          "type": "string"
+        },
+        "usageLimits": {
+          "$ref": "#/$defs/HudQuotaUsageLimits"
+        }
+      },
+      "required": [
+        "instanceId",
+        "driver",
+        "displayName",
+        "usageLimits"
+      ],
+      "type": "object"
+    },
+    "HudSpeedMetrics": {
+      "additionalProperties": false,
+      "properties": {
+        "byModel": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "type": "object"
+        },
+        "currentTurnEstimateTps": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "durationSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "e2eTokPerSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lastDecodeTps": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "prevDecodeTps": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "tokPerSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "tokPerSec",
+        "byModel",
+        "lastDecodeTps",
+        "prevDecodeTps",
+        "currentTurnEstimateTps",
+        "e2eTokPerSec",
+        "durationSec"
+      ],
+      "type": "object"
+    },
+    "HudTaskRuntime": {
+      "additionalProperties": false,
+      "properties": {
+        "activeSubagentCount": {
+          "type": "integer"
+        },
+        "isRunning": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "isRunning",
+        "activeSubagentCount"
+      ],
+      "type": "object"
+    },
+    "HudThreadStatsRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "threadId": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "HudThreadStatsResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cache": {
+          "$ref": "#/$defs/HudCacheMetrics"
+        },
+        "context": {
+          "$ref": "#/$defs/HudContextUsage"
+        },
+        "cost": {
+          "$ref": "#/$defs/HudCostBreakdown"
+        },
+        "environmentId": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "isRunning": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nonThreadRoute": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectTitle": {
+          "type": "string"
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repoPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "speed": {
+          "$ref": "#/$defs/HudSpeedMetrics"
+        },
+        "stepCount": {
+          "type": "integer"
+        },
+        "subagents": {
+          "items": {
+            "$ref": "#/$defs/HudThreadSubagentSummary"
+          },
+          "type": "array"
+        },
+        "taskRuntime": {
+          "$ref": "#/$defs/HudTaskRuntime"
+        },
+        "telemetrySource": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "tokens": {
+          "$ref": "#/$defs/HudTokenUsage"
+        },
+        "turnCount": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "threadId",
+        "projectId",
+        "projectTitle",
+        "repoPath",
+        "branch",
+        "title",
+        "source",
+        "telemetrySource",
+        "provider",
+        "model",
+        "isRunning",
+        "turnCount",
+        "stepCount",
+        "taskRuntime",
+        "context",
+        "tokens",
+        "cache",
+        "speed",
+        "cost",
+        "subagents"
+      ],
+      "type": "object"
+    },
+    "HudThreadSubagentSummary": {
+      "additionalProperties": false,
+      "properties": {
+        "childThreadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "completedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "driver": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "runId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startedAt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subagentId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "subagentId",
+        "runId",
+        "childThreadId",
+        "driver",
+        "status",
+        "startedAt",
+        "completedAt"
+      ],
+      "type": "object"
+    },
+    "HudTokenUsage": {
+      "additionalProperties": false,
+      "properties": {
+        "cacheRead": {
+          "type": "integer"
+        },
+        "cacheWrite": {
+          "type": "integer"
+        },
+        "contextMax": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "contextMaxSource": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contextUsed": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input": {
+          "type": "integer"
+        },
+        "mainTotal": {
+          "type": "integer"
+        },
+        "output": {
+          "type": "integer"
+        },
+        "reasoning": {
+          "type": "integer"
+        },
+        "subagentTokens": {
+          "type": "integer"
+        },
+        "total": {
+          "type": "integer"
+        },
+        "uncached": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "uncached",
+        "output",
+        "reasoning",
+        "cacheRead",
+        "cacheWrite",
+        "mainTotal",
+        "subagentTokens",
+        "total",
+        "contextUsed",
+        "contextMax",
+        "contextMaxSource"
+      ],
+      "type": "object"
+    },
+    "HudUpdateCheckRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "background": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "background"
+      ],
+      "type": "object"
+    },
+    "HudUpdateCheckResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "availableVersion": {
+          "type": "string"
+        },
+        "cached": {
+          "type": "boolean"
+        },
+        "code": {
+          "type": "string"
+        },
+        "currentVersion": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "releaseUrl": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "HudUpdateRuntimeResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "backendHash": {
+          "type": "string"
+        },
+        "bridgeHash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "runtime": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "runtime",
+        "version",
+        "backendHash",
+        "bridgeHash"
+      ],
+      "type": "object"
+    },
+    "RawThreadTelemetrySnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "byModelSpeed": {
+          "additionalProperties": {
+            "type": "number"
+          },
+          "type": "object"
+        },
+        "cacheWrite": {
+          "type": "integer"
+        },
+        "cached": {
+          "type": "integer"
+        },
+        "combinedSavedUsd": {
+          "type": "number"
+        },
+        "combinedTokens": {
+          "type": "integer"
+        },
+        "combinedUsd": {
+          "type": "number"
+        },
+        "contextMax": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "contextMaxSource": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contextUsed": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "e2eTokPerSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "input": {
+          "type": "integer"
+        },
+        "isRunning": {
+          "type": "boolean"
+        },
+        "lastCallCacheRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "lastDecodeTps": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "output": {
+          "type": "integer"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectTitle": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reasoning": {
+          "type": "integer"
+        },
+        "repoPath": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "savedUsd": {
+          "type": "number"
+        },
+        "sessionCacheRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "stepCount": {
+          "type": "integer"
+        },
+        "subagentCached": {
+          "type": "integer"
+        },
+        "subagentCount": {
+          "type": "integer"
+        },
+        "subagentInput": {
+          "type": "integer"
+        },
+        "subagentOutput": {
+          "type": "integer"
+        },
+        "subagentReasoning": {
+          "type": "integer"
+        },
+        "subagentSavedUsd": {
+          "type": "number"
+        },
+        "subagentUsd": {
+          "type": "number"
+        },
+        "subagents": {
+          "items": {
+            "$ref": "#/$defs/HudThreadSubagentSummary"
+          },
+          "type": "array"
+        },
+        "threadId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tokPerSec": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "turnCacheRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "turnCount": {
+          "type": "integer"
+        },
+        "uncached": {
+          "type": "integer"
+        },
+        "usd": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "ok",
+        "threadId",
+        "projectId",
+        "projectTitle",
+        "repoPath",
+        "branch",
+        "title",
+        "source",
+        "provider",
+        "model",
+        "isRunning",
+        "turnCount",
+        "stepCount",
+        "uncached",
+        "cached",
+        "cacheWrite",
+        "input",
+        "output",
+        "reasoning",
+        "usd",
+        "savedUsd",
+        "sessionCacheRate",
+        "turnCacheRate",
+        "lastCallCacheRate",
+        "tokPerSec",
+        "lastDecodeTps",
+        "e2eTokPerSec",
+        "byModelSpeed",
+        "contextUsed",
+        "contextMax",
+        "contextMaxSource",
+        "subagentCount",
+        "subagentUsd",
+        "subagentSavedUsd",
+        "subagentInput",
+        "subagentCached",
+        "subagentOutput",
+        "subagentReasoning",
+        "combinedUsd",
+        "combinedSavedUsd",
+        "combinedTokens",
+        "subagents"
+      ],
+      "type": "object"
+    },
+    "RpcErrorEnvelope": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://t3-code-hud.local/schemas/hud-protocol.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "actions": {
+      "$ref": "#/$defs/HubRpcActionMap"
+    }
+  },
+  "title": "T3 Hub HUD Protocol",
+  "type": "object"
+}

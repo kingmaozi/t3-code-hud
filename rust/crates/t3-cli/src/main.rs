@@ -15,6 +15,7 @@
 //! - `t3-hub memory <search|save|overview|health|vector-stats|delete|rollback> [flags]`
 //! - `t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]`
 //! - `t3-hub status [--socket <path>] [--run-dir <path>]`
+//! - `t3-hub protocol <export-ts|export-schema> [--out <path> | --check <path>]`
 //! - `t3-hub bench [--count 1000] [--dim 768]`
 
 mod adapter;
@@ -23,6 +24,7 @@ mod council;
 mod gate;
 mod hook_cmd;
 mod ops_cmd;
+mod protocol_cmd;
 mod relay;
 mod rpc;
 mod sync_cmd;
@@ -79,6 +81,7 @@ fn main() -> ExitCode {
         Some("guardian") => system_cmd::run_guardian_cmd(&args[1..]),
         Some("daemon") => run_daemon_cmd(&args[1..]),
         Some("status") => run_status_cmd(&args[1..]),
+        Some("protocol") => protocol_cmd::run_protocol_cmd(&args[1..]),
         Some("bench") => run_bench_cmd(&args[1..]),
         Some(other) => {
             eprintln!("t3-hub: unknown subcommand: {other}");
@@ -142,6 +145,7 @@ fn print_help() {
         "  t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
     );
     println!("  t3-hub status [--socket <path>] [--run-dir <path>]");
+    println!("  t3-hub protocol <export-ts|export-schema> [--out <path> | --check <path>]");
     println!("  t3-hub bench [--count 1000] [--dim 768]");
 }
 
@@ -177,6 +181,7 @@ fn build_version_payload() -> serde_json::Value {
             "council": true,
             "hookStop": true,
             "mcpMemoryOnly": true,
+            "protocolExport": true,
         },
         "assets": embedded_assets_summary(),
     })

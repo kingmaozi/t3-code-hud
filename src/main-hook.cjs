@@ -233,10 +233,13 @@ async function injectHudIntoWindow(win, forceReload = false) {
       : "delete window.__t3HubSidecarBridge;\n") + bootstrapCfg;
     // CSP-free path: append the drawer in the same payload instead of
     // relying on a later (0, eval), which script-src blocks in t3code://app.
-    if (!uiCode.includes("__T3_HUB_DRAWER_EMBED_START__")) {
+    if (uiCode.includes("__T3_HUB_DRAWER_EMBED_START__")) {
+      bootstrapCfg += "window.__t3HubDrawerEmbedded = true;\n";
+    } else {
       const drawerPath = path.join(__dirname, "hub-drawer-ui.js");
       if (fs.existsSync(drawerPath)) {
         const drawerCode = fs.readFileSync(drawerPath, "utf8");
+        bootstrapCfg += "window.__t3HubDrawerEmbedded = true;\n";
         uiCode += ";\nwindow.__t3HubDrawerEmbedded = true;\n" + drawerCode;
       }
     }

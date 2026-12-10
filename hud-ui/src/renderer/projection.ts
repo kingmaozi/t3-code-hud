@@ -1,0 +1,663 @@
+import { extractLastThreadIdFromHint, getRouteHint, toEpochMs } from "./router-hint";
+import type {
+  ProjectionContextUsage,
+  ProjectionPayload,
+  ProjectionTurnSummary,
+  ProjectionTurnUsage,
+  ToolIntervalEntry,
+} from "./types";
+
+type Rec = Record<string, unknown>;
+
+interface UhPropsSnapshot {
+  environmentId?: unknown;
+  threadId?: unknown;
+  isServerThread: boolean;
+  gitCwd: string | null;
+  isGitRepo: boolean;
+  activeProjectName: string | null;
+}
+
+export function buildProjectionPayload(
+  p: Rec,
+  stEnvId?: unknown,
+  uhProps?: UhPropsSnapshot | null,
+): ProjectionPayload {
+  const thread = (p.thread && typeof p.thread === "object" ? p.thread : null) as Rec | null;
+  const modelSel = (thread?.modelSelection && typeof thread.modelSelection === "object" ? thread.modelSelection : null) as Rec | null;
+  const ctxList = Array.isArray(p.providerThreads) ? (p.providerThreads as Rec[]) : [];
+  const activeDriver = String(modelSel?.provider || modelSel?.instanceId || thread?.providerInstanceId || "");
+  const normalizeProjDriver = (driver: unknown, providerOrInstance: unknown): string => {
+    const d = String(driver || "").trim();
+    const pId = String(providerOrInstance || "").trim();
+    if (d === "acpRegistry" && pId.startsWith("acpRegistry_")) return pId;
+    return d || pId;
+  };
+  const driversMatch = (a: unknown, b: unknown): boolean => {
+    const la = String(a || "").trim().toLowerCase();
+    const lb = String(b || "").trim().toLowerCase();
+    if (!la || !lb) return false;
+    if (la === lb) return true;
+    return (la === "acpregistry" && lb.startsWith("acpregistry_")) || (lb === "acpregistry" && la.startsWith("acpregistry_"));
+  };
+  let lastUsage: ProjectionContextUsage | null = null;
+  let driverUsage: ProjectionContextUsage | null = null;
+  for (const pt of ctxList) {
+    if (!pt || !pt.contextUsage) continue;
+    const ptRef = pt.providerThreadRef as Rec | undefined;
+    const drv = normalizeProjDriver(pt.driver || ptRef?.driver, pt.providerInstanceId || pt.provider);
+    const cu = pt.contextUsage as ProjectionContextUsage;
+    if (!drv) lastUsage = cu;
+    if (activeDriver) {
+      if (driversMatch(drv, activeDriver)) driverUsage = cu;
+    } else {
+      lastUsage = cu;
+    }
+  }
+  const contextUsage = activeDriver ? driverUsage : lastUsage;
+  const isRunningStatus = (st: string): boolean => st === "running" || st === "starting" || st === "in_progress";
+  const isActiveTurnStatus = (st: string): boolean => st === "running" || st === "pending" || st === "starting" || st === "in_progress";
+  const providerSessions = Array.isArray(p.providerSessions) ? (p.providerSessions as Rec[]) : [];
+  const providerTurns = Array.isArray(p.providerTurns) ? (p.providerTurns as Rec[]) : [];
+  const runs = Array.isArray(p.runs) ? (p.runs as Rec[]) : [];
+  const sessionDriverOf = (s: Rec | null | undefined): string => normalizeProjDriver(s?.driver, s?.providerInstanceId || s?.provider);
+  const linkedSessionDriverOf = (pt: Rec | null | undefined): string => {
+    const sid = pt?.providerSessionId ?? pt?.sessionId ?? null;
+    if (sid == null || String(sid) === "") return "";
+    const sess = providerSessions.find((s) => String(s?.id ?? s?.providerSessionId ?? "") === String(sid));
+    return sess ? sessionDriverOf(sess) : "";
+  };
+  const turnDriverOf = (pt: Rec | null | undefined): string => {
+    const nativeTurnRef = pt?.nativeTurnRef as Rec | undefined;
+    return normalizeProjDriver(nativeTurnRef?.driver || pt?.driver, pt?.providerInstanceId || pt?.provider || linkedSessionDriverOf(pt));
+  };
+  const itemDriverOf = (it: Rec | null | undefined): string => {
+    const drivers = new Set<string>();
+    const add = (v: unknown): void => {
+      if (v != null && String(v).trim() !== "") drivers.add(String(v).trim());
+    };
+    const ntr = it?.nativeTurnRef as Rec | undefined;
+    const nir = it?.nativeItemRef as Rec | undefined;
+    const pay = it?.payload as Rec | undefined;
+    const payNtr = pay?.nativeTurnRef as Rec | undefined;
+    const payNir = pay?.nativeItemRef as Rec | undefined;
+    add(ntr?.driver);
+    add(nir?.driver);
+    add(payNtr?.driver);
+    add(payNir?.driver);
+    add(it?.driver);
+    add(it?.provider);
+    add(pay?.driver);
+    add(pay?.provider);
+    if (drivers.size === 0) return "";
+    if (drivers.size > 1) return "__conflicting_driver__";
+    return [...drivers][0] || "";
+  };
+  const recordStampMs = (rec: Rec | null | undefined): number | null => {
+    for (const v of [rec?.updatedAt, rec?.completedAt, rec?.completedMs, rec?.startedAt, rec?.startedMs, rec?.createdAt]) {
+      const ms = toEpochMs(v);
+      if (ms != null) return ms;
+    }
+    return null;
+  };
+  const pickLatestRecord = (list: Rec[], filterFn?: (item: Rec) => boolean): Rec | null => {
+    let best: Rec | null = null;
+    let bestMs: number | null = null;
+    for (const item of list) {
+      if (!item || (filterFn && !filterFn(item))) continue;
+      const ms = recordStampMs(item);
+      if (!best || (ms != null && (bestMs == null || ms >= bestMs)) || (ms == null && bestMs == null)) {
+        best = item;
+        if (ms != null) bestMs = ms;
+      }
+    }
+    return best;
+  };
+  const latestDriverSession = activeDriver
+    ? pickLatestRecord(providerSessions, (s) => driversMatch(sessionDriverOf(s), activeDriver))
+    : pickLatestRecord(providerSessions, Boolean);
+  const latestDriverTurn = activeDriver
+    ? pickLatestRecord(providerTurns, (pt) => driversMatch(turnDriverOf(pt), activeDriver))
+    : pickLatestRecord(providerTurns, Boolean);
+  const latestSessionRunning = ((): boolean => {
+    if (!latestDriverSession || !isRunningStatus(String(latestDriverSession.status || ""))) return false;
+    if (latestDriverTurn && !isActiveTurnStatus(String(latestDriverTurn.status || ""))) {
+      const sMs = recordStampMs(latestDriverSession);
+      const tDoneMs = toEpochMs(latestDriverTurn.completedAt ?? latestDriverTurn.completedMs) ?? recordStampMs(latestDriverTurn);
+      if (sMs != null && tDoneMs != null && tDoneMs >= sMs) return false;
+    }
+    return true;
+  })();
+  const hasActiveDriverTurn = Boolean(activeDriver) && Boolean(latestDriverTurn && isActiveTurnStatus(String(latestDriverTurn.status || "")));
+  const hasActiveDriverWork = Boolean(activeDriver) && (latestSessionRunning || hasActiveDriverTurn);
+  const resolveRunDriver = (run: Rec): string => {
+    const ntr = run?.nativeTurnRef as Rec | undefined;
+    let rDrv = String(run?.driver || run?.provider || run?.providerInstanceId || ntr?.driver || "").trim();
+    if (!rDrv) {
+      const rTurnId = run?.providerTurnId ?? run?.turnId ?? run?.id ?? null;
+      if (rTurnId != null && String(rTurnId) !== "") {
+        const linked = providerTurns.find((pt) => String(pt?.id ?? pt?.providerTurnId ?? "") === String(rTurnId));
+        if (linked) rDrv = turnDriverOf(linked);
+      }
+    }
+    return rDrv;
+  };
+  const latestRelevantRun = activeDriver
+    ? pickLatestRecord(runs, (r) => {
+        const d = resolveRunDriver(r);
+        return d ? driversMatch(d, activeDriver) : hasActiveDriverWork;
+      })
+    : pickLatestRecord(runs, Boolean);
+  const latestRunRunning = Boolean(latestRelevantRun && isRunningStatus(String(latestRelevantRun.status || "")));
+  const CONTENT_EXCLUDE = new Set(["root_turn", "assistant_message", "reasoning", "user_message", "checkpoint", "notification"]);
+  const matchTid = (a: string, b: string): boolean => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const full = (v: string): string => {
+      let cur = String(v || "");
+      for (let k = 0; k < 4; k++) {
+        try {
+          const nxt = decodeURIComponent(cur);
+          if (nxt === cur) break;
+          cur = nxt;
+        } catch {
+          break;
+        }
+      }
+      return cur;
+    };
+    return full(a) === full(b);
+  };
+  const itemKind = (it: Rec): string => String(it?.kind ?? it?.type ?? "");
+  const itemTurnId = (it: Rec): unknown => it?.providerTurnId ?? it?.turnId ?? (it?.providerTurn as Rec | undefined)?.id ?? null;
+  const itemStartedMs = (it: Rec): number | null => toEpochMs(it?.startedAt ?? it?.startedMs);
+  const itemCompletedMs = (it: Rec): number | null => toEpochMs(it?.completedAt ?? it?.completedMs);
+  const weightTextTokens = (raw: unknown): number => {
+    if (!raw) return 0;
+    const str = typeof raw === "string" ? raw : JSON.stringify(raw);
+    let cjk = 0;
+    let ascii = 0;
+    let other = 0;
+    for (let i = 0; i < str.length; i++) {
+      const cp = str.charCodeAt(i);
+      if (cp >= 0x4e00 && cp <= 0x9fff) cjk++;
+      else if (cp <= 0x7f) ascii++;
+      else other++;
+    }
+    return Math.round(cjk * 0.88 + ascii * 0.33 + other * 0.75);
+  };
+  const sampledAtMs = Number.isFinite(p?.sampledAtMs) ? (p.sampledAtMs as number) : Date.now();
+  const threadRunning = latestRunRunning || latestSessionRunning || hasActiveDriverTurn;
+  const toolObservedEnd = (it: Rec, turn: Rec | null | undefined): number | null => {
+    const completedMs = itemCompletedMs(it);
+    if (completedMs != null) return completedMs;
+    const status = String(it.status || "").toLowerCase();
+    if (status && !["running", "pending", "in_progress", "starting"].includes(status)) return null;
+    const turnStatus = String(turn?.status || "");
+    if (
+      turn &&
+      (toEpochMs(turn.completedAt ?? turn.completedMs) != null ||
+        ["completed", "cancelled", "canceled", "failed", "error", "interrupted"].includes(turnStatus))
+    ) {
+      return null;
+    }
+    const running = turn ? ["running", "pending", "starting", "in_progress"].includes(turnStatus) || threadRunning : threadRunning;
+    const s = itemStartedMs(it);
+    if (!running || s == null) return null;
+    const updated = toEpochMs(it.updatedAt);
+    const obsMs = updated != null && updated > s ? Math.max(sampledAtMs, updated) : sampledAtMs;
+    return obsMs > s && obsMs - s < 600000 ? obsMs : null;
+  };
+  const rawItems = (Array.isArray(p.turnItems) && (p.turnItems as Rec[])) || (Array.isArray(p.items) && (p.items as Rec[])) || null;
+  const nodeItems = rawItems || (Array.isArray(p.nodes) ? (p.nodes as Rec[]) : []);
+  const toolIntervals: ToolIntervalEntry[] = [];
+  for (const n of nodeItems) {
+    if (!n) continue;
+    if (n.threadId != null && !matchTid(String(n.threadId), String(thread?.id || ""))) continue;
+    const nTurnId = itemTurnId(n);
+    if (nTurnId == null || String(nTurnId) === "") continue;
+    const itemDriver = itemDriverOf(n);
+    if (itemDriver === "__conflicting_driver__") continue;
+    if (itemDriver && activeDriver && itemDriver !== activeDriver) continue;
+    if (!CONTENT_EXCLUDE.has(itemKind(n))) {
+      const owner = providerTurns.find((pt) => String(pt?.id ?? pt?.providerTurnId ?? "") === String(nTurnId));
+      if (!owner) continue;
+      const ownerDriver = turnDriverOf(owner);
+      if (ownerDriver && activeDriver && ownerDriver !== activeDriver) continue;
+      if (!ownerDriver && activeDriver && modelSel?.provider) continue;
+      if (itemDriver && ownerDriver && itemDriver !== ownerDriver) continue;
+      const s = itemStartedMs(n);
+      const e = toolObservedEnd(n, owner);
+      const ownerId = String(owner?.id ?? owner?.providerTurnId ?? nTurnId);
+      if (s != null && e != null && e > s) toolIntervals.push([s, e, ownerId, ownerDriver || itemDriver || null]);
+    }
+  }
+  const turns: ProjectionTurnSummary[] = providerTurns.map((pt) => {
+    const ptId = pt?.id ?? pt?.providerTurnId ?? null;
+    const turnId = ptId == null ? null : String(ptId);
+    const startedMs = toEpochMs(pt?.startedAt ?? pt?.startedMs);
+    const resolvedTurnDriver = turnDriverOf(pt);
+    const driver = resolvedTurnDriver || (!modelSel?.provider && !modelSel?.instanceId ? activeDriver || null : null);
+    const effectiveItemGuardDriver = driver || activeDriver || null;
+    let streamDecode: { streamSec: number; visFraction: number | null } | null = null;
+    if (turnId) {
+      let lastToolEndMs = -Infinity;
+      let toolsInTurn = 0;
+      let asstCount = 0;
+      const assts: Array<{ s: number; e: number; it: Rec }> = [];
+      const pTid = String(thread?.id || "");
+      for (const it of nodeItems) {
+        if (!it) continue;
+        if (pTid && it.threadId != null && !matchTid(String(it.threadId), pTid)) continue;
+        const itTurnId = itemTurnId(it);
+        if (itTurnId == null || String(itTurnId) !== turnId) continue;
+        const itDriver = itemDriverOf(it);
+        if (itDriver === "__conflicting_driver__") continue;
+        if (itDriver && effectiveItemGuardDriver && itDriver !== effectiveItemGuardDriver) continue;
+        const k = itemKind(it);
+        if (k === "assistant_message") {
+          asstCount++;
+          const s = itemStartedMs(it);
+          const e = itemCompletedMs(it);
+          if (s != null && e != null) assts.push({ s, e, it });
+        } else if (!CONTENT_EXCLUDE.has(k)) {
+          toolsInTurn++;
+          const e = toolObservedEnd(it, pt);
+          if (e != null && e > lastToolEndMs) lastToolEndMs = e;
+        }
+      }
+      if (assts.length) {
+        const floor = lastToolEndMs === -Infinity ? -Infinity : lastToolEndMs - 50;
+        const cands = assts.filter((a) => a.s >= floor && a.e > a.s + 180);
+        if (cands.length) {
+          cands.sort((a, b) => a.e - b.e || a.s - b.s);
+          const last = cands[cands.length - 1]!;
+          const streamSec = (last.e - last.s) / 1000;
+          if (streamSec >= 0.18) {
+            let visFraction: number | null = null;
+            const turnHasText = assts.some((a) => a.it?.text != null);
+            if (turnHasText) {
+              const lastWeight = weightTextTokens(last.it?.text);
+              let allWeight = 0;
+              for (const a of assts) allWeight += weightTextTokens(a.it?.text);
+              let toolArgWeight = 0;
+              for (const it of nodeItems) {
+                if (!it) continue;
+                if (pTid && it.threadId != null && !matchTid(String(it.threadId), pTid)) continue;
+                const itTurnId = itemTurnId(it);
+                if (itTurnId == null || String(itTurnId) !== turnId) continue;
+                const itDriver = itemDriverOf(it);
+                if (itDriver === "__conflicting_driver__") continue;
+                if (itDriver && effectiveItemGuardDriver && itDriver !== effectiveItemGuardDriver) continue;
+                if (!CONTENT_EXCLUDE.has(itemKind(it)) && itemKind(it) !== "assistant_message") {
+                  toolArgWeight += weightTextTokens(it.input || it.pattern || it.arguments || "") + 18;
+                }
+              }
+              if (toolsInTurn === 0) visFraction = 1;
+              else if (allWeight + toolArgWeight > 0) visFraction = lastWeight / (allWeight + toolArgWeight);
+            } else if (toolsInTurn === 0 && asstCount === 1) {
+              visFraction = 1;
+            }
+            streamDecode = { streamSec, visFraction };
+          }
+        }
+      }
+    }
+    let lastItemMs: number | null = null;
+    let itemOutput = 0;
+    const waits: Array<[number, number]> = [];
+    for (const it of nodeItems) {
+      if (!it || !turnId || String(itemTurnId(it) ?? "") !== turnId) continue;
+      if (it.threadId != null && !matchTid(String(it.threadId), String(thread?.id || ""))) continue;
+      const itemDriver = itemDriverOf(it);
+      if (itemDriver === "__conflicting_driver__") continue;
+      if (itemDriver && effectiveItemGuardDriver && itemDriver !== effectiveItemGuardDriver) continue;
+      const itemStart = itemStartedMs(it);
+      if (startedMs != null && itemStart != null && itemStart < startedMs) continue;
+      const stamps = [itemCompletedMs(it), toEpochMs(it.updatedAt), itemStart].filter((v): v is number => Number.isFinite(v));
+      const itUsage = it.usage as Rec | undefined;
+      const explicit = Number(it.outputTokens ?? itUsage?.outputTokens ?? it.tokenCount);
+      const contentOutput =
+        explicit > 0 ? explicit : weightTextTokens(it.text || it.content || it.delta || "") || Math.max(0, Number(it.charCount) || 0) * 0.28;
+      if (
+        toEpochMs(pt?.completedAt ?? pt?.completedMs) == null &&
+        itemCompletedMs(it) == null &&
+        (contentOutput > 0 || ["running", "in_progress", "starting"].includes(String(it.status || "")) || itemStart != null)
+      ) {
+        const observed = toEpochMs(it.updatedAt) ?? sampledAtMs;
+        if (itemStart == null || observed >= itemStart) stamps.push(observed);
+      }
+      if (stamps.length) lastItemMs = Math.max(lastItemMs ?? -Infinity, ...stamps);
+      if (itemKind(it) === "assistant_message" || itemKind(it) === "reasoning") {
+        itemOutput += contentOutput;
+      } else if (!CONTENT_EXCLUDE.has(itemKind(it))) {
+        const end = toolObservedEnd(it, pt);
+        if (itemStart != null && end != null && end > itemStart) waits.push([itemStart, end]);
+      }
+    }
+    let itemEstimateTps: number | null = null;
+    const turnUsage = pt?.turnTokenUsage as ProjectionTurnUsage | null | undefined;
+    const output = Number(turnUsage?.outputTokens) > 0 ? Number(turnUsage?.outputTokens) : itemOutput;
+    if (startedMs != null && Number.isFinite(startedMs) && lastItemMs != null && lastItemMs > startedMs + 50 && output > 0) {
+      let cursor = startedMs;
+      let waitMs = 0;
+      for (const [start, end] of waits.sort((a, b) => a[0] - b[0])) {
+        const left = Math.max(startedMs, cursor, start);
+        const right = Math.min(lastItemMs, end);
+        if (right > left) waitMs += right - left;
+        cursor = Math.max(cursor, right);
+      }
+      const netSec = (lastItemMs - startedMs - waitMs) / 1000;
+      const rate = output / netSec;
+      if (netSec > 0.05 && Number.isFinite(rate) && rate > 0 && rate <= 1500) itemEstimateTps = Math.round(rate * 10) / 10;
+    }
+    const nativeTurnRef = pt?.nativeTurnRef as Rec | undefined;
+    return {
+      id: turnId,
+      providerTurnId: pt?.providerTurnId != null && String(pt.providerTurnId) !== "" ? String(pt.providerTurnId) : null,
+      nativeTurnId: nativeTurnRef?.nativeId != null && String(nativeTurnRef.nativeId) !== "" ? String(nativeTurnRef.nativeId) : null,
+      status: typeof pt?.status === "string" ? pt.status : null,
+      driver,
+      startedMs,
+      lastItemMs,
+      itemEstimateTps,
+      itemOutputTokens: itemOutput,
+      completedMs: toEpochMs(pt?.completedAt),
+      usage: turnUsage || null,
+      streamDecode,
+    };
+  });
+  const rawSubagents = Array.isArray(p.subagents) ? (p.subagents as Rec[]) : [];
+  const subagents = rawSubagents.map((s) => {
+    const rawSubRunId = s?.runId ?? s?.run_id ?? null;
+    return {
+      runId: rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null,
+      status: typeof s?.status === "string" ? s.status : null,
+      startedAt: (s?.startedAt ?? s?.started_at ?? null) as string | number | null,
+      completedAt: (s?.completedAt ?? s?.completed_at ?? null) as string | number | null,
+    };
+  });
+  const rawMessages =
+    Array.isArray(p.messages) && p.messages.length
+      ? (p.messages as Rec[])
+      : Array.isArray(thread?.messages)
+        ? (thread.messages as Rec[])
+        : [];
+  const humanMsgs: Array<{ createdMs: number; runId: string | null }> = [];
+  for (const m of rawMessages) {
+    if (!m || typeof m !== "object") continue;
+    const pay = m.payload as Rec | undefined;
+    const role = String(m.role ?? pay?.role ?? "").trim().toLowerCase();
+    if (role !== "user") continue;
+    const createdBy = m.createdBy ?? pay?.createdBy ?? null;
+    if (createdBy === "agent") continue;
+    const delegatedCompletion = m.delegatedCompletion ?? pay?.delegatedCompletion;
+    if (delegatedCompletion != null && delegatedCompletion !== false) continue;
+    const hasCreatedBy = createdBy != null && String(createdBy).trim() !== "";
+    if (!hasCreatedBy) {
+      const rawText = typeof m.text === "string" ? m.text : typeof pay?.text === "string" ? pay.text : typeof m.content === "string" ? m.content : "";
+      if (rawText.trimStart().startsWith("Delegated task ")) continue;
+    }
+    const createdMs = toEpochMs(m.createdAt ?? m.created_at ?? m.timestamp ?? pay?.createdAt ?? pay?.created_at);
+    if (createdMs == null || !Number.isFinite(createdMs)) continue;
+    const rawRunId = m.runId ?? m.run_id ?? pay?.runId ?? pay?.run_id ?? null;
+    const runId = rawRunId != null && String(rawRunId).trim() !== "" ? String(rawRunId).trim() : null;
+    humanMsgs.push({ createdMs, runId });
+  }
+  let taskStartedAtMs: number | null = null;
+  let taskRunId: string | null = null;
+  if (humanMsgs.length > 0) {
+    humanMsgs.sort((a, b) => b.createdMs - a.createdMs);
+    const latestHuman = humanMsgs[0]!;
+    taskRunId = latestHuman.runId || null;
+    if (latestHuman.runId) {
+      let earliest = latestHuman.createdMs;
+      for (const hm of humanMsgs) {
+        if (hm.runId === latestHuman.runId && hm.createdMs < earliest) earliest = hm.createdMs;
+      }
+      taskStartedAtMs = earliest;
+    } else {
+      taskStartedAtMs = latestHuman.createdMs;
+    }
+  }
+  let activeSubagentCount = 0;
+  for (const s of subagents) {
+    const st = typeof s.status === "string" ? s.status.trim().toLowerCase() : "";
+    const hasCompleted = s.completedAt != null && String(s.completedAt).trim() !== "";
+    if (st !== "running" || hasCompleted) continue;
+    if (taskRunId && s.runId && s.runId !== taskRunId) continue;
+    if (taskStartedAtMs != null) {
+      const sMs = toEpochMs(s.startedAt);
+      if (sMs != null && sMs < taskStartedAtMs - 2000) continue;
+    }
+    activeSubagentCount++;
+  }
+  const tid = String(thread?.id || "");
+  const uhMatches = Boolean(uhProps && (!tid || !uhProps.threadId || String(uhProps.threadId) === tid));
+  return {
+    sampledAtMs,
+    environmentId: String(stEnvId || (uhMatches && uhProps ? uhProps.environmentId : "") || ""),
+    threadId: tid || (uhMatches && uhProps ? String(uhProps.threadId || "") : ""),
+    title: String(thread?.title || ""),
+    provider: activeDriver,
+    model: String(modelSel?.model || ""),
+    branch: typeof thread?.branch === "string" ? thread.branch : null,
+    repoPath: (uhMatches && uhProps?.gitCwd) || (typeof thread?.worktreePath === "string" ? thread.worktreePath : null),
+    isServerThread: uhMatches && uhProps ? Boolean(uhProps.isServerThread) : true,
+    isRunning: threadRunning,
+    subagentCount: rawSubagents.length,
+    subagents,
+    activeSubagentCount,
+    taskStartedAtMs,
+    taskRunId,
+    contextUsage,
+    toolIntervals,
+    turns,
+    gitCwd: (uhMatches && uhProps?.gitCwd) || (typeof thread?.worktreePath === "string" ? thread.worktreePath : null),
+  };
+}
+
+export function readFiberThreadProjection(expectedThreadId?: string): ProjectionPayload | null {
+  const expected = extractLastThreadIdFromHint(expectedThreadId);
+  if (expected === "__NEW__" || expected === "__ROUTE_invalid__") return null;
+  if (expectedThreadId && !expected) return null;
+  const fullyDecode = (v: unknown): string => {
+    let cur = String(v || "");
+    for (let k = 0; k < 4; k++) {
+      try {
+        const next = decodeURIComponent(cur);
+        if (next === cur) break;
+        cur = next;
+      } catch {
+        break;
+      }
+    }
+    return cur;
+  };
+  const safeDecodeOnce = (v: unknown): string => {
+    try {
+      return decodeURIComponent(String(v || ""));
+    } catch {
+      return String(v || "");
+    }
+  };
+  const sameThreadId = (a: unknown, b: unknown): boolean => {
+    const x = String(a || "");
+    const y = String(b || "");
+    if (x === y) return true;
+    if (safeDecodeOnce(x) === safeDecodeOnce(y)) return true;
+    return fullyDecode(x) === fullyDecode(y);
+  };
+  const fiberItemsOf = (st: Rec | null | undefined): Rec[] | null => {
+    const proj = st?.projection as Rec | undefined;
+    if (Array.isArray(st?.turnItems) && st.turnItems.length) return st.turnItems as Rec[];
+    if (Array.isArray(proj?.turnItems) && proj.turnItems.length) return proj.turnItems as Rec[];
+    if (Array.isArray(st?.items) && st.items.length) return st.items as Rec[];
+    return null;
+  };
+  const withFiberItems = (proj: Rec, items: Rec[] | null): Rec => {
+    if (!items) return proj;
+    if (proj && (proj.turnItems || proj.items)) return proj;
+    const shallow: Rec = {};
+    for (const k of Object.keys(proj || {})) shallow[k] = proj[k];
+    shallow.turnItems = items;
+    return shallow;
+  };
+  let uhProps: UhPropsSnapshot | null = null;
+  let matchedSt: Rec | null = null;
+  let matchedItems: Rec[] | null = null;
+  let fallbackSt: Rec | null = null;
+  let fallbackItems: Rec[] | null = null;
+  try {
+    const rootEl = document.getElementById("root") as unknown as Rec | null;
+    if (!rootEl) return null;
+    const fk = Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
+    if (!fk) return null;
+    const stack: unknown[] = [rootEl[fk]];
+    const seen = new Set<unknown>();
+    let visited = 0;
+    while (stack.length && visited < 20000) {
+      const f = stack.pop() as Rec | null | undefined;
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      visited++;
+      try {
+        const mp = f.memoizedProps as Rec | null | undefined;
+        if (mp && typeof mp === "object" && "gitCwd" in mp && "isServerThread" in mp) {
+          const candTid = String(mp.threadId || "");
+          if (!uhProps || (expected && sameThreadId(candTid, expected))) {
+            uhProps = {
+              environmentId: mp.environmentId,
+              threadId: mp.threadId,
+              isServerThread: Boolean(mp.isServerThread),
+              gitCwd: typeof mp.gitCwd === "string" ? mp.gitCwd : null,
+              isGitRepo: Boolean(mp.isGitRepo),
+              activeProjectName: typeof mp.activeProjectName === "string" ? mp.activeProjectName : null,
+            };
+          }
+        }
+      } catch {
+        // ignore
+      }
+      try {
+        let h = f.memoizedState as Rec | null | undefined;
+        let d = 0;
+        while (h && d < 10) {
+          const st = h.memoizedState as Rec | null | undefined;
+          const proj = st?.projection as Rec | undefined;
+          if (st && typeof st === "object" && proj && Array.isArray(proj.providerTurns)) {
+            const pThread = proj.thread as Rec | undefined;
+            const pid = String(pThread?.id || "");
+            if (!fallbackSt) {
+              fallbackSt = st;
+              fallbackItems = fiberItemsOf(st);
+            }
+            if (expected && sameThreadId(pid, expected) && !matchedSt) {
+              matchedSt = st;
+              matchedItems = fiberItemsOf(st);
+            }
+          }
+          h = h.next as Rec | null | undefined;
+          d++;
+        }
+      } catch {
+        // ignore
+      }
+      if (matchedSt && uhProps && (!expected || sameThreadId(String(uhProps.threadId || ""), expected))) break;
+      if (f.child) stack.push(f.child);
+      if (f.sibling) stack.push(f.sibling);
+    }
+  } catch {
+    // ignore
+  }
+
+  if (matchedSt) {
+    return buildProjectionPayload(withFiberItems(matchedSt.projection as Rec, matchedItems), matchedSt.environmentId, uhProps);
+  }
+  if (!expectedThreadId && fallbackSt) {
+    return buildProjectionPayload(withFiberItems(fallbackSt.projection as Rec, fallbackItems), fallbackSt.environmentId, uhProps);
+  }
+  if (uhProps && (!expected || sameThreadId(String(uhProps.threadId || ""), expected))) {
+    return {
+      environmentId: String(uhProps.environmentId || ""),
+      threadId: String(uhProps.threadId || ""),
+      title: "",
+      provider: "",
+      model: "",
+      branch: null,
+      repoPath: uhProps.gitCwd || null,
+      isServerThread: Boolean(uhProps.isServerThread),
+      isRunning: false,
+      subagentCount: 0,
+      contextUsage: null,
+      toolIntervals: [],
+      turns: [],
+      gitCwd: uhProps.gitCwd || null,
+    };
+  }
+  return null;
+}
+
+export function getHudRemoteProject(
+  request: { environmentId?: string; threadId?: string } = {},
+): { environmentId: string; threadId: string; projectRoot: string } | null {
+  const wantedEnv = typeof request.environmentId === "string" ? request.environmentId : "";
+  const wantedThread = typeof request.threadId === "string" ? request.threadId : "";
+  if (!wantedEnv || !wantedThread) return null;
+  const routeHint = getRouteHint();
+  const route = String(routeHint || "").split(/[?#]/, 1)[0] || "";
+  const parts = route.split("/").filter(Boolean);
+  let envPart: string | null = null;
+  const first = parts[0] || "";
+  if (first === "_t3_env_" && parts.length === 3) envPart = parts[1] || null;
+  else if (parts.length === 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(first)) envPart = first;
+  if (!envPart) return null;
+  let routeEnv: string;
+  try {
+    routeEnv = decodeURIComponent(envPart);
+  } catch {
+    return null;
+  }
+  if (routeEnv !== wantedEnv || extractLastThreadIdFromHint(route) !== wantedThread) return null;
+  const hasControlChars = (s: string): boolean => {
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+  };
+  try {
+    const rootEl = document.getElementById("root") as unknown as Rec | null;
+    const key = rootEl && Object.keys(rootEl).find((name) => name.startsWith("__reactContainer") || name.startsWith("__reactFiber"));
+    let entry = (key && rootEl ? rootEl[key] : null) as Rec | null;
+    const ancestors = new Set<unknown>();
+    while (entry?.return && !(entry.stateNode as Rec | undefined)?.current && ancestors.size < 400 && !ancestors.has(entry)) {
+      ancestors.add(entry);
+      entry = entry.return as Rec | null;
+    }
+    if (entry?.return && !(entry.stateNode as Rec | undefined)?.current) return null;
+    const committed = (entry?.stateNode as Rec | undefined)?.current || entry?.current || entry;
+    const stack: unknown[] = committed ? [committed] : [];
+    const seen = new Set<unknown>();
+    while (stack.length && seen.size < 20000) {
+      const fiber = stack.pop() as Rec | null | undefined;
+      if (!fiber || seen.has(fiber)) continue;
+      seen.add(fiber);
+      const props = fiber.memoizedProps as Rec | undefined;
+      const cwd = props?.gitCwd;
+      const absolute = typeof cwd === "string" && (cwd.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cwd));
+      const safe = absolute && !hasControlChars(cwd) && !cwd.split(/[\\/]+/).includes("..");
+      if (props?.isServerThread === true && props.environmentId === wantedEnv && props.threadId === wantedThread && safe) {
+        if (getRouteHint() !== routeHint) return null;
+        return { environmentId: wantedEnv, threadId: wantedThread, projectRoot: cwd };
+      }
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.child) stack.push(fiber.child);
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+if (typeof window !== "undefined") window.__t3HudRemoteProject = getHudRemoteProject;
