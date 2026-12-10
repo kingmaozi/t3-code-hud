@@ -19,8 +19,10 @@
 
 mod adapter;
 mod bench;
+mod council;
 mod gate;
 mod hook_cmd;
+mod relay;
 mod rpc;
 mod sync_cmd;
 
@@ -66,6 +68,8 @@ fn main() -> ExitCode {
         Some("mcp") => run_mcp_cmd(&args[1..]),
         Some("gate") => gate::run_gate_cmd(&args[1..]),
         Some("sync") => sync_cmd::run_sync_cmd(&args[1..]),
+        Some("relay") => relay::run_relay_cmd(&args[1..]),
+        Some("council") => council::run_council_cmd(&args[1..]),
         Some("hook") => run_hook_dispatch(&args[1..]),
         Some("memory") => run_memory_cmd(&args[1..]),
         Some("daemon") => run_daemon_cmd(&args[1..]),
@@ -103,6 +107,8 @@ fn print_help() {
     println!(
         "  t3-hub sync [--check] [--json] [--home <dir>] [--hub-dir <dir>] [--t3-userdata-dir <dir>] [--project-root <dir>] [--extra-skill <path>]"
     );
+    println!("  t3-hub relay <subcommand> [options]");
+    println!("  t3-hub council <plan|prepare-r2|verify-r0> [options]");
     println!("  t3-hub hook session-start [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]");
     println!(
         "  t3-hub hook pre-invocation [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]"
@@ -149,6 +155,8 @@ fn build_version_payload() -> serde_json::Value {
             "supportsManualAgyProbeGate": SUPPORTS_MANUAL_PROBE_GATE,
             "gate": true,
             "sync": true,
+            "relay": true,
+            "council": true,
             "hookStop": true,
             "mcpMemoryOnly": true,
         },
