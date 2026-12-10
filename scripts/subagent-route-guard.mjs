@@ -41,9 +41,9 @@ try {
   if (input.target && typeof input.target === 'object' && (input.target.environmentId || input.target.projectId)) process.exit(0);
   const require = createRequire(import.meta.url);
   const homeDir = process.env.HOME || os.homedir();
-  // Support repository scripts/, a flat install, and the standard bin/ -> hud-plugin/ layout.
+  // Support a flat install and the standard bin/ -> hud-plugin/ layout; fail-open if absent.
   let mod;
-  for (const location of ['../src/hub-subagents.cjs', './hub-subagents.cjs', '../hud-plugin/hub-subagents.cjs', path.join(homeDir, '.t3', 'hud-plugin', 'hub-subagents.cjs')]) {
+  for (const location of ['./hub-subagents.cjs', '../hud-plugin/hub-subagents.cjs', path.join(homeDir, '.t3', 'hud-plugin', 'hub-subagents.cjs')]) {
     try { mod = require(location); break; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
   }
   if (!mod) process.exit(0);

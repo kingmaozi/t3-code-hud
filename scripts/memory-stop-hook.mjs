@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 function isExecutableFile(filePath) {
@@ -501,6 +500,53 @@ function inspectTranscript(transcriptPath, homeDir, hubDir) {
   return verdict;
 }
 
+function readMemoryAccessEnabled(hubDir) {
+  const filePath = path.join(hubDir, 'memory-access.json');
+  let fd = null;
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > 65536) return false;
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+    const parsed = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    return Boolean(parsed && typeof parsed === 'object' && parsed.version === 1 && parsed.enabled === true);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+function resolveProjectSlugReadOnly(memoryDir, projectRoot) {
+  let root = path.resolve(projectRoot);
+  try { root = fs.realpathSync(root); } catch {}
+  const baseRaw = path.basename(root).replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^-+|-+$/g, '') || 'project';
+  const base = baseRaw.toLowerCase() === 'global' ? `${baseRaw}-project` : baseRaw;
+  const hash = createHash('sha256').update(root).digest('hex');
+  const projectsDir = path.join(memoryDir, 'projects');
+  let available = null;
+  for (const slug of [base, `${base}-${hash.slice(0, 6)}`, `${base}-${hash}`]) {
+    const dir = path.join(projectsDir, slug);
+    let st = null;
+    try { st = fs.lstatSync(dir); } catch (err) {
+      if (err?.code === 'ENOENT') {
+        if (!available) available = slug;
+        continue;
+      }
+      continue;
+    }
+    if (!st.isDirectory() || st.isSymbolicLink()) continue;
+    for (const metaName of ['_meta.json', 'meta.json']) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(path.join(dir, metaName), 'utf8'));
+        if (meta && (meta.projectRoot === root || meta.scopeHash === hash)) return slug;
+      } catch {}
+    }
+  }
+  return available || base;
+}
+
 try {
   const hubEarly = process.env.T3_HUB_DIR || path.join(process.env.HOME || os.homedir(), '.t3', 'hub');
   try { cleanupStaleNudges(hubEarly); } catch {}
@@ -509,18 +555,7 @@ try {
   if (isSubagentOrReadOnly(payload)) process.exit(0);
   // A stop reminder must never initialize the vault or prompt while Agent
   // memory access is disabled or its persisted state cannot be trusted.
-  const require = createRequire(import.meta.url);
-  let accessManager = null;
-  for (const location of [
-    "../src/hub-memory-access.cjs",
-    "./hub-memory-access.cjs",
-    "../hud-plugin/hub-memory-access.cjs",
-    path.join(process.env.HOME || os.homedir(), ".t3", "hud-plugin", "hub-memory-access.cjs"),
-  ]) {
-    try { accessManager = require(location).createMemoryAccessManager({ hubDir: hubEarly }); break; }
-    catch (error) { if (error.code !== "MODULE_NOT_FOUND") throw error; }
-  }
-  if (!accessManager || !accessManager.isAccessEnabled()) process.exit(0);
+  if (!readMemoryAccessEnabled(hubEarly)) process.exit(0);
   const cwd = path.resolve(payload.cwd || process.env.T3_PROJECT_ROOT || process.cwd());
   const home = path.resolve(process.env.HOME || os.homedir());
   const blockedRoots = [home, path.join(home, '.t3'), path.join(home, '.codex'), path.join(home, '.agents'), path.join(home, '.config')];
@@ -544,15 +579,9 @@ try {
   // `cwd` is the selected T3 project path. Do not replace it with the Git
   // superproject root: a monorepo may contain multiple independent projects.
   const projectRoot = cwd;
-  let vault;
-  for (const location of ['../src/memory-vault.cjs', './memory-vault.cjs', '../hud-plugin/memory-vault.cjs', path.join(process.env.HOME || os.homedir(), '.t3', 'hud-plugin', 'memory-vault.cjs')]) {
-    try { vault = require(location); break; } catch (error) { if (error.code !== 'MODULE_NOT_FOUND') throw error; }
-  }
-  if (!vault) process.exit(0);
   const memoryDir = process.env.T3_MEMORY_VAULT_DIR || path.join(hub, 'memory');
-  // Use the vault's read-only resolver, including its suffix for distinct
-  // roots with the same basename. Merely resolving must not create a vault.
-  const projectSlug = vault.createMemoryVault({ vaultDir: memoryDir }).resolveProjectSlug(projectRoot);
+  // Read-only slug resolver matching the vault's project identity rules; never creates a vault.
+  const projectSlug = resolveProjectSlugReadOnly(memoryDir, projectRoot);
   const projectMemory = path.join(memoryDir, 'projects', projectSlug);
   if (recentMemory(projectMemory, Date.now() - 10 * 60 * 1000)) process.exit(0);
   fs.mkdirSync(path.dirname(stamp), { recursive: true });

@@ -128,20 +128,24 @@ test("dispose removes each bridge exit listener", async (t) => {
   }
 });
 
-test("Rust cache keys follow effective vault, embedding endpoint, and binary, and gray-off retires the bridge", async (t) => {
+test("Rust cache keys follow effective vault, embedding endpoint, and binary, and dispose retires the bridge", async (t) => {
   const root = makeFixture(t);
   const bin = createFixtureBinary(root);
   setEnv(t, {
-    T3_HUB_RUST_MEMORY: "1", T3_HUB_RUST_BIN: bin,
-    T3_HUB_DIR: path.join(root, "one"), T3_HUB_MEMORY_DIR: undefined, T3_EMBED_URL: undefined,
+    T3_HUB_RUST_BIN: bin,
+    T3_HUB_DIR: path.join(root, "one"),
+    T3_HUB_MEMORY_DIR: undefined,
+    T3_MEMORY_VAULT_DIR: undefined,
+    T3_EMBED_URL: undefined,
   });
-  fs.writeFileSync(path.join(root, "memory-vault.cjs"), "exports.getMemoryHealth = () => ({ ok: true });\n");
-  const plugin = createMemoryPluginBackend({ srcDir: root });
+  const plugin = createMemoryPluginBackend();
   t.after(() => plugin.dispose());
   const module = plugin.getMemoryVaultModule();
-  const initialBridge = plugin.getRustBridge();
-  assert.equal(initialBridge.isRunning(), false);
+  assert.equal(plugin.getRustBridge(), null, "bridge spawns lazily on first RPC");
   let health = await module.getMemoryHealth();
+  const initialBridge = plugin.getRustBridge();
+  assert.ok(initialBridge);
+  assert.equal(initialBridge.isRunning(), true);
   assert.equal(health.vaultDir, path.join(root, "one", "memory"));
   assert.equal(health.embedUrl, "http://127.0.0.1:8001/v1/embeddings");
   assert.equal(health.rustBackend, "rust");
@@ -169,64 +173,87 @@ test("Rust cache keys follow effective vault, embedding endpoint, and binary, an
   assert.equal(plugin.getRustBridge(), previous);
 
   const pid = previous.getPid();
-  process.env.T3_HUB_RUST_MEMORY = "0";
-  plugin.getMemoryVaultModule();
-  assert.equal(plugin.getRustBridge(), null);
+  disposeRustBridges();
   assert.equal(previous.isDisposed(), true);
-  assert.equal(module.getMemoryHealth({}).rustFallbackReason, null);
+  assert.equal(plugin.getRustBridge(), null);
   await waitFor(() => hasExited(pid));
 
-  process.env.T3_HUB_RUST_MEMORY = "1";
   await module.getMemoryHealth();
   const finalBridge = plugin.getRustBridge();
-  disposeRustBridges();
+  assert.ok(finalBridge);
+  plugin.dispose();
   assert.equal(finalBridge.isDisposed(), true);
   assert.equal(plugin.getRustBridge(), null);
+  await assert.rejects(module.getMemoryHealth(), /memory plugin backend is disposed/);
 });
 
-test("health reports missing and failed Rust startup and a dispatched write never falls back", async (t) => {
+test("missing and failed Rust startup fail closed without JS fallback and a dispatched write never falls back", async (t) => {
   const root = makeFixture(t);
   const failedBin = path.join(root, "startup-failure");
   fs.writeFileSync(failedBin, "#!/bin/sh\nexit 7\n", { mode: 0o700 });
-  fs.writeFileSync(path.join(root, "memory-vault.cjs"), `
-    module.exports = {
-      createMemoryVault: ({ vaultDir }) => ({
-        getMemoryHealth: () => ({ ok: true, total: 4, vaultDir }),
-        saveMemory: () => { throw new Error("unexpected JS write"); },
-      }),
-    };
-  `);
-  setEnv(t, { T3_HUB_RUST_MEMORY: "1", T3_HUB_RUST_BIN: path.join(root, "missing") });
+  setEnv(t, { T3_HUB_RUST_BIN: path.join(root, "missing") });
   const vaultDir = path.join(root, "explicit-vault");
-  const plugin = createMemoryPluginBackend({ srcDir: root, vaultDir, rustTimeoutMs: 1000 });
+  const plugin = createMemoryPluginBackend({ vaultDir, rustTimeoutMs: 1000 });
   t.after(() => plugin.dispose());
   const memory = plugin.getMemoryVaultModule();
-  assert.deepEqual(await memory.getMemoryHealth(), {
-    ok: true, total: 4, vaultDir, rustBackend: "js", rustFallbackReason: "BINARY_MISSING",
-  });
+  await assert.rejects(memory.getMemoryHealth(), { code: "RUST_MEMORY_UNAVAILABLE" });
   process.env.T3_HUB_RUST_BIN = failedBin;
-  assert.deepEqual(await memory.getMemoryHealth(), {
-    ok: true, total: 4, vaultDir, rustBackend: "js", rustFallbackReason: "BRIDGE_INIT_FAILED",
-  });
+  await assert.rejects(memory.getMemoryHealth());
   process.env.T3_HUB_RUST_BIN = createFixtureBinary(root);
   assert.equal((await memory.getMemoryHealth()).rustFallbackReason, null);
   await assert.rejects(memory.saveMemory({}), { code: "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN", outcomeUnknown: true });
   assert.equal((await memory.getMemoryHealth()).rustBackend, "rust");
 });
 
-test("sidecar reload disposes its old memory plugin bridge before serving the new backend", async (t) => {
+function createFixtureDaemonBinary(root, name = "mock-rust-daemon") {
+  const binary = path.join(root, name);
+  fs.writeFileSync(binary, `#!${process.execPath}
+const http = require("node:http");
+const crypto = require("node:crypto");
+const args = process.argv.slice(2);
+const option = (flag) => args.includes(flag) ? args[args.indexOf(flag) + 1] : "";
+const token = crypto.randomBytes(16).toString("hex");
+const server = http.createServer((req, res) => {
+  if (req.headers["x-t3-hud-token"] !== token) {
+    res.writeHead(403, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
+    return;
+  }
+  let body = "";
+  req.on("data", (c) => { body += c; });
+  req.on("end", () => {
+    const parsed = body.trim() ? JSON.parse(body) : {};
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, pid: process.pid, rustBackend: "rust", action: parsed.action || null }));
+  });
+});
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    pid: process.pid,
+    url: "http://127.0.0.1:" + addr.port,
+    token,
+    socketPath: option("--socket") || "/tmp/mock-hubd.sock",
+  }) + "\\n");
+});
+`, { mode: 0o700 });
+  return binary;
+}
+
+test("sidecar reload disposes its old Rust daemon bridge before serving the new backend", async (t) => {
   const root = makeFixture(t);
-  const bin = createFixtureBinary(root);
-  const pluginPath = require.resolve("../plugins/t3-hub-memory/backend.cjs");
-  fs.writeFileSync(path.join(root, "backend.cjs"), `
-    const memory = require(${JSON.stringify(pluginPath)}).createMemoryPluginBackend({ rustBinPath: ${JSON.stringify(bin)} });
-    module.exports = {
-      getMemoryPluginBackend: () => memory,
-      hubCall: () => memory.getMemoryVaultModule().getMemoryHealth(),
-    };
-  `);
+  const daemonBin = createFixtureDaemonBinary(root);
   const child = spawn(process.execPath, [require.resolve("../src/hub-bridge.cjs")], {
-    env: { ...process.env, HOME: root, T3_HUD_DIR: root, T3_HUB_DIR: root, T3_WATCH_PID: "0", T3_HUB_RUST_MEMORY: "1" },
+    env: {
+      ...process.env,
+      HOME: root,
+      T3_HUD_DIR: root,
+      T3_HUB_DIR: root,
+      T3_WATCH_PID: "0",
+      T3_HUB_RUST_BIN: daemonBin,
+    },
     stdio: "ignore",
   });
   const closed = once(child, "close");
@@ -237,16 +264,16 @@ test("sidecar reload disposes its old memory plugin bridge before serving the ne
   const record = path.join(root, "run", "hub-bridge.json");
   await waitFor(() => fs.existsSync(record));
   const { url, token } = JSON.parse(fs.readFileSync(record, "utf8"));
-  const post = (endpoint) => fetch(url + endpoint, {
+  const post = (endpoint, payload = {}) => fetch(url + endpoint, {
     method: "POST",
-    headers: { "X-T3-Hud-Token": token },
-    body: "{}",
+    headers: { "X-T3-Hud-Token": token, "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   }).then((res) => res.json());
-  const first = await post("/hub-rpc");
+  const first = await post("/hub-rpc", { action: "memory:health", payload: {} });
   assert.equal(first.rustBackend, "rust");
   assert.equal((await post("/reload")).ok, true);
   await waitFor(() => hasExited(first.pid));
-  const second = await post("/hub-rpc");
+  const second = await post("/hub-rpc", { action: "memory:health", payload: {} });
   assert.equal(second.rustBackend, "rust");
   assert.notEqual(second.pid, first.pid);
   child.kill("SIGTERM");

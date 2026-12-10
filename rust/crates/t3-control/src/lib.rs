@@ -6,24 +6,36 @@
 //! - [`guardian`]: upgrade anti-drop guardian with compile-time [`LaunchdBackend`] isolation
 //! - [`updater`]: hot-update bundle validation, redirect guard, SHA-256 verification, atomic activation & journal recovery
 
+pub mod artifact_open;
 pub mod guardian;
 pub mod http_transport;
+pub mod provider_resources;
+mod provider_resources_edit;
+mod provider_resources_scan;
 pub mod quota;
 pub mod sync;
 pub mod task_board;
 pub mod telemetry_guard;
 pub mod updater;
 
+pub use artifact_open::{
+    ArtifactAppInfo, ArtifactAppsResponse, ArtifactOpener, MockArtifactOpener,
+    MockArtifactOpenerCall, SystemArtifactOpener, trusted_app_roots, validate_allowed_app_path,
+};
+
 pub use guardian::{
     COLD_BOOT_MAX_AGE_SEC, COOLDOWN_FAILURE_WINDOW_MS, COOLDOWN_MAX_FAILURES,
-    COOLDOWN_MIN_INTERVAL_MS, GUARDIAN_STATE_FILE, GuardianConfig, GuardianManager, GuardianState,
-    GuardianStatus, HandoffDecision, HandoffObservation, LAUNCH_AGENT_LABEL, LaunchdBackend,
-    MockLaunchd, MockLaunchdCall, PlistSpec, SystemLaunchd, build_launch_agent_plist,
-    classify_launchctl_bootout, has_active_t3_work, parse_etime_seconds,
+    COOLDOWN_MIN_INTERVAL_MS, GUARDIAN_STATE_FILE, GuardianConfig, GuardianHandoffReport,
+    GuardianManager, GuardianState, GuardianStatus, HandoffDecision, HandoffObservation,
+    LAUNCH_AGENT_LABEL, LaunchdBackend, MockLaunchd, MockLaunchdCall, PlistSpec, SystemLaunchd,
+    build_launch_agent_plist, classify_launchctl_bootout, has_active_t3_work, parse_etime_seconds,
 };
 pub use http_transport::{
     CurlInvocation, CurlStdinTransport, HttpMethod, HttpRequest, HttpResponse, HttpTransport,
     MockHttpTransport, ParsedUrl, build_curl_invocation, parse_curl_include_response,
+};
+pub use provider_resources::{
+    ProviderResourceItem, ProviderResourcesConfig, ProviderResourcesManager,
 };
 pub use quota::{
     AGY_CACHE_TTL_MS, AGY_ERROR_BACKOFF_MS, AGY_LATCH_FILE, AGY_LOCK_FILE,
@@ -57,17 +69,17 @@ pub use telemetry_guard::{
     ProcessEnvInspector, TelemetryConfigSettings, TelemetryGuardConfig, TelemetryGuardService,
     TelemetryGuardStatus, TelemetryLaunchPlan, TelemetryLaunchReceipt, TelemetryOptOutFlags,
     TelemetryRuntimeStatus, opt_out_flags, parse_kern_procargs2_buffer, parse_nul_environ_buffer,
-    read_macos_procargs2_raw,
+    read_macos_procargs2_raw, sync_shell_profile_file,
 };
 pub use updater::{
     ASSET_NAME, BackupFileMeta, BridgeInfo, DEFAULT_BACKGROUND_CACHE_MS, HOT_SOURCES, HudUpdater,
     HudUpdaterConfig, LATEST_RELEASE_API_URL, MAX_ASSET_BYTES, MockUpdaterRuntime,
     OPTIONAL_HOT_SOURCES, REDIRECT_HOSTS, RELEASES_BASE_URL, REPOSITORY, ReleaseAssetInfo,
-    UPDATE_LOCK_FILE, UnavailableUpdaterRuntime, UpdateApplyResult, UpdateBundle,
-    UpdateCheckResult, UpdateCheckStatus, UpdateErrorCode, UpdateFailure, UpdateJournal,
-    UpdaterRuntime, assemble_renderer, download_with_redirect_guard, is_allowed_hot_source,
-    is_newer, is_stable, load_journal, read_auto_hot_update_enabled, read_installed_version,
-    recover_update, validate_bundle, write_auto_hot_update_enabled,
+    TRANSITIONAL_HOT_SOURCES, UPDATE_LOCK_FILE, UnavailableUpdaterRuntime, UpdateApplyResult,
+    UpdateBundle, UpdateCheckResult, UpdateCheckStatus, UpdateErrorCode, UpdateFailure,
+    UpdateJournal, UpdaterRuntime, assemble_renderer, download_with_redirect_guard,
+    is_allowed_hot_source, is_newer, is_stable, load_journal, read_auto_hot_update_enabled,
+    read_installed_version, recover_update, validate_bundle, write_auto_hot_update_enabled,
 };
 
 use serde_json::{Map, Value};
@@ -83,16 +95,68 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 const PLUGIN_CONFIG_LOCK_FILE: &str = ".config-write.lock";
 
+/// Reads `<plugin_dir>/config.json` safely (`O_NOFOLLOW`, rejecting symlinks and
+/// non-object JSON), returning an empty JSON map when the file does not exist.
+pub fn read_plugin_config(plugin_dir: &Path) -> T3Result<Map<String, Value>> {
+    match fs::symlink_metadata(plugin_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(T3Error::SymlinkEscape {
+                path: plugin_dir.to_path_buf(),
+            });
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(T3Error::InvalidProjectScope(format!(
+                "plugin directory is not a directory: {}",
+                plugin_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(e) => return Err(T3Error::Io(e)),
+    }
+    let guard = SafePathGuard::new(plugin_dir)?;
+    match guard.read_regular_limited(Path::new("config.json"), 256 * 1024) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Object(m)) => Ok(m),
+            _ => Err(T3Error::Protocol(
+                "config.json is not a valid JSON object".to_owned(),
+            )),
+        },
+        Err(T3Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Serialized read-modify-write helper for `<plugin_dir>/config.json`.
 ///
 /// Acquires an exclusive `FlockGuard` on `.config-write.lock` inside the
 /// dirfd-anchored `plugin_dir`, reads the existing JSON object (or starts empty
 /// on `NotFound`), applies `mutator` to update only its owned fields, and
-/// atomically writes back with `0600` permissions.
-pub(crate) fn update_plugin_config_field(
+/// atomically writes back with `0600` permissions + `fsync`.
+pub fn update_plugin_config_field(
     plugin_dir: &Path,
     mutator: impl FnOnce(&mut Map<String, Value>),
 ) -> T3Result<()> {
+    update_plugin_config_with_hook(plugin_dir, mutator, |_cur, _next| {
+        Ok(None::<Box<dyn FnOnce() -> T3Result<()>>>)
+    })?;
+    Ok(())
+}
+
+/// Serialized read-modify-write helper for `<plugin_dir>/config.json` with a
+/// `before_save` hook executed inside `.config-write.lock`.
+///
+/// If `before_save` returns an error, `config.json` is left untouched. If writing
+/// `config.json` fails after `before_save` succeeded and returned a rollback closure,
+/// the rollback closure is executed before propagating the error.
+pub fn update_plugin_config_with_hook<R>(
+    plugin_dir: &Path,
+    mutator: impl FnOnce(&mut Map<String, Value>),
+    before_save: impl FnOnce(&Map<String, Value>, &Map<String, Value>) -> T3Result<Option<R>>,
+) -> T3Result<Map<String, Value>>
+where
+    R: FnOnce() -> T3Result<()>,
+{
     if let Ok(meta) = fs::symlink_metadata(plugin_dir) {
         if meta.file_type().is_symlink() {
             return Err(T3Error::SymlinkEscape {
@@ -104,7 +168,7 @@ pub(crate) fn update_plugin_config_field(
     }
     let guard = SafePathGuard::new(plugin_dir)?;
     let _lock = FlockGuard::lock_exclusive_in_guard(&guard, Path::new(PLUGIN_CONFIG_LOCK_FILE))?;
-    let mut obj: Map<String, Value> =
+    let current: Map<String, Value> =
         match guard.read_regular_limited(Path::new("config.json"), 256 * 1024) {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(Value::Object(m)) => m,
@@ -117,11 +181,150 @@ pub(crate) fn update_plugin_config_field(
             Err(T3Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Map::new(),
             Err(e) => return Err(e),
         };
-    mutator(&mut obj);
-    let mut encoded = serde_json::to_vec_pretty(&Value::Object(obj))
-        .map_err(|e| T3Error::Protocol(format!("serialize config.json failed: {e}")))?;
-    encoded.push(b'\n');
-    guard.atomic_write_0600(Path::new("config.json"), &encoded)
+    let mut next = current.clone();
+    mutator(&mut next);
+    let rollback = before_save(&current, &next)?;
+    if next != current {
+        let mut encoded = serde_json::to_vec_pretty(&Value::Object(next.clone()))
+            .map_err(|e| T3Error::Protocol(format!("serialize config.json failed: {e}")))?;
+        encoded.push(b'\n');
+        if let Err(write_err) = guard.atomic_write_0600(Path::new("config.json"), &encoded) {
+            if let Some(rb) = rollback {
+                let _ = rb();
+            }
+            return Err(write_err);
+        }
+    }
+    Ok(next)
+}
+
+/// Builds the normalized HUD config JSON object (`defaultLang`, `userLang`,
+/// `langUpdatedAt`, `autoHotUpdate`, `disableOfficialTelemetry`, plus raw `config`).
+#[must_use]
+pub fn format_hud_config_response(raw: &Map<String, Value>) -> Value {
+    let default_lang = match raw.get("defaultLang").and_then(Value::as_str) {
+        Some("en") => "en",
+        _ => "zh",
+    };
+    let mut out = Map::new();
+    out.insert("ok".to_owned(), Value::Bool(true));
+    out.insert(
+        "defaultLang".to_owned(),
+        Value::String(default_lang.to_owned()),
+    );
+    match raw.get("userLang") {
+        Some(Value::String(s)) if matches!(s.as_str(), "en" | "zh" | "auto") => {
+            out.insert("userLang".to_owned(), Value::String(s.clone()));
+        }
+        Some(Value::Null) => {
+            out.insert("userLang".to_owned(), Value::Null);
+        }
+        _ => {}
+    }
+    if let Some(ts) = raw
+        .get("langUpdatedAt")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
+        })
+        .filter(|&v| v > 0)
+    {
+        out.insert("langUpdatedAt".to_owned(), Value::from(ts));
+    }
+    let auto_hot_update = match raw.get("autoHotUpdate") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => false,
+    };
+    out.insert("autoHotUpdate".to_owned(), Value::Bool(auto_hot_update));
+    let disable_official_telemetry =
+        raw.get("disableOfficialTelemetry").and_then(Value::as_bool) != Some(false);
+    out.insert(
+        "disableOfficialTelemetry".to_owned(),
+        Value::Bool(disable_official_telemetry),
+    );
+    out.insert("config".to_owned(), Value::Object(raw.clone()));
+    Value::Object(out)
+}
+
+/// Applies a validated HUD config patch under the single `.config-write.lock` lock
+/// and returns the updated config map.
+pub fn update_hud_config_patch(
+    plugin_dir: &Path,
+    patch: &Map<String, Value>,
+) -> T3Result<Map<String, Value>> {
+    // Validate known fields strictly before acquiring lock or writing.
+    if let Some(val) = patch.get("defaultLang")
+        && !matches!(val.as_str(), Some("zh" | "en"))
+    {
+        return Err(T3Error::Protocol(
+            "defaultLang must be 'zh' or 'en'".to_owned(),
+        ));
+    }
+    if let Some(val) = patch.get("userLang")
+        && !(val.is_null() || matches!(val.as_str(), Some("zh" | "en" | "auto")))
+    {
+        return Err(T3Error::Protocol(
+            "userLang must be 'zh', 'en', 'auto', or null".to_owned(),
+        ));
+    }
+    if let Some(val) = patch.get("langUpdatedAt") {
+        let valid = val.as_u64().is_some_and(|n| n > 0)
+            || val.as_f64().is_some_and(|f| f.is_finite() && f > 0.0);
+        if !valid {
+            return Err(T3Error::Protocol(
+                "langUpdatedAt must be a positive number".to_owned(),
+            ));
+        }
+    }
+    if let Some(val) = patch.get("autoHotUpdate")
+        && !val.is_boolean()
+    {
+        return Err(T3Error::Protocol(
+            "autoHotUpdate must be boolean".to_owned(),
+        ));
+    }
+    if let Some(val) = patch.get("disableOfficialTelemetry")
+        && !val.is_boolean()
+    {
+        return Err(T3Error::Protocol(
+            "disableOfficialTelemetry must be boolean".to_owned(),
+        ));
+    }
+
+    update_plugin_config_with_hook(
+        plugin_dir,
+        |obj| {
+            obj.entry("defaultLang".to_owned())
+                .or_insert_with(|| Value::String("zh".to_owned()));
+            if let Some(v) = patch.get("defaultLang").and_then(Value::as_str) {
+                obj.insert("defaultLang".to_owned(), Value::String(v.to_owned()));
+            }
+            if let Some(v) = patch.get("userLang") {
+                obj.insert("userLang".to_owned(), v.clone());
+            }
+            if let Some(v) = patch.get("langUpdatedAt")
+                && let Some(ts) = v.as_u64().or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && *f > 0.0)
+                        .map(|f| f.round() as u64)
+                })
+            {
+                obj.insert("langUpdatedAt".to_owned(), Value::from(ts));
+            }
+            if let Some(b) = patch.get("autoHotUpdate").and_then(Value::as_bool) {
+                obj.insert("autoHotUpdate".to_owned(), Value::Bool(b));
+            }
+            if let Some(b) = patch
+                .get("disableOfficialTelemetry")
+                .and_then(Value::as_bool)
+            {
+                obj.insert("disableOfficialTelemetry".to_owned(), Value::Bool(b));
+                obj.insert("syncShellProfileTelemetryOptOut".to_owned(), Value::Bool(b));
+            }
+        },
+        |_cur, _next| Ok(None::<Box<dyn FnOnce() -> T3Result<()>>>),
+    )
 }
 
 /// Observed state of a Node-compatible PID directory lock (e.g. `agy-quota.lock`,

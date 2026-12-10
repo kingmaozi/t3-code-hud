@@ -4,11 +4,17 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { execFileSync, spawnSync } = require("node:child_process");
 
 const FUSE_SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX", "ascii");
 const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 const capabilityCache = new Map();
+const TELEMETRY_OPT_OUT_ENV = Object.freeze({
+  T3CODE_TELEMETRY_ENABLED: "false",
+  T3CODE_OTEL_SDK_DISABLED: "true",
+  OTEL_SDK_DISABLED: "true",
+});
+const TELEMETRY_LAUNCH_FILE = "official-telemetry-launch.json";
 
 function isPidAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -92,11 +98,17 @@ function writeFileAtomicNoFollow(filePath, content, { mode = 0o600 } = {}) {
     throw new Error(`Refusing to overwrite non-regular file or symlink: ${filePath}`);
   }
   const temp = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+  let fd = null;
   try {
-    fs.writeFileSync(temp, content, { flag: "wx", mode });
-    try { fs.chmodSync(temp, mode); } catch {}
+    fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | O_NOFOLLOW, mode);
+    fs.writeFileSync(fd, content);
+    try { fs.fchmodSync(fd, mode); } catch {}
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
     fs.renameSync(temp, filePath);
   } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch {} }
     try { fs.unlinkSync(temp); } catch {}
   }
 }
@@ -467,12 +479,184 @@ function readLiveBridgeRecord(runDir, expectedWatchPid, { checkAlive = isPidAliv
   return null;
 }
 
+function readJsonFileStrict(filePath, { maxBytes = 4 * 1024 * 1024 } = {}) {
+  let raw;
+  try {
+    raw = readRegularFileNoFollow(filePath, { maxBytes });
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      if (fs.lstatSync(filePath, { throwIfNoEntry: false })) {
+        throw new Error(`Refusing symlink or non-regular JSON file: ${filePath}`);
+      }
+      return { missing: true, data: {} };
+    }
+    throw err;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`invalid JSON in ${filePath}: ${err.message}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`invalid JSON in ${filePath}: root must be a plain object`);
+  }
+  return { missing: false, data: parsed };
+}
+
+function writeTextAtomic(filePath, text, { mode = 0o600 } = {}) {
+  writeFileAtomicNoFollow(filePath, String(text), { mode });
+}
+
+function optOutFlags(env) {
+  const normalized = (name) => String((env && env[name]) ?? "").trim().toLowerCase();
+  const t3Otel = normalized("T3CODE_OTEL_SDK_DISABLED");
+  const otelOff = ["true", "yes", "on", "1", "y"].includes(t3Otel) ||
+    (!["false", "no", "off", "0", "n"].includes(t3Otel) && normalized("OTEL_SDK_DISABLED") === "true");
+  return { productOff: normalized("T3CODE_TELEMETRY_ENABLED") === "false", otelOff };
+}
+
+function readTelemetryOptOutConfig(pluginDir) {
+  const cfgPath = path.join(pluginDir || process.env.T3_HUD_DIR || path.join(os.homedir(), ".t3", "hud-plugin"), "config.json");
+  try {
+    const cfg = readJsonFileStrict(cfgPath).data;
+    const enabled = cfg.disableOfficialTelemetry !== false;
+    return { disableOfficialTelemetry: enabled, syncShellProfileTelemetryOptOut: enabled, configurationError: false };
+  } catch {
+    return { disableOfficialTelemetry: true, syncShellProfileTelemetryOptOut: true, configurationError: true };
+  }
+}
+
+function resolveRustHubBin(explicitBin) {
+  const override = (typeof explicitBin === "string" && explicitBin.trim())
+    || (typeof process.env.T3_HUB_RUST_BIN === "string" && process.env.T3_HUB_RUST_BIN.trim())
+    || (typeof process.env.T3_HUB_BIN === "string" && process.env.T3_HUB_BIN.trim())
+    || "";
+  const homeDir = process.env.HOME || os.homedir();
+  const candidates = override
+    ? [override]
+    : [
+        path.resolve(__dirname, "..", "rust", "target", "release", "t3-hub"),
+        path.join(homeDir, ".t3", "bin", "t3-hub"),
+      ];
+  for (const cand of candidates) {
+    try {
+      if (fs.statSync(cand).isFile()) {
+        fs.accessSync(cand, fs.constants.X_OK);
+        return cand;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function writeTelemetryOptOutConfig(pluginDir, disableOfficialTelemetry, options = {}) {
+  if (typeof disableOfficialTelemetry !== "boolean") {
+    throw new TypeError("disableOfficialTelemetry must be boolean");
+  }
+  const dir = pluginDir || process.env.T3_HUD_DIR || path.join(os.homedir(), ".t3", "hud-plugin");
+  const bin = resolveRustHubBin(options.binaryPath);
+  if (bin) {
+    const res = spawnSync(
+      bin,
+      ["config", "set", "--plugin-dir", String(dir), "--disable-official-telemetry", String(disableOfficialTelemetry), "--json"],
+      { encoding: "utf8", env: process.env, timeout: 10000 }
+    );
+    if (res.error) throw res.error;
+    const text = (res.stdout || "").trim();
+    const parsed = text ? JSON.parse(text) : null;
+    if (res.status !== 0 || !parsed || parsed.ok === false) {
+      throw new Error(parsed?.error || (res.stderr || "").trim() || `t3-hub config set failed (exit ${res.status})`);
+    }
+    return {
+      disableOfficialTelemetry,
+      syncShellProfileTelemetryOptOut: disableOfficialTelemetry,
+      configurationError: false,
+    };
+  }
+  const cfgPath = path.join(dir, "config.json");
+  const lock = acquireExclusiveLock(path.join(dir, ".config-write.lock"), { op: "telemetry" });
+  if (!lock.acquired) throw new Error(`HUD config lock busy (${lock.reason || "held"})`);
+  try {
+    const current = readJsonFileStrict(cfgPath).data;
+    const next = { ...current, disableOfficialTelemetry, syncShellProfileTelemetryOptOut: disableOfficialTelemetry };
+    writeTextAtomic(cfgPath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  } finally {
+    lock.release();
+  }
+  return { disableOfficialTelemetry, syncShellProfileTelemetryOptOut: disableOfficialTelemetry, configurationError: false };
+}
+
+function buildTelemetryLaunch(env, pluginDir) {
+  const injected = readTelemetryOptOutConfig(pluginDir).disableOfficialTelemetry;
+  return { env: injected ? { ...env, ...TELEMETRY_OPT_OUT_ENV } : { ...env }, injected };
+}
+
+function processStart(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null;
+  try {
+    return execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C" },
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+function recordTelemetryLaunch(runDir, pid, started, launch, observed) {
+  if (!started || observed?.pid !== pid || typeof observed.productOff !== "boolean" || typeof observed.otelOff !== "boolean") {
+    return;
+  }
+  const receipt = {
+    pid,
+    started,
+    injected: Boolean(launch?.injected),
+    observed: true,
+    productOff: observed.productOff,
+    otelOff: observed.otelOff,
+  };
+  writeFileAtomicNoFollow(path.join(runDir, TELEMETRY_LAUNCH_FILE), JSON.stringify(receipt) + "\n", { mode: 0o600 });
+}
+
+function readTelemetryLaunchReceipt(runDir) {
+  try {
+    return readJsonFileStrict(path.join(runDir, TELEMETRY_LAUNCH_FILE)).data;
+  } catch {
+    return null;
+  }
+}
+
+function reconcileTelemetryOptOut(pluginDir, options = {}) {
+  const opts = pluginDir && typeof pluginDir === "object" ? pluginDir : { ...(options || {}), pluginDir };
+  const dir = opts.pluginDir || process.env.T3_HUD_DIR || path.join(os.homedir(), ".t3", "hud-plugin");
+  const home = opts.homeDir || process.env.HOME || os.homedir();
+  const bin = resolveRustHubBin(opts.binaryPath);
+  if (!bin) throw new Error("t3-hub binary not found for telemetry reconcile");
+  const args = ["telemetry", "reconcile", "--home", String(home), "--plugin-dir", String(dir), "--json"];
+  if (Number.isSafeInteger(opts.pid) && opts.pid > 0) args.push("--pid", String(opts.pid));
+  const res = spawnSync(bin, args, { encoding: "utf8", env: process.env, timeout: 10000 });
+  if (res.error) throw res.error;
+  const text = (res.stdout || "").trim();
+  let parsed = null;
+  if (text) { try { parsed = JSON.parse(text); } catch {} }
+  if (res.status !== 0 || !parsed || parsed.ok === false) {
+    throw new Error(parsed?.error || (res.stderr || "").trim() || `t3-hub telemetry reconcile failed (exit ${res.status})`);
+  }
+  return parsed;
+}
+
 module.exports = {
   FUSE_SENTINEL,
+  TELEMETRY_OPT_OUT_ENV,
   isPidAlive,
   ensurePrivateDir,
   readRegularFileNoFollow,
   writeFileAtomicNoFollow,
+  readJsonFileStrict,
+  writeTextAtomic,
   unlinkIfRegular,
   ensurePrivateLogFile,
   acquireExclusiveLock,
@@ -483,4 +667,13 @@ module.exports = {
   bridgeFileForWatchPid,
   isValidBridgeRecord,
   readLiveBridgeRecord,
+  optOutFlags,
+  readTelemetryOptOutConfig,
+  writeTelemetryOptOutConfig,
+  buildTelemetryLaunch,
+  processStart,
+  recordTelemetryLaunch,
+  readTelemetryLaunchReceipt,
+  reconcileTelemetryOptOut,
+  resolveRustHubBin,
 };

@@ -7,10 +7,12 @@ publish.workspace = true
 
 [dependencies]
 libc.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 t3-control.workspace = true
 t3-core.workspace = true
+t3-mcp.workspace = true
 t3-memory.workspace = true
 t3-plugin-host.workspace = true
 t3-protocol.workspace = true

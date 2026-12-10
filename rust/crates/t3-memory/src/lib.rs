@@ -6,6 +6,8 @@
 
 pub mod anti_pollution;
 pub mod embed_client;
+pub mod embed_ops;
+pub mod embed_presets;
 pub mod markdown;
 pub mod schema;
 pub mod time;
@@ -22,6 +24,12 @@ pub use embed_client::{
     DEFAULT_EMBED_URL, EmbedBatch, EmbedHealth, EmbedProvider, LoopbackEmbedConfig,
     LoopbackEndpoint, LoopbackHttpEmbedClient, NoopEmbedProvider, parse_loopback_url,
 };
+pub use embed_ops::{build_embed_status, run_embed_switch, run_embed_test, run_embed_trim};
+pub use embed_presets::{
+    CURATED_EMBED_PRESETS, DEFAULT_EMBED_PORT, EMBED_CONFIG_FILENAME, EMBED_TEST_PROBE_TEXT,
+    EmbedPersistedConfig, EmbedPreset, FTS_MODEL_ID, ValidatedModelId, read_embed_config,
+    validate_embed_model_id, write_embed_config,
+};
 pub use markdown::{
     ALL_MODULES, ParsedMarkdownEntry, SyncStats, escape_markdown_body, parse_markdown_entries,
     serialize_entries, serialize_entries_with_extras, unescape_markdown_body_line,
@@ -29,9 +37,10 @@ pub use markdown::{
 pub use schema::{HistoryUnknownFields, RecordOwnership, VaultDb, VaultSyncRow};
 pub use vault::{
     ConflictCandidate, ConsolidatePair, ConsolidateRequest, ConsolidateResponse, HealthRequest,
-    MemoryVault, MicroIndexCounts, MicroIndexRequest, MicroIndexResponse, ReindexRequest,
-    ReindexResponse, RollbackResponse, SaveDetailedResponse, SaveOptions, SearchDetailedResponse,
-    SyncResult, VaultConfig,
+    MemoryVault, MicroIndexCounts, MicroIndexRequest, MicroIndexResponse, PinToAgentsMdRequest,
+    PinToAgentsMdResponse, ProjectMemoryDirResponse, PromoteRequest, PromoteResponse,
+    ReindexRequest, ReindexResponse, RollbackResponse, SaveDetailedResponse, SaveOptions,
+    SearchDetailedResponse, SyncResult, VaultConfig, WorktreeInfoResponse,
 };
 pub use vector_index::{
     BucketKey, VectorHit, VectorIndex, cosine_similarity, dot_product_f32_8wide, normalize_f32,

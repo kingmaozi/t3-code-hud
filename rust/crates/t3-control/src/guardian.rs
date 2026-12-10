@@ -828,6 +828,258 @@ impl<B: LaunchdBackend> GuardianManager<B> {
             consecutive_failures: 0,
         })
     }
+
+    /// Evaluates a live upgrade handoff mode (`plist-changed` or `upgrade-handoff`)
+    /// using an observed [`HandoffObservation`] and returns a structured report.
+    pub fn evaluate_handoff_report(
+        &self,
+        mode: &str,
+        obs: &HandoffObservation,
+        now_ms: u64,
+    ) -> T3Result<GuardianHandoffReport> {
+        let decision = self.evaluate_handoff(obs, now_ms)?;
+        let action = match &decision {
+            HandoffDecision::HandoffInProgress => "handoff_in_progress",
+            HandoffDecision::BootstrapInProgress => "bootstrap_in_progress",
+            HandoffDecision::NotRunning => "not_running",
+            HandoffDecision::AlreadyMounted => "already_mounted",
+            HandoffDecision::HudBootingSkipped => "hud_booting_skipped",
+            HandoffDecision::NotifiedOnly { .. } => "notified_only",
+            HandoffDecision::CooldownNotified { .. } => "cooldown_notified",
+            HandoffDecision::TriggerRelaunch { .. } => "trigger_relaunch",
+        };
+        let state = self.read_state();
+        Ok(GuardianHandoffReport {
+            ok: true,
+            mode: mode.to_owned(),
+            action: action.to_owned(),
+            decision,
+            pid: obs.pid,
+            mounted: obs.mounted,
+            busy: obs.busy,
+            elapsed_sec: obs.elapsed_sec,
+            bundle_key: obs.bundle_key.clone(),
+            state,
+        })
+    }
+
+    /// Collects a real host [`HandoffObservation`] for the configured `plugin_dir`
+    /// and `t3_userdata` without spawning any destructive process actions, then
+    /// evaluates the upgrade handoff state machine.
+    pub fn run_live_handoff(
+        &self,
+        mode: &str,
+        t3_userdata: &Path,
+        now_ms: u64,
+    ) -> T3Result<GuardianHandoffReport> {
+        if mode != "plist-changed" && mode != "upgrade-handoff" {
+            return Err(T3Error::Protocol(format!(
+                "unsupported guardian handoff mode: {mode}"
+            )));
+        }
+        let obs = self.observe_live_host(t3_userdata);
+        self.evaluate_handoff_report(mode, &obs, now_ms)
+    }
+
+    /// Reads real local host runtime signals (`bootstrap.lock`, `active.pid`,
+    /// `rpc-<pid>.json`, `statev2.sqlite`, and process `ps` metadata).
+    #[must_use]
+    pub fn observe_live_host(&self, t3_userdata: &Path) -> HandoffObservation {
+        let run_dir = self.run_dir();
+        let bootstrap_in_progress = SafePathGuard::new(&run_dir)
+            .ok()
+            .and_then(|g| {
+                crate::inspect_node_dir_lock(&g, "bootstrap.lock")
+                    .ok()
+                    .flatten()
+            })
+            .is_some_and(|owner| owner.alive);
+
+        let app_bundle = self.resolve_t3_app_bundle();
+        let bundle_key = app_bundle
+            .as_deref()
+            .map(compute_bundle_key)
+            .unwrap_or_else(|| "unknown".to_owned());
+
+        let proc_info = app_bundle.as_deref().and_then(find_running_t3_process);
+
+        let (pid, elapsed_sec, has_remote_debugging_port) = match proc_info {
+            Some(info) => (
+                Some(info.pid),
+                info.elapsed_sec,
+                info.has_remote_debugging_port,
+            ),
+            None => (None, None, false),
+        };
+
+        let mounted = pid.is_some_and(|p| check_hud_mounted_marker(&run_dir, p));
+        let busy = has_active_t3_work(&t3_userdata.join("statev2.sqlite"));
+
+        HandoffObservation {
+            bootstrap_in_progress,
+            pid,
+            elapsed_sec,
+            has_remote_debugging_port,
+            mounted,
+            busy,
+            bundle_key,
+        }
+    }
+
+    fn resolve_t3_app_bundle(&self) -> Option<PathBuf> {
+        if let Some(app) = &self.config.env_app_path {
+            if app.join("Contents").join("MacOS").is_dir() {
+                return Some(app.clone());
+            }
+            return None;
+        }
+        let candidates = [
+            PathBuf::from("/Applications/T3 Code (Beta).app"),
+            PathBuf::from("/Applications/T3 Code.app"),
+            PathBuf::from("/Applications/T3 Code (Nightly).app"),
+            self.config.home_dir.join("Applications/T3 Code (Beta).app"),
+            self.config.home_dir.join("Applications/T3 Code.app"),
+            self.config
+                .home_dir
+                .join("Applications/T3 Code (Nightly).app"),
+        ];
+        candidates
+            .into_iter()
+            .find(|app| app.join("Contents").join("MacOS").is_dir())
+    }
+}
+
+/// Structured report returned by [`GuardianManager::evaluate_handoff_report`]
+/// and `t3-hub guardian --mode=<plist-changed|upgrade-handoff>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuardianHandoffReport {
+    /// Whether evaluation succeeded cleanly.
+    pub ok: bool,
+    /// Invoked guardian mode (`plist-changed` or `upgrade-handoff`).
+    pub mode: String,
+    /// Snake-case action label matching legacy `update-guardian.cjs`.
+    pub action: String,
+    /// Structured [`HandoffDecision`].
+    pub decision: HandoffDecision,
+    /// Observed T3 main PID, if running.
+    pub pid: Option<i32>,
+    /// Whether HUD was confirmed mounted for `pid`.
+    pub mounted: bool,
+    /// Whether active T3 work was detected (fail-safe: `true` if unknown).
+    pub busy: bool,
+    /// Process elapsed runtime in seconds, if known.
+    pub elapsed_sec: Option<u64>,
+    /// Bundle version key used for failure-window tracking.
+    pub bundle_key: String,
+    /// Persisted [`GuardianState`] after evaluation.
+    pub state: GuardianState,
+}
+
+#[derive(Debug, Clone)]
+struct RunningT3Process {
+    pid: i32,
+    elapsed_sec: Option<u64>,
+    has_remote_debugging_port: bool,
+}
+
+fn find_running_t3_process(app_bundle: &Path) -> Option<RunningT3Process> {
+    let macos_dir = app_bundle.join("Contents").join("MacOS");
+    let entries = fs::read_dir(&macos_dir).ok()?;
+    let bin_path = entries.flatten().map(|e| e.path()).find(|p| p.is_file())?;
+    let bin_str = bin_path.to_str()?;
+
+    let out = Command::new("/bin/ps")
+        .args(["-ax", "-o", "pid=,etime=,command="])
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let mut ws = trimmed.split_whitespace();
+        let Some(p_tok) = ws.next() else {
+            continue;
+        };
+        let Some(e_tok) = ws.next() else {
+            continue;
+        };
+        let Ok(pid) = p_tok.parse::<i32>() else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        let Some(after_pid) = trimmed.strip_prefix(p_tok).map(str::trim_start) else {
+            continue;
+        };
+        let Some(cmd) = after_pid.strip_prefix(e_tok).map(str::trim_start) else {
+            continue;
+        };
+        if !cmd.starts_with(bin_str) {
+            continue;
+        }
+        let tail = &cmd[bin_str.len()..];
+        if !tail.is_empty() && !tail.starts_with(' ') {
+            continue;
+        }
+        if cmd.contains("--type=")
+            || cmd.contains(" -e ")
+            || cmd.contains(" --eval")
+            || cmd.contains(".cjs")
+            || cmd.contains(".mjs")
+            || cmd.contains(".js ")
+        {
+            continue;
+        }
+        return Some(RunningT3Process {
+            pid,
+            elapsed_sec: parse_etime_seconds(e_tok),
+            has_remote_debugging_port: cmd.contains("--remote-debugging-port="),
+        });
+    }
+    None
+}
+
+fn check_hud_mounted_marker(run_dir: &Path, pid: i32) -> bool {
+    let Ok(guard) = SafePathGuard::new(run_dir) else {
+        return false;
+    };
+    let Ok(active_bytes) = guard.read_regular_limited(Path::new("active.pid"), 64) else {
+        return false;
+    };
+    let Ok(active_str) = std::str::from_utf8(&active_bytes) else {
+        return false;
+    };
+    if active_str.trim().parse::<i32>().ok() != Some(pid) {
+        return false;
+    }
+    let rpc_file = format!("rpc-{pid}.json");
+    let Ok(rpc_bytes) = guard.read_regular_limited(Path::new(&rpc_file), 16 * 1024) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&rpc_bytes) else {
+        return false;
+    };
+    val.get("pid").and_then(serde_json::Value::as_i64) == Some(i64::from(pid))
+        && val
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|u| u.starts_with("http://127.0.0.1:"))
+}
+
+fn compute_bundle_key(app_bundle: &Path) -> String {
+    let plist = app_bundle.join("Contents").join("Info.plist");
+    let mtime_ms = fs::metadata(&plist)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{}|{mtime_ms}", app_bundle.display())
 }
 
 #[cfg(test)]

@@ -2,24 +2,108 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const require = createRequire(import.meta.url);
-const homeDir = process.env.HOME || os.homedir();
 const sourceDir = path.dirname(fileURLToPath(import.meta.url));
 
-function locateAccessModule() {
-  const candidates = [
-    path.join(sourceDir, "..", "src", "hub-memory-access.cjs"),
-    path.join(sourceDir, "hub-memory-access.cjs"),
-    path.join(sourceDir, "..", "hud-plugin", "hub-memory-access.cjs"),
-    path.join(homeDir, ".t3", "hud-plugin", "hub-memory-access.cjs"),
-  ];
-  for (const candidate of candidates) {
-    try { return require(candidate); } catch (error) { if (error?.code !== "MODULE_NOT_FOUND") throw error; }
+function resolveHubBin(explicitBin) {
+  const homeDir = process.env.HOME || os.homedir();
+  const override =
+    (typeof explicitBin === "string" && explicitBin.trim()) ||
+    (typeof process.env.T3_HUB_BIN === "string" && process.env.T3_HUB_BIN.trim()) ||
+    (typeof process.env.T3_HUB_RUST_BIN === "string" && process.env.T3_HUB_RUST_BIN.trim()) ||
+    "";
+  const candidates = override
+    ? [override]
+    : [
+        path.resolve(sourceDir, "..", "rust", "target", "release", "t3-hub"),
+        path.join(sourceDir, "t3-hub"),
+        path.join(homeDir, ".t3", "bin", "t3-hub"),
+      ];
+  for (const cand of candidates) {
+    try {
+      if (fs.statSync(cand).isFile()) {
+        fs.accessSync(cand, fs.constants.X_OK);
+        return cand;
+      }
+    } catch {}
   }
-  throw new Error("Hub Memory access module is not installed");
+  return null;
+}
+
+function runNativeMemoryCommand(command, options = {}) {
+  const bin = resolveHubBin(options.hubBin);
+  if (!bin) {
+    return {
+      status: 1,
+      result: {
+        ok: false,
+        state: "unknown",
+        code: "RUST_BIN_UNAVAILABLE",
+        error: "t3-hub native binary not found; set T3_HUB_BIN or run install.sh",
+      },
+    };
+  }
+  const homeDir = options.homeDir || process.env.HOME || os.homedir();
+  const hubDir = options.hubDir || process.env.T3_HUB_DIR || "";
+  const userdataDir = options.t3UserdataDir || process.env.T3CODE_HOME || "";
+  const commonFlags = ["--home", String(homeDir), "--json"];
+  if (hubDir) commonFlags.push("--hub-dir", String(hubDir));
+  if (userdataDir) commonFlags.push("--t3-userdata-dir", String(userdataDir));
+
+  let subArgs;
+  if (command === "setup") {
+    subArgs = ["memory", "setup", ...commonFlags];
+  } else if (command === "status") {
+    subArgs = ["memory", "access", "get", ...commonFlags];
+  } else {
+    subArgs = [
+      "memory",
+      "access",
+      "set",
+      "--enabled",
+      command === "enable" ? "true" : "false",
+      ...commonFlags,
+    ];
+  }
+
+  const res = spawnSync(bin, subArgs, {
+    encoding: "utf8",
+    env: process.env,
+    timeout: 15_000,
+  });
+  if (res.error) {
+    return {
+      status: 1,
+      result: { ok: false, state: "unknown", error: res.error.message || String(res.error) },
+    };
+  }
+  const text = (res.stdout || "").trim();
+  if (!text) {
+    return {
+      status: res.status || 1,
+      result: {
+        ok: false,
+        state: "unknown",
+        error: (res.stderr || "").trim() || `t3-hub exited ${res.status}`,
+      },
+    };
+  }
+  try {
+    const parsed = JSON.parse(text);
+    const ok = parsed?.ok !== false && res.status === 0;
+    return { status: ok ? 0 : res.status || 1, result: parsed };
+  } catch {
+    return {
+      status: res.status || 1,
+      result: {
+        ok: false,
+        state: "unknown",
+        error: (res.stderr || "").trim() || "invalid JSON from t3-hub",
+      },
+    };
+  }
 }
 
 function printJson(stdout, value) {
@@ -39,15 +123,26 @@ export async function main(options = {}) {
     return 2;
   }
   try {
-    const manager = options.manager || locateAccessModule().createMemoryAccessManager();
     const command = argv[0];
-    const result = command === "status" ? manager.getAgentAccess()
-      : command === "setup" ? manager.setup()
-        : manager.setAgentAccess({ enabled: command === "enable" });
+    if (options.manager) {
+      const result =
+        command === "status"
+          ? options.manager.getAgentAccess()
+          : command === "setup"
+            ? options.manager.setup()
+            : options.manager.setAgentAccess({ enabled: command === "enable" });
+      printJson(stdout, result);
+      return result?.ok === false ? 1 : 0;
+    }
+    const { status, result } = runNativeMemoryCommand(command, options);
     printJson(stdout, result);
-    return result?.ok === false ? 1 : 0;
-  } catch {
-    printJson(stdout, { ok: false, state: "unknown", error: "memory_access_unavailable" });
+    return status;
+  } catch (err) {
+    printJson(stdout, {
+      ok: false,
+      state: "unknown",
+      error: err?.message || "memory_access_unavailable",
+    });
     return 1;
   }
 }

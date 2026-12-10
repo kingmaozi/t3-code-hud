@@ -526,6 +526,27 @@ impl VectorIndex {
         self.id_locations.insert(id, new_key);
     }
 
+    /// Updates the visibility scope and worktree ID for an already-indexed memory ID
+    /// (used after promoting a worktree-private memory to project-shared).
+    pub fn update_scope(&mut self, id: &str, scope: MemoryScope, worktree_id: String) -> bool {
+        let Some(key) = self.id_locations.get(id) else {
+            return false;
+        };
+        let Some(bucket) = self.buckets.get_mut(key) else {
+            return false;
+        };
+        let Some(&slot) = bucket.id_to_slot.get(id) else {
+            return false;
+        };
+        if let Some(sc) = bucket.scopes.get_mut(slot) {
+            *sc = scope;
+        }
+        if let Some(wid) = bucket.worktree_ids.get_mut(slot) {
+            *wid = worktree_id;
+        }
+        true
+    }
+
     /// Removes a memory ID from whichever bucket currently owns it.
     pub fn remove(&mut self, id: &str) -> bool {
         let Some(key) = self.id_locations.remove(id) else {

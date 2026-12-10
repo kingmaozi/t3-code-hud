@@ -1,5 +1,6 @@
 "use strict";
 
+const crypto = require("node:crypto");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -21,51 +22,32 @@ function isRustDaemonEnabled(env = process.env) {
 function isExecutableFile(candidate) {
   if (typeof candidate !== "string" || !candidate.trim()) return false;
   try {
-    const st = fs.statSync(candidate);
-    if (!st.isFile()) return false;
+    if (!fs.statSync(candidate).isFile()) return false;
     fs.accessSync(candidate, fs.constants.X_OK);
     return true;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function resolveRustBinaryPath(options = {}) {
   const homeDir = options.homeDir || process.env.HOME || os.homedir();
   const explicitRaw = options.binaryPath ?? options.binPath ?? "";
-  const explicit = typeof explicitRaw === "string" ? explicitRaw.trim() : "";
-  const configured = explicit || process.env.T3_HUB_RUST_BIN?.trim() || "";
+  const configured = (typeof explicitRaw === "string" ? explicitRaw.trim() : "") || process.env.T3_HUB_RUST_BIN?.trim() || "";
   const candidates = configured
     ? [path.resolve(configured)]
-    : [
-        path.resolve(__dirname, "..", "rust", "target", "release", "t3-hub"),
-        path.join(homeDir, ".t3", "bin", "t3-hub"),
-      ];
-
-  for (const candidate of candidates) {
-    if (isExecutableFile(candidate)) return candidate;
-  }
-  return null;
+    : [path.resolve(__dirname, "..", "rust", "target", "release", "t3-hub"), path.join(homeDir, ".t3", "bin", "t3-hub")];
+  return candidates.find(isExecutableFile) || null;
 }
 
 function buildDaemonArgs(options) {
   const args = ["daemon", "--ready-json"];
-  const pushStr = (flag, val) => {
-    if (typeof val === "string" && val.trim()) {
-      args.push(flag, val.trim());
-    }
-  };
+  const pushStr = (flag, val) => { if (typeof val === "string" && val.trim()) args.push(flag, val.trim()); };
   pushStr("--hub-dir", options.hubDir);
   pushStr("--run-dir", options.runDir);
   pushStr("--vault", options.vaultDir);
   pushStr("--builtin-plugins", options.builtinPluginsDir);
   pushStr("--socket", options.socketPath);
-  if (Number.isInteger(options.httpPort) && options.httpPort >= 0 && options.httpPort <= 65535) {
-    args.push("--http-port", String(options.httpPort));
-  }
-  if (Number.isInteger(options.watchPid) && options.watchPid > 0) {
-    args.push("--watch-pid", String(options.watchPid));
-  }
+  if (Number.isInteger(options.httpPort) && options.httpPort >= 0 && options.httpPort <= 65535) args.push("--http-port", String(options.httpPort));
+  if (Number.isInteger(options.watchPid) && options.watchPid > 0) args.push("--watch-pid", String(options.watchPid));
   pushStr("--desktop-origin", options.desktopOrigin);
   pushStr("--loopback-origin", options.loopbackOrigin);
   pushStr("--embed-url", options.embedUrl);
@@ -77,67 +59,29 @@ function httpJsonRequest({ url, method, pathName, headers, body, timeoutMs }) {
     const parsed = new URL(url);
     const payloadBuf = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body), "utf8");
     const reqHeaders = { ...headers };
-    if (method === "POST") {
-      reqHeaders["Content-Type"] = "application/json";
-      reqHeaders["Content-Length"] = String(payloadBuf.length);
-    }
-
+    if (method === "POST") { reqHeaders["Content-Type"] = "application/json"; reqHeaders["Content-Length"] = String(payloadBuf.length); }
     let settled = false;
-    const finish = (fn, arg) => {
-      if (settled) return;
-      settled = true;
-      fn(arg);
-    };
-
-    const req = http.request(
-      {
-        hostname: parsed.hostname,
-        port: Number(parsed.port),
-        path: pathName,
-        method,
-        headers: reqHeaders,
-        timeout: timeoutMs,
-      },
-      (res) => {
-        const chunks = [];
-        let total = 0;
-        res.on("data", (chunk) => {
-          total += chunk.length;
-          if (total > MAX_RESPONSE_BYTES) {
-            req.destroy();
-            finish(reject, new Error("rust daemon HTTP response exceeded 16MB limit"));
-            return;
-          }
-          chunks.push(chunk);
-        });
-        res.on("end", () => {
-          const text = Buffer.concat(chunks).toString("utf8");
-          let parsedBody = null;
-          try {
-            parsedBody = text ? JSON.parse(text) : null;
-          } catch {
-            parsedBody = text;
-          }
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            finish(resolve, parsedBody);
-          } else {
-            const msg =
-              (parsedBody && typeof parsedBody === "object" && parsedBody.error) ||
-              `HTTP ${res.statusCode}`;
-            const err = new Error(String(msg));
-            err.status = res.statusCode;
-            err.body = parsedBody;
-            err.headers = res.headers;
-            finish(reject, err);
-          }
-        });
-        res.on("error", (err) => finish(reject, err));
-      }
-    );
-
-    req.on("timeout", () => {
-      req.destroy(new Error(`rust daemon HTTP request timed out after ${timeoutMs}ms`));
+    const finish = (fn, arg) => { if (!settled) { settled = true; fn(arg); } };
+    const req = http.request({ hostname: parsed.hostname, port: Number(parsed.port), path: pathName, method, headers: reqHeaders, timeout: timeoutMs }, (res) => {
+      const chunks = [];
+      let total = 0;
+      res.on("data", (chunk) => {
+        total += chunk.length;
+        if (total > MAX_RESPONSE_BYTES) { req.destroy(); finish(reject, new Error("rust daemon HTTP response exceeded 16MB limit")); return; }
+        chunks.push(chunk);
+      });
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let parsedBody = null;
+        try { parsedBody = text ? JSON.parse(text) : null; } catch { parsedBody = text; }
+        if (res.statusCode >= 200 && res.statusCode < 300) { finish(resolve, parsedBody); return; }
+        const err = new Error(String((parsedBody && typeof parsedBody === "object" && parsedBody.error) || `HTTP ${res.statusCode}`));
+        err.status = res.statusCode; err.body = parsedBody; err.headers = res.headers;
+        finish(reject, err);
+      });
+      res.on("error", (err) => finish(reject, err));
     });
+    req.on("timeout", () => req.destroy(new Error(`rust daemon HTTP request timed out after ${timeoutMs}ms`)));
     req.on("error", (err) => finish(reject, err));
     if (payloadBuf.length > 0) req.write(payloadBuf);
     req.end();
@@ -146,138 +90,59 @@ function httpJsonRequest({ url, method, pathName, headers, body, timeoutMs }) {
 
 function createRustDaemonBridge(options = {}) {
   const binPath = resolveRustBinaryPath(options);
-  const readyTimeoutMs =
-    Number.isFinite(Number(options.readyTimeoutMs)) && Number(options.readyTimeoutMs) > 0
-      ? Number(options.readyTimeoutMs)
-      : DEFAULT_READY_TIMEOUT_MS;
-  const requestTimeoutMs =
-    Number.isFinite(Number(options.requestTimeoutMs)) && Number(options.requestTimeoutMs) > 0
-      ? Number(options.requestTimeoutMs)
-      : DEFAULT_REQUEST_TIMEOUT_MS;
+  const posNum = (v, fb) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : fb);
+  const readyTimeoutMs = posNum(options.readyTimeoutMs, DEFAULT_READY_TIMEOUT_MS);
+  const requestTimeoutMs = posNum(options.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
   const extraEnv = options.env && typeof options.env === "object" ? options.env : null;
   const daemonArgs = buildDaemonArgs(options);
 
-  let activeState = null;
-  let retirePromise = Promise.resolve();
-  let startPromise = null;
-  let disposePromise = null;
-  let procGen = 0;
-  let nextUdsId = 1;
-  let disposed = false;
+  let activeState = null, retirePromise = Promise.resolve(), startPromise = null, disposePromise = null;
+  let procGen = 0, nextUdsId = 1, disposed = false;
 
-  function formatStderr(state) {
-    return state.stderrTail.join("").trim().slice(-500);
-  }
-
-  function trackRetirement(promise) {
+  const formatStderr = (state) => state.stderrTail.join("").trim().slice(-500);
+  const trackRetirement = (promise) => {
     const settled = Promise.resolve(promise).catch(() => {});
     retirePromise = retirePromise.then(() => settled, () => settled);
     return settled;
-  }
+  };
 
   function retireState(state, reason) {
-    if (!state) {
-      return retirePromise;
-    }
-    if (state.retired) {
-      return state.exitPromise || retirePromise;
-    }
+    if (!state) return retirePromise;
+    if (state.retired) return state.exitPromise || retirePromise;
     state.retired = true;
     if (activeState === state) activeState = null;
-    if (state.readyTimer) {
-      clearTimeout(state.readyTimer);
-      state.readyTimer = null;
-    }
+    if (state.readyTimer) { clearTimeout(state.readyTimer); state.readyTimer = null; }
     if (state.rejectReady) {
-      const detail = formatStderr(state);
-      const reject = state.rejectReady;
-      state.rejectReady = null;
-      state.resolveReady = null;
+      const detail = formatStderr(state), reject = state.rejectReady;
+      state.rejectReady = null; state.resolveReady = null;
       reject(new Error(detail ? `${reason}: ${detail}` : reason));
     }
-
     const { child } = state;
-    if (child.exitCode !== null || child.signalCode !== null) {
-      return trackRetirement(state.exitPromise);
-    }
-
-    try {
-      child.kill("SIGTERM");
-    } catch {}
-
+    if (child.exitCode !== null || child.signalCode !== null) return trackRetirement(state.exitPromise);
+    try { child.kill("SIGTERM"); } catch {}
     const killer = setTimeout(() => {
-      if (child.exitCode !== null || child.signalCode !== null) return;
-      try {
-        child.kill("SIGKILL");
-      } catch {}
+      if (child.exitCode === null && child.signalCode === null) { try { child.kill("SIGKILL"); } catch {} }
     }, SIGKILL_GRACE_MS);
     killer.unref();
     child.once("close", () => clearTimeout(killer));
     return trackRetirement(state.exitPromise);
   }
 
-  function onProcessExit() {
-    if (activeState) {
-      retireState(activeState, "parent process exiting");
-    }
-  }
-
+  const onProcessExit = () => { if (activeState) retireState(activeState, "parent process exiting"); };
   process.once("exit", onProcessExit);
-
-  function isAlive(state) {
-    const child = state?.child;
-    return Boolean(
-      child &&
-        !state.retired &&
-        child.exitCode === null &&
-        child.signalCode === null &&
-        !child.killed
-    );
-  }
+  const isAlive = (state) => Boolean(state?.child && !state.retired && state.child.exitCode === null && state.child.signalCode === null && !state.child.killed);
 
   function spawnDaemon() {
-    if (disposed) {
-      throw new Error("rust daemon bridge has been disposed");
-    }
-    if (!binPath) {
-      throw new Error("t3-hub Rust binary not found");
-    }
-
-    const child = spawn(binPath, daemonArgs, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: extraEnv ? { ...process.env, ...extraEnv } : { ...process.env },
-    });
-
+    if (disposed) throw new Error("rust daemon bridge has been disposed");
+    if (!binPath) throw new Error("t3-hub Rust binary not found");
+    const child = spawn(binPath, daemonArgs, { stdio: ["ignore", "pipe", "pipe"], env: extraEnv ? { ...process.env, ...extraEnv } : { ...process.env } });
     let resolveExit;
-    const exitPromise = new Promise((resolve) => {
-      resolveExit = resolve;
-    });
-
-    const state = {
-      gen: ++procGen,
-      child,
-      retired: false,
-      readyInfo: null,
-      readyPromise: null,
-      resolveReady: null,
-      rejectReady: null,
-      readyTimer: null,
-      decoder: new StringDecoder("utf8"),
-      stdoutBuf: "",
-      stderrTail: [],
-      exitPromise,
-    };
-
-    state.readyPromise = new Promise((resolve, reject) => {
-      state.resolveReady = resolve;
-      state.rejectReady = reject;
-    });
-    // Prevent unhandled rejection noise if caller has not awaited yet during synchronous crash.
+    const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
+    const state = { gen: ++procGen, child, retired: false, readyInfo: null, readyPromise: null, resolveReady: null, rejectReady: null, readyTimer: null, decoder: new StringDecoder("utf8"), stdoutBuf: "", stderrTail: [], exitPromise };
+    state.readyPromise = new Promise((resolve, reject) => { state.resolveReady = resolve; state.rejectReady = reject; });
     state.readyPromise.catch(() => {});
-
     state.readyTimer = setTimeout(() => {
-      if (state.retired || state.readyInfo) return;
-      retireState(state, `rust daemon failed to become ready within ${readyTimeoutMs}ms`);
+      if (!state.retired && !state.readyInfo) retireState(state, `rust daemon failed to become ready within ${readyTimeoutMs}ms`);
     }, readyTimeoutMs);
     state.readyTimer.unref();
 
@@ -286,239 +151,468 @@ function createRustDaemonBridge(options = {}) {
       state.stdoutBuf += state.decoder.write(chunk);
       const nl = state.stdoutBuf.indexOf("\n");
       if (nl < 0) {
-        if (Buffer.byteLength(state.stdoutBuf, "utf8") > 64 * 1024) {
-          retireState(state, "rust daemon ready line exceeded 64KB");
-        }
+        if (Buffer.byteLength(state.stdoutBuf, "utf8") > 64 * 1024) retireState(state, "rust daemon ready line exceeded 64KB");
         return;
       }
       const line = state.stdoutBuf.slice(0, nl).trim();
       state.stdoutBuf = "";
       let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch (err) {
-        retireState(state, `rust daemon emitted invalid ready JSON: ${err.message}`);
-        return;
+      try { parsed = JSON.parse(line); } catch (err) { retireState(state, `rust daemon emitted invalid ready JSON: ${err.message}`); return; }
+      if (!parsed || parsed.ok !== true || typeof parsed.url !== "string" || typeof parsed.token !== "string" || typeof parsed.socketPath !== "string") {
+        retireState(state, `rust daemon emitted incomplete ready payload: ${line}`); return;
       }
-      if (
-        !parsed ||
-        parsed.ok !== true ||
-        typeof parsed.url !== "string" ||
-        typeof parsed.token !== "string" ||
-        typeof parsed.socketPath !== "string"
-      ) {
-        retireState(state, `rust daemon emitted incomplete ready payload: ${line}`);
-        return;
-      }
-      if (state.readyTimer) {
-        clearTimeout(state.readyTimer);
-        state.readyTimer = null;
-      }
-      state.readyInfo = {
-        ok: true,
-        pid: parsed.pid,
-        url: parsed.url,
-        token: parsed.token,
-        socketPath: parsed.socketPath,
-        gen: state.gen,
-      };
-      const resolve = state.resolveReady;
-      state.resolveReady = null;
-      state.rejectReady = null;
+      if (state.readyTimer) { clearTimeout(state.readyTimer); state.readyTimer = null; }
+      state.readyInfo = { ok: true, pid: parsed.pid, url: parsed.url, token: parsed.token, socketPath: parsed.socketPath, gen: state.gen };
+      const resolve = state.resolveReady; state.resolveReady = null; state.rejectReady = null;
       if (resolve) resolve(state.readyInfo);
     });
-
     child.stderr.on("data", (chunk) => {
       state.stderrTail.push(chunk.toString("utf8"));
-      if (state.stderrTail.length > MAX_STDERR_CHUNKS) {
-        state.stderrTail.shift();
-      }
+      if (state.stderrTail.length > MAX_STDERR_CHUNKS) state.stderrTail.shift();
     });
-
-    child.once("error", (err) => {
-      retireState(state, `rust daemon spawn error: ${err.message}`);
-      resolveExit();
-    });
-
+    child.once("error", (err) => { retireState(state, `rust daemon spawn error: ${err.message}`); resolveExit(); });
     child.once("close", (code, signal) => {
-      if (!state.retired) {
-        retireState(
-          state,
-          `rust daemon exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`
-        );
-      }
+      if (!state.retired) retireState(state, `rust daemon exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`);
       resolveExit();
     });
-
     activeState = state;
     return state;
   }
 
   async function ensureStarted() {
-    if (disposed) {
-      throw new Error("rust daemon bridge has been disposed");
-    }
-    if (isAlive(activeState)) {
-      return activeState.readyInfo || activeState.readyPromise;
-    }
-    if (startPromise) {
-      return startPromise;
-    }
+    if (disposed) throw new Error("rust daemon bridge has been disposed");
+    if (isAlive(activeState)) return activeState.readyInfo || activeState.readyPromise;
+    if (startPromise) return startPromise;
     startPromise = (async () => {
-      if (activeState && !isAlive(activeState)) {
-        retireState(activeState, "rust daemon not running");
-      }
-      // Wait for any retiring previous generation to fully exit and release socket locks.
+      if (activeState && !isAlive(activeState)) retireState(activeState, "rust daemon not running");
       await retirePromise;
-      if (disposed) {
-        throw new Error("rust daemon bridge has been disposed");
-      }
-      if (isAlive(activeState)) {
-        return activeState.readyInfo || activeState.readyPromise;
-      }
-      const state = spawnDaemon();
-      return state.readyPromise;
+      if (disposed) throw new Error("rust daemon bridge has been disposed");
+      if (isAlive(activeState)) return activeState.readyInfo || activeState.readyPromise;
+      return spawnDaemon().readyPromise;
     })();
-    try {
-      return await startPromise;
-    } finally {
-      startPromise = null;
-    }
+    try { return await startPromise; } finally { startPromise = null; }
   }
 
-  function retire(reason = "rust daemon retiring") {
-    if (!activeState) {
-      return retirePromise;
-    }
-    return retireState(activeState, reason);
-  }
+  const retire = (reason = "rust daemon retiring") => (activeState ? retireState(activeState, reason) : retirePromise);
 
   async function hubRpc(action, payload = {}, opts = {}) {
     const ready = await ensureStarted();
-    const timeoutMs =
-      Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
-        ? Number(opts.timeoutMs)
-        : requestTimeoutMs;
     const headers = {};
-    if (opts.token !== null) {
-      headers["X-T3-Hud-Token"] = typeof opts.token === "string" ? opts.token : ready.token;
-    }
-    if (typeof opts.origin === "string" && opts.origin) {
-      headers.Origin = opts.origin;
-    }
-    return httpJsonRequest({
-      url: ready.url,
-      method: "POST",
-      pathName: "/hub-rpc",
-      headers,
-      body: { action, payload: payload ?? {} },
-      timeoutMs,
-    });
+    if (opts.token !== null) headers["X-T3-Hud-Token"] = typeof opts.token === "string" ? opts.token : ready.token;
+    if (typeof opts.origin === "string" && opts.origin) headers.Origin = opts.origin;
+    return httpJsonRequest({ url: ready.url, method: "POST", pathName: "/hub-rpc", headers, body: { action, payload: payload ?? {} }, timeoutMs: posNum(opts.timeoutMs, requestTimeoutMs) });
   }
 
   async function reload(opts = {}, reqOpts = {}) {
     const ready = await ensureStarted();
-    const timeoutMs =
-      Number.isFinite(Number(reqOpts.timeoutMs)) && Number(reqOpts.timeoutMs) > 0
-        ? Number(reqOpts.timeoutMs)
-        : requestTimeoutMs;
     const headers = { "X-T3-Hud-Token": ready.token };
-    if (typeof reqOpts.origin === "string" && reqOpts.origin) {
-      headers.Origin = reqOpts.origin;
-    }
-    return httpJsonRequest({
-      url: ready.url,
-      method: "POST",
-      pathName: "/reload",
-      headers,
-      body: opts ?? {},
-      timeoutMs,
-    });
+    if (typeof reqOpts.origin === "string" && reqOpts.origin) headers.Origin = reqOpts.origin;
+    return httpJsonRequest({ url: ready.url, method: "POST", pathName: "/reload", headers, body: opts ?? {}, timeoutMs: posNum(reqOpts.timeoutMs, requestTimeoutMs) });
   }
 
   async function udsCall(action, payload = {}, opts = {}) {
     const ready = await ensureStarted();
-    const timeoutMs =
-      Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
-        ? Number(opts.timeoutMs)
-        : requestTimeoutMs;
+    const timeoutMs = posNum(opts.timeoutMs, requestTimeoutMs);
     const id = nextUdsId++;
-
     return new Promise((resolve, reject) => {
-      let settled = false;
+      let settled = false, buf = "";
       const socket = net.createConnection(ready.socketPath);
       const decoder = new StringDecoder("utf8");
-      let buf = "";
-
-      const finish = (fn, arg) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        try {
-          socket.destroy();
-        } catch {}
-        fn(arg);
-      };
-
-      const timer = setTimeout(() => {
-        finish(reject, new Error(`rust daemon UDS call timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+      const finish = (fn, arg) => { if (!settled) { settled = true; clearTimeout(timer); try { socket.destroy(); } catch {} fn(arg); } };
+      const timer = setTimeout(() => finish(reject, new Error(`rust daemon UDS call timed out after ${timeoutMs}ms`)), timeoutMs);
       timer.unref();
-
-      socket.once("connect", () => {
-        const line = JSON.stringify({ id, action, payload: payload ?? {} }) + "\n";
-        socket.write(line, "utf8");
-      });
-
+      socket.once("connect", () => socket.write(JSON.stringify({ id, action, payload: payload ?? {} }) + "\n", "utf8"));
       socket.on("data", (chunk) => {
         buf += decoder.write(chunk);
-        if (Buffer.byteLength(buf, "utf8") > MAX_RESPONSE_BYTES) {
-          finish(reject, new Error("rust daemon UDS response exceeded 16MB limit"));
-          return;
-        }
+        if (Buffer.byteLength(buf, "utf8") > MAX_RESPONSE_BYTES) { finish(reject, new Error("rust daemon UDS response exceeded 16MB limit")); return; }
         const nl = buf.indexOf("\n");
         if (nl < 0) return;
-        const line = buf.slice(0, nl).trim();
         let parsed;
-        try {
-          parsed = JSON.parse(line);
-        } catch (err) {
-          finish(reject, new Error(`invalid UDS JSON response: ${err.message}`));
-          return;
-        }
+        try { parsed = JSON.parse(buf.slice(0, nl).trim()); } catch (err) { finish(reject, new Error(`invalid UDS JSON response: ${err.message}`)); return; }
         finish(resolve, Object.prototype.hasOwnProperty.call(parsed, "result") ? parsed.result : parsed);
       });
-
       socket.once("error", (err) => finish(reject, err));
-      socket.once("end", () => {
-        if (!settled) {
-          finish(reject, new Error("rust daemon closed UDS socket before responding"));
-        }
-      });
+      socket.once("end", () => { if (!settled) finish(reject, new Error("rust daemon closed UDS socket before responding")); });
     });
   }
 
   function dispose() {
-    if (disposePromise) {
-      return disposePromise;
-    }
+    if (disposePromise) return disposePromise;
     disposed = true;
     process.off("exit", onProcessExit);
-    const pending = activeState
-      ? retireState(activeState, "rust daemon bridge disposed")
-      : retirePromise;
+    const pending = activeState ? retireState(activeState, "rust daemon bridge disposed") : retirePromise;
     disposePromise = Promise.resolve(pending).then(() => undefined, () => undefined);
     return disposePromise;
   }
 
+  return { binaryPath: binPath, start: ensureStarted, retire, getReadyInfo: () => (isAlive(activeState) ? activeState.readyInfo : null), isRunning: () => isAlive(activeState), hubRpc, udsCall, reload, dispose };
+}
+
+function sanitizeHostPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {};
+  const out = { ...payload };
+  delete out._trustedLocalAdmin;
+  delete out.allowUntrustedLocalInstall;
+  return out;
+}
+
+function extractHintThreadId(threadHint) {
+  const raw = typeof threadHint === "string"
+    ? threadHint
+    : threadHint && typeof threadHint === "object"
+      ? (threadHint.threadId || threadHint.id || threadHint.route || threadHint.pathname || "")
+      : "";
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let route = raw.trim();
+  if (/^[a-z][\w+.-]*:\/\//i.test(route)) {
+    try { const u = new URL(route); route = u.hash.startsWith("#/") ? u.hash.slice(1) : u.pathname; } catch {}
+  } else if (route.startsWith("#")) route = route.slice(1);
+  route = route.split(/[?#]/, 1)[0].trim();
+  if (!route) return null;
+  if (route.startsWith("__ROUTE_") || route === "__NEW__" || route.startsWith("thread:")) return route;
+  const rawSegs = route.replace(/^\/|\/$/g, "").split("/");
+  const segs = rawSegs.filter(Boolean);
+  if (!segs.length) return null;
+  const decode = (s) => { try { return decodeURIComponent(s); } catch { return null; } };
+  const routeKind = (s) => {
+    const low = String(s || "").toLowerCase();
+    if (low === "new" || low === "draft") return "__NEW__";
+    if (low === "settings" || low === "usage" || low === "pair") return `__ROUTE_${low}__`;
+    return null;
+  };
+  if (segs[0] === "_t3_env_") {
+    if (rawSegs.some((s) => !s) || segs.length < 3) return "__ROUTE_invalid__";
+    const env = decode(segs[1]), tid = decode(segs[2]);
+    if (!env || !tid || env === "." || env === ".." || tid === "." || tid === "..") return "__ROUTE_invalid__";
+    if (/^(projects?|workspaces?)$/i.test(env) && ["new", "draft"].includes((segs[3] || "").toLowerCase())) {
+      return segs.length > 5 || (segs[4] && decode(segs[4]) === null) ? "__ROUTE_invalid__" : "__NEW__";
+    }
+    if (["new", "draft"].includes(tid.toLowerCase())) {
+      return segs.length > 4 || (segs[3] && decode(segs[3]) === null) ? "__ROUTE_invalid__" : "__NEW__";
+    }
+    return segs.length !== 3 ? "__ROUTE_invalid__" : (routeKind(tid) || tid);
+  }
+  if (/^\/?(?:_t3_env_\/[^/]+\/)?draft(?:\/|$)/i.test(route) || route === "/new" || route.endsWith("/new")) return "__NEW__";
+  if (segs[0].toLowerCase() === "t3" && /^threads?$/i.test(segs[1] || "") && segs[2]) {
+    const tid = decode(segs[2]);
+    return !tid || tid === "." || tid === ".." ? "__ROUTE_invalid__" : (routeKind(tid) || tid);
+  }
+  if (/^(?:threads?|thread|_chat)$/i.test(segs[0]) && segs[1]) {
+    const tid = decode(segs[1]);
+    return !tid || tid === "." || tid === ".." ? "__ROUTE_invalid__" : (routeKind(tid) || tid);
+  }
+  if (rawSegs.length === 1) return routeKind(segs[0]) || decode(segs[0]) || segs[0];
+  const reserved = new Set(["threads", "thread", "t3", "_chat", "projects", "project", "workspaces", "workspace", "draft", "new", "_t3_env_", "settings", "usage", "pair"]);
+  if (rawSegs.length === 2 && rawSegs.every(Boolean) && !reserved.has(segs[0].toLowerCase())) {
+    const env = decode(segs[0]), tid = decode(segs[1]);
+    if (!env || !tid || env === "." || env === ".." || tid === "." || tid === "..") return "__ROUTE_invalid__";
+    return routeKind(tid) || tid;
+  }
+  for (let i = segs.length - 1; i >= 0; i--) {
+    const seg = decode(segs[i]) || segs[i];
+    const kind = routeKind(seg);
+    if (kind && kind !== "__NEW__") return kind;
+    if (seg.startsWith("thread:") || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return seg;
+  }
+  return null;
+}
+
+const finiteNum = (v, fb = 0) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
+const round1 = (v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
+
+function normalizeThreadStats(raw) {
+  if (!raw || typeof raw !== "object" || raw.ok !== true) return raw;
+  const subagents = Array.isArray(raw.subagents) ? raw.subagents : [];
+  if (raw.tokens && typeof raw.tokens === "object" && raw.cost && typeof raw.cost === "object") {
+    const ctx = raw.context || { used: raw.tokens.contextUsed ?? null, max: raw.tokens.contextMax ?? null, maxSource: raw.tokens.contextMaxSource ?? null };
+    return {
+      ...raw,
+      context: ctx,
+      subagents,
+      tokens: { cacheRead: raw.cache?.cachedTokens ?? 0, cacheWrite: raw.cache?.cacheWriteTokens ?? 0, ...raw.tokens },
+      cost: { mainUsd: raw.cost.mainUsd ?? raw.cost.sessionUsd ?? 0, ...raw.cost },
+    };
+  }
+  const mIn = finiteNum(raw.input), mOut = finiteNum(raw.output), mCached = finiteNum(raw.cached);
+  const mCw = finiteNum(raw.cacheWrite), mUnc = finiteNum(raw.uncached), mReas = finiteNum(raw.reasoning);
+  const sIn = finiteNum(raw.subagentInput), sCached = finiteNum(raw.subagentCached);
+  const sOut = finiteNum(raw.subagentOutput), sReas = finiteNum(raw.subagentReasoning);
+  const mainTotal = mIn + mOut, subagentTokens = sIn + sOut;
+  const total = finiteNum(raw.combinedTokens) || (mainTotal + subagentTokens);
+  const combinedInput = mIn + sIn, combinedCached = mCached + sCached;
+  const mainSessionRate = mIn > 0 ? mCached / mIn : null;
+  const sessionRate = raw.sessionCacheRate ?? (combinedInput > 0 ? combinedCached / combinedInput : null);
+  const mainUsd = finiteNum(raw.usd), subUsd = finiteNum(raw.subagentUsd);
+  const withSubagentsUsd = typeof raw.combinedUsd === "number" && Number.isFinite(raw.combinedUsd) ? raw.combinedUsd : mainUsd + subUsd;
+  const savedUsd = typeof raw.combinedSavedUsd === "number" && Number.isFinite(raw.combinedSavedUsd) ? raw.combinedSavedUsd : finiteNum(raw.savedUsd) + finiteNum(raw.subagentSavedUsd);
+  const ctxUsed = raw.contextUsed ?? null, ctxMax = raw.contextMax ?? null, ctxSrc = raw.contextMaxSource ?? null;
   return {
-    binaryPath: binPath,
-    start: ensureStarted,
-    retire,
-    getReadyInfo: () => (isAlive(activeState) ? activeState.readyInfo : null),
-    isRunning: () => isAlive(activeState),
-    hubRpc,
-    udsCall,
+    ...raw,
+    title: raw.title || "Untitled",
+    projectTitle: raw.projectTitle || (raw.repoPath ? path.basename(raw.repoPath) : ""),
+    telemetrySource: raw.telemetrySource || raw.source || "empty",
+    isRunning: Boolean(raw.isRunning),
+    turnCount: finiteNum(raw.turnCount),
+    stepCount: finiteNum(raw.stepCount),
+    taskRuntime: raw.taskRuntime || { isRunning: Boolean(raw.isRunning), activeSubagentCount: subagents.filter((s) => s?.status === "running").length },
+    context: { used: ctxUsed, max: ctxMax, maxSource: ctxSrc },
+    subagents,
+    tokens: {
+      input: combinedInput, uncached: mUnc + Math.max(0, sIn - sCached), output: mOut + sOut,
+      reasoning: mReas + sReas, cacheRead: combinedCached, cacheWrite: mCw,
+      mainTotal, subagentTokens, total, contextUsed: ctxUsed, contextMax: ctxMax, contextMaxSource: ctxSrc,
+    },
+    cache: {
+      cachedTokens: combinedCached, mainCachedTokens: mCached, withSubagentsCachedTokens: combinedCached,
+      cacheWriteTokens: mCw, displayRate: raw.turnCacheRate ?? sessionRate ?? null,
+      turnRate: raw.turnCacheRate ?? null, lastTurnRate: raw.turnCacheRate ?? null, prevTurnRate: null,
+      lastCallRate: raw.lastCallCacheRate ?? null, sessionRate, mainSessionRate,
+      withSubagentsSessionRate: sessionRate, savedUsd,
+    },
+    speed: {
+      tokPerSec: round1(raw.tokPerSec), byModel: raw.byModelSpeed && typeof raw.byModelSpeed === "object" ? raw.byModelSpeed : {},
+      lastDecodeTps: round1(raw.lastDecodeTps), prevDecodeTps: null, currentTurnEstimateTps: null,
+      e2eTokPerSec: round1(raw.e2eTokPerSec), durationSec: null,
+    },
+    cost: { sessionUsd: mainUsd, mainUsd, subagentUsd: subUsd, subagentCount: finiteNum(raw.subagentCount), withSubagentsUsd, estimated: Boolean(raw.estimated) },
+  };
+}
+
+function matchFallbackRate(rules, model, provider) {
+  const def = { input: 5.4e-6, output: 27e-6, cacheRead: 0.54e-6, cacheWrite: 5.4e-6 };
+  if (!Array.isArray(rules) || !rules.length) return def;
+  const norm = String(model || "").trim().toLowerCase().split("[")[0].trim();
+  const bare = norm.includes("/") ? norm.slice(norm.lastIndexOf("/") + 1) : norm;
+  const prov = String(provider || "").trim().toLowerCase();
+  const toRate = (r) => {
+    const inp = typeof r.input === "number" ? r.input : typeof r.inputPerM === "number" ? r.inputPerM / 1e6 : def.input;
+    const out = typeof r.output === "number" ? r.output : typeof r.outputPerM === "number" ? r.outputPerM / 1e6 : def.output;
+    return { input: inp, output: out, cacheRead: typeof r.cacheRead === "number" ? r.cacheRead : inp * 0.1, cacheWrite: typeof r.cacheWrite === "number" ? r.cacheWrite : inp };
+  };
+  for (const r of rules) {
+    if (!r || typeof r !== "object") continue;
+    const exact = Array.isArray(r.exact) ? r.exact : [];
+    const pats = Array.isArray(r.patterns) ? r.patterns : (typeof r.pattern === "string" ? [r.pattern] : []);
+    if (norm && (exact.some((e) => e === norm || e === bare) || pats.some((p) => p && norm.includes(String(p).toLowerCase())))) return toRate(r);
+  }
+  for (const r of rules) {
+    if (prov && Array.isArray(r?.providers) && r.providers.includes(prov)) return toRate(r);
+  }
+  return def;
+}
+
+function extractFallbackRepoPath(fallbackCwd) {
+  if (typeof fallbackCwd === "string" && fallbackCwd.trim()) return fallbackCwd.trim();
+  if (fallbackCwd && typeof fallbackCwd === "object") {
+    for (const key of ["repoPath", "cwd", "projectRoot", "workspaceRoot"]) {
+      if (typeof fallbackCwd[key] === "string" && fallbackCwd[key].trim()) {
+        return fallbackCwd[key].trim();
+      }
+    }
+  }
+  return null;
+}
+
+function createRustHostBackend(options = {}) {
+  const hudConfig = require("./hud-config.cjs");
+  const pluginDir = path.resolve(options.pluginDir || process.env.T3_HUD_DIR || path.join(os.homedir(), ".t3", "hud-plugin"));
+  const runDir = path.resolve(options.runDir || path.join(pluginDir, "run"));
+  const watchPid = Number(options.watchPid || process.env.T3_WATCH_PID || 0);
+  let bridge = null;
+  let cachedFallbackRateRules = null;
+
+  function resolveDaemonRunDir() {
+    if (options.daemonRunDir) return path.resolve(options.daemonRunDir);
+    if (process.env.T3_HUB_RUST_RUN_DIR && process.env.T3_HUB_RUST_RUN_DIR.trim()) {
+      return path.resolve(process.env.T3_HUB_RUST_RUN_DIR.trim());
+    }
+    const tag = watchPid > 0 ? `rust-host-${watchPid}` : `rust-host-p${process.pid}`;
+    const preferred = path.join(runDir, tag);
+    if (Buffer.byteLength(path.join(preferred, "hubd.sock"), "utf8") <= 100) return preferred;
+    const digest = crypto.createHash("sha256").update(`${runDir}\0${tag}`).digest("hex").slice(0, 16);
+    return path.join("/tmp", `t3rh-${digest}`);
+  }
+
+  function ensureBridge() {
+    if (bridge) return bridge;
+    const binPath = resolveRustBinaryPath({ binaryPath: options.binaryPath || process.env.T3_HUB_RUST_BIN });
+    if (!binPath) return null;
+    const daemonRunDir = resolveDaemonRunDir();
+    const builtinPluginsDir = [
+      path.join(pluginDir, "plugins"),
+      path.resolve(__dirname, "..", "plugins"),
+    ].find((dir) => {
+      try { return fs.statSync(dir).isDirectory(); } catch { return false; }
+    });
+    bridge = createRustDaemonBridge({
+      binaryPath: binPath,
+      hubDir: options.hubDir || process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub"),
+      runDir: daemonRunDir,
+      socketPath: path.join(daemonRunDir, "hubd.sock"),
+      vaultDir: options.vaultDir || process.env.T3_MEMORY_VAULT_DIR || process.env.T3_HUB_MEMORY_DIR,
+      builtinPluginsDir,
+      embedUrl: options.embedUrl || process.env.T3_EMBED_URL,
+    });
+    return bridge;
+  }
+
+  async function hubCall(action, payload = {}) {
+    const active = ensureBridge();
+    if (!active) {
+      return { ok: false, code: "RUST_DAEMON_UNAVAILABLE", error: "t3-hub Rust binary not found" };
+    }
+    const out = await active.hubRpc(action, sanitizeHostPayload(payload));
+    if (out?.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN") {
+      return { ...out, outcomeUnknown: true };
+    }
+    return out;
+  }
+
+  async function getFallbackRateRules() {
+    if (Array.isArray(cachedFallbackRateRules)) return cachedFallbackRateRules;
+    try {
+      const res = await hubCall("hud:modelRates", {});
+      if (res?.ok && Array.isArray(res.fallbackModelRateRules)) {
+        cachedFallbackRateRules = res.fallbackModelRateRules;
+        return cachedFallbackRateRules;
+      }
+    } catch {}
+    return null;
+  }
+
+  async function getThreadStats(threadHint) {
+    const parsedHint = extractHintThreadId(threadHint);
+    if (parsedHint && parsedHint.startsWith("__ROUTE_")) return { ok: false, nonThreadRoute: parsedHint };
+    if (parsedHint === "__NEW__") return { ok: false, nonThreadRoute: "new" };
+    return normalizeThreadStats(await hubCall("telemetry:thread", parsedHint ? { threadId: parsedHint } : {}));
+  }
+
+  async function resolveRepoPath(threadHint, fallbackCwd) {
+    const direct = extractFallbackRepoPath(fallbackCwd);
+    if (direct) return direct;
+    try {
+      const stats = await getThreadStats(threadHint);
+      if (stats?.ok && typeof stats.repoPath === "string" && stats.repoPath.trim()) {
+        return stats.repoPath.trim();
+      }
+    } catch {}
+    return null;
+  }
+
+  async function getGitGraph(threadHint, maxCommits = 120, fallbackCwd = null) {
+    if (threadHint === "__HUB_RPC__") return hubCall(maxCommits, fallbackCwd || {});
+    const repoPath = await resolveRepoPath(threadHint, fallbackCwd);
+    if (!repoPath) return { ok: false, error: "repoPath unavailable" };
+    const limit = Number.isFinite(Number(maxCommits)) ? Number(maxCommits) : 120;
+    return hubCall("git:graph", { repoPath, maxCommits: limit });
+  }
+
+  async function getCommitDetail(threadHint, commitHash, fallbackCwd = null) {
+    const sha = String(commitHash || "").trim();
+    if (!/^[0-9a-f]{6,40}$/i.test(sha)) return { ok: false, error: "非法 Commit SHA" };
+    const repoPath = await resolveRepoPath(threadHint, fallbackCwd);
+    if (!repoPath) return { ok: false, error: "repoPath unavailable" };
+    return hubCall("git:commitDetail", { repoPath, commitSha: sha });
+  }
+
+  async function priceRemoteProjection(payload) {
+    if (!payload || typeof payload !== "object") return { ok: false, error: "Invalid remote payload" };
+    const rules = await getFallbackRateRules();
+    const turns = Array.isArray(payload.turns) ? payload.turns : [];
+    let unc = 0, cr = 0, cw = 0, out = 0, reas = 0, usd = 0, saved = 0, pricedTurns = 0;
+    let wallOut = 0, wallSec = 0, lastTps = null, turnCacheRate = null, lastModel = payload.model || null, lastProv = payload.provider || null;
+    for (const t of turns) {
+      const u = t?.usage;
+      turnCacheRate = null; lastTps = null;
+      const drv = t?.driver || t?.providerInstanceId || t?.provider || payload.provider || "unknown";
+      const mdl = (Array.isArray(u?.models) && u.models[0]) || t?.model || payload.model || null;
+      lastProv = drv; lastModel = mdl;
+      if (!u || typeof u.inputTokens !== "number" || u.usageStatus === "unavailable") continue;
+      let inp = Math.max(0, u.inputTokens || 0);
+      const tCr = Math.max(0, u.cachedInputTokens || 0), tCw = Math.max(0, u.cacheCreationTokens || 0);
+      if (drv === "antigravity" && inp >= tCr * 2) inp -= tCr;
+      if (inp > 0 && Number.isFinite(u.cachedInputTokens)) turnCacheRate = Math.min(inp, tCr) / inp;
+      const tUnc = Math.max(0, inp - tCr - tCw), tOut = Math.max(0, u.outputTokens || 0);
+      const rate = matchFallbackRate(rules, mdl, drv);
+      unc += tUnc; cr += tCr; cw += tCw; out += tOut; reas += Math.min(tOut, Math.max(0, u.reasoningTokens || 0));
+      usd += tUnc * rate.input + tCr * rate.cacheRead + tCw * rate.cacheWrite + tOut * rate.output;
+      saved += tCr * Math.max(0, rate.input - rate.cacheRead);
+      pricedTurns++;
+      if (Number.isFinite(t.startedMs) && Number.isFinite(t.completedMs) && t.completedMs > t.startedMs + 50 && tOut > 0) {
+        const sec = (t.completedMs - t.startedMs) / 1000;
+        wallOut += tOut; wallSec += sec; lastTps = tOut / sec;
+      }
+    }
+    let promptTotal = unc + cr + cw, estimated = false;
+    const ctxUsed = payload.contextUsage?.usedTokens ?? (pricedTurns > 0 ? promptTotal + out : null);
+    const ctxMax = Number.isFinite(payload.contextUsage?.maxTokens) && payload.contextUsage.maxTokens > 0 ? payload.contextUsage.maxTokens : null;
+    if (pricedTurns === 0 && Number.isFinite(ctxUsed) && ctxUsed > 0) {
+      const r = matchFallbackRate(rules, lastModel, lastProv);
+      promptTotal = unc = ctxUsed; usd = ctxUsed * r.input; estimated = true;
+    }
+    const tps = wallSec > 0.2 ? wallOut / wallSec : lastTps;
+    return normalizeThreadStats({
+      ok: true, threadId: payload.threadId || null, title: payload.title || "Untitled",
+      projectTitle: payload.projectTitle || "", repoPath: payload.cwd || payload.repoPath || null,
+      branch: payload.branch || null, provider: lastProv, model: lastModel, source: "remote-projection",
+      environmentId: payload.environmentId || null, isRunning: Boolean(payload.isRunning),
+      turnCount: turns.length, stepCount: pricedTurns, uncached: unc, cached: cr, cacheWrite: cw,
+      input: promptTotal, output: out, reasoning: reas, usd, savedUsd: saved,
+      sessionCacheRate: promptTotal > 0 ? cr / promptTotal : null, turnCacheRate, lastCallCacheRate: turnCacheRate,
+      tokPerSec: tps, lastDecodeTps: lastTps, e2eTokPerSec: tps, byModelSpeed: {},
+      contextUsed: ctxUsed, contextMax: ctxMax, contextMaxSource: ctxMax != null ? "reported" : null,
+      subagentCount: 0, subagentUsd: 0, subagentSavedUsd: 0, combinedUsd: usd, combinedSavedUsd: saved,
+      combinedTokens: promptTotal + out, subagents: [], estimated,
+      ...(Array.isArray(rules) ? { fallbackModelRateRules: rules } : {}),
+    });
+  }
+
+  async function getRemoteGitGraph(bundle) {
+    const b = bundle && typeof bundle === "object" ? { ...bundle } : {};
+    if (b.branchCommits && !Array.isArray(b.branchCommits) && Array.isArray(b.branchCommits.commits)) {
+      b.branchCommits = b.branchCommits.commits;
+    }
+    return hubCall("git:remoteGraph", b);
+  }
+
+  async function getRemoteCommitDetail(req) {
+    return hubCall("git:remoteCommitDetail", req && typeof req === "object" ? req : {});
+  }
+
+  async function getConfig() {
+    const fallbackModelRateRules = await getFallbackRateRules();
+    return hudConfig.getConfig({ pluginDir, fallbackModelRateRules });
+  }
+
+  async function setConfig(patch) {
+    const fallbackModelRateRules = await getFallbackRateRules();
+    return hudConfig.setConfig(patch, { pluginDir, fallbackModelRateRules });
+  }
+
+  async function dispose() {
+    cachedFallbackRateRules = null;
+    const current = bridge;
+    bridge = null;
+    if (current && typeof current.dispose === "function") {
+      await Promise.resolve(current.dispose()).catch(() => {});
+    }
+  }
+
+  async function reload() {
+    await dispose();
+    return true;
+  }
+
+  return {
+    getThreadStats,
+    priceRemoteProjection,
+    getGitGraph,
+    getCommitDetail,
+    getRemoteGitGraph,
+    getRemoteCommitDetail,
+    getConfig,
+    setConfig,
+    hubCall,
     reload,
     dispose,
   };
@@ -527,5 +621,8 @@ function createRustDaemonBridge(options = {}) {
 module.exports = {
   isRustDaemonEnabled,
   resolveRustBinaryPath,
+  extractHintThreadId,
+  normalizeThreadStats,
   createRustDaemonBridge,
+  createRustHostBackend,
 };

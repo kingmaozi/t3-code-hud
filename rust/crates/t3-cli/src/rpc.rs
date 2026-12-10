@@ -563,13 +563,15 @@ pub fn run_memory_oneshot(
     let mut revision_id: Option<String> = None;
     let mut target_version: Option<u64> = None;
     let mut auto_evolve = true;
+    let mut dry_run = false;
+    let mut reject_protected_supersedes = false;
 
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         match arg {
-            "--project-root" => {
-                project_root = Some(next_flag_val(args, &mut i, "--project-root")?);
+            "--project-root" | "--project" => {
+                project_root = Some(next_flag_val(args, &mut i, arg)?);
             }
             "--project-slug" => {
                 project_slug = Some(next_flag_val(args, &mut i, "--project-slug")?);
@@ -589,8 +591,8 @@ pub fn run_memory_oneshot(
             "--id" => {
                 id = Some(next_flag_val(args, &mut i, "--id")?);
             }
-            "--supersedes-id" => {
-                supersedes_id = Some(next_flag_val(args, &mut i, "--supersedes-id")?);
+            "--supersedes-id" | "--supersedes" => {
+                supersedes_id = Some(next_flag_val(args, &mut i, arg)?);
             }
             "--title" => {
                 title = Some(next_flag_val(args, &mut i, "--title")?);
@@ -607,6 +609,19 @@ pub fn run_memory_oneshot(
             "--tag" => {
                 tags.push(next_flag_val(args, &mut i, "--tag")?);
             }
+            "--tags" => {
+                let raw = next_flag_val(args, &mut i, "--tags")?;
+                for t in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    tags.push(t.to_owned());
+                }
+            }
+            "--dry-run" => {
+                dry_run = true;
+            }
+            "--reject-protected-supersedes" => {
+                reject_protected_supersedes = true;
+            }
+            "--json" => {}
             "--limit" => {
                 let raw = next_flag_val(args, &mut i, "--limit")?;
                 limit = Some(
@@ -725,7 +740,20 @@ pub fn run_memory_oneshot(
             if let Some(v) = supersedes_id {
                 params.insert("supersedesId".to_owned(), Value::String(v));
             }
+            if reject_protected_supersedes {
+                params.insert("rejectProtectedSupersedes".to_owned(), Value::Bool(true));
+            }
             dispatch_rpc_method(vault, "saveMemory", &Value::Object(params))
+        }
+        "consolidate" => {
+            params.insert("dryRun".to_owned(), Value::Bool(dry_run));
+            if let Some(v) = scope {
+                params.insert("scope".to_owned(), Value::String(v));
+            }
+            if let Some(v) = scope_filter {
+                params.insert("scopeFilter".to_owned(), Value::String(v));
+            }
+            dispatch_rpc_method(vault, "consolidateMemories", &Value::Object(params))
         }
         "overview" => dispatch_rpc_method(vault, "getOverview", &Value::Object(params)),
         "health" => {

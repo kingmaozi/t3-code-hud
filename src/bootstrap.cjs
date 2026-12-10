@@ -1,22 +1,24 @@
 "use strict";
 
-const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { checkHud } = require("./hud-health.cjs");
-const { acquireExclusiveLock } = require("./hud-runtime.cjs");
 const {
+  acquireExclusiveLock,
   buildTelemetryLaunch,
-  createTelemetryGuard,
+  ensurePrivateDir,
+  isPidAlive,
   optOutFlags,
-  observeProcessTelemetry,
   processStart,
+  readRegularFileNoFollow,
+  reconcileTelemetryOptOut,
   recordTelemetryLaunch,
-} = require("./hub-telemetry-guard.cjs");
+  resolveNodeRuntime,
+  writeFileAtomicNoFollow,
+} = require("./hud-runtime.cjs");
 
-const O_NOFOLLOW = fs.constants.O_NOFOLLOW || 0;
 const MAX_STDERR_BUF = 16 * 1024;
 const MAX_LOG_BYTES = 64 * 1024;
 const KEEP_LOG_BYTES = 32 * 1024;
@@ -84,63 +86,16 @@ function resolveBootTimeoutMs() {
 }
 const BOOT_TIMEOUT_MS = resolveBootTimeoutMs();
 
-function isPidAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
 function ensureRunDirSafe() {
-  let st = null;
-  try { st = fs.lstatSync(RUN_DIR); } catch (err) {
-    if (err?.code !== "ENOENT") throw err;
-  }
-  if (st && (st.isSymbolicLink() || !st.isDirectory())) {
-    throw new Error("HUD run directory is a symlink or non-directory");
-  }
-  fs.mkdirSync(RUN_DIR, { recursive: true, mode: 0o700 });
-  if (fs.lstatSync(RUN_DIR).isSymbolicLink()) {
-    throw new Error("HUD run directory is a symlink");
-  }
-  try { fs.chmodSync(RUN_DIR, 0o700); } catch {}
+  ensurePrivateDir(RUN_DIR);
 }
 
 function readRegularNoFollow(filePath) {
-  let fd = null;
-  try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | O_NOFOLLOW);
-    if (!fs.fstatSync(fd).isFile()) return null;
-    return fs.readFileSync(fd, "utf8");
-  } catch {
-    return null;
-  } finally {
-    if (fd !== null) {
-      try { fs.closeSync(fd); } catch {}
-    }
-  }
+  try { return readRegularFileNoFollow(filePath); } catch { return null; }
 }
 
 function writePrivateAtomic(filePath, content) {
-  ensureRunDirSafe();
-  let existing = null;
-  try { existing = fs.lstatSync(filePath); } catch (err) {
-    if (err?.code !== "ENOENT") throw err;
-  }
-  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
-    throw new Error(`Refusing unsafe target file: ${filePath}`);
-  }
-  const temp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(temp, content, { flag: "wx", mode: 0o600 });
-    try { fs.chmodSync(temp, 0o600); } catch {}
-    fs.renameSync(temp, filePath);
-  } finally {
-    try { fs.unlinkSync(temp); } catch {}
-  }
+  writeFileAtomicNoFollow(filePath, content, { mode: 0o600 });
 }
 
 function sanitizeDiagnostic(text) {
@@ -178,16 +133,8 @@ function appendBootstrapFailureLog(reason, targetPid) {
 
 function resolveHostNodeRuntime() {
   try {
-    const guardian = require("./update-guardian.cjs");
-    if (guardian && typeof guardian.resolveNodeRuntime === "function") {
-      return guardian.resolveNodeRuntime({ appBundle: resolved.appBundle });
-    }
-  } catch {}
-  try {
-    const runtime = require("./hud-runtime.cjs");
-    if (runtime && typeof runtime.resolveNodeRuntime === "function") {
-      return runtime.resolveNodeRuntime({ appBundle: resolved.appBundle });
-    }
+    const runtime = resolveNodeRuntime({ appBundle: resolved.appBundle });
+    if (runtime) return runtime;
   } catch {}
   return { bin: process.execPath, useRunAsNode: Boolean(process.versions?.electron) };
 }
@@ -218,8 +165,8 @@ childEnv.PATH = [...new Set([
 ].filter(Boolean))].join(path.delimiter);
 
 const extraArgs = process.argv.slice(2);
-try { createTelemetryGuard({ pluginDir: TELEMETRY_PLUGIN_DIR }).reconcileProfile(); }
-catch { console.error("[t3-hud] Could not sync the product telemetry setting to the shell profile"); }
+try { reconcileTelemetryOptOut(TELEMETRY_PLUGIN_DIR); }
+catch { console.error("[t3-hud] Could not sync the product telemetry setting"); }
 const telemetryLaunch = buildTelemetryLaunch(childEnv, TELEMETRY_PLUGIN_DIR);
 
 const launchFlag = transport === "inspect" ? "--inspect=127.0.0.1:0" : "--remote-debugging-port=0";
@@ -302,8 +249,8 @@ async function confirmReady() {
     finish(1, `marker_write_failed:${err.message}`);
     return;
   }
-  if (!observedTelemetry && transport === "cdp" && typeof observeProcessTelemetry === "function") {
-    try { observedTelemetry = observeProcessTelemetry(child.pid, { expectedExecPath: resolved.binPath }); } catch {}
+  if (!observedTelemetry && transport === "cdp") {
+    observedTelemetry = { pid: child.pid, ...optOutFlags(telemetryLaunch.env) };
   }
   try {
     recordTelemetryLaunch(RUN_DIR, child.pid, childStarted, telemetryLaunch, observedTelemetry);
@@ -314,9 +261,6 @@ async function confirmReady() {
 }
 
 function launchCdpHost(cdpUrl) {
-  if (typeof observeProcessTelemetry === "function") {
-    try { observedTelemetry = observeProcessTelemetry(child.pid, { expectedExecPath: resolved.binPath }); } catch {}
-  }
   const runtime = resolveHostNodeRuntime();
   if (!runtime || !runtime.bin) {
     console.error("[t3-hud] No capable Node runtime available for CDP host (requires node:sqlite and WebSocket)");

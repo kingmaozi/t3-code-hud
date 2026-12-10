@@ -3,6 +3,9 @@
 //! Aligns with `buildSwimlanes`, `parseRefs`, `getGitGraph`, `analyzeCommitDiff`,
 //! and `getBranchDiffDetail` in `src/backend.cjs`.
 
+pub use crate::git_detail::{CommitDetailResponse, get_commit_detail, is_valid_commit_sha};
+pub use crate::git_remote::{build_remote_commit_detail, build_remote_git_graph};
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -1446,7 +1449,7 @@ pub fn analyze_commit_diff(files: &[NumstatFile], raw_diff: &str) -> DiffAnalysi
     }
 }
 
-fn verify_git_repo(repo_path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn verify_git_repo(repo_path: &Path) -> Result<PathBuf, String> {
     let meta = fs::metadata(repo_path).map_err(|_| "当前会话未关联本地 Git 仓库目录".to_owned())?;
     if !meta.is_dir() {
         return Err("当前会话未关联本地 Git 仓库目录".to_owned());
@@ -1519,7 +1522,7 @@ pub fn run_git_bounded(
     run_command_bounded(cmd, timeout, max_stdout_bytes, max_stderr_bytes)
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     run_git_bounded(
         cwd,
         args,
@@ -1793,7 +1796,7 @@ fn parse_git_log_records(stdout: &str, stats_degraded: bool) -> Vec<GitCommit> {
     commits
 }
 
-fn truncate_patch_chars(raw: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_patch_chars(raw: &str, max_chars: usize) -> String {
     let mut iter = raw.char_indices();
     if let Some((byte_idx, _)) = iter.nth(max_chars) {
         let mut out = String::with_capacity(byte_idx + 32);

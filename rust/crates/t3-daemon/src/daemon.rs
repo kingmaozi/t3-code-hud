@@ -6,6 +6,7 @@ use crate::auth::{OriginPolicy, generate_token};
 use crate::http_server::{HttpServerHandle, OriginChangedCallback};
 use crate::router::{DaemonRuntimeMeta, HubRouter, HubRouterServices};
 use crate::uds_server::UdsServerHandle;
+use crate::updater_runtime::DaemonUpdaterRuntime;
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
@@ -19,7 +20,7 @@ use t3_control::{
     DevinQuotaConfig, DevinQuotaReader, ExternalQuotaAggregator, GuardianConfig, GuardianManager,
     HudUpdater, HudUpdaterConfig, NativeProcessEnvInspector, OpencodeGoQuotaConfig,
     OpencodeGoQuotaReader, SystemAgyCommandRunner, SystemLaunchd, TaskBoard, TaskBoardConfig,
-    TelemetryGuardConfig, TelemetryGuardService, UnavailableUpdaterRuntime, read_t3_environment_id,
+    TelemetryGuardConfig, TelemetryGuardService, read_t3_environment_id,
 };
 use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result, normalize_project_root};
 use t3_memory::{
@@ -278,7 +279,11 @@ impl HubDaemon {
             telemetry_guard,
             guardian,
             hud_updater,
-            updater_runtime: Arc::new(UnavailableUpdaterRuntime),
+            updater_runtime: Arc::new(DaemonUpdaterRuntime::new(
+                config.plugin_dir.clone(),
+                config.watch_pid,
+                Arc::clone(&meta),
+            )),
             home_dir: config.home_dir.clone(),
             hub_dir: config.hub_dir.clone(),
             plugin_dir: config.plugin_dir.clone(),

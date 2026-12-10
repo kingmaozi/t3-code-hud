@@ -3,10 +3,12 @@
 
 pub mod assets;
 pub mod auth;
+pub mod context;
 pub mod daemon;
 pub mod http_server;
 pub mod router;
 pub mod uds_server;
+pub mod updater_runtime;
 
 pub use assets::{
     AssembleExportOptions, EmbeddedAssetInfo, ExportedAssetsReport, embedded_assets_summary,
@@ -17,6 +19,7 @@ pub use auth::{
     EXACT_T3_ORIGINS, OriginPolicy, TOKEN_HEX_LEN, constant_time_eq, generate_token,
     normalize_desktop_origin, normalize_loopback_origin, verify_token,
 };
+pub use context::{HubContextDeps, resolve_hub_context};
 pub use daemon::{
     DaemonConfig, DaemonHandle, HubDaemon, install_signal_handlers, is_pid_alive,
     signal_shutdown_requested,
@@ -27,10 +30,12 @@ pub use http_server::{
     MAX_TRAILER_BYTES, OriginChangedCallback, SSE_HEARTBEAT_INTERVAL,
 };
 pub use router::{
-    DaemonRuntimeMeta, GuardianDispatch, HubRouter, HubRouterServices, QuotaDispatch,
-    TelemetryGuardDispatch, UpdaterDispatch, is_retired_domain, sanitize_payload,
+    DaemonRuntimeMeta, FolderOpener, GuardianDispatch, HubRouter, HubRouterServices,
+    MockFolderOpener, QuotaDispatch, SystemFolderOpener, TelemetryGuardDispatch, UpdaterDispatch,
+    is_retired_domain, sanitize_payload,
 };
 pub use uds_server::{
     MAX_UDS_LINE_BYTES, MAX_UDS_WORKERS, UDS_READ_TIMEOUT, UDS_SHUTDOWN_DRAIN_TIMEOUT,
     UDS_WRITE_TIMEOUT, UdsServerHandle, uds_call,
 };
+pub use updater_runtime::DaemonUpdaterRuntime;

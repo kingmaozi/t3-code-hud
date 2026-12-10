@@ -384,10 +384,12 @@ name = "t3-daemon"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rusqlite",
  "serde",
  "serde_json",
  "t3-control",
  "t3-core",
+ "t3-mcp",
  "t3-memory",
  "t3-plugin-host",
  "t3-protocol",

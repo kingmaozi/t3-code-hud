@@ -59,6 +59,29 @@ pub trait EmbedProvider: Send + Sync {
 
     /// Probes active embedding model health, returning `None` when unavailable.
     fn health(&self) -> Option<EmbedHealth>;
+
+    /// Returns raw health metadata JSON from the already-running embedding service.
+    fn probe_health_raw(&self) -> T3Result<Value> {
+        let Some(h) = self.health() else {
+            return Err(T3Error::Other("service_unavailable".to_owned()));
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "modelId": h.model_id,
+            "dim": h.dim,
+        }))
+    }
+
+    /// Requests the already-running embedding service to trim its memory cache (`POST /trim`).
+    fn trim_cache(&self) -> T3Result<Value> {
+        Err(T3Error::Other("embedding service unavailable".to_owned()))
+    }
+
+    /// Requests an in-process model switch on the already-running embedding service
+    /// (`POST /admin/switch-model`). Never spawns or restarts processes.
+    fn hot_switch_model(&self, _model_id: &str, _use_mirror: bool) -> T3Result<Value> {
+        Err(T3Error::Other("embedding service unavailable".to_owned()))
+    }
 }
 
 /// Offline / disabled embedding provider that gracefully degrades to lexical search.
@@ -1062,6 +1085,67 @@ impl EmbedProvider for LoopbackHttpEmbedClient {
         }
 
         None
+    }
+
+    fn probe_health_raw(&self) -> T3Result<Value> {
+        let health_path = if self.health_endpoint.embed_path != self.endpoint.embed_path {
+            self.health_endpoint.embed_path.as_str()
+        } else {
+            self.health_endpoint.health_path.as_str()
+        };
+
+        if let Ok(resp) = self.send_http(&self.health_endpoint, "GET", health_path, None, 1)
+            && (200..300).contains(&resp.status)
+            && let Ok(val) = serde_json::from_slice::<Value>(&resp.body)
+            && val.is_object()
+        {
+            return Ok(val);
+        }
+
+        if let Ok(resp) = self.send_http(&self.endpoint, "GET", &self.endpoint.models_path, None, 1)
+            && (200..300).contains(&resp.status)
+            && let Ok(val) = serde_json::from_slice::<Value>(&resp.body)
+            && let Some(parsed) = parse_models_json(&val)
+        {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "modelId": parsed.model_id,
+                "dim": parsed.dim,
+            }));
+        }
+
+        Err(T3Error::Other("service_unavailable".to_owned()))
+    }
+
+    fn trim_cache(&self) -> T3Result<Value> {
+        let trim_path = derive_sibling_path(&self.endpoint.embed_path, "/trim");
+        let resp = self.send_http(&self.endpoint, "POST", &trim_path, Some(b"{}"), 1)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(T3Error::Protocol(format!(
+                "embedding trim endpoint returned HTTP {}",
+                resp.status
+            )));
+        }
+        serde_json::from_slice::<Value>(&resp.body)
+            .map_err(|e| T3Error::Protocol(format!("invalid trim JSON response: {e}")))
+    }
+
+    fn hot_switch_model(&self, model_id: &str, use_mirror: bool) -> T3Result<Value> {
+        let switch_path = derive_sibling_path(&self.endpoint.embed_path, "/admin/switch-model");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "modelId": model_id,
+            "useMirror": use_mirror,
+        }))
+        .map_err(|e| T3Error::Protocol(format!("failed to encode switch request: {e}")))?;
+        let resp = self.send_http(&self.endpoint, "POST", &switch_path, Some(&body), 1)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(T3Error::Protocol(format!(
+                "embedding switch endpoint returned HTTP {}",
+                resp.status
+            )));
+        }
+        serde_json::from_slice::<Value>(&resp.body)
+            .map_err(|e| T3Error::Protocol(format!("invalid switch JSON response: {e}")))
     }
 }
 

@@ -252,21 +252,51 @@ DEST_DIR="$HOME/.t3/hud-plugin"
 BIN_DIR="$HOME/.t3/bin"
 RUN_DIR="$DEST_DIR/run"
 CONFIG_FILE="$DEST_DIR/config.json"
-RUST_BIN_SOURCE="${T3_HUB_RUST_BIN:-$SCRIPT_DIR/rust/target/release/t3-hub}"
-if [[ -f "$RUST_BIN_SOURCE" && -x "$RUST_BIN_SOURCE" ]]; then
-  if [[ -L "$HOME/.t3" || -L "$BIN_DIR" ]]; then
-    echo "[t3-hud] Refusing native t3-hub installation through a symbolic link at $HOME/.t3 or $BIN_DIR." >&2
+
+verify_rust_hub_binary() {
+  local cand="$1"
+  [[ -n "$cand" && -f "$cand" && -x "$cand" ]] || return 1
+  run_js_runner -e '
+    const { spawnSync } = require("node:child_process");
+    const r = spawnSync(process.argv[1], ["version"], { encoding: "utf8", timeout: 5000 });
+    if (r.error || r.status !== 0) process.exit(1);
+    const v = JSON.parse((r.stdout || "").trim());
+    if (!v || v.ok !== true || v.binary !== "t3-hub") process.exit(1);
+    const caps = v.capabilities || {};
+    if (caps.rustMemory !== true || caps.rustDaemon !== true) process.exit(1);
+  ' "$cand" >/dev/null 2>&1
+}
+
+RUST_BIN_SOURCE=""
+if [[ -n "${T3_HUB_RUST_BIN:-}" ]]; then
+  if verify_rust_hub_binary "$T3_HUB_RUST_BIN"; then
+    RUST_BIN_SOURCE="$T3_HUB_RUST_BIN"
+  else
+    echo "[t3-hud] T3_HUB_RUST_BIN is missing, not executable, or failed capability check (rustMemory/rustDaemon): $T3_HUB_RUST_BIN" >&2
+    echo "[t3-hud] Build it with: cargo build --release --manifest-path rust/Cargo.toml -p t3-cli" >&2
     exit 1
   fi
-  if ! command -v python3 >/dev/null 2>&1; then
-    echo "[t3-hud] python3 is required to install the native t3-hub binary safely." >&2
-    exit 1
-  fi
-elif [[ -n "${T3_HUB_RUST_BIN:-}" ]]; then
-  echo "[t3-hud] T3_HUB_RUST_BIN is not an executable file: $RUST_BIN_SOURCE" >&2
-  exit 1
 else
-  RUST_BIN_SOURCE=""
+  for rust_cand in "$SCRIPT_DIR/rust/target/release/t3-hub" "$BIN_DIR/t3-hub"; do
+    if verify_rust_hub_binary "$rust_cand"; then
+      RUST_BIN_SOURCE="$rust_cand"
+      break
+    fi
+  done
+  if [[ -z "$RUST_BIN_SOURCE" ]]; then
+    echo "[t3-hud] Missing or invalid native t3-hub binary (checked $SCRIPT_DIR/rust/target/release/t3-hub and $BIN_DIR/t3-hub)." >&2
+    echo "[t3-hud] Build it first: cargo build --release --manifest-path rust/Cargo.toml -p t3-cli" >&2
+    echo "[t3-hud] Or set T3_HUB_RUST_BIN=/path/to/t3-hub and re-run bash install.sh." >&2
+    exit 1
+  fi
+fi
+if [[ -L "$HOME/.t3" || -L "$BIN_DIR" ]]; then
+  echo "[t3-hud] Refusing native t3-hub installation through a symbolic link at $HOME/.t3 or $BIN_DIR." >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[t3-hud] python3 is required to install the native t3-hub binary safely." >&2
+  exit 1
 fi
 acquire_install_lock
 check_update_lock
@@ -300,56 +330,25 @@ stage_add_file() {
   printf '%s\n' "$rel_path" >> "$STAGE_REL_LIST"
 }
 
-# Stage all required core .cjs / .js modules unconditionally (never skip existing old copies)
+# Stage all required core .cjs / .js / .py modules unconditionally (Rust single-track host)
 CORE_SRC_MODULES=(
-  backend.cjs
-  main-hook.cjs
-  hud-cdp-host.cjs
-  hud-runtime.cjs
-  preload-bridge.cjs
   bootstrap.cjs
+  main-hook.cjs
+  preload-bridge.cjs
+  hud-cdp-host.cjs
+  hub-bridge.cjs
+  rust-daemon-bridge.cjs
+  hud-runtime.cjs
+  hud-config.cjs
   hud-health.cjs
   hud-release.cjs
-  hud-config.cjs
-  hub-telemetry-guard.cjs
-  hub-host-settings.cjs
-  hub-host-rules.cjs
-  hub-model-rates.cjs
-  hub-plugin-host.cjs
-  hub-update.cjs
-  hub-plugins.cjs
-  hub-hooks.cjs
-  hub-bridge.cjs
-  hub-subagents.cjs
-  hub-skills.cjs
-  hub-memory-access.cjs
-  hub-memory-connections.cjs
-  hub-memory-project-context.cjs
-  hub-provider-resources.cjs
-  hub-devin-quota.cjs
-  hub-agy-quota.cjs
-  update-guardian.cjs
-  mcp-router.cjs
-  memory-vault.cjs
   rust-memory-bridge.cjs
-  rust-daemon-bridge.cjs
-  embed-manager.cjs
-  hub-task-board.cjs
-  hub-artifact-access.cjs
-  hub-dream-scheduler.cjs
+  renderer-ui.js
   hub-drawer-ui.js
+  embed-server.py
 )
 for f in "${CORE_SRC_MODULES[@]}"; do
   stage_add_file "$SCRIPT_DIR/src/$f" "$f"
-done
-
-# Stage any additional src/*.cjs and src/*.py files not already listed above
-for src_extra in "$SCRIPT_DIR/src/"*.cjs "$SCRIPT_DIR/src/"*.py; do
-  [[ -f "$src_extra" ]] || continue
-  extra_base="$(basename "$src_extra")"
-  if ! grep -Fxq "$extra_base" "$STAGE_REL_LIST"; then
-    stage_add_file "$src_extra" "$extra_base"
-  fi
 done
 
 # Stage official bundled plugins (plugins/t3-hub-memory/) — mandatory
@@ -1514,7 +1513,7 @@ fi
 
 mkdir -p "$DEST_DIR"
 if [[ -n "$JS_RUNNER" && -x "$JS_RUNNER" ]]; then
-  run_js_runner -e '
+  T3_HUB_RUST_BIN="$RUST_BIN_SOURCE" run_js_runner -e '
     const path = require("node:path");
     const [cfgFile, defLang, explicitLang] = process.argv.slice(1);
     const { updateHudLanguage } = require(path.resolve(path.dirname(cfgFile), "hud-config.cjs"));
@@ -1526,10 +1525,10 @@ if [[ -n "$JS_RUNNER" && -x "$JS_RUNNER" ]]; then
     updateHudLanguage(cfgFile, patch);
     const pluginDir = path.dirname(cfgFile);
     try {
-      const { createTelemetryGuard } = require(path.resolve(pluginDir, "hub-telemetry-guard.cjs"));
-      createTelemetryGuard({ pluginDir }).reconcileProfile();
-    } catch {
-      console.warn("[t3-hud] Could not sync the product telemetry setting to the shell profile");
+      const { reconcileTelemetryOptOut } = require(path.resolve(pluginDir, "hud-runtime.cjs"));
+      reconcileTelemetryOptOut(pluginDir, { homeDir: process.env.HOME, binaryPath: process.env.T3_HUB_RUST_BIN });
+    } catch (err) {
+      console.warn("[t3-hud] Could not reconcile the product telemetry setting:", err?.message || err);
     }
   ' "$CONFIG_FILE" "$INSTALL_LANG" "$LANG_ARG"
 elif [[ ! -f "$CONFIG_FILE" ]]; then
@@ -1548,9 +1547,8 @@ fi
 mkdir -p "$RUN_DIR"
 chmod 0700 "$RUN_DIR" 2>/dev/null || true
 
-RUST_BIN_STATUS="skipped (no executable build at rust/target/release/t3-hub)"
-if [[ -n "$RUST_BIN_SOURCE" ]]; then
-  python3 -I - "$RUST_BIN_SOURCE" "$BIN_DIR" <<'T3_INSTALL_RUST_PY_EOF'
+RUST_BIN_STATUS=""
+python3 -I - "$RUST_BIN_SOURCE" "$BIN_DIR" <<'T3_INSTALL_RUST_PY_EOF'
 import json
 import os
 import secrets
@@ -1623,8 +1621,7 @@ except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as exc:
     print(f"[t3-hud] Could not install the native t3-hub binary at {bin_dir}/t3-hub: {exc}", file=sys.stderr)
     sys.exit(1)
 T3_INSTALL_RUST_PY_EOF
-  RUST_BIN_STATUS="installed ($BIN_DIR/t3-hub)"
-fi
+RUST_BIN_STATUS="installed ($BIN_DIR/t3-hub)"
 
 # Hot-reload a live T3 Code window automatically when re-running install.sh.
 RPC_INFO_FILE="$RUN_DIR/rpc.json"

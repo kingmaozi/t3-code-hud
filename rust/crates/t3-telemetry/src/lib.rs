@@ -1,11 +1,16 @@
 //! Telemetry aggregation, model rate resolution, incremental JSONL/Protobuf readers,
 //! and Git Graph / branch diff analysis engine for T3 Hub.
 
+pub mod git_detail;
 pub mod git_graph;
+pub mod git_remote;
 pub mod jsonl_tail;
 pub mod protobuf;
 pub mod rates;
 pub mod store;
+
+pub use git_detail::{CommitDetailResponse, get_commit_detail, is_valid_commit_sha};
+pub use git_remote::{build_remote_commit_detail, build_remote_git_graph};
 
 pub use git_graph::{
     ALLOWED_BASE_REFS, BranchDiffDetailRequest, BranchDiffDetailResponse, BranchDiffSummary,

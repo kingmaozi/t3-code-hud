@@ -240,9 +240,13 @@ test("reload preserves release metadata after copying the raw renderer base", ma
 
   const requests = [];
   const server = http.createServer((request, response) => {
-    requests.push([request.method, request.url, request.headers["x-t3-hud-token"]]);
-    response.writeHead(200, { "Content-Type": "application/json" });
-    response.end('{"ok":true,"results":[{"injected":true}]}');
+    let body = "";
+    request.on("data", (chunk) => { body += chunk; });
+    request.on("end", () => {
+      requests.push([request.method, request.url, request.headers["x-t3-hud-token"], body]);
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(request.url === "/hub-rpc" ? '{"ok":true,"plugins":[]}' : '{"ok":true,"results":[{"injected":true}]}');
+    });
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -255,10 +259,12 @@ test("reload preserves release metadata after copying the raw renderer base", ma
     env: { ...f.env, T3_TEST_APP_PID: String(process.pid) }, timeout: 10000,
   });
   assert.match(stdout, /"injected":true/);
-  assert.deepEqual(requests, [
+  assert.deepEqual(requests.map(([method, reqUrl, tok]) => [method, reqUrl, tok]), [
     ["POST", "/reload", "bridge-fixture"],
+    ["POST", "/hub-rpc", "bridge-fixture"],
     ["POST", "/admin/reload-ui", "admin-fixture"],
   ]);
+  assert.deepEqual(JSON.parse(requests[1][3]), { action: "hubPlugins:getUiBundle", payload: {} });
   assert.equal(fs.readFileSync(bundle, "utf8"), assembleRenderer(
     fs.readFileSync(rawBase, "utf8"), fs.readFileSync(path.join(f.plugin, "hub-drawer-ui.js"), "utf8"),
     { version, bridge: { url, token: "bridge-fixture" } },

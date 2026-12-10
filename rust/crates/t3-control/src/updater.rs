@@ -44,31 +44,22 @@ pub const REDIRECT_HOSTS: [&str; 2] = [
 /// Required hot-update target files (all 4 MUST be present in every valid bundle).
 pub const HOT_SOURCES: [(&str, &str); 4] = [
     ("hud-release.cjs", "src/hud-release.cjs"),
-    ("hub-update.cjs", "src/hub-update.cjs"),
-    ("backend.cjs", "src/backend.cjs"),
+    ("hub-bridge.cjs", "src/hub-bridge.cjs"),
+    ("rust-daemon-bridge.cjs", "src/rust-daemon-bridge.cjs"),
     ("renderer-base.js", "src/renderer-ui.js"),
 ];
 
 /// Optional hot-update target files permitted in a valid bundle.
-pub const OPTIONAL_HOT_SOURCES: [(&str, &str); 15] = [
-    ("hub-agy-quota.cjs", "src/hub-agy-quota.cjs"),
-    ("hub-drawer-ui.js", "src/hub-drawer-ui.js"),
-    ("hub-host-rules.cjs", "src/hub-host-rules.cjs"),
-    ("hub-memory-access.cjs", "src/hub-memory-access.cjs"),
-    (
-        "hub-memory-connections.cjs",
-        "src/hub-memory-connections.cjs",
-    ),
-    ("hub-model-rates.cjs", "src/hub-model-rates.cjs"),
-    ("hub-plugin-host.cjs", "src/hub-plugin-host.cjs"),
-    (
-        "hub-provider-resources.cjs",
-        "src/hub-provider-resources.cjs",
-    ),
-    ("hub-task-board.cjs", "src/hub-task-board.cjs"),
-    ("hub-telemetry-guard.cjs", "src/hub-telemetry-guard.cjs"),
-    ("hub-devin-quota.cjs", "src/hub-devin-quota.cjs"),
+pub const OPTIONAL_HOT_SOURCES: [(&str, &str); 12] = [
+    ("bootstrap.cjs", "src/bootstrap.cjs"),
+    ("main-hook.cjs", "src/main-hook.cjs"),
+    ("preload-bridge.cjs", "src/preload-bridge.cjs"),
+    ("hud-cdp-host.cjs", "src/hud-cdp-host.cjs"),
+    ("hud-runtime.cjs", "src/hud-runtime.cjs"),
     ("hud-config.cjs", "src/hud-config.cjs"),
+    ("hud-health.cjs", "src/hud-health.cjs"),
+    ("rust-memory-bridge.cjs", "src/rust-memory-bridge.cjs"),
+    ("hub-drawer-ui.js", "src/hub-drawer-ui.js"),
     (
         "plugins/t3-hub-memory/plugin.json",
         "plugins/t3-hub-memory/plugin.json",
@@ -78,6 +69,12 @@ pub const OPTIONAL_HOT_SOURCES: [(&str, &str); 15] = [
         "plugins/t3-hub-memory/backend.cjs",
     ),
     ("plugins/t3-hub-memory/ui.js", "plugins/t3-hub-memory/ui.js"),
+];
+
+/// Optional legacy transitional hot-update target files permitted during smooth upgrades.
+pub const TRANSITIONAL_HOT_SOURCES: [(&str, &str); 2] = [
+    ("hub-update.cjs", "src/hub-update.cjs"),
+    ("backend.cjs", "src/backend.cjs"),
 ];
 
 const DRAWER_START: &str = ";/* __T3_HUB_DRAWER_EMBED_START__ */";
@@ -204,11 +201,13 @@ pub fn is_newer(version: &str, current: &str) -> bool {
     }
 }
 
-/// Returns `true` if `name` is in the `HOT_SOURCES` or `OPTIONAL_HOT_SOURCES` whitelist.
+/// Returns `true` if `name` is in the `HOT_SOURCES`, `OPTIONAL_HOT_SOURCES`,
+/// or `TRANSITIONAL_HOT_SOURCES` whitelist.
 #[must_use]
 pub fn is_allowed_hot_source(name: &str) -> bool {
     HOT_SOURCES.iter().any(|(k, _)| *k == name)
         || OPTIONAL_HOT_SOURCES.iter().any(|(k, _)| *k == name)
+        || TRANSITIONAL_HOT_SOURCES.iter().any(|(k, _)| *k == name)
 }
 
 fn is_allowed_journal_target(name: &str) -> bool {
@@ -597,18 +596,23 @@ pub fn load_journal(run_guard: &SafePathGuard) -> Result<Option<UpdateJournal>, 
         return Err(UpdateFailure::rollback_failed());
     }
 
-    let required_targets = [
+    let base_required = [
         "hud-release.cjs",
-        "hub-update.cjs",
-        "backend.cjs",
         "renderer-base.js",
         "renderer-ui.js",
         "hud-release.json",
     ];
-    for req in required_targets {
+    for req in base_required {
         if !journal.files.contains_key(req) {
             return Err(UpdateFailure::rollback_failed());
         }
+    }
+    let has_modern_pair = journal.files.contains_key("hub-bridge.cjs")
+        && journal.files.contains_key("rust-daemon-bridge.cjs");
+    let has_legacy_pair =
+        journal.files.contains_key("hub-update.cjs") && journal.files.contains_key("backend.cjs");
+    if !has_modern_pair && !has_legacy_pair {
+        return Err(UpdateFailure::rollback_failed());
     }
     for (name, meta_opt) in &journal.files {
         if !is_allowed_journal_target(name) {
@@ -777,9 +781,15 @@ pub fn recover_update(
 
     let expected_hash = journal
         .files
-        .get("hub-update.cjs")
+        .get("hub-bridge.cjs")
         .and_then(Option::as_ref)
-        .and_then(|_| journal.files.get("backend.cjs").and_then(Option::as_ref))
+        .or_else(|| {
+            journal
+                .files
+                .get("hub-update.cjs")
+                .and_then(Option::as_ref)
+                .and_then(|_| journal.files.get("backend.cjs").and_then(Option::as_ref))
+        })
         .map(|m| m.hash.as_str());
 
     runtime
@@ -1366,9 +1376,9 @@ impl<T: HttpTransport> HudUpdater<T> {
                         )
                     })?;
             }
-            let backend_hash = target_files.get("backend.cjs").map(|b| sha256_hex(b));
+            let bridge_hash = target_files.get("hub-bridge.cjs").map(|b| sha256_hex(b));
             runtime
-                .reload(backend_hash.as_deref())
+                .reload(bridge_hash.as_deref())
                 .map_err(|_| UpdateFailure::unavailable())?;
             run_guard
                 .remove_file_safe(Path::new(PENDING_JOURNAL_FILE))
@@ -1519,8 +1529,11 @@ mod tests {
     fn seed_installed_plugin(plugin_dir: &Path, version: &str) -> T3Result<()> {
         fs::create_dir_all(plugin_dir.join("run"))?;
         fs::write(plugin_dir.join("hud-release.cjs"), "module.exports = {};\n")?;
-        fs::write(plugin_dir.join("hub-update.cjs"), "module.exports = {};\n")?;
-        fs::write(plugin_dir.join("backend.cjs"), "// backend v1\n")?;
+        fs::write(plugin_dir.join("hub-bridge.cjs"), "// bridge v1\n")?;
+        fs::write(
+            plugin_dir.join("rust-daemon-bridge.cjs"),
+            "module.exports = {};\n",
+        )?;
         fs::write(plugin_dir.join("renderer-base.js"), "// base v1\n")?;
         fs::write(plugin_dir.join("hub-drawer-ui.js"), "// drawer v1\n")?;
         fs::write(plugin_dir.join("renderer-ui.js"), "// assembled v1\n")?;
@@ -1534,8 +1547,11 @@ mod tests {
     fn make_valid_bundle(version: &str) -> UpdateBundle {
         let mut files = BTreeMap::new();
         files.insert("hud-release.cjs".to_owned(), "// release v2\n".to_owned());
-        files.insert("hub-update.cjs".to_owned(), "// updater v2\n".to_owned());
-        files.insert("backend.cjs".to_owned(), "// backend v2\n".to_owned());
+        files.insert("hub-bridge.cjs".to_owned(), "// bridge v2\n".to_owned());
+        files.insert(
+            "rust-daemon-bridge.cjs".to_owned(),
+            "// rust bridge v2\n".to_owned(),
+        );
         files.insert("renderer-base.js".to_owned(), "// base v2\n".to_owned());
         files.insert("hub-drawer-ui.js".to_owned(), "// drawer v2\n".to_owned());
         UpdateBundle {
@@ -1679,8 +1695,8 @@ mod tests {
             Some("1.0.0")
         );
         assert_eq!(
-            fs::read_to_string(plugin_dir.join("backend.cjs"))?,
-            "// backend v1\n"
+            fs::read_to_string(plugin_dir.join("hub-bridge.cjs"))?,
+            "// bridge v1\n"
         );
         assert!(!plugin_dir.join("run").join(PENDING_JOURNAL_FILE).exists());
 
@@ -1779,8 +1795,8 @@ mod tests {
         assert!(!plugin_dir.join("run").join(PENDING_JOURNAL_FILE).exists());
         assert!(!plugin_dir.join("run").join(AUTO_ATTEMPT_FILE).exists());
         assert_eq!(
-            fs::read_to_string(plugin_dir.join("backend.cjs"))?,
-            "// backend v1\n"
+            fs::read_to_string(plugin_dir.join("hub-bridge.cjs"))?,
+            "// bridge v1\n"
         );
         Ok(())
     }
@@ -1838,8 +1854,8 @@ mod tests {
         let mut jfiles = BTreeMap::new();
         for name in [
             "hud-release.cjs",
-            "hub-update.cjs",
-            "backend.cjs",
+            "hub-bridge.cjs",
+            "rust-daemon-bridge.cjs",
             "renderer-base.js",
             "renderer-ui.js",
             "hud-release.json",
@@ -1918,6 +1934,55 @@ mod tests {
         assert!(apply_current.ok);
         assert_eq!(apply_current.status.as_deref(), Some("current"));
         assert!(!lock_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_bundle_and_journal_support_transitional_sources() -> T3Result<()> {
+        let mut bundle = make_valid_bundle("2.1.0");
+        bundle.files.insert(
+            "hub-update.cjs".to_owned(),
+            "// transition shim\n".to_owned(),
+        );
+        bundle.files.insert(
+            "backend.cjs".to_owned(),
+            "// transition backend\n".to_owned(),
+        );
+        validate_bundle(&bundle, "2.1.0")?;
+
+        // Legacy journal containing `hub-update.cjs` + `backend.cjs` loads cleanly.
+        let dir = TempDir::new("legacy-journal")?;
+        let run_dir = dir.0.join("run");
+        fs::create_dir_all(&run_dir)?;
+        let run_guard = SafePathGuard::new(&run_dir)?;
+        let mut jfiles = BTreeMap::new();
+        for name in [
+            "hud-release.cjs",
+            "hub-update.cjs",
+            "backend.cjs",
+            "renderer-base.js",
+            "renderer-ui.js",
+            "hud-release.json",
+        ] {
+            jfiles.insert(
+                name.to_owned(),
+                Some(BackupFileMeta {
+                    hash: sha256_hex(name.as_bytes()),
+                    mode: 0o600,
+                }),
+            );
+        }
+        let journal = UpdateJournal {
+            backup: "hud-update-abc123".to_owned(),
+            version: "1.4.0".to_owned(),
+            files: jfiles,
+        };
+        run_guard.atomic_write_0600(
+            Path::new(PENDING_JOURNAL_FILE),
+            &serde_json::to_vec(&journal).map_err(|e| T3Error::Protocol(e.to_string()))?,
+        )?;
+        let loaded = load_journal(&run_guard).map_err(T3Error::from)?;
+        assert_eq!(loaded, Some(journal));
         Ok(())
     }
 }

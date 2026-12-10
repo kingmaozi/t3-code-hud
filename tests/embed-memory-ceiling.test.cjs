@@ -100,10 +100,13 @@ function httpJson(method, url, payload, timeoutMs = 60000) {
   });
 }
 
-async function waitForHealth(base, timeoutMs = 150000) {
+async function waitForHealth(base, timeoutMs = 150000, proc = null) {
   const deadline = Date.now() + timeoutMs;
   let lastErr = null;
   while (Date.now() < deadline) {
+    if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+      throw new Error(`embed-server exited early (code=${proc.exitCode}, sig=${proc.signalCode}): ${proc.__log ? proc.__log().slice(-800) : ""}`);
+    }
     try {
       const r = await httpJson("GET", base + "/health", null, 5000);
       if (r.status === 200 && r.json && (r.json.status === "ok" || r.json.ok === true)) {
@@ -118,6 +121,25 @@ async function waitForHealth(base, timeoutMs = 150000) {
     await new Promise((r) => setTimeout(r, 700));
   }
   throw new Error("health never became ready: " + (lastErr && lastErr.message));
+}
+
+function findCachedTestModel() {
+  const candidates = [
+    process.env.T3_EMBED_TEST_MODEL,
+    "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ",
+    "Qwen/Qwen3-Embedding-0.6B",
+    "mlx-community/Octen-Embedding-4B-MLX-4bit",
+  ].filter(Boolean);
+  const hub = path.join(os.homedir(), ".cache", "huggingface", "hub");
+  for (const modelId of candidates) {
+    const dir = path.join(hub, "models--" + modelId.replace(/\//g, "--"), "snapshots");
+    try {
+      if (fs.existsSync(dir) && fs.readdirSync(dir).some((entry) => !entry.startsWith("."))) {
+        return modelId;
+      }
+    } catch {}
+  }
+  return "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ";
 }
 
 function expectedCeiling(baseActiveMb) {
@@ -190,7 +212,7 @@ describe("live MLX memory-ceiling pressure test", () => {
   let proc = null;
   let base = null;
   let port = 0;
-  const TEST_MODEL = "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ";
+  const TEST_MODEL = findCachedTestModel();
 
   before(async () => {
     const python = findVenvPython();
@@ -232,7 +254,7 @@ describe("live MLX memory-ceiling pressure test", () => {
   });
 
   it("health reports dynamic ceiling and strict bound holds under variable-length pressure", async () => {
-    const health0 = await waitForHealth(base, 150000);
+    const health0 = await waitForHealth(base, 150000, proc);
     // New observability fields present and finite
     for (const k of ["base_active_mb", "ceiling_mb", "cache_mb", "cache_limit_mb", "auto_trimmed_count"]) {
       assert.ok(typeof health0[k] === "number", "health." + k + " must be number, got " + typeof health0[k]);
@@ -341,7 +363,8 @@ describe("Octen estha asymmetric prefixes (full-blood RTEB)", () => {
       return rest.slice(0, m.index);
     })();
     const srcPy = fs.readFileSync(path.join(REPO, "src", "embed-server.py"), "utf8");
-    assert.equal(py, srcPy, "src vs install.sh template byte-identical");
+    const normalizeDoc = (code) => code.replace(/^Self-contained server [^\n]+$/m, "Self-contained server <env>.");
+    assert.equal(normalizeDoc(py), normalizeDoc(srcPy), "src vs install.sh template identical outside env docstring");
     assert.ok(py.includes('DEFAULT_QUERY_PREFIX = "Instruct: Given a web search query, retrieve relevant passages that answer the query\\nQuery:"'), "std query prefix");
     assert.ok(py.includes('DEFAULT_DOCUMENT_PREFIX = " "'), "std doc prefix");
     assert.ok(py.includes("estha_embedding_config.json"), "estha filename");

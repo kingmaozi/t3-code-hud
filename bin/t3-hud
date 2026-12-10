@@ -43,12 +43,38 @@ resolve_t3_app() {
   return 1
 }
 
+resolve_native_hub_bin() {
+  if [[ -n "${T3_HUB_RUST_BIN:-}" ]]; then
+    [[ -f "$T3_HUB_RUST_BIN" && -x "$T3_HUB_RUST_BIN" ]] && { echo "$T3_HUB_RUST_BIN"; return 0; }
+    return 1
+  fi
+  if [[ -n "${T3_HUB_BIN:-}" ]]; then
+    [[ -f "$T3_HUB_BIN" && -x "$T3_HUB_BIN" ]] && { echo "$T3_HUB_BIN"; return 0; }
+    return 1
+  fi
+  local script_dir=""
+  if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+  local cand
+  for cand in \
+    "$HOME/.t3/bin/t3-hub" \
+    "${script_dir:+$script_dir/t3-hub}" \
+    "${script_dir:+$script_dir/../rust/target/release/t3-hub}"; do
+    if [[ -n "$cand" && -f "$cand" && -x "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 cmd="${1:-launch}"
 case "$cmd" in
   rust|daemon|bench|version)
-    native_bin="$HOME/.t3/bin/t3-hub"
-    if [[ ! -f "$native_bin" || ! -x "$native_bin" ]]; then
-      echo "[t3-hud] 未安装可执行的 $native_bin。请先运行 cargo build --release --manifest-path rust/Cargo.toml，再运行 bash install.sh，或用 T3_HUB_RUST_BIN 指定已有二进制执行安装。" >&2
+    native_bin="$(resolve_native_hub_bin || true)"
+    if [[ -z "$native_bin" ]]; then
+      echo "[t3-hud] 未安装可执行的 t3-hub。请先运行 cargo build --release --manifest-path rust/Cargo.toml -p t3-cli，再运行 bash install.sh，或用 T3_HUB_RUST_BIN 指定已有二进制。" >&2
       exit 1
     fi
     shift
@@ -64,7 +90,7 @@ T3_BIN=""
 if [[ -n "$T3_APP" ]]; then
   T3_BIN="$(find "$T3_APP/Contents/MacOS" -maxdepth 1 -type f -perm +111 2>/dev/null | head -n 1 || true)"
 fi
-if [[ "$cmd" != guardian ]]; then
+if [[ "$cmd" != guardian && "$cmd" != upgrade-handoff && "$cmd" != telemetry ]]; then
   if [[ -z "$T3_APP" ]]; then
     echo "[t3-hud] 未找到 T3 Code.app 或 T3 Code (Beta).app，可通过 T3_APP_PATH 指定路径。" >&2
     exit 1
@@ -329,19 +355,22 @@ do_reload() {
       const base = fs.readFileSync(fs.existsSync(basePath) ? basePath : ruiPath, "utf8");
       let drawer = "";
       try { drawer = fs.readFileSync(path.join(pluginDir, "hub-drawer-ui.js"), "utf8"); } catch {}
-      try {
-        const hostModPath = path.join(pluginDir, "hub-plugin-host.cjs");
-        if (fs.existsSync(hostModPath)) {
-          const { createHubPluginHost } = require(hostModPath);
-          const pluginHost = createHubPluginHost({ bundledPluginsDir: path.join(pluginDir, "plugins") });
-          const pluginScripts = pluginHost.getEnabledPluginUiScripts();
+      if (bridge) {
+        try {
+          const pluginRes = await fetch(bridge.url + "/hub-rpc", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-T3-Hud-Token": bridge.token },
+            body: JSON.stringify({ action: "hubPlugins:getUiBundle", payload: {} }),
+          });
+          const pluginBundle = pluginRes.ok ? await pluginRes.json() : null;
+          const pluginScripts = Array.isArray(pluginBundle?.plugins) ? pluginBundle.plugins : [];
           for (const ps of pluginScripts) {
             if (ps && typeof ps.code === "string" && ps.code) {
               drawer += `\n;(function(){try{\n${ps.code}\n}catch(e){console.error("[t3-hub-plugin]",${JSON.stringify(ps.id)},e);}})();\n`;
             }
           }
-        }
-      } catch {}
+        } catch {}
+      }
       const assembled = assembleRenderer(base, drawer, { version: readInstalledVersion(pluginDir), bridge });
       const tempDir = fs.mkdtempSync(path.join(pluginDir, ".t3-hud-reload-"));
       try {
@@ -417,25 +446,90 @@ case "$cmd" in
     do_lang "${2:-}"
     ;;
   telemetry)
-    T3_HUD_DIR="$PLUGIN_DIR" run_node_script \
-      "$PLUGIN_DIR/hub-telemetry-guard.cjs" "${2:-status}" "$(get_main_pid)"
+    t_action="${2:-status}"
+    t_pid=""
+    if [[ -n "$T3_BIN" ]]; then
+      t_pid="$(get_main_pid)"
+    fi
+    if [[ "$t_action" != "status" && "$t_action" != "off" && "$t_action" != "on" && "$t_action" != "reconcile" ]]; then
+      echo "[t3-hud] Usage: t3-hud telemetry status|off|on|reconcile" >&2
+      exit 1
+    fi
+    native_bin="$(resolve_native_hub_bin || true)"
+    if [[ -z "$native_bin" ]]; then
+      echo "[t3-hud] 未找到可执行的 t3-hub，无法读写遥测设置。请先构建并安装 t3-hub。" >&2
+      exit 1
+    fi
+    t_args=(telemetry)
+    case "$t_action" in
+      status) t_args+=(status) ;;
+      reconcile) t_args+=(reconcile) ;;
+      off) t_args+=(set --enabled true) ;;
+      on) t_args+=(set --enabled false) ;;
+    esac
+    t_args+=(--home "$HOME" --plugin-dir "$PLUGIN_DIR" --json)
+    if [[ -n "$t_pid" ]]; then
+      t_args+=(--pid "$t_pid")
+    fi
+    t_out=""
+    t_rc=0
+    t_out="$("$native_bin" "${t_args[@]}")" || t_rc=$?
+    if [[ "$t_rc" -ne 0 ]]; then
+      [[ -n "$t_out" ]] && echo "$t_out" >&2
+      exit "$t_rc"
+    fi
+    run_node_script -e '
+      const res = JSON.parse(process.argv[1] || "{}");
+      if (res.ok === false) {
+        console.error("[t3-hud] " + (res.error || "telemetry failed"));
+        process.exit(1);
+      }
+      console.log(`HUD launch opt-out: ${res.config?.disableOfficialTelemetry ? "on" : "off"}`);
+      console.log(`Running T3: ${res.runtime?.state || "unverified"}`);
+      if (res.profile) console.log(`~/.zshrc: ${res.profile}`);
+      if (res.policy) console.log(`Managed Policy file: ${res.policy}`);
+    ' "$t_out"
     ;;
   guardian)
     garg="${2:-status}"
     shift 2 2>/dev/null || shift $# 2>/dev/null || true
     case "$garg" in
-      enable|disable|status|plist-changed|upgrade-handoff)
-        gmode="--mode=$garg"
-        ;;
-      --mode=enable|--mode=disable|--mode=status|--mode=plist-changed|--mode=upgrade-handoff)
-        gmode="$garg"
+      enable|--mode=enable) gmode="enable" ;;
+      disable|--mode=disable) gmode="disable" ;;
+      status|--mode=status) gmode="status" ;;
+      plist-changed|--mode=plist-changed) gmode="plist-changed" ;;
+      upgrade-handoff|--mode=upgrade-handoff) gmode="upgrade-handoff" ;;
+      --mode)
+        gmode="${1:-}"
+        shift 1 2>/dev/null || true
+        case "$gmode" in
+          enable|disable|status|plist-changed|upgrade-handoff) ;;
+          *)
+            echo "用法: t3-hud guardian [enable|disable|status|plist-changed|upgrade-handoff]" >&2
+            exit 1
+            ;;
+        esac
         ;;
       *)
         echo "用法: t3-hud guardian [enable|disable|status|plist-changed|upgrade-handoff]" >&2
         exit 1
         ;;
     esac
-    T3_HUD_DIR="$PLUGIN_DIR" run_node_script "$PLUGIN_DIR/update-guardian.cjs" "$gmode" "$@"
+    native_bin="$(resolve_native_hub_bin || true)"
+    if [[ -z "$native_bin" ]]; then
+      echo '{"ok":false,"code":"RUST_BIN_UNAVAILABLE","error":"t3-hub binary not found"}' >&2
+      exit 1
+    fi
+    exec "$native_bin" guardian --mode="$gmode" --home "$HOME" --plugin-dir "$PLUGIN_DIR" --json "$@"
+    ;;
+  upgrade-handoff)
+    shift 1 2>/dev/null || true
+    native_bin="$(resolve_native_hub_bin || true)"
+    if [[ -z "$native_bin" ]]; then
+      echo '{"ok":false,"code":"RUST_BIN_UNAVAILABLE","error":"t3-hub binary not found"}' >&2
+      exit 1
+    fi
+    exec "$native_bin" guardian --mode=upgrade-handoff --home "$HOME" --plugin-dir "$PLUGIN_DIR" --json "$@"
     ;;
   status)
     MAIN_PID="$(get_main_pid)"
@@ -455,7 +549,7 @@ case "$cmd" in
     fi
     ;;
   *)
-    echo "用法: t3-hud [start|restart|reload|status|lang zh|en|auto|telemetry status|off|on|guardian enable|disable|status|rust|daemon|bench|version]"
+    echo "用法: t3-hud [start|restart|reload|status|lang zh|en|auto|telemetry status|off|on|reconcile|guardian enable|disable|status|plist-changed|upgrade-handoff|upgrade-handoff|rust|daemon|bench|version]"
     exit 1
     ;;
 esac

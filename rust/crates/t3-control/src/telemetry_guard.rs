@@ -40,6 +40,13 @@ const PROFILE_BEGIN: &str = "# >>> t3-hub official-telemetry-opt-out >>>";
 const PROFILE_END: &str = "# <<< t3-hub official-telemetry-opt-out <<<";
 const PROFILE_JOIN: &str = "# HUD added the preceding line break";
 const PRODUCT_EXPORT: &str = "export T3CODE_TELEMETRY_ENABLED=false";
+const LEGACY_EXPORTS: [&str; 3] = [
+    "export T3CODE_TELEMETRY_ENABLED=false",
+    "export T3CODE_OTEL_SDK_DISABLED=true",
+    "export OTEL_SDK_DISABLED=true",
+];
+const SECONDARY_SHELL_PROFILES: [&str; 3] = [".bash_profile", ".bashrc", ".profile"];
+const MAX_SHELL_PROFILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Evaluated telemetry opt-out flags derived from process environment variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -731,23 +738,64 @@ impl<I: ProcessEnvInspector> TelemetryGuardService<I> {
         }
     }
 
-    /// Updates `disableOfficialTelemetry` in `config.json` and returns refreshed status.
+    /// Updates `disableOfficialTelemetry` in `config.json`, synchronizes managed shell
+    /// profile opt-out blocks (`~/.zshrc` and any existing `~/.bash_profile`, `~/.bashrc`,
+    /// `~/.profile`) atomically under `.config-write.lock`, and returns refreshed status.
     pub fn update(
         &self,
         disable_official_telemetry: bool,
         pid: Option<i32>,
     ) -> T3Result<TelemetryGuardStatus> {
-        crate::update_plugin_config_field(&self.config.plugin_dir, |obj| {
-            obj.insert(
-                CONFIG_KEY_MAIN.to_owned(),
-                Value::Bool(disable_official_telemetry),
-            );
-            obj.insert(
-                CONFIG_KEY_SYNC.to_owned(),
-                Value::Bool(disable_official_telemetry),
-            );
-        })?;
+        let targets = self.profile_targets();
+        crate::update_plugin_config_with_hook(
+            &self.config.plugin_dir,
+            |obj| {
+                obj.insert(
+                    CONFIG_KEY_MAIN.to_owned(),
+                    Value::Bool(disable_official_telemetry),
+                );
+                obj.insert(
+                    CONFIG_KEY_SYNC.to_owned(),
+                    Value::Bool(disable_official_telemetry),
+                );
+            },
+            |_cur, _next| {
+                let rollbacks = sync_profile_targets(&targets, disable_official_telemetry)?;
+                Ok(Some(move || rollback_profile_changes(rollbacks)))
+            },
+        )?;
         Ok(self.status(pid))
+    }
+
+    /// Reconciles managed shell profile opt-out blocks (`~/.zshrc` and existing bash/sh
+    /// profiles) to match the persisted `disableOfficialTelemetry` setting in `config.json`.
+    pub fn reconcile(&self, pid: Option<i32>) -> T3Result<TelemetryGuardStatus> {
+        let targets = self.profile_targets();
+        crate::update_plugin_config_with_hook(
+            &self.config.plugin_dir,
+            |_obj| {},
+            |cur, _next| {
+                let desired = cur.get(CONFIG_KEY_MAIN).and_then(Value::as_bool) != Some(false);
+                let _rollbacks = sync_profile_targets(&targets, desired)?;
+                Ok(None::<Box<dyn FnOnce() -> T3Result<()>>>)
+            },
+        )?;
+        Ok(self.status(pid))
+    }
+
+    /// Returns `(path, create_if_missing)` targets managed by this guard.
+    #[must_use]
+    pub fn profile_targets(&self) -> Vec<(PathBuf, bool)> {
+        let mut out = vec![(self.config.profile_file.clone(), true)];
+        if let Some(parent) = self.config.profile_file.parent() {
+            for name in SECONDARY_SHELL_PROFILES {
+                let cand = parent.join(name);
+                if cand != self.config.profile_file {
+                    out.push((cand, false));
+                }
+            }
+        }
+        out
     }
 
     fn runtime_status(
@@ -823,29 +871,112 @@ fn paths_match(observed: Option<&str>, expected: &str) -> bool {
     }
 }
 
-fn inspect_profile_state(profile_file: &Path) -> String {
-    static MANUAL_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let content = match fs::read_to_string(profile_file) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "unconfigured".to_owned(),
-        Err(_) => return "unreadable".to_owned(),
-    };
-    let has_begin = content
-        .lines()
-        .any(|l| l.trim_end_matches('\r') == PROFILE_BEGIN);
-    let has_end = content
-        .lines()
-        .any(|l| l.trim_end_matches('\r') == PROFILE_END);
-    if has_begin && has_end {
-        if content.contains(PRODUCT_EXPORT) || content.contains(PROFILE_JOIN) {
-            return "managed".to_owned();
+#[derive(Debug, Clone)]
+struct ParsedManagedBlock {
+    start: usize,
+    end_of_block: usize,
+    joined: bool,
+    current: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedProfile {
+    content: String,
+    missing: bool,
+    unmanaged: String,
+    managed: Option<ParsedManagedBlock>,
+    manual: bool,
+    mode: u32,
+}
+
+#[derive(Debug, Clone)]
+struct ProfileRollback {
+    path: PathBuf,
+    was_missing: bool,
+    previous_content: String,
+    written_content: String,
+    mode: u32,
+}
+
+fn format_profile_block(joined: bool, exports: &[&str]) -> String {
+    let mut lines = Vec::with_capacity(exports.len() + 3);
+    lines.push(PROFILE_BEGIN);
+    if joined {
+        lines.push(PROFILE_JOIN);
+    }
+    lines.extend_from_slice(exports);
+    lines.push(PROFILE_END);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn find_exact_marker_offsets(content: &str, marker: &str) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    let mut offset = 0usize;
+    for chunk in content.split_inclusive('\n') {
+        let stripped = chunk.trim_end_matches('\n').trim_end_matches('\r');
+        if stripped == marker {
+            matches.push((offset, offset + chunk.len()));
         }
-        return "unreadable".to_owned();
+        offset += chunk.len();
     }
-    if has_begin || has_end {
-        return "unreadable".to_owned();
+    if offset < content.len() {
+        let tail = &content[offset..];
+        let stripped = tail.trim_end_matches('\r');
+        if stripped == marker {
+            matches.push((offset, content.len()));
+        }
     }
-    let is_manual = MANUAL_RE
+    matches
+}
+
+fn parse_profile_content(content: String, missing: bool, mode: u32) -> T3Result<ParsedProfile> {
+    static MANUAL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let starts = find_exact_marker_offsets(&content, PROFILE_BEGIN);
+    let ends = find_exact_marker_offsets(&content, PROFILE_END);
+
+    let mut before = content.as_str();
+    let mut after = "";
+    let mut managed = None;
+
+    if !starts.is_empty() || !ends.is_empty() {
+        if starts.len() != 1 || ends.len() != 1 || ends[0].0 <= starts[0].0 {
+            return Err(T3Error::Protocol(
+                "Invalid telemetry profile markers".to_owned(),
+            ));
+        }
+        let start = starts[0].0;
+        let end_of_block = ends[0].1;
+        let block = &content[start..end_of_block];
+        let normalized_block = block.replace("\r\n", "\n");
+        let joined = normalized_block.starts_with(&format!("{PROFILE_BEGIN}\n{PROFILE_JOIN}\n"));
+        let expected_current = format_profile_block(joined, &[PRODUCT_EXPORT]);
+        let expected_legacy = format_profile_block(joined, &LEGACY_EXPORTS);
+        let current = normalized_block == expected_current
+            || normalized_block == expected_current.trim_end_matches('\n');
+        let is_legacy = normalized_block == expected_legacy
+            || normalized_block == expected_legacy.trim_end_matches('\n');
+        if !current && !is_legacy {
+            return Err(T3Error::Protocol(
+                "Unexpected content in telemetry profile block".to_owned(),
+            ));
+        }
+        before = &content[..start];
+        after = &content[end_of_block..];
+        if joined && after.is_empty() && before.ends_with('\n') {
+            before = &before[..before.len() - 1];
+        }
+        managed = Some(ParsedManagedBlock {
+            start,
+            end_of_block,
+            joined,
+            current,
+        });
+    }
+
+    let unmanaged = format!("{before}{after}");
+    let manual = MANUAL_RE
         .get_or_init(|| {
             Regex::new(
                 r#"(?m)^[ \t]*export[ \t]+T3CODE_TELEMETRY_ENABLED=(?:false|"false"|'false')(?:[ \t]+#.*)?[ \t]*\r?$"#,
@@ -853,11 +984,203 @@ fn inspect_profile_state(profile_file: &Path) -> String {
             .ok()
         })
         .as_ref()
-        .is_some_and(|re| re.is_match(&content));
-    if is_manual {
-        "manual".to_owned()
+        .is_some_and(|re| re.is_match(&unmanaged));
+
+    Ok(ParsedProfile {
+        content,
+        missing,
+        unmanaged,
+        managed,
+        manual,
+        mode,
+    })
+}
+
+fn read_profile_strict(profile_file: &Path) -> T3Result<ParsedProfile> {
+    let Some(parent) = profile_file.parent() else {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "shell profile has no parent directory: {}",
+            profile_file.display()
+        )));
+    };
+    let Some(file_name) = profile_file.file_name() else {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "shell profile has no filename: {}",
+            profile_file.display()
+        )));
+    };
+    let guard = SafePathGuard::open_existing_dir_no_follow(parent)?;
+    let rel = Path::new(file_name);
+    let file = match guard.open_regular_nofollow(rel) {
+        Ok(f) => f,
+        Err(T3Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return parse_profile_content(String::new(), true, 0o644);
+        }
+        Err(e) => return Err(e),
+    };
+    let meta = file.metadata()?;
+    if meta.len() > MAX_SHELL_PROFILE_BYTES {
+        return Err(T3Error::FileTooLarge {
+            path: profile_file.to_path_buf(),
+            actual: meta.len(),
+            limit: MAX_SHELL_PROFILE_BYTES,
+        });
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o644;
+
+    let bytes = guard.read_regular_limited(rel, MAX_SHELL_PROFILE_BYTES)?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        T3Error::Protocol(format!(
+            "shell profile is not valid UTF-8: {}",
+            profile_file.display()
+        ))
+    })?;
+    parse_profile_content(text, false, mode)
+}
+
+/// Synchronizes a single shell profile file with the managed official telemetry
+/// opt-out marker block (`PROFILE_BEGIN`..`PROFILE_END`) using anti-symlink atomic write.
+pub fn sync_shell_profile_file(
+    profile_file: &Path,
+    enable: bool,
+    create_if_missing: bool,
+) -> T3Result<bool> {
+    Ok(sync_shell_profile_with_rollback(profile_file, enable, create_if_missing)?.is_some())
+}
+
+fn sync_shell_profile_with_rollback(
+    profile_file: &Path,
+    enable: bool,
+    create_if_missing: bool,
+) -> T3Result<Option<ProfileRollback>> {
+    let parsed = read_profile_strict(profile_file)?;
+    if parsed.missing && (!enable || !create_if_missing) {
+        return Ok(None);
+    }
+    let already_synced = if enable {
+        parsed.managed.as_ref().is_some_and(|m| m.current)
     } else {
-        "unconfigured".to_owned()
+        parsed.managed.is_none()
+    };
+    if already_synced {
+        return Ok(None);
+    }
+
+    let next = if enable {
+        if let Some(m) = &parsed.managed {
+            format!(
+                "{}{}{}",
+                &parsed.content[..m.start],
+                format_profile_block(m.joined, &[PRODUCT_EXPORT]),
+                &parsed.content[m.end_of_block..]
+            )
+        } else {
+            let join = !parsed.content.is_empty() && !parsed.content.ends_with('\n');
+            format!(
+                "{}{}{}",
+                parsed.content,
+                if join { "\n" } else { "" },
+                format_profile_block(join, &[PRODUCT_EXPORT])
+            )
+        }
+    } else {
+        parsed.unmanaged.clone()
+    };
+
+    let Some(parent) = profile_file.parent() else {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "shell profile has no parent directory: {}",
+            profile_file.display()
+        )));
+    };
+    let Some(file_name) = profile_file.file_name() else {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "shell profile has no filename: {}",
+            profile_file.display()
+        )));
+    };
+    let guard = SafePathGuard::open_existing_dir_no_follow(parent)?;
+    // Re-verify before write (CAS).
+    let check = read_profile_strict(profile_file)?;
+    if check.content != parsed.content || check.missing != parsed.missing {
+        return Err(T3Error::Protocol(
+            "Shell profile changed while saving; try again".to_owned(),
+        ));
+    }
+    guard.write_atomic_private(Path::new(file_name), next.as_bytes(), parsed.mode)?;
+    Ok(Some(ProfileRollback {
+        path: profile_file.to_path_buf(),
+        was_missing: parsed.missing,
+        previous_content: parsed.content,
+        written_content: next,
+        mode: parsed.mode,
+    }))
+}
+
+fn sync_profile_targets(
+    targets: &[(PathBuf, bool)],
+    enable: bool,
+) -> T3Result<Vec<ProfileRollback>> {
+    let mut applied = Vec::new();
+    for (path, create_if_missing) in targets {
+        match sync_shell_profile_with_rollback(path, enable, *create_if_missing) {
+            Ok(Some(rb)) => applied.push(rb),
+            Ok(None) => {}
+            Err(err) => {
+                let _ = rollback_profile_changes(applied);
+                return Err(err);
+            }
+        }
+    }
+    Ok(applied)
+}
+
+fn rollback_profile_changes(rollbacks: Vec<ProfileRollback>) -> T3Result<()> {
+    for rb in rollbacks.into_iter().rev() {
+        let current = read_profile_strict(&rb.path)?;
+        if current.content != rb.written_content {
+            return Err(T3Error::Protocol(
+                "Shell profile changed during rollback".to_owned(),
+            ));
+        }
+        let Some(parent) = rb.path.parent() else {
+            continue;
+        };
+        let Some(file_name) = rb.path.file_name() else {
+            continue;
+        };
+        let guard = SafePathGuard::open_existing_dir_no_follow(parent)?;
+        if rb.was_missing {
+            guard.remove_file_safe(Path::new(file_name))?;
+        } else {
+            guard.write_atomic_private(
+                Path::new(file_name),
+                rb.previous_content.as_bytes(),
+                rb.mode,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn inspect_profile_state(profile_file: &Path) -> String {
+    match read_profile_strict(profile_file) {
+        Ok(parsed) => {
+            if parsed.managed.is_some() {
+                "managed".to_owned()
+            } else if parsed.manual {
+                "manual".to_owned()
+            } else {
+                "unconfigured".to_owned()
+            }
+        }
+        Err(_) => "unreadable".to_owned(),
     }
 }
 
@@ -1055,6 +1378,64 @@ mod tests {
             parsed.get("autoHotUpdate").and_then(Value::as_bool),
             Some(false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shell_profile_sync_writes_and_cleans_managed_blocks_and_rejects_symlinks() -> T3Result<()> {
+        let dir = TempDir::new("profile-sync")?;
+        let zshrc = dir.0.join(".zshrc");
+        let bashrc = dir.0.join(".bashrc");
+        fs::write(&zshrc, "export PATH=\"$HOME/bin:$PATH\"")?; // intentionally no trailing newline
+        fs::write(&bashrc, "# user bashrc\nexport FOO=bar\n")?;
+
+        let cfg = TelemetryGuardConfig::with_home_dir(&dir.0);
+        let svc = TelemetryGuardService::new(cfg, MockProcessEnvInspector::new());
+
+        // Enable opt-out -> writes managed blocks to .zshrc and existing .bashrc, does not create .profile.
+        let enabled = svc.update(true, None)?;
+        assert_eq!(enabled.profile, "managed");
+        let zsh_text = fs::read_to_string(&zshrc)?;
+        assert!(zsh_text.contains(PROFILE_BEGIN));
+        assert!(zsh_text.contains(PROFILE_JOIN));
+        assert!(zsh_text.contains(PRODUCT_EXPORT));
+        assert!(zsh_text.contains(PROFILE_END));
+        let bash_text = fs::read_to_string(&bashrc)?;
+        assert!(bash_text.contains(PROFILE_BEGIN));
+        assert!(bash_text.contains(PRODUCT_EXPORT));
+        assert!(!dir.0.join(".profile").exists());
+
+        // Disable opt-out -> removes managed blocks cleanly and restores original user content.
+        let disabled = svc.update(false, None)?;
+        assert_eq!(disabled.profile, "unconfigured");
+        assert_eq!(
+            fs::read_to_string(&zshrc)?,
+            "export PATH=\"$HOME/bin:$PATH\""
+        );
+        assert_eq!(
+            fs::read_to_string(&bashrc)?,
+            "# user bashrc\nexport FOO=bar\n"
+        );
+
+        // Corrupt markers must fail closed (never silently succeed).
+        fs::write(
+            &zshrc,
+            format!("{PROFILE_BEGIN}\n# tampered\n{PROFILE_END}\n"),
+        )?;
+        assert!(svc.update(true, None).is_err());
+
+        // Symlinked secondary profile must fail closed with SymlinkEscape!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(&zshrc, "# clean\n")?;
+            let outside = dir.0.join("outside.txt");
+            fs::write(&outside, "secret\n")?;
+            symlink(&outside, dir.0.join(".profile"))?;
+            let err = svc.update(true, None);
+            assert!(err.is_err());
+            assert_eq!(fs::read_to_string(&outside)?, "secret\n");
+        }
         Ok(())
     }
 }

@@ -4,6 +4,10 @@
 pub mod backend;
 pub mod hook;
 pub mod host_sync;
+pub mod memory_access;
+mod memory_access_targets;
+pub mod memory_connections;
+pub mod runtime_hints;
 pub mod server;
 pub mod stop_hook;
 
@@ -18,6 +22,16 @@ pub use host_sync::{
     DEFAULT_SERVER_NAME as DEFAULT_SYNC_SERVER_NAME, HostConfigFormat, MAX_HOST_CONFIG_BYTES,
     McpServerSpec, SyncOutcome, remove_host_config, remove_json_host, remove_toml_host,
     sync_host_config, sync_json_host, sync_toml_host,
+};
+pub use memory_access::{
+    MemoryAccessConfig, MemoryAccessManager, ProviderAccessStatus, SetupSummary,
+    write_memory_access,
+};
+pub use memory_connections::get_memory_connections;
+pub use runtime_hints::{
+    DEFAULT_ACP_48K_FALLBACK_HINT, DEFAULT_PLAN_UPDATE_HINT, RUNTIME_HINTS_FILENAME,
+    RUNTIME_HINTS_MAX_BYTES, RUNTIME_HINTS_MAX_LENGTH, RUNTIME_HINTS_SCOPE, RUNTIME_HINTS_VERSION,
+    get_t3_runtime_hints, set_t3_runtime_hints,
 };
 pub use server::{
     DEFAULT_FRAME_BODY_TIMEOUT, DEFAULT_MEMORY_LIMIT, DEFAULT_PROTOCOL_VERSION,

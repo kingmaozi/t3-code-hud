@@ -14,7 +14,9 @@ const {
   writeFileAtomicNoFollow,
   unlinkIfRegular,
   readLiveBridgeRecord,
+  resolveNodeRuntime,
 } = require("./hud-runtime.cjs");
+const { createRustHostBackend } = require("./rust-daemon-bridge.cjs");
 
 if (process.env) {
   process.env.PATH = [...new Set([
@@ -316,43 +318,11 @@ function createCdpHost(options = {}) {
   const skipSidecarBridge = Boolean(options.skipSidecarBridge);
   const onExit = typeof options.onExit === "function" ? options.onExit : null;
 
-  let pluginHost = options.pluginHost || null;
-  function getPluginHost() {
-    if (pluginHost) return pluginHost;
-    try {
-      const { createHubPluginHost } = require("./hub-plugin-host.cjs");
-      const homeDir = process.env.HOME || os.homedir();
-      const hubDir = options.hubDir || process.env.T3_HUB_DIR || path.join(homeDir, ".t3", "hub");
-      pluginHost = createHubPluginHost({
-        homeDir,
-        hubDir,
-        ...(options.stateFile ? { stateFile: options.stateFile } : {}),
-        ...(options.bundledPluginsDir
-          ? { bundledPluginsDir: options.bundledPluginsDir }
-          : {
-            bundledPluginsDirs: Array.isArray(options.bundledPluginsDirs)
-              ? options.bundledPluginsDirs
-              : [
-                path.join(pluginDir, "plugins"),
-                path.resolve(__dirname, "..", "plugins"),
-                path.resolve(__dirname, "plugins"),
-              ],
-          }),
-      });
-    } catch {
-      pluginHost = null;
-    }
-    return pluginHost;
-  }
-
-  let guardianMod = null;
-  try {
-    guardianMod = require(path.join(__dirname, "update-guardian.cjs"));
-  } catch {}
+  const pluginHost = options.pluginHost || null;
 
   const readBundleVersionFn = typeof options.readBundleVersion === "function"
     ? options.readBundleVersion
-    : (b) => (guardianMod && typeof guardianMod.readBundleVersion === "function" ? guardianMod.readBundleVersion(b) : null);
+    : () => null;
 
   let initialBundleInfo = null;
   if (appBundle) {
@@ -360,45 +330,60 @@ function createCdpHost(options = {}) {
   }
 
   const disposedBackends = new WeakSet();
-  let backend = options.backend || null;
+  let backend = options.backend || createRustHostBackend({
+    pluginDir,
+    runDir,
+    watchPid: targetPid,
+    hubDir: options.hubDir,
+  });
 
   function disposeBackend(target = backend) {
     if (!target || (typeof target !== "object" && typeof target !== "function") || disposedBackends.has(target)) return;
     disposedBackends.add(target);
-    try { target.stopDreamScheduler?.(); } catch {}
     try {
-      const owner = target.dispose || target.disposeRustBridges ? target : target.getMemoryPluginBackend?.();
-      if (typeof owner?.dispose === "function") owner.dispose();
-      else owner?.disposeRustBridges?.();
+      if (typeof target.dispose === "function") void Promise.resolve(target.dispose()).catch(() => {});
     } catch {}
   }
 
-  function loadBackend() {
+  async function reloadBackend() {
     if (options.backend && !options.allowBackendReload) return options.backend;
-    let cacheRoot = path.resolve(pluginDir);
-    try { cacheRoot = fs.realpathSync(pluginDir); } catch {}
-    let backendPath = path.resolve(pluginDir, "backend.cjs");
-    try { backendPath = fs.realpathSync(backendPath); } catch {}
-    const rawRoot = path.resolve(pluginDir);
-    for (const k of Object.keys(require.cache)) {
-      if (k === backendPath || k.startsWith(cacheRoot + path.sep) || k.startsWith(rawRoot + path.sep)) {
-        delete require.cache[k];
-      }
-    }
     try {
-      const next = require(backendPath);
-      if (next !== backend) disposeBackend();
-      if (pluginHost && !options.pluginHost) {
-        disposeBackend(pluginHost);
-        pluginHost = null;
+      if (typeof backend?.reload === "function") {
+        await backend.reload();
       }
-      backend = next;
       backendLastError = null;
-      return next;
+      return backend;
     } catch (err) {
       backendLastError = err?.message || String(err);
       throw err;
     }
+  }
+
+  async function getRustEnabledPlugins() {
+    try {
+      const res = await backend.hubCall("hubPlugins:getUiBundle", {});
+      return res?.ok && Array.isArray(res.plugins) ? res.plugins : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function getRustPluginState(pluginId) {
+    let list;
+    try {
+      list = await backend.hubCall("hubPlugins:list", {});
+    } catch (err) {
+      return { stateStatus: "error", installed: false, enabled: false, revision: null, code: err?.code || "PLUGIN_STATE_UNAVAILABLE", error: err?.message || String(err) };
+    }
+    if (list?.code === "PLUGIN_STATE_CORRUPT" || list?.stateStatus === "corrupt") {
+      return { stateStatus: "corrupt", installed: false, enabled: false, revision: null, code: "PLUGIN_STATE_CORRUPT", error: list?.error || "plugin_state_corrupt" };
+    }
+    if (!list || typeof list !== "object" || list.ok === false || !Array.isArray(list.installed)) {
+      return { stateStatus: "error", installed: false, enabled: false, revision: null, code: list?.code || "PLUGIN_STATE_UNAVAILABLE", error: list?.error || "plugin_state_unavailable" };
+    }
+    const item = list.installed.find((p) => p?.id === pluginId) || null;
+    if (!item) return { stateStatus: "ok", installed: false, enabled: false, revision: null };
+    return { stateStatus: "ok", installed: item.installed !== false, enabled: item.enabled === true, revision: Number.isInteger(item.revision) ? item.revision : null };
   }
 
   let httpServer = null;
@@ -587,9 +572,8 @@ function createCdpHost(options = {}) {
 
       const bridgePath = path.join(pluginDir, "hub-bridge.cjs");
       if (!fs.existsSync(bridgePath)) return null;
-      const runtime = guardianMod && typeof guardianMod.resolveNodeRuntime === "function"
-        ? guardianMod.resolveNodeRuntime({ appBundle })
-        : { bin: process.execPath, useRunAsNode: Boolean(process.versions?.electron) };
+      const runtime = resolveNodeRuntime({ appBundle })
+        || { bin: process.execPath, useRunAsNode: Boolean(process.versions?.electron) };
       if (!runtime) return null;
       const childEnv = { ...(process.env || {}), T3_HUD_DIR: pluginDir, T3_WATCH_PID: String(targetPid) };
       delete childEnv.NODE_OPTIONS;
@@ -830,21 +814,25 @@ function createCdpHost(options = {}) {
 
       // Inject each enabled & trusted plugin in its own isolated Runtime.evaluate so a syntax/runtime
       // error in any plugin can never block core HUD mounting or subsequent plugins.
-      const host = getPluginHost();
-      const enabledPlugins = host?.getEnabledPluginUiScripts?.() || [];
+      const host = pluginHost;
+      const enabledPlugins = host
+        ? (host.getEnabledPluginUiScripts?.() || [])
+        : await getRustEnabledPlugins();
       for (const ps of enabledPlugins) {
         if (!ps || typeof ps.code !== "string" || !ps.code.length) continue;
         if (!isCurrentContext(sess, context)) break;
-        const liveState = typeof host?.getPluginState === "function" ? host.getPluginState(ps.id) : null;
-        if (liveState && (!liveState.installed || !liveState.enabled || (ps.revision != null && liveState.revision !== ps.revision))) {
-          continue;
-        }
-        if (typeof host?.isTrustedForCdpInject === "function" && !host.isTrustedForCdpInject(ps.id, {
-          ...(ps.revision != null ? { expectedRevision: ps.revision } : {}),
-          ...(ps.version ? { expectedVersion: ps.version } : {}),
-          ...(ps.sha256 ? { expectedHash: ps.sha256 } : {}),
-        })) {
-          continue;
+        if (host) {
+          const liveState = typeof host.getPluginState === "function" ? host.getPluginState(ps.id) : null;
+          if (liveState && (!liveState.installed || !liveState.enabled || (ps.revision != null && liveState.revision !== ps.revision))) {
+            continue;
+          }
+          if (typeof host.isTrustedForCdpInject === "function" && !host.isTrustedForCdpInject(ps.id, {
+            ...(ps.revision != null ? { expectedRevision: ps.revision } : {}),
+            ...(ps.version ? { expectedVersion: ps.version } : {}),
+            ...(ps.sha256 ? { expectedHash: ps.sha256 } : {}),
+          })) {
+            continue;
+          }
         }
         try {
           await cdp.send("Runtime.evaluate", {
@@ -1167,28 +1155,7 @@ function createCdpHost(options = {}) {
       options.spawnUpgradeHandoff({ prevPid: targetPid, appBundle, initialBundleInfo, currentBundleInfo: nowInfo });
       return true;
     }
-    try {
-      const guardianPath = path.join(pluginDir, "update-guardian.cjs");
-      if (!fs.existsSync(guardianPath)) return false;
-      const runtime = guardianMod && typeof guardianMod.resolveNodeRuntime === "function"
-        ? guardianMod.resolveNodeRuntime({ appBundle })
-        : { bin: process.execPath, useRunAsNode: Boolean(process.versions?.electron) };
-      if (!runtime) return false;
-      const childEnv = { ...(process.env || {}), T3_HUD_DIR: pluginDir };
-      delete childEnv.NODE_OPTIONS;
-      if (runtime.useRunAsNode) childEnv.ELECTRON_RUN_AS_NODE = "1";
-      else delete childEnv.ELECTRON_RUN_AS_NODE;
-      const child = spawn(runtime.bin, [guardianPath, "--mode=upgrade-handoff", `--prev-pid=${targetPid}`], {
-        env: childEnv,
-        detached: true,
-        stdio: "ignore",
-      });
-      child.on("error", () => {});
-      child.unref();
-      return true;
-    } catch {
-      return false;
-    }
+    return false;
   }
 
   function bundleChanged(nowInfo) {
@@ -1269,6 +1236,11 @@ function createCdpHost(options = {}) {
       rpcToken = crypto.randomBytes(32).toString("hex");
       adminToken = crypto.randomBytes(32).toString("hex");
 
+      const sendJson = (res, status, payload) => {
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(payload));
+      };
+
       const server = http.createServer(async (req, res) => {
         const reqOrigin = req.headers.origin || "";
         const corsOrigin = reqOrigin ? allowedOrigin(reqOrigin) : strippedDesktopOrigin();
@@ -1280,11 +1252,7 @@ function createCdpHost(options = {}) {
           res.setHeader("Vary", "Origin");
         }
 
-        if (req.method === "OPTIONS") {
-          res.writeHead(204);
-          res.end();
-          return;
-        }
+        if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
 
         const token = req.headers["x-t3-hud-token"];
         const isRpcToken = token === rpcToken;
@@ -1300,165 +1268,113 @@ function createCdpHost(options = {}) {
         };
 
         if (req.method === "GET" && req.url === "/admin/status") {
-          if (!isAdminToken) {
-            res.writeHead(403, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-            return;
-          }
+          if (!isAdminToken) { sendJson(res, 403, { ok: false, error: "Forbidden" }); return; }
           const mountStatus = await getMountStatus();
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            ok: true,
-            pid: targetPid,
-            hostPid: process.pid,
-            transport: "cdp",
-            ...mountStatus,
-          }));
+          sendJson(res, 200, { ok: true, pid: targetPid, hostPid: process.pid, transport: "cdp", ...mountStatus });
           return;
         }
 
         bodyReader(async (body) => {
           try {
             if (req.method === "POST" && req.url === "/admin/reload-ui") {
-              if (!isAdminToken) {
-                res.writeHead(403, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-                return;
-              }
+              if (!isAdminToken) { sendJson(res, 403, { ok: false, error: "Forbidden" }); return; }
               try {
-                loadBackend();
+                await reloadBackend();
               } catch (reloadErr) {
                 const mountStatus = await getMountStatus();
-                res.writeHead(500, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({
-                  ok: false,
-                  error: reloadErr?.message || "Backend reload failed",
-                  results: [],
-                  ...mountStatus,
-                }));
+                sendJson(res, 500, { ok: false, error: reloadErr?.message || "Backend reload failed", results: [], ...mountStatus });
                 return;
               }
               const results = [];
               for (const info of getMainTargets()) {
                 results.push({ id: info.targetId, injected: await injectTarget(info.targetId, { forceReload: true }) });
               }
-              const mountStatus = await getMountStatus();
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ ok: true, results, ...mountStatus }));
+              sendJson(res, 200, { ok: true, results, ...(await getMountStatus()) });
               return;
             }
 
             if (req.method === "POST" && req.url === "/inject-plugin") {
-              if (!isAdminToken) {
-                res.writeHead(403, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-                return;
-              }
+              if (!isAdminToken) { sendJson(res, 403, { ok: false, error: "Forbidden" }); return; }
               const parsed = JSON.parse(body || "{}");
               const pluginId = typeof parsed?.id === "string" ? parsed.id.trim() : "";
-              if (!pluginId) {
-                res.writeHead(400, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "missing_plugin_id" }));
-                return;
-              }
+              if (!pluginId) { sendJson(res, 400, { ok: false, error: "missing_plugin_id" }); return; }
               const targetIdFilter = typeof parsed?.targetId === "string" && parsed.targetId.trim() ? parsed.targetId.trim() : null;
               const expectedRevision = Number.isInteger(parsed?.revision) ? parsed.revision : null;
               const expectedVersion = typeof parsed?.version === "string" && parsed.version.trim() ? parsed.version.trim() : null;
               const expectedHash = typeof parsed?.sha256 === "string" && parsed.sha256.trim() ? parsed.sha256.trim() : null;
-              const host = getPluginHost();
-              if (!host) {
-                res.writeHead(500, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "plugin_host_unavailable", id: pluginId, injected: false, mounted: false, targets: [] }));
+              const host = pluginHost;
+              const readLiveState = async () => (
+                host && typeof host.getPluginState === "function"
+                  ? host.getPluginState(pluginId)
+                  : getRustPluginState(pluginId)
+              );
+              const initialState = await readLiveState();
+              if (!initialState || initialState.stateStatus === "error") {
+                sendJson(res, 500, { ok: false, error: initialState?.error || "plugin_state_unavailable", code: initialState?.code || "PLUGIN_STATE_UNAVAILABLE", id: pluginId, injected: false, mounted: false, targets: [] });
                 return;
               }
-              const initialState = typeof host.getPluginState === "function" ? host.getPluginState(pluginId) : null;
-              if (initialState?.stateStatus === "corrupt") {
-                res.writeHead(500, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "plugin_state_corrupt", code: "PLUGIN_STATE_CORRUPT", id: pluginId, injected: false, mounted: false, targets: [] }));
+              if (initialState.stateStatus === "corrupt") {
+                sendJson(res, 500, { ok: false, error: initialState.error || "plugin_state_corrupt", code: "PLUGIN_STATE_CORRUPT", id: pluginId, injected: false, mounted: false, targets: [] });
                 return;
               }
-              if (expectedRevision !== null && initialState && (!initialState.installed || !initialState.enabled || initialState.revision !== expectedRevision)) {
-                res.writeHead(200, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({
-                  ok: false,
-                  id: pluginId,
-                  revision: initialState.revision,
-                  aborted: "revision_stale",
-                  error: "revision_stale",
-                  injected: false,
-                  mounted: false,
-                  targets: [],
-                }));
+              if (expectedRevision !== null && (!initialState.installed || !initialState.enabled || initialState.revision !== expectedRevision)) {
+                sendJson(res, 200, { ok: false, id: pluginId, revision: initialState.revision, aborted: "revision_stale", error: "revision_stale", injected: false, mounted: false, targets: [] });
                 return;
               }
-              const trustOpts = {
-                ...(expectedRevision !== null ? { expectedRevision } : {}),
-                ...(expectedVersion ? { expectedVersion } : {}),
-                ...(expectedHash ? { expectedHash } : {}),
-              };
-              if (typeof host.isTrustedForCdpInject !== "function" || !host.isTrustedForCdpInject(pluginId, trustOpts)) {
-                const detail = typeof host.verifyCdpInjectPlugin === "function" ? host.verifyCdpInjectPlugin(pluginId, trustOpts) : null;
-                res.writeHead(403, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({
-                  ok: false,
-                  id: pluginId,
-                  error: detail?.error || "plugin_not_trusted",
-                  code: detail?.code || "PLUGIN_NOT_TRUSTED",
-                  injected: false,
-                  mounted: false,
-                  targets: [],
-                }));
-                return;
+              let script = null;
+              if (host) {
+                const trustOpts = {
+                  ...(expectedRevision !== null ? { expectedRevision } : {}),
+                  ...(expectedVersion ? { expectedVersion } : {}),
+                  ...(expectedHash ? { expectedHash } : {}),
+                };
+                if (typeof host.isTrustedForCdpInject !== "function" || !host.isTrustedForCdpInject(pluginId, trustOpts)) {
+                  const detail = typeof host.verifyCdpInjectPlugin === "function" ? host.verifyCdpInjectPlugin(pluginId, trustOpts) : null;
+                  sendJson(res, 403, { ok: false, id: pluginId, error: detail?.error || "plugin_not_trusted", code: detail?.code || "PLUGIN_NOT_TRUSTED", injected: false, mounted: false, targets: [] });
+                  return;
+                }
+                script = host.getPluginUiScript?.(pluginId) || null;
+              } else {
+                const bundleRes = await backend.hubCall("hubPlugins:getUiBundle", { id: pluginId });
+                if (!bundleRes?.ok) {
+                  sendJson(res, bundleRes?.code === "PLUGIN_STATE_CORRUPT" ? 500 : 403, { ok: false, id: pluginId, error: bundleRes?.error || "plugin_not_trusted", code: bundleRes?.code || "PLUGIN_NOT_TRUSTED", injected: false, mounted: false, targets: [] });
+                  return;
+                }
+                script = bundleRes.plugin || (Array.isArray(bundleRes.plugins) ? bundleRes.plugins[0] : null);
+                if (script && (
+                  (expectedRevision !== null && script.revision !== expectedRevision) ||
+                  (expectedVersion && script.version !== expectedVersion) ||
+                  (expectedHash && script.sha256 !== expectedHash)
+                )) {
+                  sendJson(res, 403, { ok: false, id: pluginId, error: "plugin_not_trusted", code: "PLUGIN_NOT_TRUSTED", injected: false, mounted: false, targets: [] });
+                  return;
+                }
               }
-              const script = host.getPluginUiScript?.(pluginId) || null;
               if (!script || typeof script.code !== "string") {
-                res.writeHead(404, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "plugin_ui_not_found", id: pluginId, injected: false, mounted: false, targets: [] }));
+                sendJson(res, 404, { ok: false, error: "plugin_ui_not_found", id: pluginId, injected: false, mounted: false, targets: [] });
                 return;
               }
               const activeRevision = expectedRevision ?? initialState?.revision ?? script.revision ?? null;
               const pluginExpr = buildPluginInjectExpression(pluginId, script.code);
               const candidateTargets = getMainTargets().filter((info) => !targetIdFilter || info.targetId === targetIdFilter);
               if (targetIdFilter && candidateTargets.length === 0) {
-                res.writeHead(404, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({
-                  ok: false,
-                  id: pluginId,
-                  version: script.version || null,
-                  revision: activeRevision,
-                  error: "target_not_found",
-                  injected: false,
-                  mounted: false,
-                  targets: [],
-                }));
+                sendJson(res, 404, { ok: false, id: pluginId, version: script.version || null, revision: activeRevision, error: "target_not_found", injected: false, mounted: false, targets: [] });
                 return;
               }
               const injectedTargets = [];
               let aborted = null;
+              let abortedCode = null;
               for (const info of candidateTargets) {
                 const sess = sessions.get(info.targetId);
                 const context = sess?.verifiedContext;
                 if (!sess || !context || !isCurrentContext(sess, context)) continue;
-
-                // Re-verify enabled + revision right before Runtime.evaluate on every target
-                if (typeof host.getPluginState === "function") {
-                  const liveState = host.getPluginState(pluginId);
-                  if (liveState.stateStatus === "corrupt") {
-                    aborted = "state_corrupt";
-                    break;
-                  }
-                  if (!liveState.installed || !liveState.enabled || (activeRevision !== null && liveState.revision !== activeRevision)) {
-                    aborted = "revision_stale";
-                    break;
-                  }
-                }
-
+                const liveState = await readLiveState();
+                if (!liveState || liveState.stateStatus === "error") { aborted = liveState?.error || "plugin_state_unavailable"; abortedCode = liveState?.code || "PLUGIN_STATE_UNAVAILABLE"; break; }
+                if (liveState.stateStatus === "corrupt") { aborted = "state_corrupt"; abortedCode = "PLUGIN_STATE_CORRUPT"; break; }
+                if (!liveState.installed || !liveState.enabled || (activeRevision !== null && liveState.revision !== activeRevision)) { aborted = "revision_stale"; break; }
                 try {
                   const evalRes = await cdp.send("Runtime.evaluate", {
-                    expression: pluginExpr,
-                    uniqueContextId: context.uniqueId,
-                    returnByValue: true,
-                    awaitPromise: false,
+                    expression: pluginExpr, uniqueContextId: context.uniqueId, returnByValue: true, awaitPromise: false,
                   }, sess.sessionId, 15000);
                   if (!isCurrentContext(sess, context)) {
                     injectedTargets.push({ id: info.targetId, injected: false, mounted: false, error: "context_changed" });
@@ -1469,28 +1385,24 @@ function createCdpHost(options = {}) {
                     injectedTargets.push({ id: info.targetId, injected: false, mounted: false, error: String(errMsg) });
                     continue;
                   }
-                  if (typeof host.getPluginState === "function") {
-                    const afterState = host.getPluginState(pluginId);
-                    if (!afterState.installed || !afterState.enabled || (activeRevision !== null && afterState.revision !== activeRevision)) {
-                      try {
-                        await cdp.send("Runtime.evaluate", {
-                          expression: buildPluginUnmountExpression(pluginId),
-                          uniqueContextId: context.uniqueId,
-                          returnByValue: true,
-                          awaitPromise: false,
-                        }, sess.sessionId, 3000);
-                      } catch {}
-                      injectedTargets.push({ id: info.targetId, injected: false, mounted: false, error: "revision_stale" });
-                      aborted = "revision_stale";
-                      break;
-                    }
+                  const afterState = await readLiveState();
+                  if (!afterState || afterState.stateStatus !== "ok" || !afterState.installed || !afterState.enabled || (activeRevision !== null && afterState.revision !== activeRevision)) {
+                    try {
+                      await cdp.send("Runtime.evaluate", {
+                        expression: buildPluginUnmountExpression(pluginId), uniqueContextId: context.uniqueId, returnByValue: true, awaitPromise: false,
+                      }, sess.sessionId, 3000);
+                    } catch {}
+                    const postErr = !afterState || afterState.stateStatus === "error" ? (afterState?.error || "plugin_state_unavailable") : afterState.stateStatus === "corrupt" ? "state_corrupt" : "revision_stale";
+                    if (!afterState || afterState.stateStatus === "error") abortedCode = afterState?.code || "PLUGIN_STATE_UNAVAILABLE";
+                    else if (afterState.stateStatus === "corrupt") abortedCode = "PLUGIN_STATE_CORRUPT";
+                    injectedTargets.push({ id: info.targetId, injected: false, mounted: false, error: postErr });
+                    aborted = postErr;
+                    break;
                   }
                   const isMounted = evalRes?.result?.value === true;
-                  if (isMounted) {
-                    injectedTargets.push({ id: info.targetId, injected: true, mounted: true });
-                  } else {
-                    injectedTargets.push({ id: info.targetId, injected: true, mounted: false, error: "plugin_not_mounted" });
-                  }
+                  injectedTargets.push(isMounted
+                    ? { id: info.targetId, injected: true, mounted: true }
+                    : { id: info.targetId, injected: true, mounted: false, error: "plugin_not_mounted" });
                 } catch (err) {
                   injectedTargets.push({ id: info.targetId, injected: false, mounted: false, error: err?.message || String(err) });
                 }
@@ -1500,46 +1412,31 @@ function createCdpHost(options = {}) {
               const allMounted = injectedTargets.length > 0 && injectedTargets.every((t) => t.injected === true && t.mounted === true);
               const ok = !aborted && (injectedTargets.length === 0 ? true : allMounted);
               const error = aborted || firstTargetError || null;
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({
-                ok,
-                id: pluginId,
-                version: script.version || null,
-                revision: activeRevision,
-                sha256: script.sha256 || null,
-                injected: anyInjected,
-                mounted: allMounted,
-                ...(aborted ? { aborted } : {}),
-                ...(error ? { error } : {}),
-                targets: injectedTargets,
-              }));
+              sendJson(res, abortedCode ? 500 : 200, {
+                ok, id: pluginId, version: script.version || null, revision: activeRevision, sha256: script.sha256 || null,
+                injected: anyInjected, mounted: allMounted, ...(aborted ? { aborted } : {}), ...(abortedCode ? { code: abortedCode } : {}), ...(error ? { error } : {}), targets: injectedTargets,
+              });
               return;
             }
 
             if (req.method === "POST" && req.url === "/unmount-plugin") {
-              if (!isAdminToken) {
-                res.writeHead(403, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-                return;
-              }
-              const host = getPluginHost();
-              if (!host) {
-                res.writeHead(500, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "plugin_host_unavailable", unmounted: false, targets: [] }));
-                return;
-              }
+              if (!isAdminToken) { sendJson(res, 403, { ok: false, error: "Forbidden" }); return; }
+              const host = pluginHost;
               const parsed = JSON.parse(body || "{}");
               const pluginId = typeof parsed?.id === "string" ? parsed.id.trim() : "";
               if (!pluginId || !/^[a-z0-9][a-z0-9-_]{0,63}$/.test(pluginId)) {
-                res.writeHead(400, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "invalid_plugin_id" }));
+                sendJson(res, 400, { ok: false, error: "invalid_plugin_id" });
                 return;
               }
               if (parsed?.targetId !== undefined && parsed?.targetId !== null) {
-                res.writeHead(400, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "global_op_rejects_targetId" }));
+                sendJson(res, 400, { ok: false, error: "global_op_rejects_targetId" });
                 return;
               }
+              const readLiveState = async () => (
+                host && typeof host.getPluginState === "function"
+                  ? host.getPluginState(pluginId)
+                  : getRustPluginState(pluginId)
+              );
               const expectedRevision = Number.isInteger(parsed?.revision) ? parsed.revision : null;
               const candidateTargets = getMainTargets();
               const unmountExpr = buildPluginUnmountExpression(pluginId);
@@ -1549,27 +1446,17 @@ function createCdpHost(options = {}) {
                 const sess = sessions.get(info.targetId);
                 const context = sess?.verifiedContext;
                 if (!sess || !context || !isCurrentContext(sess, context)) continue;
-
-                if (typeof host.getPluginState === "function") {
-                  const st = host.getPluginState(pluginId);
-                  if (st?.stateStatus === "corrupt") {
-                    unmountedTargets.push({ id: info.targetId, unmounted: false, error: "state_corrupt" });
-                    aborted = "state_corrupt";
-                    break;
-                  }
-                  if (st && ((st.installed && st.enabled) || (expectedRevision !== null && st.revision !== expectedRevision))) {
-                    unmountedTargets.push({ id: info.targetId, unmounted: false, error: "revision_stale" });
-                    aborted = "revision_stale";
-                    break;
-                  }
+                const st = await readLiveState();
+                if (!st || st.stateStatus === "error") { unmountedTargets.push({ id: info.targetId, unmounted: false, error: st?.error || "plugin_state_unavailable" }); aborted = st?.error || "plugin_state_unavailable"; break; }
+                if (st.stateStatus === "corrupt") { unmountedTargets.push({ id: info.targetId, unmounted: false, error: "state_corrupt" }); aborted = "state_corrupt"; break; }
+                if ((st.installed && st.enabled) || (expectedRevision !== null && st.revision !== expectedRevision)) {
+                  unmountedTargets.push({ id: info.targetId, unmounted: false, error: "revision_stale" });
+                  aborted = "revision_stale";
+                  break;
                 }
-
                 try {
                   const evalRes = await cdp.send("Runtime.evaluate", {
-                    expression: unmountExpr,
-                    uniqueContextId: context.uniqueId,
-                    returnByValue: true,
-                    awaitPromise: false,
+                    expression: unmountExpr, uniqueContextId: context.uniqueId, returnByValue: true, awaitPromise: false,
                   }, sess.sessionId, 5000);
                   if (!isCurrentContext(sess, context)) {
                     unmountedTargets.push({ id: info.targetId, unmounted: false, error: "context_changed" });
@@ -1583,54 +1470,33 @@ function createCdpHost(options = {}) {
                   unmountedTargets.push({ id: info.targetId, unmounted: false, error: err?.message || String(err) });
                 }
               }
-              if (!aborted && unmountedTargets.length === 0 && typeof host.getPluginState === "function") {
-                const st = host.getPluginState(pluginId);
-                if (st?.stateStatus === "corrupt") {
-                  aborted = "state_corrupt";
-                } else if (st && ((st.installed && st.enabled) || (expectedRevision !== null && st.revision !== expectedRevision))) {
-                  aborted = "revision_stale";
-                }
+              if (!aborted && unmountedTargets.length === 0) {
+                const st = await readLiveState();
+                if (st?.stateStatus === "corrupt") aborted = "state_corrupt";
+                else if (st && ((st.installed && st.enabled) || (expectedRevision !== null && st.revision !== expectedRevision))) aborted = "revision_stale";
               }
               const firstError = aborted || unmountedTargets.find((t) => t.error)?.error || null;
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({
-                ok: !aborted && !firstError,
-                id: pluginId,
-                revision: expectedRevision,
+              sendJson(res, 200, {
+                ok: !aborted && !firstError, id: pluginId, revision: expectedRevision,
                 unmounted: unmountedTargets.some((t) => t.unmounted === true),
-                ...(aborted ? { aborted } : {}),
-                ...(firstError ? { error: firstError } : {}),
-                targets: unmountedTargets,
-              }));
+                ...(aborted ? { aborted } : {}), ...(firstError ? { error: firstError } : {}), targets: unmountedTargets,
+              });
               return;
             }
 
             if (req.method === "POST" && req.url === "/rpc") {
-              if (!isRpcToken && !isAdminToken) {
-                res.writeHead(403, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-                return;
-              }
+              if (!isRpcToken && !isAdminToken) { sendJson(res, 403, { ok: false, error: "Forbidden" }); return; }
               const { method, args = [] } = JSON.parse(body || "{}");
-              if (!backend) loadBackend();
               let out;
-              if (method === "getThreadStats") {
-                out = backend.getThreadStats(args[0]);
-              } else if (method === "priceRemoteProjection") {
-                out = backend.priceRemoteProjection(args[0]);
-              } else if (method === "getGitGraph") {
-                out = await backend.getGitGraph(args[0], args[1], args[2]);
-              } else if (method === "getCommitDetail") {
-                out = await backend.getCommitDetail(args[0], args[1], args[2]);
-              } else if (method === "getRemoteGitGraph") {
-                out = await backend.getRemoteGitGraph(args[0]);
-              } else if (method === "getRemoteCommitDetail") {
-                out = await backend.getRemoteCommitDetail(args[0]);
-              } else if (method === "getConfig") {
-                out = backend.getConfig();
-              } else if (method === "setConfig") {
-                out = backend.setConfig(args[0]);
-              } else if (method === "hubCall") {
+              if (method === "getThreadStats") out = await backend.getThreadStats(args[0]);
+              else if (method === "priceRemoteProjection") out = await backend.priceRemoteProjection(args[0]);
+              else if (method === "getGitGraph") out = await backend.getGitGraph(args[0], args[1], args[2]);
+              else if (method === "getCommitDetail") out = await backend.getCommitDetail(args[0], args[1], args[2]);
+              else if (method === "getRemoteGitGraph") out = await backend.getRemoteGitGraph(args[0]);
+              else if (method === "getRemoteCommitDetail") out = await backend.getRemoteCommitDetail(args[0]);
+              else if (method === "getConfig") out = await backend.getConfig();
+              else if (method === "setConfig") out = await backend.setConfig(args[0]);
+              else if (method === "hubCall") {
                 const action = args[0];
                 let callPayload = args[1];
                 if (callPayload && typeof callPayload === "object" && !Array.isArray(callPayload)) {
@@ -1643,22 +1509,19 @@ function createCdpHost(options = {}) {
               } else {
                 out = { ok: false, error: "Unknown method" };
               }
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify(out));
+              sendJson(res, 200, out);
               return;
             }
 
-            res.writeHead(404, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "Not found" }));
+            sendJson(res, 404, { ok: false, error: "Not found" });
           } catch (err) {
             const extra = typeof backend?.safeErrorFields === "function"
               ? backend.safeErrorFields(err)
               : extractSafeErrorFields(err);
-            res.writeHead(500, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({
+            sendJson(res, 500, {
               ok: false, error: err?.message || "RPC failed", ...extra,
               ...(extra.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { outcomeUnknown: true } : {}),
-            }));
+            });
           }
         });
       });
@@ -1686,9 +1549,6 @@ function createCdpHost(options = {}) {
     }
     if (!cdpUrl) {
       throw new Error("Missing cdpUrl");
-    }
-    if (!backend) {
-      loadBackend();
     }
     const info = await startHttpServer();
     await connectCdp();

@@ -1289,8 +1289,7 @@ describe("Subagent independent polling, plan isolation, XSS escaping, anti-colli
     assert.equal(sharedWindow.__t3HudLastTaskRuntime.taskRuntime.elapsedMs, 12_000);
   });
 
-  it("P2-1: buildProjectionPayload emits subagent runtime & human taskStartedAtMs consumed by backend priceRemoteProjection", () => {
-    const backend = require(path.join(REPO, "src", "backend.cjs"));
+  it("P2-1: buildProjectionPayload emits subagent runtime & human taskStartedAtMs", () => {
     const toEpochMsCode = sourceBetween("  function toEpochMs(", "  function extractLastThreadIdFromHint(");
     const buildPayloadCode = sourceBetween("  function buildProjectionPayload(", "  function readFiberThreadProjection(");
     const buildProjectionPayload = vm.runInNewContext(`${toEpochMsCode}\n${buildPayloadCode}\nbuildProjectionPayload`, {});
@@ -1343,13 +1342,6 @@ describe("Subagent independent polling, plan isolation, XSS escaping, anti-colli
     assert.equal(payload.activeSubagentCount, 1);
     assert.equal(payload.subagents.length, 2);
     assert.equal(payload.taskStartedAtMs, T_HUMAN);
-
-    const priced = backend.priceRemoteProjection(payload);
-    assert.equal(priced.ok, true);
-    assert.equal(priced.taskRuntime.activeSubagentCount, 1);
-    assert.equal(priced.taskRuntime.isRunning, true);
-    assert.equal(priced.taskRuntime.mainRunning, false);
-    assert.equal(priced.taskRuntime.startedAtMs, T_HUMAN);
   });
 
   it("P2-2: main bar and subagent bar prioritize prevDecodeTps and prevTurnRate over current-turn values", () => {
@@ -1602,8 +1594,7 @@ describe("Subagent independent polling, plan isolation, XSS escaping, anti-colli
     assert.equal(calls.length, 0, "generic [data-split-pane] without subagent marker must still trigger 0 local RPCs");
   });
 
-  it("P1-6: buildProjectionPayload forwards taskRunId and subagents[].runId so priceRemoteProjection ignores stale run_1 running subagents", () => {
-    const backend = require(path.join(REPO, "src", "backend.cjs"));
+  it("P1-6: buildProjectionPayload forwards taskRunId and subagents[].runId to distinguish stale run_1 subagents", () => {
     const toEpochMsCode = sourceBetween("  function toEpochMs(", "  function extractLastThreadIdFromHint(");
     const buildPayloadCode = sourceBetween("  function buildProjectionPayload(", "  function readFiberThreadProjection(");
     const buildProjectionPayload = vm.runInNewContext(`${toEpochMsCode}\n${buildPayloadCode}\nbuildProjectionPayload`, {});
@@ -1649,11 +1640,5 @@ describe("Subagent independent polling, plan isolation, XSS escaping, anti-colli
     assert.equal(payload.subagents.length, 1);
     assert.equal(payload.subagents[0].runId, "run_1");
     assert.equal(payload.taskStartedAtMs, T_RUN2_USER);
-
-    const priced = backend.priceRemoteProjection(payload);
-    assert.equal(priced.ok, true);
-    assert.equal(priced.taskRuntime.isRunning, false);
-    assert.equal(priced.taskRuntime.activeSubagentCount, 0);
-    assert.equal(priced.taskRuntime.elapsedMs, 5000);
   });
 });

@@ -857,15 +857,38 @@ test("the memory workbench contains no Dream controls or Dream RPC path", async 
   assert.doesNotMatch(calls.join(" "), /memory:dream/);
 });
 
-test("the memory-only Hub keeps its supported RPCs dispatched and exposes no legacy page routes", () => {
-  const backend = fs.readFileSync(path.join(repo, "src/backend.cjs"), "utf8");
-  const cases = new Set([...backend.matchAll(/case\s+"([\w:]+)"\s*:/g)].map((m) => m[1]));
-  const combinedSource = drawerSource + "\n" + memoryPluginSource;
-  const actions = new Set([...combinedSource.matchAll(/"((?:hub|hubPlugins|plugins|hooks|skills|subagents|mcp|memory|board|settings|agentsMd|embed|slash):[\w:]+)"/g)].map((m) => m[1]));
-  for (const domain of ["skills", "mcp"]) for (const op of ["list", "toggleAgent"]) actions.add(`${domain}:${op}`);
-  for (const action of actions) assert.ok(cases.has(action), `missing backend RPC: ${action}`);
+test("the memory-only Hub keeps its supported RPCs dispatched in Rust and exposes no legacy page routes", () => {
+  const rustRouter = fs.readFileSync(path.join(repo, "rust/crates/t3-daemon/src/router.rs"), "utf8");
+  const routerCases = new Set(
+    [...rustRouter.matchAll(/"((?:hub|hubPlugins|memory|board|artifact|settings|embed|quota|guardian|git|telemetry|config|hud|daemon|providerResources):[\w:]*\w)"\s*(?:\||=>|\))/g)]
+      .map((m) => m[1])
+  );
+  const activeFrontends = [
+    ["src/renderer-ui.js", rendererSource],
+    ["src/hub-drawer-ui.js", drawerSource],
+    ["plugins/t3-hub-memory/ui.js", memoryPluginSource],
+  ];
+  const activeActions = new Map();
+  const actionRe = /"((?:hub|hubPlugins|memory|board|artifact|settings|embed|quota|guardian|git|telemetry|config|hud|daemon|providerResources):[\w:]*\w)"/g;
+  // Non-call transport guard string in renderer-ui.js (only guards legacy dream read timeout).
+  const transportGuardOnly = new Set(["memory:dream:get"]);
+  for (const [rel, source] of activeFrontends) {
+    for (const match of source.matchAll(actionRe)) {
+      const action = match[1];
+      if (transportGuardOnly.has(action)) continue;
+      if (!activeActions.has(action)) activeActions.set(action, rel);
+    }
+  }
+  assert.ok(activeActions.size >= 25, `expected automated scan to find >=25 active frontend RPC actions, got ${activeActions.size}`);
+  const missing = [];
+  for (const [action, rel] of activeActions.entries()) {
+    if (!routerCases.has(action)) missing.push(`${action} (${rel})`);
+  }
+  assert.deepEqual(missing, [], `active frontend RPCs missing from rust/crates/t3-daemon/src/router.rs: ${missing.join(", ")}`);
   assert.match(memoryPluginSource, /registerDrawerApp\(\{\s*id:\s*"memory"/);
-  for (const tab of ["skills", "mcp", "plugins", "hooks", "subagents", "settings", "board", "agents"]) assert.ok(drawerSource.includes(`case "${tab}"` ) === false, `${tab} must not be a routable page`);
+  for (const tab of ["skills", "mcp", "plugins", "hooks", "subagents", "settings", "board", "agents"]) {
+    assert.ok(drawerSource.includes(`case "${tab}"`) === false, `${tab} must not be a routable page`);
+  }
 });
 
 test("renderer escapes both quote types and file change counts, and tolerates a missing detail hash", () => {
@@ -1136,171 +1159,6 @@ test("non-modal inline dialogs occlude only overlapping composer or visible Hub 
 
 
 
-function issue8BoardFixture(t) {
-  const { DatabaseSync } = require("node:sqlite");
-  const { createTaskBoard } = require("../src/hub-task-board.cjs");
-  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-issue8-")));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const root = path.join(home, ".gemini/antigravity/brain"), session = path.join(root, "thread-a"), sibling = path.join(root, "thread-b");
-  for (const dir of [session, sibling]) {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, "task.md"), `# ${path.basename(dir)}\n- [ ] task\n`);
-    fs.utimesSync(path.join(dir, "task.md"), new Date("2020-01-01"), new Date("2020-01-01"));
-  }
-  const projectRoot = path.join(home, "project"), dbPath = path.join(home, "state.sqlite"), db = new DatabaseSync(dbPath);
-  db.exec("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, title TEXT, project_id TEXT); CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT)");
-  db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?)").run("thread-a", "fixture", "p");
-  db.prepare("INSERT INTO projection_projects VALUES (?,?,NULL)").run("p", projectRoot); db.close();
-  const board = createTaskBoard({ homeDir: home, t3DbPath: dbPath, hubPlansDir: path.join(home, "plans"), agyBrainDirs: [root], now: () => Date.parse("2026-11-16T12:00:00Z") });
-  return { home, root, session, sibling, board, query: { threadId: "thread-a", projectRoot, strictThreadMatch: true } };
-}
-
-for (const operation of ["preview", "reveal"]) for (const replacement of ["symlink", "directory"]) {
-  test(`Issue #8 [1] ${operation} rejects a session ${replacement} replacement after listing`, async (t) => {
-    const f = issue8BoardFixture(t), calls = [];
-    const { createArtifactAccess } = require("../src/hub-artifact-access.cjs");
-    const board = { verifyArtifactScope: f.board.verifyArtifactScope, getBoardSnapshot(q) {
-      const snapshot = f.board.getBoardSnapshot(q);
-      assert.ok(snapshot.artifacts.some(a => a.name === "task.md"));
-      fs.renameSync(f.session, f.session + "-old");
-      if (replacement === "symlink") fs.symlinkSync(f.sibling, f.session);
-      else { fs.mkdirSync(f.session); fs.copyFileSync(path.join(f.sibling, "task.md"), path.join(f.session, "task.md")); }
-      return snapshot;
-    } };
-    const access = createArtifactAccess({ homeDir: f.home, board, open: async (...args) => calls.push(args) });
-    await assert.rejects(access({ ...f.query, path: path.join(f.session, "task.md"), operation }), /会话|路径|变化|实体/);
-    assert.equal(calls.length, 0, "a replaced session must never reach Finder");
-  });
-}
-
-test("Issue #8 [1] preview binds the opened fd to the listed file inode", async (t) => {
-  const f = issue8BoardFixture(t), target = path.join(f.session, "task.md");
-  const source = fs.readFileSync(path.join(repo, "src/hub-artifact-access.cjs"), "utf8"), module = { exports: {} };
-  let swapped = false;
-  const guardedFs = Object.create(fs);
-  guardedFs.openSync = (file, ...args) => {
-    if (file === target && !swapped) {
-      swapped = true; fs.renameSync(target, target + ".old"); fs.writeFileSync(target, "SIBLING CONTENT MUST NOT LEAK");
-    }
-    return fs.openSync(file, ...args);
-  };
-  vm.runInNewContext(source, { module, exports: module.exports, require: name => name === "node:fs" ? guardedFs : require(name), Buffer, process });
-  const access = module.exports.createArtifactAccess({ homeDir: f.home, board: f.board, open: async () => assert.fail("preview must not reach Finder") });
-  await assert.rejects(access({ ...f.query, path: target, operation: "preview" }), /会话|路径|变化|实体/);
-  assert.equal(swapped, true, "the race must occur between path validation and open");
-});
-
-function issue8Ui(rpc, environment = {}) {
-  const ui = harness(rpc, environment);
-  ui.ready(); Object.assign(ui.state, { connected: true, open: true, tab: "board", threadId: "thread-a", projectRoot: "/fixture", context: { threadId: "thread-a" } });
-  return ui;
-}
-test("Issue #8 [1] preview rechecks the directory chain even when the fd still points to the original inode", async (t) => {
-  const f = issue8BoardFixture(t), target = path.join(f.session, "task.md"), module = { exports: {} }, guardedFs = Object.create(fs);
-  let swapped = false;
-  guardedFs.openSync = (file, ...args) => {
-    const fd = fs.openSync(file, ...args);
-    if (file === target && !swapped) {
-      swapped = true; fs.renameSync(f.session, f.session + "-old"); fs.symlinkSync(f.sibling, f.session);
-    }
-    return fd;
-  };
-  vm.runInNewContext(fs.readFileSync(path.join(repo, "src/hub-artifact-access.cjs"), "utf8"), { module, exports: module.exports, require: name => name === "node:fs" ? guardedFs : require(name), Buffer, process });
-  const access = module.exports.createArtifactAccess({ homeDir: f.home, board: f.board, open: async () => assert.fail("must not reveal a replaced directory") });
-  await assert.rejects(access({ ...f.query, path: target, operation: "preview" }), /会话|路径|变化|实体/);
-  assert.equal(swapped, true);
-});
-
-for (const kind of ["file", "directory"]) for (const ancestor of ["session", "trusted-parent", "provider-parent", "home", "leaf"]) {
-  test(`Issue #8 tail [2] reveal rejects an ABA ${ancestor} replacement for a ${kind}`, async (t) => {
-    const f = issue8BoardFixture(t), { createArtifactAccess } = require("../src/hub-artifact-access.cjs");
-    const target = path.join(f.session, kind === "file" ? "task.md" : "output");
-    if (kind === "directory") {
-      fs.mkdirSync(target);
-      fs.writeFileSync(target + ".metadata.json", JSON.stringify({ userFacing: true }));
-    }
-    const replaced = ancestor === "session" ? f.session : ancestor === "trusted-parent" ? path.dirname(f.root) : ancestor === "provider-parent" ? path.dirname(path.dirname(f.root)) : ancestor === "home" ? f.home : target;
-    const before = fs.lstatSync(replaced, { bigint: true });
-    let revealed = false;
-    const access = createArtifactAccess({ homeDir: f.home, board: f.board, open: async () => {
-      revealed = true;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
-      fs.renameSync(replaced, replaced + ".aba-original");
-      fs.symlinkSync(kind === "file" && ancestor === "leaf" ? path.join(f.sibling, "task.md") : f.sibling, replaced);
-      assert.equal(fs.lstatSync(replaced).isSymbolicLink(), true);
-      await new Promise(setImmediate);
-      fs.unlinkSync(replaced);
-      fs.renameSync(replaced + ".aba-original", replaced);
-      const after = fs.lstatSync(replaced, { bigint: true });
-      assert.equal(after.dev, before.dev); assert.equal(after.ino, before.ino);
-      assert.notEqual(after.ctimeNs, before.ctimeNs, "the restored entity retains inode identity but records the rename");
-    } });
-    await assert.rejects(access({ ...f.query, path: target, operation: "reveal" }), /会话|路径|变化|实体/);
-    assert.equal(revealed, true, "the ABA must occur during the external reveal");
-  });
-}
-
-for (const kind of ["file", "directory"]) for (const outcome of ["success", "failure"]) {
-  test(`Issue #8 tail [2] reveal retains nofollow ${kind} and ancestor handles until ${outcome}`, async (t) => {
-    const f = issue8BoardFixture(t), module = { exports: {} }, guardedFs = Object.create(fs), handles = new Map();
-    const target = path.join(f.session, kind === "file" ? "task.md" : "output");
-    if (kind === "directory") {
-      fs.mkdirSync(target);
-      fs.writeFileSync(target + ".metadata.json", JSON.stringify({ userFacing: true }));
-    }
-    guardedFs.openSync = (file, flags, ...args) => {
-      const fd = fs.openSync(file, flags, ...args); handles.set(fd, { file, flags }); return fd;
-    };
-    guardedFs.closeSync = (fd) => { handles.delete(fd); return fs.closeSync(fd); };
-    vm.runInNewContext(fs.readFileSync(path.join(repo, "src/hub-artifact-access.cjs"), "utf8"), { module, exports: module.exports, require: name => name === "node:fs" ? guardedFs : require(name), Buffer, process });
-    const access = module.exports.createArtifactAccess({ homeDir: f.home, board: f.board, open: async () => {
-      for (const file of [path.dirname(f.root), f.root, f.session, target]) {
-        const held = [...handles].find(([, item]) => item.file === file);
-        assert.ok(held, `reveal must retain the verified handle for ${path.basename(file)}`);
-        assert.ok(held[1].flags & fs.constants.O_NOFOLLOW);
-        const stat = fs.fstatSync(held[0], { bigint: true });
-        assert.equal(typeof stat.ctimeNs, "bigint");
-      }
-      await new Promise(setImmediate);
-      assert.ok(handles.size >= 4, "handles must remain open across the asynchronous boundary");
-      if (outcome === "failure") throw new Error("simulated Finder failure");
-    } });
-    try {
-      if (outcome === "failure") await assert.rejects(access({ ...f.query, path: target, operation: "reveal" }), /simulated Finder failure/);
-      else assert.equal((await access({ ...f.query, path: target, operation: "reveal" })).kind, "revealed");
-      assert.equal(handles.size, 0, "all handles are released on either outcome");
-    } finally { for (const fd of handles.keys()) fs.closeSync(fd); }
-  });
-}
-test("Issue #8 [2] clearing an absent manual slot preserves the external plan and rejects a newly created manual plan", (t) => {
-  const { board, query, session } = issue8BoardFixture(t), file = path.join(session, "task.md"), original = fs.readFileSync(file, "utf8");
-  const external = board.getBoardSnapshot(query);
-  assert.equal(external.source, "agy-brain"); assert.equal(external.planRevision, "");
-  assert.deepEqual(board.clearPlan({ ...query, expectedRevision: "" }), { deleted: 0 });
-  assert.equal(fs.readFileSync(file, "utf8"), original);
-  board.updatePlan({ ...query, steps: [{ text: "new manual plan" }] });
-  assert.throws(() => board.clearPlan({ ...query, expectedRevision: "" }), { code: "PLAN_CONFLICT" });
-  assert.equal(board.getBoardSnapshot(query).steps[0].text, "new manual plan");
-});
-test("Issue #8 [2] clearPlan CAS refuses a newer on-disk manual plan", (t) => {
-  const f = issue8BoardFixture(t), { board, query } = f;
-  board.updatePlan({ ...query, steps: [{ text: "old" }] });
-  const old = board.getBoardSnapshot(query);
-  board.updatePlan({ ...query, steps: [{ text: "unseen new plan" }] });
-  assert.throws(() => board.clearPlan({ ...query, expectedRevision: old.planRevision }), { code: "PLAN_CONFLICT" });
-  assert.equal(board.getBoardSnapshot(query).steps[0].text, "unseen new plan");
-});
-
-test("Issue #8 [3] content revision rejects a stale full-plan overwrite even at the same timestamp", (t) => {
-  const { board, query } = issue8BoardFixture(t);
-  board.updatePlan({ ...query, steps: [{ id: "a", text: "A" }] });
-  const old = board.getBoardSnapshot(query);
-  board.updatePlan({ ...query, steps: [{ id: "a", text: "A" }, { id: "c", text: "concurrent C" }] });
-  const latest = board.getBoardSnapshot(query);
-  assert.equal(old.updatedAt, latest.updatedAt, "timestamp equality cannot establish content identity");
-  assert.throws(() => board.updatePlan({ ...query, expectedRevision: old.planRevision, steps: [{ id: "a", text: "A", status: "completed" }] }), { code: "PLAN_CONFLICT" });
-  assert.ok(board.getBoardSnapshot(query).steps.some(s => s.text === "concurrent C"));
-});
 test("thread IDs follow threads, _chat, hash, UUID, then current context", () => {
   const ui = harness();
   const uuid = "4cdaf1fc-2929-415a-b055-3c06ef547683";

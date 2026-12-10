@@ -19,7 +19,8 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const electron = require("electron");
-const { readLiveBridgeRecord } = require("./hud-runtime.cjs");
+const { ensurePrivateDir, readLiveBridgeRecord, writeFileAtomicNoFollow } = require("./hud-runtime.cjs");
+const { createRustHostBackend } = require("./rust-daemon-bridge.cjs");
 if (process.env) {
   process.env.PATH = [...new Set([
     path.join(os.homedir(), ".local", "bin"), path.join(os.homedir(), ".t3", "bin"),
@@ -27,16 +28,12 @@ if (process.env) {
     "/usr/bin", "/bin", "/usr/sbin", "/sbin",
   ].filter(Boolean))].join(path.delimiter);
 }
-const BACKEND_PATH = path.join(__dirname, "backend.cjs");
-let backend = require(BACKEND_PATH);
-function reloadBackend() {
+const PLUGIN_DIR = (process.env && process.env.T3_HUD_DIR) || path.join(os.homedir(), ".t3", "hud-plugin");
+const HUD_RUN_DIR = path.join(PLUGIN_DIR, "run");
+let backend = createRustHostBackend({ pluginDir: PLUGIN_DIR, runDir: HUD_RUN_DIR, watchPid: process.pid });
+async function reloadBackend() {
   try {
-    for (const k of Object.keys(require.cache)) {
-      if (k === BACKEND_PATH || k.startsWith(__dirname + path.sep)) {
-        delete require.cache[k];
-      }
-    }
-    backend = require(BACKEND_PATH);
+    await backend.reload();
     return true;
   } catch {
     return false;
@@ -45,7 +42,6 @@ function reloadBackend() {
 
 const PRELOAD_BRIDGE_PATH = path.join(__dirname, "preload-bridge.cjs");
 const RENDERER_UI_PATH = path.join(__dirname, "renderer-ui.js");
-const HUD_RUN_DIR = path.join((process.env && process.env.T3_HUD_DIR) || path.join(os.homedir(), ".t3", "hud-plugin"), "run");
 // Per-process records prevent a second launch from replacing the active RPC.
 const RPC_INFO_FILE = path.join(HUD_RUN_DIR, `rpc-${process.pid}.json`);
 
@@ -55,43 +51,13 @@ let capturedT3Origin = null;
 let rpcToken = null;
 let adminToken = null;
 
-function ensureRunDir() {
-  try {
-    let st = null;
-    try {
-      st = fs.lstatSync(HUD_RUN_DIR);
-    } catch {
-      st = null;
-    }
-    if (st && st.isSymbolicLink()) {
-      try {
-        fs.unlinkSync(HUD_RUN_DIR);
-      } catch {}
-      st = null;
-    }
-    if (st && !st.isDirectory()) {
-      try {
-        fs.unlinkSync(HUD_RUN_DIR);
-      } catch {}
-      st = null;
-    }
-    fs.mkdirSync(HUD_RUN_DIR, { recursive: true, mode: 0o700 });
-    try {
-      fs.chmodSync(HUD_RUN_DIR, 0o700);
-    } catch {}
-  } catch {}
-}
-
 function writeRpcInfo() {
-  ensureRunDir();
-  const temp = `${RPC_INFO_FILE}.tmp`;
   try {
-    fs.writeFileSync(temp, JSON.stringify({ ...httpFallbackConfig, adminToken, rpcToken, pid: process.pid }),
-      { flag: "wx", mode: 0o600 });
-    fs.renameSync(temp, RPC_INFO_FILE);
+    ensurePrivateDir(HUD_RUN_DIR);
+    writeFileAtomicNoFollow(RPC_INFO_FILE, JSON.stringify({ ...httpFallbackConfig, adminToken, rpcToken, pid: process.pid }), { mode: 0o600 });
   } catch {
     // Failure leaves readiness unconfirmed; never touch another PID's record.
-  } finally { try { fs.unlinkSync(temp); } catch {} }
+  }
 }
 
 const MOUNT_CHECK = "Boolean(window.__t3HudInitialized && document.getElementById('t3-hud-topbar') && window.__t3SidecarHub && document.getElementById('t3-sidecar-hub-root'))";
@@ -357,7 +323,7 @@ function startLoopbackFallbackServer() {
                 res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
                 return;
               }
-              reloadBackend();
+              await reloadBackend();
               const results = [];
               for (const w of getMainWindows()) {
                 results.push({ id: w.id, injected: await injectHudIntoWindow(w, true) });
@@ -376,9 +342,9 @@ function startLoopbackFallbackServer() {
               const { method, args = [] } = JSON.parse(body || "{}");
               let out;
               if (method === "getThreadStats") {
-                out = backend.getThreadStats(args[0]);
+                out = await backend.getThreadStats(args[0]);
               } else if (method === "priceRemoteProjection") {
-                out = backend.priceRemoteProjection(args[0]);
+                out = await backend.priceRemoteProjection(args[0]);
               } else if (method === "getGitGraph") {
                 out = await backend.getGitGraph(args[0], args[1], args[2]);
               } else if (method === "getCommitDetail") {
@@ -388,9 +354,9 @@ function startLoopbackFallbackServer() {
               } else if (method === "getRemoteCommitDetail") {
                 out = await backend.getRemoteCommitDetail(args[0]);
               } else if (method === "getConfig") {
-                out = backend.getConfig();
+                out = await backend.getConfig();
               } else if (method === "setConfig") {
-                out = backend.setConfig(args[0]);
+                out = await backend.setConfig(args[0]);
               } else if (method === "hubCall") {
                 out = await backend.hubCall(args[0], args[1]);
               } else {
@@ -523,46 +489,9 @@ function attachWindowHooks(win) {
 }
 
 if (electron.app) {
-  let upgradeHandoffSpawned = false;
-  let initialBundleInfo = null;
-  function resolveOwnBundlePath() {
-    const exe = String(process.execPath || "");
-    const idx = exe.indexOf(".app/Contents/");
-    return idx > 0 ? exe.slice(0, idx + 4) : null;
-  }
-  function spawnUpgradeHandoff() {
-    if (upgradeHandoffSpawned) return;
-    upgradeHandoffSpawned = true;
-    try {
-      const guardianPath = path.join(__dirname, "update-guardian.cjs");
-      if (!fs.existsSync(guardianPath)) return;
-      const child = spawn(process.execPath, [guardianPath, "--mode=upgrade-handoff", `--prev-pid=${process.pid}`], {
-        env: { ...(process.env || {}), ELECTRON_RUN_AS_NODE: "1", T3_HUD_DIR: __dirname },
-        detached: true,
-        stdio: "ignore",
-      });
-      child.on("error", () => {});
-      child.unref();
-    } catch {}
-  }
-  try {
-    const guardian = require(path.join(__dirname, "update-guardian.cjs"));
-    const ownBundle = resolveOwnBundlePath();
-    if (ownBundle) initialBundleInfo = guardian.readBundleVersion(ownBundle);
-    if (electron.autoUpdater && typeof electron.autoUpdater.on === "function") {
-      electron.autoUpdater.on("before-quit-for-update", () => spawnUpgradeHandoff());
-    }
-    electron.app.on("before-quit", () => {
-      try {
-        const b = resolveOwnBundlePath();
-        if (!b || !initialBundleInfo) return;
-        const now = guardian.readBundleVersion(b);
-        if (now && (now.shortVersion !== initialBundleInfo.shortVersion || now.buildVersion !== initialBundleInfo.buildVersion || now.mtimeMs !== initialBundleInfo.mtimeMs)) {
-          spawnUpgradeHandoff();
-        }
-      } catch {}
-    });
-  } catch {}
+  electron.app.on("before-quit", () => {
+    void backend.dispose();
+  });
 
   electron.app.on("browser-window-created", (_event, win) => {
     attachWindowHooks(win);

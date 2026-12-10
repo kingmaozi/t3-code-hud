@@ -3,29 +3,41 @@
 //! `settings:officialTelemetry`, `guardian`, `hub:update`, `daemon`) and explicitly
 //! rejecting retired legacy management modules.
 
+use crate::context::{HubContextDeps, resolve_hub_context};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use t3_control::{
     AgyCommandRunner, ArtifactAccessRequest, ArtifactAccessService, ArtifactOperation,
     BoardClearRequest, BoardQuery, BoardUpdateRequest, ExternalQuotaAggregator,
     ExternalQuotaRequest, ExternalQuotaResponse, GuardianManager, GuardianStatus, HttpTransport,
-    HudUpdater, LaunchdBackend, ProcessEnvInspector, TaskBoard, TelemetryGuardService,
-    TelemetryGuardStatus, UpdateApplyResult, UpdateCheckResult, UpdaterRuntime, is_plan_conflict,
-    read_auto_hot_update_enabled, read_installed_version, write_auto_hot_update_enabled,
+    HudUpdater, LaunchdBackend, MAX_ASSET_BYTES, ProcessEnvInspector, ProviderResourcesConfig,
+    ProviderResourcesManager, TaskBoard, TelemetryGuardService, TelemetryGuardStatus,
+    UpdateApplyResult, UpdateCheckResult, UpdaterRuntime, format_hud_config_response,
+    is_plan_conflict, read_auto_hot_update_enabled, read_installed_version, read_plugin_config,
+    update_hud_config_patch, write_auto_hot_update_enabled,
 };
-use t3_core::{T3Result, VerifiedProjectIdentity, normalize_project_root};
+use t3_core::{
+    SafePathGuard, T3Error, T3Result, VerifiedProjectIdentity, normalize_project_root, sha256_hex,
+};
+use t3_mcp::{
+    MemoryAccessConfig, MemoryAccessManager, get_memory_connections, get_t3_runtime_hints,
+    set_t3_runtime_hints,
+};
 use t3_memory::{
     ConsolidateRequest, EmbedProvider, HealthRequest, MemoryVault, MicroIndexRequest,
-    ReindexRequest, SaveOptions,
+    PinToAgentsMdRequest, PromoteRequest, ReindexRequest, SaveOptions, build_embed_status,
+    run_embed_switch, run_embed_test, run_embed_trim,
 };
 use t3_plugin_host::{InstallRequest, PluginHost, StateStatus};
 use t3_protocol::memory::{DeleteRequest, RollbackRequest, SaveRequest, SearchRequest};
 use t3_telemetry::{
-    BranchDiffDetailRequest, TelemetryAggregator, get_branch_diff_detail, get_git_graph,
-    hud_model_rates_response,
+    BranchDiffDetailRequest, TelemetryAggregator, build_remote_commit_detail,
+    build_remote_git_graph, fallback_model_rate_rules, get_branch_diff_detail, get_commit_detail,
+    get_git_graph, hud_model_rates_response,
 };
 
 /// Prefixes of retired legacy management domains that must always fail closed
@@ -193,6 +205,71 @@ pub struct HubRouterServices {
     pub meta: Arc<RwLock<DaemonRuntimeMeta>>,
 }
 
+/// Object-safe launcher for `memory:openFolder` so unit tests never pop up Finder.
+pub trait FolderOpener: Send + Sync {
+    /// Opens an already-verified, non-symlink directory in the OS file manager.
+    fn open_folder(&self, dir: &Path) -> T3Result<()>;
+}
+
+/// Production [`FolderOpener`] invoking macOS `/usr/bin/open` directly (never a shell).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemFolderOpener;
+
+impl FolderOpener for SystemFolderOpener {
+    fn open_folder(&self, dir: &Path) -> T3Result<()> {
+        let meta = fs::symlink_metadata(dir)?;
+        if meta.file_type().is_symlink() {
+            return Err(T3Error::SymlinkEscape {
+                path: dir.to_path_buf(),
+            });
+        }
+        if !meta.file_type().is_dir() {
+            return Err(T3Error::InvalidProjectScope(
+                "target memory folder is not a directory".to_owned(),
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        let status = Command::new("/usr/bin/open").arg(dir).status()?;
+        #[cfg(not(target_os = "macos"))]
+        let status = Command::new("xdg-open").arg(dir).status()?;
+        if !status.success() {
+            return Err(T3Error::Other(format!(
+                "folder opener exited with status {status}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// In-memory mock [`FolderOpener`] recording calls for zero-popup unit testing.
+#[derive(Debug, Default)]
+pub struct MockFolderOpener {
+    calls: Mutex<Vec<PathBuf>>,
+}
+
+impl MockFolderOpener {
+    /// Creates a new empty [`MockFolderOpener`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all folder paths passed to [`FolderOpener::open_folder`].
+    #[must_use]
+    pub fn calls(&self) -> Vec<PathBuf> {
+        self.calls.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl FolderOpener for MockFolderOpener {
+    fn open_folder(&self, dir: &Path) -> T3Result<()> {
+        if let Ok(mut guard) = self.calls.lock() {
+            guard.push(dir.to_path_buf());
+        }
+        Ok(())
+    }
+}
+
 /// Thread-safe unified RPC router shared by the HTTP and Unix domain socket servers.
 pub struct HubRouter {
     memory_vault: Arc<MemoryVault>,
@@ -207,6 +284,7 @@ pub struct HubRouter {
     guardian: Arc<dyn GuardianDispatch>,
     hud_updater: Arc<dyn UpdaterDispatch>,
     updater_runtime: Arc<dyn UpdaterRuntime>,
+    folder_opener: Arc<dyn FolderOpener>,
     home_dir: PathBuf,
     hub_dir: PathBuf,
     plugin_dir: PathBuf,
@@ -231,12 +309,20 @@ impl HubRouter {
             guardian: services.guardian,
             hud_updater: services.hud_updater,
             updater_runtime: services.updater_runtime,
+            folder_opener: Arc::new(SystemFolderOpener),
             home_dir: services.home_dir,
             hub_dir: services.hub_dir,
             plugin_dir: services.plugin_dir,
             watch_pid: services.watch_pid,
             meta: services.meta,
         }
+    }
+
+    /// Replaces the OS folder opener (used in unit tests to inject [`MockFolderOpener`]).
+    #[must_use]
+    pub fn with_folder_opener(mut self, opener: Arc<dyn FolderOpener>) -> Self {
+        self.folder_opener = opener;
+        self
     }
 
     /// Returns the shared runtime metadata handle so the daemon can publish bound URLs.
@@ -288,6 +374,11 @@ impl HubRouter {
             // Health / Meta & Embedded UI Assets
             "daemon:health" | "daemon:status" => self.handle_daemon_status(),
             "hub:getDrawerScript" => self.handle_get_drawer_script(),
+            "hub:getContext" => self.handle_get_context(&payload),
+
+            // Unified HUD Config (single .config-write.lock writer)
+            "config:get" | "hud:config:get" => self.handle_config_get(),
+            "config:set" | "hud:config:set" => self.handle_config_set(&payload),
 
             // Telemetry & Git
             "hud:modelRates" => to_json_or_err(hud_model_rates_response()),
@@ -295,6 +386,9 @@ impl HubRouter {
             "telemetry:thread" => self.handle_telemetry_thread(&payload),
             "git:graph" => self.handle_git_graph(&payload),
             "git:branchDiffDetail" => self.handle_git_branch_diff_detail(&payload),
+            "git:commitDetail" => self.handle_git_commit_detail(&payload),
+            "git:remoteGraph" => build_remote_git_graph(&payload),
+            "git:remoteCommitDetail" => build_remote_commit_detail(&payload),
 
             // Plugin Host
             "hubPlugins:list" => self.handle_plugins_list(),
@@ -304,11 +398,19 @@ impl HubRouter {
             "hubPlugins:openDir" => self.handle_plugins_open_dir(),
             "hubPlugins:getUiBundle" => self.handle_plugins_get_ui_bundle(&payload),
 
+            // Local Provider Resources (read-only/managed MCP, Skills, Plugins)
+            "providerResources:list" => self.handle_provider_resources_list(),
+            "providerResources:toggle" => self.handle_provider_resources_toggle(&payload),
+
             // Control Plane
             "board:get" => self.handle_board_get(&payload),
             "board:update" => self.handle_board_update(&payload),
             "board:clear" => self.handle_board_clear(&payload),
             "board:readArtifact" | "artifact:preview" => self.handle_artifact_preview(&payload),
+            "board:openArtifact" => self.handle_board_open_artifact(&payload),
+            "artifact:openDefault" => self.handle_artifact_open_default(&payload),
+            "artifact:listApps" => self.handle_artifact_list_apps(&payload),
+            "artifact:openWith" => self.handle_artifact_open_with(&payload),
             "quota:external" => self.handle_quota_external(&payload),
             "settings:officialTelemetry:get" => {
                 to_json_or_err(self.telemetry_guard.status(self.watch_pid))
@@ -368,6 +470,12 @@ impl HubRouter {
         match action {
             "memory:health" => self.handle_memory_health(payload),
             "memory:status" => self.handle_memory_status(),
+            "memory:agentAccess:get" => self.handle_memory_agent_access_get(),
+            "memory:agentAccess:set" => self.handle_memory_agent_access_set(payload),
+            "memory:runtimeHints:get" => self.handle_memory_runtime_hints_get(),
+            "memory:runtimeHints:set" => self.handle_memory_runtime_hints_set(payload),
+            "memory:setup" => self.handle_memory_setup(),
+            "memory:connections" => self.handle_memory_connections(payload),
             "memory:list" | "memory:search" => self.handle_memory_search(payload),
             "memory:save" | "memory:write" => self.handle_memory_save(payload),
             "memory:delete" => self.handle_memory_delete(payload),
@@ -377,7 +485,14 @@ impl HubRouter {
             "memory:reindex" => self.handle_memory_reindex(payload),
             "memory:consolidate" => self.handle_memory_consolidate(payload),
             "memory:microIndex" => self.handle_memory_micro_index(payload),
+            "memory:worktreeInfo" => self.handle_memory_worktree_info(payload),
+            "memory:promote" => self.handle_memory_promote(payload),
+            "memory:openFolder" => self.handle_memory_open_folder(payload),
+            "memory:pinToAgentsMd" => self.handle_memory_pin_to_agents_md(payload),
             "embed:status" => self.handle_embed_status(),
+            "embed:test" => self.handle_embed_test(),
+            "embed:trim" => self.handle_embed_trim(),
+            "embed:switch" => self.handle_embed_switch(payload),
             _ => json!({
                 "ok": false,
                 "code": "UNKNOWN_ACTION",
@@ -413,6 +528,110 @@ impl HubRouter {
         })
     }
 
+    fn t3_userdata_dir(&self) -> PathBuf {
+        self.task_board
+            .config()
+            .t3_db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.home_dir.join(".t3").join("userdata"))
+    }
+
+    fn memory_access_manager(&self) -> MemoryAccessManager {
+        MemoryAccessManager::new(MemoryAccessConfig::new(
+            &self.home_dir,
+            Some(self.hub_dir.clone()),
+            Some(self.t3_userdata_dir()),
+        ))
+    }
+
+    fn handle_get_context(&self, payload: &Value) -> Value {
+        let userdata = self.t3_userdata_dir();
+        let deps = HubContextDeps {
+            t3_userdata_dir: &userdata,
+            home_dir: &self.home_dir,
+            memory_vault: &self.memory_vault,
+            memory_enabled: self.plugin_host.is_memory_plugin_enabled(),
+        };
+        resolve_hub_context(payload, &deps)
+    }
+
+    fn handle_memory_agent_access_get(&self) -> Value {
+        self.memory_access_manager().get_agent_access()
+    }
+
+    fn handle_memory_agent_access_set(&self, payload: &Value) -> Value {
+        let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) else {
+            return err_json("INVALID_PARAMS", "enabled must be boolean");
+        };
+        self.memory_access_manager().set_agent_access(enabled)
+    }
+
+    fn handle_memory_setup(&self) -> Value {
+        self.memory_access_manager().setup()
+    }
+
+    fn handle_memory_connections(&self, payload: &Value) -> Value {
+        let project_root = non_empty_str(payload, "projectRoot").map(Path::new);
+        get_memory_connections(&self.home_dir, project_root)
+    }
+
+    fn handle_memory_runtime_hints_get(&self) -> Value {
+        get_t3_runtime_hints(&self.hub_dir)
+    }
+
+    fn handle_memory_runtime_hints_set(&self, payload: &Value) -> Value {
+        set_t3_runtime_hints(&self.hub_dir, payload)
+    }
+
+    fn provider_resources_manager(&self) -> ProviderResourcesManager {
+        ProviderResourcesManager::new(ProviderResourcesConfig::new(
+            &self.home_dir,
+            Some(self.hub_dir.clone()),
+            Some(self.t3_userdata_dir()),
+        ))
+    }
+
+    fn handle_provider_resources_list(&self) -> Value {
+        self.provider_resources_manager().list_provider_resources()
+    }
+
+    fn handle_provider_resources_toggle(&self, payload: &Value) -> Value {
+        self.provider_resources_manager()
+            .toggle_provider_resource(payload)
+    }
+
+    fn handle_config_get(&self) -> Value {
+        let map = match read_plugin_config(&self.plugin_dir) {
+            Ok(m) => m,
+            Err(err) => return err_json("CONFIG_ERROR", err.to_string()),
+        };
+        let mut resp = format_hud_config_response(&map);
+        if let Some(obj) = resp.as_object_mut()
+            && let Ok(rules) = serde_json::to_value(fallback_model_rate_rules())
+        {
+            obj.insert("fallbackModelRateRules".to_owned(), rules);
+        }
+        resp
+    }
+
+    fn handle_config_set(&self, payload: &Value) -> Value {
+        let Some(patch) = payload.as_object() else {
+            return err_json("INVALID_PARAMS", "config:set payload must be a JSON object");
+        };
+        let updated = match update_hud_config_patch(&self.plugin_dir, patch) {
+            Ok(m) => m,
+            Err(err) => return err_json("CONFIG_ERROR", err.to_string()),
+        };
+        let mut resp = format_hud_config_response(&updated);
+        if let Some(obj) = resp.as_object_mut()
+            && let Ok(rules) = serde_json::to_value(fallback_model_rate_rules())
+        {
+            obj.insert("fallbackModelRateRules".to_owned(), rules);
+        }
+        resp
+    }
+
     fn handle_memory_status(&self) -> Value {
         let health = self.embed_provider.health();
         json!({
@@ -431,14 +650,119 @@ impl HubRouter {
     }
 
     fn handle_embed_status(&self) -> Value {
-        let health = self.embed_provider.health();
+        build_embed_status(self.embed_provider.as_ref(), &self.hub_dir, &self.embed_url)
+    }
+
+    fn handle_embed_test(&self) -> Value {
+        run_embed_test(self.embed_provider.as_ref(), &self.hub_dir)
+    }
+
+    fn handle_embed_trim(&self) -> Value {
+        run_embed_trim(self.embed_provider.as_ref())
+    }
+
+    fn handle_embed_switch(&self, payload: &Value) -> Value {
+        let res = run_embed_switch(
+            self.embed_provider.as_ref(),
+            &self.hub_dir,
+            &self.home_dir,
+            &self.embed_url,
+            payload,
+        );
+        if res.get("ok").and_then(Value::as_bool) == Some(true)
+            && res.get("persisted").and_then(Value::as_bool) == Some(true)
+        {
+            self.memory_vault.invalidate_embed_health_cache();
+        }
+        res
+    }
+
+    fn handle_memory_worktree_info(&self, params: &Value) -> Value {
+        if let Some(err) = reject_global_in_params(params) {
+            return err;
+        }
+        let Some(project_root) = non_empty_str(params, "projectRoot") else {
+            return domain_err("valid absolute projectRoot required");
+        };
+        let project_slug = non_empty_str(params, "projectSlug");
+        match self.memory_vault.worktree_info(project_root, project_slug) {
+            Ok(resp) => to_json_or_err(resp),
+            Err(err) => domain_err(err.to_string()),
+        }
+    }
+
+    fn handle_memory_promote(&self, params: &Value) -> Value {
+        if let Some(err) = reject_global_or_unknown_scope(params, false) {
+            return err;
+        }
+        let Some(id) = non_empty_str(params, "id") else {
+            return domain_err("id required");
+        };
+        let Some(project_root) = non_empty_str(params, "projectRoot") else {
+            return domain_err("valid absolute projectRoot required");
+        };
+        let project_slug = non_empty_str(params, "projectSlug").map(str::to_owned);
+        let req = PromoteRequest {
+            id: id.to_owned(),
+            project_root: Some(project_root.to_owned()),
+            project_slug,
+        };
+        match self.memory_vault.promote_worktree_memory(&req) {
+            Ok(resp) => to_json_or_err(resp),
+            Err(err) => domain_err(err.to_string()),
+        }
+    }
+
+    fn handle_memory_open_folder(&self, params: &Value) -> Value {
+        if let Some(err) = reject_global_in_params(params) {
+            return err;
+        }
+        let Some(project_root) = non_empty_str(params, "projectRoot") else {
+            return domain_err("valid absolute projectRoot required");
+        };
+        let project_slug = non_empty_str(params, "projectSlug");
+        let open_in_finder = params
+            .get("openInFinder")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let dir_resp = match self
+            .memory_vault
+            .resolve_project_memory_dir(project_root, project_slug)
+        {
+            Ok(r) => r,
+            Err(err) => return domain_err(err.to_string()),
+        };
+        if open_in_finder && let Err(err) = self.folder_opener.open_folder(&dir_resp.vault_path) {
+            return domain_err(err.to_string());
+        }
         json!({
             "ok": true,
-            "ready": health.is_some(),
-            "url": self.embed_url,
-            "modelId": health.as_ref().and_then(|h| h.model_id.clone()),
-            "dim": health.as_ref().and_then(|h| h.dim),
+            "vaultPath": dir_resp.vault_path.to_string_lossy(),
+            "projectSlug": dir_resp.project_slug,
+            "opened": open_in_finder,
         })
+    }
+
+    fn handle_memory_pin_to_agents_md(&self, params: &Value) -> Value {
+        if let Some(err) = reject_global_in_params(params) {
+            return err;
+        }
+        let Some(id) = non_empty_str(params, "id") else {
+            return domain_err("id required");
+        };
+        let Some(project_root) = non_empty_str(params, "projectRoot") else {
+            return domain_err("valid absolute projectRoot required");
+        };
+        let project_slug = non_empty_str(params, "projectSlug").map(str::to_owned);
+        let req = PinToAgentsMdRequest {
+            id: id.to_owned(),
+            project_root: Some(project_root.to_owned()),
+            project_slug,
+        };
+        match self.memory_vault.pin_to_agents_md(&req) {
+            Ok(resp) => to_json_or_err(resp),
+            Err(err) => domain_err(err.to_string()),
+        }
     }
 
     fn handle_memory_health(&self, params: &Value) -> Value {
@@ -741,6 +1065,30 @@ impl HubRouter {
         to_json_or_err(get_branch_diff_detail(&req))
     }
 
+    fn handle_git_commit_detail(&self, payload: &Value) -> Value {
+        let Some(repo_path) = non_empty_str(payload, "repoPath")
+            .or_else(|| non_empty_str(payload, "cwd"))
+            .or_else(|| non_empty_str(payload, "projectRoot"))
+        else {
+            return err_json(
+                "INVALID_PARAMS",
+                "repoPath (or cwd/projectRoot) is required",
+            );
+        };
+        let Some(commit_sha) = non_empty_str(payload, "commitSha")
+            .or_else(|| non_empty_str(payload, "commitHash"))
+            .or_else(|| non_empty_str(payload, "hash"))
+            .or_else(|| non_empty_str(payload, "sha"))
+        else {
+            return err_json("INVALID_PARAMS", "commitSha (or hash/sha) is required");
+        };
+        let verified = match self.validate_git_repo_path(repo_path) {
+            Ok(p) => p,
+            Err(err_val) => return err_val,
+        };
+        to_json_or_err(get_commit_detail(&verified, commit_sha))
+    }
+
     /// Enforces strict source constraints for `git:graph` and `git:branchDiffDetail`:
     /// 1. Must be an absolute, NUL-free, `..`-free, existing non-symlink directory (rejecting
     ///    both leaf and intermediate symlinks outside macOS `/tmp`/`/var` system aliases).
@@ -1001,7 +1349,10 @@ impl HubRouter {
         }
     }
 
-    fn handle_artifact_preview(&self, payload: &Value) -> Value {
+    fn extract_artifact_request(
+        payload: &Value,
+        default_op: ArtifactOperation,
+    ) -> ArtifactAccessRequest {
         let path = non_empty_str(payload, "path")
             .or_else(|| non_empty_str(payload, "file"))
             .or_else(|| non_empty_str(payload, "artifactPath"))
@@ -1012,13 +1363,76 @@ impl HubRouter {
             .unwrap_or("")
             .to_owned();
         let thread_id = non_empty_str(payload, "threadId").unwrap_or("").to_owned();
-        let req = ArtifactAccessRequest {
+        let operation = match non_empty_str(payload, "operation") {
+            Some("preview") => ArtifactOperation::Preview,
+            Some("reveal") => ArtifactOperation::Reveal,
+            Some("folder") => ArtifactOperation::Folder,
+            Some("open-default") => ArtifactOperation::OpenDefault,
+            Some("list-apps") => ArtifactOperation::ListApps,
+            Some("open-with") => ArtifactOperation::OpenWith,
+            Some("open") => ArtifactOperation::Open,
+            _ => default_op,
+        };
+        ArtifactAccessRequest {
             path,
             project_root,
             thread_id,
-            operation: ArtifactOperation::Preview,
-        };
+            operation,
+        }
+    }
+
+    fn handle_artifact_preview(&self, payload: &Value) -> Value {
+        let mut req = Self::extract_artifact_request(payload, ArtifactOperation::Preview);
+        req.operation = ArtifactOperation::Preview;
         match self.artifact_access.read_artifact(&req) {
+            Ok(resp) => with_ok_true(resp),
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    fn handle_board_open_artifact(&self, payload: &Value) -> Value {
+        let req = Self::extract_artifact_request(payload, ArtifactOperation::Open);
+        let app_path = non_empty_str(payload, "appPath");
+        let choose_app = payload
+            .get("chooseApp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match self
+            .artifact_access
+            .open_artifact(&req, app_path, choose_app)
+        {
+            Ok(resp) => resp,
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    fn handle_artifact_open_default(&self, payload: &Value) -> Value {
+        let mut req = Self::extract_artifact_request(payload, ArtifactOperation::OpenDefault);
+        req.operation = ArtifactOperation::OpenDefault;
+        match self.artifact_access.open_default(&req) {
+            Ok(resp) => with_ok_true(resp),
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    fn handle_artifact_list_apps(&self, payload: &Value) -> Value {
+        let mut req = Self::extract_artifact_request(payload, ArtifactOperation::ListApps);
+        req.operation = ArtifactOperation::ListApps;
+        match self.artifact_access.list_apps(&req) {
+            Ok(resp) => with_ok_true(resp),
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    fn handle_artifact_open_with(&self, payload: &Value) -> Value {
+        let mut req = Self::extract_artifact_request(payload, ArtifactOperation::OpenWith);
+        req.operation = ArtifactOperation::OpenWith;
+        let app_path = non_empty_str(payload, "appPath");
+        let choose_app = payload
+            .get("chooseApp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match self.artifact_access.open_with(&req, app_path, choose_app) {
             Ok(resp) => with_ok_true(resp),
             Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
         }
@@ -1112,11 +1526,20 @@ impl HubRouter {
             .read()
             .map(|m| m.version.clone())
             .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+        let bridge_hash = SafePathGuard::open_existing_dir_no_follow(&self.plugin_dir)
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .read_regular_limited(Path::new("hub-bridge.cjs"), MAX_ASSET_BYTES as u64)
+                    .ok()
+            })
+            .map(|bytes| sha256_hex(&bytes));
         json!({
             "ok": true,
             "runtime": "rust-daemon",
             "version": version,
             "backendHash": format!("rust-daemon-{version}"),
+            "bridgeHash": bridge_hash,
         })
     }
 }
@@ -1747,6 +2170,509 @@ mod tests {
         );
         assert_eq!(res["version"], crate::assets::embedded_version());
         assert!(res["script"].as_str().is_some_and(|s| !s.trim().is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn router_dispatches_phase2_context_memory_setup_config_git_and_artifact_rpcs() -> T3Result<()>
+    {
+        use std::process::Command;
+        use t3_control::{ArtifactAppInfo, MockArtifactOpener};
+
+        let dir = TestDir::new("phase2")?;
+        let builtin = dir.0.join("builtin");
+        write_official_memory_plugin(&builtin)?;
+
+        let hub_dir = dir.0.join("hub");
+        let plugin_dir = dir.0.join("hud-plugin");
+        let vault_dir = hub_dir.join("memory");
+        let proj = dir.0.join("proj-repo");
+        fs::create_dir_all(&hub_dir)?;
+        fs::create_dir_all(&plugin_dir)?;
+        fs::create_dir_all(&vault_dir)?;
+        fs::create_dir_all(&proj)?;
+        fs::create_dir_all(dir.0.join(".codex"))?;
+        let local_env = "11111111-2222-4333-8444-555555555555";
+        fs::write(dir.0.join("environment-id"), format!("{local_env}\n"))?;
+        fs::write(
+            dir.0.join("settings.json"),
+            r#"{"providerInstances":{"codex":{"enabled":true,"driver":"codex","displayName":"Codex"}}}"#,
+        )?;
+
+        // Seed statev2.sqlite for hub:getContext and artifact ownership checks.
+        let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))
+            .map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+        db.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, title TEXT, deleted_at TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, updated_at TEXT, payload_json TEXT);",
+        )
+        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+        db.execute(
+            "INSERT INTO projection_projects VALUES ('p1', ?1, 'Proj Repo', NULL)",
+            [proj.to_string_lossy().as_ref()],
+        )
+        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'p1', 'Chat', 'codex', '2026-12-10T00:00:00Z', '{}')",
+            [],
+        )
+        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+        drop(db);
+
+        // Seed a real git commit for git:commitDetail.
+        let run_git_test = |args: &[&str]| {
+            let _ = Command::new("git")
+                .args(args)
+                .current_dir(&proj)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output();
+        };
+        run_git_test(&["init"]);
+        fs::write(proj.join("hello.rs"), "fn hi() {}\n")?;
+        run_git_test(&["add", "."]);
+        run_git_test(&["commit", "-m", "feat: add hi"]);
+        let sha_out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&proj)
+            .output()?;
+        let sha = String::from_utf8_lossy(&sha_out.stdout).trim().to_owned();
+
+        // Seed an AGY brain artifact for thread `t1` + mock opener (zero OS popups).
+        let brain_dir = dir
+            .0
+            .join(".gemini")
+            .join("antigravity")
+            .join("brain")
+            .join("t1");
+        fs::create_dir_all(&brain_dir)?;
+        let md_art = brain_dir.join("implementation_plan.md");
+        fs::write(&md_art, "# Hello Artifact\n")?;
+        let app_dir = dir.0.join("Applications").join("FakeEditor.app");
+        fs::create_dir_all(&app_dir)?;
+        let mock_opener = Arc::new(MockArtifactOpener::new());
+        mock_opener.set_apps(vec![ArtifactAppInfo {
+            name: "FakeEditor".to_owned(),
+            path: app_dir.to_string_lossy().into_owned(),
+            is_default: true,
+        }]);
+
+        let memory_vault = Arc::new(MemoryVault::open_offline(&vault_dir)?);
+        let plugin_host = Arc::new(PluginHost::new(&hub_dir, &builtin));
+        let mut board_cfg = TaskBoardConfig::with_home_dir(&dir.0);
+        board_cfg.hub_plans_dir = hub_dir.join("task-plans");
+        board_cfg.t3_db_path = dir.0.join("statev2.sqlite");
+        let task_board = Arc::new(TaskBoard::new(board_cfg));
+        let artifact_access = Arc::new(
+            ArtifactAccessService::new(&dir.0, Vec::new())
+                .with_board((*task_board).clone())
+                .with_opener(mock_opener.clone()),
+        );
+        let router = HubRouter::new(HubRouterServices {
+            memory_vault,
+            embed_provider: Arc::new(NoopEmbedProvider),
+            embed_url: "offline".to_owned(),
+            telemetry: Arc::new(Mutex::new(TelemetryAggregator::new(TelemetryPaths {
+                statev2_db: dir.0.join("statev2.sqlite"),
+                model_rates_path: dir.0.join("usage-model-rates.json"),
+                muse_sessions_root: dir.0.join("muse-sessions"),
+                muse_index_db: dir.0.join("muse-index.db"),
+                codex_sessions_root: dir.0.join("codex-sessions"),
+                agy_providers_root: dir.0.join("agy-providers"),
+                devin_sessions_db: dir.0.join("devin-sessions.db"),
+            }))),
+            plugin_host,
+            task_board,
+            artifact_access,
+            quota_aggregator: Arc::new(ExternalQuotaAggregator::new(
+                "env-p2-local",
+                AgyQuotaReader::new(
+                    AgyQuotaConfig::with_base_dir(dir.0.join(".t3")),
+                    MockAgyCommandRunner::new(),
+                ),
+                DevinQuotaReader::new(
+                    DevinQuotaConfig::with_home_dir(&dir.0),
+                    MockHttpTransport::new(),
+                ),
+                OpencodeGoQuotaReader::new(
+                    OpencodeGoQuotaConfig::with_home_dir(&dir.0),
+                    MockHttpTransport::new(),
+                ),
+            )),
+            telemetry_guard: Arc::new(TelemetryGuardService::new(
+                TelemetryGuardConfig {
+                    plugin_dir: plugin_dir.clone(),
+                    profile_file: dir.0.join(".zshrc"),
+                    policy_path: dir.0.join("policy.json"),
+                },
+                MockProcessEnvInspector::new(),
+            )),
+            guardian: Arc::new(GuardianManager::new(
+                GuardianConfig::with_home_dir(&dir.0, 501),
+                MockLaunchd::new(),
+            )),
+            hud_updater: Arc::new(HudUpdater::new(
+                HudUpdaterConfig::with_plugin_dir(&plugin_dir),
+                MockHttpTransport::new(),
+            )),
+            updater_runtime: Arc::new(UnavailableUpdaterRuntime),
+            home_dir: dir.0.clone(),
+            hub_dir,
+            plugin_dir,
+            watch_pid: None,
+            meta: Arc::new(RwLock::new(DaemonRuntimeMeta {
+                pid: std::process::id(),
+                started_at: Instant::now(),
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                socket_path: dir.0.join("hubd.sock"),
+                http_url: "http://127.0.0.1:0".to_owned(),
+                token: "test-token".to_owned(),
+            })),
+        });
+
+        // Install official memory plugin to open memory:* gate.
+        assert_eq!(
+            router.dispatch(
+                "hubPlugins:install",
+                json!({ "id": "t3-hub-memory" }),
+                false
+            )["ok"],
+            true
+        );
+
+        // 1. hub:getContext
+        let ctx = router.dispatch(
+            "hub:getContext",
+            json!({ "threadHint": format!("t3code://app/#/{local_env}/t1") }),
+            false,
+        );
+        assert_eq!(ctx["ok"], true);
+        assert_eq!(ctx["projectRoot"], proj.to_string_lossy().as_ref());
+        assert_eq!(ctx["isRemote"], false);
+
+        // 2. memory:setup + memory:agentAccess:get/set + memory:connections
+        let setup = router.dispatch("memory:setup", json!({}), false);
+        assert_eq!(setup["ok"], true);
+        assert_eq!(setup["setupSummary"]["configured"], 1);
+        let access_off =
+            router.dispatch("memory:agentAccess:set", json!({ "enabled": false }), false);
+        assert_eq!(access_off["ok"], true);
+        assert_eq!(access_off["enabled"], false);
+        let access_get = router.dispatch("memory:agentAccess:get", json!({}), false);
+        assert_eq!(access_get["enabled"], false);
+        let conns = router.dispatch("memory:connections", json!({}), false);
+        assert_eq!(conns["ok"], true);
+        assert_eq!(conns["agents"].as_array().map(Vec::len), Some(6));
+
+        // 3. config:get / config:set
+        let cfg_set = router.dispatch(
+            "config:set",
+            json!({ "userLang": "en", "autoHotUpdate": false }),
+            false,
+        );
+        assert_eq!(cfg_set["ok"], true);
+        assert_eq!(cfg_set["userLang"], "en");
+        assert_eq!(cfg_set["autoHotUpdate"], false);
+        let cfg_get = router.dispatch("hud:config:get", json!({}), false);
+        assert_eq!(cfg_get["userLang"], "en");
+
+        // 4. git:commitDetail + git:remoteGraph + git:remoteCommitDetail
+        let detail = router.dispatch(
+            "git:commitDetail",
+            json!({ "repoPath": proj.to_string_lossy(), "commitSha": sha }),
+            false,
+        );
+        assert_eq!(detail["ok"], true);
+        assert_eq!(detail["subject"], "feat: add hi");
+
+        let rgraph = router.dispatch(
+            "git:remoteGraph",
+            json!({
+                "cwd": "/srv/app",
+                "nativeCommits": [{ "hash": sha, "parents": [], "subject": "remote tip" }]
+            }),
+            false,
+        );
+        assert_eq!(rgraph["ok"], true);
+        let rdetail = router.dispatch(
+            "git:remoteCommitDetail",
+            json!({ "hash": sha, "commitMeta": { "subject": "remote tip" } }),
+            false,
+        );
+        assert_eq!(rdetail["ok"], true);
+
+        // 5. Artifact dock actions (board:openArtifact, artifact:listApps, openDefault, openWith)
+        let base_art = json!({
+            "path": md_art.to_string_lossy(),
+            "projectRoot": proj.to_string_lossy(),
+            "threadId": "t1"
+        });
+        let preview = router.dispatch(
+            "board:openArtifact",
+            json!({
+                "path": md_art.to_string_lossy(),
+                "projectRoot": proj.to_string_lossy(),
+                "threadId": "t1",
+                "operation": "preview"
+            }),
+            false,
+        );
+        assert_eq!(preview["ok"], true);
+        assert_eq!(preview["kind"], "markdown");
+
+        let apps = router.dispatch("artifact:listApps", base_art.clone(), false);
+        assert_eq!(apps["ok"], true);
+        assert_eq!(apps["apps"].as_array().map(Vec::len), Some(1));
+
+        let opened = router.dispatch("artifact:openDefault", base_art, false);
+        assert_eq!(opened["ok"], true);
+        assert_eq!(opened["kind"], "opened");
+
+        let open_with = router.dispatch(
+            "artifact:openWith",
+            json!({
+                "path": md_art.to_string_lossy(),
+                "projectRoot": proj.to_string_lossy(),
+                "threadId": "t1",
+                "appPath": app_dir.to_string_lossy()
+            }),
+            false,
+        );
+        assert_eq!(open_with["ok"], true);
+        assert_eq!(open_with["kind"], "opened-with");
+        assert_eq!(open_with["appName"], "FakeEditor");
+        assert_eq!(mock_opener.calls().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn router_dispatches_all_11_active_frontend_rpcs_with_strict_guards() -> T3Result<()> {
+        use std::process::Command;
+
+        let dir = TestDir::new("active11")?;
+        let builtin = dir.0.join("builtin");
+        write_official_memory_plugin(&builtin)?;
+        let mock_folder = Arc::new(MockFolderOpener::new());
+        let (router, _agy) = make_test_router(&dir.0, &builtin)?;
+        let router = router.with_folder_opener(Arc::clone(&mock_folder) as Arc<dyn FolderOpener>);
+
+        // Enable t3-hub-memory plugin so memory:* / embed:* gate is open.
+        assert_eq!(
+            router.dispatch(
+                "hubPlugins:install",
+                json!({ "id": "t3-hub-memory" }),
+                false
+            )["ok"],
+            true
+        );
+
+        // 1. providerResources:list & providerResources:toggle
+        let codex_dir = dir.0.join(".codex");
+        fs::create_dir_all(&codex_dir)?;
+        let codex_toml = codex_dir.join("config.toml");
+        fs::write(
+            &codex_toml,
+            "model = \"gpt-6.2-sol\"\n[mcp_servers.sample]\ncommand = \"node\"\nenabled = true\n",
+        )?;
+        let listed = router.dispatch("providerResources:list", json!({}), false);
+        assert_eq!(listed["ok"], true);
+        assert_eq!(listed["providers"].as_array().map(Vec::len), Some(6));
+        let toggled = router.dispatch(
+            "providerResources:toggle",
+            json!({
+                "provider": "codex",
+                "kind": "mcp",
+                "id": "sample",
+                "enabled": false
+            }),
+            false,
+        );
+        assert_eq!(toggled["ok"], true);
+        assert_eq!(toggled["enabled"], false);
+        let toml_after = fs::read_to_string(&codex_toml)?;
+        assert!(toml_after.contains("model = \"gpt-6.2-sol\""));
+        assert!(toml_after.contains("enabled = false"));
+
+        // 2. memory:runtimeHints:get & memory:runtimeHints:set
+        let hints_get = router.dispatch("memory:runtimeHints:get", json!({}), false);
+        assert_eq!(hints_get["ok"], true);
+        assert_eq!(hints_get["trusted"], true);
+        assert_eq!(hints_get["isDefault"], true);
+        let hints_set = router.dispatch(
+            "memory:runtimeHints:set",
+            json!({ "planUpdateHint": "Custom router hint", "enabled": false }),
+            false,
+        );
+        assert_eq!(hints_set["ok"], true);
+        assert_eq!(hints_set["enabled"], false);
+        assert_eq!(hints_set["planUpdateHint"], "Custom router hint");
+
+        // 3. embed:test, embed:trim, embed:switch
+        let test_res = router.dispatch("embed:test", json!({}), false);
+        assert_eq!(test_res["ok"], false);
+        assert_eq!(test_res["error"], "fts_unavailable");
+        let trim_res = router.dispatch("embed:trim", json!({}), false);
+        assert_eq!(trim_res["ok"], false);
+        let bad_switch = router.dispatch(
+            "embed:switch",
+            json!({
+                "mode": "mlx",
+                "modelId": "mlx-community/Octen-Embedding-4B-MLX-4bit",
+                "embedUrl": "http://example.com/v1/embeddings"
+            }),
+            false,
+        );
+        assert_eq!(bad_switch["ok"], false);
+        assert_eq!(bad_switch["code"], "INVALID_EMBED_URL");
+        let ok_switch = router.dispatch(
+            "embed:switch",
+            json!({
+                "mode": "mlx",
+                "modelId": "mlx-community/Octen-Embedding-4B-MLX-4bit"
+            }),
+            false,
+        );
+        assert_eq!(ok_switch["ok"], true);
+        assert_eq!(ok_switch["persisted"], true);
+        assert_eq!(ok_switch["serviceStatus"], "unavailable");
+
+        // 4. memory:worktreeInfo, memory:promote, memory:openFolder, memory:pinToAgentsMd
+        // Fail-closed without projectRoot or with global scope:
+        for action in [
+            "memory:worktreeInfo",
+            "memory:promote",
+            "memory:openFolder",
+            "memory:pinToAgentsMd",
+        ] {
+            let missing = router.dispatch(action, json!({}), false);
+            assert_eq!(
+                missing["ok"], false,
+                "{action} must fail without projectRoot"
+            );
+            let global = router.dispatch(
+                action,
+                json!({ "projectRoot": "/tmp", "projectSlug": "_global", "id": "m1" }),
+                false,
+            );
+            assert_eq!(global["ok"], false, "{action} must reject _global");
+        }
+
+        // Seed real git repo + linked worktree
+        let main_repo = dir.0.join("git-main");
+        let wt_repo = dir.0.join("git-wt");
+        fs::create_dir_all(&main_repo)?;
+        let run_git = |cwd: &Path, args: &[&str]| -> T3Result<()> {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .status()?;
+            assert!(status.success(), "git {args:?} failed");
+            Ok(())
+        };
+        run_git(&main_repo, &["init", "-b", "main"])?;
+        fs::write(main_repo.join("AGENTS.md"), "# Existing User Rules\n")?;
+        run_git(&main_repo, &["add", "."])?;
+        run_git(&main_repo, &["commit", "-m", "init"])?;
+        run_git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                &wt_repo.to_string_lossy(),
+            ],
+        )?;
+
+        let wt_info = router.dispatch(
+            "memory:worktreeInfo",
+            json!({ "projectRoot": wt_repo.to_string_lossy() }),
+            false,
+        );
+        assert_eq!(wt_info["ok"], true);
+        assert_eq!(wt_info["isLinkedWorktree"], true);
+        assert_eq!(wt_info["branchName"], "wt-branch");
+
+        let saved = router.dispatch(
+            "memory:save",
+            json!({
+                "projectRoot": wt_repo.to_string_lossy(),
+                "title": "Router WT Note",
+                "content": "Verify promote and pin via HubRouter",
+                "module": "constraints",
+                "scope": "worktree"
+            }),
+            false,
+        );
+        assert_eq!(saved["ok"], true);
+        let mem_id = saved["item"]["id"].as_str().unwrap_or("").to_owned();
+        assert!(!mem_id.is_empty());
+
+        let promoted = router.dispatch(
+            "memory:promote",
+            json!({
+                "projectRoot": wt_repo.to_string_lossy(),
+                "id": mem_id,
+                "scope": "project"
+            }),
+            false,
+        );
+        assert_eq!(promoted["ok"], true);
+        assert_eq!(promoted["promoted"], true);
+        assert_eq!(promoted["item"]["scope"], "shared");
+
+        let opened = router.dispatch(
+            "memory:openFolder",
+            json!({ "projectRoot": main_repo.to_string_lossy() }),
+            false,
+        );
+        assert_eq!(opened["ok"], true);
+        assert_eq!(opened["opened"], true);
+        assert_eq!(mock_folder.calls().len(), 1);
+
+        let pinned = router.dispatch(
+            "memory:pinToAgentsMd",
+            json!({
+                "projectRoot": main_repo.to_string_lossy(),
+                "id": mem_id
+            }),
+            false,
+        );
+        assert_eq!(pinned["ok"], true);
+        let agents_after = fs::read_to_string(main_repo.join("AGENTS.md"))?;
+        assert!(agents_after.contains("# Existing User Rules"));
+        assert!(agents_after.contains(&format!("<!-- pinned:{mem_id} -->")));
+
+        // Verify memory plugin gate blocks all new memory/embed actions when disabled.
+        assert_eq!(
+            router.dispatch(
+                "hubPlugins:setEnabled",
+                json!({ "id": "t3-hub-memory", "enabled": false }),
+                false
+            )["ok"],
+            true
+        );
+        for action in [
+            "memory:runtimeHints:get",
+            "memory:runtimeHints:set",
+            "embed:test",
+            "embed:trim",
+            "embed:switch",
+            "memory:worktreeInfo",
+            "memory:promote",
+            "memory:openFolder",
+            "memory:pinToAgentsMd",
+        ] {
+            let blocked = router.dispatch(action, json!({}), false);
+            assert_eq!(blocked["ok"], false);
+            assert_eq!(blocked["code"], "PLUGIN_DISABLED");
+        }
         Ok(())
     }
 }

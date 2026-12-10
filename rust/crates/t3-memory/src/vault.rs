@@ -2,6 +2,14 @@
 //! reconciliation, in-memory SIMD vector search, anti-pollution guards, and
 //! strict project/linked-worktree isolation.
 
+#[path = "vault_ops.rs"]
+mod ops;
+
+pub use ops::{
+    PinToAgentsMdRequest, PinToAgentsMdResponse, ProjectMemoryDirResponse, PromoteRequest,
+    PromoteResponse, WorktreeInfoResponse,
+};
+
 use crate::anti_pollution::{
     DEFAULT_MICRO_INDEX_MAX_CHARS, analyze_memory_links, detect_code_anchor_drifts,
     extract_memory_links, format_project_micro_index, has_polarity_flip, is_auto_evolve_protected,

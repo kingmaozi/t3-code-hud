@@ -22,9 +22,11 @@ mod bench;
 mod council;
 mod gate;
 mod hook_cmd;
+mod ops_cmd;
 mod relay;
 mod rpc;
 mod sync_cmd;
+mod system_cmd;
 
 use adapter::{
     LocalPlanBackend, LocalSkillBackend, VaultMemoryAdapter, default_hub_dir, default_vault_dir,
@@ -72,6 +74,9 @@ fn main() -> ExitCode {
         Some("council") => council::run_council_cmd(&args[1..]),
         Some("hook") => run_hook_dispatch(&args[1..]),
         Some("memory") => run_memory_cmd(&args[1..]),
+        Some("config") => ops_cmd::run_config_cmd(&args[1..]),
+        Some("telemetry") => system_cmd::run_telemetry_cmd(&args[1..]),
+        Some("guardian") => system_cmd::run_guardian_cmd(&args[1..]),
         Some("daemon") => run_daemon_cmd(&args[1..]),
         Some("status") => run_status_cmd(&args[1..]),
         Some("bench") => run_bench_cmd(&args[1..]),
@@ -118,7 +123,20 @@ fn print_help() {
     );
     println!("  t3-hub memory rpc [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]");
     println!(
-        "  t3-hub memory <search|save|overview|health|vector-stats|delete|rollback> [--vault <dir> | --vault-dir <dir>] [--embed-url <url>] [options]"
+        "  t3-hub memory <search|save|consolidate|overview|health|vector-stats|delete|rollback> [--vault <dir> | --vault-dir <dir>] [--embed-url <url>] [options]"
+    );
+    println!(
+        "  t3-hub memory setup [--hub-dir <dir>] [--home <dir>] [--t3-userdata-dir <dir>] [--json]"
+    );
+    println!(
+        "  t3-hub memory access [get|set --enabled <true|false>] [--hub-dir <dir>] [--home <dir>] [--json]"
+    );
+    println!("  t3-hub config <get|set> [--plugin-dir <dir>] [--home <dir>] [--json] [options]");
+    println!(
+        "  t3-hub telemetry <status|reconcile|set> [--home <dir>] [--plugin-dir <dir>] [--enabled <true|false>] [--json]"
+    );
+    println!(
+        "  t3-hub guardian --mode=<plist-changed|upgrade-handoff|status|enable|disable> [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]"
     );
     println!(
         "  t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
@@ -760,13 +778,19 @@ fn run_hook_dispatch(args: &[String]) -> ExitCode {
 fn run_memory_cmd(args: &[String]) -> ExitCode {
     let Some(subcmd) = args.first().map(String::as_str) else {
         eprintln!(
-            "t3-hub memory: missing subcommand (expected rpc|search|save|overview|health|vector-stats|delete|rollback)"
+            "t3-hub memory: missing subcommand (expected rpc|search|save|consolidate|overview|health|vector-stats|delete|rollback|setup|access)"
         );
         return ExitCode::from(2);
     };
     if matches!(subcmd, "--help" | "-h") {
         print_help();
         return ExitCode::SUCCESS;
+    }
+    if subcmd == "setup" {
+        return ops_cmd::run_memory_setup_cmd(&args[1..]);
+    }
+    if subcmd == "access" {
+        return ops_cmd::run_memory_access_cmd(&args[1..]);
     }
 
     let rest = &args[1..];

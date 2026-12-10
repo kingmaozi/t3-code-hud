@@ -12,9 +12,10 @@ const {
   unlinkIfRegular,
   writeFileAtomicNoFollow,
 } = require("./hud-runtime.cjs");
+const { createRustDaemonBridge, resolveRustBinaryPath } = require("./rust-daemon-bridge.cjs");
 
-// GUI launches do not inherit the user's shell PATH. Set this before loading
-// backend modules so every subprocess sees the same executable search.
+// GUI launches do not inherit the user's shell PATH. Set this before spawning
+// the Rust daemon so every subprocess sees the same executable search.
 process.env.PATH = [...new Set([
   path.join(os.homedir(), ".local", "bin"), path.join(os.homedir(), ".t3", "bin"),
   "/opt/homebrew/bin", "/usr/local/bin",
@@ -30,21 +31,9 @@ const instanceBridgeFile = watchPid > 0 ? path.join(runDir, `hub-bridge-${watchP
 const token = crypto.randomBytes(32).toString("hex");
 const bridgeLockFile = path.join(runDir, "hub-bridge.lock");
 const waitWord = new Int32Array(new SharedArrayBuffer(4));
-let backend = null;
 let rustDaemonBridge = null;
 let shuttingDown = false;
 let watchTimer = null;
-const disposedBackends = new WeakSet();
-
-function loadRustDaemonBridgeModule() {
-  try {
-    return require("./rust-daemon-bridge.cjs");
-  } catch {
-    return null;
-  }
-}
-
-const JS_SIDECAR_ONLY_ACTIONS = new Set(["hub:update:runtime"]);
 
 function resolveRustDaemonRunDir() {
   if (process.env.T3_HUB_RUST_RUN_DIR && process.env.T3_HUB_RUST_RUN_DIR.trim()) {
@@ -60,20 +49,9 @@ function resolveRustDaemonRunDir() {
   return path.join("/tmp", `t3rd-${digest}`);
 }
 
-function isRustDaemonConfigured() {
-  const raw = process.env.T3_HUB_RUST_DAEMON;
-  if (raw === "0" || raw === "false") return false;
-  if (raw === "1" || raw === "true") return true;
-  const cfg = readJsonNoFollow(path.join(pluginDir, "config.json"));
-  return cfg?.rustDaemon === true;
-}
-
 function getRustDaemonBridge() {
-  if (!isRustDaemonConfigured()) return null;
   if (rustDaemonBridge) return rustDaemonBridge;
-  const mod = loadRustDaemonBridgeModule();
-  if (!mod) return null;
-  const binPath = mod.resolveRustBinaryPath({ binaryPath: process.env.T3_HUB_RUST_BIN });
+  const binPath = resolveRustBinaryPath({ binaryPath: process.env.T3_HUB_RUST_BIN });
   if (!binPath) return null;
   const daemonRunDir = resolveRustDaemonRunDir();
   const builtinPluginsDir = [
@@ -82,7 +60,7 @@ function getRustDaemonBridge() {
   ].find((dir) => {
     try { return fs.statSync(dir).isDirectory(); } catch { return false; }
   });
-  rustDaemonBridge = mod.createRustDaemonBridge({
+  rustDaemonBridge = createRustDaemonBridge({
     binaryPath: binPath,
     hubDir: process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub"),
     runDir: daemonRunDir,
@@ -131,32 +109,6 @@ function unlinkIfOwned(filePath) {
   const record = readJsonNoFollow(filePath);
   if (record?.pid === process.pid && record.token === token) unlinkIfRegular(filePath);
 }
-
-function disposeBackend(target = backend) {
-  if (!target || (typeof target !== "object" && typeof target !== "function") || disposedBackends.has(target)) return;
-  disposedBackends.add(target);
-  try { target.stopDreamScheduler?.(); } catch {}
-  try {
-    const owner = target.dispose || target.disposeRustBridges ? target : target.getMemoryPluginBackend?.();
-    if (typeof owner?.dispose === "function") owner.dispose();
-    else owner?.disposeRustBridges?.();
-  } catch {}
-}
-
-function loadBackend() {
-  let cacheRoot = path.resolve(pluginDir);
-  try { cacheRoot = fs.realpathSync(pluginDir); } catch {}
-  let backendPath = path.resolve(pluginDir, "backend.cjs");
-  try { backendPath = fs.realpathSync(backendPath); } catch {}
-  for (const k of Object.keys(require.cache)) {
-    if (k === backendPath || k.startsWith(cacheRoot + path.sep)) delete require.cache[k];
-  }
-  const next = require(backendPath);
-  if (next !== backend) disposeBackend();
-  backend = next;
-  return next;
-}
-backend = loadBackend();
 
 const EXACT_T3_ORIGINS = new Set(["t3code://app", "t3code-dev://app"]);
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
@@ -214,6 +166,14 @@ function extractSafeErrorFields(err) {
   return out;
 }
 
+function sanitizeRpcPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {};
+  const out = { ...payload };
+  delete out._trustedLocalAdmin;
+  delete out.allowUntrustedLocalInstall;
+  return out;
+}
+
 const server = http.createServer((req, res) => {
   const reqOrigin = req.headers.origin || "";
   const cors = reqOrigin ? allowedOrigin(reqOrigin) : strippedDesktopOrigin();
@@ -255,7 +215,6 @@ const server = http.createServer((req, res) => {
         }
         if (parsed?.originOnly !== true) {
           await disposeRustDaemonBridge();
-          backend = loadBackend();
         } else if (originChanged && rustDaemonBridge?.isRunning?.()) {
           await rustDaemonBridge.reload({
             desktopOrigin: strippedDesktopOrigin(),
@@ -275,10 +234,17 @@ const server = http.createServer((req, res) => {
       }
       if (req.method === "POST" && req.url === "/hub-rpc") {
         const { action, payload } = JSON.parse(body || "{}");
-        const rustBridge = JS_SIDECAR_ONLY_ACTIONS.has(action) ? null : getRustDaemonBridge();
-        const out = rustBridge
-          ? await rustBridge.hubRpc(action, payload || {})
-          : await backend.hubCall(action, payload || {}, { trustedLocalAdmin: false });
+        const rustBridge = getRustDaemonBridge();
+        if (!rustBridge) {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            ok: false,
+            code: "RUST_DAEMON_UNAVAILABLE",
+            error: "t3-hub Rust binary not found",
+          }));
+          return;
+        }
+        const out = await rustBridge.hubRpc(action, sanitizeRpcPayload(payload));
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(out?.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { ...out, outcomeUnknown: true } : out));
         return;
@@ -286,9 +252,7 @@ const server = http.createServer((req, res) => {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: false, error: "Not found" }));
     } catch (err) {
-      const extra = typeof backend?.safeErrorFields === "function"
-        ? backend.safeErrorFields(err)
-        : extractSafeErrorFields(err);
+      const extra = extractSafeErrorFields(err);
       res.writeHead(500, { "Content-Type": "application/json" });
       res.end(JSON.stringify({
         ok: false, error: err?.message || String(err), ...extra,
@@ -315,7 +279,6 @@ function shutdown(exitCode = 0) {
     watchTimer = null;
   }
   disposeRustDaemonBridge();
-  disposeBackend();
   cleanupFiles();
   try {
     if (typeof server.closeAllConnections === "function") server.closeAllConnections();
@@ -329,11 +292,9 @@ function shutdown(exitCode = 0) {
 
 server.once("close", () => {
   disposeRustDaemonBridge();
-  disposeBackend();
 });
 process.once("beforeExit", () => {
   disposeRustDaemonBridge();
-  disposeBackend();
   cleanupFiles();
 });
 for (const signal of ["SIGINT", "SIGTERM"]) {

@@ -3,8 +3,10 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { createRustHostBackend } = require("../src/rust-daemon-bridge.cjs");
 
 const ui = fs.readFileSync(path.join(__dirname, "../src/renderer-ui.js"), "utf8");
 const tip = "b".repeat(40);
@@ -209,9 +211,22 @@ test("late graph and commit detail replies are guarded by route and repository s
   assert.match(refresh, /getFallbackCwd\(\)\?\.environmentId !== envId/);
 });
 
+function createIsolatedRustRemoteHost(t) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-remote-git-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const host = createRustHostBackend({
+    binaryPath: path.join(__dirname, "../rust/target/release/t3-hub"),
+    pluginDir: path.join(dir, "hud-plugin"),
+    hubDir: path.join(dir, "hub"),
+    runDir: path.join(dir, "run"),
+    daemonRunDir: path.join(dir, "daemon-run"),
+  });
+  t.after(() => host.dispose());
+  return host;
+}
 
-test("recent reflog commits do not impersonate HEAD after switching branches", async () => {
-  const backend = require("../src/backend.cjs");
+test("recent reflog commits do not impersonate HEAD after switching branches", async (t) => {
+  const backend = createIsolatedRustRemoteHost(t);
   const start = ui.indexOf("  async function fetchRemoteGitBundle(");
   const end = ui.indexOf("\n  async function openCommitDetail", start);
   const headLog = `${"0".repeat(40)} ${root} Tester <test@example.test> 1 +0000\tcommit (initial): main\n${root} ${tip} Tester <test@example.test> 2 +0000\tcommit: feature\n${tip} ${root} Tester <test@example.test> 3 +0000\tcheckout: moving from feature to main\n`;
@@ -227,6 +242,7 @@ test("recent reflog commits do not impersonate HEAD after switching branches", a
   } }, callBackend: (_method, bundle) => backend.getRemoteGitGraph(bundle) };
   vm.createContext(ctx); vm.runInContext(ui.slice(start, end) + "\nthis.fetchBundle=fetchRemoteGitBundle;", ctx);
   const graph = await ctx.fetchBundle("env", "/repo", "main");
+  assert.equal(graph.ok, true);
   assert.equal(graph.historyScope, "repo-activity");
   const main = graph.commits.find(commit => commit.hash === root), feature = graph.commits.find(commit => commit.hash === tip);
   assert.ok(main.refs.some(ref => ref.isHead && ref.label === "HEAD"));
@@ -234,8 +250,8 @@ test("recent reflog commits do not impersonate HEAD after switching branches", a
   assert.equal(feature.refs.some(ref => ref.isHead || ref.label === "main"), false);
 });
 
-test("an unverified remote HEAD is never assigned to an arbitrary commit", async () => {
-  const backend = require("../src/backend.cjs");
+test("an unverified remote HEAD is never assigned to an arbitrary commit", async (t) => {
+  const backend = createIsolatedRustRemoteHost(t);
   const start = ui.indexOf("  async function fetchRemoteGitBundle(");
   const end = ui.indexOf("\n  async function openCommitDetail", start);
   const ctx = { window: { __t3HudRemoteRpc: async (_env, tag, input) => {
@@ -247,12 +263,13 @@ test("an unverified remote HEAD is never assigned to an arbitrary commit", async
   } }, callBackend: (_method, bundle) => backend.getRemoteGitGraph(bundle) };
   vm.createContext(ctx); vm.runInContext(ui.slice(start, end) + "\nthis.fetchBundle=fetchRemoteGitBundle;", ctx);
   const graph = await ctx.fetchBundle("env", "/repo", "main");
+  assert.equal(graph.ok, true);
   assert.equal(graph.historyScope, "branch-range");
   assert.equal(graph.commits.some(commit => commit.refs.some(ref => ref.isHead || ref.label === "HEAD")), false);
 });
 
-test("a stale reflog never overrides the verified current branch ref", async () => {
-  const backend = require("../src/backend.cjs");
+test("a stale reflog never overrides the verified current branch ref", async (t) => {
+  const backend = createIsolatedRustRemoteHost(t);
   const start = ui.indexOf("  async function fetchRemoteGitBundle(");
   const end = ui.indexOf("\n  async function openCommitDetail", start);
   const log = `${"0".repeat(40)} ${root} Tester <test@example.test> 1 +0000\tcommit (initial): main\n${root} ${tip} Tester <test@example.test> 2 +0000\tcommit: feature\n`;
@@ -268,12 +285,13 @@ test("a stale reflog never overrides the verified current branch ref", async () 
   } }, callBackend: (_method, bundle) => backend.getRemoteGitGraph(bundle) };
   vm.createContext(ctx); vm.runInContext(ui.slice(start, end) + "\nthis.fetchBundle=fetchRemoteGitBundle;", ctx);
   const graph = await ctx.fetchBundle("env", "/repo", "main");
+  assert.equal(graph.ok, true);
   assert.ok(graph.commits.find(commit => commit.hash === root).refs.some(ref => ref.isHead));
   assert.equal(graph.commits.find(commit => commit.hash === tip).refs.some(ref => ref.isHead || ref.label === "main"), false);
 });
 
-test("a loose current branch ref overrides a stale packed branch label", async () => {
-  const backend = require("../src/backend.cjs");
+test("a loose current branch ref overrides a stale packed branch label", async (t) => {
+  const backend = createIsolatedRustRemoteHost(t);
   const start = ui.indexOf("  async function fetchRemoteGitBundle(");
   const end = ui.indexOf("\n  async function openCommitDetail", start);
   const log = `${"0".repeat(40)} ${root} Tester <test@example.test> 1 +0000\tcommit (initial): old\n${root} ${tip} Tester <test@example.test> 2 +0000\tcommit: new\n`;
@@ -289,6 +307,7 @@ test("a loose current branch ref overrides a stale packed branch label", async (
   } }, callBackend: (_method, bundle) => backend.getRemoteGitGraph(bundle) };
   vm.createContext(ctx); vm.runInContext(ui.slice(start, end) + "\nthis.fetchBundle=fetchRemoteGitBundle;", ctx);
   const graph = await ctx.fetchBundle("env", "/repo", "main");
+  assert.equal(graph.ok, true);
   assert.ok(graph.commits.find(commit => commit.hash === tip).refs.some(ref => ref.isHead));
   assert.equal(graph.commits.flatMap(commit => commit.refs.filter(ref => ref.kind === "branch" && ref.label === "main").map(() => commit.hash)).join(), tip);
 });
