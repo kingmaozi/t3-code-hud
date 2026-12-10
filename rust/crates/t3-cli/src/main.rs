@@ -5,9 +5,12 @@
 //! - `t3-hub version`
 //! - `t3-hub assets hash`
 //! - `t3-hub assets export --dest <dir> [--assemble] [--version <v>] [--bridge-file <path> | --bridge-url <url> --bridge-token-stdin]`
-//! - `t3-hub mcp [--project <path> | --project-root <path>] [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]`
+//! - `t3-hub mcp [--project <path> | --project-root <path>] [--vault <dir> | --vault-dir <dir>] [--hub-dir <dir>] [--embed-url <url>] [--memory-only]`
+//! - `t3-hub gate [flags]`
+//! - `t3-hub sync [--check] [--json] [--home <dir>] [--hub-dir <dir>] [--t3-userdata-dir <dir>] [--project-root <dir>] [--extra-skill <path>]`
 //! - `t3-hub hook session-start [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]`
 //! - `t3-hub hook pre-invocation [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]`
+//! - `t3-hub hook stop [--vault <dir> | --vault-dir <dir>] [--hub-dir <dir>] [--run-dir <dir>] [--home-dir <dir>]`
 //! - `t3-hub memory rpc [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]`
 //! - `t3-hub memory <search|save|overview|health|vector-stats|delete|rollback> [flags]`
 //! - `t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]`
@@ -16,14 +19,16 @@
 
 mod adapter;
 mod bench;
+mod gate;
 mod hook_cmd;
 mod rpc;
+mod sync_cmd;
 
 use adapter::{
     LocalPlanBackend, LocalSkillBackend, VaultMemoryAdapter, default_hub_dir, default_vault_dir,
     open_vault, resolve_mcp_binding,
 };
-use hook_cmd::{HookKind, run_hook_cli};
+use hook_cmd::{HookKind, run_hook_cli, run_stop_hook_cli};
 use serde::Deserialize;
 use std::env;
 use std::fs;
@@ -59,6 +64,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("mcp") => run_mcp_cmd(&args[1..]),
+        Some("gate") => gate::run_gate_cmd(&args[1..]),
+        Some("sync") => sync_cmd::run_sync_cmd(&args[1..]),
         Some("hook") => run_hook_dispatch(&args[1..]),
         Some("memory") => run_memory_cmd(&args[1..]),
         Some("daemon") => run_daemon_cmd(&args[1..]),
@@ -90,11 +97,18 @@ fn print_help() {
         "  t3-hub assets export --dest <dir> [--assemble] [--version <v>] [--bridge-file <path> | --bridge-url <url> --bridge-token-stdin]"
     );
     println!(
-        "  t3-hub mcp [--project <path> | --project-root <path>] [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]"
+        "  t3-hub mcp [--project <path> | --project-root <path>] [--vault <dir> | --vault-dir <dir>] [--hub-dir <dir>] [--embed-url <url>] [--memory-only]"
+    );
+    println!("  t3-hub gate [--cwd <dir>] [--author <role>] [--round <n>] [options]");
+    println!(
+        "  t3-hub sync [--check] [--json] [--home <dir>] [--hub-dir <dir>] [--t3-userdata-dir <dir>] [--project-root <dir>] [--extra-skill <path>]"
     );
     println!("  t3-hub hook session-start [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]");
     println!(
         "  t3-hub hook pre-invocation [--vault <dir> | --vault-dir <dir>] [--state-dir <dir>]"
+    );
+    println!(
+        "  t3-hub hook stop [--vault <dir> | --vault-dir <dir>] [--hub-dir <dir>] [--run-dir <dir>] [--home-dir <dir>]"
     );
     println!("  t3-hub memory rpc [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]");
     println!(
@@ -109,9 +123,18 @@ fn print_help() {
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
     *idx += 1;
-    args.get(*idx)
-        .cloned()
-        .ok_or_else(|| format!("missing value for {flag}"))
+    let Some(val) = args.get(*idx) else {
+        return Err(format!("missing value for {flag}"));
+    };
+    if val.trim().is_empty() {
+        return Err(format!("empty value for {flag}"));
+    }
+    if val.starts_with("--") || val == "-h" {
+        return Err(format!(
+            "missing value for {flag}: got flag \"{val}\" instead of value"
+        ));
+    }
+    Ok(val.clone())
 }
 
 fn build_version_payload() -> serde_json::Value {
@@ -124,6 +147,10 @@ fn build_version_payload() -> serde_json::Value {
             "rustDaemon": true,
             "embeddedAssets": true,
             "supportsManualAgyProbeGate": SUPPORTS_MANUAL_PROBE_GATE,
+            "gate": true,
+            "sync": true,
+            "hookStop": true,
+            "mcpMemoryOnly": true,
         },
         "assets": embedded_assets_summary(),
     })
@@ -518,59 +545,104 @@ fn run_assets_export_cmd(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_mcp_cmd(args: &[String]) -> ExitCode {
+#[derive(Debug, PartialEq, Eq)]
+enum McpCliArgs {
+    Help,
+    Run {
+        project_root: Option<PathBuf>,
+        vault_dir: Option<PathBuf>,
+        hub_dir_override: Option<PathBuf>,
+        embed_url: Option<String>,
+        memory_only: bool,
+    },
+}
+
+fn parse_mcp_args(args: &[String]) -> Result<McpCliArgs, String> {
     let mut project_root: Option<PathBuf> = None;
     let mut vault_dir: Option<PathBuf> = None;
+    let mut hub_dir_override: Option<PathBuf> = None;
     let mut embed_url: Option<String> = None;
+    let mut memory_only = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--project-root" | "--project" => {
                 let flag = args[i].as_str();
-                match next_arg(args, &mut i, flag) {
-                    Ok(v) => project_root = Some(PathBuf::from(v)),
-                    Err(err) => {
-                        eprintln!("t3-hub mcp: {err}");
-                        return ExitCode::from(2);
-                    }
-                }
+                project_root = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
             "--vault-dir" | "--vault" => {
                 let flag = args[i].as_str();
-                match next_arg(args, &mut i, flag) {
-                    Ok(v) => vault_dir = Some(PathBuf::from(v)),
-                    Err(err) => {
-                        eprintln!("t3-hub mcp: {err}");
-                        return ExitCode::from(2);
-                    }
-                }
+                vault_dir = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
             }
-            "--embed-url" => match next_arg(args, &mut i, "--embed-url") {
-                Ok(v) => embed_url = Some(v),
-                Err(err) => {
-                    eprintln!("t3-hub mcp: {err}");
-                    return ExitCode::from(2);
-                }
-            },
+            "--hub-dir" => {
+                hub_dir_override = Some(PathBuf::from(next_arg(args, &mut i, "--hub-dir")?));
+            }
+            "--embed-url" => {
+                embed_url = Some(next_arg(args, &mut i, "--embed-url")?);
+            }
             "--memory-only" => {
-                // Accepted for drop-in compatibility with legacy `t3-mcp-router --memory-only`.
+                memory_only = true;
             }
             "--help" | "-h" => {
-                println!(
-                    "Usage: t3-hub mcp [--project <path> | --project-root <path>] [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]"
-                );
-                return ExitCode::SUCCESS;
+                return Ok(McpCliArgs::Help);
             }
             other => {
-                eprintln!("t3-hub mcp: unknown argument: {other}");
-                return ExitCode::from(2);
+                return Err(format!("unknown argument: {other}"));
             }
         }
         i += 1;
     }
 
-    let resolved_vault = vault_dir.unwrap_or_else(default_vault_dir);
+    Ok(McpCliArgs::Run {
+        project_root,
+        vault_dir,
+        hub_dir_override,
+        embed_url,
+        memory_only,
+    })
+}
+
+fn run_mcp_cmd(args: &[String]) -> ExitCode {
+    let parsed = match parse_mcp_args(args) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("t3-hub mcp: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let (project_root, vault_dir, hub_dir_override, embed_url, memory_only) = match parsed {
+        McpCliArgs::Help => {
+            println!(
+                "Usage: t3-hub mcp [--project <path> | --project-root <path>] [--vault <dir> | --vault-dir <dir>] [--hub-dir <dir>] [--embed-url <url>] [--memory-only]"
+            );
+            return ExitCode::SUCCESS;
+        }
+        McpCliArgs::Run {
+            project_root,
+            vault_dir,
+            hub_dir_override,
+            embed_url,
+            memory_only,
+        } => (
+            project_root,
+            vault_dir,
+            hub_dir_override,
+            embed_url,
+            memory_only,
+        ),
+    };
+
+    let explicit_hub = hub_dir_override.is_some();
+    let hub_dir = hub_dir_override.unwrap_or_else(default_hub_dir);
+    let resolved_vault = vault_dir.unwrap_or_else(|| {
+        if explicit_hub {
+            hub_dir.join("memory")
+        } else {
+            default_vault_dir()
+        }
+    });
     let vault = match open_vault(Some(&resolved_vault), embed_url.as_deref(), false) {
         Ok(v) => Arc::new(v),
         Err(err) => {
@@ -584,7 +656,6 @@ fn run_mcp_cmd(args: &[String]) -> ExitCode {
         .identity
         .as_ref()
         .map(|id| id.canonical_root().to_string_lossy().into_owned());
-    let hub_dir = default_hub_dir();
     let plan_backend = LocalPlanBackend::new(hub_dir.join("task-plans"), bound_root_str);
     let skill_backend = LocalSkillBackend::new(hub_dir.clone());
 
@@ -596,6 +667,7 @@ fn run_mcp_cmd(args: &[String]) -> ExitCode {
     .with_hub_dir(hub_dir)
     .with_plan_backend(Box::new(plan_backend))
     .with_skill_backend(Box::new(skill_backend))
+    .with_memory_only(memory_only)
     .with_server_info("t3-hub", env!("CARGO_PKG_VERSION"));
 
     let stdin = io::stdin();
@@ -617,6 +689,7 @@ fn run_hook_dispatch(args: &[String]) -> ExitCode {
     let kind = match args.first().map(String::as_str) {
         Some("session-start") => HookKind::SessionStart,
         Some("pre-invocation") => HookKind::PreInvocation,
+        Some("stop") => HookKind::Stop,
         _ => {
             // Fail-open even on malformed hook subcommand.
             println!(r#"{{"continue":true,"suppressOutput":true}}"#);
@@ -626,6 +699,9 @@ fn run_hook_dispatch(args: &[String]) -> ExitCode {
 
     let mut vault_dir: Option<PathBuf> = None;
     let mut state_dir: Option<PathBuf> = None;
+    let mut hub_dir: Option<PathBuf> = None;
+    let mut run_dir: Option<PathBuf> = None;
+    let mut home_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -640,12 +716,36 @@ fn run_hook_dispatch(args: &[String]) -> ExitCode {
                     state_dir = Some(PathBuf::from(v));
                 }
             }
+            "--hub-dir" => {
+                if let Ok(v) = next_arg(args, &mut i, "--hub-dir") {
+                    hub_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--run-dir" => {
+                if let Ok(v) = next_arg(args, &mut i, "--run-dir") {
+                    run_dir = Some(PathBuf::from(v));
+                }
+            }
+            "--home-dir" => {
+                if let Ok(v) = next_arg(args, &mut i, "--home-dir") {
+                    home_dir = Some(PathBuf::from(v));
+                }
+            }
             _ => {}
         }
         i += 1;
     }
 
-    run_hook_cli(kind, vault_dir.as_deref(), state_dir.as_deref());
+    if kind == HookKind::Stop {
+        run_stop_hook_cli(
+            vault_dir.as_deref(),
+            hub_dir.as_deref(),
+            run_dir.as_deref(),
+            home_dir.as_deref(),
+        );
+    } else {
+        run_hook_cli(kind, vault_dir.as_deref(), state_dir.as_deref());
+    }
     ExitCode::SUCCESS
 }
 
@@ -1476,6 +1576,10 @@ mod tests {
         assert_eq!(ver["capabilities"]["rustDaemon"], true);
         assert_eq!(ver["capabilities"]["embeddedAssets"], true);
         assert_eq!(ver["capabilities"]["supportsManualAgyProbeGate"], true);
+        assert_eq!(ver["capabilities"]["gate"], true);
+        assert_eq!(ver["capabilities"]["sync"], true);
+        assert_eq!(ver["capabilities"]["hookStop"], true);
+        assert_eq!(ver["capabilities"]["mcpMemoryOnly"], true);
         assert_eq!(ver["assets"].as_array().map(Vec::len), Some(4));
 
         let hash_payload = build_assets_hash_payload();
@@ -1658,5 +1762,24 @@ mod tests {
         assert!(read_bridge_token_from_reader(&mut blank_stdin).is_err());
 
         Ok(())
+    }
+
+    #[test]
+    fn parse_mcp_args_rejects_flag_swallowed_as_value() {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert!(parse_mcp_args(&s(&["--project-root", "--memory-only"])).is_err());
+        assert!(parse_mcp_args(&s(&["--vault-dir", "--hub-dir", "/tmp/hub"])).is_err());
+        assert!(parse_mcp_args(&s(&["--hub-dir", "-h"])).is_err());
+        assert!(parse_mcp_args(&s(&["--embed-url", "   "])).is_err());
+        assert_eq!(
+            parse_mcp_args(&s(&["--memory-only", "--project-root", "/tmp/demo"])),
+            Ok(McpCliArgs::Run {
+                project_root: Some(PathBuf::from("/tmp/demo")),
+                vault_dir: None,
+                hub_dir_override: None,
+                embed_url: None,
+                memory_only: true,
+            })
+        );
     }
 }

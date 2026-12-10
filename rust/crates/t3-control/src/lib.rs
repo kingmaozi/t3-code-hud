@@ -9,6 +9,7 @@
 pub mod guardian;
 pub mod http_transport;
 pub mod quota;
+pub mod sync;
 pub mod task_board;
 pub mod telemetry_guard;
 pub mod updater;

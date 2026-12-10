@@ -24,6 +24,8 @@ use t3_protocol::memory::{
 };
 
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
 /// Default MCP protocol version negotiated during `initialize`.
@@ -64,6 +66,51 @@ const MEMORY_ACCESS_CONFIG_VERSION: u64 = 1;
 
 /// Filename storing the live Agent memory access toggle under `<hub_dir>`.
 const MEMORY_ACCESS_FILENAME: &str = "memory-access.json";
+
+/// Filename storing optional T3 Code runtime hints under `<hub_dir>`.
+const T3_RUNTIME_HINTS_FILENAME: &str = "t3-runtime-hints.json";
+
+/// Required scope tag for `t3-runtime-hints.json` (aligned with `bin/t3-mcp-router`).
+const T3_RUNTIME_HINTS_SCOPE: &str = "t3-code-only";
+
+/// Expected schema version in `t3-runtime-hints.json`.
+const T3_RUNTIME_HINTS_VERSION: u64 = 1;
+
+/// Maximum character length allowed for each runtime hint string.
+const T3_RUNTIME_HINTS_MAX_LENGTH: usize = 2000;
+
+/// Maximum byte size accepted when reading `t3-runtime-hints.json`.
+const T3_RUNTIME_HINTS_MAX_BYTES: u64 = 32 * 1024;
+
+/// Default `plan_update` hint when `t3-runtime-hints.json` is absent.
+const DEFAULT_PLAN_UPDATE_HINT: &str = "仅 T3 顶层主会话执行 >=3 步复杂任务时调 plan_update(title, steps:[{text,status}])（pending|in_progress|completed）点亮顶栏蓝环；简单问答、<=2 步及子代理不调。";
+
+/// Default 48 KiB ACP fallback hint when `t3-runtime-hints.json` is absent.
+const DEFAULT_ACP_48K_FALLBACK_HINT: &str = "若 48KiB 截断 t3-code 工具，须单条直连执行 ELECTRON_RUN_AS_NODE=1 \"$T3_ACP_MCP_NODE\" ${T3_ACP_MCP_ENTRYPOINT:+\"$T3_ACP_MCP_ENTRYPOINT\"} acp-mcp-call <tool> '<json>'，严禁套壳或串联命令。";
+
+/// Tools affected by the 48 KiB truncation fallback contract in `t3-mcp-router`.
+const T3_TRUNCATED_TOOLS: &[&str] = &[
+    "delegate_task",
+    "html_render",
+    "t3_thread_launch",
+    "schedule_task",
+    "t3_project_update",
+];
+
+/// Returns `true` if `name` is permitted when [`McpServer`] runs in `--memory-only` mode.
+#[must_use]
+pub fn is_allowed_in_memory_only(name: &str) -> bool {
+    matches!(
+        name,
+        TOOL_MEMORY_STATUS
+            | TOOL_MEMORY_SEARCH
+            | TOOL_MEMORY_READ
+            | TOOL_MEMORY_WRITE
+            | TOOL_MEMORY_CONSOLIDATE
+            | TOOL_MEMORY_ROLLBACK
+            | TOOL_PLAN_UPDATE
+    )
+}
 
 /// Framing dialect observed on an incoming stdio message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,6 +424,7 @@ pub struct McpServer {
     skill: Option<Box<dyn SkillBackend>>,
     hub_dir: Option<PathBuf>,
     memory_enabled: bool,
+    memory_only: bool,
     initialized: bool,
     server_name: String,
     server_version: String,
@@ -402,6 +450,7 @@ impl McpServer {
             skill: None,
             hub_dir: None,
             memory_enabled: true,
+            memory_only: false,
             initialized: false,
             server_name: DEFAULT_SERVER_NAME.to_owned(),
             server_version: crate::CRATE_VERSION.to_owned(),
@@ -449,6 +498,22 @@ impl McpServer {
     pub const fn with_memory_enabled(mut self, enabled: bool) -> Self {
         self.memory_enabled = enabled;
         self
+    }
+
+    /// Enables or disables `--memory-only` mode, exposing only the memory toolset
+    /// (`memory_status`, `memory_search`, `memory_read`, `memory_write`,
+    /// `memory_consolidate`, `memory_rollback`) plus `plan_update`, and failing
+    /// closed on any non-allowlisted tool call (such as `skill_read`).
+    #[must_use]
+    pub const fn with_memory_only(mut self, memory_only: bool) -> Self {
+        self.memory_only = memory_only;
+        self
+    }
+
+    /// Returns whether `--memory-only` filtering is active.
+    #[must_use]
+    pub const fn is_memory_only(&self) -> bool {
+        self.memory_only
     }
 
     /// Overrides the reported `serverInfo` name and version.
@@ -641,7 +706,10 @@ impl McpServer {
             }
             "ping" => JsonRpcResponse::ok(req.id.clone(), json!({})),
             "tools/list" => {
-                let tools = tool_definitions();
+                let mut tools = tool_definitions();
+                if self.memory_only {
+                    tools.retain(|tool| is_allowed_in_memory_only(&tool.name));
+                }
                 match serde_json::to_value(tools) {
                     Ok(v) => JsonRpcResponse::ok(req.id.clone(), json!({ "tools": v })),
                     Err(err) => JsonRpcResponse::err(
@@ -718,6 +786,16 @@ impl McpServer {
                 );
             }
         };
+
+        if self.memory_only && !is_allowed_in_memory_only(&call_params.name) {
+            return JsonRpcResponse::err(
+                Some(req.id.clone()),
+                JsonRpcError::new(
+                    ERR_INVALID_PARAMS,
+                    format!("tool unavailable in memory-only mode: {}", call_params.name),
+                ),
+            );
+        }
 
         let args = match call_params.arguments {
             None | Some(Value::Null) => Value::Object(Map::new()),
@@ -826,9 +904,10 @@ impl McpServer {
 
     fn call_memory_status(&self) -> CallToolResult {
         let access = self.current_memory_access();
+        let runtime_hints = self.current_t3_runtime_hints();
 
         let Some(identity) = &self.identity else {
-            return json_text_result(&json!({
+            let mut payload = json!({
                 "ok": access.ok,
                 "enabled": access.enabled,
                 "state": access.state,
@@ -836,11 +915,13 @@ impl McpServer {
                 "projectRoot": Value::Null,
                 "projectBindingSource": self.binding_source,
                 "projectBindingReason": self.binding_reason,
-            }));
+            });
+            attach_runtime_hints(&mut payload, runtime_hints);
+            return json_text_result(&payload);
         };
 
         if let Err(err) = identity.verify_unchanged() {
-            return json_text_result(&json!({
+            let mut payload = json!({
                 "ok": false,
                 "enabled": access.enabled,
                 "state": access.state,
@@ -848,7 +929,9 @@ impl McpServer {
                 "projectRoot": Value::Null,
                 "projectBindingSource": self.binding_source,
                 "projectBindingReason": err.to_string(),
-            }));
+            });
+            attach_runtime_hints(&mut payload, runtime_hints);
+            return json_text_result(&payload);
         }
 
         let canonical_root = identity.canonical_root().to_string_lossy().into_owned();
@@ -869,20 +952,34 @@ impl McpServer {
                     "projectBindingReason".to_owned(),
                     Value::String(self.binding_reason.clone()),
                 );
+                if let Some(hints) = runtime_hints {
+                    map.insert("t3RuntimeHints".to_owned(), hints);
+                }
                 json_text_result(&Value::Object(map))
             }
-            Ok(other) => json_text_result(&json!({
-                "ok": access.ok,
-                "enabled": access.enabled,
-                "state": access.state,
-                "projectBound": true,
-                "projectRoot": canonical_root,
-                "projectBindingSource": self.binding_source,
-                "projectBindingReason": self.binding_reason,
-                "status": other,
-            })),
+            Ok(other) => {
+                let mut payload = json!({
+                    "ok": access.ok,
+                    "enabled": access.enabled,
+                    "state": access.state,
+                    "projectBound": true,
+                    "projectRoot": canonical_root,
+                    "projectBindingSource": self.binding_source,
+                    "projectBindingReason": self.binding_reason,
+                    "status": other,
+                });
+                attach_runtime_hints(&mut payload, runtime_hints);
+                json_text_result(&payload)
+            }
             Err(err) => CallToolResult::error(err.to_string()),
         }
+    }
+
+    fn current_t3_runtime_hints(&self) -> Option<Value> {
+        if !is_t3_code_runtime() {
+            return None;
+        }
+        read_t3_runtime_hints_payload(self.hub_dir.as_deref())
     }
 
     fn call_memory_search(&self, args: &Value) -> CallToolResult {
@@ -1263,6 +1360,176 @@ impl McpServer {
             Err(err) => CallToolResult::error(err.to_string()),
         }
     }
+}
+
+fn attach_runtime_hints(payload: &mut Value, hints: Option<Value>) {
+    if let (Some(map), Some(h)) = (payload.as_object_mut(), hints) {
+        map.insert("t3RuntimeHints".to_owned(), h);
+    }
+}
+
+fn is_loopback_endpoint(raw: &str) -> bool {
+    if raw.contains(['\r', '\n', '\t', '\0']) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let rest = if let Some(s) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    {
+        s
+    } else if let Some(s) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+    {
+        s
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after_v6) = authority.strip_prefix("[::1]") {
+        return after_v6.is_empty()
+            || after_v6
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(p) = port
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost"
+    )
+}
+
+fn is_t3_code_runtime() -> bool {
+    if std::env::var("T3_ACP_MCP_NODE")
+        .is_ok_and(|v| !v.trim().is_empty() && !v.contains(['\r', '\n', '\0']))
+    {
+        return true;
+    }
+    if std::env::var("T3_ACP_MCP_ENDPOINT").is_ok_and(|v| is_loopback_endpoint(&v)) {
+        return true;
+    }
+    for key in ["T3CODE_THREAD_ID", "T3_THREAD_ID"] {
+        if std::env::var(key).is_ok_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty() && !trimmed.chars().any(|c| c.is_whitespace() || c == '\0')
+        }) {
+            return true;
+        }
+    }
+    std::env::var("T3_CODE_ENV")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+fn format_t3_runtime_hints(plan_update: &str, acp_48k_fallback: &str) -> Option<Value> {
+    let plan = plan_update.trim();
+    let acp = acp_48k_fallback.trim();
+    if plan.is_empty() && acp.is_empty() {
+        return None;
+    }
+    let mut obj = Map::new();
+    obj.insert(
+        "scope".to_owned(),
+        Value::String(T3_RUNTIME_HINTS_SCOPE.to_owned()),
+    );
+    if !plan.is_empty() {
+        obj.insert("planUpdate".to_owned(), Value::String(plan.to_owned()));
+    }
+    if !acp.is_empty() {
+        obj.insert("acp48kFallback".to_owned(), Value::String(acp.to_owned()));
+        obj.insert(
+            "truncatedTools".to_owned(),
+            Value::Array(
+                T3_TRUNCATED_TOOLS
+                    .iter()
+                    .map(|t| Value::String((*t).to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+    Some(Value::Object(obj))
+}
+
+fn read_t3_runtime_hints_payload(hub_dir: Option<&Path>) -> Option<Value> {
+    let Some(dir) = hub_dir else {
+        return format_t3_runtime_hints(DEFAULT_PLAN_UPDATE_HINT, DEFAULT_ACP_48K_FALLBACK_HINT);
+    };
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return format_t3_runtime_hints(
+                DEFAULT_PLAN_UPDATE_HINT,
+                DEFAULT_ACP_48K_FALLBACK_HINT,
+            );
+        }
+        _ => return None,
+    }
+    let guard = SafePathGuard::open_existing_dir_no_follow(dir).ok()?;
+    let file = match guard.open_regular_nofollow(Path::new(T3_RUNTIME_HINTS_FILENAME)) {
+        Ok(f) => f,
+        Err(T3Error::Io(ref err)) if err.kind() == io::ErrorKind::NotFound => {
+            return format_t3_runtime_hints(
+                DEFAULT_PLAN_UPDATE_HINT,
+                DEFAULT_ACP_48K_FALLBACK_HINT,
+            );
+        }
+        Err(_) => return None,
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > T3_RUNTIME_HINTS_MAX_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    if (meta.permissions().mode() & 0o022) != 0 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut limited = file.take(T3_RUNTIME_HINTS_MAX_BYTES.saturating_add(1));
+    limited.read_to_end(&mut bytes).ok()?;
+    if (bytes.len() as u64) > T3_RUNTIME_HINTS_MAX_BYTES {
+        return None;
+    }
+    let raw_text = std::str::from_utf8(&bytes).ok()?;
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    let Value::Object(doc) = serde_json::from_str::<Value>(text).ok()? else {
+        return None;
+    };
+    if doc.get("version").and_then(Value::as_u64) != Some(T3_RUNTIME_HINTS_VERSION) {
+        return None;
+    }
+    let enabled = doc.get("enabled").and_then(Value::as_bool)?;
+    if let Some(scope_val) = doc.get("scope")
+        && scope_val.as_str() != Some(T3_RUNTIME_HINTS_SCOPE)
+    {
+        return None;
+    }
+    let plan = doc.get("planUpdateHint").and_then(Value::as_str)?;
+    let acp = doc.get("acp48kFallbackHint").and_then(Value::as_str)?;
+    if plan.contains('\0')
+        || acp.contains('\0')
+        || plan.chars().count() > T3_RUNTIME_HINTS_MAX_LENGTH
+        || acp.chars().count() > T3_RUNTIME_HINTS_MAX_LENGTH
+    {
+        return None;
+    }
+    if !enabled {
+        return None;
+    }
+    format_t3_runtime_hints(plan, acp)
 }
 
 fn json_text_result<T: serde::Serialize>(payload: &T) -> CallToolResult {
@@ -2739,6 +3006,143 @@ mod tests {
         let r2: JsonRpcResponse = serde_json::from_slice(&f2)?;
         assert_eq!(r2.id, Some(JsonRpcId::Number(1)));
         assert_eq!(decode_tool_result(&r2)?.is_error, None);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_only_mode_filters_tools_list_and_fails_closed_on_disallowed_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new("memory-only")?;
+        let identity = VerifiedProjectIdentity::bind(&dir.0)?;
+        let root_str = identity.canonical_root().to_string_lossy().into_owned();
+
+        let mock = MockBackend::default();
+        let mut server = McpServer::new(Some(identity), Box::new(mock.clone()))
+            .with_plan_backend(Box::new(mock.clone()))
+            .with_skill_backend(Box::new(mock.clone()))
+            .with_memory_only(true);
+        assert!(server.is_memory_only());
+
+        // tools/list exposes only the 6 memory tools + plan_update (skill_read hidden)
+        let list_resp = server.handle_request(&JsonRpcRequest {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id: JsonRpcId::Number(1),
+            method: "tools/list".to_owned(),
+            params: None,
+        });
+        let list_res = list_resp.result.ok_or("missing tools/list result")?;
+        let tools: Vec<ToolDefinition> = serde_json::from_value(list_res["tools"].clone())?;
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                TOOL_MEMORY_STATUS,
+                TOOL_MEMORY_SEARCH,
+                TOOL_MEMORY_READ,
+                TOOL_MEMORY_WRITE,
+                TOOL_MEMORY_CONSOLIDATE,
+                TOOL_MEMORY_ROLLBACK,
+                TOOL_PLAN_UPDATE,
+            ]
+        );
+        assert!(!names.contains(&TOOL_SKILL_READ));
+
+        // tools/call on skill_read fails closed with JSON-RPC error and NEVER calls skill_backend
+        let skill_resp = server.handle_request(&call_tool_req(
+            2,
+            TOOL_SKILL_READ,
+            json!({ "slug": "t3-memory-vault" }),
+        ));
+        assert!(skill_resp.result.is_none());
+        let err = skill_resp
+            .error
+            .ok_or("expected fail-closed JSON-RPC error")?;
+        assert_eq!(err.code, ERR_INVALID_PARAMS);
+        assert!(err.message.contains("memory-only"));
+        assert!(mock.state.borrow().last_skill.is_none());
+
+        // tools/call on unknown tool also fails closed
+        let unknown_resp = server.handle_request(&call_tool_req(3, "hub_call_mcp_tool", json!({})));
+        assert!(unknown_resp.error.is_some());
+
+        // Allowed tools (memory_status, memory_search, plan_update) still succeed
+        let st_resp = server.handle_request(&call_tool_req(4, TOOL_MEMORY_STATUS, json!({})));
+        assert_eq!(decode_tool_result(&st_resp)?.is_error, None);
+
+        let sr_resp = server.handle_request(&call_tool_req(
+            5,
+            TOOL_MEMORY_SEARCH,
+            json!({ "query": "wal", "projectRoot": root_str }),
+        ));
+        assert_eq!(decode_tool_result(&sr_resp)?.is_error, None);
+
+        let pl_resp = server.handle_request(&call_tool_req(
+            6,
+            TOOL_PLAN_UPDATE,
+            json!({ "title": "Plan", "steps": [] }),
+        ));
+        assert_eq!(decode_tool_result(&pl_resp)?.is_error, None);
+        assert!(mock.state.borrow().last_plan.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn t3_runtime_hints_defaults_custom_disabled_and_fail_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hub = TempDir::new("hints-hub")?;
+
+        // Missing file -> default hints with scope and truncatedTools
+        let default_hints =
+            read_t3_runtime_hints_payload(Some(&hub.0)).ok_or("expected default hints")?;
+        assert_eq!(default_hints["scope"], T3_RUNTIME_HINTS_SCOPE);
+        assert!(default_hints["planUpdate"].is_string());
+        assert!(default_hints["acp48kFallback"].is_string());
+        assert_eq!(
+            default_hints["truncatedTools"].as_array().map(Vec::len),
+            Some(T3_TRUNCATED_TOOLS.len())
+        );
+
+        // Custom 0600 file
+        let hints_path = hub.0.join(T3_RUNTIME_HINTS_FILENAME);
+        fs::write(
+            &hints_path,
+            r#"{"version":1,"enabled":true,"scope":"t3-code-only","planUpdateHint":"custom plan","acp48kFallbackHint":""}"#,
+        )?;
+        #[cfg(unix)]
+        fs::set_permissions(&hints_path, fs::Permissions::from_mode(0o600))?;
+        let custom = read_t3_runtime_hints_payload(Some(&hub.0)).ok_or("expected custom hints")?;
+        assert_eq!(custom["planUpdate"], "custom plan");
+        assert!(custom.get("acp48kFallback").is_none());
+        assert!(custom.get("truncatedTools").is_none());
+
+        // Disabled -> None
+        fs::write(
+            &hints_path,
+            r#"{"version":1,"enabled":false,"scope":"t3-code-only","planUpdateHint":"x","acp48kFallbackHint":"y"}"#,
+        )?;
+        assert!(read_t3_runtime_hints_payload(Some(&hub.0)).is_none());
+
+        // Corrupted JSON -> fail-closed None
+        fs::write(&hints_path, "{broken")?;
+        assert!(read_t3_runtime_hints_payload(Some(&hub.0)).is_none());
+
+        // Unsafe 0666 permissions -> fail-closed None
+        #[cfg(unix)]
+        {
+            fs::write(
+                &hints_path,
+                r#"{"version":1,"enabled":true,"scope":"t3-code-only","planUpdateHint":"ok","acp48kFallbackHint":"ok"}"#,
+            )?;
+            fs::set_permissions(&hints_path, fs::Permissions::from_mode(0o666))?;
+            assert!(read_t3_runtime_hints_payload(Some(&hub.0)).is_none());
+        }
+
+        // Loopback endpoint validator
+        assert!(is_loopback_endpoint("http://127.0.0.1:3773/mcp"));
+        assert!(is_loopback_endpoint("http://localhost:8080"));
+        assert!(is_loopback_endpoint("http://[::1]:3773/mcp"));
+        assert!(!is_loopback_endpoint("http://user:pass@127.0.0.1:3773/mcp"));
+        assert!(!is_loopback_endpoint("https://example.com/mcp"));
         Ok(())
     }
 }

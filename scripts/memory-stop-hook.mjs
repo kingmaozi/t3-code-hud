@@ -2,9 +2,66 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+function isExecutableFile(filePath) {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function probeNativeStopHookBin() {
+  const override = typeof process.env.T3_HUB_BIN === 'string' ? process.env.T3_HUB_BIN.trim() : '';
+  const homeDir = process.env.HOME || os.homedir();
+  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = override
+    ? [override]
+    : [
+        path.join(scriptDir, 't3-hub'),
+        path.join(homeDir, '.t3', 'bin', 't3-hub'),
+        path.join(scriptDir, '..', 'rust', 'target', 'release', 't3-hub'),
+        path.join(scriptDir, '..', 'rust', 'target', 'debug', 't3-hub'),
+      ];
+  for (const candidate of candidates) {
+    if (!isExecutableFile(candidate)) continue;
+    try {
+      const probe = spawnSync(candidate, ['version'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2_000,
+        env: process.env,
+      });
+      if (probe.error || probe.status !== 0 || typeof probe.stdout !== 'string') continue;
+      const meta = JSON.parse(probe.stdout);
+      if (meta && meta.capabilities && meta.capabilities.hookStop === true) {
+        return candidate;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+if (process.stdin.isTTY) process.exit(0);
+
+const nativeStopHookBin = probeNativeStopHookBin();
+if (nativeStopHookBin) {
+  try {
+    const res = spawnSync(nativeStopHookBin, ['hook', 'stop', ...process.argv.slice(2)], {
+      stdio: 'inherit',
+      timeout: 10_000,
+      env: process.env,
+    });
+    if (!res.error) process.exit(0);
+  } catch {
+    process.exit(0);
+  }
+}
 
 async function readInput() {
   if (process.stdin.isTTY) return null;

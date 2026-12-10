@@ -341,9 +341,12 @@ dependencies = [
 name = "t3-cli"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "t3-control",
  "t3-core",
  "t3-daemon",
@@ -361,6 +364,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "t3-core",
  "toml_edit",
 ]

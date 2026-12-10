@@ -5,6 +5,7 @@ pub mod backend;
 pub mod hook;
 pub mod host_sync;
 pub mod server;
+pub mod stop_hook;
 
 pub use backend::{MemoryBackend, PlanBackend, SkillBackend};
 pub use hook::{
