@@ -588,4 +588,5 @@ export const HUD_CSS_POPOVERS = `
       color: #fbbf24;
       background: rgba(251, 191, 36, 0.1);
       border-color: rgba(251, 191, 36, 0.26);
+    }
 `;

@@ -10,6 +10,12 @@ const REPO = path.resolve(__dirname, "..");
 const RENDERER_PATH = path.join(REPO, "src", "renderer-ui.js");
 const source = fs.readFileSync(RENDERER_PATH, "utf8");
 
+it("closes the popover styles before the subagent stats styles", () => {
+  const popoverStyles = sourceBetween("var HUD_CSS_POPOVERS = `", "var HUD_CSS_GIT = `");
+  assert.match(popoverStyles, /border-color: rgba\(251, 191, 36, 0\.26\);\s*}\s*`;/);
+  assert.match(source, /#t3-hud-sub-bar\.is-hidden\s*{\s*display: none !important;/);
+});
+
 function sourceBetween(start, end) {
   const first = source.indexOf(start);
   const last = source.indexOf(end, first);

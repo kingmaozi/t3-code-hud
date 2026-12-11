@@ -102,6 +102,24 @@ ps() {
   };
 }
 
+test("t3-hud version prints the native release version and exits successfully", macOnly, (t) => {
+  const f = fixture(t);
+  const native = path.join(f.profile, "fake-t3-hub");
+  write(native, `#!/bin/sh
+case "$1" in
+  version) printf '%s\\n' '{"version":"9.8.7-rc.1"}' ;;
+  --version) printf '%s\\n' 't3-hub 0.1.0' ;;
+  *) exit 2 ;;
+esac
+`, 0o700);
+  const result = spawnSync(path.join(repo, "bin", "t3-hud"), ["version"], {
+    env: { ...f.env, T3_HUB_RUST_BIN: native },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(result.stdout, "t3-hub 9.8.7-rc.1\n");
+});
+
 function job(server) {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

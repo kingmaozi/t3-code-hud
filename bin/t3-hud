@@ -80,7 +80,11 @@ case "$cmd" in
     shift
     case "$cmd" in
       rust) exec "$native_bin" "$@" ;;
-      version) exec "$native_bin" --version "$@" ;;
+      version)
+        release_version="$("$native_bin" version | /usr/bin/plutil -extract version raw -o - -)"
+        printf 't3-hub %s\n' "$release_version"
+        exit 0
+        ;;
       *) exec "$native_bin" "$cmd" "$@" ;;
     esac
     ;;
