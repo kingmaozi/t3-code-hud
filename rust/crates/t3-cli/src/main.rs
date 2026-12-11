@@ -14,6 +14,7 @@
 //! - `t3-hub memory rpc [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]`
 //! - `t3-hub memory <search|save|overview|health|vector-stats|delete|rollback> [flags]`
 //! - `t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]`
+//! - `t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]`
 //! - `t3-hub status [--socket <path>] [--run-dir <path>]`
 //! - `t3-hub protocol <export-ts|export-schema> [--out <path> | --check <path>]`
 //! - `t3-hub bench [--count 1000] [--dim 768]`
@@ -79,6 +80,7 @@ fn main() -> ExitCode {
         Some("config") => ops_cmd::run_config_cmd(&args[1..]),
         Some("telemetry") => system_cmd::run_telemetry_cmd(&args[1..]),
         Some("guardian") => system_cmd::run_guardian_cmd(&args[1..]),
+        Some("maintenance") => system_cmd::run_maintenance_cmd(&args[1..]),
         Some("daemon") => run_daemon_cmd(&args[1..]),
         Some("status") => run_status_cmd(&args[1..]),
         Some("protocol") => protocol_cmd::run_protocol_cmd(&args[1..]),
@@ -142,6 +144,9 @@ fn print_help() {
         "  t3-hub guardian --mode=<plist-changed|upgrade-handoff|status|enable|disable> [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]"
     );
     println!(
+        "  t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]"
+    );
+    println!(
         "  t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
     );
     println!("  t3-hub status [--socket <path>] [--run-dir <path>]");
@@ -182,6 +187,7 @@ fn build_version_payload() -> serde_json::Value {
             "hookStop": true,
             "mcpMemoryOnly": true,
             "protocolExport": true,
+            "retentionMaintenance": true,
         },
         "assets": embedded_assets_summary(),
     })
@@ -1617,6 +1623,7 @@ mod tests {
         assert_eq!(ver["capabilities"]["sync"], true);
         assert_eq!(ver["capabilities"]["hookStop"], true);
         assert_eq!(ver["capabilities"]["mcpMemoryOnly"], true);
+        assert_eq!(ver["capabilities"]["retentionMaintenance"], true);
         assert_eq!(ver["assets"].as_array().map(Vec::len), Some(4));
 
         let hash_payload = build_assets_hash_payload();

@@ -1,6 +1,7 @@
 //! System control-plane CLI subcommands:
 //! - `t3-hub telemetry <status|reconcile|set> [--home <dir>] [--plugin-dir <dir>] [--pid <pid>] [--enabled <true|false>] [--json]`
 //! - `t3-hub guardian [--mode=<plist-changed|upgrade-handoff|status|enable|disable>] [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]`
+//! - `t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]`
 
 use crate::ops_cmd::{
     default_home_dir, next_val, parse_bool_flag, print_json_and_code, resolve_plugin_dir,
@@ -12,8 +13,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 use t3_control::{
-    DEFAULT_POLICY_PATH, GuardianConfig, GuardianManager, NativeProcessEnvInspector, SystemLaunchd,
-    TelemetryGuardConfig, TelemetryGuardService,
+    DEFAULT_POLICY_PATH, GuardianConfig, GuardianManager, NativeProcessEnvInspector,
+    RetentionPolicy, SystemLaunchd, TelemetryGuardConfig, TelemetryGuardService,
+    run_retention_prune,
 };
 
 /// Runs `t3-hub telemetry <status|reconcile|set> [--home <dir>] [--plugin-dir <dir>] [--enabled <true|false>] [--json]`.
@@ -286,6 +288,183 @@ fn current_uid() -> u32 {
     }
 }
 
+fn next_strict_val(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    *idx += 1;
+    let Some(val) = args.get(*idx) else {
+        return Err(format!("missing value for {flag}"));
+    };
+    if val.trim().is_empty() {
+        return Err(format!("empty value for {flag}"));
+    }
+    if val.starts_with('-') {
+        return Err(format!(
+            "missing value for {flag}: got option-like token \"{val}\" instead of value (use ./{val} or {flag}={val})"
+        ));
+    }
+    Ok(val.clone())
+}
+
+fn non_empty_inline(raw: &str, flag: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("empty value for {flag}"));
+    }
+    if raw.starts_with("--") || raw == "-h" {
+        return Err(format!(
+            "invalid value for {flag}: got flag \"{raw}\" instead of value"
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn parse_max_age_days(raw: &str) -> Result<u64, String> {
+    let days = raw
+        .parse::<u64>()
+        .map_err(|_| format!("invalid --max-age-days: {raw}"))?;
+    days.checked_mul(86_400)
+        .ok_or_else(|| format!("--max-age-days overflow: {raw}"))?;
+    Ok(days)
+}
+
+fn format_maintenance_summary(val: &Value) -> String {
+    let dry_run = val
+        .pointer("/policy/dryRun")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let scanned = val.get("totalScanned").and_then(Value::as_u64).unwrap_or(0);
+    let kept = val.get("totalKept").and_then(Value::as_u64).unwrap_or(0);
+    let symlinks = val
+        .get("totalSkippedSymlinks")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if dry_run {
+        let would_prune = val
+            .get("totalWouldPrune")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let would_free_bytes = val
+            .get("totalWouldFreeBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        format!(
+            "t3-hub maintenance prune (dry-run): scanned={scanned} kept={kept} would_prune={would_prune} would_free_bytes={would_free_bytes} skipped_symlinks={symlinks}"
+        )
+    } else {
+        let pruned = val.get("totalPruned").and_then(Value::as_u64).unwrap_or(0);
+        let freed_bytes = val
+            .get("totalFreedBytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        format!(
+            "t3-hub maintenance prune (prune): scanned={scanned} kept={kept} pruned={pruned} freed_bytes={freed_bytes} skipped_symlinks={symlinks}"
+        )
+    }
+}
+
+/// Runs `t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]`.
+pub fn run_maintenance_cmd(args: &[String]) -> ExitCode {
+    match execute_maintenance(args) {
+        Ok(Some((val, true))) => print_json_and_code(&val),
+        Ok(Some((val, false))) => {
+            if val.get("ok").and_then(Value::as_bool) == Some(false) {
+                let msg = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("maintenance prune failed");
+                eprintln!("t3-hub maintenance prune: {msg}");
+                return ExitCode::from(1);
+            }
+            println!("{}", format_maintenance_summary(&val));
+            ExitCode::SUCCESS
+        }
+        Ok(None) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("t3-hub maintenance: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+pub(crate) fn execute_maintenance(args: &[String]) -> Result<Option<(Value, bool)>, String> {
+    let Some(subcmd) = args.first().map(String::as_str) else {
+        return Err("missing subcommand (expected prune)".to_owned());
+    };
+    if matches!(subcmd, "--help" | "-h") {
+        println!(
+            "Usage: t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]"
+        );
+        return Ok(None);
+    }
+    if subcmd != "prune" {
+        return Err(format!("unknown subcommand: {subcmd} (expected prune)"));
+    }
+
+    let rest = &args[1..];
+    let mut t3_dir: Option<PathBuf> = None;
+    let mut policy = RetentionPolicy::default();
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if let Some(v) = arg.strip_prefix("--t3-dir=") {
+            t3_dir = Some(PathBuf::from(non_empty_inline(v, "--t3-dir")?));
+        } else if let Some(v) = arg.strip_prefix("--keep=") {
+            let raw = non_empty_inline(v, "--keep")?;
+            policy.keep_recent = raw
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --keep: {raw}"))?;
+        } else if let Some(v) = arg.strip_prefix("--max-age-days=") {
+            let raw = non_empty_inline(v, "--max-age-days")?;
+            policy.max_age_days = parse_max_age_days(&raw)?;
+        } else {
+            match arg {
+                "--t3-dir" => {
+                    t3_dir = Some(PathBuf::from(next_strict_val(rest, &mut i, "--t3-dir")?));
+                }
+                "--keep" => {
+                    let raw = next_strict_val(rest, &mut i, "--keep")?;
+                    policy.keep_recent = raw
+                        .parse::<usize>()
+                        .map_err(|_| format!("invalid --keep: {raw}"))?;
+                }
+                "--max-age-days" => {
+                    let raw = next_strict_val(rest, &mut i, "--max-age-days")?;
+                    policy.max_age_days = parse_max_age_days(&raw)?;
+                }
+                "--dry-run" => {
+                    policy.dry_run = true;
+                }
+                "--json" => {
+                    json_output = true;
+                }
+                "--help" | "-h" => {
+                    println!(
+                        "Usage: t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]"
+                    );
+                    return Ok(None);
+                }
+                other => return Err(format!("unknown argument: {other}")),
+            }
+        }
+        i += 1;
+    }
+
+    let resolved_t3_dir = t3_dir.unwrap_or_else(|| default_home_dir().join(".t3"));
+    match run_retention_prune(&resolved_t3_dir, &policy, None) {
+        Ok(report) => serde_json::to_value(report)
+            .map(|val| Some((val, json_output)))
+            .map_err(|e| format!("failed to serialize retention report: {e}")),
+        Err(err) => Ok(Some((
+            json!({
+                "ok": false,
+                "code": "RETENTION_PRUNE_ERROR",
+                "error": err.to_string(),
+            }),
+            json_output,
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +566,71 @@ mod tests {
             assert_eq!(out["action"], "not_running");
             assert_eq!(out["decision"], "not_running");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_maintenance_prune_validates_args_and_runs_isolated_dry_run() -> T3Result<()> {
+        // Missing subcommand, unknown subcommand, swallowed/short flags, overflow, bad ints -> Err.
+        assert!(execute_maintenance(&s(&[])).is_err());
+        assert!(execute_maintenance(&s(&["nope"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--t3-dir"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--t3-dir", "--dry-run"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--t3-dir", "-x"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--keep", "--json"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--keep", "abc"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--max-age-days", "-1"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--max-age-days", "213503982334602"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--max-age-days=213503982334602"])).is_err());
+        assert!(execute_maintenance(&s(&["prune", "--unknown"])).is_err());
+
+        let dir = TempDir::new("maint")?;
+        let t3_dir = dir.0.join(".t3");
+        fs::create_dir_all(t3_dir.join("hub").join("backups"))?;
+        fs::write(t3_dir.join("hub").join("backups").join("a.bak"), b"ok")?;
+
+        let (val, is_json) = execute_maintenance(&s(&[
+            "prune",
+            "--t3-dir",
+            &t3_dir.to_string_lossy(),
+            "--keep",
+            "5",
+            "--max-age-days",
+            "7",
+            "--dry-run",
+            "--json",
+        ]))
+        .map_err(T3Error::Protocol)?
+        .ok_or_else(|| T3Error::Protocol("missing maintenance report".to_owned()))?;
+        assert!(is_json);
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["policy"]["keepRecent"], 5);
+        assert_eq!(val["policy"]["maxAgeDays"], 7);
+        assert_eq!(val["policy"]["dryRun"], true);
+        assert_eq!(val["totalScanned"], 1);
+        assert_eq!(val["totalKept"], 1);
+        assert_eq!(val["totalWouldPrune"], 0);
+        assert_eq!(val["totalPruned"], 0);
+        assert_eq!(val["totalWouldFreeBytes"], 0);
+        assert_eq!(val["totalFreedBytes"], 0);
+        let dry_summary = format_maintenance_summary(&val);
+        assert!(dry_summary.contains("would_prune=0"));
+        assert!(dry_summary.contains("would_free_bytes=0"));
+
+        let (real_val, _) = execute_maintenance(&s(&[
+            "prune",
+            "--t3-dir",
+            &t3_dir.to_string_lossy(),
+            "--keep",
+            "5",
+            "--max-age-days",
+            "7",
+        ]))
+        .map_err(T3Error::Protocol)?
+        .ok_or_else(|| T3Error::Protocol("missing real maintenance report".to_owned()))?;
+        let real_summary = format_maintenance_summary(&real_val);
+        assert!(real_summary.contains("pruned=0"));
+        assert!(real_summary.contains("freed_bytes=0"));
         Ok(())
     }
 }

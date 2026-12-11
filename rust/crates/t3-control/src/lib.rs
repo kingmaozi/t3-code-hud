@@ -5,6 +5,7 @@
 //! - [`telemetry_guard`]: official telemetry opt-out guard with native macOS `sysctl(KERN_PROCARGS2)`
 //! - [`guardian`]: upgrade anti-drop guardian with compile-time [`LaunchdBackend`] isolation
 //! - [`updater`]: hot-update bundle validation, redirect guard, SHA-256 verification, atomic activation & journal recovery
+//! - [`retention`]: whitelist-only bounded backup/archive retention pruning
 
 pub mod artifact_open;
 pub mod guardian;
@@ -13,6 +14,7 @@ pub mod provider_resources;
 mod provider_resources_edit;
 mod provider_resources_scan;
 pub mod quota;
+pub mod retention;
 pub mod sync;
 pub mod task_board;
 pub mod telemetry_guard;
@@ -51,6 +53,10 @@ pub use quota::{
     output_looks_signed_out, output_shows_model_turn, parse_agy_cli_usage_windows,
     parse_devin_credentials_toml, parse_semver, parse_strict_cli_version_output,
     read_t3_environment_id,
+};
+pub use retention::{
+    DEFAULT_KEEP_RECENT, DEFAULT_MAX_AGE_DAYS, RetentionBucketResult, RetentionPolicy,
+    RetentionReport, run_retention_prune, run_retention_prune_with_cancel,
 };
 pub use task_board::{
     ArtifactAccessRequest, ArtifactAccessResponse, ArtifactAccessService, ArtifactEntityEntry,

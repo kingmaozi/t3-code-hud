@@ -9,6 +9,7 @@ use crate::uds_server::UdsServerHandle;
 use crate::updater_runtime::DaemonUpdaterRuntime;
 use serde_json::{Value, json};
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +20,9 @@ use t3_control::{
     AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, CurlStdinTransport, DEFAULT_POLICY_PATH,
     DevinQuotaConfig, DevinQuotaReader, ExternalQuotaAggregator, GuardianConfig, GuardianManager,
     HudUpdater, HudUpdaterConfig, NativeProcessEnvInspector, OpencodeGoQuotaConfig,
-    OpencodeGoQuotaReader, SystemAgyCommandRunner, SystemLaunchd, TaskBoard, TaskBoardConfig,
-    TelemetryGuardConfig, TelemetryGuardService, read_t3_environment_id,
+    OpencodeGoQuotaReader, RetentionPolicy, SystemAgyCommandRunner, SystemLaunchd, TaskBoard,
+    TaskBoardConfig, TelemetryGuardConfig, TelemetryGuardService, read_t3_environment_id,
+    run_retention_prune_with_cancel,
 };
 use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result, normalize_project_root};
 use t3_memory::{
@@ -38,6 +40,8 @@ const SHARED_BRIDGE_FILE: &str = "hub-bridge.json";
 const DEFAULT_WATCH_INTERVAL_MS: u64 = 2_000;
 const MIN_WATCH_INTERVAL_MS: u64 = 50;
 const MAX_WATCH_INTERVAL_MS: u64 = 60_000;
+const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const MIN_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(50);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// Global async-signal-safe termination flag set by `SIGINT`/`SIGTERM`.
@@ -104,6 +108,10 @@ pub struct DaemonConfig {
     pub embed_url: Option<String>,
     /// Forces offline `NoopEmbedProvider` regardless of `T3_EMBED_URL`.
     pub force_offline_embed: bool,
+    /// Interval between background retention maintenance sweeps (default: 24 hours).
+    pub maintenance_interval: Duration,
+    /// Enables startup and periodic whitelist-only retention pruning (default: `true`).
+    pub enable_retention_maintenance: bool,
 }
 
 impl DaemonConfig {
@@ -163,6 +171,8 @@ impl DaemonConfig {
             loopback_origin,
             embed_url,
             force_offline_embed: false,
+            maintenance_interval: DEFAULT_MAINTENANCE_INTERVAL,
+            enable_retention_maintenance: true,
         }
     }
 }
@@ -369,6 +379,41 @@ impl HubDaemon {
             None
         };
 
+        // 5. Startup & periodic whitelist-only retention maintenance (non-fatal).
+        let maintenance_thread = if config.enable_retention_maintenance {
+            match resolve_daemon_retention_scope(&config) {
+                Ok(scope) => {
+                    let _ = run_retention_prune_with_cancel(
+                        &scope.t3_root,
+                        &scope.policy,
+                        None,
+                        Some(shutdown.as_ref()),
+                    );
+                    let interval = config.maintenance_interval.max(MIN_MAINTENANCE_INTERVAL);
+                    let maint_shutdown = Arc::clone(&shutdown);
+                    match thread::Builder::new()
+                        .name("t3-daemon-maintenance".to_owned())
+                        .spawn(move || {
+                            run_retention_maintenance_loop(&scope, interval, &maint_shutdown);
+                        }) {
+                        Ok(handle) => Some(handle),
+                        Err(err) => {
+                            eprintln!(
+                                "t3-hub daemon: warning: failed to spawn maintenance thread (continuing without periodic retention): {err}"
+                            );
+                            None
+                        }
+                    }
+                }
+                Err(reason) => {
+                    eprintln!("t3-hub daemon: skipping automatic retention maintenance: {reason}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(DaemonHandle {
             pid,
             http_url,
@@ -381,6 +426,7 @@ impl HubDaemon {
             uds_server,
             publisher,
             watch_thread: Mutex::new(watch_thread),
+            maintenance_thread: Mutex::new(maintenance_thread),
         })
     }
 }
@@ -400,6 +446,7 @@ pub struct DaemonHandle {
     uds_server: UdsServerHandle,
     publisher: Arc<BridgeRecordPublisher>,
     watch_thread: Mutex<Option<JoinHandle<()>>>,
+    maintenance_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DaemonHandle {
@@ -457,15 +504,23 @@ impl DaemonHandle {
         let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         self.shutdown.store(true, Ordering::Release);
 
+        // Stop accepting new HTTP/UDS connections and drain in-flight RPCs before joining
+        // background threads so maintenance work never blocks RPC drain.
+        self.http_server.signal_and_join_accept();
+        self.uds_server.signal_and_join_accept();
+        self.http_server.wait_drained(drain_deadline);
+        self.uds_server.wait_drained(drain_deadline);
+
         if let Ok(mut guard) = self.watch_thread.lock()
             && let Some(handle) = guard.take()
         {
             let _ = handle.join();
         }
-        self.http_server.signal_and_join_accept();
-        self.uds_server.signal_and_join_accept();
-        self.http_server.wait_drained(drain_deadline);
-        self.uds_server.wait_drained(drain_deadline);
+        if let Ok(mut guard) = self.maintenance_thread.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
         self.uds_server.cleanup_socket_and_lock();
         self.publisher.cleanup_if_owned();
     }
@@ -599,6 +654,120 @@ fn run_watch_pid_loop(watch_pid: u32, interval: Duration, shutdown: &AtomicBool)
             let remaining = sleep_deadline.saturating_duration_since(Instant::now());
             thread::sleep(remaining.min(Duration::from_millis(50)));
         }
+    }
+}
+
+struct DaemonRetentionScope {
+    t3_root: PathBuf,
+    policy: RetentionPolicy,
+}
+
+fn absolutize_for_guard(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        env::current_dir()
+            .and_then(fs::canonicalize)
+            .map(|cwd| cwd.join(path))
+            .map_err(|err| format!("failed to resolve current directory: {err}"))
+    }
+}
+
+fn resolve_daemon_retention_scope(config: &DaemonConfig) -> Result<DaemonRetentionScope, String> {
+    if !config.enable_retention_maintenance {
+        return Err("disabled by configuration".to_owned());
+    }
+    if config.hub_dir.file_name() != Some(OsStr::new("hub")) {
+        return Err(format!(
+            "hub_dir basename is not 'hub': {}",
+            config.hub_dir.display()
+        ));
+    }
+    if config.plugin_dir.file_name() != Some(OsStr::new("hud-plugin")) {
+        return Err(format!(
+            "hud_dir basename is not 'hud-plugin': {}",
+            config.plugin_dir.display()
+        ));
+    }
+    let hub_parent = config
+        .hub_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("hub_dir has no parent: {}", config.hub_dir.display()))?;
+    let hud_parent = config
+        .plugin_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("hud_dir has no parent: {}", config.plugin_dir.display()))?;
+
+    let hub_parent_abs = absolutize_for_guard(hub_parent)?;
+    let hud_parent_abs = absolutize_for_guard(hud_parent)?;
+    let hub_root_guard = SafePathGuard::open_existing_dir_no_follow(&hub_parent_abs)
+        .map_err(|err| format!("hub_dir parent failed symlink/dir verification: {err}"))?;
+    let hud_root_guard = SafePathGuard::open_existing_dir_no_follow(&hud_parent_abs)
+        .map_err(|err| format!("hud_dir parent failed symlink/dir verification: {err}"))?;
+
+    #[cfg(unix)]
+    let same_root = hub_root_guard.dev() == hud_root_guard.dev()
+        && hub_root_guard.ino() == hud_root_guard.ino();
+    #[cfg(not(unix))]
+    let same_root = hub_root_guard.anchor() == hud_root_guard.anchor();
+    if !same_root {
+        return Err(format!(
+            "hub_dir ({}) and hud_dir ({}) do not share the same t3 root layout",
+            config.hub_dir.display(),
+            config.plugin_dir.display()
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        hub_root_guard
+            .open_verified_dir(Path::new("hub"), false)
+            .map_err(|err| format!("hub_dir failed symlink/dir verification: {err}"))?;
+        hub_root_guard
+            .open_verified_dir(Path::new("hud-plugin"), false)
+            .map_err(|err| format!("hud_dir failed symlink/dir verification: {err}"))?;
+    }
+
+    let policy = RetentionPolicy {
+        excluded_paths: vec![
+            config.vault_dir.clone(),
+            config.vault_dir.join("index.sqlite"),
+            config.run_dir.clone(),
+            config.socket_path.clone(),
+            config.builtin_plugins_dir.clone(),
+            config.hub_dir.join("memory"),
+            config.hub_dir.join("task-plans"),
+            config.plugin_dir.join("config.json"),
+        ],
+        ..Default::default()
+    };
+    Ok(DaemonRetentionScope {
+        t3_root: hub_root_guard.anchor().to_path_buf(),
+        policy,
+    })
+}
+
+fn run_retention_maintenance_loop(
+    scope: &DaemonRetentionScope,
+    interval: Duration,
+    shutdown: &AtomicBool,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        let sleep_deadline = Instant::now() + interval;
+        while Instant::now() < sleep_deadline {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let remaining = sleep_deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+        if shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let _ =
+            run_retention_prune_with_cancel(&scope.t3_root, &scope.policy, None, Some(shutdown));
     }
 }
 
@@ -777,6 +946,8 @@ mod tests {
             loopback_origin: None,
             embed_url: Some("offline".to_owned()),
             force_offline_embed: true,
+            maintenance_interval: DEFAULT_MAINTENANCE_INTERVAL,
+            enable_retention_maintenance: true,
         }
     }
 
@@ -1113,6 +1284,432 @@ mod tests {
         assert_eq!(bridge_disk["loopbackOrigin"], "http://127.0.0.1:5173");
 
         handle.shutdown();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_startup_retention_prunes_old_backups_preserves_memory_and_shuts_down_fast()
+    -> T3Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn set_mtime(path: &Path, epoch_secs: i64) -> T3Result<()> {
+            let c_path = CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| T3Error::Other("nul byte in path".to_owned()))?;
+            let times = [
+                libc::timespec {
+                    tv_sec: epoch_secs,
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: epoch_secs,
+                    tv_nsec: 0,
+                },
+            ];
+            // SAFETY: `c_path` is NUL-terminated and `times` is a valid 2-element `timespec` array.
+            let rc = unsafe {
+                libc::utimensat(
+                    libc::AT_FDCWD,
+                    c_path.as_ptr(),
+                    times.as_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                return Err(T3Error::Io(std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        let dir = ShortTempDir::new("ret")?;
+        let t3_root = dir.0.join(".t3");
+        let hub_dir = t3_root.join("hub");
+        let plugin_dir = t3_root.join("hud-plugin");
+        let run_dir = plugin_dir.join("run");
+        let vault_dir = hub_dir.join("memory");
+        let backups_dir = hub_dir.join("backups");
+        let retired_dir = hub_dir.join("retired-agents");
+        for d in [&vault_dir, &backups_dir, &retired_dir, &run_dir] {
+            fs::create_dir_all(d)?;
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_800_000_000);
+        let old = (now.saturating_sub(15 * 86_400)) as i64;
+
+        let mem_sentinel = vault_dir.join("sentinel.md");
+        fs::write(&mem_sentinel, b"memory-must-never-be-touched")?;
+        set_mtime(&mem_sentinel, old)?;
+
+        let cfg_sentinel = plugin_dir.join("config.json");
+        fs::write(&cfg_sentinel, br#"{"defaultLang":"zh"}"#)?;
+        set_mtime(&cfg_sentinel, old)?;
+
+        for idx in 1..=7u64 {
+            let hud_bak = plugin_dir.join(format!(".backup-snap-{idx}"));
+            fs::create_dir_all(&hud_bak)?;
+            fs::write(hud_bak.join("f.js"), b"old")?;
+            set_mtime(&hud_bak, old + (idx as i64) * 60)?;
+
+            let hub_bak = backups_dir.join(format!("bak-{idx}.tar"));
+            fs::write(&hub_bak, b"bak")?;
+            set_mtime(&hub_bak, old + (idx as i64) * 60)?;
+
+            let ret_file = retired_dir.join(format!("retired-{idx}.md"));
+            fs::write(&ret_file, b"ret")?;
+            set_mtime(&ret_file, old + (idx as i64) * 60)?;
+        }
+
+        // Guardrail: non-"hub" hub_dir or symlinked parent must never resolve a retention root.
+        let mut bad_hub_cfg = test_config(&dir.0);
+        bad_hub_cfg.hub_dir = t3_root.join("custom-hub");
+        bad_hub_cfg.plugin_dir = plugin_dir.clone();
+        assert!(resolve_daemon_retention_scope(&bad_hub_cfg).is_err());
+
+        let sym_root = dir.0.join("sym-t3");
+        symlink(&t3_root, &sym_root)?;
+        let mut sym_cfg = test_config(&dir.0);
+        sym_cfg.hub_dir = sym_root.join("hub");
+        sym_cfg.plugin_dir = sym_root.join("hud-plugin");
+        assert!(resolve_daemon_retention_scope(&sym_cfg).is_err());
+
+        let cfg = DaemonConfig {
+            home_dir: dir.0.clone(),
+            hub_dir,
+            plugin_dir: plugin_dir.clone(),
+            run_dir: run_dir.clone(),
+            vault_dir,
+            builtin_plugins_dir: plugin_dir.join("plugins"),
+            socket_path: run_dir.join("hubd.sock"),
+            http_port: 0,
+            watch_pid: None,
+            watch_interval_ms: 100,
+            desktop_origin: None,
+            loopback_origin: None,
+            embed_url: Some("offline".to_owned()),
+            force_offline_embed: true,
+            maintenance_interval: Duration::from_secs(24 * 3600),
+            enable_retention_maintenance: true,
+        };
+
+        let handle = HubDaemon::start(cfg)?;
+
+        // Startup retention sweep pruned oldest 2 per bucket (1..=2) and kept newest 5 (3..=7).
+        assert!(!plugin_dir.join(".backup-snap-1").exists());
+        assert!(!plugin_dir.join(".backup-snap-2").exists());
+        assert!(plugin_dir.join(".backup-snap-3").exists());
+        assert!(!backups_dir.join("bak-1.tar").exists());
+        assert!(!backups_dir.join("bak-2.tar").exists());
+        assert!(backups_dir.join("bak-3.tar").exists());
+        assert!(!retired_dir.join("retired-1.md").exists());
+        assert!(!retired_dir.join("retired-2.md").exists());
+        assert!(retired_dir.join("retired-3.md").exists());
+
+        // Memory and config files must be 100% untouched.
+        assert_eq!(fs::read(&mem_sentinel)?, b"memory-must-never-be-touched");
+        assert_eq!(fs::read(&cfg_sentinel)?, br#"{"defaultLang":"zh"}"#);
+
+        // Shutdown must join the 24h maintenance thread promptly (well under 1s).
+        let t0 = Instant::now();
+        handle.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "shutdown took too long joining maintenance thread: {:?}",
+            t0.elapsed()
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn set_test_mtime(path: &Path, epoch_secs: i64) -> T3Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| T3Error::Other("nul byte in path".to_owned()))?;
+        let times = [libc::timespec {
+            tv_sec: epoch_secs,
+            tv_nsec: 0,
+        }; 2];
+        // SAFETY: `c_path` is NUL-terminated and `times` is a valid 2-element `timespec` array.
+        let rc = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(T3Error::Io(std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_skips_auto_retention_when_hub_and_hud_dirs_are_split() -> T3Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = ShortTempDir::new("split-ret")?;
+        let side_a = dir.0.join("a/.t3");
+        let side_b = dir.0.join("b/.t3");
+        let hub_dir = side_a.join("hub");
+        let plugin_dir = side_b.join("hud-plugin");
+        let run_dir = plugin_dir.join("run");
+        let vault_dir = hub_dir.join("memory");
+        let a_hud = side_a.join("hud-plugin");
+        let a_bak = hub_dir.join("backups");
+        let b_bak = side_b.join("hub/backups");
+        for d in [&vault_dir, &run_dir, &a_hud, &a_bak, &b_bak] {
+            fs::create_dir_all(d)?;
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_800_000_000);
+        let old = (now.saturating_sub(25 * 86_400)) as i64;
+
+        for idx in 1..=7u64 {
+            let p_a_hud = a_hud.join(format!(".backup-a-{idx}"));
+            fs::create_dir_all(&p_a_hud)?;
+            set_test_mtime(&p_a_hud, old + (idx as i64) * 60)?;
+
+            let p_a_bak = a_bak.join(format!("a-{idx}.bak"));
+            fs::write(&p_a_bak, b"a")?;
+            set_test_mtime(&p_a_bak, old + (idx as i64) * 60)?;
+
+            let p_b_hud = plugin_dir.join(format!(".backup-b-{idx}"));
+            fs::create_dir_all(&p_b_hud)?;
+            set_test_mtime(&p_b_hud, old + (idx as i64) * 60)?;
+
+            let p_b_bak = b_bak.join(format!("b-{idx}.bak"));
+            fs::write(&p_b_bak, b"b")?;
+            set_test_mtime(&p_b_bak, old + (idx as i64) * 60)?;
+        }
+
+        let cfg = DaemonConfig {
+            home_dir: dir.0.clone(),
+            hub_dir,
+            plugin_dir: plugin_dir.clone(),
+            run_dir: run_dir.clone(),
+            vault_dir,
+            builtin_plugins_dir: plugin_dir.join("plugins"),
+            socket_path: run_dir.join("hubd.sock"),
+            http_port: 0,
+            watch_pid: None,
+            watch_interval_ms: 100,
+            desktop_origin: None,
+            loopback_origin: None,
+            embed_url: Some("offline".to_owned()),
+            force_offline_embed: true,
+            maintenance_interval: Duration::from_secs(24 * 3600),
+            enable_retention_maintenance: true,
+        };
+        assert!(resolve_daemon_retention_scope(&cfg).is_err());
+
+        let handle = HubDaemon::start(cfg)?;
+        // Neither side A nor side B may be touched when hub_dir and hud_dir are split.
+        assert!(a_hud.join(".backup-a-1").exists());
+        assert!(a_bak.join("a-1.bak").exists());
+        assert!(plugin_dir.join(".backup-b-1").exists());
+        assert!(b_bak.join("b-1.bak").exists());
+        handle.shutdown();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_retention_protects_active_vault_inside_backups_while_pruning_other_old_backups()
+    -> T3Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = ShortTempDir::new("vault-excl")?;
+        let t3_root = dir.0.join(".t3");
+        let hub_dir = t3_root.join("hub");
+        let plugin_dir = t3_root.join("hud-plugin");
+        let run_dir = plugin_dir.join("run");
+        let backups_dir = hub_dir.join("backups");
+        let active_vault = backups_dir.join("active-vault");
+        for d in [&run_dir, &active_vault] {
+            fs::create_dir_all(d)?;
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_800_000_000);
+        let very_old = (now.saturating_sub(35 * 86_400)) as i64;
+        let old = (now.saturating_sub(15 * 86_400)) as i64;
+
+        let vault_marker = active_vault.join("precious-notes.md");
+        fs::write(&vault_marker, b"active-vault-data")?;
+        set_test_mtime(&vault_marker, very_old)?;
+
+        // 7 other expired backups -> oldest 2 (1..=2) must be pruned, 3..=7 kept.
+        for idx in 1..=7u64 {
+            let bak = backups_dir.join(format!("other-bak-{idx}.tar"));
+            fs::write(&bak, b"old-backup")?;
+            set_test_mtime(&bak, old + (idx as i64) * 60)?;
+        }
+        // Backdate active_vault dir itself > 30 days (oldest mtime in the directory!).
+        set_test_mtime(&active_vault, very_old)?;
+
+        let cfg = DaemonConfig {
+            home_dir: dir.0.clone(),
+            hub_dir,
+            plugin_dir: plugin_dir.clone(),
+            run_dir: run_dir.clone(),
+            vault_dir: active_vault.clone(),
+            builtin_plugins_dir: plugin_dir.join("plugins"),
+            socket_path: run_dir.join("hubd.sock"),
+            http_port: 0,
+            watch_pid: None,
+            watch_interval_ms: 100,
+            desktop_origin: None,
+            loopback_origin: None,
+            embed_url: Some("offline".to_owned()),
+            force_offline_embed: true,
+            maintenance_interval: Duration::from_millis(50),
+            enable_retention_maintenance: true,
+        };
+        let scope = resolve_daemon_retention_scope(&cfg).map_err(T3Error::Protocol)?;
+        assert!(scope.policy.excluded_paths.contains(&active_vault));
+        assert!(
+            scope
+                .policy
+                .excluded_paths
+                .contains(&active_vault.join("index.sqlite"))
+        );
+
+        let handle = HubDaemon::start(cfg)?;
+
+        // Backdate active_vault AFTER SQLite/WAL open so its mtime is strictly >30d during periodic sweep,
+        // and add one more expired backup so we can observe the periodic sweep completing.
+        set_test_mtime(&active_vault, very_old)?;
+        let periodic_old = backups_dir.join("other-bak-0.tar");
+        fs::write(&periodic_old, b"periodic-old")?;
+        set_test_mtime(&periodic_old, old - 600)?;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while periodic_old.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !periodic_old.exists(),
+            "periodic maintenance sweep did not prune other expired backup"
+        );
+
+        // Active vault must survive 100% intact even with mtime >30d (oldest entry in bucket).
+        assert!(active_vault.is_dir());
+        assert_eq!(fs::read(&vault_marker)?, b"active-vault-data");
+        assert!(active_vault.join("index.sqlite").exists());
+
+        // Other expired backups in the same directory must still be pruned normally.
+        assert!(!backups_dir.join("other-bak-1.tar").exists());
+        assert!(!backups_dir.join("other-bak-2.tar").exists());
+        assert!(backups_dir.join("other-bak-3.tar").exists());
+        assert!(backups_dir.join("other-bak-7.tar").exists());
+
+        handle.shutdown();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_shutdown_cancels_in_progress_maintenance_without_blocking_drain() -> T3Result<()> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = ShortTempDir::new("cancel-maint")?;
+        let t3_root = dir.0.join(".t3");
+        let hub_dir = t3_root.join("hub");
+        let plugin_dir = t3_root.join("hud-plugin");
+        let run_dir = plugin_dir.join("run");
+        let vault_dir = hub_dir.join("memory");
+        let backups_dir = hub_dir.join("backups");
+        for d in [&vault_dir, &run_dir, &backups_dir] {
+            fs::create_dir_all(d)?;
+        }
+
+        // Start daemon with fast periodic cadence while backups_dir is empty so startup is instant.
+        let cfg = DaemonConfig {
+            home_dir: dir.0.clone(),
+            hub_dir: hub_dir.clone(),
+            plugin_dir: plugin_dir.clone(),
+            run_dir: run_dir.clone(),
+            vault_dir,
+            builtin_plugins_dir: plugin_dir.join("plugins"),
+            socket_path: run_dir.join("hubd.sock"),
+            http_port: 0,
+            watch_pid: None,
+            watch_interval_ms: 100,
+            desktop_origin: None,
+            loopback_origin: None,
+            embed_url: Some("offline".to_owned()),
+            force_offline_embed: true,
+            maintenance_interval: Duration::from_millis(50),
+            enable_retention_maintenance: true,
+        };
+        let handle = HubDaemon::start(cfg)?;
+
+        // Populate many expired nested backup directories while daemon is running.
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_800_000_000);
+        let old = (now.saturating_sub(20 * 86_400)) as i64;
+        for idx in 1..=80u64 {
+            let bak = backups_dir.join(format!("heavy-bak-{idx:03}"));
+            fs::create_dir_all(&bak)?;
+            for f in 0..40u32 {
+                fs::write(bak.join(format!("f-{f:02}.dat")), b"payload")?;
+            }
+            set_test_mtime(&bak, old + (idx as i64))?;
+        }
+
+        // Wait until periodic maintenance acquires `.retention-prune.lock` (proving active prune).
+        let lock_path = hub_dir.join(".retention-prune.lock");
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        let mut observed_active_prune = false;
+        while Instant::now() < wait_deadline {
+            match FlockGuard::try_lock_exclusive(&lock_path) {
+                Err(T3Error::LockBusy { .. }) => {
+                    observed_active_prune = true;
+                    break;
+                }
+                Ok(g) => {
+                    drop(g);
+                    if !backups_dir.join("heavy-bak-001").exists() {
+                        observed_active_prune = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        assert!(
+            observed_active_prune,
+            "maintenance sweep did not start within deadline"
+        );
+
+        // Trigger shutdown right in the middle of maintenance pruning.
+        let sock_path = handle.socket_path().to_path_buf();
+        let bridge_path = handle.run_dir().join(SHARED_BRIDGE_FILE);
+        let t0 = Instant::now();
+        handle.shutdown();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shutdown blocked by active maintenance: {elapsed:?}"
+        );
+        assert!(!sock_path.exists());
+        assert!(!bridge_path.exists());
         Ok(())
     }
 }
