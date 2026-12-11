@@ -4,7 +4,7 @@
 use crate::schema::{
     HistoryUnknownFields, MEMORY_SELECT_COLS, delete_record_by_id, get_raw_history_json_by_ids,
     get_vault_sync, history_has_secret_branch, parse_history_json_with_extras, put_vault_sync,
-    row_to_record, serialize_history_preserving_extras, sqlite_err,
+    row_to_record, run_in_immediate_tx, serialize_history_preserving_extras, sqlite_err,
     upsert_record_with_history_extras,
 };
 use crate::time::{deterministic_md_entry_id, now_iso};
@@ -1208,13 +1208,15 @@ pub fn record_file_sync_state(
     file_path: &Path,
 ) -> T3Result<()> {
     if let Some(check) = inspect_markdown_file(guard, file_path)? {
-        put_vault_sync(
-            conn,
-            &check.path_str,
-            check.mtime_ms,
-            &check.content_hash,
-            Some(check.size),
-        )?;
+        run_in_immediate_tx(conn, |conn| {
+            put_vault_sync(
+                conn,
+                &check.path_str,
+                check.mtime_ms,
+                &check.content_hash,
+                Some(check.size),
+            )
+        })?;
     }
     Ok(())
 }

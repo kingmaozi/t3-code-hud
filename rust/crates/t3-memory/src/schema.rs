@@ -3,9 +3,15 @@
 //! 100% compatible with existing `~/.t3/hub/memory/index.sqlite` schema, FTS5
 //! virtual table, indexes, and little-endian `f32` vector BLOB layout.
 
+mod backup;
+mod ro_vfs;
+mod sha256_stream;
+
+pub use backup::BackupReceipt;
+
 use crate::time::{deterministic_legacy_revision_id, split_compact_json_array_elements};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params,
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
     types::Value as SqlValue,
 };
 use serde_json::{Map, Value};
@@ -206,7 +212,8 @@ impl VaultDb {
     }
 
     /// Opens an existing SQLite database in strict 100% read-only mode inside an
-    /// existing [`SafePathGuard`].
+    /// existing [`SafePathGuard`], guaranteeing zero creation or modification of
+    /// `-wal` / `-shm` sidecar files at the VFS layer.
     pub fn open_readonly_in_guard(
         guard: &SafePathGuard,
         rel_db_path: impl AsRef<Path>,
@@ -214,18 +221,44 @@ impl VaultDb {
         let rel = rel_db_path.as_ref();
         let (resolved_path, rel_parent, before_dev_ino) =
             verify_db_and_sidecars_in_guard(guard, rel, false, false)?;
+        let (has_nonempty_wal, has_shm) = inspect_wal_sidecars_in_guard(guard, rel)?;
 
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&resolved_path, flags).map_err(sqlite_err)?;
+        let conn = if !has_nonempty_wal {
+            let uri = ro_vfs::encode_sqlite_uri_with_query(&resolved_path, "immutable=1");
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags(&uri, flags).map_err(sqlite_err)?
+        } else if !has_shm {
+            return Err(T3Error::Sqlite(format!(
+                "refusing read-only open with non-empty -wal and missing -shm sidecar: {}",
+                resolved_path.display()
+            )));
+        } else {
+            ro_vfs::ensure_strict_ro_vfs_registered()?;
+            let uri = ro_vfs::encode_sqlite_uri_with_query(&resolved_path, "readonly_shm=1");
+            let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            Connection::open_with_flags_and_vfs(&uri, flags, ro_vfs::STRICT_RO_VFS_NAME)
+                .map_err(sqlite_err)?
+        };
 
         verify_parent_dir_unchanged(guard, &rel_parent, before_dev_ino)?;
         conn.execute_batch(
             "
-            PRAGMA busy_timeout = 2000;
+            PRAGMA busy_timeout = 5000;
             PRAGMA query_only = ON;
+            PRAGMA foreign_keys = ON;
+            PRAGMA cache_size = -64000;
             ",
         )
         .map_err(sqlite_err)?;
+        // Probe database header / WAL-index immediately so crash-leftover or
+        // corrupted `-shm` files fail explicitly during open without touching disk.
+        let _schema_version: i64 = conn
+            .query_row("PRAGMA schema_version;", [], |r| r.get(0))
+            .map_err(sqlite_err)?;
         Ok(Self {
             conn,
             db_path: resolved_path,
@@ -456,6 +489,64 @@ where
     f()
 }
 
+fn inspect_wal_sidecars_in_guard(
+    guard: &SafePathGuard,
+    rel_db_path: &Path,
+) -> T3Result<(bool, bool)> {
+    let Some(leaf) = rel_db_path.file_name() else {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "database path must include a filename: {}",
+            rel_db_path.display()
+        )));
+    };
+    let rel_parent = match rel_db_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let sidecar_rel = |suffix: &str| {
+        let mut name = leaf.to_os_string();
+        name.push(suffix);
+        if rel_parent == Path::new(".") {
+            PathBuf::from(name)
+        } else {
+            rel_parent.join(name)
+        }
+    };
+
+    let has_nonempty_wal = match guard.open_regular_nofollow(sidecar_rel("-wal")) {
+        Ok(file) => file.metadata()?.len() > 0,
+        Err(T3Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    let has_shm = match guard.open_regular_nofollow(sidecar_rel("-shm")) {
+        Ok(_file) => true,
+        Err(T3Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    Ok((has_nonempty_wal, has_shm))
+}
+
+/// Executes `f` inside a `BEGIN IMMEDIATE` SQLite transaction when the
+/// connection is currently in autocommit mode (or directly within an active
+/// caller transaction).
+///
+/// Uses `rusqlite::Transaction` (`DropBehavior::Rollback`) so both closure
+/// errors and `COMMIT` failures (e.g. deferred foreign-key constraint errors)
+/// roll back cleanly and restore `conn.is_autocommit() == true`.
+pub fn run_in_immediate_tx<T, F>(conn: &Connection, f: F) -> T3Result<T>
+where
+    F: FnOnce(&Connection) -> T3Result<T>,
+{
+    if !conn.is_autocommit() {
+        return f(conn);
+    }
+    let tx =
+        Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(sqlite_err)?;
+    let val = f(&tx)?;
+    tx.commit().map_err(sqlite_err)?;
+    Ok(val)
+}
+
 fn configure_pragmas(conn: &Connection) -> T3Result<()> {
     conn.execute_batch(
         "
@@ -464,7 +555,7 @@ fn configure_pragmas(conn: &Connection) -> T3Result<()> {
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA journal_size_limit = 4194304;
-        PRAGMA cache_size = -16000;
+        PRAGMA cache_size = -64000;
         ",
     )
     .map_err(sqlite_err)
@@ -500,6 +591,8 @@ fn ensure_schema(conn: &Connection) -> T3Result<()> {
         .map_err(sqlite_err)?;
 
     backfill_fts_map_idempotent(conn)?;
+    conn.execute_batch(backup::VAULT_BACKUPS_STRICT_MIGRATION_SQL)
+        .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -529,8 +622,7 @@ fn backfill_fts_map_idempotent(conn: &Connection) -> T3Result<()> {
     };
 
     if has_missing {
-        conn.execute_batch("BEGIN IMMEDIATE").map_err(sqlite_err)?;
-        let res = (|| -> T3Result<()> {
+        run_in_immediate_tx(conn, |conn| {
             conn.execute("DELETE FROM memories_fts_map", [])
                 .map_err(sqlite_err)?;
             conn.execute(
@@ -540,14 +632,7 @@ fn backfill_fts_map_idempotent(conn: &Connection) -> T3Result<()> {
             )
             .map_err(sqlite_err)?;
             Ok(())
-        })();
-        match res {
-            Ok(()) => conn.execute_batch("COMMIT").map_err(sqlite_err)?,
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(err);
-            }
-        }
+        })?;
     }
     Ok(())
 }
@@ -1872,5 +1957,85 @@ mod tests {
 
         let reread = get_record_by_id(db.conn(), "mem_hist1").unwrap().unwrap();
         assert_eq!(reread.history[0].revision_id, original_rev_id);
+    }
+
+    #[test]
+    fn run_in_immediate_tx_rolls_back_on_deferred_fk_commit_failure_and_restores_autocommit() {
+        let dir = TestDir::new("deferred-fk-commit-fail");
+        let db_path = dir.0.join("index.sqlite");
+        {
+            let db = VaultDb::open(&db_path).unwrap();
+            db.conn()
+                .execute_batch(
+                    "
+                    CREATE TABLE fk_parent(id INTEGER PRIMARY KEY);
+                    CREATE TABLE fk_child(
+                        id INTEGER PRIMARY KEY,
+                        parent_id INTEGER NOT NULL REFERENCES fk_parent(id)
+                    );
+                    ",
+                )
+                .unwrap();
+
+            assert!(db.conn().is_autocommit());
+
+            // Defer FK enforcement until COMMIT so the INSERT succeeds inside the
+            // transaction body and the error fires strictly inside `tx.commit()`.
+            let commit_res = run_in_immediate_tx(db.conn(), |conn| {
+                conn.execute_batch("PRAGMA defer_foreign_keys = ON;")
+                    .map_err(sqlite_err)?;
+                conn.execute("INSERT INTO fk_child(id, parent_id) VALUES (1, 999)", [])
+                    .map_err(sqlite_err)?;
+                Ok(())
+            });
+            assert!(
+                matches!(commit_res, Err(T3Error::Sqlite(_))),
+                "deferred FK violation must fail at COMMIT, got: {commit_res:?}"
+            );
+            assert!(
+                db.conn().is_autocommit(),
+                "connection MUST return to autocommit after failed COMMIT"
+            );
+
+            let child_count: i64 = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM fk_child", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(child_count, 0, "failed COMMIT must roll back inserted row");
+
+            // Subsequent write in `run_in_immediate_tx` must actually commit (not stay
+            // stranded in a leaked transaction!).
+            run_in_immediate_tx(db.conn(), |conn| {
+                put_meta(conn, "post_failed_commit", "durably-committed")
+            })
+            .unwrap();
+            assert!(db.conn().is_autocommit());
+
+            // When already inside an outer transaction, `run_in_immediate_tx` must
+            // execute directly without taking over the outer commit/rollback lifecycle.
+            db.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+            assert!(!db.conn().is_autocommit());
+            run_in_immediate_tx(db.conn(), |conn| {
+                put_meta(conn, "outer_tx_rolled_back", "should-not-persist")
+            })
+            .unwrap();
+            assert!(!db.conn().is_autocommit());
+            db.conn().execute_batch("ROLLBACK").unwrap();
+            assert!(db.conn().is_autocommit());
+        }
+
+        // Reopen a brand-new connection and verify the subsequent write persisted
+        // while the rolled-back outer transaction did not.
+        let reopened = VaultDb::open(&db_path).unwrap();
+        assert_eq!(
+            get_meta(reopened.conn(), "post_failed_commit")
+                .unwrap()
+                .as_deref(),
+            Some("durably-committed")
+        );
+        assert_eq!(
+            get_meta(reopened.conn(), "outer_tx_rolled_back").unwrap(),
+            None
+        );
     }
 }

@@ -1,0 +1,267 @@
+//! Chunked conditional vector reindexing for [`MemoryVault`].
+
+use super::helpers::{assert_project_rows_bound, embedding_text, needs_reindex};
+use super::queries::load_visible_records_ordered;
+use super::types::{BoundProject, ReindexFlagGuard, ReindexRequest, ReindexResponse};
+use super::{MemoryVault, REINDEX_BATCH_SIZE};
+use crate::embed_client::EmbedHealth;
+use crate::schema::{
+    cleanup_orphan_vectors, parse_scope_strict, put_vector, run_in_immediate_tx, sqlite_err,
+};
+use crate::time::now_iso;
+use rusqlite::{OptionalExtension, params};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+use t3_core::{T3Result, VerifiedProjectIdentity, content_hash_for};
+use t3_protocol::memory::MemoryScope;
+
+impl MemoryVault {
+    /// Reindexes missing or stale vectors for the bound project in chunks of 16,
+    /// persisting conditionally inside `BEGIN IMMEDIATE` transactions (verifying
+    /// `(id, content_hash, project_slug)` still match), tagging with the actual
+    /// response `model_id`, updating [`VectorIndex`] only after commit, and never
+    /// returning silent `ok: true` on embedding or DB failure.
+    pub fn reindex_vectors(&self, req: &ReindexRequest) -> T3Result<ReindexResponse> {
+        let bound =
+            self.resolve_bound_project(req.project_root.as_deref(), req.project_slug.as_deref())?;
+        self.reindex_vectors_bound(&bound, req)
+    }
+
+    /// Reindexes vectors using a pre-verified [`VerifiedProjectIdentity`].
+    pub fn reindex_vectors_with_identity(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &ReindexRequest,
+    ) -> T3Result<ReindexResponse> {
+        let bound = self.bind_from_verified_identity(identity, req.project_slug.as_deref())?;
+        self.reindex_vectors_bound(&bound, req)
+    }
+
+    pub(super) fn reindex_vectors_bound(
+        &self,
+        bound: &BoundProject,
+        req: &ReindexRequest,
+    ) -> T3Result<ReindexResponse> {
+        self.require_writable()?;
+        // Always refresh cached health on explicit reindex / model switch.
+        self.invalidate_embed_health_cache();
+        let raw_health = self.embed_provider.health();
+        if let Ok(mut guard) = self.health_cache.lock() {
+            guard.fetched_at = Some(Instant::now());
+            guard.health = raw_health.clone();
+        }
+        let provider_offline = raw_health.is_none();
+        let health = raw_health.unwrap_or(EmbedHealth {
+            model_id: None,
+            dim: None,
+        });
+        let target_model_id = req
+            .target_model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| health.model_id.filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| self.default_embed_model_id.clone());
+        let active_dim = health.dim;
+
+        if self
+            .reindexing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Ok(ReindexResponse {
+                ok: true,
+                queued: 0,
+                indexed: 0,
+                failed_count: 0,
+                degraded: false,
+                already_reindexing: true,
+                model_id: target_model_id,
+                error: None,
+            });
+        }
+        let _guard = ReindexFlagGuard(&self.reindexing);
+
+        struct ReindexCandidate {
+            id: String,
+            content_hash: String,
+            embed_text: String,
+        }
+
+        let to_embed: Vec<ReindexCandidate> = {
+            let db = self.lock_db()?;
+            run_in_immediate_tx(db.conn(), cleanup_orphan_vectors)?;
+            let owners = assert_project_rows_bound(
+                db.conn(),
+                &bound.slug,
+                &bound.worktree_id,
+                &bound.canonical_root,
+            )?;
+            if owners.is_empty() {
+                Vec::new()
+            } else {
+                let rows = load_visible_records_ordered(
+                    db.conn(),
+                    &bound.slug,
+                    &bound.worktree_id,
+                    &owners,
+                    "updated_at DESC, id ASC",
+                )?;
+                let mut stmt = db
+                    .conn()
+                    .prepare_cached("SELECT model_id, dim FROM memory_vectors WHERE id = ?1")
+                    .map_err(sqlite_err)?;
+                let mut needed = Vec::new();
+                for rec in rows {
+                    let cur: Option<(String, i64)> = stmt
+                        .query_row(params![rec.id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()
+                        .map_err(sqlite_err)?;
+                    if needs_reindex(cur.as_ref(), &target_model_id, active_dim) {
+                        let ch = rec
+                            .content_hash
+                            .unwrap_or_else(|| content_hash_for(&rec.content));
+                        needed.push(ReindexCandidate {
+                            id: rec.id,
+                            content_hash: ch,
+                            embed_text: embedding_text(&rec.title, &rec.content),
+                        });
+                    }
+                }
+                needed
+            }
+        };
+
+        let queued = to_embed.len();
+        let mut indexed = 0usize;
+        let mut failed_count = 0usize;
+        let mut effective_model_id = target_model_id.clone();
+        let mut first_error: Option<String> = None;
+
+        for (chunk_idx, chunk) in to_embed.chunks(REINDEX_BATCH_SIZE).enumerate() {
+            let texts: Vec<String> = chunk.iter().map(|c| c.embed_text.clone()).collect();
+            let batch = match self.embed_provider.embed(&texts, Some("document")) {
+                Ok(b) => b,
+                Err(err) => {
+                    let remaining = queued.saturating_sub(chunk_idx * REINDEX_BATCH_SIZE);
+                    failed_count = failed_count.saturating_add(remaining);
+                    first_error = Some(err.to_string());
+                    break;
+                }
+            };
+            if batch.vectors.len() != chunk.len() {
+                let remaining = queued.saturating_sub(chunk_idx * REINDEX_BATCH_SIZE);
+                failed_count = failed_count.saturating_add(remaining);
+                first_error = Some(format!(
+                    "embedding batch size mismatch: expected {}, got {}",
+                    chunk.len(),
+                    batch.vectors.len()
+                ));
+                break;
+            }
+            let batch_model = batch
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| target_model_id.clone());
+            effective_model_id = batch_model.clone();
+
+            let db = self.lock_db()?;
+            let ts = now_iso();
+            let mut committed_updates: Vec<(String, MemoryScope, String, Vec<f32>)> =
+                Vec::with_capacity(chunk.len());
+
+            db.conn()
+                .execute_batch("BEGIN IMMEDIATE")
+                .map_err(sqlite_err)?;
+            let tx_res = (|| -> T3Result<()> {
+                let mut check_stmt = db
+                    .conn()
+                    .prepare_cached(
+                        "SELECT project_slug, content_hash, title, content, memory_scope, worktree_id
+                         FROM memories
+                         WHERE id = ?1
+                           AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')",
+                    )
+                    .map_err(sqlite_err)?;
+
+                for (cand, vec) in chunk.iter().zip(batch.vectors) {
+                    let live: Option<(String, String, String, String, Option<String>, String)> =
+                        check_stmt
+                            .query_row(params![cand.id], |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                                ))
+                            })
+                            .optional()
+                            .map_err(sqlite_err)?;
+
+                    let Some((
+                        live_slug,
+                        live_hash,
+                        live_title,
+                        live_content,
+                        live_scope_raw,
+                        live_wid,
+                    )) = live
+                    else {
+                        continue;
+                    };
+                    // Conditional writeback: verify `(id, content_hash, project_slug)` still match!
+                    if live_slug != bound.slug
+                        || live_hash != cand.content_hash
+                        || embedding_text(&live_title, &live_content) != cand.embed_text
+                    {
+                        continue;
+                    }
+                    let Ok(live_scope) = parse_scope_strict(live_scope_raw.as_deref()) else {
+                        continue;
+                    };
+                    put_vector(db.conn(), &cand.id, &batch_model, &vec, &ts)?;
+                    committed_updates.push((cand.id.clone(), live_scope, live_wid, vec));
+                }
+                Ok(())
+            })();
+
+            match tx_res {
+                Ok(()) => {
+                    db.conn().execute_batch("COMMIT").map_err(sqlite_err)?;
+                }
+                Err(err) => {
+                    let _ = db.conn().execute_batch("ROLLBACK");
+                    return Err(err);
+                }
+            }
+
+            // Update VectorIndex ONLY AFTER SQLite COMMIT succeeded!
+            if let Ok(mut idx) = self.vector_index.write() {
+                for (id, scope, wid, vec) in committed_updates {
+                    idx.upsert_scoped(&bound.slug, &batch_model, &id, scope, &wid, &vec);
+                    indexed += 1;
+                }
+            } else {
+                indexed += committed_updates.len();
+            }
+        }
+
+        let ok = failed_count == 0 && first_error.is_none();
+        Ok(ReindexResponse {
+            ok,
+            queued,
+            indexed,
+            failed_count,
+            degraded: !ok && provider_offline,
+            already_reindexing: false,
+            model_id: effective_model_id,
+            error: first_error,
+        })
+    }
+}

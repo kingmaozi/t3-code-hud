@@ -1,0 +1,419 @@
+//! Control-plane, plugin host, task board, artifact access, config, provider resources,
+//! quota, guardian, and hot-updater RPC handlers for [`super::HubRouter`].
+
+use super::{HubRouter, err_json, non_empty_str, to_json_or_err, with_ok_true};
+use crate::context::{HubContextDeps, resolve_hub_context};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use t3_control::{
+    ArtifactAccessRequest, ArtifactOperation, BoardClearRequest, BoardQuery, BoardUpdateRequest,
+    ExternalQuotaRequest, MAX_ASSET_BYTES, ProviderResourcesConfig, ProviderResourcesManager,
+    format_hud_config_response, is_plan_conflict, read_auto_hot_update_enabled,
+    read_installed_version, read_plugin_config, update_hud_config_patch,
+    write_auto_hot_update_enabled,
+};
+use t3_core::{SafePathGuard, sha256_hex};
+use t3_plugin_host::InstallRequest;
+use t3_telemetry::fallback_model_rate_rules;
+
+impl HubRouter {
+    pub(super) fn handle_daemon_status(&self) -> Value {
+        let Ok(meta) = self.meta.read() else {
+            return err_json("INTERNAL_ERROR", "daemon metadata lock poisoned");
+        };
+        let uptime_ms = u64::try_from(meta.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        json!({
+            "ok": true,
+            "running": true,
+            "pid": meta.pid,
+            "uptimeMs": uptime_ms,
+            "version": meta.version,
+            "socketPath": meta.socket_path.to_string_lossy(),
+            "httpUrl": meta.http_url,
+        })
+    }
+
+    pub(super) fn handle_get_drawer_script(&self) -> Value {
+        let script = crate::assets::embedded_drawer_script();
+        json!({
+            "ok": true,
+            "script": script,
+            "code": script,
+            "sha256": crate::assets::embedded_drawer_script_sha256(),
+            "version": crate::assets::embedded_version(),
+        })
+    }
+
+    pub(super) fn t3_userdata_dir(&self) -> PathBuf {
+        self.task_board
+            .config()
+            .t3_db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.home_dir.join(".t3").join("userdata"))
+    }
+
+    pub(super) fn handle_get_context(&self, payload: &Value) -> Value {
+        let userdata = self.t3_userdata_dir();
+        let deps = HubContextDeps {
+            t3_userdata_dir: &userdata,
+            home_dir: &self.home_dir,
+            memory_vault: &self.memory_vault,
+            memory_enabled: self.plugin_host.is_memory_plugin_enabled(),
+        };
+        resolve_hub_context(payload, &deps)
+    }
+
+    fn provider_resources_manager(&self) -> ProviderResourcesManager {
+        ProviderResourcesManager::new(ProviderResourcesConfig::new(
+            &self.home_dir,
+            Some(self.hub_dir.clone()),
+            Some(self.t3_userdata_dir()),
+        ))
+    }
+
+    pub(super) fn handle_provider_resources_list(&self) -> Value {
+        self.provider_resources_manager().list_provider_resources()
+    }
+
+    pub(super) fn handle_provider_resources_toggle(&self, payload: &Value) -> Value {
+        self.provider_resources_manager()
+            .toggle_provider_resource(payload)
+    }
+
+    pub(super) fn handle_config_get(&self) -> Value {
+        let map = match read_plugin_config(&self.plugin_dir) {
+            Ok(m) => m,
+            Err(err) => return err_json("CONFIG_ERROR", err.to_string()),
+        };
+        let mut resp = format_hud_config_response(&map);
+        if let Some(obj) = resp.as_object_mut()
+            && let Ok(rules) = serde_json::to_value(fallback_model_rate_rules())
+        {
+            obj.insert("fallbackModelRateRules".to_owned(), rules);
+        }
+        resp
+    }
+
+    pub(super) fn handle_config_set(&self, payload: &Value) -> Value {
+        let Some(patch) = payload.as_object() else {
+            return err_json("INVALID_PARAMS", "config:set payload must be a JSON object");
+        };
+        let updated = match update_hud_config_patch(&self.plugin_dir, patch) {
+            Ok(m) => m,
+            Err(err) => return err_json("CONFIG_ERROR", err.to_string()),
+        };
+        let mut resp = format_hud_config_response(&updated);
+        if let Some(obj) = resp.as_object_mut()
+            && let Ok(rules) = serde_json::to_value(fallback_model_rate_rules())
+        {
+            obj.insert("fallbackModelRateRules".to_owned(), rules);
+        }
+        resp
+    }
+
+    pub(super) fn handle_plugins_list(&self) -> Value {
+        match self.plugin_host.list() {
+            Ok(list) => to_json_or_err(list),
+            Err(err) => to_json_or_err(err),
+        }
+    }
+
+    pub(super) fn handle_plugins_install(
+        &self,
+        payload: &Value,
+        trusted_local_admin: bool,
+    ) -> Value {
+        let mut req: InstallRequest = match serde_json::from_value(payload.clone()) {
+            Ok(r) => r,
+            Err(err) => {
+                return err_json("INVALID_PARAMS", format!("invalid install params: {err}"));
+            }
+        };
+        // Security boundary: NEVER read trusted_local_admin from untrusted payload.
+        req.trusted_local_admin = trusted_local_admin;
+        match self.plugin_host.install(req) {
+            Ok(res) => to_json_or_err(res),
+            Err(err) => to_json_or_err(err),
+        }
+    }
+
+    pub(super) fn handle_plugins_set_enabled(&self, payload: &Value) -> Value {
+        let Some(id) = non_empty_str(payload, "id") else {
+            return err_json("INVALID_PLUGIN_ID", "missing plugin id");
+        };
+        let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) else {
+            return err_json("INVALID_PARAMS", "enabled must be boolean");
+        };
+        match self.plugin_host.set_enabled(id, enabled) {
+            Ok(res) => to_json_or_err(res),
+            Err(err) => to_json_or_err(err),
+        }
+    }
+
+    pub(super) fn handle_plugins_uninstall(&self, payload: &Value) -> Value {
+        let Some(id) = non_empty_str(payload, "id") else {
+            return err_json("INVALID_PLUGIN_ID", "missing plugin id");
+        };
+        match self.plugin_host.uninstall(id) {
+            Ok(res) => to_json_or_err(res),
+            Err(err) => to_json_or_err(err),
+        }
+    }
+
+    pub(super) fn handle_plugins_open_dir(&self) -> Value {
+        match self.plugin_host.open_dir() {
+            Ok(res) => to_json_or_err(res),
+            Err(err) => to_json_or_err(err),
+        }
+    }
+
+    pub(super) fn handle_plugins_get_ui_bundle(&self, payload: &Value) -> Value {
+        let id = non_empty_str(payload, "id");
+        match self.plugin_host.get_ui_bundle(id) {
+            Ok(bundle) => to_json_or_err(bundle),
+            Err(err) => to_json_or_err(err),
+        }
+    }
+
+    pub(super) fn handle_board_get(&self, payload: &Value) -> Value {
+        let query: BoardQuery = match serde_json::from_value(payload.clone()) {
+            Ok(q) => q,
+            Err(err) => {
+                return err_json("INVALID_PARAMS", format!("invalid board:get params: {err}"));
+            }
+        };
+        match self.task_board.board_get(&query) {
+            Ok(snap) => with_ok_true(snap),
+            Err(err) => err_json("BOARD_ERROR", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_board_update(&self, payload: &Value) -> Value {
+        let req: BoardUpdateRequest = match serde_json::from_value(payload.clone()) {
+            Ok(r) => r,
+            Err(err) => {
+                return err_json(
+                    "INVALID_PARAMS",
+                    format!("invalid board:update params: {err}"),
+                );
+            }
+        };
+        match self.task_board.board_update(&req) {
+            Ok(res) => with_ok_true(res),
+            Err(err) if is_plan_conflict(&err) => err_json("PLAN_CONFLICT", err.to_string()),
+            Err(err) => err_json("BOARD_ERROR", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_board_clear(&self, payload: &Value) -> Value {
+        let req: BoardClearRequest = match serde_json::from_value(payload.clone()) {
+            Ok(r) => r,
+            Err(err) => {
+                return err_json(
+                    "INVALID_PARAMS",
+                    format!("invalid board:clear params: {err}"),
+                );
+            }
+        };
+        match self.task_board.board_clear(&req) {
+            Ok(res) => with_ok_true(res),
+            Err(err) if is_plan_conflict(&err) => err_json("PLAN_CONFLICT", err.to_string()),
+            Err(err) => err_json("BOARD_ERROR", err.to_string()),
+        }
+    }
+
+    fn extract_artifact_request(
+        payload: &Value,
+        default_op: ArtifactOperation,
+    ) -> ArtifactAccessRequest {
+        let path = non_empty_str(payload, "path")
+            .or_else(|| non_empty_str(payload, "file"))
+            .or_else(|| non_empty_str(payload, "artifactPath"))
+            .or_else(|| non_empty_str(payload, "filePath"))
+            .unwrap_or("")
+            .to_owned();
+        let project_root = non_empty_str(payload, "projectRoot")
+            .unwrap_or("")
+            .to_owned();
+        let thread_id = non_empty_str(payload, "threadId").unwrap_or("").to_owned();
+        let operation = match non_empty_str(payload, "operation") {
+            Some("preview") => ArtifactOperation::Preview,
+            Some("reveal") => ArtifactOperation::Reveal,
+            Some("folder") => ArtifactOperation::Folder,
+            Some("open-default") => ArtifactOperation::OpenDefault,
+            Some("list-apps") => ArtifactOperation::ListApps,
+            Some("open-with") => ArtifactOperation::OpenWith,
+            Some("open") => ArtifactOperation::Open,
+            _ => default_op,
+        };
+        ArtifactAccessRequest {
+            path,
+            project_root,
+            thread_id,
+            operation,
+        }
+    }
+
+    pub(super) fn handle_artifact_preview(&self, payload: &Value) -> Value {
+        let mut req = Self::extract_artifact_request(payload, ArtifactOperation::Preview);
+        req.operation = ArtifactOperation::Preview;
+        match self.artifact_access.read_artifact(&req) {
+            Ok(resp) => with_ok_true(resp),
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_board_open_artifact(&self, payload: &Value) -> Value {
+        let req = Self::extract_artifact_request(payload, ArtifactOperation::Open);
+        let app_path = non_empty_str(payload, "appPath");
+        let choose_app = payload
+            .get("chooseApp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match self
+            .artifact_access
+            .open_artifact(&req, app_path, choose_app)
+        {
+            Ok(resp) => resp,
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_artifact_open_default(&self, payload: &Value) -> Value {
+        let mut req = Self::extract_artifact_request(payload, ArtifactOperation::OpenDefault);
+        req.operation = ArtifactOperation::OpenDefault;
+        match self.artifact_access.open_default(&req) {
+            Ok(resp) => with_ok_true(resp),
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_artifact_list_apps(&self, payload: &Value) -> Value {
+        let mut req = Self::extract_artifact_request(payload, ArtifactOperation::ListApps);
+        req.operation = ArtifactOperation::ListApps;
+        match self.artifact_access.list_apps(&req) {
+            Ok(resp) => with_ok_true(resp),
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_artifact_open_with(&self, payload: &Value) -> Value {
+        let mut req = Self::extract_artifact_request(payload, ArtifactOperation::OpenWith);
+        req.operation = ArtifactOperation::OpenWith;
+        let app_path = non_empty_str(payload, "appPath");
+        let choose_app = payload
+            .get("chooseApp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match self.artifact_access.open_with(&req, app_path, choose_app) {
+            Ok(resp) => with_ok_true(resp),
+            Err(err) => err_json("ARTIFACT_ACCESS_DENIED", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_quota_external(&self, payload: &Value) -> Value {
+        let req: ExternalQuotaRequest = match serde_json::from_value(payload.clone()) {
+            Ok(r) => r,
+            Err(err) => {
+                return err_json(
+                    "INVALID_PARAMS",
+                    format!("invalid quota:external params: {err}"),
+                );
+            }
+        };
+        to_json_or_err(self.quota_aggregator.read_external_quotas(&req))
+    }
+
+    pub(super) fn handle_official_telemetry_update(&self, payload: &Value) -> Value {
+        let Some(disable) = payload
+            .get("disableOfficialTelemetry")
+            .and_then(Value::as_bool)
+        else {
+            return err_json("INVALID_PARAMS", "disableOfficialTelemetry must be boolean");
+        };
+        match self.telemetry_guard.update(disable, self.watch_pid) {
+            Ok(status) => to_json_or_err(status),
+            Err(err) => err_json("TELEMETRY_GUARD_ERROR", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_guardian_set(&self, payload: &Value) -> Value {
+        let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) else {
+            return err_json("INVALID_PARAMS", "enabled must be boolean");
+        };
+        match self.guardian.set_enabled(enabled) {
+            Ok(status) => to_json_or_err(status),
+            Err(err) => err_json("GUARDIAN_ERROR", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_update_apply(&self, payload: &Value) -> Value {
+        let Some(expected_version) = non_empty_str(payload, "expectedVersion") else {
+            return err_json("INVALID_PARAMS", "expectedVersion is required");
+        };
+        let auto = payload
+            .get("auto")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Fail closed BEFORE any download, lock mutation, or journal recovery when no real
+        // host hot-reload controller is bound (e.g. `UnavailableUpdaterRuntime`).
+        if self.updater_runtime.ready().is_err() {
+            return err_json(
+                "HUD_UNAVAILABLE",
+                "The running HUD is unavailable for a hot update.",
+            );
+        }
+        to_json_or_err(self.hud_updater.apply(
+            expected_version,
+            auto,
+            self.updater_runtime.as_ref(),
+        ))
+    }
+
+    pub(super) fn handle_update_config_get(&self) -> Value {
+        let auto_hot_update = read_auto_hot_update_enabled(&self.plugin_dir);
+        let current_version = read_installed_version(&self.plugin_dir);
+        json!({
+            "ok": true,
+            "autoHotUpdate": auto_hot_update,
+            "currentVersion": current_version,
+        })
+    }
+
+    pub(super) fn handle_update_config_set(&self, payload: &Value) -> Value {
+        let Some(enabled) = payload.get("autoHotUpdate").and_then(Value::as_bool) else {
+            return err_json("INVALID_PARAMS", "autoHotUpdate must be boolean");
+        };
+        match write_auto_hot_update_enabled(&self.plugin_dir, enabled) {
+            Ok(()) => json!({
+                "ok": true,
+                "autoHotUpdate": enabled,
+            }),
+            Err(err) => err_json("UPDATE_CONFIG_ERROR", err.to_string()),
+        }
+    }
+
+    pub(super) fn handle_update_runtime(&self) -> Value {
+        let version = self
+            .meta
+            .read()
+            .map(|m| m.version.clone())
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+        let bridge_hash = SafePathGuard::open_existing_dir_no_follow(&self.plugin_dir)
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .read_regular_limited(Path::new("hub-bridge.cjs"), MAX_ASSET_BYTES as u64)
+                    .ok()
+            })
+            .map(|bytes| sha256_hex(&bytes));
+        json!({
+            "ok": true,
+            "runtime": "rust-daemon",
+            "version": version,
+            "backendHash": format!("rust-daemon-{version}"),
+            "bridgeHash": bridge_hash,
+        })
+    }
+}

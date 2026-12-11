@@ -236,6 +236,14 @@ pub fn generate_mem_id() -> String {
     format!("mem_{}", encode_hex(&buf))
 }
 
+/// Generates a unique managed backup ID (`bak_<24-hex>`).
+#[must_use]
+pub fn generate_backup_id() -> String {
+    let mut buf = [0u8; 12];
+    fill_random_bytes(&mut buf);
+    format!("bak_{}", encode_hex(&buf))
+}
+
 /// Generates a unique revision ID matching JS `rev_<uuid-v4>`.
 #[must_use]
 pub fn generate_revision_id() -> String {

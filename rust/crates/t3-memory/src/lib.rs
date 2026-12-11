@@ -34,7 +34,7 @@ pub use markdown::{
     ALL_MODULES, ParsedMarkdownEntry, SyncStats, escape_markdown_body, parse_markdown_entries,
     serialize_entries, serialize_entries_with_extras, unescape_markdown_body_line,
 };
-pub use schema::{HistoryUnknownFields, RecordOwnership, VaultDb, VaultSyncRow};
+pub use schema::{BackupReceipt, HistoryUnknownFields, RecordOwnership, VaultDb, VaultSyncRow};
 pub use vault::{
     ConflictCandidate, ConsolidatePair, ConsolidateRequest, ConsolidateResponse, HealthRequest,
     MemoryVault, MicroIndexCounts, MicroIndexRequest, MicroIndexResponse, PinToAgentsMdRequest,

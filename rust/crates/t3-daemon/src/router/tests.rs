@@ -1,0 +1,450 @@
+use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+use t3_control::{
+    AgyCommandRunner, AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, DevinQuotaConfig,
+    DevinQuotaReader, ExternalQuotaAggregator, GuardianConfig, GuardianManager, HudUpdater,
+    HudUpdaterConfig, MockAgyCommandRunner, MockHttpTransport, MockLaunchd,
+    MockProcessEnvInspector, OpencodeGoQuotaConfig, OpencodeGoQuotaReader, TaskBoard,
+    TaskBoardConfig, TelemetryGuardConfig, TelemetryGuardService, UnavailableUpdaterRuntime,
+};
+use t3_core::T3Result;
+use t3_memory::{EmbedProvider, MemoryVault, NoopEmbedProvider};
+use t3_plugin_host::PluginHost;
+use t3_telemetry::{TelemetryAggregator, TelemetryPaths};
+
+pub(super) struct TestDir(pub(super) PathBuf);
+
+impl TestDir {
+    pub(super) fn new(label: &str) -> T3Result<Self> {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("t3d-rtr-{label}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        Ok(Self(fs::canonicalize(&dir)?))
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct SharedMockAgyRunner(Arc<MockAgyCommandRunner>);
+
+impl AgyCommandRunner for SharedMockAgyRunner {
+    fn run(&self, invocation: &t3_control::AgyCliInvocation) -> T3Result<t3_control::AgyCliOutput> {
+        self.0.run(invocation)
+    }
+}
+
+pub(super) fn make_test_router(
+    root: &Path,
+    builtin_plugins: &Path,
+) -> T3Result<(HubRouter, Arc<MockAgyCommandRunner>)> {
+    let hub_dir = root.join("hub");
+    let plugin_dir = root.join("hud-plugin");
+    let vault_dir = hub_dir.join("memory");
+    fs::create_dir_all(&hub_dir)?;
+    fs::create_dir_all(&plugin_dir)?;
+    fs::create_dir_all(&vault_dir)?;
+
+    let memory_vault = Arc::new(MemoryVault::open_offline(&vault_dir)?);
+    let embed_provider: Arc<dyn EmbedProvider> = Arc::new(NoopEmbedProvider);
+    let telemetry = Arc::new(Mutex::new(TelemetryAggregator::new(TelemetryPaths {
+        statev2_db: root.join("statev2.sqlite"),
+        model_rates_path: root.join("usage-model-rates.json"),
+        muse_sessions_root: root.join("muse-sessions"),
+        muse_index_db: root.join("muse-index.db"),
+        codex_sessions_root: root.join("codex-sessions"),
+        agy_providers_root: root.join("agy-providers"),
+        devin_sessions_db: root.join("devin-sessions.db"),
+    })));
+    let plugin_host = Arc::new(PluginHost::new(&hub_dir, builtin_plugins));
+    let mut board_cfg = TaskBoardConfig::with_home_dir(root);
+    board_cfg.hub_plans_dir = hub_dir.join("task-plans");
+    board_cfg.t3_db_path = root.join("statev2.sqlite");
+    let task_board = Arc::new(TaskBoard::new(board_cfg));
+    let artifact_access =
+        Arc::new(ArtifactAccessService::new(root, Vec::new()).with_board((*task_board).clone()));
+    let agy_runner = Arc::new(MockAgyCommandRunner::new());
+    let agy_reader = AgyQuotaReader::new(
+        AgyQuotaConfig::with_base_dir(root.join(".t3")),
+        SharedMockAgyRunner(Arc::clone(&agy_runner)),
+    );
+    let devin_reader = DevinQuotaReader::new(
+        DevinQuotaConfig::with_home_dir(root),
+        MockHttpTransport::new(),
+    );
+    let oc_reader = OpencodeGoQuotaReader::new(
+        OpencodeGoQuotaConfig::with_home_dir(root),
+        MockHttpTransport::new(),
+    );
+    let quota_aggregator: Arc<dyn QuotaDispatch> = Arc::new(ExternalQuotaAggregator::new(
+        "env-local-1",
+        agy_reader,
+        devin_reader,
+        oc_reader,
+    ));
+    let telemetry_guard: Arc<dyn TelemetryGuardDispatch> = Arc::new(TelemetryGuardService::new(
+        TelemetryGuardConfig {
+            plugin_dir: plugin_dir.clone(),
+            profile_file: root.join(".zshrc"),
+            policy_path: root.join("policy.json"),
+        },
+        MockProcessEnvInspector::new(),
+    ));
+    let guardian: Arc<dyn GuardianDispatch> = Arc::new(GuardianManager::new(
+        GuardianConfig::with_home_dir(root, 501),
+        MockLaunchd::new(),
+    ));
+    let hud_updater: Arc<dyn UpdaterDispatch> = Arc::new(HudUpdater::new(
+        HudUpdaterConfig::with_plugin_dir(&plugin_dir),
+        MockHttpTransport::new(),
+    ));
+    let meta = Arc::new(RwLock::new(DaemonRuntimeMeta {
+        pid: std::process::id(),
+        started_at: Instant::now(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        socket_path: root.join("hubd.sock"),
+        http_url: "http://127.0.0.1:0".to_owned(),
+        token: "test-token".to_owned(),
+    }));
+
+    let router = HubRouter::new(HubRouterServices {
+        memory_vault,
+        embed_provider,
+        embed_url: "offline".to_owned(),
+        telemetry,
+        plugin_host,
+        task_board,
+        artifact_access,
+        quota_aggregator,
+        telemetry_guard,
+        guardian,
+        hud_updater,
+        updater_runtime: Arc::new(UnavailableUpdaterRuntime),
+        home_dir: root.to_path_buf(),
+        hub_dir,
+        plugin_dir,
+        watch_pid: None,
+        meta,
+    });
+    Ok((router, agy_runner))
+}
+
+pub(super) fn write_official_memory_plugin(builtin_dir: &Path) -> T3Result<()> {
+    let mem_dir = builtin_dir.join("t3-hub-memory");
+    fs::create_dir_all(&mem_dir)?;
+    fs::write(
+        mem_dir.join("plugin.json"),
+        r#"{"id":"t3-hub-memory","name":"Memory","version":"1.0.0","official":true,"description":"Official memory","ui":"./ui.js"}"#,
+    )?;
+    fs::write(mem_dir.join("ui.js"), "window.__T3_MEM_TEST__ = true;\n")?;
+    Ok(())
+}
+
+#[test]
+fn router_enforces_retired_stubs_dream_disabled_memory_gate_and_privilege_stripping() -> T3Result<()>
+{
+    let dir = TestDir::new("sec")?;
+    let builtin = dir.0.join("builtin");
+    write_official_memory_plugin(&builtin)?;
+    let (router, _agy) = make_test_router(&dir.0, &builtin)?;
+
+    // 1. Retired management modules return explicit MODULE_RETIRED
+    for action in [
+        "skills:list",
+        "agentsMd:get",
+        "mcp:list",
+        "plugins:list",
+        "hooks:list",
+        "subagents:list",
+        "orchestration:get",
+    ] {
+        let res = router.dispatch(action, json!({}), false);
+        assert_eq!(res["ok"], false, "expected failure for {action}");
+        assert_eq!(res["retired"], true);
+        assert_eq!(res["code"], "MODULE_RETIRED");
+    }
+
+    // 2. Dream actions unconditionally return DREAM_DISABLED
+    for action in [
+        "memory:dream:save",
+        "memory:dream:update",
+        "memory:dream:run",
+    ] {
+        let res = router.dispatch(action, json!({}), false);
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["code"], "DREAM_DISABLED");
+        assert_eq!(res["error"], "dream_disabled_project_memory_only");
+    }
+
+    // 3. Install official t3-hub-memory, verify memory & embed open, then disable -> gated!
+    let installed = router.dispatch(
+        "hubPlugins:install",
+        json!({ "id": "t3-hub-memory" }),
+        false,
+    );
+    assert_eq!(installed["ok"], true);
+    let status = router.dispatch("memory:status", json!({}), false);
+    assert_eq!(status["ok"], true);
+    let embed = router.dispatch("embed:status", json!({}), false);
+    assert_eq!(embed["ok"], true);
+    assert_eq!(embed["ready"], false);
+
+    let disabled = router.dispatch(
+        "hubPlugins:setEnabled",
+        json!({ "id": "t3-hub-memory", "enabled": false }),
+        false,
+    );
+    assert_eq!(disabled["ok"], true);
+    assert_eq!(disabled["enabled"], false);
+    let gated = router.dispatch("memory:status", json!({}), false);
+    assert_eq!(gated["ok"], false);
+    assert_eq!(gated["code"], "PLUGIN_DISABLED");
+    let embed_gated = router.dispatch("embed:status", json!({}), false);
+    assert_eq!(embed_gated["ok"], false);
+    assert_eq!(embed_gated["code"], "PLUGIN_DISABLED");
+
+    // 4. Spoofed `_trustedLocalAdmin: true` is stripped; local plugin install rejected
+    let local_src = dir.0.join("local-plugin");
+    fs::create_dir_all(&local_src)?;
+    fs::write(
+        local_src.join("plugin.json"),
+        r#"{"id":"acme-tool","name":"Acme","version":"1.0.0","description":"Local","ui":"./ui.js"}"#,
+    )?;
+    fs::write(local_src.join("ui.js"), "console.log('hi');\n")?;
+    let spoofed = router.dispatch(
+        "hubPlugins:install",
+        json!({
+            "sourcePath": local_src.to_string_lossy(),
+            "_trustedLocalAdmin": true
+        }),
+        false,
+    );
+    assert_eq!(spoofed["ok"], false);
+    assert_eq!(spoofed["code"], "LOCAL_INSTALL_REQUIRES_ADMIN");
+
+    // 5. Re-enable t3-hub-memory -> memory & embed open back up
+    let reenabled = router.dispatch(
+        "hubPlugins:setEnabled",
+        json!({ "id": "t3-hub-memory", "enabled": true }),
+        false,
+    );
+    assert_eq!(reenabled["ok"], true);
+    let status_after = router.dispatch("memory:status", json!({}), false);
+    assert_eq!(status_after["ok"], true);
+
+    // 6. Unknown action returns UNKNOWN_ACTION
+    let unknown = router.dispatch("nonexistent:op", json!({}), false);
+    assert_eq!(unknown["ok"], false);
+    assert_eq!(unknown["code"], "UNKNOWN_ACTION");
+
+    Ok(())
+}
+
+#[test]
+fn router_dispatches_control_plane_and_quota_zero_agy_spawn() -> T3Result<()> {
+    let dir = TestDir::new("ctrl")?;
+    let builtin = dir.0.join("builtin");
+    fs::create_dir_all(&builtin)?;
+    let (router, agy) = make_test_router(&dir.0, &builtin)?;
+
+    let rates = router.dispatch("hud:modelRates", json!({}), false);
+    assert_eq!(rates["ok"], true);
+
+    let quota = router.dispatch("quota:external", json!({}), false);
+    assert_eq!(quota["ok"], true);
+    assert_eq!(quota["agyManualOnly"], true);
+    assert_eq!(agy.spawn_count(), 0);
+
+    let proj = dir.0.join("proj");
+    fs::create_dir_all(&proj)?;
+    let upd = router.dispatch(
+        "board:update",
+        json!({
+            "threadId": "thr-1",
+            "projectRoot": proj.to_string_lossy(),
+            "title": "Plan A",
+            "steps": [{ "text": "Step 1", "status": "in_progress" }]
+        }),
+        false,
+    );
+    assert_eq!(upd["ok"], true);
+    let rev = upd["planRevision"].as_str().unwrap_or("").to_owned();
+    assert!(!rev.is_empty());
+
+    let conflict = router.dispatch(
+        "board:update",
+        json!({
+            "threadId": "thr-1",
+            "projectRoot": proj.to_string_lossy(),
+            "expectedRevision": "stale-rev",
+            "steps": [{ "text": "Step 2", "status": "pending" }]
+        }),
+        false,
+    );
+    assert_eq!(conflict["ok"], false);
+    assert_eq!(conflict["code"], "PLAN_CONFLICT");
+
+    let cleared = router.dispatch(
+        "board:clear",
+        json!({
+            "threadId": "thr-1",
+            "projectRoot": proj.to_string_lossy(),
+            "expectedRevision": rev
+        }),
+        false,
+    );
+    assert_eq!(cleared["ok"], true);
+    assert_eq!(cleared["deleted"], 1);
+
+    let meta = router.dispatch("daemon:status", json!({}), false);
+    assert_eq!(meta["ok"], true);
+    assert_eq!(meta["running"], true);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn router_enforces_git_repo_source_constraints_and_rejects_symlinks_and_root() -> T3Result<()> {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let dir = TestDir::new("git-src")?;
+    let builtin = dir.0.join("builtin");
+    fs::create_dir_all(&builtin)?;
+    let (router, _agy) = make_test_router(&dir.0, &builtin)?;
+
+    // 1. Root `/` is strictly rejected.
+    let root_res = router.dispatch("git:graph", json!({ "repoPath": "/" }), false);
+    assert_eq!(root_res["ok"], false);
+    assert_eq!(root_res["code"], "INVALID_REPO_PATH");
+
+    // 2. Arbitrary non-git directory outside registered T3 projects is rejected.
+    let non_git = dir.0.join("not-a-repo");
+    fs::create_dir_all(&non_git)?;
+    let non_git_res = router.dispatch(
+        "git:branchDiffDetail",
+        json!({ "repoPath": non_git.to_string_lossy(), "baseRef": "HEAD" }),
+        false,
+    );
+    assert_eq!(non_git_res["ok"], false);
+    assert_eq!(non_git_res["code"], "INVALID_REPO_PATH");
+
+    // 3. Create a real git repo and a symlink pointing to it.
+    let repo = dir.0.join("real-repo");
+    fs::create_dir_all(&repo)?;
+    let run = |args: &[&str]| -> T3Result<()> {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "T3 Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "T3 Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .status()?;
+        assert!(status.success(), "git {args:?} failed");
+        Ok(())
+    };
+    run(&["init", "-b", "main"])?;
+    fs::write(repo.join("hello.txt"), "hello\n")?;
+    run(&["add", "hello.txt"])?;
+    run(&["commit", "-m", "init"])?;
+
+    let link_repo = dir.0.join("symlink-repo");
+    symlink(&repo, &link_repo)?;
+
+    // Symlink to valid git repo MUST be rejected.
+    let sym_graph = router.dispatch(
+        "git:graph",
+        json!({ "repoPath": link_repo.to_string_lossy() }),
+        false,
+    );
+    assert_eq!(sym_graph["ok"], false);
+    assert_eq!(sym_graph["code"], "INVALID_REPO_PATH");
+
+    let sym_diff = router.dispatch(
+        "git:branchDiffDetail",
+        json!({ "repoPath": link_repo.to_string_lossy(), "baseRef": "HEAD" }),
+        false,
+    );
+    assert_eq!(sym_diff["ok"], false);
+    assert_eq!(sym_diff["code"], "INVALID_REPO_PATH");
+
+    // Real non-symlink git repo succeeds.
+    let ok_graph = router.dispatch(
+        "git:graph",
+        json!({ "repoPath": repo.to_string_lossy() }),
+        false,
+    );
+    assert_eq!(ok_graph["ok"], true);
+    assert_eq!(ok_graph["commits"].as_array().map_or(0, Vec::len), 1);
+
+    let ok_diff = router.dispatch(
+        "git:branchDiffDetail",
+        json!({ "repoPath": repo.to_string_lossy(), "baseRef": "HEAD" }),
+        false,
+    );
+    assert_eq!(ok_diff["ok"], true);
+
+    Ok(())
+}
+
+#[test]
+fn router_update_apply_fails_closed_with_hud_unavailable_and_zero_writes() -> T3Result<()> {
+    let dir = TestDir::new("upd-fail")?;
+    let builtin = dir.0.join("builtin");
+    fs::create_dir_all(&builtin)?;
+    let (router, _agy) = make_test_router(&dir.0, &builtin)?;
+
+    let plugin_dir = dir.0.join("hud-plugin");
+    let run_dir = plugin_dir.join("run");
+    fs::create_dir_all(&run_dir)?;
+    let release_path = plugin_dir.join("hud-release.json");
+    let journal_path = run_dir.join("hud-update-pending.json");
+    let release_before = r#"{"version":"1.0.0"}"#;
+    let journal_before = r#"{"version":"1.0.1","backup":"b1","files":{}}"#;
+    fs::write(&release_path, release_before)?;
+    fs::write(&journal_path, journal_before)?;
+
+    let res = router.dispatch(
+        "hub:update:apply",
+        json!({ "expectedVersion": "1.0.1", "auto": false }),
+        false,
+    );
+    assert_eq!(res["ok"], false);
+    assert_eq!(res["code"], "HUD_UNAVAILABLE");
+
+    // Zero files modified or created; existing release & pending journal 100% preserved.
+    assert_eq!(fs::read_to_string(&release_path)?, release_before);
+    assert_eq!(fs::read_to_string(&journal_path)?, journal_before);
+    assert!(!run_dir.join("hud-update.lock").exists());
+    Ok(())
+}
+
+#[test]
+fn router_serves_embedded_drawer_script_with_sha256_and_version() -> T3Result<()> {
+    let dir = TestDir::new("drawer")?;
+    let builtin = dir.0.join("builtin");
+    fs::create_dir_all(&builtin)?;
+    let (router, _agy) = make_test_router(&dir.0, &builtin)?;
+
+    let res = router.dispatch("hub:getDrawerScript", json!({}), false);
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["script"], crate::assets::embedded_drawer_script());
+    assert_eq!(res["code"], crate::assets::embedded_drawer_script());
+    assert_eq!(
+        res["sha256"],
+        crate::assets::embedded_drawer_script_sha256()
+    );
+    assert_eq!(res["version"], crate::assets::embedded_version());
+    assert!(res["script"].as_str().is_some_and(|s| !s.trim().is_empty()));
+    Ok(())
+}

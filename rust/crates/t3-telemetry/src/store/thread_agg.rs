@@ -1,0 +1,674 @@
+//! Single-thread telemetry aggregation combining native provider logs/DBs and `statev2.sqlite` turn fallback.
+
+use super::paths::{
+    TelemetryPaths, find_antigravity_conv_db, find_codex_session_jsonl_guarded,
+    find_muse_session_jsonl_guarded, is_safe_telemetry_id, latest_file_mtime_ms,
+};
+use super::payload::{
+    adjust_agy_input_tokens, extract_agy_profile_id, extract_session_id_from_payload,
+    extract_turn_dedup_id, extract_turn_native_session_ids, extract_turn_provider_session_id,
+    extract_turn_provider_thread_id, is_turn_active, is_uuid_like, latest_provider_turn_cache_rate,
+    normalize_effective_driver, parse_json_opt, record_agy_conv_profile, resolve_context_max,
+    resolve_turn_driver, val_finite_nonneg_u64, val_nonneg_u64, val_positive_u64,
+};
+use super::queries::{load_provider_threads, load_provider_turns};
+use super::readers::{read_antigravity_conv_db, read_devin_session_db};
+use super::types::{DriverContextInfo, NativePart, SingleThreadTelemetry, ThreadAggregationTarget};
+use crate::jsonl_tail::{IncrementalJsonlTailer, JsonlFormat, ModelDecodeBucket, parse_iso8601_ms};
+use crate::rates::{OfficialRateCatalog, TokenUsageCounts, price_step};
+use rusqlite::Connection;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use t3_core::T3Result;
+
+pub(super) fn aggregate_single_thread(
+    conn: &Connection,
+    paths: &TelemetryPaths,
+    jsonl_tailer: &mut IncrementalJsonlTailer,
+    catalog: Option<&OfficialRateCatalog>,
+    target: ThreadAggregationTarget<'_>,
+) -> T3Result<SingleThreadTelemetry> {
+    let ThreadAggregationTarget {
+        thread_id,
+        fallback_model,
+        fallback_provider,
+        active_provider_thread_id,
+    } = target;
+    let p_thread_rows = load_provider_threads(conn, thread_id)?;
+    let turn_rows = load_provider_turns(conn, thread_id)?;
+
+    let mut provider_thread_driver_by_id: HashMap<String, String> = HashMap::new();
+    let mut provider_thread_profile_by_id: HashMap<String, String> = HashMap::new();
+    let mut provider_thread_to_native: HashMap<String, (String, String)> = HashMap::new();
+    let mut provider_session_to_native: HashMap<String, (String, String)> = HashMap::new();
+    let mut known_native_sessions: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut contexts_by_driver: HashMap<String, DriverContextInfo> = HashMap::new();
+    let mut latest_driver: Option<String> = fallback_provider.map(str::to_owned);
+    let mut latest_model: Option<String> = fallback_model.map(str::to_owned);
+
+    let mut agy_conv_profiles: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut muse_native_ids: BTreeSet<String> = BTreeSet::new();
+    let mut codex_native_ids: BTreeSet<String> = BTreeSet::new();
+    let mut devin_native_ids: BTreeSet<String> = BTreeSet::new();
+
+    for pt in &p_thread_rows {
+        let payload = parse_json_opt(pt.payload_json.as_deref());
+        let p_instance = payload
+            .as_ref()
+            .and_then(|p| p.get("providerInstanceId"))
+            .and_then(Value::as_str);
+        let pt_driver = normalize_effective_driver(pt.driver.as_deref(), p_instance);
+        let agy_profile = extract_agy_profile_id(payload.as_ref());
+        if let (Some(pt_id), Some(drv)) = (pt.provider_thread_id.as_deref(), pt_driver.as_deref()) {
+            provider_thread_driver_by_id.insert(pt_id.to_owned(), drv.to_owned());
+            if let Some(prof) = agy_profile.as_ref() {
+                provider_thread_profile_by_id.insert(pt_id.to_owned(), prof.clone());
+            }
+        }
+        if let Some(drv) = pt_driver.as_deref() {
+            latest_driver = Some(drv.to_owned());
+            let updated_ms = pt.updated_at.as_deref().and_then(parse_iso8601_ms);
+            let is_active = active_provider_thread_id
+                .is_some_and(|aid| pt.provider_thread_id.as_deref() == Some(aid));
+            let prev = contexts_by_driver.get(drv);
+            let should_update = is_active
+                || prev.is_none_or(|p| {
+                    !p.is_active
+                        && match (p.updated_ms, updated_ms) {
+                            (Some(pm), Some(um)) => um >= pm,
+                            (None, _) => true,
+                            (Some(_), None) => false,
+                        }
+                });
+            if should_update {
+                let ctx_usage = payload.as_ref().and_then(|p| p.get("contextUsage"));
+                let used = ctx_usage
+                    .and_then(|cu| cu.get("usedTokens"))
+                    .and_then(|v| val_positive_u64(Some(v)));
+                let max = ctx_usage
+                    .and_then(|cu| cu.get("maxTokens"))
+                    .and_then(|v| val_positive_u64(Some(v)));
+                contexts_by_driver.insert(
+                    drv.to_owned(),
+                    DriverContextInfo {
+                        used,
+                        max,
+                        updated_ms,
+                        is_active,
+                    },
+                );
+            }
+        }
+
+        let pt_session_id = payload.as_ref().and_then(extract_session_id_from_payload);
+
+        if let Some(nid) = payload
+            .as_ref()
+            .and_then(|p| p.get("nativeThreadRef"))
+            .and_then(|r| r.get("nativeId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let mut canonical_native: Option<(&str, String)> = None;
+            match pt_driver.as_deref() {
+                Some("muse") if is_safe_telemetry_id(nid) => {
+                    muse_native_ids.insert(nid.to_owned());
+                    canonical_native = Some(("muse", nid.to_owned()));
+                }
+                Some("codex") if is_safe_telemetry_id(nid) => {
+                    codex_native_ids.insert(nid.to_owned());
+                    canonical_native = Some(("codex", nid.to_owned()));
+                }
+                Some("acpRegistry_devin") if !nid.starts_with("pending:") => {
+                    devin_native_ids.insert(nid.to_owned());
+                    canonical_native = Some(("acpRegistry_devin", nid.to_owned()));
+                }
+                Some("antigravity") if !nid.starts_with("pending:") => {
+                    if let Some(cid) = nid.split(':').next()
+                        && is_safe_telemetry_id(cid)
+                    {
+                        record_agy_conv_profile(
+                            &mut agy_conv_profiles,
+                            cid,
+                            agy_profile.as_deref(),
+                        );
+                        canonical_native = Some(("antigravity", cid.to_owned()));
+                    }
+                }
+                _ => {}
+            }
+            if let Some((drv, canon_id)) = canonical_native {
+                known_native_sessions.insert((drv.to_owned(), canon_id.clone()));
+                if let Some(pt_id) = pt.provider_thread_id.as_deref() {
+                    provider_thread_to_native
+                        .insert(pt_id.to_owned(), (drv.to_owned(), canon_id.clone()));
+                }
+                if let Some(ps_id) = pt_session_id {
+                    provider_session_to_native.insert(ps_id.to_owned(), (drv.to_owned(), canon_id));
+                }
+            }
+        }
+    }
+
+    // Also harvest AGY conversation IDs directly from provider_turns (deduplicated via BTreeMap).
+    for tr in &turn_rows {
+        let payload = parse_json_opt(tr.payload_json.as_deref());
+        let turn_ref = payload.as_ref().and_then(|p| p.get("nativeTurnRef"));
+        if turn_ref
+            .and_then(|r| r.get("driver"))
+            .and_then(Value::as_str)
+            == Some("antigravity")
+            && let Some(nid) = turn_ref
+                .and_then(|r| r.get("nativeId"))
+                .and_then(Value::as_str)
+            && let Some(cid) = nid.split(':').next()
+            && is_safe_telemetry_id(cid)
+            && is_uuid_like(cid)
+        {
+            let turn_profile = extract_agy_profile_id(payload.as_ref()).or_else(|| {
+                extract_turn_provider_thread_id(tr, payload.as_ref())
+                    .and_then(|pt_id| provider_thread_profile_by_id.get(pt_id).cloned())
+            });
+            record_agy_conv_profile(&mut agy_conv_profiles, cid, turn_profile.as_deref());
+            known_native_sessions.insert(("antigravity".to_owned(), cid.to_owned()));
+        }
+    }
+
+    // Determine latest turn active status and driver.
+    let latest_turn = turn_rows.last();
+    let latest_turn_payload = latest_turn.and_then(|t| parse_json_opt(t.payload_json.as_deref()));
+    let latest_turn_driver = latest_turn_payload
+        .as_ref()
+        .and_then(|p| resolve_turn_driver(p, &provider_thread_driver_by_id));
+    let is_running = latest_turn.is_some_and(|t| is_turn_active(t, latest_turn_payload.as_ref()));
+
+    // Collect native provider session logs/DBs (anchored via SafePathGuard where applicable).
+    let mut native_parts: Vec<NativePart> = Vec::new();
+    for mid in &muse_native_ids {
+        if let Some((guard, fp)) = find_muse_session_jsonl_guarded(paths, mid)
+            && let Some(d) = jsonl_tailer.tail_file_in_guard(
+                &guard,
+                &fp,
+                JsonlFormat::Muse,
+                latest_model.as_deref(),
+                catalog,
+            )?
+            && d.step_count > 0
+        {
+            native_parts.push(NativePart {
+                summary: d,
+                driver: "muse".to_owned(),
+                native_id: mid.clone(),
+                mtime_ms: latest_file_mtime_ms(&fp),
+            });
+        }
+    }
+    for (cid, prof) in &agy_conv_profiles {
+        if let Some(fp) = find_antigravity_conv_db(paths, cid, prof.as_deref())
+            && let Ok(Some(d)) = read_antigravity_conv_db(&fp, latest_model.as_deref(), catalog)
+            && d.step_count > 0
+        {
+            native_parts.push(NativePart {
+                summary: d,
+                driver: "antigravity".to_owned(),
+                native_id: cid.clone(),
+                mtime_ms: latest_file_mtime_ms(&fp),
+            });
+        }
+    }
+    for xid in &codex_native_ids {
+        if let Some((guard, fp)) = find_codex_session_jsonl_guarded(paths, xid)
+            && let Some(d) = jsonl_tailer.tail_file_in_guard(
+                &guard,
+                &fp,
+                JsonlFormat::Codex,
+                latest_model.as_deref(),
+                catalog,
+            )?
+            && d.step_count > 0
+        {
+            native_parts.push(NativePart {
+                summary: d,
+                driver: "codex".to_owned(),
+                native_id: xid.clone(),
+                mtime_ms: latest_file_mtime_ms(&fp),
+            });
+        }
+    }
+    if !devin_native_ids.is_empty() && paths.devin_sessions_db.is_file() {
+        let devin_mtime = latest_file_mtime_ms(&paths.devin_sessions_db);
+        for did in &devin_native_ids {
+            if let Ok(Some(d)) = read_devin_session_db(
+                &paths.devin_sessions_db,
+                did,
+                latest_model.as_deref(),
+                catalog,
+            ) && d.step_count > 0
+            {
+                let mtime_ms = d.last_event_ms.unwrap_or(devin_mtime);
+                native_parts.push(NativePart {
+                    summary: d,
+                    driver: "acpRegistry_devin".to_owned(),
+                    native_id: did.clone(),
+                    mtime_ms,
+                });
+            }
+        }
+    }
+
+    let raw_turn_cache_rate = latest_provider_turn_cache_rate(
+        &turn_rows,
+        &provider_thread_driver_by_id,
+        latest_driver.as_deref(),
+    );
+
+    if !native_parts.is_empty() {
+        native_parts.sort_by(|a, b| a.mtime_ms.total_cmp(&b.mtime_ms));
+        let covered_native_keys: HashSet<(String, String)> = native_parts
+            .iter()
+            .map(|p| (p.driver.clone(), p.native_id.clone()))
+            .collect();
+        let covered_drivers: HashSet<String> =
+            native_parts.iter().map(|p| p.driver.clone()).collect();
+        let covered_provider_threads: HashSet<String> = provider_thread_to_native
+            .iter()
+            .filter(|(_, key)| covered_native_keys.contains(*key))
+            .map(|(pt_id, _)| pt_id.clone())
+            .collect();
+        let covered_provider_sessions: HashSet<String> = provider_session_to_native
+            .iter()
+            .filter(|(_, key)| covered_native_keys.contains(*key))
+            .map(|(ps_id, _)| ps_id.clone())
+            .collect();
+        let drivers_with_uncovered_sessions: HashSet<String> = known_native_sessions
+            .iter()
+            .filter(|key| !covered_native_keys.contains(*key))
+            .map(|(drv, _)| drv.clone())
+            .collect();
+
+        let mut uncached = 0_u64;
+        let mut cached = 0_u64;
+        let mut cache_write = 0_u64;
+        let mut output = 0_u64;
+        let mut reasoning = 0_u64;
+        let mut usd = 0.0_f64;
+        let mut saved_usd = 0.0_f64;
+        let mut step_count = 0_u64;
+        let mut total_decode_tok = 0_u64;
+        let mut total_decode_sec = 0.0_f64;
+        let mut merged_by_model: BTreeMap<String, ModelDecodeBucket> = BTreeMap::new();
+
+        for part in &native_parts {
+            uncached = uncached.saturating_add(part.summary.uncached);
+            cached = cached.saturating_add(part.summary.cached);
+            cache_write = cache_write.saturating_add(part.summary.cache_write);
+            output = output.saturating_add(part.summary.output);
+            reasoning = reasoning.saturating_add(part.summary.reasoning);
+            usd += part.summary.usd;
+            saved_usd += part.summary.saved_usd;
+            step_count = step_count.saturating_add(part.summary.step_count);
+            total_decode_tok = total_decode_tok.saturating_add(part.summary.decode_tokens_sum);
+            total_decode_sec += part.summary.decode_sec_sum;
+            for (mk, mv) in &part.summary.by_model_decode {
+                let entry = merged_by_model.entry(mk.clone()).or_default();
+                entry.tok = entry.tok.saturating_add(mv.tok);
+                entry.sec += mv.sec;
+            }
+            if let Some(m) = part.summary.model.as_deref() {
+                latest_model = Some(m.to_owned());
+            }
+        }
+
+        // Fine-grained session/native/turn deduplication: include turns belonging to any session
+        // whose native log is missing, even when another session under the same driver WAS covered.
+        let mut seen_turn_ids: HashSet<String> = HashSet::new();
+        for tr in &turn_rows {
+            let payload = parse_json_opt(tr.payload_json.as_deref());
+            let Some(p) = payload.as_ref() else {
+                continue;
+            };
+            let Some(drv) = resolve_turn_driver(p, &provider_thread_driver_by_id) else {
+                continue;
+            };
+
+            let turn_session_id = extract_turn_provider_session_id(tr, Some(p));
+            let turn_pt_id = extract_turn_provider_thread_id(tr, Some(p));
+            let turn_native_ids = extract_turn_native_session_ids(p, &drv);
+
+            let matched_covered = turn_session_id.is_some_and(|sid| {
+                covered_provider_sessions.contains(sid)
+                    || covered_native_keys.contains(&(drv.clone(), sid.to_owned()))
+            }) || turn_pt_id
+                .is_some_and(|ptid| covered_provider_threads.contains(ptid))
+                || turn_native_ids
+                    .iter()
+                    .any(|nid| covered_native_keys.contains(&(drv.clone(), nid.clone())));
+
+            if matched_covered {
+                continue;
+            }
+
+            let has_explicit_session_scope =
+                turn_session_id.is_some() || turn_pt_id.is_some() || !turn_native_ids.is_empty();
+            if !has_explicit_session_scope
+                && covered_drivers.contains(&drv)
+                && !drivers_with_uncovered_sessions.contains(&drv)
+            {
+                continue;
+            }
+
+            if let Some(tid) = extract_turn_dedup_id(tr, Some(p))
+                && !seen_turn_ids.insert(tid)
+            {
+                continue;
+            }
+
+            let Some(u) = p.get("turnTokenUsage").and_then(Value::as_object) else {
+                continue;
+            };
+            if u.get("usageStatus").and_then(Value::as_str) == Some("unavailable") {
+                continue;
+            }
+            let Some(raw_inp) = u.get("inputTokens").and_then(val_finite_nonneg_u64) else {
+                continue;
+            };
+            let cr = val_nonneg_u64(u.get("cachedInputTokens"));
+            let cw = val_nonneg_u64(u.get("cacheCreationTokens"));
+            let inp = adjust_agy_input_tokens(raw_inp, cr, &drv);
+            let unc = inp.saturating_sub(cr.saturating_add(cw));
+            let out = val_nonneg_u64(u.get("outputTokens"));
+            let reas = val_nonneg_u64(u.get("reasoningTokens")).min(out);
+
+            let turn_model = u
+                .get("models")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .or_else(|| p.get("model").and_then(Value::as_str))
+                .or(latest_model.as_deref());
+
+            step_count = step_count.saturating_add(1);
+            uncached = uncached.saturating_add(unc);
+            cached = cached.saturating_add(cr);
+            cache_write = cache_write.saturating_add(cw);
+            output = output.saturating_add(out);
+            reasoning = reasoning.saturating_add(reas);
+
+            let priced = price_step(
+                catalog,
+                TokenUsageCounts {
+                    uncached: unc,
+                    cached: cr,
+                    cache_write: cw,
+                    output: out,
+                },
+                turn_model,
+                Some(&drv),
+            );
+            usd += priced.usd;
+            saved_usd += priced.saved_usd;
+        }
+
+        let last_part = &native_parts[native_parts.len() - 1];
+        let eff_driver = latest_turn_driver.or_else(|| Some(last_part.driver.clone()));
+
+        // AGY direct-match dedup refinement for latest turn cache rate (matching backend.cjs:3405-3414).
+        let mut effective_turn_cache_rate = raw_turn_cache_rate;
+        if eff_driver.as_deref() == Some("antigravity")
+            && let Some(u) = latest_turn_payload
+                .as_ref()
+                .and_then(|p| p.get("turnTokenUsage"))
+                .and_then(Value::as_object)
+            && u.get("usageStatus").and_then(Value::as_str) != Some("unavailable")
+            && let Some(inp) = u.get("inputTokens").and_then(val_finite_nonneg_u64)
+            && inp > 0
+            && let Some(cr) = u.get("cachedInputTokens").and_then(val_finite_nonneg_u64)
+        {
+            let native_prompt_sum: u64 =
+                last_part.summary.usage_steps.iter().map(|s| s.prompt).sum();
+            let native_cached_sum: u64 =
+                last_part.summary.usage_steps.iter().map(|s| s.cached).sum();
+            if native_prompt_sum > 0 {
+                let tol = 100.0_f64.max((native_prompt_sum as f64) * 0.02);
+                let direct_match = ((inp as f64) - (native_prompt_sum as f64)).abs() <= tol;
+                let doubled_match = ((inp as f64)
+                    - ((native_prompt_sum.saturating_add(native_cached_sum)) as f64))
+                    .abs()
+                    <= tol;
+                if direct_match && !doubled_match {
+                    effective_turn_cache_rate = Some((cr.min(inp) as f64) / (inp as f64));
+                }
+            }
+        }
+
+        let prompt_total = uncached.saturating_add(cached).saturating_add(cache_write);
+        let session_cache_rate = if prompt_total > 0 {
+            Some((cached as f64) / (prompt_total as f64))
+        } else {
+            None
+        };
+        let session_avg_tps = if total_decode_sec > 0.1 {
+            Some((total_decode_tok as f64) / total_decode_sec)
+        } else {
+            last_part.summary.tok_per_sec
+        };
+
+        let by_model_speed = merged_by_model
+            .into_iter()
+            .filter(|(_, b)| b.sec > 0.1)
+            .map(|(k, b)| (k, (((b.tok as f64) / b.sec) * 10.0).round() / 10.0))
+            .collect();
+
+        let ctx_info = eff_driver
+            .as_deref()
+            .and_then(|d| contexts_by_driver.get(d));
+        let context_used = ctx_info
+            .and_then(|c| c.used)
+            .or(last_part.summary.last_context_prompt);
+        let (context_max, context_max_source) = resolve_context_max(
+            ctx_info
+                .and_then(|c| c.max)
+                .or(last_part.summary.context_max),
+            if ctx_info.and_then(|c| c.max).is_some() {
+                Some("reported".to_owned())
+            } else {
+                last_part.summary.context_max_source.clone()
+            },
+            catalog,
+            latest_model.as_deref(),
+            eff_driver.as_deref(),
+        );
+
+        let _ = &last_part.native_id;
+
+        return Ok(SingleThreadTelemetry {
+            source: "native".to_owned(),
+            provider: eff_driver,
+            model: latest_model,
+            is_running,
+            turn_count: if turn_rows.is_empty() {
+                step_count
+            } else {
+                turn_rows.len() as u64
+            },
+            step_count,
+            uncached,
+            cached,
+            cache_write,
+            input: prompt_total,
+            output,
+            reasoning,
+            usd,
+            saved_usd,
+            session_cache_rate,
+            turn_cache_rate: effective_turn_cache_rate,
+            last_call_cache_rate: last_part.summary.last_step_cache_rate,
+            tok_per_sec: session_avg_tps,
+            last_decode_tps: last_part.summary.last_decode_tps,
+            e2e_tok_per_sec: last_part.summary.e2e_tok_per_sec,
+            by_model_speed,
+            context_used,
+            context_max,
+            context_max_source,
+        });
+    }
+
+    // Fallback via statev2.sqlite provider turns (`turnTokenUsage`).
+    let mut uncached = 0_u64;
+    let mut cached = 0_u64;
+    let mut cache_write = 0_u64;
+    let mut output = 0_u64;
+    let mut reasoning = 0_u64;
+    let mut usd = 0.0_f64;
+    let mut saved_usd = 0.0_f64;
+    let mut completed_steps = 0_u64;
+    let mut turn_dur_sec_sum = 0.0_f64;
+    let mut last_turn_tps: Option<f64> = None;
+    let mut seen_fallback_turn_ids: HashSet<String> = HashSet::new();
+
+    for tr in &turn_rows {
+        let payload = parse_json_opt(tr.payload_json.as_deref());
+        if let Some(tid) = extract_turn_dedup_id(tr, payload.as_ref())
+            && !seen_fallback_turn_ids.insert(tid)
+        {
+            continue;
+        }
+        let completed = tr.status.as_deref() == Some("completed") || tr.completed_at.is_some();
+        if completed {
+            completed_steps = completed_steps.saturating_add(1);
+        }
+        last_turn_tps = None;
+
+        let Some(p) = payload.as_ref() else {
+            continue;
+        };
+        let Some(u) = p.get("turnTokenUsage").and_then(Value::as_object) else {
+            continue;
+        };
+        if u.get("usageStatus").and_then(Value::as_str) == Some("unavailable") {
+            continue;
+        }
+        let Some(raw_inp) = u.get("inputTokens").and_then(val_finite_nonneg_u64) else {
+            continue;
+        };
+
+        let tr_driver = resolve_turn_driver(p, &provider_thread_driver_by_id)
+            .or_else(|| latest_driver.clone())
+            .unwrap_or_default();
+        if latest_model.is_none()
+            && let Some(m) = u
+                .get("models")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+        {
+            latest_model = Some(m.to_owned());
+        }
+
+        let cr = val_nonneg_u64(u.get("cachedInputTokens"));
+        let cw = val_nonneg_u64(u.get("cacheCreationTokens"));
+        let inp = adjust_agy_input_tokens(raw_inp, cr, &tr_driver);
+        let unc = inp.saturating_sub(cr.saturating_add(cw));
+        let out = val_nonneg_u64(u.get("outputTokens"));
+        let reas = val_nonneg_u64(u.get("reasoningTokens")).min(out);
+
+        uncached = uncached.saturating_add(unc);
+        cached = cached.saturating_add(cr);
+        cache_write = cache_write.saturating_add(cw);
+        output = output.saturating_add(out);
+        reasoning = reasoning.saturating_add(reas);
+
+        let priced = price_step(
+            catalog,
+            TokenUsageCounts {
+                uncached: unc,
+                cached: cr,
+                cache_write: cw,
+                output: out,
+            },
+            latest_model.as_deref(),
+            if tr_driver.is_empty() {
+                latest_driver.as_deref()
+            } else {
+                Some(&tr_driver)
+            },
+        );
+        usd += priced.usd;
+        saved_usd += priced.saved_usd;
+
+        let s_ms = tr
+            .started_at
+            .as_deref()
+            .or_else(|| p.get("startedAt").and_then(Value::as_str))
+            .and_then(parse_iso8601_ms);
+        let e_ms = tr
+            .completed_at
+            .as_deref()
+            .or_else(|| p.get("completedAt").and_then(Value::as_str))
+            .and_then(parse_iso8601_ms);
+        if let (Some(s), Some(e)) = (s_ms, e_ms)
+            && e > s
+        {
+            let dur_sec = (e - s) / 1_000.0;
+            turn_dur_sec_sum += dur_sec;
+            if completed && out >= 15 && dur_sec > 0.05 && (out as f64) / dur_sec <= 1_500.0 {
+                last_turn_tps = Some((out as f64) / dur_sec);
+            }
+        }
+    }
+
+    let prompt_total = uncached.saturating_add(cached).saturating_add(cache_write);
+    let session_cache_rate = if prompt_total > 0 {
+        Some((cached as f64) / (prompt_total as f64))
+    } else {
+        None
+    };
+    let tok_per_sec = if turn_dur_sec_sum > 0.2 && output > 0 {
+        Some((output as f64) / turn_dur_sec_sum.max(0.2))
+    } else {
+        None
+    };
+
+    let eff_driver = latest_turn_driver.or(latest_driver);
+    let ctx_info = eff_driver
+        .as_deref()
+        .and_then(|d| contexts_by_driver.get(d));
+    let (context_max, context_max_source) = resolve_context_max(
+        ctx_info.and_then(|c| c.max),
+        if ctx_info.and_then(|c| c.max).is_some() {
+            Some("reported".to_owned())
+        } else {
+            None
+        },
+        catalog,
+        latest_model.as_deref(),
+        eff_driver.as_deref(),
+    );
+
+    Ok(SingleThreadTelemetry {
+        source: "sqlite-fallback".to_owned(),
+        provider: eff_driver,
+        model: latest_model,
+        is_running,
+        turn_count: turn_rows.len() as u64,
+        step_count: completed_steps,
+        uncached,
+        cached,
+        cache_write,
+        input: prompt_total,
+        output,
+        reasoning,
+        usd,
+        saved_usd,
+        session_cache_rate,
+        turn_cache_rate: raw_turn_cache_rate,
+        last_call_cache_rate: None,
+        tok_per_sec,
+        last_decode_tps: last_turn_tps,
+        e2e_tok_per_sec: tok_per_sec,
+        by_model_speed: BTreeMap::new(),
+        context_used: ctx_info.and_then(|c| c.used),
+        context_max,
+        context_max_source,
+    })
+}
