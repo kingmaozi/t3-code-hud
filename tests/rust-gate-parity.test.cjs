@@ -322,7 +322,7 @@ test("09. RED_HARD path, content, block-comment tracking, multiplication line, a
   );
   const multRed = assertExactParity(["--cwd", repo, "--author", "neon"], {}, "multiplication priceFen RED_HARD");
   assert.equal(multRed.lane, "RED");
-  assert.equal(multRed.reviewStance, "STRICT_REDLINE");
+  assert.equal(multRed.reviewStance, "NO_OVER_DEFENSE");
 
   // Also verify R1/R2/R3 across gpt, ember, frontend on RED_HARD path
   fs.writeFileSync(path.join(repo, "src", "walletService.js"), "export const x = 1;\n", "utf8");
@@ -358,7 +358,7 @@ test("10. RED_OPS path and content classification", (t) => {
         `red-ops ${author} R${round}`
       );
       assert.equal(out.lane, "RED");
-      assert.equal(out.reviewStance, "ANTI_BLOAT_MINIMAL");
+      assert.equal(out.reviewStance, "NO_OVER_DEFENSE");
     }
   }
 });

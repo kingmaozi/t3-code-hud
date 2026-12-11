@@ -57,8 +57,6 @@ struct GateOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     consultant_trigger: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mandatory_p1_rules: Option<Vec<&'static str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     review_prompt_hints: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fusion: Option<FusionOutput>,
@@ -191,15 +189,15 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
     let review_prompt_hints = verdict.review_prompt_hints.filter(|h| !h.is_empty());
 
     let fusion_out = if fusion_ctx.active {
-        let is_gpt = parsed
+        let is_gpt_or_frontend = parsed
             .author
             .as_deref()
-            .is_some_and(classify::is_pure_gpt_author);
+            .is_some_and(classify::is_gpt_or_frontend_author);
         Some(FusionOutput {
             mode: "fusion",
             repo: fusion_ctx.repo.unwrap_or_default(),
             repo_class: fusion_ctx.repo_class.unwrap_or_default(),
-            advisor_first: fusion_ctx.can_dots_advisor && !is_gpt,
+            advisor_first: fusion_ctx.can_dots_advisor && !is_gpt_or_frontend,
             review_prioritized: verdict.reviewer == Some(fusion::DOTS_ASTRA_REVIEWER),
             fallback_reviewer: verdict.fallback_reviewer,
         })
@@ -233,7 +231,6 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
         fail_fast_rule: verdict.fail_fast_rule,
         re_review_note: verdict.re_review_note,
         consultant_trigger: verdict.consultant_trigger,
-        mandatory_p1_rules: verdict.mandatory_p1_rules,
         review_prompt_hints,
         fusion: fusion_out,
         file_count: info.files.len(),
