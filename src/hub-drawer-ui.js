@@ -1,11 +1,12 @@
-(() => {
+(function installT3Drawer(window, document, location, popoutRouter, popoutSnapshot) {
   "use strict";
-
+  const requestAnimationFrame = window.requestAnimationFrame?.bind(window) || globalThis.requestAnimationFrame;
+  const cancelAnimationFrame = window.cancelAnimationFrame?.bind(window) || globalThis.cancelAnimationFrame;
+  let getComputedStyle = window.getComputedStyle?.bind(window) || globalThis.getComputedStyle;
   window.__t3HubDrawerEmbedded = true;
   const previous = window.__t3SidecarHub, previousOptions = previous?.options || {};
-  let restored = previous?.snapshot?.() || null;
+  let restored = previous?.snapshot?.() || popoutSnapshot || null;
   try { previous?.destroy?.(); } catch {}
-
   window.__t3MountSidecarHub = function mountSidecarHub(opts = {}) {
     const existing = window.__t3SidecarHub;
     if (existing) { restored = existing.snapshot?.() || restored; try { existing.destroy?.(); } catch {} }
@@ -182,6 +183,7 @@
       };
     }
     const pluginHost = {
+      mountedFactory: id => mountedPlugins.has(id) ? pluginFactories.get(id) : null,
       register(id, factory) { if (disposed || typeof id !== "string" || !id.trim() || typeof factory !== "function") return null; const pid = id.trim(); if (mountedPlugins.has(pid)) pluginHost.unmount(pid); pluginFactories.set(pid, factory); return pluginHost.mount(pid); },
       mount(id) {
         if (disposed || typeof id !== "string" || !id.trim()) return null;
@@ -272,7 +274,7 @@
       lastRoute = routeKey(); lastBoardRoute = boardScopeRoute(); state.threadId = currentThreadId();
       if (window.__t3HudLastTaskRuntime) onTaskRuntimeEvent({ detail: window.__t3HudLastTaskRuntime });
       consumePendingPlugins(); syncOcclusion(); setOpen(state.open, false); refreshContext(); scheduleBoardPoll();
-      if (!opts.__testHarness) { restoreHudUpdateCache(); loadHudUpdateConfig(); scheduleHudUpdateCheck(); }
+      if (!opts.__testHarness && !popoutRouter) { restoreHudUpdateCache(); loadHudUpdateConfig(); scheduleHudUpdateCheck(); }
     }
 
     function activeDrawerApp() {
@@ -314,15 +316,15 @@
 
     function applyWidth() {
       if (!drawer) return;
-      const max = Math.min(1240, innerWidth * .94), width = Math.min(max, Math.max(Math.min(440, max), Number(state.width) || 880));
+      const max = Math.min(1240, (window.innerWidth ?? globalThis.innerWidth) * .94), width = Math.min(max, Math.max(Math.min(440, max), Number(state.width) || 880));
       drawer.style.setProperty("--hub-width", `${width}px`);
-      drawer.classList.toggle("is-compact", width < 720 && innerWidth >= 640); drawer.classList.toggle("is-wide", width >= 840);
+      drawer.classList.toggle("is-compact", width < 720 && (window.innerWidth ?? globalThis.innerWidth) >= 640); drawer.classList.toggle("is-wide", width >= 840);
       const sep = root.querySelector("#t3-hub-resize-handle");
       sep?.setAttribute("aria-valuenow", String(Math.round(width))); sep?.setAttribute("aria-valuemin", "440"); sep?.setAttribute("aria-valuemax", String(Math.round(max)));
     }
     function setWidth(w) { state.width = Math.min(1240, Math.max(440, Number(w) || 880)); storageSet("t3-hub-width", state.width); applyWidth(); renderChrome(); }
-    function startResize(e) { if (e.button !== 0 || innerWidth < 640) return; e.preventDefault(); resizeDrag = { pointerId: e.pointerId, x: e.clientX, width: drawer.getBoundingClientRect().width }; e.currentTarget.setPointerCapture?.(e.pointerId); }
-    function moveResize(e) { if (!resizeDrag || resizeDrag.pointerId !== e.pointerId) return; e.preventDefault(); state.width = Math.max(440, Math.min(1240, innerWidth * .94, resizeDrag.width + resizeDrag.x - e.clientX)); applyWidth(); }
+    function startResize(e) { if (e.button !== 0 || (window.innerWidth ?? globalThis.innerWidth) < 640) return; e.preventDefault(); resizeDrag = { pointerId: e.pointerId, x: e.clientX, width: drawer.getBoundingClientRect().width }; e.currentTarget.setPointerCapture?.(e.pointerId); }
+    function moveResize(e) { if (!resizeDrag || resizeDrag.pointerId !== e.pointerId) return; e.preventDefault(); state.width = Math.max(440, Math.min(1240, (window.innerWidth ?? globalThis.innerWidth) * .94, resizeDrag.width + resizeDrag.x - e.clientX)); applyWidth(); }
     function endResize(e) { if (!resizeDrag || resizeDrag.pointerId !== e.pointerId) return; e.currentTarget.releasePointerCapture?.(e.pointerId); resizeDrag = null; storageSet("t3-hub-width", state.width); renderChrome(); }
 
     const readStyle = (el) => (typeof getComputedStyle === "function" ? getComputedStyle(el) : null) || {};
@@ -352,17 +354,14 @@
     function findConversationTitleAnchor() {
       const expected = String(state.context?.threadTitle || state.context?.title || state.context?.thread?.title || "").trim();
       const okTitle = (el) => {
-        if (!el?.isConnected) return false;
+        if (!el || el.isConnected === false) return false;
         const text = String(el.textContent || "").trim(), rect = el.getBoundingClientRect?.();
         return Boolean(text && text.length < 240 && rect && rect.width > 0 && rect.top >= 0 && rect.top < 180 && !el.closest?.('#t3-sidecar-hub-root,[role="log"],[data-message-id],[data-message-role],[data-testid="chat-message"],[data-slot="message"],aside') && readStyle(el).visibility !== "hidden");
       };
       if (cachedTitleAnchor && okTitle(cachedTitleAnchor) && (!expected || String(cachedTitleAnchor.textContent || "").trim() === expected)) return cachedTitleAnchor;
       cachedTitleAnchor = null;
       const sel = '[data-testid*="thread-title" i],[data-testid*="conversation-title" i],[data-testid*="chat-title" i],[data-slot*="thread-title" i],[data-slot*="conversation-title" i],[aria-label*="Thread actions" i] :is(h1,h2,[role="heading"]),[data-testid*="thread-actions" i] :is(h1,h2,[role="heading"]),main header h1,main header h2,main header [role="heading"],main h1,main h2,main [role="heading"],header h1,header h2';
-      const candidates = [...document.querySelectorAll(sel)].filter((el) => {
-        const text = String(el.textContent || "").trim(), rect = el.getBoundingClientRect();
-        return text && text.length < 240 && rect.width > 0 && rect.top >= 0 && rect.top < 180 && !el.closest?.('#t3-sidecar-hub-root,[role="log"],[data-message-id],[data-message-role],[data-testid="chat-message"],[data-slot="message"],aside') && readStyle(el).visibility !== "hidden";
-      });
+      const candidates = [...document.querySelectorAll(sel)].filter(okTitle);
       let picked = expected ? candidates.find((el) => String(el.textContent || "").trim() === expected) || null : null;
       if (!picked) { const spec = (el) => /thread-title|conversation-title|chat-title/.test(`${el.getAttribute?.("data-testid") || ""} ${el.getAttribute?.("data-slot") || ""}`) ? 0 : 1; picked = candidates.sort((a, b) => spec(a) - spec(b) || a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0] || null; }
       cachedTitleAnchor = picked; return picked;
@@ -428,9 +427,9 @@
       if (refEntry?.rect) {
         const h = Math.round(refEntry.rect.height), appliedH = h >= 20 && h <= 34 ? h : 24, css = readStyle(refEntry.el), fs = parseFloat(css.fontSize), pl = parseFloat(css.paddingLeft), pr = parseFloat(css.paddingRight), delta = (refEntry.rect.height - appliedH) / 2, rawOffset = Math.round(surfaceRect.top - refEntry.rect.bottom + delta);
         matchedFloatingPill = { height: appliedH, offset: rawOffset >= 4 && rawOffset <= 48 ? rawOffset : 8, fontSize: Number.isFinite(fs) && fs >= 10 && fs <= 14 ? `${fs}px` : "", paddingLeft: Number.isFinite(pl) && pl >= 6 && pl <= 16 ? `${Math.round(pl)}px` : "", paddingRight: Number.isFinite(pr) && pr >= 6 && pr <= 16 ? `${Math.round(pr)}px` : "" };
-        applyPlanHandleMetrics(matchedFloatingPill); return `${Math.round(innerHeight - refEntry.rect.bottom + delta)}px`;
+        applyPlanHandleMetrics(matchedFloatingPill); return `${Math.round((window.innerHeight ?? globalThis.innerHeight) - refEntry.rect.bottom + delta)}px`;
       }
-      applyPlanHandleMetrics(matchedFloatingPill); return `${Math.round(innerHeight - surfaceRect.top + 8)}px`;
+      applyPlanHandleMetrics(matchedFloatingPill); return `${Math.round((window.innerHeight ?? globalThis.innerHeight) - surfaceRect.top + 8)}px`;
     }
     function dockPillsInPlanDock() { if (planHandle && planHandle.parentElement !== planDock) planDock.appendChild(planHandle); if (runtimePill && (runtimePill.parentElement !== planDock || planDock.lastElementChild !== runtimePill)) planDock.appendChild(runtimePill); }
     function resetPillsHidden(clearCachedRow) { if (clearCachedRow) cachedNativePillRow = null; dockPillsInPlanDock(); applyPlanHandleMetrics(null); if (planDock?.style) planDock.style.gap = ""; delete planHandle.dataset.avoided; if (runtimePill) delete runtimePill.dataset.avoided; planDock.hidden = true; planHandle.hidden = true; if (runtimePill) runtimePill.hidden = true; liveBoard.hidden = true; }
@@ -453,10 +452,10 @@
         dockPillsInPlanDock();
         const gap = 8, center = surfaceRect.left + surfaceRect.width / 2, allObs = findComposerTopObstructions(shell, surfaceRect, surface, editor);
         const scrollRef = allObs.find((o) => SCROLL_PILL_RE.test(`${o.el?.textContent || ""} ${o.el?.getAttribute?.("aria-label") || ""}`)) || null;
-        const bottom = syncFloatingPillMetrics(scrollRef, surfaceRect), dockBotY = innerHeight - parseFloat(bottom), dockTopY = dockBotY - (matchedFloatingPill?.height || 24), rowObs = allObs.filter((o) => o.rect.bottom > dockTopY + 2 && o.rect.top < dockBotY - 2);
+        const bottom = syncFloatingPillMetrics(scrollRef, surfaceRect), dockBotY = (window.innerHeight ?? globalThis.innerHeight) - parseFloat(bottom), dockTopY = dockBotY - (matchedFloatingPill?.height || 24), rowObs = allObs.filter((o) => o.rect.bottom > dockTopY + 2 && o.rect.top < dockBotY - 2);
         const measureW = (el, fallback) => { let w = el?.getBoundingClientRect?.().width || 0; if (w > 0 || !el) return w || fallback; const pH = planDock.hidden, pV = planDock.style?.visibility ?? "", eH = el.hidden, eV = el.style?.visibility ?? ""; try { if (planDock.style) planDock.style.visibility = "hidden"; if (el.style) el.style.visibility = "hidden"; planDock.hidden = false; el.hidden = false; w = el.getBoundingClientRect?.().width || 0; } finally { el.hidden = eH; planDock.hidden = pH; if (el.style) el.style.visibility = eV; if (planDock.style) planDock.style.visibility = pV; } return w || fallback; };
         const hW = showPlan ? measureW(planHandle, 112) : 0, rW = showRuntime ? measureW(runtimePill, 72) : 0, pillW = Math.max(showPlan ? 72 : 56, showPlan && showRuntime ? hW + rW + 6 : (hW || rW));
-        const minX = Math.max(8, Math.round(surfaceRect.left + 4)), rightEdge = Math.min(Math.round(innerWidth - 8), Math.round(surfaceRect.right - 4)), maxX = Math.max(minX, rightEdge - pillW);
+        const minX = Math.max(8, Math.round(surfaceRect.left + 4)), rightEdge = Math.min(Math.round((window.innerWidth ?? globalThis.innerWidth) - 8), Math.round(surfaceRect.right - 4)), maxX = Math.max(minX, rightEdge - pillW);
         const findHit = (x, w = pillW, list = rowObs) => list.find((o) => o.rect.right > x - gap && o.rect.left < x + w + gap)?.rect || null;
         const centerLeft = Math.round(center - pillW / 2), centerHits = rowObs.filter((o) => o.rect.right > centerLeft - gap && o.rect.left < centerLeft + pillW + gap).map((o) => o.rect);
         const setAvoid = (pSide, rSide = pSide) => { if (pSide) planHandle.dataset.avoided = pSide; else delete planHandle.dataset.avoided; if (runtimePill) { if (rSide) runtimePill.dataset.avoided = rSide; else delete runtimePill.dataset.avoided; } };
@@ -466,8 +465,8 @@
           let placed = null;
           for (let x = Math.min(maxX, Math.floor(Math.min(...centerHits.map((r) => r.left)) - pillW - gap)), g = 0; x >= minX && g < 12; g++) { const hit = findHit(x); if (!hit) { placed = { x, side: "left" }; break; } x = Math.min(x - 1, Math.floor(hit.left - pillW - gap)); }
           if (!placed) for (let x = Math.max(minX, Math.ceil(Math.max(...centerHits.map((r) => r.right)) + gap)), g = 0; x <= maxX && g < 12; g++) { const hit = findHit(x); if (!hit) { placed = { x, side: "right" }; break; } x = Math.max(x + 1, Math.ceil(hit.right + gap)); }
-          Object.assign(planDock.style, { left: `${placed ? placed.x : Math.max(8, Math.min(Math.max(8, Math.round(innerWidth - pillW - 8)), Math.max(minX, Math.min(maxX, centerLeft))))}px`, bottom, transform: "none", gap: "" }); setAvoid(placed?.side || "");
-        } else { const clampedCenter = Math.max(8, Math.min(Math.max(8, Math.round(innerWidth - pillW - 8)), centerLeft)); Object.assign(planDock.style, clampedCenter === centerLeft ? { left: `${Math.round(center)}px`, bottom, transform: "translateX(-50%)", gap: "" } : { left: `${clampedCenter}px`, bottom, transform: "none", gap: "" }); setAvoid(""); }
+          Object.assign(planDock.style, { left: `${placed ? placed.x : Math.max(8, Math.min(Math.max(8, Math.round((window.innerWidth ?? globalThis.innerWidth) - pillW - 8)), Math.max(minX, Math.min(maxX, centerLeft))))}px`, bottom, transform: "none", gap: "" }); setAvoid(placed?.side || "");
+        } else { const clampedCenter = Math.max(8, Math.min(Math.max(8, Math.round((window.innerWidth ?? globalThis.innerWidth) - pillW - 8)), centerLeft)); Object.assign(planDock.style, clampedCenter === centerLeft ? { left: `${Math.round(center)}px`, bottom, transform: "translateX(-50%)", gap: "" } : { left: `${clampedCenter}px`, bottom, transform: "none", gap: "" }); setAvoid(""); }
         planHandle.dataset.docked = "floating"; if (runtimePill) runtimePill.dataset.docked = "floating";
       }
       planHandle.style.WebkitAppRegion = "no-drag"; if (runtimePill) runtimePill.style.WebkitAppRegion = "no-drag"; return true;
@@ -475,9 +474,9 @@
     function positionPlanPopover() {
       if (!liveBoard || !planHandle || disposed) return;
       liveBoard.hidden = false;
-      const width = Math.min(360, Math.max(240, innerWidth - 24)); liveBoard.style.width = `${width}px`;
-      const anchor = planHandle.getBoundingClientRect(), left = Math.round(Math.max(8, Math.min(innerWidth - width - 8, anchor.left + anchor.width / 2 - width / 2)));
-      const spaceAbove = Math.max(0, anchor.top - 16), spaceBelow = Math.max(0, innerHeight - anchor.bottom - 16), flipDown = spaceAbove < 150 && spaceBelow > spaceAbove;
+      const width = Math.min(360, Math.max(240, (window.innerWidth ?? globalThis.innerWidth) - 24)); liveBoard.style.width = `${width}px`;
+      const anchor = planHandle.getBoundingClientRect(), left = Math.round(Math.max(8, Math.min((window.innerWidth ?? globalThis.innerWidth) - width - 8, anchor.left + anchor.width / 2 - width / 2)));
+      const spaceAbove = Math.max(0, anchor.top - 16), spaceBelow = Math.max(0, (window.innerHeight ?? globalThis.innerHeight) - anchor.bottom - 16), flipDown = spaceAbove < 150 && spaceBelow > spaceAbove;
       const maxHeight = Math.max(100, Math.min(380, flipDown ? spaceBelow : spaceAbove)); liveBoard.style.maxHeight = `${maxHeight}px`;
       const actualHeight = Math.min(maxHeight, Math.max(64, liveBoard.getBoundingClientRect?.().height || liveBoard.scrollHeight || 220));
       const top = flipDown ? Math.round(anchor.bottom + 8) : Math.max(8, Math.round(anchor.top - actualHeight - 8));
@@ -1183,7 +1182,7 @@
     }
 
     function findRouter() {
-      if (window.__TSR_ROUTER__) return window.__TSR_ROUTER__; if (cachedRouter) return cachedRouter;
+      if (popoutRouter || window.__TSR_ROUTER__) return popoutRouter || window.__TSR_ROUTER__; if (cachedRouter) return cachedRouter;
       if (Date.now() - routerProbeAt < 5000) return null; routerProbeAt = Date.now();
       try {
         const host = document.getElementById("root"), key = host && Object.keys(host).find((n) => n.startsWith("__reactContainer") || n.startsWith("__reactFiber"));
@@ -1398,7 +1397,7 @@
       const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
       const nativeDialog = [...document.querySelectorAll('[role="dialog"],[role="alertdialog"],dialog[open]')].some((el) => {
         if (root.contains(el) || !visible(el)) return false;
-        const r = el.getBoundingClientRect(); if (r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) return false;
+        const r = el.getBoundingClientRect(); if (r.right <= 0 || r.bottom <= 0 || r.left >= (window.innerWidth ?? globalThis.innerWidth) || r.top >= (window.innerHeight ?? globalThis.innerHeight)) return false;
         return el.getAttribute("aria-modal") === "true" || el.getAttribute("role") === "alertdialog" || el.matches?.(":modal") || surfaceRects.some((s) => overlaps(r, s));
       });
       root.classList.toggle("is-occluded", nativeDialog); if (planHandle) planHandle.classList.toggle("is-occluded", nativeDialog); if (runtimePill) runtimePill.classList.toggle("is-occluded", nativeDialog); if (planDock) planDock.classList.toggle("is-occluded", nativeDialog); if (nativeDialog) stopRuntimeTimer();
@@ -1472,6 +1471,7 @@
     function collectSnapshot() { const snap = { width: state.width, open: state.open, tab: state.tab, drafts }; for (const rec of mountedPlugins.values()) { try { const extra = rec.instance?.snapshot?.(); if (extra && typeof extra === "object") Object.assign(snap, extra); } catch {} } return snap; }
 
     const api = {
+      installThreadDrawer: popoutRouter ? null : installT3Drawer,
       options: opts, pluginHost, open: () => setOpen(true), close: () => setOpen(false), toggle: () => setOpen(!state.open),
       openSettings: (tab = "general") => setHubSettingsOpen(true, tab), refresh, selectTab: (tab) => switchTab(tab), snapshot: () => collectSnapshot(),
       destroy: () => {
@@ -1495,4 +1495,4 @@
     return api;
   };
   if (!window.__t3HubDrawerLoading && (typeof window.__t3HubRpc === "function" || window.__t3HudBridge)) window.__t3MountSidecarHub(previousOptions);
-})();
+})(window, document, typeof location === "undefined" ? window.location : location, null);

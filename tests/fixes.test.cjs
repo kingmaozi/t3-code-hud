@@ -212,14 +212,24 @@ describe("Scoped promoted thread routes", () => {
   });
   it("queries a legacy thread rather than the environment UUID or recent thread", () => {
     const db = new DatabaseSync(path.join(tmpUserdata, "statev2.sqlite"));
+    const environmentFile = path.join(tmpUserdata, "environment-id");
+    const previous = fs.existsSync(environmentFile) ? fs.readFileSync(environmentFile) : null;
     try {
       db.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?,?,?,?,?,?,?,?)").run("legacy-thread-42", "p1", "legacy", "muse", "2020-01-01T00:00:00Z", "{}", null, null);
       for (const env of [uuidEnv, "local", "remote%3Awest"]) for (const prefix of ["/", "/_t3_env_/"]) {
-        const result = backend.getThreadStats(`${prefix}${env}/legacy-thread-42`);
+        const route = `${prefix}${env}/legacy-thread-42`;
+        fs.rmSync(environmentFile, { force: true });
+        assert.deepEqual(backend.getThreadStats(route), { ok: false, remoteOnly: true });
+        fs.writeFileSync(environmentFile, "other-environment");
+        assert.deepEqual(backend.getThreadStats(route), { ok: false, remoteOnly: true });
+        fs.writeFileSync(environmentFile, decodeURIComponent(env));
+        const result = backend.getThreadStats(route);
         assert.equal(result.ok, true, JSON.stringify(result));
         assert.equal(result.threadId, "legacy-thread-42");
       }
     } finally {
+      if (previous) fs.writeFileSync(environmentFile, previous);
+      else fs.rmSync(environmentFile, { force: true });
       db.prepare("DELETE FROM orchestration_v2_projection_threads WHERE thread_id = ?").run("legacy-thread-42");
       db.close();
     }

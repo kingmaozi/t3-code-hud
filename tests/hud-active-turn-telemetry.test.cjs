@@ -1474,3 +1474,116 @@ test("R41: unattributed 2-element toolIntervals [[start, end]] are NOT subtracte
     assert.equal(res.speed.lastDecodeTps, 10, `${label}: unattributed 2-element toolIntervals must not inflate 10 tok/s to 50 tok/s`);
   }
 });
+
+function contextFixture() {
+  const thread = { id: "thread:context-016", activeProviderThreadId: "pt", modelSelection: { provider: "opencode", model: "fixture" } };
+  const providerThreads = [{ id: "pt", driver: "opencode", contextUsage: null }];
+  const runs = [{ id: "r1", status: "completed" }, { id: "r2", status: "rolled_back" }];
+  const attempts = runs.map(({ id }, i) => ({ runId: id, id: "a" + i }));
+  const providerTurns = [12100, 78200].map((usedTokens, i) => ({
+    id: "turn" + i, status: "completed", providerThreadId: "pt", driver: "opencode", runAttemptId: attempts[i].id,
+    startedAt: `2026-12-12T10:0${i}:00Z`, completedAt: `2026-12-12T10:0${i}:10Z`,
+    tokenUsage: { usedTokens, maxTokens: 200000, updatedAt: `2026-12-12T10:0${i}:10Z` },
+    turnTokenUsage: { inputTokens: usedTokens - 100, outputTokens: 100, cachedInputTokens: 0 },
+  }));
+  return { thread, providerThreads, runs, attempts, providerTurns, turnItems: [] };
+}
+
+test("0.1.16: rewind affects only context, including rewind to start and later live steps", () => {
+  const p = contextFixture();
+  const prices = [backend.priceRemoteProjection, projectionFallback()];
+  const check = (expected) => {
+    for (const price of prices) {
+      const stats = price(regressionProjection(p));
+      assert.equal(stats.tokens.contextUsed, expected);
+      assert.equal(stats.tokens.contextCleared, expected == null);
+      assert.equal(stats.tokens.contextUpdatedMs, Date.parse(p.providerTurns[1].tokenUsage.updatedAt));
+      assert.equal(stats.tokens.mainTotal, 90300);
+    }
+  };
+  check(12100);
+  p.runs[0].status = "rolled_back";
+  check(null);
+  p.runs[1].status = "running";
+  check(78200);
+  p.providerTurns[1].tokenUsage.usedTokens = 0;
+  check(0);
+});
+
+test("0.1.16: stale live reports cannot resurrect a discarded turn or an unknown compaction", () => {
+  const p = contextFixture();
+  const live = { providerInstanceId: "opencode", contextWindow: { ...p.providerTurns[1].tokenUsage } };
+  const compute = vm.runInNewContext(rendererSource.match(/  function computeQuotaAndContext\([\s\S]*?\n  \}/)[0] +
+    "\ncomputeQuotaAndContext", { readLiveT3State: () => ({ usage: live, selectedProvider: "opencode" }) });
+  const read = () => compute(backend.priceRemoteProjection(regressionProjection(p))).ctxUsed;
+  assert.equal(read(), 12100);
+  p.runs[0].status = "rolled_back";
+  assert.equal(read(), null);
+  live.contextWindow.updatedAt = "2026-12-12T10:02:00Z";
+  live.contextWindow.usedTokens = 400;
+  assert.equal(read(), 400);
+  p.turnItems.push({type:"compaction",status:"completed",completedAt:"2026-12-12T10:03:00Z"});
+  assert.equal(read(), null);
+  live.contextWindow.updatedAt = "2026-12-12T10:04:00Z";
+  live.contextWindow.usedTokens = 0;
+  assert.equal(read(), 0);
+  live.providerInstanceId = "codex";
+  assert.equal(read(), null);
+});
+
+test("0.1.16: in-progress tokenUsage, same-driver siblings, and newer compaction", () => {
+  const p = contextFixture();
+  p.runs[1].status = "running";
+  Object.assign(p.providerTurns[1], { status: "running", completedAt: null, turnTokenUsage: null });
+  p.providerThreads.push({id:"retired",driver:"opencode",contextUsage:{usedTokens:199999}});
+  p.providerTurns.push({...p.providerTurns[1],providerThreadId:"retired",tokenUsage:{usedTokens:177777,updatedAt:"2026-12-12T11:00:00Z"}});
+  for (const price of [backend.priceRemoteProjection, projectionFallback()]) {
+    assert.equal(price(regressionProjection(p)).tokens.contextUsed,78200);
+  }
+  p.turnItems.push({type:"compaction",providerThreadId:"pt",status:"completed",completedAt:"2026-12-12T10:02:00Z",afterTokenCount:5300});
+  assert.equal(regressionProjection(p).contextUsage.usedTokens,5300);
+  p.turnItems[0].runId = "r1";
+  p.runs[0].status = "rolled_back";
+  assert.equal(regressionProjection(p).contextUsage.usedTokens,78200);
+});
+
+test("0.1.16: SQLite uses kept attempts for context, bills all usage, rejects foreign environments", () => {
+  const p = contextFixture(), id = p.thread.id, db = regressionDb(id, "opencode");
+  db.prepare("UPDATE orchestration_v2_projection_threads SET payload_json=?").run(JSON.stringify(p.thread));
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_runs (run_id TEXT,thread_id TEXT,status TEXT) STRICT;
+    CREATE TABLE orchestration_v2_projection_run_attempts (attempt_id TEXT,thread_id TEXT,run_id TEXT) STRICT;
+    ALTER TABLE orchestration_v2_projection_provider_turns ADD COLUMN run_attempt_id TEXT;
+    ALTER TABLE orchestration_v2_projection_provider_turns ADD COLUMN provider_thread_id TEXT;
+    ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN type TEXT;
+    ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN status TEXT;
+    ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN run_id TEXT;
+    ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN provider_thread_id TEXT;
+  `);
+  db.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES(?,?,?,?,?)").run("pt",id,"opencode","2026-12-12T10:02:00Z",'{"contextUsage":null}');
+  for(const [i,t] of p.providerTurns.entries()) {
+    db.prepare("INSERT INTO orchestration_v2_projection_runs VALUES(?,?,?)").run(p.runs[i].id,id,p.runs[i].status);
+    db.prepare("INSERT INTO orchestration_v2_projection_run_attempts VALUES(?,?,?)").run(p.attempts[i].id,id,p.runs[i].id);
+    db.prepare("INSERT INTO orchestration_v2_projection_provider_turns VALUES(?,?,?,?,?,?,?,?,?)").run(t.id,id,i,t.status,t.startedAt,t.completedAt,JSON.stringify({driver:t.driver,tokenUsage:t.tokenUsage,turnTokenUsage:t.turnTokenUsage}),t.runAttemptId,"pt");
+  }
+  const envFile = path.join(process.env.T3CODE_HOME,"environment-id");
+  try {
+    fs.writeFileSync(envFile,"11111111-1111-4111-8111-111111111111");
+    const stats = backend.getThreadStats(id);
+    assert.equal(stats.tokens.contextUsed,12100);
+    assert.equal(stats.tokens.contextUpdatedMs,Date.parse(p.providerTurns[1].tokenUsage.updatedAt));
+    assert.equal(stats.tokens.mainTotal,90300);
+    assert.equal(backend.getThreadStats("/_t3_env_/22222222-2222-4222-8222-222222222222/thread%3Acontext-016").ok,false);
+    db.exec("UPDATE orchestration_v2_projection_runs SET status='rolled_back'");
+    const cleared = backend.getThreadStats(id).tokens;
+    assert.equal(cleared.contextUsed,null);
+    assert.equal(cleared.contextCleared,true);
+    db.exec("UPDATE orchestration_v2_projection_runs SET status='running' WHERE run_id='r2'");
+    assert.equal(backend.getThreadStats(id).tokens.contextUsed,78200);
+    const compact = db.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,?,?,'compaction','completed',?,?)");
+    compact.run(id,"2026-12-12T10:02:00Z",'{"afterTokenCount":5300}',"r2","pt");
+    compact.run(id,"2026-12-12T10:03:00Z",'{"afterTokenCount":7500}',"r1","pt");
+    compact.run(id,"2026-12-12T10:04:00Z",'{"afterTokenCount":8010}',"r2","sibling");
+    assert.equal(backend.getThreadStats(id).tokens.contextUsed,5300);
+  } finally { db.close(); fs.unlinkSync(envFile); }
+});

@@ -4,6 +4,8 @@
 //! Strictly opens every SQLite database with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
 //! Missing databases gracefully yield empty snapshots and never create or mutate any database file.
 
+mod context;
+
 use crate::jsonl_tail::{
     IncrementalJsonlTailer, JsonlFormat, ModelDecodeBucket, UsageStepSample, UsageSummary,
     parse_iso8601_ms,
@@ -1320,6 +1322,7 @@ struct ProviderThreadRow {
 
 #[derive(Debug)]
 struct ProviderTurnRow {
+    attempt_id: Option<String>,
     provider_turn_id: Option<String>,
     provider_thread_id: Option<String>,
     provider_session_id: Option<String>,
@@ -1476,9 +1479,24 @@ fn aggregate_single_thread(
         }
     }
 
+    let mut window = context::Window::new(conn, thread_id)?;
     // Also harvest AGY conversation IDs directly from provider_turns (deduplicated via BTreeMap).
     for tr in &turn_rows {
         let payload = parse_json_opt(tr.payload_json.as_deref());
+        let pt = extract_turn_provider_thread_id(tr, payload.as_ref());
+        let driver = payload
+            .as_ref()
+            .and_then(|p| resolve_turn_driver(p, &provider_thread_driver_by_id));
+        let driver = pt
+            .and_then(|id| provider_thread_driver_by_id.get(id).map(String::as_str))
+            .or(driver.as_deref());
+        if active_provider_thread_id.is_none_or(|active| pt == Some(active))
+            && fallback_provider.is_none_or(|expected| {
+                driver.map_or(active_provider_thread_id.is_some(), |d| expected == d)
+            })
+        {
+            window.observe(tr.attempt_id.as_deref(), payload.as_ref());
+        }
         let turn_ref = payload.as_ref().and_then(|p| p.get("nativeTurnRef"));
         if turn_ref
             .and_then(|r| r.get("driver"))
@@ -1499,6 +1517,13 @@ fn aggregate_single_thread(
             known_native_sessions.insert(("antigravity".to_owned(), cid.to_owned()));
         }
     }
+
+    window.compact(
+        conn,
+        thread_id,
+        active_provider_thread_id,
+        fallback_provider.and_then(|d| contexts_by_driver.get(d)),
+    )?;
 
     // Determine latest turn active status and driver.
     let latest_turn = turn_rows.last();
@@ -1807,7 +1832,7 @@ fn aggregate_single_thread(
 
         let _ = &last_part.native_id;
 
-        return Ok(SingleThreadTelemetry {
+        let mut telemetry = SingleThreadTelemetry {
             source: "native".to_owned(),
             provider: eff_driver,
             model: latest_model,
@@ -1836,7 +1861,9 @@ fn aggregate_single_thread(
             context_used,
             context_max,
             context_max_source,
-        });
+        };
+        window.apply(&mut telemetry);
+        return Ok(telemetry);
     }
 
     // Fallback via statev2.sqlite provider turns (`turnTokenUsage`).
@@ -1971,7 +1998,7 @@ fn aggregate_single_thread(
         eff_driver.as_deref(),
     );
 
-    Ok(SingleThreadTelemetry {
+    let mut telemetry = SingleThreadTelemetry {
         source: "sqlite-fallback".to_owned(),
         provider: eff_driver,
         model: latest_model,
@@ -1996,7 +2023,9 @@ fn aggregate_single_thread(
         context_used: ctx_info.and_then(|c| c.used),
         context_max,
         context_max_source,
-    })
+    };
+    window.apply(&mut telemetry);
+    Ok(telemetry)
 }
 
 fn adjust_agy_input_tokens(raw_input: u64, cached_read: u64, driver: &str) -> u64 {
@@ -2251,8 +2280,13 @@ fn load_provider_turns(conn: &Connection, thread_id: &str) -> T3Result<Vec<Provi
     } else {
         "NULL AS payload_json"
     };
+    let attempt_expr = if cols.contains("run_attempt_id") {
+        "run_attempt_id"
+    } else {
+        "NULL"
+    };
     let sql = format!(
-        "SELECT {turn_id_expr}, {pt_id_expr}, {ps_id_expr}, {status_expr}, {started_expr}, {completed_expr}, {payload_expr} \
+        "SELECT {turn_id_expr}, {pt_id_expr}, {ps_id_expr}, {status_expr}, {started_expr}, {completed_expr}, {payload_expr}, {attempt_expr} \
          FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1 ORDER BY rowid ASC"
     );
     let mut stmt = match conn.prepare_cached(&sql) {
@@ -2269,6 +2303,7 @@ fn load_provider_turns(conn: &Connection, thread_id: &str) -> T3Result<Vec<Provi
         .map_err(|err| T3Error::Sqlite(err.to_string()))?
     {
         out.push(ProviderTurnRow {
+            attempt_id: row.get(7).ok(),
             provider_turn_id: row.get(0).ok(),
             provider_thread_id: row.get(1).ok(),
             provider_session_id: row.get(2).ok(),
@@ -2949,7 +2984,7 @@ mod tests {
     use crate::protobuf::{encode_bytes_field, encode_varint_field};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn unique_temp_dir(label: &str) -> PathBuf {
+    pub(super) fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());

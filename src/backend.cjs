@@ -2838,6 +2838,67 @@ function normalizeT3RouteHint(hint) {
   return route.split(/[?#]/, 1)[0];
 }
 
+// A turn's tokenUsage measures the current window. turnTokenUsage is accounting
+// history and must survive a rewind, including the turns no longer in the chat.
+function projectedContext(db, threadId, activeId, turns, provider, providerRows) {
+  const owner = providerRows.find(row => row.provider_thread_id === activeId);
+  const info = safeJsonParse(owner?.payload_json);
+  const driver = normalizeEffectiveDriver(owner?.driver, info?.providerInstanceId);
+  if (provider && driver && !driversMatchForAttribution(driver, provider)) return null;
+  let discarded = new Set();
+  try {
+    discarded = new Set(db.prepare(`
+      SELECT a.attempt_id FROM orchestration_v2_projection_runs r
+      JOIN orchestration_v2_projection_run_attempts a ON a.run_id=r.run_id AND a.thread_id=r.thread_id
+      WHERE r.thread_id=? AND r.status='rolled_back'`).all(threadId).map(row => row.attempt_id));
+  } catch (err) { if (!isMissingSchemaError(err)) throw err; }
+  let usage = null, stamp = -Infinity, rewound = false, discardedMs = -Infinity;
+  for (const {row, payload: turn} of turns) {
+    const pt = row.provider_thread_id ?? turn?.providerThreadId;
+    if (activeId && pt !== activeId) continue;
+    const turnDriver = turn?.nativeTurnRef?.driver || turn?.driver || driver;
+    if (provider && (turnDriver ? !driversMatchForAttribution(turnDriver, provider) : !activeId)) continue;
+    const report = turn?.tokenUsage, ms = Date.parse(report?.updatedAt);
+    if (discarded.has(row.run_attempt_id ?? turn?.runAttemptId)) {
+      rewound = true;
+      if (Number.isFinite(ms)) discardedMs = Math.max(discardedMs, ms);
+      continue;
+    }
+    if (Number.isFinite(ms) && ms >= stamp && Number.isSafeInteger(report.usedTokens) && report.usedTokens >= 0) {
+      usage = report;
+      stamp = ms;
+    }
+  }
+  if (!usage && info?.contextUsage && !rewound) stamp = Date.parse(owner.updated_at) || -Infinity;
+  try {
+    const cols = getTableColumns(db, "orchestration_v2_projection_turn_items");
+    if (["type", "status", "run_id", "provider_thread_id", "updated_at", "payload_json"].every(c => cols?.has(c))) {
+      const compactions = db.prepare(`SELECT i.payload_json,i.updated_at FROM orchestration_v2_projection_turn_items i
+        LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id=i.thread_id AND r.run_id=i.run_id
+        WHERE i.thread_id=? AND i.type='compaction' AND i.status='completed' AND r.status IS NOT 'rolled_back'
+          AND (i.provider_thread_id IS NULL OR i.provider_thread_id=?)`).all(threadId, activeId || null);
+      for (const compact of compactions) {
+        const item = safeJsonParse(compact.payload_json);
+        const ms = Date.parse(item?.completedAt || compact.updated_at);
+        if (item && ms > stamp) {
+          usage = { usedTokens: item.afterTokenCount, maxTokens: usage?.maxTokens };
+          stamp = ms;
+        }
+      }
+    }
+  } catch (err) { if (!isMissingSchemaError(err)) throw err; }
+  if (!usage && !rewound) return null;
+  // A live report from the discarded turn must not undo the rewind.
+  stamp = Math.max(stamp, discardedMs);
+  const contextUsed = Number.isSafeInteger(usage?.usedTokens) && usage.usedTokens >= 0 ? usage.usedTokens : null;
+  return {
+    contextUsed,
+    contextCleared: contextUsed == null,
+    contextUpdatedMs: Number.isFinite(stamp) ? stamp : null,
+    ...(usage?.maxTokens > 0 ? { contextMax: usage.maxTokens, contextMaxSource: "reported" } : {}),
+  };
+}
+
 function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackProvider, activeProviderThreadId) {
   const pThreadRows = db
     .prepare(
@@ -2849,7 +2910,7 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
   const turnCols = getTableColumns(db, "orchestration_v2_projection_provider_turns");
   if (turnCols && turnCols.has("thread_id")) {
     const sel = ["rowid AS row_order"];
-    for (const c of ["provider_turn_id", "ordinal", "status", "started_at", "completed_at", "payload_json"]) {
+    for (const c of ["provider_turn_id", "provider_thread_id", "run_attempt_id", "ordinal", "status", "started_at", "completed_at", "payload_json"]) {
       if (turnCols.has(c)) sel.push(c);
     }
     try {
@@ -2937,7 +2998,12 @@ function aggregateSingleThreadTelemetry(db, threadId, fallbackModel, fallbackPro
     contextMax = current?.max ?? null;
     contextMaxSource = contextMax != null ? "reported" : null;
   }
-  const currentProviderTelemetry = (telemetry) => {
+  const currentProviderTelemetry = (result) => {
+    const telemetry = normalizeCurrentProvider(result);
+    const context = projectedContext(db, threadId, activeProviderThreadId, turnEvidence, telemetry.provider, pThreadRows);
+    return context ? { ...telemetry, ...context } : telemetry;
+  };
+  const normalizeCurrentProvider = (telemetry) => {
     if (!providerChanged && (!fallbackProvider || driversMatchForAttribution(telemetry.provider, fallbackProvider))) return telemetry;
     return { ...telemetry, provider: fallbackProvider, model: fallbackModel || null,
       isRunning: false, turnCacheRate: null, lastTurnCacheRate: null, prevTurnCacheRate: null, lastCallCacheRate: null,
@@ -4053,6 +4119,15 @@ function getThreadStats(threadHint) {
   if (parsedHint === "__NEW__") {
     return { ok: false, nonThreadRoute: "new" };
   }
+  // Match the DB's own environment, including legacy non-UUID Connect aliases.
+  const routeEnv = extractRouteEnvironmentId(threadHint) || parseDraftProjectRoute(threadHint).environmentId;
+  if (routeEnv) {
+    let local = "";
+    try {
+      local = readRegularFileNoFollow(path.join(path.dirname(DB_PATH), "environment-id"), { maxBytes: 128 }).trim();
+    } catch { /* A scoped route without a verified binding cannot use this DB. */ }
+    if (!local || routeEnv.toLowerCase() !== local.toLowerCase()) return { ok: false, remoteOnly: true };
+  }
 
   let db;
   try {
@@ -4364,6 +4439,8 @@ function getThreadStats(threadHint) {
         subagentTokens,
         total: mainTotal + subagentTokens,
         contextUsed: mainTel.contextUsed,
+        contextCleared: mainTel.contextCleared,
+        contextUpdatedMs: mainTel.contextUpdatedMs,
         contextMax: resolvedContextMax,
         contextMaxSource: resolvedContextMaxSource,
       },
@@ -4600,7 +4677,7 @@ function priceRemoteProjection(payload) {
   const effModel = providerSwitched ? (payload.model || null) : (lastTurnModel || payload.model || null);
   const effectiveLastPrompt = providerSwitched ? null : lastPromptTotal;
   const effectiveTurnCacheRate = providerSwitched ? null : turnCacheRate;
-  let contextUsed = payload.contextUsage?.usedTokens ?? effectiveLastPrompt;
+  let contextUsed = payload.contextUsage?.usedTokens ?? (payload.contextCleared ? null : effectiveLastPrompt);
   if (effDriver === "antigravity" && payload.contextUsage?.usedTokens > 0) {
     // T3's acpPerTurnPromptUsage counts promptTokenCount + cachedContentTokenCount,
     // but Gemini's promptTokenCount already includes cachedContentTokenCount.
@@ -4736,6 +4813,8 @@ function priceRemoteProjection(payload) {
       subagentTokens: 0,
       total: promptTotal + outputOut,
       contextUsed: contextUsed ?? null,
+      contextCleared: payload.contextCleared,
+      contextUpdatedMs: payload.contextUpdatedMs,
       contextMax: contextMax ?? null,
         contextMaxSource,
     },
@@ -7681,9 +7760,9 @@ function getConfig() {
     }
     const langUpdatedAt = Number(parsed?.langUpdatedAt);
     if (Number.isFinite(langUpdatedAt) && langUpdatedAt > 0) out.langUpdatedAt = Math.round(langUpdatedAt);
-    return { ok: true, ...out, fallbackModelRateRules: getFallbackModelRateRules() };
+    return { ok: true, ...out, t3EnvironmentId: readHudLocalEnvironmentId(), fallbackModelRateRules: getFallbackModelRateRules() };
   } catch {
-    return { ok: true, defaultLang: "zh", fallbackModelRateRules: getFallbackModelRateRules() };
+    return { ok: true, defaultLang: "zh", t3EnvironmentId: readHudLocalEnvironmentId(), fallbackModelRateRules: getFallbackModelRateRules() };
   }
 }
 
