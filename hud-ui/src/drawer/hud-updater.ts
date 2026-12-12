@@ -11,7 +11,7 @@ import type {
 const HUD_UPDATE_STABLE_RE = /^(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})$/;
 const HUD_UPDATE_RELEASE_URL_RE = /^https:\/\/github\.com\/kingmaozi\/t3-code-hud\/releases(?:\/|$)/;
 const HUD_UPDATE_DEFAULT_RELEASES_URL = "https://github.com/kingmaozi/t3-code-hud/releases";
-const HUD_UPDATE_MANUAL_CMD = "git pull && bash ./install.sh";
+const HUD_UPDATE_MANUAL_CMD = "git pull --ff-only && cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli && bash ./install.sh";
 const HUD_UPDATE_BG_CHECK_KEY = "t3-hub-update-bg-check-v1";
 const HUD_UPDATE_BG_DELAY_MS = 15000;
 const HUD_UPDATE_BG_INTERVAL_MS = 21600000;

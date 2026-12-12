@@ -51,19 +51,23 @@
 
 ---
 
-## 一键安装
+## 从 v1.4.1 或 v1.5.0 升级（Apple Silicon）
+
+校验 v1.5.1 完整升级包的 SHA-256，解压后进入包目录。等任务完成并退出 T3 后再应用或回滚。仅重载界面无法替换原生程序和已加载的宿主模块。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kingmaozi/t3-code-hud/main/install.sh | bash
+node scripts/upgrade-hud.cjs --check
+node scripts/upgrade-hud.cjs --apply
 ```
 
-Hub 记忆可选。关闭标题旁的 Agent 记忆开关后，可以继续使用自己已接入的 PowerContext MCP 或 CLI。Hub 自带的记忆 MCP 和 CLI 需要支持 `node:sqlite` 的 Node.js。
+需要恢复时，在同一目录执行 `node scripts/upgrade-hud.cjs --rollback`。升级保留项目记忆与设置。新建会话后可使用新版 Rust MCP 进程。
 
-或克隆安装：
+## 从源码安装
 
 ```bash
-git clone https://github.com/kingmaozi/t3-code-hud.git
+git clone --branch v1.5.1 https://github.com/kingmaozi/t3-code-hud.git
 cd t3-code-hud
+cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli
 ./install.sh
 ```
 
@@ -82,7 +86,7 @@ t3-hud restart
 ```bash
 t3-hud start     # 启动挂载 HUD 的 T3（已有原版运行时保留任务，不自动重启）
 t3-hud restart   # 优雅重启并重新挂载
-t3-hud reload    # 零重启热更新 UI 与后端逻辑
+t3-hud reload    # 在兼容的宿主内刷新界面并重新连接守护进程
 t3-hud status    # PID + 挂载状态 + 语言配置
 t3-hud lang zh   # 中文
 t3-hud lang en   # English

@@ -263,7 +263,7 @@ async function confirmReady() {
 function launchCdpHost(cdpUrl) {
   const runtime = resolveHostNodeRuntime();
   if (!runtime || !runtime.bin) {
-    console.error("[t3-hud] No capable Node runtime available for CDP host (requires node:sqlite and WebSocket)");
+    console.error("[t3-hud] No capable Node runtime available for CDP host (requires fetch and WebSocket)");
     finish(1, "no_capable_node_runtime");
     return;
   }

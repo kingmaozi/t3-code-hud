@@ -46,17 +46,21 @@
 
 ---
 
-## ワンラインインストール
+## アップグレード（Apple Silicon）
+
+v1.5.1 の完全版パッケージの SHA-256 を確認します。タスクの終了を待って T3 を閉じ、展開したディレクトリで実行してください。元に戻すには同じ場所で `node scripts/upgrade-hud.cjs --rollback` を実行します。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kingmaozi/t3-code-hud/main/install.sh | bash
+node scripts/upgrade-hud.cjs --check
+node scripts/upgrade-hud.cjs --apply
 ```
 
 またはクローンインストール：
 
 ```bash
-git clone https://github.com/kingmaozi/t3-code-hud.git
+git clone --branch v1.5.1 https://github.com/kingmaozi/t3-code-hud.git
 cd t3-code-hud
+cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli
 ./install.sh
 ```
 
@@ -75,7 +79,7 @@ t3-hud restart
 ```bash
 t3-hud start     # HUD 付きで T3 を起動（純正起動中はシームレスに再起動）
 t3-hud restart   # 優雅に再起動して HUD を再マウント
-t3-hud reload    # 再起動なしで UI＋バックエンドをホットリロード
+t3-hud reload    # UI を再読み込みしてデーモンに再接続
 t3-hud status    # PID＋マウント状態＋言語設定
 t3-hud lang zh   # 中国語
 t3-hud lang en   # English

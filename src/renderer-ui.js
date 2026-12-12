@@ -1,7 +1,13 @@
+(function mountT3Hud(window, document, history, popoutScope) {
+  "use strict";
+  const requestAnimationFrame = window.requestAnimationFrame?.bind(window) || globalThis.requestAnimationFrame;
+  const cancelAnimationFrame = window.cancelAnimationFrame?.bind(window) || globalThis.cancelAnimationFrame;
+  let getComputedStyle = window.getComputedStyle?.bind(window) || globalThis.getComputedStyle;
 "use strict";
 (() => {
   // src/renderer/ws-rpc.ts
   (function installT3HudWsRpc() {
+    if (typeof popoutScope !== "undefined" && popoutScope) return;
     if (window.__t3HudWsRpcState?.version === 4) return;
     let NativeWS = window.WebSocket;
     while (typeof NativeWS === "function" && Object.prototype.hasOwnProperty.call(NativeWS, "__t3HudTracked")) {
@@ -180,13 +186,15 @@
       })
     };
   })();
+  var previousDrawers;
   if (typeof window.__t3HudCleanup === "function") {
     try {
-      window.__t3HudCleanup();
+      const snapshots = window.__t3HudCleanup();
+      if (snapshots instanceof WeakMap) previousDrawers = snapshots;
     } catch {
     }
   }
-  if (!document.getElementById("root")) return;
+  if (!popoutScope && !document.getElementById("root")) return;
   var disposed = false;
   var hudInstanceId = `hud-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   window.__t3HudActiveInstanceId = hudInstanceId;
@@ -207,6 +215,7 @@
     return null;
   }
   function findTanStackRouter() {
+    if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.router;
     try {
       if (window.__TSR_ROUTER__) {
         cachedRouter = window.__TSR_ROUTER__;
@@ -222,7 +231,8 @@
         (k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber")
       );
       if (!fk) return null;
-      const stack = [rootEl[fk]];
+      const entry = rootEl[fk];
+      const stack = [entry?.stateNode?.current || entry];
       const seen = new Set();
       let visited = 0;
       while (stack.length && visited < 400) {
@@ -235,7 +245,7 @@
           cachedRouter = p.router;
           return cachedRouter;
         }
-        if (f.child) stack.push(f.child);
+        if (f.child && !p?.popout?.threadRef) stack.push(f.child);
         if (f.sibling) stack.push(f.sibling);
       }
     } catch {
@@ -330,7 +340,7 @@
     } catch {
     }
     try {
-      const rootEl = document.getElementById("root");
+      const rootEl = getHudReactRoot();
       const key = rootEl && Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
       let entry = key && rootEl ? rootEl[key] : null;
       const ancestors = new Set();
@@ -346,6 +356,10 @@
         const f = stack.pop();
         if (!f || seen.has(f)) continue;
         seen.add(f);
+        if (f.memoizedProps?.popout?.threadRef) {
+          if (f.sibling) stack.push(f.sibling);
+          continue;
+        }
         const route = routeFromState(f.memoizedProps) || routeFromState(f.pendingProps);
         if (route) return route;
         let hook = f.memoizedState;
@@ -436,21 +450,20 @@
       if (la === lb) return true;
       return la === "acpregistry" && lb.startsWith("acpregistry_") || lb === "acpregistry" && la.startsWith("acpregistry_");
     };
-    let lastUsage = null;
-    let driverUsage = null;
+    const activeId = thread?.activeProviderThreadId;
+    const owner = activeId ? ctxList.find((pt) => pt?.id === activeId) : void 0;
+    const threadDriver = (pt) => normalizeProjDriver(pt?.driver || pt?.providerThreadRef?.driver, pt?.providerInstanceId || pt?.provider);
+    const validCount = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+    const contextStamp = (value) => {
+      const ms = toEpochMs(value);
+      return Number.isFinite(ms) ? ms : null;
+    };
+    let contextUsage = null;
     for (const pt of ctxList) {
-      if (!pt || !pt.contextUsage) continue;
-      const ptRef = pt.providerThreadRef;
-      const drv = normalizeProjDriver(pt.driver || ptRef?.driver, pt.providerInstanceId || pt.provider);
-      const cu = pt.contextUsage;
-      if (!drv) lastUsage = cu;
-      if (activeDriver) {
-        if (driversMatch(drv, activeDriver)) driverUsage = cu;
-      } else {
-        lastUsage = cu;
-      }
+      if (!pt || activeId && pt.id !== activeId) continue;
+      const usage = pt.contextUsage;
+      if (usage && validCount(usage.usedTokens) && (!activeDriver || driversMatch(threadDriver(pt), activeDriver))) contextUsage = usage;
     }
-    const contextUsage = activeDriver ? driverUsage : lastUsage;
     const isRunningStatus = (st) => st === "running" || st === "starting" || st === "in_progress";
     const isActiveTurnStatus = (st) => st === "running" || st === "pending" || st === "starting" || st === "in_progress";
     const providerSessions = Array.isArray(p.providerSessions) ? p.providerSessions : [];
@@ -595,6 +608,48 @@
       return obsMs > s && obsMs - s < 6e5 ? obsMs : null;
     };
     const rawItems = Array.isArray(p.turnItems) && p.turnItems || Array.isArray(p.items) && p.items || null;
+    const rolledBack = new Set(runs.filter((r) => r?.status === "rolled_back" && r.id != null).map((r) => r.id));
+    const attempts = Array.isArray(p.attempts) ? p.attempts : [];
+    const discarded = new Set(attempts.filter((a) => a?.id != null && rolledBack.has(a.runId)).map((a) => a.id));
+    const ownerDriver = threadDriver(owner);
+    let latestUsage = null;
+    let contextUpdatedMs = null;
+    let discardedMs = null;
+    let contextCleared = false;
+    let siblingPrompt = false;
+    for (const turn of providerTurns) {
+      if (!turn || turn.threadId && !matchTid(String(turn.threadId), String(thread?.id || ""))) continue;
+      if (activeId && turn.providerThreadId !== activeId) {
+        if (turn.providerThreadId && turn.turnTokenUsage) siblingPrompt = true;
+        continue;
+      }
+      const driver = turnDriverOf(turn) || ownerDriver;
+      if (activeDriver && (driver ? !driversMatch(driver, activeDriver) : !activeId)) continue;
+      const usage = turn.tokenUsage;
+      const stamp = contextStamp(usage?.updatedAt);
+      if (discarded.has(turn.runAttemptId)) {
+        contextCleared = true;
+        if (stamp != null) discardedMs = Math.max(discardedMs ?? -Infinity, stamp);
+        continue;
+      }
+      if (usage && stamp != null && stamp >= (contextUpdatedMs ?? -Infinity) && validCount(usage.usedTokens)) {
+        latestUsage = usage;
+        contextUpdatedMs = stamp;
+      }
+    }
+    if (latestUsage || contextCleared) contextUsage = latestUsage;
+    else if (contextUsage) contextUpdatedMs = contextStamp(contextUsage.updatedAt ?? owner?.updatedAt);
+    const contextMax = contextUsage?.maxTokens;
+    for (const item of rawItems || []) {
+      if (item?.type !== "compaction" || item.status !== "completed" || rolledBack.has(item.runId) || discarded.has(item.runAttemptId) || item.threadId && !matchTid(String(item.threadId), String(thread?.id || "")) || activeId && item.providerThreadId && item.providerThreadId !== activeId) continue;
+      const driver = itemDriverOf(item);
+      if (driver && activeDriver && !driversMatch(driver, activeDriver)) continue;
+      const stamp = contextStamp(item.completedAt ?? item.updatedAt);
+      if (stamp == null || stamp <= (contextUpdatedMs ?? -Infinity)) continue;
+      contextUpdatedMs = stamp;
+      contextUsage = validCount(item.afterTokenCount) ? { usedTokens: item.afterTokenCount, maxTokens: contextMax } : null;
+      contextCleared = !contextUsage;
+    }
     const nodeItems = rawItems || (Array.isArray(p.nodes) ? p.nodes : []);
     const toolIntervals = [];
     for (const n of nodeItems) {
@@ -606,16 +661,16 @@
       if (itemDriver === "__conflicting_driver__") continue;
       if (itemDriver && activeDriver && itemDriver !== activeDriver) continue;
       if (!CONTENT_EXCLUDE.has(itemKind(n))) {
-        const owner = providerTurns.find((pt) => String(pt?.id ?? pt?.providerTurnId ?? "") === String(nTurnId));
-        if (!owner) continue;
-        const ownerDriver = turnDriverOf(owner);
-        if (ownerDriver && activeDriver && ownerDriver !== activeDriver) continue;
-        if (!ownerDriver && activeDriver && modelSel?.provider) continue;
-        if (itemDriver && ownerDriver && itemDriver !== ownerDriver) continue;
+        const owner2 = providerTurns.find((pt) => String(pt?.id ?? pt?.providerTurnId ?? "") === String(nTurnId));
+        if (!owner2) continue;
+        const ownerDriver2 = turnDriverOf(owner2);
+        if (ownerDriver2 && activeDriver && ownerDriver2 !== activeDriver) continue;
+        if (!ownerDriver2 && activeDriver && modelSel?.provider) continue;
+        if (itemDriver && ownerDriver2 && itemDriver !== ownerDriver2) continue;
         const s = itemStartedMs(n);
-        const e = toolObservedEnd(n, owner);
-        const ownerId = String(owner?.id ?? owner?.providerTurnId ?? nTurnId);
-        if (s != null && e != null && e > s) toolIntervals.push([s, e, ownerId, ownerDriver || itemDriver || null]);
+        const e = toolObservedEnd(n, owner2);
+        const ownerId = String(owner2?.id ?? owner2?.providerTurnId ?? nTurnId);
+        if (s != null && e != null && e > s) toolIntervals.push([s, e, ownerId, ownerDriver2 || itemDriver || null]);
       }
     }
     const turns = providerTurns.map((pt) => {
@@ -751,7 +806,9 @@
     const rawSubagents = Array.isArray(p.subagents) ? p.subagents : [];
     const subagents = rawSubagents.map((s) => {
       const rawSubRunId = s?.runId ?? s?.run_id ?? null;
+      const childThreadId = s?.childThreadId ?? s?.child_thread_id;
       return {
+        childThreadId: typeof childThreadId === "string" ? childThreadId : null,
         runId: rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null,
         status: typeof s?.status === "string" ? s.status : null,
         startedAt: s?.startedAt ?? s?.started_at ?? null,
@@ -809,10 +866,11 @@
       activeSubagentCount++;
     }
     const tid = String(thread?.id || "");
-    const uhMatches = Boolean(uhProps && (!tid || !uhProps.threadId || String(uhProps.threadId) === tid));
+    const projectionEnv = stEnvId || thread?.environmentId;
+    const uhMatches = Boolean(uhProps && (!tid || String(uhProps.threadId) === tid) && (!projectionEnv || uhProps.environmentId === projectionEnv));
     return {
       sampledAtMs,
-      environmentId: String(stEnvId || (uhMatches && uhProps ? uhProps.environmentId : "") || ""),
+      environmentId: String(projectionEnv || (uhMatches && uhProps ? uhProps.environmentId : "") || ""),
       threadId: tid || (uhMatches && uhProps ? String(uhProps.threadId || "") : ""),
       title: String(thread?.title || ""),
       provider: activeDriver,
@@ -827,13 +885,28 @@
       taskStartedAtMs,
       taskRunId,
       contextUsage,
+      contextCleared: (contextCleared || siblingPrompt) && !contextUsage,
+      // Even when an older turn survives, stale live data from the rewind must not win.
+      contextUpdatedMs: discardedMs == null ? contextUpdatedMs : Math.max(contextUpdatedMs ?? -Infinity, discardedMs),
       toolIntervals,
       turns,
       gitCwd: uhMatches && uhProps?.gitCwd || (typeof thread?.worktreePath === "string" ? thread.worktreePath : null)
     };
   }
   function readFiberThreadProjection(expectedThreadId) {
-    const expected = extractLastThreadIdFromHint(expectedThreadId);
+    const route = (expectedThreadId || "").split(/[?#]/, 1)[0] || "";
+    const parts = route.split("/").filter(Boolean);
+    const scoped = parts[0] === "_t3_env_";
+    if (scoped && parts.length !== 3) return null;
+    const environment = extractEnvironmentIdFromRouteHint(route);
+    if (scoped || environment) {
+      try {
+        if (!environment || decodeURIComponent(parts[scoped ? 1 : 0] || "") !== environment) return null;
+      } catch {
+        return null;
+      }
+    }
+    const expected = extractLastThreadIdFromHint(environment && !scoped ? "/_t3_env_/" + parts.join("/") : route);
     if (expected === "__NEW__" || expected === "__ROUTE_invalid__") return null;
     if (expectedThreadId && !expected) return null;
     const fullyDecode = (v) => {
@@ -884,11 +957,12 @@
     let fallbackSt = null;
     let fallbackItems = null;
     try {
-      const rootEl = document.getElementById("root");
+      const rootEl = getHudReactRoot();
       if (!rootEl) return null;
       const fk = Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
       if (!fk) return null;
-      const stack = [rootEl[fk]];
+      const entry = rootEl[fk];
+      const stack = [entry?.stateNode?.current || entry?.current || entry];
       const seen = new Set();
       let visited = 0;
       while (stack.length && visited < 2e4) {
@@ -896,9 +970,12 @@
         if (!f || seen.has(f)) continue;
         seen.add(f);
         visited++;
+        if (f.sibling) stack.push(f.sibling);
+        const mp = f.memoizedProps;
+        if (mp?.popout?.threadRef || mp?.["data-side-chat-pane"] != null) continue;
+        if ((mp?.embedded || typeof mp?.isServerThread === "boolean") && (environment && mp.environmentId && mp.environmentId !== environment || mp.threadId && (expected || mp.embedded) && !sameThreadId(mp.threadId, expected))) continue;
         try {
-          const mp = f.memoizedProps;
-          if (mp && typeof mp === "object" && "gitCwd" in mp && "isServerThread" in mp) {
+          if (mp && typeof mp === "object" && "gitCwd" in mp && "isServerThread" in mp && (!environment || mp.environmentId === environment)) {
             const candTid = String(mp.threadId || "");
             if (!uhProps || expected && sameThreadId(candTid, expected)) {
               uhProps = {
@@ -922,11 +999,13 @@
             if (st && typeof st === "object" && proj && Array.isArray(proj.providerTurns)) {
               const pThread = proj.thread;
               const pid = String(pThread?.id || "");
-              if (!fallbackSt) {
+              const env = st.environmentId ?? pThread?.environmentId ?? mp?.environmentId;
+              const matchesEnv = !environment || env === environment && (pThread?.environmentId == null || pThread.environmentId === environment) && (mp?.environmentId == null || mp.environmentId === environment);
+              if (!expected && !fallbackSt) {
                 fallbackSt = st;
                 fallbackItems = fiberItemsOf(st);
               }
-              if (expected && sameThreadId(pid, expected) && !matchedSt) {
+              if (expected && matchesEnv && sameThreadId(pid, expected) && !matchedSt) {
                 matchedSt = st;
                 matchedItems = fiberItemsOf(st);
               }
@@ -938,12 +1017,11 @@
         }
         if (matchedSt && uhProps && (!expected || sameThreadId(String(uhProps.threadId || ""), expected))) break;
         if (f.child) stack.push(f.child);
-        if (f.sibling) stack.push(f.sibling);
       }
     } catch {
     }
     if (matchedSt) {
-      return buildProjectionPayload(withFiberItems(matchedSt.projection, matchedItems), matchedSt.environmentId, uhProps);
+      return buildProjectionPayload(withFiberItems(matchedSt.projection, matchedItems), environment || matchedSt.environmentId, uhProps);
     }
     if (!expectedThreadId && fallbackSt) {
       return buildProjectionPayload(withFiberItems(fallbackSt.projection, fallbackItems), fallbackSt.environmentId, uhProps);
@@ -961,6 +1039,8 @@
         isRunning: false,
         subagentCount: 0,
         contextUsage: null,
+        contextCleared: false,
+        contextUpdatedMs: null,
         toolIntervals: [],
         turns: [],
         gitCwd: uhProps.gitCwd || null
@@ -978,7 +1058,7 @@
     let envPart = null;
     const first = parts[0] || "";
     if (first === "_t3_env_" && parts.length === 3) envPart = parts[1] || null;
-    else if (parts.length === 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(first)) envPart = first;
+    else if (parts.length === 2 && extractEnvironmentIdFromRouteHint(route)) envPart = first;
     if (!envPart) return null;
     let routeEnv;
     try {
@@ -986,7 +1066,8 @@
     } catch {
       return null;
     }
-    if (routeEnv !== wantedEnv || extractLastThreadIdFromHint(route) !== wantedThread) return null;
+    const scopedRoute = parts.length === 2 ? "/_t3_env_/" + parts.join("/") : route;
+    if (routeEnv !== wantedEnv || extractLastThreadIdFromHint(scopedRoute) !== wantedThread) return null;
     const hasControlChars = (s) => {
       for (let i = 0; i < s.length; i++) {
         const code = s.charCodeAt(i);
@@ -995,7 +1076,7 @@
       return false;
     };
     try {
-      const rootEl = document.getElementById("root");
+      const rootEl = getHudReactRoot();
       const key = rootEl && Object.keys(rootEl).find((name) => name.startsWith("__reactContainer") || name.startsWith("__reactFiber"));
       let entry = key && rootEl ? rootEl[key] : null;
       const ancestors = new Set();
@@ -1012,6 +1093,9 @@
         if (!fiber || seen.has(fiber)) continue;
         seen.add(fiber);
         const props = fiber.memoizedProps;
+        if (fiber.sibling) stack.push(fiber.sibling);
+        if (props?.popout?.threadRef || props?.["data-side-chat-pane"] != null) continue;
+        if ((props?.embedded || typeof props?.isServerThread === "boolean") && (props.environmentId && props.environmentId !== wantedEnv || props.threadId && props.threadId !== wantedThread)) continue;
         const cwd = props?.gitCwd;
         const absolute = typeof cwd === "string" && (cwd.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cwd));
         const safe = absolute && !hasControlChars(cwd) && !cwd.split(/[\\/]+/).includes("..");
@@ -1019,7 +1103,6 @@
           if (getRouteHint() !== routeHint) return null;
           return { environmentId: wantedEnv, threadId: wantedThread, projectRoot: cwd };
         }
-        if (fiber.sibling) stack.push(fiber.sibling);
         if (fiber.child) stack.push(fiber.child);
       }
     } catch {
@@ -1229,7 +1312,7 @@
     const effModel = providerSwitched ? payload.model || null : lastTurnModel || payload.model || null;
     const effectiveLastPrompt = providerSwitched ? null : lastPromptTotal;
     const effectiveTurnCacheRate = providerSwitched ? null : turnCacheRate;
-    let contextUsed = payload.contextUsage?.usedTokens ?? effectiveLastPrompt;
+    let contextUsed = payload.contextUsage?.usedTokens ?? (payload.contextCleared ? null : effectiveLastPrompt);
     if (effDriver === "antigravity" && payload.contextUsage && payload.contextUsage.usedTokens > 0) {
       const agyCacheRatio = effectiveTurnCacheRate ?? sessionCacheRate ?? 0;
       const deduped = agyCacheRatio > 0.01 ? Math.round(payload.contextUsage.usedTokens / (1 + Math.min(1, agyCacheRatio))) : payload.contextUsage.usedTokens;
@@ -1422,6 +1505,8 @@
         subagentTokens: 0,
         total: promptTotal + outputOut,
         contextUsed: contextUsed ?? null,
+        contextCleared: payload.contextCleared,
+        contextUpdatedMs: payload.contextUpdatedMs,
         contextMax: contextMax ?? null,
         contextMaxSource
       },
@@ -1459,6 +1544,7 @@
   var REFRESH_ICON = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 7V3M20 7H16M4 17V21M4 17H8M5.5 8A7.5 7.5 0 0 1 18 5.5L20 7M4 17L6 18.5A7.5 7.5 0 0 0 18.5 16"/></svg>`;
   var CLOSE_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M4 4L12 12M12 4L4 12"/></svg>`;
   async function callBackend(method, ...args) {
+    if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.callBackend(method, ...args);
     const RPC_TIMEOUT_MS = 8e3;
     const isHubTunnel = method === "getGitGraph" && args[0] === "__HUB_RPC__";
     const hubAction = isHubTunnel ? String(args[1] || "") : "";
@@ -1509,6 +1595,7 @@
   }
   var callRpc = (method, ...args) => callBackend(method, ...args);
   window.__t3HubRpc = async (action, payload) => {
+    if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.hubRpc(action, payload);
     const HUB_RPC_TIMEOUT_MS = 8e3;
     const bridge = window.__t3HubSidecarBridge;
     const normalizedPayload = payload || {};
@@ -1997,6 +2084,7 @@
     try {
       const cfg = await callBackend("getConfig");
       if (!cfg || !cfg.ok) return;
+      if (typeof cfg.t3EnvironmentId === "string" && cfg.t3EnvironmentId) hudLocalQuotaEnvironmentId = cfg.t3EnvironmentId;
       if (Array.isArray(cfg.fallbackModelRateRules) && cfg.fallbackModelRateRules.length) {
         window.__t3HudFallbackModelRateRules = cfg.fallbackModelRateRules;
       }
@@ -4432,7 +4520,7 @@
       externalQuotaFetchedAt = Date.now();
       let activeIsRemote = false;
       if (res && res.ok && Array.isArray(res.providers)) {
-        if (typeof res.t3EnvironmentId === "string") {
+        if (typeof res.t3EnvironmentId === "string" && res.t3EnvironmentId.trim()) {
           if (hudLocalQuotaEnvironmentId && res.t3EnvironmentId.toLowerCase() !== hudLocalQuotaEnvironmentId.toLowerCase()) {
             externalQuotaProviders = externalQuotaProviders.filter((p) => String(p?.driver || "").toLowerCase() !== "antigravity");
           }
@@ -4729,7 +4817,10 @@
   var composerSurfaceEditor = null;
   var composerSurfaceShell = null;
   function findComposerShell() {
-    if (!composerShell?.isConnected) composerShell = document.querySelector('[data-slot="composer-shell"]');
+    if (!composerShell?.isConnected || composerShell.closest?.("[data-side-chat-pane]")) {
+      const candidate = document.querySelector('[data-slot="composer-shell"]');
+      composerShell = candidate?.closest?.("[data-side-chat-pane]") ? Array.from(document.querySelectorAll('[data-slot="composer-shell"]')).find((el) => !el.closest("[data-side-chat-pane]")) || null : candidate;
+    }
     return composerShell;
   }
   function findComposerSurface(shell) {
@@ -5219,7 +5310,8 @@
       if (resolvedMainShell && (resolvedMainShell.contains?.(cand) || cand.contains?.(resolvedMainShell))) continue;
       if (cand.closest?.("#t3-hud-root, #t3-sidecar-hub-root")) continue;
       const hasExplicitPaneMarker = hasExplicitSubagentPaneAncestor(cand, resolvedMainCol, SUBPANE_EXPLICIT_MARKER_SEL);
-      if (!hasExplicitPaneMarker && cand.closest?.(SUBPANE_EXCLUDED_CONTAINER_SEL)) continue;
+      const sidePane = cand.closest?.('[data-side-chat-pane][data-testid="side-thread-pane"]');
+      if (!hasExplicitPaneMarker && !sidePane && cand.closest?.(SUBPANE_EXCLUDED_CONTAINER_SEL)) continue;
       if (!isSubagentNodeVisible(cand)) continue;
       const surface = findSubagentComposerSurface(cand);
       let sRect = null;
@@ -5248,6 +5340,9 @@
     );
     const descendantIds = Array.isArray(latestStats?.descendantChildThreadIds) ? latestStats.descendantChildThreadIds : [];
     const isKnownDescendant = (id) => descendantIds.some((d) => typeof d === "string" && sameSubagentThreadId(d, id));
+    const sidePane = subShell.closest?.('[data-side-chat-pane][data-testid="side-thread-pane"]');
+    const sideId = sidePane?.getAttribute?.("data-side-chat-pane");
+    if (sidePane && (!sideId || !mainNorm || !latestStats?.threadId || !hasAuthoritativeDescendants || !isKnownDescendant(sideId))) return null;
     const inExplicitSubPane = hasExplicitSubagentPaneAncestor(subShell, resolvedMainCol, SUBPANE_EXPLICIT_MARKER_SEL);
     let bestId = null;
     let bestTier = 0;
@@ -5352,7 +5447,7 @@
       } catch {
       }
     }
-    return parentMismatch ? null : bestId;
+    return parentMismatch ? null : sideId || bestId;
   }
   function extractEnvironmentIdFromRouteHint(rawHint) {
     const src = String(rawHint || "");
@@ -5366,12 +5461,12 @@
         return envMatch[1].trim();
       }
     }
-    const uuidMatch = clean.match(/^\/?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^/?#]+)(?:[/?#]|$)/i);
-    if (uuidMatch && uuidMatch[1]) {
+    const native = clean.match(/^\/?([^/]+)\/[^/]+\/?$/);
+    if (native?.[1] && !/^(?:threads|_chat|projects?|workspaces?|draft|new|_t3_env_|settings|usage|pair)$/i.test(native[1])) {
       try {
-        return decodeURIComponent(uuidMatch[1]).trim();
+        return decodeURIComponent(native[1]).trim();
       } catch {
-        return uuidMatch[1].trim();
+        return native[1].trim();
       }
     }
     return "";
@@ -5962,6 +6057,139 @@
   }
   // --- End subagent split-pane HUD ---
 
+  // src/renderer/window-scope.ts
+  function getHudReactRoot() {
+    return typeof popoutScope !== "undefined" && popoutScope ? popoutScope.root : document.getElementById("root");
+  }
+  function threadPortals(host, root2) {
+    const key = root2 && Object.keys(root2).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
+    const entry = key && root2 ? root2[key] : void 0;
+    const stack = [entry?.stateNode?.current];
+    const seen = new Set();
+    const found = new Map();
+    while (stack.length && seen.size < 3e4) {
+      const fiber = stack.pop();
+      if (!fiber || seen.has(fiber)) continue;
+      seen.add(fiber);
+      if (fiber.sibling) stack.push(fiber.sibling);
+      const p = fiber.memoizedProps?.popout;
+      if (!p?.threadRef) {
+        if (fiber.child && fiber.memoizedProps?.["data-chat-column"] == null) stack.push(fiber.child);
+        continue;
+      }
+      const { environmentId, threadId } = p.threadRef;
+      const portal = fiber.child, child = p.window;
+      if (!child || !p.chat || portal?.stateNode?.containerInfo !== p.chat || typeof environmentId !== "string" || !environmentId || typeof threadId !== "string" || !threadId || !/^t3-thread-popout:\d+$/.test(p.name)) continue;
+      try {
+        if (child === host || child.closed || child.opener !== host || child.location.href !== "about:blank" || child.document !== p.chat.ownerDocument || !p.chat.isConnected || p.popups?.ownerDocument !== child.document) continue;
+        const pathname = `/_t3_env_/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
+        found.set(child, { pathname, portal, chat: p.chat, environmentId });
+      } catch {
+      }
+    }
+    return found;
+  }
+  function watchThreadPortals(previous) {
+    const mounted = new Map();
+    function sync() {
+      if (disposed) return;
+      const current = threadPortals(window, document.getElementById("root"));
+      for (const [child, slot] of mounted) {
+        const next = current.get(child);
+        if (next?.chat !== slot.chat || next.pathname !== slot.pathname) slot.close();
+      }
+      for (const [child, info] of current) {
+        let slot = mounted.get(child);
+        if (!slot) {
+          const { chat, environmentId, pathname } = info;
+          const doc = chat.ownerDocument;
+          const active = () => {
+            try {
+              return !disposed && mounted.get(child) === slot && chat.isConnected && !child.closed && child.opener === window && child.document === doc && child.location.href === "about:blank";
+            } catch {
+              return false;
+            }
+          };
+          const close = () => {
+            if (!slot || mounted.get(child) !== slot) return;
+            mounted.delete(child);
+            try {
+              child.removeEventListener("pagehide", close);
+            } catch {
+            }
+            try {
+              slot.cleanup?.();
+            } catch {
+            }
+            try {
+              slot.drawer?.destroy();
+            } catch {
+            }
+            try {
+              if (child.__t3HudCleanup === slot.cleanup) delete child.__t3HudCleanup;
+            } catch {
+            }
+          };
+          slot = {
+            chat,
+            pathname,
+            close,
+            root: { __reactContainer$portal: { child: info.portal.child } },
+            router: { state: { location: { pathname } } },
+            callBackend: (method, ...args) => active() ? callBackend(method, ...args) : { ok: false },
+            hubRpc: (action, payload) => active() && window.__t3HubRpc ? window.__t3HubRpc(action, payload) : { ok: false }
+          };
+          mounted.set(child, slot);
+          try {
+            child.addEventListener("pagehide", close, { once: true });
+            child.__t3HudReleaseVersion = window.__t3HudReleaseVersion;
+            child.__t3HubDrawerEmbedded = true;
+            child.__t3HudRemoteRpc = async (env, ...args) => active() && env === environmentId && window.__t3HudRemoteRpc ? window.__t3HudRemoteRpc(env, ...args) : { ok: false };
+            mountT3Hud(child, doc, child.history, slot);
+            slot.cleanup = child.__t3HudCleanup;
+          } catch (error) {
+            close();
+            console.warn("[T3 HUD] Thread window mount failed", error);
+            continue;
+          }
+        }
+        slot.root.__reactContainer$portal = { child: info.portal.child };
+        const hub = window.__t3SidecarHub;
+        if (!slot.drawer && hub?.installThreadDrawer) {
+          const pathname = info.pathname;
+          const saved = previous?.get(info.chat);
+          previous?.delete(info.chat);
+          hub.installThreadDrawer(child, info.chat.ownerDocument, {
+            pathname,
+            search: "",
+            hash: "",
+            href: "t3code://app/#" + pathname
+          }, slot.router, saved?.pathname === pathname ? saved.snapshot : null);
+          slot.drawer = child.__t3SidecarHub;
+        }
+        const id = "t3-hub-memory";
+        const factory = hub?.pluginHost?.mountedFactory?.(id);
+        if (slot.drawer && slot.memoryFactory !== factory) {
+          if (factory) slot.drawer.pluginHost.register(id, factory);
+          else slot.drawer.pluginHost.unmount(id);
+          slot.memoryFactory = factory;
+        }
+      }
+    }
+    const timer = setInterval(sync, 1200);
+    return () => {
+      clearInterval(timer);
+      const snapshots = new WeakMap();
+      for (const slot of mounted.values()) {
+        if (slot.drawer?.snapshot && slot.chat.isConnected) {
+          snapshots.set(slot.chat, { pathname: slot.pathname, snapshot: slot.drawer.snapshot() });
+        }
+        slot.close();
+      }
+      return snapshots;
+    };
+  }
+
   // src/renderer/context-live.ts
   var cleanupDragListeners = null;
   (() => {
@@ -6016,7 +6244,7 @@
       const firstPart = parts[0] || "";
       const scoped = firstPart === "_t3_env_" && (parts.length === 3 || parts.length === 4 && parts[2] === "draft");
       if (firstPart === "_t3_env_" && !scoped) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
-      const native = parts.length === 2 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(firstPart);
+      const native = parts.length === 2 && Boolean(extractEnvironmentIdFromRouteHint(raw.split(/[?#]/, 1)[0]));
       const routeEnv = scoped || native ? decodeURIComponent(parts[scoped ? 1 : 0] || "") : "";
       const routeParts = scoped ? parts.slice(2) : parts;
       const isDraft = routeParts[0]?.toLowerCase() === "draft";
@@ -6027,7 +6255,7 @@
       let needsOwner = Boolean(routeEnv || isDraft || isLauncher || threadId);
       environmentId = routeEnv || (isDraft || isLauncher ? null : "");
       const header = document.querySelector?.("header[data-chat-header]");
-      const rootEl = document.getElementById("root");
+      const rootEl = getHudReactRoot();
       if (!rootEl) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
       const fk = Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
       if (!fk) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
@@ -6047,10 +6275,14 @@
         if (!f || seen.has(f)) continue;
         seen.add(f);
         const p = f.memoizedProps;
+        if (f.sibling) stack.push(f.sibling);
+        if (p?.popout?.threadRef || p?.["data-side-chat-pane"] != null) continue;
         if (p) {
           const scopeMatches = threadId ? p.isServerThread === true && p.threadId === threadId : draftId ? p.draftId === draftId : explicitDraft || isLauncher ? p.isServerThread === false : !isDraft;
           const pAnchor = p.anchor;
           const ownerMatches = (!routeEnv || p.environmentId === routeEnv) && scopeMatches && (!header || !pAnchor || pAnchor.current === header);
+          const foreignScope = routeEnv && p.environmentId && p.environmentId !== routeEnv || p.threadId && (threadId || p.embedded) && p.threadId !== threadId || draftId && p.draftId && p.draftId !== draftId;
+          if ((p.embedded || typeof p.isServerThread === "boolean") && foreignScope) continue;
           if (!usage && ownerMatches && typeof p.isServerThread === "boolean") {
             environmentId = routeEnv || (typeof p.environmentId === "string" ? p.environmentId : "");
             needsOwner = false;
@@ -6059,7 +6291,7 @@
           if (!usage && ownerMatches && pUsage && !needsOwner && (Array.isArray(pUsage.providers) || Array.isArray(pUsage.sources) || Array.isArray(pUsage.usageLimitSources))) {
             usage = pUsage;
           }
-          const matchesSelection = p.isServerThread === void 0 || ownerMatches;
+          const matchesSelection = ownerMatches || p.isServerThread === void 0 && !foreignScope;
           const pCtxWin = p.contextWindow;
           if (!contextWindow && matchesSelection && typeof pCtxWin?.usedTokens === "number") {
             contextWindow = pCtxWin;
@@ -6075,7 +6307,6 @@
         }
         if (usage && selectedModel && (contextWindow || usage.contextWindow)) break;
         if (f.child) stack.push(f.child);
-        if (f.sibling) stack.push(f.sibling);
       }
       if (needsOwner) {
         selectedModel = null;
@@ -6352,11 +6583,12 @@
     let ctxMax;
     let ctxMaxSource = null;
     let ctxPct;
+    const validLive = liveContext && Number.isSafeInteger(liveContext.usedTokens) && liveContext.usedTokens >= 0 ? liveContext : null;
     if (!stats || !stats.ok) {
-      if (!stats?.nonThreadRoute && stats?.tokens?.contextUsed == null && liveContext && liveContext.usedTokens > 0) {
-        ctxUsed = dedupeLiveAgy(liveContext.usedTokens, stats?.cache?.displayRate);
-        ctxMax = stats?.tokens?.contextMax ?? liveContext.maxTokens ?? null;
-        ctxMaxSource = stats?.tokens?.contextMaxSource || (liveContext.maxTokens && liveContext.maxTokens > 0 ? "reported" : null);
+      if (!stats?.nonThreadRoute && stats?.tokens?.contextUsed == null && !stats?.tokens?.contextCleared && validLive) {
+        ctxUsed = dedupeLiveAgy(validLive.usedTokens, stats?.cache?.displayRate);
+        ctxMax = stats?.tokens?.contextMax ?? validLive.maxTokens ?? null;
+        ctxMaxSource = stats?.tokens?.contextMaxSource || (validLive.maxTokens && validLive.maxTokens > 0 ? "reported" : null);
         ctxPct = ctxUsed != null && ctxMax != null && ctxMax > 0 ? Math.max(0, Math.min(100, ctxUsed / ctxMax * 100)) : null;
       } else {
         ctxUsed = 0;
@@ -6365,10 +6597,15 @@
         ctxPct = 0;
       }
     } else {
-      const rawUsed = stats?.tokens?.contextUsed ?? liveContext?.usedTokens ?? null;
-      ctxUsed = rawUsed != null && stats?.tokens?.contextUsed == null ? dedupeLiveAgy(rawUsed, stats?.cache?.displayRate) : rawUsed;
-      ctxMax = stats?.tokens?.contextMax ?? liveContext?.maxTokens ?? null;
-      ctxMaxSource = stats?.tokens?.contextMaxSource || (liveContext?.maxTokens && liveContext.maxTokens > 0 ? "reported" : null);
+      const tokens = stats.tokens;
+      const liveStamp = validLive?.updatedAt != null ? toEpochMs(validLive.updatedAt) : null;
+      const missing = tokens?.contextUsed == null && !tokens?.contextCleared;
+      const fresher = live?.contextWindow && liveStamp != null && Number.isFinite(liveStamp) && liveStamp > (tokens?.contextUpdatedMs ?? -Infinity) && (!tokens?.contextCleared || tokens.contextUpdatedMs != null);
+      const useLive = validLive && (missing || fresher);
+      ctxUsed = useLive ? dedupeLiveAgy(validLive.usedTokens, stats.cache?.displayRate) : tokens?.contextUsed ?? null;
+      const liveMax = useLive && validLive.maxTokens && validLive.maxTokens > 0 ? validLive.maxTokens : null;
+      ctxMax = liveMax ?? tokens?.contextMax ?? liveContext?.maxTokens ?? null;
+      ctxMaxSource = liveMax != null ? "reported" : tokens?.contextMaxSource || (liveContext?.maxTokens && liveContext.maxTokens > 0 ? "reported" : null);
       ctxPct = ctxUsed != null && ctxMax != null && ctxMax > 0 ? Math.max(0, Math.min(100, ctxUsed / ctxMax * 100)) : null;
     }
     const extProviders = typeof externalQuotaProviders !== "undefined" && Array.isArray(externalQuotaProviders) ? externalQuotaProviders : [];
@@ -8653,8 +8890,9 @@
     }
     try {
       let stats = null;
+      const routeEnv = typeof extractEnvironmentIdFromRouteHint === "function" ? extractEnvironmentIdFromRouteHint(hint) : "";
       try {
-        stats = await callBackend("getThreadStats", hint);
+        stats = routeEnv && hudLocalQuotaEnvironmentId && !isConfirmedLocalQuotaEnv(routeEnv) ? { ok: false, isRemote: true } : await callBackend("getThreadStats", hint);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err || "rpc_failed");
         stats = { ok: false, error: msg };
@@ -8664,7 +8902,9 @@
       let remotePayloadCandidate = null;
       if (!stats?.ok && !stats?.nonThreadRoute) {
         try {
-          const proj = readFiberThreadProjection(hint);
+          const target = routeEnv && !/^\/?_t3_env_\//.test(hint) ? "/_t3_env_/" + hint.replace(/^\//, "") : hint;
+          const candidate = readFiberThreadProjection(target);
+          const proj = routeEnv && candidate?.environmentId !== routeEnv ? null : candidate;
           remotePayloadCandidate = proj;
           if (proj) {
             if (proj.isServerThread === false || !proj.isRunning && !(proj.contextUsage && proj.contextUsage.usedTokens > 0) && Array.isArray(proj.turns) && proj.turns.length === 0) {
@@ -8716,7 +8956,7 @@
           activeTurnIds: [],
           speed: { ...stats.speed, lastDecodeTps: null, prevDecodeTps: null, currentTurnEstimateTps: null, durationSec: null },
           cache: { ...stats.cache, turnRate: null, lastTurnRate: null, prevTurnRate: null, lastCallRate: null, displayRate: stats.cache?.sessionRate ?? null },
-          tokens: { ...stats.tokens, contextUsed: null, contextMax: estMax, contextMaxSource: estMax != null ? "estimated" : null }
+          tokens: { ...stats.tokens, contextUsed: null, contextCleared: false, contextUpdatedMs: null, contextMax: estMax, contextMaxSource: estMax != null ? "estimated" : null }
         };
       } else {
         self._mismatchKey = "";
@@ -9037,8 +9277,10 @@
     const delay = latestStats?.isRunning || latestStats?.taskRuntime?.isRunning || liveStreamTps != null ? 850 : 3500;
     pollTimer = setTimeout(() => void pollLoop(), delay);
   }
+  var stopThreadPortals = popoutScope ? null : watchThreadPortals(previousDrawers);
   window.__t3HudCleanup = () => {
     disposed = true;
+    const snapshots = stopThreadPortals?.();
     statsRequestSeq += 1;
     if (window.__t3HudActiveInstanceId === hudInstanceId) {
       window.__t3HudActiveInstanceId = null;
@@ -9088,6 +9330,7 @@
     root.remove();
     styleEl.remove();
     window.__t3HudInitialized = false;
+    return snapshots;
   };
   // Boot: load language config, resolve language, then start polling
   void (async () => {
@@ -9123,7 +9366,7 @@
           }
         }
         if (disposed || window.__t3SidecarHub) return;
-        if (typeof window.__t3MountSidecarHub === "function") {
+        if (!popoutScope && typeof window.__t3MountSidecarHub === "function") {
           window.__t3MountSidecarHub({ hubRpc: window.__t3HubRpc });
         }
       } catch (error) {
@@ -9141,3 +9384,5 @@
     pollTimer = setTimeout(() => void pollLoop(), 1200);
   })();
 })();
+
+})(window, document, typeof history === "undefined" ? window.history : history, null);

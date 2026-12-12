@@ -23,6 +23,7 @@ export function getRouterPathname(router: TsrRouterLike | null | undefined): str
 }
 
 export function findTanStackRouter(): TsrRouterLike | null {
+  if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.router;
   try {
     if (window.__TSR_ROUTER__) {
       cachedRouter = window.__TSR_ROUTER__;
@@ -39,7 +40,8 @@ export function findTanStackRouter(): TsrRouterLike | null {
       (k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"),
     );
     if (!fk) return null;
-    const stack: unknown[] = [rootEl[fk]];
+    const entry = rootEl[fk] as { stateNode?: { current?: unknown } } | undefined;
+    const stack: unknown[] = [entry?.stateNode?.current || entry];
     const seen = new Set<unknown>();
     let visited = 0;
     while (stack.length && visited < 400) {
@@ -52,7 +54,7 @@ export function findTanStackRouter(): TsrRouterLike | null {
         cachedRouter = p.router as TsrRouterLike;
         return cachedRouter;
       }
-      if (f.child) stack.push(f.child);
+      if (f.child && !(p?.popout as { threadRef?: unknown } | undefined)?.threadRef) stack.push(f.child);
       if (f.sibling) stack.push(f.sibling);
     }
   } catch {
@@ -157,7 +159,7 @@ export function resolvePromotedDraftRoute(rawRoute: string): string {
     // ignore
   }
   try {
-    const rootEl = document.getElementById("root") as unknown as Record<string, unknown> | null;
+    const rootEl = __fwd.getHudReactRoot() as Record<string, unknown> | null;
     const key = rootEl && Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
     let entry = (key && rootEl ? rootEl[key] : null) as Record<string, unknown> | null;
     const ancestors = new Set<unknown>();
@@ -173,6 +175,10 @@ export function resolvePromotedDraftRoute(rawRoute: string): string {
       const f = stack.pop() as Record<string, unknown> | null | undefined;
       if (!f || seen.has(f)) continue;
       seen.add(f);
+      if ((f.memoizedProps as { popout?: { threadRef?: unknown } } | undefined)?.popout?.threadRef) {
+        if (f.sibling) stack.push(f.sibling);
+        continue;
+      }
       const route = routeFromState(f.memoizedProps) || routeFromState(f.pendingProps);
       if (route) return route;
       let hook = f.memoizedState as Record<string, unknown> | null | undefined;

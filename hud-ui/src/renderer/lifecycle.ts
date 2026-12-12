@@ -19,6 +19,7 @@ import {
   drawerOpen,
   gitBtn,
   gitListEl,
+  hudLocalQuotaEnvironmentId,
   lastIdleMessageId,
   lastIdleTextLen,
   lastLoadedGraphThreadId,
@@ -44,7 +45,7 @@ import {
 } from "./layout";
 import { getHudRemoteProject, readFiberThreadProjection } from "./projection";
 import { buildLocalProjectionFallback } from "./projection-fallback";
-import { clearExternalQuotaPendingTimer, invalidateAgyManualProbe } from "./quota-external";
+import { clearExternalQuotaPendingTimer, invalidateAgyManualProbe, isConfirmedLocalQuotaEnv } from "./quota-external";
 import {
   __set_cachedRouter,
   __set_unsubscribeRouter,
@@ -62,6 +63,7 @@ import {
 } from "./speed-streamer";
 import { __set_lastTopbarSig, renderTopbarStats } from "./stats-render";
 import {
+  extractEnvironmentIdFromRouteHint,
   findSubagentComposerShell,
   subPaneInFlight,
   subPanePlanOpen,
@@ -77,7 +79,8 @@ import {
 } from "./subagent-pane-render";
 import type { LiveT3State, ProjectionPayload, StatsSnapshot } from "./types";
 import { applyLangToDom, onExternalHudUpdateState } from "./update-popover";
-import { __set_disposed, disposed, hudInstanceId, isActiveHudInstance } from "./ws-rpc";
+import { __set_disposed, disposed, hudInstanceId, isActiveHudInstance, previousDrawers } from "./ws-rpc";
+import { watchThreadPortals } from "./window-scope";
 
 interface RefreshStatsMeta {
   _observeSelection?: (live: LiveT3State | null) => string;
@@ -143,8 +146,11 @@ export async function refreshStats(routeChanged = false): Promise<void> {
   }
   try {
     let stats: StatsSnapshot | null = null;
+    const routeEnv = typeof extractEnvironmentIdFromRouteHint === "function" ? extractEnvironmentIdFromRouteHint(hint) : "";
     try {
-      stats = await callBackend<StatsSnapshot>("getThreadStats", hint);
+      stats = routeEnv && hudLocalQuotaEnvironmentId && !isConfirmedLocalQuotaEnv(routeEnv)
+        ? { ok: false, isRemote: true }
+        : await callBackend<StatsSnapshot>("getThreadStats", hint);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err || "rpc_failed");
       stats = { ok: false, error: msg };
@@ -154,7 +160,10 @@ export async function refreshStats(routeChanged = false): Promise<void> {
     let remotePayloadCandidate: ProjectionPayload | null = null;
     if (!stats?.ok && !stats?.nonThreadRoute) {
       try {
-        const proj = readFiberThreadProjection(hint);
+        const target = routeEnv && !/^\/?_t3_env_\//.test(hint)
+          ? "/_t3_env_/" + hint.replace(/^\//, "") : hint;
+        const candidate = readFiberThreadProjection(target);
+        const proj = routeEnv && candidate?.environmentId !== routeEnv ? null : candidate;
         remotePayloadCandidate = proj;
         if (proj) {
           if (proj.isServerThread === false || (!proj.isRunning && !(proj.contextUsage && proj.contextUsage.usedTokens > 0) && Array.isArray(proj.turns) && proj.turns.length === 0)) {
@@ -218,7 +227,7 @@ export async function refreshStats(routeChanged = false): Promise<void> {
         activeTurnIds: [],
         speed: { ...stats.speed, lastDecodeTps: null, prevDecodeTps: null, currentTurnEstimateTps: null, durationSec: null },
         cache: { ...stats.cache, turnRate: null, lastTurnRate: null, prevTurnRate: null, lastCallRate: null, displayRate: stats.cache?.sessionRate ?? null },
-        tokens: { ...stats.tokens, contextUsed: null, contextMax: estMax, contextMaxSource: estMax != null ? "estimated" : null },
+        tokens: { ...stats.tokens, contextUsed: null, contextCleared: false, contextUpdatedMs: null, contextMax: estMax, contextMaxSource: estMax != null ? "estimated" : null },
       };
     } else {
       self._mismatchKey = "";
@@ -571,8 +580,10 @@ async function pollLoop(): Promise<void> {
   pollTimer = setTimeout(() => void pollLoop(), delay);
 }
 
+const stopThreadPortals = popoutScope ? null : watchThreadPortals(previousDrawers);
 window.__t3HudCleanup = () => {
   __set_disposed(true);
+  const snapshots = stopThreadPortals?.();
   statsRequestSeq += 1;
   if (window.__t3HudActiveInstanceId === hudInstanceId) {
     window.__t3HudActiveInstanceId = null;
@@ -623,6 +634,7 @@ window.__t3HudCleanup = () => {
   root.remove();
   styleEl.remove();
   window.__t3HudInitialized = false;
+  return snapshots;
 };
 
 /*! @marker // Boot: load language config, resolve language, then start polling */
@@ -662,7 +674,7 @@ void (async () => {
         }
       }
       if (disposed || window.__t3SidecarHub) return;
-      if (typeof window.__t3MountSidecarHub === "function") {
+      if (!popoutScope && typeof window.__t3MountSidecarHub === "function") {
         window.__t3MountSidecarHub({ hubRpc: window.__t3HubRpc });
       }
     } catch (error) {

@@ -428,6 +428,7 @@ export interface PluginContext {
 export type PluginFactory = (ctx: PluginContext) => PluginInstance | void;
 
 export interface HubPluginHost {
+  mountedFactory: (id: string) => PluginFactory | null | undefined;
   register: (id: string, factory: PluginFactory) => PluginInstance | null;
   mount: (id: string) => PluginInstance | null;
   unmount: (id: string) => boolean;
@@ -436,7 +437,13 @@ export interface HubPluginHost {
   getPlugin: (id: string) => PluginInstance | null;
 }
 
+export type ThreadDrawerInstaller = (
+  child: Window, doc: Document, route: Pick<Location, "pathname" | "search" | "hash" | "href">,
+  router: TsrRouterLike, snapshot: DrawerSnapshot | null,
+) => void;
+
 export interface SidecarHubApi {
+  readonly installThreadDrawer: ThreadDrawerInstaller | null;
   readonly options: MountSidecarOptions;
   readonly pluginHost: HubPluginHost;
   open: () => void;
@@ -560,6 +567,9 @@ export interface DrawerRuntime {
 }
 
 declare global {
+  const popoutRouter: TsrRouterLike | null;
+  const popoutSnapshot: DrawerSnapshot | null;
+  const installT3Drawer: ThreadDrawerInstaller;
   interface Window {
     __t3HubDrawerEmbedded?: boolean;
     __t3HubDrawerLoading?: boolean;

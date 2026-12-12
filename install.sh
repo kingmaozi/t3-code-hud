@@ -188,9 +188,9 @@ install_node_has_capabilities() {
   local use_run_as_node="$2"
   [[ -n "$bin" && -x "$bin" ]] || return 1
   if [[ "$use_run_as_node" == 1 ]]; then
-    env -u NODE_OPTIONS ELECTRON_RUN_AS_NODE=1 "$bin" -e 'require("node:sqlite"); if (typeof WebSocket !== "function") process.exit(2);' >/dev/null 2>&1
+    env -u NODE_OPTIONS ELECTRON_RUN_AS_NODE=1 "$bin" -e 'if (typeof fetch !== "function" || typeof WebSocket !== "function") process.exit(2);' >/dev/null 2>&1
   else
-    env -u NODE_OPTIONS -u ELECTRON_RUN_AS_NODE "$bin" -e 'require("node:sqlite"); if (typeof WebSocket !== "function") process.exit(2);' >/dev/null 2>&1
+    env -u NODE_OPTIONS -u ELECTRON_RUN_AS_NODE "$bin" -e 'if (typeof fetch !== "function" || typeof WebSocket !== "function") process.exit(2);' >/dev/null 2>&1
   fi
 }
 
@@ -236,7 +236,7 @@ if [[ -z "$JS_RUNNER" ]]; then
   done
 fi
 if [[ -z "$JS_RUNNER" ]]; then
-  echo "[t3-hud] 未找到支持 node:sqlite 与 WebSocket 的可用 Node 运行时。安装已中止。" >&2
+  echo "[t3-hud] 未找到支持 fetch 与 WebSocket 的可用 Node 运行时。安装已中止。" >&2
   exit 1
 fi
 
@@ -253,18 +253,138 @@ BIN_DIR="$HOME/.t3/bin"
 RUN_DIR="$DEST_DIR/run"
 CONFIG_FILE="$DEST_DIR/config.json"
 
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[t3-hud] python3 is required to install the native t3-hub binary safely." >&2
+  exit 1
+fi
+
+check_or_install_rust_hub() {
+  python3 -I - "$1" "$2" "$BIN_DIR" "$SCRIPT_DIR" "$hud_release_version" <<'T3_INSTALL_RUST_PY_EOF'
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+from contextlib import ExitStack
+
+
+def reject_json_constant(value):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+# Match the source/destination pairs in t3-daemon/src/assets.rs. Only open
+# repository paths from this list, never paths supplied by the executable.
+assets = {
+    "src/renderer-ui.js": "renderer-base.js",
+    "src/hub-drawer-ui.js": "hub-drawer-ui.js",
+    "plugins/t3-hub-memory/ui.js": "plugins/t3-hub-memory/ui.js",
+    "plugins/t3-hub-memory/plugin.json": "plugins/t3-hub-memory/plugin.json",
+}
+mode, source, bin_dir, repo, release = sys.argv[1:]
+
+
+def verify_binary(executable):
+    probe = subprocess.run(
+        [executable, "version"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True,
+    )
+    version = json.loads(probe.stdout.decode("utf-8"), parse_constant=reject_json_constant)
+    if not isinstance(version, dict) or version.get("ok") is not True or version.get("binary") != "t3-hub":
+        raise ValueError("version response did not identify t3-hub")
+    capabilities = version.get("capabilities")
+    if not isinstance(capabilities, dict) or any(
+        capabilities.get(name) is not True for name in ("rustMemory", "rustDaemon", "embeddedAssets")
+    ):
+        raise ValueError("version response is missing required t3-hub capabilities")
+    with open(os.path.join(repo, "package.json"), encoding="utf-8") as package:
+        if json.load(package).get("version") != release or version.get("version") != release:
+            raise ValueError(f"version mismatch: expected {release}, received {version.get('version')!r}")
+
+    reported = version.get("assets")
+    if not isinstance(reported, list) or len(reported) != len(assets):
+        raise ValueError("expected four embedded assets")
+    for source_path, name in assets.items():
+        file_path = os.path.join(repo, source_path)
+        if not os.path.isfile(file_path):
+            plugin_dir = os.path.join(repo, "plugins/t3-hub-memory")
+            if source_path.startswith("plugins/") and not os.path.isdir(plugin_dir):
+                raise ValueError(f"Missing required official plugin directory: {plugin_dir}")
+            raise ValueError(f"Missing required file: {file_path}")
+        with open(file_path, "rb") as asset_file:
+            content = asset_file.read()
+        entry = next((a for a in reported if isinstance(a, dict) and a.get("sourcePath") == source_path), None)
+        if (not entry or entry.get("name") != name or type(entry.get("bytes")) is not int
+                or entry["bytes"] != len(content) or entry.get("sha256") != hashlib.sha256(content).hexdigest()):
+            raise ValueError(f"embedded asset mismatch: {source_path}")
+
+
+try:
+    if mode == "preflight":
+        verify_binary(os.path.abspath(source))
+        sys.exit(0)
+
+    with ExitStack() as resources:
+        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        parent_fd = os.open(os.path.dirname(bin_dir), directory_flags)
+        resources.callback(os.close, parent_fd)
+        dir_fd = os.open(os.path.basename(bin_dir), directory_flags, dir_fd=parent_fd)
+        resources.callback(os.close, dir_fd)
+
+        with open(source, "rb") as source_file:
+            tmp_name = ".t3-hub." + secrets.token_hex(8)
+            stage_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            staged_fd = os.open(tmp_name, stage_flags, 0o600, dir_fd=dir_fd)
+            try:
+                with os.fdopen(staged_fd, "wb") as staged_file:
+                    shutil.copyfileobj(source_file, staged_file)
+                    staged_file.flush()
+                    os.fchmod(staged_fd, 0o755)
+                    os.fsync(staged_fd)
+                    staged_stat = os.fstat(staged_fd)
+
+                # Resolve the executable relative to the same directory as the rename.
+                os.fchdir(dir_fd)
+                verify_binary("./" + tmp_name)
+
+                try:
+                    target_mode = os.stat("t3-hub", dir_fd=dir_fd, follow_symlinks=False).st_mode
+                except FileNotFoundError:
+                    pass
+                else:
+                    if stat.S_ISDIR(target_mode):
+                        raise IsADirectoryError("native t3-hub destination is a directory")
+
+                if not os.path.samestat(staged_stat, os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)):
+                    raise ValueError("staged t3-hub changed during verification")
+                os.rename(tmp_name, "t3-hub", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp_name = None
+            finally:
+                if tmp_name is not None:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as exc:
+    if mode == "preflight":
+        print(f"[t3-hud] Rejected native t3-hub at {source}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"[t3-hud] Could not install the native t3-hub binary at {bin_dir}/t3-hub: {exc}", file=sys.stderr)
+    sys.exit(1)
+T3_INSTALL_RUST_PY_EOF
+}
+
+rust_build_guidance() {
+  echo "[t3-hud] Build t3-hub for HUD $hud_release_version from this checkout: cargo build --release --manifest-path rust/Cargo.toml -p t3-cli --locked" >&2
+  echo "[t3-hud] From the rust/ directory: cargo build --release --locked -p t3-cli" >&2
+}
+
 verify_rust_hub_binary() {
   local cand="$1"
   [[ -n "$cand" && -f "$cand" && -x "$cand" ]] || return 1
-  run_js_runner -e '
-    const { spawnSync } = require("node:child_process");
-    const r = spawnSync(process.argv[1], ["version"], { encoding: "utf8", timeout: 5000 });
-    if (r.error || r.status !== 0) process.exit(1);
-    const v = JSON.parse((r.stdout || "").trim());
-    if (!v || v.ok !== true || v.binary !== "t3-hub") process.exit(1);
-    const caps = v.capabilities || {};
-    if (caps.rustMemory !== true || caps.rustDaemon !== true) process.exit(1);
-  ' "$cand" >/dev/null 2>&1
+  check_or_install_rust_hub preflight "$cand"
 }
 
 RUST_BIN_SOURCE=""
@@ -272,8 +392,8 @@ if [[ -n "${T3_HUB_RUST_BIN:-}" ]]; then
   if verify_rust_hub_binary "$T3_HUB_RUST_BIN"; then
     RUST_BIN_SOURCE="$T3_HUB_RUST_BIN"
   else
-    echo "[t3-hud] T3_HUB_RUST_BIN is missing, not executable, or failed capability check (rustMemory/rustDaemon): $T3_HUB_RUST_BIN" >&2
-    echo "[t3-hud] Build it with: cargo build --release --manifest-path rust/Cargo.toml -p t3-cli" >&2
+    echo "[t3-hud] T3_HUB_RUST_BIN is missing, not executable, or failed capability check (rustMemory/rustDaemon), version or embedded asset verification: $T3_HUB_RUST_BIN" >&2
+    rust_build_guidance
     exit 1
   fi
 else
@@ -285,17 +405,13 @@ else
   done
   if [[ -z "$RUST_BIN_SOURCE" ]]; then
     echo "[t3-hud] Missing or invalid native t3-hub binary (checked $SCRIPT_DIR/rust/target/release/t3-hub and $BIN_DIR/t3-hub)." >&2
-    echo "[t3-hud] Build it first: cargo build --release --manifest-path rust/Cargo.toml -p t3-cli" >&2
+    rust_build_guidance
     echo "[t3-hud] Or set T3_HUB_RUST_BIN=/path/to/t3-hub and re-run bash install.sh." >&2
     exit 1
   fi
 fi
 if [[ -L "$HOME/.t3" || -L "$BIN_DIR" ]]; then
   echo "[t3-hud] Refusing native t3-hub installation through a symbolic link at $HOME/.t3 or $BIN_DIR." >&2
-  exit 1
-fi
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "[t3-hud] python3 is required to install the native t3-hub binary safely." >&2
   exit 1
 fi
 acquire_install_lock
@@ -1548,79 +1664,10 @@ mkdir -p "$RUN_DIR"
 chmod 0700 "$RUN_DIR" 2>/dev/null || true
 
 RUST_BIN_STATUS=""
-python3 -I - "$RUST_BIN_SOURCE" "$BIN_DIR" <<'T3_INSTALL_RUST_PY_EOF'
-import json
-import os
-import secrets
-import shutil
-import stat
-import subprocess
-import sys
-from contextlib import ExitStack
-
-
-def reject_json_constant(value):
-    raise ValueError(f"invalid JSON constant: {value}")
-
-
-source, bin_dir = sys.argv[1:]
-try:
-    with ExitStack() as resources:
-        directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        parent_fd = os.open(os.path.dirname(bin_dir), directory_flags)
-        resources.callback(os.close, parent_fd)
-        dir_fd = os.open(os.path.basename(bin_dir), directory_flags, dir_fd=parent_fd)
-        resources.callback(os.close, dir_fd)
-
-        with open(source, "rb") as source_file:
-            tmp_name = ".t3-hub." + secrets.token_hex(8)
-            stage_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-            staged_fd = os.open(tmp_name, stage_flags, 0o600, dir_fd=dir_fd)
-            try:
-                with os.fdopen(staged_fd, "wb") as staged_file:
-                    shutil.copyfileobj(source_file, staged_file)
-                    staged_file.flush()
-                    os.fchmod(staged_fd, 0o755)
-                    os.fsync(staged_fd)
-                    staged_stat = os.fstat(staged_fd)
-
-                # Resolve the executable relative to the same directory as the rename.
-                os.fchdir(dir_fd)
-                probe = subprocess.run(
-                    ["./" + tmp_name, "version"], stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, check=True,
-                )
-                version = json.loads(probe.stdout.decode("utf-8"), parse_constant=reject_json_constant)
-                if not isinstance(version, dict) or version.get("ok") is not True or version.get("binary") != "t3-hub":
-                    raise ValueError("version response did not identify t3-hub")
-                capabilities = version.get("capabilities")
-                if not isinstance(capabilities, dict) or any(
-                    capabilities.get(name) is not True for name in ("rustMemory", "rustDaemon", "embeddedAssets")
-                ):
-                    raise ValueError("version response is missing required t3-hub capabilities")
-
-                try:
-                    target_mode = os.stat("t3-hub", dir_fd=dir_fd, follow_symlinks=False).st_mode
-                except FileNotFoundError:
-                    pass
-                else:
-                    if stat.S_ISDIR(target_mode):
-                        raise IsADirectoryError("native t3-hub destination is a directory")
-
-                if not os.path.samestat(staged_stat, os.stat(tmp_name, dir_fd=dir_fd, follow_symlinks=False)):
-                    raise ValueError("staged t3-hub changed during verification")
-                os.rename(tmp_name, "t3-hub", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                tmp_name = None
-            finally:
-                if tmp_name is not None:
-                    try:
-                        os.unlink(tmp_name, dir_fd=dir_fd)
-                    except FileNotFoundError:
-                        pass
-except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as exc:
-    print(f"[t3-hud] Could not install the native t3-hub binary at {bin_dir}/t3-hub: {exc}", file=sys.stderr)
-    sys.exit(1)
-T3_INSTALL_RUST_PY_EOF
+if ! check_or_install_rust_hub install "$RUST_BIN_SOURCE"; then
+  rust_build_guidance
+  exit 1
+fi
 RUST_BIN_STATUS="installed ($BIN_DIR/t3-hub)"
 
 # Hot-reload a live T3 Code window automatically when re-running install.sh.

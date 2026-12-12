@@ -336,7 +336,7 @@ function createSubagentHarness(opts = {}) {
     lastRemotePayload: opts.lastRemotePayload || null,
     hudLocalQuotaEnvironmentId: opts.hudLocalQuotaEnvironmentId ?? "env-local-1",
     readLiveT3State: opts.readLiveT3State || (() => ({ environmentId: "env-local-1" })),
-    getRouteHint: opts.getRouteHint || (() => "/local/main-thread-1"),
+    getRouteHint: opts.getRouteHint || (() => "/env-local-1/main-thread-1"),
     findComposerShell: opts.findComposerShell || (() => doc.querySelector('[data-slot="composer-shell"]')),
     t: (k) => ({ cache: "缓存", cacheSessionShort: "累计缓存" }[k] || k),
     callBackend,
@@ -1647,4 +1647,28 @@ describe("Subagent independent polling, plan isolation, XSS escaping, anti-colli
     assert.equal(payload.subagents[0].runId, "run_1");
     assert.equal(payload.taskStartedAtMs, T_RUN2_USER);
   });
+});
+
+it("0.1.16 blocks a native alias mismatch even while the previous local stats are cached", () => {
+  const h = createSubagentHarness({
+    latestStats: { ok: true, threadId: "main-thread-1", isRemote: false },
+    getRouteHint: () => "/local/main-thread-1",
+    readLiveT3State: () => ({ environmentId: "env-local-1" }),
+  });
+  assert.equal(h.ctx.isConfirmedLocalMainSession(), false);
+});
+
+it("0.1.16 side-chat pane requires a verified child of the current main thread", () => {
+  const h = createSubagentHarness({latestStats:{ok:true,threadId:"main",descendantChildThreadIds:["agent"]}});
+  const main = makeMockEl(), shell = makeMockEl();
+  let sideId = "agent";
+  const side = {getAttribute: name => name === "data-side-chat-pane" ? sideId : null};
+  shell.closest = selector => selector === '[data-side-chat-pane][data-testid="side-thread-pane"]' ? side : null;
+  assert.equal(h.ctx.resolveSubagentThreadId(shell, "main", main),"agent");
+  sideId = "thread:delegated-task:unrelated";
+  assert.equal(h.ctx.resolveSubagentThreadId(shell, "main", main),null);
+  sideId = "ordinary";
+  assert.equal(h.ctx.resolveSubagentThreadId(shell, "main", main),null);
+  sideId = "agent";
+  assert.equal(h.ctx.resolveSubagentThreadId(shell, "other", main),null);
 });

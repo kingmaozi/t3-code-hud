@@ -276,11 +276,12 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
   let ctxMax: number | null;
   let ctxMaxSource: string | null = null;
   let ctxPct: number | null;
+  const validLive = liveContext && Number.isSafeInteger(liveContext.usedTokens) && liveContext.usedTokens >= 0 ? liveContext : null;
   if (!stats || !stats.ok) {
-    if (!stats?.nonThreadRoute && stats?.tokens?.contextUsed == null && liveContext && liveContext.usedTokens > 0) {
-      ctxUsed = dedupeLiveAgy(liveContext.usedTokens, stats?.cache?.displayRate);
-      ctxMax = stats?.tokens?.contextMax ?? liveContext.maxTokens ?? null;
-      ctxMaxSource = stats?.tokens?.contextMaxSource || (liveContext.maxTokens && liveContext.maxTokens > 0 ? "reported" : null);
+    if (!stats?.nonThreadRoute && stats?.tokens?.contextUsed == null && !stats?.tokens?.contextCleared && validLive) {
+      ctxUsed = dedupeLiveAgy(validLive.usedTokens, stats?.cache?.displayRate);
+      ctxMax = stats?.tokens?.contextMax ?? validLive.maxTokens ?? null;
+      ctxMaxSource = stats?.tokens?.contextMaxSource || (validLive.maxTokens && validLive.maxTokens > 0 ? "reported" : null);
       ctxPct = ctxUsed != null && ctxMax != null && ctxMax > 0 ? Math.max(0, Math.min(100, (ctxUsed / ctxMax) * 100)) : null;
     } else {
       ctxUsed = 0;
@@ -289,10 +290,18 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
       ctxPct = 0;
     }
   } else {
-    const rawUsed = stats?.tokens?.contextUsed ?? liveContext?.usedTokens ?? null;
-    ctxUsed = rawUsed != null && stats?.tokens?.contextUsed == null ? dedupeLiveAgy(rawUsed, stats?.cache?.displayRate) : rawUsed;
-    ctxMax = stats?.tokens?.contextMax ?? liveContext?.maxTokens ?? null;
-    ctxMaxSource = stats?.tokens?.contextMaxSource || (liveContext?.maxTokens && liveContext.maxTokens > 0 ? "reported" : null);
+    const tokens = stats.tokens;
+    const liveStamp = validLive?.updatedAt != null ? toEpochMs(validLive.updatedAt) : null;
+    const missing = tokens?.contextUsed == null && !tokens?.contextCleared;
+    // Only the owner's usage feed may replace a projection. An undated clear
+    // has no safe threshold for accepting a later live sample.
+    const fresher = live?.contextWindow && liveStamp != null && Number.isFinite(liveStamp) &&
+      liveStamp > (tokens?.contextUpdatedMs ?? -Infinity) && (!tokens?.contextCleared || tokens.contextUpdatedMs != null);
+    const useLive = validLive && (missing || fresher);
+    ctxUsed = useLive ? dedupeLiveAgy(validLive.usedTokens, stats.cache?.displayRate) : tokens?.contextUsed ?? null;
+    const liveMax = useLive && validLive.maxTokens && validLive.maxTokens > 0 ? validLive.maxTokens : null;
+    ctxMax = liveMax ?? tokens?.contextMax ?? liveContext?.maxTokens ?? null;
+    ctxMaxSource = liveMax != null ? "reported" : tokens?.contextMaxSource || (liveContext?.maxTokens && liveContext.maxTokens > 0 ? "reported" : null);
     ctxPct = ctxUsed != null && ctxMax != null && ctxMax > 0 ? Math.max(0, Math.min(100, (ctxUsed / ctxMax) * 100)) : null;
   }
 

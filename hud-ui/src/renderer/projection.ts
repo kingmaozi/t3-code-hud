@@ -1,3 +1,4 @@
+import { __fwd } from "./forward";
 import { extractLastThreadIdFromHint, getRouteHint, toEpochMs } from "./router-hint";
 import type {
   ProjectionContextUsage,
@@ -8,6 +9,14 @@ import type {
 } from "./types";
 
 type Rec = Record<string, unknown>;
+
+// Keep the shell and pane DOM initialization after the route and projection readers.
+declare module "./forward" {
+  interface HudForwardTable {
+    extractEnvironmentIdFromRouteHint: typeof import("./subagent-pane-dom").extractEnvironmentIdFromRouteHint;
+    getHudReactRoot: typeof import("./window-scope").getHudReactRoot;
+  }
+}
 
 interface UhPropsSnapshot {
   environmentId?: unknown;
@@ -40,21 +49,21 @@ export function buildProjectionPayload(
     if (la === lb) return true;
     return (la === "acpregistry" && lb.startsWith("acpregistry_")) || (lb === "acpregistry" && la.startsWith("acpregistry_"));
   };
-  let lastUsage: ProjectionContextUsage | null = null;
-  let driverUsage: ProjectionContextUsage | null = null;
+  const activeId = thread?.activeProviderThreadId;
+  const owner = activeId ? ctxList.find((pt) => pt?.id === activeId) : undefined;
+  const threadDriver = (pt: Rec | undefined): string =>
+    normalizeProjDriver(pt?.driver || (pt?.providerThreadRef as Rec | undefined)?.driver, pt?.providerInstanceId || pt?.provider);
+  const validCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const contextStamp = (value: unknown): number | null => {
+    const ms = toEpochMs(value);
+    return Number.isFinite(ms) ? ms : null;
+  };
+  let contextUsage: ProjectionContextUsage | null = null;
   for (const pt of ctxList) {
-    if (!pt || !pt.contextUsage) continue;
-    const ptRef = pt.providerThreadRef as Rec | undefined;
-    const drv = normalizeProjDriver(pt.driver || ptRef?.driver, pt.providerInstanceId || pt.provider);
-    const cu = pt.contextUsage as ProjectionContextUsage;
-    if (!drv) lastUsage = cu;
-    if (activeDriver) {
-      if (driversMatch(drv, activeDriver)) driverUsage = cu;
-    } else {
-      lastUsage = cu;
-    }
+    if (!pt || (activeId && pt.id !== activeId)) continue;
+    const usage = pt.contextUsage as ProjectionContextUsage | undefined;
+    if (usage && validCount(usage.usedTokens) && (!activeDriver || driversMatch(threadDriver(pt), activeDriver))) contextUsage = usage;
   }
-  const contextUsage = activeDriver ? driverUsage : lastUsage;
   const isRunningStatus = (st: string): boolean => st === "running" || st === "starting" || st === "in_progress";
   const isActiveTurnStatus = (st: string): boolean => st === "running" || st === "pending" || st === "starting" || st === "in_progress";
   const providerSessions = Array.isArray(p.providerSessions) ? (p.providerSessions as Rec[]) : [];
@@ -209,6 +218,51 @@ export function buildProjectionPayload(
     return obsMs > s && obsMs - s < 600000 ? obsMs : null;
   };
   const rawItems = (Array.isArray(p.turnItems) && (p.turnItems as Rec[])) || (Array.isArray(p.items) && (p.items as Rec[])) || null;
+  // Keep billable turns intact. A rewind changes the current context only.
+  const rolledBack = new Set(runs.filter((r) => r?.status === "rolled_back" && r.id != null).map((r) => r.id));
+  const attempts = Array.isArray(p.attempts) ? (p.attempts as Rec[]) : [];
+  const discarded = new Set(attempts.filter((a) => a?.id != null && rolledBack.has(a.runId)).map((a) => a.id));
+  const ownerDriver = threadDriver(owner);
+  let latestUsage: ProjectionContextUsage | null = null;
+  let contextUpdatedMs: number | null = null;
+  let discardedMs: number | null = null;
+  let contextCleared = false;
+  let siblingPrompt = false;
+  for (const turn of providerTurns) {
+    if (!turn || (turn.threadId && !matchTid(String(turn.threadId), String(thread?.id || "")))) continue;
+    if (activeId && turn.providerThreadId !== activeId) {
+      if (turn.providerThreadId && turn.turnTokenUsage) siblingPrompt = true;
+      continue;
+    }
+    const driver = turnDriverOf(turn) || ownerDriver;
+    if (activeDriver && (driver ? !driversMatch(driver, activeDriver) : !activeId)) continue;
+    const usage = turn.tokenUsage as ProjectionContextUsage | undefined;
+    const stamp = contextStamp(usage?.updatedAt);
+    if (discarded.has(turn.runAttemptId)) {
+      contextCleared = true;
+      if (stamp != null) discardedMs = Math.max(discardedMs ?? -Infinity, stamp);
+      continue;
+    }
+    if (usage && stamp != null && stamp >= (contextUpdatedMs ?? -Infinity) && validCount(usage.usedTokens)) {
+      latestUsage = usage;
+      contextUpdatedMs = stamp;
+    }
+  }
+  if (latestUsage || contextCleared) contextUsage = latestUsage;
+  else if (contextUsage) contextUpdatedMs = contextStamp(contextUsage.updatedAt ?? owner?.updatedAt);
+  const contextMax = contextUsage?.maxTokens;
+  for (const item of rawItems || []) {
+    if (item?.type !== "compaction" || item.status !== "completed" || rolledBack.has(item.runId) ||
+        discarded.has(item.runAttemptId) || (item.threadId && !matchTid(String(item.threadId), String(thread?.id || ""))) ||
+        (activeId && item.providerThreadId && item.providerThreadId !== activeId)) continue;
+    const driver = itemDriverOf(item);
+    if (driver && activeDriver && !driversMatch(driver, activeDriver)) continue;
+    const stamp = contextStamp(item.completedAt ?? item.updatedAt);
+    if (stamp == null || stamp <= (contextUpdatedMs ?? -Infinity)) continue;
+    contextUpdatedMs = stamp;
+    contextUsage = validCount(item.afterTokenCount) ? { usedTokens: item.afterTokenCount, maxTokens: contextMax } : null;
+    contextCleared = !contextUsage;
+  }
   const nodeItems = rawItems || (Array.isArray(p.nodes) ? (p.nodes as Rec[]) : []);
   const toolIntervals: ToolIntervalEntry[] = [];
   for (const n of nodeItems) {
@@ -370,7 +424,9 @@ export function buildProjectionPayload(
   const rawSubagents = Array.isArray(p.subagents) ? (p.subagents as Rec[]) : [];
   const subagents = rawSubagents.map((s) => {
     const rawSubRunId = s?.runId ?? s?.run_id ?? null;
+    const childThreadId = s?.childThreadId ?? s?.child_thread_id;
     return {
+      childThreadId: typeof childThreadId === "string" ? childThreadId : null,
       runId: rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null,
       status: typeof s?.status === "string" ? s.status : null,
       startedAt: (s?.startedAt ?? s?.started_at ?? null) as string | number | null,
@@ -433,10 +489,12 @@ export function buildProjectionPayload(
     activeSubagentCount++;
   }
   const tid = String(thread?.id || "");
-  const uhMatches = Boolean(uhProps && (!tid || !uhProps.threadId || String(uhProps.threadId) === tid));
+  const projectionEnv = stEnvId || thread?.environmentId;
+  const uhMatches = Boolean(uhProps && (!tid || String(uhProps.threadId) === tid) &&
+    (!projectionEnv || uhProps.environmentId === projectionEnv));
   return {
     sampledAtMs,
-    environmentId: String(stEnvId || (uhMatches && uhProps ? uhProps.environmentId : "") || ""),
+    environmentId: String(projectionEnv || (uhMatches && uhProps ? uhProps.environmentId : "") || ""),
     threadId: tid || (uhMatches && uhProps ? String(uhProps.threadId || "") : ""),
     title: String(thread?.title || ""),
     provider: activeDriver,
@@ -451,6 +509,9 @@ export function buildProjectionPayload(
     taskStartedAtMs,
     taskRunId,
     contextUsage,
+    contextCleared: (contextCleared || siblingPrompt) && !contextUsage,
+    // Even when an older turn survives, stale live data from the rewind must not win.
+    contextUpdatedMs: discardedMs == null ? contextUpdatedMs : Math.max(contextUpdatedMs ?? -Infinity, discardedMs),
     toolIntervals,
     turns,
     gitCwd: (uhMatches && uhProps?.gitCwd) || (typeof thread?.worktreePath === "string" ? thread.worktreePath : null),
@@ -458,7 +519,19 @@ export function buildProjectionPayload(
 }
 
 export function readFiberThreadProjection(expectedThreadId?: string): ProjectionPayload | null {
-  const expected = extractLastThreadIdFromHint(expectedThreadId);
+  const route = (expectedThreadId || "").split(/[?#]/, 1)[0] || "";
+  const parts = route.split("/").filter(Boolean);
+  const scoped = parts[0] === "_t3_env_";
+  if (scoped && parts.length !== 3) return null;
+  const environment = __fwd.extractEnvironmentIdFromRouteHint(route);
+  if (scoped || environment) {
+    try {
+      if (!environment || decodeURIComponent(parts[scoped ? 1 : 0] || "") !== environment) return null;
+    } catch {
+      return null;
+    }
+  }
+  const expected = extractLastThreadIdFromHint(environment && !scoped ? "/_t3_env_/" + parts.join("/") : route);
   if (expected === "__NEW__" || expected === "__ROUTE_invalid__") return null;
   if (expectedThreadId && !expected) return null;
   const fullyDecode = (v: unknown): string => {
@@ -509,11 +582,12 @@ export function readFiberThreadProjection(expectedThreadId?: string): Projection
   let fallbackSt: Rec | null = null;
   let fallbackItems: Rec[] | null = null;
   try {
-    const rootEl = document.getElementById("root") as unknown as Rec | null;
+    const rootEl = __fwd.getHudReactRoot() as Rec | null;
     if (!rootEl) return null;
     const fk = Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
     if (!fk) return null;
-    const stack: unknown[] = [rootEl[fk]];
+    const entry = rootEl[fk] as Rec | undefined;
+    const stack: unknown[] = [(entry?.stateNode as Rec | undefined)?.current || entry?.current || entry];
     const seen = new Set<unknown>();
     let visited = 0;
     while (stack.length && visited < 20000) {
@@ -521,9 +595,15 @@ export function readFiberThreadProjection(expectedThreadId?: string): Projection
       if (!f || seen.has(f)) continue;
       seen.add(f);
       visited++;
+      if (f.sibling) stack.push(f.sibling);
+      const mp = f.memoizedProps as Rec | null | undefined;
+      if ((mp?.popout as Rec | undefined)?.threadRef || mp?.["data-side-chat-pane"] != null) continue;
+      if ((mp?.embedded || typeof mp?.isServerThread === "boolean") &&
+          ((environment && mp.environmentId && mp.environmentId !== environment) ||
+           (mp.threadId && (expected || mp.embedded) && !sameThreadId(mp.threadId, expected)))) continue;
       try {
-        const mp = f.memoizedProps as Rec | null | undefined;
-        if (mp && typeof mp === "object" && "gitCwd" in mp && "isServerThread" in mp) {
+        if (mp && typeof mp === "object" && "gitCwd" in mp && "isServerThread" in mp &&
+            (!environment || mp.environmentId === environment)) {
           const candTid = String(mp.threadId || "");
           if (!uhProps || (expected && sameThreadId(candTid, expected))) {
             uhProps = {
@@ -548,11 +628,15 @@ export function readFiberThreadProjection(expectedThreadId?: string): Projection
           if (st && typeof st === "object" && proj && Array.isArray(proj.providerTurns)) {
             const pThread = proj.thread as Rec | undefined;
             const pid = String(pThread?.id || "");
-            if (!fallbackSt) {
+            const env = st.environmentId ?? pThread?.environmentId ?? mp?.environmentId;
+            const matchesEnv = !environment || (env === environment &&
+              (pThread?.environmentId == null || pThread.environmentId === environment) &&
+              (mp?.environmentId == null || mp.environmentId === environment));
+            if (!expected && !fallbackSt) {
               fallbackSt = st;
               fallbackItems = fiberItemsOf(st);
             }
-            if (expected && sameThreadId(pid, expected) && !matchedSt) {
+            if (expected && matchesEnv && sameThreadId(pid, expected) && !matchedSt) {
               matchedSt = st;
               matchedItems = fiberItemsOf(st);
             }
@@ -565,14 +649,13 @@ export function readFiberThreadProjection(expectedThreadId?: string): Projection
       }
       if (matchedSt && uhProps && (!expected || sameThreadId(String(uhProps.threadId || ""), expected))) break;
       if (f.child) stack.push(f.child);
-      if (f.sibling) stack.push(f.sibling);
     }
   } catch {
     // ignore
   }
 
   if (matchedSt) {
-    return buildProjectionPayload(withFiberItems(matchedSt.projection as Rec, matchedItems), matchedSt.environmentId, uhProps);
+    return buildProjectionPayload(withFiberItems(matchedSt.projection as Rec, matchedItems), environment || matchedSt.environmentId, uhProps);
   }
   if (!expectedThreadId && fallbackSt) {
     return buildProjectionPayload(withFiberItems(fallbackSt.projection as Rec, fallbackItems), fallbackSt.environmentId, uhProps);
@@ -590,6 +673,8 @@ export function readFiberThreadProjection(expectedThreadId?: string): Projection
       isRunning: false,
       subagentCount: 0,
       contextUsage: null,
+      contextCleared: false,
+      contextUpdatedMs: null,
       toolIntervals: [],
       turns: [],
       gitCwd: uhProps.gitCwd || null,
@@ -610,7 +695,7 @@ export function getHudRemoteProject(
   let envPart: string | null = null;
   const first = parts[0] || "";
   if (first === "_t3_env_" && parts.length === 3) envPart = parts[1] || null;
-  else if (parts.length === 2 && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(first)) envPart = first;
+  else if (parts.length === 2 && __fwd.extractEnvironmentIdFromRouteHint(route)) envPart = first;
   if (!envPart) return null;
   let routeEnv: string;
   try {
@@ -618,7 +703,8 @@ export function getHudRemoteProject(
   } catch {
     return null;
   }
-  if (routeEnv !== wantedEnv || extractLastThreadIdFromHint(route) !== wantedThread) return null;
+  const scopedRoute = parts.length === 2 ? "/_t3_env_/" + parts.join("/") : route;
+  if (routeEnv !== wantedEnv || extractLastThreadIdFromHint(scopedRoute) !== wantedThread) return null;
   const hasControlChars = (s: string): boolean => {
     for (let i = 0; i < s.length; i++) {
       const code = s.charCodeAt(i);
@@ -627,7 +713,7 @@ export function getHudRemoteProject(
     return false;
   };
   try {
-    const rootEl = document.getElementById("root") as unknown as Rec | null;
+    const rootEl = __fwd.getHudReactRoot() as Rec | null;
     const key = rootEl && Object.keys(rootEl).find((name) => name.startsWith("__reactContainer") || name.startsWith("__reactFiber"));
     let entry = (key && rootEl ? rootEl[key] : null) as Rec | null;
     const ancestors = new Set<unknown>();
@@ -644,6 +730,10 @@ export function getHudRemoteProject(
       if (!fiber || seen.has(fiber)) continue;
       seen.add(fiber);
       const props = fiber.memoizedProps as Rec | undefined;
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if ((props?.popout as Rec | undefined)?.threadRef || props?.["data-side-chat-pane"] != null) continue;
+      if ((props?.embedded || typeof props?.isServerThread === "boolean") &&
+          ((props.environmentId && props.environmentId !== wantedEnv) || (props.threadId && props.threadId !== wantedThread))) continue;
       const cwd = props?.gitCwd;
       const absolute = typeof cwd === "string" && (cwd.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cwd));
       const safe = absolute && !hasControlChars(cwd) && !cwd.split(/[\\/]+/).includes("..");
@@ -651,7 +741,6 @@ export function getHudRemoteProject(
         if (getRouteHint() !== routeHint) return null;
         return { environmentId: wantedEnv, threadId: wantedThread, projectRoot: cwd };
       }
-      if (fiber.sibling) stack.push(fiber.sibling);
       if (fiber.child) stack.push(fiber.child);
     }
   } catch {

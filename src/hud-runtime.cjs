@@ -367,7 +367,7 @@ function checkNodeCapabilities(nodeBin, { useRunAsNode = false, execImpl = spawn
   try {
     const r = execImpl(
       nodeBin,
-      ["-e", 'require("node:sqlite"); if (typeof WebSocket !== "function") process.exit(2);'],
+      ["-e", 'if (typeof fetch !== "function" || typeof WebSocket !== "function") process.exit(2);'],
       { env, timeout: 4000, stdio: "ignore" }
     );
     ok = Boolean(r && r.status === 0);

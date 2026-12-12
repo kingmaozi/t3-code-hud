@@ -89,7 +89,12 @@ let composerSurfaceEditor: Element | null = null;
 let composerSurfaceShell: Element | null = null;
 
 export function findComposerShell(): Element | null {
-  if (!composerShell?.isConnected) composerShell = document.querySelector('[data-slot="composer-shell"]');
+  if (!composerShell?.isConnected || composerShell.closest?.("[data-side-chat-pane]")) {
+    const candidate = document.querySelector('[data-slot="composer-shell"]');
+    composerShell = candidate?.closest?.("[data-side-chat-pane]")
+      ? Array.from(document.querySelectorAll('[data-slot="composer-shell"]')).find(el => !el.closest("[data-side-chat-pane]")) || null
+      : candidate;
+  }
   return composerShell;
 }
 

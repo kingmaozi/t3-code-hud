@@ -181,6 +181,18 @@ test("all kept JS/CJS/MJS modules pass node --check, shell scripts pass bash -n,
   }
 });
 
+test("host runner requires fetch and WebSocket without loading SQLite", () => {
+  const { checkNodeCapabilities } = require("../src/hud-runtime.cjs");
+  const probe = globals => checkNodeCapabilities("fixture", { execImpl: (_, [, code]) => {
+    require("node:vm").runInNewContext(code, globals);
+    return { status: 0 };
+  } });
+  assert.equal(probe({ fetch() {}, WebSocket() {} }), true);
+  assert.equal(probe({ fetch() {} }), false);
+  assert.equal(probe({ WebSocket() {} }), false);
+  for (const file of ["install.sh", "bin/t3-hud"]) assert.doesNotMatch(fs.readFileSync(path.join(REPO, file), "utf8"), /node:sqlite/);
+});
+
 test("src/hud-runtime.cjs supports atomic JSON read/write, rejects symlinks, and manages telemetry opt-out config", (t) => {
   const runtime = require("../src/hud-runtime.cjs");
   const root = makeTempDir(t, "t3-hud-runtime-");

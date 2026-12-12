@@ -1219,6 +1219,20 @@ test("promoted draft detection refreshes context when storage changes without a 
   assert.match(drawerSource, /routeTimer = setInterval\([^]*?checkRoute\(\)/);
 });
 
+test("local thread hints follow the resolved router even with a stale draft hash", async () => {
+  const calls = [];
+  const ui = harness(async (action, payload) => {
+    if (action === "hub:getContext") calls.push(payload);
+    return { threadId: "local", projectRoot: "/fixture", steps: [] };
+  }, {
+    window: { __TSR_ROUTER__: { state: { location: { pathname: "/threads/local" } } } },
+    location: { pathname: "/", hash: "#/draft/old", href: "t3code://app/#/draft/old" },
+  });
+  await ui.refreshContext();
+  assert.equal(calls.at(-1).routeHint, "/threads/local");
+  assert.equal(calls.at(-1).threadHint, "t3code://app/#/threads/local");
+});
+
 test("resolved router route overrides a stale draft hash and route polling follows chat switches", async () => {
   const environmentId = "11111111-1111-4111-8111-111111111111", calls = [];
   const router = { state: { location: { pathname: `/${environmentId}/thread-a`, searchStr: "" } } };
@@ -1927,12 +1941,12 @@ test("topbar update pill hides on current/error, shows available/recoverable/uns
   const generalHtml = ui.nodes.get("#t3-hub-settings-general-pane").innerHTML;
   assert.match(generalHtml, /HUD 版本与热更新/);
   assert.match(generalHtml, /默认开启。仅在空闲（抽屉与设置均关闭、窗口可见）且新版本支持热更包时自动静默热加载，绝不重启 T3。/);
-  assert.match(generalHtml, /git pull &amp;&amp; bash \.\/install\.sh/);
+  assert.match(generalHtml, /git pull --ff-only &amp;&amp; cargo build --release --locked --manifest-path rust\/Cargo\.toml -p t3-cli &amp;&amp; bash \.\/install\.sh/);
   assert.match(generalHtml, /href="https:\/\/github\.com\/kingmaozi\/t3-code-hud\/releases"/);
   assert.doesNotMatch(generalHtml, /javascript:/i);
 
   await ui.copyHudUpdateCommand();
-  assert.equal(copied.at(-1), "git pull && bash ./install.sh");
+  assert.equal(copied.at(-1), "git pull --ff-only && cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli && bash ./install.sh");
 
   // Toggle autoHotUpdate persists via hub:update:config:set (opt-out false, then back to true)
   assert.equal(ui.state.autoHotUpdate, true);

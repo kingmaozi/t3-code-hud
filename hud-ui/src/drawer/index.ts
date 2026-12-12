@@ -17,7 +17,7 @@ import {
 } from "./helpers";
 import { createPlanBoard } from "./plan-board";
 import { createPluginHost } from "./plugin-host";
-import { createRouterContext, type ScopeAnchor } from "./router-context";
+import { chatEnvironmentId, createRouterContext, type ScopeAnchor } from "./router-context";
 import { createSettingsPanel } from "./settings-panel";
 import { DRAWER_SHELL_HTML, DRAWER_STYLE_SEGMENTS, icon, spinner } from "./styles";
 import type {
@@ -46,7 +46,7 @@ const UUID_RE = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 window.__t3HubDrawerEmbedded = true;
 const previous = window.__t3SidecarHub;
 const previousOptions = previous?.options || {};
-let restored: DrawerSnapshot | null = previous?.snapshot?.() || null;
+let restored: DrawerSnapshot | null = previous?.snapshot?.() || popoutSnapshot || null;
 try {
   previous?.destroy?.();
 } catch {
@@ -114,7 +114,13 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     action: string,
     payload: HubRpcActionMap[HubRpcAction]["request"] | Record<string, unknown> = {},
   ): Promise<unknown> {
-    const result = (await hubRpc(action, payload as Record<string, unknown>)) as HubRpcEnvelope<unknown> | null | undefined;
+    let body = payload as Record<string, unknown>;
+    if (body.projectRoot && (action.startsWith("memory:") || action === "embed:status")) {
+      const routeHint = routerMod.routeHint();
+      const environmentId = chatEnvironmentId(routeHint) || state.context?.environmentId || state.context?.environment?.id;
+      body = { ...body, routeHint, threadId: routerMod.currentThreadId(), ...(environmentId ? { environmentId } : {}) };
+    }
+    const result = (await hubRpc(action, body)) as HubRpcEnvelope<unknown> | null | undefined;
     if (result?.ok === false || result?.success === false) {
       const errObj = typeof result.error === "object" && result.error ? result.error : null;
       const error = new Error(
@@ -542,7 +548,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     setOpen(state.open, false);
     void refreshContext();
     scheduleBoardPoll();
-    if (!opts.__testHarness) {
+    if (!opts.__testHarness && !popoutRouter) {
       restoreHudUpdateCache();
       void loadHudUpdateConfig();
       scheduleHudUpdateCheck();
@@ -562,6 +568,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
   }
 
   const api: SidecarHubApi = {
+    installThreadDrawer: popoutRouter ? null : installT3Drawer,
     options: opts,
     pluginHost,
     open: () => setOpen(true),

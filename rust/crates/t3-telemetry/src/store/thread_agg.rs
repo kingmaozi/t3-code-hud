@@ -1,5 +1,6 @@
 //! Single-thread telemetry aggregation combining native provider logs/DBs and `statev2.sqlite` turn fallback.
 
+use super::context::{Window, token_count};
 use super::paths::{
     TelemetryPaths, find_antigravity_conv_db, find_codex_session_jsonl_guarded,
     find_muse_session_jsonl_guarded, is_safe_telemetry_id, latest_file_mtime_ms,
@@ -34,6 +35,7 @@ pub(super) fn aggregate_single_thread(
         fallback_provider,
         active_provider_thread_id,
     } = target;
+    let active_provider_thread_id = active_provider_thread_id.filter(|id| !id.is_empty());
     let p_thread_rows = load_provider_threads(conn, thread_id)?;
     let turn_rows = load_provider_turns(conn, thread_id)?;
 
@@ -84,7 +86,7 @@ pub(super) fn aggregate_single_thread(
                 let ctx_usage = payload.as_ref().and_then(|p| p.get("contextUsage"));
                 let used = ctx_usage
                     .and_then(|cu| cu.get("usedTokens"))
-                    .and_then(|v| val_positive_u64(Some(v)));
+                    .and_then(token_count);
                 let max = ctx_usage
                     .and_then(|cu| cu.get("maxTokens"))
                     .and_then(|v| val_positive_u64(Some(v)));
@@ -150,9 +152,48 @@ pub(super) fn aggregate_single_thread(
         }
     }
 
+    let latest_turn = turn_rows.last();
+    let latest_turn_payload = latest_turn.and_then(|t| parse_json_opt(t.payload_json.as_deref()));
+    let latest_turn_driver = latest_turn_payload
+        .as_ref()
+        .and_then(|p| resolve_turn_driver(p, &provider_thread_driver_by_id));
+    let owner = active_provider_thread_id
+        .and_then(|id| provider_thread_driver_by_id.get(id).map(String::as_str));
+    let current_driver = fallback_provider
+        .filter(|d| !d.is_empty())
+        .or(owner)
+        .or(latest_turn_driver.as_deref())
+        .or(latest_driver.as_deref());
+    let provider_changed = latest_turn_driver
+        .as_deref()
+        .or(latest_driver.as_deref())
+        .is_some_and(|driver| Some(driver) != current_driver);
+    let is_running = !provider_changed
+        && latest_turn.is_some_and(|t| is_turn_active(t, latest_turn_payload.as_ref()));
+    let ctx_info = current_driver
+        .and_then(|d| contexts_by_driver.get(d))
+        .filter(|c| active_provider_thread_id.is_none() || c.is_active);
+    // The selected provider can change before its new provider thread exists.
+    let owner_matches = owner.is_none_or(|d| Some(d) == current_driver);
+    let mut window = Window::new(conn, thread_id)?;
+
     // Also harvest AGY conversation IDs directly from provider_turns (deduplicated via BTreeMap).
     for tr in &turn_rows {
         let payload = parse_json_opt(tr.payload_json.as_deref());
+        let pt = extract_turn_provider_thread_id(tr, payload.as_ref());
+        if owner_matches && active_provider_thread_id.is_none_or(|active| pt == Some(active)) {
+            let explicit = payload
+                .as_ref()
+                .and_then(|p| resolve_turn_driver(p, &provider_thread_driver_by_id));
+            let mapped = pt.and_then(|id| provider_thread_driver_by_id.get(id).map(String::as_str));
+            let driver = explicit.as_deref().or(mapped);
+            if current_driver.is_none_or(|expected| {
+                mapped.is_none_or(|d| d == expected)
+                    && driver.map_or(active_provider_thread_id.is_some(), |d| d == expected)
+            }) {
+                window.observe(tr.attempt_id.as_deref(), payload.as_ref());
+            }
+        }
         let turn_ref = payload.as_ref().and_then(|p| p.get("nativeTurnRef"));
         if turn_ref
             .and_then(|r| r.get("driver"))
@@ -174,13 +215,15 @@ pub(super) fn aggregate_single_thread(
         }
     }
 
-    // Determine latest turn active status and driver.
-    let latest_turn = turn_rows.last();
-    let latest_turn_payload = latest_turn.and_then(|t| parse_json_opt(t.payload_json.as_deref()));
-    let latest_turn_driver = latest_turn_payload
-        .as_ref()
-        .and_then(|p| resolve_turn_driver(p, &provider_thread_driver_by_id));
-    let is_running = latest_turn.is_some_and(|t| is_turn_active(t, latest_turn_payload.as_ref()));
+    if owner_matches {
+        window.compact(
+            conn,
+            thread_id,
+            active_provider_thread_id,
+            current_driver,
+            ctx_info,
+        )?;
+    }
 
     // Collect native provider session logs/DBs (anchored via SafePathGuard where applicable).
     let mut native_parts: Vec<NativePart> = Vec::new();
@@ -410,11 +453,24 @@ pub(super) fn aggregate_single_thread(
         }
 
         let last_part = &native_parts[native_parts.len() - 1];
-        let eff_driver = latest_turn_driver.or_else(|| Some(last_part.driver.clone()));
+        let eff_driver = current_driver.or(Some(last_part.driver.as_str()));
+        let active_native = native_parts.iter().rev().find(|part| {
+            Some(part.driver.as_str()) == eff_driver
+                && active_provider_thread_id.is_none_or(|id| {
+                    provider_thread_to_native
+                        .get(id)
+                        .is_some_and(|(driver, native)| {
+                            driver == &part.driver && native == &part.native_id
+                        })
+                })
+        });
+        if provider_changed || Some(last_part.driver.as_str()) != eff_driver {
+            latest_model = fallback_model.map(str::to_owned);
+        }
 
         // AGY direct-match dedup refinement for latest turn cache rate (matching backend.cjs:3405-3414).
         let mut effective_turn_cache_rate = raw_turn_cache_rate;
-        if eff_driver.as_deref() == Some("antigravity")
+        if eff_driver == Some("antigravity")
             && let Some(u) = latest_turn_payload
                 .as_ref()
                 .and_then(|p| p.get("turnTokenUsage"))
@@ -459,31 +515,26 @@ pub(super) fn aggregate_single_thread(
             .map(|(k, b)| (k, (((b.tok as f64) / b.sec) * 10.0).round() / 10.0))
             .collect();
 
-        let ctx_info = eff_driver
-            .as_deref()
-            .and_then(|d| contexts_by_driver.get(d));
         let context_used = ctx_info
             .and_then(|c| c.used)
-            .or(last_part.summary.last_context_prompt);
+            .or_else(|| active_native.and_then(|part| part.summary.last_context_prompt));
         let (context_max, context_max_source) = resolve_context_max(
             ctx_info
                 .and_then(|c| c.max)
-                .or(last_part.summary.context_max),
+                .or_else(|| active_native.and_then(|part| part.summary.context_max)),
             if ctx_info.and_then(|c| c.max).is_some() {
                 Some("reported".to_owned())
             } else {
-                last_part.summary.context_max_source.clone()
+                active_native.and_then(|part| part.summary.context_max_source.clone())
             },
             catalog,
             latest_model.as_deref(),
-            eff_driver.as_deref(),
+            eff_driver,
         );
 
-        let _ = &last_part.native_id;
-
-        return Ok(SingleThreadTelemetry {
+        return Ok(window.apply(SingleThreadTelemetry {
             source: "native".to_owned(),
-            provider: eff_driver,
+            provider: eff_driver.map(str::to_owned),
             model: latest_model,
             is_running,
             turn_count: if turn_rows.is_empty() {
@@ -501,16 +552,22 @@ pub(super) fn aggregate_single_thread(
             usd,
             saved_usd,
             session_cache_rate,
-            turn_cache_rate: effective_turn_cache_rate,
-            last_call_cache_rate: last_part.summary.last_step_cache_rate,
+            turn_cache_rate: if provider_changed {
+                None
+            } else {
+                effective_turn_cache_rate
+            },
+            last_call_cache_rate: active_native.and_then(|part| part.summary.last_step_cache_rate),
             tok_per_sec: session_avg_tps,
-            last_decode_tps: last_part.summary.last_decode_tps,
+            last_decode_tps: active_native.and_then(|part| part.summary.last_decode_tps),
             e2e_tok_per_sec: last_part.summary.e2e_tok_per_sec,
             by_model_speed,
             context_used,
+            context_updated_ms: None,
+            context_cleared: false,
             context_max,
             context_max_source,
-        });
+        }));
     }
 
     // Fallback via statev2.sqlite provider turns (`turnTokenUsage`).
@@ -629,10 +686,9 @@ pub(super) fn aggregate_single_thread(
         None
     };
 
-    let eff_driver = latest_turn_driver.or(latest_driver);
-    let ctx_info = eff_driver
-        .as_deref()
-        .and_then(|d| contexts_by_driver.get(d));
+    if provider_changed {
+        latest_model = fallback_model.map(str::to_owned);
+    }
     let (context_max, context_max_source) = resolve_context_max(
         ctx_info.and_then(|c| c.max),
         if ctx_info.and_then(|c| c.max).is_some() {
@@ -642,12 +698,12 @@ pub(super) fn aggregate_single_thread(
         },
         catalog,
         latest_model.as_deref(),
-        eff_driver.as_deref(),
+        current_driver,
     );
 
-    Ok(SingleThreadTelemetry {
+    Ok(window.apply(SingleThreadTelemetry {
         source: "sqlite-fallback".to_owned(),
-        provider: eff_driver,
+        provider: current_driver.map(str::to_owned),
         model: latest_model,
         is_running,
         turn_count: turn_rows.len() as u64,
@@ -661,14 +717,24 @@ pub(super) fn aggregate_single_thread(
         usd,
         saved_usd,
         session_cache_rate,
-        turn_cache_rate: raw_turn_cache_rate,
+        turn_cache_rate: if provider_changed {
+            None
+        } else {
+            raw_turn_cache_rate
+        },
         last_call_cache_rate: None,
         tok_per_sec,
-        last_decode_tps: last_turn_tps,
+        last_decode_tps: if provider_changed {
+            None
+        } else {
+            last_turn_tps
+        },
         e2e_tok_per_sec: tok_per_sec,
         by_model_speed: BTreeMap::new(),
         context_used: ctx_info.and_then(|c| c.used),
+        context_updated_ms: None,
+        context_cleared: false,
         context_max,
         context_max_source,
-    })
+    }))
 }

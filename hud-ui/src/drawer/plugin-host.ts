@@ -225,6 +225,7 @@ export function createPluginHost(rt: DrawerRuntime): PluginHostModule {
   }
 
   const pluginHost: HubPluginHost = {
+    mountedFactory: (id) => mountedPlugins.has(id) ? pluginFactories.get(id) : null,
     register(id: string, factory: PluginFactory): PluginInstance | null {
       if (rt.disposed || typeof id !== "string" || !id.trim() || typeof factory !== "function") return null;
       const pid = id.trim();

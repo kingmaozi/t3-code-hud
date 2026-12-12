@@ -26,6 +26,7 @@ export interface HudDaemonStatusResponse {
 }
 
 export interface HudThreadStatsRequest {
+  environmentId?: string;
   threadId?: string;
 }
 
@@ -61,6 +62,8 @@ export interface HudTokenUsage {
   subagentTokens: number;
   total: number;
   contextUsed: number | null;
+  contextCleared: boolean;
+  contextUpdatedMs: number | null;
   contextMax: number | null;
   contextMaxSource: string | null;
 }
@@ -130,6 +133,8 @@ export interface RawThreadTelemetrySnapshot {
   e2eTokPerSec: number | null;
   byModelSpeed: Record<string, number>;
   contextUsed: number | null;
+  contextCleared: boolean;
+  contextUpdatedMs: number | null;
   contextMax: number | null;
   contextMaxSource: string | null;
   subagentCount: number;
@@ -146,6 +151,8 @@ export interface RawThreadTelemetrySnapshot {
 }
 
 export interface HudThreadStatsResponse {
+  isRemote: boolean;
+  descendantChildThreadIds: string[];
   ok: boolean;
   threadId: string | null;
   projectId: string | null;
@@ -157,7 +164,7 @@ export interface HudThreadStatsResponse {
   telemetrySource: string;
   provider: string | null;
   model: string | null;
-  environmentId?: string;
+  environmentId?: string | null;
   isRunning: boolean;
   turnCount: number;
   stepCount: number;
@@ -422,6 +429,7 @@ export interface HudBoardArtifact {
 }
 
 export interface HudBoardGetRequest {
+  environmentId?: string;
   threadId?: string;
   projectRoot?: string;
   strictThreadMatch: boolean;
@@ -502,6 +510,7 @@ export interface HudArtifactPreviewResponse {
 }
 
 export interface HudHubContextRequest {
+  environmentId?: string;
   routeHint?: string;
   threadHint?: string;
   threadId?: string;

@@ -46,17 +46,21 @@
 
 ---
 
-## 한 줄 설치
+## 업그레이드 (Apple Silicon)
+
+v1.5.1 전체 업그레이드 패키지의 SHA-256을 확인하세요. 작업이 끝나면 T3를 닫고 압축을 푼 디렉터리에서 실행하세요. 이전 버전으로 복원하려면 같은 위치에서 `node scripts/upgrade-hud.cjs --rollback`을 실행하세요.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kingmaozi/t3-code-hud/main/install.sh | bash
+node scripts/upgrade-hud.cjs --check
+node scripts/upgrade-hud.cjs --apply
 ```
 
 또는 클론 후 설치:
 
 ```bash
-git clone https://github.com/kingmaozi/t3-code-hud.git
+git clone --branch v1.5.1 https://github.com/kingmaozi/t3-code-hud.git
 cd t3-code-hud
+cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli
 ./install.sh
 ```
 
@@ -75,7 +79,7 @@ t3-hud restart
 ```bash
 t3-hud start     # HUD 마운트 T3 시작(순정 실행 중이면 심리스 재시작)
 t3-hud restart   # 우아한 재시작 후 HUD 재마운트
-t3-hud reload    # 재시작 없이 UI+백엔드 핫 리로드
+t3-hud reload    # UI를 새로 고치고 데몬에 다시 연결
 t3-hud status    # PID + 마운트 상태 + 언어 설정
 t3-hud lang zh   # 중국어
 t3-hud lang en   # English

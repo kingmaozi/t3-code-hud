@@ -6,6 +6,7 @@
 //! Missing databases gracefully yield empty snapshots and never create or mutate any database file.
 
 mod aggregator;
+mod context;
 mod paths;
 mod payload;
 mod queries;
@@ -17,6 +18,8 @@ mod types;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_context;
 #[cfg(test)]
 mod tests_sqlite;
 

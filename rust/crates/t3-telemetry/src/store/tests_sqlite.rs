@@ -209,6 +209,11 @@ fn same_driver_mixed_native_and_missing_log_sessions_both_counted_without_drop()
                 updated_at TEXT,
                 payload_json TEXT
             );
+            CREATE TABLE orchestration_v2_projection_provider_sessions (
+                thread_id TEXT, provider TEXT, driver TEXT, model TEXT, status TEXT, updated_at TEXT
+            );
+            INSERT INTO orchestration_v2_projection_provider_sessions VALUES
+                ('mixed-codex', 'opencode', 'opencode', 'old-model', 'running', '2026-11-16T10:06:00Z');
             CREATE TABLE orchestration_v2_projection_provider_threads (
                 thread_id TEXT,
                 provider_thread_id TEXT,
@@ -231,7 +236,7 @@ fn same_driver_mixed_native_and_missing_log_sessions_both_counted_without_drop()
         conn.execute(
             "INSERT INTO orchestration_v2_projection_threads VALUES \
              ('mixed-codex', 'p1', 'Mixed Codex', 'codex', '2026-11-16T10:05:00Z', ?1)",
-            [r#"{"modelSelection":{"provider":"codex","model":"gpt-6.2-sol"}}"#],
+            [r#"{"activeProviderThreadId":"pt-b","modelSelection":{"provider":"codex","model":"gpt-6.2-sol"}}"#],
         )
         .map_err(|e| T3Error::Sqlite(e.to_string()))?;
 
@@ -252,7 +257,7 @@ fn same_driver_mixed_native_and_missing_log_sessions_both_counted_without_drop()
         conn.execute(
             "INSERT INTO orchestration_v2_projection_provider_turns VALUES \
              ('mixed-codex', 'turn-a1', 'pt-a', 'completed', '2026-11-16T10:00:00Z', '2026-11-16T10:00:02Z', ?1)",
-            [r#"{"driver":"codex","providerThreadId":"pt-a","turnTokenUsage":{"inputTokens":1500,"cachedInputTokens":500,"outputTokens":100}}"#],
+            [r#"{"driver":"codex","providerThreadId":"pt-a","turnTokenUsage":{"inputTokens":1500,"cachedInputTokens":500,"outputTokens":100},"tokenUsage":{"usedTokens":9999,"updatedAt":"2026-11-16T10:07:00Z"}}"#],
         )
         .map_err(|e| T3Error::Sqlite(e.to_string()))?;
 
@@ -260,7 +265,7 @@ fn same_driver_mixed_native_and_missing_log_sessions_both_counted_without_drop()
         conn.execute(
             "INSERT INTO orchestration_v2_projection_provider_turns VALUES \
              ('mixed-codex', 'turn-b1', 'pt-b', 'completed', '2026-11-16T10:02:00Z', '2026-11-16T10:02:04Z', ?1)",
-            [r#"{"driver":"codex","providerThreadId":"pt-b","turnTokenUsage":{"inputTokens":3000,"cachedInputTokens":1000,"outputTokens":200,"reasoningTokens":40}}"#],
+            [r#"{"driver":"codex","providerThreadId":"pt-b","turnTokenUsage":{"inputTokens":3000,"cachedInputTokens":1000,"outputTokens":200,"reasoningTokens":40},"tokenUsage":{"usedTokens":3200,"updatedAt":"2026-11-16T10:02:04Z"}}"#],
         )
         .map_err(|e| T3Error::Sqlite(e.to_string()))?;
 
@@ -294,6 +299,13 @@ fn same_driver_mixed_native_and_missing_log_sessions_both_counted_without_drop()
     assert_eq!(snap.output, 300);
     assert_eq!(snap.reasoning, 60);
     assert_eq!(snap.step_count, 2);
+    let wire = serde_json::json!(&snap);
+    assert_eq!(wire["provider"], "codex");
+    assert_eq!(wire["model"], "gpt-6.2-sol");
+    assert_eq!(wire["isRunning"], false);
+    assert_eq!(wire["contextUsed"], 3200);
+    assert_eq!(wire["contextCleared"], false);
+    assert_eq!(wire["contextUpdatedMs"], 1_794_823_324_000_i64);
 
     let _ = fs::remove_dir_all(&root);
     Ok(())

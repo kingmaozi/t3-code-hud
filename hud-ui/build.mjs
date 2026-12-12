@@ -163,7 +163,7 @@ function postProcessRendererBundle(source) {
   // 1. Add "use strict"; inside IIFE header
   code = code.replace(/^(\(\(\) => \{\n)/, '$1  "use strict";\n');
   // 2. Restore root guard
-  code = code.replace(/\/\*! @hud-root-guard \*\//g, 'if (!document.getElementById("root")) return;');
+  code = code.replace(/\/\*! @hud-root-guard \*\//g, 'if (!popoutScope && !document.getElementById("root")) return;');
   // 3. Restore semantic section markers
   code = code.replace(/\/\*! @marker (\/\/[^\n*]*?) \*\//g, "$1");
   // 4. Strip forward-reference shim object and unwrap __fwd.<fn> -> <fn>
@@ -235,6 +235,21 @@ export async function buildBundle({ entryRel, outRel, packDrawer = false, isRend
     }
   } else if (isRenderer) {
     code = postProcessRendererBundle(code);
+  }
+  // Each invocation owns the complete module graph, including mutable exports.
+  if (entryPoint === path.join(__dirname, isRenderer ? "src/renderer/index.ts" : "src/drawer/index.ts")) {
+    const signature = isRenderer
+      ? "mountT3Hud(window, document, history, popoutScope)"
+      : "installT3Drawer(window, document, location, popoutRouter, popoutSnapshot)";
+    const route = isRenderer ? "history" : "location";
+    code = `(function ${signature} {
+  "use strict";
+  const requestAnimationFrame = window.requestAnimationFrame?.bind(window) || globalThis.requestAnimationFrame;
+  const cancelAnimationFrame = window.cancelAnimationFrame?.bind(window) || globalThis.cancelAnimationFrame;
+  let getComputedStyle = window.getComputedStyle?.bind(window) || globalThis.getComputedStyle;
+${code}
+})(window, document, typeof ${route} === "undefined" ? window.${route} : ${route}, null);
+`;
   }
   assertNoDynamicCodeEval(code, outRel);
   new vm.Script(code, { filename: outRel });

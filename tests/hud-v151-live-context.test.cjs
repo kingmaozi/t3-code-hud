@@ -1,0 +1,209 @@
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const vm = require("node:vm");
+
+// Exercise the shipped renderer without mounting the HUD or invoking any host RPC.
+const source = fs.readFileSync(path.join(__dirname, "../src/renderer-ui.js"), "utf8");
+const functions = [
+  "getHudReactRoot", "extractEnvironmentIdFromRouteHint", "extractLastThreadIdFromHint", "toEpochMs",
+  "buildProjectionPayload", "readFiberThreadProjection", "getHudRemoteProject", "fallbackModelRate",
+  "buildLocalProjectionFallback", "readLiveT3State", "computeQuotaAndContext",
+].map(name => {
+  const match = source.match(new RegExp("  function " + name + "\\([^]*?\\n  \\}"));
+  assert.ok(match, name);
+  return match[0];
+}).join("\n");
+
+const env = "remote:west";
+const tid = "legacy-thread";
+const route = "/remote%3Awest/" + tid;
+const stamp = minute => new Date(Date.UTC(2026, 11, 12, 10, minute)).toISOString();
+const report = (usedTokens, minute) => ({ usedTokens, updatedAt: stamp(minute), maxTokens: 200000 });
+
+function renderer(current = {}, pathname = route) {
+  const entry = { stateNode: { current } };
+  const ctx = vm.createContext({
+    window: { location: { pathname } },
+    document: { getElementById: () => ({ __reactContainer$fixture: entry }) },
+    getRouteHint: () => pathname,
+  });
+  vm.runInContext(functions, ctx);
+  ctx.price = projection => ctx.buildLocalProjectionFallback(ctx.buildProjectionPayload(projection, env));
+  return ctx;
+}
+
+function fixture() {
+  const runs = [{ id: "r0", status: "completed" }, { id: "r1", status: "rolled_back" }];
+  return {
+    thread: { id: tid, activeProviderThreadId: "active", modelSelection: { provider: "opencode", model: "fixture" } },
+    runs, attempts: runs.map((r, i) => ({ id: "a" + i, runId: r.id })),
+    providerThreads: [{ id: "active", driver: "opencode", contextUsage: report(99999, 4) }],
+    providerTurns: [12100, 78200].map((used, i) => ({
+      id: "t" + i, status: "completed", providerThreadId: "active", driver: "opencode", runAttemptId: "a" + i,
+      tokenUsage: report(used, i + 1),
+      turnTokenUsage: { inputTokens: used - 100, outputTokens: 100, cachedInputTokens: 0 },
+    })),
+    turnItems: [],
+  };
+}
+
+test("remote projections retain child thread identities without treating run IDs as threads", () => {
+  const p = fixture();
+  p.subagents = [{childThreadId: "thread:a"}, {child_thread_id: "thread:b"}, {runId: "unrelated"}];
+  const payload = renderer().buildProjectionPayload(p, env);
+  assert.deepEqual(Array.from(payload.subagents, s => s.childThreadId), ["thread:a", "thread:b", null]);
+});
+
+test("rewinding one or all attempts leaves cumulative tokens and cost intact, including a later zero report", () => {
+  const ctx = renderer(), p = fixture();
+  const cost = ctx.price(p).cost.sessionUsd;
+  assert.ok(cost > 0);
+  function check(used) {
+    const { tokens, cost: current, turnCount } = ctx.price(p);
+    assert.equal(tokens.contextUsed, used);
+    assert.equal(tokens.contextCleared, used == null);
+    assert.equal(tokens.contextUpdatedMs, Date.parse(stamp(2)));
+    assert.equal(turnCount, 2);
+    assert.equal(tokens.mainTotal, 90300);
+    assert.equal(current.sessionUsd, cost);
+  }
+  check(12100);
+  p.runs[0].status = "rolled_back";
+  check(null);
+  p.runs[1].status = "running";
+  check(78200);
+  p.providerTurns[1].tokenUsage.usedTokens = 0;
+  check(0);
+});
+
+test("latest valid in-progress report wins independently of iteration order, provider siblings and driver changes", () => {
+  const ctx = renderer(), p = fixture();
+  p.runs[1].status = "running";
+  Object.assign(p.providerTurns[1], { status: "running", turnTokenUsage: null });
+  p.providerTurns.reverse();
+  p.providerThreads.push({ id: "old", driver: "opencode", contextUsage: report(199999, 8) });
+  const turn = p.providerTurns[0];
+  p.providerTurns.push(
+    { ...turn, providerThreadId: "old", tokenUsage: report(122222, 9) },
+    { ...turn, driver: "codex", tokenUsage: report(133333, 10) },
+    { ...turn, tokenUsage: { usedTokens: 444, updatedAt: "invalid" } },
+    ...[-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "5"].map(n => ({ ...turn, tokenUsage: report(n, 6) })),
+  );
+  const { tokens } = ctx.price(p);
+  assert.equal(tokens.contextUsed, 78200);
+  assert.equal(tokens.contextUpdatedMs, Date.parse(stamp(2)));
+  p.providerTurns = [];
+  assert.equal(ctx.price(p).tokens.contextUsed, 99999);
+  p.providerThreads[0].contextUsage = null;
+  p.providerTurns = [{ ...turn, providerThreadId: "old", turnTokenUsage: { inputTokens: 4200 } }];
+  const sibling = ctx.price(p).tokens;
+  assert.equal(sibling.contextCleared, true);
+  assert.equal(sibling.contextUsed, null);
+  assert.equal(sibling.mainTotal, 4200);
+});
+
+test("only a later completed compaction of a retained attempt can replace the active context", () => {
+  const ctx = renderer(), p = fixture();
+  const compact = { type: "compaction", status: "completed", completedAt: stamp(3), afterTokenCount: 5300 };
+  const newer = { ...compact, completedAt: stamp(5), afterTokenCount: 9000 };
+  p.turnItems.push(compact, { ...compact, completedAt: stamp(1), afterTokenCount: 2 },
+    { ...newer, runId: "r1" }, { ...newer, runAttemptId: "a1" }, { ...newer, threadId: "other" },
+    { ...newer, providerThreadId: "old" }, { ...newer, driver: "codex" }, { ...newer, status: "running" });
+  const { tokens } = ctx.price(p);
+  assert.equal(tokens.contextUsed, 5300);
+  assert.equal(tokens.contextMax, 200000);
+  assert.equal(tokens.contextUpdatedMs, Date.parse(stamp(3)));
+  compact.afterTokenCount = 0;
+  assert.equal(ctx.price(p).tokens.contextUsed, 0);
+  delete compact.afterTokenCount;
+  assert.equal(ctx.price(p).tokens.contextCleared, true);
+  assert.equal(ctx.price(p).tokens.contextUsed, null);
+});
+
+test("live data must postdate both discarded turns and unknown compactions and match the active provider", () => {
+  const ctx = renderer(), p = fixture();
+  const usage = { providerInstanceId: "opencode", contextWindow: report(78200, 2) };
+  ctx.readLiveT3State = () => ({ usage, selectedProvider: "opencode" });
+  const compute = () => ctx.computeQuotaAndContext(ctx.price(p));
+  assert.equal(compute().ctxUsed, 12100);
+  p.runs[0].status = "rolled_back";
+  assert.equal(compute().ctxUsed, null);
+  usage.contextWindow = { ...report(400, 3), maxTokens: 80000 };
+  assert.equal(compute().ctxUsed, 400);
+  assert.equal(compute().ctxMax, 80000);
+  assert.equal(compute().ctxMaxSource, "reported");
+  p.turnItems.push({ type: "compaction", status: "completed", completedAt: stamp(4) });
+  assert.equal(compute().ctxUsed, null);
+  usage.contextWindow = report(0, 5);
+  assert.equal(compute().ctxUsed, 0);
+  assert.equal(compute().ctxPct, 0);
+  usage.providerInstanceId = "codex";
+  assert.equal(compute().ctxUsed, null);
+  usage.providerInstanceId = "opencode";
+  for (const invalid of [-1, 2.5, "4", Number.MAX_SAFE_INTEGER + 1]) {
+    usage.contextWindow = report(invalid, 5);
+    assert.equal(compute().ctxUsed, null);
+  }
+  usage.contextWindow = report(42, 8);
+  p.turnItems = [];
+  for (const turn of p.providerTurns) delete turn.tokenUsage.updatedAt;
+  assert.equal(compute().ctxUsed, null);
+});
+
+function owner(label, environmentId = env, threadId = tid) {
+  return {
+    memoizedProps: {
+      environmentId, threadId, gitCwd: "/" + label, isServerThread: true,
+      selectedModel: label, selectedProvider: "opencode", usage: { providers: [], model: label },
+    },
+    memoizedState: { memoizedState: { environmentId, projection: {
+      thread: { id: threadId, title: label }, providerTurns: [],
+    } } },
+  };
+}
+
+test("native aliases and explicit routes use only the committed owner, skipping portals, side panes and foreign selections", () => {
+  const main = owner("main"), popup = owner("popup");
+  const candidates = [
+    { memoizedProps: { popout: { threadRef: { environmentId: env, threadId: tid } } }, child: popup },
+    { memoizedProps: { "data-side-chat-pane": "side" }, child: owner("side") },
+    { memoizedProps: { embedded: true, threadId: "side" }, child: owner("embedded") },
+    { ...owner("foreign", "other"), child: { memoizedProps: { selectedModel: "foreign-child", contextWindow: report(3000, 3) } } },
+    owner("other-thread", env, "different"),
+    { memoizedProps: { environmentId: "other", selectedModel: "foreign", contextWindow: report(4000, 4) } },
+    { memoizedProps: { threadId: "different", selectedModel: "wrong", contextWindow: report(5000, 5) } },
+    main,
+  ];
+  candidates.forEach((fiber, i) => { fiber.sibling = candidates[i + 1]; });
+  for (const hint of [route, "/_t3_env_" + route]) {
+    const ctx = renderer(candidates[0], hint);
+    const proj = ctx.readFiberThreadProjection(hint);
+    assert.equal(proj.title, "main");
+    assert.equal(proj.environmentId, env);
+    assert.equal(proj.gitCwd, "/main");
+    assert.equal(ctx.getHudRemoteProject({ environmentId: env, threadId: tid }).projectRoot, "/main");
+    const live = ctx.readLiveT3State();
+    assert.equal(live.environmentId, env);
+    assert.equal(live.usage.model, "main");
+    assert.equal(live.selectedModel, "main");
+    assert.equal(live.contextWindow, null);
+    ctx.popoutScope = { root: { __reactContainer$portal: { child: popup } } };
+    assert.equal(ctx.readFiberThreadProjection(hint).title, "popup");
+    assert.equal(ctx.readLiveT3State().selectedModel, "popup");
+  }
+});
+
+test("a missing or conflicting owner cannot supply a different environment's projection or selection", () => {
+  const wrong = owner("wrong", "other");
+  const ctx = renderer(wrong);
+  assert.equal(ctx.readFiberThreadProjection(route), null);
+  assert.equal(ctx.readLiveT3State().usage, null);
+  assert.equal(ctx.readLiveT3State().selectedModel, null);
+  assert.equal(ctx.getHudRemoteProject({ environmentId: env, threadId: tid }), null);
+  wrong.memoizedState.memoizedState.environmentId = env;
+  assert.equal(ctx.readFiberThreadProjection(route), null);
+  assert.equal(ctx.readFiberThreadProjection("/_t3_env_/%broken/" + tid), null);
+});

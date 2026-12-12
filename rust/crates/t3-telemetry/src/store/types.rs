@@ -100,6 +100,11 @@ pub struct ThreadTelemetrySnapshot {
     pub by_model_speed: BTreeMap<String, f64>,
     /// Latest context window usage estimate.
     pub context_used: Option<u64>,
+    /// Latest retained or discarded context event, in Unix milliseconds.
+    pub context_updated_ms: Option<i64>,
+    /// A rewind or compaction invalidated the previous context estimate.
+    #[serde(default)]
+    pub context_cleared: bool,
     /// Effective context window capacity.
     pub context_max: Option<u64>,
     /// Provenance of `context_max`.
@@ -163,6 +168,8 @@ pub(super) struct SingleThreadTelemetry {
     pub(super) e2e_tok_per_sec: Option<f64>,
     pub(super) by_model_speed: BTreeMap<String, f64>,
     pub(super) context_used: Option<u64>,
+    pub(super) context_updated_ms: Option<i64>,
+    pub(super) context_cleared: bool,
     pub(super) context_max: Option<u64>,
     pub(super) context_max_source: Option<String>,
 }
@@ -208,6 +215,7 @@ pub(super) struct ProviderThreadRow {
 
 #[derive(Debug)]
 pub(super) struct ProviderTurnRow {
+    pub(super) attempt_id: Option<String>,
     pub(super) provider_turn_id: Option<String>,
     pub(super) provider_thread_id: Option<String>,
     pub(super) provider_session_id: Option<String>,

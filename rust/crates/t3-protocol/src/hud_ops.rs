@@ -16,6 +16,8 @@ const fn is_false(v: &bool) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct HudHubContextRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_hint: Option<String>,

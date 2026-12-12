@@ -111,7 +111,7 @@ impl HubRouter {
     /// 4. Gates all active `memory:*` / `embed:*` actions behind `PluginHost::is_memory_plugin_enabled()`.
     #[must_use]
     pub fn dispatch(&self, action: &str, payload: Value, trusted_local_admin: bool) -> Value {
-        let payload = sanitize_payload(payload);
+        let mut payload = sanitize_payload(payload);
 
         if is_retired_domain(action) {
             return json!({
@@ -131,6 +131,28 @@ impl HubRouter {
                 "code": "DREAM_DISABLED",
                 "error": "dream_disabled_project_memory_only",
             });
+        }
+
+        if (action.starts_with("memory:")
+            || action.starts_with("board:")
+            || action.starts_with("artifact:")
+            || matches!(
+                action,
+                "embed:status"
+                    | "telemetry:thread"
+                    | "telemetry:projects"
+                    | "git:graph"
+                    | "git:commitDetail"
+                    | "git:branchDiffDetail"
+            ))
+            && let Err(mut err) = self.bind_local_request(action, &mut payload)
+        {
+            if err["isRemote"] == true
+                && (action.starts_with("git:") || action == "telemetry:thread")
+            {
+                err["remoteOnly"] = json!(true);
+            }
+            return err;
         }
 
         if action.starts_with("memory:") || action.starts_with("embed:") {

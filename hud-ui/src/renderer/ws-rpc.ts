@@ -1,3 +1,5 @@
+import type { ThreadSnapshots } from "./window-scope";
+
 interface TrackedWebSocketCtor {
   new (url: string | URL, protocols?: string | string[]): WebSocket;
   prototype: WebSocket;
@@ -15,6 +17,7 @@ interface PendingRpcEntry {
 // Install in the main world on every UI injection, including hot reloads of
 // windows whose preload was created by an older HUD version.
 (function installT3HudWsRpc(): void {
+  if (typeof popoutScope !== "undefined" && popoutScope) return;
   if (window.__t3HudWsRpcState?.version === 4) return;
   let NativeWS: TrackedWebSocketCtor | null = window.WebSocket as unknown as TrackedWebSocketCtor;
   while (typeof NativeWS === "function" && Object.prototype.hasOwnProperty.call(NativeWS, "__t3HudTracked")) {
@@ -209,9 +212,11 @@ interface PendingRpcEntry {
   };
 })();
 
+export let previousDrawers: ThreadSnapshots | undefined;
 if (typeof window.__t3HudCleanup === "function") {
   try {
-    window.__t3HudCleanup();
+    const snapshots: unknown = window.__t3HudCleanup();
+    if (snapshots instanceof WeakMap) previousDrawers = snapshots;
   } catch {
     // ignore cleanup errors from prior HUD instance
   }

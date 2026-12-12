@@ -368,7 +368,10 @@ mod tests {
         check!(HudDaemonStatusResponse);
         check!(
             "HudThreadStatsRequest",
-            HudThreadStatsRequest { thread_id: s() }
+            HudThreadStatsRequest {
+                environment_id: s(),
+                thread_id: s()
+            }
         );
         check!(HudContextUsage);
         check!(HudTaskRuntime);
@@ -508,6 +511,7 @@ mod tests {
         check!(
             "HudBoardGetRequest",
             HudBoardGetRequest {
+                environment_id: s(),
                 thread_id: s(),
                 project_root: s(),
                 ..Default::default()
@@ -564,6 +568,7 @@ mod tests {
         check!(
             "HudHubContextRequest",
             HudHubContextRequest {
+                environment_id: s(),
                 route_hint: s(),
                 thread_hint: s(),
                 thread_id: s(),

@@ -2,7 +2,10 @@
 //! quota, guardian, and hot-updater RPC handlers for [`super::HubRouter`].
 
 use super::{HubRouter, err_json, non_empty_str, to_json_or_err, with_ok_true};
-use crate::context::{HubContextDeps, resolve_hub_context};
+use crate::context::{
+    HubContextDeps, local_environment_id, resolve_hub_context, resolve_verified_context,
+    verified_route,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use t3_control::{
@@ -12,7 +15,7 @@ use t3_control::{
     read_installed_version, read_plugin_config, update_hud_config_patch,
     write_auto_hot_update_enabled,
 };
-use t3_core::{SafePathGuard, sha256_hex};
+use t3_core::{SafePathGuard, normalize_project_root, sha256_hex};
 use t3_plugin_host::InstallRequest;
 use t3_telemetry::fallback_model_rate_rules;
 
@@ -64,6 +67,79 @@ impl HubRouter {
         resolve_hub_context(payload, &deps)
     }
 
+    /// Both transports share this guard. Leave unscoped CLI requests unchanged.
+    pub(super) fn bind_local_request(
+        &self,
+        action: &str,
+        payload: &mut Value,
+    ) -> Result<(), Value> {
+        let fallback = payload.get("fallbackCwd").filter(|v| v.is_object());
+        let scoped = fallback.is_some()
+            || [
+                "environmentId",
+                "routeHint",
+                "route",
+                "pathname",
+                "threadHint",
+            ]
+            .iter()
+            .any(|key| payload.get(key).is_some());
+        if !scoped && payload.get("threadId").is_none() {
+            return Ok(());
+        }
+        let userdata = self.t3_userdata_dir();
+        let local = local_environment_id(&userdata);
+        let route = verified_route(payload, local.as_deref())?;
+        let Some(thread_id) = route.thread_id.as_deref() else {
+            return Err(err_json("INVALID_ROUTE", "Missing thread identity"));
+        };
+        if let Some(fallback) = fallback
+            && let Some(id) = verified_route(fallback, local.as_deref())?.thread_id
+            && id != thread_id
+        {
+            return Err(err_json("INVALID_ROUTE", "Conflicting thread identity"));
+        }
+        if thread_id == "__NEW__" && action != "board:get" {
+            return Err(err_json("INVALID_ROUTE", "A draft has no active thread"));
+        }
+        payload["threadId"] = json!(thread_id);
+        if action == "board:get" {
+            payload["strictThreadMatch"] = json!(true);
+        }
+        let memory = action.starts_with("memory:") || action == "embed:status";
+        if memory || scoped && (action == "board:get" || action.starts_with("git:")) {
+            let context = resolve_verified_context(
+                payload,
+                &HubContextDeps {
+                    t3_userdata_dir: &userdata,
+                    home_dir: &self.home_dir,
+                    memory_vault: &self.memory_vault,
+                    memory_enabled: false,
+                },
+                route,
+                local,
+            );
+            let Some(root) = non_empty_str(&context, "projectRoot") else {
+                return Err(context);
+            };
+            for key in ["projectRoot", "repoPath", "cwd"] {
+                if let Some(requested) = non_empty_str(payload, key)
+                    && normalize_project_root(Path::new(requested)) != Path::new(root)
+                {
+                    return Err(err_json(
+                        "PROJECT_MISMATCH",
+                        "Project does not match the active thread",
+                    ));
+                }
+            }
+            // The renderer sends only threadHint and baseRef for a branch comparison.
+            if action.starts_with("git:") && non_empty_str(payload, "repoPath").is_none() {
+                payload["repoPath"] = json!(root);
+            }
+        }
+        Ok(())
+    }
+
     fn provider_resources_manager(&self) -> ProviderResourcesManager {
         ProviderResourcesManager::new(ProviderResourcesConfig::new(
             &self.home_dir,
@@ -86,7 +162,13 @@ impl HubRouter {
             Ok(m) => m,
             Err(err) => return err_json("CONFIG_ERROR", err.to_string()),
         };
-        let mut resp = format_hud_config_response(&map);
+        self.config_response(&map)
+    }
+
+    fn config_response(&self, config: &serde_json::Map<String, Value>) -> Value {
+        let mut resp = format_hud_config_response(config);
+        resp["t3EnvironmentId"] =
+            json!(local_environment_id(&self.t3_userdata_dir()).unwrap_or_default());
         if let Some(obj) = resp.as_object_mut()
             && let Ok(rules) = serde_json::to_value(fallback_model_rate_rules())
         {
@@ -103,13 +185,7 @@ impl HubRouter {
             Ok(m) => m,
             Err(err) => return err_json("CONFIG_ERROR", err.to_string()),
         };
-        let mut resp = format_hud_config_response(&updated);
-        if let Some(obj) = resp.as_object_mut()
-            && let Ok(rules) = serde_json::to_value(fallback_model_rate_rules())
-        {
-            obj.insert("fallbackModelRateRules".to_owned(), rules);
-        }
-        resp
+        self.config_response(&updated)
     }
 
     pub(super) fn handle_plugins_list(&self) -> Value {

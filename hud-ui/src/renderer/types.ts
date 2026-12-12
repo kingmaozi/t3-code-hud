@@ -100,11 +100,15 @@ export interface RendererTokenUsage extends Partial<HudTokenUsage> {
   subagentTokens: number;
   total: number;
   contextUsed: number | null;
+  contextCleared: boolean;
+  contextUpdatedMs: number | null;
   contextMax: number | null;
   contextMaxSource: string | null;
 }
 
-export interface RendererThreadStats extends Omit<HudThreadStatsResponse, "taskRuntime" | "tokens" | "projectTitle" | "source" | "context" | "subagents" | "speed" | "cache" | "cost"> {
+export interface RendererThreadStats extends Omit<HudThreadStatsResponse,
+  "taskRuntime" | "tokens" | "projectTitle" | "source" | "context" | "subagents" | "speed" | "cache" | "cost" |
+  "isRemote" | "descendantChildThreadIds"> {
   projectTitle?: string | null;
   source?: string;
   context?: HudThreadStatsResponse["context"];
@@ -257,6 +261,7 @@ export interface ProjectionTurnSummary {
 }
 
 export interface ProjectionSubagentSummary {
+  childThreadId?: string | null;
   runId: string | null;
   run_id?: string | null;
   status: string | null;
@@ -268,6 +273,7 @@ export interface ProjectionSubagentSummary {
 
 export interface ProjectionContextUsage {
   usedTokens: number;
+  updatedAt?: string | number | { epochMilliseconds: number } | null;
   maxTokens?: number;
   driver?: string;
   provider?: string;
@@ -294,6 +300,8 @@ export interface ProjectionPayload {
   taskStartedAtMs?: number | null;
   taskRunId?: string | null;
   contextUsage: ProjectionContextUsage | null;
+  contextCleared: boolean;
+  contextUpdatedMs: number | null;
   toolIntervals: ToolIntervalEntry[];
   turns: ProjectionTurnSummary[];
   gitCwd: string | null;

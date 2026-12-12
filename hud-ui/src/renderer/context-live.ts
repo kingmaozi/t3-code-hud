@@ -1,6 +1,8 @@
 import { __set_customDrawerPos, drawer } from "./dom-shell";
 import { __fwd } from "./forward";
 import { extractLastThreadIdFromHint, findTanStackRouter, getRouteHint, getRouterPathname } from "./router-hint";
+import { extractEnvironmentIdFromRouteHint } from "./subagent-pane-dom";
+import { getHudReactRoot } from "./window-scope";
 import type { LiveT3State, LiveUsageState, ProjectionContextUsage, StatsSnapshot } from "./types";
 
 // Draggable floating drawer support
@@ -66,7 +68,7 @@ export function readLiveT3State(): LiveT3State {
     const firstPart = parts[0] || "";
     const scoped = firstPart === "_t3_env_" && (parts.length === 3 || (parts.length === 4 && parts[2] === "draft"));
     if (firstPart === "_t3_env_" && !scoped) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
-    const native = parts.length === 2 && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(firstPart);
+    const native = parts.length === 2 && Boolean(extractEnvironmentIdFromRouteHint(raw.split(/[?#]/, 1)[0]));
     const routeEnv = scoped || native ? decodeURIComponent(parts[scoped ? 1 : 0] || "") : "";
     const routeParts = scoped ? parts.slice(2) : parts;
     const isDraft = routeParts[0]?.toLowerCase() === "draft";
@@ -84,7 +86,7 @@ export function readLiveT3State(): LiveT3State {
     let needsOwner = Boolean(routeEnv || isDraft || isLauncher || threadId);
     environmentId = routeEnv || (isDraft || isLauncher ? null : "");
     const header = document.querySelector?.("header[data-chat-header]");
-    const rootEl = document.getElementById("root") as unknown as Record<string, unknown> | null;
+    const rootEl = getHudReactRoot() as Record<string, unknown> | null;
     if (!rootEl) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
     const fk = Object.keys(rootEl).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
     if (!fk) return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
@@ -104,6 +106,8 @@ export function readLiveT3State(): LiveT3State {
       if (!f || seen.has(f)) continue;
       seen.add(f);
       const p = f.memoizedProps as Record<string, unknown> | null | undefined;
+      if (f.sibling) stack.push(f.sibling);
+      if ((p?.popout as { threadRef?: unknown } | undefined)?.threadRef || p?.["data-side-chat-pane"] != null) continue;
       if (p) {
         const scopeMatches = threadId
           ? p.isServerThread === true && p.threadId === threadId
@@ -114,6 +118,10 @@ export function readLiveT3State(): LiveT3State {
               : !isDraft;
         const pAnchor = p.anchor as { current?: unknown } | undefined;
         const ownerMatches = (!routeEnv || p.environmentId === routeEnv) && scopeMatches && (!header || !pAnchor || pAnchor.current === header);
+        // Children of a different chat often omit their own owner identifiers.
+        const foreignScope = (routeEnv && p.environmentId && p.environmentId !== routeEnv) ||
+          (p.threadId && (threadId || p.embedded) && p.threadId !== threadId) || (draftId && p.draftId && p.draftId !== draftId);
+        if ((p.embedded || typeof p.isServerThread === "boolean") && foreignScope) continue;
         if (!usage && ownerMatches && typeof p.isServerThread === "boolean") {
           environmentId = routeEnv || (typeof p.environmentId === "string" ? p.environmentId : "");
           needsOwner = false;
@@ -128,7 +136,7 @@ export function readLiveT3State(): LiveT3State {
         ) {
           usage = pUsage;
         }
-        const matchesSelection = p.isServerThread === undefined || ownerMatches;
+        const matchesSelection = ownerMatches || (p.isServerThread === undefined && !foreignScope);
         const pCtxWin = p.contextWindow as ProjectionContextUsage | undefined;
         if (!contextWindow && matchesSelection && typeof pCtxWin?.usedTokens === "number") {
           contextWindow = pCtxWin;
@@ -146,7 +154,6 @@ export function readLiveT3State(): LiveT3State {
       }
       if (usage && selectedModel && (contextWindow || usage.contextWindow)) break;
       if (f.child) stack.push(f.child);
-      if (f.sibling) stack.push(f.sibling);
     }
     if (needsOwner) {
       selectedModel = null;

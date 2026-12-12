@@ -1,3 +1,4 @@
+import { chatEnvironmentId } from "./router-context";
 import type { HudBoardArtifact } from "../generated/protocol";
 import { esc, items } from "./helpers";
 import { createPlanLayout, type PlanLayoutModule } from "./plan-layout";
@@ -191,7 +192,7 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
       explicitEnvironment = true;
     } else {
       match = path.match(/^\/?([^/?#]+)\/([^/?#]+)(?:[/?#]|$)/);
-      if (match && match[1] && new RegExp(`^${UUID_RE}$`, "i").test(match[1])) {
+      if (match && match[1] && chatEnvironmentId(path)) {
         environmentId = match[1];
         routeThreadId = match[2] || "";
       }
@@ -203,7 +204,7 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
       return { environmentId: "", threadId: "" };
     }
     const threadId = rt.currentThreadId();
-    if (!environmentId || !routeThreadId || routeThreadId !== threadId || (!explicitEnvironment && !new RegExp(`^${UUID_RE}$`, "i").test(environmentId))) {
+    if (!environmentId || !routeThreadId || routeThreadId !== threadId) {
       return { environmentId: "", threadId };
     }
     return { environmentId, threadId, explicitEnvironment };

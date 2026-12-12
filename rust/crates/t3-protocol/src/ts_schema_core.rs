@@ -129,7 +129,7 @@ pub(crate) const INTERFACES_CORE: &[InterfaceSpec] = &[
     },
     InterfaceSpec {
         name: "HudThreadStatsRequest",
-        fields: &[opt("threadId", T_STR)],
+        fields: &[opt("environmentId", T_STR), opt("threadId", T_STR)],
     },
     InterfaceSpec {
         name: "HudContextUsage",
@@ -168,6 +168,8 @@ pub(crate) const INTERFACES_CORE: &[InterfaceSpec] = &[
             req("subagentTokens", T_INT),
             req("total", T_INT),
             req("contextUsed", T_INT_NULL),
+            req("contextCleared", T_BOOL),
+            req("contextUpdatedMs", T_INT_NULL),
             req("contextMax", T_INT_NULL),
             req("contextMaxSource", T_STR_NULL),
         ],
@@ -245,6 +247,8 @@ pub(crate) const INTERFACES_CORE: &[InterfaceSpec] = &[
             req("e2eTokPerSec", T_NUM_NULL),
             req("byModelSpeed", T_NUM_MAP),
             req("contextUsed", T_INT_NULL),
+            req("contextCleared", T_BOOL),
+            req("contextUpdatedMs", T_INT_NULL),
             req("contextMax", T_INT_NULL),
             req("contextMaxSource", T_STR_NULL),
             req("subagentCount", T_INT),
@@ -263,6 +267,8 @@ pub(crate) const INTERFACES_CORE: &[InterfaceSpec] = &[
     InterfaceSpec {
         name: "HudThreadStatsResponse",
         fields: &[
+            req("isRemote", T_BOOL),
+            req("descendantChildThreadIds", T_STR_ARR),
             req("ok", T_BOOL),
             req("threadId", T_STR_NULL),
             req("projectId", T_STR_NULL),
@@ -274,7 +280,7 @@ pub(crate) const INTERFACES_CORE: &[InterfaceSpec] = &[
             req("telemetrySource", T_STR),
             req("provider", T_STR_NULL),
             req("model", T_STR_NULL),
-            opt("environmentId", T_STR),
+            opt("environmentId", T_STR_NULL),
             req("isRunning", T_BOOL),
             req("turnCount", T_INT),
             req("stepCount", T_INT),
@@ -588,6 +594,7 @@ pub(crate) const INTERFACES_CORE: &[InterfaceSpec] = &[
     InterfaceSpec {
         name: "HudBoardGetRequest",
         fields: &[
+            opt("environmentId", T_STR),
             opt("threadId", T_STR),
             opt("projectRoot", T_STR),
             req("strictThreadMatch", T_BOOL),

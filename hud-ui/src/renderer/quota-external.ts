@@ -334,7 +334,8 @@ export function refreshExternalQuotas(force = false, fromPendingFollowUp = false
       __set_externalQuotaFetchedAt(Date.now());
       let activeIsRemote = false;
       if (res && res.ok && Array.isArray(res.providers)) {
-        if (typeof res.t3EnvironmentId === "string") {
+        // The quota reader only reports UUIDs. An empty result cannot replace a confirmed Connect alias.
+        if (typeof res.t3EnvironmentId === "string" && res.t3EnvironmentId.trim()) {
           if (hudLocalQuotaEnvironmentId && res.t3EnvironmentId.toLowerCase() !== hudLocalQuotaEnvironmentId.toLowerCase()) {
             __set_externalQuotaProviders(externalQuotaProviders.filter((p) => String(p?.driver || "").toLowerCase() !== "antigravity"));
           }

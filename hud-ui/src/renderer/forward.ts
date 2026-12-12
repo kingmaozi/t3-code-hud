@@ -11,6 +11,7 @@ import type {
 } from "./types";
 
 export interface HudForwardTable {
+  hudLocalQuotaEnvironmentId: string;
   hudLang: HudLang | null;
   latestStats: StatsSnapshot | null;
   drawerOpen: boolean;

@@ -1,10 +1,14 @@
 //! Read-only SQLite projection queries against T3 `statev2.sqlite`.
 
+use super::context::Window;
+use super::payload::{extract_turn_provider_thread_id, parse_json_opt, resolve_turn_driver};
 use super::sqlite::{is_missing_schema_error, table_columns};
 use super::types::{
     ProjectSummary, ProviderSessionRow, ProviderThreadRow, ProviderTurnRow, SubagentRow, ThreadRow,
 };
+use crate::jsonl_tail::parse_iso8601_ms;
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::HashMap;
 use t3_core::{T3Error, T3Result};
 
 pub(super) fn load_thread_row(
@@ -111,6 +115,59 @@ pub(super) fn load_latest_provider_session(
     .map_err(|err| T3Error::Sqlite(err.to_string()))
 }
 
+pub(super) fn session_has_newer_turn(
+    conn: &Connection,
+    thread_id: &str,
+    session: &str,
+    active: Option<&str>,
+) -> T3Result<bool> {
+    let updated: Option<String> = match conn.query_row(
+        "SELECT updated_at FROM orchestration_v2_projection_threads WHERE thread_id=?1",
+        [thread_id],
+        |row| row.get(0),
+    ) {
+        Ok(raw) => raw,
+        Err(err)
+            if is_missing_schema_error(&err)
+                || matches!(err, rusqlite::Error::QueryReturnedNoRows) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(T3Error::Sqlite(err.to_string())),
+    };
+    let Some(selected) = updated.as_deref().and_then(parse_iso8601_ms) else {
+        return Ok(false);
+    };
+    let drivers = HashMap::new();
+    let window = Window::new(conn, thread_id)?;
+    for row in load_provider_turns(conn, thread_id)? {
+        let Some(payload) = parse_json_opt(row.payload_json.as_deref()) else {
+            continue;
+        };
+        if active
+            .is_some_and(|id| extract_turn_provider_thread_id(&row, Some(&payload)) != Some(id))
+            || resolve_turn_driver(&payload, &drivers).as_deref() != Some(session)
+            || window.is_discarded(row.attempt_id.as_deref(), Some(&payload))
+        {
+            continue;
+        }
+        let latest = |column: Option<&str>, key: &str| {
+            [column, payload.get(key).and_then(|v| v.as_str())]
+                .into_iter()
+                .flatten()
+                .filter_map(parse_iso8601_ms)
+                .max_by(f64::total_cmp)
+        };
+        if latest(row.started_at.as_deref(), "startedAt")
+            .or_else(|| latest(row.completed_at.as_deref(), "completedAt"))
+            .is_some_and(|ms| ms > selected)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn load_provider_threads(
     conn: &Connection,
     thread_id: &str,
@@ -188,8 +245,13 @@ pub(super) fn load_provider_turns(
     } else {
         "NULL AS payload_json"
     };
+    let attempt_expr = if cols.contains("run_attempt_id") {
+        "run_attempt_id"
+    } else {
+        "NULL"
+    };
     let sql = format!(
-        "SELECT {turn_id_expr}, {pt_id_expr}, {ps_id_expr}, {status_expr}, {started_expr}, {completed_expr}, {payload_expr} \
+        "SELECT {turn_id_expr}, {pt_id_expr}, {ps_id_expr}, {status_expr}, {started_expr}, {completed_expr}, {payload_expr}, {attempt_expr} \
          FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1 ORDER BY rowid ASC"
     );
     let mut stmt = match conn.prepare_cached(&sql) {
@@ -206,6 +268,7 @@ pub(super) fn load_provider_turns(
         .map_err(|err| T3Error::Sqlite(err.to_string()))?
     {
         out.push(ProviderTurnRow {
+            attempt_id: row.get(7).ok(),
             provider_turn_id: row.get(0).ok(),
             provider_thread_id: row.get(1).ok(),
             provider_session_id: row.get(2).ok(),

@@ -500,7 +500,7 @@
       } catch (e) { if (!isDisposed() && version === embedVersion) { errors.embed = e; if (state.tab === "memory" || state.hubSettingsOpen) renderMemoryRuntime(); if (render && state.tab === "memory") toast(errorText(e), true); } }
     }
     function scheduleEmbedPoll() { cancelTimer(embedTimer); embedTimer = null; if (!isDisposed() && ((state.open && state.tab === "memory") || (state.hubSettingsOpen && state.hubSettingsTab === "memory")) && (cache.embed?.downloadJob?.active || state.embedReadyDeadline || cache.embed?.vectorStats?.reindexing)) embedTimer = later(pollEmbed, 1000); }
-    async function pollEmbed() { if (isDisposed() || (!((state.open && state.tab === "memory") || (state.hubSettingsOpen && state.hubSettingsTab === "memory"))) || document.hidden) return; await refreshEmbed(true, true); scheduleEmbedPoll(); }
+    async function pollEmbed() { if (isDisposed() || (!((state.open && state.tab === "memory") || (state.hubSettingsOpen && state.hubSettingsTab === "memory"))) || (ctx.root?.ownerDocument || document).hidden) return; await refreshEmbed(true, true); scheduleEmbedPoll(); }
     async function switchEmbed(element) {
       const modelId = state.modelChoice === "custom" ? state.customModel.trim() : state.modelChoice;
       if (!modelId) { toast(tr("请填写模型 ID 或本地路径", "Enter a model ID or local path"), true); return; }

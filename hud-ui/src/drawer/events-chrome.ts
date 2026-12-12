@@ -166,10 +166,10 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
   function applyWidth(): void {
     const drawer = rt.drawer;
     if (!drawer) return;
-    const max = Math.min(1240, innerWidth * 0.94);
+    const max = Math.min(1240, (window.innerWidth ?? globalThis.innerWidth) * 0.94);
     const width = Math.min(max, Math.max(Math.min(440, max), Number(state.width) || 880));
     drawer.style.setProperty("--hub-width", `${width}px`);
-    drawer.classList.toggle("is-compact", width < 720 && innerWidth >= 640);
+    drawer.classList.toggle("is-compact", width < 720 && (window.innerWidth ?? globalThis.innerWidth) >= 640);
     drawer.classList.toggle("is-wide", width >= 840);
     const sep = rt.root?.querySelector("#t3-hub-resize-handle");
     sep?.setAttribute("aria-valuenow", String(Math.round(width)));
@@ -186,7 +186,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
 
   function startResize(e: Event): void {
     const pe = e as PointerEvent;
-    if (pe.button !== 0 || innerWidth < 640 || !rt.drawer) return;
+    if (pe.button !== 0 || (window.innerWidth ?? globalThis.innerWidth) < 640 || !rt.drawer) return;
     pe.preventDefault();
     resizeDrag = { pointerId: pe.pointerId, x: pe.clientX, width: rt.drawer.getBoundingClientRect().width };
     (pe.currentTarget as HTMLElement | null)?.setPointerCapture?.(pe.pointerId);
@@ -196,7 +196,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
     const pe = e as PointerEvent;
     if (!resizeDrag || resizeDrag.pointerId !== pe.pointerId) return;
     pe.preventDefault();
-    state.width = Math.max(440, Math.min(1240, innerWidth * 0.94, resizeDrag.width + resizeDrag.x - pe.clientX));
+    state.width = Math.max(440, Math.min(1240, (window.innerWidth ?? globalThis.innerWidth) * 0.94, resizeDrag.width + resizeDrag.x - pe.clientX));
     applyWidth();
   }
 
@@ -336,7 +336,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
     const nativeDialog = ([...document.querySelectorAll('[role="dialog"],[role="alertdialog"],dialog[open]')] as HTMLElement[]).some((el) => {
       if (root.contains(el) || !visible(el)) return false;
       const r = el.getBoundingClientRect();
-      if (r.right <= 0 || r.bottom <= 0 || r.left >= innerWidth || r.top >= innerHeight) return false;
+      if (r.right <= 0 || r.bottom <= 0 || r.left >= (window.innerWidth ?? globalThis.innerWidth) || r.top >= (window.innerHeight ?? globalThis.innerHeight)) return false;
       return el.getAttribute("aria-modal") === "true" || el.getAttribute("role") === "alertdialog" || el.matches?.(":modal") || surfaceRects.some((s) => overlaps(r, s));
     });
     root.classList.toggle("is-occluded", nativeDialog);

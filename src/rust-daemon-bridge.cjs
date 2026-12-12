@@ -256,63 +256,79 @@ function sanitizeHostPayload(payload) {
   return out;
 }
 
-function extractHintThreadId(threadHint) {
-  const raw = typeof threadHint === "string"
-    ? threadHint
-    : threadHint && typeof threadHint === "object"
-      ? (threadHint.threadId || threadHint.id || threadHint.route || threadHint.pathname || "")
-      : "";
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  let route = raw.trim();
-  if (/^[a-z][\w+.-]*:\/\//i.test(route)) {
-    try { const u = new URL(route); route = u.hash.startsWith("#/") ? u.hash.slice(1) : u.pathname; } catch {}
-  } else if (route.startsWith("#")) route = route.slice(1);
-  route = route.split(/[?#]/, 1)[0].trim();
-  if (!route) return null;
-  if (route.startsWith("__ROUTE_") || route === "__NEW__" || route.startsWith("thread:")) return route;
-  const rawSegs = route.replace(/^\/|\/$/g, "").split("/");
-  const segs = rawSegs.filter(Boolean);
-  if (!segs.length) return null;
-  const decode = (s) => { try { return decodeURIComponent(s); } catch { return null; } };
-  const routeKind = (s) => {
-    const low = String(s || "").toLowerCase();
-    if (low === "new" || low === "draft") return "__NEW__";
-    if (low === "settings" || low === "usage" || low === "pair") return `__ROUTE_${low}__`;
-    return null;
-  };
-  if (segs[0] === "_t3_env_") {
-    if (rawSegs.some((s) => !s) || segs.length < 3) return "__ROUTE_invalid__";
-    const env = decode(segs[1]), tid = decode(segs[2]);
-    if (!env || !tid || env === "." || env === ".." || tid === "." || tid === "..") return "__ROUTE_invalid__";
-    if (/^(projects?|workspaces?)$/i.test(env) && ["new", "draft"].includes((segs[3] || "").toLowerCase())) {
-      return segs.length > 5 || (segs[4] && decode(segs[4]) === null) ? "__ROUTE_invalid__" : "__NEW__";
-    }
-    if (["new", "draft"].includes(tid.toLowerCase())) {
-      return segs.length > 4 || (segs[3] && decode(segs[3]) === null) ? "__ROUTE_invalid__" : "__NEW__";
-    }
-    return segs.length !== 3 ? "__ROUTE_invalid__" : (routeKind(tid) || tid);
+const invalidRoute = { threadId: "__ROUTE_invalid__" };
+const validId = s => typeof s === "string" && !!s && s === s.trim() && s !== "." && s !== ".." && !/[\x00-\x1f\x7f\ufffd]/.test(s);
+const sameEnv = (a, b) => a === b || (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(a) && a.toLowerCase() === b?.toLowerCase());
+
+function readLocalEnvironmentId() {
+  try {
+    let dir = path.resolve(process.env.T3CODE_HOME || path.join(os.homedir(), ".t3", "userdata"));
+    if (process.platform === "darwin") dir = dir.replace(/^\/(tmp|var)(?=\/|$)/, "/private/$1");
+    if (fs.realpathSync(dir) !== dir) return "";
+    const id = require("./hud-runtime.cjs").readRegularFileNoFollow(path.join(dir, "environment-id"), { maxBytes: 128 }).trim();
+    return validId(id) ? id : "";
+  } catch { return ""; }
+}
+
+function parseThreadRoute(raw) {
+  if (!validId(raw)) return invalidRoute;
+  // Raw delegated IDs contain literal %3A. Decode only URL segments, exactly once.
+  if (raw.startsWith("thread:") || raw.startsWith("__ROUTE_") || raw === "__NEW__") return { threadId: raw };
+  const url = /^[a-z][\w+.-]*:\/\/[^/]+/i;
+  const hash = url.test(raw) ? raw.indexOf("#/") : -1;
+  const route = (hash >= 0 ? raw.slice(hash + 1) : raw.replace(url, "").replace(/^#/, "")).split(/[?#]/, 1)[0];
+  const segs = route.replace(/^\/|\/$/g, "").split("/");
+  let parts;
+  try { parts = segs.map(decodeURIComponent); } catch { return invalidRoute; }
+  if (!parts.every(validId)) return invalidRoute;
+  const scoped = /^_t3_env_$/i.test(segs[0]);
+  if (scoped) parts.shift();
+  const [first, second, third] = parts;
+  const draft = s => /^(new|draft)$/i.test(s);
+  const project = /^(projects?|workspaces?)$/i.test(first);
+  const reserved = /^(settings|usage|pair|preferences|login|auth|onboarding)$/i;
+  if (project && draft(third) && parts.length <= 4) return { threadId: "__NEW__" };
+  if (!scoped && draft(first) && parts.length <= 2) return { threadId: "__NEW__" };
+  let environmentId, threadId;
+  if (!scoped && /^t3$/i.test(segs[0]) && /^threads?$/i.test(second) && parts.length === 3) threadId = third;
+  else if (!scoped && /^(threads?|_chat)$/i.test(segs[0]) && parts.length === 2) threadId = second;
+  else if (!scoped && (project || /^(threads?|_chat|t3|_t3_env_|new|draft)$/i.test(first))) return invalidRoute;
+  else if (!scoped && reserved.test(first)) return { threadId: "__ROUTE_" + first.toLowerCase() + "__" };
+  else if (!scoped && parts.length === 1) threadId = first;
+  else if (parts.length === 2 || (parts.length === 3 && draft(second))) [environmentId, threadId] = parts;
+  else return invalidRoute;
+  if (draft(threadId)) threadId = "__NEW__";
+  if (reserved.test(threadId)) threadId = "__ROUTE_" + threadId.toLowerCase() + "__";
+  return { environmentId, threadId };
+}
+
+function threadScope(hint, allowId = false) {
+  if (!hint || typeof hint !== "object") return parseThreadRoute(hint);
+  let { threadId, environmentId } = hint;
+  if (allowId && threadId === undefined) threadId = hint.id;
+  if (environmentId !== undefined && !validId(environmentId)) return invalidRoute;
+  if (threadId !== undefined && (!validId(threadId) || threadId.startsWith("/"))) return invalidRoute;
+  for (const key of ["routeHint", "route", "pathname", "threadHint"]) {
+    if (hint[key] === undefined) continue;
+    const ref = parseThreadRoute(hint[key]);
+    if (threadId && ref.threadId !== threadId) return invalidRoute;
+    if (environmentId && ref.environmentId && !sameEnv(environmentId, ref.environmentId)) return invalidRoute;
+    threadId = ref.threadId;
+    environmentId ||= ref.environmentId;
   }
-  if (/^\/?(?:_t3_env_\/[^/]+\/)?draft(?:\/|$)/i.test(route) || route === "/new" || route.endsWith("/new")) return "__NEW__";
-  if (segs[0].toLowerCase() === "t3" && /^threads?$/i.test(segs[1] || "") && segs[2]) {
-    const tid = decode(segs[2]);
-    return !tid || tid === "." || tid === ".." ? "__ROUTE_invalid__" : (routeKind(tid) || tid);
-  }
-  if (/^(?:threads?|thread|_chat)$/i.test(segs[0]) && segs[1]) {
-    const tid = decode(segs[1]);
-    return !tid || tid === "." || tid === ".." ? "__ROUTE_invalid__" : (routeKind(tid) || tid);
-  }
-  if (rawSegs.length === 1) return routeKind(segs[0]) || decode(segs[0]) || segs[0];
-  const reserved = new Set(["threads", "thread", "t3", "_chat", "projects", "project", "workspaces", "workspace", "draft", "new", "_t3_env_", "settings", "usage", "pair"]);
-  if (rawSegs.length === 2 && rawSegs.every(Boolean) && !reserved.has(segs[0].toLowerCase())) {
-    const env = decode(segs[0]), tid = decode(segs[1]);
-    if (!env || !tid || env === "." || env === ".." || tid === "." || tid === "..") return "__ROUTE_invalid__";
-    return routeKind(tid) || tid;
-  }
-  for (let i = segs.length - 1; i >= 0; i--) {
-    const seg = decode(segs[i]) || segs[i];
-    const kind = routeKind(seg);
-    if (kind && kind !== "__NEW__") return kind;
-    if (seg.startsWith("thread:") || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg)) return seg;
+  return { threadId, environmentId };
+}
+
+function extractHintThreadId(hint) {
+  return threadScope(hint, true).threadId ?? null;
+}
+
+function localScopeError({ threadId, environmentId }, local, requireThread = false) {
+  if (requireThread && !threadId) return { ok: false, nonThreadRoute: invalidRoute.threadId };
+  if (threadId?.startsWith("__ROUTE_") || threadId?.startsWith("/")) return { ok: false, nonThreadRoute: threadId };
+  if (requireThread && threadId === "__NEW__") return { ok: false, nonThreadRoute: "new" };
+  if (environmentId && !sameEnv(environmentId, local)) {
+    return { ok: false, remoteOnly: true, isRemote: true, environmentId, error: "Remote workspace" };
   }
   return null;
 }
@@ -323,13 +339,19 @@ const round1 = (v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(
 function normalizeThreadStats(raw) {
   if (!raw || typeof raw !== "object" || raw.ok !== true) return raw;
   const subagents = Array.isArray(raw.subagents) ? raw.subagents : [];
+  const descendants = Array.isArray(raw.descendantChildThreadIds) ? raw.descendantChildThreadIds : subagents.map(s => s?.childThreadId);
+  const descendantChildThreadIds = [...new Set(descendants.filter(id => validId(id) && id !== raw.threadId))];
+  const contextCleared = (raw.tokens?.contextCleared ?? raw.contextCleared) === true;
+  const contextUpdatedMs = finiteNum(raw.tokens?.contextUpdatedMs ?? raw.contextUpdatedMs, null);
+  const isRemote = raw.isRemote ?? (raw.source === "remote-projection");
   if (raw.tokens && typeof raw.tokens === "object" && raw.cost && typeof raw.cost === "object") {
-    const ctx = raw.context || { used: raw.tokens.contextUsed ?? null, max: raw.tokens.contextMax ?? null, maxSource: raw.tokens.contextMaxSource ?? null };
+    const ctx = { ...raw.context, used: raw.tokens.contextUsed ?? (contextCleared ? null : raw.context?.used ?? null),
+      max: raw.tokens.contextMax ?? raw.context?.max ?? null, maxSource: raw.tokens.contextMaxSource ?? raw.context?.maxSource ?? null };
     return {
       ...raw,
       context: ctx,
-      subagents,
-      tokens: { cacheRead: raw.cache?.cachedTokens ?? 0, cacheWrite: raw.cache?.cacheWriteTokens ?? 0, ...raw.tokens },
+      subagents, descendantChildThreadIds, isRemote,
+      tokens: { cacheRead: raw.cache?.cachedTokens ?? 0, cacheWrite: raw.cache?.cacheWriteTokens ?? 0, ...raw.tokens, contextCleared, contextUpdatedMs },
       cost: { mainUsd: raw.cost.mainUsd ?? raw.cost.sessionUsd ?? 0, ...raw.cost },
     };
   }
@@ -356,11 +378,11 @@ function normalizeThreadStats(raw) {
     stepCount: finiteNum(raw.stepCount),
     taskRuntime: raw.taskRuntime || { isRunning: Boolean(raw.isRunning), activeSubagentCount: subagents.filter((s) => s?.status === "running").length },
     context: { used: ctxUsed, max: ctxMax, maxSource: ctxSrc },
-    subagents,
+    subagents, descendantChildThreadIds, isRemote,
     tokens: {
       input: combinedInput, uncached: mUnc + Math.max(0, sIn - sCached), output: mOut + sOut,
       reasoning: mReas + sReas, cacheRead: combinedCached, cacheWrite: mCw,
-      mainTotal, subagentTokens, total, contextUsed: ctxUsed, contextMax: ctxMax, contextMaxSource: ctxSrc,
+      mainTotal, subagentTokens, total, contextUsed: ctxUsed, contextCleared, contextUpdatedMs, contextMax: ctxMax, contextMaxSource: ctxSrc,
     },
     cache: {
       cachedTokens: combinedCached, mainCachedTokens: mCached, withSubagentsCachedTokens: combinedCached,
@@ -457,6 +479,16 @@ function createRustHostBackend(options = {}) {
   }
 
   async function hubCall(action, payload = {}) {
+    if (/^(hub:getContext$|board:|artifact:|memory:|embed:|git:(?!remote)|telemetry:)/.test(action)) {
+      const scope = threadScope(payload);
+      const fallback = action.startsWith("git:") && payload?.fallbackCwd;
+      const local = (scope.environmentId || fallback) && readLocalEnvironmentId();
+      const error = localScopeError(scope, local) ||
+        (fallback && typeof fallback === "object" && localScopeError(threadScope(fallback), local));
+      if (error) return error;
+      if (scope.environmentId && !scope.threadId) return { ok: false, error: "Missing thread identity" };
+      if (scope.threadId && !payload.threadId && scope.threadId !== "__NEW__") payload = { ...payload, threadId: scope.threadId };
+    }
     const active = ensureBridge();
     if (!active) {
       return { ok: false, code: "RUST_DAEMON_UNAVAILABLE", error: "t3-hub Rust binary not found" };
@@ -481,44 +513,60 @@ function createRustHostBackend(options = {}) {
   }
 
   async function getThreadStats(threadHint) {
-    const parsedHint = extractHintThreadId(threadHint);
-    if (parsedHint && parsedHint.startsWith("__ROUTE_")) return { ok: false, nonThreadRoute: parsedHint };
-    if (parsedHint === "__NEW__") return { ok: false, nonThreadRoute: "new" };
-    return normalizeThreadStats(await hubCall("telemetry:thread", parsedHint ? { threadId: parsedHint } : {}));
+    const scope = threadScope(threadHint, true);
+    const local = readLocalEnvironmentId();
+    const error = localScopeError(scope, local, true);
+    if (error) return error;
+    const stats = await hubCall("telemetry:thread", scope);
+    if (!stats?.ok) return stats;
+    if (stats.threadId !== scope.threadId || stats.isRemote || (stats.environmentId && !sameEnv(stats.environmentId, local))) {
+      return { ok: false, error: "Thread identity mismatch" };
+    }
+    return normalizeThreadStats({ ...stats, environmentId: local || null, isRemote: false });
   }
 
   async function resolveRepoPath(threadHint, fallbackCwd) {
     const direct = extractFallbackRepoPath(fallbackCwd);
-    if (direct) return direct;
+    const scope = threadScope(threadHint, true);
+    const local = readLocalEnvironmentId();
+    const error = localScopeError(scope, local, true) ||
+      (typeof fallbackCwd === "object" && fallbackCwd && localScopeError(threadScope(fallbackCwd), local));
+    if (error) return error.remoteOnly ? { ...error, remoteCwd: direct || "(remote)" } : error;
+    if (fallbackCwd?.threadId && fallbackCwd.threadId !== scope.threadId) return { ok: false, error: "Thread identity mismatch" };
+    const binding = scope.environmentId || fallbackCwd?.environmentId;
+    const identity = binding ? { threadId: scope.threadId, environmentId: binding } : {};
+    if (direct && !binding) return { repoPath: direct };
     try {
-      const stats = await getThreadStats(threadHint);
+      const stats = await getThreadStats(binding ? identity : threadHint);
+      if (stats?.remoteOnly) return stats;
       if (stats?.ok && typeof stats.repoPath === "string" && stats.repoPath.trim()) {
-        return stats.repoPath.trim();
+        return { repoPath: stats.repoPath.trim(), ...identity };
       }
     } catch {}
-    return null;
+    return { ok: false, error: "repoPath unavailable" };
   }
 
   async function getGitGraph(threadHint, maxCommits = 120, fallbackCwd = null) {
     if (threadHint === "__HUB_RPC__") return hubCall(maxCommits, fallbackCwd || {});
-    const repoPath = await resolveRepoPath(threadHint, fallbackCwd);
-    if (!repoPath) return { ok: false, error: "repoPath unavailable" };
+    const repo = await resolveRepoPath(threadHint, fallbackCwd);
+    if (!repo.repoPath) return repo;
     const limit = Number.isFinite(Number(maxCommits)) ? Number(maxCommits) : 120;
-    return hubCall("git:graph", { repoPath, maxCommits: limit });
+    return hubCall("git:graph", { ...repo, maxCommits: limit });
   }
 
   async function getCommitDetail(threadHint, commitHash, fallbackCwd = null) {
     const sha = String(commitHash || "").trim();
     if (!/^[0-9a-f]{6,40}$/i.test(sha)) return { ok: false, error: "非法 Commit SHA" };
-    const repoPath = await resolveRepoPath(threadHint, fallbackCwd);
-    if (!repoPath) return { ok: false, error: "repoPath unavailable" };
-    return hubCall("git:commitDetail", { repoPath, commitSha: sha });
+    const repo = await resolveRepoPath(threadHint, fallbackCwd);
+    if (!repo.repoPath) return repo;
+    return hubCall("git:commitDetail", { ...repo, commitSha: sha });
   }
 
   async function priceRemoteProjection(payload) {
     if (!payload || typeof payload !== "object") return { ok: false, error: "Invalid remote payload" };
     const rules = await getFallbackRateRules();
     const turns = Array.isArray(payload.turns) ? payload.turns : [];
+    let lastPromptTotal = null;
     let unc = 0, cr = 0, cw = 0, out = 0, reas = 0, usd = 0, saved = 0, pricedTurns = 0;
     let wallOut = 0, wallSec = 0, lastTps = null, turnCacheRate = null, lastModel = payload.model || null, lastProv = payload.provider || null;
     for (const t of turns) {
@@ -533,6 +581,7 @@ function createRustHostBackend(options = {}) {
       if (drv === "antigravity" && inp >= tCr * 2) inp -= tCr;
       if (inp > 0 && Number.isFinite(u.cachedInputTokens)) turnCacheRate = Math.min(inp, tCr) / inp;
       const tUnc = Math.max(0, inp - tCr - tCw), tOut = Math.max(0, u.outputTokens || 0);
+      lastPromptTotal = inp + tOut;
       const rate = matchFallbackRate(rules, mdl, drv);
       unc += tUnc; cr += tCr; cw += tCw; out += tOut; reas += Math.min(tOut, Math.max(0, u.reasoningTokens || 0));
       usd += tUnc * rate.input + tCr * rate.cacheRead + tCw * rate.cacheWrite + tOut * rate.output;
@@ -544,7 +593,12 @@ function createRustHostBackend(options = {}) {
       }
     }
     let promptTotal = unc + cr + cw, estimated = false;
-    const ctxUsed = payload.contextUsage?.usedTokens ?? (pricedTurns > 0 ? promptTotal + out : null);
+    if (payload.provider && payload.provider !== lastProv) {
+      lastProv = payload.provider; lastModel = payload.model || null;
+      lastPromptTotal = turnCacheRate = lastTps = null;
+    }
+    const reported = payload.contextUsage?.usedTokens;
+    const ctxUsed = Number.isSafeInteger(reported) && reported >= 0 ? reported : payload.contextCleared ? null : lastPromptTotal;
     const ctxMax = Number.isFinite(payload.contextUsage?.maxTokens) && payload.contextUsage.maxTokens > 0 ? payload.contextUsage.maxTokens : null;
     if (pricedTurns === 0 && Number.isFinite(ctxUsed) && ctxUsed > 0) {
       const r = matchFallbackRate(rules, lastModel, lastProv);
@@ -555,14 +609,15 @@ function createRustHostBackend(options = {}) {
       ok: true, threadId: payload.threadId || null, title: payload.title || "Untitled",
       projectTitle: payload.projectTitle || "", repoPath: payload.cwd || payload.repoPath || null,
       branch: payload.branch || null, provider: lastProv, model: lastModel, source: "remote-projection",
-      environmentId: payload.environmentId || null, isRunning: Boolean(payload.isRunning),
+      environmentId: payload.environmentId || null, isRemote: true, isRunning: Boolean(payload.isRunning),
+      contextCleared: payload.contextCleared === true, contextUpdatedMs: finiteNum(payload.contextUpdatedMs, null),
       turnCount: turns.length, stepCount: pricedTurns, uncached: unc, cached: cr, cacheWrite: cw,
       input: promptTotal, output: out, reasoning: reas, usd, savedUsd: saved,
       sessionCacheRate: promptTotal > 0 ? cr / promptTotal : null, turnCacheRate, lastCallCacheRate: turnCacheRate,
       tokPerSec: tps, lastDecodeTps: lastTps, e2eTokPerSec: tps, byModelSpeed: {},
       contextUsed: ctxUsed, contextMax: ctxMax, contextMaxSource: ctxMax != null ? "reported" : null,
-      subagentCount: 0, subagentUsd: 0, subagentSavedUsd: 0, combinedUsd: usd, combinedSavedUsd: saved,
-      combinedTokens: promptTotal + out, subagents: [], estimated,
+      subagentCount: payload.subagentCount ?? 0, subagentUsd: 0, subagentSavedUsd: 0, combinedUsd: usd, combinedSavedUsd: saved,
+      combinedTokens: promptTotal + out, subagents: payload.subagents, descendantChildThreadIds: payload.descendantChildThreadIds, estimated,
       ...(Array.isArray(rules) ? { fallbackModelRateRules: rules } : {}),
     });
   }
@@ -581,12 +636,12 @@ function createRustHostBackend(options = {}) {
 
   async function getConfig() {
     const fallbackModelRateRules = await getFallbackRateRules();
-    return hudConfig.getConfig({ pluginDir, fallbackModelRateRules });
+    return { ...hudConfig.getConfig({ pluginDir, fallbackModelRateRules }), t3EnvironmentId: readLocalEnvironmentId() };
   }
 
   async function setConfig(patch) {
     const fallbackModelRateRules = await getFallbackRateRules();
-    return hudConfig.setConfig(patch, { pluginDir, fallbackModelRateRules });
+    return { ...hudConfig.setConfig(patch, { pluginDir, fallbackModelRateRules }), t3EnvironmentId: readLocalEnvironmentId() };
   }
 
   async function dispose() {

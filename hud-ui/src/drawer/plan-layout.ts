@@ -53,7 +53,7 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
 
   function visibleComposer(): HTMLElement | null {
     const mainCol = document.querySelector?.("[data-chat-column]") || null;
-    const inMain = (ed: Element | null | undefined): ed is HTMLElement => isComposerEditorVisible(ed) && (!mainCol || Boolean(mainCol.contains?.(ed)));
+    const inMain = (ed: Element | null | undefined): ed is HTMLElement => isComposerEditorVisible(ed) && !ed.closest?.("[data-side-chat-pane]") && (!mainCol || Boolean(mainCol.contains?.(ed)));
     const active = composerFor(document.activeElement);
     if (inMain(active)) {
       rt.lastComposer = active;
@@ -106,7 +106,7 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
   function findConversationTitleAnchor(): HTMLElement | null {
     const expected = String(state.context?.threadTitle || state.context?.title || state.context?.thread?.title || "").trim();
     const okTitle = (el: Element | null): el is HTMLElement => {
-      if (!el?.isConnected) return false;
+      if (!el || el.isConnected === false) return false;
       const text = String(el.textContent || "").trim();
       const rect = el.getBoundingClientRect?.();
       return Boolean(
@@ -116,7 +116,7 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
           rect.width > 0 &&
           rect.top >= 0 &&
           rect.top < 180 &&
-          !el.closest?.('#t3-sidecar-hub-root,[role="log"],[data-message-id],[data-message-role],[data-testid="chat-message"],[data-slot="message"],aside') &&
+          !el.closest?.('#t3-sidecar-hub-root,[data-side-chat-pane],[role="log"],[data-message-id],[data-message-role],[data-testid="chat-message"],[data-slot="message"],aside') &&
           readStyle(el).visibility !== "hidden",
       );
     };
@@ -126,19 +126,7 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
     rt.cachedTitleAnchor = null;
     const sel =
       '[data-testid*="thread-title" i],[data-testid*="conversation-title" i],[data-testid*="chat-title" i],[data-slot*="thread-title" i],[data-slot*="conversation-title" i],[aria-label*="Thread actions" i] :is(h1,h2,[role="heading"]),[data-testid*="thread-actions" i] :is(h1,h2,[role="heading"]),main header h1,main header h2,main header [role="heading"],main h1,main h2,main [role="heading"],header h1,header h2';
-    const candidates = ([...document.querySelectorAll(sel)] as HTMLElement[]).filter((el) => {
-      const text = String(el.textContent || "").trim();
-      const rect = el.getBoundingClientRect();
-      return (
-        text &&
-        text.length < 240 &&
-        rect.width > 0 &&
-        rect.top >= 0 &&
-        rect.top < 180 &&
-        !el.closest?.('#t3-sidecar-hub-root,[role="log"],[data-message-id],[data-message-role],[data-testid="chat-message"],[data-slot="message"],aside') &&
-        readStyle(el).visibility !== "hidden"
-      );
-    });
+    const candidates = [...document.querySelectorAll(sel)].filter(okTitle);
     let picked = expected ? candidates.find((el) => String(el.textContent || "").trim() === expected) || null : null;
     if (!picked) {
       const spec = (el: HTMLElement): number =>
@@ -338,10 +326,10 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
         paddingRight: Number.isFinite(pr) && pr >= 6 && pr <= 16 ? `${Math.round(pr)}px` : "",
       };
       applyPlanHandleMetrics(rt.matchedFloatingPill);
-      return `${Math.round(innerHeight - refEntry.rect.bottom + delta)}px`;
+      return `${Math.round((window.innerHeight ?? globalThis.innerHeight) - refEntry.rect.bottom + delta)}px`;
     }
     applyPlanHandleMetrics(rt.matchedFloatingPill);
-    return `${Math.round(innerHeight - surfaceRect.top + 8)}px`;
+    return `${Math.round((window.innerHeight ?? globalThis.innerHeight) - surfaceRect.top + 8)}px`;
   }
 
   function dockPillsInPlanDock(): void {
@@ -438,7 +426,7 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
       const allObs = findComposerTopObstructions(shell, surfaceRect, surface, editor);
       const scrollRef = allObs.find((o) => SCROLL_PILL_RE.test(`${o.el?.textContent || ""} ${o.el?.getAttribute?.("aria-label") || ""}`)) || null;
       const bottom = syncFloatingPillMetrics(scrollRef, surfaceRect);
-      const dockBotY = innerHeight - parseFloat(bottom);
+      const dockBotY = (window.innerHeight ?? globalThis.innerHeight) - parseFloat(bottom);
       const dockTopY = dockBotY - (rt.matchedFloatingPill?.height || 24);
       const rowObs = allObs.filter((o) => o.rect.bottom > dockTopY + 2 && o.rect.top < dockBotY - 2);
       const measureW = (el: HTMLElement | null, fallback: number): number => {
@@ -466,7 +454,7 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
       const rW = showRuntime ? measureW(runtimePill, 72) : 0;
       const pillW = Math.max(showPlan ? 72 : 56, showPlan && showRuntime ? hW + rW + 6 : hW || rW);
       const minX = Math.max(8, Math.round(surfaceRect.left + 4));
-      const rightEdge = Math.min(Math.round(innerWidth - 8), Math.round(surfaceRect.right - 4));
+      const rightEdge = Math.min(Math.round((window.innerWidth ?? globalThis.innerWidth) - 8), Math.round(surfaceRect.right - 4));
       const maxX = Math.max(minX, rightEdge - pillW);
       const findHit = (x: number, w = pillW, list: ObstructionEntry[] = rowObs): DOMRect | null =>
         list.find((o) => o.rect.right > x - gap && o.rect.left < x + w + gap)?.rect || null;
@@ -508,14 +496,14 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
           }
         }
         Object.assign(planDock.style, {
-          left: `${placed ? placed.x : Math.max(8, Math.min(Math.max(8, Math.round(innerWidth - pillW - 8)), Math.max(minX, Math.min(maxX, centerLeft))))}px`,
+          left: `${placed ? placed.x : Math.max(8, Math.min(Math.max(8, Math.round((window.innerWidth ?? globalThis.innerWidth) - pillW - 8)), Math.max(minX, Math.min(maxX, centerLeft))))}px`,
           bottom,
           transform: "none",
           gap: "",
         });
         setAvoid(placed?.side || "");
       } else {
-        const clampedCenter = Math.max(8, Math.min(Math.max(8, Math.round(innerWidth - pillW - 8)), centerLeft));
+        const clampedCenter = Math.max(8, Math.min(Math.max(8, Math.round((window.innerWidth ?? globalThis.innerWidth) - pillW - 8)), centerLeft));
         Object.assign(
           planDock.style,
           clampedCenter === centerLeft
@@ -536,12 +524,12 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
     const { liveBoard, planHandle } = rt;
     if (!liveBoard || !planHandle || rt.disposed) return;
     liveBoard.hidden = false;
-    const width = Math.min(360, Math.max(240, innerWidth - 24));
+    const width = Math.min(360, Math.max(240, (window.innerWidth ?? globalThis.innerWidth) - 24));
     liveBoard.style.width = `${width}px`;
     const anchor = planHandle.getBoundingClientRect();
-    const left = Math.round(Math.max(8, Math.min(innerWidth - width - 8, anchor.left + anchor.width / 2 - width / 2)));
+    const left = Math.round(Math.max(8, Math.min((window.innerWidth ?? globalThis.innerWidth) - width - 8, anchor.left + anchor.width / 2 - width / 2)));
     const spaceAbove = Math.max(0, anchor.top - 16);
-    const spaceBelow = Math.max(0, innerHeight - anchor.bottom - 16);
+    const spaceBelow = Math.max(0, (window.innerHeight ?? globalThis.innerHeight) - anchor.bottom - 16);
     const flipDown = spaceAbove < 150 && spaceBelow > spaceAbove;
     const maxHeight = Math.max(100, Math.min(380, flipDown ? spaceBelow : spaceAbove));
     liveBoard.style.maxHeight = `${maxHeight}px`;

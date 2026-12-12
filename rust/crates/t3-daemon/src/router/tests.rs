@@ -448,3 +448,141 @@ fn router_serves_embedded_drawer_script_with_sha256_and_version() -> T3Result<()
     assert!(res["script"].as_str().is_some_and(|s| !s.trim().is_empty()));
     Ok(())
 }
+
+#[test]
+fn scoped_rpc_matches_only_the_bound_thread_and_project() -> T3Result<()> {
+    let dir = TestDir::new("scoped-rpc")?;
+    let builtin = dir.0.join("builtin");
+    write_official_memory_plugin(&builtin)?;
+    let (router, _) = make_test_router(&dir.0, &builtin)?;
+    let install = router.dispatch("hubPlugins:install", json!({"id":"t3-hub-memory"}), false);
+    assert_eq!(install["ok"], true);
+    let root = dir.0.join("project");
+    let other = dir.0.join("unrelated");
+    fs::create_dir(&root)?;
+    fs::create_dir(&other)?;
+    let env_file = dir.0.join("environment-id");
+    let tid = "thread:delegated-task:command%3A7";
+    let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))
+        .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    db.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, title TEXT, deleted_at TEXT, updated_at TEXT) STRICT;
+         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, updated_at TEXT, payload_json TEXT) STRICT;"
+    ).map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    db.execute(
+        "INSERT INTO projection_projects VALUES ('p', ?1, 'fixture', NULL, '2026-12-12')",
+        [root.to_string_lossy().as_ref()],
+    )
+    .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p', 'selected', 'codex', '2026-12-12', '{}')", [tid])
+        .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    drop(db);
+
+    let route = "/_t3_env_/remote%3Awest/thread%3Adelegated-task%3Acommand%253A7";
+    let payload = json!({"routeHint":route, "threadHint":format!("t3code://app/#{route}"),
+        "environmentId":"remote:west","threadId":tid,"projectRoot":root});
+    for env in [None, Some("other"), Some("remote:West")] {
+        if let Some(id) = env {
+            fs::write(&env_file, id)?;
+        }
+        for action in [
+            "hub:getContext",
+            "telemetry:thread",
+            "board:get",
+            "memory:overview",
+            "memory:save",
+            "embed:status",
+            "git:graph",
+            "git:commitDetail",
+            "git:branchDiffDetail",
+        ] {
+            let result = router.dispatch(action, payload.clone(), false);
+            assert_eq!(result["ok"], false, "{action} {result}");
+            assert_eq!(result["isRemote"], true, "{action} {result}");
+        }
+    }
+    fs::write(&env_file, "remote:west\n")?;
+    assert_eq!(
+        router.dispatch("config:get", json!({}), false)["t3EnvironmentId"],
+        "remote:west"
+    );
+    for action in [
+        "hub:getContext",
+        "telemetry:thread",
+        "board:get",
+        "memory:overview",
+        "embed:status",
+    ] {
+        let result = router.dispatch(action, payload.clone(), false);
+        assert_eq!(result["ok"], true, "{action} {result}");
+        if matches!(action, "hub:getContext" | "telemetry:thread" | "board:get") {
+            assert_eq!(result["threadId"], tid);
+        }
+    }
+    for key in ["routeHint", "threadHint", "threadId", "environmentId"] {
+        let mut bad = payload.clone();
+        bad[key] = json!("mismatch");
+        for action in [
+            "hub:getContext",
+            "board:get",
+            "memory:overview",
+            "telemetry:thread",
+        ] {
+            assert_eq!(
+                router.dispatch(action, bad.clone(), false)["ok"],
+                false,
+                "{action} {key}"
+            );
+        }
+    }
+    let mut wrong_project = payload;
+    wrong_project["projectRoot"] = json!(other);
+    for action in [
+        "memory:overview",
+        "memory:save",
+        "board:get",
+        "embed:status",
+        "git:graph",
+    ] {
+        let result = router.dispatch(action, wrong_project.clone(), false);
+        assert_eq!(result["code"], "PROJECT_MISMATCH", "{action} {result}");
+    }
+    for bad in [
+        "/remote%3Awest/missing",
+        "/remote%3Awest/%broken",
+        "/_t3_env_/x//y",
+        "/remote%3Awest/extra/id",
+        "/settings",
+        "/draft/d",
+        "/_t3_env_",
+    ] {
+        let ctx = router.dispatch(
+            "hub:getContext",
+            json!({"routeHint":bad,"projectRoot":root}),
+            false,
+        );
+        assert_eq!(ctx["ok"], false, "{bad} {ctx}");
+    }
+    let mut branch = json!({"threadHint":route,"baseRef":"HEAD"});
+    assert!(
+        router
+            .bind_local_request("git:branchDiffDetail", &mut branch)
+            .is_ok()
+    );
+    assert_eq!(branch["repoPath"], json!(root));
+    branch["fallbackCwd"] = json!({"environmentId":"other","cwd":root});
+    assert!(
+        router
+            .bind_local_request("git:branchDiffDetail", &mut branch)
+            .is_err()
+    );
+    assert_eq!(
+        router.dispatch("hub:getContext", json!({"cwd":root}), false)["ok"],
+        true
+    );
+    assert_eq!(
+        router.dispatch("memory:overview", json!({"projectRoot":root}), false)["ok"],
+        true
+    );
+    Ok(())
+}

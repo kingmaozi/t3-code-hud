@@ -194,9 +194,9 @@ node_has_hud_capabilities() {
   local use_run_as_node="$2"
   [[ -n "$bin" && -x "$bin" ]] || return 1
   if [[ "$use_run_as_node" == 1 ]]; then
-    env -u NODE_OPTIONS ELECTRON_RUN_AS_NODE=1 "$bin" -e 'require("node:sqlite"); if (typeof WebSocket !== "function") process.exit(2);' >/dev/null 2>&1
+    env -u NODE_OPTIONS ELECTRON_RUN_AS_NODE=1 "$bin" -e 'if (typeof fetch !== "function" || typeof WebSocket !== "function") process.exit(2);' >/dev/null 2>&1
   else
-    env -u NODE_OPTIONS -u ELECTRON_RUN_AS_NODE "$bin" -e 'require("node:sqlite"); if (typeof WebSocket !== "function") process.exit(2);' >/dev/null 2>&1
+    env -u NODE_OPTIONS -u ELECTRON_RUN_AS_NODE "$bin" -e 'if (typeof fetch !== "function" || typeof WebSocket !== "function") process.exit(2);' >/dev/null 2>&1
   fi
 }
 
@@ -243,7 +243,7 @@ resolve_node_runtime() {
     return 0
   fi
 
-  echo "[t3-hud] 未找到可用的 Node 运行时（需支持 node:sqlite 与 WebSocket；当前 T3 的 RunAsNode 已禁用或系统 Node 版本过低）。" >&2
+  echo "[t3-hud] 未找到可用的 Node 运行时（需支持 fetch 与 WebSocket；当前 T3 的 RunAsNode 已禁用或系统 Node 版本过低）。" >&2
   return 1
 }
 

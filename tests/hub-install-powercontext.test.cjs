@@ -2,6 +2,7 @@
 
 const assert = require("node:assert/strict");
 const { execFile, spawnSync } = require("node:child_process");
+const { createHash } = require("node:crypto");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -23,20 +24,53 @@ function write(file, text, mode = 0o600) {
   fs.writeFileSync(file, text, { mode });
 }
 
+function nativeVersion() {
+  const assets = [
+    ["renderer-base.js", "src/renderer-ui.js"],
+    ["hub-drawer-ui.js", "src/hub-drawer-ui.js"],
+    ["plugins/t3-hub-memory/ui.js", "plugins/t3-hub-memory/ui.js"],
+    ["plugins/t3-hub-memory/plugin.json", "plugins/t3-hub-memory/plugin.json"],
+  ].map(([name, sourcePath]) => {
+    const bytes = fs.readFileSync(path.join(repo, sourcePath));
+    return { name, sourcePath, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") };
+  });
+  return { ok: true, binary: "t3-hub", version, assets,
+    capabilities: { rustMemory: true, rustDaemon: true, embeddedAssets: true } };
+}
+
+function writeNative(file, initial = nativeVersion(), staged = initial) {
+  write(file, `#!/bin/sh
+case "$1" in
+  version)
+    case "$0" in
+      */.t3-hub.*) printf '%s\\n' '${JSON.stringify(staged)}' ;;
+      *) printf '%s\\n' '${JSON.stringify(initial)}' ;;
+    esac ;;
+  config)
+    [ "$2" = set ] && [ "$3" = --plugin-dir ] && [ "$4" = "$HOME/.t3/hud-plugin" ] || exit 2
+    "$T3_TEST_JS" -e '
+      const args = process.argv.slice(1);
+      const value = flag => args[args.indexOf(flag) + 1];
+      const config = { defaultLang: value("--default-lang"), userLang: value("--user-lang") };
+      require("node:fs").writeFileSync(value("--plugin-dir") + "/config.json", JSON.stringify(config));
+      console.log(JSON.stringify({ ok: true, config }));
+    ' -- "$@" ;;
+  telemetry|guardian) printf '%s\\n' '{"ok":true,"loaded":false}' ;;
+  *) exit 2 ;;
+esac
+`, 0o700);
+}
+
 function fixture(t, { tmpDir, failLauncher = false, checkInstallLock = false } = {}) {
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-hud-install-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const profile = path.join(directory, "profile");
   const app = path.join(directory, "Fixture T3.app");
   const shellHook = path.join(directory, "bash-env");
-  // Redirect the optional terminal symlink into the fixture and forbid launchd calls.
+  const native = path.join(directory, "fixture-t3-hub");
+  writeNative(native);
+  // Keep the lock assertion at the symlink step, but never invoke ln or launchd.
   write(shellHook, `ln() {
-  case "$3" in
-    /opt/homebrew/bin/t3-hud|/usr/local/bin/t3-hud)
-      mkdir -p "$HOME/.local/bin"
-      set -- "$1" "$2" "$HOME/.local/bin/t3-hud"
-      ;;
-  esac
   if [[ "$T3_TEST_CHECK_INSTALL_LOCK" == 1 ]]; then
     local owner
     for owner in "$HOME/.t3/hud-install.lock"/owner-"$$".*; do
@@ -44,9 +78,10 @@ function fixture(t, { tmpDir, failLauncher = false, checkInstallLock = false } =
     done
     sleep 0.3
   fi
-  command ln "$@"
+  return 0
 }
 launchctl() { printf '%s\\n' "unexpected launchctl call" >&2; return 1; }
+git() { printf '%s\\n' "unexpected git call" >&2; return 1; }
 clang() {
   local launcher_src
   for launcher_src; do :; done
@@ -69,6 +104,7 @@ ps() {
   const env = {
     HOME: profile, PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
     BASH_ENV: shellHook, T3_APP_PATH: app, T3_TEST_JS: process.execPath,
+    T3_HUB_RUST_BIN: native,
     T3_HUD_SKIP_LAUNCHCTL: "1",
     T3_TEST_FAIL_LAUNCHER: String(Number(failLauncher)),
     T3_TEST_CHECK_INSTALL_LOCK: String(Number(checkInstallLock)),
@@ -82,6 +118,7 @@ ps() {
     assert.equal(JSON.parse(fs.readFileSync(path.join(plugin, "config.json"), "utf8")).userLang, "en");
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(plugin, "hud-release.json"), "utf8")), { version });
     assert.equal(readInstalledVersion(plugin), version);
+    assert.deepEqual(fs.readFileSync(path.join(profile, ".t3", "bin", "t3-hub")), fs.readFileSync(native));
     assert.ok(fs.existsSync(path.join(profile, "Applications", "T3 Code HUD.app", "Contents", "MacOS", "T3 Code HUD")));
   }
   return {
@@ -101,6 +138,91 @@ ps() {
     },
   };
 }
+
+test("native preflight rejects stale explicit, release and installed binaries before staging", macOnly, (t) => {
+  const f = fixture(t);
+  const checkout = path.join(f.profile, "source checkout");
+  const copy = (rel) => write(path.join(checkout, rel), fs.readFileSync(path.join(repo, rel)));
+  for (const rel of ["install.sh", "package.json", ...nativeVersion().assets.map(a => a.sourcePath)]) copy(rel);
+  function reject(pattern, env = f.env) {
+    const result = spawnSync("/bin/bash", ["install.sh", "--lang", "en"], {
+      cwd: checkout, env, encoding: "utf8", timeout: 10000,
+    });
+    assert.equal(result.status, 1, result.stderr || result.stdout);
+    assert.match(result.stderr, pattern);
+    assert.match(result.stderr, /cargo build --release --manifest-path rust\/Cargo\.toml -p t3-cli --locked/);
+    assert.ok(result.stderr.includes(version));
+    assert.equal(fs.existsSync(f.plugin), false);
+  }
+  reject(/T3_HUB_RUST_BIN is missing/, { ...f.env, T3_HUB_RUST_BIN: path.join(checkout, "missing") });
+  const stale = { ...nativeVersion(), version: "1.4.1" };
+  writeNative(f.env.T3_HUB_RUST_BIN, stale);
+  reject(/version mismatch/);
+  for (const [change, expected] of [
+    [v => { delete v.version; }, /version mismatch/],
+    [v => { v.capabilities.embeddedAssets = false; }, /capabilities/],
+    [v => { v.capabilities.rustDaemon = false; }, /capabilities/],
+    [v => { v.capabilities.rustMemory = false; }, /capabilities/],
+    [v => { v.assets.pop(); }, /asset/],
+    [v => { v.assets.push(v.assets[0]); }, /asset/],
+    [v => { v.assets[1] = v.assets[0]; }, /asset/],
+    [v => { v.assets[0].name = "renderer-ui.js"; }, /asset/],
+    [v => { v.assets[1].sourcePath = "../other"; }, /asset/],
+    [v => { v.assets[2].bytes++; }, /asset/],
+  ]) {
+    const payload = nativeVersion();
+    change(payload);
+    writeNative(f.env.T3_HUB_RUST_BIN, payload);
+    reject(expected);
+  }
+  writeNative(f.env.T3_HUB_RUST_BIN);
+  for (const { sourcePath } of nativeVersion().assets) {
+    const file = path.join(checkout, sourcePath);
+    const bytes = fs.readFileSync(file);
+    bytes[0] ^= 1;
+    write(file, bytes);
+    reject(/asset mismatch/);
+    fs.unlinkSync(file);
+    reject(/Missing required file:/);
+    copy(sourcePath);
+  }
+  const pluginDir = path.join(checkout, "plugins/t3-hub-memory");
+  fs.renameSync(pluginDir, pluginDir + ".hidden");
+  reject(/Missing required official plugin directory:/);
+  fs.renameSync(pluginDir + ".hidden", pluginDir);
+  const installed = path.join(f.profile, ".t3", "bin", "t3-hub");
+  const automatic = { ...f.env };
+  delete automatic.T3_HUB_RUST_BIN;
+  reject(/Missing or invalid native t3-hub binary/, automatic);
+  writeNative(installed, stale);
+  reject(/version mismatch/, automatic);
+  writeNative(path.join(checkout, "rust/target/release/t3-hub"), stale);
+  fs.unlinkSync(installed);
+  reject(/version mismatch/, automatic);
+});
+
+test("staged native copy must still match the release and assets before replacing t3-hub", macOnly, async (t) => {
+  const f = fixture(t);
+  const installed = path.join(f.profile, ".t3", "bin", "t3-hub");
+  write(installed, "existing binary", 0o700);
+  const staleAsset = nativeVersion();
+  staleAsset.assets[3].sha256 = "0".repeat(64);
+  for (const [staged, expected] of [
+    [{ ...nativeVersion(), version: "1.4.1" }, /version mismatch/],
+    [staleAsset, /asset mismatch/],
+  ]) {
+    writeNative(f.env.T3_HUB_RUST_BIN, nativeVersion(), staged);
+    await assert.rejects(f.runAsync(), (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /Could not install the native t3-hub binary/);
+      assert.match(error.stderr, expected);
+      assert.match(error.stderr, /cargo build --release .*--locked/);
+      return true;
+    });
+    assert.equal(fs.readFileSync(installed, "utf8"), "existing binary");
+    assert.deepEqual(fs.readdirSync(path.dirname(installed)).filter(name => name.startsWith(".t3-hub.")), []);
+  }
+});
 
 test("t3-hud version prints the native release version and exits successfully", macOnly, (t) => {
   const f = fixture(t);

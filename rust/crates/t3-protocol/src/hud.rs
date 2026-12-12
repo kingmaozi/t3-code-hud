@@ -57,6 +57,8 @@ pub struct HudDaemonStatusResponse {
 #[serde(rename_all = "camelCase")]
 pub struct HudThreadStatsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
 }
 
@@ -104,6 +106,9 @@ pub struct HudTokenUsage {
     pub subagent_tokens: u64,
     pub total: u64,
     pub context_used: Option<u64>,
+    #[serde(default)]
+    pub context_cleared: bool,
+    pub context_updated_ms: Option<i64>,
     pub context_max: Option<u64>,
     pub context_max_source: Option<String>,
 }
@@ -186,6 +191,9 @@ pub struct RawThreadTelemetrySnapshot {
     pub e2e_tok_per_sec: Option<f64>,
     pub by_model_speed: BTreeMap<String, f64>,
     pub context_used: Option<u64>,
+    #[serde(default)]
+    pub context_cleared: bool,
+    pub context_updated_ms: Option<i64>,
     pub context_max: Option<u64>,
     pub context_max_source: Option<String>,
     pub subagent_count: u64,
@@ -206,6 +214,10 @@ pub struct RawThreadTelemetrySnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HudThreadStatsResponse {
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(default)]
+    pub descendant_child_thread_ids: Vec<String>,
     pub ok: bool,
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
@@ -676,6 +688,8 @@ pub struct HudBoardArtifact {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HudBoardGetRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

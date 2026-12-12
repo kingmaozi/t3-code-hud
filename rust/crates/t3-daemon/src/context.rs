@@ -8,8 +8,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Component, Path};
-use t3_control::read_t3_environment_id;
-use t3_core::{normalize_project_root, slug_from_project_root};
+use t3_core::{SafePathGuard, normalize_project_root, slug_from_project_root};
 use t3_memory::MemoryVault;
 
 /// Resolved context inputs for `hub:getContext`.
@@ -25,51 +24,35 @@ pub struct HubContextDeps<'a> {
 }
 
 #[derive(Debug, Default)]
-struct ParsedRoute {
-    is_draft: bool,
+pub(crate) struct ParsedRoute {
     draft_project_id: Option<String>,
     environment_id: Option<String>,
-    thread_id: Option<String>,
-    invalid_route: bool,
+    pub(crate) thread_id: Option<String>,
 }
 
 /// Resolves the active T3 Hub context for `hub:getContext`.
 #[must_use]
 pub fn resolve_hub_context(payload: &Value, deps: &HubContextDeps<'_>) -> Value {
-    let route_hint = non_empty_str(payload, "routeHint")
-        .or_else(|| non_empty_str(payload, "route"))
-        .or_else(|| non_empty_str(payload, "threadHint"))
-        .or_else(|| non_empty_str(payload, "threadId"))
-        .unwrap_or("");
-    let direct_root =
-        non_empty_str(payload, "projectRoot").or_else(|| non_empty_str(payload, "cwd"));
-    let explicit_thread = non_empty_str(payload, "threadId");
+    let local_env_opt = local_environment_id(deps.t3_userdata_dir);
+    let parsed = match verified_route(payload, local_env_opt.as_deref()) {
+        Ok(parsed) => parsed,
+        Err(err) => return err,
+    };
+    resolve_verified_context(payload, deps, parsed, local_env_opt)
+}
 
-    let parsed = parse_route_hint(route_hint, explicit_thread);
-    if parsed.invalid_route {
-        return json!({
-            "ok": false,
-            "error": "无效或非会话路由",
-        });
-    }
-
-    let local_env = read_t3_environment_id(deps.t3_userdata_dir);
-    let local_env_opt = (!local_env.trim().is_empty()).then_some(local_env.clone());
-
-    if let Some(ref req_env) = parsed.environment_id {
-        let matches_local = local_env_opt
-            .as_deref()
-            .is_some_and(|local| local.eq_ignore_ascii_case(req_env));
-        if !matches_local {
-            return json!({
-                "ok": false,
-                "isRemote": true,
-                "environmentId": req_env,
-                "localEnvironmentId": local_env_opt,
-                "error": "无法确认当前运行环境，请切回本机工作区",
-            });
-        }
-    }
+pub(crate) fn resolve_verified_context(
+    payload: &Value,
+    deps: &HubContextDeps<'_>,
+    parsed: ParsedRoute,
+    local_env_opt: Option<String>,
+) -> Value {
+    // A CLI-only cwd is allowed. A chat must resolve through its exact database row.
+    let direct_root = if parsed.thread_id.is_none() && parsed.environment_id.is_none() {
+        non_empty_str(payload, "projectRoot").or_else(|| non_empty_str(payload, "cwd"))
+    } else {
+        None
+    };
 
     let db_path = deps.t3_userdata_dir.join("statev2.sqlite");
     if db_path.is_file()
@@ -78,7 +61,7 @@ pub fn resolve_hub_context(payload: &Value, deps: &HubContextDeps<'_>) -> Value 
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
     {
-        if parsed.is_draft {
+        if parsed.thread_id.as_deref() == Some("__NEW__") {
             if let Some(ref proj_id) = parsed.draft_project_id
                 && let Some(proj) = lookup_project_by_id(&conn, proj_id)
             {
@@ -88,19 +71,6 @@ pub fn resolve_hub_context(payload: &Value, deps: &HubContextDeps<'_>) -> Value 
                     Some(proj.project_id),
                     &proj.workspace_root,
                     proj.title,
-                    None,
-                    None,
-                    true,
-                    deps,
-                );
-            }
-            if let Some(root) = direct_root.and_then(|r| validate_direct_dir(r, deps.home_dir)) {
-                return build_context_success(
-                    "__NEW__",
-                    local_env_opt,
-                    None,
-                    &root,
-                    String::new(),
                     None,
                     None,
                     true,
@@ -150,14 +120,12 @@ pub fn resolve_hub_context(payload: &Value, deps: &HubContextDeps<'_>) -> Value 
                 );
             }
             // Thread ID was explicitly requested but not found in local SQLite.
-            if direct_root.is_none() {
-                return json!({
-                    "ok": false,
-                    "isRemote": false,
-                    "environmentId": local_env_opt,
-                    "error": "无法确认会话所属项目，请检查连接",
-                });
-            }
+            return json!({
+                "ok": false,
+                "isRemote": false,
+                "environmentId": local_env_opt,
+                "error": "无法确认会话所属项目，请检查连接",
+            });
         }
     }
 
@@ -171,7 +139,7 @@ pub fn resolve_hub_context(payload: &Value, deps: &HubContextDeps<'_>) -> Value 
             String::new(),
             None,
             None,
-            parsed.is_draft,
+            false,
             deps,
         );
     }
@@ -256,113 +224,163 @@ fn build_context_success(
     out
 }
 
-fn normalize_route_hint(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Some((_, hash)) = trimmed.split_once('#') {
-        return hash.to_owned();
-    }
-    if let Some(idx) = trimmed.find("://") {
-        let after_scheme = &trimmed[idx + 3..];
-        if let Some(slash) = after_scheme.find('/') {
-            return after_scheme[slash..].to_owned();
-        }
-        return "/".to_owned();
-    }
-    trimmed.to_owned()
+fn valid_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..") && id.trim() == id && !id.chars().any(char::is_control)
 }
 
-fn parse_route_hint(raw_hint: &str, explicit_thread: Option<&str>) -> ParsedRoute {
-    let mut out = ParsedRoute::default();
-    let route = normalize_route_hint(raw_hint);
-    if route.is_empty() {
-        if let Some(tid) = explicit_thread {
-            if tid == "__NEW__" {
-                out.is_draft = true;
-            } else if tid.starts_with("__ROUTE_") {
-                out.invalid_route = true;
-            } else {
-                out.thread_id = Some(tid.to_owned());
-            }
-        }
-        return out;
-    }
+/// Imported Connect environments can be opaque aliases. Only UUIDs are case-insensitive.
+pub(crate) fn local_environment_id(userdata: &Path) -> Option<String> {
+    let guard = SafePathGuard::open_existing_dir_no_follow(userdata).ok()?;
+    let bytes = guard
+        .read_regular_limited(Path::new("environment-id"), 128)
+        .ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?.trim();
+    valid_id(text).then(|| text.to_owned())
+}
 
-    if route == "__NEW__" {
-        out.is_draft = true;
-        return out;
-    }
-    if route.starts_with("__ROUTE_") {
-        out.invalid_route = true;
-        return out;
-    }
+fn same_environment(a: &str, b: &str) -> bool {
+    a == b || (is_uuid_like(a) && a.eq_ignore_ascii_case(b))
+}
 
-    let path_only = route.split(['?', '#']).next().unwrap_or("");
-    let parts: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return out;
-    }
-    if parts.len() == 1 && !raw_hint.contains('/') && !raw_hint.contains(':') {
-        out.thread_id = Some(parts[0].to_owned());
-        return out;
-    }
+fn invalid_route() -> Value {
+    json!({ "ok": false, "isRemote": false, "error": "无效或非会话路由" })
+}
 
-    let has_env_prefix = parts[0].eq_ignore_ascii_case("_t3_env_");
-    let effective = if has_env_prefix {
-        &parts[1..]
-    } else {
-        &parts[..]
+/// Check every supplied identity. A conflicting URL must not be shadowed by a raw thread ID.
+pub(crate) fn verified_route(payload: &Value, local: Option<&str>) -> Result<ParsedRoute, Value> {
+    let field = |key| match payload.get(key) {
+        None => Ok(None),
+        Some(Value::String(s)) if valid_id(s) => Ok(Some(s.clone())),
+        _ => Err(invalid_route()),
     };
-    if effective.is_empty() {
-        return out;
-    }
-    let first_low = effective[0].to_ascii_lowercase();
-    if matches!(
-        first_low.as_str(),
-        "settings" | "preferences" | "login" | "auth" | "onboarding"
-    ) {
-        out.invalid_route = true;
-        return out;
-    }
-
-    let is_draft = effective
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case("draft") || p.eq_ignore_ascii_case("new"));
-    let is_project_draft = matches!(
-        first_low.as_str(),
-        "project" | "projects" | "workspace" | "workspaces"
-    ) && effective.len() >= 3
-        && matches!(effective[2].to_ascii_lowercase().as_str(), "new" | "draft");
-
-    if is_draft {
-        out.is_draft = true;
-        if is_project_draft && is_uuid_like(effective[1]) {
-            out.draft_project_id = Some(effective[1].to_owned());
+    let mut route = ParsedRoute {
+        thread_id: field("threadId")?,
+        environment_id: field("environmentId")?,
+        draft_project_id: None,
+    };
+    for key in ["routeHint", "route", "pathname", "threadHint"] {
+        let Some(hint) = field(key)? else { continue };
+        let next = parse_route_hint(&hint).ok_or_else(invalid_route)?;
+        if route.thread_id.is_some() && route.thread_id != next.thread_id
+            || route
+                .environment_id
+                .as_deref()
+                .zip(next.environment_id.as_deref())
+                .is_some_and(|(a, b)| !same_environment(a, b))
+            || route.draft_project_id.is_some() && route.draft_project_id != next.draft_project_id
+        {
+            return Err(invalid_route());
         }
-        return out;
+        route.environment_id = route.environment_id.or(next.environment_id);
+        route.thread_id = next.thread_id;
+        route.draft_project_id = next.draft_project_id;
     }
-
-    if effective.len() >= 2
-        && (has_env_prefix || !matches!(first_low.as_str(), "threads" | "_chat"))
+    if route
+        .thread_id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("__ROUTE_") || id.starts_with('/'))
     {
-        let Some(decoded_env) = percent_decode(effective[0]) else {
-            out.invalid_route = true;
-            return out;
-        };
-        out.environment_id = Some(decoded_env);
-        out.thread_id = Some(effective[1].to_owned());
-        return out;
+        return Err(invalid_route());
     }
-
-    if effective.len() >= 2 && matches!(first_low.as_str(), "threads" | "_chat") {
-        out.thread_id = Some(effective[1].to_owned());
-        return out;
+    if let Some(env) = &route.environment_id
+        && !local.is_some_and(|id| same_environment(id, env))
+    {
+        return Err(json!({
+            "ok": false, "isRemote": true, "environmentId": env,
+            "localEnvironmentId": local, "error": "无法确认当前运行环境，请切回本机工作区",
+        }));
     }
+    Ok(route)
+}
 
-    out.thread_id = explicit_thread.map(ToOwned::to_owned);
-    out
+fn parse_route_hint(raw: &str) -> Option<ParsedRoute> {
+    if raw.starts_with("thread:") {
+        return Some(ParsedRoute {
+            thread_id: Some(raw.to_owned()),
+            ..Default::default()
+        });
+    }
+    let route = if let Some((scheme, url)) = raw.split_once("://")
+        && !scheme.contains('/')
+    {
+        if let Some((_, hash)) = url.split_once("#/") {
+            hash
+        } else {
+            url.split_once('/')?.1
+        }
+    } else {
+        let path = raw.strip_prefix('#').unwrap_or(raw);
+        path.strip_prefix('/').unwrap_or(path)
+    };
+    let route = route.split(['?', '#']).next()?;
+    let segments: Vec<_> = route
+        .strip_suffix('/')
+        .unwrap_or(route)
+        .split('/')
+        .collect();
+    let scoped = segments.first()?.eq_ignore_ascii_case("_t3_env_");
+    let raw_parts = &segments[usize::from(scoped)..];
+    let parts = raw_parts
+        .iter()
+        .map(|s| percent_decode(s).filter(|s| valid_id(s)))
+        .collect::<Option<Vec<_>>>()?;
+    let head = parts.first()?.to_ascii_lowercase();
+    let draft = |id: &str| id.eq_ignore_ascii_case("new") || id.eq_ignore_ascii_case("draft");
+    let project = matches!(
+        head.as_str(),
+        "project" | "projects" | "workspace" | "workspaces"
+    );
+    let reserved = |id: &str| {
+        matches!(
+            id.to_ascii_lowercase().as_str(),
+            "settings" | "preferences" | "login" | "auth" | "onboarding" | "usage" | "pair"
+        )
+    };
+    let mut out = ParsedRoute::default();
+    let thread = match parts.as_slice() {
+        [_, pid, kind, ..] if project && draft(kind) && parts.len() <= 4 && is_uuid_like(pid) => {
+            out.draft_project_id = Some(pid.clone());
+            "__NEW__"
+        }
+        [env, tid] | [env, tid, _] if scoped && (parts.len() == 2 || draft(tid)) => {
+            out.environment_id = Some(env.clone());
+            tid
+        }
+        _ if scoped || project || reserved(&head) => return None,
+        [first, ..] if draft(first) && parts.len() <= 2 => "__NEW__",
+        [_, kind, tid]
+            if raw_parts[0].eq_ignore_ascii_case("t3")
+                && matches!(kind.to_ascii_lowercase().as_str(), "thread" | "threads") =>
+        {
+            tid
+        }
+        [_, tid]
+            if matches!(
+                raw_parts[0].to_ascii_lowercase().as_str(),
+                "thread" | "threads" | "_chat"
+            ) =>
+        {
+            tid
+        }
+        _ if matches!(
+            head.as_str(),
+            "t3" | "thread" | "threads" | "_chat" | "_t3_env_" | "new" | "draft"
+        ) =>
+        {
+            return None;
+        }
+        [tid] => tid,
+        [env, tid] | [env, tid, _] if parts.len() == 2 || draft(tid) => {
+            out.environment_id = Some(env.clone());
+            tid
+        }
+        _ => return None,
+    };
+    if reserved(thread) || thread.starts_with("__ROUTE_") {
+        return None;
+    }
+    out.thread_id = Some(if draft(thread) { "__NEW__" } else { thread }.to_owned());
+    Some(out)
 }
 
 fn is_uuid_like(s: &str) -> bool {

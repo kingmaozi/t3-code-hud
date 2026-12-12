@@ -51,21 +51,25 @@ Additional telemetry correctness:
 
 ## Install
 
-### One-line install (recommended)
+### Upgrade from v1.4.1 or v1.5.0 on Apple Silicon
+
+Verify the checksum of the v1.5.1 full upgrade archive, extract it and run these commands from its directory. Finish active tasks and close T3 before applying or rolling back. UI reload alone cannot replace the native program and the loaded host modules.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kingmaozi/t3-code-hud/main/install.sh | bash
+node scripts/upgrade-hud.cjs --check
+node scripts/upgrade-hud.cjs --apply
 ```
 
 > Installs to `~/.t3/hud-plugin`, symlinks `t3-hud` into your `PATH`, and creates `~/Applications/T3 Code HUD.app` (drag to Dock or launch via Spotlight).
 
-Hub Memory is optional. Turn off agent access next to the chat title to keep using an independently configured PowerContext MCP or CLI. Hub Memory's own MCP and CLI require a Node.js installation with `node:sqlite`.
+To restore the previous files, run `node scripts/upgrade-hud.cjs --rollback` from the same directory. The upgrade leaves project memory and settings in place. Open a fresh chat to use the new Rust MCP process.
 
-Or clone and install:
+### Install from source
 
 ```bash
-git clone https://github.com/kingmaozi/t3-code-hud.git
+git clone --branch v1.5.1 https://github.com/kingmaozi/t3-code-hud.git
 cd t3-code-hud
+cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli
 ./install.sh
 ```
 
@@ -84,7 +88,7 @@ t3-hud restart
 ```bash
 t3-hud start     # Launch T3 with HUD; preserves an already-running unmounted T3
 t3-hud restart   # Graceful restart + remount HUD
-t3-hud reload    # Zero-restart hot-reload UI + backend logic (after editing sources)
+t3-hud reload    # Refresh the UI and reconnect to the daemon within a compatible host
 t3-hud status    # Show PID + mount state + language config
 t3-hud lang zh   # Set HUD language to Chinese (persists userLang)
 t3-hud lang en   # Set HUD language to English

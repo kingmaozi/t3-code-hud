@@ -211,7 +211,8 @@ export function findSubagentComposerShell(
     if (resolvedMainShell && (resolvedMainShell.contains?.(cand) || cand.contains?.(resolvedMainShell))) continue;
     if (cand.closest?.("#t3-hud-root, #t3-sidecar-hub-root")) continue;
     const hasExplicitPaneMarker = hasExplicitSubagentPaneAncestor(cand, resolvedMainCol, SUBPANE_EXPLICIT_MARKER_SEL);
-    if (!hasExplicitPaneMarker && cand.closest?.(SUBPANE_EXCLUDED_CONTAINER_SEL)) continue;
+    const sidePane = cand.closest?.('[data-side-chat-pane][data-testid="side-thread-pane"]');
+    if (!hasExplicitPaneMarker && !sidePane && cand.closest?.(SUBPANE_EXCLUDED_CONTAINER_SEL)) continue;
     if (!isSubagentNodeVisible(cand)) continue;
     const surface = findSubagentComposerSurface(cand);
     let sRect: DOMRect | null = null;
@@ -248,6 +249,10 @@ export function resolveSubagentThreadId(
   );
   const descendantIds = Array.isArray(latestStats?.descendantChildThreadIds) ? latestStats.descendantChildThreadIds : [];
   const isKnownDescendant = (id: string): boolean => descendantIds.some((d) => typeof d === "string" && sameSubagentThreadId(d, id));
+  // T3 also puts ordinary side chats in this container.
+  const sidePane = subShell.closest?.('[data-side-chat-pane][data-testid="side-thread-pane"]');
+  const sideId = sidePane?.getAttribute?.("data-side-chat-pane");
+  if (sidePane && (!sideId || !mainNorm || !latestStats?.threadId || !hasAuthoritativeDescendants || !isKnownDescendant(sideId))) return null;
   const inExplicitSubPane = hasExplicitSubagentPaneAncestor(subShell, resolvedMainCol, SUBPANE_EXPLICIT_MARKER_SEL);
   let bestId: string | null = null;
   let bestTier = 0;
@@ -366,7 +371,7 @@ export function resolveSubagentThreadId(
     }
   }
 
-  return parentMismatch ? null : bestId;
+  return parentMismatch ? null : sideId || bestId;
 }
 
 export function extractEnvironmentIdFromRouteHint(rawHint: unknown): string {
@@ -381,12 +386,12 @@ export function extractEnvironmentIdFromRouteHint(rawHint: unknown): string {
       return envMatch[1].trim();
     }
   }
-  const uuidMatch = clean.match(/^\/?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^/?#]+)(?:[/?#]|$)/i);
-  if (uuidMatch && uuidMatch[1]) {
+  const native = clean.match(/^\/?([^/]+)\/[^/]+\/?$/);
+  if (native?.[1] && !/^(?:threads|_chat|projects?|workspaces?|draft|new|_t3_env_|settings|usage|pair)$/i.test(native[1])) {
     try {
-      return decodeURIComponent(uuidMatch[1]).trim();
+      return decodeURIComponent(native[1]).trim();
     } catch {
-      return uuidMatch[1].trim();
+      return native[1].trim();
     }
   }
   return "";

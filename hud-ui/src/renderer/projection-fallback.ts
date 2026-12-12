@@ -228,7 +228,7 @@ export function buildLocalProjectionFallback(remotePayload: ProjectionPayload | 
   const effModel = providerSwitched ? payload.model || null : lastTurnModel || payload.model || null;
   const effectiveLastPrompt = providerSwitched ? null : lastPromptTotal;
   const effectiveTurnCacheRate = providerSwitched ? null : turnCacheRate;
-  let contextUsed = payload.contextUsage?.usedTokens ?? effectiveLastPrompt;
+  let contextUsed = payload.contextUsage?.usedTokens ?? (payload.contextCleared ? null : effectiveLastPrompt);
   if (effDriver === "antigravity" && payload.contextUsage && payload.contextUsage.usedTokens > 0) {
     const agyCacheRatio = effectiveTurnCacheRate ?? sessionCacheRate ?? 0;
     const deduped =
@@ -434,6 +434,8 @@ export function buildLocalProjectionFallback(remotePayload: ProjectionPayload | 
       subagentTokens: 0,
       total: promptTotal + outputOut,
       contextUsed: contextUsed ?? null,
+      contextCleared: payload.contextCleared,
+      contextUpdatedMs: payload.contextUpdatedMs,
       contextMax: contextMax ?? null,
       contextMaxSource,
     },

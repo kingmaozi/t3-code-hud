@@ -62,10 +62,21 @@ export interface RouterContextModule {
   projectWriteReady: (scope?: string) => boolean;
 }
 
+// Read the selected chat route, including non-UUID Connect aliases.
+export function chatEnvironmentId(route: string): string {
+  const path = route.split(/[?#]/, 1)[0] || "";
+  const explicit = path.match(/^\/?_t3_env_\/([^/]+)\/[^/]+\/?$/i);
+  const native = path.match(/^\/?([^/]+)\/[^/]+\/?$/);
+  const part = explicit?.[1] || native?.[1];
+  if (!part || /^(?:projects?|workspaces?)$/i.test(part) || (!explicit && /^(?:threads|_chat|draft|new|_t3_env_|settings|usage|pair)$/i.test(part))) return "";
+  try { return decodeURIComponent(part); } catch { return ""; }
+}
+
 export function createRouterContext(rt: DrawerRuntime, deps: RouterContextDeps): RouterContextModule {
   const { state, cache, errors, tr, errorText, inlineError, toast, request, UUID_RE } = rt;
 
   function findRouter(): TsrRouterLike | null {
+    if (popoutRouter) return popoutRouter;
     if (window.__TSR_ROUTER__) return window.__TSR_ROUTER__;
     if (deps.cachedRouter) return deps.cachedRouter;
     if (Date.now() - deps.routerProbeAt < 5000) return null;
@@ -84,7 +95,7 @@ export function createRouterContext(rt: DrawerRuntime, deps: RouterContextDeps):
           deps.cachedRouter = mp.router as TsrRouterLike;
           return deps.cachedRouter;
         }
-        if (f.child) stack.push(f.child);
+        if (f.child && !(mp?.popout as { threadRef?: unknown } | undefined)?.threadRef) stack.push(f.child);
         if (f.sibling) stack.push(f.sibling);
       }
     } catch {
@@ -162,6 +173,10 @@ export function createRouterContext(rt: DrawerRuntime, deps: RouterContextDeps):
         const fiber = stack.pop() as Record<string, unknown> | null | undefined;
         if (!fiber || typeof fiber !== "object" || seen.has(fiber)) continue;
         seen.add(fiber);
+        if ((fiber.memoizedProps as { popout?: { threadRef?: unknown } } | undefined)?.popout?.threadRef) {
+          if (fiber.sibling) stack.push(fiber.sibling);
+          continue;
+        }
         const candidates: unknown[] = [fiber.memoizedProps, fiber.pendingProps, fiber.memoizedState];
         for (let h = fiber.memoizedState as Record<string, unknown> | null | undefined; h && typeof h === "object" && hooks.size < 400 && !hooks.has(h); h = h.next as Record<string, unknown> | null | undefined) {
           hooks.add(h);
@@ -351,8 +366,8 @@ export function createRouterContext(rt: DrawerRuntime, deps: RouterContextDeps):
         const d = decQ(match[1]);
         return d.toLowerCase() === "new" ? "__NEW__" : d;
       }
-      const native = path.match(new RegExp(`^\\/?${UUID_RE}\\/([^/?#]+)(?:[/?#]|$)`, "i"));
-      if (native?.[1]) {
+      const native = chatEnvironmentId(path) && path.match(/^\/?[^/?#]+\/([^/?#]+)\/?(?:[?#]|$)/);
+      if (native && native[1]) {
         try {
           return decodeURIComponent(native[1]);
         } catch {
@@ -469,9 +484,11 @@ export function createRouterContext(rt: DrawerRuntime, deps: RouterContextDeps):
     };
     try {
       if (unpromotedDraft) throw new Error(tr("草稿尚未创建会话，请先发送消息", "Send a message to create a conversation for this draft"));
-      const promotedRoute = resolvePromotedDraftRoute(rawRouteHint());
+      const environmentId = chatEnvironmentId(requestedRoute);
+      const threadId = currentThreadId();
       const context = await request<DrawerContextData>("hub:getContext", {
-        threadHint: promotedRoute ? `t3code://app/#${promotedRoute}` : location.href,
+        threadHint: `t3code://app/#${requestedRoute.startsWith("/") ? "" : "/"}${requestedRoute}`,
+        ...(environmentId ? { environmentId, threadId } : {}),
         routeHint: requestedRoute,
       });
       if (!isCurrent()) return;

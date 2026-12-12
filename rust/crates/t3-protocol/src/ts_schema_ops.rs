@@ -16,6 +16,7 @@ pub(crate) const INTERFACES_OPS: &[InterfaceSpec] = &[
     InterfaceSpec {
         name: "HudHubContextRequest",
         fields: &[
+            opt("environmentId", T_STR),
             opt("routeHint", T_STR),
             opt("threadHint", T_STR),
             opt("threadId", T_STR),

@@ -5,6 +5,7 @@ use super::paths::{TelemetryPaths, find_muse_session_jsonl_guarded};
 use super::payload::{extract_muse_subagent_uuid, normalize_effective_driver, parse_json_opt};
 use super::queries::{
     load_latest_provider_session, load_project_row, load_subagent_rows, load_thread_row,
+    session_has_newer_turn,
 };
 use super::readers::{read_antigravity_conv_db, read_devin_session_conn};
 use super::sqlite::{CachedReadOnlyConn, is_missing_schema_error, refresh_cached_conn};
@@ -173,8 +174,13 @@ impl TelemetryAggregator {
         let selected_provider = thread_payload
             .as_ref()
             .and_then(|p| p.get("modelSelection"))
-            .and_then(|ms| ms.get("provider").or_else(|| ms.get("instanceId")))
-            .and_then(Value::as_str)
+            .and_then(|ms| {
+                ms.get("provider")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| ms.get("instanceId")?.as_str())
+            })
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let selected_model = thread_payload
             .as_ref()
@@ -186,19 +192,36 @@ impl TelemetryAggregator {
             .as_ref()
             .and_then(|p| p.get("activeProviderThreadId"))
             .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
             .map(str::to_owned);
 
         let ps_provider = ps_row.as_ref().and_then(|ps| {
             normalize_effective_driver(ps.driver.as_deref(), ps.provider.as_deref())
         });
-        let base_model = ps_row
-            .as_ref()
-            .and_then(|ps| ps.model.clone())
-            .or_else(|| selected_model.clone());
-        let base_provider = ps_provider
-            .clone()
-            .or_else(|| selected_provider.clone())
-            .or_else(|| thread_row.default_provider.clone());
+        // A session can outlive a provider switch. Only a later turn proves it resumed.
+        let selection_wins = match (selected_provider.as_deref(), ps_provider.as_deref()) {
+            (Some(selected), Some(session)) if selected != session => !session_has_newer_turn(
+                conn,
+                &thread_row.thread_id,
+                session,
+                active_provider_thread_id.as_deref(),
+            )?,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        let base_model = if selection_wins {
+            selected_model
+        } else {
+            ps_row
+                .as_ref()
+                .and_then(|ps| ps.model.clone())
+                .or(selected_model)
+        };
+        let base_provider = if selection_wins {
+            selected_provider.clone()
+        } else {
+            ps_provider.clone()
+        };
 
         // Aggregate main thread (reading native files + statev2 turns).
         let main_tel = aggregate_single_thread(
@@ -420,6 +443,8 @@ impl TelemetryAggregator {
             e2e_tok_per_sec: main_tel.e2e_tok_per_sec,
             by_model_speed: main_tel.by_model_speed,
             context_used: main_tel.context_used,
+            context_updated_ms: main_tel.context_updated_ms,
+            context_cleared: main_tel.context_cleared,
             context_max: main_tel.context_max,
             context_max_source: main_tel.context_max_source,
             subagent_count,

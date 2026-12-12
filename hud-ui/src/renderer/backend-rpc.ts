@@ -14,6 +14,7 @@ export const CLOSE_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill=
 
 // Unified RPC caller: supports live hot-swap override RPC, Electron IPC preload bridge, and loopback HTTP
 export async function callBackend<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
+  if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.callBackend(method, ...args) as Promise<T>;
   const RPC_TIMEOUT_MS = 8000;
   const isHubTunnel = method === "getGitGraph" && args[0] === "__HUB_RPC__";
   const hubAction = isHubTunnel ? String(args[1] || "") : "";
@@ -70,6 +71,7 @@ export async function callBackend<T = unknown>(method: string, ...args: unknown[
 export const callRpc = <T = unknown>(method: string, ...args: unknown[]): Promise<T> => callBackend<T>(method, ...args);
 
 window.__t3HubRpc = async (action: string, payload?: Record<string, unknown>): Promise<unknown> => {
+  if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.hubRpc(action, payload);
   // Keep this dispatcher self-contained for standalone sidecar/VM extraction.
   const HUB_RPC_TIMEOUT_MS = 8000;
   const bridge = window.__t3HubSidecarBridge;

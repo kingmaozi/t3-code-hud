@@ -365,8 +365,9 @@ export async function switchLang(target: HudLang | "auto"): Promise<void> {
 
 export async function syncConfigLang(): Promise<void> {
   try {
-    const cfg = await callBackend<HudConfigResponse | null>("getConfig");
+    const cfg = await callBackend<(HudConfigResponse & { t3EnvironmentId?: string }) | null>("getConfig");
     if (!cfg || !cfg.ok) return;
+    if (typeof cfg.t3EnvironmentId === "string" && cfg.t3EnvironmentId) __fwd.hudLocalQuotaEnvironmentId = cfg.t3EnvironmentId;
     if (Array.isArray(cfg.fallbackModelRateRules) && cfg.fallbackModelRateRules.length) {
       window.__t3HudFallbackModelRateRules = cfg.fallbackModelRateRules;
     }

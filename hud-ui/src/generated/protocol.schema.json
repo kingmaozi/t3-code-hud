@@ -787,6 +787,9 @@
     "HudBoardGetRequest": {
       "additionalProperties": false,
       "properties": {
+        "environmentId": {
+          "type": "string"
+        },
         "excludeSubagentInference": {
           "type": "boolean"
         },
@@ -2000,6 +2003,9 @@
         "cwd": {
           "type": "string"
         },
+        "environmentId": {
+          "type": "string"
+        },
         "projectRoot": {
           "type": "string"
         },
@@ -3056,6 +3062,9 @@
     "HudThreadStatsRequest": {
       "additionalProperties": false,
       "properties": {
+        "environmentId": {
+          "type": "string"
+        },
         "threadId": {
           "type": "string"
         }
@@ -3081,11 +3090,23 @@
         "cost": {
           "$ref": "#/$defs/HudCostBreakdown"
         },
+        "descendantChildThreadIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "environmentId": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "error": {
           "type": "string"
+        },
+        "isRemote": {
+          "type": "boolean"
         },
         "isRunning": {
           "type": "boolean"
@@ -3161,6 +3182,8 @@
         }
       },
       "required": [
+        "isRemote",
+        "descendantChildThreadIds",
         "ok",
         "threadId",
         "projectId",
@@ -3251,6 +3274,9 @@
         "cacheWrite": {
           "type": "integer"
         },
+        "contextCleared": {
+          "type": "boolean"
+        },
         "contextMax": {
           "type": [
             "integer",
@@ -3260,6 +3286,12 @@
         "contextMaxSource": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "contextUpdatedMs": {
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -3302,6 +3334,8 @@
         "subagentTokens",
         "total",
         "contextUsed",
+        "contextCleared",
+        "contextUpdatedMs",
         "contextMax",
         "contextMaxSource"
       ],
@@ -3413,6 +3447,9 @@
         "combinedUsd": {
           "type": "number"
         },
+        "contextCleared": {
+          "type": "boolean"
+        },
         "contextMax": {
           "type": [
             "integer",
@@ -3422,6 +3459,12 @@
         "contextMaxSource": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "contextUpdatedMs": {
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -3600,6 +3643,8 @@
         "e2eTokPerSec",
         "byModelSpeed",
         "contextUsed",
+        "contextCleared",
+        "contextUpdatedMs",
         "contextMax",
         "contextMaxSource",
         "subagentCount",

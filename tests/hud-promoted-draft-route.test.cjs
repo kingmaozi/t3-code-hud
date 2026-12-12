@@ -19,7 +19,9 @@ function fixture({ stored, fiber, fiberKey = "__reactContainer$test", storageErr
     document: { getElementById: () => root },
     findTanStackRouter: () => router, getRouterPathname: value => value?.state?.location?.pathname || null,
   });
-  vm.runInContext(fn("resolvePromotedDraftRoute") + "\n" + fn("getRouteHint"), ctx);
+  // getHudReactRoot is the real production helper: with no popoutScope in this VM it
+  // falls back to document.getElementById("root"), preserving the original root semantics.
+  vm.runInContext(fn("resolvePromotedDraftRoute") + "\n" + fn("getHudReactRoot") + "\n" + fn("getRouteHint"), ctx);
   return { ctx, router, setRouterPath: pathname => { router.state.location.pathname = pathname; }, resolve: route => ctx.resolvePromotedDraftRoute(route), route: () => ctx.getRouteHint() };
 }
 const ref = { environmentId: "env-a", threadId: "thread:server-a" };
@@ -260,7 +262,9 @@ const uuidEnv = "6ee0c274-d218-41d6-b277-cbfc803dfbc0";
 function projectionFixture(tid="legacy-other") {
   let scans=0;
   const ctx=vm.createContext({document:{getElementById(){scans++;return {__reactContainer$test:{memoizedState:{memoizedState:{environmentId:uuidEnv,projection:{thread:{id:tid,title:"Fixture"},providerTurns:[]}}}}};}}});
-  vm.runInContext(["toEpochMs","extractLastThreadIdFromHint","buildProjectionPayload","readFiberThreadProjection"].map(fn).join("\n"),ctx);
+  // Real getHudReactRoot keeps the scan count: popoutScope is absent here, so it calls
+  // document.getElementById("root") exactly once per Fiber scan, as the direct code did.
+  vm.runInContext(["toEpochMs","extractLastThreadIdFromHint","extractEnvironmentIdFromRouteHint","getHudReactRoot","buildProjectionPayload","readFiberThreadProjection"].map(fn).join("\n"),ctx);
   return {ctx,get scans(){return scans;}};
 }
 for (const tid of ["legacy-thread-42","thread:promoted/7","thread:delegated-task:command%3A7"]) for(const prefix of [`/_t3_env_/${uuidEnv}/`,`/${uuidEnv}/`]) test(`Fiber picks exact decoded thread rather than UUID environment: ${prefix}${tid}`,()=>{
