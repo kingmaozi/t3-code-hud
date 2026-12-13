@@ -5,7 +5,7 @@
   let getComputedStyle = window.getComputedStyle?.bind(window) || globalThis.getComputedStyle;
 "use strict";
 (() => {
-  // src/renderer/ws-rpc.ts
+  // hud-ui/src/renderer/ws-rpc.ts
   (function installT3HudWsRpc() {
     if (typeof popoutScope !== "undefined" && popoutScope) return;
     if (window.__t3HudWsRpcState?.version === 4) return;
@@ -201,9 +201,9 @@
   var isActiveHudInstance = () => !disposed && (!window.__t3HudActiveInstanceId || window.__t3HudActiveInstanceId === hudInstanceId);
   window.__t3HudInitialized = true;
 
-  // src/renderer/forward.ts
+  // hud-ui/src/renderer/forward.ts
 
-  // src/renderer/router-hint.ts
+  // hud-ui/src/renderer/router-hint.ts
   var cachedRouter = null;
   var unsubscribeRouter = null;
   function getRouterPathname(router) {
@@ -431,7 +431,7 @@
     return null;
   }
 
-  // src/renderer/projection.ts
+  // hud-ui/src/renderer/projection.ts
   function buildProjectionPayload(p, stEnvId, uhProps) {
     const thread = p.thread && typeof p.thread === "object" ? p.thread : null;
     const modelSel = thread?.modelSelection && typeof thread.modelSelection === "object" ? thread.modelSelection : null;
@@ -806,7 +806,7 @@
     const rawSubagents = Array.isArray(p.subagents) ? p.subagents : [];
     const subagents = rawSubagents.map((s) => {
       const rawSubRunId = s?.runId ?? s?.run_id ?? null;
-      const childThreadId = s?.childThreadId ?? s?.child_thread_id;
+      const childThreadId = s?.childThreadId ?? s?.child_thread_id ?? s?.threadId;
       return {
         childThreadId: typeof childThreadId === "string" ? childThreadId : null,
         runId: rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null,
@@ -993,7 +993,7 @@
         try {
           let h = f.memoizedState;
           let d = 0;
-          while (h && d < 10) {
+          while (h && d < 40) {
             const st = h.memoizedState;
             const proj = st?.projection;
             if (st && typeof st === "object" && proj && Array.isArray(proj.providerTurns)) {
@@ -1047,6 +1047,18 @@
       };
     }
     return null;
+  }
+  async function fetchRemoteThreadProjection(environmentId, threadId) {
+    if (!environmentId || !threadId || threadId === "__NEW__" || threadId.startsWith("__ROUTE_") || typeof window.__t3HudRemoteRpc !== "function") return null;
+    try {
+      const result = await window.__t3HudRemoteRpc(environmentId, "orchestration.getThreadProjection", { threadId }, 4500);
+      const projection = result?.ok ? result.value : null;
+      const thread = projection?.thread;
+      if (!projection || thread?.id !== threadId || thread.environmentId != null && thread.environmentId !== environmentId || projection.environmentId != null && projection.environmentId !== environmentId) return null;
+      return projection;
+    } catch {
+      return null;
+    }
   }
   function getHudRemoteProject(request = {}) {
     const wantedEnv = typeof request.environmentId === "string" ? request.environmentId : "";
@@ -1111,7 +1123,7 @@
   }
   if (typeof window !== "undefined") window.__t3HudRemoteProject = getHudRemoteProject;
 
-  // src/renderer/projection-fallback.ts
+  // hud-ui/src/renderer/projection-fallback.ts
   function fallbackModelRate(model) {
     const DEFAULT_RATE = { input: 5.4 / 1e6, output: 27 / 1e6, cacheRead: 0.54 / 1e6, cacheWrite: 5.4 / 1e6 };
     const raw = typeof model === "string" ? model.trim().toLowerCase() : "";
@@ -1396,9 +1408,18 @@
       const raw = out / net;
       return Number.isFinite(raw) && raw > 0 && raw <= 1500 ? Math.round(raw * 10) / 10 : null;
     })();
+    const rawSubs = Array.isArray(payload.subagents) ? payload.subagents : [];
+    const validChildId = (id) => {
+      if (typeof id !== "string" || !id || id !== id.trim() || id === "." || id === ".." || id === payload.threadId) return false;
+      for (let i = 0; i < id.length; i++) {
+        const code = id.charCodeAt(i);
+        if (code < 32 || code === 127 || code === 65533) return false;
+      }
+      return true;
+    };
+    const descendantChildThreadIds = [...new Set(rawSubs.map((s) => s?.childThreadId).filter(validChildId))];
     const localTaskRuntime = (() => {
       const mainRunning = Boolean(payload.isRunning);
-      const rawSubs = Array.isArray(payload.subagents) ? payload.subagents : [];
       const parseTs = (v) => {
         if (v == null || v === "") return null;
         if (typeof v === "number") return Number.isFinite(v) ? v : null;
@@ -1468,6 +1489,9 @@
     return {
       ok: true,
       telemetrySource: "remote-projection",
+      environmentId: payload.environmentId,
+      subagents: rawSubs,
+      descendantChildThreadIds,
       isRemote: true,
       threadId: String(payload.threadId || ""),
       projectId: null,
@@ -1534,7 +1558,7 @@
     };
   }
 
-  // src/renderer/backend-rpc.ts
+  // hud-ui/src/renderer/backend-rpc.ts
   var LANE_COLORS = ["var(--hud-fg)", "var(--hud-muted)", "#8e8e8e", "#b5b5b5", "#999999", "#666666"];
   function laneColor(lane) {
     return LANE_COLORS[Math.abs(lane) % LANE_COLORS.length] ?? "var(--hud-fg)";
@@ -1741,7 +1765,7 @@
     return res;
   };
 
-  // src/renderer/i18n-format.ts
+  // hud-ui/src/renderer/i18n-format.ts
   function formatCompactTokens(n) {
     if (n == null || !Number.isFinite(n)) return "--";
     if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 1 : 2) + "B";
@@ -2111,7 +2135,7 @@
     return hudLang === "zh" ? "en" : "zh";
   }
 
-  // src/renderer/styles-core.ts
+  // hud-ui/src/renderer/styles-core.ts
   var HUD_CSS_CORE = `
     .t3-hud-composer-spaced {
       padding-top: var(--t3-hud-composer-space, 29px) !important;
@@ -2655,7 +2679,7 @@
     }
 `;
 
-  // src/renderer/styles-popovers.ts
+  // hud-ui/src/renderer/styles-popovers.ts
   var HUD_CSS_POPOVERS = `
     .t3-git-hdr {
       display: flex;
@@ -3249,7 +3273,7 @@
     }
 `;
 
-  // src/renderer/styles-git.ts
+  // hud-ui/src/renderer/styles-git.ts
   var HUD_CSS_GIT = `
     .t3-insights-list {
       display: flex;
@@ -3816,7 +3840,7 @@
 
 `;
 
-  // src/renderer/speed-streamer.ts
+  // hud-ui/src/renderer/speed-streamer.ts
   function createHudTurnSpeedState(routeKey) {
     return {
       route: String(routeKey || ""),
@@ -4124,7 +4148,7 @@
     return { liveTps: sampler.liveTps, changed: sampler.liveTps !== previousRate, stalled: false };
   }
 
-  // src/renderer/dom-shell.ts
+  // hud-ui/src/renderer/dom-shell.ts
   var styleEl = document.createElement("style");
   styleEl.id = "t3-hud-styles";
   styleEl.textContent = [HUD_CSS_CORE, HUD_CSS_POPOVERS, HUD_CSS_GIT].join("\n");
@@ -4359,7 +4383,7 @@
   var lastIdleMessageId = "";
   var lastIdleTextLen = 0;
 
-  // src/renderer/quota-external.ts
+  // hud-ui/src/renderer/quota-external.ts
   var QUOTA_SNAPSHOT_TTL_MS = 30 * 6e4;
   function clearExternalQuotaPendingTimer() {
     if (externalQuotaPendingTimer) {
@@ -4767,7 +4791,7 @@
     });
   }
 
-  // src/renderer/layout.ts
+  // hud-ui/src/renderer/layout.ts
   var lastLayoutState = {
     hidden: null,
     top: "",
@@ -5161,7 +5185,7 @@
     lastLayoutState.hidden = !statsLayout;
   }
 
-  // src/renderer/subagent-pane-dom.ts
+  // hud-ui/src/renderer/subagent-pane-dom.ts
   // --- Subagent split-pane HUD (speed/cache/tok/cost + independent plan) ---
   var SUB_PLAN_LIST_CHECKS_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 7 2 2 4-4"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>';
   var subPaneThreadId = null;
@@ -5328,6 +5352,69 @@
     }
     return null;
   }
+  function committedPaneFiber(entry) {
+    let top = entry;
+    for (let i = 0; top.return && i < 400; i++) top = top.return;
+    const current = top.stateNode?.current;
+    if (!current || current === top) return entry;
+    return top.alternate === current ? entry.alternate || null : null;
+  }
+  function readSidePaneSubagentProjection(shell, environmentId, childThreadId, inspect) {
+    const pane = shell.closest?.('[data-side-chat-pane][data-testid="side-thread-pane"]') || shell;
+    const main = document.querySelector?.("[data-chat-column]") || null;
+    const seen = new Set();
+    let result = null;
+    const visit = (fiber) => {
+      const node = fiber.stateNode;
+      if (node?.nodeType === 1 && (crossesSubagentBoundary(node, main) || main?.contains?.(node))) return false;
+      const props = fiber.memoizedProps;
+      if (props?.popout || props?.["data-side-chat-pane"] && props["data-side-chat-pane"] !== childThreadId) return false;
+      if (props && inspect && (props.parentThreadId || props.thread || props.threadRef || props.subagent || props.delegatedTask || props.task || props.environmentId)) inspect(props);
+      let hook = fiber.memoizedState;
+      for (let d = 0; hook && d < 40; d++, hook = hook.next) {
+        const st = hook.memoizedState;
+        const proj = st?.projection;
+        const thread = proj?.thread;
+        if (!st || !proj || thread?.id !== childThreadId) continue;
+        const envs = [st.environmentId, proj.environmentId, thread.environmentId, props?.environmentId].filter((v) => v != null);
+        if (environmentId && (!envs.length || envs.some((v) => v !== environmentId))) continue;
+        inspect?.(proj);
+        const items = Array.isArray(st.turnItems) ? st.turnItems : st.items;
+        if (!result || !Array.isArray(result.providerTurns) && Array.isArray(proj.providerTurns)) {
+          result = !proj.turnItems && Array.isArray(items) ? { ...proj, turnItems: items } : proj;
+        }
+      }
+      return true;
+    };
+    const entryFor = (el) => {
+      const key = Object.keys(el).find((k) => k.startsWith("__reactFiber"));
+      const entry = key && el[key];
+      return entry && typeof entry === "object" ? committedPaneFiber(entry) : null;
+    };
+    const rootFiber = entryFor(pane);
+    const stack = rootFiber ? [rootFiber] : [];
+    while (stack.length && seen.size < 2e3) {
+      const fiber = stack.pop();
+      if (seen.has(fiber)) continue;
+      seen.add(fiber);
+      if (fiber !== rootFiber && fiber.sibling) stack.push(fiber.sibling);
+      if (visit(fiber) && fiber.child) stack.push(fiber.child);
+      if (result && !inspect) return result;
+    }
+    for (let el = shell, depth = 0; el && depth < 24; el = el.parentElement, depth++) {
+      if (crossesSubagentBoundary(el, main)) break;
+      let fiber = entryFor(el);
+      for (let i = 0; fiber && i < 80; i++, fiber = fiber.return) {
+        const node = fiber.stateNode;
+        if (node?.nodeType === 1 && pane !== shell && node !== pane && !pane.contains?.(node)) break;
+        if (seen.has(fiber) && fiber !== rootFiber) break;
+        if (!seen.has(fiber) && !visit(fiber)) break;
+        seen.add(fiber);
+      }
+      if (pane !== shell && el === pane) break;
+    }
+    return result;
+  }
   function resolveSubagentThreadId(subShell, mainThreadId, mainCol = null) {
     if (!subShell) return null;
     const resolvedMainCol = mainCol ?? document.querySelector?.("[data-chat-column]") ?? null;
@@ -5342,11 +5429,12 @@
     const isKnownDescendant = (id) => descendantIds.some((d) => typeof d === "string" && sameSubagentThreadId(d, id));
     const sidePane = subShell.closest?.('[data-side-chat-pane][data-testid="side-thread-pane"]');
     const sideId = sidePane?.getAttribute?.("data-side-chat-pane");
-    if (sidePane && (!sideId || !mainNorm || !latestStats?.threadId || !hasAuthoritativeDescendants || !isKnownDescendant(sideId))) return null;
+    if (sidePane && (!sideId || !mainNorm || sameSubagentThreadId(sideId, mainNorm))) return null;
     const inExplicitSubPane = hasExplicitSubagentPaneAncestor(subShell, resolvedMainCol, SUBPANE_EXPLICIT_MARKER_SEL);
     let bestId = null;
     let bestTier = 0;
     let parentMismatch = false;
+    let sideParentMatch = false;
     const hasControlChars = (s) => {
       for (let i = 0; i < s.length; i++) {
         const code = s.charCodeAt(i);
@@ -5363,6 +5451,15 @@
         return true;
       }
       return false;
+    };
+    if (sideId && (sideId.trim() !== sideId || hasControlChars(sideId) || sideId === "." || sideId === ".." || sideId === "__NEW__" || sideId.startsWith("__ROUTE_"))) return null;
+    const sideEnv = sideId ? getConfirmedRemoteMainEnvId() || hudLocalQuotaEnvironmentId || "" : "";
+    const inspectSideOwner = (id, parent, env) => {
+      if (!sideId || id !== sideId) return;
+      if (env && sideEnv && env !== sideEnv) parentMismatch = true;
+      if (!parent) return;
+      if (sameSubagentThreadId(parent, mainNorm)) sideParentMatch = true;
+      else parentMismatch = true;
     };
     const consider = (raw, explicitSubKey) => {
       if (typeof raw !== "string") return false;
@@ -5392,6 +5489,14 @@
       const delegatedTask = p.delegatedTask;
       const thread = p.thread;
       const threadRef = p.threadRef;
+      if (sideId) {
+        inspectSideOwner(p.childThreadId ?? p.threadId ?? thread?.id ?? threadRef?.threadId, p.parentThreadId, p.environmentId);
+        inspectSideOwner(thread?.id, thread?.parentThreadId, thread?.environmentId);
+        for (const child of [subagent, task, delegatedTask, threadRef]) {
+          inspectSideOwner(child?.childThreadId ?? child?.threadId, child?.parentThreadId, child?.environmentId);
+        }
+        return parentMismatch;
+      }
       const parentVals = [p.parentThreadId, subagent?.parentThreadId, task?.parentThreadId, delegatedTask?.parentThreadId, thread?.parentThreadId];
       for (const pv of parentVals) {
         if (checkParentThreadId(pv)) return true;
@@ -5420,7 +5525,9 @@
       if (crossesSubagentBoundary(node, resolvedMainCol)) break;
       const hNode = node;
       try {
-        if (checkParentThreadId(hNode.getAttribute?.("data-parent-thread-id") ?? hNode.dataset?.parentThreadId)) return null;
+        const parent = hNode.getAttribute?.("data-parent-thread-id") ?? hNode.dataset?.parentThreadId;
+        if (checkParentThreadId(parent)) return null;
+        inspectSideOwner(hNode.getAttribute?.("data-subagent-thread-id") ?? hNode.getAttribute?.("data-thread-id") ?? (node === sidePane ? sideId : null), parent, hNode.getAttribute?.("data-environment-id"));
         consider(hNode.getAttribute?.("data-subagent-thread-id") ?? hNode.dataset?.subagentThreadId, true);
         consider(hNode.getAttribute?.("data-thread-id") ?? hNode.dataset?.threadId, false);
       } catch {
@@ -5431,7 +5538,7 @@
         for (const k of keys) {
           if (k.startsWith("__reactProps")) {
             if (inspectProps(rec[k])) return null;
-          } else if (k.startsWith("__reactFiber")) {
+          } else if (!sidePane && k.startsWith("__reactFiber")) {
             let cur = rec[k];
             for (let step = 0; cur && step < 80; step++, cur = cur.return) {
               if (visitedFibers.has(cur)) break;
@@ -5446,8 +5553,14 @@
         }
       } catch {
       }
+      if (node === sidePane) break;
     }
-    return parentMismatch ? null : sideId || bestId;
+    if (sideId) {
+      const known = latestStats?.threadId && hasAuthoritativeDescendants && isKnownDescendant(sideId);
+      readSidePaneSubagentProjection(subShell, sideEnv, sideId, inspectProps);
+      return !parentMismatch && (known || sideParentMatch) ? sideId : null;
+    }
+    return parentMismatch ? null : bestId;
   }
   function extractEnvironmentIdFromRouteHint(rawHint) {
     const src = String(rawHint || "");
@@ -5483,6 +5596,14 @@
     }
     return false;
   }
+  function getConfirmedRemoteMainEnvId() {
+    if (!isRemoteMainSession()) return "";
+    const local = String(hudLocalQuotaEnvironmentId || "").trim().toLowerCase();
+    const route = extractEnvironmentIdFromRouteHint(getRouteHint());
+    const env = String(lastRemotePayload?.environmentId || latestStats?.environmentId || route || readLiveT3State?.()?.environmentId || "").trim();
+    if (!env || env.toLowerCase() === local || route && route !== env) return "";
+    return env;
+  }
   function isConfirmedLocalMainSession() {
     if (isRemoteMainSession()) return false;
     const localEnv = typeof hudLocalQuotaEnvironmentId === "string" ? hudLocalQuotaEnvironmentId.trim().toLowerCase() : "";
@@ -5517,7 +5638,9 @@
     const fromStats = typeof latestStats?.threadId === "string" ? latestStats.threadId.trim() : "";
     if (fromStats && fromStats !== "__NEW__" && !fromStats.startsWith("__ROUTE_")) return fromStats;
     try {
-      const fromHint = typeof extractLastThreadIdFromHint === "function" && typeof getRouteHint === "function" ? extractLastThreadIdFromHint(getRouteHint()) : null;
+      const hint = getRouteHint();
+      const target = extractEnvironmentIdFromRouteHint(hint) && !/^\/?_t3_env_\//.test(hint) ? "/_t3_env_/" + hint.replace(/^\//, "") : hint;
+      const fromHint = extractLastThreadIdFromHint(target);
       if (typeof fromHint === "string" && fromHint && fromHint !== "__NEW__" && !fromHint.startsWith("__ROUTE_")) {
         return fromHint.trim();
       }
@@ -5565,7 +5688,8 @@
     };
   }
 
-  // src/renderer/subagent-pane-render.ts
+  // hud-ui/src/renderer/subagent-pane-render.ts
+  var subPaneRemoteEnv = "";
   function computeSubagentBarLayout(subShell, subSurface) {
     if (!subShell || !subSurface) return null;
     let sRect = null;
@@ -5776,6 +5900,7 @@
     }
   }
   function resetSubagentPaneState(hideDom = true) {
+    subPaneRemoteEnv = "";
     subPaneReqSeq = subPaneReqSeq + 1;
     clearSubagentTimers();
     subPaneInFlight = false;
@@ -5824,12 +5949,15 @@
       }, 120)
     ;
   }
+  function isCurrentPaneEnvironment() {
+    return subPaneRemoteEnv ? getConfirmedRemoteMainEnvId() === subPaneRemoteEnv : isConfirmedLocalMainSession();
+  }
   function scheduleSubagentPoll() {
     if (subPanePollTimer != null && typeof clearTimeout === "function") {
       clearTimeout(subPanePollTimer);
       subPanePollTimer = null;
     }
-    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !subPaneThreadId || !isConfirmedLocalMainSession()) {
+    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !subPaneThreadId || !isCurrentPaneEnvironment()) {
       return;
     }
     if (typeof setTimeout !== "function") return;
@@ -5842,7 +5970,7 @@
         if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || subPaneThreadId !== expectedTid) {
           return;
         }
-        if (!isConfirmedLocalMainSession()) {
+        if (!isCurrentPaneEnvironment()) {
           resetSubagentPaneState(true);
           return;
         }
@@ -5867,8 +5995,69 @@
       }, delay)
     ;
   }
+  function remoteSubagentBoard(projection, child) {
+    if (projection.thread?.id !== child) return null;
+    let best = null;
+    let newest = -1, order = -1;
+    const consider = (item, value) => {
+      const time = Date.parse(String(item.updatedAt || item.completedAt || item.startedAt || "")) || 0;
+      const ordinal = Number(item.ordinal) || 0;
+      if (time < newest || time === newest && ordinal < order) return;
+      if (!value.cleared && !normalizeSubagentBoard(value, child)) return;
+      newest = time;
+      order = ordinal;
+      best = value;
+    };
+    for (const plan of Array.isArray(projection.plans) ? projection.plans : []) {
+      if (plan?.threadId !== child || String(plan.status).toLowerCase() === "superseded" || !["todo_list", "proposed_plan"].includes(plan.kind || plan.type)) continue;
+      consider(plan, { threadId: child, steps: plan.steps, planMarkdown: plan.markdown || plan.planMarkdown });
+    }
+    for (const outer of Array.isArray(projection.turnItems) ? projection.turnItems : []) {
+      const item = outer?.item || outer;
+      if (!item || !["mcp_tool_call", "dynamic_tool", "dynamic_tool_call", "tool_call"].includes(item.type || item.kind) || outer.parentItemId || outer.parent_item_id || item.parentItemId || item.parent_item_id || !/^(completed|succeeded|success|done)$/i.test(item.status) || item.isError || item.error || item.output?.isError || item.output?.error || item.output?.ok === false) continue;
+      const name = String(item.toolName || item.tool || item.name || "");
+      const match = /^(?:mcp__(.+)__|([\w.-]+)\.)?plan_update$/.exec(name);
+      if (!match) continue;
+      const namespaces = [
+        match[1],
+        match[2],
+        item.serverName,
+        item.server,
+        /^mcp:([\w.-]+)$/.exec(item.toolSource?.key || "")?.[1]
+      ].filter(Boolean);
+      if (namespaces.some((ns) => !/^(?:t3[_-](?:hub|code)|briking[_-]t3[_-]hub)$/i.test(ns)) || new Set(namespaces.map((ns) => String(ns).toLowerCase())).size > 1) continue;
+      const args = item.input ?? item.arguments;
+      if (!args || typeof args !== "object") continue;
+      const owners = [outer.threadId, outer.thread?.id, item.threadId, item.thread?.id, args.threadId];
+      if (!owners.includes(child) || owners.some((id) => id != null && id !== child)) continue;
+      consider({ ...outer, ...item }, { threadId: child, steps: args.steps, cleared: args.clear === true });
+    }
+    return best;
+  }
+  async function fetchRemotePaneData(shell, env, child, main, current) {
+    const fiber = readSidePaneSubagentProjection(shell, env, child);
+    const fiberParent = fiber?.thread?.parentThreadId;
+    if (fiberParent && !sameSubagentThreadId(fiberParent, main)) return [null, null];
+    let payload = fiber && buildProjectionPayload(fiber, env);
+    let board = fiber && remoteSubagentBoard(fiber, child);
+    const needsStats = !payload || !payload.turns.length && !payload.contextUsage;
+    if ((needsStats || !board) && typeof window.__t3HudRemoteRpc === "function") {
+      const raw = await fetchRemoteThreadProjection(env, child);
+      if (!current()) return [null, null];
+      if (raw) {
+        const parent = raw.thread.parentThreadId;
+        if (parent && !sameSubagentThreadId(parent, main)) return [null, null];
+        if (needsStats) payload = buildProjectionPayload(raw, env);
+        board = remoteSubagentBoard(raw, child) || board;
+      }
+    }
+    if (!payload || !payload.turns.length && !payload.contextUsage && !payload.isRunning) return [null, board];
+    const priced = await callBackend("priceRemoteProjection", payload).catch(() => null);
+    const matches = priced?.ok && (!priced.threadId || priced.threadId === child) && (!priced.environmentId || priced.environmentId === env);
+    return [matches ? priced : buildLocalProjectionFallback(payload), board];
+  }
   async function fetchSubagentPaneData(childThreadId) {
-    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !childThreadId || !isConfirmedLocalMainSession()) {
+    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !childThreadId || !isCurrentPaneEnvironment()) {
       return;
     }
     if (subPanePollTimer != null && typeof clearTimeout === "function") {
@@ -5881,14 +6070,17 @@
     const reqMainTid = getMainThreadIdForSubagentGuard();
     subPaneInFlight = true;
     try {
-      const [statsRes, boardRes] = await Promise.all([
-        Promise.resolve().then(() => callBackend("getThreadStats", childThreadId)).catch(() => null),
-        Promise.resolve().then(() => callBackend("getGitGraph", "__HUB_RPC__", "board:get", { threadId: childThreadId, strictThreadMatch: true })).catch(() => null)
+      const remoteEnv = subPaneRemoteEnv;
+      const current = () => !disposed && !document.hidden && reqSeq === subPaneReqSeq && subPaneThreadId === childThreadId && (typeof isActiveHudInstance !== "function" || isActiveHudInstance()) && reqRoute === getRouteHint() && reqMainTid === getMainThreadIdForSubagentGuard() && isCurrentPaneEnvironment();
+      if (remoteEnv && !subPaneActiveShell) return;
+      const [statsRes, boardRes] = remoteEnv ? await fetchRemotePaneData(subPaneActiveShell, remoteEnv, childThreadId, reqMainTid, current) : await Promise.all([
+        Promise.resolve().then(() => current() && isConfirmedLocalMainSession() ? callBackend("getThreadStats", childThreadId) : null).catch(() => null),
+        Promise.resolve().then(() => current() && isConfirmedLocalMainSession() ? callBackend("getGitGraph", "__HUB_RPC__", "board:get", { threadId: childThreadId, strictThreadMatch: true }) : null).catch(() => null)
       ]);
       if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || reqSeq !== subPaneReqSeq || subPaneThreadId !== childThreadId) {
         return;
       }
-      if (!isConfirmedLocalMainSession()) {
+      if (!isCurrentPaneEnvironment()) {
         resetSubagentPaneState(true);
         return;
       }
@@ -5934,7 +6126,7 @@
     } catch {
       if (!disposed && (typeof isActiveHudInstance !== "function" || isActiveHudInstance()) && reqSeq === subPaneReqSeq && subPaneThreadId === childThreadId) {
         subPaneInFlight = false;
-        if (isConfirmedLocalMainSession()) scheduleSubagentPoll();
+        if (isCurrentPaneEnvironment()) scheduleSubagentPoll();
         else resetSubagentPaneState(true);
       }
     } finally {
@@ -5942,7 +6134,8 @@
     }
   }
   function syncSubagentPane(mainShell = null, mainCol = null) {
-    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !isConfirmedLocalMainSession()) {
+    const remoteEnv = getConfirmedRemoteMainEnvId();
+    if (disposed || document?.hidden || typeof isActiveHudInstance === "function" && !isActiveHudInstance() || !remoteEnv && !isConfirmedLocalMainSession()) {
       if (subPaneThreadId !== null || subBar && !subBar.classList.contains("is-hidden")) {
         resetSubagentPaneState(true);
       }
@@ -5957,13 +6150,14 @@
       return null;
     }
     const childThreadId = resolveSubagentThreadId(subShell, mainTid, mainCol);
-    if (!childThreadId) {
+    if (!childThreadId || remoteEnv && typeof window.__t3HudRemoteRpc !== "function" && !readSidePaneSubagentProjection(subShell, remoteEnv, childThreadId)) {
       resetSubagentPaneState(true);
       return null;
     }
     const subSurface = findSubagentComposerSurface(subShell);
-    if (!sameSubagentThreadId(childThreadId, subPaneThreadId)) {
+    if (remoteEnv !== subPaneRemoteEnv || !sameSubagentThreadId(childThreadId, subPaneThreadId)) {
       resetSubagentPaneState(false);
+      subPaneRemoteEnv = remoteEnv;
       subPaneThreadId = childThreadId;
       subPaneActiveShell = subShell;
       subPaneActiveSurface = subSurface;
@@ -6057,7 +6251,7 @@
   }
   // --- End subagent split-pane HUD ---
 
-  // src/renderer/window-scope.ts
+  // hud-ui/src/renderer/window-scope.ts
   function getHudReactRoot() {
     return typeof popoutScope !== "undefined" && popoutScope ? popoutScope.root : document.getElementById("root");
   }
@@ -6190,7 +6384,7 @@
     };
   }
 
-  // src/renderer/context-live.ts
+  // hud-ui/src/renderer/context-live.ts
   var cleanupDragListeners = null;
   (() => {
     const handle = document.getElementById("t3-git-drag-handle");
@@ -6382,7 +6576,7 @@
     return "var(--hud-fg)";
   }
 
-  // src/renderer/quota-compute.ts
+  // hud-ui/src/renderer/quota-compute.ts
   const quotaBurnSamples = new Map();
   var QUOTA_BURN_WINDOW_MS = 60 * 60 * 1e3;
   var QUOTA_BURN_MIN_SPAN_MS = 5 * 60 * 1e3;
@@ -6857,7 +7051,7 @@
     return `${formatWanTokens(used)} / ${formatWanTokens(max)}`;
   }
 
-  // src/renderer/update-popover.ts
+  // hud-ui/src/renderer/update-popover.ts
   function updateLangSwitchButtons() {
     const lbl = langSwitchLabel();
     const titleZh = t("switchLanguage");
@@ -7223,7 +7417,7 @@
     syncHudUpdateFooter();
   }
 
-  // src/renderer/quota-popover.ts
+  // hud-ui/src/renderer/quota-popover.ts
   function renderQuotaRingCardHtml(provider) {
     if (!provider) {
       return `<div class="t3-qcard-hdr"><span class="t3-qcard-title">${escapeHtml(hudLang === "zh" ? "引擎额度" : "Provider Quota")}</span></div><div style="color:var(--hud-muted);font-size:11px">${escapeHtml(hudLang === "zh" ? "暂无额度数据" : "No quota data yet")}</div>`;
@@ -7570,7 +7764,7 @@
     });
   }
 
-  // src/renderer/stats-render.ts
+  // hud-ui/src/renderer/stats-render.ts
   let lastTopbarSig = "";
   var lastTaskRuntimeSig = "";
   function renderTopbarStats(stats) {
@@ -7729,7 +7923,7 @@
     }
   }
 
-  // src/renderer/git-graph.ts
+  // hud-ui/src/renderer/git-graph.ts
   function graphLaneCount(maxLanes) {
     return Math.max(1, Math.min(64, Math.floor(Number(maxLanes) || 1)));
   }
@@ -8234,7 +8428,7 @@
     return { cwd, environmentId };
   }
 
-  // src/renderer/git-detail.ts
+  // hud-ui/src/renderer/git-detail.ts
   async function fetchRemoteGitBundle(envId, cwd, branch, options = {}) {
     if (typeof window.__t3HudRemoteRpc !== "function" || !envId || !cwd) return null;
     const self = fetchRemoteGitBundle;
@@ -8264,8 +8458,13 @@
       ]);
       let branchCommits = branchResult;
       if (!toText(logRaw) && (!Array.isArray(branchResult?.commits) || !branchResult.commits.length)) {
-        const range = await rpc("review.getBranchCommits", { cwd, baseRef: "HEAD~1" });
-        if (Array.isArray(range?.commits) && range.commits.length) branchCommits = range;
+        for (const baseRef of ["HEAD~30", "HEAD~1"]) {
+          const range = await rpc("review.getBranchCommits", { cwd, baseRef });
+          if (Array.isArray(range?.commits) && range.commits.length) {
+            branchCommits = range;
+            break;
+          }
+        }
       }
       const bundle = {
         environmentId: envId,
@@ -8404,15 +8603,16 @@
     let res;
     const hintSnap = getRouteHint();
     const graphSnap = latestGraph;
-    const threadSnap = lastRemotePayload?.threadId || null;
+    const threadSnap = lastRemotePayload?.threadId || graphSnap?.isRemoteGit && graphSnap.threadId || null;
     const branchSnap = lastRemotePayload?.branch || null;
     if (graphSnap?.isRemoteGit) {
       const fb = getFallbackCwd();
       const cwd = fb?.cwd || graphSnap.repoPath || "";
-      const envId = fb?.environmentId || lastRemotePayload?.environmentId || "";
+      const envId = fb?.environmentId || graphSnap.environmentId || "";
       const entry = (graphSnap.commits || []).find((c) => c.hash === hash);
       const previewResult = await fetchRemoteCommitPreview(envId, cwd, branchSnap, threadSnap, hash);
-      if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || getFallbackCwd()?.environmentId !== envId || getFallbackCwd()?.cwd !== cwd || (lastRemotePayload?.threadId || null) !== threadSnap || (lastRemotePayload?.branch || null) !== branchSnap) {
+      const current = getFallbackCwd();
+      if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || latestGraph !== graphSnap || (fb?.environmentId || current?.environmentId) && getFallbackCwd()?.environmentId !== envId || (fb?.cwd || current?.cwd) && getFallbackCwd()?.cwd !== cwd || (lastRemotePayload?.threadId || graphSnap.threadId || null) !== threadSnap || (fb || branchSnap) && (lastRemotePayload?.branch || null) !== branchSnap) {
         return;
       }
       const valObj = previewResult?.value;
@@ -8447,7 +8647,7 @@
     } else {
       res = await callBackend("getCommitDetail", getRouteHint(), hash, getFallbackCwd());
     }
-    if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || (lastRemotePayload?.threadId || null) !== threadSnap) {
+    if (reqSeq !== detailReqSeq || selectedCommitHash !== hash || !drawerOpen || getRouteHint() !== hintSnap || (lastRemotePayload?.threadId || latestGraph?.isRemoteGit && latestGraph.threadId || null) !== threadSnap) {
       return;
     }
     if (!res || !res.ok) {
@@ -8810,20 +9010,31 @@
     const fbSnap = getFallbackCwd();
     const branchSnap = lastRemotePayload?.branch || null;
     const threadSnap = lastRemotePayload?.threadId || null;
-    let graph = await callBackend("getGitGraph", hint, 120, fbSnap);
+    const initialRouteEnv = extractEnvironmentIdFromRouteHint(hint);
+    const localEnv = typeof hudLocalQuotaEnvironmentId === "string" ? hudLocalQuotaEnvironmentId : "";
+    const isForeignEnv = (env) => Boolean(env && localEnv && typeof isConfirmedLocalQuotaEnv === "function" && !isConfirmedLocalQuotaEnv(env));
+    const knownRemoteEnv = isForeignEnv(fbSnap?.environmentId || "") ? fbSnap.environmentId : isForeignEnv(initialRouteEnv) ? initialRouteEnv : typeof isRemoteMainSession === "function" && isRemoteMainSession() ? fbSnap?.environmentId || initialRouteEnv : "";
+    let graph = knownRemoteEnv ? { ok: false, remoteOnly: true, environmentId: knownRemoteEnv, remoteCwd: fbSnap?.cwd || "(remote)", error: "Remote workspace" } : await callBackend("getGitGraph", hint, 120, fbSnap);
     if (reqSeq !== gitGraphReqSeq || !drawerOpen || getRouteHint() !== hint) return;
     if (graph && !graph.ok && graph.remoteOnly) {
-      const envId = fbSnap?.environmentId || "";
-      const cwd = fbSnap?.cwd || "";
+      const routeEnv = extractEnvironmentIdFromRouteHint(hint);
+      const envId = fbSnap?.environmentId || graph.environmentId || routeEnv;
+      const target = routeEnv && !/^\/?_t3_env_\//.test(hint) ? "/_t3_env_/" + hint.replace(/^\//, "") : hint;
+      const routeThread = extractLastThreadIdFromHint(target);
+      if (routeEnv && routeEnv !== envId || routeThread && threadSnap && threadSnap !== routeThread) return;
+      const threadId = threadSnap || routeThread || "";
+      const projectedCwd = () => getHudRemoteProject({ environmentId: envId, threadId })?.projectRoot || readFiberThreadProjection(target)?.gitCwd || "";
+      const directCwd = fbSnap?.cwd || (graph.remoteCwd && graph.remoteCwd !== "(remote)" ? graph.remoteCwd : "");
+      const cwd = directCwd || projectedCwd();
       if (envId && cwd) {
         try {
-          const remote = await fetchRemoteGitBundle(envId, cwd, branchSnap, { threadId: threadSnap });
-          if (reqSeq !== gitGraphReqSeq || !drawerOpen || getRouteHint() !== hint || getFallbackCwd()?.environmentId !== envId || getFallbackCwd()?.cwd !== cwd || (lastRemotePayload?.threadId || null) !== threadSnap || (lastRemotePayload?.branch || null) !== branchSnap) {
+          const remote = await fetchRemoteGitBundle(envId, cwd, branchSnap, { threadId });
+          const current = getFallbackCwd();
+          if (reqSeq !== gitGraphReqSeq || !drawerOpen || getRouteHint() !== hint || (fbSnap?.environmentId || current?.environmentId) && getFallbackCwd()?.environmentId !== envId || (fbSnap?.cwd || current?.cwd) && current?.cwd !== cwd || !directCwd && !current?.cwd && projectedCwd() !== cwd || (threadSnap || lastRemotePayload?.threadId) && lastRemotePayload?.threadId !== threadId || (threadSnap || branchSnap) && (lastRemotePayload?.branch || null) !== branchSnap) {
             return;
           }
           if (remote) {
-            if (!remote.threadId && threadSnap) remote.threadId = threadSnap;
-            graph = remote;
+            graph = { ...remote, threadId: remote.threadId || threadId || null, environmentId: envId, repoPath: remote.repoPath || cwd };
           }
         } catch {
         }
@@ -8835,7 +9046,7 @@
     renderGitGraphList();
   }
 
-  // src/renderer/lifecycle.ts
+  // hud-ui/src/renderer/lifecycle.ts
   let statsInFlight = false;
   var statsRequestSeq = 0;
   async function refreshStats(routeChanged = false) {
@@ -8904,7 +9115,19 @@
         try {
           const target = routeEnv && !/^\/?_t3_env_\//.test(hint) ? "/_t3_env_/" + hint.replace(/^\//, "") : hint;
           const candidate = readFiberThreadProjection(target);
-          const proj = routeEnv && candidate?.environmentId !== routeEnv ? null : candidate;
+          let proj = routeEnv && candidate?.environmentId !== routeEnv ? null : candidate;
+          const remote = routeEnv && (hudLocalQuotaEnvironmentId ? !isConfirmedLocalQuotaEnv(routeEnv) : stats?.isRemote === true);
+          if (remote && (!proj || !proj.turns.length && !proj.contextUsage) && typeof window.__t3HudRemoteRpc === "function") {
+            const threadId = extractLastThreadIdFromHint(target);
+            const raw = threadId && await fetchRemoteThreadProjection(routeEnv, threadId);
+            if (!isActiveHudInstance() || !isCurrentStatsSnapshot(requestId, statsRequestSeq, hint, getRouteHint())) return;
+            if (raw) {
+              const full = buildProjectionPayload(raw, routeEnv);
+              full.gitCwd = proj?.gitCwd || full.gitCwd;
+              full.repoPath = proj?.repoPath || full.repoPath;
+              proj = full;
+            }
+          }
           remotePayloadCandidate = proj;
           if (proj) {
             if (proj.isServerThread === false || !proj.isRunning && !(proj.contextUsage && proj.contextUsage.usedTokens > 0) && Array.isArray(proj.turns) && proj.turns.length === 0) {
@@ -8917,7 +9140,19 @@
                 priced = null;
               }
               if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
-              stats = priced && priced.ok ? priced : buildLocalProjectionFallback(proj);
+              if (priced && priced.ok) {
+                const needsRuntime = !priced.taskRuntime || priced.taskRuntime.startedAtMs == null && priced.taskRuntime.elapsedMs == null;
+                const needsDescendants = !Array.isArray(priced.descendantChildThreadIds);
+                const fb = needsRuntime || needsDescendants ? buildLocalProjectionFallback(proj) : null;
+                stats = fb?.ok ? {
+                  ...priced,
+                  taskRuntime: needsRuntime ? fb.taskRuntime : priced.taskRuntime,
+                  descendantChildThreadIds: needsDescendants ? fb.descendantChildThreadIds : priced.descendantChildThreadIds,
+                  subagents: Array.isArray(priced.subagents) && priced.subagents.length ? priced.subagents : fb.subagents
+                } : priced;
+              } else {
+                stats = buildLocalProjectionFallback(proj);
+              }
             }
           }
         } catch {

@@ -311,3 +311,64 @@ test("a loose current branch ref overrides a stale packed branch label", async (
   assert.ok(graph.commits.find(commit => commit.hash === tip).refs.some(ref => ref.isHead));
   assert.equal(graph.commits.flatMap(commit => commit.refs.filter(ref => ref.kind === "branch" && ref.label === "main").map(() => commit.hash)).join(), tip);
 });
+
+test("linked worktrees use Connect history without git files and retry only empty ranges", async () => {
+  for (const success of [undefined, "HEAD~30", "HEAD~1"]) {
+    const { ctx } = remoteBundleHarness();
+    const ranges = [], calls = [];
+    ctx.window.__t3HudRemoteRpc = async (_env, tag, input) => {
+      calls.push(tag);
+      if (tag === "projects.readFile") return { ok: true, value: { exists: false } };
+      if (tag === "vcs.listRefs") return { ok: true, value: { refs: [{ name: "feature", current: true }] } };
+      if (tag === "vcs.refreshStatus") return { ok: true, value: { dirtyCount: 4, refName: "feature" } };
+      if (tag === "review.getBranchCommits") {
+        ranges.push(input.baseRef);
+        if (input.baseRef === success) return { ok: true, value: { commits: [{ sha: tip }] } };
+        if (input.baseRef) throw new Error("short history");
+        return { ok: true, value: { commits: [] } };
+      }
+      return { ok: false };
+    };
+    const bundle = await ctx.fetchBundle("env", "/repo", null);
+    assert.deepEqual(ranges, [undefined, "HEAD~30", "HEAD~1"].slice(0, success === undefined ? 1 : success === "HEAD~30" ? 2 : 3));
+    assert.equal(calls.length, 6 + ranges.length);
+    assert.ok(!calls.includes("review.getDiffPreview"));
+    assert.equal(bundle.branchCommits.commits[0].sha, tip);
+    assert.equal(bundle.vcsRefs.refs[0].name, "feature");
+    assert.equal(bundle.vcsStatus.dirtyCount, 4);
+    assert.equal(bundle.resolvedHeadSha, null);
+  }
+});
+
+test("Connect graph can precede stats but rejects changed routes, worktrees and environments", async () => {
+  const extract = name => ui.match(new RegExp("  (?:async )?function " + name + "\\([^]*?\\n  \\}"))[0];
+  for (const mode of ["bridge", "fiber", "project", "hydrated", "route", "repo", "environment", "projectChanged"]) {
+    const calls = [];
+    let route = "/remote%3Awest/legacy-thread", projectRoot = "/repo";
+    const ctx = vm.createContext({
+      drawerOpen: true, gitGraphReqSeq: 0, latestGraph: null, lastRemotePayload: null,
+      getRouteHint: () => route,
+      getHudRemoteProject: () => mode === "fiber" ? null : { projectRoot },
+      readFiberThreadProjection: () => ({ gitCwd: "/repo" }),
+      callBackend: async () => ({ ok: false, remoteOnly: true, remoteCwd: mode === "bridge" ? "/repo" : "(remote)" }),
+      fetchRemoteGitBundle: async (env, cwd, _branch, options) => {
+        calls.push([env, cwd, options.threadId]);
+        if (mode === "route") route = "/another/thread";
+        if (mode === "projectChanged") projectRoot = "/new";
+        if (["hydrated", "repo", "environment"].includes(mode)) {
+          ctx.lastRemotePayload = { threadId: "legacy-thread", branch: "feature",
+            gitCwd: mode === "repo" ? "/new" : "/repo", environmentId: mode === "environment" ? "other" : env };
+        }
+        return { ok: true, isRemoteGit: true };
+      },
+      renderGitGraphList: () => {},
+    });
+    vm.runInContext(["extractEnvironmentIdFromRouteHint", "extractLastThreadIdFromHint", "getFallbackCwd", "refreshGitGraph"].map(extract).join("\n"), ctx);
+    await ctx.refreshGitGraph();
+    assert.deepEqual(calls, [["remote:west", "/repo", "legacy-thread"]], mode);
+    if (["bridge", "fiber", "project", "hydrated"].includes(mode)) {
+      assert.equal(ctx.latestGraph?.threadId, "legacy-thread", mode);
+      assert.equal(ctx.latestGraph.environmentId, "remote:west");
+    } else assert.equal(ctx.latestGraph, null, mode);
+  }
+});

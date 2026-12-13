@@ -136,3 +136,44 @@ test("remote pricing separates cumulative spend from retained, zero and cleared 
   const cleared = normalizeThreadStats({ ok: true, context: { used: 100 }, tokens: { contextUsed: null }, cost: {}, contextCleared: true });
   assert.equal(cleared.context.used, null);
 });
+
+test("unbound Git validates local paths before routing missing workspaces to Connect", async t => {
+  const { host, root, calls } = fixture(t);
+  const missing = path.join(root, "remote-only");
+  for (const environmentId of [" ", "..", null, "bad\nname"]) {
+    assert.equal((await host.getGitGraph(tid, 10, { cwd: root, environmentId })).nonThreadRoute, "__ROUTE_invalid__");
+  }
+  assert.equal(calls(), false);
+  const direct = await host.getGitGraph("stale", 10, { cwd: root, environmentId: "" });
+  assert.equal(direct.payload.repoPath, root);
+  const fallback = await host.getGitGraph(tid, 10, { cwd: missing, environmentId: "" });
+  assert.equal(fallback.payload.repoPath, root);
+  assert.deepEqual(await host.getGitGraph("stale", 10, { cwd: missing, environmentId: "" }), {
+    ok: false, remoteOnly: true, isRemote: true, remoteCwd: missing, error: "Remote workspace",
+  });
+  assert.equal((await host.getGitGraph("/_t3_env_/foreign/thread", 10, { cwd: root, environmentId: "" })).remoteOnly, true);
+  assert.deepEqual(fs.readFileSync(path.join(root, "calls"), "utf8").trim().split("\n"),
+    ["git:graph", "telemetry:thread", "git:graph", "telemetry:thread"]);
+});
+
+test("remote runtime follows the current task and retains compatible ACP driver context", async t => {
+  const { host } = fixture(t);
+  const payload = {
+    threadId: tid, provider: "ACPRegistry", taskStartedAtMs: 10000, sampledAtMs: 19000, taskRunId: "current",
+    turns: [{ driver: "acpRegistry_A", startedMs: 11000, completedMs: 13000, usage: { inputTokens: 500, outputTokens: 50 } }],
+    subagents: [{ status: "running", runId: "old", startedAt: 10000 }, { status: "running", startedAt: 5000 },
+      { status: "running", runId: "current", startedAt: 12000 }],
+  };
+  const active = await host.priceRemoteProjection(payload);
+  assert.deepEqual(active.taskRuntime, { isRunning: true, mainRunning: false, activeSubagentCount: 1,
+    startedAtMs: 10000, completedAtMs: null, elapsedMs: 9000 });
+  assert.equal(active.context.used, 550);
+  payload.subagents[2].completedAt = new Date(16000).toISOString();
+  const done = await host.priceRemoteProjection({ ...payload, provider: "acpRegistry_B" });
+  assert.equal(done.context.used, null);
+  assert.deepEqual(done.taskRuntime, { isRunning: false, mainRunning: false, activeSubagentCount: 0,
+    startedAtMs: 10000, completedAtMs: 16000, elapsedMs: 6000 });
+  const main = await host.priceRemoteProjection({ ...payload, isRunning: true, taskStartedAtMs: null });
+  assert.equal(main.taskRuntime.elapsedMs, 8000);
+  assert.equal(main.taskRuntime.mainRunning, true);
+});

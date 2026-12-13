@@ -167,12 +167,11 @@ fn normalize_remote_commit_list(val: Option<&Value>) -> Vec<GitCommit> {
             .unwrap_or("")
             .trim()
             .to_owned();
-        let rel_time = obj
-            .get("relTime")
-            .or_else(|| obj.get("date"))
-            .and_then(Value::as_str)
+        let rel_time = ["relTime", "date", "committedAt", "authoredAt", "authorDate"]
+            .iter()
+            .filter_map(|key| obj.get(*key)?.as_str().map(str::trim))
+            .find(|s| !s.is_empty())
             .unwrap_or("")
-            .trim()
             .to_owned();
         let timestamp = obj.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
         let subject = obj
@@ -244,7 +243,20 @@ fn parse_dirty_count(vcs_status: Option<&Value>) -> usize {
     let Some(obj) = vcs_status.and_then(Value::as_object) else {
         return 0;
     };
-    if let Some(files) = obj.get("files").and_then(Value::as_array) {
+    let tree = obj.get("workingTree");
+    if let Some(count) = obj
+        .get("dirtyCount")
+        .and_then(Value::as_u64)
+        .or_else(|| tree?.get("dirtyCount")?.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+    {
+        return count;
+    }
+    if let Some(files) = obj
+        .get("files")
+        .and_then(Value::as_array)
+        .or_else(|| tree?.get("files")?.as_array())
+    {
         return files.len();
     }
     if let Some(entries) = obj.get("entries").and_then(Value::as_array) {
@@ -527,6 +539,32 @@ pub fn build_remote_commit_detail(req: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connect_worktree_status_and_iso_dates_without_git_files() {
+        for (status, total) in [
+            (json!({"dirtyCount": 3, "files": []}), 3),
+            (json!({"workingTree": {"dirtyCount": 2}}), 2),
+            (json!({"workingTree": {"files": [{"path": "a"}]}}), 1),
+        ] {
+            assert_eq!(parse_dirty_count(Some(&status)), total);
+        }
+        for field in ["committedAt", "authoredAt", "authorDate"] {
+            let date = "2026-12-12T10:11:12Z";
+            let graph = build_remote_git_graph(&json!({
+                "cwd": "/srv/worktree",
+                "vcsStatus": {"refName": "feature", "dirtyCount": 4},
+                "branchCommits": [{
+                    "sha": "1111111111111111111111111111111111111111",
+                    "relTime": "", "date": " ", (field): date
+                }]
+            }));
+            assert_eq!(graph["ok"], true);
+            assert_eq!(graph["currentBranch"], "feature");
+            assert_eq!(graph["workingTree"]["total"], 4);
+            assert_eq!(graph["commits"][0]["relTime"], date);
+        }
+    }
 
     #[test]
     fn build_remote_git_graph_assembles_swimlanes_and_badges() {

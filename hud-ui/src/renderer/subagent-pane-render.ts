@@ -14,6 +14,8 @@ import {
 import { __fwd } from "./forward";
 import { escapeHtml, formatCompactTokens, formatUsd, hudLang, t } from "./i18n-format";
 import { collectHudLayoutObstacles, hudFreeIntervals, placeHudElement, visibleHudRect } from "./layout";
+import { buildProjectionPayload, fetchRemoteThreadProjection } from "./projection";
+import { buildLocalProjectionFallback } from "./projection-fallback";
 import { getRouteHint } from "./router-hint";
 import {
   __set_subPaneActiveShell,
@@ -33,9 +35,11 @@ import {
   __set_subPaneThreadId,
   findSubagentComposerShell,
   findSubagentComposerSurface,
+  getConfirmedRemoteMainEnvId,
   getMainThreadIdForSubagentGuard,
   isConfirmedLocalMainSession,
   normalizeSubagentBoard,
+  readSidePaneSubagentProjection,
   resolveSubagentThreadId,
   sameSubagentThreadId,
   SUB_PLAN_LIST_CHECKS_ICON,
@@ -57,6 +61,8 @@ import {
 } from "./subagent-pane-dom";
 import type { HudBoxLayout, NormalizedSubagentBoard, StatsSnapshot } from "./types";
 import { disposed, isActiveHudInstance } from "./ws-rpc";
+
+let subPaneRemoteEnv = "";
 
 export function computeSubagentBarLayout(
   subShell: Element | null | undefined,
@@ -316,6 +322,7 @@ export function clearSubagentTimers(): void {
 }
 
 export function resetSubagentPaneState(hideDom = true): void {
+  subPaneRemoteEnv = "";
   __set_subPaneReqSeq(subPaneReqSeq + 1);
   clearSubagentTimers();
   __set_subPaneInFlight(false);
@@ -367,12 +374,16 @@ export function scheduleSubagentPlanClose(): void {
   );
 }
 
+function isCurrentPaneEnvironment(): boolean {
+  return subPaneRemoteEnv ? getConfirmedRemoteMainEnvId() === subPaneRemoteEnv : isConfirmedLocalMainSession();
+}
+
 export function scheduleSubagentPoll(): void {
   if (subPanePollTimer != null && typeof clearTimeout === "function") {
     clearTimeout(subPanePollTimer);
     __set_subPanePollTimer(null);
   }
-  if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || !subPaneThreadId || !isConfirmedLocalMainSession()) {
+  if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || !subPaneThreadId || !isCurrentPaneEnvironment()) {
     return;
   }
   if (typeof setTimeout !== "function") return;
@@ -385,7 +396,7 @@ export function scheduleSubagentPoll(): void {
       if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || subPaneThreadId !== expectedTid) {
         return;
       }
-      if (!isConfirmedLocalMainSession()) {
+      if (!isCurrentPaneEnvironment()) {
         resetSubagentPaneState(true);
         return;
       }
@@ -411,8 +422,75 @@ export function scheduleSubagentPoll(): void {
   );
 }
 
+type PlanRecord = Record<string, unknown>;
+
+function remoteSubagentBoard(projection: PlanRecord, child: string): PlanRecord | null {
+  if ((projection.thread as PlanRecord | undefined)?.id !== child) return null;
+  let best: PlanRecord | null = null;
+  let newest = -1, order = -1;
+  const consider = (item: PlanRecord, value: PlanRecord): void => {
+    const time = Date.parse(String(item.updatedAt || item.completedAt || item.startedAt || "")) || 0;
+    const ordinal = Number(item.ordinal) || 0;
+    if (time < newest || (time === newest && ordinal < order)) return;
+    if (!value.cleared && !normalizeSubagentBoard(value, child)) return;
+    newest = time;
+    order = ordinal;
+    best = value;
+  };
+  for (const plan of Array.isArray(projection.plans) ? projection.plans : []) {
+    if (plan?.threadId !== child || String(plan.status).toLowerCase() === "superseded" ||
+        !["todo_list", "proposed_plan"].includes(plan.kind || plan.type)) continue;
+    consider(plan, { threadId: child, steps: plan.steps, planMarkdown: plan.markdown || plan.planMarkdown });
+  }
+  for (const outer of Array.isArray(projection.turnItems) ? projection.turnItems : []) {
+    const item = outer?.item || outer;
+    if (!item || !["mcp_tool_call", "dynamic_tool", "dynamic_tool_call", "tool_call"].includes(item.type || item.kind) ||
+        outer.parentItemId || outer.parent_item_id || item.parentItemId || item.parent_item_id ||
+        !/^(completed|succeeded|success|done)$/i.test(item.status) || item.isError || item.error ||
+        item.output?.isError || item.output?.error || item.output?.ok === false) continue;
+    const name = String(item.toolName || item.tool || item.name || "");
+    const match = /^(?:mcp__(.+)__|([\w.-]+)\.)?plan_update$/.exec(name);
+    if (!match) continue;
+    const namespaces = [match[1], match[2], item.serverName, item.server,
+      /^mcp:([\w.-]+)$/.exec(item.toolSource?.key || "")?.[1]].filter(Boolean);
+    if (namespaces.some(ns => !/^(?:t3[_-](?:hub|code)|briking[_-]t3[_-]hub)$/i.test(ns)) ||
+        new Set(namespaces.map(ns => String(ns).toLowerCase())).size > 1) continue;
+    const args = item.input ?? item.arguments;
+    if (!args || typeof args !== "object") continue;
+    const owners = [outer.threadId, outer.thread?.id, item.threadId, item.thread?.id, args.threadId];
+    if (!owners.includes(child) || owners.some(id => id != null && id !== child)) continue;
+    consider({ ...outer, ...item }, { threadId: child, steps: args.steps, cleared: args.clear === true });
+  }
+  return best;
+}
+
+async function fetchRemotePaneData(
+  shell: Element, env: string, child: string, main: string, current: () => boolean,
+): Promise<[StatsSnapshot | null, unknown]> {
+  const fiber = readSidePaneSubagentProjection(shell, env, child);
+  const fiberParent = (fiber?.thread as PlanRecord | undefined)?.parentThreadId;
+  if (fiberParent && !sameSubagentThreadId(fiberParent, main)) return [null, null];
+  let payload = fiber && buildProjectionPayload(fiber, env);
+  let board = fiber && remoteSubagentBoard(fiber, child);
+  const needsStats = !payload || (!payload.turns.length && !payload.contextUsage);
+  if ((needsStats || !board) && typeof window.__t3HudRemoteRpc === "function") {
+    const raw = await fetchRemoteThreadProjection(env, child);
+    if (!current()) return [null, null];
+    if (raw) {
+      const parent = (raw.thread as PlanRecord).parentThreadId;
+      if (parent && !sameSubagentThreadId(parent, main)) return [null, null];
+      if (needsStats) payload = buildProjectionPayload(raw, env);
+      board = remoteSubagentBoard(raw, child) || board;
+    }
+  }
+  if (!payload || (!payload.turns.length && !payload.contextUsage && !payload.isRunning)) return [null, board];
+  const priced = await callBackend<StatsSnapshot>("priceRemoteProjection", payload).catch(() => null);
+  const matches = priced?.ok && (!priced.threadId || priced.threadId === child) && (!priced.environmentId || priced.environmentId === env);
+  return [matches ? priced : buildLocalProjectionFallback(payload), board];
+}
+
 export async function fetchSubagentPaneData(childThreadId: string): Promise<void> {
-  if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || !childThreadId || !isConfirmedLocalMainSession()) {
+  if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || !childThreadId || !isCurrentPaneEnvironment()) {
     return;
   }
   if (subPanePollTimer != null && typeof clearTimeout === "function") {
@@ -425,18 +503,26 @@ export async function fetchSubagentPaneData(childThreadId: string): Promise<void
   const reqMainTid = getMainThreadIdForSubagentGuard();
   __set_subPaneInFlight(true);
   try {
-    const [statsRes, boardRes] = await Promise.all([
-      Promise.resolve()
-        .then(() => callBackend<StatsSnapshot>("getThreadStats", childThreadId))
-        .catch(() => null),
-      Promise.resolve()
-        .then(() => callBackend("getGitGraph", "__HUB_RPC__", "board:get", { threadId: childThreadId, strictThreadMatch: true }))
-        .catch(() => null),
-    ]);
+    const remoteEnv = subPaneRemoteEnv;
+    const current = () => !disposed && !document.hidden && reqSeq === subPaneReqSeq && subPaneThreadId === childThreadId &&
+      (typeof isActiveHudInstance !== "function" || isActiveHudInstance()) &&
+      reqRoute === getRouteHint() && reqMainTid === getMainThreadIdForSubagentGuard() && isCurrentPaneEnvironment();
+    if (remoteEnv && !subPaneActiveShell) return;
+    const [statsRes, boardRes] = remoteEnv
+      ? await fetchRemotePaneData(subPaneActiveShell!, remoteEnv, childThreadId, reqMainTid, current)
+      : await Promise.all([
+          Promise.resolve()
+            .then(() => current() && isConfirmedLocalMainSession() ? callBackend<StatsSnapshot>("getThreadStats", childThreadId) : null)
+            .catch(() => null),
+          Promise.resolve()
+            .then(() => current() && isConfirmedLocalMainSession()
+              ? callBackend("getGitGraph", "__HUB_RPC__", "board:get", { threadId: childThreadId, strictThreadMatch: true }) : null)
+            .catch(() => null),
+        ]);
     if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || reqSeq !== subPaneReqSeq || subPaneThreadId !== childThreadId) {
       return;
     }
-    if (!isConfirmedLocalMainSession()) {
+    if (!isCurrentPaneEnvironment()) {
       resetSubagentPaneState(true);
       return;
     }
@@ -482,7 +568,7 @@ export async function fetchSubagentPaneData(childThreadId: string): Promise<void
   } catch {
     if (!disposed && (typeof isActiveHudInstance !== "function" || isActiveHudInstance()) && reqSeq === subPaneReqSeq && subPaneThreadId === childThreadId) {
       __set_subPaneInFlight(false);
-      if (isConfirmedLocalMainSession()) scheduleSubagentPoll();
+      if (isCurrentPaneEnvironment()) scheduleSubagentPoll();
       else resetSubagentPaneState(true);
     }
   } finally {
@@ -491,7 +577,8 @@ export async function fetchSubagentPaneData(childThreadId: string): Promise<void
 }
 
 export function syncSubagentPane(mainShell: Element | null = null, mainCol: Element | null = null): Element | null {
-  if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || !isConfirmedLocalMainSession()) {
+  const remoteEnv = getConfirmedRemoteMainEnvId();
+  if (disposed || document?.hidden || (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) || (!remoteEnv && !isConfirmedLocalMainSession())) {
     if (subPaneThreadId !== null || (subBar && !subBar.classList.contains("is-hidden"))) {
       resetSubagentPaneState(true);
     }
@@ -506,13 +593,15 @@ export function syncSubagentPane(mainShell: Element | null = null, mainCol: Elem
     return null;
   }
   const childThreadId = resolveSubagentThreadId(subShell, mainTid, mainCol);
-  if (!childThreadId) {
+  if (!childThreadId || (remoteEnv && typeof window.__t3HudRemoteRpc !== "function" &&
+      !readSidePaneSubagentProjection(subShell, remoteEnv, childThreadId))) {
     resetSubagentPaneState(true);
     return null;
   }
   const subSurface = findSubagentComposerSurface(subShell);
-  if (!sameSubagentThreadId(childThreadId, subPaneThreadId)) {
+  if (remoteEnv !== subPaneRemoteEnv || !sameSubagentThreadId(childThreadId, subPaneThreadId)) {
     resetSubagentPaneState(false);
+    subPaneRemoteEnv = remoteEnv;
     __set_subPaneThreadId(childThreadId);
     __set_subPaneActiveShell(subShell);
     __set_subPaneActiveSurface(subSurface);

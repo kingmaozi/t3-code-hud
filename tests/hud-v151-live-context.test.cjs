@@ -207,3 +207,58 @@ test("a missing or conflicting owner cannot supply a different environment's pro
   assert.equal(ctx.readFiberThreadProjection(route), null);
   assert.equal(ctx.readFiberThreadProjection("/_t3_env_/%broken/" + tid), null);
 });
+
+test("deep committed hooks and fallback pricing preserve unique descendant identities", () => {
+  const current = owner("deep");
+  const projection = fixture();
+  projection.subagents = [{threadId: "third"}, {childThreadId: "third"}, {threadId: tid}, {threadId: "bad\nid"}, {threadId: "fourth"}];
+  current.memoizedState.memoizedState.projection = projection;
+  for (let i = 0; i < 35; i++) current.memoizedState = { memoizedState: {}, next: current.memoizedState };
+  const ctx = renderer(current);
+  const payload = ctx.readFiberThreadProjection(route);
+  assert.equal(payload.turns.length, 2);
+  const stats = ctx.buildLocalProjectionFallback(payload);
+  assert.equal(stats.environmentId, env);
+  assert.equal(stats.subagents.length, 5);
+  assert.deepEqual(Array.from(stats.descendantChildThreadIds), ["third", "fourth"]);
+});
+
+test("refreshStats fills missing and shell-only Connect projections, rejecting foreign and late replies", async () => {
+  for (const mode of ["missing", "shell", "full", "foreign", "wrongEnv", "late"]) {
+    const current = mode === "missing" ? {} : owner("worktree");
+    if (mode === "full") current.memoizedState.memoizedState.projection = fixture();
+    const ctx = renderer(current);
+    const methods = [], rendered = [], rpc = [];
+    Object.assign(ctx, {
+      isActiveHudInstance: () => true, onRouteMaybeChanged: () => false, hudLocalQuotaEnvironmentId: "local",
+      isConfirmedLocalQuotaEnv: () => false, lastLoadedGraphThreadId: null, lastRemotePayload: null,
+      pendingFastRefresh: false, readLiveT3State: () => null, renderTopbarStats: stats => rendered.push(stats),
+      callBackend: async (method, payload) => { methods.push(method); return ctx.buildLocalProjectionFallback(payload); },
+    });
+    ctx.window.__t3HudRemoteRpc = async (id, tag, input, timeout) => {
+      rpc.push([id, tag, input.threadId, timeout]);
+      const value = fixture();
+      if (mode === "foreign") value.thread.id = "other";
+      if (mode === "wrongEnv") value.thread.environmentId = "elsewhere";
+      if (mode === "late") ctx.getRouteHint = () => "/other/thread";
+      return { ok: true, value };
+    };
+    const extract = name => source.match(new RegExp("  (?:async )?function " + name + "\\([^]*?\\n  \\}"))[0];
+    vm.runInContext("let statsInFlight = false, statsRequestSeq = 0;\n" +
+      ["fetchRemoteThreadProjection", "isCurrentStatsSnapshot", "refreshStats"].map(extract).join("\n"), ctx);
+    await ctx.refreshStats();
+    assert.deepEqual(rpc, mode === "full" ? [] : [[env, "orchestration.getThreadProjection", tid, 4500]], mode);
+    if (["foreign", "wrongEnv", "late"].includes(mode)) {
+      assert.deepEqual(methods, [], mode);
+      assert.equal(rendered.some(s => s.ok), false);
+      if (mode === "late") assert.equal(rendered.length, 0);
+    } else {
+      assert.deepEqual(methods, ["priceRemoteProjection"], mode);
+      assert.equal(rendered[0].tokens.mainTotal, 90300);
+      if (mode === "shell") {
+        assert.equal(ctx.lastRemotePayload.gitCwd, "/worktree");
+        assert.equal(ctx.lastRemotePayload.repoPath, "/worktree");
+      }
+    }
+  }
+});

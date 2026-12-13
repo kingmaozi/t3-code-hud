@@ -1672,3 +1672,130 @@ it("0.1.16 side-chat pane requires a verified child of the current main thread",
   sideId = "agent";
   assert.equal(h.ctx.resolveSubagentThreadId(shell, "other", main),null);
 });
+
+function remoteSidePane(descendants = []) {
+  const env = "env-remote-vps", main = "main-thread-1", child = "verified-child";
+  const h = createSubagentHarness({
+    latestStats: { ok: true, isRemote: true, threadId: main, environmentId: env, descendantChildThreadIds: descendants },
+    getRouteHint: () => "/_t3_env_/" + env + "/" + main,
+    readLiveT3State: () => ({ environmentId: env }),
+  });
+  vm.runInContext(sourceBetween("  function toEpochMs(", "  // hud-ui/src/renderer/backend-rpc.ts"), h.ctx);
+  const dom = buildSplitPaneDom(h.body, { childThreadId: child });
+  dom.subPane.setAttribute("data-side-chat-pane", child);
+  dom.subPane.setAttribute("data-testid", "side-thread-pane");
+  const closest = dom.subShell.closest.bind(dom.subShell);
+  dom.subShell.closest = sel => sel === '[data-side-chat-pane][data-testid="side-thread-pane"]' ? dom.subPane : closest(sel);
+  const projection = {
+    thread: { id: child, parentThreadId: main, environmentId: env, modelSelection: { provider: "codex", model: "gpt-6" } },
+    providerTurns: [{ id: "turn", driver: "codex", status: "completed",
+      startedAt: "2026-12-13T00:00:00Z", completedAt: "2026-12-13T00:00:05Z",
+      turnTokenUsage: { inputTokens: 10000, outputTokens: 500, cachedInputTokens: 8000 } }],
+    plans: [{ threadId: main, kind: "todo_list", steps: ["main secret"] },
+      { threadId: child, kind: "todo_list", status: "superseded", steps: ["old secret"] }],
+  };
+  const sync = () => h.ctx.syncSubagentPane(dom.mainShell, dom.mainCol);
+  return { h, dom, projection, sync, env, main, child };
+}
+
+it("Connect split pane uses only committed child Fiber data and prices locally on failure", async () => {
+  const { h, dom, projection, sync, env, child } = remoteSidePane();
+  projection.plans.push({ threadId: child, kind: "proposed_plan", markdown: "own plan" });
+  const committed = { memoizedState: { memoizedState: { environmentId: env, projection } } };
+  const root = { stateNode: { current: null } };
+  const current = { stateNode: dom.subPane, child: committed, return: root };
+  root.stateNode.current = root;
+  dom.subPane.__reactFiber$fixture = { stateNode: dom.subPane, alternate: current,
+    return: { stateNode: root.stateNode, alternate: root }, memoizedProps: { threadId: child, parentThreadId: "wrong" } };
+  assert.equal(sync(), dom.subShell);
+  await new Promise(setImmediate);
+  assert.deepEqual(h.backendCalls.map(c => c.method), ["priceRemoteProjection"]);
+  assert.equal(h.backendCalls[0].args[0].threadId, child);
+  assert.equal(h.backendCalls[0].args[0].environmentId, env);
+  assert.equal(h.els.subTokensEl.textContent, "10.5k tok");
+  assert.notEqual(h.els.subCostEl.textContent, "$0.00");
+  assert.equal(h.els.subCacheEl.textContent, "80%");
+  assert.equal(h.els.subPlanDock.hidden, false);
+  h.ctx.setSubagentPlanOpen(true);
+  assert.match(h.els.subPlanBoard.innerHTML, /own plan/);
+  assert.doesNotMatch(h.els.subPlanBoard.innerHTML, /secret/);
+  committed.memoizedState.memoizedState.environmentId = "other";
+  assert.equal(sync(), null);
+  assert.equal(h.timers.size, 0);
+  assert.equal(h.els.subBar.classList.contains("is-hidden"), true);
+  assert.equal(h.backendCalls.length, 1);
+});
+
+it("Connect split pane requires parent proof or descendants and isolates the child's completed plan updates", async () => {
+  const { h, dom, projection, sync, env, main, child } = remoteSidePane();
+  const calls = [];
+  const tool = { type: "mcp_tool_call", threadId: child, status: "completed", toolName: "mcp__t3_hub__plan_update",
+    input: { steps: [{ text: "child step", status: "in_progress" }] } };
+  const secret = { steps: ["secret"] };
+  projection.turnItems = [tool, { ...tool, input: secret, threadId: main },
+    { ...tool, input: secret, status: "running" }, { ...tool, input: { ...secret, threadId: main } },
+    { ...tool, input: secret, output: { isError: true } }, { threadId: main, item: { ...tool, input: secret } }];
+  h.ctx.window.__t3HudRemoteRpc = async (id, tag, input, timeout) => {
+    calls.push([id, tag, input.threadId, timeout]);
+    return { ok: true, value: projection };
+  };
+  assert.equal(sync(), null);
+  dom.subPane.__reactProps$fixture = { threadId: "different", parentThreadId: main };
+  assert.equal(sync(), null);
+  dom.subPane.__reactProps$fixture = { threadId: child, parentThreadId: main };
+  assert.equal(sync(), dom.subShell);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, [[env, "orchestration.getThreadProjection", child, 4500]]);
+  assert.deepEqual(h.backendCalls.map(c => c.method), ["priceRemoteProjection"]);
+  h.ctx.setSubagentPlanOpen(true);
+  assert.match(h.els.subPlanBoard.innerHTML, /child step/);
+  assert.doesNotMatch(h.els.subPlanBoard.innerHTML, /secret/);
+  dom.subPane.setAttribute("data-parent-thread-id", "other");
+  assert.equal(sync(), null);
+  assert.equal(h.els.subPlanDock.hidden, true);
+  assert.equal(h.timers.size, 0);
+});
+
+it("Connect side pane drops foreign and late projections without local stats or board calls", async () => {
+  for (const mode of ["thread", "env", "switched"]) {
+    const { h, projection, sync, dom } = remoteSidePane(["verified-child"]);
+    let release;
+    h.ctx.window.__t3HudRemoteRpc = () => new Promise(resolve => { release = resolve; });
+    assert.equal(sync(), dom.subShell);
+    if (mode === "thread") projection.thread.id = "foreign";
+    if (mode === "env") projection.thread.environmentId = "foreign";
+    if (mode === "switched") h.ctx.getRouteHint = () => "/_t3_env_/other/main-thread-1";
+    release({ ok: true, value: projection });
+    await new Promise(setImmediate);
+    assert.equal(h.backendCalls.length, 0, mode);
+    assert.equal(h.els.subPlanDock.hidden, true, mode);
+    if (mode === "switched") assert.equal(h.els.subBar.classList.contains("is-hidden"), true);
+  }
+});
+
+it("Connect reads a missing child plan by RPC without replacing usable Fiber telemetry", async () => {
+  const { h, dom, projection, sync, env, child } = remoteSidePane(["verified-child"]);
+  dom.subPane.__reactFiber$fixture = { stateNode: dom.subPane,
+    memoizedState: { memoizedState: { projection, environmentId: env } } };
+  const calls = [];
+  h.ctx.window.__t3HudRemoteRpc = async (_id, method) => {
+    calls.push(method);
+    return { ok: true, value: { thread: projection.thread, providerTurns: [],
+      plans: [{ threadId: child, kind: "todo_list", steps: ["own task"] }] } };
+  };
+  h.ctx.callBackend = async (method, payload) => {
+    calls.push(method, payload.threadId, payload.turns.length);
+    return { ok: true, environmentId: env, threadId: child, taskRuntime: { isRunning: true },
+      tokens: { mainTotal: 10500 }, cost: { sessionUsd: 0.123 }, speed: { lastDecodeTps: 100 } };
+  };
+  sync();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls, ["orchestration.getThreadProjection", "priceRemoteProjection", child, 1]);
+  assert.equal(h.els.subSpeedEl.textContent, "100.0 tok/s");
+  assert.equal(h.els.subTokensEl.textContent, "10.5k tok");
+  assert.equal(h.els.subCostEl.textContent, "$0.123");
+  assert.match(h.els.subDotEl.className, /running/);
+  assert.equal([...h.timers.values()][0].delay, 1500);
+  h.ctx.setSubagentPlanOpen(true);
+  assert.match(h.els.subPlanBoard.innerHTML, /own task/);
+});

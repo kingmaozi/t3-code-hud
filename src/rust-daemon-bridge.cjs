@@ -305,6 +305,7 @@ function parseThreadRoute(raw) {
 function threadScope(hint, allowId = false) {
   if (!hint || typeof hint !== "object") return parseThreadRoute(hint);
   let { threadId, environmentId } = hint;
+  if (environmentId === "") environmentId = undefined;
   if (allowId && threadId === undefined) threadId = hint.id;
   if (environmentId !== undefined && !validId(environmentId)) return invalidRoute;
   if (threadId !== undefined && (!validId(threadId) || threadId.startsWith("/"))) return invalidRoute;
@@ -435,6 +436,52 @@ function extractFallbackRepoPath(fallbackCwd) {
   return null;
 }
 
+// Keep task boundaries consistent with buildLocalProjectionFallback in the renderer.
+function remoteTaskRuntime(payload, turns) {
+  const parseTs = value => {
+    if (value == null || value === "") return null;
+    return finiteNum(typeof value === "number" ? value : Date.parse(String(value)), null);
+  };
+  const mainRunning = Boolean(payload.isRunning);
+  const runId = String(payload.taskRunId ?? "").trim();
+  let startedAtMs = parseTs(payload.taskStartedAtMs);
+  if (startedAtMs == null) {
+    for (const turn of turns) {
+      const start = parseTs(turn?.startedMs ?? turn?.startedAt);
+      if (start != null && (startedAtMs == null || start > startedAtMs)) startedAtMs = start;
+    }
+  }
+  let completedAtMs = null;
+  const recordCompletion = (start, end) => {
+    if (startedAtMs == null || start == null || start < startedAtMs - 2000) return;
+    const ms = parseTs(end);
+    if (ms != null && ms >= startedAtMs && (completedAtMs == null || ms > completedAtMs)) completedAtMs = ms;
+  };
+  const subs = Array.isArray(payload.subagents) ? payload.subagents : [];
+  let activeSubagentCount = 0;
+  for (const sub of subs) {
+    const subRunId = String(sub?.runId ?? sub?.run_id ?? "").trim();
+    if (!sub || (runId && subRunId && subRunId !== runId)) continue;
+    const start = parseTs(sub.started_at ?? sub.startedAt);
+    if (startedAtMs != null && start != null && start < startedAtMs - 2000) continue;
+    const end = sub.completed_at ?? sub.completedAt;
+    if (String(sub.status || "").trim().toLowerCase() === "running" && !String(end ?? "").trim()) activeSubagentCount++;
+    recordCompletion(start, end);
+  }
+  if (!subs.length) activeSubagentCount = Math.max(0, Math.floor(finiteNum(Number(payload.activeSubagentCount))));
+  const isRunning = mainRunning || activeSubagentCount > 0;
+  if (isRunning) {
+    completedAtMs = null;
+  } else {
+    for (const turn of turns) {
+      recordCompletion(parseTs(turn?.startedMs ?? turn?.startedAt), turn?.completedMs ?? turn?.completedAt);
+    }
+  }
+  const end = isRunning ? finiteNum(payload.sampledAtMs, Date.now()) : completedAtMs;
+  const elapsedMs = startedAtMs == null || end == null ? null : Math.max(0, end - startedAtMs);
+  return { isRunning, mainRunning, activeSubagentCount, startedAtMs, completedAtMs, elapsedMs };
+}
+
 function createRustHostBackend(options = {}) {
   const hudConfig = require("./hud-config.cjs");
   const pluginDir = path.resolve(options.pluginDir || process.env.T3_HUD_DIR || path.join(os.homedir(), ".t3", "hud-plugin"));
@@ -535,14 +582,17 @@ function createRustHostBackend(options = {}) {
     if (fallbackCwd?.threadId && fallbackCwd.threadId !== scope.threadId) return { ok: false, error: "Thread identity mismatch" };
     const binding = scope.environmentId || fallbackCwd?.environmentId;
     const identity = binding ? { threadId: scope.threadId, environmentId: binding } : {};
-    if (direct && !binding) return { repoPath: direct };
+    const unboundPath = direct && !binding;
+    if (unboundPath && fs.existsSync(direct)) return { repoPath: direct };
     try {
       const stats = await getThreadStats(binding ? identity : threadHint);
       if (stats?.remoteOnly) return stats;
-      if (stats?.ok && typeof stats.repoPath === "string" && stats.repoPath.trim()) {
+      if (stats?.ok && typeof stats.repoPath === "string" && stats.repoPath.trim() &&
+          (!unboundPath || fs.existsSync(stats.repoPath.trim()))) {
         return { repoPath: stats.repoPath.trim(), ...identity };
       }
     } catch {}
+    if (unboundPath) return { ok: false, remoteOnly: true, isRemote: true, remoteCwd: direct, error: "Remote workspace" };
     return { ok: false, error: "repoPath unavailable" };
   }
 
@@ -593,7 +643,12 @@ function createRustHostBackend(options = {}) {
       }
     }
     let promptTotal = unc + cr + cw, estimated = false;
-    if (payload.provider && payload.provider !== lastProv) {
+    const selected = String(payload.provider || "").trim().toLowerCase();
+    const previous = String(lastProv || "").trim().toLowerCase();
+    const compatible = selected === previous ||
+      (selected === "acpregistry" && previous.startsWith("acpregistry_")) ||
+      (previous === "acpregistry" && selected.startsWith("acpregistry_"));
+    if (selected && !compatible) {
       lastProv = payload.provider; lastModel = payload.model || null;
       lastPromptTotal = turnCacheRate = lastTps = null;
     }
@@ -610,6 +665,7 @@ function createRustHostBackend(options = {}) {
       projectTitle: payload.projectTitle || "", repoPath: payload.cwd || payload.repoPath || null,
       branch: payload.branch || null, provider: lastProv, model: lastModel, source: "remote-projection",
       environmentId: payload.environmentId || null, isRemote: true, isRunning: Boolean(payload.isRunning),
+      taskRuntime: remoteTaskRuntime(payload, turns),
       contextCleared: payload.contextCleared === true, contextUpdatedMs: finiteNum(payload.contextUpdatedMs, null),
       turnCount: turns.length, stepCount: pricedTurns, uncached: unc, cached: cr, cacheWrite: cw,
       input: promptTotal, output: out, reasoning: reas, usd, savedUsd: saved,

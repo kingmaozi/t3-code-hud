@@ -43,13 +43,14 @@ import {
   setComposerTopSpacing,
   updateLayoutPosition,
 } from "./layout";
-import { getHudRemoteProject, readFiberThreadProjection } from "./projection";
+import { buildProjectionPayload, fetchRemoteThreadProjection, getHudRemoteProject, readFiberThreadProjection } from "./projection";
 import { buildLocalProjectionFallback } from "./projection-fallback";
 import { clearExternalQuotaPendingTimer, invalidateAgyManualProbe, isConfirmedLocalQuotaEnv } from "./quota-external";
 import {
   __set_cachedRouter,
   __set_unsubscribeRouter,
   ensureRouterSubscription,
+  extractLastThreadIdFromHint,
   getRouteHint,
   unsubscribeRouter,
 } from "./router-hint";
@@ -163,7 +164,19 @@ export async function refreshStats(routeChanged = false): Promise<void> {
         const target = routeEnv && !/^\/?_t3_env_\//.test(hint)
           ? "/_t3_env_/" + hint.replace(/^\//, "") : hint;
         const candidate = readFiberThreadProjection(target);
-        const proj = routeEnv && candidate?.environmentId !== routeEnv ? null : candidate;
+        let proj = routeEnv && candidate?.environmentId !== routeEnv ? null : candidate;
+        const remote = routeEnv && (hudLocalQuotaEnvironmentId ? !isConfirmedLocalQuotaEnv(routeEnv) : stats?.isRemote === true);
+        if (remote && (!proj || (!proj.turns.length && !proj.contextUsage)) && typeof window.__t3HudRemoteRpc === "function") {
+          const threadId = extractLastThreadIdFromHint(target);
+          const raw = threadId && await fetchRemoteThreadProjection(routeEnv, threadId);
+          if (!isActiveHudInstance() || !isCurrentStatsSnapshot(requestId, statsRequestSeq, hint, getRouteHint())) return;
+          if (raw) {
+            const full = buildProjectionPayload(raw, routeEnv);
+            full.gitCwd = proj?.gitCwd || full.gitCwd;
+            full.repoPath = proj?.repoPath || full.repoPath;
+            proj = full;
+          }
+        }
         remotePayloadCandidate = proj;
         if (proj) {
           if (proj.isServerThread === false || (!proj.isRunning && !(proj.contextUsage && proj.contextUsage.usedTokens > 0) && Array.isArray(proj.turns) && proj.turns.length === 0)) {
@@ -176,7 +189,21 @@ export async function refreshStats(routeChanged = false): Promise<void> {
               priced = null;
             }
             if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return;
-            stats = priced && priced.ok ? priced : buildLocalProjectionFallback(proj);
+            if (priced && priced.ok) {
+              const needsRuntime = !priced.taskRuntime || (priced.taskRuntime.startedAtMs == null && priced.taskRuntime.elapsedMs == null);
+              const needsDescendants = !Array.isArray(priced.descendantChildThreadIds);
+              const fb = needsRuntime || needsDescendants ? buildLocalProjectionFallback(proj) : null;
+              stats = fb?.ok
+                ? {
+                    ...priced,
+                    taskRuntime: needsRuntime ? fb.taskRuntime : priced.taskRuntime,
+                    descendantChildThreadIds: needsDescendants ? fb.descendantChildThreadIds : priced.descendantChildThreadIds,
+                    subagents: Array.isArray(priced.subagents) && priced.subagents.length ? priced.subagents : fb.subagents,
+                  }
+                : priced;
+            } else {
+              stats = buildLocalProjectionFallback(proj);
+            }
           }
         }
       } catch {

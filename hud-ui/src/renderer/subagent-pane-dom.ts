@@ -231,6 +231,79 @@ export function findSubagentComposerShell(
   return null;
 }
 
+type PaneRecord = Record<string, unknown>;
+
+// DOM expandos can still point to the previous React tree after a commit.
+function committedPaneFiber(entry: PaneRecord): PaneRecord | null {
+  let top = entry;
+  for (let i = 0; top.return && i < 400; i++) top = top.return as PaneRecord;
+  const current = (top.stateNode as PaneRecord | undefined)?.current;
+  if (!current || current === top) return entry;
+  return top.alternate === current ? (entry.alternate as PaneRecord | undefined) || null : null;
+}
+
+export function readSidePaneSubagentProjection(
+  shell: Element, environmentId: string, childThreadId: string,
+  inspect?: (props: PaneRecord) => void,
+): PaneRecord | null {
+  const pane = shell.closest?.('[data-side-chat-pane][data-testid="side-thread-pane"]') || shell;
+  const main = document.querySelector?.("[data-chat-column]") || null;
+  const seen = new Set<PaneRecord>();
+  let result: PaneRecord | null = null;
+  const visit = (fiber: PaneRecord): boolean => {
+    const node = fiber.stateNode as Element | undefined;
+    if (node?.nodeType === 1 && (crossesSubagentBoundary(node, main) || main?.contains?.(node))) return false;
+    const props = fiber.memoizedProps as PaneRecord | undefined;
+    if (props?.popout || (props?.["data-side-chat-pane"] && props["data-side-chat-pane"] !== childThreadId)) return false;
+    if (props && inspect && (props.parentThreadId || props.thread || props.threadRef || props.subagent ||
+        props.delegatedTask || props.task || props.environmentId)) inspect(props);
+    let hook = fiber.memoizedState as PaneRecord | undefined;
+    for (let d = 0; hook && d < 40; d++, hook = hook.next as PaneRecord | undefined) {
+      const st = hook.memoizedState as PaneRecord | undefined;
+      const proj = st?.projection as PaneRecord | undefined;
+      const thread = proj?.thread as PaneRecord | undefined;
+      if (!st || !proj || thread?.id !== childThreadId) continue;
+      const envs = [st.environmentId, proj.environmentId, thread.environmentId, props?.environmentId].filter(v => v != null);
+      if (environmentId && (!envs.length || envs.some(v => v !== environmentId))) continue;
+      inspect?.(proj);
+      const items = Array.isArray(st.turnItems) ? st.turnItems : st.items;
+      if (!result || (!Array.isArray(result.providerTurns) && Array.isArray(proj.providerTurns))) {
+        result = !proj.turnItems && Array.isArray(items) ? { ...proj, turnItems: items } : proj;
+      }
+    }
+    return true;
+  };
+  const entryFor = (el: Element): PaneRecord | null => {
+    const key = Object.keys(el).find(k => k.startsWith("__reactFiber"));
+    const entry = key && (el as unknown as PaneRecord)[key];
+    return entry && typeof entry === "object" ? committedPaneFiber(entry as PaneRecord) : null;
+  };
+  const rootFiber = entryFor(pane);
+  const stack = rootFiber ? [rootFiber] : [];
+  while (stack.length && seen.size < 2000) {
+    const fiber = stack.pop()!;
+    if (seen.has(fiber)) continue;
+    seen.add(fiber);
+    if (fiber !== rootFiber && fiber.sibling) stack.push(fiber.sibling as PaneRecord);
+    if (visit(fiber) && fiber.child) stack.push(fiber.child as PaneRecord);
+    if (result && !inspect) return result;
+  }
+  // A hook may live in the component that owns the pane's host element.
+  for (let el: Element | null = shell, depth = 0; el && depth < 24; el = el.parentElement, depth++) {
+    if (crossesSubagentBoundary(el, main)) break;
+    let fiber = entryFor(el);
+    for (let i = 0; fiber && i < 80; i++, fiber = fiber.return as PaneRecord | null) {
+      const node = fiber.stateNode as Element | undefined;
+      if (node?.nodeType === 1 && pane !== shell && node !== pane && !pane.contains?.(node)) break;
+      if (seen.has(fiber) && fiber !== rootFiber) break;
+      if (!seen.has(fiber) && !visit(fiber)) break;
+      seen.add(fiber);
+    }
+    if (pane !== shell && el === pane) break;
+  }
+  return result;
+}
+
 export function resolveSubagentThreadId(
   subShell: Element | null | undefined,
   mainThreadId: string | null | undefined,
@@ -252,11 +325,12 @@ export function resolveSubagentThreadId(
   // T3 also puts ordinary side chats in this container.
   const sidePane = subShell.closest?.('[data-side-chat-pane][data-testid="side-thread-pane"]');
   const sideId = sidePane?.getAttribute?.("data-side-chat-pane");
-  if (sidePane && (!sideId || !mainNorm || !latestStats?.threadId || !hasAuthoritativeDescendants || !isKnownDescendant(sideId))) return null;
+  if (sidePane && (!sideId || !mainNorm || sameSubagentThreadId(sideId, mainNorm))) return null;
   const inExplicitSubPane = hasExplicitSubagentPaneAncestor(subShell, resolvedMainCol, SUBPANE_EXPLICIT_MARKER_SEL);
   let bestId: string | null = null;
   let bestTier = 0;
   let parentMismatch = false;
+  let sideParentMatch = false;
 
   const hasControlChars = (s: string): boolean => {
     for (let i = 0; i < s.length; i++) {
@@ -275,6 +349,17 @@ export function resolveSubagentThreadId(
       return true;
     }
     return false;
+  };
+
+  if (sideId && (sideId.trim() !== sideId || hasControlChars(sideId) || sideId === "." || sideId === ".." ||
+      sideId === "__NEW__" || sideId.startsWith("__ROUTE_"))) return null;
+  const sideEnv = sideId ? getConfirmedRemoteMainEnvId() || hudLocalQuotaEnvironmentId || "" : "";
+  const inspectSideOwner = (id: unknown, parent: unknown, env?: unknown): void => {
+    if (!sideId || id !== sideId) return;
+    if (env && sideEnv && env !== sideEnv) parentMismatch = true;
+    if (!parent) return;
+    if (sameSubagentThreadId(parent, mainNorm)) sideParentMatch = true;
+    else parentMismatch = true;
   };
 
   const consider = (raw: unknown, explicitSubKey: boolean): boolean => {
@@ -312,6 +397,14 @@ export function resolveSubagentThreadId(
     const delegatedTask = p.delegatedTask as Record<string, unknown> | undefined;
     const thread = p.thread as Record<string, unknown> | undefined;
     const threadRef = p.threadRef as Record<string, unknown> | undefined;
+    if (sideId) {
+      inspectSideOwner(p.childThreadId ?? p.threadId ?? thread?.id ?? threadRef?.threadId, p.parentThreadId, p.environmentId);
+      inspectSideOwner(thread?.id, thread?.parentThreadId, thread?.environmentId);
+      for (const child of [subagent, task, delegatedTask, threadRef]) {
+        inspectSideOwner(child?.childThreadId ?? child?.threadId, child?.parentThreadId, child?.environmentId);
+      }
+      return parentMismatch;
+    }
     const parentVals = [p.parentThreadId, subagent?.parentThreadId, task?.parentThreadId, delegatedTask?.parentThreadId, thread?.parentThreadId];
     for (const pv of parentVals) {
       if (checkParentThreadId(pv)) return true;
@@ -341,7 +434,10 @@ export function resolveSubagentThreadId(
     if (crossesSubagentBoundary(node, resolvedMainCol)) break;
     const hNode = node as HTMLElement;
     try {
-      if (checkParentThreadId(hNode.getAttribute?.("data-parent-thread-id") ?? hNode.dataset?.parentThreadId)) return null;
+      const parent = hNode.getAttribute?.("data-parent-thread-id") ?? hNode.dataset?.parentThreadId;
+      if (checkParentThreadId(parent)) return null;
+      inspectSideOwner(hNode.getAttribute?.("data-subagent-thread-id") ?? hNode.getAttribute?.("data-thread-id") ??
+        (node === sidePane ? sideId : null), parent, hNode.getAttribute?.("data-environment-id"));
       consider(hNode.getAttribute?.("data-subagent-thread-id") ?? hNode.dataset?.subagentThreadId, true);
       consider(hNode.getAttribute?.("data-thread-id") ?? hNode.dataset?.threadId, false);
     } catch {
@@ -353,7 +449,7 @@ export function resolveSubagentThreadId(
       for (const k of keys) {
         if (k.startsWith("__reactProps")) {
           if (inspectProps(rec[k])) return null;
-        } else if (k.startsWith("__reactFiber")) {
+        } else if (!sidePane && k.startsWith("__reactFiber")) {
           let cur = rec[k] as Record<string, unknown> | null | undefined;
           for (let step = 0; cur && step < 80; step++, cur = cur.return as Record<string, unknown> | null | undefined) {
             if (visitedFibers.has(cur)) break;
@@ -369,9 +465,15 @@ export function resolveSubagentThreadId(
     } catch {
       // ignore
     }
+    if (node === sidePane) break;
   }
 
-  return parentMismatch ? null : sideId || bestId;
+  if (sideId) {
+    const known = latestStats?.threadId && hasAuthoritativeDescendants && isKnownDescendant(sideId);
+    readSidePaneSubagentProjection(subShell, sideEnv, sideId, inspectProps);
+    return !parentMismatch && (known || sideParentMatch) ? sideId : null;
+  }
+  return parentMismatch ? null : bestId;
 }
 
 export function extractEnvironmentIdFromRouteHint(rawHint: unknown): string {
@@ -409,6 +511,16 @@ export function isRemoteMainSession(): boolean {
     // ignore
   }
   return false;
+}
+
+export function getConfirmedRemoteMainEnvId(): string {
+  if (!isRemoteMainSession()) return "";
+  const local = String(hudLocalQuotaEnvironmentId || "").trim().toLowerCase();
+  const route = extractEnvironmentIdFromRouteHint(getRouteHint());
+  const env = String(lastRemotePayload?.environmentId || latestStats?.environmentId || route ||
+    __fwd.readLiveT3State?.()?.environmentId || "").trim();
+  if (!env || env.toLowerCase() === local || (route && route !== env)) return "";
+  return env;
 }
 
 export function isConfirmedLocalMainSession(): boolean {
@@ -449,10 +561,10 @@ export function getMainThreadIdForSubagentGuard(): string {
   const fromStats = typeof latestStats?.threadId === "string" ? latestStats.threadId.trim() : "";
   if (fromStats && fromStats !== "__NEW__" && !fromStats.startsWith("__ROUTE_")) return fromStats;
   try {
-    const fromHint =
-      typeof extractLastThreadIdFromHint === "function" && typeof getRouteHint === "function"
-        ? extractLastThreadIdFromHint(getRouteHint())
-        : null;
+    const hint = getRouteHint();
+    const target = extractEnvironmentIdFromRouteHint(hint) && !/^\/?_t3_env_\//.test(hint)
+      ? "/_t3_env_/" + hint.replace(/^\//, "") : hint;
+    const fromHint = extractLastThreadIdFromHint(target);
     if (typeof fromHint === "string" && fromHint && fromHint !== "__NEW__" && !fromHint.startsWith("__ROUTE_")) {
       return fromHint.trim();
     }

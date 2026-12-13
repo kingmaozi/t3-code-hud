@@ -19,6 +19,7 @@ import {
   drawer,
   drawerOpen,
   gitListEl,
+  hudLocalQuotaEnvironmentId,
   lastRemotePayload,
   latestGraph,
   searchInput,
@@ -36,7 +37,10 @@ import {
   showGitStatPopover,
 } from "./git-graph";
 import { escapeHtml, hudLang, t } from "./i18n-format";
-import { getRouteHint } from "./router-hint";
+import { getHudRemoteProject, readFiberThreadProjection } from "./projection";
+import { isConfirmedLocalQuotaEnv } from "./quota-external";
+import { extractLastThreadIdFromHint, getRouteHint } from "./router-hint";
+import { extractEnvironmentIdFromRouteHint, isRemoteMainSession } from "./subagent-pane-dom";
 import type { HudGitDiffStatBucket, HudGitDiffStats, RendererCommitDetail, RendererGitGraph } from "./types";
 
 interface RemoteGitBundleCache {
@@ -88,8 +92,14 @@ export async function fetchRemoteGitBundle(
     ]);
     let branchCommits = branchResult;
     if (!toText(logRaw) && (!Array.isArray(branchResult?.commits) || !branchResult.commits.length)) {
-      const range = await rpc("review.getBranchCommits", { cwd, baseRef: "HEAD~1" });
-      if (Array.isArray(range?.commits) && range.commits.length) branchCommits = range;
+      // A linked worktree has a .git file, so the normal reflog may be unavailable.
+      for (const baseRef of ["HEAD~30", "HEAD~1"]) {
+        const range = await rpc("review.getBranchCommits", { cwd, baseRef });
+        if (Array.isArray(range?.commits) && range.commits.length) {
+          branchCommits = range;
+          break;
+        }
+      }
     }
     const bundle: Record<string, unknown> = {
       environmentId: envId,
@@ -263,23 +273,25 @@ export async function openCommitDetail(hash: string): Promise<void> {
   let res: RendererCommitDetail | null;
   const hintSnap = getRouteHint();
   const graphSnap = latestGraph;
-  const threadSnap = lastRemotePayload?.threadId || null;
+  const threadSnap = lastRemotePayload?.threadId || (graphSnap?.isRemoteGit && graphSnap.threadId) || null;
   const branchSnap = lastRemotePayload?.branch || null;
   if (graphSnap?.isRemoteGit) {
     const fb = getFallbackCwd();
     const cwd = fb?.cwd || graphSnap.repoPath || "";
-    const envId = fb?.environmentId || lastRemotePayload?.environmentId || "";
+    const envId = fb?.environmentId || graphSnap.environmentId || "";
     const entry = (graphSnap.commits || []).find((c) => c.hash === hash);
     const previewResult = await fetchRemoteCommitPreview(envId, cwd, branchSnap, threadSnap, hash);
+    const current = getFallbackCwd();
     if (
       reqSeq !== detailReqSeq ||
       selectedCommitHash !== hash ||
       !drawerOpen ||
       getRouteHint() !== hintSnap ||
-      getFallbackCwd()?.environmentId !== envId ||
-      getFallbackCwd()?.cwd !== cwd ||
-      (lastRemotePayload?.threadId || null) !== threadSnap ||
-      (lastRemotePayload?.branch || null) !== branchSnap
+      latestGraph !== graphSnap ||
+      ((fb?.environmentId || current?.environmentId) && getFallbackCwd()?.environmentId !== envId) ||
+      ((fb?.cwd || current?.cwd) && getFallbackCwd()?.cwd !== cwd) ||
+      (lastRemotePayload?.threadId || graphSnap.threadId || null) !== threadSnap ||
+      ((fb || branchSnap) && (lastRemotePayload?.branch || null) !== branchSnap)
     ) {
       return;
     }
@@ -322,7 +334,7 @@ export async function openCommitDetail(hash: string): Promise<void> {
     selectedCommitHash !== hash ||
     !drawerOpen ||
     getRouteHint() !== hintSnap ||
-    (lastRemotePayload?.threadId || null) !== threadSnap
+    (lastRemotePayload?.threadId || (latestGraph?.isRemoteGit && latestGraph.threadId) || null) !== threadSnap
   ) {
     return;
   }
@@ -735,28 +747,49 @@ export async function refreshGitGraph(force = false): Promise<void> {
   const fbSnap = getFallbackCwd();
   const branchSnap = lastRemotePayload?.branch || null;
   const threadSnap = lastRemotePayload?.threadId || null;
-  let graph = await callBackend<RendererGitGraph | null>("getGitGraph", hint, 120, fbSnap);
+  const initialRouteEnv = extractEnvironmentIdFromRouteHint(hint);
+  const localEnv = typeof hudLocalQuotaEnvironmentId === "string" ? hudLocalQuotaEnvironmentId : "";
+  const isForeignEnv = (env: string): boolean => Boolean(env && localEnv && typeof isConfirmedLocalQuotaEnv === "function" && !isConfirmedLocalQuotaEnv(env));
+  const knownRemoteEnv = isForeignEnv(fbSnap?.environmentId || "")
+    ? fbSnap!.environmentId
+    : isForeignEnv(initialRouteEnv)
+      ? initialRouteEnv
+      : typeof isRemoteMainSession === "function" && isRemoteMainSession()
+        ? fbSnap?.environmentId || initialRouteEnv
+        : "";
+  let graph = knownRemoteEnv
+    ? ({ ok: false, remoteOnly: true, environmentId: knownRemoteEnv, remoteCwd: fbSnap?.cwd || "(remote)", error: "Remote workspace" } as RendererGitGraph)
+    : await callBackend<RendererGitGraph | null>("getGitGraph", hint, 120, fbSnap);
   if (reqSeq !== gitGraphReqSeq || !drawerOpen || getRouteHint() !== hint) return;
   if (graph && !graph.ok && graph.remoteOnly) {
-    const envId = fbSnap?.environmentId || "";
-    const cwd = fbSnap?.cwd || "";
+    const routeEnv = extractEnvironmentIdFromRouteHint(hint);
+    const envId = fbSnap?.environmentId || graph.environmentId || routeEnv;
+    const target = routeEnv && !/^\/?_t3_env_\//.test(hint) ? "/_t3_env_/" + hint.replace(/^\//, "") : hint;
+    const routeThread = extractLastThreadIdFromHint(target);
+    if ((routeEnv && routeEnv !== envId) || (routeThread && threadSnap && threadSnap !== routeThread)) return;
+    const threadId = threadSnap || routeThread || "";
+    const projectedCwd = () => getHudRemoteProject({ environmentId: envId, threadId })?.projectRoot ||
+      readFiberThreadProjection(target)?.gitCwd || "";
+    const directCwd = fbSnap?.cwd || (graph.remoteCwd && graph.remoteCwd !== "(remote)" ? graph.remoteCwd : "");
+    const cwd = directCwd || projectedCwd();
     if (envId && cwd) {
       try {
-        const remote = await fetchRemoteGitBundle(envId, cwd, branchSnap, { threadId: threadSnap });
+        const remote = await fetchRemoteGitBundle(envId, cwd, branchSnap, { threadId });
+        const current = getFallbackCwd();
         if (
           reqSeq !== gitGraphReqSeq ||
           !drawerOpen ||
           getRouteHint() !== hint ||
-          getFallbackCwd()?.environmentId !== envId ||
-          getFallbackCwd()?.cwd !== cwd ||
-          (lastRemotePayload?.threadId || null) !== threadSnap ||
-          (lastRemotePayload?.branch || null) !== branchSnap
+          ((fbSnap?.environmentId || current?.environmentId) && getFallbackCwd()?.environmentId !== envId) ||
+          ((fbSnap?.cwd || current?.cwd) && current?.cwd !== cwd) ||
+          (!directCwd && !current?.cwd && projectedCwd() !== cwd) ||
+          ((threadSnap || lastRemotePayload?.threadId) && lastRemotePayload?.threadId !== threadId) ||
+          ((threadSnap || branchSnap) && (lastRemotePayload?.branch || null) !== branchSnap)
         ) {
           return;
         }
         if (remote) {
-          if (!remote.threadId && threadSnap) remote.threadId = threadSnap;
-          graph = remote;
+          graph = { ...remote, threadId: remote.threadId || threadId || null, environmentId: envId, repoPath: remote.repoPath || cwd };
         }
       } catch {
         // Keep the remoteOnly message when the relay bundle fails.

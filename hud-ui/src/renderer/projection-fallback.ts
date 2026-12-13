@@ -325,9 +325,18 @@ export function buildLocalProjectionFallback(remotePayload: ProjectionPayload | 
     const raw = out / net;
     return Number.isFinite(raw) && raw > 0 && raw <= 1500 ? Math.round(raw * 10) / 10 : null;
   })();
+  const rawSubs: ProjectionSubagentSummary[] = Array.isArray(payload.subagents) ? payload.subagents : [];
+  const validChildId = (id: unknown): id is string => {
+    if (typeof id !== "string" || !id || id !== id.trim() || id === "." || id === ".." || id === payload.threadId) return false;
+    for (let i = 0; i < id.length; i++) {
+      const code = id.charCodeAt(i);
+      if (code < 32 || code === 127 || code === 0xfffd) return false;
+    }
+    return true;
+  };
+  const descendantChildThreadIds = [...new Set(rawSubs.map(s => s?.childThreadId).filter(validChildId))];
   const localTaskRuntime = (() => {
     const mainRunning = Boolean(payload.isRunning);
-    const rawSubs: ProjectionSubagentSummary[] = Array.isArray(payload.subagents) ? payload.subagents : [];
     const parseTs = (v: unknown): number | null => {
       if (v == null || v === "") return null;
       if (typeof v === "number") return Number.isFinite(v) ? v : null;
@@ -397,6 +406,9 @@ export function buildLocalProjectionFallback(remotePayload: ProjectionPayload | 
   return {
     ok: true,
     telemetrySource: "remote-projection",
+    environmentId: payload.environmentId,
+    subagents: rawSubs,
+    descendantChildThreadIds,
     isRemote: true,
     threadId: String(payload.threadId || ""),
     projectId: null,

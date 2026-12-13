@@ -112,7 +112,7 @@ export interface RendererThreadStats extends Omit<HudThreadStatsResponse,
   projectTitle?: string | null;
   source?: string;
   context?: HudThreadStatsResponse["context"];
-  subagents?: HudThreadStatsResponse["subagents"];
+  subagents?: HudThreadStatsResponse["subagents"] | ProjectionSubagentSummary[];
   taskRuntime?: RendererTaskRuntime | null;
   tokens: RendererTokenUsage;
   speed: Partial<HudSpeedMetrics> & Pick<HudSpeedMetrics, "tokPerSec" | "byModel" | "lastDecodeTps" | "currentTurnEstimateTps" | "e2eTokPerSec" | "durationSec">;
@@ -154,6 +154,7 @@ export type StatsSnapshot =
     };
 
 export interface RendererGitGraph extends HudGitGraphResponse {
+  environmentId?: string;
   isRemoteGit?: boolean;
   remoteOnly?: boolean;
   remoteCwd?: string;

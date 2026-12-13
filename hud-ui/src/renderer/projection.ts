@@ -424,7 +424,7 @@ export function buildProjectionPayload(
   const rawSubagents = Array.isArray(p.subagents) ? (p.subagents as Rec[]) : [];
   const subagents = rawSubagents.map((s) => {
     const rawSubRunId = s?.runId ?? s?.run_id ?? null;
-    const childThreadId = s?.childThreadId ?? s?.child_thread_id;
+    const childThreadId = s?.childThreadId ?? s?.child_thread_id ?? s?.threadId;
     return {
       childThreadId: typeof childThreadId === "string" ? childThreadId : null,
       runId: rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null,
@@ -622,7 +622,7 @@ export function readFiberThreadProjection(expectedThreadId?: string): Projection
       try {
         let h = f.memoizedState as Rec | null | undefined;
         let d = 0;
-        while (h && d < 10) {
+        while (h && d < 40) {
           const st = h.memoizedState as Rec | null | undefined;
           const proj = st?.projection as Rec | undefined;
           if (st && typeof st === "object" && proj && Array.isArray(proj.providerTurns)) {
@@ -681,6 +681,22 @@ export function readFiberThreadProjection(expectedThreadId?: string): Projection
     };
   }
   return null;
+}
+
+export async function fetchRemoteThreadProjection(environmentId: string, threadId: string): Promise<Rec | null> {
+  if (!environmentId || !threadId || threadId === "__NEW__" || threadId.startsWith("__ROUTE_") ||
+      typeof window.__t3HudRemoteRpc !== "function") return null;
+  try {
+    const result = await window.__t3HudRemoteRpc(environmentId, "orchestration.getThreadProjection", { threadId }, 4500);
+    const projection = result?.ok ? result.value : null;
+    const thread = projection?.thread as Rec | undefined;
+    if (!projection || thread?.id !== threadId ||
+        (thread.environmentId != null && thread.environmentId !== environmentId) ||
+        (projection.environmentId != null && projection.environmentId !== environmentId)) return null;
+    return projection;
+  } catch {
+    return null;
+  }
 }
 
 export function getHudRemoteProject(
