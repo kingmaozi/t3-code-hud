@@ -147,6 +147,10 @@ export interface TaskRuntimeState {
   elapsedMs: number | null;
 }
 
+/**
+ * @deprecated Inline sidebar preview was removed; artifacts open in the T3 native side panel.
+ * Kept for DrawerState shape compatibility only and is always null.
+ */
 export interface DockPreviewState {
   readonly name: string;
   readonly content: string;
@@ -165,6 +169,7 @@ export interface DrawerState {
   artifactMenuIndex: number | null;
   artifactApps: Record<string, HudArtifactListAppsResponse>;
   artifactMenuLoading: boolean;
+  /** @deprecated Inline sidebar preview was removed; kept for state-shape compatibility and is always null. */
   dockPreview: DockPreviewState | null;
   hubSettingsOpen: boolean;
   hubSettingsTab: string;
@@ -544,6 +549,7 @@ export interface DrawerRuntime {
   readonly projectContextReady: () => boolean;
   readonly projectWriteReady: (scope?: string) => boolean;
   readonly routeHint: () => string;
+  readonly routeEnvironmentId: () => string;
   readonly routeKey: () => string;
   readonly currentThreadId: () => string;
   readonly contextIdentityToken: () => string;

@@ -799,6 +799,8 @@ fn board_discovers_scoped_changes_and_previews_only_listed_workspace_files() -> 
         ".git/private.md",
         "remove.md",
         "run.sh",
+        "app.rs",
+        "index.ts",
     ] {
         fs::write(root.join(name), "content")?;
     }
@@ -814,6 +816,8 @@ fn board_discovers_scoped_changes_and_previews_only_listed_workspace_files() -> 
         ("child", "filePath", "child.txt".into(), 2),
         ("child", "path", "./result.MD".into(), 3),
         ("main", "fileName", "run.sh".into(), 4),
+        ("main", "fileName", "app.rs".into(), 4),
+        ("child", "fileName", "index.ts".into(), 4),
         ("unrelated", "path", "unlisted.md".into(), 5),
         ("main", "path", "remove.md".into(), 5),
         ("main", "path", ".git/private.md".into(), 5),
@@ -822,13 +826,13 @@ fn board_discovers_scoped_changes_and_previews_only_listed_workspace_files() -> 
         ("main", "path", "link.md".into(), 5),
         ("main", "path", "dir-link/outside.md".into(), 5),
         ("child", "path", ".git/../unlisted.md".into(), 5),
-        ("child", "path", "folder".into(), 5),
+        ("child", "path", "folder.md".into(), 5),
     ] {
         conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 'file_change', ?2, 0, ?3)",
             [thread, &format!("2026-12-0{day}T00:00:00Z"), &serde_json::json!({(field): path}).to_string()])
             .map_err(|e| T3Error::Sqlite(e.to_string()))?;
     }
-    fs::create_dir(root.join("folder"))?;
+    fs::create_dir(root.join("folder.md"))?;
     fs::remove_file(root.join("remove.md"))?;
     conn.execute_batch("INSERT INTO orchestration_v2_projection_turn_items VALUES ('main','file_change','2026-12-06',0,'{bad');")
         .map_err(|e| T3Error::Sqlite(e.to_string()))?;
@@ -847,9 +851,15 @@ fn board_discovers_scoped_changes_and_previews_only_listed_workspace_files() -> 
                 .iter()
                 .map(|a| a.name.as_str())
                 .collect::<Vec<_>>(),
-            ["run.sh", "result.MD", "child.txt"]
+            ["result.MD", "child.txt"]
         );
-        let report = &snap.artifacts[1];
+        assert!(
+            !snap
+                .artifacts
+                .iter()
+                .any(|item| matches!(item.name.as_str(), "run.sh" | "app.rs" | "index.ts"))
+        );
+        let report = &snap.artifacts[0];
         assert_eq!(report.updated_at, "2026-12-03T00:00:00Z");
         assert_eq!(report.ext, ".md");
         assert_eq!(report.size_bytes, Some(7));
@@ -893,13 +903,115 @@ fn board_discovers_scoped_changes_and_previews_only_listed_workspace_files() -> 
         project_root: project.to_string(),
         operation: ArtifactOperation::OpenDefault,
     };
-    assert_eq!(svc.open_default(&req)?.kind, "safe-degraded");
+    assert!(matches!(
+        svc.open_artifact(&req, None, false),
+        Err(T3Error::InvalidProjectScope(_))
+    ));
+    assert!(svc.open_default(&req).is_err());
     assert!(svc.open_with(&req, None, true).is_err());
+    assert!(mock.calls().is_empty());
+    // Even with independent access to the file, the executable guard must still apply.
+    let trusted = ArtifactAccessService::new(&dir.0, vec![root]).with_opener(mock.clone());
+    assert_eq!(
+        trusted.open_artifact(&req, None, false)?["kind"],
+        "safe-degraded"
+    );
+    assert!(trusted.open_with(&req, None, true).is_err());
     assert!(!mock.calls().iter().any(|call| matches!(
         call,
         crate::artifact_open::MockArtifactOpenerCall::OpenDefault { .. }
             | crate::artifact_open::MockArtifactOpenerCall::ChooseApp
     )));
+    Ok(())
+}
+
+#[test]
+fn workspace_deliverables_follow_the_latest_productive_human_turn() -> T3Result<()> {
+    let dir = TempDir::new("deliverable-turns")?;
+    let (board, conn, root) = deliverables_fixture(&dir)?;
+    let query = BoardQuery {
+        thread_id: Some("main".into()),
+        ..Default::default()
+    };
+    conn.execute_batch(r#"
+        CREATE TABLE orchestration_v2_projection_messages(
+            thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT
+        ) STRICT;
+        INSERT INTO orchestration_v2_projection_messages VALUES
+            ('main','user','2026-12-01T10:00:00Z','{}'),
+            ('main','user','2026-12-01T11:00:00Z','{"createdBy":"user","delegatedCompletion":false}'),
+            ('main','user','2026-12-01T12:00:00Z','{"delegatedCompletion":null}'),
+            ('main','user','2026-12-01T11:02:00Z','{"createdBy":"agent"}'),
+            ('main','user','2026-12-01T11:03:00Z','{"delegatedCompletion":true}'),
+            ('main','user','2026-12-01T11:04:00Z','{"text":"  Delegated task completed"}'),
+            ('main','assistant','2026-12-01T11:05:00Z','{}'),
+            ('child','user','2026-12-01T11:06:00Z','{}');
+    "#).map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    let change = |thread: &str, name: &str, time: &str| -> T3Result<()> {
+        fs::write(root.join(name), "content")?;
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items
+             VALUES (?1, 'file_change', ?2, 0, json_object('fileName', ?3))",
+            [thread, &format!("2026-12-01T{time}Z"), name],
+        )
+        .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+        Ok(())
+    };
+    let names = || -> T3Result<Vec<String>> {
+        Ok(board
+            .board_get(&query)?
+            .artifacts
+            .into_iter()
+            .map(|a| a.name)
+            .collect())
+    };
+    change("main", "old-report.md", "10:01:00")?;
+    assert_eq!(names()?, ["old-report.md"]);
+    change("main", "latest-report.md", "11:00:00")?;
+    change("child", "chart.png", "11:07:00")?;
+    change("main", "code.rs", "11:08:00")?;
+    assert_eq!(names()?, ["chart.png", "latest-report.md"]);
+    change("main", "config.json", "12:00:01")?;
+    change("main", "deleted.md", "12:00:02")?;
+    fs::remove_file(root.join("deleted.md"))?;
+    assert_eq!(names()?, ["chart.png", "latest-report.md"]);
+    change("main", "final.pdf", "12:00:03")?;
+    assert_eq!(names()?, ["final.pdf"]);
+    Ok(())
+}
+
+#[test]
+fn workspace_turn_limit_counts_only_human_prompts_with_epoch_times() -> T3Result<()> {
+    let dir = TempDir::new("deliverable-turn-limit")?;
+    let (board, conn, root) = deliverables_fixture(&dir)?;
+    let query = BoardQuery {
+        thread_id: Some("main".into()),
+        ..Default::default()
+    };
+    fs::write(root.join("old.md"), "report")?;
+    conn.execute_batch(
+        r#"
+        CREATE TABLE orchestration_v2_projection_messages(
+            thread_id TEXT, role TEXT, created_at INTEGER, payload_json TEXT
+        ) STRICT;
+        WITH RECURSIVE prompts(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM prompts WHERE i<39)
+        INSERT INTO orchestration_v2_projection_messages
+        SELECT 'main', 'user', 1800000000000 + i * 60000,
+               CASE WHEN i<20 THEN '{}' ELSE '{"createdBy":"agent"}' END FROM prompts;
+        INSERT INTO orchestration_v2_projection_turn_items
+        VALUES ('main','file_change','1800000000001',0,'{"path":"old.md"}');
+    "#,
+    )
+    .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    let snap = board.board_get(&query)?;
+    assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(snap.artifacts[0].name, "old.md");
+    conn.execute_batch(
+        "INSERT INTO orchestration_v2_projection_messages
+         VALUES ('main','user',1800002400000,'{}')",
+    )
+    .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    assert!(board.board_get(&query)?.artifacts.is_empty());
     Ok(())
 }
 
@@ -925,9 +1037,9 @@ fn workspace_history_is_bounded_and_missing_projections_are_empty() -> T3Result<
         fs::write(root.join(format!("{n}.md")), "recent")?;
     }
     let snap = board.board_get(&query)?;
-    assert_eq!(snap.artifacts.len(), 60);
+    assert_eq!(snap.artifacts.len(), 15);
     assert_eq!(snap.artifacts[0].name, "300.md");
-    assert_eq!(snap.artifacts[59].name, "241.md");
+    assert_eq!(snap.artifacts[14].name, "286.md");
     conn.execute_batch("DROP TABLE orchestration_v2_projection_subagents")
         .map_err(|e| T3Error::Sqlite(e.to_string()))?;
     assert!(board.board_get(&query)?.artifacts.is_empty());

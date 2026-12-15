@@ -19,6 +19,7 @@ const MANIFEST_LIMIT: usize = 256 * 1024;
 const ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
 const EXPANDED_LIMIT: u64 = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
+const PAX_LIMIT: u64 = 64 * 1024;
 
 pub(crate) const CONFIG_FIELDS: [(&str, &str); 4] = [
     ("updateFeedUrl", "T3_HUB_UPDATE_FEED_URL"),
@@ -365,6 +366,8 @@ fn extract(bytes: &[u8], guard: &SafePathGuard, version: &str) -> Result<()> {
     let mut input = GzDecoder::new(bytes).take(EXPANDED_LIMIT + 1);
     let mut archive = tar::Archive::new(&mut input);
     let mut seen = HashSet::new();
+    let expected_root = format!("t3-hub-v{version}-{}", platform());
+    let mut prefixed = None;
     for (index, entry) in archive.entries().map_err(invalid)?.raw(true).enumerate() {
         let mut entry = entry.map_err(invalid)?;
         let kind = entry.header().entry_type();
@@ -381,7 +384,30 @@ fn extract(bytes: &[u8], guard: &SafePathGuard, version: &str) -> Result<()> {
         {
             return Err(UpdateFailure::invalid());
         }
+        if kind.is_pax_local_extensions() || kind.is_pax_global_extensions() {
+            if entry.size() > PAX_LIMIT {
+                return Err(UpdateFailure::invalid());
+            }
+            let mut metadata = Vec::new();
+            entry.read_to_end(&mut metadata).map_err(invalid)?;
+            // The byte sequence "path=" also catches "linkpath=" without decoding values.
+            if metadata.len() as u64 != entry.size()
+                || metadata.windows(b"path=".len()).any(|key| key == b"path=")
+            {
+                return Err(UpdateFailure::invalid());
+            }
+            continue;
+        }
         let relative = path.strip_prefix(".").unwrap_or(&path);
+        if relative.as_os_str().is_empty() && kind.is_dir() && entry.size() == 0 {
+            continue;
+        }
+        let stripped = relative.strip_prefix(&expected_root);
+        let has_prefix = stripped.is_ok();
+        if *prefixed.get_or_insert(has_prefix) != has_prefix {
+            return Err(UpdateFailure::invalid());
+        }
+        let relative = stripped.unwrap_or(relative);
         if kind.is_dir() && entry.size() == 0 {
             if !relative.as_os_str().is_empty() {
                 SafePathGuard::open_or_create_dir_no_follow(&guard.anchor().join(relative))
@@ -424,8 +450,13 @@ fn extract(bytes: &[u8], guard: &SafePathGuard, version: &str) -> Result<()> {
     if input.limit() == 0 || !input.into_inner().into_inner().is_empty() {
         return Err(UpdateFailure::invalid());
     }
+    let manifest = match fs::symlink_metadata(guard.anchor().join("hud-release.json")) {
+        Ok(_) => "hud-release.json",
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "package.json",
+        Err(_) => return Err(UpdateFailure::invalid()),
+    };
     let meta = guard
-        .read_regular_limited("hud-release.json", 64 * 1024)
+        .read_regular_limited(manifest, 64 * 1024)
         .map_err(invalid)?;
     let stamp: Value = serde_json::from_slice(&meta).map_err(invalid)?;
     if stamp["version"] != version
@@ -844,6 +875,130 @@ mod tests {
             tar.append(&header, std::io::empty())?;
         }
         Ok(tar.into_inner()?.finish()?)
+    }
+
+    fn release_archive(
+        package_version: &str,
+        extra: (&str, tar::EntryType, &[u8]),
+    ) -> T3Result<Vec<u8>> {
+        use tar::EntryType::{Directory, Regular};
+        let root = format!("t3-hub-v2.0.0-{}", platform());
+        let package = json!({"version": package_version}).to_string();
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        for (name, kind, content) in [
+            (root.as_str(), Directory, &[][..]),
+            extra,
+            (&format!("{root}/package.json"), Regular, package.as_bytes()),
+            (
+                &format!("{root}/scripts/upgrade-hud.cjs"),
+                Regular,
+                b"// offline",
+            ),
+        ] {
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o755);
+            header.set_size(content.len() as u64);
+            header.set_entry_type(kind);
+            tar.append_data(&mut header, name, content)?;
+        }
+        Ok(tar.into_inner()?.finish()?)
+    }
+
+    fn assert_release_staged(f: &Fixture, bytes: &[u8]) -> T3Result<()> {
+        let feed = Feed::read(&f.plugin)?.ok_or_else(UpdateFailure::invalid)?;
+        let hub = f.root.join("hub");
+        let result = feed.stage(
+            &hub,
+            bytes,
+            &sha256_hex(bytes),
+            "2.0.0",
+            "1.0.0".into(),
+            None,
+        )?;
+        assert_eq!(result.status.as_deref(), Some("staged"));
+        let staged = hub.join("staged/v2.0.0");
+        assert_eq!(
+            fs::read(staged.join("scripts/upgrade-hud.cjs"))?,
+            b"// offline"
+        );
+        assert!(staged.join("package.json").is_file());
+        assert!(!staged.join("hud-release.json").exists());
+        assert_eq!(fs::read_dir(staged)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn prefixed_release_with_pax_times_stages_at_version_root() -> T3Result<()> {
+        for kind in [tar::EntryType::XHeader, tar::EntryType::XGlobalHeader] {
+            let bytes = release_archive(
+                "2.0.0",
+                ("PaxHeader", kind, b"30 mtime=1700000000.123456789\n"),
+            )?;
+            assert_release_staged(&Fixture::new()?, &bytes)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_tar_release_stages_at_version_root() -> T3Result<()> {
+        let f = Fixture::new()?;
+        let name = format!("t3-hub-v2.0.0-{}", platform());
+        let root = f.root.join(&name);
+        fs::create_dir_all(root.join("scripts"))?;
+        fs::write(root.join("package.json"), br#"{"version":"2.0.0"}"#)?;
+        fs::write(root.join("scripts/upgrade-hud.cjs"), "// offline")?;
+        let output = Command::new("/usr/bin/tar")
+            .current_dir(&f.root)
+            .env("COPYFILE_DISABLE", "1")
+            .args(["-czf", "release.tar.gz", &name])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_release_staged(&f, &fs::read(f.root.join("release.tar.gz"))?)
+    }
+
+    #[test]
+    fn prefixed_release_rejects_overrides_links_mixed_layouts_and_wrong_versions() -> T3Result<()> {
+        use tar::EntryType::*;
+        let f = Fixture::new()?;
+        let feed = Feed::read(&f.plugin)?.ok_or_else(UpdateFailure::invalid)?;
+        let hub = f.root.join("hub");
+        let root = format!("t3-hub-v2.0.0-{}", platform());
+        let oversized = vec![b' '; 64 * 1024 + 1];
+        for (version, extra) in [
+            ("2.0.0", ("PaxHeader", XHeader, &b"18 path=../escape\n"[..])),
+            (
+                "2.0.0",
+                ("PaxHeader", XGlobalHeader, b"22 linkpath=../escape\n"),
+            ),
+            ("2.0.0", ("PaxHeader", XHeader, &oversized)),
+            ("2.0.0", (&format!("{root}/link"), Symlink, b"")),
+            ("2.0.0", ("flat.txt", Regular, b"flat")),
+            (
+                "2.0.0",
+                (
+                    &format!("{root}/hud-release.json"),
+                    Regular,
+                    br#"{"version":"1.0.0"}"#,
+                ),
+            ),
+            ("2.0.1", (&format!("{root}/README"), Regular, b"readme")),
+        ] {
+            let bytes = release_archive(version, extra)?;
+            let result = feed.stage(&hub, &bytes, "", "2.0.0", "1.0.0".into(), None);
+            assert_eq!(
+                result.err().map(|e| e.code),
+                Some(UpdateErrorCode::UpdateInvalid),
+                "{}",
+                extra.0
+            );
+            assert_eq!(fs::read_dir(hub.join("staged"))?.count(), 0);
+        }
+        Ok(())
     }
 
     #[test]

@@ -3113,8 +3113,22 @@ test("artifact dock anchors after the last visible OUTER details block, never in
   ui.destroy();
 });
 
+function artifactAppsResponse(path, apps = []) {
+  return { ok: true, kind: "apps", path, apps };
+}
+
+function attachSidePanel(anchor, cwd, openMention) {
+  const value = { cwd, openMention, openFile() {}, openPullRequest() {} };
+  anchor["__reactFiber$test"] = {
+    memoizedProps: {},
+    return: { memoizedProps: { value }, return: null },
+  };
+  return value;
+}
+
 function artifactDockRequests(t) {
   const anchor = node();
+  anchor.setAttribute("data-thread-details-block-id", "activity");
   node().appendChild(anchor);
   const requests = [];
   const rpc = (action, payload) => {
@@ -3156,14 +3170,14 @@ function artifactDockRequests(t) {
   setupScope("thread-a");
   ui.renderArtifactDock();
   assert.match(ui.artifactDock.innerHTML, />a\.md</);
-  return { ui, anchor, toast, click, setLocation, setupScope, flush: () => new Promise((resolve) => setImmediate(resolve)) };
+  return { ui, anchor, toast, requests, click, setLocation, setupScope, flush: () => new Promise((resolve) => setImmediate(resolve)) };
 }
 
-test("artifact dock clears hidden preview DOM when the native details anchor disappears", (t) => {
+test("artifact dock never renders legacy inline preview DOM and clears DOM when the native details anchor disappears", (t) => {
   const { ui, anchor } = artifactDockRequests(t);
   ui.state.dockPreview = { name: "old.md", content: "OLD PREVIEW" };
   ui.renderArtifactDock();
-  assert.match(ui.artifactDock.innerHTML, /OLD PREVIEW/);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview|OLD PREVIEW/);
   anchor.hidden = true;
   ui.renderArtifactDock();
   assert.equal(ui.artifactDock.hidden, true);
@@ -3172,43 +3186,63 @@ test("artifact dock clears hidden preview DOM when the native details anchor dis
   ui.renderArtifactDock();
   assert.equal(ui.artifactDock.hidden, false);
   assert.match(ui.artifactDock.innerHTML, />a\.md</);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview|OLD PREVIEW/);
 });
 
-test("artifact dock drops preview and apps after a location-only switch before checkRoute", async (t) => {
-  const { ui, toast, click, setLocation, flush } = artifactDockRequests(t);
-  const preview = click("dock-preview-artifact");
+test("artifact dock drops preview fallback and apps after a location-only switch before checkRoute", async (t) => {
+  const { ui, toast, requests, click, setLocation, flush } = artifactDockRequests(t);
+  const previewVerify = click("dock-preview-artifact");
+  assert.equal(previewVerify.action, "artifact:listApps");
+  assert.equal(previewVerify.payload.path, "/proj/out/a.md");
+  previewVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  const preview = requests[1];
   const apps = click("dock-toggle-menu");
-  assert.equal(preview.action, "board:openArtifact");
-  assert.equal(preview.payload.operation, "preview");
+  assert.equal(preview.action, "artifact:openDefault");
+  assert.equal(preview.payload.path, "/proj/out/a.md");
   assert.equal(apps.action, "artifact:listApps");
   setLocation("thread-b");
   assert.equal(ui.currentThreadId(), "thread-b");
   assert.equal(ui.state.threadId, "thread-a");
-  preview.resolve({ kind: "markdown", name: "a.md", content: "STALE PREVIEW" });
-  apps.resolve({ apps: [{ name: "StaleApp", path: "/Applications/Stale.app" }] });
+  preview.resolve({ kind: "opened" });
+  apps.resolve(artifactAppsResponse("/proj/out/a.md", [{ name: "StaleApp", path: "/Applications/Stale.app" }]));
   await flush();
   assert.equal(ui.state.threadId, "thread-a");
   assert.deepEqual(
     { preview: ui.state.dockPreview, apps: { ...ui.state.artifactApps } },
     { preview: null, apps: {} },
   );
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview/);
   assert.equal(toast.hidden, true);
 });
 
 test("artifact dock drops replies when the board context no longer matches the same route", async (t) => {
-  const { ui, click, flush } = artifactDockRequests(t);
-  const preview = click("dock-preview-artifact");
+  const { ui, toast, requests, click, flush } = artifactDockRequests(t);
+  const previewVerify = click("dock-preview-artifact");
+  assert.equal(previewVerify.action, "artifact:listApps");
+  assert.equal(previewVerify.payload.path, "/proj/out/a.md");
+  previewVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  const preview = requests[1];
+  assert.equal(preview.action, "artifact:openDefault");
+  assert.equal(preview.payload.path, "/proj/out/a.md");
   ui.state.context.threadId = "thread-b";
   assert.equal(ui.currentThreadId(), ui.state.threadId);
   assert.equal(ui.boardMismatch(), true);
-  preview.resolve({ kind: "markdown", name: "a.md", content: "WRONG BOARD" });
+  preview.resolve({ kind: "opened" });
   await flush();
   assert.equal(ui.state.dockPreview, null);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview/);
+  assert.equal(toast.hidden, true);
 });
 
 test("artifact dock suppresses open errors after a location-only switch before checkRoute", async (t) => {
-  const { ui, toast, click, setLocation, flush } = artifactDockRequests(t);
-  const open = click("dock-open-default");
+  const { ui, toast, requests, click, setLocation, flush } = artifactDockRequests(t);
+  const openVerify = click("dock-open-default");
+  assert.equal(openVerify.action, "artifact:listApps");
+  openVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  const open = requests[1];
   assert.equal(open.action, "artifact:openDefault");
   setLocation("thread-b");
   open.reject(new Error("THREAD A OPEN ERROR"));
@@ -3219,34 +3253,76 @@ test("artifact dock suppresses open errors after a location-only switch before c
 });
 
 test("artifact dock keeps independent requests active and reports current errors", async (t) => {
-  const { ui, toast, click, flush } = artifactDockRequests(t);
-  const preview = click("dock-preview-artifact");
+  const { ui, toast, requests, click, flush } = artifactDockRequests(t);
+  const previewVerify = click("dock-preview-artifact");
   assert.equal(click("dock-preview-artifact"), undefined, "busy must coalesce duplicate clicks");
-  const open = click("dock-open-default");
+  const openVerify = click("dock-open-default");
   const apps = click("dock-toggle-menu");
-  apps.resolve({ apps: [] });
-  preview.resolve({ kind: "markdown", name: "a.md", content: "CURRENT" });
+  assert.equal(previewVerify.action, "artifact:listApps");
+  assert.equal(openVerify.action, "artifact:listApps");
+  apps.resolve(artifactAppsResponse("/proj/out/a.md"));
+  previewVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  openVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  const preview = requests[3];
+  const open = requests[4];
+  assert.equal(preview.action, "artifact:openDefault");
+  assert.equal(open.action, "artifact:openDefault");
+  preview.resolve({ kind: "opened" });
   open.reject(new Error("CURRENT OPEN ERROR"));
   await flush();
-  assert.equal(ui.state.dockPreview.content, "CURRENT");
-  assert.deepEqual(ui.state.artifactApps["/proj/out/a.md"], { apps: [] });
+  assert.equal(ui.state.dockPreview, null);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview/);
+  assert.deepEqual(ui.state.artifactApps["/proj/out/a.md"], artifactAppsResponse("/proj/out/a.md"));
   assert.equal(toast.hidden, false);
   assert.match(toast.innerHTML, /CURRENT OPEN ERROR/);
 });
 
-test("artifact dock keeps the latest preview when same-thread responses arrive in reverse order", async (t) => {
-  const { ui, click, flush } = artifactDockRequests(t);
-  const first = click("dock-preview-artifact", 0);
-  const second = click("dock-preview-artifact", 1);
-  assert.equal(first.payload.path, "/proj/out/a.md");
-  assert.equal(second.payload.path, "/proj/out/b.md");
-  second.resolve({ kind: "markdown", name: "b.md", content: "NEW" });
+test("artifact dock keeps the latest preview lane request when same-thread responses arrive out of order", async (t) => {
+  const { ui, toast, requests, click, flush } = artifactDockRequests(t);
+  const firstVerify = click("dock-preview-artifact", 0);
+  assert.equal(firstVerify.action, "artifact:listApps");
+  assert.equal(firstVerify.payload.path, "/proj/out/a.md");
+  firstVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
   await flush();
-  assert.equal(ui.state.dockPreview.name, "b.md");
-  first.resolve({ kind: "markdown", name: "a.md", content: "OLD" });
+  const firstOpen = requests[1];
+  assert.equal(firstOpen.action, "artifact:openDefault");
+  assert.equal(firstOpen.payload.path, "/proj/out/a.md");
+  const secondVerify = click("dock-preview-artifact", 1);
+  assert.equal(secondVerify.action, "artifact:listApps");
+  assert.equal(secondVerify.payload.path, "/proj/out/b.md");
+  secondVerify.resolve(artifactAppsResponse("/proj/out/b.md"));
   await flush();
-  assert.equal(ui.state.dockPreview.name, "b.md");
-  assert.match(ui.artifactDock.innerHTML, /<pre>NEW<\/pre>/);
+  const secondOpen = requests[3];
+  assert.equal(secondOpen.action, "artifact:openDefault");
+  assert.equal(secondOpen.payload.path, "/proj/out/b.md");
+  secondOpen.resolve({ kind: "safe-degraded", openedWith: "LatestApp" });
+  await flush();
+  assert.equal(toast.hidden, false, "latest preview lane reply must toast");
+  assert.match(toast.innerHTML, /LatestApp/);
+  firstOpen.resolve({ kind: "safe-degraded", openedWith: "StaleApp" });
+  await flush();
+  assert.match(toast.innerHTML, /LatestApp/, "stale preview lane reply arriving after latest must not overwrite latest toast");
+  assert.doesNotMatch(toast.innerHTML, /StaleApp/);
+  assert.equal(ui.state.dockPreview, null);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview/);
+
+  toast.hidden = true;
+  toast.innerHTML = "";
+  const thirdVerify = click("dock-preview-artifact", 0);
+  const fourthVerify = click("dock-preview-artifact", 1);
+  fourthVerify.resolve(artifactAppsResponse("/proj/out/b.md"));
+  await flush();
+  const fourthOpen = requests.at(-1);
+  assert.equal(fourthOpen.action, "artifact:openDefault");
+  fourthOpen.resolve({ kind: "safe-degraded", openedWith: "LatestAfterError" });
+  await flush();
+  assert.equal(toast.hidden, false);
+  assert.match(toast.innerHTML, /LatestAfterError/);
+  thirdVerify.reject(new Error("STALE PREVIEW ERROR"));
+  await flush();
+  assert.match(toast.innerHTML, /LatestAfterError/, "stale preview lane error arriving after latest must not overwrite latest toast");
+  assert.doesNotMatch(toast.innerHTML, /STALE PREVIEW ERROR/);
 });
 
 test("artifact dock keeps the latest apps after reopening the same menu and receiving reversed replies", async (t) => {
@@ -3256,12 +3332,12 @@ test("artifact dock keeps the latest apps after reopening the same menu and rece
   assert.equal(ui.state.artifactMenuIndex, null);
   const second = click("dock-toggle-menu");
   assert.equal(ui.state.artifactMenuLoading, true);
-  const latest = { apps: [{ name: "LatestApp", path: "/Applications/Latest.app" }] };
+  const latest = artifactAppsResponse("/proj/out/a.md", [{ name: "LatestApp", path: "/Applications/Latest.app" }]);
   second.resolve(latest);
   await flush();
   assert.equal(ui.state.artifactMenuLoading, false);
   assert.equal(ui.state.artifactApps["/proj/out/a.md"], latest);
-  first.resolve({ apps: [{ name: "StaleApp", path: "/Applications/Stale.app" }] });
+  first.resolve(artifactAppsResponse("/proj/out/a.md", [{ name: "StaleApp", path: "/Applications/Stale.app" }]));
   await flush();
   assert.equal(ui.state.artifactMenuLoading, false);
   assert.equal(ui.state.artifactApps["/proj/out/a.md"], latest);
@@ -3273,18 +3349,18 @@ test("artifact dock does not end a reopened menu's loading state on an older res
   const first = click("dock-toggle-menu");
   click("dock-toggle-menu");
   const second = click("dock-toggle-menu");
-  first.resolve({ apps: [] });
+  first.resolve(artifactAppsResponse("/proj/out/a.md"));
   await flush();
   assert.equal(ui.state.artifactMenuLoading, true);
   assert.deepEqual({ ...ui.state.artifactApps }, {});
-  second.resolve({ apps: [] });
+  second.resolve(artifactAppsResponse("/proj/out/a.md"));
   await flush();
   assert.equal(ui.state.artifactMenuLoading, false);
 });
 
 test("artifact dock ignores an older open-with completion while another menu is loading", async (t) => {
   const { ui, toast, click, flush } = artifactDockRequests(t);
-  click("dock-toggle-menu", 0).resolve({ apps: [] });
+  click("dock-toggle-menu", 0).resolve(artifactAppsResponse("/proj/out/a.md"));
   await flush();
   const open = click("dock-choose-app", 0);
   assert.equal(open.action, "artifact:openWith");
@@ -3294,7 +3370,7 @@ test("artifact dock ignores an older open-with completion while another menu is 
   assert.equal(ui.state.artifactMenuIndex, 1);
   assert.equal(ui.state.artifactMenuLoading, true);
   assert.equal(toast.hidden, true);
-  second.resolve({ apps: [] });
+  second.resolve(artifactAppsResponse("/proj/out/b.md"));
   await flush();
   assert.equal(ui.state.artifactMenuLoading, false);
 });
@@ -3305,7 +3381,7 @@ test("artifact dock stops loading when choosing an app supersedes a pending list
   assert.equal(ui.state.artifactMenuLoading, true);
   const open = click("dock-choose-app");
   open.reject(new Error("CHOOSER ERROR"));
-  list.resolve({ apps: [{ name: "StaleApp", path: "/Applications/Stale.app" }] });
+  list.resolve(artifactAppsResponse("/proj/out/a.md", [{ name: "StaleApp", path: "/Applications/Stale.app" }]));
   await flush();
   assert.match(toast.innerHTML, /CHOOSER ERROR/);
   assert.equal(ui.state.artifactMenuIndex, 0);
@@ -3315,7 +3391,7 @@ test("artifact dock stops loading when choosing an app supersedes a pending list
 });
 
 test("artifact dock clears scope state on thread switch and drops stale preview/menu responses", async (t) => {
-  const { ui, click, setLocation, setupScope, flush } = artifactDockRequests(t);
+  const { ui, toast, requests, click, setLocation, setupScope, flush } = artifactDockRequests(t);
   const switchThread = (threadId) => {
     setLocation(threadId);
     ui.syncThread();
@@ -3323,11 +3399,16 @@ test("artifact dock clears scope state on thread switch and drops stale preview/
   };
   click("dock-toggle-dir", 0, { dirKey: "/proj/out" });
   assert.doesNotMatch(ui.artifactDock.innerHTML, />a\.md</);
+  const previewVerify = click("dock-preview-artifact");
+  assert.equal(previewVerify.action, "artifact:listApps");
+  previewVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  const preview = requests[1];
+  assert.equal(preview.action, "artifact:openDefault");
   ui.state.dockPreview = { name: "old.md", content: "OLD PREVIEW" };
   ui.state.artifactMenuIndex = 1;
   ui.state.artifactMenuLoading = true;
-  ui.state.artifactApps = { "/proj/out/b.md": { apps: [] } };
-  const preview = click("dock-preview-artifact");
+  ui.state.artifactApps = { "/proj/out/b.md": artifactAppsResponse("/proj/out/b.md") };
 
   switchThread("thread-b");
   assert.equal(ui.state.threadId, "thread-b");
@@ -3335,25 +3416,638 @@ test("artifact dock clears scope state on thread switch and drops stale preview/
   assert.equal(ui.state.artifactMenuIndex, null, "scope switch must clear the open menu index");
   assert.equal(ui.state.artifactMenuLoading, false, "scope switch must clear menu loading");
   assert.equal(Object.keys(ui.state.artifactApps).length, 0, "scope switch must clear the apps cache");
-  preview.resolve({ kind: "markdown", name: "a.md", content: "STALE PREVIEW CONTENT" });
+  preview.resolve({ kind: "opened" });
   await flush();
   assert.equal(ui.state.dockPreview, null, "stale preview response must be dropped after scope switch");
+  assert.equal(toast.hidden, true, "stale preview fallback must not toast after scope switch");
   setupScope("thread-b");
   ui.renderArtifactDock();
   assert.match(ui.artifactDock.innerHTML, />a\.md</, "scope switch must clear collapsed folder state");
-  assert.doesNotMatch(ui.artifactDock.innerHTML, /STALE PREVIEW|OLD PREVIEW/);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview|STALE PREVIEW|OLD PREVIEW/);
 
   const apps = click("dock-toggle-menu");
   switchThread("thread-c");
   assert.equal(ui.state.artifactMenuIndex, null);
   assert.equal(ui.state.artifactMenuLoading, false);
-  apps.resolve({ apps: [{ name: "StaleApp", path: "/Applications/Stale.app", isDefault: true }] });
+  apps.resolve(artifactAppsResponse("/proj/out/a.md", [{ name: "StaleApp", path: "/Applications/Stale.app", isDefault: true }]));
   await flush();
   assert.equal(ui.state.artifactApps["/proj/out/a.md"], undefined, "stale apps response must not be cached in the new scope");
   assert.equal(ui.state.artifactMenuLoading, false);
   setupScope("thread-c");
   ui.renderArtifactDock();
   assert.doesNotMatch(ui.artifactDock.innerHTML, /StaleApp/);
+
+  // A scope reset can reuse the first menu ticket while an older request is still pending.
+  const oldMenu = click("dock-toggle-menu");
+  switchThread("thread-d");
+  setupScope("thread-d");
+  ui.renderArtifactDock();
+  const currentMenu = click("dock-toggle-menu", 1);
+  oldMenu.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.equal(ui.state.artifactMenuIndex, 1);
+  assert.equal(ui.state.artifactMenuLoading, true);
+  assert.deepEqual({ ...ui.state.artifactApps }, {});
+  currentMenu.resolve(artifactAppsResponse("/proj/out/b.md"));
+  await flush();
+  assert.equal(ui.state.artifactMenuIndex, 1);
+  assert.equal(ui.state.artifactMenuLoading, false);
+});
+
+test("artifact dock opens artifacts in T3 native side panel via React fiber without fallback open RPC", async (t) => {
+  const { ui, anchor, toast, requests, click, flush } = artifactDockRequests(t);
+  const opened = [];
+  attachSidePanel(anchor, "/proj", (p) => opened.push(p));
+
+  const verifyReq = click("dock-open-default", 0);
+  assert.equal(verifyReq.action, "artifact:listApps");
+  assert.equal(verifyReq.payload.path, "/proj/out/a.md");
+  assert.deepEqual(opened, [], "openMention must not run before backend verification resolves");
+  verifyReq.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.equal(requests.some((r) => r.action === "artifact:openDefault"), false, "side-panel open must not invoke fallback RPC");
+  assert.deepEqual(opened, ["out/a.md"]);
+  assert.equal(ui.state.dockPreview, null);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview/);
+  assert.equal(toast.hidden, true);
+});
+
+test("artifact dock menu shows T3 side-panel option for every artifact and collapses menu on open", async (t) => {
+  const { ui, anchor, toast, requests, click, flush } = artifactDockRequests(t);
+  const opened = [];
+  attachSidePanel(anchor, "/proj", (p) => opened.push(p));
+
+  const apps = click("dock-toggle-menu", 0);
+  assert.equal(apps.action, "artifact:listApps");
+  apps.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.match(ui.artifactDock.innerHTML, /T3 内置侧面打开/);
+
+  const verifyReq = click("dock-preview-artifact", 0);
+  assert.equal(verifyReq.action, "artifact:listApps");
+  assert.equal(ui.state.artifactMenuIndex, null, "menu must collapse immediately on side-panel action");
+  assert.deepEqual(opened, [], "openMention must not run before backend verification resolves");
+  verifyReq.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.equal(requests.some((r) => r.action === "artifact:openDefault"), false, "side-panel menu action must not invoke fallback RPC");
+  assert.deepEqual(opened, ["out/a.md"]);
+  assert.equal(ui.state.artifactMenuIndex, null, "menu must collapse after opening in side panel");
+  assert.equal(toast.hidden, true);
+});
+
+test("artifact dock falls back to artifact:openDefault when T3 side-panel openMention throws or fiber is absent", async (t) => {
+  const { ui, anchor, toast, requests, click, flush } = artifactDockRequests(t);
+  attachSidePanel(anchor, "/proj", () => { throw new Error("side panel unavailable"); });
+
+  const thrownVerify = click("dock-open-default", 0);
+  assert.equal(thrownVerify.action, "artifact:listApps");
+  thrownVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  const thrownFallback = requests[1];
+  assert.equal(thrownFallback.action, "artifact:openDefault");
+  assert.equal(thrownFallback.payload.path, "/proj/out/a.md");
+  thrownFallback.resolve({ kind: "opened" });
+  await flush();
+  assert.equal(toast.hidden, false);
+
+  delete anchor["__reactFiber$test"];
+  const noFiberOpenVerify = click("dock-open-default", 1);
+  const noFiberPreviewVerify = click("dock-preview-artifact", 1);
+  assert.equal(noFiberOpenVerify.action, "artifact:listApps");
+  assert.equal(noFiberPreviewVerify.action, "artifact:listApps");
+  noFiberOpenVerify.resolve(artifactAppsResponse("/proj/out/b.md"));
+  noFiberPreviewVerify.resolve(artifactAppsResponse("/proj/out/b.md"));
+  await flush();
+  const noFiberOpen = requests[4];
+  const noFiberPreview = requests[5];
+  assert.equal(noFiberOpen.action, "artifact:openDefault");
+  assert.equal(noFiberOpen.payload.path, "/proj/out/b.md");
+  assert.equal(noFiberPreview.action, "artifact:openDefault");
+  assert.equal(noFiberPreview.payload.path, "/proj/out/b.md");
+  noFiberOpen.resolve({ kind: "opened" });
+  noFiberPreview.resolve({ kind: "opened" });
+  await flush();
+  assert.equal(ui.state.dockPreview, null);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-preview/);
+});
+
+test("artifact dock rejects cross-project and throwing-cwd side-panel providers and falls back safely", async (t) => {
+  const { ui, anchor, toast, requests, click, flush } = artifactDockRequests(t);
+  const opened = [];
+  attachSidePanel(anchor, "/proj2", (p) => opened.push(p));
+
+  const verifyCross = click("dock-open-default", 0);
+  assert.equal(verifyCross.action, "artifact:listApps");
+  verifyCross.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, [], "cross-project provider must never receive openMention");
+  const fallbackCross = requests[1];
+  assert.equal(fallbackCross.action, "artifact:openDefault");
+  fallbackCross.resolve({ kind: "opened" });
+  await flush();
+
+  const throwingValue = attachSidePanel(anchor, "/proj", (p) => opened.push(p));
+  Object.defineProperty(throwingValue, "cwd", {
+    enumerable: true,
+    get() { throw new Error("cwd getter boom"); },
+  });
+  const verifyThrow = click("dock-open-default", 1);
+  assert.equal(verifyThrow.action, "artifact:listApps");
+  verifyThrow.resolve(artifactAppsResponse("/proj/out/b.md"));
+  await flush();
+  assert.deepEqual(opened, [], "throwing cwd getter candidate must be rejected without calling openMention");
+  const fallbackThrow = requests[3];
+  assert.equal(fallbackThrow.action, "artifact:openDefault");
+  assert.equal(fallbackThrow.payload.path, "/proj/out/b.md");
+  fallbackThrow.resolve({ kind: "opened" });
+  await flush();
+  assert.equal(toast.hidden, false);
+});
+
+test("artifact dock blocks side-panel openMention and fallback when backend verification rejects", async (t) => {
+  const { ui, anchor, toast, requests, click, flush } = artifactDockRequests(t);
+  const opened = [];
+  attachSidePanel(anchor, "/proj", (p) => opened.push(p));
+
+  const verifyReq = click("dock-open-default", 0);
+  assert.equal(verifyReq.action, "artifact:listApps");
+  verifyReq.reject(new Error("ACCESS DENIED"));
+  await flush();
+  assert.deepEqual(opened, [], "openMention must never run when artifact:listApps rejects");
+  assert.equal(requests.some((r) => r.action === "artifact:openDefault"), false, "fallback openDefault must not run after listApps rejection");
+  assert.equal(toast.hidden, false);
+  assert.match(toast.innerHTML, /ACCESS DENIED/);
+});
+
+test("artifact dock invalidates requests on search-only route changes and when openMention mutates route before throwing", async (t) => {
+  const { ui, anchor, toast, requests, click, flush } = artifactDockRequests(t);
+  const verifyReq = click("dock-open-default", 0);
+  assert.equal(verifyReq.action, "artifact:listApps");
+  ui.sandbox.location.search = "?projectRoot=/proj2";
+  assert.equal(ui.currentThreadId(), "thread-a");
+  verifyReq.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.equal(requests.length, 1, "search-only route change must drop stale listApps before openDefault");
+  assert.equal(toast.hidden, true);
+
+  ui.sandbox.location.search = "";
+  attachSidePanel(anchor, "/proj", () => {
+    ui.sandbox.location.search = "?environmentId=env-2";
+    throw new Error("route changed during openMention");
+  });
+  const verifyPreview = click("dock-preview-artifact", 1);
+  assert.equal(verifyPreview.action, "artifact:listApps");
+  verifyPreview.resolve(artifactAppsResponse("/proj/out/b.md"));
+  await flush();
+  assert.equal(requests.some((r) => r.action === "artifact:openDefault"), false, "openMention route mutation before throw must suppress fallback openDefault");
+  assert.equal(toast.hidden, true);
+});
+
+test("artifact dock closes pending menu synchronously on side-open and drops stale menu errors", async (t) => {
+  const { ui, toast, requests, click, flush } = artifactDockRequests(t);
+  const menuReq = click("dock-toggle-menu", 0);
+  assert.equal(menuReq.action, "artifact:listApps");
+  assert.equal(ui.state.artifactMenuIndex, 0);
+  assert.equal(ui.state.artifactMenuLoading, true);
+
+  const openVerify = click("dock-open-default", 0);
+  assert.equal(ui.state.artifactMenuLoading, false, "menu loading must clear synchronously on side-open");
+  assert.equal(ui.state.artifactMenuIndex, null, "menu index must clear synchronously on side-open");
+  assert.equal(openVerify.action, "artifact:listApps");
+
+  menuReq.reject(new Error("STALE MENU ERROR"));
+  await flush();
+  assert.equal(toast.hidden, true, "stale menu error must not toast after menu was closed by side-open");
+  assert.doesNotMatch(toast.innerHTML, /STALE MENU ERROR/);
+
+  openVerify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  const openFallback = requests[2];
+  assert.equal(openFallback.action, "artifact:openDefault");
+  openFallback.resolve({ kind: "opened" });
+  await flush();
+  assert.equal(toast.hidden, false);
+  assert.doesNotMatch(toast.innerHTML, /STALE MENU ERROR/);
+});
+
+for (const cwd of [undefined, null, "", {}]) {
+  test(`artifact dock R1 rejects provider cwd=${JSON.stringify(cwd)}`, async (t) => {
+    const { anchor, click, requests, flush } = artifactDockRequests(t);
+    const opened = [];
+    attachSidePanel(anchor, cwd, (p) => opened.push(p));
+    const verify = click("dock-open-default");
+    assert.equal(verify.action, "artifact:listApps");
+    verify.resolve(artifactAppsResponse("/proj/out/a.md"));
+    await flush();
+    assert.deepEqual(opened, []);
+    assert.equal(requests[1].action, "artifact:openDefault");
+    assert.equal(requests[1].payload.path, "/proj/out/a.md");
+    requests[1].resolve({ kind: "opened" });
+    await flush();
+  });
+}
+
+test("artifact dock R1 uses only the visible replacement anchor and never searches hidden providers", async (t) => {
+  const { ui, anchor, click, requests, flush } = artifactDockRequests(t);
+  const opened = [];
+  attachSidePanel(anchor, "/proj", (p) => opened.push(["old", p]));
+  const verify = click("dock-open-default");
+  const current = node();
+  current.setAttribute("data-thread-details-block-id", "activity");
+  node().appendChild(current);
+  attachSidePanel(current, "/proj", (p) => opened.push(["new", p]));
+  anchor.hidden = true;
+  ui.sandbox.document.querySelectorAll = (sel) => sel.includes("data-thread-details-block") ? [anchor, current] : [];
+  ui.sandbox.document.querySelector = (sel) => sel.includes("data-thread-details-block-id") ? anchor : null;
+  ui.sandbox.document.body.appendChild(anchor.parentElement);
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.previousElementSibling, current);
+  verify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, [["new", "out/a.md"]]);
+  assert.equal(requests.length, 1);
+
+  delete current["__reactFiber$test"];
+  click("dock-preview-artifact", 1).resolve(artifactAppsResponse("/proj/out/b.md"));
+  await flush();
+  assert.deepEqual(opened, [["new", "out/a.md"]], "a hidden same-project provider cannot replace the current provider");
+  assert.equal(requests[2].action, "artifact:openDefault");
+  requests[2].resolve({ kind: "opened" });
+  await flush();
+});
+
+test("artifact dock R1 refuses an out-of-date sibling before the dock is remounted", async (t) => {
+  const { ui, anchor, click, requests, flush } = artifactDockRequests(t);
+  const opened = [];
+  attachSidePanel(anchor, "/proj", (p) => opened.push(["old", p]));
+  const verify = click("dock-open-default");
+  anchor.hidden = true;
+  const current = node();
+  node().appendChild(current);
+  attachSidePanel(current, "/proj", (p) => opened.push(["new", p]));
+  ui.sandbox.document.querySelectorAll = (sel) => sel.includes("data-thread-details-block") ? [anchor, current] : [];
+  assert.equal(ui.artifactDock.previousElementSibling, anchor);
+  verify.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, []);
+  assert.equal(requests[1].action, "artifact:openDefault");
+  requests[1].resolve({ kind: "opened" });
+  await flush();
+});
+
+for (const action of ["dock-open-default", "dock-preview-artifact", "dock-toggle-menu"]) {
+  for (const [reason, result] of [
+    ["null", null],
+    ["empty", {}],
+    ["another file", artifactAppsResponse("/proj/out/b.md")],
+    ["missing ok", { kind: "apps", path: "/proj/out/a.md", apps: [] }],
+    ["wrong kind", { ...artifactAppsResponse("/proj/out/a.md"), kind: "opened" }],
+    ["non-string path", artifactAppsResponse(["/proj/out/a.md"])],
+  ]) {
+    test(`artifact dock R2 ${action} rejects ${reason} listApps response`, async (t) => {
+      const { ui, anchor, toast, click, requests, flush } = artifactDockRequests(t);
+      const opened = [];
+      attachSidePanel(anchor, "/proj", (p) => opened.push(p));
+      const verify = click(action, 0);
+      assert.equal(verify.action, "artifact:listApps");
+      assert.equal(verify.payload.path, "/proj/out/a.md");
+      verify.resolve(result);
+      await flush();
+      assert.deepEqual(opened, []);
+      assert.deepEqual(requests.map((r) => r.action), ["artifact:listApps"]);
+      assert.deepEqual({ ...ui.state.artifactApps }, {});
+      assert.equal(ui.state.artifactMenuLoading, false);
+      assert.equal(toast.hidden, false);
+      assert.equal(toast.classList.contains("is-error"), true);
+      assert.match(toast.innerHTML, /ARTIFACT_VERIFY_FAILED/);
+    });
+  }
+}
+
+function dockRouterLocation(ui) {
+  const location = { pathname: ui.sandbox.location.pathname, searchStr: "?environmentId=env-a" };
+  ui.sandbox.window.__TSR_ROUTER__ = { state: { location }, subscribe: () => () => {} };
+  ui.setCurrentRoute();
+  assert.equal(ui.projectContextReady(), true);
+  return location;
+}
+
+for (const outcome of ["success", "error", "refreshed"]) {
+  test(`artifact dock R3 drops ${outcome} replies after a router-only environment change`, async (t) => {
+    const { ui, anchor, click, toast, requests, flush } = artifactDockRequests(t);
+    const location = dockRouterLocation(ui);
+    const opened = [];
+    attachSidePanel(anchor, "/proj", (p) => opened.push(p));
+    const open = click("dock-open-default", 0);
+    const menu = click("dock-toggle-menu", 1);
+    location.searchStr = "?environmentId=env-b";
+    assert.equal(ui.currentThreadId(), "thread-a");
+    assert.equal(ui.projectContextReady(), false);
+    if (outcome === "refreshed") ui.setCurrentRoute();
+    if (outcome === "error") {
+      open.reject(new Error("STALE OPEN"));
+      menu.reject(new Error("STALE MENU"));
+    } else {
+      open.resolve(artifactAppsResponse("/proj/out/a.md"));
+      menu.resolve(artifactAppsResponse("/proj/out/b.md"));
+    }
+    await flush();
+    assert.deepEqual(opened, []);
+    assert.equal(requests.length, 2);
+    assert.deepEqual({ ...ui.state.artifactApps }, {});
+    assert.equal(toast.hidden, true);
+    assert.equal(ui.state.artifactMenuIndex, null);
+    assert.equal(ui.state.artifactMenuLoading, false);
+  });
+}
+
+test("artifact dock R3 sends no RPC on unconfirmed router-only changes before checkRoute", (t) => {
+  const { ui, click, requests } = artifactDockRequests(t);
+  const location = dockRouterLocation(ui);
+  location.searchStr = "?environmentId=env-b";
+  assert.equal(ui.projectContextReady(), false);
+  const before = requests.length;
+  for (const action of ["dock-open-default", "dock-preview-artifact", "dock-reveal", "dock-choose-app", "dock-toggle-menu"]) {
+    click(action);
+  }
+  assert.equal(requests.length, before);
+  assert.equal(ui.state.artifactMenuIndex, null);
+});
+
+test("artifact dock R3 rechecks route after reading provider cwd and before calling openMention", async (t) => {
+  const { ui, anchor, click, requests, toast, flush } = artifactDockRequests(t);
+  const location = dockRouterLocation(ui);
+  const opened = [];
+  const value = attachSidePanel(anchor, "/proj", (p) => opened.push(p));
+  Object.defineProperty(value, "cwd", {
+    get() { location.searchStr = "?environmentId=env-b"; return "/proj"; },
+  });
+  click("dock-open-default").resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, []);
+  assert.equal(requests.length, 1);
+  assert.equal(toast.hidden, true);
+});
+
+for (const action of ["dock-open-default", "dock-preview-artifact"]) {
+  test(`artifact dock R4 ${action} leaves newer menus on another row and the same row intact`, async (t) => {
+    const { ui, anchor, click, flush } = artifactDockRequests(t);
+    const opened = [];
+    attachSidePanel(anchor, "/proj", (p) => opened.push(p));
+    for (const index of [1, 0]) {
+      const verify = click(action, 0);
+      const menu = click("dock-toggle-menu", index);
+      verify.resolve(artifactAppsResponse("/proj/out/a.md"));
+      await flush();
+      assert.equal(ui.state.artifactMenuIndex, index);
+      assert.equal(ui.state.artifactMenuLoading, true);
+      const apps = artifactAppsResponse(index ? "/proj/out/b.md" : "/proj/out/a.md");
+      menu.resolve(apps);
+      await flush();
+      assert.equal(ui.state.artifactMenuIndex, index);
+      assert.equal(ui.state.artifactMenuLoading, false);
+      assert.equal(ui.state.artifactApps[apps.path], apps);
+    }
+    assert.deepEqual(opened, ["out/a.md", "out/a.md"]);
+  });
+}
+
+test("artifact dock R4 preview fallback completion cannot close a newer menu", async (t) => {
+  const { ui, click, requests, flush } = artifactDockRequests(t);
+  click("dock-preview-artifact").resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  const fallback = requests[1];
+  assert.equal(fallback.action, "artifact:openDefault");
+  const menu = click("dock-toggle-menu");
+  fallback.resolve({ kind: "opened" });
+  await flush();
+  assert.equal(ui.state.artifactMenuIndex, 0);
+  assert.equal(ui.state.artifactMenuLoading, true);
+  menu.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.equal(ui.state.artifactMenuIndex, 0);
+  assert.equal(ui.state.artifactMenuLoading, false);
+});
+
+for (const action of ["dock-toggle", "toggle-artifact-dock-setting"]) {
+  test(`artifact dock R5a ${action} invalidates pending menu errors synchronously`, async (t) => {
+    const { ui, click, toast, flush } = artifactDockRequests(t);
+    const menu = click("dock-toggle-menu");
+    assert.equal(ui.state.artifactMenuLoading, true);
+    click(action);
+    assert.equal(ui.state.artifactDockOpen, false);
+    assert.equal(ui.state.artifactDockEnabled, action === "dock-toggle");
+    assert.equal(ui.state.artifactMenuIndex, null);
+    assert.equal(ui.state.artifactMenuLoading, false);
+    menu.reject(new Error("CLOSED MENU"));
+    await flush();
+    assert.equal(toast.hidden, true);
+    assert.equal(ui.state.artifactMenuLoading, false);
+  });
+}
+
+test("artifact dock R5b releases menu loading after a same-project search refresh without caching", async (t) => {
+  const { ui, click, toast, flush } = artifactDockRequests(t);
+  const menu = click("dock-toggle-menu");
+  assert.equal(ui.state.artifactMenuLoading, true);
+  ui.sandbox.location.search = "?tab=info";
+  ui.setCurrentRoute();
+  assert.equal(ui.projectContextReady(), true);
+  menu.resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.equal(ui.state.artifactMenuLoading, false);
+  assert.equal(ui.state.artifactMenuIndex, null);
+  assert.deepEqual({ ...ui.state.artifactApps }, {});
+  assert.equal(toast.hidden, true);
+});
+
+function dockProviderFiber(host, cwd, environmentId, openMention) {
+  return {
+    memoizedProps: { value: { cwd, environmentId, openMention } },
+    child: { child: { stateNode: host } },
+  };
+}
+
+test("artifact dock finds only the visible sibling provider with matching cwd and environment in the React root", async (t) => {
+  const { ui, anchor, click, requests, flush } = artifactDockRequests(t);
+  dockRouterLocation(ui);
+  const opened = [];
+  const track = (name) => (path) => opened.push([name, path]);
+  const hidden = node();
+  hidden.hidden = true;
+  const first = dockProviderFiber(hidden, "/proj", "env-a", track("hidden"));
+  first.sibling = dockProviderFiber(node(), "/other", "env-a", track("other project"));
+  first.sibling.sibling = dockProviderFiber(node(), "/proj", "env-b", track("other environment"));
+  first.sibling.sibling.sibling = dockProviderFiber(node(), "/proj/", " env-a ", track("composer"));
+  const root = node();
+  const details = { stateNode: anchor, sibling: { child: first } };
+  anchor["__reactFiber$test"] = details;
+  root["__reactContainer$test"] = { child: details };
+  ui.sandbox.document.getElementById = (id) => id === "root" ? root : null;
+
+  click("dock-open-default").resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, [["composer", "out/a.md"]]);
+  assert.deepEqual(requests.map((r) => r.action), ["artifact:listApps"]);
+
+  const local = attachSidePanel(anchor, "/proj", track("details"));
+  local.environmentId = "env-b";
+  click("dock-preview-artifact", 1).resolve(artifactAppsResponse("/proj/out/b.md"));
+  await flush();
+  assert.deepEqual(opened.at(-1), ["composer", "out/b.md"], "an ancestor in a different environment cannot win");
+  local.environmentId = "env-a";
+  click("dock-open-default").resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened.at(-1), ["details", "out/a.md"], "a matching anchor ancestor has priority");
+  assert.equal(opened.length, 3);
+  assert.equal(requests.length, 3);
+});
+
+test("artifact dock rejects a hidden React root provider without borrowing a sibling host", async (t) => {
+  const { ui, click, requests, flush } = artifactDockRequests(t);
+  ui.sandbox.location.search = "?environmentId=env-a";
+  ui.setCurrentRoute();
+  const opened = [];
+  const host = node();
+  const parent = node();
+  parent.setAttribute("hidden", "");
+  parent.appendChild(host);
+  const provider = dockProviderFiber(host, "/proj", "env-a", (p) => opened.push(p));
+  provider.sibling = { stateNode: node() };
+  const root = node();
+  root["__reactContainer$test"] = { current: { child: provider } };
+  ui.sandbox.document.getElementById = (id) => id === "root" ? root : null;
+  click("dock-open-default").resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, []);
+  assert.equal(requests[1].action, "artifact:openDefault");
+  requests[1].resolve({ kind: "opened" });
+  await flush();
+
+  provider.child = null;
+  click("dock-open-default").resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, [], "a host outside the provider subtree cannot attest visibility");
+  assert.equal(requests[3].action, "artifact:openDefault");
+  requests[3].resolve({ kind: "opened" });
+  await flush();
+});
+
+test("artifact dock stops at a throwing visible React root provider and falls back exactly once", async (t) => {
+  const { ui, click, requests, flush } = artifactDockRequests(t);
+  ui.sandbox.location.hash = "#/env-a/thread-a";
+  ui.state.context.environmentId = "env-a";
+  ui.setCurrentRoute();
+  const opened = [];
+  const first = dockProviderFiber(node(), "/proj", "env-a", (p) => {
+    opened.push(["first", p]);
+    throw new Error("side panel failed");
+  });
+  first.sibling = dockProviderFiber(node(), "/proj", "env-a", (p) => opened.push(["second", p]));
+  const invalid = dockProviderFiber(node(), "/proj", {}, (p) => opened.push(["invalid environment", p]));
+  invalid.sibling = first;
+  const root = node();
+  root["__reactFiber$test"] = { current: { child: invalid } };
+  ui.sandbox.document.getElementById = (id) => id === "root" ? root : null;
+  click("dock-preview-artifact").resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, [["first", "out/a.md"]]);
+  assert.deepEqual(requests.map((r) => r.action), ["artifact:listApps", "artifact:openDefault"]);
+  assert.equal(requests[1].payload.path, "/proj/out/a.md");
+  requests[1].resolve({ kind: "opened" });
+  await flush();
+});
+
+test("artifact dock dereferences React 18/19 HostRoot stateNode.current and skips popout portals", async (t) => {
+  const { ui, click, requests, flush } = artifactDockRequests(t);
+  ui.sandbox.location.hash = "#/env-a/thread-a";
+  ui.state.context.environmentId = "env-a";
+  ui.setCurrentRoute();
+  const opened = [];
+  const staleAlternateProvider = dockProviderFiber(node(), "/proj", "env-a", (p) => opened.push(["stale", p]));
+  const popoutDocHost = node();
+  popoutDocHost.ownerDocument = {};
+  const popoutPortal = {
+    memoizedProps: { popout: { threadRef: "thread-popout" } },
+    child: dockProviderFiber(node(), "/proj", "env-a", (p) => opened.push(["popout-portal", p])),
+  };
+  const crossDocProvider = dockProviderFiber(popoutDocHost, "/proj", "env-a", (p) => opened.push(["cross-doc", p]));
+  const committedProvider = dockProviderFiber(node(), "/proj", "env-a", (p) => opened.push(["committed", p]));
+  popoutPortal.sibling = crossDocProvider;
+  crossDocProvider.sibling = committedProvider;
+  const committedHostRoot = { child: popoutPortal };
+  const initialAlternateHostRoot = {
+    stateNode: { current: committedHostRoot },
+    child: staleAlternateProvider,
+  };
+  const root = node();
+  root["__reactContainer$test"] = initialAlternateHostRoot;
+  ui.sandbox.document.getElementById = (id) => id === "root" ? root : null;
+
+  click("dock-open-default").resolve(artifactAppsResponse("/proj/out/a.md"));
+  await flush();
+  assert.deepEqual(opened, [["committed", "out/a.md"]]);
+  assert.deepEqual(requests.map((r) => r.action), ["artifact:listApps"]);
+});
+
+test("artifact dock opens side panel when details anchor is a display:contents wrapper over a visible inner block", async (t) => {
+  const outer = node();
+  outer.setAttribute("data-thread-details-block-id", "relations");
+  outer.getClientRects = () => [];
+  outer.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 });
+  const inner = node();
+  inner.setAttribute("data-thread-details-block", "relations");
+  outer.appendChild(inner);
+  const hostContainer = node();
+  hostContainer.appendChild(outer);
+
+  const requests = [];
+  const opened = [];
+  const root = node();
+  root["__reactContainer$test"] = {
+    stateNode: { current: { child: dockProviderFiber(node(), "/proj", "env-a", (p) => opened.push(p)) } },
+  };
+  const ui = harness(async (action, payload) => new Promise((resolve, reject) => {
+    requests.push({ action, payload, resolve, reject });
+  }), {
+    location: { pathname: "/threads/thread-a", hash: "#/env-a/thread-a" },
+    document: {
+      getElementById: (id) => id === "root" ? root : null,
+      querySelectorAll: (sel) => sel.includes("data-thread-details-block") ? [outer, inner] : [],
+    },
+  });
+  t.after(() => ui.destroy());
+  ui.setStyle((el) => el === outer ? { display: "contents", visibility: "visible" } : { visibility: "visible" });
+  ui.ready();
+  Object.assign(ui.state, {
+    threadId: "thread-a",
+    projectRoot: "/proj",
+    connected: true,
+    artifactDockEnabled: true,
+    open: false,
+    hubSettingsOpen: false,
+    context: { threadId: "thread-a", projectRoot: "/proj", environmentId: "env-a" },
+  });
+  ui.cache.board = { threadId: "thread-a", projectRoot: "/proj", steps: [], artifacts: [{ name: "a.md", path: "/proj/out/a.md", sizeBytes: 100 }] };
+  ui.setCurrentRoute();
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.previousElementSibling, outer);
+
+  const clickAction = (action) => {
+    const target = node();
+    target.dataset = { action, index: "0" };
+    target.closest = (sel) => sel.includes("data-action") ? target : null;
+    ui.artifactDock.contains = (el) => el === target;
+    ui.onClick({ target });
+  };
+  clickAction("dock-open-default");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].action, "artifact:listApps");
+  requests[0].resolve(artifactAppsResponse("/proj/out/a.md"));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(opened, ["out/a.md"]);
+  assert.deepEqual(requests.map((r) => r.action), ["artifact:listApps"]);
 });
 
 test("artifact dock theme follows the host only, never hub theme inline variables", () => {

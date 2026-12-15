@@ -83,6 +83,72 @@ pub(super) fn lookup_thread_workspace_root(conn: &Connection, thread_id: &str) -
     None
 }
 
+fn projection_ms(raw: &str) -> Option<i64> {
+    raw.trim()
+        .parse()
+        .ok()
+        .or_else(|| crate::parse_iso_utc_ms(raw))
+}
+
+fn human_turn_starts(conn: &Connection, thread_id: &str) -> Vec<i64> {
+    // Filter notifications before LIMIT so they cannot displace real prompts.
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT CAST(created_at AS TEXT) FROM orchestration_v2_projection_messages
+         WHERE thread_id = ?1 AND role = 'user' AND created_at IS NOT NULL
+           AND CASE WHEN json_valid(payload_json) THEN
+             COALESCE(json_extract(payload_json, '$.createdBy'), '') != 'agent'
+             AND COALESCE(json_type(payload_json, '$.delegatedCompletion'), 'null') IN ('null', 'false')
+             AND ltrim(COALESCE(json_extract(payload_json, '$.text'), ''), char(9,10,11,12,13,32))
+                 NOT GLOB 'Delegated task *'
+           ELSE 1 END
+         ORDER BY created_at DESC LIMIT 20",
+    ) else {
+        // Older projections have no message history to split into turns.
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([thread_id], |row| row.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    let mut starts: Vec<_> = rows.flatten().filter_map(|s| projection_ms(&s)).collect();
+    starts.sort_unstable_by(|a, b| b.cmp(a));
+    starts
+}
+
+fn is_deliverable_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        ".md"
+            | ".markdown"
+            | ".mdx"
+            | ".txt"
+            | ".rtf"
+            | ".pdf"
+            | ".doc"
+            | ".docx"
+            | ".xls"
+            | ".xlsx"
+            | ".csv"
+            | ".tsv"
+            | ".ppt"
+            | ".pptx"
+            | ".html"
+            | ".htm"
+            | ".svg"
+            | ".png"
+            | ".jpg"
+            | ".jpeg"
+            | ".webp"
+            | ".gif"
+            | ".mp4"
+            | ".mov"
+            | ".mp3"
+            | ".wav"
+            | ".zip"
+            | ".dmg"
+            | ".pkg"
+    )
+}
+
 /// Read outputs across providers only after the board has verified the thread's workspace.
 pub(super) fn read_t3_thread_deliverables(
     conn: &Connection,
@@ -94,7 +160,7 @@ pub(super) fn read_t3_thread_deliverables(
         "SELECT CASE WHEN json_valid(payload_json) THEN COALESCE(
              NULLIF(json_extract(payload_json, '$.fileName'), ''),
              NULLIF(json_extract(payload_json, '$.filePath'), ''),
-             json_extract(payload_json, '$.path')) END, COALESCE(updated_at, '')
+             json_extract(payload_json, '$.path')) END, COALESCE(CAST(updated_at AS TEXT), '')
          FROM orchestration_v2_projection_turn_items
          WHERE type = 'file_change' AND (thread_id = ?1 OR thread_id IN (
              SELECT child_thread_id FROM orchestration_v2_projection_subagents
@@ -114,9 +180,23 @@ pub(super) fn read_t3_thread_deliverables(
         return Vec::new();
     };
     let anchor = project_root.starts_with(home_dir).then_some(home_dir);
+    let starts = human_turn_starts(conn, thread_id);
+    let mut changes: Vec<_> = rows
+        .flatten()
+        .map(|(raw, at)| (projection_ms(&at), raw, at))
+        .collect();
+    // Normalize mixed ISO and epoch times while retaining ordinal order for ties.
+    if !starts.is_empty() {
+        changes.sort_by_key(|(ms, _, _)| std::cmp::Reverse(*ms));
+    }
+    let mut lower_bound = starts.last().copied();
     let mut seen = HashSet::new();
     let mut artifacts = Vec::new();
-    for (raw, updated_at) in rows.flatten() {
+    for (ms, raw, updated_at) in changes {
+        // Undated changes sort last and cannot be attributed to a known turn.
+        if ms < lower_bound {
+            break;
+        }
         if raw.is_empty() || raw.contains(['\0', '\\']) {
             continue;
         }
@@ -131,17 +211,28 @@ pub(super) fn read_t3_thread_deliverables(
         {
             continue;
         }
+        // Avoid filesystem probes for source and configuration changes.
+        let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_deliverable_ext(&format!(".{}", ext.to_ascii_lowercase())) {
+            continue;
+        }
         let Some(mut item) = listed_artifact(&guard, project_root, &path, anchor) else {
             continue;
         };
         if item.is_directory {
             continue;
         }
+        // Only a verified output can switch the board to a newer turn.
+        if artifacts.is_empty() {
+            lower_bound = starts.iter().copied().find(|&start| Some(start) <= ms);
+        }
         if !updated_at.is_empty() {
             item.updated_at = updated_at;
         }
         artifacts.push(item);
-        if artifacts.len() == 60 {
+        if artifacts.len() == 15 {
             break;
         }
     }

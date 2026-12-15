@@ -256,6 +256,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     projectContextReady: () => routerMod.projectContextReady(),
     projectWriteReady: (scope = "project") => routerMod.projectWriteReady(scope),
     routeHint: () => routerMod.routeHint(),
+    routeEnvironmentId: () => chatEnvironmentId(routerMod.routeHint()) || routerMod.parseScopeParts().e,
     routeKey: () => routerMod.routeKey(),
     currentThreadId: () => routerMod.currentThreadId(),
     contextIdentityToken: () => routerMod.contextIdentityToken(),

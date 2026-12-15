@@ -407,10 +407,6 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
     "dock-open-with-app": (t) => void artifactDockMod.dockOpenWith(Number(t.dataset.index), t.dataset.appPath || null, false, t),
     "dock-choose-app": (t) => void artifactDockMod.dockOpenWith(Number(t.dataset.index), null, true, t),
     "dock-preview-artifact": (t) => void artifactDockMod.dockPreviewMarkdown(Number(t.dataset.index), t),
-    "dock-close-preview": () => {
-      state.dockPreview = null;
-      artifactDockMod.renderArtifactDock();
-    },
     "dock-reveal": (t) => void artifactDockMod.dockReveal(Number(t.dataset.index), t),
     "set-theme": (t) => setTheme(t.dataset.theme || "white"),
     "set-width": (t) => setWidth(t.dataset.width),
