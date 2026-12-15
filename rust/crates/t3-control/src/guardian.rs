@@ -1,7 +1,10 @@
 //! T3 Code Upgrade Anti-Drop Guardian with compile-time [`LaunchdBackend`]
 //! isolation so unit tests never touch host `launchctl`.
 //!
-//! Aligned with `src/update-guardian.cjs`.
+//! The live handoff keeps the same lock through process replacement and verification.
+
+mod handoff;
+mod runtime;
 
 use std::collections::HashSet;
 use std::fs;
@@ -742,18 +745,32 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         obs: &HandoffObservation,
         now_ms: u64,
     ) -> T3Result<HandoffDecision> {
-        let run_dir = self.run_dir();
-        if !run_dir.exists() {
-            fs::create_dir_all(&run_dir)?;
-        }
-        let guard = SafePathGuard::new(&run_dir)?;
-        let _lock = match FlockGuard::try_lock_exclusive_in_guard(&guard, Path::new("handoff.lock"))
-        {
-            Ok(l) => l,
-            Err(T3Error::LockBusy { .. }) => return Ok(HandoffDecision::HandoffInProgress),
-            Err(e) => return Err(e),
+        let Some(_lock) = self.try_handoff_lock()? else {
+            return Ok(HandoffDecision::HandoffInProgress);
         };
+        let decision = self.decide_locked(obs, now_ms)?;
+        if let HandoffDecision::TriggerRelaunch {
+            recorded_attempt_count,
+        } = decision
+        {
+            self.record_attempt(obs, now_ms, recorded_attempt_count)?;
+        }
+        Ok(decision)
+    }
 
+    fn try_handoff_lock(&self) -> T3Result<Option<FlockGuard>> {
+        let run_dir = self.run_dir();
+        fs::create_dir_all(&run_dir)?;
+        let guard = SafePathGuard::new(run_dir)?;
+        match FlockGuard::try_lock_exclusive_in_guard(&guard, "handoff.lock") {
+            Ok(lock) => Ok(Some(lock)),
+            Err(T3Error::LockBusy { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    // Defer charging live attempts until the last safety checks pass.
+    fn decide_locked(&self, obs: &HandoffObservation, now_ms: u64) -> T3Result<HandoffDecision> {
         if obs.bootstrap_in_progress {
             return Ok(HandoffDecision::BootstrapInProgress);
         }
@@ -763,12 +780,12 @@ impl<B: LaunchdBackend> GuardianManager<B> {
 
         let state = self.read_state();
         if obs.mounted {
-            if state.consecutive_failures > 0 || run_dir.join(GUARDIAN_STATE_FILE).exists() {
-                let _ = self.write_state(&GuardianState {
+            if state.consecutive_failures > 0 || self.run_dir().join(GUARDIAN_STATE_FILE).exists() {
+                self.write_state(&GuardianState {
                     bundle_key: obs.bundle_key.clone(),
                     last_attempt_at: state.last_attempt_at,
                     consecutive_failures: 0,
-                });
+                })?;
             }
             return Ok(HandoffDecision::AlreadyMounted);
         }
@@ -810,13 +827,16 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         } else {
             1
         };
+        Ok(HandoffDecision::TriggerRelaunch {
+            recorded_attempt_count: next_failures,
+        })
+    }
+
+    fn record_attempt(&self, obs: &HandoffObservation, now_ms: u64, count: u32) -> T3Result<()> {
         self.write_state(&GuardianState {
             bundle_key: obs.bundle_key.clone(),
             last_attempt_at: now_ms,
-            consecutive_failures: next_failures,
-        })?;
-        Ok(HandoffDecision::TriggerRelaunch {
-            recorded_attempt_count: next_failures,
+            consecutive_failures: count,
         })
     }
 
@@ -838,6 +858,15 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         now_ms: u64,
     ) -> T3Result<GuardianHandoffReport> {
         let decision = self.evaluate_handoff(obs, now_ms)?;
+        Ok(self.report(mode, obs, decision))
+    }
+
+    fn report(
+        &self,
+        mode: &str,
+        obs: &HandoffObservation,
+        decision: HandoffDecision,
+    ) -> GuardianHandoffReport {
         let action = match &decision {
             HandoffDecision::HandoffInProgress => "handoff_in_progress",
             HandoffDecision::BootstrapInProgress => "bootstrap_in_progress",
@@ -849,103 +878,20 @@ impl<B: LaunchdBackend> GuardianManager<B> {
             HandoffDecision::TriggerRelaunch { .. } => "trigger_relaunch",
         };
         let state = self.read_state();
-        Ok(GuardianHandoffReport {
+        GuardianHandoffReport {
             ok: true,
             mode: mode.to_owned(),
             action: action.to_owned(),
             decision,
             pid: obs.pid,
+            new_pid: None,
+            reason: None,
             mounted: obs.mounted,
             busy: obs.busy,
             elapsed_sec: obs.elapsed_sec,
             bundle_key: obs.bundle_key.clone(),
             state,
-        })
-    }
-
-    /// Collects a real host [`HandoffObservation`] for the configured `plugin_dir`
-    /// and `t3_userdata` without spawning any destructive process actions, then
-    /// evaluates the upgrade handoff state machine.
-    pub fn run_live_handoff(
-        &self,
-        mode: &str,
-        t3_userdata: &Path,
-        now_ms: u64,
-    ) -> T3Result<GuardianHandoffReport> {
-        if mode != "plist-changed" && mode != "upgrade-handoff" {
-            return Err(T3Error::Protocol(format!(
-                "unsupported guardian handoff mode: {mode}"
-            )));
         }
-        let obs = self.observe_live_host(t3_userdata);
-        self.evaluate_handoff_report(mode, &obs, now_ms)
-    }
-
-    /// Reads real local host runtime signals (`bootstrap.lock`, `active.pid`,
-    /// `rpc-<pid>.json`, `statev2.sqlite`, and process `ps` metadata).
-    #[must_use]
-    pub fn observe_live_host(&self, t3_userdata: &Path) -> HandoffObservation {
-        let run_dir = self.run_dir();
-        let bootstrap_in_progress = SafePathGuard::new(&run_dir)
-            .ok()
-            .and_then(|g| {
-                crate::inspect_node_dir_lock(&g, "bootstrap.lock")
-                    .ok()
-                    .flatten()
-            })
-            .is_some_and(|owner| owner.alive);
-
-        let app_bundle = self.resolve_t3_app_bundle();
-        let bundle_key = app_bundle
-            .as_deref()
-            .map(compute_bundle_key)
-            .unwrap_or_else(|| "unknown".to_owned());
-
-        let proc_info = app_bundle.as_deref().and_then(find_running_t3_process);
-
-        let (pid, elapsed_sec, has_remote_debugging_port) = match proc_info {
-            Some(info) => (
-                Some(info.pid),
-                info.elapsed_sec,
-                info.has_remote_debugging_port,
-            ),
-            None => (None, None, false),
-        };
-
-        let mounted = pid.is_some_and(|p| check_hud_mounted_marker(&run_dir, p));
-        let busy = has_active_t3_work(&t3_userdata.join("statev2.sqlite"));
-
-        HandoffObservation {
-            bootstrap_in_progress,
-            pid,
-            elapsed_sec,
-            has_remote_debugging_port,
-            mounted,
-            busy,
-            bundle_key,
-        }
-    }
-
-    fn resolve_t3_app_bundle(&self) -> Option<PathBuf> {
-        if let Some(app) = &self.config.env_app_path {
-            if app.join("Contents").join("MacOS").is_dir() {
-                return Some(app.clone());
-            }
-            return None;
-        }
-        let candidates = [
-            PathBuf::from("/Applications/T3 Code (Beta).app"),
-            PathBuf::from("/Applications/T3 Code.app"),
-            PathBuf::from("/Applications/T3 Code (Nightly).app"),
-            self.config.home_dir.join("Applications/T3 Code (Beta).app"),
-            self.config.home_dir.join("Applications/T3 Code.app"),
-            self.config
-                .home_dir
-                .join("Applications/T3 Code (Nightly).app"),
-        ];
-        candidates
-            .into_iter()
-            .find(|app| app.join("Contents").join("MacOS").is_dir())
     }
 }
 
@@ -964,7 +910,13 @@ pub struct GuardianHandoffReport {
     pub decision: HandoffDecision,
     /// Observed T3 main PID, if running.
     pub pid: Option<i32>,
-    /// Whether HUD was confirmed mounted for `pid`.
+    /// Replacement process observed after bootstrap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_pid: Option<i32>,
+    /// Machine-readable failure detail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Whether HUD was confirmed mounted for the reported action.
     pub mounted: bool,
     /// Whether active T3 work was detected (fail-safe: `true` if unknown).
     pub busy: bool,
@@ -974,101 +926,6 @@ pub struct GuardianHandoffReport {
     pub bundle_key: String,
     /// Persisted [`GuardianState`] after evaluation.
     pub state: GuardianState,
-}
-
-#[derive(Debug, Clone)]
-struct RunningT3Process {
-    pid: i32,
-    elapsed_sec: Option<u64>,
-    has_remote_debugging_port: bool,
-}
-
-fn find_running_t3_process(app_bundle: &Path) -> Option<RunningT3Process> {
-    let macos_dir = app_bundle.join("Contents").join("MacOS");
-    let entries = fs::read_dir(&macos_dir).ok()?;
-    let bin_path = entries.flatten().map(|e| e.path()).find(|p| p.is_file())?;
-    let bin_str = bin_path.to_str()?;
-
-    let out = Command::new("/bin/ps")
-        .args(["-ax", "-o", "pid=,etime=,command="])
-        .env("LC_ALL", "C")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let mut ws = trimmed.split_whitespace();
-        let Some(p_tok) = ws.next() else {
-            continue;
-        };
-        let Some(e_tok) = ws.next() else {
-            continue;
-        };
-        let Ok(pid) = p_tok.parse::<i32>() else {
-            continue;
-        };
-        if pid <= 0 {
-            continue;
-        }
-        let Some(after_pid) = trimmed.strip_prefix(p_tok).map(str::trim_start) else {
-            continue;
-        };
-        let Some(cmd) = after_pid.strip_prefix(e_tok).map(str::trim_start) else {
-            continue;
-        };
-        if !cmd.starts_with(bin_str) {
-            continue;
-        }
-        let tail = &cmd[bin_str.len()..];
-        if !tail.is_empty() && !tail.starts_with(' ') {
-            continue;
-        }
-        if cmd.contains("--type=")
-            || cmd.contains(" -e ")
-            || cmd.contains(" --eval")
-            || cmd.contains(".cjs")
-            || cmd.contains(".mjs")
-            || cmd.contains(".js ")
-        {
-            continue;
-        }
-        return Some(RunningT3Process {
-            pid,
-            elapsed_sec: parse_etime_seconds(e_tok),
-            has_remote_debugging_port: cmd.contains("--remote-debugging-port="),
-        });
-    }
-    None
-}
-
-fn check_hud_mounted_marker(run_dir: &Path, pid: i32) -> bool {
-    let Ok(guard) = SafePathGuard::new(run_dir) else {
-        return false;
-    };
-    let Ok(active_bytes) = guard.read_regular_limited(Path::new("active.pid"), 64) else {
-        return false;
-    };
-    let Ok(active_str) = std::str::from_utf8(&active_bytes) else {
-        return false;
-    };
-    if active_str.trim().parse::<i32>().ok() != Some(pid) {
-        return false;
-    }
-    let rpc_file = format!("rpc-{pid}.json");
-    let Ok(rpc_bytes) = guard.read_regular_limited(Path::new(&rpc_file), 16 * 1024) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&rpc_bytes) else {
-        return false;
-    };
-    val.get("pid").and_then(serde_json::Value::as_i64) == Some(i64::from(pid))
-        && val
-            .get("url")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|u| u.starts_with("http://127.0.0.1:"))
 }
 
 fn compute_bundle_key(app_bundle: &Path) -> String {
@@ -1087,10 +944,10 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(pub(super) PathBuf);
 
     impl TempDir {
-        fn new(label: &str) -> T3Result<Self> {
+        pub(super) fn new(label: &str) -> T3Result<Self> {
             static SEQ: AtomicUsize = AtomicUsize::new(0);
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(

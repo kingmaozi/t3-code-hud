@@ -1,11 +1,10 @@
 //! System control-plane CLI subcommands:
 //! - `t3-hub telemetry <status|reconcile|set> [--home <dir>] [--plugin-dir <dir>] [--pid <pid>] [--enabled <true|false>] [--json]`
-//! - `t3-hub guardian [--mode=<plist-changed|upgrade-handoff|status|enable|disable>] [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]`
+//! - `t3-hub guardian [--mode=<plist-changed|upgrade-handoff|status|enable|disable>] [--deadline-ms <ms>] [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]`
 //! - `t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]`
 
 use crate::ops_cmd::{
     default_home_dir, next_val, parse_bool_flag, print_json_and_code, resolve_plugin_dir,
-    resolve_userdata_dir,
 };
 use serde_json::{Value, json};
 use std::env;
@@ -158,6 +157,8 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
     let mut plugin_dir: Option<PathBuf> = None;
     let mut userdata_dir: Option<PathBuf> = None;
     let mut app_path: Option<PathBuf> = None;
+    let mut prev_pid = None;
+    let mut deadline_ms = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -174,8 +175,10 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
             userdata_dir = Some(PathBuf::from(v));
         } else if let Some(v) = arg.strip_prefix("--app-path=") {
             app_path = Some(PathBuf::from(v));
-        } else if arg.starts_with("--prev-pid=") {
-            // Accepted for compatibility with LaunchAgent handoff flags.
+        } else if let Some(v) = arg.strip_prefix("--prev-pid=") {
+            prev_pid = Some(parse_prev_pid(v)?);
+        } else if let Some(v) = arg.strip_prefix("--deadline-ms=") {
+            deadline_ms = Some(parse_deadline_ms(v)?);
         } else {
             match arg {
                 "--mode" => mode = Some(next_val(args, &mut i, "--mode")?),
@@ -194,12 +197,15 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
                     app_path = Some(PathBuf::from(next_val(args, &mut i, "--app-path")?));
                 }
                 "--prev-pid" => {
-                    let _ = next_val(args, &mut i, "--prev-pid")?;
+                    prev_pid = Some(parse_prev_pid(&next_val(args, &mut i, "--prev-pid")?)?);
+                }
+                "--deadline-ms" => {
+                    deadline_ms = Some(parse_deadline_ms(&next_val(args, &mut i, arg)?)?);
                 }
                 "--json" => {}
                 "--help" | "-h" => {
                     println!(
-                        "Usage: t3-hub guardian --mode=<plist-changed|upgrade-handoff|status|enable|disable> [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]"
+                        "Usage: t3-hub guardian --mode=<plist-changed|upgrade-handoff|status|enable|disable> [--prev-pid <pid>] [--deadline-ms <ms>] [--app-path <app>] [--t3-userdata-dir <dir>] [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]"
                     );
                     return Ok(None);
                 }
@@ -220,7 +226,6 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
     let home = home_dir.clone().unwrap_or_else(default_home_dir);
     let _hub_dir = hub_dir.unwrap_or_else(|| home.join(".t3").join("hub"));
     let resolved_plugin_dir = resolve_plugin_dir(plugin_dir, home_dir.as_ref());
-    let resolved_userdata = resolve_userdata_dir(userdata_dir, &home);
 
     let mut cfg = GuardianConfig::with_home_dir(&home, current_uid());
     cfg.plugin_dir = resolved_plugin_dir;
@@ -258,7 +263,13 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
             }))),
         },
         "plist-changed" | "upgrade-handoff" => {
-            match mgr.run_live_handoff(&mode, &resolved_userdata, now_ms) {
+            match mgr.run_polling_handoff_with_deadline(
+                &mode,
+                userdata_dir.as_deref(),
+                prev_pid,
+                now_ms,
+                deadline_ms,
+            ) {
                 Ok(report) => serde_json::to_value(report)
                     .map(Some)
                     .map_err(|e| format!("failed to serialize guardian handoff report: {e}")),
@@ -274,6 +285,18 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
             "invalid --mode={other} (expected plist-changed|upgrade-handoff|status|enable|disable)"
         )),
     }
+}
+
+fn parse_deadline_ms(raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| "expected a non-negative integer for --deadline-ms (u64)".to_owned())
+}
+
+fn parse_prev_pid(raw: &str) -> Result<i32, String> {
+    raw.parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| "expected a positive --prev-pid".to_owned())
 }
 
 fn current_uid() -> u32 {
@@ -551,6 +574,7 @@ mod tests {
         for mode in ["plist-changed", "upgrade-handoff"] {
             let out = execute_guardian(&s(&[
                 &format!("--mode={mode}"),
+                "--deadline-ms=0",
                 "--home",
                 &home,
                 "--plugin-dir",
@@ -565,6 +589,64 @@ mod tests {
             assert_eq!(out["mode"], mode);
             assert_eq!(out["action"], "not_running");
             assert_eq!(out["decision"], "not_running");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guardian_prev_pid_accepts_both_forms_and_rejects_invalid_pids() -> T3Result<()> {
+        let dir = TempDir::new("prev-pid")?;
+        for flags in [vec!["--prev-pid=42"], vec!["--prev-pid", "42"]] {
+            let mut args = s(&[
+                "upgrade-handoff",
+                "--deadline-ms=0",
+                "--home",
+                &dir.0.to_string_lossy(),
+                "--app-path",
+                &dir.0.join("missing.app").to_string_lossy(),
+            ]);
+            args.extend(s(&flags));
+            let report = execute_guardian(&args).map_err(T3Error::Protocol)?;
+            assert!(report.is_some_and(|v| v["action"] == "not_running"));
+        }
+        for flag in [
+            "--prev-pid=0",
+            "--prev-pid=-1",
+            "--prev-pid=invalid",
+            "--prev-pid=2147483648",
+        ] {
+            assert!(execute_guardian(&s(&["upgrade-handoff", flag])).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guardian_deadline_accepts_both_forms_and_rejects_invalid_values() -> T3Result<()> {
+        let dir = TempDir::new("deadline-ms")?;
+        for flags in [vec!["--deadline-ms=0"], vec!["--deadline-ms", "1"]] {
+            let mut args = s(&[
+                "plist-changed",
+                "--home",
+                &dir.0.to_string_lossy(),
+                "--app-path",
+                &dir.0.join("missing.app").to_string_lossy(),
+            ]);
+            args.extend(s(&flags));
+            let report = execute_guardian(&args).map_err(T3Error::Protocol)?;
+            assert!(report.is_some_and(|v| v["action"] == "not_running"));
+        }
+        assert_eq!(parse_deadline_ms("18446744073709551615"), Ok(u64::MAX));
+        for flags in [
+            vec!["--deadline-ms"],
+            vec!["--deadline-ms="],
+            vec!["--deadline-ms", "-1"],
+            vec!["--deadline-ms=no"],
+            vec!["--deadline-ms=1.5"],
+            vec!["--deadline-ms=18446744073709551616"],
+        ] {
+            let mut args = s(&["plist-changed"]);
+            args.extend(s(&flags));
+            assert!(execute_guardian(&args).is_err_and(|err| err.contains("--deadline-ms")));
         }
         Ok(())
     }

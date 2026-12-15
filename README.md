@@ -51,9 +51,9 @@ Additional telemetry correctness:
 
 ## Install
 
-### Upgrade from v1.4.1 or v1.5.0 on Apple Silicon
+### Upgrade from v1.4.1, v1.5.0 or v1.5.1 on Apple Silicon
 
-Verify the checksum of the v1.5.1 full upgrade archive, extract it and run these commands from its directory. Finish active tasks and close T3 before applying or rolling back. UI reload alone cannot replace the native program and the loaded host modules.
+Verify the checksum of the v1.5.2 full upgrade archive, extract it and run these commands from its directory. Finish active tasks and close T3 before applying or rolling back. UI reload alone cannot replace the native program and the loaded host modules.
 
 ```bash
 node scripts/upgrade-hud.cjs --check
@@ -67,7 +67,7 @@ To restore the previous files, run `node scripts/upgrade-hud.cjs --rollback` fro
 ### Install from source
 
 ```bash
-git clone --branch v1.5.1 https://github.com/kingmaozi/t3-code-hud.git
+git clone --branch v1.5.2 https://github.com/kingmaozi/t3-code-hud.git
 cd t3-code-hud
 cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli
 ./install.sh

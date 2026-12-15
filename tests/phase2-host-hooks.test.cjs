@@ -837,8 +837,8 @@ test("P1-11: bin/t3-hud guardian and upgrade-handoff invoke real t3-hub and prop
 
   // 1. Real t3-hub guardian --mode=plist-changed and top-level upgrade-handoff.
   for (const args of [
-    ["guardian", "--mode=plist-changed", "--app-path", missingApp],
-    ["upgrade-handoff", "--app-path", missingApp],
+    ["guardian", "--mode=plist-changed", "--app-path", missingApp, "--deadline-ms=0"],
+    ["upgrade-handoff", "--app-path", missingApp, "--deadline-ms=0"],
   ]) {
     const res = spawnSync("/bin/bash", [path.join(REPO, "bin", "t3-hud"), ...args], {
       encoding: "utf8",

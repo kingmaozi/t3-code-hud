@@ -51,9 +51,9 @@
 
 ---
 
-## 从 v1.4.1 或 v1.5.0 升级（Apple Silicon）
+## 从 v1.4.1、v1.5.0 或 v1.5.1 升级（Apple Silicon）
 
-校验 v1.5.1 完整升级包的 SHA-256，解压后进入包目录。等任务完成并退出 T3 后再应用或回滚。仅重载界面无法替换原生程序和已加载的宿主模块。
+校验 v1.5.2 完整升级包的 SHA-256，解压后进入包目录。等任务完成并退出 T3 后再应用或回滚。仅重载界面无法替换原生程序和已加载的宿主模块。
 
 ```bash
 node scripts/upgrade-hud.cjs --check
@@ -65,7 +65,7 @@ node scripts/upgrade-hud.cjs --apply
 ## 从源码安装
 
 ```bash
-git clone --branch v1.5.1 https://github.com/kingmaozi/t3-code-hud.git
+git clone --branch v1.5.2 https://github.com/kingmaozi/t3-code-hud.git
 cd t3-code-hud
 cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli
 ./install.sh

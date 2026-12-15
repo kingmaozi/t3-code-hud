@@ -54,7 +54,7 @@ function fixture(t, version = "1.4.1") {
     const data = fs.readFileSync(path.join(pkg, sources[name]));
     return { name, sourcePath: sources[name], bytes: data.length, sha256: sha(data) };
   });
-  const info = { ok: true, binary: "t3-hub", version: "1.5.1", assets,
+  const info = { ok: true, binary: "t3-hub", version: "1.5.2", assets,
     capabilities: { rustDaemon: true, rustMemory: true, embeddedAssets: true, mcpMemoryOnly: true } };
   const binary = path.join(pkg, "bin/t3-hub");
   function updateProbe() {
@@ -73,11 +73,11 @@ console.log(JSON.stringify(${JSON.stringify(info)}));
   write(path.join(hud, "hud-release.json"), JSON.stringify({ version }));
   write(path.join(hud, "renderer-ui.js"), "old assembled renderer");
   for (const name of Object.keys(sources)) {
-    if (name !== "rust-daemon-bridge.cjs" || version === "1.5.0") write(path.join(hud, name), "old " + name, 0o644);
+    if (name !== "rust-daemon-bridge.cjs" || version !== "1.4.1") write(path.join(hud, name), "old " + name, 0o644);
   }
   write(path.join(root, "bin/t3-hud"), "old launcher", 0o755);
   write(path.join(root, "bin/t3-mcp-router"), "old router", 0o751);
-  if (version === "1.5.0") write(path.join(root, "bin/t3-hub"), "old native", 0o755);
+  if (version !== "1.4.1") write(path.join(root, "bin/t3-hub"), "old native", 0o755);
   for (const name of ["hud-plugin/config.json", "hud-plugin/hub-update.cjs", "hud-plugin/plugins/custom/ui.js",
     "hud-plugin/run/user-note", "userdata/settings.json", "hub/memory/old.md", "bin/user-hook"]) {
     write(path.join(root, name), "keep " + name);
@@ -105,11 +105,11 @@ fs.renameSync = function (src, dest) {
   return { home, root, pkg, hud, run, info, updateProbe };
 }
 
-for (const version of ["1.4.1", "1.5.0"]) {
+for (const version of ["1.4.1", "1.5.0", "1.5.1"]) {
   test(`offline HUD ${version} upgrade and rollback preserve private files, modes and old-only files`, (t) => {
     const { root, pkg, hud, run } = fixture(t, version);
     const original = snapshot(root);
-    assert.deepEqual(run(["--check"]), { ok: true, from: version, to: "1.5.1" });
+    assert.deepEqual(run(["--check"]), { ok: true, from: version, to: "1.5.2" });
     assert.deepEqual(snapshot(root, true), original);
     const { backupDir } = run(["--apply"]);
     assert.equal(mode(backupDir), 0o700);
@@ -123,9 +123,9 @@ for (const version of ["1.4.1", "1.5.0"]) {
       expected[rel] = [0o700, sha(fs.readFileSync(path.join(pkg, rel)))];
     }
     const renderer = assembleRenderer(fs.readFileSync(path.join(pkg, "src/renderer-ui.js"), "utf8"),
-      fs.readFileSync(path.join(pkg, "src/hub-drawer-ui.js"), "utf8"), { version: "1.5.1" });
+      fs.readFileSync(path.join(pkg, "src/hub-drawer-ui.js"), "utf8"), { version: "1.5.2" });
     expected["hud-plugin/renderer-ui.js"] = [0o600, sha(renderer)];
-    expected["hud-plugin/hud-release.json"] = [0o600, sha('{"version":"1.5.1"}\n')];
+    expected["hud-plugin/hud-release.json"] = [0o600, sha('{"version":"1.5.2"}\n')];
     assert.deepEqual(installed, expected);
     write(path.join(hud, "config.json"), "user changed setting");
     original["hud-plugin/config.json"] = [0o600, sha("user changed setting")];
@@ -137,10 +137,10 @@ for (const version of ["1.4.1", "1.5.0"]) {
 test("rejects stale native version, missing capabilities, mismatched or duplicated embedded assets before backup", (t) => {
   const { root, info, run, updateProbe, pkg } = fixture(t);
   const original = snapshot(root);
-  info.version = "1.5.0";
+  info.version = "1.5.1";
   updateProbe();
   run(["--apply"], /version does not match/);
-  info.version = "1.5.1";
+  info.version = "1.5.2";
   info.capabilities.embeddedAssets = false;
   updateProbe();
   run(["--check"], /capability/);
@@ -157,7 +157,7 @@ test("rejects stale native version, missing capabilities, mismatched or duplicat
 });
 
 test("refuses unsupported or absent installs, unexpected options and incomplete packages", (t) => {
-  const { root, run, pkg, hud } = fixture(t, "1.5.2");
+  const { root, run, pkg, hud } = fixture(t, "1.5.3");
   const original = snapshot(root);
   run(["--apply"], /Expected installed HUD/);
   run(["--apply", "--save-renderer"], /Usage/);
