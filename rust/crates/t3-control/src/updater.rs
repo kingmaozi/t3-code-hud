@@ -21,6 +21,10 @@ use t3_core::{SafePathGuard, T3Error, T3Result, sha256_hex};
 
 use crate::http_transport::{HttpRequest, HttpTransport, ParsedUrl};
 
+#[path = "updater_r2.rs"]
+pub(crate) mod updater_r2;
+use updater_r2::Feed;
+
 /// GitHub repository slug for HUD releases.
 pub const REPOSITORY: &str = "kingmaozi/t3-code-hud";
 /// GitHub Releases base URL.
@@ -509,9 +513,21 @@ pub enum UpdateCheckStatus {
 }
 
 /// Result returned by [`HudUpdater::check`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCheckResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_native_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_command: Option<String>,
     /// Whether the check succeeded.
     pub ok: bool,
     /// Status variant when `ok == true`.
@@ -538,9 +554,21 @@ pub struct UpdateCheckResult {
 }
 
 /// Result returned by [`HudUpdater::apply`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateApplyResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_native_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apply_command: Option<String>,
     /// Whether activation succeeded.
     pub ok: bool,
     /// `"updated"` or `"current"` on success.
@@ -630,6 +658,75 @@ pub fn load_journal(run_guard: &SafePathGuard) -> Result<Option<UpdateJournal>, 
         }
     }
     Ok(Some(journal))
+}
+
+/// Local IPC for signed updates only. Feed requests always use the separate
+/// HTTPS transport. Do not follow redirects or forward runtime tokens to a proxy.
+pub struct HudRuntimeTransport(pub PathBuf);
+
+impl HttpTransport for HudRuntimeTransport {
+    fn request(&self, req: &HttpRequest) -> T3Result<crate::HttpResponse> {
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+        if !updater_r2::custom_feed_configured(&self.0)? {
+            return crate::CurlStdinTransport::default().request(req);
+        }
+        let url = ParsedUrl::parse(&req.url)?;
+        let port = url.port.ok_or_else(UpdateFailure::unavailable)?;
+        let route = url.path_and_query.as_str();
+        if url.scheme != "http"
+            || url.host != "127.0.0.1"
+            || url.has_userinfo
+            || req.allow_redirects
+            || !matches!(
+                (req.method, route),
+                (crate::HttpMethod::Get, "/admin/status")
+                    | (
+                        crate::HttpMethod::Post,
+                        "/reload" | "/admin/reload-ui" | "/rpc"
+                    )
+            )
+        {
+            return Err(UpdateFailure::unavailable().into());
+        }
+        let token = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("X-T3-Hud-Token"))
+            .map(|(_, v)| v)
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(UpdateFailure::unavailable)?;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let mut stream = TcpStream::connect_timeout(&addr, req.timeout)?;
+        stream.set_write_timeout(Some(req.timeout))?;
+        let body = req.body.as_deref().unwrap_or_default();
+        // HTTP/1.0 requests avoid chunked encoding on the Node admin endpoint.
+        write!(
+            stream,
+            "{} {route} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-T3-Hud-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            req.method.as_str(),
+            body.len()
+        )?;
+        stream.write_all(body)?;
+        let deadline = std::time::Instant::now() + req.timeout;
+        let limit = req.max_bytes.saturating_add(64 * 1024);
+        let mut raw = Vec::new();
+        let mut buf = [0; 8192];
+        loop {
+            stream.set_read_timeout(Some(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            ))?;
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() + n > limit {
+                return Err(UpdateFailure::unavailable().into());
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        crate::parse_curl_include_response(&raw, req.max_bytes)
+    }
 }
 
 /// Trait abstracting the running HUD reload controller so tests never hit live IPC.
@@ -806,6 +903,10 @@ pub fn recover_update(
 pub struct HudUpdaterConfig {
     /// Installed HUD plugin directory (`~/.t3/hud-plugin`).
     pub plugin_dir: PathBuf,
+    /// Hub data root for staged native packages.
+    pub hub_dir: PathBuf,
+    /// Fixed at startup so a hot update cannot raise the native compatibility floor.
+    pub installed_native_version: Option<String>,
     /// Optional external installer lock path (`~/.t3/hud-install.lock`).
     pub install_lock: PathBuf,
     /// Latest release API endpoint URL (defaults to [`LATEST_RELEASE_API_URL`]).
@@ -823,6 +924,8 @@ impl HudUpdaterConfig {
         let dir = plugin_dir.as_ref().to_path_buf();
         let install_lock = dir.parent().unwrap_or(&dir).join("hud-install.lock");
         Self {
+            hub_dir: dir.parent().unwrap_or(&dir).join("hub"),
+            installed_native_version: read_installed_version(&dir),
             plugin_dir: dir,
             install_lock,
             latest_api_url: LATEST_RELEASE_API_URL.to_owned(),
@@ -834,6 +937,7 @@ impl HudUpdaterConfig {
 
 #[derive(Debug, Clone)]
 struct CachedCheck {
+    feed: Option<Feed>,
     checked_at: u64,
     current_version: String,
     result: UpdateCheckResult,
@@ -841,6 +945,8 @@ struct CachedCheck {
 
 #[derive(Debug, Clone)]
 struct ReleaseLookup {
+    mode: Option<String>,
+    min_native_version: Option<String>,
     status: UpdateCheckStatus,
     current_version: String,
     available_version: Option<String>,
@@ -884,7 +990,18 @@ impl<T: HttpTransport> HudUpdater<T> {
         SafePathGuard::new(&run_dir).map_err(|_| UpdateFailure::unavailable())
     }
 
-    fn lookup_release(&self, current_version: &str) -> Result<ReleaseLookup, UpdateFailure> {
+    fn lookup_release(
+        &self,
+        current_version: &str,
+        feed: Option<&Feed>,
+    ) -> Result<ReleaseLookup, UpdateFailure> {
+        if let Some(feed) = feed {
+            return feed.lookup(
+                &self.transport,
+                current_version,
+                self.config.installed_native_version.as_deref(),
+            );
+        }
         let bytes = download_with_redirect_guard(
             &self.transport,
             &self.config.latest_api_url,
@@ -911,6 +1028,8 @@ impl<T: HttpTransport> HudUpdater<T> {
         }
         if !is_newer(version, current_version) {
             return Ok(ReleaseLookup {
+                mode: None,
+                min_native_version: None,
                 status: UpdateCheckStatus::Current,
                 current_version: current_version.to_owned(),
                 available_version: None,
@@ -960,6 +1079,8 @@ impl<T: HttpTransport> HudUpdater<T> {
             UpdateCheckStatus::Unsupported
         };
         Ok(ReleaseLookup {
+            mode: None,
+            min_native_version: None,
             status,
             current_version: current_version.to_owned(),
             available_version: Some(version.to_owned()),
@@ -981,6 +1102,7 @@ impl<T: HttpTransport> HudUpdater<T> {
                 cached: None,
                 code: Some(err.code),
                 error: Some(err.message),
+                ..Default::default()
             },
         }
     }
@@ -1015,6 +1137,7 @@ impl<T: HttpTransport> HudUpdater<T> {
                     cached: None,
                     code: None,
                     error: None,
+                    ..Default::default()
                 });
             }
         }
@@ -1025,11 +1148,13 @@ impl<T: HttpTransport> HudUpdater<T> {
             return Err(UpdateFailure::unavailable());
         }
 
+        let feed = Feed::read(&self.config.plugin_dir)?;
         let now = self.now_ms();
         if background
             && self.config.background_cache_ms > 0
             && let Ok(guard) = self.cached_check.lock()
             && let Some(cached) = guard.as_ref()
+            && cached.feed == feed
             && cached.current_version == current_version
             && now >= cached.checked_at
             && (now - cached.checked_at) < self.config.background_cache_ms
@@ -1039,9 +1164,12 @@ impl<T: HttpTransport> HudUpdater<T> {
             return Ok(out);
         }
 
-        let lookup = self.lookup_release(&current_version)?;
+        let lookup = self.lookup_release(&current_version, feed.as_ref())?;
         let result = UpdateCheckResult {
             ok: true,
+            mode: lookup.mode,
+            channel: feed.as_ref().map(|f| f.channel.clone()),
+            min_native_version: lookup.min_native_version,
             status: Some(lookup.status),
             current_version: Some(lookup.current_version),
             available_version: lookup.available_version,
@@ -1049,9 +1177,11 @@ impl<T: HttpTransport> HudUpdater<T> {
             cached: None,
             code: None,
             error: None,
+            ..Default::default()
         };
         if let Ok(mut guard) = self.cached_check.lock() {
             *guard = Some(CachedCheck {
+                feed,
                 checked_at: self.now_ms(),
                 current_version,
                 result: result.clone(),
@@ -1076,6 +1206,7 @@ impl<T: HttpTransport> HudUpdater<T> {
                 current_version: None,
                 code: Some(err.code),
                 error: Some(err.message),
+                ..Default::default()
             },
         }
     }
@@ -1132,8 +1263,11 @@ impl<T: HttpTransport> HudUpdater<T> {
             recover_update(&self.config.plugin_dir, &run_guard, &interrupted, runtime)?;
         }
 
-        // Fail closed before any network fetch or disk write if no live reload runtime is ready.
-        runtime.ready().map_err(|_| UpdateFailure::unavailable())?;
+        // GitHub only supports hot reload. A signed feed may select offline staging.
+        let feed = Feed::read(&self.config.plugin_dir)?;
+        if feed.is_none() {
+            runtime.ready().map_err(|_| UpdateFailure::unavailable())?;
+        }
 
         let current = read_installed_version(&self.config.plugin_dir)
             .ok_or_else(UpdateFailure::unavailable)?;
@@ -1146,8 +1280,10 @@ impl<T: HttpTransport> HudUpdater<T> {
                 ok: true,
                 status: Some("current".to_owned()),
                 current_version: Some(current),
+                channel: feed.map(|f| f.channel),
                 code: None,
                 error: None,
+                ..Default::default()
             });
         }
         if !is_newer(expected_version, &current) {
@@ -1157,7 +1293,7 @@ impl<T: HttpTransport> HudUpdater<T> {
             ));
         }
 
-        let lookup = self.lookup_release(&current)?;
+        let lookup = self.lookup_release(&current, feed.as_ref())?;
         let Some(asset) = lookup.asset else {
             return Err(UpdateFailure::new(
                 UpdateErrorCode::UpdateChanged,
@@ -1173,6 +1309,10 @@ impl<T: HttpTransport> HudUpdater<T> {
             ));
         }
 
+        let staged = lookup.mode.as_deref() == Some("staged");
+        if feed.is_some() && !staged {
+            runtime.ready().map_err(|_| UpdateFailure::unavailable())?;
+        }
         if auto {
             if !read_auto_hot_update_enabled(&self.config.plugin_dir) {
                 return Err(UpdateFailure::new(
@@ -1183,21 +1323,33 @@ impl<T: HttpTransport> HudUpdater<T> {
             write_auto_attempt(&run_guard, expected_version, self.now_ms())?;
         }
 
-        let bytes = download_with_redirect_guard(
-            &self.transport,
-            &asset.url,
-            asset.size,
-            "application/octet-stream",
-            true,
-            Duration::from_secs(25),
-        )?;
+        let bytes = if let Some(source) = &feed {
+            source.download(
+                &self.transport,
+                &asset.url,
+                asset.size,
+                Duration::from_secs(if staged { 120 } else { 25 }),
+            )?
+        } else {
+            download_with_redirect_guard(
+                &self.transport,
+                &asset.url,
+                asset.size,
+                "application/octet-stream",
+                true,
+                Duration::from_secs(25),
+            )?
+        };
         if bytes.len() != asset.size || sha256_hex(&bytes) != asset.digest {
             return Err(UpdateFailure::invalid());
         }
 
-        let bundle: UpdateBundle =
-            serde_json::from_slice(&bytes).map_err(|_| UpdateFailure::invalid())?;
-        validate_bundle(&bundle, expected_version).map_err(|_| UpdateFailure::invalid())?;
+        if Feed::read(&self.config.plugin_dir)? != feed {
+            return Err(UpdateFailure::new(
+                UpdateErrorCode::UpdateChanged,
+                "Update source changed.",
+            ));
+        }
 
         if auto && !read_auto_hot_update_enabled(&self.config.plugin_dir) {
             return Err(UpdateFailure::new(
@@ -1206,7 +1358,23 @@ impl<T: HttpTransport> HudUpdater<T> {
             ));
         }
 
-        let res = self.activate_bundle(&bundle, &run_guard, runtime, &current)?;
+        if staged && let Some(source) = &feed {
+            return source.stage(
+                &self.config.hub_dir,
+                &bytes,
+                &asset.digest,
+                expected_version,
+                current,
+                lookup.min_native_version,
+            );
+        }
+        let bundle: UpdateBundle =
+            serde_json::from_slice(&bytes).map_err(|_| UpdateFailure::invalid())?;
+        validate_bundle(&bundle, expected_version).map_err(|_| UpdateFailure::invalid())?;
+        let mut res = self.activate_bundle(&bundle, &run_guard, runtime, &current)?;
+        res.mode = lookup.mode;
+        res.channel = feed.map(|f| f.channel);
+        res.min_native_version = lookup.min_native_version;
         clear_auto_attempts(&run_guard);
         self.invalidate_cache();
         Ok(res)
@@ -1398,6 +1566,7 @@ impl<T: HttpTransport> HudUpdater<T> {
                 current_version: Some(bundle.version.clone()),
                 code: None,
                 error: None,
+                ..Default::default()
             }),
             Err(_) => {
                 recover_update(&self.config.plugin_dir, run_guard, &journal, runtime)?;

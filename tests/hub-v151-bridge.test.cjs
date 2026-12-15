@@ -161,18 +161,30 @@ test("remote runtime follows the current task and retains compatible ACP driver 
   const payload = {
     threadId: tid, provider: "ACPRegistry", taskStartedAtMs: 10000, sampledAtMs: 19000, taskRunId: "current",
     turns: [{ driver: "acpRegistry_A", startedMs: 11000, completedMs: 13000, usage: { inputTokens: 500, outputTokens: 50 } }],
-    subagents: [{ status: "running", runId: "old", startedAt: 10000 }, { status: "running", startedAt: 5000 },
-      { status: "running", runId: "current", startedAt: 12000 }],
+    subagents: [
+      { status: "completed", runId: "old", startedAt: "5000", completedAt: 18000 },
+      { status: "running", runId: "wakeup-2", startedAt: "12000" },
+      { status: "completed", startedAt: null, completedAt: 17000 },
+    ],
   };
   const active = await host.priceRemoteProjection(payload);
   assert.deepEqual(active.taskRuntime, { isRunning: true, mainRunning: false, activeSubagentCount: 1,
     startedAtMs: 10000, completedAtMs: null, elapsedMs: 9000 });
   assert.equal(active.context.used, 550);
-  payload.subagents[2].completedAt = new Date(16000).toISOString();
+  payload.subagents[1].completedAt = new Date(15000).toISOString();
+  const wakeupDone = await host.priceRemoteProjection(payload);
+  assert.equal(wakeupDone.taskRuntime.completedAtMs, 15000);
+  payload.subagents.push({ status: "completed", runId: "current", startedAt: null, completedAt: "16000" });
   const done = await host.priceRemoteProjection({ ...payload, provider: "acpRegistry_B" });
   assert.equal(done.context.used, null);
   assert.deepEqual(done.taskRuntime, { isRunning: false, mainRunning: false, activeSubagentCount: 0,
     startedAtMs: 10000, completedAtMs: 16000, elapsedMs: 6000 });
+  const busy = await host.priceRemoteProjection({ ...payload, subagents: [...payload.subagents,
+    { status: "running", runId: "old", startedAt: 5000 },
+    { status: " Waiting ", run_id: "other", completed_at: " " },
+  ] });
+  assert.deepEqual(busy.taskRuntime, { isRunning: true, mainRunning: false, activeSubagentCount: 2,
+    startedAtMs: 10000, completedAtMs: null, elapsedMs: 9000 });
   const main = await host.priceRemoteProjection({ ...payload, isRunning: true, taskStartedAtMs: null });
   assert.equal(main.taskRuntime.elapsedMs, 8000);
   assert.equal(main.taskRuntime.mainRunning, true);

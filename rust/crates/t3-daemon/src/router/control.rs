@@ -217,10 +217,27 @@ impl HubRouter {
         resp
     }
 
-    pub(super) fn handle_config_set(&self, payload: &Value) -> Value {
+    pub(super) fn handle_config_set(&self, payload: &Value, trusted_local_admin: bool) -> Value {
         let Some(patch) = payload.as_object() else {
             return err_json("INVALID_PARAMS", "config:set payload must be a JSON object");
         };
+        // Match t3-control's updater_r2::CONFIG_FIELDS before any config or profile write.
+        const TRUST_FIELDS: [&str; 4] = [
+            "updateFeedUrl",
+            "updateChannel",
+            "updatePublicKey",
+            "updateAllowedHosts",
+        ];
+        if !trusted_local_admin
+            && TRUST_FIELDS.iter().any(|&key| {
+                patch.contains_key(key) || payload.get("patch").and_then(|p| p.get(key)).is_some()
+            })
+        {
+            return err_json(
+                "ADMIN_REQUIRED",
+                "Only a trusted local administrator can change update sources or signing keys.",
+            );
+        }
         // Let the guard own both opt-out keys and its rollback-capable profile write.
         let mut fields = patch.clone();
         let disable = patch
@@ -486,12 +503,13 @@ impl HubRouter {
             .get("auto")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // Only a validated manual recovery may reach apply before ready(). The
-        // updater re-reads the journal under its lock and gates downloads itself.
+        // Signed feeds select hot vs offline staging under the updater lock.
+        // Keep the legacy preflight for GitHub and interrupted manual recovery.
+        let custom = t3_control::custom_feed_configured(&self.plugin_dir);
         let recovering = !auto
             && SafePathGuard::open_existing_dir_no_follow(&self.plugin_dir.join("run"))
                 .is_ok_and(|guard| matches!(load_journal(&guard), Ok(Some(_))));
-        if !recovering && self.updater_runtime.ready().is_err() {
+        if !recovering && matches!(custom, Ok(false)) && self.updater_runtime.ready().is_err() {
             return err_json(
                 "HUD_UNAVAILABLE",
                 "The running HUD is unavailable for a hot update.",

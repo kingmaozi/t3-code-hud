@@ -1,4 +1,4 @@
-//! Task time spans human follow-ups and all descendants of the same run.
+//! Task time spans the human prompt and subsequent agent wakeups.
 use super::payload::parse_json_opt;
 use super::sqlite::{is_missing_schema_error, table_columns};
 use super::types::ProviderTurnRow;
@@ -170,25 +170,18 @@ fn task_start(conn: &Connection, thread: &str) -> T3Result<Option<HumanMessage>>
 }
 
 fn subagent_belongs_to_task(sub: &SubagentSummary, run: Option<&str>, start: Option<i64>) -> bool {
-    let sub_run = sub
-        .run_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let (Some(run), Some(id)) = (run, sub_run) {
-        return run == id;
+    let Some(start) = start else { return true };
+    // An agent wakeup can allocate a new run ID within the same human task.
+    if let Some(child) = sub.started_at.as_deref().and_then(timestamp) {
+        return child >= start.saturating_sub(START_SKEW_MS);
     }
-    match (start, sub.started_at.as_deref().and_then(timestamp)) {
-        (Some(task), Some(child)) => child >= task.saturating_sub(START_SKEW_MS),
-        (Some(_), None) => run.is_none(),
-        _ => true,
-    }
+    run.is_some_and(|id| sub.run_id.as_deref().map(str::trim) == Some(id))
 }
 
 fn is_active_subagent_status(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "running" | "starting" | "pending" | "waiting" | "queued"
+        "running" | "starting" | "pending" | "waiting" | "queued" | "in_progress"
     )
 }
 
@@ -218,15 +211,11 @@ pub(super) fn compute_task_runtime(
         .as_ref()
         .map(|m| m.created_ms)
         .or_else(|| turns.iter().map(|t| t.start).max());
-    let scoped = subs
+    // Any unfinished child keeps the thread busy. Only task-local ends freeze its clock.
+    let active_subagent_count = subs
         .iter()
-        .filter(|s| subagent_belongs_to_task(s, run, started_at_ms));
-    let active_subagent_count = scoped
-        .clone()
         .filter(|s| {
-            s.status
-                .as_deref()
-                .is_some_and(is_active_subagent_status)
+            s.status.as_deref().is_some_and(is_active_subagent_status)
                 && s.completed_at
                     .as_deref()
                     .is_none_or(|end| end.trim().is_empty())
@@ -240,18 +229,10 @@ pub(super) fn compute_task_runtime(
             .iter()
             .filter(|t| t.start >= threshold)
             .filter_map(|t| t.end);
-        let sub_ends = scoped.filter_map(|s| {
-            // A matching run ID can establish ownership even without a start timestamp.
-            let eligible = s
-                .started_at
-                .as_deref()
-                .and_then(timestamp)
-                .map_or(run.is_some(), |ms| ms >= threshold);
-            s.completed_at
-                .as_deref()
-                .filter(|_| eligible)
-                .and_then(timestamp)
-        });
+        let sub_ends = subs
+            .iter()
+            .filter(|s| subagent_belongs_to_task(s, run, started_at_ms))
+            .filter_map(|s| s.completed_at.as_deref().and_then(timestamp));
         main_ends.chain(sub_ends).filter(|end| *end >= start).max()
     });
     let end = if is_running {

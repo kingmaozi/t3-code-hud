@@ -271,6 +271,7 @@ pub(crate) fn resolve_host_target(
     t3_userdata_dir: &Path,
     host: &str,
     target: &DiscoveredTarget,
+    inspect_only: bool,
 ) -> Result<ResolvedTarget, TargetError> {
     let config_home = home_dir.join(".config");
     match host {
@@ -295,7 +296,9 @@ pub(crate) fn resolve_host_target(
                 }
                 codex_home = expanded;
             }
-            if !dir_exists_no_symlink(&codex_home) {
+            // Magpie can own Codex before it has materialized even the .codex directory.
+            // Inspect from the trusted home so missing and unsafe paths stay distinct.
+            if !inspect_only && !dir_exists_no_symlink(&codex_home) {
                 return Err((
                     "pending",
                     "target_directory_missing",
@@ -304,7 +307,11 @@ pub(crate) fn resolve_host_target(
                 ));
             }
             Ok(ResolvedTarget {
-                anchor_dir: codex_home.clone(),
+                anchor_dir: if inspect_only {
+                    home_dir.to_owned()
+                } else {
+                    codex_home.clone()
+                },
                 config_path: codex_home.join("config.toml"),
                 kind: TargetKind::Standard(HostConfigFormat::Toml),
                 custom_config_dir: custom,
@@ -438,11 +445,73 @@ pub(crate) fn apply_standard_target(
     }
 }
 
+// Match the configured router itself, including the portable wrappers emitted by Hub.
+// A basename alone cannot distinguish a custom command or an unrelated shell script.
+fn router_invocation(command: &str, args: &[&str], home: &Path, spec: &McpServerSpec) -> bool {
+    let is_router = |path: &str| {
+        let expected = Path::new(&spec.command);
+        Path::new(path) == expected
+            || ["~/", "$HOME/", "${HOME}/"].iter().any(|prefix| {
+                path.strip_prefix(prefix)
+                    .is_some_and(|rest| home.join(rest) == expected)
+            })
+    };
+    let valid_args = |args: &[&str]| matches!(args, [] | ["--memory-only"]);
+    if is_router(command) {
+        return valid_args(args);
+    }
+    let base = Path::new(command)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    match (base.to_ascii_lowercase().as_str(), args) {
+        ("node" | "nodejs" | "node.exe" | "nodejs.exe", [router, rest @ ..]) => {
+            is_router(router) && valid_args(rest)
+        }
+        ("sh", ["-c", script]) => {
+            let script = script.trim();
+            if script.contains([';', '&', '|', '`', '\r', '\n']) || script.contains("$(") {
+                return false;
+            }
+            let script = script
+                .strip_prefix("exec")
+                .filter(|s| s.starts_with(char::is_whitespace))
+                .map_or(script, str::trim_start);
+            let bin = script
+                .strip_suffix("--memory-only")
+                .filter(|s| s.ends_with(char::is_whitespace))
+                .map_or(script, str::trim_end);
+            let path = bin
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| bin.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .or_else(|| (!bin.contains(char::is_whitespace)).then_some(bin));
+            path.is_some_and(is_router)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_enabled_json_router(entry: &Value, home: &Path, spec: &McpServerSpec) -> bool {
+    let Some(command) = entry.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let args = match entry.get("args") {
+        None => Some(Vec::new()),
+        Some(Value::Array(args)) => args.iter().map(Value::as_str).collect::<Option<Vec<_>>>(),
+        _ => None,
+    };
+    entry.get("enabled").is_none_or(|v| v == true)
+        && entry.get("disabled").is_none_or(|v| v == false)
+        && args.is_some_and(|args| router_invocation(command, &args, home, spec))
+}
+
 pub(crate) fn inspect_standard_target(
     anchor_dir: &Path,
     config_path: &Path,
     format: HostConfigFormat,
     spec: &McpServerSpec,
+    home: &Path,
 ) -> (&'static str, String) {
     let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(anchor_dir) else {
         return ("unknown", "target_directory_unsafe".to_owned());
@@ -463,9 +532,15 @@ pub(crate) fn inspect_standard_target(
             let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
                 return ("unknown", "toml_invalid".to_owned());
             };
-            let Some(servers) = doc.get("mcp_servers").and_then(toml_edit::Item::as_table) else {
+            let Some(root) = doc.get("mcp_servers") else {
                 return ("missing", "entry_missing".to_owned());
             };
+            let Some(servers) = root.as_table_like() else {
+                return ("unknown", "mcp_servers_invalid".to_owned());
+            };
+            if servers.contains_key(&spec.server_name) && servers.contains_key("t3-hub") {
+                return ("conflict", "duplicate_hub_entries".to_owned());
+            }
             let Some(entry) = servers
                 .get(&spec.server_name)
                 .or_else(|| servers.get("t3-hub"))
@@ -473,15 +548,26 @@ pub(crate) fn inspect_standard_target(
                 return ("missing", "entry_missing".to_owned());
             };
             let cmd = entry
-                .as_table()
-                .and_then(|t| t.get("command").and_then(toml_edit::Item::as_str))
-                .or_else(|| {
-                    entry
-                        .as_inline_table()
-                        .and_then(|t| t.get("command").and_then(toml_edit::Value::as_str))
-                })
+                .get("command")
+                .and_then(toml_edit::Item::as_str)
                 .unwrap_or("");
-            if looks_like_hub_command(cmd, &spec.command) {
+            let args = match entry.get("args") {
+                None => Some(Vec::new()),
+                Some(args) => args.as_array().and_then(|values| {
+                    values
+                        .iter()
+                        .map(toml_edit::Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                }),
+            };
+            if entry
+                .get("enabled")
+                .is_none_or(|v| v.as_bool() == Some(true))
+                && entry
+                    .get("disabled")
+                    .is_none_or(|v| v.as_bool() == Some(false))
+                && args.is_some_and(|args| router_invocation(cmd, &args, home, spec))
+            {
                 ("configured", "router_memory_only".to_owned())
             } else {
                 ("conflict", "hub_entry_custom".to_owned())
@@ -494,17 +580,22 @@ pub(crate) fn inspect_standard_target(
             let Ok(Value::Object(root)) = serde_json::from_str::<Value>(text) else {
                 return ("unknown", "json_invalid".to_owned());
             };
-            let Some(servers) = root.get("mcpServers").and_then(Value::as_object) else {
+            let Some(raw) = root.get("mcpServers") else {
                 return ("missing", "entry_missing".to_owned());
             };
+            let Some(servers) = raw.as_object() else {
+                return ("unknown", "mcp_servers_invalid".to_owned());
+            };
+            if servers.contains_key(&spec.server_name) && servers.contains_key("t3-hub") {
+                return ("conflict", "duplicate_hub_entries".to_owned());
+            }
             let Some(entry) = servers
                 .get(&spec.server_name)
                 .or_else(|| servers.get("t3-hub"))
             else {
                 return ("missing", "entry_missing".to_owned());
             };
-            let cmd = entry.get("command").and_then(Value::as_str).unwrap_or("");
-            if looks_like_hub_command(cmd, &spec.command) {
+            if is_enabled_json_router(entry, home, spec) {
                 ("configured", "router_memory_only".to_owned())
             } else {
                 ("conflict", "hub_entry_custom".to_owned())

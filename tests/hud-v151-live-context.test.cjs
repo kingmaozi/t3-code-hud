@@ -50,6 +50,39 @@ function fixture() {
   };
 }
 
+test("fallback keeps the human task clock through wakeups and waits for earlier children", () => {
+  const ctx = renderer();
+  const child = { run_id: "ordinal:127", started_at: "17000", completed_at: null };
+  const payload = {
+    taskRunId: "ordinal:126", taskStartedAtMs: 10000, sampledAtMs: 25000, isRunning: false,
+    subagents: [
+      { runId: "ordinal:126", startedAt: 11000, completedAt: 15000, status: "completed" },
+      child,
+    ],
+  };
+  const runtime = () => ctx.buildLocalProjectionFallback(payload).taskRuntime;
+  for (const status of ["running", "starting", "pending", "waiting", "queued", " IN_PROGRESS "]) {
+    child.status = status;
+    assert.deepEqual({ ...runtime() }, {
+      isRunning: true, mainRunning: false, activeSubagentCount: 1,
+      startedAtMs: 10000, completedAtMs: null, elapsedMs: 15000,
+    });
+  }
+  child.completed_at = "23000";
+  assert.equal(runtime().isRunning, false);
+  assert.equal(runtime().completedAtMs, 23000);
+  assert.equal(runtime().elapsedMs, 13000);
+  child.started_at = null;
+  assert.equal(runtime().completedAtMs, 15000);
+  child.run_id = "ordinal:126";
+  assert.equal(runtime().completedAtMs, 23000);
+  child.started_at = 7999;
+  assert.equal(runtime().completedAtMs, 15000);
+  child.completed_at = null;
+  assert.equal(runtime().isRunning, true);
+  assert.equal(runtime().completedAtMs, null);
+});
+
 test("remote projections retain child thread identities without treating run IDs as threads", () => {
   const p = fixture();
   p.subagents = [{childThreadId: "thread:a"}, {child_thread_id: "thread:b"}, {runId: "unrelated"}];

@@ -38,8 +38,8 @@ fn task_runtime_tracks_descendants_after_main_finishes_and_freezes_at_last_compl
         INSERT INTO orchestration_v2_projection_subagents VALUES
           ('t','parent','current','child','completed',11000,13000),
           ('child','grandchild','nested',NULL,' Running ',12000,' '),
-          ('t','old','previous',NULL,'completed',12000,99000),
-          ('t','stale','previous',NULL,'running',12000,NULL),
+          ('t','old','previous',NULL,'completed',7999,99000),
+          ('t','stale','previous',NULL,'running',7000,NULL),
           ('t','closed','current',NULL,'running',11000,12000);
     "#)?;
     let mut agg = TelemetryAggregator::new(paths);
@@ -48,12 +48,17 @@ fn task_runtime_tracks_descendants_after_main_finishes_and_freezes_at_last_compl
     let runtime = &active["taskRuntime"];
     assert_eq!(runtime["mainRunning"], false);
     assert_eq!(runtime["isRunning"], true);
-    assert_eq!(runtime["activeSubagentCount"], 1);
+    assert_eq!(runtime["activeSubagentCount"], 2);
     assert_eq!(runtime["startedAtMs"], 10000);
     assert!(runtime["elapsedMs"].as_u64().is_some_and(|ms| ms > 0));
     assert_eq!(runtime["completedAtMs"], json!(null));
 
     conn.execute("UPDATE orchestration_v2_projection_subagents SET completed_at=16000 WHERE subagent_id='grandchild'", [])?;
+    let previous = agg.aggregate_thread(Some("t"))?.task_runtime;
+    assert!(previous.is_running);
+    assert_eq!(previous.active_subagent_count, 1);
+    assert_eq!(previous.completed_at_ms, None);
+    conn.execute("UPDATE orchestration_v2_projection_subagents SET completed_at=18000 WHERE subagent_id='stale'", [])?;
     let done = serde_json::to_value(agg.aggregate_thread(Some("t"))?)?;
     assert_eq!(
         done["taskRuntime"],
@@ -157,8 +162,81 @@ fn payload_only_messages_use_run_id_and_skew_when_scoping_subagents() -> TestRes
     let result = compute_task_runtime(&conn, "t", false, &subs, &[], 16000)?;
     assert_eq!(result.started_at_ms, Some(10000));
     assert!(!result.main_running && result.is_running);
-    assert_eq!(result.active_subagent_count, 3);
+    assert_eq!(result.active_subagent_count, 6);
     assert_eq!(result.elapsed_ms, Some(6000));
+    let mut finished = subs;
+    for sub in &mut finished {
+        sub.completed_at = Some(
+            match (sub.started_at.as_deref(), sub.run_id.as_deref()) {
+                (Some("8000"), _) => "18000",
+                (None, Some("r")) => "17000",
+                (Some("12500"), _) => "16000",
+                _ => "99000",
+            }
+            .to_owned(),
+        );
+    }
+    let done = compute_task_runtime(&conn, "t", false, &finished, &[], 100000)?;
+    assert_eq!(done.completed_at_ms, Some(18000));
+    Ok(())
+}
+
+#[test]
+fn agent_wakeup_keeps_human_task_clock_until_later_child_finishes() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(r#"
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,run_id TEXT,created_at INTEGER,payload_json TEXT) STRICT;
+        INSERT INTO orchestration_v2_projection_messages VALUES
+          ('t','user','ordinal:126',10000,'{"createdBy":"user"}'),
+          ('t','user','ordinal:127',16000,'{"createdBy":"agent"}');
+    "#)?;
+    let first = SubagentSummary {
+        subagent_id: Some("A".to_owned()),
+        run_id: Some("ordinal:126".to_owned()),
+        child_thread_id: None,
+        driver: None,
+        status: Some("completed".to_owned()),
+        started_at: Some("11000".to_owned()),
+        completed_at: Some("15000".to_owned()),
+    };
+    let second = SubagentSummary {
+        subagent_id: Some("B".to_owned()),
+        run_id: Some("ordinal:127".to_owned()),
+        status: Some("running".to_owned()),
+        started_at: Some("17000".to_owned()),
+        completed_at: None,
+        ..first.clone()
+    };
+    let mut subs = [first, second];
+    for status in [
+        "running",
+        "starting",
+        "pending",
+        "waiting",
+        "queued",
+        " IN_PROGRESS ",
+    ] {
+        subs[1].status = Some(status.to_owned());
+        let active = compute_task_runtime(&conn, "t", false, &subs, &[], 25000)?;
+        assert_eq!(active.started_at_ms, Some(10000));
+        assert!(active.is_running);
+        assert_eq!(active.active_subagent_count, 1);
+        assert_eq!(active.completed_at_ms, None);
+        assert_eq!(active.elapsed_ms, Some(15000));
+    }
+    subs[1].status = Some("completed".to_owned());
+    subs[1].completed_at = Some("27000".to_owned());
+    let done = compute_task_runtime(&conn, "t", false, &subs, &[], 30000)?;
+    assert!(!done.is_running);
+    assert_eq!(done.active_subagent_count, 0);
+    assert_eq!(done.completed_at_ms, Some(27000));
+    assert_eq!(done.elapsed_ms, Some(17000));
+    subs[1].started_at = None;
+    let unrelated = compute_task_runtime(&conn, "t", false, &subs, &[], 30000)?;
+    assert_eq!(unrelated.completed_at_ms, Some(15000));
+    subs[1].run_id = Some("ordinal:126".to_owned());
+    let matching = compute_task_runtime(&conn, "t", false, &subs, &[], 30000)?;
+    assert_eq!(matching.completed_at_ms, Some(27000));
     Ok(())
 }
 
@@ -239,9 +317,22 @@ fn task_runtime_keeps_timing_for_pending_subagent_and_active_thread_run() -> Tes
         "CREATE TABLE orchestration_v2_projection_runs (run_id TEXT, thread_id TEXT, status TEXT) STRICT;
          INSERT INTO orchestration_v2_projection_runs VALUES ('r1', 't', 'running');",
     )?;
-    let run_rt = compute_task_runtime(&conn, "t", false, &[], &[], 32000)?;
-    assert!(run_rt.is_running);
-    assert_eq!(run_rt.elapsed_ms, Some(22000));
-    assert_eq!(run_rt.completed_at_ms, None);
+    for status in [
+        "running",
+        "starting",
+        "queued",
+        "preparing",
+        "waiting",
+        "pending",
+    ] {
+        conn.execute(
+            "UPDATE orchestration_v2_projection_runs SET status=?1",
+            [status],
+        )?;
+        let run_rt = compute_task_runtime(&conn, "t", false, &[], &[], 32000)?;
+        assert!(run_rt.is_running);
+        assert_eq!(run_rt.elapsed_ms, Some(22000));
+        assert_eq!(run_rt.completed_at_ms, None);
+    }
     Ok(())
 }

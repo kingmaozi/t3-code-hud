@@ -438,7 +438,12 @@ function extractFallbackRepoPath(cwd) {
 
 // Keep task boundaries consistent with buildLocalProjectionFallback in the renderer.
 function projectionTaskRuntime(payload, turns) {
-  const parseTs = value => value == null || value === "" ? null : finiteNum(typeof value === "number" ? value : Date.parse(String(value)), null);
+  const parseTs = value => {
+    if (typeof value === "number") return finiteNum(value, null);
+    const raw = String(value ?? "").trim();
+    if (!raw) return null;
+    return finiteNum(/^-?\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : Date.parse(raw), null);
+  };
   const mainRunning = Boolean(payload.isRunning);
   const runId = String(payload.taskRunId ?? "").trim();
   let startedAtMs = parseTs(payload.taskStartedAtMs);
@@ -447,29 +452,33 @@ function projectionTaskRuntime(payload, turns) {
     if (start != null && (startedAtMs == null || start > startedAtMs)) startedAtMs = start;
   }
   let completedAtMs = null;
-  const recordCompletion = (start, end) => {
-    if (startedAtMs == null || start == null || start < startedAtMs - 2000) return;
+  const recordCompletion = end => {
     const ms = parseTs(end);
     if (ms != null && ms >= startedAtMs && (completedAtMs == null || ms > completedAtMs)) completedAtMs = ms;
   };
   const subs = Array.isArray(payload.subagents) ? payload.subagents : [];
+  const inTask = sub => {
+    if (startedAtMs == null) return true;
+    const start = parseTs(sub.started_at ?? sub.startedAt);
+    if (start != null) return start >= startedAtMs - 2000;
+    const subRunId = String(sub.runId ?? sub.run_id ?? "").trim();
+    return Boolean(runId && subRunId && subRunId === runId);
+  };
+  const activeSubStates = new Set(["running", "starting", "pending", "waiting", "queued", "in_progress"]);
   let activeSubagentCount = 0;
   for (const sub of subs) {
-    const subRunId = String(sub?.runId ?? sub?.run_id ?? "").trim();
-    if (!sub || (runId && subRunId && subRunId !== runId)) continue;
-    const start = parseTs(sub.started_at ?? sub.startedAt);
-    if (startedAtMs != null && start != null && start < startedAtMs - 2000) continue;
+    if (!sub) continue;
     const end = sub.completed_at ?? sub.completedAt;
-    if (String(sub.status || "").trim().toLowerCase() === "running" && !String(end ?? "").trim()) activeSubagentCount++;
-    recordCompletion(start, end);
+    if (!String(end ?? "").trim() && activeSubStates.has(String(sub.status ?? "").trim().toLowerCase())) activeSubagentCount++;
   }
   if (!subs.length) activeSubagentCount = Math.max(0, Math.floor(finiteNum(Number(payload.activeSubagentCount))));
   const isRunning = mainRunning || activeSubagentCount > 0;
-  if (isRunning) completedAtMs = null;
-  else {
+  if (!isRunning && startedAtMs != null) {
     for (const turn of turns) {
-      recordCompletion(parseTs(turn?.startedMs ?? turn?.startedAt), turn?.completedMs ?? turn?.completedAt);
+      const start = parseTs(turn?.startedMs ?? turn?.startedAt);
+      if (start != null && start >= startedAtMs - 2000) recordCompletion(turn?.completedMs ?? turn?.completedAt);
     }
+    for (const sub of subs) if (sub && inTask(sub)) recordCompletion(sub.completed_at ?? sub.completedAt);
   }
   const end = isRunning ? finiteNum(payload.sampledAtMs, Date.now()) : completedAtMs;
   const elapsedMs = startedAtMs == null || end == null ? null : Math.max(0, end - startedAtMs);

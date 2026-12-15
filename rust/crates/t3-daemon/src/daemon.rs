@@ -257,8 +257,12 @@ impl HubDaemon {
             SystemLaunchd,
         ));
 
+        let mut updater_config = HudUpdaterConfig::with_plugin_dir(&config.plugin_dir);
+        updater_config.hub_dir = config.hub_dir.clone();
+        updater_config.installed_native_version =
+            Some(crate::assets::embedded_version().to_owned());
         let hud_updater = Arc::new(HudUpdater::new(
-            HudUpdaterConfig::with_plugin_dir(&config.plugin_dir),
+            updater_config,
             CurlStdinTransport::default(),
         ));
 
@@ -288,10 +292,12 @@ impl HubDaemon {
             telemetry_guard,
             guardian,
             hud_updater,
-            updater_runtime: Arc::new(DaemonUpdaterRuntime::new(
+            updater_runtime: Arc::new(DaemonUpdaterRuntime::with_transport(
                 config.plugin_dir.clone(),
                 config.watch_pid,
                 Arc::clone(&meta),
+                t3_control::updater::HudRuntimeTransport(config.plugin_dir.clone()),
+                Arc::new(is_pid_alive),
             )),
             home_dir: config.home_dir.clone(),
             hub_dir: config.hub_dir.clone(),

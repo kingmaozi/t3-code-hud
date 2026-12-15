@@ -754,3 +754,240 @@ fn provider_resources_read_both_xdg_homes() -> T3Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn updater_trust_fields_require_local_admin_before_any_config_write() -> T3Result<()> {
+    use t3_control::{HttpRequest, HttpResponse, HttpTransport};
+    struct RecordingTransport(Arc<MockHttpTransport>);
+    impl HttpTransport for RecordingTransport {
+        fn request(&self, req: &HttpRequest) -> T3Result<HttpResponse> {
+            self.0.request(req)
+        }
+    }
+
+    let dir = TestDir::new("feed-admin")?;
+    let (mut router, _) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let plugin = &router.plugin_dir;
+    fs::write(plugin.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
+    let transport = Arc::new(MockHttpTransport::new());
+    router.hud_updater = Arc::new(HudUpdater::new(
+        HudUpdaterConfig::with_plugin_dir(plugin),
+        RecordingTransport(Arc::clone(&transport)),
+    ));
+    let config = json!({
+        "updateFeedUrl":"https://updates.example.com",
+        "updateChannel":"beta",
+        "updateAllowedHosts":["cdn.example.com"],
+        "updatePublicKey":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+    });
+    let saved = router.dispatch("hud:config:set", config.clone(), true);
+    assert_eq!(saved["ok"], true, "{saved}");
+    let ordinary = router.dispatch(
+        "config:set",
+        json!({"userLang":"zh","autoHotUpdate":false}),
+        false,
+    );
+    assert_eq!(ordinary["ok"], true);
+    assert_eq!(ordinary["userLang"], "zh");
+    assert_eq!(ordinary["autoHotUpdate"], false);
+    let file = plugin.join("config.json");
+    let before = fs::read(&file)?;
+    let check_feed = || {
+        let count = transport.recorded_requests().len();
+        let result = router.dispatch("hub:update:check", json!({}), false);
+        assert_eq!(result["code"], "UPDATE_UNAVAILABLE", "{result}");
+        let requests = transport.recorded_requests();
+        assert_eq!(requests.len(), count + 1);
+        assert_eq!(
+            requests[count].url,
+            "https://updates.example.com/channels/beta/latest.json"
+        );
+    };
+    check_feed();
+    for action in ["config:set", "hud:config:set"] {
+        for patch in [
+            json!({"updateFeedUrl":""}),
+            json!({"updatePublicKey":"PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="}),
+            json!({"updatePublicKey":null}),
+            json!({"updateChannel":"stable"}),
+            json!({"updateAllowedHosts":["other.example.com"]}),
+            json!({"userLang":"en","updateFeedUrl":"https://other.example.com","trusted_local_admin":true}),
+            json!({"userLang":"en","patch":{"updatePublicKey":"bad"}}),
+        ] {
+            let denied = router.dispatch(action, patch, false);
+            assert_eq!(denied["ok"], false, "{denied}");
+            assert_eq!(denied["code"], "ADMIN_REQUIRED", "{denied}");
+            assert_eq!(fs::read(&file)?, before);
+            check_feed();
+        }
+    }
+    let read = router.dispatch("config:get", json!({}), false);
+    for field in [
+        "updateFeedUrl",
+        "updateChannel",
+        "updateAllowedHosts",
+        "updatePublicKey",
+    ] {
+        assert_eq!(read["config"][field], config[field]);
+    }
+    Ok(())
+}
+
+#[test]
+fn updater_config_roundtrips_and_changes_the_running_dispatch() -> T3Result<()> {
+    let dir = TestDir::new("signed-feed")?;
+    let (router, _) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let plugin = dir.0.join("hud-plugin");
+    fs::create_dir_all(plugin.join("run"))?;
+    fs::write(plugin.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
+    let config = json!({
+        "updateFeedUrl":"https://updates.example.com",
+        "updateChannel":"beta",
+        "updateAllowedHosts":["cdn.example.com"],
+        "updatePublicKey":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+    });
+    let response = router.dispatch("config:set", config.clone(), true);
+    assert_eq!(response["ok"], true, "{response}");
+    for key in [
+        "updateFeedUrl",
+        "updateChannel",
+        "updateAllowedHosts",
+        "updatePublicKey",
+    ] {
+        assert_eq!(response["config"][key], config[key]);
+    }
+    for bad in [
+        json!({"updateFeedUrl":"http://updates.example.com"}),
+        json!({"updateChannel":"nightly"}),
+        json!({"updateAllowedHosts":["*.example.com"]}),
+        json!({"updatePublicKey":"bad"}),
+    ] {
+        assert_eq!(router.dispatch("config:set", bad, true)["ok"], false);
+    }
+    let apply = || {
+        router.dispatch(
+            "hub:update:apply",
+            json!({"expectedVersion":"1.1.0"}),
+            false,
+        )
+    };
+    // The empty mock transport is reached even when the hot runtime isn't ready.
+    assert_eq!(apply()["code"], "UPDATE_UNAVAILABLE");
+    fs::write(
+        plugin.join("config.json"),
+        r#"{"updateFeedUrl":"https://updates.example.com"}"#,
+    )?;
+    assert_eq!(
+        router.dispatch("hub:update:check", json!({}), false)["code"],
+        "UPDATE_INVALID"
+    );
+    assert_eq!(apply()["code"], "UPDATE_INVALID");
+    assert_eq!(
+        router.dispatch("config:set", json!({"updateFeedUrl":""}), true)["ok"],
+        true
+    );
+    assert_eq!(apply()["code"], "HUD_UNAVAILABLE");
+    Ok(())
+}
+
+#[test]
+fn updater_r2_runtime_ipc_uses_only_authenticated_loopback() -> T3Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use t3_control::{HttpRequest, HttpTransport, UpdaterRuntime, updater::HudRuntimeTransport};
+    let dir = TestDir::new("runtime-loopback")?;
+    let plugin = dir.0.join("hud-plugin");
+    let run = plugin.join("run");
+    fs::create_dir_all(&run)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let token = "a".repeat(64);
+    fs::write(
+        plugin.join("config.json"),
+        json!({
+            "updateFeedUrl":"https://updates.example.com",
+            "updatePublicKey":"11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
+        })
+        .to_string(),
+    )?;
+    fs::write(run.join("active.pid"), "42")?;
+    fs::write(
+        run.join("rpc-42.json"),
+        json!({"url":url,"pid":42,"adminToken":token}).to_string(),
+    )?;
+    fs::write(
+        run.join("hub-bridge-42.json"),
+        json!({"url":url,"pid":43,"watchPid":42,"token":token}).to_string(),
+    )?;
+    fs::write(plugin.join("hub-bridge.cjs"), "// fixture")?;
+    let hash = t3_core::sha256_hex(b"// fixture");
+    let meta = Arc::new(RwLock::new(DaemonRuntimeMeta {
+        pid: 43,
+        started_at: Instant::now(),
+        version: "1.0.0".into(),
+        socket_path: dir.0.join("hubd.sock"),
+        http_url: url,
+        token: token.clone(),
+    }));
+    let transport = HudRuntimeTransport(plugin.clone());
+    let denied = HttpRequest::get(
+        "http://example.com/admin/status",
+        std::time::Duration::from_secs(1),
+        1024,
+    )
+    .with_header("X-T3-Hud-Token", token.clone());
+    assert!(transport.request(&denied).is_err());
+    let observed = hash.clone();
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        for (route, reply) in [
+            (
+                "GET /admin/status",
+                json!({"ok":true,"mounted":true,"pid":42,"windows":[]}),
+            ),
+            ("POST /reload", json!({"ok":true})),
+            (
+                "POST /admin/reload-ui",
+                json!({"ok":true,"results":[{"injected":true}]}),
+            ),
+            ("POST /rpc", json!({"ok":true,"bridgeHash":observed})),
+            (
+                "GET /admin/status",
+                json!({"ok":true,"mounted":true,"pid":42}),
+            ),
+        ] {
+            let (mut stream, _) = listener.accept()?;
+            let mut reader = BufReader::new(&stream);
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") && reader.read_line(&mut head)? > 0 {}
+            assert!(head.starts_with(route));
+            assert!(head.contains(&format!("X-T3-Hud-Token: {token}")));
+            let size = head
+                .lines()
+                .find_map(|line| line.strip_prefix("Content-Length: ")?.parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body)?;
+            if route == "POST /reload" {
+                assert_eq!(body, br#"{"originOnly":true}"#);
+            }
+            write!(
+                stream,
+                "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{reply}"
+            )?;
+        }
+        Ok(())
+    });
+    let runtime = crate::updater_runtime::DaemonUpdaterRuntime::with_transport(
+        plugin,
+        Some(42),
+        meta,
+        transport,
+        Arc::new(|_| true),
+    );
+    runtime.ready()?;
+    runtime.reload(Some(&hash))?;
+    server
+        .join()
+        .map_err(|_| t3_core::T3Error::Other("loopback fixture failed".into()))??;
+    Ok(())
+}

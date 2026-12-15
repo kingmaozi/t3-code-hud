@@ -380,48 +380,38 @@ pub fn has_active_t3_work(db_path: &Path) -> bool {
         return true;
     };
 
-    let has_table = |name: &str| -> bool {
-        conn.query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?1 LIMIT 1",
-            [name],
-            |_| Ok(()),
-        )
-        .is_ok()
-    };
-
-    let has_runs = has_table("orchestration_v2_projection_runs");
-    let has_sessions = has_table("orchestration_v2_projection_sessions");
-    if !has_runs && !has_sessions {
-        return true;
-    }
-
-    if has_runs {
-        let active_runs: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE status IN ('running','starting','queued','preparing')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(1);
-        if active_runs > 0 {
+    let session_states = "'running','starting','busy'";
+    let mut found_projection = false;
+    for (table, states) in [
+        (
+            "orchestration_v2_projection_runs",
+            "'running','starting','queued','preparing'",
+        ),
+        (
+            "orchestration_v2_projection_provider_sessions",
+            session_states,
+        ),
+        ("projection_thread_sessions", session_states),
+        ("orchestration_v2_projection_sessions", session_states),
+    ] {
+        match conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?1)",
+            [table],
+            |row| row.get::<_, bool>(0),
+        ) {
+            Ok(false) => continue,
+            Ok(true) => found_projection = true,
+            Err(_) => return true,
+        }
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE status IN ({states}))");
+        if conn
+            .query_row(&sql, [], |row| row.get::<_, bool>(0))
+            .unwrap_or(true)
+        {
             return true;
         }
     }
-
-    if has_sessions {
-        let active_sessions: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM orchestration_v2_projection_sessions WHERE status IN ('running','starting','busy')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(1);
-        if active_sessions > 0 {
-            return true;
-        }
-    }
-
-    false
+    !found_projection
 }
 
 /// Persisted `guardian-state.json` cooldown and failure tracking record.
@@ -1117,6 +1107,36 @@ mod tests {
         )
         .map_err(|e| T3Error::Sqlite(e.to_string()))?;
         assert!(has_active_t3_work(&db_path));
+        Ok(())
+    }
+
+    #[test]
+    fn active_work_checks_all_session_tables_and_fails_safe_on_schema_errors() -> T3Result<()> {
+        let dir = TempDir::new("work-sessions")?;
+        let db = dir.0.join("statev2.sqlite");
+        let conn = Connection::open(&db).map_err(|e| T3Error::Sqlite(e.to_string()))?;
+        assert!(has_active_t3_work(&db));
+        for table in [
+            "orchestration_v2_projection_provider_sessions",
+            "projection_thread_sessions",
+            "orchestration_v2_projection_sessions",
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TABLE {table} (status TEXT) STRICT;
+                 INSERT INTO {table} VALUES ('busy');"
+            ))
+            .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+            assert!(has_active_t3_work(&db));
+            conn.execute(&format!("UPDATE {table} SET status='idle'"), [])
+                .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+            assert!(!has_active_t3_work(&db));
+        }
+        conn.execute(
+            "CREATE TABLE orchestration_v2_projection_runs (id TEXT) STRICT",
+            [],
+        )
+        .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+        assert!(has_active_t3_work(&db));
         Ok(())
     }
 

@@ -77,6 +77,7 @@ pub use telemetry_guard::{
     TelemetryRuntimeStatus, opt_out_flags, parse_kern_procargs2_buffer, parse_nul_environ_buffer,
     read_macos_procargs2_raw, sync_shell_profile_file,
 };
+pub use updater::updater_r2::custom_feed_configured;
 pub use updater::{
     ASSET_NAME, BackupFileMeta, BridgeInfo, DEFAULT_BACKGROUND_CACHE_MS, HOT_SOURCES, HudUpdater,
     HudUpdaterConfig, LATEST_RELEASE_API_URL, MAX_ASSET_BYTES, MockUpdaterRuntime,
@@ -259,6 +260,7 @@ pub fn update_hud_config_patch(
     plugin_dir: &Path,
     patch: &Map<String, Value>,
 ) -> T3Result<Map<String, Value>> {
+    updater::updater_r2::validate_patch(patch)?;
     // Validate known fields strictly before acquiring lock or writing.
     if let Some(val) = patch.get("defaultLang")
         && !matches!(val.as_str(), Some("zh" | "en"))
@@ -301,6 +303,11 @@ pub fn update_hud_config_patch(
     update_plugin_config_with_hook(
         plugin_dir,
         |obj| {
+            for (key, _) in updater::updater_r2::CONFIG_FIELDS {
+                if let Some(value) = patch.get(key) {
+                    obj.insert(key.to_owned(), value.clone());
+                }
+            }
             obj.entry("defaultLang".to_owned())
                 .or_insert_with(|| Value::String("zh".to_owned()));
             if let Some(v) = patch.get("defaultLang").and_then(Value::as_str) {

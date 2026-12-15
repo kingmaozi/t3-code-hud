@@ -340,7 +340,9 @@ export function buildLocalProjectionFallback(remotePayload: ProjectionPayload | 
     const parseTs = (v: unknown): number | null => {
       if (v == null || v === "") return null;
       if (typeof v === "number") return Number.isFinite(v) ? v : null;
-      const ms = Date.parse(String(v));
+      const raw = String(v).trim();
+      if (!raw) return null;
+      const ms = Number.isFinite(Number(raw)) ? Number(raw) : Date.parse(raw);
       return Number.isFinite(ms) ? ms : null;
     };
     const rawTaskRunId = payload.taskRunId ?? null;
@@ -353,22 +355,20 @@ export function buildLocalProjectionFallback(remotePayload: ProjectionPayload | 
       }
     }
     const isSubInTask = (sub: ProjectionSubagentSummary): boolean => {
+      if (startedAtMs == null) return true;
+      const sMs = parseTs(sub.started_at ?? sub.startedAt);
+      if (sMs != null) return sMs >= startedAtMs - 2000;
       const rawSubRunId = sub?.runId ?? sub?.run_id ?? null;
-      const subRunId = rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null;
-      if (taskRunId && subRunId && subRunId !== taskRunId) return false;
-      if (startedAtMs != null) {
-        const sMs = parseTs(sub?.started_at ?? sub?.startedAt);
-        if (sMs != null && sMs < startedAtMs - 2000) return false;
-      }
-      return true;
+      return taskRunId != null && rawSubRunId != null && String(rawSubRunId).trim() === taskRunId;
     };
+    const activeStatuses = new Set(["running", "starting", "pending", "waiting", "queued", "in_progress"]);
     let activeSubagentCount = 0;
     for (const sub of rawSubs) {
-      if (!sub || !isSubInTask(sub)) continue;
+      if (!sub) continue;
       const st = typeof sub.status === "string" ? sub.status.trim().toLowerCase() : "";
       const doneRaw = sub.completed_at ?? sub.completedAt ?? null;
       const hasCompleted = doneRaw != null && String(doneRaw).trim() !== "";
-      if (st === "running" && !hasCompleted) activeSubagentCount++;
+      if (activeStatuses.has(st) && !hasCompleted) activeSubagentCount++;
     }
     if (rawSubs.length === 0 && Number.isFinite(Number(payload.activeSubagentCount))) {
       activeSubagentCount = Math.max(0, Math.floor(Number(payload.activeSubagentCount)));
@@ -387,9 +387,8 @@ export function buildLocalProjectionFallback(remotePayload: ProjectionPayload | 
       }
       for (const sub of rawSubs) {
         if (!sub || !isSubInTask(sub)) continue;
-        const sMs = parseTs(sub.started_at ?? sub.startedAt);
         const cMs = parseTs(sub.completed_at ?? sub.completedAt);
-        if (sMs != null && sMs >= threshold && cMs != null && cMs >= startedAtMs) {
+        if (cMs != null && cMs >= startedAtMs) {
           if (maxCompleted == null || cMs > maxCompleted) maxCompleted = cMs;
         }
       }

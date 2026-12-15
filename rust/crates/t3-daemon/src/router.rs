@@ -180,7 +180,9 @@ impl HubRouter {
 
             // Unified HUD Config (single .config-write.lock writer)
             "config:get" | "hud:config:get" => self.handle_config_get(),
-            "config:set" | "hud:config:set" => self.handle_config_set(&payload),
+            "config:set" | "hud:config:set" => {
+                self.handle_config_set(&payload, trusted_local_admin)
+            }
 
             // Telemetry & Git
             "hud:modelRates" => to_json_or_err(hud_model_rates_response()),
