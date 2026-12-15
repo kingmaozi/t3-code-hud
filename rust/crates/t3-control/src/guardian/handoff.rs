@@ -44,6 +44,52 @@ fn absent(bootstrap_in_progress: bool) -> HandoffObservation {
     }
 }
 
+impl GuardianConfig {
+    // The shell owns the atomic attempt claim. Avoid even spawning it on
+    // subsequent wakeups for a failed version or a deferred live install.
+    fn staged_pending(&self, hot_reload: bool) -> bool {
+        let root = self.home_dir.join(".t3");
+        let stage = root.join("hub/staged");
+        if self.plugin_dir != root.join("hud-plugin")
+            || !fs::symlink_metadata(stage.join("staged-ready.json")).is_ok_and(|m| m.is_file())
+        {
+            return false;
+        }
+        let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(&stage) else {
+            return false;
+        };
+        let read = |name: &str| {
+            let bytes = guard.read_regular_limited(name, 65536).ok()?;
+            serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+        };
+        let Some(attempt) = read("attempted.json") else {
+            return true;
+        };
+        let Some(ready) = read("staged-ready.json") else {
+            return false;
+        };
+        ready["version"] != attempt["version"]
+            || (!hot_reload && attempt["deferredUntilOffline"] == true)
+    }
+
+    pub(super) fn staged_command(&self, hot_reload: bool) -> Option<Command> {
+        if !self.staged_pending(hot_reload)
+            || !fs::symlink_metadata(&self.cli_path).is_ok_and(|m| m.is_file())
+        {
+            return None;
+        }
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg(&self.cli_path)
+            .env("HOME", &self.home_dir)
+            .env("T3_HUD_DIR", &self.plugin_dir)
+            .env_remove("NODE_OPTIONS")
+            .env_remove("ELECTRON_RUN_AS_NODE")
+            .env_remove("T3_HUD_IDLE_PID")
+            .stdout(std::process::Stdio::null());
+        Some(cmd)
+    }
+}
+
 impl<B: LaunchdBackend> GuardianManager<B> {
     /// Runs the live handoff with an explicitly selected T3 userdata directory.
     pub fn run_live_handoff(
@@ -76,8 +122,17 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         now_ms: u64,
         timeout_ms: Option<u64>,
     ) -> T3Result<GuardianHandoffReport> {
+        let mut rt = SystemHandoffRuntime::new(&self.config);
+        #[cfg(target_os = "macos")]
+        if mode == "auto-follow"
+            && timeout_ms.unwrap_or_default() == 0
+            && let Some(obs) = self.passive_snapshot(&mut rt)
+            && (obs.bootstrap_in_progress || !self.config.staged_pending(obs.mounted))
+        {
+            return self.evaluate_handoff_report(mode, &obs, now_ms);
+        }
         self.poll(
-            &mut SystemHandoffRuntime::new(&self.config.home_dir),
+            &mut rt,
             Poll {
                 mode,
                 userdata,
@@ -87,6 +142,67 @@ impl<B: LaunchdBackend> GuardianManager<B> {
                 hud_cold_wait_ms: 2500,
             },
         )
+    }
+
+    // Only short-circuit passive outcomes. Any possible relaunch goes through
+    // full discovery, both busy checks and PID identity checks under handoff.lock.
+    #[cfg(target_os = "macos")]
+    fn passive_snapshot(&self, rt: &mut SystemHandoffRuntime<'_>) -> Option<HandoffObservation> {
+        use std::os::unix::ffi::OsStrExt;
+        if self.bootstrap_active(rt) {
+            return Some(absent(true));
+        }
+        let apps = self.apps(rt);
+        if apps.is_empty() {
+            return Some(absent(false));
+        }
+        let bins: Vec<_> = apps.iter().map(|p| p.join("Contents/MacOS")).collect();
+        let app_index = |pid| {
+            let mut path = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            // SAFETY: proc_pidpath writes at most the supplied buffer length.
+            let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+            let raw = path.get(..usize::try_from(n).ok()?)?;
+            let parent = Path::new(std::ffi::OsStr::from_bytes(raw)).parent()?;
+            bins.iter().position(|p| p == parent)
+        };
+        let run = SafePathGuard::new(self.run_dir()).ok()?;
+        if let Ok(marker) = run.read_regular_limited("active.pid", 64)
+            && let Some(pid) = std::str::from_utf8(&marker)
+                .ok()?
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|p| *p > 0)
+            && let Some(i) = app_index(pid)
+        {
+            return verified_mount(&run, pid).then(|| HandoffObservation {
+                pid: Some(pid),
+                mounted: true,
+                bundle_key: compute_bundle_key(&apps[i]),
+                ..absent(false)
+            });
+        }
+        // Avoid launching ps once per installed edition on every idle wakeup.
+        const PROC_UID_ONLY: u32 = 4;
+        let mut pids = [0_i32; 4096];
+        let size = std::mem::size_of_val(&pids) as i32;
+        // SAFETY: libproc accepts the writable PID array size in bytes.
+        let n = unsafe {
+            libc::proc_listpids(
+                PROC_UID_ONLY,
+                self.config.uid,
+                pids.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if n <= 0 || n >= size {
+            return None;
+        }
+        let count = n as usize / std::mem::size_of::<i32>();
+        if pids[..count].iter().any(|&pid| app_index(pid).is_some()) {
+            return None;
+        }
+        Some(absent(false))
     }
 
     fn apps(&self, rt: &impl HandoffRuntime) -> Vec<PathBuf> {
@@ -113,7 +229,7 @@ impl<B: LaunchdBackend> GuardianManager<B> {
     /// Read host signals without triggering notifications, quits or launches.
     #[must_use]
     pub fn observe_live_host(&self, t3_userdata: &Path) -> HandoffObservation {
-        let mut rt = SystemHandoffRuntime::new(&self.config.home_dir);
+        let mut rt = SystemHandoffRuntime::new(&self.config);
         let booting = self.bootstrap_active(&mut rt);
         let Some(proc) = self.apps(&rt).iter().find_map(|app| rt.find_process(app)) else {
             return absent(booting);
@@ -157,6 +273,7 @@ impl<B: LaunchdBackend> GuardianManager<B> {
     ) -> T3Result<GuardianHandoffReport> {
         let mode = opts.mode;
         let (default_timeout, interval) = match mode {
+            "auto-follow" => (0, 1000),
             "plist-changed" => (30_000, 1000),
             "upgrade-handoff" => (90_000, 1200),
             _ => {
@@ -198,7 +315,14 @@ impl<B: LaunchdBackend> GuardianManager<B> {
             }
             rt.sleep(remaining.min(Duration::from_millis(interval)));
         }
-        Ok(self.report(mode, &absent(false), HandoffDecision::NotRunning))
+        let obs = absent(false);
+        let decision = self.decide_locked(mode, &obs, opts.now_ms)?;
+        let mut report = self.report(mode, &obs, decision);
+        if mode == "auto-follow" && self.config.staged_pending(false) && !rt.apply_staged(false) {
+            report.ok = false;
+            report.reason = Some("staged_update_failed".to_owned());
+        }
+        Ok(report)
     }
 
     fn data_home(
@@ -238,7 +362,6 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         let mode = opts.mode;
         let pid = proc.pid;
         let run = self.run_dir();
-        let token = rt.start_token(pid);
         let cold = proc
             .elapsed_sec
             .is_some_and(|age| age <= self.config.cold_boot_max_age_sec);
@@ -256,14 +379,36 @@ impl<B: LaunchdBackend> GuardianManager<B> {
             busy: true,
             bundle_key: compute_bundle_key(&proc.app),
         };
+        if mounted {
+            let decision = self.decide_locked(mode, &obs, now_ms)?;
+            let mut report = self.report(mode, &obs, decision);
+            if mode == "auto-follow"
+                && self.config.staged_pending(true)
+                && let Some(token) = rt.start_token(pid)
+                && let Some(home) = self.data_home(rt, &proc, opts.userdata)
+                && !rt.busy(&home.directory)
+                && rt.is_mounted(&run, pid)
+                && !self.bootstrap_active(rt)
+                && self.data_home(rt, &proc, opts.userdata).as_ref() == Some(&home)
+                && rt.start_token(pid).as_ref() == Some(&token)
+            {
+                report.busy = rt.busy(&home.directory);
+                if !report.busy && !rt.apply_staged(true) {
+                    report.ok = false;
+                    report.reason = Some("staged_update_failed".to_owned());
+                }
+            }
+            return Ok(report);
+        }
+        let token = rt.start_token(pid);
         let Some(home) = self.data_home(rt, &proc, opts.userdata) else {
-            let decision = self.decide_locked(&obs, now_ms)?;
-            return Ok(self.finish(rt, mode, &obs, decision));
+            let decision = self.decide_locked(mode, &obs, now_ms)?;
+            return self.finish(rt, mode, &obs, decision);
         };
         obs.busy = rt.busy(&home.directory);
-        let decision = self.decide_locked(&obs, now_ms)?;
+        let decision = self.decide_locked(mode, &obs, now_ms)?;
         if !matches!(decision, HandoffDecision::TriggerRelaunch { .. }) {
-            return Ok(self.finish(rt, mode, &obs, decision));
+            return self.finish(rt, mode, &obs, decision);
         }
         let node = self
             .valid_bootstrap()
@@ -289,12 +434,12 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         }
         let elapsed = rt.now().duration_since(handoff_start).as_secs();
         obs.elapsed_sec = proc.elapsed_sec.map(|age| age.saturating_add(elapsed));
-        let decision = self.decide_locked(&obs, now_ms)?;
+        let decision = self.decide_locked(mode, &obs, now_ms)?;
         let HandoffDecision::TriggerRelaunch {
             recorded_attempt_count,
         } = decision
         else {
-            return Ok(self.finish(rt, mode, &obs, decision));
+            return self.finish(rt, mode, &obs, decision);
         };
 
         self.record_attempt(&obs, now_ms, recorded_attempt_count)?;
@@ -336,6 +481,7 @@ impl<B: LaunchdBackend> GuardianManager<B> {
             rt.sleep(Duration::from_millis(200));
             checks += 1;
         }
+        self.apply_staged_if_ready(proc, node);
         if !self.valid_bootstrap() {
             return Ok(report.failed("missing_bootstrap"));
         }
@@ -366,26 +512,91 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         Ok(report.action("reattached"))
     }
 
+    // Keep the verified Node runtime, data home, bootstrap and mount confirmation
+    // in this handoff. Only the offline install step is shared with t3-hud start.
+    fn apply_staged_if_ready(&self, proc: &Process, node: &Node) {
+        let Some(mut cmd) = self.config.staged_command(false) else {
+            return;
+        };
+        cmd.arg("apply-staged-if-ready")
+            .env("T3_APP_PATH", &proc.app);
+        if !node.electron {
+            cmd.env("T3_HUD_NODE_BIN", &node.bin);
+        }
+        if !cmd.status().is_ok_and(|s| s.success()) {
+            eprintln!("t3-hud guardian: staged update skipped, continuing bootstrap");
+        }
+    }
+
     fn finish(
         &self,
         rt: &mut impl HandoffRuntime,
         mode: &str,
         obs: &HandoffObservation,
         decision: HandoffDecision,
-    ) -> GuardianHandoffReport {
-        match decision {
-            HandoffDecision::NotifiedOnly { .. } => rt.notify(
+    ) -> T3Result<GuardianHandoffReport> {
+        let (reason, title, message) = match decision {
+            HandoffDecision::NotifiedOnly { .. } => (
+                "busy",
                 "T3 Code HUD 待重挂",
                 "已保留运行现场，任务结束后可执行 t3-hud restart。",
             ),
-            HandoffDecision::CooldownNotified { .. } => rt.notify(
+            HandoffDecision::CooldownNotified { .. } => (
+                "cooldown",
                 "T3 Code HUD 自动重挂已暂停",
                 "近期已尝试重挂，请稍后手动执行 t3-hud restart。",
             ),
-            _ => {}
+            _ => return Ok(self.report(mode, obs, decision)),
+        };
+        let mut report = self.report(mode, obs, decision);
+        if mode == "auto-follow" {
+            let state = &mut report.state;
+            if (obs.busy && self.config.staged_pending(false))
+                || (state.last_notified_pid == obs.pid
+                    && state.last_notified_reason.as_deref() == Some(reason))
+            {
+                return Ok(report);
+            }
+            state.last_notified_pid = obs.pid;
+            state.last_notified_reason = Some(reason.to_owned());
+            self.write_state(state)?;
         }
-        self.report(mode, obs, decision)
+        rt.notify(title, message);
+        Ok(report)
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verified_mount(run: &SafePathGuard, pid: i32) -> bool {
+    use crate::{HttpRequest, HttpTransport};
+    let probe = || -> Option<bool> {
+        let raw = run
+            .read_regular_limited(format!("rpc-{pid}.json"), 65536)
+            .ok()?;
+        let rpc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+        if rpc["pid"] != pid {
+            return None;
+        }
+        let url = rpc["url"].as_str()?.trim_end_matches('/');
+        let req = HttpRequest::get(
+            format!("{url}/admin/status"),
+            Duration::from_millis(4),
+            65536,
+        )
+        .with_header("X-T3-Hud-Token", rpc["adminToken"].as_str()?);
+        let response = HudLoopbackTransport.request(&req).ok()?;
+        let body: serde_json::Value = response.json().ok()?;
+        Some(
+            response.status == 200
+                && body["ok"] == true
+                && body["pid"] == pid
+                && body["mounted"] == true
+                && body
+                    .get("lastInjectError")
+                    .is_some_and(serde_json::Value::is_null),
+        )
+    };
+    probe() == Some(true)
 }
 
 #[cfg(test)]

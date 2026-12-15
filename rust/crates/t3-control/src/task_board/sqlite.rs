@@ -1,12 +1,15 @@
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use regex::Regex;
 use rusqlite::Connection;
 use serde_json::Value;
+use t3_core::SafePathGuard;
 
+use super::artifact::listed_artifact;
 use super::parse::{compute_elapsed_sec, normalize_step_status, same_project};
-use super::types::{PlanCandidate, PlanStep, SubagentSummary};
+use super::types::{BoardArtifact, PlanCandidate, PlanStep, SubagentSummary};
 
 fn table_exists(conn: &Connection, table: &str) -> bool {
     conn.query_row(
@@ -78,6 +81,71 @@ pub(super) fn lookup_thread_workspace_root(conn: &Connection, thread_id: &str) -
         }
     }
     None
+}
+
+/// Read outputs across providers only after the board has verified the thread's workspace.
+pub(super) fn read_t3_thread_deliverables(
+    conn: &Connection,
+    thread_id: &str,
+    project_root: &Path,
+    home_dir: &Path,
+) -> Vec<BoardArtifact> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT CASE WHEN json_valid(payload_json) THEN COALESCE(
+             NULLIF(json_extract(payload_json, '$.fileName'), ''),
+             NULLIF(json_extract(payload_json, '$.filePath'), ''),
+             json_extract(payload_json, '$.path')) END, COALESCE(updated_at, '')
+         FROM orchestration_v2_projection_turn_items
+         WHERE type = 'file_change' AND (thread_id = ?1 OR thread_id IN (
+             SELECT child_thread_id FROM orchestration_v2_projection_subagents
+             WHERE thread_id = ?1 AND child_thread_id IS NOT NULL AND child_thread_id <> ''
+         ))
+         ORDER BY updated_at DESC, ordinal DESC LIMIT 300",
+    ) else {
+        // Older projections can lack either table.
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([thread_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    }) else {
+        return Vec::new();
+    };
+    let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(project_root) else {
+        return Vec::new();
+    };
+    let anchor = project_root.starts_with(home_dir).then_some(home_dir);
+    let mut seen = HashSet::new();
+    let mut artifacts = Vec::new();
+    for (raw, updated_at) in rows.flatten() {
+        if raw.is_empty() || raw.contains(['\0', '\\']) {
+            continue;
+        }
+        // Joining an absolute path replaces the base. Check containment before
+        // any filesystem lookup, and never canonicalize away parent traversals.
+        let path: PathBuf = project_root.join(raw).components().collect();
+        if !path.starts_with(project_root)
+            || path
+                .iter()
+                .any(|s| s == ".." || s.eq_ignore_ascii_case(".git"))
+            || !seen.insert(path.clone())
+        {
+            continue;
+        }
+        let Some(mut item) = listed_artifact(&guard, project_root, &path, anchor) else {
+            continue;
+        };
+        if item.is_directory {
+            continue;
+        }
+        if !updated_at.is_empty() {
+            item.updated_at = updated_at;
+        }
+        artifacts.push(item);
+        if artifacts.len() == 60 {
+            break;
+        }
+    }
+    artifacts
 }
 
 /// Only active main threads can publish a project-visible Connect mirror.

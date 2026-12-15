@@ -31,28 +31,33 @@ pub(super) trait HandoffRuntime {
     fn home_override(&mut self, proc: &Process) -> Result<Option<PathBuf>, ()>;
     fn is_mounted(&mut self, run: &Path, pid: i32) -> bool;
     fn busy(&mut self, directory: &Path) -> bool;
+    fn apply_staged(&mut self, hot_reload: bool) -> bool;
     fn node_runtime(&mut self, proc: &Process) -> Option<Node>;
     fn quit(&mut self, app: &Path);
     fn bootstrap(&mut self, node: &Node, app: &Path, plugin: &Path, home: Option<&Path>) -> bool;
     fn notify(&mut self, title: &str, message: &str);
 }
 
-pub(super) struct SystemHandoffRuntime {
+pub(super) struct SystemHandoffRuntime<'a> {
     telemetry: TelemetryGuardService<NativeProcessEnvInspector>,
+    config: &'a GuardianConfig,
+    target: Option<(PathBuf, i32)>,
 }
 
-impl SystemHandoffRuntime {
-    pub(super) fn new(home: &Path) -> Self {
+impl<'a> SystemHandoffRuntime<'a> {
+    pub(super) fn new(config: &'a GuardianConfig) -> Self {
         Self {
             telemetry: TelemetryGuardService::new(
-                TelemetryGuardConfig::with_home_dir(home),
+                TelemetryGuardConfig::with_home_dir(&config.home_dir),
                 NativeProcessEnvInspector,
             ),
+            config,
+            target: None,
         }
     }
 }
 
-impl HandoffRuntime for SystemHandoffRuntime {
+impl HandoffRuntime for SystemHandoffRuntime<'_> {
     fn now(&self) -> Instant {
         Instant::now()
     }
@@ -82,7 +87,9 @@ impl HandoffRuntime for SystemHandoffRuntime {
         if !out.status.success() {
             return None;
         }
-        parse_process(app, &bin, &String::from_utf8_lossy(&out.stdout))
+        let proc = parse_process(app, &bin, &String::from_utf8_lossy(&out.stdout))?;
+        self.target = Some((proc.app.clone(), proc.pid));
+        Some(proc)
     }
 
     fn alive(&mut self, pid: i32) -> bool {
@@ -107,6 +114,24 @@ impl HandoffRuntime for SystemHandoffRuntime {
 
     fn busy(&mut self, directory: &Path) -> bool {
         has_active_t3_work(&directory.join("statev2.sqlite"))
+    }
+
+    fn apply_staged(&mut self, hot_reload: bool) -> bool {
+        let Some(mut cmd) = self.config.staged_command(hot_reload) else {
+            return false;
+        };
+        cmd.arg("apply-staged");
+        if hot_reload {
+            let Some((app, pid)) = &self.target else {
+                return false;
+            };
+            cmd.arg("--hot-reload")
+                .env("T3_APP_PATH", app)
+                .env("T3_HUD_IDLE_PID", pid.to_string());
+        } else if let Some(app) = &self.config.env_app_path {
+            cmd.env("T3_APP_PATH", app);
+        }
+        cmd.status().is_ok_and(|s| s.success())
     }
 
     fn node_runtime(&mut self, proc: &Process) -> Option<Node> {

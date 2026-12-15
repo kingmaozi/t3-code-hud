@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use t3_control::{
     AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, CurlStdinTransport, DEFAULT_POLICY_PATH,
     DevinQuotaConfig, DevinQuotaReader, ExternalQuotaAggregator, GuardianConfig, GuardianManager,
-    HudUpdater, HudUpdaterConfig, NativeProcessEnvInspector, OpencodeGoQuotaConfig,
-    OpencodeGoQuotaReader, RetentionPolicy, SystemAgyCommandRunner, SystemLaunchd, TaskBoard,
-    TaskBoardConfig, TelemetryGuardConfig, TelemetryGuardService, read_t3_environment_id,
-    run_retention_prune_with_cancel,
+    HttpRequest, HttpResponse, HttpTransport, HudUpdater, HudUpdaterConfig,
+    NativeProcessEnvInspector, OpencodeGoQuotaConfig, OpencodeGoQuotaReader, RetentionPolicy,
+    SystemAgyCommandRunner, SystemLaunchd, TaskBoard, TaskBoardConfig, TelemetryGuardConfig,
+    TelemetryGuardService, UpdateCheckStatus, UpdateErrorCode, UpdaterRuntime, read_plugin_config,
+    read_t3_environment_id, run_retention_prune_with_cancel,
 };
 use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result, normalize_project_root};
 use t3_memory::{
@@ -257,13 +258,14 @@ impl HubDaemon {
             SystemLaunchd,
         ));
 
+        let shutdown = Arc::new(AtomicBool::new(false));
         let mut updater_config = HudUpdaterConfig::with_plugin_dir(&config.plugin_dir);
         updater_config.hub_dir = config.hub_dir.clone();
         updater_config.installed_native_version =
             Some(crate::assets::embedded_version().to_owned());
         let hud_updater = Arc::new(HudUpdater::new(
             updater_config,
-            CurlStdinTransport::default(),
+            UpdateTransport(Arc::clone(&shutdown)),
         ));
 
         let meta = Arc::new(RwLock::new(DaemonRuntimeMeta {
@@ -280,6 +282,13 @@ impl HubDaemon {
             .and_then(|p| i32::try_from(p).ok())
             .filter(|&p| p > 0);
 
+        let updater_runtime = Arc::new(DaemonUpdaterRuntime::with_transport(
+            config.plugin_dir.clone(),
+            config.watch_pid,
+            Arc::clone(&meta),
+            t3_control::guardian::HudLoopbackTransport,
+            Arc::new(is_pid_alive),
+        ));
         let router = Arc::new(HubRouter::new(HubRouterServices {
             memory_vault,
             embed_provider,
@@ -291,22 +300,14 @@ impl HubDaemon {
             quota_aggregator,
             telemetry_guard,
             guardian,
-            hud_updater,
-            updater_runtime: Arc::new(DaemonUpdaterRuntime::with_transport(
-                config.plugin_dir.clone(),
-                config.watch_pid,
-                Arc::clone(&meta),
-                t3_control::updater::HudRuntimeTransport(config.plugin_dir.clone()),
-                Arc::new(is_pid_alive),
-            )),
+            hud_updater: hud_updater.clone(),
+            updater_runtime: updater_runtime.clone(),
             home_dir: config.home_dir.clone(),
             hub_dir: config.hub_dir.clone(),
             plugin_dir: config.plugin_dir.clone(),
             watch_pid: watch_pid_i32,
             meta: Arc::clone(&meta),
         }));
-
-        let shutdown = Arc::new(AtomicBool::new(false));
 
         // 1. Start UDS first so single-instance flock rejects duplicates immediately.
         let uds_server = UdsServerHandle::start(
@@ -419,6 +420,29 @@ impl HubDaemon {
             None
         };
 
+        // Share the RPC updater's cache, update lock and authenticated reload runtime.
+        let auto_update_thread = if env::var("T3_HUB_DISABLE_AUTO_UPDATE").as_deref() != Ok("1")
+            && ((!cfg!(test) && watch_pid_i32.is_some())
+                || env::var("T3_HUB_ENABLE_AUTO_UPDATE").as_deref() == Ok("1"))
+        {
+            let plugin = config.plugin_dir.clone();
+            let stop = Arc::clone(&shutdown);
+            let delay = update_delay("T3_HUB_AUTO_UPDATE_INITIAL_DELAY_SEC", 45);
+            let interval =
+                update_delay("T3_HUB_AUTO_UPDATE_INTERVAL_SEC", 1800).max(Duration::from_secs(1));
+            thread::Builder::new()
+                .name("t3-daemon-auto-update".to_owned())
+                .spawn(move || {
+                    run_auto_update_loop(&stop, delay, interval, || {
+                        auto_update_once(&plugin, &hud_updater, updater_runtime.as_ref(), &stop);
+                    });
+                })
+                .map_err(|err| eprintln!("t3-hub daemon: auto-update worker unavailable: {err}"))
+                .ok()
+        } else {
+            None
+        };
+
         Ok(DaemonHandle {
             pid,
             http_url,
@@ -432,6 +456,7 @@ impl HubDaemon {
             publisher,
             watch_thread: Mutex::new(watch_thread),
             maintenance_thread: Mutex::new(maintenance_thread),
+            auto_update_thread: Mutex::new(auto_update_thread),
         })
     }
 }
@@ -452,6 +477,7 @@ pub struct DaemonHandle {
     publisher: Arc<BridgeRecordPublisher>,
     watch_thread: Mutex<Option<JoinHandle<()>>>,
     maintenance_thread: Mutex<Option<JoinHandle<()>>>,
+    auto_update_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DaemonHandle {
@@ -508,6 +534,14 @@ impl DaemonHandle {
         }
         let drain_deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
         self.shutdown.store(true, Ordering::Release);
+        let update = self
+            .auto_update_thread
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(worker) = &update {
+            worker.thread().unpark();
+        }
 
         // Stop accepting new HTTP/UDS connections and drain in-flight RPCs before joining
         // background threads so maintenance work never blocks RPC drain.
@@ -526,6 +560,13 @@ impl DaemonHandle {
         {
             let _ = handle.join();
         }
+        // Never extend the drain deadline for a blocking curl call. A late
+        // response is discarded by UpdateTransport before it reaches apply.
+        if let Some(worker) = update
+            && worker.is_finished()
+        {
+            let _ = worker.join();
+        }
         self.uds_server.cleanup_socket_and_lock();
         self.publisher.cleanup_if_owned();
     }
@@ -534,6 +575,85 @@ impl DaemonHandle {
 impl Drop for DaemonHandle {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+struct UpdateTransport(Arc<AtomicBool>);
+
+impl HttpTransport for UpdateTransport {
+    fn request(&self, req: &HttpRequest) -> T3Result<HttpResponse> {
+        let check = || {
+            if self.0.load(Ordering::Acquire) {
+                Err(T3Error::Other("daemon stopping".into()))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let response = CurlStdinTransport::default().request(req)?;
+        check()?;
+        Ok(response)
+    }
+}
+
+fn update_delay(key: &str, fallback: u64) -> Duration {
+    Duration::from_secs(
+        env::var(key)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(fallback),
+    )
+}
+
+fn run_auto_update_loop(
+    stop: &AtomicBool,
+    mut delay: Duration,
+    interval: Duration,
+    mut tick: impl FnMut(),
+) {
+    loop {
+        let start = Instant::now();
+        while !stop.load(Ordering::Acquire) && start.elapsed() < delay {
+            thread::park_timeout(delay.saturating_sub(start.elapsed()));
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        tick();
+        delay = interval;
+    }
+}
+
+fn auto_update_once(
+    plugin: &Path,
+    updater: &HudUpdater<impl HttpTransport>,
+    runtime: &dyn UpdaterRuntime,
+    stop: &AtomicBool,
+) {
+    // The legacy UI defaults to enabled for a missing key. Background work
+    // requires an explicit opt-in, including after a slow metadata request.
+    let enabled = || {
+        !stop.load(Ordering::Acquire)
+            && read_plugin_config(plugin)
+                .is_ok_and(|cfg| cfg.get("autoHotUpdate") == Some(&Value::Bool(true)))
+    };
+    if !enabled() {
+        return;
+    }
+    let check = updater.check(true);
+    if check.ok
+        && check.status == Some(UpdateCheckStatus::Available)
+        && matches!(check.mode.as_deref(), None | Some("hot" | "staged"))
+        && let Some(version) = check.available_version
+        && enabled()
+    {
+        let result = updater.apply(&version, true, runtime);
+        if !result.ok && result.code != Some(UpdateErrorCode::AutoUpdateAlreadyAttempted) {
+            eprintln!(
+                "t3-hub daemon: auto-update {version} failed: {:?}",
+                result.code
+            );
+        }
     }
 }
 
@@ -960,6 +1080,253 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn auto_update_needs_explicit_opt_in_and_shutdown_wakes_the_timer() -> T3Result<()> {
+        struct Counter<'a>(&'a AtomicUsize);
+        impl HttpTransport for Counter<'_> {
+            fn request(&self, _: &HttpRequest) -> T3Result<HttpResponse> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(T3Error::Other("no network".into()))
+            }
+        }
+        let dir = ShortTempDir::new("opt-in")?;
+        fs::write(dir.0.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
+        let count = AtomicUsize::new(0);
+        let updater = HudUpdater::new(HudUpdaterConfig::with_plugin_dir(&dir.0), Counter(&count));
+        let runtime = t3_control::MockUpdaterRuntime::new(None);
+        let stop = Arc::new(AtomicBool::new(false));
+        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        for value in [json!(false), json!("true"), Value::Null] {
+            fs::write(
+                dir.0.join("config.json"),
+                json!({"autoHotUpdate":value}).to_string(),
+            )?;
+            auto_update_once(&dir.0, &updater, &runtime, &stop);
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        fs::write(dir.0.join("config.json"), r#"{"autoHotUpdate":true}"#)?;
+        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_stop = Arc::clone(&stop);
+        let worker = thread::spawn(move || {
+            run_auto_update_loop(
+                &worker_stop,
+                Duration::ZERO,
+                Duration::from_secs(1800),
+                || {
+                    let _ = tx.send(());
+                },
+            );
+        });
+        rx.recv_timeout(Duration::from_secs(2))
+            .map_err(|e| T3Error::Other(e.to_string()))?;
+        let start = Instant::now();
+        stop.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker
+            .join()
+            .map_err(|_| T3Error::Other("worker failed".into()))?;
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(rx.try_recv().is_err());
+        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_update_github_uses_authenticated_loopback_for_hot_reload() -> T3Result<()> {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use t3_control::{
+            ASSET_NAME, MockHttpTransport, RELEASES_BASE_URL, read_installed_version,
+        };
+
+        let dir = ShortTempDir::new("github")?;
+        let plugin = &dir.0;
+        let run = plugin.join("run");
+        fs::create_dir_all(&run)?;
+        fs::write(plugin.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
+        fs::write(plugin.join("config.json"), r#"{"autoHotUpdate":true}"#)?;
+        let asset = json!({"schema":1,"version":"2.0.0","files":{
+            "hud-release.cjs":"// release","hub-bridge.cjs":"// bridge",
+            "rust-daemon-bridge.cjs":"// daemon","renderer-base.js":"// renderer",
+            "hub-drawer-ui.js":"// drawer"
+        }})
+        .to_string()
+        .into_bytes();
+        let release = json!({"tag_name":"v2.0.0","draft":false,"prerelease":false,"assets":[{
+            "name":ASSET_NAME,"state":"uploaded","size":asset.len(),
+            "digest":format!("sha256:{}", t3_core::sha256_hex(&asset)),
+            "browser_download_url":format!("{RELEASES_BASE_URL}/download/v2.0.0/{ASSET_NAME}")
+        }]});
+        let transport = MockHttpTransport::new();
+        transport.push_json(200, &release);
+        transport.push_json(200, &release);
+        transport.push_response(200, vec![], asset);
+        let updater = HudUpdater::new(HudUpdaterConfig::with_plugin_dir(plugin), transport);
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let token = "a".repeat(64);
+        fs::write(run.join("active.pid"), "42")?;
+        fs::write(
+            run.join("rpc-42.json"),
+            json!({"pid":42,"url":url,"adminToken":token}).to_string(),
+        )?;
+        let meta = Arc::new(RwLock::new(DaemonRuntimeMeta {
+            pid: 43,
+            started_at: Instant::now(),
+            version: "1.0.0".into(),
+            socket_path: run.join("fixture.sock"),
+            http_url: url,
+            token: token.clone(),
+        }));
+        let runtime = DaemonUpdaterRuntime::with_transport(
+            plugin.clone(),
+            Some(42),
+            meta,
+            t3_control::guardian::HudLoopbackTransport,
+            Arc::new(|_| true),
+        );
+        let server = thread::spawn(move || -> std::io::Result<()> {
+            for route in [
+                "/admin/status",
+                "/admin/status",
+                "/reload",
+                "/admin/reload-ui",
+                "/rpc",
+                "/admin/status",
+            ] {
+                let (mut socket, _) = listener.accept()?;
+                socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut reader = BufReader::new(&socket);
+                let mut header = String::new();
+                while !header.ends_with("\r\n\r\n") && reader.read_line(&mut header)? > 0 {}
+                assert!(header.starts_with(&format!(
+                    "{} {route} HTTP/",
+                    if route == "/admin/status" {
+                        "GET"
+                    } else {
+                        "POST"
+                    }
+                )));
+                assert!(header.contains(&format!("X-T3-Hud-Token: {token}\r\n")));
+                let len = header
+                    .lines()
+                    .find_map(|s| s.strip_prefix("Content-Length: ")?.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body)?;
+                if route == "/reload" {
+                    assert_eq!(body, br#"{"originOnly":true}"#);
+                }
+                let response = json!({"ok":true,"pid":42,"mounted":true,"windows":[],"results":[{"injected":true}],
+                    "bridgeHash":t3_core::sha256_hex(b"// bridge")});
+                write!(
+                    socket,
+                    "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{response}"
+                )?;
+            }
+            Ok(())
+        });
+        auto_update_once(plugin, &updater, &runtime, &AtomicBool::new(false));
+        assert_eq!(read_installed_version(plugin).as_deref(), Some("2.0.0"));
+        server
+            .join()
+            .map_err(|_| T3Error::Other("mock IPC failed".into()))??;
+        Ok(())
+    }
+
+    #[test]
+    fn auto_update_signed_hot_reloads_and_native_only_stages() -> T3Result<()> {
+        use std::process::Command;
+        use t3_control::{MockHttpTransport, MockUpdaterRuntime, read_installed_version};
+        for staged in [false, true] {
+            let dir = ShortTempDir::new("auto-update")?;
+            let plugin = dir.0.join("hud-plugin");
+            fs::create_dir_all(plugin.join("run"))?;
+            fs::write(plugin.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
+            let asset = if staged {
+                fs::create_dir(dir.0.join("scripts"))?;
+                fs::write(dir.0.join("scripts/upgrade-hud.cjs"), "// offline fixture")?;
+                fs::write(dir.0.join("hud-release.json"), r#"{"version":"2.0.0"}"#)?;
+                let output = Command::new("tar")
+                    .current_dir(&dir.0)
+                    .env("COPYFILE_DISABLE", "1")
+                    .args([
+                        "--format=ustar",
+                        "-czf",
+                        "release.tar.gz",
+                        "hud-release.json",
+                        "scripts/upgrade-hud.cjs",
+                    ])
+                    .output()?;
+                assert!(output.status.success());
+                fs::read(dir.0.join("release.tar.gz"))?
+            } else {
+                json!({"schema":1,"version":"2.0.0","files":{
+                    "hud-release.cjs":"// release","hub-bridge.cjs":"// bridge",
+                    "rust-daemon-bridge.cjs":"// daemon","renderer-base.js":"// renderer",
+                    "hub-drawer-ui.js":"// drawer"
+                }})
+                .to_string()
+                .into_bytes()
+            };
+            // Sign a local manifest with an ephemeral key, without adding a second
+            // signing or archive dependency to the daemon crate.
+            let output = Command::new("node").current_dir(&dir.0).env_remove("NODE_OPTIONS")
+                .args(["-e", r#"
+                    const crypto = require("node:crypto");
+                    const [staged, bytes, sha256] = process.argv.slice(1);
+                    const {publicKey, privateKey} = crypto.generateKeyPairSync("ed25519");
+                    const key = publicKey.export({type:"spki",format:"der"}).subarray(-32);
+                    const feed = "https://updates.example.com";
+                    require("node:fs").writeFileSync("hud-plugin/config.json", JSON.stringify({
+                        autoHotUpdate:true, updateFeedUrl:feed, updatePublicKey:key.toString("base64")
+                    }));
+                    const asset = {bytes:Number(bytes), sha256, url:feed+"/asset"};
+                    const manifest = {channel:"stable", ...(staged === "true"
+                        ? {fullArchive:{[process.platform+"-"+process.arch]:asset}} : {hotBundle:asset}),
+                        minNativeVersion:staged === "true" ? "2.0.0" : "1.0.0",
+                        publishedAt:"2026-01-01T00:00:00Z", schema:2, version:"2.0.0"};
+                    manifest.signature = crypto.sign(null, Buffer.from(JSON.stringify(manifest)),privateKey).toString("base64");
+                    console.log(JSON.stringify(manifest));
+                "#, &staged.to_string(), &asset.len().to_string(), &t3_core::sha256_hex(&asset)])
+                .output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let transport = MockHttpTransport::new();
+            transport.push_response(200, vec![], output.stdout.clone());
+            transport.push_response(200, vec![], output.stdout);
+            transport.push_response(200, vec![], asset);
+            let updater = HudUpdater::new(HudUpdaterConfig::with_plugin_dir(&plugin), transport);
+            let runtime = MockUpdaterRuntime::new(None);
+            auto_update_once(&plugin, &updater, &runtime, &AtomicBool::new(false));
+            let ready = dir.0.join("hub/staged/staged-ready.json");
+            if staged {
+                assert!(runtime.reloaded_hashes().is_empty());
+                assert_eq!(read_installed_version(&plugin).as_deref(), Some("1.0.0"));
+                let record: Value = serde_json::from_slice(&fs::read(ready)?)
+                    .map_err(|e| T3Error::Other(e.to_string()))?;
+                assert_eq!(record["version"], "2.0.0");
+                assert!(
+                    dir.0
+                        .join("hub/staged/v2.0.0/scripts/upgrade-hud.cjs")
+                        .is_file()
+                );
+                assert!(plugin.join("run/hud-auto-update-attempted.json").is_file());
+            } else {
+                assert_eq!(runtime.reloaded_hashes().len(), 1);
+                assert_eq!(read_installed_version(&plugin).as_deref(), Some("2.0.0"));
+                assert!(!ready.exists());
+            }
+        }
+        Ok(())
     }
 
     #[test]

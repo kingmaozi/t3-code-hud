@@ -12,7 +12,43 @@ use super::artifact_identity::{
 };
 use super::board::TaskBoard;
 use super::lock::MAX_ARTIFACT_PREVIEW_BYTES;
-use super::types::{ArtifactAccessRequest, ArtifactAccessResponse, ArtifactOperation, BoardQuery};
+use super::parse::metadata_mtime_iso;
+use super::types::{
+    ArtifactAccessRequest, ArtifactAccessResponse, ArtifactOperation, BoardArtifact, BoardQuery,
+};
+
+/// Tie the observed metadata to both the pinned directory and the verified leaf.
+pub(super) fn listed_artifact(
+    guard: &SafePathGuard,
+    root: &Path,
+    target: &Path,
+    anchor: Option<&Path>,
+) -> Option<BoardArtifact> {
+    let identity = capture_artifact_identity(root, target, anchor).ok()?;
+    let root_entry = identity.entries.iter().find(|e| e.path == root)?;
+    let leaf = identity.entries.last()?;
+    if (root_entry.dev, root_entry.ino) != (guard.dev(), guard.ino()) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(target).ok()?;
+    if (!meta.is_file() && !meta.is_dir()) || meta_dev_ino(&meta) != (leaf.dev, leaf.ino) {
+        return None;
+    }
+    Some(BoardArtifact {
+        name: target.file_name()?.to_str()?.to_owned(),
+        path: target.to_str()?.to_owned(),
+        summary: String::new(),
+        updated_at: metadata_mtime_iso(&meta),
+        size_bytes: meta.is_file().then_some(meta.len()),
+        is_directory: meta.is_dir(),
+        ext: target
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default(),
+        access_identity: Some(identity),
+    })
+}
 
 /// Safe artifact reader/previewer enforcing root containment, symlink/inode pinning,
 /// Markdown size bounds, and executable safe-degradation.
@@ -83,7 +119,19 @@ impl ArtifactAccessService {
     ) -> T3Result<VerifiedArtifactTarget> {
         validate_artifact_request(req)?;
 
-        if let Some(board) = &self.verify_board {
+        let target = PathBuf::from(&req.path);
+        if target.iter().any(|seg| seg.eq_ignore_ascii_case(".git")) {
+            return Err(T3Error::InvalidProjectScope(
+                "不可访问 Git 元数据".to_owned(),
+            ));
+        }
+        let allowed = self
+            .allowed_roots
+            .iter()
+            .find(|root| is_strictly_inside(root, &target));
+        // A request cannot grant access to its own projectRoot. Require SQLite
+        // ownership and a fresh listing before probing any workspace path.
+        let listed = if let Some(board) = &self.verify_board {
             let ownership = board.verify_artifact_scope(&req.project_root, &req.thread_id);
             if !ownership.ok {
                 return Err(T3Error::InvalidProjectScope(
@@ -94,54 +142,44 @@ impl ArtifactAccessService {
                     },
                 ));
             }
-        }
-
-        let target = PathBuf::from(&req.path);
-        let Some(trusted_root) = self
-            .allowed_roots
-            .iter()
-            .find(|root| is_strictly_inside(root, &target))
-            .cloned()
-        else {
-            return Err(T3Error::PathOutsideRoot {
-                path: target,
-                root: self.home_dir.clone(),
-            });
-        };
-
-        let anchor =
-            if is_strictly_inside(&self.home_dir, &trusted_root) || trusted_root == self.home_dir {
-                Some(self.home_dir.clone())
-            } else {
-                None
-            };
-        let identity = capture_artifact_identity(&trusted_root, &target, anchor.as_deref())?;
-
-        if let Some(board) = &self.verify_board {
             let snap = board.board_get(&BoardQuery {
                 thread_id: Some(req.thread_id.clone()),
                 project_root: Some(req.project_root.clone()),
                 strict_thread_match: true,
                 exclude_subagent_inference: true,
             })?;
-            let listed = snap
+            let listed_id = snap
                 .artifacts
-                .iter()
-                .find(|item| Path::new(&item.path) == target.as_path());
-            let Some(listed_item) = listed else {
-                return Err(T3Error::InvalidProjectScope(
-                    "产物不属于当前会话或项目，请刷新后重试".to_owned(),
-                ));
-            };
-            if let Some(listed_id) = &listed_item.access_identity {
-                let refreshed =
-                    capture_artifact_identity(&listed_id.root, &target, Some(&listed_id.anchor))?;
-                if &refreshed != listed_id {
-                    return Err(T3Error::Other(
-                        "产物会话或文件实体已变化，请刷新产物列表后重试".to_owned(),
-                    ));
-                }
-            }
+                .into_iter()
+                .find(|item| Path::new(&item.path) == target)
+                .and_then(|item| item.access_identity)
+                .filter(|id| {
+                    id.root == Path::new(&req.project_root)
+                        || allowed.is_some_and(|base| id.root.starts_with(base))
+                })
+                .ok_or_else(|| {
+                    T3Error::InvalidProjectScope(
+                        "产物不属于当前会话或项目，请刷新后重试".to_owned(),
+                    )
+                })?;
+            Some(listed_id)
+        } else {
+            None
+        };
+        let Some(trusted_root) = listed.as_ref().map(|id| &id.root).or(allowed).cloned() else {
+            return Err(T3Error::PathOutsideRoot {
+                path: target,
+                root: self.home_dir.clone(),
+            });
+        };
+        let anchor = trusted_root
+            .starts_with(&self.home_dir)
+            .then(|| self.home_dir.clone());
+        let identity = capture_artifact_identity(&trusted_root, &target, anchor.as_deref())?;
+        if listed.as_ref().is_some_and(|id| *id != identity) {
+            return Err(T3Error::Other(
+                "产物会话或文件实体已变化，请刷新产物列表后重试".to_owned(),
+            ));
         }
 
         let Some(leaf) = identity.entries.last() else {
@@ -293,6 +331,11 @@ impl ArtifactAccessService {
         choose_app: bool,
     ) -> T3Result<ArtifactAccessResponse> {
         let verified = self.verify_artifact_target(req)?;
+        if verified.is_exec {
+            return Err(T3Error::InvalidProjectScope(
+                "不可用指定应用执行危险产物".to_owned(),
+            ));
+        }
         let name = verified
             .target
             .file_name()
@@ -503,7 +546,7 @@ impl ArtifactAccessService {
         }
 
         // Open via SafePathGuard anchored at trusted_root (`O_NOFOLLOW`) and verify `(dev, ino)` on fstat.
-        let guard = SafePathGuard::new(&trusted_root)?;
+        let guard = SafePathGuard::open_existing_dir_no_follow(&trusted_root)?;
         let file = guard.open_regular_nofollow(&target)?;
         let fstat_meta = file.metadata()?;
         let (fdev, fino) = meta_dev_ino(&fstat_meta);

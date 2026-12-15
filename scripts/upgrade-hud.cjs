@@ -11,7 +11,7 @@ const { execFileSync } = require("node:child_process");
 const pkg = path.resolve(__dirname, "..");
 const release = "hud-plugin/hud-release.json";
 const binaries = ["bin/t3-hud", "bin/t3-mcp-router", "bin/t3-hub"];
-const supported = ["1.4.1", "1.5.0", "1.5.1", "1.5.2", "1.5.3"];
+const supported = ["1.4.1", "1.5.0", "1.5.1", "1.5.2", "1.5.3", "1.5.4"];
 const usage = "Close T3 Code first. Usage: node scripts/upgrade-hud.cjs --check | --apply | --rollback [backup-dir] [--save-renderer]";
 const stat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
 
@@ -67,7 +67,7 @@ function verify(file, expected) {
 
 // Stage both directions before replacing anything, so running out of space
 // cannot strand a mixed installation halfway through writing a large binary.
-function commit(changes, backupDir) {
+function commit(changes, backupDir, allowLive = false) {
   const stage = fs.mkdtempSync(path.join(backupDir, "stage-"));
   const pending = new Set();
   function prepare(image) {
@@ -88,7 +88,7 @@ function commit(changes, backupDir) {
   const done = [];
   try {
     const prepared = changes.map((c) => ({ ...c, next: prepare(c.after), undo: prepare(c.before) }));
-    checkIdle(path.dirname(backupDir));
+    checkIdle(path.dirname(backupDir), allowLive);
     // The release stamp is last. Undo only completed replacements, in reverse order.
     for (const change of prepared) {
       replace(change.file, change.before, change.next);
@@ -135,7 +135,7 @@ function loadPackage(sources, createBundle) {
   for (const rel of ["package.json", ...Object.values(sources)]) read(path.join(pkg, rel));
   const { assembleRenderer } = require("../src/hud-release.cjs");
   const { version, files } = createBundle(pkg);
-  ensure(version === "1.5.4", "Expected the 1.5.4 release package");
+  ensure(version === "1.5.5", "Expected the 1.5.5 release package");
   const output = {};
   for (const name of Object.keys(sources)) {
     output["hud-plugin/" + name] = image(Buffer.from(files[name]), 0o600);
@@ -152,12 +152,13 @@ function loadPackage(sources, createBundle) {
   return { version, output };
 }
 
-function checkIdle(root) {
+function checkIdle(root, allowLive = false) {
   const run = path.join(root, "hud-plugin/run");
   if (!directory(run)) return;
   for (const name of ["hud-update.lock", "hud-update-pending.json"]) {
     ensure(!stat(path.join(run, name)), `HUD update busy or pending: ${name}`);
   }
+  if (allowLive) return;
   const pid = Number(read(path.join(run, "active.pid"), true)?.data.toString().trim());
   if (Number.isSafeInteger(pid) && pid > 0) {
     try { process.kill(pid, 0); } catch (error) { if (error.code === "ESRCH") return; throw error; }
@@ -165,11 +166,11 @@ function checkIdle(root) {
   }
 }
 
-function withInstallerLock(root, checkOnly, action) {
+function withInstallerLock(root, checkOnly, action, allowLive = false) {
   const lock = path.join(root, "hud-install.lock");
   ensure(!stat(lock), "HUD install lock already exists");
   if (checkOnly) {
-    checkIdle(root);
+    checkIdle(root, allowLive);
     return action();
   }
   fs.mkdirSync(lock, { mode: 0o700 });
@@ -177,15 +178,15 @@ function withInstallerLock(root, checkOnly, action) {
   try {
     writeNew(owner, "");
     try {
-      checkIdle(root);
+      checkIdle(root, allowLive);
       return action();
     } finally { fs.unlinkSync(owner); }
   } finally { fs.rmdirSync(lock); }
 }
 
-const prefix = "hud-upgrade-1.5.4-";
+const prefix = "hud-upgrade-1.5.5-";
 const metadata = (file) => file && { hash: file.hash, mode: file.mode };
-function apply(root, changes, from, to) {
+function apply(root, changes, from, to, allowLive = false) {
   const backupDir = fs.mkdtempSync(path.join(root, prefix + Date.now() + "-"));
   const files = {};
   for (const { rel, before, after } of changes) {
@@ -193,7 +194,7 @@ function apply(root, changes, from, to) {
     if (before) writeNew(path.join(backupDir, rel), before.data);
   }
   writeNew(path.join(backupDir, "manifest.json"), JSON.stringify({ root, from, to, files }) + "\n");
-  commit(changes, backupDir);
+  commit(changes, backupDir, allowLive);
   return { from, to, backupDir };
 }
 
@@ -207,7 +208,7 @@ function rollback(root, names, arg, saveRenderer) {
   ensure(path.dirname(backupDir) === root && path.basename(backupDir).startsWith(prefix) &&
     directory(backupDir) && !(stat(backupDir).mode & 0o077), "Invalid or non-private backup directory");
   const manifest = JSON.parse(read(path.join(backupDir, "manifest.json")).data);
-  ensure(manifest.root === root && supported.includes(manifest.from) && manifest.to === "1.5.4" &&
+  ensure(manifest.root === root && supported.includes(manifest.from) && manifest.to === "1.5.5" &&
     Object.keys(manifest.files).length === names.length, "Invalid backup manifest");
   let renderer;
   // Only use paths from the package allowlist, never paths supplied by a manifest.
@@ -245,6 +246,8 @@ function rollback(root, names, arg, saveRenderer) {
 function main(args) {
   const saveRenderer = args[0] === "--rollback" && args.at(-1) === "--save-renderer";
   if (saveRenderer) args.pop();
+  const allowLive = (args[0] === "--check" || args[0] === "--apply") && args.at(-1) === "--allow-live-hud";
+  if (allowLive) args.pop();
   const [action, backup] = args;
   ensure(["--check", "--apply", "--rollback"].includes(action) &&
     (args.length === 1 || (action === "--rollback" && args.length === 2 && backup && !backup.startsWith("-"))), usage);
@@ -261,12 +264,12 @@ function main(args) {
     const before = Object.fromEntries(names.map((rel) => [rel, read(path.join(root, rel), true)]));
     ensure(before[release] && before["hud-plugin/renderer-ui.js"] && before["bin/t3-hud"], "Existing HUD required");
     const from = JSON.parse(before[release].data).version;
-    ensure(supported.includes(from), "Expected installed HUD 1.4.1, 1.5.0, 1.5.1, 1.5.2 or 1.5.3");
+    ensure(supported.includes(from), "Expected installed HUD 1.4.1, 1.5.0, 1.5.1, 1.5.2, 1.5.3 or 1.5.4");
     const { version, output } = loadPackage(sources, createBundle);
     if (action === "--check") return { from, to: version };
     const changes = names.map((rel) => ({ rel, file: path.join(root, rel), before: before[rel], after: output[rel] }));
-    return apply(root, changes, from, version);
-  });
+    return apply(root, changes, from, version, allowLive);
+  }, allowLive);
 }
 
 try {

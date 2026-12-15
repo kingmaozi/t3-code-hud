@@ -703,3 +703,315 @@ fn connect_mirror_tracks_home_repairs_reads_and_refuses_unsafe_targets() -> T3Re
     assert_eq!(fs::read_dir(&outside)?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn brain_metadata_lists_only_user_facing_targets_and_keeps_plan_distinct() -> T3Result<()> {
+    let dir = TempDir::new("brain-metadata")?;
+    let brain = dir.0.join("brain");
+    let session = brain.join("session");
+    fs::create_dir_all(&session)?;
+    let public = r#"{"userFacing":true,"summary":"Report","updatedAt":"2026-12-01T12:00:00Z"}"#;
+    for (name, meta) in [
+        ("report.PDF", public),
+        ("task.md", public),
+        ("hidden.md", r#"{"userFacing":false}"#),
+        ("string.md", r#"{"userFacing":"true"}"#),
+        ("bad.md", "wrong"),
+        ("a..b", public),
+    ] {
+        fs::write(session.join(name), "- [x] done")?;
+        fs::write(session.join(format!("{name}.metadata.json")), meta)?;
+    }
+    fs::write(session.join("missing.md.metadata.json"), public)?;
+    fs::write(session.join("oversize.md"), "hidden")?;
+    fs::write(
+        session.join("oversize.md.metadata.json"),
+        format!("{public}{}", " ".repeat(65536)),
+    )?;
+    fs::write(session.join("walkthrough.md"), "# Not a plan")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        fs::write(session.join("link.md.metadata.json"), public)?;
+        symlink(session.join("task.md"), session.join("link.md"))?;
+        fs::write(session.join("fake.md"), "hidden")?;
+        symlink(
+            session.join("task.md.metadata.json"),
+            session.join("fake.md.metadata.json"),
+        )?;
+    }
+    let plan = super::agy_brain::read_agy_brain(&[brain], &["session".into()], &dir.0)
+        .ok_or_else(|| T3Error::Other("missing AGY session".into()))?;
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(plan.artifacts.len(), 3);
+    for name in ["task.md", "report.PDF", "walkthrough.md"] {
+        let item = plan
+            .artifacts
+            .iter()
+            .find(|a| a.name == name)
+            .ok_or_else(|| T3Error::Other(format!("missing {name}")))?;
+        assert_eq!(item.path, session.join(name).to_string_lossy());
+        assert!(item.access_identity.is_some());
+        if name != "walkthrough.md" {
+            assert_eq!(item.summary, "Report");
+            assert_eq!(item.updated_at, "2026-12-01T12:00:00Z");
+            assert_eq!(item.size_bytes, Some(10));
+        }
+        if name == "report.PDF" {
+            assert_eq!(item.ext, ".pdf");
+        }
+    }
+    Ok(())
+}
+
+fn deliverables_fixture(dir: &TempDir) -> T3Result<(TaskBoard, Connection, PathBuf)> {
+    let root = dir.0.join("workspace");
+    fs::create_dir_all(&root)?;
+    let mut cfg = TaskBoardConfig::with_home_dir(&dir.0);
+    cfg.t3_db_path = dir.0.join("statev2.sqlite");
+    let conn = Connection::open(&cfg.t3_db_path).map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    conn.execute_batch("
+        CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, workspace_root TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, type TEXT, updated_at TEXT, ordinal INTEGER, payload_json TEXT) STRICT;
+        INSERT INTO orchestration_v2_projection_threads VALUES ('main', 'p', 'Chat');
+        INSERT INTO orchestration_v2_projection_subagents VALUES ('main', 'child'), ('other', 'unrelated');
+    ").map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO projection_projects VALUES ('p', ?1)",
+        [root.to_string_lossy()],
+    )
+    .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    Ok((TaskBoard::new(cfg), conn, root))
+}
+
+#[test]
+fn board_discovers_scoped_changes_and_previews_only_listed_workspace_files() -> T3Result<()> {
+    let dir = TempDir::new("deliverables")?;
+    let (board, conn, root) = deliverables_fixture(&dir)?;
+    let project = root.to_string_lossy();
+    fs::create_dir_all(root.join(".git"))?;
+    for name in [
+        "result.MD",
+        "child.txt",
+        "unlisted.md",
+        ".git/private.md",
+        "remove.md",
+        "run.sh",
+    ] {
+        fs::write(root.join(name), "content")?;
+    }
+    let outside = dir.0.join("outside.md");
+    fs::write(&outside, "private")?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("link.md"))?;
+        std::os::unix::fs::symlink(&dir.0, root.join("dir-link"))?;
+    }
+    for (thread, field, path, day) in [
+        ("main", "fileName", root.join("result.MD"), 1),
+        ("child", "filePath", "child.txt".into(), 2),
+        ("child", "path", "./result.MD".into(), 3),
+        ("main", "fileName", "run.sh".into(), 4),
+        ("unrelated", "path", "unlisted.md".into(), 5),
+        ("main", "path", "remove.md".into(), 5),
+        ("main", "path", ".git/private.md".into(), 5),
+        ("main", "path", "../outside.md".into(), 5),
+        ("main", "path", outside.clone(), 5),
+        ("main", "path", "link.md".into(), 5),
+        ("main", "path", "dir-link/outside.md".into(), 5),
+        ("child", "path", ".git/../unlisted.md".into(), 5),
+        ("child", "path", "folder".into(), 5),
+    ] {
+        conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES (?1, 'file_change', ?2, 0, ?3)",
+            [thread, &format!("2026-12-0{day}T00:00:00Z"), &serde_json::json!({(field): path}).to_string()])
+            .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    }
+    fs::create_dir(root.join("folder"))?;
+    fs::remove_file(root.join("remove.md"))?;
+    conn.execute_batch("INSERT INTO orchestration_v2_projection_turn_items VALUES ('main','file_change','2026-12-06',0,'{bad');")
+        .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    let query = |project_root| BoardQuery {
+        thread_id: Some("main".into()),
+        project_root,
+        strict_thread_match: true,
+        ..Default::default()
+    };
+    for requested in [None, Some(String::new()), Some(project.to_string())] {
+        let snap = board.board_get(&query(requested))?;
+        assert_eq!(snap.project_root, project);
+        assert_eq!(snap.artifact_scope_error, None);
+        assert_eq!(
+            snap.artifacts
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            ["run.sh", "result.MD", "child.txt"]
+        );
+        let report = &snap.artifacts[1];
+        assert_eq!(report.updated_at, "2026-12-03T00:00:00Z");
+        assert_eq!(report.ext, ".md");
+        assert_eq!(report.size_bytes, Some(7));
+        assert_eq!(
+            report.access_identity.as_ref().map(|id| &id.root),
+            Some(&root)
+        );
+    }
+    let wrong = dir.0.to_string_lossy().into_owned();
+    let denied = board.board_get(&query(Some(wrong.clone())))?;
+    assert!(denied.artifacts.is_empty());
+    assert_eq!(denied.artifact_scope_error.as_deref(), Some("mismatch"));
+    let mock = Arc::new(crate::artifact_open::MockArtifactOpener::new());
+    let svc = ArtifactAccessService::new(&dir.0, vec![])
+        .with_board(board)
+        .with_opener(mock.clone());
+    let report = root.join("result.MD").to_string_lossy().into_owned();
+    assert!(
+        ArtifactAccessService::new(&dir.0, vec![])
+            .preview_artifact(&report, &*project, "main")
+            .is_err()
+    );
+    let preview = svc.preview_artifact(&report, &*project, "main")?;
+    assert_eq!(preview.content.as_deref(), Some("content"));
+    assert!(svc.preview_artifact(&report, wrong, "main").is_err());
+    assert!(svc.preview_artifact(&report, &*project, "other").is_err());
+    for denied in [
+        outside,
+        root.join("unlisted.md"),
+        root.join(".git/private.md"),
+        root.join("link.md"),
+    ] {
+        assert!(
+            svc.preview_artifact(denied.to_string_lossy(), &*project, "main")
+                .is_err()
+        );
+    }
+    let req = ArtifactAccessRequest {
+        path: root.join("run.sh").to_string_lossy().into_owned(),
+        thread_id: "main".into(),
+        project_root: project.to_string(),
+        operation: ArtifactOperation::OpenDefault,
+    };
+    assert_eq!(svc.open_default(&req)?.kind, "safe-degraded");
+    assert!(svc.open_with(&req, None, true).is_err());
+    assert!(!mock.calls().iter().any(|call| matches!(
+        call,
+        crate::artifact_open::MockArtifactOpenerCall::OpenDefault { .. }
+            | crate::artifact_open::MockArtifactOpenerCall::ChooseApp
+    )));
+    Ok(())
+}
+
+#[test]
+fn workspace_history_is_bounded_and_missing_projections_are_empty() -> T3Result<()> {
+    let dir = TempDir::new("history")?;
+    let (board, conn, root) = deliverables_fixture(&dir)?;
+    let query = BoardQuery {
+        thread_id: Some("main".into()),
+        ..Default::default()
+    };
+    conn.execute_batch("
+        WITH RECURSIVE rows(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM rows WHERE i<300)
+        INSERT INTO orchestration_v2_projection_turn_items
+        SELECT 'main', 'file_change', '2026-12-01T00:00:00Z', i, json_object('fileName', i || '.md') FROM rows;
+    ").map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    fs::write(root.join("0.md"), "too old")?;
+    fs::write(root.join("1.md"), "oldest visible")?;
+    let snap = board.board_get(&query)?;
+    assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(snap.artifacts[0].name, "1.md");
+    for n in 240..=300 {
+        fs::write(root.join(format!("{n}.md")), "recent")?;
+    }
+    let snap = board.board_get(&query)?;
+    assert_eq!(snap.artifacts.len(), 60);
+    assert_eq!(snap.artifacts[0].name, "300.md");
+    assert_eq!(snap.artifacts[59].name, "241.md");
+    conn.execute_batch("DROP TABLE orchestration_v2_projection_subagents")
+        .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    assert!(board.board_get(&query)?.artifacts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn overlapping_brain_and_workspace_keep_summary_and_latest_change() -> T3Result<()> {
+    let dir = TempDir::new("overlap")?;
+    let (board, conn, root) = deliverables_fixture(&dir)?;
+    let brain = root.join("brain");
+    let session = brain.join("main");
+    fs::create_dir_all(&session)?;
+    fs::write(session.join("report.md"), "# report")?;
+    fs::write(
+        session.join("report.md.metadata.json"),
+        r#"{"userFacing":true,"summary":"Visible","updated_at":"2026-11-30T00:00:00Z"}"#,
+    )?;
+    conn.execute_batch(r#"INSERT INTO orchestration_v2_projection_turn_items
+        VALUES ('main','file_change','2026-12-01T00:00:00Z',0,'{"fileName":"brain/main/report.md"}')"#)
+        .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    let mut cfg = board.config().clone();
+    cfg.agy_brain_dirs = vec![brain];
+    let board = TaskBoard::new(cfg);
+    let snap = board.board_get(&BoardQuery {
+        thread_id: Some("main".into()),
+        ..Default::default()
+    })?;
+    assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(snap.artifacts[0].summary, "Visible");
+    assert_eq!(snap.artifacts[0].updated_at, "2026-12-01T00:00:00Z");
+    assert_eq!(snap.empty_plan_reason.as_deref(), Some("no_explicit_plan"));
+    let svc = ArtifactAccessService::new(&dir.0, vec![]).with_board(board);
+    let preview = svc.preview_artifact(&snap.artifacts[0].path, snap.project_root, "main")?;
+    assert_eq!(preview.content.as_deref(), Some("# report"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_access_rechecks_absolute_changes_after_directory_replacement() -> T3Result<()> {
+    use crate::artifact_open::MockArtifactOpener;
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new("workspace-replace")?;
+    let (board, conn, root) = deliverables_fixture(&dir)?;
+    let output = root.join("output");
+    fs::create_dir(&output)?;
+    let file = output.join("report.md");
+    fs::write(&file, "# public")?;
+    conn.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES ('main','file_change',NULL,1,json_object('fileName',?1))",
+        [file.to_string_lossy()],
+    ).map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    let snap = board.board_get(&BoardQuery {
+        thread_id: Some("main".into()),
+        ..Default::default()
+    })?;
+    assert_eq!(snap.artifacts.len(), 1);
+    assert!(crate::parse_iso_utc_ms(&snap.artifacts[0].updated_at).is_some());
+    let req = ArtifactAccessRequest {
+        path: snap.artifacts[0].path.clone(),
+        project_root: snap.project_root,
+        thread_id: snap.thread_id,
+        operation: ArtifactOperation::Reveal,
+    };
+    let mock = Arc::new(MockArtifactOpener::new());
+    let svc = ArtifactAccessService::new(&dir.0, vec![])
+        .with_board(board)
+        .with_opener(mock.clone());
+    assert!(svc.list_apps(&req)?.ok);
+    assert_eq!(svc.open_artifact(&req, None, false)?["kind"], "revealed");
+    assert_eq!(mock.calls().len(), 2);
+
+    fs::write(dir.0.join("report.md"), "private")?;
+    fs::rename(&output, root.join("original"))?;
+    symlink(&dir.0, &output)?;
+    assert!(
+        svc.preview_artifact(&req.path, &req.project_root, &req.thread_id)
+            .is_err()
+    );
+    assert!(svc.list_apps(&req).is_err());
+    assert!(svc.open_default(&req).is_err());
+    assert!(svc.open_artifact(&req, None, false).is_err());
+    assert_eq!(mock.calls().len(), 2);
+    Ok(())
+}

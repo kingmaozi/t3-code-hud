@@ -12,3 +12,5 @@ rust/target/
 hud-ui/node_modules/
 
 
+
+.wrangler/

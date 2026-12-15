@@ -89,7 +89,10 @@ case "$cmd" in
     esac
     ;;
 esac
-T3_APP="$(resolve_t3_app || true)"
+T3_APP=""
+if [[ "$cmd" != guardian && "$cmd" != upgrade-handoff ]]; then
+  T3_APP="$(resolve_t3_app || true)"
+fi
 T3_BIN=""
 if [[ -n "$T3_APP" ]]; then
   T3_BIN="$(find "$T3_APP/Contents/MacOS" -maxdepth 1 -type f -perm +111 2>/dev/null | head -n 1 || true)"
@@ -256,6 +259,144 @@ run_node_script() {
   fi
 }
 
+apply_staged_update_if_ready() {
+  # The packaged offline installer always targets HOME/.t3. Never redirect a
+  # custom HUD installation into the default one.
+  [[ "$PLUGIN_DIR" == "$HOME/.t3/hud-plugin" && -f "$HOME/.t3/hub/staged/staged-ready.json" ]] || return 0
+  local live_pid outcome
+  live_pid="$(get_main_pid)" || return 0
+  if [[ "${1:-}" == --hot-reload ]]; then
+    # Guardian verified this exact process and its idle data home under handoff.lock.
+    [[ -n "$live_pid" && "$live_pid" == "${T3_HUD_IDLE_PID:-}" ]] || return 0
+    is_hud_mounted "$live_pid" || return 0
+  elif [[ -n "$live_pid" ]]; then
+    echo "[t3-hud] 无法确认 T3 已退出，暂缓原生升级。" >&2
+    return 0
+  fi
+  if ! outcome="$(run_node_script - "$PLUGIN_DIR" "$live_pid" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+const plugin = process.argv[2];
+const hot = Boolean(process.argv[3]);
+const staged = path.join(process.env.HOME, ".t3/hub/staged");
+const ready = path.join(staged, "staged-ready.json");
+const attempted = path.join(staged, "attempted.json");
+const log = message => console.error("[t3-hud] " + message);
+function ensure(ok, message) {
+  if (!ok) throw new Error(message);
+}
+function directory(dir) {
+  const parent = path.dirname(dir);
+  if (dir !== parent) directory(parent);
+  const st = fs.lstatSync(dir);
+  ensure(st.isDirectory(), "拒绝符号链接或非目录");
+  return st;
+}
+function readJson(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const st = fs.fstatSync(fd);
+    ensure(st.isFile() && st.size <= 65536, "无效的升级记录");
+    return JSON.parse(fs.readFileSync(fd, "utf8"));
+  } finally { fs.closeSync(fd); }
+}
+function parts(version) {
+  ensure(typeof version === "string" && /^(?:0|[1-9]\d{0,6})(?:\.(?:0|[1-9]\d{0,6})){2}$/.test(version),
+    "版本号无效");
+  return version.split(".").map(Number);
+}
+function apply() {
+  ensure(path.isAbsolute(plugin) && !plugin.split(path.sep).includes(".."), "安装路径无效");
+  directory(staged);
+  directory(plugin);
+  const { version, extractedDir } = readJson(ready);
+  const next = parts(version);
+  const current = parts(readJson(path.join(plugin, "hud-release.json")).version);
+  const diff = next.findIndex((n, i) => n !== current[i]);
+  if (diff < 0 || next[diff] < current[diff]) return log("暂存版本未更新，跳过 " + version);
+  // The Rust publisher only creates v<stable semver>. Never execute a command
+  // from metadata or remove an arbitrary descendant of the staging root.
+  ensure(extractedDir === path.join(staged, "v" + version), "拒绝不匹配的暂存路径");
+  const original = directory(extractedDir);
+  const release = path.join(extractedDir, "hud-release.json");
+  if (fs.lstatSync(release, { throwIfNoEntry: false })) {
+    ensure(readJson(release).version === version, "暂存包版本不匹配");
+  }
+  directory(path.join(extractedDir, "scripts"));
+  const script = path.join(extractedDir, "scripts/upgrade-hud.cjs");
+  ensure(fs.lstatSync(script).isFile(), "升级脚本必须是常规文件");
+  function alreadyAttempted() {
+    if (!fs.lstatSync(attempted, { throwIfNoEntry: false })) return false;
+    const record = readJson(attempted);
+    return record.version === version && (hot || record.deferredUntilOffline !== true);
+  }
+  if (alreadyAttempted()) {
+    return log("已尝试过暂存版本 " + version + "，跳过自动重试。");
+  }
+  const pending = path.join(staged, ".attempt-" + version);
+  const install = action => spawnSync(process.execPath, hot ? [script, action, "--allow-live-hud"] : [script, action], {
+    stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", timeout: 60000, killSignal: "SIGKILL",
+  });
+  // A read-only preflight can reject a live HUD. Preserve the one real
+  // --apply attempt for the next offline window, without hiding active.pid.
+  const claim = { version, attemptedAt: Date.now() };
+  const deferred = { version, deferredUntilOffline: true };
+  function publish(record) {
+    fs.writeFileSync(pending, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+    let committed = false;
+    try {
+      if (readJson(ready).extractedDir !== extractedDir ||
+          (record === claim ? alreadyAttempted() : readJson(attempted).attemptedAt !== claim.attemptedAt)) {
+        return false;
+      }
+      fs.renameSync(pending, attempted);
+      committed = true;
+      return true;
+    } finally {
+      if (!committed) try { fs.unlinkSync(pending); } catch {}
+    }
+  }
+  if (!publish(claim)) return;
+  if (hot) {
+    const check = install("--check");
+    if (check.status !== 0) {
+      publish(deferred);
+      return log("在线升级预检未通过，保留暂存包等待离线应用。" + (check.stderr || ""));
+    }
+  }
+  const result = install("--apply");
+  if (result.stderr) process.stderr.write(result.stderr);
+  // Only an explicit pre-write refusal is safe to defer. A
+  // partial commit or failed rollback must never be retried automatically.
+  if (hot && result.status === 1 && /^Close T3 Code first \(active HUD process\)(?:\. Changes reverted\. Backup: .+)?$/m.test(result.stderr)) {
+    publish(deferred);
+    return;
+  }
+  ensure(result.status === 0, "暂存升级失败，已保留暂存目录和尝试记录");
+  ensure(readJson(path.join(plugin, "hud-release.json")).version === version, "升级后版本不匹配");
+  try {
+    const after = directory(extractedDir);
+    ensure(original.dev === after.dev && original.ino === after.ino, "暂存目录已改变，跳过清理");
+    if (readJson(ready).extractedDir === extractedDir) fs.unlinkSync(ready);
+    fs.rmSync(extractedDir, { recursive: true });
+  } catch (error) { log(error.message); }
+  log("已应用暂存版本 " + version);
+  if (hot) console.log("reload");
+}
+try { apply(); }
+catch (error) { log(error.message); process.exitCode = 1; }
+NODE
+  )"; then
+    echo "[t3-hud] 暂存升级未完成，保留现有 HUD。" >&2
+    [[ "$cmd" != apply-staged ]]
+    return
+  fi
+  if [[ "$outcome" == reload ]]; then
+    do_reload "$live_pid"
+  fi
+}
+
 # A marker is only a hint; require a live, authenticated main-process RPC.
 is_hud_mounted() {
   run_node_script "$PLUGIN_DIR/hud-health.cjs" "$(rpc_file_for_pid "$1")" "$MARKER_FILE" "$1"
@@ -292,6 +433,7 @@ do_reload() {
   local main_pid
   main_pid="$(get_main_pid)"
   [[ -n "$main_pid" ]] || { echo "[t3-hud] T3 未运行" >&2; return 1; }
+  [[ -z "${1:-}" || "$main_pid" == "$1" ]] || { echo "[t3-hud] T3 进程已变化，跳过热重载。" >&2; return 1; }
   local RPC_FILE
   RPC_FILE="$(rpc_file_for_pid "$main_pid")"
   if [[ ! -f "$RPC_FILE" ]]; then
@@ -432,6 +574,7 @@ case "$cmd" in
       fi
     else
       resolve_node_runtime || exit 1
+      apply_staged_update_if_ready
       launch_enhanced
       echo "[t3-hud] 已启动 T3 Code (HUD 悬浮窗 + Git 图谱已挂载)"
     fi
@@ -440,8 +583,20 @@ case "$cmd" in
     resolve_node_runtime || exit 1
     echo "[t3-hud] 正在优雅重启 T3 Code 并挂载 HUD..."
     quit_t3_gracefully
+    apply_staged_update_if_ready
     launch_enhanced
     echo "[t3-hud] 重启并挂载完成！"
+    ;;
+  apply-staged-if-ready)
+    # Guardian has already waited for the old PID and owns handoff.lock.
+    apply_staged_update_if_ready
+    ;;
+  apply-staged)
+    if [[ $# -gt 2 || ( $# -eq 2 && "$2" != --hot-reload ) ]]; then
+      echo "用法: t3-hud apply-staged [--hot-reload]" >&2
+      exit 1
+    fi
+    apply_staged_update_if_ready "${2:-}"
     ;;
   reload)
     do_reload
@@ -501,21 +656,22 @@ case "$cmd" in
       enable|--mode=enable) gmode="enable" ;;
       disable|--mode=disable) gmode="disable" ;;
       status|--mode=status) gmode="status" ;;
+      auto-follow|--mode=auto-follow) gmode="auto-follow" ;;
       plist-changed|--mode=plist-changed) gmode="plist-changed" ;;
       upgrade-handoff|--mode=upgrade-handoff) gmode="upgrade-handoff" ;;
       --mode)
         gmode="${1:-}"
         shift 1 2>/dev/null || true
         case "$gmode" in
-          enable|disable|status|plist-changed|upgrade-handoff) ;;
+          enable|disable|status|auto-follow|plist-changed|upgrade-handoff) ;;
           *)
-            echo "用法: t3-hud guardian [enable|disable|status|plist-changed|upgrade-handoff]" >&2
+            echo "用法: t3-hud guardian [enable|disable|status|auto-follow|plist-changed|upgrade-handoff]" >&2
             exit 1
             ;;
         esac
         ;;
       *)
-        echo "用法: t3-hud guardian [enable|disable|status|plist-changed|upgrade-handoff]" >&2
+        echo "用法: t3-hud guardian [enable|disable|status|auto-follow|plist-changed|upgrade-handoff]" >&2
         exit 1
         ;;
     esac
@@ -553,7 +709,7 @@ case "$cmd" in
     fi
     ;;
   *)
-    echo "用法: t3-hud [start|restart|reload|status|lang zh|en|auto|telemetry status|off|on|reconcile|guardian enable|disable|status|plist-changed|upgrade-handoff|upgrade-handoff|rust|daemon|bench|version]"
+    echo "用法: t3-hud [start|restart|reload|apply-staged [--hot-reload]|status|lang zh|en|auto|telemetry status|off|on|reconcile|guardian enable|disable|status|auto-follow|plist-changed|upgrade-handoff|upgrade-handoff|rust|daemon|bench|version]"
     exit 1
     ;;
 esac

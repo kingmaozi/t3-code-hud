@@ -29,6 +29,66 @@ pub const COOLDOWN_MAX_FAILURES: u32 = 2;
 /// Persisted guardian state filename under `<plugin_dir>/run/`.
 pub const GUARDIAN_STATE_FILE: &str = "guardian-state.json";
 
+/// Authenticated local HUD IPC for Guardian probes and daemon reloads.
+/// This transport never handles downloads or consults the configured release feed.
+pub struct HudLoopbackTransport;
+
+impl crate::HttpTransport for HudLoopbackTransport {
+    fn request(&self, req: &crate::HttpRequest) -> T3Result<crate::HttpResponse> {
+        use crate::HttpMethod::{Get, Post};
+        use std::io::{Read, Write};
+        use std::net::{Ipv4Addr, TcpStream};
+
+        let invalid = || T3Error::Protocol("invalid local HUD request".into());
+        let url = crate::ParsedUrl::parse(&req.url)?;
+        let port = url.port.filter(|p| *p > 0).ok_or_else(invalid)?;
+        let route = url.path_and_query.as_str();
+        if req.allow_redirects
+            || req.url != format!("http://127.0.0.1:{port}{route}")
+            || !matches!(
+                (req.method, route),
+                (Get, "/admin/status") | (Post, "/admin/reload-ui" | "/reload" | "/rpc")
+            )
+        {
+            return Err(invalid());
+        }
+        let token = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("X-T3-Hud-Token"))
+            .map(|(_, v)| v)
+            .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(invalid)?;
+        let deadline = std::time::Instant::now() + req.timeout;
+        let mut stream =
+            TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), req.timeout)?;
+        stream.set_write_timeout(Some(req.timeout))?;
+        let body = req.body.as_deref().unwrap_or_default();
+        write!(
+            stream,
+            "{} {route} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-T3-Hud-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            req.method.as_str(),
+            body.len()
+        )?;
+        stream.write_all(body)?;
+        let mut response = Vec::new();
+        let mut chunk = [0; 8192];
+        loop {
+            stream.set_read_timeout(Some(
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            ))?;
+            let n = stream.read(&mut chunk)?;
+            if n == 0 {
+                return crate::parse_curl_include_response(&response, req.max_bytes);
+            }
+            if response.len() + n > req.max_bytes.saturating_add(65536) {
+                return Err(invalid());
+            }
+            response.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
 /// Pluggable launchd control backend.
 ///
 /// Production code injects [`SystemLaunchd`]; tests inject [`MockLaunchd`],
@@ -318,7 +378,7 @@ pub fn build_launch_agent_plist(spec: &PlistSpec) -> String {
     <string>/bin/bash</string>
     <string>{cli_xml}</string>
     <string>guardian</string>
-    <string>--mode=plist-changed</string>
+    <string>--mode=auto-follow</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -329,9 +389,11 @@ pub fn build_launch_agent_plist(spec: &PlistSpec) -> String {
 {watch_items}
   </array>
   <key>ThrottleInterval</key>
-  <integer>5</integer>
+  <integer>2</integer>
   <key>RunAtLoad</key>
-  <false/>
+  <true/>
+  <key>StartInterval</key>
+  <integer>45</integer>
   <key>StandardOutPath</key>
   <string>{log_xml}</string>
   <key>StandardErrorPath</key>
@@ -424,6 +486,12 @@ pub struct GuardianState {
     pub last_attempt_at: u64,
     /// Consecutive failed attempts for `bundle_key`.
     pub consecutive_failures: u32,
+    /// Last automatic notification, independent of the relaunch cooldown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notified_pid: Option<i32>,
+    /// Reason paired with the last notified PID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notified_reason: Option<String>,
 }
 
 /// Status returned by [`GuardianManager::get_status`] and [`GuardianManager::set_enabled`].
@@ -492,7 +560,7 @@ pub enum HandoffDecision {
         /// Current consecutive failure count.
         consecutive_failures: u32,
     },
-    /// All safety conditions passed (`!mounted && age <= 18s && !busy && !cooldown`);
+    /// All safety conditions passed (idle, unmounted, outside cooldown and eligible for this mode);
     /// caller may safely quit and relaunch T3 with HUD.
     TriggerRelaunch {
         /// Next recorded failure count (reset to 0 via [`GuardianManager::record_reattach_success`]).
@@ -595,9 +663,7 @@ impl<B: LaunchdBackend> GuardianManager<B> {
             .join("Library")
             .join("Application Support")
             .join("t3code-v2");
-        if app_support.is_dir() {
-            paths.push(app_support.join("SingletonLock"));
-        }
+        paths.push(app_support.join("SingletonLock"));
         paths
     }
 
@@ -735,10 +801,19 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         obs: &HandoffObservation,
         now_ms: u64,
     ) -> T3Result<HandoffDecision> {
+        self.evaluate_for_mode("plist-changed", obs, now_ms)
+    }
+
+    fn evaluate_for_mode(
+        &self,
+        mode: &str,
+        obs: &HandoffObservation,
+        now_ms: u64,
+    ) -> T3Result<HandoffDecision> {
         let Some(_lock) = self.try_handoff_lock()? else {
             return Ok(HandoffDecision::HandoffInProgress);
         };
-        let decision = self.decide_locked(obs, now_ms)?;
+        let decision = self.decide_locked(mode, obs, now_ms)?;
         if let HandoffDecision::TriggerRelaunch {
             recorded_attempt_count,
         } = decision
@@ -760,22 +835,29 @@ impl<B: LaunchdBackend> GuardianManager<B> {
     }
 
     // Defer charging live attempts until the last safety checks pass.
-    fn decide_locked(&self, obs: &HandoffObservation, now_ms: u64) -> T3Result<HandoffDecision> {
+    fn decide_locked(
+        &self,
+        mode: &str,
+        obs: &HandoffObservation,
+        now_ms: u64,
+    ) -> T3Result<HandoffDecision> {
         if obs.bootstrap_in_progress {
             return Ok(HandoffDecision::BootstrapInProgress);
         }
+        let mut state = self.read_state();
+        let notified = state.last_notified_pid.is_some() || state.last_notified_reason.is_some();
         if obs.pid.is_none() {
+            if notified {
+                state.last_notified_pid = None;
+                state.last_notified_reason = None;
+                self.write_state(&state)?;
+            }
             return Ok(HandoffDecision::NotRunning);
         }
 
-        let state = self.read_state();
         if obs.mounted {
-            if state.consecutive_failures > 0 || self.run_dir().join(GUARDIAN_STATE_FILE).exists() {
-                self.write_state(&GuardianState {
-                    bundle_key: obs.bundle_key.clone(),
-                    last_attempt_at: state.last_attempt_at,
-                    consecutive_failures: 0,
-                })?;
+            if state.consecutive_failures > 0 || notified {
+                self.record_reattach_success(&obs.bundle_key, state.last_attempt_at)?;
             }
             return Ok(HandoffDecision::AlreadyMounted);
         }
@@ -786,8 +868,7 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         if cold_boot && obs.has_remote_debugging_port {
             return Ok(HandoffDecision::HudBootingSkipped);
         }
-
-        if !cold_boot || obs.busy {
+        if obs.busy || (!cold_boot && mode != "auto-follow") {
             return Ok(HandoffDecision::NotifiedOnly {
                 cold_boot,
                 busy: obs.busy,
@@ -827,6 +908,7 @@ impl<B: LaunchdBackend> GuardianManager<B> {
             bundle_key: obs.bundle_key.clone(),
             last_attempt_at: now_ms,
             consecutive_failures: count,
+            ..GuardianState::default()
         })
     }
 
@@ -836,10 +918,11 @@ impl<B: LaunchdBackend> GuardianManager<B> {
             bundle_key: bundle_key.to_owned(),
             last_attempt_at: now_ms,
             consecutive_failures: 0,
+            ..GuardianState::default()
         })
     }
 
-    /// Evaluates a live upgrade handoff mode (`plist-changed` or `upgrade-handoff`)
+    /// Evaluates a live upgrade handoff mode (`auto-follow`, `plist-changed` or `upgrade-handoff`)
     /// using an observed [`HandoffObservation`] and returns a structured report.
     pub fn evaluate_handoff_report(
         &self,
@@ -847,7 +930,7 @@ impl<B: LaunchdBackend> GuardianManager<B> {
         obs: &HandoffObservation,
         now_ms: u64,
     ) -> T3Result<GuardianHandoffReport> {
-        let decision = self.evaluate_handoff(obs, now_ms)?;
+        let decision = self.evaluate_for_mode(mode, obs, now_ms)?;
         Ok(self.report(mode, obs, decision))
     }
 
@@ -886,13 +969,13 @@ impl<B: LaunchdBackend> GuardianManager<B> {
 }
 
 /// Structured report returned by [`GuardianManager::evaluate_handoff_report`]
-/// and `t3-hub guardian --mode=<plist-changed|upgrade-handoff>`.
+/// and `t3-hub guardian --mode=<auto-follow|plist-changed|upgrade-handoff>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GuardianHandoffReport {
     /// Whether evaluation succeeded cleanly.
     pub ok: bool,
-    /// Invoked guardian mode (`plist-changed` or `upgrade-handoff`).
+    /// Invoked guardian mode (`auto-follow`, `plist-changed` or `upgrade-handoff`).
     pub mode: String,
     /// Snake-case action label matching legacy `update-guardian.cjs`.
     pub action: String,
@@ -975,7 +1058,12 @@ mod tests {
         let plist_xml = fs::read_to_string(&enabled.plist_path)?;
         assert!(plist_xml.contains("<string>com.t3hud.guardian</string>"));
         assert!(plist_xml.contains("<key>WatchPaths</key>"));
-        assert!(plist_xml.contains("<key>RunAtLoad</key>\n  <false/>"));
+        assert!(plist_xml.contains("<key>RunAtLoad</key>\n  <true/>"));
+        assert!(plist_xml.contains("<key>StartInterval</key>\n  <integer>45</integer>"));
+        assert!(plist_xml.contains("<key>ThrottleInterval</key>\n  <integer>2</integer>"));
+        assert!(plist_xml.contains("<string>--mode=auto-follow</string>"));
+        assert!(plist_xml.contains("SingletonLock</string>"));
+        assert!(plist_xml.contains("Info.plist</string>"));
 
         let disabled = mgr.set_enabled(false)?;
         assert!(disabled.ok);
@@ -1075,6 +1163,67 @@ mod tests {
             HandoffDecision::AlreadyMounted
         );
         assert_eq!(mgr.read_state().consecutive_failures, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_follow_retries_idle_hosts_but_obeys_busy_and_both_cooldowns() -> T3Result<()> {
+        let dir = TempDir::new("auto-follow")?;
+        let mgr = GuardianManager::new(
+            GuardianConfig::with_home_dir(&dir.0, 501),
+            MockLaunchd::new(),
+        );
+        let mut obs = HandoffObservation {
+            bootstrap_in_progress: false,
+            pid: Some(99),
+            elapsed_sec: Some(60),
+            has_remote_debugging_port: false,
+            mounted: false,
+            busy: true,
+            bundle_key: "fixture".to_owned(),
+        };
+        let decision = |obs: &HandoffObservation, elapsed: u64| -> T3Result<HandoffDecision> {
+            Ok(mgr
+                .evaluate_handoff_report("auto-follow", obs, 1_000_000 + elapsed)?
+                .decision)
+        };
+        assert_eq!(
+            decision(&obs, 0)?,
+            HandoffDecision::NotifiedOnly {
+                cold_boot: false,
+                busy: true
+            }
+        );
+        obs.busy = false;
+        assert_eq!(
+            mgr.evaluate_handoff_report("plist-changed", &obs, 1_000_000)?
+                .action,
+            "notified_only"
+        );
+        assert_eq!(
+            decision(&obs, 0)?,
+            HandoffDecision::TriggerRelaunch {
+                recorded_attempt_count: 1
+            }
+        );
+        assert_eq!(
+            decision(&obs, 44_999)?,
+            HandoffDecision::CooldownNotified {
+                consecutive_failures: 1
+            }
+        );
+        assert_eq!(
+            decision(&obs, 45_000)?,
+            HandoffDecision::TriggerRelaunch {
+                recorded_attempt_count: 2
+            }
+        );
+        assert_eq!(
+            decision(&obs, 90_000)?,
+            HandoffDecision::CooldownNotified {
+                consecutive_failures: 2
+            }
+        );
         Ok(())
     }
 

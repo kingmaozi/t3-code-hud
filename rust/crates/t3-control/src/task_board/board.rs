@@ -1,6 +1,7 @@
 #[path = "mirror.rs"]
 mod mirror;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -15,13 +16,35 @@ use super::parse::{
     validate_plan_input,
 };
 use super::sqlite::{
-    lookup_thread_workspace_root, read_t3_native_plan, read_t3_subagents, read_thread_native_ids,
-    resolve_current_thread,
+    lookup_thread_workspace_root, read_t3_native_plan, read_t3_subagents,
+    read_t3_thread_deliverables, read_thread_native_ids, resolve_current_thread,
 };
 use super::types::{
-    ArtifactScopeResult, BoardQuery, BoardSnapshot, LoadedHubPlan, PlanCandidate, PlanStep,
-    SubagentSummary, TaskBoardConfig,
+    ArtifactScopeResult, BoardArtifact, BoardQuery, BoardSnapshot, LoadedHubPlan, PlanCandidate,
+    PlanStep, SubagentSummary, TaskBoardConfig,
 };
+
+fn merge_artifacts(agy: Vec<BoardArtifact>, workspace: Vec<BoardArtifact>) -> Vec<BoardArtifact> {
+    let mut positions = HashMap::<String, usize>::new();
+    let mut merged = Vec::<BoardArtifact>::new();
+    // Keep the project-bound identity when both sources describe the same file.
+    for item in workspace.into_iter().chain(agy) {
+        if let Some(&i) = positions.get(&item.path) {
+            let existing = &mut merged[i];
+            if existing.summary.is_empty() {
+                existing.summary = item.summary;
+            }
+            if item.updated_at > existing.updated_at {
+                existing.updated_at = item.updated_at;
+            }
+        } else {
+            positions.insert(item.path.clone(), merged.len());
+            merged.push(item);
+        }
+    }
+    merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    merged
+}
 
 /// Control-plane Task Board service (`board:get`, `board:update`, `board:clear`).
 #[derive(Debug, Clone)]
@@ -341,7 +364,10 @@ impl TaskBoard {
 
     /// Reads the unified task board snapshot (`board:get`).
     pub fn board_get(&self, query: &BoardQuery) -> T3Result<BoardSnapshot> {
-        validate_plan_input(query.thread_id.as_deref(), query.project_root.as_deref())?;
+        validate_plan_input(
+            query.thread_id.as_deref(),
+            query.project_root.as_deref().filter(|s| !s.is_empty()),
+        )?;
         let requested_tid = query.thread_id.as_deref().unwrap_or("");
         let requested_root = query.project_root.as_deref().unwrap_or("");
         let is_new_draft = requested_tid == "__NEW__";
@@ -397,11 +423,12 @@ impl TaskBoard {
             self.open_t3_db_readonly()
         };
 
+        let mut bound = db
+            .as_ref()
+            .filter(|_| !requested_tid.is_empty())
+            .and_then(|conn| lookup_thread_workspace_root(conn, requested_tid));
         // Scoped native reads require proven ownership in statev2.sqlite.
         if !requested_tid.is_empty() && !requested_root.is_empty() {
-            let bound = db
-                .as_ref()
-                .and_then(|conn| lookup_thread_workspace_root(conn, requested_tid));
             let matches_project = bound
                 .as_deref()
                 .is_some_and(|b| !b.trim().is_empty() && same_project(b, requested_root));
@@ -464,6 +491,21 @@ impl TaskBoard {
             requested_tid.to_owned()
         };
 
+        if requested_tid.is_empty()
+            && !tid.is_empty()
+            && tid != "__NEW__"
+            && let Some(conn) = db.as_ref()
+        {
+            bound = lookup_thread_workspace_root(conn, &tid);
+        }
+        let effective_root = if requested_root.is_empty() {
+            bound
+                .as_deref()
+                .filter(|root| validate_plan_input(None, Some(root)).is_ok())
+                .unwrap_or_default()
+        } else {
+            requested_root
+        };
         let mut t3_plan: Option<PlanCandidate> = None;
         let mut subagents: Vec<SubagentSummary> = Vec::new();
         let mut candidate_ids: Vec<String> = Vec::new();
@@ -473,7 +515,7 @@ impl TaskBoard {
             t3_plan = read_t3_native_plan(
                 conn,
                 &tid,
-                (!requested_root.is_empty()).then_some(requested_root),
+                (!effective_root.is_empty()).then_some(effective_root),
             );
             subagents = read_t3_subagents(conn, &tid, self.now_ms());
             candidate_ids = read_thread_native_ids(conn, &tid);
@@ -489,8 +531,8 @@ impl TaskBoard {
         } else {
             tid.as_str()
         };
-        let artifact_scope = self.verify_artifact_scope(requested_root, scope_tid);
-        let agy = if artifact_scope.ok {
+        let artifact_scope = self.verify_artifact_scope(effective_root, scope_tid);
+        let mut agy = if artifact_scope.ok {
             read_agy_brain(
                 &self.config.agy_brain_dirs,
                 &candidate_ids,
@@ -507,17 +549,34 @@ impl TaskBoard {
         } else {
             None
         };
-        let hub_root = (!requested_root.is_empty()).then_some(requested_root);
+        let hub_root = (!effective_root.is_empty()).then_some(effective_root);
         let hub = self.read_hub_candidate(hub_tid, hub_root)?;
         let hub_rev = hub
             .as_ref()
             .map(|h| h.plan_revision.clone())
             .unwrap_or_default();
 
-        let artifacts = agy
-            .as_ref()
-            .map(|a| a.artifacts.clone())
-            .unwrap_or_default();
+        // same_project can intentionally equate linked worktrees for plans.
+        // Never rebase a relative file change into a different checkout.
+        let workspace = if artifact_scope.ok
+            && bound.as_deref().map(Path::new) == Some(Path::new(effective_root))
+            && let Some(conn) = db.as_ref()
+        {
+            read_t3_thread_deliverables(
+                conn,
+                &tid,
+                Path::new(effective_root),
+                &self.config.home_dir,
+            )
+        } else {
+            Vec::new()
+        };
+        let artifacts = merge_artifacts(
+            agy.as_mut()
+                .map(|a| std::mem::take(&mut a.artifacts))
+                .unwrap_or_default(),
+            workspace,
+        );
 
         let mut candidates: Vec<PlanCandidate> = [hub, t3_plan, agy]
             .into_iter()
@@ -567,7 +626,7 @@ impl TaskBoard {
 
         Ok(BoardSnapshot {
             thread_id: tid,
-            project_root: requested_root.to_owned(),
+            project_root: effective_root.to_owned(),
             title: if winner.cleared || winner.title.is_empty() {
                 resolved_title
             } else {

@@ -1,6 +1,6 @@
 //! System control-plane CLI subcommands:
 //! - `t3-hub telemetry <status|reconcile|set> [--home <dir>] [--plugin-dir <dir>] [--pid <pid>] [--enabled <true|false>] [--json]`
-//! - `t3-hub guardian [--mode=<plist-changed|upgrade-handoff|status|enable|disable>] [--deadline-ms <ms>] [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]`
+//! - `t3-hub guardian [--mode=<auto-follow|plist-changed|upgrade-handoff|status|enable|disable>] [--deadline-ms <ms>] [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]`
 //! - `t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]`
 
 use crate::ops_cmd::{
@@ -138,7 +138,7 @@ pub(crate) fn execute_telemetry(args: &[String]) -> Result<Option<Value>, String
     }
 }
 
-/// Runs `t3-hub guardian --mode=<plist-changed|upgrade-handoff|status|enable|disable> ...`.
+/// Runs `t3-hub guardian --mode=<auto-follow|plist-changed|upgrade-handoff|status|enable|disable> ...`.
 pub fn run_guardian_cmd(args: &[String]) -> ExitCode {
     match execute_guardian(args) {
         Ok(Some(val)) => print_json_and_code(&val),
@@ -205,11 +205,12 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
                 "--json" => {}
                 "--help" | "-h" => {
                     println!(
-                        "Usage: t3-hub guardian --mode=<plist-changed|upgrade-handoff|status|enable|disable> [--prev-pid <pid>] [--deadline-ms <ms>] [--app-path <app>] [--t3-userdata-dir <dir>] [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]"
+                        "Usage: t3-hub guardian --mode=<auto-follow|plist-changed|upgrade-handoff|status|enable|disable> [--prev-pid <pid>] [--deadline-ms <ms>] [--app-path <app>] [--t3-userdata-dir <dir>] [--hub-dir <dir>] [--plugin-dir <dir>] [--home <dir>] [--json]"
                     );
                     return Ok(None);
                 }
-                pos @ ("status" | "enable" | "disable" | "plist-changed" | "upgrade-handoff")
+                pos @ ("status" | "enable" | "disable" | "auto-follow" | "plist-changed"
+                | "upgrade-handoff")
                     if mode.is_none() =>
                 {
                     mode = Some(pos.to_owned());
@@ -221,7 +222,7 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
     }
 
     let mode = mode.ok_or_else(|| {
-        "missing required --mode=<plist-changed|upgrade-handoff|status|enable|disable>".to_owned()
+        "missing required --mode=<auto-follow|plist-changed|upgrade-handoff|status|enable|disable>".to_owned()
     })?;
     let home = home_dir.clone().unwrap_or_else(default_home_dir);
     let _hub_dir = hub_dir.unwrap_or_else(|| home.join(".t3").join("hub"));
@@ -262,7 +263,7 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
                 "error": err.to_string(),
             }))),
         },
-        "plist-changed" | "upgrade-handoff" => {
+        "auto-follow" | "plist-changed" | "upgrade-handoff" => {
             match mgr.run_polling_handoff_with_deadline(
                 &mode,
                 userdata_dir.as_deref(),
@@ -282,7 +283,7 @@ pub(crate) fn execute_guardian(args: &[String]) -> Result<Option<Value>, String>
             }
         }
         other => Err(format!(
-            "invalid --mode={other} (expected plist-changed|upgrade-handoff|status|enable|disable)"
+            "invalid --mode={other} (expected auto-follow|plist-changed|upgrade-handoff|status|enable|disable)"
         )),
     }
 }
@@ -571,7 +572,7 @@ mod tests {
         assert_eq!(tel_off["profile"], "unconfigured");
 
         let nonexistent_app = dir.0.join("NoSuchT3.app");
-        for mode in ["plist-changed", "upgrade-handoff"] {
+        for mode in ["auto-follow", "plist-changed", "upgrade-handoff"] {
             let out = execute_guardian(&s(&[
                 &format!("--mode={mode}"),
                 "--deadline-ms=0",

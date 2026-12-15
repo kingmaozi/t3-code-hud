@@ -16,6 +16,7 @@ enum Case {
     Reused,
     Changed,
     Busy,
+    AlwaysBusy,
     LateMount,
     NewChanged,
     Unverified,
@@ -34,6 +35,8 @@ struct MockHandoffRuntime {
     sleeps: Vec<u128>,
     events: Vec<&'static str>,
     notifications: Vec<String>,
+    applied: Vec<bool>,
+    mounted: bool,
     homes: Vec<PathBuf>,
     child_home: Option<PathBuf>,
     env_home: Option<PathBuf>,
@@ -44,6 +47,7 @@ struct MockHandoffRuntime {
     app_available_after: usize,
     missing: usize,
     debug_port: bool,
+    age: u64,
     booted: bool,
 }
 
@@ -58,6 +62,8 @@ impl MockHandoffRuntime {
             sleeps: Vec::new(),
             events: Vec::new(),
             notifications: Vec::new(),
+            applied: Vec::new(),
+            mounted: false,
             homes: Vec::new(),
             child_home: None,
             env_home: None,
@@ -68,6 +74,7 @@ impl MockHandoffRuntime {
             app_available_after: 0,
             missing: 0,
             debug_port: false,
+            age: 4,
             booted: false,
         }
     }
@@ -111,7 +118,7 @@ impl HandoffRuntime for MockHandoffRuntime {
             } else {
                 OLD
             },
-            elapsed_sec: Some(4),
+            elapsed_sec: Some(self.age),
             debug_port: self.debug_port,
         })
     }
@@ -155,7 +162,12 @@ impl HandoffRuntime for MockHandoffRuntime {
     }
     fn busy(&mut self, dir: &Path) -> bool {
         self.homes.push(dir.to_owned());
-        self.case == Case::Busy && self.homes.len() == 2
+        self.case == Case::AlwaysBusy || (self.case == Case::Busy && self.homes.len() == 2)
+    }
+    fn apply_staged(&mut self, hot_reload: bool) -> bool {
+        self.check_lock();
+        self.applied.push(hot_reload);
+        true
     }
     fn is_mounted(&mut self, _: &Path, pid: i32) -> bool {
         self.check_lock();
@@ -164,7 +176,7 @@ impl HandoffRuntime for MockHandoffRuntime {
             self.events.push("verify");
             self.case != Case::NotMounted
         } else {
-            self.case == Case::LateMount && self.mounted_checks == 2
+            self.mounted || (self.case == Case::LateMount && self.mounted_checks == 2)
         }
     }
     fn node_runtime(&mut self, _: &Process) -> Option<Node> {
@@ -211,6 +223,271 @@ fn options() -> Poll<'static> {
         timeout_ms: None,
         hud_cold_wait_ms: 0,
     }
+}
+
+fn auto_follow() -> Poll<'static> {
+    Poll {
+        mode: "auto-follow",
+        ..options()
+    }
+}
+
+#[test]
+fn auto_follow_deduplicates_busy_and_cooldown_until_mount_or_exit() -> T3Result<()> {
+    let (_dir, mgr) = fixture()?;
+    let mut rt = MockHandoffRuntime::new(&mgr, Case::AlwaysBusy);
+    for _ in 0..2 {
+        assert_eq!(mgr.poll(&mut rt, auto_follow())?.action, "notified_only");
+        assert_eq!(rt.notifications.len(), 1);
+    }
+    rt.mounted = true;
+    assert_eq!(mgr.poll(&mut rt, auto_follow())?.action, "already_mounted");
+    rt.mounted = false;
+    mgr.poll(&mut rt, auto_follow())?;
+    assert_eq!(rt.notifications.len(), 2);
+    rt.missing = 1;
+    assert_eq!(mgr.poll(&mut rt, auto_follow())?.action, "not_running");
+    mgr.poll(&mut rt, auto_follow())?;
+    assert_eq!(rt.notifications.len(), 3);
+    let mut state = mgr.read_state();
+    state.consecutive_failures = 2;
+    state.last_attempt_at = auto_follow().now_ms;
+    state.bundle_key = compute_bundle_key(&rt.app);
+    mgr.write_state(&state)?;
+    rt.case = Case::Normal;
+    for elapsed in [45_000, 90_000] {
+        let mut opts = auto_follow();
+        opts.now_ms += elapsed;
+        assert_eq!(mgr.poll(&mut rt, opts)?.action, "cooldown_notified");
+        assert_eq!(rt.notifications.len(), 4);
+        assert_eq!(mgr.read_state().consecutive_failures, 2);
+    }
+    assert!(rt.events.is_empty());
+    rt.mounted = true;
+    mgr.poll(&mut rt, auto_follow())?;
+    rt.mounted = false;
+    rt.case = Case::AlwaysBusy;
+    mgr.poll(&mut rt, auto_follow())?;
+    assert_eq!(rt.notifications.len(), 5);
+    rt.case = Case::Normal;
+    let mut opts = auto_follow();
+    opts.now_ms += 700_000;
+    let report = mgr.poll(&mut rt, opts)?;
+    assert_eq!(report.action, "reattached");
+    assert!(report.state.last_notified_pid.is_none());
+    assert!(report.state.last_notified_reason.is_none());
+    Ok(())
+}
+
+#[test]
+fn busy_debug_port_cold_boot_is_silent() -> T3Result<()> {
+    let (_dir, mgr) = fixture()?;
+    let mut rt = MockHandoffRuntime::new(&mgr, Case::AlwaysBusy);
+    rt.debug_port = true;
+    let report = mgr.poll(&mut rt, auto_follow())?;
+    assert!(report.busy);
+    assert_eq!(report.decision, HandoffDecision::HudBootingSkipped);
+    assert!(rt.notifications.is_empty() && rt.events.is_empty());
+    Ok(())
+}
+
+#[test]
+fn auto_follow_checks_once_and_skips_work_for_mounted_hosts() -> T3Result<()> {
+    let (_dir, mgr) = fixture()?;
+    let opts = || Poll {
+        mode: "auto-follow",
+        ..options()
+    };
+    let mut rt = MockHandoffRuntime::new(&mgr, Case::Normal);
+    rt.missing = 1;
+    assert_eq!(mgr.poll(&mut rt, opts())?.action, "not_running");
+    assert!(rt.sleeps.is_empty() && rt.events.is_empty());
+    rt.case = Case::LateMount;
+    rt.mounted_checks = 1;
+    assert_eq!(mgr.poll(&mut rt, opts())?.action, "already_mounted");
+    assert!(rt.sleeps.is_empty() && rt.events.is_empty() && rt.homes.is_empty());
+    assert_eq!(rt.env_reads + rt.token_checks, 0);
+    assert!(rt.applied.is_empty());
+    Ok(())
+}
+
+#[test]
+fn auto_follow_applies_staged_offline_or_to_a_verified_idle_mount_only() -> T3Result<()> {
+    let (dir, mgr) = fixture()?;
+    let stage = dir.0.join(".t3/hub/staged");
+    fs::create_dir_all(&stage)?;
+    fs::write(stage.join("staged-ready.json"), br#"{"version":"1.5.5"}"#)?;
+    let mut rt = MockHandoffRuntime::new(&mgr, Case::Normal);
+    rt.missing = 1;
+    assert_eq!(
+        mgr.poll(&mut rt, auto_follow())?.decision,
+        HandoffDecision::NotRunning
+    );
+    assert_eq!(rt.applied, [false]);
+    rt.mounted = true;
+    let report = mgr.poll(&mut rt, auto_follow())?;
+    assert_eq!(report.decision, HandoffDecision::AlreadyMounted);
+    assert!(!report.busy);
+    assert_eq!(rt.applied, [false, true]);
+    assert!(rt.events.is_empty() && rt.notifications.is_empty());
+    for case in [
+        Case::AlwaysBusy,
+        Case::Busy,
+        Case::Unverified,
+        Case::Changed,
+        Case::Drift,
+    ] {
+        let mut rt = MockHandoffRuntime::new(&mgr, case);
+        rt.mounted = true;
+        let report = mgr.poll(&mut rt, auto_follow())?;
+        assert!(report.busy && report.mounted);
+        assert!(rt.applied.is_empty() && rt.events.is_empty() && rt.notifications.is_empty());
+    }
+    fs::write(
+        stage.join("attempted.json"),
+        br#"{"version":"1.5.5","deferredUntilOffline":true}"#,
+    )?;
+    mgr.poll(&mut rt, auto_follow())?;
+    assert_eq!(rt.applied, [false, true]);
+    rt.missing = 1;
+    mgr.poll(&mut rt, auto_follow())?;
+    assert_eq!(rt.applied, [false, true, false]);
+    fs::write(stage.join("attempted.json"), br#"{"version":"1.5.5"}"#)?;
+    rt.missing = 1;
+    mgr.poll(&mut rt, auto_follow())?;
+    mgr.poll(&mut rt, auto_follow())?;
+    assert_eq!(rt.applied, [false, true, false]);
+    Ok(())
+}
+
+#[test]
+fn auto_follow_offline_fast_path_dispatches_only_a_ready_release() -> T3Result<()> {
+    let (dir, mut mgr) = fixture()?;
+    mgr.config.env_app_path = Some(dir.0.join("missing.app"));
+    let bin = dir.0.join(".t3/bin");
+    fs::create_dir_all(&bin)?;
+    fs::write(&mgr.config.cli_path, r#"echo "$@" >> "$HOME/calls""#)?;
+    let calls = dir.0.join("calls");
+    let poll = || mgr.run_polling_handoff("auto-follow", None, None, 1_000_000);
+    let start = Instant::now();
+    assert_eq!(poll()?.decision, HandoffDecision::NotRunning);
+    eprintln!("auto-follow without staged release: {:?}", start.elapsed());
+    assert!(!calls.exists());
+    let stage = dir.0.join(".t3/hub/staged");
+    fs::create_dir_all(&stage)?;
+    fs::write(stage.join("staged-ready.json"), br#"{"version":"1.5.5"}"#)?;
+    assert!(poll()?.ok);
+    fs::write(stage.join("attempted.json"), br#"{"version":"1.5.5"}"#)?;
+    assert!(poll()?.ok);
+    assert_eq!(fs::read_to_string(calls)?, "apply-staged\n");
+    Ok(())
+}
+
+#[test]
+fn auto_follow_probe_requires_authenticated_status_and_matching_pid() -> T3Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    let (_dir, mgr) = fixture()?;
+    let run = SafePathGuard::new(mgr.run_dir())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    let token = "a".repeat(64);
+    let write_rpc = |pid, url: &str| {
+        fs::write(
+            mgr.run_dir().join("rpc-42.json"),
+            serde_json::json!({"pid":pid, "url":url, "adminToken":token}).to_string(),
+        )
+    };
+    let url = format!("http://127.0.0.1:{port}");
+    write_rpc(41, &url)?;
+    assert!(!verified_mount(&run, 42));
+    write_rpc(42, &format!("{url}/invalid"))?;
+    assert!(!verified_mount(&run, 42));
+    write_rpc(42, &url)?;
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        for pid in [41, 42] {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut request = String::new();
+            let mut reader = BufReader::new(&socket);
+            while !request.ends_with("\r\n\r\n") && reader.read_line(&mut request)? > 0 {}
+            assert!(request.starts_with("GET /admin/status HTTP/"));
+            assert!(request.contains(&format!("X-T3-Hud-Token: {token}\r\n")));
+            write!(
+                socket,
+                "HTTP/1.0 200 OK\r\nConnection: close\r\n\r\n{{\"ok\":true,\"mounted\":true,\"lastInjectError\":null,\"pid\":{pid}}}"
+            )?;
+        }
+        Ok(())
+    });
+    assert!(!verified_mount(&run, 42));
+    assert!(verified_mount(&run, 42));
+    server
+        .join()
+        .map_err(|_| T3Error::Other("mock IPC failed".into()))??;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn auto_follow_passive_snapshot_defers_live_processes_to_full_discovery() -> T3Result<()> {
+    let (dir, mut mgr) = fixture()?;
+    let app = dir.0.join("Fixture.app");
+    let bin = app.join("Contents/MacOS/Fixture");
+    fs::create_dir_all(app.join("Contents/MacOS"))?;
+    fs::copy("/bin/sleep", &bin)?;
+    mgr.config.env_app_path = Some(app);
+    // SAFETY: getuid has no arguments or memory side effects.
+    mgr.config.uid = unsafe { libc::getuid() };
+    let mut rt = SystemHandoffRuntime::new(&mgr.config);
+    let start = Instant::now();
+    assert!(
+        mgr.passive_snapshot(&mut rt)
+            .is_some_and(|obs| obs.pid.is_none())
+    );
+    eprintln!("auto-follow absent fixture: {:?}", start.elapsed());
+    let mut child = Command::new(bin).arg("1").spawn()?;
+    let deferred = mgr.passive_snapshot(&mut rt).is_none();
+    let _ = child.kill();
+    child.wait()?;
+    assert!(deferred);
+    Ok(())
+}
+
+#[test]
+fn auto_follow_rechecks_busy_before_quit_and_applies_staged_before_bootstrap() -> T3Result<()> {
+    let (dir, mgr) = fixture()?;
+    let opts = || Poll {
+        mode: "auto-follow",
+        ..options()
+    };
+    let stage = dir.0.join(".t3/hub/staged");
+    fs::create_dir_all(&stage)?;
+    fs::write(stage.join("staged-ready.json"), "{}")?;
+    fs::create_dir_all(dir.0.join(".t3/bin"))?;
+    fs::write(
+        &mgr.config.cli_path,
+        r#"
+        test "$1" = "apply-staged-if-ready" || exit 2
+        echo applied > "$T3_HUD_DIR/bootstrap.cjs"
+    "#,
+    )?;
+    let mut rt = MockHandoffRuntime::new(&mgr, Case::Busy);
+    rt.age = 50;
+    assert_eq!(mgr.poll(&mut rt, opts())?.action, "notified_only");
+    assert!(rt.notifications.is_empty());
+    assert!(rt.events.is_empty());
+    let script = mgr.config.plugin_dir.join("bootstrap.cjs");
+    assert_eq!(fs::read_to_string(&script)?, "fixture only");
+    assert_eq!(mgr.read_state().consecutive_failures, 0);
+    rt.case = Case::Normal;
+    rt.age += 45;
+    let report = mgr.poll(&mut rt, opts())?;
+    assert_eq!(report.action, "reattached");
+    assert_eq!(rt.events, ["quit", "wait", "bootstrap", "verify"]);
+    assert_eq!(fs::read_to_string(script)?, "applied\n");
+    assert!(report.mounted);
+    Ok(())
 }
 
 #[test]
