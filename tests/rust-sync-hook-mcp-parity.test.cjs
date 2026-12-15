@@ -564,7 +564,7 @@ test("03. t3-hub hook stop parity with memory-stop-hook.mjs across skip, block, 
   }
 });
 
-test("04. t3-hub mcp --memory-only & scripts/t3-mcp-router expose 7 tools and fail-closed on skill_read", (t) => {
+test("04. t3-hub mcp --memory-only & scripts/t3-mcp-router expose 10 tools and fail-closed on skill_read", (t) => {
   const root = makeTempDir(t, "t3-mcp-memonly-");
   const home = path.join(root, "home");
   const hub = path.join(home, ".t3", "hub");
@@ -597,6 +597,9 @@ test("04. t3-hub mcp --memory-only & scripts/t3-mcp-router expose 7 tools and fa
     "memory_write",
     "memory_consolidate",
     "memory_rollback",
+    "memory_export_spec",
+    "memory_candidate_review",
+    "memory_transcript_search",
     "plan_update",
   ];
 
@@ -671,7 +674,7 @@ test("04. t3-hub mcp --memory-only & scripts/t3-mcp-router expose 7 tools and fa
     assert.equal(responses[0].id, 1);
     assert.equal(responses[0].result.serverInfo.name, "t3-hub");
 
-    // 2. tools/list -> exactly 7 tools, no skill_read
+    // 2. tools/list -> exactly 10 tools, no skill_read
     assert.equal(responses[1].id, 2);
     const toolNames = responses[1].result.tools.map((tool) => tool.name);
     assert.deepEqual(toolNames, expectedMemoryOnlyTools, `${label}: tools/list mismatch`);
@@ -698,7 +701,7 @@ test("04. t3-hub mcp --memory-only & scripts/t3-mcp-router expose 7 tools and fa
     assert.match(responses[5].error.message, /memory-only/i);
   }
 
-  // Verify full mode (without --memory-only) still exposes all 8 tools including skill_read
+  // Verify full mode (without --memory-only) still exposes the same tools plus skill_read
   const fullResponses = sendJsonRpcBatch(
     RELEASE_BIN,
     ["mcp", "--project-root", proj, "--vault-dir", vault, "--hub-dir", hub],
@@ -714,7 +717,7 @@ test("04. t3-hub mcp --memory-only & scripts/t3-mcp-router expose 7 tools and fa
     env
   );
   const fullToolNames = fullResponses[0].result.tools.map((tool) => tool.name);
-  assert.equal(fullToolNames.length, 8);
+  assert.equal(fullToolNames.length, expectedMemoryOnlyTools.length + 1);
   assert.equal(fullToolNames.includes("skill_read"), true);
   const skillPayload = JSON.parse(fullResponses[1].result.content[0].text);
   assert.equal(skillPayload.ok, true);

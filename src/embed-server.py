@@ -644,8 +644,24 @@ def embed_texts(texts, dimensions=None, input_type=None):
     return arr, tokens, elapsed
 
 
+def _model_identity():
+    # Snapshot the fields together without queueing health behind GPU work.
+    snapshot = state.copy()
+    model_id = snapshot["model_id"]
+    native_dim = snapshot["native_dim"]
+    return {
+        "modelId": model_id,
+        "modelFingerprint": f"{model_id}::dim={native_dim}" if snapshot["model"] is not None else None,
+        "dim": native_dim,
+        "servedName": snapshot["served_name"],
+        "model": snapshot["served_name"],
+    }
+
+
 @app.get("/health")
 async def health():
+    identity = _model_identity()
+    ready = identity["modelFingerprint"] is not None
     try:
         active_mb = round(mx.get_active_memory() / (1024 * 1024), 1)
     except Exception:
@@ -658,13 +674,10 @@ async def health():
     rss_mb = _get_rss_mb()
     peak_rss_mb = _get_peak_rss_mb()
     return {
-        "ok": True,
-        "status": "ok",
-        "modelId": state["model_id"],
-        "servedName": state["served_name"],
-        "model": state["served_name"],
-        "model_id": state["model_id"],
-        "dim": state["native_dim"],
+        "ok": ready,
+        "status": "ok" if ready else "degraded",
+        **identity,
+        "model_id": identity["modelId"],
         "rssMb": rss_mb,
         "processRssMb": rss_mb,
         "peakRssMb": peak_rss_mb,
@@ -696,6 +709,8 @@ async def health():
 
 @app.get("/v1/models")
 async def models():
+    if state.get("model") is None:
+        return {"object": "list", "data": []}
     return {"object": "list", "data": [{"id": state["served_name"], "object": "model", "owned_by": "local"}]}
 
 
@@ -738,11 +753,12 @@ async def embeddings(req: EmbeddingRequest):
     texts = [t if t else " " for t in texts]
     async with lock:
         arr, tokens, elapsed = await asyncio.to_thread(embed_texts, texts, req.dimensions, req.input_type)
+        identity = _model_identity()
     data = [{"object": "embedding", "index": i, "embedding": vec.tolist()} for i, vec in enumerate(arr)]
     return {
         "object": "list",
         "data": data,
-        "model": state["served_name"],
+        **identity,
         "usage": {"prompt_tokens": tokens, "total_tokens": tokens},
         "took_ms": round(elapsed * 1000, 1),
     }

@@ -2,11 +2,10 @@
 
 use crate::embed_client::EmbedHealth;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 use t3_core::{FlockGuard, VerifiedProjectIdentity};
-use t3_protocol::memory::{MemoryModule, MemoryRecord, SaveResponse, SearchResponse};
+use t3_protocol::memory::{MemoryModule, MemoryRecord, SaveResponse};
 
 /// Configuration for opening a [`MemoryVault`].
 #[derive(Debug, Clone)]
@@ -44,17 +43,7 @@ impl Default for SaveOptions {
     }
 }
 
-/// Extended search result including optional code-anchor drift warnings keyed by memory ID.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchDetailedResponse {
-    /// Protocol-compatible search response payload.
-    #[serde(flatten)]
-    pub response: SearchResponse,
-    /// Map of `memory_id -> drift_warning` populated when `check_code_anchors == Some(true)`.
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub drift_warnings: HashMap<String, String>,
-}
+pub use t3_protocol::memory::SearchDetailedResponse;
 
 /// Candidate conflicting memory returned when `SaveRequest::conflict_guard == Some(true)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,7 +145,10 @@ pub struct ConsolidateResponse {
     /// Surviving updated records after merge.
     #[serde(default)]
     pub items: Vec<MemoryRecord>,
-    /// Error message when `ok == false`.
+    /// True if SQLite committed but the Markdown projection still needs publication.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub markdown_pending: bool,
+    /// Failure message, or a projection warning when committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

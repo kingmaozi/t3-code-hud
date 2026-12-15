@@ -234,7 +234,7 @@ pub fn run_bench(count: usize, dim: usize) -> Result<Value, String> {
             record_history: Some(false),
             reject_protected_supersedes: None,
             conflict_guard: None,
-            auto_evolve: None,
+            spec: Default::default(), auto_evolve: None,
         };
         vault
             .save_with_options(&seed_req, SaveOptions { auto_evolve: false })
@@ -304,6 +304,7 @@ pub fn run_bench(count: usize, dim: usize) -> Result<Value, String> {
                 last_recalled_at: None,
                 supersedes_id: None,
                 history: Vec::new(),
+                spec: Default::default(),
                 score: None,
             };
             upsert_record(db.conn(), &rec)
@@ -314,7 +315,7 @@ pub fn run_bench(count: usize, dim: usize) -> Result<Value, String> {
         }
     }
 
-    // Measure opening MemoryVault (bulk loading `count` vectors from SQLite into VectorIndex).
+    // Open before the first lazy vector load.
     let load_start = Instant::now();
     let mut cfg = VaultConfig::new(&vault_dir);
     cfg.default_embed_model_id = Some(BENCH_MODEL_ID.to_owned());
@@ -334,6 +335,8 @@ pub fn run_bench(count: usize, dim: usize) -> Result<Value, String> {
         min_cosine: Some(0.05),
         check_code_anchors: Some(false),
         track_hits: Some(false),
+        include_history: false,
+        include_candidates: false,
         track_read: None,
     };
 
@@ -385,4 +388,163 @@ pub fn run_bench(count: usize, dim: usize) -> Result<Value, String> {
             "maxUs": hybrid_stats.max_us,
         }
     }))
+}
+
+fn measure(
+    iterations: usize,
+    mut run: impl FnMut(usize) -> Result<(), String>,
+) -> Result<Value, String> {
+    let mut samples = Vec::with_capacity(iterations);
+    for i in 0..iterations {
+        let start = Instant::now();
+        run(i)?;
+        samples.push(start.elapsed().as_secs_f64() * 1e6);
+    }
+    let stats = compute_stats(&mut samples);
+    Ok(json!({"samples":iterations,"p50Us":stats.p50_us,"p95Us":stats.p95_us}))
+}
+
+/// A fresh SQLite vault, synthetic vectors and production SessionStart and search paths.
+pub fn run_memory_v2(count: usize, dim: usize) -> Result<Value, String> {
+    use crate::hook_cmd::{HookKind, execute_hook_bytes};
+    use t3_memory::schema::run_in_immediate_tx;
+    let tmp = BenchTempDir::new()?;
+    let dir = tmp.0.join("vault");
+    let count = count.clamp(10, 10_000);
+    let dim = dim.clamp(8, 4096);
+    let provider = BenchEmbedProvider::new(dim);
+    let writer = MemoryVault::open_offline(&dir).map_err(|e| e.to_string())?;
+    let db = VaultDb::open(dir.join("index.sqlite")).map_err(|e| e.to_string())?;
+    let mut seeds = Vec::new();
+    let seed_project = |i: usize| -> Result<MemoryRecord, String> {
+        let root = tmp.0.join(format!("project-{i}"));
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let req:SaveRequest=serde_json::from_value(json!({"projectRoot":root,"title":"发布排障","content":"事务锁 回滚 漂移检测 src/store.rs E_BUSY ::","module":"pitfalls"})).map_err(|e|e.to_string())?;
+        writer
+            .save(&req)
+            .map_err(|e| e.to_string())?
+            .item
+            .ok_or_else(|| "missing seed".to_owned())
+    };
+    let populate = |record: &MemoryRecord, range: std::ops::Range<usize>, noise: bool| {
+        let mut record = record.clone();
+        run_in_immediate_tx(db.conn(), |conn| {
+            for i in range {
+                if i != 0 {
+                    record.id = format!("mem_bench_{}_{i}", record.project_slug);
+                    // Every twentieth row duplicates its predecessor.
+                    let key = if i.is_multiple_of(20) { i - 1 } else { i };
+                    record.title = format!("部署记录 {key}");
+                    let topic = if noise {
+                        "回滚 回滚 回滚"
+                    } else {
+                        match key % 10 {
+                            1 => "数据库事务锁",
+                            2 => "回滚发布",
+                            3 => "配置漂移检测",
+                            4 => "src/store.rs",
+                            5 => "E_BUSY ::",
+                            _ => "缓存分区 容量检查",
+                        }
+                    };
+                    record.content = format!("第 {key} 次巡检 {topic} 复核发布流程并保存诊断记录");
+                    record.content_hash = Some(content_hash_for(&record.content));
+                    upsert_record(conn, &record)?;
+                }
+                let vec = provider.embed_single(&record.content);
+                put_vector(conn, &record.id, BENCH_MODEL_ID, &vec, &record.updated_at)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+    };
+    for i in 0..10 {
+        let seed = seed_project(i)?;
+        populate(&seed, 0..count, false)?;
+        seeds.push(seed);
+    }
+    let root = seeds[0].project_root.as_deref().ok_or("missing root")?;
+    let hook = measure(20, |i| {
+        let payload = json!({"sessionId":format!("cold-{i}"),"projectRoot":root}).to_string();
+        let out = execute_hook_bytes(
+            HookKind::SessionStart,
+            payload.as_bytes(),
+            Some(&dir),
+            None,
+            Some(&tmp.0),
+            Some(&tmp.0),
+        );
+        if out.recalled_ids.is_empty() {
+            return Err("SessionStart did not inject any record".into());
+        }
+        Ok(())
+    })?;
+    // Same DB and strict VFS on both sides. Separate open latency from the
+    // full SessionStart path (identity checks, recent rules and session dedup).
+    let open_db = || VaultDb::open_readonly(dir.join("index.sqlite")).map_err(|e| e.to_string());
+    let open = measure(20, |_| {
+        drop(open_db()?);
+        Ok(())
+    })?;
+    let load = measure(5, |_| {
+        let snapshot = open_db()?;
+        let index = VectorIndex::load_from_db(snapshot.conn()).map_err(|e| e.to_string())?;
+        if index.total_vectors() != count * 10 {
+            return Err("incomplete vector fixture".into());
+        }
+        Ok(())
+    })?;
+    let reader = MemoryVault::open_readonly_offline(&dir).map_err(|e| e.to_string())?;
+    let search = |q: &str| {
+        reader
+            .search_readonly(&SearchRequest {
+                project_root: Some(root.into()),
+                query: Some(q.into()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())
+    };
+    let mut queries = json!({});
+    for q in ["锁", "回滚", "漂移检测", "src/store.rs", "E_BUSY", "::"] {
+        queries[q] = measure(30, |_| {
+            if search(q)?.items.is_empty() {
+                return Err(format!("missing lexical result for {q}"));
+            }
+            Ok(())
+        })?;
+    }
+    let before = search("回滚 漂移检测")?;
+    populate(&seeds[1], count..count + 100, true)?;
+    if before.items.len() < 2
+        || before != search("回滚 漂移检测")?
+        || reader.indexed_vector_count() != 0
+    {
+        return Err("cross-project ranking or lazy-load assertion failed".into());
+    }
+    let mut exact = json!({});
+    for size in [1000, 5000] {
+        let seed = seed_project(size)?;
+        populate(&seed, 0..size, false)?;
+        let req = t3_memory::ConsolidateRequest {
+            project_root: seed.project_root,
+            dry_run: Some(true),
+            exact_only: Some(true),
+            ..Default::default()
+        };
+        exact[size.to_string()] = measure(5, |_| {
+            let result = reader.consolidate(&req).map_err(|e| e.to_string())?;
+            if result.pairs.len() != (size - 1) / 20 {
+                return Err(format!(
+                    "unexpected dedup plan at {size}: {}",
+                    result.pairs.len()
+                ));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(
+        json!({"ok":true,"suite":"memory-v2","projects":10,"vectorsAtStartup":count*10,"dim":dim,"sessionStart":hook,
+        "readonlyOpen":open,"readonlyOpenWithFullVectorLoad":load,"lexical":queries,"exactDryRun":exact,"crossProjectBm25Isolated":true,"offlineLoadedVectors":reader.indexed_vector_count()}),
+    )
 }

@@ -10,6 +10,7 @@ pub mod memory_connections;
 pub mod runtime_hints;
 pub mod server;
 pub mod stop_hook;
+mod transcript_search;
 
 pub use backend::{MemoryBackend, PlanBackend, SkillBackend};
 pub use hook::{

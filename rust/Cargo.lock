@@ -656,6 +656,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "regex",
+ "rusqlite",
  "sha2 0.11.3",
  "thiserror",
 ]

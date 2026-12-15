@@ -1,16 +1,18 @@
 //! Project-scoped memory consolidation with dry-run, polarity shields, and reference retention.
 
 use super::helpers::{
-    assert_project_rows_bound, compute_pair_similarity, is_near_duplicate, make_revision_snapshot,
-    merge_unique_tags, model_compatible, normalize_crlf, record_matches_scope_filter,
-    referenced_memory_ids_from_records,
+    assert_project_rows_bound, is_near_duplicate, make_revision_snapshot, merge_unique_tags,
+    model_compatible, normalize_crlf, project_references, record_matches_scope_filter,
 };
 use super::queries::load_visible_records_ordered;
 use super::types::{BoundProject, ConsolidatePair, ConsolidateResponse, PendingProjection};
 use super::{MAX_HISTORY_REVISIONS, MemoryVault};
-use crate::anti_pollution::{has_polarity_flip, is_auto_evolve_protected};
+use crate::anti_pollution::{
+    PolarClause, extract_clauses_with_polarity, is_auto_evolve_protected, jaccard, lexical_tokens,
+    polarity_conflicts,
+};
 use crate::schema::{
-    delete_record_by_id, delete_vector, get_scoped_record_by_id, put_vector, sqlite_err,
+    delete_record_by_id, delete_vector, get_scoped_record_by_id, put_vector, run_in_immediate_tx,
     upsert_record,
 };
 use crate::time::now_iso;
@@ -29,7 +31,7 @@ impl MemoryVault {
     pub fn consolidate(&self, req: &ConsolidateRequest) -> T3Result<ConsolidateResponse> {
         let bound =
             self.resolve_bound_project(req.project_root.as_deref(), req.project_slug.as_deref())?;
-        self.consolidate_bound(&bound, req)
+        self.consolidate_bound(&bound, req, false)
     }
 
     /// Consolidates memories using a pre-verified [`VerifiedProjectIdentity`].
@@ -39,20 +41,26 @@ impl MemoryVault {
         req: &ConsolidateRequest,
     ) -> T3Result<ConsolidateResponse> {
         let bound = self.bind_from_verified_identity(identity, req.project_slug.as_deref())?;
-        self.consolidate_bound(&bound, req)
+        self.consolidate_bound(&bound, req, true)
     }
 
     pub(super) fn consolidate_bound(
         &self,
         bound: &BoundProject,
         req: &ConsolidateRequest,
+        review_approximate: bool,
     ) -> T3Result<ConsolidateResponse> {
-        let dry_run = req.dry_run.unwrap_or(false);
+        let dry_run = req.dry_run.unwrap_or(true);
         let exact_only = req.exact_only.unwrap_or(false);
         let scope_filter = req
             .effective_scope_filter()
             .map_err(T3Error::InvalidProjectScope)?;
 
+        let active_model = if exact_only {
+            String::new()
+        } else {
+            self.active_embed_model_id()
+        };
         // When dry_run == true: 100% pure read-only path (0 write locks, 0 SQLite writes,
         // 0 Markdown sync/rewrites)!
         let _locks = if dry_run {
@@ -64,7 +72,9 @@ impl MemoryVault {
         };
 
         let db = self.lock_db()?;
-        let _ = self.refresh_vector_index_if_stale(db.conn())?;
+        if !exact_only {
+            self.refresh_vector_index_if_stale(db.conn(), &bound.slug)?;
+        }
 
         let owners = assert_project_rows_bound(
             db.conn(),
@@ -81,6 +91,7 @@ impl MemoryVault {
                 retained_referenced_duplicates: 0,
                 pairs: Vec::new(),
                 items: Vec::new(),
+                markdown_pending: false,
                 error: None,
             });
         }
@@ -92,7 +103,7 @@ impl MemoryVault {
             &owners,
             "created_at ASC, id ASC",
         )?;
-        let referenced_ids = referenced_memory_ids_from_records(&all_visible);
+        let referenced_ids = project_references(db.conn(), bound, &all_visible)?;
 
         // Strictly apply `effective_scope_filter()` and exclude pinned/core/secret protected rows.
         let items: Vec<MemoryRecord> = all_visible
@@ -101,12 +112,16 @@ impl MemoryVault {
             .filter(|r| !is_auto_evolve_protected(r))
             .collect();
 
-        let originals: HashMap<String, MemoryRecord> =
-            items.iter().cloned().map(|r| (r.id.clone(), r)).collect();
-
-        let active_model = self.active_embed_model_id();
+        let mut features = HashMap::new();
+        if !exact_only {
+            features.extend(
+                items
+                    .iter()
+                    .map(|item| (item.id.clone(), Features::new(item))),
+            );
+        }
         let mut cached_vecs: HashMap<String, Vec<f32>> = HashMap::new();
-        if let Ok(idx) = self.vector_index.read() {
+        if !exact_only && let Ok(idx) = self.vector_index.read() {
             for item in &items {
                 if let Some((bkey, unit)) = idx.get_unit_vector(&item.id)
                     && model_compatible(&bkey.model_id, &active_model, bkey.dim)
@@ -130,6 +145,7 @@ impl MemoryVault {
         let check_overlap = |a: &MemoryRecord,
                              b: &MemoryRecord,
                              sim: (Option<f64>, f64, f64),
+                             features: &HashMap<String, Features>,
                              refs: &HashSet<String>,
                              ret_exact: &mut HashSet<(String, String)>,
                              ret_refs: &mut HashSet<(String, String)>|
@@ -141,9 +157,7 @@ impl MemoryVault {
                 if !high_sim {
                     return false;
                 }
-                let ta = format!("{}\n{}", a.title, a.content);
-                let tb = format!("{}\n{}", b.title, b.content);
-                if has_polarity_flip(&ta, &tb) {
+                if polarity_conflicts(&features[&a.id].clauses, &features[&b.id].clauses) {
                     return false;
                 }
                 if refs.contains(&a.id) || refs.contains(&b.id) {
@@ -174,77 +188,82 @@ impl MemoryVault {
         };
 
         let mut pairs = Vec::new();
-        for i in 0..items.len() {
-            for j in (i + 1)..items.len() {
-                let a = &items[i];
-                let b = &items[j];
-                // Strict scope + worktree isolation: never merge across worktrees!
-                if a.scope != b.scope || a.worktree_id != b.worktree_id {
-                    continue;
-                }
-                let sim = compute_pair_similarity(a, b, &cached_vecs);
-                if check_overlap(
-                    a,
-                    b,
-                    sim,
-                    &referenced_ids,
-                    &mut retained_exact_pairs,
-                    &mut retained_referenced_pairs,
-                ) {
-                    pairs.push(ConsolidatePair {
-                        id: a.id.clone(),
-                        merge_id: b.id.clone(),
-                        cosine: sim.0,
-                        title_sim: sim.1,
-                        lexical_sim: sim.2,
-                    });
+        let (mut history_limit, mut protected_refs) = (0, 0);
+        if exact_only {
+            (history_limit, protected_refs) = exact_groups(&items, &referenced_ids, &mut pairs);
+        } else {
+            for i in 0..items.len() {
+                for j in (i + 1)..items.len() {
+                    let a = &items[i];
+                    let b = &items[j];
+                    // Strict scope + worktree isolation: never merge across worktrees!
+                    if a.scope != b.scope || a.worktree_id != b.worktree_id {
+                        continue;
+                    }
+                    let sim = similarity(a, b, &features, &cached_vecs);
+                    if check_overlap(
+                        a,
+                        b,
+                        sim,
+                        &features,
+                        &referenced_ids,
+                        &mut retained_exact_pairs,
+                        &mut retained_referenced_pairs,
+                    ) {
+                        pairs.push(ConsolidatePair {
+                            id: a.id.clone(),
+                            merge_id: b.id.clone(),
+                            cosine: sim.0,
+                            title_sim: sim.1,
+                            lexical_sim: sim.2,
+                        });
+                    }
                 }
             }
         }
-
         if dry_run || pairs.is_empty() {
             return Ok(ConsolidateResponse {
                 ok: true,
                 dry_run,
                 merged_count: 0,
-                retained_exact_duplicates: retained_exact_pairs.len(),
-                retained_referenced_duplicates: retained_referenced_pairs.len(),
+                retained_exact_duplicates: history_limit + retained_exact_pairs.len(),
+                retained_referenced_duplicates: protected_refs + retained_referenced_pairs.len(),
                 pairs,
                 items: Vec::new(),
+                markdown_pending: false,
                 error: None,
             });
         }
 
+        let originals: HashMap<String, MemoryRecord> =
+            items.iter().cloned().map(|r| (r.id.clone(), r)).collect();
         let mut active: HashMap<String, MemoryRecord> = items
             .into_iter()
             .map(|item| (item.id.clone(), item))
             .collect();
         let mut changed: HashMap<String, MemoryRecord> = HashMap::new();
         let mut affected_mods: Vec<MemoryModule> = Vec::new();
-        let mut deleted_ids: Vec<String> = Vec::new();
-        let mut updated_vecs: Vec<(String, MemoryScope, String, Vec<f32>)> = Vec::new();
+        let mut vector_changes: HashMap<String, Option<(MemoryScope, String, Vec<f32>)>> =
+            HashMap::new();
         let mut merged_count = 0usize;
         let mut projection_opt: Option<PendingProjection> = None;
 
-        db.conn()
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(sqlite_err)?;
-        let tx_res = (|| -> T3Result<()> {
+        run_in_immediate_tx(db.conn(), |conn| {
             bound.identity.verify_unchanged()?;
             let live_owners = assert_project_rows_bound(
-                db.conn(),
+                conn,
                 &bound.slug,
                 &bound.worktree_id,
                 &bound.canonical_root,
             )?;
             let live_visible = load_visible_records_ordered(
-                db.conn(),
+                conn,
                 &bound.slug,
                 &bound.worktree_id,
                 &live_owners,
                 "created_at ASC, id ASC",
             )?;
-            let live_refs = referenced_memory_ids_from_records(&live_visible);
+            let live_refs = project_references(conn, bound, &live_visible)?;
 
             let row_still_matches =
                 |conn: &Connection, snap: &MemoryRecord, already_changed: bool| -> T3Result<bool> {
@@ -266,6 +285,11 @@ impl MemoryVault {
                         return Ok(live.version == orig.version
                             && live.updated_at == orig.updated_at
                             && live.content_hash == orig.content_hash
+                            && live.title == orig.title
+                            && live.content == orig.content
+                            && live.module == orig.module
+                            && live.kind == orig.kind
+                            && live.supersedes_id == orig.supersedes_id
                             && live.tags == orig.tags
                             && live.scope == orig.scope
                             && live.worktree_id == orig.worktree_id);
@@ -287,19 +311,24 @@ impl MemoryVault {
                     retained_referenced_pairs.insert(pair_key(&keep.id, &remove.id));
                     continue;
                 }
-                if !row_still_matches(db.conn(), &keep, changed.contains_key(&keep.id))?
-                    || !row_still_matches(db.conn(), &remove, changed.contains_key(&remove.id))?
+                if !row_still_matches(conn, &keep, changed.contains_key(&keep.id))?
+                    || !row_still_matches(conn, &remove, changed.contains_key(&remove.id))?
                 {
                     if exact_only {
                         retained_exact_pairs.insert(pair_key(&keep.id, &remove.id));
                     }
                     continue;
                 }
-                let sim = compute_pair_similarity(&keep, &remove, &cached_vecs);
+                let sim = if exact_only {
+                    (None, 1.0, 1.0)
+                } else {
+                    similarity(&keep, &remove, &features, &cached_vecs)
+                };
                 if !check_overlap(
                     &keep,
                     &remove,
                     sim,
+                    &features,
                     &live_refs,
                     &mut retained_exact_pairs,
                     &mut retained_referenced_pairs,
@@ -307,14 +336,23 @@ impl MemoryVault {
                     continue;
                 }
 
-                let near_dup = is_near_duplicate(sim.0, sim.2);
-                let source = if near_dup {
-                    if remove.content.chars().count() > keep.content.chars().count() {
-                        &remove
-                    } else {
-                        &keep
-                    }
-                } else if remove.updated_at >= keep.updated_at {
+                // Similar topics remain suggestions. Never trust a title or a
+                // model score alone when the actual bodies are unrelated.
+                if !exact_only
+                    && (keep.module != remove.module
+                        || keep.kind != remove.kind
+                        || keep.supersedes_id != remove.supersedes_id
+                        || !is_near_duplicate(sim.0, sim.2)
+                        || !compatible_bodies(
+                            &keep.content,
+                            &remove.content,
+                            &features[&keep.id].body,
+                            &features[&remove.id].body,
+                        ))
+                {
+                    continue;
+                }
+                let source = if remove.content.chars().count() > keep.content.chars().count() {
                     &remove
                 } else {
                     &keep
@@ -375,28 +413,64 @@ impl MemoryVault {
                     last_recalled_at,
                     supersedes_id: keep.supersedes_id.clone(),
                     history,
+                    spec: Default::default(),
                     score: None,
                 };
 
-                let source_vec = cached_vecs.get(&source.id).cloned();
-                upsert_record(db.conn(), &merged)?;
-                delete_record_by_id(db.conn(), &remove.id)?;
-                delete_vector(db.conn(), &keep.id)?;
-                if let Some(ref sv) = source_vec {
-                    put_vector(db.conn(), &keep.id, &active_model, sv, &merged.updated_at)?;
-                    cached_vecs.insert(keep.id.clone(), sv.clone());
-                    updated_vecs.push((
-                        keep.id.clone(),
-                        merged.scope,
-                        merged.worktree_id.clone(),
-                        sv.clone(),
-                    ));
-                } else {
-                    cached_vecs.remove(&keep.id);
-                    deleted_ids.push(keep.id.clone());
+                // Only legacy, explicitly applied library calls may retain
+                // the v1 additive merge. Every RPC and structured record goes
+                // through review, including direct calls with v2 metadata.
+                if !exact_only && (keep.title != remove.title || keep.content != remove.content)
+                    && (review_approximate || conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM records WHERE id IN (?1,?2) AND
+                          (subsystem!='core' OR evidence_state!='unverified' OR payload_json!='{}' OR anchors_json!='[]'))",
+                        [&keep.id,&remove.id], |r|r.get::<_,bool>(0)).map_err(crate::schema::sqlite_err)?)
+                {
+                    let mut proposal = merged;
+                    let key = serde_json::json!({"proposal":"merge","sources":[keep.id,remove.id],"versions":[keep.version,remove.version]});
+                    proposal.id = format!(
+                        "mem_{}",
+                        &t3_core::sha256_hex(key.to_string().as_bytes())[..24]
+                    );
+                    proposal.history.clear();
+                    proposal.version = 1;
+                    proposal.supersedes_id = None;
+                    super::candidate_audit::proposal(conn, &proposal, key)?;
+                    continue;
                 }
-                cached_vecs.remove(&remove.id);
-                deleted_ids.push(remove.id.clone());
+                let source_vec = cached_vecs.get(&source.id).cloned();
+                upsert_record(conn, &merged)?;
+                if exact_only {
+                    // Equal normalized bodies need no re-embedding. Preserve the existing
+                    // model and raw BLOB, or copy the duplicate's if the keeper lacks one.
+                    conn.execute(
+                        "INSERT OR IGNORE INTO memory_vectors(id,model_id,dim,vec_f32,updated_at)
+                        SELECT ?1,model_id,dim,vec_f32,updated_at FROM memory_vectors WHERE id=?2",
+                        [&keep.id, &remove.id],
+                    )
+                    .map_err(crate::schema::sqlite_err)?;
+                } else {
+                    if let Some(source_features) = features.remove(&source.id) {
+                        features.insert(keep.id.clone(), source_features);
+                    }
+
+                    delete_vector(conn, &keep.id)?;
+                    if let Some(ref sv) = source_vec
+                        && put_vector(conn, &keep.id, &active_model, sv, &merged.updated_at)?
+                    {
+                        cached_vecs.insert(keep.id.clone(), sv.clone());
+                        vector_changes.insert(
+                            keep.id.clone(),
+                            Some((merged.scope, merged.worktree_id.clone(), sv.clone())),
+                        );
+                    } else {
+                        cached_vecs.remove(&keep.id);
+                        vector_changes.insert(keep.id.clone(), None);
+                    }
+                    cached_vecs.remove(&remove.id);
+                }
+                delete_record_by_id(conn, &remove.id)?;
+                vector_changes.insert(remove.id.clone(), None);
 
                 affected_mods.push(keep.module);
                 affected_mods.push(remove.module);
@@ -421,45 +495,168 @@ impl MemoryVault {
                     deleted_worktree_hints: wid_hints,
                     updated_at: now_iso(),
                 };
-                Self::record_pending_projection_in_tx(db.conn(), &proj)?;
+                Self::record_pending_projection_in_tx(conn, &proj)?;
                 projection_opt = Some(proj);
             }
             Ok(())
-        })();
-
-        match tx_res {
-            Ok(()) => {
-                db.conn().execute_batch("COMMIT").map_err(sqlite_err)?;
-            }
-            Err(err) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
-                return Err(err);
-            }
-        }
+        })?;
 
         // Update in-memory VectorIndex ONLY AFTER SQLite COMMIT succeeded!
         if let Ok(mut idx) = self.vector_index.write() {
-            for id in &deleted_ids {
-                idx.remove(id);
-            }
-            for (id, scope, wid, vec) in &updated_vecs {
-                idx.upsert_scoped(&bound.slug, &active_model, id, *scope, wid, vec);
+            for (id, state) in vector_changes {
+                if let Some((scope, wid, vec)) = state {
+                    idx.upsert_scoped(&bound.slug, &active_model, id, scope, wid, &vec);
+                } else {
+                    idx.remove(&id);
+                }
             }
         }
-
-        if let Some(proj) = projection_opt {
-            self.publish_projection_after_commit(db.conn(), &proj)?;
-        }
+        let warning = projection_opt
+            .and_then(|proj| self.publish_projection_after_commit(db.conn(), &proj).err())
+            .map(|err| err.to_string());
 
         Ok(ConsolidateResponse {
             ok: true,
             dry_run: false,
             merged_count,
-            retained_exact_duplicates: retained_exact_pairs.len(),
-            retained_referenced_duplicates: retained_referenced_pairs.len(),
+            retained_exact_duplicates: history_limit + retained_exact_pairs.len(),
+            retained_referenced_duplicates: protected_refs + retained_referenced_pairs.len(),
             pairs,
             items: changed.into_values().collect(),
-            error: None,
+            markdown_pending: warning.is_some(),
+            error: warning,
         })
     }
+}
+
+fn compatible_bodies(a: &str, b: &str, left: &HashSet<String>, right: &HashSet<String>) -> bool {
+    let a = normalize_crlf(a);
+    let b = normalize_crlf(b);
+    if a == b {
+        return true;
+    }
+    // Only an additive extension can be merged without discarding a
+    // competing instruction. In particular, "5" is not a prefix of "50"
+    // at a token boundary, even if the embedding is identical.
+    let (short, long) = if a.len() < b.len() {
+        (&a, &b)
+    } else {
+        (&b, &a)
+    };
+    let Some(extra) = long.strip_prefix(short.as_str()) else {
+        return false;
+    };
+    if extra.trim().is_empty() || extra.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    !left.is_empty() && jaccard(left, right) >= 0.60
+}
+
+struct Features {
+    title: HashSet<String>,
+    body: HashSet<String>,
+    text: HashSet<String>,
+    clauses: Vec<PolarClause>,
+}
+
+impl Features {
+    fn new(item: &MemoryRecord) -> Self {
+        let text = format!("{}\n{}", item.title, item.content);
+        Self {
+            title: lexical_tokens(&item.title),
+            body: lexical_tokens(&item.content),
+            text: lexical_tokens(&text),
+            clauses: extract_clauses_with_polarity(&text),
+        }
+    }
+}
+
+fn similarity(
+    a: &MemoryRecord,
+    b: &MemoryRecord,
+    features: &HashMap<String, Features>,
+    vectors: &HashMap<String, Vec<f32>>,
+) -> (Option<f64>, f64, f64) {
+    let cosine = match (vectors.get(&a.id), vectors.get(&b.id)) {
+        (Some(x), Some(y)) if x.len() == y.len() => {
+            Some(f64::from(crate::vector_index::dot_product_f32_8wide(x, y)).clamp(-1., 1.))
+        }
+        _ => None,
+    };
+    let (x, y) = (&features[&a.id], &features[&b.id]);
+    (
+        cosine,
+        jaccard(&x.title, &y.title),
+        jaccard(&x.text, &y.text),
+    )
+}
+
+// Plan at most one removal per record, even if every document is identical.
+// The history cap bounds the number of queues scanned per candidate.
+fn exact_groups(
+    items: &[MemoryRecord],
+    refs: &HashSet<String>,
+    pairs: &mut Vec<ConsolidatePair>,
+) -> (usize, usize) {
+    let mut groups = HashMap::new();
+    for (i, r) in items.iter().enumerate() {
+        let key = (
+            r.scope.as_str(),
+            &r.worktree_id,
+            &r.project_root,
+            r.module,
+            &r.kind,
+            &r.branch_name,
+            &r.supersedes_id,
+            normalize_crlf(&r.title),
+            normalize_crlf(&r.content),
+        );
+        groups.entry(key).or_insert_with(Vec::new).push(i);
+    }
+    let (mut history, mut referenced) = (0, 0);
+    let mut plan = vec![None; items.len()];
+    for group in groups.values().filter(|g| g.len() > 1) {
+        let mut queues: [std::collections::VecDeque<usize>; MAX_HISTORY_REVISIONS + 1] =
+            Default::default();
+        let mut seen = [0usize; MAX_HISTORY_REVISIONS + 1];
+        let mut protected = 0;
+        for (j, &i) in group.iter().enumerate() {
+            let row = &items[i];
+            if refs.contains(&row.id) {
+                referenced += j;
+                protected += 1;
+                continue;
+            }
+            referenced += protected;
+            let len = row.history.len().min(MAX_HISTORY_REVISIONS);
+            let eligible = (MAX_HISTORY_REVISIONS + 1).saturating_sub(len + 2);
+            history += seen[eligible..].iter().sum::<usize>();
+            seen[len] += 1;
+            let first = queues[..eligible]
+                .iter()
+                .enumerate()
+                .filter_map(|(n, q)| q.front().map(|&idx| (idx, n)))
+                .min();
+            if let Some((keeper, size)) = first {
+                plan[i] = Some(keeper);
+                queues[size].pop_front();
+                queues[size + len + 2].push_back(keeper);
+            } else {
+                queues[len].push_back(i);
+            }
+        }
+    }
+    for (i, keeper) in plan.into_iter().enumerate() {
+        if let Some(k) = keeper {
+            pairs.push(ConsolidatePair {
+                id: items[k].id.clone(),
+                merge_id: items[i].id.clone(),
+                cosine: None,
+                title_sim: 1.,
+                lexical_sim: 1.,
+            });
+        }
+    }
+    (history, referenced)
 }

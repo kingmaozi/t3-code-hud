@@ -157,6 +157,25 @@ pub fn read_memory_access(hub_dir: &Path) -> MemoryAccessStatus {
     }
 }
 
+/// Effective access for MCP and all hooks. Keep the persisted user toggle
+/// independent so preference management still reads back the original setting.
+#[must_use]
+pub fn read_memory_feature_access(hub_dir: &Path) -> MemoryAccessStatus {
+    let access = read_memory_access(hub_dir);
+    if access.enabled
+        && let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(hub_dir)
+        && let Ok(bytes) = guard.read_regular_limited("installed-plugins.json", 512 * 1024)
+        && let Ok(plugins) = serde_json::from_slice::<Value>(&bytes)
+        && plugins
+            .pointer("/plugins/t3-hub-memory/enabled")
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        return MemoryAccessStatus::static_disabled();
+    }
+    access
+}
+
 pub(super) fn attach_runtime_hints(payload: &mut Value, hints: Option<Value>) {
     if let (Some(map), Some(h)) = (payload.as_object_mut(), hints) {
         map.insert("t3RuntimeHints".to_owned(), h);

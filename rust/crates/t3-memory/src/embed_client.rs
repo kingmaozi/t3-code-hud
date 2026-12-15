@@ -900,24 +900,60 @@ fn read_line_bounded<R: BufRead>(
     Ok(count)
 }
 
-fn parse_health_json(val: &Value) -> Option<EmbedHealth> {
-    let obj = val.as_object()?;
-    let model_id = obj
-        .get("modelId")
-        .or_else(|| obj.get("model_id"))
-        .or_else(|| obj.get("model"))
-        .or_else(|| obj.get("servedName"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+/// The wire fingerprint is stored as the existing (model_id, dim) pair.
+fn model_identity(val: &Value) -> T3Result<EmbedHealth> {
+    let text = |key: &str| {
+        val.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let canonical = text("modelId").or_else(|| text("model_id"));
+    let fingerprint = text("modelFingerprint")
+        .and_then(|s| s.rsplit_once("::dim="))
+        .and_then(|(id, d)| Some((id.trim(), d.parse::<usize>().ok()?)))
+        .filter(|(id, dim)| !id.is_empty() && *dim > 0);
+    let reported_dim = ["dim", "dimension", "native_dim"].iter().find_map(|k| {
+        val.get(k)?
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|d| *d > 0)
+    });
+    if let Some((id, dim)) = fingerprint
+        && (canonical.is_some_and(|m| m != id) || reported_dim.is_some_and(|d| d != dim))
+    {
+        return Err(T3Error::Protocol(
+            "inconsistent embedding model fingerprint".into(),
+        ));
+    }
+    let model_id = canonical
+        .or_else(|| fingerprint.map(|(id, _)| id))
+        .or_else(|| text("model"))
+        .or_else(|| text("servedName"))
         .map(str::to_owned);
-    let dim = obj
-        .get("dim")
-        .or_else(|| obj.get("dimension"))
-        .or_else(|| obj.get("native_dim"))
-        .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok())
-        .filter(|&d| d > 0);
+    let dim = reported_dim.or_else(|| fingerprint.map(|(_, d)| d));
+    Ok(EmbedHealth { model_id, dim })
+}
+
+fn is_health_explicitly_unhealthy(val: &Value) -> bool {
+    if val.get("ok").and_then(Value::as_bool) == Some(false) {
+        return true;
+    }
+    matches!(
+        val.get("status").and_then(Value::as_str).map(str::trim),
+        Some(s)
+            if s.eq_ignore_ascii_case("degraded")
+                || s.eq_ignore_ascii_case("unhealthy")
+                || s.eq_ignore_ascii_case("error")
+                || s.eq_ignore_ascii_case("down")
+    )
+}
+
+fn parse_health_json(val: &Value) -> Option<EmbedHealth> {
+    if is_health_explicitly_unhealthy(val) {
+        return None;
+    }
+    let EmbedHealth { model_id, dim } = model_identity(val).ok()?;
     if model_id.is_none() && dim.is_none() {
         return None;
     }
@@ -983,12 +1019,7 @@ impl EmbedProvider for LoopbackHttpEmbedClient {
 
         let json: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| T3Error::Protocol(format!("invalid embedding JSON response: {e}")))?;
-        let model_id = json
-            .get("model")
-            .or_else(|| json.get("modelId"))
-            .or_else(|| json.get("model_id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let identity = model_identity(&json)?;
 
         let data = json.get("data").and_then(Value::as_array).ok_or_else(|| {
             T3Error::Protocol("embedding response missing 'data' array".to_owned())
@@ -1074,7 +1105,15 @@ impl EmbedProvider for LoopbackHttpEmbedClient {
             vectors.push(v);
         }
 
-        Ok(EmbedBatch { vectors, model_id })
+        if identity.dim.is_some_and(|dim| Some(dim) != expected_dim) {
+            return Err(T3Error::Protocol(
+                "embedding dimension disagrees with model fingerprint".into(),
+            ));
+        }
+        Ok(EmbedBatch {
+            vectors,
+            model_id: identity.model_id,
+        })
     }
 
     fn health(&self) -> Option<EmbedHealth> {
@@ -1087,9 +1126,13 @@ impl EmbedProvider for LoopbackHttpEmbedClient {
         if let Ok(resp) = self.send_http(&self.health_endpoint, "GET", health_path, None, 1)
             && (200..300).contains(&resp.status)
             && let Ok(val) = serde_json::from_slice::<Value>(&resp.body)
-            && let Some(parsed) = parse_health_json(&val)
         {
-            return Some(parsed);
+            if is_health_explicitly_unhealthy(&val) {
+                return None;
+            }
+            if let Some(parsed) = parse_health_json(&val) {
+                return Some(parsed);
+            }
         }
 
         // Fallback for OpenAI/oMLX servers (`127.0.0.1:8000`) that expose `/v1/models`
@@ -1183,6 +1226,25 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
+
+    #[test]
+    fn fingerprint_beats_alias_and_inconsistent_pairs_are_rejected() -> T3Result<()> {
+        let fields = serde_json::json!({"model":"short","servedName":"short","modelFingerprint":"org/model::dim=768"});
+        assert_eq!(
+            model_identity(&fields)?,
+            EmbedHealth {
+                model_id: Some("org/model".to_owned()),
+                dim: Some(768)
+            }
+        );
+        for mismatch in [
+            serde_json::json!({"modelId":"other/model","modelFingerprint":"org/model::dim=768"}),
+            serde_json::json!({"modelId":"org/model","modelFingerprint":"org/model::dim=768","dim":512}),
+        ] {
+            assert!(model_identity(&mismatch).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn strict_loopback_validation_allows_only_loopback_and_blocks_ssrf() {
@@ -1567,5 +1629,79 @@ mod tests {
             custom_client.request_budget(64).io_timeout,
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    fn degraded_health_returns_none_without_falling_back_to_models() {
+        for degraded in [
+            serde_json::json!({
+                "ok": false,
+                "status": "degraded",
+                "modelId": "org/old-model",
+                "modelFingerprint": null,
+                "dim": null
+            }),
+            serde_json::json!({
+                "status": "degraded",
+                "modelId": "org/old-model"
+            }),
+            serde_json::json!({
+                "ok": false,
+                "modelId": "org/old-model",
+                "dim": 768
+            }),
+        ] {
+            assert!(
+                parse_health_json(&degraded).is_none(),
+                "expected degraded health to parse as None: {degraded}"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let models_hits = Arc::new(AtomicUsize::new(0));
+        let models_hits_server = Arc::clone(&models_hits);
+
+        let server = thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) > 0 {
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                    }
+                    if req_line.starts_with("GET /v1/models ") {
+                        models_hits_server.fetch_add(1, Ordering::SeqCst);
+                        let body = r#"{"object":"list","data":[{"id":"org/old-model"}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let body = r#"{"ok":false,"status":"degraded","modelId":"org/old-model","modelFingerprint":null,"dim":null}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let client =
+            LoopbackHttpEmbedClient::new(format!("http://127.0.0.1:{}/v1/embeddings", addr.port()))
+                .unwrap();
+        assert!(client.health().is_none());
+        server.join().unwrap();
+        assert_eq!(models_hits.load(Ordering::SeqCst), 0);
     }
 }

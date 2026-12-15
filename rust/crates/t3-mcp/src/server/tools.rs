@@ -118,7 +118,13 @@ impl McpServer {
         }
 
         let canonical_root = identity.canonical_root().to_string_lossy().into_owned();
-        match self.memory.status(identity) {
+        // A disabled status probe must never trigger lazy vault initialization.
+        let status = if access.enabled && access.state == "enabled" {
+            self.memory.status(identity)
+        } else {
+            Ok(json!({}))
+        };
+        match status {
             Ok(Value::Object(mut map)) => {
                 map.insert("ok".to_owned(), Value::Bool(access.ok));
                 map.insert("enabled".to_owned(), Value::Bool(access.enabled));
@@ -165,6 +171,30 @@ impl McpServer {
         read_t3_runtime_hints_payload(self.hub_dir.as_deref())
     }
 
+    pub(super) fn call_engineering(&self, name: &str, args: &Value) -> CallToolResult {
+        let result = (|| -> T3Result<Value> {
+            self.require_memory_enabled()?;
+            let identity = self.resolve_bound_identity(args)?;
+            match name {
+                t3_protocol::mcp::TOOL_MEMORY_EXPORT_SPEC => self.memory.export_spec(
+                    identity,
+                    &serde_json::from_value(args.clone())
+                        .map_err(|e| T3Error::Protocol(e.to_string()))?,
+                ),
+                t3_protocol::mcp::TOOL_MEMORY_CANDIDATE_REVIEW => self.memory.candidate_review(
+                    identity,
+                    &serde_json::from_value(args.clone())
+                        .map_err(|e| T3Error::Protocol(e.to_string()))?,
+                ),
+                _ => crate::transcript_search::search(self.hub_dir.as_deref(), identity, args),
+            }
+        })();
+        match result {
+            Ok(v) => json_text_result(&v),
+            Err(e) => CallToolResult::error(e.to_string()),
+        }
+    }
+
     pub(super) fn call_memory_search(&self, args: &Value) -> CallToolResult {
         if let Err(err) = self.require_memory_enabled() {
             return CallToolResult::error(err.to_string());
@@ -206,10 +236,12 @@ impl McpServer {
             min_cosine: Some(0.40),
             check_code_anchors: Some(true),
             track_hits: Some(false),
+            include_history: args["includeHistory"] == true,
+            include_candidates: args["includeCandidates"] == true,
             track_read: None,
         };
 
-        let compact = compact_search_response(self.memory.search(identity, &req));
+        let compact = compact_search_response(self.memory.search_detailed(identity, &req));
         json_text_result(&compact)
     }
 
@@ -248,6 +280,8 @@ impl McpServer {
             min_cosine: None,
             check_code_anchors: None,
             track_hits: None,
+            include_history: args["includeHistory"] == true,
+            include_candidates: args["includeCandidates"] == true,
             track_read: Some(true),
         };
 
@@ -348,7 +382,12 @@ impl McpServer {
 
         // Preserve omitted `scope` as `None` so `id` / `supersedesId` edits retain the
         // existing record's scope and new writes infer scope cleanly inside MemoryVault.
+        let spec = match serde_json::from_value(args.clone()) {
+            Ok(s) => s,
+            Err(e) => return CallToolResult::error(e.to_string()),
+        };
         let req = SaveRequest {
+            spec,
             project_root: Some(identity.canonical_root().to_string_lossy().into_owned()),
             project_slug: None,
             id,

@@ -1,7 +1,7 @@
 //! Standard MCP JSON-RPC 2.0 stdio server with dual framing (`Content-Length`
 //! and newline-delimited JSON), strict project-binding invariants, live
 //! `memory-access.json` enforcement, `Content-Length` body read timeouts, and
-//! 8-tool dispatch.
+//! project-bound tool dispatch.
 
 mod access_hints;
 mod framing;
@@ -12,7 +12,7 @@ mod tests_security;
 mod tool_defs;
 mod tools;
 
-pub use access_hints::{MemoryAccessStatus, read_memory_access};
+pub use access_hints::{MemoryAccessStatus, read_memory_access, read_memory_feature_access};
 pub use framing::{
     DEFAULT_FRAME_BODY_TIMEOUT, FrameMode, MAX_FRAME_BYTES, read_frame, read_frame_with_timeout,
     write_frame,
@@ -31,8 +31,9 @@ use t3_core::{T3Result, VerifiedProjectIdentity};
 use t3_protocol::mcp::{
     CallToolParams, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE,
     JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
-    TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK, TOOL_MEMORY_SEARCH,
-    TOOL_MEMORY_STATUS, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
+    TOOL_MEMORY_CANDIDATE_REVIEW, TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC,
+    TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK, TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS,
+    TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
 };
 
 #[cfg(unix)]
@@ -136,7 +137,7 @@ impl McpServer {
 
     /// Enables or disables `--memory-only` mode, exposing only the memory toolset
     /// (`memory_status`, `memory_search`, `memory_read`, `memory_write`,
-    /// `memory_consolidate`, `memory_rollback`) plus `plan_update`, and failing
+    /// `memory_consolidate`, `memory_rollback`, export, review and transcript search) plus `plan_update`, and failing
     /// closed on any non-allowlisted tool call (such as `skill_read`).
     #[must_use]
     pub const fn with_memory_only(mut self, memory_only: bool) -> Self {
@@ -191,7 +192,7 @@ impl McpServer {
             return MemoryAccessStatus::static_disabled();
         }
         match &self.hub_dir {
-            Some(dir) => read_memory_access(dir),
+            Some(dir) => read_memory_feature_access(dir),
             None => MemoryAccessStatus::default_enabled(),
         }
     }
@@ -449,6 +450,9 @@ impl McpServer {
             TOOL_MEMORY_WRITE => self.call_memory_write(&args),
             TOOL_MEMORY_CONSOLIDATE => self.call_memory_consolidate(&args),
             TOOL_MEMORY_ROLLBACK => self.call_memory_rollback(&args),
+            TOOL_MEMORY_EXPORT_SPEC
+            | TOOL_MEMORY_CANDIDATE_REVIEW
+            | TOOL_MEMORY_TRANSCRIPT_SEARCH => self.call_engineering(&call_params.name, &args),
             TOOL_PLAN_UPDATE => self.call_plan_update(&args),
             TOOL_SKILL_READ => self.call_skill_read(&args),
             unknown => {

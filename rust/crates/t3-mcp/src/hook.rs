@@ -42,10 +42,7 @@ const DEDUP_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(2);
 /// Maximum byte size accepted when reading a session dedup state file.
 const MAX_DEDUP_STATE_BYTES: u64 = 64 * 1024;
 
-/// Minimum remaining budget needed to append a truncated memory bullet.
-const MIN_TRUNCATED_ENTRY_CHARS: usize = 32;
-
-/// Maximum candidate records requested on `SessionStart`.
+/// Recent window on `SessionStart`, independent of protected rules.
 const SESSION_START_FETCH_LIMIT: u32 = 20;
 
 /// Maximum candidate records requested on `PreInvocation`.
@@ -164,27 +161,35 @@ pub fn run_session_start(
         min_cosine: None,
         check_code_anchors: Some(false),
         track_hits: Some(false),
+        include_history: false,
+        include_candidates: false,
         track_read: None,
     };
 
-    let resp = backend.search(&identity, &req);
+    let resp = backend.session_start(&identity, &req);
     if !resp.ok || resp.items.is_empty() {
         return HookInjectOutput::silent_noop();
     }
 
-    // Prioritize pinned/core items before recent memories while keeping relative order.
-    let mut ordered: Vec<&MemoryRecord> = Vec::with_capacity(resp.items.len());
-    for item in &resp.items {
-        if is_pinned_or_core(item) {
-            ordered.push(item);
+    let mut ordered: Vec<_> = resp.items.iter().collect();
+    ordered.sort_by_key(|record| {
+        if is_pinned_or_core(record) {
+            0
+        } else if record.module == t3_protocol::memory::MemoryModule::Constraints {
+            1
+        } else {
+            2
         }
-    }
-    for item in &resp.items {
-        if !is_pinned_or_core(item) {
-            ordered.push(item);
-        }
-    }
+    });
 
+    let mut header = String::from("[T3 Memory Context]");
+    if let Some(map) = backend
+        .micro_index(&identity)
+        .filter(|m| m.starts_with("# MAP.md"))
+    {
+        header.push('\n');
+        header.extend(map.chars().take(450));
+    }
     let host = payload.host.as_deref().unwrap_or("");
     let Some((context, recalled_ids)) = dedup_and_render_locked(
         state_dir,
@@ -192,7 +197,7 @@ pub fn run_session_start(
         identity.canonical_slug(),
         &identity.worktree().worktree_id,
         &payload.session_id,
-        "[T3 Memory Context]",
+        &header,
         &ordered,
         SESSION_START_CHAR_BUDGET,
         DEDUP_LOCK_TIMEOUT,
@@ -250,6 +255,8 @@ pub fn run_pre_invocation_with_host(
         min_cosine: Some(0.40),
         check_code_anchors: Some(false),
         track_hits: Some(false),
+        include_history: false,
+        include_candidates: false,
         track_read: None,
     };
 
@@ -303,12 +310,7 @@ fn resolve_verified_project_identity(
     Some(identity)
 }
 
-fn is_pinned_or_core(record: &MemoryRecord) -> bool {
-    record
-        .tags
-        .iter()
-        .any(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "pinned" | "core"))
-}
+use t3_protocol::memory::is_pinned_or_core;
 
 fn record_fact_hash(record: &MemoryRecord) -> String {
     let source = if record.content.trim().is_empty() {
@@ -336,20 +338,14 @@ fn format_record_line(record: &MemoryRecord) -> String {
     }
 }
 
-fn truncate_to_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let total = s.chars().count();
-    if total <= max_chars {
-        return s.to_owned();
-    }
-    if max_chars == 1 {
-        return "…".to_owned();
-    }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
+// Keep the legacy hashes array readable. New entries distinguish a title
+// hint from full delivery and permit a revised record to be recalled again.
+fn delivery_key(record: &MemoryRecord, kind: &str) -> String {
+    format!(
+        "{kind}:{}:{}",
+        record.version,
+        sha256_hex(record.id.as_bytes())
+    )
 }
 
 fn render_recall_context(
@@ -371,40 +367,51 @@ fn render_recall_context(
 
     for record in records {
         let hash = record_fact_hash(record);
-        if already_seen.contains(&hash) || !batch_seen.insert(hash.clone()) {
+        let fact = format!("fact:{}:{hash}", record.version);
+        let full = delivery_key(record, "full");
+        if already_seen.contains(&hash)
+            || already_seen.contains(&fact)
+            || already_seen.contains(&full)
+            || batch_seen.contains(&hash)
+        {
             continue;
         }
 
-        let remaining = char_budget.saturating_sub(used_chars);
-        if remaining <= 1 {
-            break;
-        }
-
         let line = format_record_line(record);
-        let line_chars = line.chars().count();
-        let needed = line_chars.saturating_add(1); // leading '\n'
-
-        if needed <= remaining {
-            out.push('\n');
-            out.push_str(&line);
-            used_chars = used_chars.saturating_add(needed);
-            recalled_ids.push(record.id.clone());
-            new_hashes.push(hash);
-        } else if remaining >= MIN_TRUNCATED_ENTRY_CHARS {
-            let max_line_chars = remaining.saturating_sub(1);
-            let truncated = truncate_to_chars(&line, max_line_chars);
-            out.push('\n');
-            out.push_str(&truncated);
-            recalled_ids.push(record.id.clone());
-            new_hashes.push(hash);
-            break;
-        } else {
-            break;
+        let needed = line.chars().count() + 1;
+        if needed > char_budget.saturating_sub(used_chars) {
+            continue;
         }
+        out.push('\n');
+        out.push_str(&line);
+        used_chars += needed;
+        recalled_ids.push(record.id.clone());
+        batch_seen.insert(hash);
+        new_hashes.extend([full, fact]);
     }
 
     if recalled_ids.is_empty() {
-        return None;
+        let first = records.first()?;
+        let hint = delivery_key(first, "title");
+        let hash = record_fact_hash(first);
+        if already_seen.contains(&hint)
+            || already_seen.contains(&delivery_key(first, "full"))
+            || already_seen.contains(&hash)
+            || already_seen.contains(&format!("fact:{}:{hash}", first.version))
+            || format_record_line(first).chars().count() < char_budget - header_chars
+        {
+            return None;
+        }
+        let line = format!(
+            "\n- [title only] {} — memory_read(id={})",
+            normalize_space(&first.title),
+            first.id
+        );
+        if line.chars().count() > char_budget - header_chars {
+            return None;
+        }
+        out.push_str(&line);
+        new_hashes.push(hint);
     }
 
     Some((out, recalled_ids, new_hashes))
@@ -680,6 +687,7 @@ mod tests {
             last_recalled_at: None,
             supersedes_id: None,
             history: Vec::new(),
+            spec: Default::default(),
             score: Some(0.9),
         }
     }
@@ -785,6 +793,52 @@ mod tests {
 
         let out2 = run_session_start(&payload, &backend, &state.0);
         assert_eq!(out2, HookInjectOutput::silent_noop());
+        Ok(())
+    }
+
+    #[test]
+    fn skip_whole_rules_and_allow_full_delivery_after_a_title_hint()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut long = make_rec(
+            "mem_long",
+            "Exception",
+            &format!("{} unless approved.", "abc ".repeat(245)),
+            &["core"],
+        );
+        let short = make_rec("mem_short", "Small", "Keep backups.", &[]);
+        let mut seen = HashSet::new();
+        let (mixed, ids, _) =
+            render_recall_context("H", &[&long, &short], &seen, 900).ok_or("short context")?;
+        assert_eq!(ids, ["mem_short"]);
+        assert!(!mixed.contains("abc") && !mixed.contains("Exception"));
+        let (hint, ids, keys) = render_recall_context("H", &[&long], &seen, 900).ok_or("hint")?;
+        assert!(ids.is_empty());
+        assert!(
+            hint.contains("Exception") && hint.contains("memory_read") && hint.contains("mem_long")
+        );
+        assert!(!hint.contains("abc"));
+        seen.extend(keys);
+        assert!(render_recall_context("H", &[&long], &seen, 900).is_none());
+        let (full, ids, keys) =
+            render_recall_context("H", &[&long], &seen, 1600).ok_or("full recall")?;
+        assert!(full.ends_with("unless approved."));
+        assert_eq!(ids, ["mem_long"]);
+        seen.extend(keys);
+        assert!(render_recall_context("H", &[&long], &seen, 1600).is_none());
+        long.version += 1;
+        assert!(render_recall_context("H", &[&long], &seen, 1600).is_some());
+        let legacy = serde_json::from_value::<SessionDedupFile>(
+            json!({"hashes":[record_fact_hash(&short)]}),
+        )?;
+        assert!(
+            render_recall_context(
+                "H",
+                &[&short],
+                &LoadedDedup::from_hashes(legacy.hashes).seen,
+                900
+            )
+            .is_none()
+        );
         Ok(())
     }
 

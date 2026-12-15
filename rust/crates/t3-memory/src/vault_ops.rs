@@ -5,7 +5,7 @@
 use super::{
     MemoryVault, PendingProjection, assert_project_rows_bound, get_scoped_record_by_id,
     inspect_record_ownership, is_global_identifier, now_iso, parse_scope_strict, project_dir_for,
-    row_project_matches, sqlite_err,
+    row_project_matches, run_in_immediate_tx, sqlite_err,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -81,7 +81,10 @@ pub struct PromoteResponse {
     /// Previous owning worktree ID before promotion.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_worktree_id: Option<String>,
-    /// Error message when `ok == false`.
+    /// True if SQLite committed but the Markdown projection still needs publication.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub markdown_pending: bool,
+    /// Failure message, or a projection warning when committed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -257,6 +260,7 @@ impl MemoryVault {
         let id = req.id.trim();
         if id.is_empty() {
             return Ok(PromoteResponse {
+                markdown_pending: false,
                 ok: false,
                 promoted: false,
                 item: None,
@@ -269,28 +273,25 @@ impl MemoryVault {
         let _ = self.sync_under_lock(bound)?;
 
         let db = self.lock_db()?;
-        db.conn()
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(sqlite_err)?;
-
         enum TxOutcome {
             Promoted {
                 projection: PendingProjection,
                 from_worktree_id: String,
+                item: Box<MemoryRecord>,
             },
             Rejected(String),
         }
 
-        let tx_res = (|| -> T3Result<TxOutcome> {
+        let tx_res = run_in_immediate_tx(db.conn(), |conn| {
             bound.identity.verify_unchanged()?;
             let _owners = assert_project_rows_bound(
-                db.conn(),
+                conn,
                 &bound.slug,
                 &bound.worktree_id,
                 &bound.canonical_root,
             )?;
 
-            let Some(own) = inspect_record_ownership(db.conn(), id)? else {
+            let Some(own) = inspect_record_ownership(conn, id)? else {
                 return Ok(TxOutcome::Rejected("memory not found".to_owned()));
             };
             if is_global_identifier(&own.project_slug)
@@ -318,15 +319,16 @@ impl MemoryVault {
                 return Ok(TxOutcome::Rejected("memory not found".to_owned()));
             }
 
-            let Some(row) =
-                get_scoped_record_by_id(db.conn(), id, &bound.slug, &bound.worktree_id)?
+            if !crate::schema::engineering::active_verified(conn, id)? {
+                return Ok(TxOutcome::Rejected("memory not found".to_owned()));
+            }
+            let Some(mut row) = get_scoped_record_by_id(conn, id, &bound.slug, &bound.worktree_id)?
             else {
                 return Ok(TxOutcome::Rejected("memory not found".to_owned()));
             };
 
             let updated_at = now_iso();
-            let changed = db
-                .conn()
+            let changed = conn
                 .execute(
                     "UPDATE memories
                      SET memory_scope = 'shared',
@@ -344,7 +346,10 @@ impl MemoryVault {
                 return Ok(TxOutcome::Rejected("memory not found".to_owned()));
             }
 
-            let from_wid = row.worktree_id.clone();
+            let from_wid = std::mem::take(&mut row.worktree_id);
+            row.scope = MemoryScope::Shared;
+            row.branch_name.clear();
+            row.updated_at.clone_from(&updated_at);
             let wid_hints = if from_wid.is_empty() {
                 Vec::new()
             } else {
@@ -358,34 +363,29 @@ impl MemoryVault {
                 deleted_worktree_hints: wid_hints,
                 updated_at,
             };
-            Self::record_pending_projection_in_tx(db.conn(), &projection)?;
+            Self::record_pending_projection_in_tx(conn, &projection)?;
             Ok(TxOutcome::Promoted {
                 projection,
                 from_worktree_id: from_wid,
+                item: Box::new(row),
             })
-        })();
+        })?;
 
-        let (projection, from_worktree_id) = match tx_res {
-            Ok(TxOutcome::Promoted {
+        let (projection, from_worktree_id, item) = match tx_res {
+            TxOutcome::Promoted {
                 projection,
                 from_worktree_id,
-            }) => {
-                db.conn().execute_batch("COMMIT").map_err(sqlite_err)?;
-                (projection, from_worktree_id)
-            }
-            Ok(TxOutcome::Rejected(msg)) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
+                item,
+            } => (projection, from_worktree_id, *item),
+            TxOutcome::Rejected(msg) => {
                 return Ok(PromoteResponse {
+                    markdown_pending: false,
                     ok: false,
                     promoted: false,
                     item: None,
                     from_worktree_id: None,
                     error: Some(msg),
                 });
-            }
-            Err(err) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
-                return Err(err);
             }
         };
 
@@ -394,15 +394,18 @@ impl MemoryVault {
             idx.update_scope(id, MemoryScope::Shared, String::new());
         }
 
-        self.publish_projection_after_commit(db.conn(), &projection)?;
-        let item = get_scoped_record_by_id(db.conn(), id, &bound.slug, &bound.worktree_id)?;
+        let warning = self
+            .publish_projection_after_commit(db.conn(), &projection)
+            .err()
+            .map(|err| err.to_string());
 
         Ok(PromoteResponse {
+            markdown_pending: warning.is_some(),
             ok: true,
             promoted: true,
-            item,
+            item: Some(item),
             from_worktree_id: Some(from_worktree_id),
-            error: None,
+            error: warning,
         })
     }
 
@@ -504,6 +507,9 @@ impl MemoryVault {
                 return Err(T3Error::InvalidProjectScope(format!(
                     "memory not found: {id}"
                 )));
+            }
+            if !crate::schema::engineering::active_verified(db.conn(), id)? {
+                return Err(T3Error::InvalidProjectScope("memory not found".into()));
             }
             get_scoped_record_by_id(db.conn(), id, &bound.slug, &bound.worktree_id)?
                 .ok_or_else(|| T3Error::InvalidProjectScope(format!("memory not found: {id}")))?

@@ -280,6 +280,7 @@ impl HubRouter {
             "memory:runtimeHints:set" => self.handle_memory_runtime_hints_set(payload),
             "memory:setup" => self.handle_memory_setup(),
             "memory:connections" => self.handle_memory_connections(payload),
+            "memory:readonly_search" => self.handle_memory_readonly_search(payload),
             "memory:list" | "memory:search" => self.handle_memory_search(payload),
             "memory:save" | "memory:write" => self.handle_memory_save(payload),
             "memory:delete" => self.handle_memory_delete(payload),
@@ -288,6 +289,10 @@ impl HubRouter {
             "memory:vectorStats" => self.handle_memory_vector_stats(payload),
             "memory:reindex" => self.handle_memory_reindex(payload),
             "memory:consolidate" => self.handle_memory_consolidate(payload),
+            "memory:exportSpec" | "memory:export_spec" => self.handle_memory_export_spec(payload),
+            "memory:candidateReview" | "memory:candidate_review" => {
+                self.handle_memory_candidate_review(payload)
+            }
             "memory:microIndex" => self.handle_memory_micro_index(payload),
             "memory:worktreeInfo" => self.handle_memory_worktree_info(payload),
             "memory:promote" => self.handle_memory_promote(payload),

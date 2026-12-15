@@ -475,3 +475,193 @@ fn model_sync_waits_for_busy_reindex_but_explicit_rpc_returns_immediately() -> T
     assert_eq!(result.indexed, 1);
     Ok(())
 }
+
+#[test]
+fn reindex_invalid_vectors_are_failures_and_do_not_enter_the_index() -> TestResult {
+    struct Zero;
+    impl EmbedProvider for Zero {
+        fn health(&self) -> Option<EmbedHealth> {
+            Some(EmbedHealth {
+                model_id: Some("org/model".into()),
+                dim: Some(2),
+            })
+        }
+        fn embed(&self, texts: &[String], _: Option<&str>) -> T3Result<EmbedBatch> {
+            Ok(EmbedBatch {
+                model_id: Some("org/model".into()),
+                vectors: vec![vec![0.0, 0.0]; texts.len()],
+            })
+        }
+    }
+    let env = TestEnv::new("zero-vector");
+    let vault = MemoryVault::open(&env.vault_dir, Arc::new(Zero))?;
+    let item = required_item(
+        vault
+            .save(&base_save(
+                &env.primary_repo,
+                "Zero vector",
+                "Do not report a skipped vector as indexed.",
+            ))?
+            .item,
+    )?;
+    let identity = vault.bind_identity(&env.primary_repo)?;
+    let result = vault.reindex_vectors_with_identity(&identity, &ReindexRequest::default())?;
+    assert!(!result.ok);
+    assert_eq!(
+        (result.queued, result.indexed, result.failed_count),
+        (1, 0, 1)
+    );
+    assert_eq!(vault.indexed_vector_count_for_identity(&identity)?, 0);
+    assert_eq!(vault.indexed_vector_count(), 0);
+    let db = vault.lock_db()?;
+    for invalid in [&[][..], &[0., 0.], &[1., f32::NAN], &[f32::INFINITY]] {
+        assert!(!put_vector(
+            db.conn(),
+            &item.id,
+            "bad",
+            invalid,
+            &now_iso()
+        )?);
+    }
+    Ok(())
+}
+
+#[test]
+fn reindex_lease_covers_independent_vaults_and_shared_worktree_rows() -> TestResult {
+    let env = TestEnv::new("reindex-lease");
+    let a = MemoryVault::open_offline(&env.vault_dir)?;
+    let item = required_item(
+        a.save(&base_save(
+            &env.primary_repo,
+            "Lease",
+            "Rebuild the shared entry once.",
+        ))?
+        .item,
+    )?;
+    let b = MemoryVault::open(&env.vault_dir, MockEmbedProvider::new("org/model", 4))?;
+    let id = b.bind_identity(&env.worktree_a)?;
+    let path = format!(
+        "_state/reindex-{}.lock",
+        t3_core::sha256_hex(item.project_slug.as_bytes())
+    );
+    let lease = FlockGuard::lock_exclusive_in_guard(&a.vault_guard, path)?;
+    let req = ReindexRequest::default();
+    assert!(
+        b.reindex_vectors_with_identity(&id, &req)?
+            .already_reindexing
+    );
+    drop(lease);
+    assert_eq!(b.reindex_vectors_with_identity(&id, &req)?.indexed, 1);
+    assert_eq!(b.reindex_vectors_with_identity(&id, &req)?.queued, 0);
+    assert_eq!(
+        a.indexed_vector_count_for_identity(&a.bind_identity(&env.primary_repo)?)?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn canonical_dimension_change_requires_exactly_one_rebuild() -> TestResult {
+    use crate::vector_index::LEGACY_GEMMA_MODEL_ID;
+    let env = TestEnv::new("model-dimension");
+    let old = MemoryVault::open(&env.vault_dir, MockEmbedProvider::new("local", 768))?;
+    old.save(&base_save(
+        &env.primary_repo,
+        "Dimension",
+        "Update the dimension without changing the model ID.",
+    ))?;
+    drop(old);
+    let vault = MemoryVault::open(
+        &env.vault_dir,
+        MockEmbedProvider::new(LEGACY_GEMMA_MODEL_ID, 4),
+    )?;
+    let id = vault.bind_identity(&env.primary_repo)?;
+    let req = ReindexRequest::default();
+    assert_eq!(vault.reindex_vectors_with_identity(&id, &req)?.indexed, 1);
+    assert_eq!(vault.reindex_vectors_with_identity(&id, &req)?.queued, 0);
+    let stats = vault
+        .vector_stats_with_identity(&id, None)?
+        .vector_stats
+        .ok_or("missing stats")?;
+    assert_eq!(stats.synced_vectors, 1);
+    Ok(())
+}
+
+#[test]
+fn canonical_http_model_and_fingerprint_prevent_repeated_reindex() -> TestResult {
+    use crate::embed_client::LoopbackHttpEmbedClient;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let env = TestEnv::new("model-identity");
+    let old = MemoryVault::open(&env.vault_dir, MockEmbedProvider::new("short", 2))?;
+    let item = required_item(
+        old.save(&base_save(
+            &env.primary_repo,
+            "Old alias",
+            "Upgrade this entry once.",
+        ))?
+        .item,
+    )?;
+    drop(old);
+    // An isolated HTTP fixture, no model, service startup or real provider.
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let url = format!("http://{}/v1/embeddings", listener.local_addr()?);
+    let fixture = std::thread::spawn(move || -> std::io::Result<()> {
+        let health = r#"{"modelId":"org/model","modelFingerprint":"org/model::dim=2","servedName":"short","model":"short","dim":2}"#;
+        let batch = r#"{"modelId":"org/model","modelFingerprint":"org/model::dim=2","servedName":"short","model":"short","data":[{"index":0,"embedding":[1,0]}]}"#;
+        for (method, body) in [
+            ("GET /health", health),
+            ("POST /v1/embeddings", batch),
+            ("GET /health", health),
+        ] {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut reader = BufReader::new(&socket);
+            let mut request = String::new();
+            reader.read_line(&mut request)?;
+            assert!(request.starts_with(method), "{request}");
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some(size) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = size.trim().parse().unwrap_or(0);
+                }
+            }
+            reader.read_exact(&mut vec![0; len])?;
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )?;
+        }
+        Ok(())
+    });
+    let vault = MemoryVault::open(&env.vault_dir, Arc::new(LoopbackHttpEmbedClient::new(url)?))?;
+    let identity = vault.bind_identity(&env.primary_repo)?;
+    let req = ReindexRequest::default();
+    let first = vault.reindex_vectors_with_identity(&identity, &req)?;
+    assert!(first.ok);
+    assert_eq!(
+        (first.queued, first.indexed, first.model_id.as_str()),
+        (1, 1, "org/model")
+    );
+    let second = vault.reindex_vectors_with_identity(&identity, &req)?;
+    assert!(second.ok);
+    assert_eq!((second.queued, second.indexed), (0, 0));
+    fixture
+        .join()
+        .map_err(|_| std::io::Error::other("HTTP fixture failed"))??;
+    let db = vault.lock_db()?;
+    let stored: (String, i64) = db.conn().query_row(
+        "SELECT model_id, dim FROM memory_vectors WHERE id = ?1",
+        [&item.id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(stored, ("org/model".to_owned(), 2));
+    Ok(())
+}

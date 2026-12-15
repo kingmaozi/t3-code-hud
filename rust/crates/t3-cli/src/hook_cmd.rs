@@ -11,7 +11,9 @@ use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+#[cfg(not(unix))]
+use std::io::Read;
+use std::io::{self, IsTerminal};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -29,9 +31,9 @@ use t3_memory::time::{format_epoch_ms_iso, parse_iso_to_epoch_ms};
 use t3_protocol::hook::{HookInjectOutput, PreInvocationPayload, SessionStartPayload};
 use t3_protocol::memory::MemoryScope;
 
-const MAX_HOOK_STDIN_BYTES: u64 = 1024 * 1024;
+const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_STOP_HOOK_STDIN_BYTES: usize = 4 * 1024 * 1024;
-const STOP_HOOK_STDIN_TIMEOUT: Duration = Duration::from_millis(250);
+const HOOK_STDIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_PROJECT_META_BYTES: u64 = 1024 * 1024;
 const MAX_MARKDOWN_SCAN_DEPTH: usize = 4;
 const TIMEZONE_SLACK_MS: u64 = 24 * 60 * 60 * 1000;
@@ -112,15 +114,21 @@ pub fn execute_hook_bytes(
     stdin_bytes: &[u8],
     vault_dir: Option<&Path>,
     state_dir: Option<&Path>,
+    hub_dir: Option<&Path>,
+    home_dir: Option<&Path>,
 ) -> HookInjectOutput {
+    if stdin_bytes.len() > MAX_HOOK_STDIN_BYTES {
+        return HookInjectOutput::silent_noop();
+    }
     // 1. Parse and validate hook stdin JSON BEFORE touching the vault or state dir.
     let Some(parsed) = parse_and_validate_hook_input(kind, stdin_bytes) else {
         return HookInjectOutput::silent_noop();
     };
 
-    let resolved_vault = vault_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_vault_dir);
+    let (cfg, resolved_vault) = resolve_hook_paths(vault_dir, hub_dir, None, home_dir, None);
+    if !t3_mcp::server::read_memory_feature_access(&cfg.hub_dir).enabled {
+        return HookInjectOutput::silent_noop();
+    }
 
     // 2. Strictly read-only fast path: if vault DB does not exist (or is a symlink),
     //    return silent_noop immediately without creating any directories or files.
@@ -144,7 +152,7 @@ pub fn execute_hook_bytes(
         return HookInjectOutput::silent_noop();
     }
 
-    // VaultMemoryAdapter dispatches to `search_readonly_with_identity` whenever `vault.is_read_only()`.
+    // The vault enforces read-only search and session queries never update hits.
     let adapter = VaultMemoryAdapter::new(Arc::new(vault));
 
     match parsed {
@@ -160,26 +168,24 @@ pub fn execute_hook_bytes(
 /// Reads bounded stdin bytes, runs the hook, and prints JSON to stdout.
 ///
 /// Always fails open (prints `HookInjectOutput::silent_noop()`) and never returns an error.
-pub fn run_hook_cli(kind: HookKind, vault_dir: Option<&Path>, state_dir: Option<&Path>) {
-    let mut buf = Vec::new();
-    let read_ok = io::stdin()
-        .take(MAX_HOOK_STDIN_BYTES.saturating_add(1))
-        .read_to_end(&mut buf)
-        .is_ok()
-        && (buf.len() as u64) <= MAX_HOOK_STDIN_BYTES;
-
-    let output = if read_ok {
-        execute_hook_bytes(kind, &buf, vault_dir, state_dir)
-    } else {
-        HookInjectOutput::silent_noop()
-    };
+pub fn run_hook_cli(
+    kind: HookKind,
+    vault_dir: Option<&Path>,
+    state_dir: Option<&Path>,
+    hub_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) {
+    let output = read_hook_stdin_bounded(MAX_HOOK_STDIN_BYTES)
+        .map_or_else(HookInjectOutput::silent_noop, |buf| {
+            execute_hook_bytes(kind, &buf, vault_dir, state_dir, hub_dir, home_dir)
+        });
 
     let serialized = serde_json::to_string(&output)
         .unwrap_or_else(|_| r#"{"continue":true,"suppressOutput":true}"#.to_owned());
     println!("{serialized}");
 }
 
-fn resolve_stop_hook_paths(
+fn resolve_hook_paths(
     vault_dir: Option<&Path>,
     hub_dir: Option<&Path>,
     run_dir: Option<&Path>,
@@ -677,8 +683,7 @@ pub fn execute_stop_hook_bytes(
     home_dir: Option<&Path>,
     now_ms: Option<u64>,
 ) -> Option<StopHookOutput> {
-    let (cfg, resolved_vault) =
-        resolve_stop_hook_paths(vault_dir, hub_dir, run_dir, home_dir, now_ms);
+    let (cfg, resolved_vault) = resolve_hook_paths(vault_dir, hub_dir, run_dir, home_dir, now_ms);
     run_stop_hook(stdin_bytes, &cfg, |project_root, cutoff_ms| {
         has_recent_memory_readonly(&resolved_vault, project_root, cutoff_ms)
     })
@@ -721,7 +726,7 @@ impl Drop for NonBlockingFdGuard {
 
 #[cfg(unix)]
 fn read_bounded_fd_until_json(fd: RawFd, max_bytes: usize, timeout: Duration) -> Option<Vec<u8>> {
-    let nb_guard = NonBlockingFdGuard::activate(fd);
+    let _nb_guard = NonBlockingFdGuard::activate(fd)?;
     let deadline = Instant::now() + timeout;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -757,6 +762,9 @@ fn read_bounded_fd_until_json(fd: RawFd, max_bytes: usize, timeout: Duration) ->
         let mut eof = false;
         let mut read_any = false;
         loop {
+            if Instant::now() >= deadline {
+                return None;
+            }
             // SAFETY: `chunk` is a valid stack buffer of `chunk.len()` bytes; `read` writes at most `chunk.len()`.
             let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
             if n > 0 {
@@ -766,9 +774,6 @@ fn read_bounded_fd_until_json(fd: RawFd, max_bytes: usize, timeout: Duration) ->
                 }
                 buf.extend_from_slice(&chunk[..count]);
                 read_any = true;
-                if nb_guard.is_none() {
-                    break;
-                }
             } else if n == 0 {
                 eof = true;
                 break;
@@ -792,35 +797,33 @@ fn read_bounded_fd_until_json(fd: RawFd, max_bytes: usize, timeout: Duration) ->
     Some(buf)
 }
 
-#[cfg(not(unix))]
-fn read_stop_hook_stdin_bounded() -> Option<Vec<u8>> {
+fn read_hook_stdin_bounded(max_bytes: usize) -> Option<Vec<u8>> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
         return None;
     }
-    let mut buf = Vec::new();
-    let max_u64 = u64::try_from(MAX_STOP_HOOK_STDIN_BYTES).unwrap_or(u64::MAX);
-    let ok = stdin
-        .lock()
-        .take(max_u64.saturating_add(1))
-        .read_to_end(&mut buf)
-        .is_ok()
-        && buf.len() <= MAX_STOP_HOOK_STDIN_BYTES;
-    ok.then_some(buf)
-}
-
-#[cfg(unix)]
-fn read_stop_hook_stdin_bounded() -> Option<Vec<u8>> {
-    let stdin = io::stdin();
-    if stdin.is_terminal() {
-        return None;
+    #[cfg(unix)]
+    {
+        read_bounded_fd_until_json(stdin.lock().as_raw_fd(), max_bytes, HOOK_STDIN_TIMEOUT)
     }
-    let lock = stdin.lock();
-    read_bounded_fd_until_json(
-        lock.as_raw_fd(),
-        MAX_STOP_HOOK_STDIN_BYTES,
-        STOP_HOOK_STDIN_TIMEOUT,
-    )
+    #[cfg(not(unix))]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let mut buf = Vec::new();
+                if stdin
+                    .take(max_bytes as u64 + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && buf.len() <= max_bytes
+                {
+                    let _ = tx.send(buf);
+                }
+            })
+            .ok()?;
+        rx.recv_timeout(HOOK_STDIN_TIMEOUT).ok()
+    }
 }
 
 /// Reads bounded stdin bytes (`<= 4 MiB`, 250ms deadline, returns immediately once a complete JSON
@@ -832,7 +835,7 @@ pub fn run_stop_hook_cli(
     run_dir: Option<&Path>,
     home_dir: Option<&Path>,
 ) {
-    let Some(buf) = read_stop_hook_stdin_bounded() else {
+    let Some(buf) = read_hook_stdin_bounded(MAX_STOP_HOOK_STDIN_BYTES) else {
         return;
     };
 
@@ -904,6 +907,7 @@ mod tests {
             record_history: None,
             reject_protected_supersedes: None,
             conflict_guard: None,
+            spec: Default::default(),
             auto_evolve: None,
         })?;
         assert!(saved.ok);
@@ -993,6 +997,7 @@ mod tests {
             record_history: None,
             reject_protected_supersedes: None,
             conflict_guard: None,
+            spec: Default::default(),
             auto_evolve: None,
         })?;
         assert!(saved.ok);
@@ -1035,6 +1040,27 @@ mod tests {
             &tmp.0.join("does-not-exist"),
             0
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recall_fd_rejects_oversize_and_times_out_without_eof()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let (reader, mut writer) = UnixStream::pair()?;
+        writer.write_all(b"{")?;
+        let start = Instant::now();
+        let partial = read_bounded_fd_until_json(
+            reader.as_raw_fd(),
+            MAX_HOOK_STDIN_BYTES,
+            Duration::from_millis(20),
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(partial.is_none_or(|b| serde_json::from_slice::<Value>(&b).is_err()));
+        writer.write_all(br#"{"x":true}"#)?;
+        assert!(read_bounded_fd_until_json(reader.as_raw_fd(), 4, HOOK_STDIN_TIMEOUT).is_none());
         Ok(())
     }
 

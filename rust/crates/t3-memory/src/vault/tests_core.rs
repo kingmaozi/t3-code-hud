@@ -446,11 +446,19 @@ fn loads_preexisting_js_vectors_and_preserves_worktree_scope_on_inplace_edit() {
         assert_eq!(edited.worktree_id, saved.worktree_id);
     }
 
-    // Reopen vault from disk: VectorIndex must bulk-load persisted little-endian f32 BLOBs.
+    // Reopen vault from disk: first semantic search loads persisted little-endian f32 BLOBs.
     let reopened = MemoryVault::open(&env.vault_dir, embed).unwrap();
+    assert_eq!(reopened.indexed_vector_count(), 0);
+    reopened
+        .search(&SearchRequest {
+            project_root: Some(env.worktree_a.to_string_lossy().into_owned()),
+            query: Some("Edited".into()),
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!(reopened.indexed_vector_count(), 1);
 
-    // Manually delete the entry from worktree Markdown and verify sync removes it from SQLite & VectorIndex.
+    // An empty projection cannot delete the last private memory.
     let listed = reopened
         .search(&SearchRequest {
             project_root: Some(env.worktree_a.to_string_lossy().into_owned()),
@@ -466,6 +474,19 @@ fn loads_preexisting_js_vectors_and_preserves_worktree_scope_on_inplace_edit() {
         item.module,
     );
     fs::write(&wt_md, "# 📌 项目铁律与约束\n\n").unwrap();
+    assert!(
+        reopened
+            .sync_from_markdown_if_changed(&env.worktree_a, None)
+            .is_err()
+    );
+    assert_eq!(reopened.indexed_vector_count(), 1);
+
+    // A valid replacement entry still permits a single unprotected deletion.
+    fs::write(
+        &wt_md,
+        "# 📌 项目铁律与约束\n\n## Replacement\nNew private note.\n",
+    )
+    .unwrap();
 
     let sync = reopened
         .sync_from_markdown_if_changed(&env.worktree_a, None)

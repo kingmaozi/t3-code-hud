@@ -9,6 +9,7 @@ pub mod fs_guard;
 pub mod lock;
 pub mod project;
 pub mod redact;
+pub mod ro_vfs;
 
 pub use error::{T3Error, T3Result};
 pub use fs_guard::{

@@ -1,8 +1,8 @@
-use super::super::sha256_stream::{STREAM_HASH_BUF_SIZE, hash_file_streaming};
 use super::*;
 use crate::schema::{VaultDb, put_meta};
 use rusqlite::Connection;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use t3_core::project::STREAM_HASH_BUF_SIZE;
 use t3_core::sha256_hex;
 
 struct SandboxDir(PathBuf);

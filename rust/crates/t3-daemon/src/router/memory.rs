@@ -12,11 +12,32 @@ use t3_mcp::{
     set_t3_runtime_hints,
 };
 use t3_memory::embed_ops::{build_embed_status_for_home, run_embed_switch_with_fts};
+use t3_memory::rpc::{self, reject_global_in_params, reject_global_or_unknown_scope};
 use t3_memory::{
-    ConsolidateRequest, HealthRequest, MicroIndexRequest, PinToAgentsMdRequest, PromoteRequest,
-    ReindexRequest, SaveOptions, run_embed_test, run_embed_trim,
+    PinToAgentsMdRequest, PromoteRequest, ReindexRequest, run_embed_test, run_embed_trim,
 };
-use t3_protocol::memory::{DeleteRequest, RollbackRequest, SaveRequest, SearchRequest};
+
+// Routing hints have already been verified by bind_local_request. Do not
+// forward them to the strict domain request decoders.
+fn engineering_params(params: &Value) -> Value {
+    let mut request = params.clone();
+    if let Some(fields) = request.as_object_mut() {
+        for key in [
+            "threadId",
+            "environmentId",
+            "routeHint",
+            "route",
+            "pathname",
+            "threadHint",
+            "fallbackCwd",
+            "repoPath",
+            "cwd",
+        ] {
+            fields.remove(key);
+        }
+    }
+    request
+}
 
 impl HubRouter {
     fn memory_access_manager(&self) -> MemoryAccessManager {
@@ -282,322 +303,44 @@ impl HubRouter {
     }
 
     pub(super) fn handle_memory_health(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return err;
-        }
-        let cleaned = sanitize_optional_strings(params, &["projectRoot", "projectSlug"]);
-        let req: HealthRequest = match serde_json::from_value(cleaned) {
-            Ok(r) => r,
-            Err(err) => return domain_err(format!("invalid memory:health params: {err}")),
-        };
-        match self.memory_vault.health(&req) {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_get_memory_health(&self.memory_vault, params, "memory:health")
     }
-
     pub(super) fn handle_memory_search(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return json!({
-                "ok": false,
-                "items": [],
-                "error": err.get("error").and_then(Value::as_str).unwrap_or("global memory is unavailable"),
-            });
-        }
-        let cleaned = sanitize_optional_strings(
-            params,
-            &[
-                "projectRoot",
-                "projectSlug",
-                "query",
-                "module",
-                "scope",
-                "scopeFilter",
-                "id",
-            ],
-        );
-        let req: SearchRequest = match serde_json::from_value(cleaned) {
-            Ok(r) => r,
-            Err(err) => {
-                return json!({
-                    "ok": false,
-                    "items": [],
-                    "error": format!("invalid memory:search params: {err}"),
-                });
-            }
-        };
-        if let Err(err) = req.effective_scope_filter() {
-            return json!({
-                "ok": false,
-                "items": [],
-                "error": err,
-            });
-        }
-        match self.memory_vault.search_detailed(&req) {
-            Ok(detailed) => match serde_json::to_value(detailed) {
-                Ok(Value::Object(mut map)) => {
-                    map.entry("items".to_owned())
-                        .or_insert_with(|| Value::Array(Vec::new()));
-                    Value::Object(map)
-                }
-                Ok(other) => other,
-                Err(err) => json!({
-                    "ok": false,
-                    "items": [],
-                    "error": format!("failed to serialize search response: {err}"),
-                }),
-            },
-            Err(err) => json!({
-                "ok": false,
-                "items": [],
-                "error": err.to_string(),
-            }),
-        }
+        rpc::rpc_list_memories(&self.memory_vault, params, "memory:search", false)
     }
-
     pub(super) fn handle_memory_save(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_or_unknown_scope(params, false) {
-            return err;
-        }
-        let auto_evolve = params
-            .get("autoEvolve")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let cleaned = sanitize_optional_strings(
-            params,
-            &[
-                "projectRoot",
-                "projectSlug",
-                "id",
-                "supersedesId",
-                "module",
-                "kind",
-                "agent",
-                "scope",
-                "scopeFilter",
-                "memoryScope",
-                "memory_scope",
-                "worktreeId",
-                "worktree_id",
-                "branchName",
-                "branch_name",
-                "branch",
-            ],
-        );
-        let req: SaveRequest = match serde_json::from_value(cleaned) {
-            Ok(r) => r,
-            Err(err) => return domain_err(format!("invalid memory:save params: {err}")),
-        };
-        match self
-            .memory_vault
-            .save_detailed(&req, SaveOptions { auto_evolve })
-        {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_save_memory(&self.memory_vault, params, "memory:save")
     }
-
     pub(super) fn handle_memory_delete(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return err;
-        }
-        let cleaned = sanitize_optional_strings(params, &["projectRoot", "projectSlug"]);
-        let req: DeleteRequest = match serde_json::from_value(cleaned) {
-            Ok(r) => r,
-            Err(err) => return domain_err(format!("invalid memory:delete params: {err}")),
-        };
-        match self.memory_vault.delete(&req) {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_delete_memory(&self.memory_vault, params, "memory:delete")
     }
-
     pub(super) fn handle_memory_rollback(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return err;
-        }
-        let cleaned =
-            sanitize_optional_strings(params, &["projectRoot", "projectSlug", "revisionId"]);
-        let req: RollbackRequest = match serde_json::from_value(cleaned) {
-            Ok(r) => r,
-            Err(err) => return domain_err(format!("invalid memory:rollback params: {err}")),
-        };
-        match self.memory_vault.rollback(&req) {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_rollback_memory(&self.memory_vault, params, "memory:rollback")
     }
-
     pub(super) fn handle_memory_overview(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return err;
-        }
-        let Some(project_root) = non_empty_str(params, "projectRoot") else {
-            return domain_err("valid absolute projectRoot required");
-        };
-        let project_slug = non_empty_str(params, "projectSlug");
-        match self.memory_vault.overview(project_root, project_slug) {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_get_overview(&self.memory_vault, params)
     }
-
     pub(super) fn handle_memory_vector_stats(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return err;
-        }
-        let Some(project_root) = non_empty_str(params, "projectRoot") else {
-            return domain_err("valid absolute projectRoot required");
-        };
-        let project_slug = non_empty_str(params, "projectSlug");
-        match self.memory_vault.vector_stats(project_root, project_slug) {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_get_vector_stats(&self.memory_vault, params)
     }
-
     pub(super) fn handle_memory_reindex(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return err;
-        }
-        let cleaned =
-            sanitize_optional_strings(params, &["projectRoot", "projectSlug", "targetModelId"]);
-        let req: ReindexRequest = match serde_json::from_value(cleaned) {
-            Ok(r) => r,
-            Err(err) => return domain_err(format!("invalid memory:reindex params: {err}")),
-        };
-        match self.memory_vault.reindex_vectors(&req) {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_reindex_vectors(&self.memory_vault, params, "memory:reindex")
     }
-
     pub(super) fn handle_memory_consolidate(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return err;
-        }
-        let cleaned = sanitize_optional_strings(
-            params,
-            &["projectRoot", "projectSlug", "scope", "scopeFilter"],
-        );
-        let req: ConsolidateRequest = match serde_json::from_value(cleaned) {
-            Ok(r) => r,
-            Err(err) => return domain_err(format!("invalid memory:consolidate params: {err}")),
-        };
-        if let Err(err) = req.effective_scope_filter() {
-            return domain_err(err);
-        }
-        match self.memory_vault.consolidate(&req) {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_consolidate_memories(&self.memory_vault, params, "memory:consolidate")
     }
-
+    pub(super) fn handle_memory_export_spec(&self, params: &Value) -> Value {
+        rpc::rpc_export_spec(&self.memory_vault, &engineering_params(params))
+    }
+    pub(super) fn handle_memory_candidate_review(&self, params: &Value) -> Value {
+        rpc::rpc_candidate_review(&self.memory_vault, &engineering_params(params))
+    }
     pub(super) fn handle_memory_micro_index(&self, params: &Value) -> Value {
-        if let Some(err) = reject_global_in_params(params) {
-            return err;
-        }
-        let mut normalized = sanitize_optional_strings(params, &["projectRoot", "projectSlug"]);
-        if let Value::Object(ref mut map) = normalized
-            && !map.contains_key("sharedOnly")
-            && let Some(val) = map.get("_sharedOnly").cloned()
-        {
-            map.insert("sharedOnly".to_owned(), val);
-        }
-        let req: MicroIndexRequest = match serde_json::from_value(normalized) {
-            Ok(r) => r,
-            Err(err) => return domain_err(format!("invalid memory:microIndex params: {err}")),
-        };
-        match self.memory_vault.build_micro_index(&req) {
-            Ok(resp) => to_json_or_err(resp),
-            Err(err) => domain_err(err.to_string()),
-        }
+        rpc::rpc_build_micro_index(&self.memory_vault, params, "memory:microIndex")
     }
-}
-
-fn sanitize_optional_strings(params: &Value, keys: &[&str]) -> Value {
-    let Some(obj) = params.as_object() else {
-        return params.clone();
-    };
-    let mut map = obj.clone();
-    for key in keys {
-        if let Some(Value::String(s)) = map.get(*key)
-            && s.trim().is_empty()
-        {
-            map.remove(*key);
-        }
+    pub(super) fn handle_memory_readonly_search(&self, params: &Value) -> Value {
+        rpc::rpc_list_memories(&self.memory_vault, params, "memory:readonly_search", true)
     }
-    Value::Object(map)
-}
-
-fn reject_global_or_unknown_scope(params: &Value, allow_filter_in_scope: bool) -> Option<Value> {
-    let obj = params.as_object()?;
-
-    if let Some(slug_val) = obj.get("projectSlug")
-        && !slug_val.is_null()
-    {
-        let Some(slug) = slug_val.as_str() else {
-            return Some(domain_err("projectSlug must be a string"));
-        };
-        let low = slug.trim().to_ascii_lowercase();
-        if low == "_global" || low == "global" {
-            return Some(domain_err("global memory is unavailable"));
-        }
-    }
-
-    if let Some(sf_val) = obj.get("scopeFilter")
-        && !sf_val.is_null()
-    {
-        let Some(s) = sf_val.as_str() else {
-            return Some(domain_err("scopeFilter must be a string"));
-        };
-        let low = s.trim().to_ascii_lowercase();
-        if !low.is_empty() {
-            if low == "global" || low == "_global" {
-                return Some(domain_err("global memory is unavailable"));
-            }
-            if !matches!(
-                low.as_str(),
-                "auto" | "default" | "shared" | "project" | "worktree" | "all"
-            ) {
-                return Some(domain_err(format!("invalid scopeFilter: {s}")));
-            }
-        }
-    }
-
-    for key in ["scope", "memory_scope", "memoryScope"] {
-        if let Some(val) = obj.get(key)
-            && !val.is_null()
-        {
-            let Some(s) = val.as_str() else {
-                return Some(domain_err(format!("{key} must be a string")));
-            };
-            let low = s.trim().to_ascii_lowercase();
-            if low.is_empty() {
-                continue;
-            }
-            if low == "global" || low == "_global" {
-                return Some(domain_err("global memory is unavailable"));
-            }
-            let valid = if allow_filter_in_scope {
-                matches!(
-                    low.as_str(),
-                    "auto" | "default" | "shared" | "project" | "worktree" | "all"
-                )
-            } else {
-                matches!(low.as_str(), "shared" | "project" | "worktree")
-            };
-            if !valid {
-                return Some(domain_err(format!("invalid {key}: {s}")));
-            }
-        }
-    }
-
-    None
-}
-
-fn reject_global_in_params(params: &Value) -> Option<Value> {
-    reject_global_or_unknown_scope(params, true)
 }
 
 #[cfg(target_os = "macos")]
@@ -802,6 +545,33 @@ mod tests {
         Ok(router)
     }
 
+    #[test]
+    fn readonly_search_validates_identity_and_suppresses_recall_writes() -> T3Result<()> {
+        let dir = TestDir::new("ro-search")?;
+        let router = router(&dir)?;
+        let root = dir.0.join("repo");
+        fs::create_dir_all(&root)?;
+        let saved=router.dispatch("memory:save",json!({"projectRoot":root,"title":"回滚","content":"project memory","module":"pitfalls"}),false);
+        assert_eq!(saved["ok"], true, "{saved}");
+        let request = json!({"projectRoot":root,"id":saved["item"]["id"],"query":"回滚","trackHits":true,"trackRead":true});
+        for _ in 0..2 {
+            let found = router.dispatch("memory:readonly_search", request.clone(), false);
+            assert_eq!(found["ok"], true, "{found}");
+            assert_eq!(found["items"][0]["hitCount"], 0);
+        }
+        for invalid in [
+            json!({}),
+            json!({"projectRoot":root,"projectSlug":"wrong"}),
+            json!({"projectRoot":root,"scope":"global"}),
+        ] {
+            assert_eq!(
+                router.dispatch("memory:readonly_search", invalid, false)["ok"],
+                false
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn project_link_idempotence_and_no_symlink_escape() -> T3Result<()> {
@@ -988,6 +758,34 @@ mod tests {
         assert_eq!(untouched["vectorStats"]["indexed"], 0);
         assert_eq!(untouched["vectorStats"]["stale"], 1);
         assert_eq!(untouched["vectorStats"]["pending"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn engineering_routes_review_and_export_only_bound_rows() -> T3Result<()> {
+        let dir = TestDir::new("engineering")?;
+        let router = router(&dir)?;
+        let a = dir.0.join("orders");
+        let b = dir.0.join("other");
+        fs::create_dir_all(&a)?;
+        fs::create_dir_all(&b)?;
+        let save=router.dispatch("memory:save",json!({"projectRoot":a,"title":"Order input","content":"Check order number","subsystem":"orders"}),false);
+        assert_eq!(save["ok"], true, "{save}");
+        let id = &save["item"]["id"];
+        let export =
+            |root: &Path| router.dispatch("memory:exportSpec", json!({"projectRoot":root}), false);
+        assert_eq!(export(&a)["records"], json!([]));
+        let review = |root: &Path| {
+            router.dispatch(
+                "memory:candidateReview",
+                json!({"projectRoot":root,"action":"approve","id":id}),
+                false,
+            )
+        };
+        assert_eq!(review(&b)["ok"], false);
+        assert_eq!(review(&a)["ok"], true);
+        assert_eq!(export(&a)["records"][0]["id"], *id);
+        assert_eq!(export(&b)["records"], json!([]));
         Ok(())
     }
 }

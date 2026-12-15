@@ -9,7 +9,8 @@ use super::types::{BoundProject, PendingProjection, RollbackResponse};
 use crate::anti_pollution::is_auto_evolve_protected;
 use crate::schema::{
     delete_record_by_id_scoped, delete_vector, get_scoped_record_by_id, inspect_record_ownership,
-    is_global_identifier, parse_scope_strict, put_vector_if_current, sqlite_err, upsert_record,
+    is_global_identifier, parse_scope_strict, put_vector_if_current, run_in_immediate_tx,
+    sqlite_err, upsert_record,
 };
 use crate::time::now_iso;
 use rusqlite::TransactionBehavior;
@@ -123,6 +124,9 @@ impl MemoryVault {
                 else {
                     return Ok(Err(format!("memory not found: {id}")));
                 };
+                if !crate::schema::engineering::active_verified(&tx, id)? {
+                    return Ok(Err("review candidate or history first".into()));
+                }
                 if req.reject_protected_rollback == Some(true) && is_auto_evolve_protected(&current)
                 {
                     return Ok(Err("protected memory requires a human edit".to_owned()));
@@ -241,6 +245,7 @@ impl MemoryVault {
         let id = req.id.trim();
         if id.is_empty() {
             return Ok(DeleteResponse {
+                markdown_pending: false,
                 ok: false,
                 deleted: None,
                 error: Some("id required".to_owned()),
@@ -251,20 +256,16 @@ impl MemoryVault {
         let _ = self.sync_under_lock(bound)?;
 
         let db = self.lock_db()?;
-        db.conn()
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(sqlite_err)?;
-
-        let tx_res = (|| -> T3Result<Option<PendingProjection>> {
+        let projection = run_in_immediate_tx(db.conn(), |conn| {
             bound.identity.verify_unchanged()?;
             let _owners = assert_project_rows_bound(
-                db.conn(),
+                conn,
                 &bound.slug,
                 &bound.worktree_id,
                 &bound.canonical_root,
             )?;
 
-            if let Some(own) = inspect_record_ownership(db.conn(), id)? {
+            if let Some(own) = inspect_record_ownership(conn, id)? {
                 if is_global_identifier(&own.project_slug)
                     || own
                         .memory_scope
@@ -288,14 +289,12 @@ impl MemoryVault {
                 return Ok(None);
             }
 
-            let Some(row) =
-                get_scoped_record_by_id(db.conn(), id, &bound.slug, &bound.worktree_id)?
+            let Some(row) = get_scoped_record_by_id(conn, id, &bound.slug, &bound.worktree_id)?
             else {
                 return Ok(None);
             };
 
-            let deleted =
-                delete_record_by_id_scoped(db.conn(), id, &bound.slug, &bound.worktree_id)?;
+            let deleted = delete_record_by_id_scoped(conn, id, &bound.slug, &bound.worktree_id)?;
             if !deleted {
                 return Ok(None);
             }
@@ -313,27 +312,16 @@ impl MemoryVault {
                 deleted_worktree_hints: wid_hints,
                 updated_at: now_iso(),
             };
-            Self::record_pending_projection_in_tx(db.conn(), &projection)?;
+            Self::record_pending_projection_in_tx(conn, &projection)?;
             Ok(Some(projection))
-        })();
-
-        let projection = match tx_res {
-            Ok(Some(proj)) => {
-                db.conn().execute_batch("COMMIT").map_err(sqlite_err)?;
-                proj
-            }
-            Ok(None) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
-                return Ok(DeleteResponse {
-                    ok: true,
-                    deleted: Some(false),
-                    error: None,
-                });
-            }
-            Err(err) => {
-                let _ = db.conn().execute_batch("ROLLBACK");
-                return Err(err);
-            }
+        })?;
+        let Some(projection) = projection else {
+            return Ok(DeleteResponse {
+                markdown_pending: false,
+                ok: true,
+                deleted: Some(false),
+                error: None,
+            });
         };
 
         // Remove from VectorIndex ONLY AFTER SQLite COMMIT succeeded!
@@ -341,12 +329,16 @@ impl MemoryVault {
             idx.remove(id);
         }
 
-        self.publish_projection_after_commit(db.conn(), &projection)?;
+        let warning = self
+            .publish_projection_after_commit(db.conn(), &projection)
+            .err()
+            .map(|err| err.to_string());
 
         Ok(DeleteResponse {
+            markdown_pending: warning.is_some(),
             ok: true,
             deleted: Some(true),
-            error: None,
+            error: warning,
         })
     }
 }

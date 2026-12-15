@@ -1,7 +1,7 @@
 //! Chunked conditional vector reindexing for [`MemoryVault`].
 
-use super::helpers::{assert_project_rows_bound, embedding_text, needs_reindex};
-use super::queries::load_visible_records_ordered;
+use super::helpers::{assert_project_rows_bound, embedding_text, vector_model_clause};
+use super::queries::build_filter_clause;
 use super::types::{BoundProject, ReindexRequest, ReindexResponse};
 use super::{MemoryVault, REINDEX_BATCH_SIZE};
 use crate::embed_client::EmbedHealth;
@@ -11,8 +11,10 @@ use crate::schema::{
 use crate::time::now_iso;
 use rusqlite::{OptionalExtension, params};
 use std::time::Instant;
-use t3_core::{T3Result, VerifiedProjectIdentity, content_hash_for};
-use t3_protocol::memory::MemoryScope;
+use t3_core::{
+    FlockGuard, T3Error, T3Result, VerifiedProjectIdentity, content_hash_for, sha256_hex,
+};
+use t3_protocol::memory::{MemoryScope, ScopeFilter};
 
 impl MemoryVault {
     /// Reindexes missing or stale vectors for the bound project in chunks of 16,
@@ -54,14 +56,41 @@ impl MemoryVault {
         wait_for_reindex: bool,
     ) -> T3Result<ReindexResponse> {
         self.require_writable()?;
+        let busy = || ReindexResponse {
+            ok: true,
+            queued: 0,
+            indexed: 0,
+            failed_count: 0,
+            degraded: false,
+            already_reindexing: true,
+            model_id: req
+                .target_model_id
+                .clone()
+                .unwrap_or_else(|| self.default_embed_model_id.clone()),
+            error: None,
+        };
         let _guard = if wait_for_reindex {
-            Some(
-                self.reindexing
-                    .lock()
-                    .map_err(|_| t3_core::T3Error::Other("reindex lock poisoned".into()))?,
-            )
+            self.reindexing
+                .lock()
+                .map_err(|_| T3Error::Other("reindex lock poisoned".into()))?
         } else {
-            self.reindexing.try_lock().ok()
+            match self.reindexing.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(busy()),
+                Err(_) => return Err(T3Error::Other("reindex lock poisoned".into())),
+            }
+        };
+        // Serialize overlapping shared rows across all worktrees and processes.
+        // Only this dedicated lease spans HTTP, never a SQLite or vault write lock.
+        let path = format!("_state/reindex-{}.lock", sha256_hex(bound.slug.as_bytes()));
+        let _lease = if wait_for_reindex {
+            FlockGuard::lock_exclusive_in_guard(&self.vault_guard, path)?
+        } else {
+            match FlockGuard::try_lock_exclusive_in_guard(&self.vault_guard, path) {
+                Ok(lock) => lock,
+                Err(T3Error::LockBusy { .. }) => return Ok(busy()),
+                Err(err) => return Err(err),
+            }
         };
         bound.identity.verify_unchanged()?;
         // Always refresh cached health on explicit reindex / model switch.
@@ -86,23 +115,11 @@ impl MemoryVault {
             .unwrap_or_else(|| self.default_embed_model_id.clone());
         let active_dim = health.dim;
 
-        if _guard.is_none() {
-            return Ok(ReindexResponse {
-                ok: true,
-                queued: 0,
-                indexed: 0,
-                failed_count: 0,
-                degraded: false,
-                already_reindexing: true,
-                model_id: target_model_id,
-                error: None,
-            });
-        }
-
         struct ReindexCandidate {
             id: String,
             content_hash: String,
             embed_text: String,
+            owner: String,
         }
 
         let to_embed: Vec<ReindexCandidate> = {
@@ -117,35 +134,39 @@ impl MemoryVault {
             if owners.is_empty() {
                 Vec::new()
             } else {
-                let rows = load_visible_records_ordered(
-                    db.conn(),
-                    &bound.slug,
-                    &bound.worktree_id,
+                let (visible, mut args) = build_filter_clause(
+                    super::queries::Visibility::for_db(db.conn(), false, false)?,
+                    "m",
+                    bound,
                     &owners,
-                    "updated_at DESC, id ASC",
-                )?;
-                let mut stmt = db
-                    .conn()
-                    .prepare_cached("SELECT model_id, dim FROM memory_vectors WHERE id = ?1")
-                    .map_err(sqlite_err)?;
-                let mut needed = Vec::new();
-                for rec in rows {
-                    let cur: Option<(String, i64)> = stmt
-                        .query_row(params![rec.id], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()
-                        .map_err(sqlite_err)?;
-                    if needs_reindex(cur.as_ref(), &target_model_id, active_dim) {
-                        let ch = rec
-                            .content_hash
-                            .unwrap_or_else(|| content_hash_for(&rec.content));
-                        needed.push(ReindexCandidate {
-                            id: rec.id,
-                            content_hash: ch,
-                            embed_text: embedding_text(&rec.title, &rec.content),
-                        });
-                    }
-                }
-                needed
+                    ScopeFilter::Auto,
+                    None,
+                    None,
+                );
+                let current = vector_model_clause(&target_model_id, active_dim, &mut args);
+                let sql = format!(
+                    "SELECT m.id, m.content_hash, m.title, m.content, m.project_root FROM memories m
+                     LEFT JOIN memory_vectors v ON v.id = m.id
+                     WHERE {visible} AND (v.id IS NULL OR NOT ({current}))
+                     ORDER BY m.updated_at DESC, m.id"
+                );
+                db.conn()
+                    .prepare_cached(&sql)
+                    .map_err(sqlite_err)?
+                    .query_map(rusqlite::params_from_iter(args), |row| {
+                        let content: String = row.get(3)?;
+                        Ok(ReindexCandidate {
+                            id: row.get(0)?,
+                            content_hash: row
+                                .get::<_, Option<String>>(1)?
+                                .unwrap_or_else(|| content_hash_for(&content)),
+                            embed_text: embedding_text(&row.get::<_, String>(2)?, &content),
+                            owner: row.get(4)?,
+                        })
+                    })
+                    .map_err(sqlite_err)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(sqlite_err)?
             }
         };
 
@@ -190,16 +211,12 @@ impl MemoryVault {
             let mut committed_updates: Vec<(String, MemoryScope, String, Vec<f32>)> =
                 Vec::with_capacity(chunk.len());
 
-            db.conn()
-                .execute_batch("BEGIN IMMEDIATE")
-                .map_err(sqlite_err)?;
-            let tx_res = (|| -> T3Result<()> {
-                let mut check_stmt = db
-                    .conn()
+            run_in_immediate_tx(db.conn(), |conn| {
+                let mut check_stmt = conn
                     .prepare_cached(
                         "SELECT project_slug, content_hash, title, content, memory_scope, worktree_id
                          FROM memories
-                         WHERE id = ?1
+                         WHERE id = ?1 AND project_root = ?2
                            AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')",
                     )
                     .map_err(sqlite_err)?;
@@ -207,7 +224,7 @@ impl MemoryVault {
                 for (cand, vec) in chunk.iter().zip(batch.vectors) {
                     let live: Option<(String, String, String, String, Option<String>, String)> =
                         check_stmt
-                            .query_row(params![cand.id], |r| {
+                            .query_row(params![cand.id, cand.owner], |r| {
                                 Ok((
                                     r.get(0)?,
                                     r.get(1)?,
@@ -241,21 +258,18 @@ impl MemoryVault {
                     let Ok(live_scope) = parse_scope_strict(live_scope_raw.as_deref()) else {
                         continue;
                     };
-                    put_vector(db.conn(), &cand.id, &batch_model, &vec, &ts)?;
+                    if live_scope == MemoryScope::Worktree && live_wid != bound.worktree_id {
+                        continue;
+                    }
+                    if !put_vector(conn, &cand.id, &batch_model, &vec, &ts)? {
+                        failed_count += 1;
+                        first_error.get_or_insert_with(|| "invalid embedding vector".to_owned());
+                        continue;
+                    }
                     committed_updates.push((cand.id.clone(), live_scope, live_wid, vec));
                 }
                 Ok(())
-            })();
-
-            match tx_res {
-                Ok(()) => {
-                    db.conn().execute_batch("COMMIT").map_err(sqlite_err)?;
-                }
-                Err(err) => {
-                    let _ = db.conn().execute_batch("ROLLBACK");
-                    return Err(err);
-                }
-            }
+            })?;
 
             // Update VectorIndex ONLY AFTER SQLite COMMIT succeeded!
             if let Ok(mut idx) = self.vector_index.write() {

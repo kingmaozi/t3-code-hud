@@ -140,10 +140,23 @@ pub fn write_memory_access(hub_dir: &Path, enabled: bool) -> T3Result<MemoryAcce
 
     let guard = SafePathGuard::new(hub_dir)?;
     let _lock = FlockGuard::lock_exclusive_in_guard(&guard, Path::new(MEMORY_ACCESS_LOCK))?;
-    let payload = json!({
+    let mut payload = json!({
         "version": MEMORY_ACCESS_VERSION,
         "enabled": enabled,
     });
+    // The ordinary access toggle must neither grant transcript access nor
+    // erase a locally maintained per-project registration.
+    if let Ok(bytes) = guard.read_regular_limited(MEMORY_ACCESS_FILE, 65536)
+        && let Ok(existing) = serde_json::from_slice::<Value>(&bytes)
+        && existing["version"] == MEMORY_ACCESS_VERSION
+        && existing["enabled"].is_boolean()
+    {
+        for field in ["transcriptSearchEnabled", "transcriptSessions"] {
+            if let Some(v) = existing.get(field) {
+                payload[field] = v.clone();
+            }
+        }
+    }
     let mut encoded = serde_json::to_vec_pretty(&payload)
         .map_err(|e| T3Error::Protocol(format!("serialize memory-access.json failed: {e}")))?;
     encoded.push(b'\n');
@@ -422,39 +435,39 @@ impl MemoryAccessManager {
         apply_writes: bool,
         ownership: Option<&MagpieOwnership>,
     ) -> ProviderAccessStatus {
-        if let Some(pre_status) = &target.preset_status {
-            return ProviderAccessStatus {
-                instance_id: target.instance_id.clone(),
-                display_name: target.display_name.clone(),
-                driver: target.driver.clone(),
-                host: target.host.clone().unwrap_or_else(|| "unknown".to_owned()),
-                status: pre_status.clone(),
-                reason: target
+        let report = |status: &str,
+                      reason: String,
+                      file: Option<String>,
+                      custom_config_dir: bool| ProviderAccessStatus {
+            instance_id: target.instance_id.clone(),
+            display_name: target.display_name.clone(),
+            driver: target.driver.clone(),
+            host: target.host.as_deref().unwrap_or("unknown").to_owned(),
+            status: status.to_owned(),
+            reason,
+            file,
+            runtime: "unverified".to_owned(),
+            custom_config_dir,
+        };
+        if let Some(status) = &target.preset_status {
+            return report(
+                status,
+                target
                     .preset_reason
-                    .clone()
-                    .unwrap_or_else(|| "provider_invalid".to_owned()),
-                file: None,
-                runtime: "unverified".to_owned(),
-                custom_config_dir: false,
-            };
+                    .as_deref()
+                    .unwrap_or("provider_invalid")
+                    .to_owned(),
+                None,
+                false,
+            );
         }
-
         let Some(host) = target.host.as_deref() else {
-            return ProviderAccessStatus {
-                instance_id: target.instance_id.clone(),
-                display_name: target.display_name.clone(),
-                driver: target.driver.clone(),
-                host: "unknown".to_owned(),
-                status: "pending".to_owned(),
-                reason: if target.driver.is_empty() {
-                    "driver_missing".to_owned()
-                } else {
-                    "unsupported_driver".to_owned()
-                },
-                file: None,
-                runtime: "unverified".to_owned(),
-                custom_config_dir: false,
+            let reason = if target.driver.is_empty() {
+                "driver_missing"
+            } else {
+                "unsupported_driver"
             };
+            return report("pending", reason.to_owned(), None, false);
         };
 
         // Ownership controls writes independently of whether the native entry works.
@@ -469,21 +482,15 @@ impl MemoryAccessManager {
             inspect_only,
         ) {
             Ok(r) => r,
-            Err((status, reason, file, custom_dir)) => {
-                return ProviderAccessStatus {
-                    instance_id: target.instance_id.clone(),
-                    display_name: target.display_name.clone(),
-                    driver: target.driver.clone(),
-                    host: host.to_owned(),
-                    status: status.to_owned(),
-                    reason: reason.to_owned(),
-                    file: file.map(|p| p.to_string_lossy().into_owned()),
-                    runtime: "unverified".to_owned(),
-                    custom_config_dir: custom_dir,
-                };
+            Err((status, reason, file, custom)) => {
+                return report(
+                    status,
+                    reason.to_owned(),
+                    file.map(|p| p.to_string_lossy().into_owned()),
+                    custom,
+                );
             }
         };
-
         let file_str = resolved.config_path.to_string_lossy().into_owned();
         let (status, reason) = match resolved.kind {
             TargetKind::Standard(format) => {
@@ -531,17 +538,7 @@ impl MemoryAccessManager {
             (status, reason)
         };
 
-        ProviderAccessStatus {
-            instance_id: target.instance_id.clone(),
-            display_name: target.display_name.clone(),
-            driver: target.driver.clone(),
-            host: host.to_owned(),
-            status: status.to_owned(),
-            reason,
-            file: Some(file_str),
-            runtime: "unverified".to_owned(),
-            custom_config_dir: resolved.custom_config_dir,
-        }
+        report(status, reason, Some(file_str), resolved.custom_config_dir)
     }
 }
 

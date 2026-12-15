@@ -8,7 +8,7 @@ repository.workspace = true
 description = "T3 Hub Memory Vault storage and search engine (Phase 0 skeleton)."
 
 [dependencies]
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["pointer"] }
 serde.workspace = true
 serde_json.workspace = true
 t3-core.workspace = true

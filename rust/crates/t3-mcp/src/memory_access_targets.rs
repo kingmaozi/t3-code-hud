@@ -46,11 +46,7 @@ pub(crate) fn resolve_driver_host(
     cfg: &Map<String, Value>,
 ) -> Option<String> {
     match driver.trim().to_ascii_lowercase().as_str() {
-        "codex" => Some("codex".to_owned()),
-        "muse" => Some("muse".to_owned()),
-        "antigravity" => Some("antigravity".to_owned()),
-        "opencode" => Some("opencode".to_owned()),
-        "devin" => Some("devin".to_owned()),
+        host @ ("codex" | "muse" | "antigravity" | "opencode" | "devin") => Some(host.to_owned()),
         "claudeagent" | "claude" => Some("claude".to_owned()),
         "acpregistry" => {
             let agent_id = cfg
@@ -321,37 +317,40 @@ pub(crate) fn resolve_host_target(
             let process_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
             resolve_claude_home(home_dir, target, process_dir.as_deref())
         }
-        "muse" => {
-            let muse_dir = config_home.join("muse");
-            if !dir_exists_no_symlink(&muse_dir) {
+        "muse" | "devin" | "opencode" => {
+            let dir = config_home.join(host);
+            let (file, kind) = match host {
+                "muse" => (
+                    "settings.json",
+                    TargetKind::Standard(HostConfigFormat::Json),
+                ),
+                "devin" => (
+                    "mcp_config.json",
+                    TargetKind::Standard(HostConfigFormat::Json),
+                ),
+                _ => ("opencode.json", TargetKind::OpenCodeJson),
+            };
+            let config_path = dir.join(file);
+            if host == "opencode" && !config_path.exists() && dir.join("opencode.jsonc").exists() {
+                return Err((
+                    "pending",
+                    "opencode_jsonc_manual",
+                    Some(dir.join("opencode.jsonc")),
+                    false,
+                ));
+            }
+            if !dir_exists_no_symlink(&dir) {
                 return Err((
                     "pending",
                     "target_directory_missing",
-                    Some(muse_dir.join("settings.json")),
+                    Some(config_path),
                     false,
                 ));
             }
             Ok(ResolvedTarget {
-                anchor_dir: muse_dir.clone(),
-                config_path: muse_dir.join("settings.json"),
-                kind: TargetKind::Standard(HostConfigFormat::Json),
-                custom_config_dir: false,
-            })
-        }
-        "devin" => {
-            let devin_dir = config_home.join("devin");
-            if !dir_exists_no_symlink(&devin_dir) {
-                return Err((
-                    "pending",
-                    "target_directory_missing",
-                    Some(devin_dir.join("mcp_config.json")),
-                    false,
-                ));
-            }
-            Ok(ResolvedTarget {
-                anchor_dir: devin_dir.clone(),
-                config_path: devin_dir.join("mcp_config.json"),
-                kind: TargetKind::Standard(HostConfigFormat::Json),
+                anchor_dir: dir,
+                config_path,
+                kind,
                 custom_config_dir: false,
             })
         }
@@ -389,28 +388,6 @@ pub(crate) fn resolve_host_target(
                 anchor_dir: cfg_dir.clone(),
                 config_path: cfg_dir.join("mcp_config.json"),
                 kind: TargetKind::Standard(HostConfigFormat::Json),
-                custom_config_dir: false,
-            })
-        }
-        "opencode" => {
-            let oc_dir = config_home.join("opencode");
-            let json_file = oc_dir.join("opencode.json");
-            let jsonc_file = oc_dir.join("opencode.jsonc");
-            if !json_file.exists() && jsonc_file.exists() {
-                return Err(("pending", "opencode_jsonc_manual", Some(jsonc_file), false));
-            }
-            if !dir_exists_no_symlink(&oc_dir) {
-                return Err((
-                    "pending",
-                    "target_directory_missing",
-                    Some(json_file),
-                    false,
-                ));
-            }
-            Ok(ResolvedTarget {
-                anchor_dir: oc_dir,
-                config_path: json_file,
-                kind: TargetKind::OpenCodeJson,
                 custom_config_dir: false,
             })
         }

@@ -33,14 +33,7 @@ pub struct FormattedMicroIndex {
     pub recent_ids: Vec<String>,
 }
 
-/// Returns `true` if `record` carries a `pinned` or `core` tag (case-insensitive).
-#[must_use]
-pub fn is_pinned_or_core(record: &MemoryRecord) -> bool {
-    record.tags.iter().any(|tag| {
-        let low = tag.trim().to_ascii_lowercase();
-        low == "pinned" || low == "core"
-    })
-}
+pub use t3_protocol::memory::is_pinned_or_core;
 
 /// Returns `true` if `record` is protected from automatic evolution, merge, or consolidation.
 #[must_use]
@@ -496,20 +489,21 @@ fn split_clauses(text: &str) -> Vec<String> {
     clauses
 }
 
-struct PolarClause {
+pub(crate) struct PolarClause {
     polarity: i8,
     action_tokens: HashSet<String>,
 }
 
-fn extract_clauses_with_polarity(text: &str) -> Vec<PolarClause> {
+pub(crate) fn extract_clauses_with_polarity(text: &str) -> Vec<PolarClause> {
     split_clauses(text)
         .into_iter()
         .map(|clause| {
             let neg = has_neg_polarity(&clause);
             let pos = has_pos_polarity(&clause);
-            let polarity = if neg && !pos {
+            // The verb in “不允许开启” is still governed by the negation.
+            let polarity = if neg {
                 -1
-            } else if pos && !neg {
+            } else if pos {
                 1
             } else {
                 0
@@ -531,6 +525,10 @@ pub fn has_polarity_flip(a: &str, b: &str) -> bool {
     let clauses_a = extract_clauses_with_polarity(a);
     let clauses_b = extract_clauses_with_polarity(b);
 
+    polarity_conflicts(&clauses_a, &clauses_b)
+}
+
+pub(crate) fn polarity_conflicts(clauses_a: &[PolarClause], clauses_b: &[PolarClause]) -> bool {
     let check_directional = |src: &[PolarClause], dst: &[PolarClause]| -> bool {
         for ca in src {
             if ca.action_tokens.is_empty() {
@@ -540,6 +538,18 @@ pub fn has_polarity_flip(a: &str, b: &str) -> bool {
             let mut best_score = 0.0_f64;
             for cb in dst {
                 if cb.action_tokens.is_empty() {
+                    continue;
+                }
+                // Sharing just one noun (e.g. "T3") does not identify the
+                // same action when both clauses contain other tokens.
+                if ca.action_tokens.len() > 1
+                    && cb.action_tokens.len() > 1
+                    && ca
+                        .action_tokens
+                        .intersection(&cb.action_tokens)
+                        .nth(1)
+                        .is_none()
+                {
                     continue;
                 }
                 let score = jaccard(&ca.action_tokens, &cb.action_tokens);
@@ -566,25 +576,7 @@ pub fn has_polarity_flip(a: &str, b: &str) -> bool {
         false
     };
 
-    if check_directional(&clauses_a, &clauses_b) || check_directional(&clauses_b, &clauses_a) {
-        return true;
-    }
-
-    let la = a.to_lowercase();
-    let lb = b.to_lowercase();
-    let neg_a = has_neg_polarity(&la);
-    let neg_b = has_neg_polarity(&lb);
-    if neg_a != neg_b {
-        return true;
-    }
-    if neg_a && neg_b {
-        let pos_a = has_pos_polarity(&la);
-        let pos_b = has_pos_polarity(&lb);
-        if pos_a != pos_b {
-            return true;
-        }
-    }
-    false
+    check_directional(clauses_a, clauses_b) || check_directional(clauses_b, clauses_a)
 }
 
 /// Extracts deduplicated `[[target]]` wiki-style cross-links from `text`.
@@ -709,76 +701,36 @@ pub fn analyze_memory_links(records: &[MemoryRecord]) -> LinkAnalysis {
     }
 }
 
-#[inline]
-fn is_code_anchor_prev_disallowed(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | ':' | '-')
-}
-
-#[inline]
-fn is_code_anchor_seg_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
-}
-
-/// Extracts relative repository code-anchor paths (`src/...`, `bin/...`, `docs/...`,
-/// `tests/...`, `rust/...`) from memory text.
-///
-/// Mirrors `extractCodeAnchors` in `src/memory-vault.cjs`.
+/// Extract relative code paths as whole tokens, never suffixes of absolute
+/// paths, traversal attempts or URLs. SafePathGuard validates them at use.
 #[must_use]
 pub fn extract_code_anchors(text: &str) -> Vec<String> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    const PREFIXES: &[&str] = &["src/", "bin/", "docs/", "tests/", "rust/"];
     let mut found = Vec::new();
     let mut seen = HashSet::new();
-
-    let mut idx = 0;
-    while idx < text.len() {
-        let rest = &text[idx..];
-        let matched_prefix = PREFIXES.iter().copied().find(|p| rest.starts_with(p));
-        if let Some(prefix) = matched_prefix {
-            let prev_ok = if idx == 0 {
-                true
-            } else {
-                text[..idx]
-                    .chars()
-                    .next_back()
-                    .is_none_or(|c| !is_code_anchor_prev_disallowed(c))
-            };
-            if prev_ok {
-                let mut end = idx + prefix.len();
-                let tail = &text[end..];
-                let mut seg_len = 0usize;
-                for (off, ch) in tail.char_indices() {
-                    if is_code_anchor_seg_char(ch) {
-                        seg_len += 1;
-                        end = idx + prefix.len() + off + ch.len_utf8();
-                    } else if ch == '/' && seg_len > 0 {
-                        seg_len = 0;
-                        end = idx + prefix.len() + off + 1;
-                    } else {
-                        break;
-                    }
-                }
-                let raw = text[idx..end].trim_end_matches('.');
-                if !raw.is_empty() && !raw.ends_with('/') {
-                    let parts: Vec<&str> = raw.split('/').collect();
-                    let valid = parts.len() >= 2
-                        && parts
-                            .iter()
-                            .all(|p| !p.is_empty() && *p != "." && *p != "..");
-                    if valid && seen.insert(raw.to_owned()) {
-                        found.push(raw.to_owned());
-                    }
-                }
-                idx = end.max(idx + prefix.len());
-                continue;
-            }
+    for token in text.split(|c: char| {
+        c.is_whitespace() || "：，。！？；、（）【】‘’“”()[]{}<>\"',;".contains(c) || c == '`'
+    }) {
+        let path = token.trim_end_matches(['.', ':']);
+        let path = path
+            .rsplit_once(':')
+            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            .map_or(path, |(path, _)| path);
+        if !path.contains('/') || path.starts_with('~') || path.contains("://") {
+            continue;
         }
-        let step = rest.chars().next().map_or(1, char::len_utf8);
-        idx += step;
+        if path.split('/').any(|seg| {
+            seg.is_empty()
+                || matches!(seg, "." | "..")
+                || !seg
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        }) {
+            continue;
+        }
+        if seen.insert(path) {
+            found.push(path.to_owned());
+        }
     }
-
     found
 }
 
@@ -1064,6 +1016,7 @@ mod tests {
             last_recalled_at: None,
             supersedes_id: None,
             history: Vec::new(),
+            spec: Default::default(),
             score: None,
         }
     }
@@ -1094,6 +1047,15 @@ mod tests {
             "Use TcpStream instead of curl for local embeddings"
         ));
 
+        assert!(!has_polarity_flip(
+            "禁止重启 T3",
+            "禁止重启 T3，可以查看日志和监控"
+        ));
+        assert!(!has_polarity_flip("禁止重启 T3", "可以查看日志和监控"));
+        assert!(!has_polarity_flip(
+            "禁止重启 T3",
+            "禁止重启 T3，可以查 T3 日志"
+        ));
         // Same polarity MUST NOT false-positive:
         assert!(!has_polarity_flip(
             "严禁重启 T3，必须使用热更新",
@@ -1146,6 +1108,23 @@ mod tests {
         assert_eq!(analysis.broken_links[0].from_id, "mem_1");
         assert_eq!(analysis.broken_links[0].target, "Missing Note");
         assert_eq!(analysis.isolated_count, 1);
+    }
+
+    #[test]
+    fn arbitrary_anchor_directories_never_match_url_or_absolute_suffixes() {
+        assert_eq!(
+            extract_code_anchors(
+                "scripts/a.mjs, plugins/x/y.js hud-ui/src/a.ts:42 packages/foo/bar.rs \
+            ../scripts/b.js /tmp/src/a.ts http://example.com/plugins/y.js \
+            a/../src/a.ts C:/src/a.ts a//src/b.js file:///tmp/src/x.ts ~/src/foo.ts"
+            ),
+            [
+                "scripts/a.mjs",
+                "plugins/x/y.js",
+                "hud-ui/src/a.ts",
+                "packages/foo/bar.rs"
+            ]
+        );
     }
 
     #[test]

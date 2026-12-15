@@ -228,6 +228,27 @@ fn combine_checks(
     }
 }
 
+fn check_paths(
+    home: Option<&Path>,
+    project: Option<&Path>,
+    globals: &[&str],
+    local: &[&str],
+    parser: fn(&str) -> Result<bool, ()>,
+) -> Vec<FileCheck> {
+    let mut checks: Vec<_> = globals
+        .iter()
+        .map(|p| read_at_checked(home, p, "", parser))
+        .collect();
+    if project.is_some() {
+        checks.extend(
+            local
+                .iter()
+                .map(|p| read_at_checked(project, p, "project:", parser)),
+        );
+    }
+    checks
+}
+
 fn inspect_agent_mcp(id: &str, home_root: Option<&Path>, project: Option<&Path>) -> Value {
     if id == "t3" {
         return status_obj(
@@ -244,28 +265,14 @@ fn inspect_agent_mcp(id: &str, home_root: Option<&Path>, project: Option<&Path>)
     } else {
         parse_json_memory_mcp
     };
-    let globals: &[&str] = match id {
-        "codex" => &[".codex/config.toml"],
-        "muse" => &[".config/muse/settings.json"],
-        "claude" => &[".claude/mcp.json", ".claude.json"],
-        "pi" => &[".pi/agent/mcp.json"],
-        _ => &[],
+    let (globals, local): (&[&str], &[&str]) = match id {
+        "codex" => (&[".codex/config.toml"], &[".codex/config.toml"]),
+        "muse" => (&[".config/muse/settings.json"], &[]),
+        "claude" => (&[".claude/mcp.json", ".claude.json"], &[".mcp.json"]),
+        "pi" => (&[".pi/agent/mcp.json"], &[".pi/agent/mcp.json"]),
+        _ => (&[], &[]),
     };
-    let projects: &[&str] = match id {
-        "codex" => &[".codex/config.toml"],
-        "claude" => &[".mcp.json"],
-        "pi" => &[".pi/agent/mcp.json"],
-        _ => &[],
-    };
-    let mut checks = Vec::new();
-    for rel in globals {
-        checks.push(read_at_checked(home_root, rel, "", parser));
-    }
-    if project.is_some() {
-        for rel in projects {
-            checks.push(read_at_checked(project, rel, "project:", parser));
-        }
-    }
+    let checks = check_paths(home_root, project, globals, local, parser);
     combine_checks(
         checks,
         "找到指向 T3 Hub 的记忆 MCP 配置",
@@ -359,33 +366,13 @@ fn inspect_agy_mcp(home_root: Option<&Path>) -> Value {
 }
 
 fn inspect_agent_skill(id: &str, home_root: Option<&Path>, project: Option<&Path>) -> Value {
-    let mut checks = Vec::new();
     let shared = ".agents/skills/powercontext-memory/SKILL.md";
-    if id == "claude" {
-        checks.push(read_at_checked(
-            home_root,
-            ".claude/skills/powercontext-memory/SKILL.md",
-            "",
-            parse_memory_skill,
-        ));
-    }
-    checks.push(read_at_checked(home_root, shared, "", parse_memory_skill));
-    if let Some(proj) = project {
-        if id == "claude" {
-            checks.push(read_at_checked(
-                Some(proj),
-                ".claude/skills/powercontext-memory/SKILL.md",
-                "project:",
-                parse_memory_skill,
-            ));
-        }
-        checks.push(read_at_checked(
-            Some(proj),
-            shared,
-            "project:",
-            parse_memory_skill,
-        ));
-    }
+    let paths: &[&str] = if id == "claude" {
+        &[".claude/skills/powercontext-memory/SKILL.md", shared]
+    } else {
+        &[shared]
+    };
+    let checks = check_paths(home_root, project, paths, paths, parse_memory_skill);
     combine_checks(
         checks,
         "找到 powercontext-memory 技能入口",
@@ -407,20 +394,13 @@ fn inspect_agent_hook(id: &str, home_root: Option<&Path>, project: Option<&Path>
     } else {
         (".claude/settings.json", ".claude/settings.local.json")
     };
-    let mut checks = vec![read_at_checked(
+    let checks = check_paths(
         home_root,
-        global_rel,
-        "",
+        project,
+        &[global_rel],
+        &[proj_rel],
         parse_memory_hook,
-    )];
-    if project.is_some() {
-        checks.push(read_at_checked(
-            project,
-            proj_rel,
-            "project:",
-            parse_memory_hook,
-        ));
-    }
+    );
     combine_checks(
         checks,
         "找到 memory-stop-guard 记忆 Hook 配置",

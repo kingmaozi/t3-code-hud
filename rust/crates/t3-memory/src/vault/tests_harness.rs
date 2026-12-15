@@ -145,6 +145,7 @@ pub(super) fn base_save(project_root: &Path, title: &str, content: &str) -> Save
         record_history: None,
         reject_protected_supersedes: None,
         conflict_guard: None,
+        spec: Default::default(),
         auto_evolve: None,
     }
 }

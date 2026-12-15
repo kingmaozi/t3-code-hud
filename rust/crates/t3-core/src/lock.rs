@@ -9,6 +9,28 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
+/// Check a lock owner without spawning a process. Uncertain owners remain protected.
+#[must_use]
+pub fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = i32::try_from(pid) else {
+            return true;
+        };
+        if pid <= 0 {
+            return true;
+        }
+        // SAFETY: positive PID selects a single process and signal 0 only probes existence.
+        (unsafe { libc::kill(pid, 0) } == 0)
+            || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
 /// Lock sharing mode for [`FlockGuard`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockMode {

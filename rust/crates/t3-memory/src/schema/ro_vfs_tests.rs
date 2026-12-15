@@ -1,4 +1,4 @@
-use super::*;
+use super::{Path, T3Error, ro_vfs::*};
 use crate::schema::{VaultDb, get_meta, put_meta};
 use rusqlite::{Connection, OpenFlags};
 use std::fs;

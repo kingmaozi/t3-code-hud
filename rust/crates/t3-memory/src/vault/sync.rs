@@ -53,6 +53,10 @@ impl MemoryVault {
 
         let encoded = serde_json::to_string(&merged)
             .map_err(|e| T3Error::Other(format!("failed to encode pending projection: {e}")))?;
+        conn.execute("INSERT INTO outbox(scope_key,payload_json,updated_at)
+            SELECT scope_key,?2,?3 FROM scopes WHERE project_slug=?1 AND worktree_id IN ('',?4)
+            ON CONFLICT(scope_key) DO UPDATE SET payload_json=excluded.payload_json,updated_at=excluded.updated_at",
+            rusqlite::params![merged.slug,encoded,merged.updated_at,merged.worktree_id]).map_err(crate::schema::sqlite_err)?;
         put_meta(conn, &key, &encoded)
     }
 
@@ -86,10 +90,20 @@ impl MemoryVault {
             &proj.deleted_worktree_hints,
         )?;
         self.sync_project_index_file_under_lock(conn, &proj.slug, &canonical_root)?;
+        self.project_map(conn, &proj.slug, &canonical_root, "")?;
+        for wid in std::iter::once(&proj.worktree_id)
+            .chain(&proj.deleted_worktree_hints)
+            .filter(|s| !s.is_empty())
+        {
+            self.project_map(conn, &proj.slug, &canonical_root, wid)?;
+        }
         self.touch_project_meta(&proj.slug, &proj.updated_at)?;
 
         let key = format!("{PENDING_PROJECTION_PREFIX}{}", proj.slug);
-        run_in_immediate_tx(conn, |conn| delete_meta(conn, &key))?;
+        run_in_immediate_tx(conn, |conn| {
+            conn.execute("DELETE FROM outbox WHERE scope_key IN (SELECT scope_key FROM scopes WHERE project_slug=?1)",[&proj.slug]).map_err(crate::schema::sqlite_err)?;
+            delete_meta(conn, &key)
+        })?;
         Ok(())
     }
 
@@ -105,6 +119,11 @@ impl MemoryVault {
         let proj: PendingProjection = serde_json::from_str(&raw).map_err(|e| {
             T3Error::Other(format!("corrupt pending projection outbox for {slug}: {e}"))
         })?;
+        if proj.slug != slug {
+            return Err(T3Error::Other(
+                "pending projection slug mismatch".to_owned(),
+            ));
+        }
         self.flush_pending_projection_under_lock(conn, &proj)?;
         Ok(true)
     }
@@ -120,11 +139,13 @@ impl MemoryVault {
         let _locks = self.acquire_write_locks()?;
         let db = self.lock_db()?;
         let fresh_entries = list_meta_by_prefix(db.conn(), PENDING_PROJECTION_PREFIX)?;
-        for (_key, raw) in fresh_entries {
-            let proj: PendingProjection = serde_json::from_str(&raw).map_err(|e| {
-                T3Error::Other(format!("corrupt pending projection outbox entry: {e}"))
-            })?;
-            self.flush_pending_projection_under_lock(db.conn(), &proj)?;
+        for (key, _) in fresh_entries {
+            if let Some(slug) = key.strip_prefix(PENDING_PROJECTION_PREFIX)
+                && let Err(err) = self.flush_pending_projection_for_slug_under_lock(db.conn(), slug)
+            {
+                // Leave the failed outbox entry intact for a later retry.
+                eprintln!("t3-memory: pending Markdown recovery failed for {slug}: {err}");
+            }
         }
         Ok(())
     }
@@ -136,6 +157,11 @@ impl MemoryVault {
     ) -> T3Result<()> {
         self.flush_pending_projection_under_lock(conn, proj)
             .map_err(|err| {
+                let _ = conn.execute(
+                    "UPDATE outbox SET retry_count=retry_count+1,last_error='projection failed'
+                    WHERE scope_key IN (SELECT scope_key FROM scopes WHERE project_slug=?1)",
+                    [&proj.slug],
+                );
                 T3Error::Other(format!(
                     "sqlite committed, markdown pending publication for {}: {err}",
                     proj.slug
@@ -258,8 +284,27 @@ impl MemoryVault {
                 &bound.slug,
                 &bound.canonical_root_str,
                 &bound.worktree_id,
-            )?;
+            )
+            .inspect_err(|e| {
+                if let T3Error::Other(msg) = e
+                    && msg.starts_with("unsafe Markdown import")
+                {
+                    let _ = self.vault_guard.atomic_write_0600(
+                        super::candidate_audit::import_path(bound),
+                        msg.as_bytes(),
+                    );
+                }
+            })?;
             if stats.synced {
+                self.project_map(db.conn(), &bound.slug, &bound.canonical_root, "")?;
+                if !bound.worktree_id.is_empty() {
+                    self.project_map(
+                        db.conn(),
+                        &bound.slug,
+                        &bound.canonical_root,
+                        &bound.worktree_id,
+                    )?;
+                }
                 self.sync_project_index_file_under_lock(
                     db.conn(),
                     &bound.slug,

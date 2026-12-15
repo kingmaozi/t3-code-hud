@@ -17,7 +17,7 @@
 //! - `t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]`
 //! - `t3-hub status [--socket <path>] [--run-dir <path>]`
 //! - `t3-hub protocol <export-ts|export-schema> [--out <path> | --check <path>]`
-//! - `t3-hub bench [--count 1000] [--dim 768]`
+//! - `t3-hub bench [--suite memory-v2] [--count 1000] [--dim 768]`
 
 mod adapter;
 mod bench;
@@ -44,6 +44,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 use t3_control::{BridgeInfo, SUPPORTS_MANUAL_PROBE_GATE};
@@ -128,7 +129,7 @@ fn print_help() {
     );
     println!("  t3-hub memory rpc [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]");
     println!(
-        "  t3-hub memory <search|save|consolidate|overview|health|vector-stats|delete|rollback> [--vault <dir> | --vault-dir <dir>] [--embed-url <url>] [options]"
+        "  t3-hub memory <search|save|consolidate|export-spec|candidate-review|overview|health|vector-stats|delete|rollback> [--vault <dir> | --vault-dir <dir>] [--embed-url <url>] [options]"
     );
     println!(
         "  t3-hub memory setup [--hub-dir <dir>] [--home <dir>] [--t3-userdata-dir <dir>] [--json]"
@@ -151,7 +152,7 @@ fn print_help() {
     );
     println!("  t3-hub status [--socket <path>] [--run-dir <path>]");
     println!("  t3-hub protocol <export-ts|export-schema> [--out <path> | --check <path>]");
-    println!("  t3-hub bench [--count 1000] [--dim 768]");
+    println!("  t3-hub bench [--suite memory-v2] [--count 1000] [--dim 768]");
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -680,15 +681,8 @@ fn run_mcp_cmd(args: &[String]) -> ExitCode {
             default_vault_dir()
         }
     });
-    let vault = match open_vault(Some(&resolved_vault), embed_url.as_deref(), false) {
-        Ok(v) => Arc::new(v),
-        Err(err) => {
-            eprintln!("t3-hub mcp: failed to open memory vault: {err}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let resolution = resolve_mcp_binding(project_root.as_deref(), vault.vault_dir());
+    let resolution = resolve_mcp_binding(project_root.as_deref(), &resolved_vault);
+    let adapter = VaultMemoryAdapter::lazy(resolved_vault, embed_url);
     let bound_root_str = resolution
         .identity
         .as_ref()
@@ -696,16 +690,13 @@ fn run_mcp_cmd(args: &[String]) -> ExitCode {
     let plan_backend = LocalPlanBackend::new(hub_dir.join("task-plans"), bound_root_str);
     let skill_backend = LocalSkillBackend::new(hub_dir.clone());
 
-    let mut server = McpServer::new(
-        resolution.identity,
-        Box::new(VaultMemoryAdapter::new(vault)),
-    )
-    .with_binding_meta(resolution.source, resolution.reason)
-    .with_hub_dir(hub_dir)
-    .with_plan_backend(Box::new(plan_backend))
-    .with_skill_backend(Box::new(skill_backend))
-    .with_memory_only(memory_only)
-    .with_server_info("t3-hub", env!("CARGO_PKG_VERSION"));
+    let mut server = McpServer::new(resolution.identity, Box::new(adapter))
+        .with_binding_meta(resolution.source, resolution.reason)
+        .with_hub_dir(hub_dir)
+        .with_plan_backend(Box::new(plan_backend))
+        .with_skill_backend(Box::new(skill_backend))
+        .with_memory_only(memory_only)
+        .with_server_info("t3-hub", env!("CARGO_PKG_VERSION"));
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -781,7 +772,13 @@ fn run_hook_dispatch(args: &[String]) -> ExitCode {
             home_dir.as_deref(),
         );
     } else {
-        run_hook_cli(kind, vault_dir.as_deref(), state_dir.as_deref());
+        run_hook_cli(
+            kind,
+            vault_dir.as_deref(),
+            state_dir.as_deref(),
+            hub_dir.as_deref(),
+            home_dir.as_deref(),
+        );
     }
     ExitCode::SUCCESS
 }
@@ -789,7 +786,7 @@ fn run_hook_dispatch(args: &[String]) -> ExitCode {
 fn run_memory_cmd(args: &[String]) -> ExitCode {
     let Some(subcmd) = args.first().map(String::as_str) else {
         eprintln!(
-            "t3-hub memory: missing subcommand (expected rpc|search|save|consolidate|overview|health|vector-stats|delete|rollback|setup|access)"
+            "t3-hub memory: missing subcommand (expected rpc|search|save|consolidate|export-spec|candidate-review|overview|health|vector-stats|delete|rollback|setup|access)"
         );
         return ExitCode::from(2);
     };
@@ -1112,12 +1109,20 @@ fn run_status_cmd(args: &[String]) -> ExitCode {
 }
 
 fn run_bench_cmd(args: &[String]) -> ExitCode {
+    let mut memory_v2 = false;
     let mut count: usize = 1000;
     let mut dim: usize = 768;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--suite" => match next_arg(args, &mut i, "--suite") {
+                Ok(raw) if raw == "memory-v2" => memory_v2 = true,
+                _ => {
+                    eprintln!("t3-hub bench: expected --suite memory-v2");
+                    return ExitCode::from(2);
+                }
+            },
             "--count" => match next_arg(args, &mut i, "--count") {
                 Ok(raw) => match raw.parse::<usize>() {
                     Ok(v) => count = v,
@@ -1145,7 +1150,7 @@ fn run_bench_cmd(args: &[String]) -> ExitCode {
                 }
             },
             "--help" | "-h" => {
-                println!("Usage: t3-hub bench [--count 1000] [--dim 768]");
+                println!("Usage: t3-hub bench [--suite memory-v2] [--count 1000] [--dim 768]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -1156,7 +1161,12 @@ fn run_bench_cmd(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    match bench::run_bench(count, dim) {
+    let report = if memory_v2 {
+        bench::run_memory_v2(count, dim)
+    } else {
+        bench::run_bench(count, dim)
+    };
+    match report {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(text) => {
                 println!("{text}");
@@ -1229,7 +1239,7 @@ mod tests {
             ))
             .with_skill_backend(Box::new(LocalSkillBackend::new(hub_dir)));
 
-        // tools/list returns 8 tools
+        // tools/list returns 11 tools
         let list_resp = server
             .handle_raw_value(&json!({
                 "jsonrpc": "2.0",
@@ -1244,7 +1254,7 @@ mod tests {
             .and_then(|r| r.get("tools"))
             .and_then(Value::as_array)
             .ok_or("missing tools array")?;
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 11);
 
         // memory_status
         let status_resp = server
@@ -1589,6 +1599,8 @@ mod tests {
             b"{bad json",
             Some(&missing_vault),
             Some(&missing_state),
+            None,
+            None,
         );
         assert_eq!(noop, t3_protocol::hook::HookInjectOutput::silent_noop());
         assert!(

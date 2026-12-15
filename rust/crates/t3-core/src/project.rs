@@ -120,7 +120,7 @@ pub fn infer_scope_from_kind_and_tags(kind: &str, tags: &[String]) -> &'static s
     }
     if tags
         .iter()
-        .any(|t| matches!(t.to_ascii_lowercase().as_str(), "wip" | "worktree"))
+        .any(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "wip" | "worktree"))
     {
         return "worktree";
     }
@@ -159,13 +159,44 @@ pub fn normalize_space(input: &str) -> String {
 /// Computes lowercase hex SHA-256 of arbitrary bytes.
 #[must_use]
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+    digest_hex(&Sha256::digest(bytes))
+}
+
+fn digest_hex(digest: &[u8]) -> String {
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
         use std::fmt::Write;
         let _ = write!(&mut hex, "{b:02x}");
     }
     hex
+}
+
+/// Compute SHA-256 over a stream without allocating a buffer the size of the file.
+pub fn sha256_reader(reader: impl io::Read) -> io::Result<String> {
+    Ok(sha256_counted(reader)?.1)
+}
+
+pub const STREAM_HASH_BUF_SIZE: usize = 64 * 1024;
+
+/// Count bytes actually read from the verified handle, even if the file changes size.
+pub fn sha256_counted(mut reader: impl io::Read) -> io::Result<(u64, String)> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0_u8; STREAM_HASH_BUF_SIZE];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total
+                    .checked_add(n as u64)
+                    .ok_or_else(|| io::Error::other("file size overflow"))?;
+                hash.update(&buffer[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((total, digest_hex(&hash.finalize())))
 }
 
 /// Computes the canonical content hash (`sha256(normalize_space(content))`).

@@ -5,11 +5,9 @@ use super::types::BoundProject;
 use super::{MAX_META_BYTES, MemoryVault};
 use crate::anti_pollution::{DEFAULT_MICRO_INDEX_MAX_CHARS, format_project_micro_index};
 use crate::markdown::{ALL_MODULES, module_file_for, project_dir_for, record_file_sync_state};
-use crate::schema::{
-    MEMORY_SELECT_COLS, is_global_identifier, row_to_record, slug_has_rows, sqlite_err,
-};
+use crate::schema::{is_global_identifier, slug_has_rows};
 use crate::time::now_iso;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::{Map, Value};
 use std::fs;
 use std::path::Path;
@@ -330,21 +328,14 @@ impl MemoryVault {
             ));
         }
 
-        let sql = format!(
-            "SELECT {MEMORY_SELECT_COLS} FROM memories
-             WHERE project_slug = ?1
-               AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')
-               AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = '')
-             ORDER BY updated_at DESC, id ASC
-             LIMIT 100"
-        );
-        let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
-        let iter = stmt
-            .query_map(params![slug], row_to_record)
-            .map_err(sqlite_err)?;
+        let rows = super::queries::query_index_rows(
+            conn,
+            "project_slug = ? AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = '')",
+            vec![slug.to_owned().into()],
+            100,
+        )?;
         let mut clean_items = Vec::new();
-        for row in iter {
-            let rec = row.map_err(sqlite_err)?;
+        for rec in rows {
             if !row_project_matches(rec.project_root.as_deref(), canonical_root) {
                 continue;
             }

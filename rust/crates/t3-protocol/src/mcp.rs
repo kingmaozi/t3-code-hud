@@ -35,14 +35,20 @@ pub const TOOL_PLAN_UPDATE: &str = "plan_update";
 /// Read a registered skill definition.
 pub const TOOL_SKILL_READ: &str = "skill_read";
 
+pub const TOOL_MEMORY_EXPORT_SPEC: &str = "memory_export_spec";
+pub const TOOL_MEMORY_CANDIDATE_REVIEW: &str = "memory_candidate_review";
+pub const TOOL_MEMORY_TRANSCRIPT_SEARCH: &str = "memory_transcript_search";
 /// Complete list of active T3 Hub MCP tool names.
-pub const ACTIVE_TOOL_NAMES: [&str; 8] = [
+pub const ACTIVE_TOOL_NAMES: [&str; 11] = [
     TOOL_MEMORY_STATUS,
     TOOL_MEMORY_SEARCH,
     TOOL_MEMORY_READ,
     TOOL_MEMORY_WRITE,
     TOOL_MEMORY_CONSOLIDATE,
     TOOL_MEMORY_ROLLBACK,
+    TOOL_MEMORY_EXPORT_SPEC,
+    TOOL_MEMORY_CANDIDATE_REVIEW,
+    TOOL_MEMORY_TRANSCRIPT_SEARCH,
     TOOL_PLAN_UPDATE,
     TOOL_SKILL_READ,
 ];
@@ -268,6 +274,9 @@ mod tests {
                 "memory_write",
                 "memory_consolidate",
                 "memory_rollback",
+                "memory_export_spec",
+                "memory_candidate_review",
+                "memory_transcript_search",
                 "plan_update",
                 "skill_read",
             ]

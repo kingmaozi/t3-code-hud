@@ -2,15 +2,13 @@
 
 use super::MAX_HISTORY_REVISIONS;
 use super::types::{BoundProject, RollbackResponse, SaveDetailedResponse};
-use crate::anti_pollution::{extract_memory_links, jaccard, lexical_tokens};
+use crate::anti_pollution::extract_memory_links;
 use crate::schema::{RecordOwnership, is_global_identifier, parse_scope_strict, sqlite_err};
 use crate::time::generate_revision_id;
-use crate::vector_index::{
-    LEGACY_GEMMA_ALIASES, LEGACY_GEMMA_DIM, LEGACY_GEMMA_MODEL_ID, cosine_similarity,
-};
+use crate::vector_index::{LEGACY_GEMMA_ALIASES, LEGACY_GEMMA_DIM, LEGACY_GEMMA_MODEL_ID};
 use rusqlite::{Connection, params};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -133,6 +131,76 @@ pub(super) fn referenced_memory_ids_from_records(records: &[MemoryRecord]) -> Ha
     referenced
 }
 
+/// Private rows from other worktrees never cross the SQL boundary. Only link
+/// targets may protect a shared record, never a private record in this checkout.
+pub(super) fn project_references(
+    conn: &Connection,
+    bound: &BoundProject,
+    visible: &[MemoryRecord],
+) -> T3Result<HashSet<String>> {
+    let mut refs = referenced_memory_ids_from_records(visible);
+    if crate::schema::engineering::available(conn)? {
+        // Never merge away an explicit dependency or its source.
+        let mut q=conn.prepare_cached("SELECT r.id FROM records r JOIN scopes s ON r.scope_key=s.scope_key
+            WHERE s.project_slug=?1 AND s.worktree_id IN ('',?2)
+            AND EXISTS(SELECT 1 FROM edges WHERE (dst_id=r.id OR src_id=r.id) AND valid_until IS NULL)").map_err(sqlite_err)?;
+        for id in q
+            .query_map(params![bound.slug, bound.worktree_id], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(sqlite_err)?
+        {
+            refs.insert(id.map_err(sqlite_err)?);
+        }
+    }
+    if !visible.iter().any(|r| r.scope == MemoryScope::Shared) {
+        return Ok(refs);
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "WITH RECURSIVE other AS (
+            SELECT project_root, title, content, supersedes_id FROM memories
+            WHERE project_slug = ?1 AND memory_scope = 'worktree' AND worktree_id <> ?2
+        ), links(root, tail, after_open) AS (
+            SELECT project_root, title || char(10) || content, 0 FROM other
+            WHERE instr(title, '[[') OR instr(content, '[[')
+            UNION ALL
+            SELECT root, substr(tail, instr(tail, '[[') + 2), 1 FROM links WHERE instr(tail, '[[')
+        ), targets(root, target) AS (
+            SELECT root, substr(tail, 1, instr(tail, ']]') - 1)
+            FROM links WHERE after_open AND instr(tail, ']]') BETWEEN 2 AND 201
+        )
+        SELECT root, target FROM targets
+        WHERE NOT instr(target, '[') AND NOT instr(target, ']') AND NOT instr(target, char(10))
+        UNION SELECT project_root, supersedes_id FROM other WHERE supersedes_id IS NOT NULL",
+        )
+        .map_err(sqlite_err)?;
+    let mut rows = stmt
+        .query(params![bound.slug, bound.worktree_id])
+        .map_err(sqlite_err)?;
+    let mut targets = HashSet::new();
+    while let Some(row) = rows.next().map_err(sqlite_err)? {
+        let root: Option<String> = row.get(0).map_err(sqlite_err)?;
+        if !row_project_matches(root.as_deref(), &bound.canonical_root) {
+            continue;
+        }
+        let target: String = row.get(1).map_err(sqlite_err)?;
+        let target = target.trim();
+        if let Some(id) = target.strip_prefix('#') {
+            targets.insert(id.trim().to_owned());
+        }
+        targets.insert(target.to_owned());
+    }
+    for r in visible {
+        if r.scope == MemoryScope::Shared
+            && (targets.contains(r.id.trim()) || targets.contains(r.title.trim()))
+        {
+            refs.insert(r.id.clone());
+        }
+    }
+    Ok(refs)
+}
+
 pub(super) fn is_recent_file(path: &Path, window: Duration) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
@@ -146,31 +214,7 @@ pub(super) fn is_recent_file(path: &Path, window: Duration) -> bool {
     }
 }
 
-#[cfg(unix)]
-pub(super) fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return true;
-    }
-    // Only invoked in the rare cross-runtime case where `_state/dream-tx.lock`
-    // contains a non-empty Node JSON owner with a different PID.
-    // Mirrors `memory-vault.cjs:1063`: EPERM means alive, only ESRCH ("no such process") means dead.
-    match std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-    {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-            !stderr.contains("no such process")
-        }
-        Err(_) => true,
-    }
-}
-
-#[cfg(not(unix))]
-pub(super) fn pid_is_alive(_pid: u32) -> bool {
-    true
-}
+pub(super) use t3_core::lock::pid_is_alive;
 
 pub(super) fn embedding_text(title: &str, content: &str) -> String {
     let combined = format!("{title}\n{content}");
@@ -223,54 +267,29 @@ pub(super) fn is_same_topic(cosine: Option<f64>, title_sim: f64, lexical_sim: f6
 }
 
 pub(super) fn model_compatible(stored_model: &str, active_model: &str, dim: usize) -> bool {
-    if active_model == LEGACY_GEMMA_MODEL_ID {
-        return LEGACY_GEMMA_ALIASES.contains(&stored_model) && dim == LEGACY_GEMMA_DIM;
-    }
     stored_model == active_model
+        || (active_model == LEGACY_GEMMA_MODEL_ID
+            && dim == LEGACY_GEMMA_DIM
+            && LEGACY_GEMMA_ALIASES.contains(&stored_model))
 }
 
-pub(super) fn needs_reindex(
-    current: Option<&(String, i64)>,
-    active_model_id: &str,
-    active_dim: Option<usize>,
-) -> bool {
-    let Some((v_model, v_dim)) = current else {
-        return true;
-    };
-    let Ok(dim_usize) = usize::try_from(*v_dim) else {
-        return true;
-    };
-    if active_model_id == LEGACY_GEMMA_MODEL_ID {
-        return !(LEGACY_GEMMA_ALIASES.contains(&v_model.as_str())
-            && dim_usize == LEGACY_GEMMA_DIM);
+/// Shared SQL fingerprint predicate for stats and reindex candidates.
+/// Keep aliases restricted to the known 768-dimensional legacy Gemma model.
+pub(super) fn vector_model_clause(
+    model: &str,
+    dim: Option<usize>,
+    values: &mut Vec<rusqlite::types::Value>,
+) -> &'static str {
+    if model == LEGACY_GEMMA_MODEL_ID && dim.is_none_or(|d| d == LEGACY_GEMMA_DIM) {
+        return "v.model_id IN ('mlx-community/embeddinggemma-2-8bit','local','powercontext-legacy') AND v.dim = 768";
     }
-    if v_model != active_model_id {
-        return true;
+    values.push(model.to_owned().into());
+    if let Some(d) = dim.filter(|d| *d > 0) {
+        values.push(i64::try_from(d).unwrap_or(0).into());
+        "v.model_id = ? AND v.dim = ?"
+    } else {
+        "v.model_id = ?"
     }
-    if let Some(expected_dim) = active_dim
-        && expected_dim > 0
-        && dim_usize != expected_dim
-    {
-        return true;
-    }
-    false
-}
-
-pub(super) fn compute_pair_similarity(
-    a: &MemoryRecord,
-    b: &MemoryRecord,
-    vectors: &HashMap<String, Vec<f32>>,
-) -> (Option<f64>, f64, f64) {
-    let cos = match (vectors.get(&a.id), vectors.get(&b.id)) {
-        (Some(va), Some(vb)) if va.len() == vb.len() => cosine_similarity(va, vb),
-        _ => None,
-    };
-    let title_sim = jaccard(&lexical_tokens(&a.title), &lexical_tokens(&b.title));
-    let lexical_sim = jaccard(
-        &lexical_tokens(&format!("{} {}", a.title, a.content)),
-        &lexical_tokens(&format!("{} {}", b.title, b.content)),
-    );
-    (cos, title_sim, lexical_sim)
 }
 
 pub(super) fn project_meta_matches_root(meta: Option<&Value>, canonical_root: &Path) -> bool {

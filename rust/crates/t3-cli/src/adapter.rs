@@ -3,6 +3,7 @@
 
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Map, Value, json};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -20,7 +21,8 @@ use t3_memory::{
     MicroIndexRequest, NoopEmbedProvider, SaveOptions, VaultConfig,
 };
 use t3_protocol::memory::{
-    RollbackRequest, RollbackResponse, SaveRequest, SearchRequest, SearchResponse,
+    RollbackRequest, RollbackResponse, SaveRequest, SearchDetailedResponse, SearchRequest,
+    SearchResponse,
 };
 
 const SKILL_READ_MAX_BYTES: u64 = 64 * 1024;
@@ -812,14 +814,47 @@ fn query_t3_projection(
 
 /// Adapter bridging [`MemoryVault`] to the object-safe [`MemoryBackend`] trait of `t3-mcp`.
 pub struct VaultMemoryAdapter {
-    vault: Arc<MemoryVault>,
+    vault: OnceCell<Arc<MemoryVault>>,
+    dir: PathBuf,
+    embed_url: Option<String>,
 }
 
 impl VaultMemoryAdapter {
-    /// Creates a new adapter wrapping a shared [`MemoryVault`].
-    #[must_use]
     pub fn new(vault: Arc<MemoryVault>) -> Self {
-        Self { vault }
+        Self {
+            dir: vault.vault_dir().to_owned(),
+            vault: OnceCell::from(vault),
+            embed_url: None,
+        }
+    }
+
+    pub fn lazy(dir: PathBuf, embed_url: Option<String>) -> Self {
+        Self {
+            vault: OnceCell::new(),
+            dir,
+            embed_url,
+        }
+    }
+
+    // Called only after the server has checked live access and pinned identity.
+    fn vault(&self) -> T3Result<&MemoryVault> {
+        if self.vault.get().is_none() {
+            let vault = open_vault(Some(&self.dir), self.embed_url.as_deref(), false)?;
+            let _ = self.vault.set(Arc::new(vault));
+        }
+        self.vault
+            .get()
+            .map(Arc::as_ref)
+            .ok_or_else(|| T3Error::Other("vault initialization failed".into()))
+    }
+
+    fn search_error(err: T3Error) -> SearchResponse {
+        SearchResponse {
+            ok: false,
+            project_slug: None,
+            items: Vec::new(),
+            error: Some(err.to_string()),
+        }
     }
 }
 
@@ -829,56 +864,58 @@ impl MemoryBackend for VaultMemoryAdapter {
         let canonical = identity.canonical_project_path();
         let wt = identity.worktree();
         let slug = identity.canonical_slug();
-        let db_exists = self.vault.vault_dir().join("index.sqlite").is_file();
+        let db_exists = self.dir.join("index.sqlite").try_exists()?;
+        let indexed = if db_exists {
+            self.vault()?.indexed_vector_count_for_identity(identity)?
+        } else {
+            0
+        };
 
         Ok(json!({
             "ok": true,
             "state": "enabled",
             "vaultAvailable": db_exists,
-            "vaultDir": self.vault.vault_dir().to_string_lossy(),
+            "vaultDir": self.dir.to_string_lossy(),
             "projectSlug": slug,
             "canonicalProjectRoot": canonical.to_string_lossy(),
             "isLinkedWorktree": wt.is_linked_worktree,
             "worktreeId": wt.worktree_id,
             "branchName": wt.branch_name,
-            "indexedVectors": self.vault.indexed_vector_count(),
+            "indexedVectors": indexed,
         }))
     }
 
     fn search(&self, identity: &VerifiedProjectIdentity, req: &SearchRequest) -> SearchResponse {
-        let res = if self.vault.is_read_only() {
-            self.vault.search_readonly_with_identity(identity, req)
-        } else {
-            self.vault
-                .search_detailed_with_identity(identity, req)
-                .map(|d| d.response)
-        };
-        match res {
-            Ok(resp) => resp,
-            Err(err) => SearchResponse {
-                ok: false,
-                project_slug: None,
-                items: Vec::new(),
-                error: Some(err.to_string()),
-            },
-        }
+        self.vault()
+            .and_then(|v| v.search_with_identity(identity, req))
+            .unwrap_or_else(Self::search_error)
+    }
+
+    fn search_detailed(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &SearchRequest,
+    ) -> SearchDetailedResponse {
+        self.vault()
+            .and_then(|v| v.search_detailed_with_identity(identity, req))
+            .unwrap_or_else(|err| SearchDetailedResponse {
+                response: Self::search_error(err),
+                drift_warnings: Default::default(),
+            })
+    }
+
+    fn session_start(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &SearchRequest,
+    ) -> SearchResponse {
+        self.vault()
+            .and_then(|v| v.session_start_with_identity(identity, req.limit.unwrap_or(20) as usize))
+            .unwrap_or_else(Self::search_error)
     }
 
     fn read(&self, identity: &VerifiedProjectIdentity, req: &SearchRequest) -> SearchResponse {
-        let res = if self.vault.is_read_only() {
-            self.vault.search_readonly_with_identity(identity, req)
-        } else {
-            self.vault.search_with_identity(identity, req)
-        };
-        match res {
-            Ok(resp) => resp,
-            Err(err) => SearchResponse {
-                ok: false,
-                project_slug: None,
-                items: Vec::new(),
-                error: Some(err.to_string()),
-            },
-        }
+        self.search(identity, req)
     }
 
     fn write(&self, identity: &VerifiedProjectIdentity, req: &SaveRequest) -> T3Result<Value> {
@@ -886,18 +923,32 @@ impl MemoryBackend for VaultMemoryAdapter {
             auto_evolve: req.auto_evolve.unwrap_or(true),
         };
         let detailed = self
-            .vault
+            .vault()?
             .save_detailed_with_identity(identity, req, options)?;
         serde_json::to_value(detailed)
             .map_err(|err| T3Error::Protocol(format!("failed to serialize save response: {err}")))
     }
 
+    fn export_spec(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &t3_protocol::memory::ExportSpecRequest,
+    ) -> T3Result<Value> {
+        self.vault()?.export_spec_with_identity(identity, req)
+    }
+    fn candidate_review(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &t3_protocol::memory::CandidateReviewRequest,
+    ) -> T3Result<Value> {
+        self.vault()?.candidate_review_with_identity(identity, req)
+    }
     fn consolidate(
         &self,
         identity: &VerifiedProjectIdentity,
         req: &ConsolidateRequest,
     ) -> T3Result<Value> {
-        let resp = self.vault.consolidate_with_identity(identity, req)?;
+        let resp = self.vault()?.consolidate_with_identity(identity, req)?;
         serde_json::to_value(resp)
             .map_err(|err| T3Error::Protocol(format!("failed to serialize consolidate: {err}")))
     }
@@ -907,7 +958,10 @@ impl MemoryBackend for VaultMemoryAdapter {
         identity: &VerifiedProjectIdentity,
         req: &RollbackRequest,
     ) -> RollbackResponse {
-        match self.vault.rollback_with_identity(identity, req) {
+        match self
+            .vault()
+            .and_then(|v| v.rollback_with_identity(identity, req))
+        {
             Ok(resp) => resp,
             Err(err) => RollbackResponse {
                 ok: false,
@@ -921,8 +975,12 @@ impl MemoryBackend for VaultMemoryAdapter {
     }
 
     fn micro_index(&self, identity: &VerifiedProjectIdentity) -> Option<String> {
+        if !self.dir.join("index.sqlite").is_file() {
+            return None;
+        }
         let resp = self
-            .vault
+            .vault()
+            .ok()?
             .build_micro_index_with_identity(
                 identity,
                 &MicroIndexRequest {

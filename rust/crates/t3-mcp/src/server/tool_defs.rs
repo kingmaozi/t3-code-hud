@@ -3,11 +3,12 @@
 use serde_json::{Value, json};
 use t3_core::{T3Error, T3Result};
 use t3_protocol::mcp::{
-    CallToolResult, TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK,
-    TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
+    CallToolResult, TOOL_MEMORY_CANDIDATE_REVIEW, TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC,
+    TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK, TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS,
+    TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
     ToolContent, ToolDefinition,
 };
-use t3_protocol::memory::{MemoryScope, ScopeFilter, SearchResponse};
+use t3_protocol::memory::{MemoryScope, ScopeFilter, SearchDetailedResponse};
 
 /// Default bounded memory search limit.
 pub const DEFAULT_MEMORY_LIMIT: u32 = 6;
@@ -32,6 +33,9 @@ pub fn is_allowed_in_memory_only(name: &str) -> bool {
             | TOOL_MEMORY_WRITE
             | TOOL_MEMORY_CONSOLIDATE
             | TOOL_MEMORY_ROLLBACK
+            | TOOL_MEMORY_EXPORT_SPEC
+            | TOOL_MEMORY_CANDIDATE_REVIEW
+            | TOOL_MEMORY_TRANSCRIPT_SEARCH
             | TOOL_PLAN_UPDATE
     )
 }
@@ -63,29 +67,15 @@ pub fn agent_write_scope(
     kind: Option<&str>,
     tags: &[String],
 ) -> MemoryScope {
-    if let Some(scope) = explicit {
-        return scope;
-    }
-    let kind_is_worktree = kind.is_some_and(|k| {
-        matches!(
-            k.trim().to_ascii_lowercase().as_str(),
-            "progress" | "wip" | "scratch"
-        )
-    });
-    if kind_is_worktree {
-        return MemoryScope::Worktree;
-    }
-    let tag_is_worktree = tags
-        .iter()
-        .any(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "wip" | "worktree"));
-    if tag_is_worktree {
-        MemoryScope::Worktree
-    } else {
-        MemoryScope::Shared
-    }
+    explicit.unwrap_or_else(|| {
+        match t3_core::infer_scope_from_kind_and_tags(kind.unwrap_or_default(), tags) {
+            "worktree" => MemoryScope::Worktree,
+            _ => MemoryScope::Shared,
+        }
+    })
 }
 
-/// Returns the 8 concise, complete MCP tool definitions served by `tools/list`.
+/// Returns the concise, complete MCP tool definitions served by `tools/list`.
 #[must_use]
 pub fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
@@ -99,7 +89,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: TOOL_MEMORY_SEARCH.to_owned(),
-            description: "Search bound project memories (projectRoot from memory_status; no global).".to_owned(),
+            description: "Search bound project memories (projectRoot from memory_status; no global). For truncated items, call memory_read with the ID for full text.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -107,6 +97,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "module": { "type": "string", "enum": ["all", "constraints", "architecture", "pitfalls", "topics"] },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6 },
                     "scope": { "type": "string", "enum": ["shared", "worktree"] },
+                    "includeHistory":{"type":"boolean"},"includeCandidates":{"type":"boolean"},
                     "scopeFilter": { "type": "string", "enum": ["auto", "shared", "worktree", "all"] },
                     "projectRoot": { "type": "string" }
                 },
@@ -122,6 +113,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "id": { "type": "string" },
                     "module": { "type": "string" },
                     "scope": { "type": "string", "enum": ["shared", "worktree"] },
+                    "includeHistory":{"type":"boolean"},"includeCandidates":{"type":"boolean"},
                     "scopeFilter": { "type": "string", "enum": ["auto", "shared", "worktree", "all"] },
                     "projectRoot": { "type": "string" }
                 },
@@ -143,6 +135,13 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "id": { "type": "string" },
                     "supersedesId": { "type": "string" },
                     "autoEvolve": { "type": "boolean" },
+                    "recordType":{"enum":["contract","regression","decision"]},
+                    "lifecycleState":{"enum":["active","superseded","retired"]},
+                    "evidenceState":{"enum":["verified","drifted","unverified"]},
+                    "vaultTier":{"enum":["verified","candidate"]},
+                    "subsystem":{"type":"string"},"payload":{"type":"object"},
+                    "anchors":{"type":"array","items":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"symbol":{"type":"string"},"testRef":{"type":"string"},"commit":{"type":"string"},"contentSha":{"type":"string"}}}},
+                    "edges":{"type":"array","items":{"type":"object","required":["dstId","relType"],"properties":{"dstId":{"type":"string"},"relType":{"enum":["depends_on","supersedes","contradicts","references","subsystem_link"]}}}},
                     "conflictGuard": { "type": "boolean" },
                     "scope": { "type": "string", "enum": ["shared", "worktree"] },
                     "projectRoot": { "type": "string" }
@@ -180,6 +179,21 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["id", "projectRoot"]
             }),
+        },
+        ToolDefinition {
+            name:TOOL_MEMORY_EXPORT_SPEC.into(),description:"Export active subsystem specifications, dependency components, test oracles and coverage gaps.".into(),
+            input_schema:json!({"type":"object","additionalProperties":false,"required":["projectRoot"],"properties":{
+                "projectRoot":{"type":"string"},"subsystem":{"type":"string"},"includeTransitive":{"type":"boolean"},"maxDepth":{"type":"integer","minimum":0,"maximum":255},"includeCandidates":{"type":"boolean"}}}),
+        },
+        ToolDefinition {
+            name:TOOL_MEMORY_CANDIDATE_REVIEW.into(),description:"List candidates, audit evidence, or approve/reject one unprotected candidate by id.".into(),
+            input_schema:json!({"type":"object","additionalProperties":false,"required":["projectRoot","action"],"properties":{
+                "projectRoot":{"type":"string"},"action":{"enum":["list","approve","reject","audit"]},"id":{"type":"string"}}}),
+        },
+        ToolDefinition {
+            name:TOOL_MEMORY_TRANSCRIPT_SEARCH.into(),description:"Search locally authorized project transcript excerpts. Disabled by default.".into(),
+            input_schema:json!({"type":"object","additionalProperties":false,"required":["projectRoot","query"],"properties":{
+                "projectRoot":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20}}}),
         },
         ToolDefinition {
             name: TOOL_PLAN_UPDATE.to_owned(),
@@ -387,16 +401,18 @@ pub(super) fn parse_limit_value(val: Option<&Value>) -> u32 {
     }
 }
 
-pub(super) fn compact_search_response(mut resp: SearchResponse) -> SearchResponse {
-    for item in &mut resp.items {
+pub(super) fn compact_search_response(mut result: SearchDetailedResponse) -> Value {
+    let mut truncated = Vec::new();
+    for (i, item) in result.response.items.iter_mut().enumerate() {
         item.history.clear();
-        if item.content.chars().count() > SEARCH_CONTENT_MAX_CHARS {
-            item.content = item
-                .content
-                .chars()
-                .take(SEARCH_CONTENT_MAX_CHARS)
-                .collect();
+        if let Some((end, _)) = item.content.char_indices().nth(SEARCH_CONTENT_MAX_CHARS) {
+            item.content.truncate(end);
+            truncated.push(i);
         }
     }
-    resp
+    let mut payload = json!(result);
+    for i in truncated {
+        payload["items"][i]["truncated"] = Value::Bool(true);
+    }
+    payload
 }

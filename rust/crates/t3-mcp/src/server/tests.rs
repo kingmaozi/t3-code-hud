@@ -206,6 +206,7 @@ pub(super) fn sample_record(id: &str, content: &str) -> MemoryRecord {
             agent: "neon".to_owned(),
             reason: Some("updated".to_owned()),
         }],
+        spec: Default::default(),
         score: Some(0.92),
     }
 }

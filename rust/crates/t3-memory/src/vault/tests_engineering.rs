@@ -1,0 +1,441 @@
+use super::{
+    tests_harness::{TestEnv, TestResult, base_save, required_item},
+    *,
+};
+use serde_json::json;
+use t3_protocol::memory::{CandidateReviewRequest, ExportSpecRequest, MemoryScope, SearchRequest};
+
+fn put(v: &MemoryVault, root: &Path, id: &str, sub: &str, extra: Value) -> TestResult {
+    let mut req = base_save(
+        root,
+        &format!("Rule {id}"),
+        &format!("Stable unique evidence {id}"),
+    );
+    req.id = Some(id.into());
+    let mut spec = json!({"subsystem":sub,"evidenceState":"verified"});
+    if let (Some(m), Some(opts)) = (spec.as_object_mut(), extra.as_object()) {
+        m.extend(opts.clone());
+    }
+    req.spec = serde_json::from_value(spec)?;
+    let saved = v.save(&req)?;
+    assert!(saved.ok && saved.error.is_none(), "{saved:?}");
+    Ok(())
+}
+fn list(root: &Path) -> SearchRequest {
+    SearchRequest {
+        project_root: Some(root.to_string_lossy().into_owned()),
+        ..Default::default()
+    }
+}
+fn review(v: &MemoryVault, root: &Path, action: &str, id: Option<&str>) -> T3Result<Value> {
+    let req: CandidateReviewRequest =
+        serde_json::from_value(json!({"projectRoot":root,"action":action,"id":id}))
+            .map_err(|e| T3Error::Protocol(e.to_string()))?;
+    v.candidate_review(&req)
+}
+
+#[test]
+fn strict_six_tables_and_orthogonal_lifecycle_evidence_states() -> TestResult {
+    let e = TestEnv::new("strict");
+    let root = &e.primary_repo;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    for (id, opts) in [
+        ("active", json!({"evidenceState":"drifted"})),
+        ("old", json!({"lifecycleState":"superseded"})),
+        ("dead", json!({"lifecycleState":"retired"})),
+        ("pending", json!({"evidenceState":"unverified"})),
+    ] {
+        put(&v, root, id, "core", opts)?;
+    }
+    let mut q = list(root);
+    for query in [None, Some("unique".into())] {
+        q.query = query;
+        let visible = v.search(&q)?.items;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "active");
+    }
+    q.include_history = true;
+    assert_eq!(v.search(&q)?.items.len(), 3);
+    q.include_candidates = true;
+    assert_eq!(v.search(&q)?.items.len(), 4);
+    let db = v.lock_db()?;
+    let c = db.conn();
+    assert_eq!(c.query_row("SELECT count(*) FROM pragma_table_list WHERE strict=1 AND name IN ('scopes','records','revisions','edges','operations','outbox')",[],|r|r.get::<_,i64>(0))?,6);
+    assert!(
+        c.execute("UPDATE records SET lifecycle_state='drifted'", [])
+            .is_err()
+    );
+    assert!(c.execute("DELETE FROM revisions", []).is_err());
+    drop(db);
+    drop(v);
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    assert_eq!(v.search(&list(root))?.items.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn static_map_md_under_150_lines_and_zero_dynamic_timestamps() -> TestResult {
+    let e = TestEnv::new("map");
+    let root = &e.primary_repo;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    put(
+        &v,
+        root,
+        "first",
+        "billing",
+        json!({"anchors":[{"path":"src/bill.rs"}]}),
+    )?;
+    let first = required_item(v.search(&list(root))?.items.pop())?;
+    let dir = project_dir_for(&e.vault_dir, &first.project_slug);
+    let read = || fs::read_to_string(dir.join("MAP.md"));
+    let initial = read()?;
+    assert!(initial.contains("wiki/billing.md") && initial.contains("Rule first"));
+    assert!(!initial.contains(&first.updated_at) && !initial.contains("hit_count"));
+    let mut q = list(root);
+    q.id = Some(first.id.clone());
+    q.track_read = Some(true);
+    v.search(&q)?;
+    v.project_map(
+        v.lock_db()?.conn(),
+        &first.project_slug,
+        &root.canonicalize()?,
+        "",
+    )?;
+    assert_eq!(read()?, initial);
+    let wiki = fs::read_to_string(dir.join("wiki/billing.md"))?;
+    assert!(wiki.contains("[verified]") && wiki.contains("src/bill.rs"));
+    let mut req = base_save(&e.worktree_a, "Private detail", "Private work");
+    req.scope = Some(MemoryScope::Worktree);
+    v.save(&req)?;
+    assert!(!read()?.contains("Private detail"));
+    let db = v.lock_db()?;
+    run_in_immediate_tx(db.conn(), |c| {
+        for n in 0..200 {
+            let mut record = first.clone();
+            record.id = format!("item{n}");
+            crate::schema::upsert_record(c, &record)?;
+            c.execute("UPDATE records SET subsystem=?1 WHERE id=?1", [record.id])
+                .map_err(sqlite_err)?;
+        }
+        Ok(())
+    })?;
+    v.project_map(db.conn(), &first.project_slug, &root.canonicalize()?, "")?;
+    let text = read()?;
+    assert!(text.lines().count() <= 150 && text.len() <= 4096 && text.chars().count() <= 3200);
+    Ok(())
+}
+
+#[test]
+fn spec_export_folds_cyclic_sccs_and_audits_abcd_coverage_gaps() -> TestResult {
+    let e = TestEnv::new("spec");
+    let root = &e.primary_repo;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    fs::create_dir(root.join("tests"))?;
+    fs::write(root.join("tests/order.rs"), "fn oracle() {}")?;
+    fs::write(root.join("openapi.yaml"), "openapi: 3.1.0")?;
+    for id in ["a", "b", "c", "d", "outside", "zombie"] {
+        put(&v, root, id, id, json!({}))?;
+    }
+    for (id, s, options) in [
+        (
+            "a",
+            "a",
+            json!({"payload":{"trigger":{"qty":0},"expected":{"error":"invalid"}},"edges":[{"dstId":"b","relType":"depends_on"}]}),
+        ),
+        (
+            "b",
+            "b",
+            json!({"anchors":[{"path":"tests/order.rs","symbol":"oracle"}],"edges":[{"dstId":"c","relType":"subsystem_link"}]}),
+        ),
+        (
+            "c",
+            "c",
+            json!({"edges":[{"dstId":"a","relType":"depends_on"},{"dstId":"outside","relType":"depends_on"}]}),
+        ),
+        ("d", "a", json!({"anchors":[{"path":"missing.rs"}]})),
+        ("zombie", "a", json!({"lifecycleState":"retired"})),
+    ] {
+        put(&v, root, id, s, options)?;
+    }
+    let mut req: ExportSpecRequest = serde_json::from_value(
+        json!({"projectRoot":root,"subsystem":"a","includeTransitive":true,"maxDepth":0}),
+    )?;
+    let report = v.export_spec(&req)?;
+    assert_eq!(report["components"], json!([["a", "b", "c"]]));
+    assert_eq!(report["contracts"][0]["path"], "openapi.yaml");
+    let rows = report["records"].as_array().ok_or("no records")?;
+    assert_eq!(rows.len(), 4);
+    for (id, grade) in [("a", "A"), ("b", "B"), ("c", "C"), ("d", "D")] {
+        assert!(
+            rows.iter().any(|r| r["id"] == id && r["grade"] == grade),
+            "{report}"
+        );
+    }
+    assert_eq!(report["coverageGaps"].as_array().map(Vec::len), Some(3));
+    req.max_depth = Some(1);
+    assert_eq!(
+        v.export_spec(&req)?["records"].as_array().map(Vec::len),
+        Some(5)
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_drift_and_projection_commit_together_and_recover_on_reopen() -> TestResult {
+    let e = TestEnv::new("audit-recovery");
+    let root = &e.primary_repo;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    put(
+        &v,
+        root,
+        "missing",
+        "orders",
+        json!({"anchors":[{"path":"src/lost.rs"}]}),
+    )?;
+    let slug = required_item(v.search(&list(root))?.items.pop())?.project_slug;
+    let key = format!("{PENDING_PROJECTION_PREFIX}{slug}");
+    let wiki = project_dir_for(&e.vault_dir, &slug).join("wiki/orders.md");
+    let check = |v: &MemoryVault, state: &str, pending: bool| -> TestResult {
+        let db = v.lock_db()?;
+        let c = db.conn();
+        assert_eq!(
+            c.query_row(
+                "SELECT evidence_state FROM records WHERE id='missing'",
+                [],
+                |r| r.get::<_, String>(0)
+            )?,
+            state
+        );
+        let marker = crate::schema::get_meta(c, &key)?;
+        assert_eq!(marker.is_some(), pending);
+        let count: i64 = c.query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))?;
+        assert_eq!(count, i64::from(pending));
+        if let Some(raw) = marker {
+            let payload: String =
+                c.query_row("SELECT payload_json FROM outbox", [], |r| r.get(0))?;
+            assert_eq!(payload, raw);
+        }
+        Ok(())
+    };
+    // A failure to enqueue must also roll back the evidence change.
+    v.lock_db()?.conn().execute_batch(
+        "CREATE TEMP TRIGGER fail_enqueue BEFORE INSERT ON meta
+         WHEN NEW.key LIKE 'pending_projection:%' BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )?;
+    assert!(review(&v, root, "audit", None).is_err());
+    check(&v, "verified", false)?;
+    v.lock_db()?
+        .conn()
+        .execute_batch("DROP TRIGGER fail_enqueue")?;
+
+    // Recovery must not overwrite an unsynced edit in the affected module.
+    let module = project_dir_for(&e.vault_dir, &slug).join("constraints.md");
+    let original = fs::read(&module)?;
+    fs::write(&module, "manual edit")?;
+    assert!(review(&v, root, "audit", None).is_err());
+    check(&v, "verified", false)?;
+    assert_eq!(fs::read_to_string(&module)?, "manual edit");
+    fs::write(&module, original)?;
+
+    // Block only wiki publication, then simulate a restart after commit.
+    assert!(fs::read_to_string(&wiki)?.contains("[verified]"));
+    fs::remove_file(&wiki)?;
+    fs::create_dir(&wiki)?;
+    assert_eq!(review(&v, root, "audit", None)?["markdownPending"], true);
+    check(&v, "drifted", true)?;
+    drop(v);
+    fs::remove_dir(&wiki)?;
+    let reopened = MemoryVault::open_offline(&e.vault_dir)?;
+    assert!(fs::read_to_string(wiki)?.contains("[drifted]"));
+    check(&reopened, "drifted", false)
+}
+
+#[test]
+fn candidate_review_approve_reject_and_deterministic_audit_without_llm() -> TestResult {
+    let e = TestEnv::new("review");
+    let root = &e.primary_repo;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    for id in ["keep", "reject"] {
+        put(
+            &v,
+            root,
+            id,
+            "sql",
+            json!({"vaultTier":"candidate","evidenceState":"unverified"}),
+        )?;
+    }
+    put(
+        &v,
+        root,
+        "missing",
+        "sql",
+        json!({"anchors":[{"path":"src/lost.rs"}]}),
+    )?;
+    assert_eq!(
+        review(&v, root, "list", None)?["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    review(&v, root, "approve", Some("keep"))?;
+    assert!(review(&v, root, "approve", Some("keep")).is_err());
+    review(&v, root, "reject", Some("reject"))?;
+    assert_eq!(review(&v, root, "list", None)?["items"], json!([]));
+    assert_eq!(v.search(&list(root))?.items.len(), 2);
+    let audit = review(&v, root, "audit", None)?;
+    assert!(audit["issues"].to_string().contains("drifted"));
+    assert_eq!(audit["markdownPending"], false);
+    assert_eq!(v.search(&list(root))?.items.len(), 2);
+    let db = v.lock_db()?;
+    assert!(crate::schema::list_meta_by_prefix(db.conn(), PENDING_PROJECTION_PREFIX)?.is_empty());
+    assert_eq!(
+        db.conn().query_row(
+            "SELECT evidence_state FROM records WHERE id='missing'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "drifted"
+    );
+    assert!(
+        db.conn().query_row(
+            "SELECT count(*) FROM revisions WHERE record_id='keep'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )? > 1
+    );
+    Ok(())
+}
+
+#[test]
+fn legacy_rows_migrate_once_and_mirror_external_writes_in_the_same_transaction() -> TestResult {
+    let e = TestEnv::new("legacy-v2");
+    let root = e.primary_repo.canonicalize()?;
+    let path = e.vault_dir.join("index.sqlite");
+    let dir = project_dir_for(&e.vault_dir, "my-app");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("_meta.json"),
+        json!({"projectRoot":root}).to_string(),
+    )?;
+    let legacy = Connection::open(&path)?;
+    legacy.execute_batch("CREATE TABLE memories(
+        id TEXT PRIMARY KEY,project_slug TEXT NOT NULL,project_root TEXT,module TEXT NOT NULL,
+        kind TEXT NOT NULL,title TEXT NOT NULL,content TEXT NOT NULL,agent TEXT NOT NULL,
+        tags_json TEXT NOT NULL,content_hash TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);")?;
+    legacy.execute("INSERT INTO memories VALUES ('example','my-app',?1,'pitfalls','pitfall','Rule','Before','user','[]','legacy','t','t')",[root.to_string_lossy()])?;
+    drop(legacy);
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    let item = required_item(v.search(&list(&root))?.items.pop())?;
+    assert_eq!(
+        item.spec.record_type,
+        Some(t3_protocol::memory::RecordType::Regression)
+    );
+    let conn = Connection::open(&path)?;
+    let revisions = || conn.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0));
+    let n = revisions()?;
+    drop(v);
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    assert_eq!(revisions()?, n);
+    conn.execute_batch(
+        "BEGIN IMMEDIATE; UPDATE memories SET content='Changed' WHERE id='example';",
+    )?;
+    assert_eq!(
+        conn.query_row(
+            "SELECT statement FROM records WHERE id='example'",
+            [],
+            |r| r.get::<_, String>(0)
+        )?,
+        "Changed"
+    );
+    assert_eq!(revisions()?, n + 1);
+    conn.execute_batch("ROLLBACK;")?;
+    assert_eq!(revisions()?, n);
+    assert_eq!(v.search(&list(&root))?.items[0].content, "Before");
+    Ok(())
+}
+
+#[test]
+fn candidate_audit_reports_conflicts_duplicate_hashes_and_broken_references() -> TestResult {
+    let e = TestEnv::new("audit");
+    let root = &e.primary_repo;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    put(&v, root, "original", "orders", json!({}))?;
+    let mut req = base_save(root, "Counterexample", "Stable unique evidence original");
+    req.id = Some("other".into());
+    req.spec = serde_json::from_value(
+        json!({"subsystem":"orders","evidenceState":"verified","edges":[{"dstId":"original","relType":"contradicts"}]}),
+    )?;
+    v.save(&req)?;
+    let mut missing = base_save(root, "Reference", "Read [[nonexistent]] for details");
+    missing.id = Some("broken".into());
+    v.save(&missing)?;
+    let report = review(&v, root, "audit", None)?;
+    assert_eq!(report["duplicates"].as_array().map(Vec::len), Some(1));
+    let issues = report["issues"].as_array().ok_or("missing issues")?;
+    assert_eq!(
+        issues
+            .iter()
+            .filter(|i| i["reasons"].to_string().contains("conflict"))
+            .count(),
+        2
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i["id"] == "broken" && i["reasons"].to_string().contains("broken_link"))
+    );
+    let mut private = base_save(&e.worktree_a, "private", "This is private");
+    private.scope = Some(MemoryScope::Worktree);
+    private.spec = serde_json::from_value(json!({"vaultTier":"candidate"}))?;
+    let id = required_item(v.save(&private)?.item)?.id;
+    assert!(review(&v, &e.worktree_b, "approve", Some(&id)).is_err());
+    assert_eq!(review(&v, &e.worktree_b, "list", None)?["items"], json!([]));
+    assert!(review(&v, &e.worktree_a, "approve", Some(&id)).is_ok());
+    req.spec = serde_json::from_value(
+        json!({"evidenceState":"verified","edges":[{"dstId":id,"relType":"depends_on"}]}),
+    )?;
+    assert!(v.save(&req).is_err());
+    Ok(())
+}
+
+#[test]
+fn explicit_review_isolates_approximate_proposals_and_failed_imports() -> TestResult {
+    let e = TestEnv::new("proposal");
+    let root = &e.primary_repo;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    let identity = v.bind_identity(root)?;
+    let mut req = base_save(
+        root,
+        "Additive note",
+        "one two three four five six seven eight nine ten eleven twelve",
+    );
+    req.auto_evolve = Some(false);
+    let first = required_item(v.save(&req)?.item)?;
+    req.content.push_str(" thirteen");
+    assert!(v.save(&req)?.ok);
+    let result = v.consolidate_with_identity(
+        &identity,
+        &ConsolidateRequest {
+            dry_run: Some(false),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(result.merged_count, 0);
+    assert_eq!(v.search(&list(root))?.items.len(), 2);
+    let candidates = review(&v, root, "list", None)?;
+    assert_eq!(candidates["items"][0]["payload"]["proposal"], "merge");
+    let md = project_dir_for(&e.vault_dir, &first.project_slug).join("constraints.md");
+    fs::write(&md, "")?;
+    assert!(v.sync_from_markdown_if_changed(root, None).is_err());
+    let pending = review(&v, root, "list", None)?;
+    assert!(pending["items"].to_string().contains("importWarning"));
+    review(&v, root, "audit", None)?;
+    assert_eq!(
+        review(&v, root, "list", None)?["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(fs::read_to_string(md)?, "");
+    Ok(())
+}

@@ -1,6 +1,6 @@
 //! Stop-hook memory nudge engine (`t3-hub hook stop`), equivalent to `memory-stop-hook.mjs`.
 
-use crate::server::read_memory_access;
+use crate::server::read_memory_feature_access;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(unix)]
@@ -110,15 +110,22 @@ where
     };
     if p.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
         || is_subagent_or_readonly(&p)
-        || !is_memory_feature_enabled(&cfg.hub_dir)
+        || !read_memory_feature_access(&cfg.hub_dir).enabled
     {
         return None;
     }
 
     let cwd = resolve_cwd(&p)?;
     let tr = p.get("transcript_path").and_then(Value::as_str);
-    if is_blocked_root(&cwd, &cfg.home_dir)
-        || fs::symlink_metadata(cwd.join(".git")).is_ok_and(|m| m.file_type().is_file())
+    if is_blocked_root(&cwd, &cfg.home_dir) {
+        return None;
+    }
+    // Validate both directions of a linked checkout's Git registration. Keep
+    // cwd for project memory so nested projects and private scopes stay distinct.
+    let checkout = t3_core::resolve_worktree_context(&cwd).ok()?;
+    if checkout.git_dir == checkout.worktree_path
+        || is_blocked_root(&checkout.worktree_path, &cfg.home_dir)
+        || is_blocked_root(&checkout.canonical_project_root, &cfg.home_dir)
         || inspect_transcript(tr, &cfg.home_dir, &cfg.hub_dir) == Some(Verdict::Readonly)
     {
         return None;
@@ -169,25 +176,6 @@ where
         decision: "block".to_owned(),
         reason: STOP_NUDGE_REASON.to_owned(),
     })
-}
-
-fn is_memory_feature_enabled(hub_dir: &Path) -> bool {
-    let a = read_memory_access(hub_dir);
-    if !a.enabled || a.state != "enabled" {
-        return false;
-    }
-    let Ok(g) = SafePathGuard::open_existing_dir_no_follow(hub_dir) else {
-        return true;
-    };
-    let Ok(b) = g.read_regular_limited(Path::new("installed-plugins.json"), 512 * 1024) else {
-        return true;
-    };
-    let Ok(d) = serde_json::from_slice::<Value>(&b) else {
-        return true;
-    };
-    d.pointer("/plugins/t3-hub-memory/enabled")
-        .and_then(Value::as_bool)
-        != Some(false)
 }
 
 fn cleanup_stale_nudges(run_dir: &Path, now_ms: u64) {
@@ -359,6 +347,10 @@ fn code_changed(status_bytes: &[u8]) -> bool {
 
 fn run_git_status_porcelain_z(cwd: &Path) -> Option<Vec<u8>> {
     let mut child = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(cwd)
         .args(["status", "--porcelain", "-z", "--untracked-files=all"])
@@ -708,6 +700,48 @@ mod tests {
             r#"{"version":1,"enabled":false}"#,
         )?;
         assert!(sb.run(1_000_000, &ok, false)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn registered_linked_checkout_obeys_transcript_and_throttle() -> Res {
+        let sb = Sandbox::new("linked")?;
+        let wt = sb.0.join("linked");
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(sb.0.join("project"))
+                .args(["worktree", "add", "--orphan", "-b", "linked", "-q"])
+                .arg(&wt)
+                .status()?
+                .success()
+        );
+        fs::write(wt.join("file.rs"), "fn changed() {}")?;
+        let tr = sb.0.join("home/.claude/session.jsonl");
+        fs::create_dir_all(sb.0.join("home/.claude"))?;
+        let p = json!({"cwd": wt, "session_id": "linked", "transcript_path": tr});
+        fs::write(
+            &tr,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}"#,
+        )?;
+        assert!(sb.run(2_000_000, &p, false)?.is_none());
+        fs::write(
+            &tr,
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch"}}"#,
+        )?;
+        let out = run_stop_hook(&serde_json::to_vec(&p)?, &sb.cfg(2_000_000), |root, _| {
+            assert_eq!(root, wt);
+            false
+        });
+        assert_eq!(
+            out.ok_or("expected linked checkout reminder")?.decision,
+            "block"
+        );
+        assert!(
+            sb.run(2_000_000 + THROTTLE_TTL_MS - 1, &p, false)?
+                .is_none()
+        );
+        assert!(sb.run(2_000_000 + THROTTLE_TTL_MS, &p, false)?.is_some());
         Ok(())
     }
 

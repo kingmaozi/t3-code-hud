@@ -23,6 +23,8 @@ mod tests_hardening;
 #[cfg(test)]
 mod tests_harness;
 #[cfg(test)]
+mod tests_integrity;
+#[cfg(test)]
 mod tests_runtime;
 #[cfg(test)]
 mod tests_security;
@@ -44,7 +46,7 @@ use crate::embed_client::{EmbedHealth, EmbedProvider, NoopEmbedProvider};
 use crate::markdown::project_dir_for;
 use crate::schema::{
     VaultDb, cleanup_orphan_vectors, get_scoped_record_by_id, inspect_record_ownership,
-    is_global_identifier, parse_scope_strict, query_data_version, run_in_immediate_tx, sqlite_err,
+    is_global_identifier, parse_scope_strict, run_in_immediate_tx, sqlite_err,
 };
 use crate::time::now_iso;
 use crate::vector_index::VectorIndex;
@@ -53,7 +55,8 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result, normalize_project_root};
@@ -77,7 +80,6 @@ pub struct MemoryVault {
     read_only: bool,
     db: Mutex<VaultDb>,
     vector_index: RwLock<VectorIndex>,
-    loaded_data_version: AtomicI64,
     embed_provider: Arc<dyn EmbedProvider>,
     health_cache: Mutex<CachedHealth>,
     reindexing: Mutex<()>,
@@ -111,6 +113,7 @@ impl MemoryVault {
         }
         fs::create_dir_all(&config.vault_dir)?;
         let vault_guard = SafePathGuard::new(&config.vault_dir)?;
+        #[cfg(not(unix))]
         let vault_dir = vault_guard.anchor().to_path_buf();
 
         #[cfg(unix)]
@@ -126,38 +129,10 @@ impl MemoryVault {
 
         let db = VaultDb::open_in_guard(&vault_guard, Path::new("index.sqlite"))?;
 
-        // Clean up orphan vectors on startup and bulk-load pre-normalized vectors into memory.
+        // Clean up orphan vectors on startup.
         run_in_immediate_tx(db.conn(), cleanup_orphan_vectors)?;
-        let vector_index = VectorIndex::load_from_db(db.conn())?;
-        let data_version = query_data_version(db.conn())?;
 
-        let mut forbidden_roots: Vec<PathBuf> = config
-            .forbidden_roots
-            .into_iter()
-            .map(|p| normalize_project_root(&p))
-            .collect();
-        forbidden_roots.push(vault_dir.clone());
-
-        let lock_path = vault_dir.join("_state").join("vault.lock");
-        let default_embed_model_id = config
-            .default_embed_model_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "local".to_owned());
-
-        let vault = Self {
-            vault_dir,
-            lock_path,
-            vault_guard,
-            forbidden_roots,
-            default_embed_model_id,
-            read_only: false,
-            db: Mutex::new(db),
-            vector_index: RwLock::new(vector_index),
-            loaded_data_version: AtomicI64::new(data_version),
-            embed_provider,
-            health_cache: Mutex::new(CachedHealth::default()),
-            reindexing: Mutex::new(()),
-        };
+        let vault = Self::from_db(config, vault_guard, db, embed_provider);
 
         // Recover any pending transactional outbox projections left by an interrupted write
         // so deleted SQLite entries can never resurrect from stale Markdown files.
@@ -186,10 +161,17 @@ impl MemoryVault {
         }
 
         let vault_guard = SafePathGuard::new(&config.vault_dir)?;
-        let vault_dir = vault_guard.anchor().to_path_buf();
         let db = VaultDb::open_readonly_in_guard(&vault_guard, Path::new("index.sqlite"))?;
-        let vector_index = VectorIndex::load_from_db(db.conn())?;
-        let data_version = query_data_version(db.conn())?;
+        Ok(Self::from_db(config, vault_guard, db, embed_provider))
+    }
+
+    fn from_db(
+        config: VaultConfig,
+        vault_guard: SafePathGuard,
+        db: VaultDb,
+        embed_provider: Arc<dyn EmbedProvider>,
+    ) -> Self {
+        let vault_dir = vault_guard.anchor().to_path_buf();
 
         let mut forbidden_roots: Vec<PathBuf> = config
             .forbidden_roots
@@ -204,20 +186,19 @@ impl MemoryVault {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "local".to_owned());
 
-        Ok(Self {
+        Self {
             vault_dir,
             lock_path,
             vault_guard,
             forbidden_roots,
             default_embed_model_id,
-            read_only: true,
+            read_only: db.is_read_only(),
             db: Mutex::new(db),
-            vector_index: RwLock::new(vector_index),
-            loaded_data_version: AtomicI64::new(data_version),
+            vector_index: RwLock::new(VectorIndex::new()),
             embed_provider,
             health_cache: Mutex::new(CachedHealth::default()),
             reindexing: Mutex::new(()),
-        })
+        }
     }
 
     /// Convenience constructor opening an existing vault read-only with [`NoopEmbedProvider`].
@@ -277,21 +258,29 @@ impl MemoryVault {
             .map_err(|_| T3Error::Other("vault database mutex poisoned".to_owned()))
     }
 
-    /// Checks `PRAGMA data_version` and reloads the in-memory [`VectorIndex`]
-    /// whenever another process or connection has modified `index.sqlite`.
-    fn refresh_vector_index_if_stale(&self, conn: &Connection) -> T3Result<bool> {
-        let cur = query_data_version(conn)?;
-        let prev = self.loaded_data_version.load(Ordering::Acquire);
-        if cur == prev {
+    // Generation and BLOBs must come from one WAL snapshot.
+    fn refresh_vector_index_if_stale(&self, conn: &Connection, slug: &str) -> T3Result<bool> {
+        let tx = conn
+            .is_autocommit()
+            .then(|| conn.unchecked_transaction())
+            .transpose()
+            .map_err(sqlite_err)?;
+        let snapshot = tx.as_deref().unwrap_or(conn);
+        let generation = crate::schema::vector_generation(snapshot, slug)?;
+        let mut index = self
+            .vector_index
+            .write()
+            .map_err(|_| T3Error::Other("vector index lock poisoned".into()))?;
+        if index.generations.get(slug) == Some(&generation) {
             return Ok(false);
         }
-        let fresh = VectorIndex::load_from_db(conn)?;
-        if let Ok(mut idx) = self.vector_index.write() {
-            *idx = fresh;
-            self.loaded_data_version.store(cur, Ordering::Release);
-            return Ok(true);
+        let fresh =
+            VectorIndex::from_stored_rows(crate::schema::load_project_vector_rows(snapshot, slug)?);
+        if let Some(tx) = tx {
+            tx.commit().map_err(sqlite_err)?;
         }
-        Err(T3Error::Other("vector index lock poisoned".to_owned()))
+        index.replace_project(slug, generation, fresh);
+        Ok(true)
     }
 
     /// Acquires `_state/vault.lock` and `_state/dream-tx.lock` in fixed order
@@ -432,3 +421,14 @@ impl MemoryVault {
         db.backup_vacuum_into(dest_path)
     }
 }
+
+#[path = "candidate_audit.rs"]
+mod candidate_audit;
+mod graph;
+mod knowledge;
+#[path = "spec_export.rs"]
+mod spec_export;
+#[path = "spec_map.rs"]
+mod spec_map;
+#[cfg(test)]
+mod tests_engineering;

@@ -124,7 +124,7 @@ fn reads_bundled_memory_manifest_and_normalizes_defaults() -> TestResult {
     assert_eq!(memory.backend.as_deref(), Some("./backend.cjs"));
     assert_eq!(memory.ui.as_deref(), Some("./ui.js"));
     assert_eq!(memory.slots.len(), 3);
-    assert_eq!(memory.capabilities.len(), 4);
+    assert_eq!(memory.capabilities.len(), 7);
     Ok(())
 }
 

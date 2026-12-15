@@ -3,8 +3,8 @@
 use super::MemoryVault;
 use super::helpers::assert_project_rows_bound;
 use super::queries::{
-    count_visible_memories, count_visible_vectors, load_visible_records_ordered,
-    query_filtered_rows,
+    build_filter_clause, count_visible_memories, count_visible_vectors,
+    load_visible_records_ordered, query_index_rows,
 };
 use super::types::{
     BoundProject, HealthRequest, MicroIndexCounts, MicroIndexRequest, MicroIndexResponse,
@@ -23,6 +23,68 @@ use t3_protocol::memory::{
 };
 
 impl MemoryVault {
+    /// Read-only hook candidates. The limit applies only to the recent window.
+    pub fn session_start_with_identity(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        recent_limit: usize,
+    ) -> T3Result<t3_protocol::memory::SearchResponse> {
+        let bound = self.bind_from_verified_identity(identity, None)?;
+        let db = self.lock_db()?;
+        let owners = assert_project_rows_bound(
+            db.conn(),
+            &bound.slug,
+            &bound.worktree_id,
+            &bound.canonical_root,
+        )?;
+        let items = if owners.is_empty() {
+            Vec::new()
+        } else {
+            let (clause, args) = build_filter_clause(
+                super::queries::Visibility::for_db(db.conn(), false, false)?,
+                "",
+                &bound,
+                &owners,
+                ScopeFilter::Auto,
+                None,
+                None,
+            );
+            query_index_rows(db.conn(), &clause, args, recent_limit.min(500))?
+        };
+        Ok(t3_protocol::memory::SearchResponse {
+            ok: true,
+            project_slug: Some(bound.slug),
+            items,
+            error: None,
+        })
+    }
+
+    /// Count only vectors owned by this project and visible in this checkout.
+    pub fn indexed_vector_count_for_identity(
+        &self,
+        identity: &VerifiedProjectIdentity,
+    ) -> T3Result<u64> {
+        let bound = self.bind_from_verified_identity(identity, None)?;
+        let db = self.lock_db()?;
+        let owners = assert_project_rows_bound(
+            db.conn(),
+            &bound.slug,
+            &bound.worktree_id,
+            &bound.canonical_root,
+        )?;
+        if owners.is_empty() {
+            return Ok(0);
+        }
+        count_visible_vectors(
+            db.conn(),
+            &bound.slug,
+            &bound.worktree_id,
+            &owners,
+            None,
+            None,
+        )
+    }
+
     /// Computes project health diagnostics (pinned, stale, broken `[[...]]` links,
     /// isolated count, and ceiling watermark status).
     pub fn health(&self, req: &HealthRequest) -> T3Result<HealthResponse> {
@@ -356,7 +418,7 @@ impl MemoryVault {
         let max_chars = req.max_chars.unwrap_or(DEFAULT_MICRO_INDEX_MAX_CHARS);
         let sql_limit = req.limit.unwrap_or(100).clamp(20, 200);
 
-        let (items, counts) = {
+        let (items, counts, map) = {
             let db = self.lock_db()?;
             let owners = assert_project_rows_bound(
                 db.conn(),
@@ -382,8 +444,21 @@ impl MemoryVault {
             } else {
                 ScopeFilter::Auto
             };
-            let all_rows =
-                query_filtered_rows(db.conn(), bound, &owners, scope, None, None, sql_limit)?;
+            let (clause, args) = build_filter_clause(
+                super::queries::Visibility::for_db(db.conn(), false, false)?,
+                "",
+                bound,
+                &owners,
+                scope,
+                None,
+                None,
+            );
+            let map = if crate::schema::engineering::available(db.conn())? {
+                Some(super::spec_map::prefix(db.conn(), &clause, &args)?)
+            } else {
+                None
+            };
+            let all_rows = query_index_rows(db.conn(), &clause, args, sql_limit)?;
             let mut counts = MicroIndexCounts::default();
             let mut clean_items = Vec::with_capacity(all_rows.len());
             for row in all_rows {
@@ -399,7 +474,7 @@ impl MemoryVault {
                 }
                 clean_items.push(row);
             }
-            (clean_items, counts)
+            (clean_items, counts, map)
         };
 
         if items.is_empty() {
@@ -415,7 +490,10 @@ impl MemoryVault {
             });
         }
 
-        let formatted = format_project_micro_index(&items, max_chars);
+        let mut formatted = format_project_micro_index(&items, max_chars);
+        if let Some(map) = map {
+            formatted.text = map.chars().take(max_chars).collect();
+        }
         let empty = formatted.text.is_empty();
         Ok(MicroIndexResponse {
             ok: true,

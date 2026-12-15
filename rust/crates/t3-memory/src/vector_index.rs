@@ -18,6 +18,13 @@ pub const LEGACY_GEMMA_ALIASES: [&str; 3] = [
 /// Legacy Gemma vector dimensionality.
 pub const LEGACY_GEMMA_DIM: usize = 768;
 
+#[derive(Clone, Copy)]
+pub(crate) struct VectorFilter<'a> {
+    pub scope: ScopeFilter,
+    pub worktree: &'a str,
+    pub allowed_ids: Option<&'a std::collections::HashSet<String>>,
+}
+
 /// Bucket key partitioning vectors by `(project_slug, model_id, dim)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BucketKey {
@@ -171,7 +178,7 @@ impl VectorBucket {
         unit_query: &[f32],
         limit: usize,
         min_cosine: f32,
-        visibility: Option<(ScopeFilter, &str)>,
+        visibility: Option<VectorFilter<'_>>,
         top: &mut Vec<(usize, f32)>,
     ) {
         if self.dim == 0 || unit_query.len() != self.dim || limit == 0 || self.ids.is_empty() {
@@ -181,8 +188,11 @@ impl VectorBucket {
         let mut threshold = min_cosine;
 
         for (slot, vec_slice) in self.data.chunks_exact(dim).enumerate() {
-            if let Some((scope_filter, active_wt)) = visibility
-                && !self.slot_visible(slot, scope_filter, active_wt)
+            if let Some(filter) = visibility
+                && (!self.slot_visible(slot, filter.scope, filter.worktree)
+                    || filter
+                        .allowed_ids
+                        .is_some_and(|ids| !ids.contains(&self.ids[slot])))
             {
                 continue;
             }
@@ -371,6 +381,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
 #[derive(Debug, Default)]
 pub struct VectorIndex {
     buckets: HashMap<BucketKey, VectorBucket>,
+    pub(crate) generations: HashMap<String, Option<String>>,
     id_locations: HashMap<String, BucketKey>,
 }
 
@@ -404,6 +415,24 @@ impl VectorIndex {
             }
         }
         index
+    }
+
+    pub(crate) fn replace_project(&mut self, slug: &str, generation: Option<String>, fresh: Self) {
+        self.buckets.retain(|key, bucket| {
+            if key.project_slug != slug {
+                return true;
+            }
+            for id in &bucket.ids {
+                self.id_locations.remove(id);
+            }
+            false
+        });
+        for id in fresh.id_locations.keys() {
+            self.remove(id);
+        }
+        self.buckets.extend(fresh.buckets);
+        self.id_locations.extend(fresh.id_locations);
+        self.generations.insert(slug.to_owned(), generation);
     }
 
     /// Returns total number of indexed vectors across all buckets.
@@ -639,8 +668,26 @@ impl VectorIndex {
             unit_query,
             limit,
             min_cosine,
-            Some(visibility),
+            Some(VectorFilter {
+                scope: visibility.0,
+                worktree: visibility.1,
+                allowed_ids: None,
+            }),
         )
+    }
+
+    pub(crate) fn top_k_matching(
+        &self,
+        slug: &str,
+        model_id: &str,
+        query: &[f32],
+        limit: usize,
+        filter: VectorFilter<'_>,
+    ) -> Vec<VectorHit> {
+        let Some(unit) = normalize_f32(query) else {
+            return Vec::new();
+        };
+        self.top_k_normalized_internal(slug, model_id, &unit, limit, None, Some(filter))
     }
 
     fn top_k_normalized_internal(
@@ -650,7 +697,7 @@ impl VectorIndex {
         unit_query: &[f32],
         limit: usize,
         min_cosine: Option<f32>,
-        visibility: Option<(ScopeFilter, &str)>,
+        visibility: Option<VectorFilter<'_>>,
     ) -> Vec<VectorHit> {
         if limit == 0 || unit_query.is_empty() {
             return Vec::new();
@@ -701,7 +748,7 @@ impl VectorIndex {
         unit_query: &[f32],
         limit: usize,
         min_sim: f32,
-        visibility: Option<(ScopeFilter, &str)>,
+        visibility: Option<VectorFilter<'_>>,
     ) -> Vec<VectorHit> {
         let dim = unit_query.len();
         let mut combined: Vec<(String, f32)> = Vec::with_capacity(limit.saturating_mul(2));

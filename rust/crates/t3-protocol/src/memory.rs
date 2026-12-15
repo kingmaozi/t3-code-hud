@@ -2,6 +2,7 @@
 //! rows and JS `rowToItem` / IPC / MCP camelCase JSON payloads.
 
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::HashMap;
 
 /// Memory visibility scope within a project.
 ///
@@ -143,6 +144,8 @@ const fn default_version() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryRecord {
+    #[serde(flatten)]
+    pub spec: RecordSpec,
     /// Unique record ID (`mem_<24-hex>`).
     pub id: String,
     /// Canonical vault project slug.
@@ -203,6 +206,10 @@ pub struct MemoryRecord {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_history: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_candidates: bool,
     /// Bound project root path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<String>,
@@ -282,10 +289,24 @@ pub struct SearchResponse {
     pub error: Option<String>,
 }
 
+/// Extended search result including optional code-anchor drift warnings keyed by memory ID.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchDetailedResponse {
+    /// Protocol-compatible search response payload.
+    #[serde(flatten)]
+    pub response: SearchResponse,
+    /// Map of `memory_id -> drift_warning` populated when `check_code_anchors == Some(true)`.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub drift_warnings: HashMap<String, String>,
+}
+
 /// Request payload for creating, updating, or superseding a memory record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveRequest {
+    #[serde(flatten)]
+    pub spec: RecordSpec,
     /// Bound project root path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<String>,
@@ -379,7 +400,7 @@ pub struct ConsolidateRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub scope_filter: Option<ScopeFilter>,
-    /// When `Some(true)`, report candidate pairs without mutating storage.
+    /// Defaults to preview only. Only explicit false permits a merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
     /// When `Some(true)`, only merge byte-identical duplicates in the same scope/module/branch.
@@ -492,7 +513,10 @@ pub struct DeleteResponse {
     /// `true` if a matching record was deleted, `false` if absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted: Option<bool>,
-    /// Error message when `ok == false`.
+    /// True if SQLite committed but the Markdown projection still needs publication.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub markdown_pending: bool,
+    /// Failure message, or a projection warning when committed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -647,6 +671,15 @@ pub struct VectorStatsResponse {
     /// Error message when `ok == false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Returns `true` if `record` carries a `pinned` or `core` tag (case-insensitive).
+#[must_use]
+pub fn is_pinned_or_core(record: &MemoryRecord) -> bool {
+    record.tags.iter().any(|tag| {
+        let low = tag.trim().to_ascii_lowercase();
+        low == "pinned" || low == "core"
+    })
 }
 
 #[cfg(test)]
@@ -805,6 +838,7 @@ mod tests {
                 agent: "user".to_owned(),
                 reason: Some("updated".to_owned()),
             }],
+            spec: Default::default(),
             score: Some(0.95),
         };
 
@@ -961,4 +995,84 @@ mod tests {
             del
         );
     }
+}
+
+macro_rules! memory_enum {
+    ($name:ident { $($variant:ident => $wire:literal),+ }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name { $(#[serde(rename=$wire)] $variant),+ }
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $wire),+ }
+            }
+        }
+    }
+}
+memory_enum!(RecordType { Contract=>"contract", Regression=>"regression", Decision=>"decision" });
+memory_enum!(LifecycleState { Active=>"active", Superseded=>"superseded", Retired=>"retired" });
+memory_enum!(EvidenceState { Verified=>"verified", Drifted=>"drifted", Unverified=>"unverified" });
+memory_enum!(VaultTier { Verified=>"verified", Candidate=>"candidate" });
+memory_enum!(EdgeType { DependsOn=>"depends_on", Supersedes=>"supersedes", Contradicts=>"contradicts", References=>"references", SubsystemLink=>"subsystem_link" });
+memory_enum!(ReviewAction { List=>"list", Approve=>"approve", Reject=>"reject", Audit=>"audit" });
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordEdge {
+    pub dst_id: String,
+    pub rel_type: EdgeType,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodeAnchor {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha: Option<String>,
+}
+
+/// Empty metadata preserves the legacy write contract. An explicit v2 write
+/// without verification starts in quarantine.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecordSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_type: Option<RecordType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subsystem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle_state: Option<LifecycleState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_state: Option<EvidenceState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_tier: Option<VaultTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchors: Option<Vec<CodeAnchor>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edges: Option<Vec<RecordEdge>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportSpecRequest {
+    pub project_root: String,
+    pub subsystem: Option<String>,
+    #[serde(default)]
+    pub include_transitive: bool,
+    pub max_depth: Option<u8>,
+    #[serde(default)]
+    pub include_candidates: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CandidateReviewRequest {
+    pub project_root: String,
+    pub action: ReviewAction,
+    pub id: Option<String>,
 }

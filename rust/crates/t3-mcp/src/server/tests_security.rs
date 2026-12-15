@@ -478,7 +478,7 @@ fn memory_only_mode_filters_tools_list_and_fails_closed_on_disallowed_calls()
         .with_memory_only(true);
     assert!(server.is_memory_only());
 
-    // tools/list exposes only the 6 memory tools + plan_update (skill_read hidden)
+    // tools/list exposes only the 9 memory tools + plan_update (skill_read hidden)
     let list_resp = server.handle_request(&JsonRpcRequest {
         jsonrpc: JSONRPC_VERSION.to_owned(),
         id: JsonRpcId::Number(1),
@@ -497,6 +497,9 @@ fn memory_only_mode_filters_tools_list_and_fails_closed_on_disallowed_calls()
             TOOL_MEMORY_WRITE,
             TOOL_MEMORY_CONSOLIDATE,
             TOOL_MEMORY_ROLLBACK,
+            "memory_export_spec",
+            "memory_candidate_review",
+            "memory_transcript_search",
             TOOL_PLAN_UPDATE,
         ]
     );
@@ -598,5 +601,70 @@ fn t3_runtime_hints_defaults_custom_disabled_and_fail_closed()
     assert!(is_loopback_endpoint("http://[::1]:3773/mcp"));
     assert!(!is_loopback_endpoint("http://user:pass@127.0.0.1:3773/mcp"));
     assert!(!is_loopback_endpoint("https://example.com/mcp"));
+    Ok(())
+}
+
+#[test]
+fn transcript_search_default_disabled_and_strips_secrets_thinking_system()
+-> Result<(), Box<dyn std::error::Error>> {
+    let hub = TempDir::new("transcripts")?;
+    let project = TempDir::new("transcript-project")?;
+    let identity = VerifiedProjectIdentity::bind(&project.0)?;
+    let wid = identity.worktree().worktree_id.clone();
+    let root = identity.canonical_root().to_path_buf();
+    let mut server = McpServer::new(Some(identity), Box::new(MockBackend::default()))
+        .with_hub_dir(&hub.0)
+        .with_memory_only(true);
+    let mut call = |args| {
+        decode_tool_result(&server.handle_request(&call_tool_req(
+            12,
+            "memory_transcript_search",
+            args,
+        )))
+    };
+    let args = json!({"projectRoot":root,"query":"needle"});
+    let denied = call(args.clone())?;
+    assert_eq!(denied.is_error, Some(true));
+    assert!(serde_json::to_string(&denied)?.contains("disabled"));
+    let logs = hub.0.join("transcripts");
+    fs::create_dir(&logs)?;
+    let mut entries = vec![
+        json!({"projectRoot":root,"worktreeId":wid}),
+        json!({"role":"system","content":"needle internal"}),
+        json!({"role":"assistant","content":[{"type":"thinking","text":"needle internal"},{"type":"redacted_thinking","text":"needle internal"},{"type":"text","text":"needle clean"}]}),
+        json!({"role":"assistant","content":format!("needle {}={}", "api_key", "private")}),
+        json!({"role":"assistant","content":"needle <thinking>internal</thinking>"}),
+        json!({"type":"reasoning","role":"assistant","content":"needle internal"}),
+        json!({"role":"tool","content":"needle internal"}),
+        json!({"role":"user","content":format!("needle {}{}", "sk-", "12345678901234567890")}),
+    ];
+    let encode = |e: &[Value]| {
+        e.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    fs::write(logs.join("session.jsonl"), encode(&entries))?;
+    entries.push(json!({"projectRoot":"/another","worktreeId":wid}));
+    fs::write(logs.join("mixed.jsonl"), encode(&entries))?;
+    fs::write(logs.join("other.jsonl"), encode(&entries[..3]))?;
+    let access = json!({"version":1,"enabled":true,"transcriptSearchEnabled":true,"transcriptSessions":[
+        {"host":"t3","sessionId":"session","projectRoot":root,"worktreeId":wid},
+        {"host":"t3","sessionId":"other","projectRoot":root,"worktreeId":"wrong"},
+        {"host":"t3","sessionId":"mixed","projectRoot":root,"worktreeId":wid}]});
+    fs::write(hub.0.join("memory-access.json"), access.to_string())?;
+    let result = call(args)?;
+    let ToolContent::Text { text } = &result.content[0];
+    let data: Value = serde_json::from_str(text)?;
+    assert_eq!(
+        data["items"],
+        json!([{"host":"t3","sessionId":"session","line":3,"role":"assistant","excerpt":"needle clean"}])
+    );
+    for key in ["path", "transcriptPath", "file", "hostRelativeFile"] {
+        assert_eq!(
+            call(json!({"projectRoot":root,"query":"needle",(key):"/etc/passwd"}))?.is_error,
+            Some(true)
+        );
+    }
     Ok(())
 }

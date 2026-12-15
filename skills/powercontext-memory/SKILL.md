@@ -25,6 +25,15 @@ When MCP is unavailable, the installed CLI can resolve the same T3 project from 
 node ~/.t3/hub/bin/pc-lite.mjs recall --query "本轮任务或排障关键词"
 ```
 
+## Project Memory v2
+
+After confirming the binding, use the static `MAP.md` to locate subsystem pages in `wiki/`. Both are generated from the vault. Pass the confirmed `projectRoot` to every tool.
+
+- Use `memory_export_spec` for a complete cross-language specification with contracts, dependencies, test oracles and coverage gaps. Omit `subsystem` for the whole project or set it with `includeTransitive: true` to follow dependencies.
+- Use `memory_candidate_review` to review the candidate and verified vaults. Start with `list`, then `approve` or `reject` a candidate by ID. An `audit` can mark evidence as drifted.
+- `memory_transcript_search` is disabled by default. Use it only with explicit user authorization for this project.
+- `memory_consolidate` defaults to `dryRun: true`. Review the preview before explicitly applying changes.
+
 ## Save verified findings
 
 After verifying a non-obvious root cause or durable project constraint, write a concise, reusable finding to that same confirmed project. Avoid duplicating existing records. Read-only roles must not write. Do not save routine chatter, guesses, private credentials, or account data.

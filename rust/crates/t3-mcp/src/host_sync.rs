@@ -722,16 +722,9 @@ fn inspect_toml_doc(doc: &DocumentMut, spec: &McpServerSpec) -> EntryInspection 
         return EntryInspection::Missing;
     };
 
-    if let Some(tbl) = entry_item.as_table() {
-        inspect_toml_table_entry(tbl, spec)
-    } else if let Some(inline) = entry_item.as_inline_table() {
-        inspect_toml_inline_entry(inline, spec)
-    } else {
-        EntryInspection::Conflict("existing entry is not a TOML table".to_owned())
-    }
-}
-
-fn inspect_toml_table_entry(tbl: &Table, spec: &McpServerSpec) -> EntryInspection {
+    let Some(tbl) = entry_item.as_table_like() else {
+        return EntryInspection::Conflict("existing entry is not a TOML table".to_owned());
+    };
     for (k, _) in tbl.iter() {
         if !is_allowed_managed_key(k) {
             return EntryInspection::Conflict(format!(
@@ -823,76 +816,6 @@ fn inspect_toml_table_entry(tbl: &Table, spec: &McpServerSpec) -> EntryInspectio
     }
 }
 
-fn inspect_toml_inline_entry(inline: &InlineTable, spec: &McpServerSpec) -> EntryInspection {
-    for (k, _) in inline.iter() {
-        if !is_allowed_managed_key(k) {
-            return EntryInspection::Conflict(format!(
-                "existing entry contains custom option '{k}'"
-            ));
-        }
-    }
-
-    if let Some(enabled) = inline.get("enabled")
-        && enabled.as_bool() != Some(true)
-    {
-        return EntryInspection::Conflict("existing entry is explicitly disabled".to_owned());
-    }
-    if let Some(disabled) = inline.get("disabled")
-        && disabled.as_bool() != Some(false)
-    {
-        return EntryInspection::Conflict("existing entry is explicitly disabled".to_owned());
-    }
-    if let Some(kind) = inline.get("type")
-        && kind.as_str() != Some("stdio")
-    {
-        return EntryInspection::Conflict("existing entry uses non-stdio transport".to_owned());
-    }
-
-    let Some(cmd) = inline.get("command").and_then(TomlValue::as_str) else {
-        return EntryInspection::Conflict("existing entry is missing string 'command'".to_owned());
-    };
-
-    let existing_args = match inline.get("args") {
-        None => Vec::new(),
-        Some(val) => match extract_toml_string_array(val.as_array()) {
-            Some(v) => v,
-            None => {
-                return EntryInspection::Conflict(
-                    "existing entry has non-string 'args'".to_owned(),
-                );
-            }
-        },
-    };
-
-    if !is_managed_entry(cmd, &existing_args, spec) {
-        return EntryInspection::Conflict(format!(
-            "existing entry uses non-managed command '{cmd}'"
-        ));
-    }
-
-    let existing_env = match inline.get("env") {
-        None => BTreeMap::new(),
-        Some(val) => match val.as_inline_table().and_then(extract_inline_env) {
-            Some(map) => map,
-            None => {
-                return EntryInspection::Conflict("existing entry has invalid 'env'".to_owned());
-            }
-        },
-    };
-
-    if existing_env.keys().any(|k| !spec.env.contains_key(k)) {
-        return EntryInspection::Conflict(
-            "existing entry contains custom env variables".to_owned(),
-        );
-    }
-
-    if cmd == spec.command && existing_args == spec.args && existing_env == spec.env {
-        EntryInspection::ManagedUnchanged
-    } else {
-        EntryInspection::ManagedNeedsUpdate
-    }
-}
-
 fn extract_toml_string_array(arr: Option<&Array>) -> Option<Vec<String>> {
     let arr = arr?;
     let mut out = Vec::with_capacity(arr.len());
@@ -902,26 +825,11 @@ fn extract_toml_string_array(arr: Option<&Array>) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn extract_inline_env(tbl: &InlineTable) -> Option<BTreeMap<String, String>> {
-    let mut map = BTreeMap::new();
-    for (k, v) in tbl.iter() {
-        map.insert(k.to_owned(), v.as_str()?.to_owned());
-    }
-    Some(map)
-}
-
 fn extract_toml_env(item: &Item) -> Option<BTreeMap<String, String>> {
-    if let Some(tbl) = item.as_table() {
-        let mut map = BTreeMap::new();
-        for (k, v) in tbl.iter() {
-            map.insert(k.to_owned(), v.as_str()?.to_owned());
-        }
-        return Some(map);
-    }
-    if let Some(inline) = item.as_inline_table() {
-        return extract_inline_env(inline);
-    }
-    None
+    item.as_table_like()?
+        .iter()
+        .map(|(k, v)| Some((k.to_owned(), v.as_str()?.to_owned())))
+        .collect()
 }
 
 fn apply_spec_to_toml_servers(servers: &mut Table, spec: &McpServerSpec) {

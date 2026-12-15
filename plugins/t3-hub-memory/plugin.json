@@ -2,16 +2,16 @@
   "id": "t3-hub-memory",
   "name": "T3 Hub Memory",
   "displayName": "T3 Hub 记忆引擎",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "T3 Hub Official",
   "category": "memory",
   "official": true,
-  "description": "项目级跨会话长期记忆、Markdown 版本历史回滚、本地向量语义检索与多 Agent MCP 接入工作台。",
-  "descriptionEn": "Project-scoped long-term memory, Markdown version history, local vector search, and multi-agent MCP onboarding.",
+  "description": "Project Memory v2 使用 6 张 SQLite STRICT 表存储项目记忆，生成静态 MAP.md，支持跨语言规格导出与候选仓、已验证仓双仓审校。",
+  "descriptionEn": "Project Memory v2 stores project knowledge in six SQLite STRICT tables, generates a static MAP.md, exports cross-language specifications, and supports review across candidate and verified vaults.",
   "icon": "memory",
   "repoUrl": "https://github.com/kingmaozi/t3-code-hud/tree/main/plugins/t3-hub-memory",
   "slots": ["title-bar", "drawer", "settings-tab"],
   "backend": "./backend.cjs",
   "ui": "./ui.js",
-  "capabilities": ["memory", "vector-search", "mcp-access", "history-rollback"]
+  "capabilities": ["memory", "vector-search", "mcp-access", "history-rollback", "spec-export", "candidate-review", "static-map"]
 }

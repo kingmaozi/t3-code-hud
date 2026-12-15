@@ -344,7 +344,7 @@ pub fn parse_markdown_entries(text: &str, fallback_kind: &str) -> Vec<ParsedMark
                 marker_ref,
                 acc.raw_history_json.as_deref(),
             );
-        let content = acc.content_lines.join("\n").trim().to_owned();
+        let content = acc.content_lines.join("\n").trim_matches('\n').to_owned();
 
         out.push(ParsedMarkdownEntry {
             id,
@@ -604,7 +604,11 @@ struct FileCheck {
     text: String,
 }
 
-fn inspect_markdown_file(guard: &SafePathGuard, file_path: &Path) -> T3Result<Option<FileCheck>> {
+fn inspect_markdown_file(
+    conn: &Connection,
+    guard: &SafePathGuard,
+    file_path: &Path,
+) -> T3Result<Option<FileCheck>> {
     let meta = match fs::symlink_metadata(file_path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -617,6 +621,18 @@ fn inspect_markdown_file(guard: &SafePathGuard, file_path: &Path) -> T3Result<Op
     }
     if !meta.file_type().is_file() {
         return Ok(None);
+    }
+    // A large generated projection remains usable on subsequent writes.
+    // Only verify an already tracked size, never parse oversized external input.
+    if meta.len() > MAX_MARKDOWN_BYTES
+        && let Some(snap) = get_vault_sync(conn, &file_path.to_string_lossy())?
+        && snap.file_size == Some(meta.len())
+    {
+        let file = guard.open_regular_nofollow(file_path)?;
+        let limited = std::io::Read::take(file, meta.len().saturating_add(1));
+        if t3_core::project::sha256_reader(limited)? == snap.content_hash {
+            return Ok(None);
+        }
     }
     let bytes = guard.read_regular_limited(file_path, MAX_MARKDOWN_BYTES)?;
     let size = bytes.len() as u64;
@@ -644,7 +660,7 @@ fn is_markdown_file_changed_fast(
     guard: &SafePathGuard,
     file_path: &Path,
 ) -> T3Result<bool> {
-    let Some(check) = inspect_markdown_file(guard, file_path)? else {
+    let Some(check) = inspect_markdown_file(conn, guard, file_path)? else {
         return Ok(false);
     };
     let Some(snap) = get_vault_sync(conn, &check.path_str)? else {
@@ -778,7 +794,7 @@ fn load_existing_scope_rows(
         MemoryScope::Shared => {
             let sql = format!(
                 "SELECT {MEMORY_SELECT_COLS} FROM memories
-                 WHERE project_slug = ?1 AND module = ?2
+                 WHERE project_slug = ?1 AND module = ?2 AND id IN (SELECT id FROM records WHERE vault_tier='verified' AND lifecycle_state='active')
                    AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = '')"
             );
             let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
@@ -792,7 +808,7 @@ fn load_existing_scope_rows(
         MemoryScope::Worktree => {
             let sql = format!(
                 "SELECT {MEMORY_SELECT_COLS} FROM memories
-                 WHERE project_slug = ?1 AND module = ?2
+                 WHERE project_slug = ?1 AND module = ?2 AND id IN (SELECT id FROM records WHERE vault_tier='verified' AND lifecycle_state='active')
                    AND memory_scope = 'worktree' AND worktree_id = ?3"
             );
             let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
@@ -805,6 +821,16 @@ fn load_existing_scope_rows(
         }
     }
     Ok(rows)
+}
+
+#[derive(Default)]
+struct PendingDeletes {
+    original_count: usize,
+    ids: Vec<String>,
+}
+
+fn excessive_deletion(count: usize, original: usize) -> bool {
+    count >= 2 && count > original / 5
 }
 
 struct PendingRewrite {
@@ -829,6 +855,7 @@ fn sync_one_scope_file(
     target: &SyncScopeTarget<'_>,
     stats: &mut SyncStats,
     rewrites: &mut Vec<PendingRewrite>,
+    deletes: &mut PendingDeletes,
 ) -> T3Result<()> {
     let SyncScopeTarget {
         file_path,
@@ -838,7 +865,7 @@ fn sync_one_scope_file(
         scope,
         worktree_id,
     } = *target;
-    let Some(check) = inspect_markdown_file(guard, file_path)? else {
+    let Some(check) = inspect_markdown_file(conn, guard, file_path)? else {
         return Ok(());
     };
     if let Some(snap) = get_vault_sync(conn, &check.path_str)?
@@ -925,8 +952,40 @@ fn sync_one_scope_file(
 
     assert_markdown_ownership(conn, &entries, slug, module, scope, worktree_id)?;
 
+    let missing = existing.iter().filter(|r| !seen_ids.contains(&r.id));
+    let delete_count = missing.clone().count();
+    let orphan_marker = check
+        .text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("<!-- mem:"))
+        .count()
+        > entries.iter().filter(|e| e.has_marker).count();
+    let unsafe_reason = if check.size == 0 || (entries.is_empty() && !existing.is_empty()) {
+        Some("empty file or no valid level-2 headings")
+    } else if delete_count > 0
+        && (orphan_marker || check.text.lines().any(|line| line.trim() == "##"))
+    {
+        Some("damaged Markdown headings or orphaned markers")
+    } else if missing
+        .clone()
+        .any(crate::anti_pollution::is_pinned_or_core)
+    {
+        Some("would remove a pinned/core memory")
+    } else if excessive_deletion(delete_count, existing.len()) {
+        Some("would remove more than 20% of this module")
+    } else {
+        None
+    };
+    if let Some(reason) = unsafe_reason {
+        return Err(T3Error::Other(format!(
+            "unsafe Markdown import for {}: {reason}",
+            module.as_str()
+        )));
+    }
+
     let mut file_upserted = 0usize;
-    let mut file_deleted = 0usize;
+    deletes.original_count += existing.len();
+    deletes.ids.extend(missing.map(|row| row.id.clone()));
 
     for entry in &mut entries {
         let Some(id) = entry.id.clone() else {
@@ -934,6 +993,9 @@ fn sync_one_scope_file(
         };
         let existing_row = by_id.get(&id);
 
+        if existing_row.is_none() && conn.query_row("SELECT EXISTS(SELECT 1 FROM records WHERE id=?1 AND (vault_tier='candidate' OR lifecycle_state!='active'))",[&id],|r|r.get::<_,bool>(0)).map_err(sqlite_err)? {
+            return Err(T3Error::Other("unsafe Markdown import: hidden record requires review".into()));
+        }
         if let Some(row) = existing_row {
             if !entry.has_meta {
                 entry.version = row.version;
@@ -992,6 +1054,7 @@ fn sync_one_scope_file(
                     last_recalled_at: entry.last_recalled_at.clone(),
                     supersedes_id: entry.supersedes_id.clone(),
                     history: entry.history.clone(),
+                    spec: Default::default(),
                     score: None,
                 };
                 upsert_record_with_history_extras(conn, &rec, Some(&entry.history_extras))?;
@@ -1008,6 +1071,16 @@ fn sync_one_scope_file(
                     && row.version == entry.version.max(1)
                     && row.supersedes_id == entry.supersedes_id
                     && row.history == entry.history;
+                if !same
+                    && (crate::is_pinned_or_core(row)
+                        || entry.tags.iter().any(|t| {
+                            matches!(t.trim().to_ascii_lowercase().as_str(), "pinned" | "core")
+                        }))
+                {
+                    return Err(T3Error::Other(
+                        "unsafe Markdown import: changes a pinned/core memory".into(),
+                    ));
+                }
                 if !same {
                     let fresh_ts = now_iso();
                     let rec = MemoryRecord {
@@ -1031,6 +1104,7 @@ fn sync_one_scope_file(
                         last_recalled_at: entry.last_recalled_at.clone(),
                         supersedes_id: entry.supersedes_id.clone(),
                         history: entry.history.clone(),
+                        spec: Default::default(),
                         score: None,
                     };
                     upsert_record_with_history_extras(conn, &rec, Some(&entry.history_extras))?;
@@ -1043,14 +1117,6 @@ fn sync_one_scope_file(
                     needs_rewrite = true;
                 }
             }
-        }
-    }
-
-    for row in &existing {
-        if !seen_ids.contains(&row.id) {
-            delete_record_by_id(conn, &row.id)?;
-            stats.invalidated_vector_ids.push(row.id.clone());
-            file_deleted += 1;
         }
     }
 
@@ -1091,6 +1157,7 @@ fn sync_one_scope_file(
                     last_recalled_at: e.last_recalled_at,
                     supersedes_id: e.supersedes_id,
                     history: e.history,
+                    spec: Default::default(),
                     score: None,
                 })
             })
@@ -1111,12 +1178,11 @@ fn sync_one_scope_file(
         )?;
     }
 
-    if file_upserted > 0 || file_deleted > 0 || needs_rewrite {
+    if file_upserted > 0 || delete_count > 0 || needs_rewrite {
         stats.changed_files += 1;
         stats.synced = true;
     }
     stats.upserted += file_upserted;
-    stats.deleted += file_deleted;
     Ok(())
 }
 
@@ -1140,9 +1206,9 @@ pub fn sync_project_markdown_under_lock(
 
     let mut stats = SyncStats::default();
     let mut rewrites = Vec::new();
+    let mut deletes = PendingDeletes::default();
 
-    conn.execute_batch("BEGIN IMMEDIATE").map_err(sqlite_err)?;
-    let tx_res = (|| -> T3Result<()> {
+    run_in_immediate_tx(conn, |conn| {
         for module in ALL_MODULES {
             let f = module_file_for(vault_dir, slug, module);
             sync_one_scope_file(
@@ -1158,6 +1224,7 @@ pub fn sync_project_markdown_under_lock(
                 },
                 &mut stats,
                 &mut rewrites,
+                &mut deletes,
             )?;
         }
         if !worktree_id.is_empty() {
@@ -1176,26 +1243,27 @@ pub fn sync_project_markdown_under_lock(
                     },
                     &mut stats,
                     &mut rewrites,
+                    &mut deletes,
                 )?;
             }
         }
+        // Do not let several individually small edits bypass the batch limit.
+        if excessive_deletion(deletes.ids.len(), deletes.original_count) {
+            return Err(T3Error::Other(
+                "unsafe Markdown import: would remove more than 20% of changed modules".to_owned(),
+            ));
+        }
+        stats.deleted = deletes.ids.len();
+        for id in deletes.ids {
+            delete_record_by_id(conn, &id)?;
+            stats.invalidated_vector_ids.push(id);
+        }
         Ok(())
-    })();
-
-    match tx_res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT").map_err(sqlite_err)?;
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            return Err(err);
-        }
-    }
+    })?;
 
     for rw in rewrites {
         let rendered = serialize_entries_with_extras(rw.module, &rw.records, &rw.extras);
-        guard.atomic_write_0600(&rw.file_path, rendered.as_bytes())?;
-        record_file_sync_state(conn, guard, &rw.file_path)?;
+        publish_rendered(conn, guard, &rw.file_path, rendered.as_bytes())?;
     }
 
     Ok(stats)
@@ -1207,7 +1275,7 @@ pub fn record_file_sync_state(
     guard: &SafePathGuard,
     file_path: &Path,
 ) -> T3Result<()> {
-    if let Some(check) = inspect_markdown_file(guard, file_path)? {
+    if let Some(check) = inspect_markdown_file(conn, guard, file_path)? {
         run_in_immediate_tx(conn, |conn| {
             put_vault_sync(
                 conn,
@@ -1219,6 +1287,28 @@ pub fn record_file_sync_state(
         })?;
     }
     Ok(())
+}
+
+/// Hash exactly the bytes published. The import size limit does not apply
+/// to a projection built from trusted, committed SQLite state.
+fn publish_rendered(
+    conn: &Connection,
+    guard: &SafePathGuard,
+    path: &Path,
+    bytes: &[u8],
+) -> T3Result<()> {
+    guard.atomic_write_0600(path, bytes)?;
+    let mtime_ms = file_mtime_ms(&fs::symlink_metadata(path)?);
+    let hash = sha256_hex(bytes);
+    run_in_immediate_tx(conn, |conn| {
+        put_vault_sync(
+            conn,
+            &path.to_string_lossy(),
+            mtime_ms,
+            &hash,
+            Some(bytes.len() as u64),
+        )
+    })
 }
 
 fn load_history_extras_for_records(
@@ -1257,7 +1347,7 @@ pub fn rewrite_project_modules(
         // Rewrite shared module file.
         let shared_sql = format!(
             "SELECT {MEMORY_SELECT_COLS} FROM memories
-             WHERE project_slug = ?1 AND module = ?2
+             WHERE project_slug = ?1 AND module = ?2 AND id IN (SELECT id FROM records WHERE vault_tier='verified' AND lifecycle_state='active')
                AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = '')
              ORDER BY created_at ASC, id ASC"
         );
@@ -1275,8 +1365,7 @@ pub fn rewrite_project_modules(
         let shared_extras = load_history_extras_for_records(conn, &shared_rows)?;
         let shared_path = module_file_for(vault_dir, slug, module);
         let shared_text = serialize_entries_with_extras(module, &shared_rows, &shared_extras);
-        guard.atomic_write_0600(&shared_path, shared_text.as_bytes())?;
-        record_file_sync_state(conn, guard, &shared_path)?;
+        publish_rendered(conn, guard, &shared_path, shared_text.as_bytes())?;
 
         // Determine which worktree directories to rewrite.
         let mut wt_ids: HashSet<String> = HashSet::new();
@@ -1336,7 +1425,7 @@ pub fn rewrite_project_modules(
 
         let wt_sql = format!(
             "SELECT {MEMORY_SELECT_COLS} FROM memories
-             WHERE project_slug = ?1 AND module = ?2
+             WHERE project_slug = ?1 AND module = ?2 AND id IN (SELECT id FROM records WHERE vault_tier='verified' AND lifecycle_state='active')
                AND memory_scope = 'worktree' AND worktree_id = ?3
              ORDER BY created_at ASC, id ASC"
         );
@@ -1355,8 +1444,7 @@ pub fn rewrite_project_modules(
             let wt_extras = load_history_extras_for_records(conn, &wt_rows)?;
             let wt_path = worktree_module_file_for(vault_dir, slug, &wid, module);
             let wt_text = serialize_entries_with_extras(module, &wt_rows, &wt_extras);
-            guard.atomic_write_0600(&wt_path, wt_text.as_bytes())?;
-            record_file_sync_state(conn, guard, &wt_path)?;
+            publish_rendered(conn, guard, &wt_path, wt_text.as_bytes())?;
         }
     }
     Ok(())
@@ -1397,6 +1485,7 @@ mod tests {
                 agent: "user".to_owned(),
                 reason: Some("updated".to_owned()),
             }],
+            spec: Default::default(),
             score: None,
         };
 
@@ -1463,6 +1552,7 @@ mod tests {
             last_recalled_at: None,
             supersedes_id: None,
             history: Vec::new(),
+            spec: Default::default(),
             score: None,
         };
 

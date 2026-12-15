@@ -12,6 +12,8 @@ const RUST_MEMORY_METHODS = new Set([
   "rollbackMemory",
   "deleteMemory",
   "consolidateMemories",
+  "exportSpec",
+  "candidateReview",
   "getOverview",
   "getMemoryHealth",
   "reindexVectors",

@@ -91,12 +91,14 @@ impl MemoryVault {
         options: SaveOptions,
     ) -> T3Result<SaveDetailedResponse> {
         self.require_writable()?;
+        crate::schema::engineering::validate(&req.spec)?;
+        let structured = req.spec != Default::default();
         let title = req.title.trim().to_owned();
-        let content = req.content.trim().to_owned();
+        let content = req.content.clone();
         if title.is_empty() {
             return Ok(save_detailed_err("title required"));
         }
-        if content.is_empty() {
+        if content.trim().is_empty() {
             return Ok(save_detailed_err("content required"));
         }
 
@@ -113,21 +115,26 @@ impl MemoryVault {
             });
         }
 
-        if let Some(req_wid) = req.worktree_id.as_deref()
-            && req_wid != bound.worktree_id
-        {
-            return Err(T3Error::InvalidProjectScope(
-                "memory belongs to another worktree".to_owned(),
-            ));
-        }
-
         let explicit_id = req.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let supersedes_id = req
             .supersedes_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let target_id = explicit_id.or(supersedes_id);
+        if explicit_id.is_some() && explicit_id == supersedes_id {
+            return Ok(save_detailed_err("supersedesId cannot reference itself"));
+        }
+        if explicit_id.is_none()
+            && supersedes_id.is_none()
+            && req
+                .worktree_id
+                .as_deref()
+                .is_some_and(|wid| wid != bound.worktree_id)
+        {
+            return Err(T3Error::InvalidProjectScope(
+                "memory belongs to another worktree".to_owned(),
+            ));
+        }
 
         let inferred_scope =
             match infer_scope_from_kind_and_tags(req.kind.as_deref().unwrap_or(""), &req.tags) {
@@ -136,7 +143,10 @@ impl MemoryVault {
             };
         let mut save_scope = req.scope.unwrap_or(inferred_scope);
         if save_scope == MemoryScope::Worktree && bound.worktree_id.is_empty() {
-            if req.scope == Some(MemoryScope::Worktree) {
+            if req.scope == Some(MemoryScope::Worktree)
+                && explicit_id.is_none()
+                && supersedes_id.is_none()
+            {
                 return Err(T3Error::InvalidProjectScope(
                     "select a linked worktree for worktree memory".to_owned(),
                 ));
@@ -210,7 +220,7 @@ impl MemoryVault {
             content,
             agent,
             tags: req.tags.clone(),
-            content_hash: Some(ch.clone()),
+            content_hash: Some(ch),
             created_at: now.clone(),
             updated_at: now,
             scope: save_scope,
@@ -221,6 +231,7 @@ impl MemoryVault {
             last_recalled_at: None,
             supersedes_id: None,
             history: Vec::new(),
+            spec: Default::default(),
             score: Some(0.0),
         };
 
@@ -245,7 +256,6 @@ impl MemoryVault {
         }
 
         let mut db = self.lock_db()?;
-        let _ = self.refresh_vector_index_if_stale(db.conn())?;
 
         // Merge target read, ownership/protection/scope checks, duplicate/conflict check,
         // upsert, vector update, and transactional outbox marker in one transaction.
@@ -254,6 +264,7 @@ impl MemoryVault {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_err)?;
 
+        let prior_generation = crate::schema::vector_generation(&tx, &bound.slug)?;
         let tx_res: T3Result<SaveTxOutcome> = (|| -> T3Result<SaveTxOutcome> {
             bound.identity.verify_unchanged()?;
             let _owners = assert_project_rows_bound(
@@ -268,67 +279,76 @@ impl MemoryVault {
             let mut action = "created".to_owned();
             let mut reason: Option<&'static str> = None;
 
-            if let Some(tid) = target_id {
+            if let Some(tid) = explicit_id.or(supersedes_id) {
                 if let Some(own) = inspect_record_ownership(&tx, tid)? {
                     assert_record_ownership_for_bound(&own, bound)?;
                 }
                 let row = get_scoped_record_by_id(&tx, tid, &bound.slug, &bound.worktree_id)?;
-                if row.is_none() && supersedes_id.is_some() {
-                    return Ok(SaveTxOutcome::EarlyReturn(Box::new(save_detailed_err(
-                        format!("memory not found: {tid}"),
-                    ))));
-                }
                 if let Some(found) = row {
-                    // Pin Shield: when reject_protected_supersedes == Some(true) (Agent write path),
-                    // block BOTH `supersedes_id` AND in-place `id` edits on pinned/core records!
-                    if req.reject_protected_supersedes == Some(true)
+                    if req.scope.is_some_and(|scope| scope != found.scope)
+                        || req
+                            .worktree_id
+                            .as_deref()
+                            .is_some_and(|wid| wid != found.worktree_id)
+                    {
+                        return Ok(SaveTxOutcome::EarlyReturn(Box::new(save_detailed_err(
+                            if explicit_id.is_some() {
+                                "cannot change memory scope on direct edit; use promote"
+                            } else {
+                                "supersedesId cannot change memory scope"
+                            },
+                        ))));
+                    }
+                    if (req.reject_protected_supersedes == Some(true) || supersedes_id.is_some())
                         && is_auto_evolve_protected(&found)
                     {
                         return Ok(SaveTxOutcome::EarlyReturn(Box::new(save_detailed_err(
                             "protected memory requires a human edit",
                         ))));
                     }
-                    if supersedes_id.is_some() {
-                        if let Some(explicit_sc) = req.scope
-                            && explicit_sc != found.scope
-                        {
-                            return Ok(SaveTxOutcome::EarlyReturn(Box::new(save_detailed_err(
-                                "supersedesId cannot change memory scope",
-                            ))));
-                        }
-                        incoming.scope = found.scope;
-                        incoming.worktree_id = found.worktree_id.clone();
-                        if incoming.branch_name.is_empty() {
-                            incoming.branch_name = found.branch_name.clone();
-                        }
-                    } else if req.scope.is_none() {
-                        // Preserve existing record scope & worktree_id when `scope` is omitted.
-                        incoming.scope = found.scope;
-                        incoming.worktree_id = found.worktree_id.clone();
-                        if incoming.branch_name.is_empty() {
-                            incoming.branch_name = found.branch_name.clone();
-                        }
+                    incoming.scope = found.scope;
+                    incoming.worktree_id = found.worktree_id.clone();
+                    if incoming.branch_name.is_empty() {
+                        incoming.branch_name = found.branch_name.clone();
                     }
                     existing = Some(found);
+                } else if supersedes_id.is_some() {
+                    return Ok(SaveTxOutcome::EarlyReturn(Box::new(save_detailed_err(
+                        format!("memory not found: {tid}"),
+                    ))));
+                } else if req.scope == Some(MemoryScope::Worktree) && bound.worktree_id.is_empty()
+                    || req
+                        .worktree_id
+                        .as_deref()
+                        .is_some_and(|wid| wid != bound.worktree_id)
+                {
+                    return Err(T3Error::InvalidProjectScope(
+                        "invalid worktree for new memory".to_owned(),
+                    ));
                 }
                 incoming.id = tid.to_owned();
-                if supersedes_id.is_some() && explicit_id.is_none() {
+                if let Some(sid) = supersedes_id {
+                    if let Some(error) =
+                        validate_supersession(&tx, bound, &incoming, explicit_id, sid)?
+                    {
+                        return Ok(SaveTxOutcome::EarlyReturn(Box::new(save_detailed_err(
+                            error,
+                        ))));
+                    }
+                    // A standalone supersession creates a revision of the target.
+                    // Only two distinct IDs describe an edge between records.
+                    if explicit_id.is_some() {
+                        incoming.supersedes_id = Some(sid.to_owned());
+                    }
                     action = "superseded".to_owned();
                     reason = Some("superseded");
                 } else {
                     action = "updated".to_owned();
                     reason = Some("manual-edit");
                 }
-            } else {
+            } else if !structured || conflict_guard {
                 // Exact content_hash dedup inside same (slug, module, scope, worktree_id).
-                if let Some(mut dup) = find_exact_hash_duplicate(
-                    &tx,
-                    &bound.slug,
-                    module,
-                    incoming.scope,
-                    &incoming.worktree_id,
-                    &ch,
-                )? {
+                if !structured && let Some(mut dup) = find_exact_hash_duplicate(&tx, &incoming)? {
                     dup.score = Some(0.0);
                     return Ok(SaveTxOutcome::EarlyReturn(Box::new(SaveDetailedResponse {
                         response: SaveResponse {
@@ -374,6 +394,9 @@ impl MemoryVault {
                         let inc_title_toks = lexical_tokens(&incoming.title);
                         let inc_body_toks =
                             lexical_tokens(&format!("{} {}", incoming.title, incoming.content));
+                        if inc_unit_and_model.is_some() {
+                            self.refresh_vector_index_if_stale(&tx, &bound.slug)?;
+                        }
                         let vec_guard = self.vector_index.read().ok();
 
                         struct RankedCand {
@@ -387,6 +410,11 @@ impl MemoryVault {
                         let new_pair = format!("{}\n{}", incoming.title, incoming.content);
                         let mut ranked: Vec<RankedCand> = Vec::with_capacity(candidates.len());
                         for cand in candidates {
+                            // Hash collisions already failed exact comparison above.
+                            // Never silently auto-merge distinct titles or indentation.
+                            if !conflict_guard && cand.content_hash == incoming.content_hash {
+                                continue;
+                            }
                             let cos = if let (Some((u_inc, active_model)), Some(vidx)) =
                                 (inc_unit_and_model.as_ref(), vec_guard.as_ref())
                             {
@@ -532,7 +560,9 @@ impl MemoryVault {
                 item.version = ex.version.max(1);
                 item.hit_count = ex.hit_count;
                 item.last_recalled_at = ex.last_recalled_at.clone();
-                item.supersedes_id = ex.supersedes_id.clone();
+                if item.supersedes_id.is_none() {
+                    item.supersedes_id = ex.supersedes_id.clone();
+                }
                 item.history = ex.history.clone();
 
                 if action == "merged" {
@@ -547,6 +577,7 @@ impl MemoryVault {
 
                 let changed = ex.title != item.title || ex.content != item.content;
                 if !changed
+                    && !structured
                     && action != "merged"
                     && item.module == ex.module
                     && item.kind == ex.kind
@@ -554,6 +585,7 @@ impl MemoryVault {
                     && item.agent == ex.agent
                     && item.scope == ex.scope
                     && item.worktree_id == ex.worktree_id
+                    && item.supersedes_id == ex.supersedes_id
                 {
                     let mut dedup_item = ex.clone();
                     dedup_item.score = Some(0.0);
@@ -583,9 +615,6 @@ impl MemoryVault {
                     item.version = ex.version.max(1).saturating_add(1);
                     item.history = archive_revision(ex, reason);
                 }
-                if let Some(sid) = supersedes_id {
-                    item.supersedes_id = Some(sid.to_owned());
-                }
             }
 
             item.content_hash = Some(content_hash_for(&item.content));
@@ -601,6 +630,13 @@ impl MemoryVault {
                 && ex.module != item.module
             {
                 affected_mods.push(ex.module);
+            }
+            if let Some(sid) = item.supersedes_id.as_ref()
+                && let Some(old) =
+                    get_scoped_record_by_id(&tx, sid, &bound.slug, &bound.worktree_id)?
+                && !affected_mods.contains(&old.module)
+            {
+                affected_mods.push(old.module);
             }
             let mut deleted_wt_hints = Vec::new();
             if let Some(ref ex) = existing
@@ -619,14 +655,36 @@ impl MemoryVault {
                 updated_at: item.updated_at.clone(),
             };
 
+            if existing.is_none()
+                && tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM records WHERE id=?1)",
+                        [&item.id],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(sqlite_err)?
+            {
+                return Err(T3Error::InvalidProjectScope("reserved record id".into()));
+            }
+            if existing.is_some() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM records WHERE id=?1 AND vault_tier='candidate')",
+                [&item.id],|r|r.get::<_,bool>(0)
+            ).map_err(sqlite_err)? {
+                return Err(T3Error::Protocol("candidate requires review".into()));
+            }
             upsert_record(&tx, &item)?;
+            crate::schema::engineering::apply(&tx, &item, &req.spec)?;
+            crate::schema::engineering::hydrate(&tx, std::slice::from_mut(&mut item))?;
             let vector_update = if text_changed {
                 delete_vector(&tx, &item.id)?;
                 if final_embed_text != incoming_embed_text {
                     VectorUpdate::Reembed
                 } else if let Some((vector, model)) = precomputed {
-                    put_vector(&tx, &item.id, &model, &vector, &item.updated_at)?;
-                    VectorUpdate::Precomputed(vector, model)
+                    if put_vector(&tx, &item.id, &model, &vector, &item.updated_at)? {
+                        VectorUpdate::Precomputed(vector, model)
+                    } else {
+                        VectorUpdate::Invalidate
+                    }
                 } else {
                     VectorUpdate::Invalidate
                 }
@@ -654,6 +712,7 @@ impl MemoryVault {
             SaveTxOutcome::EarlyReturn(response) => return Ok(*response),
             SaveTxOutcome::Committed(committed) => *committed,
         };
+        let committed_generation = crate::schema::vector_generation(&tx, &bound.slug)?;
         tx.commit().map_err(sqlite_err)?;
 
         if let Ok(mut idx) = self.vector_index.write() {
@@ -674,20 +733,14 @@ impl MemoryVault {
                 }
                 VectorUpdate::Unchanged => {
                     // A metadata-only update can still change the scope of the cached vector.
-                    if let Some((key, unit)) = idx.get_unit_vector(&item.id) {
-                        let slug = key.project_slug.clone();
-                        let model = key.model_id.clone();
-                        let unit = unit.to_vec();
-                        idx.upsert_normalized_scoped(
-                            slug,
-                            model,
-                            item.id.clone(),
-                            item.scope,
-                            item.worktree_id.clone(),
-                            &unit,
-                        );
-                    }
+                    idx.update_scope(&item.id, item.scope, item.worktree_id.clone());
                 }
+            }
+            // Only advance an already complete bucket. A concurrent writer's
+            // generation must never be attributed to this one local update.
+            if idx.generations.get(&bound.slug) == Some(&prior_generation) {
+                idx.generations
+                    .insert(bound.slug.clone(), committed_generation);
             }
         }
 
@@ -722,4 +775,37 @@ impl MemoryVault {
             markdown_pending,
         })
     }
+}
+
+/// Follow only scoped, verified predecessors under the same immediate transaction.
+fn validate_supersession(
+    conn: &rusqlite::Connection,
+    bound: &BoundProject,
+    incoming: &MemoryRecord,
+    explicit_id: Option<&str>,
+    sid: &str,
+) -> T3Result<Option<&'static str>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut next = Some(sid.to_owned());
+    while let Some(id) = next {
+        if explicit_id == Some(id.as_str()) || !seen.insert(id.clone()) {
+            return Ok(Some("supersedesId would create a cycle"));
+        }
+        let Some(owner) = inspect_record_ownership(conn, &id)? else {
+            return Ok((id == sid).then_some("supersedesId target not found"));
+        };
+        assert_record_ownership_for_bound(&owner, bound)?;
+        let Some(target) = get_scoped_record_by_id(conn, &id, &bound.slug, &bound.worktree_id)?
+        else {
+            return Ok(Some("supersedesId target not found"));
+        };
+        if target.scope != incoming.scope || target.worktree_id != incoming.worktree_id {
+            return Ok(Some("supersedesId cannot change memory scope"));
+        }
+        if id == sid && is_auto_evolve_protected(&target) {
+            return Ok(Some("protected memory requires a human edit"));
+        }
+        next = target.supersedes_id;
+    }
+    Ok(None)
 }

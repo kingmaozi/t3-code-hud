@@ -13,7 +13,6 @@
 //!   [`PublishedFileGuard`] that reclaims the published file on failure only after
 //!   verifying `(dev, ino)` matches inside the pinned parent `dirfd`.
 
-use super::sha256_stream::hash_file_streaming;
 use super::{
     SIDECAR_SUFFIXES, VaultDb, retry_sqlite_busy, run_in_immediate_tx, sqlite_err,
     verify_parent_dir_unchanged,
@@ -27,6 +26,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use t3_core::project::sha256_counted as hash_file_streaming;
 use t3_core::{SafePathGuard, T3Error, T3Result};
 
 #[cfg(unix)]

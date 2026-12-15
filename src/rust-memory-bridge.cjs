@@ -12,6 +12,7 @@ const SIGKILL_GRACE_MS = 500;
 const WRITE_METHODS = new Set([
   "save", "saveMemory", "delete", "deleteMemory", "rollback", "rollbackMemory",
   "consolidate", "consolidateMemories", "reindex", "reindexVectors", "syncFromMarkdownIfChanged",
+  "candidateReview",
 ]);
 
 function isExecutableFile(candidate) {
@@ -252,6 +253,8 @@ function createRustMemoryBridge(options = {}) {
     rollbackMemory: (params = {}) => call("rollbackMemory", params || {}),
     deleteMemory: (params = {}) => call("deleteMemory", params || {}),
     consolidateMemories: (params = {}) => call("consolidateMemories", params || {}),
+    exportSpec: (params = {}) => call("exportSpec", params || {}),
+    candidateReview: (params = {}) => call("candidateReview", params || {}),
     getOverview: (params = {}) => call("getOverview", params || {}),
     getMemoryHealth: (params = {}) => call("getMemoryHealth", params || {}),
     getVectorStats: (params = {}) => call("getVectorStats", params || {}),

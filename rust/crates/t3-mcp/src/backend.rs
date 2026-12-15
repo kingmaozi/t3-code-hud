@@ -11,8 +11,8 @@
 use serde_json::Value;
 use t3_core::{T3Result, VerifiedProjectIdentity};
 use t3_protocol::memory::{
-    ConsolidateRequest, RollbackRequest, RollbackResponse, SaveRequest, SearchRequest,
-    SearchResponse,
+    ConsolidateRequest, RollbackRequest, RollbackResponse, SaveRequest, SearchDetailedResponse,
+    SearchRequest, SearchResponse,
 };
 
 /// Project-scoped Memory Vault operations exposed to MCP tools and read-only hooks.
@@ -23,6 +23,27 @@ pub trait MemoryBackend {
     /// Searches or lists project memories within the bound project `identity`.
     fn search(&self, identity: &VerifiedProjectIdentity, req: &SearchRequest) -> SearchResponse;
 
+    /// Preserve optional code-anchor warnings in MCP search results.
+    fn search_detailed(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &SearchRequest,
+    ) -> SearchDetailedResponse {
+        SearchDetailedResponse {
+            response: self.search(identity, req),
+            drift_warnings: Default::default(),
+        }
+    }
+
+    /// Fetch protected rules independently of the recent-memory window.
+    fn session_start(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &SearchRequest,
+    ) -> SearchResponse {
+        self.search(identity, req)
+    }
+
     /// Reads full detail (including revision history) for a memory record.
     fn read(&self, identity: &VerifiedProjectIdentity, req: &SearchRequest) -> SearchResponse;
 
@@ -30,6 +51,23 @@ pub trait MemoryBackend {
     /// response (including `conflict`, `existingId`, `conflictReason`, `candidates`
     /// when `conflictGuard` triggers).
     fn write(&self, identity: &VerifiedProjectIdentity, req: &SaveRequest) -> T3Result<Value>;
+
+    fn export_spec(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        _req: &t3_protocol::memory::ExportSpecRequest,
+    ) -> T3Result<Value> {
+        Err(t3_core::T3Error::Protocol("spec export unavailable".into()))
+    }
+    fn candidate_review(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        _req: &t3_protocol::memory::CandidateReviewRequest,
+    ) -> T3Result<Value> {
+        Err(t3_core::T3Error::Protocol(
+            "candidate review unavailable".into(),
+        ))
+    }
 
     /// Consolidates unprotected memories within the bound project `identity`.
     fn consolidate(

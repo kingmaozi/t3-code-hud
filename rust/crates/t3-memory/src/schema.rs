@@ -4,8 +4,11 @@
 //! virtual table, indexes, and little-endian `f32` vector BLOB layout.
 
 mod backup;
-mod ro_vfs;
-mod sha256_stream;
+pub(crate) mod engineering;
+pub(crate) mod fts;
+use t3_core::ro_vfs;
+#[cfg(test)]
+mod ro_vfs_tests;
 
 pub use backup::BackupReceipt;
 
@@ -194,6 +197,7 @@ impl VaultDb {
             configure_pragmas(&conn)?;
             ensure_schema(&conn)
         })?;
+        fts::register(&conn)?;
         Ok(Self {
             conn,
             db_path: resolved_path,
@@ -259,6 +263,7 @@ impl VaultDb {
         let _schema_version: i64 = conn
             .query_row("PRAGMA schema_version;", [], |r| r.get(0))
             .map_err(sqlite_err)?;
+        fts::register(&conn)?;
         Ok(Self {
             conn,
             db_path: resolved_path,
@@ -590,50 +595,78 @@ fn ensure_schema(conn: &Connection) -> T3Result<()> {
     conn.execute_batch(POST_MIGRATION_INDEXES_SQL)
         .map_err(sqlite_err)?;
 
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_memories_fts_rowid ON memories_fts_map(fts_rowid)",
+    )
+    .map_err(sqlite_err)?;
+    install_generation_triggers(conn)?;
+    engineering::migrate(conn)?;
     backfill_fts_map_idempotent(conn)?;
     conn.execute_batch(backup::VAULT_BACKUPS_STRICT_MIGRATION_SQL)
         .map_err(sqlite_err)?;
     Ok(())
 }
 
-fn backfill_fts_map_idempotent(conn: &Connection) -> T3Result<()> {
-    // Only backfill if `memories_fts` has rows not mapped in `memories_fts_map`
-    // or if `memories_fts_map` count disagrees with `memories_fts`.
-    let fts_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM memories_fts", [], |r| r.get(0))
-        .map_err(sqlite_err)?;
-    let map_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM memories_fts_map", [], |r| r.get(0))
-        .map_err(sqlite_err)?;
-    let has_missing: bool = if fts_count > 0 && map_count == fts_count {
-        conn.query_row(
-            "SELECT 1 FROM memories_fts f
-             LEFT JOIN memories_fts_map m ON m.id = f.id
-             WHERE m.id IS NULL OR m.fts_rowid != f.rowid
-             LIMIT 1",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(sqlite_err)?
-        .is_some()
-    } else {
-        fts_count != map_count
-    };
+const LEXICAL_VERSION: &str = "3";
 
-    if has_missing {
-        run_in_immediate_tx(conn, |conn| {
-            conn.execute("DELETE FROM memories_fts_map", [])
-                .map_err(sqlite_err)?;
-            conn.execute(
-                "INSERT OR REPLACE INTO memories_fts_map(id, fts_rowid)
-                 SELECT id, rowid FROM memories_fts",
-                [],
+pub(crate) fn lexical_index_ready(conn: &Connection) -> T3Result<bool> {
+    Ok(conn.table_exists(None, "meta").map_err(sqlite_err)?
+        && get_meta(conn, "lexical_version")?.as_deref() == Some(LEXICAL_VERSION))
+}
+
+fn backfill_fts_map_idempotent(conn: &Connection) -> T3Result<()> {
+    if lexical_index_ready(conn)? {
+        return Ok(());
+    }
+    run_in_immediate_tx(conn, |conn| {
+        if lexical_index_ready(conn)? {
+            return Ok(());
+        }
+        if !table_columns(conn, "memories_fts_map")?.contains("token_count") {
+            conn.execute_batch(
+                "ALTER TABLE memories_fts_map ADD COLUMN token_count INTEGER NOT NULL DEFAULT 0",
             )
             .map_err(sqlite_err)?;
-            Ok(())
-        })?;
-    }
+        }
+        conn.execute_batch("DELETE FROM memories_fts; DELETE FROM memories_fts_map;")
+            .map_err(sqlite_err)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id,project_slug,title,content,tags_json FROM memories
+            WHERE LOWER(TRIM(project_slug)) NOT IN ('_global','global')
+            AND LOWER(TRIM(COALESCE(memory_scope,'shared'))) IN ('','shared','worktree')",
+            )
+            .map_err(sqlite_err)?;
+        let mut rows = stmt.query([]).map_err(sqlite_err)?;
+        while let Some(row) = rows.next().map_err(sqlite_err)? {
+            let field = |i: usize| row.get::<_, String>(i).map_err(sqlite_err);
+            let tags = parse_tags_json(&field(4)?).join(" ");
+            index_document(conn, &field(0)?, &field(1)?, &field(2)?, &field(3)?, &tags)?;
+        }
+        put_meta(conn, "lexical_version", LEXICAL_VERSION)
+    })
+}
+
+fn index_document(
+    conn: &Connection,
+    id: &str,
+    slug: &str,
+    title: &str,
+    body: &str,
+    tags: &str,
+) -> T3Result<()> {
+    let stream = crate::lexical::stream(title, body, tags);
+    let count = stream.split_ascii_whitespace().count();
+    conn.prepare_cached("INSERT INTO memories_fts(id,title,content,tags) VALUES (?1,'',?2,?3)")
+        .map_err(sqlite_err)?
+        .execute(params![id, stream, crate::lexical::project_token(slug)])
+        .map_err(sqlite_err)?;
+    conn.prepare_cached(
+        "INSERT OR REPLACE INTO memories_fts_map(id,fts_rowid,token_count) VALUES (?1,?2,?3)",
+    )
+    .map_err(sqlite_err)?
+    .execute(params![id, conn.last_insert_rowid(), count as i64])
+    .map_err(sqlite_err)?;
     Ok(())
 }
 
@@ -657,6 +690,31 @@ pub fn is_global_identifier(raw: &str) -> bool {
         raw.trim().to_ascii_lowercase().as_str(),
         "global" | "_global"
     )
+}
+
+// Cover legacy writers, promotions and direct SQL repairs in the writer's transaction.
+// Capture ownership before a parent deletion even when vectors are deleted last.
+fn install_generation_triggers(conn: &Connection) -> T3Result<()> {
+    for (name, event, owners) in [
+        ("insert", "AFTER INSERT ON memory_vectors", "SELECT project_slug FROM memories WHERE id=NEW.id"),
+        ("update", "AFTER UPDATE ON memory_vectors", "SELECT project_slug FROM memories WHERE id IN (OLD.id, NEW.id)"),
+        ("delete", "AFTER DELETE ON memory_vectors", "SELECT project_slug FROM memories WHERE id=OLD.id"),
+        ("remove_owner", "BEFORE DELETE ON memories WHEN EXISTS(SELECT 1 FROM memory_vectors WHERE id=OLD.id)", "SELECT OLD.project_slug AS project_slug"),
+        ("move_owner", "AFTER UPDATE OF project_slug, memory_scope, worktree_id, project_root ON memories
+            WHEN (OLD.project_slug IS NOT NEW.project_slug OR OLD.memory_scope IS NOT NEW.memory_scope
+             OR OLD.worktree_id IS NOT NEW.worktree_id OR OLD.project_root IS NOT NEW.project_root)
+             AND EXISTS(SELECT 1 FROM memory_vectors WHERE id=NEW.id)", "SELECT OLD.project_slug AS project_slug UNION SELECT NEW.project_slug"),
+    ] {
+        conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS vector_gen_{name} {event} BEGIN
+            INSERT INTO meta(key,value) SELECT 'vector_gen:' || project_slug, '1' FROM ({owners}) WHERE true
+            ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1;
+        END;")).map_err(sqlite_err)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn vector_generation(conn: &Connection, slug: &str) -> T3Result<Option<String>> {
+    get_meta(conn, &format!("vector_gen:{slug}"))
 }
 
 /// Queries SQLite `PRAGMA data_version` (microsecond read-only cross-connection change counter).
@@ -971,6 +1029,7 @@ pub fn row_to_record(row: &Row<'_>) -> rusqlite::Result<MemoryRecord> {
         last_recalled_at: last_recalled_at.filter(|s| !s.is_empty()),
         supersedes_id: supersedes_id.filter(|s| !s.is_empty()),
         history,
+        spec: Default::default(),
         score: None,
     })
 }
@@ -1124,28 +1183,14 @@ pub fn upsert_record_with_history_extras(
             .map_err(sqlite_err)?;
     }
 
-    {
-        let mut ins_fts = conn
-            .prepare_cached(
-                "INSERT INTO memories_fts(id, title, content, tags) VALUES (?1, ?2, ?3, ?4)",
-            )
-            .map_err(sqlite_err)?;
-        ins_fts
-            .execute(params![record.id, record.title, record.content, tags_text])
-            .map_err(sqlite_err)?;
-        let fts_rowid = conn.last_insert_rowid();
-
-        let mut ins_map = conn
-            .prepare_cached(
-                "INSERT OR REPLACE INTO memories_fts_map(id, fts_rowid) VALUES (?1, ?2)",
-            )
-            .map_err(sqlite_err)?;
-        ins_map
-            .execute(params![record.id, fts_rowid])
-            .map_err(sqlite_err)?;
-    }
-
-    Ok(())
+    index_document(
+        conn,
+        &record.id,
+        &record.project_slug,
+        &record.title,
+        &record.content,
+        &tags_text,
+    )
 }
 
 /// Deletes a memory record from `memories`, `memories_fts`, `memories_fts_map`,
@@ -1210,16 +1255,16 @@ pub fn delete_record_by_id_scoped(
     Ok(true)
 }
 
-/// Stores a little-endian `f32` embedding vector in `memory_vectors`.
+/// Stores a little-endian `f32` vector, returning false for empty, non-finite or zero input.
 pub fn put_vector(
     conn: &Connection,
     id: &str,
     model_id: &str,
     vec: &[f32],
     updated_at: &str,
-) -> T3Result<()> {
+) -> T3Result<bool> {
     if vec.is_empty() || !vec.iter().all(|v| v.is_finite()) || !vec.iter().any(|&v| v != 0.0) {
-        return Ok(());
+        return Ok(false);
     }
     let mut blob = Vec::with_capacity(vec.len() * 4);
     for &f in vec {
@@ -1235,7 +1280,7 @@ pub fn put_vector(
         .map_err(sqlite_err)?;
     stmt.execute(params![id, model_id, dim, blob, updated_at])
         .map_err(sqlite_err)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Writes a deferred embedding only while the computed snapshot is still
@@ -1271,7 +1316,9 @@ pub(crate) fn put_vector_if_current(
         return Ok(None);
     };
     let scope = parse_scope_strict(scope.as_deref())?;
-    put_vector(&tx, &snapshot.id, model, vector, updated_at)?;
+    if !put_vector(&tx, &snapshot.id, model, vector, updated_at)? {
+        return Ok(None);
+    }
     tx.commit().map_err(sqlite_err)?;
     Ok(Some((scope, worktree_id.unwrap_or_default())))
 }
@@ -1296,17 +1343,30 @@ pub fn cleanup_orphan_vectors(conn: &Connection) -> T3Result<usize> {
 /// Reads all valid non-global vector rows joined with their owning memory's
 /// `project_slug`, `memory_scope`, and `worktree_id`.
 pub fn load_all_vector_rows(conn: &Connection) -> T3Result<Vec<StoredVectorRow>> {
+    load_vector_rows(conn, None)
+}
+
+pub fn load_project_vector_rows(conn: &Connection, slug: &str) -> T3Result<Vec<StoredVectorRow>> {
+    load_vector_rows(conn, Some(slug))
+}
+
+fn load_vector_rows(conn: &Connection, slug: Option<&str>) -> T3Result<Vec<StoredVectorRow>> {
+    let filter = if slug.is_some() {
+        "AND m.project_slug = ?1"
+    } else {
+        ""
+    };
     let mut stmt = conn
         .prepare_cached(
-            "SELECT v.id, m.project_slug, v.model_id, v.dim, v.vec_f32, m.memory_scope, m.worktree_id
-             FROM memory_vectors v
-             JOIN memories m ON m.id = v.id
+            &format!("SELECT v.id, m.project_slug, v.model_id, v.dim, v.vec_f32, m.memory_scope, m.worktree_id
+             FROM memories m
+             CROSS JOIN memory_vectors v ON m.id = v.id
              WHERE LOWER(TRIM(m.project_slug)) NOT IN ('_global', 'global')
-               AND LOWER(TRIM(COALESCE(m.memory_scope, 'shared'))) IN ('', 'shared', 'worktree')",
+               AND LOWER(TRIM(COALESCE(m.memory_scope, 'shared'))) IN ('', 'shared', 'worktree') {filter}"),
         )
         .map_err(sqlite_err)?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(rusqlite::params_from_iter(slug), |row| {
             let id: String = row.get(0)?;
             let project_slug: String = row.get(1)?;
             let model_id: String = row.get(2)?;

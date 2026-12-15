@@ -91,10 +91,12 @@ test("timeout retires a stuck RPC generation without rejecting requests on its r
   const { pid: oldPid } = await bridge.ping();
   const timedOut = bridge.call("saveMemory", {}, { timeoutMs: 100 });
   const queuedWrite = bridge.deleteMemory({});
+  const queuedReview = bridge.candidateReview({ action: "approve", id: "pending" });
   const queuedRead = bridge.listMemories({});
   await Promise.all([
     assert.rejects(timedOut, { code: "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN", outcomeUnknown: true, retryable: false }),
     assert.rejects(queuedWrite, { code: "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN", outcomeUnknown: true }),
+    assert.rejects(queuedReview, { code: "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN", outcomeUnknown: true, retryable: false }),
     assert.rejects(queuedRead, /timeout/),
   ]);
   assert.equal(bridge.isRunning(), false);
@@ -104,6 +106,37 @@ test("timeout retires a stuck RPC generation without rejecting requests on its r
   assert.notEqual(newPid, oldPid);
   assert.equal((await reply).pid, newPid);
   assert.equal(hasExited(oldPid), true);
+});
+
+test("memory plugin reviews candidates and exports approved specs through the Rust RPC bridge", async (t) => {
+  const root = fs.realpathSync(makeFixture(t));
+  const projectRoot = path.join(root, "project");
+  fs.mkdirSync(projectRoot);
+  const plugin = createMemoryPluginBackend({
+    binaryPath: path.resolve(__dirname, "../rust/target/release/t3-hub"),
+    vaultDir: path.join(root, "vault"),
+    embedUrl: "offline",
+  });
+  t.after(() => plugin.dispose());
+  const memory = plugin.getMemoryVaultModule();
+  const saved = await memory.saveMemory({
+    projectRoot, module: "constraints", subsystem: "orders",
+    title: "Order balance", content: "Orders cannot overspend",
+    vaultTier: "candidate", evidenceState: "unverified",
+  });
+  assert.equal(saved.ok, true, saved.error);
+  const { id } = saved.item;
+  assert.ok(id);
+  assert.deepEqual((await memory.exportSpec({ projectRoot })).records, []);
+  const candidates = await memory.candidateReview({ projectRoot, action: "list" });
+  assert.deepEqual(candidates.items.map((item) => item.id), [id]);
+  const approved = await memory.candidateReview({ projectRoot, action: "approve", id });
+  assert.equal(approved.ok, true, approved.error);
+  assert.equal(approved.markdownPending, false);
+  const spec = await memory.exportSpec({ projectRoot, subsystem: "orders", includeTransitive: true });
+  assert.equal(spec.ok, true, spec.error);
+  assert.deepEqual(spec.records.map((item) => [item.id, item.vaultTier]), [[id, "verified"]]);
+  assert.deepEqual((await memory.candidateReview({ projectRoot, action: "list" })).items, []);
 });
 
 test("RPC stdout decodes split UTF-8 bytes and drains a final response at EOF", async (t) => {
