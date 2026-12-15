@@ -588,3 +588,118 @@ fn read_agy_brain_blocks_symlinked_brain_root_session_dir_and_plan_files() -> T3
     assert_eq!(snap4.plan_read_error, "unsafe_path");
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn connect_mirror_tracks_home_repairs_reads_and_refuses_unsafe_targets() -> T3Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+    let dir = TempDir::new("mirror")?;
+    let repo = dir.0.join("repo");
+    let root = repo.join("project space");
+    fs::create_dir_all(&root)?;
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()?
+            .success()
+    );
+    let exclude = repo.join(".git/info/exclude");
+    fs::write(&exclude, "# existing local policy")?;
+    let mut cfg = TaskBoardConfig::with_home_dir(&dir.0);
+    cfg.t3_db_path = dir.0.join("statev2.sqlite");
+    let db = Connection::open(&cfg.t3_db_path).map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    db.execute_batch(r#"
+        CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY,workspace_root TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY,project_id TEXT,payload_json TEXT) STRICT;
+        INSERT INTO orchestration_v2_projection_threads VALUES
+         ('thread-alpha','p','{"lineage":{"parentThreadId":null}}'),
+         ('child','p','{"lineage":{"parentThreadId":"thread-alpha"}}');
+    "#).map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    db.execute(
+        "INSERT INTO projection_projects VALUES ('p', ?1)",
+        [root.to_string_lossy()],
+    )
+    .map_err(|e| T3Error::Sqlite(e.to_string()))?;
+    drop(db);
+    let board = TaskBoard::new(cfg);
+    let request = BoardUpdateRequest {
+        thread_id: Some("thread-alpha".into()),
+        project_root: Some(root.to_string_lossy().into_owned()),
+        background: Some("private background".into()),
+        steps: vec![PlanStepInput {
+            id: None,
+            text: "connect step".into(),
+            status: "done".into(),
+            note: Some("private note".into()),
+            duration_ms: Some(123),
+        }],
+        ..Default::default()
+    };
+    let path = root.join(".t3-hub/plans/640df9d6-b351-5d1a-8e5f-180680133d42.json");
+    let read = || -> T3Result<serde_json::Value> {
+        serde_json::from_slice(&fs::read(&path)?).map_err(|e| T3Error::Protocol(e.to_string()))
+    };
+    let saved = board.board_update(&request)?;
+    board.wait_for_mirrors();
+    let mirror = read()?;
+    assert_eq!(mirror["schemaVersion"], 1);
+    assert_eq!(mirror["source"], "hub-mcp");
+    assert_eq!(mirror["updatedAt"], saved.updated_at);
+    assert_eq!(mirror["projectRoot"], serde_json::json!(root));
+    assert_eq!(mirror["steps"][0]["status"], "completed");
+    assert!(mirror.get("background").is_none());
+    assert!(mirror["steps"][0].get("note").is_none());
+    assert!(mirror["steps"][0].get("durationMs").is_none());
+    assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+    assert!(fs::read_to_string(&exclude)?.starts_with("# existing local policy\n"));
+    assert!(
+        Command::new("git")
+            .current_dir(&root)
+            .args(["check-ignore", "-q", "--"])
+            .arg(&path)
+            .status()?
+            .success()
+    );
+    fs::remove_file(&path)?;
+    let query = BoardQuery {
+        thread_id: request.thread_id.clone(),
+        project_root: request.project_root.clone(),
+        ..Default::default()
+    };
+    assert_eq!(board.board_get(&query)?.source, "hub-mcp");
+    board.wait_for_mirrors();
+    assert_eq!(read()?, mirror);
+    board.board_get(&query)?;
+    board.board_clear(&BoardClearRequest {
+        thread_id: request.thread_id.clone(),
+        project_root: request.project_root.clone(),
+        ..Default::default()
+    })?;
+    board.wait_for_mirrors();
+    let cleared = read()?;
+    assert_eq!(cleared["source"], "hub-clear");
+    assert_eq!(cleared["cleared"], true);
+    assert_eq!(cleared["steps"], serde_json::json!([]));
+    assert!(!cleared.to_string().contains("connect step"));
+    fs::write(&path, "user-owned")?;
+    board.board_update(&request)?;
+    board.wait_for_mirrors();
+    assert_eq!(fs::read_to_string(&path)?, "user-owned");
+    fs::remove_file(&path)?;
+    board.board_update(&BoardUpdateRequest {
+        thread_id: Some("child".into()),
+        ..request.clone()
+    })?;
+    board.wait_for_mirrors();
+    assert_eq!(fs::read_dir(root.join(".t3-hub/plans"))?.count(), 0);
+    fs::remove_dir(root.join(".t3-hub/plans"))?;
+    let outside = dir.0.join("outside");
+    fs::create_dir(&outside)?;
+    symlink(&outside, root.join(".t3-hub/plans"))?;
+    board.board_update(&request)?;
+    board.wait_for_mirrors();
+    assert_eq!(fs::read_dir(&outside)?.count(), 0);
+    Ok(())
+}

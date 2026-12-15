@@ -15,6 +15,7 @@ use crate::memory_access_targets::{
 use crate::server::{MemoryAccessStatus, read_memory_access};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -154,6 +155,37 @@ pub fn write_memory_access(hub_dir: &Path, enabled: bool) -> T3Result<MemoryAcce
         ));
     }
     Ok(after)
+}
+
+/// Missing Magpie configuration means independent hosts. An unreadable library
+/// has unknown ownership and cannot authorize a direct host write.
+fn magpie_hosts(home: &Path) -> Option<HashSet<String>> {
+    let mut hosts = HashSet::new();
+    let guard = SafePathGuard::open_existing_dir_no_follow(home).ok()?;
+    let bytes = match guard.read_regular_limited(
+        ".config/magpie/library.json",
+        crate::memory_access_targets::MAX_SETTINGS_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(T3Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Some(hosts),
+        Err(_) => return None,
+    };
+    let library: Value = serde_json::from_slice(&bytes).ok()?;
+    if let Some(entries) = library.as_object()?.get("mcp").filter(|v| !v.is_null()) {
+        for entry in entries.as_array()? {
+            if let Some(agents) = entry.as_object()?.get("agents").filter(|v| !v.is_null()) {
+                for agent in agents.as_array()? {
+                    let name = agent.as_str()?.trim().to_ascii_lowercase();
+                    hosts.insert(if name == "claudeagent" {
+                        "claude".to_owned()
+                    } else {
+                        name
+                    });
+                }
+            }
+        }
+    }
+    Some(hosts)
 }
 
 /// Unified manager for `memory:agentAccess:get/set`, `memory:setup`,
@@ -341,9 +373,10 @@ impl MemoryAccessManager {
                 false,
             ),
             SettingsRead::Ok(targets) => {
+                let ownership = magpie_hosts(&self.config.home_dir);
                 let mut out = Vec::with_capacity(targets.len());
                 for target in targets {
-                    out.push(self.process_target(&target, &spec, apply_writes));
+                    out.push(self.process_target(&target, &spec, apply_writes, ownership.as_ref()));
                 }
                 (out, true)
             }
@@ -355,6 +388,7 @@ impl MemoryAccessManager {
         target: &DiscoveredTarget,
         spec: &McpServerSpec,
         apply_writes: bool,
+        ownership: Option<&HashSet<String>>,
     ) -> ProviderAccessStatus {
         if let Some(pre_status) = &target.preset_status {
             return ProviderAccessStatus {
@@ -391,6 +425,25 @@ impl MemoryAccessManager {
             };
         };
 
+        if ownership.is_none_or(|hosts| hosts.contains(host)) {
+            let (status, reason) = if ownership.is_some() {
+                ("pending", "managed_by_magpie")
+            } else {
+                ("unknown", "magpie_ownership_unknown")
+            };
+            return ProviderAccessStatus {
+                instance_id: target.instance_id.clone(),
+                display_name: target.display_name.clone(),
+                driver: target.driver.clone(),
+                host: host.to_owned(),
+                status: status.to_owned(),
+                reason: reason.to_owned(),
+                file: None,
+                runtime: "unverified".to_owned(),
+                custom_config_dir: false,
+            };
+        }
+
         let resolved = match resolve_host_target(
             &self.config.home_dir,
             &self.config.t3_userdata_dir,
@@ -417,7 +470,13 @@ impl MemoryAccessManager {
         let (status, reason) = match resolved.kind {
             TargetKind::Standard(format) => {
                 if apply_writes {
-                    apply_standard_target(&resolved.anchor_dir, &resolved.config_path, format, spec)
+                    apply_standard_target(
+                        &resolved.anchor_dir,
+                        &resolved.config_path,
+                        format,
+                        spec,
+                        host == "antigravity",
+                    )
                 } else {
                     inspect_standard_target(
                         &resolved.anchor_dir,
@@ -526,6 +585,92 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn ownership_and_unknown_enablement_prevent_host_writes() -> T3Result<()> {
+        let dir = TempDir::new("ownership")?;
+        let home = &dir.0;
+        for sub in [".t3/userdata", ".config/magpie", ".codex", ".config/muse"] {
+            fs::create_dir_all(home.join(sub))?;
+        }
+        let settings = home.join(".t3/userdata/settings.json");
+        let library = home.join(".config/magpie/library.json");
+        fs::write(&library, r#"{"mcp":[{"agents":["CoDeX"]}]}"#)?;
+        let manager = MemoryAccessManager::new(MemoryAccessConfig::new(home, None, None));
+        for enabled in [None, Some(json!("yes")), Some(Value::Null)] {
+            let mut data = json!({"providerInstances":{
+                "a":{"driver":"codex","enabled":true},
+                "b":{"driver":"muse"},
+                "c":{"driver":"claudeAgent","enabled":true,"config":{"enabled":false}}
+            }, "defaultModelSelection":{"instanceId":"b"}, "fallbackModelSelection":{"instanceId":"c"}});
+            if let Some(v) = enabled {
+                data["providerInstances"]["b"]["enabled"] = v;
+            }
+            fs::write(&settings, data.to_string())?;
+            let result = manager.setup();
+            assert_eq!(result["hosts"][0]["reason"], "managed_by_magpie");
+            for i in [1, 2] {
+                assert_eq!(result["hosts"][i]["status"], "unknown");
+                assert_eq!(result["hosts"][i]["reason"], "enabled_state_unknown");
+            }
+            for path in [
+                ".codex/config.toml",
+                ".config/muse/settings.json",
+                ".claude.json",
+            ] {
+                assert!(!home.join(path).exists());
+            }
+        }
+        fs::write(library, "invalid")?;
+        assert_eq!(
+            manager.setup()["hosts"][0]["reason"],
+            "magpie_ownership_unknown"
+        );
+        assert!(!home.join(".codex/config.toml").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn agy_requires_existing_other_mcp_and_claude_uses_instance_directory() -> T3Result<()> {
+        let dir = TempDir::new("profiles")?;
+        let home = &dir.0;
+        let userdata = home.join(".t3/userdata");
+        let agy = userdata
+            .join("providers/antigravity")
+            .join(t3_core::sha256_hex(b"agy"))
+            .join("config");
+        fs::create_dir_all(&agy)?;
+        let config = agy.join("mcp_config.json");
+        fs::create_dir_all(home.join("instance"))?;
+        fs::write(userdata.join("settings.json"), json!({"providerInstances":{
+            "agy":{"driver":"antigravity","enabled":true},
+            "claude":{"driver":"claudeAgent","enabled":true,"environment":[{"name":"CLAUDE_CONFIG_DIR","value":"~/instance"}]}
+        }}).to_string())?;
+        let manager = MemoryAccessManager::new(MemoryAccessConfig::new(home, None, None));
+        for data in [None, Some("{}"), Some(r#"{"mcpServers":{"t3_hub":{}}}"#)] {
+            if let Some(raw) = data {
+                fs::write(&config, raw)?;
+            }
+            let result = manager.setup();
+            assert_eq!(result["hosts"][0]["status"], "pending");
+            assert_eq!(
+                result["hosts"][0]["reason"],
+                "agy_native_helper_compatibility"
+            );
+            assert_eq!(fs::read_to_string(&config).ok().as_deref(), data);
+            assert_eq!(result["hosts"][1]["customConfigDir"], true);
+            assert!(home.join("instance/.claude.json").is_file());
+            assert!(!home.join(".claude.json").exists());
+        }
+        fs::write(
+            &config,
+            r#"{"mcpServers":{"existing":{"command":"example"}}}"#,
+        )?;
+        assert_eq!(manager.setup()["hosts"][0]["status"], "configured");
+        let contents = fs::read_to_string(config)?;
+        assert!(contents.contains("existing") && contents.contains("t3_hub"));
+        Ok(())
     }
 
     #[test]

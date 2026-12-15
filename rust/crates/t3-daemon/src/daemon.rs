@@ -196,8 +196,11 @@ impl HubDaemon {
             config.loopback_origin.as_deref(),
         )));
 
-        let (embed_provider, embed_label) =
-            build_embed_provider(config.embed_url.as_deref(), config.force_offline_embed)?;
+        let (embed_provider, embed_label) = build_embed_provider(
+            &config.hub_dir,
+            config.embed_url.as_deref(),
+            config.force_offline_embed,
+        )?;
         let mut vault_cfg = VaultConfig::new(&config.vault_dir);
         vault_cfg.forbidden_roots = build_forbidden_roots(&config.home_dir, &config.hub_dir);
         let memory_vault = Arc::new(MemoryVault::open_with_config(
@@ -229,14 +232,10 @@ impl HubDaemon {
         agy_cfg.user_data_dir = t3_userdata;
         agy_cfg.plugin_dir = config.plugin_dir.clone();
         let agy_reader = AgyQuotaReader::new(agy_cfg, SystemAgyCommandRunner);
-        let devin_reader = DevinQuotaReader::new(
-            DevinQuotaConfig::with_home_dir(&config.home_dir),
-            CurlStdinTransport::default(),
-        );
-        let opencode_reader = OpencodeGoQuotaReader::new(
-            OpencodeGoQuotaConfig::with_home_dir(&config.home_dir),
-            CurlStdinTransport::default(),
-        );
+        let (devin_cfg, opencode_cfg) = quota_configs(&config.home_dir, xdg_home("XDG_DATA_HOME"));
+        let devin_reader = DevinQuotaReader::new(devin_cfg, CurlStdinTransport::default());
+        let opencode_reader =
+            OpencodeGoQuotaReader::new(opencode_cfg, CurlStdinTransport::default());
         let quota_aggregator = Arc::new(ExternalQuotaAggregator::new(
             local_env_id,
             agy_reader,
@@ -869,7 +868,36 @@ fn build_telemetry_paths(home_dir: &Path, t3_userdata: &Path) -> TelemetryPaths 
     }
 }
 
+pub(crate) fn xdg_home(key: &str) -> Option<PathBuf> {
+    env_path(key).filter(|p| p.is_absolute())
+}
+
+fn quota_configs(home: &Path, data: Option<PathBuf>) -> (DevinQuotaConfig, OpencodeGoQuotaConfig) {
+    let mut devin = DevinQuotaConfig::with_home_dir(home);
+    let mut opencode = OpencodeGoQuotaConfig::with_home_dir(home);
+    devin.xdg_data_home = data.clone();
+    opencode.xdg_data_home = data;
+    (devin, opencode)
+}
+
+fn persisted_embed_url(hub_dir: &Path) -> Option<String> {
+    // Older files may contain only url/port, without the preset's mode/modelId.
+    let guard = SafePathGuard::open_existing_dir_no_follow(hub_dir).ok()?;
+    let bytes = guard
+        .read_regular_limited(Path::new("embed-config.json"), 64 * 1024)
+        .ok()?;
+    let cfg: Value = serde_json::from_slice(&bytes).ok()?;
+    if let Some(url) = cfg.get("url").and_then(Value::as_str).map(str::trim)
+        && t3_memory::parse_loopback_url(url).is_ok()
+    {
+        return Some(url.to_owned());
+    }
+    let port = u16::try_from(cfg.get("port")?.as_u64()?).ok()?;
+    (port != 0).then(|| format!("http://127.0.0.1:{port}/v1/embeddings"))
+}
+
 fn build_embed_provider(
+    hub_dir: &Path,
     explicit_url: Option<&str>,
     force_offline: bool,
 ) -> T3Result<(Arc<dyn EmbedProvider>, String)> {
@@ -882,6 +910,7 @@ fn build_embed_provider(
         .filter(|s| !s.is_empty())
         .or_else(|| env_url.as_deref().map(str::trim).filter(|s| !s.is_empty()));
 
+    let persisted;
     let url = match chosen {
         Some(raw) => {
             let low = raw.to_ascii_lowercase();
@@ -890,7 +919,10 @@ fn build_embed_provider(
             }
             raw
         }
-        None => DEFAULT_EMBED_URL,
+        None => {
+            persisted = persisted_embed_url(hub_dir);
+            persisted.as_deref().unwrap_or(DEFAULT_EMBED_URL)
+        }
     };
     let client = LoopbackHttpEmbedClient::new(url)?;
     Ok((Arc::new(client), url.to_owned()))
@@ -922,6 +954,48 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn embedding_config_accepts_loopback_url_or_port_and_explicit_offline() -> T3Result<()> {
+        let dir = ShortTempDir::new("embed-cfg")?;
+        let path = dir.0.join("embed-config.json");
+        fs::write(
+            &path,
+            r#"{"url":"http://localhost:9000/custom","port":8002}"#,
+        )?;
+        assert_eq!(
+            persisted_embed_url(&dir.0).as_deref(),
+            Some("http://localhost:9000/custom")
+        );
+        fs::write(&path, r#"{"url":"https://outside.invalid","port":8002}"#)?;
+        assert_eq!(
+            persisted_embed_url(&dir.0).as_deref(),
+            Some("http://127.0.0.1:8002/v1/embeddings")
+        );
+        assert_eq!(
+            build_embed_provider(&dir.0, Some("offline"), false)?.1,
+            "offline"
+        );
+        assert_eq!(
+            build_embed_provider(&dir.0, Some("http://localhost:9876/v1/embeddings"), false)?.1,
+            "http://localhost:9876/v1/embeddings"
+        );
+        for invalid in [r#"{"port":65536}"#, r#"{"port":0}"#, "broken"] {
+            fs::write(&path, invalid)?;
+            assert!(persisted_embed_url(&dir.0).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quota_configs_forward_xdg_data_directory() -> T3Result<()> {
+        let dir = ShortTempDir::new("xdg")?;
+        let data = dir.0.join("custom-data");
+        let (devin, opencode) = quota_configs(&dir.0, Some(data.clone()));
+        assert_eq!(devin.xdg_data_home.as_deref(), Some(data.as_path()));
+        assert_eq!(opencode.xdg_data_home.as_deref(), Some(data.as_path()));
+        Ok(())
     }
 
     fn test_config(root: &Path) -> DaemonConfig {

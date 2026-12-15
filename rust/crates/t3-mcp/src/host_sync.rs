@@ -230,13 +230,27 @@ pub fn sync_json_host(
     config_path: &Path,
     spec: &McpServerSpec,
 ) -> T3Result<SyncOutcome> {
-    sync_json_host_inner(anchor_dir, config_path, spec, || {})
+    sync_json_host_inner(anchor_dir, config_path, spec, false, || {})
 }
 
-fn sync_json_host_inner<F: FnOnce()>(
+pub(crate) fn has_other_mcp(root: &Map<String, Value>) -> bool {
+    root.get("mcpServers")
+        .and_then(Value::as_object)
+        .is_some_and(|servers| {
+            servers.keys().any(|name| {
+                !matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "t3_hub" | "t3-hub" | ""
+                )
+            })
+        })
+}
+
+pub(crate) fn sync_json_host_inner<F: FnOnce()>(
     anchor_dir: &Path,
     config_path: &Path,
     spec: &McpServerSpec,
+    require_other_mcp: bool,
     before_cas: F,
 ) -> T3Result<SyncOutcome> {
     validate_spec(spec)?;
@@ -257,6 +271,11 @@ fn sync_json_host_inner<F: FnOnce()>(
         ));
     };
 
+    if require_other_mcp && !has_other_mcp(root_obj) {
+        return Ok(SyncOutcome::Conflict {
+            reason: "agy_native_helper_compatibility".to_owned(),
+        });
+    }
     let inspection = inspect_json_root(root_obj, spec);
     let outcome = match inspection {
         EntryInspection::Missing => SyncOutcome::Inserted,
@@ -1280,7 +1299,7 @@ mod tests {
         let json_path = Path::new("mcp.json");
         guard.write_atomic_private(json_path, b"{}\n", 0o600)?;
         let user_json = "{\n  \"userKey\": true\n}\n";
-        let err2 = sync_json_host_inner(&home.0, json_path, &spec, || {
+        let err2 = sync_json_host_inner(&home.0, json_path, &spec, false, || {
             let _ = guard.write_atomic_private(json_path, user_json.as_bytes(), 0o600);
         });
         assert!(matches!(err2, Err(T3Error::Protocol(ref m)) if m.contains("CAS")));

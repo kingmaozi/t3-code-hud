@@ -343,3 +343,97 @@ fn devin_and_opencode_prevent_cross_account_cache_pollution_and_stale_gen_races(
     assert!(after_reenable.provider.is_none());
     Ok(())
 }
+
+#[test]
+fn manual_probe_timeout_returns_pending_until_background_cache_is_persisted() -> T3Result<()> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct GatedRunner {
+        release: Mutex<mpsc::Receiver<()>>,
+        calls: Arc<AtomicU64>,
+    }
+    impl AgyCommandRunner for GatedRunner {
+        fn run(&self, invocation: &AgyCliInvocation) -> T3Result<AgyCliOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let stdout = if invocation.args == ["--version"] {
+                "antigravity cli 1.2.3\n".to_owned()
+            } else {
+                self.release
+                    .lock()
+                    .map_err(|e| T3Error::Other(e.to_string()))?
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| T3Error::Other(e.to_string()))?;
+                serde_json::json!({"status":"SUCCESS","command":{"name":"usage","data":{
+                    "groups":[{"id":"gemini","name":"Gemini","buckets":[
+                        {"id":"gemini-5h","window":"5h","remaining_fraction":0.75}
+                    ]}]
+                }}})
+                .to_string()
+            };
+            Ok(AgyCliOutput {
+                exit_code: Some(0),
+                stdout,
+                ..Default::default()
+            })
+        }
+    }
+    let dir = TempDir::new("agy-timeout")?;
+    let mut cfg = setup_fake_agy_fixture(&dir.0, Arc::new(AtomicU64::new(1_760_000_000_000)))?;
+    assert_eq!(cfg.manual_wait, Duration::from_millis(3500));
+    cfg.manual_wait = Duration::from_millis(20);
+    let calls = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel();
+    let reader = AgyQuotaReader::new(
+        cfg.clone(),
+        GatedRunner {
+            release: Mutex::new(rx),
+            calls: Arc::clone(&calls),
+        },
+    );
+    let agg = ExternalQuotaAggregator::new(
+        "local",
+        reader,
+        DevinQuotaReader::new(
+            DevinQuotaConfig::with_home_dir(&dir.0),
+            MockHttpTransport::new(),
+        ),
+        OpencodeGoQuotaReader::new(
+            OpencodeGoQuotaConfig::with_home_dir(&dir.0),
+            MockHttpTransport::new(),
+        ),
+    );
+    let manual = ExternalQuotaRequest {
+        manual_agy_probe: true,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let initial = agg.read_external_quotas(&manual);
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(serde_json::json!(initial)["pending"], true);
+    assert_eq!(agg.read_external_quotas(&manual).pending, Some(true));
+    assert_eq!(
+        agg.read_external_quotas(&Default::default()).pending,
+        Some(true)
+    );
+    tx.send(()).map_err(|e| T3Error::Other(e.to_string()))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let ready = loop {
+        let current = agg.read_external_quotas(&Default::default());
+        if current.pending.is_none() {
+            break current;
+        }
+        assert!(Instant::now() < deadline, "probe did not finish");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert!(serde_json::json!(ready).get("pending").is_none());
+    assert_eq!(ready.providers.len(), 1);
+    let reopened = AgyQuotaReader::new(cfg, MockAgyCommandRunner::new());
+    assert_eq!(
+        reopened.read_agy_quotas(Default::default()).providers,
+        ready.providers
+    );
+    assert_eq!(agg.read_external_quotas(&manual).providers, ready.providers);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    Ok(())
+}

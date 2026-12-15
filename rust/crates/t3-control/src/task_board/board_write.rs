@@ -110,6 +110,7 @@ impl TaskBoard {
             }
         }
 
+        self.queue_mirror(tid, root, None);
         let rev = plan_revision(&[(target_file_name, record_value)]);
         Ok(BoardUpdateResult {
             thread_id: tid.to_owned(),
@@ -165,6 +166,7 @@ impl TaskBoard {
             guard.remove_file_safe(Path::new(&plan.file_name))?;
             deleted += 1;
         }
+        self.queue_mirror(tid, root, Some(crate::format_iso_utc(self.now_ms())));
         Ok(BoardClearResult { deleted })
     }
 }

@@ -554,6 +554,7 @@ export interface DrawerRuntime {
   readonly renderHubSettingsPanel: () => void;
   readonly setHubSettingsOpen: (open: boolean, tab?: string | null) => void;
   readonly renderArtifactDock: () => void;
+  readonly resetArtifactDockScope: () => void;
   readonly boardData: () => NormalizedBoard;
   readonly boardProblem: () => string;
   readonly boardMismatch: () => boolean;

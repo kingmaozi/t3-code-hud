@@ -11,6 +11,7 @@ use crate::markdown::module_file_for;
 use crate::schema::{delete_record_by_id, get_meta, put_vector, sqlite_err};
 use crate::time::now_iso;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::sync::atomic::AtomicBool;
 use t3_protocol::memory::{MemoryModule, SearchRequest};
 
 #[test]
@@ -430,5 +431,47 @@ fn rollback_reports_pending_markdown_and_reembeds_after_releasing_all_locks() ->
         )?,
         3
     );
+    Ok(())
+}
+
+#[test]
+fn model_sync_waits_for_busy_reindex_but_explicit_rpc_returns_immediately() -> TestResult {
+    let env = TestEnv::new("switch-reindex");
+    let old = MemoryVault::open_offline(&env.vault_dir)?;
+    old.save(&base_save(
+        &env.primary_repo,
+        "Reindex coordination",
+        "Queue this project for model synchronization.",
+    ))?;
+    drop(old);
+    let vault = Arc::new(MemoryVault::open(
+        &env.vault_dir,
+        MockEmbedProvider::new("test/new", 4),
+    )?);
+    let id = vault.bind_identity(&env.primary_repo)?;
+    let req = ReindexRequest {
+        project_root: Some(env.primary_repo.to_string_lossy().into_owned()),
+        target_model_id: Some("test/new".into()),
+        ..Default::default()
+    };
+    let lock = vault
+        .reindexing
+        .lock()
+        .map_err(|_| std::io::Error::other("reindex lock"))?;
+    assert!(vault.reindex_vectors(&req)?.already_reindexing);
+    let worker = Arc::clone(&vault);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sync = std::thread::spawn(move || {
+        let _ = tx.send(());
+        worker.force_model_sync(&id, &req)
+    });
+    rx.recv_timeout(Duration::from_secs(2))?;
+    assert!(!sync.is_finished());
+    drop(lock);
+    let result = sync
+        .join()
+        .map_err(|_| std::io::Error::other("worker failed"))??;
+    assert!(result.ok && !result.already_reindexing);
+    assert_eq!(result.indexed, 1);
     Ok(())
 }

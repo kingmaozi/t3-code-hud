@@ -79,7 +79,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       "hud-hover": state.dark ? "rgba(255,255,255,.06)" : "rgba(0,0,0,.04)",
       "hud-shadow": state.dark ? "0 24px 64px rgba(0,0,0,.55),0 2px 10px rgba(0,0,0,.28)" : "0 24px 64px rgba(0,0,0,.12),0 2px 10px rgba(0,0,0,.05)",
     };
-    for (const node of [rt.root, rt.liveBoard, rt.planDock, rt.planHandle, rt.runtimePill, rt.titleControls, rt.settingsPanel, rt.artifactDock].filter((n): n is HTMLElement => Boolean(n))) {
+    for (const node of [rt.root, rt.liveBoard, rt.planDock, rt.planHandle, rt.runtimePill, rt.titleControls, rt.settingsPanel].filter((n): n is HTMLElement => Boolean(n))) {
       node.dataset.theme = state.theme;
       node.classList.toggle("is-dark", state.dark);
       for (const [k, color] of Object.entries(vars)) node.style.setProperty(`--${k}`, color);
@@ -91,6 +91,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       });
     }
     emitPluginEvent("theme", { theme: state.theme, dark: state.dark });
+    artifactDockMod.renderArtifactDock();
   }
 
   function setTheme(theme: string): void {
@@ -343,6 +344,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
     if (planHandle) planHandle.classList.toggle("is-occluded", nativeDialog);
     if (runtimePill) runtimePill.classList.toggle("is-occluded", nativeDialog);
     if (planDock) planDock.classList.toggle("is-occluded", nativeDialog);
+    if (rt.artifactDock) rt.artifactDock.classList.toggle("is-occluded", nativeDialog);
     if (nativeDialog) planBoardMod.stopRuntimeTimer();
   }
 
@@ -394,6 +396,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
     },
     "toggle-provider-resource": (t) => void settingsMod.toggleProviderResourceItem(t),
     "dock-toggle": () => artifactDockMod.handleDockToggleClick(),
+    "dock-toggle-dir": (t) => artifactDockMod.handleDockToggleDir(t.dataset.dirKey || ""),
     "dock-refresh": () => {
       void planBoardMod.pollBoard().then(() => {
         if (!rt.disposed) artifactDockMod.renderArtifactDock();
@@ -419,6 +422,9 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
   };
 
   function onClick(event: Event): void {
+    const handled = event as Event & { __t3HubClickHandled?: boolean };
+    if (handled.__t3HubClickHandled) return;
+    handled.__t3HubClickHandled = true;
     const rawTarget = event.target as Element | null;
     const target = rawTarget?.closest?.("[data-action]") as (HTMLElement & { disabled?: boolean }) | null;
     if (!target || (!rt.root?.contains(target) && !rt.titleControls?.contains?.(target) && !rt.settingsPanel?.contains?.(target) && !rt.liveBoard?.contains?.(target) && !rt.artifactDock?.contains?.(target)) || target.disabled) return;
@@ -508,14 +514,6 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
     if (key === "escape" && state.hubSettingsOpen) {
       ke.preventDefault();
       settingsMod.setHubSettingsOpen(false);
-      return;
-    }
-    if (key === "escape" && state.artifactDockOpen) {
-      ke.preventDefault();
-      state.artifactDockOpen = false;
-      state.artifactMenuIndex = null;
-      state.dockPreview = null;
-      artifactDockMod.renderArtifactDock();
       return;
     }
     if (key === "escape" && state.planOpen) {

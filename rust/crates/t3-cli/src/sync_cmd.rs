@@ -39,6 +39,8 @@ fn split_flag_value<'a>(arg: &'a str, prefix: &str) -> Option<Result<&'a str, St
 
 fn parse_sync_args(args: &[String]) -> Result<SyncCliArgs, String> {
     let mut check_only = false;
+    let mut adopt_custom = false;
+    let mut force = false;
     let mut json = false;
     let mut home_dir: Option<PathBuf> = None;
     let mut hub_dir: Option<PathBuf> = None;
@@ -62,6 +64,8 @@ fn parse_sync_args(args: &[String]) -> Result<SyncCliArgs, String> {
         } else {
             match arg {
                 "--check" => check_only = true,
+                "--adopt-custom" => adopt_custom = true,
+                "--force" => force = true,
                 "--json" => json = true,
                 "--home" => {
                     home_dir = Some(PathBuf::from(next_non_empty_arg(args, &mut i, "--home")?));
@@ -101,6 +105,10 @@ fn parse_sync_args(args: &[String]) -> Result<SyncCliArgs, String> {
         i += 1;
     }
 
+    if adopt_custom && force {
+        return Err("--adopt-custom and --force are mutually exclusive".to_owned());
+    }
+
     let explicit_home = home_dir.is_some();
     let resolved_home = match home_dir {
         Some(dir) => dir,
@@ -120,7 +128,10 @@ fn parse_sync_args(args: &[String]) -> Result<SyncCliArgs, String> {
         None => default_hub_dir(),
     };
 
-    let mut opts = SyncOptions::new(resolved_home, resolved_hub).with_check_only(check_only);
+    let mut opts = SyncOptions::new(resolved_home, resolved_hub)
+        .with_check_only(check_only)
+        .with_adopt_custom(adopt_custom)
+        .with_force(force);
     if let Some(dir) = t3_userdata_dir {
         opts = opts.with_t3_userdata_dir(dir);
     }
@@ -136,11 +147,15 @@ fn parse_sync_args(args: &[String]) -> Result<SyncCliArgs, String> {
 
 fn print_sync_help() {
     println!(
-        "Usage: t3-hub sync [--check] [--json] [--home <dir>] [--hub-dir <dir>] [--t3-userdata-dir <dir>] [--project-root <dir>] [--extra-skill <path>]"
+        "Usage: t3-hub sync [--check] [--adopt-custom | --force] [--json] [--home <dir>] [--hub-dir <dir>] [--t3-userdata-dir <dir>] [--project-root <dir>] [--extra-skill <path>]"
     );
     println!();
     println!("Options:");
     println!("  --check                 Read-only drift detection (exit 1 if drifted, 0 if clean)");
+    println!(
+        "  --adopt-custom          Save consistent manual edits to missing *.custom.md templates"
+    );
+    println!("  --force                 Overwrite manual edits to managed blocks");
     println!("  --json                  Output pretty-printed JSON SyncReport");
     println!("  --home <dir>            Override user home directory");
     println!("  --hub-dir <dir>         Override T3 Hub directory (default: <home>/.t3/hub)");
@@ -218,7 +233,14 @@ pub fn run_sync_cmd(args: &[String]) -> ExitCode {
             }
         }
         Err(err) => {
-            eprintln!("t3-hub sync: {err}");
+            if json {
+                let message = err.to_string();
+                let error = serde_json::from_str::<serde_json::Value>(&message)
+                    .unwrap_or_else(|_| serde_json::json!({"ok": false, "error": message}));
+                println!("{error}");
+            } else {
+                eprintln!("t3-hub sync: {err}");
+            }
             ExitCode::from(1)
         }
     }
@@ -230,6 +252,20 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|v| (*v).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_sync_resolution_flags() -> Result<(), Box<dyn std::error::Error>> {
+        for (flag, adopt, force) in [("--adopt-custom", true, false), ("--force", false, true)] {
+            let SyncCliArgs::Run { opts, .. } =
+                parse_sync_args(&s(&["--home", "/tmp/fake-home", flag]))?
+            else {
+                return Err("expected Run variant".into());
+            };
+            assert_eq!((opts.adopt_custom, opts.force), (adopt, force));
+        }
+        assert!(parse_sync_args(&s(&["--adopt-custom", "--force"])).is_err());
+        Ok(())
     }
 
     #[test]

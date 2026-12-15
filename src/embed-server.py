@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """T3 Hub local MLX embedding server (FastAPI) with dynamic memory ceiling.
 
-Self-contained server compatible with /Users/longxiaking/powercontext-embed-eg2/.venv/bin/python.
+Self-contained server compatible with ~/.t3/hub/embed/.venv/bin/python.
 Listens on 127.0.0.1:8001. Supports hot model switching without dropping the port.
 
 Five guards keep Metal VRAM strictly tracking the selected model weights:

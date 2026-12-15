@@ -386,6 +386,14 @@ pub struct HudEmbedPreset {
     pub est_ram_mb: u32,
     pub ceiling_mb: u32,
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_recommended: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommend_badge: Option<String>,
 }
 
 /// Response returned by `embed:status`.
@@ -405,6 +413,14 @@ pub struct HudEmbedStatusResponse {
     pub use_mirror: bool,
     pub dim: Option<usize>,
     pub presets: Vec<HudEmbedPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_stats: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switching: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_job: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_mb: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

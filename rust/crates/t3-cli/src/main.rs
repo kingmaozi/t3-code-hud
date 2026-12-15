@@ -115,7 +115,7 @@ fn print_help() {
     );
     println!("  t3-hub gate [--cwd <dir>] [--author <role>] [--round <n>] [options]");
     println!(
-        "  t3-hub sync [--check] [--json] [--home <dir>] [--hub-dir <dir>] [--t3-userdata-dir <dir>] [--project-root <dir>] [--extra-skill <path>]"
+        "  t3-hub sync [--check] [--adopt-custom | --force] [--json] [--home <dir>] [--hub-dir <dir>] [--t3-userdata-dir <dir>] [--project-root <dir>] [--extra-skill <path>]"
     );
     println!("  t3-hub relay <subcommand> [options]");
     println!("  t3-hub council <plan|prepare-r2|verify-r0> [options]");

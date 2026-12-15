@@ -472,13 +472,22 @@ export const HUD_CSS_POPOVERS = `
     .t3-commit-summary-card {
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      padding: 8px 10px;
-      margin-bottom: 8px;
-      border-radius: 8px;
+      gap: 7px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      border-radius: 12px;
       border: 1px solid var(--hud-border);
-      background: var(--hud-bg-solid);
+      background: color-mix(in srgb, var(--hud-bg-solid) 78%, transparent);
+      backdrop-filter: blur(18px) saturate(155%);
+      -webkit-backdrop-filter: blur(18px) saturate(155%);
+      box-shadow: inset 0 1px 0 var(--hud-glass-top, rgba(255, 255, 255, 0.65)), 0 4px 16px rgba(0, 0, 0, 0.05);
       font-variant-numeric: tabular-nums;
+      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      animation: t3HudGlassBreath 3.2s ease-in-out infinite;
+    }
+    .t3-commit-summary-card:hover {
+      transform: translateY(-1px);
+      border-color: color-mix(in srgb, var(--hud-fg) 20%, var(--hud-border));
     }
     .t3-commit-summary-row {
       display: flex;
@@ -588,5 +597,12 @@ export const HUD_CSS_POPOVERS = `
       color: #fbbf24;
       background: rgba(251, 191, 36, 0.1);
       border-color: rgba(251, 191, 36, 0.26);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .t3-commit-summary-card {
+        animation: none;
+        transition: none;
+        transform: none;
+      }
     }
 `;

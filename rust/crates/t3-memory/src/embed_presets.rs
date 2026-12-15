@@ -386,6 +386,14 @@ pub fn read_embed_config(hub_dir: &Path) -> EmbedPersistedConfig {
 
 /// Atomically persists `<hub_dir>/embed-config.json` with `0600` permissions under an exclusive flock.
 pub fn write_embed_config(hub_dir: &Path, cfg: &EmbedPersistedConfig) -> T3Result<()> {
+    write_embed_config_checked(hub_dir, cfg, || Ok(()))
+}
+
+pub(crate) fn write_embed_config_checked(
+    hub_dir: &Path,
+    cfg: &EmbedPersistedConfig,
+    before_commit: impl FnOnce() -> T3Result<()>,
+) -> T3Result<()> {
     match fs::symlink_metadata(hub_dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(T3Error::SymlinkEscape {
@@ -409,11 +417,32 @@ pub fn write_embed_config(hub_dir: &Path, cfg: &EmbedPersistedConfig) -> T3Resul
         Err(err) => return Err(T3Error::Io(err)),
     }
 
-    let guard = SafePathGuard::new(hub_dir)?;
+    let guard = SafePathGuard::open_existing_dir_no_follow(hub_dir)?;
     let _lock = FlockGuard::lock_exclusive_in_guard(&guard, Path::new(EMBED_CONFIG_LOCK_FILE))?;
-    let mut encoded = serde_json::to_vec_pretty(cfg)
+    // Re-read inside the write lock so unrelated settings survive model changes.
+    let mut document = match guard
+        .read_regular_limited(EMBED_CONFIG_FILENAME, MAX_EMBED_CONFIG_BYTES)
+    {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
+            .map_err(|e| T3Error::Protocol(format!("invalid embed-config.json: {e}")))?,
+        Err(T3Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(e),
+    };
+    for key in ["url", "port", "updatedAt"] {
+        document.remove(key);
+    }
+    if let serde_json::Value::Object(fields) =
+        serde_json::to_value(cfg).map_err(|e| T3Error::Protocol(e.to_string()))?
+    {
+        document.extend(fields);
+    }
+    let mut encoded = serde_json::to_vec_pretty(&document)
         .map_err(|e| T3Error::Protocol(format!("serialize embed-config.json failed: {e}")))?;
     encoded.push(b'\n');
+    if encoded.len() as u64 > MAX_EMBED_CONFIG_BYTES {
+        return Err(T3Error::Protocol("embed-config.json too large".into()));
+    }
+    before_commit()?;
     guard.atomic_write_0600(Path::new(EMBED_CONFIG_FILENAME), &encoded)
 }
 
@@ -431,4 +460,224 @@ pub(crate) fn port_from_embed_url(embed_url: &str, cfg: &EmbedPersistedConfig) -
     parse_loopback_url(embed_url)
         .map(|ep| ep.socket_addr.port())
         .unwrap_or(DEFAULT_EMBED_PORT)
+}
+
+fn sysctl(key: &str) -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", key])
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn snapshot_complete(repo: &Path, dir: &Path) -> bool {
+    let complete = |name: &str| {
+        if name.is_empty()
+            || name.ends_with(".incomplete")
+            || name.contains('\\')
+            || !Path::new(name)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return None;
+        }
+        let real = fs::canonicalize(dir.join(name)).ok()?;
+        let meta = fs::metadata(&real).ok()?;
+        (real.starts_with(repo)
+            && !real.to_string_lossy().ends_with(".incomplete")
+            && meta.is_file()
+            && meta.len() > 0)
+            .then_some(real)
+    };
+    if complete("config.json").is_none() {
+        return false;
+    }
+    let index = "model.safetensors.index.json";
+    match fs::symlink_metadata(dir.join(index)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            complete("model.safetensors").is_some() || complete("weights.npz").is_some()
+        }
+        Ok(_) => {
+            let Some(file) = complete(index) else {
+                return false;
+            };
+            let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(repo) else {
+                return false;
+            };
+            let Ok(bytes) = guard.read_regular_limited(file, 8 * 1024 * 1024) else {
+                return false;
+            };
+            let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return false;
+            };
+            doc["weight_map"].as_object().is_some_and(|map| {
+                !map.is_empty()
+                    && map
+                        .values()
+                        .all(|v| v.as_str().and_then(complete).is_some())
+            })
+        }
+        Err(_) => false,
+    }
+}
+
+fn cached(home: &Path, model: &str) -> bool {
+    if model == FTS_MODEL_ID {
+        return true;
+    }
+    let repo = home
+        .join(".cache/huggingface/hub")
+        .join(format!("models--{}", model.replace('/', "--")));
+    let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(&repo) else {
+        return false;
+    };
+    let snapshots = repo.join("snapshots");
+    if guard
+        .assert_no_symlink_segments("snapshots", false)
+        .is_err()
+    {
+        return false;
+    }
+    match guard.read_regular_limited("refs/main", 1024) {
+        Ok(bytes) => {
+            let Ok(rev) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let rev = rev.trim();
+            !matches!(rev, "" | "." | "..")
+                && rev
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                && snapshot_complete(&repo, &snapshots.join(rev))
+        }
+        Err(T3Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => fs::read_dir(snapshots)
+            .is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    e.file_type().is_ok_and(|t| t.is_dir()) && snapshot_complete(&repo, &e.path())
+                })
+            }),
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn preset_status(home: &Path) -> (serde_json::Value, Vec<serde_json::Value>) {
+    let bytes = sysctl("hw.memsize")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let chip = sysctl("machdep.cpu.brand_string").unwrap_or_else(|| std::env::consts::ARCH.into());
+    preset_profile(home, bytes.saturating_add(1 << 29) >> 30, &chip)
+}
+
+fn preset_profile(
+    home: &Path,
+    ram: u64,
+    chip: &str,
+) -> (serde_json::Value, Vec<serde_json::Value>) {
+    use serde_json::json;
+    let cached_ids: Vec<_> = CURATED_EMBED_PRESETS
+        .iter()
+        .filter(|p| cached(home, p.id))
+        .map(|p| p.id)
+        .collect();
+    let octen = "mlx-community/Octen-Embedding-4B-MLX-4bit";
+    let qwen = "mlx-community/Qwen3-Embedding-4B-4bit-DWQ";
+    let small = "mlx-community/Qwen3-Embedding-0.6B-8bit";
+    let bf16 = "Qwen/Qwen3-Embedding-0.6B";
+    let (tier, primary, secondary) = match ram {
+        64.. => {
+            let (first, other) = if !cached_ids.contains(&octen) && cached_ids.contains(&qwen) {
+                (qwen, octen)
+            } else {
+                (octen, qwen)
+            };
+            (
+                "flagship",
+                first,
+                vec![other, bf16, small, "mlx-community/embeddinggemma-2-8bit"],
+            )
+        }
+        32.. => (
+            "workstation",
+            small,
+            vec![bf16, "mlx-community/bge-m3-mlx-8bit"],
+        ),
+        16.. => (
+            "standard",
+            "mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ",
+            vec!["mlx-community/bge-m3-mlx-4bit"],
+        ),
+        _ => (
+            "compact",
+            "mlx-community/embeddinggemma-300m-4bit",
+            vec![FTS_MODEL_ID],
+        ),
+    };
+    let hardware = json!({
+        "chipModel": chip, "totalRamGb": ram, "tier": tier,
+        "primaryModelId": primary, "secondaryModelIds": secondary,
+        "recommendReason": format!("{chip} · {ram} GB 内存，推荐 {primary}"),
+    });
+    let presets = CURATED_EMBED_PRESETS
+        .iter()
+        .map(|p| {
+            let mut item = json!(p);
+            let preferred = p.id == primary;
+            let alternate = secondary.contains(&p.id);
+            item["downloaded"] = json!(cached_ids.contains(&p.id));
+            item["recommended"] = json!(preferred);
+            item["secondaryRecommended"] = json!(alternate);
+            item["recommendBadge"] = if preferred {
+                json!(format!("★ 本机 {ram}GB 首选"))
+            } else if alternate {
+                json!("备选")
+            } else {
+                json!("")
+            };
+            item
+        })
+        .collect();
+    (hardware, presets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cache_checks_authoritative_revision_and_all_shards_before_recommending() -> T3Result<()> {
+        let home = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("t3-embed-cache-{}", std::process::id()));
+        let repo =
+            home.join(".cache/huggingface/hub/models--mlx-community--Qwen3-Embedding-4B-4bit-DWQ");
+        let rev = repo.join("snapshots/new");
+        fs::create_dir_all(&rev)?;
+        fs::create_dir_all(repo.join("refs"))?;
+        fs::write(repo.join("refs/main"), "new")?;
+        fs::write(rev.join("config.json"), "{}")?;
+        fs::write(
+            rev.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"first","b":"second"}}"#,
+        )?;
+        fs::write(rev.join("first"), "weights")?;
+        assert_eq!(preset_profile(&home, 64, "Test").1[1]["downloaded"], false);
+        fs::write(rev.join("second"), "weights")?;
+        let (hw, presets) = preset_profile(&home, 64, "Test");
+        assert_eq!(hw["primaryModelId"], presets[1]["modelId"]);
+        assert_eq!(presets[1]["recommended"], true);
+        assert_eq!(presets[1]["downloaded"], true);
+        fs::write(repo.join("refs/main"), "newer")?;
+        assert_eq!(preset_profile(&home, 32, "Test").1[1]["downloaded"], false);
+        for (ram, tier) in [
+            (8, "compact"),
+            (16, "standard"),
+            (32, "workstation"),
+            (64, "flagship"),
+        ] {
+            assert_eq!(preset_profile(&home, ram, "Test").0["tier"], tier);
+        }
+        fs::remove_dir_all(home)?;
+        Ok(())
+    }
 }

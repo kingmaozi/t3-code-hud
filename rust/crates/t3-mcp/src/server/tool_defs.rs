@@ -209,11 +209,13 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: TOOL_SKILL_READ.to_owned(),
-            description: "Read a registered skill definition by slug.".to_owned(),
+            description: "Read SKILL.md by slug or name, or a relative file inside that skill.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "slug": { "type": "string" }
+                    "slug": { "type": "string" },
+                    "relativePath": { "type": "string" },
+                    "projectRoot": { "type": "string" }
                 },
                 "required": ["slug"]
             }),

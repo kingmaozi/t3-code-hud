@@ -1242,33 +1242,121 @@ fn normalize_step_status(raw: &str) -> &'static str {
     }
 }
 
-/// Safe read-only implementation of [`SkillBackend`] scanning strictly the bound
-/// project's skill directories and global `<hub_dir>/skills` through [`SafePathGuard`].
+/// Read skills from the bound project, local providers and installed Hub packages.
 pub struct LocalSkillBackend {
     hub_dir: PathBuf,
+    home: Option<PathBuf>,
+}
+
+fn skill_dirs(root: &Path, depth: usize, dirs: &mut Vec<PathBuf>) {
+    if SafePathGuard::open_existing_dir_no_follow(root).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut children: Vec<_> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    for child in children {
+        if child
+            .file_name()
+            .is_some_and(|n| !n.to_string_lossy().starts_with('.'))
+        {
+            dirs.push(child.clone());
+        }
+        if depth > 0 {
+            skill_dirs(&child, depth - 1, dirs);
+        }
+    }
+}
+
+fn read_skill_text(guard: &SafePathGuard, relative: &str) -> T3Result<(String, u64)> {
+    use std::io::Read;
+    let file = guard.open_regular_nofollow(relative)?;
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    file.take(SKILL_READ_MAX_BYTES).read_to_end(&mut bytes)?;
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), size))
+}
+
+fn skill_metadata(content: &str, slug: &str) -> (String, String) {
+    let text = content.replace("\r\n", "\n");
+    let (header, body) = text
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---"))
+        .unwrap_or(("", &text));
+    let field = |key: &str| {
+        header
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .map(|v| v.trim().trim_matches(['"', '\'']))
+            .filter(|s| !s.is_empty())
+    };
+    let name = field("name:")
+        .or_else(|| {
+            body.lines()
+                .find_map(|line| line.strip_prefix("# "))
+                .map(str::trim)
+        })
+        .unwrap_or(slug);
+    let description = field("description:")
+        .or_else(|| {
+            body.lines()
+                .map(str::trim)
+                .find(|s| !s.is_empty() && !s.starts_with('#'))
+        })
+        .unwrap_or("");
+    (name.to_owned(), description.chars().take(200).collect())
 }
 
 impl LocalSkillBackend {
-    /// Creates a new skill reader rooted at `hub_dir` plus bound project skill paths.
     #[must_use]
     pub fn new(hub_dir: PathBuf) -> Self {
-        Self { hub_dir }
+        let home = hub_dir
+            .parent()
+            .filter(|p| p.file_name().is_some_and(|name| name == ".t3"))
+            .and_then(Path::parent)
+            .map(Path::to_owned)
+            .or_else(|| env::var_os("HOME").map(PathBuf::from));
+        Self { hub_dir, home }
     }
 
-    fn candidate_skill_roots(
-        &self,
-        identity: Option<&VerifiedProjectIdentity>,
-    ) -> T3Result<Vec<PathBuf>> {
-        let mut roots = Vec::new();
+    fn candidates(&self, identity: Option<&VerifiedProjectIdentity>) -> T3Result<Vec<PathBuf>> {
+        let mut dirs = Vec::new();
         if let Some(id) = identity {
             id.verify_unchanged()?;
-            let bound = id.canonical_root();
-            roots.push(bound.join(".agents").join("skills"));
-            roots.push(bound.join(".claude").join("skills"));
-            roots.push(bound.join(".codex").join("skills"));
+            for rel in [".agents/skills", ".claude/skills", ".codex/skills"] {
+                skill_dirs(&id.canonical_root().join(rel), 0, &mut dirs);
+            }
         }
-        roots.push(self.hub_dir.join("skills"));
-        Ok(roots)
+        skill_dirs(&self.hub_dir.join("skills"), 0, &mut dirs);
+        if let Some(home) = &self.home {
+            for rel in [
+                ".agents/skills",
+                ".zcode/skills",
+                ".claude/skills",
+                ".config/muse/skills",
+                ".pi/agent/skills",
+                ".codex/skills",
+            ] {
+                skill_dirs(&home.join(rel), 0, &mut dirs);
+            }
+            let mut profiles = Vec::new();
+            skill_dirs(
+                &home.join(".t3/userdata/providers/antigravity"),
+                0,
+                &mut profiles,
+            );
+            for profile in profiles {
+                skill_dirs(&profile.join("config/skills"), 0, &mut dirs);
+            }
+        }
+        skill_dirs(&self.hub_dir.join("packages"), 4, &mut dirs);
+        Ok(dirs)
     }
 }
 
@@ -1276,45 +1364,55 @@ impl SkillBackend for LocalSkillBackend {
     fn read_skill(
         &self,
         slug: &str,
+        relative_path: Option<&str>,
         identity: Option<&VerifiedProjectIdentity>,
     ) -> T3Result<Value> {
-        let clean_slug = slug.trim();
-        if clean_slug.is_empty()
-            || clean_slug.contains('/')
-            || clean_slug.contains('\\')
-            || clean_slug.contains("..")
-            || clean_slug.contains('\0')
-        {
+        let slug = slug.trim();
+        if slug.is_empty() || slug.contains(['/', '\\', '\0']) || slug.contains("..") {
             return Err(T3Error::Protocol(format!("invalid skill slug: {slug}")));
         }
-
-        for root in self.candidate_skill_roots(identity)? {
-            if !root.is_dir() {
+        let relative = relative_path.unwrap_or("SKILL.md");
+        t3_mcp::backend::validate_skill_path(relative)?;
+        let mut dirs = self.candidates(identity)?;
+        let rank = |id: &str| {
+            if id == slug {
+                0
+            } else if id.eq_ignore_ascii_case(slug) {
+                1
+            } else {
+                2
+            }
+        };
+        dirs.sort_by_key(|dir| rank(dir.file_name().and_then(|s| s.to_str()).unwrap_or("")));
+        for dir in dirs {
+            let Some(id) = dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(&dir) else {
+                continue;
+            };
+            let Ok(meta) = read_skill_text(&guard, "SKILL.md") else {
+                continue;
+            };
+            let (name, description) = skill_metadata(&meta.0, id);
+            if rank(id) == 2 && !name.eq_ignore_ascii_case(slug) {
                 continue;
             }
-            let Ok(guard) = SafePathGuard::new(&root) else {
-                continue;
+            if let Some(bound) = identity {
+                bound.verify_unchanged()?;
+            }
+            let (content, size) = if relative == "SKILL.md" {
+                meta
+            } else {
+                read_skill_text(&guard, relative)?
             };
-            let rel = Path::new(clean_slug).join("SKILL.md");
-            let Ok(bytes) = guard.read_regular_limited(&rel, SKILL_READ_MAX_BYTES) else {
-                continue;
-            };
-            let Ok(path) = guard.assert_no_symlink_segments(&rel, false) else {
-                continue;
-            };
-            let content = String::from_utf8_lossy(&bytes).into_owned();
-            let size = bytes.len();
             return Ok(json!({
-                "ok": true,
-                "slug": clean_slug,
-                "path": path.to_string_lossy(),
-                "content": content,
-                "truncated": (size as u64) >= SKILL_READ_MAX_BYTES,
-                "size": size,
+                "ok":true, "slug":id, "name":name, "description":description,
+                "path":dir.join(relative), "relativePath":relative, "content":content,
+                "truncated":size > SKILL_READ_MAX_BYTES, "size":size,
             }));
         }
-
-        Err(T3Error::Other(format!("skill not found: {clean_slug}")))
+        Err(T3Error::Other(format!("skill not found: {slug}")))
     }
 }
 
@@ -1341,6 +1439,65 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn skills_resolve_aliases_bound_roots_and_bounded_relative_files() -> T3Result<()> {
+        let root = TempDir::new("skills")?;
+        let backend = LocalSkillBackend::new(root.0.join(".t3/hub"));
+        let project = root.0.join("project");
+        fs::create_dir_all(&project)?;
+        let identity = VerifiedProjectIdentity::bind(&project)?;
+        for (i, rel) in [
+            "project/.agents/skills",
+            ".agents/skills",
+            ".config/muse/skills",
+            ".codex/skills",
+            ".claude/skills",
+            ".t3/hub/skills",
+            ".t3/hub/packages/sub/pkg/skills",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let dir = root.0.join(rel).join(format!("Example{i}"));
+            fs::create_dir_all(dir.join("docs"))?;
+            fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: Alias {i}\ndescription: 'guide'\n---\n# Heading"),
+            )?;
+            fs::write(dir.join("docs/help.txt"), vec![b'x'; 65537])?;
+            let result = backend.read_skill(
+                &format!("alias {i}"),
+                Some("docs/help.txt"),
+                Some(&identity),
+            )?;
+            assert_eq!(result["description"], "guide");
+            assert_eq!(result["name"], format!("Alias {i}"));
+            assert_eq!(result["size"], 65537);
+            assert_eq!(result["content"].as_str().map(str::len), Some(65536));
+            assert_eq!(result["truncated"], true);
+            assert_eq!(
+                backend.read_skill(&format!("example{i}"), None, Some(&identity))?["slug"],
+                format!("Example{i}")
+            );
+        }
+        assert!(backend.read_skill("example0", None, None).is_err());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root.0, project.join(".agents/skills/Example0/escape"))?;
+        for path in [
+            "escape/.agents/skills/Example1/SKILL.md",
+            "../SKILL.md",
+            "/etc/passwd",
+            "docs/../SKILL.md",
+        ] {
+            assert!(
+                backend
+                    .read_skill("Example0", Some(path), Some(&identity))
+                    .is_err()
+            );
+        }
+        Ok(())
     }
 
     #[test]

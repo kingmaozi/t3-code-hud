@@ -53,7 +53,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result, normalize_project_root};
@@ -80,7 +80,7 @@ pub struct MemoryVault {
     loaded_data_version: AtomicI64,
     embed_provider: Arc<dyn EmbedProvider>,
     health_cache: Mutex<CachedHealth>,
-    reindexing: AtomicBool,
+    reindexing: Mutex<()>,
 }
 
 impl MemoryVault {
@@ -156,7 +156,7 @@ impl MemoryVault {
             loaded_data_version: AtomicI64::new(data_version),
             embed_provider,
             health_cache: Mutex::new(CachedHealth::default()),
-            reindexing: AtomicBool::new(false),
+            reindexing: Mutex::new(()),
         };
 
         // Recover any pending transactional outbox projections left by an interrupted write
@@ -216,7 +216,7 @@ impl MemoryVault {
             loaded_data_version: AtomicI64::new(data_version),
             embed_provider,
             health_cache: Mutex::new(CachedHealth::default()),
-            reindexing: AtomicBool::new(false),
+            reindexing: Mutex::new(()),
         })
     }
 

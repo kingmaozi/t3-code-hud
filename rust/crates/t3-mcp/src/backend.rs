@@ -63,6 +63,23 @@ pub trait PlanBackend {
 pub trait SkillBackend {
     /// Reads a skill document by `slug` strictly within the server's bound
     /// `identity` (if any) and trusted global Hub skill directories.
-    fn read_skill(&self, slug: &str, identity: Option<&VerifiedProjectIdentity>)
-    -> T3Result<Value>;
+    fn read_skill(
+        &self,
+        slug: &str,
+        relative_path: Option<&str>,
+        identity: Option<&VerifiedProjectIdentity>,
+    ) -> T3Result<Value>;
+}
+
+/// Validate a portable skill-relative file name before any directory traversal.
+pub fn validate_skill_path(path: &str) -> T3Result<()> {
+    if path.is_empty()
+        || path.contains(['\\', '\0', ':'])
+        || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+    {
+        return Err(t3_core::T3Error::Protocol(
+            "invalid skill relativePath".into(),
+        ));
+    }
+    Ok(())
 }

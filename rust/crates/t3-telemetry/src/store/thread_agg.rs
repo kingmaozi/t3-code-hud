@@ -10,10 +10,12 @@ use super::payload::{
     extract_turn_dedup_id, extract_turn_native_session_ids, extract_turn_provider_session_id,
     extract_turn_provider_thread_id, is_turn_active, is_uuid_like, latest_provider_turn_cache_rate,
     normalize_effective_driver, parse_json_opt, record_agy_conv_profile, resolve_context_max,
-    resolve_turn_driver, val_finite_nonneg_u64, val_nonneg_u64, val_positive_u64,
+    resolve_turn_driver, turn_driver, val_finite_nonneg_u64, val_nonneg_u64, val_positive_u64,
 };
 use super::queries::{load_provider_threads, load_provider_turns};
 use super::readers::{read_antigravity_conv_db, read_devin_session_db};
+use super::task_runtime::TurnTiming;
+use super::turn_metrics::{Turn, TurnMetrics, attach_items};
 use super::types::{DriverContextInfo, NativePart, SingleThreadTelemetry, ThreadAggregationTarget};
 use crate::jsonl_tail::{IncrementalJsonlTailer, JsonlFormat, ModelDecodeBucket, parse_iso8601_ms};
 use crate::rates::{OfficialRateCatalog, TokenUsageCounts, price_step};
@@ -37,7 +39,25 @@ pub(super) fn aggregate_single_thread(
     } = target;
     let active_provider_thread_id = active_provider_thread_id.filter(|id| !id.is_empty());
     let p_thread_rows = load_provider_threads(conn, thread_id)?;
-    let turn_rows = load_provider_turns(conn, thread_id)?;
+    let mut turn_rows = load_provider_turns(conn, thread_id)?;
+    let mut payloads: Vec<Value> = turn_rows
+        .iter()
+        .map(|row| parse_json_opt(row.payload_json.as_deref()).unwrap_or_default())
+        .collect();
+    // Import/replay can append older turns. Keep insertion order as the tie breaker.
+    let stamps: Vec<_> = turn_rows
+        .iter()
+        .zip(&payloads)
+        .map(|(row, p)| TurnTiming::from_row(row, Some(p)).map(|t| t.start))
+        .collect();
+    if stamps.windows(2).any(|pair| pair[0] > pair[1]) && stamps.iter().all(Option::is_some) {
+        let mut ordered: Vec<_> = stamps
+            .into_iter()
+            .zip(turn_rows.into_iter().zip(payloads))
+            .collect();
+        ordered.sort_by_key(|(stamp, _)| *stamp);
+        (turn_rows, payloads) = ordered.into_iter().map(|(_, pair)| pair).unzip();
+    }
 
     let mut provider_thread_driver_by_id: HashMap<String, String> = HashMap::new();
     let mut provider_thread_profile_by_id: HashMap<String, String> = HashMap::new();
@@ -153,10 +173,10 @@ pub(super) fn aggregate_single_thread(
     }
 
     let latest_turn = turn_rows.last();
-    let latest_turn_payload = latest_turn.and_then(|t| parse_json_opt(t.payload_json.as_deref()));
-    let latest_turn_driver = latest_turn_payload
-        .as_ref()
-        .and_then(|p| resolve_turn_driver(p, &provider_thread_driver_by_id));
+    let latest_turn_payload = payloads.last();
+    let latest_turn_driver = latest_turn
+        .zip(latest_turn_payload)
+        .and_then(|(tr, p)| turn_driver(tr, p, &provider_thread_driver_by_id));
     let owner = active_provider_thread_id
         .and_then(|id| provider_thread_driver_by_id.get(id).map(String::as_str));
     let current_driver = fallback_provider
@@ -168,8 +188,8 @@ pub(super) fn aggregate_single_thread(
         .as_deref()
         .or(latest_driver.as_deref())
         .is_some_and(|driver| Some(driver) != current_driver);
-    let is_running = !provider_changed
-        && latest_turn.is_some_and(|t| is_turn_active(t, latest_turn_payload.as_ref()));
+    let is_running =
+        !provider_changed && latest_turn.is_some_and(|t| is_turn_active(t, latest_turn_payload));
     let ctx_info = current_driver
         .and_then(|d| contexts_by_driver.get(d))
         .filter(|c| active_provider_thread_id.is_none() || c.is_active);
@@ -177,24 +197,32 @@ pub(super) fn aggregate_single_thread(
     let owner_matches = owner.is_none_or(|d| Some(d) == current_driver);
     let mut window = Window::new(conn, thread_id)?;
 
+    // Reuse the parsed turns for task timing, including turns without token usage.
+    let mut turn_timeline = Vec::with_capacity(turn_rows.len());
     // Also harvest AGY conversation IDs directly from provider_turns (deduplicated via BTreeMap).
-    for tr in &turn_rows {
-        let payload = parse_json_opt(tr.payload_json.as_deref());
-        let pt = extract_turn_provider_thread_id(tr, payload.as_ref());
+    let mut turns = Vec::with_capacity(turn_rows.len());
+    for (tr, p) in turn_rows.iter().zip(&payloads) {
+        let payload = Some(p);
+        let driver = turn_driver(tr, p, &provider_thread_driver_by_id)
+            .or_else(|| current_driver.map(str::to_owned));
+        turns.push(Turn::new(tr, p, driver));
+        if let Some(timing) = TurnTiming::from_row(tr, payload) {
+            turn_timeline.push(timing);
+        }
+        let pt = extract_turn_provider_thread_id(tr, payload);
         if owner_matches && active_provider_thread_id.is_none_or(|active| pt == Some(active)) {
-            let explicit = payload
-                .as_ref()
-                .and_then(|p| resolve_turn_driver(p, &provider_thread_driver_by_id));
+            let explicit =
+                payload.and_then(|p| resolve_turn_driver(p, &provider_thread_driver_by_id));
             let mapped = pt.and_then(|id| provider_thread_driver_by_id.get(id).map(String::as_str));
             let driver = explicit.as_deref().or(mapped);
             if current_driver.is_none_or(|expected| {
                 mapped.is_none_or(|d| d == expected)
                     && driver.map_or(active_provider_thread_id.is_some(), |d| d == expected)
             }) {
-                window.observe(tr.attempt_id.as_deref(), payload.as_ref());
+                window.observe(tr.attempt_id.as_deref(), payload);
             }
         }
-        let turn_ref = payload.as_ref().and_then(|p| p.get("nativeTurnRef"));
+        let turn_ref = payload.and_then(|p| p.get("nativeTurnRef"));
         if turn_ref
             .and_then(|r| r.get("driver"))
             .and_then(Value::as_str)
@@ -206,8 +234,8 @@ pub(super) fn aggregate_single_thread(
             && is_safe_telemetry_id(cid)
             && is_uuid_like(cid)
         {
-            let turn_profile = extract_agy_profile_id(payload.as_ref()).or_else(|| {
-                extract_turn_provider_thread_id(tr, payload.as_ref())
+            let turn_profile = extract_agy_profile_id(payload).or_else(|| {
+                extract_turn_provider_thread_id(tr, payload)
                     .and_then(|pt_id| provider_thread_profile_by_id.get(pt_id).cloned())
             });
             record_agy_conv_profile(&mut agy_conv_profiles, cid, turn_profile.as_deref());
@@ -299,14 +327,69 @@ pub(super) fn aggregate_single_thread(
         }
     }
 
-    let raw_turn_cache_rate = latest_provider_turn_cache_rate(
-        &turn_rows,
-        &provider_thread_driver_by_id,
-        latest_driver.as_deref(),
-    );
+    attach_items(conn, thread_id, &mut turns, is_running)?;
+    native_parts.sort_by(|a, b| a.mtime_ms.total_cmp(&b.mtime_ms));
+    let eff_driver =
+        current_driver.or_else(|| native_parts.last().map(|part| part.driver.as_str()));
+    let active_native = native_parts.iter().rev().find(|part| {
+        Some(part.driver.as_str()) == eff_driver
+            && active_provider_thread_id.is_none_or(|id| {
+                provider_thread_to_native
+                    .get(id)
+                    .is_some_and(|(driver, native)| {
+                        driver == &part.driver && native == &part.native_id
+                    })
+            })
+    });
+    let native = active_native.map(|part| &part.summary);
+    let latest = turns
+        .last()
+        .zip(payloads.last())
+        .filter(|_| !provider_changed);
+    let last_turn_tps = latest.and_then(|(turn, p)| turn.decode(p));
+    let mut turn_metrics = TurnMetrics::default();
+    if is_running && let Some((turn, p)) = turns.last().zip(payloads.last()) {
+        turn_metrics.active_ids = turn.ids.clone();
+        turn_metrics.estimate = turn.estimate(p);
+    }
+    let same_provider = |t: &Turn| t.driver.as_deref() == current_driver;
+    turn_metrics.latest_completion = turns
+        .iter()
+        .rev()
+        .find(|t| same_provider(t))
+        .and_then(|t| t.end);
+    let completed = turns
+        .iter()
+        .zip(&payloads)
+        .rev()
+        .filter(|(turn, _)| turn.completed && same_provider(turn));
+    if turns.is_empty() {
+        turn_metrics.prev_speed = native.and_then(|summary| summary.last_decode_tps);
+    }
+    for (turn, p) in completed {
+        if turn_metrics.prev_rate.is_none() {
+            turn_metrics.prev_rate = turn.cache_rate(p, native);
+        }
+        if turn_metrics.prev_speed.is_none() {
+            turn_metrics.prev_speed = native
+                .filter(|summary| {
+                    let ms = summary.last_speed_event_ms;
+                    turn.contains(ms, 5000.0)
+                        && (!is_running
+                            || turns
+                                .last()
+                                .and_then(|t| t.start)
+                                .is_none_or(|s| ms.is_some_and(|time| time < s as f64 - 50.0)))
+                })
+                .and_then(|summary| summary.last_decode_tps)
+                .or_else(|| turn.decode(p));
+        }
+        if turn_metrics.prev_rate.is_some() && turn_metrics.prev_speed.is_some() {
+            break;
+        }
+    }
 
     if !native_parts.is_empty() {
-        native_parts.sort_by(|a, b| a.mtime_ms.total_cmp(&b.mtime_ms));
         let covered_native_keys: HashSet<(String, String)> = native_parts
             .iter()
             .map(|p| (p.driver.clone(), p.native_id.clone()))
@@ -365,11 +448,7 @@ pub(super) fn aggregate_single_thread(
         // Fine-grained session/native/turn deduplication: include turns belonging to any session
         // whose native log is missing, even when another session under the same driver WAS covered.
         let mut seen_turn_ids: HashSet<String> = HashSet::new();
-        for tr in &turn_rows {
-            let payload = parse_json_opt(tr.payload_json.as_deref());
-            let Some(p) = payload.as_ref() else {
-                continue;
-            };
+        for (tr, p) in turn_rows.iter().zip(&payloads) {
             let Some(drv) = resolve_turn_driver(p, &provider_thread_driver_by_id) else {
                 continue;
             };
@@ -453,49 +532,17 @@ pub(super) fn aggregate_single_thread(
         }
 
         let last_part = &native_parts[native_parts.len() - 1];
-        let eff_driver = current_driver.or(Some(last_part.driver.as_str()));
-        let active_native = native_parts.iter().rev().find(|part| {
-            Some(part.driver.as_str()) == eff_driver
-                && active_provider_thread_id.is_none_or(|id| {
-                    provider_thread_to_native
-                        .get(id)
-                        .is_some_and(|(driver, native)| {
-                            driver == &part.driver && native == &part.native_id
-                        })
-                })
-        });
         if provider_changed || Some(last_part.driver.as_str()) != eff_driver {
             latest_model = fallback_model.map(str::to_owned);
         }
 
-        // AGY direct-match dedup refinement for latest turn cache rate (matching backend.cjs:3405-3414).
-        let mut effective_turn_cache_rate = raw_turn_cache_rate;
-        if eff_driver == Some("antigravity")
-            && let Some(u) = latest_turn_payload
-                .as_ref()
-                .and_then(|p| p.get("turnTokenUsage"))
-                .and_then(Value::as_object)
-            && u.get("usageStatus").and_then(Value::as_str) != Some("unavailable")
-            && let Some(inp) = u.get("inputTokens").and_then(val_finite_nonneg_u64)
-            && inp > 0
-            && let Some(cr) = u.get("cachedInputTokens").and_then(val_finite_nonneg_u64)
-        {
-            let native_prompt_sum: u64 =
-                last_part.summary.usage_steps.iter().map(|s| s.prompt).sum();
-            let native_cached_sum: u64 =
-                last_part.summary.usage_steps.iter().map(|s| s.cached).sum();
-            if native_prompt_sum > 0 {
-                let tol = 100.0_f64.max((native_prompt_sum as f64) * 0.02);
-                let direct_match = ((inp as f64) - (native_prompt_sum as f64)).abs() <= tol;
-                let doubled_match = ((inp as f64)
-                    - ((native_prompt_sum.saturating_add(native_cached_sum)) as f64))
-                    .abs()
-                    <= tol;
-                if direct_match && !doubled_match {
-                    effective_turn_cache_rate = Some((cr.min(inp) as f64) / (inp as f64));
-                }
-            }
-        }
+        let current_sample = |ms: Option<f64>| {
+            !provider_changed
+                && turns.last().is_none_or(|turn| {
+                    (!is_running && (turn.start.is_none() || ms.is_none()))
+                        || turn.contains(ms, 5000.0)
+                })
+        };
 
         let prompt_total = uncached.saturating_add(cached).saturating_add(cache_write);
         let session_cache_rate = if prompt_total > 0 {
@@ -537,6 +584,8 @@ pub(super) fn aggregate_single_thread(
             provider: eff_driver.map(str::to_owned),
             model: latest_model,
             is_running,
+            turn_metrics,
+            turn_timeline,
             turn_count: if turn_rows.is_empty() {
                 step_count
             } else {
@@ -552,14 +601,15 @@ pub(super) fn aggregate_single_thread(
             usd,
             saved_usd,
             session_cache_rate,
-            turn_cache_rate: if provider_changed {
-                None
-            } else {
-                effective_turn_cache_rate
-            },
-            last_call_cache_rate: active_native.and_then(|part| part.summary.last_step_cache_rate),
+            turn_cache_rate: latest.and_then(|(turn, p)| turn.cache_rate(p, native)),
+            last_call_cache_rate: native
+                .filter(|s| current_sample(s.last_usage_event_ms))
+                .and_then(|s| s.last_step_cache_rate),
             tok_per_sec: session_avg_tps,
-            last_decode_tps: active_native.and_then(|part| part.summary.last_decode_tps),
+            last_decode_tps: native
+                .filter(|s| current_sample(s.last_speed_event_ms))
+                .and_then(|s| s.last_decode_tps)
+                .or(last_turn_tps),
             e2e_tok_per_sec: last_part.summary.e2e_tok_per_sec,
             by_model_speed,
             context_used,
@@ -579,26 +629,19 @@ pub(super) fn aggregate_single_thread(
     let mut usd = 0.0_f64;
     let mut saved_usd = 0.0_f64;
     let mut completed_steps = 0_u64;
-    let mut turn_dur_sec_sum = 0.0_f64;
-    let mut last_turn_tps: Option<f64> = None;
+    let (mut wall_sec, mut net_sec, mut timed_output) = (0.0, 0.0, 0.0);
     let mut seen_fallback_turn_ids: HashSet<String> = HashSet::new();
 
-    for tr in &turn_rows {
-        let payload = parse_json_opt(tr.payload_json.as_deref());
-        if let Some(tid) = extract_turn_dedup_id(tr, payload.as_ref())
+    for ((tr, p), turn) in turn_rows.iter().zip(&payloads).zip(&turns) {
+        if let Some(tid) = extract_turn_dedup_id(tr, Some(p))
             && !seen_fallback_turn_ids.insert(tid)
         {
             continue;
         }
-        let completed = tr.status.as_deref() == Some("completed") || tr.completed_at.is_some();
-        if completed {
+        if turn.completed {
             completed_steps = completed_steps.saturating_add(1);
         }
-        last_turn_tps = None;
 
-        let Some(p) = payload.as_ref() else {
-            continue;
-        };
         let Some(u) = p.get("turnTokenUsage").and_then(Value::as_object) else {
             continue;
         };
@@ -609,9 +652,7 @@ pub(super) fn aggregate_single_thread(
             continue;
         };
 
-        let tr_driver = resolve_turn_driver(p, &provider_thread_driver_by_id)
-            .or_else(|| latest_driver.clone())
-            .unwrap_or_default();
+        let tr_driver = turn.driver.as_deref().unwrap_or_default();
         if latest_model.is_none()
             && let Some(m) = u
                 .get("models")
@@ -624,7 +665,7 @@ pub(super) fn aggregate_single_thread(
 
         let cr = val_nonneg_u64(u.get("cachedInputTokens"));
         let cw = val_nonneg_u64(u.get("cacheCreationTokens"));
-        let inp = adjust_agy_input_tokens(raw_inp, cr, &tr_driver);
+        let inp = adjust_agy_input_tokens(raw_inp, cr, tr_driver);
         let unc = inp.saturating_sub(cr.saturating_add(cw));
         let out = val_nonneg_u64(u.get("outputTokens"));
         let reas = val_nonneg_u64(u.get("reasoningTokens")).min(out);
@@ -647,30 +688,16 @@ pub(super) fn aggregate_single_thread(
             if tr_driver.is_empty() {
                 latest_driver.as_deref()
             } else {
-                Some(&tr_driver)
+                Some(tr_driver)
             },
         );
         usd += priced.usd;
         saved_usd += priced.saved_usd;
 
-        let s_ms = tr
-            .started_at
-            .as_deref()
-            .or_else(|| p.get("startedAt").and_then(Value::as_str))
-            .and_then(parse_iso8601_ms);
-        let e_ms = tr
-            .completed_at
-            .as_deref()
-            .or_else(|| p.get("completedAt").and_then(Value::as_str))
-            .and_then(parse_iso8601_ms);
-        if let (Some(s), Some(e)) = (s_ms, e_ms)
-            && e > s
-        {
-            let dur_sec = (e - s) / 1_000.0;
-            turn_dur_sec_sum += dur_sec;
-            if completed && out >= 15 && dur_sec > 0.05 && (out as f64) / dur_sec <= 1_500.0 {
-                last_turn_tps = Some((out as f64) / dur_sec);
-            }
+        if let Some((wall, net)) = turn.durations() {
+            wall_sec += wall;
+            net_sec += net;
+            timed_output += out as f64;
         }
     }
 
@@ -680,11 +707,8 @@ pub(super) fn aggregate_single_thread(
     } else {
         None
     };
-    let tok_per_sec = if turn_dur_sec_sum > 0.2 && output > 0 {
-        Some((output as f64) / turn_dur_sec_sum.max(0.2))
-    } else {
-        None
-    };
+    let tok_per_sec = (net_sec > 0.2 && timed_output > 0.0).then(|| timed_output / net_sec);
+    let e2e_tok_per_sec = (wall_sec > 0.2 && timed_output > 0.0).then(|| timed_output / wall_sec);
 
     if provider_changed {
         latest_model = fallback_model.map(str::to_owned);
@@ -706,6 +730,8 @@ pub(super) fn aggregate_single_thread(
         provider: current_driver.map(str::to_owned),
         model: latest_model,
         is_running,
+        turn_metrics,
+        turn_timeline,
         turn_count: turn_rows.len() as u64,
         step_count: completed_steps,
         uncached,
@@ -720,16 +746,12 @@ pub(super) fn aggregate_single_thread(
         turn_cache_rate: if provider_changed {
             None
         } else {
-            raw_turn_cache_rate
+            latest_provider_turn_cache_rate(&payloads, current_driver)
         },
         last_call_cache_rate: None,
         tok_per_sec,
-        last_decode_tps: if provider_changed {
-            None
-        } else {
-            last_turn_tps
-        },
-        e2e_tok_per_sec: tok_per_sec,
+        last_decode_tps: last_turn_tps,
+        e2e_tok_per_sec,
         by_model_speed: BTreeMap::new(),
         context_used: ctx_info.and_then(|c| c.used),
         context_updated_ms: None,

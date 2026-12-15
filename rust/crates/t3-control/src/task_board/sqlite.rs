@@ -80,6 +80,53 @@ pub(super) fn lookup_thread_workspace_root(conn: &Connection, thread_id: &str) -
     None
 }
 
+/// Only active main threads can publish a project-visible Connect mirror.
+pub(super) fn mirror_roots(conn: &Connection, tid: &str) -> Option<(String, String)> {
+    let (table, modern) = pick_threads_table(conn)?;
+    let columns = table_columns(conn, table);
+    let payload = if columns.contains("payload_json") {
+        "payload_json"
+    } else {
+        "NULL"
+    };
+    let active = if columns.contains("deleted_at") {
+        " AND deleted_at IS NULL"
+    } else {
+        ""
+    };
+    let parent = if !modern || columns.contains("parent_thread_id") {
+        " AND parent_thread_id IS NULL"
+    } else {
+        ""
+    };
+    let raw: Option<String> = conn
+        .query_row(
+            &format!("SELECT {payload} FROM {table} WHERE thread_id=?1{active}{parent} LIMIT 1"),
+            [tid],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let data: Value = serde_json::from_str(raw.as_deref().unwrap_or("{}")).ok()?;
+    if modern && data.pointer("/lineage/parentThreadId") != Some(&Value::Null) {
+        return None;
+    }
+    let subagents = "orchestration_v2_projection_subagents";
+    if table_columns(conn, subagents).contains("child_thread_id")
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents WHERE child_thread_id=?1)",
+            [tid], |row| row.get::<_, bool>(0),
+        ).ok()?
+    {
+        return None;
+    }
+    let workspace = lookup_thread_workspace_root(conn, tid)?;
+    let cwd = match data.get("worktreePath") {
+        None | Some(Value::Null) => workspace.clone(),
+        Some(value) => value.as_str()?.to_owned(),
+    };
+    Some((workspace, cwd))
+}
+
 pub(super) fn resolve_current_thread(
     conn: &Connection,
     thread_id: &str,

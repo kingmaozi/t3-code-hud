@@ -95,7 +95,7 @@ pub(super) fn load_latest_provider_session(
     thread_id: &str,
 ) -> T3Result<Option<ProviderSessionRow>> {
     let mut stmt = match conn.prepare_cached(
-        "SELECT provider, driver, model, status \
+        "SELECT provider, driver, model, status, CAST(updated_at AS TEXT) \
          FROM orchestration_v2_projection_provider_sessions \
          WHERE thread_id = ?1 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
     ) {
@@ -105,6 +105,10 @@ pub(super) fn load_latest_provider_session(
     };
     stmt.query_row([thread_id], |row| {
         Ok(ProviderSessionRow {
+            updated_ms: row
+                .get::<_, Option<String>>(4)?
+                .as_deref()
+                .and_then(super::task_runtime::timestamp),
             provider: row.get(0)?,
             driver: row.get(1)?,
             model: row.get(2)?,
@@ -209,9 +213,9 @@ pub(super) fn load_provider_turns(
         return Ok(Vec::new());
     }
     let turn_id_expr = if cols.contains("provider_turn_id") {
-        "provider_turn_id"
+        "CAST(provider_turn_id AS TEXT)"
     } else if cols.contains("turn_id") {
-        "turn_id AS provider_turn_id"
+        "CAST(turn_id AS TEXT) AS provider_turn_id"
     } else {
         "NULL AS provider_turn_id"
     };
@@ -231,12 +235,12 @@ pub(super) fn load_provider_turns(
         "NULL AS status"
     };
     let started_expr = if cols.contains("started_at") {
-        "started_at"
+        "CAST(started_at AS TEXT)"
     } else {
         "NULL AS started_at"
     };
     let completed_expr = if cols.contains("completed_at") {
-        "completed_at"
+        "CAST(completed_at AS TEXT)"
     } else {
         "NULL AS completed_at"
     };
@@ -250,8 +254,17 @@ pub(super) fn load_provider_turns(
     } else {
         "NULL"
     };
+    let identity = ["turn_id", "id", "driver"]
+        .map(|name| {
+            if cols.contains(name) {
+                format!("CAST({name} AS TEXT)")
+            } else {
+                "NULL".to_owned()
+            }
+        })
+        .join(", ");
     let sql = format!(
-        "SELECT {turn_id_expr}, {pt_id_expr}, {ps_id_expr}, {status_expr}, {started_expr}, {completed_expr}, {payload_expr}, {attempt_expr} \
+        "SELECT {turn_id_expr}, {pt_id_expr}, {ps_id_expr}, {status_expr}, {started_expr}, {completed_expr}, {payload_expr}, {attempt_expr}, {identity} \
          FROM orchestration_v2_projection_provider_turns WHERE thread_id = ?1 ORDER BY rowid ASC"
     );
     let mut stmt = match conn.prepare_cached(&sql) {
@@ -268,6 +281,9 @@ pub(super) fn load_provider_turns(
         .map_err(|err| T3Error::Sqlite(err.to_string()))?
     {
         out.push(ProviderTurnRow {
+            turn_id: row.get(8).ok(),
+            id: row.get(9).ok(),
+            driver: row.get(10).ok(),
             attempt_id: row.get(7).ok(),
             provider_turn_id: row.get(0).ok(),
             provider_thread_id: row.get(1).ok(),
@@ -295,7 +311,7 @@ pub(super) fn load_subagent_rows(
         "NULL AS subagent_id"
     };
     let run_id = if cols.contains("run_id") {
-        "run_id"
+        "CAST(run_id AS TEXT)"
     } else {
         "NULL AS run_id"
     };
@@ -315,12 +331,12 @@ pub(super) fn load_subagent_rows(
         "NULL AS status"
     };
     let started = if cols.contains("started_at") {
-        "started_at"
+        "CAST(started_at AS TEXT)"
     } else {
         "NULL AS started_at"
     };
     let completed = if cols.contains("completed_at") {
-        "completed_at"
+        "CAST(completed_at AS TEXT)"
     } else {
         "NULL AS completed_at"
     };

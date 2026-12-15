@@ -22,6 +22,14 @@ pub const DEFAULT_GLOBAL_RULE_RELATIVE_PATHS: [&str; 4] = [
     ".claude/CLAUDE.md",
 ];
 
+/// Optional host skill roots. Sync only owns the routing package within an existing root.
+pub const HOST_SKILL_DIRS: [&str; 4] = [
+    ".claude/skills",
+    ".codex/skills",
+    ".config/muse/skills",
+    ".gemini/config/skills",
+];
+
 /// Logical category of a synchronized target file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +48,10 @@ pub enum TargetKind {
     RoutingSkill,
     /// `~/.claude/agents/<id>.md`
     ClaudeAgent,
+    /// A validated template created by explicit adoption.
+    CustomTemplate,
+    /// Private hashes of the last synchronized managed blocks.
+    SyncState,
 }
 
 /// A single discovered file target participating in a sync transaction.
@@ -275,6 +287,13 @@ pub fn discover_targets(
             .join(ROUTING_SKILL_NAME)
             .join("SKILL.md"),
     ];
+
+    for rel in HOST_SKILL_DIRS {
+        let root = ctx.home_dir.join(rel);
+        if probe_dir_only(&root, "host skills directory")?.is_some() {
+            skill_paths.push(root.join(ROUTING_SKILL_NAME).join("SKILL.md"));
+        }
+    }
 
     let agy_root = ctx.t3_userdata_dir.join("providers").join("antigravity");
     if let Some(root_meta) = probe_dir_only(&agy_root, "AGY providers directory")? {

@@ -1,5 +1,7 @@
 //! Public snapshot types and internal row/aggregation models for telemetry store.
 
+use super::TaskRuntime;
+use super::task_runtime::TurnTiming;
 use crate::jsonl_tail::UsageSummary;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -64,6 +66,26 @@ pub struct ThreadTelemetrySnapshot {
     pub model: Option<String>,
     /// Whether the latest turn or active provider session is running.
     pub is_running: bool,
+    /// Canonical provider turn and alternate identities for live sampling.
+    #[serde(default)]
+    pub active_turn_ids: Vec<String>,
+    #[serde(default)]
+    pub active_turn_id: Option<String>,
+    /// The session has started but no active turn has been projected yet.
+    #[serde(default)]
+    pub running_without_active_turn: bool,
+    /// Most recent completed turn's cache hit ratio for this provider.
+    #[serde(default)]
+    pub prev_turn_rate: Option<f64>,
+    /// Most recent completed turn's decode throughput for this provider.
+    #[serde(default)]
+    pub prev_decode_tps: Option<f64>,
+    /// Estimated throughput from items belonging to the running turn.
+    #[serde(default)]
+    pub current_turn_estimate_tps: Option<f64>,
+    /// Human task timing, including descendants of the current run.
+    #[serde(default)]
+    pub task_runtime: TaskRuntime,
     /// Total provider turns recorded.
     pub turn_count: u64,
     /// Total usage steps observed.
@@ -150,6 +172,8 @@ pub(super) struct SingleThreadTelemetry {
     pub(super) provider: Option<String>,
     pub(super) model: Option<String>,
     pub(super) is_running: bool,
+    pub(super) turn_metrics: super::turn_metrics::TurnMetrics,
+    pub(super) turn_timeline: Vec<TurnTiming>,
     pub(super) turn_count: u64,
     pub(super) step_count: u64,
     pub(super) uncached: u64,
@@ -199,6 +223,7 @@ pub(super) struct ThreadRow {
 
 #[derive(Debug)]
 pub(super) struct ProviderSessionRow {
+    pub(super) updated_ms: Option<i64>,
     pub(super) provider: Option<String>,
     pub(super) driver: Option<String>,
     pub(super) model: Option<String>,
@@ -215,6 +240,9 @@ pub(super) struct ProviderThreadRow {
 
 #[derive(Debug)]
 pub(super) struct ProviderTurnRow {
+    pub(super) turn_id: Option<String>,
+    pub(super) id: Option<String>,
+    pub(super) driver: Option<String>,
     pub(super) attempt_id: Option<String>,
     pub(super) provider_turn_id: Option<String>,
     pub(super) provider_thread_id: Option<String>,

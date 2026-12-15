@@ -339,7 +339,14 @@ const round1 = (v) => (typeof v === "number" && Number.isFinite(v) ? Math.round(
 
 function normalizeThreadStats(raw) {
   if (!raw || typeof raw !== "object" || raw.ok !== true) return raw;
+  const missingTurn = raw.runningWithoutActiveTurn === true;
+  const live = value => missingTurn ? null : value ?? null;
+  // Legacy snapshots omit identities. The sampler distinguishes omission from an explicit empty list.
+  const activeIds = missingTurn ? [] : Array.isArray(raw.activeTurnIds) ? raw.activeTurnIds : raw.activeTurnId ? [raw.activeTurnId] : null;
+  const identity = activeIds ? { activeTurnIds: activeIds, activeTurnId: activeIds[0] ?? null, runningWithoutActiveTurn: missingTurn } : {};
+  if (missingTurn) Object.assign(identity, { turnCacheRate: null, lastCallCacheRate: null, lastDecodeTps: null, currentTurnEstimateTps: null });
   const subagents = Array.isArray(raw.subagents) ? raw.subagents : [];
+  const taskRuntime = raw.taskRuntime ?? projectionTaskRuntime(raw, []);
   const descendants = Array.isArray(raw.descendantChildThreadIds) ? raw.descendantChildThreadIds : subagents.map(s => s?.childThreadId);
   const descendantChildThreadIds = [...new Set(descendants.filter(id => validId(id) && id !== raw.threadId))];
   const contextCleared = (raw.tokens?.contextCleared ?? raw.contextCleared) === true;
@@ -349,9 +356,12 @@ function normalizeThreadStats(raw) {
     const ctx = { ...raw.context, used: raw.tokens.contextUsed ?? (contextCleared ? null : raw.context?.used ?? null),
       max: raw.tokens.contextMax ?? raw.context?.max ?? null, maxSource: raw.tokens.contextMaxSource ?? raw.context?.maxSource ?? null };
     return {
-      ...raw,
-      context: ctx,
-      subagents, descendantChildThreadIds, isRemote,
+      ...raw, ...identity,
+      ...(missingTurn ? {
+        cache: { ...raw.cache, turnRate: null, lastTurnRate: null, lastCallRate: null },
+        speed: { ...raw.speed, lastDecodeTps: null, currentTurnEstimateTps: null, durationSec: null },
+      } : {}),
+      context: ctx, taskRuntime, subagents, descendantChildThreadIds, isRemote,
       tokens: { cacheRead: raw.cache?.cachedTokens ?? 0, cacheWrite: raw.cache?.cacheWriteTokens ?? 0, ...raw.tokens, contextCleared, contextUpdatedMs },
       cost: { mainUsd: raw.cost.mainUsd ?? raw.cost.sessionUsd ?? 0, ...raw.cost },
     };
@@ -370,14 +380,11 @@ function normalizeThreadStats(raw) {
   const savedUsd = typeof raw.combinedSavedUsd === "number" && Number.isFinite(raw.combinedSavedUsd) ? raw.combinedSavedUsd : finiteNum(raw.savedUsd) + finiteNum(raw.subagentSavedUsd);
   const ctxUsed = raw.contextUsed ?? null, ctxMax = raw.contextMax ?? null, ctxSrc = raw.contextMaxSource ?? null;
   return {
-    ...raw,
+    ...raw, ...identity,
     title: raw.title || "Untitled",
     projectTitle: raw.projectTitle || (raw.repoPath ? path.basename(raw.repoPath) : ""),
     telemetrySource: raw.telemetrySource || raw.source || "empty",
-    isRunning: Boolean(raw.isRunning),
-    turnCount: finiteNum(raw.turnCount),
-    stepCount: finiteNum(raw.stepCount),
-    taskRuntime: raw.taskRuntime || { isRunning: Boolean(raw.isRunning), activeSubagentCount: subagents.filter((s) => s?.status === "running").length },
+    isRunning: Boolean(raw.isRunning), turnCount: finiteNum(raw.turnCount), stepCount: finiteNum(raw.stepCount), taskRuntime,
     context: { used: ctxUsed, max: ctxMax, maxSource: ctxSrc },
     subagents, descendantChildThreadIds, isRemote,
     tokens: {
@@ -387,15 +394,15 @@ function normalizeThreadStats(raw) {
     },
     cache: {
       cachedTokens: combinedCached, mainCachedTokens: mCached, withSubagentsCachedTokens: combinedCached,
-      cacheWriteTokens: mCw, displayRate: raw.turnCacheRate ?? sessionRate ?? null,
-      turnRate: raw.turnCacheRate ?? null, lastTurnRate: raw.turnCacheRate ?? null, prevTurnRate: null,
-      lastCallRate: raw.lastCallCacheRate ?? null, sessionRate, mainSessionRate,
+      cacheWriteTokens: mCw, displayRate: live(raw.turnCacheRate) ?? sessionRate ?? null,
+      turnRate: live(raw.turnCacheRate), lastTurnRate: live(raw.turnCacheRate), prevTurnRate: raw.prevTurnRate ?? null,
+      lastCallRate: live(raw.lastCallCacheRate), sessionRate, mainSessionRate,
       withSubagentsSessionRate: sessionRate, savedUsd,
     },
     speed: {
       tokPerSec: round1(raw.tokPerSec), byModel: raw.byModelSpeed && typeof raw.byModelSpeed === "object" ? raw.byModelSpeed : {},
-      lastDecodeTps: round1(raw.lastDecodeTps), prevDecodeTps: null, currentTurnEstimateTps: null,
-      e2eTokPerSec: round1(raw.e2eTokPerSec), durationSec: null,
+      lastDecodeTps: round1(live(raw.lastDecodeTps)), prevDecodeTps: round1(raw.prevDecodeTps), currentTurnEstimateTps: round1(live(raw.currentTurnEstimateTps)),
+      e2eTokPerSec: round1(raw.e2eTokPerSec), durationSec: round1(live(raw.durationSec)),
     },
     cost: { sessionUsd: mainUsd, mainUsd, subagentUsd: subUsd, subagentCount: finiteNum(raw.subagentCount), withSubagentsUsd, estimated: Boolean(raw.estimated) },
   };
@@ -424,32 +431,20 @@ function matchFallbackRate(rules, model, provider) {
   return def;
 }
 
-function extractFallbackRepoPath(fallbackCwd) {
-  if (typeof fallbackCwd === "string" && fallbackCwd.trim()) return fallbackCwd.trim();
-  if (fallbackCwd && typeof fallbackCwd === "object") {
-    for (const key of ["repoPath", "cwd", "projectRoot", "workspaceRoot"]) {
-      if (typeof fallbackCwd[key] === "string" && fallbackCwd[key].trim()) {
-        return fallbackCwd[key].trim();
-      }
-    }
-  }
-  return null;
+function extractFallbackRepoPath(cwd) {
+  const paths = typeof cwd === "string" ? [cwd] : [cwd?.repoPath, cwd?.cwd, cwd?.projectRoot, cwd?.workspaceRoot];
+  return paths.find(p => typeof p === "string" && p.trim())?.trim() || null;
 }
 
 // Keep task boundaries consistent with buildLocalProjectionFallback in the renderer.
-function remoteTaskRuntime(payload, turns) {
-  const parseTs = value => {
-    if (value == null || value === "") return null;
-    return finiteNum(typeof value === "number" ? value : Date.parse(String(value)), null);
-  };
+function projectionTaskRuntime(payload, turns) {
+  const parseTs = value => value == null || value === "" ? null : finiteNum(typeof value === "number" ? value : Date.parse(String(value)), null);
   const mainRunning = Boolean(payload.isRunning);
   const runId = String(payload.taskRunId ?? "").trim();
   let startedAtMs = parseTs(payload.taskStartedAtMs);
-  if (startedAtMs == null) {
-    for (const turn of turns) {
-      const start = parseTs(turn?.startedMs ?? turn?.startedAt);
-      if (start != null && (startedAtMs == null || start > startedAtMs)) startedAtMs = start;
-    }
+  if (startedAtMs == null) for (const turn of turns) {
+    const start = parseTs(turn?.startedMs ?? turn?.startedAt);
+    if (start != null && (startedAtMs == null || start > startedAtMs)) startedAtMs = start;
   }
   let completedAtMs = null;
   const recordCompletion = (start, end) => {
@@ -470,9 +465,8 @@ function remoteTaskRuntime(payload, turns) {
   }
   if (!subs.length) activeSubagentCount = Math.max(0, Math.floor(finiteNum(Number(payload.activeSubagentCount))));
   const isRunning = mainRunning || activeSubagentCount > 0;
-  if (isRunning) {
-    completedAtMs = null;
-  } else {
+  if (isRunning) completedAtMs = null;
+  else {
     for (const turn of turns) {
       recordCompletion(parseTs(turn?.startedMs ?? turn?.startedAt), turn?.completedMs ?? turn?.completedAt);
     }
@@ -482,6 +476,85 @@ function remoteTaskRuntime(payload, turns) {
   return { isRunning, mainRunning, activeSubagentCount, startedAtMs, completedAtMs, elapsedMs };
 }
 
+function projectionDriver(turn, fallback) {
+  const instance = turn?.providerInstanceId || turn?.provider;
+  if (turn?.driver === "acpRegistry" && instance?.startsWith?.("acpRegistry_")) return instance;
+  return turn?.driver || instance || fallback || "unknown";
+}
+
+function sameDriver(a, b) {
+  const left = String(a || "").trim().toLowerCase(), right = String(b || "").trim().toLowerCase();
+  return left === right || (left === "acpregistry" && right.startsWith("acpregistry_")) ||
+    (right === "acpregistry" && left.startsWith("acpregistry_"));
+}
+
+function projectionIds(t) {
+  return [...new Set([t?.id, t?.providerTurnId, t?.nativeTurnId].filter(id => id != null && String(id) !== "").map(String))];
+}
+
+function projectionNetSeconds(payload, turn, driver, end) {
+  const start = turn.startedMs;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return 0;
+  const ids = projectionIds(turn);
+  const legacy = payload.sampledAtMs == null && payload.turns.length === 1 && driver !== "unknown" &&
+    (!payload.provider || sameDriver(driver, payload.provider)) && !["id", "providerTurnId", "nativeTurnId"].some(k => k in turn);
+  const waits = (Array.isArray(payload.toolIntervals) ? payload.toolIntervals : []).filter(iv =>
+    Array.isArray(iv) && Number.isFinite(iv[0]) && Number.isFinite(iv[1]) && iv[1] > iv[0] &&
+    (legacy ? iv.length === 2 : iv[2] != null && ids.includes(String(iv[2])) && (!iv[3] || sameDriver(driver, iv[3]))));
+  let cursor = start, waitMs = 0;
+  for (const [s, e] of waits.sort((a, b) => a[0] - b[0])) {
+    waitMs += Math.max(0, Math.min(end, e) - Math.max(cursor, s));
+    cursor = Math.max(cursor, e);
+  }
+  return Math.max(0, end - start - waitMs) / 1000;
+}
+
+function speedBucket() {
+  const models = new Map();
+  return {
+    tokens: 0, seconds: 0,
+    record(tokens, seconds, model) {
+      this.tokens += tokens; this.seconds += seconds;
+      if (!model) return;
+      const row = models.get(model) || { tokens: 0, seconds: 0 };
+      row.tokens += tokens; row.seconds += seconds;
+      models.set(model, row);
+    },
+    byModel() {
+      return Object.fromEntries([...models].filter(([, row]) => row.seconds > 0.1)
+        .map(([name, row]) => [name, round1(row.tokens / row.seconds)]));
+    },
+  };
+}
+
+let contextCatalog;
+async function remoteContextMax(reported, model, driver) {
+  if (Number.isFinite(reported) && reported > 0) return [reported, "reported"];
+  const norm = String(model || "").toLowerCase().split("[")[0].trim()
+    .replace(/-(extra-low|low|medium|high|tiered|control|thinking|agent)$/, "").replace(/^muse-wonder-full-1\.0$/, "muse-wonder-1.0");
+  if (norm) {
+    const file = path.join(process.env.T3CODE_HOME || path.join(os.homedir(), ".t3", "userdata"), "usage-model-rates.json");
+    try {
+      const stat = await fs.promises.stat(file);
+      const key = [file, stat.ino, stat.mtimeMs, stat.size].join(":");
+      if (contextCatalog?.key !== key) {
+        const raw = JSON.parse(await fs.promises.readFile(file, "utf8"));
+        const entries = new Map(Object.entries(raw.document || raw).map(([name, entry]) => [name.toLowerCase(), entry]));
+        contextCatalog = { key, entries };
+      }
+      for (const prefix of ["", String(driver).toLowerCase(), "meta", "gemini", "openai", "anthropic"]) {
+        const entry = contextCatalog.entries.get(prefix ? prefix + "/" + norm : norm);
+        const max = entry?.max_input_tokens ?? entry?.maxInputTokens ?? entry?.context_window ?? entry?.contextWindow;
+        if (Number.isFinite(max) && max > 0) return [max, "local-catalog"];
+      }
+    } catch { /* Optional local model catalog is missing or being refreshed. */ }
+  }
+  if (driver === "antigravity") return [/opus|sonnet|haiku|claude/.test(norm) ? 1000000 : 1048576, "estimated"];
+  if (driver === "muse") return [1007997, "estimated"];
+  if (driver === "acpRegistry_devin" && norm.includes("swe-2")) return [262000, "estimated"];
+  return [null, null];
+}
+
 function createRustHostBackend(options = {}) {
   const hudConfig = require("./hud-config.cjs");
   const pluginDir = path.resolve(options.pluginDir || process.env.T3_HUD_DIR || path.join(os.homedir(), ".t3", "hud-plugin"));
@@ -489,28 +562,21 @@ function createRustHostBackend(options = {}) {
   const watchPid = Number(options.watchPid || process.env.T3_WATCH_PID || 0);
   let bridge = null;
   let cachedFallbackRateRules = null;
-
   function resolveDaemonRunDir() {
     if (options.daemonRunDir) return path.resolve(options.daemonRunDir);
-    if (process.env.T3_HUB_RUST_RUN_DIR && process.env.T3_HUB_RUST_RUN_DIR.trim()) {
-      return path.resolve(process.env.T3_HUB_RUST_RUN_DIR.trim());
-    }
+    if (process.env.T3_HUB_RUST_RUN_DIR?.trim()) return path.resolve(process.env.T3_HUB_RUST_RUN_DIR.trim());
     const tag = watchPid > 0 ? `rust-host-${watchPid}` : `rust-host-p${process.pid}`;
     const preferred = path.join(runDir, tag);
     if (Buffer.byteLength(path.join(preferred, "hubd.sock"), "utf8") <= 100) return preferred;
     const digest = crypto.createHash("sha256").update(`${runDir}\0${tag}`).digest("hex").slice(0, 16);
     return path.join("/tmp", `t3rh-${digest}`);
   }
-
   function ensureBridge() {
     if (bridge) return bridge;
     const binPath = resolveRustBinaryPath({ binaryPath: options.binaryPath || process.env.T3_HUB_RUST_BIN });
     if (!binPath) return null;
     const daemonRunDir = resolveDaemonRunDir();
-    const builtinPluginsDir = [
-      path.join(pluginDir, "plugins"),
-      path.resolve(__dirname, "..", "plugins"),
-    ].find((dir) => {
+    const builtinPluginsDir = [path.join(pluginDir, "plugins"), path.resolve(__dirname, "..", "plugins")].find((dir) => {
       try { return fs.statSync(dir).isDirectory(); } catch { return false; }
     });
     bridge = createRustDaemonBridge({
@@ -524,7 +590,6 @@ function createRustHostBackend(options = {}) {
     });
     return bridge;
   }
-
   async function hubCall(action, payload = {}) {
     if (/^(hub:getContext$|board:|artifact:|memory:|embed:|git:(?!remote)|telemetry:)/.test(action)) {
       const scope = threadScope(payload);
@@ -537,28 +602,18 @@ function createRustHostBackend(options = {}) {
       if (scope.threadId && !payload.threadId && scope.threadId !== "__NEW__") payload = { ...payload, threadId: scope.threadId };
     }
     const active = ensureBridge();
-    if (!active) {
-      return { ok: false, code: "RUST_DAEMON_UNAVAILABLE", error: "t3-hub Rust binary not found" };
-    }
+    if (!active) return { ok: false, code: "RUST_DAEMON_UNAVAILABLE", error: "t3-hub Rust binary not found" };
     const out = await active.hubRpc(action, sanitizeHostPayload(payload));
-    if (out?.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN") {
-      return { ...out, outcomeUnknown: true };
-    }
-    return out;
+    return out?.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { ...out, outcomeUnknown: true } : out;
   }
-
   async function getFallbackRateRules() {
     if (Array.isArray(cachedFallbackRateRules)) return cachedFallbackRateRules;
     try {
       const res = await hubCall("hud:modelRates", {});
-      if (res?.ok && Array.isArray(res.fallbackModelRateRules)) {
-        cachedFallbackRateRules = res.fallbackModelRateRules;
-        return cachedFallbackRateRules;
-      }
+      if (res?.ok && Array.isArray(res.fallbackModelRateRules)) cachedFallbackRateRules = res.fallbackModelRateRules;
     } catch {}
-    return null;
+    return cachedFallbackRateRules;
   }
-
   async function getThreadStats(threadHint) {
     const scope = threadScope(threadHint, true);
     const local = readLocalEnvironmentId();
@@ -571,7 +626,6 @@ function createRustHostBackend(options = {}) {
     }
     return normalizeThreadStats({ ...stats, environmentId: local || null, isRemote: false });
   }
-
   async function resolveRepoPath(threadHint, fallbackCwd) {
     const direct = extractFallbackRepoPath(fallbackCwd);
     const scope = threadScope(threadHint, true);
@@ -595,7 +649,6 @@ function createRustHostBackend(options = {}) {
     if (unboundPath) return { ok: false, remoteOnly: true, isRemote: true, remoteCwd: direct, error: "Remote workspace" };
     return { ok: false, error: "repoPath unavailable" };
   }
-
   async function getGitGraph(threadHint, maxCommits = 120, fallbackCwd = null) {
     if (threadHint === "__HUB_RPC__") return hubCall(maxCommits, fallbackCwd || {});
     const repo = await resolveRepoPath(threadHint, fallbackCwd);
@@ -603,7 +656,6 @@ function createRustHostBackend(options = {}) {
     const limit = Number.isFinite(Number(maxCommits)) ? Number(maxCommits) : 120;
     return hubCall("git:graph", { ...repo, maxCommits: limit });
   }
-
   async function getCommitDetail(threadHint, commitHash, fallbackCwd = null) {
     const sha = String(commitHash || "").trim();
     if (!/^[0-9a-f]{6,40}$/i.test(sha)) return { ok: false, error: "非法 Commit SHA" };
@@ -611,21 +663,22 @@ function createRustHostBackend(options = {}) {
     if (!repo.repoPath) return repo;
     return hubCall("git:commitDetail", { ...repo, commitSha: sha });
   }
-
   async function priceRemoteProjection(payload) {
     if (!payload || typeof payload !== "object") return { ok: false, error: "Invalid remote payload" };
     const rules = await getFallbackRateRules();
-    const turns = Array.isArray(payload.turns) ? payload.turns : [];
-    let lastPromptTotal = null;
+    const turns = Array.isArray(payload.turns) ? payload.turns : [], latest = turns.at(-1);
+    const effectiveDriver = payload.provider || projectionDriver(latest);
+    const stream = speedBucket(), net = speedBucket();
+    let lastPromptTotal = null, prevTurnRate = null, prevDecodeTps = null, durationSec = null;
     let unc = 0, cr = 0, cw = 0, out = 0, reas = 0, usd = 0, saved = 0, pricedTurns = 0;
     let wallOut = 0, wallSec = 0, lastTps = null, turnCacheRate = null, lastModel = payload.model || null, lastProv = payload.provider || null;
     for (const t of turns) {
       const u = t?.usage;
-      turnCacheRate = null; lastTps = null;
-      const drv = t?.driver || t?.providerInstanceId || t?.provider || payload.provider || "unknown";
+      turnCacheRate = lastTps = durationSec = null;
+      const drv = projectionDriver(t, payload.provider);
       const mdl = (Array.isArray(u?.models) && u.models[0]) || t?.model || payload.model || null;
       lastProv = drv; lastModel = mdl;
-      if (!u || typeof u.inputTokens !== "number" || u.usageStatus === "unavailable") continue;
+      if (!Number.isFinite(u?.inputTokens) || u.usageStatus === "unavailable") continue;
       let inp = Math.max(0, u.inputTokens || 0);
       const tCr = Math.max(0, u.cachedInputTokens || 0), tCw = Math.max(0, u.cacheCreationTokens || 0);
       if (drv === "antigravity" && inp >= tCr * 2) inp -= tCr;
@@ -637,103 +690,107 @@ function createRustHostBackend(options = {}) {
       usd += tUnc * rate.input + tCr * rate.cacheRead + tCw * rate.cacheWrite + tOut * rate.output;
       saved += tCr * Math.max(0, rate.input - rate.cacheRead);
       pricedTurns++;
-      if (Number.isFinite(t.startedMs) && Number.isFinite(t.completedMs) && t.completedMs > t.startedMs + 50 && tOut > 0) {
-        const sec = (t.completedMs - t.startedMs) / 1000;
-        wallOut += tOut; wallSec += sec; lastTps = tOut / sec;
+      const sd = t.streamDecode;
+      const visible = Math.max(0, tOut - Math.max(0, finiteNum(u.reasoningTokens)));
+      if (Number.isFinite(sd?.streamSec) && sd.streamSec >= 0.18 && Number.isFinite(sd.visFraction) && sd.visFraction > 0) {
+        const tokens = Math.round(visible * Math.min(1, sd.visFraction));
+        if (tokens >= 12 && tokens / sd.streamSec < 900) {
+          stream.record(tokens, sd.streamSec, mdl);
+          lastTps = tokens / sd.streamSec; durationSec = sd.streamSec;
+        }
+      }
+      if (Number.isFinite(t.startedMs) && Number.isFinite(t.completedMs) && t.completedMs > t.startedMs && tOut > 0) {
+        wallOut += tOut; wallSec += (t.completedMs - t.startedMs) / 1000;
+        const sec = projectionNetSeconds(payload, t, drv, t.completedMs);
+        if (tOut >= 15 && sec > 0.05) {
+          net.record(tOut, sec, mdl);
+          lastTps ??= tOut / sec; durationSec ??= sec;
+        }
+      }
+      const status = String(t.status || "").trim().toLowerCase();
+      if (sameDriver(drv, effectiveDriver) && (status === "completed" || (!status && Number.isFinite(t.completedMs)))) {
+        prevTurnRate = turnCacheRate ?? prevTurnRate;
+        prevDecodeTps = lastTps ?? prevDecodeTps;
       }
     }
     let promptTotal = unc + cr + cw, estimated = false;
-    const selected = String(payload.provider || "").trim().toLowerCase();
-    const previous = String(lastProv || "").trim().toLowerCase();
-    const compatible = selected === previous ||
-      (selected === "acpregistry" && previous.startsWith("acpregistry_")) ||
-      (previous === "acpregistry" && selected.startsWith("acpregistry_"));
-    if (selected && !compatible) {
+    const switched = payload.provider && !sameDriver(payload.provider, lastProv);
+    if (switched) {
       lastProv = payload.provider; lastModel = payload.model || null;
-      lastPromptTotal = turnCacheRate = lastTps = null;
+      lastPromptTotal = turnCacheRate = lastTps = durationSec = prevTurnRate = prevDecodeTps = null;
+    }
+    const active = !!payload.isRunning && !switched && latest?.completedMs == null && latest?.completedAt == null &&
+      ["running", "pending", "starting", "in_progress", "waiting"].includes(String(latest?.status || "").trim().toLowerCase());
+    const runningWithoutActiveTurn = !!payload.isRunning && !active;
+    const activeTurnIds = active ? projectionIds(latest) : [];
+    let currentTurnEstimateTps = null;
+    if (active) {
+      currentTurnEstimateTps = [lastTps, latest.itemEstimateTps].find(n => Number.isFinite(n) && n > 0 && n <= 1500) ?? null;
+      if (currentTurnEstimateTps == null) {
+        const sec = projectionNetSeconds(payload, latest, lastProv, latest.lastItemMs ?? payload.sampledAtMs ?? Date.now());
+        const speed = (latest.usage?.outputTokens ?? latest.itemOutputTokens) / sec;
+        if (sec > 0.05 && speed > 0 && speed <= 1500) currentTurnEstimateTps = speed;
+      }
     }
     const reported = payload.contextUsage?.usedTokens;
-    const ctxUsed = Number.isSafeInteger(reported) && reported >= 0 ? reported : payload.contextCleared ? null : lastPromptTotal;
-    const ctxMax = Number.isFinite(payload.contextUsage?.maxTokens) && payload.contextUsage.maxTokens > 0 ? payload.contextUsage.maxTokens : null;
+    let ctxUsed = Number.isSafeInteger(reported) && reported >= 0 ? reported : payload.contextCleared ? null : lastPromptTotal;
+    if (lastProv === "antigravity" && Number.isSafeInteger(reported) && reported > 0) {
+      const ratio = turnCacheRate ?? (promptTotal > 0 ? cr / promptTotal : 0);
+      if (ratio > 0.01) ctxUsed = Math.round(reported / (1 + Math.min(1, ratio)));
+      if (!payload.isRunning && lastPromptTotal != null && ctxUsed > lastPromptTotal * 2.5) ctxUsed = lastPromptTotal;
+    }
+    const [ctxMax, contextMaxSource] = await remoteContextMax(payload.contextUsage?.maxTokens, lastModel, lastProv);
     if (pricedTurns === 0 && Number.isFinite(ctxUsed) && ctxUsed > 0) {
       const r = matchFallbackRate(rules, lastModel, lastProv);
       promptTotal = unc = ctxUsed; usd = ctxUsed * r.input; estimated = true;
     }
-    const tps = wallSec > 0.2 ? wallOut / wallSec : lastTps;
+    const speed = stream.seconds > 0 ? stream : net;
+    const tps = stream.seconds > 0 || net.seconds > 0.2 ? speed.tokens / speed.seconds : null;
+    if (runningWithoutActiveTurn) turnCacheRate = lastTps = durationSec = null;
     return normalizeThreadStats({
       ok: true, threadId: payload.threadId || null, title: payload.title || "Untitled",
       projectTitle: payload.projectTitle || "", repoPath: payload.cwd || payload.repoPath || null,
       branch: payload.branch || null, provider: lastProv, model: lastModel, source: "remote-projection",
       environmentId: payload.environmentId || null, isRemote: true, isRunning: Boolean(payload.isRunning),
-      taskRuntime: remoteTaskRuntime(payload, turns),
+      taskRuntime: projectionTaskRuntime(payload, turns),
       contextCleared: payload.contextCleared === true, contextUpdatedMs: finiteNum(payload.contextUpdatedMs, null),
       turnCount: turns.length, stepCount: pricedTurns, uncached: unc, cached: cr, cacheWrite: cw,
       input: promptTotal, output: out, reasoning: reas, usd, savedUsd: saved,
-      sessionCacheRate: promptTotal > 0 ? cr / promptTotal : null, turnCacheRate, lastCallCacheRate: turnCacheRate,
-      tokPerSec: tps, lastDecodeTps: lastTps, e2eTokPerSec: tps, byModelSpeed: {},
-      contextUsed: ctxUsed, contextMax: ctxMax, contextMaxSource: ctxMax != null ? "reported" : null,
+      sessionCacheRate: promptTotal > 0 ? cr / promptTotal : null, turnCacheRate, lastCallCacheRate: null, prevTurnRate,
+      activeTurnIds, activeTurnId: activeTurnIds[0] ?? null, runningWithoutActiveTurn,
+      tokPerSec: tps, lastDecodeTps: lastTps, prevDecodeTps, currentTurnEstimateTps, durationSec,
+      e2eTokPerSec: wallSec > 0.2 ? wallOut / wallSec : tps, byModelSpeed: speed.byModel(),
+      contextUsed: ctxUsed, contextMax: ctxMax, contextMaxSource,
       subagentCount: payload.subagentCount ?? 0, subagentUsd: 0, subagentSavedUsd: 0, combinedUsd: usd, combinedSavedUsd: saved,
       combinedTokens: promptTotal + out, subagents: payload.subagents, descendantChildThreadIds: payload.descendantChildThreadIds, estimated,
       ...(Array.isArray(rules) ? { fallbackModelRateRules: rules } : {}),
     });
   }
-
   async function getRemoteGitGraph(bundle) {
     const b = bundle && typeof bundle === "object" ? { ...bundle } : {};
-    if (b.branchCommits && !Array.isArray(b.branchCommits) && Array.isArray(b.branchCommits.commits)) {
-      b.branchCommits = b.branchCommits.commits;
-    }
+    if (!Array.isArray(b.branchCommits) && Array.isArray(b.branchCommits?.commits)) b.branchCommits = b.branchCommits.commits;
     return hubCall("git:remoteGraph", b);
   }
-
   async function getRemoteCommitDetail(req) {
     return hubCall("git:remoteCommitDetail", req && typeof req === "object" ? req : {});
   }
 
-  async function getConfig() {
-    const fallbackModelRateRules = await getFallbackRateRules();
-    return { ...hudConfig.getConfig({ pluginDir, fallbackModelRateRules }), t3EnvironmentId: readLocalEnvironmentId() };
-  }
-
-  async function setConfig(patch) {
-    const fallbackModelRateRules = await getFallbackRateRules();
-    return { ...hudConfig.setConfig(patch, { pluginDir, fallbackModelRateRules }), t3EnvironmentId: readLocalEnvironmentId() };
-  }
-
+  const configOptions = async () => ({ pluginDir, fallbackModelRateRules: await getFallbackRateRules() });
+  const getConfig = async () => ({ ...hudConfig.getConfig(await configOptions()), t3EnvironmentId: readLocalEnvironmentId() });
+  const setConfig = async patch => ({ ...hudConfig.setConfig(patch, await configOptions()), t3EnvironmentId: readLocalEnvironmentId() });
   async function dispose() {
     cachedFallbackRateRules = null;
     const current = bridge;
     bridge = null;
-    if (current && typeof current.dispose === "function") {
-      await Promise.resolve(current.dispose()).catch(() => {});
-    }
+    if (typeof current?.dispose === "function") await Promise.resolve(current.dispose()).catch(() => {});
   }
-
-  async function reload() {
-    await dispose();
-    return true;
-  }
-
+  async function reload() { await dispose(); return true; }
   return {
-    getThreadStats,
-    priceRemoteProjection,
-    getGitGraph,
-    getCommitDetail,
-    getRemoteGitGraph,
-    getRemoteCommitDetail,
-    getConfig,
-    setConfig,
-    hubCall,
-    reload,
-    dispose,
+    getThreadStats, priceRemoteProjection, getGitGraph, getCommitDetail, getRemoteGitGraph, getRemoteCommitDetail,
+    getConfig, setConfig, hubCall, reload, dispose,
   };
 }
-
 module.exports = {
-  isRustDaemonEnabled,
-  resolveRustBinaryPath,
-  extractHintThreadId,
-  normalizeThreadStats,
-  createRustDaemonBridge,
-  createRustHostBackend,
+  isRustDaemonEnabled, resolveRustBinaryPath, extractHintThreadId,
+  normalizeThreadStats, createRustDaemonBridge, createRustHostBackend,
 };

@@ -9,6 +9,7 @@ use super::queries::{
 };
 use super::readers::{read_antigravity_conv_db, read_devin_session_conn};
 use super::sqlite::{CachedReadOnlyConn, is_missing_schema_error, refresh_cached_conn};
+use super::task_runtime::compute_task_runtime;
 use super::thread_agg::aggregate_single_thread;
 use super::types::{
     ProjectSummary, SubagentSummary, ThreadAggregationTarget, ThreadTelemetrySnapshot,
@@ -18,6 +19,7 @@ use crate::rates::{ModelRate, RateCatalogCache, resolve_model_rate};
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use t3_core::{T3Error, T3Result};
 
 const MAX_VISITED_SUBAGENT_THREADS: usize = 2_000;
@@ -407,11 +409,34 @@ impl TelemetryAggregator {
             .or(thread_row.default_provider);
         let resolved_model = main_tel.model.clone().or(base_model);
 
-        let session_running = ps_row
-            .as_ref()
-            .is_some_and(|ps| ps.status.as_deref() == Some("running"))
-            && ps_provider == resolved_provider;
+        let session_running = ps_row.as_ref().is_some_and(|ps| {
+            ps.status.as_deref() == Some("running")
+                && main_tel
+                    .turn_metrics
+                    .latest_completion
+                    .is_none_or(|done| ps.updated_ms.is_some_and(|updated| updated > done))
+        }) && ps_provider == resolved_provider;
         let is_running = main_tel.is_running || session_running;
+        let running_without_active_turn = is_running && !main_tel.is_running;
+        let live = |metric| {
+            if running_without_active_turn {
+                None
+            } else {
+                metric
+            }
+        };
+        let metrics = main_tel.turn_metrics;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as i64);
+        let task_runtime = compute_task_runtime(
+            conn,
+            &thread_row.thread_id,
+            is_running,
+            &subagents,
+            &main_tel.turn_timeline,
+            now_ms,
+        )?;
 
         Ok(ThreadTelemetrySnapshot {
             ok: true,
@@ -425,6 +450,13 @@ impl TelemetryAggregator {
             provider: resolved_provider,
             model: resolved_model,
             is_running,
+            active_turn_id: metrics.active_ids.first().cloned(),
+            active_turn_ids: metrics.active_ids,
+            running_without_active_turn,
+            prev_turn_rate: metrics.prev_rate,
+            prev_decode_tps: metrics.prev_speed,
+            current_turn_estimate_tps: live(metrics.estimate),
+            task_runtime,
             turn_count: main_tel.turn_count,
             step_count: main_tel.step_count,
             uncached: main_tel.uncached,
@@ -436,10 +468,10 @@ impl TelemetryAggregator {
             usd: main_tel.usd,
             saved_usd: main_tel.saved_usd,
             session_cache_rate: combined_session_cache_rate,
-            turn_cache_rate: main_tel.turn_cache_rate,
-            last_call_cache_rate: main_tel.last_call_cache_rate,
+            turn_cache_rate: live(main_tel.turn_cache_rate),
+            last_call_cache_rate: live(main_tel.last_call_cache_rate),
             tok_per_sec: main_tel.tok_per_sec,
-            last_decode_tps: main_tel.last_decode_tps,
+            last_decode_tps: live(main_tel.last_decode_tps),
             e2e_tok_per_sec: main_tel.e2e_tok_per_sec,
             by_model_speed: main_tel.by_model_speed,
             context_used: main_tel.context_used,

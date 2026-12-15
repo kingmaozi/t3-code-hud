@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -22,6 +22,7 @@ use super::types::{
 pub struct AgyQuotaReader<R: AgyCommandRunner> {
     pub(super) config: AgyQuotaConfig,
     pub(super) runner: R,
+    probing: AtomicBool,
     pub(super) memory_latch: Mutex<HashSet<String>>,
     pub(super) latch_persist_failed: AtomicBool,
     pub(super) version_cache: Mutex<HashSet<String>>,
@@ -34,6 +35,7 @@ impl<R: AgyCommandRunner> AgyQuotaReader<R> {
         Self {
             config,
             runner,
+            probing: AtomicBool::new(false),
             memory_latch: Mutex::new(HashSet::new()),
             latch_persist_failed: AtomicBool::new(false),
             version_cache: Mutex::new(HashSet::new()),
@@ -52,6 +54,7 @@ impl<R: AgyCommandRunner> AgyQuotaReader<R> {
 
     fn empty_response(reason: Option<String>, cached: bool) -> AgyQuotaResponse {
         AgyQuotaResponse {
+            pending: None,
             ok: true,
             available: false,
             cached,
@@ -70,6 +73,7 @@ impl<R: AgyCommandRunner> AgyQuotaReader<R> {
         cached: bool,
     ) -> AgyQuotaResponse {
         AgyQuotaResponse {
+            pending: None,
             ok: false,
             available: false,
             cached,
@@ -328,6 +332,57 @@ impl<R: AgyCommandRunner> AgyQuotaReader<R> {
         Ok(())
     }
 
+    /// Keep the same latch, version cache and cross-process lock alive after an
+    /// RPC times out. Polls and simultaneous clicks only read the cache.
+    pub(super) fn read_for_rpc(self: &Arc<Self>, manual: bool) -> AgyQuotaResponse
+    where
+        R: 'static,
+    {
+        let cached = |pending: bool| {
+            let mut result = self.read_agy_quotas(AgyProbeOptions::default());
+            if pending {
+                result.pending = Some(true);
+                result.cooldown_until = None;
+            }
+            result
+        };
+        if !manual {
+            return cached(self.probing.load(Ordering::Acquire));
+        }
+        if self.probing.swap(true, Ordering::AcqRel) {
+            return cached(true);
+        }
+
+        struct ProbeGuard<'a>(&'a AtomicBool);
+        impl Drop for ProbeGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        let reader = Arc::clone(self);
+        let (tx, rx) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("agy-quota".into())
+            .spawn(move || {
+                let guard = ProbeGuard(&reader.probing);
+                let result = reader.read_agy_quotas(AgyProbeOptions { allow_probe: true });
+                drop(guard);
+                let _ = tx.send(result);
+            });
+        if started.is_err() {
+            self.probing.store(false, Ordering::Release);
+            return Self::blocked_response("probe_unavailable", false, true);
+        }
+        match rx.recv_timeout(self.config.manual_wait) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => cached(true),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Self::blocked_response("probe_failed", false, true)
+            }
+        }
+    }
+
     /// Reads AGY quotas. When `opts.allow_probe == false` (the default), strictly
     /// reads persisted disk cache only with ZERO child-process spawns.
     pub fn read_agy_quotas(&self, opts: AgyProbeOptions) -> AgyQuotaResponse {
@@ -479,6 +534,7 @@ impl<R: AgyCommandRunner> AgyQuotaReader<R> {
         };
 
         AgyQuotaResponse {
+            pending: None,
             ok: true,
             available: !providers.is_empty(),
             cached: !probed_any,

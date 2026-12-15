@@ -139,13 +139,23 @@ impl HubRouter {
             || matches!(
                 action,
                 "embed:status"
+                    | "embed:switch"
                     | "telemetry:thread"
                     | "telemetry:projects"
                     | "git:graph"
                     | "git:commitDetail"
                     | "git:branchDiffDetail"
             ))
-            && let Err(mut err) = self.bind_local_request(action, &mut payload)
+            && let Err(mut err) = self.bind_local_request(
+                // A switch may reindex project memory. Apply the same project and
+                // remote-thread checks used by embed:status before any mutation.
+                if action == "embed:switch" {
+                    "embed:status"
+                } else {
+                    action
+                },
+                &mut payload,
+            )
         {
             if err["isRemote"] == true
                 && (action.starts_with("git:") || action == "telemetry:thread")
@@ -279,9 +289,11 @@ impl HubRouter {
             "memory:microIndex" => self.handle_memory_micro_index(payload),
             "memory:worktreeInfo" => self.handle_memory_worktree_info(payload),
             "memory:promote" => self.handle_memory_promote(payload),
-            "memory:openFolder" => self.handle_memory_open_folder(payload),
+            "memory:openFolder" | "memory:ensureLink" => {
+                self.handle_memory_open_folder(payload, action == "memory:openFolder")
+            }
             "memory:pinToAgentsMd" => self.handle_memory_pin_to_agents_md(payload),
-            "embed:status" => self.handle_embed_status(),
+            "embed:status" => self.handle_embed_status(payload),
             "embed:test" => self.handle_embed_test(),
             "embed:trim" => self.handle_embed_trim(),
             "embed:switch" => self.handle_embed_switch(payload),

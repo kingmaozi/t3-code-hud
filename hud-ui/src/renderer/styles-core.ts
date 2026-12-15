@@ -18,6 +18,9 @@ export const HUD_CSS_CORE = `
       --hud-border: var(--border, rgba(0, 0, 0, 0.1));
       --hud-hover: color-mix(in srgb, var(--foreground, #262626) 7%, transparent);
       --hud-shadow: 0 8px 30px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
+      --hud-glass-bg: color-mix(in srgb, var(--popover, #ffffff) 82%, transparent);
+      --hud-glass-top: rgba(255, 255, 255, 0.65);
+      --hud-glass-shadow: inset 0 1px 0 var(--hud-glass-top), 0 8px 30px rgba(0, 0, 0, 0.11), 0 1px 3px rgba(0, 0, 0, 0.06);
       --hud-emerald: #5d5d5d;
       --hud-emerald-fill: var(--hud-fg);
       --hud-blue: #5d5d5d;
@@ -46,6 +49,9 @@ export const HUD_CSS_CORE = `
       --hud-border: var(--border, rgba(255, 255, 255, 0.12));
       --hud-hover: color-mix(in srgb, var(--foreground, #f5f5f5) 9%, transparent);
       --hud-shadow: 0 14px 40px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.35);
+      --hud-glass-bg: color-mix(in srgb, var(--popover, #141414) 82%, transparent);
+      --hud-glass-top: rgba(255, 255, 255, 0.09);
+      --hud-glass-shadow: inset 0 1px 0 var(--hud-glass-top), 0 14px 40px rgba(0, 0, 0, 0.52), 0 1px 3px rgba(0, 0, 0, 0.32);
       --hud-emerald: #5d5d5d;
       --hud-blue: #5d5d5d;
       --hud-cyan: #5d5d5d;
@@ -66,17 +72,21 @@ export const HUD_CSS_CORE = `
       height: 25px;
       padding: 0 7px;
       border-radius: 999px;
-      background: var(--hud-bg);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
+      background: var(--hud-glass-bg);
+      backdrop-filter: blur(18px) saturate(155%);
+      -webkit-backdrop-filter: blur(18px) saturate(155%);
       border: 1px solid var(--hud-border);
-      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+      box-shadow: inset 0 1px 0 var(--hud-glass-top), 0 2px 10px rgba(0, 0, 0, 0.06);
       font-size: 11.5px;
       line-height: 1;
       user-select: none;
-      transition: opacity 0.15s ease;
+      transition: opacity 0.15s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.24s cubic-bezier(0.22, 1, 0.36, 1);
       max-width: calc(100vw - 80px);
       z-index: 30;
+    }
+    #t3-hud-topbar:hover {
+      border-color: color-mix(in srgb, var(--hud-fg) 20%, var(--hud-border));
+      box-shadow: inset 0 1px 0 var(--hud-glass-top), 0 6px 20px rgba(0, 0, 0, 0.09);
     }
     #t3-hud-header-tools, #t3-hud-context-control {
       pointer-events: auto;
@@ -102,8 +112,9 @@ export const HUD_CSS_CORE = `
     .t3-hud-quota-ring .quota-arc { transition: stroke-dashoffset .25s ease; }
     .t3-qcard-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
     .t3-qcard-title { font-size: 13px; font-weight: 650; color: var(--hud-fg); letter-spacing: -0.01em; }
-    .t3-qcard-badge { flex: none; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--hud-fg) 7%, transparent); color: var(--hud-muted); font-size: 10.5px; font-weight: 500; }
-    .t3-qcard-win { margin-bottom: 12px; }
+    .t3-qcard-badge { flex: none; padding: 2px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--hud-border) 78%, transparent); background: color-mix(in srgb, var(--hud-fg) 7%, transparent); box-shadow: inset 0 1px 0 var(--hud-glass-top); color: var(--hud-muted); font-size: 10.5px; font-weight: 500; animation: t3HudGlassBreath 3.2s ease-in-out infinite; }
+    .t3-qcard-win { margin-bottom: 12px; padding: 10px 11px; border-radius: 11px; border: 1px solid color-mix(in srgb, var(--hud-border) 82%, transparent); background: color-mix(in srgb, var(--hud-bg-solid) 64%, transparent); box-shadow: inset 0 1px 0 var(--hud-glass-top); transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+    .t3-qcard-win:hover { transform: translateY(-1px); border-color: color-mix(in srgb, var(--hud-fg) 18%, var(--hud-border)); }
     .t3-qcard-win:last-child { margin-bottom: 0; }
     .t3-qcard-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; }
     .t3-qcard-lbl { color: var(--hud-fg); font-weight: 500; }
@@ -121,8 +132,8 @@ export const HUD_CSS_CORE = `
     .t3-qcard-manual-hint { font-size: 11.5px; line-height: 1.45; color: var(--hud-muted); }
     .t3-qcard-manual-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--hud-border); }
     .t3-qcard-manual-status { font-size: 10.5px; color: var(--hud-muted); line-height: 1.3; min-width: 0; }
-    .t3-qcard-manual-btn { flex: none; padding: 3px 9px; border-radius: 6px; border: 1px solid var(--hud-border); background: color-mix(in srgb, var(--hud-fg) 6%, transparent); color: var(--hud-fg); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 0.12s ease, opacity 0.12s ease; }
-    .t3-qcard-manual-btn:hover:not(:disabled) { background: var(--hud-hover); }
+    .t3-qcard-manual-btn { flex: none; padding: 3px 9px; border-radius: 7px; border: 1px solid var(--hud-border); background: color-mix(in srgb, var(--hud-fg) 6%, transparent); box-shadow: inset 0 1px 0 var(--hud-glass-top); color: var(--hud-fg); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 0.16s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s cubic-bezier(0.22, 1, 0.36, 1), transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.12s ease; }
+    .t3-qcard-manual-btn:hover:not(:disabled) { background: var(--hud-hover); border-color: color-mix(in srgb, var(--hud-fg) 22%, var(--hud-border)); transform: translateY(-0.5px); }
     .t3-qcard-manual-btn:focus-visible { outline: 2px solid var(--hud-fg); outline-offset: 1px; }
     .t3-qcard-manual-btn:disabled { opacity: 0.52; cursor: not-allowed; }
     .t3-qcard-manual-btn.is-primary { align-self: flex-start; padding: 5px 12px; }
@@ -346,17 +357,19 @@ export const HUD_CSS_CORE = `
       width: 324px;
       max-width: calc(100vw - 24px);
       padding: 10px 12px;
-      border-radius: 10px;
-      background: var(--hud-bg-solid);
+      border-radius: 14px;
+      background: var(--hud-glass-bg);
+      backdrop-filter: blur(18px) saturate(155%);
+      -webkit-backdrop-filter: blur(18px) saturate(155%);
       border: 1px solid var(--hud-border);
-      box-shadow: var(--hud-shadow);
+      box-shadow: var(--hud-glass-shadow);
       font-size: 11.5px;
       line-height: 1.5;
       opacity: 0;
       visibility: hidden;
       overflow-y: auto;
       transform: translateY(3px);
-      transition: opacity 0.12s ease, transform 0.12s ease;
+      transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1), transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
       z-index: 60;
     }
     #t3-hud-popover.is-context-compact {
@@ -538,5 +551,29 @@ export const HUD_CSS_CORE = `
       visibility: hidden;
       opacity: 0;
       pointer-events: none;
+    }
+    @keyframes t3HudGlassBreath {
+      0%, 100% {
+        box-shadow: inset 0 1px 0 var(--hud-glass-top, rgba(255, 255, 255, 0.65)), 0 0 0 1px color-mix(in srgb, var(--hud-fg) 6%, transparent);
+      }
+      50% {
+        box-shadow: inset 0 1px 0 var(--hud-glass-top, rgba(255, 255, 255, 0.65)), 0 0 0 2.5px color-mix(in srgb, var(--hud-fg) 4%, transparent), 0 4px 14px color-mix(in srgb, var(--hud-fg) 5%, transparent);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .t3-qcard-badge {
+        animation: none !important;
+      }
+      .t3-qcard-win,
+      .t3-qcard-win:hover,
+      .t3-qcard-manual-btn,
+      .t3-qcard-manual-btn:hover,
+      .t3-commit-summary-card,
+      .t3-commit-summary-card:hover,
+      #t3-hud-topbar,
+      #t3-hud-topbar:hover {
+        transition: none !important;
+        transform: none !important;
+      }
     }
 `;

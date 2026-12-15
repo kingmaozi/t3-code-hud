@@ -29,6 +29,7 @@ pub(crate) struct DiscoveredTarget {
     pub(crate) driver: String,
     pub(crate) host: Option<String>,
     pub(crate) config: Map<String, Value>,
+    environment: Option<Value>,
     pub(crate) preset_status: Option<String>,
     pub(crate) preset_reason: Option<String>,
 }
@@ -111,6 +112,7 @@ pub(crate) fn read_trusted_settings(userdata_dir: &Path) -> SettingsRead {
                         driver: "unknown".to_owned(),
                         host: None,
                         config: Map::new(),
+                        environment: None,
                         preset_status: Some("unknown".to_owned()),
                         preset_reason: Some("provider_invalid".to_owned()),
                     },
@@ -138,26 +140,22 @@ pub(crate) fn read_trusted_settings(userdata_dir: &Path) -> SettingsRead {
             .unwrap_or_default();
         let host = resolve_driver_host(&driver, inst_id, &cfg);
         let enabled_val = obj.get("enabled").and_then(Value::as_bool);
-        if enabled_val == Some(false) {
-            if is_selected {
-                by_id.insert(
-                    inst_id.clone(),
-                    DiscoveredTarget {
-                        instance_id: inst_id.clone(),
-                        display_name,
-                        driver,
-                        host,
-                        config: cfg,
-                        preset_status: Some("unknown".to_owned()),
-                        preset_reason: Some("selected_provider_disabled".to_owned()),
-                    },
-                );
-            }
+        let claude = host.as_deref() == Some("claude");
+        let disabled = enabled_val == Some(false);
+        let unknown =
+            enabled_val.is_none() || (claude && cfg.get("enabled") == Some(&Value::Bool(false)));
+        if (disabled || unknown) && !is_selected {
             continue;
         }
-        if enabled_val != Some(true) && !is_selected {
-            continue;
-        }
+        let reason = if unknown {
+            Some("enabled_state_unknown")
+        } else if disabled {
+            Some("selected_provider_disabled")
+        } else if claude && obj.get("config").is_some_and(|v| !v.is_object()) {
+            Some("claude_home_invalid")
+        } else {
+            None
+        };
         by_id.insert(
             inst_id.clone(),
             DiscoveredTarget {
@@ -166,8 +164,9 @@ pub(crate) fn read_trusted_settings(userdata_dir: &Path) -> SettingsRead {
                 driver,
                 host,
                 config: cfg,
-                preset_status: None,
-                preset_reason: None,
+                environment: obj.get("environment").cloned(),
+                preset_status: reason.map(|_| "unknown".to_owned()),
+                preset_reason: reason.map(str::to_owned),
             },
         );
     }
@@ -176,49 +175,95 @@ pub(crate) fn read_trusted_settings(userdata_dir: &Path) -> SettingsRead {
         if by_id.contains_key(&sel_id) || instances.contains_key(&sel_id) {
             continue;
         }
-        if sel_id == "codex" {
-            by_id.insert(
-                sel_id,
-                DiscoveredTarget {
-                    instance_id: "codex".to_owned(),
-                    display_name: "Codex".to_owned(),
-                    driver: "codex".to_owned(),
-                    host: Some("codex".to_owned()),
-                    config: Map::new(),
-                    preset_status: None,
-                    preset_reason: None,
-                },
-            );
-        } else if sel_id == "claudeAgent" {
-            by_id.insert(
-                sel_id,
-                DiscoveredTarget {
-                    instance_id: "claudeAgent".to_owned(),
-                    display_name: "Claude".to_owned(),
-                    driver: "claudeAgent".to_owned(),
-                    host: Some("claude".to_owned()),
-                    config: Map::new(),
-                    preset_status: None,
-                    preset_reason: None,
-                },
-            );
-        } else {
-            by_id.insert(
-                sel_id.clone(),
-                DiscoveredTarget {
-                    instance_id: sel_id.clone(),
-                    display_name: sel_id,
-                    driver: String::new(),
-                    host: None,
-                    config: Map::new(),
-                    preset_status: Some("pending".to_owned()),
-                    preset_reason: Some("unknown_default_provider".to_owned()),
-                },
-            );
-        }
+        let known = matches!(sel_id.as_str(), "codex" | "claudeAgent");
+        by_id.insert(
+            sel_id.clone(),
+            DiscoveredTarget {
+                instance_id: sel_id.clone(),
+                driver: if known { sel_id.clone() } else { String::new() },
+                host: resolve_driver_host(&sel_id, &sel_id, &Map::new()),
+                display_name: sel_id,
+                config: Map::new(),
+                environment: None,
+                preset_status: Some(if known { "unknown" } else { "pending" }.to_owned()),
+                preset_reason: Some(
+                    if known {
+                        "enabled_state_unknown"
+                    } else {
+                        "unknown_default_provider"
+                    }
+                    .to_owned(),
+                ),
+            },
+        );
     }
 
     SettingsRead::Ok(by_id.into_values().collect())
+}
+
+type TargetError = (&'static str, &'static str, Option<PathBuf>, bool);
+
+fn resolve_claude_home(
+    home: &Path,
+    target: &DiscoveredTarget,
+    process_dir: Option<&str>,
+) -> Result<ResolvedTarget, TargetError> {
+    let invalid = ("unknown", "claude_home_invalid", None, true);
+    let mut raw = match target.config.get("homePath") {
+        Some(value) => {
+            Some(value.as_str().ok_or(invalid.clone())?.trim()).filter(|s| !s.is_empty())
+        }
+        None => None,
+    };
+    if raw.is_none() {
+        match target.environment.as_ref() {
+            Some(Value::Object(env)) => {
+                if let Some(value) = env.get("CLAUDE_CONFIG_DIR") {
+                    raw = Some(value.as_str().ok_or(invalid.clone())?.trim());
+                }
+            }
+            Some(Value::Array(entries)) => {
+                for entry in entries {
+                    let item = entry.as_object().ok_or(invalid.clone())?;
+                    if item.get("name").and_then(Value::as_str) == Some("CLAUDE_CONFIG_DIR") {
+                        raw = Some(
+                            item.get("value")
+                                .and_then(Value::as_str)
+                                .ok_or(invalid.clone())?
+                                .trim(),
+                        );
+                    }
+                }
+            }
+            Some(_) => return Err(invalid),
+            None => {}
+        }
+    }
+    // An explicit empty instance variable clears the inherited environment.
+    let custom = raw.or(process_dir.map(str::trim)).filter(|s| !s.is_empty());
+    let dir = custom.map_or_else(|| home.to_owned(), |s| expand_tilde(s, home));
+    if !dir.is_absolute() || dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(("unknown", "claude_home_not_absolute", None, true));
+    }
+    if !dir.starts_with(home) {
+        return Err(("unknown", "claude_home_outside_home", None, true));
+    }
+    let file = dir.join(".claude.json");
+    match SafePathGuard::open_existing_dir_no_follow(&dir) {
+        Ok(_) => Ok(ResolvedTarget {
+            anchor_dir: dir,
+            config_path: file,
+            kind: TargetKind::Standard(HostConfigFormat::Json),
+            custom_config_dir: custom.is_some(),
+        }),
+        Err(T3Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Err((
+            "pending",
+            "claude_home_not_ready",
+            Some(file),
+            custom.is_some(),
+        )),
+        Err(_) => Err(("unknown", "claude_home_unsafe", None, custom.is_some())),
+    }
 }
 
 pub(crate) fn resolve_host_target(
@@ -226,7 +271,7 @@ pub(crate) fn resolve_host_target(
     t3_userdata_dir: &Path,
     host: &str,
     target: &DiscoveredTarget,
-) -> Result<ResolvedTarget, (&'static str, &'static str, Option<PathBuf>, bool)> {
+) -> Result<ResolvedTarget, TargetError> {
     let config_home = home_dir.join(".config");
     match host {
         "codex" => {
@@ -266,15 +311,8 @@ pub(crate) fn resolve_host_target(
             })
         }
         "claude" => {
-            if !dir_exists_no_symlink(home_dir) {
-                return Err(("unknown", "home_dir_unsafe", None, false));
-            }
-            Ok(ResolvedTarget {
-                anchor_dir: home_dir.to_path_buf(),
-                config_path: home_dir.join(".claude.json"),
-                kind: TargetKind::Standard(HostConfigFormat::Json),
-                custom_config_dir: false,
-            })
+            let process_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
+            resolve_claude_home(home_dir, target, process_dir.as_deref())
         }
         "muse" => {
             let muse_dir = config_home.join("muse");
@@ -317,13 +355,28 @@ pub(crate) fn resolve_host_target(
                 .join("antigravity")
                 .join(profile_id)
                 .join("config");
-            if !dir_exists_no_symlink(&cfg_dir) {
-                return Err((
-                    "pending",
-                    "antigravity_profile_missing",
-                    Some(cfg_dir.join("mcp_config.json")),
-                    false,
-                ));
+            let path = cfg_dir.join("mcp_config.json");
+            let pending = (
+                "pending",
+                "agy_native_helper_compatibility",
+                Some(path.clone()),
+                false,
+            );
+            let bytes = match SafePathGuard::open_existing_dir_no_follow(&cfg_dir)
+                .and_then(|guard| guard.read_regular_limited(&path, MAX_SETTINGS_BYTES))
+            {
+                Ok(bytes) => bytes,
+                Err(T3Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Err(pending),
+                Err(_) => return Err(("unknown", "agy_profile_unsafe", Some(path), false)),
+            };
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                return Err(pending);
+            }
+            let Ok(Value::Object(root)) = serde_json::from_slice(&bytes) else {
+                return Err(("unknown", "json_invalid", Some(path), false));
+            };
+            if !crate::host_sync::has_other_mcp(&root) {
+                return Err(pending);
             }
             Ok(ResolvedTarget {
                 anchor_dir: cfg_dir.clone(),
@@ -363,8 +416,17 @@ pub(crate) fn apply_standard_target(
     config_path: &Path,
     format: HostConfigFormat,
     spec: &McpServerSpec,
+    require_other_mcp: bool,
 ) -> (&'static str, String) {
-    match sync_host_config(anchor_dir, config_path, format, spec) {
+    let result = if require_other_mcp {
+        crate::host_sync::sync_json_host_inner(anchor_dir, config_path, spec, true, || {})
+    } else {
+        sync_host_config(anchor_dir, config_path, format, spec)
+    };
+    match result {
+        Ok(SyncOutcome::Conflict { reason }) if reason == "agy_native_helper_compatibility" => {
+            ("pending", reason)
+        }
         Ok(SyncOutcome::Inserted) => ("configured", "registered".to_owned()),
         Ok(SyncOutcome::Updated) => ("configured", "updated".to_owned()),
         Ok(SyncOutcome::Unchanged) => ("configured", "router_memory_only".to_owned()),
@@ -597,5 +659,48 @@ pub(crate) fn sanitize_reason(raw: &str) -> String {
         "unknown".to_owned()
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_home_priority_clear_and_unsafe_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let home = fs::canonicalize(std::env::temp_dir())?
+            .join(format!("t3-claude-home-{}", std::process::id()));
+        fs::create_dir_all(&home)?;
+        for d in ["process", "instance", "custom"] {
+            fs::create_dir_all(home.join(d))?;
+        }
+        let mut target = DiscoveredTarget {
+            instance_id: "c".into(),
+            display_name: "Claude".into(),
+            driver: "claude".into(),
+            host: Some("claude".into()),
+            config: Map::new(),
+            environment: None,
+            preset_status: None,
+            preset_reason: None,
+        };
+        let resolve = |target: &DiscoveredTarget| {
+            resolve_claude_home(&home, target, Some("~/process"))
+                .ok()
+                .map(|r| r.anchor_dir)
+        };
+        assert_eq!(resolve(&target), Some(home.join("process")));
+        target.environment = Some(json!({"CLAUDE_CONFIG_DIR":""}));
+        assert_eq!(resolve(&target), Some(home.clone()));
+        target.environment = Some(json!({"CLAUDE_CONFIG_DIR":"~/instance"}));
+        assert_eq!(resolve(&target), Some(home.join("instance")));
+        target.config.insert("homePath".into(), json!("~/custom"));
+        assert_eq!(resolve(&target), Some(home.join("custom")));
+        for raw in ["~/../escape", "/outside", "relative"] {
+            target.config.insert("homePath".into(), json!(raw));
+            assert!(resolve(&target).is_none());
+        }
+        fs::remove_dir_all(home)?;
+        Ok(())
     }
 }

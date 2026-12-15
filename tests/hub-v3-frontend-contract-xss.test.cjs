@@ -2838,8 +2838,12 @@ test("Connect remote sessions hide the artifact dock while local sessions keep s
   const env = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   const threadId = "11111111-1111-4111-8111-111111111111";
   const projectRoot = "/remote/project";
+  const remoteDetailsBlock = node();
+  remoteDetailsBlock.getClientRects = () => [{ width: 280, height: 40 }];
+  remoteDetailsBlock.getBoundingClientRect = () => ({ left: 0, right: 280, top: 0, bottom: 40, width: 280, height: 40 });
   const ui = harness(async () => ({}), {
     location: { pathname: `/${env}/${threadId}`, hash: `#/${env}/${threadId}` },
+    document: { querySelectorAll: (sel) => sel.includes("data-thread-details-block") ? [remoteDetailsBlock] : [] },
     window: {
       __TSR_ROUTER__: { state: { location: { pathname: `/${env}/${threadId}`, searchStr: "" } } },
       __t3HudRemoteProject: (identity) => identity.environmentId === env && identity.threadId === threadId ? { environmentId: env, threadId, projectRoot } : null,
@@ -2877,11 +2881,17 @@ test("Connect remote sessions hide the artifact dock while local sessions keep s
   assert.equal(ui.cache.board.source, "t3-connect-plan-update");
   assert.equal(ui.cache.board.steps[0].text, "Remote plan step");
   ui.renderArtifactDock();
-  assert.equal(ui.artifactDock.hidden, true, "remote Connect session must hide the empty artifact dock");
+  assert.equal(ui.artifactDock.hidden, true, "remote Connect session must hide the artifact dock even with a visible details anchor present");
 
-  // Local session with verified local context must still show the artifact dock
+  // Local session with a visible native details panel must show artifacts inline in it
+  const detailsContainer = node();
+  const detailsBlock = node();
+  detailsBlock.getClientRects = () => [{ width: 280, height: 40 }];
+  detailsBlock.getBoundingClientRect = () => ({ left: 0, right: 280, top: 0, bottom: 40, width: 280, height: 40 });
+  detailsContainer.appendChild(detailsBlock);
   const localUi = harness(async () => ({}), {
     location: { pathname: "/threads/local-thread", hash: "#/threads/local-thread" },
+    document: { querySelectorAll: (sel) => sel.includes("data-thread-details-block") ? [detailsBlock] : [] },
   });
   localUi.ready();
   Object.assign(localUi.state, {
@@ -2895,8 +2905,12 @@ test("Connect remote sessions hide the artifact dock while local sessions keep s
   });
   localUi.cache.board = { threadId: "local-thread", projectRoot: "/local/project", steps: [], artifacts: [{ name: "report.md", path: "/local/project/report.md", sizeBytes: 128 }] };
   localUi.renderArtifactDock();
-  assert.equal(localUi.artifactDock.hidden, false, "local session must keep showing the artifact dock");
+  assert.equal(localUi.artifactDock.hidden, false, "local session with a visible details panel must show the inline artifact dock");
   assert.match(localUi.artifactDock.innerHTML, /hub-arc-badge">1</);
+  assert.match(localUi.artifactDock.innerHTML, /交付物/);
+  assert.equal(localUi.artifactDock.parentElement, detailsContainer, "artifact dock must mount into the native details container");
+  assert.equal(localUi.artifactDock.previousElementSibling, detailsBlock, "artifact dock must follow the last visible details block");
+  assert.doesNotMatch(localUi.artifactDock.innerHTML, /hub-arc-tab|data-dock-drag/, "inline dock must not render the floating edge tab or drag handle");
 
   // Even without remote route, a board marked remote: true hides the dock
   localUi.cache.board = { remote: true, environmentId: env, threadId: "local-thread", steps: [], artifacts: [] };
@@ -2904,6 +2918,494 @@ test("Connect remote sessions hide the artifact dock while local sessions keep s
   assert.equal(localUi.artifactDock.hidden, true);
   ui.destroy();
   localUi.destroy();
+});
+
+test("artifact dock mounts inline after the last visible details block, groups by folder, and collapses in place", () => {
+  const visibleBlock = () => {
+    const block = node();
+    block.getClientRects = () => [{ width: 280, height: 40 }];
+    block.getBoundingClientRect = () => ({ left: 0, right: 280, top: 0, bottom: 40, width: 280, height: 40 });
+    return block;
+  };
+  const container = node();
+  const blockA = visibleBlock(), blockB = visibleBlock();
+  const hiddenBlock = visibleBlock();
+  hiddenBlock.hidden = true;
+  hiddenBlock.getClientRects = () => [];
+  container.appendChild(blockA);
+  container.appendChild(blockB);
+  container.appendChild(hiddenBlock);
+  let currentBlocks = [blockA, blockB, hiddenBlock];
+  const ui = harness(async () => ({}), {
+    location: { pathname: "/threads/local-thread", hash: "#/threads/local-thread" },
+    document: { querySelectorAll: (sel) => sel.includes("data-thread-details-block") ? currentBlocks : [] },
+  });
+  ui.ready();
+  Object.assign(ui.state, {
+    threadId: "local-thread",
+    projectRoot: "/proj",
+    connected: true,
+    artifactDockEnabled: true,
+    open: false,
+    hubSettingsOpen: false,
+    context: { threadId: "local-thread", projectRoot: "/proj" },
+  });
+  ui.cache.board = {
+    threadId: "local-thread", projectRoot: "/proj", steps: [],
+    artifacts: [
+      { name: "a.md", path: "/proj/out/a.md", sizeBytes: 100 },
+      { name: "b.png", path: "/proj/out/b.png", sizeBytes: 2048 },
+      { name: "c.txt", path: "/proj/other/c.txt", sizeBytes: 300 },
+      { name: attacks[0], path: "/proj/plain.txt", sizeBytes: 10 },
+      { name: "rootless.bin", path: "rootless.bin", sizeBytes: 5 },
+    ],
+  };
+  ui.renderArtifactDock();
+  assert.equal(ui.state.artifactDockOpen, true, "inline artifacts section must default to expanded");
+  assert.equal(ui.artifactDock.hidden, false);
+  assert.equal(ui.artifactDock.parentElement, container);
+  assert.equal(ui.artifactDock.previousElementSibling, blockB, "dock must sit after the last visible block");
+  assert.equal(container.children[2], ui.artifactDock, "dock must insert before the hidden placeholder block");
+  assert.equal(container.children[3], hiddenBlock);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /data-thread-details-block-id/, "inline dock must never carry the native DnD block id");
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-tab|data-dock-drag/, "inline dock must not render the floating tab or drag handle");
+  assert.match(ui.artifactDock.innerHTML, /交付物/);
+  assert.match(ui.artifactDock.innerHTML, /hub-arc-badge">5</);
+  assert.match(ui.artifactDock.innerHTML, /hub-arc-group-name">out</);
+  assert.match(ui.artifactDock.innerHTML, /hub-arc-group-name">other</);
+  assert.match(ui.artifactDock.innerHTML, /hub-arc-group-name">proj</);
+  assert.match(ui.artifactDock.innerHTML, /data-action="dock-open-default" data-index="0"/);
+  assert.match(ui.artifactDock.innerHTML, /data-action="dock-open-default" data-index="4"/);
+  assert.match(ui.artifactDock.innerHTML, /data-action="dock-reveal" data-index="1"/);
+  assert.match(ui.artifactDock.innerHTML, /data-action="dock-toggle-menu" data-index="2"/);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /<img src=x onerror=/, "artifact names must stay escaped");
+  assert.match(ui.artifactDock.innerHTML, /&lt;img src=x onerror=alert\(1\)&gt;/);
+
+  const clickDataset = (dataset) => {
+    const target = node();
+    target.dataset = dataset;
+    target.closest = (sel) => sel.includes("data-action") ? target : null;
+    ui.artifactDock.contains = (el) => el === target;
+    ui.onClick({ target });
+  };
+  clickDataset({ action: "dock-toggle-dir", dirKey: "/proj/out" });
+  assert.doesNotMatch(ui.artifactDock.innerHTML, />a\.md</, "collapsed folder group must hide its files");
+  assert.doesNotMatch(ui.artifactDock.innerHTML, />b\.png</);
+  assert.match(ui.artifactDock.innerHTML, />c\.txt</, "other folder groups must stay visible");
+  clickDataset({ action: "dock-toggle-dir", dirKey: "/proj/out" });
+  assert.match(ui.artifactDock.innerHTML, />a\.md</, "expanding the folder group must restore its files");
+
+  clickDataset({ action: "dock-toggle" });
+  assert.equal(ui.state.artifactDockOpen, false);
+  assert.equal(ui.artifactDock.hidden, false, "collapsed inline section must stay mounted in the details panel");
+  assert.match(ui.artifactDock.innerHTML, /交付物/);
+  assert.match(ui.artifactDock.innerHTML, /›/);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /dock-open-default/);
+  clickDataset({ action: "dock-toggle" });
+  assert.equal(ui.state.artifactDockOpen, true);
+  assert.match(ui.artifactDock.innerHTML, />a\.md</);
+
+  // T3 re-renders the panel with fresh block nodes: the next render must re-mount inline.
+  const container2 = node();
+  const blockC = visibleBlock();
+  container2.appendChild(blockC);
+  currentBlocks = [blockC];
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.parentElement, container2, "dock must re-mount into the replacement details container");
+  assert.equal(ui.artifactDock.previousElementSibling, blockC);
+  assert.equal(ui.artifactDock.hidden, false);
+  ui.destroy();
+});
+
+test("artifact dock stays hidden without a visible native details panel and never falls back to a floating tab", () => {
+  const ui = harness(async () => ({}), {
+    location: { pathname: "/threads/local-thread", hash: "#/threads/local-thread" },
+  });
+  ui.ready();
+  Object.assign(ui.state, {
+    threadId: "local-thread",
+    projectRoot: "/proj",
+    connected: true,
+    artifactDockEnabled: true,
+    open: false,
+    hubSettingsOpen: false,
+    context: { threadId: "local-thread", projectRoot: "/proj" },
+  });
+  ui.cache.board = { threadId: "local-thread", projectRoot: "/proj", steps: [], artifacts: [{ name: "a.md", path: "/proj/out/a.md", sizeBytes: 100 }] };
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.hidden, true, "no visible details panel must hide the inline dock");
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /hub-arc-tab/, "hidden dock must not fall back to the edge floating tab");
+  assert.doesNotMatch(drawerSource, /hub-arc-tab|data-dock-drag|is-dragging/, "built drawer must not contain the floating dock or drag handling");
+  assert.doesNotMatch(drawerSource, /position:fixed;right:0;top:44%/, "built drawer must not keep the fixed right-edge dock positioning");
+  assert.match(drawerSource, /data-thread-details-block/, "built drawer must anchor on the native details blocks");
+  ui.destroy();
+});
+
+test("artifact dock anchors after the last visible OUTER details block, never inside it", () => {
+  const visibleBlock = () => {
+    const block = node();
+    block.getClientRects = () => [{ width: 280, height: 40 }];
+    block.getBoundingClientRect = () => ({ left: 0, right: 280, top: 0, bottom: 40, width: 280, height: 40 });
+    return block;
+  };
+  const subtreeContains = (rootEl) => (el) => {
+    for (let n = el; n; n = n.parentElement) if (n === rootEl) return true;
+    return false;
+  };
+  const container = node();
+  const outerA = visibleBlock(), innerA = visibleBlock();
+  const outerB = visibleBlock(), innerB = visibleBlock();
+  outerA.setAttribute("data-thread-details-block-id", "a");
+  outerB.setAttribute("data-thread-details-block-id", "b");
+  innerA.setAttribute("data-thread-details-block", "");
+  innerB.setAttribute("data-thread-details-block", "");
+  outerA.appendChild(innerA);
+  outerB.appendChild(innerB);
+  container.appendChild(outerA);
+  container.appendChild(outerB);
+  outerA.contains = subtreeContains(outerA);
+  outerB.contains = subtreeContains(outerB);
+  const ui = harness(async () => ({}), {
+    location: { pathname: "/threads/local-thread", hash: "#/threads/local-thread" },
+    document: {
+      querySelectorAll: (sel) => {
+        if (sel === "[data-thread-details-block-id]") return [outerA, outerB];
+        if (sel === "[data-thread-details-block]") return [innerA, innerB];
+        if (sel.includes(",") && sel.includes("[data-thread-details-block")) return [outerA, innerA, outerB, innerB];
+        return [];
+      },
+    },
+  });
+  ui.ready();
+  Object.assign(ui.state, {
+    threadId: "local-thread",
+    projectRoot: "/proj",
+    connected: true,
+    artifactDockEnabled: true,
+    open: false,
+    hubSettingsOpen: false,
+    context: { threadId: "local-thread", projectRoot: "/proj" },
+  });
+  ui.cache.board = { threadId: "local-thread", projectRoot: "/proj", steps: [], artifacts: [{ name: "a.md", path: "/proj/out/a.md", sizeBytes: 100 }] };
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.hidden, false);
+  assert.equal(ui.artifactDock.parentElement, container, "dock must be a sibling in the outer blocks' container");
+  assert.equal(ui.artifactDock.previousElementSibling, outerB, "dock must follow the last visible OUTER block");
+  assert.equal(outerB.contains(ui.artifactDock), false, "dock must never be inserted inside the outer details block");
+  assert.equal(outerB.children.includes(ui.artifactDock), false);
+  assert.equal(container.children[2], ui.artifactDock);
+
+  // A display:contents wrapper has no box, but its visible inner block still owns this slot.
+  outerB.getClientRects = () => [];
+  outerB.getBoundingClientRect = () => ({ width: 0, height: 0 });
+  ui.setStyle((el) => ({ display: el === outerB ? "contents" : "block", visibility: "visible" }));
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.hidden, false);
+  assert.equal(ui.artifactDock.parentElement, container);
+  assert.equal(ui.artifactDock.previousElementSibling, outerB, "display:contents must not move the dock back to outerA");
+  assert.equal(outerB.contains(ui.artifactDock), false);
+
+  outerA.hidden = true;
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.parentElement, container, "a visible inner block must lift to its boxless outer wrapper");
+  assert.equal(ui.artifactDock.previousElementSibling, outerB);
+  assert.equal(outerB.contains(ui.artifactDock), false);
+  ui.destroy();
+});
+
+function artifactDockRequests(t) {
+  const anchor = node();
+  node().appendChild(anchor);
+  const requests = [];
+  const rpc = (action, payload) => {
+    const pending = Promise.withResolvers();
+    requests.push({ action, payload, ...pending });
+    return pending.promise;
+  };
+  const ui = harness(rpc, {
+    location: { pathname: "/threads/thread-a", hash: "#/threads/thread-a" },
+    document: { querySelectorAll: (sel) => sel.includes("data-thread-details-block") ? [anchor] : [] },
+  });
+  t.after(() => ui.destroy());
+  ui.ready();
+  const toast = ui.root.querySelector(".hub-toast");
+  toast.hidden = true;
+  const artifacts = [
+    { name: "a.md", path: "/proj/out/a.md", sizeBytes: 100 },
+    { name: "b.md", path: "/proj/out/b.md", sizeBytes: 200 },
+  ];
+  const setupScope = (threadId) => {
+    Object.assign(ui.state, { threadId, projectRoot: "/proj", connected: true, artifactDockEnabled: true, open: false, hubSettingsOpen: false, context: { threadId, projectRoot: "/proj" } });
+    ui.cache.board = { threadId, projectRoot: "/proj", steps: [], artifacts };
+    ui.setCurrentRoute();
+  };
+  const click = (action, index = 0, extra = {}) => {
+    const target = node();
+    target.dataset = { action, index: String(index), ...extra };
+    target.closest = (sel) => sel.includes("data-action") ? target : null;
+    ui.artifactDock.contains = (el) => el === target;
+    const before = requests.length;
+    ui.onClick({ target });
+    return requests[before];
+  };
+  const setLocation = (threadId) => {
+    ui.sandbox.location.pathname = `/threads/${threadId}`;
+    ui.sandbox.location.hash = `#/threads/${threadId}`;
+    ui.sandbox.location.href = `https://fixture.test/threads/${threadId}`;
+  };
+  setupScope("thread-a");
+  ui.renderArtifactDock();
+  assert.match(ui.artifactDock.innerHTML, />a\.md</);
+  return { ui, anchor, toast, click, setLocation, setupScope, flush: () => new Promise((resolve) => setImmediate(resolve)) };
+}
+
+test("artifact dock clears hidden preview DOM when the native details anchor disappears", (t) => {
+  const { ui, anchor } = artifactDockRequests(t);
+  ui.state.dockPreview = { name: "old.md", content: "OLD PREVIEW" };
+  ui.renderArtifactDock();
+  assert.match(ui.artifactDock.innerHTML, /OLD PREVIEW/);
+  anchor.hidden = true;
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.hidden, true);
+  assert.equal(ui.artifactDock.innerHTML, "");
+  anchor.hidden = false;
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.hidden, false);
+  assert.match(ui.artifactDock.innerHTML, />a\.md</);
+});
+
+test("artifact dock drops preview and apps after a location-only switch before checkRoute", async (t) => {
+  const { ui, toast, click, setLocation, flush } = artifactDockRequests(t);
+  const preview = click("dock-preview-artifact");
+  const apps = click("dock-toggle-menu");
+  assert.equal(preview.action, "board:openArtifact");
+  assert.equal(preview.payload.operation, "preview");
+  assert.equal(apps.action, "artifact:listApps");
+  setLocation("thread-b");
+  assert.equal(ui.currentThreadId(), "thread-b");
+  assert.equal(ui.state.threadId, "thread-a");
+  preview.resolve({ kind: "markdown", name: "a.md", content: "STALE PREVIEW" });
+  apps.resolve({ apps: [{ name: "StaleApp", path: "/Applications/Stale.app" }] });
+  await flush();
+  assert.equal(ui.state.threadId, "thread-a");
+  assert.deepEqual(
+    { preview: ui.state.dockPreview, apps: { ...ui.state.artifactApps } },
+    { preview: null, apps: {} },
+  );
+  assert.equal(toast.hidden, true);
+});
+
+test("artifact dock drops replies when the board context no longer matches the same route", async (t) => {
+  const { ui, click, flush } = artifactDockRequests(t);
+  const preview = click("dock-preview-artifact");
+  ui.state.context.threadId = "thread-b";
+  assert.equal(ui.currentThreadId(), ui.state.threadId);
+  assert.equal(ui.boardMismatch(), true);
+  preview.resolve({ kind: "markdown", name: "a.md", content: "WRONG BOARD" });
+  await flush();
+  assert.equal(ui.state.dockPreview, null);
+});
+
+test("artifact dock suppresses open errors after a location-only switch before checkRoute", async (t) => {
+  const { ui, toast, click, setLocation, flush } = artifactDockRequests(t);
+  const open = click("dock-open-default");
+  assert.equal(open.action, "artifact:openDefault");
+  setLocation("thread-b");
+  open.reject(new Error("THREAD A OPEN ERROR"));
+  await flush();
+  assert.equal(ui.state.threadId, "thread-a");
+  assert.equal(toast.hidden, true);
+  assert.doesNotMatch(toast.innerHTML, /THREAD A OPEN ERROR/);
+});
+
+test("artifact dock keeps independent requests active and reports current errors", async (t) => {
+  const { ui, toast, click, flush } = artifactDockRequests(t);
+  const preview = click("dock-preview-artifact");
+  assert.equal(click("dock-preview-artifact"), undefined, "busy must coalesce duplicate clicks");
+  const open = click("dock-open-default");
+  const apps = click("dock-toggle-menu");
+  apps.resolve({ apps: [] });
+  preview.resolve({ kind: "markdown", name: "a.md", content: "CURRENT" });
+  open.reject(new Error("CURRENT OPEN ERROR"));
+  await flush();
+  assert.equal(ui.state.dockPreview.content, "CURRENT");
+  assert.deepEqual(ui.state.artifactApps["/proj/out/a.md"], { apps: [] });
+  assert.equal(toast.hidden, false);
+  assert.match(toast.innerHTML, /CURRENT OPEN ERROR/);
+});
+
+test("artifact dock keeps the latest preview when same-thread responses arrive in reverse order", async (t) => {
+  const { ui, click, flush } = artifactDockRequests(t);
+  const first = click("dock-preview-artifact", 0);
+  const second = click("dock-preview-artifact", 1);
+  assert.equal(first.payload.path, "/proj/out/a.md");
+  assert.equal(second.payload.path, "/proj/out/b.md");
+  second.resolve({ kind: "markdown", name: "b.md", content: "NEW" });
+  await flush();
+  assert.equal(ui.state.dockPreview.name, "b.md");
+  first.resolve({ kind: "markdown", name: "a.md", content: "OLD" });
+  await flush();
+  assert.equal(ui.state.dockPreview.name, "b.md");
+  assert.match(ui.artifactDock.innerHTML, /<pre>NEW<\/pre>/);
+});
+
+test("artifact dock keeps the latest apps after reopening the same menu and receiving reversed replies", async (t) => {
+  const { ui, click, flush } = artifactDockRequests(t);
+  const first = click("dock-toggle-menu");
+  assert.equal(click("dock-toggle-menu"), undefined);
+  assert.equal(ui.state.artifactMenuIndex, null);
+  const second = click("dock-toggle-menu");
+  assert.equal(ui.state.artifactMenuLoading, true);
+  const latest = { apps: [{ name: "LatestApp", path: "/Applications/Latest.app" }] };
+  second.resolve(latest);
+  await flush();
+  assert.equal(ui.state.artifactMenuLoading, false);
+  assert.equal(ui.state.artifactApps["/proj/out/a.md"], latest);
+  first.resolve({ apps: [{ name: "StaleApp", path: "/Applications/Stale.app" }] });
+  await flush();
+  assert.equal(ui.state.artifactMenuLoading, false);
+  assert.equal(ui.state.artifactApps["/proj/out/a.md"], latest);
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /StaleApp/);
+});
+
+test("artifact dock does not end a reopened menu's loading state on an older response", async (t) => {
+  const { ui, click, flush } = artifactDockRequests(t);
+  const first = click("dock-toggle-menu");
+  click("dock-toggle-menu");
+  const second = click("dock-toggle-menu");
+  first.resolve({ apps: [] });
+  await flush();
+  assert.equal(ui.state.artifactMenuLoading, true);
+  assert.deepEqual({ ...ui.state.artifactApps }, {});
+  second.resolve({ apps: [] });
+  await flush();
+  assert.equal(ui.state.artifactMenuLoading, false);
+});
+
+test("artifact dock ignores an older open-with completion while another menu is loading", async (t) => {
+  const { ui, toast, click, flush } = artifactDockRequests(t);
+  click("dock-toggle-menu", 0).resolve({ apps: [] });
+  await flush();
+  const open = click("dock-choose-app", 0);
+  assert.equal(open.action, "artifact:openWith");
+  const second = click("dock-toggle-menu", 1);
+  open.resolve({ kind: "opened-with", appName: "StaleApp" });
+  await flush();
+  assert.equal(ui.state.artifactMenuIndex, 1);
+  assert.equal(ui.state.artifactMenuLoading, true);
+  assert.equal(toast.hidden, true);
+  second.resolve({ apps: [] });
+  await flush();
+  assert.equal(ui.state.artifactMenuLoading, false);
+});
+
+test("artifact dock stops loading when choosing an app supersedes a pending list and fails", async (t) => {
+  const { ui, toast, click, flush } = artifactDockRequests(t);
+  const list = click("dock-toggle-menu");
+  assert.equal(ui.state.artifactMenuLoading, true);
+  const open = click("dock-choose-app");
+  open.reject(new Error("CHOOSER ERROR"));
+  list.resolve({ apps: [{ name: "StaleApp", path: "/Applications/Stale.app" }] });
+  await flush();
+  assert.match(toast.innerHTML, /CHOOSER ERROR/);
+  assert.equal(ui.state.artifactMenuIndex, 0);
+  assert.equal(ui.state.artifactMenuLoading, false);
+  assert.deepEqual({ ...ui.state.artifactApps }, {});
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /正在读取本机应用|Loading apps|StaleApp/);
+});
+
+test("artifact dock clears scope state on thread switch and drops stale preview/menu responses", async (t) => {
+  const { ui, click, setLocation, setupScope, flush } = artifactDockRequests(t);
+  const switchThread = (threadId) => {
+    setLocation(threadId);
+    ui.syncThread();
+    ui.renderArtifactDock();
+  };
+  click("dock-toggle-dir", 0, { dirKey: "/proj/out" });
+  assert.doesNotMatch(ui.artifactDock.innerHTML, />a\.md</);
+  ui.state.dockPreview = { name: "old.md", content: "OLD PREVIEW" };
+  ui.state.artifactMenuIndex = 1;
+  ui.state.artifactMenuLoading = true;
+  ui.state.artifactApps = { "/proj/out/b.md": { apps: [] } };
+  const preview = click("dock-preview-artifact");
+
+  switchThread("thread-b");
+  assert.equal(ui.state.threadId, "thread-b");
+  assert.equal(ui.state.dockPreview, null, "scope switch must clear the dock preview");
+  assert.equal(ui.state.artifactMenuIndex, null, "scope switch must clear the open menu index");
+  assert.equal(ui.state.artifactMenuLoading, false, "scope switch must clear menu loading");
+  assert.equal(Object.keys(ui.state.artifactApps).length, 0, "scope switch must clear the apps cache");
+  preview.resolve({ kind: "markdown", name: "a.md", content: "STALE PREVIEW CONTENT" });
+  await flush();
+  assert.equal(ui.state.dockPreview, null, "stale preview response must be dropped after scope switch");
+  setupScope("thread-b");
+  ui.renderArtifactDock();
+  assert.match(ui.artifactDock.innerHTML, />a\.md</, "scope switch must clear collapsed folder state");
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /STALE PREVIEW|OLD PREVIEW/);
+
+  const apps = click("dock-toggle-menu");
+  switchThread("thread-c");
+  assert.equal(ui.state.artifactMenuIndex, null);
+  assert.equal(ui.state.artifactMenuLoading, false);
+  apps.resolve({ apps: [{ name: "StaleApp", path: "/Applications/Stale.app", isDefault: true }] });
+  await flush();
+  assert.equal(ui.state.artifactApps["/proj/out/a.md"], undefined, "stale apps response must not be cached in the new scope");
+  assert.equal(ui.state.artifactMenuLoading, false);
+  setupScope("thread-c");
+  ui.renderArtifactDock();
+  assert.doesNotMatch(ui.artifactDock.innerHTML, /StaleApp/);
+});
+
+test("artifact dock theme follows the host only, never hub theme inline variables", () => {
+  const visibleBlock = () => {
+    const block = node();
+    block.getClientRects = () => [{ width: 280, height: 40 }];
+    block.getBoundingClientRect = () => ({ left: 0, right: 280, top: 0, bottom: 40, width: 280, height: 40 });
+    return block;
+  };
+  const anchor = visibleBlock();
+  const hostClasses = new Set();
+  const documentElement = {
+    lang: "zh",
+    dataset: {},
+    classList: { contains: (name) => hostClasses.has(name) },
+    getAttribute: () => null,
+  };
+  const ui = harness(async () => ({}), {
+    location: { pathname: "/threads/local-thread", hash: "#/threads/local-thread" },
+    document: {
+      documentElement,
+      querySelectorAll: (sel) => sel.includes("data-thread-details-block") ? [anchor] : [],
+    },
+  });
+  ui.ready();
+  Object.assign(ui.state, {
+    threadId: "local-thread",
+    projectRoot: "/proj",
+    connected: true,
+    artifactDockEnabled: true,
+    open: false,
+    hubSettingsOpen: false,
+    context: { threadId: "local-thread", projectRoot: "/proj" },
+  });
+  ui.cache.board = { threadId: "local-thread", projectRoot: "/proj", steps: [], artifacts: [{ name: "a.md", path: "/proj/out/a.md", sizeBytes: 100 }] };
+
+  ui.applyTheme("dark");
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.hidden, false);
+  assert.equal(ui.artifactDock.classList.contains("is-dark"), false, "dark hub theme must not darken the dock on a light host");
+  assert.equal(ui.artifactDock.style.getPropertyValue("--hub-ink"), "", "dock must not receive hub inline ink variables");
+  assert.equal(ui.artifactDock.style.getPropertyValue("--hub-bg"), "", "dock must not receive hub inline background variables");
+  assert.notEqual(ui.artifactDock.style.colorScheme, "dark", "dock color-scheme must not come from the hub theme");
+
+  hostClasses.add("dark");
+  ui.applyTheme("white");
+  ui.renderArtifactDock();
+  assert.equal(ui.artifactDock.classList.contains("is-dark"), true, "dark host must darken the dock under a light hub theme");
+  assert.equal(ui.artifactDock.style.getPropertyValue("--hub-ink"), "");
+  assert.match(drawerSource, /#t3-hub-artifact-dock\{--arc-fg:/, "dock must define light host tokens");
+  assert.match(drawerSource, /#t3-hub-artifact-dock\.is-dark\{--arc-fg:/, "dock must define dark host tokens");
+  ui.destroy();
 });
 
 test("composer plan pill prepends into native pill row when present and falls back to centered #t3-hub-plan-dock on React unmount", () => {

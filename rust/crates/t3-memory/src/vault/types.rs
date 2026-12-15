@@ -4,7 +4,6 @@ use crate::embed_client::EmbedHealth;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use t3_core::{FlockGuard, VerifiedProjectIdentity};
 use t3_protocol::memory::{MemoryModule, MemoryRecord, SaveResponse, SearchResponse};
@@ -334,12 +333,4 @@ pub(super) struct VaultWriteLocks {
 pub(super) struct CachedHealth {
     pub(super) fetched_at: Option<Instant>,
     pub(super) health: Option<EmbedHealth>,
-}
-
-pub(super) struct ReindexFlagGuard<'a>(pub(super) &'a AtomicBool);
-
-impl Drop for ReindexFlagGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
 }

@@ -249,6 +249,7 @@ pub(super) fn table_columns(conn: &Connection, table: &str) -> T3Result<HashSet<
         "steps"
             | "orchestration_v2_projection_threads"
             | "orchestration_v2_projection_provider_turns"
+            | "orchestration_v2_projection_turn_items"
             | "orchestration_v2_projection_subagents"
             | "orchestration_v2_projection_messages"
     );

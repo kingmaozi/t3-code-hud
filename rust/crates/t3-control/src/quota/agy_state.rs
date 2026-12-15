@@ -34,6 +34,8 @@ pub struct AgyQuotaConfig {
     pub arch: String,
     /// Base environment to filter through L4 allowlist.
     pub base_env: BTreeMap<String, String>,
+    /// Maximum RPC wait before returning the cache and polling in the renderer.
+    pub manual_wait: std::time::Duration,
     /// Success cooldown duration in milliseconds (default 600s).
     pub cache_ttl_ms: u64,
     /// Error backoff duration in milliseconds (default 300s).
@@ -79,6 +81,7 @@ impl AgyQuotaConfig {
             platform: platform.to_owned(),
             arch: arch.to_owned(),
             base_env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            manual_wait: std::time::Duration::from_millis(3500),
             cache_ttl_ms: AGY_CACHE_TTL_MS,
             error_backoff_ms: AGY_ERROR_BACKOFF_MS,
             signed_out_backoff_ms: AGY_SIGNED_OUT_BACKOFF_MS,

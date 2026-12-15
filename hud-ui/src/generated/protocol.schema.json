@@ -3049,13 +3049,38 @@
         "activeSubagentCount": {
           "type": "integer"
         },
+        "completedAtMs": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "elapsedMs": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "isRunning": {
           "type": "boolean"
+        },
+        "mainRunning": {
+          "type": "boolean"
+        },
+        "startedAtMs": {
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
         "isRunning",
-        "activeSubagentCount"
+        "mainRunning",
+        "activeSubagentCount",
+        "startedAtMs",
+        "completedAtMs",
+        "elapsedMs"
       ],
       "type": "object"
     },
@@ -3075,6 +3100,18 @@
     "HudThreadStatsResponse": {
       "additionalProperties": false,
       "properties": {
+        "activeTurnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "activeTurnIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "branch": {
           "type": [
             "string",
@@ -3143,6 +3180,9 @@
             "string",
             "null"
           ]
+        },
+        "runningWithoutActiveTurn": {
+          "type": "boolean"
         },
         "source": {
           "type": "string"
@@ -3420,6 +3460,18 @@
     "RawThreadTelemetrySnapshot": {
       "additionalProperties": false,
       "properties": {
+        "activeTurnId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "activeTurnIds": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "branch": {
           "type": [
             "string",
@@ -3474,6 +3526,12 @@
             "null"
           ]
         },
+        "currentTurnEstimateTps": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "e2eTokPerSec": {
           "type": [
             "number",
@@ -3510,6 +3568,18 @@
         "output": {
           "type": "integer"
         },
+        "prevDecodeTps": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "prevTurnRate": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "projectId": {
           "type": [
             "string",
@@ -3536,6 +3606,9 @@
             "string",
             "null"
           ]
+        },
+        "runningWithoutActiveTurn": {
+          "type": "boolean"
         },
         "savedUsd": {
           "type": "number"
@@ -3578,6 +3651,9 @@
             "$ref": "#/$defs/HudThreadSubagentSummary"
           },
           "type": "array"
+        },
+        "taskRuntime": {
+          "$ref": "#/$defs/HudTaskRuntime"
         },
         "threadId": {
           "type": [
@@ -3625,6 +3701,7 @@
         "provider",
         "model",
         "isRunning",
+        "taskRuntime",
         "turnCount",
         "stepCount",
         "uncached",

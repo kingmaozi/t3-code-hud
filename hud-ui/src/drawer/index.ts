@@ -1,4 +1,5 @@
 import { createArtifactDock } from "./artifact-dock";
+import { createCardEffects, type CardEffectsController } from "./card-effects";
 import { createEventsChrome } from "./events-chrome";
 import {
   buildButtonHtml,
@@ -83,6 +84,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
   let titleControls: HTMLElement | null = null, titleSlot: HTMLElement | null = null, updateHandle: HTMLElement | null = null;
   let settingsPanel: HTMLElement | null = null, artifactDock: HTMLElement | null = null, liveBoard: HTMLElement | null = null;
   let style: HTMLStyleElement | null = null, occlusionBoardRect: DOMRect | null = null;
+  let cardEffects: CardEffectsController | null = null;
   let boardLoading = false, boardVersion = 0, boardScopeVersion = 0, requestVersion = 0, contextVersion = 0;
   let hudUpdateConfigVersion = 0, hudUpdateConfigLoading: Promise<unknown> | null = null, autoHotUpdateChecking = false;
   let planPillSig = "", planPopoverSig = "", runtimePillSig = "", boardSignature = "", lastRoute = "", lastBoardRoute = "";
@@ -264,6 +266,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     renderHubSettingsPanel: () => settingsMod.renderHubSettingsPanel(),
     setHubSettingsOpen: (open, tab = null) => settingsMod.setHubSettingsOpen(open, tab),
     renderArtifactDock: () => artifactDockMod.renderArtifactDock(),
+    resetArtifactDockScope: () => artifactDockMod.resetArtifactDockScope(),
     boardData: () => planBoardMod.boardData(),
     boardProblem: () => planBoardMod.boardProblem(),
     boardMismatch: () => planBoardMod.boardMismatch(),
@@ -293,6 +296,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     clearTaskRuntime: planBoardMod.clearTaskRuntime,
     renderLiveBoard: planBoardMod.renderLiveBoard,
     renderChrome: () => chromeMod.renderChrome(),
+    resetArtifactDockScope: artifactDockMod.resetArtifactDockScope,
     renderTab: () => chromeMod.renderTab(),
     pollBoard: planBoardMod.pollBoard,
     positionConversationTools: planBoardMod.positionConversationTools,
@@ -312,7 +316,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
   });
 
   const { pluginHost, emitPluginEvent, consumePendingPlugins, mountedPlugins, pluginFactories, drawerApps, settingsTabs, pluginEvents, pluginActionHandlers } = pluginHostMod;
-  const { startArtifactDockDrag, resetArtifactDockState, setArtifactDockEnabled, renderArtifactDock, dockOpenDefault, dockToggleMenu, dockOpenWith, dockPreviewMarkdown } = artifactDockMod;
+  const { resetArtifactDockState, setArtifactDockEnabled, renderArtifactDock, dockOpenDefault, dockToggleMenu, dockOpenWith, dockPreviewMarkdown } = artifactDockMod;
   const {
     composerSurface, findConversationTitleAnchor, placeTitleControls, findNativeComposerPillRow, placePlanHandle, positionPlanPopover,
     stopRuntimeTimer, clearTaskRuntime, renderRuntimePill, onTaskRuntimeEvent, positionConversationTools, boardMismatch, planStepProgress,
@@ -350,6 +354,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     document.getElementById("t3-hub-plan-dock")?.remove();
     document.getElementById("t3-hub-plan-handle")?.remove();
     document.getElementById("t3-hub-runtime-pill")?.remove();
+    document.getElementById("t3-hub-artifact-dock")?.remove();
     document.getElementById("t3-sidecar-hub-root")?.remove();
     document.getElementById("t3-sidecar-hub-styles")?.remove();
     style = document.createElement("style");
@@ -409,12 +414,6 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     }
     listen(document, "pointerdown", (event) => {
       if (!planHandle?.contains(event.target as Node) && !liveBoard?.contains(event.target as Node) && state.planPinned) setPlanPopover(false);
-      if (state.artifactDockOpen && artifactDock && !artifactDock.contains(event.target as Node)) {
-        state.artifactDockOpen = false;
-        state.artifactMenuIndex = null;
-        state.dockPreview = null;
-        renderArtifactDock();
-      }
     });
     const resizeHandle = root.querySelector("#t3-hub-resize-handle");
     if (resizeHandle) {
@@ -430,7 +429,9 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
         }
       });
     }
-    if (artifactDock) listen(artifactDock, "pointerdown", startArtifactDockDrag as EventListener);
+    if (artifactDock) listen(artifactDock, "click", onClick);
+    cardEffects?.destroy();
+    cardEffects = createCardEffects([root, settingsPanel, artifactDock, liveBoard]);
     if (updateHandle) {
       listen(updateHandle, "click", (e) => {
         e?.stopPropagation?.();
@@ -476,6 +477,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
       syncEnvironment();
       syncOcclusion();
       positionConversationTools();
+      renderArtifactDock();
     };
     const scheduleUpdate = (): void => {
       if (updateFrame || updateTimer || disposed) return;
@@ -520,7 +522,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
       if (
         records.every(({ target }) => {
           const n = (target.nodeType === 1 ? target : target.parentElement) as Element | null;
-          return !n || root?.contains(n) || titleControls?.contains(n) || planHandle?.contains(n) || runtimePill?.contains(n) || n.closest?.(stream);
+          return !n || root?.contains(n) || titleControls?.contains(n) || planHandle?.contains(n) || runtimePill?.contains(n) || artifactDock?.contains(n) || n.closest?.(stream);
         })
       ) {
         return;
@@ -537,6 +539,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
         syncEnvironment();
         syncOcclusion();
         positionConversationTools();
+        renderArtifactDock();
       }
     }, 3000);
     lastRoute = routeKey();
@@ -618,6 +621,8 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
       observer?.disconnect();
       anchorResize?.disconnect();
       if (updateFrame) cancelAnimationFrame(updateFrame);
+      cardEffects?.destroy();
+      cardEffects = null;
       if (popoverFrame) cancelAnimationFrame(popoverFrame);
       try {
         unsubscribeRouter?.();

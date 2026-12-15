@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use t3_control::{
     ArtifactAccessRequest, ArtifactOperation, BoardClearRequest, BoardQuery, BoardUpdateRequest,
     ExternalQuotaRequest, MAX_ASSET_BYTES, ProviderResourcesConfig, ProviderResourcesManager,
-    format_hud_config_response, is_plan_conflict, read_auto_hot_update_enabled,
+    format_hud_config_response, is_plan_conflict, load_journal, read_auto_hot_update_enabled,
     read_installed_version, read_plugin_config, update_hud_config_patch,
     write_auto_hot_update_enabled,
 };
@@ -73,6 +73,14 @@ impl HubRouter {
         action: &str,
         payload: &mut Value,
     ) -> Result<(), Value> {
+        let raw_draft = action == "board:get"
+            && payload.get("threadId").and_then(Value::as_str) == Some("__NEW__");
+        if raw_draft
+            && payload.get("environmentId").and_then(Value::as_str) == Some("")
+            && let Some(fields) = payload.as_object_mut()
+        {
+            fields.remove("environmentId");
+        }
         let fallback = payload.get("fallbackCwd").filter(|v| v.is_object());
         let scoped = fallback.is_some()
             || [
@@ -105,6 +113,35 @@ impl HubRouter {
         payload["threadId"] = json!(thread_id);
         if action == "board:get" {
             payload["strictThreadMatch"] = json!(true);
+        }
+        // A draft opened directly by the drawer has no project ID to look up.
+        // Explicit routes still go through the projection and mismatch checks below.
+        if raw_draft
+            && [
+                "routeHint",
+                "route",
+                "pathname",
+                "threadHint",
+                "fallbackCwd",
+            ]
+            .iter()
+            .all(|key| payload.get(key).is_none())
+        {
+            let root = non_empty_str(payload, "projectRoot")
+                .filter(|raw| !raw.chars().any(char::is_control))
+                .and_then(|raw| SafePathGuard::open_existing_dir_no_follow(Path::new(raw)).ok())
+                .filter(|guard| {
+                    guard.anchor().parent().is_some()
+                        && guard.anchor() != normalize_project_root(&self.home_dir)
+                });
+            let Some(root) = root else {
+                return Err(err_json(
+                    "INVALID_PARAMS",
+                    "A draft requires a safe project directory",
+                ));
+            };
+            payload["projectRoot"] = json!(root.anchor());
+            return Ok(());
         }
         let memory = action.starts_with("memory:") || action == "embed:status";
         if memory || scoped && (action == "board:get" || action.starts_with("git:")) {
@@ -141,11 +178,14 @@ impl HubRouter {
     }
 
     fn provider_resources_manager(&self) -> ProviderResourcesManager {
-        ProviderResourcesManager::new(ProviderResourcesConfig::new(
+        let mut config = ProviderResourcesConfig::new(
             &self.home_dir,
             Some(self.hub_dir.clone()),
             Some(self.t3_userdata_dir()),
-        ))
+        );
+        config.xdg_config_home = crate::daemon::xdg_home("XDG_CONFIG_HOME");
+        config.xdg_data_home = crate::daemon::xdg_home("XDG_DATA_HOME");
+        ProviderResourcesManager::new(config)
     }
 
     pub(super) fn handle_provider_resources_list(&self) -> Value {
@@ -181,10 +221,24 @@ impl HubRouter {
         let Some(patch) = payload.as_object() else {
             return err_json("INVALID_PARAMS", "config:set payload must be a JSON object");
         };
-        let updated = match update_hud_config_patch(&self.plugin_dir, patch) {
+        // Let the guard own both opt-out keys and its rollback-capable profile write.
+        let mut fields = patch.clone();
+        let disable = patch
+            .get("disableOfficialTelemetry")
+            .and_then(Value::as_bool);
+        if disable.is_some() {
+            fields.remove("disableOfficialTelemetry");
+        }
+        let updated = match update_hud_config_patch(&self.plugin_dir, &fields) {
             Ok(m) => m,
             Err(err) => return err_json("CONFIG_ERROR", err.to_string()),
         };
+        if let Some(disable) = disable {
+            if let Err(err) = self.telemetry_guard.update(disable, self.watch_pid) {
+                return err_json("TELEMETRY_GUARD_ERROR", err.to_string());
+            }
+            return self.handle_config_get();
+        }
         self.config_response(&updated)
     }
 
@@ -432,9 +486,12 @@ impl HubRouter {
             .get("auto")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // Fail closed BEFORE any download, lock mutation, or journal recovery when no real
-        // host hot-reload controller is bound (e.g. `UnavailableUpdaterRuntime`).
-        if self.updater_runtime.ready().is_err() {
+        // Only a validated manual recovery may reach apply before ready(). The
+        // updater re-reads the journal under its lock and gates downloads itself.
+        let recovering = !auto
+            && SafePathGuard::open_existing_dir_no_follow(&self.plugin_dir.join("run"))
+                .is_ok_and(|guard| matches!(load_journal(&guard), Ok(Some(_))));
+        if !recovering && self.updater_runtime.ready().is_err() {
             return err_json(
                 "HUD_UNAVAILABLE",
                 "The running HUD is unavailable for a hot update.",

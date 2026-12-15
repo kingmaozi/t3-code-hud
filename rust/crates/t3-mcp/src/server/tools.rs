@@ -538,7 +538,16 @@ impl McpServer {
             }
         }
 
-        match skill_backend.read_skill(slug, self.identity.as_ref()) {
+        let relative = match optional_string_arg(args, "relativePath") {
+            Ok(value) => value,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        if let Some(path) = &relative
+            && let Err(err) = crate::backend::validate_skill_path(path)
+        {
+            return CallToolResult::error(err.to_string());
+        }
+        match skill_backend.read_skill(slug, relative.as_deref(), self.identity.as_ref()) {
             Ok(val) => json_text_result(&val),
             Err(err) => CallToolResult::error(err.to_string()),
         }

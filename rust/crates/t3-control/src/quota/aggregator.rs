@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ use crate::http_transport::HttpTransport;
 use super::agy::AgyQuotaReader;
 use super::devin::DevinQuotaReader;
 use super::opencode::OpencodeGoQuotaReader;
-use super::types::{AgyCommandRunner, AgyProbeOptions, QuotaProvider};
+use super::types::{AgyCommandRunner, QuotaProvider};
 
 /// Request payload aligned with `quota:external` in `src/backend.cjs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -38,6 +38,9 @@ pub struct ExternalQuotaRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalQuotaResponse {
+    /// A manual AGY probe is still in flight. Cache-only polls retain this flag.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<bool>,
     /// Always `true`.
     pub ok: bool,
     /// Combined quota providers (Devin + AGY + OpenCode Go).
@@ -66,12 +69,14 @@ pub struct ExternalQuotaResponse {
 /// Unified external quota aggregator coordinating Devin, AGY, and OpenCode Go.
 pub struct ExternalQuotaAggregator<R: AgyCommandRunner, TD: HttpTransport, TO: HttpTransport> {
     local_env_id: String,
-    agy: AgyQuotaReader<R>,
+    agy: Arc<AgyQuotaReader<R>>,
     devin: DevinQuotaReader<TD>,
     opencode_go: OpencodeGoQuotaReader<TO>,
 }
 
-impl<R: AgyCommandRunner, TD: HttpTransport, TO: HttpTransport> ExternalQuotaAggregator<R, TD, TO> {
+impl<R: AgyCommandRunner + 'static, TD: HttpTransport, TO: HttpTransport>
+    ExternalQuotaAggregator<R, TD, TO>
+{
     /// Creates an aggregator with explicit local environment ID and sub-readers.
     #[must_use]
     pub fn new(
@@ -82,7 +87,7 @@ impl<R: AgyCommandRunner, TD: HttpTransport, TO: HttpTransport> ExternalQuotaAgg
     ) -> Self {
         Self {
             local_env_id: local_env_id.into(),
-            agy,
+            agy: Arc::new(agy),
             devin,
             opencode_go,
         }
@@ -118,23 +123,27 @@ impl<R: AgyCommandRunner, TD: HttpTransport, TO: HttpTransport> ExternalQuotaAgg
             && (local_env.is_empty() || !opencode_env.eq_ignore_ascii_case(local_env));
         let skip_opencode_go = is_remote_observed || is_opencode_remote;
 
-        let devin_res = self.devin.read_devin_quota(req.force);
-        let agy_res = if skip_agy {
-            None
+        // The two HTTP readers each have a four-second timeout. Do not add
+        // either timeout to the manual AGY wait (the renderer allows 8 s total).
+        let read_devin = || self.devin.read_devin_quota(req.force);
+        let read_opencode =
+            || (!skip_opencode_go).then(|| self.opencode_go.read_opencode_go_quota(req.force));
+        let read_agy = || (!skip_agy).then(|| self.agy.read_for_rpc(req.manual_agy_probe));
+        let (devin_res, agy_res, opencode_res) = if req.manual_agy_probe && !skip_agy {
+            std::thread::scope(|scope| {
+                let devin = scope.spawn(read_devin);
+                let opencode = scope.spawn(read_opencode);
+                let agy = read_agy();
+                (devin.join().ok(), agy, opencode.join().ok().flatten())
+            })
         } else {
-            Some(self.agy.read_agy_quotas(AgyProbeOptions {
-                allow_probe: req.manual_agy_probe,
-            }))
-        };
-        let opencode_res = if skip_opencode_go {
-            None
-        } else {
-            Some(self.opencode_go.read_opencode_go_quota(req.force))
+            (Some(read_devin()), read_agy(), read_opencode())
         };
 
         let mut providers = Vec::new();
-        if devin_res.available
-            && let Some(p) = devin_res.provider
+        if let Some(devin) = devin_res
+            && devin.available
+            && let Some(p) = devin.provider
         {
             providers.push(p);
         }
@@ -151,6 +160,7 @@ impl<R: AgyCommandRunner, TD: HttpTransport, TO: HttpTransport> ExternalQuotaAgg
         }
 
         ExternalQuotaResponse {
+            pending: agy_res.as_ref().and_then(|a| a.pending),
             ok: true,
             providers,
             t3_environment_id: local_env.to_owned(),

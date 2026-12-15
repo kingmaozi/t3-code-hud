@@ -79,12 +79,7 @@ export interface HudConfigResponse {
   fallbackModelRateRules?: HudFallbackModelRateRule[];
 }
 
-export interface RendererTaskRuntime extends HudTaskRuntime {
-  mainRunning?: boolean;
-  startedAtMs?: number | null;
-  completedAtMs?: number | null;
-  elapsedMs?: number | null;
-}
+export type RendererTaskRuntime = HudTaskRuntime;
 
 export interface RendererTokenUsage extends Partial<HudTokenUsage> {
   input: number;
@@ -120,8 +115,6 @@ export interface RendererThreadStats extends Omit<HudThreadStatsResponse,
   cost: Partial<HudCostBreakdown> & Pick<HudCostBreakdown, "sessionUsd" | "subagentUsd" | "subagentCount" | "withSubagentsUsd" | "estimated">;
   isRemote?: boolean;
   isDraftThread?: boolean;
-  activeTurnIds?: string[];
-  activeTurnId?: string;
   driver?: string | null;
   descendantChildThreadIds?: string[];
 }
@@ -150,7 +143,8 @@ export type StatsSnapshot =
       descendantChildThreadIds?: string[];
       driver?: string | null;
       activeTurnIds?: string[];
-      activeTurnId?: string;
+      activeTurnId?: string | null;
+      runningWithoutActiveTurn?: boolean;
     };
 
 export interface RendererGitGraph extends HudGitGraphResponse {

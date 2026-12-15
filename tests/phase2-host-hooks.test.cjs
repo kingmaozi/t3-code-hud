@@ -399,18 +399,18 @@ test("src/rust-daemon-bridge.cjs createRustHostBackend maps host RPCs, tunnels _
   assert.equal(tunneled.action, "memory:status");
   assert.deepEqual(tunneled.payload, { projectRoot: "/tmp/proj" });
 
-  const graph = await host.getGitGraph("thread-42", 75, "/tmp/my-repo");
+  const graph = await host.getGitGraph("thread-42", 75, root);
   assert.equal(graph.ok, true);
   assert.equal(graph.action, "git:graph");
-  assert.deepEqual(graph.payload, { repoPath: "/tmp/my-repo", maxCommits: 75 });
+  assert.deepEqual(graph.payload, { repoPath: root, maxCommits: 75 });
 
   // P1-5: getCommitDetail must dispatch git:commitDetail with real commitSha (never git:branchDiffDetail).
-  const badSha = await host.getCommitDetail("thread-42", "not-a-sha!", "/tmp/my-repo");
+  const badSha = await host.getCommitDetail("thread-42", "not-a-sha!", root);
   assert.equal(badSha.ok, false);
-  const detail = await host.getCommitDetail("thread-42", "abc1234", "/tmp/my-repo");
+  const detail = await host.getCommitDetail("thread-42", "abc1234", root);
   assert.equal(detail.ok, true);
   assert.equal(detail.action, "git:commitDetail");
-  assert.deepEqual(detail.payload, { repoPath: "/tmp/my-repo", commitSha: "abc1234" });
+  assert.deepEqual(detail.payload, { repoPath: root, commitSha: "abc1234" });
 
   // P1-5: priceRemoteProjection uses hud:modelRates for real cost calculation; remote git routes to Rust RPCs.
   const remotePricing = await host.priceRemoteProjection({

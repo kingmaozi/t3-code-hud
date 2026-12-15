@@ -11,9 +11,8 @@
 
 use crate::embed_client::{EmbedProvider, parse_loopback_url};
 use crate::embed_presets::{
-    CURATED_EMBED_PRESETS, EMBED_TEST_PROBE_TEXT, EmbedPersistedConfig, FTS_MODEL_ID,
-    ValidatedModelId, port_from_embed_url, read_embed_config, validate_embed_model_id,
-    write_embed_config,
+    EMBED_TEST_PROBE_TEXT, EmbedPersistedConfig, FTS_MODEL_ID, ValidatedModelId,
+    port_from_embed_url, read_embed_config, validate_embed_model_id, write_embed_config_checked,
 };
 use crate::time::now_iso;
 use serde_json::{Map, Value, json};
@@ -68,6 +67,21 @@ fn extract_health_metrics(val: &Value) -> Map<String, Value> {
 /// (`ok`, `ready`, `url`, `modelId`, `dim`).
 #[must_use]
 pub fn build_embed_status(provider: &dyn EmbedProvider, hub_dir: &Path, embed_url: &str) -> Value {
+    let home = hub_dir
+        .parent()
+        .filter(|p| p.file_name().is_some_and(|name| name == ".t3"))
+        .and_then(Path::parent);
+    build_embed_status_for_home(provider, hub_dir, home.unwrap_or(hub_dir), embed_url)
+}
+
+/// Build status with the daemon's explicit home even when the hub directory is overridden.
+pub fn build_embed_status_for_home(
+    provider: &dyn EmbedProvider,
+    hub_dir: &Path,
+    home: &Path,
+    embed_url: &str,
+) -> Value {
+    let (hardware, presets) = crate::embed_presets::preset_status(home);
     let cfg = read_embed_config(hub_dir);
     let raw_health = provider.probe_health_raw().ok();
     let health = provider.health();
@@ -108,7 +122,10 @@ pub fn build_embed_status(provider: &dyn EmbedProvider, hub_dir: &Path, embed_ur
         "customModelId": cfg.custom_model_id,
         "useMirror": cfg.use_mirror,
         "dim": dim,
-        "presets": CURATED_EMBED_PRESETS,
+        "presets": presets,
+        "hardware": hardware,
+        "switching": running && cfg.mode == "mlx" && live_model.is_some() && configured_model.is_some() && live_model != configured_model,
+        "downloadJob": Value::Null,
     });
 
     if let Some(ref h) = raw_health
@@ -346,6 +363,19 @@ pub fn run_embed_switch(
     embed_url: &str,
     payload: &Value,
 ) -> Value {
+    run_embed_switch_with_fts(provider, hub_dir, home_dir, embed_url, payload, || Ok(()))
+}
+
+/// The host may supply a checked launchd transition, invoked only for validated
+/// keyword-only requests and before committing a new model selection.
+pub fn run_embed_switch_with_fts(
+    provider: &dyn EmbedProvider,
+    hub_dir: &Path,
+    home_dir: &Path,
+    embed_url: &str,
+    payload: &Value,
+    stop_fts_agent: impl FnOnce() -> t3_core::T3Result<()>,
+) -> Value {
     let Some(obj) = payload.as_object() else {
         return json!({
             "ok": false,
@@ -413,7 +443,10 @@ pub fn run_embed_switch(
         .unwrap_or(false);
 
     if let Some(m) = raw_mode
-        && !matches!(m, "mlx" | "local" | "fts5" | "fts5-only" | "keyword")
+        && !matches!(
+            m,
+            "mlx" | "local" | "fts" | "fts5" | "fts5-only" | "keyword"
+        )
     {
         return json!({
             "ok": false,
@@ -422,8 +455,9 @@ pub fn run_embed_switch(
         });
     }
 
-    let is_fts_request = raw_mode.is_some_and(|m| matches!(m, "fts5" | "fts5-only" | "keyword"))
-        || raw_model.is_some_and(|m| matches!(m, FTS_MODEL_ID | "fts5-only" | "keyword"));
+    let is_fts_request = raw_mode
+        .is_some_and(|m| matches!(m, "fts" | "fts5" | "fts5-only" | "keyword"))
+        || raw_model.is_some_and(|m| matches!(m, FTS_MODEL_ID | "fts" | "fts5-only" | "keyword"));
 
     let validated_model = if is_fts_request {
         ValidatedModelId::Fts5
@@ -475,10 +509,17 @@ pub fn run_embed_switch(
         updated_at: Some(now_iso()),
     };
 
-    if let Err(err) = write_embed_config(hub_dir, &next_cfg) {
+    let mut bootout_failed = false;
+    let persist = write_embed_config_checked(hub_dir, &next_cfg, || {
+        if next_mode == "fts5" {
+            stop_fts_agent().inspect_err(|_| bootout_failed = true)?;
+        }
+        Ok(())
+    });
+    if let Err(err) = persist {
         return json!({
             "ok": false,
-            "code": "PERSIST_FAILED",
+            "code": if bootout_failed { "EMBED_BOOTOUT_FAILED" } else { "PERSIST_FAILED" },
             "error": err.to_string(),
         });
     }
@@ -560,7 +601,7 @@ pub fn run_embed_switch(
 mod tests {
     use super::*;
     use crate::embed_client::{EmbedBatch, EmbedHealth, NoopEmbedProvider};
-    use crate::embed_presets::EMBED_CONFIG_FILENAME;
+    use crate::embed_presets::{EMBED_CONFIG_FILENAME, write_embed_config};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -648,6 +689,41 @@ mod tests {
             }
             Ok(json!({ "ok": true, "modelId": model_id }))
         }
+    }
+
+    #[test]
+    fn embed_status_preserves_unknown_config_and_reports_switch_in_progress() -> T3Result<()> {
+        let dir = TestDir::new("status")?;
+        let file = dir.0.join(EMBED_CONFIG_FILENAME);
+        fs::write(&file, r#"{"maxMemoryMb":1000,"future":{"key":true}}"#)?;
+        let mock = MockEmbedOpsProvider {
+            model_id: "old/model".into(),
+            dim: 4,
+            seen_texts: Mutex::new(Vec::new()),
+            allow_trim: false,
+            allow_switch: false,
+        };
+        let res = run_embed_switch(
+            &mock,
+            &dir.0,
+            &dir.0,
+            "offline",
+            &json!({"modelId":"new/model"}),
+        );
+        assert_eq!(res["persisted"], true);
+        let cfg: Value = serde_json::from_slice(&fs::read(&file)?)
+            .map_err(|e| T3Error::Protocol(e.to_string()))?;
+        assert_eq!(cfg["maxMemoryMb"], 1000);
+        assert_eq!(cfg["future"]["key"], true);
+        let status = build_embed_status(&mock, &dir.0, "offline");
+        assert_eq!(status["switching"], true);
+        assert!(status.get("downloadJob").is_some_and(Value::is_null));
+        assert!(status["hardware"]["totalRamGb"].is_number());
+        assert!(status["presets"][0]["recommendBadge"].is_string());
+        fs::write(&file, "malformed")?;
+        assert!(write_embed_config(&dir.0, &EmbedPersistedConfig::default()).is_err());
+        assert_eq!(fs::read_to_string(file)?, "malformed");
+        Ok(())
     }
 
     #[test]
@@ -760,6 +836,48 @@ mod tests {
         assert_eq!(fts["ok"], true);
         assert_eq!(fts["mode"], "fts5");
         assert_eq!(read_embed_config(&hub).mode, "fts5");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod installation_tests {
+    #[test]
+    fn uninstall_targets_guardian_and_owned_binaries_without_host_actions() -> std::io::Result<()> {
+        // No PATH, host environment or external commands. Both removals and launchd
+        // calls are intercepted by shell functions and reported as text only.
+        let script = include_str!("../../../../uninstall.sh");
+        let output = std::process::Command::new("/bin/bash")
+            .env_clear()
+            .env("HOME", "/test-home")
+            .env("PATH", "/nonexistent")
+            .args(["--noprofile", "--norc", "-c"])
+            .arg(format!(
+                r#"
+id() {{ echo 501; }}
+launchctl() {{ echo "launchctl $*"; }}
+rm() {{ echo "rm $*"; }}
+{script}
+"#
+            ))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let calls = String::from_utf8_lossy(&output.stdout);
+        assert!(calls.contains("launchctl bootout gui/501/com.t3hud.guardian"));
+        assert!(calls.contains("/test-home/Library/LaunchAgents/com.t3hud.guardian.plist"));
+        for name in ["t3-hub", "t3-memory-setup", "memory-setup.mjs"] {
+            assert!(calls.contains(&format!("/test-home/.t3/bin/{name}")));
+        }
+        assert!(!calls.contains("/test-home/.t3/hub/memory"));
+        let example = include_str!("../../../../src/embed-server.py")
+            .lines()
+            .nth(3)
+            .unwrap_or_default();
+        assert!(example.contains("~/.t3/") && !example.contains("/Users/"));
         Ok(())
     }
 }

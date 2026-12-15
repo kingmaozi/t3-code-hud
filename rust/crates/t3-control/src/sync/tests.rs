@@ -284,23 +284,25 @@ fn check_only_drift_detection_is_strictly_read_only() {
 }
 
 #[test]
-fn preserves_unmanaged_prose_verbatim_and_file_mode() {
+fn preserves_unmanaged_prose_verbatim_and_file_mode() -> Result<(), Box<dyn std::error::Error>> {
     let sb = Sandbox::new("preserve-verbatim");
     sb.write_default_configs();
-    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    fs::create_dir_all(sb.home.join(".codex"))?;
 
     let codex_file = sb.home.join(".codex/AGENTS.md");
     let original = format!(
         "# Custom User Top\r\nKeep exact spacing:   \r\n{ORCHESTRATOR_START}\nold orch\n{ORCHESTRATOR_END}\r\n## Middle Prose (Untouched)\r\n{GLOBAL_SUBAGENTS_START}\nold table\n{GLOBAL_SUBAGENTS_END}\r\n# Custom User Bottom\r\n"
     );
-    fs::write(&codex_file, &original).unwrap();
+    fs::write(&codex_file, &original)?;
     #[cfg(unix)]
-    fs::set_permissions(&codex_file, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(&codex_file, fs::Permissions::from_mode(0o640))?;
 
-    let report = run_sync(&sb.options()).unwrap();
+    assert!(run_sync(&sb.options()).is_err());
+    assert_eq!(fs::read_to_string(&codex_file)?, original);
+    let report = run_sync(&sb.options().with_force(true))?;
     assert!(report.ok);
 
-    let after = fs::read_to_string(&codex_file).unwrap();
+    let after = fs::read_to_string(&codex_file)?;
     assert!(after.starts_with("# Custom User Top\r\nKeep exact spacing:   \r\n"));
     assert!(after.contains(&format!(
         "{ORCHESTRATOR_END}\r\n## Middle Prose (Untouched)\r\n{GLOBAL_SUBAGENTS_START}"
@@ -313,13 +315,14 @@ fn preserves_unmanaged_prose_verbatim_and_file_mode() {
 
     #[cfg(unix)]
     {
-        let mode = fs::metadata(&codex_file).unwrap().permissions().mode() & 0o777;
+        let mode = fs::metadata(&codex_file)?.permissions().mode() & 0o777;
         assert_eq!(mode, 0o640, "existing file mode must be preserved");
     }
 
     // Second run is idempotent even with CRLF surrounding prose.
-    let report2 = run_sync(&sb.options()).unwrap();
+    let report2 = run_sync(&sb.options())?;
     assert_eq!(report2.updated_count, 0);
+    Ok(())
 }
 
 #[test]
@@ -738,3 +741,5 @@ fn swarm_on_mode_and_unmarked_legacy_stop_header_rejection() {
     let err = run_sync(&sb.options()).unwrap_err();
     assert!(matches!(err, T3Error::Protocol(_)));
 }
+
+mod custom;

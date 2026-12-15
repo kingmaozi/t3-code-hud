@@ -5,7 +5,7 @@
   let getComputedStyle = window.getComputedStyle?.bind(window) || globalThis.getComputedStyle;
 "use strict";
 (() => {
-  // hud-ui/src/renderer/ws-rpc.ts
+  // src/renderer/ws-rpc.ts
   (function installT3HudWsRpc() {
     if (typeof popoutScope !== "undefined" && popoutScope) return;
     if (window.__t3HudWsRpcState?.version === 4) return;
@@ -201,9 +201,9 @@
   var isActiveHudInstance = () => !disposed && (!window.__t3HudActiveInstanceId || window.__t3HudActiveInstanceId === hudInstanceId);
   window.__t3HudInitialized = true;
 
-  // hud-ui/src/renderer/forward.ts
+  // src/renderer/forward.ts
 
-  // hud-ui/src/renderer/router-hint.ts
+  // src/renderer/router-hint.ts
   var cachedRouter = null;
   var unsubscribeRouter = null;
   function getRouterPathname(router) {
@@ -431,7 +431,7 @@
     return null;
   }
 
-  // hud-ui/src/renderer/projection.ts
+  // src/renderer/projection.ts
   function buildProjectionPayload(p, stEnvId, uhProps) {
     const thread = p.thread && typeof p.thread === "object" ? p.thread : null;
     const modelSel = thread?.modelSelection && typeof thread.modelSelection === "object" ? thread.modelSelection : null;
@@ -1123,7 +1123,7 @@
   }
   if (typeof window !== "undefined") window.__t3HudRemoteProject = getHudRemoteProject;
 
-  // hud-ui/src/renderer/projection-fallback.ts
+  // src/renderer/projection-fallback.ts
   function fallbackModelRate(model) {
     const DEFAULT_RATE = { input: 5.4 / 1e6, output: 27 / 1e6, cacheRead: 0.54 / 1e6, cacheWrite: 5.4 / 1e6 };
     const raw = typeof model === "string" ? model.trim().toLowerCase() : "";
@@ -1558,7 +1558,7 @@
     };
   }
 
-  // hud-ui/src/renderer/backend-rpc.ts
+  // src/renderer/backend-rpc.ts
   var LANE_COLORS = ["var(--hud-fg)", "var(--hud-muted)", "#8e8e8e", "#b5b5b5", "#999999", "#666666"];
   function laneColor(lane) {
     return LANE_COLORS[Math.abs(lane) % LANE_COLORS.length] ?? "var(--hud-fg)";
@@ -1765,7 +1765,7 @@
     return res;
   };
 
-  // hud-ui/src/renderer/i18n-format.ts
+  // src/renderer/i18n-format.ts
   function formatCompactTokens(n) {
     if (n == null || !Number.isFinite(n)) return "--";
     if (n >= 1e9) return (n / 1e9).toFixed(n >= 1e10 ? 1 : 2) + "B";
@@ -2135,7 +2135,7 @@
     return hudLang === "zh" ? "en" : "zh";
   }
 
-  // hud-ui/src/renderer/styles-core.ts
+  // src/renderer/styles-core.ts
   var HUD_CSS_CORE = `
     .t3-hud-composer-spaced {
       padding-top: var(--t3-hud-composer-space, 29px) !important;
@@ -2156,6 +2156,9 @@
       --hud-border: var(--border, rgba(0, 0, 0, 0.1));
       --hud-hover: color-mix(in srgb, var(--foreground, #262626) 7%, transparent);
       --hud-shadow: 0 8px 30px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
+      --hud-glass-bg: color-mix(in srgb, var(--popover, #ffffff) 82%, transparent);
+      --hud-glass-top: rgba(255, 255, 255, 0.65);
+      --hud-glass-shadow: inset 0 1px 0 var(--hud-glass-top), 0 8px 30px rgba(0, 0, 0, 0.11), 0 1px 3px rgba(0, 0, 0, 0.06);
       --hud-emerald: #5d5d5d;
       --hud-emerald-fill: var(--hud-fg);
       --hud-blue: #5d5d5d;
@@ -2184,6 +2187,9 @@
       --hud-border: var(--border, rgba(255, 255, 255, 0.12));
       --hud-hover: color-mix(in srgb, var(--foreground, #f5f5f5) 9%, transparent);
       --hud-shadow: 0 14px 40px rgba(0, 0, 0, 0.55), 0 1px 3px rgba(0, 0, 0, 0.35);
+      --hud-glass-bg: color-mix(in srgb, var(--popover, #141414) 82%, transparent);
+      --hud-glass-top: rgba(255, 255, 255, 0.09);
+      --hud-glass-shadow: inset 0 1px 0 var(--hud-glass-top), 0 14px 40px rgba(0, 0, 0, 0.52), 0 1px 3px rgba(0, 0, 0, 0.32);
       --hud-emerald: #5d5d5d;
       --hud-blue: #5d5d5d;
       --hud-cyan: #5d5d5d;
@@ -2204,17 +2210,21 @@
       height: 25px;
       padding: 0 7px;
       border-radius: 999px;
-      background: var(--hud-bg);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
+      background: var(--hud-glass-bg);
+      backdrop-filter: blur(18px) saturate(155%);
+      -webkit-backdrop-filter: blur(18px) saturate(155%);
       border: 1px solid var(--hud-border);
-      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+      box-shadow: inset 0 1px 0 var(--hud-glass-top), 0 2px 10px rgba(0, 0, 0, 0.06);
       font-size: 11.5px;
       line-height: 1;
       user-select: none;
-      transition: opacity 0.15s ease;
+      transition: opacity 0.15s ease, transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.24s cubic-bezier(0.22, 1, 0.36, 1);
       max-width: calc(100vw - 80px);
       z-index: 30;
+    }
+    #t3-hud-topbar:hover {
+      border-color: color-mix(in srgb, var(--hud-fg) 20%, var(--hud-border));
+      box-shadow: inset 0 1px 0 var(--hud-glass-top), 0 6px 20px rgba(0, 0, 0, 0.09);
     }
     #t3-hud-header-tools, #t3-hud-context-control {
       pointer-events: auto;
@@ -2240,8 +2250,9 @@
     .t3-hud-quota-ring .quota-arc { transition: stroke-dashoffset .25s ease; }
     .t3-qcard-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
     .t3-qcard-title { font-size: 13px; font-weight: 650; color: var(--hud-fg); letter-spacing: -0.01em; }
-    .t3-qcard-badge { flex: none; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--hud-fg) 7%, transparent); color: var(--hud-muted); font-size: 10.5px; font-weight: 500; }
-    .t3-qcard-win { margin-bottom: 12px; }
+    .t3-qcard-badge { flex: none; padding: 2px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--hud-border) 78%, transparent); background: color-mix(in srgb, var(--hud-fg) 7%, transparent); box-shadow: inset 0 1px 0 var(--hud-glass-top); color: var(--hud-muted); font-size: 10.5px; font-weight: 500; animation: t3HudGlassBreath 3.2s ease-in-out infinite; }
+    .t3-qcard-win { margin-bottom: 12px; padding: 10px 11px; border-radius: 11px; border: 1px solid color-mix(in srgb, var(--hud-border) 82%, transparent); background: color-mix(in srgb, var(--hud-bg-solid) 64%, transparent); box-shadow: inset 0 1px 0 var(--hud-glass-top); transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+    .t3-qcard-win:hover { transform: translateY(-1px); border-color: color-mix(in srgb, var(--hud-fg) 18%, var(--hud-border)); }
     .t3-qcard-win:last-child { margin-bottom: 0; }
     .t3-qcard-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; }
     .t3-qcard-lbl { color: var(--hud-fg); font-weight: 500; }
@@ -2259,8 +2270,8 @@
     .t3-qcard-manual-hint { font-size: 11.5px; line-height: 1.45; color: var(--hud-muted); }
     .t3-qcard-manual-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--hud-border); }
     .t3-qcard-manual-status { font-size: 10.5px; color: var(--hud-muted); line-height: 1.3; min-width: 0; }
-    .t3-qcard-manual-btn { flex: none; padding: 3px 9px; border-radius: 6px; border: 1px solid var(--hud-border); background: color-mix(in srgb, var(--hud-fg) 6%, transparent); color: var(--hud-fg); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 0.12s ease, opacity 0.12s ease; }
-    .t3-qcard-manual-btn:hover:not(:disabled) { background: var(--hud-hover); }
+    .t3-qcard-manual-btn { flex: none; padding: 3px 9px; border-radius: 7px; border: 1px solid var(--hud-border); background: color-mix(in srgb, var(--hud-fg) 6%, transparent); box-shadow: inset 0 1px 0 var(--hud-glass-top); color: var(--hud-fg); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: background 0.16s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.16s cubic-bezier(0.22, 1, 0.36, 1), transform 0.18s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.12s ease; }
+    .t3-qcard-manual-btn:hover:not(:disabled) { background: var(--hud-hover); border-color: color-mix(in srgb, var(--hud-fg) 22%, var(--hud-border)); transform: translateY(-0.5px); }
     .t3-qcard-manual-btn:focus-visible { outline: 2px solid var(--hud-fg); outline-offset: 1px; }
     .t3-qcard-manual-btn:disabled { opacity: 0.52; cursor: not-allowed; }
     .t3-qcard-manual-btn.is-primary { align-self: flex-start; padding: 5px 12px; }
@@ -2484,17 +2495,19 @@
       width: 324px;
       max-width: calc(100vw - 24px);
       padding: 10px 12px;
-      border-radius: 10px;
-      background: var(--hud-bg-solid);
+      border-radius: 14px;
+      background: var(--hud-glass-bg);
+      backdrop-filter: blur(18px) saturate(155%);
+      -webkit-backdrop-filter: blur(18px) saturate(155%);
       border: 1px solid var(--hud-border);
-      box-shadow: var(--hud-shadow);
+      box-shadow: var(--hud-glass-shadow);
       font-size: 11.5px;
       line-height: 1.5;
       opacity: 0;
       visibility: hidden;
       overflow-y: auto;
       transform: translateY(3px);
-      transition: opacity 0.12s ease, transform 0.12s ease;
+      transition: opacity 0.18s cubic-bezier(0.22, 1, 0.36, 1), transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
       z-index: 60;
     }
     #t3-hud-popover.is-context-compact {
@@ -2677,9 +2690,33 @@
       opacity: 0;
       pointer-events: none;
     }
+    @keyframes t3HudGlassBreath {
+      0%, 100% {
+        box-shadow: inset 0 1px 0 var(--hud-glass-top, rgba(255, 255, 255, 0.65)), 0 0 0 1px color-mix(in srgb, var(--hud-fg) 6%, transparent);
+      }
+      50% {
+        box-shadow: inset 0 1px 0 var(--hud-glass-top, rgba(255, 255, 255, 0.65)), 0 0 0 2.5px color-mix(in srgb, var(--hud-fg) 4%, transparent), 0 4px 14px color-mix(in srgb, var(--hud-fg) 5%, transparent);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .t3-qcard-badge {
+        animation: none !important;
+      }
+      .t3-qcard-win,
+      .t3-qcard-win:hover,
+      .t3-qcard-manual-btn,
+      .t3-qcard-manual-btn:hover,
+      .t3-commit-summary-card,
+      .t3-commit-summary-card:hover,
+      #t3-hud-topbar,
+      #t3-hud-topbar:hover {
+        transition: none !important;
+        transform: none !important;
+      }
+    }
 `;
 
-  // hud-ui/src/renderer/styles-popovers.ts
+  // src/renderer/styles-popovers.ts
   var HUD_CSS_POPOVERS = `
     .t3-git-hdr {
       display: flex;
@@ -3154,13 +3191,22 @@
     .t3-commit-summary-card {
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      padding: 8px 10px;
-      margin-bottom: 8px;
-      border-radius: 8px;
+      gap: 7px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      border-radius: 12px;
       border: 1px solid var(--hud-border);
-      background: var(--hud-bg-solid);
+      background: color-mix(in srgb, var(--hud-bg-solid) 78%, transparent);
+      backdrop-filter: blur(18px) saturate(155%);
+      -webkit-backdrop-filter: blur(18px) saturate(155%);
+      box-shadow: inset 0 1px 0 var(--hud-glass-top, rgba(255, 255, 255, 0.65)), 0 4px 16px rgba(0, 0, 0, 0.05);
       font-variant-numeric: tabular-nums;
+      transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.22s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+      animation: t3HudGlassBreath 3.2s ease-in-out infinite;
+    }
+    .t3-commit-summary-card:hover {
+      transform: translateY(-1px);
+      border-color: color-mix(in srgb, var(--hud-fg) 20%, var(--hud-border));
     }
     .t3-commit-summary-row {
       display: flex;
@@ -3271,9 +3317,16 @@
       background: rgba(251, 191, 36, 0.1);
       border-color: rgba(251, 191, 36, 0.26);
     }
+    @media (prefers-reduced-motion: reduce) {
+      .t3-commit-summary-card {
+        animation: none;
+        transition: none;
+        transform: none;
+      }
+    }
 `;
 
-  // hud-ui/src/renderer/styles-git.ts
+  // src/renderer/styles-git.ts
   var HUD_CSS_GIT = `
     .t3-insights-list {
       display: flex;
@@ -3840,7 +3893,7 @@
 
 `;
 
-  // hud-ui/src/renderer/speed-streamer.ts
+  // src/renderer/speed-streamer.ts
   function createHudTurnSpeedState(routeKey) {
     return {
       route: String(routeKey || ""),
@@ -4148,7 +4201,7 @@
     return { liveTps: sampler.liveTps, changed: sampler.liveTps !== previousRate, stalled: false };
   }
 
-  // hud-ui/src/renderer/dom-shell.ts
+  // src/renderer/dom-shell.ts
   var styleEl = document.createElement("style");
   styleEl.id = "t3-hud-styles";
   styleEl.textContent = [HUD_CSS_CORE, HUD_CSS_POPOVERS, HUD_CSS_GIT].join("\n");
@@ -4383,7 +4436,7 @@
   var lastIdleMessageId = "";
   var lastIdleTextLen = 0;
 
-  // hud-ui/src/renderer/quota-external.ts
+  // src/renderer/quota-external.ts
   var QUOTA_SNAPSHOT_TTL_MS = 30 * 6e4;
   function clearExternalQuotaPendingTimer() {
     if (externalQuotaPendingTimer) {
@@ -4791,7 +4844,7 @@
     });
   }
 
-  // hud-ui/src/renderer/layout.ts
+  // src/renderer/layout.ts
   var lastLayoutState = {
     hidden: null,
     top: "",
@@ -5185,7 +5238,7 @@
     lastLayoutState.hidden = !statsLayout;
   }
 
-  // hud-ui/src/renderer/subagent-pane-dom.ts
+  // src/renderer/subagent-pane-dom.ts
   // --- Subagent split-pane HUD (speed/cache/tok/cost + independent plan) ---
   var SUB_PLAN_LIST_CHECKS_ICON = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 7 2 2 4-4"/><path d="m3 17 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/></svg>';
   var subPaneThreadId = null;
@@ -5688,7 +5741,7 @@
     };
   }
 
-  // hud-ui/src/renderer/subagent-pane-render.ts
+  // src/renderer/subagent-pane-render.ts
   var subPaneRemoteEnv = "";
   function computeSubagentBarLayout(subShell, subSurface) {
     if (!subShell || !subSurface) return null;
@@ -6251,7 +6304,7 @@
   }
   // --- End subagent split-pane HUD ---
 
-  // hud-ui/src/renderer/window-scope.ts
+  // src/renderer/window-scope.ts
   function getHudReactRoot() {
     return typeof popoutScope !== "undefined" && popoutScope ? popoutScope.root : document.getElementById("root");
   }
@@ -6384,7 +6437,7 @@
     };
   }
 
-  // hud-ui/src/renderer/context-live.ts
+  // src/renderer/context-live.ts
   var cleanupDragListeners = null;
   (() => {
     const handle = document.getElementById("t3-git-drag-handle");
@@ -6576,7 +6629,7 @@
     return "var(--hud-fg)";
   }
 
-  // hud-ui/src/renderer/quota-compute.ts
+  // src/renderer/quota-compute.ts
   const quotaBurnSamples = new Map();
   var QUOTA_BURN_WINDOW_MS = 60 * 60 * 1e3;
   var QUOTA_BURN_MIN_SPAN_MS = 5 * 60 * 1e3;
@@ -7051,7 +7104,7 @@
     return `${formatWanTokens(used)} / ${formatWanTokens(max)}`;
   }
 
-  // hud-ui/src/renderer/update-popover.ts
+  // src/renderer/update-popover.ts
   function updateLangSwitchButtons() {
     const lbl = langSwitchLabel();
     const titleZh = t("switchLanguage");
@@ -7417,7 +7470,7 @@
     syncHudUpdateFooter();
   }
 
-  // hud-ui/src/renderer/quota-popover.ts
+  // src/renderer/quota-popover.ts
   function renderQuotaRingCardHtml(provider) {
     if (!provider) {
       return `<div class="t3-qcard-hdr"><span class="t3-qcard-title">${escapeHtml(hudLang === "zh" ? "引擎额度" : "Provider Quota")}</span></div><div style="color:var(--hud-muted);font-size:11px">${escapeHtml(hudLang === "zh" ? "暂无额度数据" : "No quota data yet")}</div>`;
@@ -7764,7 +7817,7 @@
     });
   }
 
-  // hud-ui/src/renderer/stats-render.ts
+  // src/renderer/stats-render.ts
   let lastTopbarSig = "";
   var lastTaskRuntimeSig = "";
   function renderTopbarStats(stats) {
@@ -7923,7 +7976,7 @@
     }
   }
 
-  // hud-ui/src/renderer/git-graph.ts
+  // src/renderer/git-graph.ts
   function graphLaneCount(maxLanes) {
     return Math.max(1, Math.min(64, Math.floor(Number(maxLanes) || 1)));
   }
@@ -8428,7 +8481,7 @@
     return { cwd, environmentId };
   }
 
-  // hud-ui/src/renderer/git-detail.ts
+  // src/renderer/git-detail.ts
   async function fetchRemoteGitBundle(envId, cwd, branch, options = {}) {
     if (typeof window.__t3HudRemoteRpc !== "function" || !envId || !cwd) return null;
     const self = fetchRemoteGitBundle;
@@ -9046,7 +9099,7 @@
     renderGitGraphList();
   }
 
-  // hud-ui/src/renderer/lifecycle.ts
+  // src/renderer/lifecycle.ts
   let statsInFlight = false;
   var statsRequestSeq = 0;
   async function refreshStats(routeChanged = false) {

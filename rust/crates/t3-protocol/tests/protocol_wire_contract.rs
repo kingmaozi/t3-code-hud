@@ -173,7 +173,17 @@ fn protocol_telemetry_thread_raw_wire_payload_matches_schema_and_ts() -> Result<
             "source": "native",
             "provider": "antigravity",
             "model": "gemini-4-neon",
-            "isRunning": false,
+            "isRunning": true,
+            "activeTurnIds": ["provider-turn", "native-turn"],
+            "activeTurnId": "provider-turn",
+            "runningWithoutActiveTurn": false,
+            "prevTurnRate": 0.45,
+            "prevDecodeTps": 70.5,
+            "currentTurnEstimateTps": 65.2,
+            "taskRuntime": {
+                "isRunning": true, "mainRunning": true, "activeSubagentCount": 0,
+                "startedAtMs": 10000, "completedAtMs": null, "elapsedMs": 6000
+            },
             "turnCount": 4,
             "stepCount": 9,
             "uncached": 1200,
@@ -241,6 +251,10 @@ fn protocol_telemetry_thread_raw_wire_payload_matches_schema_and_ts() -> Result<
             "provider": null,
             "model": null,
             "isRunning": false,
+            "taskRuntime": {
+                "isRunning": false, "mainRunning": false, "activeSubagentCount": 0,
+                "startedAtMs": null, "completedAtMs": null, "elapsedMs": null
+            },
             "turnCount": 0,
             "stepCount": 0,
             "uncached": 0,
@@ -277,8 +291,18 @@ fn protocol_telemetry_thread_raw_wire_payload_matches_schema_and_ts() -> Result<
         }"#,
     )
     .map_err(|e| format!("invalid raw_empty JSON fixture: {e}"))?;
-    let _: RawThreadTelemetrySnapshot = serde_json::from_value(raw_empty.clone())
+    let empty: RawThreadTelemetrySnapshot = serde_json::from_value(raw_empty.clone())
         .map_err(|e| format!("failed to deserialize empty RawThreadTelemetrySnapshot: {e}"))?;
+    assert!(empty.active_turn_ids.is_empty() && empty.active_turn_id.is_none());
+    assert!(!empty.running_without_active_turn);
+    assert_eq!(
+        (
+            empty.prev_turn_rate,
+            empty.prev_decode_tps,
+            empty.current_turn_estimate_tps
+        ),
+        (None, None, None)
+    );
     validate_schema_node(&raw_empty, resp_ref, defs, "telemetry:thread.empty")?;
 
     // Normalized HUD renderer payload must validate against HudThreadStatsResponse,

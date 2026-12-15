@@ -8,6 +8,7 @@ pub mod blocks;
 pub mod config;
 mod frontmatter;
 mod fs_cas;
+mod preflight;
 mod project_path;
 pub mod render;
 pub mod targets;
@@ -26,10 +27,10 @@ pub use blocks::{
     validate_all_managed_blocks,
 };
 pub use config::{
-    CUSTOM_DIRECTIVE_FILENAME, CUSTOM_ROUTING_SKILL_FILENAME, CustomTemplateSnapshot,
-    FallbackTarget, LEGACY_PROJECT_SUBAGENTS_DIR, LoadedSyncConfig, MAX_CUSTOM_TEMPLATE_BYTES,
-    MemoryPolicy, ORCHESTRATION_CONFIG_FILENAME, OrchestrationConfig, SUBAGENTS_FILENAME,
-    SubagentSpec, SwarmMode, legacy_project_subagents_path, load_sync_config,
+    CUSTOM_DIRECTIVE_FILENAME, CUSTOM_ROUTING_SKILL_FILENAME, CUSTOM_SUBAGENTS_TABLE_FILENAME,
+    CustomTemplateSnapshot, FallbackTarget, LEGACY_PROJECT_SUBAGENTS_DIR, LoadedSyncConfig,
+    MAX_CUSTOM_TEMPLATE_BYTES, MemoryPolicy, ORCHESTRATION_CONFIG_FILENAME, OrchestrationConfig,
+    SUBAGENTS_FILENAME, SubagentSpec, SwarmMode, legacy_project_subagents_path, load_sync_config,
     merge_effective_subagents, parse_orchestration_config_json, parse_subagents_json,
     slug_from_project_root, validate_subagent_id,
 };
@@ -37,9 +38,9 @@ pub use render::{
     HUB_AGENT_HTML_MARKER, HUB_AGENT_MARKER, KNOWN_STOP_HEADERS, LEGACY_SUBAGENT_STOP_HEADER,
     ROUTING_SKILL_MARKER, ROUTING_SKILL_NAME, SUBAGENT_STOP_HEADER, is_hub_managed_agent_content,
     is_hub_managed_skill_content, memory_instruction, normalize_custom_directive,
-    options_json_for_subagent, render_active_orchestration_mode, render_claude_agent_markdown,
-    render_orchestration_directive, render_routing_skill_markdown, render_subagents_table_block,
-    validate_custom_routing_skill, yaml_double_quoted_scalar,
+    normalize_custom_subagents_table, options_json_for_subagent, render_active_orchestration_mode,
+    render_claude_agent_markdown, render_orchestration_directive, render_routing_skill_markdown,
+    render_subagents_table_block, validate_custom_routing_skill, yaml_double_quoted_scalar,
 };
 pub use targets::{
     AgyTreeSignature, DEFAULT_GLOBAL_RULE_RELATIVE_PATHS, DiscoveredTarget, DiscoveredTargets,
@@ -69,6 +70,10 @@ pub struct SyncOptions {
     pub extra_skill_paths: Vec<PathBuf>,
     /// Pure read-only drift detection mode (`--check`); never creates or mutates files.
     pub check_only: bool,
+    /// Save consistent manual changes to missing custom templates.
+    pub adopt_custom: bool,
+    /// Explicitly overwrite manual changes to managed content.
+    pub force: bool,
 }
 
 impl SyncOptions {
@@ -82,6 +87,8 @@ impl SyncOptions {
             project_root: None,
             extra_skill_paths: Vec::new(),
             check_only: false,
+            adopt_custom: false,
+            force: false,
         }
     }
 
@@ -89,6 +96,20 @@ impl SyncOptions {
     #[must_use]
     pub const fn with_check_only(mut self, check_only: bool) -> Self {
         self.check_only = check_only;
+        self
+    }
+
+    /// Enable adoption of consistent manual changes.
+    #[must_use]
+    pub const fn with_adopt_custom(mut self, adopt: bool) -> Self {
+        self.adopt_custom = adopt;
+        self
+    }
+
+    /// Explicitly authorize replacement of handwritten managed blocks.
+    #[must_use]
+    pub const fn with_force(mut self, force: bool) -> Self {
+        self.force = force;
         self
     }
 
@@ -236,6 +257,11 @@ where
     F: FnMut(&Path, usize) -> T3Result<()>,
     G: FnMut(&Path, usize) -> T3Result<()>,
 {
+    if opts.adopt_custom && opts.force {
+        return Err(T3Error::Protocol(
+            "--adopt-custom and --force are mutually exclusive".to_owned(),
+        ));
+    }
     assert_no_symlink_path(&opts.home_dir)?;
     assert_no_symlink_path(&opts.hub_dir)?;
     let t3_userdata_dir = opts.resolved_t3_userdata_dir();
@@ -257,10 +283,6 @@ where
 
     // Phase 1: Load and strictly validate configuration & optional templates.
     let loaded = load_sync_config(&opts.hub_dir, opts.project_root.as_deref())?;
-    let directive =
-        render_orchestration_directive(&loaded.orchestration, loaded.custom_directive.text())?;
-    let active_mode_text = render_active_orchestration_mode(&directive);
-    let global_table_block = render_subagents_table_block(&loaded.global_subagents, false)?;
     let project_table_block = if loaded.has_project_config {
         Some(render_subagents_table_block(
             &loaded.project_subagents,
@@ -269,12 +291,6 @@ where
     } else {
         None
     };
-    let routing_skill_text = render_routing_skill_markdown(
-        &loaded.effective_subagents,
-        &loaded.orchestration,
-        loaded.custom_routing_skill.text(),
-    )?;
-
     let mut claude_agent_texts: BTreeMap<String, String> = BTreeMap::new();
     for item in loaded.global_subagents.iter().filter(|it| it.enabled) {
         claude_agent_texts.insert(item.id.clone(), render_claude_agent_markdown(item));
@@ -290,17 +306,21 @@ where
     };
     let discovered = discover_targets(&discovery_ctx, &loaded)?;
 
-    let mut planned: Vec<PlannedTarget> = Vec::with_capacity(discovered.targets.len());
-    for target in &discovered.targets {
-        let before = read_file_snapshot(&target.path)?;
+    let snapshots = discovered
+        .targets
+        .iter()
+        .map(|target| read_file_snapshot(&target.path))
+        .collect::<T3Result<Vec<_>>>()?;
+    let prepared = preflight::prepare(opts, &loaded, &discovered.targets, &snapshots)?;
+    let active_mode_text = render_active_orchestration_mode(&prepared.rendered.directive);
+    let mut planned = prepared.adoptions;
+    for (target, before) in discovered.targets.iter().zip(snapshots) {
         let action = plan_target_action(
             target,
             &before,
-            &directive,
+            &prepared.rendered,
             &active_mode_text,
-            &global_table_block,
             project_table_block.as_deref(),
-            &routing_skill_text,
             &claude_agent_texts,
         )?;
         if let PlannedAction::Create { ref content, .. }
@@ -319,6 +339,9 @@ where
     if opts.check_only {
         return Ok(build_check_report(&planned));
     }
+
+    // Publish state last, under the same CAS and rollback journal as adopted templates and hosts.
+    planned.push(prepared.state);
 
     // Phase 3 & 4: Transactional apply + post-commit verification with reverse rollback.
     let mut journal: Vec<JournalEntry> = Vec::new();
@@ -348,31 +371,32 @@ where
         )));
     }
 
+    results.retain(|item| item.kind != TargetKind::SyncState);
     Ok(build_write_report(results))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "preflight planner bundles pre-rendered immutable sync payloads without extra wrapper allocations"
-)]
 fn plan_target_action(
     target: &DiscoveredTarget,
     before: &FileSnapshot,
-    directive: &str,
+    rendered: &preflight::Rendered,
     active_mode_text: &str,
-    global_table_block: &str,
     project_table_block: Option<&str>,
-    routing_skill_text: &str,
     claude_agent_texts: &BTreeMap<String, String>,
 ) -> T3Result<PlannedAction> {
     match target.kind {
+        TargetKind::CustomTemplate | TargetKind::SyncState => Err(T3Error::Protocol(
+            "internal sync file discovered as a host target".to_owned(),
+        )),
         TargetKind::GlobalAgentsMd | TargetKind::HostRuleFile | TargetKind::AgyRuleFile => {
-            let after_orch =
-                compose_orchestrator_block(&before.text, Some(directive), &KNOWN_STOP_HEADERS)?
-                    .unwrap_or_else(|| before.text.clone());
+            let after_orch = compose_orchestrator_block(
+                &before.text,
+                Some(&rendered.directive),
+                &KNOWN_STOP_HEADERS,
+            )?
+            .unwrap_or_else(|| before.text.clone());
             let final_text = compose_managed_block(
                 &after_orch,
-                Some(global_table_block),
+                Some(&rendered.table),
                 GLOBAL_SUBAGENTS_START,
                 GLOBAL_SUBAGENTS_END,
             )?
@@ -398,14 +422,14 @@ fn plan_target_action(
         TargetKind::RoutingSkill => {
             if !before.exists {
                 return Ok(PlannedAction::Create {
-                    content: routing_skill_text.to_owned(),
+                    content: rendered.skill.clone(),
                     mode: DEFAULT_MARKDOWN_MODE,
                 });
             }
             if !is_hub_managed_skill_content(&before.text) {
                 return Ok(PlannedAction::SkipUnmanaged("unmanaged-user-skill"));
             }
-            Ok(plan_replace_action(before, routing_skill_text.to_owned()))
+            Ok(plan_replace_action(before, rendered.skill.clone()))
         }
         TargetKind::ClaudeAgent => {
             if target.remove_if_managed {

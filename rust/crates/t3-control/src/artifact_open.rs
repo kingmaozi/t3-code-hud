@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::Mutex;
 use t3_core::{T3Error, T3Result};
@@ -75,56 +76,14 @@ impl ArtifactOpener for SystemArtifactOpener {
         is_dir: bool,
         home_dir: &Path,
     ) -> T3Result<Vec<ArtifactAppInfo>> {
-        let mut candidates = discover_trusted_apps(home_dir);
-        let ext = target
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-
-        let preferred_default = if is_dir {
-            Some("Finder")
-        } else if matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf" | "svg"
-        ) {
-            Some("Preview")
-        } else if matches!(
-            ext.as_str(),
-            "md" | "markdown"
-                | "txt"
-                | "json"
-                | "yaml"
-                | "yml"
-                | "toml"
-                | "log"
-                | "rs"
-                | "ts"
-                | "js"
-                | "cjs"
-                | "mjs"
-                | "py"
-                | "go"
-                | "sh"
-        ) {
-            Some("TextEdit")
-        } else {
-            None
-        };
-
-        for app in &mut candidates {
-            if preferred_default.is_some_and(|pref| app.name.eq_ignore_ascii_case(pref)) {
-                app.is_default = true;
-            }
+        let _ = (target, is_dir);
+        #[cfg(target_os = "macos")]
+        if let Some(apps) = query_open_handlers(target, home_dir) {
+            return Ok(apps);
         }
-        candidates.sort_by(|a, b| {
-            b.is_default.cmp(&a.is_default).then_with(|| {
-                a.name
-                    .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
-            })
-        });
-        candidates.truncate(MAX_LISTED_APPS);
+        // Directory discovery has no evidence about the system default.
+        let mut candidates = discover_trusted_apps(home_dir);
+        rank_apps(&mut candidates);
         Ok(candidates)
     }
 
@@ -144,11 +103,112 @@ impl ArtifactOpener for SystemArtifactOpener {
         run_open_binary(&[std::ffi::OsStr::new("-R"), target.as_os_str()])
     }
 
-    fn choose_app(&self, _home_dir: &Path) -> T3Result<Option<PathBuf>> {
-        // Non-interactive daemon cannot spawn a modal AppleScript app picker safely;
-        // callers should pass an explicit `appPath` selected from `artifact:listApps`.
-        Ok(None)
+    fn choose_app(&self, home_dir: &Path) -> T3Result<Option<PathBuf>> {
+        #[cfg(target_os = "macos")]
+        {
+            let output = Command::new("/usr/bin/osascript")
+                .args(["-e", "POSIX path of (choose application as alias)"])
+                .output()?;
+            parse_app_choice(
+                output.status.success(),
+                &output.stdout,
+                &output.stderr,
+                home_dir,
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = home_dir;
+            Ok(None)
+        }
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_app_choice(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    home_dir: &Path,
+) -> T3Result<Option<PathBuf>> {
+    if !success {
+        if String::from_utf8_lossy(stderr).contains("(-128)") {
+            return Ok(None);
+        }
+        return Err(T3Error::Other("Application picker failed".into()));
+    }
+    let raw = std::str::from_utf8(stdout)
+        .map_err(|_| T3Error::Other("Invalid application path".into()))?
+        .trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    validate_allowed_app_path(raw, home_dir)
+        .map(Some)
+        .ok_or_else(|| T3Error::Other("Untrusted application path".into()))
+}
+
+fn rank_apps(apps: &mut Vec<ArtifactAppInfo>) {
+    apps.sort_by_cached_key(|app| (!app.is_default, app.name.to_ascii_lowercase()));
+    apps.truncate(MAX_LISTED_APPS);
+}
+
+#[cfg(target_os = "macos")]
+fn query_open_handlers(target: &Path, home: &Path) -> Option<Vec<ArtifactAppInfo>> {
+    // NSWorkspace queries LaunchServices. Keep the file path out of the script.
+    const SCRIPT: &str = r#"
+        ObjC.import("AppKit");
+        function run(argv) {
+            const url = $.NSURL.fileURLWithPath(argv[0]);
+            const ws = $.NSWorkspace.sharedWorkspace;
+            const preferred = ws.URLForApplicationToOpenURL(url);
+            const apps = ws.URLsForApplicationsToOpenURL(url);
+            const paths = [];
+            for (let i = 0; i < apps.count; ++i)
+                paths.push(ObjC.unwrap(apps.objectAtIndex(i).path));
+            return JSON.stringify({ paths: paths, preferred: preferred.isNil() ? null : ObjC.unwrap(preferred.path) });
+        }"#;
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", SCRIPT])
+        .arg(target)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_open_handlers(&output.stdout, home)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_open_handlers(bytes: &[u8], home: &Path) -> Option<Vec<ArtifactAppInfo>> {
+    #[derive(Deserialize)]
+    struct Handlers {
+        paths: Vec<String>,
+        preferred: Option<String>,
+    }
+    let handlers: Handlers = serde_json::from_slice(bytes).ok()?;
+    let preferred = handlers
+        .preferred
+        .as_deref()
+        .and_then(|raw| validate_allowed_app_path(raw, home));
+    let paths: BTreeSet<_> = handlers
+        .paths
+        .iter()
+        .filter_map(|raw| validate_allowed_app_path(raw, home))
+        .chain(preferred.iter().cloned())
+        .collect();
+    let mut apps: Vec<_> = paths
+        .into_iter()
+        .filter_map(|path| {
+            Some(ArtifactAppInfo {
+                is_default: Some(&path) == preferred.as_ref(),
+                name: path.file_stem()?.to_str()?.to_owned(),
+                path: path.to_str()?.to_owned(),
+            })
+        })
+        .collect();
+    rank_apps(&mut apps);
+    (!apps.is_empty()).then_some(apps)
 }
 
 fn run_open_binary(args: &[&std::ffi::OsStr]) -> T3Result<()> {
@@ -508,6 +568,43 @@ mod tests {
                 None
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn picker_and_handler_results_validate_paths_and_keep_real_default() -> T3Result<()> {
+        let dir = TempDir::new("handlers")?;
+        let root = dir.0.join("Applications");
+        let app = root.join("Zed Editor.app");
+        fs::create_dir_all(&app)?;
+        let stdout = format!("{}/\n", app.display());
+        assert_eq!(
+            parse_app_choice(true, stdout.as_bytes(), b"", &dir.0)?,
+            Some(app.clone())
+        );
+        assert_eq!(
+            parse_app_choice(false, b"", b"cancelled (-128)", &dir.0)?,
+            None
+        );
+        assert!(parse_app_choice(false, b"", b"error (-1700)", &dir.0).is_err());
+        assert!(parse_app_choice(true, b"/untrusted/Injected.app", b"", &dir.0).is_err());
+        let mut paths = vec![app.clone(), app.clone(), dir.0.join("Untrusted.app")];
+        for i in 0..25 {
+            let path = root.join(format!("A{i}.app"));
+            fs::create_dir_all(&path)?;
+            paths.push(path);
+        }
+        let bytes = serde_json::json!({"paths": paths, "preferred": app}).to_string();
+        let apps = parse_open_handlers(bytes.as_bytes(), &dir.0).unwrap_or_default();
+        assert_eq!(apps.len(), MAX_LISTED_APPS);
+        assert_eq!(apps[0].name, "Zed Editor");
+        assert!(apps[0].is_default);
+        assert!(
+            apps[1..]
+                .iter()
+                .all(|a| !a.is_default && a.name.starts_with('A'))
+        );
+        assert!(parse_open_handlers(br#"{"paths":[]}"#, &dir.0).is_none());
         Ok(())
     }
 }

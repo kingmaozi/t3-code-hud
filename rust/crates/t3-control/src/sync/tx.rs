@@ -6,7 +6,9 @@ use super::blocks::{
 };
 use super::config::LoadedSyncConfig;
 use super::fs_cas::{publish_atomic_with_cas, remove_file_with_cas};
-use super::targets::{AgyTreeSignature, TargetDiscoveryContext, discover_targets};
+use super::targets::{
+    AgyTreeSignature, HOST_SKILL_DIRS, TargetDiscoveryContext, TargetKind, discover_targets,
+};
 use super::{PlannedAction, PlannedTarget, SyncTargetResult, SyncTargetStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -79,11 +81,18 @@ where
                 write_index += 1;
 
                 let created_dirs = collect_missing_ancestor_dirs(&plan.path)?;
+                let required_root = plan.path.parent().and_then(Path::parent).filter(|root| {
+                    plan.kind == TargetKind::RoutingSkill
+                        && HOST_SKILL_DIRS
+                            .iter()
+                            .any(|rel| *root == discovery_ctx.home_dir.join(rel))
+                });
                 let published = match publish_atomic_with_cas(
                     &plan.path,
                     content.as_bytes(),
                     *mode,
                     Some(&plan.before),
+                    required_root,
                 ) {
                     Ok(snap) => snap,
                     Err(err) => {
@@ -229,14 +238,19 @@ fn verify_post_commit(
         &loaded.orchestration_config_path,
         &loaded.orchestration_config_snapshot,
     )?;
-    verify_snapshot_unchanged(
-        &loaded.custom_directive.path,
-        &loaded.custom_directive.snapshot,
-    )?;
-    verify_snapshot_unchanged(
-        &loaded.custom_routing_skill.path,
-        &loaded.custom_routing_skill.snapshot,
-    )?;
+    for template in [
+        &loaded.custom_directive,
+        &loaded.custom_subagents_table,
+        &loaded.custom_routing_skill,
+    ] {
+        // The journal above already checked the published identity of newly adopted templates.
+        if !planned
+            .iter()
+            .any(|plan| plan.kind == TargetKind::CustomTemplate && plan.path == template.path)
+        {
+            verify_snapshot_unchanged(&template.path, &template.snapshot)?;
+        }
+    }
     if let (Some(path), Some(snap)) = (
         &loaded.project_subagents_path,
         &loaded.project_subagents_snapshot,
@@ -356,6 +370,7 @@ fn rollback_single_entry(entry: &JournalEntry) -> T3Result<()> {
             entry.before.text.as_bytes(),
             restore_mode,
             Some(expected_current),
+            None,
         )?;
         Ok(())
     } else {

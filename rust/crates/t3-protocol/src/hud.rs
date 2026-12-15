@@ -76,7 +76,12 @@ pub struct HudContextUsage {
 #[serde(rename_all = "camelCase")]
 pub struct HudTaskRuntime {
     pub is_running: bool,
+    #[serde(default)]
+    pub main_running: bool,
     pub active_subagent_count: u64,
+    pub started_at_ms: Option<i64>,
+    pub completed_at_ms: Option<i64>,
+    pub elapsed_ms: Option<u64>,
 }
 
 /// Subagent summary item inside `telemetry:thread`.
@@ -173,6 +178,25 @@ pub struct RawThreadTelemetrySnapshot {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub is_running: bool,
+    /// Canonical provider turn and alternate identities for live sampling.
+    #[serde(default)]
+    pub active_turn_ids: Vec<String>,
+    #[serde(default)]
+    pub active_turn_id: Option<String>,
+    /// The session has started but no active turn has been projected yet.
+    #[serde(default)]
+    pub running_without_active_turn: bool,
+    /// Most recent completed turn's cache hit ratio for this provider.
+    #[serde(default)]
+    pub prev_turn_rate: Option<f64>,
+    /// Most recent completed turn's decode throughput for this provider.
+    #[serde(default)]
+    pub prev_decode_tps: Option<f64>,
+    /// Estimated throughput from items belonging to the running turn.
+    #[serde(default)]
+    pub current_turn_estimate_tps: Option<f64>,
+    #[serde(default)]
+    pub task_runtime: HudTaskRuntime,
     pub turn_count: u64,
     pub step_count: u64,
     pub uncached: u64,
@@ -232,6 +256,14 @@ pub struct HudThreadStatsResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_id: Option<String>,
     pub is_running: bool,
+    /// Canonical provider turn and alternate identities for live sampling.
+    #[serde(default)]
+    pub active_turn_ids: Vec<String>,
+    #[serde(default)]
+    pub active_turn_id: Option<String>,
+    /// The session has started but no active turn has been projected yet.
+    #[serde(default)]
+    pub running_without_active_turn: bool,
     pub turn_count: u64,
     pub step_count: u64,
     pub task_runtime: HudTaskRuntime,

@@ -177,3 +177,107 @@ test("remote runtime follows the current task and retains compatible ACP driver 
   assert.equal(main.taskRuntime.elapsedMs, 8000);
   assert.equal(main.taskRuntime.mainRunning, true);
 });
+
+test("local runtime preserves daemon timing and counts only unfinished running children on legacy snapshots", () => {
+  const raw = { ok: true, threadId: tid, isRunning: false, subagents: [
+    { status: " Running ", completedAt: " " }, { status: "running", completedAt: "123" },
+    { status: "running", completed_at: 100 }, { status: "completed" },
+  ] };
+  const taskRuntime = { isRunning: true, mainRunning: false, activeSubagentCount: 1,
+    startedAtMs: 10000, completedAtMs: null, elapsedMs: 9000 };
+  for (const shape of [raw, { ...raw, tokens: {}, cost: {} }]) {
+    const active = normalizeThreadStats({ ...shape, taskRuntime });
+    assert.equal(active.taskRuntime, taskRuntime);
+    assert.equal(active.isRunning, false);
+    assert.deepEqual(normalizeThreadStats(shape).taskRuntime, { ...taskRuntime, startedAtMs: null, elapsedMs: null });
+    const main = normalizeThreadStats({ ...shape, isRunning: true, subagents: [] });
+    assert.equal(main.taskRuntime.mainRunning, true);
+    assert.equal(main.taskRuntime.isRunning, true);
+    assert.equal(main.taskRuntime.activeSubagentCount, 0);
+  }
+});
+
+test("local snapshots expose active identities, previous metrics and suppress stale live values", () => {
+  assert.equal(normalizeThreadStats({ ok: true, isRunning: true }).activeTurnIds, undefined);
+  assert.deepEqual(normalizeThreadStats({ ok: true, activeTurnId: "legacy" }).activeTurnIds, ["legacy"]);
+  const raw = { ok: true, isRunning: true, activeTurnIds: ["provider", "alias"], turnCacheRate: 0.3,
+    lastCallCacheRate: 0.4, lastDecodeTps: 44, prevTurnRate: 0.2, prevDecodeTps: 35.56, currentTurnEstimateTps: 32.45 };
+  const live = normalizeThreadStats(raw);
+  assert.deepEqual(live.activeTurnIds, raw.activeTurnIds);
+  assert.equal(live.activeTurnId, "provider");
+  assert.equal(live.speed.currentTurnEstimateTps, 32.5);
+  assert.equal(live.cache.lastCallRate, 0.4);
+  for (const source of [raw, live]) {
+    const waiting = normalizeThreadStats({ ...source, runningWithoutActiveTurn: true });
+    assert.deepEqual(waiting.activeTurnIds, []);
+    assert.equal(waiting.activeTurnId, null);
+    assert.equal(waiting.lastDecodeTps, null);
+    assert.equal(waiting.currentTurnEstimateTps, null);
+    assert.equal(waiting.cache.prevTurnRate, 0.2);
+    assert.equal(waiting.speed.prevDecodeTps, 35.6);
+    for (const k of ["turnRate", "lastTurnRate", "lastCallRate"]) assert.equal(waiting.cache[k], null);
+    for (const k of ["lastDecodeTps", "currentTurnEstimateTps"]) assert.equal(waiting.speed[k], null);
+  }
+});
+
+test("remote decode uses attributed merged waits, visible streams, per-model buckets and wall time", async t => {
+  const { host } = fixture(t);
+  const one = { id: "one", driver: "codex", model: "a", status: "completed", startedMs: 0, completedMs: 10000,
+    usage: { inputTokens: 100, cachedInputTokens: 30, outputTokens: 300, reasoningTokens: 60 } };
+  const two = { ...one, id: "two", model: "b", startedMs: 11000, completedMs: 16000 };
+  const payload = { provider: "codex", turns: [one, two],
+    toolIntervals: [[3000, 5000, "one"], [-200, 4000, "one", "codex"], [5000, 10000, "one", "muse"], [0, 20000, "foreign"], [11000, 12000, "two"]] };
+  const result = await host.priceRemoteProjection(payload);
+  assert.equal(result.speed.tokPerSec, 66.7);
+  assert.equal(result.speed.e2eTokPerSec, 40);
+  assert.equal(result.speed.lastDecodeTps, 75);
+  assert.equal(result.speed.durationSec, 4);
+  assert.deepEqual(result.speed.byModel, { a: 60, b: 75 });
+  assert.equal(result.cache.lastCallRate, null);
+  two.streamDecode = { streamSec: 2, visFraction: 0.5 };
+  const pure = await host.priceRemoteProjection(payload);
+  assert.deepEqual(pure.speed.byModel, { b: 60 });
+  assert.equal(pure.speed.durationSec, 2);
+  assert.equal(pure.speed.tokPerSec, 60);
+  assert.equal(pure.speed.prevDecodeTps, 60);
+  assert.equal(pure.speed.e2eTokPerSec, 40);
+  const waiting = await host.priceRemoteProjection({ ...payload, isRunning: true });
+  assert.equal(waiting.runningWithoutActiveTurn, true);
+  assert.equal(waiting.cache.turnRate, null);
+  assert.equal(waiting.speed.lastDecodeTps, null);
+  assert.equal(waiting.speed.prevDecodeTps, 60);
+  assert.equal(waiting.cache.prevTurnRate, 0.3);
+  const live = { id: "turn", providerTurnId: "provider", nativeTurnId: "native", driver: "codex", startedMs: 20000,
+    lastItemMs: 24000, itemOutputTokens: 90, status: "starting", usage: { usageStatus: "unavailable" } };
+  payload.turns.push(live);
+  payload.toolIntervals.push([21000, 22000, "provider", "codex"]);
+  const active = await host.priceRemoteProjection({ ...payload, isRunning: true });
+  assert.deepEqual(active.activeTurnIds, ["turn", "provider", "native"]);
+  assert.equal(active.activeTurnId, "turn");
+  assert.equal(active.runningWithoutActiveTurn, false);
+  assert.equal(active.speed.currentTurnEstimateTps, 30);
+  assert.equal(active.speed.lastDecodeTps, null);
+  assert.equal(active.speed.prevDecodeTps, 60);
+  assert.equal(active.cache.turnRate, null);
+  assert.equal(active.cache.prevTurnRate, 0.3);
+  live.itemEstimateTps = 123;
+  assert.equal((await host.priceRemoteProjection({ ...payload, isRunning: true })).speed.currentTurnEstimateTps, 123);
+  const switched = await host.priceRemoteProjection({ ...payload, isRunning: true, provider: "muse" });
+  assert.equal(switched.speed.prevDecodeTps, null);
+  assert.equal(switched.speed.currentTurnEstimateTps, null);
+  assert.equal(switched.cache.prevTurnRate, null);
+  assert.deepEqual(switched.activeTurnIds, []);
+});
+
+test("remote AGY context removes cached overlap and uses reported, catalog, then estimated limits", async t => {
+  const { host, root } = fixture(t);
+  const projection = { provider: "antigravity", model: "neon-high", contextUsage: { usedTokens: 1400 },
+    turns: [{ driver: "antigravity", usage: { inputTokens: 1400, cachedInputTokens: 400, outputTokens: 30 } }] };
+  const base = await host.priceRemoteProjection(projection);
+  assert.equal(base.cache.turnRate, 0.4);
+  assert.deepEqual(base.context, { used: 1000, max: 1048576, maxSource: "estimated" });
+  fs.writeFileSync(path.join(root, "usage-model-rates.json"), JSON.stringify({ document: { "gemini/neon": { context_window: 55555 } } }));
+  assert.deepEqual((await host.priceRemoteProjection(projection)).context, { used: 1000, max: 55555, maxSource: "local-catalog" });
+  projection.contextUsage = { usedTokens: 10000, maxTokens: 88888 };
+  assert.deepEqual((await host.priceRemoteProjection(projection)).context, { used: 1030, max: 88888, maxSource: "reported" });
+});

@@ -1,3 +1,6 @@
+#[path = "mirror.rs"]
+mod mirror;
+
 use std::fs;
 use std::path::Path;
 
@@ -24,13 +27,17 @@ use super::types::{
 #[derive(Debug, Clone)]
 pub struct TaskBoard {
     config: TaskBoardConfig,
+    mirrors: std::sync::Arc<mirror::MirrorQueue>,
 }
 
 impl TaskBoard {
     /// Creates a new [`TaskBoard`] from the given configuration.
     #[must_use]
     pub fn new(config: TaskBoardConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            mirrors: Default::default(),
+        }
     }
 
     /// Returns a reference to the board configuration.
@@ -270,7 +277,13 @@ impl TaskBoard {
         };
         let plans = self.list_hub_plans(&guard)?;
         let matched = Self::match_hub_plans(&plans, thread_id, project_root);
-        Ok(Self::build_hub_candidate(&matched, thread_id, project_root))
+        let candidate = Self::build_hub_candidate(&matched, thread_id, project_root);
+        if let (Some(tid), Some(root), Some(plan)) = (thread_id, project_root, &candidate)
+            && plan.freshness_score().is_some()
+        {
+            self.queue_mirror(tid, root, None);
+        }
+        Ok(candidate)
     }
 
     fn open_t3_db_readonly(&self) -> Option<Connection> {

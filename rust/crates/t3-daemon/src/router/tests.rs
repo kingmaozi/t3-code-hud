@@ -586,3 +586,171 @@ fn scoped_rpc_matches_only_the_bound_thread_and_project() -> T3Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn local_draft_board_get_accepts_direct_root_only_after_validation() -> T3Result<()> {
+    let dir = TestDir::new("draft")?;
+    let (router, _) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let project = dir.0.join("project");
+    fs::create_dir(&project)?;
+    fs::write(dir.0.join("environment-id"), "local")?;
+    router.task_board.board_update(&serde_json::from_value(json!({
+        "threadId":"__NEW__", "projectRoot":project, "steps":[{"text":"draft step","status":"pending"}]
+    })).map_err(|e| t3_core::T3Error::Protocol(e.to_string()))?)?;
+    let mut payload = json!({"threadId":"__NEW__","projectRoot":project,"strictThreadMatch":true});
+    for id in [None, Some("local"), Some("")] {
+        if let Some(env) = id {
+            payload["environmentId"] = json!(env);
+        }
+        let snapshot = router.dispatch("board:get", payload.clone(), false);
+        assert_eq!(snapshot["steps"][0]["text"], "draft step", "{snapshot}");
+        assert_eq!(snapshot["threadId"], "__NEW__");
+    }
+    payload["environmentId"] = json!("remote");
+    let remote = router.dispatch("board:get", payload.clone(), false);
+    assert_eq!(remote["isRemote"], true);
+    payload["environmentId"] = json!("local");
+    for invalid in [
+        json!("/"),
+        json!(dir.0),
+        json!(project.join("..")),
+        json!("relative"),
+        Value::Null,
+    ] {
+        payload["projectRoot"] = invalid;
+        assert_eq!(
+            router.dispatch("board:get", payload.clone(), false)["ok"],
+            false
+        );
+    }
+    #[cfg(unix)]
+    {
+        let linked = dir.0.join("linked");
+        std::os::unix::fs::symlink(&project, &linked)?;
+        payload["projectRoot"] = json!(linked);
+        assert_eq!(router.dispatch("board:get", payload, false)["ok"], false);
+    }
+    Ok(())
+}
+
+#[test]
+fn config_set_synchronizes_telemetry_profile_and_rejects_invalid_patch() -> T3Result<()> {
+    let dir = TestDir::new("telemetry-profile")?;
+    let (router, _) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let file = dir.0.join(".zshrc");
+    fs::write(&file, "# my profile\n")?;
+    let invalid = router.dispatch(
+        "config:set",
+        json!({"disableOfficialTelemetry":true,"userLang":7}),
+        false,
+    );
+    assert_eq!(invalid["ok"], false);
+    assert_eq!(fs::read_to_string(&file)?, "# my profile\n");
+    for disabled in [true, false] {
+        let response = router.dispatch(
+            "config:set",
+            json!({"disableOfficialTelemetry":disabled,"userLang":"en"}),
+            false,
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["disableOfficialTelemetry"], disabled);
+        assert_eq!(
+            response["config"]["syncShellProfileTelemetryOptOut"],
+            disabled
+        );
+        assert_eq!(response["userLang"], "en");
+        let contents = fs::read_to_string(&file)?;
+        assert!(contents.contains("# my profile"));
+        assert_eq!(
+            contents.contains("t3-hub official-telemetry-opt-out"),
+            disabled
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_apply_restores_valid_journal_before_unavailable_runtime() -> T3Result<()> {
+    let dir = TestDir::new("journal-recovery")?;
+    let (router, _) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let plugin = dir.0.join("hud-plugin");
+    let backup = plugin.join("backups/hud-update-backup01");
+    fs::create_dir_all(&backup)?;
+    fs::create_dir_all(plugin.join("run"))?;
+    let journal = plugin.join("run/hud-update-pending.json");
+    let before = br#"{"version":"1.0.0"}"#;
+    fs::write(backup.join("hud-release.json"), before)?;
+    fs::write(plugin.join("hud-release.json"), "interrupted")?;
+    fs::write(
+        &journal,
+        json!({
+            "backup":"hud-update-backup01", "version":"1.0.0",
+            "files":{"hud-release.json":{"hash":t3_core::sha256_hex(before),"mode":384},
+                "hud-release.cjs":null,"renderer-base.js":null,"renderer-ui.js":null,
+                "hub-bridge.cjs":null,"rust-daemon-bridge.cjs":null}
+        })
+        .to_string(),
+    )?;
+    let auto = router.dispatch(
+        "hub:update:apply",
+        json!({"expectedVersion":"1.0.1","auto":true}),
+        false,
+    );
+    assert_eq!(auto["code"], "HUD_UNAVAILABLE");
+    assert_eq!(
+        fs::read_to_string(plugin.join("hud-release.json"))?,
+        "interrupted"
+    );
+    let res = router.dispatch(
+        "hub:update:apply",
+        json!({"expectedVersion":"1.0.1"}),
+        false,
+    );
+    assert_eq!(res["code"], "UPDATE_ROLLBACK_FAILED", "{res}");
+    assert_eq!(fs::read(plugin.join("hud-release.json"))?, before);
+    // Missing runtime cannot confirm reload, so another recovery remains possible.
+    assert!(journal.is_file());
+    Ok(())
+}
+
+#[test]
+fn provider_resources_read_both_xdg_homes() -> T3Result<()> {
+    // Isolate process environment from other test threads and the user's profiles.
+    if std::env::var_os("T3_TEST_XDG_CHILD").is_none() {
+        let dir = TestDir::new("xdg-env")?;
+        let config = dir.0.join("custom-config");
+        let data = dir.0.join("custom-data");
+        for (base, name) in [(&config, "xdg-config-skill"), (&data, "xdg-data-skill")] {
+            let skill = base.join("devin/skills").join(name);
+            fs::create_dir_all(&skill)?;
+            fs::write(skill.join("SKILL.md"), "test fixture")?;
+        }
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "router::tests::provider_resources_read_both_xdg_homes",
+            ])
+            .env("T3_TEST_XDG_CHILD", "yes")
+            .env("XDG_CONFIG_HOME", config)
+            .env("XDG_DATA_HOME", data)
+            .output()?;
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+        return Ok(());
+    }
+    let dir = TestDir::new("xdg-home")?;
+    let (router, _) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let response = router.dispatch("providerResources:list", json!({}), false);
+    let skills = response["providers"]
+        .as_array()
+        .and_then(|providers| providers.iter().find(|p| p["id"] == "devin"))
+        .and_then(|devin| devin["skills"].as_array())
+        .ok_or_else(|| t3_core::T3Error::Other("missing devin skills".into()))?;
+    for id in ["xdg-config-skill", "xdg-data-skill"] {
+        assert!(skills.iter().any(|skill| skill["id"] == id));
+    }
+    Ok(())
+}

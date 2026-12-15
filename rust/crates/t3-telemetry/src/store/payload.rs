@@ -15,35 +15,35 @@ pub(super) fn adjust_agy_input_tokens(raw_input: u64, cached_read: u64, driver: 
 }
 
 pub(super) fn latest_provider_turn_cache_rate(
-    turn_rows: &[ProviderTurnRow],
-    provider_thread_driver_by_id: &HashMap<String, String>,
-    fallback_driver: Option<&str>,
+    payloads: &[Value],
+    driver: Option<&str>,
 ) -> Option<f64> {
-    for tr in turn_rows.iter().rev() {
-        let Some(p) = parse_json_opt(tr.payload_json.as_deref()) else {
-            continue;
-        };
-        let Some(u) = p.get("turnTokenUsage").and_then(Value::as_object) else {
-            continue;
-        };
-        if u.get("usageStatus").and_then(Value::as_str) == Some("unavailable") {
-            continue;
-        }
-        let Some(raw_inp) = u.get("inputTokens").and_then(val_finite_nonneg_u64) else {
-            continue;
-        };
-        let Some(cr) = u.get("cachedInputTokens").and_then(val_finite_nonneg_u64) else {
-            continue;
-        };
-        let drv = resolve_turn_driver(&p, provider_thread_driver_by_id)
-            .or_else(|| fallback_driver.map(str::to_owned))
-            .unwrap_or_default();
-        let inp = adjust_agy_input_tokens(raw_inp, cr, &drv);
-        if inp > 0 {
-            return Some((cr.min(inp) as f64) / (inp as f64));
-        }
+    turn_cache_rate(payloads.last()?, driver)
+}
+
+pub(super) fn turn_driver(
+    row: &ProviderTurnRow,
+    p: &Value,
+    drivers: &HashMap<String, String>,
+) -> Option<String> {
+    resolve_turn_driver(p, drivers)
+        .or_else(|| row.driver.clone())
+        .or_else(|| {
+            drivers
+                .get(extract_turn_provider_thread_id(row, Some(p))?)
+                .cloned()
+        })
+}
+
+pub(super) fn turn_cache_rate(p: &Value, driver: Option<&str>) -> Option<f64> {
+    let usage = p.get("turnTokenUsage")?;
+    if usage.get("usageStatus").and_then(Value::as_str) == Some("unavailable") {
+        return None;
     }
-    None
+    let input = val_finite_nonneg_u64(usage.get("inputTokens")?)?;
+    let cached = val_finite_nonneg_u64(usage.get("cachedInputTokens")?)?;
+    let adjusted = adjust_agy_input_tokens(input, cached, driver.unwrap_or_default());
+    (adjusted > 0).then(|| cached.min(adjusted) as f64 / adjusted as f64)
 }
 
 pub(super) fn resolve_context_max(
@@ -332,16 +332,16 @@ pub(super) fn is_turn_active(row: &ProviderTurnRow, payload: Option<&Value>) -> 
         .to_lowercase();
     if !matches!(
         st.as_str(),
-        "running" | "pending" | "starting" | "in_progress"
+        "running" | "pending" | "starting" | "in_progress" | "waiting"
     ) {
         return false;
     }
-    let completed = row.completed_at.as_deref().or_else(|| {
-        payload
-            .and_then(|p| p.get("completedAt").or_else(|| p.get("completed_at")))
-            .and_then(Value::as_str)
-    });
-    completed.is_none_or(|c| c.trim().is_empty())
+    let completed = payload.and_then(|p| p.get("completedAt").or_else(|| p.get("completed_at")));
+    row.completed_at
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+        && completed
+            .is_none_or(|v| !v.is_number() && v.as_str().is_none_or(|s| s.trim().is_empty()))
 }
 
 pub(super) fn extract_muse_subagent_uuid(subagent_id: &str) -> Option<String> {

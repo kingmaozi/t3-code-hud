@@ -163,6 +163,9 @@ pub struct AgyProbeOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgyQuotaResponse {
+    /// A manual probe is still refreshing the persisted cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<bool>,
     /// Always `true`.
     pub ok: bool,
     /// Whether at least one AGY provider has cached/probed usage limits.

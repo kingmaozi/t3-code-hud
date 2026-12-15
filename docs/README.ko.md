@@ -48,7 +48,7 @@
 
 ## 업그레이드 (Apple Silicon)
 
-v1.5.2 전체 업그레이드 패키지의 SHA-256을 확인하세요. 작업이 끝나면 T3를 닫고 압축을 푼 디렉터리에서 실행하세요. 이전 버전으로 복원하려면 같은 위치에서 `node scripts/upgrade-hud.cjs --rollback`을 실행하세요.
+v1.5.3 전체 업그레이드 패키지의 SHA-256을 확인하세요. 작업이 끝나면 T3를 닫고 압축을 푼 디렉터리에서 실행하세요. 이전 버전으로 복원하려면 같은 위치에서 `node scripts/upgrade-hud.cjs --rollback`을 실행하세요.
 
 ```bash
 node scripts/upgrade-hud.cjs --check
@@ -58,7 +58,7 @@ node scripts/upgrade-hud.cjs --apply
 또는 클론 후 설치:
 
 ```bash
-git clone --branch v1.5.2 https://github.com/kingmaozi/t3-code-hud.git
+git clone --branch v1.5.3 https://github.com/kingmaozi/t3-code-hud.git
 cd t3-code-hud
 cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli
 ./install.sh

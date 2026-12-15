@@ -16,7 +16,6 @@ use crate::anti_pollution::{
 use crate::time::{now_epoch_ms, parse_iso_to_epoch_ms};
 use serde_json::Value;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use t3_core::{T3Result, VerifiedProjectIdentity, contains_secret};
 use t3_protocol::memory::{
     CeilingStatus, HealthResponse, MemoryModule, MemoryScope, ModuleCounts, OverviewResponse,
@@ -261,7 +260,34 @@ impl MemoryVault {
             .unwrap_or_else(|| self.default_embed_model_id.clone());
         let active_dim = health.dim;
 
-        let (total_memories, synced_vectors) = {
+        let (stats, _) = self.model_vector_stats(bound, active_model_id, active_dim)?;
+        Ok(VectorStatsResponse {
+            ok: true,
+            vector_stats: Some(stats),
+            error: None,
+        })
+    }
+
+    /// Count visible, synchronized and stale vectors against the model reported
+    /// by this status probe, without probing the service a second time.
+    pub fn embed_vector_stats(
+        &self,
+        root: &str,
+        slug: Option<&str>,
+        model: &str,
+        dim: Option<usize>,
+    ) -> T3Result<(VectorStats, u64)> {
+        let bound = self.resolve_bound_project(Some(root), slug)?;
+        self.model_vector_stats(&bound, model.to_owned(), dim)
+    }
+
+    fn model_vector_stats(
+        &self,
+        bound: &BoundProject,
+        active_model_id: String,
+        active_dim: Option<usize>,
+    ) -> T3Result<(VectorStats, u64)> {
+        let (total_memories, synced_vectors, stale) = {
             let db = self.lock_db()?;
             let owners = assert_project_rows_bound(
                 db.conn(),
@@ -270,7 +296,7 @@ impl MemoryVault {
                 &bound.canonical_root,
             )?;
             if owners.is_empty() {
-                (0u64, 0u64)
+                (0u64, 0u64, 0u64)
             } else {
                 let total =
                     count_visible_memories(db.conn(), &bound.slug, &bound.worktree_id, &owners)?;
@@ -282,20 +308,27 @@ impl MemoryVault {
                     Some(&active_model_id),
                     active_dim,
                 )?;
-                (total, synced)
+                let all = count_visible_vectors(
+                    db.conn(),
+                    &bound.slug,
+                    &bound.worktree_id,
+                    &owners,
+                    None,
+                    None,
+                )?;
+                (total, synced, all.saturating_sub(synced))
             }
         };
 
-        Ok(VectorStatsResponse {
-            ok: true,
-            vector_stats: Some(VectorStats {
+        Ok((
+            VectorStats {
                 total_memories,
                 synced_vectors,
                 active_model_id,
-                reindexing: self.reindexing.load(Ordering::SeqCst),
-            }),
-            error: None,
-        })
+                reindexing: self.reindexing.try_lock().is_err(),
+            },
+            stale,
+        ))
     }
 
     /// Builds a compact `<= 450`-character project micro-index for hook injection.

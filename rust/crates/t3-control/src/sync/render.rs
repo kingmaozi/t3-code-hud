@@ -3,8 +3,7 @@
 
 use super::blocks::{
     GLOBAL_SUBAGENTS_END, GLOBAL_SUBAGENTS_START, ORCHESTRATOR_END, ORCHESTRATOR_START,
-    PROJECT_SUBAGENTS_END, PROJECT_SUBAGENTS_START, RESERVED_ROLE_MARKERS,
-    validate_all_managed_blocks,
+    PROJECT_SUBAGENTS_END, PROJECT_SUBAGENTS_START, validate_all_managed_blocks,
 };
 use super::config::{MemoryPolicy, OrchestrationConfig, SubagentSpec, SwarmMode};
 use super::frontmatter::{FrontmatterValue, extract_frontmatter, parse_ownership_frontmatter};
@@ -139,42 +138,46 @@ fn format_table_summary(item: &SubagentSpec) -> String {
 
 /// Validates and normalizes an optional `orchestrator-directive.custom.md` template.
 pub fn normalize_custom_directive(raw_text: &str) -> T3Result<String> {
-    let normalized = raw_text.replace("\r\n", "\n");
+    normalize_custom_block(
+        raw_text,
+        ORCHESTRATOR_START,
+        ORCHESTRATOR_END,
+        "orchestrator directive",
+    )
+}
+
+/// Accept a bare Markdown body or one complete block, never surrounding prose or nested markers.
+pub fn normalize_custom_subagents_table(raw_text: &str) -> T3Result<String> {
+    normalize_custom_block(
+        raw_text,
+        GLOBAL_SUBAGENTS_START,
+        GLOBAL_SUBAGENTS_END,
+        "subagents table",
+    )
+}
+
+fn normalize_custom_block(raw: &str, start: &str, end: &str, label: &str) -> T3Result<String> {
+    let normalized = raw.replace("\r\n", "\n");
     let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return Err(T3Error::Protocol(
-            "custom orchestrator directive template must not be empty".to_owned(),
-        ));
-    }
-    for marker in RESERVED_ROLE_MARKERS {
-        if trimmed.contains(marker) {
+    let wrapped = match super::blocks::marked_span(trimmed, start, end)? {
+        Some(span) if span == trimmed => span.to_owned(),
+        Some(_) => {
             return Err(T3Error::Protocol(format!(
-                "custom orchestrator directive template must not contain reserved marker: {marker}"
+                "custom {label} markers contain outer prose"
             )));
         }
-    }
-
-    let s_idx = trimmed.find(ORCHESTRATOR_START);
-    let e_idx = trimmed.find(ORCHESTRATOR_END);
-    let wrapped = match (s_idx, e_idx) {
-        (None, None) => format!("{ORCHESTRATOR_START}\n{trimmed}\n{ORCHESTRATOR_END}\n"),
-        (Some(0), Some(e))
-            if e + ORCHESTRATOR_END.len() == trimmed.len()
-                && !trimmed[ORCHESTRATOR_START.len()..].contains(ORCHESTRATOR_START)
-                && !trimmed[e + ORCHESTRATOR_END.len()..].contains(ORCHESTRATOR_END) =>
-        {
-            format!("{trimmed}\n")
-        }
-        _ => {
-            return Err(T3Error::Protocol(
-                "custom orchestrator directive markers are incomplete or contain outer prose"
-                    .to_owned(),
-            ));
-        }
+        None => format!("{start}\n{trimmed}\n{end}"),
     };
-
     validate_all_managed_blocks(&wrapped)?;
-    Ok(wrapped)
+    if wrapped[start.len()..wrapped.len() - end.len()]
+        .trim()
+        .is_empty()
+    {
+        return Err(T3Error::Protocol(format!(
+            "custom {label} template must not be empty"
+        )));
+    }
+    Ok(format!("{wrapped}\n"))
 }
 
 /// Renders the Hub-managed orchestration directive block (`T3_HUB_ORCHESTRATOR_START/END`).

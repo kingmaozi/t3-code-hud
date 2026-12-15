@@ -25,6 +25,7 @@ export interface RouterContextDeps {
   readonly clearTaskRuntime: (reposition?: boolean) => void;
   readonly renderLiveBoard: () => void;
   readonly renderChrome: () => void;
+  readonly resetArtifactDockScope: () => void;
   readonly renderTab: () => void;
   readonly pollBoard: () => Promise<boolean>;
   readonly positionConversationTools: () => void;
@@ -408,6 +409,7 @@ export function createRouterContext(rt: DrawerRuntime, deps: RouterContextDeps):
     rt.boardSignature = "";
     rt.planPillSig = "";
     rt.planPopoverSig = "";
+    deps.resetArtifactDockScope();
     deps.renderLiveBoard();
     return true;
   }
@@ -423,6 +425,7 @@ export function createRouterContext(rt: DrawerRuntime, deps: RouterContextDeps):
     rt.planPillSig = "";
     rt.planPopoverSig = "";
     if (rt.liveBoard) rt.liveBoard.innerHTML = "";
+    deps.resetArtifactDockScope();
     deps.renderLiveBoard();
     deps.emitPluginEvent("project-reset", { projectRoot: state.projectRoot });
   }

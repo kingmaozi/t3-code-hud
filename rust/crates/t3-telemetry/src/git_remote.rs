@@ -3,6 +3,7 @@
 
 use crate::git_detail::is_valid_commit_sha;
 use crate::git_graph::{GitCommit, GitRef, GitRefKind, WorkingTreeStatus, build_swimlanes};
+use crate::jsonl_tail::parse_iso8601_ms;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -71,6 +72,15 @@ fn parse_head_log(raw: Option<&str>) -> Vec<GitCommit> {
         let Some((left, msg)) = line.split_once('\t') else {
             continue;
         };
+        let Some((action, subject)) = msg.trim().split_once(':') else {
+            continue;
+        };
+        let commit =
+            action == "commit" || (action.starts_with("commit (") && action.ends_with(')'));
+        let merge = action == "merge" || action.starts_with("merge ");
+        if !(commit || merge) || subject.trim().is_empty() {
+            continue;
+        }
         let tokens: Vec<&str> = left.split_whitespace().collect();
         if tokens.len() < 4 {
             continue;
@@ -89,12 +99,7 @@ fn parse_head_log(raw: Option<&str>) -> Vec<GitCommit> {
             .take_while(|t| !t.starts_with('<'))
             .collect::<Vec<_>>()
             .join(" ");
-        let subject = msg
-            .split_once(':')
-            .map(|(_, rest)| rest.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| msg.trim())
-            .to_owned();
+        let subject = subject.trim().to_owned();
         out.push(GitCommit {
             short_hash: new_sha.chars().take(7).collect(),
             hash: new_sha,
@@ -173,7 +178,19 @@ fn normalize_remote_commit_list(val: Option<&Value>) -> Vec<GitCommit> {
             .find(|s| !s.is_empty())
             .unwrap_or("")
             .to_owned();
-        let timestamp = obj.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+        let timestamp = obj
+            .get("timestamp")
+            .and_then(Value::as_i64)
+            .filter(|ts| *ts != 0)
+            .or_else(|| {
+                ["date", "committedAt", "authoredAt", "authorDate"]
+                    .iter()
+                    .find_map(|key| {
+                        parse_iso8601_ms(obj.get(*key)?.as_str()?)
+                            .map(|ms| (ms / 1000.0).floor() as i64)
+                    })
+            })
+            .unwrap_or(0);
         let subject = obj
             .get("subject")
             .or_else(|| obj.get("message"))
@@ -239,33 +256,42 @@ fn parse_vcs_refs(val: Option<&Value>) -> Vec<(String, String, GitRefKind)> {
     out
 }
 
-fn parse_dirty_count(vcs_status: Option<&Value>) -> usize {
-    let Some(obj) = vcs_status.and_then(Value::as_object) else {
-        return 0;
-    };
+fn parse_dirty_count(vcs_status: Option<&Value>) -> Option<usize> {
+    let status = vcs_status?;
+    if let Some(n) = status.as_u64() {
+        return usize::try_from(n).ok();
+    }
+    if let Some(lines) = status.as_str() {
+        return Some(lines.lines().filter(|s| !s.trim().is_empty()).count());
+    }
+    let obj = status.as_object()?;
     let tree = obj.get("workingTree");
-    if let Some(count) = obj
-        .get("dirtyCount")
-        .and_then(Value::as_u64)
-        .or_else(|| tree?.get("dirtyCount")?.as_u64())
+    if let Some(count) = ["dirtyCount", "total", "count", "changed"]
+        .into_iter()
+        .find_map(|key| {
+            obj.get(key)
+                .and_then(Value::as_u64)
+                .or_else(|| tree?.get(key)?.as_u64())
+        })
         .and_then(|n| usize::try_from(n).ok())
     {
-        return count;
+        return Some(count);
     }
     if let Some(files) = obj
         .get("files")
         .and_then(Value::as_array)
         .or_else(|| tree?.get("files")?.as_array())
     {
-        return files.len();
+        return Some(files.len());
     }
     if let Some(entries) = obj.get("entries").and_then(Value::as_array) {
-        return entries.len();
+        return Some(entries.len());
     }
-    let staged = obj.get("staged").and_then(Value::as_u64).unwrap_or(0);
-    let modified = obj.get("modified").and_then(Value::as_u64).unwrap_or(0);
-    let untracked = obj.get("untracked").and_then(Value::as_u64).unwrap_or(0);
-    usize::try_from(staged + modified + untracked).unwrap_or(0)
+    let mut counts = ["staged", "modified", "untracked"]
+        .into_iter()
+        .filter_map(|key| obj.get(key)?.as_u64());
+    let first = counts.next()?;
+    usize::try_from(counts.try_fold(first, u64::checked_add)?).ok()
 }
 
 fn attach_remote_badges(
@@ -461,13 +487,13 @@ pub fn build_remote_git_graph(bundle: &Value) -> Value {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.to_owned());
     let current_branch = branch.clone().unwrap_or_else(|| "HEAD".to_owned());
-    let working_tree = WorkingTreeStatus {
+    let working_tree = dirty_count.map(|dirty_count| WorkingTreeStatus {
         clean: dirty_count == 0,
         total: dirty_count,
         staged: 0,
         modified: dirty_count,
         untracked: 0,
-    };
+    });
 
     json!({
         "ok": true,
@@ -541,13 +567,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reflog_ignores_non_commits_before_sha_dedup_and_keeps_unknown_status() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let log = format!(
+            "{a} {b} A <a@b> 100 +0000\tcommit (initial): first: title\n{b} {c} B <b@c> 200 +0000\tmerge topic: merge title\n{c} {a} C <c@d> 300 +0000\treset: skip\n{a} {b} D <d@e> 400 +0000\tcheckout: skip\n{b} {a} E <e@f> 500 +0000\trebase (pick): skip"
+        );
+        let graph = build_remote_git_graph(
+            &json!({"cwd":"/remote","headLog":log,"vcsStatus":{"refName":"main"}}),
+        );
+        assert_eq!(graph["commits"].as_array().map(Vec::len), Some(2));
+        assert_eq!(graph["commits"][0]["subject"], "merge title");
+        assert_eq!(graph["commits"][1]["subject"], "first: title");
+        assert_eq!(graph["workingTree"], Value::Null);
+        assert_eq!(parse_dirty_count(None), None);
+        assert_eq!(parse_dirty_count(Some(&json!({"files":[]}))), Some(0));
+        let dated = normalize_remote_commit_list(Some(
+            &json!([{"sha":a,"date":"1970-01-01T01:00:42+01:00"}]),
+        ));
+        assert_eq!(dated[0].timestamp, 42);
+    }
+
+    #[test]
     fn connect_worktree_status_and_iso_dates_without_git_files() {
         for (status, total) in [
+            (json!(0), 0),
+            (json!(" M a\n\n?? b"), 2),
+            (json!({"changed": 2}), 2),
+            (json!({"workingTree": {"total": 0}}), 0),
             (json!({"dirtyCount": 3, "files": []}), 3),
             (json!({"workingTree": {"dirtyCount": 2}}), 2),
             (json!({"workingTree": {"files": [{"path": "a"}]}}), 1),
         ] {
-            assert_eq!(parse_dirty_count(Some(&status)), total);
+            assert_eq!(parse_dirty_count(Some(&status)), Some(total));
         }
         for field in ["committedAt", "authoredAt", "authorDate"] {
             let date = "2026-12-12T10:11:12Z";
@@ -563,6 +616,7 @@ mod tests {
             assert_eq!(graph["currentBranch"], "feature");
             assert_eq!(graph["workingTree"]["total"], 4);
             assert_eq!(graph["commits"][0]["relTime"], date);
+            assert_eq!(graph["commits"][0]["timestamp"], 1797070272);
         }
     }
 

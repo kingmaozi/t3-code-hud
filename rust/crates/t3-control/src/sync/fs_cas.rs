@@ -76,6 +76,7 @@ pub(super) fn publish_atomic_with_cas(
     content: &[u8],
     mode: u32,
     expected_before: Option<&FileSnapshot>,
+    required_root: Option<&Path>,
 ) -> T3Result<FileSnapshot> {
     validate_output_size(path, content.len())?;
     let text = std::str::from_utf8(content).map_err(|err| {
@@ -86,6 +87,22 @@ pub(super) fn publish_atomic_with_cas(
     })?;
     assert_no_symlink_path(path)?;
     let (parent, leaf) = split_parent_and_leaf(path)?;
+    // An optional host's skills root must still exist at publish time. Pin it
+    // before creating the package directory so discovery cannot race mkdir.
+    let (guard, relative) = if let Some(root) = required_root {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| T3Error::PathOutsideRoot {
+                path: path.to_owned(),
+                root: root.to_owned(),
+            })?;
+        (SafePathGuard::open_existing_dir_no_follow(root)?, relative)
+    } else {
+        (
+            SafePathGuard::open_or_create_dir_no_follow(parent)?,
+            Path::new(leaf),
+        )
+    };
     let effective_mode = if mode == 0 {
         DEFAULT_MARKDOWN_MODE
     } else {
@@ -95,8 +112,8 @@ pub(super) fn publish_atomic_with_cas(
     #[cfg(unix)]
     {
         publish_atomic_unix(
-            parent,
-            leaf,
+            &guard,
+            relative,
             path,
             content,
             text,
@@ -107,7 +124,7 @@ pub(super) fn publish_atomic_with_cas(
 
     #[cfg(not(unix))]
     {
-        let _ = (text, leaf);
+        let _ = text;
         if let Some(expected) = expected_before {
             let cur = read_file_snapshot(path)?;
             if !cur.matches_cas(expected) {
@@ -117,8 +134,7 @@ pub(super) fn publish_atomic_with_cas(
                 )));
             }
         }
-        let guard = SafePathGuard::open_or_create_dir_no_follow(parent)?;
-        guard.write_atomic_private(Path::new(leaf), content, effective_mode)?;
+        guard.write_atomic_private(relative, content, effective_mode)?;
         read_file_snapshot(path)
     }
 }
@@ -162,16 +178,15 @@ pub(super) fn remove_file_with_cas(path: &Path, expected_before: &FileSnapshot) 
 
 #[cfg(unix)]
 fn publish_atomic_unix(
-    parent: &Path,
-    leaf: &OsStr,
+    guard: &SafePathGuard,
+    relative: &Path,
     display_path: &Path,
     content: &[u8],
     text: &str,
     effective_mode: u32,
     expected_before: Option<&FileSnapshot>,
 ) -> T3Result<FileSnapshot> {
-    let guard = SafePathGuard::open_or_create_dir_no_follow(parent)?;
-    let (parent_fd, leaf_os) = guard.open_parent_dirfd(Path::new(leaf), false)?;
+    let (parent_fd, leaf_os) = guard.open_parent_dirfd(relative, true)?;
     let c_leaf = c_segment(&leaf_os)?;
 
     // Fast preflight check inside the pinned dirfd before creating a temp file.

@@ -48,7 +48,7 @@
 
 ## アップグレード（Apple Silicon）
 
-v1.5.2 の完全版パッケージの SHA-256 を確認します。タスクの終了を待って T3 を閉じ、展開したディレクトリで実行してください。元に戻すには同じ場所で `node scripts/upgrade-hud.cjs --rollback` を実行します。
+v1.5.3 の完全版パッケージの SHA-256 を確認します。タスクの終了を待って T3 を閉じ、展開したディレクトリで実行してください。元に戻すには同じ場所で `node scripts/upgrade-hud.cjs --rollback` を実行します。
 
 ```bash
 node scripts/upgrade-hud.cjs --check
@@ -58,7 +58,7 @@ node scripts/upgrade-hud.cjs --apply
 またはクローンインストール：
 
 ```bash
-git clone --branch v1.5.2 https://github.com/kingmaozi/t3-code-hud.git
+git clone --branch v1.5.3 https://github.com/kingmaozi/t3-code-hud.git
 cd t3-code-hud
 cargo build --release --locked --manifest-path rust/Cargo.toml -p t3-cli
 ./install.sh

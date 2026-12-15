@@ -111,6 +111,11 @@ fn validate_single_pair(text: &str, start: &str, end: &str) -> T3Result<Option<(
     }
 }
 
+/// Returns the exact marked span, excluding surrounding user prose and line endings.
+pub(super) fn marked_span<'a>(text: &'a str, start: &str, end: &str) -> T3Result<Option<&'a str>> {
+    Ok(validate_single_pair(text, start, end)?.map(|(s, e)| &text[s..e]))
+}
+
 /// Validates every pair in [`MANAGED_BLOCK_PAIRS`] inside `text`.
 ///
 /// Rejects half-pairs, reversed markers, duplicate start/end markers, and
@@ -473,7 +478,7 @@ pub fn collect_missing_ancestor_dirs(path: &Path) -> T3Result<Vec<PathBuf>> {
 /// payloads exceeding `MAX_RULE_FILE_BYTES`, symlink segments, non-regular
 /// target leaves, and concurrent post-publish replacement.
 pub fn safe_write_atomic(path: &Path, content: &[u8], mode: u32) -> T3Result<FileSnapshot> {
-    let published = super::fs_cas::publish_atomic_with_cas(path, content, mode, None)?;
+    let published = super::fs_cas::publish_atomic_with_cas(path, content, mode, None, None)?;
     let readback = read_file_snapshot(path)?;
     if !readback.matches_cas(&published) {
         return Err(T3Error::Protocol(format!(

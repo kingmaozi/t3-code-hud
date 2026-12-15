@@ -2,7 +2,7 @@
 
 use super::helpers::{assert_project_rows_bound, embedding_text, needs_reindex};
 use super::queries::load_visible_records_ordered;
-use super::types::{BoundProject, ReindexFlagGuard, ReindexRequest, ReindexResponse};
+use super::types::{BoundProject, ReindexRequest, ReindexResponse};
 use super::{MemoryVault, REINDEX_BATCH_SIZE};
 use crate::embed_client::EmbedHealth;
 use crate::schema::{
@@ -10,7 +10,6 @@ use crate::schema::{
 };
 use crate::time::now_iso;
 use rusqlite::{OptionalExtension, params};
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 use t3_core::{T3Result, VerifiedProjectIdentity, content_hash_for};
 use t3_protocol::memory::MemoryScope;
@@ -24,7 +23,7 @@ impl MemoryVault {
     pub fn reindex_vectors(&self, req: &ReindexRequest) -> T3Result<ReindexResponse> {
         let bound =
             self.resolve_bound_project(req.project_root.as_deref(), req.project_slug.as_deref())?;
-        self.reindex_vectors_bound(&bound, req)
+        self.reindex_vectors_bound(&bound, req, false)
     }
 
     /// Reindexes vectors using a pre-verified [`VerifiedProjectIdentity`].
@@ -34,15 +33,37 @@ impl MemoryVault {
         req: &ReindexRequest,
     ) -> T3Result<ReindexResponse> {
         let bound = self.bind_from_verified_identity(identity, req.project_slug.as_deref())?;
-        self.reindex_vectors_bound(&bound, req)
+        self.reindex_vectors_bound(&bound, req, false)
+    }
+
+    /// Wait behind an in-flight reindex on the background switch worker, then
+    /// refresh service health and re-evaluate stale vectors for this identity.
+    pub fn force_model_sync(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        req: &ReindexRequest,
+    ) -> T3Result<ReindexResponse> {
+        let bound = self.bind_from_verified_identity(identity, req.project_slug.as_deref())?;
+        self.reindex_vectors_bound(&bound, req, true)
     }
 
     pub(super) fn reindex_vectors_bound(
         &self,
         bound: &BoundProject,
         req: &ReindexRequest,
+        wait_for_reindex: bool,
     ) -> T3Result<ReindexResponse> {
         self.require_writable()?;
+        let _guard = if wait_for_reindex {
+            Some(
+                self.reindexing
+                    .lock()
+                    .map_err(|_| t3_core::T3Error::Other("reindex lock poisoned".into()))?,
+            )
+        } else {
+            self.reindexing.try_lock().ok()
+        };
+        bound.identity.verify_unchanged()?;
         // Always refresh cached health on explicit reindex / model switch.
         self.invalidate_embed_health_cache();
         let raw_health = self.embed_provider.health();
@@ -65,11 +86,7 @@ impl MemoryVault {
             .unwrap_or_else(|| self.default_embed_model_id.clone());
         let active_dim = health.dim;
 
-        if self
-            .reindexing
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        if _guard.is_none() {
             return Ok(ReindexResponse {
                 ok: true,
                 queued: 0,
@@ -81,7 +98,6 @@ impl MemoryVault {
                 error: None,
             });
         }
-        let _guard = ReindexFlagGuard(&self.reindexing);
 
         struct ReindexCandidate {
             id: String,

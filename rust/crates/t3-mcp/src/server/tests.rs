@@ -165,13 +165,14 @@ impl SkillBackend for MockBackend {
     fn read_skill(
         &self,
         slug: &str,
+        relative_path: Option<&str>,
         identity: Option<&VerifiedProjectIdentity>,
     ) -> T3Result<Value> {
         self.state.borrow_mut().last_skill = Some((
             slug.to_owned(),
             identity.map(|i| i.canonical_root().to_path_buf()),
         ));
-        Ok(json!({ "slug": slug, "content": "# Skill" }))
+        Ok(json!({ "slug": slug, "content": "# Skill", "relativePath": relative_path }))
     }
 }
 

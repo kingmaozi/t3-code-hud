@@ -17,10 +17,12 @@ pub const SUBAGENTS_FILENAME: &str = "subagents.json";
 pub const ORCHESTRATION_CONFIG_FILENAME: &str = "orchestration-config.json";
 /// Optional custom orchestrator directive template filename inside `<hub_dir>`.
 pub const CUSTOM_DIRECTIVE_FILENAME: &str = "orchestrator-directive.custom.md";
+/// Optional custom global subagents table inside `<hub_dir>`.
+pub const CUSTOM_SUBAGENTS_TABLE_FILENAME: &str = "subagents-table.custom.md";
 /// Optional custom routing skill template filename inside `<hub_dir>`.
 pub const CUSTOM_ROUTING_SKILL_FILENAME: &str = "routing-skill.custom.md";
 
-/// Maximum size in bytes for custom directive / skill template files (64 KiB).
+/// Maximum size in bytes for custom template files (64 KiB).
 pub const MAX_CUSTOM_TEMPLATE_BYTES: u64 = 64 * 1024;
 /// Maximum size in bytes for JSON configuration files (2 MiB).
 pub const MAX_CONFIG_JSON_BYTES: u64 = 2 * 1024 * 1024;
@@ -214,6 +216,8 @@ pub struct LoadedSyncConfig {
     pub orchestration: OrchestrationConfig,
     /// Optional custom orchestrator directive template snapshot.
     pub custom_directive: CustomTemplateSnapshot,
+    /// Optional custom global subagents table snapshot.
+    pub custom_subagents_table: CustomTemplateSnapshot,
     /// Optional custom routing skill template snapshot.
     pub custom_routing_skill: CustomTemplateSnapshot,
     /// Path to active project subagents JSON (`<project_root>/.t3/hub/subagents.json`
@@ -703,6 +707,7 @@ pub fn load_sync_config(hub_dir: &Path, project_root: Option<&Path>) -> T3Result
     let orchestration = parse_orchestration_config_json(&orchestration_config_snapshot.text)?;
 
     let custom_directive = load_custom_template(hub_dir, CUSTOM_DIRECTIVE_FILENAME)?;
+    let custom_subagents_table = load_custom_template(hub_dir, CUSTOM_SUBAGENTS_TABLE_FILENAME)?;
     let custom_routing_skill = load_custom_template(hub_dir, CUSTOM_ROUTING_SKILL_FILENAME)?;
 
     let (
@@ -754,6 +759,7 @@ pub fn load_sync_config(hub_dir: &Path, project_root: Option<&Path>) -> T3Result
         orchestration_config_snapshot,
         orchestration,
         custom_directive,
+        custom_subagents_table,
         custom_routing_skill,
         project_subagents_path,
         project_subagents_snapshot,

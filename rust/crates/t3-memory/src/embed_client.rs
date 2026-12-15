@@ -381,6 +381,14 @@ struct RequestBudget {
     io_timeout: Duration,
 }
 
+fn switch_budget() -> RequestBudget {
+    let timeout = Duration::from_secs(60);
+    RequestBudget {
+        deadline: Instant::now() + timeout,
+        io_timeout: timeout,
+    }
+}
+
 /// Pure-Rust HTTP/1.1 Keep-Alive client restricted strictly to loopback addresses.
 pub struct LoopbackHttpEmbedClient {
     endpoint: LoopbackEndpoint,
@@ -512,7 +520,17 @@ impl LoopbackHttpEmbedClient {
         body: Option<&[u8]>,
         batch_len: usize,
     ) -> T3Result<HttpResponse> {
-        let budget = self.request_budget(batch_len);
+        self.send_with_budget(ep, method, path, body, self.request_budget(batch_len))
+    }
+
+    fn send_with_budget(
+        &self,
+        ep: &LoopbackEndpoint,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        budget: RequestBudget,
+    ) -> T3Result<HttpResponse> {
         let can_reuse_pool = ep.socket_addr == self.endpoint.socket_addr;
 
         // First attempt: reuse pooled keep-alive socket if available (within shared deadline).
@@ -1134,10 +1152,19 @@ impl EmbedProvider for LoopbackHttpEmbedClient {
         let switch_path = derive_sibling_path(&self.endpoint.embed_path, "/admin/switch-model");
         let body = serde_json::to_vec(&serde_json::json!({
             "modelId": model_id,
+            // The MLX server echoes servedName as the vector model. Keep it
+            // identical to the health ID so freshly indexed vectors stay current.
+            "servedName": model_id,
             "useMirror": use_mirror,
         }))
         .map_err(|e| T3Error::Protocol(format!("failed to encode switch request: {e}")))?;
-        let resp = self.send_http(&self.endpoint, "POST", &switch_path, Some(&body), 1)?;
+        let resp = self.send_with_budget(
+            &self.endpoint,
+            "POST",
+            &switch_path,
+            Some(&body),
+            switch_budget(),
+        )?;
         if !(200..300).contains(&resp.status) {
             return Err(T3Error::Protocol(format!(
                 "embedding switch endpoint returned HTTP {}",
@@ -1484,6 +1511,15 @@ mod tests {
             "slow-drip request took {elapsed:?}, exceeding total_timeout=120ms budget"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn hot_switch_has_separate_sixty_second_deadline() {
+        let before = Instant::now();
+        let budget = switch_budget();
+        assert_eq!(budget.io_timeout, Duration::from_secs(60));
+        assert!(budget.deadline >= before + Duration::from_secs(60));
+        assert!(budget.deadline <= Instant::now() + Duration::from_secs(60));
     }
 
     #[test]

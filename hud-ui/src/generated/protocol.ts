@@ -38,7 +38,11 @@ export interface HudContextUsage {
 
 export interface HudTaskRuntime {
   isRunning: boolean;
+  mainRunning: boolean;
   activeSubagentCount: number;
+  startedAtMs: number | null;
+  completedAtMs: number | null;
+  elapsedMs: number | null;
 }
 
 export interface HudThreadSubagentSummary {
@@ -115,6 +119,13 @@ export interface RawThreadTelemetrySnapshot {
   provider: string | null;
   model: string | null;
   isRunning: boolean;
+  activeTurnIds?: string[];
+  activeTurnId?: string | null;
+  runningWithoutActiveTurn?: boolean;
+  prevTurnRate?: number | null;
+  prevDecodeTps?: number | null;
+  currentTurnEstimateTps?: number | null;
+  taskRuntime: HudTaskRuntime;
   turnCount: number;
   stepCount: number;
   uncached: number;
@@ -166,6 +177,9 @@ export interface HudThreadStatsResponse {
   model: string | null;
   environmentId?: string | null;
   isRunning: boolean;
+  activeTurnIds?: string[];
+  activeTurnId?: string | null;
+  runningWithoutActiveTurn?: boolean;
   turnCount: number;
   stepCount: number;
   taskRuntime: HudTaskRuntime;

@@ -13,7 +13,9 @@ mod queries;
 mod readers;
 mod ro_vfs;
 mod sqlite;
+mod task_runtime;
 mod thread_agg;
+mod turn_metrics;
 mod types;
 
 #[cfg(test)]
@@ -22,9 +24,14 @@ mod tests;
 mod tests_context;
 #[cfg(test)]
 mod tests_sqlite;
+#[cfg(test)]
+mod tests_task_runtime;
+#[cfg(test)]
+mod tests_turn_metrics;
 
 pub use aggregator::TelemetryAggregator;
 pub use paths::{TelemetryPaths, is_safe_telemetry_id};
 pub use readers::{read_antigravity_conv_db, read_devin_session_db};
 pub use sqlite::open_readonly_sqlite;
+pub use t3_protocol::hud::HudTaskRuntime as TaskRuntime;
 pub use types::{ProjectSummary, SubagentSummary, ThreadTelemetrySnapshot};

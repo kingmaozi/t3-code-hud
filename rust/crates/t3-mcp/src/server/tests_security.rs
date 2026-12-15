@@ -225,6 +225,30 @@ fn dispatches_all_eight_tools_and_enforces_limits_and_scopes()
         Some(("t3-memory-vault".to_owned(), Some(root_path)))
     );
 
+    let response = server.handle_request(&call_tool_req(
+        9,
+        TOOL_SKILL_READ,
+        json!({"slug":"demo","relativePath":"docs/usage.md"}),
+    ));
+    let result = decode_tool_result(&response)?;
+    let ToolContent::Text { text } = &result.content[0];
+    assert_eq!(
+        serde_json::from_str::<Value>(text)?["relativePath"],
+        "docs/usage.md"
+    );
+    for path in [
+        json!("../x"),
+        json!("a/../x"),
+        json!("/absolute"),
+        json!(123),
+    ] {
+        let response = server.handle_request(&call_tool_req(
+            10,
+            TOOL_SKILL_READ,
+            json!({"slug":"demo","relativePath":path}),
+        ));
+        assert_eq!(decode_tool_result(&response)?.is_error, Some(true));
+    }
     Ok(())
 }
 
