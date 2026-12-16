@@ -10,61 +10,78 @@
   function disposeWsRpc() {
     releaseWsRpc?.();
   }
+  function releaseV7(proto, claim, migratedSockets) {
+    const descriptor = Object.getOwnPropertyDescriptor(proto, "removeEventListener");
+    const remove = proto.removeEventListener;
+    const observeDetach = function(...args) {
+      if (args[0] === "message" && args[2] === true) {
+        migratedSockets.push(this);
+        args[2] = { capture: true };
+      }
+      remove.apply(this, args);
+    };
+    try {
+      proto.removeEventListener = observeDetach;
+      claim()();
+    } finally {
+      if (proto.removeEventListener === observeDetach) {
+        if (descriptor) Object.defineProperty(proto, "removeEventListener", descriptor);
+        else Reflect.deleteProperty(proto, "removeEventListener");
+      }
+    }
+  }
   (function installT3HudWsRpc() {
     if (typeof popoutScope !== "undefined" && popoutScope) return;
-    const previousState = window.__t3HudWsRpcState;
-    if (previousState?.version === 7 && previousState.claim) {
-      releaseWsRpc = previousState.claim();
+    const winRec = window;
+    const outgoingState = window.__t3HudWsRpcState || winRec.__t3HudWsRpc;
+    if (outgoingState?.version === 8 && outgoingState.claim) {
+      releaseWsRpc = outgoingState.claim();
       return;
     }
-    const previousRpc = window.__t3HudRemoteRpc;
-    const previousInstalled = window.__t3HudWsRpcInstalled;
-    const previousCtor = window.WebSocket;
-    let NativeWS = previousCtor;
+    let NativeWS = typeof outgoingState?.origWebSocket === "function" ? outgoingState.origWebSocket : window.WebSocket;
     while (typeof NativeWS === "function" && Object.prototype.hasOwnProperty.call(NativeWS, "__t3HudTracked")) {
       NativeWS = NativeWS.__t3HudOriginal || Object.getPrototypeOf(NativeWS);
     }
     if (typeof NativeWS !== "function" || typeof NativeWS.prototype?.send !== "function") return;
-    const promptSubByThread = new Map();
-    const nativePromptListeners = new Set();
-    let syntheticEvent;
-    let syntheticSequence = 0;
-    let stopped = false;
-    function forget(thread) {
-      const sub = promptSubByThread.get(thread);
-      if (sub) for (const timer of sub.synthetic.values()) clearTimeout(timer);
-      promptSubByThread.delete(thread);
-    }
-    function outgoing(socket, frame) {
-      if (frame?._tag === "Request" && frame.tag === "orchestration.subscribePromptSuggestion" && frame.id != null) {
-        const thread = frame.payload?.threadId;
-        if (typeof thread === "string" && thread && (typeof frame.id === "number" || typeof frame.id === "string")) {
-          forget(thread);
-          promptSubByThread.set(thread, { socket, requestId: String(frame.id), rawRequestId: frame.id, nativeRunIds: new Set(), unackedNative: 0, synthetic: new Map() });
-        }
-      } else if (frame?._tag === "Interrupt" || frame?._tag === "Ack") {
-        for (const [thread, sub] of promptSubByThread) {
-          if (sub.socket !== socket || sub.requestId !== String(frame.requestId)) continue;
-          if (frame._tag === "Interrupt") forget(thread);
-          else if (sub.unackedNative > 0) sub.unackedNative--;
-          else if (sub.synthetic.size) {
-            const [id, timer] = sub.synthetic.entries().next().value;
-            clearTimeout(timer);
-            sub.synthetic.delete(id);
-            return false;
-          }
-          break;
-        }
+    const migratedSockets = [];
+    const migratedByEnv = [];
+    if (outgoingState?.sockets && typeof outgoingState.sockets[Symbol.iterator] === "function") {
+      try {
+        for (const s of outgoingState.sockets) if (s) migratedSockets.push(s);
+      } catch {
       }
-      return true;
     }
+    if (outgoingState?.byEnvironment) {
+      try {
+        const byEnv = outgoingState.byEnvironment;
+        const entries = typeof byEnv.entries === "function" ? byEnv.entries() : Object.entries(byEnv);
+        for (const [k, v] of entries) if (k && v) migratedByEnv.push([k, v]);
+      } catch {
+      }
+    }
+    if (outgoingState?.version === 7 && outgoingState.claim) {
+      releaseV7(NativeWS.prototype, outgoingState.claim, migratedSockets);
+    }
+    const retired = outgoingState?.version === 7 && (window.__t3HudWsRpcState || winRec.__t3HudWsRpc) === outgoingState;
+    const previousState = retired ? void 0 : window.__t3HudWsRpcState;
+    const previousRpc = retired ? void 0 : window.__t3HudRemoteRpc;
+    const previousInstalled = retired ? void 0 : window.__t3HudWsRpcInstalled;
+    const previousAlias = outgoingState?.version === 7 && winRec.__t3HudWsRpc === outgoingState ? void 0 : winRec.__t3HudWsRpc;
+    const legacyState = previousState || previousAlias;
+    const restoreCtor = retired ? NativeWS : window.WebSocket;
+    let originalSend = typeof outgoingState?.origSend === "function" ? outgoingState.origSend : NativeWS.prototype.send;
+    while (typeof originalSend === "function" && Object.prototype.hasOwnProperty.call(originalSend, "__t3HudTrackedSend")) {
+      const nextSend = originalSend.__t3HudOriginalSend;
+      if (typeof nextSend !== "function" || nextSend === originalSend) break;
+      originalSend = nextSend;
+    }
+    let stopped = false;
     const sockets = new Set();
     const detach = new WeakMap();
     const byEnvironment = new Map();
     const pending = new Map();
     const socketWaiters = new Set();
     const frameParts = new WeakMap();
-    const originalSend = NativeWS.prototype.send;
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     let sequence = 0;
     let discovery = null;
@@ -84,7 +101,7 @@
       return "RPC failure";
     }
     function receive(socket, text) {
-      if (stopped || pending.size === 0 && promptSubByThread.size === 0) {
+      if (stopped || pending.size === 0) {
         frameParts.delete(socket);
         return;
       }
@@ -107,29 +124,6 @@
         return;
       }
       for (const frame of frames) {
-        if (frame?._tag === "Chunk" || frame?._tag === "Exit") {
-          for (const [thread, sub] of promptSubByThread) {
-            if (sub.socket !== socket || sub.requestId !== String(frame.requestId)) continue;
-            if (frame._tag === "Exit") {
-              forget(thread);
-              break;
-            }
-            sub.unackedNative++;
-            if (Array.isArray(frame.values)) {
-              for (const item of frame.values) {
-                if (typeof item?.runId !== "string" || !item.runId || typeof item.text !== "string" || !item.text.trim()) continue;
-                sub.nativeRunIds.add(item.runId);
-                for (const listener of nativePromptListeners) {
-                  try {
-                    listener(thread, item.runId);
-                  } catch {
-                  }
-                }
-              }
-            }
-            break;
-          }
-        }
         if (frame?._tag !== "Exit") continue;
         const id = String(frame.requestId);
         const entry = pending.get(id);
@@ -157,10 +151,9 @@
       socket.addEventListener("open", notify, { once: true });
       const close = () => {
         socket.removeEventListener("open", notify);
-        socket.removeEventListener("message", message, true);
+        socket.removeEventListener("message", message, { capture: true });
         socket.removeEventListener("close", close);
         sockets.delete(socket);
-        for (const [thread, sub] of promptSubByThread) if (sub.socket === socket) forget(thread);
         frameParts.delete(socket);
         for (const [id, value] of byEnvironment) if (value === socket) byEnvironment.delete(id);
         for (const [id, entry] of pending) {
@@ -173,7 +166,6 @@
       };
       let incoming = null;
       const message = (event) => {
-        if (event === syntheticEvent) return;
         const data = event?.data;
         if (typeof data === "string" && !incoming) {
           receive(socket, data);
@@ -201,19 +193,10 @@
     const trackedSend = function(...args) {
       if (stopped) return originalSend.apply(this, args);
       track(this);
-      if (typeof args[0] === "string") {
-        try {
-          const parsed = JSON.parse(args[0]);
-          if (Array.isArray(parsed)) {
-            const kept = parsed.filter((frame) => outgoing(this, frame));
-            if (!kept.length && parsed.length) return;
-            if (kept.length !== parsed.length) args[0] = JSON.stringify(kept);
-          } else if (!outgoing(this, parsed)) return;
-        } catch {
-        }
-      }
       return originalSend.apply(this, args);
     };
+    trackedSend.__t3HudTrackedSend = true;
+    trackedSend.__t3HudOriginalSend = originalSend;
     NativeWS.prototype.send = trackedSend;
     const BaseWS = NativeWS;
     class T3HudTrackedWebSocket extends BaseWS {
@@ -248,9 +231,19 @@
       if (stopped) return { ok: false, error: "HUD disposed" };
       const env = String(environmentId || "");
       if (!uuid.test(env)) return { ok: false, error: "environment id missing or invalid" };
-      if (previousRpc && previousState && !byEnvironment.has(env)) {
-        const old = previousState.snapshot();
-        if (old.environments.includes(env) || old.openSockets && !sockets.size) return previousRpc(env, tag, payload, timeoutMs);
+      if (previousRpc && legacyState && !byEnvironment.has(env)) {
+        let oldEnvironments = [];
+        let oldOpenSockets = 0;
+        try {
+          const old = legacyState.snapshot();
+          oldEnvironments = old.environments || [];
+          oldOpenSockets = old.openSockets || 0;
+        } catch {
+        }
+        if (oldEnvironments.includes(env) || oldOpenSockets && !sockets.size) {
+          const delegated = await previousRpc(env, tag, payload, timeoutMs);
+          if (!(delegated && delegated.ok === false && delegated.error === "HUD disposed")) return delegated;
+        }
       }
       let socket = byEnvironment.get(env);
       if (socket?.readyState === 1) return request(socket, tag, payload, timeoutMs);
@@ -283,59 +276,52 @@
       return () => {
         if (ticket !== owner || stopped) return;
         stopped = true;
-        nativePromptListeners.clear();
-        for (const socket of sockets) detach.get(socket)?.();
+        for (const socket of Array.from(sockets)) detach.get(socket)?.();
         for (const finish of socketWaiters) finish();
-        if (window.WebSocket === trackedCtor) window.WebSocket = previousCtor;
+        if (window.WebSocket === trackedCtor) window.WebSocket = restoreCtor;
         if (BaseWS.prototype.send === trackedSend) BaseWS.prototype.send = originalSend;
-        if (window.__t3HudRemoteRpc === remoteRpc) window.__t3HudRemoteRpc = previousRpc;
+        if (window.__t3HudRemoteRpc === remoteRpc) {
+          if (previousRpc) window.__t3HudRemoteRpc = previousRpc;
+          else delete winRec.__t3HudRemoteRpc;
+        }
         if (window.__t3HudWsRpcState === state) {
-          window.__t3HudWsRpcState = previousState;
-          window.__t3HudWsRpcInstalled = previousInstalled;
+          if (previousState) window.__t3HudWsRpcState = previousState;
+          else delete winRec.__t3HudWsRpcState;
+          if (previousInstalled !== void 0) window.__t3HudWsRpcInstalled = previousInstalled;
+          else delete winRec.__t3HudWsRpcInstalled;
+        }
+        if (winRec.__t3HudWsRpc === state) {
+          if (previousAlias !== void 0) winRec.__t3HudWsRpc = previousAlias;
+          else delete winRec.__t3HudWsRpc;
         }
       };
     }
     const state = {
-      version: 7,
+      version: 8,
       claim,
-      hasPromptSubscription: (thread) => promptSubByThread.get(thread)?.socket.readyState === 1,
-      hasNativePromptSuggestion: (thread, run) => promptSubByThread.get(thread)?.nativeRunIds.has(run) === true,
-      onNativePromptSuggestion(listener) {
-        if (!stopped) nativePromptListeners.add(listener);
-        return () => nativePromptListeners.delete(listener);
-      },
-      injectPromptSuggestion(thread, runId, text) {
-        const sub = promptSubByThread.get(thread);
-        if (!sub || sub.socket.readyState !== 1 || !runId || !text.trim() || sub.nativeRunIds.has(runId) || syntheticEvent) return false;
-        const id = ++syntheticSequence;
-        const timer = setTimeout(() => sub.synthetic.delete(id), 1500);
-        sub.synthetic.set(id, timer);
-        try {
-          syntheticEvent = new MessageEvent("message", { data: JSON.stringify({
-            _tag: "Chunk",
-            requestId: sub.rawRequestId,
-            values: [{ runId, text }]
-          }) });
-          sub.socket.dispatchEvent(syntheticEvent);
-          return true;
-        } catch {
-          clearTimeout(timer);
-          sub.synthetic.delete(id);
-          return false;
-        } finally {
-          syntheticEvent = void 0;
-        }
-      },
+      origWebSocket: BaseWS,
+      origSend: originalSend,
+      sockets,
+      byEnvironment,
       snapshot: () => ({
-        version: 7,
-        openSockets: Math.max(previousState?.snapshot().openSockets || 0, [...sockets].filter((value) => value.readyState === 1).length),
-        environments: [...new Set([...previousState?.snapshot().environments || [], ...byEnvironment.keys()])]
+        version: 8,
+        openSockets: Math.max(legacyState?.snapshot?.().openSockets || 0, [...sockets].filter((value) => value.readyState === 1).length),
+        environments: [...new Set([...legacyState?.snapshot?.().environments || [], ...byEnvironment.keys()])]
       })
     };
     window.__t3HudRemoteRpc = remoteRpc;
     window.__t3HudWsRpcInstalled = true;
     window.__t3HudWsRpcState = state;
+    winRec.__t3HudWsRpc = state;
     releaseWsRpc = claim();
+    for (const s of migratedSockets) {
+      if (s.readyState !== 3) track(s);
+    }
+    for (const [envId, s] of migratedByEnv) {
+      if (!uuid.test(envId) || s.readyState === 3) continue;
+      track(s);
+      byEnvironment.set(envId, s);
+    }
   })();
   var previousDrawers;
   if (typeof window.__t3HudCleanup === "function") {
@@ -955,11 +941,17 @@
       };
     });
     const rawSubagents = Array.isArray(p.subagents) ? p.subagents : [];
+    const subagentField = (...values) => values.find((v) => typeof v === "string" && v.trim() !== "");
     const subagents = rawSubagents.map((s) => {
       const rawSubRunId = s?.runId ?? s?.run_id ?? null;
+      const selection = s?.modelSelection;
       const childThreadId = s?.childThreadId ?? s?.child_thread_id ?? s?.threadId;
       return {
         childThreadId: typeof childThreadId === "string" ? childThreadId : null,
+        driver: subagentField(s?.driver, selection?.driver),
+        provider: subagentField(s?.provider, selection?.provider),
+        providerInstanceId: subagentField(s?.providerInstanceId, s?.instanceId, selection?.providerInstanceId, selection?.instanceId),
+        model: subagentField(s?.model, s?.modelId, s?.selectedModel, selection?.model),
         runId: rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null,
         status: typeof s?.status === "string" ? s.status : null,
         startedAt: s?.startedAt ?? s?.started_at ?? null,
@@ -1726,9 +1718,9 @@
     if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.callBackend(method, ...args);
     const isHubTunnel = method === "getGitGraph" && args[0] === "__HUB_RPC__";
     const hubAction = isHubTunnel ? String(args[1] || "") : "";
-    const RPC_TIMEOUT_MS = hubAction === "promptSuggestion:predict" ? 14e3 : 8e3;
+    const RPC_TIMEOUT_MS = 8e3;
     const isMutatingBackendMethod = /^(?:set|save|update|delete|clear|write|reset|toggle)[A-Z]/.test(String(method || ""));
-    const useReadDeadline = isHubTunnel ? hubAction === "quota:external" || hubAction === "promptSuggestion:predict" || /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(hubAction) : !isMutatingBackendMethod;
+    const useReadDeadline = isHubTunnel ? hubAction === "quota:external" || /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(hubAction) : !isMutatingBackendMethod;
     const scheduleBackendTimer = typeof setTimeout === "function" ? setTimeout : null;
     const cancelBackendTimer = typeof clearTimeout === "function" ? clearTimeout : null;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -1748,7 +1740,7 @@
         try {
           return await post(overrideCfg);
         } catch (error) {
-          if (controller?.signal?.aborted || hubAction === "promptSuggestion:predict") throw error;
+          if (controller?.signal?.aborted) throw error;
         }
       }
       const bridgeFn = window.__t3HudBridge?.[method];
@@ -1775,7 +1767,7 @@
   var callRpc = (method, ...args) => callBackend(method, ...args);
   window.__t3HubRpc = async (action, payload) => {
     if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.hubRpc(action, payload);
-    const HUB_RPC_TIMEOUT_MS = action === "promptSuggestion:predict" ? 14e3 : 8e3;
+    const HUB_RPC_TIMEOUT_MS = 8e3;
     const bridge = window.__t3HubSidecarBridge;
     const normalizedPayload = payload || {};
     if (action === "hub:update:apply") {
@@ -1871,7 +1863,7 @@
       return sidecarResult;
     }
     const actionStr = String(action || "");
-    const isReadOnlyHub = Boolean(scheduleTimer) && (actionStr === "quota:external" || actionStr === "promptSuggestion:predict" || /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(actionStr));
+    const isReadOnlyHub = Boolean(scheduleTimer) && (actionStr === "quota:external" || /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(actionStr));
     const monoNow = () => {
       const ms = typeof performance === "object" && performance !== null && typeof performance.now === "function" ? performance.now() : NaN;
       return Number.isFinite(ms) ? ms : Date.now();
@@ -2316,6 +2308,10 @@
       --hud-glass-bg: color-mix(in srgb, var(--popover, #ffffff) 82%, transparent);
       --hud-glass-top: rgba(255, 255, 255, 0.65);
       --hud-glass-shadow: inset 0 1px 0 var(--hud-glass-top), 0 8px 30px rgba(0, 0, 0, 0.11), 0 1px 3px rgba(0, 0, 0, 0.06);
+      --hud-quota-glass-bg: color-mix(in srgb, var(--hud-bg-solid) 68%, transparent);
+      --hud-quota-glass-border: color-mix(in srgb, var(--hud-fg) 22%, transparent);
+      --hud-quota-glass-shadow: inset 0 1px 0 var(--hud-glass-top), 0 4px 14px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.06);
+      --hud-quota-glass-shadow-peak: inset 0 1px 0 var(--hud-glass-top), 0 0 0 1px color-mix(in srgb, var(--hud-fg) 8%, transparent), 0 8px 24px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08);
       --hud-emerald: #5d5d5d;
       --hud-emerald-fill: var(--hud-fg);
       --hud-blue: #5d5d5d;
@@ -2347,6 +2343,10 @@
       --hud-glass-bg: color-mix(in srgb, var(--popover, #141414) 82%, transparent);
       --hud-glass-top: rgba(255, 255, 255, 0.09);
       --hud-glass-shadow: inset 0 1px 0 var(--hud-glass-top), 0 14px 40px rgba(0, 0, 0, 0.52), 0 1px 3px rgba(0, 0, 0, 0.32);
+      --hud-quota-glass-bg: color-mix(in srgb, var(--hud-bg-solid) 62%, transparent);
+      --hud-quota-glass-border: color-mix(in srgb, var(--hud-fg) 26%, transparent);
+      --hud-quota-glass-shadow: inset 0 1px 0 var(--hud-glass-top), 0 4px 14px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.3);
+      --hud-quota-glass-shadow-peak: inset 0 1px 0 var(--hud-glass-top), 0 0 0 1px color-mix(in srgb, var(--hud-fg) 10%, transparent), 0 8px 24px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
       --hud-emerald: #5d5d5d;
       --hud-blue: #5d5d5d;
       --hud-cyan: #5d5d5d;
@@ -2398,13 +2398,33 @@
     #t3-hud-header-tools.is-hidden, #t3-hud-context-control.is-hidden { display: none !important; }
     #t3-hud-quota-rings { display: inline-flex; align-items: center; gap: 4px; }
     #t3-hud-quota-rings:empty { display: none; }
-    .t3-hud-quota-ring { position: relative; display: inline-flex; flex: 0 0 32px; align-items: center; justify-content: center; width: 32px; height: 32px; border: 0; padding: 0; color: var(--hud-fg); background: transparent; cursor: pointer; border-radius: 50%; }
+    .t3-hud-quota-ring { position: relative; box-sizing: border-box; display: inline-flex; flex: 0 0 32px; align-items: center; justify-content: center; width: 32px; height: 32px; border: 1px solid transparent; padding: 0; color: var(--hud-fg); background: transparent; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; cursor: pointer; border-radius: 50%; transition: background .2s ease, border-color .24s ease, box-shadow .24s ease; }
     .t3-hud-quota-ring:hover, .t3-hud-quota-ring:focus-visible, #t3-hud-context-control:hover, #t3-hud-context-control:focus-visible { background: var(--hud-hover); outline: 2px solid transparent; }
-    .t3-hud-quota-ring > svg { width: 32px; height: 32px; transform: rotate(-90deg); }
+    .t3-hud-quota-ring > svg { width: 100%; height: 100%; transform: rotate(-90deg); overflow: visible; }
     .t3-hud-provider-logo { position: absolute; display: inline-flex; align-items: center; justify-content: center; width: 12px; height: 12px; font-size: 9px; font-weight: 700; line-height: 1; }
     .t3-hud-provider-logo.is-dual { width: 15px; height: 15px; }
+    .t3-hud-quota-ring.is-triple .t3-hud-provider-logo { width: 10px; height: 10px; font-size: 8px; }
+    .t3-hud-quota-ring.is-triple .t3-hud-provider-logo.is-dual { width: 12px; height: 12px; }
     .t3-hud-provider-logo svg { width: 100%; height: 100%; }
-    .t3-hud-quota-ring .quota-arc { transition: stroke-dashoffset .25s ease; }
+    .t3-hud-quota-ring .quota-arc { transition: stroke-dashoffset .25s ease, stroke-width .24s ease; }
+    .t3-hud-quota-ring .quota-track, .t3-hud-quota-ring .quota-manual-track { transition: stroke-width .24s ease; }
+    .t3-hud-quota-ring[data-hud-quota-running="true"] {
+      background: var(--hud-quota-glass-bg);
+      border-color: var(--hud-quota-glass-border);
+      box-shadow: var(--hud-quota-glass-shadow);
+      backdrop-filter: blur(12px) saturate(170%);
+      -webkit-backdrop-filter: blur(12px) saturate(170%);
+      animation: t3-hud-quota-breathe 2.2s ease-in-out infinite;
+    }
+    .t3-hud-quota-ring[data-hud-quota-running="true"] .quota-outer-arc,
+    .t3-hud-quota-ring[data-hud-quota-running="true"] .quota-outer-track { stroke-width: 3.1; }
+    .t3-hud-quota-ring.is-triple[data-hud-quota-running="true"] .quota-outer-arc,
+    .t3-hud-quota-ring.is-triple[data-hud-quota-running="true"] .quota-outer-track { stroke-width: 2.7; }
+    @keyframes t3-hud-quota-breathe {
+      0%, 100% { box-shadow: var(--hud-quota-glass-shadow); }
+      50% { box-shadow: var(--hud-quota-glass-shadow-peak); }
+    }
+
     .t3-qcard-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
     .t3-qcard-title { font-size: 13px; font-weight: 650; color: var(--hud-fg); letter-spacing: -0.01em; }
     .t3-qcard-badge { flex: none; padding: 2px 8px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--hud-border) 78%, transparent); background: color-mix(in srgb, var(--hud-fg) 7%, transparent); box-shadow: inset 0 1px 0 var(--hud-glass-top); color: var(--hud-muted); font-size: 10.5px; font-weight: 500; animation: t3HudGlassBreath 3.2s ease-in-out infinite; }
@@ -2599,6 +2619,8 @@
         animation: none;
         box-shadow: 0 0 6px rgba(16, 185, 129, 0.42);
       }
+      .t3-hud-quota-ring[data-hud-quota-running="true"] { animation: none !important; }
+      .t3-hud-quota-ring .quota-arc, .t3-hud-quota-ring .quota-track, .t3-hud-quota-ring .quota-manual-track { transition: none !important; }
     }
 
     #t3-hud-git-btn {
@@ -4813,7 +4835,7 @@
         if (latestStats) renderTopbarStats(latestStats);
         else {
           const quota = computeQuotaAndContext(null);
-          renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+          renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId, quota.runningQuotaRingIds);
           scheduleLayoutSync();
           if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider) {
             renderQuotaRingPopover(currentPopoverProvider);
@@ -4859,7 +4881,7 @@
         renderTopbarStats(latestStats);
       } else {
         const quota = computeQuotaAndContext(null);
-        renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+        renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId, quota.runningQuotaRingIds);
         scheduleLayoutSync();
         if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider) {
           renderQuotaRingPopover(currentPopoverProvider);
@@ -4967,7 +4989,7 @@
         renderTopbarStats(latestStats);
       } else {
         const quota = computeQuotaAndContext(null);
-        renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+        renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId, quota.runningQuotaRingIds);
         scheduleLayoutSync();
         rerenderPopover();
       }
@@ -6864,6 +6886,274 @@
       return /(?:^|[^\d])(?:5\s*[-_ ]?\s*(?:h|hours?|小时)|five\s*[-_ ]?\s*hours?)(?:$|[^a-z])/i.test(`${w.kind || ""} ${w.id || ""} ${w.label || ""}`);
     }) || null;
   }
+  function isMonthlyWindow(w) {
+    if (!w) return false;
+    const kind = String(w.kind || "").trim().toLowerCase();
+    if (kind === "monthly") return true;
+    if (kind === "fivehour" || kind === "five_hour" || kind === "5h" || kind === "daily" || kind === "weekly" || kind === "session") {
+      return false;
+    }
+    if (typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0) {
+      return w.windowDurationMins >= 28 * 1440;
+    }
+    return /monthly|month|月/i.test(`${w.id || ""} ${w.label || ""}`);
+  }
+  function resolveQuotaRingIdsForProvider(rawProvider, rawModel, providerQuotas) {
+    const quotas = Array.isArray(providerQuotas) ? providerQuotas : [];
+    if (!quotas.length) return [];
+    const providerRaw = String(rawProvider || "").trim().toLowerCase();
+    const modelRaw = String(rawModel || "").trim().toLowerCase();
+    const findId = (pred) => {
+      const hit = quotas.find(pred);
+      return hit ? hit.instanceId : null;
+    };
+    const fields = (q) => `${q.instanceId || ""} ${q.providerInstanceId || ""} ${q.driver || ""} ${q.logoKey || ""}`.toLowerCase();
+    if (/(?:^|\/)opencode-go(?:\/|$)/.test(modelRaw) || modelRaw.startsWith("opencode-go")) {
+      const hit = findId((q) => String(q.instanceId || "").toLowerCase() === "opencode-go") || findId((q) => fields(q).includes("opencode-go")) || findId((q) => fields(q).includes("opencode"));
+      if (hit) return [hit];
+    }
+    if (modelRaw.startsWith("muse/") || /(?:^|\/)muse(?:\/|$)/.test(modelRaw)) {
+      const hit = findId((q) => String(q.instanceId || "").toLowerCase() === "muse") || findId((q) => fields(q).split(/[\s:_-]+/).includes("muse"));
+      if (hit) return [hit];
+    }
+    const isThirdPartyModel = /opus|sonnet|haiku|claude|gpt|o1\b|o3\b|o4\b/i.test(modelRaw);
+    const isGeminiModel = /gemini/i.test(modelRaw);
+    const isAgyProvider = providerRaw === "antigravity" || providerRaw.startsWith("antigravity");
+    if (isAgyProvider || !providerRaw && (isThirdPartyModel || isGeminiModel)) {
+      const geminiRing = findId((q) => String(q.instanceId || "").toLowerCase().endsWith(":gemini"));
+      const claudeRing = findId((q) => String(q.instanceId || "").toLowerCase().endsWith(":claude"));
+      const baseRing = findId(
+        (q) => String(q.providerInstanceId || "").toLowerCase() === "antigravity" && !String(q.instanceId || "").toLowerCase().includes(":")
+      );
+      const manualRing = findId((q) => String(q.instanceId || "").toLowerCase() === "antigravity:manual");
+      if (isThirdPartyModel) {
+        if (claudeRing) return [claudeRing];
+        if (baseRing && quotas.find((q) => q.instanceId === baseRing)?.driver === "antigravity-claude") return [baseRing];
+        if (manualRing && !geminiRing && !claudeRing) return [manualRing];
+        return [];
+      }
+      if (isGeminiModel) {
+        if (geminiRing) return [geminiRing];
+        if (baseRing) return [baseRing];
+        if (manualRing) return [manualRing];
+        return [];
+      }
+      if (isAgyProvider) {
+        if (baseRing) return [baseRing];
+        if (manualRing && !geminiRing && !claudeRing) return [manualRing];
+        const fallback = geminiRing || claudeRing || manualRing;
+        return fallback ? [fallback] : [];
+      }
+    }
+    if (providerRaw) {
+      const exact = findId((q) => String(q.instanceId || "").toLowerCase() === providerRaw) || findId((q) => String(q.providerInstanceId || "").toLowerCase() === providerRaw) || findId((q) => String(q.driver || "").toLowerCase() === providerRaw) || findId((q) => String(q.logoKey || "").toLowerCase() === providerRaw);
+      if (exact) return [exact];
+      const normalized = providerRaw.replace(/^acpregistry[_:-]?/, "");
+      if (normalized !== providerRaw) {
+        const hit = findId((q) => fields(q).includes(normalized)) || findId((q) => fields(q).includes(providerRaw));
+        if (hit) return [hit];
+      }
+      if (providerRaw.includes("devin")) {
+        const hit = findId((q) => fields(q).includes("devin"));
+        if (hit) return [hit];
+      }
+      if (providerRaw.includes("opencode-go")) {
+        const hit = findId((q) => String(q.instanceId || "").toLowerCase() === "opencode-go") || findId((q) => fields(q).includes("opencode-go")) || findId((q) => fields(q).includes("opencode"));
+        if (hit) return [hit];
+      }
+      if (providerRaw.includes("opencode")) {
+        const hit = findId((q) => fields(q).includes("opencode"));
+        if (hit) return [hit];
+      }
+      if (providerRaw === "openai") {
+        const hit = findId((q) => fields(q).includes("codex") || fields(q).includes("openai"));
+        if (hit) return [hit];
+      }
+      if (providerRaw === "claudeagent" || providerRaw === "claude") {
+        const hit = findId((q) => String(q.instanceId || "").toLowerCase() === "claudeagent") || findId((q) => String(q.instanceId || "").toLowerCase() === "claude") || findId((q) => String(q.driver || "").toLowerCase() === providerRaw);
+        if (hit) return [hit];
+      }
+      if (providerRaw.includes("muse")) {
+        const hit = findId((q) => fields(q).includes("muse"));
+        if (hit) return [hit];
+      }
+      if (providerRaw.includes("codex")) {
+        const hit = findId((q) => fields(q).includes("codex"));
+        if (hit) return [hit];
+      }
+    }
+    if (/(?:^|\/)codex(?:\/|$)/.test(modelRaw) || modelRaw.startsWith("codex")) {
+      const hit = findId((q) => fields(q).includes("codex"));
+      if (hit) return [hit];
+    }
+    if (modelRaw.includes("devin")) {
+      const hit = findId((q) => fields(q).includes("devin"));
+      if (hit) return [hit];
+    }
+    return [];
+  }
+  function readRunningFiberProviders(targetEnvironmentId) {
+    const out = [];
+    const expectedEnv = targetEnvironmentId?.trim().toLowerCase();
+    if (!expectedEnv) return out;
+    try {
+      const rootOf = () => {
+        try {
+          const getter = globalThis["getHudReactRoot"];
+          if (typeof getter === "function") {
+            const root2 = getter();
+            if (root2 && typeof root2 === "object") return root2;
+          }
+        } catch {
+        }
+        const doc = globalThis["document"];
+        if (!doc) return null;
+        const byId = typeof doc.getElementById === "function" ? doc.getElementById("root") : null;
+        if (byId && typeof byId === "object") return byId;
+        const bySel = typeof doc.querySelector === "function" ? doc.querySelector("#root") : null;
+        return bySel && typeof bySel === "object" ? bySel : null;
+      };
+      const rootEl = rootOf();
+      if (!rootEl) return out;
+      const keys = Object.keys(rootEl);
+      const fk = keys.find((k) => k.startsWith("__reactContainer")) || keys.find((k) => k.startsWith("__reactFiber"));
+      if (!fk) return out;
+      let entry = rootEl[fk];
+      const ancestors = new Set();
+      while (entry?.["return"] && !entry["stateNode"]?.["current"] && ancestors.size < 400 && !ancestors.has(entry)) {
+        ancestors.add(entry);
+        entry = entry["return"];
+      }
+      if (entry?.["return"] && !entry["stateNode"]?.["current"]) {
+        return out;
+      }
+      const committedRoot = entry?.["stateNode"]?.["current"] || entry?.["current"] || entry;
+      const isRecord = (v) => Boolean(v) && typeof v === "object";
+      const statusIsRunning = (v) => typeof v === "string" && ["running", "starting", "in_progress", "in-progress"].includes(v.trim().toLowerCase());
+      const strOf = (...vals) => {
+        for (const v of vals) {
+          if (typeof v === "string" && v.trim()) return v.trim();
+        }
+        return "";
+      };
+      const isCompleteThread = (o) => {
+        const hasId = typeof o["id"] === "string" && o["id"].trim() !== "";
+        const hasEnv = typeof o["environmentId"] === "string" && o["environmentId"].trim() !== "";
+        const hasRunObj = isRecord(o["runtime"]) || isRecord(o["latestRun"]);
+        return hasId && hasEnv && hasRunObj;
+      };
+      const inspectThread = (o) => {
+        if (!isCompleteThread(o)) return;
+        if (o["deletedAt"] || o["archivedAt"] || o["deleted"] === true || o["archived"] === true) return;
+        const threadEnv = String(o["environmentId"] || "").trim().toLowerCase();
+        if (threadEnv !== expectedEnv) return;
+        const runtime = isRecord(o["runtime"]) ? o["runtime"] : null;
+        const latestRun = isRecord(o["latestRun"]) ? o["latestRun"] : null;
+        const running = o["remoteWorking"] === true || statusIsRunning(runtime?.["status"]) || statusIsRunning(latestRun?.["status"]) || statusIsRunning(o["runStatus"]);
+        if (!running) return;
+        const modelSelection = isRecord(o["modelSelection"]) ? o["modelSelection"] : null;
+        const provider = strOf(
+          modelSelection?.provider,
+          modelSelection?.instanceId,
+          o.providerInstanceId,
+          modelSelection?.providerInstanceId,
+          o.provider,
+          o.driver,
+          modelSelection?.driver
+        );
+        const model = strOf(modelSelection?.model, o.model);
+        if (!provider && !model) return;
+        if (!out.some((t2) => t2.provider === provider && t2.model === model)) out.push({ provider, model });
+      };
+      const inspectContainer = (value) => {
+        if (Array.isArray(value)) {
+          for (const item of value) {
+            if (isRecord(item)) inspectThread(item);
+          }
+          return;
+        }
+        if (isRecord(value)) inspectThread(value);
+      };
+      const seen = new Set();
+      const stack = committedRoot ? [committedRoot] : [];
+      let visited = 0;
+      while (stack.length && visited < 2500) {
+        const node = stack.pop();
+        if (!isRecord(node)) continue;
+        if (seen.has(node)) continue;
+        seen.add(node);
+        visited++;
+        if (node["sibling"]) stack.push(node["sibling"]);
+        const props = isRecord(node["memoizedProps"]) ? node["memoizedProps"] : null;
+        if (props) {
+          const popout = isRecord(props["popout"]) ? props["popout"] : null;
+          if (popout?.["threadRef"] || props["data-side-chat-pane"] != null) continue;
+          inspectThread(props);
+          try {
+            for (const v of Object.values(props)) inspectContainer(v);
+          } catch {
+          }
+        }
+        let hook = node["memoizedState"];
+        const seenHooks = new Set();
+        for (let i = 0; i < 24 && isRecord(hook) && !seenHooks.has(hook); i++) {
+          seenHooks.add(hook);
+          const ms = hook["memoizedState"];
+          inspectContainer(ms);
+          if (isRecord(ms)) {
+            try {
+              for (const v of Object.values(ms)) inspectContainer(v);
+            } catch {
+            }
+          }
+          hook = hook["next"];
+        }
+        if (node["child"]) stack.push(node["child"]);
+      }
+    } catch {
+      return [];
+    }
+    return out;
+  }
+  function collectRunningQuotaRingIds(stats, activeProviderRaw, activeModelRaw, providerQuotas, targetEnvironmentId) {
+    const ids = new Set();
+    const addFor = (provider, model) => {
+      for (const id of resolveQuotaRingIdsForProvider(provider, model, providerQuotas)) ids.add(id);
+    };
+    const st = stats || null;
+    const taskRuntime = st && typeof st["taskRuntime"] === "object" && st["taskRuntime"] !== null ? st["taskRuntime"] : null;
+    const hasMainRunningFlag = typeof taskRuntime?.["mainRunning"] === "boolean";
+    const mainRunning = hasMainRunningFlag ? taskRuntime["mainRunning"] === true : Boolean(st?.["isRunning"] === true || taskRuntime?.["isRunning"] === true);
+    const subs = Array.isArray(st?.["subagents"]) ? st["subagents"] : [];
+    if (mainRunning) {
+      addFor(activeProviderRaw, activeModelRaw);
+      const statsProvider = typeof st?.["provider"] === "string" ? st["provider"] : "";
+      const statsModel = typeof st?.["model"] === "string" ? st["model"] : "";
+      if (statsProvider || statsModel) addFor(statsProvider || activeProviderRaw, statsModel || activeModelRaw);
+    }
+    for (const s of subs) {
+      if (!s || typeof s !== "object") continue;
+      const status = typeof s["status"] === "string" ? s["status"].trim().toLowerCase() : "";
+      const completedAt = s["completedAt"] ?? s["completed_at"];
+      const hasCompleted = completedAt != null && String(completedAt).trim() !== "";
+      const running = s["isRunning"] === true || ["running", "starting", "in_progress", "in-progress", "pending"].includes(status) && !hasCompleted;
+      if (!running) continue;
+      const modelSelection = s["modelSelection"] && typeof s["modelSelection"] === "object" ? s["modelSelection"] : null;
+      const provider = strField(s, ["driver", "provider", "providerInstanceId", "instanceId"]) || strField(modelSelection, ["provider", "instanceId", "providerInstanceId", "driver"]);
+      const model = strField(s, ["model", "modelId", "selectedModel"]) || strField(modelSelection, ["model"]);
+      if (provider || model) addFor(provider, model);
+    }
+    function strField(o, keys) {
+      if (!o) return "";
+      for (const k of keys) {
+        const v = o[k];
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+      return "";
+    }
+    for (const t2 of readRunningFiberProviders(targetEnvironmentId)) addFor(t2.provider, t2.model);
+    return [...ids];
+  }
   function mergeUsageLimitProviders(providers, sources, externalProviders = []) {
     const providerKey = (provider) => String(provider?.instanceId || provider?.providerInstanceId || provider?.driver || "").toLowerCase();
     const driverKey = (provider) => String(provider?.driver || "").toLowerCase();
@@ -6875,8 +7165,9 @@
       if (pool) id = id.replace(/^(?:gemini|gem|claude|gpt|3p)[\s_-]+/, "");
       id = id.replace(/[\s_-]+/g, "");
       if (/^(?:wk|week|weekly)$/.test(id)) id = "weekly";
+      if (/^(?:mo|month|monthly)$/.test(id) || String(win.kind || "").trim().toLowerCase() === "monthly") id = "monthly";
       if (/^(?:5h|5hour|fivehour)$/.test(id) || id === "session" && duration === 300) id = "5h";
-      const standardDuration = id === "5h" ? 300 : id === "weekly" || win.kind === "weekly" ? 10080 : null;
+      const standardDuration = id === "5h" ? 300 : id === "weekly" || win.kind === "weekly" ? 10080 : id === "monthly" ? 43200 : null;
       return JSON.stringify([pool, id, duration === standardDuration ? null : duration ?? null]);
     };
     const byInstance = new Map();
@@ -7072,9 +7363,11 @@
     );
     if (!mergedProviders.length && !shouldShowManualPlaceholder) {
       return {
+        primaryMonthly: null,
         primaryWeekly: null,
         primaryFiveHour: null,
         providerQuotas: [],
+        runningQuotaRingIds: [],
         currentWindows: [],
         otherWindows: [],
         ctxUsed,
@@ -7108,10 +7401,17 @@
     const quotaEnvironment = environmentId || localEnvironmentId;
     const activeScopeKey = activeProv ? `${quotaEnvironment}:${String(activeProv.instanceId || activeProv.driver || "active").toLowerCase()}` : "";
     const currentWindows = (activeProv?.usageLimits?.windows || []).map((w) => toWinItem(w, "", activeScopeKey)).filter((w) => Boolean(w));
-    const isWeeklyWindow = (w) => w.kind === "weekly" || /weekly|周/i.test(String(w.label || ""));
+    const isWeeklyWindow = (w) => !isMonthlyWindow(w) && (w.kind === "weekly" || /weekly|周/i.test(String(w.label || "")));
     const isAgyClaudeWindow = (w) => /claude|gpt|3p/i.test(String(w.label || "")) || /claude|gpt|3p/i.test(String(w.id || ""));
     const isAgyGeminiWindow = (w) => /gemini/i.test(String(w.label || "")) || /gemini/i.test(String(w.id || ""));
     const isThirdPartyModel = /opus|sonnet|haiku|claude|gpt|o1\b|o3\b|o4\b/i.test(activeModelRaw);
+    let primaryMonthly = null;
+    const monthlyCandidates = currentWindows.filter(isMonthlyWindow);
+    if (monthlyCandidates.length === 1) {
+      primaryMonthly = monthlyCandidates[0] || null;
+    } else if (monthlyCandidates.length > 1) {
+      primaryMonthly = (isThirdPartyModel ? monthlyCandidates.find(isAgyClaudeWindow) || monthlyCandidates.find(isAgyGeminiWindow) : monthlyCandidates.find(isAgyGeminiWindow) || monthlyCandidates.find(isAgyClaudeWindow)) || monthlyCandidates[0] || null;
+    }
     let primaryWeekly = null;
     const weeklyCandidates = currentWindows.filter(isWeeklyWindow);
     if (weeklyCandidates.length === 1) {
@@ -7165,10 +7465,12 @@
       if (driver === "antigravity") {
         const claudePool = windows.filter(isAgyClaudeWindow);
         const geminiPool = windows.filter((w) => isAgyGeminiWindow(w) || !isAgyClaudeWindow(w));
+        const gemMonthly = geminiPool.find(isMonthlyWindow) || null;
         const gemWeekly = geminiPool.find(isWeeklyWindow) || null;
-        const gemFive = selectHudFiveHourWindow(geminiPool);
+        const gemFive = selectHudFiveHourWindow(geminiPool.filter((w) => !isMonthlyWindow(w) && !isWeeklyWindow(w)));
+        const claudeMonthly = claudePool.find(isMonthlyWindow) || null;
         const claudeWeekly = claudePool.find(isWeeklyWindow) || null;
-        const claudeFive = selectHudFiveHourWindow(claudePool);
+        const claudeFive = selectHudFiveHourWindow(claudePool.filter((w) => !isMonthlyWindow(w) && !isWeeklyWindow(w)));
         const agyManualEligible = Boolean(isLocalForManualAgy && !nativeHasAgy);
         const agyCheckedAt = p.usageLimits?.checkedAt ?? p.checkedAt ?? null;
         const agyManualMeta = agyManualEligible ? {
@@ -7178,25 +7480,27 @@
           probing: Boolean(manualState.probing),
           manualError: manualState.lastError || null
         } : { manualProbeEligible: false };
-        if (gemWeekly || gemFive) {
+        if (gemMonthly || gemWeekly || gemFive) {
           providerQuotas.push({
             instanceId: claudePool.length ? `${instanceId}:gemini` : instanceId,
             providerInstanceId: instanceId,
             driver: "antigravity",
             logoKey: "antigravity",
             name: claudePool.length ? `${pName} · Gemini` : pName,
+            monthly: gemMonthly,
             weekly: gemWeekly,
             fiveHour: gemFive,
             ...agyManualMeta
           });
         }
-        if (claudeWeekly || claudeFive) {
+        if (claudeMonthly || claudeWeekly || claudeFive) {
           providerQuotas.push({
             instanceId: `${instanceId}:claude`,
             providerInstanceId: instanceId,
             driver: "antigravity-claude",
             logoKey: "antigravity-claude",
             name: `${pName} · Claude`,
+            monthly: claudeMonthly,
             weekly: claudeWeekly,
             fiveHour: claudeFive,
             ...agyManualMeta
@@ -7207,19 +7511,22 @@
           activeQuotaRingId = (isThirdPartyModel ? activeRings.at(-1) : activeRings[0])?.instanceId || "";
         }
       } else {
+        let monthly = p === activeProv ? primaryMonthly : windows.find(isMonthlyWindow) || null;
         let weekly = p === activeProv ? primaryWeekly : windows.find(isWeeklyWindow) || null;
-        let fiveHour = selectHudFiveHourWindow(windows);
+        let fiveHour = selectHudFiveHourWindow(windows.filter((w) => !isMonthlyWindow(w) && !isWeeklyWindow(w)));
         if (!fiveHour && logoKey === "devin") {
-          fiveHour = windows.find((w) => String(w.kind || "").toLowerCase() === "daily" || w.windowDurationMins === 1440) || null;
+          fiveHour = windows.find(
+            (w) => !isMonthlyWindow(w) && !isWeeklyWindow(w) && (String(w.kind || "").toLowerCase() === "daily" || w.windowDurationMins === 1440)
+          ) || null;
         }
-        if (!weekly && !fiveHour && windows.length) {
+        if (!monthly && !weekly && !fiveHour && windows.length) {
           const isExplicitBudgetWindow = (w) => ["monthly", "daily", "credits", "acu"].includes(String(w.kind || "").toLowerCase()) || /monthly|month|daily|acu|credit|月/i.test(`${w.id || ""} ${w.label || ""}`);
-          const budgetWindows = windows.filter(isExplicitBudgetWindow).sort((a, b) => (Number(b.windowDurationMins) || 0) - (Number(a.windowDurationMins) || 0));
+          const budgetWindows = windows.filter(isExplicitBudgetWindow).filter((w) => !isMonthlyWindow(w)).sort((a, b) => (Number(b.windowDurationMins) || 0) - (Number(a.windowDurationMins) || 0));
           weekly = budgetWindows[0] || null;
           fiveHour = budgetWindows[1] || null;
         }
-        if (weekly || fiveHour) {
-          providerQuotas.push({ instanceId, driver, logoKey, name: pName, weekly, fiveHour });
+        if (monthly || weekly || fiveHour) {
+          providerQuotas.push({ instanceId, driver, logoKey, name: pName, monthly, weekly, fiveHour });
           if (p === activeProv) activeQuotaRingId = instanceId;
         }
       }
@@ -7238,6 +7545,7 @@
         driver: "antigravity",
         logoKey: "antigravity",
         name: "AGY",
+        monthly: null,
         weekly: null,
         fiveHour: null,
         manualPlaceholder: true,
@@ -7251,11 +7559,20 @@
         activeQuotaRingId = "antigravity:manual";
       }
     }
+    const runningQuotaRingIds = collectRunningQuotaRingIds(
+      stats,
+      activeProviderRaw,
+      activeModelRaw,
+      providerQuotas,
+      environmentId === null ? null : quotaEnvironment
+    );
     return {
+      primaryMonthly,
       primaryWeekly,
-      primaryFiveHour: selectHudFiveHourWindow(currentWindows),
+      primaryFiveHour: selectHudFiveHourWindow(currentWindows.filter((w) => !isMonthlyWindow(w) && !isWeeklyWindow(w))),
       providerQuotas,
       activeQuotaRingId,
+      runningQuotaRingIds,
       currentWindows,
       otherWindows,
       ctxUsed,
@@ -7704,7 +8021,9 @@
     const isDualClaude = provider.logoKey === "antigravity-claude" || provider.driver === "antigravity-claude";
     const isAgyGemini = provider.instanceId === `${provider.providerInstanceId || "antigravity"}:gemini`;
     const title = isDualClaude ? "Antigravity · Claude / 3P" : isAgyGemini ? "Antigravity · Gemini" : provider.name || provider.instanceId || "Quota";
-    const badge = isDualClaude ? hudLang === "zh" ? "双标独立池" : "Dual Pool" : isAgyGemini ? hudLang === "zh" ? "Gemini 独立池" : "Gemini Pool" : provider.weekly && provider.fiveHour ? hudLang === "zh" ? "双环额度" : "Dual Ring" : hudLang === "zh" ? "额度" : "Quota";
+    const isTripleRing = Boolean(provider.monthly && provider.weekly && provider.fiveHour);
+    const badge = isTripleRing ? hudLang === "zh" ? "三环额度" : "Triple Ring" : isDualClaude ? hudLang === "zh" ? "双标独立池" : "Dual Pool" : isAgyGemini ? hudLang === "zh" ? "Gemini 独立池" : "Gemini Pool" : provider.weekly && provider.fiveHour ? hudLang === "zh" ? "双环额度" : "Dual Ring" : hudLang === "zh" ? "额度" : "Quota";
+    const monthlyLabelFor = () => hudLang === "zh" ? "月额度（外圈）" : "Monthly (outer)";
     const outerLabelFor = (q) => {
       const raw = String(q.label || "").trim();
       if (!raw || q.kind === "weekly" || /weekly|周/i.test(raw)) {
@@ -7712,20 +8031,32 @@
       }
       return hudLang === "zh" ? `${raw}（外圈）` : `${raw} (outer)`;
     };
+    const weeklyLabelFor = (q) => {
+      if (provider.monthly && provider.fiveHour) {
+        return hudLang === "zh" ? "周额度（中圈）" : "Weekly (middle)";
+      }
+      if (provider.monthly) {
+        return hudLang === "zh" ? "周额度（内圈）" : "Weekly (inner)";
+      }
+      return outerLabelFor(q);
+    };
     const innerLabelFor = (q) => {
+      const hasOuter = Boolean(provider.monthly || provider.weekly);
+      const posZh = hasOuter ? "（内圈）" : "";
+      const posEn = hasOuter ? " (inner)" : "";
       if (String(q.kind || "").toLowerCase() === "daily" || Number(q.windowDurationMins) === 1440) {
-        return hudLang === "zh" ? "日额度（内圈）" : "Daily (inner)";
+        return hudLang === "zh" ? `日额度${posZh}` : `Daily${posEn}`;
       }
       if (provider.driver === "muse" || q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || ""))) {
         const mins = Number(q.windowDurationMins);
         if (Number.isFinite(mins) && mins > 0) {
           const hrs = mins % 60 === 0 ? `${mins / 60}` : (mins / 60).toFixed(1);
-          return hudLang === "zh" ? `${hrs} 小时（内圈）` : `${hrs}h (inner)`;
+          return hudLang === "zh" ? `${hrs} 小时${posZh}` : `${hrs}h${posEn}`;
         }
         const raw = String(q.label || "").trim();
-        if (raw) return hudLang === "zh" ? `${raw}（内圈）` : `${raw} (inner)`;
+        if (raw) return hudLang === "zh" ? `${raw}${posZh}` : `${raw}${posEn}`;
       }
-      return hudLang === "zh" ? "5 小时（内圈）" : "5-hour (inner)";
+      return hudLang === "zh" ? `5 小时${posZh}` : `5-hour${posEn}`;
     };
     const formatManualAge = (ts) => {
       let ms = null;
@@ -7768,8 +8099,11 @@
       `;
     };
     const sections = [];
+    if (provider.monthly) {
+      sections.push(renderWin(provider.monthly, monthlyLabelFor()));
+    }
     if (provider.weekly) {
-      sections.push(renderWin(provider.weekly, outerLabelFor(provider.weekly)));
+      sections.push(renderWin(provider.weekly, weeklyLabelFor(provider.weekly)));
     }
     if (provider.fiveHour) {
       sections.push(renderWin(provider.fiveHour, innerLabelFor(provider.fiveHour)));
@@ -7932,65 +8266,104 @@
   HUD_PROVIDER_LOGOS.opencodego = HUD_OPENCODE_LOGO;
   HUD_PROVIDER_LOGOS.devin = HUD_DEVIN_LOGO;
   HUD_PROVIDER_LOGOS.acpregistry_devin = HUD_DEVIN_LOGO;
-  function hudQuotaRingMarkup(provider) {
+  function hudQuotaRingMarkup(provider, running) {
     const key = String(provider.logoKey || provider.driver || provider.instanceId || "").toLowerCase();
     const logo = HUD_PROVIDER_LOGOS[key] || escapeHtml(String(provider.name || "?").slice(0, 1).toUpperCase());
     const dualClass = key === "antigravity-claude" ? " is-dual" : "";
+    const runningAttr = running ? ' data-hud-quota-running="true"' : "";
     if (provider.manualPlaceholder) {
       const placeholderText = escapeHtml(
         hudLang === "zh" ? "AGY · 仅手动查询（点击手动刷新额度）" : "AGY · Manual check only (click to check)"
       );
-      const track = '<circle class="quota-manual-track" cx="16" cy="16" r="13.5" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 22%, transparent)" stroke-width="2" stroke-dasharray="3 3"/>';
-      return `<button class="t3-hud-quota-ring is-manual-placeholder" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}" title="${placeholderText}" aria-label="${placeholderText}"><svg viewBox="0 0 32 32" aria-hidden="true">${track}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
+      const track = '<circle class="quota-manual-track quota-outer-track" cx="16" cy="16" r="13.5" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 22%, transparent)" stroke-width="2" stroke-dasharray="3 3"/>';
+      return `<button class="t3-hud-quota-ring is-manual-placeholder" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}"${runningAttr} title="${placeholderText}" aria-label="${placeholderText}"><svg viewBox="0 0 32 32" aria-hidden="true">${track}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
     }
-    const outerLabelFor = (q) => {
+    const monthlyLabel = hudLang === "zh" ? "月额度（外圈）" : "Monthly quota (outer)";
+    const weeklyLabelFor = (q) => {
       if (!q) return "";
+      if (provider.monthly && provider.fiveHour) {
+        return hudLang === "zh" ? "周额度（中圈）" : "Weekly quota (middle)";
+      }
+      if (provider.monthly) {
+        return hudLang === "zh" ? "周额度（内圈）" : "Weekly quota (inner)";
+      }
       const raw = String(q.label || "").trim();
       if (!raw || q.kind === "weekly" || /weekly|周/i.test(raw)) {
         return hudLang === "zh" ? "周额度（外圈）" : "Weekly quota (outer)";
       }
       return hudLang === "zh" ? `${raw}（外圈）` : `${raw} (outer)`;
     };
+    const outerLabelFor = weeklyLabelFor;
     const innerLabelFor = (q) => {
       if (!q) return "";
+      const hasOuter = Boolean(provider.monthly || provider.weekly);
+      const posZh = hasOuter ? "（内圈）" : "";
+      const posEn = hasOuter ? " (inner)" : "";
       if (String(q.kind || "").toLowerCase() === "daily" || Number(q.windowDurationMins) === 1440) {
-        return hudLang === "zh" ? "日额度（内圈）" : "Daily quota (inner)";
+        return hudLang === "zh" ? `日额度${posZh}` : `Daily quota${posEn}`;
       }
       if (provider.driver === "muse" || q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || ""))) {
         const mins = Number(q.windowDurationMins);
         if (Number.isFinite(mins) && mins > 0) {
           const hrs = mins % 60 === 0 ? `${mins / 60}` : (mins / 60).toFixed(1);
-          return hudLang === "zh" ? `${hrs} 小时额度（内圈）` : `${hrs}h quota (inner)`;
+          return hudLang === "zh" ? `${hrs} 小时额度${posZh}` : `${hrs}h quota${posEn}`;
         }
         const raw = String(q.label || "").trim();
-        if (raw) return hudLang === "zh" ? `${raw}（内圈）` : `${raw} (inner)`;
+        if (raw) return hudLang === "zh" ? `${raw}${posZh}` : `${raw}${posEn}`;
       }
-      return hudLang === "zh" ? "5 小时额度（内圈）" : "5-hour quota (inner)";
+      return hudLang === "zh" ? `5 小时额度${posZh}` : `5-hour quota${posEn}`;
     };
     const description = (quota, label) => quota ? `${label}: ${quota.remainingPct}% ${hudLang === "zh" ? "剩余" : "remaining"}${quota.reset ? ` · ${quota.reset}` : ""}` : null;
     const parts = [
       provider.name,
+      description(provider.monthly || null, monthlyLabel),
       description(provider.weekly, outerLabelFor(provider.weekly)),
       description(provider.fiveHour, innerLabelFor(provider.fiveHour))
     ].filter(Boolean);
-    const arc = (quota, kind, radius) => {
+    const entries = [];
+    if (provider.monthly) entries.push({ quota: provider.monthly, kind: "month" });
+    if (provider.weekly) entries.push({ quota: provider.weekly, kind: "week" });
+    if (provider.fiveHour) entries.push({ quota: provider.fiveHour, kind: "five" });
+    const isTriple = entries.length === 3;
+    const center = isTriple ? 18 : 16;
+    const strokeWidth = isTriple ? 1.8 : 2;
+    const radii = isTriple ? [15.2, 12.1, 9] : entries.map((_, i) => i === 0 ? 13.5 : 9.5);
+    const arcFor = (entry, index) => {
+      const quota = entry.quota;
       if (!quota || !Number.isFinite(quota.remainingPct)) return "";
+      const radius = radii[index] ?? 13.5;
+      const isOuter = index === 0;
       const circumference = 2 * Math.PI * radius;
       const offset = circumference * (1 - Math.max(0, Math.min(100, quota.remainingPct)) / 100);
       const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : "#10a37f";
-      return `<circle cx="16" cy="16" r="${radius}" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 14%, transparent)" stroke-width="2"/><circle class="quota-arc quota-${kind}-arc" cx="16" cy="16" r="${radius}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"/>`;
+      const trackClass = isOuter ? "quota-track quota-outer-track" : "quota-track";
+      const arcClass = isOuter ? `quota-arc quota-${entry.kind}-arc quota-outer-arc` : `quota-arc quota-${entry.kind}-arc`;
+      return `<circle class="${trackClass}" cx="${center}" cy="${center}" r="${radius}" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 14%, transparent)" stroke-width="${strokeWidth}"/><circle class="${arcClass}" cx="${center}" cy="${center}" r="${radius}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"/>`;
     };
     const text = escapeHtml(parts.join(" · "));
-    return `<button class="t3-hud-quota-ring" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}" title="${text}" aria-label="${text}"><svg viewBox="0 0 32 32" aria-hidden="true">${arc(provider.weekly, "week", 13.5)}${arc(provider.fiveHour, "five", 9.5)}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
+    const viewBox = isTriple ? "0 0 36 36" : "0 0 32 32";
+    const tripleClass = isTriple ? " is-triple" : "";
+    return `<button class="t3-hud-quota-ring${tripleClass}" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}"${runningAttr} title="${text}" aria-label="${text}"><svg viewBox="${viewBox}" aria-hidden="true">${entries.map(arcFor).join("")}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
   }
   let lastQuotaRingsSig = "";
-  function renderQuotaRing(providers, activeQuotaRingId) {
-    const signature = JSON.stringify([hudLang, providers]);
+  function renderQuotaRing(providers, activeQuotaRingId, runningProviderIds) {
+    const runningSet = new Set();
+    if (typeof runningProviderIds === "string") {
+      if (runningProviderIds) runningSet.add(runningProviderIds);
+    } else if (runningProviderIds) {
+      try {
+        for (const id of runningProviderIds) {
+          if (id != null && String(id)) runningSet.add(String(id));
+        }
+      } catch {
+      }
+    }
+    const signature = JSON.stringify([hudLang, providers, [...runningSet].sort()]);
     if (signature !== lastQuotaRingsSig) {
       lastQuotaRingsSig = signature;
       const activeButton = document.activeElement?.closest?.(".t3-hud-quota-ring");
       const activeProvider2 = activeButton && quotaRings.contains(activeButton) ? activeButton.getAttribute("data-hud-provider") : null;
-      quotaRings.innerHTML = providers.map(hudQuotaRingMarkup).join("");
+      quotaRings.innerHTML = providers.map((provider) => hudQuotaRingMarkup(provider, runningSet.has(provider.instanceId))).join("");
       if (activeProvider2 != null) {
         const replacement = [...quotaRings.children].find((button) => button.getAttribute("data-hud-provider") === activeProvider2);
         try {
@@ -8007,6 +8380,14 @@
       if (!provider) return;
       button.toggleAttribute("data-hud-quota-active", (provider.providerInstanceId || provider.instanceId) === activeProvider);
       button.toggleAttribute("data-hud-quota-primary", provider === primary);
+      const isRunningRing = runningSet.has(provider.instanceId);
+      if (isRunningRing) {
+        if (typeof button.setAttribute === "function") button.setAttribute("data-hud-quota-running", "true");
+        else if (typeof button.toggleAttribute === "function") button.toggleAttribute("data-hud-quota-running", true);
+      } else {
+        if (typeof button.removeAttribute === "function") button.removeAttribute("data-hud-quota-running");
+        else if (typeof button.toggleAttribute === "function") button.toggleAttribute("data-hud-quota-running", false);
+      }
     });
   }
 
@@ -8061,7 +8442,7 @@
     }
     const qInfo = computeQuotaAndContext(stats);
     const baseSessionSpeed = resolveHudSessionSpeed(sessionSpeedState, stats, currentPathHint);
-    renderQuotaRing(qInfo.providerQuotas, qInfo.activeQuotaRingId);
+    renderQuotaRing(qInfo.providerQuotas, qInfo.activeQuotaRingId, qInfo.runningQuotaRingIds);
     refreshExternalQuotas();
     refreshRemoteExternalQuotas();
     let nextDotClass;
@@ -9292,390 +9673,6 @@
     renderGitGraphList();
   }
 
-  // src/renderer/prompt-suggestion.ts
-  function rows(value) {
-    return Array.isArray(value) ? value : [];
-  }
-  function promptTurn(p, state, route) {
-    const thread = p.thread;
-    const lineage = thread?.lineage;
-    const isMain = thread?.parentThreadId === null || thread?.parentThreadId === void 0 && lineage?.parentThreadId === null && !lineage?.relationshipToParent;
-    const selection = thread?.modelSelection;
-    const provider = selection?.provider || selection?.instanceId || thread?.providerInstanceId || thread?.provider;
-    if (!thread || !isMain || typeof thread.id !== "string" || !thread.id || provider !== "antigravity") return null;
-    const last = rows(p.runs).at(-1);
-    const run = p.latestRun || thread.latestRun || state.latestRun || last;
-    const runId = run?.id || run?.runId;
-    if (!run || typeof runId !== "string" || !runId || run.threadId && run.threadId !== thread.id) return null;
-    const native = state.promptSuggestion ?? p.promptSuggestion ?? thread.promptSuggestion;
-    if (native?.runId === runId && typeof native.text === "string" && native.text.trim()) return null;
-    const driver = run.driver || run.provider || run.nativeTurnRef?.driver || run.providerInstanceId;
-    if (driver && driver !== "antigravity") return null;
-    if (last && last !== run && ["preparing", "queued", "running", "starting", "in_progress", "waiting"].includes(String(last.status)) && last.id !== runId) return null;
-    return {
-      threadId: thread.id,
-      runId,
-      key: JSON.stringify([state.environmentId ?? thread.environmentId ?? route.split(/[?#]/, 1)[0], thread.id, runId]),
-      status: String(run.status),
-      completed: toEpochMs(run.completedAt ?? run.completedMs),
-      projection: p
-    };
-  }
-  function activeTurn() {
-    const route = getRouteHint();
-    let result = null;
-    if (route) readFiberThreadProjection(route, (p, state) => {
-      result = promptTurn(p, state, route);
-    });
-    return result;
-  }
-  function domMessages(threadId) {
-    const chat = document.querySelector("[data-chat-column]");
-    if (!chat) return null;
-    const excluded = '[id^="t3-hud-"],#t3-sidecar-hub-root,[data-side-chat-pane],[data-tool-call],[data-timeline-row-kind="tool"],details:not([open]),[hidden],[aria-hidden="true"]';
-    const elements = chat.querySelectorAll('[data-message-role="user"],[data-message-role="assistant"]');
-    return recentMessages(elements.length, (index, userOnly) => {
-      const el = elements[index];
-      if (userOnly && el.dataset.messageRole !== "user") return null;
-      if (el.closest(excluded) || !el.getClientRects().length) return null;
-      const copy = el.cloneNode(true);
-      copy.querySelectorAll(excluded + ",button,script,style").forEach((node) => node.remove());
-      copy.querySelectorAll("pre").forEach((node) => {
-        if ((node.textContent || "").length > 400) node.textContent = "[code omitted]";
-      });
-      return readMessage({ role: el.dataset.messageRole, text: copy.textContent, createdBy: el.dataset.createdBy, threadId: el.dataset.threadId }, threadId);
-    });
-  }
-  function clip(text, limit) {
-    if (text.length <= limit) return text;
-    const keep = limit - 5;
-    const head = Math.floor(keep * 0.45);
-    return text.slice(0, head).replace(/[\uD800-\uDBFF]$/, "") + "\n...\n" + text.slice(head - keep).replace(/^[\uDC00-\uDFFF]/, "");
-  }
-  function readMessage(outer, threadId) {
-    if (!outer || outer.threadId && outer.threadId !== threadId) return null;
-    const m = outer.item || outer;
-    const pay = m.payload;
-    const kind = m.kind || m.type;
-    const role = m.role || pay?.role || (kind === "user_message" ? "user" : kind === "assistant_message" ? "assistant" : "");
-    if (role !== "user" && role !== "assistant" || m.threadId && m.threadId !== threadId || pay?.threadId && pay.threadId !== threadId || outer.delegatedCompletion || m.delegatedCompletion || pay?.delegatedCompletion || role === "user" && [outer.createdBy, m.createdBy, pay?.createdBy].includes("agent")) return null;
-    const raw = m.text ?? pay?.text ?? m.content;
-    if (typeof raw !== "string" || !raw.trim() || /^(?:Delegated task\b|\[T3 Code: the agent in T3 thread\b)/i.test(raw.trimStart())) return null;
-    const text = raw.replace(/(```|~~~)([\s\S]*?)\1/g, (all, _fence, code) => code.length > 400 ? "[code omitted]" : all).trim();
-    return { role, text };
-  }
-  function recentMessages(length, read) {
-    const messages = [];
-    let users = 0;
-    let start = length;
-    while (start > 0 && users < 5) {
-      const userOnly = messages[0]?.role === "assistant";
-      const entry = read(--start, userOnly);
-      if (!entry || userOnly && entry.role !== "user") continue;
-      if (entry.role === "user") users++;
-      messages.unshift(entry);
-    }
-    const user = [...messages].reverse().find((m) => m.role === "user");
-    if (!user) return null;
-    let first = messages.find((m) => m.role === "user");
-    for (let i = 0; i < start; i++) {
-      const entry = read(i, true);
-      if (entry?.role === "user") {
-        first = entry;
-        break;
-      }
-    }
-    return { messages, user, originalRequest: clip(first.text, 450) };
-  }
-  function promptContext(p, threadId) {
-    const thread = p.thread;
-    let history2 = null;
-    for (const candidate of [p.messages, thread.messages, p.turnItems, p.items]) {
-      const source = rows(candidate);
-      history2 = recentMessages(source.length, (i) => readMessage(source[i], threadId));
-      if (history2) break;
-    }
-    history2 ??= domMessages(threadId);
-    if (!history2) return null;
-    const { messages, user, originalRequest } = history2;
-    const threadTitle = typeof thread.title === "string" ? clip(thread.title.trim(), 80) : "";
-    const branch = typeof thread.branch === "string" ? clip(thread.branch.trim(), 60) : "";
-    const plan = rows(p.plans).slice().reverse().find((x) => x && (!x.threadId || x.threadId === threadId) && x.status !== "superseded");
-    const steps = rows(plan?.steps ?? p.planSteps ?? p.plan?.steps);
-    const activeSteps = steps.length ? steps : window.__t3SidecarHub?.promptPlan?.(threadId) || [];
-    const planSteps = activeSteps.filter((s) => s && typeof s.text === "string" && /^(pending|in[-_]progress|running)$/.test(String(s.status))).slice(0, 5).map((s) => ({ text: clip(String(s.text), 90), status: String(s.status) }));
-    const language = /[\u3400-\u9fff]/.test(user.text) ? "zh" : "en";
-    const assistant = [...messages].reverse().find((m) => m.role === "assistant");
-    user.text = clip(user.text, 800);
-    if (assistant) assistant.text = clip(assistant.text, 1400);
-    let budget = 5200 - originalRequest.length - threadTitle.length - branch.length - user.text.length - (assistant?.text.length ?? 0) - planSteps.reduce((n, s) => n + s.text.length, 0);
-    const earlier = messages.filter((m) => m !== user && m !== assistant).sort((a, b) => a.text.length - b.text.length);
-    for (const [i, msg] of earlier.entries()) {
-      msg.text = clip(msg.text, Math.min(350, Math.floor(budget / (earlier.length - i))));
-      budget -= msg.text.length;
-    }
-    return { messages, originalRequest, threadTitle, branch, planSteps, language };
-  }
-  function emptyEditor() {
-    const shell = findComposerShell();
-    const editor = Array.from(shell?.querySelectorAll('textarea,[contenteditable="true"],[contenteditable="plaintext-only"]') || []).find((el) => el.isConnected && el.getClientRects().length && !el.closest('[data-side-chat-pane],[hidden],[inert],[aria-hidden="true"]'));
-    if (!editor || editor.matches(":disabled,[readonly]")) return null;
-    const draft = editor.tagName === "TEXTAREA" ? editor.value : editor.textContent;
-    if (draft || editor.querySelector('img,[contenteditable="false"]') || shell?.querySelector('[data-prompt-suggestion],[data-slot="prompt-suggestion"],[data-testid="prompt-suggestion"]')) return null;
-    return editor;
-  }
-  function ghost(editor, text) {
-    const hint = document.createElement("span");
-    hint.id = "t3-hud-prompt-ghost";
-    hint.setAttribute("aria-hidden", "true");
-    hint.textContent = text + "   ⇥ Tab";
-    const css = getComputedStyle(editor);
-    const rect = editor.getBoundingClientRect();
-    const host = editor.parentElement;
-    const pos = host.style.position;
-    const parent = host.getBoundingClientRect();
-    Object.assign(hint.style, {
-      position: "absolute",
-      pointerEvents: "none",
-      zIndex: "1",
-      overflow: "hidden",
-      whiteSpace: "pre",
-      textOverflow: "ellipsis",
-      font: css.font,
-      lineHeight: css.lineHeight,
-      color: css.color,
-      opacity: "0.48",
-      top: rect.top - parent.top + parseFloat(css.paddingTop) + "px",
-      left: rect.left - parent.left + parseFloat(css.paddingLeft) + "px",
-      maxWidth: "calc(100% - 16px)"
-    });
-    const placeholder = editor.getAttribute("placeholder");
-    const sibling = host.querySelector('[data-placeholder],[data-lexical-placeholder],[data-slot="composer-placeholder"]');
-    const visibility = sibling?.style.visibility;
-    const needsPosition = getComputedStyle(host).position === "static";
-    host.appendChild(hint);
-    if (needsPosition) host.style.position = "relative";
-    if (placeholder) editor.removeAttribute("placeholder");
-    if (sibling && !sibling.contains(editor) && !editor.contains(sibling)) sibling.style.visibility = "hidden";
-    return () => {
-      hint.remove();
-      if (placeholder && !editor.hasAttribute("placeholder")) editor.setAttribute("placeholder", placeholder);
-      if (sibling && visibility != null) sibling.style.visibility = visibility;
-      host.style.position = pos;
-    };
-  }
-  function insertPrompt(editor, text) {
-    try {
-      if (editor.tagName === "TEXTAREA") {
-        editor.setRangeText(text, 0, 0, "end");
-      } else {
-        const selection = document.getSelection();
-        if (!selection || !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode)) return false;
-        if (document.execCommand("insertText", false, text)) return true;
-        if (!editor.isContentEditable || emptyEditor() !== editor || selection.rangeCount !== 1) return false;
-        const range = selection.getRangeAt(0);
-        if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) return false;
-        const node = document.createTextNode(text);
-        range.insertNode(node);
-        range.setStartAfter(node);
-        range.collapse(true);
-        selection.removeAllRanges();
-        selection.addRange(range);
-      }
-      editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  function installPromptSuggestions() {
-    const ws = window.__t3HudWsRpcState;
-    const settled = new Set();
-    const cached = new Map();
-    const dismissed = new Set();
-    const failures = new Map();
-    let delivered = "";
-    let running = "";
-    let current = null;
-    let timer;
-    let removeGhost;
-    let enabled;
-    let generation = 0;
-    let configEpoch = 0;
-    let closed = false;
-    let inserting = false;
-    function remember(key, text) {
-      settled.add(key);
-      if (settled.size > 256) settled.delete(settled.values().next().value);
-      if (text) {
-        cached.set(key, text);
-        if (cached.size > 64) cached.delete(cached.keys().next().value);
-      }
-    }
-    function cancel() {
-      generation++;
-      clearTimeout(timer);
-      current = null;
-      removeGhost?.();
-      removeGhost = void 0;
-    }
-    function valid(turn, editor) {
-      return enabled !== false && !document.hidden && current?.turn.key === turn.key && emptyEditor() === editor && !ws?.hasNativePromptSuggestion(turn.threadId, turn.runId);
-    }
-    function deliver(job, text) {
-      if (!ws?.hasPromptSubscription(job.turn.threadId) || ws.injectPromptSuggestion(job.turn.threadId, job.turn.runId, text) !== true) {
-        job.text = text;
-        try {
-          removeGhost = ghost(job.editor, text);
-        } catch {
-          cancel();
-          return;
-        }
-      }
-      delivered = job.turn.key;
-    }
-    function failed(key) {
-      const n = (failures.get(key) || 0) + 1;
-      failures.set(key, n);
-      if (failures.size > 256) failures.delete(failures.keys().next().value);
-      if (n >= 2) remember(key);
-    }
-    async function predict(ticket) {
-      const epoch = configEpoch;
-      const job = current;
-      if (!job || generation !== ticket) return;
-      try {
-        if (enabled === void 0) {
-          const data = await window.__t3HubRpc?.("promptSuggestion:config:get");
-          if (epoch !== configEpoch || ticket !== generation) return;
-          if (!data?.ok || typeof data.config?.enabled !== "boolean") return failed(job.turn.key);
-          enabled = data.config.enabled;
-          if (!enabled) return;
-        }
-        const turn = activeTurn();
-        if (!turn || turn.status !== "completed" || !valid(turn, job.editor)) return;
-        const { threadId, runId } = turn;
-        const context = promptContext(turn.projection, threadId);
-        if (!context) {
-          remember(turn.key);
-          return;
-        }
-        const reply = await window.__t3HubRpc?.("promptSuggestion:predict", { threadId, runId, ...context });
-        if (epoch !== configEpoch || closed) return;
-        if (!reply?.ok) return failed(turn.key);
-        const text = typeof reply.suggestion === "string" ? reply.suggestion.trim() : "";
-        if (enabled !== false && !dismissed.has(turn.key) && !ws?.hasNativePromptSuggestion(threadId, runId)) {
-          remember(turn.key, text || void 0);
-        }
-        if (ticket !== generation || !text) return;
-        const now = activeTurn();
-        if (!now || now.status !== "completed" || !valid(now, job.editor)) return;
-        deliver(job, text);
-      } catch {
-        if (epoch === configEpoch && !closed) failed(job.turn.key);
-      } finally {
-        if (generation === ticket && !removeGhost) cancel();
-      }
-    }
-    function check(provider) {
-      if (enabled === false || provider && provider !== "antigravity") {
-        running = "";
-        delivered = "";
-        if (current) cancel();
-        return;
-      }
-      const turn = activeTurn();
-      if (current && (!turn || turn.status !== "completed" || !valid(turn, current.editor))) cancel();
-      if (!turn || delivered && delivered !== turn.key) delivered = "";
-      const transitioned = turn && running === turn.key;
-      running = turn && ["preparing", "queued", "running", "in_progress", "starting", "waiting"].includes(turn.status) ? turn.key : "";
-      if (!turn || turn.status !== "completed" || current || delivered === turn.key) return;
-      const editor = emptyEditor();
-      if (!editor || ws?.hasNativePromptSuggestion(turn.threadId, turn.runId)) return;
-      const saved = cached.get(turn.key);
-      if (saved) {
-        current = { turn: { threadId: turn.threadId, runId: turn.runId, key: turn.key }, editor, text: "" };
-        deliver(current, saved);
-        if (!removeGhost) current = null;
-        return;
-      }
-      if (settled.has(turn.key)) return;
-      const age = turn.completed == null ? Infinity : Date.now() - turn.completed;
-      if (!transitioned && (age < 0 || age > 18e5)) return;
-      current = { turn: { threadId: turn.threadId, runId: turn.runId, key: turn.key }, editor, text: "" };
-      const ticket = ++generation;
-      timer = setTimeout(() => void predict(ticket), 300);
-    }
-    const unsubscribe = ws?.onNativePromptSuggestion((thread, run) => {
-      if (current?.turn.threadId === thread && current.turn.runId === run) cancel();
-    });
-    function configure(event) {
-      configEpoch++;
-      enabled = event.detail?.enabled !== false;
-      cached.clear();
-      settled.clear();
-      dismissed.clear();
-      failures.clear();
-      delivered = "";
-      cancel();
-      if (enabled) check();
-    }
-    function onVisibility() {
-      if (document.hidden) cancel();
-    }
-    function dismiss(key) {
-      dismissed.add(key);
-      if (dismissed.size > 256) dismissed.delete(dismissed.values().next().value);
-      cached.delete(key);
-      remember(key);
-    }
-    function edited(event) {
-      if (!inserting && current?.editor.contains(event.target)) {
-        dismiss(current.turn.key);
-        cancel();
-      }
-    }
-    function keydown(event) {
-      if (!current || !current.editor.contains(event.target)) return;
-      if (event.key === "Escape" || event.key === "Enter" || event.key.length === 1) {
-        dismiss(current.turn.key);
-        return cancel();
-      }
-      if (event.key !== "Tab" || !removeGhost || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
-      const job = current;
-      const { editor, text } = job;
-      const turn = activeTurn();
-      if (!turn || turn.status !== "completed" || !valid(turn, editor)) return cancel();
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      inserting = true;
-      try {
-        if (insertPrompt(editor, text) && current === job) {
-          dismiss(job.turn.key);
-          cancel();
-        }
-      } finally {
-        inserting = false;
-      }
-    }
-    window.addEventListener("t3-hub-prompt-suggestion-config", configure);
-    window.addEventListener("keydown", keydown, true);
-    document.addEventListener("visibilitychange", onVisibility);
-    for (const name of ["beforeinput", "input", "compositionstart"]) window.addEventListener(name, edited, true);
-    function checkGhost() {
-      if (removeGhost && current && !valid(current.turn, current.editor)) cancel();
-    }
-    return { check, checkGhost, cancel, dispose() {
-      closed = true;
-      cancel();
-      unsubscribe?.();
-      window.removeEventListener("t3-hub-prompt-suggestion-config", configure);
-      window.removeEventListener("keydown", keydown, true);
-      document.removeEventListener("visibilitychange", onVisibility);
-      for (const name of ["beforeinput", "input", "compositionstart"]) window.removeEventListener(name, edited, true);
-    } };
-  }
-
   // src/renderer/sse-events.ts
   function createSseFrameParser(onEvent) {
     let lineBuf = "";
@@ -10229,11 +10226,20 @@
     cachedChatCol = document.querySelector("[data-chat-column]");
     return cachedChatCol;
   }
-  var prompts = popoutScope ? null : installPromptSuggestions();
+  function removeStalePromptGhost() {
+    if (typeof document.querySelectorAll !== "function") return;
+    document.querySelectorAll("#t3-hud-prompt-ghost").forEach((el) => {
+      const ph = el.parentElement?.querySelector(
+        '[data-placeholder],[data-lexical-placeholder],[data-slot="composer-placeholder"]'
+      );
+      if (ph && ph.style.visibility === "hidden") ph.style.visibility = "";
+      el.remove();
+    });
+  }
+  if (!popoutScope) removeStalePromptGhost();
   function onRouteMaybeChanged() {
     const next = getRouteHint();
     if (next !== currentPathHint) {
-      prompts?.cancel();
       currentPathHint = next;
       void refreshStats(true);
       scheduleLayoutSync();
@@ -10273,13 +10279,11 @@
     if (!unsubscribeRouter) ensureRouterSubscription();
     const next = getRouteHint();
     if (next !== currentPathHint) {
-      prompts?.cancel();
       currentPathHint = next;
       void refreshStats(true);
       return;
     }
     const live = readLiveT3State();
-    prompts?.check(live.selectedProvider);
     refreshStats._observeSelection?.(live);
     const mSig = `${live.selectedProvider || ""}:${live.selectedModel || ""}`;
     const pSig = `${mSig}:${live.usage?.contextWindow?.usedTokens ?? ""}`;
@@ -10332,10 +10336,8 @@
     domMutationPending = false;
     if (relevant || statsInFlight) refreshStats._observeSelection?.(readLiveT3State());
     if (!relevant) return;
-    prompts?.checkGhost();
     const next = getRouteHint();
     if (next !== currentPathHint) {
-      prompts?.cancel();
       currentPathHint = next;
       void refreshStats(true);
     }
@@ -10483,7 +10485,7 @@
   var stopThreadPortals = popoutScope ? null : watchThreadPortals(previousDrawers);
   window.__t3HudCleanup = () => {
     disposed = true;
-    prompts?.dispose();
+    removeStalePromptGhost();
     disposeWsRpc();
     restoreHistory();
     const snapshots = stopThreadPortals?.();

@@ -77,21 +77,28 @@ export function renderQuotaRingCardHtml(provider: QuotaRingProviderItem | null |
     : isAgyGemini
       ? "Antigravity · Gemini"
       : provider.name || provider.instanceId || "Quota";
-  const badge = isDualClaude
+  const isTripleRing = Boolean(provider.monthly && provider.weekly && provider.fiveHour);
+  const badge = isTripleRing
     ? hudLang === "zh"
-      ? "双标独立池"
-      : "Dual Pool"
-    : isAgyGemini
+      ? "三环额度"
+      : "Triple Ring"
+    : isDualClaude
       ? hudLang === "zh"
-        ? "Gemini 独立池"
-        : "Gemini Pool"
-      : provider.weekly && provider.fiveHour
+        ? "双标独立池"
+        : "Dual Pool"
+      : isAgyGemini
         ? hudLang === "zh"
-          ? "双环额度"
-          : "Dual Ring"
-        : hudLang === "zh"
-          ? "额度"
-          : "Quota";
+          ? "Gemini 独立池"
+          : "Gemini Pool"
+        : provider.weekly && provider.fiveHour
+          ? hudLang === "zh"
+            ? "双环额度"
+            : "Dual Ring"
+          : hudLang === "zh"
+            ? "额度"
+            : "Quota";
+
+  const monthlyLabelFor = (): string => (hudLang === "zh" ? "月额度（外圈）" : "Monthly (outer)");
 
   const outerLabelFor = (q: QuotaWindowItem): string => {
     const raw = String(q.label || "").trim();
@@ -101,20 +108,33 @@ export function renderQuotaRingCardHtml(provider: QuotaRingProviderItem | null |
     return hudLang === "zh" ? `${raw}（外圈）` : `${raw} (outer)`;
   };
 
+  const weeklyLabelFor = (q: QuotaWindowItem): string => {
+    if (provider.monthly && provider.fiveHour) {
+      return hudLang === "zh" ? "周额度（中圈）" : "Weekly (middle)";
+    }
+    if (provider.monthly) {
+      return hudLang === "zh" ? "周额度（内圈）" : "Weekly (inner)";
+    }
+    return outerLabelFor(q);
+  };
+
   const innerLabelFor = (q: QuotaWindowItem): string => {
+    const hasOuter = Boolean(provider.monthly || provider.weekly);
+    const posZh = hasOuter ? "（内圈）" : "";
+    const posEn = hasOuter ? " (inner)" : "";
     if (String(q.kind || "").toLowerCase() === "daily" || Number(q.windowDurationMins) === 1440) {
-      return hudLang === "zh" ? "日额度（内圈）" : "Daily (inner)";
+      return hudLang === "zh" ? `日额度${posZh}` : `Daily${posEn}`;
     }
     if (provider.driver === "muse" || (q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || "")))) {
       const mins = Number(q.windowDurationMins);
       if (Number.isFinite(mins) && mins > 0) {
         const hrs = mins % 60 === 0 ? `${mins / 60}` : (mins / 60).toFixed(1);
-        return hudLang === "zh" ? `${hrs} 小时（内圈）` : `${hrs}h (inner)`;
+        return hudLang === "zh" ? `${hrs} 小时${posZh}` : `${hrs}h${posEn}`;
       }
       const raw = String(q.label || "").trim();
-      if (raw) return hudLang === "zh" ? `${raw}（内圈）` : `${raw} (inner)`;
+      if (raw) return hudLang === "zh" ? `${raw}${posZh}` : `${raw}${posEn}`;
     }
-    return hudLang === "zh" ? "5 小时（内圈）" : "5-hour (inner)";
+    return hudLang === "zh" ? `5 小时${posZh}` : `5-hour${posEn}`;
   };
 
   const formatManualAge = (ts: string | number | null | undefined): string => {
@@ -168,8 +188,11 @@ export function renderQuotaRingCardHtml(provider: QuotaRingProviderItem | null |
   };
 
   const sections: string[] = [];
+  if (provider.monthly) {
+    sections.push(renderWin(provider.monthly, monthlyLabelFor()));
+  }
   if (provider.weekly) {
-    sections.push(renderWin(provider.weekly, outerLabelFor(provider.weekly)));
+    sections.push(renderWin(provider.weekly, weeklyLabelFor(provider.weekly)));
   }
   if (provider.fiveHour) {
     sections.push(renderWin(provider.fiveHour, innerLabelFor(provider.fiveHour)));
@@ -373,68 +396,116 @@ HUD_PROVIDER_LOGOS.opencodego = HUD_OPENCODE_LOGO;
 HUD_PROVIDER_LOGOS.devin = HUD_DEVIN_LOGO;
 HUD_PROVIDER_LOGOS.acpregistry_devin = HUD_DEVIN_LOGO;
 
-export function hudQuotaRingMarkup(provider: QuotaRingProviderItem): string {
+export function hudQuotaRingMarkup(provider: QuotaRingProviderItem, running?: boolean): string {
   const key = String(provider.logoKey || provider.driver || provider.instanceId || "").toLowerCase();
   const logo = HUD_PROVIDER_LOGOS[key] || escapeHtml(String(provider.name || "?").slice(0, 1).toUpperCase());
   const dualClass = key === "antigravity-claude" ? " is-dual" : "";
+  const runningAttr = running ? ' data-hud-quota-running="true"' : "";
   if (provider.manualPlaceholder) {
     const placeholderText = escapeHtml(
       hudLang === "zh" ? "AGY · 仅手动查询（点击手动刷新额度）" : "AGY · Manual check only (click to check)",
     );
     const track =
-      '<circle class="quota-manual-track" cx="16" cy="16" r="13.5" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 22%, transparent)" stroke-width="2" stroke-dasharray="3 3"/>';
-    return `<button class="t3-hud-quota-ring is-manual-placeholder" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}" title="${placeholderText}" aria-label="${placeholderText}"><svg viewBox="0 0 32 32" aria-hidden="true">${track}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
+      '<circle class="quota-manual-track quota-outer-track" cx="16" cy="16" r="13.5" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 22%, transparent)" stroke-width="2" stroke-dasharray="3 3"/>';
+    return `<button class="t3-hud-quota-ring is-manual-placeholder" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}"${runningAttr} title="${placeholderText}" aria-label="${placeholderText}"><svg viewBox="0 0 32 32" aria-hidden="true">${track}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
   }
-  const outerLabelFor = (q: QuotaWindowItem | null): string => {
+  const monthlyLabel = hudLang === "zh" ? "月额度（外圈）" : "Monthly quota (outer)";
+  const weeklyLabelFor = (q: QuotaWindowItem | null): string => {
     if (!q) return "";
+    if (provider.monthly && provider.fiveHour) {
+      return hudLang === "zh" ? "周额度（中圈）" : "Weekly quota (middle)";
+    }
+    if (provider.monthly) {
+      return hudLang === "zh" ? "周额度（内圈）" : "Weekly quota (inner)";
+    }
     const raw = String(q.label || "").trim();
     if (!raw || q.kind === "weekly" || /weekly|周/i.test(raw)) {
       return hudLang === "zh" ? "周额度（外圈）" : "Weekly quota (outer)";
     }
     return hudLang === "zh" ? `${raw}（外圈）` : `${raw} (outer)`;
   };
+  const outerLabelFor = weeklyLabelFor;
   const innerLabelFor = (q: QuotaWindowItem | null): string => {
     if (!q) return "";
+    const hasOuter = Boolean(provider.monthly || provider.weekly);
+    const posZh = hasOuter ? "（内圈）" : "";
+    const posEn = hasOuter ? " (inner)" : "";
     if (String(q.kind || "").toLowerCase() === "daily" || Number(q.windowDurationMins) === 1440) {
-      return hudLang === "zh" ? "日额度（内圈）" : "Daily quota (inner)";
+      return hudLang === "zh" ? `日额度${posZh}` : `Daily quota${posEn}`;
     }
     if (provider.driver === "muse" || (q.kind !== "fiveHour" && !/5\s*[-_ ]?\s*h|five\s*[-_ ]?\s*hour/i.test(String(q.label || "")))) {
       const mins = Number(q.windowDurationMins);
       if (Number.isFinite(mins) && mins > 0) {
         const hrs = mins % 60 === 0 ? `${mins / 60}` : (mins / 60).toFixed(1);
-        return hudLang === "zh" ? `${hrs} 小时额度（内圈）` : `${hrs}h quota (inner)`;
+        return hudLang === "zh" ? `${hrs} 小时额度${posZh}` : `${hrs}h quota${posEn}`;
       }
       const raw = String(q.label || "").trim();
-      if (raw) return hudLang === "zh" ? `${raw}（内圈）` : `${raw} (inner)`;
+      if (raw) return hudLang === "zh" ? `${raw}${posZh}` : `${raw}${posEn}`;
     }
-    return hudLang === "zh" ? "5 小时额度（内圈）" : "5-hour quota (inner)";
+    return hudLang === "zh" ? `5 小时额度${posZh}` : `5-hour quota${posEn}`;
   };
   const description = (quota: QuotaWindowItem | null, label: string): string | null =>
     quota ? `${label}: ${quota.remainingPct}% ${hudLang === "zh" ? "剩余" : "remaining"}${quota.reset ? ` · ${quota.reset}` : ""}` : null;
   const parts = [
     provider.name,
+    description(provider.monthly || null, monthlyLabel),
     description(provider.weekly, outerLabelFor(provider.weekly)),
     description(provider.fiveHour, innerLabelFor(provider.fiveHour)),
   ].filter(Boolean);
-  const arc = (quota: QuotaWindowItem | null, kind: string, radius: number): string => {
+  const entries: Array<{ quota: QuotaWindowItem; kind: string }> = [];
+  if (provider.monthly) entries.push({ quota: provider.monthly, kind: "month" });
+  if (provider.weekly) entries.push({ quota: provider.weekly, kind: "week" });
+  if (provider.fiveHour) entries.push({ quota: provider.fiveHour, kind: "five" });
+  const isTriple = entries.length === 3;
+  const center = isTriple ? 18 : 16;
+  const strokeWidth = isTriple ? 1.8 : 2;
+  const radii = isTriple ? [15.2, 12.1, 9.0] : entries.map((_, i) => (i === 0 ? 13.5 : 9.5));
+  const arcFor = (entry: { quota: QuotaWindowItem; kind: string }, index: number): string => {
+    const quota = entry.quota;
     if (!quota || !Number.isFinite(quota.remainingPct)) return "";
+    const radius = radii[index] ?? 13.5;
+    const isOuter = index === 0;
     const circumference = 2 * Math.PI * radius;
     const offset = circumference * (1 - Math.max(0, Math.min(100, quota.remainingPct)) / 100);
     const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : "#10a37f";
-    return `<circle cx="16" cy="16" r="${radius}" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 14%, transparent)" stroke-width="2"/><circle class="quota-arc quota-${kind}-arc" cx="16" cy="16" r="${radius}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"/>`;
+    const trackClass = isOuter ? "quota-track quota-outer-track" : "quota-track";
+    const arcClass = isOuter
+      ? `quota-arc quota-${entry.kind}-arc quota-outer-arc`
+      : `quota-arc quota-${entry.kind}-arc`;
+    return `<circle class="${trackClass}" cx="${center}" cy="${center}" r="${radius}" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 14%, transparent)" stroke-width="${strokeWidth}"/><circle class="${arcClass}" cx="${center}" cy="${center}" r="${radius}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"/>`;
   };
   const text = escapeHtml(parts.join(" · "));
-  return `<button class="t3-hud-quota-ring" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}" title="${text}" aria-label="${text}"><svg viewBox="0 0 32 32" aria-hidden="true">${arc(provider.weekly, "week", 13.5)}${arc(provider.fiveHour, "five", 9.5)}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
+  const viewBox = isTriple ? "0 0 36 36" : "0 0 32 32";
+  const tripleClass = isTriple ? " is-triple" : "";
+  return `<button class="t3-hud-quota-ring${tripleClass}" type="button" data-hud-provider="${escapeHtml(provider.instanceId)}"${runningAttr} title="${text}" aria-label="${text}"><svg viewBox="${viewBox}" aria-hidden="true">${entries.map(arcFor).join("")}</svg><span class="t3-hud-provider-logo${dualClass}" aria-hidden="true">${logo}</span></button>`;
 }
 
 let lastQuotaRingsSig = "";
-export function renderQuotaRing(providers: QuotaRingProviderItem[], activeQuotaRingId?: string): void {
-  const signature = JSON.stringify([hudLang, providers]);
+export function renderQuotaRing(
+  providers: QuotaRingProviderItem[],
+  activeQuotaRingId?: string,
+  runningProviderIds?: Iterable<string> | string | null,
+): void {
+  const runningSet = new Set<string>();
+  if (typeof runningProviderIds === "string") {
+    if (runningProviderIds) runningSet.add(runningProviderIds);
+  } else if (runningProviderIds) {
+    try {
+      for (const id of runningProviderIds) {
+        if (id != null && String(id)) runningSet.add(String(id));
+      }
+    } catch {
+      // Non-iterable running ids degrade to idle.
+    }
+  }
+  const signature = JSON.stringify([hudLang, providers, [...runningSet].sort()]);
   if (signature !== lastQuotaRingsSig) {
     lastQuotaRingsSig = signature;
     const activeButton = document.activeElement?.closest?.(".t3-hud-quota-ring");
     const activeProvider = activeButton && quotaRings.contains(activeButton) ? activeButton.getAttribute("data-hud-provider") : null;
-    quotaRings.innerHTML = providers.map(hudQuotaRingMarkup).join("");
+    quotaRings.innerHTML = providers
+      .map((provider) => hudQuotaRingMarkup(provider, runningSet.has(provider.instanceId)))
+      .join("");
     if (activeProvider != null) {
       const replacement = [...quotaRings.children].find((button) => button.getAttribute("data-hud-provider") === activeProvider) as HTMLElement | undefined;
       try {
@@ -451,5 +522,13 @@ export function renderQuotaRing(providers: QuotaRingProviderItem[], activeQuotaR
     if (!provider) return;
     button.toggleAttribute("data-hud-quota-active", (provider.providerInstanceId || provider.instanceId) === activeProvider);
     button.toggleAttribute("data-hud-quota-primary", provider === primary);
+    const isRunningRing = runningSet.has(provider.instanceId);
+    if (isRunningRing) {
+      if (typeof button.setAttribute === "function") button.setAttribute("data-hud-quota-running", "true");
+      else if (typeof button.toggleAttribute === "function") button.toggleAttribute("data-hud-quota-running", true);
+    } else {
+      if (typeof button.removeAttribute === "function") button.removeAttribute("data-hud-quota-running");
+      else if (typeof button.toggleAttribute === "function") button.toggleAttribute("data-hud-quota-running", false);
+    }
   });
 }

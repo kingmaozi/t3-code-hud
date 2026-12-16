@@ -20,12 +20,6 @@ const DRAWER_CONTRACT_ANCHORS = [
     'listen(document,"scroll",()=>{if(!disposed&&state.planOpen)schedulePopoverReposition();',
     'listen(document, "scroll", () => { if (!disposed && state.planOpen) schedulePopoverReposition();',
   ],
-  ["if(nextSig===artifactDockSig)", "if (nextSig === artifactDockSig)"],
-  [
-    "state.artifactDockOpen&&artifactDock&&!artifactDock.contains(event.target)",
-    "state.artifactDockOpen && artifactDock && !artifactDock.contains(event.target)",
-  ],
-  ["Date.now()<dockSuppressClickUntil", "Date.now() < dockSuppressClickUntil"],
 ];
 
 export function formatDrawerContractAnchors(source) {

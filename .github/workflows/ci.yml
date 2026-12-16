@@ -67,7 +67,7 @@ jobs:
       #   - phase2-host-hooks / phase3-protocol-hud-ui: historical line-count
       #     budgets (src/*.cjs <= 5000 lines, hud-ui modules <= 800 lines)
       #     that the current tree exceeds (5002 / 804).
-      #   - hub-artifact-dock-regression / hud-promoted-draft-route /
+      #   - hud-promoted-draft-route /
       #     hud-subagent-pane / remote-connect: fail against clean HEAD
       #     sources; pending fixes in the src/ wave. Re-include once green.
       #   - hub-v151-upgrade: updater refuses while T3 Code is running

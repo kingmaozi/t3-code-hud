@@ -735,7 +735,7 @@ test("renderer bundle merges timers, gates idle streamWatch, caches chat column 
   assert.match(streamWatch, /getChatColumn\(\)/);
   assert.ok(!streamWatch.includes('querySelector("[data-chat-column]")'), "streamWatch must reuse the cached column");
 
-  const getCol = sliceBetween("function getChatColumn(", "var prompts");
+  const getCol = sliceBetween("function getChatColumn(", "function removeStalePromptGhost(");
   assert.match(getCol, /isConnected/);
 
   const cleanup = sliceBetween("window.__t3HudCleanup = () => {", "// Boot: load language config");

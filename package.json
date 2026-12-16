@@ -1,6 +1,6 @@
 {
   "name": "t3-code-hud",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "description": "Non-invasive real-time telemetry HUD, subagent billion-token & cost tracker, true context ring, quota monitor, and interactive Git Graph drawer for T3 Code.",
   "license": "MIT",
   "bin": {
@@ -10,7 +10,7 @@
     "install-hud": "bash ./install.sh",
     "uninstall-hud": "bash ./uninstall.sh",
     "test:rust": "cargo test --manifest-path rust/Cargo.toml --workspace",
-    "test:node": "node --test --test-concurrency=1 $(ls tests/*.test.cjs | grep -vE 'tests/(embed-memory-ceiling|hub-artifact-dock-regression|hub-v110-ui-integration|hub-v151-upgrade|hud-promoted-draft-route|hud-subagent-pane|phase2-host-hooks|phase3-protocol-hud-ui|phase5-retention|remote-connect|rust-council-parity|rust-gate-parity|rust-memory-bridge|rust-relay-parity|rust-sync-hook-mcp-parity)\\.test\\.cjs$')",
+    "test:node": "node --test --test-concurrency=1 $(ls tests/*.test.cjs | grep -vE 'tests/(embed-memory-ceiling|hub-v110-ui-integration|hub-v151-upgrade|hud-promoted-draft-route|hud-subagent-pane|phase2-host-hooks|phase3-protocol-hud-ui|phase5-retention|remote-connect|rust-council-parity|rust-gate-parity|rust-memory-bridge|rust-relay-parity|rust-sync-hook-mcp-parity)\\.test\\.cjs$')",
     "check:drift": "git diff --exit-code -- src/renderer-ui.js src/hub-drawer-ui.js",
     "check:python": "python3 -m py_compile src/embed-server.py"
   }

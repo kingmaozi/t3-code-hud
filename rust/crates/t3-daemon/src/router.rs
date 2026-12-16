@@ -59,7 +59,6 @@ fn is_heavy(action: &str) -> bool {
             | "git:commitDetail"
             | "git:branchDiffDetail"
             | "quota:external"
-            | "promptSuggestion:predict"
             | "hub:update:check"
             | "hub:update:apply"
             | "memory:reindex"
@@ -70,7 +69,6 @@ pub(crate) fn rpc_deadline(action: &str) -> Instant {
     Instant::now()
         + Duration::from_secs(match action {
             "quota:external" => 10,
-            "promptSuggestion:predict" => 15,
             _ if action.starts_with("git:") => 12,
             _ => 30,
         })
@@ -201,10 +199,8 @@ impl HubRouter {
             None
         };
         let response = self.route(action, payload, trusted_local_admin, deadline);
-        if matches!(
-            action,
-            "config:set" | "hud:config:set" | "hub:config:set" | "promptSuggestion:config:set"
-        ) && response["ok"] == true
+        if matches!(action, "config:set" | "hud:config:set" | "hub:config:set")
+            && response["ok"] == true
         {
             self.event_bus
                 .publish("config:updated", json!({"action": action}));
@@ -220,21 +216,6 @@ impl HubRouter {
         deadline: Option<Instant>,
     ) -> Value {
         let mut payload = sanitize_payload(payload);
-
-        if matches!(
-            action,
-            "promptSuggestion:config:get"
-                | "promptSuggestion:config:set"
-                | "promptSuggestion:predict"
-        ) {
-            return crate::prompt_suggest::dispatch(
-                action,
-                &payload,
-                &self.hub_dir,
-                &self.home_dir,
-                trusted_local_admin,
-            );
-        }
 
         if is_retired_domain(action) {
             return json!({

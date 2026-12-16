@@ -422,11 +422,18 @@ export function buildProjectionPayload(
     };
   });
   const rawSubagents = Array.isArray(p.subagents) ? (p.subagents as Rec[]) : [];
+  const subagentField = (...values: unknown[]): string | undefined =>
+    values.find((v): v is string => typeof v === "string" && v.trim() !== "");
   const subagents = rawSubagents.map((s) => {
     const rawSubRunId = s?.runId ?? s?.run_id ?? null;
+    const selection = s?.modelSelection as Rec | undefined;
     const childThreadId = s?.childThreadId ?? s?.child_thread_id ?? s?.threadId;
     return {
       childThreadId: typeof childThreadId === "string" ? childThreadId : null,
+      driver: subagentField(s?.driver, selection?.driver),
+      provider: subagentField(s?.provider, selection?.provider),
+      providerInstanceId: subagentField(s?.providerInstanceId, s?.instanceId, selection?.providerInstanceId, selection?.instanceId),
+      model: subagentField(s?.model, s?.modelId, s?.selectedModel, selection?.model),
       runId: rawSubRunId != null && String(rawSubRunId).trim() !== "" ? String(rawSubRunId).trim() : null,
       status: typeof s?.status === "string" ? s.status : null,
       startedAt: (s?.startedAt ?? s?.started_at ?? null) as string | number | null,

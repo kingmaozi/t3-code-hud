@@ -11,16 +11,11 @@ import type {
   DrawerProviderResourceItem,
   DrawerRuntime,
   HubPluginMutationResponse,
-  PromptConfig,
-  PromptOption,
-  PromptSettings,
   ProviderResourceKind,
   ProviderResourceToggleResponse,
 } from "./types";
 
 export interface SettingsPanelModule extends HudUpdaterModule {
-  loadPromptSettings: () => Promise<void>;
-  updatePromptSettings: (field: keyof PromptConfig | "recover", value?: string) => Promise<void>;
   resolveSettingsTab: (tab?: string | null) => string;
   setHubSettingsOpen: (open: boolean, tab?: string | null) => void;
   activateSettingsTab: (tab: string) => void;
@@ -48,120 +43,6 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
     setHubSettingsOpen: (open, tab = null) => setHubSettingsOpen(open, tab),
   });
 
-  let prompt: PromptSettings | null = null;
-  let promptBusy = false;
-  let promptError = false;
-
-  const thinkingOptions = [
-    { id: "auto", labelZh: "自动", labelEn: "Auto" },
-    { id: "off", labelZh: "关闭 · 最快", labelEn: "Off · Fastest" },
-    { id: "low", labelZh: "Low · 低", labelEn: "Low" },
-    { id: "medium", labelZh: "Medium · 中", labelEn: "Medium" },
-    { id: "high", labelZh: "High · 高", labelEn: "High" },
-    { id: "xhigh", labelZh: "XHigh · 超高", labelEn: "XHigh" },
-    { id: "max", labelZh: "Max · 最大", labelEn: "Max" },
-  ] as const;
-
-  function thinkingLevel(value?: string): PromptConfig["thinking"] | undefined {
-    return value === "on" ? "high" : thinkingOptions.find(p => p.id === value)?.id;
-  }
-
-  async function readPromptSettings(source?: PromptConfig["source"]): Promise<PromptSettings> {
-    const data = await request<PromptSettings>("promptSuggestion:config:get", source ? { source } : {});
-    if (typeof data.config?.enabled !== "boolean" || !Array.isArray(data.sources) || !Array.isArray(data.models) ||
-        !data.sources.some(p => p.id === (source ?? data.config.source)) ||
-        !data.models.some(p => p.id === "auto") || (!source && !data.models.some(p => p.id === data.config.model))) throw new Error();
-    const thinking = thinkingLevel(data.config.thinking);
-    if (!thinking) throw new Error();
-    return { ...data, config: { ...data.config, thinking } };
-  }
-
-  async function loadPromptSettings(): Promise<void> {
-    if (rt.disposed || promptBusy) return;
-    promptBusy = true;
-    promptError = false;
-    if (state.hubSettingsOpen) renderHubSettingsPanel();
-    try {
-      prompt = await readPromptSettings();
-    } catch {
-      promptError = true;
-    } finally {
-      promptBusy = false;
-      if (!rt.disposed && state.hubSettingsOpen) renderHubSettingsPanel();
-    }
-  }
-
-  async function updatePromptSettings(field: keyof PromptConfig | "recover", value?: string): Promise<void> {
-    if (rt.disposed || !prompt || promptBusy) return;
-    const next = { ...prompt.config };
-    if (field === "enabled") next.enabled = !next.enabled;
-    else if (field === "source") {
-      if ((value !== "claude_code" && value !== "ollama") || !prompt.sources.some(p => p.id === value)) return;
-      next.source = value;
-      next.model = "auto";
-    } else if (field === "model") {
-      if (!value || !prompt.models.some(p => p.id === value)) return;
-      next.model = value;
-    } else if (field === "thinking") {
-      const level = thinkingLevel(value);
-      if (!level) return;
-      next.thinking = level;
-    } else if (field !== "recover" || !prompt.recovered) return;
-    promptBusy = true;
-    renderHubSettingsPanel();
-    try {
-      const preview = field === "source" ? await readPromptSettings(next.source) : prompt;
-      if (rt.disposed) return;
-      const { config } = await request<{ config: PromptConfig }>("promptSuggestion:config:set", next);
-      if (rt.disposed) return;
-      if (config?.enabled !== next.enabled || config.model !== next.model || config.source !== next.source ||
-          config.thinking !== next.thinking) throw new Error();
-      prompt = { ...preview, config, recovered: false };
-      promptError = false;
-      window.dispatchEvent(new CustomEvent("t3-hub-prompt-suggestion-config", { detail: config }));
-    } catch {
-      if (!rt.disposed) toast(tr("无法保存提示词建议设置", "Could not save prompt settings"), true);
-    } finally {
-      promptBusy = false;
-      if (!rt.disposed && state.hubSettingsOpen) renderHubSettingsPanel();
-    }
-  }
-
-  function renderPromptSettings(): string {
-    const title = esc(tr("AGY 建议下一条提示词", "AGY next prompt suggestions"));
-    const description = esc(tr(
-      "没有原生建议时，将最近对话发送至本机回环网关（127.0.0.1）预测，不消耗 AGY 额度。按 Tab 采纳。",
-      "When native suggestions are unavailable, recent messages are sent to the local loopback gateway (127.0.0.1) for prediction. This uses no AGY quota. Press Tab to accept.",
-    ));
-    const disabled = promptBusy || !prompt ? "disabled" : "";
-    const levels = thinkingOptions.map(fallback => prompt?.thinkingLevels?.find(p => p.id === fallback.id) ?? fallback);
-    const current = prompt?.resolvedModel;
-    const auto = current ? tr(`自动选择（当前：${current}）`, `Auto (Current: ${current})`)
-      : tr("自动选择（未检测到可用本地模型）", "Auto (No local model detected)");
-    const status = promptError ? tr("读取失败，请刷新重试。", "Could not load settings. Refresh to retry.")
-      : prompt?.gatewayReachable === false ? tr("暂时无法连接网关，仍可切换来源或刷新模型。", "Gateway unavailable. Switch sources or refresh the models.") : "";
-    function select(field: "source" | "model" | "thinking", name: string, label: string, options?: PromptOption[], extra = ""): string {
-      const items = options?.map(p => {
-        const text = field === "model" && p.id === "auto" ? auto : tr(p.labelZh, p.labelEn);
-        return `<option value="${esc(p.id)}" ${prompt?.config[field] === p.id ? "selected" : ""}>${esc(text)}</option>`;
-      }).join("");
-      return `<div class="hub-set-row"><label class="hub-set-meta" for="hub-prompt-${field}"><strong>${esc(label)}</strong></label>
-        <div style="display:flex;align-items:center;gap:6px;max-width:76%"><select id="hub-prompt-${field}" class="hub-select" style="min-width:0;width:auto;max-width:100%" name="${name}" ${disabled}>${items || "<option>…</option>"}</select>${extra}</div></div>`;
-    }
-    const refresh = `<button type="button" class="hub-btn" data-action="refresh-prompt-models" ${promptBusy ? "disabled" : ""}>${esc(tr("刷新", "Refresh"))}</button>`;
-    return `<section class="hub-set-sec" aria-labelledby="hub-prompt-title">
-      <div class="hub-set-sec-title"><span id="hub-prompt-title">${title}</span></div>
-      <div class="hub-set-row"><div class="hub-set-meta"><strong>${esc(tr("开启 AGY 主会话建议", "Enable suggestions in AGY main chats"))}</strong><small>${description}</small></div>
-      <button type="button" role="switch" class="hub-switch" data-action="toggle-prompt-suggestion" aria-checked="${prompt?.config.enabled ?? true}" ${disabled} aria-label="${title}"><span></span></button></div>
-      ${select("source", "promptSuggestionSource", tr("预测来源（Agent）", "Prediction source (Agent)"), prompt?.sources)}
-      ${select("model", "promptSuggestionModel", tr("预测模型", "Prediction model"), prompt?.models, refresh)}
-      ${status ? `<div class="hub-set-meta" role="status"><small>${esc(status)}</small></div>` : ""}
-      ${select("thinking", "promptSuggestionThinking", tr("深度思考", "Thinking"), levels)}
-      ${prompt?.recovered ? `<div class="hub-set-row"><div class="hub-set-meta"><small>${esc(tr("配置损坏，已显示默认值。保存后恢复预测。", "Invalid settings. Save the defaults to resume predictions."))}</small></div>
-      <button type="button" class="hub-btn" data-action="recover-prompt-settings" ${disabled}>${esc(tr("保存默认值", "Save defaults"))}</button></div>` : ""}
-    </section>`;
-  }
-
   function resolveSettingsTab(tab?: string | null): string {
     if (!tab) return state.hubSettingsTab || "general";
     if (["general", "resources", "plugins"].includes(tab) || rt.settingsTabs().has(tab)) {
@@ -182,7 +63,6 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
     else if (!["general", "resources", "plugins"].includes(state.hubSettingsTab) && !rt.settingsTabs().has(state.hubSettingsTab)) state.hubSettingsTab = "general";
     if (state.hubSettingsOpen && state.open) rt.setOpen(false, false);
     if (rt.settingsPanel) rt.settingsPanel.hidden = !state.hubSettingsOpen;
-    rt.renderArtifactDock();
     if (state.hubSettingsOpen) {
       renderHubSettingsPanel();
       activateSettingsTab(state.hubSettingsTab);
@@ -191,7 +71,6 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
 
   function activateSettingsTab(tab: string): void {
     if (tab === "general") {
-      void loadPromptSettings();
       void refreshOfficialTelemetry();
       if (!state.autoHotUpdateLoaded) void updater.loadHudUpdateConfig();
       if (!cache.guardian && !state.guardianLoading) void loadGuardianStatus();
@@ -677,7 +556,7 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
           ? `<button type="button" class="hub-arc-btn" data-action="refresh-provider-resources">${icon("refresh", 12)}<span>${esc(tr("刷新", "Refresh"))}</span></button><button type="button" class="hub-arc-btn" data-action="close-hub-settings">${esc(tr("关闭", "Close"))}</button>`
           : `<button type="button" class="hub-arc-btn" data-action="close-hub-settings">${esc(tr("关闭", "Close"))}</button>`;
     const topbarHtml = `<div class="hub-set-crumb"><span>${esc(tr("设置", "Settings"))}</span><span>/</span><strong>${esc(currentTitle)}</strong></div><div class="hub-set-top-actions">${topActions}</div>`;
-    const controlsHtml = `<section class="hub-set-sec"><div class="hub-set-sec-title"><span>${esc(tr("桌面控件与升级守护", "Desktop controls & upgrade guardian"))}</span></div><div class="hub-set-row"><div class="hub-set-meta"><strong>${esc(tr("右侧详情栏交付物", "Sidebar artifacts"))}</strong><small>${esc(tr("在 T3 原生右侧详情栏底部内嵌显示当前会话产物，支持直接打开与选择打开方式", "Show current session artifacts inline at the bottom of the native T3 sidebar, with Open & Open With"))}</small></div><button type="button" role="switch" class="hub-switch" data-action="toggle-artifact-dock-setting" aria-checked="${state.artifactDockEnabled === true}" aria-label="${esc(tr("右侧详情栏交付物", "Sidebar artifacts"))}"><span></span></button></div><div class="hub-set-row"><div class="hub-set-meta"><strong>${esc(tr("T3 升级自动防掉线守护", "T3 upgrade auto-reattach guardian"))}</strong><small>${esc(tr("零 CPU 监听 T3 升级与冷启动，仅空闲冷启动时自动重挂 HUD，绝不中断对话", "Zero-CPU WatchPaths guard; auto-reattaches only on idle cold boot"))}</small></div><button type="button" role="switch" class="hub-switch" data-action="toggle-guardian" aria-checked="${cache.guardian?.enabled === true}" ${state.guardianUpdating ? "disabled" : ""} aria-label="${esc(tr("T3 升级自动防掉线守护", "T3 upgrade auto-reattach guardian"))}"><span></span></button></div></section>`;
+    const controlsHtml = `<section class="hub-set-sec"><div class="hub-set-sec-title"><span>${esc(tr("桌面控件与升级守护", "Desktop controls & upgrade guardian"))}</span></div><div class="hub-set-row"><div class="hub-set-meta"><strong>${esc(tr("T3 升级自动防掉线守护", "T3 upgrade auto-reattach guardian"))}</strong><small>${esc(tr("零 CPU 监听 T3 升级与冷启动，仅空闲冷启动时自动重挂 HUD，绝不中断对话", "Zero-CPU WatchPaths guard; auto-reattaches only on idle cold boot"))}</small></div><button type="button" role="switch" class="hub-switch" data-action="toggle-guardian" aria-checked="${cache.guardian?.enabled === true}" ${state.guardianUpdating ? "disabled" : ""} aria-label="${esc(tr("T3 升级自动防掉线守护", "T3 upgrade auto-reattach guardian"))}"><span></span></button></div></section>`;
     const sidebarNode = settingsPanel.querySelector?.("#t3-hub-settings-sidebar");
     const topbarNode = settingsPanel.querySelector?.("#t3-hub-settings-topbar");
     const generalPane = settingsPanel.querySelector?.("#t3-hub-settings-general-pane") as HTMLElement | null;
@@ -687,7 +566,7 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
     if (topbarNode) topbarNode.innerHTML = topbarHtml;
     if (generalPane) {
       generalPane.hidden = activeTab !== "general";
-      if (activeTab === "general") generalPane.innerHTML = renderOfficialTelemetry() + renderPromptSettings() + updater.renderHudUpdateSection() + controlsHtml;
+      if (activeTab === "general") generalPane.innerHTML = renderOfficialTelemetry() + updater.renderHudUpdateSection() + controlsHtml;
     }
     if (resourcesPane) {
       resourcesPane.hidden = activeTab !== "resources";
@@ -715,8 +594,6 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
 
   return {
     ...updater,
-    loadPromptSettings,
-    updatePromptSettings,
     resolveSettingsTab,
     setHubSettingsOpen,
     activateSettingsTab,

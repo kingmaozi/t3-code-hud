@@ -1,4 +1,3 @@
-import { createArtifactDock } from "./artifact-dock";
 import { createCardEffects, type CardEffectsController } from "./card-effects";
 import { createEventsChrome } from "./events-chrome";
 import {
@@ -21,6 +20,16 @@ import { createPluginHost } from "./plugin-host";
 import { chatEnvironmentId, createRouterContext, type ScopeAnchor } from "./router-context";
 import { createSettingsPanel } from "./settings-panel";
 import { DRAWER_SHELL_HTML, DRAWER_STYLE_SEGMENTS, icon, spinner } from "./styles";
+import {
+  buildWorkStatusItems,
+  classifyWorkStatusThread,
+  computeWorkStatusSig,
+  createWorkStatus,
+  extractWorkStatusSnapshot,
+  navigateToWorkStatusThread,
+  renderWorkStatusHtml,
+  type WorkStatusModule,
+} from "./work-status";
 import type {
   HubRpcAction,
   HubRpcActionMap,
@@ -83,7 +92,9 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
   let root: HTMLElement | null = null, drawer: HTMLElement | null = null, content: HTMLElement | null = null;
   let planDock: HTMLElement | null = null, planHandle: HTMLElement | null = null, runtimePill: HTMLElement | null = null;
   let titleControls: HTMLElement | null = null, titleSlot: HTMLElement | null = null, updateHandle: HTMLElement | null = null;
-  let settingsPanel: HTMLElement | null = null, artifactDock: HTMLElement | null = null, liveBoard: HTMLElement | null = null;
+  let settingsPanel: HTMLElement | null = null, liveBoard: HTMLElement | null = null;
+  let workStatusPanel: HTMLElement | null = null;
+  let workStatusMod: WorkStatusModule | null = null;
   let style: HTMLStyleElement | null = null, occlusionBoardRect: DOMRect | null = null;
   let cardEffects: CardEffectsController | null = null;
   let boardLoading = false, boardVersion = 0, boardScopeVersion = 0, requestVersion = 0, contextVersion = 0;
@@ -227,8 +238,9 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     get titleSlot() { return titleSlot; }, set titleSlot(v) { titleSlot = v; },
     get updateHandle() { return updateHandle; }, set updateHandle(v) { updateHandle = v; },
     get settingsPanel() { return settingsPanel; }, set settingsPanel(v) { settingsPanel = v; },
-    get artifactDock() { return artifactDock; }, set artifactDock(v) { artifactDock = v; },
     get liveBoard() { return liveBoard; }, set liveBoard(v) { liveBoard = v; },
+    get workStatusPanel() { return workStatusPanel; }, set workStatusPanel(v) { workStatusPanel = v; },
+    refreshWorkStatus: (force = false) => workStatusMod?.refresh(force),
     get cachedTitleAnchor() { return cachedTitleAnchor; }, set cachedTitleAnchor(v) { cachedTitleAnchor = v; },
     get cachedComposerShell() { return cachedComposerShell; }, set cachedComposerShell(v) { cachedComposerShell = v; },
     get cachedComposerSurface() { return cachedComposerSurface; }, set cachedComposerSurface(v) { cachedComposerSurface = v; },
@@ -267,8 +279,6 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     placeTitleControls: () => planBoardMod.placeTitleControls(),
     renderHubSettingsPanel: () => settingsMod.renderHubSettingsPanel(),
     setHubSettingsOpen: (open, tab = null) => settingsMod.setHubSettingsOpen(open, tab),
-    renderArtifactDock: () => artifactDockMod.renderArtifactDock(),
-    resetArtifactDockScope: () => artifactDockMod.resetArtifactDockScope(),
     boardData: () => planBoardMod.boardData(),
     boardProblem: () => planBoardMod.boardProblem(),
     boardMismatch: () => planBoardMod.boardMismatch(),
@@ -282,7 +292,6 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
   };
 
   const pluginHostMod = createPluginHost(rt);
-  const artifactDockMod = createArtifactDock(rt);
   const planBoardMod = createPlanBoard(rt);
   const settingsMod = createSettingsPanel(rt);
   const routerMod = createRouterContext(rt, {
@@ -298,7 +307,6 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     clearTaskRuntime: planBoardMod.clearTaskRuntime,
     renderLiveBoard: planBoardMod.renderLiveBoard,
     renderChrome: () => chromeMod.renderChrome(),
-    resetArtifactDockScope: artifactDockMod.resetArtifactDockScope,
     renderTab: () => chromeMod.renderTab(),
     pollBoard: planBoardMod.pollBoard,
     positionConversationTools: planBoardMod.positionConversationTools,
@@ -306,9 +314,20 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     emitPluginEvent: pluginHostMod.emitPluginEvent,
     boardMismatch: planBoardMod.boardMismatch,
   });
+  workStatusMod = createWorkStatus(rt, { findRouter: () => routerMod.findRouter() });
+  const workStatusClassifyThread = classifyWorkStatusThread;
+  const workStatusBuildItems = buildWorkStatusItems;
+  const workStatusRenderHtml = renderWorkStatusHtml;
+  const workStatusComputeSig = computeWorkStatusSig;
+  const workStatusNavigateThread = navigateToWorkStatusThread;
+  const workStatusExtractSnapshot = extractWorkStatusSnapshot;
+  const workStatusMountNow = (): boolean => workStatusMod?.mount() ?? false;
+  const workStatusRefreshNow = (force = false): void => workStatusMod?.refresh(force);
+  const workStatusDestroyNow = (): void => workStatusMod?.destroy();
+  const workStatusHandleClickNow = (e: Event): void => workStatusMod?.handleClick(e);
+  const getWorkStatusPanel = (): HTMLElement | null => rt.workStatusPanel;
   const chromeMod = createEventsChrome(rt, {
     pluginHostMod,
-    artifactDockMod,
     planBoardMod,
     settingsMod,
     routerMod,
@@ -318,7 +337,6 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
   });
 
   const { pluginHost, emitPluginEvent, consumePendingPlugins, mountedPlugins, pluginFactories, drawerApps, settingsTabs, pluginEvents, pluginActionHandlers } = pluginHostMod;
-  const { resetArtifactDockState, setArtifactDockEnabled, renderArtifactDock, dockOpenDefault, dockToggleMenu, dockOpenWith, dockPreviewMarkdown } = artifactDockMod;
   const {
     composerSurface, findConversationTitleAnchor, placeTitleControls, findNativeComposerPillRow, placePlanHandle, positionPlanPopover,
     stopRuntimeTimer, clearTaskRuntime, renderRuntimePill, onTaskRuntimeEvent, positionConversationTools, boardMismatch, planStepProgress,
@@ -357,6 +375,9 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     document.getElementById("t3-hub-plan-handle")?.remove();
     document.getElementById("t3-hub-runtime-pill")?.remove();
     document.getElementById("t3-hub-artifact-dock")?.remove();
+    document.querySelectorAll?.("#t3-hub-artifact-dock").forEach((el) => el.remove());
+    document.getElementById("t3-hub-work-status")?.remove();
+    document.querySelectorAll?.("#t3-hub-work-status").forEach((el) => el.remove());
     document.getElementById("t3-sidecar-hub-root")?.remove();
     document.getElementById("t3-sidecar-hub-styles")?.remove();
     style = document.createElement("style");
@@ -375,7 +396,6 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     planHandle = root.querySelector("#t3-hub-plan-handle");
     runtimePill = root.querySelector("#t3-hub-runtime-pill");
     settingsPanel = root.querySelector("#t3-hub-settings-panel");
-    artifactDock = root.querySelector("#t3-hub-artifact-dock");
     content = root.querySelector(".hub-content");
     liveBoard = root.querySelector("#t3-hub-live-board");
     state.lang = detectLang(opts.lang);
@@ -431,9 +451,8 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
         }
       });
     }
-    if (artifactDock) listen(artifactDock, "click", onClick);
     cardEffects?.destroy();
-    cardEffects = createCardEffects([root, settingsPanel, artifactDock, liveBoard]);
+    cardEffects = createCardEffects([root, settingsPanel, liveBoard]);
     if (updateHandle) {
       listen(updateHandle, "click", (e) => {
         e?.stopPropagation?.();
@@ -490,7 +509,8 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
       syncEnvironment();
       syncOcclusion();
       positionConversationTools();
-      renderArtifactDock();
+      workStatusMod?.mount();
+      workStatusMod?.scheduleRefresh();
     };
     const scheduleUpdate = (): void => {
       if (updateFrame || updateTimer || disposed) return;
@@ -535,7 +555,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
       if (
         records.every(({ target }) => {
           const n = (target.nodeType === 1 ? target : target.parentElement) as Element | null;
-          return !n || root?.contains(n) || titleControls?.contains(n) || planHandle?.contains(n) || runtimePill?.contains(n) || artifactDock?.contains(n) || n.closest?.(stream);
+          return !n || root?.contains(n) || titleControls?.contains(n) || planHandle?.contains(n) || runtimePill?.contains(n) || workStatusPanel?.contains(n) || Boolean(n.closest?.("#t3-hub-work-status")) || n.closest?.(stream);
         })
       ) {
         return;
@@ -545,6 +565,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme", "lang"] });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "aria-hidden", "aria-modal", "data-closed", "open"] });
     ensureRouterSubscription();
+    workStatusMod?.start();
     routeTimer = setInterval(() => {
       if (!disposed && !document.hidden) {
         ensureRouterSubscription();
@@ -552,7 +573,8 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
         syncEnvironment();
         syncOcclusion();
         positionConversationTools();
-        renderArtifactDock();
+        workStatusMod?.mount();
+        workStatusMod?.scheduleRefresh();
       }
     }, 3000);
     lastRoute = routeKey();
@@ -576,19 +598,15 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
       hubThemes, formatRuntimeMs, boardSourceLabel, readHudUpdateCache, renderHudUpdateSection, maybeTriggerAutoHotUpdate,
       sanitizeHudReleaseUrl, findConversationTitleAnchor, findNativeComposerPillRow, normalizeRemoteThreadPlan, normalizeRemotePlanMirror,
       newestRemotePlan, planMirrorRelativePath, remotePlanContextReady, planStepProgress, parseScopeParts, syncThread, resetProjectData,
-      setTheme, composerSurface, placeTitleControls, clearTaskRuntime, boardMismatch, remotePlanEnvironmentId, setArtifactDockEnabled,
+      setTheme, composerSurface, placeTitleControls, clearTaskRuntime, boardMismatch, remotePlanEnvironmentId,
       loadProviderResources, toggleProviderResourceItem, refreshOfficialTelemetry, renderHudUpdatePill, checkHudUpdate, applyHudUpdate,
-      copyHudUpdateCommand, renderHubSettingsPanel, routeHint, projectContextReady, loadTab, renderTab, dockOpenDefault, dockToggleMenu, dockOpenWith,
-      dockPreviewMarkdown, setAutoHotUpdate,
+      copyHudUpdateCommand, renderHubSettingsPanel, routeHint, projectContextReady, loadTab, renderTab, setAutoHotUpdate,
+      workStatusClassifyThread, workStatusBuildItems, workStatusRenderHtml, workStatusComputeSig, workStatusNavigateThread, workStatusExtractSnapshot,
+      workStatusMountNow, workStatusRefreshNow, workStatusDestroyNow, workStatusHandleClickNow, getWorkStatusPanel,
     ];
   }
 
   const api: SidecarHubApi = {
-    promptPlan: threadId => {
-      if (disposed || popoutRouter || state.threadId !== threadId || planBoardMod.boardProblem() || planBoardMod.boardMismatch()) return [];
-      const board = planBoardMod.boardData();
-      return board.threadId && board.threadId !== threadId ? [] : board.steps;
-    },
     installThreadDrawer: popoutRouter ? null : installT3Drawer,
     options: opts,
     pluginHost,
@@ -602,7 +620,15 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     destroy: () => {
       if (disposed) return;
       disposed = true;
-      resetArtifactDockState();
+      try {
+        workStatusMod?.destroy();
+      } catch {
+        // ignore work-status cleanup errors during drawer teardown
+      }
+      document.getElementById("t3-hub-artifact-dock")?.remove();
+      document.querySelectorAll?.("#t3-hub-artifact-dock").forEach((el) => el.remove());
+      document.getElementById("t3-hub-work-status")?.remove();
+      document.querySelectorAll?.("#t3-hub-work-status").forEach((el) => el.remove());
       for (const pid of Array.from(mountedPlugins.keys())) pluginHost.unmount(pid);
       pluginFactories.clear();
       drawerApps.clear();
@@ -659,7 +685,6 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
       });
       liveBoard?.remove();
       settingsPanel?.remove();
-      artifactDock?.remove();
       titleControls?.remove();
       planDock?.remove();
       planHandle?.remove();

@@ -99,7 +99,7 @@ export function renderTopbarStats(stats: StatsSnapshot): void {
   }
   const qInfo = computeQuotaAndContext(stats);
   const baseSessionSpeed = resolveHudSessionSpeed(sessionSpeedState, stats, currentPathHint);
-  renderQuotaRing(qInfo.providerQuotas, qInfo.activeQuotaRingId);
+  renderQuotaRing(qInfo.providerQuotas, qInfo.activeQuotaRingId, qInfo.runningQuotaRingIds);
   refreshExternalQuotas();
   refreshRemoteExternalQuotas();
 

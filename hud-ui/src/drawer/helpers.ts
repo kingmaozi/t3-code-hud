@@ -157,12 +157,6 @@ export function sanitizeHttpsUrl(url: unknown): string {
   return /^https:\/\/[A-Za-z0-9.-]+(?:\/[^\s"'<>\\]*)?$/.test(t) ? t : "";
 }
 
-export function formatArtifactBytes(bytes: unknown): string {
-  if (bytes == null || !Number.isFinite(Number(bytes))) return "";
-  const n = Number(bytes);
-  return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(n < 10240 ? 1 : 0)} KB` : `${(n / 1048576).toFixed(1)} MB`;
-}
-
 export function formatRuntimeMs(ms: unknown): string {
   const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
   if (sec < 60) return `${sec}s`;
@@ -267,12 +261,6 @@ export function createInitialDrawerState(initial: DrawerSnapshot | null): Drawer
     planPinned: false,
     planHovering: false,
     planActivationPointerType: "",
-    artifactDockEnabled: storageGet("t3-hub-artifact-dock-v1") !== "false",
-    artifactDockOpen: false,
-    artifactMenuIndex: null,
-    artifactApps: {},
-    artifactMenuLoading: false,
-    dockPreview: null,
     hubSettingsOpen: false,
     hubSettingsTab: "general",
     providerResProvider: "codex",

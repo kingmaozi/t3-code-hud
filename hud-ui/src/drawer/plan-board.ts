@@ -89,7 +89,6 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
       renderPlanPopoverContent(board);
       layout.positionPlanPopover();
     }
-    rt.renderArtifactDock();
   }
 
   function boardMismatch(): boolean {

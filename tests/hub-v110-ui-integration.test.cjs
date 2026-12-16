@@ -76,7 +76,6 @@ function createUiHarness(rpcHandler) {
   const root = makeFakeNode(registerNode);
   const content = makeFakeNode(registerNode);
   const settingsPanel = makeFakeNode(registerNode);
-  const artifactDock = makeFakeNode(registerNode);
   const titleControls = makeFakeNode(registerNode);
   const titleSlot = makeFakeNode(registerNode);
   const planDock = makeFakeNode(registerNode);
@@ -89,7 +88,6 @@ function createUiHarness(rpcHandler) {
   for (const [k, v] of [
     ["#t3-hub-settings-panel", settingsPanel],
     ["#t3-hub-settings-plugin-panes", pluginPanesHost],
-    ["#t3-hub-artifact-dock", artifactDock],
     ["#t3-hub-title-controls", titleControls],
     ["#t3-hub-plugin-title-slot", titleSlot],
     ["#t3-hub-plan-dock", planDock],
@@ -141,7 +139,7 @@ function createUiHarness(rpcHandler) {
     clearInterval() {},
     console,
   };
-  const expose = `if (opts.__testHarness) { root=opts.root; content=opts.content; drawer=root.querySelector('#drawer'); titleControls=root.querySelector('#t3-hub-title-controls'); titleSlot=root.querySelector('#t3-hub-plugin-title-slot'); updateHandle=root.querySelector('#t3-hub-update-handle'); planDock=root.querySelector('#t3-hub-plan-dock'); settingsPanel=root.querySelector('#t3-hub-settings-panel'); artifactDock=root.querySelector('#t3-hub-artifact-dock'); liveBoard=root.querySelector('#t3-hub-live-board'); planHandle=root.querySelector('#t3-hub-plan-handle'); contextLoading=false; listen(window, "t3-hub-open-settings", (e) => { const d = e?.detail || {}; setHubSettingsOpen(d.toggle ? !state.hubSettingsOpen : true, d.tab || "general"); }); return { state, cache, storage: opts.storage, pluginHost, settingsPanel, artifactDock, titleControls, titleSlot, planDock, planHandle, liveBoard, content, onClick, renderArtifactDock, renderHubSettingsPanel, renderLiveBoard, setPlanPopover, setHubSettingsOpen, openSettings: (tab = "general") => setHubSettingsOpen(true, tab), setArtifactDockEnabled, loadProviderResources, toggleProviderResourceItem, dockToggleMenu, dockOpenDefault, dockOpenWith, dockPreviewMarkdown }; }`;
+  const expose = `if (opts.__testHarness) { root=opts.root; content=opts.content; drawer=root.querySelector('#drawer'); titleControls=root.querySelector('#t3-hub-title-controls'); titleSlot=root.querySelector('#t3-hub-plugin-title-slot'); updateHandle=root.querySelector('#t3-hub-update-handle'); planDock=root.querySelector('#t3-hub-plan-dock'); settingsPanel=root.querySelector('#t3-hub-settings-panel'); liveBoard=root.querySelector('#t3-hub-live-board'); planHandle=root.querySelector('#t3-hub-plan-handle'); contextLoading=false; listen(window, "t3-hub-open-settings", (e) => { const d = e?.detail || {}; setHubSettingsOpen(d.toggle ? !state.hubSettingsOpen : true, d.tab || "general"); }); return { state, cache, storage: opts.storage, pluginHost, settingsPanel, titleControls, titleSlot, planDock, planHandle, liveBoard, content, onClick, renderHubSettingsPanel, renderLiveBoard, setPlanPopover, setHubSettingsOpen, openSettings: (tab = "general") => setHubSettingsOpen(true, tab), loadProviderResources, toggleProviderResourceItem }; }`;
   const instrumented = drawerSource.replace("    const api = {", expose + "\n    const api = {");
   assert.notEqual(instrumented, drawerSource);
   vm.runInNewContext(instrumented, sandbox);
@@ -150,7 +148,7 @@ function createUiHarness(rpcHandler) {
   const memPlugin = sandbox.window.__t3HubPluginHost.getPlugin("t3-hub-memory");
   assert.ok(memPlugin, "t3-hub-memory plugin must mount into __t3HubPluginHost");
   const ui = { ...memPlugin, ...coreUi };
-  return { ui, storage, nodes, settingsPanel, artifactDock, titleControls, titleSlot, planDock, planHandle, liveBoard, content, sandbox };
+  return { ui, storage, nodes, settingsPanel, titleControls, titleSlot, planDock, planHandle, liveBoard, content, sandbox };
 }
 
 test("Memory settings migrate into Settings panel while Memory drawer stays clean with shortcut", () => {
@@ -257,7 +255,6 @@ test("Settings panel lazily loads standalone provider resources & guardian with 
   assert.match(sidebarHtml, /资源库/);
   assert.match(sidebarHtml, /插件/);
   assert.match(sidebarHtml, /记忆与向量/);
-  assert.match(generalHtml, /右侧圆弧产物悬浮窗/);
   assert.match(generalHtml, /T3 升级自动防掉线守护/);
 
   ui.setHubSettingsOpen(true, "resources");
@@ -266,57 +263,6 @@ test("Settings panel lazily loads standalone provider resources & guardian with 
   const resourcesHtml = settingsPanel.querySelector("#t3-hub-settings-resources-pane").innerHTML;
   assert.match(resourcesHtml, /codegraph/);
   assert.doesNotMatch(sidebarHtml + generalHtml + resourcesHtml, /magpie/i, "Settings UI must be 100% Magpie-free");
-});
-
-test("Right-edge curved artifact dock expands, lists apps, previews escaped Markdown, and respects Settings toggle", async () => {
-  const calls = [];
-  const { ui, artifactDock, storage } = createUiHarness(async (action, payload) => {
-    calls.push({ action, payload });
-    if (action === "artifact:listApps") {
-      return { ok: true, kind: "apps", apps: [{ name: "Typora", path: "/Applications/Typora.app", isDefault: true }] };
-    }
-    if (action === "artifact:openDefault") return { ok: true, kind: "opened" };
-    if (action === "artifact:openWith") return { ok: true, kind: "opened-with", appName: "Typora" };
-    if (action === "board:openArtifact" && payload.operation === "preview") {
-      return { ok: true, kind: "markdown", name: "plan.md", content: "# Hello <script>xss()</script>" };
-    }
-    return { ok: true };
-  });
-
-  Object.assign(ui.state, { connected: true, projectRoot: "/proj", threadId: "t-1", context: { threadId: "t-1", projectRoot: "/proj" } });
-  ui.cache.board = { artifacts: [{ name: "plan.md", path: "/brain/t-1/plan.md", sizeBytes: 2048 }], steps: [], progress: { completed: 0, total: 0 } };
-
-  ui.renderArtifactDock();
-  assert.equal(artifactDock.hidden, false);
-  assert.match(artifactDock.innerHTML, /hub-arc-tab/);
-  assert.match(artifactDock.innerHTML, />1</);
-
-  // Expand dock
-  ui.state.artifactDockOpen = true;
-  ui.renderArtifactDock();
-  assert.match(artifactDock.innerHTML, /plan\.md/);
-  assert.match(artifactDock.innerHTML, /data-action="dock-open-default"/);
-  assert.match(artifactDock.innerHTML, /data-action="dock-toggle-menu"/);
-
-  // Open-with menu lists apps
-  await ui.dockToggleMenu(0);
-  assert.match(artifactDock.innerHTML, /Typora/);
-  assert.match(artifactDock.innerHTML, /选择其他应用/);
-
-  // Markdown preview escapes HTML
-  await ui.dockPreviewMarkdown(0, null);
-  assert.match(artifactDock.innerHTML, /&lt;script&gt;xss\(\)&lt;\/script&gt;/);
-
-  // Open default + open with
-  await ui.dockOpenDefault(0, null);
-  await ui.dockOpenWith(0, "/Applications/Typora.app", false, null);
-  assert.ok(calls.some((c) => c.action === "artifact:openDefault"));
-  assert.ok(calls.some((c) => c.action === "artifact:openWith" && c.payload.appPath === "/Applications/Typora.app"));
-
-  // Disabling dock in Settings hides it and persists
-  ui.setArtifactDockEnabled(false);
-  assert.equal(artifactDock.hidden, true);
-  assert.equal(storage.get("t3-hub-artifact-dock-v1"), "false");
 });
 
 test("Unsupported memory agents expose tailored setup prompts, Settings memory tab has history quickbar, and Skills sync switch passes syncAllProviders", async () => {

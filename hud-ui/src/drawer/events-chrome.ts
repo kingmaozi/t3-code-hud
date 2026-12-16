@@ -1,4 +1,3 @@
-import type { ArtifactDockModule } from "./artifact-dock";
 import { detectLang, esc, hubThemes, isHubThemeKey, readStyle, storageGet, storageSet } from "./helpers";
 import type { PlanBoardModule } from "./plan-board";
 import type { PluginHostModule } from "./plugin-host";
@@ -14,7 +13,6 @@ interface ResizeDragState {
 
 export interface EventsChromeDeps {
   readonly pluginHostMod: PluginHostModule;
-  readonly artifactDockMod: ArtifactDockModule;
   readonly planBoardMod: PlanBoardModule;
   readonly settingsMod: SettingsPanelModule;
   readonly routerMod: RouterContextModule;
@@ -50,7 +48,7 @@ export interface EventsChromeModule {
 
 export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): EventsChromeModule {
   const { state, tr, icon, spinner, button, empty, inlineError, busy, later, request, projectTitle, opts } = rt;
-  const { pluginHostMod, artifactDockMod, planBoardMod, settingsMod, routerMod } = deps;
+  const { pluginHostMod, planBoardMod, settingsMod, routerMod } = deps;
   const { drawerApps, pluginActionHandlers, emitPluginEvent } = pluginHostMod;
   let resizeDrag: ResizeDragState | null = null;
   let focusReturn: Element | null = null;
@@ -79,7 +77,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       "hud-hover": state.dark ? "rgba(255,255,255,.06)" : "rgba(0,0,0,.04)",
       "hud-shadow": state.dark ? "0 24px 64px rgba(0,0,0,.55),0 2px 10px rgba(0,0,0,.28)" : "0 24px 64px rgba(0,0,0,.12),0 2px 10px rgba(0,0,0,.05)",
     };
-    for (const node of [rt.root, rt.liveBoard, rt.planDock, rt.planHandle, rt.runtimePill, rt.titleControls, rt.settingsPanel].filter((n): n is HTMLElement => Boolean(n))) {
+    for (const node of [rt.root, rt.liveBoard, rt.planDock, rt.planHandle, rt.runtimePill, rt.titleControls, rt.settingsPanel, rt.workStatusPanel].filter((n): n is HTMLElement => Boolean(n))) {
       node.dataset.theme = state.theme;
       node.classList.toggle("is-dark", state.dark);
       for (const [k, color] of Object.entries(vars)) node.style.setProperty(`--${k}`, color);
@@ -91,7 +89,6 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       });
     }
     emitPluginEvent("theme", { theme: state.theme, dark: state.dark });
-    artifactDockMod.renderArtifactDock();
   }
 
   function setTheme(theme: string): void {
@@ -308,6 +305,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       planBoardMod.renderRuntimePill(false);
       settingsMod.renderHudUpdatePill();
       if (state.hubSettingsOpen) settingsMod.renderHubSettingsPanel();
+      rt.refreshWorkStatus?.(true);
       if (state.open) renderTab();
     }
   }
@@ -344,7 +342,6 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
     if (planHandle) planHandle.classList.toggle("is-occluded", nativeDialog);
     if (runtimePill) runtimePill.classList.toggle("is-occluded", nativeDialog);
     if (planDock) planDock.classList.toggle("is-occluded", nativeDialog);
-    if (rt.artifactDock) rt.artifactDock.classList.toggle("is-occluded", nativeDialog);
     if (nativeDialog) planBoardMod.stopRuntimeTimer();
   }
 
@@ -382,10 +379,6 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       storageSet("t3-hub-skill-sync-all-v1", state.skillSyncAllProviders ? "true" : "false");
       settingsMod.renderHubSettingsPanel();
     },
-    "toggle-artifact-dock-setting": () => artifactDockMod.setArtifactDockEnabled(!state.artifactDockEnabled),
-    "toggle-prompt-suggestion": () => void settingsMod.updatePromptSettings("enabled"),
-    "recover-prompt-settings": () => void settingsMod.updatePromptSettings("recover"),
-    "refresh-prompt-models": () => void settingsMod.loadPromptSettings(),
     "toggle-guardian": () => void settingsMod.toggleGuardian(),
     "refresh-provider-resources": () => void settingsMod.loadProviderResources(true),
     "provider-res-tab": (t) => {
@@ -398,19 +391,6 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       settingsMod.renderHubSettingsPanel();
     },
     "toggle-provider-resource": (t) => void settingsMod.toggleProviderResourceItem(t),
-    "dock-toggle": () => artifactDockMod.handleDockToggleClick(),
-    "dock-toggle-dir": (t) => artifactDockMod.handleDockToggleDir(t.dataset.dirKey || ""),
-    "dock-refresh": () => {
-      void planBoardMod.pollBoard().then(() => {
-        if (!rt.disposed) artifactDockMod.renderArtifactDock();
-      });
-    },
-    "dock-open-default": (t) => void artifactDockMod.dockOpenDefault(Number(t.dataset.index), t),
-    "dock-toggle-menu": (t) => void artifactDockMod.dockToggleMenu(Number(t.dataset.index)),
-    "dock-open-with-app": (t) => void artifactDockMod.dockOpenWith(Number(t.dataset.index), t.dataset.appPath || null, false, t),
-    "dock-choose-app": (t) => void artifactDockMod.dockOpenWith(Number(t.dataset.index), null, true, t),
-    "dock-preview-artifact": (t) => void artifactDockMod.dockPreviewMarkdown(Number(t.dataset.index), t),
-    "dock-reveal": (t) => void artifactDockMod.dockReveal(Number(t.dataset.index), t),
     "set-theme": (t) => setTheme(t.dataset.theme || "white"),
     "set-width": (t) => setWidth(t.dataset.width),
     close: () => setOpen(false),
@@ -426,7 +406,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
     handled.__t3HubClickHandled = true;
     const rawTarget = event.target as Element | null;
     const target = rawTarget?.closest?.("[data-action]") as (HTMLElement & { disabled?: boolean }) | null;
-    if (!target || (!rt.root?.contains(target) && !rt.titleControls?.contains?.(target) && !rt.settingsPanel?.contains?.(target) && !rt.liveBoard?.contains?.(target) && !rt.artifactDock?.contains?.(target)) || target.disabled) return;
+    if (!target || (!rt.root?.contains(target) && !rt.titleControls?.contains?.(target) && !rt.settingsPanel?.contains?.(target) && !rt.liveBoard?.contains?.(target)) || target.disabled) return;
     const action = target.dataset.action || "";
     if (Object.hasOwn(clickActions, action)) {
       clickActions[action]?.(target, target.dataset.id, event);
@@ -497,11 +477,6 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
   function onChange(event: Event): void {
     const input = event.target as HTMLInputElement | HTMLSelectElement | null;
     const name = input?.name;
-    if (input && (name === "promptSuggestionModel" || name === "promptSuggestionSource" || name === "promptSuggestionThinking")) {
-      const field = name === "promptSuggestionModel" ? "model" : name === "promptSuggestionSource" ? "source" : "thinking";
-      void settingsMod.updatePromptSettings(field, input.value);
-      return;
-    }
     for (const h of Array.from(pluginActionHandlers)) {
       if (typeof h.change === "function") {
         if (h.change(event) === true) return;

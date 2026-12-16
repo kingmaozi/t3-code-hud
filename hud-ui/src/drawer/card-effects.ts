@@ -1,4 +1,4 @@
-export const HUB_CARD_EFFECT_SELECTOR = ".hub-card,.hub-plug-card,.hub-plug-installed-card,.hub-set-sec,.hub-arc-item";
+export const HUB_CARD_EFFECT_SELECTOR = ".hub-card,.hub-plug-card,.hub-plug-installed-card,.hub-set-sec";
 const EDITING_AREA_SELECTOR = 'input,textarea,select,[contenteditable]:not([contenteditable="false"])';
 const MAX_RIPPLES_PER_CARD = 2;
 const RIPPLE_FALLBACK_MS = 720;

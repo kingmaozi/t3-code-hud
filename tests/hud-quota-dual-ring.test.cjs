@@ -196,7 +196,11 @@ test("OpenCode Go uses geometric square-frame logo and Devin non-weekly/ACU wind
   assert.equal(oc.logoKey, "opencode");
   assert.equal(devin.logoKey, "devin");
   assert.equal(devin.name, "Devin");
-  assert.equal(devin.weekly.remainingPct, 70);
+  assert.equal(devin.monthly.remainingPct, 70, "pure monthly ACU window is extracted as monthly, not misfiled as weekly");
+  assert.equal(devin.weekly, null);
+  assert.equal(devin.fiveHour, null);
+  assert.match(ctx.markup(devin), /quota-month-arc/);
+  assert.match(ctx.markup(devin), /quota-month-arc[^"]*quota-outer-arc/, "single monthly ring is the outer ring");
   assert.match(ctx.markup(oc), /fill-opacity="0\.3"/, "OpenCode Go uses geometric frame logo SVG");
   assert.match(ctx.markup(devin), /<polygon points="7\.8,1\.4/, "Devin uses authentic 3-hexagon cluster logo SVG");
 });
@@ -518,4 +522,552 @@ test("hudQuotaRingMarkup inner-ring tooltip dynamically labels Devin daily and M
 
   const codexEn = ctx.markup(standard5hRing);
   assert.match(codexEn, /title="[^"]*5-hour quota \(inner\): 80% remaining/);
+});
+
+function circleTagWithClass(html, classRe) {
+  const m = html.match(new RegExp(`<circle[^>]*class="[^"]*${classRe}[^"]*"[^>]*/>`));
+  return m ? m[0] : "";
+}
+
+test("triple-ring: monthly+weekly+fiveHour renders 3 concentric arcs with outer on month and triple card", () => {
+  const ctx = vm.createContext({
+    readLiveT3State: () => ctx.live,
+    toEpochMs: (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null),
+    formatResetShort: (v) => v || null,
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+  });
+  vm.runInContext(
+    `${sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair(")}\n` +
+    `${sliceBetween("  function renderQuotaRingCardHtml(", "  function renderQuotaRingPopover(")}\n` +
+    `${sliceBetween("  const HUD_PROVIDER_LOGOS = ", "  let lastQuotaRingsSig = ")}\n` +
+    `this.compute = computeQuotaAndContext; this.markup = hudQuotaRingMarkup; this.card = renderQuotaRingCardHtml; this.isMonthly = isMonthlyWindow;`,
+    ctx
+  );
+
+  // isMonthlyWindow boundaries
+  assert.equal(ctx.isMonthly({ kind: "monthly", id: "x", label: "X" }), true);
+  assert.equal(ctx.isMonthly({ kind: "credits", id: "m", label: "M", windowDurationMins: 28 * 1440 }), true);
+  assert.equal(ctx.isMonthly({ kind: "credits", id: "m", label: "M", windowDurationMins: 30 * 1440 }), true);
+  assert.equal(ctx.isMonthly({ kind: "weekly", id: "wk", label: "Weekly", windowDurationMins: 7 * 1440 }), false);
+  assert.equal(ctx.isMonthly({ kind: "fiveHour", id: "5h", label: "5-hour", windowDurationMins: 300 }), false);
+  assert.equal(ctx.isMonthly({ kind: "credits", id: "m", label: "M", windowDurationMins: 27 * 1440 }), false);
+  assert.equal(ctx.isMonthly({ kind: "credits", id: "m", label: "Monthly credits", windowDurationMins: null }), true);
+  assert.equal(ctx.isMonthly({ kind: "credits", id: "month-cap", label: "Cap", windowDurationMins: null }), true);
+  assert.equal(ctx.isMonthly({ kind: "credits", id: "cap", label: "月额度", windowDurationMins: null }), true);
+  assert.equal(ctx.isMonthly({ kind: "credits", id: "m", label: "M", windowDurationMins: "43200" }), false, "string duration must not count as monthly");
+  // Note1: 结构化 kind / windowDurationMins 优先于标签文本，含日期/「月付」字样不误判月窗口
+  assert.equal(ctx.isMonthly({ kind: "weekly", id: "month-wk", label: "本周（12月16日重置）", windowDurationMins: 10080 }), false, "10080m 本周窗口不因日期里的「月」字判月");
+  assert.equal(ctx.isMonthly({ kind: "fiveHour", id: "month-5h", label: "月付 · 5 小时", windowDurationMins: 300 }), false, "300m 五小时窗口不因「月付」判月");
+  assert.equal(ctx.isMonthly({ id: "month-5h", label: "月付 · 5 小时", windowDurationMins: 300 }), false, "无 kind 时 300m 亦优先于标签判非月");
+  assert.equal(ctx.isMonthly({ kind: "daily", id: "month-day", label: "月度日额度", windowDurationMins: 1440 }), false, "1440m 日窗口不判月");
+  assert.equal(ctx.isMonthly({ kind: "credits", id: "month-5h", label: "月度 5 小时", windowDurationMins: 300 }), false, "credits + 300m 不判月");
+
+  ctx.live = {
+    selectedProvider: "opencode",
+    selectedModel: "claude-sonnet",
+    usage: {
+      providers: [
+        {
+          instanceId: "opencode-go",
+          driver: "opencode",
+          usageLimits: {
+            windows: [
+              { id: "mo", kind: "monthly", label: "Monthly", windowDurationMins: 43200, usedPercent: 40, resetsAt: "18d" },
+              { id: "wk", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 25, resetsAt: "3d" },
+              { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 10, resetsAt: "2h" },
+            ],
+          },
+        },
+        {
+          instanceId: "codex",
+          driver: "codex",
+          usageLimits: {
+            windows: [
+              { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 40, resetsAt: "3d" },
+              { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 20, resetsAt: "1h" },
+            ],
+          },
+        },
+      ],
+    },
+  };
+  const out = JSON.parse(JSON.stringify(ctx.compute({ ok: true, provider: "opencode", tokens: {}, cache: {} })));
+  const oc = out.providerQuotas.find((p) => p.instanceId === "opencode-go");
+  assert.ok(oc, "OpenCode Go ring exists");
+  assert.equal(oc.monthly.remainingPct, 60);
+  assert.equal(oc.weekly.remainingPct, 75);
+  assert.equal(oc.fiveHour.remainingPct, 90);
+
+  const triple = ctx.markup(oc);
+  assert.match(triple, /is-triple/);
+  assert.match(triple, /viewBox="0 0 36 36"/);
+  const monthArc = circleTagWithClass(triple, "quota-month-arc");
+  const weekArc = circleTagWithClass(triple, "quota-week-arc");
+  const fiveArc = circleTagWithClass(triple, "quota-five-arc");
+  assert.ok(monthArc && weekArc && fiveArc, "all three arcs rendered");
+  assert.match(monthArc, /quota-outer-arc/);
+  assert.match(monthArc, /r="15\.2"/);
+  assert.doesNotMatch(weekArc, /quota-outer-arc/);
+  assert.match(weekArc, /r="12\.1"/);
+  assert.doesNotMatch(fiveArc, /quota-outer-arc/);
+  assert.match(fiveArc, /r="9"/);
+  assert.match(triple, /quota-outer-track/);
+  assert.match(triple, /月额度（外圈）: 60% 剩余/);
+  assert.match(triple, /周额度（中圈）: 75% 剩余/);
+  assert.match(triple, /5 小时额度（内圈）: 90% 剩余/);
+
+  const card = ctx.card(oc);
+  assert.match(card, /三环额度/);
+  assert.match(card, /月额度（外圈）/);
+  assert.match(card, /周额度（中圈）/);
+  assert.match(card, /5 小时（内圈）/);
+  assert.match(card, /60%/);
+  assert.match(card, /75%/);
+  assert.match(card, /90%/);
+
+  // Dual ring without monthly keeps existing geometry and outer on weekly
+  const codex = out.providerQuotas.find((p) => p.instanceId === "codex");
+  assert.equal(codex.monthly, null);
+  const dual = ctx.markup(codex);
+  assert.match(dual, /viewBox="0 0 32 32"/);
+  assert.doesNotMatch(dual, /is-triple/);
+  assert.doesNotMatch(dual, /quota-month-arc/);
+  const dualWeek = circleTagWithClass(dual, "quota-week-arc");
+  const dualFive = circleTagWithClass(dual, "quota-five-arc");
+  assert.match(dualWeek, /quota-outer-arc/);
+  assert.match(dualWeek, /r="13\.5"/);
+  assert.doesNotMatch(dualFive, /quota-outer-arc/);
+  assert.match(dualFive, /r="9\.5"/);
+  const dualCard = ctx.card(codex);
+  assert.match(dualCard, /双环额度/);
+  assert.match(dualCard, /周额度（外圈）/);
+  assert.match(dualCard, /5 小时（内圈）/);
+
+  ctx.hudLang = "en";
+  assert.match(ctx.card(oc), /Triple Ring/);
+  assert.match(ctx.card(oc), /Monthly \(outer\)/);
+  assert.match(ctx.card(oc), /Weekly \(middle\)/);
+  assert.match(ctx.card(oc), /5-hour \(inner\)/);
+  assert.match(ctx.card(codex), /Dual Ring/);
+
+  // Note3: 仅单圈（仅 5h）时卡片与标题不得误称「内圈」
+  const singleFive = { instanceId: "codex", driver: "codex", logoKey: "codex", name: "Codex", monthly: null, weekly: null, fiveHour: { kind: "fiveHour", label: "5-hour", windowDurationMins: 300, remainingPct: 80, tone: "ok", reset: "2h", burnShort: null, justReset: false } };
+  ctx.hudLang = "zh";
+  assert.doesNotMatch(ctx.card(singleFive), /内圈/, "单圈卡片不称内圈");
+  assert.doesNotMatch(ctx.markup(singleFive), /内圈/, "单圈标题不称内圈");
+  assert.match(ctx.card(singleFive), /5 小时/);
+  ctx.hudLang = "en";
+  assert.doesNotMatch(ctx.card(singleFive), /\(inner\)/i, "single-ring card must not say inner");
+  assert.doesNotMatch(ctx.markup(singleFive), /\(inner\)/i, "single-ring title must not say inner");
+  assert.match(ctx.card(singleFive), /5-hour/);
+});
+
+test("running mapping: AGY Gemini vs Claude pools, opencode-go/* and muse/* model routing, idle and subagents", () => {
+  const ctx = vm.createContext({
+    readLiveT3State: () => ctx.live,
+    toEpochMs: (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null),
+    formatResetShort: (v) => v || null,
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+  });
+  vm.runInContext(
+    `${sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair(")}\n` +
+    `this.compute = computeQuotaAndContext;`,
+    ctx
+  );
+  const baseProviders = [
+    {
+      instanceId: "codex",
+      driver: "codex",
+      usageLimits: { windows: [{ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 10 }, { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 10 }] },
+    },
+    {
+      instanceId: "antigravity",
+      driver: "antigravity",
+      usageLimits: {
+        windows: [
+          { id: "3p-5h", kind: "fiveHour", label: "Claude & GPT · 5-hour", windowDurationMins: 300, usedPercent: 49 },
+          { id: "gem-5h", kind: "fiveHour", label: "Gemini · 5-hour", windowDurationMins: 300, usedPercent: 19 },
+          { id: "3p-wk", kind: "weekly", label: "Claude & GPT · Weekly", windowDurationMins: 10080, usedPercent: 53 },
+          { id: "gem-wk", kind: "weekly", label: "Gemini · Weekly", windowDurationMins: 10080, usedPercent: 5 },
+        ],
+      },
+    },
+    {
+      instanceId: "muse",
+      driver: "muse",
+      usageLimits: { windows: [{ id: "session", kind: "session", label: "Session", windowDurationMins: 300, usedPercent: 2 }, { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 65 }] },
+    },
+    {
+      instanceId: "opencode-go",
+      driver: "opencode",
+      usageLimits: { windows: [{ id: "wk", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 20 }, { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 5 }] },
+    },
+  ];
+  const computeRunning = (live, stats) => {
+    ctx.live = live;
+    const out = JSON.parse(JSON.stringify(ctx.compute(stats)));
+    return out.runningQuotaRingIds || [];
+  };
+  const statsFor = (provider, extra = {}) => ({ ok: true, provider, tokens: {}, cache: {}, ...extra });
+
+  // AGY Gemini model lights only the Gemini pool ring
+  let running = computeRunning(
+    { selectedProvider: "antigravity", selectedModel: "gemini-4-neon", usage: { providers: baseProviders } },
+    statsFor("antigravity", { isRunning: true })
+  );
+  assert.deepEqual(running, ["antigravity:gemini"]);
+
+  // AGY Claude/GPT model lights only the Claude pool ring
+  running = computeRunning(
+    { selectedProvider: "antigravity", selectedModel: "claude-sonnet-4", usage: { providers: baseProviders } },
+    statsFor("antigravity", { isRunning: true })
+  );
+  assert.deepEqual(running, ["antigravity:claude"]);
+
+  running = computeRunning(
+    { selectedProvider: "antigravity", selectedModel: "gpt-5-codex", usage: { providers: baseProviders } },
+    statsFor("antigravity", { isRunning: true })
+  );
+  assert.deepEqual(running, ["antigravity:claude"]);
+
+  // Claude Code host running an opencode-go/* model lights OpenCode Go
+  running = computeRunning(
+    { selectedProvider: "claudeagent", selectedModel: "opencode-go/beam-free", usage: { providers: baseProviders } },
+    statsFor("claudeagent", { isRunning: true })
+  );
+  assert.deepEqual(running, ["opencode-go"]);
+
+  // Claude Code host running a muse/* model lights Muse
+  running = computeRunning(
+    { selectedProvider: "claudeagent", selectedModel: "muse/ember-1.1", usage: { providers: baseProviders } },
+    statsFor("claudeagent", { isRunning: true })
+  );
+  assert.deepEqual(running, ["muse"]);
+
+  // Direct codex provider
+  running = computeRunning(
+    { selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers: baseProviders } },
+    statsFor("codex", { isRunning: true })
+  );
+  assert.deepEqual(running, ["codex"]);
+
+  // Idle main thread lights nothing (no Fiber document in this VM)
+  running = computeRunning(
+    { selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers: baseProviders } },
+    statsFor("codex", { isRunning: false })
+  );
+  assert.deepEqual(running, []);
+
+  // Running subagent with its own driver lights that ring even when main is idle
+  running = computeRunning(
+    { selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers: baseProviders } },
+    statsFor("codex", { isRunning: false, subagents: [{ status: "running", driver: "muse", completedAt: null }] })
+  );
+  assert.deepEqual(running, ["muse"]);
+
+  // Completed subagent does not light a ring
+  running = computeRunning(
+    { selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers: baseProviders } },
+    statsFor("codex", { isRunning: false, subagents: [{ status: "running", driver: "muse", completedAt: "2026-01-01T00:00:00Z" }] })
+  );
+  assert.deepEqual(running, []);
+
+  // B4: stats.taskRuntime.mainRunning 为 boolean 时主线程以它为准，子代理运行不误亮主模型
+  running = computeRunning(
+    { selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers: baseProviders } },
+    statsFor("codex", { isRunning: true, taskRuntime: { isRunning: true, mainRunning: false, activeSubagentCount: 1 }, subagents: [{ status: "running", driver: "muse", completedAt: null }] })
+  );
+  assert.deepEqual(running, ["muse"], "mainRunning=false 时仅返回 muse 子代理，不返回 codex 主环");
+
+  running = computeRunning(
+    { selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers: baseProviders } },
+    statsFor("codex", { isRunning: true, taskRuntime: { isRunning: true, mainRunning: false, activeSubagentCount: 1 } })
+  );
+  assert.deepEqual(running, [], "mainRunning=false 且无子代理明细时主环不亮");
+
+  running = computeRunning(
+    { selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers: baseProviders } },
+    statsFor("codex", { isRunning: false, taskRuntime: { isRunning: true, mainRunning: true, activeSubagentCount: 0 } })
+  );
+  assert.deepEqual(running, ["codex"], "mainRunning=true 时主环亮（不被 isRunning=false 误关）");
+});
+
+test("running mapping: Fiber sidebar threads (runtime/latestRun/remoteWorking) light their provider rings", () => {
+  const ctx = vm.createContext({
+    readLiveT3State: () => ctx.live,
+    toEpochMs: (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null),
+    formatResetShort: (v) => v || null,
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+  });
+  vm.runInContext(
+    `${sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair(")}\n` +
+    `this.compute = computeQuotaAndContext;`,
+    ctx
+  );
+  const providers = [
+    {
+      instanceId: "codex",
+      driver: "codex",
+      usageLimits: { windows: [{ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 10 }] },
+    },
+    {
+      instanceId: "antigravity",
+      driver: "antigravity",
+      usageLimits: {
+        windows: [
+          { id: "gem-wk", kind: "weekly", label: "Gemini · Weekly", windowDurationMins: 10080, usedPercent: 5 },
+          { id: "3p-wk", kind: "weekly", label: "Claude & GPT · Weekly", windowDurationMins: 10080, usedPercent: 53 },
+        ],
+      },
+    },
+    {
+      instanceId: "muse",
+      driver: "muse",
+      usageLimits: { windows: [{ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 10 }] },
+    },
+  ];
+  const fiber = {
+    child: {
+      memoizedProps: {
+        // 父级 props 单独出现 provider/model/status/runtime 子对象绝不作为独立任务（B3）
+        providerInstanceId: "muse",
+        status: "running",
+        runtime: { status: "running", provider: "muse" },
+        threads: [
+          { id: "t1", environmentId: "env-a", providerInstanceId: "codex", modelSelection: { model: "gpt-5-codex" }, runtime: { status: "running" } },
+          { id: "t2", environmentId: "env-a", providerInstanceId: "antigravity", modelSelection: { model: "gemini-3-pro" }, latestRun: { status: "running" } },
+          { id: "t3", environmentId: "env-a", providerInstanceId: "antigravity", modelSelection: { model: "claude-sonnet" }, latestRun: { status: "completed" }, remoteWorking: false },
+          { id: "t4", environmentId: "env-a", providerInstanceId: "codex", runtime: { status: "completed" } },
+          // 已删除 / 已归档 / 其他环境 / 不完整线程对象必须过滤（B3 + Note2 同环境）
+          { id: "t5", environmentId: "env-a", providerInstanceId: "antigravity", modelSelection: { model: "claude-sonnet" }, runtime: { status: "running" }, deletedAt: "2026-01-01T00:00:00Z" },
+          { id: "t6", environmentId: "env-a", providerInstanceId: "antigravity", modelSelection: { model: "claude-sonnet" }, runtime: { status: "running" }, archivedAt: "2026-01-01T00:00:00Z" },
+          { id: "t7", environmentId: "env-other", providerInstanceId: "antigravity", modelSelection: { model: "claude-sonnet" }, runtime: { status: "running" } },
+          { environmentId: "env-a", providerInstanceId: "antigravity", modelSelection: { model: "claude-sonnet" }, runtime: { status: "running" } },
+        ],
+      },
+    },
+  };
+  // 旧 alternate 容器：child 持有过期线程，只有 stateNode.current 指向已提交树（Note2 只读已提交树）
+  const staleContainer = {
+    stateNode: { current: fiber },
+    child: {
+      memoizedProps: {
+        threads: [{ id: "stale", environmentId: "env-a", providerInstanceId: "antigravity", modelSelection: { model: "claude-sonnet" }, runtime: { status: "running" } }],
+      },
+    },
+  };
+  const host = { "__reactContainer$fixture": staleContainer };
+  ctx.document = { getElementById: (id) => (id === "root" ? host : null) };
+  ctx.live = { environmentId: "env-a", selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers } };
+  const out = JSON.parse(JSON.stringify(ctx.compute({ ok: true, provider: "codex", isRunning: false, tokens: {}, cache: {} })));
+  assert.ok((out.runningQuotaRingIds || []).includes("codex"), "Fiber runtime.status=running lights codex");
+  assert.ok((out.runningQuotaRingIds || []).includes("antigravity:gemini"), "Fiber latestRun.status=running lights AGY Gemini pool");
+  assert.ok(!(out.runningQuotaRingIds || []).includes("antigravity:claude"), "父 props/已删/已归档/其他环境/旧树/不完整线程均不亮 AGY Claude 池");
+  assert.ok(!(out.runningQuotaRingIds || []).includes("muse"), "父级无模型 props 与嵌套 runtime 子对象绝不单独入队亮 Muse");
+});
+
+test("B3 Fiber routing table: complete threads only light exactly their own ring (AGY Claude / muse / opencode-go)", () => {
+  const ctx = vm.createContext({
+    readLiveT3State: () => ctx.live,
+    toEpochMs: (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null),
+    formatResetShort: (v) => v || null,
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+  });
+  vm.runInContext(
+    `${sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair(")}\n` +
+    `this.compute = computeQuotaAndContext;`,
+    ctx
+  );
+  const providers = [
+    { instanceId: "codex", driver: "codex", usageLimits: { windows: [{ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 10 }] } },
+    {
+      instanceId: "antigravity",
+      driver: "antigravity",
+      usageLimits: {
+        windows: [
+          { id: "gem-wk", kind: "weekly", label: "Gemini · Weekly", windowDurationMins: 10080, usedPercent: 5 },
+          { id: "3p-wk", kind: "weekly", label: "Claude & GPT · Weekly", windowDurationMins: 10080, usedPercent: 53 },
+        ],
+      },
+    },
+    { instanceId: "muse", driver: "muse", usageLimits: { windows: [{ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 10 }] } },
+    { instanceId: "opencode-go", driver: "opencode", usageLimits: { windows: [{ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 10 }] } },
+    { instanceId: "claudeagent", driver: "claudeagent", usageLimits: { windows: [{ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 10 }] } },
+  ];
+  const runningForFiberThreads = (threads, decoyProps = {}) => {
+    const committed = { child: { memoizedProps: { ...decoyProps, threads } } };
+    const container = { stateNode: { current: committed }, child: { memoizedProps: { threads: [{ id: "stale", environmentId: "env-a", providerInstanceId: "codex", modelSelection: { model: "gpt-5-codex" }, runtime: { status: "running" } }] } } };
+    const host = { "__reactContainer$fixture": container };
+    ctx.document = { getElementById: (id) => (id === "root" ? host : null) };
+    ctx.live = { environmentId: "env-a", selectedProvider: "codex", selectedModel: "gpt-5-codex", usage: { providers } };
+    const out = JSON.parse(JSON.stringify(ctx.compute({ ok: true, provider: "codex", isRunning: false, tokens: {}, cache: {} })));
+    return out.runningQuotaRingIds || [];
+  };
+
+  // AGY Claude 线程：嵌套 runtime 子对象与父 props 里的 Gemini 模型绝不双亮
+  assert.deepEqual(
+    runningForFiberThreads(
+      [{ id: "agy-claude", environmentId: "env-a", providerInstanceId: "antigravity", modelSelection: { model: "claude-sonnet-4" }, runtime: { status: "running" } }],
+      { providerInstanceId: "antigravity", modelSelection: { model: "gemini-4-neon" }, status: "running" },
+    ),
+    ["antigravity:claude"],
+    "AGY Claude 仅亮 Claude 池，不亮 Gemini",
+  );
+  // ClaudeAgent muse/ember：仅亮 Muse，不亮宿主 ClaudeAgent
+  assert.deepEqual(
+    runningForFiberThreads(
+      [{ id: "cc-muse", environmentId: "env-a", providerInstanceId: "claudeagent", modelSelection: { model: "muse/ember-1.1" }, latestRun: { status: "running" } }],
+      { providerInstanceId: "claudeagent", modelSelection: { model: "claude-sonnet-4" }, status: "running" },
+    ),
+    ["muse"],
+    "ClaudeAgent muse/ember 仅亮 Muse",
+  );
+  // ClaudeAgent opencode-go/kimi：仅亮 OpenCode Go，不亮宿主 ClaudeAgent
+  assert.deepEqual(
+    runningForFiberThreads(
+      [{ id: "cc-ocg", environmentId: "env-a", providerInstanceId: "claudeagent", modelSelection: { model: "opencode-go/kimi-k2" }, runtime: { status: "running" } }],
+      { providerInstanceId: "claudeagent", modelSelection: { model: "claude-sonnet-4" }, status: "running" },
+    ),
+    ["opencode-go"],
+    "ClaudeAgent opencode-go/kimi 仅亮 OpenCode Go",
+  );
+  // 已归档线程绕过过滤不得亮环
+  assert.deepEqual(
+    runningForFiberThreads(
+      [{ id: "arch", environmentId: "env-a", providerInstanceId: "antigravity", modelSelection: { model: "claude-sonnet-4" }, runtime: { status: "running" }, archivedAt: "2026-01-01T00:00:00Z" }],
+    ),
+    [],
+    "archivedAt 线程不亮环",
+  );
+});
+
+test("renderQuotaRing sets data-hud-quota-running=true only on running rings and removes it when idle", () => {
+  function mockButton() {
+    const attrs = new Map();
+    return {
+      attrs,
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      removeAttribute: (k) => attrs.delete(k),
+      toggleAttribute: (k, on) => { if (on) attrs.set(k, ""); else attrs.delete(k); },
+      hasAttribute: (k) => attrs.has(k),
+      focus() {},
+    };
+  }
+  const buttons = [mockButton(), mockButton()];
+  const quotaRingsMock = { children: buttons, contains: () => false, innerHTML: "" };
+  const ctx = vm.createContext({
+    document: { activeElement: null },
+    quotaRings: quotaRingsMock,
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+  });
+  vm.runInContext(
+    `${sliceBetween("  const HUD_PROVIDER_LOGOS = ", "  // src/renderer/stats-render.ts")}\n` +
+    `this.render = renderQuotaRing; this.markup = hudQuotaRingMarkup;`,
+    ctx
+  );
+  const win = (pct) => ({ kind: "weekly", label: "Weekly", windowDurationMins: 10080, remainingPct: pct, tone: "ok", reset: "3d" });
+  const five = (pct) => ({ kind: "fiveHour", label: "5-hour", windowDurationMins: 300, remainingPct: pct, tone: "ok", reset: "2h" });
+  const providers = [
+    { instanceId: "codex", driver: "codex", logoKey: "codex", name: "Codex", weekly: win(60), fiveHour: five(80) },
+    { instanceId: "muse", driver: "muse", logoKey: "muse", name: "Muse", weekly: win(50), fiveHour: five(70) },
+  ];
+  ctx.render(providers, "codex", ["muse"]);
+  assert.equal(buttons[0].getAttribute("data-hud-quota-running"), null, "idle ring carries no running attribute");
+  assert.equal(buttons[1].getAttribute("data-hud-quota-running"), "true");
+  assert.match(quotaRingsMock.innerHTML, /data-hud-quota-running="true"/, "markup bakes running attribute for the running ring");
+  ctx.render(providers, "codex", []);
+  assert.equal(buttons[1].getAttribute("data-hud-quota-running"), null, "running attribute removed when idle");
+  ctx.render(providers, "codex");
+  assert.equal(buttons[0].getAttribute("data-hud-quota-running"), null, "omitted third arg stays backward compatible and idle");
+});
+
+test("running CSS contract: only outer ring thickens, glass + breathe, reduced-motion off, no banned blues in styles-core", () => {
+  const bundle = source;
+  const stylesCore = fs.readFileSync(path.join(__dirname, "../hud-ui/src/renderer/styles-core.ts"), "utf8");
+  assert.match(bundle, /\.t3-hud-quota-ring\[data-hud-quota-running="true"\][^{]*\{[^}]*backdrop-filter:\s*blur\(12px\)\s*saturate\(170%\)/);
+  assert.match(bundle, /-webkit-backdrop-filter:\s*blur\(12px\)\s*saturate\(170%\)/);
+  assert.match(bundle, /\.t3-hud-quota-ring\[data-hud-quota-running="true"\] \.quota-outer-arc,\s*\.t3-hud-quota-ring\[data-hud-quota-running="true"\] \.quota-outer-track \{ stroke-width: 3\.1; \}/);
+  assert.match(bundle, /\.t3-hud-quota-ring\.is-triple\[data-hud-quota-running="true"\] \.quota-outer-arc,\s*\.t3-hud-quota-ring\.is-triple\[data-hud-quota-running="true"\] \.quota-outer-track \{ stroke-width: 2\.7; \}/);
+  assert.match(bundle, /transition:[^;]*stroke-width \.24s ease/);
+  assert.match(bundle, /@keyframes t3-hud-quota-breathe/);
+  assert.match(bundle, /animation: t3-hud-quota-breathe 2\.2s ease-in-out infinite/);
+  assert.match(bundle, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.t3-hud-quota-ring\[data-hud-quota-running="true"\] \{ animation: none !important; \}/);
+  // Inner/middle arcs must never be thickened by the running state
+  assert.doesNotMatch(bundle, /\[data-hud-quota-running="true"\][^{]*\.quota-(five|week)-arc[^{]*\{ stroke-width/);
+  // Idle rings stay frameless and transparent
+  assert.match(bundle, /\.t3-hud-quota-ring \{[^}]*background: transparent;[^}]*backdrop-filter: none;/);
+  const bannedBlueRe = /#(?:2563eb|3980f6|3b82f6|1d4ed8|eff6ff|dbeafe|bfdbfe|60a5fa|93c5fd|dbe4f0|f1f6ff|c8dcff)\b/i;
+  assert.doesNotMatch(stylesCore, bannedBlueRe, "styles-core must not introduce banned blue hexes");
+});
+
+function runningQuotaFixture(environmentId = "env-a") {
+  const providers = ["muse", "codex", "antigravity"].map(driver => ({
+    instanceId: driver, driver, usageLimits: {
+      windows: (driver === "antigravity" ? ["Gemini · Weekly", "Claude & GPT · Weekly"] : ["Weekly"])
+        .map((label, i) => ({ id: "wk-" + i, kind: "weekly", label, windowDurationMins: 10080, usedPercent: 10 })),
+    },
+  }));
+  const live = { environmentId, usage: { providers }, selectedProvider: "codex", selectedModel: "gpt-5-codex" };
+  const ctx = vm.createContext({ readLiveT3State: () => live, formatResetShort: () => "", hudLang: "zh" });
+  vm.runInContext(
+    sliceBetween("  function toEpochMs(", "  // src/renderer/backend-rpc.ts") +
+    sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair("), ctx);
+  return {
+    ctx, live,
+    running: stats => Array.from(ctx.computeQuotaAndContext(stats).runningQuotaRingIds),
+    fiber: thread => {
+      const current = { child: { memoizedProps: { threads: [thread] } } };
+      ctx.document = { getElementById: () => ({ __reactContainer$app: { stateNode: { current } } }) };
+      return Array.from(ctx.computeQuotaAndContext({ ok: true, isRunning: false, tokens: {}, cache: {} }).runningQuotaRingIds);
+    },
+  };
+}
+
+for (const [name, fields, expected] of [["Codex", { driver: "codex" }, ["codex"]], ["unknown", {}, []]]) {
+  test("B4 idle Muse main never supplies model or provider to child with " + name + " driver", () => {
+    const { live, running } = runningQuotaFixture();
+    live.selectedModel = "muse/ember-1.1";
+    live.selectedProvider = "claudeagent";
+    assert.deepEqual(running({ ok: true, tokens: {}, cache: {}, isRunning: true, taskRuntime: { mainRunning: false, activeSubagentCount: 1 },
+      subagents: [{ status: "running", ...fields }] }), expected);
+  });
+}
+
+test("B4 actual remote projection and local fallback retain the child platform through quota computation", () => {
+  const { ctx, running } = runningQuotaFixture();
+  for (const fields of [{ driver: "muse" }, { driver: "claudeagent", model: "muse/ember-1.1", provider: "claudeagent", providerInstanceId: "cc-1" }]) {
+    const payload = ctx.buildProjectionPayload({
+      thread: { id: "main", modelSelection: { provider: "codex", model: "gpt-5-codex" } },
+      providerTurns: [], subagents: [{ childThreadId: "child", status: "running", ...fields }],
+    }, "env-a");
+    const stats = ctx.buildLocalProjectionFallback(payload);
+    assert.equal(stats.taskRuntime.mainRunning, false);
+    assert.equal(stats.taskRuntime.activeSubagentCount, 1);
+    assert.deepEqual(running(stats), ["muse"]);
+    for (const [key, value] of Object.entries(fields)) assert.equal(stats.subagents[0][key], value);
+  }
+});
+
+for (const field of ["provider", "instanceId", "driver", "providerInstanceId"]) {
+  test("B3 explicit modelSelection." + field + " beats AGY GPT pool inference", () => {
+    const { fiber } = runningQuotaFixture();
+    const thread = { id: "t", environmentId: "env-a", latestRun: { status: "running" }, modelSelection: { model: "gpt-5-codex" } };
+    assert.deepEqual(fiber({ ...thread, modelSelection: { ...thread.modelSelection, [field]: "codex" } }), ["codex"]);
+    if (field !== "instanceId") assert.deepEqual(fiber({ ...thread, [field]: "codex" }), ["codex"]);
+  });
+}
+
+test("B3 unknown local environment cannot scan remote Fiber threads", () => {
+  const { fiber, ctx } = runningQuotaFixture("");
+  const remote = { id: "t", environmentId: "remote", providerInstanceId: "muse", latestRun: { status: "running" } };
+  assert.deepEqual(fiber(remote), []);
+  ctx.hudLocalQuotaEnvironmentId = "local";
+  assert.deepEqual(fiber(remote), []);
+  assert.deepEqual(fiber({ ...remote, environmentId: "local" }), ["muse"]);
 });

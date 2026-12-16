@@ -365,7 +365,7 @@ export function refreshExternalQuotas(force = false, fromPendingFollowUp = false
         if (latestStats) __fwd.renderTopbarStats(latestStats);
         else {
           const quota = __fwd.computeQuotaAndContext(null);
-          __fwd.renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+          __fwd.renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId, quota.runningQuotaRingIds);
           __fwd.scheduleLayoutSync();
           if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider) {
             __fwd.renderQuotaRingPopover(currentPopoverProvider);
@@ -414,7 +414,7 @@ export function scheduleAgyManualPendingPoll(seq: number, targetEnvId: string, b
       __fwd.renderTopbarStats(latestStats);
     } else {
       const quota = __fwd.computeQuotaAndContext(null);
-      __fwd.renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+      __fwd.renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId, quota.runningQuotaRingIds);
       __fwd.scheduleLayoutSync();
       if (typeof popover !== "undefined" && popover?.classList?.contains("visible") && currentPopoverMode === "quota" && currentPopoverProvider) {
         __fwd.renderQuotaRingPopover(currentPopoverProvider);
@@ -538,7 +538,7 @@ export function triggerManualAgyQuotaProbe(): void {
       __fwd.renderTopbarStats(latestStats);
     } else {
       const quota = __fwd.computeQuotaAndContext(null);
-      __fwd.renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId);
+      __fwd.renderQuotaRing(quota.providerQuotas, quota.activeQuotaRingId, quota.runningQuotaRingIds);
       __fwd.scheduleLayoutSync();
       rerenderPopover();
     }

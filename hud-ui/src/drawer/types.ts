@@ -1,5 +1,4 @@
 import type {
-  HudArtifactListAppsResponse,
   HudBoardArtifact,
   HudBoardSnapshot,
   HudGuardianStatusResponse,
@@ -23,29 +22,6 @@ export interface HubRpcEnvelope<T = unknown> {
   readonly message?: string;
   readonly data?: T;
   readonly result?: T;
-}
-
-export type PromptConfig = {
-  enabled: boolean;
-  source: "claude_code" | "ollama";
-  model: string;
-  thinking: "auto" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
-};
-
-export interface PromptOption {
-  id: string;
-  labelZh: string;
-  labelEn: string;
-}
-
-export interface PromptSettings {
-  config: PromptConfig;
-  sources: PromptOption[];
-  models: PromptOption[];
-  thinkingLevels?: PromptOption[];
-  resolvedModel: string | null;
-  gatewayReachable: boolean;
-  recovered: boolean;
 }
 
 export type ProviderResourceKind = "mcp" | "skills" | "plugins";
@@ -171,15 +147,6 @@ export interface TaskRuntimeState {
   elapsedMs: number | null;
 }
 
-/**
- * @deprecated Inline sidebar preview was removed; artifacts open in the T3 native side panel.
- * Kept for DrawerState shape compatibility only and is always null.
- */
-export interface DockPreviewState {
-  readonly name: string;
-  readonly content: string;
-}
-
 export interface DrawerState {
   open: boolean;
   tab: string;
@@ -188,13 +155,6 @@ export interface DrawerState {
   planPinned: boolean;
   planHovering: boolean;
   planActivationPointerType: string;
-  artifactDockEnabled: boolean;
-  artifactDockOpen: boolean;
-  artifactMenuIndex: number | null;
-  artifactApps: Record<string, HudArtifactListAppsResponse>;
-  artifactMenuLoading: boolean;
-  /** @deprecated Inline sidebar preview was removed; kept for state-shape compatibility and is always null. */
-  dockPreview: DockPreviewState | null;
   hubSettingsOpen: boolean;
   hubSettingsTab: string;
   providerResProvider: string;
@@ -472,7 +432,6 @@ export type ThreadDrawerInstaller = (
 ) => void;
 
 export interface SidecarHubApi {
-  promptPlan?: (threadId: string) => NormalizedBoardStep[];
   readonly installThreadDrawer: ThreadDrawerInstaller | null;
   readonly options: MountSidecarOptions;
   readonly pluginHost: HubPluginHost;
@@ -489,6 +448,32 @@ export interface SidecarHubApi {
 export interface TsrRouterLike {
   readonly state?: { readonly location?: { readonly pathname?: string; readonly searchStr?: string } };
   subscribe?: (...args: unknown[]) => (() => void) | { unsubscribe?: () => void };
+  navigate?: (opts: { readonly to: string; readonly params?: Record<string, string> }) => unknown;
+}
+
+export type WorkStatusBucket = "waiting" | "working" | "unread";
+export type WorkStatusFilter = "all" | WorkStatusBucket;
+
+export interface WorkStatusItem {
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly bucket: WorkStatusBucket;
+  readonly needsInput: boolean;
+  readonly projectLabel: string;
+  readonly environmentLabel: string;
+  readonly showEnvironmentLabel: boolean;
+  readonly runningSubagents: number;
+  readonly sortMs: number;
+  readonly isCurrent: boolean;
+}
+
+export interface WorkStatusSnapshot {
+  readonly threads: ReadonlyArray<Record<string, unknown>>;
+  readonly projects: ReadonlyArray<Record<string, unknown>>;
+  readonly environmentLabels: ReadonlyMap<string, string>;
+  readonly router: unknown;
+  readonly source: "fiber" | "fallback" | "none";
 }
 
 export interface RemoteProjectIdentity {
@@ -530,8 +515,9 @@ export interface DrawerRuntime {
   titleSlot: HTMLElement | null;
   updateHandle: HTMLElement | null;
   settingsPanel: HTMLElement | null;
-  artifactDock: HTMLElement | null;
   liveBoard: HTMLElement | null;
+  workStatusPanel: HTMLElement | null;
+  readonly refreshWorkStatus?: (force?: boolean) => void;
   cachedTitleAnchor: Element | null;
   cachedComposerShell: Element | null;
   cachedComposerSurface: Element | null;
@@ -584,8 +570,6 @@ export interface DrawerRuntime {
   readonly placeTitleControls: () => boolean;
   readonly renderHubSettingsPanel: () => void;
   readonly setHubSettingsOpen: (open: boolean, tab?: string | null) => void;
-  readonly renderArtifactDock: () => void;
-  readonly resetArtifactDockScope: () => void;
   readonly boardData: () => NormalizedBoard;
   readonly boardProblem: () => string;
   readonly boardMismatch: () => boolean;

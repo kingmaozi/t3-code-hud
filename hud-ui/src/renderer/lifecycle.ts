@@ -44,7 +44,6 @@ import {
   updateLayoutPosition,
 } from "./layout";
 import { buildProjectionPayload, fetchRemoteThreadProjection, getHudRemoteProject, readFiberThreadProjection } from "./projection";
-import { installPromptSuggestions } from "./prompt-suggestion";
 import { buildLocalProjectionFallback } from "./projection-fallback";
 import { clearExternalQuotaPendingTimer, invalidateAgyManualProbe, isConfirmedLocalQuotaEnv, refreshExternalQuotas } from "./quota-external";
 import {
@@ -398,12 +397,21 @@ function getChatColumn(): Element | null {
   return cachedChatCol;
 }
 
-const prompts = popoutScope ? null : installPromptSuggestions();
+function removeStalePromptGhost(): void {
+  if (typeof document.querySelectorAll !== "function") return;
+  document.querySelectorAll("#t3-hud-prompt-ghost").forEach((el) => {
+    const ph = el.parentElement?.querySelector<HTMLElement>(
+      '[data-placeholder],[data-lexical-placeholder],[data-slot="composer-placeholder"]',
+    );
+    if (ph && ph.style.visibility === "hidden") ph.style.visibility = "";
+    el.remove();
+  });
+}
+if (!popoutScope) removeStalePromptGhost();
 
 export function onRouteMaybeChanged(): boolean {
   const next = getRouteHint();
   if (next !== currentPathHint) {
-    prompts?.cancel();
     __set_currentPathHint(next);
     void refreshStats(true);
     scheduleLayoutSync();
@@ -445,13 +453,11 @@ function runRouteWatch(): void {
   if (!unsubscribeRouter) ensureRouterSubscription();
   const next = getRouteHint();
   if (next !== currentPathHint) {
-    prompts?.cancel();
     __set_currentPathHint(next);
     void refreshStats(true);
     return;
   }
   const live = readLiveT3State();
-  prompts?.check(live.selectedProvider);
   (refreshStats as unknown as RefreshStatsMeta)._observeSelection?.(live);
   const mSig = `${live.selectedProvider || ""}:${live.selectedModel || ""}`;
   const pSig = `${mSig}:${live.usage?.contextWindow?.usedTokens ?? ""}`;
@@ -506,10 +512,8 @@ function flushDomMutationFrame(): void {
   domMutationPending = false;
   if (relevant || statsInFlight) (refreshStats as unknown as RefreshStatsMeta)._observeSelection?.(readLiveT3State());
   if (!relevant) return;
-  prompts?.checkGhost();
   const next = getRouteHint();
   if (next !== currentPathHint) {
-    prompts?.cancel();
     __set_currentPathHint(next);
     void refreshStats(true);
   }
@@ -681,7 +685,7 @@ async function pollLoop(): Promise<void> {
 const stopThreadPortals = popoutScope ? null : watchThreadPortals(previousDrawers);
 window.__t3HudCleanup = () => {
   __set_disposed(true);
-  prompts?.dispose();
+  removeStalePromptGhost();
   disposeWsRpc();
   restoreHistory();
   const snapshots = stopThreadPortals?.();

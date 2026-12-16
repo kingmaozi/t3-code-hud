@@ -993,20 +993,17 @@ test("primary button contrast CSS uses zero-specificity :where() reset and light
   assert.match(styleText, /\.hub-arc-btn\.is-primary\{border-color:var\(--hub-active\);background:var\(--hub-active\);color:var\(--hub-on-active\);font-weight:560\}/);
 
   // Light theme: .hub-arc-btn.is-primary resolves distinct background (--hub-active) vs foreground (--hub-on-active)
-  // while inline #t3-hub-artifact-dock stays isolated from Hub inline theme tokens (follows host sidebar theme)
   const rootEl = dom.byId.get("t3-sidecar-hub-root");
-  const dockEl = dom.byId.get("t3-hub-artifact-dock");
+  assert.equal(dom.byId.get("t3-hub-artifact-dock"), undefined, "no artifact dock DOM after removal");
   assert.equal(rootEl.style.getPropertyValue("--hub-active"), "#111111");
   assert.equal(rootEl.style.getPropertyValue("--hub-on-active"), "#ffffff");
   assert.notEqual(rootEl.style.getPropertyValue("--hub-active"), rootEl.style.getPropertyValue("--hub-on-active"));
-  assert.equal(dockEl.style.getPropertyValue("--hub-active"), "");
 
   // Dark theme: .hub-arc-btn.is-primary flips to high-contrast light fill + dark text
   sandbox.window.dispatchEvent(new sandbox.CustomEvent("t3-hub-theme-change", { detail: { theme: "dark" } }));
   assert.equal(rootEl.style.getPropertyValue("--hub-active"), "#fafafa");
   assert.equal(rootEl.style.getPropertyValue("--hub-on-active"), "#0a0a0a");
   assert.notEqual(rootEl.style.getPropertyValue("--hub-active"), rootEl.style.getPropertyValue("--hub-on-active"));
-  assert.equal(dockEl.style.getPropertyValue("--hub-active"), "");
 
   // Drawer hot-reload must NOT replay unverified plugin factories on its own; host verifies & re-injects enabled plugins
   assert.equal(sandbox.window.__t3HubPluginHost.isMounted("t3-hub-memory"), true);

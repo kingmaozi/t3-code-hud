@@ -71,6 +71,330 @@ export function selectHudFiveHourWindow<T extends { id?: string; kind?: string; 
   );
 }
 
+export function isMonthlyWindow(
+  w: { id?: string | null; kind?: string | null; label?: string | null; windowDurationMins?: number | null } | null | undefined,
+): boolean {
+  if (!w) return false;
+  const kind = String(w.kind || "").trim().toLowerCase();
+  if (kind === "monthly") return true;
+  if (kind === "fivehour" || kind === "five_hour" || kind === "5h" || kind === "daily" || kind === "weekly" || kind === "session") {
+    return false;
+  }
+  if (typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0) {
+    return w.windowDurationMins >= 28 * 1440;
+  }
+  return /monthly|month|月/i.test(`${w.id || ""} ${w.label || ""}`);
+}
+
+export function resolveQuotaRingIdsForProvider(
+  rawProvider: string | null | undefined,
+  rawModel: string | null | undefined,
+  providerQuotas: QuotaRingProviderItem[],
+): string[] {
+  const quotas = Array.isArray(providerQuotas) ? providerQuotas : [];
+  if (!quotas.length) return [];
+  const providerRaw = String(rawProvider || "").trim().toLowerCase();
+  const modelRaw = String(rawModel || "").trim().toLowerCase();
+  const findId = (pred: (q: QuotaRingProviderItem) => boolean): string | null => {
+    const hit = quotas.find(pred);
+    return hit ? hit.instanceId : null;
+  };
+  const fields = (q: QuotaRingProviderItem): string =>
+    `${q.instanceId || ""} ${q.providerInstanceId || ""} ${q.driver || ""} ${q.logoKey || ""}`.toLowerCase();
+  // Model-prefix routing wins over the host provider (Claude Code may run
+  // opencode-go/* or muse/* models behind a claude/claudeagent host).
+  if (/(?:^|\/)opencode-go(?:\/|$)/.test(modelRaw) || modelRaw.startsWith("opencode-go")) {
+    const hit =
+      findId((q) => String(q.instanceId || "").toLowerCase() === "opencode-go") ||
+      findId((q) => fields(q).includes("opencode-go")) ||
+      findId((q) => fields(q).includes("opencode"));
+    if (hit) return [hit];
+  }
+  if (modelRaw.startsWith("muse/") || /(?:^|\/)muse(?:\/|$)/.test(modelRaw)) {
+    const hit =
+      findId((q) => String(q.instanceId || "").toLowerCase() === "muse") ||
+      findId((q) => fields(q).split(/[\s:_-]+/).includes("muse"));
+    if (hit) return [hit];
+  }
+  const isThirdPartyModel = /opus|sonnet|haiku|claude|gpt|o1\b|o3\b|o4\b/i.test(modelRaw);
+  const isGeminiModel = /gemini/i.test(modelRaw);
+  const isAgyProvider = providerRaw === "antigravity" || providerRaw.startsWith("antigravity");
+  if (isAgyProvider || (!providerRaw && (isThirdPartyModel || isGeminiModel))) {
+    const geminiRing = findId((q) => String(q.instanceId || "").toLowerCase().endsWith(":gemini"));
+    const claudeRing = findId((q) => String(q.instanceId || "").toLowerCase().endsWith(":claude"));
+    const baseRing = findId(
+      (q) =>
+        String(q.providerInstanceId || "").toLowerCase() === "antigravity" &&
+        !String(q.instanceId || "").toLowerCase().includes(":"),
+    );
+    const manualRing = findId((q) => String(q.instanceId || "").toLowerCase() === "antigravity:manual");
+    if (isThirdPartyModel) {
+      if (claudeRing) return [claudeRing];
+      // An unsplit antigravity ring is the Gemini pool; a manual placeholder
+      // is pool-agnostic and may still light up.
+      if (baseRing && quotas.find((q) => q.instanceId === baseRing)?.driver === "antigravity-claude") return [baseRing];
+      if (manualRing && !geminiRing && !claudeRing) return [manualRing];
+      return [];
+    }
+    if (isGeminiModel) {
+      if (geminiRing) return [geminiRing];
+      if (baseRing) return [baseRing];
+      if (manualRing) return [manualRing];
+      return [];
+    }
+    if (isAgyProvider) {
+      if (baseRing) return [baseRing];
+      if (manualRing && !geminiRing && !claudeRing) return [manualRing];
+      // Model unknown: mirror the active-ring default (Gemini pool first).
+      const fallback = geminiRing || claudeRing || manualRing;
+      return fallback ? [fallback] : [];
+    }
+  }
+  if (providerRaw) {
+    const exact =
+      findId((q) => String(q.instanceId || "").toLowerCase() === providerRaw) ||
+      findId((q) => String(q.providerInstanceId || "").toLowerCase() === providerRaw) ||
+      findId((q) => String(q.driver || "").toLowerCase() === providerRaw) ||
+      findId((q) => String(q.logoKey || "").toLowerCase() === providerRaw);
+    if (exact) return [exact];
+    const normalized = providerRaw.replace(/^acpregistry[_:-]?/, "");
+    if (normalized !== providerRaw) {
+      const hit =
+        findId((q) => fields(q).includes(normalized)) || findId((q) => fields(q).includes(providerRaw));
+      if (hit) return [hit];
+    }
+    if (providerRaw.includes("devin")) {
+      const hit = findId((q) => fields(q).includes("devin"));
+      if (hit) return [hit];
+    }
+    if (providerRaw.includes("opencode-go")) {
+      const hit =
+        findId((q) => String(q.instanceId || "").toLowerCase() === "opencode-go") ||
+        findId((q) => fields(q).includes("opencode-go")) ||
+        findId((q) => fields(q).includes("opencode"));
+      if (hit) return [hit];
+    }
+    if (providerRaw.includes("opencode")) {
+      const hit = findId((q) => fields(q).includes("opencode"));
+      if (hit) return [hit];
+    }
+    if (providerRaw === "openai") {
+      const hit = findId((q) => fields(q).includes("codex") || fields(q).includes("openai"));
+      if (hit) return [hit];
+    }
+    if (providerRaw === "claudeagent" || providerRaw === "claude") {
+      const hit =
+        findId((q) => String(q.instanceId || "").toLowerCase() === "claudeagent") ||
+        findId((q) => String(q.instanceId || "").toLowerCase() === "claude") ||
+        findId((q) => String(q.driver || "").toLowerCase() === providerRaw);
+      if (hit) return [hit];
+    }
+    if (providerRaw.includes("muse")) {
+      const hit = findId((q) => fields(q).includes("muse"));
+      if (hit) return [hit];
+    }
+    if (providerRaw.includes("codex")) {
+      const hit = findId((q) => fields(q).includes("codex"));
+      if (hit) return [hit];
+    }
+  }
+  // No usable provider: fall back to well-known model keywords only when a
+  // matching ring actually exists.
+  if (/(?:^|\/)codex(?:\/|$)/.test(modelRaw) || modelRaw.startsWith("codex")) {
+    const hit = findId((q) => fields(q).includes("codex"));
+    if (hit) return [hit];
+  }
+  if (modelRaw.includes("devin")) {
+    const hit = findId((q) => fields(q).includes("devin"));
+    if (hit) return [hit];
+  }
+  return [];
+}
+
+export function readRunningFiberProviders(targetEnvironmentId?: string | null): Array<{ provider: string; model: string }> {
+  const out: Array<{ provider: string; model: string }> = [];
+  const expectedEnv = targetEnvironmentId?.trim().toLowerCase();
+  if (!expectedEnv) return out;
+  try {
+    const rootOf = (): Record<string, unknown> | null => {
+      try {
+        const getter = (globalThis as Record<string, unknown>)["getHudReactRoot"];
+        if (typeof getter === "function") {
+          const root = (getter as () => unknown)();
+          if (root && typeof root === "object") return root as Record<string, unknown>;
+        }
+      } catch {
+        // fall through to document root
+      }
+      const doc = (globalThis as Record<string, unknown>)["document"] as
+        | { getElementById?: (id: string) => unknown; querySelector?: (sel: string) => unknown }
+        | undefined;
+      if (!doc) return null;
+      const byId = typeof doc.getElementById === "function" ? doc.getElementById("root") : null;
+      if (byId && typeof byId === "object") return byId as Record<string, unknown>;
+      const bySel = typeof doc.querySelector === "function" ? doc.querySelector("#root") : null;
+      return bySel && typeof bySel === "object" ? (bySel as Record<string, unknown>) : null;
+    };
+    const rootEl = rootOf();
+    if (!rootEl) return out;
+    const keys = Object.keys(rootEl);
+    const fk = keys.find((k) => k.startsWith("__reactContainer")) || keys.find((k) => k.startsWith("__reactFiber"));
+    if (!fk) return out;
+    let entry = rootEl[fk] as Record<string, unknown> | null | undefined;
+    const ancestors = new Set<unknown>();
+    while (entry?.["return"] && !(entry["stateNode"] as Record<string, unknown> | undefined)?.["current"] && ancestors.size < 400 && !ancestors.has(entry)) {
+      ancestors.add(entry);
+      entry = entry["return"] as Record<string, unknown> | null | undefined;
+    }
+    if (entry?.["return"] && !(entry["stateNode"] as Record<string, unknown> | undefined)?.["current"]) {
+      return out;
+    }
+    const committedRoot =
+      (entry?.["stateNode"] as Record<string, unknown> | undefined)?.["current"] ||
+      entry?.["current"] ||
+      entry;
+    const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object";
+    const statusIsRunning = (v: unknown): boolean =>
+      typeof v === "string" && ["running", "starting", "in_progress", "in-progress"].includes(v.trim().toLowerCase());
+    const strOf = (...vals: unknown[]): string => {
+      for (const v of vals) {
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+      return "";
+    };
+    const isCompleteThread = (o: Record<string, unknown>): boolean => {
+      const hasId = typeof o["id"] === "string" && o["id"].trim() !== "";
+      const hasEnv = typeof o["environmentId"] === "string" && o["environmentId"].trim() !== "";
+      const hasRunObj = isRecord(o["runtime"]) || isRecord(o["latestRun"]);
+      return hasId && hasEnv && hasRunObj;
+    };
+    const inspectThread = (o: Record<string, unknown>): void => {
+      if (!isCompleteThread(o)) return;
+      if (o["deletedAt"] || o["archivedAt"] || o["deleted"] === true || o["archived"] === true) return;
+      const threadEnv = String(o["environmentId"] || "").trim().toLowerCase();
+      if (threadEnv !== expectedEnv) return;
+      const runtime = isRecord(o["runtime"]) ? (o["runtime"] as Record<string, unknown>) : null;
+      const latestRun = isRecord(o["latestRun"]) ? (o["latestRun"] as Record<string, unknown>) : null;
+      const running =
+        o["remoteWorking"] === true ||
+        statusIsRunning(runtime?.["status"]) ||
+        statusIsRunning(latestRun?.["status"]) ||
+        statusIsRunning(o["runStatus"]);
+      if (!running) return;
+      const modelSelection = isRecord(o["modelSelection"]) ? (o["modelSelection"] as Record<string, unknown>) : null;
+      const provider = strOf(
+        modelSelection?.provider, modelSelection?.instanceId, o.providerInstanceId,
+        modelSelection?.providerInstanceId, o.provider, o.driver, modelSelection?.driver,
+      );
+      const model = strOf(modelSelection?.model, o.model);
+      if (!provider && !model) return;
+      if (!out.some((t) => t.provider === provider && t.model === model)) out.push({ provider, model });
+    };
+    const inspectContainer = (value: unknown): void => {
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (isRecord(item)) inspectThread(item);
+        }
+        return;
+      }
+      if (isRecord(value)) inspectThread(value);
+    };
+    const seen = new Set<unknown>();
+    const stack: unknown[] = committedRoot ? [committedRoot] : [];
+    let visited = 0;
+    while (stack.length && visited < 2500) {
+      const node = stack.pop();
+      if (!isRecord(node)) continue;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      visited++;
+      if (node["sibling"]) stack.push(node["sibling"]);
+      const props = isRecord(node["memoizedProps"]) ? (node["memoizedProps"] as Record<string, unknown>) : null;
+      if (props) {
+        const popout = isRecord(props["popout"]) ? (props["popout"] as Record<string, unknown>) : null;
+        if (popout?.["threadRef"] || props["data-side-chat-pane"] != null) continue;
+        inspectThread(props);
+        try {
+          for (const v of Object.values(props)) inspectContainer(v);
+        } catch {
+          // ignore hostile getters
+        }
+      }
+      let hook: unknown = node["memoizedState"];
+      const seenHooks = new Set<unknown>();
+      for (let i = 0; i < 24 && isRecord(hook) && !seenHooks.has(hook); i++) {
+        seenHooks.add(hook);
+        const ms = hook["memoizedState"];
+        inspectContainer(ms);
+        if (isRecord(ms)) {
+          try {
+            for (const v of Object.values(ms)) inspectContainer(v);
+          } catch {
+            // ignore hostile getters
+          }
+        }
+        hook = hook["next"];
+      }
+      if (node["child"]) stack.push(node["child"]);
+    }
+  } catch {
+    return [];
+  }
+  return out;
+}
+
+export function collectRunningQuotaRingIds(
+  stats: StatsSnapshot | null | undefined,
+  activeProviderRaw: string,
+  activeModelRaw: string,
+  providerQuotas: QuotaRingProviderItem[],
+  targetEnvironmentId?: string | null,
+): string[] {
+  const ids = new Set<string>();
+  const addFor = (provider: string, model: string): void => {
+    for (const id of resolveQuotaRingIdsForProvider(provider, model, providerQuotas)) ids.add(id);
+  };
+  const st = (stats || null) as Record<string, unknown> | null;
+  const taskRuntime = st && typeof st["taskRuntime"] === "object" && st["taskRuntime"] !== null ? (st["taskRuntime"] as Record<string, unknown>) : null;
+  const hasMainRunningFlag = typeof taskRuntime?.["mainRunning"] === "boolean";
+  const mainRunning = hasMainRunningFlag
+    ? taskRuntime!["mainRunning"] === true
+    : Boolean(st?.["isRunning"] === true || taskRuntime?.["isRunning"] === true);
+  const subs = Array.isArray(st?.["subagents"]) ? (st["subagents"] as Array<Record<string, unknown>>) : [];
+  if (mainRunning) {
+    addFor(activeProviderRaw, activeModelRaw);
+    const statsProvider = typeof st?.["provider"] === "string" ? (st["provider"] as string) : "";
+    const statsModel = typeof st?.["model"] === "string" ? (st["model"] as string) : "";
+    if (statsProvider || statsModel) addFor(statsProvider || activeProviderRaw, statsModel || activeModelRaw);
+  }
+  for (const s of subs) {
+    if (!s || typeof s !== "object") continue;
+    const status = typeof s["status"] === "string" ? (s["status"] as string).trim().toLowerCase() : "";
+    const completedAt = s["completedAt"] ?? s["completed_at"];
+    const hasCompleted = completedAt != null && String(completedAt).trim() !== "";
+    const running =
+      s["isRunning"] === true ||
+      (["running", "starting", "in_progress", "in-progress", "pending"].includes(status) && !hasCompleted);
+    if (!running) continue;
+    const modelSelection =
+      s["modelSelection"] && typeof s["modelSelection"] === "object" ? (s["modelSelection"] as Record<string, unknown>) : null;
+    const provider = strField(s, ["driver", "provider", "providerInstanceId", "instanceId"]) ||
+      strField(modelSelection, ["provider", "instanceId", "providerInstanceId", "driver"]);
+    const model = strField(s, ["model", "modelId", "selectedModel"]) || strField(modelSelection, ["model"]);
+    if (provider || model) addFor(provider, model);
+  }
+  function strField(o: Record<string, unknown> | null, keys: string[]): string {
+    if (!o) return "";
+    for (const k of keys) {
+      const v = o[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return "";
+  }
+  for (const t of readRunningFiberProviders(targetEnvironmentId)) addFor(t.provider, t.model);
+  return [...ids];
+}
+
 interface MergedProviderBucket {
   provider?: RendererSingleProviderQuota;
   checkedAt: number;
@@ -93,8 +417,10 @@ export function mergeUsageLimitProviders(
     if (pool) id = id.replace(/^(?:gemini|gem|claude|gpt|3p)[\s_-]+/, "");
     id = id.replace(/[\s_-]+/g, "");
     if (/^(?:wk|week|weekly)$/.test(id)) id = "weekly";
+    if (/^(?:mo|month|monthly)$/.test(id) || String(win.kind || "").trim().toLowerCase() === "monthly") id = "monthly";
     if (/^(?:5h|5hour|fivehour)$/.test(id) || (id === "session" && duration === 300)) id = "5h";
-    const standardDuration = id === "5h" ? 300 : id === "weekly" || win.kind === "weekly" ? 10080 : null;
+    const standardDuration =
+      id === "5h" ? 300 : id === "weekly" || win.kind === "weekly" ? 10080 : id === "monthly" ? 43200 : null;
     return JSON.stringify([pool, id, duration === standardDuration ? null : (duration ?? null)]);
   };
   const byInstance = new Map<string, MergedProviderBucket>();
@@ -349,9 +675,11 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
 
   if (!mergedProviders.length && !shouldShowManualPlaceholder) {
     return {
+      primaryMonthly: null,
       primaryWeekly: null,
       primaryFiveHour: null,
       providerQuotas: [],
+      runningQuotaRingIds: [],
       currentWindows: [],
       otherWindows: [],
       ctxUsed,
@@ -397,12 +725,25 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
     .map((w) => toWinItem(w, "", activeScopeKey))
     .filter((w): w is QuotaWindowItem => Boolean(w));
 
-  const isWeeklyWindow = (w: QuotaWindowItem): boolean => w.kind === "weekly" || /weekly|周/i.test(String(w.label || ""));
+  const isWeeklyWindow = (w: QuotaWindowItem): boolean =>
+    !isMonthlyWindow(w) && (w.kind === "weekly" || /weekly|周/i.test(String(w.label || "")));
   const isAgyClaudeWindow = (w: QuotaWindowItem): boolean =>
     /claude|gpt|3p/i.test(String(w.label || "")) || /claude|gpt|3p/i.test(String(w.id || ""));
   const isAgyGeminiWindow = (w: QuotaWindowItem): boolean => /gemini/i.test(String(w.label || "")) || /gemini/i.test(String(w.id || ""));
 
   const isThirdPartyModel = /opus|sonnet|haiku|claude|gpt|o1\b|o3\b|o4\b/i.test(activeModelRaw);
+  let primaryMonthly: QuotaWindowItem | null = null;
+  const monthlyCandidates = currentWindows.filter(isMonthlyWindow);
+  if (monthlyCandidates.length === 1) {
+    primaryMonthly = monthlyCandidates[0] || null;
+  } else if (monthlyCandidates.length > 1) {
+    primaryMonthly =
+      (isThirdPartyModel
+        ? monthlyCandidates.find(isAgyClaudeWindow) || monthlyCandidates.find(isAgyGeminiWindow)
+        : monthlyCandidates.find(isAgyGeminiWindow) || monthlyCandidates.find(isAgyClaudeWindow)) ||
+      monthlyCandidates[0] ||
+      null;
+  }
   let primaryWeekly: QuotaWindowItem | null = null;
   const weeklyCandidates = currentWindows.filter(isWeeklyWindow);
   if (weeklyCandidates.length === 1) {
@@ -460,10 +801,12 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
     if (driver === "antigravity") {
       const claudePool = windows.filter(isAgyClaudeWindow);
       const geminiPool = windows.filter((w) => isAgyGeminiWindow(w) || !isAgyClaudeWindow(w));
+      const gemMonthly = geminiPool.find(isMonthlyWindow) || null;
       const gemWeekly = geminiPool.find(isWeeklyWindow) || null;
-      const gemFive = selectHudFiveHourWindow(geminiPool);
+      const gemFive = selectHudFiveHourWindow(geminiPool.filter((w) => !isMonthlyWindow(w) && !isWeeklyWindow(w)));
+      const claudeMonthly = claudePool.find(isMonthlyWindow) || null;
       const claudeWeekly = claudePool.find(isWeeklyWindow) || null;
-      const claudeFive = selectHudFiveHourWindow(claudePool);
+      const claudeFive = selectHudFiveHourWindow(claudePool.filter((w) => !isMonthlyWindow(w) && !isWeeklyWindow(w)));
       const agyManualEligible = Boolean(isLocalForManualAgy && !nativeHasAgy);
       const agyCheckedAt = p.usageLimits?.checkedAt ?? p.checkedAt ?? null;
       const agyManualMeta = agyManualEligible
@@ -475,25 +818,27 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
             manualError: manualState.lastError || null,
           }
         : { manualProbeEligible: false };
-      if (gemWeekly || gemFive) {
+      if (gemMonthly || gemWeekly || gemFive) {
         providerQuotas.push({
           instanceId: claudePool.length ? `${instanceId}:gemini` : instanceId,
           providerInstanceId: instanceId,
           driver: "antigravity",
           logoKey: "antigravity",
           name: claudePool.length ? `${pName} · Gemini` : pName,
+          monthly: gemMonthly,
           weekly: gemWeekly,
           fiveHour: gemFive,
           ...agyManualMeta,
         });
       }
-      if (claudeWeekly || claudeFive) {
+      if (claudeMonthly || claudeWeekly || claudeFive) {
         providerQuotas.push({
           instanceId: `${instanceId}:claude`,
           providerInstanceId: instanceId,
           driver: "antigravity-claude",
           logoKey: "antigravity-claude",
           name: `${pName} · Claude`,
+          monthly: claudeMonthly,
           weekly: claudeWeekly,
           fiveHour: claudeFive,
           ...agyManualMeta,
@@ -504,23 +849,28 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
         activeQuotaRingId = (isThirdPartyModel ? activeRings.at(-1) : activeRings[0])?.instanceId || "";
       }
     } else {
+      let monthly = p === activeProv ? primaryMonthly : windows.find(isMonthlyWindow) || null;
       let weekly = p === activeProv ? primaryWeekly : windows.find(isWeeklyWindow) || null;
-      let fiveHour = selectHudFiveHourWindow(windows);
+      let fiveHour = selectHudFiveHourWindow(windows.filter((w) => !isMonthlyWindow(w) && !isWeeklyWindow(w)));
       if (!fiveHour && logoKey === "devin") {
-        fiveHour = windows.find((w) => String(w.kind || "").toLowerCase() === "daily" || w.windowDurationMins === 1440) || null;
+        fiveHour =
+          windows.find(
+            (w) => !isMonthlyWindow(w) && !isWeeklyWindow(w) && (String(w.kind || "").toLowerCase() === "daily" || w.windowDurationMins === 1440),
+          ) || null;
       }
-      if (!weekly && !fiveHour && windows.length) {
+      if (!monthly && !weekly && !fiveHour && windows.length) {
         const isExplicitBudgetWindow = (w: QuotaWindowItem): boolean =>
           ["monthly", "daily", "credits", "acu"].includes(String(w.kind || "").toLowerCase()) ||
           /monthly|month|daily|acu|credit|月/i.test(`${w.id || ""} ${w.label || ""}`);
         const budgetWindows = windows
           .filter(isExplicitBudgetWindow)
+          .filter((w) => !isMonthlyWindow(w))
           .sort((a, b) => (Number(b.windowDurationMins) || 0) - (Number(a.windowDurationMins) || 0));
         weekly = budgetWindows[0] || null;
         fiveHour = budgetWindows[1] || null;
       }
-      if (weekly || fiveHour) {
-        providerQuotas.push({ instanceId, driver, logoKey, name: pName, weekly, fiveHour });
+      if (monthly || weekly || fiveHour) {
+        providerQuotas.push({ instanceId, driver, logoKey, name: pName, monthly, weekly, fiveHour });
         if (p === activeProv) activeQuotaRingId = instanceId;
       }
     }
@@ -540,6 +890,7 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
       driver: "antigravity",
       logoKey: "antigravity",
       name: "AGY",
+      monthly: null,
       weekly: null,
       fiveHour: null,
       manualPlaceholder: true,
@@ -554,11 +905,21 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
     }
   }
 
+  const runningQuotaRingIds = collectRunningQuotaRingIds(
+    stats,
+    activeProviderRaw,
+    activeModelRaw,
+    providerQuotas,
+    environmentId === null ? null : quotaEnvironment,
+  );
+
   return {
+    primaryMonthly,
     primaryWeekly,
-    primaryFiveHour: selectHudFiveHourWindow(currentWindows),
+    primaryFiveHour: selectHudFiveHourWindow(currentWindows.filter((w) => !isMonthlyWindow(w) && !isWeeklyWindow(w))),
     providerQuotas,
     activeQuotaRingId,
+    runningQuotaRingIds,
     currentWindows,
     otherWindows,
     ctxUsed,

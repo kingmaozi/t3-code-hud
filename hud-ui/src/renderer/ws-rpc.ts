@@ -8,6 +8,19 @@ interface TrackedWebSocketCtor {
   __t3HudOriginal?: TrackedWebSocketCtor;
 }
 
+interface TrackedSendFn {
+  (this: WebSocket, data: string | ArrayBufferLike | Blob | ArrayBufferView): void;
+  __t3HudTrackedSend?: boolean;
+  __t3HudOriginalSend?: WebSocket["send"];
+}
+
+interface InternalWsRpcState extends HudWsRpcState {
+  origWebSocket?: TrackedWebSocketCtor;
+  origSend?: WebSocket["send"];
+  sockets?: Iterable<WebSocket>;
+  byEnvironment?: Map<string, WebSocket> | Record<string, WebSocket>;
+}
+
 interface PendingRpcEntry {
   socket: WebSocket;
   tag: string;
@@ -20,69 +33,94 @@ export function disposeWsRpc(): void {
   releaseWsRpc?.();
 }
 
+// Released v7 keeps its sockets and native send private. Its newest claim
+// detaches every tracked socket synchronously and restores send only while
+// v7 still owns the prototype. Observe just that detach, before wrapping it.
+function releaseV7(proto: WebSocket, claim: () => () => void, migratedSockets: WebSocket[]): void {
+  const descriptor = Object.getOwnPropertyDescriptor(proto, "removeEventListener");
+  const remove = proto.removeEventListener;
+  const observeDetach = function (this: WebSocket, ...args: Parameters<typeof remove>): void {
+    if (args[0] === "message" && args[2] === true) {
+      migratedSockets.push(this);
+      args[2] = { capture: true };
+    }
+    remove.apply(this, args);
+  };
+  try {
+    proto.removeEventListener = observeDetach;
+    claim()();
+  } finally {
+    if (proto.removeEventListener === observeDetach) {
+      if (descriptor) Object.defineProperty(proto, "removeEventListener", descriptor);
+      else Reflect.deleteProperty(proto, "removeEventListener");
+    }
+  }
+}
+
 // Install in the main world on every UI injection, including hot reloads of
 // windows whose preload was created by an older HUD version.
 (function installT3HudWsRpc(): void {
   if (typeof popoutScope !== "undefined" && popoutScope) return;
-  const previousState = window.__t3HudWsRpcState;
+  const winRec = window as unknown as Record<string, unknown>;
+  const outgoingState = (window.__t3HudWsRpcState || winRec.__t3HudWsRpc) as InternalWsRpcState | undefined;
   // Claim the live transport before the previous HUD cleanup runs below.
-  if (previousState?.version === 7 && previousState.claim) {
-    releaseWsRpc = previousState.claim();
+  if (outgoingState?.version === 8 && outgoingState.claim) {
+    releaseWsRpc = outgoingState.claim();
     return;
   }
-  const previousRpc = window.__t3HudRemoteRpc;
-  const previousInstalled = window.__t3HudWsRpcInstalled;
-  const previousCtor = window.WebSocket;
-  let NativeWS: TrackedWebSocketCtor | null = previousCtor as unknown as TrackedWebSocketCtor;
+  let NativeWS: TrackedWebSocketCtor | null =
+    typeof outgoingState?.origWebSocket === "function"
+      ? outgoingState.origWebSocket
+      : (window.WebSocket as unknown as TrackedWebSocketCtor);
   while (typeof NativeWS === "function" && Object.prototype.hasOwnProperty.call(NativeWS, "__t3HudTracked")) {
     NativeWS = NativeWS.__t3HudOriginal || (Object.getPrototypeOf(NativeWS) as TrackedWebSocketCtor | null);
   }
   if (typeof NativeWS !== "function" || typeof NativeWS.prototype?.send !== "function") return;
-  type Subscription = {
-    socket: WebSocket;
-    requestId: string;
-    rawRequestId: string | number;
-    nativeRunIds: Set<string>;
-    unackedNative: number;
-    synthetic: Map<number, ReturnType<typeof setTimeout>>;
-  };
-  const promptSubByThread = new Map<string, Subscription>();
-  const nativePromptListeners = new Set<(threadId: string, runId: string) => void>();
-  let syntheticEvent: MessageEvent | undefined;
-  let syntheticSequence = 0;
-  let stopped = false;
 
-  function forget(thread: string): void {
-    const sub = promptSubByThread.get(thread);
-    if (sub) for (const timer of sub.synthetic.values()) clearTimeout(timer);
-    promptSubByThread.delete(thread);
-  }
-
-  function outgoing(socket: WebSocket, frame: Record<string, unknown>): boolean {
-    if (frame?._tag === "Request" && frame.tag === "orchestration.subscribePromptSuggestion" && frame.id != null) {
-      const thread = (frame.payload as Record<string, unknown>)?.threadId;
-      if (typeof thread === "string" && thread && (typeof frame.id === "number" || typeof frame.id === "string")) {
-        forget(thread);
-        promptSubByThread.set(thread, { socket, requestId: String(frame.id), rawRequestId: frame.id, nativeRunIds: new Set(), unackedNative: 0, synthetic: new Map() });
-      }
-    } else if (frame?._tag === "Interrupt" || frame?._tag === "Ack") {
-      for (const [thread, sub] of promptSubByThread) {
-        if (sub.socket !== socket || sub.requestId !== String(frame.requestId)) continue;
-        if (frame._tag === "Interrupt") forget(thread);
-        // Ack carries only requestId. Always give the server its outstanding
-        // credits first, then consume the oldest unexpired local frame.
-        else if (sub.unackedNative > 0) sub.unackedNative--;
-        else if (sub.synthetic.size) {
-          const [id, timer] = sub.synthetic.entries().next().value!;
-          clearTimeout(timer);
-          sub.synthetic.delete(id);
-          return false;
-        }
-        break;
-      }
+  // Snapshot live connections from a prior version (e.g. v7) before ownership transfer.
+  const migratedSockets: WebSocket[] = [];
+  const migratedByEnv: Array<[string, WebSocket]> = [];
+  if (outgoingState?.sockets && typeof (outgoingState.sockets as Iterable<WebSocket>)[Symbol.iterator] === "function") {
+    try {
+      for (const s of outgoingState.sockets) if (s) migratedSockets.push(s);
+    } catch {
+      // ignore unreadable prior socket set
     }
-    return true;
   }
+  if (outgoingState?.byEnvironment) {
+    try {
+      const byEnv = outgoingState.byEnvironment as { entries?: () => Iterable<readonly [string, WebSocket]> };
+      const entries = (typeof byEnv.entries === "function" ? byEnv.entries() : Object.entries(byEnv)) as Iterable<
+        readonly [string, WebSocket]
+      >;
+      for (const [k, v] of entries) if (k && v) migratedByEnv.push([k, v]);
+    } catch {
+      // ignore unreadable prior environment map
+    }
+  }
+  if (outgoingState?.version === 7 && outgoingState.claim) {
+    releaseV7(NativeWS.prototype, outgoingState.claim, migratedSockets);
+  }
+
+  // Read the globals *after* release: v7 can itself have restored a live
+  // older transport. Never delegate to, or resurrect, the retired owner.
+  const retired = outgoingState?.version === 7 && (window.__t3HudWsRpcState || winRec.__t3HudWsRpc) === outgoingState;
+  const previousState = retired ? undefined : window.__t3HudWsRpcState;
+  const previousRpc = retired ? undefined : window.__t3HudRemoteRpc;
+  const previousInstalled = retired ? undefined : window.__t3HudWsRpcInstalled;
+  const previousAlias = outgoingState?.version === 7 && winRec.__t3HudWsRpc === outgoingState ? undefined : winRec.__t3HudWsRpc;
+  const legacyState = previousState || (previousAlias as HudWsRpcState | undefined);
+  const restoreCtor = retired ? (NativeWS as unknown as typeof WebSocket) : window.WebSocket;
+
+  let originalSend: WebSocket["send"] =
+    typeof outgoingState?.origSend === "function" ? outgoingState.origSend : NativeWS.prototype.send;
+  while (typeof originalSend === "function" && Object.prototype.hasOwnProperty.call(originalSend, "__t3HudTrackedSend")) {
+    const nextSend = (originalSend as TrackedSendFn).__t3HudOriginalSend;
+    if (typeof nextSend !== "function" || nextSend === originalSend) break;
+    originalSend = nextSend;
+  }
+
+  let stopped = false;
 
   const sockets = new Set<WebSocket>();
   const detach = new WeakMap<WebSocket, () => void>();
@@ -90,7 +128,6 @@ export function disposeWsRpc(): void {
   const pending = new Map<string, PendingRpcEntry>();
   const socketWaiters = new Set<() => void>();
   const frameParts = new WeakMap<WebSocket, string>();
-  const originalSend = NativeWS.prototype.send;
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   let sequence = 0;
   let discovery: Promise<unknown> | null = null;
@@ -113,7 +150,7 @@ export function disposeWsRpc(): void {
   }
 
   function receive(socket: WebSocket, text: string): void {
-    if (stopped || (pending.size === 0 && promptSubByThread.size === 0)) {
+    if (stopped || pending.size === 0) {
       frameParts.delete(socket);
       return;
     }
@@ -136,26 +173,6 @@ export function disposeWsRpc(): void {
       return;
     }
     for (const frame of frames) {
-      if (frame?._tag === "Chunk" || frame?._tag === "Exit") {
-        for (const [thread, sub] of promptSubByThread) {
-          if (sub.socket !== socket || sub.requestId !== String(frame.requestId)) continue;
-          if (frame._tag === "Exit") {
-            forget(thread);
-            break;
-          }
-          sub.unackedNative++;
-          if (Array.isArray(frame.values)) {
-            for (const item of frame.values) {
-              if (typeof item?.runId !== "string" || !item.runId || typeof item.text !== "string" || !item.text.trim()) continue;
-              sub.nativeRunIds.add(item.runId);
-              for (const listener of nativePromptListeners) {
-                try { listener(thread, item.runId); } catch { /* Isolate observers from the RPC transport. */ }
-              }
-            }
-          }
-          break;
-        }
-      }
       if (frame?._tag !== "Exit") continue;
       const id = String(frame.requestId);
       const entry = pending.get(id);
@@ -184,10 +201,9 @@ export function disposeWsRpc(): void {
     socket.addEventListener("open", notify, { once: true });
     const close = (): void => {
       socket.removeEventListener("open", notify);
-      socket.removeEventListener("message", message, true);
+      socket.removeEventListener("message", message, { capture: true });
       socket.removeEventListener("close", close);
       sockets.delete(socket);
-      for (const [thread, sub] of promptSubByThread) if (sub.socket === socket) forget(thread);
       frameParts.delete(socket);
       for (const [id, value] of byEnvironment) if (value === socket) byEnvironment.delete(id);
       for (const [id, entry] of pending) {
@@ -200,11 +216,8 @@ export function disposeWsRpc(): void {
     };
     let incoming: Promise<void> | null = null;
     const message = (event: MessageEvent): void => {
-      // dispatchEvent is synchronous but the decoding queue below isn't.
-      if (event === syntheticEvent) return;
       const data: unknown = event?.data;
       if (typeof data === "string" && !incoming) {
-        // Update native ownership before an already-resolved prediction can commit.
         receive(socket, data);
         return;
       }
@@ -223,29 +236,17 @@ export function disposeWsRpc(): void {
     };
     detach.set(socket, close);
     socket.addEventListener("close", close, { once: true });
-    // On sockets adopted during reload, observe text chunks before existing
-    // non-capturing host listeners can synchronously acknowledge them.
     socket.addEventListener("message", message, true);
     notify();
   }
 
-  const trackedSend = function (this: WebSocket, ...args: [string | ArrayBufferLike | Blob | ArrayBufferView]): void {
+  const trackedSend: TrackedSendFn = function (this: WebSocket, ...args: [string | ArrayBufferLike | Blob | ArrayBufferView]): void {
     if (stopped) return originalSend.apply(this, args);
     track(this);
-    if (typeof args[0] === "string") {
-      try {
-        const parsed = JSON.parse(args[0]);
-        if (Array.isArray(parsed)) {
-          const kept = parsed.filter(frame => outgoing(this, frame));
-          if (!kept.length && parsed.length) return;
-          if (kept.length !== parsed.length) args[0] = JSON.stringify(kept);
-        } else if (!outgoing(this, parsed)) return;
-      } catch {
-        // Pass non-JSON and partial frames through untouched.
-      }
-    }
     return originalSend.apply(this, args);
   };
+  trackedSend.__t3HudTrackedSend = true;
+  trackedSend.__t3HudOriginalSend = originalSend;
   NativeWS.prototype.send = trackedSend;
 
   const BaseWS = NativeWS;
@@ -288,9 +289,21 @@ export function disposeWsRpc(): void {
     if (stopped) return { ok: false, error: "HUD disposed" };
     const env = String(environmentId || "");
     if (!uuid.test(env)) return { ok: false, error: "environment id missing or invalid" };
-    if (previousRpc && previousState && !byEnvironment.has(env)) {
-      const old = previousState.snapshot();
-      if (old.environments.includes(env) || (old.openSockets && !sockets.size)) return previousRpc(env, tag, payload, timeoutMs);
+    if (previousRpc && legacyState && !byEnvironment.has(env)) {
+      let oldEnvironments: string[] = [];
+      let oldOpenSockets = 0;
+      try {
+        const old = legacyState.snapshot();
+        oldEnvironments = old.environments || [];
+        oldOpenSockets = old.openSockets || 0;
+      } catch {
+        // fall through to this instance's own transport
+      }
+      if (oldEnvironments.includes(env) || (oldOpenSockets && !sockets.size)) {
+        const delegated = await previousRpc(env, tag, payload, timeoutMs);
+        // A legacy owner may have shut down since its last snapshot.
+        if (!(delegated && delegated.ok === false && (delegated as { error?: unknown }).error === "HUD disposed")) return delegated;
+      }
     }
     let socket = byEnvironment.get(env);
     if (socket?.readyState === 1) return request(socket, tag, payload, timeoutMs);
@@ -324,57 +337,53 @@ export function disposeWsRpc(): void {
     return () => {
       if (ticket !== owner || stopped) return;
       stopped = true;
-      nativePromptListeners.clear();
-      for (const socket of sockets) detach.get(socket)?.();
+      for (const socket of Array.from(sockets)) detach.get(socket)?.();
       for (const finish of socketWaiters) finish();
-      if (window.WebSocket === trackedCtor) window.WebSocket = previousCtor;
+      if (window.WebSocket === trackedCtor) window.WebSocket = restoreCtor;
       if (BaseWS.prototype.send === trackedSend) BaseWS.prototype.send = originalSend;
-      if (window.__t3HudRemoteRpc === remoteRpc) window.__t3HudRemoteRpc = previousRpc;
+      if (window.__t3HudRemoteRpc === remoteRpc) {
+        if (previousRpc) window.__t3HudRemoteRpc = previousRpc;
+        else delete winRec.__t3HudRemoteRpc;
+      }
       if (window.__t3HudWsRpcState === state) {
-        window.__t3HudWsRpcState = previousState;
-        window.__t3HudWsRpcInstalled = previousInstalled;
+        if (previousState) window.__t3HudWsRpcState = previousState;
+        else delete winRec.__t3HudWsRpcState;
+        if (previousInstalled !== undefined) window.__t3HudWsRpcInstalled = previousInstalled;
+        else delete winRec.__t3HudWsRpcInstalled;
+      }
+      if (winRec.__t3HudWsRpc === state) {
+        if (previousAlias !== undefined) winRec.__t3HudWsRpc = previousAlias;
+        else delete winRec.__t3HudWsRpc;
       }
     };
   }
-  const state: HudWsRpcState = {
-    version: 7,
+  const state: InternalWsRpcState = {
+    version: 8,
     claim,
-    hasPromptSubscription: thread => promptSubByThread.get(thread)?.socket.readyState === 1,
-    hasNativePromptSuggestion: (thread, run) => promptSubByThread.get(thread)?.nativeRunIds.has(run) === true,
-    onNativePromptSuggestion(listener) {
-      if (!stopped) nativePromptListeners.add(listener);
-      return () => nativePromptListeners.delete(listener);
-    },
-    injectPromptSuggestion(thread, runId, text) {
-      const sub = promptSubByThread.get(thread);
-      if (!sub || sub.socket.readyState !== 1 || !runId || !text.trim() || sub.nativeRunIds.has(runId) || syntheticEvent) return false;
-      const id = ++syntheticSequence;
-      const timer = setTimeout(() => sub.synthetic.delete(id), 1500);
-      sub.synthetic.set(id, timer);
-      try {
-        syntheticEvent = new MessageEvent("message", { data: JSON.stringify({
-          _tag: "Chunk", requestId: sub.rawRequestId, values: [{ runId, text }],
-        }) });
-        sub.socket.dispatchEvent(syntheticEvent);
-        return true;
-      } catch {
-        clearTimeout(timer);
-        sub.synthetic.delete(id);
-        return false;
-      } finally {
-        syntheticEvent = undefined;
-      }
-    },
+    origWebSocket: BaseWS,
+    origSend: originalSend,
+    sockets,
+    byEnvironment,
     snapshot: () => ({
-      version: 7,
-      openSockets: Math.max(previousState?.snapshot().openSockets || 0, [...sockets].filter((value) => value.readyState === 1).length),
-      environments: [...new Set([...(previousState?.snapshot().environments || []), ...byEnvironment.keys()])],
+      version: 8,
+      openSockets: Math.max(legacyState?.snapshot?.().openSockets || 0, [...sockets].filter((value) => value.readyState === 1).length),
+      environments: [...new Set([...(legacyState?.snapshot?.().environments || []), ...byEnvironment.keys()])],
     }),
   };
   window.__t3HudRemoteRpc = remoteRpc;
   window.__t3HudWsRpcInstalled = true;
   window.__t3HudWsRpcState = state;
+  winRec.__t3HudWsRpc = state;
   releaseWsRpc = claim();
+
+  for (const s of migratedSockets) {
+    if (s.readyState !== 3) track(s);
+  }
+  for (const [envId, s] of migratedByEnv) {
+    if (!uuid.test(envId) || s.readyState === 3) continue;
+    track(s);
+    byEnvironment.set(envId, s);
+  }
 })();
 
 export let previousDrawers: ThreadSnapshots | undefined;

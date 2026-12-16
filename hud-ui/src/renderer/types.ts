@@ -258,6 +258,10 @@ export interface ProjectionTurnSummary {
 }
 
 export interface ProjectionSubagentSummary {
+  driver?: string;
+  provider?: string;
+  providerInstanceId?: string;
+  model?: string;
   childThreadId?: string | null;
   runId: string | null;
   run_id?: string | null;
@@ -382,6 +386,7 @@ export interface QuotaRingProviderItem {
   driver: string;
   logoKey: string;
   name: string;
+  monthly?: QuotaWindowItem | null;
   weekly: QuotaWindowItem | null;
   fiveHour: QuotaWindowItem | null;
   manualPlaceholder?: boolean;
@@ -393,10 +398,12 @@ export interface QuotaRingProviderItem {
 }
 
 export interface ComputedQuotaAndContext {
+  primaryMonthly?: QuotaWindowItem | null;
   primaryWeekly: QuotaWindowItem | null;
   primaryFiveHour: QuotaWindowItem | null;
   providerQuotas: QuotaRingProviderItem[];
   activeQuotaRingId?: string;
+  runningQuotaRingIds?: string[];
   currentWindows: QuotaWindowItem[];
   otherWindows: QuotaWindowItem[];
   ctxUsed: number | null;
@@ -441,10 +448,6 @@ export interface HudRpcConfig {
 
 export interface HudWsRpcState {
   claim?: () => () => void;
-  hasPromptSubscription(threadId: string): boolean;
-  hasNativePromptSuggestion(threadId: string, runId: string): boolean;
-  onNativePromptSuggestion(listener: (threadId: string, runId: string) => void): () => void;
-  injectPromptSuggestion(threadId: string, runId: string, text: string): boolean;
   version: number;
   snapshot: () => { version: number; openSockets: number; environments: string[] };
 }

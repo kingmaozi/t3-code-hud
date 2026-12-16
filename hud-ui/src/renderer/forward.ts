@@ -36,7 +36,11 @@ export interface HudForwardTable {
     externalProviders?: RendererSingleProviderQuota[],
   ) => RendererSingleProviderQuota[];
   computeQuotaAndContext: (stats: StatsSnapshot | null) => ComputedQuotaAndContext;
-  renderQuotaRing: (providers: QuotaRingProviderItem[], activeQuotaRingId?: string) => void;
+  renderQuotaRing: (
+    providers: QuotaRingProviderItem[],
+    activeQuotaRingId?: string,
+    runningProviderIds?: Iterable<string> | string | null,
+  ) => void;
   scheduleLayoutSync: () => void;
   renderQuotaRingPopover: (providerId: string | null) => void;
   resetSubagentPaneState: (hideDom?: boolean) => void;
