@@ -81,6 +81,11 @@ function parseMs(value: unknown): number {
   return Number.isFinite(t) && t >= MIN_VALID_EPOCH_MS ? t : 0;
 }
 
+function parseEpochMs(value: unknown): number {
+  const ms = parseMs(value);
+  return ms >= MIN_VALID_EPOCH_MS ? ms : 0;
+}
+
 function threadIdOf(t: Rec): string {
   return str(t.id) || str(t.threadId);
 }
@@ -131,10 +136,14 @@ function resolveTerminalSource(t: Rec): TerminalSource {
   const rs = runStatusOf(t).toLowerCase();
   const runtimeStatus = str(runtime?.status).toLowerCase();
   const runtimeFailed = isFailedStatus(runtimeStatus);
-  const lrHasTerminal = Boolean(lrs || isFailedStatus(rs) || parseMs(lr?.completedAt) || parseMs(t.completedAt));
   if (!runtimeFailed) return "latestRun";
+  const lrEventMs =
+    parseMs(lr?.completedAt) || parseMs(lr?.updatedAt) || parseMs(lr?.startedAt) || parseMs(t.completedAt);
+  // 仅真实终态 latestRun（或一份真实终态 runStatus）或带有效时间戳的
+  // latestRun 才配压过带时间戳的 runtime failed；"idle" 一类无时间戳
+  // 占位状态不得把真实 runtime 失败吞掉。
+  const lrHasTerminal = isFinishedRunStatus(lrs) || isFinishedRunStatus(rs) || lrEventMs > 0;
   if (!lrHasTerminal) return "runtime";
-  const lrEventMs = parseMs(lr?.completedAt) || parseMs(lr?.updatedAt) || parseMs(lr?.startedAt);
   const rtEventMs = parseMs(runtime?.updatedAt);
   if (lrEventMs > 0 && rtEventMs > 0) {
     return rtEventMs > lrEventMs ? "runtime" : "latestRun";
@@ -142,50 +151,91 @@ function resolveTerminalSource(t: Rec): TerminalSource {
   return "latestRun";
 }
 
-function elapsedSinceMsOf(t: Rec, bucket: WorkStatusBucket, needsInput: boolean): number {
+function currentTaskRuntimeStartedMs(t: Rec, isCurrent: boolean): number {
+  if (!isCurrent) return 0;
+  try {
+    let detail: Rec | null = null;
+    try {
+      detail = asRec((window as unknown as Rec)?.__t3HudLastTaskRuntime);
+    } catch {
+      detail = null;
+    }
+    if (!detail) detail = asRec((globalThis as unknown as Rec)?.__t3HudLastTaskRuntime);
+    if (!detail || detail.ok === false) return 0;
+    const detailInstance = str(detail.instanceId);
+    if (detailInstance) {
+      let activeInstance = "";
+      try {
+        activeInstance = str((window as unknown as Rec)?.__t3HudActiveInstanceId);
+      } catch {
+        activeInstance = "";
+      }
+      if (activeInstance && detailInstance !== activeInstance) return 0;
+    }
+    const detailThreadId = str(detail.threadId);
+    if (!detailThreadId || detailThreadId !== threadIdOf(t)) return 0;
+    const detailEnv = str(detail.environmentId);
+    const threadEnv = str(t.environmentId);
+    if (detailEnv && threadEnv && detailEnv !== threadEnv) return 0;
+    const tr = asRec(detail.taskRuntime);
+    if (!tr || tr.isRunning !== true) return 0;
+    return parseEpochMs(tr.startedAtMs);
+  } catch {
+    return 0;
+  }
+}
+
+function elapsedSinceMsOf(t: Rec, bucket: WorkStatusBucket, needsInput: boolean, isCurrent = false): number {
   if (bucket !== "working" && bucket !== "waiting") return 0;
+  // 当前会话先与聊天框上方 runtime 胶囊（#t3-hub-runtime-pill）共用
+  // window.__t3HudLastTaskRuntime.taskRuntime.startedAtMs，保证同秒同步；
+  // 其余 working/waiting（含远端跨隧道）优先线程自身的
+  // latestUserAuthoredMessageAt——本机实测它与 startedAtMs 毫秒级一致。
+  const currentStartedMs = currentTaskRuntimeStartedMs(t, isCurrent);
+  if (currentStartedMs > 0) return currentStartedMs;
+  const latestUserMs = parseEpochMs(t.latestUserAuthoredMessageAt);
   const lr = asRec(t.latestRun);
   const runtime = asRec(t.runtime);
   const lrs = latestRunStatusOf(t);
+  const lrActive = !isFinishedRunStatus(lrs);
   if (bucket === "waiting") {
     if (needsInput) {
       return (
-        parseMs(t.pendingUserInputAt) ||
-        parseMs(runtime?.activityStartedAt) ||
-        parseMs(lr?.startedAt) ||
-        parseMs(lr?.completedAt) ||
-        parseMs(t.updatedAt) ||
-        parseMs(t.waitingSince) ||
-        parseMs(lr?.waitingSince) ||
-        parseMs(lr?.startedMs) ||
-        parseMs(t.startedAt) ||
-        parseMs(t.startedMs) ||
+        latestUserMs ||
+        parseEpochMs(t.pendingUserInputAt) ||
+        parseEpochMs(runtime?.activityStartedAt) ||
+        parseEpochMs(t.waitingSince) ||
+        parseEpochMs(t.runStartedAt) ||
+        (lrActive ? parseEpochMs(lr?.waitingSince) || parseEpochMs(lr?.startedAt) || parseEpochMs(lr?.startedMs) : 0) ||
+        parseEpochMs(t.updatedAt) ||
+        parseEpochMs(t.startedAt) ||
+        parseEpochMs(t.startedMs) ||
         0
       );
     }
+    const waitingForSub = runningSubagentCountOf(t) > 0 || hasPendingBackground(t);
     return (
-      parseMs(runtime?.activityStartedAt) ||
-      (lrs === "running" ? parseMs(lr?.startedAt) : 0) ||
-      parseMs(lr?.completedAt) ||
-      parseMs(runtime?.updatedAt) ||
-      parseMs(lr?.startedAt) ||
-      parseMs(t.updatedAt) ||
-      parseMs(t.waitingSince) ||
-      parseMs(lr?.waitingSince) ||
-      parseMs(lr?.startedMs) ||
-      parseMs(t.startedAt) ||
-      parseMs(t.startedMs) ||
+      latestUserMs ||
+      parseEpochMs(runtime?.activityStartedAt) ||
+      parseEpochMs(t.waitingSince) ||
+      parseEpochMs(t.runStartedAt) ||
+      (lrActive ? parseEpochMs(lr?.waitingSince) || parseEpochMs(lr?.startedAt) || parseEpochMs(lr?.startedMs) : 0) ||
+      (waitingForSub ? parseEpochMs(lr?.completedAt) || parseEpochMs(runtime?.updatedAt) : 0) ||
+      parseEpochMs(t.updatedAt) ||
+      parseEpochMs(t.startedAt) ||
+      parseEpochMs(t.startedMs) ||
       0
     );
   }
-  const lrActive = !isFinishedRunStatus(lrs);
   return (
-    parseMs(runtime?.activityStartedAt) ||
-    parseMs(t.runStartedAt) ||
-    (lrActive ? parseMs(lr?.startedAt) || parseMs(lr?.requestedAt) || parseMs(lr?.createdAt) || parseMs(lr?.startedMs) : 0) ||
-    parseMs(t.updatedAt) ||
-    parseMs(t.startedAt) ||
-    parseMs(t.startedMs) ||
+    latestUserMs ||
+    parseEpochMs(runtime?.activityStartedAt) ||
+    parseEpochMs(t.runStartedAt) ||
+    (lrActive ? parseEpochMs(lr?.startedAt) || parseEpochMs(lr?.requestedAt) || parseEpochMs(lr?.createdAt) || parseEpochMs(lr?.startedMs) : 0) ||
+    parseEpochMs(t.pendingUserInputAt) ||
+    parseEpochMs(t.updatedAt) ||
+    parseEpochMs(t.startedAt) ||
+    parseEpochMs(t.startedMs) ||
     0
   );
 }
@@ -316,8 +366,14 @@ export function buildWorkStatusItems(
           (!ctx.currentEnvironmentId || !environmentId || environmentId === ctx.currentEnvironmentId),
       );
     const lr = asRec(t.latestRun);
+    const runtime = asRec(t.runtime);
     const sortMs =
-      parseMs(t.updatedAt) || parseMs(lr?.updatedAt) || parseMs(lr?.completedAt) || parseMs(t.completedAt) || parseMs(t.lastActivityAt);
+      parseMs(t.updatedAt) ||
+      parseMs(lr?.updatedAt) ||
+      parseMs(lr?.completedAt) ||
+      parseMs(t.completedAt) ||
+      parseMs(t.lastActivityAt) ||
+      parseMs(runtime?.updatedAt);
     byKey.set(key, {
       environmentId,
       threadId,
@@ -332,7 +388,7 @@ export function buildWorkStatusItems(
       runningSubagents: runningSubagentCountOf(t),
       sortMs,
       isCurrent,
-      elapsedSinceMs: elapsedSinceMsOf(t, bucket, needsInput),
+      elapsedSinceMs: elapsedSinceMsOf(t, bucket, needsInput, isCurrent),
       errorText: bucket === "failed" ? errorTextOf(t) : "",
     });
   }
@@ -440,6 +496,9 @@ export function extractWorkStatusSnapshot(doc: Document = document): WorkStatusS
     const oldRun = asRec(prev.latestRun);
     const newRun = asRec(next.latestRun);
     if (oldRun && newRun) merged.latestRun = mergeFields(oldRun, newRun);
+    const oldRuntime = asRec(prev.runtime);
+    const newRuntime = asRec(next.runtime);
+    if (oldRuntime && newRuntime) merged.runtime = mergeFields(oldRuntime, newRuntime);
     threadByKey.set(key, merged);
   };
   const collectRow = (props: Rec | null): void => {
@@ -636,17 +695,23 @@ export function renderWorkStatusHtml(model: WorkStatusRenderModel): string {
     `<span class="hub-ws-total" aria-label="${esc(zh ? "活跃会话" : "Active sessions")}">${esc(items.length)}</span>` +
     `<button type="button" class="hub-ws-collapse" data-ws-action="toggle-collapse" aria-expanded="${!collapsed}" aria-label="${esc(zh ? "折叠工作状态" : "Collapse work status")}">${WS_CHEVRON_ICON}</button></div>`;
   if (collapsed) return head;
-  const visible = filter === "all" ? items.slice() : items.filter((i) => i.bucket === filter);
+  // 「工作中」胶囊合并 waiting + working 两桶：计数相加、过滤同时渲染，
+  // 行内仍保留 waiting 黄点（等待中/待确认）与 working 蓝点（工作中）的区分。
+  const visible =
+    filter === "all"
+      ? items.slice()
+      : filter === "working"
+        ? items.filter((i) => i.bucket === "working" || i.bucket === "waiting")
+        : items.filter((i) => i.bucket === filter);
   const pills =
     `<div class="hub-ws-pills" role="group" aria-label="${esc(zh ? "筛选会话状态" : "Filter by session status")}">` +
     pill("all", zh ? "全部" : "All", items.length) +
+    pill("working", zh ? "工作中" : "Working", counts.waiting + counts.working) +
+    pill("unread", zh ? "已完成" : "Done", counts.unread) +
     pill("failed", zh ? "失败" : "Failed", counts.failed) +
-    pill("waiting", zh ? "等待" : "Waiting", counts.waiting) +
-    pill("working", zh ? "工作中" : "Working", counts.working) +
-    pill("unread", zh ? "未读" : "Unread", counts.unread) +
     `</div>`;
   if (!visible.length) {
-    return `${head}${pills}<div class="hub-ws-empty">${esc(zh ? "当前无失败、等待、运行或未读会话" : "No failed, active, or unread sessions")}</div>`;
+    return `${head}${pills}<div class="hub-ws-empty">${esc(zh ? "当前无失败、工作中或已完成会话" : "No failed, active, or completed sessions")}</div>`;
   }
   const rows = visible
     .map((item) => {
@@ -668,8 +733,8 @@ export function renderWorkStatusHtml(model: WorkStatusRenderModel): string {
                 ? "工作中"
                 : "Working"
               : zh
-                ? "未读"
-                : "Unread";
+                ? "已完成"
+                : "Done";
       const time = formatWsTime(item.sortMs);
       const elapsedSinceMs = item.elapsedSinceMs ?? 0;
       const useElapsed = (item.bucket === "working" || item.bucket === "waiting") && elapsedSinceMs > 0;
@@ -741,7 +806,7 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
   }
 
   function tickElapsed(): void {
-    if (destroyed || !panel || collapsed || document.hidden) {
+    if (destroyed || !panel || !panel.isConnected || collapsed || document.hidden) {
       stopElapsedTicker();
       return;
     }
@@ -978,7 +1043,7 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
     }
     if (pillEl) {
       const value = pillEl.getAttribute("data-ws-filter") || "";
-      if (value === "all" || value === "failed" || value === "waiting" || value === "working" || value === "unread") {
+      if (value === "all" || value === "failed" || value === "working" || value === "unread") {
         filter = value;
         refresh(true);
       }

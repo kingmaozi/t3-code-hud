@@ -312,24 +312,32 @@ test("渲染契约：筛选胶囊计数、空态、折叠、当前高亮、butto
   const html = ui.workStatusRenderHtml({ items, filter: "all", collapsed: false, lang: "zh" });
   assert.match(html, /工作状态/);
   assert.match(html, /data-ws-filter="all"/);
-  assert.match(html, /data-ws-filter="failed"/);
-  assert.match(html, /data-ws-filter="waiting"/);
   assert.match(html, /data-ws-filter="working"/);
   assert.match(html, /data-ws-filter="unread"/);
+  assert.match(html, /data-ws-filter="failed"/);
+  assert.doesNotMatch(html, /data-ws-filter="waiting"/, "等待不再是独立筛选胶囊");
+  assert.equal((html.match(/data-ws-filter=/g) || []).length, 4, "仅渲染 4 颗筛选胶囊");
   assert.match(html, /data-ws-filter="failed"[^>]*><span>失败<\/span><span class="hub-ws-num">1<\/span>/);
+  assert.match(html, /data-ws-filter="working"[^>]*><span>工作中<\/span><span class="hub-ws-num">2<\/span>/, "工作中胶囊计数 = waiting + working");
+  assert.match(html, /data-ws-filter="unread"[^>]*><span>已完成<\/span><span class="hub-ws-num">1<\/span>/);
   assert.ok(
-    html.indexOf('data-ws-filter="failed"') < html.indexOf('data-ws-filter="waiting"') &&
-    html.indexOf('data-ws-filter="waiting"') < html.indexOf('data-ws-filter="working"') &&
-    html.indexOf('data-ws-filter="working"') < html.indexOf('data-ws-filter="unread"'),
-    "胶囊顺序 全部/失败/等待/工作中/未读",
+    html.indexOf('data-ws-filter="all"') < html.indexOf('data-ws-filter="working"') &&
+    html.indexOf('data-ws-filter="working"') < html.indexOf('data-ws-filter="unread"') &&
+    html.indexOf('data-ws-filter="unread"') < html.indexOf('data-ws-filter="failed"'),
+    "胶囊顺序 全部/工作中/已完成/失败",
   );
   assert.match(html, /<button type="button" class="hub-ws-row is-current is-waiting"[^>]*data-ws-thread="w1"/);
   assert.doesNotMatch(html, /<img src=x onerror=alert\(1\)>/, "原始攻击标签不得出现");
   assert.ok(html.includes("&lt;img"), "标题必须转义");
   assert.ok(html.includes(ui.esc(ATTACK)), "转义后全文应保留为纯文本");
-  const waitingOnly = ui.workStatusRenderHtml({ items, filter: "waiting", collapsed: false, lang: "zh" });
-  assert.match(waitingOnly, /data-ws-thread="w1"/);
-  assert.doesNotMatch(waitingOnly, /运行中标题|完成标题|失败标题/);
+  const workingOnly = ui.workStatusRenderHtml({ items, filter: "working", collapsed: false, lang: "zh" });
+  assert.match(workingOnly, /data-ws-thread="w1"/, "选中工作中同时渲染 waiting 行");
+  assert.match(workingOnly, /data-ws-thread="k1"/, "选中工作中同时渲染 working 行");
+  assert.match(workingOnly, /hub-ws-row is-current is-waiting/, "行内保留 waiting 黄点区分");
+  assert.match(workingOnly, /hub-ws-row is-working/, "行内保留 working 蓝点区分");
+  assert.match(workingOnly, /待确认/, "waiting 行行内保留待确认文案");
+  assert.doesNotMatch(workingOnly, /完成标题|失败标题/);
+  assert.doesNotMatch(workingOnly, /data-ws-filter="waiting"/);
   const failedOnly = ui.workStatusRenderHtml({ items, filter: "failed", collapsed: false, lang: "zh" });
   assert.match(failedOnly, /data-ws-thread="f1"/);
   assert.match(failedOnly, /失败/);
@@ -337,9 +345,9 @@ test("渲染契约：筛选胶囊计数、空态、折叠、当前高亮、butto
   assert.doesNotMatch(failedOnly, /<img src=x onerror=alert\(1\)>/, "errorText 原始攻击标签不得出现");
   assert.ok(failedOnly.includes(`title="${ui.esc(ATTACK)}"`), "errorText 必须转义后作 title tooltip");
   const emptyZh = ui.workStatusRenderHtml({ items: [], filter: "all", collapsed: false, lang: "zh" });
-  assert.match(emptyZh, /当前无失败、等待、运行或未读会话/);
+  assert.match(emptyZh, /当前无失败、工作中或已完成会话/);
   const emptyEn = ui.workStatusRenderHtml({ items: [], filter: "all", collapsed: false, lang: "en" });
-  assert.match(emptyEn, /No failed, active, or unread sessions/);
+  assert.match(emptyEn, /No failed, active, or completed sessions/);
   const collapsedHtml = ui.workStatusRenderHtml({ items, filter: "all", collapsed: true, lang: "zh" });
   assert.match(collapsedHtml, /aria-expanded="false"/);
   assert.doesNotMatch(collapsedHtml, /hub-ws-list|data-ws-filter=/);
@@ -351,6 +359,8 @@ test("渲染契约：筛选胶囊计数、空态、折叠、当前高亮、butto
   assert.match(drawerSource, /\.hub-ws-dot\.is-failed\{[^}]*#dc2626/);
   assert.match(drawerSource, /\.hub-ws-row\.is-failed \.hub-ws-status\{[^}]*#dc2626/);
   assert.match(drawerSource, /\.hub-ws-time\.is-elapsed\{[^}]*tabular-nums/);
+  assert.match(drawerSource, /\.hub-ws-pills\{[^}]*flex-wrap:nowrap/, "4 颗胶囊单行不换行");
+  assert.match(drawerSource, /\.hub-ws-pill\{[^}]*flex:1 1 0[^}]*min-width:0/, "4 颗胶囊均分内容区宽度");
   assert.match(drawerSource, /margin:0;padding:12px 14px 10px;border:0;border-radius:0;background:transparent/, "面板保持齐平无边框不可改回卡片");
   assert.match(drawerSource, /#10b981/);
   assert.match(drawerSource, /max-height:320px/);
@@ -368,7 +378,7 @@ test("签名去重：同模型同签名，不同筛选必然不同签名", () =>
     ui.workStatusComputeSig({ ...a, items: items.map((i) => ({ ...i, elapsedSinceMs: 12345 })) }),
     "elapsedSinceMs 起点变化必须改变签名",
   );
-  assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, filter: "waiting" }));
+  assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, filter: "working" }));
   assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, filter: "failed" }));
   assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, lang: "en" }));
   assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, collapsed: true }));
@@ -429,14 +439,14 @@ test("控制器刷新：签名未变零重绘；筛选胶囊与折叠按钮即�
   const pillTarget = {
     closest: (sel) => {
       if (sel.includes("toggle-collapse")) return null;
-      if (sel.includes("data-ws-filter")) return { getAttribute: () => "waiting" };
+      if (sel.includes("data-ws-filter")) return { getAttribute: () => "working" };
       return null;
     },
   };
   ui.workStatusHandleClickNow({ target: pillTarget });
   assert.equal(panel.innerHTMLWrites, 2, "筛选切换重绘一次");
-  assert.match(panel.innerHTML, /等待会话/);
-  assert.doesNotMatch(panel.innerHTML, /运行会话/);
+  assert.match(panel.innerHTML, /等待会话/, "工作中筛选同时显示 waiting 会话");
+  assert.match(panel.innerHTML, /运行会话/, "工作中筛选同时显示 working 会话");
   const toggleTarget = { closest: (sel) => (sel.includes("toggle-collapse") ? {} : null) };
   ui.workStatusHandleClickNow({ target: toggleTarget });
   assert.match(panel.innerHTML, /aria-expanded="false"/);
@@ -629,8 +639,11 @@ test("failed 置顶排序、筛选胶囊顺序与计数、errorText 转义进 ti
   assert.deepEqual(JSON.parse(JSON.stringify(items.map((i) => i.threadId))), ["fd", "wt", "wk", "ur"], "failed 置顶，其次 waiting/working/unread");
   assert.equal(items[0].errorText, ATTACK, "errorText 取 runtime.lastError");
   const html = ui.workStatusRenderHtml({ items, filter: "all", collapsed: false, lang: "zh", nowMs });
-  assert.ok(html.indexOf('data-ws-filter="all"') < html.indexOf('data-ws-filter="failed"'));
-  assert.ok(html.indexOf('data-ws-filter="failed"') < html.indexOf('data-ws-filter="waiting"'));
+  assert.ok(html.indexOf('data-ws-filter="all"') < html.indexOf('data-ws-filter="working"'));
+  assert.ok(html.indexOf('data-ws-filter="working"') < html.indexOf('data-ws-filter="unread"'));
+  assert.ok(html.indexOf('data-ws-filter="unread"') < html.indexOf('data-ws-filter="failed"'));
+  assert.doesNotMatch(html, /data-ws-filter="waiting"/, "无独立等待胶囊");
+  assert.match(html, /data-ws-filter="working"[^>]*><span>工作中<\/span><span class="hub-ws-num">2<\/span>/, "工作中计数合并 waiting+working");
   assert.match(html, /data-ws-filter="failed"[^>]*><span>失败<\/span><span class="hub-ws-num">1<\/span>/);
   assert.match(html, /hub-ws-dot is-failed/);
   assert.match(html, /is-failed/);
@@ -878,4 +891,155 @@ test("Note4 parseMs 拒绝纯数字占位字符串 <=0 或 <946684800000（如 '
   });
   const items = ui.workStatusBuildItems({ threads: [tBadStart], projects: [], environmentLabels: new Map(), router: null, source: "fiber" }, { nowMs });
   assert.equal(items[0].elapsedSinceMs, Date.parse("2026-12-16T12:09:00Z"), "占位数字串 '0'/'12345' 被 parseMs 拒绝，回退有效 ISO 时间");
+});
+
+test("计时对齐 runtime-pill：latestUserAuthoredMessageAt 优先，当前会话匹配 __t3HudLastTaskRuntime.startedAtMs 直接优先", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const at = (s) => new Date(nowMs - s * 1000).toISOString();
+  const wk = thread({ id: "wk-latest", title: "工作中", latestUserAuthoredMessageAt: at(1200), latestRun: { status: "running", startedAt: at(9999) }, runtime: { status: "running", activityStartedAt: at(248) }, updatedAt: at(10) });
+  const wt = thread({ id: "wt-latest", title: "待确认", hasPendingUserInput: true, latestUserAuthoredMessageAt: Date.parse(at(600)), pendingUserInputAt: at(38), runtime: { activityStartedAt: at(9999) }, latestRun: { status: "waiting", startedAt: at(8888) }, updatedAt: at(10) });
+  const remote = thread({ id: "remote-wk", environmentId: "env-remote", title: "远端工作中", latestUserAuthoredMessageAt: at(1800), runtime: { status: "running", activityStartedAt: at(60) }, updatedAt: at(10) });
+  const noLatest = thread({ id: "wk-nolatest", title: "无最新发言回退", isOwnRunning: true, runStartedAt: at(20), latestRun: { status: "failed", startedAt: at(86400), requestedAt: at(86400), createdAt: at(86400) }, updatedAt: at(5) });
+  const snap = (threads) => ({ threads, projects: [], environmentLabels: new Map(), router: null, source: "fiber" });
+  const items = ui.workStatusBuildItems(snap([wk, wt, remote, noLatest]), { nowMs });
+  const byId = Object.fromEntries(items.map((i) => [i.threadId, i]));
+  assert.equal(byId["wk-latest"].elapsedSinceMs, Date.parse(at(1200)), "working 优先 latestUserAuthoredMessageAt，胜过 activityStartedAt 与 lr.startedAt");
+  assert.equal(byId["wt-latest"].bucket, "waiting");
+  assert.equal(byId["wt-latest"].elapsedSinceMs, Date.parse(at(600)), "waiting(待确认) 优先 latestUserAuthoredMessageAt（数字毫秒形态）");
+  assert.equal(byId["remote-wk"].elapsedSinceMs, Date.parse(at(1800)), "远端 working 同样优先 latestUserAuthoredMessageAt");
+  assert.equal(byId["wk-nolatest"].elapsedSinceMs, Date.parse(at(20)), "无 latestUserAuthoredMessageAt 时回退 runStartedAt 且不继承终态 lr 起点");
+  const curStarted = Date.parse(at(1231));
+  const curCtx = { nowMs, currentThreadId: "wk-latest", currentEnvironmentId: "env-local" };
+  ui.sandbox.window.__t3HudLastTaskRuntime = { threadId: "wk-latest", environmentId: "env-local", taskRuntime: { isRunning: true, startedAtMs: curStarted } };
+  const curItems = ui.workStatusBuildItems(snap([wk]), curCtx);
+  assert.equal(curItems[0].isCurrent, true);
+  assert.equal(curItems[0].elapsedSinceMs, curStarted, "当前会话直接采用 taskRuntime.startedAtMs，与 runtime-pill 同秒同步");
+  ui.sandbox.window.__t3HudLastTaskRuntime = { threadId: "wk-latest", taskRuntime: { isRunning: true, startedAtMs: curStarted } };
+  assert.equal(ui.workStatusBuildItems(snap([wk]), curCtx)[0].elapsedSinceMs, curStarted, "environmentId 缺省时仅凭 threadId 匹配仍可采纳");
+  ui.sandbox.window.__t3HudLastTaskRuntime = { threadId: "wk-latest", environmentId: "env-other", taskRuntime: { isRunning: true, startedAtMs: curStarted } };
+  assert.equal(ui.workStatusBuildItems(snap([wk]), curCtx)[0].elapsedSinceMs, Date.parse(at(1200)), "environmentId 非空不匹配不采纳");
+  ui.sandbox.window.__t3HudLastTaskRuntime = { threadId: "wk-latest", environmentId: "env-local", taskRuntime: { isRunning: false, startedAtMs: curStarted } };
+  assert.equal(ui.workStatusBuildItems(snap([wk]), curCtx)[0].elapsedSinceMs, Date.parse(at(1200)), "isRunning=false 不采纳");
+  ui.sandbox.window.__t3HudLastTaskRuntime = { threadId: "other-thread", environmentId: "env-local", taskRuntime: { isRunning: true, startedAtMs: curStarted } };
+  assert.equal(ui.workStatusBuildItems(snap([wk]), curCtx)[0].elapsedSinceMs, Date.parse(at(1200)), "threadId 不匹配不采纳");
+  ui.sandbox.window.__t3HudLastTaskRuntime = { threadId: "wk-latest", environmentId: "env-local", taskRuntime: { isRunning: true, startedAtMs: curStarted } };
+  assert.equal(ui.workStatusBuildItems(snap([wk]), { nowMs })[0].elapsedSinceMs, Date.parse(at(1200)), "非当前会话不采纳全局 runtime");
+});
+
+test("R2 边角：runtime 子对象深合并、纯 runtime 失败 sortMs、idle 无时间戳不压过 runtime failed", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const snap = (threads) => ({ threads, projects: [], environmentLabels: new Map(), router: null, source: "fiber" });
+  const pure = thread({ id: "rt-pure-fail", latestRun: {}, runtime: { status: "failed", lastError: "pure-rt-error", updatedAt: "2026-12-16T12:05:00Z" }, lastVisitedAt: "2026-12-16T11:00:00Z", updatedAt: "" });
+  const pureItems = ui.workStatusBuildItems(snap([pure]), { nowMs });
+  assert.equal(pureItems[0]?.bucket, "failed", "纯 runtime failed 时间回退");
+  assert.equal(pureItems[0]?.sortMs, Date.parse("2026-12-16T12:05:00Z"), "sortMs 回退链补 runtime.updatedAt");
+  assert.equal(pureItems[0]?.errorText, "pure-rt-error");
+  const idle = thread({ id: "rt-idle-lr", latestRun: { status: "idle" }, runtime: { status: "failed", lastError: "rt-after-idle", updatedAt: "2026-12-16T12:06:00Z" }, lastVisitedAt: "2026-12-16T11:00:00Z", updatedAt: "" });
+  const idleItems = ui.workStatusBuildItems(snap([idle]), { nowMs });
+  assert.equal(idleItems[0]?.bucket, "failed", "latestRun.status=idle 无时间戳不压过带时间戳 runtime failed");
+  assert.equal(idleItems[0]?.errorText, "rt-after-idle", "裁决为 runtime 源时 errorText 同源取 runtime.lastError");
+  assert.equal(idleItems[0]?.sortMs, Date.parse("2026-12-16T12:06:00Z"));
+  const emptyFirst = { id: "merge-rt", environmentId: "A", projectId: "P", title: "合并会话", latestRun: {}, runtime: {} };
+  const fullSecond = { id: "merge-rt", environmentId: "A", projectId: "P", latestRun: { status: "failed", completedAt: "2026-12-16T12:05:00Z" }, runtime: { status: "failed", lastError: "kept-error", updatedAt: "2026-12-16T12:05:00Z" }, lastVisitedAt: "2026-12-16T11:00:00Z" };
+  const current = { memoizedProps: { threads: [fullSecond], thread: emptyFirst } };
+  const merged = ui.workStatusExtractSnapshot({
+    getElementById: () => ({ __reactContainer$app: { stateNode: { current } } }),
+    querySelectorAll: () => [],
+  });
+  assert.equal(merged.threads.length, 1);
+  assert.equal(merged.threads[0].runtime?.status, "failed", "collectThread 对 runtime 子对象字段级深合并，空 runtime:{} 不吞完整 runtime");
+  assert.equal(merged.threads[0].runtime?.lastError, "kept-error");
+  assert.equal(merged.threads[0].latestRun?.status, "failed", "latestRun 子对象仍深合并");
+  assert.equal(ui.workStatusBuildItems(merged, { nowMs })[0]?.bucket, "failed");
+  assert.equal(fullSecond.runtime.lastError, "kept-error", "不修改宿主原对象");
+});
+
+test("R2 tickElapsed 面板离屏(!isConnected)立即停表且不更新文本", () => {
+  const intervals = new Map();
+  const cleared = [];
+  let nextId = 300;
+  const fakeSetInterval = (fn, ms) => { const id = ++nextId; intervals.set(id, { fn, ms }); return id; };
+  const fakeClearInterval = (id) => { cleared.push(id); intervals.delete(id); };
+  const { ui } = controllerHarness({ harnessEnv: { setInterval: fakeSetInterval, clearInterval: fakeClearInterval } });
+  ui.workStatusMountNow();
+  const panel = ui.getWorkStatusPanel();
+  assert.ok(panel, "panel mounted");
+  const since = Date.now() - 65500;
+  const elapsedNode = {
+    textContent: "stale",
+    getAttribute: (k) => (k === "data-ws-since" || k === "data-ws-elapsed-since" ? String(since) : null),
+    dataset: { wsSince: String(since) },
+  };
+  panel.querySelectorAll = (sel) => (String(sel).includes("data-ws-since") || String(sel).includes("data-ws-elapsed-since") ? [elapsedNode] : []);
+  ui.workStatusRefreshNow(true);
+  assert.equal(intervals.size, 1, "存在 elapsed 行时注册 ticker");
+  const [tickId, tickEntry] = [...intervals.entries()][0];
+  elapsedNode.textContent = "stale";
+  panel.isConnected = false;
+  tickEntry.fn();
+  assert.equal(intervals.size, 0, "!panel.isConnected 时 tickElapsed 停表");
+  assert.ok(cleared.includes(tickId));
+  assert.equal(elapsedNode.textContent, "stale", "离屏 tick 不再更新文本");
+});
+
+test("R1 BLOCK1：waiting（待确认与非子代理等待）不得继承已结束历史 latestRun 的 startedAt/completedAt", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const at = (s) => new Date(nowMs - s * 1000).toISOString();
+  const snap = (threads) => ({ threads, projects: [], environmentLabels: new Map(), router: null, source: "fiber" });
+  const needsInputStaleLr = thread({
+    id: "wt-need-stale",
+    title: "新任务待确认",
+    hasPendingUserInput: true,
+    latestRun: { status: "completed", startedAt: at(86400), completedAt: at(86000) },
+    updatedAt: at(15),
+  });
+  const plainWaitingStaleLr = thread({
+    id: "wt-plain-stale",
+    title: "非子代理等待",
+    runStatus: "waiting",
+    latestRun: { status: "failed", startedAt: at(86400), completedAt: at(86000) },
+    updatedAt: at(20),
+  });
+  const items = ui.workStatusBuildItems(snap([needsInputStaleLr, plainWaitingStaleLr]), { nowMs });
+  const byId = Object.fromEntries(items.map((i) => [i.threadId, i]));
+  assert.equal(byId["wt-need-stale"].elapsedSinceMs, Date.parse(at(15)), "待确认缺失新起点时不得继承 24h 前已结束 latestRun");
+  assert.equal(byId["wt-plain-stale"].elapsedSinceMs, Date.parse(at(20)), "普通 waiting 不得继承 24h 前已结束 latestRun");
+});
+
+test("R1 BLOCK2：异常数字时间戳（如 1 或秒级时间戳）不得覆盖有效毫秒起点", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const at = (s) => new Date(nowMs - s * 1000).toISOString();
+  const snap = (threads) => ({ threads, projects: [], environmentLabels: new Map(), router: null, source: "fiber" });
+  const tinyNum = thread({
+    id: "wk-tiny-num",
+    title: "异常数字1",
+    latestUserAuthoredMessageAt: 1,
+    runtime: { status: "running", activityStartedAt: at(45) },
+    updatedAt: at(10),
+  });
+  const unixSec = thread({
+    id: "wt-unix-sec",
+    title: "秒级数字",
+    hasPendingUserInput: true,
+    latestUserAuthoredMessageAt: Math.floor((nowMs - 60000) / 1000),
+    pendingUserInputAt: at(30),
+    updatedAt: at(10),
+  });
+  ui.sandbox.window.__t3HudLastTaskRuntime = {
+    threadId: "wk-tiny-num",
+    environmentId: "env-local",
+    taskRuntime: { isRunning: true, startedAtMs: 1 },
+  };
+  const items = ui.workStatusBuildItems(snap([tinyNum, unixSec]), {
+    nowMs,
+    currentThreadId: "wk-tiny-num",
+    currentEnvironmentId: "env-local",
+  });
+  const byId = Object.fromEntries(items.map((i) => [i.threadId, i]));
+  assert.equal(byId["wk-tiny-num"].elapsedSinceMs, Date.parse(at(45)), "数字 1 与非法 startedAtMs:1 必须被拒绝并回退到 activityStartedAt");
+  assert.equal(byId["wt-unix-sec"].elapsedSinceMs, Date.parse(at(30)), "秒级数字时间戳必须被拒绝并回退到 pendingUserInputAt");
 });

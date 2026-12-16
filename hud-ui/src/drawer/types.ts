@@ -452,7 +452,7 @@ export interface TsrRouterLike {
 }
 
 export type WorkStatusBucket = "failed" | "waiting" | "working" | "unread";
-export type WorkStatusFilter = "all" | WorkStatusBucket;
+export type WorkStatusFilter = "all" | Exclude<WorkStatusBucket, "waiting">;
 
 export interface WorkStatusItem {
   readonly environmentId: string;
