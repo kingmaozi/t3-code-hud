@@ -8,6 +8,7 @@ use t3_core::{FlockGuard, SafePathGuard};
 
 use crate::{MAX_MANIFEST_BYTES, PluginError, PluginResult, is_missing};
 
+pub(crate) const COMPANION_ID: &str = "t3-hub-companion";
 pub(crate) const MEMORY_ID: &str = "t3-hub-memory";
 pub(crate) const STATE_FILE: &str = "installed-plugins.json";
 const LOCK_FILE: &str = "installed-plugins.lock";

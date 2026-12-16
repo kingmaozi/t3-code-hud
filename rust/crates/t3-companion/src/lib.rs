@@ -1,0 +1,20 @@
+//! Thread-scoped companion mirror, policy, model adapters and local RPC service.
+pub mod error;
+pub mod memory;
+pub mod redact;
+pub mod store;
+pub mod sync;
+pub mod types;
+
+pub use error::{Error, Result};
+pub use memory::{Pointer, ProjectMemory};
+pub use redact::{
+    Action, Config, RedactionOutcome, Rule, SessionVault, Word, strip_media_payloads,
+};
+pub use store::Store;
+pub use sync::SyncReport;
+pub use types::*;
+pub mod config;
+pub mod protocol;
+pub mod runner;
+pub mod server;

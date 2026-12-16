@@ -245,10 +245,38 @@ impl<T: HttpTransport> DaemonUpdaterRuntime<T> {
             .with_header("X-T3-Hud-Token", token)
             .with_header("Content-Type", "application/json");
 
-        let resp = self
-            .transport
-            .request(&req)
-            .map_err(|_| hud_unavailable("HUD runtime HTTP request failed"))?;
+        // Older hosts restart rust-host even on uiOnly. Only the idempotent
+        // runtime query may be retried, never either reload mutation.
+        let mut remaining = if route == "/rpc" { 5 } else { 0 };
+        let resp = loop {
+            let result = self.transport.request(&req);
+            let transient = match &result {
+                Ok(response) => response.status == 503,
+                Err(T3Error::Io(e)) => matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                ),
+                Err(T3Error::Protocol(message)) => [7, 28, 52, 55, 56].iter().any(|code| {
+                    message.starts_with(&format!("curl request failed (exit Some({code})):"))
+                }),
+                _ => false,
+            };
+            if !transient || remaining == 0 {
+                break result.map_err(|_| hud_unavailable("HUD runtime HTTP request failed"))?;
+            }
+            remaining -= 1;
+            std::thread::sleep(if cfg!(test) {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(200)
+            });
+        };
         if !resp.is_success() {
             return Err(hud_unavailable(
                 "HUD runtime HTTP endpoint returned non-2xx",
@@ -583,6 +611,84 @@ mod tests {
             reload.body.as_deref(),
             Some(br#"{"uiOnly":true}"#.as_slice())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_host_restarts_during_runtime_hash_check() -> T3Result<()> {
+        let dir = TempDir::new("legacy")?;
+        let plugin_dir = dir.0.join("hud-plugin");
+        let bridge_hash = seed_runtime_files(&plugin_dir, 4242, 4243)?;
+
+        let http = MockHttpTransport::new();
+        // 1. ready() -> GET /admin/status
+        http.push_json(
+            200,
+            &json!({ "ok": true, "pid": 4242, "mounted": true, "windows": [{ "loading": false }] }),
+        );
+        // 2. reload() -> POST /reload (bridge), POST /admin/reload-ui (main), POST /rpc (runtime), GET /admin/status
+        http.push_json(200, &json!({ "ok": true }));
+        http.push_json(
+            200,
+            &json!({ "ok": true, "results": [{ "injected": true }] }),
+        );
+        http.push_result(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset,
+        )
+        .into()));
+        http.push_json(503, &json!({"ok":false}));
+        http.push_json(200, &json!({ "ok": true, "bridgeHash": bridge_hash }));
+        http.push_json(200, &json!({ "ok": true, "pid": 4242, "mounted": true }));
+
+        let meta = Arc::new(RwLock::new(DaemonRuntimeMeta {
+            pid: 9999,
+            started_at: Instant::now(),
+            version: "0.1.0".to_owned(),
+            socket_path: dir.0.join("hubd.sock"),
+            http_url: "http://127.0.0.1:41009".to_owned(),
+            token: "c".repeat(64),
+        }));
+        let rt = DaemonUpdaterRuntime::with_transport(
+            plugin_dir,
+            Some(4242),
+            meta,
+            http,
+            Arc::new(|pid| pid == 4242 || pid == 4243),
+        );
+
+        let br = rt
+            .bridge()
+            .ok_or_else(|| T3Error::Protocol("expected bridge info".to_owned()))?;
+        assert_eq!(br.url, "http://127.0.0.1:41002");
+
+        let assembled = rt.assemble_current_renderer()?;
+        assert!(assembled.contains("window.__t3HubSidecarBridge"));
+        assert!(assembled.contains("1.4.0"));
+
+        rt.ready()?;
+        rt.reload(Some(&bridge_hash))?;
+        let requests = rt.transport.recorded_requests();
+        assert_eq!(
+            requests.iter().filter(|r| r.url.ends_with("/rpc")).count(),
+            3
+        );
+        assert_eq!(requests.len(), 7);
+        for status in [400, 401, 403, 500, 200] {
+            rt.transport.push_json(status, &json!({"ok":false}));
+            assert!(
+                rt.send_json("http://127.0.0.1", "/rpc", HttpMethod::Post, "", None)
+                    .is_err()
+            );
+        }
+        assert_eq!(rt.transport.recorded_requests().len(), 12);
+        for _ in 0..7 {
+            rt.transport.push_json(503, &json!({}));
+        }
+        assert!(
+            rt.send_json("http://127.0.0.1", "/rpc", HttpMethod::Post, "", None)
+                .is_err()
+        );
+        assert_eq!(rt.transport.recorded_requests().len(), 18);
         Ok(())
     }
 

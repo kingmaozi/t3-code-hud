@@ -21,6 +21,7 @@
 
 mod adapter;
 mod bench;
+mod companion_cmd;
 mod council;
 mod gate;
 mod hook_cmd;
@@ -82,6 +83,7 @@ fn main() -> ExitCode {
         Some("telemetry") => system_cmd::run_telemetry_cmd(&args[1..]),
         Some("guardian") => system_cmd::run_guardian_cmd(&args[1..]),
         Some("maintenance") => system_cmd::run_maintenance_cmd(&args[1..]),
+        Some("companiond") => companion_cmd::run(&args[1..]),
         Some("daemon") => run_daemon_cmd(&args[1..]),
         Some("status") => run_status_cmd(&args[1..]),
         Some("protocol") => protocol_cmd::run_protocol_cmd(&args[1..]),
@@ -146,6 +148,9 @@ fn print_help() {
     );
     println!(
         "  t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]"
+    );
+    println!(
+        "  t3-hub companiond --socket <path> [--hub-dir <path>] [--watch-pid <pid>] [--ready-json]"
     );
     println!(
         "  t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"

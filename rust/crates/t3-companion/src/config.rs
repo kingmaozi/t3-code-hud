@@ -1,0 +1,201 @@
+use crate::{Config, Error, Result, Rule, SessionVault, Word};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+};
+use t3_core::SafePathGuard;
+
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Backend {
+    MuseCode,
+    ClaudeCode,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Supervision {
+    pub l2_auto_send_experimental: bool,
+    pub max_rounds: u8,
+}
+impl Default for Supervision {
+    fn default() -> Self {
+        Self {
+            l2_auto_send_experimental: false,
+            max_rounds: 2,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Redaction {
+    pub secrets: bool,
+    pub personal: bool,
+    pub kinds: BTreeMap<String, bool>,
+    pub custom_words: Vec<String>,
+    pub custom_rules: Vec<Rule>,
+    pub allow_words: Vec<String>,
+    pub block_kinds: HashSet<String>,
+}
+impl Default for Redaction {
+    fn default() -> Self {
+        Self {
+            secrets: true,
+            personal: true,
+            kinds: BTreeMap::new(),
+            custom_words: vec![],
+            custom_rules: vec![],
+            allow_words: vec![],
+            block_kinds: HashSet::new(),
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    pub backend: Backend,
+    pub model_id: String,
+    pub effort: String,
+    pub block_api_key_fallback: bool,
+    pub enforce_contributor_off: bool,
+    pub timeout_secs: u64,
+    pub skin: String,
+    pub lively_motion: bool,
+    pub muted_threads: Vec<String>,
+    pub redaction: Redaction,
+    pub supervision: Supervision,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            backend: Backend::MuseCode,
+            model_id: "muse-ember-1.1".into(),
+            effort: "max".into(),
+            block_api_key_fallback: true,
+            enforce_contributor_off: true,
+            timeout_secs: 35,
+            skin: "muse-3d".into(),
+            lively_motion: true,
+            muted_threads: vec![],
+            redaction: Redaction::default(),
+            supervision: Supervision::default(),
+        }
+    }
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preset {
+    pub backend: Backend,
+    pub model_id: &'static str,
+    pub effort: &'static str,
+    pub default: bool,
+}
+pub fn builtin_model_presets() -> [Preset; 8] {
+    use Backend::*;
+    [
+        (MuseCode, "muse-ember-1.1", "max"),
+        (MuseCode, "muse-ember-1.0", "max"),
+        (MuseCode, "muse-wonder-1.0", "high"),
+        (MuseCode, "muse-spark-1.3", "high"),
+        (ClaudeCode, "muse/muse-ember-1.1[1m]", "max"),
+        (ClaudeCode, "claude-sonnet-5-5", "high"),
+        (ClaudeCode, "claude-haiku-5-5", "medium"),
+        (ClaudeCode, "claude-opus-5-5", "high"),
+    ]
+    .map(|(backend, model_id, effort)| Preset {
+        backend,
+        model_id,
+        effort,
+        default: model_id == "muse-ember-1.1",
+    })
+}
+impl Settings {
+    pub fn policy(&self) -> Result<Config> {
+        let r = &self.redaction;
+        if !r.secrets
+            || r.custom_rules.len() > 32
+            || r.custom_words.len() + r.allow_words.len() > 512
+            || r.allow_words.iter().any(|s| s.trim().is_empty())
+        {
+            return Err(Error::Rule);
+        }
+        let disabled_l2 = [
+            "EMAIL",
+            "PHONE",
+            "ID_CARD",
+            "BANK_CARD",
+            "PERSON_NAME",
+            "PRIVATE_IP",
+        ]
+        .into_iter()
+        .filter(|k| !r.personal || r.kinds.get(*k) == Some(&false))
+        .map(str::to_owned)
+        .collect();
+        Ok(Config {
+            disabled_l2,
+            block_kinds: r.block_kinds.clone(),
+            allow_words: r.allow_words.clone(),
+            words: r
+                .custom_words
+                .iter()
+                .map(|text| Word {
+                    text: text.clone(),
+                    any_case: false,
+                    whole_word: false,
+                })
+                .collect(),
+            rules: r.custom_rules.clone(),
+            ..Config::default()
+        })
+    }
+    pub fn validate(&self) -> Result<()> {
+        if !matches!(
+            self.effort.as_str(),
+            "low" | "medium" | "high" | "xhigh" | "max"
+        ) || !matches!(self.skin.as_str(), "muse-3d" | "claude-pixel")
+            || !(1..=90).contains(&self.timeout_secs)
+            || self.supervision.max_rounds == 0
+            || !builtin_model_presets()
+                .iter()
+                .any(|p| p.backend == self.backend && p.model_id == self.model_id)
+        {
+            return Err(Error::Invalid);
+        }
+        SessionVault::new(self.policy()?)?;
+        let vault = SessionVault::new(Config::default())?;
+        fn check(v: &serde_json::Value, vault: &SessionVault) -> bool {
+            match v {
+                serde_json::Value::String(s) => s.len() <= 4096 && !vault.sensitive_id(s),
+                serde_json::Value::Array(a) => a.iter().all(|v| check(v, vault)),
+                serde_json::Value::Object(o) => o
+                    .iter()
+                    .all(|(k, v)| !vault.sensitive_id(k) && check(v, vault)),
+                _ => true,
+            }
+        }
+        if !check(&serde_json::to_value(self)?, &vault) {
+            return Err(Error::Blocked);
+        }
+        Ok(())
+    }
+    pub fn save(&self, hub: &Path) -> Result<()> {
+        self.validate()?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() > 262144 {
+            return Err(Error::Invalid);
+        }
+        SafePathGuard::open_or_create_dir_no_follow(&hub.join("companion"))?
+            .atomic_write_0600("config.json", &bytes)?;
+        Ok(())
+    }
+    pub fn load(hub: &Path) -> Result<Self> {
+        let dir = SafePathGuard::open_or_create_dir_no_follow(&hub.join("companion"))?;
+        if !dir.anchor().join("config.json").try_exists()? {
+            return Ok(Self::default());
+        }
+        let config: Self =
+            serde_json::from_slice(&dir.read_regular_limited("config.json", 262144)?)?;
+        config.validate()?;
+        Ok(config)
+    }
+}

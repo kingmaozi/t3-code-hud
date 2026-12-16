@@ -40,3 +40,4 @@ pub use uds_server::{
     UDS_WRITE_TIMEOUT, UdsServerHandle, uds_call,
 };
 pub use updater_runtime::DaemonUpdaterRuntime;
+mod companion_supervisor;

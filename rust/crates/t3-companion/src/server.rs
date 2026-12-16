@@ -1,0 +1,457 @@
+//! One bounded JSON line per connection. A scope has its own serial executor;
+//! cancellation replaces the generation without acquiring the executor lock.
+use crate::{
+    config::{Settings, builtin_model_presets},
+    protocol::{Analysis, AnalyzeMode},
+    runner::{CompanionRunner, route},
+    *,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use t3_core::SafePathGuard;
+mod socket;
+use socket::{admit_peer, current_euid};
+pub use socket::{bind, socket_dir};
+
+fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
+    m.lock().map_err(|_| Error::Unavailable)
+}
+fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
+    p[k].as_str()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or(Error::Invalid)
+}
+#[derive(Default)]
+struct ThreadState {
+    store: Option<Store>,
+    supervising: bool,
+    rounds: u8,
+    report: Value,
+    lifecycle: sync::Lifecycle,
+    analyzed_through: i64,
+}
+#[derive(Default)]
+struct Queue {
+    state: Mutex<ThreadState>,
+    generation: Mutex<Arc<AtomicBool>>,
+}
+impl Queue {
+    fn cancel(&self) -> Result<()> {
+        let mut generation = lock(&self.generation)?;
+        generation.store(true, Ordering::Release);
+        *generation = Arc::default();
+        Ok(())
+    }
+}
+pub struct Service {
+    hub: PathBuf,
+    config: Mutex<Settings>,
+    runner: Arc<dyn CompanionRunner>,
+    queues: Mutex<HashMap<ScopeKey, Arc<Queue>>>,
+}
+impl Service {
+    pub fn new(hub: &Path, runner: Arc<dyn CompanionRunner>) -> Result<Self> {
+        let config = Settings::load(hub)?;
+        if config.backend == config::Backend::ClaudeCode {
+            let _ = route(&config);
+        }
+        Ok(Self {
+            hub: hub.into(),
+            config: Mutex::new(config),
+            runner,
+            queues: Mutex::default(),
+        })
+    }
+    fn clear(&self) -> Result<()> {
+        let mut queues = lock(&self.queues)?;
+        for q in queues.values() {
+            q.cancel()?
+        }
+        queues.clear();
+        Ok(())
+    }
+    pub fn dispatch(&self, action: &str, p: &Value) -> Value {
+        match self.handle(action, p) {
+            Ok(mut v) => {
+                if v.get("ok").is_none() {
+                    v["ok"] = true.into();
+                }
+                v
+            }
+            Err(e) => {
+                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
+            }
+        }
+    }
+    fn handle(&self, action: &str, p: &Value) -> Result<Value> {
+        let mut settings = lock(&self.config)?;
+        match action {
+            "companion:models:list" => return Ok(json!({"models":builtin_model_presets()})),
+            "companion:status" => {
+                return Ok(
+                    json!({"pid":std::process::id(),"backend":settings.backend,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                );
+            }
+            "companion:config:get" => return Ok(json!({"config":*settings})),
+            "companion:config:set" => {
+                let mut merged = serde_json::to_value(&*settings)?;
+                for (key, value) in p["config"].as_object().ok_or(Error::Invalid)? {
+                    if matches!(key.as_str(), "redaction" | "supervision") {
+                        for (field, v) in value.as_object().ok_or(Error::Invalid)? {
+                            merged[key][field] = v.clone();
+                        }
+                    } else {
+                        merged[key] = value.clone();
+                    }
+                }
+                let next: Settings = serde_json::from_value(merged)?;
+                next.save(&self.hub)?;
+                self.clear()?;
+                *settings = next;
+                return Ok(json!({"config":*settings}));
+            }
+            "companion:redaction:test" => {
+                return Ok(
+                    json!({"outcome":SessionVault::new(settings.policy()?)?.redact(string(p,"text")?)}),
+                );
+            }
+            _ => {}
+        }
+        let scope = ScopeKey::new(
+            string(p, "environmentId")?,
+            string(p, "projectId")?,
+            string(p, "worktreeId")?,
+            string(p, "threadId")?,
+        )?;
+        let queue = {
+            let mut queues = lock(&self.queues)?;
+            if queues.len() >= 64 && !queues.contains_key(&scope) {
+                if let Some(key) = queues
+                    .iter()
+                    .find(|(_, v)| {
+                        Arc::strong_count(v) == 1
+                            && v.state.try_lock().is_ok_and(|s| !s.supervising)
+                    })
+                    .map(|(k, _)| k.clone())
+                {
+                    queues.remove(&key);
+                } else {
+                    return Err(Error::Unavailable);
+                }
+            }
+            queues.entry(scope.clone()).or_default().clone()
+        };
+        if action == "companion:cancel" {
+            queue.cancel()?;
+            return Ok(json!({"cancelled":true}));
+        }
+        if action == "companion:supervise:stop" {
+            queue.cancel()?;
+        }
+        let cancel = lock(&queue.generation)?.clone();
+        let cfg = settings.clone();
+        drop(settings);
+        let mut state = lock(&queue.state)?;
+        let cancelled = || Ok(json!({"ok":false,"code":"CANCELLED"}));
+        if cancel.load(Ordering::Acquire) {
+            return cancelled();
+        }
+        let response = self.scoped(action, p, &scope, &cfg, &mut state, &cancel);
+        if cancel.load(Ordering::Acquire) {
+            return cancelled();
+        }
+        response
+    }
+    fn scoped(
+        &self,
+        action: &str,
+        p: &Value,
+        scope: &ScopeKey,
+        cfg: &Settings,
+        state: &mut ThreadState,
+        cancel: &AtomicBool,
+    ) -> Result<Value> {
+        if action == "companion:probe" {
+            let start = Instant::now();
+            let output=self.runner.run(cfg,r#"Synthetic connectivity probe. Return only {"type":"Final","verdict":"complete","text":"ok"}"#,cancel)?;
+            let v: Value = serde_json::from_str(&output.text)?;
+            if v["type"] != "Final" || v["text"] != "ok" {
+                return Err(Error::Invalid);
+            }
+            return Ok(
+                json!({"elapsedMs":start.elapsed().as_millis(),"usage":output.usage,"route":route(cfg)?}),
+            );
+        }
+        let local = scope.environment_id == "local";
+        if state.store.is_none() {
+            let key = t3_core::sha256_hex(&serde_json::to_vec(&(
+                &scope.environment_id,
+                &scope.project_id,
+            ))?);
+            let dir =
+                SafePathGuard::open_or_create_dir_no_follow(&self.hub.join("companion").join(key))?;
+            state.store = Some(Store::open(
+                &dir.anchor().join("companion.sqlite"),
+                cfg.policy()?,
+            )?);
+        }
+        let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+        let report = if action == "companion:thread:reportRemoteProjection" {
+            if local || p["projection"]["sequence"].as_i64().is_none_or(|n| n <= 0) {
+                return Err(Error::Invalid);
+            }
+            Some(db.ingest_remote_projection(scope, &p["projection"])?)
+        } else if local
+            && matches!(
+                action,
+                "companion:thread:state" | "companion:analyze" | "companion:rewrite"
+            )
+        {
+            Some(db.sync_local(scope, Path::new(string(p, "statePath")?))?)
+        } else {
+            None
+        };
+        if let Some(report) = report {
+            // Both sync paths return only after the mirror and cursor commit.
+            // Pending streams already keep report.state out of CandidateDone.
+            let synced_through = report.sequence;
+            state.report = serde_json::to_value(&report)?;
+            state.report["state"] = json!(state.lifecycle.observe(scope, &report, synced_through));
+        }
+        match action {
+            "companion:thread:state" | "companion:thread:reportRemoteProjection" => Ok(
+                json!({"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+            ),
+            "companion:ledger:list" => {
+                Ok(json!({"revision":db.revision(scope)?,"claims":db.claims(scope)?}))
+            }
+            "companion:ledger:confirm" => Ok(
+                json!({"revision":db.confirm_claim_cas(scope,p["baseRevision"].as_i64().ok_or(Error::Invalid)?,string(p,"id")?)?}),
+            ),
+            "companion:ledger:forget" => {
+                db.add_forgotten_rule(scope, string(p, "term")?)?;
+                Ok(json!({"revision":db.revision(scope)?}))
+            }
+            "companion:evidence:read" => {
+                let node_id = p["nodeId"].as_str();
+                let rows = if let Some(id) = node_id {
+                    db.expand_node(scope, id)?
+                } else {
+                    db.read_message_around(
+                        scope,
+                        string(p, "messageId")?,
+                        p["around"].as_u64().unwrap_or(0).min(5) as usize,
+                        p["offset"].as_u64().unwrap_or_default() as usize,
+                        16384,
+                    )?
+                };
+                let mut messages = vec![];
+                let mut truncated = node_id.is_none()
+                    && rows.iter().map(|m| m.redacted_text.len()).sum::<usize>() >= 16381;
+                let mut bytes = 2; // JSON array brackets
+                for m in rows {
+                    bytes += usize::from(!messages.is_empty()) + serde_json::to_vec(&m)?.len();
+                    if bytes > 32768 {
+                        truncated = true;
+                        break;
+                    }
+                    messages.push(m);
+                }
+                Ok(json!({"messages":messages,"truncated":truncated}))
+            }
+            "companion:redaction:stats" => {
+                let (messages,blocked):(i64,i64)=db.db.query_row("SELECT (SELECT count(*) FROM companion_messages WHERE scope_key=?1 AND deleted=0),(SELECT count(*) FROM blocked_messages WHERE scope_key=?1)",[scope.canonical()?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                Ok(json!({"messages":messages,"blocked":blocked}))
+            }
+            "companion:supervise:start" | "companion:supervise:stop" => {
+                state.supervising = action.ends_with(":start");
+                state.rounds = 0;
+                Ok(
+                    json!({"supervising":state.supervising,"maxRounds":cfg.supervision.max_rounds,"l2AutoSendExperimental":cfg.supervision.l2_auto_send_experimental}),
+                )
+            }
+            "companion:analyze" | "companion:rewrite" => {
+                let mode = if action.ends_with(":rewrite") {
+                    AnalyzeMode::RewritePrompt
+                } else {
+                    p.get("mode")
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()?
+                        .unwrap_or(AnalyzeMode::Verdict)
+                };
+                if !local && state.report.is_null() && mode != AnalyzeMode::RewritePrompt {
+                    return Err(Error::Unavailable);
+                }
+                let blocked:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",[scope.canonical()?],|r|r.get(0))?;
+                if blocked {
+                    return Err(Error::Blocked);
+                }
+                let automatic = p["automatic"] == true;
+                if automatic
+                    && (!state.supervising
+                        || cfg.muted_threads.contains(&scope.thread_id)
+                        || state.rounds >= cfg.supervision.max_rounds)
+                {
+                    return Err(Error::Invalid);
+                }
+                let memory_enabled = local && p["memoryEnabled"] == true;
+                if memory_enabled
+                    && (!Path::new(string(p, "vaultDir")?).is_absolute()
+                        || !Path::new(string(p, "projectRoot")?).is_absolute())
+                {
+                    return Err(Error::Invalid);
+                }
+                let memory = ProjectMemory {
+                    memory_enabled,
+                    vault_dir: Path::new(p["vaultDir"].as_str().unwrap_or("")),
+                    project_root: Path::new(p["projectRoot"].as_str().unwrap_or("")),
+                };
+                let mut analysis = Analysis {
+                    store: db,
+                    scope,
+                    memory,
+                    diffs: &p["diffs"],
+                };
+                let result = analysis.run(
+                    self.runner.as_ref(),
+                    cfg,
+                    mode,
+                    p["text"].as_str().unwrap_or_default(),
+                    cancel,
+                )?;
+                if automatic {
+                    state.rounds += 1;
+                }
+                if mode == AnalyzeMode::Verdict && result["verdict"] != "insufficient_evidence" {
+                    state.analyzed_through = state.report["sequence"].as_i64().unwrap_or_default();
+                }
+                Ok(json!({"analysis":result,"revision":db.revision(scope)?,"rounds":state.rounds}))
+            }
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+fn connection(mut stream: UnixStream, service: &Service) -> Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let mut bytes = vec![];
+    BufReader::new(&stream)
+        .take(1_048_577)
+        .read_until(b'\n', &mut bytes)?;
+    if bytes.len() > 1_048_576 || bytes.last() != Some(&b'\n') {
+        return Err(Error::Invalid);
+    }
+    let req: Value = serde_json::from_slice(&bytes)?;
+    let result = service.dispatch(string(&req, "action")?, &req["payload"]);
+    let response = if let Some(id) = req.get("id") {
+        json!({"id":id,"result":result})
+    } else {
+        result
+    };
+    writeln!(stream, "{response}")?;
+    Ok(())
+}
+pub fn serve(
+    listener: UnixListener,
+    service: Arc<Service>,
+    stop: Arc<AtomicBool>,
+    watch_pid: Option<i32>,
+) -> Result<()> {
+    let mut workers: Vec<thread::JoinHandle<()>> = vec![];
+    while !stop.load(Ordering::Acquire) {
+        if let Some(pid) = watch_pid {
+            // SAFETY: a positive PID and signal zero perform a liveness check only.
+            if pid <= 0 || unsafe { libc::kill(pid, 0) } != 0 {
+                break;
+            }
+        }
+        workers.retain(|h| !h.is_finished());
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let Ok(stream) = admit_peer(stream, current_euid()) else {
+                    continue;
+                };
+                if workers.len() >= 32 {
+                    continue;
+                }
+                let service = service.clone();
+                workers.push(thread::Builder::new().spawn(move || {
+                    let _ = connection(stream, &service);
+                })?);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    service.clear()?;
+    let until = Instant::now() + Duration::from_millis(500);
+    while workers.iter().any(|t| !t.is_finished()) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::CliRunner;
+
+    #[test]
+    fn node_truncation_uses_serialized_budget() -> Result<()> {
+        let scope = ScopeKey::new("remote", "p", "w", "t")?;
+        let mut db = Store::in_memory(Config::default())?;
+        for n in 1..=32 {
+            let text = if n <= 16 {
+                "样本。".repeat(120)
+            } else {
+                "样本。".repeat(240)
+            };
+            db.upsert_redacted_message(&scope, &Incoming::human(&format!("m{n}"), n, &text))?;
+        }
+        let mut nodes = db.pending_summaries(&scope, 0)?;
+        for node in &mut nodes {
+            node.summary_text = "sample".into();
+            db.insert_summary_node(node)?;
+        }
+        let service = Service {
+            hub: PathBuf::new(),
+            config: Mutex::default(),
+            runner: Arc::new(CliRunner),
+            queues: Mutex::default(),
+        };
+        let mut state = ThreadState {
+            store: Some(db),
+            ..Default::default()
+        };
+        assert_eq!(nodes.len(), 2);
+        for (node, truncated) in nodes.iter().zip([false, true]) {
+            let out = service.scoped(
+                "companion:evidence:read",
+                &json!({"nodeId":node.node_id}),
+                &scope,
+                &Settings::default(),
+                &mut state,
+                &AtomicBool::new(false),
+            )?;
+            let bytes = serde_json::to_vec(&out["messages"])?.len();
+            assert!((16381..=32768).contains(&bytes), "{bytes}");
+            let rows = out["messages"].as_array().ok_or(Error::Invalid)?;
+            assert_eq!(rows.len() < 16, truncated);
+            assert_eq!(out["truncated"], truncated);
+        }
+        Ok(())
+    }
+}

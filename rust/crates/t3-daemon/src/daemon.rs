@@ -289,25 +289,28 @@ impl HubDaemon {
             t3_control::guardian::HudLoopbackTransport,
             Arc::new(is_pid_alive),
         ));
-        let router = Arc::new(HubRouter::new(HubRouterServices {
-            memory_vault,
-            embed_provider,
-            embed_url: embed_label,
-            telemetry,
-            plugin_host,
-            task_board,
-            artifact_access,
-            quota_aggregator,
-            telemetry_guard,
-            guardian,
-            hud_updater: hud_updater.clone(),
-            updater_runtime: updater_runtime.clone(),
-            home_dir: config.home_dir.clone(),
-            hub_dir: config.hub_dir.clone(),
-            plugin_dir: config.plugin_dir.clone(),
-            watch_pid: watch_pid_i32,
-            meta: Arc::clone(&meta),
-        }));
+        let router = Arc::new(HubRouter::new_in_run_dir(
+            HubRouterServices {
+                memory_vault,
+                embed_provider,
+                embed_url: embed_label,
+                telemetry,
+                plugin_host,
+                task_board,
+                artifact_access,
+                quota_aggregator,
+                telemetry_guard,
+                guardian,
+                hud_updater: hud_updater.clone(),
+                updater_runtime: updater_runtime.clone(),
+                home_dir: config.home_dir.clone(),
+                hub_dir: config.hub_dir.clone(),
+                plugin_dir: config.plugin_dir.clone(),
+                watch_pid: watch_pid_i32,
+                meta: Arc::clone(&meta),
+            },
+            config.run_dir.clone(),
+        ));
 
         // 1. Start UDS first so single-instance flock rejects duplicates immediately.
         let uds_server = UdsServerHandle::start(
@@ -429,6 +432,7 @@ impl HubDaemon {
         .map_err(|err| eprintln!("t3-hub daemon: state observer unavailable: {err}"))
         .ok();
 
+        let companion = Arc::clone(&router.companion);
         // Share the RPC updater's cache, update lock and authenticated reload runtime.
         let auto_update_thread = if env::var("T3_HUB_DISABLE_AUTO_UPDATE").as_deref() != Ok("1")
             && ((!cfg!(test) && watch_pid_i32.is_some())
@@ -465,6 +469,7 @@ impl HubDaemon {
             socket_path: bound_socket_path,
             run_dir: config.run_dir,
             shutdown,
+            companion,
             cleaned_up: AtomicBool::new(false),
             http_server,
             uds_server,
@@ -521,6 +526,7 @@ pub struct DaemonHandle {
     socket_path: PathBuf,
     run_dir: PathBuf,
     shutdown: Arc<AtomicBool>,
+    companion: Arc<crate::companion_supervisor::Supervisor>,
     cleaned_up: AtomicBool,
     http_server: HttpServerHandle,
     uds_server: UdsServerHandle,
@@ -598,6 +604,7 @@ impl DaemonHandle {
         // background threads so maintenance work never blocks RPC drain.
         self.http_server.signal_and_join_accept();
         self.uds_server.signal_and_join_accept();
+        self.companion.shutdown();
         self.http_server.wait_drained(drain_deadline);
         self.uds_server.wait_drained(drain_deadline);
 

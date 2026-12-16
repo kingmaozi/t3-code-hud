@@ -1,0 +1,232 @@
+use super::{HubRouter, err_json, non_empty_str};
+use crate::context::{HubContextDeps, local_environment_id, resolve_hub_context, verified_route};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+
+impl HubRouter {
+    fn check_companion_plugin_gate(&self) -> Result<(), Value> {
+        if self.plugin_host.is_companion_plugin_enabled() {
+            return Ok(());
+        }
+        let corrupt = self
+            .plugin_host
+            .list()
+            .is_ok_and(|l| l.state_status == t3_plugin_host::StateStatus::Corrupt);
+        Err(
+            json!({"ok":false,"pluginId":"t3-hub-companion","code":if corrupt{"PLUGIN_STATE_CORRUPT"}else{"PLUGIN_DISABLED"},"error":"Companion unavailable"}),
+        )
+    }
+    fn prepare_companion(&self, action: &str, p: &mut Value) -> Result<(), Value> {
+        self.check_companion_plugin_gate()?;
+        let invalid = || err_json("INVALID_PARAMS", "Missing or conflicting companion scope");
+        let map = p.as_object_mut().ok_or_else(invalid)?;
+        map.remove("statePath");
+        map.remove("vaultDir");
+        p["memoryEnabled"] = json!(self.plugin_host.is_memory_plugin_enabled());
+        match action {
+            "companion:status"
+            | "companion:models:list"
+            | "companion:config:get"
+            | "companion:config:set"
+            | "companion:redaction:test" => return Ok(()),
+            "companion:thread:state"
+            | "companion:thread:reportRemoteProjection"
+            | "companion:analyze"
+            | "companion:rewrite"
+            | "companion:cancel"
+            | "companion:probe"
+            | "companion:ledger:list"
+            | "companion:ledger:confirm"
+            | "companion:ledger:forget"
+            | "companion:evidence:read"
+            | "companion:redaction:stats"
+            | "companion:supervise:start"
+            | "companion:supervise:stop" => {}
+            _ => return Err(err_json("UNKNOWN_ACTION", "Unknown companion action")),
+        }
+        let userdata = self.t3_userdata_dir();
+        let local = local_environment_id(&userdata);
+        // Use the strict context branch, including the projection root consistency checks.
+        if let Err(e) = self.bind_local_request("memory:search", p) {
+            if e["isRemote"] != true {
+                return Err(e);
+            }
+            let env = non_empty_str(p, "environmentId").ok_or_else(invalid)?;
+            if env == "local"
+                || local.is_none()
+                || p.get("projectRoot").is_some()
+                || p.get("fallbackCwd").is_some()
+            {
+                return Err(e);
+            }
+            let route = verified_route(p, Some(env))?;
+            if route.thread_id.as_deref() != non_empty_str(p, "threadId")
+                || route.thread_id.as_deref().is_none_or(|id| id == "__NEW__")
+                || non_empty_str(p, "projectId").is_none()
+                || non_empty_str(p, "worktreeId").is_none()
+            {
+                return Err(invalid());
+            }
+            // A remote projection is an isolated namespace, never an authority for local I/O.
+            return Ok(());
+        }
+        if non_empty_str(p, "threadId").is_none()
+            || action == "companion:thread:reportRemoteProjection"
+        {
+            return Err(invalid());
+        }
+        let ctx = resolve_hub_context(
+            p,
+            &HubContextDeps {
+                t3_userdata_dir: &userdata,
+                home_dir: &self.home_dir,
+                memory_vault: &self.memory_vault,
+                memory_enabled: false,
+            },
+        );
+        let root = non_empty_str(&ctx, "projectRoot").ok_or_else(invalid)?;
+        let id = t3_core::ProjectBinding::bind(root)
+            .and_then(|b| b.resolve_identity())
+            .map_err(|_| invalid())?;
+        let worktree = json!(id.worktree().worktree_id);
+        let conflicts =
+            |field: &str, expected: &Value| !p[field].is_null() && &p[field] != expected;
+        if conflicts("projectId", &ctx["projectId"])
+            || conflicts("worktreeId", &worktree)
+            || conflicts("projectSlug", &ctx["projectSlug"])
+        {
+            return Err(err_json(
+                "PROJECT_MISMATCH",
+                "Project or worktree does not match the active thread",
+            ));
+        }
+        p["projectId"] = ctx["projectId"].clone();
+        p["worktreeId"] = worktree;
+        p["environmentId"] = json!("local");
+        p["projectRoot"] = json!(root);
+        p["statePath"] = json!(userdata.join("statev2.sqlite"));
+        p["vaultDir"] = json!(self.memory_vault.vault_dir());
+        Ok(())
+    }
+    pub(super) fn dispatch_companion(
+        &self,
+        action: &str,
+        mut payload: Value,
+        deadline: Option<Instant>,
+    ) -> Value {
+        if let Err(e) = self.prepare_companion(action, &mut payload) {
+            return e;
+        }
+        let timeout = deadline.map_or(Duration::from_secs(185), |d| {
+            d.saturating_duration_since(Instant::now())
+        });
+        if timeout.is_zero() {
+            return super::deadline_error();
+        }
+        self.companion
+            .request(action, &payload, timeout)
+            .unwrap_or_else(|_| err_json("COMPANION_UNAVAILABLE", "Companion did not respond"))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{TestDir, make_test_router};
+    use serde_json::json;
+    use t3_plugin_host::InstallRequest;
+    #[test]
+    fn companion_gate_binding_and_memory_override() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("companion")?;
+        let builtin = dir.0.join("builtin");
+        std::fs::create_dir(&builtin)?;
+        let (router, _) = make_test_router(&dir.0, &builtin)?;
+        let id = "t3-hub-companion";
+        assert_eq!(
+            router.dispatch("companion:status", json!({}), false)["code"],
+            "PLUGIN_DISABLED"
+        );
+        router.plugin_host.install(InstallRequest {
+            id: Some(id.into()),
+            ..Default::default()
+        })?;
+        router.plugin_host.set_enabled(id, true)?;
+        assert_ne!(
+            router.dispatch("companion:analyze", json!({"projectRoot":"/tmp"}), false)["ok"],
+            true
+        );
+        let mut p = json!({"memoryEnabled":true});
+        router
+            .prepare_companion("companion:status", &mut p)
+            .map_err(|_| "prepare")?;
+        assert_eq!(p["memoryEnabled"], false);
+        assert!(
+            router
+                .prepare_companion(
+                    "companion:rewrite",
+                    &mut json!({"threadId":"absent","projectRoot":"/tmp"})
+                )
+                .is_err()
+        );
+        let root = dir.0.join("proj");
+        std::fs::create_dir(&root)?;
+        std::fs::write(dir.0.join("environment-id"), "host")?;
+        let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))?;
+        db.execute_batch("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY,workspace_root TEXT,title TEXT,deleted_at TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,project_id TEXT,title TEXT,default_provider TEXT,updated_at TEXT,payload_json TEXT) STRICT;
+        INSERT INTO orchestration_v2_projection_threads VALUES('t','p','fixture','codex','2026-12-10','{}');")?;
+        db.execute(
+            "INSERT INTO projection_projects VALUES ('p',?1,'fixture',NULL)",
+            [root.to_string_lossy().as_ref()],
+        )?;
+        let mut scope =
+            json!({"threadId":"t","memoryEnabled":true,"statePath":"/forged","vaultDir":"/forged"});
+        router
+            .prepare_companion("companion:thread:state", &mut scope)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(scope["environmentId"], "local");
+        assert_eq!(scope["projectId"], "p");
+        assert_eq!(scope["projectRoot"], json!(root));
+        assert_eq!(scope["statePath"], json!(dir.0.join("statev2.sqlite")));
+        assert_eq!(scope["memoryEnabled"], false);
+        assert!(
+            router
+                .prepare_companion(
+                    "companion:thread:state",
+                    &mut json!({"threadId":"t","projectId":"other"})
+                )
+                .is_err()
+        );
+        let mut nullable =
+            json!({"threadId":"t","projectId":null,"worktreeId":null,"projectSlug":null});
+        router
+            .prepare_companion("companion:thread:state", &mut nullable)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(nullable["projectId"], scope["projectId"]);
+        assert_eq!(nullable["worktreeId"], scope["worktreeId"]);
+        for field in ["projectId", "worktreeId", "projectSlug"] {
+            let mut mismatch = json!({"threadId":"t"});
+            mismatch[field] = json!("other");
+            let err = router
+                .prepare_companion("companion:thread:state", &mut mismatch)
+                .err()
+                .ok_or("accepted conflicting scope")?;
+            assert_eq!(err["code"], "PROJECT_MISMATCH", "{field}");
+        }
+        let mut remote = json!({"environmentId":"remote","threadId":"t","projectId":"p","worktreeId":"remote-w","statePath":"/forged","vaultDir":"/forged"});
+        router
+            .prepare_companion("companion:thread:reportRemoteProjection", &mut remote)
+            .map_err(|e| e.to_string())?;
+        assert!(remote.get("statePath").is_none() && remote.get("vaultDir").is_none());
+        super::super::tests::write_official_memory_plugin(&builtin)?;
+        router.plugin_host.install(InstallRequest {
+            id: Some("t3-hub-memory".into()),
+            ..Default::default()
+        })?;
+        router
+            .prepare_companion("companion:status", &mut p)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(p["memoryEnabled"], true);
+        router.plugin_host.set_enabled(id, false)?;
+        assert!(!router.plugin_host.is_companion_plugin_enabled());
+        Ok(())
+    }
+}

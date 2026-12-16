@@ -1,0 +1,399 @@
+//! The event stream is the clock. Read clock, projections and lifecycle in one
+//! read-only snapshot; commit the local mirror and cursor in one immediate write.
+use crate::*;
+use TurnLifecycleState as State;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::Serialize;
+use serde_json::Value;
+use std::{
+    collections::HashSet,
+    path::Path,
+    time::{Duration, Instant},
+};
+use t3_memory::time::{format_epoch_ms_iso, parse_iso_to_epoch_ms};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReport {
+    pub sequence: i64,
+    pub changed: usize,
+    pub blocked: usize,
+    pub state: State,
+    #[serde(skip)]
+    observed_at: Instant,
+}
+#[derive(Default)]
+pub struct Lifecycle {
+    candidate: Option<(ScopeKey, i64, Instant)>,
+}
+impl Lifecycle {
+    /// A fresh source observation is required after the verification interval.
+    pub fn observe(&mut self, scope: &ScopeKey, report: &SyncReport, ledger_through: i64) -> State {
+        let now = report.observed_at;
+        if report.blocked > 0 {
+            self.candidate = None;
+            return State::Interrupted;
+        }
+        if report.state != State::CandidateDone || ledger_through < report.sequence {
+            self.candidate = None;
+            return if report.state == State::CandidateDone {
+                State::Running
+            } else {
+                report.state
+            };
+        }
+        match &self.candidate {
+            Some((key, seq, first)) if key == scope && *seq == report.sequence => {
+                if now.saturating_duration_since(*first) >= Duration::from_millis(500) {
+                    State::Idle
+                } else {
+                    State::Verifying
+                }
+            }
+            _ => {
+                self.candidate = Some((scope.clone(), report.sequence, now));
+                State::CandidateDone
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Cursor {
+    sequence: i64,
+    pending: Vec<String>,
+    blocked: usize,
+}
+fn cursor(db: &Connection, key: &str) -> Result<Cursor> {
+    let row: Option<(i64, String, i64)> = db
+        .query_row(
+            "SELECT sequence,pending_finalize,blocked_count FROM sync_cursors WHERE scope_key=?",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    match row {
+        Some((sequence, json, blocked)) => Ok(Cursor {
+            blocked: usize::try_from(blocked).map_err(|_| Error::Invalid)?,
+            sequence,
+            pending: serde_json::from_str(&json)?,
+        }),
+        None => Ok(Cursor::default()),
+    }
+}
+fn timestamp(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return (1..=253402300799999).contains(&n).then_some(n);
+    }
+    let s = v.as_str()?;
+    if !s.is_ascii() || s.len() < 19 {
+        return None;
+    }
+    let date = s.get(..10)?;
+    let day = parse_iso_to_epoch_ms(date)?;
+    if !format_epoch_ms_iso(day).starts_with(date) {
+        return None;
+    }
+    parse_iso_to_epoch_ms(s).filter(|n| *n > 0)
+}
+fn parse(row: &Value, human_candidate: bool) -> Result<Incoming> {
+    let id = row["messageId"]
+        .as_str()
+        .or_else(|| row["id"].as_str())
+        .ok_or(Error::Invalid)?;
+    let mut input = Incoming::human(id, 0, row["text"].as_str().unwrap_or_default());
+    input.version = row["version"].as_i64().unwrap_or(1);
+    input.deleted = row["deleted"] == true || row["revoked"] == true || !row["deletedAt"].is_null();
+    if input.deleted {
+        return Ok(input);
+    }
+    input.role = row["role"].as_str().ok_or(Error::Invalid)?.into();
+    let created = timestamp(&row["createdAt"]);
+    input.created_at_ms = created.unwrap_or_default();
+    if created.is_none() {
+        input.deleted = true;
+        return Ok(input);
+    }
+    input.actor = match input.role.as_str() {
+        "user"
+            if human_candidate
+                && (row["createdBy"].is_null() || row["createdBy"] == "user")
+                && (row["delegatedCompletion"].is_null()
+                    || row["delegatedCompletion"] == false)
+                && !input.text.trim_start().starts_with("Delegated task ") =>
+        {
+            Actor::Human
+        }
+        "user" | "assistant" => Actor::AgentCallback,
+        _ => Actor::System,
+    };
+    input.streaming = row["streaming"] == true || row["streaming"] == 1;
+    if let Some(files) = row["attachments"].as_array() {
+        for file in files {
+            let name = file["name"]
+                .as_str()
+                .or_else(|| file["fileName"].as_str())
+                .unwrap_or("attachment");
+            let mime = file["mimeType"].as_str().unwrap_or("");
+            input.attachments.push((name.into(), mime.into()));
+        }
+    }
+    Ok(input)
+}
+fn local_state(db: &Connection, thread: &str) -> Result<State> {
+    let (waiting,running):(bool,bool)=db.query_row("SELECT
+        EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id=?1 AND status='pending') OR
+        EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND status='waiting') OR
+        EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='waiting'),
+        EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN ('running','starting','queued','preparing','pending')) OR
+        EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND status IN ('running','starting','pending','waiting','queued','in_progress'))",[thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let run_cols = columns(db, "orchestration_v2_projection_runs")?;
+    let latest = ["updated_at", "started_at", "created_at"]
+        .into_iter()
+        .find(|c| run_cols.contains(*c));
+    let interrupted = if let Some(order) = latest {
+        db.query_row(&format!("SELECT status IN ('interrupted','cancelled','canceled','failed') FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY {order} DESC LIMIT 1"),[thread],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false)
+    } else {
+        false
+    };
+    Ok(if waiting {
+        State::WaitingUser
+    } else if running {
+        State::Running
+    } else if interrupted {
+        State::Interrupted
+    } else {
+        State::CandidateDone
+    })
+}
+fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
+    Ok(db
+        .prepare("SELECT name FROM pragma_table_info(?)")?
+        .query_map([table], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+struct Batch {
+    sequence: i64,
+    state: State,
+    rows: Vec<Incoming>,
+    full: bool,
+}
+fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
+    let mut ids: HashSet<String> = old.pending.iter().cloned().collect();
+    let payload = if columns(db, "orchestration_events")?.contains("payload_json") {
+        "CASE WHEN json_valid(payload_json) THEN coalesce(json_extract(payload_json,'$.messageId'),json_extract(payload_json,'$.message.id')) END"
+    } else {
+        "NULL"
+    };
+    let mut stmt=db.prepare(&format!("SELECT sequence,{payload} FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=? AND sequence>? ORDER BY sequence"))?;
+    let mut batch = Batch {
+        sequence: old.sequence,
+        state: local_state(db, thread)?,
+        rows: vec![],
+        full: false,
+    };
+    for result in stmt.query_map(params![thread, old.sequence], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+    })? {
+        let (seq, id) = result?;
+        batch.sequence = seq;
+        if let Some(id) = id {
+            ids.insert(id);
+        } else {
+            batch.full = true;
+        }
+    }
+    if batch.sequence == old.sequence && ids.is_empty() {
+        return Ok(batch);
+    }
+    // Unattributed events (including rollbacks) must reconcile this thread only.
+    batch.full |= old.sequence == 0;
+    let cols = columns(db, "orchestration_v2_projection_messages")?;
+    let col = |s: &str| {
+        if cols.contains(s) {
+            s.to_owned()
+        } else {
+            "NULL".into()
+        }
+    };
+    let sql = format!(
+        "SELECT message_id,role,payload_json,{}, {}, {},
+        CASE WHEN json_valid(payload_json) THEN role='user'
+        AND COALESCE(json_extract(payload_json,'$.createdBy'),'user') != 'agent'
+        AND COALESCE(json_type(payload_json,'$.delegatedCompletion'),'null') IN ('null','false')
+        ELSE 0 END
+        FROM orchestration_v2_projection_messages WHERE thread_id=?1
+        AND (?2 OR message_id IN (SELECT value FROM json_each(?3))) ORDER BY {},message_id",
+        col("created_at"),
+        col("streaming"),
+        col("version"),
+        col("created_at")
+    );
+    let mut stmt = db.prepare(&sql)?;
+    let mut rows = stmt.query(params![thread, batch.full, serde_json::to_string(&ids)?])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        ids.remove(&id);
+        let mut value =
+            serde_json::from_str::<Value>(&row.get::<_, String>(2)?).unwrap_or(Value::Null);
+        if !value.is_object() {
+            let mut bad = Incoming::human(&id, 0, "");
+            bad.deleted = true;
+            batch.rows.push(bad);
+            continue;
+        }
+        value["messageId"] = id.into();
+        value["role"] = row.get::<_, String>(1)?.into();
+        if value["createdAt"].is_null() {
+            value["createdAt"] = match row.get_ref(3)? {
+                rusqlite::types::ValueRef::Integer(n) => n.into(),
+                rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).to_string().into(),
+                _ => Value::Null,
+            };
+        }
+        if let Some(streaming) = row.get::<_, Option<bool>>(4)? {
+            value["streaming"] = streaming.into();
+        }
+        if let Some(version) = row.get::<_, Option<i64>>(5)? {
+            value["version"] = version.into();
+        }
+        batch.rows.push(parse(&value, row.get(6)?)?);
+    }
+    for id in ids {
+        let mut gone = Incoming::human(&id, 0, "");
+        gone.deleted = true;
+        batch.rows.push(gone);
+    }
+    Ok(batch)
+}
+impl Store {
+    pub fn sync_local(&mut self, scope: &ScopeKey, path: &Path) -> Result<SyncReport> {
+        if scope.environment_id != "local" {
+            return Err(Error::Invalid);
+        }
+        let old = cursor(&self.db, &scope.canonical()?)?;
+        let mut source =
+            t3_telemetry::store::open_readonly_sqlite(path)?.ok_or(Error::Unavailable)?;
+        let snapshot = source.transaction()?;
+        let batch = local_batch(&snapshot, &scope.thread_id, &old)?;
+        snapshot.commit()?;
+        self.apply_batch(scope, old, batch)
+    }
+    /// Remote deltas are scoped by the host. Absence only means deletion for full snapshots.
+    pub fn ingest_remote_projection(
+        &mut self,
+        scope: &ScopeKey,
+        json: &Value,
+    ) -> Result<SyncReport> {
+        if scope.environment_id == "local" || json["threadId"] != scope.thread_id {
+            return Err(Error::Invalid);
+        }
+        for (field, expected) in [
+            ("environmentId", &scope.environment_id),
+            ("projectId", &scope.project_id),
+            ("worktreeId", &scope.worktree_id),
+        ] {
+            if let Some(actual) = json.get(field)
+                && actual != expected.as_str()
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        let old = cursor(&self.db, &scope.canonical()?)?;
+        let sequence = json["sequence"].as_i64().ok_or(Error::Invalid)?;
+        if sequence < old.sequence {
+            return Err(Error::CasConflict);
+        }
+        let rows = json["messages"]
+            .as_array()
+            .ok_or(Error::Invalid)?
+            .iter()
+            .map(|v| parse(v, true))
+            .collect::<Result<Vec<_>>>()?;
+        let state = if json["waitingUser"] == true {
+            State::WaitingUser
+        } else if json["interrupted"] == true {
+            State::Interrupted
+        } else if json["running"] == true || json["activeSubagent"] == true {
+            State::Running
+        } else {
+            State::CandidateDone
+        };
+        self.apply_batch(
+            scope,
+            old,
+            Batch {
+                sequence,
+                state,
+                rows,
+                full: json["full"] == true,
+            },
+        )
+    }
+    fn apply_batch(&mut self, scope: &ScopeKey, old: Cursor, batch: Batch) -> Result<SyncReport> {
+        let key = scope.canonical()?;
+        let mut report = SyncReport {
+            sequence: batch.sequence,
+            state: batch.state,
+            blocked: 0,
+            changed: 0,
+            observed_at: Instant::now(),
+        };
+        if batch.sequence == old.sequence && old.pending.is_empty() {
+            report.blocked = old.blocked;
+            return Ok(report);
+        }
+        self.session(scope)?;
+        let vault = self.sessions.get_mut(&key).ok_or(Error::Invalid)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = cursor(&tx, &key)?;
+        if current.sequence != old.sequence || current.pending != old.pending {
+            return Err(Error::CasConflict);
+        }
+        if batch.full {
+            let seen: HashSet<_> = batch.rows.iter().map(|r| r.message_id.as_str()).collect();
+            let ids = tx
+                .prepare(
+                    "SELECT message_id FROM companion_messages WHERE scope_key=? AND deleted=0",
+                )?
+                .query_map([&key], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in ids {
+                if !seen.contains(id.as_str()) {
+                    store::remove(&tx, &key, &id)?;
+                    report.changed += 1;
+                }
+            }
+        }
+        for row in &batch.rows {
+            // The cursor orders projection removals, including those with no
+            // message version. Preserve the last known version on the tombstone.
+            if row.deleted {
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM companion_messages WHERE scope_key=? AND message_id=? AND deleted=0)",params![key,row.message_id],|r|r.get::<_,bool>(0))?{
+                    store::remove(&tx,&key,&row.message_id)?;
+                    report.changed+=1;
+                }
+                continue;
+            }
+            match Store::apply_message(&tx, vault, &key, row) {
+                Ok(changed) => report.changed += usize::from(changed),
+                Err(Error::Blocked) => report.blocked += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        let pending=tx.prepare("SELECT message_id FROM companion_messages WHERE scope_key=? AND streaming_state=1 AND deleted=0 ORDER BY seq")?.query_map([&key],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !pending.is_empty() && report.state == State::CandidateDone {
+            report.state = State::Running;
+        }
+        if batch.sequence == old.sequence {
+            report.blocked = report.blocked.max(old.blocked);
+        }
+        tx.execute(
+            "INSERT INTO sync_cursors VALUES(?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET
+             sequence=excluded.sequence,pending_finalize=excluded.pending_finalize,blocked_count=excluded.blocked_count",
+            params![key,batch.sequence,serde_json::to_string(&pending)?,report.blocked as i64])?;
+        tx.commit()?;
+        Ok(report)
+    }
+}

@@ -3,6 +3,7 @@
 //! `settings:officialTelemetry`, `guardian`, `hub:update`, `daemon`) and explicitly
 //! rejecting retired legacy management modules.
 
+mod companion;
 mod control;
 mod git_telemetry;
 mod memory;
@@ -61,6 +62,9 @@ fn is_heavy(action: &str) -> bool {
             | "quota:external"
             | "hub:update:check"
             | "hub:update:apply"
+            | "companion:analyze"
+            | "companion:rewrite"
+            | "companion:probe"
             | "memory:reindex"
     )
 }
@@ -68,6 +72,7 @@ fn is_heavy(action: &str) -> bool {
 pub(crate) fn rpc_deadline(action: &str) -> Instant {
     Instant::now()
         + Duration::from_secs(match action {
+            "companion:analyze" | "companion:rewrite" | "companion:probe" => 185,
             "quota:external" => 10,
             _ if action.starts_with("git:") => 12,
             _ => 30,
@@ -88,6 +93,7 @@ pub(crate) struct DaemonCounters {
 
 /// Thread-safe unified RPC router shared by the HTTP and Unix domain socket servers.
 pub struct HubRouter {
+    pub(crate) companion: Arc<crate::companion_supervisor::Supervisor>,
     pub(crate) counters: DaemonCounters,
     pub(crate) event_bus: Arc<EventBus>,
     heavy_active: AtomicUsize,
@@ -115,7 +121,16 @@ impl HubRouter {
     /// Creates a new [`HubRouter`] from pre-built domain services.
     #[must_use]
     pub fn new(services: HubRouterServices) -> Self {
+        let run = services.plugin_dir.join("run");
+        Self::new_in_run_dir(services, run)
+    }
+
+    pub(crate) fn new_in_run_dir(services: HubRouterServices, run: PathBuf) -> Self {
         Self {
+            companion: Arc::new(crate::companion_supervisor::Supervisor::new(
+                run,
+                services.hub_dir.clone(),
+            )),
             counters: DaemonCounters::default(),
             event_bus: Arc::default(),
             heavy_active: AtomicUsize::new(0),
@@ -217,6 +232,9 @@ impl HubRouter {
     ) -> Value {
         let mut payload = sanitize_payload(payload);
 
+        if action.starts_with("companion:") {
+            return self.dispatch_companion(action, payload, deadline);
+        }
         if is_retired_domain(action) {
             return json!({
                 "ok": false,
@@ -301,8 +319,23 @@ impl HubRouter {
             // Plugin Host
             "hubPlugins:list" => self.handle_plugins_list(),
             "hubPlugins:install" => self.handle_plugins_install(&payload, trusted_local_admin),
-            "hubPlugins:setEnabled" => self.handle_plugins_set_enabled(&payload),
-            "hubPlugins:uninstall" => self.handle_plugins_uninstall(&payload),
+            "hubPlugins:setEnabled" | "hubPlugins:uninstall" => {
+                let result = if action == "hubPlugins:setEnabled" {
+                    self.handle_plugins_set_enabled(&payload)
+                } else {
+                    self.handle_plugins_uninstall(&payload)
+                };
+                if result["ok"] == true
+                    && (action == "hubPlugins:uninstall" || payload["enabled"] == false)
+                    && matches!(
+                        result["id"].as_str(),
+                        Some("t3-hub-companion" | "t3-hub-memory")
+                    )
+                {
+                    self.companion.stop_active();
+                }
+                result
+            }
             "hubPlugins:openDir" => self.handle_plugins_open_dir(),
             "hubPlugins:getUiBundle" => self.handle_plugins_get_ui_bundle(&payload),
 

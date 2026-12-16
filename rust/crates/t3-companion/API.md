@@ -1,0 +1,149 @@
+# t3-companion · M2 接口
+
+从 crate 根导入类型。下文的 `Result<T>` 是 `std::result::Result<T, t3_companion::Error>`，`Path` 来自 `std::path`，`Value` 来自 `serde_json`。生命周期观察器位于 `t3_companion::sync::Lifecycle`。
+
+## 数据边界
+
+- 宿主验证项目路径、slug、环境、工作树、线程和用户操作。按项目打开 Store，按四维 ScopeKey 分隔数据和 SessionVault。仅环境 ID 为 `local` 时允许读本机投影。不要把模型提供的 actor、路径或 scope 作为身份依据。
+- `Incoming` 只供可信宿主写入。正文与附件文件名会先通过脱敏。直接写入如返回 `Error::Blocked`，或同步报告的 `blocked > 0`，必须跳过本轮外发。内存中的原值和随机 HMAC 密钥随会话对象销毁，不可依赖跨进程还原。L2 项目微索引、项目检索结果和外部 diff 均须先经过当前会话的 redact 再拼入提示。
+- 远端投影使用正整数 `sequence`、`threadId`、`messages`，可附 `environmentId/projectId/worktreeId`。仅 `full: true` 表示缺席即删除。消息含 `messageId/role/text/createdAt`，可附 `version/streaming/createdBy/delegatedCompletion/attachments`，删除用 `deleted: true`。时间为 ISO 时间戳或正整数毫秒。状态使用 `waitingUser/interrupted/running/activeSubagent`。每次 observe 必须传入新同步结果及已核查到的事件序号，不能用台账 revision 代替序号。
+- `source_span` 是脱敏正文的 UTF-8 字节半开区间。模型生成的待确认项只能通过 append 进入。confirm 仅供宿主收到明确用户确认后调用。证据依赖使用 claim ID。Prompt 预算按 Unicode 字符数计算，ConstraintOverflow 必须停止自动判断。Precheck 的序列化结果上限是 400 字节。around 的 offset 与 max_bytes 仅计算正文，M2 还需校验完整响应大小。
+- 叶节点按 16 次人类发话组装，每 6 个节点合并一层。对 pending 返回的节点只填 summary_text，保持其余字段不变。expand 校验按序序列化的 Message 数组 SHA-256，返回脱敏后的逐字记录。
+- `PRESETS: [ModelPreset; 5]`，默认 `CompanionModelConfig::default()` 选择 Muse Code 的 muse-ember-1.1、max，所有预设禁用 API Key 回退。M2 负责执行路由、费用和 MCP 隔离策略。ProjectMemory::search 返回 (id, title, content)。
+
+## 公共函数签名
+
+### Claim
+
+```rust
+pub fn anchor(scope: &ScopeKey, source: &Message, id: &str, kind: Kind, polarity: Polarity, quote: &str) -> Result<Self>
+```
+
+### Store
+
+```rust
+pub fn precheck(&self, scope: &ScopeKey, query: &str, window: &[&str]) -> Result<Vec<Pointer>>
+pub fn render_prompt(&self, scope: &ScopeKey, budget: usize) -> Result<String>
+pub fn open_default(slug: &str, config: Config) -> Result<Self>
+pub fn open(path: &Path, config: Config) -> Result<Self>
+pub fn in_memory(config: Config) -> Result<Self>
+pub fn session(&mut self, scope: &ScopeKey) -> Result<&mut SessionVault>
+pub fn message(&self, scope: &ScopeKey, id: &str) -> Result<Option<Message>>
+pub fn upsert_redacted_message(&mut self, scope: &ScopeKey, input: &Incoming) -> Result<bool>
+pub fn revoke_by_source_message(&mut self, scope: &ScopeKey, id: &str) -> Result<()>
+pub fn add_forgotten_rule(&mut self, scope: &ScopeKey, term: &str) -> Result<()>
+pub fn search_messages_fts(&self, scope: &ScopeKey, query: &str, limit: usize) -> Result<Vec<Message>>
+pub fn read_message_around(&self, scope: &ScopeKey, id: &str, around: usize, mut offset: usize, mut max_bytes: usize) -> Result<Vec<Message>>
+pub fn revision(&self, scope: &ScopeKey) -> Result<i64>
+pub fn claims(&self, scope: &ScopeKey) -> Result<Vec<Claim>>
+pub fn append_ledger_delta_cas(&mut self, scope: &ScopeKey, base_revision: i64, ops: &[Claim]) -> Result<i64>
+pub fn confirm_claim_cas(&mut self, scope: &ScopeKey, base_revision: i64, id: &str) -> Result<i64>
+pub fn pending_summaries(&self, scope: &ScopeKey, level: u32) -> Result<Vec<SummaryNode>>
+pub fn summary_roots(&self, scope: &ScopeKey) -> Result<Vec<SummaryNode>>
+pub fn insert_summary_node(&mut self, node: &SummaryNode) -> Result<()>
+pub fn expand_summary_node(&self, scope: &ScopeKey, id: &str) -> Result<Vec<Message>>
+pub fn expand_node(&self, scope: &ScopeKey, id: &str) -> Result<Vec<Message>>
+pub fn sync_local(&mut self, scope: &ScopeKey, path: &Path) -> Result<SyncReport>
+pub fn ingest_remote_projection(&mut self, scope: &ScopeKey, json: &Value) -> Result<SyncReport>
+```
+
+### ProjectMemory
+
+```rust
+pub fn micro_index(&self) -> Result<String>
+pub fn search(&self, query: &str, limit: u32) -> Result<Vec<(String, String, String)>>
+```
+
+### 自由函数
+
+```rust
+pub fn strip_media_payloads(text: &str) -> String
+```
+
+### SessionVault
+
+```rust
+pub fn new(config: Config) -> Result<Self>
+pub fn with_key(config: Config, key: [u8; 32]) -> Result<Self>
+pub fn restore_for_ui(&self, text: &str) -> String
+pub fn redact(&mut self, input: &str) -> RedactionOutcome
+```
+
+### Lifecycle
+
+```rust
+pub fn observe(&mut self, scope: &ScopeKey, report: &SyncReport, ledger_through: i64) -> TurnLifecycleState
+```
+
+### ScopeKey
+
+```rust
+pub fn new(environment: &str, project: &str, worktree: &str, thread: &str) -> Result<Self>
+pub fn canonical(&self) -> Result<String>
+```
+
+### Incoming
+
+```rust
+pub fn human(id: &str, created_at_ms: i64, text: &str) -> Self
+```
+
+### ModelPreset
+
+```rust
+pub fn config(self) -> CompanionModelConfig
+```
+
+
+## M2 网关契约（供 M3）
+
+前端调用 `hubCall(action, payload)`，直接取结果对象。每个下表成功结果另有 `ok:true`。错误为 `{ok:false,code?:string,error?:string,pluginId?:string}`，其中主机项目解析失败可能只有 `error`。模型证据不足是成功响应，由 `analysis.verdict` 判断。插件 ID 为 `t3-hub-companion`，通过现有 `hubPlugins:install {id}` 和 `hubPlugins:setEnabled {id,enabled}` 管理。未安装或禁用时全部 18 个接口返回 `PLUGIN_DISABLED`，状态表损坏返回 `PLUGIN_STATE_CORRUPT`。
+
+**作用域 S** 为本地 `{threadId:string,environmentId?:string,projectId?:string,projectRoot?:string,worktreeId?:string,projectSlug?:string}`。环境 ID 提供时用实际 Connect ID。网关核对本机投影和工作树，重写内部身份、SQLite 和 Vault 路径。远端 S 必须给 `{environmentId,projectId,worktreeId,threadId}` 四个非空字符串，不传本地路径，先上报投影。远端永远不读本机消息、Git 或 Memory。所有客户端提供的 `memoryEnabled` 都由主进程覆盖。表中 S + 对象表示合并到同一层。
+
+| action | payload | 成功结果（省略 ok） |
+| --- | --- | --- |
+| `companion:status` | `{}` | `{pid,backend,modelId,route,memoryEnabled}` |
+| `companion:models:list` | `{}` | `{models:[{backend,modelId,effort,default:boolean}]}`，8 个预设 |
+| `companion:config:get` | `{}` | `{config:Settings}` |
+| `companion:config:set` | `{config:Partial<Settings>}` | `{config:Settings}`，redaction 和 supervision 按字段合并，数组整体替换，切换底座同时传对应 modelId |
+| `companion:redaction:test` | `{text:string}` | `{outcome:{Masked:{text,kinds:string[]}}}` 或 `{outcome:{Blocked:{kinds:string[]}}}`，独立临时会话 |
+| `companion:probe` | S | `{elapsedMs,usage,route}`，一次固定合成请求，仅用户明确试跑时调用 |
+| `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted}`，sync.sequence 是已提交的同步序号，analyzedThrough 是当前队列最近一次有效 verdict 的序号，初始为 0 |
+| `companion:thread:reportRemoteProjection` | S + `{projection:{threadId,sequence,messages,full?,waitingUser?,interrupted?,running?,activeSubagent?}}` | 同 thread:state，消息及删除语义见 M1 |
+| `companion:analyze` | S + `{mode?:"verdict"\|"translate_question"\|"rewrite_prompt",text?:string,diffs?:Record<string,string>,automatic?:boolean}` | `{analysis:Final,revision,rounds}`，默认 verdict |
+| `companion:rewrite` | S + `{text:string,diffs?:Record<string,string>,automatic?:boolean}` | 同 analyze，强制 rewrite_prompt，空输入拒绝 |
+| `companion:cancel` | S | `{cancelled:true}`，同作用域在途和排队调用失效 |
+| `companion:ledger:list` | S | `{revision:number,claims:Claim[]}` |
+| `companion:ledger:confirm` | S + `{baseRevision:number,id:string}` | `{revision}`，仅用户明确确认后调用，冲突时重拉 |
+| `companion:ledger:forget` | S + `{term:string}` | `{revision}`，按词遗忘并撤销关联证据 |
+| `companion:evidence:read` | S + `{messageId,around?:number,offset?:number}` 或 S + `{nodeId}` | `{messages:Message[],truncated:boolean}`，around 上限 5，offset 按 UTF-8 字节计 |
+| `companion:redaction:stats` | S | `{messages:number,blocked:number}`，当前镜像消息数和阻断版本数 |
+| `companion:supervise:start` | S | `{supervising:true,maxRounds,l2AutoSendExperimental}` |
+| `companion:supervise:stop` | S | `{supervising:false,maxRounds,l2AutoSendExperimental}`，同时取消分析 |
+
+### 设置和返回值
+
+```json
+{
+  "backend":"muse-code","modelId":"muse-ember-1.1","effort":"max",
+  "blockApiKeyFallback":true,"enforceContributorOff":true,"timeoutSecs":35,
+  "skin":"muse-3d","livelyMotion":true,"mutedThreads":[],
+  "redaction":{"secrets":true,"personal":true,"kinds":{},"customWords":[],"customRules":[],"allowWords":[],"blockKinds":[]},
+  "supervision":{"l2AutoSendExperimental":false,"maxRounds":2}
+}
+```
+
+- backend 取 `muse-code` 或 `claude-code`，模型与列表中的底座配对。effort 取 low、medium、high、xhigh、max，timeoutSecs 为每跳 1 至 90 秒，skin 取 muse-3d 或 claude-pixel。Muse 始终关闭 Contributor。配置写入 `<hub_dir>/companion/config.json`，权限 0600，原子替换，更新会撤销旧会话。
+- secrets 必须为 true。kinds 按 EMAIL、PHONE、ID_CARD、BANK_CARD、PERSON_NAME、PRIVATE_IP 启停。customWords、allowWords、blockKinds 和 mutedThreads 均为字符串数组。customRules 最多 32 条，使用 `{"Prefix":{"prefix":"internal-","action":"Mask"}}` 或 `{"Regex":{"pattern":"ACME[0-9]+","action":"Block"}}`，action 为 Mask、Allow 或 Block。允许词不能放行硬密钥。仅 BIZ_TERM 可在最终 UI 恢复。
+- `route={routeKind:"direct_meta_subscription"|"local_proxy"|"anthropic_direct",billingNote:string,baseUrl?:string|null,blockApiKeyFallback?:boolean}`。Claude 仅投影代理 origin，去掉路径、查询与片段。路由来自本机设置，不能代替服务商账单。
+- `SyncReport={sequence,changed,blocked,state}`。state 为 running、waiting_user、candidate_done、verifying、idle 或 interrupted。自动监督由宿主观察投影后以 automatic=true 发起，受启用状态、静音与轮数限制。默认 L1 仅展示草稿。实验开关本身不发送聊天。
+- `Final={type:"Final",verdict:"complete"|"missing_items"|"insufficient_evidence"|"waiting_user",text:string,refs:string[],primary_action:{draft_prompt:string}|null,hop?:1|2,usage?:Usage[]}`。每跳 `Usage={inputTokens,cachedTokens,outputTokens}`。missing_items 和成功改写必须带非空草稿。无效模型输出安全降级为 insufficient_evidence，不提供可发送草稿。refs 为消息 ID 或节点 ID。
+- `Message={seq,messageId,version,contentHash,role,actor,streaming,createdAtMs,redactedText,attachmentsMetaJson}`。 `Claim={id,scopeKey,kind,polarity,text,sourceMessageId,sourceVersion,sourceSpan:[start,end],sourceHash,actor,status,supersedesId,expiresAtMs,evidenceIds,revision}`。枚举均用 snake_case，scopeKey 为四维 ID 对象。模型只可提议基于可见人类原文的 claims，宿主补来源、哈希、权限和版本。
+- 错误码包括 INVALID_PARAMS、PROJECT_MISMATCH、REVISION_CONFLICT、REDACTION_BLOCKED、CANCELLED、BUSY、DEADLINE_EXCEEDED、COMPANION_UNAVAILABLE。后者可在短暂退避后查询状态，避免自动重放模型调用。
+
+### 进程和 Zero-MCP
+
+`t3-hub companiond --socket <absolute-path> [--hub-dir <absolute-path>] [--watch-pid <positive-pid>] [--ready-json]`。就绪行 `{ok:true,pid,socket,socketPath}`。主守护进程按需启动，UDS 权限 0600，单连接单 JSON 行，上限 1 MiB。内部请求 `{id,action,payload}`，响应 `{id,result}`。前端必须走主守护进程，不能直连此内部端点。
+
+第一跳由 Rust 拼装项目微索引、硬约束与台账、提取式摘要、回忆指针、最近消息、增量和 diff 清单。diff 来自宿主传入的相对路径到文本的映射，最多 32 项。模型只可请求一次 `{"type":"NeedRead","requests":[...]}`，请求数组含 1 至 4 项。支持 `{op:"search_messages",query}`、`{op:"read_message",id,around?,offset?}`、`{op:"expand_node",id}`、`{op:"read_git_diff",path}`、`{op:"search_project_memory",query}`。回读按请求顺序返回 `{data:string,truncated:boolean}`，单段序列化不超过 4096 字节，整个数组不超过 12288 字节。第二跳只接收 Final。不会根据模型输入打开任意路径或启动 MCP。

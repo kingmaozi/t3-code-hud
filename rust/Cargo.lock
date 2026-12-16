@@ -624,12 +624,29 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "t3-companion",
  "t3-control",
  "t3-core",
  "t3-daemon",
  "t3-mcp",
  "t3-memory",
  "t3-protocol",
+]
+
+[[package]]
+name = "t3-companion"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "t3-core",
+ "t3-memory",
+ "t3-telemetry",
+ "thiserror",
 ]
 
 [[package]]

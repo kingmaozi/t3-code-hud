@@ -8,7 +8,7 @@ use t3_core::{FlockGuard, SafePathGuard};
 
 use crate::manifest::PluginItem;
 use crate::state::{
-    Entry, MEMORY_ID, PluginSource, STATE_FILE, State, StateStatus, TrustLevel,
+    COMPANION_ID, Entry, MEMORY_ID, PluginSource, STATE_FILE, State, StateStatus, TrustLevel,
     legacy_memory_enabled, lock, now_iso,
 };
 use crate::tree::{
@@ -170,10 +170,13 @@ impl PluginHost {
             Ok((status, state)) => (status, state, None),
             Err(error) => (StateStatus::Corrupt, State::default(), Some(error)),
         };
-        let catalog: Vec<_> = scan_catalog(builtin.as_ref(), user.as_ref())?
-            .values()
-            .map(|item| listing(item, &state))
-            .collect();
+        let mut items = scan_catalog(builtin.as_ref(), user.as_ref())?;
+        if failure.is_none()
+            && let Some(root) = builtin.as_ref().or(hub.as_ref())
+        {
+            register_companion(&mut items, root)?;
+        }
+        let catalog: Vec<_> = items.values().map(|item| listing(item, &state)).collect();
         let installed = catalog
             .iter()
             .filter(|item| item.installed)
@@ -238,7 +241,8 @@ impl PluginHost {
         }
 
         let user = open_user(Some(&hub))?;
-        let catalog = scan_catalog(builtin.as_ref(), user.as_ref())?;
+        let mut catalog = scan_catalog(builtin.as_ref(), user.as_ref())?;
+        register_companion(&mut catalog, builtin.as_ref().unwrap_or(&hub))?;
         let item = id
             .and_then(|id| catalog.get(id))
             .ok_or_else(|| PluginError::new("PLUGIN_NOT_FOUND", "plugin_not_found"))?;
@@ -272,9 +276,10 @@ impl PluginHost {
         source: &SafePathGuard,
         id: &str,
     ) -> PluginResult<PluginMutation> {
-        if scan_catalog(builtin, None)?
-            .get(id)
-            .is_some_and(|item| item.source == PluginSource::Official)
+        if id == COMPANION_ID
+            || scan_catalog(builtin, None)?
+                .get(id)
+                .is_some_and(|item| item.source == PluginSource::Official)
         {
             return Err(PluginError::new(
                 "OFFICIAL_PLUGIN_SHADOW_DENIED",
@@ -313,7 +318,8 @@ impl PluginHost {
             ));
         }
         let user = open_user(Some(&hub))?;
-        let catalog = scan_catalog(builtin.as_ref(), user.as_ref())?;
+        let mut catalog = scan_catalog(builtin.as_ref(), user.as_ref())?;
+        register_companion(&mut catalog, builtin.as_ref().unwrap_or(&hub))?;
         let revision = state.bump_revision(id)?;
         let now = now_iso()?;
         let Some(entry) = state.plugins.get_mut(id) else {
@@ -477,15 +483,21 @@ impl PluginHost {
     /// Memory and embedding RPCs fail closed when the plugin state is unreadable.
     #[must_use]
     pub fn is_memory_plugin_enabled(&self) -> bool {
-        self.memory_plugin_enabled().unwrap_or_default()
+        self.plugin_enabled(MEMORY_ID).unwrap_or_default()
     }
 
-    fn memory_plugin_enabled(&self) -> PluginResult<bool> {
+    #[must_use]
+    pub fn is_companion_plugin_enabled(&self) -> bool {
+        self.plugin_enabled(COMPANION_ID).unwrap_or_default()
+    }
+
+    fn plugin_enabled(&self, id: &str) -> PluginResult<bool> {
         let hub = open_directory(&self.hub_dir, false)?;
         let _lock = hub.as_ref().map(|hub| lock(hub, false)).transpose()?;
         let builtin = self.builtin(hub.as_ref())?;
         let (_, state) = self.read_state(hub.as_ref(), builtin.as_ref())?;
-        Ok(enabled_entry(&state, MEMORY_ID).is_some())
+        Ok(enabled_entry(&state, id)
+            .is_some_and(|e| id != COMPANION_ID || e.source == Some(PluginSource::Official)))
     }
 
     fn lock_recovered(&self, hub: &SafePathGuard) -> PluginResult<FlockGuard> {
@@ -618,6 +630,34 @@ fn listing(item: &PluginItem, state: &State) -> PluginListing {
     }
 }
 
+// Backend-only builds have no on-disk UI manifest. An official bundled
+// manifest, when present, supersedes this catalog entry.
+fn register_companion(
+    items: &mut BTreeMap<String, PluginItem>,
+    root: &SafePathGuard,
+) -> PluginResult<()> {
+    if !items.contains_key(COMPANION_ID) {
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "id":COMPANION_ID,"name":"Companion","displayName":"Companion","official":true,
+            "version":env!("CARGO_PKG_VERSION"),"category":"assistant","icon":"rabbit"
+        }))
+        .map_err(|_| PluginError::new("INVALID_MANIFEST", "invalid_companion_manifest"))?;
+        items.insert(
+            COMPANION_ID.into(),
+            PluginItem {
+                manifest,
+                guard: root.clone(),
+                directory: COMPANION_ID.into(),
+                source: PluginSource::Official,
+                from_builtin: true,
+                has_ui: false,
+                has_backend: true,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn scan_catalog(
     builtin: Option<&SafePathGuard>,
     user: Option<&SafePathGuard>,
@@ -643,6 +683,9 @@ fn scan_catalog(
                 continue;
             };
             let id = &item.manifest.id;
+            if id == COMPANION_ID && item.source != PluginSource::Official {
+                continue;
+            }
             let prefer_user = !is_builtin && directory == std::ffi::OsStr::new(id);
             if catalog
                 .get(id)

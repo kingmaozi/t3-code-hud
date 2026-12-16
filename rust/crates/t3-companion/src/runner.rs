@@ -1,0 +1,408 @@
+//! CLI adapters. Prompts never appear in argv or diagnostics.
+use crate::{
+    Error, Result,
+    config::{Backend, Settings},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, symlink},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Default, Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+}
+impl Usage {
+    fn from_json(u: &Value) -> Self {
+        let count = |key: &str| u[key].as_u64().unwrap_or_default();
+        Self {
+            input_tokens: count("input_tokens"),
+            cached_tokens: count("cached_tokens")
+                .max(count("cache_read_tokens"))
+                .max(count("cached_input_tokens"))
+                .max(count("cache_read_input_tokens")),
+            output_tokens: count("output_tokens"),
+        }
+    }
+}
+pub struct Output {
+    pub text: String,
+    pub usage: Usage,
+}
+pub trait CompanionRunner: Send + Sync {
+    fn run(&self, settings: &Settings, prompt: &str, cancel: &AtomicBool) -> Result<Output>;
+}
+pub struct MuseRunner;
+pub struct ClaudeRunner;
+pub struct CliRunner;
+impl CompanionRunner for CliRunner {
+    fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
+        match s.backend {
+            Backend::MuseCode => MuseRunner.run(s, p, c),
+            Backend::ClaudeCode => ClaudeRunner.run(s, p, c),
+        }
+    }
+}
+fn home() -> Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(Error::Unavailable)
+}
+#[derive(Deserialize, Default)]
+struct ClaudeSettings {
+    #[serde(default)]
+    env: RouteEnv,
+}
+#[derive(Deserialize, Default)]
+struct RouteEnv {
+    #[serde(rename = "ANTHROPIC_BASE_URL")]
+    base: Option<String>,
+}
+// Unknown values are skipped by serde (IgnoredAny), never deserialized into a map.
+fn proxy_origin(home: &Path) -> Result<Option<String>> {
+    let file = match fs::File::open(home.join(".claude/settings.json")) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let settings: ClaudeSettings = serde_json::from_reader(file.take(1 << 20))?;
+    let Some(base) = settings.env.base.filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let (scheme, tail) = base.split_once("://").ok_or(Error::Invalid)?;
+    let authority = tail.split(['/', '?', '#']).next().ok_or(Error::Invalid)?;
+    if !matches!(scheme, "http" | "https")
+        || authority.is_empty()
+        || !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(format!("{scheme}://{authority}")))
+}
+pub fn route(s: &Settings) -> Result<Value> {
+    Ok(match s.backend {
+        Backend::MuseCode => {
+            json!({"routeKind":"direct_meta_subscription","billingNote":"Meta 订阅配额（Contributor 已关闭，无按量扣费）"})
+        }
+        Backend::ClaudeCode => {
+            let proxy = proxy_origin(&home()?)?;
+            json!({"routeKind":if proxy.is_some(){"local_proxy"}else{"anthropic_direct"},"baseUrl":proxy,"billingNote":if proxy.is_some(){"由代理路由并计费，可能按量扣费，请核对代理账单。"}else{"Anthropic 直连，实际计费取决于登录和订阅状态，可能按量扣费。"},"blockApiKeyFallback":s.block_api_key_fallback})
+        }
+    })
+}
+struct Sandbox(PathBuf);
+impl Sandbox {
+    fn create() -> Result<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "companion-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let dir = Self(root);
+        fs::create_dir(dir.0.join("work"))?;
+        Ok(dir)
+    }
+}
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+impl MuseRunner {
+    pub fn command(s: &Settings, xdg: &Path, schema: &Path, workspace: &Path) -> Command {
+        let mut cmd = Command::new("muse");
+        cmd.env("XDG_CONFIG_HOME", xdg)
+            .args([
+                "exec",
+                "--json",
+                "--model",
+                &s.model_id,
+                "--reasoning-effort",
+                &s.effort,
+                "--contributor-mode",
+                "off",
+                "--preset",
+                "empty",
+                "--disable-shell",
+                "--disable-write",
+                "--disable-web-tools",
+                "--disable-reminders",
+                "--disable-request-user-input",
+                "--no-foreign-personal-context",
+                "--output-schema",
+            ])
+            .arg(schema)
+            .arg("--workspace")
+            .arg(workspace);
+        if s.block_api_key_fallback {
+            cmd.env_remove("MUSE_API_KEY");
+        }
+        cmd
+    }
+}
+impl ClaudeRunner {
+    pub fn command(s: &Settings) -> Command {
+        let mut cmd = Command::new("claude");
+        cmd.args([
+            "-p",
+            "--bare",
+            "--model",
+            &s.model_id,
+            "--effort",
+            &s.effort,
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+            "--allowedTools",
+            "",
+        ]);
+        if s.block_api_key_fallback {
+            cmd.env_remove("ANTHROPIC_API_KEY");
+        }
+        cmd
+    }
+}
+fn run_child(
+    mut cmd: Command,
+    dir: &Sandbox,
+    s: &Settings,
+    prompt: &str,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Unavailable);
+    }
+    let path = dir.0.join("input");
+    let mut input = fs::File::create_new(&path)?;
+    input.write_all(prompt.as_bytes())?;
+    drop(input);
+    let input = fs::File::open(&path)?;
+    fs::remove_file(path)?;
+    let mut child = cmd
+        .process_group(0)
+        .current_dir(dir.0.join("work"))
+        .stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let end = Instant::now() + Duration::from_secs(s.timeout_secs.min(90));
+    let stdout = child.stdout.take().ok_or(Error::Unavailable)?;
+    let reader = thread::spawn(move || {
+        let mut bytes = vec![];
+        stdout.take(2_097_153).read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    loop {
+        if cancel.load(Ordering::Acquire) || Instant::now() >= end {
+            // SAFETY: process_group(0) created a group owned by this still-unreaped child.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.wait();
+            return Err(Error::Unavailable);
+        }
+        if reader.is_finished()
+            && let Some(status) = child.try_wait()?
+        {
+            let bytes = reader.join().map_err(|_| Error::Unavailable)??;
+            if !status.success() || bytes.len() > 2_097_152 {
+                return Err(Error::Unavailable);
+            }
+            return String::from_utf8(bytes).map_err(|_| Error::Invalid);
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+fn check_tools(v: &Value) -> Result<()> {
+    match v {
+        Value::Object(o) => {
+            if let Some(kind) = v["type"].as_str().or_else(|| v["kind"].as_str())
+                && [
+                    "tool",
+                    "command",
+                    "shell",
+                    "web_search",
+                    "file_change",
+                    "mcp",
+                    "function_call",
+                ]
+                .iter()
+                .any(|k| kind.to_ascii_lowercase().contains(k))
+            {
+                return Err(Error::Blocked);
+            }
+            for (k, item) in o {
+                if matches!(k.as_str(), "tool_calls" | "tool_use" | "toolCalls")
+                    && !item.is_null()
+                    && !item.as_array().is_some_and(Vec::is_empty)
+                {
+                    return Err(Error::Blocked);
+                }
+                check_tools(item)?;
+            }
+        }
+        Value::Array(a) => {
+            for item in a {
+                check_tools(item)?
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+pub fn parse_muse(raw: &str) -> Result<Output> {
+    let mut usage = Usage::default();
+    let mut answer = None;
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let v: Value = serde_json::from_str(line)?;
+        check_tools(&v)?;
+        let v = v
+            .pointer("/payload/event")
+            .or_else(|| v.get("event").filter(|e| e.is_object()))
+            .unwrap_or(&v);
+        let kind = v["kind"].as_str().or_else(|| v["type"].as_str());
+        if matches!(kind, Some("error" | "turn.failed" | "turn_failed")) {
+            return Err(Error::Unavailable);
+        }
+        if let Some(u) = v.get("usage").or_else(|| v.pointer("/turn/usage")) {
+            usage = Usage::from_json(u)
+        }
+        if matches!(
+            kind,
+            Some(
+                "assistant_message"
+                    | "agent_message"
+                    | "final_answer"
+                    | "message_completed"
+                    | "turn_completed"
+            )
+        ) && let Some(text) = v["text"]
+            .as_str()
+            .or_else(|| v["message"].as_str())
+            .or_else(|| v["content"].as_str())
+            .or_else(|| v["final_answer"].as_str())
+        {
+            answer = Some(text.to_owned());
+        } else if v["item"]["type"] == "agent_message" && v["type"] == "item.completed" {
+            answer = v["item"]["text"].as_str().map(str::to_owned)
+        } else if let Some(t) = v["result"].as_str().or_else(|| v["output_text"].as_str()) {
+            answer = Some(t.to_owned())
+        } else if matches!(v["type"].as_str(), Some("Final" | "NeedRead")) {
+            answer = Some(line.into())
+        }
+    }
+    Ok(Output {
+        text: answer.ok_or(Error::Invalid)?,
+        usage,
+    })
+}
+impl CompanionRunner for MuseRunner {
+    fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
+        s.validate()?;
+        let dir = Sandbox::create()?;
+        let xdg = dir.0.join("xdg");
+        let config = xdg.join("muse");
+        fs::create_dir_all(&config)?;
+        symlink(
+            home()?.join(".config/muse/auth.json"),
+            config.join("auth.json"),
+        )?;
+        fs::write(config.join("settings.json"),br#"{"schema_version":1,"contributor_mode_enabled":false,"mcpServers":{},"telemetry":{"enabled":false}}"#)?;
+        let schema = dir.0.join("schema.json");
+        fs::write(&schema, serde_json::to_vec(&crate::protocol::schema())?)?;
+        let cmd = Self::command(s, &xdg, &schema, &dir.0.join("work"));
+        parse_muse(&run_child(cmd, &dir, s, p, c)?)
+    }
+}
+impl CompanionRunner for ClaudeRunner {
+    fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
+        s.validate()?;
+        let dir = Sandbox::create()?;
+        let v: Value = serde_json::from_str(&run_child(Self::command(s), &dir, s, p, c)?)?;
+        check_tools(&v)?;
+        if v["is_error"] == true {
+            return Err(Error::Unavailable);
+        }
+        Ok(Output {
+            text: v["result"].as_str().ok_or(Error::Invalid)?.into(),
+            usage: Usage::from_json(&v["usage"]),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn route_reads_only_origin_and_rejects_userinfo() -> Result<()> {
+        let dir = Sandbox::create()?;
+        fs::create_dir(dir.0.join(".claude"))?;
+        let settings = dir.0.join(".claude/settings.json");
+        assert!(proxy_origin(&dir.0)?.is_none());
+        fs::write(&settings, br#"{"env":{"IGNORED":{"nested":["synthetic"]},"ANTHROPIC_BASE_URL":"http://127.0.0.1:9010/v1?q=private"}}"#)?;
+        assert_eq!(
+            proxy_origin(&dir.0)?.as_deref(),
+            Some("http://127.0.0.1:9010")
+        );
+        fs::write(
+            settings,
+            br#"{"env":{"ANTHROPIC_BASE_URL":"https://user:synthetic@local.invalid"}}"#,
+        )?;
+        assert!(proxy_origin(&dir.0).is_err());
+        Ok(())
+    }
+    #[test]
+    fn muse_event_envelope_rejects_tools_and_collects_usage() -> Result<()> {
+        let output = parse_muse(
+            r#"{"payload":{"event":{"kind":"model_completed","usage":{"cached_tokens":43,"input_tokens":45,"output_tokens":10}}}}
+{"event":{"kind":"assistant_message","text":"answer"}}"#,
+        )?;
+        assert_eq!(output.text, "answer");
+        assert_eq!(output.usage.cached_tokens, 43);
+        assert!(matches!(
+            parse_muse(
+                r#"{"event":{"kind":"tool_call"}}
+{"result":"invalid"}"#
+            ),
+            Err(Error::Blocked)
+        ));
+        Ok(())
+    }
+    #[test]
+    fn cancellation_kills_live_test_process() -> Result<()> {
+        let dir = Sandbox::create()?;
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new("/bin/sleep");
+        cmd.arg("6");
+        let start = Instant::now();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Release);
+            });
+            assert!(run_child(cmd, &dir, &Settings::default(), "", &cancel).is_err());
+        });
+        assert!(start.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+}

@@ -1,0 +1,27 @@
+use thiserror::Error;
+pub type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("invalid companion input or stale evidence")]
+    Invalid,
+    #[error("ledger revision conflict")]
+    CasConflict,
+    #[error("hard constraints exceed budget")]
+    ConstraintOverflow,
+    #[error("content blocked by local policy")]
+    Blocked,
+    #[error("summary source integrity check failed")]
+    Integrity,
+    #[error("invalid redaction rule")]
+    Rule,
+    #[error("source unavailable")]
+    Unavailable,
+    #[error("sqlite operation failed")]
+    Sql(#[from] rusqlite::Error),
+    #[error("invalid serialization")]
+    Json(#[from] serde_json::Error),
+    #[error("local IO failed")]
+    Io(#[from] std::io::Error),
+    #[error("project or read-only source error")]
+    Core(#[from] t3_core::T3Error),
+}
