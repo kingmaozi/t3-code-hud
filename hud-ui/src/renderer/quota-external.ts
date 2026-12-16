@@ -282,7 +282,7 @@ export function quotaObservationChanged(
   return before.environmentId !== after.environmentId || before.hasNativeAgy !== after.hasNativeAgy;
 }
 
-export function refreshExternalQuotas(force = false, fromPendingFollowUp = false, fromEnvironmentRecheck = false): void {
+export function refreshExternalQuotas(force = false, fromPendingFollowUp = false, fromEnvironmentRecheck = false, fromQuotaPush = false): void {
   if (disposed || document.hidden) return;
   const observation = readExternalQuotaObservation();
   const { environmentId: currentEnvId, hasNativeAgy } = observation;
@@ -297,7 +297,7 @@ export function refreshExternalQuotas(force = false, fromPendingFollowUp = false
     return;
   }
   if (externalQuotaInFlight) {
-    if (quotaObservationChanged(externalQuotaInFlight, observation)) __set_externalQuotaNeedsRecheck(true);
+    if (fromQuotaPush || quotaObservationChanged(externalQuotaInFlight, observation)) __set_externalQuotaNeedsRecheck(true);
     return;
   }
   const isLocal = isConfirmedLocalQuotaEnv(currentEnvId);
@@ -307,7 +307,7 @@ export function refreshExternalQuotas(force = false, fromPendingFollowUp = false
   if (currentEnvId) __set_lastExternalQuotaEnvId(currentEnvId);
 
   const now = Date.now();
-  const bypassThrottle = force || fromPendingFollowUp || fromEnvironmentRecheck || switchedBackToLocal || localNativeAgyChanged || needsInitialLocalAgy;
+  const bypassThrottle = force || fromPendingFollowUp || fromEnvironmentRecheck || fromQuotaPush || switchedBackToLocal || localNativeAgyChanged || needsInitialLocalAgy;
   if (!bypassThrottle && now - externalQuotaFetchedAt < 115_000) return;
   if (typeof window.__t3HubRpc !== "function") return;
   if (!fromPendingFollowUp) {
@@ -318,6 +318,7 @@ export function refreshExternalQuotas(force = false, fromPendingFollowUp = false
   __set_externalQuotaInFlight(observation);
   const rpcPayload: Record<string, unknown> = {};
   if (force) rpcPayload.force = true;
+  else if (fromQuotaPush) rpcPayload.force = false;
   if (currentEnvId) rpcPayload.environmentId = currentEnvId;
   if (!hasKnownLocalEnv && !currentEnvId) {
     rpcPayload.skipLocalAgy = true;

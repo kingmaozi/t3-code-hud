@@ -22,4 +22,5 @@ import "./stats-render";
 import "./git-graph";
 import "./git-detail";
 import "./prompt-suggestion";
+import "./sse-events";
 import "./lifecycle";

@@ -70,6 +70,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const pending = new Set<string>();
   let disposed = false, imeComposing = false, contextLoading = true, hudComposerPopoverOpen = false;
+  let sseBoardFrame = 0;
   let routeTimer: ReturnType<typeof setInterval> | null = null, runtimeTimer: ReturnType<typeof setInterval> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null, updateBgTimer: ReturnType<typeof setTimeout> | null = null;
   let updateTimer: ReturnType<typeof setTimeout> | null = null, avoidTimer: ReturnType<typeof setTimeout> | null = null;
@@ -455,6 +456,17 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
     });
     listen(window, "t3-hud-update-state", onExternalHudUpdateState);
     listen(window, "t3-hud-task-runtime", onTaskRuntimeEvent);
+    listen(window, "t3-hub-sse-event", (e) => {
+      if (disposed || document.hidden) return;
+      const ev = (e as CustomEvent<{ event?: string }>)?.detail?.event;
+      if (ev !== "plan:changed" && ev !== "resync") return;
+      if (!sseBoardFrame) {
+        sseBoardFrame = requestAnimationFrame(() => {
+          sseBoardFrame = 0;
+          if (!disposed && !document.hidden) void pollBoard().then(renderLiveBoard);
+        });
+      }
+    });
     listen(window, "hashchange", checkRoute);
     listen(window, "popstate", checkRoute);
     listen(window, "storage", checkRoute);
@@ -630,6 +642,7 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
       cardEffects?.destroy();
       cardEffects = null;
       if (popoverFrame) cancelAnimationFrame(popoverFrame);
+      if (sseBoardFrame) { cancelAnimationFrame(sseBoardFrame); sseBoardFrame = 0; }
       try {
         unsubscribeRouter?.();
       } catch {

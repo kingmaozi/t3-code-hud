@@ -46,7 +46,7 @@ import {
 import { buildProjectionPayload, fetchRemoteThreadProjection, getHudRemoteProject, readFiberThreadProjection } from "./projection";
 import { installPromptSuggestions } from "./prompt-suggestion";
 import { buildLocalProjectionFallback } from "./projection-fallback";
-import { clearExternalQuotaPendingTimer, invalidateAgyManualProbe, isConfirmedLocalQuotaEnv } from "./quota-external";
+import { clearExternalQuotaPendingTimer, invalidateAgyManualProbe, isConfirmedLocalQuotaEnv, refreshExternalQuotas } from "./quota-external";
 import {
   __set_cachedRouter,
   __set_unsubscribeRouter,
@@ -64,6 +64,7 @@ import {
   resolveHudTurnSpeed,
 } from "./speed-streamer";
 import { __set_lastTopbarSig, renderTopbarStats } from "./stats-render";
+import { startHudSseClient, type HudSseClient } from "./sse-events";
 import {
   extractEnvironmentIdFromRouteHint,
   findSubagentComposerShell,
@@ -344,11 +345,19 @@ export function onKeyDown(e: KeyboardEvent): void {
 }
 window.addEventListener("keydown", onKeyDown);
 
+let sseClient: HudSseClient | null = null;
+let sseTelemetryDirtyWhileHidden = false;
+
 export function onHudVisibilityChange(): void {
   if (document.hidden) {
     invalidateAgyManualProbe();
     clearSubagentTimers();
   } else if (!disposed) {
+    if (typeof sseClient !== "undefined" && sseClient) sseClient.onVisible();
+    if (typeof sseTelemetryDirtyWhileHidden !== "undefined" && sseTelemetryDirtyWhileHidden) {
+      sseTelemetryDirtyWhileHidden = false;
+      void refreshStats(false);
+    }
     if (subPaneThreadId && !subPaneInFlight && subPanePollTimer == null) {
       scheduleSubagentPoll();
     }
@@ -376,6 +385,17 @@ export function scheduleLayoutSync(): void {
       layoutRafId = requestAnimationFrame(runLayoutSync);
     }
   }, 160);
+}
+
+let cachedChatCol: Element | null = null;
+let streamDomDirty = true;
+let domMutationRafId = 0;
+let domMutationPending = false;
+
+function getChatColumn(): Element | null {
+  if (cachedChatCol && cachedChatCol.isConnected) return cachedChatCol;
+  cachedChatCol = document.querySelector("[data-chat-column]");
+  return cachedChatCol;
 }
 
 const prompts = popoutScope ? null : installPromptSuggestions();
@@ -420,8 +440,8 @@ let lastPickerSig = "";
 let lastPickerModelSig = "";
 let lastQuotaInput: unknown[] | null = null;
 const stopSelectionObservers = installHudSelectionObservers();
-const routeWatchTimer = setInterval(() => {
-  if (document.hidden) return;
+function runRouteWatch(): void {
+  if (disposed || document.hidden) return;
   if (!unsubscribeRouter) ensureRouterSubscription();
   const next = getRouteHint();
   if (next !== currentPathHint) {
@@ -467,7 +487,7 @@ const routeWatchTimer = setInterval(() => {
     }
     if (pickerChanged) void refreshStats(false);
   }
-}, 600);
+}
 
 export function isHudOwnNode(node: Node | null | undefined): boolean {
   if (!node) return false;
@@ -476,9 +496,14 @@ export function isHudOwnNode(node: Node | null | undefined): boolean {
   return root.contains(el);
 }
 
-const domObserver = new MutationObserver((records) => {
-  if (disposed || document.hidden) return;
-  const relevant = records.some(({ target }) => !isHudOwnNode(target));
+function flushDomMutationFrame(): void {
+  domMutationRafId = 0;
+  if (disposed || document.hidden) {
+    domMutationPending = false;
+    return;
+  }
+  const relevant = domMutationPending;
+  domMutationPending = false;
   if (relevant || statsInFlight) (refreshStats as unknown as RefreshStatsMeta)._observeSelection?.(readLiveT3State());
   if (!relevant) return;
   prompts?.checkGhost();
@@ -489,6 +514,17 @@ const domObserver = new MutationObserver((records) => {
     void refreshStats(true);
   }
   scheduleLayoutSync();
+}
+
+const domObserver = new MutationObserver((records) => {
+  if (disposed || document.hidden) return;
+  const relevant = records.some(({ target }) => !isHudOwnNode(target));
+  if (!relevant && !statsInFlight) return;
+  if (relevant) {
+    streamDomDirty = true;
+    domMutationPending = true;
+  }
+  if (!domMutationRafId) domMutationRafId = requestAnimationFrame(flushDomMutationFrame);
 });
 domObserver.observe(document.body, {
   childList: true,
@@ -555,7 +591,7 @@ export function estimateRenderedTokens(str: string): number {
   return cjk * 0.72 + (len - cjk) * 0.27;
 }
 
-const streamWatchTimer = setInterval(() => {
+function runStreamWatch(): void {
   if (disposed || document.hidden) return;
   const routeNow = getRouteHint();
   if (routeNow !== streamRouteSnap) {
@@ -564,12 +600,18 @@ const streamWatchTimer = setInterval(() => {
     __set_latestStats(null);
     __set_lastTopbarSig("");
     renderTopbarStats({ ok: false });
+    streamDomDirty = true;
     void refreshStats(true);
     return;
   }
 
-  const chatCol = document.querySelector("[data-chat-column]");
-  const assistantSnapshot = getAssistantStreamSnapshot(chatCol);
+  // Idle fast-exit: with no running turn, no pending DOM mutation and a
+  // captured baseline there is nothing new to sample — never scan the
+  // whole chat column every 260ms while idle.
+  const running = Boolean(latestStats?.ok && latestStats.isRunning);
+  if (!running && !streamDomDirty && turnSpeedState.baselineCaptured) return;
+  streamDomDirty = false;
+  const assistantSnapshot = getAssistantStreamSnapshot(getChatColumn());
   const now = performance.now();
   if (!(latestStats?.ok && latestStats.isRunning)) {
     const isNewMessage = String(assistantSnapshot?.messageId || "") !== lastIdleMessageId;
@@ -608,6 +650,17 @@ const streamWatchTimer = setInterval(() => {
   __set_liveStreamTps(sample.liveTps);
   if (sample.changed && latestStats) renderTopbarStats(latestStats);
   if (sample.stalled) void refreshStats(false);
+}
+
+// Single unified ticker: stream sampling every tick (260ms, idle-gated
+// inside runStreamWatch) and route/picker/quota checks every other tick
+// (~520ms, replacing the old separate 600ms routeWatchTimer).
+let unifiedTickCount = 0;
+const unifiedTicker = setInterval(() => {
+  if (disposed || document.hidden) return;
+  runStreamWatch();
+  unifiedTickCount++;
+  if (unifiedTickCount % 2 === 0) runRouteWatch();
 }, 260);
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -617,7 +670,11 @@ async function pollLoop(): Promise<void> {
     await refreshStats(false);
   }
   if (disposed) return;
-  const delay = latestStats?.isRunning || latestStats?.taskRuntime?.isRunning || liveStreamTps != null ? 850 : 3500;
+  const delay = latestStats?.isRunning || latestStats?.taskRuntime?.isRunning || liveStreamTps != null
+    ? 850
+    : sseClient?.isConnected()
+      ? 15000
+      : 3500;
   pollTimer = setTimeout(() => void pollLoop(), delay);
 }
 
@@ -639,8 +696,16 @@ window.__t3HudCleanup = () => {
   }
   __set_unsubscribeRouter(null);
   __set_cachedRouter(null);
-  clearInterval(routeWatchTimer);
-  clearInterval(streamWatchTimer);
+  clearInterval(unifiedTicker);
+  try { sseClient?.dispose(); } catch { /* ignore */ }
+  sseClient = null;
+  if (domMutationRafId) {
+    cancelAnimationFrame(domMutationRafId);
+    domMutationRafId = 0;
+  }
+  domMutationPending = false;
+  streamDomDirty = false;
+  cachedChatCol = null;
   clearExternalQuotaPendingTimer();
   __set_externalQuotaPendingRetries(0);
   invalidateAgyManualProbe();
@@ -731,5 +796,21 @@ void (async () => {
   applyLangToDom();
   ensureRouterSubscription();
   void refreshStats(true);
+  if (!popoutScope && !sseClient) {
+    try {
+      sseClient = startHudSseClient({
+        onTelemetryChanged: () => {
+          if (document.hidden) {
+            sseTelemetryDirtyWhileHidden = true;
+            return;
+          }
+          void refreshStats(false);
+        },
+        onQuotaUpdated: () => refreshExternalQuotas(false, false, false, true),
+      });
+    } catch {
+      sseClient = null;
+    }
+  }
   pollTimer = setTimeout(() => void pollLoop(), 1200);
 })();

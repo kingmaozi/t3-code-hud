@@ -857,6 +857,28 @@ test("the memory workbench contains no Dream controls or Dream RPC path", async 
   assert.doesNotMatch(calls.join(" "), /memory:dream/);
 });
 
+const FRONTEND_RPC_ACTION_RE = /(["'`])((?:hub|hubPlugins|memory|board|artifact|settings|embed|quota|guardian|git|telemetry|config|hud|daemon|providerResources):[\w:]*\w)\1/g;
+const SSE_EVENT_ONLY_NAMES = new Set(["telemetry:changed", "quota:updated"]);
+const SSE_EVENT_COMPARE_BEFORE_RE = /\bevent\s*===\s*$/;
+
+function extractFrontendRpcActions(frontends) {
+  const activeActions = new Map();
+  // Legacy dream read-timeout guard in renderer-ui.js (not an RPC call site).
+  const transportGuardOnly = new Set(["memory:dream:get"]);
+  for (const [rel, source] of frontends) {
+    for (const match of source.matchAll(FRONTEND_RPC_ACTION_RE)) {
+      const action = match[2];
+      if (transportGuardOnly.has(action)) continue;
+      if (SSE_EVENT_ONLY_NAMES.has(action)) {
+        const before = source.slice(Math.max(0, match.index - 32), match.index);
+        if (SSE_EVENT_COMPARE_BEFORE_RE.test(before)) continue;
+      }
+      if (!activeActions.has(action)) activeActions.set(action, rel);
+    }
+  }
+  return activeActions;
+}
+
 test("the memory-only Hub keeps its supported RPCs dispatched in Rust and exposes no legacy page routes", () => {
   const rustRouter = fs.readFileSync(path.join(repo, "rust/crates/t3-daemon/src/router.rs"), "utf8");
   const routerCases = new Set(
@@ -868,17 +890,7 @@ test("the memory-only Hub keeps its supported RPCs dispatched in Rust and expose
     ["src/hub-drawer-ui.js", drawerSource],
     ["plugins/t3-hub-memory/ui.js", memoryPluginSource],
   ];
-  const activeActions = new Map();
-  const actionRe = /"((?:hub|hubPlugins|memory|board|artifact|settings|embed|quota|guardian|git|telemetry|config|hud|daemon|providerResources):[\w:]*\w)"/g;
-  // Non-call transport guard string in renderer-ui.js (only guards legacy dream read timeout).
-  const transportGuardOnly = new Set(["memory:dream:get"]);
-  for (const [rel, source] of activeFrontends) {
-    for (const match of source.matchAll(actionRe)) {
-      const action = match[1];
-      if (transportGuardOnly.has(action)) continue;
-      if (!activeActions.has(action)) activeActions.set(action, rel);
-    }
-  }
+  const activeActions = extractFrontendRpcActions(activeFrontends);
   assert.ok(activeActions.size >= 25, `expected automated scan to find >=25 active frontend RPC actions, got ${activeActions.size}`);
   const missing = [];
   for (const [action, rel] of activeActions.entries()) {
@@ -889,6 +901,31 @@ test("the memory-only Hub keeps its supported RPCs dispatched in Rust and expose
   for (const tab of ["skills", "mcp", "plugins", "hooks", "subagents", "settings", "board", "agents"]) {
     assert.ok(drawerSource.includes(`case "${tab}"`) === false, `${tab} must not be a routable page`);
   }
+});
+
+test("RPC contract scanner distinguishes SSE event comparisons from misused RPC call sites", () => {
+  const sseOnly = extractFrontendRpcActions([
+    ["sse-only.js", 'if (ev.event === "telemetry:changed") schedule("telemetry"); else if (ev.event === "quota:updated") schedule("quota");'],
+  ]);
+  assert.equal(sseOnly.has("telemetry:changed"), false);
+  assert.equal(sseOnly.has("quota:updated"), false);
+
+  const misusedRpc = extractFrontendRpcActions([
+    ["bad-rpc.js", 'window.__t3HubRpc("quota:updated", {}); hubCall("telemetry:changed", {});'],
+  ]);
+  assert.equal(misusedRpc.get("quota:updated"), "bad-rpc.js");
+  assert.equal(misusedRpc.get("telemetry:changed"), "bad-rpc.js");
+
+  const misusedQuotes = extractFrontendRpcActions([
+    ["bad-quotes.js", "hubRpc('quota:updated', {}); hubCall(`telemetry:changed`, {});"],
+  ]);
+  assert.equal(misusedQuotes.get("quota:updated"), "bad-quotes.js");
+  assert.equal(misusedQuotes.get("telemetry:changed"), "bad-quotes.js");
+
+  const looseEq = extractFrontendRpcActions([
+    ["loose-eq.js", 'if (ev.event == "quota:updated") {}'],
+  ]);
+  assert.equal(looseEq.get("quota:updated"), "loose-eq.js");
 });
 
 test("renderer escapes both quote types and file change counts, and tolerates a missing detail hash", () => {

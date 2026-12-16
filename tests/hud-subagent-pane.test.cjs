@@ -9,10 +9,23 @@ const vm = require("node:vm");
 const REPO = path.resolve(__dirname, "..");
 const RENDERER_PATH = path.join(REPO, "src", "renderer-ui.js");
 const source = fs.readFileSync(RENDERER_PATH, "utf8");
+const DARK_INSIGHT_UNAVAILABLE_CSS_RE =
+  /html\.dark\s+\.t3-insight-unavailable,\s*#t3-hud-root\[data-theme="dark"\]\s+\.t3-insight-unavailable\s*\{[^}]*border-color:\s*rgba\(251,\s*191,\s*36,\s*0\.26\);\s*\}\s*@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*\}\s*\}\s*`;/;
+
 
 it("closes the popover styles before the subagent stats styles", () => {
   const popoverStyles = sourceBetween("var HUD_CSS_POPOVERS = `", "var HUD_CSS_GIT = `");
-  assert.match(popoverStyles, /border-color: rgba\(251, 191, 36, 0\.26\);\s*}\s*`;/);
+  assert.match(popoverStyles, DARK_INSIGHT_UNAVAILABLE_CSS_RE);
+  assert.doesNotMatch(
+    popoverStyles.replace(/border-color:\s*rgba\(251,\s*191,\s*36,\s*0\.26\);/, ""),
+    DARK_INSIGHT_UNAVAILABLE_CSS_RE,
+    "deleting the dark .t3-insight-unavailable border-color declaration must fail the assertion",
+  );
+  assert.doesNotMatch(
+    popoverStyles.replace(/border-color:\s*rgba\(251,\s*191,\s*36,\s*0\.26\);\s*\}/, "border-color: rgba(251, 191, 36, 0.26);"),
+    DARK_INSIGHT_UNAVAILABLE_CSS_RE,
+    "breaking the closing brace before @media (prefers-reduced-motion) must fail the assertion",
+  );
   assert.match(source, /#t3-hud-sub-bar\.is-hidden\s*{\s*display: none !important;/);
 });
 
@@ -1680,7 +1693,7 @@ function remoteSidePane(descendants = []) {
     getRouteHint: () => "/_t3_env_/" + env + "/" + main,
     readLiveT3State: () => ({ environmentId: env }),
   });
-  vm.runInContext(sourceBetween("  function toEpochMs(", "  // hud-ui/src/renderer/backend-rpc.ts"), h.ctx);
+  vm.runInContext(sourceBetween("  function toEpochMs(", "  // src/renderer/backend-rpc.ts"), h.ctx);
   const dom = buildSplitPaneDom(h.body, { childThreadId: child });
   dom.subPane.setAttribute("data-side-chat-pane", child);
   dom.subPane.setAttribute("data-testid", "side-thread-pane");

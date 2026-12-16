@@ -4186,32 +4186,60 @@
     if (typeof isActiveHudInstance === "function" && !isActiveHudInstance()) return false;
     return requestId === latestRequestId && String(requestedRoute ?? "") === String(currentRoute ?? "");
   }
-  function isHiddenStreamNode(el, root2) {
+  function isHiddenStreamNode(el, root2, cache) {
     let cur = el;
+    const trail = [];
+    const finish = (hidden) => {
+      if (cache) for (const node of trail) cache.set(node, hidden);
+      return hidden;
+    };
     for (let guard = 0; cur && guard < 128; guard++) {
+      if (cache?.has(cur)) return finish(cache.get(cur));
+      if (cur.nodeType === 1) trail.push(cur);
       try {
-        if (cur.hidden === true || cur.getAttribute?.("hidden") != null || cur.getAttribute?.("aria-hidden") === "true") return true;
-        const tag = String(cur.tagName || cur.localName || cur.nodeName || "").toLowerCase();
-        if (tag === "details" && cur.open !== true && cur.getAttribute?.("open") == null) return true;
-        const style = cur.style;
-        if (style && typeof style !== "string") {
-          if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return true;
-        } else if (typeof style === "string" && /display\s*:\s*none|visibility\s*:\s*(hidden|collapse)/i.test(style)) {
-          return true;
+        if (cur.nodeType !== 3) {
+          if (cur.hidden === true || cur.getAttribute?.("hidden") != null || cur.getAttribute?.("aria-hidden") === "true") return finish(true);
+          const tag = String(cur.tagName || cur.localName || cur.nodeName || "").toLowerCase();
+          if (tag === "details" && cur.open !== true && cur.getAttribute?.("open") == null) return finish(true);
+          const style = cur.style;
+          if (style && typeof style !== "string") {
+            const inlineDisplay = String(style.display || "");
+            if (inlineDisplay === "none" || style.visibility === "hidden" || style.visibility === "collapse") return finish(true);
+          } else if (typeof style === "string") {
+            if (/display\s*:\s*none|visibility\s*:\s*(hidden|collapse)/i.test(style)) return finish(true);
+          }
+          let visOk = null;
+          if (typeof cur.checkVisibility === "function") {
+            try {
+              visOk = cur.checkVisibility({ checkVisibilityCSS: true });
+            } catch {
+              visOk = null;
+            }
+          }
+          if (visOk !== true) {
+            const view = cur.ownerDocument?.defaultView;
+            const computed = typeof view?.getComputedStyle === "function" ? view.getComputedStyle(cur) : typeof getComputedStyle === "function" ? getComputedStyle(cur) : null;
+            const cDisplay = computed?.display || "";
+            const cVis = computed?.visibility || "";
+            const cPos = computed?.position || "";
+            if (cDisplay === "none" || cVis === "hidden" || cVis === "collapse") return finish(true);
+            if (visOk === false && cur.isConnected !== false && cDisplay !== "contents") return finish(true);
+            if (cur.offsetParent === null && tag !== "html" && tag !== "body" && cur.isConnected !== false && cPos !== "fixed" && cDisplay !== "contents") {
+              return finish(true);
+            }
+          }
         }
-        const view = cur.ownerDocument?.defaultView;
-        const computed = typeof view?.getComputedStyle === "function" ? view.getComputedStyle(cur) : typeof getComputedStyle === "function" ? getComputedStyle(cur) : null;
-        if (computed?.display === "none" || computed?.visibility === "hidden" || computed?.visibility === "collapse") return true;
       } catch {
       }
       if (cur === root2) break;
       cur = cur.parentElement || cur.parentNode || cur.parent || null;
     }
-    return false;
+    return finish(false);
   }
-  function visibleStreamText(el, root2) {
+  function visibleStreamText(el, root2, cache) {
+    const seen = cache || new WeakMap();
     const collect = (node) => {
-      if (!node || isHiddenStreamNode(node, root2)) return "";
+      if (!node || isHiddenStreamNode(node, root2, seen)) return "";
       if (node.nodeType === 3) return String(node.textContent || node.nodeValue || "");
       const kids = node.childNodes?.length ? node.childNodes : node.children;
       if (kids?.length) return Array.from(kids, (k) => collect(k)).join("");
@@ -4254,10 +4282,11 @@
       return "";
     };
     const nodeTurnId = (node) => attr(node, "data-turn-id", "turnId") || attr(node, "data-provider-turn-id", "providerTurnId") || fiberTurnId(node);
+    const hiddenCache = new WeakMap();
     let lastUserIdx = -1;
     for (let i = 0; i < nodes.length; i++) if (role(nodes[i]) === "user") lastUserIdx = i;
     let turnNodes = nodes.slice(lastUserIdx + 1).filter((node) => role(node) === "assistant" || attr(node, "data-timeline-row-kind", "timelineRowKind") === "thinking");
-    let visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol));
+    let visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol, hiddenCache));
     if (!visible.length) return null;
     let unboundedNoUser = false;
     const tail = visible[visible.length - 1];
@@ -4277,16 +4306,16 @@
     }
     const tailIdx = nodes.indexOf(tail);
     turnNodes = turnNodes.filter((node) => nodes.indexOf(node) >= start && nodes.indexOf(node) <= tailIdx);
-    visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol));
+    visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol, hiddenCache));
     const rowId = (node) => attr(node, "data-message-id", "messageId") || attr(node, "data-timeline-row-id", "timelineRowId");
     const messageId = String(rowId(turnNodes.find((node) => rowId(node)) || visible[0]));
     const snapshotTurnId = lockedTurnId;
     const texts = [];
     for (const node of visible) {
-      let text = visibleStreamText(node, chatCol);
+      let text = visibleStreamText(node, chatCol, hiddenCache);
       const extras = node.querySelectorAll?.('[data-streaming="true"], [data-thinking="true"], [class*="streaming"], [class*="thinking"]') || [];
       for (const extra of extras) {
-        const extraText = visibleStreamText(extra, chatCol);
+        const extraText = visibleStreamText(extra, chatCol, hiddenCache);
         if (extraText && !text.includes(extraText)) text += extraText;
       }
       texts.push(text);
@@ -4704,7 +4733,7 @@
   function quotaObservationChanged(before, after) {
     return before.environmentId !== after.environmentId || before.hasNativeAgy !== after.hasNativeAgy;
   }
-  function refreshExternalQuotas(force = false, fromPendingFollowUp = false, fromEnvironmentRecheck = false) {
+  function refreshExternalQuotas(force = false, fromPendingFollowUp = false, fromEnvironmentRecheck = false, fromQuotaPush = false) {
     if (disposed || document.hidden) return;
     const observation = readExternalQuotaObservation();
     const { environmentId: currentEnvId, hasNativeAgy } = observation;
@@ -4719,7 +4748,7 @@
       return;
     }
     if (externalQuotaInFlight) {
-      if (quotaObservationChanged(externalQuotaInFlight, observation)) externalQuotaNeedsRecheck = true;
+      if (fromQuotaPush || quotaObservationChanged(externalQuotaInFlight, observation)) externalQuotaNeedsRecheck = true;
       return;
     }
     const isLocal = isConfirmedLocalQuotaEnv(currentEnvId);
@@ -4728,7 +4757,7 @@
     const needsInitialLocalAgy = isLocal && externalQuotaSkippedLocalAgy;
     if (currentEnvId) lastExternalQuotaEnvId = currentEnvId;
     const now = Date.now();
-    const bypassThrottle = force || fromPendingFollowUp || fromEnvironmentRecheck || switchedBackToLocal || localNativeAgyChanged || needsInitialLocalAgy;
+    const bypassThrottle = force || fromPendingFollowUp || fromEnvironmentRecheck || fromQuotaPush || switchedBackToLocal || localNativeAgyChanged || needsInitialLocalAgy;
     if (!bypassThrottle && now - externalQuotaFetchedAt < 115e3) return;
     if (typeof window.__t3HubRpc !== "function") return;
     if (!fromPendingFollowUp) {
@@ -4739,6 +4768,7 @@
     externalQuotaInFlight = observation;
     const rpcPayload = {};
     if (force) rpcPayload.force = true;
+    else if (fromQuotaPush) rpcPayload.force = false;
     if (currentEnvId) rpcPayload.environmentId = currentEnvId;
     if (!hasKnownLocalEnv && !currentEnvId) {
       rpcPayload.skipLocalAgy = true;
@@ -9646,6 +9676,291 @@
     } };
   }
 
+  // src/renderer/sse-events.ts
+  function createSseFrameParser(onEvent) {
+    let lineBuf = "";
+    let lastEventId = "";
+    let pendingId = null;
+    let pendingEvent = "";
+    let dataLines = [];
+    const dispatch = () => {
+      if (!pendingEvent && dataLines.length === 0) {
+        pendingId = null;
+        return;
+      }
+      if (pendingId != null) lastEventId = pendingId;
+      pendingId = null;
+      const rawData = dataLines.join("\n");
+      let data = rawData;
+      if (rawData) {
+        try {
+          data = JSON.parse(rawData);
+        } catch {
+          data = rawData;
+        }
+      }
+      const ev = {
+        id: lastEventId,
+        event: pendingEvent || "message",
+        data,
+        rawData
+      };
+      pendingEvent = "";
+      dataLines = [];
+      onEvent(ev);
+    };
+    const processLine = (line) => {
+      if (line === "") {
+        dispatch();
+        return;
+      }
+      if (line.startsWith(":")) return;
+      const colon = line.indexOf(":");
+      const field = colon >= 0 ? line.slice(0, colon) : line;
+      let value = colon >= 0 ? line.slice(colon + 1) : "";
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "id") {
+        if (!value.includes("\0")) pendingId = value;
+      } else if (field === "event") {
+        pendingEvent = value;
+      } else if (field === "data") {
+        dataLines.push(value);
+      }
+    };
+    const feed = (chunk) => {
+      let text = lineBuf + chunk;
+      lineBuf = "";
+      for (; ; ) {
+        let idx = -1;
+        let termLen = 0;
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i];
+          if (ch === "\n") {
+            idx = i;
+            termLen = 1;
+            break;
+          }
+          if (ch === "\r") {
+            if (i === text.length - 1) {
+              idx = -1;
+              break;
+            }
+            idx = i;
+            termLen = text[i + 1] === "\n" ? 2 : 1;
+            break;
+          }
+        }
+        if (idx < 0) break;
+        const line = text.slice(0, idx);
+        text = text.slice(idx + termLen);
+        processLine(line);
+      }
+      lineBuf = text;
+    };
+    const reset = () => {
+      lineBuf = "";
+      pendingId = null;
+      pendingEvent = "";
+      dataLines = [];
+    };
+    const flush = () => {
+      reset();
+    };
+    return {
+      feed,
+      flush,
+      reset,
+      getLastEventId: () => lastEventId,
+      setLastEventId: (id) => {
+        lastEventId = String(id || "");
+      }
+    };
+  }
+  function defaultHudBridgeConfig() {
+    try {
+      const w = window;
+      return w.__t3HubSidecarBridge || w.__t3HudHttpConfig || w.__t3HudOverrideRpc || null;
+    } catch {
+      return null;
+    }
+  }
+  function startHudSseClient(opts) {
+    const fetchFn = opts.fetchFn || (typeof fetch === "function" ? fetch : null);
+    const throttleMs = opts.throttleMs != null && opts.throttleMs >= 0 ? opts.throttleMs : 200;
+    const retryBaseMs = opts.retryBaseMs != null && opts.retryBaseMs > 0 ? opts.retryBaseMs : 1e3;
+    const retryMaxMs = opts.retryMaxMs != null && opts.retryMaxMs >= retryBaseMs ? opts.retryMaxMs : 3e4;
+    let disposed2 = false;
+    let stopped = false;
+    let connected = false;
+    let controller = null;
+    let reader = null;
+    let sleepTimer = null;
+    let sleepResolve = null;
+    let throttleTimer = null;
+    let pendingKinds = new Set();
+    let lastEventId = "";
+    const isGone = () => disposed2 || stopped || (opts.isDisposed ? opts.isDisposed() : false);
+    const isHiddenNow = () => {
+      try {
+        return opts.isHidden ? opts.isHidden() : typeof document !== "undefined" && document.hidden;
+      } catch {
+        return false;
+      }
+    };
+    const flushPending = () => {
+      throttleTimer = null;
+      const kinds = pendingKinds;
+      pendingKinds = new Set();
+      if (isGone()) return;
+      if (kinds.has("telemetry") || kinds.has("resync")) {
+        try {
+          opts.onTelemetryChanged();
+        } catch {
+        }
+      }
+      if (isGone()) return;
+      if (kinds.has("quota") || kinds.has("resync")) {
+        try {
+          opts.onQuotaUpdated();
+        } catch {
+        }
+      }
+    };
+    const schedule = (kind) => {
+      if (isGone()) return;
+      pendingKinds.add(kind);
+      if (!throttleTimer) throttleTimer = setTimeout(flushPending, throttleMs);
+    };
+    const handleEvent = (ev) => {
+      if (isGone()) return;
+      lastEventId = ev.id;
+      try {
+        opts.onEvent?.(ev);
+      } catch {
+      }
+      if (isGone()) return;
+      try {
+        if (typeof window !== "undefined" && typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent("t3-hub-sse-event", { detail: ev }));
+        }
+      } catch {
+      }
+      if (isGone()) return;
+      if (ev.event === "telemetry:changed") schedule("telemetry");
+      else if (ev.event === "quota:updated") schedule("quota");
+      else if (ev.event === "resync") schedule("resync");
+    };
+    const wakeSleep = () => {
+      if (sleepTimer) {
+        clearTimeout(sleepTimer);
+        sleepTimer = null;
+      }
+      const resolve = sleepResolve;
+      sleepResolve = null;
+      resolve?.();
+    };
+    const sleep = (ms) => new Promise((resolve) => {
+      sleepResolve = resolve;
+      sleepTimer = setTimeout(() => {
+        sleepTimer = null;
+        sleepResolve = null;
+        resolve();
+      }, ms);
+    });
+    const run = async () => {
+      let attempt = 0;
+      while (!isGone()) {
+        const cfg = opts.getConfig ? opts.getConfig() : defaultHudBridgeConfig();
+        if (!fetchFn || !cfg?.url || !cfg.token) {
+          stopped = true;
+          break;
+        }
+        let connParser = null;
+        controller = typeof AbortController === "function" ? new AbortController() : null;
+        try {
+          const headers = {
+            Accept: "text/event-stream",
+            "X-T3-Hud-Token": cfg.token
+          };
+          if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+          const res = await fetchFn(cfg.url.replace(/\/+$/, "") + "/events", {
+            headers,
+            ...controller ? { signal: controller.signal } : {}
+          });
+          if (isGone()) break;
+          if (res.status === 404 || res.status === 403) {
+            stopped = true;
+            break;
+          }
+          if (!res.ok) throw new Error(`HUD SSE /events HTTP ${res.status}`);
+          const body = res.body;
+          if (!body || typeof body.getReader !== "function") throw new Error("HUD SSE /events body unavailable");
+          connected = true;
+          attempt = 0;
+          connParser = createSseFrameParser(handleEvent);
+          connParser.setLastEventId(lastEventId);
+          reader = body.getReader();
+          const decoder = typeof TextDecoder === "function" ? new TextDecoder() : null;
+          for (; ; ) {
+            const part = await reader.read();
+            if (isGone()) break;
+            if (part.done) break;
+            const chunk = decoder ? decoder.decode(part.value, { stream: true }) : String(part.value ?? "");
+            if (chunk && !isGone()) connParser.feed(chunk);
+            if (isGone()) break;
+          }
+        } catch {
+          if (isGone()) break;
+        } finally {
+          connParser?.reset();
+          connParser = null;
+          connected = false;
+          try {
+            reader?.releaseLock();
+          } catch {
+          }
+          reader = null;
+          controller = null;
+        }
+        if (isGone()) break;
+        const backoff = Math.min(retryMaxMs, retryBaseMs * 2 ** attempt);
+        attempt++;
+        const jitter = Math.floor(Math.random() * 250);
+        const delay = isHiddenNow() ? Math.max(backoff + jitter, 5e3) : backoff + jitter;
+        await sleep(delay);
+      }
+    };
+    void run();
+    return {
+      isConnected: () => connected && !isGone(),
+      onVisible: () => {
+        if (!isGone()) wakeSleep();
+      },
+      dispose: () => {
+        if (disposed2) return;
+        disposed2 = true;
+        connected = false;
+        if (throttleTimer) {
+          clearTimeout(throttleTimer);
+          throttleTimer = null;
+        }
+        pendingKinds.clear();
+        wakeSleep();
+        try {
+          controller?.abort();
+        } catch {
+        }
+        controller = null;
+        try {
+          void reader?.cancel()?.catch(() => {
+          });
+        } catch {
+        }
+        reader = null;
+      }
+    };
+  }
+
   // src/renderer/lifecycle.ts
   let statsInFlight = false;
   var statsRequestSeq = 0;
@@ -9868,11 +10183,18 @@
     }
   }
   window.addEventListener("keydown", onKeyDown);
+  var sseClient = null;
+  var sseTelemetryDirtyWhileHidden = false;
   function onHudVisibilityChange() {
     if (document.hidden) {
       invalidateAgyManualProbe();
       clearSubagentTimers();
     } else if (!disposed) {
+      if (typeof sseClient !== "undefined" && sseClient) sseClient.onVisible();
+      if (typeof sseTelemetryDirtyWhileHidden !== "undefined" && sseTelemetryDirtyWhileHidden) {
+        sseTelemetryDirtyWhileHidden = false;
+        void refreshStats(false);
+      }
       if (subPaneThreadId && !subPaneInFlight && subPanePollTimer == null) {
         scheduleSubagentPoll();
       }
@@ -9897,6 +10219,15 @@
         layoutRafId = requestAnimationFrame(runLayoutSync);
       }
     }, 160);
+  }
+  var cachedChatCol = null;
+  var streamDomDirty = true;
+  var domMutationRafId = 0;
+  var domMutationPending = false;
+  function getChatColumn() {
+    if (cachedChatCol && cachedChatCol.isConnected) return cachedChatCol;
+    cachedChatCol = document.querySelector("[data-chat-column]");
+    return cachedChatCol;
   }
   var prompts = popoutScope ? null : installPromptSuggestions();
   function onRouteMaybeChanged() {
@@ -9937,8 +10268,8 @@
   var lastPickerModelSig = "";
   var lastQuotaInput = null;
   var stopSelectionObservers = installHudSelectionObservers();
-  var routeWatchTimer = setInterval(() => {
-    if (document.hidden) return;
+  function runRouteWatch() {
+    if (disposed || document.hidden) return;
     if (!unsubscribeRouter) ensureRouterSubscription();
     const next = getRouteHint();
     if (next !== currentPathHint) {
@@ -9984,16 +10315,21 @@
       }
       if (pickerChanged) void refreshStats(false);
     }
-  }, 600);
+  }
   function isHudOwnNode(node) {
     if (!node) return false;
     const el = node.nodeType === 1 ? node : node.parentElement;
     if (!el) return false;
     return root.contains(el);
   }
-  var domObserver = new MutationObserver((records) => {
-    if (disposed || document.hidden) return;
-    const relevant = records.some(({ target }) => !isHudOwnNode(target));
+  function flushDomMutationFrame() {
+    domMutationRafId = 0;
+    if (disposed || document.hidden) {
+      domMutationPending = false;
+      return;
+    }
+    const relevant = domMutationPending;
+    domMutationPending = false;
     if (relevant || statsInFlight) refreshStats._observeSelection?.(readLiveT3State());
     if (!relevant) return;
     prompts?.checkGhost();
@@ -10004,6 +10340,16 @@
       void refreshStats(true);
     }
     scheduleLayoutSync();
+  }
+  var domObserver = new MutationObserver((records) => {
+    if (disposed || document.hidden) return;
+    const relevant = records.some(({ target }) => !isHudOwnNode(target));
+    if (!relevant && !statsInFlight) return;
+    if (relevant) {
+      streamDomDirty = true;
+      domMutationPending = true;
+    }
+    if (!domMutationRafId) domMutationRafId = requestAnimationFrame(flushDomMutationFrame);
   });
   domObserver.observe(document.body, {
     childList: true,
@@ -10063,7 +10409,7 @@
     }
     return cjk * 0.72 + (len - cjk) * 0.27;
   }
-  var streamWatchTimer = setInterval(() => {
+  function runStreamWatch() {
     if (disposed || document.hidden) return;
     const routeNow = getRouteHint();
     if (routeNow !== streamRouteSnap) {
@@ -10072,11 +10418,14 @@
       latestStats = null;
       lastTopbarSig = "";
       renderTopbarStats({ ok: false });
+      streamDomDirty = true;
       void refreshStats(true);
       return;
     }
-    const chatCol = document.querySelector("[data-chat-column]");
-    const assistantSnapshot = getAssistantStreamSnapshot(chatCol);
+    const running = Boolean(latestStats?.ok && latestStats.isRunning);
+    if (!running && !streamDomDirty && turnSpeedState.baselineCaptured) return;
+    streamDomDirty = false;
+    const assistantSnapshot = getAssistantStreamSnapshot(getChatColumn());
     const now = performance.now();
     if (!(latestStats?.ok && latestStats.isRunning)) {
       const isNewMessage = String(assistantSnapshot?.messageId || "") !== lastIdleMessageId;
@@ -10113,6 +10462,13 @@
     liveStreamTps = sample.liveTps;
     if (sample.changed && latestStats) renderTopbarStats(latestStats);
     if (sample.stalled) void refreshStats(false);
+  }
+  var unifiedTickCount = 0;
+  var unifiedTicker = setInterval(() => {
+    if (disposed || document.hidden) return;
+    runStreamWatch();
+    unifiedTickCount++;
+    if (unifiedTickCount % 2 === 0) runRouteWatch();
   }, 260);
   var pollTimer = null;
   async function pollLoop() {
@@ -10121,7 +10477,7 @@
       await refreshStats(false);
     }
     if (disposed) return;
-    const delay = latestStats?.isRunning || latestStats?.taskRuntime?.isRunning || liveStreamTps != null ? 850 : 3500;
+    const delay = latestStats?.isRunning || latestStats?.taskRuntime?.isRunning || liveStreamTps != null ? 850 : sseClient?.isConnected() ? 15e3 : 3500;
     pollTimer = setTimeout(() => void pollLoop(), delay);
   }
   var stopThreadPortals = popoutScope ? null : watchThreadPortals(previousDrawers);
@@ -10141,8 +10497,19 @@
     }
     unsubscribeRouter = null;
     cachedRouter = null;
-    clearInterval(routeWatchTimer);
-    clearInterval(streamWatchTimer);
+    clearInterval(unifiedTicker);
+    try {
+      sseClient?.dispose();
+    } catch {
+    }
+    sseClient = null;
+    if (domMutationRafId) {
+      cancelAnimationFrame(domMutationRafId);
+      domMutationRafId = 0;
+    }
+    domMutationPending = false;
+    streamDomDirty = false;
+    cachedChatCol = null;
     clearExternalQuotaPendingTimer();
     externalQuotaPendingRetries = 0;
     invalidateAgyManualProbe();
@@ -10229,6 +10596,22 @@
     applyLangToDom();
     ensureRouterSubscription();
     void refreshStats(true);
+    if (!popoutScope && !sseClient) {
+      try {
+        sseClient = startHudSseClient({
+          onTelemetryChanged: () => {
+            if (document.hidden) {
+              sseTelemetryDirtyWhileHidden = true;
+              return;
+            }
+            void refreshStats(false);
+          },
+          onQuotaUpdated: () => refreshExternalQuotas(false, false, false, true)
+        });
+      } catch {
+        sseClient = null;
+      }
+    }
     pollTimer = setTimeout(() => void pollLoop(), 1200);
   })();
 })();

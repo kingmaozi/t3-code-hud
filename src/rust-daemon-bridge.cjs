@@ -21,11 +21,8 @@ function isRustDaemonEnabled(env = process.env) {
 
 function isExecutableFile(candidate) {
   if (typeof candidate !== "string" || !candidate.trim()) return false;
-  try {
-    if (!fs.statSync(candidate).isFile()) return false;
-    fs.accessSync(candidate, fs.constants.X_OK);
-    return true;
-  } catch { return false; }
+  try { if (!fs.statSync(candidate).isFile()) return false; fs.accessSync(candidate, fs.constants.X_OK); return true; }
+  catch { return false; }
 }
 
 function resolveRustBinaryPath(options = {}) {
@@ -120,9 +117,7 @@ function createRustDaemonBridge(options = {}) {
     const { child } = state;
     if (child.exitCode !== null || child.signalCode !== null) return trackRetirement(state.exitPromise);
     try { child.kill("SIGTERM"); } catch {}
-    const killer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) { try { child.kill("SIGKILL"); } catch {} }
-    }, SIGKILL_GRACE_MS);
+    const killer = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) { try { child.kill("SIGKILL"); } catch {} } }, SIGKILL_GRACE_MS);
     killer.unref();
     child.once("close", () => clearTimeout(killer));
     return trackRetirement(state.exitPromise);
@@ -141,9 +136,7 @@ function createRustDaemonBridge(options = {}) {
     const state = { gen: ++procGen, child, retired: false, readyInfo: null, readyPromise: null, resolveReady: null, rejectReady: null, readyTimer: null, decoder: new StringDecoder("utf8"), stdoutBuf: "", stderrTail: [], exitPromise };
     state.readyPromise = new Promise((resolve, reject) => { state.resolveReady = resolve; state.rejectReady = reject; });
     state.readyPromise.catch(() => {});
-    state.readyTimer = setTimeout(() => {
-      if (!state.retired && !state.readyInfo) retireState(state, `rust daemon failed to become ready within ${readyTimeoutMs}ms`);
-    }, readyTimeoutMs);
+    state.readyTimer = setTimeout(() => { if (!state.retired && !state.readyInfo) retireState(state, `rust daemon failed to become ready within ${readyTimeoutMs}ms`); }, readyTimeoutMs);
     state.readyTimer.unref();
 
     child.stdout.on("data", (chunk) => {
@@ -163,13 +156,9 @@ function createRustDaemonBridge(options = {}) {
       }
       if (state.readyTimer) { clearTimeout(state.readyTimer); state.readyTimer = null; }
       state.readyInfo = { ok: true, pid: parsed.pid, url: parsed.url, token: parsed.token, socketPath: parsed.socketPath, gen: state.gen };
-      const resolve = state.resolveReady; state.resolveReady = null; state.rejectReady = null;
-      if (resolve) resolve(state.readyInfo);
+      const resolve = state.resolveReady; state.resolveReady = null; state.rejectReady = null; if (resolve) resolve(state.readyInfo);
     });
-    child.stderr.on("data", (chunk) => {
-      state.stderrTail.push(chunk.toString("utf8"));
-      if (state.stderrTail.length > MAX_STDERR_CHUNKS) state.stderrTail.shift();
-    });
+    child.stderr.on("data", (chunk) => { state.stderrTail.push(chunk.toString("utf8")); if (state.stderrTail.length > MAX_STDERR_CHUNKS) state.stderrTail.shift(); });
     child.once("error", (err) => { retireState(state, `rust daemon spawn error: ${err.message}`); resolveExit(); });
     child.once("close", (code, signal) => {
       if (!state.retired) retireState(state, `rust daemon exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`);
@@ -210,6 +199,28 @@ function createRustDaemonBridge(options = {}) {
     return httpJsonRequest({ url: ready.url, method: "POST", pathName: "/reload", headers, body: opts ?? {}, timeoutMs: posNum(reqOpts.timeoutMs, requestTimeoutMs) });
   }
 
+  // Internal SSE open: daemon token injected in-memory only, never returned;
+  // connect timer cleared on response so /events streams stay open indefinitely.
+  async function openEvents(opts = {}) {
+    const ready = await ensureStarted();
+    const target = new URL("/events", ready.url);
+    const headers = { Accept: "text/event-stream", "X-T3-Hud-Token": ready.token };
+    const rawLastId = typeof opts.lastEventId === "string" ? opts.lastEventId.replace(/[\r\n\x00-\x1f\x7f]/g, "").trim().slice(0, 64) : "";
+    if (rawLastId) headers["Last-Event-ID"] = rawLastId;
+    if (typeof opts.origin === "string" && opts.origin) headers.Origin = opts.origin;
+    const connectTimeoutMs = posNum(opts.timeoutMs, requestTimeoutMs);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (fn, arg) => { if (!settled) { settled = true; fn(arg); } };
+      const req = http.request({ hostname: target.hostname, port: Number(target.port), path: "/events", method: "GET", headers });
+      const timer = setTimeout(() => { req.destroy(new Error(`rust daemon SSE connect timed out after ${connectTimeoutMs}ms`)); }, connectTimeoutMs);
+      timer.unref();
+      req.on("response", (res) => { clearTimeout(timer); finish(resolve, { req, res }); });
+      req.on("error", (err) => { clearTimeout(timer); finish(reject, err); });
+      req.end();
+    });
+  }
+
   async function udsCall(action, payload = {}, opts = {}) {
     const ready = await ensureStarted();
     const timeoutMs = posNum(opts.timeoutMs, requestTimeoutMs);
@@ -245,15 +256,12 @@ function createRustDaemonBridge(options = {}) {
     return disposePromise;
   }
 
-  return { binaryPath: binPath, start: ensureStarted, retire, getReadyInfo: () => (isAlive(activeState) ? activeState.readyInfo : null), isRunning: () => isAlive(activeState), hubRpc, udsCall, reload, dispose };
+  return { binaryPath: binPath, start: ensureStarted, retire, getReadyInfo: () => (isAlive(activeState) ? activeState.readyInfo : null), isRunning: () => isAlive(activeState), hubRpc, udsCall, reload, openEvents, dispose };
 }
 
 function sanitizeHostPayload(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {};
-  const out = { ...payload };
-  delete out._trustedLocalAdmin;
-  delete out.allowUntrustedLocalInstall;
-  return out;
+  const out = { ...payload }; delete out._trustedLocalAdmin; delete out.allowUntrustedLocalInstall; return out;
 }
 
 const invalidRoute = { threadId: "__ROUTE_invalid__" };
@@ -787,9 +795,7 @@ function createRustHostBackend(options = {}) {
   const configOptions = async () => ({ pluginDir, fallbackModelRateRules: await getFallbackRateRules() });
   const getConfig = async () => ({ ...hudConfig.getConfig(await configOptions()), t3EnvironmentId: readLocalEnvironmentId() });
   const setConfig = async patch => ({ ...hudConfig.setConfig(patch, await configOptions()), t3EnvironmentId: readLocalEnvironmentId() });
-  async function dispose() {
-    cachedFallbackRateRules = null;
-    const current = bridge;
+  async function dispose() { cachedFallbackRateRules = null; const current = bridge;
     bridge = null;
     if (typeof current?.dispose === "function") await Promise.resolve(current.dispose()).catch(() => {});
   }

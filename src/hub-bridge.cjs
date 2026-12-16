@@ -17,10 +17,8 @@ const { createRustDaemonBridge, resolveRustBinaryPath } = require("./rust-daemon
 // GUI launches do not inherit the user's shell PATH. Set this before spawning
 // the Rust daemon so every subprocess sees the same executable search.
 process.env.PATH = [...new Set([
-  path.join(os.homedir(), ".local", "bin"), path.join(os.homedir(), ".t3", "bin"),
-  "/opt/homebrew/bin", "/usr/local/bin",
-  ...(process.env.PATH || "").split(path.delimiter),
-  "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+  path.join(os.homedir(), ".local", "bin"), path.join(os.homedir(), ".t3", "bin"), "/opt/homebrew/bin", "/usr/local/bin",
+  ...(process.env.PATH || "").split(path.delimiter), "/usr/bin", "/bin", "/usr/sbin", "/sbin",
 ].filter(Boolean))].join(path.delimiter);
 
 const watchPid = Number(process.env.T3_WATCH_PID || 0);
@@ -42,9 +40,7 @@ function resolveRustDaemonRunDir() {
   const instanceTag = watchPid > 0 ? `rust-daemon-${watchPid}` : `rust-daemon-p${process.pid}`;
   const preferred = path.join(runDir, instanceTag);
   const sockCandidate = path.join(preferred, "hubd.sock");
-  if (Buffer.byteLength(sockCandidate, "utf8") <= 100) {
-    return preferred;
-  }
+  if (Buffer.byteLength(sockCandidate, "utf8") <= 100) return preferred;
   const digest = crypto.createHash("sha256").update(`${runDir}\0${instanceTag}`).digest("hex").slice(0, 16);
   return path.join("/tmp", `t3rd-${digest}`);
 }
@@ -54,12 +50,8 @@ function getRustDaemonBridge() {
   const binPath = resolveRustBinaryPath({ binaryPath: process.env.T3_HUB_RUST_BIN });
   if (!binPath) return null;
   const daemonRunDir = resolveRustDaemonRunDir();
-  const builtinPluginsDir = [
-    path.join(pluginDir, "plugins"),
-    path.resolve(__dirname, "..", "plugins"),
-  ].find((dir) => {
-    try { return fs.statSync(dir).isDirectory(); } catch { return false; }
-  });
+  const builtinPluginsDir = [path.join(pluginDir, "plugins"), path.resolve(__dirname, "..", "plugins")]
+    .find((dir) => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } });
   rustDaemonBridge = createRustDaemonBridge({
     binaryPath: binPath,
     hubDir: process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub"),
@@ -74,23 +66,17 @@ function getRustDaemonBridge() {
   return rustDaemonBridge;
 }
 
+const activeSseProxies = new Set();
+function destroyActiveSseProxies() { for (const proxy of [...activeSseProxies]) { try { proxy.destroy(); } catch { /* ignore */ } } activeSseProxies.clear(); }
+
 function disposeRustDaemonBridge() {
-  const current = rustDaemonBridge;
-  rustDaemonBridge = null;
-  if (!current || typeof current.dispose !== "function") {
-    return Promise.resolve();
-  }
-  try {
-    return Promise.resolve(current.dispose()).catch(() => {});
-  } catch {
-    return Promise.resolve();
-  }
+  destroyActiveSseProxies();
+  const current = rustDaemonBridge; rustDaemonBridge = null;
+  if (!current || typeof current.dispose !== "function") return Promise.resolve();
+  try { return Promise.resolve(current.dispose()).catch(() => {}); } catch { return Promise.resolve(); }
 }
 
-function readJsonNoFollow(filePath) {
-  try { return JSON.parse(readRegularFileNoFollow(filePath)); }
-  catch { return null; }
-}
+function readJsonNoFollow(filePath) { try { return JSON.parse(readRegularFileNoFollow(filePath)); } catch { return null; } }
 
 function withBridgeLock(action) {
   for (let attempt = 0; attempt < 50; attempt++) {
@@ -113,19 +99,14 @@ function unlinkIfOwned(filePath) {
 const EXACT_T3_ORIGINS = new Set(["t3code://app", "t3code-dev://app"]);
 const LOOPBACK_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/;
 
-function normalizeDesktopOrigin(value) {
-  return typeof value === "string" && EXACT_T3_ORIGINS.has(value) ? value : null;
-}
+function normalizeDesktopOrigin(value) { return typeof value === "string" && EXACT_T3_ORIGINS.has(value) ? value : null; }
 
 function normalizeLoopbackOrigin(value) {
   if (typeof value !== "string" || !LOOPBACK_ORIGIN_RE.test(value)) return null;
   try {
     const u = new URL(value);
     if (u.username || u.password) return null;
-    if ((u.protocol === "http:" || u.protocol === "https:") &&
-        (u.hostname === "127.0.0.1" || u.hostname === "localhost")) {
-      return u.origin;
-    }
+    if ((u.protocol === "http:" || u.protocol === "https:") && (u.hostname === "127.0.0.1" || u.hostname === "localhost")) return u.origin;
   } catch {}
   return null;
 }
@@ -142,8 +123,7 @@ function strippedDesktopOrigin() {
 function allowedOrigin(origin) {
   if (!origin || origin === "null") return null;
   if (EXACT_T3_ORIGINS.has(origin)) return origin;
-  if (allowedLoopbackOrigin && origin === allowedLoopbackOrigin) return origin;
-  return null;
+  return allowedLoopbackOrigin && origin === allowedLoopbackOrigin ? origin : null;
 }
 
 function extractSafeErrorFields(err) {
@@ -154,24 +134,49 @@ function extractSafeErrorFields(err) {
   if (typeof err.partial === "boolean") out.partial = err.partial;
   if (Array.isArray(err.syncedFiles)) out.syncedFiles = err.syncedFiles.filter((f) => typeof f === "string");
   if (Array.isArray(err.failedFiles)) out.failedFiles = err.failedFiles.filter((f) => typeof f === "string");
-  if (Array.isArray(err.failures)) {
-    out.failures = err.failures
-      .filter((item) => item && typeof item === "object")
-      .map((item) => ({
-        ...(typeof item.file === "string" ? { file: item.file } : {}),
-        ...(typeof item.code === "string" ? { code: item.code } : {}),
-        ...(typeof item.message === "string" ? { message: item.message } : {}),
-      }));
-  }
+  if (Array.isArray(err.failures)) out.failures = err.failures.filter((item) => item && typeof item === "object")
+    .map((item) => ({ ...(typeof item.file === "string" ? { file: item.file } : {}), ...(typeof item.code === "string" ? { code: item.code } : {}), ...(typeof item.message === "string" ? { message: item.message } : {}) }));
   return out;
 }
 
 function sanitizeRpcPayload(payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {};
-  const out = { ...payload };
-  delete out._trustedLocalAdmin;
-  delete out.allowUntrustedLocalInstall;
-  return out;
+  const out = { ...payload }; delete out._trustedLocalAdmin; delete out.allowUntrustedLocalInstall; return out;
+}
+
+// Authenticated GET /events reverse proxy to the Rust daemon. The bridge token
+// authenticates the renderer; openEvents injects the daemon token in-memory.
+async function handleEventsProxy(req, res, reqOrigin) {
+  const rustBridge = getRustDaemonBridge();
+  const unavailable = (error) => { if (!res.headersSent && !res.writableEnded && !res.destroyed) { res.writeHead(503, { "Content-Type": "application/json" }); res.end(JSON.stringify({ ok: false, code: "RUST_DAEMON_UNAVAILABLE", error })); } };
+  if (!rustBridge || typeof rustBridge.openEvents !== "function") { unavailable("t3-hub Rust binary not found"); return; }
+  let upReq = null, upRes = null, terminated = false;
+  const proxy = { destroy() { cleanup(); } };
+  function cleanup() {
+    terminated = true; activeSseProxies.delete(proxy);
+    try { upRes?.destroy(); upReq?.destroy(); upRes?.unpipe?.(res); } catch { /* ignore */ }
+    if (!res.writableEnded && !res.destroyed) { try { res.destroy(); } catch { /* ignore */ } }
+  }
+  activeSseProxies.add(proxy);
+  res.on("close", () => { if (!res.writableEnded) cleanup(); else activeSseProxies.delete(proxy); });
+  req.on("aborted", cleanup);
+  let opened;
+  try { opened = await rustBridge.openEvents({ lastEventId: req.headers["last-event-id"], origin: reqOrigin || undefined }); }
+  catch { activeSseProxies.delete(proxy); if (!terminated) unavailable("Rust daemon unavailable"); else cleanup(); return; }
+  upReq = opened.req; upRes = opened.res;
+  if (terminated) { cleanup(); return; }
+  const status = upRes.statusCode || 502;
+  if (status === 200) {
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive", "X-Accel-Buffering": "no" });
+    if (typeof res.flushHeaders === "function") res.flushHeaders();
+  } else res.writeHead(status, { "Content-Type": upRes.headers?.["content-type"] || "application/json" });
+  const onUpstreamError = () => { if (!terminated && status !== 200 && !res.headersSent && !res.writableEnded && !res.destroyed) unavailable("Rust daemon unavailable"); cleanup(); };
+  upRes.on("end", () => activeSseProxies.delete(proxy));
+  upRes.on("aborted", onUpstreamError);
+  upRes.on("error", onUpstreamError);
+  upRes.on("close", () => { if (!upRes.complete) onUpstreamError(); else activeSseProxies.delete(proxy); });
+  upReq.on("error", onUpstreamError);
+  upRes.pipe(res);
 }
 
 const server = http.createServer((req, res) => {
@@ -179,8 +184,8 @@ const server = http.createServer((req, res) => {
   const cors = reqOrigin ? allowedOrigin(reqOrigin) : strippedDesktopOrigin();
   if (cors) {
     res.setHeader("Access-Control-Allow-Origin", cors);
-    res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-T3-Hud-Token");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-T3-Hud-Token, Last-Event-ID");
     res.setHeader("Access-Control-Allow-Private-Network", "true");
     res.setHeader("Vary", "Origin");
   }
@@ -190,6 +195,7 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
     return;
   }
+  if (req.method === "GET" && (req.url || "").split("?", 1)[0] === "/events") { void handleEventsProxy(req, res, reqOrigin); return; }
   let body = "";
   req.on("data", (c) => { body += c; if (body.length > 2e6) req.destroy(); });
   req.on("end", async () => {
@@ -263,43 +269,24 @@ const server = http.createServer((req, res) => {
 });
 
 function cleanupFiles() {
-  try {
-    withBridgeLock(() => {
-      if (instanceBridgeFile !== sharedBridgeFile) unlinkIfOwned(instanceBridgeFile);
-      unlinkIfOwned(sharedBridgeFile);
-    });
-  } catch {}
+  try { withBridgeLock(() => { if (instanceBridgeFile !== sharedBridgeFile) unlinkIfOwned(instanceBridgeFile); unlinkIfOwned(sharedBridgeFile); }); } catch {}
 }
 
 function shutdown(exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
-  if (watchTimer) {
-    clearInterval(watchTimer);
-    watchTimer = null;
-  }
+  if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
   disposeRustDaemonBridge();
   cleanupFiles();
   try {
     if (typeof server.closeAllConnections === "function") server.closeAllConnections();
-    server.close(() => {
-      process.exitCode = exitCode;
-    });
-  } catch {
-    process.exitCode = exitCode;
-  }
+    server.close(() => { process.exitCode = exitCode; });
+  } catch { process.exitCode = exitCode; }
 }
 
-server.once("close", () => {
-  disposeRustDaemonBridge();
-});
-process.once("beforeExit", () => {
-  disposeRustDaemonBridge();
-  cleanupFiles();
-});
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.once(signal, () => shutdown(0));
-}
+server.once("close", () => { disposeRustDaemonBridge(); });
+process.once("beforeExit", () => { disposeRustDaemonBridge(); cleanupFiles(); });
+for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => shutdown(0));
 
 function canUpdateSharedBridge() {
   const existing = readJsonNoFollow(sharedBridgeFile);

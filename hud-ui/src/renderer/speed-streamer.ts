@@ -198,6 +198,8 @@ export function isCurrentStatsSnapshot(
 type StreamNodeLike = Node & {
   hidden?: boolean;
   open?: boolean;
+  offsetParent?: Element | null;
+  isConnected?: boolean;
   tagName?: string;
   localName?: string;
   style?: CSSStyleDeclaration | string;
@@ -207,41 +209,89 @@ type StreamNodeLike = Node & {
   parent?: StreamNodeLike | null;
   getAttribute?: (name: string) => string | null;
   querySelectorAll?: (selector: string) => NodeListOf<Element> | StreamNodeLike[];
+  checkVisibility?: (options?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean; contentVisibilityAuto?: boolean }) => boolean;
 };
 
-export function isHiddenStreamNode(el: StreamNodeLike | null, root: Node | null): boolean {
+export function isHiddenStreamNode(
+  el: StreamNodeLike | null,
+  root: Node | null,
+  cache?: WeakMap<object, boolean>,
+): boolean {
   let cur: StreamNodeLike | null = el;
+  const trail: StreamNodeLike[] = [];
+  const finish = (hidden: boolean): boolean => {
+    if (cache) for (const node of trail) cache.set(node, hidden);
+    return hidden;
+  };
   for (let guard = 0; cur && guard < 128; guard++) {
+    if (cache?.has(cur)) return finish(cache.get(cur) as boolean);
+    if (cur.nodeType === 1) trail.push(cur);
     try {
-      if (cur.hidden === true || cur.getAttribute?.("hidden") != null || cur.getAttribute?.("aria-hidden") === "true") return true;
-      const tag = String(cur.tagName || cur.localName || cur.nodeName || "").toLowerCase();
-      if (tag === "details" && cur.open !== true && cur.getAttribute?.("open") == null) return true;
-      const style = cur.style;
-      if (style && typeof style !== "string") {
-        if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return true;
-      } else if (typeof style === "string" && /display\s*:\s*none|visibility\s*:\s*(hidden|collapse)/i.test(style)) {
-        return true;
+      if (cur.nodeType !== 3) {
+        if (cur.hidden === true || cur.getAttribute?.("hidden") != null || cur.getAttribute?.("aria-hidden") === "true") return finish(true);
+        const tag = String(cur.tagName || cur.localName || cur.nodeName || "").toLowerCase();
+        if (tag === "details" && cur.open !== true && cur.getAttribute?.("open") == null) return finish(true);
+        const style = cur.style;
+        if (style && typeof style !== "string") {
+          const inlineDisplay = String(style.display || "");
+          if (inlineDisplay === "none" || style.visibility === "hidden" || style.visibility === "collapse") return finish(true);
+        } else if (typeof style === "string") {
+          if (/display\s*:\s*none|visibility\s*:\s*(hidden|collapse)/i.test(style)) return finish(true);
+        }
+        // Fast path: checkVisibility({ checkVisibilityCSS: true }) verifies
+        // stylesheet display/visibility without calling getComputedStyle.
+        // Otherwise (or when checkVisibility returns false, e.g. display:contents)
+        // consult getComputedStyle at most once per unique node/ancestor via cache.
+        let visOk: boolean | null = null;
+        if (typeof cur.checkVisibility === "function") {
+          try {
+            visOk = cur.checkVisibility({ checkVisibilityCSS: true });
+          } catch {
+            visOk = null;
+          }
+        }
+        if (visOk !== true) {
+          const view = cur.ownerDocument?.defaultView;
+          const computed =
+            typeof view?.getComputedStyle === "function"
+              ? view.getComputedStyle(cur as unknown as Element)
+              : typeof getComputedStyle === "function"
+                ? getComputedStyle(cur as unknown as Element)
+                : null;
+          const cDisplay = computed?.display || "";
+          const cVis = computed?.visibility || "";
+          const cPos = computed?.position || "";
+          if (cDisplay === "none" || cVis === "hidden" || cVis === "collapse") return finish(true);
+          if (visOk === false && cur.isConnected !== false && cDisplay !== "contents") return finish(true);
+          if (
+            cur.offsetParent === null &&
+            tag !== "html" &&
+            tag !== "body" &&
+            cur.isConnected !== false &&
+            cPos !== "fixed" &&
+            cDisplay !== "contents"
+          ) {
+            return finish(true);
+          }
+        }
       }
-      const view = cur.ownerDocument?.defaultView;
-      const computed =
-        typeof view?.getComputedStyle === "function"
-          ? view.getComputedStyle(cur as unknown as Element)
-          : typeof getComputedStyle === "function"
-            ? getComputedStyle(cur as unknown as Element)
-            : null;
-      if (computed?.display === "none" || computed?.visibility === "hidden" || computed?.visibility === "collapse") return true;
     } catch {
       // ignore
     }
     if (cur === root) break;
     cur = (cur.parentElement || cur.parentNode || cur.parent || null) as StreamNodeLike | null;
   }
-  return false;
+  return finish(false);
 }
 
-export function visibleStreamText(el: StreamNodeLike | null, root: Node | null): string {
+export function visibleStreamText(
+  el: StreamNodeLike | null,
+  root: Node | null,
+  cache?: WeakMap<object, boolean>,
+): string {
+  const seen = cache || new WeakMap<object, boolean>();
   const collect = (node: StreamNodeLike | null): string => {
-    if (!node || isHiddenStreamNode(node, root)) return "";
+    if (!node || isHiddenStreamNode(node, root, seen)) return "";
     if (node.nodeType === 3) return String(node.textContent || node.nodeValue || "");
     const kids = node.childNodes?.length ? node.childNodes : node.children;
     if (kids?.length) return Array.from(kids, (k) => collect(k as StreamNodeLike)).join("");
@@ -294,12 +344,13 @@ export function getAssistantStreamSnapshot(chatCol: Element | null | undefined):
   };
   const nodeTurnId = (node: StreamNodeLike | null | undefined): string =>
     attr(node, "data-turn-id", "turnId") || attr(node, "data-provider-turn-id", "providerTurnId") || fiberTurnId(node);
+  const hiddenCache = new WeakMap<object, boolean>();
   let lastUserIdx = -1;
   for (let i = 0; i < nodes.length; i++) if (role(nodes[i]) === "user") lastUserIdx = i;
   let turnNodes = nodes
     .slice(lastUserIdx + 1)
     .filter((node) => role(node) === "assistant" || attr(node, "data-timeline-row-kind", "timelineRowKind") === "thinking");
-  let visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol));
+  let visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol, hiddenCache));
   if (!visible.length) return null;
   let unboundedNoUser = false;
   const tail = visible[visible.length - 1]!;
@@ -319,17 +370,17 @@ export function getAssistantStreamSnapshot(chatCol: Element | null | undefined):
   }
   const tailIdx = nodes.indexOf(tail);
   turnNodes = turnNodes.filter((node) => nodes.indexOf(node) >= start && nodes.indexOf(node) <= tailIdx);
-  visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol));
+  visible = turnNodes.filter((node) => !isHiddenStreamNode(node, chatCol, hiddenCache));
   const rowId = (node: StreamNodeLike | null | undefined): string =>
     attr(node, "data-message-id", "messageId") || attr(node, "data-timeline-row-id", "timelineRowId");
   const messageId = String(rowId(turnNodes.find((node) => rowId(node)) || visible[0]));
   const snapshotTurnId = lockedTurnId;
   const texts: string[] = [];
   for (const node of visible) {
-    let text = visibleStreamText(node, chatCol);
+    let text = visibleStreamText(node, chatCol, hiddenCache);
     const extras = node.querySelectorAll?.('[data-streaming="true"], [data-thinking="true"], [class*="streaming"], [class*="thinking"]') || [];
     for (const extra of extras) {
-      const extraText = visibleStreamText(extra as unknown as StreamNodeLike, chatCol);
+      const extraText = visibleStreamText(extra as unknown as StreamNodeLike, chatCol, hiddenCache);
       if (extraText && !text.includes(extraText)) text += extraText;
     }
     texts.push(text);
