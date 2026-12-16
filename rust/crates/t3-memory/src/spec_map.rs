@@ -69,8 +69,8 @@ pub(super) fn prefix(
     args: &[rusqlite::types::Value],
 ) -> T3Result<String> {
     let mut summary = Summary::default();
-    let mut q=c.prepare_cached(&format!("SELECT subsystem,record_type,protected,title FROM records WHERE id IN
-        (SELECT id FROM memories WHERE {clause}) ORDER BY protected DESC,subsystem,record_type,title,id")).map_err(crate::schema::sqlite_err)?;
+    let source = crate::schema::read_source(c)?;
+    let mut q=c.prepare_cached(&format!("SELECT subsystem,record_type,protected,title FROM {source} WHERE {clause} ORDER BY protected DESC,subsystem,record_type,title,id")).map_err(crate::schema::sqlite_err)?;
     let mut rows = q
         .query(rusqlite::params_from_iter(args))
         .map_err(crate::schema::sqlite_err)?;

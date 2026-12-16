@@ -166,7 +166,6 @@ impl MemoryVault {
                 if n != 1 {
                     return Err(T3Error::Protocol("candidate changed during review".into()));
                 }
-                engineering::sync_review_version(c, &f.id, &projection.updated_at)?;
                 if approve {
                     Self::record_pending_projection_in_tx(c, &projection)?
                 }

@@ -1,11 +1,11 @@
 //! SQLite storage schema, persistent WAL connection management, and cached queries.
 //!
-//! 100% compatible with existing `~/.t3/hub/memory/index.sqlite` schema, FTS5
-//! virtual table, indexes, and little-endian `f32` vector BLOB layout.
+//! STRICT records with a legacy read projection, FTS5 and little-endian f32 vectors.
 
 mod backup;
 pub(crate) mod engineering;
 pub(crate) mod fts;
+mod migration;
 use t3_core::ro_vfs;
 #[cfg(test)]
 mod ro_vfs_tests;
@@ -23,26 +23,15 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use t3_core::{SECRET_ERROR, SafePathGuard, T3Error, T3Result, contains_secret, content_hash_for};
-use t3_protocol::memory::{MemoryModule, MemoryRecord, MemoryRevision, MemoryScope, ScopeFilter};
+use t3_protocol::memory::{
+    EvidenceState, MemoryModule, MemoryRecord, MemoryRevision, MemoryScope, RecordSpec,
+    ScopeFilter, VaultTier,
+};
 
 const SCHEMA_BASE_SQL: &str = "
 CREATE TABLE IF NOT EXISTS meta(
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS memories(
-    id TEXT PRIMARY KEY,
-    project_slug TEXT NOT NULL,
-    project_root TEXT,
-    module TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    title TEXT NOT NULL,
-    content TEXT NOT NULL,
-    agent TEXT NOT NULL,
-    tags_json TEXT NOT NULL,
-    content_hash TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
     id UNINDEXED,
@@ -68,9 +57,6 @@ CREATE TABLE IF NOT EXISTS vault_sync(
     content_hash TEXT NOT NULL,
     file_size INTEGER
 );
-CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project_slug);
-CREATE INDEX IF NOT EXISTS idx_memories_module ON memories(project_slug, module);
-CREATE INDEX IF NOT EXISTS idx_memories_hash ON memories(project_slug, module, content_hash);
 ";
 
 const MIGRATION_COLUMNS: [(&str, &str); 8] = [
@@ -83,19 +69,6 @@ const MIGRATION_COLUMNS: [(&str, &str); 8] = [
     ("worktree_id", "TEXT NOT NULL DEFAULT ''"),
     ("branch_name", "TEXT NOT NULL DEFAULT ''"),
 ];
-
-const POST_MIGRATION_INDEXES_SQL: &str = "
-CREATE INDEX IF NOT EXISTS idx_memories_slug_scope_updated
-    ON memories(project_slug, memory_scope, updated_at DESC, id ASC);
-CREATE INDEX IF NOT EXISTS idx_memories_slug_scope_wt_updated
-    ON memories(project_slug, memory_scope, worktree_id, updated_at DESC, id ASC);
-CREATE INDEX IF NOT EXISTS idx_memories_slug_mod_scope_wt
-    ON memories(project_slug, module, memory_scope, worktree_id, updated_at DESC, id ASC);
-CREATE INDEX IF NOT EXISTS idx_memories_slug_root
-    ON memories(project_slug, project_root);
-CREATE INDEX IF NOT EXISTS idx_memory_vectors_model_dim
-    ON memory_vectors(model_id, dim);
-";
 
 const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
@@ -127,7 +100,7 @@ pub struct VaultSyncRow {
     pub file_size: Option<u64>,
 }
 
-/// Raw vector row fetched from `memory_vectors` joined with `memories`.
+/// Raw vector row fetched from `memory_vectors` joined with `records`.
 #[derive(Debug, Clone)]
 pub struct StoredVectorRow {
     /// Memory ID.
@@ -193,16 +166,15 @@ impl VaultDb {
         let conn = Connection::open_with_flags(&resolved_path, flags).map_err(sqlite_err)?;
 
         verify_parent_dir_unchanged(guard, &rel_parent, before_dev_ino)?;
-        retry_sqlite_busy(|| {
-            configure_pragmas(&conn)?;
-            ensure_schema(&conn)
-        })?;
-        fts::register(&conn)?;
-        Ok(Self {
+        let db = Self {
             conn,
             db_path: resolved_path,
             read_only: false,
-        })
+        };
+        retry_sqlite_busy(|| configure_pragmas(&db.conn))?;
+        migration::ensure_schema(&db, guard, &rel_parent)?;
+        fts::register(&db.conn)?;
+        Ok(db)
     }
 
     /// Opens an existing SQLite database in strict 100% read-only mode
@@ -566,47 +538,6 @@ fn configure_pragmas(conn: &Connection) -> T3Result<()> {
     .map_err(sqlite_err)
 }
 
-fn ensure_schema(conn: &Connection) -> T3Result<()> {
-    conn.execute_batch(SCHEMA_BASE_SQL).map_err(sqlite_err)?;
-
-    let existing_cols = table_columns(conn, "memories")?;
-    for (col_name, col_def) in MIGRATION_COLUMNS {
-        if !existing_cols.contains(col_name) {
-            let alter = format!("ALTER TABLE memories ADD COLUMN {col_name} {col_def}");
-            if let Err(err) = conn.execute_batch(&alter) {
-                let msg = err.to_string().to_ascii_lowercase();
-                if !msg.contains("duplicate column name") {
-                    return Err(sqlite_err(err));
-                }
-            }
-        }
-    }
-
-    let sync_cols = table_columns(conn, "vault_sync")?;
-    if !sync_cols.contains("file_size")
-        && let Err(err) = conn.execute_batch("ALTER TABLE vault_sync ADD COLUMN file_size INTEGER")
-    {
-        let msg = err.to_string().to_ascii_lowercase();
-        if !msg.contains("duplicate column name") {
-            return Err(sqlite_err(err));
-        }
-    }
-
-    conn.execute_batch(POST_MIGRATION_INDEXES_SQL)
-        .map_err(sqlite_err)?;
-
-    conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_memories_fts_rowid ON memories_fts_map(fts_rowid)",
-    )
-    .map_err(sqlite_err)?;
-    install_generation_triggers(conn)?;
-    engineering::migrate(conn)?;
-    backfill_fts_map_idempotent(conn)?;
-    conn.execute_batch(backup::VAULT_BACKUPS_STRICT_MIGRATION_SQL)
-        .map_err(sqlite_err)?;
-    Ok(())
-}
-
 const LEXICAL_VERSION: &str = "4";
 
 pub(crate) fn lexical_index_ready(conn: &Connection) -> T3Result<bool> {
@@ -631,11 +562,11 @@ fn backfill_fts_map_idempotent(conn: &Connection) -> T3Result<()> {
         conn.execute_batch("DELETE FROM memories_fts; DELETE FROM memories_fts_map;")
             .map_err(sqlite_err)?;
         let mut stmt = conn
-            .prepare(
-                "SELECT id,project_slug,title,content,tags_json FROM memories
+            .prepare(&format!(
+                "SELECT id,project_slug,title,content,tags_json FROM {RECORD_SOURCE}
             WHERE LOWER(TRIM(project_slug)) NOT IN ('_global','global')
-            AND LOWER(TRIM(COALESCE(memory_scope,'shared'))) IN ('','shared','worktree')",
-            )
+            AND LOWER(TRIM(COALESCE(memory_scope,'shared'))) IN ('','shared','worktree')"
+            ))
             .map_err(sqlite_err)?;
         let mut rows = stmt.query([]).map_err(sqlite_err)?;
         while let Some(row) = rows.next().map_err(sqlite_err)? {
@@ -690,27 +621,6 @@ pub fn is_global_identifier(raw: &str) -> bool {
         raw.trim().to_ascii_lowercase().as_str(),
         "global" | "_global"
     )
-}
-
-// Cover legacy writers, promotions and direct SQL repairs in the writer's transaction.
-// Capture ownership before a parent deletion even when vectors are deleted last.
-fn install_generation_triggers(conn: &Connection) -> T3Result<()> {
-    for (name, event, owners) in [
-        ("insert", "AFTER INSERT ON memory_vectors", "SELECT project_slug FROM memories WHERE id=NEW.id"),
-        ("update", "AFTER UPDATE ON memory_vectors", "SELECT project_slug FROM memories WHERE id IN (OLD.id, NEW.id)"),
-        ("delete", "AFTER DELETE ON memory_vectors", "SELECT project_slug FROM memories WHERE id=OLD.id"),
-        ("remove_owner", "BEFORE DELETE ON memories WHEN EXISTS(SELECT 1 FROM memory_vectors WHERE id=OLD.id)", "SELECT OLD.project_slug AS project_slug"),
-        ("move_owner", "AFTER UPDATE OF project_slug, memory_scope, worktree_id, project_root ON memories
-            WHEN (OLD.project_slug IS NOT NEW.project_slug OR OLD.memory_scope IS NOT NEW.memory_scope
-             OR OLD.worktree_id IS NOT NEW.worktree_id OR OLD.project_root IS NOT NEW.project_root)
-             AND EXISTS(SELECT 1 FROM memory_vectors WHERE id=NEW.id)", "SELECT OLD.project_slug AS project_slug UNION SELECT NEW.project_slug"),
-    ] {
-        conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS vector_gen_{name} {event} BEGIN
-            INSERT INTO meta(key,value) SELECT 'vector_gen:' || project_slug, '1' FROM ({owners}) WHERE true
-            ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1;
-        END;")).map_err(sqlite_err)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn vector_generation(conn: &Connection, slug: &str) -> T3Result<Option<String>> {
@@ -958,6 +868,33 @@ pub fn parse_tags_json(raw: &str) -> Vec<String> {
 /// Canonical SQL column list for selecting full [`MemoryRecord`] rows.
 pub const MEMORY_SELECT_COLS: &str = "id, project_slug, project_root, module, kind, title, content, agent, tags_json, content_hash, created_at, updated_at, version, hit_count, last_recalled_at, history_json, supersedes_id, memory_scope, worktree_id, branch_name";
 
+// Flattenable projection shared by the v3 read path and the external read-only view.
+pub(crate) const RECORD_SOURCE: &str =
+    "(SELECT r.id,s.project_slug,s.canonical_root AS project_root,
+    r.legacy_module AS module,r.kind,r.title,r.statement AS content,r.agent,r.tags_json,
+    coalesce(r.legacy_content_hash,r.norm_hash) AS content_hash,r.created_at,r.updated_at,
+    r.version,r.hit_count,r.last_recalled_at,r.history_json,r.supersedes_id,
+    CASE WHEN s.worktree_id='' THEN 'shared' ELSE 'worktree' END AS memory_scope,
+    s.worktree_id,r.branch_name,r.lifecycle_state,r.vault_tier,r.subsystem,r.record_type,r.protected
+    FROM records r JOIN scopes s USING(scope_key) WHERE NOT r.deleted
+    AND lower(trim(s.project_slug)) NOT IN ('','global','_global'))";
+
+/// A strictly read-only connection may still be looking at a pre-upgrade database.
+pub(crate) fn read_source(c: &Connection) -> T3Result<&'static str> {
+    if c.column_exists(None, "records", "history_json")
+        .map_err(sqlite_err)?
+    {
+        Ok(RECORD_SOURCE)
+    } else if engineering::available(c)? {
+        Ok(
+            "(SELECT m.*,r.lifecycle_state,r.vault_tier,r.subsystem,r.record_type,r.protected
+            FROM memories m JOIN records r USING(id))",
+        )
+    } else {
+        Ok("memories")
+    }
+}
+
 /// Canonical qualified SQL column list for `memories m`.
 pub const MEMORY_SELECT_COLS_M: &str = "m.id, m.project_slug, m.project_root, m.module, m.kind, m.title, m.content, m.agent, m.tags_json, m.content_hash, m.created_at, m.updated_at, m.version, m.hit_count, m.last_recalled_at, m.history_json, m.supersedes_id, m.memory_scope, m.worktree_id, m.branch_name";
 
@@ -1062,7 +999,7 @@ pub fn delete_fts_entry_by_id(conn: &Connection, id: &str) -> T3Result<()> {
     Ok(())
 }
 
-/// Inserts or updates a [`MemoryRecord`] in `memories` and refreshes `memories_fts`
+/// Inserts or updates a [`MemoryRecord`] in `records` and refreshes `memories_fts`
 /// and `memories_fts_map` while preserving unknown fields in existing `history_json`.
 pub fn upsert_record(conn: &Connection, record: &MemoryRecord) -> T3Result<()> {
     upsert_record_with_history_extras(conn, record, None)
@@ -1075,7 +1012,52 @@ pub fn upsert_record_with_history_extras(
     record: &MemoryRecord,
     caller_extras: Option<&HistoryUnknownFields>,
 ) -> T3Result<()> {
-    if is_global_identifier(&record.project_slug) {
+    run_in_immediate_tx(conn, |c| {
+        store_record(c, record, caller_extras, &RecordSpec::default())
+    })
+}
+
+fn store_record(
+    conn: &Connection,
+    record: &MemoryRecord,
+    caller_extras: Option<&HistoryUnknownFields>,
+    spec: &RecordSpec,
+) -> T3Result<()> {
+    use engineering::valid_name;
+    let inferred = record
+        .tags
+        .iter()
+        .find_map(|s| s.strip_prefix("subsystem:").filter(|s| valid_name(s)))
+        .or_else(|| {
+            spec.anchors.as_ref()?.iter().find_map(|a| {
+                a.path
+                    .split_once('/')
+                    .map(|p| p.0)
+                    .filter(|s| valid_name(s))
+            })
+        });
+    let subsystem = spec.subsystem.as_deref().or(inferred);
+    let payload = spec.payload.as_ref().map(ToString::to_string);
+    let anchors = spec
+        .anchors
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| T3Error::Protocol(e.to_string()))?;
+    let lifecycle_only = spec.lifecycle_state.is_some()
+        && spec.evidence_state.is_none()
+        && spec.vault_tier.is_none()
+        && spec.anchors.is_none()
+        && spec.payload.is_none()
+        && spec.edges.is_none();
+    let tier = if *spec == RecordSpec::default() || lifecycle_only {
+        None
+    } else if matches!(spec.evidence_state, None | Some(EvidenceState::Unverified)) {
+        Some("candidate")
+    } else {
+        spec.vault_tier.map(VaultTier::as_str)
+    };
+    if is_global_identifier(&record.project_slug) || record.project_slug.trim().is_empty() {
         return Err(T3Error::InvalidProjectScope(
             "global memory is unavailable".to_owned(),
         ));
@@ -1086,7 +1068,7 @@ pub fn upsert_record_with_history_extras(
 
     let mut merged_extras: HistoryUnknownFields = {
         let existing_hist_raw: Option<String> = conn
-            .prepare_cached("SELECT history_json FROM memories WHERE id = ?1")
+            .prepare_cached("SELECT history_json FROM records WHERE id = ?1")
             .map_err(sqlite_err)?
             .query_row(params![record.id], |r| r.get(0))
             .optional()
@@ -1119,69 +1101,55 @@ pub fn upsert_record_with_history_extras(
     let hit_count = i64::try_from(record.hit_count).unwrap_or(i64::MAX);
     let tags_text = record.tags.join(" ");
 
-    delete_fts_entry_by_id(conn, &record.id)?;
-
-    {
-        let mut upsert_stmt = conn
-            .prepare_cached(
-                "INSERT INTO memories(
-                    id, project_slug, project_root, module, kind, title, content, agent,
-                    tags_json, content_hash, created_at, updated_at,
-                    version, hit_count, last_recalled_at, history_json, supersedes_id,
-                    memory_scope, worktree_id, branch_name
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17,
-                    ?18, ?19, ?20
-                )
-                ON CONFLICT(id) DO UPDATE SET
-                    project_slug = excluded.project_slug,
-                    project_root = excluded.project_root,
-                    module = excluded.module,
-                    kind = excluded.kind,
-                    title = excluded.title,
-                    content = excluded.content,
-                    agent = excluded.agent,
-                    tags_json = excluded.tags_json,
-                    content_hash = excluded.content_hash,
-                    updated_at = excluded.updated_at,
-                    version = excluded.version,
-                    hit_count = excluded.hit_count,
-                    last_recalled_at = excluded.last_recalled_at,
-                    history_json = excluded.history_json,
-                    supersedes_id = excluded.supersedes_id,
-                    memory_scope = excluded.memory_scope,
-                    worktree_id = excluded.worktree_id,
-                    branch_name = excluded.branch_name",
-            )
-            .map_err(sqlite_err)?;
-
-        upsert_stmt
-            .execute(params![
-                record.id,
-                record.project_slug,
-                record.project_root,
-                record.module.as_str(),
-                record.kind,
-                record.title,
-                record.content,
-                record.agent,
-                tags_json,
-                ch,
-                record.created_at,
-                record.updated_at,
-                version,
-                hit_count,
-                record.last_recalled_at,
-                history_json,
-                record.supersedes_id,
-                record.scope.as_str(),
-                record.worktree_id,
-                record.branch_name,
-            ])
-            .map_err(sqlite_err)?;
+    let key = ensure_scope(conn, record)?;
+    let primitive = match record.module.as_str() {
+        "pitfalls" => "regression",
+        "constraints" => "contract",
+        "topics" | "architecture" => "decision",
+        _ => match record.kind.as_str() {
+            "pitfall" => "regression",
+            "constraint" => "contract",
+            _ => "decision",
+        },
+    };
+    let changed = conn
+        .prepare_cached(include_str!("schema/upsert.sql"))
+        .map_err(sqlite_err)?
+        .execute(params![
+            record.id,
+            key,
+            record.module.as_str(),
+            record.kind,
+            record.title,
+            record.content,
+            record.agent,
+            tags_json,
+            ch,
+            t3_core::sha256_hex(record.content.as_bytes()),
+            record.created_at,
+            record.updated_at,
+            version,
+            hit_count,
+            record.last_recalled_at,
+            history_json,
+            record.supersedes_id,
+            record.branch_name,
+            t3_protocol::memory::is_pinned_or_core(record),
+            crate::time::generate_revision_id(),
+            subsystem,
+            spec.record_type.map(|x| x.as_str()),
+            primitive,
+            spec.lifecycle_state.map(|x| x.as_str()),
+            spec.evidence_state.map(|x| x.as_str()),
+            tier,
+            payload,
+            anchors
+        ])
+        .map_err(sqlite_err)?;
+    if changed != 1 {
+        return Err(T3Error::InvalidProjectScope("reserved record id".into()));
     }
+    delete_fts_entry_by_id(conn, &record.id)?;
 
     index_document(
         conn,
@@ -1193,66 +1161,110 @@ pub fn upsert_record_with_history_extras(
     )
 }
 
-/// Deletes a memory record from `memories`, `memories_fts`, `memories_fts_map`,
-/// and `memory_vectors`, strictly propagating all SQLite errors.
-pub fn delete_record_by_id(conn: &Connection, id: &str) -> T3Result<()> {
-    {
-        let mut stmt = conn
-            .prepare_cached("DELETE FROM memories WHERE id = ?1")
+pub(crate) fn ensure_scope(conn: &Connection, r: &MemoryRecord) -> T3Result<String> {
+    let root = r
+        .project_root
+        .as_deref()
+        .filter(|p| Path::new(p).is_absolute())
+        .ok_or_else(|| T3Error::InvalidProjectScope("absolute project root required".into()))?;
+    let key = match r.scope {
+        MemoryScope::Shared if r.worktree_id.is_empty() => format!("{}::shared", r.project_slug),
+        MemoryScope::Worktree if !r.worktree_id.is_empty() => {
+            format!("{}::wt::{}", r.project_slug, r.worktree_id)
+        }
+        _ => {
+            return Err(T3Error::InvalidProjectScope(
+                "inconsistent worktree scope".into(),
+            ));
+        }
+    };
+    conn.prepare_cached(
+        "INSERT INTO scopes(scope_key,project_slug,canonical_root,worktree_id,updated_at)
+        VALUES(?1,?2,?3,?4,?5) ON CONFLICT(scope_key) DO NOTHING",
+    )
+    .map_err(sqlite_err)?
+    .execute(params![
+        key,
+        r.project_slug,
+        root,
+        r.worktree_id,
+        r.updated_at
+    ])
+    .map_err(sqlite_err)?;
+    let mismatch =
+        || T3Error::InvalidProjectScope("reserved id or scope ownership mismatch".into());
+    let existing: String = conn
+        .prepare_cached(
+            "SELECT canonical_root FROM scopes WHERE scope_key=?1 AND project_slug=?2
+         AND worktree_id=?3 AND NOT EXISTS(SELECT 1 FROM legacy_unmigrated WHERE id=?4)",
+        )
+        .map_err(sqlite_err)?
+        .query_row(params![key, r.project_slug, r.worktree_id, r.id], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(sqlite_err)?
+        .ok_or_else(mismatch)?;
+    if existing != root {
+        let canonical = t3_core::normalize_project_root(Path::new(root));
+        let previous = Path::new(&existing);
+        if !previous.is_absolute() || t3_core::normalize_project_root(previous) != canonical {
+            return Err(mismatch());
+        }
+        let changed = conn
+            .execute(
+                "UPDATE scopes SET canonical_root=?1 WHERE scope_key=?2 AND project_slug=?3
+             AND worktree_id=?4 AND canonical_root=?5",
+                params![
+                    canonical.to_str().ok_or_else(mismatch)?,
+                    key,
+                    r.project_slug,
+                    r.worktree_id,
+                    existing
+                ],
+            )
             .map_err(sqlite_err)?;
-        stmt.execute(params![id]).map_err(sqlite_err)?;
+        if changed != 1 {
+            return Err(mismatch());
+        }
     }
-    delete_fts_entry_by_id(conn, id)?;
-    {
-        let mut stmt = conn
-            .prepare_cached("DELETE FROM memory_vectors WHERE id = ?1")
-            .map_err(sqlite_err)?;
-        stmt.execute(params![id]).map_err(sqlite_err)?;
-    }
-    Ok(())
+    Ok(key)
 }
 
-/// Deletes a memory record ONLY if it belongs to `(project_slug, worktree_id)`
-/// and is non-global, removing its rows from `memories`, `memories_fts`,
-/// `memories_fts_map`, and `memory_vectors` while strictly propagating all errors.
+/// Keep immutable revisions and their parent tombstone, removing live indexes atomically.
+pub fn delete_record_by_id(conn: &Connection, id: &str) -> T3Result<()> {
+    retire_record(conn, id, None).map(|_| ())
+}
+
+/// Retire only shared rows or rows owned by the requested worktree.
 pub fn delete_record_by_id_scoped(
     conn: &Connection,
     id: &str,
     project_slug: &str,
     worktree_id: &str,
 ) -> T3Result<bool> {
-    if is_global_identifier(project_slug) {
+    if is_global_identifier(project_slug) || project_slug.trim().is_empty() {
         return Err(T3Error::InvalidProjectScope(
-            "global memory is unavailable".to_owned(),
+            "global memory is unavailable".into(),
         ));
     }
-    let deleted_rows = {
-        let mut stmt = conn
-            .prepare_cached(
-                "DELETE FROM memories
-                 WHERE id = ?1
-                   AND project_slug = ?2
-                   AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')
-                   AND (
-                       LOWER(TRIM(COALESCE(memory_scope, 'shared'))) IN ('', 'shared')
-                       OR (LOWER(TRIM(memory_scope)) = 'worktree' AND worktree_id = ?3)
-                   )",
-            )
-            .map_err(sqlite_err)?;
-        stmt.execute(params![id, project_slug, worktree_id])
-            .map_err(sqlite_err)?
-    };
-    if deleted_rows == 0 {
-        return Ok(false);
-    }
-    delete_fts_entry_by_id(conn, id)?;
-    {
-        let mut stmt = conn
-            .prepare_cached("DELETE FROM memory_vectors WHERE id = ?1")
-            .map_err(sqlite_err)?;
-        stmt.execute(params![id]).map_err(sqlite_err)?;
-    }
-    Ok(true)
+    retire_record(conn, id, Some((project_slug, worktree_id)))
+}
+
+fn retire_record(conn: &Connection, id: &str, owner: Option<(&str, &str)>) -> T3Result<bool> {
+    run_in_immediate_tx(conn, |c| {
+        let changed=c.execute("UPDATE records SET deleted=1,lifecycle_state='retired',current_rev_id=?2,updated_at=?3
+            WHERE id=?1 AND NOT deleted AND scope_key IN (SELECT scope_key FROM scopes
+             WHERE lower(trim(project_slug)) NOT IN ('','global','_global')
+             AND (?4 IS NULL OR (project_slug=?4 AND worktree_id IN ('',?5))))",
+             params![id,crate::time::generate_revision_id(),crate::time::now_iso(),owner.map(|o|o.0),owner.map(|o|o.1)]).map_err(sqlite_err)?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        delete_fts_entry_by_id(c, id)?;
+        delete_vector(c, id)?;
+        Ok(true)
+    })
 }
 
 /// Stores a little-endian `f32` vector, returning false for empty, non-finite or zero input.
@@ -1292,14 +1304,17 @@ pub(crate) fn put_vector_if_current(
     vector: &[f32],
     updated_at: &str,
 ) -> T3Result<Option<(MemoryScope, String)>> {
+    let source = read_source(conn)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_err)?;
     let current: Option<(Option<String>, Option<String>)> = tx
         .query_row(
-            "SELECT memory_scope, worktree_id FROM memories
+            &format!(
+                "SELECT memory_scope, worktree_id FROM {source}
              WHERE id = ?1 AND project_slug = ?2 AND version = ?3 AND content_hash = ?4
-               AND title = ?5 AND content = ?6",
+               AND title = ?5 AND content = ?6"
+            ),
             params![
                 snapshot.id,
                 snapshot.project_slug,
@@ -1332,10 +1347,10 @@ pub fn delete_vector(conn: &Connection, id: &str) -> T3Result<()> {
     Ok(())
 }
 
-/// Removes orphan vectors whose memory ID no longer exists in `memories`.
+/// Preserve vectors belonging to excluded legacy rows even during startup cleanup.
 pub fn cleanup_orphan_vectors(conn: &Connection) -> T3Result<usize> {
     let mut stmt = conn
-        .prepare_cached("DELETE FROM memory_vectors WHERE id NOT IN (SELECT id FROM memories)")
+        .prepare_cached("DELETE FROM memory_vectors WHERE id NOT IN (SELECT id FROM records WHERE NOT deleted UNION ALL SELECT id FROM legacy_unmigrated)")
         .map_err(sqlite_err)?;
     stmt.execute([]).map_err(sqlite_err)
 }
@@ -1351,6 +1366,7 @@ pub fn load_project_vector_rows(conn: &Connection, slug: &str) -> T3Result<Vec<S
 }
 
 fn load_vector_rows(conn: &Connection, slug: Option<&str>) -> T3Result<Vec<StoredVectorRow>> {
+    let source = read_source(conn)?;
     let filter = if slug.is_some() {
         "AND m.project_slug = ?1"
     } else {
@@ -1359,7 +1375,7 @@ fn load_vector_rows(conn: &Connection, slug: Option<&str>) -> T3Result<Vec<Store
     let mut stmt = conn
         .prepare_cached(
             &format!("SELECT v.id, m.project_slug, v.model_id, v.dim, v.vec_f32, m.memory_scope, m.worktree_id
-             FROM memories m
+             FROM {source} m
              CROSS JOIN memory_vectors v ON m.id = v.id
              WHERE LOWER(TRIM(m.project_slug)) NOT IN ('_global', 'global')
                AND LOWER(TRIM(COALESCE(m.memory_scope, 'shared'))) IN ('', 'shared', 'worktree') {filter}"),
@@ -1420,13 +1436,14 @@ pub fn get_raw_history_json_by_ids(
     conn: &Connection,
     ids: &[String],
 ) -> T3Result<HashMap<String, String>> {
+    let source = read_source(conn)?;
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
     let mut out = HashMap::with_capacity(ids.len());
     for chunk in ids.chunks(200) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
-        let sql = format!("SELECT id, history_json FROM memories WHERE id IN ({placeholders})");
+        let sql = format!("SELECT id, history_json FROM {source} WHERE id IN ({placeholders})");
         let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
@@ -1508,9 +1525,23 @@ pub fn put_vault_sync(
 /// Inspects raw ownership columns of a single memory row by ID without decoding
 /// global records into a [`MemoryRecord`].
 pub fn inspect_record_ownership(conn: &Connection, id: &str) -> T3Result<Option<RecordOwnership>> {
+    let source = read_source(conn)?;
+    if conn
+        .table_exists(None, "legacy_unmigrated")
+        .map_err(sqlite_err)?
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM legacy_unmigrated WHERE id=?1)",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(sqlite_err)?
+    {
+        return Err(T3Error::InvalidProjectScope("reserved legacy id".into()));
+    }
     let mut stmt = conn
         .prepare_cached(
-            "SELECT project_slug, project_root, memory_scope, worktree_id FROM memories WHERE id = ?1",
+            &format!("SELECT project_slug, project_root, memory_scope, worktree_id FROM {source} WHERE id = ?1"),
         )
         .map_err(sqlite_err)?;
     stmt.query_row(params![id], |row| {
@@ -1529,8 +1560,9 @@ pub fn inspect_record_ownership(conn: &Connection, id: &str) -> T3Result<Option<
 ///
 /// Rejects global or unknown-scope records via [`row_to_record`].
 pub fn get_record_by_id(conn: &Connection, id: &str) -> T3Result<Option<MemoryRecord>> {
+    let source = read_source(conn)?;
     let sql = format!(
-        "SELECT {MEMORY_SELECT_COLS} FROM memories
+        "SELECT {MEMORY_SELECT_COLS} FROM {source}
          WHERE id = ?1
            AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')
            AND LOWER(TRIM(COALESCE(memory_scope, 'shared'))) IN ('', 'shared', 'worktree')"
@@ -1549,13 +1581,14 @@ pub fn get_scoped_record_by_id(
     project_slug: &str,
     worktree_id: &str,
 ) -> T3Result<Option<MemoryRecord>> {
+    let source = read_source(conn)?;
     if is_global_identifier(project_slug) {
         return Err(T3Error::InvalidProjectScope(
             "global memory is unavailable".to_owned(),
         ));
     }
     let sql = format!(
-        "SELECT {MEMORY_SELECT_COLS} FROM memories
+        "SELECT {MEMORY_SELECT_COLS} FROM {source}
          WHERE id = ?1
            AND project_slug = ?2
            AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')
@@ -1581,6 +1614,7 @@ pub fn get_records_by_ids(
     scope_filter: ScopeFilter,
     worktree_id: &str,
 ) -> T3Result<HashMap<String, MemoryRecord>> {
+    let source = read_source(conn)?;
     if is_global_identifier(project_slug) {
         return Err(T3Error::InvalidProjectScope(
             "global memory is unavailable".to_owned(),
@@ -1604,7 +1638,7 @@ pub fn get_records_by_ids(
     for chunk in ids.chunks(200) {
         let id_placeholders = vec!["?"; chunk.len()].join(", ");
         let sql = format!(
-            "SELECT {MEMORY_SELECT_COLS} FROM memories
+            "SELECT {MEMORY_SELECT_COLS} FROM {source}
              WHERE id IN ({id_placeholders})
                AND project_slug = ?
                AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')
@@ -1640,15 +1674,18 @@ pub fn get_records_by_ids(
     Ok(out)
 }
 
-/// Checks if any non-global rows exist in `memories` for `project_slug`.
+/// Checks if any non-global rows exist in `records` for `project_slug`.
 pub fn slug_has_rows(conn: &Connection, slug: &str) -> T3Result<bool> {
+    let source = read_source(conn)?;
     if is_global_identifier(slug) {
         return Err(T3Error::InvalidProjectScope(
             "global memory is unavailable".to_owned(),
         ));
     }
     let mut stmt = conn
-        .prepare_cached("SELECT 1 FROM memories WHERE project_slug = ?1 LIMIT 1")
+        .prepare_cached(&format!(
+            "SELECT 1 FROM {source} WHERE project_slug = ?1 LIMIT 1"
+        ))
         .map_err(sqlite_err)?;
     let found: Option<i64> = stmt
         .query_row(params![slug], |r| r.get(0))

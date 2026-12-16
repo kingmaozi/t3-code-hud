@@ -45,14 +45,21 @@ pub(super) fn load(
     if owners.is_empty() {
         return Ok(vec![]);
     }
-    let mut q=c.prepare_cached("SELECT r.id,r.subsystem,r.record_type,r.title,r.statement,r.evidence_state,r.vault_tier,
+    // Read-only v2 vaults have active/retired states but no v3 tombstones.
+    let live = if c
+        .column_exists(None, "records", "deleted")
+        .map_err(sqlite_err)?
+    {
+        "AND NOT r.deleted"
+    } else {
+        ""
+    };
+    let mut q=c.prepare_cached(&format!("SELECT r.id,r.subsystem,r.record_type,r.title,r.statement,r.evidence_state,r.vault_tier,
         r.protected,r.payload_json,r.anchors_json,r.legacy_module,s.worktree_id,r.norm_hash,r.current_rev_id
-        FROM scopes s JOIN records r ON r.scope_key=s.scope_key JOIN memories m ON m.id=r.id
-        WHERE s.project_slug=?1 AND m.project_slug=?1 AND s.worktree_id IN ('',?2)
-        AND ((coalesce(m.memory_scope,'') IN ('','shared') AND s.worktree_id='') OR
-        (m.memory_scope='worktree' AND m.worktree_id=?2 AND s.worktree_id=?2 AND ?2<>''))
+        FROM scopes s JOIN records r ON r.scope_key=s.scope_key
+        WHERE s.project_slug=?1 AND s.worktree_id IN ('',?2) {live}
         AND r.lifecycle_state='active' AND (?3 OR r.vault_tier='verified')
-        ORDER BY r.protected DESC,r.subsystem,r.record_type,r.title,r.id").map_err(sqlite_err)?;
+        ORDER BY r.protected DESC,r.subsystem,r.record_type,r.title,r.id")).map_err(sqlite_err)?;
     let mut edge_query=c.prepare_cached("SELECT rel_type,dst_id FROM edges WHERE src_id=?1 AND valid_until IS NULL ORDER BY rel_type,dst_id").map_err(sqlite_err)?;
     let mut rows = q
         .query(params![slug, wid, candidates])

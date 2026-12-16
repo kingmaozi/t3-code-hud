@@ -18,6 +18,16 @@ CREATE TABLE IF NOT EXISTS records (
     evidence_state   TEXT NOT NULL DEFAULT 'unverified' CHECK (evidence_state IN ('verified','drifted','unverified')),
     protected        INTEGER NOT NULL DEFAULT 0 CHECK (protected IN (0,1)),
     redirect_to      TEXT,
+    kind             TEXT NOT NULL DEFAULT 'fact',
+    agent            TEXT NOT NULL DEFAULT '',
+    tags_json        TEXT NOT NULL DEFAULT '[]',
+    hit_count        INTEGER NOT NULL DEFAULT 0,
+    last_recalled_at TEXT,
+    branch_name      TEXT NOT NULL DEFAULT '',
+    supersedes_id    TEXT,
+    history_json     TEXT NOT NULL DEFAULT '[]',
+    deleted          INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0,1)),
+    legacy_content_hash TEXT,
     legacy_module    TEXT NOT NULL DEFAULT 'constraints',
     title            TEXT NOT NULL,
     statement        TEXT NOT NULL,
@@ -77,27 +87,9 @@ BEGIN SELECT RAISE(ABORT,'immutable revision'); END;
 CREATE TRIGGER IF NOT EXISTS immutable_revision_delete BEFORE DELETE ON revisions
 BEGIN SELECT RAISE(ABORT,'immutable revision'); END;
 
-CREATE TRIGGER IF NOT EXISTS retire_legacy AFTER DELETE ON memories
-BEGIN
-    UPDATE records SET lifecycle_state='retired',current_rev_id=lower(hex(randomblob(16))),
-        updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=OLD.id;
-END;
 
--- One projection contract for old clients, initial import and ordinary writes.
-CREATE VIEW IF NOT EXISTS legacy_engineering AS
-SELECT m.*,
-    project_slug || CASE WHEN memory_scope='worktree' THEN '::wt::'||worktree_id ELSE '::shared' END AS sk,
-    CASE module WHEN 'pitfalls' THEN 'regression' WHEN 'constraints' THEN 'contract'
-        WHEN 'topics' THEN 'decision' WHEN 'architecture' THEN 'decision'
-        ELSE CASE kind WHEN 'pitfall' THEN 'regression' WHEN 'constraint' THEN 'contract' ELSE 'decision' END END AS primitive,
-    EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(tags_json) THEN tags_json ELSE '[]' END)
-        WHERE lower(trim(value,char(9,10,11,12,13,32))) IN ('pinned','core')) AS pinned
-FROM memories m WHERE lower(trim(project_slug)) NOT IN ('','global','_global')
-    -- Absolute POSIX, Windows drive/UNC, and canonical Win32 verbatim paths.
-    AND (substr(project_root,1,1)='/'
-        OR project_root GLOB '[A-Za-z]:[/\]*'
-        OR project_root GLOB '\\[^?./\]*\[^/\]*'
-        OR project_root GLOB '\\[?]\[A-Za-z]:\*'
-        OR project_root GLOB '\\[?]\UNC\[^/\]*\[^/\]*')
-    AND coalesce(memory_scope,'') IN ('','shared','worktree')
-    AND (memory_scope IS NOT 'worktree' OR length(worktree_id)>0);
+CREATE TABLE IF NOT EXISTS legacy_unmigrated(id TEXT PRIMARY KEY) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS scopes_owner ON scopes(project_slug,worktree_id);
+CREATE INDEX IF NOT EXISTS records_updated ON records(scope_key,updated_at DESC,id);
+CREATE INDEX IF NOT EXISTS records_module ON records(scope_key,legacy_module,updated_at DESC,id);
+CREATE INDEX IF NOT EXISTS records_hash ON records(scope_key,legacy_module,norm_hash);

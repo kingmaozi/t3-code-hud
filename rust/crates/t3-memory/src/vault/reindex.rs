@@ -6,7 +6,8 @@ use super::types::{BoundProject, ReindexRequest, ReindexResponse};
 use super::{MemoryVault, REINDEX_BATCH_SIZE};
 use crate::embed_client::EmbedHealth;
 use crate::schema::{
-    cleanup_orphan_vectors, parse_scope_strict, put_vector, run_in_immediate_tx, sqlite_err,
+    RECORD_SOURCE, cleanup_orphan_vectors, parse_scope_strict, put_vector, run_in_immediate_tx,
+    sqlite_err,
 };
 use crate::time::now_iso;
 use rusqlite::{OptionalExtension, params};
@@ -145,7 +146,7 @@ impl MemoryVault {
                 );
                 let current = vector_model_clause(&target_model_id, active_dim, &mut args);
                 let sql = format!(
-                    "SELECT m.id, m.content_hash, m.title, m.content, m.project_root FROM memories m
+                    "SELECT m.id, m.content_hash, m.title, m.content, m.project_root FROM {RECORD_SOURCE} m
                      LEFT JOIN memory_vectors v ON v.id = m.id
                      WHERE {visible} AND (v.id IS NULL OR NOT ({current}))
                      ORDER BY m.updated_at DESC, m.id"
@@ -214,10 +215,10 @@ impl MemoryVault {
             run_in_immediate_tx(db.conn(), |conn| {
                 let mut check_stmt = conn
                     .prepare_cached(
-                        "SELECT project_slug, content_hash, title, content, memory_scope, worktree_id
-                         FROM memories
+                        &format!("SELECT project_slug, content_hash, title, content, memory_scope, worktree_id
+                         FROM {RECORD_SOURCE}
                          WHERE id = ?1 AND project_root = ?2
-                           AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')",
+                           AND LOWER(TRIM(project_slug)) NOT IN ('_global', 'global')"),
                     )
                     .map_err(sqlite_err)?;
 

@@ -262,7 +262,7 @@ fn merged_embedding_cas_skips_a_concurrent_version_change_or_delete() -> TestRes
                 } else {
                     // Keep identical text and hash to catch a comparison missing version.
                     tx.execute(
-                        "UPDATE memories SET version = version + 1 WHERE id = ?1",
+                        "UPDATE records SET version = version + 1 WHERE id = ?1",
                         [&id],
                     )
                     .map_err(sqlite_err)?;

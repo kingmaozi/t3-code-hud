@@ -719,10 +719,11 @@ fn assert_markdown_ownership(
     expected_scope: MemoryScope,
     expected_worktree_id: &str,
 ) -> T3Result<()> {
+    let source = crate::schema::read_source(conn)?;
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT project_slug, module, memory_scope, worktree_id FROM memories WHERE id = ?1",
-        )
+        .prepare_cached(&format!(
+            "SELECT project_slug, module, memory_scope, worktree_id FROM {source} WHERE id = ?1"
+        ))
         .map_err(sqlite_err)?;
 
     for entry in entries {
@@ -789,12 +790,13 @@ fn load_existing_scope_rows(
     scope: MemoryScope,
     worktree_id: &str,
 ) -> T3Result<Vec<MemoryRecord>> {
+    let source = crate::schema::read_source(conn)?;
     let mut rows = Vec::new();
     match scope {
         MemoryScope::Shared => {
             let sql = format!(
-                "SELECT {MEMORY_SELECT_COLS} FROM memories
-                 WHERE project_slug = ?1 AND module = ?2 AND id IN (SELECT id FROM records WHERE vault_tier='verified' AND lifecycle_state='active')
+                "SELECT {MEMORY_SELECT_COLS} FROM {source}
+                 WHERE project_slug = ?1 AND module = ?2 AND vault_tier='verified' AND lifecycle_state='active'
                    AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = '')"
             );
             let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
@@ -807,8 +809,8 @@ fn load_existing_scope_rows(
         }
         MemoryScope::Worktree => {
             let sql = format!(
-                "SELECT {MEMORY_SELECT_COLS} FROM memories
-                 WHERE project_slug = ?1 AND module = ?2 AND id IN (SELECT id FROM records WHERE vault_tier='verified' AND lifecycle_state='active')
+                "SELECT {MEMORY_SELECT_COLS} FROM {source}
+                 WHERE project_slug = ?1 AND module = ?2 AND vault_tier='verified' AND lifecycle_state='active'
                    AND memory_scope = 'worktree' AND worktree_id = ?3"
             );
             let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
@@ -1338,6 +1340,7 @@ pub fn rewrite_project_modules(
     scope_worktree_id: Option<&str>,
     deleted_worktree_hints: &[String],
 ) -> T3Result<()> {
+    let source = crate::schema::read_source(conn)?;
     let mut seen_mods = HashSet::new();
     for &module in modules {
         if !seen_mods.insert(module) {
@@ -1346,8 +1349,8 @@ pub fn rewrite_project_modules(
 
         // Rewrite shared module file.
         let shared_sql = format!(
-            "SELECT {MEMORY_SELECT_COLS} FROM memories
-             WHERE project_slug = ?1 AND module = ?2 AND id IN (SELECT id FROM records WHERE vault_tier='verified' AND lifecycle_state='active')
+            "SELECT {MEMORY_SELECT_COLS} FROM {source}
+             WHERE project_slug = ?1 AND module = ?2 AND vault_tier='verified' AND lifecycle_state='active'
                AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = '')
              ORDER BY created_at ASC, id ASC"
         );
@@ -1381,7 +1384,7 @@ pub fn rewrite_project_modules(
                 let has_rows = {
                     let mut stmt = conn
                         .prepare_cached(
-                            "SELECT 1 FROM memories WHERE project_slug = ?1 AND module = ?2 AND memory_scope = 'worktree' AND worktree_id = ?3 LIMIT 1",
+                            &format!("SELECT 1 FROM {source} WHERE project_slug = ?1 AND module = ?2 AND memory_scope = 'worktree' AND worktree_id = ?3 LIMIT 1"),
                         )
                         .map_err(sqlite_err)?;
                     stmt.query_row(params![slug, module.as_str(), wid], |r| r.get::<_, i64>(0))
@@ -1396,10 +1399,10 @@ pub fn rewrite_project_modules(
             Some(_) => {}
             None => {
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT DISTINCT worktree_id FROM memories
-                         WHERE project_slug = ?1 AND module = ?2 AND memory_scope = 'worktree'",
-                    )
+                    .prepare_cached(&format!(
+                        "SELECT DISTINCT worktree_id FROM {source}
+                         WHERE project_slug = ?1 AND module = ?2 AND memory_scope = 'worktree'"
+                    ))
                     .map_err(sqlite_err)?;
                 let iter = stmt
                     .query_map(params![slug, module.as_str()], |r| r.get::<_, String>(0))
@@ -1424,8 +1427,8 @@ pub fn rewrite_project_modules(
         }
 
         let wt_sql = format!(
-            "SELECT {MEMORY_SELECT_COLS} FROM memories
-             WHERE project_slug = ?1 AND module = ?2 AND id IN (SELECT id FROM records WHERE vault_tier='verified' AND lifecycle_state='active')
+            "SELECT {MEMORY_SELECT_COLS} FROM {source}
+             WHERE project_slug = ?1 AND module = ?2 AND vault_tier='verified' AND lifecycle_state='active'
                AND memory_scope = 'worktree' AND worktree_id = ?3
              ORDER BY created_at ASC, id ASC"
         );

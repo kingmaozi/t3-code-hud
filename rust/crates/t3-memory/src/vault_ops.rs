@@ -328,28 +328,19 @@ impl MemoryVault {
             };
 
             let updated_at = now_iso();
-            let changed = conn
-                .execute(
-                    "UPDATE memories
-                     SET memory_scope = 'shared',
-                         worktree_id = '',
-                         branch_name = '',
-                         updated_at = ?1
-                     WHERE id = ?2
-                       AND project_slug = ?3
-                       AND memory_scope = 'worktree'
-                       AND worktree_id = ?4",
-                    params![updated_at, id, &bound.slug, &bound.worktree_id],
-                )
-                .map_err(sqlite_err)?;
-            if changed == 0 {
-                return Ok(TxOutcome::Rejected("memory not found".to_owned()));
-            }
-
             let from_wid = std::mem::take(&mut row.worktree_id);
             row.scope = MemoryScope::Shared;
             row.branch_name.clear();
             row.updated_at.clone_from(&updated_at);
+            let target = crate::schema::ensure_scope(conn, &row)?;
+            let changed=conn.execute("UPDATE records SET scope_key=?1,branch_name='',updated_at=?2,current_rev_id=?3
+                WHERE id=?4 AND scope_key IN (SELECT scope_key FROM scopes WHERE project_slug=?5 AND worktree_id=?6)",
+                params![target,updated_at,crate::time::generate_revision_id(),id,bound.slug,bound.worktree_id]).map_err(sqlite_err)?;
+            if changed != 1 {
+                return Err(T3Error::InvalidProjectScope(
+                    "promotion ownership changed".into(),
+                ));
+            }
             let wid_hints = if from_wid.is_empty() {
                 Vec::new()
             } else {

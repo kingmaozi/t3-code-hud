@@ -58,18 +58,17 @@ impl Visibility {
         })
     }
     pub fn clause(self, p: &str) -> String {
-        let mut sql = String::new();
+        let mut conditions = vec![];
         if !self.history {
-            sql.push_str(" AND lifecycle_state='active'");
+            conditions.push(format!("{p}lifecycle_state='active'"));
         }
         if !self.candidates {
-            sql.push_str(" AND vault_tier='verified'");
+            conditions.push(format!("{p}vault_tier='verified'"));
         }
-        if sql.is_empty() {
+        if conditions.is_empty() {
             "1".into()
         } else {
-            let prefix = if p.is_empty() { "memories." } else { p };
-            format!("EXISTS(SELECT 1 FROM records WHERE records.id={prefix}id{sql})")
+            conditions.join(" AND ")
         }
     }
 }
@@ -140,6 +139,7 @@ pub(super) fn query_filtered_rows(
     ctx: &SearchFilterCtx,
     limit: usize,
 ) -> T3Result<Vec<MemoryRecord>> {
+    let source = crate::schema::read_source(conn)?;
     let (where_sql, mut vals) = build_filter_clause(
         ctx.visibility,
         "",
@@ -151,7 +151,7 @@ pub(super) fn query_filtered_rows(
     );
     vals.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(500)));
     let sql = format!(
-        "SELECT {MEMORY_SELECT_COLS} FROM memories WHERE {where_sql} ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+        "SELECT {MEMORY_SELECT_COLS} FROM {source} WHERE {where_sql} ORDER BY updated_at DESC, created_at DESC LIMIT ?"
     );
     let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
     let rows = stmt
@@ -172,13 +172,14 @@ pub(super) fn query_index_rows(
     mut values: Vec<SqlValue>,
     recent_limit: usize,
 ) -> T3Result<Vec<MemoryRecord>> {
+    let source = crate::schema::read_source(conn)?;
     values.push(SqlValue::Integer(
         i64::try_from(recent_limit).unwrap_or(100),
     ));
     let visible = Visibility::for_db(conn, false, false)?.clause("");
     let sql = format!(
         "WITH visible AS (
-            SELECT id, module, tags_json, updated_at FROM memories WHERE {clause} AND {visible}
+            SELECT id, module, tags_json, updated_at FROM {source} WHERE {clause} AND {visible}
          ), selected AS (
             SELECT id FROM visible WHERE module = 'constraints' OR EXISTS (
                 SELECT 1 FROM json_each(CASE WHEN json_valid(tags_json) THEN tags_json ELSE '[]' END)
@@ -186,7 +187,7 @@ pub(super) fn query_index_rows(
             )
             UNION SELECT id FROM (SELECT id FROM visible ORDER BY updated_at DESC, id LIMIT ?)
          )
-         SELECT {MEMORY_SELECT_COLS} FROM memories WHERE id IN (SELECT id FROM selected)
+         SELECT {MEMORY_SELECT_COLS} FROM {source} WHERE id IN (SELECT id FROM selected)
          ORDER BY updated_at DESC, id"
     );
     conn.prepare_cached(&sql)
@@ -212,6 +213,7 @@ pub(super) fn vector_candidate_ids(
     conn: &Connection,
     ctx: &SearchFilterCtx<'_>,
 ) -> T3Result<Option<HashSet<String>>> {
+    let source = crate::schema::read_source(conn)?;
     if ctx.visibility.history
         && ctx.visibility.candidates
         && ctx.module_filter.is_none()
@@ -233,8 +235,8 @@ pub(super) fn vector_candidate_ids(
     const MAX_VECTOR_IDS: usize = 50_000;
     let mut stmt = conn
         .prepare_cached(&format!(
-            "SELECT id FROM memories WHERE {clause}
-            AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id=memories.id)
+            "SELECT id FROM {source} m WHERE {clause}
+            AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id=m.id)
             ORDER BY updated_at DESC,id LIMIT {MAX_VECTOR_IDS}"
         ))
         .map_err(sqlite_err)?;
@@ -253,6 +255,7 @@ pub(super) fn query_fts_candidates(
     query: &str,
     ctx: &SearchFilterCtx<'_>,
 ) -> T3Result<Vec<String>> {
+    let source = crate::schema::read_source(conn)?;
     let mut seen = HashSet::new();
     let tokens: Vec<_> = crate::lexical::terms(query, true)
         .into_iter()
@@ -283,7 +286,7 @@ pub(super) fn query_fts_candidates(
         (n, total) = conn
             .prepare_cached(&format!(
                 "SELECT COUNT(*),COALESCE(SUM(f.token_count),0)
-            FROM memories m JOIN memories_fts_map f ON f.id=m.id WHERE {clause}"
+            FROM {source} m JOIN memories_fts_map f ON f.id=m.id WHERE {clause}"
             ))
             .map_err(sqlite_err)?
             .query_row(rusqlite::params_from_iter(&args), |r| {
@@ -303,12 +306,12 @@ pub(super) fn query_fts_candidates(
         format!(
             "SELECT f.id, f.token_count, t3_term_counts(memories_fts) FROM memories_fts
             CROSS JOIN memories_fts_map f ON f.fts_rowid=memories_fts.rowid
-            CROSS JOIN memories m ON m.id=f.id WHERE memories_fts MATCH ? AND {clause}"
+            CROSS JOIN {source} m ON m.id=f.id WHERE memories_fts MATCH ? AND {clause}"
         )
     } else {
         // An old strictly read-only vault cannot be migrated. Scan its visible
         // documents once, using the same tokenizer, until the next writable open.
-        format!("SELECT m.id, m.title,m.content,m.tags_json FROM memories m WHERE {clause}")
+        format!("SELECT m.id, m.title,m.content,m.tags_json FROM {source} m WHERE {clause}")
     };
     let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
     let mut rows = stmt
@@ -392,6 +395,7 @@ pub(super) fn rank_fusion(
     mut scores: HashMap<String, f64>,
     limit: usize,
 ) -> T3Result<Vec<MemoryRecord>> {
+    let source = crate::schema::read_source(conn)?;
     if scores.is_empty() {
         return Ok(vec![]);
     }
@@ -410,7 +414,7 @@ pub(super) fn rank_fusion(
     ));
     let mut stmt = conn
         .prepare_cached(&format!(
-            "SELECT id,hit_count,updated_at FROM memories WHERE {clause}
+            "SELECT id,hit_count,updated_at FROM {source} WHERE {clause}
         AND id IN (SELECT value FROM json_each(?))"
         ))
         .map_err(sqlite_err)?;
@@ -468,7 +472,7 @@ pub(super) fn bump_recall_stats_sqlite_only(
     run_in_immediate_tx(conn, |conn| {
         let mut stmt = conn
             .prepare_cached(
-                "UPDATE memories SET hit_count = hit_count + 1, last_recalled_at = ?1 WHERE id = ?2",
+                "UPDATE records SET hit_count = hit_count + 1, last_recalled_at = ?1 WHERE id = ?2",
             )
             .map_err(sqlite_err)?;
         for item in hits.iter_mut() {
@@ -484,9 +488,10 @@ pub(super) fn find_exact_hash_duplicate(
     conn: &Connection,
     incoming: &MemoryRecord,
 ) -> T3Result<Option<MemoryRecord>> {
+    let source = crate::schema::read_source(conn)?;
     let sql = format!(
-        "SELECT {MEMORY_SELECT_COLS} FROM memories
-         WHERE id IN (SELECT id FROM records WHERE lifecycle_state='active' AND vault_tier='verified') AND project_slug = ?1 AND module = ?2 AND content_hash = ?3
+        "SELECT {MEMORY_SELECT_COLS} FROM {source}
+         WHERE lifecycle_state='active' AND vault_tier='verified' AND project_slug = ?1 AND module = ?2 AND content_hash = ?3
            AND ((?4 = 'worktree' AND memory_scope = 'worktree' AND worktree_id = ?5)
              OR (?4 = 'shared' AND COALESCE(memory_scope, '') IN ('shared', '')))"
     );
@@ -521,12 +526,13 @@ pub(super) fn load_scope_candidates(
     scope: MemoryScope,
     worktree_id: &str,
 ) -> T3Result<Vec<MemoryRecord>> {
+    let source = crate::schema::read_source(conn)?;
     let mut out = Vec::new();
     match scope {
         MemoryScope::Worktree => {
             let sql = format!(
-                "SELECT {MEMORY_SELECT_COLS} FROM memories
-                 WHERE id IN (SELECT id FROM records WHERE lifecycle_state='active' AND vault_tier='verified') AND project_slug = ?1 AND memory_scope = 'worktree' AND worktree_id = ?2
+                "SELECT {MEMORY_SELECT_COLS} FROM {source}
+                 WHERE lifecycle_state='active' AND vault_tier='verified' AND project_slug = ?1 AND memory_scope = 'worktree' AND worktree_id = ?2
                  ORDER BY updated_at DESC, id ASC"
             );
             let mut stmt = conn.prepare_cached(&sql).map_err(sqlite_err)?;
@@ -539,8 +545,8 @@ pub(super) fn load_scope_candidates(
         }
         MemoryScope::Shared => {
             let sql = format!(
-                "SELECT {MEMORY_SELECT_COLS} FROM memories
-                 WHERE id IN (SELECT id FROM records WHERE lifecycle_state='active' AND vault_tier='verified') AND project_slug = ?1
+                "SELECT {MEMORY_SELECT_COLS} FROM {source}
+                 WHERE lifecycle_state='active' AND vault_tier='verified' AND project_slug = ?1
                    AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = '')
                  ORDER BY updated_at DESC, id ASC"
             );
@@ -563,10 +569,11 @@ pub(super) fn load_visible_records_ordered(
     owners: &[String],
     order_by: &str,
 ) -> T3Result<Vec<MemoryRecord>> {
+    let source = crate::schema::read_source(conn)?;
     let visible = Visibility::for_db(conn, false, false)?.clause("");
     let placeholders = vec!["?"; owners.len()].join(",");
     let sql = format!(
-        "SELECT {MEMORY_SELECT_COLS} FROM memories
+        "SELECT {MEMORY_SELECT_COLS} FROM {source}
          WHERE {visible} AND project_slug = ?
            AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = ''
                 OR (memory_scope = 'worktree' AND worktree_id = ?))
@@ -596,10 +603,11 @@ pub(super) fn count_visible_memories(
     worktree_id: &str,
     owners: &[String],
 ) -> T3Result<u64> {
+    let source = crate::schema::read_source(conn)?;
     let visible = Visibility::for_db(conn, false, false)?.clause("");
     let placeholders = vec!["?"; owners.len()].join(",");
     let sql = format!(
-        "SELECT COUNT(*) FROM memories
+        "SELECT COUNT(*) FROM {source}
          WHERE {visible} AND project_slug = ?
            AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = ''
                 OR (memory_scope = 'worktree' AND worktree_id = ?))
@@ -626,11 +634,12 @@ pub(super) fn count_visible_vectors(
     model_id: Option<&str>,
     dim: Option<usize>,
 ) -> T3Result<u64> {
+    let source = crate::schema::read_source(conn)?;
     let placeholders = vec!["?"; owners.len()].join(",");
     let visible = Visibility::for_db(conn, false, false)?.clause("m.");
     let mut sql = format!(
         "SELECT COUNT(*) FROM memory_vectors v
-         JOIN memories m ON m.id = v.id
+         JOIN {source} m ON m.id = v.id
          WHERE {visible} AND m.project_slug = ?
            AND (m.memory_scope = 'shared' OR m.memory_scope IS NULL OR m.memory_scope = ''
                 OR (m.memory_scope = 'worktree' AND m.worktree_id = ?))

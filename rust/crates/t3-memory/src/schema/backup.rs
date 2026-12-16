@@ -83,143 +83,167 @@ impl VaultDb {
             ));
         }
 
-        let (parent_guard, leaf, resolved_dest) = validate_backup_destination(dest_path)?;
-        let before_dev_ino = (parent_guard.dev(), parent_guard.ino());
-        let dest_str = resolved_dest.to_str().ok_or_else(|| {
+        let (receipt, mut guard) = backup_vacuum_into(&self.conn, &self.conn, dest_path)?;
+        guard.disarm();
+        Ok(receipt)
+    }
+}
+
+// Migration holds BEGIN IMMEDIATE on the ledger. VACUUM must run on a
+// separate connection to the same committed snapshot, outside a transaction.
+pub(super) fn backup_vacuum_into(
+    source: &rusqlite::Connection,
+    ledger: &rusqlite::Connection,
+    dest_path: &Path,
+) -> T3Result<(BackupReceipt, PublishedFileGuard)> {
+    let (parent_guard, leaf, resolved_dest) = validate_backup_destination(dest_path)?;
+    let before_dev_ino = (parent_guard.dev(), parent_guard.ino());
+    let dest_str = resolved_dest.to_str().ok_or_else(|| {
+        T3Error::InvalidProjectScope(format!(
+            "backup destination path is not valid UTF-8: {}",
+            resolved_dest.display()
+        ))
+    })?;
+
+    #[cfg(unix)]
+    let (size_bytes, sha256, published_guard) = {
+        let (parent_dirfd, parent_dev, parent_ino) =
+            parent_guard.open_verified_dir(Path::new("."), false)?;
+        if (parent_dev, parent_ino) != before_dev_ino {
+            return Err(T3Error::InvalidProjectScope(format!(
+                "backup parent directory identity drifted under {}",
+                parent_guard.anchor().display()
+            )));
+        }
+
+        let staging = create_private_staging_dir(&parent_guard, &parent_dirfd)?;
+        let staging_file_path = parent_guard
+            .anchor()
+            .join(&staging.dir_name)
+            .join(STAGING_FILE_NAME);
+        let staging_str = staging_file_path.to_str().ok_or_else(|| {
             T3Error::InvalidProjectScope(format!(
-                "backup destination path is not valid UTF-8: {}",
-                resolved_dest.display()
+                "backup staging path is not valid UTF-8: {}",
+                staging_file_path.display()
             ))
         })?;
 
-        #[cfg(unix)]
-        let (size_bytes, sha256, mut published_guard) = {
-            let (parent_dirfd, parent_dev, parent_ino) =
-                parent_guard.open_verified_dir(Path::new("."), false)?;
-            if (parent_dev, parent_ino) != before_dev_ino {
-                return Err(T3Error::InvalidProjectScope(format!(
-                    "backup parent directory identity drifted under {}",
-                    parent_guard.anchor().display()
-                )));
-            }
-
-            let staging = create_private_staging_dir(&parent_guard, &parent_dirfd)?;
-            let staging_file_path = parent_guard
-                .anchor()
-                .join(&staging.dir_name)
-                .join(STAGING_FILE_NAME);
-            let staging_str = staging_file_path.to_str().ok_or_else(|| {
-                T3Error::InvalidProjectScope(format!(
-                    "backup staging path is not valid UTF-8: {}",
-                    staging_file_path.display()
-                ))
-            })?;
-
-            retry_sqlite_busy(|| {
-                self.conn
-                    .execute("VACUUM INTO ?1", params![staging_str])
-                    .map_err(sqlite_err)?;
-                Ok(())
-            })?;
-
-            verify_parent_dir_unchanged(&parent_guard, Path::new("."), before_dev_ino)?;
-            let (_sfd, sdev, sino) =
-                parent_guard.open_verified_dir(Path::new(&staging.dir_name), false)?;
-            if (sdev, sino) != (staging.dir_dev, staging.dir_ino) {
-                return Err(T3Error::InvalidProjectScope(format!(
-                    "backup staging directory identity drifted under {}",
-                    parent_guard.anchor().display()
-                )));
-            }
-
-            let staging_rel = Path::new(&staging.dir_name).join(STAGING_FILE_NAME);
-            let mut staged_file = parent_guard.open_regular_nofollow(&staging_rel)?;
-            staged_file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            staged_file.sync_all()?;
-            let meta = staged_file.metadata()?;
-            let (expected_dev, expected_ino) = (meta.dev(), meta.ino());
-            let (size_bytes, sha256) = hash_file_streaming(&mut staged_file)?;
-            drop(staged_file);
-
-            let c_leaf = unix_sys::c_segment(&leaf)?;
-            unix_sys::linkat_non_overwrite(
-                staging.staging_dirfd.as_fd(),
-                &staging.c_file_name,
-                parent_dirfd.as_fd(),
-                &c_leaf,
-            )?;
-
-            let published_guard = PublishedFileGuard::new(
-                parent_guard,
-                parent_dirfd.try_clone()?,
-                leaf,
-                c_leaf,
-                expected_dev,
-                expected_ino,
-            );
-            drop(staging);
-            unix_sys::fsync_dir_best_effort(parent_dirfd.as_fd());
-            (size_bytes, sha256, published_guard)
-        };
-
-        #[cfg(not(unix))]
-        let (size_bytes, sha256, mut published_guard) = {
-            let staging = create_private_staging_dir_non_unix(parent_guard.anchor())?;
-            let staging_file_path = staging.dir_path.join(STAGING_FILE_NAME);
-            let staging_str = staging_file_path.to_str().ok_or_else(|| {
-                T3Error::InvalidProjectScope(format!(
-                    "backup staging path is not valid UTF-8: {}",
-                    staging_file_path.display()
-                ))
-            })?;
-
-            retry_sqlite_busy(|| {
-                self.conn
-                    .execute("VACUUM INTO ?1", params![staging_str])
-                    .map_err(sqlite_err)?;
-                Ok(())
-            })?;
-
-            let mut staged_file = fs::File::open(&staging_file_path)?;
-            staged_file.sync_all()?;
-            let (size_bytes, sha256) = hash_file_streaming(&mut staged_file)?;
-            drop(staged_file);
-
-            fs::hard_link(&staging_file_path, &resolved_dest)?;
-            let published_guard = PublishedFileGuard::new(parent_guard, leaf);
-            drop(staging);
-            (size_bytes, sha256, published_guard)
-        };
-
-        let size_bytes_i64 = i64::try_from(size_bytes)
-            .map_err(|_| T3Error::Other("backup file size exceeds SQLite INTEGER".to_owned()))?;
-        let id = generate_backup_id();
-        let created_at_ms = now_epoch_ms();
-
         retry_sqlite_busy(|| {
-            run_in_immediate_tx(&self.conn, |conn| {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "INSERT INTO vault_backups(id, created_at_ms, backup_path, size_bytes, sha256)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                    )
-                    .map_err(sqlite_err)?;
-                stmt.execute(params![id, created_at_ms, dest_str, size_bytes_i64, sha256])
-                    .map_err(sqlite_err)?;
-                Ok(())
-            })
+            source
+                .execute("VACUUM INTO ?1", params![staging_str])
+                .map_err(sqlite_err)?;
+            Ok(())
         })?;
 
-        published_guard.disarm();
+        verify_parent_dir_unchanged(&parent_guard, Path::new("."), before_dev_ino)?;
+        let (_sfd, sdev, sino) =
+            parent_guard.open_verified_dir(Path::new(&staging.dir_name), false)?;
+        if (sdev, sino) != (staging.dir_dev, staging.dir_ino) {
+            return Err(T3Error::InvalidProjectScope(format!(
+                "backup staging directory identity drifted under {}",
+                parent_guard.anchor().display()
+            )));
+        }
 
-        Ok(BackupReceipt {
+        let staging_rel = Path::new(&staging.dir_name).join(STAGING_FILE_NAME);
+        let mut staged_file = parent_guard.open_regular_nofollow(&staging_rel)?;
+        staged_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        staged_file.sync_all()?;
+        let meta = staged_file.metadata()?;
+        let (expected_dev, expected_ino) = (meta.dev(), meta.ino());
+        let (size_bytes, sha256) = hash_file_streaming(&mut staged_file)?;
+        drop(staged_file);
+
+        let c_leaf = unix_sys::c_segment(&leaf)?;
+        unix_sys::linkat_non_overwrite(
+            staging.staging_dirfd.as_fd(),
+            &staging.c_file_name,
+            parent_dirfd.as_fd(),
+            &c_leaf,
+        )?;
+
+        let published_guard = PublishedFileGuard::new(
+            parent_guard,
+            parent_dirfd.try_clone()?,
+            leaf,
+            c_leaf,
+            expected_dev,
+            expected_ino,
+        );
+        drop(staging);
+        unix_sys::fsync_dir_best_effort(parent_dirfd.as_fd());
+        (size_bytes, sha256, published_guard)
+    };
+
+    #[cfg(not(unix))]
+    let (size_bytes, sha256, published_guard) = {
+        let staging = create_private_staging_dir_non_unix(parent_guard.anchor())?;
+        let staging_file_path = staging.dir_path.join(STAGING_FILE_NAME);
+        let staging_str = staging_file_path.to_str().ok_or_else(|| {
+            T3Error::InvalidProjectScope(format!(
+                "backup staging path is not valid UTF-8: {}",
+                staging_file_path.display()
+            ))
+        })?;
+
+        retry_sqlite_busy(|| {
+            source
+                .execute("VACUUM INTO ?1", params![staging_str])
+                .map_err(sqlite_err)?;
+            Ok(())
+        })?;
+
+        let mut staged_file = fs::File::open(&staging_file_path)?;
+        staged_file.sync_all()?;
+        let (size_bytes, sha256) = hash_file_streaming(&mut staged_file)?;
+        drop(staged_file);
+
+        fs::hard_link(&staging_file_path, &resolved_dest)?;
+        let published_guard = PublishedFileGuard::new(parent_guard, leaf);
+        drop(staging);
+        (size_bytes, sha256, published_guard)
+    };
+
+    let size_bytes_i64 = i64::try_from(size_bytes)
+        .map_err(|_| T3Error::Other("backup file size exceeds SQLite INTEGER".to_owned()))?;
+    let id = generate_backup_id();
+    let created_at_ms = now_epoch_ms();
+
+    retry_sqlite_busy(|| {
+        run_in_immediate_tx(ledger, |conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "INSERT INTO vault_backups(id, created_at_ms, backup_path, size_bytes, sha256)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(sqlite_err)?;
+            let fields = params![id, created_at_ms, dest_str, size_bytes_i64, sha256];
+            stmt.execute(fields).map_err(sqlite_err)?;
+            let verified: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM vault_backups WHERE id=?1 AND created_at_ms=?2
+                AND backup_path=?3 AND size_bytes=?4 AND sha256=?5)",
+                    fields,
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_err)?;
+            if !verified {
+                return Err(T3Error::Sqlite("backup receipt missing or changed".into()));
+            }
+            Ok(())
+        })
+    })?;
+
+    Ok((
+        BackupReceipt {
             id,
             created_at_ms,
             backup_path: resolved_dest,
             size_bytes,
             sha256,
-        })
-    }
+        },
+        published_guard,
+    ))
 }
 
 fn validate_backup_destination(dest_path: &Path) -> T3Result<(SafePathGuard, OsString, PathBuf)> {
@@ -413,7 +437,7 @@ fn create_private_staging_dir_non_unix(parent: &Path) -> T3Result<NonUnixStaging
 /// `Drop` verifies via the pinned parent `dirfd` (`O_NOFOLLOW` + `fstat`) that
 /// the published path still refers to the exact `(dev, ino)` created by this
 /// backup before calling `unlinkat`, ensuring external files are never deleted.
-struct PublishedFileGuard {
+pub(super) struct PublishedFileGuard {
     parent_guard: SafePathGuard,
     #[cfg(unix)]
     parent_dirfd: OwnedFd,
@@ -457,7 +481,7 @@ impl PublishedFileGuard {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(super) fn disarm(&mut self) {
         self.armed = false;
     }
 }

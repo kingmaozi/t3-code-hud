@@ -307,7 +307,7 @@ fn candidate_review_approve_reject_and_deterministic_audit_without_llm() -> Test
 }
 
 #[test]
-fn legacy_rows_migrate_once_and_mirror_external_writes_in_the_same_transaction() -> TestResult {
+fn legacy_rows_migrate_once_and_reject_external_writes() -> TestResult {
     let e = TestEnv::new("legacy-v2");
     let root = e.primary_repo.canonicalize()?;
     let path = e.vault_dir.join("index.sqlite");
@@ -336,19 +336,21 @@ fn legacy_rows_migrate_once_and_mirror_external_writes_in_the_same_transaction()
     drop(v);
     let v = MemoryVault::open_offline(&e.vault_dir)?;
     assert_eq!(revisions()?, n);
-    conn.execute_batch(
-        "BEGIN IMMEDIATE; UPDATE memories SET content='Changed' WHERE id='example';",
-    )?;
+    for sql in [
+        "UPDATE memories SET content='Changed' WHERE id='example'",
+        "DELETE FROM memories",
+        "INSERT INTO memories(id) VALUES('invalid')",
+    ] {
+        assert!(conn.execute(sql, []).is_err());
+    }
     assert_eq!(
         conn.query_row(
             "SELECT statement FROM records WHERE id='example'",
             [],
             |r| r.get::<_, String>(0)
         )?,
-        "Changed"
+        "Before"
     );
-    assert_eq!(revisions()?, n + 1);
-    conn.execute_batch("ROLLBACK;")?;
     assert_eq!(revisions()?, n);
     assert_eq!(v.search(&list(&root))?.items[0].content, "Before");
     Ok(())
@@ -513,25 +515,12 @@ fn m0_delete_protects_pinned_and_core() -> TestResult {
 }
 
 #[test]
-fn m0_legacy_mirror_includes_version_timestamp_and_absolute_windows_paths() -> TestResult {
-    let e = TestEnv::new("mirror-version");
-    let v = MemoryVault::open_offline(&e.vault_dir)?;
-    put(&v, &e.primary_repo, "source", "core", json!({}))?;
-    let db = v.lock_db()?;
-    let c = db.conn();
-    c.execute("UPDATE memories SET version=8 WHERE id='source'", [])?;
-    c.execute(
-        "UPDATE memories SET updated_at='later' WHERE id='source'",
-        [],
-    )?;
-    assert_eq!(
-        c.query_row(
-            "SELECT version,updated_at FROM records WHERE id='source'",
-            [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        )?,
-        (8, "later".into())
-    );
+fn v3_preserves_version_timestamp_and_filters_absolute_windows_paths() -> TestResult {
+    let e = TestEnv::new("migration-paths");
+    let db_path = e.vault_dir.join("index.sqlite");
+    let c = Connection::open(&db_path)?;
+    c.execute_batch(include_str!("../schema/legacy_fixture.sql"))?;
+    let mut cases = Vec::new();
     for (path, allowed) in [
         (r"C:\work\repo", true),
         ("d:/repo", true),
@@ -546,19 +535,14 @@ fn m0_legacy_mirror_includes_version_timestamp_and_absolute_windows_paths() -> T
         ("repo", false),
         ("1:/repo", false),
     ] {
-        c.execute(
-            "UPDATE memories SET project_root=?1 WHERE id='source'",
-            [path],
-        )?;
-        assert_eq!(
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM legacy_engineering WHERE id='source')",
-                [],
-                |r| r.get::<_, bool>(0)
-            )?,
-            allowed,
-            "{path}"
-        );
+        let id = format!("path{}", cases.len());
+        c.execute("INSERT INTO memories(id,project_slug,project_root,module,kind,title,content,agent,tags_json,content_hash,created_at,updated_at,version)
+            VALUES(?1,?1,?2,'constraints','fact','Title','Body','user','[]','hash','t','later',8)",[id.as_str(),path])?;
+        cases.push((id, path, allowed));
+    }
+    let _db = VaultDb::open(&db_path)?;
+    for (id, path, allowed) in cases {
+        assert_eq!(c.query_row("SELECT EXISTS(SELECT 1 FROM records WHERE id=?1 AND version=8 AND updated_at='later')",[id],|r|r.get::<_,bool>(0))?,allowed,"{path}");
     }
     Ok(())
 }
@@ -570,14 +554,15 @@ fn m0_v1_upgrade_preserves_history_and_backfills_windows_once() -> TestResult {
     put(&v, &e.primary_repo, "existing", "core", json!({}))?;
     let db = v.lock_db()?;
     let c = db.conn();
-    c.execute_batch("DROP TRIGGER mirror_insert;
-        DROP TRIGGER mirror_update;
+    c.execute_batch("CREATE TABLE original AS SELECT * FROM memories;
+        DROP VIEW memories;
+        ALTER TABLE original RENAME TO memories;
+        DROP TRIGGER record_vector_move;
         CREATE TRIGGER mirror_update AFTER UPDATE OF content ON memories BEGIN SELECT 1; END;
-        DROP VIEW legacy_engineering;
         CREATE VIEW legacy_engineering AS SELECT * FROM memories WHERE substr(project_root,1,1)='/';
         UPDATE meta SET value='1' WHERE key='engineering_version';
-        INSERT INTO memories(id,project_slug,project_root,module,kind,title,content,agent,tags_json,content_hash,created_at,updated_at)
-        VALUES('win','windows','D:/src','pitfalls','pitfall','Title','Windows text','user','[]','legacy','t','t');")?;
+        INSERT INTO memories(id,project_slug,project_root,module,kind,title,content,agent,tags_json,content_hash,created_at,updated_at,version,hit_count,history_json,memory_scope,worktree_id,branch_name)
+        VALUES('win','windows','D:/src','pitfalls','pitfall','Title','Windows text','user','[]','legacy','t','t',1,0,'[]','shared','','');")?;
     drop(db);
     drop(v);
     for _ in 0..2 {
@@ -594,13 +579,15 @@ fn m0_v1_upgrade_preserves_history_and_backfills_windows_once() -> TestResult {
             })?,
             t3_core::sha256_hex(b"Windows text")
         );
-        c.execute_batch("BEGIN IMMEDIATE; UPDATE memories SET version=19 WHERE id='win';")?;
+        assert!(
+            c.execute("UPDATE memories SET version=19 WHERE id='win'", [])
+                .is_err()
+        );
         assert_eq!(
             c.query_row("SELECT version FROM records WHERE id='win'", [], |r| r
                 .get::<_, i64>(0))?,
-            19
+            1
         );
-        c.execute_batch("ROLLBACK")?;
     }
     Ok(())
 }
@@ -685,5 +672,157 @@ fn m0_supersession_redirect_is_part_of_the_same_save() -> TestResult {
     assert!(c.query_row("SELECT EXISTS(SELECT 1 FROM records old JOIN records replacement ON replacement.id=old.redirect_to
         JOIN operations o ON o.op_id=replacement.current_rev_id WHERE old.id='past' AND old.lifecycle_state='superseded'
         AND replacement.id='current' AND json_extract(o.result_json,'$.supersedesId')=old.id)", [], |r|r.get::<_,bool>(0))?);
+    Ok(())
+}
+
+fn seed_v2(e: &TestEnv) -> TestResult {
+    let root = e.primary_repo.canonicalize()?;
+    let dir = project_dir_for(&e.vault_dir, "my-app");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("_meta.json"),
+        json!({"projectRoot":root}).to_string(),
+    )?;
+    let c = Connection::open(e.vault_dir.join("index.sqlite"))?;
+    c.execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        INSERT INTO meta VALUES('engineering_version','2');",
+    )?;
+    c.execute_batch(include_str!("../schema/legacy_fixture.sql"))?;
+    c.execute_batch(include_str!("../schema/legacy_records_fixture.sql"))?;
+    c.execute_batch(
+        "CREATE TABLE edges(src_id TEXT,dst_id TEXT,rel_type TEXT,valid_from TEXT,
+        valid_until TEXT,PRIMARY KEY(src_id,dst_id,rel_type)) STRICT;",
+    )?;
+    c.execute("INSERT INTO memories(id,project_slug,project_root,module,kind,title,content,agent,tags_json,content_hash,created_at,updated_at)
+        VALUES ('rule','my-app',?1,'constraints','fact','Rule','Original rule','user','[]','a','t','t'),
+               ('pending','my-app',?1,'constraints','fact','Pending','Review this','user','[]','b','t','t')",
+        [root.to_string_lossy()])?;
+    c.execute_batch("INSERT INTO scopes(scope_key,project_slug,canonical_root,updated_at)
+        SELECT 'my-app::shared',project_slug,project_root,updated_at FROM memories WHERE id='rule';
+        INSERT INTO records(id,scope_key,record_type,title,statement,raw_hash,norm_hash,current_rev_id,created_at,updated_at,vault_tier)
+        SELECT id,'my-app::shared','contract',title,content,content_hash,content_hash,'rev_'||id,created_at,updated_at,
+            CASE id WHEN 'rule' THEN 'verified' ELSE 'candidate' END FROM memories;")?;
+    Ok(())
+}
+
+#[test]
+fn v2_readonly_export_and_candidate_list_without_deleted_column() -> TestResult {
+    let e = TestEnv::new("v2-readonly");
+    seed_v2(&e)?;
+    let v = MemoryVault::open_readonly_offline(&e.vault_dir)?;
+    let req = serde_json::from_value(json!({"projectRoot":e.primary_repo,"subsystem":"core"}))?;
+    let report = v.export_spec(&req)?;
+    assert_eq!(report["records"][0]["id"], "rule");
+    assert_eq!(report["records"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        review(&v, &e.primary_repo, "list", None)?["items"][0]["id"],
+        "pending"
+    );
+    let db = v.lock_db()?;
+    assert_eq!(
+        crate::schema::get_meta(db.conn(), "engineering_version")?.as_deref(),
+        Some("2")
+    );
+    assert!(!db.conn().column_exists(None, "records", "deleted")?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_mixed_aliases_support_save_rollback_and_promote() -> TestResult {
+    let e = TestEnv::new("v2-alias");
+    seed_v2(&e)?;
+    let root = e.primary_repo.canonicalize()?;
+    let alias = e.root.join("alias");
+    std::os::unix::fs::symlink(&root, &alias)?;
+    let c = Connection::open(e.vault_dir.join("index.sqlite"))?;
+    c.execute(
+        "UPDATE memories SET project_root=?1 WHERE id='rule'",
+        [alias.to_string_lossy()],
+    )?;
+    c.execute(
+        "UPDATE scopes SET canonical_root=?1",
+        [format!("{}/", alias.display())],
+    )?;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    let scope_root = || {
+        c.query_row(
+            "SELECT canonical_root FROM scopes WHERE scope_key='my-app::shared'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+    };
+    assert_eq!(scope_root()?, root.to_string_lossy());
+    let mut edit = base_save(&root, "Rule", "Revised rule");
+    edit.id = Some("rule".into());
+    assert_eq!(required_item(v.save(&edit)?.item)?.version, 2);
+    let restored = v.rollback(&tests_harness::rollback_to_first(&e, "rule"))?;
+    assert_eq!(required_item(restored.item)?.content, "Original rule");
+    let mut private = base_save(&e.worktree_a, "Private rule", "Private evidence");
+    private.scope = Some(MemoryScope::Worktree);
+    let id = required_item(v.save(&private)?.item)?.id;
+    let promoted = v.promote_worktree_memory(&PromoteRequest {
+        project_root: private.project_root,
+        project_slug: None,
+        id,
+    })?;
+    assert!(promoted.ok && promoted.promoted);
+    assert_eq!(required_item(promoted.item)?.scope, MemoryScope::Shared);
+    Ok(())
+}
+
+#[test]
+fn v2_existing_scope_alias_is_repaired_but_different_owner_is_rejected() -> TestResult {
+    let e = TestEnv::new("v2-existing-scope");
+    seed_v2(&e)?;
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    let root = e.primary_repo.canonicalize()?;
+    let row = required_item(v.search(&list(&root))?.items.pop())?;
+    let db = v.lock_db()?;
+    let c = db.conn();
+    c.execute(
+        "UPDATE scopes SET canonical_root=?1",
+        [format!("{}/", root.display())],
+    )?;
+    crate::schema::ensure_scope(c, &row)?;
+    assert_eq!(
+        c.query_row("SELECT canonical_root FROM scopes", [], |r| r
+            .get::<_, String>(0))?,
+        root.to_string_lossy()
+    );
+    let other = e.root.join("other");
+    fs::create_dir(&other)?;
+    c.execute(
+        "UPDATE scopes SET canonical_root=?1",
+        [other.to_string_lossy()],
+    )?;
+    assert!(matches!(
+        crate::schema::ensure_scope(c, &row),
+        Err(T3Error::InvalidProjectScope(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn v2_same_slug_different_directories_aborts_migration() -> TestResult {
+    let e = TestEnv::new("v2-conflict");
+    seed_v2(&e)?;
+    let c = Connection::open(e.vault_dir.join("index.sqlite"))?;
+    let other = e.root.join("other");
+    fs::create_dir(&other)?;
+    c.execute(
+        "UPDATE memories SET project_root=?1 WHERE id='pending'",
+        [other.to_string_lossy()],
+    )?;
+    let err = MemoryVault::open_offline(&e.vault_dir)
+        .err()
+        .ok_or("conflicting owners merged")?;
+    assert!(err.to_string().contains("record mismatch"), "{err}");
+    assert_eq!(
+        crate::schema::get_meta(&c, "engineering_version")?.as_deref(),
+        Some("2")
+    );
+    assert!(!c.column_exists(None, "records", "deleted")?);
     Ok(())
 }

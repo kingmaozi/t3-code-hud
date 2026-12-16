@@ -138,6 +138,7 @@ pub(super) fn project_references(
     bound: &BoundProject,
     visible: &[MemoryRecord],
 ) -> T3Result<HashSet<String>> {
+    let source = crate::schema::read_source(conn)?;
     let mut refs = referenced_memory_ids_from_records(visible);
     if crate::schema::engineering::available(conn)? {
         // Never merge away an explicit dependency or its source.
@@ -157,9 +158,9 @@ pub(super) fn project_references(
         return Ok(refs);
     }
     let mut stmt = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "WITH RECURSIVE other AS (
-            SELECT project_root, title, content, supersedes_id FROM memories
+            SELECT project_root, title, content, supersedes_id FROM {source}
             WHERE project_slug = ?1 AND memory_scope = 'worktree' AND worktree_id <> ?2
         ), links(root, tail, after_open) AS (
             SELECT project_root, title || char(10) || content, 0 FROM other
@@ -172,8 +173,8 @@ pub(super) fn project_references(
         )
         SELECT root, target FROM targets
         WHERE NOT instr(target, '[') AND NOT instr(target, ']') AND NOT instr(target, char(10))
-        UNION SELECT project_root, supersedes_id FROM other WHERE supersedes_id IS NOT NULL",
-        )
+        UNION SELECT project_root, supersedes_id FROM other WHERE supersedes_id IS NOT NULL"
+        ))
         .map_err(sqlite_err)?;
     let mut rows = stmt
         .query(params![bound.slug, bound.worktree_id])
@@ -327,13 +328,14 @@ pub(super) fn assert_project_rows_bound(
     worktree_id: &str,
     expected_canonical: &Path,
 ) -> T3Result<Vec<String>> {
+    let source = crate::schema::read_source(conn)?;
     let mut stmt = conn
-        .prepare_cached(
-            "SELECT DISTINCT project_root FROM memories
+        .prepare_cached(&format!(
+            "SELECT DISTINCT project_root FROM {source}
              WHERE project_slug = ?1
                AND (memory_scope = 'shared' OR memory_scope IS NULL OR memory_scope = ''
-                    OR (memory_scope = 'worktree' AND worktree_id = ?2))",
-        )
+                    OR (memory_scope = 'worktree' AND worktree_id = ?2))"
+        ))
         .map_err(sqlite_err)?;
     let rows = stmt
         .query_map(params![slug, worktree_id], |r| {

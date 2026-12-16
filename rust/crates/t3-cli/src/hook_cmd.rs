@@ -1006,7 +1006,7 @@ mod tests {
         // Backdate all SQLite timestamps to 1 day ago, while rewriting project Markdown now.
         let conn = Connection::open(db_vault.join("index.sqlite"))?;
         conn.execute(
-            "UPDATE memories SET created_at = '2020-01-01T00:00:00.000Z', updated_at = '2020-01-01T00:00:00.000Z'",
+            "UPDATE records SET created_at = '2020-01-01T00:00:00.000Z', updated_at = '2020-01-01T00:00:00.000Z'",
             [],
         )?;
         drop(conn);

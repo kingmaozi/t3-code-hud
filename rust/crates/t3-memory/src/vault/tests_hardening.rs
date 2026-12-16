@@ -39,7 +39,7 @@ fn save_rejects_secret_branch_names_from_the_request_git_and_existing_record() -
     fs::write(&head_path, "ref: refs/heads/main\n")?;
     let saved = required_item(vault.save(&request)?.item)?;
     conn.execute(
-        "UPDATE memories SET branch_name = ?1 WHERE id = ?2",
+        "UPDATE records SET branch_name = ?1 WHERE id = ?2",
         params![openai, saved.id],
     )?;
     fs::write(head_path, "ref: refs/tags/fixture\n")?;
@@ -83,7 +83,7 @@ fn rollback_rejects_legacy_secret_branches_on_the_record_and_its_history() -> Te
     let conn = Connection::open(env.vault_dir.join("index.sqlite"))?;
     let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
     conn.execute(
-        "UPDATE memories SET branch_name = ?1 WHERE id = ?2",
+        "UPDATE records SET branch_name = ?1 WHERE id = ?2",
         params![secret, original.id],
     )?;
     assert!(matches!(
@@ -91,7 +91,7 @@ fn rollback_rejects_legacy_secret_branches_on_the_record_and_its_history() -> Te
         Err(T3Error::SecretDetected { .. })
     ));
     conn.execute(
-        "UPDATE memories SET branch_name = 'main', history_json = json_set(history_json, '$[0].branch_name', ?1)
+        "UPDATE records SET branch_name = 'main', history_json = json_set(history_json, '$[0].branch_name', ?1)
          WHERE id = ?2",
         params![secret, original.id],
     )?;

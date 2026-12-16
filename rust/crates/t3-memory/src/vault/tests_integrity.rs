@@ -140,7 +140,7 @@ fn oversize_projection_reopens_and_failed_project_does_not_block_recovery() -> T
         let db = vault.lock_db()?;
         // Avoid executing any external model, even for this large fixture.
         db.conn().execute(
-            "UPDATE memories SET content = ?1 WHERE id = ?2",
+            "UPDATE records SET statement = ?1 WHERE id = ?2",
             rusqlite::params!["x".repeat(16 * 1024 * 1024), seed.id],
         )?;
         put_meta(db.conn(), &bad_key, "{")?;
@@ -345,7 +345,7 @@ fn private_links_in_another_checkout_protect_shared_targets_without_disclosure()
         assert!(vault.save(&b)?.ok);
         if link == "supersedes" {
             vault.lock_db()?.conn().execute(
-                "UPDATE memories SET supersedes_id='mem_other' WHERE id='mem_private'",
+                "UPDATE records SET supersedes_id='mem_other' WHERE id='mem_private'",
                 [],
             )?;
         }
@@ -510,7 +510,7 @@ fn deferred_commit_failure_rolls_back_delete_and_releases_connection() -> TestRe
     vault.lock_db()?.conn().execute_batch(
         "CREATE TABLE parent (id INTEGER PRIMARY KEY) STRICT;
          CREATE TABLE child (id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED) STRICT;
-         CREATE TRIGGER fail_commit AFTER DELETE ON memories BEGIN INSERT INTO child VALUES (1); END;"
+         CREATE TRIGGER fail_commit AFTER UPDATE OF deleted ON records WHEN NEW.deleted=1 BEGIN INSERT INTO child VALUES (1); END;"
     )?;
     let req = DeleteRequest {
         id: row.id,

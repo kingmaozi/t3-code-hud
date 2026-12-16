@@ -1,0 +1,14 @@
+DROP TRIGGER IF EXISTS mirror_insert;
+DROP TRIGGER IF EXISTS mirror_update;
+DROP TRIGGER IF EXISTS retire_legacy;
+DROP TRIGGER IF EXISTS vector_gen_insert;
+DROP TRIGGER IF EXISTS vector_gen_update;
+DROP TRIGGER IF EXISTS vector_gen_delete;
+DROP TRIGGER IF EXISTS vector_gen_remove_owner;
+DROP TRIGGER IF EXISTS vector_gen_move_owner;
+DROP TRIGGER IF EXISTS scope_vector_add;
+DROP TRIGGER IF EXISTS scope_vector_change;
+DROP TRIGGER IF EXISTS scope_vector_remove;
+DROP TRIGGER IF EXISTS snapshot_create;
+DROP TRIGGER IF EXISTS snapshot_change;
+DROP VIEW IF EXISTS legacy_engineering;

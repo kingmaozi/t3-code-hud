@@ -5,7 +5,6 @@ use super::*;
 use crate::markdown::module_file_for;
 use crate::schema::{delete_record_by_id, get_meta, upsert_record};
 use crate::time::now_iso;
-use rusqlite::params;
 use t3_core::FlockGuard;
 use t3_protocol::memory::{
     DeleteRequest, MemoryModule, MemoryScope, RollbackRequest, ScopeFilter, SearchRequest,
@@ -57,26 +56,19 @@ fn p1_3_verified_identity_entries_work_and_detect_directory_swap_drift() {
 #[test]
 fn p1_5_id_mutations_reject_global_rows_in_sql_and_logic() {
     let env = TestEnv::new("p1-5-global");
-    let vault = MemoryVault::open_offline(&env.vault_dir).unwrap();
-
-    // Seed one valid project record first so project exists.
-    let valid = vault
-        .save(&base_save(&env.primary_repo, "Valid", "Valid content"))
-        .unwrap()
-        .item
+    let raw = Connection::open(env.vault_dir.join("index.sqlite")).unwrap();
+    raw.execute_batch(include_str!("../schema/legacy_fixture.sql"))
         .unwrap();
-
-    // Manually inject a forbidden global row into SQLite.
-    {
-        let db = vault.lock_db().unwrap();
-        db.conn()
-            .execute(
-                "INSERT INTO memories(id, project_slug, project_root, module, kind, title, content, agent, tags_json, content_hash, created_at, updated_at, memory_scope, worktree_id)
-                 VALUES ('mem_global_forbidden', ?1, ?2, 'constraints', 'constraint', 'G', 'Secret global', 'user', '[]', 'hg', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'global', '')",
-                params![valid.project_slug, valid.project_root],
-            )
-            .unwrap();
-    }
+    raw.execute("INSERT INTO memories(id,project_slug,project_root,module,kind,title,content,agent,tags_json,content_hash,created_at,updated_at,memory_scope)
+        VALUES('mem_global_forbidden','my-app',?1,'constraints','constraint','G','Secret global','user','[]','hg','t','t','global')",
+        [env.primary_repo.to_string_lossy()]).unwrap();
+    let vault = MemoryVault::open_offline(&env.vault_dir).unwrap();
+    assert!(
+        vault
+            .save(&base_save(&env.primary_repo, "Valid", "Valid content"))
+            .unwrap()
+            .ok
+    );
 
     // save by id targeting global row MUST fail.
     let mut edit_global = base_save(&env.primary_repo, "Hijack", "Hijack global");

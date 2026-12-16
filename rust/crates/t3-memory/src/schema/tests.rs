@@ -1,3 +1,5 @@
+#[path = "migration_tests.rs"]
+mod migration_tests;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -33,6 +35,35 @@ fn opens_wal_mode_creates_all_tables_and_composite_indexes() {
     let db_path = dir.0.join("index.sqlite");
     let db = VaultDb::open(&db_path).unwrap();
 
+    assert_eq!(
+        get_meta(db.conn(), "engineering_version")
+            .unwrap()
+            .as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        db.conn()
+            .query_row(
+                "SELECT type FROM sqlite_schema WHERE name='memories'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "view"
+    );
+    assert!(
+        !db.conn()
+            .table_exists(None, "memories_pre_records")
+            .unwrap()
+    );
+    assert_eq!(
+        db.conn()
+            .query_row("SELECT count(*) FROM vault_backups", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+
     let mode: String = db
         .conn()
         .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
@@ -47,8 +78,8 @@ fn opens_wal_mode_creates_all_tables_and_composite_indexes() {
 
     for expected_idx in [
         "idx_memory_vectors_model_dim",
-        "idx_memories_slug_scope_wt_updated",
-        "idx_memories_slug_mod_scope_wt",
+        "records_updated",
+        "records_module",
     ] {
         let idx: Option<String> = db
             .conn()
@@ -140,7 +171,7 @@ fn explain_query_plan_verifies_no_table_scans_for_fts_delete_worktree_list_and_m
     let db = VaultDb::open(dir.0.join("index.sqlite")).unwrap();
 
     // 1. FTS map lookup + FTS delete by rowid:
-    //    - memories_fts_map lookup uses PK index (no SCAN memories_fts_map).
+    //    - memories_fts_map lookup uses PK index (no table scans_fts_map).
     //    - FTS5 rowid delete uses `VIRTUAL TABLE INDEX 0:=` (exact rowid seek),
     //      NOT `VIRTUAL TABLE INDEX 0:` (full virtual table scan like `WHERE id = ?`).
     let fts_map_plan = explain_plan(
@@ -169,7 +200,7 @@ fn explain_query_plan_verifies_no_table_scans_for_fts_delete_worktree_list_and_m
         "expected unindexed id delete to lack rowid seek: {bad_fts_plan:?}"
     );
 
-    // 2. Worktree-filtered list query: uses idx_memories_slug_scope_wt_updated, no SCAN memories.
+    // 2. Worktree-filtered list query: uses records_updated, no table scans.
     let wt_list_plan = explain_plan(
         db.conn(),
         "SELECT id FROM memories
@@ -178,17 +209,17 @@ fn explain_query_plan_verifies_no_table_scans_for_fts_delete_worktree_list_and_m
          LIMIT 50",
     );
     assert!(
-        wt_list_plan.iter().all(|l| !l.contains("SCAN memories")),
+        wt_list_plan
+            .iter()
+            .all(|l| !l.contains("SCAN r") && !l.contains("SCAN s")),
         "unexpected scan in wt_list_plan: {wt_list_plan:?}"
     );
     assert!(
-        wt_list_plan
-            .iter()
-            .any(|l| l.contains("idx_memories_slug_scope_wt_updated")),
+        wt_list_plan.iter().any(|l| l.contains("records_updated")),
         "expected composite worktree index in wt_list_plan: {wt_list_plan:?}"
     );
 
-    // 3. Module Markdown export query: uses idx_memories_slug_mod_scope_wt, no SCAN memories.
+    // 3. Module Markdown export query: uses records_module, no table scans.
     let mod_export_plan = explain_plan(
         db.conn(),
         "SELECT id FROM memories
@@ -197,13 +228,13 @@ fn explain_query_plan_verifies_no_table_scans_for_fts_delete_worktree_list_and_m
          ORDER BY updated_at DESC, id ASC",
     );
     assert!(
-        mod_export_plan.iter().all(|l| !l.contains("SCAN memories")),
+        mod_export_plan
+            .iter()
+            .all(|l| !l.contains("SCAN r") && !l.contains("SCAN s")),
         "unexpected scan in mod_export_plan: {mod_export_plan:?}"
     );
     assert!(
-        mod_export_plan
-            .iter()
-            .any(|l| l.contains("idx_memories_slug_mod_scope_wt")),
+        mod_export_plan.iter().any(|l| l.contains("records_module")),
         "expected composite module index in mod_export_plan: {mod_export_plan:?}"
     );
 }
@@ -211,11 +242,14 @@ fn explain_query_plan_verifies_no_table_scans_for_fts_delete_worktree_list_and_m
 #[test]
 fn rejects_global_scope_and_unknown_scope_in_decoder_vectors_and_batched_ids() {
     let dir = TestDir::new("global-reject");
-    let db = VaultDb::open(dir.0.join("index.sqlite")).unwrap();
+    let path = dir.0.join("index.sqlite");
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(SCHEMA_BASE_SQL).unwrap();
+    raw.execute_batch(include_str!("legacy_fixture.sql"))
+        .unwrap();
 
     // Directly insert forbidden global and unknown-scope rows + vectors into SQLite.
-    db.conn()
-        .execute_batch(
+    raw.execute_batch(
             "
             INSERT INTO memories(id, project_slug, project_root, module, kind, title, content, agent, tags_json, content_hash, created_at, updated_at, memory_scope, worktree_id)
             VALUES
@@ -234,11 +268,18 @@ fn rejects_global_scope_and_unknown_scope_in_decoder_vectors_and_batched_ids() {
         )
         .unwrap();
 
+    let db = VaultDb::open(&path).unwrap();
+    assert_eq!(
+        get_meta(db.conn(), "legacy_unmigrated_count")
+            .unwrap()
+            .as_deref(),
+        Some("3")
+    );
     // Decoder strictly rejects global and unknown scopes.
     assert!(parse_scope_strict(Some("global")).is_err());
     assert!(parse_scope_strict(Some("_global")).is_err());
     assert!(parse_scope_strict(Some("weird_scope")).is_err());
-    let raw_sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories WHERE id = ?1");
+    let raw_sql = format!("SELECT {MEMORY_SELECT_COLS} FROM memories_pre_records WHERE id = ?1");
     assert!(
         db.conn()
             .query_row(&raw_sql, params!["mem_g2"], row_to_record)
@@ -323,17 +364,20 @@ fn rejects_symlink_parent_db_and_sidecars_on_open_and_open_readonly() {
 #[test]
 fn preserves_unknown_history_fields_losslessly_across_upsert() {
     let dir = TestDir::new("lossless-history");
-    let db = VaultDb::open(dir.0.join("index.sqlite")).unwrap();
+    let path = dir.0.join("index.sqlite");
+    let raw = Connection::open(&path).unwrap();
+    raw.execute_batch(include_str!("legacy_fixture.sql"))
+        .unwrap();
 
     let legacy_hist = r#"[{"version":1,"title":"Old","content":"Body","updatedAt":"2026-01-01T00:00:00Z","agent":"user","customMeta":{"authorNote":"keep-me"}}]"#;
-    db.conn()
-        .execute(
+    raw.execute(
             "INSERT INTO memories(id, project_slug, project_root, module, kind, title, content, agent, tags_json, content_hash, created_at, updated_at, version, history_json, memory_scope, worktree_id)
              VALUES ('mem_hist1', 'proj', '/repo', 'constraints', 'constraint', 'Now', 'Now body', 'user', '[]', 'h1', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', 2, ?1, 'shared', '')",
             params![legacy_hist],
         )
         .unwrap();
 
+    let db = VaultDb::open(&path).unwrap();
     let mut rec = get_record_by_id(db.conn(), "mem_hist1").unwrap().unwrap();
     assert_eq!(rec.history.len(), 1);
     let original_rev_id = rec.history[0].revision_id.clone();
