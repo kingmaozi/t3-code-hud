@@ -449,6 +449,7 @@ export type ThreadDrawerInstaller = (
 ) => void;
 
 export interface SidecarHubApi {
+  promptPlan?: (threadId: string) => NormalizedBoardStep[];
   readonly installThreadDrawer: ThreadDrawerInstaller | null;
   readonly options: MountSidecarOptions;
   readonly pluginHost: HubPluginHost;

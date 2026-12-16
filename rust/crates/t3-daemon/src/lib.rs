@@ -6,6 +6,7 @@ pub mod auth;
 pub mod context;
 pub mod daemon;
 pub mod http_server;
+mod prompt_suggest;
 pub mod router;
 pub mod uds_server;
 pub mod updater_runtime;

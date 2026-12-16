@@ -572,6 +572,11 @@ window.__t3MountSidecarHub = function mountSidecarHub(opts: MountSidecarOptions 
   }
 
   const api: SidecarHubApi = {
+    promptPlan: threadId => {
+      if (disposed || popoutRouter || state.threadId !== threadId || planBoardMod.boardProblem() || planBoardMod.boardMismatch()) return [];
+      const board = planBoardMod.boardData();
+      return board.threadId && board.threadId !== threadId ? [] : board.steps;
+    },
     installThreadDrawer: popoutRouter ? null : installT3Drawer,
     options: opts,
     pluginHost,

@@ -1285,6 +1285,93 @@ mod tests {
     }
 
     #[test]
+    fn prompt_suggest_pending_gateway_does_not_block_other_rpc()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::BufRead;
+        let dir = TestDir::new("prompt-concurrency")?;
+        let gateway = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", gateway.local_addr()?);
+        fs::create_dir(dir.0.join(".claude"))?;
+        fs::write(
+            dir.0.join(".claude/settings.json"),
+            json!({"env":{"ANTHROPIC_BASE_URL":url}}).to_string(),
+        )?;
+        let token = "p".repeat(64);
+        let server = HttpServerHandle::start(
+            0,
+            token.clone(),
+            Arc::new(RwLock::new(OriginPolicy::new(None, None))),
+            make_test_router(&dir.0)?,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let request = |body: Value| {
+            let payload = body.to_string();
+            format!(
+                "POST /hub-rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nX-T3-Hud-Token: {token}\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            )
+        };
+        let predict = request(json!({"action":"promptSuggestion:predict","payload":{
+            "threadId":"test","runId":"r","messages":[{"role":"user","text":"fixture"}]
+        }}));
+        let mut client = TcpStream::connect(server.local_addr())?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        client.write_all(predict.as_bytes())?;
+        gateway.set_nonblocking(true)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut pending = loop {
+            match gateway.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        pending.set_nonblocking(false)?;
+        pending.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reader = io::BufReader::new(&pending);
+        let mut size = 0;
+        for header in reader.by_ref().lines() {
+            let header = header?;
+            if header.is_empty() {
+                break;
+            }
+            if let Some(length) = header.strip_prefix("Content-Length: ") {
+                size = length.parse().unwrap_or_default();
+            }
+        }
+        assert!(size > 0);
+        reader.read_exact(&mut vec![0; size])?;
+        let (status, response) = send_raw_and_read(
+            server.local_addr(),
+            &request(json!({"action":"promptSuggestion:config:get"})),
+            false,
+        )?;
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&response)?["ok"], true);
+        let body = json!({"content":[{"type":"thinking","text":"ignore"},{"type":"text","text":"- Continue the test"}]}).to_string();
+        write!(
+            pending,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut response = String::new();
+        client.read_to_string(&mut response)?;
+        server.shutdown();
+        let result = response
+            .split_once("\r\n\r\n")
+            .map(|(_, s)| s)
+            .unwrap_or_default();
+        assert_eq!(
+            serde_json::from_str::<Value>(result)?["suggestion"],
+            "Continue the test"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn auth_rejects_before_reading_hanging_or_huge_body() -> T3Result<()> {
         let dir = TestDir::new("preauth")?;
         let router = make_test_router(&dir.0)?;

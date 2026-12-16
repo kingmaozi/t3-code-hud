@@ -518,7 +518,7 @@ export function buildProjectionPayload(
   };
 }
 
-export function readFiberThreadProjection(expectedThreadId?: string): ProjectionPayload | null {
+export function readFiberThreadProjection(expectedThreadId?: string, inspect?: (projection: Rec, state: Rec) => void): ProjectionPayload | null {
   const route = (expectedThreadId || "").split(/[?#]/, 1)[0] || "";
   const parts = route.split("/").filter(Boolean);
   const scoped = parts[0] === "_t3_env_";
@@ -655,7 +655,13 @@ export function readFiberThreadProjection(expectedThreadId?: string): Projection
   }
 
   if (matchedSt) {
-    return buildProjectionPayload(withFiberItems(matchedSt.projection as Rec, matchedItems), environment || matchedSt.environmentId, uhProps);
+    const projection = withFiberItems(matchedSt.projection as Rec, matchedItems);
+    // The prompt reader needs the original messages only locally, never on telemetry payloads.
+    if (inspect) {
+      inspect(projection, matchedSt);
+      return null;
+    }
+    return buildProjectionPayload(projection, environment || matchedSt.environmentId, uhProps);
   }
   if (!expectedThreadId && fallbackSt) {
     return buildProjectionPayload(withFiberItems(fallbackSt.projection as Rec, fallbackItems), fallbackSt.environmentId, uhProps);

@@ -21,4 +21,5 @@ import "./quota-popover";
 import "./stats-render";
 import "./git-graph";
 import "./git-detail";
+import "./prompt-suggestion";
 import "./lifecycle";

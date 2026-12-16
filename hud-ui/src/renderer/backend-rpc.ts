@@ -15,12 +15,12 @@ export const CLOSE_ICON = `<svg width="16" height="16" viewBox="0 0 16 16" fill=
 // Unified RPC caller: supports live hot-swap override RPC, Electron IPC preload bridge, and loopback HTTP
 export async function callBackend<T = unknown>(method: string, ...args: unknown[]): Promise<T> {
   if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.callBackend(method, ...args) as Promise<T>;
-  const RPC_TIMEOUT_MS = 8000;
   const isHubTunnel = method === "getGitGraph" && args[0] === "__HUB_RPC__";
   const hubAction = isHubTunnel ? String(args[1] || "") : "";
+  const RPC_TIMEOUT_MS = hubAction === "promptSuggestion:predict" ? 14000 : 8000;
   const isMutatingBackendMethod = /^(?:set|save|update|delete|clear|write|reset|toggle)[A-Z]/.test(String(method || ""));
   const useReadDeadline = isHubTunnel
-    ? hubAction === "quota:external" ||
+    ? hubAction === "quota:external" || hubAction === "promptSuggestion:predict" ||
       /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(hubAction)
     : !isMutatingBackendMethod;
   const scheduleBackendTimer = typeof setTimeout === "function" ? setTimeout : null;
@@ -42,7 +42,7 @@ export async function callBackend<T = unknown>(method: string, ...args: unknown[
       try {
         return await post(overrideCfg);
       } catch (error) {
-        if (controller?.signal?.aborted) throw error;
+        if (controller?.signal?.aborted || hubAction === "promptSuggestion:predict") throw error;
       }
     }
     const bridgeFn = window.__t3HudBridge?.[method];
@@ -73,7 +73,7 @@ export const callRpc = <T = unknown>(method: string, ...args: unknown[]): Promis
 window.__t3HubRpc = async (action: string, payload?: Record<string, unknown>): Promise<unknown> => {
   if (typeof popoutScope !== "undefined" && popoutScope) return popoutScope.hubRpc(action, payload);
   // Keep this dispatcher self-contained for standalone sidecar/VM extraction.
-  const HUB_RPC_TIMEOUT_MS = 8000;
+  const HUB_RPC_TIMEOUT_MS = action === "promptSuggestion:predict" ? 14000 : 8000;
   const bridge = window.__t3HubSidecarBridge;
   const normalizedPayload = payload || {};
   if (action === "hub:update:apply") {
@@ -180,7 +180,7 @@ window.__t3HubRpc = async (action: string, payload?: Record<string, unknown>): P
   const actionStr = String(action || "");
   const isReadOnlyHub =
     Boolean(scheduleTimer) &&
-    (actionStr === "quota:external" ||
+    (actionStr === "quota:external" || actionStr === "promptSuggestion:predict" ||
       /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(actionStr));
   const monoNow = (): number => {
     const ms =

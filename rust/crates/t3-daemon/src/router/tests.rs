@@ -993,3 +993,46 @@ fn updater_r2_runtime_ipc_uses_only_authenticated_loopback() -> T3Result<()> {
         .map_err(|_| t3_core::T3Error::Other("loopback fixture failed".into()))??;
     Ok(())
 }
+
+#[test]
+fn prompt_suggest_router_config_and_disabled_prediction() -> T3Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("prompt")?;
+    let (router, agy) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let get = || router.dispatch("promptSuggestion:config:get", json!({}), false);
+    let initial = get();
+    assert_eq!(
+        initial["config"],
+        json!({"enabled":true,"model":"opencode-go/deepseek-v4.1-flash:max"})
+    );
+    assert_eq!(initial["presets"].as_array().map(Vec::len), Some(5));
+    for bad in [
+        json!({"enabled":true,"model":""}),
+        json!({"enabled":true,"model":"antigravity"}),
+        json!({"enabled":"true","model":"omlx/qwen4-35b-un"}),
+    ] {
+        assert_eq!(
+            router.dispatch("promptSuggestion:config:set", bad, false)["ok"],
+            false
+        );
+    }
+    let update = json!({"enabled":false,"model":"omlx/qwen4-35b-un"});
+    assert_eq!(
+        router.dispatch("promptSuggestion:config:set", update.clone(), false)["config"],
+        update
+    );
+    assert_eq!(get()["config"], update);
+    assert_eq!(
+        fs::metadata(dir.0.join("hub/prompt-suggestion.json"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        router.dispatch("promptSuggestion:predict", json!({}), false)["reason"],
+        "disabled"
+    );
+    assert_eq!(agy.spawn_count(), 0);
+    Ok(())
+}

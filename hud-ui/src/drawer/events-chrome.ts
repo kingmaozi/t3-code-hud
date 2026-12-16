@@ -383,6 +383,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       settingsMod.renderHubSettingsPanel();
     },
     "toggle-artifact-dock-setting": () => artifactDockMod.setArtifactDockEnabled(!state.artifactDockEnabled),
+    "toggle-prompt-suggestion": () => void settingsMod.updatePromptSettings(),
     "toggle-guardian": () => void settingsMod.toggleGuardian(),
     "refresh-provider-resources": () => void settingsMod.loadProviderResources(true),
     "provider-res-tab": (t) => {
@@ -494,6 +495,10 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
   function onChange(event: Event): void {
     const input = event.target as HTMLInputElement | null;
     const name = input?.name;
+    if (name === "promptSuggestionModel" && input) {
+      void settingsMod.updatePromptSettings(input.value);
+      return;
+    }
     for (const h of Array.from(pluginActionHandlers)) {
       if (typeof h.change === "function") {
         if (h.change(event) === true) return;

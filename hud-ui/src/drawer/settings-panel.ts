@@ -15,7 +15,13 @@ import type {
   ProviderResourceToggleResponse,
 } from "./types";
 
+interface PromptSettings {
+  config: { enabled: boolean; model: string };
+  presets: { id: string; labelZh: string; labelEn: string }[];
+}
+
 export interface SettingsPanelModule extends HudUpdaterModule {
+  updatePromptSettings: (model?: string) => Promise<void>;
   resolveSettingsTab: (tab?: string | null) => string;
   setHubSettingsOpen: (open: boolean, tab?: string | null) => void;
   activateSettingsTab: (tab: string) => void;
@@ -42,6 +48,65 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
     renderHubSettingsPanel: () => renderHubSettingsPanel(),
     setHubSettingsOpen: (open, tab = null) => setHubSettingsOpen(open, tab),
   });
+
+  let prompt: PromptSettings | null = null;
+  let promptBusy = false;
+  let promptError = false;
+
+  async function loadPromptSettings(): Promise<void> {
+    if (rt.disposed || promptBusy) return;
+    promptBusy = true;
+    promptError = false;
+    try {
+      const data = await request<PromptSettings>("promptSuggestion:config:get", {});
+      if (typeof data.config?.enabled !== "boolean" || !Array.isArray(data.presets) ||
+          !data.presets.some(p => p.id === data.config.model)) throw new Error();
+      prompt = data;
+    } catch {
+      promptError = true;
+    } finally {
+      promptBusy = false;
+      if (!rt.disposed && state.hubSettingsOpen) renderHubSettingsPanel();
+    }
+  }
+
+  async function updatePromptSettings(model?: string): Promise<void> {
+    if (rt.disposed || !prompt || promptBusy || promptError) return;
+    if (model !== undefined && !prompt.presets.some(p => p.id === model)) return;
+    const next = model === undefined ? { ...prompt.config, enabled: !prompt.config.enabled } : { ...prompt.config, model };
+    promptBusy = true;
+    renderHubSettingsPanel();
+    try {
+      const data = await request<PromptSettings>("promptSuggestion:config:set", next);
+      if (rt.disposed) return;
+      if (data.config?.enabled !== next.enabled || data.config.model !== next.model) throw new Error();
+      prompt.config = data.config;
+      window.dispatchEvent(new CustomEvent("t3-hub-prompt-suggestion-config", { detail: data.config }));
+    } catch {
+      if (!rt.disposed) toast(tr("无法保存提示词建议设置", "Could not save prompt settings"), true);
+    } finally {
+      promptBusy = false;
+      if (!rt.disposed && state.hubSettingsOpen) renderHubSettingsPanel();
+    }
+  }
+
+  function renderPromptSettings(): string {
+    const title = esc(tr("AGY 建议下一条提示词", "AGY next prompt suggestions"));
+    const description = esc(tr(
+      "原生 AGY 支持时自动走原生，未支持时由 t3-hub 侧路预测并在空输入框显示灰字（按 Tab 采纳），绝不额外调用 AGY。",
+      "Uses native AGY suggestions when available. Otherwise t3-hub predicts the next prompt in an empty composer. Press Tab to accept. No extra AGY calls.",
+    ));
+    const disabled = promptBusy || !prompt || promptError ? "disabled" : "";
+    const options = prompt?.presets.map(p => `<option value="${esc(p.id)}" ${prompt?.config.model === p.id ? "selected" : ""}>${esc(tr(p.labelZh, p.labelEn))}</option>`).join("");
+    const modelLabel = esc(tr("预测模型", "Prediction model"));
+    return `<section class="hub-set-sec" aria-labelledby="hub-prompt-title">
+      <div class="hub-set-sec-title"><span id="hub-prompt-title">${title}</span></div>
+      <div class="hub-set-row"><div class="hub-set-meta"><strong>${esc(tr("空输入框建议", "Empty composer suggestions"))}</strong><small>${description}</small></div>
+      <button type="button" role="switch" class="hub-switch" data-action="toggle-prompt-suggestion" aria-checked="${prompt?.config.enabled ?? true}" ${disabled} aria-label="${title}"><span></span></button></div>
+      <div class="hub-set-row"><label class="hub-set-meta" for="hub-prompt-model"><strong>${modelLabel}</strong></label>
+      <select id="hub-prompt-model" class="hub-select" style="width:auto;max-width:76%" name="promptSuggestionModel" ${disabled}>${promptError ? "<option>" + esc(tr("暂不可用", "Unavailable")) + "</option>" : options || "<option>…</option>"}</select></div>
+    </section>`;
+  }
 
   function resolveSettingsTab(tab?: string | null): string {
     if (!tab) return state.hubSettingsTab || "general";
@@ -72,6 +137,7 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
 
   function activateSettingsTab(tab: string): void {
     if (tab === "general") {
+      void loadPromptSettings();
       void refreshOfficialTelemetry();
       if (!state.autoHotUpdateLoaded) void updater.loadHudUpdateConfig();
       if (!cache.guardian && !state.guardianLoading) void loadGuardianStatus();
@@ -567,7 +633,7 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
     if (topbarNode) topbarNode.innerHTML = topbarHtml;
     if (generalPane) {
       generalPane.hidden = activeTab !== "general";
-      if (activeTab === "general") generalPane.innerHTML = renderOfficialTelemetry() + updater.renderHudUpdateSection() + controlsHtml;
+      if (activeTab === "general") generalPane.innerHTML = renderOfficialTelemetry() + renderPromptSettings() + updater.renderHudUpdateSection() + controlsHtml;
     }
     if (resourcesPane) {
       resourcesPane.hidden = activeTab !== "resources";
@@ -595,6 +661,7 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
 
   return {
     ...updater,
+    updatePromptSettings,
     resolveSettingsTab,
     setHubSettingsOpen,
     activateSettingsTab,

@@ -44,6 +44,7 @@ import {
   updateLayoutPosition,
 } from "./layout";
 import { buildProjectionPayload, fetchRemoteThreadProjection, getHudRemoteProject, readFiberThreadProjection } from "./projection";
+import { installPromptSuggestions } from "./prompt-suggestion";
 import { buildLocalProjectionFallback } from "./projection-fallback";
 import { clearExternalQuotaPendingTimer, invalidateAgyManualProbe, isConfirmedLocalQuotaEnv } from "./quota-external";
 import {
@@ -377,9 +378,12 @@ export function scheduleLayoutSync(): void {
   }, 160);
 }
 
+const prompts = popoutScope ? null : installPromptSuggestions();
+
 export function onRouteMaybeChanged(): boolean {
   const next = getRouteHint();
   if (next !== currentPathHint) {
+    prompts?.cancel();
     __set_currentPathHint(next);
     void refreshStats(true);
     scheduleLayoutSync();
@@ -415,11 +419,13 @@ const routeWatchTimer = setInterval(() => {
   if (!unsubscribeRouter) ensureRouterSubscription();
   const next = getRouteHint();
   if (next !== currentPathHint) {
+    prompts?.cancel();
     __set_currentPathHint(next);
     void refreshStats(true);
     return;
   }
   const live = readLiveT3State();
+  prompts?.check(live.selectedProvider);
   (refreshStats as unknown as RefreshStatsMeta)._observeSelection?.(live);
   const mSig = `${live.selectedProvider || ""}:${live.selectedModel || ""}`;
   const pSig = `${mSig}:${live.usage?.contextWindow?.usedTokens ?? ""}`;
@@ -469,8 +475,10 @@ const domObserver = new MutationObserver((records) => {
   const relevant = records.some(({ target }) => !isHudOwnNode(target));
   if (relevant || statsInFlight) (refreshStats as unknown as RefreshStatsMeta)._observeSelection?.(readLiveT3State());
   if (!relevant) return;
+  prompts?.checkGhost();
   const next = getRouteHint();
   if (next !== currentPathHint) {
+    prompts?.cancel();
     __set_currentPathHint(next);
     void refreshStats(true);
   }
@@ -610,6 +618,7 @@ async function pollLoop(): Promise<void> {
 const stopThreadPortals = popoutScope ? null : watchThreadPortals(previousDrawers);
 window.__t3HudCleanup = () => {
   __set_disposed(true);
+  prompts?.dispose();
   const snapshots = stopThreadPortals?.();
   statsRequestSeq += 1;
   if (window.__t3HudActiveInstanceId === hudInstanceId) {

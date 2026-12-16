@@ -440,6 +440,10 @@ export interface HudRpcConfig {
 }
 
 export interface HudWsRpcState {
+  hasPromptSubscription(threadId: string): boolean;
+  hasNativePromptSuggestion(threadId: string, runId: string): boolean;
+  onNativePromptSuggestion(listener: (threadId: string, runId: string) => void): () => void;
+  injectPromptSuggestion(threadId: string, runId: string, text: string): boolean;
   version: number;
   snapshot: () => { version: number; openSockets: number; environments: string[] };
 }

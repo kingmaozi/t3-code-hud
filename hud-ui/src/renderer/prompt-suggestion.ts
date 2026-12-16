@@ -1,0 +1,341 @@
+import { findComposerShell } from "./layout";
+import { readFiberThreadProjection } from "./projection";
+import { getRouteHint, toEpochMs } from "./router-hint";
+
+type Row = Record<string, unknown>;
+type Entry = { role: "user" | "assistant"; text: string };
+type Step = { text: string; status: string };
+interface Turn {
+  threadId: string;
+  runId: string;
+  key: string;
+  status: string;
+  completed: number | null;
+  projection: Row;
+}
+
+function rows(value: unknown): Row[] {
+  return Array.isArray(value) ? value : [];
+}
+
+export function promptTurn(p: Row, state: Row, route: string): Turn | null {
+  const thread = p.thread as Row | undefined;
+  const lineage = thread?.lineage as Row | undefined;
+  const isMain = thread?.parentThreadId === null || (
+    thread?.parentThreadId === undefined && lineage?.parentThreadId === null && !lineage?.relationshipToParent
+  );
+  const selection = thread?.modelSelection as Row | undefined;
+  const provider = selection?.provider || selection?.instanceId || thread?.providerInstanceId || thread?.provider;
+  if (!thread || !isMain || typeof thread.id !== "string" || !thread.id || provider !== "antigravity") return null;
+  const last = rows(p.runs).at(-1);
+  const run = (p.latestRun || thread.latestRun || state.latestRun || last) as Row | undefined;
+  const runId = run?.id || run?.runId;
+  if (!run || typeof runId !== "string" || !runId || (run.threadId && run.threadId !== thread.id)) return null;
+  const native = (state.promptSuggestion ?? p.promptSuggestion ?? thread.promptSuggestion) as Row | undefined;
+  if (native?.runId === runId && typeof native.text === "string" && native.text.trim()) return null;
+  const driver = run.driver || run.provider || (run.nativeTurnRef as Row | undefined)?.driver || run.providerInstanceId;
+  if (driver && driver !== "antigravity") return null;
+  if (last && last !== run && ["preparing", "queued", "running", "starting", "in_progress", "waiting"].includes(String(last.status)) && last.id !== runId) return null;
+  return {
+    threadId: thread.id, runId, key: JSON.stringify([state.environmentId ?? thread.environmentId ?? route.split(/[?#]/, 1)[0], thread.id, runId]),
+    status: String(run.status), completed: toEpochMs(run.completedAt ?? run.completedMs), projection: p,
+  };
+}
+
+function activeTurn(): Turn | null {
+  const route = getRouteHint();
+  let result: Turn | null = null;
+  if (route) readFiberThreadProjection(route, (p, state) => { result = promptTurn(p, state, route); });
+  return result;
+}
+
+function domMessages(): Row[] {
+  const chat = document.querySelector("[data-chat-column]");
+  if (!chat) return [];
+  const messages: Row[] = [];
+  const excluded = '[id^="t3-hud-"],#t3-sidecar-hub-root,[data-side-chat-pane],[data-tool-call],[data-timeline-row-kind="tool"],details:not([open]),[hidden],[aria-hidden="true"]';
+  for (const el of Array.from(chat.querySelectorAll<HTMLElement>('[data-message-role="user"],[data-message-role="assistant"]')).slice(-24)) {
+    if (el.closest(excluded) || !el.getClientRects().length) continue;
+    const copy = el.cloneNode(true) as HTMLElement;
+    copy.querySelectorAll(excluded + ",button,script,style").forEach(node => node.remove());
+    copy.querySelectorAll("pre").forEach(node => { if ((node.textContent || "").length > 400) node.textContent = "[code omitted]"; });
+    messages.push({ role: el.dataset.messageRole, text: copy.textContent });
+  }
+  return messages;
+}
+
+function recentMessages(source: Row[], threadId: string): Entry[] {
+  const turns: Entry[] = [];
+  let users = 0;
+  for (let i = source.length - 1; i >= 0 && users < 5; i--) {
+    const outer = source[i];
+    if (!outer || (outer.threadId && outer.threadId !== threadId)) continue;
+    const m = (outer.item || outer) as Row;
+    const pay = m.payload as Row | undefined;
+    const kind = m.kind || m.type;
+    const role = m.role || pay?.role || (kind === "user_message" ? "user" : kind === "assistant_message" ? "assistant" : "");
+    if ((role !== "user" && role !== "assistant") || (m.threadId && m.threadId !== threadId) ||
+        (role === "user" && (m.createdBy ?? pay?.createdBy) === "agent") || m.delegatedCompletion || pay?.delegatedCompletion) continue;
+    const raw = m.text ?? pay?.text ?? m.content;
+    if (typeof raw !== "string" || !raw.trim() || /^Delegated task\b/i.test(raw.trimStart())) continue;
+    const text = raw.replace(/(```|~~~)([\s\S]*?)\1/g, (all, _fence, code: string) => code.length > 400 ? "[code omitted]" : all).trim();
+    // Keep the conclusion of a sequence of assistant progress messages.
+    if (role === "assistant" && turns[0]?.role === "assistant") continue;
+    if (role === "user") users++;
+    turns.unshift({ role, text });
+  }
+  return turns;
+}
+
+export function promptContext(p: Row, threadId: string): { messages: Entry[]; planSteps: Step[]; language: string } | null {
+  const thread = p.thread as Row;
+  let messages: Entry[] = [];
+  for (const source of [p.messages, thread.messages, p.turnItems, p.items]) {
+    messages = recentMessages(rows(source), threadId);
+    if (messages.some(m => m.role === "user")) break;
+  }
+  if (!messages.some(m => m.role === "user")) messages = recentMessages(domMessages(), threadId);
+  const user = [...messages].reverse().find(m => m.role === "user");
+  if (!user) return null;
+  const plan = rows(p.plans).slice().reverse().find(x => x && (!x.threadId || x.threadId === threadId) && x.status !== "superseded");
+  const steps = rows(plan?.steps ?? p.planSteps ?? (p.plan as Row | undefined)?.steps);
+  const activeSteps = steps.length ? steps : window.__t3SidecarHub?.promptPlan?.(threadId) || [];
+  const planSteps = activeSteps.filter(s => s && typeof s.text === "string" && /^(pending|in[-_]progress|running)$/.test(String(s.status)))
+    .slice(0, 5).map(s => ({ text: String(s.text).slice(0, 90), status: String(s.status) }));
+  let budget = 3600 - planSteps.reduce((n, s) => n + s.text.length, 0);
+  for (const msg of [...messages].reverse()) {
+    const limit = Math.min(budget, msg === messages.at(-1) ? 900 : msg === user ? 650 : msg.role === "user" ? 260 : 135);
+    if (msg.text.length > limit) msg.text = limit ? msg.text.slice(-limit) : "";
+    budget -= msg.text.length;
+  }
+  return { messages: messages.filter(m => m.text), planSteps, language: /[\u3400-\u9fff]/.test(user.text) ? "zh" : "en" };
+}
+
+function emptyEditor(): HTMLElement | null {
+  const shell = findComposerShell();
+  const editor = Array.from(shell?.querySelectorAll<HTMLElement>('textarea,[contenteditable="true"],[contenteditable="plaintext-only"]') || [])
+    .find(el => el.isConnected && el.getClientRects().length && !el.closest('[data-side-chat-pane],[hidden],[inert],[aria-hidden="true"]'));
+  if (!editor || editor.matches(":disabled,[readonly]")) return null;
+  const draft = editor.tagName === "TEXTAREA" ? (editor as HTMLTextAreaElement).value : editor.textContent;
+  if (draft || editor.querySelector('img,[contenteditable="false"]') ||
+      shell?.querySelector('[data-prompt-suggestion],[data-slot="prompt-suggestion"],[data-testid="prompt-suggestion"]')) return null;
+  return editor;
+}
+
+function ghost(editor: HTMLElement, text: string): () => void {
+  const hint = document.createElement("span");
+  hint.id = "t3-hud-prompt-ghost";
+  hint.setAttribute("aria-hidden", "true");
+  hint.textContent = text + "   ⇥ Tab";
+  const css = getComputedStyle(editor);
+  const rect = editor.getBoundingClientRect();
+  const host = editor.parentElement!;
+  const pos = host.style.position;
+  if (getComputedStyle(host).position === "static") host.style.position = "relative";
+  const parent = host.getBoundingClientRect();
+  Object.assign(hint.style, {
+    position: "absolute", pointerEvents: "none", zIndex: "1", overflow: "hidden", whiteSpace: "pre", textOverflow: "ellipsis",
+    font: css.font, lineHeight: css.lineHeight, color: css.color, opacity: "0.48",
+    top: rect.top - parent.top + parseFloat(css.paddingTop) + "px", left: rect.left - parent.left + parseFloat(css.paddingLeft) + "px",
+    maxWidth: "calc(100% - 16px)",
+  });
+  const placeholder = editor.getAttribute("placeholder");
+  const sibling = host.querySelector<HTMLElement>('[data-placeholder],[data-lexical-placeholder],[data-slot="composer-placeholder"]');
+  const visibility = sibling?.style.visibility;
+  if (placeholder) editor.removeAttribute("placeholder");
+  if (sibling && !sibling.contains(editor) && !editor.contains(sibling)) sibling.style.visibility = "hidden";
+  host.appendChild(hint);
+  return () => {
+    hint.remove();
+    if (placeholder && !editor.hasAttribute("placeholder")) editor.setAttribute("placeholder", placeholder);
+    if (sibling && visibility != null) sibling.style.visibility = visibility;
+    host.style.position = pos;
+  };
+}
+
+function insertPrompt(editor: HTMLElement, text: string): void {
+  if (editor.tagName === "TEXTAREA") {
+    (editor as HTMLTextAreaElement).setRangeText(text, 0, 0, "end");
+    editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+  } else {
+    const selection = document.getSelection();
+    if (!selection || !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode)) return;
+    document.execCommand("insertText", false, text);
+  }
+}
+
+export function installPromptSuggestions() {
+  const ws = window.__t3HudWsRpcState;
+  const settled = new Set<string>();
+  const cached = new Map<string, string>();
+  const dismissed = new Set<string>();
+  const failures = new Map<string, number>();
+  let delivered = "";
+  let running = "";
+  let current: { turn: Pick<Turn, "threadId" | "runId" | "key">; editor: HTMLElement; text: string } | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let removeGhost: (() => void) | undefined;
+  let enabled: boolean | undefined;
+  let generation = 0;
+  let closed = false;
+
+  function remember(key: string, text?: string): void {
+    settled.add(key);
+    if (settled.size > 256) settled.delete(settled.values().next().value!);
+    if (text) {
+      cached.set(key, text);
+      if (cached.size > 64) cached.delete(cached.keys().next().value!);
+    }
+  }
+
+  function cancel(): void {
+    generation++;
+    clearTimeout(timer);
+    current = null;
+    removeGhost?.();
+    removeGhost = undefined;
+  }
+
+  function valid(turn: Pick<Turn, "threadId" | "runId" | "key">, editor: HTMLElement): boolean {
+    return enabled !== false && !document.hidden && current?.turn.key === turn.key && emptyEditor() === editor &&
+      !ws?.hasNativePromptSuggestion(turn.threadId, turn.runId);
+  }
+
+  function deliver(job: { turn: Pick<Turn, "threadId" | "runId" | "key">; editor: HTMLElement; text: string }, text: string): void {
+    delivered = job.turn.key;
+    if (ws?.hasPromptSubscription(job.turn.threadId)) ws.injectPromptSuggestion(job.turn.threadId, job.turn.runId, text);
+    else {
+      job.text = text;
+      removeGhost = ghost(job.editor, text);
+    }
+  }
+
+  async function predict(ticket: number): Promise<void> {
+    const job = current;
+    if (!job || generation !== ticket) return;
+    try {
+      if (enabled === undefined) {
+        const data = await window.__t3HubRpc?.("promptSuggestion:config:get") as { ok?: boolean; config?: { enabled?: boolean } } | undefined;
+        if (ticket !== generation || !data?.ok || typeof data.config?.enabled !== "boolean") return;
+        enabled = data.config.enabled;
+        if (!enabled) return;
+      }
+      const turn = activeTurn();
+      if (!turn || turn.status !== "completed" || !valid(turn, job.editor)) return;
+      const { threadId, runId } = turn;
+      const context = promptContext(turn.projection, threadId);
+      if (!context) { remember(turn.key); return; }
+      const reply = await window.__t3HubRpc?.("promptSuggestion:predict", { threadId, runId, ...context }) as Row | undefined;
+      if (!reply?.ok) {
+        const n = (failures.get(turn.key) || 0) + 1;
+        failures.set(turn.key, n);
+        if (n >= 2) remember(turn.key);
+        return;
+      }
+      const text = typeof reply.suggestion === "string" ? reply.suggestion.trim() : "";
+      if (!closed && enabled !== false && !dismissed.has(turn.key) && !ws?.hasNativePromptSuggestion(threadId, runId)) {
+        remember(turn.key, text || undefined);
+      }
+      if (ticket !== generation || !text) return;
+      const now = activeTurn();
+      if (!now || now.status !== "completed" || !valid(now, job.editor)) return;
+      deliver(job, text);
+    } catch {
+      // Suggestions are optional. Never log context, gateway responses or drafts.
+      const n = (failures.get(job.turn.key) || 0) + 1;
+      failures.set(job.turn.key, n);
+      if (n >= 2) remember(job.turn.key);
+    } finally {
+      if (generation === ticket && !removeGhost) cancel();
+    }
+  }
+
+  function check(provider?: string | null): void {
+    if (enabled === false || (provider && provider !== "antigravity")) {
+      running = "";
+      delivered = "";
+      if (current) cancel();
+      return;
+    }
+    const turn = activeTurn();
+    if (current && (!turn || turn.status !== "completed" || !valid(turn, current.editor))) cancel();
+    if (!turn || delivered && delivered !== turn.key) delivered = "";
+    const transitioned = turn && running === turn.key;
+    running = turn && ["preparing", "queued", "running", "in_progress", "starting", "waiting"].includes(turn.status) ? turn.key : "";
+    if (!turn || turn.status !== "completed" || current || delivered === turn.key) return;
+    const editor = emptyEditor();
+    if (!editor || ws?.hasNativePromptSuggestion(turn.threadId, turn.runId)) return;
+    const saved = cached.get(turn.key);
+    if (saved) {
+      current = { turn: { threadId: turn.threadId, runId: turn.runId, key: turn.key }, editor, text: "" };
+      deliver(current, saved);
+      if (!removeGhost) current = null;
+      return;
+    }
+    if (settled.has(turn.key)) return;
+    const age = turn.completed == null ? Infinity : Date.now() - turn.completed;
+    if (!transitioned && (age < 0 || age > 1800000)) return;
+    current = { turn: { threadId: turn.threadId, runId: turn.runId, key: turn.key }, editor, text: "" };
+    const ticket = ++generation;
+    timer = setTimeout(() => void predict(ticket), 300);
+  }
+
+  const unsubscribe = ws?.onNativePromptSuggestion((thread, run) => {
+    if (current?.turn.threadId === thread && current.turn.runId === run) cancel();
+  });
+  function configure(event: Event): void {
+    enabled = (event as CustomEvent).detail?.enabled !== false;
+    cached.clear();
+    settled.clear();
+    failures.clear();
+    delivered = "";
+    cancel();
+  }
+  function onVisibility(): void {
+    if (document.hidden) cancel();
+  }
+  function dismiss(key: string): void {
+    dismissed.add(key);
+    if (dismissed.size > 256) dismissed.delete(dismissed.values().next().value!);
+    cached.delete(key);
+    remember(key);
+  }
+  function edited(event: Event): void {
+    if (current?.editor.contains(event.target as Node)) {
+      dismiss(current.turn.key);
+      cancel();
+    }
+  }
+  function keydown(event: KeyboardEvent): void {
+    if (!current || !current.editor.contains(event.target as Node)) return;
+    if (event.key === "Escape" || event.key === "Enter" || event.key.length === 1) {
+      dismiss(current.turn.key);
+      return cancel();
+    }
+    if (event.key !== "Tab" || !removeGhost || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+    const { editor, text } = current;
+    const turn = activeTurn();
+    if (!turn || turn.status !== "completed" || !valid(turn, editor)) return cancel();
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    dismiss(current.turn.key);
+    cancel();
+    insertPrompt(editor, text);
+  }
+  window.addEventListener("t3-hub-prompt-suggestion-config", configure);
+  window.addEventListener("keydown", keydown, true);
+  document.addEventListener("visibilitychange", onVisibility);
+  for (const name of ["beforeinput", "input", "compositionstart"]) window.addEventListener(name, edited, true);
+  function checkGhost(): void {
+    if (removeGhost && current && !valid(current.turn, current.editor)) cancel();
+  }
+  return { check, checkGhost, cancel, dispose() {
+    closed = true;
+    cancel();
+    unsubscribe?.();
+    window.removeEventListener("t3-hub-prompt-suggestion-config", configure);
+    window.removeEventListener("keydown", keydown, true);
+    document.removeEventListener("visibilitychange", onVisibility);
+    for (const name of ["beforeinput", "input", "compositionstart"]) window.removeEventListener(name, edited, true);
+  } };
+}

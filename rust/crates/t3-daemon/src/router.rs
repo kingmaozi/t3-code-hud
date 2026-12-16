@@ -113,6 +113,20 @@ impl HubRouter {
     pub fn dispatch(&self, action: &str, payload: Value, trusted_local_admin: bool) -> Value {
         let mut payload = sanitize_payload(payload);
 
+        if matches!(
+            action,
+            "promptSuggestion:config:get"
+                | "promptSuggestion:config:set"
+                | "promptSuggestion:predict"
+        ) {
+            return crate::prompt_suggest::dispatch(
+                action,
+                &payload,
+                &self.hub_dir,
+                &self.home_dir,
+            );
+        }
+
         if is_retired_domain(action) {
             return json!({
                 "ok": false,

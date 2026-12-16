@@ -18,12 +18,59 @@ interface PendingRpcEntry {
 // windows whose preload was created by an older HUD version.
 (function installT3HudWsRpc(): void {
   if (typeof popoutScope !== "undefined" && popoutScope) return;
-  if (window.__t3HudWsRpcState?.version === 4) return;
+  if (window.__t3HudWsRpcState?.version === 6) return;
+  // v4 keeps its already-open sockets private until their next send.
+  const previousState = window.__t3HudWsRpcState;
+  const previousRpc = previousState && window.__t3HudRemoteRpc;
   let NativeWS: TrackedWebSocketCtor | null = window.WebSocket as unknown as TrackedWebSocketCtor;
   while (typeof NativeWS === "function" && Object.prototype.hasOwnProperty.call(NativeWS, "__t3HudTracked")) {
     NativeWS = NativeWS.__t3HudOriginal || (Object.getPrototypeOf(NativeWS) as TrackedWebSocketCtor | null);
   }
   if (typeof NativeWS !== "function" || typeof NativeWS.prototype?.send !== "function") return;
+  type Subscription = {
+    socket: WebSocket;
+    requestId: string;
+    rawRequestId: string | number;
+    nativeRunIds: Set<string>;
+    pendingSyntheticAcks: number;
+    timers: Set<ReturnType<typeof setTimeout>>;
+  };
+  const promptSubByThread = new Map<string, Subscription>();
+  const nativePromptListeners = new Set<(threadId: string, runId: string) => void>();
+  let isInjectingSyntheticChunk = false;
+
+  function forget(thread: string): void {
+    const sub = promptSubByThread.get(thread);
+    if (sub) for (const timer of sub.timers) clearTimeout(timer);
+    promptSubByThread.delete(thread);
+  }
+
+  function outgoing(socket: WebSocket, frame: Record<string, unknown>): boolean {
+    if (frame?._tag === "Request" && frame.tag === "orchestration.subscribePromptSuggestion" && frame.id != null) {
+      const thread = (frame.payload as Record<string, unknown>)?.threadId;
+      if (typeof thread === "string" && thread && (typeof frame.id === "number" || typeof frame.id === "string")) {
+        forget(thread);
+        promptSubByThread.set(thread, { socket, requestId: String(frame.id), rawRequestId: frame.id, nativeRunIds: new Set(), pendingSyntheticAcks: 0, timers: new Set() });
+      }
+    } else if (frame?._tag === "Interrupt" || frame?._tag === "Ack") {
+      for (const [thread, sub] of promptSubByThread) {
+        if (sub.socket !== socket || sub.requestId !== String(frame.requestId)) continue;
+        if (frame._tag === "Interrupt") forget(thread);
+        else if (sub.pendingSyntheticAcks > 0) {
+          sub.pendingSyntheticAcks--;
+          const timer = sub.timers.values().next().value;
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            sub.timers.delete(timer);
+          }
+          return false;
+        }
+        break;
+      }
+    }
+    return true;
+  }
+
   const sockets = new Set<WebSocket>();
   const tracked = new WeakSet<WebSocket>();
   const byEnvironment = new Map<string, WebSocket>();
@@ -72,6 +119,22 @@ interface PendingRpcEntry {
       return;
     }
     for (const frame of frames) {
+      if (frame?._tag === "Chunk" || frame?._tag === "Exit") {
+        for (const [thread, sub] of promptSubByThread) {
+          if (sub.socket !== socket || sub.requestId !== String(frame.requestId)) continue;
+          if (frame._tag === "Exit") forget(thread);
+          else if (Array.isArray(frame.values)) {
+            for (const item of frame.values) {
+              if (typeof item?.runId !== "string" || !item.runId || typeof item.text !== "string" || !item.text.trim()) continue;
+              sub.nativeRunIds.add(item.runId);
+              for (const listener of nativePromptListeners) {
+                try { listener(thread, item.runId); } catch { /* Isolate observers from the RPC transport. */ }
+              }
+            }
+          }
+          break;
+        }
+      }
       if (frame?._tag !== "Exit") continue;
       const id = String(frame.requestId);
       const entry = pending.get(id);
@@ -103,6 +166,7 @@ interface PendingRpcEntry {
       "close",
       () => {
         sockets.delete(socket);
+        for (const [thread, sub] of promptSubByThread) if (sub.socket === socket) forget(thread);
         frameParts.delete(socket);
         for (const [id, value] of byEnvironment) if (value === socket) byEnvironment.delete(id);
         for (const [id, entry] of pending) {
@@ -115,10 +179,17 @@ interface PendingRpcEntry {
       },
       { once: true },
     );
-    let incoming = Promise.resolve();
+    let incoming: Promise<void> | null = null;
     socket.addEventListener("message", (event: MessageEvent) => {
+      // dispatchEvent is synchronous but the decoding queue below isn't.
+      if (isInjectingSyntheticChunk) return;
       const data: unknown = event?.data;
-      incoming = incoming
+      if (typeof data === "string" && !incoming) {
+        // Update native ownership before an already-resolved prediction can commit.
+        receive(socket, data);
+        return;
+      }
+      const queued: Promise<void> = (incoming || Promise.resolve())
         .then(async () => {
           if (typeof data === "string") receive(socket, data);
           else if (typeof ArrayBuffer !== "undefined" && data instanceof ArrayBuffer) {
@@ -128,12 +199,26 @@ interface PendingRpcEntry {
           }
         })
         .catch(() => {});
+      incoming = queued;
+      void queued.then(() => { if (incoming === queued) incoming = null; });
     });
     notify();
   }
 
   NativeWS.prototype.send = function (this: WebSocket, ...args: [string | ArrayBufferLike | Blob | ArrayBufferView]): void {
     track(this);
+    if (typeof args[0] === "string" && /subscribePromptSuggestion|Interrupt|Ack/.test(args[0])) {
+      try {
+        const parsed = JSON.parse(args[0]);
+        if (Array.isArray(parsed)) {
+          const kept = parsed.filter(frame => outgoing(this, frame));
+          if (!kept.length && parsed.length) return;
+          if (kept.length !== parsed.length) args[0] = JSON.stringify(kept);
+        } else if (!outgoing(this, parsed)) return;
+      } catch {
+        // Pass non-JSON and partial frames through untouched.
+      }
+    }
     return originalSend.apply(this, args);
   };
 
@@ -175,6 +260,10 @@ interface PendingRpcEntry {
   window.__t3HudRemoteRpc = async (environmentId, tag, payload, timeoutMs = 4500) => {
     const env = String(environmentId || "");
     if (!uuid.test(env)) return { ok: false, error: "environment id missing or invalid" };
+    if (previousRpc && previousState && !byEnvironment.has(env)) {
+      const old = previousState.snapshot();
+      if (old.environments.includes(env) || (old.openSockets && !sockets.size)) return previousRpc(env, tag, payload, timeoutMs);
+    }
     let socket = byEnvironment.get(env);
     if (socket?.readyState === 1) return request(socket, tag, payload, timeoutMs);
     if (![...sockets].some((value) => value.readyState === 1)) {
@@ -203,11 +292,39 @@ interface PendingRpcEntry {
 
   window.__t3HudWsRpcInstalled = true;
   window.__t3HudWsRpcState = {
-    version: 4,
+    version: 6,
+    hasPromptSubscription: thread => promptSubByThread.get(thread)?.socket.readyState === 1,
+    hasNativePromptSuggestion: (thread, run) => promptSubByThread.get(thread)?.nativeRunIds.has(run) === true,
+    onNativePromptSuggestion(listener) {
+      nativePromptListeners.add(listener);
+      return () => nativePromptListeners.delete(listener);
+    },
+    injectPromptSuggestion(thread, runId, text) {
+      const sub = promptSubByThread.get(thread);
+      if (!sub || sub.socket.readyState !== 1 || !runId || !text.trim() || sub.nativeRunIds.has(runId) || isInjectingSyntheticChunk) return false;
+      const timer = setTimeout(() => {
+        if (sub.timers.delete(timer)) sub.pendingSyntheticAcks--;
+      }, 1500);
+      sub.timers.add(timer);
+      sub.pendingSyntheticAcks++;
+      isInjectingSyntheticChunk = true;
+      try {
+        sub.socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({
+          _tag: "Chunk", requestId: sub.rawRequestId, values: [{ runId, text }],
+        }) }));
+        return true;
+      } catch {
+        clearTimeout(timer);
+        if (sub.timers.delete(timer)) sub.pendingSyntheticAcks--;
+        return false;
+      } finally {
+        isInjectingSyntheticChunk = false;
+      }
+    },
     snapshot: () => ({
-      version: 4,
-      openSockets: [...sockets].filter((value) => value.readyState === 1).length,
-      environments: [...byEnvironment.keys()],
+      version: 6,
+      openSockets: Math.max(previousState?.snapshot().openSockets || 0, [...sockets].filter((value) => value.readyState === 1).length),
+      environments: [...new Set([...(previousState?.snapshot().environments || []), ...byEnvironment.keys()])],
     }),
   };
 })();
