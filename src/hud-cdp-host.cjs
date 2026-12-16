@@ -329,6 +329,10 @@ function createCdpHost(options = {}) {
     try { initialBundleInfo = readBundleVersionFn(appBundle); } catch {}
   }
 
+  const scriptPath = options.scriptPath !== undefined ? options.scriptPath : __filename;
+  let scriptHash = null;
+  try { if (typeof scriptPath === "string" && scriptPath) scriptHash = crypto.createHash("sha256").update(fs.readFileSync(scriptPath)).digest("hex"); } catch {}
+
   const disposedBackends = new WeakSet();
   let backend = options.backend || createRustHostBackend({
     pluginDir,
@@ -1273,7 +1277,7 @@ function createCdpHost(options = {}) {
         if (req.method === "GET" && req.url === "/admin/status") {
           if (!isAdminToken) { sendJson(res, 403, { ok: false, error: "Forbidden" }); return; }
           const mountStatus = await getMountStatus();
-          sendJson(res, 200, { ok: true, pid: targetPid, hostPid: process.pid, transport: "cdp", ...mountStatus });
+          sendJson(res, 200, { ok: true, pid: targetPid, hostPid: process.pid, transport: "cdp", scriptHash, capabilities: { uiOnlyReload: true }, ...mountStatus });
           return;
         }
 
