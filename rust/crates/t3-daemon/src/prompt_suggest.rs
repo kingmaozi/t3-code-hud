@@ -1,7 +1,25 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fs, path::Path, time::Instant};
-use t3_core::fs_guard;
+use t3_core::{T3Error, fs_guard};
+
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+struct InFlightGuard;
+
+impl InFlightGuard {
+    fn acquire() -> Result<Self> {
+        IN_FLIGHT
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| Self)
+            .map_err(|_| "BUSY")
+    }
+}
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 mod http;
 #[cfg(test)]
@@ -127,15 +145,23 @@ impl Gateway {
                 preferred: None,
             });
         }
-        let settings: Value = match fs::read(home.join(".claude/settings.json")) {
+        let settings: Value = match fs_guard::read_regular_limited(
+            home,
+            Path::new(".claude/settings.json"),
+            2 * 1024 * 1024,
+        ) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "INVALID_GATEWAY_SETTINGS")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+            Err(T3Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
             Err(_) => return Err("GATEWAY_SETTINGS_READ"),
         };
-        let t3: Value = fs::read(home.join(".t3/userdata/settings.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let t3: Value = fs_guard::read_regular_limited(
+            home,
+            Path::new(".t3/userdata/settings.json"),
+            2 * 1024 * 1024,
+        )
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
         let selection = &t3["textGenerationModelSelection"];
         let selected = if selection["instanceId"] == "claudeAgent" {
             &selection["model"]
@@ -287,19 +313,26 @@ fn settings(hub: &Path, home: &Path, payload: &Value) -> Result<Value> {
     }))
 }
 
-pub(super) fn dispatch(action: &str, payload: &Value, hub: &Path, home: &Path) -> Value {
+pub(super) fn dispatch(
+    action: &str,
+    payload: &Value,
+    hub: &Path,
+    home: &Path,
+    trusted_local_admin: bool,
+) -> Value {
     let result = match action {
         "promptSuggestion:config:get" => settings(hub, home, payload),
         "promptSuggestion:config:set" => {
             Config::save(hub, payload).map(|cfg| json!({"ok":true,"config":cfg}))
         }
         "promptSuggestion:predict" => Config::read(hub).and_then(|cfg| {
-            if !cfg.enabled && payload["force"] != true {
+            if !(cfg.enabled || trusted_local_admin && payload["force"] == true) {
                 return Ok(json!({"ok":true,"skipped":true,"reason":"disabled","suggestion":""}));
             }
             if payload.get("source").is_some_and(|s| s != &cfg.source) {
                 return Err("INVALID_SOURCE");
             }
+            let _guard = InFlightGuard::acquire()?;
             predict(&Gateway::load(home, &cfg.source)?, payload, &cfg)
         }),
         _ => Err("INVALID_ACTION"),

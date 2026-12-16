@@ -411,7 +411,10 @@ fn router_update_apply_fails_closed_with_hud_unavailable_and_zero_writes() -> T3
     let journal_path = run_dir.join("hud-update-pending.json");
     let release_before = r#"{"version":"1.0.0"}"#;
     let journal_before = r#"{"version":"1.0.1","backup":"b1","files":{}}"#;
-    fs::write(plugin_dir.join("config.json"), br#"{"updateFeedUrl":""}"#)?;
+    fs::write(
+        plugin_dir.join("config.json"),
+        br#"{"updateFeedUrl":"","allowUnsignedGithub":true}"#,
+    )?;
     fs::write(&release_path, release_before)?;
     fs::write(&journal_path, journal_before)?;
 
@@ -679,7 +682,10 @@ fn manual_apply_restores_valid_journal_before_unavailable_runtime() -> T3Result<
     fs::create_dir_all(&backup)?;
     fs::create_dir_all(plugin.join("run"))?;
     let journal = plugin.join("run/hud-update-pending.json");
-    fs::write(plugin.join("config.json"), br#"{"updateFeedUrl":""}"#)?;
+    fs::write(
+        plugin.join("config.json"),
+        br#"{"updateFeedUrl":"","allowUnsignedGithub":true}"#,
+    )?;
     let before = br#"{"version":"1.0.0"}"#;
     fs::write(backup.join("hud-release.json"), before)?;
     fs::write(plugin.join("hud-release.json"), "interrupted")?;
@@ -809,6 +815,7 @@ fn updater_trust_fields_require_local_admin_before_any_config_write() -> T3Resul
     for action in ["config:set", "hud:config:set"] {
         for patch in [
             json!({"updateFeedUrl":""}),
+            json!({"allowUnsignedGithub":true}),
             json!({"updatePublicKey":"PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw="}),
             json!({"updatePublicKey":null}),
             json!({"updateChannel":"stable"}),
@@ -885,7 +892,11 @@ fn updater_config_roundtrips_and_changes_the_running_dispatch() -> T3Result<()> 
     );
     assert_eq!(apply()["code"], "UPDATE_INVALID");
     assert_eq!(
-        router.dispatch("config:set", json!({"updateFeedUrl":""}), true)["ok"],
+        router.dispatch(
+            "config:set",
+            json!({"updateFeedUrl":"","allowUnsignedGithub":true}),
+            true
+        )["ok"],
         true
     );
     assert_eq!(apply()["code"], "HUD_UNAVAILABLE");
@@ -1095,6 +1106,15 @@ fn prompt_suggest_router_config_and_disabled_prediction() -> T3Result<()> {
     assert_eq!(
         router.dispatch("promptSuggestion:predict", json!({}), false)["reason"],
         "disabled"
+    );
+    let forced = json!({"force":true,"_trustedLocalAdmin":true,"source":"invalid"});
+    assert_eq!(
+        router.dispatch("promptSuggestion:predict", forced.clone(), false)["reason"],
+        "disabled"
+    );
+    assert_eq!(
+        router.dispatch("promptSuggestion:predict", forced, true)["code"],
+        "INVALID_SOURCE"
     );
     assert_eq!(agy.spawn_count(), 0);
     Ok(())

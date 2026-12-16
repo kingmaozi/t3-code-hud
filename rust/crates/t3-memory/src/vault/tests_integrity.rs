@@ -847,7 +847,7 @@ fn unicode61_v2_readonly_fallback_then_writable_rebuild() -> TestResult {
         let upgraded = MemoryVault::open_offline(&env.vault_dir)?;
         assert_eq!(
             get_meta(upgraded.lock_db()?.conn(), "lexical_version")?.as_deref(),
-            Some("3")
+            Some("4")
         );
         let result = upgraded.search(&req)?;
         assert_eq!(result.items.len(), 1);

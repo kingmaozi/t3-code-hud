@@ -256,7 +256,7 @@ impl<T: HttpTransport> OpencodeGoQuotaReader<T> {
         let req_gen = match self.state.lock() {
             Ok(mut st) => {
                 st.ensure_key(&current_key);
-                if ts < st.error_backoff_until {
+                if !force && ts < st.error_backoff_until {
                     return SingleProviderQuotaResponse {
                         ok: true,
                         available: false,

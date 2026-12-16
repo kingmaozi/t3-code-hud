@@ -660,72 +660,13 @@ pub fn load_journal(run_guard: &SafePathGuard) -> Result<Option<UpdateJournal>, 
     Ok(Some(journal))
 }
 
-/// Local IPC for signed updates only. Feed requests always use the separate
-/// HTTPS transport. Do not follow redirects or forward runtime tokens to a proxy.
+/// Compatibility adapter. Runtime IPC always uses the authenticated loopback
+/// transport, independent of the selected download source.
 pub struct HudRuntimeTransport(pub PathBuf);
 
 impl HttpTransport for HudRuntimeTransport {
     fn request(&self, req: &HttpRequest) -> T3Result<crate::HttpResponse> {
-        use std::io::{Read, Write};
-        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-        if !updater_r2::custom_feed_configured(&self.0)? {
-            return crate::CurlStdinTransport::default().request(req);
-        }
-        let url = ParsedUrl::parse(&req.url)?;
-        let port = url.port.ok_or_else(UpdateFailure::unavailable)?;
-        let route = url.path_and_query.as_str();
-        if url.scheme != "http"
-            || url.host != "127.0.0.1"
-            || url.has_userinfo
-            || req.allow_redirects
-            || !matches!(
-                (req.method, route),
-                (crate::HttpMethod::Get, "/admin/status")
-                    | (
-                        crate::HttpMethod::Post,
-                        "/reload" | "/admin/reload-ui" | "/rpc"
-                    )
-            )
-        {
-            return Err(UpdateFailure::unavailable().into());
-        }
-        let token = req
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("X-T3-Hud-Token"))
-            .map(|(_, v)| v)
-            .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(UpdateFailure::unavailable)?;
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-        let mut stream = TcpStream::connect_timeout(&addr, req.timeout)?;
-        stream.set_write_timeout(Some(req.timeout))?;
-        let body = req.body.as_deref().unwrap_or_default();
-        // HTTP/1.0 requests avoid chunked encoding on the Node admin endpoint.
-        write!(
-            stream,
-            "{} {route} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nX-T3-Hud-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-            req.method.as_str(),
-            body.len()
-        )?;
-        stream.write_all(body)?;
-        let deadline = std::time::Instant::now() + req.timeout;
-        let limit = req.max_bytes.saturating_add(64 * 1024);
-        let mut raw = Vec::new();
-        let mut buf = [0; 8192];
-        loop {
-            stream.set_read_timeout(Some(
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            ))?;
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            if raw.len() + n > limit {
-                return Err(UpdateFailure::unavailable().into());
-            }
-            raw.extend_from_slice(&buf[..n]);
-        }
-        crate::parse_curl_include_response(&raw, req.max_bytes)
+        crate::guardian::HudLoopbackTransport.request(req)
     }
 }
 
@@ -1266,6 +1207,13 @@ impl<T: HttpTransport> HudUpdater<T> {
         // GitHub only supports hot reload. A signed feed may select offline staging.
         let feed = Feed::read(&self.config.plugin_dir)?;
         if feed.is_none() {
+            // Recheck under the update lock, including after a signed background check.
+            if auto {
+                return Err(UpdateFailure::new(
+                    UpdateErrorCode::AutoUpdateDisabled,
+                    "Unsigned GitHub updates require manual installation.",
+                ));
+            }
             runtime.ready().map_err(|_| UpdateFailure::unavailable())?;
         }
 
@@ -1697,7 +1645,10 @@ mod tests {
 
     fn seed_installed_plugin(plugin_dir: &Path, version: &str) -> T3Result<()> {
         fs::create_dir_all(plugin_dir.join("run"))?;
-        fs::write(plugin_dir.join("config.json"), br#"{"updateFeedUrl":""}"#)?;
+        fs::write(
+            plugin_dir.join("config.json"),
+            br#"{"updateFeedUrl":"","allowUnsignedGithub":true}"#,
+        )?;
         fs::write(plugin_dir.join("hud-release.cjs"), "module.exports = {};\n")?;
         fs::write(plugin_dir.join("hub-bridge.cjs"), "// bridge v1\n")?;
         fs::write(
@@ -1965,6 +1916,22 @@ mod tests {
     }
 
     #[test]
+    fn loopback_timeout_zero_is_timed_out_for_both_transports() -> T3Result<()> {
+        let dir = TempDir::new("deadline")?;
+        let req = HttpRequest::get("http://127.0.0.1:1/admin/status", Duration::ZERO, 1024)
+            .with_header("X-T3-Hud-Token", "a".repeat(64));
+        for transport in [
+            &crate::guardian::HudLoopbackTransport as &dyn HttpTransport,
+            &HudRuntimeTransport(dir.0.clone()),
+        ] {
+            assert!(
+                matches!(transport.request(&req), Err(T3Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unavailable_runtime_fails_closed_before_writing_any_disk_files() -> T3Result<()> {
         let dir = TempDir::new("unavail-rt")?;
         let plugin_dir = dir.0.join("hud-plugin");
@@ -1976,7 +1943,9 @@ mod tests {
         assert!(rt.ready().is_err());
         assert!(rt.reload(Some("deadbeef")).is_err());
 
-        let res = updater.apply("1.1.0", true, &rt);
+        let blocked = updater.apply("1.1.0", true, &rt);
+        assert_eq!(blocked.code, Some(UpdateErrorCode::AutoUpdateDisabled));
+        let res = updater.apply("1.1.0", false, &rt);
         assert!(!res.ok);
         assert_eq!(res.code, Some(UpdateErrorCode::HudUnavailable));
         assert!(!plugin_dir.join("backups").exists());

@@ -59,6 +59,11 @@ impl crate::HttpTransport for HudLoopbackTransport {
             .map(|(_, v)| v)
             .filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(invalid)?;
+        if req.timeout.is_zero() {
+            return Err(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "HUD request timed out").into(),
+            );
+        }
         let deadline = std::time::Instant::now() + req.timeout;
         let mut stream =
             TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), req.timeout)?;
@@ -74,9 +79,15 @@ impl crate::HttpTransport for HudLoopbackTransport {
         let mut response = Vec::new();
         let mut chunk = [0; 8192];
         loop {
-            stream.set_read_timeout(Some(
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            ))?;
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "HUD read timed out",
+                )
+                .into());
+            }
+            stream.set_read_timeout(Some(rem))?;
             let n = stream.read(&mut chunk)?;
             if n == 0 {
                 return crate::parse_curl_include_response(&response, req.max_bytes);

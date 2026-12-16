@@ -81,7 +81,7 @@ import {
 } from "./subagent-pane-render";
 import type { LiveT3State, ProjectionPayload, StatsSnapshot } from "./types";
 import { applyLangToDom, onExternalHudUpdateState } from "./update-popover";
-import { __set_disposed, disposed, hudInstanceId, isActiveHudInstance, previousDrawers } from "./ws-rpc";
+import { __set_disposed, disposed, disposeWsRpc, hudInstanceId, isActiveHudInstance, previousDrawers } from "./ws-rpc";
 import { watchThreadPortals } from "./window-scope";
 
 interface RefreshStatsMeta {
@@ -394,15 +394,21 @@ export function onRouteMaybeChanged(): boolean {
 }
 
 const origPushState = history.pushState;
-history.pushState = function (this: History, ...args: Parameters<History["pushState"]>): void {
+const hudPushState = function (this: History, ...args: Parameters<History["pushState"]>): void {
   origPushState.apply(this, args);
-  onRouteMaybeChanged();
+  if (!disposed) onRouteMaybeChanged();
 };
 const origReplaceState = history.replaceState;
-history.replaceState = function (this: History, ...args: Parameters<History["replaceState"]>): void {
+const hudReplaceState = function (this: History, ...args: Parameters<History["replaceState"]>): void {
   origReplaceState.apply(this, args);
-  onRouteMaybeChanged();
+  if (!disposed) onRouteMaybeChanged();
 };
+history.pushState = hudPushState;
+history.replaceState = hudReplaceState;
+function restoreHistory(): void {
+  if (history.pushState === hudPushState) history.pushState = origPushState;
+  if (history.replaceState === hudReplaceState) history.replaceState = origReplaceState;
+}
 window.addEventListener("hashchange", onRouteMaybeChanged);
 window.addEventListener("popstate", onRouteMaybeChanged);
 window.addEventListener("storage", onRouteMaybeChanged);
@@ -619,6 +625,8 @@ const stopThreadPortals = popoutScope ? null : watchThreadPortals(previousDrawer
 window.__t3HudCleanup = () => {
   __set_disposed(true);
   prompts?.dispose();
+  disposeWsRpc();
+  restoreHistory();
   const snapshots = stopThreadPortals?.();
   statsRequestSeq += 1;
   if (window.__t3HudActiveInstanceId === hudInstanceId) {
@@ -662,8 +670,6 @@ window.__t3HudCleanup = () => {
   window.removeEventListener("t3-hub-theme-change", syncHudTheme);
   window.removeEventListener("t3-hud-update-state", onExternalHudUpdateState);
   window.removeEventListener("storage", syncHudTheme);
-  history.pushState = origPushState;
-  history.replaceState = origReplaceState;
   document.querySelectorAll(".t3-hud-details-section").forEach((el) => el.remove());
   document.querySelectorAll(".t3-hud-composer-spaced").forEach((el) => el.classList.remove("t3-hud-composer-spaced"));
   if (window.__t3HudRemoteProject === getHudRemoteProject) delete window.__t3HudRemoteProject;

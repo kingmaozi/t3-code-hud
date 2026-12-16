@@ -24,7 +24,8 @@ const EXPANDED_LIMIT: u64 = 256 * 1024 * 1024;
 const MAX_ENTRIES: usize = 8192;
 const PAX_LIMIT: u64 = 64 * 1024;
 
-pub(crate) const CONFIG_FIELDS: [(&str, &str); 4] = [
+pub(crate) const CONFIG_FIELDS: [(&str, &str); 5] = [
+    ("allowUnsignedGithub", "T3_HUB_ALLOW_UNSIGNED_GITHUB"),
     ("updateFeedUrl", "T3_HUB_UPDATE_FEED_URL"),
     ("updateChannel", "T3_HUB_UPDATE_CHANNEL"),
     ("updatePublicKey", "T3_HUB_UPDATE_PUBLIC_KEY"),
@@ -87,6 +88,7 @@ pub(crate) fn validate_patch(patch: &Map<String, Value>) -> Result<()> {
         };
         let string = || value.as_str().ok_or_else(UpdateFailure::invalid);
         match field {
+            "allowUnsignedGithub" if value.is_boolean() => {}
             "updateFeedUrl" => {
                 let raw = string()?;
                 if !raw.is_empty() && https(raw)?.path_and_query.contains('?') {
@@ -123,13 +125,11 @@ impl Feed {
     pub(super) fn read(plugin_dir: &Path) -> Result<Option<Self>> {
         let mut config = crate::read_plugin_config(plugin_dir).map_err(invalid)?;
         for (field, var) in CONFIG_FIELDS {
-            // Resolve the URL first so an explicit GitHub opt-out ignores R2 overrides.
-            if field != "updateFeedUrl" && config.get("updateFeedUrl").is_some_and(|v| v == "") {
-                return Ok(None);
-            }
             if let Some(raw) = std::env::var_os(var) {
                 let raw = raw.into_string().map_err(invalid)?;
-                let value = if field != "updateAllowedHosts" {
+                let value = if field == "allowUnsignedGithub" {
+                    Value::Bool(raw.parse::<bool>().map_err(invalid)?)
+                } else if field != "updateAllowedHosts" {
                     Value::String(raw)
                 } else if raw.trim_start().starts_with('[') {
                     serde_json::from_str(&raw).map_err(invalid)?
@@ -153,10 +153,15 @@ impl Feed {
             None => (DEFAULT_UPDATE_FEED_URL, Some(DEFAULT_UPDATE_PUBLIC_KEY)),
             Some(value) => (value.as_str().ok_or_else(UpdateFailure::invalid)?, None),
         };
-        if base.is_empty() {
-            return Ok(None);
-        }
         validate_patch(config)?;
+        if base.is_empty() {
+            // An empty URL alone must never downgrade signature verification.
+            return if config.get("allowUnsignedGithub") == Some(&Value::Bool(true)) {
+                Ok(None)
+            } else {
+                Err(UpdateFailure::invalid())
+            };
+        }
         let mut hosts = vec![https(base)?.host];
         if let Some(list) = config.get("updateAllowedHosts").and_then(Value::as_array) {
             hosts.extend(
@@ -631,7 +636,12 @@ mod tests {
         let parse =
             |value: Value| Feed::parse(value.as_object().ok_or_else(UpdateFailure::invalid)?);
         assert_eq!(parse(json!({}))?, Some(feed));
-        assert_eq!(parse(json!({"updateFeedUrl":""}))?, None);
+        assert!(parse(json!({"updateFeedUrl":""})).is_err());
+        assert!(parse(json!({"updateFeedUrl":"","allowUnsignedGithub":"true"})).is_err());
+        assert_eq!(
+            parse(json!({"updateFeedUrl":"","allowUnsignedGithub":true}))?,
+            None
+        );
         let custom = parse(json!({
             "updateChannel":"beta", "updateAllowedHosts":["cdn.example.com"],
             "updatePublicKey":STANDARD.encode(f.key.verifying_key().to_bytes())
@@ -660,7 +670,7 @@ mod tests {
     fn environment_overrides_file_without_mutating_process_state() -> T3Result<()> {
         if let Some(path) = std::env::var_os("T3_TEST_R2_ENV_DIR") {
             if std::env::var("T3_HUB_UPDATE_FEED_URL").as_deref() == Ok("") {
-                assert_eq!(Feed::read(Path::new(&path))?, None);
+                assert!(Feed::read(Path::new(&path)).is_err());
                 return Ok(());
             }
             let feed = Feed::read(Path::new(&path))?.ok_or_else(UpdateFailure::invalid)?;

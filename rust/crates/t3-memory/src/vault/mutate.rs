@@ -6,7 +6,7 @@ use super::helpers::{
     rollback_err, row_project_matches,
 };
 use super::types::{BoundProject, PendingProjection, RollbackResponse};
-use crate::anti_pollution::is_auto_evolve_protected;
+use crate::anti_pollution::{is_auto_evolve_protected, is_pinned_or_core};
 use crate::schema::{
     delete_record_by_id_scoped, delete_vector, get_scoped_record_by_id, inspect_record_ownership,
     is_global_identifier, parse_scope_strict, put_vector_if_current, run_in_immediate_tx,
@@ -294,6 +294,11 @@ impl MemoryVault {
                 return Ok(None);
             };
 
+            if is_pinned_or_core(&row) {
+                return Err(T3Error::Protocol(
+                    "protected memory must be unpinned before deletion".into(),
+                ));
+            }
             let deleted = delete_record_by_id_scoped(conn, id, &bound.slug, &bound.worktree_id)?;
             if !deleted {
                 return Ok(None);

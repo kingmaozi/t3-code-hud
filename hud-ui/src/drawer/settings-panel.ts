@@ -130,8 +130,8 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
   function renderPromptSettings(): string {
     const title = esc(tr("AGY 建议下一条提示词", "AGY next prompt suggestions"));
     const description = esc(tr(
-      "优先使用原生建议。仅在缺少建议时用非 AGY 来源预测，不消耗 AGY 额度。按 Tab 采纳。",
-      "Native suggestions take priority. Fallback predictions use a non-AGY source and no AGY quota. Press Tab to accept.",
+      "没有原生建议时，将最近对话发送至本机回环网关（127.0.0.1）预测，不消耗 AGY 额度。按 Tab 采纳。",
+      "When native suggestions are unavailable, recent messages are sent to the local loopback gateway (127.0.0.1) for prediction. This uses no AGY quota. Press Tab to accept.",
     ));
     const disabled = promptBusy || !prompt ? "disabled" : "";
     const levels = thinkingOptions.map(fallback => prompt?.thinkingLevels?.find(p => p.id === fallback.id) ?? fallback);

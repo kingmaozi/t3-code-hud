@@ -19,6 +19,7 @@ pub use traits::{
 
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
 use t3_control::{ArtifactAccessService, TaskBoard, UpdaterRuntime};
 use t3_memory::{EmbedProvider, MemoryVault};
@@ -40,8 +41,16 @@ const RETIRED_DOMAIN_PREFIXES: [&str; 7] = [
     "orchestration:",
 ];
 
+#[derive(Default)]
+pub(crate) struct DaemonCounters {
+    pub(crate) http_spawn_failures: AtomicU64,
+    pub(crate) auto_update_rejections: AtomicU64,
+    pub(crate) auto_update_failures: AtomicU64,
+}
+
 /// Thread-safe unified RPC router shared by the HTTP and Unix domain socket servers.
 pub struct HubRouter {
+    pub(crate) counters: DaemonCounters,
     memory_vault: Arc<MemoryVault>,
     embed_provider: Arc<dyn EmbedProvider>,
     embed_url: String,
@@ -67,6 +76,7 @@ impl HubRouter {
     #[must_use]
     pub fn new(services: HubRouterServices) -> Self {
         Self {
+            counters: DaemonCounters::default(),
             memory_vault: services.memory_vault,
             embed_provider: services.embed_provider,
             embed_url: services.embed_url,
@@ -124,6 +134,7 @@ impl HubRouter {
                 &payload,
                 &self.hub_dir,
                 &self.home_dir,
+                trusted_local_admin,
             );
         }
 

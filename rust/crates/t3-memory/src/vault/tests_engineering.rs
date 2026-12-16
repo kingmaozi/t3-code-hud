@@ -439,3 +439,251 @@ fn explicit_review_isolates_approximate_proposals_and_failed_imports() -> TestRe
     assert_eq!(fs::read_to_string(md)?, "");
     Ok(())
 }
+
+#[test]
+fn m0_save_snapshots_final_metadata_exactly_once() -> TestResult {
+    let e = TestEnv::new("snapshot-once");
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    for (n, kind) in [(1, "create"), (2, "change")] {
+        let mut req = base_save(&e.primary_repo, "One snapshot", &format!("Body {n}"));
+        req.id = Some("one".into());
+        req.spec = serde_json::from_value(json!({
+            "subsystem":"billing","evidenceState":"verified",
+            "payload":{"step":n},"anchors":[{"path":"src/bill.rs"}]
+        }))?;
+        assert!(v.save(&req)?.ok);
+        let db = v.lock_db()?;
+        let c = db.conn();
+        let counts = c.query_row(
+            "SELECT (SELECT count(*) FROM revisions), (SELECT count(*) FROM operations), record_gen FROM scopes",
+            [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?;
+        assert_eq!(counts, (n, n, n));
+        let current = c.query_row(
+            "SELECT json_extract(v.payload_json,'$.step'),json_extract(v.anchors_json,'$[0].path'),o.op_kind
+             FROM records r JOIN revisions v ON v.rev_id=r.current_rev_id JOIN operations o ON o.op_id=v.rev_id
+             WHERE v.statement=r.statement AND v.version=r.version AND json_extract(o.result_json,'$.evidence')='verified'",
+            [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
+        assert_eq!(current, (n, "src/bill.rs".into(), kind.into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn m0_fts_deduplicates_before_limiting_unique_terms_in_order() -> TestResult {
+    let e = TestEnv::new("fts-dedup");
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    put(&v, &e.primary_repo, "ztail", "core", json!({}))?;
+    put(&v, &e.primary_repo, "aoverflow", "core", json!({}))?;
+    let mut q = list(&e.primary_repo);
+    let unique = (0..126)
+        .map(|i| format!("word{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    q.query = Some(format!("{}{unique} ztail aoverflow", "repeat ".repeat(130)));
+    let hits = v.search(&q)?.items;
+    assert_eq!(
+        hits.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        ["ztail"]
+    );
+    Ok(())
+}
+
+#[test]
+fn m0_delete_protects_pinned_and_core() -> TestResult {
+    let e = TestEnv::new("delete-shield");
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    for tag in ["pinned", " CoRe "] {
+        let mut req = base_save(&e.primary_repo, tag, "Protected text");
+        req.tags = vec![tag.into()];
+        let row = required_item(v.save(&req)?.item)?;
+        let result = v.delete(&t3_protocol::memory::DeleteRequest {
+            project_root: req.project_root,
+            project_slug: None,
+            id: row.id.clone(),
+        });
+        assert!(matches!(result, Err(T3Error::Protocol(ref msg)) if msg.contains("protected")));
+        assert!(
+            v.search(&list(&e.primary_repo))?
+                .items
+                .iter()
+                .any(|r| r.id == row.id)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn m0_legacy_mirror_includes_version_timestamp_and_absolute_windows_paths() -> TestResult {
+    let e = TestEnv::new("mirror-version");
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    put(&v, &e.primary_repo, "source", "core", json!({}))?;
+    let db = v.lock_db()?;
+    let c = db.conn();
+    c.execute("UPDATE memories SET version=8 WHERE id='source'", [])?;
+    c.execute(
+        "UPDATE memories SET updated_at='later' WHERE id='source'",
+        [],
+    )?;
+    assert_eq!(
+        c.query_row(
+            "SELECT version,updated_at FROM records WHERE id='source'",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        )?,
+        (8, "later".into())
+    );
+    for (path, allowed) in [
+        (r"C:\work\repo", true),
+        ("d:/repo", true),
+        (r"\\server\share\repo", true),
+        (r"\\?\D:\repo", true),
+        (r"\\?\UNC\server\share\repo", true),
+        (r"\\server", false),
+        (r"\\.\pipe\service", false),
+        (r"\repo", false),
+        ("/repo", true),
+        ("C:relative", false),
+        ("repo", false),
+        ("1:/repo", false),
+    ] {
+        c.execute(
+            "UPDATE memories SET project_root=?1 WHERE id='source'",
+            [path],
+        )?;
+        assert_eq!(
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM legacy_engineering WHERE id='source')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?,
+            allowed,
+            "{path}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn m0_v1_upgrade_preserves_history_and_backfills_windows_once() -> TestResult {
+    let e = TestEnv::new("mirror-upgrade");
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    put(&v, &e.primary_repo, "existing", "core", json!({}))?;
+    let db = v.lock_db()?;
+    let c = db.conn();
+    c.execute_batch("DROP TRIGGER mirror_insert;
+        DROP TRIGGER mirror_update;
+        CREATE TRIGGER mirror_update AFTER UPDATE OF content ON memories BEGIN SELECT 1; END;
+        DROP VIEW legacy_engineering;
+        CREATE VIEW legacy_engineering AS SELECT * FROM memories WHERE substr(project_root,1,1)='/';
+        UPDATE meta SET value='1' WHERE key='engineering_version';
+        INSERT INTO memories(id,project_slug,project_root,module,kind,title,content,agent,tags_json,content_hash,created_at,updated_at)
+        VALUES('win','windows','D:/src','pitfalls','pitfall','Title','Windows text','user','[]','legacy','t','t');")?;
+    drop(db);
+    drop(v);
+    for _ in 0..2 {
+        let upgraded = MemoryVault::open_offline(&e.vault_dir)?;
+        let db = upgraded.lock_db()?;
+        let c = db.conn();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        assert_eq!(
+            c.query_row("SELECT raw_hash FROM records WHERE id='win'", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+            t3_core::sha256_hex(b"Windows text")
+        );
+        c.execute_batch("BEGIN IMMEDIATE; UPDATE memories SET version=19 WHERE id='win';")?;
+        assert_eq!(
+            c.query_row("SELECT version FROM records WHERE id='win'", [], |r| r
+                .get::<_, i64>(0))?,
+            19
+        );
+        c.execute_batch("ROLLBACK")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn m0_candidate_approval_snapshots_once_and_preserves_mirror_version() -> TestResult {
+    let e = TestEnv::new("candidate-snapshot");
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    put(
+        &v,
+        &e.primary_repo,
+        "review",
+        "core",
+        json!({"evidenceState":"unverified"}),
+    )?;
+    review(&v, &e.primary_repo, "approve", Some("review"))?;
+    let db = v.lock_db()?;
+    let c = db.conn();
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(c.query_row("SELECT count(*) FROM records r JOIN memories m USING(id)
+        WHERE r.version=m.version AND r.updated_at=m.updated_at AND r.current_rev_id IN (SELECT rev_id FROM revisions)",[],|r|r.get::<_,i64>(0))?,1);
+    Ok(())
+}
+
+#[test]
+fn m0_filtered_vector_allow_list_limits_newest_eligible_ids() -> TestResult {
+    use super::queries::{SearchFilterCtx, Visibility, vector_candidate_ids};
+    let e = TestEnv::new("vector-cap");
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    let bound = v.resolve_bound_project(e.primary_repo.to_str(), None)?;
+    let c = Connection::open_in_memory()?;
+    c.execute_batch(
+        "CREATE TABLE memories(id TEXT PRIMARY KEY, project_slug TEXT, project_root TEXT,
+        module TEXT, memory_scope TEXT, updated_at INTEGER) STRICT;
+        CREATE TABLE memory_vectors(id TEXT PRIMARY KEY) STRICT;",
+    )?;
+    c.execute("WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<50002)
+        INSERT INTO memories SELECT CAST(n AS TEXT),?1,?2,CASE WHEN n=50001 THEN 'topics' ELSE 'constraints' END,'shared',n FROM seq",
+        [&bound.slug,&bound.canonical_root_str])?;
+    c.execute(
+        "INSERT INTO memory_vectors SELECT id FROM memories WHERE id<>'50002'",
+        [],
+    )?;
+    let ctx = SearchFilterCtx {
+        bound: &bound,
+        owners: std::slice::from_ref(&bound.canonical_root_str),
+        scope_filter: t3_protocol::memory::ScopeFilter::Shared,
+        module_filter: Some("constraints"),
+        id_filter: None,
+        cand_limit: 40,
+        visibility: Visibility {
+            history: true,
+            candidates: true,
+        },
+    };
+    let ids = vector_candidate_ids(&c, &ctx)?.ok_or("unexpected unrestricted filter")?;
+    assert_eq!(ids.len(), 50_000);
+    assert!(ids.contains("50000") && ids.contains("1"));
+    assert!(!ids.contains("0") && !ids.contains("50001") && !ids.contains("50002"));
+    Ok(())
+}
+
+#[test]
+fn m0_supersession_redirect_is_part_of_the_same_save() -> TestResult {
+    let e = TestEnv::new("redirect-snapshot");
+    let v = MemoryVault::open_offline(&e.vault_dir)?;
+    put(&v, &e.primary_repo, "past", "core", json!({}))?;
+    put(&v, &e.primary_repo, "current", "core", json!({}))?;
+    let mut req = base_save(&e.primary_repo, "Replacement", "Updated statement");
+    req.id = Some("current".into());
+    req.supersedes_id = Some("past".into());
+    assert!(v.save(&req)?.ok);
+    let db = v.lock_db()?;
+    let c = db.conn();
+    let counts = c.query_row(
+        "SELECT (SELECT count(*) FROM revisions), (SELECT count(*) FROM operations), record_gen FROM scopes",
+        [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))?;
+    assert_eq!(counts, (3, 3, 3));
+    assert!(c.query_row("SELECT EXISTS(SELECT 1 FROM records old JOIN records replacement ON replacement.id=old.redirect_to
+        JOIN operations o ON o.op_id=replacement.current_rev_id WHERE old.id='past' AND old.lifecycle_state='superseded'
+        AND replacement.id='current' AND json_extract(o.result_json,'$.supersedesId')=old.id)", [], |r|r.get::<_,bool>(0))?);
+    Ok(())
+}

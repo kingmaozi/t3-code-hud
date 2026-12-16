@@ -4,7 +4,7 @@
 
 use crate::auth::{OriginPolicy, generate_token};
 use crate::http_server::{HttpServerHandle, OriginChangedCallback};
-use crate::router::{DaemonRuntimeMeta, HubRouter, HubRouterServices};
+use crate::router::{DaemonCounters, DaemonRuntimeMeta, HubRouter, HubRouterServices};
 use crate::uds_server::UdsServerHandle;
 use crate::updater_runtime::DaemonUpdaterRuntime;
 use serde_json::{Value, json};
@@ -434,7 +434,13 @@ impl HubDaemon {
                 .name("t3-daemon-auto-update".to_owned())
                 .spawn(move || {
                     run_auto_update_loop(&stop, delay, interval, || {
-                        auto_update_once(&plugin, &hud_updater, updater_runtime.as_ref(), &stop);
+                        auto_update_once(
+                            &plugin,
+                            &hud_updater,
+                            updater_runtime.as_ref(),
+                            &stop,
+                            &router.counters,
+                        );
                     });
                 })
                 .map_err(|err| eprintln!("t3-hub daemon: auto-update worker unavailable: {err}"))
@@ -629,6 +635,7 @@ fn auto_update_once(
     updater: &HudUpdater<impl HttpTransport>,
     runtime: &dyn UpdaterRuntime,
     stop: &AtomicBool,
+    counters: &DaemonCounters,
 ) {
     // Recheck the same setting as the UI after a potentially slow metadata request.
     let enabled =
@@ -636,15 +643,48 @@ fn auto_update_once(
     if !enabled() {
         return;
     }
+    match t3_control::custom_feed_configured(plugin) {
+        Ok(true) => {}
+        Ok(false) => {
+            counters
+                .auto_update_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        Err(_) => {
+            counters
+                .auto_update_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
     let check = updater.check(true);
-    if check.ok
-        && check.status == Some(UpdateCheckStatus::Available)
-        && matches!(check.mode.as_deref(), None | Some("hot" | "staged"))
+    if !check.ok {
+        counters
+            .auto_update_failures
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if check.status == Some(UpdateCheckStatus::Available) && check.channel.is_none() {
+        counters
+            .auto_update_rejections
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if check.status == Some(UpdateCheckStatus::Available)
+        && matches!(check.mode.as_deref(), Some("hot" | "staged"))
         && let Some(version) = check.available_version
         && enabled()
     {
         let result = updater.apply(&version, true, runtime);
-        if !result.ok && result.code != Some(UpdateErrorCode::AutoUpdateAlreadyAttempted) {
+        if result.code == Some(UpdateErrorCode::AutoUpdateDisabled) {
+            counters
+                .auto_update_rejections
+                .fetch_add(1, Ordering::Relaxed);
+        } else if !result.ok && result.code != Some(UpdateErrorCode::AutoUpdateAlreadyAttempted) {
+            counters
+                .auto_update_failures
+                .fetch_add(1, Ordering::Relaxed);
             eprintln!(
                 "t3-hub daemon: auto-update {version} failed: {:?}",
                 result.code
@@ -1088,6 +1128,7 @@ mod tests {
             }
         }
         let dir = ShortTempDir::new("defaults")?;
+        let counters = DaemonCounters::default();
         fs::write(dir.0.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
         let count = AtomicUsize::new(0);
         let updater = HudUpdater::new(HudUpdaterConfig::with_plugin_dir(&dir.0), Counter(&count));
@@ -1095,12 +1136,12 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let config = dir.0.join("config.json");
         fs::write(&config, "{")?;
-        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        auto_update_once(&dir.0, &updater, &runtime, &stop, &counters);
         #[cfg(unix)]
         {
             fs::remove_file(&config)?;
             std::os::unix::fs::symlink(dir.0.join("hud-release.json"), &config)?;
-            auto_update_once(&dir.0, &updater, &runtime, &stop);
+            auto_update_once(&dir.0, &updater, &runtime, &stop, &counters);
             fs::remove_file(&config)?;
         }
         for value in [json!(false), json!("true"), Value::Null] {
@@ -1108,17 +1149,17 @@ mod tests {
                 dir.0.join("config.json"),
                 json!({"autoHotUpdate":value}).to_string(),
             )?;
-            auto_update_once(&dir.0, &updater, &runtime, &stop);
+            auto_update_once(&dir.0, &updater, &runtime, &stop, &counters);
         }
         assert_eq!(count.load(Ordering::Relaxed), 0);
         fs::remove_file(&config)?;
-        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        auto_update_once(&dir.0, &updater, &runtime, &stop, &counters);
         assert_eq!(count.load(Ordering::Relaxed), 1);
         fs::write(&config, "{}")?;
-        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        auto_update_once(&dir.0, &updater, &runtime, &stop, &counters);
         assert_eq!(count.load(Ordering::Relaxed), 2);
         fs::write(&config, r#"{"autoHotUpdate":true}"#)?;
-        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        auto_update_once(&dir.0, &updater, &runtime, &stop, &counters);
         assert_eq!(count.load(Ordering::Relaxed), 3);
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_stop = Arc::clone(&stop);
@@ -1142,13 +1183,15 @@ mod tests {
             .map_err(|_| T3Error::Other("worker failed".into()))?;
         assert!(start.elapsed() < Duration::from_millis(500));
         assert!(rx.try_recv().is_err());
-        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        auto_update_once(&dir.0, &updater, &runtime, &stop, &counters);
         assert_eq!(count.load(Ordering::Relaxed), 3);
+        assert_eq!(counters.auto_update_failures.load(Ordering::Relaxed), 3);
         Ok(())
     }
 
     #[test]
-    fn auto_update_github_uses_authenticated_loopback_for_hot_reload() -> T3Result<()> {
+    fn unsigned_github_rejected_for_auto_but_manual_reload_uses_authenticated_loopback()
+    -> T3Result<()> {
         use std::io::{BufRead, BufReader};
         use std::net::TcpListener;
         use t3_control::{
@@ -1162,7 +1205,7 @@ mod tests {
         fs::write(plugin.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
         fs::write(
             plugin.join("config.json"),
-            r#"{"autoHotUpdate":true,"updateFeedUrl":""}"#,
+            r#"{"autoHotUpdate":true,"updateFeedUrl":"","allowUnsignedGithub":true}"#,
         )?;
         let asset = json!({"schema":1,"version":"2.0.0","files":{
             "hud-release.cjs":"// release","hub-bridge.cjs":"// bridge",
@@ -1245,7 +1288,20 @@ mod tests {
             }
             Ok(())
         });
-        auto_update_once(plugin, &updater, &runtime, &AtomicBool::new(false));
+        let counters = DaemonCounters::default();
+        auto_update_once(
+            plugin,
+            &updater,
+            &runtime,
+            &AtomicBool::new(false),
+            &counters,
+        );
+        assert_eq!(counters.auto_update_rejections.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.auto_update_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(read_installed_version(plugin).as_deref(), Some("1.0.0"));
+        assert!(!run.join("hud-auto-update-attempted.json").exists());
+        assert!(updater.check(false).ok);
+        assert!(updater.apply("2.0.0", false, &runtime).ok);
         assert_eq!(read_installed_version(plugin).as_deref(), Some("2.0.0"));
         server
             .join()
@@ -1320,7 +1376,13 @@ mod tests {
             transport.push_response(200, vec![], asset);
             let updater = HudUpdater::new(HudUpdaterConfig::with_plugin_dir(&plugin), transport);
             let runtime = MockUpdaterRuntime::new(None);
-            auto_update_once(&plugin, &updater, &runtime, &AtomicBool::new(false));
+            auto_update_once(
+                &plugin,
+                &updater,
+                &runtime,
+                &AtomicBool::new(false),
+                &DaemonCounters::default(),
+            );
             let ready = dir.0.join("hub/staged/staged-ready.json");
             if staged {
                 assert!(runtime.reloaded_hashes().is_empty());
@@ -1568,6 +1630,13 @@ mod tests {
         )?;
         assert_eq!(uds_status["ok"], true);
         assert_eq!(uds_status["pid"], handle.pid());
+        for key in [
+            "httpSpawnFailures",
+            "autoUpdateRejections",
+            "autoUpdateFailures",
+        ] {
+            assert_eq!(uds_status[key], 0);
+        }
 
         // 9. Graceful shutdown cleans up hubd.sock and hub-bridge.json.
         let sock_path = handle.socket_path().to_path_buf();

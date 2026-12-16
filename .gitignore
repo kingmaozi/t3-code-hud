@@ -11,6 +11,7 @@ rust/target/
 # Frontend TypeScript build workspace
 hud-ui/node_modules/
 
-
+# Local demo artifacts (never publish)
+pelican-bicycle.html
 
 .wrangler/

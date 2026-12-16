@@ -8,6 +8,7 @@ use crate::context::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use t3_control::{
     ArtifactAccessRequest, ArtifactOperation, BoardClearRequest, BoardQuery, BoardUpdateRequest,
     ExternalQuotaRequest, MAX_ASSET_BYTES, ProviderResourcesConfig, ProviderResourcesManager,
@@ -33,6 +34,9 @@ impl HubRouter {
             "version": meta.version,
             "socketPath": meta.socket_path.to_string_lossy(),
             "httpUrl": meta.http_url,
+            "httpSpawnFailures": self.counters.http_spawn_failures.load(Relaxed),
+            "autoUpdateRejections": self.counters.auto_update_rejections.load(Relaxed),
+            "autoUpdateFailures": self.counters.auto_update_failures.load(Relaxed),
         })
     }
 
@@ -222,7 +226,8 @@ impl HubRouter {
             return err_json("INVALID_PARAMS", "config:set payload must be a JSON object");
         };
         // Match t3-control's updater_r2::CONFIG_FIELDS before any config or profile write.
-        const TRUST_FIELDS: [&str; 4] = [
+        const TRUST_FIELDS: [&str; 5] = [
+            "allowUnsignedGithub",
             "updateFeedUrl",
             "updateChannel",
             "updatePublicKey",

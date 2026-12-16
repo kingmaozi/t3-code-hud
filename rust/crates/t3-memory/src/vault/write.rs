@@ -12,7 +12,6 @@ use super::types::{
 use crate::anti_pollution::{has_polarity_flip, is_auto_evolve_protected, jaccard, lexical_tokens};
 use crate::schema::{
     delete_vector, get_scoped_record_by_id, inspect_record_ownership, put_vector, sqlite_err,
-    upsert_record,
 };
 use crate::time::{generate_mem_id, now_iso};
 use crate::vector_index::{dot_product_f32_8wide, normalize_f32};
@@ -672,8 +671,7 @@ impl MemoryVault {
             ).map_err(sqlite_err)? {
                 return Err(T3Error::Protocol("candidate requires review".into()));
             }
-            upsert_record(&tx, &item)?;
-            crate::schema::engineering::apply(&tx, &item, &req.spec)?;
+            crate::schema::engineering::save(&tx, &item, &req.spec)?;
             crate::schema::engineering::hydrate(&tx, std::slice::from_mut(&mut item))?;
             let vector_update = if text_changed {
                 delete_vector(&tx, &item.id)?;

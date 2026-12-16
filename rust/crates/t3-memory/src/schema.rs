@@ -607,7 +607,7 @@ fn ensure_schema(conn: &Connection) -> T3Result<()> {
     Ok(())
 }
 
-const LEXICAL_VERSION: &str = "3";
+const LEXICAL_VERSION: &str = "4";
 
 pub(crate) fn lexical_index_ready(conn: &Connection) -> T3Result<bool> {
     Ok(conn.table_exists(None, "meta").map_err(sqlite_err)?

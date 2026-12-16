@@ -12,12 +12,13 @@ Five guards keep Metal VRAM strictly tracking the selected model weights:
   5. OS RSS fuse self-restart via os._exit(0) under launchd KeepAlive
 """
 import asyncio
+import functools
 import gc
 import json
 import os
 import re
 import resource
-import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -226,6 +227,21 @@ state = {"model": None, "tokenizer": None, "native_dim": None, "model_id": MODEL
 lock = asyncio.Lock()
 
 
+async def _metal_thread(func, *args):
+    # Cancelling a request cannot stop a running thread. Hold the caller's
+    # Metal lock until the worker exits, even if the client disconnects.
+    worker = asyncio.create_task(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        while not worker.done():
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                continue
+        raise
+
+
 def _get_active_mb():
     try:
         return round(mx.get_active_memory() / (1024 * 1024), 1)
@@ -308,12 +324,13 @@ def _schedule_rss_fuse_restart():
 
 
 def _maybe_schedule_rss_fuse():
-    """If OS RSS still exceeds the fuse line after a trim, self-restart.
+    """Schedule a restart if current OS RSS exceeds the active fuse line.
 
-    RSS fuse is recomputed from the active ceiling (see _load_model_sync):
-    rss_fuse_mb derived as max(ceiling*1.45, ceiling+512). The process
-    exits 150ms later so the in-flight HTTP response can flush; launchd
-    (KeepAlive true) relaunches a clean process back at base_active_mb.
+    A previous model or a reclaimed batch can leave the lifetime peak
+    above the new limit. Only use that peak if live RSS is unavailable.
+    _load_model_sync sets the fuse to max(ceiling*1.45, ceiling+512).
+    The 150ms delay lets the HTTP response flush before launchd relaunches
+    the process.
     """
     try:
         if CEILING_MB <= 0 or RSS_FUSE_MB <= 0:
@@ -331,8 +348,6 @@ def _get_peak_rss_mb():
     # Historical peak RSS (ru_maxrss never decreases).
     try:
         ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        import sys
-
         if sys.platform == "darwin":
             return round(float(ru) / (1024 * 1024), 1)
         return round(float(ru) / 1024, 1)
@@ -340,12 +355,60 @@ def _get_peak_rss_mb():
         return 0.0
 
 
+@functools.cache
+def _darwin_rss_reader():
+    """Cache Mach bindings, keeping the result buffer local to each sample."""
+    import ctypes
+
+    class MachTaskBasicInfo(ctypes.Structure):
+        _fields_ = [
+            ("virtual_size", ctypes.c_uint64),
+            ("resident_size", ctypes.c_uint64),
+            ("resident_size_max", ctypes.c_uint64),
+            ("user_time", ctypes.c_int32 * 2),
+            ("system_time", ctypes.c_int32 * 2),
+            ("policy", ctypes.c_int32),
+            ("suspend_count", ctypes.c_int32),
+        ]
+
+    MACH_TASK_BASIC_INFO = 20
+    MACH_TASK_BASIC_INFO_COUNT = ctypes.sizeof(MachTaskBasicInfo) // ctypes.sizeof(ctypes.c_uint32)
+    lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+    lib.mach_task_self.argtypes = []
+    lib.mach_task_self.restype = ctypes.c_uint32
+    lib.task_info.argtypes = [
+        ctypes.c_uint32, ctypes.c_int32,
+        ctypes.POINTER(MachTaskBasicInfo), ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.task_info.restype = ctypes.c_int32
+
+    def read():
+        info = MachTaskBasicInfo()
+        count = ctypes.c_uint32(MACH_TASK_BASIC_INFO_COUNT)
+        status = lib.task_info(
+            lib.mach_task_self(), MACH_TASK_BASIC_INFO, ctypes.byref(info), ctypes.byref(count)
+        )
+        if status != 0 or count.value != MACH_TASK_BASIC_INFO_COUNT:
+            raise OSError("mach task_info failed")
+        return info.resident_size
+
+    return read
+
+
 def _get_rss_mb():
-    # Prefer current live RSS via ps (ru_maxrss only reports the peak).
+    """Read current resident memory in-process, falling back to peak if unavailable."""
     try:
-        out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(os.getpid())], text=True, timeout=1).strip()
-        if out:
-            return round(float(out) / 1024, 1)
+        if sys.platform == "darwin":
+            read_resident_bytes = _darwin_rss_reader()
+            resident_bytes = read_resident_bytes()
+        elif sys.platform.startswith("linux"):
+            with open("/proc/self/statm", "r", encoding="ascii") as statm:
+                resident_pages = int(statm.read().split()[1])
+            resident_bytes = resident_pages * os.sysconf("SC_PAGE_SIZE")
+        else:
+            return _get_peak_rss_mb()
+        if resident_bytes > 0:
+            return round(resident_bytes / (1024 * 1024), 1)
     except Exception:
         pass
     return _get_peak_rss_mb()
@@ -716,6 +779,11 @@ async def models():
 
 @app.post("/trim")
 async def trim():
+    async with lock:
+        return await _metal_thread(_trim_sync)
+
+
+def _trim_sync():
     before_active_mb = _get_active_mb()
     before_cache_mb = _get_cache_mb()
     before = {"active_mb": before_active_mb, "cache_mb": before_cache_mb, "rss_mb": _get_rss_mb()}
@@ -752,7 +820,7 @@ async def embeddings(req: EmbeddingRequest):
         return {"error": {"message": "input must be a string or a list of strings", "type": "invalid_request_error"}}
     texts = [t if t else " " for t in texts]
     async with lock:
-        arr, tokens, elapsed = await asyncio.to_thread(embed_texts, texts, req.dimensions, req.input_type)
+        arr, tokens, elapsed = await _metal_thread(embed_texts, texts, req.dimensions, req.input_type)
         identity = _model_identity()
     data = [{"object": "embedding", "index": i, "embedding": vec.tolist()} for i, vec in enumerate(arr)]
     return {
@@ -820,7 +888,7 @@ async def switch_model(payload: dict):
         return dim
 
     async with lock:
-        dim = await asyncio.to_thread(_swap)
+        dim = await _metal_thread(_swap)
     rss_mb = _get_rss_mb()
     return {"ok": True, "modelId": model_id, "servedName": served_name, "dim": dim, "rssMb": rss_mb, "cacheLimitMb": CACHE_LIMIT_MB, "ceiling_mb": CEILING_MB, "base_active_mb": BASE_ACTIVE_MB, "cache_limit_mb": CACHE_LIMIT_MB}
 

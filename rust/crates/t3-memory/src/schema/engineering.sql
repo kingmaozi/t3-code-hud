@@ -93,5 +93,11 @@ SELECT m.*,
     EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(tags_json) THEN tags_json ELSE '[]' END)
         WHERE lower(trim(value,char(9,10,11,12,13,32))) IN ('pinned','core')) AS pinned
 FROM memories m WHERE lower(trim(project_slug)) NOT IN ('','global','_global')
-    AND substr(project_root,1,1)='/' AND coalesce(memory_scope,'') IN ('','shared','worktree')
+    -- Absolute POSIX, Windows drive/UNC, and canonical Win32 verbatim paths.
+    AND (substr(project_root,1,1)='/'
+        OR project_root GLOB '[A-Za-z]:[/\]*'
+        OR project_root GLOB '\\[^?./\]*\[^/\]*'
+        OR project_root GLOB '\\[?]\[A-Za-z]:\*'
+        OR project_root GLOB '\\[?]\UNC\[^/\]*\[^/\]*')
+    AND coalesce(memory_scope,'') IN ('','shared','worktree')
     AND (memory_scope IS NOT 'worktree' OR length(worktree_id)>0);

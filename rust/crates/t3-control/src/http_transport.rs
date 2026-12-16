@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -582,34 +582,60 @@ impl CurlStdinTransport {
     }
 }
 
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 impl HttpTransport for CurlStdinTransport {
     fn request(&self, req: &HttpRequest) -> T3Result<HttpResponse> {
         const HEADER_HEADROOM_BYTES: usize = 64 * 1024;
         let inv = build_curl_invocation(req)?;
-        let mut child = self.build_command(&inv).spawn()?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&inv.stdin_config)?;
-            stdin.flush()?;
-        }
-
         let read_limit = req
             .max_bytes
             .saturating_add(HEADER_HEADROOM_BYTES)
             .saturating_add(1);
-        let mut stdout_buf = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            stdout
-                .take(read_limit as u64)
-                .read_to_end(&mut stdout_buf)?;
-        }
-
-        let mut stderr_buf = Vec::new();
-        if let Some(stderr) = child.stderr.take() {
-            stderr.take(8 * 1024).read_to_end(&mut stderr_buf)?;
-        }
-
-        let status = child.wait()?;
+        let (status, stdout_buf, stderr_buf) = std::thread::scope(|scope| -> T3Result<_> {
+            // Keep the guard inside the scope so a failed stdin write kills curl
+            // before scope exit waits for either pipe reader.
+            let mut guard = ChildGuard(Some(self.build_command(&inv).spawn()?));
+            let missing = || T3Error::Protocol("missing curl pipe".into());
+            let child = guard.0.as_mut().ok_or_else(missing)?;
+            let stdout = child.stdout.take().ok_or_else(missing)?;
+            let mut stderr = child.stderr.take().ok_or_else(missing)?;
+            let stdout_reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut buf = Vec::new();
+                stdout.take(read_limit as u64).read_to_end(&mut buf)?;
+                Ok::<_, std::io::Error>(buf)
+            })?;
+            let stderr_reader = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut buf = Vec::new();
+                stderr.by_ref().take(8 * 1024).read_to_end(&mut buf)?;
+                // Discard excess diagnostics without closing the pipe on a live writer.
+                std::io::copy(&mut stderr, &mut std::io::sink())?;
+                Ok::<_, std::io::Error>(buf)
+            })?;
+            let mut stdin = child.stdin.take().ok_or_else(missing)?;
+            stdin.write_all(&inv.stdin_config)?;
+            drop(stdin);
+            let reader_failed = |_| T3Error::Protocol("curl pipe reader failed".into());
+            let stdout_buf = stdout_reader.join().map_err(reader_failed)??;
+            if stdout_buf.len() >= read_limit {
+                return Err(T3Error::Protocol(
+                    "HTTP response exceeded maximum byte budget".into(),
+                ));
+            }
+            let stderr_buf = stderr_reader.join().map_err(reader_failed)??;
+            let status = child.wait()?;
+            guard.0 = None;
+            Ok((status, stdout_buf, stderr_buf))
+        })?;
         if !status.success() {
             let err_msg = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
             return Err(T3Error::Protocol(format!(
@@ -617,12 +643,6 @@ impl HttpTransport for CurlStdinTransport {
                 status.code()
             )));
         }
-        if stdout_buf.len() >= read_limit {
-            return Err(T3Error::Protocol(
-                "HTTP response exceeded maximum byte budget".to_owned(),
-            ));
-        }
-
         parse_curl_include_response(&stdout_buf, req.max_bytes)
     }
 }
@@ -705,6 +725,63 @@ impl HttpTransport for MockHttpTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn curl_drains_large_stderr_and_reaps_after_stdin_error() -> T3Result<()> {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("t3-curl-pipes-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let script = dir.join("fake-curl");
+        let pid_file = dir.join("pid");
+        let transport = CurlStdinTransport::with_binary(script.to_string_lossy());
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+cat >/dev/null
+dd if=/dev/zero bs=65536 count=16 >&2 2>/dev/null || exit 1
+printf 'HTTP/1.1 200 OK\r\n\r\nok'
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = transport.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(worker.request(&HttpRequest::get(
+                "https://example.com",
+                Duration::from_secs(2),
+                32,
+            )));
+        });
+        let response = rx.recv_timeout(Duration::from_secs(3));
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+echo $$ > "$(dirname "$0")/pid"
+exec 0<&-
+exec sleep 5
+"#,
+        )?;
+        let result = transport.request(&HttpRequest::post_json(
+            "https://example.com",
+            vec![b'a'; 2 * 1024 * 1024],
+            Duration::from_secs(2),
+            32,
+        ));
+        let pid = fs::read_to_string(pid_file)?
+            .trim()
+            .parse::<i32>()
+            .map_err(|e| T3Error::Other(e.to_string()))?;
+        fs::remove_dir_all(dir)?;
+        assert!(matches!(result, Err(T3Error::Io(_))));
+        assert!(!crate::pid_is_alive(pid)?);
+        assert_eq!(
+            response.map_err(|e| T3Error::Other(e.to_string()))??.body,
+            b"ok"
+        );
+        Ok(())
+    }
 
     #[test]
     fn curl_invocation_never_exposes_secrets_in_argv() -> T3Result<()> {

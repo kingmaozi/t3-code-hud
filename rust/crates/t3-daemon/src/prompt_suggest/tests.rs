@@ -399,3 +399,32 @@ fn claude_gateway_auto_and_prefix() -> TestResult {
     server.join().map_err(|_| "mock server")??;
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn gateway_rejects_linked_and_oversized_settings() -> TestResult {
+    use std::os::unix::fs::symlink;
+    let home = std::env::temp_dir().join(format!("t3-gateway-{}", std::process::id()));
+    fs::create_dir(&home)?;
+    fs::create_dir(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".t3/userdata"))?;
+    let target = home.join("outside.json");
+    fs::write(
+        &target,
+        r#"{"model":"linked","textGenerationModelSelection":{"instanceId":"claudeAgent","model":"linked"}}"#,
+    )?;
+    let claude = home.join(".claude/settings.json");
+    symlink(&target, &claude)?;
+    let linked = Gateway::load(&home, "claude_code");
+    fs::remove_file(&claude)?;
+    fs::write(&claude, vec![b' '; 2 * 1024 * 1024 + 1])?;
+    let large = Gateway::load(&home, "claude_code");
+    fs::remove_file(&claude)?;
+    symlink(&target, home.join(".t3/userdata/settings.json"))?;
+    let selection = Gateway::load(&home, "claude_code")?;
+    fs::remove_dir_all(home)?;
+    assert!(matches!(linked, Err("GATEWAY_SETTINGS_READ")));
+    assert!(matches!(large, Err("GATEWAY_SETTINGS_READ")));
+    assert_eq!(selection.preferred, None);
+    Ok(())
+}

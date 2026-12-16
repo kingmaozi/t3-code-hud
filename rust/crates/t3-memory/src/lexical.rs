@@ -3,7 +3,7 @@ use t3_core::sha256_hex;
 
 fn cjk(c: char) -> bool {
     c.is_alphanumeric()
-        && matches!(c as u32, 0x3040..=0x30ff | 0x3400..=0x9fff | 0xac00..=0xd7af |
+        && matches!(c as u32, 0x1100..=0x11ff | 0x3040..=0x30ff | 0x3130..=0x318f | 0x31f0..=0x31ff | 0x3400..=0x9fff | 0xac00..=0xd7af |
         0xf900..=0xfaff | 0x20000..=0x323af)
 }
 
@@ -91,4 +91,15 @@ pub(crate) fn project_token(slug: &str) -> String {
 
 pub(crate) fn stream(title: &str, body: &str, tags: &str) -> String {
     terms(&format!("{title} {body} {tags}"), false).join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn m0_jamo_and_katakana_extensions_form_cjk_bigrams() {
+        for run in ["ᄀᄁᄂ", "ㄱㄲㄳ", "ㇰㇱㇲ"] {
+            assert_eq!(super::terms(run, true).len(), 2, "{run}");
+            assert_eq!(super::terms(run, false).len(), 5, "{run}");
+        }
+    }
 }

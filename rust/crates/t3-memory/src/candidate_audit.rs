@@ -5,7 +5,7 @@ use super::{
     types::{BoundProject, PendingProjection},
 };
 use crate::{
-    schema::{engineering, run_in_immediate_tx, sqlite_err, upsert_record},
+    schema::{engineering, run_in_immediate_tx, sqlite_err},
     time::{generate_revision_id, now_iso},
 };
 use rusqlite::{Connection, params};
@@ -112,7 +112,7 @@ impl MemoryVault {
                         && f.evidence_state != "drifted"
                         && !f.protected
                     {
-                        let changed=c.execute("UPDATE records SET evidence_state='drifted',current_rev_id=?3,updated_at=?4 WHERE id=?1 AND current_rev_id=?2 AND protected=0",
+                        let changed=c.execute("UPDATE records SET evidence_state='drifted',current_rev_id=?3,updated_at=?4 WHERE id=?1 AND current_rev_id=?2 AND protected=0 AND lifecycle_state='active'",
                             params![f.id,f.rev,generate_revision_id(),projection.updated_at]).map_err(sqlite_err)?;
                         let module = crate::schema::parse_module(&f.module);
                         if changed == 1 && !projection.modules.contains(&module) {
@@ -166,11 +166,7 @@ impl MemoryVault {
                 if n != 1 {
                     return Err(T3Error::Protocol("candidate changed during review".into()));
                 }
-                c.execute(
-                    "UPDATE memories SET version=version+1,updated_at=?2 WHERE id=?1",
-                    params![f.id, projection.updated_at],
-                )
-                .map_err(sqlite_err)?;
+                engineering::sync_review_version(c, &f.id, &projection.updated_at)?;
                 if approve {
                     Self::record_pending_projection_in_tx(c, &projection)?
                 }
@@ -245,8 +241,7 @@ pub(super) fn proposal(c: &Connection, item: &MemoryRecord, payload: Value) -> T
     {
         return Ok(());
     }
-    upsert_record(c, item)?;
-    engineering::apply(
+    engineering::save(
         c,
         item,
         &RecordSpec {

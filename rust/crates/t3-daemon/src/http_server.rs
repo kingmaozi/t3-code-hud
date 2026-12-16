@@ -263,6 +263,17 @@ struct HttpContext {
     sse_heartbeat: Duration,
 }
 
+fn reject_overload(stream: &TcpStream) -> io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_millis(100)))?;
+    write_json_response(
+        stream,
+        503,
+        "Service Unavailable",
+        None,
+        &json!({ "ok": false, "code": "SERVER_BUSY", "error": "too many concurrent HTTP requests" }),
+    )
+}
+
 fn run_accept_loop(listener: TcpListener, ctx: Arc<HttpContext>, shutdown: Arc<AtomicBool>) {
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::Acquire) {
@@ -284,25 +295,19 @@ fn run_accept_loop(listener: TcpListener, ctx: Arc<HttpContext>, shutdown: Arc<A
         }
 
         let Some(permit) = ctx.drain.try_acquire_http(MAX_HTTP_WORKERS) else {
-            let _ = write_json_response(
-                &stream,
-                503,
-                "Service Unavailable",
-                None,
-                &json!({ "ok": false, "code": "SERVER_BUSY", "error": "too many concurrent HTTP requests" }),
-            );
+            let _ = reject_overload(&stream);
             continue;
         };
 
         let worker_ctx = Arc::clone(&ctx);
         let spawned = thread::Builder::new()
             .name("t3-daemon-http-worker".to_owned())
-            .spawn(move || {
-                let _permit = permit;
-                handle_connection(stream, worker_ctx);
-            });
+            .spawn(move || handle_connection(stream, worker_ctx, permit));
         if spawned.is_err() {
-            // Permit drops automatically and notifies drain tracker.
+            ctx.router
+                .counters
+                .http_spawn_failures
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -373,7 +378,7 @@ fn write_parse_error(stream: &TcpStream, cors: Option<&str>, err: ParseError) {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, ctx: Arc<HttpContext>) {
+fn handle_connection(mut stream: TcpStream, ctx: Arc<HttpContext>, http_permit: HttpWorkerPermit) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(DEFAULT_WRITE_TIMEOUT));
 
@@ -484,7 +489,7 @@ fn handle_connection(mut stream: TcpStream, ctx: Arc<HttpContext>) {
             );
             return;
         }
-        handle_sse(&mut stream, cors.as_deref(), &ctx);
+        handle_sse(&mut stream, cors.as_deref(), &ctx, http_permit);
         return;
     }
 
@@ -707,7 +712,12 @@ fn handle_reload(stream: &TcpStream, body: &[u8], cors: Option<&str>, ctx: &Http
     let _ = write_json_response(stream, 200, "OK", cors, &response);
 }
 
-fn handle_sse(stream: &mut TcpStream, cors: Option<&str>, ctx: &HttpContext) {
+fn handle_sse(
+    stream: &mut TcpStream,
+    cors: Option<&str>,
+    ctx: &HttpContext,
+    http_permit: HttpWorkerPermit,
+) {
     let Some(_sse_permit) = ctx.drain.try_acquire_sse(MAX_SSE_WORKERS) else {
         let _ = write_json_response(
             stream,
@@ -719,6 +729,7 @@ fn handle_sse(stream: &mut TcpStream, cors: Option<&str>, ctx: &HttpContext) {
         return;
     };
 
+    drop(http_permit);
     let mut header_block = String::from(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n",
     );
@@ -1285,6 +1296,87 @@ mod tests {
     }
 
     #[test]
+    fn busy_reply_times_out_on_a_full_send_buffer() -> io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let _unread = TcpStream::connect(listener.local_addr()?)?;
+        let (mut stream, _) = listener.accept()?;
+        // Establish real backpressure first. A small 503 normally fits even if
+        // the peer never reads, so an idle connection alone cannot test timeout.
+        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+        let blocked = |err: &io::Error| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        };
+        let chunk = [0; 32 * 1024];
+        loop {
+            match stream.write_all(&chunk) {
+                Ok(()) => {}
+                Err(e) if blocked(&e) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        assert!(reject_overload(&stream).is_err_and(|e| blocked(&e)));
+        let timeout = stream
+            .write_timeout()?
+            .ok_or_else(|| io::Error::other("missing write timeout"))?;
+        assert!(timeout >= Duration::from_millis(90) && timeout <= Duration::from_millis(120));
+        Ok(())
+    }
+
+    #[test]
+    fn eight_sse_clients_leave_sixteen_http_slots_and_overload_does_not_stall_accept()
+    -> T3Result<()> {
+        use std::io::BufRead;
+        let dir = TestDir::new("full")?;
+        let token = "a".repeat(64);
+        let server = HttpServerHandle::start(
+            0,
+            token.clone(),
+            Arc::new(RwLock::new(OriginPolicy::new(None, None))),
+            make_test_router(&dir.0)?,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let connect = || -> io::Result<TcpStream> {
+            let s = TcpStream::connect(server.local_addr())?;
+            s.set_read_timeout(Some(Duration::from_secs(2)))?;
+            Ok(s)
+        };
+        let mut events = Vec::new();
+        for _ in 0..8 {
+            let mut stream = connect()?;
+            write!(
+                stream,
+                "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nX-T3-Hud-Token: {token}\r\n\r\n"
+            )?;
+            let mut reader = io::BufReader::new(stream);
+            let mut line = String::new();
+            while !line.contains("event: ready") {
+                assert_ne!(reader.read_line(&mut line)?, 0);
+            }
+            events.push(reader);
+        }
+        assert_eq!(server.drain.counts.lock().ok().map(|v| *v), Some((0, 8)));
+        let clients = (0..16).map(|_| connect()).collect::<io::Result<Vec<_>>>()?;
+        // Leave the 17th peer unread and verify the next connection is still accepted.
+        let mut stalled = connect()?;
+        let mut next = connect()?;
+        for peer in [&mut next, &mut stalled] {
+            let mut response = String::new();
+            peer.read_to_string(&mut response)?;
+            assert!(response.starts_with("HTTP/1.1 503 "));
+            assert!(response.contains("SERVER_BUSY"));
+        }
+        assert_eq!(server.drain.counts.lock().ok().map(|v| *v), Some((16, 8)));
+        drop(clients);
+        server.shutdown();
+        assert_eq!(server.drain.counts.lock().ok().map(|v| *v), Some((0, 0)));
+        Ok(())
+    }
+
+    #[test]
     fn prompt_suggest_pending_gateway_does_not_block_other_rpc()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::BufRead;
@@ -1344,6 +1436,12 @@ mod tests {
         }
         assert!(size > 0);
         reader.read_exact(&mut vec![0; size])?;
+        let (status, busy) = send_raw_and_read(server.local_addr(), &predict, false)?;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&busy)?,
+            json!({"ok":false,"code":"BUSY","error":"BUSY","suggestion":""})
+        );
         let (status, response) = send_raw_and_read(
             server.local_addr(),
             &request(json!({"action":"promptSuggestion:config:get"})),
@@ -1359,6 +1457,18 @@ mod tests {
         )?;
         let mut response = String::new();
         client.read_to_string(&mut response)?;
+        // Both the successful request and subsequent early errors must release the guard.
+        for _ in 0..2 {
+            let (_, reply) = send_raw_and_read(
+                server.local_addr(),
+                &request(json!({"action":"promptSuggestion:predict","payload":{}})),
+                false,
+            )?;
+            assert_eq!(
+                serde_json::from_str::<Value>(&reply)?["code"],
+                "INVALID_CONTEXT"
+            );
+        }
         server.shutdown();
         let result = response
             .split_once("\r\n\r\n")

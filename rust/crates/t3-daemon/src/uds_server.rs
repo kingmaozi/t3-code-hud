@@ -7,7 +7,7 @@
 //!   ownership via non-blocking [`FlockGuard`].
 //! - Safely removes stale (`S_IFSOCK`, unconnectable) sockets via dirfd-anchored `unlinkat`,
 //!   while refusing symlinks, regular files, directories, and live listeners.
-//! - Binds under a serialized `umask(0o177)`, applies dirfd-anchored `fchmodat(..., 0o600)`,
+//! - Binds under a serialized `umask(0o077)`, applies dirfd-anchored `fchmodat(..., 0o600)`,
 //!   and pins `(dev, ino)` ownership via `fstatat(AT_SYMLINK_NOFOLLOW)`.
 //! - Verifies every accepted peer's effective UID (`getpeereid` on macOS/BSD, `SO_PEERCRED`
 //!   on Linux) against `geteuid()` BEFORE reading or dispatching any RPC.
@@ -53,7 +53,7 @@ const UDS_READ_POLL_SLICE: Duration = Duration::from_millis(100);
 #[cfg(unix)]
 const MAX_UNIX_SOCK_PATH_BYTES: usize = 103;
 
-/// Serializes process-wide `umask(0o177)` adjustments while creating private Unix sockets.
+/// Serializes process-wide `umask(0o077)` adjustments while creating private Unix sockets.
 #[cfg(unix)]
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
@@ -195,7 +195,7 @@ impl UdsServerHandle {
         let _ = dir_guard.assert_no_symlink_segments(Path::new(&leaf), true)?;
         prepare_socket_slot(&dir_guard, &leaf, &canonical_socket_path)?;
 
-        // 4. Bind under restrictive umask(0o177), enforce 0o600 via dirfd-anchored fchmodat,
+        // 4. Bind under restrictive umask(0o077), enforce 0o600 via dirfd-anchored fchmodat,
         //    and pin (dev, ino) inside the anchored SafePathGuard.
         let listener = bind_private_unix_listener(&canonical_socket_path)?;
         let bound_dev_ino = match lock_and_pin_socket(&dir_guard, &leaf) {
@@ -432,6 +432,18 @@ fn read_peer_euid(stream: &UnixStream) -> io::Result<u32> {
 }
 
 #[cfg(unix)]
+fn reject_overload(stream: &mut UnixStream) -> io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_millis(100)))?;
+    write_jsonl(
+        stream,
+        &json!({
+            "id": Value::Null,
+            "result": { "ok": false, "code": "SERVER_BUSY", "error": "too many concurrent UDS clients" }
+        }),
+    )
+}
+
+#[cfg(unix)]
 fn run_uds_accept_loop(
     listener: UnixListener,
     router: Arc<HubRouter>,
@@ -464,13 +476,7 @@ fn run_uds_accept_loop(
         }
 
         let Some(permit) = drain.try_acquire(MAX_UDS_WORKERS) else {
-            let _ = write_jsonl(
-                &mut stream,
-                &json!({
-                    "id": Value::Null,
-                    "result": { "ok": false, "code": "SERVER_BUSY", "error": "too many concurrent UDS clients" }
-                }),
-            );
+            let _ = reject_overload(&mut stream);
             continue;
         };
 
@@ -665,10 +671,10 @@ struct UmaskGuard {
 
 #[cfg(unix)]
 impl UmaskGuard {
-    fn set(mask: libc::mode_t) -> Self {
+    fn for_socket_bind() -> Self {
         // SAFETY: `umask()` is safe and always returns the previous process umask.
         // Callers hold `UMASK_LOCK` to avoid racing other threads binding sockets.
-        let previous = unsafe { libc::umask(mask) };
+        let previous = unsafe { libc::umask(0o077) };
         Self { previous }
     }
 }
@@ -688,7 +694,10 @@ fn bind_private_unix_listener(canonical_socket_path: &Path) -> T3Result<UnixList
     let _guard = UMASK_LOCK
         .lock()
         .map_err(|_| T3Error::Other("umask lock poisoned".to_owned()))?;
-    let _umask = UmaskGuard::set(0o177);
+    // umask is process-wide. Preserve owner traversal for directories created by
+    // concurrent workers while denying all group/other access from bind onward.
+    // lock_and_pin_socket sets and verifies 0600 before the accept thread starts.
+    let _umask = UmaskGuard::for_socket_bind();
     Ok(UnixListener::bind(canonical_socket_path)?)
 }
 
@@ -1181,6 +1190,89 @@ mod tests {
         );
         assert!(matches!(err_sym, Err(T3Error::SymlinkEscape { .. })));
 
+        Ok(())
+    }
+
+    #[test]
+    fn socket_umask_keeps_concurrent_directories_private_and_traversable() -> T3Result<()> {
+        let dir = ShortTempDir::new("mask")?;
+        let path = dir.0.join("worker");
+        {
+            let _lock = UMASK_LOCK
+                .lock()
+                .map_err(|_| T3Error::Other("umask lock poisoned".into()))?;
+            let _mask = UmaskGuard::for_socket_bind();
+            fs::DirBuilder::new().mode(0o777).create(&path)?;
+        }
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o777, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn busy_reply_times_out_on_a_full_send_buffer() -> io::Result<()> {
+        let (mut stream, _unread) = UnixStream::pair()?;
+        // Establish real backpressure first. A short JSONL reply normally fits even if
+        // the peer never reads, so an idle connection alone cannot test timeout.
+        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+        let blocked = |err: &io::Error| {
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            )
+        };
+        let chunk = [0; 32 * 1024];
+        loop {
+            match stream.write_all(&chunk) {
+                Ok(()) => {}
+                Err(e) if blocked(&e) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        assert!(reject_overload(&mut stream).is_err_and(|e| blocked(&e)));
+        let timeout = stream
+            .write_timeout()?
+            .ok_or_else(|| io::Error::other("missing write timeout"))?;
+        assert!(timeout >= Duration::from_millis(90) && timeout <= Duration::from_millis(120));
+        Ok(())
+    }
+
+    #[test]
+    fn full_uds_pool_rejects_unread_peer_and_keeps_accepting() -> T3Result<()> {
+        use std::io::Read;
+        let dir = ShortTempDir::new("full")?;
+        let handle = UdsServerHandle::start(
+            dir.0.join("priv/hubd.sock"),
+            make_minimal_router(&dir.0)?,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let connect = || UnixStream::connect(handle.socket_path());
+        let mut clients = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for count in 1..=16 {
+            clients.push(connect()?);
+            while handle.drain.active.lock().ok().map(|v| *v) != Some(count) {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let stalled = connect()?;
+        let next = connect()?;
+        // Darwin can reject SO_RCVTIMEO once the server has closed a busy socket.
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for mut peer in [next, stalled] {
+                let mut reply = String::new();
+                let _ = tx.send(peer.read_to_string(&mut reply).map(|_| reply));
+            }
+        });
+        for _ in 0..2 {
+            let reply = rx
+                .recv_timeout(Duration::from_secs(2))
+                .map_err(|e| T3Error::Other(e.to_string()))??;
+            assert!(reply.contains("SERVER_BUSY"));
+        }
+        assert_eq!(handle.drain.active.lock().ok().map(|v| *v), Some(16));
+        handle.shutdown();
         Ok(())
     }
 

@@ -166,7 +166,6 @@ function ghost(editor: HTMLElement, text: string): () => void {
   const rect = editor.getBoundingClientRect();
   const host = editor.parentElement!;
   const pos = host.style.position;
-  if (getComputedStyle(host).position === "static") host.style.position = "relative";
   const parent = host.getBoundingClientRect();
   Object.assign(hint.style, {
     position: "absolute", pointerEvents: "none", zIndex: "1", overflow: "hidden", whiteSpace: "pre", textOverflow: "ellipsis",
@@ -177,9 +176,11 @@ function ghost(editor: HTMLElement, text: string): () => void {
   const placeholder = editor.getAttribute("placeholder");
   const sibling = host.querySelector<HTMLElement>('[data-placeholder],[data-lexical-placeholder],[data-slot="composer-placeholder"]');
   const visibility = sibling?.style.visibility;
+  const needsPosition = getComputedStyle(host).position === "static";
+  host.appendChild(hint);
+  if (needsPosition) host.style.position = "relative";
   if (placeholder) editor.removeAttribute("placeholder");
   if (sibling && !sibling.contains(editor) && !editor.contains(sibling)) sibling.style.visibility = "hidden";
-  host.appendChild(hint);
   return () => {
     hint.remove();
     if (placeholder && !editor.hasAttribute("placeholder")) editor.setAttribute("placeholder", placeholder);
@@ -188,14 +189,29 @@ function ghost(editor: HTMLElement, text: string): () => void {
   };
 }
 
-function insertPrompt(editor: HTMLElement, text: string): void {
-  if (editor.tagName === "TEXTAREA") {
-    (editor as HTMLTextAreaElement).setRangeText(text, 0, 0, "end");
+function insertPrompt(editor: HTMLElement, text: string): boolean {
+  try {
+    if (editor.tagName === "TEXTAREA") {
+      (editor as HTMLTextAreaElement).setRangeText(text, 0, 0, "end");
+    } else {
+      const selection = document.getSelection();
+      if (!selection || !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode)) return false;
+      if (document.execCommand("insertText", false, text)) return true;
+      // A beforeinput handler may have moved the caret or replaced the composer.
+      if (!editor.isContentEditable || emptyEditor() !== editor || selection.rangeCount !== 1) return false;
+      const range = selection.getRangeAt(0);
+      if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) return false;
+      const node = document.createTextNode(text);
+      range.insertNode(node);
+      range.setStartAfter(node);
+      range.collapse(true);
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
     editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-  } else {
-    const selection = document.getSelection();
-    if (!selection || !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode)) return;
-    document.execCommand("insertText", false, text);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -214,6 +230,7 @@ export function installPromptSuggestions() {
   let generation = 0;
   let configEpoch = 0;
   let closed = false;
+  let inserting = false;
 
   function remember(key: string, text?: string): void {
     settled.add(key);
@@ -238,17 +255,23 @@ export function installPromptSuggestions() {
   }
 
   function deliver(job: { turn: Pick<Turn, "threadId" | "runId" | "key">; editor: HTMLElement; text: string }, text: string): void {
-    delivered = job.turn.key;
-    if (ws?.hasPromptSubscription(job.turn.threadId)) ws.injectPromptSuggestion(job.turn.threadId, job.turn.runId, text);
-    else {
+    if (!ws?.hasPromptSubscription(job.turn.threadId) || ws.injectPromptSuggestion(job.turn.threadId, job.turn.runId, text) !== true) {
       job.text = text;
-      removeGhost = ghost(job.editor, text);
+      try {
+        removeGhost = ghost(job.editor, text);
+      } catch {
+        // Also release cached jobs when the composer disappears during mount.
+        cancel();
+        return;
+      }
     }
+    delivered = job.turn.key;
   }
 
   function failed(key: string): void {
     const n = (failures.get(key) || 0) + 1;
     failures.set(key, n);
+    if (failures.size > 256) failures.delete(failures.keys().next().value!);
     if (n >= 2) remember(key);
   }
 
@@ -342,7 +365,7 @@ export function installPromptSuggestions() {
     remember(key);
   }
   function edited(event: Event): void {
-    if (current?.editor.contains(event.target as Node)) {
+    if (!inserting && current?.editor.contains(event.target as Node)) {
       dismiss(current.turn.key);
       cancel();
     }
@@ -354,14 +377,21 @@ export function installPromptSuggestions() {
       return cancel();
     }
     if (event.key !== "Tab" || !removeGhost || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
-    const { editor, text } = current;
+    const job = current;
+    const { editor, text } = job;
     const turn = activeTurn();
     if (!turn || turn.status !== "completed" || !valid(turn, editor)) return cancel();
     event.preventDefault();
     event.stopImmediatePropagation();
-    dismiss(current.turn.key);
-    cancel();
-    insertPrompt(editor, text);
+    inserting = true;
+    try {
+      if (insertPrompt(editor, text) && current === job) {
+        dismiss(job.turn.key);
+        cancel();
+      }
+    } finally {
+      inserting = false;
+    }
   }
   window.addEventListener("t3-hub-prompt-suggestion-config", configure);
   window.addEventListener("keydown", keydown, true);

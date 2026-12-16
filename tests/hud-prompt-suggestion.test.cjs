@@ -12,7 +12,7 @@ function section(start, end, src = bundle) {
   assert.ok(a >= 0 && b > a, start);
   return src.slice(a, b);
 }
-const socketCode = section("(function installT3HudWsRpc()", "var previousDrawers;");
+const socketCode = section("// src/renderer/ws-rpc.ts", "var previousDrawers;");
 const prompts = section("// src/renderer/prompt-suggestion.ts", "// src/renderer/lifecycle.ts");
 const projection = ["getHudReactRoot", "extractEnvironmentIdFromRouteHint", "extractLastThreadIdFromHint", "toEpochMs", "readFiberThreadProjection"]
   .map(name => bundle.match(new RegExp("  function " + name + "\\([^]*?\\n  \\}"))[0]).join("\n");
@@ -28,6 +28,7 @@ function fixture() {
     send(data) { this.sent.push(JSON.parse(data)); }
     receive(frame) { this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) })); }
   }
+  const originalSend = Socket.prototype.send;
   const p = {
     thread: { id: "thread:main", modelSelection: { provider: "antigravity" }, parentThreadId: null },
     latestRun: { id: "r1", status: "completed", completedAt: Date.now() },
@@ -55,7 +56,7 @@ function fixture() {
     setRangeText(text) { this.value = text; }, dispatchEvent(event) { inputs.push(event.type); },
   };
   const ctx = vm.createContext({
-    window, MessageEvent, InputEvent: class { constructor(type) { this.type = type; } },
+    window, MessageEvent, InputEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     document: {
       addEventListener: window.addEventListener, removeEventListener: window.removeEventListener,
       getElementById: () => ({ __reactContainer$test: { stateNode: { current: fiber } } }),
@@ -81,12 +82,12 @@ function fixture() {
   fire("t3-hub-prompt-suggestion-config", { detail: { enabled: true } });
   // Configure now schedules an immediate check. Each test sets its own initial turn first.
   controller.cancel();
-  return { ctx, window, ws, socket, p, fiber, calls, host, editor, inputs, tick, key, fire, timers, listeners, controller };
+  return { ctx, window, ws, socket, Socket, originalSend, p, fiber, calls, host, editor, inputs, tick, key, fire, timers, listeners, controller };
 }
 
-test("v6 tracks batch subscriptions, preserves numeric requestId, only synthetic Ack is swallowed", async () => {
+test("v7 tracks batch subscriptions, preserves numeric requestId, only synthetic Ack is swallowed", async () => {
   const { ws, socket, tick, window } = fixture();
-  assert.equal(ws.version, 6);
+  assert.equal(ws.version, 7);
   socket.send(JSON.stringify([request]));
   assert.ok(ws.hasPromptSubscription("thread:main"));
   const received = [], native = [];
@@ -118,6 +119,153 @@ test("v6 tracks batch subscriptions, preserves numeric requestId, only synthetic
   socket.send(JSON.stringify(request));
   socket.dispatchEvent(new Event("close"));
   assert.equal(ws.hasPromptSubscription("thread:main"), false);
+});
+
+test("real chunks get Ack priority during the synthetic timeout, including batches and empty suggestions", () => {
+  for (const nativeFirst of [true, false]) {
+    const { socket, ws, timers } = fixture();
+    socket.send(JSON.stringify(request));
+    const native = () => socket.receive([chunk("native"), chunk("")]);
+    if (nativeFirst) native();
+    assert.ok(ws.injectPromptSuggestion("thread:main", "r2", "local"));
+    if (!nativeFirst) native();
+    socket.send(JSON.stringify(ack));
+    assert.deepEqual(socket.sent[1], ack);
+    assert.equal(timers.size, 1);
+    const unrelated = { _tag: "Ping", payload: { ...ack, tag: request.tag } };
+    socket.send(JSON.stringify([unrelated, ack, ack, { ...ack, requestId: 18 }]));
+    assert.deepEqual(socket.sent[2], [unrelated, ack, { ...ack, requestId: 18 }]);
+    assert.equal(timers.size, 0);
+    socket.send(JSON.stringify(ack));
+    assert.deepEqual(socket.sent[3], ack);
+  }
+});
+
+test("synthetic timeout only expires its own frame and escaped JSON tags are recognized", () => {
+  const { socket, ws, timers } = fixture();
+  socket.send(JSON.stringify(request));
+  for (const id of ["a", "b"]) assert.ok(ws.injectPromptSuggestion("thread:main", id, "next"));
+  const [first, second] = timers.keys();
+  socket.send(String.raw`{"_tag":"\u0041ck","requestId":17}`);
+  assert.equal(socket.sent.length, 1);
+  assert.deepEqual([...timers.keys()], [second]);
+  first(); // An already-queued timeout cannot consume the second frame.
+  socket.send(JSON.stringify(ack));
+  assert.equal(socket.sent.length, 1);
+  assert.equal(timers.size, 0);
+});
+
+test("idle sockets skip JSON decoding and resume it only for a subscription or pending RPC", async () => {
+  const { ctx, socket, window } = fixture();
+  let parses = 0;
+  ctx.JSON = { ...JSON, stringify: JSON.stringify, parse(text) { parses++; return JSON.parse(text); } };
+  socket.receive(chunk("idle"));
+  assert.equal(parses, 0);
+  socket.send(JSON.stringify(request));
+  parses = 0;
+  socket.receive({ _tag: "Exit", requestId: 17 });
+  socket.receive(chunk("idle"));
+  assert.equal(parses, 1);
+  const rpc = window.__t3HudRemoteRpc("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "test", {});
+  parses = 0;
+  socket.receive({ _tag: "Exit", requestId: socket.sent.at(-1).id, exit: { _tag: "Failure" } });
+  await rpc;
+  socket.receive(chunk("idle"));
+  assert.equal(parses, 1);
+});
+
+test("v7 reload transfers live subscriptions and only the current owner can release sockets and pending timers", async () => {
+  const f = fixture();
+  const { window, socket, ws, Socket, originalSend, timers } = f;
+  socket.send(JSON.stringify(request));
+  const ctor = window.WebSocket, send = Socket.prototype.send;
+  const dispose = vm.runInContext("(() => {" + socketCode + "\nreturn disposeWsRpc; })()", f.ctx);
+  f.ctx.disposeWsRpc();
+  assert.equal(window.WebSocket, ctor);
+  assert.equal(Socket.prototype.send, send);
+  assert.equal(window.__t3HudWsRpcState, ws);
+  assert.ok(ws.injectPromptSuggestion("thread:main", "r1", "local"));
+  const rpc = window.__t3HudRemoteRpc("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "test", {});
+  assert.equal(timers.size, 2);
+  dispose();
+  dispose();
+  assert.equal(timers.size, 0);
+  assert.equal((await rpc).ok, false);
+  assert.equal(window.WebSocket, Socket);
+  assert.equal(Socket.prototype.send, originalSend);
+  assert.equal(window.__t3HudWsRpcState, undefined);
+  assert.equal(window.__t3HudRemoteRpc, undefined);
+  assert.equal(ws.hasPromptSubscription("thread:main"), false);
+  socket.send(JSON.stringify(ack));
+  assert.deepEqual(socket.sent.at(-1), ack);
+});
+
+test("dispose preserves later WebSocket wrappers and leaves retained HUD wrappers inert", () => {
+  const { window, ctx, Socket, ws } = fixture();
+  const laterCtor = class extends window.WebSocket {};
+  const send = Socket.prototype.send;
+  const laterSend = function (data) { return send.call(this, data); };
+  window.WebSocket = laterCtor;
+  Socket.prototype.send = laterSend;
+  ctx.disposeWsRpc();
+  assert.equal(window.WebSocket, laterCtor);
+  assert.equal(Socket.prototype.send, laterSend);
+  const socket = new window.WebSocket();
+  socket.send(JSON.stringify(request));
+  assert.deepEqual(socket.sent, [request]);
+  assert.equal(ws.hasPromptSubscription("thread:main"), false);
+});
+
+test("v7 delegates legacy environments to the previous RPC and restores it on disposal", async () => {
+  const f = fixture();
+  f.ctx.disposeWsRpc();
+  const env = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+  const previous = { version: 6, snapshot: () => ({ version: 6, openSockets: 1, environments: [env] }) };
+  const rpc = async (id, tag) => ({ ok: true, value: [id, tag] });
+  Object.assign(f.window, { __t3HudRemoteRpc: rpc, __t3HudWsRpcState: previous, __t3HudWsRpcInstalled: true });
+  vm.runInContext(socketCode, f.ctx);
+  assert.equal(f.window.__t3HudWsRpcState.version, 7);
+  assert.deepEqual([...f.window.__t3HudWsRpcState.snapshot().environments], [env]);
+  assert.deepEqual((await f.window.__t3HudRemoteRpc(env, "test", {})).value, [env, "test"]);
+  f.ctx.disposeWsRpc();
+  assert.equal(f.window.__t3HudWsRpcState, previous);
+  assert.equal(f.window.__t3HudRemoteRpc, rpc);
+  assert.equal(f.window.__t3HudWsRpcInstalled, true);
+});
+
+test("dispose releases connection waiters before their timeout", async () => {
+  const f = fixture();
+  f.socket.readyState = 0;
+  const rpc = f.window.__t3HudRemoteRpc("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "test", {});
+  assert.deepEqual([...f.timers.values()], [1800]);
+  f.ctx.disposeWsRpc();
+  assert.equal(f.timers.size, 0);
+  assert.equal((await rpc).ok, false);
+});
+
+test("cleanup restores only HUD-owned history hooks and disables retained wrappers", () => {
+  const hooks = section("var origPushState =", 'window.addEventListener("hashchange", onRouteMaybeChanged)');
+  const cleanup = section("window.__t3HudCleanup = () => {", "const snapshots = stopThreadPortals");
+  for (const later of ["pushState", "replaceState"]) {
+    let routes = 0, calls = 0, disposedWs = 0;
+    const original = { pushState() { calls++; }, replaceState() { calls++; } };
+    const history = { ...original };
+    const ctx = vm.createContext({ history, window: {}, prompts: null, disposed: false,
+      onRouteMaybeChanged() { routes++; }, disposeWsRpc() { disposedWs++; } });
+    vm.runInContext(hooks + cleanup + "};", ctx);
+    const hud = history[later];
+    history[later] = function (...args) { return hud.apply(this, args); };
+    const external = history[later];
+    history[later]();
+    ctx.window.__t3HudCleanup();
+    const other = later === "pushState" ? "replaceState" : "pushState";
+    assert.equal(history[later], external);
+    assert.equal(history[other], original[other]);
+    history[later]();
+    assert.equal(routes, 1);
+    assert.equal(calls, 2);
+    assert.equal(disposedWs, 1);
+  }
 });
 
 test("only confirmed AGY main threads with recent completion or running→completed qualify", async () => {
@@ -226,6 +374,64 @@ test("thread changes, new runs, edits, settings changes and disposal invalidate 
     f.controller.dispose();
     for (const handlers of f.listeners.values()) assert.equal(handlers.size, 0);
   }
+});
+
+test("rejected native injection immediately mounts one usable ghost and caches it across route changes", async () => {
+  const f = fixture();
+  f.socket.send(JSON.stringify(request));
+  let attempts = 0;
+  f.ws.injectPromptSuggestion = () => { attempts++; return false; };
+  f.controller.check();
+  f.tick();
+  await flush();
+  assert.match(f.host.hint.textContent, /继续验证功能/);
+  f.controller.check();
+  assert.equal(attempts, 1);
+  f.ctx.getRouteHint = () => "/other";
+  f.controller.check();
+  f.ctx.getRouteHint = () => "/thread:main";
+  f.controller.check();
+  assert.equal(attempts, 2);
+  assert.equal(f.calls.length, 1);
+  f.key("Tab");
+  assert.equal(f.editor.value, "继续验证功能");
+  assert.equal(f.host.hint, undefined);
+});
+
+test("failed ghost mount does not consume delivery and can recover from cache", async () => {
+  const f = fixture();
+  const append = f.host.appendChild;
+  f.host.appendChild = () => { throw new Error("detached"); };
+  f.controller.check();
+  f.tick();
+  await flush();
+  f.controller.check();
+  assert.equal(f.host.style.position, undefined);
+  f.host.appendChild = append;
+  f.controller.check();
+  assert.match(f.host.hint.textContent, /继续验证功能/);
+  assert.equal(f.calls.length, 1);
+});
+
+test("failure counters evict only the oldest of 257 distinct turns", async () => {
+  const f = fixture();
+  let attempts = 0;
+  f.window.__t3HubRpc = async () => { attempts++; return { ok: false }; };
+  async function fail(id) {
+    f.p.latestRun.id = "r" + id;
+    f.controller.check();
+    f.tick();
+    await flush();
+  }
+  for (let i = 0; i <= 256; i++) await fail(i);
+  assert.equal(attempts, 257);
+  await fail(1);
+  await fail(1);
+  assert.equal(attempts, 258);
+  await fail(0);
+  await fail(0);
+  await fail(0);
+  assert.equal(attempts, 260);
 });
 
 test("hot reload fallback Tab inserts without sending, Escape and typing dismiss", async () => {
@@ -364,6 +570,10 @@ test("General settings previews sources, refreshes local models and emits only s
     assert.ok(html.includes(text), text);
   }
   assert.doesNotMatch(html, /magpie|<x"y>/i);
+  assert.match(html, /最近对话.*本机回环网关（127\.0\.0\.1）.*不消耗 AGY 额度.*Tab/);
+  ctx.tr = (_, en) => en;
+  assert.match(ctx.renderPromptSettings(), /recent messages.*local loopback gateway \(127\.0\.0\.1\).*no AGY quota.*Tab/);
+  ctx.tr = zh => zh;
   assert.match(html, /value="high" selected/);
   assert.doesNotMatch(html, /value="on"/);
   assert.match(html, /&lt;x&quot;y>/);
@@ -567,5 +777,50 @@ test("contenteditable acceptance inserts only at a composer-owned selection", as
     await flush();
     f.key("Tab");
     assert.deepEqual(commands, inside ? [["insertText", false, "继续验证功能"]] : []);
+    assert.equal(Boolean(f.host.hint), !inside);
   }
+});
+
+test("contenteditable Tab retains the ghost on failed insertion, then inserts plain text and collapses the caret", async () => {
+  const f = fixture();
+  const { editor, ctx, host } = f;
+  Object.assign(editor, { tagName: "DIV", textContent: "", isContentEditable: true });
+  const actions = [];
+  const range = {
+    startContainer: editor, endContainer: {},
+    insertNode(node) { actions.push("insert"); editor.textContent = node.data; },
+    setStartAfter(node) { actions.push(["after", node.data]); },
+    collapse(toStart) { actions.push(["collapse", toStart]); },
+  };
+  const selection = {
+    anchorNode: editor, focusNode: editor, rangeCount: 1, getRangeAt: () => range,
+    removeAllRanges() { actions.push("remove"); },
+    addRange(value) { assert.equal(value, range); actions.push("add"); },
+  };
+  ctx.document.getSelection = () => selection;
+  ctx.document.execCommand = () => { f.fire("beforeinput", { target: editor }); return false; };
+  ctx.document.createTextNode = data => ({ data });
+  editor.dispatchEvent = event => {
+    actions.push([event.type, event.bubbles, event.inputType, event.data]);
+    f.fire("input", { target: editor });
+  };
+  f.controller.check();
+  f.tick();
+  await flush();
+  const hint = host.hint;
+  assert.ok(hint);
+  f.key("Tab");
+  assert.equal(host.hint, hint);
+  assert.deepEqual(actions, []);
+  range.endContainer = editor;
+  const insert = range.insertNode;
+  range.insertNode = () => { throw new Error("invalid range"); };
+  f.key("Tab");
+  assert.equal(host.hint, hint);
+  range.insertNode = insert;
+  f.key("Tab");
+  assert.equal(editor.textContent, "继续验证功能");
+  assert.equal(host.hint, undefined);
+  assert.deepEqual(actions, ["insert", ["after", "继续验证功能"], ["collapse", true], "remove", "add",
+    ["input", true, "insertText", "继续验证功能"]]);
 });

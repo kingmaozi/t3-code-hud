@@ -6,22 +6,33 @@
 "use strict";
 (() => {
   // src/renderer/ws-rpc.ts
+  var releaseWsRpc;
+  function disposeWsRpc() {
+    releaseWsRpc?.();
+  }
   (function installT3HudWsRpc() {
     if (typeof popoutScope !== "undefined" && popoutScope) return;
-    if (window.__t3HudWsRpcState?.version === 6) return;
     const previousState = window.__t3HudWsRpcState;
-    const previousRpc = previousState && window.__t3HudRemoteRpc;
-    let NativeWS = window.WebSocket;
+    if (previousState?.version === 7 && previousState.claim) {
+      releaseWsRpc = previousState.claim();
+      return;
+    }
+    const previousRpc = window.__t3HudRemoteRpc;
+    const previousInstalled = window.__t3HudWsRpcInstalled;
+    const previousCtor = window.WebSocket;
+    let NativeWS = previousCtor;
     while (typeof NativeWS === "function" && Object.prototype.hasOwnProperty.call(NativeWS, "__t3HudTracked")) {
       NativeWS = NativeWS.__t3HudOriginal || Object.getPrototypeOf(NativeWS);
     }
     if (typeof NativeWS !== "function" || typeof NativeWS.prototype?.send !== "function") return;
     const promptSubByThread = new Map();
     const nativePromptListeners = new Set();
-    let isInjectingSyntheticChunk = false;
+    let syntheticEvent;
+    let syntheticSequence = 0;
+    let stopped = false;
     function forget(thread) {
       const sub = promptSubByThread.get(thread);
-      if (sub) for (const timer of sub.timers) clearTimeout(timer);
+      if (sub) for (const timer of sub.synthetic.values()) clearTimeout(timer);
       promptSubByThread.delete(thread);
     }
     function outgoing(socket, frame) {
@@ -29,19 +40,17 @@
         const thread = frame.payload?.threadId;
         if (typeof thread === "string" && thread && (typeof frame.id === "number" || typeof frame.id === "string")) {
           forget(thread);
-          promptSubByThread.set(thread, { socket, requestId: String(frame.id), rawRequestId: frame.id, nativeRunIds: new Set(), pendingSyntheticAcks: 0, timers: new Set() });
+          promptSubByThread.set(thread, { socket, requestId: String(frame.id), rawRequestId: frame.id, nativeRunIds: new Set(), unackedNative: 0, synthetic: new Map() });
         }
       } else if (frame?._tag === "Interrupt" || frame?._tag === "Ack") {
         for (const [thread, sub] of promptSubByThread) {
           if (sub.socket !== socket || sub.requestId !== String(frame.requestId)) continue;
           if (frame._tag === "Interrupt") forget(thread);
-          else if (sub.pendingSyntheticAcks > 0) {
-            sub.pendingSyntheticAcks--;
-            const timer = sub.timers.values().next().value;
-            if (timer !== void 0) {
-              clearTimeout(timer);
-              sub.timers.delete(timer);
-            }
+          else if (sub.unackedNative > 0) sub.unackedNative--;
+          else if (sub.synthetic.size) {
+            const [id, timer] = sub.synthetic.entries().next().value;
+            clearTimeout(timer);
+            sub.synthetic.delete(id);
             return false;
           }
           break;
@@ -50,7 +59,7 @@
       return true;
     }
     const sockets = new Set();
-    const tracked = new WeakSet();
+    const detach = new WeakMap();
     const byEnvironment = new Map();
     const pending = new Map();
     const socketWaiters = new Set();
@@ -75,6 +84,10 @@
       return "RPC failure";
     }
     function receive(socket, text) {
+      if (stopped || pending.size === 0 && promptSubByThread.size === 0) {
+        frameParts.delete(socket);
+        return;
+      }
       const previous = frameParts.get(socket) || "";
       if (text.charCodeAt(0) === 30) {
         const combined = previous + text.slice(1);
@@ -97,8 +110,12 @@
         if (frame?._tag === "Chunk" || frame?._tag === "Exit") {
           for (const [thread, sub] of promptSubByThread) {
             if (sub.socket !== socket || sub.requestId !== String(frame.requestId)) continue;
-            if (frame._tag === "Exit") forget(thread);
-            else if (Array.isArray(frame.values)) {
+            if (frame._tag === "Exit") {
+              forget(thread);
+              break;
+            }
+            sub.unackedNative++;
+            if (Array.isArray(frame.values)) {
               for (const item of frame.values) {
                 if (typeof item?.runId !== "string" || !item.runId || typeof item.text !== "string" || !item.text.trim()) continue;
                 sub.nativeRunIds.add(item.runId);
@@ -132,33 +149,31 @@
       }
     }
     function track(socket) {
-      if (!socket || tracked.has(socket)) return;
-      tracked.add(socket);
+      if (stopped || !socket || detach.has(socket)) return;
       sockets.add(socket);
       const notify = () => {
         if (socket.readyState === 1) for (const fn of socketWaiters) fn();
       };
       socket.addEventListener("open", notify, { once: true });
-      socket.addEventListener(
-        "close",
-        () => {
-          sockets.delete(socket);
-          for (const [thread, sub] of promptSubByThread) if (sub.socket === socket) forget(thread);
-          frameParts.delete(socket);
-          for (const [id, value] of byEnvironment) if (value === socket) byEnvironment.delete(id);
-          for (const [id, entry] of pending) {
-            if (entry.socket === socket) {
-              pending.delete(id);
-              clearTimeout(entry.timer);
-              entry.resolve({ ok: false, error: "socket closed" });
-            }
+      const close = () => {
+        socket.removeEventListener("open", notify);
+        socket.removeEventListener("message", message, true);
+        socket.removeEventListener("close", close);
+        sockets.delete(socket);
+        for (const [thread, sub] of promptSubByThread) if (sub.socket === socket) forget(thread);
+        frameParts.delete(socket);
+        for (const [id, value] of byEnvironment) if (value === socket) byEnvironment.delete(id);
+        for (const [id, entry] of pending) {
+          if (entry.socket === socket) {
+            pending.delete(id);
+            clearTimeout(entry.timer);
+            entry.resolve({ ok: false, error: "socket closed" });
           }
-        },
-        { once: true }
-      );
+        }
+      };
       let incoming = null;
-      socket.addEventListener("message", (event) => {
-        if (isInjectingSyntheticChunk) return;
+      const message = (event) => {
+        if (event === syntheticEvent) return;
         const data = event?.data;
         if (typeof data === "string" && !incoming) {
           receive(socket, data);
@@ -177,12 +192,16 @@
         void queued.then(() => {
           if (incoming === queued) incoming = null;
         });
-      });
+      };
+      detach.set(socket, close);
+      socket.addEventListener("close", close, { once: true });
+      socket.addEventListener("message", message, true);
       notify();
     }
-    NativeWS.prototype.send = function(...args) {
+    const trackedSend = function(...args) {
+      if (stopped) return originalSend.apply(this, args);
       track(this);
-      if (typeof args[0] === "string" && /subscribePromptSuggestion|Interrupt|Ack/.test(args[0])) {
+      if (typeof args[0] === "string") {
         try {
           const parsed = JSON.parse(args[0]);
           if (Array.isArray(parsed)) {
@@ -195,6 +214,7 @@
       }
       return originalSend.apply(this, args);
     };
+    NativeWS.prototype.send = trackedSend;
     const BaseWS = NativeWS;
     class T3HudTrackedWebSocket extends BaseWS {
       constructor(url, protocols) {
@@ -204,7 +224,8 @@
     }
     T3HudTrackedWebSocket.__t3HudTracked = true;
     T3HudTrackedWebSocket.__t3HudOriginal = BaseWS;
-    window.WebSocket = T3HudTrackedWebSocket;
+    const trackedCtor = T3HudTrackedWebSocket;
+    window.WebSocket = trackedCtor;
     function request(socket, tag, payload, timeoutMs) {
       return new Promise((resolve) => {
         const id = String(1e12 + Math.floor(Math.random() * 8e12) + ++sequence);
@@ -223,7 +244,8 @@
         }
       });
     }
-    window.__t3HudRemoteRpc = async (environmentId, tag, payload, timeoutMs = 4500) => {
+    const remoteRpc = async (environmentId, tag, payload, timeoutMs = 4500) => {
+      if (stopped) return { ok: false, error: "HUD disposed" };
       const env = String(environmentId || "");
       if (!uuid.test(env)) return { ok: false, error: "environment id missing or invalid" };
       if (previousRpc && previousState && !byEnvironment.has(env)) {
@@ -255,45 +277,65 @@
       if (socket?.readyState === 1) return request(socket, tag, payload, timeoutMs);
       return { ok: false, error: "requested environment is not connected" };
     };
-    window.__t3HudWsRpcInstalled = true;
-    window.__t3HudWsRpcState = {
-      version: 6,
+    let owner = 0;
+    function claim() {
+      const ticket = ++owner;
+      return () => {
+        if (ticket !== owner || stopped) return;
+        stopped = true;
+        nativePromptListeners.clear();
+        for (const socket of sockets) detach.get(socket)?.();
+        for (const finish of socketWaiters) finish();
+        if (window.WebSocket === trackedCtor) window.WebSocket = previousCtor;
+        if (BaseWS.prototype.send === trackedSend) BaseWS.prototype.send = originalSend;
+        if (window.__t3HudRemoteRpc === remoteRpc) window.__t3HudRemoteRpc = previousRpc;
+        if (window.__t3HudWsRpcState === state) {
+          window.__t3HudWsRpcState = previousState;
+          window.__t3HudWsRpcInstalled = previousInstalled;
+        }
+      };
+    }
+    const state = {
+      version: 7,
+      claim,
       hasPromptSubscription: (thread) => promptSubByThread.get(thread)?.socket.readyState === 1,
       hasNativePromptSuggestion: (thread, run) => promptSubByThread.get(thread)?.nativeRunIds.has(run) === true,
       onNativePromptSuggestion(listener) {
-        nativePromptListeners.add(listener);
+        if (!stopped) nativePromptListeners.add(listener);
         return () => nativePromptListeners.delete(listener);
       },
       injectPromptSuggestion(thread, runId, text) {
         const sub = promptSubByThread.get(thread);
-        if (!sub || sub.socket.readyState !== 1 || !runId || !text.trim() || sub.nativeRunIds.has(runId) || isInjectingSyntheticChunk) return false;
-        const timer = setTimeout(() => {
-          if (sub.timers.delete(timer)) sub.pendingSyntheticAcks--;
-        }, 1500);
-        sub.timers.add(timer);
-        sub.pendingSyntheticAcks++;
-        isInjectingSyntheticChunk = true;
+        if (!sub || sub.socket.readyState !== 1 || !runId || !text.trim() || sub.nativeRunIds.has(runId) || syntheticEvent) return false;
+        const id = ++syntheticSequence;
+        const timer = setTimeout(() => sub.synthetic.delete(id), 1500);
+        sub.synthetic.set(id, timer);
         try {
-          sub.socket.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({
+          syntheticEvent = new MessageEvent("message", { data: JSON.stringify({
             _tag: "Chunk",
             requestId: sub.rawRequestId,
             values: [{ runId, text }]
-          }) }));
+          }) });
+          sub.socket.dispatchEvent(syntheticEvent);
           return true;
         } catch {
           clearTimeout(timer);
-          if (sub.timers.delete(timer)) sub.pendingSyntheticAcks--;
+          sub.synthetic.delete(id);
           return false;
         } finally {
-          isInjectingSyntheticChunk = false;
+          syntheticEvent = void 0;
         }
       },
       snapshot: () => ({
-        version: 6,
+        version: 7,
         openSockets: Math.max(previousState?.snapshot().openSockets || 0, [...sockets].filter((value) => value.readyState === 1).length),
         environments: [...new Set([...previousState?.snapshot().environments || [], ...byEnvironment.keys()])]
       })
     };
+    window.__t3HudRemoteRpc = remoteRpc;
+    window.__t3HudWsRpcInstalled = true;
+    window.__t3HudWsRpcState = state;
+    releaseWsRpc = claim();
   })();
   var previousDrawers;
   if (typeof window.__t3HudCleanup === "function") {
@@ -9361,7 +9403,6 @@
     const rect = editor.getBoundingClientRect();
     const host = editor.parentElement;
     const pos = host.style.position;
-    if (getComputedStyle(host).position === "static") host.style.position = "relative";
     const parent = host.getBoundingClientRect();
     Object.assign(hint.style, {
       position: "absolute",
@@ -9381,9 +9422,11 @@
     const placeholder = editor.getAttribute("placeholder");
     const sibling = host.querySelector('[data-placeholder],[data-lexical-placeholder],[data-slot="composer-placeholder"]');
     const visibility = sibling?.style.visibility;
+    const needsPosition = getComputedStyle(host).position === "static";
+    host.appendChild(hint);
+    if (needsPosition) host.style.position = "relative";
     if (placeholder) editor.removeAttribute("placeholder");
     if (sibling && !sibling.contains(editor) && !editor.contains(sibling)) sibling.style.visibility = "hidden";
-    host.appendChild(hint);
     return () => {
       hint.remove();
       if (placeholder && !editor.hasAttribute("placeholder")) editor.setAttribute("placeholder", placeholder);
@@ -9392,13 +9435,27 @@
     };
   }
   function insertPrompt(editor, text) {
-    if (editor.tagName === "TEXTAREA") {
-      editor.setRangeText(text, 0, 0, "end");
+    try {
+      if (editor.tagName === "TEXTAREA") {
+        editor.setRangeText(text, 0, 0, "end");
+      } else {
+        const selection = document.getSelection();
+        if (!selection || !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode)) return false;
+        if (document.execCommand("insertText", false, text)) return true;
+        if (!editor.isContentEditable || emptyEditor() !== editor || selection.rangeCount !== 1) return false;
+        const range = selection.getRangeAt(0);
+        if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) return false;
+        const node = document.createTextNode(text);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
       editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-    } else {
-      const selection = document.getSelection();
-      if (!selection || !editor.contains(selection.anchorNode) || !editor.contains(selection.focusNode)) return;
-      document.execCommand("insertText", false, text);
+      return true;
+    } catch {
+      return false;
     }
   }
   function installPromptSuggestions() {
@@ -9416,6 +9473,7 @@
     let generation = 0;
     let configEpoch = 0;
     let closed = false;
+    let inserting = false;
     function remember(key, text) {
       settled.add(key);
       if (settled.size > 256) settled.delete(settled.values().next().value);
@@ -9435,16 +9493,21 @@
       return enabled !== false && !document.hidden && current?.turn.key === turn.key && emptyEditor() === editor && !ws?.hasNativePromptSuggestion(turn.threadId, turn.runId);
     }
     function deliver(job, text) {
-      delivered = job.turn.key;
-      if (ws?.hasPromptSubscription(job.turn.threadId)) ws.injectPromptSuggestion(job.turn.threadId, job.turn.runId, text);
-      else {
+      if (!ws?.hasPromptSubscription(job.turn.threadId) || ws.injectPromptSuggestion(job.turn.threadId, job.turn.runId, text) !== true) {
         job.text = text;
-        removeGhost = ghost(job.editor, text);
+        try {
+          removeGhost = ghost(job.editor, text);
+        } catch {
+          cancel();
+          return;
+        }
       }
+      delivered = job.turn.key;
     }
     function failed(key) {
       const n = (failures.get(key) || 0) + 1;
       failures.set(key, n);
+      if (failures.size > 256) failures.delete(failures.keys().next().value);
       if (n >= 2) remember(key);
     }
     async function predict(ticket) {
@@ -9537,7 +9600,7 @@
       remember(key);
     }
     function edited(event) {
-      if (current?.editor.contains(event.target)) {
+      if (!inserting && current?.editor.contains(event.target)) {
         dismiss(current.turn.key);
         cancel();
       }
@@ -9549,14 +9612,21 @@
         return cancel();
       }
       if (event.key !== "Tab" || !removeGhost || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
-      const { editor, text } = current;
+      const job = current;
+      const { editor, text } = job;
       const turn = activeTurn();
       if (!turn || turn.status !== "completed" || !valid(turn, editor)) return cancel();
       event.preventDefault();
       event.stopImmediatePropagation();
-      dismiss(current.turn.key);
-      cancel();
-      insertPrompt(editor, text);
+      inserting = true;
+      try {
+        if (insertPrompt(editor, text) && current === job) {
+          dismiss(job.turn.key);
+          cancel();
+        }
+      } finally {
+        inserting = false;
+      }
     }
     window.addEventListener("t3-hub-prompt-suggestion-config", configure);
     window.addEventListener("keydown", keydown, true);
@@ -9842,15 +9912,21 @@
     return false;
   }
   var origPushState = history.pushState;
-  history.pushState = function(...args) {
+  var hudPushState = function(...args) {
     origPushState.apply(this, args);
-    onRouteMaybeChanged();
+    if (!disposed) onRouteMaybeChanged();
   };
   var origReplaceState = history.replaceState;
-  history.replaceState = function(...args) {
+  var hudReplaceState = function(...args) {
     origReplaceState.apply(this, args);
-    onRouteMaybeChanged();
+    if (!disposed) onRouteMaybeChanged();
   };
+  history.pushState = hudPushState;
+  history.replaceState = hudReplaceState;
+  function restoreHistory() {
+    if (history.pushState === hudPushState) history.pushState = origPushState;
+    if (history.replaceState === hudReplaceState) history.replaceState = origReplaceState;
+  }
   window.addEventListener("hashchange", onRouteMaybeChanged);
   window.addEventListener("popstate", onRouteMaybeChanged);
   window.addEventListener("storage", onRouteMaybeChanged);
@@ -10052,6 +10128,8 @@
   window.__t3HudCleanup = () => {
     disposed = true;
     prompts?.dispose();
+    disposeWsRpc();
+    restoreHistory();
     const snapshots = stopThreadPortals?.();
     statsRequestSeq += 1;
     if (window.__t3HudActiveInstanceId === hudInstanceId) {
@@ -10094,8 +10172,6 @@
     window.removeEventListener("t3-hub-theme-change", syncHudTheme);
     window.removeEventListener("t3-hud-update-state", onExternalHudUpdateState);
     window.removeEventListener("storage", syncHudTheme);
-    history.pushState = origPushState;
-    history.replaceState = origReplaceState;
     document.querySelectorAll(".t3-hud-details-section").forEach((el) => el.remove());
     document.querySelectorAll(".t3-hud-composer-spaced").forEach((el) => el.classList.remove("t3-hud-composer-spaced"));
     if (window.__t3HudRemoteProject === getHudRemoteProject) delete window.__t3HudRemoteProject;

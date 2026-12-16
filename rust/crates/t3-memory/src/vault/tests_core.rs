@@ -321,7 +321,7 @@ fn hybrid_search_overview_vector_stats_micro_index_and_consolidate_work_end_to_e
     );
     r2.module = Some(MemoryModule::Architecture);
     r2.kind = Some("decision".to_owned());
-    let _s2 = vault.save(&r2).unwrap().item.unwrap();
+    let s2 = vault.save(&r2).unwrap().item.unwrap();
 
     // Hybrid CJK + semantic search.
     let search_res = vault
@@ -414,12 +414,12 @@ fn hybrid_search_overview_vector_stats_micro_index_and_consolidate_work_end_to_e
     assert!(cons.ok);
     assert_eq!(cons.merged_count, 1);
 
-    // Delete works cleanly.
+    // Delete an unprotected record. The pinned rule must remain.
     let del = vault
         .delete(&DeleteRequest {
             project_root: Some(env.primary_repo.to_string_lossy().into_owned()),
             project_slug: None,
-            id: s1.id,
+            id: s2.id,
         })
         .unwrap();
     assert_eq!(del.deleted, Some(true));

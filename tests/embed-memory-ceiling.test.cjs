@@ -1,6 +1,6 @@
 "use strict";
-// Dedicated durable coverage for embed memory ceiling (install.sh template).
-// Extracts generated embed-server.py from install.sh, py_compiles it, then
+// Coverage for the single staged embed server source.
+// Verifies staging and py_compile, then
 // runs a real MLX pressure test on a temp port: variable-length + 40-item
 // batches must stay strictly under the dynamic ceiling and /trim clears cache.
 const { describe, it, before, after } = require("node:test");
@@ -13,26 +13,19 @@ const net = require("node:net");
 
 const REPO = path.resolve(__dirname, "..");
 const INSTALL_SH = path.join(REPO, "install.sh");
-const DELIM = "T3_EMBED_SERVER_PY_EOF";
 
 function mkTmp(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function extractEmbedServerPy() {
+function readEmbedServerPy() {
   const sh = fs.readFileSync(INSTALL_SH, "utf8");
-  const startMarker = "<<'" + DELIM + "'";
-  const start = sh.indexOf(startMarker);
-  assert.ok(start !== -1, "install.sh must heredoc generated embed-server.py (<<" + DELIM + ")");
-  const bodyStart = sh.indexOf("\n", start) + 1;
-  // End marker is a line containing only DELIM
-  const endRe = new RegExp("^" + DELIM + "\\s*$", "m");
-  const rest = sh.slice(bodyStart);
-  const m = rest.match(endRe);
-  assert.ok(m, "install.sh heredoc terminator " + DELIM + " not found");
-  const body = rest.slice(0, m.index);
-  assert.ok(body.includes("def embed_texts"), "extracted file must contain embed_texts");
-  assert.ok(body.length > 5000, "extracted embed-server.py suspiciously small: " + body.length);
+  assert.match(sh, /CORE_SRC_MODULES=\([^)]*\bembed-server\.py\s*\)/);
+  assert.ok(sh.includes('stage_add_file "$SCRIPT_DIR/src/$f" "$f"'));
+  assert.ok(sh.includes('python3 -m py_compile "$STAGE_DIR/embed-server.py"'));
+  assert.doesNotMatch(sh, /T3_EMBED_SERVER_PY_EOF|def embed_texts|cat\s*>\s*"\$DEST_DIR\/embed-server\.py"/);
+  const body = fs.readFileSync(path.join(REPO, "src", "embed-server.py"), "utf8");
+  assert.ok(body.includes("def embed_texts") && body.length > 5000);
   return body;
 }
 
@@ -149,9 +142,9 @@ function expectedCacheLimitBytes(baseActiveBytes) {
   return Math.min(256 * 1024 * 1024, Math.max(48 * 1024 * 1024, Math.trunc(baseActiveBytes * 0.12)));
 }
 
-describe("install.sh generated embed-server.py (static contract)", () => {
-  it("extracts and py_compiles with zero errors", () => {
-    const py = extractEmbedServerPy();
+describe("install.sh staged embed-server.py (static contract)", () => {
+  it("stages and py_compiles with zero errors", () => {
+    const py = readEmbedServerPy();
     const tmp = mkTmp("emb-ceiling-static-");
     try {
       const out = path.join(tmp, "embed-server.py");
@@ -168,7 +161,7 @@ describe("install.sh generated embed-server.py (static contract)", () => {
   });
 
   it("implements all five dynamic-ceiling guards", () => {
-    const py = extractEmbedServerPy();
+    const py = readEmbedServerPy();
     // 1. dynamic ceiling from measured weights + config override
     assert.ok(py.includes("base_active_bytes") && py.includes("mx.get_active_memory()"), "warmup base_active_bytes");
     assert.ok(py.includes("base_active_mb"), "base_active_mb");
@@ -219,7 +212,7 @@ describe("live MLX memory-ceiling pressure test", () => {
     assert.ok(python, "venv python not found (expected ~/.t3/powercontext-venv/bin/python or powercontext-embed-eg2 .venv)");
     tmp = mkTmp("emb-ceiling-live-");
     pyFile = path.join(tmp, "embed-server.py");
-    fs.writeFileSync(pyFile, extractEmbedServerPy(), "utf8");
+    fs.writeFileSync(pyFile, readEmbedServerPy(), "utf8");
     // Quick py_compile on extracted file with venv python
     const c = spawnSync(python, ["-m", "py_compile", pyFile], { encoding: "utf8", timeout: 30000 });
     assert.equal(c.status, 0, "venv py_compile failed: " + (c.stderr || ""));
@@ -349,22 +342,8 @@ function findOctenEsthaPath() {
 }
 
 describe("Octen estha asymmetric prefixes (full-blood RTEB)", () => {
-  it("src and install.sh template expose estha loader + std defaults for octen/qwen", () => {
-    const py = (() => {
-      // Prefer install.sh template (deployment truth) but both must match src
-      const sh = fs.readFileSync(INSTALL_SH, "utf8");
-      const startMarker = "<<'" + DELIM + "'";
-      const start = sh.indexOf(startMarker);
-      assert.ok(start !== -1, "install.sh heredoc present");
-      const bodyStart = sh.indexOf("\n", start) + 1;
-      const rest = sh.slice(bodyStart);
-      const m = rest.match(new RegExp("^" + DELIM + "\\s*$", "m"));
-      assert.ok(m, "heredoc terminator found");
-      return rest.slice(0, m.index);
-    })();
-    const srcPy = fs.readFileSync(path.join(REPO, "src", "embed-server.py"), "utf8");
-    const normalizeDoc = (code) => code.replace(/^Self-contained server [^\n]+$/m, "Self-contained server <env>.");
-    assert.equal(normalizeDoc(py), normalizeDoc(srcPy), "src vs install.sh template identical outside env docstring");
+  it("staged source exposes estha loader + std defaults for octen/qwen", () => {
+    const py = readEmbedServerPy();
     assert.ok(py.includes('DEFAULT_QUERY_PREFIX = "Instruct: Given a web search query, retrieve relevant passages that answer the query\\nQuery:"'), "std query prefix");
     assert.ok(py.includes('DEFAULT_DOCUMENT_PREFIX = " "'), "std doc prefix");
     assert.ok(py.includes("estha_embedding_config.json"), "estha filename");

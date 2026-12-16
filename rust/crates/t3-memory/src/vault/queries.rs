@@ -228,8 +228,15 @@ pub(super) fn vector_candidate_ids(
         ctx.module_filter,
         ctx.id_filter,
     );
+    // Bound the allow-list before allocating it. A truncated list must never
+    // become None (unrestricted); keep the newest eligible vectors first.
+    const MAX_VECTOR_IDS: usize = 50_000;
     let mut stmt = conn
-        .prepare_cached(&format!("SELECT id FROM memories WHERE {clause}"))
+        .prepare_cached(&format!(
+            "SELECT id FROM memories WHERE {clause}
+            AND EXISTS (SELECT 1 FROM memory_vectors v WHERE v.id=memories.id)
+            ORDER BY updated_at DESC,id LIMIT {MAX_VECTOR_IDS}"
+        ))
         .map_err(sqlite_err)?;
     let ids = stmt
         .query_map(rusqlite::params_from_iter(values), |row| row.get(0))
@@ -246,10 +253,12 @@ pub(super) fn query_fts_candidates(
     query: &str,
     ctx: &SearchFilterCtx<'_>,
 ) -> T3Result<Vec<String>> {
-    let mut tokens = crate::lexical::terms(query, true);
-    tokens.truncate(crate::schema::fts::MAX_TERMS);
-    tokens.sort_unstable();
-    tokens.dedup();
+    let mut seen = HashSet::new();
+    let tokens: Vec<_> = crate::lexical::terms(query, true)
+        .into_iter()
+        .filter(|term| seen.insert(term.clone()))
+        .take(crate::schema::fts::MAX_TERMS)
+        .collect();
     if tokens.is_empty() {
         return Ok(Vec::new());
     }

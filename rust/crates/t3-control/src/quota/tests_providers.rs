@@ -437,3 +437,25 @@ fn manual_probe_timeout_returns_pending_until_background_cache_is_persisted() ->
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
+
+#[test]
+fn opencode_force_bypasses_error_backoff() -> T3Result<()> {
+    let dir = TempDir::new("force-opencode")?;
+    let auth = dir.0.join(".local/share/opencode");
+    fs::create_dir_all(&auth)?;
+    fs::write(
+        auth.join("auth.json"),
+        r#"{"opencode-go":{"key":"fixture"}}"#,
+    )?;
+    let mut config = OpencodeGoQuotaConfig::with_home_dir(&dir.0);
+    config.check_t3_enabled = false;
+    let mock = MockHttpTransport::new();
+    mock.push_response(500, vec![], vec![]);
+    mock.push_json(200, &serde_json::json!({"weekly":{"percent":10}}));
+    let reader = OpencodeGoQuotaReader::new(config, mock);
+    assert!(!reader.read_opencode_go_quota(false).available);
+    assert!(reader.read_opencode_go_quota(false).cached);
+    assert!(reader.read_opencode_go_quota(true).available);
+    assert_eq!(reader.transport().recorded_requests().len(), 2);
+    Ok(())
+}
