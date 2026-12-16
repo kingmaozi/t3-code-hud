@@ -116,7 +116,8 @@ test("三态分类优先级：waiting > working > unread，含待确认子态", 
   const unread = { latestRun: { status: "completed", completedAt: "2026-12-16T12:00:00Z" }, lastVisitedAt: "2026-12-16T11:00:00Z" };
   assert.equal(ui.workStatusClassifyThread(thread(unread))?.bucket, "unread");
   assert.equal(ui.workStatusClassifyThread(thread({ ...unread, settledAt: "2026-12-16T12:30:00Z" })), null, "settled is not unread");
-  assert.equal(ui.workStatusClassifyThread(thread({ ...unread, snoozedUntil: "2026-12-17T00:00:00Z" })), null, "snoozed is not unread");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...unread, snoozedUntil: "2026-12-17T00:00:00Z" }), { nowMs: Date.parse("2026-12-16T12:00:00Z") }), null, "snoozed is not unread");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...unread, snoozedUntil: "2026-12-16T11:00:00Z" }), { nowMs: Date.parse("2026-12-16T12:00:00Z") })?.bucket, "unread", "已过期 snoozedUntil 不再永久屏蔽未读");
   assert.equal(ui.workStatusClassifyThread(thread({ ...unread, lastVisitedAt: "2026-12-16T13:00:00Z" })), null, "visited after completion is read");
   assert.equal(ui.workStatusClassifyThread(thread(unread), { isCurrentRoute: true }), null, "current route is never unread");
   assert.equal(ui.workStatusClassifyThread(thread({})), null, "plain idle thread is hidden");
@@ -303,27 +304,42 @@ test("一键导航：Router navigate 优先，失败回退 hash，并同步左�
 test("渲染契约：筛选胶囊计数、空态、折叠、当前高亮、button 可聚焦行与 XSS 转义", () => {
   const ui = harness();
   const items = [
-    { environmentId: "env-local", threadId: "w1", title: ATTACK, bucket: "waiting", needsInput: true, projectLabel: ATTACK, environmentLabel: "Mac Studio", showEnvironmentLabel: false, runningSubagents: 2, sortMs: Date.parse("2026-12-16T10:00:00Z"), isCurrent: true },
-    { environmentId: "env-local", threadId: "k1", title: "运行中标题", bucket: "working", needsInput: false, projectLabel: "项目", environmentLabel: "", showEnvironmentLabel: false, runningSubagents: 0, sortMs: Date.parse("2026-12-16T11:00:00Z"), isCurrent: false },
-    { environmentId: "env-local", threadId: "u1", title: "完成标题", bucket: "unread", needsInput: false, projectLabel: "项目", environmentLabel: "", showEnvironmentLabel: false, runningSubagents: 0, sortMs: Date.parse("2026-12-16T12:00:00Z"), isCurrent: false },
+    { environmentId: "env-local", threadId: "w1", title: ATTACK, bucket: "waiting", needsInput: true, projectLabel: ATTACK, environmentLabel: "Mac Studio", showEnvironmentLabel: false, runningSubagents: 2, sortMs: Date.parse("2026-12-16T10:00:00Z"), isCurrent: true, elapsedSinceMs: 0 },
+    { environmentId: "env-local", threadId: "f1", title: "失败标题", bucket: "failed", needsInput: false, projectLabel: "项目", environmentLabel: "", showEnvironmentLabel: false, runningSubagents: 0, sortMs: Date.parse("2026-12-16T09:00:00Z"), isCurrent: false, elapsedSinceMs: 0, errorText: ATTACK },
+    { environmentId: "env-local", threadId: "k1", title: "运行中标题", bucket: "working", needsInput: false, projectLabel: "项目", environmentLabel: "", showEnvironmentLabel: false, runningSubagents: 0, sortMs: Date.parse("2026-12-16T11:00:00Z"), isCurrent: false, elapsedSinceMs: 0 },
+    { environmentId: "env-local", threadId: "u1", title: "完成标题", bucket: "unread", needsInput: false, projectLabel: "项目", environmentLabel: "", showEnvironmentLabel: false, runningSubagents: 0, sortMs: Date.parse("2026-12-16T12:00:00Z"), isCurrent: false, elapsedSinceMs: 0 },
   ];
   const html = ui.workStatusRenderHtml({ items, filter: "all", collapsed: false, lang: "zh" });
   assert.match(html, /工作状态/);
   assert.match(html, /data-ws-filter="all"/);
+  assert.match(html, /data-ws-filter="failed"/);
   assert.match(html, /data-ws-filter="waiting"/);
   assert.match(html, /data-ws-filter="working"/);
   assert.match(html, /data-ws-filter="unread"/);
+  assert.match(html, /data-ws-filter="failed"[^>]*><span>失败<\/span><span class="hub-ws-num">1<\/span>/);
+  assert.ok(
+    html.indexOf('data-ws-filter="failed"') < html.indexOf('data-ws-filter="waiting"') &&
+    html.indexOf('data-ws-filter="waiting"') < html.indexOf('data-ws-filter="working"') &&
+    html.indexOf('data-ws-filter="working"') < html.indexOf('data-ws-filter="unread"'),
+    "胶囊顺序 全部/失败/等待/工作中/未读",
+  );
   assert.match(html, /<button type="button" class="hub-ws-row is-current is-waiting"[^>]*data-ws-thread="w1"/);
   assert.doesNotMatch(html, /<img src=x onerror=alert\(1\)>/, "原始攻击标签不得出现");
   assert.ok(html.includes("&lt;img"), "标题必须转义");
   assert.ok(html.includes(ui.esc(ATTACK)), "转义后全文应保留为纯文本");
   const waitingOnly = ui.workStatusRenderHtml({ items, filter: "waiting", collapsed: false, lang: "zh" });
   assert.match(waitingOnly, /data-ws-thread="w1"/);
-  assert.doesNotMatch(waitingOnly, /运行中标题|完成标题/);
+  assert.doesNotMatch(waitingOnly, /运行中标题|完成标题|失败标题/);
+  const failedOnly = ui.workStatusRenderHtml({ items, filter: "failed", collapsed: false, lang: "zh" });
+  assert.match(failedOnly, /data-ws-thread="f1"/);
+  assert.match(failedOnly, /失败/);
+  assert.doesNotMatch(failedOnly, /运行中标题|完成标题/);
+  assert.doesNotMatch(failedOnly, /<img src=x onerror=alert\(1\)>/, "errorText 原始攻击标签不得出现");
+  assert.ok(failedOnly.includes(`title="${ui.esc(ATTACK)}"`), "errorText 必须转义后作 title tooltip");
   const emptyZh = ui.workStatusRenderHtml({ items: [], filter: "all", collapsed: false, lang: "zh" });
-  assert.match(emptyZh, /当前无等待、运行或未读会话/);
+  assert.match(emptyZh, /当前无失败、等待、运行或未读会话/);
   const emptyEn = ui.workStatusRenderHtml({ items: [], filter: "all", collapsed: false, lang: "en" });
-  assert.match(emptyEn, /No active or unread sessions/);
+  assert.match(emptyEn, /No failed, active, or unread sessions/);
   const collapsedHtml = ui.workStatusRenderHtml({ items, filter: "all", collapsed: true, lang: "zh" });
   assert.match(collapsedHtml, /aria-expanded="false"/);
   assert.doesNotMatch(collapsedHtml, /hub-ws-list|data-ws-filter=/);
@@ -331,6 +347,11 @@ test("渲染契约：筛选胶囊计数、空态、折叠、当前高亮、butto
   assert.match(drawerSource, /#d97706/);
   // 工作蓝取 #2563eb 的等值 rgb 写法：字面 hex 被既有 monochrome 契约禁列，颜色本身不变
   assert.match(drawerSource, /rgb\(37 99 235\)/);
+  assert.doesNotMatch(drawerSource, /#2563eb/, "严禁出现字面量 #2563eb");
+  assert.match(drawerSource, /\.hub-ws-dot\.is-failed\{[^}]*#dc2626/);
+  assert.match(drawerSource, /\.hub-ws-row\.is-failed \.hub-ws-status\{[^}]*#dc2626/);
+  assert.match(drawerSource, /\.hub-ws-time\.is-elapsed\{[^}]*tabular-nums/);
+  assert.match(drawerSource, /margin:0;padding:12px 14px 10px;border:0;border-radius:0;background:transparent/, "面板保持齐平无边框不可改回卡片");
   assert.match(drawerSource, /#10b981/);
   assert.match(drawerSource, /max-height:320px/);
   assert.match(drawerSource, /t3-hub-work-status/);
@@ -341,12 +362,19 @@ test("签名去重：同模型同签名，不同筛选必然不同签名", () =>
   const items = [{ environmentId: "e", threadId: "t", title: "x", bucket: "working", needsInput: false, projectLabel: "", environmentLabel: "", showEnvironmentLabel: false, runningSubagents: 0, sortMs: 1, isCurrent: false }];
   const a = { items, filter: "all", collapsed: false, lang: "zh", theme: "white:l" };
   assert.equal(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a }));
+  assert.equal(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, nowMs: 999999999 }), "签名不纳入 nowMs，秒级推进不触发整树重绘");
+  assert.notEqual(
+    ui.workStatusComputeSig(a),
+    ui.workStatusComputeSig({ ...a, items: items.map((i) => ({ ...i, elapsedSinceMs: 12345 })) }),
+    "elapsedSinceMs 起点变化必须改变签名",
+  );
   assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, filter: "waiting" }));
+  assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, filter: "failed" }));
   assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, lang: "en" }));
   assert.notEqual(ui.workStatusComputeSig(a), ui.workStatusComputeSig({ ...a, collapsed: true }));
 });
 
-function controllerHarness({ withAnchor = true } = {}) {
+function controllerHarness({ withAnchor = true, harnessEnv = {} } = {}) {
   const navCalls = [];
   const fakeRouter = { state: { location: { pathname: "/threads/thread-a" } }, navigate: (o) => navCalls.push(o) };
   const threads = [
@@ -372,7 +400,7 @@ function controllerHarness({ withAnchor = true } = {}) {
     },
     querySelectorAll: (sel) => (sel.includes("data-thread-details-block") && withAnchor ? [blockA, blockB] : []),
   };
-  const ui = harness({ window: { __TSR_ROUTER__: fakeRouter }, document: documentMock });
+  const ui = harness({ window: { __TSR_ROUTER__: fakeRouter }, document: documentMock, ...harnessEnv });
   return { ui, navCalls, wrapB, blockB, sidebarRowEl, seenSelectors, fakeRouter };
 }
 
@@ -499,4 +527,355 @@ test("B2 thread arrays retain own-running rows without latestRun", () => {
     querySelectorAll: () => [],
   });
   assert.equal(ui.workStatusBuildItems(snap, {})[0]?.bucket, "working");
+});
+
+test("failed 分类：latestRun/runtime failed|error、未访问命中、已访问历史过滤、当前可见、settled/snooze 过滤与 waiting/working 优先", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const base = { latestRun: { status: "failed", completedAt: "2026-12-16T12:00:00Z" }, lastVisitedAt: "2026-12-16T11:00:00Z" };
+  assert.equal(ui.workStatusClassifyThread(thread(base), { nowMs })?.bucket, "failed", "latestRun failed 且未读");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, latestRun: { status: "error", completedAt: "2026-12-16T12:00:00Z" } }), { nowMs })?.bucket, "failed", "latestRun error");
+  assert.equal(
+    ui.workStatusClassifyThread(thread({ latestRun: {}, runtime: { status: "failed", lastError: "Provider turn failed.", updatedAt: "2026-12-16T12:00:00Z" }, lastVisitedAt: "2026-12-16T11:00:00Z" }), { nowMs })?.bucket,
+    "failed",
+    "runtime.status=failed（真实 Fiber 形状）",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(thread({ latestRun: {}, runtime: { status: "error", updatedAt: "2026-12-16T12:00:00Z" }, lastVisitedAt: "2026-12-16T11:00:00Z" }), { nowMs })?.bucket,
+    "failed",
+    "runtime.status=error",
+  );
+  assert.equal(ui.workStatusClassifyThread(thread({ latestRun: { status: "failed", completedAt: "2026-12-16T12:00:00Z" } }), { nowMs })?.bucket, "failed", "从未访问的失败立即可见");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, lastVisitedAt: "2026-12-16T13:00:00Z" }), { nowMs }), null, "已访问非当前的历史失败不刷屏");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, lastVisitedAt: "2026-12-16T13:00:00Z" }), { nowMs, isCurrentRoute: true })?.bucket, "failed", "当前页刚失败可见");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, settledAt: "2026-12-16T12:30:00Z" }), { nowMs }), null, "settled 失败不展示");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, snoozedUntil: "2026-12-16T13:00:00Z" }), { nowMs }), null, "未过期 snooze 过滤失败");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, snoozedUntil: "2026-12-16T11:00:00Z" }), { nowMs })?.bucket, "failed", "已过期 snooze 放行失败");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, snoozedUntil: "2026-12-16T11:00:00Z", lastVisitedAt: "2026-12-16T13:00:00Z" }), { nowMs }), null, "过期 snooze 放行后仍受已访问过滤");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, hasPendingApprovals: true }), { nowMs })?.bucket, "waiting", "waiting 优先于 failed");
+  assert.equal(ui.workStatusClassifyThread(thread({ ...base, isOwnRunning: true }), { nowMs })?.bucket, "working", "重新运行优先于历史 failed");
+  assert.equal(
+    ui.workStatusClassifyThread(thread({ latestRun: { status: "running" }, runtime: { status: "failed", updatedAt: "2026-12-16T11:00:00Z" } }), { nowMs })?.bucket,
+    "working",
+    "最新 run running 时不误判 failed",
+  );
+  const failedRes = ui.workStatusClassifyThread(thread(base), { nowMs });
+  assert.equal(failedRes.bucket, "failed");
+  assert.equal(failedRes.needsInput, false);
+});
+
+test("elapsedSinceMs：working/waiting(needsInput/等子代理/等后台) 起点提取与 formatRuntimeMs 渲染，failed/unread 保持 HH:mm", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const at = (s) => new Date(nowMs - s * 1000).toISOString();
+  const fmtClock = (ms) => {
+    const d = new Date(ms);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const snapshot = {
+    threads: [
+      thread({ id: "wk", title: "工作中", latestRun: { status: "running", startedAt: at(9999) }, runtime: { status: "running", activityStartedAt: at(248) }, updatedAt: at(10) }),
+      thread({ id: "wt-input", title: "待确认行", hasPendingUserInput: true, pendingUserInputAt: at(38), runtime: { activityStartedAt: at(9999) }, latestRun: { status: "waiting", startedAt: at(8888) }, updatedAt: at(10) }),
+      thread({ id: "wt-sub", title: "等子代理行", runningSubagentCount: 2, isOwnRunning: false, latestRun: { status: "completed", completedAt: at(3720) }, runtime: { updatedAt: at(8888) }, updatedAt: at(10) }),
+      thread({ id: "wt-blocked", title: "等后台行", blockedOnThreadWait: true, latestRun: { status: "running", startedAt: at(90), completedAt: at(10) }, updatedAt: at(5) }),
+      thread({ id: "fd", title: "失败会话行", latestRun: { status: "failed", completedAt: at(600) }, lastVisitedAt: at(3600), updatedAt: at(600) }),
+      thread({ id: "ur", title: "未读会话行", latestRun: { status: "completed", completedAt: at(300) }, lastVisitedAt: at(3600), updatedAt: at(300) }),
+    ],
+    projects: [], environmentLabels: new Map(), router: null, source: "fiber",
+  };
+  const items = ui.workStatusBuildItems(snapshot, { nowMs });
+  const byId = Object.fromEntries(items.map((i) => [i.threadId, i]));
+  assert.equal(byId.wk.bucket, "working");
+  assert.equal(byId.wk.elapsedSinceMs, Date.parse(at(248)), "working 起点优先 runtime.activityStartedAt");
+  assert.equal(byId["wt-input"].bucket, "waiting");
+  assert.equal(byId["wt-input"].needsInput, true);
+  assert.equal(byId["wt-input"].elapsedSinceMs, Date.parse(at(38)), "needsInput 起点优先 pendingUserInputAt");
+  assert.equal(byId["wt-sub"].bucket, "waiting");
+  assert.equal(byId["wt-sub"].needsInput, false);
+  assert.equal(byId["wt-sub"].elapsedSinceMs, Date.parse(at(3720)), "等子代理起点回退 latestRun.completedAt");
+  assert.equal(byId["wt-blocked"].elapsedSinceMs, Date.parse(at(90)), "非 needsInput 等待且 lrs=running 时取 startedAt");
+  assert.equal(byId.fd.bucket, "failed");
+  assert.equal(byId.fd.elapsedSinceMs, 0);
+  assert.equal(byId.ur.bucket, "unread");
+  assert.equal(byId.ur.elapsedSinceMs, 0);
+  const html = ui.workStatusRenderHtml({ items, filter: "all", collapsed: false, lang: "zh", nowMs });
+  assert.match(html, /data-ws-since="\d+"[^>]*>4m 08s</);
+  assert.match(html, /data-ws-since="\d+"[^>]*>38s</);
+  assert.match(html, /data-ws-since="\d+"[^>]*>1h 02m</);
+  assert.match(html, /data-ws-since="\d+"[^>]*>1m 30s</);
+  assert.ok(html.includes(`data-ws-since="${Date.parse(at(248))}"`), "working 行携带起点时间戳供 ticker 原地更新");
+  assert.match(html, /hub-ws-time is-elapsed/);
+  assert.ok(html.includes(`>${fmtClock(Date.parse(at(600)))}<`), "failed 行仍显示 HH:mm 时钟");
+  assert.ok(html.includes(`>${fmtClock(Date.parse(at(300)))}<`), "unread 行仍显示 HH:mm 时钟");
+  const failedStart = html.indexOf('data-ws-thread="fd"');
+  const failedRow = html.slice(failedStart, html.indexOf("</button>", failedStart));
+  assert.doesNotMatch(failedRow, /data-ws-since/, "failed 行不参与秒级 ticker");
+});
+
+test("failed 置顶排序、筛选胶囊顺序与计数、errorText 转义进 title、failed 点击筛选", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const snapshot = {
+    threads: [
+      thread({ id: "ur", title: "未读行", latestRun: { status: "completed", completedAt: "2026-12-16T12:09:00Z" }, lastVisitedAt: "2026-12-16T11:00:00Z", updatedAt: "2026-12-16T12:09:00Z" }),
+      thread({ id: "wk", title: "工作中行", latestRun: { status: "running" }, updatedAt: "2026-12-16T12:08:00Z" }),
+      thread({ id: "wt", title: "等待行", runStatus: "waiting", updatedAt: "2026-12-16T12:07:00Z" }),
+      thread({ id: "fd", title: "失败行", latestRun: { status: "failed", completedAt: "2026-12-16T11:00:00Z" }, lastVisitedAt: "2026-12-16T10:00:00Z", runtime: { status: "failed", lastError: ATTACK }, updatedAt: "2026-12-16T11:00:00Z" }),
+    ],
+    projects: [], environmentLabels: new Map(), router: null, source: "fiber",
+  };
+  const items = ui.workStatusBuildItems(snapshot, { nowMs });
+  assert.deepEqual(JSON.parse(JSON.stringify(items.map((i) => i.threadId))), ["fd", "wt", "wk", "ur"], "failed 置顶，其次 waiting/working/unread");
+  assert.equal(items[0].errorText, ATTACK, "errorText 取 runtime.lastError");
+  const html = ui.workStatusRenderHtml({ items, filter: "all", collapsed: false, lang: "zh", nowMs });
+  assert.ok(html.indexOf('data-ws-filter="all"') < html.indexOf('data-ws-filter="failed"'));
+  assert.ok(html.indexOf('data-ws-filter="failed"') < html.indexOf('data-ws-filter="waiting"'));
+  assert.match(html, /data-ws-filter="failed"[^>]*><span>失败<\/span><span class="hub-ws-num">1<\/span>/);
+  assert.match(html, /hub-ws-dot is-failed/);
+  assert.match(html, /is-failed/);
+  assert.ok(html.includes(`title="${ui.esc(ATTACK)}"`), "失败原因仅经 esc() 进 title tooltip");
+  assert.doesNotMatch(html, /<img src=x onerror=alert\(1\)>/);
+  const en = ui.workStatusRenderHtml({ items, filter: "failed", collapsed: false, lang: "en", nowMs });
+  assert.match(en, /Failed/);
+  assert.match(en, /data-ws-thread="fd"/);
+  assert.doesNotMatch(en, /data-ws-thread="wk"/);
+  // 控制器放行 failed 胶囊点击
+  const { ui: cui } = controllerHarness();
+  const pillTarget = {
+    closest: (sel) => {
+      if (sel.includes("toggle-collapse")) return null;
+      if (sel.includes("data-ws-filter")) return { getAttribute: () => "failed" };
+      return null;
+    },
+  };
+  cui.workStatusMountNow();
+  cui.workStatusRefreshNow(true);
+  const panel = cui.getWorkStatusPanel();
+  cui.workStatusHandleClickNow({ target: pillTarget });
+  assert.match(panel.innerHTML, /data-ws-filter="failed"[^>]*is-active|class="hub-ws-pill is-active" data-ws-filter="failed"/);
+});
+
+test("1s ticker 原地更新 textContent 零整树重绘，折叠/隐藏/无 elapsed 行/destroy 时清理计时器", () => {
+  const intervals = new Map();
+  const cleared = [];
+  let nextId = 100;
+  const fakeSetInterval = (fn, ms) => { const id = ++nextId; intervals.set(id, { fn, ms }); return id; };
+  const fakeClearInterval = (id) => { cleared.push(id); intervals.delete(id); };
+  const { ui } = controllerHarness({ harnessEnv: { setInterval: fakeSetInterval, clearInterval: fakeClearInterval } });
+  ui.workStatusMountNow();
+  const panel = ui.getWorkStatusPanel();
+  assert.ok(panel, "panel mounted");
+  const since = Date.now() - 65500;
+  const elapsedNode = {
+    textContent: "stale",
+    getAttribute: (k) => (k === "data-ws-since" || k === "data-ws-elapsed-since" ? String(since) : null),
+    dataset: { wsSince: String(since) },
+  };
+  panel.querySelectorAll = (sel) => (String(sel).includes("data-ws-since") || String(sel).includes("data-ws-elapsed-since") ? [elapsedNode] : []);
+  ui.workStatusRefreshNow(true);
+  assert.equal(intervals.size, 1, "存在 elapsed 行时注册 1s ticker");
+  const [tickId, tickEntry] = [...intervals.entries()][0];
+  assert.equal(tickEntry.ms, 1000);
+  const writesBefore = panel.innerHTMLWrites;
+  tickEntry.fn();
+  assert.equal(elapsedNode.textContent, "1m 05s", "ticker 经 formatRuntimeMs 原地更新文本");
+  assert.equal(panel.innerHTMLWrites, writesBefore, "ticker 零 innerHTML 重绘");
+  // 无 elapsed 行 -> 停表
+  panel.querySelectorAll = () => [];
+  ui.workStatusRefreshNow(true);
+  assert.equal(intervals.size, 0, "无 elapsed 行时清理 ticker");
+  assert.ok(cleared.includes(tickId));
+  // 恢复 elapsed 行 -> 重启
+  panel.querySelectorAll = (sel) => (String(sel).includes("data-ws-since") || String(sel).includes("data-ws-elapsed-since") ? [elapsedNode] : []);
+  ui.workStatusRefreshNow(true);
+  assert.equal(intervals.size, 1, "elapsed 行恢复时重启 ticker");
+  // 折叠 -> 停表
+  const toggleTarget = { closest: (sel) => (sel.includes("toggle-collapse") ? {} : null) };
+  ui.workStatusHandleClickNow({ target: toggleTarget });
+  assert.equal(intervals.size, 0, "折叠时清理 ticker");
+  ui.workStatusHandleClickNow({ target: toggleTarget });
+  assert.equal(intervals.size, 1, "展开时重启 ticker");
+  // 页面隐藏 -> 停表
+  ui.sandbox.document.hidden = true;
+  ui.workStatusRefreshNow(true);
+  assert.equal(intervals.size, 0, "document.hidden 时清理 ticker");
+  ui.sandbox.document.hidden = false;
+  ui.workStatusRefreshNow(true);
+  assert.equal(intervals.size, 1, "页面恢复可见时重启 ticker");
+  // destroy -> 清理
+  const lastTickId = [...intervals.keys()][0];
+  ui.workStatusDestroyNow();
+  assert.equal(intervals.size, 0, "destroy 清理 ticker");
+  assert.ok(cleared.includes(lastTickId));
+  assert.match(drawerSource, /querySelectorAll\(["']\[data-ws-(?:elapsed-)?since\]["']\)/, "源码以 [data-ws-since] 选择 elapsed 节点原地更新");
+});
+
+test("B1 runtime.status 活跃态纳入 ownRunning，重试会话优先于历史 latestRun=failed", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const at = (s) => new Date(nowMs - s * 1000).toISOString();
+  const retryThread = thread({
+    id: "retry-1",
+    latestRun: { status: "failed", completedAt: at(600), startedAt: at(3600) },
+    runtime: { status: "running", activityStartedAt: at(10), updatedAt: at(2) },
+    updatedAt: at(2),
+  });
+  assert.equal(ui.workStatusClassifyThread(retryThread, { nowMs })?.bucket, "working", "runtime.status=running 重试优先于历史 failed");
+  const items = ui.workStatusBuildItems({ threads: [retryThread], projects: [], environmentLabels: new Map(), router: null, source: "fiber" }, { nowMs });
+  assert.equal(items[0].bucket, "working");
+  assert.equal(items[0].elapsedSinceMs, Date.parse(at(10)), "重试会话取本次 activityStartedAt 计时");
+  for (const status of ["working", "in_progress", "streaming"]) {
+    const res = ui.workStatusClassifyThread(
+      thread({ latestRun: { status: "failed", completedAt: at(600) }, runtime: { status, activityStartedAt: at(10) } }),
+      { nowMs },
+    );
+    assert.equal(res?.bucket, "working", `runtime.status=${status} 应判定为 working`);
+  }
+});
+
+test("B2 latestRun 与 runtime 终态同源权威裁决：避免跨轮次混拼", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:00:00Z");
+  // 触发1: lr completed 10:00, visited 11:00, runtime failed updatedAt 11:59:40 -> failed
+  const t1 = thread({
+    id: "t-rt-newer",
+    latestRun: { status: "completed", completedAt: "2026-12-16T10:00:00Z", error: "old-lr-err" },
+    lastVisitedAt: "2026-12-16T11:00:00Z",
+    runtime: { status: "failed", lastError: "rt-new-error", updatedAt: "2026-12-16T11:59:40Z" },
+    updatedAt: "2026-12-16T10:00:00Z",
+  });
+  assert.equal(ui.workStatusClassifyThread(t1, { nowMs })?.bucket, "failed", "更新的 runtime.failed 不被旧 lr.completed 掩盖");
+  const items1 = ui.workStatusBuildItems({ threads: [t1], projects: [], environmentLabels: new Map(), router: null, source: "fiber" }, { nowMs });
+  assert.equal(items1[0].errorText, "rt-new-error", "runtime 权威源仅取 runtime.lastError");
+
+  // 触发2: runtime failed 旧, lr completed 新 (> runtime.updatedAt 且 > visited) -> unread
+  const t2 = thread({
+    id: "t-lr-newer",
+    latestRun: { status: "completed", completedAt: "2026-12-16T11:50:00Z" },
+    lastVisitedAt: "2026-12-16T11:20:00Z",
+    runtime: { status: "failed", lastError: "stale-rt-error", updatedAt: "2026-12-16T11:00:00Z" },
+    updatedAt: "2026-12-16T11:50:00Z",
+  });
+  assert.equal(ui.workStatusClassifyThread(t2, { nowMs })?.bucket, "unread", "更新的 lr.completed 不被旧 runtime.failed 误判");
+
+  // 同时间优先 latestRun；lr 权威源下若 runtime 非失败态不借用残留 runtime.lastError
+  const tSame = thread({
+    id: "t-same-ts",
+    latestRun: { status: "completed", completedAt: "2026-12-16T11:50:00Z" },
+    lastVisitedAt: "2026-12-16T11:20:00Z",
+    runtime: { status: "failed", lastError: "same-ts-rt", updatedAt: "2026-12-16T11:50:00Z" },
+  });
+  assert.equal(ui.workStatusClassifyThread(tSame, { nowMs })?.bucket, "unread", "同时间优先 latestRun");
+
+  const tLrFailIdleRt = thread({
+    id: "t-lr-fail-idle-rt",
+    latestRun: { status: "failed", completedAt: "2026-12-16T11:50:00Z" },
+    lastVisitedAt: "2026-12-16T11:20:00Z",
+    runtime: { status: "idle", lastError: "stale-rt-err", updatedAt: "2026-12-16T11:00:00Z" },
+  });
+  const itemsLr = ui.workStatusBuildItems({ threads: [tLrFailIdleRt], projects: [], environmentLabels: new Map(), router: null, source: "fiber" }, { nowMs });
+  assert.equal(itemsLr[0].bucket, "failed");
+  assert.equal(itemsLr[0].errorText, "", "lr 源且 runtime 非 failed/error 时不混入 runtime.lastError");
+});
+
+test("B3 working elapsed 禁止继承已结束 latestRun 的 startedAt/requestedAt/createdAt", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const at = (s) => new Date(nowMs - s * 1000).toISOString();
+  const t = thread({
+    id: "wk-retry",
+    isOwnRunning: true,
+    runStartedAt: at(10),
+    latestRun: { status: "failed", startedAt: at(86400), requestedAt: at(86400), createdAt: at(86400) },
+    updatedAt: at(5),
+  });
+  const items = ui.workStatusBuildItems({ threads: [t], projects: [], environmentLabels: new Map(), router: null, source: "fiber" }, { nowMs });
+  assert.equal(items[0].bucket, "working");
+  assert.equal(items[0].elapsedSinceMs, Date.parse(at(10)), "isOwnRunning+runStartedAt(10s) 绝不继承 24h 前 failed latestRun.startedAt");
+
+  for (const status of ["completed", "failed", "error", "cancelled", "aborted", "stopped"]) {
+    const tFallback = thread({
+      id: `wk-${status}`,
+      isOwnRunning: true,
+      latestRun: { status, startedAt: at(86400), requestedAt: at(86400), createdAt: at(86400) },
+      updatedAt: at(12),
+    });
+    const res = ui.workStatusBuildItems({ threads: [tFallback], projects: [], environmentLabels: new Map(), router: null, source: "fiber" }, { nowMs });
+    assert.equal(res[0].elapsedSinceMs, Date.parse(at(12)), `已结束 latestRun(${status}) 应回退 t.updatedAt`);
+  }
+});
+
+test("Note1 syncElapsedTicker 首次启动与隐藏3小时后切回可见重启时立即 tickElapsed 一次", () => {
+  const intervals = new Map();
+  let nextId = 200;
+  const fakeSetInterval = (fn, ms) => { const id = ++nextId; intervals.set(id, { fn, ms }); return id; };
+  const fakeClearInterval = (id) => { intervals.delete(id); };
+  const { ui } = controllerHarness({ harnessEnv: { setInterval: fakeSetInterval, clearInterval: fakeClearInterval } });
+  ui.workStatusMountNow();
+  const panel = ui.getWorkStatusPanel();
+  // 隐藏 3 小时：起点为 3h01m05s 前，隐藏期间文本冻结为 stale；visibilitychange 处理器最终经 scheduleRefresh→refresh→syncElapsedTicker 重启，在此以同一刷新路径等价验证立即 tick。
+  const since = Date.now() - (3 * 3600 * 1000 + 65100);
+  const elapsedNode = {
+    textContent: "stale",
+    getAttribute: (k) => (k === "data-ws-since" || k === "data-ws-elapsed-since" ? String(since) : null),
+    dataset: { wsSince: String(since) },
+  };
+  panel.querySelectorAll = (sel) => (String(sel).includes("data-ws-since") || String(sel).includes("data-ws-elapsed-since") ? [elapsedNode] : []);
+  ui.workStatusRefreshNow(true);
+  assert.equal(intervals.size, 1);
+  assert.match(elapsedNode.textContent, /^3h 0[12]m$/, "首次启动 ticker 时不等 1s 立即更新");
+
+  ui.sandbox.document.hidden = true;
+  ui.workStatusRefreshNow();
+  assert.equal(intervals.size, 0, "隐藏时停表");
+  elapsedNode.textContent = "stale";
+  const writesBefore = panel.innerHTMLWrites;
+  ui.sandbox.document.hidden = false;
+  ui.workStatusRefreshNow();
+  assert.equal(intervals.size, 1, "恢复可见重启 ticker");
+  assert.equal(panel.innerHTMLWrites, writesBefore, "签名未变不重绘 innerHTML");
+  assert.match(elapsedNode.textContent, /^3h 0[12]m$/, "切回可见重启 ticker 时立即 tickElapsed 更新文本");
+});
+
+test("Note2 非当前已访问且 failedMs=0 保守不判 failed，当前页与未访问仍判 failed", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const lrNoTs = { id: "lr-no-ts", environmentId: "env-local", projectId: "proj-1", latestRun: { status: "failed" }, lastVisitedAt: "2026-12-16T11:00:00Z" };
+  const rtNoTs = { id: "rt-no-ts", environmentId: "env-local", projectId: "proj-1", latestRun: {}, runtime: { status: "failed" }, lastVisitedAt: "2026-12-16T11:00:00Z" };
+  assert.equal(ui.workStatusClassifyThread(lrNoTs, { nowMs }), null, "非当前已访问且 lr failedMs=0 保守不判 failed");
+  assert.equal(ui.workStatusClassifyThread(rtNoTs, { nowMs }), null, "非当前已访问且 runtime failedMs=0 保守不判 failed");
+  assert.equal(ui.workStatusClassifyThread(lrNoTs, { nowMs, isCurrentRoute: true })?.bucket, "failed", "当前页即使 failedMs=0 仍判 failed");
+  assert.equal(ui.workStatusClassifyThread({ ...lrNoTs, lastVisitedAt: "" }, { nowMs })?.bucket, "failed", "从未访问即使 failedMs=0 仍判 failed");
+});
+
+test("Note3 isThreadLike 接受仅含 runtime 的 Fiber 线程数组", () => {
+  const ui = harness();
+  const current = {
+    memoizedProps: {
+      threads: [{ id: "rt-only", environmentId: "A", projectId: "P", runtime: { status: "running", activityStartedAt: "2026-12-16T12:00:00Z" } }],
+    },
+  };
+  const snap = ui.workStatusExtractSnapshot({
+    getElementById: () => ({ __reactContainer$app: { stateNode: { current } } }),
+    querySelectorAll: () => [],
+  });
+  assert.deepEqual(Array.from(snap.threads, (t) => t.id), ["rt-only"]);
+  assert.equal(ui.workStatusBuildItems(snap, {})[0]?.bucket, "working");
+});
+
+test("Note4 parseMs 拒绝纯数字占位字符串 <=0 或 <946684800000（如 '0'）", () => {
+  const ui = harness();
+  const nowMs = Date.parse("2026-12-16T12:10:00Z");
+  const tZeroVisit = { id: "zero-visit", environmentId: "env-local", projectId: "proj-1", latestRun: { status: "failed" }, lastVisitedAt: "0" };
+  assert.equal(ui.workStatusClassifyThread(tZeroVisit, { nowMs })?.bucket, "failed", "lastVisitedAt='0' 视为 0（未访问）");
+  const tBadStart = thread({
+    id: "bad-start",
+    isOwnRunning: true,
+    runtime: { status: "running", activityStartedAt: "0" },
+    runStartedAt: "12345",
+    updatedAt: "2026-12-16T12:09:00Z",
+  });
+  const items = ui.workStatusBuildItems({ threads: [tBadStart], projects: [], environmentLabels: new Map(), router: null, source: "fiber" }, { nowMs });
+  assert.equal(items[0].elapsedSinceMs, Date.parse("2026-12-16T12:09:00Z"), "占位数字串 '0'/'12345' 被 parseMs 拒绝，回退有效 ISO 时间");
 });

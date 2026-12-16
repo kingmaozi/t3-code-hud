@@ -451,7 +451,7 @@ export interface TsrRouterLike {
   navigate?: (opts: { readonly to: string; readonly params?: Record<string, string> }) => unknown;
 }
 
-export type WorkStatusBucket = "waiting" | "working" | "unread";
+export type WorkStatusBucket = "failed" | "waiting" | "working" | "unread";
 export type WorkStatusFilter = "all" | WorkStatusBucket;
 
 export interface WorkStatusItem {
@@ -466,6 +466,8 @@ export interface WorkStatusItem {
   readonly runningSubagents: number;
   readonly sortMs: number;
   readonly isCurrent: boolean;
+  readonly elapsedSinceMs: number;
+  readonly errorText?: string;
 }
 
 export interface WorkStatusSnapshot {

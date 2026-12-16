@@ -1,4 +1,4 @@
-import { esc, hubThemes, storageGet, storageSet } from "./helpers";
+import { esc, formatRuntimeMs, hubThemes, storageGet, storageSet } from "./helpers";
 import type {
   DrawerRuntime,
   HubLang,
@@ -15,6 +15,7 @@ export interface WorkStatusClassifyContext {
   readonly currentEnvironmentId?: string;
   readonly currentThreadId?: string;
   readonly isCurrentRoute?: boolean;
+  readonly nowMs?: number;
 }
 
 export interface WorkStatusRenderModel {
@@ -23,6 +24,7 @@ export interface WorkStatusRenderModel {
   readonly collapsed: boolean;
   readonly lang: HubLang;
   readonly theme?: string;
+  readonly nowMs?: number;
 }
 
 export interface WorkStatusModule {
@@ -44,7 +46,8 @@ const WS_BFS_MAX = 12000;
 const WS_UP_MAX = 400;
 const WS_CACHE_MS = 350;
 const WS_COLLAPSED_KEY = "t3-hub-work-status-collapsed-v1";
-const WS_BUCKET_ORDER: Readonly<Record<WorkStatusBucket, number>> = { waiting: 0, working: 1, unread: 2 };
+const WS_TICK_MS = 1000;
+const WS_BUCKET_ORDER: Readonly<Record<WorkStatusBucket, number>> = { failed: 0, waiting: 1, working: 2, unread: 3 };
 const WS_SUB_ICON =
   '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg>';
 const WS_CHEVRON_ICON =
@@ -63,11 +66,19 @@ function num(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+const MIN_VALID_EPOCH_MS = 946684800000;
+
 function parseMs(value: unknown): number {
-  if (typeof value === "number") return Number.isFinite(value) ? value : 0;
-  if (typeof value !== "string" || !value) return 0;
-  const t = Date.parse(value);
-  return Number.isFinite(t) ? t : 0;
+  if (typeof value === "number") return Number.isFinite(value) && value > 0 ? value : 0;
+  if (typeof value !== "string") return 0;
+  const trimmed = value.trim();
+  if (!trimmed) return 0;
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= MIN_VALID_EPOCH_MS ? n : 0;
+  }
+  const t = Date.parse(trimmed);
+  return Number.isFinite(t) && t >= MIN_VALID_EPOCH_MS ? t : 0;
 }
 
 function threadIdOf(t: Rec): string {
@@ -96,6 +107,99 @@ function hasPendingBackground(t: Rec): boolean {
   return Array.isArray(bg) && bg.length > 0;
 }
 
+function isFailedStatus(status: string): boolean {
+  const s = status.toLowerCase();
+  return s === "failed" || s === "error";
+}
+
+function isActiveRuntimeStatus(status: string): boolean {
+  const s = status.toLowerCase();
+  return s === "running" || s === "working" || s === "in_progress" || s === "streaming";
+}
+
+function isFinishedRunStatus(status: string): boolean {
+  const s = status.toLowerCase();
+  return s === "completed" || s === "failed" || s === "error" || s === "cancelled" || s === "aborted" || s === "stopped";
+}
+
+type TerminalSource = "runtime" | "latestRun";
+
+function resolveTerminalSource(t: Rec): TerminalSource {
+  const lr = asRec(t.latestRun);
+  const runtime = asRec(t.runtime);
+  const lrs = latestRunStatusOf(t).toLowerCase();
+  const rs = runStatusOf(t).toLowerCase();
+  const runtimeStatus = str(runtime?.status).toLowerCase();
+  const runtimeFailed = isFailedStatus(runtimeStatus);
+  const lrHasTerminal = Boolean(lrs || isFailedStatus(rs) || parseMs(lr?.completedAt) || parseMs(t.completedAt));
+  if (!runtimeFailed) return "latestRun";
+  if (!lrHasTerminal) return "runtime";
+  const lrEventMs = parseMs(lr?.completedAt) || parseMs(lr?.updatedAt) || parseMs(lr?.startedAt);
+  const rtEventMs = parseMs(runtime?.updatedAt);
+  if (lrEventMs > 0 && rtEventMs > 0) {
+    return rtEventMs > lrEventMs ? "runtime" : "latestRun";
+  }
+  return "latestRun";
+}
+
+function elapsedSinceMsOf(t: Rec, bucket: WorkStatusBucket, needsInput: boolean): number {
+  if (bucket !== "working" && bucket !== "waiting") return 0;
+  const lr = asRec(t.latestRun);
+  const runtime = asRec(t.runtime);
+  const lrs = latestRunStatusOf(t);
+  if (bucket === "waiting") {
+    if (needsInput) {
+      return (
+        parseMs(t.pendingUserInputAt) ||
+        parseMs(runtime?.activityStartedAt) ||
+        parseMs(lr?.startedAt) ||
+        parseMs(lr?.completedAt) ||
+        parseMs(t.updatedAt) ||
+        parseMs(t.waitingSince) ||
+        parseMs(lr?.waitingSince) ||
+        parseMs(lr?.startedMs) ||
+        parseMs(t.startedAt) ||
+        parseMs(t.startedMs) ||
+        0
+      );
+    }
+    return (
+      parseMs(runtime?.activityStartedAt) ||
+      (lrs === "running" ? parseMs(lr?.startedAt) : 0) ||
+      parseMs(lr?.completedAt) ||
+      parseMs(runtime?.updatedAt) ||
+      parseMs(lr?.startedAt) ||
+      parseMs(t.updatedAt) ||
+      parseMs(t.waitingSince) ||
+      parseMs(lr?.waitingSince) ||
+      parseMs(lr?.startedMs) ||
+      parseMs(t.startedAt) ||
+      parseMs(t.startedMs) ||
+      0
+    );
+  }
+  const lrActive = !isFinishedRunStatus(lrs);
+  return (
+    parseMs(runtime?.activityStartedAt) ||
+    parseMs(t.runStartedAt) ||
+    (lrActive ? parseMs(lr?.startedAt) || parseMs(lr?.requestedAt) || parseMs(lr?.createdAt) || parseMs(lr?.startedMs) : 0) ||
+    parseMs(t.updatedAt) ||
+    parseMs(t.startedAt) ||
+    parseMs(t.startedMs) ||
+    0
+  );
+}
+
+function errorTextOf(t: Rec): string {
+  const lr = asRec(t.latestRun);
+  const runtime = asRec(t.runtime);
+  if (resolveTerminalSource(t) === "runtime") {
+    return str(runtime?.lastError);
+  }
+  const runtimeStatus = str(runtime?.status).toLowerCase();
+  return str(lr?.error) || (isFailedStatus(runtimeStatus) ? str(runtime?.lastError) : "");
+}
+
 export function classifyWorkStatusThread(
   t: Rec,
   ctx: WorkStatusClassifyContext = {},
@@ -113,6 +217,11 @@ export function classifyWorkStatusThread(
     );
   const rs = runStatusOf(t);
   const lrs = latestRunStatusOf(t);
+  const lrForCompleted = asRec(t.latestRun);
+  const runtimeRec = asRec(t.runtime);
+  const runtimeStatus = str(runtimeRec?.status).toLowerCase();
+  const nowMs = ctx.nowMs ?? Date.now();
+  const snoozed = parseMs(t.snoozedUntil) > nowMs;
   const needsInput = Boolean(t.hasPendingApprovals || t.hasPendingUserInput || t.pendingSubagentRequest || t.hasActionableProposedPlan);
   const ownRunning =
     t.isOwnRunning === true ||
@@ -121,7 +230,8 @@ export function classifyWorkStatusThread(
     rs === "starting" ||
     rs === "queued" ||
     lrs === "running" ||
-    lrs === "queued";
+    lrs === "queued" ||
+    isActiveRuntimeStatus(runtimeStatus);
   const waitingBySubagents = runningSubagentCountOf(t) > 0 && !ownRunning;
   if (
     needsInput ||
@@ -136,15 +246,27 @@ export function classifyWorkStatusThread(
   if (ownRunning) {
     return { bucket: "working", needsInput: false };
   }
-  const lrForCompleted = asRec(t.latestRun);
+  const terminalSource = resolveTerminalSource(t);
+  const isFailed =
+    terminalSource === "runtime" ? isFailedStatus(runtimeStatus) : isFailedStatus(lrs) || isFailedStatus(rs);
+  const visitedMs = parseMs(t.lastVisitedAt);
+  if (isFailed) {
+    const failedMs =
+      terminalSource === "runtime"
+        ? parseMs(runtimeRec?.updatedAt)
+        : parseMs(lrForCompleted?.completedAt) || parseMs(lrForCompleted?.updatedAt) || parseMs(t.updatedAt);
+    if (!t.settledAt && !snoozed && (isCurrent || visitedMs === 0 || (failedMs > 0 && failedMs > visitedMs))) {
+      return { bucket: "failed", needsInput: false };
+    }
+    return null;
+  }
   const completedAt = lrForCompleted?.completedAt ?? t.completedAt ?? null;
   const completedMs = parseMs(completedAt) || parseMs(t.completedAt);
-  const visitedMs = parseMs(t.lastVisitedAt);
   const completedUnread =
     completedMs > 0
       ? completedMs > visitedMs
       : lrs === "completed" && (visitedMs === 0 || parseMs(lrForCompleted?.updatedAt ?? t.updatedAt) > visitedMs);
-  if (!isCurrent && !t.settledAt && !t.snoozedUntil && completedUnread) {
+  if (!isCurrent && !t.settledAt && !snoozed && completedUnread) {
     return { bucket: "unread", needsInput: false };
   }
   return null;
@@ -210,6 +332,8 @@ export function buildWorkStatusItems(
       runningSubagents: runningSubagentCountOf(t),
       sortMs,
       isCurrent,
+      elapsedSinceMs: elapsedSinceMsOf(t, bucket, needsInput),
+      errorText: bucket === "failed" ? errorTextOf(t) : "",
     });
   }
   return [...byKey.values()].sort((a, b) => {
@@ -222,7 +346,7 @@ export function buildWorkStatusItems(
 
 function isThreadLike(value: unknown): boolean {
   const rec = asRec(value);
-  return Boolean(rec && ("latestRun" in rec || "isOwnRunning" in rec) && "environmentId" in rec && "projectId" in rec);
+  return Boolean(rec && ("latestRun" in rec || "isOwnRunning" in rec || "runtime" in rec) && "environmentId" in rec && "projectId" in rec);
 }
 
 function isProjectLike(value: unknown): boolean {
@@ -493,7 +617,7 @@ export function computeWorkStatusSig(model: WorkStatusRenderModel): string {
   const parts: string[] = [model.filter, model.collapsed ? "1" : "0", model.lang, model.theme || ""];
   for (const item of model.items) {
     parts.push(
-      [item.environmentId, item.threadId, item.bucket, item.needsInput ? "1" : "0", item.title, item.projectLabel, item.environmentLabel, item.showEnvironmentLabel ? "1" : "0", String(item.runningSubagents), String(item.sortMs), item.isCurrent ? "1" : "0"].join("\u0000"),
+      [item.environmentId, item.threadId, item.bucket, item.needsInput ? "1" : "0", item.title, item.projectLabel, item.environmentLabel, item.showEnvironmentLabel ? "1" : "0", String(item.runningSubagents), String(item.sortMs), item.isCurrent ? "1" : "0", String(item.elapsedSinceMs ?? 0), item.errorText || ""].join("\u0000"),
     );
   }
   return parts.join("\u0001");
@@ -501,8 +625,9 @@ export function computeWorkStatusSig(model: WorkStatusRenderModel): string {
 
 export function renderWorkStatusHtml(model: WorkStatusRenderModel): string {
   const { items, filter, collapsed, lang } = model;
+  const nowMs = model.nowMs ?? Date.now();
   const zh = lang !== "en";
-  const counts: Record<WorkStatusBucket, number> = { waiting: 0, working: 0, unread: 0 };
+  const counts: Record<WorkStatusBucket, number> = { failed: 0, waiting: 0, working: 0, unread: 0 };
   for (const item of items) counts[item.bucket]++;
   const pill = (value: WorkStatusFilter, label: string, count: number): string =>
     `<button type="button" class="hub-ws-pill${filter === value ? " is-active" : ""}" data-ws-filter="${value}" aria-pressed="${filter === value}"><span>${esc(label)}</span><span class="hub-ws-num">${esc(count)}</span></button>`;
@@ -515,32 +640,46 @@ export function renderWorkStatusHtml(model: WorkStatusRenderModel): string {
   const pills =
     `<div class="hub-ws-pills" role="group" aria-label="${esc(zh ? "筛选会话状态" : "Filter by session status")}">` +
     pill("all", zh ? "全部" : "All", items.length) +
+    pill("failed", zh ? "失败" : "Failed", counts.failed) +
     pill("waiting", zh ? "等待" : "Waiting", counts.waiting) +
     pill("working", zh ? "工作中" : "Working", counts.working) +
     pill("unread", zh ? "未读" : "Unread", counts.unread) +
     `</div>`;
   if (!visible.length) {
-    return `${head}${pills}<div class="hub-ws-empty">${esc(zh ? "当前无等待、运行或未读会话" : "No active or unread sessions")}</div>`;
+    return `${head}${pills}<div class="hub-ws-empty">${esc(zh ? "当前无失败、等待、运行或未读会话" : "No failed, active, or unread sessions")}</div>`;
   }
   const rows = visible
     .map((item) => {
       const statusLabel =
-        item.bucket === "waiting"
-          ? item.needsInput
-            ? zh
-              ? "待确认"
-              : "Needs input"
-            : zh
-              ? "等待中"
-              : "Waiting"
-          : item.bucket === "working"
-            ? zh
-              ? "工作中"
-              : "Working"
-            : zh
-              ? "未读"
-              : "Unread";
+        item.bucket === "failed"
+          ? zh
+            ? "失败"
+            : "Failed"
+          : item.bucket === "waiting"
+            ? item.needsInput
+              ? zh
+                ? "待确认"
+                : "Needs input"
+              : zh
+                ? "等待中"
+                : "Waiting"
+            : item.bucket === "working"
+              ? zh
+                ? "工作中"
+                : "Working"
+              : zh
+                ? "未读"
+                : "Unread";
       const time = formatWsTime(item.sortMs);
+      const elapsedSinceMs = item.elapsedSinceMs ?? 0;
+      const useElapsed = (item.bucket === "working" || item.bucket === "waiting") && elapsedSinceMs > 0;
+      const elapsedTitle = formatWsTime(elapsedSinceMs);
+      const timeHtml = useElapsed
+        ? `<span class="hub-ws-time is-elapsed" data-ws-since="${esc(elapsedSinceMs)}" data-ws-elapsed-since="${esc(elapsedSinceMs)}"${elapsedTitle ? ` title="${esc(elapsedTitle)}"` : ""}>${esc(formatRuntimeMs(Math.max(0, nowMs - elapsedSinceMs)))}</span>`
+        : time
+          ? `<span class="hub-ws-time">${esc(time)}</span>`
+          : "";
+      const rowTitleAttr = item.bucket === "failed" && item.errorText ? ` title="${esc(item.errorText)}"` : "";
       const title = item.title || (zh ? "未命名会话" : "Untitled session");
       const subs =
         item.runningSubagents > 0
@@ -553,11 +692,11 @@ export function renderWorkStatusHtml(model: WorkStatusRenderModel): string {
         subs +
         `</span>`;
       return (
-        `<button type="button" class="hub-ws-row${item.isCurrent ? " is-current" : ""} is-${item.bucket}" data-ws-env="${esc(item.environmentId)}" data-ws-thread="${esc(item.threadId)}"${item.isCurrent ? ' aria-current="true"' : ""}>` +
+        `<button type="button" class="hub-ws-row${item.isCurrent ? " is-current" : ""} is-${item.bucket}" data-ws-env="${esc(item.environmentId)}" data-ws-thread="${esc(item.threadId)}"${item.isCurrent ? ' aria-current="true"' : ""}${rowTitleAttr}>` +
         `<span class="hub-ws-dot is-${item.bucket}" aria-hidden="true"></span>` +
         `<span class="hub-ws-main"><span class="hub-ws-rowline"><span class="hub-ws-rowtitle">${esc(title)}</span>` +
         `<span class="hub-ws-status">${esc(statusLabel)}</span>` +
-        (time ? `<span class="hub-ws-time">${esc(time)}</span>` : "") +
+        timeHtml +
         `</span>${subline}</span></button>`
       );
     })
@@ -570,6 +709,7 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
   let started = false;
   let destroyed = false;
   let pollId: ReturnType<typeof setInterval> | null = null;
+  let tickId: ReturnType<typeof setInterval> | null = null;
   let rafId = 0;
   let rafFallback: ReturnType<typeof setTimeout> | null = null;
   let lastSig = "";
@@ -591,6 +731,57 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
     if (!target || typeof target.addEventListener !== "function") return;
     target.addEventListener(event, handler);
     listeners.push({ target, event, handler });
+  }
+
+  function stopElapsedTicker(): void {
+    if (tickId != null) {
+      clearInterval(tickId);
+      tickId = null;
+    }
+  }
+
+  function tickElapsed(): void {
+    if (destroyed || !panel || collapsed || document.hidden) {
+      stopElapsedTicker();
+      return;
+    }
+    let nodes: HTMLElement[] = [];
+    try {
+      nodes = [...panel.querySelectorAll("[data-ws-since]")] as HTMLElement[];
+    } catch {
+      return;
+    }
+    if (!nodes.length) {
+      stopElapsedTicker();
+      return;
+    }
+    const now = Date.now();
+    for (const node of nodes) {
+      const raw = node.getAttribute?.("data-ws-since") || node.getAttribute?.("data-ws-elapsed-since") || node.dataset?.wsSince || "";
+      const since = Number(raw);
+      if (since > 0) node.textContent = formatRuntimeMs(Math.max(0, now - since));
+    }
+  }
+
+  function syncElapsedTicker(): void {
+    if (destroyed || !panel || !panel.isConnected || collapsed || document.hidden) {
+      stopElapsedTicker();
+      return;
+    }
+    let hasElapsed = false;
+    try {
+      hasElapsed = panel.querySelectorAll("[data-ws-since]").length > 0;
+    } catch {
+      hasElapsed = false;
+    }
+    if (hasElapsed) {
+      if (tickId == null) {
+        tickElapsed();
+        tickId = setInterval(tickElapsed, WS_TICK_MS);
+      }
+    } else {
+      stopElapsedTicker();
+    }
   }
 
   function syncTheme(): void {
@@ -686,12 +877,12 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
     const snap = extractWorkStatusSnapshot(doc);
     cacheSnap = snap;
     cacheAt = Date.now();
-    cacheRoot = top;
     try {
       cacheRef = top && typeof WeakRef === "function" ? new WeakRef(top) : null;
     } catch {
       cacheRef = null;
     }
+    cacheRoot = cacheRef ? null : top;
     return snap;
   }
 
@@ -716,6 +907,7 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
     if (destroyed || rt.disposed) return;
     if (!mount()) {
       lastSig = "";
+      stopElapsedTicker();
       return;
     }
     if (!panel) return;
@@ -729,15 +921,20 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
       collapsed,
       lang: rt.state.lang,
       theme: `${rt.state.theme}:${rt.state.dark ? "d" : "l"}`,
+      nowMs: Date.now(),
     };
     const sig = computeWorkStatusSig(model);
-    if (!force && sig === lastSig && panel.isConnected) return;
+    if (!force && sig === lastSig && panel.isConnected) {
+      syncElapsedTicker();
+      return;
+    }
     lastSig = sig;
     if (lastLang !== rt.state.lang) {
       lastLang = rt.state.lang;
       panel.setAttribute("aria-label", rt.state.lang === "en" ? "Work Status" : "工作状态");
     }
     panel.innerHTML = renderWorkStatusHtml(model);
+    syncElapsedTicker();
   }
 
   function scheduleRefresh(force = false): void {
@@ -781,7 +978,7 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
     }
     if (pillEl) {
       const value = pillEl.getAttribute("data-ws-filter") || "";
-      if (value === "all" || value === "waiting" || value === "working" || value === "unread") {
+      if (value === "all" || value === "failed" || value === "waiting" || value === "working" || value === "unread") {
         filter = value;
         refresh(true);
       }
@@ -821,13 +1018,15 @@ export function createWorkStatus(rt: DrawerRuntime, deps: WorkStatusDeps = {}): 
     listen(window, "hashchange", (() => scheduleRefresh()) as EventListener);
     listen(window, "popstate", (() => scheduleRefresh()) as EventListener);
     listen(document, "visibilitychange", (() => {
-      if (!document.hidden) scheduleRefresh();
+      if (document.hidden) stopElapsedTicker();
+      else scheduleRefresh();
     }) as EventListener);
   }
 
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
+    stopElapsedTicker();
     if (pollId != null) clearInterval(pollId);
     pollId = null;
     try {

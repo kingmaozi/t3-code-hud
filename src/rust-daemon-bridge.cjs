@@ -803,6 +803,7 @@ function createRustHostBackend(options = {}) {
   return {
     getThreadStats, priceRemoteProjection, getGitGraph, getCommitDetail, getRemoteGitGraph, getRemoteCommitDetail,
     getConfig, setConfig, hubCall, reload, dispose,
+    clearCache() { cachedFallbackRateRules = null; },
   };
 }
 module.exports = {

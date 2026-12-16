@@ -288,6 +288,10 @@ function startLoopbackFallbackServer() {
           res.end();
           return;
         }
+        const sendJson = (status, payload) => {
+          res.writeHead(status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(payload));
+        };
 
         const token = req.headers["x-t3-hud-token"];
         const isRpcToken = token === rpcToken;
@@ -304,44 +308,33 @@ function startLoopbackFallbackServer() {
         };
 
         if (req.method === "GET" && req.url === "/admin/status") {
-          if (!isAdminToken) {
-            res.writeHead(403, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-            return;
-          }
+          if (!isAdminToken) return sendJson(403, { ok: false, error: "Forbidden" });
           const wins = await Promise.all(getMainWindows().map(async w => ({
             id: w.id, title: w.getTitle(), url: w.webContents.getURL(), loading: w.webContents.isLoading(),
             mounted: await isWindowMounted(w),
           })));
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ok: true, pid: process.pid, lastInjectError, mounted: wins.some(w => w.mounted), windows: wins }));
-          return;
+          return sendJson(200, { ok: true, pid: process.pid, lastInjectError, mounted: wins.some(w => w.mounted), windows: wins });
         }
 
         bodyReader(async (body) => {
           try {
             if (req.method === "POST" && req.url === "/admin/reload-ui") {
-              if (!isAdminToken) {
-                res.writeHead(403, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-                return;
-              }
-              await reloadBackend();
+              if (!isAdminToken) return sendJson(403, { ok: false, error: "Forbidden" });
+              let parsed;
+              try { parsed = JSON.parse(body || "{}"); }
+              catch { return sendJson(400, { ok: false, error: "Invalid JSON" }); }
+              const uiOnly = Boolean(parsed && typeof parsed === "object" && (parsed.uiOnly === true || parsed.skipBackendReload === true));
+              if (uiOnly) backend?.clearCache?.();
+              else await reloadBackend();
               const results = [];
               for (const w of getMainWindows()) {
                 results.push({ id: w.id, injected: await injectHudIntoWindow(w, true) });
               }
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ ok: true, results, lastInjectError }));
-              return;
+              return sendJson(200, { ok: true, results, lastInjectError });
             }
 
             if (req.method === "POST" && req.url === "/rpc") {
-              if (!isRpcToken && !isAdminToken) {
-                res.writeHead(403, { "Content-Type": "application/json" });
-                res.end(JSON.stringify({ ok: false, error: "Forbidden" }));
-                return;
-              }
+              if (!isRpcToken && !isAdminToken) return sendJson(403, { ok: false, error: "Forbidden" });
               const { method, args = [] } = JSON.parse(body || "{}");
               let out;
               if (method === "getThreadStats") {
@@ -365,16 +358,12 @@ function startLoopbackFallbackServer() {
               } else {
                 out = { ok: false, error: "Unknown method" };
               }
-              res.writeHead(200, { "Content-Type": "application/json" });
-              res.end(JSON.stringify(out));
-              return;
+              return sendJson(200, out);
             }
 
-            res.writeHead(404, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: "Not found" }));
+            sendJson(404, { ok: false, error: "Not found" });
           } catch (err) {
-            res.writeHead(500, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: false, error: err?.message || "RPC failed" }));
+            sendJson(500, { ok: false, error: err?.message || "RPC failed" });
           }
         });
       });

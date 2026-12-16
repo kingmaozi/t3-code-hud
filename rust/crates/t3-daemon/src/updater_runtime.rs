@@ -326,12 +326,14 @@ impl<T: HttpTransport> UpdaterRuntime for DaemonUpdaterRuntime<T> {
             Some(json!({ "originOnly": true })),
         )?;
 
+        // Hot updates replace JS and assets only. A full backend reload would
+        // SIGTERM this rust-host mid-apply or mid-recovery, before journal cleanup.
         let reload_res = self.send_json(
             &rt.main.url,
             "/admin/reload-ui",
             HttpMethod::Post,
             &rt.main.admin_token,
-            None,
+            Some(json!({ "uiOnly": true })),
         )?;
         let results = reload_res
             .get("results")
@@ -573,6 +575,14 @@ mod tests {
 
         rt.ready()?;
         rt.reload(Some(&bridge_hash))?;
+        let requests = rt.transport.recorded_requests();
+        let reload = &requests[2];
+        assert_eq!(reload.method, HttpMethod::Post);
+        assert_eq!(reload.url, "http://127.0.0.1:41001/admin/reload-ui");
+        assert_eq!(
+            reload.body.as_deref(),
+            Some(br#"{"uiOnly":true}"#.as_slice())
+        );
         Ok(())
     }
 

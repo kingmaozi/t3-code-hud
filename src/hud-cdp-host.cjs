@@ -1281,8 +1281,13 @@ function createCdpHost(options = {}) {
           try {
             if (req.method === "POST" && req.url === "/admin/reload-ui") {
               if (!isAdminToken) { sendJson(res, 403, { ok: false, error: "Forbidden" }); return; }
+              let parsed;
+              try { parsed = JSON.parse(body || "{}"); }
+              catch { return sendJson(res, 400, { ok: false, error: "Invalid JSON" }); }
+              const uiOnly = Boolean(parsed && typeof parsed === "object" && (parsed.uiOnly === true || parsed.skipBackendReload === true));
               try {
-                await reloadBackend();
+                if (uiOnly) backend?.clearCache?.();
+                else await reloadBackend();
               } catch (reloadErr) {
                 const mountStatus = await getMountStatus();
                 sendJson(res, 500, { ok: false, error: reloadErr?.message || "Backend reload failed", results: [], ...mountStatus });
