@@ -230,7 +230,7 @@ pub(super) fn refresh_cached_conn(
     Ok(())
 }
 
-fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+pub(super) fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
     #[cfg(unix)]
     {
         (meta.dev(), meta.ino())

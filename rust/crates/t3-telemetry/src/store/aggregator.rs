@@ -8,6 +8,7 @@ use super::queries::{
     session_has_newer_turn,
 };
 use super::readers::{read_antigravity_conv_db, read_devin_session_conn};
+use super::sources::Sources;
 use super::sqlite::{CachedReadOnlyConn, is_missing_schema_error, refresh_cached_conn};
 use super::task_runtime::compute_task_runtime;
 use super::thread_agg::aggregate_single_thread;
@@ -156,6 +157,14 @@ impl TelemetryAggregator {
         &mut self,
         thread_id: Option<&str>,
     ) -> T3Result<ThreadTelemetrySnapshot> {
+        self.aggregate_tracked(thread_id, &mut Sources::default())
+    }
+
+    pub(super) fn aggregate_tracked(
+        &mut self,
+        thread_id: Option<&str>,
+        sources: &mut Sources,
+    ) -> T3Result<ThreadTelemetrySnapshot> {
         let db_path = self.paths.statev2_db.clone();
         refresh_cached_conn(&mut self.statev2, &db_path)?;
         let catalog = self.rates_cache.get_or_reload().cloned();
@@ -231,6 +240,7 @@ impl TelemetryAggregator {
             &self.paths,
             &mut self.jsonl_tailer,
             catalog.as_ref(),
+            sources,
             ThreadAggregationTarget {
                 thread_id: &thread_row.thread_id,
                 fallback_model: base_model.as_deref(),
@@ -331,6 +341,7 @@ impl TelemetryAggregator {
                         &self.paths,
                         &mut self.jsonl_tailer,
                         catalog.as_ref(),
+                        sources,
                         ThreadAggregationTarget {
                             thread_id: child_tid,
                             fallback_model: child_model,
@@ -350,6 +361,7 @@ impl TelemetryAggregator {
                     && visited_muse_native.insert(native_uuid.clone())
                     && let Some((guard, fp)) =
                         find_muse_session_jsonl_guarded(&self.paths, &native_uuid)
+                            .inspect(|(_, path)| sources.file(path))
                     && let Some(md) = self.jsonl_tailer.tail_file_in_guard(
                         &guard,
                         &fp,

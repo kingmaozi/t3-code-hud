@@ -618,3 +618,185 @@ fn git_graph_and_branch_diff_block_git_trace_and_shallow_file_env_injection() ->
     cleanup();
     run_res
 }
+
+fn take_commands() -> Vec<String> {
+    super::runner::COMMANDS.with_borrow_mut(std::mem::take)
+}
+
+#[test]
+fn graph_cache_skips_log_and_diff_and_tracks_dirty_edits_and_refs() -> T3Result<()> {
+    let repo = unique_temp_repo("cache");
+    fs::create_dir_all(&repo)?;
+    git_ok(&repo, &["init", "-b", "main"])?;
+    assert!(!get_git_graph(&repo, 50).ok); // preserve the unborn HEAD error
+    let name = "a file\t中\n.txt";
+    fs::write(repo.join(name), "base\n")?;
+    git_ok(&repo, &["add", "."])?;
+    git_ok(&repo, &["commit", "-m", "initial"])?;
+    git_ok(&repo, &["pack-refs", "--all"])?;
+    take_commands();
+    let cold = get_git_graph(&repo, 50);
+    assert!(cold.ok, "{:?}", cold.error);
+    assert_eq!(cold.current_branch.as_deref(), Some("main"));
+    let commands = take_commands();
+    assert_eq!(commands.len(), 5, "{commands:?}");
+    assert!(
+        commands
+            .iter()
+            .any(|c| c == "rev-parse --is-inside-work-tree")
+    );
+    assert_eq!(get_git_graph(&repo, 50), cold);
+    let warm = take_commands();
+    assert_eq!(warm.len(), 3);
+    assert!(!warm.iter().any(|c| c.contains("--numstat")));
+    assert_eq!(get_git_graph_with_options(&repo, 50, true, None), cold);
+    let verified = take_commands();
+    assert_eq!(verified.len(), 2);
+    assert!(
+        verified
+            .iter()
+            .all(|s| s.starts_with("status ") || s.starts_with("for-each-ref "))
+    );
+
+    fs::write(repo.join(name), "one\n")?;
+    let dirty = get_git_graph(&repo, 50);
+    assert_eq!(dirty.working_tree.map(|s| s.modified), Some(1));
+    assert!(take_commands().iter().any(|s| s.starts_with("log ")));
+    assert_eq!(get_git_graph(&repo, 50), dirty);
+    assert_eq!(take_commands().len(), 3);
+    fs::write(repo.join(name), "two\nthree\n")?;
+    let changed = get_git_graph(&repo, 50);
+    assert_ne!(changed.branch_diff, dirty.branch_diff);
+    git_ok(&repo, &["mv", name, "new\nname"])?;
+    let renamed = get_git_graph(&repo, 50);
+    assert_eq!(
+        renamed
+            .working_tree
+            .map(|s| (s.total, s.staged, s.modified)),
+        Some((1, 1, 1))
+    );
+    git_ok(&repo, &["commit", "-am", "new commit"])?;
+    let updated = get_git_graph(&repo, 50);
+    assert_eq!(updated.commits[0].subject, "new commit");
+    git_ok(&repo, &["checkout", "-b", "other"])?;
+    assert_eq!(
+        get_git_graph(&repo, 50).current_branch.as_deref(),
+        Some("other")
+    );
+    git_ok(&repo, &["checkout", "--detach"])?;
+    assert_eq!(
+        get_git_graph(&repo, 50).current_branch.as_deref(),
+        Some("HEAD")
+    );
+    fs::remove_dir_all(repo)?;
+    Ok(())
+}
+
+#[test]
+fn graph_cache_supports_linked_worktrees_and_packed_refs() -> T3Result<()> {
+    let sandbox = unique_temp_repo("linked");
+    let repo = sandbox.join("primary");
+    let linked = sandbox.join("linked checkout");
+    fs::create_dir_all(&repo)?;
+    git_ok(&repo, &["init", "-b", "main"])?;
+    fs::write(repo.join("file"), "initial\n")?;
+    git_ok(&repo, &["add", "."])?;
+    git_ok(&repo, &["commit", "-m", "initial"])?;
+    git_ok(
+        &repo,
+        &["worktree", "add", "-b", "linked", "../linked checkout"],
+    )?;
+    git_ok(&repo, &["pack-refs", "--all"])?;
+    assert!(linked.join(".git").is_file());
+    let first = get_git_graph(&linked, 20);
+    assert_eq!(first.current_branch.as_deref(), Some("linked"));
+    take_commands();
+    assert_eq!(get_git_graph(&linked, 20), first);
+    assert_eq!(take_commands().len(), 3);
+    fs::write(repo.join("file"), "primary\n")?;
+    git_ok(&repo, &["commit", "-am", "base moved"])?;
+    let moved = get_git_graph(&linked, 20);
+    assert_eq!(
+        moved.branch_diff.as_ref().map(|d| d.base_ref.as_str()),
+        Some("main")
+    );
+    fs::write(linked.join("file"), "linked\n")?;
+    let dirty = get_git_graph(&linked, 20);
+    assert_eq!(dirty.working_tree.map(|s| s.modified), Some(1));
+    fs::remove_dir_all(sandbox)?;
+    Ok(())
+}
+
+#[test]
+fn verified_path_still_rejects_non_repos_and_expired_deadline_never_spawns() -> T3Result<()> {
+    let dir = unique_temp_repo("deadline");
+    fs::create_dir_all(&dir)?;
+    let file = dir.join("file");
+    fs::write(&file, "")?;
+    for path in [dir.as_path(), file.as_path(), Path::new("")] {
+        assert!(!get_git_graph_with_options(path, 20, true, None).ok);
+    }
+    take_commands();
+    let start = Instant::now();
+    for verified in [true, false] {
+        let graph = get_git_graph_with_options(&dir, 20, verified, Some(start));
+        assert!(!graph.ok);
+        assert!(graph.error.is_some_and(|msg| msg.contains("timed out")));
+    }
+    assert!(super::runner::run_git_with_deadline(&dir, &["status"], Some(start)).is_err());
+    assert!(take_commands().is_empty());
+    assert!(start.elapsed() < Duration::from_millis(100));
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn graph_preserves_submodule_status_and_nested_checkout_paths() -> T3Result<()> {
+    let sandbox = unique_temp_repo("submodule");
+    let repo = sandbox.join("outer");
+    let child = sandbox.join("child");
+    for dir in [&repo, &child] {
+        fs::create_dir_all(dir)?;
+        git_ok(dir, &["init", "-b", "main"])?;
+        fs::write(dir.join("tracked"), "initial\n")?;
+        git_ok(dir, &["add", "."])?;
+        git_ok(dir, &["commit", "-m", "initial"])?;
+    }
+    git_ok(
+        &repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "../child",
+            "sub module",
+        ],
+    )?;
+    git_ok(&repo, &["commit", "-am", "submodule"])?;
+    let module = repo.join("sub module");
+    let nested = module.join("nested");
+    fs::create_dir_all(&nested)?;
+    assert!(
+        get_git_graph(&repo, 20)
+            .working_tree
+            .is_some_and(|tree| tree.clean)
+    );
+    fs::write(module.join("tracked"), "edited\n")?;
+    assert_eq!(
+        get_git_graph(&repo, 20)
+            .working_tree
+            .map(|tree| tree.modified),
+        Some(1)
+    );
+    let graph = get_git_graph(&nested, 20);
+    assert_eq!(graph.project_title.as_deref(), Some("nested"));
+    assert_eq!(graph.working_tree.map(|tree| tree.modified), Some(1));
+    take_commands();
+    assert_eq!(get_git_graph(&nested, 20), graph);
+    assert_eq!(take_commands().len(), 3);
+    fs::write(module.join("tracked"), "edited\nmore\n")?;
+    assert_ne!(get_git_graph(&nested, 20).branch_diff, graph.branch_diff);
+    fs::remove_dir_all(sandbox)?;
+    Ok(())
+}

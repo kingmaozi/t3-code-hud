@@ -3,6 +3,7 @@
 //! Aligns with `buildSwimlanes`, `parseRefs`, `getGitGraph`, `analyzeCommitDiff`,
 //! and `getBranchDiffDetail` in `src/backend.cjs`.
 
+mod cache;
 mod diff;
 mod graph;
 mod insights;
@@ -22,7 +23,7 @@ pub use diff::{
     compute_diff_stats, get_branch_diff_detail, is_test_file_path, normalize_git_diff_path,
     parse_numstat_lines,
 };
-pub use graph::get_git_graph;
+pub use graph::{get_git_graph, get_git_graph_with_options};
 pub use insights::analyze_commit_diff;
 pub use runner::{
     DEFAULT_GIT_TIMEOUT, DEFAULT_MAX_GIT_STDERR_BYTES, DEFAULT_MAX_GIT_STDOUT_BYTES,

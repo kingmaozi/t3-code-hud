@@ -166,7 +166,7 @@ pub struct AgyQuotaResponse {
     /// A manual probe is still refreshing the persisted cache.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<bool>,
-    /// Always `true`.
+    /// False when the AGY reader fails closed, independent of the aggregate quota status.
     pub ok: bool,
     /// Whether at least one AGY provider has cached/probed usage limits.
     pub available: bool,
@@ -204,6 +204,19 @@ pub struct SingleProviderQuotaResponse {
     pub reason: Option<String>,
     /// Normalized provider entry when available.
     pub provider: Option<QuotaProvider>,
+}
+
+impl SingleProviderQuotaResponse {
+    pub(super) fn expired() -> Self {
+        Self {
+            ok: false,
+            available: false,
+            cached: false,
+            stale: false,
+            reason: Some("deadline_exceeded".into()),
+            provider: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

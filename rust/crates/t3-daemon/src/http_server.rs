@@ -133,7 +133,7 @@ pub struct HttpServerHandle {
     url: String,
     origin_policy: Arc<RwLock<OriginPolicy>>,
     shutdown: Arc<AtomicBool>,
-    shutdown_notify: Arc<(Mutex<bool>, Condvar)>,
+    event_bus: Arc<crate::event_bus::EventBus>,
     drain: Arc<HttpDrainTracker>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
     accept_stopped: AtomicBool,
@@ -155,7 +155,7 @@ impl HttpServerHandle {
         let url = format!("http://127.0.0.1:{}", addr.port());
 
         let drain = Arc::new(HttpDrainTracker::new());
-        let shutdown_notify = Arc::new((Mutex::new(false), Condvar::new()));
+        let event_bus = Arc::clone(&router.event_bus);
 
         let ctx = Arc::new(HttpContext {
             token,
@@ -164,7 +164,6 @@ impl HttpServerHandle {
             router,
             on_origin_changed,
             shutdown: Arc::clone(&shutdown),
-            shutdown_notify: Arc::clone(&shutdown_notify),
             drain: Arc::clone(&drain),
             request_deadline: DEFAULT_REQUEST_DEADLINE,
             sse_heartbeat: SSE_HEARTBEAT_INTERVAL,
@@ -184,7 +183,7 @@ impl HttpServerHandle {
             url,
             origin_policy,
             shutdown,
-            shutdown_notify,
+            event_bus,
             drain,
             accept_thread: Mutex::new(Some(accept_thread)),
             accept_stopped: AtomicBool::new(false),
@@ -218,10 +217,7 @@ impl HttpServerHandle {
             return;
         }
         self.shutdown.store(true, Ordering::Release);
-        if let Ok(mut flag) = self.shutdown_notify.0.lock() {
-            *flag = true;
-            self.shutdown_notify.1.notify_all();
-        }
+        self.event_bus.notify_shutdown();
         // Unblock blocking `TcpListener::accept()` immediately.
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
         if let Ok(mut guard) = self.accept_thread.lock()
@@ -257,7 +253,6 @@ struct HttpContext {
     router: Arc<HubRouter>,
     on_origin_changed: Option<OriginChangedCallback>,
     shutdown: Arc<AtomicBool>,
-    shutdown_notify: Arc<(Mutex<bool>, Condvar)>,
     drain: Arc<HttpDrainTracker>,
     request_deadline: Duration,
     sse_heartbeat: Duration,
@@ -315,6 +310,7 @@ fn run_accept_loop(listener: TcpListener, ctx: Arc<HttpContext>, shutdown: Arc<A
 struct ParsedHead {
     method: String,
     path: String,
+    last_event_id: Option<u64>,
     origin_headers: Vec<String>,
     token_headers: Vec<String>,
     content_length_headers: Vec<String>,
@@ -489,7 +485,13 @@ fn handle_connection(mut stream: TcpStream, ctx: Arc<HttpContext>, http_permit: 
             );
             return;
         }
-        handle_sse(&mut stream, cors.as_deref(), &ctx, http_permit);
+        handle_sse(
+            &mut stream,
+            cors.as_deref(),
+            &ctx,
+            http_permit,
+            head.last_event_id,
+        );
         return;
     }
 
@@ -549,7 +551,12 @@ fn handle_hub_rpc(stream: &TcpStream, body: &[u8], cors: Option<&str>, router: &
         .unwrap_or_else(|| Value::Object(Map::new()));
 
     // Security invariant: HTTP RPC calls NEVER have trusted_local_admin privilege.
-    let result = router.dispatch(action, payload, false);
+    let result = router.dispatch_with_deadline(
+        action,
+        payload,
+        false,
+        Some(crate::router::rpc_deadline(action)),
+    );
     let _ = write_json_response(stream, 200, "OK", cors, &result);
 }
 
@@ -717,7 +724,9 @@ fn handle_sse(
     cors: Option<&str>,
     ctx: &HttpContext,
     http_permit: HttpWorkerPermit,
+    last_event_id: Option<u64>,
 ) {
+    use crate::event_bus::WaitResult;
     let Some(_sse_permit) = ctx.drain.try_acquire_sse(MAX_SSE_WORKERS) else {
         let _ = write_json_response(
             stream,
@@ -730,6 +739,14 @@ fn handle_sse(
     };
 
     drop(http_permit);
+    let bus = &ctx.router.event_bus;
+    let mut cursor = last_event_id.unwrap_or_else(|| bus.latest_id());
+    if stream
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .is_err()
+    {
+        return;
+    }
     let mut header_block = String::from(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n",
     );
@@ -747,27 +764,44 @@ fn handle_sse(
         return;
     }
 
-    let (lock, cvar) = &*ctx.shutdown_notify;
     let mut last_beat = Instant::now();
-    while !ctx.shutdown.load(Ordering::Acquire) {
-        let wait_dur = ctx
-            .sse_heartbeat
-            .saturating_sub(last_beat.elapsed())
-            .min(Duration::from_millis(250));
-        if let Ok(guard) = lock.lock() {
-            if *guard || ctx.shutdown.load(Ordering::Acquire) {
-                break;
+    loop {
+        match bus.wait_after(
+            cursor,
+            &ctx.shutdown,
+            ctx.sse_heartbeat.saturating_sub(last_beat.elapsed()),
+        ) {
+            WaitResult::Shutdown => return,
+            WaitResult::Events(events) => {
+                for item in events {
+                    if ctx.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let frame = format!(
+                        "id: {}\nevent: {}\ndata: {}\n\n",
+                        item.id, item.event, item.data
+                    );
+                    if stream.write_all(frame.as_bytes()).is_err() {
+                        return;
+                    }
+                    cursor = item.id;
+                }
             }
-            let _ = cvar.wait_timeout(guard, wait_dur);
-        } else {
-            break;
-        }
-        if ctx.shutdown.load(Ordering::Acquire) {
-            break;
+            WaitResult::Resync { latest_id } => {
+                let data = json!({"latestEventId":latest_id});
+                if stream
+                    .write_all(format!("event: resync\ndata: {data}\n\n").as_bytes())
+                    .is_err()
+                {
+                    return;
+                }
+                cursor = latest_id;
+            }
+            WaitResult::Heartbeat => {}
         }
         if last_beat.elapsed() >= ctx.sse_heartbeat {
-            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
-                break;
+            if stream.write_all(b": keepalive\n\n").is_err() {
+                return;
             }
             last_beat = Instant::now();
         }
@@ -841,6 +875,11 @@ fn read_http_head(stream: &mut TcpStream, deadline: Instant) -> Result<ParsedHea
 
     let path = target.split('?').next().unwrap_or(target).to_owned();
 
+    let mut last_event_id = target.split_once('?').and_then(|(_, query)| {
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("lastEventId=")?.parse::<u64>().ok())
+    });
     let mut origin_headers = Vec::new();
     let mut token_headers = Vec::new();
     let mut content_length_headers = Vec::new();
@@ -868,6 +907,7 @@ fn read_http_head(stream: &mut TcpStream, deadline: Instant) -> Result<ParsedHea
         let name = raw_name.to_ascii_lowercase();
         let val = raw_val.trim().to_owned();
         match name.as_str() {
+            "last-event-id" => last_event_id = val.parse::<u64>().ok().or(last_event_id),
             "origin" => origin_headers.push(val),
             "x-t3-hud-token" => token_headers.push(val),
             "content-length" => content_length_headers.push(val),
@@ -879,6 +919,7 @@ fn read_http_head(stream: &mut TcpStream, deadline: Instant) -> Result<ParsedHea
     Ok(ParsedHead {
         method,
         path,
+        last_event_id,
         origin_headers,
         token_headers,
         content_length_headers,
@@ -1100,7 +1141,7 @@ fn append_cors_headers(buf: &mut String, cors: Option<&str>) {
         buf.push_str("Access-Control-Allow-Origin: ");
         buf.push_str(origin);
         buf.push_str(
-            "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-T3-Hud-Token\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n",
+            "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-T3-Hud-Token, Last-Event-ID\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n",
         );
     }
 }
@@ -1158,7 +1199,7 @@ mod tests {
     };
     use t3_memory::{EmbedProvider, MemoryVault, NoopEmbedProvider};
     use t3_plugin_host::PluginHost;
-    use t3_telemetry::{TelemetryAggregator, TelemetryPaths};
+    use t3_telemetry::{SharedTelemetryAggregator, TelemetryPaths};
 
     struct TestDir(PathBuf);
 
@@ -1191,7 +1232,7 @@ mod tests {
 
         let memory_vault = Arc::new(MemoryVault::open_offline(&vault_dir)?);
         let embed_provider: Arc<dyn EmbedProvider> = Arc::new(NoopEmbedProvider);
-        let telemetry = Arc::new(Mutex::new(TelemetryAggregator::new(TelemetryPaths {
+        let telemetry = Arc::new(SharedTelemetryAggregator::new(TelemetryPaths {
             statev2_db: root.join("statev2.sqlite"),
             model_rates_path: root.join("usage-model-rates.json"),
             muse_sessions_root: root.join("muse-sessions"),
@@ -1199,7 +1240,7 @@ mod tests {
             codex_sessions_root: root.join("codex-sessions"),
             agy_providers_root: root.join("agy-providers"),
             devin_sessions_db: root.join("devin-sessions.db"),
-        })));
+        }));
         let plugin_host = Arc::new(PluginHost::new(&hub_dir, &builtin));
         let mut board_cfg = TaskBoardConfig::with_home_dir(root);
         board_cfg.hub_plans_dir = hub_dir.join("task-plans");
@@ -1322,6 +1363,80 @@ mod tests {
             .write_timeout()?
             .ok_or_else(|| io::Error::other("missing write timeout"))?;
         assert!(timeout >= Duration::from_millis(90) && timeout <= Duration::from_millis(120));
+        Ok(())
+    }
+
+    #[test]
+    fn sse_delivers_live_config_and_replays_header_query_and_resync() -> T3Result<()> {
+        use std::io::BufRead;
+        fn frame(reader: &mut io::BufReader<TcpStream>) -> io::Result<String> {
+            let mut data = String::new();
+            loop {
+                let n = reader.read_line(&mut data)?;
+                assert_ne!(n, 0);
+                if n == 1 || data.ends_with("\r\n\r\n") {
+                    return Ok(data);
+                }
+            }
+        }
+        let dir = TestDir::new("sse-replay")?;
+        let token = "a".repeat(64);
+        let router = make_test_router(&dir.0)?;
+        let server = HttpServerHandle::start(
+            0,
+            token.clone(),
+            Arc::new(RwLock::new(OriginPolicy::new(None, None))),
+            Arc::clone(&router),
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        let connect = |query: &str, header: &str| -> io::Result<_> {
+            let mut stream = TcpStream::connect(server.local_addr())?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            write!(
+                stream,
+                "GET /events{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-T3-Hud-Token: {token}\r\n{header}\r\n"
+            )?;
+            let mut reader = io::BufReader::new(stream);
+            assert!(frame(&mut reader)?.contains("text/event-stream"));
+            assert_eq!(frame(&mut reader)?, "event: ready\ndata: {\"ok\":true}\n\n");
+            Ok(reader)
+        };
+        let mut live = connect("", "")?;
+        assert_eq!(
+            router.dispatch("hub:config:set", json!({"updateFeedUrl":"invalid"}), false)["ok"],
+            false
+        );
+        assert_eq!(
+            router.dispatch("hub:config:set", json!({"defaultLang":"en"}), false)["ok"],
+            true
+        );
+        assert_eq!(
+            frame(&mut live)?,
+            "id: 1\nevent: config:updated\ndata: {\"action\":\"hub:config:set\"}\n\n"
+        );
+        drop(live);
+        router.event_bus.publish("plan:changed", json!({"n":2}));
+        let expected = "id: 2\nevent: plan:changed\ndata: {\"n\":2}\n\n";
+        assert_eq!(
+            frame(&mut connect("?lastEventId=0", "Last-Event-ID: 1\r\n")?)?,
+            expected
+        );
+        assert_eq!(frame(&mut connect("?lastEventId=1", "")?)?, expected);
+        for _ in 0..256 {
+            router.event_bus.publish("test", Value::Null);
+        }
+        let mut stale = connect("", "last-event-id: 1\r\n")?;
+        assert_eq!(
+            frame(&mut stale)?,
+            "event: resync\ndata: {\"latestEventId\":258}\n\n"
+        );
+        router.event_bus.publish("test", Value::Null);
+        assert_eq!(frame(&mut stale)?, "id: 259\nevent: test\ndata: null\n\n");
+        let start = Instant::now();
+        server.shutdown();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(server.drain.counts.lock().ok().map(|v| *v), Some((0, 0)));
         Ok(())
     }
 

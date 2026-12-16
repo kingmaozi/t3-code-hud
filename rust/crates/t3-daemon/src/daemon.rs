@@ -31,7 +31,7 @@ use t3_memory::{
     VaultConfig,
 };
 use t3_plugin_host::PluginHost;
-use t3_telemetry::{TelemetryAggregator, TelemetryPaths};
+use t3_telemetry::{SharedTelemetryAggregator, TelemetryPaths};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -212,7 +212,7 @@ impl HubDaemon {
         let t3_base = config.home_dir.join(".t3");
         let t3_userdata = env_path("T3CODE_HOME").unwrap_or_else(|| t3_base.join("userdata"));
         let telemetry_paths = build_telemetry_paths(&config.home_dir, &t3_userdata);
-        let telemetry = Arc::new(Mutex::new(TelemetryAggregator::new(telemetry_paths)));
+        let telemetry = Arc::new(SharedTelemetryAggregator::new(telemetry_paths));
 
         let plugin_host = Arc::new(PluginHost::new(
             &config.hub_dir,
@@ -230,7 +230,7 @@ impl HubDaemon {
 
         let local_env_id = read_t3_environment_id(&t3_userdata);
         let mut agy_cfg = AgyQuotaConfig::with_base_dir(&t3_base);
-        agy_cfg.user_data_dir = t3_userdata;
+        agy_cfg.user_data_dir = t3_userdata.clone();
         agy_cfg.plugin_dir = config.plugin_dir.clone();
         let agy_reader = AgyQuotaReader::new(agy_cfg, SystemAgyCommandRunner);
         let (devin_cfg, opencode_cfg) = quota_configs(&config.home_dir, xdg_home("XDG_DATA_HOME"));
@@ -420,6 +420,15 @@ impl HubDaemon {
             None
         };
 
+        let observer_thread = start_state_observer(
+            t3_userdata,
+            config.hub_dir.join("task-plans"),
+            Arc::clone(&router.event_bus),
+            Arc::clone(&shutdown),
+        )
+        .map_err(|err| eprintln!("t3-hub daemon: state observer unavailable: {err}"))
+        .ok();
+
         // Share the RPC updater's cache, update lock and authenticated reload runtime.
         let auto_update_thread = if env::var("T3_HUB_DISABLE_AUTO_UPDATE").as_deref() != Ok("1")
             && ((!cfg!(test) && watch_pid_i32.is_some())
@@ -460,11 +469,46 @@ impl HubDaemon {
             http_server,
             uds_server,
             publisher,
+            observer_thread: Mutex::new(observer_thread),
             watch_thread: Mutex::new(watch_thread),
             maintenance_thread: Mutex::new(maintenance_thread),
             auto_update_thread: Mutex::new(auto_update_thread),
         })
     }
+}
+
+fn start_state_observer(
+    userdata: PathBuf,
+    plans: PathBuf,
+    bus: Arc<crate::event_bus::EventBus>,
+    shutdown: Arc<AtomicBool>,
+) -> std::io::Result<JoinHandle<()>> {
+    let paths = [
+        userdata.join("statev2.sqlite"),
+        userdata.join("statev2.sqlite-wal"),
+    ];
+    let snapshot = move || {
+        let db = paths
+            .each_ref()
+            .map(|p| fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len())));
+        let plan = fs::metadata(&plans).and_then(|m| m.modified()).ok();
+        (db, plan)
+    };
+    let mut previous = snapshot();
+    thread::Builder::new()
+        .name("t3-daemon-observer".into())
+        .spawn(move || {
+            while !bus.wait_for_shutdown(&shutdown, Duration::from_millis(1500)) {
+                let current = snapshot();
+                if previous.0 != current.0 {
+                    bus.publish("telemetry:changed", json!({}));
+                }
+                if previous.1 != current.1 {
+                    bus.publish("plan:changed", json!({}));
+                }
+                previous = current;
+            }
+        })
 }
 
 /// Lifecycle handle for a running [`HubDaemon`].
@@ -481,6 +525,7 @@ pub struct DaemonHandle {
     http_server: HttpServerHandle,
     uds_server: UdsServerHandle,
     publisher: Arc<BridgeRecordPublisher>,
+    observer_thread: Mutex<Option<JoinHandle<()>>>,
     watch_thread: Mutex<Option<JoinHandle<()>>>,
     maintenance_thread: Mutex<Option<JoinHandle<()>>>,
     auto_update_thread: Mutex<Option<JoinHandle<()>>>,
@@ -556,6 +601,11 @@ impl DaemonHandle {
         self.http_server.wait_drained(drain_deadline);
         self.uds_server.wait_drained(drain_deadline);
 
+        if let Ok(mut guard) = self.observer_thread.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
         if let Ok(mut guard) = self.watch_thread.lock()
             && let Some(handle) = guard.take()
         {
@@ -1444,6 +1494,41 @@ mod tests {
         let (devin, opencode) = quota_configs(&dir.0, Some(data.clone()));
         assert_eq!(devin.xdg_data_home.as_deref(), Some(data.as_path()));
         assert_eq!(opencode.xdg_data_home.as_deref(), Some(data.as_path()));
+        Ok(())
+    }
+
+    #[test]
+    fn observer_detects_wal_and_plan_metadata_and_stops_immediately() -> T3Result<()> {
+        use crate::event_bus::{EventBus, WaitResult};
+        let dir = ShortTempDir::new("watch-meta")?;
+        let bus = Arc::new(EventBus::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = start_state_observer(
+            dir.0.clone(),
+            dir.0.join("task-plans"),
+            Arc::clone(&bus),
+            Arc::clone(&stop),
+        )?;
+        fs::write(dir.0.join("statev2.sqlite-wal"), b"fixture")?;
+        fs::create_dir(dir.0.join("task-plans"))?;
+        let mut names = Vec::new();
+        let mut cursor = 0;
+        while names.len() < 2 {
+            let WaitResult::Events(events) = bus.wait_after(cursor, &stop, Duration::from_secs(4))
+            else {
+                break;
+            };
+            for event in events {
+                cursor = event.id;
+                names.push(event.event);
+            }
+        }
+        let start = Instant::now();
+        stop.store(true, Ordering::Release);
+        bus.notify_shutdown();
+        assert!(worker.join().is_ok());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(names, ["telemetry:changed", "plan:changed"]);
         Ok(())
     }
 

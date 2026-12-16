@@ -43,3 +43,13 @@ pub use types::{
     OPENCODE_GO_ERROR_BACKOFF_MS, OPENCODE_GO_USAGE_URL, QuotaProvider, QuotaWindow,
     SUPPORTS_MANUAL_PROBE_GATE, SingleProviderQuotaResponse, UsageLimits,
 };
+
+fn remaining(
+    deadline: Option<std::time::Instant>,
+    limit: std::time::Duration,
+) -> std::time::Duration {
+    deadline.map_or(limit, |end| {
+        end.saturating_duration_since(std::time::Instant::now())
+            .min(limit)
+    })
+}

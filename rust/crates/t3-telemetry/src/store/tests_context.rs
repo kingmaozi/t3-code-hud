@@ -29,6 +29,7 @@ fn read(
         &paths,
         &mut Default::default(),
         None,
+        &mut Default::default(),
         ThreadAggregationTarget {
             thread_id: "t",
             fallback_provider: provider,

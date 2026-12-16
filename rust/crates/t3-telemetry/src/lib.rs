@@ -18,8 +18,9 @@ pub use git_graph::{
     DiffFileEntry, DiffInsight, DiffStatBucket, DiffStats, FileCategory, GitCommit,
     GitGraphResponse, GitRef, GitRefKind, InsightLocation, NumstatFile, ParentConnection,
     ParentConnectionKind, SwimlaneLayout, WorkingTreeStatus, analyze_commit_diff, build_swimlanes,
-    compute_diff_stats, get_branch_diff_detail, get_git_graph, is_allowed_base_ref,
-    is_test_file_path, normalize_git_diff_path, parse_numstat_lines, parse_refs, run_git_bounded,
+    compute_diff_stats, get_branch_diff_detail, get_git_graph, get_git_graph_with_options,
+    is_allowed_base_ref, is_test_file_path, normalize_git_diff_path, parse_numstat_lines,
+    parse_refs, run_git_bounded,
 };
 pub use jsonl_tail::{
     IncrementalJsonlTailer, JsonlFormat, ModelDecodeBucket, TailCursorSnapshot, UsageStepSample,
@@ -39,8 +40,9 @@ pub use rates::{
     resolve_fallback_model_rate, resolve_fallback_model_rate_with_rules, resolve_model_rate,
 };
 pub use store::{
-    ProjectSummary, SubagentSummary, TelemetryAggregator, TelemetryPaths, ThreadTelemetrySnapshot,
-    is_safe_telemetry_id, open_readonly_sqlite, read_antigravity_conv_db, read_devin_session_db,
+    ProjectSummary, SharedTelemetryAggregator, SubagentSummary, TelemetryAggregator,
+    TelemetryPaths, ThreadTelemetrySnapshot, is_safe_telemetry_id, open_readonly_sqlite,
+    read_antigravity_conv_db, read_devin_session_db,
 };
 
 use t3_protocol::mcp::{ERR_INTERNAL, JsonRpcError, JsonRpcId, JsonRpcResponse};

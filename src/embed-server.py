@@ -29,11 +29,23 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 import mlx.core as mx
 import numpy as np
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel
 
 MAX_CHARS_PER_TEXT = 2048
 MICRO_BATCH_SIZE = 8
+HIGH_PRIORITY_BURST = 4
+
+
+def _batch_window_sec():
+    try:
+        ms = float(os.environ.get("T3_EMBED_BATCH_WINDOW_MS", "6"))
+    except ValueError:
+        return 0.006
+    return ms / 1000 if 0 <= ms < float("inf") else 0.006
+
+
+MICRO_BATCH_WINDOW_SEC = _batch_window_sec()
 
 # Estha asymmetric prefixes for Octen/Qwen3 family (RTEB full-blood).
 DEFAULT_QUERY_PREFIX = "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
@@ -660,7 +672,7 @@ def embed_texts(texts, dimensions=None, input_type=None):
     truncated = [t[:MAX_CHARS_PER_TEXT] if isinstance(t, str) else t for t in texts]
     prepared = _format_inputs_for_model(list(truncated), state.get("model_id", ""), input_type)
     chunks = []
-    tokens = 0
+    token_counts = []
     elapsed = 0.0
     for i in range(0, len(prepared), MICRO_BATCH_SIZE):
         batch = prepared[i : i + MICRO_BATCH_SIZE]
@@ -671,7 +683,7 @@ def embed_texts(texts, dimensions=None, input_type=None):
             mx.eval(out.text_embeds)
             elapsed += time.perf_counter() - started
             chunks.append(np.array(out.text_embeds.astype(mx.float32), dtype=np.float32))
-            tokens += int(np.asarray(enc["attention_mask"]).sum())
+            token_counts.extend(map(int, np.asarray(enc["attention_mask"]).sum(axis=1)))
             del out
         except MemoryError:
             try:
@@ -687,7 +699,7 @@ def embed_texts(texts, dimensions=None, input_type=None):
                     mx.eval(out1.text_embeds)
                     elapsed += time.perf_counter() - started1
                     chunks.append(np.array(out1.text_embeds.astype(mx.float32), dtype=np.float32))
-                    tokens += int(np.asarray(enc1["attention_mask"]).sum())
+                    token_counts.append(int(np.asarray(enc1["attention_mask"]).sum()))
                     del out1
                     _reclaim_cache()
                     _enforce_memory_ceiling()
@@ -704,7 +716,7 @@ def embed_texts(texts, dimensions=None, input_type=None):
     arr = arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-12)
     _enforce_memory_ceiling()
     _maybe_schedule_rss_fuse()
-    return arr, tokens, elapsed
+    return arr, token_counts, elapsed
 
 
 def _model_identity():
@@ -719,6 +731,152 @@ def _model_identity():
         "servedName": snapshot["served_name"],
         "model": snapshot["served_name"],
     }
+
+
+def _is_high_priority(texts, input_type):
+    return input_type == "query" or len(texts) == 1
+
+
+class _EmbedJob:
+    def __init__(self, texts, dimensions, input_type):
+        loop = asyncio.get_running_loop()
+        self.texts = texts
+        self.key = (dimensions, (input_type or "").strip().lower() or None)
+        self.deadline = loop.time() + MICRO_BATCH_WINDOW_SEC
+        self.future = loop.create_future()
+        self.reset()
+
+    def reset(self):
+        self.vectors = []
+        self.tokens = 0
+        self.elapsed = 0.0
+
+
+class _EmbedScheduler:
+    """One event-loop owner. Keep jobs queued until dispatch under the Metal lock."""
+
+    def __init__(self):
+        self.high = {}
+        self.bg = {}
+        self.runner = None
+        self.burst = 0
+        self.coalesced_batches = 0
+        self.preempted_slices = 0
+
+    async def submit(self, job):
+        queue = self.high if _is_high_priority(job.texts, job.key[1]) else self.bg
+        queue[job] = None
+        if self.runner is None:
+            self.changed = asyncio.Event()
+            self.runner = asyncio.create_task(self._run())
+        self.changed.set()
+        try:
+            return await job.future
+        finally:
+            if job in queue:
+                del queue[job]
+                self.changed.set()
+
+    def reset_partial_results(self):
+        # Called under lock, including after a cancelled switch or rollback.
+        for queue in (self.high, self.bg):
+            for job in queue:
+                if job.vectors:
+                    job.reset()
+
+    def _select(self):
+        # The submitter removes cancelled jobs, but its finally block may
+        # still be waiting for a turn when the Metal lock becomes available.
+        for queue in (self.high, self.bg):
+            while queue and (head := next(iter(queue))).future.cancelled():
+                del queue[head]
+        high = bool(self.high) and (not self.bg or self.burst < HIGH_PRIORITY_BURST)
+        queue = self.high if high else self.bg
+        if not queue:
+            return queue, [], 0
+        first = next(iter(queue))
+        batch = []
+        remaining = MICRO_BATCH_SIZE
+        for job in queue:
+            if job.future.cancelled() or job.key != first.key:
+                continue
+            start = len(job.vectors)
+            count = min(MICRO_BATCH_SIZE, len(job.texts) - start)
+            if count > remaining:
+                continue
+            batch.append((job, job.texts[start:start + count]))
+            remaining -= count
+            if not remaining:
+                break
+        wait = first.deadline - asyncio.get_running_loop().time() if remaining else 0
+        return queue, batch, wait
+
+    async def _run(self):
+        try:
+            while self.high or self.bg:
+                async with lock:
+                    # Recheck after waiting for trim/switch, before committing a batch.
+                    queue, batch, wait = self._select()
+                    if not batch:
+                        break
+                    if wait <= 0:
+                        await self._dispatch(queue, batch)
+                        continue
+                    self.changed.clear()
+                # Waiting never holds Metal. New arrivals can fill or preempt this batch.
+                try:
+                    await asyncio.wait_for(self.changed.wait(), wait)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            self.runner = None
+            self.burst = 0
+            for queue in (self.high, self.bg):
+                for job in queue:
+                    job.future.cancel()
+                queue.clear()
+
+    async def _dispatch(self, queue, batch):
+        if queue is self.high:
+            self.burst += 1
+            if self.bg:
+                self.preempted_slices += 1
+        else:
+            self.burst = 0
+        if len(batch) > 1:
+            self.coalesced_batches += 1
+        for job, _ in batch:
+            del queue[job]
+        texts = [text for _, part in batch for text in part]
+        dimensions, input_type = batch[0][0].key
+        try:
+            vectors, counts, elapsed = await _metal_thread(embed_texts, texts, dimensions, input_type)
+            if len(vectors) != len(texts) or len(counts) != len(texts):
+                raise RuntimeError("embedding batch length mismatch")
+            identity = _model_identity()
+            offset = 0
+            for job, part in batch:
+                end = offset + len(part)
+                if not job.future.cancelled():
+                    job.vectors.extend(vectors[offset:end])
+                    job.tokens += sum(counts[offset:end])
+                    job.elapsed += elapsed
+                    if len(job.vectors) == len(job.texts):
+                        job.future.set_result((job.vectors, job.tokens, job.elapsed, identity))
+                    else:
+                        queue[job] = None
+                offset = end
+        except asyncio.CancelledError:
+            for job, _ in batch:
+                job.future.cancel()
+            raise
+        except Exception as exc:
+            for job, _ in batch:
+                if not job.future.done():
+                    job.future.set_exception(exc)
+
+
+scheduler = _EmbedScheduler()
 
 
 @app.get("/health")
@@ -763,6 +921,10 @@ async def health():
         "rss_fuse_mb": RSS_FUSE_MB,
         "maxCharsPerText": MAX_CHARS_PER_TEXT,
         "microBatchSize": MICRO_BATCH_SIZE,
+        "queued_high": len(scheduler.high),
+        "queued_bg": len(scheduler.bg),
+        "coalesced_batches": scheduler.coalesced_batches,
+        "preempted_slices": scheduler.preempted_slices,
         "esthaQueryPrefix": state.get("estha_query_prefix"),
         "esthaDocumentPrefix": state.get("estha_document_prefix"),
         "estha_source": state.get("estha_source", ESTHA_SOURCE),
@@ -812,16 +974,29 @@ def _trim_sync():
     }
 
 
+async def _watch_disconnect(request, future):
+    # FastAPI has consumed the JSON body. Uvicorn reports disconnect via ASGI
+    # without necessarily cancelling the route task.
+    while not future.done():
+        if (await request.receive())["type"] == "http.disconnect":
+            future.cancel()
+            return
+
+
 @app.post("/v1/embeddings")
 @app.post("/embed")
-async def embeddings(req: EmbeddingRequest):
+async def embeddings(req: EmbeddingRequest, request: Request = None):
     texts = [req.input] if isinstance(req.input, str) else list(req.input)
     if not texts or any(not isinstance(t, str) for t in texts):
         return {"error": {"message": "input must be a string or a list of strings", "type": "invalid_request_error"}}
     texts = [t if t else " " for t in texts]
-    async with lock:
-        arr, tokens, elapsed = await _metal_thread(embed_texts, texts, req.dimensions, req.input_type)
-        identity = _model_identity()
+    job = _EmbedJob(texts, req.dimensions, req.input_type)
+    watcher = asyncio.create_task(_watch_disconnect(request, job.future)) if request is not None else None
+    try:
+        arr, tokens, elapsed, identity = await scheduler.submit(job)
+    finally:
+        if watcher is not None:
+            watcher.cancel()
     data = [{"object": "embedding", "index": i, "embedding": vec.tolist()} for i, vec in enumerate(arr)]
     return {
         "object": "list",
@@ -888,7 +1063,10 @@ async def switch_model(payload: dict):
         return dim
 
     async with lock:
-        dim = await _metal_thread(_swap)
+        try:
+            dim = await _metal_thread(_swap)
+        finally:
+            scheduler.reset_partial_results()
     rss_mb = _get_rss_mb()
     return {"ok": True, "modelId": model_id, "servedName": served_name, "dim": dim, "rssMb": rss_mb, "cacheLimitMb": CACHE_LIMIT_MB, "ceiling_mb": CEILING_MB, "base_active_mb": BASE_ACTIVE_MB, "cache_limit_mb": CACHE_LIMIT_MB}
 

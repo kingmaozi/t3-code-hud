@@ -3,7 +3,7 @@ use super::*;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use t3_control::{
     AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, ArtifactAppInfo, DevinQuotaConfig,
@@ -15,7 +15,7 @@ use t3_control::{
 use t3_core::T3Result;
 use t3_memory::{MemoryVault, NoopEmbedProvider};
 use t3_plugin_host::PluginHost;
-use t3_telemetry::{TelemetryAggregator, TelemetryPaths};
+use t3_telemetry::{SharedTelemetryAggregator, TelemetryPaths};
 
 #[test]
 fn router_dispatches_phase2_context_memory_setup_config_git_and_artifact_rpcs() -> T3Result<()> {
@@ -114,7 +114,7 @@ fn router_dispatches_phase2_context_memory_setup_config_git_and_artifact_rpcs() 
         memory_vault,
         embed_provider: Arc::new(NoopEmbedProvider),
         embed_url: "offline".to_owned(),
-        telemetry: Arc::new(Mutex::new(TelemetryAggregator::new(TelemetryPaths {
+        telemetry: Arc::new(SharedTelemetryAggregator::new(TelemetryPaths {
             statev2_db: dir.0.join("statev2.sqlite"),
             model_rates_path: dir.0.join("usage-model-rates.json"),
             muse_sessions_root: dir.0.join("muse-sessions"),
@@ -122,7 +122,7 @@ fn router_dispatches_phase2_context_memory_setup_config_git_and_artifact_rpcs() 
             codex_sessions_root: dir.0.join("codex-sessions"),
             agy_providers_root: dir.0.join("agy-providers"),
             devin_sessions_db: dir.0.join("devin-sessions.db"),
-        }))),
+        })),
         plugin_host,
         task_board,
         artifact_access,

@@ -2,7 +2,7 @@ use super::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use t3_control::{
     AgyCommandRunner, AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, DevinQuotaConfig,
@@ -14,7 +14,7 @@ use t3_control::{
 use t3_core::T3Result;
 use t3_memory::{EmbedProvider, MemoryVault, NoopEmbedProvider};
 use t3_plugin_host::PluginHost;
-use t3_telemetry::{TelemetryAggregator, TelemetryPaths};
+use t3_telemetry::{SharedTelemetryAggregator, TelemetryPaths};
 
 pub(super) struct TestDir(pub(super) PathBuf);
 
@@ -56,7 +56,7 @@ pub(super) fn make_test_router(
 
     let memory_vault = Arc::new(MemoryVault::open_offline(&vault_dir)?);
     let embed_provider: Arc<dyn EmbedProvider> = Arc::new(NoopEmbedProvider);
-    let telemetry = Arc::new(Mutex::new(TelemetryAggregator::new(TelemetryPaths {
+    let telemetry = Arc::new(SharedTelemetryAggregator::new(TelemetryPaths {
         statev2_db: root.join("statev2.sqlite"),
         model_rates_path: root.join("usage-model-rates.json"),
         muse_sessions_root: root.join("muse-sessions"),
@@ -64,7 +64,7 @@ pub(super) fn make_test_router(
         codex_sessions_root: root.join("codex-sessions"),
         agy_providers_root: root.join("agy-providers"),
         devin_sessions_db: root.join("devin-sessions.db"),
-    })));
+    }));
     let plugin_host = Arc::new(PluginHost::new(&hub_dir, builtin_plugins));
     let mut board_cfg = TaskBoardConfig::with_home_dir(root);
     board_cfg.hub_plans_dir = hub_dir.join("task-plans");
@@ -453,6 +453,86 @@ fn router_serves_embedded_drawer_script_with_sha256_and_version() -> T3Result<()
     Ok(())
 }
 
+fn seed_projection(dir: &TestDir, root: &Path, threads: &[&str]) -> T3Result<()> {
+    let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))
+        .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    db.execute_batch(
+        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, title TEXT, deleted_at TEXT, updated_at TEXT) STRICT;
+         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, updated_at TEXT, payload_json TEXT) STRICT;"
+    ).map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    db.execute(
+        "INSERT INTO projection_projects VALUES ('p', ?1, 'fixture', NULL, '2026-12-12')",
+        [root.to_string_lossy().as_ref()],
+    )
+    .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    for tid in threads {
+        db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p', 'selected', 'codex', '2026-12-12', '{}')", [tid])
+            .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn git_graph_honors_deadline_before_and_after_admission() -> T3Result<()> {
+    let dir = TestDir::new("git-deadline")?;
+    let (router, _) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let project = dir.0.join("project");
+    let child = project.join("nested");
+    fs::create_dir_all(&child)?;
+    seed_projection(&dir, &project, &[])?;
+    let payload = json!({"repoPath": child});
+    let start = Instant::now();
+    assert_eq!(
+        router.dispatch_with_deadline("git:graph", payload.clone(), false, Some(start)),
+        deadline_error()
+    );
+    // Simulate expiry after admission so the outer deadline check cannot mask
+    // a missing deadline in the graph loader.
+    assert_eq!(
+        router.route("git:graph", payload, false, Some(start)),
+        deadline_error()
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    let sibling = dir.0.join("project-other");
+    fs::create_dir(&sibling)?;
+    let denied = router.dispatch("git:graph", json!({"repoPath": sibling}), false);
+    assert_eq!(denied["code"], "INVALID_REPO_PATH");
+    Ok(())
+}
+
+#[test]
+fn telemetry_threads_and_projects_share_a_concurrent_router() -> T3Result<()> {
+    let dir = TestDir::new("telemetry-concurrent")?;
+    let (router, _) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let project = dir.0.join("project");
+    fs::create_dir(&project)?;
+    seed_projection(&dir, &project, &["thread-a", "thread-b"])?;
+    let requests = [Some("thread-a"), Some("thread-b"), Some("thread-a"), None];
+    let barrier = std::sync::Barrier::new(requests.len());
+    std::thread::scope(|scope| {
+        for tid in requests {
+            let router = &router;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                if let Some(tid) = tid {
+                    let result =
+                        router.dispatch("telemetry:thread", json!({"threadId": tid}), false);
+                    assert_eq!(result["ok"], true, "{result}");
+                    assert_eq!(result["threadId"], tid);
+                    assert_eq!(result["projectId"], "p");
+                } else {
+                    let result = router.dispatch("telemetry:projects", json!({}), false);
+                    assert_eq!(result["ok"], true, "{result}");
+                    assert_eq!(result["projects"][0]["projectId"], "p");
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 #[test]
 fn scoped_rpc_matches_only_the_bound_thread_and_project() -> T3Result<()> {
     let dir = TestDir::new("scoped-rpc")?;
@@ -467,20 +547,7 @@ fn scoped_rpc_matches_only_the_bound_thread_and_project() -> T3Result<()> {
     fs::create_dir(&other)?;
     let env_file = dir.0.join("environment-id");
     let tid = "thread:delegated-task:command%3A7";
-    let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))
-        .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
-    db.execute_batch(
-        "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, title TEXT, deleted_at TEXT, updated_at TEXT) STRICT;
-         CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT, default_provider TEXT, updated_at TEXT, payload_json TEXT) STRICT;"
-    ).map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
-    db.execute(
-        "INSERT INTO projection_projects VALUES ('p', ?1, 'fixture', NULL, '2026-12-12')",
-        [root.to_string_lossy().as_ref()],
-    )
-    .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
-    db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p', 'selected', 'codex', '2026-12-12', '{}')", [tid])
-        .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
-    drop(db);
+    seed_projection(&dir, &root, &[tid])?;
 
     let route = "/_t3_env_/remote%3Awest/thread%3Adelegated-task%3Acommand%253A7";
     let payload = json!({"routeHint":route, "threadHint":format!("t3code://app/#{route}"),
@@ -1209,5 +1276,247 @@ fn prompt_suggest_claude_declarations_and_preview()
         saved
     );
     assert_eq!(agy.spawn_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn heavy_capacity_is_independent_and_deadline_precedes_admission() -> T3Result<()> {
+    let dir = TestDir::new("heavy")?;
+    let builtin = dir.0.join("builtin");
+    fs::create_dir_all(&builtin)?;
+    let (router, agy) = make_test_router(&dir.0, &builtin)?;
+    let permits: Vec<_> = (0..MAX_HEAVY_RPC_WORKERS)
+        .filter_map(|_| router.try_heavy_permit())
+        .collect();
+    assert_eq!(permits.len(), MAX_HEAVY_RPC_WORKERS);
+    let actions = [
+        "git:graph",
+        "git:commitDetail",
+        "git:branchDiffDetail",
+        "quota:external",
+        "promptSuggestion:predict",
+        "hub:update:check",
+        "hub:update:apply",
+        "memory:reindex",
+    ];
+    for action in actions {
+        assert_eq!(
+            router.dispatch(action, json!({}), false),
+            json!({"ok":false,"code":"BUSY","error":"heavy RPC pool busy"})
+        );
+    }
+    assert_eq!(
+        router.dispatch_with_deadline("quota:external", json!({}), false, Some(Instant::now())),
+        json!({"ok":false,"code":"DEADLINE_EXCEEDED","error":"RPC deadline exceeded"})
+    );
+    let status = router.dispatch("daemon:status", json!({}), false);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["heavyRpcRejected"], actions.len());
+    assert_eq!(status["eventBusSeq"], 0);
+    assert_eq!(
+        router.dispatch("hub:config:get", json!({}), false)["ok"],
+        true
+    );
+    drop(permits);
+    assert_eq!(
+        router.dispatch(
+            "quota:external",
+            json!({"manualAgyProbe":true,"timeoutMs":0}),
+            false
+        )["code"],
+        "DEADLINE_EXCEEDED"
+    );
+    assert_eq!(
+        router.dispatch("quota:external", json!({}), false)["ok"],
+        true
+    );
+    assert_eq!(agy.spawn_count(), 0);
+    assert_eq!(router.heavy_active.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn agy_latch_failure_does_not_become_a_quota_deadline() -> T3Result<()> {
+    use t3_control::{AGY_LATCH_FILE, AgyCliInvocation, AgyCliOutput, AgyProbeOptions};
+
+    // Trigger the reader's private persistence-failure latch through its public probe API.
+    struct BlockLatchWrite(PathBuf);
+    impl AgyCommandRunner for BlockLatchWrite {
+        fn run(&self, invocation: &AgyCliInvocation) -> T3Result<AgyCliOutput> {
+            assert_eq!(invocation.args, ["--version"]);
+            fs::create_dir(&self.0)?;
+            Ok(AgyCliOutput {
+                model_turn_detected: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    let dir = TestDir::new("agy-latch-quota")?;
+    let builtin = dir.0.join("builtin");
+    fs::create_dir_all(&builtin)?;
+    let (mut router, _) = make_test_router(&dir.0, &builtin)?;
+    let cfg = AgyQuotaConfig::with_base_dir(dir.0.join(".t3"));
+    fs::create_dir_all(
+        cfg.user_data_dir
+            .join("providers/antigravity")
+            .join(t3_core::sha256_hex(b"antigravity")),
+    )?;
+    fs::write(
+        cfg.user_data_dir.join("settings.json"),
+        json!({"providerInstances":{
+            "antigravity":{"driver":"antigravity"}, "devin":{}, "opencode":{}
+        }})
+        .to_string(),
+    )?;
+    let arch = cfg
+        .tools_dir
+        .join("antigravity-acp")
+        .join(format!("{}-{}", cfg.platform, cfg.arch));
+    let release = "a".repeat(64);
+    let version = arch.join("versions").join(&release);
+    fs::create_dir_all(&version)?;
+    fs::write(
+        arch.join("active.json"),
+        json!({"releaseId":release}).to_string(),
+    )?;
+    fs::write(
+        version.join(".install-complete.json"),
+        json!({"releaseId":release,"executable":{"name":"agy"}}).to_string(),
+    )?;
+    let binary = version.join("agy");
+    fs::write(&binary, b"")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+    }
+    let latch = cfg.plugin_dir.join("run").join(AGY_LATCH_FILE);
+    let agy = AgyQuotaReader::new(cfg, BlockLatchWrite(latch));
+    let blocked = agy.read_agy_quotas(AgyProbeOptions { allow_probe: true });
+    assert!(!blocked.ok && blocked.latched);
+    assert_eq!(blocked.reason.as_deref(), Some("latch_persist_failed"));
+
+    let share = dir.0.join(".local/share");
+    fs::create_dir_all(share.join("devin"))?;
+    fs::create_dir_all(share.join("opencode"))?;
+    fs::write(
+        share.join("devin/credentials.toml"),
+        r#"windsurf_api_key = "fixture""#,
+    )?;
+    fs::write(
+        share.join("opencode/auth.json"),
+        r#"{"opencode-go":{"key":"fixture"}}"#,
+    )?;
+    let devin = MockHttpTransport::new();
+    devin.push_json(
+        200,
+        &json!({"userStatus":{"planStatus":{"weeklyQuotaRemainingPercent":60}}}),
+    );
+    let opencode = MockHttpTransport::new();
+    opencode.push_json(200, &json!({"weekly":{"percent":10}}));
+    router.quota_aggregator = Arc::new(ExternalQuotaAggregator::new(
+        "local",
+        agy,
+        DevinQuotaReader::new(DevinQuotaConfig::with_home_dir(&dir.0), devin),
+        OpencodeGoQuotaReader::new(OpencodeGoQuotaConfig::with_home_dir(&dir.0), opencode),
+    ));
+    let out = router.dispatch("quota:external", json!({}), false);
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["agyLatched"], true);
+    assert!(out.get("code").is_none());
+    let providers = &out["providers"];
+    assert_eq!(providers.as_array().map(Vec::len), Some(2));
+    assert_eq!(providers[0]["driver"], "devin");
+    assert_eq!(
+        providers[0]["usageLimits"]["windows"][0]["usedPercent"],
+        40.0
+    );
+    assert_eq!(providers[1]["driver"], "opencode");
+    assert_eq!(
+        providers[1]["usageLimits"]["windows"][0]["usedPercent"],
+        10.0
+    );
+    Ok(())
+}
+
+#[test]
+fn quota_deadline_bounds_caller_without_truncating_worker_and_only_fresh_notifies() -> T3Result<()>
+{
+    use t3_control::{HttpRequest, HttpResponse, HttpTransport};
+    struct BudgetTransport(Arc<AtomicU64>, Duration);
+    impl HttpTransport for BudgetTransport {
+        fn request(&self, req: &HttpRequest) -> T3Result<HttpResponse> {
+            self.0
+                .store(req.timeout.as_millis() as u64, Ordering::Relaxed);
+            std::thread::sleep(self.1);
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"weekly":{"percent":31}}"#.to_vec(),
+            })
+        }
+    }
+    let dir = TestDir::new("quota-budget")?;
+    let builtin = dir.0.join("builtin");
+    fs::create_dir_all(&builtin)?;
+    let (mut router, _) = make_test_router(&dir.0, &builtin)?;
+    let token_dir = dir.0.join(".local/share/opencode");
+    fs::create_dir_all(&token_dir)?;
+    fs::write(
+        token_dir.join("auth.json"),
+        r#"{"opencode-go":{"key":"fixture"}}"#,
+    )?;
+    let mut config = OpencodeGoQuotaConfig::with_home_dir(&dir.0);
+    let expected_ms = config.timeout.as_millis() as u64;
+    config.check_t3_enabled = false;
+    let seen = Arc::new(AtomicU64::new(0));
+    router.quota_aggregator = Arc::new(ExternalQuotaAggregator::new(
+        "local",
+        AgyQuotaReader::new(
+            AgyQuotaConfig::with_base_dir(dir.0.join(".t3")),
+            MockAgyCommandRunner::new(),
+        ),
+        DevinQuotaReader::new(
+            DevinQuotaConfig::with_home_dir(&dir.0),
+            MockHttpTransport::new(),
+        ),
+        OpencodeGoQuotaReader::new(
+            config,
+            BudgetTransport(Arc::clone(&seen), Duration::from_millis(80)),
+        ),
+    ));
+    let timed_out = router.dispatch_with_deadline(
+        "quota:external",
+        json!({"timeoutMs": 20, "force": true}),
+        false,
+        Some(Instant::now() + Duration::from_millis(1200)),
+    );
+    assert_eq!(timed_out["ok"], false);
+    assert_eq!(timed_out["code"], "DEADLINE_EXCEEDED");
+    let joined = router.dispatch_with_deadline(
+        "quota:external",
+        json!({"timeoutMs": 1200, "force": true}),
+        false,
+        Some(Instant::now() + Duration::from_millis(1200)),
+    );
+    assert_eq!(joined["ok"], true);
+    assert_eq!(seen.load(Ordering::Relaxed), expected_ms);
+    let refreshed = router.dispatch_with_deadline(
+        "quota:external",
+        json!({"timeoutMs": 1200, "force": true}),
+        false,
+        Some(Instant::now() + Duration::from_millis(1200)),
+    );
+    assert_eq!(refreshed["ok"], true);
+    assert_eq!(seen.load(Ordering::Relaxed), expected_ms);
+    assert_eq!(
+        router.dispatch("quota:external", json!({}), false)["ok"],
+        true
+    );
+    assert_eq!(
+        router.dispatch("daemon:status", json!({}), false)["eventBusSeq"],
+        2
+    );
     Ok(())
 }

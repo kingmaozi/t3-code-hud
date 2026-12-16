@@ -22,14 +22,36 @@ pub(super) const GIT_ALLOWED_PASSTHROUGH_ENV_VARS: [&str; 6] =
     ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"];
 
 pub(crate) fn verify_git_repo(repo_path: &Path) -> Result<PathBuf, String> {
+    verify_with_options(repo_path, false, None)
+}
+
+pub(super) fn verify_with_options(
+    repo_path: &Path,
+    already_verified: bool,
+    deadline: Option<Instant>,
+) -> Result<PathBuf, String> {
+    check_deadline(deadline)?;
     let meta = fs::metadata(repo_path).map_err(|_| "当前会话未关联本地 Git 仓库目录".to_owned())?;
     if !meta.is_dir() {
         return Err("当前会话未关联本地 Git 仓库目录".to_owned());
     }
     let canonical =
         fs::canonicalize(repo_path).map_err(|_| "当前会话未关联本地 Git 仓库目录".to_owned())?;
-    let inside = run_git(&canonical, &["rev-parse", "--is-inside-work-tree"])
-        .map_err(|_| "当前项目目录尚未初始化 Git 仓库".to_owned())?;
+    if already_verified {
+        return Ok(canonical);
+    }
+    let inside = run_git_with_deadline(
+        &canonical,
+        &["rev-parse", "--is-inside-work-tree"],
+        deadline,
+    )
+    .map_err(|err| {
+        if err.starts_with("git timed out") {
+            err
+        } else {
+            "当前项目目录尚未初始化 Git 仓库".to_owned()
+        }
+    })?;
     if inside.trim() != "true" {
         return Err("当前项目目录尚未初始化 Git 仓库".to_owned());
     }
@@ -92,13 +114,42 @@ pub fn run_git_bounded(
 }
 
 pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    run_git_bounded(
-        cwd,
-        args,
-        DEFAULT_GIT_TIMEOUT,
+    run_git_with_deadline(cwd, args, None)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static COMMANDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err("git timed out: deadline exceeded".to_owned());
+    }
+    Ok(())
+}
+
+pub(crate) fn run_git_with_deadline(
+    cwd: &Path,
+    args: &[&str],
+    deadline: Option<Instant>,
+) -> Result<String, String> {
+    check_deadline(deadline)?;
+    let cmd = build_git_command(cwd, args);
+    let timeout = deadline.map_or(DEFAULT_GIT_TIMEOUT, |end| {
+        end.saturating_duration_since(Instant::now())
+            .min(DEFAULT_GIT_TIMEOUT)
+    });
+    #[cfg(test)]
+    COMMANDS.with_borrow_mut(|commands| commands.push(args.join(" ")));
+    let result = run_command_bounded(
+        cmd,
+        timeout,
         DEFAULT_MAX_GIT_STDOUT_BYTES,
         DEFAULT_MAX_GIT_STDERR_BYTES,
-    )
+    );
+    check_deadline(deadline)?;
+    result
 }
 
 pub(super) fn run_command_bounded(
@@ -107,6 +158,10 @@ pub(super) fn run_command_bounded(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> Result<String, String> {
+    let started = Instant::now();
+    if timeout.is_zero() {
+        return Err("git timed out before spawn".to_owned());
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -136,7 +191,6 @@ pub(super) fn run_command_bounded(
     let stderr_handle =
         thread::spawn(move || read_pipe_bounded(stderr_pipe, max_stderr_bytes, stderr_flag));
 
-    let deadline = Instant::now() + timeout;
     let status = loop {
         if stdout_exceeded.load(Ordering::Acquire) {
             reap_and_join(&mut child, stdout_handle, stderr_handle);
@@ -154,12 +208,12 @@ pub(super) fn run_command_bounded(
         match child.try_wait() {
             Ok(Some(exit_status)) => break exit_status,
             Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
                     reap_and_join(&mut child, stdout_handle, stderr_handle);
                     return Err(format!("git timed out after {} ms", timeout.as_millis()));
                 }
-                let remain = deadline.saturating_duration_since(now);
+                let remain = timeout.saturating_sub(elapsed);
                 thread::sleep(remain.min(Duration::from_millis(5)));
             }
             Err(err) => {

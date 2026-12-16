@@ -17,13 +17,22 @@ class IdentityContract(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         source = Path(__file__).resolve().parents[4] / "src" / "embed-server.py"
         module = ast.parse(source.read_text(encoding="utf-8"))
+        settings = [
+            node for node in module.body if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in {
+                "MICRO_BATCH_SIZE", "HIGH_PRIORITY_BURST", "MICRO_BATCH_WINDOW_SEC", "scheduler",
+            }
+        ]
         module.body = [
             node for node in module.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
             and node.name in {
                 "_model_identity", "health", "models", "embeddings", "trim", "_trim_sync",
                 "_get_peak_rss_mb", "_get_rss_mb", "_darwin_rss_reader",
-                "_maybe_schedule_rss_fuse", "_metal_thread",
+                "_maybe_schedule_rss_fuse", "_metal_thread", "_watch_disconnect",
+                "_batch_window_sec", "_is_high_priority", "_EmbedJob", "_EmbedScheduler",
+                "switch_model",
             }
         ]
         for node in module.body:
@@ -36,21 +45,203 @@ class IdentityContract(unittest.IsolatedAsyncioTestCase):
             "lock": asyncio.Lock(),
             "resource": SimpleNamespace(RUSAGE_SELF=0, getrusage=lambda _: SimpleNamespace(ru_maxrss=1048576)),
             "subprocess": Mock(),
-            "os": SimpleNamespace(sysconf=Mock(return_value=4096)),
+            "os": SimpleNamespace(sysconf=Mock(return_value=4096), environ={}),
             "mx": Mock(),
             "gc": Mock(),
             "_schedule_rss_fuse_restart": Mock(),
             "EmbeddingRequest": object,
+            "Request": object,
+            "_snapshot_memory_limits": Mock(return_value={}),
             "state": {"model": object(), "model_id": "org/model", "served_name": "short", "native_dim": 2},
-            "embed_texts": lambda *_: ([SimpleNamespace(tolist=lambda: [1.0, 0.0])], 1, 0.0),
+            "embed_texts": Mock(side_effect=self._infer),
         }
         for node in ast.walk(module):
             if isinstance(node, ast.Name) and node.id.isupper():
                 context[node.id] = 0
             if isinstance(node, ast.Name) and node.id.startswith("_get_"):
                 context[node.id] = lambda: 0
+        module.body.extend(settings)
         exec(compile(module, str(source), "exec"), context)
         self.context = context
+
+    @staticmethod
+    def _infer(texts, dimensions, input_type):
+        vectors = [SimpleNamespace(tolist=lambda t=t: [t]) for t in texts]
+        return vectors, [len(t) for t in texts], 0.001
+
+    def _embed(self, texts, kind="query", dim=None, request=None):
+        req = SimpleNamespace(input=texts, dimensions=dim, input_type=kind)
+        return self.context["embeddings"](req, request)
+
+    def _check_result(self, result, texts):
+        self.assertEqual([row["embedding"] for row in result["data"]], [[t] for t in texts])
+        self.assertEqual([row["index"] for row in result["data"]], list(range(len(texts))))
+        tokens = sum(map(len, texts))
+        self.assertEqual(result["usage"], {"prompt_tokens": tokens, "total_tokens": tokens})
+
+    def _pause_first_batch(self):
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        calls = []
+
+        def infer(texts, dimensions, kind):
+            calls.append((list(texts), self.context["state"]["model_id"]))
+            if len(calls) == 1:
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise TimeoutError("first slice was never released")
+            return self._infer(texts, dimensions, kind)
+
+        self.context["embed_texts"] = infer
+        self.addCleanup(release.set)
+        return entered, release, calls
+
+    async def test_online_preempts_between_background_slices(self):
+        entered, release, calls = self._pause_first_batch()
+        docs = [f"doc{i}" for i in range(16)]
+        bg = asyncio.create_task(self._embed(docs, "document"))
+        await asyncio.wait_for(entered.wait(), 2)
+        completed = []
+
+        async def online():
+            result = await self._embed("search")
+            completed.append(len(calls))
+            return result
+
+        query = asyncio.create_task(online())
+        await asyncio.sleep(0)
+        self.assertEqual((await self.context["health"]())["queued_high"], 1)
+        release.set()
+        result, batch = await asyncio.wait_for(asyncio.gather(query, bg), 5)
+        self.assertEqual(completed, [2])
+        self.assertEqual([texts for texts, _ in calls], [docs[:8], ["search"], docs[8:]])
+        self._check_result(result, ["search"])
+        self._check_result(batch, docs)
+        self.assertEqual((await self.context["health"]())["preempted_slices"], 1)
+
+    async def test_coalesces_normalized_queries_and_splits_usage(self):
+        ctx = self.context
+        self.assertEqual(ctx["MICRO_BATCH_WINDOW_SEC"], 0.006)
+        ctx["os"].environ["T3_EMBED_BATCH_WINDOW_MS"] = "9"
+        self.assertEqual(ctx["_batch_window_sec"](), 0.009)
+        groups = [["a"], ["bb", "ccc"], ["long text", "d", "e"]]
+        first = asyncio.create_task(self._embed("a", " QUERY ", 2))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        results = await asyncio.gather(first, *(self._embed(g, dim=2) for g in groups[1:]))
+        ctx["embed_texts"].assert_called_once_with(sum(groups, []), 2, "query")
+        for result, group in zip(results, groups):
+            self._check_result(result, group)
+        self.assertEqual((await ctx["health"]())["coalesced_batches"], 1)
+
+    async def test_incompatible_keys_and_priorities_stay_separate(self):
+        entries = [(["a"], "query", 1), (["b"], "query", 2), (["c"], "document", 1),
+                   (["d", "e"], "document", 1), (["f"], None, 1), (["g"], "query", 1)]
+        results = await asyncio.gather(*(self._embed(*entry) for entry in entries))
+        for result, (texts, _, _) in zip(results, entries):
+            self._check_result(result, texts)
+        self.assertEqual([c.args for c in self.context["embed_texts"].call_args_list], [
+            (["a", "g"], 1, "query"), (["b"], 2, "query"),
+            (["c"], 1, "document"), (["f"], 1, None), (["d", "e"], 1, "document"),
+        ])
+
+    async def test_cancelled_and_disconnected_waiters_are_not_computed(self):
+        entered, release, calls = self._pause_first_batch()
+        first = asyncio.create_task(self._embed("busy"))
+        await asyncio.wait_for(entered.wait(), 2)
+        messages = asyncio.Queue()
+        lost = asyncio.create_task(self._embed("lost", request=SimpleNamespace(receive=messages.get)))
+        cancelled = asyncio.create_task(self._embed("cancel"))
+        kept = [asyncio.create_task(self._embed(t)) for t in ("a", "bb")]
+        await asyncio.sleep(0)
+        self.assertEqual((await self.context["health"]())["queued_high"], 4)
+        cancelled.cancel()
+        messages.put_nowait({"type": "http.disconnect"})
+        for task in (lost, cancelled):
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        release.set()
+        _, a, b = await asyncio.wait_for(asyncio.gather(first, *kept), 5)
+        self._check_result(a, ["a"])
+        self._check_result(b, ["bb"])
+        self.assertEqual([texts for texts, _ in calls], [["busy"], ["a", "bb"]])
+
+    async def test_continuous_queries_yield_to_background_every_four_rounds(self):
+        docs = [str(i) for i in range(16)]
+        queries = [[str(i)] * 8 for i in range(10)]
+        results = await asyncio.gather(self._embed(docs, None), *(self._embed(q) for q in queries))
+        calls = self.context["embed_texts"].call_args_list
+        self.assertEqual([i for i, c in enumerate(calls) if c.args[2] is None], [4, 9])
+        self.assertTrue(all(len(c.args[0]) == 8 for c in calls))
+        self._check_result(results[0], docs)
+
+    async def test_cancelled_inflight_member_keeps_other_offsets_and_trim_lock(self):
+        entered, release, calls = self._pause_first_batch()
+        first = asyncio.create_task(self._embed(["x", "yy"]))
+        second = asyncio.create_task(self._embed("survivor"))
+        await asyncio.wait_for(entered.wait(), 2)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        trim = asyncio.create_task(self.context["trim"]())
+        await asyncio.sleep(0)
+        self.assertFalse(trim.done())
+        self.context["mx"].clear_cache.assert_not_called()
+        release.set()
+        result, trimmed = await asyncio.wait_for(asyncio.gather(second, trim), 5)
+        self.assertTrue(trimmed["ok"])
+        self.assertEqual(calls, [(["x", "yy", "survivor"], "org/model")])
+        self._check_result(result, ["survivor"])
+
+    async def test_cancelled_switch_keeps_metal_exclusive_until_load_finishes(self):
+        ctx = self.context
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+
+        def load(model_id):
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(5):
+                raise TimeoutError("model load was never released")
+            return object(), object(), 3
+
+        ctx["_load_model_sync"] = load
+        switch = asyncio.create_task(ctx["switch_model"]({"modelId": "org/new"}))
+        await asyncio.wait_for(entered.wait(), 2)
+        try:
+            switch.cancel()
+            query = asyncio.create_task(self._embed(["q"] * 8))
+            await asyncio.sleep(0)
+            self.assertTrue(ctx["lock"].locked())
+            self.assertFalse(switch.done())
+            ctx["embed_texts"].assert_not_called()
+        finally:
+            release.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(switch, 5)
+        self.assertEqual((await asyncio.wait_for(query, 5))["modelId"], "org/new")
+
+    async def test_model_switch_recomputes_partial_batch_and_preserves_waiters(self):
+        ctx = self.context
+        entered, release, calls = self._pause_first_batch()
+        docs = [f"doc{i}" for i in range(16)]
+        bg = asyncio.create_task(self._embed(docs, "document"))
+        await asyncio.wait_for(entered.wait(), 2)
+        ctx["_load_model_sync"] = Mock(return_value=(object(), object(), 3))
+        switch = asyncio.create_task(ctx["switch_model"]({"modelId": "org/new"}))
+        query = asyncio.create_task(self._embed("waiting"))
+        await asyncio.sleep(0)
+        ctx["_load_model_sync"].assert_not_called()
+        release.set()
+        result, online, batch = await asyncio.wait_for(asyncio.gather(switch, query, bg), 5)
+        self.assertTrue(result["ok"])
+        self.assertEqual(calls, [(docs[:8], "org/model"), (["waiting"], "org/new"),
+                                 (docs[:8], "org/new"), (docs[8:], "org/new")])
+        for response in (online, batch):
+            self.assertEqual(response["modelFingerprint"], "org/new::dim=3")
+        self._check_result(batch, docs)
+        self._check_result(online, ["waiting"])
 
     @unittest.skipUnless(sys.platform == "darwin", "requires Mach task_info")
     def test_darwin_rss_drops_after_unmap_without_fork(self):
@@ -131,7 +322,7 @@ class IdentityContract(unittest.IsolatedAsyncioTestCase):
             loop.call_soon_threadsafe(entered.set)
             if not released.wait(5):
                 raise TimeoutError("inference was never released")
-            return [], 1, 0.0
+            return self._infer(*_)
 
         ctx["embed_texts"] = infer
         ctx["mx"].clear_cache.side_effect = lambda: events.append(("clear", threading.get_ident()))

@@ -594,7 +594,12 @@ fn dispatch_uds_line(router: &HubRouter, line: &str) -> Value {
         .unwrap_or_else(|| Value::Object(Map::new()));
 
     // Defense-in-depth: UDS calls also run without implicit local admin elevation.
-    let result = router.dispatch(action, payload, false);
+    let result = router.dispatch_with_deadline(
+        action,
+        payload,
+        false,
+        Some(crate::router::rpc_deadline(action)),
+    );
     json!({
         "id": id,
         "result": result,
@@ -1037,7 +1042,7 @@ mod tests {
     };
     use t3_memory::{EmbedProvider, MemoryVault, NoopEmbedProvider};
     use t3_plugin_host::PluginHost;
-    use t3_telemetry::{TelemetryAggregator, TelemetryPaths};
+    use t3_telemetry::{SharedTelemetryAggregator, TelemetryPaths};
 
     struct ShortTempDir(PathBuf);
 
@@ -1070,7 +1075,7 @@ mod tests {
 
         let memory_vault = Arc::new(MemoryVault::open_offline(&vault_dir)?);
         let embed_provider: Arc<dyn EmbedProvider> = Arc::new(NoopEmbedProvider);
-        let telemetry = Arc::new(Mutex::new(TelemetryAggregator::new(TelemetryPaths {
+        let telemetry = Arc::new(SharedTelemetryAggregator::new(TelemetryPaths {
             statev2_db: root.join("statev2.sqlite"),
             model_rates_path: root.join("usage-model-rates.json"),
             muse_sessions_root: root.join("muse-sessions"),
@@ -1078,7 +1083,7 @@ mod tests {
             codex_sessions_root: root.join("codex-sessions"),
             agy_providers_root: root.join("agy-providers"),
             devin_sessions_db: root.join("devin-sessions.db"),
-        })));
+        }));
         let plugin_host = Arc::new(PluginHost::new(&hub_dir, &builtin));
         let mut board_cfg = TaskBoardConfig::with_home_dir(root);
         board_cfg.hub_plans_dir = hub_dir.join("task-plans");

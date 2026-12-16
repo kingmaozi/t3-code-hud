@@ -351,7 +351,8 @@ pub fn build_curl_invocation(req: &HttpRequest) -> T3Result<CurlInvocation> {
         ));
     }
 
-    let timeout_secs = req.timeout.as_secs().max(1);
+    // curl treats 0 as unlimited. Preserve sub-second RPC budgets.
+    let timeout_secs = req.timeout.as_millis().max(1) as f64 / 1000.0;
     let max_redirs = if req.allow_redirects { "4" } else { "0" };
 
     let mut args = vec![
@@ -779,6 +780,18 @@ exec sleep 5
         assert_eq!(
             response.map_err(|e| T3Error::Other(e.to_string()))??.body,
             b"ok"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn curl_preserves_subsecond_rpc_budget() -> T3Result<()> {
+        let req = HttpRequest::get("https://example.org", Duration::from_millis(125), 1024);
+        let inv = build_curl_invocation(&req)?;
+        assert!(
+            inv.args
+                .windows(2)
+                .any(|pair| pair == ["--max-time", "0.125"])
         );
         Ok(())
     }

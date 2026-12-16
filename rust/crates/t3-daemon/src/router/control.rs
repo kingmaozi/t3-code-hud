@@ -25,6 +25,7 @@ impl HubRouter {
         let Ok(meta) = self.meta.read() else {
             return err_json("INTERNAL_ERROR", "daemon metadata lock poisoned");
         };
+        let heavy_rpc_rejected = self.counters.heavy_rpc_rejected.load(Relaxed);
         let uptime_ms = u64::try_from(meta.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         json!({
             "ok": true,
@@ -34,6 +35,9 @@ impl HubRouter {
             "version": meta.version,
             "socketPath": meta.socket_path.to_string_lossy(),
             "httpUrl": meta.http_url,
+            "eventBusSeq": self.event_bus.latest_id(),
+            "heavyRpcRejected": heavy_rpc_rejected,
+            "heavy_rpc_rejected": heavy_rpc_rejected,
             "httpSpawnFailures": self.counters.http_spawn_failures.load(Relaxed),
             "autoUpdateRejections": self.counters.auto_update_rejections.load(Relaxed),
             "autoUpdateFailures": self.counters.auto_update_failures.load(Relaxed),
@@ -464,8 +468,12 @@ impl HubRouter {
         }
     }
 
-    pub(super) fn handle_quota_external(&self, payload: &Value) -> Value {
-        let req: ExternalQuotaRequest = match serde_json::from_value(payload.clone()) {
+    pub(super) fn handle_quota_external(
+        &self,
+        payload: &Value,
+        deadline: Option<std::time::Instant>,
+    ) -> Value {
+        let mut req: ExternalQuotaRequest = match serde_json::from_value(payload.clone()) {
             Ok(r) => r,
             Err(err) => {
                 return err_json(
@@ -474,7 +482,28 @@ impl HubRouter {
                 );
             }
         };
-        to_json_or_err(self.quota_aggregator.read_external_quotas(&req))
+        if let Some(end) = deadline {
+            let ms = u64::try_from(
+                end.saturating_duration_since(std::time::Instant::now())
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX);
+            req.timeout_ms = Some(req.timeout_ms.unwrap_or(ms).min(ms));
+        }
+        if req.timeout_ms == Some(0) {
+            return super::deadline_error();
+        }
+        let bus = std::sync::Arc::clone(&self.event_bus);
+        let result = self.quota_aggregator.read_with_refresh(
+            &req,
+            std::sync::Arc::new(move || {
+                bus.publish("quota:updated", json!({}));
+            }),
+        );
+        if !result.ok {
+            return super::deadline_error();
+        }
+        to_json_or_err(result)
     }
 
     pub(super) fn handle_official_telemetry_update(&self, payload: &Value) -> Value {

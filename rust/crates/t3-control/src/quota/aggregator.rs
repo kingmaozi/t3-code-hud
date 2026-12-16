@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,9 @@ use super::types::{AgyCommandRunner, QuotaProvider};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalQuotaRequest {
+    /// Caller wait budget, shared across all providers.
+    #[serde(default, rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     /// Force-refresh Devin and OpenCode Go caches (NEVER bypasses AGY cooldown or manual gate).
     #[serde(default)]
     pub force: bool,
@@ -41,7 +46,7 @@ pub struct ExternalQuotaResponse {
     /// A manual AGY probe is still in flight. Cache-only polls retain this flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<bool>,
-    /// Always `true`.
+    /// False if the caller ran out of time or the worker failed.
     pub ok: bool,
     /// Combined quota providers (Devin + AGY + OpenCode Go).
     pub providers: Vec<QuotaProvider>,
@@ -66,15 +71,56 @@ pub struct ExternalQuotaResponse {
     pub agy_latched: Option<bool>,
 }
 
+// Never coalesce peers whose local provider gates or skip flags differ.
+// Only normalized booleans enter the key, so arbitrary environment IDs cannot
+// create unbounded concurrent workers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FlightKey {
+    force: bool,
+    manual: bool,
+    skip_agy: bool,
+    skip_opencode: bool,
+    remote: bool,
+    native: bool,
+}
+
+type Flights = Arc<Mutex<HashMap<FlightKey, Arc<InFlightQuota>>>>;
+
+#[derive(Default)]
+struct InFlightQuota {
+    result: Mutex<Option<ExternalQuotaResponse>>,
+    ready: Condvar,
+}
+
+// Ownership moves into the worker closure. Drop also runs on spawn failure
+// or unwinding, so no abandoned entry can strand followers.
+struct Leader {
+    flights: Flights,
+    key: FlightKey,
+    flight: Arc<InFlightQuota>,
+    response: ExternalQuotaResponse,
+}
+
+impl Drop for Leader {
+    fn drop(&mut self) {
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        flights.remove(&self.key);
+        *self.flight.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.response.clone());
+        drop(flights);
+        self.flight.ready.notify_all();
+    }
+}
+
 /// Unified external quota aggregator coordinating Devin, AGY, and OpenCode Go.
 pub struct ExternalQuotaAggregator<R: AgyCommandRunner, TD: HttpTransport, TO: HttpTransport> {
     local_env_id: String,
     agy: Arc<AgyQuotaReader<R>>,
-    devin: DevinQuotaReader<TD>,
-    opencode_go: OpencodeGoQuotaReader<TO>,
+    devin: Arc<DevinQuotaReader<TD>>,
+    opencode_go: Arc<OpencodeGoQuotaReader<TO>>,
+    flights: Flights,
 }
 
-impl<R: AgyCommandRunner + 'static, TD: HttpTransport, TO: HttpTransport>
+impl<R: AgyCommandRunner + 'static, TD: HttpTransport + 'static, TO: HttpTransport + 'static>
     ExternalQuotaAggregator<R, TD, TO>
 {
     /// Creates an aggregator with explicit local environment ID and sub-readers.
@@ -88,13 +134,27 @@ impl<R: AgyCommandRunner + 'static, TD: HttpTransport, TO: HttpTransport>
         Self {
             local_env_id: local_env_id.into(),
             agy: Arc::new(agy),
-            devin,
-            opencode_go,
+            devin: Arc::new(devin),
+            opencode_go: Arc::new(opencode_go),
+            flights: Arc::default(),
         }
     }
 
     /// Reads and aggregates external quotas aligned with `quota:external`.
     pub fn read_external_quotas(&self, req: &ExternalQuotaRequest) -> ExternalQuotaResponse {
+        self.read_external_quotas_with_refresh(req, Arc::new(|| {}))
+    }
+
+    /// Notify the initiator once per fresh result, including late completions.
+    pub fn read_external_quotas_with_refresh(
+        &self,
+        req: &ExternalQuotaRequest,
+        on_refresh: Arc<dyn Fn() + Send + Sync>,
+    ) -> ExternalQuotaResponse {
+        let start = Instant::now();
+        let deadline = req
+            .timeout_ms
+            .and_then(|ms| start.checked_add(Duration::from_millis(ms)));
         let local_env = self.local_env_id.trim();
         let target_env = req.environment_id.as_deref().unwrap_or("").trim();
         let observed = req
@@ -123,54 +183,132 @@ impl<R: AgyCommandRunner + 'static, TD: HttpTransport, TO: HttpTransport>
             && (local_env.is_empty() || !opencode_env.eq_ignore_ascii_case(local_env));
         let skip_opencode_go = is_remote_observed || is_opencode_remote;
 
-        // The two HTTP readers each have a four-second timeout. Do not add
-        // either timeout to the manual AGY wait (the renderer allows 8 s total).
-        let read_devin = || self.devin.read_devin_quota(req.force);
-        let read_opencode =
-            || (!skip_opencode_go).then(|| self.opencode_go.read_opencode_go_quota(req.force));
-        let read_agy = || (!skip_agy).then(|| self.agy.read_for_rpc(req.manual_agy_probe));
-        let (devin_res, agy_res, opencode_res) = if req.manual_agy_probe && !skip_agy {
-            std::thread::scope(|scope| {
-                let devin = scope.spawn(read_devin);
-                let opencode = scope.spawn(read_opencode);
-                let agy = read_agy();
-                (devin.join().ok(), agy, opencode.join().ok().flatten())
-            })
-        } else {
-            (Some(read_devin()), read_agy(), read_opencode())
+        let key = FlightKey {
+            force: req.force,
+            manual: req.manual_agy_probe,
+            skip_agy,
+            skip_opencode: skip_opencode_go,
+            remote: is_remote_observed,
+            native: skip_agy_for_native,
         };
-
-        let mut providers = Vec::new();
-        if let Some(devin) = devin_res
-            && devin.available
-            && let Some(p) = devin.provider
-        {
-            providers.push(p);
-        }
-        if let Some(agy) = &agy_res
-            && agy.available
-        {
-            providers.extend(agy.providers.clone());
-        }
-        if let Some(oc) = opencode_res
-            && oc.available
-            && let Some(p) = oc.provider
-        {
-            providers.push(p);
-        }
-
-        ExternalQuotaResponse {
-            pending: agy_res.as_ref().and_then(|a| a.pending),
-            ok: true,
-            providers,
+        let failed = ExternalQuotaResponse {
+            pending: None,
+            ok: false,
+            providers: Vec::new(),
             t3_environment_id: local_env.to_owned(),
             agy_manual_only: true,
-            agy_skipped_remote: is_remote_observed.then_some(true),
-            agy_skipped_native: skip_agy_for_native.then_some(true),
-            agy_can_probe: agy_res.as_ref().and_then(|a| a.can_probe.then_some(true)),
-            agy_cooldown_until: agy_res.as_ref().and_then(|a| a.cooldown_until),
-            agy_latched: agy_res.as_ref().and_then(|a| a.latched.then_some(true)),
+            agy_skipped_remote: key.remote.then_some(true),
+            agy_skipped_native: key.native.then_some(true),
+            agy_can_probe: None,
+            agy_cooldown_until: None,
+            agy_latched: None,
+        };
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return failed;
         }
+        let mut flights = self.flights.lock().unwrap_or_else(|e| e.into_inner());
+        let flight = if let Some(active) = flights.get(&key) {
+            Arc::clone(active)
+        } else {
+            let flight = Arc::new(InFlightQuota::default());
+            flights.insert(key, Arc::clone(&flight));
+            let leader = Leader {
+                flights: Arc::clone(&self.flights),
+                key,
+                flight: Arc::clone(&flight),
+                response: failed.clone(),
+            };
+            drop(flights);
+            self.launch(leader, on_refresh);
+            return flight.wait(deadline, failed);
+        };
+        drop(flights);
+        flight.wait(deadline, failed)
+    }
+
+    // Caller deadlines bound only wait(). A shared fetch uses each provider's
+    // own timeout, even when its first waiter has already left.
+    fn launch(&self, mut leader: Leader, on_refresh: Arc<dyn Fn() + Send + Sync>) {
+        let devin = Arc::clone(&self.devin);
+        let opencode = Arc::clone(&self.opencode_go);
+        let agy = Arc::clone(&self.agy);
+        let key = leader.key;
+        let _worker = std::thread::Builder::new()
+            .name("quota-flight".into())
+            .spawn(move || {
+                let (devin, agy, opencode) = std::thread::scope(|scope| {
+                    let d = scope.spawn(|| devin.read_devin_quota(key.force));
+                    let o = scope.spawn(|| {
+                        (!key.skip_opencode).then(|| opencode.read_opencode_go_quota(key.force))
+                    });
+                    let a = (!key.skip_agy)
+                        .then(|| agy.read_for_rpc(key.manual, None, Arc::clone(&on_refresh)));
+                    (d.join().ok(), a, o.join().ok().flatten())
+                });
+                let response = &mut leader.response;
+                let ok = devin.as_ref().is_some_and(|d| d.ok)
+                    && (key.skip_opencode || opencode.as_ref().is_some_and(|o| o.ok));
+                let mut fresh = false;
+                if let Some(d) = devin
+                    && d.available
+                    && let Some(p) = d.provider
+                {
+                    fresh |= !d.cached && !d.stale;
+                    response.providers.push(p);
+                }
+                if let Some(a) = agy {
+                    response.pending = a.pending;
+                    response.agy_can_probe = a.can_probe.then_some(true);
+                    response.agy_latched = a.latched.then_some(true);
+                    response.agy_cooldown_until = a.cooldown_until;
+                    if a.available {
+                        fresh |= !a.cached;
+                        response.providers.extend(a.providers);
+                    }
+                }
+                if let Some(o) = opencode
+                    && o.available
+                    && let Some(p) = o.provider
+                {
+                    fresh |= !o.cached && !o.stale;
+                    response.providers.push(p);
+                }
+                response.ok = ok;
+                if fresh {
+                    on_refresh();
+                }
+                drop(leader);
+            });
+    }
+}
+
+impl InFlightQuota {
+    fn wait(
+        &self,
+        deadline: Option<Instant>,
+        failed: ExternalQuotaResponse,
+    ) -> ExternalQuotaResponse {
+        let result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = match deadline {
+            Some(end) => {
+                self.ready
+                    .wait_timeout_while(
+                        result,
+                        end.saturating_duration_since(Instant::now()),
+                        |v| v.is_none(),
+                    )
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+            None => self
+                .ready
+                .wait_while(result, |v| v.is_none())
+                .unwrap_or_else(|e| e.into_inner()),
+        };
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return failed;
+        }
+        ready.clone().unwrap_or(failed)
     }
 }
 

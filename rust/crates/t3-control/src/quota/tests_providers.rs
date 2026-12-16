@@ -80,6 +80,7 @@ fn devin_opencode_and_external_quota_aggregator_respect_native_and_remote_skips(
 
     // 1. Local with native AGY present -> skips AGY, returns Devin + OpenCode Go.
     let native_skip = agg.read_external_quotas(&ExternalQuotaRequest {
+        timeout_ms: None,
         force: false,
         manual_agy_probe: true,
         environment_id: Some("11111111-2222-4333-8444-555555555555".to_owned()),
@@ -102,6 +103,7 @@ fn devin_opencode_and_external_quota_aggregator_respect_native_and_remote_skips(
 
     // 2. Remote environment -> skips both local AGY and OpenCode Go.
     let remote = agg.read_external_quotas(&ExternalQuotaRequest {
+        timeout_ms: None,
         force: false,
         manual_agy_probe: true,
         environment_id: Some("99999999-2222-4333-8444-555555555555".to_owned()),
@@ -345,6 +347,82 @@ fn devin_and_opencode_prevent_cross_account_cache_pollution_and_stale_gen_races(
 }
 
 #[test]
+fn agy_cooldown_skips_manual_and_forced_probe_with_zero_wait() -> T3Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    struct SharedRunner(Arc<MockAgyCommandRunner>);
+    impl AgyCommandRunner for SharedRunner {
+        fn run(&self, invocation: &AgyCliInvocation) -> T3Result<AgyCliOutput> {
+            self.0.run(invocation)
+        }
+    }
+
+    const NOW: u64 = 1_760_000_000_000;
+    let dir = TempDir::new("agy-cooldown-rpc")?;
+    let mut cfg = setup_fake_agy_fixture(&dir.0, Arc::new(AtomicU64::new(NOW)))?;
+    cfg.manual_wait = Duration::ZERO;
+    // Observe even a redundant worker that wins the zero-wait race without invoking the CLI.
+    let worker_seen = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&worker_seen);
+    cfg.clock = Arc::new(move || {
+        if thread::current().name() == Some("agy-quota") {
+            seen.store(true, Ordering::Release);
+        }
+        NOW
+    });
+    let runner = Arc::new(MockAgyCommandRunner::new());
+    runner.push_output(AgyCliOutput {
+        exit_code: Some(0),
+        stdout: "agy 1.2.3\n".to_owned(),
+        ..Default::default()
+    });
+    runner.push_output(AgyCliOutput {
+        exit_code: Some(0),
+        stdout: serde_json::json!({"status":"SUCCESS","command":{"name":"usage","data":{
+            "groups":[{"id":"gemini","buckets":[{"window":"5h","remaining_fraction":0.75}]}]
+        }}})
+        .to_string(),
+        ..Default::default()
+    });
+    let reader = AgyQuotaReader::new(cfg, SharedRunner(Arc::clone(&runner)));
+    let warm = reader.read_agy_quotas(AgyProbeOptions { allow_probe: true });
+    assert!(warm.available && !warm.cached);
+    assert_eq!(warm.cooldown_until, Some(NOW + AGY_CACHE_TTL_MS));
+    assert_eq!(runner.spawn_count(), 2);
+
+    let agg = ExternalQuotaAggregator::new(
+        "local",
+        reader,
+        DevinQuotaReader::new(
+            DevinQuotaConfig::with_home_dir(&dir.0),
+            MockHttpTransport::new(),
+        ),
+        OpencodeGoQuotaReader::new(
+            OpencodeGoQuotaConfig::with_home_dir(&dir.0),
+            MockHttpTransport::new(),
+        ),
+    );
+    let manual = ExternalQuotaRequest {
+        manual_agy_probe: true,
+        ..Default::default()
+    };
+    let normal = agg.read_external_quotas(&manual);
+    let forced = agg.read_external_quotas(&ExternalQuotaRequest {
+        force: true,
+        ..manual
+    });
+    for result in [normal, forced] {
+        assert_eq!(result.pending, None);
+        assert_eq!(result.agy_cooldown_until, warm.cooldown_until);
+        assert_eq!(result.providers, warm.providers);
+    }
+    assert!(!worker_seen.load(Ordering::Acquire));
+    assert_eq!(runner.spawn_count(), 2);
+    Ok(())
+}
+
+#[test]
 fn manual_probe_timeout_returns_pending_until_background_cache_is_persisted() -> T3Result<()> {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -403,12 +481,24 @@ fn manual_probe_timeout_returns_pending_until_background_cache_is_persisted() ->
             MockHttpTransport::new(),
         ),
     );
+    let force_only = ExternalQuotaRequest {
+        force: true,
+        ..Default::default()
+    };
+    assert!(agg.read_external_quotas(&force_only).providers.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     let manual = ExternalQuotaRequest {
         manual_agy_probe: true,
         ..Default::default()
     };
     let start = Instant::now();
-    let initial = agg.read_external_quotas(&manual);
+    let (late_tx, late_rx) = mpsc::channel();
+    let initial = agg.read_external_quotas_with_refresh(
+        &manual,
+        Arc::new(move || {
+            let _ = late_tx.send(());
+        }),
+    );
     assert!(start.elapsed() < Duration::from_secs(2));
     assert_eq!(serde_json::json!(initial)["pending"], true);
     assert_eq!(agg.read_external_quotas(&manual).pending, Some(true));
@@ -416,7 +506,11 @@ fn manual_probe_timeout_returns_pending_until_background_cache_is_persisted() ->
         agg.read_external_quotas(&Default::default()).pending,
         Some(true)
     );
+    assert!(late_rx.try_recv().is_err());
     tx.send(()).map_err(|e| T3Error::Other(e.to_string()))?;
+    late_rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|e| T3Error::Other(e.to_string()))?;
     let deadline = Instant::now() + Duration::from_secs(3);
     let ready = loop {
         let current = agg.read_external_quotas(&Default::default());
@@ -434,6 +528,12 @@ fn manual_probe_timeout_returns_pending_until_background_cache_is_persisted() ->
         ready.providers
     );
     assert_eq!(agg.read_external_quotas(&manual).providers, ready.providers);
+    let forced = agg.read_external_quotas(&ExternalQuotaRequest {
+        force: true,
+        ..manual
+    });
+    assert_eq!(forced.providers, ready.providers);
+    assert!(forced.agy_cooldown_until.is_some());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     Ok(())
 }
@@ -457,5 +557,269 @@ fn opencode_force_bypasses_error_backoff() -> T3Result<()> {
     assert!(reader.read_opencode_go_quota(false).cached);
     assert!(reader.read_opencode_go_quota(true).available);
     assert_eq!(reader.transport().recorded_requests().len(), 2);
+    Ok(())
+}
+
+fn quota_configs(
+    dir: &TempDir,
+) -> T3Result<(AgyQuotaConfig, DevinQuotaConfig, OpencodeGoQuotaConfig)> {
+    let agy = setup_fake_agy_fixture(&dir.0, Arc::new(AtomicU64::new(1_760_000_000_000)))?;
+    let share = dir.0.join(".local/share");
+    fs::create_dir_all(share.join("devin"))?;
+    fs::create_dir_all(share.join("opencode"))?;
+    fs::write(
+        share.join("devin/credentials.toml"),
+        r#"windsurf_api_key = "fixture""#,
+    )?;
+    fs::write(
+        share.join("opencode/auth.json"),
+        r#"{"opencode-go":{"key":"fixture"}}"#,
+    )?;
+    let mut d = DevinQuotaConfig::with_home_dir(&dir.0);
+    d.check_t3_enabled = false;
+    let mut o = OpencodeGoQuotaConfig::with_home_dir(&dir.0);
+    o.check_t3_enabled = false;
+    Ok((agy, d, o))
+}
+
+#[test]
+fn agy_latch_failure_keeps_other_provider_quotas() -> T3Result<()> {
+    let dir = TempDir::new("agy-latch-aggregate")?;
+    let (cfg, d, o) = quota_configs(&dir)?;
+    let agy = AgyQuotaReader::new(cfg, MockAgyCommandRunner::new());
+    agy.latch_persist_failed.store(true, Ordering::Release);
+    assert!(!agy.read_agy_quotas(AgyProbeOptions::default()).ok);
+    let devin = MockHttpTransport::new();
+    devin.push_json(
+        200,
+        &serde_json::json!({"userStatus":{"planStatus":{"weeklyQuotaRemainingPercent":60}}}),
+    );
+    let opencode = MockHttpTransport::new();
+    opencode.push_json(200, &serde_json::json!({"weekly":{"percent":10}}));
+    let agg = ExternalQuotaAggregator::new(
+        "local",
+        agy,
+        DevinQuotaReader::new(d, devin),
+        OpencodeGoQuotaReader::new(o, opencode),
+    );
+    for manual_agy_probe in [true, false] {
+        let res = agg.read_external_quotas(&ExternalQuotaRequest {
+            manual_agy_probe,
+            ..Default::default()
+        });
+        assert!(res.ok, "manual_agy_probe={manual_agy_probe}: {res:?}");
+        assert_eq!(res.providers.len(), 2);
+        assert_eq!(res.providers[0].driver, "devin");
+        assert_eq!(res.providers[1].driver, "opencode");
+        assert_eq!(res.agy_latched, Some(true));
+        assert_eq!(res.pending, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn short_leader_does_not_truncate_shared_quota_requests() -> T3Result<()> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    struct TimedTransport(mpsc::Sender<Duration>);
+    impl HttpTransport for TimedTransport {
+        fn request(&self, req: &HttpRequest) -> T3Result<HttpResponse> {
+            let latency = Duration::from_millis(120);
+            let _ = self.0.send(req.timeout);
+            thread::sleep(req.timeout.min(latency));
+            if req.timeout < latency {
+                return Err(T3Error::Other("request timed out".into()));
+            }
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"weekly":{"percent":10},"userStatus":{"planStatus":{"weeklyQuotaRemainingPercent":60}}}"#.to_vec(),
+            })
+        }
+    }
+
+    let dir = TempDir::new("short-leader")?;
+    let (agy, d, o) = quota_configs(&dir)?;
+    let (devin_limit, opencode_limit) = (d.timeout, o.timeout);
+    let (devin_tx, devin_rx) = mpsc::channel();
+    let (opencode_tx, opencode_rx) = mpsc::channel();
+    let agg = ExternalQuotaAggregator::new(
+        "local",
+        AgyQuotaReader::new(agy, MockAgyCommandRunner::new()),
+        DevinQuotaReader::new(d, TimedTransport(devin_tx)),
+        OpencodeGoQuotaReader::new(o, TimedTransport(opencode_tx)),
+    );
+    thread::scope(|s| -> T3Result<()> {
+        let leader = s.spawn(|| {
+            let start = Instant::now();
+            let result = agg.read_external_quotas(&ExternalQuotaRequest {
+                timeout_ms: Some(30),
+                ..Default::default()
+            });
+            (result, start.elapsed())
+        });
+        let devin_timeout = devin_rx
+            .recv_timeout(Duration::from_secs(1))
+            .map_err(|e| T3Error::Other(e.to_string()))?;
+        thread::sleep(Duration::from_millis(10));
+        let follower = agg.read_external_quotas(&ExternalQuotaRequest {
+            timeout_ms: Some(2000),
+            ..Default::default()
+        });
+        let (first, elapsed) = leader
+            .join()
+            .map_err(|_| T3Error::Other("leader panicked".into()))?;
+        assert!(!first.ok);
+        assert!(elapsed < Duration::from_millis(120));
+        assert!(follower.ok);
+        assert_eq!(follower.providers.len(), 2);
+        assert_eq!(follower.providers[0].driver, "devin");
+        assert_eq!(
+            follower.providers[0].usage_limits.windows[0].used_percent,
+            40.0
+        );
+        assert_eq!(follower.providers[1].driver, "opencode");
+        assert_eq!(
+            follower.providers[1].usage_limits.windows[0].used_percent,
+            10.0
+        );
+        assert_eq!(devin_timeout, devin_limit);
+        assert!(devin_rx.try_recv().is_err());
+        assert_eq!(opencode_rx.try_iter().collect::<Vec<_>>(), [opencode_limit]);
+        Ok(())
+    })
+}
+
+#[test]
+fn expired_provider_fails_the_aggregate_even_before_caller_deadline() -> T3Result<()> {
+    let dir = TempDir::new("expired-provider")?;
+    for expire_devin in [true, false] {
+        let (agy, mut d, mut o) = quota_configs(&dir)?;
+        let devin = MockHttpTransport::new();
+        let opencode = MockHttpTransport::new();
+        if expire_devin {
+            d.timeout = std::time::Duration::ZERO;
+            opencode.push_json(200, &serde_json::json!({"weekly":{"percent":10}}));
+        } else {
+            o.timeout = std::time::Duration::ZERO;
+            devin.push_json(
+                200,
+                &serde_json::json!({"userStatus":{"planStatus":{"weeklyQuotaRemainingPercent":60}}}),
+            );
+        }
+        let agg = ExternalQuotaAggregator::new(
+            "local",
+            AgyQuotaReader::new(agy, MockAgyCommandRunner::new()),
+            DevinQuotaReader::new(d, devin),
+            OpencodeGoQuotaReader::new(o, opencode),
+        );
+        let result = agg.read_external_quotas(&ExternalQuotaRequest {
+            timeout_ms: Some(2000),
+            ..Default::default()
+        });
+        assert!(!result.ok);
+        assert_eq!(result.providers.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn ordinary_quota_parallel_singleflight_with_independent_deadlines() -> T3Result<()> {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone)]
+    struct SlowTransport {
+        starts: mpsc::Sender<Duration>,
+        calls: Arc<AtomicU64>,
+    }
+    impl HttpTransport for SlowTransport {
+        fn request(&self, req: &HttpRequest) -> T3Result<HttpResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.starts.send(req.timeout);
+            thread::sleep(Duration::from_millis(250));
+            Ok(HttpResponse{status:200,headers:vec![],body:br#"{"weekly":{"percent":10},"userStatus":{"planStatus":{"weeklyQuotaRemainingPercent":60}}}"#.to_vec()})
+        }
+    }
+
+    let dir = TempDir::new("parallel")?;
+    let (agy, mut d, mut o) = quota_configs(&dir)?;
+    // This fixture checks parallelism with a 900 ms upper bound on each request.
+    d.timeout = Duration::from_millis(900);
+    o.timeout = Duration::from_millis(900);
+    let calls = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = mpsc::channel();
+    let http = SlowTransport {
+        calls: Arc::clone(&calls),
+        starts: tx,
+    };
+    let agg = ExternalQuotaAggregator::new(
+        "local",
+        AgyQuotaReader::new(agy, MockAgyCommandRunner::new()),
+        DevinQuotaReader::new(d, http.clone()),
+        OpencodeGoQuotaReader::new(o, http),
+    );
+    let req = ExternalQuotaRequest {
+        timeout_ms: Some(900),
+        ..Default::default()
+    };
+    let refreshed = Arc::new(AtomicU64::new(0));
+    let observe = || {
+        let count = Arc::clone(&refreshed);
+        agg.read_external_quotas_with_refresh(
+            &req,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+    };
+    thread::scope(|s| -> T3Result<()> {
+        let start = Instant::now();
+        let first = s.spawn(observe);
+        for _ in 0..2 {
+            let timeout = rx
+                .recv_timeout(Duration::from_secs(1))
+                .map_err(|e| T3Error::Other(e.to_string()))?;
+            assert!(timeout <= Duration::from_millis(900) && !timeout.is_zero());
+        }
+        let short = Instant::now();
+        let expired = agg.read_external_quotas(&ExternalQuotaRequest {
+            timeout_ms: Some(20),
+            ..Default::default()
+        });
+        assert!(!expired.ok);
+        assert!(short.elapsed() < Duration::from_millis(180));
+        let joined = observe();
+        assert!(joined.ok);
+        assert_eq!(joined.providers.len(), 2);
+        assert_eq!(first.join().ok(), Some(joined));
+        assert!(
+            start.elapsed() < Duration::from_millis(460),
+            "serialized providers"
+        );
+        Ok(())
+    })?;
+    assert!(observe().ok);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(refreshed.load(Ordering::Relaxed), 1);
+
+    // The first caller also has a bounded wait, even if the transport ignores
+    // its timeout. A later caller can still join that forced refresh.
+    let forced = ExternalQuotaRequest {
+        force: true,
+        timeout_ms: Some(80),
+        ..Default::default()
+    };
+    let start = Instant::now();
+    assert!(!agg.read_external_quotas(&forced).ok);
+    assert!(start.elapsed() < Duration::from_millis(220));
+    let late = agg.read_external_quotas(&ExternalQuotaRequest {
+        timeout_ms: Some(1000),
+        ..forced
+    });
+    assert!(late.ok);
+    assert_eq!(late.providers.len(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     Ok(())
 }

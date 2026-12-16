@@ -29,6 +29,7 @@ pub(super) fn aggregate_single_thread(
     paths: &TelemetryPaths,
     jsonl_tailer: &mut IncrementalJsonlTailer,
     catalog: Option<&OfficialRateCatalog>,
+    sources: &mut super::sources::Sources,
     target: ThreadAggregationTarget<'_>,
 ) -> T3Result<SingleThreadTelemetry> {
     let ThreadAggregationTarget {
@@ -256,7 +257,8 @@ pub(super) fn aggregate_single_thread(
     // Collect native provider session logs/DBs (anchored via SafePathGuard where applicable).
     let mut native_parts: Vec<NativePart> = Vec::new();
     for mid in &muse_native_ids {
-        if let Some((guard, fp)) = find_muse_session_jsonl_guarded(paths, mid)
+        if let Some((guard, fp)) =
+            find_muse_session_jsonl_guarded(paths, mid).inspect(|(_, path)| sources.file(path))
             && let Some(d) = jsonl_tailer.tail_file_in_guard(
                 &guard,
                 &fp,
@@ -276,6 +278,7 @@ pub(super) fn aggregate_single_thread(
     }
     for (cid, prof) in &agy_conv_profiles {
         if let Some(fp) = find_antigravity_conv_db(paths, cid, prof.as_deref())
+            .inspect(|path| sources.database(path))
             && let Ok(Some(d)) = read_antigravity_conv_db(&fp, latest_model.as_deref(), catalog)
             && d.step_count > 0
         {
@@ -288,7 +291,8 @@ pub(super) fn aggregate_single_thread(
         }
     }
     for xid in &codex_native_ids {
-        if let Some((guard, fp)) = find_codex_session_jsonl_guarded(paths, xid)
+        if let Some((guard, fp)) =
+            find_codex_session_jsonl_guarded(paths, xid).inspect(|(_, path)| sources.file(path))
             && let Some(d) = jsonl_tailer.tail_file_in_guard(
                 &guard,
                 &fp,

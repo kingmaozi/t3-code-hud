@@ -5,6 +5,7 @@ pub mod assets;
 pub mod auth;
 pub mod context;
 pub mod daemon;
+pub mod event_bus;
 pub mod http_server;
 mod prompt_suggest;
 pub mod router;

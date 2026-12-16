@@ -17,15 +17,17 @@ pub use traits::{
     QuotaDispatch, SystemFolderOpener, TelemetryGuardDispatch, UpdaterDispatch,
 };
 
+use crate::event_bus::EventBus;
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use t3_control::{ArtifactAccessService, TaskBoard, UpdaterRuntime};
 use t3_memory::{EmbedProvider, MemoryVault};
 use t3_plugin_host::{PluginHost, StateStatus};
 use t3_telemetry::{
-    TelemetryAggregator, build_remote_commit_detail, build_remote_git_graph,
+    SharedTelemetryAggregator, build_remote_commit_detail, build_remote_git_graph,
     hud_model_rates_response,
 };
 
@@ -41,8 +43,46 @@ const RETIRED_DOMAIN_PREFIXES: [&str; 7] = [
     "orchestration:",
 ];
 
+pub const MAX_HEAVY_RPC_WORKERS: usize = 6;
+
+struct HeavyPermit<'a>(&'a AtomicUsize);
+impl Drop for HeavyPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn is_heavy(action: &str) -> bool {
+    matches!(
+        action,
+        "git:graph"
+            | "git:commitDetail"
+            | "git:branchDiffDetail"
+            | "quota:external"
+            | "promptSuggestion:predict"
+            | "hub:update:check"
+            | "hub:update:apply"
+            | "memory:reindex"
+    )
+}
+
+pub(crate) fn rpc_deadline(action: &str) -> Instant {
+    Instant::now()
+        + Duration::from_secs(match action {
+            "quota:external" => 10,
+            "promptSuggestion:predict" => 15,
+            _ if action.starts_with("git:") => 12,
+            _ => 30,
+        })
+}
+
+fn deadline_error() -> Value {
+    err_json("DEADLINE_EXCEEDED", "RPC deadline exceeded")
+}
+
 #[derive(Default)]
 pub(crate) struct DaemonCounters {
+    heavy_rpc_rejected: AtomicU64,
     pub(crate) http_spawn_failures: AtomicU64,
     pub(crate) auto_update_rejections: AtomicU64,
     pub(crate) auto_update_failures: AtomicU64,
@@ -51,10 +91,12 @@ pub(crate) struct DaemonCounters {
 /// Thread-safe unified RPC router shared by the HTTP and Unix domain socket servers.
 pub struct HubRouter {
     pub(crate) counters: DaemonCounters,
+    pub(crate) event_bus: Arc<EventBus>,
+    heavy_active: AtomicUsize,
     memory_vault: Arc<MemoryVault>,
     embed_provider: Arc<dyn EmbedProvider>,
     embed_url: String,
-    telemetry: Arc<Mutex<TelemetryAggregator>>,
+    telemetry: Arc<SharedTelemetryAggregator>,
     plugin_host: Arc<PluginHost>,
     task_board: Arc<TaskBoard>,
     artifact_access: Arc<ArtifactAccessService>,
@@ -77,6 +119,8 @@ impl HubRouter {
     pub fn new(services: HubRouterServices) -> Self {
         Self {
             counters: DaemonCounters::default(),
+            event_bus: Arc::default(),
+            heavy_active: AtomicUsize::new(0),
             memory_vault: services.memory_vault,
             embed_provider: services.embed_provider,
             embed_url: services.embed_url,
@@ -121,6 +165,60 @@ impl HubRouter {
     /// 4. Gates all active `memory:*` / `embed:*` actions behind `PluginHost::is_memory_plugin_enabled()`.
     #[must_use]
     pub fn dispatch(&self, action: &str, payload: Value, trusted_local_admin: bool) -> Value {
+        self.dispatch_with_deadline(action, payload, trusted_local_admin, None)
+    }
+
+    fn try_heavy_permit(&self) -> Option<HeavyPermit<'_>> {
+        self.heavy_active
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                (n < MAX_HEAVY_RPC_WORKERS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| HeavyPermit(&self.heavy_active))
+    }
+
+    /// Apply admission control before project binding or any provider I/O.
+    #[must_use]
+    pub fn dispatch_with_deadline(
+        &self,
+        action: &str,
+        payload: Value,
+        trusted_local_admin: bool,
+        deadline: Option<Instant>,
+    ) -> Value {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return deadline_error();
+        }
+        let _permit = if is_heavy(action) {
+            let Some(permit) = self.try_heavy_permit() else {
+                self.counters
+                    .heavy_rpc_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return err_json("BUSY", "heavy RPC pool busy");
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let response = self.route(action, payload, trusted_local_admin, deadline);
+        if matches!(
+            action,
+            "config:set" | "hud:config:set" | "hub:config:set" | "promptSuggestion:config:set"
+        ) && response["ok"] == true
+        {
+            self.event_bus
+                .publish("config:updated", json!({"action": action}));
+        }
+        response
+    }
+
+    fn route(
+        &self,
+        action: &str,
+        payload: Value,
+        trusted_local_admin: bool,
+        deadline: Option<Instant>,
+    ) -> Value {
         let mut payload = sanitize_payload(payload);
 
         if matches!(
@@ -204,8 +302,8 @@ impl HubRouter {
             "hub:getContext" => self.handle_get_context(&payload),
 
             // Unified HUD Config (single .config-write.lock writer)
-            "config:get" | "hud:config:get" => self.handle_config_get(),
-            "config:set" | "hud:config:set" => {
+            "config:get" | "hud:config:get" | "hub:config:get" => self.handle_config_get(),
+            "config:set" | "hud:config:set" | "hub:config:set" => {
                 self.handle_config_set(&payload, trusted_local_admin)
             }
 
@@ -213,7 +311,7 @@ impl HubRouter {
             "hud:modelRates" => to_json_or_err(hud_model_rates_response()),
             "telemetry:projects" => self.handle_telemetry_projects(),
             "telemetry:thread" => self.handle_telemetry_thread(&payload),
-            "git:graph" => self.handle_git_graph(&payload),
+            "git:graph" => self.handle_git_graph(&payload, deadline),
             "git:branchDiffDetail" => self.handle_git_branch_diff_detail(&payload),
             "git:commitDetail" => self.handle_git_commit_detail(&payload),
             "git:remoteGraph" => build_remote_git_graph(&payload),
@@ -240,7 +338,7 @@ impl HubRouter {
             "artifact:openDefault" => self.handle_artifact_open_default(&payload),
             "artifact:listApps" => self.handle_artifact_list_apps(&payload),
             "artifact:openWith" => self.handle_artifact_open_with(&payload),
-            "quota:external" => self.handle_quota_external(&payload),
+            "quota:external" => self.handle_quota_external(&payload, deadline),
             "settings:officialTelemetry:get" => {
                 to_json_or_err(self.telemetry_guard.status(self.watch_pid))
             }

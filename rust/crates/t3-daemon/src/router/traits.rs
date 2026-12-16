@@ -15,7 +15,7 @@ use t3_control::{
 use t3_core::{T3Error, T3Result};
 use t3_memory::{EmbedProvider, MemoryVault};
 use t3_plugin_host::PluginHost;
-use t3_telemetry::TelemetryAggregator;
+use t3_telemetry::SharedTelemetryAggregator;
 
 /// Runtime daemon metadata exposed via `daemon:health`, `daemon:status`, and `hub:update:runtime`.
 #[derive(Debug, Clone)]
@@ -38,6 +38,14 @@ pub struct DaemonRuntimeMeta {
 pub trait QuotaDispatch: Send + Sync {
     /// Evaluates external quota providers with manual-only AGY gating.
     fn read_external_quotas(&self, req: &ExternalQuotaRequest) -> ExternalQuotaResponse;
+    /// Called once per successful fresh fetch, never for a cache hit.
+    fn read_with_refresh(
+        &self,
+        req: &ExternalQuotaRequest,
+        _on_refresh: Arc<dyn Fn() + Send + Sync>,
+    ) -> ExternalQuotaResponse {
+        self.read_external_quotas(req)
+    }
 }
 
 impl<R, TD, TO> QuotaDispatch for ExternalQuotaAggregator<R, TD, TO>
@@ -48,6 +56,13 @@ where
 {
     fn read_external_quotas(&self, req: &ExternalQuotaRequest) -> ExternalQuotaResponse {
         ExternalQuotaAggregator::read_external_quotas(self, req)
+    }
+    fn read_with_refresh(
+        &self,
+        req: &ExternalQuotaRequest,
+        on_refresh: Arc<dyn Fn() + Send + Sync>,
+    ) -> ExternalQuotaResponse {
+        self.read_external_quotas_with_refresh(req, on_refresh)
     }
 }
 
@@ -141,7 +156,7 @@ pub struct HubRouterServices {
     /// Configured embedding endpoint URL label (e.g. `http://127.0.0.1:8001/v1/embeddings` or `"offline"`).
     pub embed_url: String,
     /// Read-only telemetry aggregator.
-    pub telemetry: Arc<Mutex<TelemetryAggregator>>,
+    pub telemetry: Arc<SharedTelemetryAggregator>,
     /// Plugin host managing official & local plugins.
     pub plugin_host: Arc<PluginHost>,
     /// Task board service (`board:*`).

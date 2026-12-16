@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use t3_core::{SafePathGuard, sha256_hex};
@@ -215,6 +215,14 @@ impl<T: HttpTransport> OpencodeGoQuotaReader<T> {
     /// Reads OpenCode Go quota via [`HttpTransport`] with credential-fingerprinted,
     /// generation-guarded cache and backoff isolation.
     pub fn read_opencode_go_quota(&self, force: bool) -> SingleProviderQuotaResponse {
+        self.read_until(force, None)
+    }
+
+    pub(super) fn read_until(
+        &self,
+        force: bool,
+        deadline: Option<Instant>,
+    ) -> SingleProviderQuotaResponse {
         if self.config.check_t3_enabled && !self.is_enabled_in_t3() {
             if let Ok(mut st) = self.state.lock() {
                 st.invalidate_for_key(Some(ProviderCacheKey {
@@ -290,7 +298,11 @@ impl<T: HttpTransport> OpencodeGoQuotaReader<T> {
             }
         };
 
-        let req = HttpRequest::get(&self.config.endpoint, self.config.timeout, 512 * 1024)
+        let timeout = super::remaining(deadline, self.config.timeout);
+        if timeout < Duration::from_millis(1) {
+            return SingleProviderQuotaResponse::expired();
+        }
+        let req = HttpRequest::get(&self.config.endpoint, timeout, 512 * 1024)
             .with_header("Authorization", format!("Bearer {api_key}"))
             .with_header("Accept", "application/json");
 
@@ -323,6 +335,15 @@ impl<T: HttpTransport> OpencodeGoQuotaReader<T> {
                         provider: normalized,
                     };
                 }
+            }
+            // A caller's shortened deadline must not evict a good cache or
+            // impose provider-wide error backoff on later requests.
+            Err(_)
+                if timeout < self.config.timeout
+                    && super::remaining(deadline, self.config.timeout)
+                        < Duration::from_millis(1) =>
+            {
+                return SingleProviderQuotaResponse::expired();
             }
             _ => {}
         }

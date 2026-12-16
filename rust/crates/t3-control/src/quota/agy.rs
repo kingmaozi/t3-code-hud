@@ -334,7 +334,12 @@ impl<R: AgyCommandRunner> AgyQuotaReader<R> {
 
     /// Keep the same latch, version cache and cross-process lock alive after an
     /// RPC times out. Polls and simultaneous clicks only read the cache.
-    pub(super) fn read_for_rpc(self: &Arc<Self>, manual: bool) -> AgyQuotaResponse
+    pub(super) fn read_for_rpc(
+        self: &Arc<Self>,
+        manual: bool,
+        deadline: Option<std::time::Instant>,
+        on_late_refresh: Arc<dyn Fn() + Send + Sync>,
+    ) -> AgyQuotaResponse
     where
         R: 'static,
     {
@@ -346,8 +351,15 @@ impl<R: AgyCommandRunner> AgyQuotaReader<R> {
             }
             result
         };
-        if !manual {
+        if !manual || deadline.is_some_and(|end| end <= std::time::Instant::now()) {
             return cached(self.probing.load(Ordering::Acquire));
+        }
+        if self.probing.load(Ordering::Acquire) {
+            return cached(true);
+        }
+        let preview = self.read_agy_quotas(AgyProbeOptions::default());
+        if !preview.can_probe || preview.cooldown_until.is_some() {
+            return preview;
         }
         if self.probing.swap(true, Ordering::AcqRel) {
             return cached(true);
@@ -361,20 +373,27 @@ impl<R: AgyCommandRunner> AgyQuotaReader<R> {
         }
 
         let reader = Arc::clone(self);
-        let (tx, rx) = mpsc::channel();
+        // Rendezvous distinguishes a delivered result from a probe that finished
+        // after the RPC returned pending, even if the timeout races the send.
+        let (tx, rx) = mpsc::sync_channel(0);
         let started = std::thread::Builder::new()
             .name("agy-quota".into())
             .spawn(move || {
                 let guard = ProbeGuard(&reader.probing);
                 let result = reader.read_agy_quotas(AgyProbeOptions { allow_probe: true });
                 drop(guard);
-                let _ = tx.send(result);
+                if let Err(mpsc::SendError(late)) = tx.send(result)
+                    && late.available
+                    && !late.cached
+                {
+                    on_late_refresh();
+                }
             });
         if started.is_err() {
             self.probing.store(false, Ordering::Release);
             return Self::blocked_response("probe_unavailable", false, true);
         }
-        match rx.recv_timeout(self.config.manual_wait) {
+        match rx.recv_timeout(super::remaining(deadline, self.config.manual_wait)) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => cached(true),
             Err(mpsc::RecvTimeoutError::Disconnected) => {

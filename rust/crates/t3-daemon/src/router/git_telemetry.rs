@@ -4,34 +4,29 @@ use super::{HubRouter, err_json, non_empty_str, to_json_or_err};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 use t3_core::{VerifiedProjectIdentity, normalize_project_root};
 use t3_telemetry::{
-    BranchDiffDetailRequest, get_branch_diff_detail, get_commit_detail, get_git_graph,
+    BranchDiffDetailRequest, get_branch_diff_detail, get_commit_detail, get_git_graph_with_options,
 };
 
 impl HubRouter {
     pub(super) fn handle_telemetry_projects(&self) -> Value {
-        let Ok(mut agg) = self.telemetry.lock() else {
-            return err_json("INTERNAL_ERROR", "telemetry aggregator lock poisoned");
-        };
-        match agg.list_projects() {
-            Ok(projects) => json!({ "ok": true, "projects": projects }),
+        match self.telemetry.list_projects_arc() {
+            Ok(projects) => json!({ "ok": true, "projects": projects.as_ref() }),
             Err(err) => err_json("TELEMETRY_ERROR", err.to_string()),
         }
     }
 
     pub(super) fn handle_telemetry_thread(&self, payload: &Value) -> Value {
         let thread_id = non_empty_str(payload, "threadId");
-        let Ok(mut agg) = self.telemetry.lock() else {
-            return err_json("INTERNAL_ERROR", "telemetry aggregator lock poisoned");
-        };
-        match agg.aggregate_thread(thread_id) {
-            Ok(snapshot) => to_json_or_err(snapshot),
+        match self.telemetry.aggregate_thread_arc(thread_id) {
+            Ok(snapshot) => to_json_or_err(snapshot.as_ref()),
             Err(err) => err_json("TELEMETRY_ERROR", err.to_string()),
         }
     }
 
-    pub(super) fn handle_git_graph(&self, payload: &Value) -> Value {
+    pub(super) fn handle_git_graph(&self, payload: &Value, deadline: Option<Instant>) -> Value {
         let Some(repo_path) = non_empty_str(payload, "repoPath")
             .or_else(|| non_empty_str(payload, "cwd"))
             .or_else(|| non_empty_str(payload, "projectRoot"))
@@ -41,7 +36,7 @@ impl HubRouter {
                 "repoPath (or cwd/projectRoot) is required",
             );
         };
-        let verified = match self.validate_git_repo_path(repo_path) {
+        let (verified, is_verified_git_checkout) = match self.validate_git_repo_path(repo_path) {
             Ok(p) => p,
             Err(err_val) => return err_val,
         };
@@ -50,7 +45,16 @@ impl HubRouter {
             .and_then(Value::as_u64)
             .and_then(|v| usize::try_from(v).ok())
             .map_or(120, |v| v.clamp(1, 500));
-        to_json_or_err(get_git_graph(&verified, max_commits))
+        let graph =
+            get_git_graph_with_options(&verified, max_commits, is_verified_git_checkout, deadline);
+        if graph
+            .error
+            .as_deref()
+            .is_some_and(|err| err.starts_with("git timed out"))
+        {
+            return super::deadline_error();
+        }
+        to_json_or_err(graph)
     }
 
     pub(super) fn handle_git_branch_diff_detail(&self, payload: &Value) -> Value {
@@ -66,7 +70,7 @@ impl HubRouter {
         let Some(base_ref) = non_empty_str(payload, "baseRef") else {
             return err_json("INVALID_PARAMS", "baseRef is required");
         };
-        let verified = match self.validate_git_repo_path(repo_path) {
+        let (verified, _) = match self.validate_git_repo_path(repo_path) {
             Ok(p) => p,
             Err(err_val) => return err_val,
         };
@@ -94,7 +98,7 @@ impl HubRouter {
         else {
             return err_json("INVALID_PARAMS", "commitSha (or hash/sha) is required");
         };
-        let verified = match self.validate_git_repo_path(repo_path) {
+        let (verified, _) = match self.validate_git_repo_path(repo_path) {
             Ok(p) => p,
             Err(err_val) => return err_val,
         };
@@ -109,7 +113,7 @@ impl HubRouter {
     /// 3. Must NOT be `/` or any sensitive system/home/config directory.
     /// 4. Must either be a verified Git checkout (`git_dir != worktree_path` with regular `HEAD`)
     ///    OR reside inside a registered T3 project in `statev2.sqlite`.
-    fn validate_git_repo_path(&self, raw_path: &str) -> Result<PathBuf, Value> {
+    fn validate_git_repo_path(&self, raw_path: &str) -> Result<(PathBuf, bool), Value> {
         if raw_path.contains('\0') {
             return Err(err_json(
                 "INVALID_REPO_PATH",
@@ -181,7 +185,7 @@ impl HubRouter {
             ));
         }
 
-        Ok(canonical.to_path_buf())
+        Ok((canonical.to_path_buf(), is_verified_git_checkout))
     }
 
     fn is_forbidden_git_root(&self, canonical: &Path) -> bool {
@@ -230,28 +234,7 @@ impl HubRouter {
     }
 
     fn is_inside_registered_project(&self, canonical: &Path) -> bool {
-        let Ok(mut agg) = self.telemetry.lock() else {
-            return false;
-        };
-        let Ok(projects) = agg.list_projects() else {
-            return false;
-        };
-        for proj in projects {
-            let raw = proj.workspace_root.trim();
-            if raw.is_empty() {
-                continue;
-            }
-            let p = Path::new(raw);
-            if !p.is_absolute() {
-                continue;
-            }
-            if let Ok(reg_canon) = fs::canonicalize(p)
-                && (canonical == reg_canon || canonical.starts_with(&reg_canon))
-            {
-                return true;
-            }
-        }
-        false
+        self.telemetry.is_registered_project(canonical)
     }
 }
 
