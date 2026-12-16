@@ -22,7 +22,7 @@ use t3_control::{
     HttpRequest, HttpResponse, HttpTransport, HudUpdater, HudUpdaterConfig,
     NativeProcessEnvInspector, OpencodeGoQuotaConfig, OpencodeGoQuotaReader, RetentionPolicy,
     SystemAgyCommandRunner, SystemLaunchd, TaskBoard, TaskBoardConfig, TelemetryGuardConfig,
-    TelemetryGuardService, UpdateCheckStatus, UpdateErrorCode, UpdaterRuntime, read_plugin_config,
+    TelemetryGuardService, UpdateCheckStatus, UpdateErrorCode, UpdaterRuntime,
     read_t3_environment_id, run_retention_prune_with_cancel,
 };
 use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result, normalize_project_root};
@@ -630,13 +630,9 @@ fn auto_update_once(
     runtime: &dyn UpdaterRuntime,
     stop: &AtomicBool,
 ) {
-    // The legacy UI defaults to enabled for a missing key. Background work
-    // requires an explicit opt-in, including after a slow metadata request.
-    let enabled = || {
-        !stop.load(Ordering::Acquire)
-            && read_plugin_config(plugin)
-                .is_ok_and(|cfg| cfg.get("autoHotUpdate") == Some(&Value::Bool(true)))
-    };
+    // Recheck the same setting as the UI after a potentially slow metadata request.
+    let enabled =
+        || !stop.load(Ordering::Acquire) && t3_control::read_auto_hot_update_enabled(plugin);
     if !enabled() {
         return;
     }
@@ -1083,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_update_needs_explicit_opt_in_and_shutdown_wakes_the_timer() -> T3Result<()> {
+    fn auto_update_defaults_on_fails_closed_and_shutdown_wakes_the_timer() -> T3Result<()> {
         struct Counter<'a>(&'a AtomicUsize);
         impl HttpTransport for Counter<'_> {
             fn request(&self, _: &HttpRequest) -> T3Result<HttpResponse> {
@@ -1091,13 +1087,22 @@ mod tests {
                 Err(T3Error::Other("no network".into()))
             }
         }
-        let dir = ShortTempDir::new("opt-in")?;
+        let dir = ShortTempDir::new("defaults")?;
         fs::write(dir.0.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
         let count = AtomicUsize::new(0);
         let updater = HudUpdater::new(HudUpdaterConfig::with_plugin_dir(&dir.0), Counter(&count));
         let runtime = t3_control::MockUpdaterRuntime::new(None);
         let stop = Arc::new(AtomicBool::new(false));
+        let config = dir.0.join("config.json");
+        fs::write(&config, "{")?;
         auto_update_once(&dir.0, &updater, &runtime, &stop);
+        #[cfg(unix)]
+        {
+            fs::remove_file(&config)?;
+            std::os::unix::fs::symlink(dir.0.join("hud-release.json"), &config)?;
+            auto_update_once(&dir.0, &updater, &runtime, &stop);
+            fs::remove_file(&config)?;
+        }
         for value in [json!(false), json!("true"), Value::Null] {
             fs::write(
                 dir.0.join("config.json"),
@@ -1106,9 +1111,15 @@ mod tests {
             auto_update_once(&dir.0, &updater, &runtime, &stop);
         }
         assert_eq!(count.load(Ordering::Relaxed), 0);
-        fs::write(dir.0.join("config.json"), r#"{"autoHotUpdate":true}"#)?;
+        fs::remove_file(&config)?;
         auto_update_once(&dir.0, &updater, &runtime, &stop);
         assert_eq!(count.load(Ordering::Relaxed), 1);
+        fs::write(&config, "{}")?;
+        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+        fs::write(&config, r#"{"autoHotUpdate":true}"#)?;
+        auto_update_once(&dir.0, &updater, &runtime, &stop);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_stop = Arc::clone(&stop);
         let worker = thread::spawn(move || {
@@ -1132,7 +1143,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
         assert!(rx.try_recv().is_err());
         auto_update_once(&dir.0, &updater, &runtime, &stop);
-        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(count.load(Ordering::Relaxed), 3);
         Ok(())
     }
 
@@ -1149,7 +1160,10 @@ mod tests {
         let run = plugin.join("run");
         fs::create_dir_all(&run)?;
         fs::write(plugin.join("hud-release.json"), r#"{"version":"1.0.0"}"#)?;
-        fs::write(plugin.join("config.json"), r#"{"autoHotUpdate":true}"#)?;
+        fs::write(
+            plugin.join("config.json"),
+            r#"{"autoHotUpdate":true,"updateFeedUrl":""}"#,
+        )?;
         let asset = json!({"schema":1,"version":"2.0.0","files":{
             "hud-release.cjs":"// release","hub-bridge.cjs":"// bridge",
             "rust-daemon-bridge.cjs":"// daemon","renderer-base.js":"// renderer",

@@ -138,7 +138,7 @@ export function syncHudUpdateFooter(): void {
   const apply = popover.querySelector('[data-t3-hud-update="apply"]') as HTMLElement | null;
   const status = popover.querySelector("[data-t3-hud-update-status]") as HTMLElement | null;
   const releases = popover.querySelector("[data-t3-hud-update-release]") as HTMLElement | null;
-  const { busy, availableVersion, installedVersion, recoverable, message } = hudUpdateState;
+  const { busy, availableVersion, installedVersion, stagedVersion, recoverable, message } = hudUpdateState;
   check.setAttribute("aria-disabled", String(Boolean(busy)));
   apply?.setAttribute("aria-disabled", String(Boolean(busy)));
   if (!availableVersion && document.activeElement === apply && popover.classList.contains("visible")) {
@@ -150,7 +150,7 @@ export function syncHudUpdateFooter(): void {
     apply.textContent = availableVersion ? t(applyLabel).replace("{version}", `v${availableVersion}`) : "";
   }
   if (status) {
-    status.textContent = message ? t(message).replace("{version}", `v${installedVersion || ""}`) : "";
+    status.textContent = message ? t(message).replace("{version}", `v${stagedVersion || installedVersion || ""}`) : "";
   }
   if (releases) {
     releases.hidden = message !== "hudUpdateUnsupported";
@@ -163,6 +163,9 @@ export function hudUpdateResult(
   recovering: boolean,
 ): HudUpdateState {
   if (result?.ok === true) {
+    if (expectedVersion && result.status === "staged" && result.stagedVersion === expectedVersion) {
+      return { message: "hudUpdateStaged", stagedVersion: expectedVersion };
+    }
     if (expectedVersion && result.currentVersion === expectedVersion) {
       if (result.status === "updated") return { message: "hudUpdateDone", installedVersion: expectedVersion };
       if (result.status === "current") return { message: recovering ? "hudUpdateRecovered" : "hudUpdateCurrent" };
@@ -237,6 +240,8 @@ export function onExternalHudUpdateState(event: Event): void {
     __set_hudUpdateState({ message: "hudUpdateAvailable", availableVersion: detail.availableVersion as string, recoverable: false });
   } else if (status === "recoverable" && semverOk) {
     __set_hudUpdateState({ message: "hudUpdateInterrupted", availableVersion: detail.availableVersion as string, recoverable: true });
+  } else if (status === "staged" && semverOk) {
+    __set_hudUpdateState({ message: "hudUpdateStaged", stagedVersion: detail.availableVersion as string });
   } else if (status === "updated") {
     __set_hudUpdateState({ message: "hudUpdateDone", installedVersion: typeof detail.currentVersion === "string" ? detail.currentVersion : "" });
   } else if (status === "recovered") {
@@ -305,8 +310,9 @@ export async function onHudUpdateClick(event: Event): Promise<void> {
   else if (next.message === "hudUpdateAvailable") broadcastStatus = "available";
   else if (next.message === "hudUpdateInterrupted") broadcastStatus = "recoverable";
   else if (next.message === "hudUpdateDone") broadcastStatus = "updated";
+  else if (next.message === "hudUpdateStaged") broadcastStatus = "staged";
   else if (next.message === "hudUpdateRecovered") broadcastStatus = "recovered";
-  const confirmedCompletion = apply && (broadcastStatus === "updated" || broadcastStatus === "recovered");
+  const confirmedCompletion = apply && (broadcastStatus === "updated" || broadcastStatus === "recovered" || broadcastStatus === "staged");
   if (disposed && !confirmedCompletion) return;
   if (!disposed) {
     __set_hudUpdateState(next);
@@ -318,10 +324,10 @@ export async function onHudUpdateClick(event: Event): Promise<void> {
     status: broadcastStatus,
     currentVersion: rawResult?.currentVersion || next.installedVersion || window.__t3HudReleaseVersion || "",
     availableVersion:
-      next.availableVersion || (broadcastStatus === "unsupported" && typeof rawResult?.availableVersion === "string" ? rawResult.availableVersion : ""),
+      next.stagedVersion || next.availableVersion || (broadcastStatus === "unsupported" && typeof rawResult?.availableVersion === "string" ? rawResult.availableVersion : ""),
     releaseUrl: typeof rawResult?.releaseUrl === "string" ? rawResult.releaseUrl : "",
     errorCode: rawResult?.ok === false && typeof rawResult.code === "string" ? rawResult.code : "",
-    failedAction: apply ? "apply" : "check",
+    failedAction: broadcastStatus === "error" ? (apply ? "apply" : "check") : "",
   });
 }
 

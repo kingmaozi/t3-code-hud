@@ -312,6 +312,9 @@ pub fn update_hud_config_patch(
                 .or_insert_with(|| Value::String("zh".to_owned()));
             if let Some(v) = patch.get("defaultLang").and_then(Value::as_str) {
                 obj.insert("defaultLang".to_owned(), Value::String(v.to_owned()));
+                // The installer sets defaultLang on every install. Seed its other
+                // default in the same locked write, preserving any explicit choice.
+                obj.entry("autoHotUpdate").or_insert(Value::Bool(true));
             }
             if let Some(v) = patch.get("userLang") {
                 obj.insert("userLang".to_owned(), v.clone());

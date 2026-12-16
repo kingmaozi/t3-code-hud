@@ -2308,6 +2308,47 @@ test("P1 #5b: external recovered/updated broadcast clears persisted recoverable 
   ui2.destroy();
 });
 
+test("staged full updates clear the drawer cache, broadcast success and hide apply in both directions", async () => {
+  const store = new Map();
+  const events = [];
+  const ui = harness(async action => action === "hub:update:check"
+    ? { ok: true, status: "available", availableVersion: "1.2.0" }
+    : { ok: true, status: "staged", stagedVersion: "1.2.0" }, {
+    window: { __t3HudReleaseVersion: "1.1.0", dispatchEvent: event => events.push(event) },
+    localStorage: { getItem: k => store.get(k), setItem: (k, v) => store.set(k, v), removeItem: k => store.delete(k) },
+  });
+  await ui.checkHudUpdate();
+  assert.equal(ui.readHudUpdateCache().status, "available");
+  await ui.applyHudUpdate("1.2.0");
+  const event = events.at(-1);
+  assert.equal(event.type, "t3-hud-update-state");
+  assert.equal(event.detail.source, "drawer");
+  assert.equal(event.detail.status, "staged");
+  assert.equal(event.detail.currentVersion, "1.1.0");
+  assert.equal(event.detail.availableVersion, "1.2.0");
+  const toast = ui.root.querySelector(".hub-toast");
+  assert.equal(toast.classList.contains("is-error"), false);
+  assert.match(toast.innerHTML, /已下载并暂存 v1\.2\.0 全量包/);
+  const checkStaged = () => {
+    assert.equal(ui.readHudUpdateCache(), null);
+    assert.equal(ui.updateHandle.hidden, true);
+    assert.equal(ui.state.hudUpdateStatus, "staged");
+    assert.equal(ui.state.hudUpdateAvailableVersion, "1.2.0");
+    assert.equal(ui.state.hudUpdateErrorCode, "");
+    assert.match(ui.renderHudUpdateSection(), /已下载并暂存 v1\.2\.0 全量包/);
+    assert.doesNotMatch(ui.renderHudUpdateSection(), /hud-update-apply/);
+  };
+  checkStaged();
+  await ui.checkHudUpdate();
+  assert.equal(ui.readHudUpdateCache().status, "available");
+  ui.onExternalHudUpdateState({ detail: { ...event.detail, source: "renderer" } });
+  checkStaged();
+  await ui.applyHudUpdate("1.3.0");
+  assert.equal(ui.state.hudUpdateStatus, "error");
+  assert.equal(toast.classList.contains("is-error"), true);
+  ui.destroy();
+});
+
 test("reload-before-RPC-return still emits confirmed recovered/updated completion to new drawer and clears cache", async () => {
   const rendererSrc = fs.readFileSync(path.join(__dirname, "../src/renderer-ui.js"), "utf8");
   const sliceBetween = (start, end) => {

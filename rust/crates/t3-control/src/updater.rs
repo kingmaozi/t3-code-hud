@@ -1697,6 +1697,7 @@ mod tests {
 
     fn seed_installed_plugin(plugin_dir: &Path, version: &str) -> T3Result<()> {
         fs::create_dir_all(plugin_dir.join("run"))?;
+        fs::write(plugin_dir.join("config.json"), br#"{"updateFeedUrl":""}"#)?;
         fs::write(plugin_dir.join("hud-release.cjs"), "module.exports = {};\n")?;
         fs::write(plugin_dir.join("hub-bridge.cjs"), "// bridge v1\n")?;
         fs::write(
@@ -1886,6 +1887,24 @@ mod tests {
         assert!(check_rec.ok);
         assert_eq!(check_rec.status, Some(UpdateCheckStatus::Recoverable));
         assert_eq!(check_rec.current_version.as_deref(), Some("1.0.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn installer_defaults_preserve_existing_auto_update_choices() -> T3Result<()> {
+        let dir = TempDir::new("install-config")?;
+        let patch = serde_json::Map::from_iter([("defaultLang".into(), Value::from("en"))]);
+        let config = dir.0.join("config.json");
+        crate::update_hud_config_patch(&dir.0, &patch)?;
+        assert_eq!(crate::read_plugin_config(&dir.0)?["autoHotUpdate"], true);
+        for value in [Value::Bool(false), Value::Null, Value::from("true")] {
+            let existing = serde_json::json!({"autoHotUpdate":value, "other":42});
+            fs::write(&config, existing.to_string())?;
+            crate::update_hud_config_patch(&dir.0, &patch)?;
+            let saved = crate::read_plugin_config(&dir.0)?;
+            assert_eq!(saved["autoHotUpdate"], value);
+            assert_eq!(saved["other"], 42);
+        }
         Ok(())
     }
 

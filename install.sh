@@ -1648,13 +1648,17 @@ if [[ -n "$JS_RUNNER" && -x "$JS_RUNNER" ]]; then
   T3_HUB_RUST_BIN="$RUST_BIN_SOURCE" run_js_runner -e '
     const path = require("node:path");
     const [cfgFile, defLang, explicitLang] = process.argv.slice(1);
-    const { updateHudLanguage } = require(path.resolve(path.dirname(cfgFile), "hud-config.cjs"));
+    const { updateHudConfig, updateHudLanguage } = require(path.resolve(path.dirname(cfgFile), "hud-config.cjs"));
     const patch = { defaultLang: defLang };
     if (explicitLang === "zh" || explicitLang === "en") {
       patch.userLang = explicitLang;
       patch.langUpdatedAt = Date.now();
     }
-    updateHudLanguage(cfgFile, patch);
+    const saved = updateHudLanguage(cfgFile, patch);
+    // Native config set seeds the default under flock. Only use the JS writer for the offline fallback.
+    if (!Object.hasOwn(saved?.config ?? {}, "autoHotUpdate")) {
+      updateHudConfig(cfgFile, current => Object.hasOwn(current, "autoHotUpdate") ? current : { ...current, autoHotUpdate: true });
+    }
     const pluginDir = path.dirname(cfgFile);
     try {
       const { reconcileTelemetryOptOut } = require(path.resolve(pluginDir, "hud-runtime.cjs"));
@@ -1665,9 +1669,9 @@ if [[ -n "$JS_RUNNER" && -x "$JS_RUNNER" ]]; then
   ' "$CONFIG_FILE" "$INSTALL_LANG" "$LANG_ARG"
 elif [[ ! -f "$CONFIG_FILE" ]]; then
   if [[ "$LANG_ARG" == "zh" || "$LANG_ARG" == "en" ]]; then
-    printf '{"defaultLang":"%s","userLang":"%s","langUpdatedAt":%s000}\n' "$INSTALL_LANG" "$LANG_ARG" "$(date +%s)" > "$CONFIG_FILE"
+    printf '{"defaultLang":"%s","userLang":"%s","langUpdatedAt":%s000,"autoHotUpdate":true}\n' "$INSTALL_LANG" "$LANG_ARG" "$(date +%s)" > "$CONFIG_FILE"
   else
-    printf '{"defaultLang":"%s"}\n' "$INSTALL_LANG" > "$CONFIG_FILE"
+    printf '{"defaultLang":"%s","autoHotUpdate":true}\n' "$INSTALL_LANG" > "$CONFIG_FILE"
   fi
   chmod 0600 "$CONFIG_FILE" 2>/dev/null || true
 fi

@@ -15,6 +15,9 @@ use std::io::Read;
 use std::path::{Component, Path};
 use std::time::Duration;
 
+const DEFAULT_UPDATE_FEED_URL: &str = "https://dl.bri-king.com/t3-hub";
+const DEFAULT_UPDATE_CHANNEL: &str = "stable";
+const DEFAULT_UPDATE_PUBLIC_KEY: &str = "6qHOlWJ95/VnHfq0YacY5ZvvxQwAqGGZfusJ+6Lowyo=";
 const MANIFEST_LIMIT: usize = 256 * 1024;
 const ARCHIVE_LIMIT: usize = 64 * 1024 * 1024;
 const EXPANDED_LIMIT: u64 = 256 * 1024 * 1024;
@@ -120,9 +123,8 @@ impl Feed {
     pub(super) fn read(plugin_dir: &Path) -> Result<Option<Self>> {
         let mut config = crate::read_plugin_config(plugin_dir).map_err(invalid)?;
         for (field, var) in CONFIG_FIELDS {
-            // The feed URL is first. Irrelevant channel/key/host overrides must
-            // never make an unconfigured GitHub client depend on R2 settings.
-            if field != "updateFeedUrl" && config.get("updateFeedUrl").is_none_or(|v| v == "") {
+            // Resolve the URL first so an explicit GitHub opt-out ignores R2 overrides.
+            if field != "updateFeedUrl" && config.get("updateFeedUrl").is_some_and(|v| v == "") {
                 return Ok(None);
             }
             if let Some(raw) = std::env::var_os(var) {
@@ -147,10 +149,10 @@ impl Feed {
     }
 
     fn parse(config: &Map<String, Value>) -> Result<Option<Self>> {
-        let Some(base) = config.get("updateFeedUrl") else {
-            return Ok(None);
+        let (base, default_key) = match config.get("updateFeedUrl") {
+            None => (DEFAULT_UPDATE_FEED_URL, Some(DEFAULT_UPDATE_PUBLIC_KEY)),
+            Some(value) => (value.as_str().ok_or_else(UpdateFailure::invalid)?, None),
         };
-        let base = base.as_str().ok_or_else(UpdateFailure::invalid)?;
         if base.is_empty() {
             return Ok(None);
         }
@@ -168,12 +170,13 @@ impl Feed {
             channel: config
                 .get("updateChannel")
                 .and_then(Value::as_str)
-                .unwrap_or("stable")
+                .unwrap_or(DEFAULT_UPDATE_CHANNEL)
                 .to_owned(),
             key: public_key(
                 config
                     .get("updatePublicKey")
                     .and_then(Value::as_str)
+                    .or(default_key)
                     .ok_or_else(UpdateFailure::invalid)?,
             )?,
             hosts,
@@ -613,8 +616,53 @@ mod tests {
     }
 
     #[test]
+    fn default_feed_pins_the_official_key_only_for_an_implicit_url() -> T3Result<()> {
+        let f = Fixture::new()?;
+        fs::remove_file(f.plugin.join("config.json"))?;
+        let feed = Feed::read(&f.plugin)?.ok_or_else(UpdateFailure::invalid)?;
+        assert_eq!(feed.base, "https://dl.bri-king.com/t3-hub");
+        assert_eq!(feed.channel, "stable");
+        assert_eq!(feed.hosts, ["dl.bri-king.com"]);
+        assert_eq!(
+            STANDARD.encode(feed.key.to_bytes()),
+            "6qHOlWJ95/VnHfq0YacY5ZvvxQwAqGGZfusJ+6Lowyo="
+        );
+
+        let parse =
+            |value: Value| Feed::parse(value.as_object().ok_or_else(UpdateFailure::invalid)?);
+        assert_eq!(parse(json!({}))?, Some(feed));
+        assert_eq!(parse(json!({"updateFeedUrl":""}))?, None);
+        let custom = parse(json!({
+            "updateChannel":"beta", "updateAllowedHosts":["cdn.example.com"],
+            "updatePublicKey":STANDARD.encode(f.key.verifying_key().to_bytes())
+        }))?
+        .ok_or_else(UpdateFailure::invalid)?;
+        assert_eq!(custom.channel, "beta");
+        assert_eq!(custom.hosts, ["dl.bri-king.com", "cdn.example.com"]);
+        assert_eq!(custom.key, f.key.verifying_key());
+        for invalid_config in [
+            json!({"updateFeedUrl":"https://third-party.example.com"}),
+            json!({"updateFeedUrl":DEFAULT_UPDATE_FEED_URL}),
+            json!({"updateFeedUrl":null}),
+            json!({"updatePublicKey":"invalid"}),
+            json!({"updateChannel":"nightly"}),
+            json!({"updateAllowedHosts":["*"]}),
+        ] {
+            assert_eq!(
+                parse(invalid_config).err().map(|e| e.code),
+                Some(UpdateErrorCode::UpdateInvalid)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn environment_overrides_file_without_mutating_process_state() -> T3Result<()> {
         if let Some(path) = std::env::var_os("T3_TEST_R2_ENV_DIR") {
+            if std::env::var("T3_HUB_UPDATE_FEED_URL").as_deref() == Ok("") {
+                assert_eq!(Feed::read(Path::new(&path))?, None);
+                return Ok(());
+            }
             let feed = Feed::read(Path::new(&path))?.ok_or_else(UpdateFailure::invalid)?;
             assert_eq!(feed.channel, "beta");
             assert_eq!(feed.base, "https://env.example.com");
@@ -629,9 +677,17 @@ mod tests {
             f.plugin.join("config.json"),
             r#"{"updateFeedUrl":"http://invalid","updatePublicKey":"invalid"}"#,
         )?;
-        let child = Command::new(std::env::current_exe()?)
-            .arg("environment_overrides_file_without_mutating_process_state")
+        let mut cmd = Command::new(std::env::current_exe()?);
+        cmd.arg("environment_overrides_file_without_mutating_process_state")
             .env("T3_TEST_R2_ENV_DIR", &f.plugin)
+            .env("T3_HUB_UPDATE_FEED_URL", "")
+            .env("T3_HUB_UPDATE_ALLOWED_HOSTS", "[invalid");
+        let opt_out = cmd.output()?;
+        assert!(
+            opt_out.status.success()
+                && String::from_utf8_lossy(&opt_out.stdout).contains("1 passed")
+        );
+        let child = cmd
             .env("T3_HUB_UPDATE_FEED_URL", "https://env.example.com")
             .env("T3_HUB_UPDATE_CHANNEL", "beta")
             .env(

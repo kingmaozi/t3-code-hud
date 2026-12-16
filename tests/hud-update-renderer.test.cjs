@@ -17,7 +17,8 @@ function sourceBetween(start, end) {
 
 function createFooter(rpc, lang = "zh") {
   const document = { activeElement: null };
-  const window = { __t3HubRpc: rpc, __t3HudReleaseVersion: "1.0.9" };
+  const events = [];
+  const window = { __t3HubRpc: rpc, __t3HudReleaseVersion: "1.0.9", dispatchEvent: event => events.push(event) };
   const controls = {};
   const makeButton = action => ({
     hidden: action === "apply",
@@ -49,6 +50,7 @@ function createFooter(rpc, lang = "zh") {
   };
   const sandbox = {
     document, window, popover, hudLang: lang,
+    CustomEvent: class { constructor(type, { detail }) { this.type = type; this.detail = detail; } },
     latestStats: null, disposed: false, currentPopoverMode: "stats", hudUpdateState: {},
     langSwitchLabel: () => "EN",
     computeQuotaAndContext: () => ({ currentWindows: [], otherWindows: [] }),
@@ -62,6 +64,8 @@ function createFooter(rpc, lang = "zh") {
   );
   return {
     controls,
+    events,
+    receive: sandbox.onExternalHudUpdateState,
     window,
     popover,
     render: sandbox.renderStatsPopover,
@@ -123,6 +127,57 @@ test("checking and applying require separate clicks and ignore repeat activation
   assert.equal(footer.controls.status.textContent, "已更新至 v1.0.10");
   assert.equal(footer.controls.apply.hidden, true);
   assert.equal(footer.window.__t3HudReleaseVersion, "1.0.9", "only the injected renderer controls its version label");
+});
+
+test("staging a full package broadcasts the pending version without claiming it is installed", async () => {
+  for (const [locale, message] of [
+    ["zh", /已下载并暂存 v1\.0\.10 全量包，将在 T3 空闲时自动升级，无需手动操作。/],
+    ["en", /full v1\.0\.10 package.*staged.*automatically when T3 is idle/],
+  ]) {
+    const calls = [];
+    const footer = createFooter(async action => {
+      calls.push(action);
+      return action === "hub:update:check"
+        ? { ok: true, status: "available", availableVersion: "1.0.10" }
+        : { ok: true, status: "staged", stagedVersion: "1.0.10" };
+    }, locale);
+    footer.render();
+    await footer.click("check");
+    await footer.click("apply");
+    footer.render();
+    assert.match(footer.controls.status.textContent, message);
+    assert.equal(footer.controls.apply.hidden, true);
+    const event = footer.events.at(-1);
+    assert.equal(event.type, "t3-hud-update-state");
+    assert.equal(event.detail.source, "renderer");
+    assert.equal(event.detail.status, "staged");
+    assert.equal(event.detail.currentVersion, "1.0.9");
+    assert.equal(event.detail.availableVersion, "1.0.10");
+    assert.equal(event.detail.errorCode, "");
+    assert.equal(event.detail.failedAction, "");
+    await footer.click("apply");
+    assert.deepEqual(calls, ["hub:update:check", "hub:update:apply"]);
+
+    const peer = createFooter(() => assert.fail("sync must not send an RPC"), locale);
+    peer.render();
+    peer.receive({ detail: { ...event.detail, source: "drawer", status: "available" } });
+    assert.equal(peer.controls.apply.hidden, false);
+    peer.receive({ detail: { ...event.detail, source: "drawer" } });
+    assert.match(peer.controls.status.textContent, message);
+    assert.equal(peer.controls.apply.hidden, true);
+    assert.equal(peer.events.length, 0);
+  }
+});
+
+test("staging the wrong version remains unconfirmed", async () => {
+  const footer = createFooter(async action => action === "hub:update:check"
+    ? { ok: true, status: "available", availableVersion: "1.0.10" }
+    : { ok: true, status: "staged", stagedVersion: "1.0.11" }, "en");
+  footer.render();
+  await footer.click("check");
+  await footer.click("apply");
+  assert.match(footer.controls.status.textContent, /Update result unconfirmed/);
+  assert.equal(footer.events.at(-1).detail.status, "error");
 });
 
 test("current, unsupported and unknown install results do not leave an active update button", async () => {

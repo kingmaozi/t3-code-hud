@@ -411,6 +411,7 @@ fn router_update_apply_fails_closed_with_hud_unavailable_and_zero_writes() -> T3
     let journal_path = run_dir.join("hud-update-pending.json");
     let release_before = r#"{"version":"1.0.0"}"#;
     let journal_before = r#"{"version":"1.0.1","backup":"b1","files":{}}"#;
+    fs::write(plugin_dir.join("config.json"), br#"{"updateFeedUrl":""}"#)?;
     fs::write(&release_path, release_before)?;
     fs::write(&journal_path, journal_before)?;
 
@@ -678,6 +679,7 @@ fn manual_apply_restores_valid_journal_before_unavailable_runtime() -> T3Result<
     fs::create_dir_all(&backup)?;
     fs::create_dir_all(plugin.join("run"))?;
     let journal = plugin.join("run/hud-update-pending.json");
+    fs::write(plugin.join("config.json"), br#"{"updateFeedUrl":""}"#)?;
     let before = br#"{"version":"1.0.0"}"#;
     fs::write(backup.join("hud-release.json"), before)?;
     fs::write(plugin.join("hud-release.json"), "interrupted")?;

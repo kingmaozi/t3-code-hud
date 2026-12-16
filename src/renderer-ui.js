@@ -1825,6 +1825,7 @@
       hudUpdateApply: "更新至 {version}",
       hudUpdateApplying: "正在安装更新…",
       hudUpdateDone: "已更新至 {version}",
+      hudUpdateStaged: "已下载并暂存 {version} 全量包，将在 T3 空闲时自动升级，无需手动操作。",
       hudUpdateInterrupted: "上次更新中断。",
       hudUpdateRecover: "恢复上次更新",
       hudUpdateRecovering: "正在恢复更新…",
@@ -1942,6 +1943,7 @@
       hudUpdateApply: "Update to {version}",
       hudUpdateApplying: "Installing update…",
       hudUpdateDone: "Updated to {version}",
+      hudUpdateStaged: "The full {version} package is downloaded and staged. It will install automatically when T3 is idle. No action is needed.",
       hudUpdateInterrupted: "The previous update was interrupted.",
       hudUpdateRecover: "Recover interrupted update",
       hudUpdateRecovering: "Recovering update…",
@@ -7206,7 +7208,7 @@
     const apply = popover.querySelector('[data-t3-hud-update="apply"]');
     const status = popover.querySelector("[data-t3-hud-update-status]");
     const releases = popover.querySelector("[data-t3-hud-update-release]");
-    const { busy, availableVersion, installedVersion, recoverable, message } = hudUpdateState;
+    const { busy, availableVersion, installedVersion, stagedVersion, recoverable, message } = hudUpdateState;
     check.setAttribute("aria-disabled", String(Boolean(busy)));
     apply?.setAttribute("aria-disabled", String(Boolean(busy)));
     if (!availableVersion && document.activeElement === apply && popover.classList.contains("visible")) {
@@ -7218,7 +7220,7 @@
       apply.textContent = availableVersion ? t(applyLabel).replace("{version}", `v${availableVersion}`) : "";
     }
     if (status) {
-      status.textContent = message ? t(message).replace("{version}", `v${installedVersion || ""}`) : "";
+      status.textContent = message ? t(message).replace("{version}", `v${stagedVersion || installedVersion || ""}`) : "";
     }
     if (releases) {
       releases.hidden = message !== "hudUpdateUnsupported";
@@ -7226,6 +7228,9 @@
   }
   function hudUpdateResult(result, expectedVersion, recovering) {
     if (result?.ok === true) {
+      if (expectedVersion && result.status === "staged" && result.stagedVersion === expectedVersion) {
+        return { message: "hudUpdateStaged", stagedVersion: expectedVersion };
+      }
       if (expectedVersion && result.currentVersion === expectedVersion) {
         if (result.status === "updated") return { message: "hudUpdateDone", installedVersion: expectedVersion };
         if (result.status === "current") return { message: recovering ? "hudUpdateRecovered" : "hudUpdateCurrent" };
@@ -7291,6 +7296,8 @@
       hudUpdateState = { message: "hudUpdateAvailable", availableVersion: detail.availableVersion, recoverable: false };
     } else if (status === "recoverable" && semverOk) {
       hudUpdateState = { message: "hudUpdateInterrupted", availableVersion: detail.availableVersion, recoverable: true };
+    } else if (status === "staged" && semverOk) {
+      hudUpdateState = { message: "hudUpdateStaged", stagedVersion: detail.availableVersion };
     } else if (status === "updated") {
       hudUpdateState = { message: "hudUpdateDone", installedVersion: typeof detail.currentVersion === "string" ? detail.currentVersion : "" };
     } else if (status === "recovered") {
@@ -7358,8 +7365,9 @@
     else if (next.message === "hudUpdateAvailable") broadcastStatus = "available";
     else if (next.message === "hudUpdateInterrupted") broadcastStatus = "recoverable";
     else if (next.message === "hudUpdateDone") broadcastStatus = "updated";
+    else if (next.message === "hudUpdateStaged") broadcastStatus = "staged";
     else if (next.message === "hudUpdateRecovered") broadcastStatus = "recovered";
-    const confirmedCompletion = apply && (broadcastStatus === "updated" || broadcastStatus === "recovered");
+    const confirmedCompletion = apply && (broadcastStatus === "updated" || broadcastStatus === "recovered" || broadcastStatus === "staged");
     if (disposed && !confirmedCompletion) return;
     if (!disposed) {
       hudUpdateState = next;
@@ -7370,10 +7378,10 @@
       busyKind: "",
       status: broadcastStatus,
       currentVersion: rawResult?.currentVersion || next.installedVersion || window.__t3HudReleaseVersion || "",
-      availableVersion: next.availableVersion || (broadcastStatus === "unsupported" && typeof rawResult?.availableVersion === "string" ? rawResult.availableVersion : ""),
+      availableVersion: next.stagedVersion || next.availableVersion || (broadcastStatus === "unsupported" && typeof rawResult?.availableVersion === "string" ? rawResult.availableVersion : ""),
       releaseUrl: typeof rawResult?.releaseUrl === "string" ? rawResult.releaseUrl : "",
       errorCode: rawResult?.ok === false && typeof rawResult.code === "string" ? rawResult.code : "",
-      failedAction: apply ? "apply" : "check"
+      failedAction: broadcastStatus === "error" ? apply ? "apply" : "check" : ""
     });
   }
   function renderStatsPopover() {

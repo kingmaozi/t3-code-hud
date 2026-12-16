@@ -214,12 +214,14 @@ export interface HudUpdateState {
   busy?: boolean;
   availableVersion?: string | null;
   installedVersion?: string;
+  stagedVersion?: string;
   recoverable?: boolean;
   message?: string;
 }
 
 export interface HudUpdateRpcResult extends Partial<HudUpdateCheckResponse> {
   ok: boolean;
+  stagedVersion?: string;
 }
 
 export interface FallbackCwdInfo {

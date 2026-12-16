@@ -87,6 +87,7 @@ export interface HudUpdateApplyResponse {
   readonly ok?: boolean;
   readonly status?: string;
   readonly currentVersion?: string;
+  readonly stagedVersion?: string;
   readonly code?: string;
   readonly error?: string;
 }

@@ -148,10 +148,20 @@ export function createHudUpdater(rt: DrawerRuntime, deps: HudUpdaterDeps): HudUp
     return c.ok === false && elapsed < HUD_UPDATE_BG_FAIL_BACKOFF_MS ? c : null;
   }
 
+  function setStagedVersion(version: string): void {
+    clearHudUpdateCache();
+    state.hudUpdateStatus = "staged";
+    state.hudUpdateAvailableVersion = version;
+    state.hudUpdateReleaseUrl = "";
+    state.hudUpdateErrorCode = "";
+    state.hudUpdateFailedAction = "";
+  }
+
   function onExternalHudUpdateState(event: Event): void {
     if (rt.disposed) return;
     const d = (event as CustomEvent<Record<string, unknown>>)?.detail;
     if (!d || typeof d !== "object" || d.source === "drawer") return;
+    if (d.status === "staged" && (typeof d.availableVersion !== "string" || !HUD_UPDATE_STABLE_RE.test(d.availableVersion))) return;
     state.hudUpdateBusy = d.busy === true;
     state.hudUpdateBusyKind = state.hudUpdateBusy ? String(d.busyKind || "") : "";
     if (typeof d.currentVersion === "string" && d.currentVersion.trim()) state.hudUpdateVersion = d.currentVersion.trim();
@@ -162,7 +172,9 @@ export function createHudUpdater(rt: DrawerRuntime, deps: HudUpdaterDeps): HudUp
       state.hudUpdateErrorCode = typeof d.errorCode === "string" ? d.errorCode : "";
       state.hudUpdateFailedAction = typeof d.failedAction === "string" ? d.failedAction : "";
       state.hudUpdateCheckedAt = Date.now();
-      if (d.status === "updated" || d.status === "recovered") {
+      if (d.status === "staged") {
+        setStagedVersion(state.hudUpdateAvailableVersion);
+      } else if (d.status === "updated" || d.status === "recovered") {
         state.hudUpdateAvailableVersion = "";
         state.hudUpdateReleaseUrl = "";
         clearHudUpdateCache();
@@ -247,6 +259,7 @@ export function createHudUpdater(rt: DrawerRuntime, deps: HudUpdaterDeps): HudUp
       recoverable: tr("检测到上次中断的更新，可一键恢复到先前版本。", "An interrupted update was detected and can be recovered safely."),
       unsupported: tr(`发现新版本${av ? ` v${av}` : ""}，但该版本暂无热更包；可通过下方命令或 GitHub Release 手动升级。`, `New version${av ? ` v${av}` : ""} has no hot-update package; upgrade via the CLI command or GitHub Releases below.`),
       current: tr("当前已是最新版本。", "You are on the latest version."),
+      staged: tr(`已下载并暂存 v${av} 全量包，将在 T3 空闲时自动升级，无需手动操作。`, `The full v${av} package is downloaded and staged. It will install automatically when T3 is idle. No action is needed.`),
       updated: tr(`已热更新至${ver ? ` v${ver}` : "最新版本"}，无需重启 T3。`, `Hot-updated to${ver ? ` v${ver}` : " the latest version"} without restarting T3.`),
       recovered: tr("已恢复上次中断的更新。", "The interrupted update was recovered."),
       error: errTexts[state.hudUpdateErrorCode] || (state.hudUpdateFailedAction === "apply" ? tr("热更新未完成，原有文件已保留。", "Hot update did not complete; previous files were kept.") : tr("检查更新失败，请稍后重试。", "Could not check for updates. Please try again later.")),
@@ -461,19 +474,20 @@ export function createHudUpdater(rt: DrawerRuntime, deps: HudUpdaterDeps): HudUp
     } catch {
       res = { ok: false, code: "UPDATE_UNAVAILABLE" };
     }
+    const staged = res?.ok === true && res.status === "staged" && res.stagedVersion === expectedVersion;
     const confirmed = Boolean(res?.ok === true && res.currentVersion === expectedVersion && (res.status === "updated" || res.status === "current"));
     if (rt.disposed) {
-      if (confirmed) {
+      if (confirmed || staged) {
         clearHudUpdateCache();
-        const st = res?.status === "updated" ? "updated" : recovering ? "recovered" : "current";
-        if (st === "updated" || st === "recovered") {
+        const st = staged ? "staged" : res?.status === "updated" ? "updated" : recovering ? "recovered" : "current";
+        if (st !== "current") {
           emitHudUpdateState({
             source: "drawer-disposed",
             status: st,
             busy: false,
             busyKind: "",
-            currentVersion: expectedVersion,
-            availableVersion: "",
+            currentVersion: staged ? currentHudVersion() : expectedVersion,
+            availableVersion: staged ? expectedVersion : "",
             releaseUrl: "",
             errorCode: "",
             failedAction: "",
@@ -484,7 +498,10 @@ export function createHudUpdater(rt: DrawerRuntime, deps: HudUpdaterDeps): HudUp
     }
     state.hudUpdateBusy = false;
     state.hudUpdateBusyKind = "";
-    if (confirmed) {
+    if (staged) {
+      setStagedVersion(expectedVersion);
+      if (!silent) toast(hudUpdateStatusText());
+    } else if (confirmed) {
       clearHudUpdateCache();
       state.hudUpdateVersion = expectedVersion;
       state.hudUpdateAvailableVersion = "";
