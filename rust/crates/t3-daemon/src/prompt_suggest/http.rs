@@ -7,12 +7,20 @@ use std::time::{Duration, Instant};
 const MAX: usize = 512 * 1024;
 const BAD: &str = "INVALID_RESPONSE";
 
-pub(super) fn address(url: &str) -> Result<SocketAddr> {
+pub(super) fn address(url: &str) -> Result<(SocketAddr, &str)> {
     const INVALID: &str = "INVALID_BASE_URL";
-    let authority = url
-        .strip_prefix("http://")
-        .ok_or(INVALID)?
-        .trim_end_matches('/');
+    let base = url.strip_prefix("http://").ok_or(INVALID)?;
+    let (authority, prefix) = base.split_at(base.find('/').unwrap_or(base.len()));
+    if prefix.len() > 2048
+        || prefix.contains("..")
+        || prefix.contains("//")
+        || !prefix
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/-._~".contains(&c))
+    {
+        return Err(INVALID);
+    }
+    let prefix = prefix.trim_end_matches('/');
     let (host, port) = if authority.ends_with(']') || !authority.contains(':') {
         (authority, 80)
     } else {
@@ -26,8 +34,8 @@ pub(super) fn address(url: &str) -> Result<SocketAddr> {
         return Err(INVALID);
     }
     match host {
-        "127.0.0.1" | "localhost" => Ok(([127, 0, 0, 1], port).into()),
-        "[::1]" => Ok((std::net::Ipv6Addr::LOCALHOST, port).into()),
+        "127.0.0.1" | "localhost" => Ok((([127, 0, 0, 1], port).into(), prefix)),
+        "[::1]" => Ok(((std::net::Ipv6Addr::LOCALHOST, port).into(), prefix)),
         _ => Err(INVALID),
     }
 }
@@ -55,8 +63,34 @@ impl Read for TimedStream {
     }
 }
 
-pub(super) fn post(url: &str, token: &str, key: &str, body: &Value) -> Result<Value> {
-    let addr = address(url)?;
+pub(super) fn get(
+    url: &str,
+    suffix: &str,
+    token: &str,
+    key: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    request(url, suffix, token, key, None, timeout)
+}
+
+pub(super) fn post(url: &str, suffix: &str, token: &str, key: &str, body: &Value) -> Result<Value> {
+    request(url, suffix, token, key, Some(body), Duration::from_secs(12))
+}
+
+fn request(
+    url: &str,
+    suffix: &str,
+    token: &str,
+    key: &str,
+    body: Option<&Value>,
+    timeout: Duration,
+) -> Result<Value> {
+    let (addr, prefix) = address(url)?;
+    let (method, connect_timeout) = match (body, suffix) {
+        (None, "/v1/models" | "/api/tags") => ("GET", Duration::from_millis(800)),
+        (Some(_), "/v1/messages" | "/api/chat") => ("POST", Duration::from_secs(2)),
+        _ => return Err("INVALID_PATH"),
+    };
     let auth = if !token.is_empty() {
         format!("Authorization: Bearer {token}")
     } else if !key.is_empty() {
@@ -68,16 +102,21 @@ pub(super) fn post(url: &str, token: &str, key: &str, body: &Value) -> Result<Va
         return Err("INVALID_GATEWAY_SETTINGS");
     }
     let mut request = format!(
-        "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nanthropic-version: 2023-06-01\r\nConnection: close\r\n"
+        "{method} {prefix}{suffix} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\n"
     );
+    if suffix.starts_with("/v1/") {
+        request.push_str("anthropic-version: 2023-06-01\r\n");
+    }
     if !auth.is_empty() {
         request.push_str(&auth);
         request.push_str("\r\n");
     }
-    let json = body.to_string();
+    let json = body.map(Value::to_string).unwrap_or_default();
     request.push_str(&format!("Content-Length: {}\r\n\r\n{json}", json.len()));
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(io_error)?;
-    let mut stream = TimedStream(stream, Instant::now() + Duration::from_secs(12));
+    let deadline = Instant::now() + timeout;
+    let stream =
+        TcpStream::connect_timeout(&addr, connect_timeout.min(timeout)).map_err(io_error)?;
+    let mut stream = TimedStream(stream, deadline);
     let mut bytes = request.as_bytes();
     while !bytes.is_empty() {
         stream

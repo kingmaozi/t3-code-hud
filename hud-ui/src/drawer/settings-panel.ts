@@ -11,17 +11,16 @@ import type {
   DrawerProviderResourceItem,
   DrawerRuntime,
   HubPluginMutationResponse,
+  PromptConfig,
+  PromptOption,
+  PromptSettings,
   ProviderResourceKind,
   ProviderResourceToggleResponse,
 } from "./types";
 
-interface PromptSettings {
-  config: { enabled: boolean; model: string };
-  presets: { id: string; labelZh: string; labelEn: string }[];
-}
-
 export interface SettingsPanelModule extends HudUpdaterModule {
-  updatePromptSettings: (model?: string) => Promise<void>;
+  loadPromptSettings: () => Promise<void>;
+  updatePromptSettings: (field: keyof PromptConfig | "recover", value?: string) => Promise<void>;
   resolveSettingsTab: (tab?: string | null) => string;
   setHubSettingsOpen: (open: boolean, tab?: string | null) => void;
   activateSettingsTab: (tab: string) => void;
@@ -53,15 +52,27 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
   let promptBusy = false;
   let promptError = false;
 
+  const thinkingOptions: PromptOption[] = [
+    { id: "auto", labelZh: "自动", labelEn: "Auto" },
+    { id: "on", labelZh: "开启（更准）", labelEn: "On (More accurate)" },
+    { id: "off", labelZh: "关闭（更快）", labelEn: "Off (Faster)" },
+  ];
+
+  async function readPromptSettings(source?: PromptConfig["source"]): Promise<PromptSettings> {
+    const data = await request<PromptSettings>("promptSuggestion:config:get", source ? { source } : {});
+    if (typeof data.config?.enabled !== "boolean" || !Array.isArray(data.sources) || !Array.isArray(data.models) ||
+        !data.sources.some(p => p.id === (source ?? data.config.source)) ||
+        !data.models.some(p => p.id === "auto") || (!source && !data.models.some(p => p.id === data.config.model))) throw new Error();
+    return data;
+  }
+
   async function loadPromptSettings(): Promise<void> {
     if (rt.disposed || promptBusy) return;
     promptBusy = true;
     promptError = false;
+    if (state.hubSettingsOpen) renderHubSettingsPanel();
     try {
-      const data = await request<PromptSettings>("promptSuggestion:config:get", {});
-      if (typeof data.config?.enabled !== "boolean" || !Array.isArray(data.presets) ||
-          !data.presets.some(p => p.id === data.config.model)) throw new Error();
-      prompt = data;
+      prompt = await readPromptSettings();
     } catch {
       promptError = true;
     } finally {
@@ -70,18 +81,33 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
     }
   }
 
-  async function updatePromptSettings(model?: string): Promise<void> {
-    if (rt.disposed || !prompt || promptBusy || promptError) return;
-    if (model !== undefined && !prompt.presets.some(p => p.id === model)) return;
-    const next = model === undefined ? { ...prompt.config, enabled: !prompt.config.enabled } : { ...prompt.config, model };
+  async function updatePromptSettings(field: keyof PromptConfig | "recover", value?: string): Promise<void> {
+    if (rt.disposed || !prompt || promptBusy) return;
+    const next = { ...prompt.config };
+    if (field === "enabled") next.enabled = !next.enabled;
+    else if (field === "source") {
+      if ((value !== "claude_code" && value !== "ollama") || !prompt.sources.some(p => p.id === value)) return;
+      next.source = value;
+      next.model = "auto";
+    } else if (field === "model") {
+      if (!value || !prompt.models.some(p => p.id === value)) return;
+      next.model = value;
+    } else if (field === "thinking") {
+      if (value !== "auto" && value !== "on" && value !== "off") return;
+      next.thinking = value;
+    } else if (field !== "recover" || !prompt.recovered) return;
     promptBusy = true;
     renderHubSettingsPanel();
     try {
-      const data = await request<PromptSettings>("promptSuggestion:config:set", next);
+      const preview = field === "source" ? await readPromptSettings(next.source) : prompt;
       if (rt.disposed) return;
-      if (data.config?.enabled !== next.enabled || data.config.model !== next.model) throw new Error();
-      prompt.config = data.config;
-      window.dispatchEvent(new CustomEvent("t3-hub-prompt-suggestion-config", { detail: data.config }));
+      const { config } = await request<{ config: PromptConfig }>("promptSuggestion:config:set", next);
+      if (rt.disposed) return;
+      if (config?.enabled !== next.enabled || config.model !== next.model || config.source !== next.source ||
+          config.thinking !== next.thinking) throw new Error();
+      prompt = { ...preview, config, recovered: false };
+      promptError = false;
+      window.dispatchEvent(new CustomEvent("t3-hub-prompt-suggestion-config", { detail: config }));
     } catch {
       if (!rt.disposed) toast(tr("无法保存提示词建议设置", "Could not save prompt settings"), true);
     } finally {
@@ -93,18 +119,34 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
   function renderPromptSettings(): string {
     const title = esc(tr("AGY 建议下一条提示词", "AGY next prompt suggestions"));
     const description = esc(tr(
-      "原生 AGY 支持时自动走原生，未支持时由 t3-hub 侧路预测并在空输入框显示灰字（按 Tab 采纳），绝不额外调用 AGY。",
-      "Uses native AGY suggestions when available. Otherwise t3-hub predicts the next prompt in an empty composer. Press Tab to accept. No extra AGY calls.",
+      "优先使用原生建议。仅在缺少建议时用非 AGY 来源预测，不消耗 AGY 额度。按 Tab 采纳。",
+      "Native suggestions take priority. Fallback predictions use a non-AGY source and no AGY quota. Press Tab to accept.",
     ));
-    const disabled = promptBusy || !prompt || promptError ? "disabled" : "";
-    const options = prompt?.presets.map(p => `<option value="${esc(p.id)}" ${prompt?.config.model === p.id ? "selected" : ""}>${esc(tr(p.labelZh, p.labelEn))}</option>`).join("");
-    const modelLabel = esc(tr("预测模型", "Prediction model"));
+    const disabled = promptBusy || !prompt ? "disabled" : "";
+    const current = prompt?.resolvedModel;
+    const auto = current ? tr(`自动选择（当前：${current}）`, `Auto (Current: ${current})`)
+      : tr("自动选择（未检测到可用本地模型）", "Auto (No local model detected)");
+    const status = promptError ? tr("读取失败，请刷新重试。", "Could not load settings. Refresh to retry.")
+      : prompt?.gatewayReachable === false ? tr("暂时无法连接网关，仍可切换来源或刷新模型。", "Gateway unavailable. Switch sources or refresh the models.") : "";
+    function select(field: "source" | "model" | "thinking", name: string, label: string, options?: PromptOption[], extra = ""): string {
+      const items = options?.map(p => {
+        const text = field === "model" && p.id === "auto" ? auto : tr(p.labelZh, p.labelEn);
+        return `<option value="${esc(p.id)}" ${prompt?.config[field] === p.id ? "selected" : ""}>${esc(text)}</option>`;
+      }).join("");
+      return `<div class="hub-set-row"><label class="hub-set-meta" for="hub-prompt-${field}"><strong>${esc(label)}</strong></label>
+        <div style="display:flex;align-items:center;gap:6px;max-width:76%"><select id="hub-prompt-${field}" class="hub-select" style="min-width:0;width:auto;max-width:100%" name="${name}" ${disabled}>${items || "<option>…</option>"}</select>${extra}</div></div>`;
+    }
+    const refresh = `<button type="button" class="hub-btn" data-action="refresh-prompt-models" ${promptBusy ? "disabled" : ""}>${esc(tr("刷新", "Refresh"))}</button>`;
     return `<section class="hub-set-sec" aria-labelledby="hub-prompt-title">
       <div class="hub-set-sec-title"><span id="hub-prompt-title">${title}</span></div>
-      <div class="hub-set-row"><div class="hub-set-meta"><strong>${esc(tr("空输入框建议", "Empty composer suggestions"))}</strong><small>${description}</small></div>
+      <div class="hub-set-row"><div class="hub-set-meta"><strong>${esc(tr("开启 AGY 主会话建议", "Enable suggestions in AGY main chats"))}</strong><small>${description}</small></div>
       <button type="button" role="switch" class="hub-switch" data-action="toggle-prompt-suggestion" aria-checked="${prompt?.config.enabled ?? true}" ${disabled} aria-label="${title}"><span></span></button></div>
-      <div class="hub-set-row"><label class="hub-set-meta" for="hub-prompt-model"><strong>${modelLabel}</strong></label>
-      <select id="hub-prompt-model" class="hub-select" style="width:auto;max-width:76%" name="promptSuggestionModel" ${disabled}>${promptError ? "<option>" + esc(tr("暂不可用", "Unavailable")) + "</option>" : options || "<option>…</option>"}</select></div>
+      ${select("source", "promptSuggestionSource", tr("预测来源（Agent）", "Prediction source (Agent)"), prompt?.sources)}
+      ${select("model", "promptSuggestionModel", tr("预测模型", "Prediction model"), prompt?.models, refresh)}
+      ${status ? `<div class="hub-set-meta" role="status"><small>${esc(status)}</small></div>` : ""}
+      ${select("thinking", "promptSuggestionThinking", tr("深度思考", "Thinking"), thinkingOptions)}
+      ${prompt?.recovered ? `<div class="hub-set-row"><div class="hub-set-meta"><small>${esc(tr("配置损坏，已显示默认值。保存后恢复预测。", "Invalid settings. Save the defaults to resume predictions."))}</small></div>
+      <button type="button" class="hub-btn" data-action="recover-prompt-settings" ${disabled}>${esc(tr("保存默认值", "Save defaults"))}</button></div>` : ""}
     </section>`;
   }
 
@@ -661,6 +703,7 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
 
   return {
     ...updater,
+    loadPromptSettings,
     updatePromptSettings,
     resolveSettingsTab,
     setHubSettingsOpen,

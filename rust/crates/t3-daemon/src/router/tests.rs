@@ -999,29 +999,79 @@ fn prompt_suggest_router_config_and_disabled_prediction() -> T3Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = TestDir::new("prompt")?;
     let (router, agy) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    fs::create_dir(dir.0.join(".claude"))?;
+    fs::write(
+        dir.0.join(".claude/settings.json"),
+        json!({"env":{"ANTHROPIC_BASE_URL":"https://invalid.invalid"}}).to_string(),
+    )?;
     let get = || router.dispatch("promptSuggestion:config:get", json!({}), false);
     let initial = get();
     assert_eq!(
         initial["config"],
-        json!({"enabled":true,"model":"opencode-go/deepseek-v4.1-flash:max"})
+        json!({"enabled":true,"source":"claude_code","model":"auto","thinking":"auto"})
     );
-    assert_eq!(initial["presets"].as_array().map(Vec::len), Some(5));
+    assert_eq!(initial["sources"].as_array().map(Vec::len), Some(2));
+    assert_eq!(initial["models"][0]["id"], "auto");
+    assert_eq!(initial["recovered"], false);
+    assert_eq!(initial["gatewayReachable"], false);
+    assert_eq!(
+        router.dispatch(
+            "promptSuggestion:config:get",
+            json!({"source":"antigravity"}),
+            false
+        )["code"],
+        "INVALID_SOURCE"
+    );
     for bad in [
+        json!([]),
         json!({"enabled":true,"model":""}),
-        json!({"enabled":true,"model":"antigravity"}),
-        json!({"enabled":"true","model":"omlx/qwen4-35b-un"}),
+        json!({"enabled":true,"source":"antigravity"}),
+        json!({"thinking":"sometimes"}),
+        json!({"model":"bad id"}),
+        json!({"model":"bad\n"}),
+        json!({"model":"a".repeat(161)}),
+        json!({"enabled":"true","model":"local/id"}),
     ] {
         assert_eq!(
             router.dispatch("promptSuggestion:config:set", bad, false)["ok"],
             false
         );
     }
-    let update = json!({"enabled":false,"model":"omlx/qwen4-35b-un"});
+    let file = dir.0.join("hub/prompt-suggestion.json");
+    fs::write(&file, r#"{"enabled":false,"model":" old/model:max "}"#)?;
+    let migrated = get();
+    assert_eq!(
+        migrated["config"],
+        json!({"enabled":false,"source":"claude_code","model":"old/model:max","thinking":"auto"})
+    );
+    assert_eq!(migrated["recovered"], false);
+    assert_eq!(migrated["models"][1]["id"], "old/model:max");
+    for broken in [
+        "{",
+        "[]",
+        r#"{"source":"antigravity"}"#,
+        r#"{"thinking":1}"#,
+        r#"{"model":"bad id"}"#,
+    ] {
+        fs::write(&file, broken)?;
+        let recovered = get();
+        assert_eq!(recovered["ok"], true);
+        assert_eq!(recovered["recovered"], true);
+        assert_eq!(recovered["config"], initial["config"]);
+        assert_eq!(fs::read_to_string(&file)?, broken);
+        assert_eq!(
+            router.dispatch("promptSuggestion:predict", json!({}), false)["ok"],
+            false
+        );
+    }
+    let update =
+        json!({"enabled":false,"source":"claude_code","model":"offline/id","thinking":"off"});
     assert_eq!(
         router.dispatch("promptSuggestion:config:set", update.clone(), false)["config"],
         update
     );
     assert_eq!(get()["config"], update);
+    assert_eq!(get()["recovered"], false);
     assert_eq!(
         fs::metadata(dir.0.join("hub/prompt-suggestion.json"))?
             .permissions()
@@ -1032,6 +1082,97 @@ fn prompt_suggest_router_config_and_disabled_prediction() -> T3Result<()> {
     assert_eq!(
         router.dispatch("promptSuggestion:predict", json!({}), false)["reason"],
         "disabled"
+    );
+    assert_eq!(agy.spawn_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn prompt_suggest_claude_declarations_and_preview()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+    let dir = TestDir::new("prompt-discovery")?;
+    let (router, agy) = make_test_router(&dir.0, &dir.0.join("builtin"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/prefix", listener.local_addr()?);
+    let server = thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        let mut reader = BufReader::new(&stream).lines();
+        assert_eq!(
+            reader.next().transpose()?.as_deref(),
+            Some("GET /prefix/v1/models HTTP/1.1")
+        );
+        for line in reader {
+            if line?.is_empty() {
+                break;
+            }
+        }
+        let reply = json!({"data":[{"id":"primary"},{"id":"remote-flash"},{"id":"remote-flash"}]})
+            .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+            reply.len()
+        )
+    });
+    fs::create_dir(dir.0.join(".claude"))?;
+    fs::create_dir_all(dir.0.join(".t3/userdata"))?;
+    fs::write(
+        dir.0.join(".t3/userdata/settings.json"),
+        json!({"textGenerationModelSelection":{"instanceId":"claudeAgent","model":"selected"}})
+            .to_string(),
+    )?;
+    let file = dir.0.join(".claude/settings.json");
+    fs::write(&file,json!({"env":{"ANTHROPIC_BASE_URL":url,"ANTHROPIC_SMALL_FAST_MODEL":"small","ANTHROPIC_DEFAULT_HAIKU_MODEL":"haiku","ANTHROPIC_MODEL":"primary"},"model":"top","availableModels":["top","listed","bad id"]}).to_string())?;
+    let saved = json!({"enabled":true,"source":"ollama","model":"local:only","thinking":"on"});
+    assert_eq!(
+        router.dispatch("promptSuggestion:config:set", saved.clone(), false)["ok"],
+        true
+    );
+    let preview = || {
+        router.dispatch(
+            "promptSuggestion:config:get",
+            json!({"source":"claude_code"}),
+            false,
+        )
+    };
+    let data = preview();
+    server.join().map_err(|_| "mock server")??;
+    assert_eq!(data["config"], saved);
+    assert_eq!(data["gatewayReachable"], true);
+    assert_eq!(data["resolvedModel"], "small");
+    assert_eq!(
+        data["models"]
+            .as_array()
+            .ok_or("models")?
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .collect::<Vec<_>>(),
+        [
+            "auto",
+            "small",
+            "haiku",
+            "primary",
+            "top",
+            "listed",
+            "selected",
+            "remote-flash"
+        ]
+    );
+    fs::write(
+        &file,
+        json!({"env":{"ANTHROPIC_BASE_URL":"https://invalid.invalid"}}).to_string(),
+    )?;
+    let offline = preview();
+    assert_eq!(offline["gatewayReachable"], false);
+    assert_eq!(offline["resolvedModel"], "selected");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(dir.0.join("hub/prompt-suggestion.json"))?)?,
+        saved
     );
     assert_eq!(agy.spawn_count(), 0);
     Ok(())

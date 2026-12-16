@@ -1294,7 +1294,7 @@ mod tests {
         fs::create_dir(dir.0.join(".claude"))?;
         fs::write(
             dir.0.join(".claude/settings.json"),
-            json!({"env":{"ANTHROPIC_BASE_URL":url}}).to_string(),
+            json!({"env":{"ANTHROPIC_BASE_URL":url,"ANTHROPIC_MODEL":"test-model"}}).to_string(),
         )?;
         let token = "p".repeat(64);
         let server = HttpServerHandle::start(

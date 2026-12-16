@@ -177,6 +177,7 @@ export function installPromptSuggestions() {
   let removeGhost: (() => void) | undefined;
   let enabled: boolean | undefined;
   let generation = 0;
+  let configEpoch = 0;
   let closed = false;
 
   function remember(key: string, text?: string): void {
@@ -210,13 +211,21 @@ export function installPromptSuggestions() {
     }
   }
 
+  function failed(key: string): void {
+    const n = (failures.get(key) || 0) + 1;
+    failures.set(key, n);
+    if (n >= 2) remember(key);
+  }
+
   async function predict(ticket: number): Promise<void> {
+    const epoch = configEpoch;
     const job = current;
     if (!job || generation !== ticket) return;
     try {
       if (enabled === undefined) {
         const data = await window.__t3HubRpc?.("promptSuggestion:config:get") as { ok?: boolean; config?: { enabled?: boolean } } | undefined;
-        if (ticket !== generation || !data?.ok || typeof data.config?.enabled !== "boolean") return;
+        if (epoch !== configEpoch || ticket !== generation) return;
+        if (!data?.ok || typeof data.config?.enabled !== "boolean") return failed(job.turn.key);
         enabled = data.config.enabled;
         if (!enabled) return;
       }
@@ -226,14 +235,10 @@ export function installPromptSuggestions() {
       const context = promptContext(turn.projection, threadId);
       if (!context) { remember(turn.key); return; }
       const reply = await window.__t3HubRpc?.("promptSuggestion:predict", { threadId, runId, ...context }) as Row | undefined;
-      if (!reply?.ok) {
-        const n = (failures.get(turn.key) || 0) + 1;
-        failures.set(turn.key, n);
-        if (n >= 2) remember(turn.key);
-        return;
-      }
+      if (epoch !== configEpoch || closed) return;
+      if (!reply?.ok) return failed(turn.key);
       const text = typeof reply.suggestion === "string" ? reply.suggestion.trim() : "";
-      if (!closed && enabled !== false && !dismissed.has(turn.key) && !ws?.hasNativePromptSuggestion(threadId, runId)) {
+      if (enabled !== false && !dismissed.has(turn.key) && !ws?.hasNativePromptSuggestion(threadId, runId)) {
         remember(turn.key, text || undefined);
       }
       if (ticket !== generation || !text) return;
@@ -242,9 +247,7 @@ export function installPromptSuggestions() {
       deliver(job, text);
     } catch {
       // Suggestions are optional. Never log context, gateway responses or drafts.
-      const n = (failures.get(job.turn.key) || 0) + 1;
-      failures.set(job.turn.key, n);
-      if (n >= 2) remember(job.turn.key);
+      if (epoch === configEpoch && !closed) failed(job.turn.key);
     } finally {
       if (generation === ticket && !removeGhost) cancel();
     }
@@ -284,12 +287,14 @@ export function installPromptSuggestions() {
     if (current?.turn.threadId === thread && current.turn.runId === run) cancel();
   });
   function configure(event: Event): void {
+    configEpoch++;
     enabled = (event as CustomEvent).detail?.enabled !== false;
     cached.clear();
     settled.clear();
     failures.clear();
     delivered = "";
     cancel();
+    if (enabled) check();
   }
   function onVisibility(): void {
     if (document.hidden) cancel();

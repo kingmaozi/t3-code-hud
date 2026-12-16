@@ -25,6 +25,28 @@ export interface HubRpcEnvelope<T = unknown> {
   readonly result?: T;
 }
 
+export type PromptConfig = {
+  enabled: boolean;
+  source: "claude_code" | "ollama";
+  model: string;
+  thinking: "auto" | "on" | "off";
+};
+
+export interface PromptOption {
+  id: string;
+  labelZh: string;
+  labelEn: string;
+}
+
+export interface PromptSettings {
+  config: PromptConfig;
+  sources: PromptOption[];
+  models: PromptOption[];
+  resolvedModel: string | null;
+  gatewayReachable: boolean;
+  recovered: boolean;
+}
+
 export type ProviderResourceKind = "mcp" | "skills" | "plugins";
 
 export interface DrawerContextData extends Partial<HudHubContextResponse> {

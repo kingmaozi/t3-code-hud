@@ -79,6 +79,8 @@ function fixture() {
   }
   const controller = ctx.installPromptSuggestions();
   fire("t3-hub-prompt-suggestion-config", { detail: { enabled: true } });
+  // Configure now schedules an immediate check. Each test sets its own initial turn first.
+  controller.cancel();
   return { ctx, window, ws, socket, p, fiber, calls, host, editor, inputs, tick, key, fire, timers, listeners, controller };
 }
 
@@ -260,32 +262,137 @@ test("context keeps latest five user turns and final choice, omits tools, delega
   assert.ok(result.messages.reduce((sum, m) => sum + m.text.length, 0) <= 3600);
 });
 
-test("General settings reads localized presets, persists only allowed selections and emits saved config", async () => {
+test("General settings previews sources, refreshes local models and emits only saved configurations", async () => {
   const drawer = fs.readFileSync(path.join(__dirname, "../src/hub-drawer-ui.js"), "utf8");
   const controls = section("let prompt=", "function resolveSettingsTab(", drawer);
-  const writes = [], events = [];
+  const calls = [], events = [], errors = [];
+  let config = { enabled: true, source: "claude_code", model: "a", thinking: "auto" };
+  let offline = true, recovered = false, failSave = false;
+  const option = id => ({ id, labelZh: id, labelEn: id });
   const ctx = vm.createContext({
-    rt: {}, state: {}, esc: s => s, tr: zh => zh, renderHubSettingsPanel() {},
+    rt: {}, state: {}, esc: s => s.replaceAll("<", "&lt;").replaceAll('"', "&quot;"), tr: zh => zh, renderHubSettingsPanel() {},
+    toast: text => errors.push(text),
     CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init.detail; } },
     window: { dispatchEvent: e => events.push(e) },
-    request: async (action, config) => {
-      if (action === "promptSuggestion:config:get") return { config: { enabled: true, model: "a" }, presets: [{ id: "a", labelZh: "推荐" }, { id: "b", labelZh: "本地" }] };
+    request: async (action, data) => {
+      calls.push([action, { ...data }]);
+      if (action === "promptSuggestion:config:get") {
+        const local = (data.source || config.source) === "ollama";
+        return { config, sources: ["claude_code", "ollama"].map(option), recovered,
+          models: ["auto", ...(local ? offline ? [] : ["local:9b"] : ["a", "b", '<x"y>'])].map(option),
+          gatewayReachable: !local || !offline, resolvedModel: local ? offline ? null : "local:9b" : "a" };
+      }
       assert.equal(action, "promptSuggestion:config:set");
-      writes.push(config);
+      if (failSave) throw new Error("save failed");
+      config = { ...data };
+      recovered = false;
       return { config };
     },
   });
   vm.runInContext(controls, ctx);
   await ctx.loadPromptSettings();
-  assert.match(ctx.renderPromptSettings(), /AGY 建议下一条提示词[\s\S]*推荐[\s\S]*本地/);
-  assert.doesNotMatch(ctx.renderPromptSettings(), /magpie/i);
-  await ctx.updatePromptSettings("bad");
-  await ctx.updatePromptSettings("b");
-  await ctx.updatePromptSettings();
-  assert.equal(writes.length, 2);
+  const html = ctx.renderPromptSettings();
+  for (const text of ["AGY 建议下一条提示词", "自动选择（当前：a）", "预测来源（Agent）", "预测模型", "深度思考",
+    "开启（更准）", "关闭（更快）", "refresh-prompt-models", "promptSuggestionSource", "promptSuggestionModel", "promptSuggestionThinking"]) {
+    assert.ok(html.includes(text), text);
+  }
+  assert.doesNotMatch(html, /magpie|<x"y>/i);
+  assert.match(html, /&lt;x&quot;y>/);
+  await ctx.updatePromptSettings("model", "bad");
+  await ctx.updatePromptSettings("source", "antigravity");
+  await ctx.updatePromptSettings("thinking", "bad");
+  assert.equal(calls.length, 1);
+  ctx.settingsMod = ctx;
+  vm.runInContext(section("function onChange(event)", "function onKeydown(event)", drawer), ctx);
+  for (const [name, value] of [["promptSuggestionModel", "b"], ["promptSuggestionThinking", "off"], ["promptSuggestionSource", "ollama"]]) {
+    ctx.onChange({ target: { name, value } });
+    await flush();
+  }
+  assert.deepEqual(calls.slice(-2), [
+    ["promptSuggestion:config:get", { source: "ollama" }],
+    ["promptSuggestion:config:set", { enabled: true, source: "ollama", model: "auto", thinking: "off" }],
+  ]);
   assert.equal(events[0].type, "t3-hub-prompt-suggestion-config");
   assert.equal(events[0].detail.model, "b");
-  assert.equal(events[1].detail.enabled, false);
+  assert.equal(events[1].detail.thinking, "off");
+  assert.equal(events[2].detail.source, "ollama");
+  assert.match(ctx.renderPromptSettings(), /自动选择（未检测到可用本地模型）[\s\S]*暂时无法连接网关/);
+  assert.doesNotMatch(ctx.renderPromptSettings(), /disabled|value="b"/);
+  offline = false;
+  await ctx.loadPromptSettings();
+  assert.match(ctx.renderPromptSettings(), /自动选择（当前：local:9b）/);
+  assert.equal(events.length, 3);
+  await ctx.updatePromptSettings("model", "local:9b");
+  await ctx.updatePromptSettings("enabled");
+  assert.equal(events[4].detail.enabled, false);
+  failSave = true;
+  await ctx.updatePromptSettings("source", "claude_code");
+  assert.equal(events.length, 5);
+  assert.equal(errors.length, 1);
+  assert.match(ctx.renderPromptSettings(), /value="local:9b" selected/);
+  failSave = false;
+  recovered = true;
+  await ctx.loadPromptSettings();
+  assert.match(ctx.renderPromptSettings(), /保存默认值/);
+  await ctx.updatePromptSettings("recover");
+  assert.doesNotMatch(ctx.renderPromptSettings(), /保存默认值/);
+  assert.equal(events.length, 6);
+});
+
+test("cold config failures stop at two attempts per turn and settings changes allow a retry", async () => {
+  for (const reply of [{ ok: false }, undefined, { ok: true, config: {} }]) {
+    const f = fixture();
+    f.controller.dispose();
+    const controller = f.ctx.installPromptSuggestions();
+    const calls = [];
+    f.window.__t3HubRpc = async action => {
+      calls.push(action);
+      return action.endsWith(":get") ? reply : { ok: true, suggestion: "recovered" };
+    };
+    for (let i = 0; i < 5; i++) {
+      controller.check();
+      f.tick();
+      await flush();
+    }
+    assert.deepEqual(calls, ["promptSuggestion:config:get", "promptSuggestion:config:get"]);
+    f.fire("t3-hub-prompt-suggestion-config", { detail: { enabled: true } });
+    f.tick();
+    await flush();
+    assert.match(f.host.hint.textContent, /recovered/);
+    controller.dispose();
+  }
+});
+
+test("switching models discards old in-flight responses and immediately recomputes the same turn", async () => {
+  for (const oldFirst of [true, false]) {
+    const f = fixture();
+    const pending = [];
+    f.window.__t3HubRpc = () => new Promise(resolve => pending.push(resolve));
+    f.controller.check();
+    f.tick();
+    f.fire("t3-hub-prompt-suggestion-config", { detail: { enabled: true, model: "new" } });
+    if (oldFirst) {
+      pending[0]({ ok: true, suggestion: "stale" });
+      await flush();
+      assert.equal(f.host.hint, undefined);
+    }
+    f.tick();
+    assert.equal(pending.length, 2);
+    pending[1]({ ok: true, suggestion: "fresh" });
+    await flush();
+    if (!oldFirst) {
+      pending[0]({ ok: true, suggestion: "stale" });
+      await flush();
+    }
+    assert.match(f.host.hint.textContent, /fresh/);
+    f.ctx.getRouteHint = () => "/other";
+    f.controller.check();
+    f.ctx.getRouteHint = () => "/thread:main";
+    f.controller.check();
+    assert.match(f.host.hint.textContent, /fresh/);
+    assert.equal(pending.length, 2);
+    f.controller.dispose();
+  }
 });
 
 test("cold disabled setting prevents context delivery, and config changes take effect without a reload", async () => {

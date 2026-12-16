@@ -9385,6 +9385,7 @@
     let removeGhost;
     let enabled;
     let generation = 0;
+    let configEpoch = 0;
     let closed = false;
     function remember(key, text) {
       settled.add(key);
@@ -9412,13 +9413,20 @@
         removeGhost = ghost(job.editor, text);
       }
     }
+    function failed(key) {
+      const n = (failures.get(key) || 0) + 1;
+      failures.set(key, n);
+      if (n >= 2) remember(key);
+    }
     async function predict(ticket) {
+      const epoch = configEpoch;
       const job = current;
       if (!job || generation !== ticket) return;
       try {
         if (enabled === void 0) {
           const data = await window.__t3HubRpc?.("promptSuggestion:config:get");
-          if (ticket !== generation || !data?.ok || typeof data.config?.enabled !== "boolean") return;
+          if (epoch !== configEpoch || ticket !== generation) return;
+          if (!data?.ok || typeof data.config?.enabled !== "boolean") return failed(job.turn.key);
           enabled = data.config.enabled;
           if (!enabled) return;
         }
@@ -9431,14 +9439,10 @@
           return;
         }
         const reply = await window.__t3HubRpc?.("promptSuggestion:predict", { threadId, runId, ...context });
-        if (!reply?.ok) {
-          const n = (failures.get(turn.key) || 0) + 1;
-          failures.set(turn.key, n);
-          if (n >= 2) remember(turn.key);
-          return;
-        }
+        if (epoch !== configEpoch || closed) return;
+        if (!reply?.ok) return failed(turn.key);
         const text = typeof reply.suggestion === "string" ? reply.suggestion.trim() : "";
-        if (!closed && enabled !== false && !dismissed.has(turn.key) && !ws?.hasNativePromptSuggestion(threadId, runId)) {
+        if (enabled !== false && !dismissed.has(turn.key) && !ws?.hasNativePromptSuggestion(threadId, runId)) {
           remember(turn.key, text || void 0);
         }
         if (ticket !== generation || !text) return;
@@ -9446,9 +9450,7 @@
         if (!now || now.status !== "completed" || !valid(now, job.editor)) return;
         deliver(job, text);
       } catch {
-        const n = (failures.get(job.turn.key) || 0) + 1;
-        failures.set(job.turn.key, n);
-        if (n >= 2) remember(job.turn.key);
+        if (epoch === configEpoch && !closed) failed(job.turn.key);
       } finally {
         if (generation === ticket && !removeGhost) cancel();
       }
@@ -9486,12 +9488,14 @@
       if (current?.turn.threadId === thread && current.turn.runId === run) cancel();
     });
     function configure(event) {
+      configEpoch++;
       enabled = event.detail?.enabled !== false;
       cached.clear();
       settled.clear();
       failures.clear();
       delivered = "";
       cancel();
+      if (enabled) check();
     }
     function onVisibility() {
       if (document.hidden) cancel();

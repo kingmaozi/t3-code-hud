@@ -383,7 +383,9 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
       settingsMod.renderHubSettingsPanel();
     },
     "toggle-artifact-dock-setting": () => artifactDockMod.setArtifactDockEnabled(!state.artifactDockEnabled),
-    "toggle-prompt-suggestion": () => void settingsMod.updatePromptSettings(),
+    "toggle-prompt-suggestion": () => void settingsMod.updatePromptSettings("enabled"),
+    "recover-prompt-settings": () => void settingsMod.updatePromptSettings("recover"),
+    "refresh-prompt-models": () => void settingsMod.loadPromptSettings(),
     "toggle-guardian": () => void settingsMod.toggleGuardian(),
     "refresh-provider-resources": () => void settingsMod.loadProviderResources(true),
     "provider-res-tab": (t) => {
@@ -495,8 +497,9 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
   function onChange(event: Event): void {
     const input = event.target as HTMLInputElement | null;
     const name = input?.name;
-    if (name === "promptSuggestionModel" && input) {
-      void settingsMod.updatePromptSettings(input.value);
+    if (input && (name === "promptSuggestionModel" || name === "promptSuggestionSource" || name === "promptSuggestionThinking")) {
+      const field = name === "promptSuggestionModel" ? "model" : name === "promptSuggestionSource" ? "source" : "thinking";
+      void settingsMod.updatePromptSettings(field, input.value);
       return;
     }
     for (const h of Array.from(pluginActionHandlers)) {
