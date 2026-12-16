@@ -1011,6 +1011,15 @@ fn prompt_suggest_router_config_and_disabled_prediction() -> T3Result<()> {
         json!({"enabled":true,"source":"claude_code","model":"auto","thinking":"auto"})
     );
     assert_eq!(initial["sources"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        initial["thinkingLevels"]
+            .as_array()
+            .ok_or_else(|| t3_core::T3Error::Other("missing levels".into()))?
+            .iter()
+            .filter_map(|level| level["id"].as_str())
+            .collect::<Vec<_>>(),
+        ["auto", "off", "low", "medium", "high", "xhigh", "max"]
+    );
     assert_eq!(initial["models"][0]["id"], "auto");
     assert_eq!(initial["recovered"], false);
     assert_eq!(initial["gatewayReachable"], false);
@@ -1038,6 +1047,10 @@ fn prompt_suggest_router_config_and_disabled_prediction() -> T3Result<()> {
         );
     }
     let file = dir.0.join("hub/prompt-suggestion.json");
+    fs::write(&file, r#"{"thinking":"on"}"#)?;
+    let legacy = get();
+    assert_eq!(legacy["config"]["thinking"], "high");
+    assert_eq!(legacy["recovered"], false);
     fs::write(&file, r#"{"enabled":false,"model":" old/model:max "}"#)?;
     let migrated = get();
     assert_eq!(
@@ -1128,9 +1141,10 @@ fn prompt_suggest_claude_declarations_and_preview()
     )?;
     let file = dir.0.join(".claude/settings.json");
     fs::write(&file,json!({"env":{"ANTHROPIC_BASE_URL":url,"ANTHROPIC_SMALL_FAST_MODEL":"small","ANTHROPIC_DEFAULT_HAIKU_MODEL":"haiku","ANTHROPIC_MODEL":"primary"},"model":"top","availableModels":["top","listed","bad id"]}).to_string())?;
-    let saved = json!({"enabled":true,"source":"ollama","model":"local:only","thinking":"on"});
+    let saved = json!({"enabled":true,"source":"ollama","model":"local:only","thinking":"high"});
+    let legacy = json!({"enabled":true,"source":"ollama","model":"local:only","thinking":"on"});
     assert_eq!(
-        router.dispatch("promptSuggestion:config:set", saved.clone(), false)["ok"],
+        router.dispatch("promptSuggestion:config:set", legacy, false)["ok"],
         true
     );
     let preview = || {

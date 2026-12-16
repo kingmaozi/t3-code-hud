@@ -49,66 +49,101 @@ function activeTurn(): Turn | null {
   return result;
 }
 
-function domMessages(): Row[] {
+function domMessages(threadId: string) {
   const chat = document.querySelector("[data-chat-column]");
-  if (!chat) return [];
-  const messages: Row[] = [];
+  if (!chat) return null;
   const excluded = '[id^="t3-hud-"],#t3-sidecar-hub-root,[data-side-chat-pane],[data-tool-call],[data-timeline-row-kind="tool"],details:not([open]),[hidden],[aria-hidden="true"]';
-  for (const el of Array.from(chat.querySelectorAll<HTMLElement>('[data-message-role="user"],[data-message-role="assistant"]')).slice(-24)) {
-    if (el.closest(excluded) || !el.getClientRects().length) continue;
+  const elements = chat.querySelectorAll<HTMLElement>('[data-message-role="user"],[data-message-role="assistant"]');
+  return recentMessages(elements.length, (index, userOnly) => {
+    const el = elements[index]!;
+    if (userOnly && el.dataset.messageRole !== "user") return null;
+    if (el.closest(excluded) || !el.getClientRects().length) return null;
     const copy = el.cloneNode(true) as HTMLElement;
     copy.querySelectorAll(excluded + ",button,script,style").forEach(node => node.remove());
     copy.querySelectorAll("pre").forEach(node => { if ((node.textContent || "").length > 400) node.textContent = "[code omitted]"; });
-    messages.push({ role: el.dataset.messageRole, text: copy.textContent });
-  }
-  return messages;
+    return readMessage({ role: el.dataset.messageRole, text: copy.textContent, createdBy: el.dataset.createdBy, threadId: el.dataset.threadId }, threadId);
+  });
 }
 
-function recentMessages(source: Row[], threadId: string): Entry[] {
-  const turns: Entry[] = [];
+function clip(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const keep = limit - 5;
+  const head = Math.floor(keep * 0.45);
+  // Don't leave unpaired UTF-16 surrogates at either cut in the RPC payload.
+  return text.slice(0, head).replace(/[\uD800-\uDBFF]$/, "") + "\n...\n" +
+    text.slice(head - keep).replace(/^[\uDC00-\uDFFF]/, "");
+}
+
+function readMessage(outer: Row | undefined, threadId: string): Entry | null {
+  if (!outer || (outer.threadId && outer.threadId !== threadId)) return null;
+  const m = (outer.item || outer) as Row;
+  const pay = m.payload as Row | undefined;
+  const kind = m.kind || m.type;
+  const role = m.role || pay?.role || (kind === "user_message" ? "user" : kind === "assistant_message" ? "assistant" : "");
+  if ((role !== "user" && role !== "assistant") || (m.threadId && m.threadId !== threadId) ||
+      (pay?.threadId && pay.threadId !== threadId) || outer.delegatedCompletion || m.delegatedCompletion || pay?.delegatedCompletion ||
+      (role === "user" && [outer.createdBy, m.createdBy, pay?.createdBy].includes("agent"))) return null;
+  const raw = m.text ?? pay?.text ?? m.content;
+  if (typeof raw !== "string" || !raw.trim() || /^(?:Delegated task\b|\[T3 Code: the agent in T3 thread\b)/i.test(raw.trimStart())) return null;
+  const text = raw.replace(/(```|~~~)([\s\S]*?)\1/g, (all, _fence, code: string) => code.length > 400 ? "[code omitted]" : all).trim();
+  return { role, text };
+}
+
+function recentMessages(length: number, read: (index: number, userOnly: boolean) => Entry | null) {
+  const messages: Entry[] = [];
   let users = 0;
-  for (let i = source.length - 1; i >= 0 && users < 5; i--) {
-    const outer = source[i];
-    if (!outer || (outer.threadId && outer.threadId !== threadId)) continue;
-    const m = (outer.item || outer) as Row;
-    const pay = m.payload as Row | undefined;
-    const kind = m.kind || m.type;
-    const role = m.role || pay?.role || (kind === "user_message" ? "user" : kind === "assistant_message" ? "assistant" : "");
-    if ((role !== "user" && role !== "assistant") || (m.threadId && m.threadId !== threadId) ||
-        (role === "user" && (m.createdBy ?? pay?.createdBy) === "agent") || m.delegatedCompletion || pay?.delegatedCompletion) continue;
-    const raw = m.text ?? pay?.text ?? m.content;
-    if (typeof raw !== "string" || !raw.trim() || /^Delegated task\b/i.test(raw.trimStart())) continue;
-    const text = raw.replace(/(```|~~~)([\s\S]*?)\1/g, (all, _fence, code: string) => code.length > 400 ? "[code omitted]" : all).trim();
-    // Keep the conclusion of a sequence of assistant progress messages.
-    if (role === "assistant" && turns[0]?.role === "assistant") continue;
-    if (role === "user") users++;
-    turns.unshift({ role, text });
+  let start = length;
+  while (start > 0 && users < 5) {
+    // Only keep the conclusion of consecutive assistant progress messages.
+    const userOnly = messages[0]?.role === "assistant";
+    const entry = read(--start, userOnly);
+    if (!entry || (userOnly && entry.role !== "user")) continue;
+    if (entry.role === "user") users++;
+    messages.unshift(entry);
   }
-  return turns;
-}
-
-export function promptContext(p: Row, threadId: string): { messages: Entry[]; planSteps: Step[]; language: string } | null {
-  const thread = p.thread as Row;
-  let messages: Entry[] = [];
-  for (const source of [p.messages, thread.messages, p.turnItems, p.items]) {
-    messages = recentMessages(rows(source), threadId);
-    if (messages.some(m => m.role === "user")) break;
-  }
-  if (!messages.some(m => m.role === "user")) messages = recentMessages(domMessages(), threadId);
   const user = [...messages].reverse().find(m => m.role === "user");
   if (!user) return null;
+  let first = messages.find(m => m.role === "user")!;
+  for (let i = 0; i < start; i++) {
+    const entry = read(i, true);
+    if (entry?.role === "user") {
+      first = entry;
+      break;
+    }
+  }
+  return { messages, user, originalRequest: clip(first.text, 450) };
+}
+
+export function promptContext(p: Row, threadId: string) {
+  const thread = p.thread as Row;
+  let history = null;
+  for (const candidate of [p.messages, thread.messages, p.turnItems, p.items]) {
+    const source = rows(candidate);
+    history = recentMessages(source.length, i => readMessage(source[i], threadId));
+    if (history) break;
+  }
+  history ??= domMessages(threadId);
+  if (!history) return null;
+  const { messages, user, originalRequest } = history;
+  const threadTitle = typeof thread.title === "string" ? clip(thread.title.trim(), 80) : "";
+  const branch = typeof thread.branch === "string" ? clip(thread.branch.trim(), 60) : "";
   const plan = rows(p.plans).slice().reverse().find(x => x && (!x.threadId || x.threadId === threadId) && x.status !== "superseded");
   const steps = rows(plan?.steps ?? p.planSteps ?? (p.plan as Row | undefined)?.steps);
   const activeSteps = steps.length ? steps : window.__t3SidecarHub?.promptPlan?.(threadId) || [];
-  const planSteps = activeSteps.filter(s => s && typeof s.text === "string" && /^(pending|in[-_]progress|running)$/.test(String(s.status)))
-    .slice(0, 5).map(s => ({ text: String(s.text).slice(0, 90), status: String(s.status) }));
-  let budget = 3600 - planSteps.reduce((n, s) => n + s.text.length, 0);
-  for (const msg of [...messages].reverse()) {
-    const limit = Math.min(budget, msg === messages.at(-1) ? 900 : msg === user ? 650 : msg.role === "user" ? 260 : 135);
-    if (msg.text.length > limit) msg.text = limit ? msg.text.slice(-limit) : "";
+  const planSteps: Step[] = activeSteps.filter(s => s && typeof s.text === "string" && /^(pending|in[-_]progress|running)$/.test(String(s.status)))
+    .slice(0, 5).map(s => ({ text: clip(String(s.text), 90), status: String(s.status) }));
+  const language = /[\u3400-\u9fff]/.test(user.text) ? "zh" : "en";
+  const assistant = [...messages].reverse().find(m => m.role === "assistant");
+  user.text = clip(user.text, 800);
+  if (assistant) assistant.text = clip(assistant.text, 1400);
+  let budget = 5200 - originalRequest.length - threadTitle.length - branch.length - user.text.length -
+    (assistant?.text.length ?? 0) - planSteps.reduce((n, s) => n + s.text.length, 0);
+  const earlier = messages.filter(m => m !== user && m !== assistant).sort((a, b) => a.text.length - b.text.length);
+  for (const [i, msg] of earlier.entries()) {
+    msg.text = clip(msg.text, Math.min(350, Math.floor(budget / (earlier.length - i))));
     budget -= msg.text.length;
   }
-  return { messages: messages.filter(m => m.text), planSteps, language: /[\u3400-\u9fff]/.test(user.text) ? "zh" : "en" };
+  return { messages, originalRequest, threadTitle, branch, planSteps, language };
 }
 
 function emptyEditor(): HTMLElement | null {
@@ -291,6 +326,7 @@ export function installPromptSuggestions() {
     enabled = (event as CustomEvent).detail?.enabled !== false;
     cached.clear();
     settled.clear();
+    dismissed.clear();
     failures.clear();
     delivered = "";
     cancel();

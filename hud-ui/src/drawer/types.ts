@@ -29,7 +29,7 @@ export type PromptConfig = {
   enabled: boolean;
   source: "claude_code" | "ollama";
   model: string;
-  thinking: "auto" | "on" | "off";
+  thinking: "auto" | "off" | "low" | "medium" | "high" | "xhigh" | "max";
 };
 
 export interface PromptOption {
@@ -42,6 +42,7 @@ export interface PromptSettings {
   config: PromptConfig;
   sources: PromptOption[];
   models: PromptOption[];
+  thinkingLevels?: PromptOption[];
   resolvedModel: string | null;
   gatewayReachable: boolean;
   recovered: boolean;

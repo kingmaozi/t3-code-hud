@@ -52,18 +52,28 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
   let promptBusy = false;
   let promptError = false;
 
-  const thinkingOptions: PromptOption[] = [
+  const thinkingOptions = [
     { id: "auto", labelZh: "自动", labelEn: "Auto" },
-    { id: "on", labelZh: "开启（更准）", labelEn: "On (More accurate)" },
-    { id: "off", labelZh: "关闭（更快）", labelEn: "Off (Faster)" },
-  ];
+    { id: "off", labelZh: "关闭 · 最快", labelEn: "Off · Fastest" },
+    { id: "low", labelZh: "Low · 低", labelEn: "Low" },
+    { id: "medium", labelZh: "Medium · 中", labelEn: "Medium" },
+    { id: "high", labelZh: "High · 高", labelEn: "High" },
+    { id: "xhigh", labelZh: "XHigh · 超高", labelEn: "XHigh" },
+    { id: "max", labelZh: "Max · 最大", labelEn: "Max" },
+  ] as const;
+
+  function thinkingLevel(value?: string): PromptConfig["thinking"] | undefined {
+    return value === "on" ? "high" : thinkingOptions.find(p => p.id === value)?.id;
+  }
 
   async function readPromptSettings(source?: PromptConfig["source"]): Promise<PromptSettings> {
     const data = await request<PromptSettings>("promptSuggestion:config:get", source ? { source } : {});
     if (typeof data.config?.enabled !== "boolean" || !Array.isArray(data.sources) || !Array.isArray(data.models) ||
         !data.sources.some(p => p.id === (source ?? data.config.source)) ||
         !data.models.some(p => p.id === "auto") || (!source && !data.models.some(p => p.id === data.config.model))) throw new Error();
-    return data;
+    const thinking = thinkingLevel(data.config.thinking);
+    if (!thinking) throw new Error();
+    return { ...data, config: { ...data.config, thinking } };
   }
 
   async function loadPromptSettings(): Promise<void> {
@@ -93,8 +103,9 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
       if (!value || !prompt.models.some(p => p.id === value)) return;
       next.model = value;
     } else if (field === "thinking") {
-      if (value !== "auto" && value !== "on" && value !== "off") return;
-      next.thinking = value;
+      const level = thinkingLevel(value);
+      if (!level) return;
+      next.thinking = level;
     } else if (field !== "recover" || !prompt.recovered) return;
     promptBusy = true;
     renderHubSettingsPanel();
@@ -123,6 +134,7 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
       "Native suggestions take priority. Fallback predictions use a non-AGY source and no AGY quota. Press Tab to accept.",
     ));
     const disabled = promptBusy || !prompt ? "disabled" : "";
+    const levels = thinkingOptions.map(fallback => prompt?.thinkingLevels?.find(p => p.id === fallback.id) ?? fallback);
     const current = prompt?.resolvedModel;
     const auto = current ? tr(`自动选择（当前：${current}）`, `Auto (Current: ${current})`)
       : tr("自动选择（未检测到可用本地模型）", "Auto (No local model detected)");
@@ -144,7 +156,7 @@ export function createSettingsPanel(rt: DrawerRuntime): SettingsPanelModule {
       ${select("source", "promptSuggestionSource", tr("预测来源（Agent）", "Prediction source (Agent)"), prompt?.sources)}
       ${select("model", "promptSuggestionModel", tr("预测模型", "Prediction model"), prompt?.models, refresh)}
       ${status ? `<div class="hub-set-meta" role="status"><small>${esc(status)}</small></div>` : ""}
-      ${select("thinking", "promptSuggestionThinking", tr("深度思考", "Thinking"), thinkingOptions)}
+      ${select("thinking", "promptSuggestionThinking", tr("深度思考", "Thinking"), levels)}
       ${prompt?.recovered ? `<div class="hub-set-row"><div class="hub-set-meta"><small>${esc(tr("配置损坏，已显示默认值。保存后恢复预测。", "Invalid settings. Save the defaults to resume predictions."))}</small></div>
       <button type="button" class="hub-btn" data-action="recover-prompt-settings" ${disabled}>${esc(tr("保存默认值", "Save defaults"))}</button></div>` : ""}
     </section>`;

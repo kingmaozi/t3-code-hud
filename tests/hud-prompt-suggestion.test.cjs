@@ -254,19 +254,85 @@ test("context keeps latest five user turns and final choice, omits tools, delega
   p.plans = [{ steps: [{ status: "completed", text: "done" }, { status: "pending", text: "test" }] }];
   const result = ctx.promptContext(p, "thread:main");
   assert.equal(result.messages.filter(m => m.role === "user").length, 5);
+  assert.equal(result.originalRequest, "请检查 0");
   assert.equal(result.messages[0].text, "请检查 3");
   assert.equal(result.messages.at(-1).text, "[code omitted]\n方案一还是二？");
   assert.equal(result.language, "zh");
   assert.equal(result.planSteps.length, 1);
   assert.equal(result.planSteps[0].text, "test");
-  assert.ok(result.messages.reduce((sum, m) => sum + m.text.length, 0) <= 3600);
+  assert.ok(result.messages.reduce((sum, m) => sum + m.text.length, 0) <= 5200);
+});
+
+test("prediction RPC anchors the first human request and keeps both ends within a shared budget", async () => {
+  const f = fixture();
+  const long = (head, tail) => head + "字".repeat(2000) + tail;
+  f.p.thread.title = long("标题", "末尾");
+  f.p.thread.branch = long("release/", "v1.5.1");
+  f.p.messages = [
+    { threadId: "other", role: "user", text: "wrong thread" },
+    { role: "user", createdBy: "agent", text: "ignore" },
+    { item: { kind: "user_message", payload: { delegatedCompletion: true, text: "skip" } } },
+    { role: "user", text: "Delegated task x" },
+    { role: "user", text: "[T3 Code: the agent in T3 thread x]" },
+    { item: { kind: "user_message", payload: { text: long("修复预测", "保留旧配置") } } },
+  ];
+  for (let i = 0; i < 6; i++) {
+    f.p.messages.push({ role: "user", text: long("用户" + i, "目标" + i) },
+      { role: "assistant", text: long("文件" + i, "方案" + i) });
+  }
+  f.p.planSteps = Array.from({ length: 5 }, () => ({ text: long("跑", "测试"), status: "pending" }));
+  f.controller.check();
+  f.tick();
+  await flush();
+  const { action, data } = f.calls[0];
+  assert.equal(action, "promptSuggestion:predict");
+  assert.equal(data.originalRequest.length, 450);
+  assert.match(data.originalRequest, /^修复预测字+\n\.\.\.\n字+保留旧配置$/);
+  assert.equal(data.threadTitle.length, 80);
+  assert.equal(data.branch.length, 60);
+  assert.match(data.threadTitle, /^标题.*末尾$/s);
+  assert.match(data.branch, /^release\/.*v1\.5\.1$/s);
+  assert.equal(data.messages.length, 10);
+  assert.equal(data.messages.at(-1).text.length, 1400);
+  assert.equal(data.messages.at(-2).text.length, 800);
+  assert.ok(data.messages.slice(0, -2).every(m => m.text.length <= 350));
+  for (const [i, m] of data.messages.entries()) {
+    const n = Math.floor(i / 2) + 1;
+    assert.ok(m.text.startsWith((i % 2 ? "文件" : "用户") + n));
+    assert.ok(m.text.includes("\n...\n"));
+    assert.ok(m.text.endsWith((i % 2 ? "方案" : "目标") + n));
+  }
+  const total = [...data.messages, ...data.planSteps].reduce((n, m) => n + m.text.length, 0)
+    + data.originalRequest.length + data.threadTitle.length + data.branch.length;
+  assert.equal(total, 5200);
+  f.controller.dispose();
+});
+
+test("DOM fallback finds the human anchor and five recent turns despite long progress sequences", () => {
+  const { ctx, p } = fixture();
+  p.messages = [];
+  const el = (messageRole, textContent, createdBy) => ({
+    dataset: { messageRole, createdBy }, closest: () => null, getClientRects: () => [{}],
+    cloneNode: () => ({ textContent, querySelectorAll: () => [] }),
+  });
+  const elements = [el("user", "ignore", "agent"), el("user", "原始请求")];
+  for (let i = 0; i < 6; i++) {
+    elements.push(el("user", "要求" + i), ...Array.from({ length: 8 }, () => el("assistant", "进度")), el("assistant", "结论" + i));
+  }
+  ctx.document.querySelector = () => ({ querySelectorAll: () => elements });
+  const result = ctx.promptContext(p, "thread:main");
+  assert.equal(result.originalRequest, "原始请求");
+  assert.equal(result.messages.length, 10);
+  assert.equal(result.messages[0].text, "要求1");
+  assert.equal(result.messages.at(-1).text, "结论5");
 });
 
 test("General settings previews sources, refreshes local models and emits only saved configurations", async () => {
   const drawer = fs.readFileSync(path.join(__dirname, "../src/hub-drawer-ui.js"), "utf8");
   const controls = section("let prompt=", "function resolveSettingsTab(", drawer);
   const calls = [], events = [], errors = [];
-  let config = { enabled: true, source: "claude_code", model: "a", thinking: "auto" };
+  let config = { enabled: true, source: "claude_code", model: "a", thinking: "on" };
+  let thinkingLevels;
   let offline = true, recovered = false, failSave = false;
   const option = id => ({ id, labelZh: id, labelEn: id });
   const ctx = vm.createContext({
@@ -278,7 +344,7 @@ test("General settings previews sources, refreshes local models and emits only s
       calls.push([action, { ...data }]);
       if (action === "promptSuggestion:config:get") {
         const local = (data.source || config.source) === "ollama";
-        return { config, sources: ["claude_code", "ollama"].map(option), recovered,
+        return { config, sources: ["claude_code", "ollama"].map(option), recovered, thinkingLevels,
           models: ["auto", ...(local ? offline ? [] : ["local:9b"] : ["a", "b", '<x"y>'])].map(option),
           gatewayReachable: !local || !offline, resolvedModel: local ? offline ? null : "local:9b" : "a" };
       }
@@ -293,10 +359,13 @@ test("General settings previews sources, refreshes local models and emits only s
   await ctx.loadPromptSettings();
   const html = ctx.renderPromptSettings();
   for (const text of ["AGY 建议下一条提示词", "自动选择（当前：a）", "预测来源（Agent）", "预测模型", "深度思考",
-    "开启（更准）", "关闭（更快）", "refresh-prompt-models", "promptSuggestionSource", "promptSuggestionModel", "promptSuggestionThinking"]) {
+    "关闭 · 最快", "Low · 低", "Medium · 中", "High · 高", "XHigh · 超高", "Max · 最大",
+    "refresh-prompt-models", "promptSuggestionSource", "promptSuggestionModel", "promptSuggestionThinking"]) {
     assert.ok(html.includes(text), text);
   }
   assert.doesNotMatch(html, /magpie|<x"y>/i);
+  assert.match(html, /value="high" selected/);
+  assert.doesNotMatch(html, /value="on"/);
   assert.match(html, /&lt;x&quot;y>/);
   await ctx.updatePromptSettings("model", "bad");
   await ctx.updatePromptSettings("source", "antigravity");
@@ -337,6 +406,40 @@ test("General settings previews sources, refreshes local models and emits only s
   await ctx.updatePromptSettings("recover");
   assert.doesNotMatch(ctx.renderPromptSettings(), /保存默认值/);
   assert.equal(events.length, 6);
+  const levels = ["auto", "off", "low", "medium", "high", "xhigh", "max"];
+  thinkingLevels = levels.map(id => ({ ...option(id), labelZh: "后端-" + id }));
+  await ctx.loadPromptSettings();
+  for (const value of levels) {
+    ctx.onChange({ target: { name: "promptSuggestionThinking", value } });
+    await flush();
+    assert.equal(config.thinking, value);
+    assert.equal(events.at(-1).detail.thinking, value);
+    await ctx.loadPromptSettings();
+    assert.ok(ctx.renderPromptSettings().includes(`value="${value}" selected>后端-${value}</option>`));
+  }
+});
+
+test("reconfiguring after Escape lets the new prediction be cached for the same turn", async () => {
+  const f = fixture();
+  f.controller.check();
+  f.tick();
+  await flush();
+  f.key("Escape");
+  assert.equal(f.host.hint, undefined);
+  f.fire("t3-hub-prompt-suggestion-config", { detail: { enabled: true, thinking: "max" } });
+  f.tick();
+  await flush();
+  assert.equal(f.calls.length, 2);
+  assert.ok(f.host.hint);
+  f.ctx.getRouteHint = () => "/other";
+  f.controller.check();
+  assert.equal(f.host.hint, undefined);
+  f.ctx.getRouteHint = () => "/thread:main";
+  f.controller.check();
+  assert.match(f.host.hint.textContent, /继续验证功能/);
+  f.tick();
+  assert.equal(f.calls.length, 2);
+  f.controller.dispose();
 });
 
 test("cold config failures stop at two attempts per turn and settings changes allow a retry", async () => {

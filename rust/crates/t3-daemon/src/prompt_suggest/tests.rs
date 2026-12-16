@@ -55,10 +55,40 @@ fn text_cleanup() {
         "Delegated task x",
         "无法预测。",
         "没有明确下一步",
+        "继续",
+        "继续吧！",
+        "继续做",
+        "好的",
+        "好",
+        "好吧",
+        "可以",
+        "行",
+        "收到",
+        "明白了",
+        "知道了",
+        "谢谢",
+        "感谢",
+        "试试",
+        "试一下",
+        "试试看",
+        "Continue.",
+        "go ahead!",
+        "yes",
+        "yep",
+        "OK",
+        "okay",
+        "sure",
+        "thanks",
+        "thank you",
+        "looks good",
+        "LGTM!",
+        "Sounds good…",
         "",
     ] {
         assert_eq!(clean(text), "");
     }
+    let specific = "继续把 tests/hud-prompt-suggestion.test.cjs 跑完";
+    assert_eq!(clean(specific), specific);
     assert_eq!(clean(&"字".repeat(160)).chars().count(), 120);
 }
 
@@ -67,29 +97,118 @@ fn payload() -> Value {
 }
 
 #[test]
-fn thinking_modes() {
-    for (model, mode, max, budget, effort) in [
-        ("a:MAX", "auto", 4300, 4096, false),
-        ("Ember", "auto", 2300, 2048, false),
-        ("any/ember:max", "auto", 4300, 4096, true),
-        ("any/ember:max", "off", 120, 0, false),
-        ("any/ember:max", "on", 4300, 4096, true),
-        ("fast", "on", 4300, 4096, false),
-        ("r1", "auto", 4300, 4096, false),
-        ("Reasoner", "auto", 4300, 4096, false),
-        ("thinking-v2", "auto", 4300, 4096, false),
-        ("mini", "auto", 120, 0, false),
+fn rejects_echoes_of_original_and_recent_turns() -> TestResult {
+    let ctx = context(
+        &json!({"threadId":"t","runId":"r","originalRequest":"检查预测设置",
+        "messages":[{"role":"user","text":"改为七档"},{"role":"assistant","text":"已改完，待验证。"}]}),
+    )?;
+    for reply in [
+        "检查预测设置？",
+        "改为七档！",
+        "已改完，待验证？",
+        "我来帮你跑测试",
+        "Let me run the tests",
     ] {
-        let body = claude_body("{}", model, mode);
-        assert_eq!(body["max_tokens"], max);
-        assert_eq!(body["model"], if effort { "any/ember" } else { model });
-        assert_eq!(
-            body["thinking"]["budget_tokens"].as_u64().unwrap_or(0),
-            budget
-        );
-        assert_eq!(body.get("thinking").is_some(), budget > 0);
-        assert_eq!(body["output_config"]["effort"] == "max", effort);
+        assert_eq!(ctx.suggestion(reply), "");
     }
+    assert_eq!(ctx.suggestion("验证七档设置持久化"), "验证七档设置持久化");
+    Ok(())
+}
+
+#[test]
+fn conversation_keeps_roles_and_anchors() -> TestResult {
+    let p = json!({"threadId":"t","runId":"r","originalRequest":"原始需求","threadTitle":"预测测试","branch":"release/foo","language":"zh",
+        "messages":[{"role":"user","text":"第一步"},{"role":"user","text":"第二步"},
+                    {"role":"assistant","text":"进展"},{"role":"assistant","text":"结论"},
+                    {"role":"user","text":"选 B"},{"role":"assistant","text":"已改好"}],
+        "planSteps":[{"status":"pending","text":"跑单测"},{"status":"completed","text":"不要带入"}]});
+    let messages = context(&p)?.conversation();
+    let claude = claude_body(&messages, "any", "off");
+    let ollama = ollama_body(messages, "local", "low");
+    let turns = claude["messages"].as_array().ok_or("turns")?;
+    assert_eq!(turns.len(), 5);
+    assert_eq!(
+        turns[0],
+        json!({"role":"user","content":"原始需求\n\n第一步\n\n第二步"})
+    );
+    assert_eq!(
+        turns[1],
+        json!({"role":"assistant","content":"进展\n\n结论"})
+    );
+    assert_eq!(turns[2]["content"], "选 B");
+    assert_eq!(turns[3]["content"], "已改好");
+    for (i, turn) in turns.iter().enumerate() {
+        assert_eq!(turn["role"], if i % 2 == 0 { "user" } else { "assistant" });
+        assert_eq!(ollama["messages"][i + 1], *turn);
+    }
+    let trigger = turns[4]["content"].as_str().ok_or("trigger")?;
+    for hint in ["[SUGGESTION MODE]", "预测测试", "release/foo", "跑单测"] {
+        assert!(trigger.contains(hint));
+    }
+    assert!(!trigger.contains("不要带入"));
+    Ok(())
+}
+
+#[test]
+fn conversation_normalizes_edges_without_repeating_first_request() -> TestResult {
+    let mut p = payload();
+    p["originalRequest"] = json!("test");
+    let turns = context(&p)?.conversation();
+    assert_eq!(turns.len(), 1);
+    assert!(turns[0].text.starts_with("test\n\n[SUGGESTION MODE]"));
+    let mut p = payload();
+    p["messages"] = json!([{"role":"assistant","text":"done"},{"role":"user","text":"next"}]);
+    let turns = context(&p)?.conversation();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0].role, "user");
+    assert_eq!(turns[1].role, "assistant");
+    assert_eq!(turns[2].role, "user");
+    assert!(turns[2].text.starts_with("next\n\n[SUGGESTION MODE]"));
+    Ok(())
+}
+
+#[test]
+fn thinking_modes() -> TestResult {
+    assert_eq!(Config::parse(json!({"thinking":"on"}))?.thinking, "high");
+    for (model, mode, max, budget, effort) in [
+        ("a:MAX", "auto", 4300, 4096, "high"),
+        ("Ember", "auto", 2300, 2048, "medium"),
+        ("v4.1-Flash", "auto", 2300, 2048, "medium"),
+        ("any/ember:max", "auto", 4300, 4096, "high"),
+        ("any/ember:max", "off", 120, 0, "off"),
+        ("any/ember:max", "low", 1280, 1024, "low"),
+        ("mini", "medium", 2300, 2048, "medium"),
+        ("mini", "high", 4300, 4096, "high"),
+        ("mini", "xhigh", 8500, 8192, "xhigh"),
+        ("mini", "max", 16800, 16384, "max"),
+        ("r1", "auto", 4300, 4096, "high"),
+        ("Reasoner", "auto", 4300, 4096, "high"),
+        ("thinking-v2", "auto", 4300, 4096, "high"),
+        ("mini", "auto", 120, 0, "off"),
+    ] {
+        let cfg = Config::parse(json!({"thinking":mode}))?;
+        let body = claude_body(&context(&payload())?.conversation(), model, &cfg.thinking);
+        assert_eq!(body["max_tokens"], max);
+        assert_eq!(
+            body["model"],
+            if model == "any/ember:max" {
+                "any/ember"
+            } else {
+                model
+            }
+        );
+        if budget == 0 {
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("output_config").is_none());
+        } else {
+            assert_eq!(
+                body["thinking"],
+                json!({"type":"enabled","budget_tokens":budget})
+            );
+            assert_eq!(body["output_config"], json!({"effort":effort}));
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -129,7 +248,11 @@ fn local_prediction_both_framings() -> std::result::Result<(), Box<dyn std::erro
             }
             Ok(())
         });
-        let body = claude_body(&context(&payload())?, "test/deep:max", "auto");
+        let body = claude_body(
+            &context(&payload())?.conversation(),
+            "test/deep:max",
+            "auto",
+        );
         let response = http::post(&url, "/v1/messages", "", "", &body)?;
         assert_eq!(
             clean(response["content"][1]["text"].as_str().ok_or("text")?),
@@ -153,6 +276,10 @@ fn serve(listener: &TcpListener, expected: &str, reply: Value) -> std::io::Resul
         let line = line?;
         if line.is_empty() {
             break;
+        }
+        if expected.starts_with("GET ") {
+            let lower = line.to_ascii_lowercase();
+            assert!(!lower.starts_with("content-length:") && !lower.starts_with("content-type:"));
         }
         if let Some(length) = line.strip_prefix("Content-Length: ") {
             size = length.parse().unwrap_or_default();
@@ -178,7 +305,15 @@ fn serve(listener: &TcpListener, expected: &str, reply: Value) -> std::io::Resul
 
 #[test]
 fn ollama_auto_tags_then_chat() -> TestResult {
-    for mode in ["auto", "on", "off"] {
+    for (mode, limit) in [
+        ("auto", 1024),
+        ("off", 120),
+        ("low", 512),
+        ("medium", 1024),
+        ("high", 2048),
+        ("xhigh", 4096),
+        ("max", 4096),
+    ] {
         let mut gateway = Gateway::load(Path::new("."), "ollama")?;
         assert_eq!(gateway.url, OLLAMA);
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -193,15 +328,15 @@ fn ollama_auto_tags_then_chat() -> TestResult {
             )?;
             assert_eq!(body["model"], "local:9b");
             assert_eq!(body["stream"], false);
-            assert_eq!(body["options"]["num_predict"], 120);
+            assert_eq!(body["options"]["num_predict"], limit);
             assert_eq!(body["messages"][0]["content"], SYSTEM);
             assert_eq!(body["messages"][1]["role"], "user");
             assert_eq!(
                 body.get("think"),
-                if mode == "off" {
-                    Some(&Value::Bool(false))
-                } else {
-                    None
+                match mode {
+                    "auto" => None,
+                    "off" => Some(&Value::Bool(false)),
+                    _ => Some(&Value::Bool(true)),
                 }
             );
             Ok(())

@@ -495,7 +495,7 @@ export function createEventsChrome(rt: DrawerRuntime, deps: EventsChromeDeps): E
   }
 
   function onChange(event: Event): void {
-    const input = event.target as HTMLInputElement | null;
+    const input = event.target as HTMLInputElement | HTMLSelectElement | null;
     const name = input?.name;
     if (input && (name === "promptSuggestionModel" || name === "promptSuggestionSource" || name === "promptSuggestionThinking")) {
       const field = name === "promptSuggestionModel" ? "model" : name === "promptSuggestionSource" ? "source" : "thinking";

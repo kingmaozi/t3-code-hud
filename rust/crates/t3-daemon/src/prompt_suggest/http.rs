@@ -101,9 +101,8 @@ fn request(
     if auth.bytes().any(|b| !(32..=126).contains(&b)) {
         return Err("INVALID_GATEWAY_SETTINGS");
     }
-    let mut request = format!(
-        "{method} {prefix}{suffix} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\n"
-    );
+    let mut request =
+        format!("{method} {prefix}{suffix} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if suffix.starts_with("/v1/") {
         request.push_str("anthropic-version: 2023-06-01\r\n");
     }
@@ -111,8 +110,15 @@ fn request(
         request.push_str(&auth);
         request.push_str("\r\n");
     }
-    let json = body.map(Value::to_string).unwrap_or_default();
-    request.push_str(&format!("Content-Length: {}\r\n\r\n{json}", json.len()));
+    if let Some(body) = body {
+        let json = body.to_string();
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+            json.len()
+        ));
+    } else {
+        request.push_str("\r\n");
+    }
     let deadline = Instant::now() + timeout;
     let stream =
         TcpStream::connect_timeout(&addr, connect_timeout.min(timeout)).map_err(io_error)?;
