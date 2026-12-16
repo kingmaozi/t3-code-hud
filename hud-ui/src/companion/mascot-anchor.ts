@@ -1,0 +1,394 @@
+// Mascot anchoring at the main composer top-right edge, dual skin.
+// Muse 3D plush PNGs are bundled as data URLs (esbuild png loader).
+// Claude skin is a classic pixel SVG drawn inline — no network assets.
+
+import type { CompanionSkin, CompanionVerdict } from "./types";
+import museAskUrl from "../../../plugins/t3-hub-companion/assets/muse-ask.png";
+import museCheckingUrl from "../../../plugins/t3-hub-companion/assets/muse-checking.png";
+import museOkUrl from "../../../plugins/t3-hub-companion/assets/muse-ok.png";
+import museWarnUrl from "../../../plugins/t3-hub-companion/assets/muse-warn.png";
+
+export type MascotSkin = CompanionSkin;
+export type MascotVisualState =
+  | "idle"
+  | "rewrite"
+  | "complete"
+  | "checking"
+  | "running"
+  | "verifying"
+  | "missing_items"
+  | "waiting_user"
+  | "blocked"
+  | "insufficient_evidence";
+
+export const MUSE_ASSETS = {
+  ask: museAskUrl,
+  checking: museCheckingUrl,
+  ok: museOkUrl,
+  warn: museWarnUrl,
+} as const;
+
+/** complete -> ask (glasses); idle/rewrite -> ok; checking-family -> checking; warn-family -> warn. */
+export function selectMuseAsset(state: MascotVisualState): string {
+  switch (state) {
+    case "complete":
+      return museAskUrl;
+    case "checking":
+    case "running":
+    case "verifying":
+      return museCheckingUrl;
+    case "missing_items":
+    case "waiting_user":
+    case "blocked":
+    case "insufficient_evidence":
+      return museWarnUrl;
+    case "idle":
+    case "rewrite":
+      return museOkUrl;
+  }
+}
+
+export function resolveMascotVisualState(input: {
+  readonly verdict?: CompanionVerdict | null;
+  readonly syncState?: string | null;
+  readonly busy?: boolean;
+  readonly rewriteReady?: boolean;
+}): MascotVisualState {
+  const v = input.verdict;
+  if (v === "complete") return "complete";
+  if (v === "missing_items") return "missing_items";
+  if (v === "waiting_user") return "waiting_user";
+  if (v === "insufficient_evidence") return "insufficient_evidence";
+  const s = input.syncState ?? "";
+  if (s === "verifying") return "verifying";
+  if (s === "running") return "running";
+  if (input.busy) return "checking";
+  if (input.rewriteReady) return "rewrite";
+  if (s === "interrupted") return "blocked";
+  return "idle";
+}
+
+export function resolveMascotVisualStateForVerdict(verdict: CompanionVerdict): MascotVisualState {
+  return resolveMascotVisualState({ verdict });
+}
+
+function stateBadge(state: MascotVisualState): string {
+  if (state === "waiting_user") return "?";
+  if (state === "missing_items" || state === "blocked" || state === "insufficient_evidence") return "!";
+  return "";
+}
+
+function isWarningState(state: MascotVisualState): boolean {
+  return state === "missing_items" || state === "waiting_user" || state === "blocked" || state === "insufficient_evidence";
+}
+
+function isCheckingState(state: MascotVisualState): boolean {
+  return state === "checking" || state === "running" || state === "verifying";
+}
+
+/** Classic pixel Claude: #d97757 body, #e6896b top light, #b85a3d base shade, 4 feet on the border. */
+export function renderClaudePixelSvg(state: MascotVisualState, lively = true): string {
+  const warn = isWarningState(state);
+  const checking = isCheckingState(state);
+  const complete = state === "complete";
+  const eyeShift = checking ? 2 : 0;
+  const badge = stateBadge(state);
+  const badgeText = badge
+    ? `<g class="t3-comp-mascot-badge-svg"><circle cx="40" cy="7" r="6" fill="#dc2626"/><text x="40" y="11" text-anchor="middle" font-size="9" font-weight="700" fill="#ffffff" font-family="monospace">${badge}</text></g>`
+    : "";
+  const glasses = complete
+    ? `<g fill="rgba(255,255,255,0.16)" stroke="#18181b" stroke-width="1.4"><rect x="17" y="17" width="8" height="7"/><rect x="26" y="17" width="8" height="7"/><path d="M25 20h1" stroke="#18181b"/></g>`
+    : "";
+  const thinkDot = checking ? `<circle class="t3-comp-think-dot" cx="39" cy="10" r="2.6" fill="#60a5fa"/>` : "";
+  const rightArm = warn
+    ? `<rect class="t3-comp-claude-arm-r" x="34" y="6" width="5" height="12" fill="#d97757"/><rect x="34" y="6" width="5" height="3" fill="#e6896b"/>`
+    : checking
+      ? `<rect class="t3-comp-claude-arm-r" x="33" y="22" width="7" height="5" fill="#d97757"/><rect x="33" y="22" width="7" height="2" fill="#e6896b"/>`
+      : `<rect class="t3-comp-claude-arm-r" x="34" y="18" width="5" height="9" fill="#d97757"/><rect x="34" y="18" width="5" height="3" fill="#b85a3d"/>`;
+  const livelyClass = lively ? " t3-comp-lively-svg" : "";
+  return `<svg class="t3-comp-claude-svg${livelyClass}" viewBox="0 0 48 48" shape-rendering="crispEdges" aria-hidden="true" focusable="false">` +
+    `<rect x="9" y="18" width="5" height="9" fill="#d97757"/><rect x="9" y="18" width="5" height="3" fill="#e6896b"/>${rightArm}` +
+    `<rect x="14" y="10" width="20" height="22" fill="#d97757"/>` +
+    `<rect x="16" y="8" width="16" height="3" fill="#d97757"/><rect x="14" y="10" width="20" height="4" fill="#e6896b"/><rect x="16" y="8" width="16" height="2" fill="#e6896b"/>` +
+    `<rect x="14" y="28" width="20" height="4" fill="#b85a3d"/>` +
+    `<g class="t3-comp-claude-eyes" fill="#18181b"><rect x="${19 + eyeShift}" y="19" width="3" height="4"/><rect x="${26 + eyeShift}" y="19" width="3" height="4"/></g>` +
+    `<rect x="22" y="26" width="5" height="2" fill="#8a3f27"/>${glasses}${thinkDot}` +
+    `<g fill="#b85a3d"><rect class="t3-comp-claude-foot" x="15" y="32" width="4" height="6"/><rect class="t3-comp-claude-foot" x="20" y="32" width="4" height="6"/><rect class="t3-comp-claude-foot" x="25" y="32" width="4" height="6"/><rect class="t3-comp-claude-foot" x="30" y="32" width="4" height="6"/></g>` +
+    `<g fill="#8a3f27"><rect x="15" y="37" width="4" height="2"/><rect x="20" y="37" width="4" height="2"/><rect x="25" y="37" width="4" height="2"/><rect x="30" y="37" width="4" height="2"/></g>${badgeText}</svg>`;
+}
+
+// ---- anchoring ------------------------------------------------------------
+
+const EXCLUDE_SELECTORS: readonly string[] = [
+  "[data-side-chat-pane]",
+  "[data-subagent-pane]",
+  "[data-subagent-thread-id]",
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  '[aria-modal="true"]',
+];
+
+function safeClosest(el: Element, selector: string): Element | null {
+  try {
+    return el.closest?.(selector) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function rectOf(el: Element): { width: number; height: number; top: number; right: number; bottom: number; left: number } | null {
+  try {
+    const r = el.getBoundingClientRect?.();
+    if (!r) return null;
+    return { width: r.width, height: r.height, top: r.top, right: r.right, bottom: r.bottom, left: r.left };
+  } catch {
+    return null;
+  }
+}
+
+export function isComposerExcluded(el: Element): boolean {
+  for (const sel of EXCLUDE_SELECTORS) {
+    if (safeClosest(el, sel)) return true;
+  }
+  return false;
+}
+
+const NON_CHAT_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
+  "settings", "usage", "pair", "projects", "project", "workspaces", "workspace", "draft", "new",
+]);
+
+export function findMainComposerShell(doc: Document | null | undefined, pathname?: string): Element | null {
+  if (!doc || typeof doc.querySelectorAll !== "function") return null;
+  const path = pathname ?? (typeof location !== "undefined" ? location.pathname : "");
+  const cleanPath = String(path || "").split(/[?#]/, 1)[0] || "";
+  // The packaged shell may sit at "/" or "/index.html" with hash routing; only
+  // an explicit/app-like pathname gets the strict chat-route shape check.
+  const shellDefaultPath = pathname === undefined && (cleanPath === "" || cleanPath === "/" || /index\.html$/i.test(cleanPath));
+  if (!shellDefaultPath) {
+    const segments = cleanPath.split("/").filter(Boolean);
+    // Chat routes are at least /<environment>/<thread> (or the _t3_env_ scoped form).
+    if (segments.length < 2) return null;
+    const first = (segments[0] || "").toLowerCase();
+    if (NON_CHAT_ROUTE_SEGMENTS.has(first)) return null;
+    if (first === "_t3_env_" && segments.length < 3) return null;
+  }
+  let candidates: Element[] = [];
+  try {
+    candidates = Array.from(doc.querySelectorAll('[data-slot="composer-shell"]'));
+  } catch {
+    candidates = [];
+  }
+  if (!candidates.length) {
+    try {
+      candidates = Array.from(doc.querySelectorAll('[data-testid="composer-shell"], [data-composer]'));
+    } catch {
+      candidates = [];
+    }
+  }
+  let fallback: Element | null = null;
+  for (const shell of candidates) {
+    if (isComposerExcluded(shell)) continue;
+    const rect = rectOf(shell);
+    if (rect && (rect.width <= 0 || rect.height <= 0)) continue;
+    let hasEditor = false;
+    try {
+      hasEditor = Boolean(shell.querySelector?.('[data-testid="composer-editor"]'));
+    } catch {
+      hasEditor = false;
+    }
+    if (hasEditor) return shell;
+    if (!fallback) fallback = shell;
+  }
+  return fallback;
+}
+
+export function isComposerOccludedByModal(doc: Document | null | undefined): boolean {
+  if (!doc || typeof doc.querySelectorAll !== "function") return false;
+  try {
+    const dialogs = doc.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+    for (const d of Array.from(dialogs)) {
+      const rect = rectOf(d);
+      if (rect && rect.width > 0 && rect.height > 0 && !safeClosest(d, ".t3-comp-mascot-host")) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+export interface MascotAnchorOptions {
+  readonly document?: Document;
+  readonly onClick?: () => void;
+  readonly initialSkin?: MascotSkin;
+  readonly initialState?: MascotVisualState;
+  readonly livelyMotion?: boolean;
+}
+
+export interface MascotAnchorController {
+  readonly host: HTMLElement;
+  readonly bubbleHost: HTMLElement;
+  setState(state: MascotVisualState): void;
+  setSkin(skin: MascotSkin): void;
+  setLively(lively: boolean): void;
+  refresh(): void;
+  dispose(): void;
+}
+
+export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchorController {
+  const doc = opts.document ?? (typeof document !== "undefined" ? document : null);
+  if (!doc || typeof doc.createElement !== "function" || !doc.body) {
+    throw new Error("mascot_anchor_unavailable");
+  }
+  let skin: MascotSkin = opts.initialSkin ?? "muse-3d";
+  let state: MascotVisualState = opts.initialState ?? "idle";
+  let lively = opts.livelyMotion !== false;
+  let disposed = false;
+  let rafId = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const host = doc.createElement("div");
+  host.className = "t3-comp-mascot-host";
+  host.id = "t3-comp-mascot-host";
+  host.hidden = true;
+
+  const button = doc.createElement("button");
+  button.className = "t3-comp-mascot-btn";
+  button.type = "button";
+  button.setAttribute("aria-label", "伴随小助手");
+  host.appendChild(button);
+
+  const bubbleHost = doc.createElement("div");
+  bubbleHost.className = "t3-comp-bubble-host";
+  host.appendChild(bubbleHost);
+
+  let prevStateClass = "";
+  const renderVisual = (): void => {
+    const warn = isWarningState(state);
+    const badge = stateBadge(state);
+    host.classList.toggle("t3-comp-lively", lively);
+    host.classList.toggle("t3-comp-motion-off", !lively);
+    host.classList.toggle("t3-comp-state-warning", warn);
+    if (prevStateClass) host.classList.remove(prevStateClass);
+    prevStateClass = `t3-comp-state-${state}`;
+    host.classList.add(prevStateClass);
+    let visual: string;
+    if (skin === "claude-pixel") {
+      visual = renderClaudePixelSvg(state, lively);
+    } else {
+      visual = `<img class="t3-comp-avatar" src="${selectMuseAsset(state)}" alt="" draggable="false">`;
+    }
+    const badgeHtml = badge
+      ? `<span class="t3-comp-mascot-badge${state === "waiting_user" ? " is-ask" : ""}" aria-hidden="true">${badge}</span>`
+      : "";
+    button.innerHTML = visual + badgeHtml;
+  };
+
+  const onButtonClick = (): void => {
+    host.classList.remove("t3-comp-poke");
+    // Restart the poke animation on the next frame.
+    const restart = (): void => {
+      if (!disposed) host.classList.add("t3-comp-poke");
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(restart);
+    else restart();
+    opts.onClick?.();
+  };
+  button.addEventListener("click", onButtonClick);
+
+  const position = (): void => {
+    if (disposed) return;
+    const shell = findMainComposerShell(doc);
+    if (!shell || isComposerOccludedByModal(doc)) {
+      host.hidden = true;
+      return;
+    }
+    const rect = rectOf(shell);
+    if (!rect) {
+      host.hidden = true;
+      return;
+    }
+    host.hidden = false;
+    host.style.left = `${Math.max(0, rect.right - 66)}px`;
+    host.style.top = `${Math.max(0, rect.top - 52)}px`;
+  };
+
+  const schedule = (): void => {
+    if (disposed) return;
+    if (typeof requestAnimationFrame === "function") {
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          position();
+        });
+      }
+      return;
+    }
+    if (!timer) {
+      timer = setTimeout(() => {
+        timer = null;
+        position();
+      }, 50);
+    }
+  };
+
+  const view = doc.defaultView ?? (typeof window !== "undefined" ? window : null);
+  const onViewportChange = (): void => schedule();
+  view?.addEventListener?.("resize", onViewportChange);
+  view?.addEventListener?.("scroll", onViewportChange, true);
+
+  let mutation: MutationObserver | null = null;
+  if (typeof MutationObserver === "function") {
+    try {
+      mutation = new MutationObserver(() => schedule());
+      mutation.observe(doc.body, { childList: true, subtree: true, attributes: false });
+    } catch {
+      mutation = null;
+    }
+  }
+
+  doc.body.appendChild(host);
+  renderVisual();
+  position();
+
+  return {
+    host,
+    bubbleHost,
+    setState(next: MascotVisualState): void {
+      if (disposed || next === state) {
+        if (!disposed && next === state) renderVisual();
+        return;
+      }
+      state = next;
+      renderVisual();
+    },
+    setSkin(next: MascotSkin): void {
+      if (disposed) return;
+      skin = next;
+      renderVisual();
+    },
+    setLively(next: boolean): void {
+      if (disposed) return;
+      lively = next;
+      renderVisual();
+    },
+    refresh(): void {
+      if (disposed) return;
+      renderVisual();
+      schedule();
+    },
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      button.removeEventListener("click", onButtonClick);
+      view?.removeEventListener?.("resize", onViewportChange);
+      view?.removeEventListener?.("scroll", onViewportChange, true);
+      mutation?.disconnect();
+      mutation = null;
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      rafId = 0;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      host.remove();
+    },
+  };
+}

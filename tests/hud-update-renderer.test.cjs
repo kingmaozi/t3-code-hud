@@ -253,17 +253,66 @@ test("the mutating RPC sends one authenticated local request even if a response 
   await assert.rejects(window.__t3HubRpc("hub:update:apply", { expectedVersion: "1.0.10" }), /connection dropped/);
   assert.equal(requests.length, 1);
   const [{ url, method, headers, body, redirect }] = requests;
-  assert.equal(url, "http://127.0.0.1:43210/rpc");
+  // Issue #44: hub:update:apply goes ONLY through the sidecar /hub-rpc bridge,
+  // never through __t3HudHttpConfig /rpc, and is never retried.
+  assert.equal(url, "http://127.0.0.1:43212/hub-rpc");
   assert.equal(method, "POST");
-  assert.equal(headers["X-T3-Hud-Token"], "fixture");
+  assert.equal(headers["X-T3-Hud-Token"], "sidecar");
   assert.equal(redirect, "error");
-  assert.deepEqual(JSON.parse(body), { method: "hubCall", args: ["hub:update:apply", { expectedVersion: "1.0.10" }] });
+  assert.deepEqual(JSON.parse(body), { action: "hub:update:apply", payload: { expectedVersion: "1.0.10" } });
 
-  window.__t3HudHttpConfig.url = "https://example.com";
+  window.__t3HubSidecarBridge.url = "https://example.com";
   const unavailable = await window.__t3HubRpc("hub:update:apply", { expectedVersion: "1.0.10" });
   assert.equal(unavailable.ok, false);
   assert.equal(unavailable.code, "HUD_UNAVAILABLE");
   assert.equal(requests.length, 1);
+
+  window.__t3HubSidecarBridge.url = "http://127.0.0.1:43212";
+  window.__t3HubSidecarBridge.token = "";
+  const noToken = await window.__t3HubRpc("hub:update:apply", { expectedVersion: "1.0.10" });
+  assert.equal(noToken.ok, false);
+  assert.equal(noToken.code, "HUD_UNAVAILABLE");
+  assert.equal(requests.length, 1);
+});
+
+test("hub:update:apply rejects out-of-range ports and whitespace-only sidecar tokens", async () => {
+  const requests = [];
+  const window = {
+    __t3HudHttpConfig: { url: "http://127.0.0.1:43210", token: "fixture" },
+    __t3HubSidecarBridge: { url: "http://127.0.0.1:99999", token: "sidecar" },
+  };
+  vm.runInNewContext(sourceBetween("  window.__t3HubRpc = async", "  function formatCompactTokens("), {
+    window,
+    callRpc: () => assert.fail("applying must not call the generic RPC transport"),
+    fetch: async (url, options) => {
+      requests.push({ url, ...options });
+      return { ok: true, json: async () => ({ ok: true, status: "updated" }) };
+    },
+  });
+
+  for (const badUrl of ["http://127.0.0.1:99999", "http://127.0.0.1:65536", "http://127.0.0.1:0"]) {
+    window.__t3HubSidecarBridge.url = badUrl;
+    window.__t3HubSidecarBridge.token = "sidecar";
+    const res = await window.__t3HubRpc("hub:update:apply", { expectedVersion: "1.0.10" });
+    assert.equal(res.ok, false, `${badUrl} must be rejected`);
+    assert.equal(res.code, "HUD_UNAVAILABLE");
+  }
+  assert.equal(requests.length, 0, "no request sent for invalid ports");
+
+  window.__t3HubSidecarBridge.url = "http://127.0.0.1:43212";
+  for (const badToken of ["", "   ", "\t\n"]) {
+    window.__t3HubSidecarBridge.token = badToken;
+    const res = await window.__t3HubRpc("hub:update:apply", { expectedVersion: "1.0.10" });
+    assert.equal(res.ok, false, "whitespace-only token must be rejected");
+    assert.equal(res.code, "HUD_UNAVAILABLE");
+  }
+  assert.equal(requests.length, 0, "no request sent for blank tokens");
+
+  window.__t3HubSidecarBridge.token = "  sidecar  ";
+  const ok = await window.__t3HubRpc("hub:update:apply", { expectedVersion: "1.0.10" });
+  assert.equal(ok.ok, true, "valid port + non-blank token proceeds");
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, "http://127.0.0.1:43212/hub-rpc");
 });
 
 test("renderer update footer syncs bidirectionally via t3-hud-update-state without extra RPCs", async () => {

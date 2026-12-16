@@ -202,7 +202,7 @@ function assertNoDynamicCodeEval(code, outRel) {
   }
 }
 
-export async function buildBundle({ entryRel, outRel, packDrawer = false, isRenderer = false }) {
+export async function buildBundle({ entryRel, outRel, packDrawer = false, isRenderer = false, minifyWhitespace = packDrawer }) {
   const entryPoint = path.isAbsolute(entryRel) ? entryRel : path.join(__dirname, entryRel);
   const outFile = path.isAbsolute(outRel) ? outRel : path.join(repoRoot, outRel);
   if (!fs.existsSync(entryPoint)) {
@@ -213,9 +213,10 @@ export async function buildBundle({ entryRel, outRel, packDrawer = false, isRend
     bundle: true,
     format: "iife",
     target: "es2022",
+    loader: { ".png": "dataurl" },
     charset: "utf8",
     legalComments: isRenderer ? "inline" : "none",
-    minifyWhitespace: packDrawer,
+    minifyWhitespace,
     minifySyntax: false,
     minifyIdentifiers: false,
     write: false,
@@ -292,6 +293,12 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   const onlyDrawer = flags.has("--drawer") && !flags.has("--renderer");
   const onlyRenderer = flags.has("--renderer") && !flags.has("--drawer");
+  const onlyCompanion = flags.has("--companion");
+
+  if (onlyCompanion) {
+    await buildBundle({ entryRel: "src/companion/index.ts", outRel: "plugins/t3-hub-companion/ui.js", packDrawer: false, minifyWhitespace: true });
+    return;
+  }
 
   if (!onlyRenderer) {
     await buildBundle({ entryRel: "src/drawer/index.ts", outRel: "src/hub-drawer-ui.js", packDrawer: true });
@@ -303,6 +310,9 @@ export async function runCli(argv = process.argv.slice(2)) {
       packDrawer: false,
       isRenderer: true,
     });
+  }
+  if (!onlyDrawer && !onlyRenderer) {
+    await buildBundle({ entryRel: "src/companion/index.ts", outRel: "plugins/t3-hub-companion/ui.js", packDrawer: false, minifyWhitespace: true });
   }
 }
 

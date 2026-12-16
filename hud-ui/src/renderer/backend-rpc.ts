@@ -77,20 +77,23 @@ window.__t3HubRpc = async (action: string, payload?: Record<string, unknown>): P
   const bridge = window.__t3HubSidecarBridge;
   const normalizedPayload = payload || {};
   if (action === "hub:update:apply") {
-    // A lost response can follow a successful update. Never resend through another transport.
-    const config = window.__t3HudHttpConfig;
+    // Issue #44: a lost response can follow a successful update. Send exactly
+    // once through the sidecar /hub-rpc bridge; never fall back or retry.
+    const sidecarPortMatch =
+      typeof bridge?.url === "string" ? /^http:\/\/127\.0\.0\.1:(\d{1,5})$/.exec(bridge.url) : null;
+    const sidecarPort = sidecarPortMatch ? Number(sidecarPortMatch[1]) : NaN;
     if (
-      typeof config?.url !== "string" ||
-      !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(config.url) ||
-      typeof config.token !== "string" ||
-      !config.token
+      !sidecarPortMatch ||
+      !(sidecarPort >= 1 && sidecarPort <= 65535) ||
+      typeof bridge?.token !== "string" ||
+      bridge.token.trim().length === 0
     ) {
       return { ok: false, code: "HUD_UNAVAILABLE" };
     }
-    const response = await fetch(config.url + "/rpc", {
+    const response = await fetch(bridge.url + "/hub-rpc", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-T3-Hud-Token": config.token },
-      body: JSON.stringify({ method: "hubCall", args: [action, normalizedPayload] }),
+      headers: { "Content-Type": "application/json", "X-T3-Hud-Token": bridge.token },
+      body: JSON.stringify({ action, payload: normalizedPayload }),
       redirect: "error",
     });
     if (!response.ok) throw new Error("HUD update response unavailable");

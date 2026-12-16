@@ -1,0 +1,16 @@
+{
+  "id": "t3-hub-companion",
+  "name": "T3 Hub Companion",
+  "displayName": "T3 Hub 伴随小助手",
+  "version": "1.0.0",
+  "author": "T3 Hub Official",
+  "category": "companion",
+  "official": true,
+  "description": "对话督导与提示词润色伴侣，支持本地与远端会话脱敏、台账确认、证据溯源与安全填框。",
+  "descriptionEn": "Conversation supervision and prompt-refinement companion with redaction, claim ledger confirmation, evidence tracing, and safe composer fill.",
+  "icon": "layers",
+  "repoUrl": "https://github.com/kingmaozi/t3-code-hud/tree/main/plugins/t3-hub-companion",
+  "slots": ["title-bar", "drawer", "settings-tab"],
+  "ui": "./ui.js",
+  "capabilities": ["companion", "supervision", "ledger", "redaction", "prompt-rewrite"]
+}
