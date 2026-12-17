@@ -42,3 +42,18 @@ CREATE TABLE IF NOT EXISTS blocked_messages(
  scope_key TEXT NOT NULL,message_id TEXT NOT NULL,version INTEGER NOT NULL,
  PRIMARY KEY(scope_key,message_id,version)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS companion_chat_turns(
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ scope_key TEXT NOT NULL,
+ project_id TEXT NOT NULL,
+ thread_id TEXT NOT NULL,
+ role TEXT NOT NULL,
+ redacted_text TEXT NOT NULL,
+ draft_prompt TEXT,
+ verdict TEXT,
+ decision_kind TEXT,
+ refs_json TEXT NOT NULL DEFAULT '[]',
+ created_at_ms INTEGER NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS companion_chat_scope ON companion_chat_turns(scope_key, id);
+CREATE INDEX IF NOT EXISTS companion_chat_project ON companion_chat_turns(project_id, id);

@@ -1,3 +1,5 @@
+mod chat;
+pub use chat::ChatTurn;
 mod ledger;
 mod summaries;
 use crate::*;

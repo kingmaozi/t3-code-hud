@@ -367,6 +367,25 @@ impl Service {
                     json!({"ctoMode":brief.map(|b|b.cto_mode),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
+            "companion:chat:history" => {
+                let limit = match p.get("limit") {
+                    None => 40,
+                    Some(n) if n.is_u64() => n.as_u64().ok_or(Error::Invalid)?.min(100) as usize,
+                    Some(n) if n.is_i64() => 1,
+                    _ => return Err(Error::Invalid),
+                };
+                let all_threads = p
+                    .get("allThreads")
+                    .map(|v| v.as_bool().ok_or(Error::Invalid))
+                    .transpose()?
+                    .unwrap_or(false);
+                if all_threads && !local {
+                    return Err(Error::Invalid);
+                }
+                let (turns, total) = db.list_chat_turns(scope, limit, all_threads)?;
+                Ok(json!({"turns":turns,"total":total}))
+            }
+            "companion:chat:clear" => Ok(json!({"cleared":db.clear_chat_turns(scope)?})),
             "companion:ledger:list" => {
                 Ok(json!({"revision":db.revision(scope)?,"claims":db.claims(scope)?}))
             }
@@ -446,7 +465,7 @@ impl Service {
                 if mode == AnalyzeMode::Ask && text.trim().is_empty() {
                     return Err(Error::Invalid);
                 }
-                let history = parse_history(p)?;
+                let mut history = parse_history(p)?;
                 if !local
                     && state.report.is_null()
                     && !matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask)
@@ -485,6 +504,9 @@ impl Service {
                     .map(workspace::Workspace::context)
                     .transpose()?;
                 let brief = project_brief()?;
+                if !automatic && history.is_empty() {
+                    history = db.recent_chat_history(scope, 6)?;
+                }
                 let mut analysis = Analysis {
                     brief: brief.as_ref(),
                     project_root,
@@ -504,6 +526,8 @@ impl Service {
                 )?;
                 if automatic {
                     state.rounds += 1;
+                } else if !cancel.load(Ordering::Acquire) {
+                    db.append_chat_turn(scope, text, &result, cancel)?;
                 }
                 if (mode == AnalyzeMode::Verdict
                     || (mode == AnalyzeMode::Director && text.trim().is_empty()))

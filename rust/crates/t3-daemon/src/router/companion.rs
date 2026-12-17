@@ -40,6 +40,8 @@ impl HubRouter {
             | "companion:thread:reportRemoteProjection"
             | "companion:analyze"
             | "companion:rewrite"
+            | "companion:chat:history"
+            | "companion:chat:clear"
             | "companion:cancel"
             | "companion:probe"
             | "companion:ledger:list"
@@ -59,7 +61,10 @@ impl HubRouter {
                 return Err(e);
             }
             let env = non_empty_str(p, "environmentId").ok_or_else(invalid)?;
-            if action.starts_with("companion:brief:") || action == "companion:advisor:run" {
+            if action.starts_with("companion:brief:")
+                || action == "companion:advisor:run"
+                || (action == "companion:chat:history" && p["allThreads"] == true)
+            {
                 return Err(invalid());
             }
             if env == "local"
@@ -265,6 +270,30 @@ mod tests {
             .prepare_companion("companion:thread:reportRemoteProjection", &mut remote)
             .map_err(|e| e.to_string())?;
         assert!(remote.get("statePath").is_none() && remote.get("vaultDir").is_none());
+        for action in ["companion:chat:history", "companion:chat:clear"] {
+            let mut local = json!({"threadId":"t","limit":7,"allThreads":true});
+            router
+                .prepare_companion(action, &mut local)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(local["projectId"], "p");
+            assert_eq!(local["limit"], 7);
+            assert_eq!(local["allThreads"], true);
+            let mut scoped = remote.clone();
+            router
+                .prepare_companion(action, &mut scoped)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(scoped["environmentId"], "remote");
+            assert!(scoped.get("statePath").is_none());
+            assert!(router.prepare_companion(action, &mut json!({})).is_err());
+        }
+        remote["allThreads"] = json!(true);
+        assert_eq!(
+            router
+                .prepare_companion("companion:chat:history", &mut remote)
+                .err()
+                .ok_or("remote project history accepted")?["code"],
+            "INVALID_PARAMS"
+        );
         for action in actions {
             let mut payload = json!({});
             if action != "companion:advisor:status" {

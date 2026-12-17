@@ -30,6 +30,9 @@ pub fn open_default(slug: &str, config: Config) -> Result<Self>
 pub fn open(path: &Path, config: Config) -> Result<Self>
 pub fn in_memory(config: Config) -> Result<Self>
 pub fn session(&mut self, scope: &ScopeKey) -> Result<&mut SessionVault>
+pub fn list_chat_turns(&mut self, scope: &ScopeKey, limit: usize, all_threads: bool) -> Result<(Vec<store::ChatTurn>, usize)>
+pub fn clear_chat_turns(&mut self, scope: &ScopeKey) -> Result<usize>
+pub fn recent_chat_history(&self, scope: &ScopeKey, limit: usize) -> Result<Vec<(String, String)>>
 pub fn message(&self, scope: &ScopeKey, id: &str) -> Result<Option<Message>>
 pub fn upsert_redacted_message(&mut self, scope: &ScopeKey, input: &Incoming) -> Result<bool>
 pub fn revoke_by_source_message(&mut self, scope: &ScopeKey, id: &str) -> Result<()>
@@ -102,7 +105,7 @@ pub fn config(self) -> CompanionModelConfig
 
 前端调用 `hubCall(action, payload)`，直接取结果对象。每个下表成功结果另有 `ok:true`。错误为 `{ok:false,code?:string,error?:string,pluginId?:string}`，其中主机项目解析失败可能只有 `error`。模型证据不足是成功响应，由 `analysis.verdict` 判断。插件 ID 为 `t3-hub-companion`，通过现有 `hubPlugins:install {id}` 和 `hubPlugins:setEnabled {id,enabled}` 管理。未安装或禁用时全部接口返回 `PLUGIN_DISABLED`，状态表损坏返回 `PLUGIN_STATE_CORRUPT`。
 
-**作用域 S** 为本地 `{threadId:string,environmentId?:string,projectId?:string,projectRoot?:string,worktreeId?:string,projectSlug?:string}`。环境 ID 提供时用实际 Connect ID。网关核对本机投影和工作树，重写内部身份、SQLite 和 Vault 路径。远端 S 必须给 `{environmentId,projectId,worktreeId,threadId}` 四个非空字符串，不传本地路径，先上报投影。远端永远不读本机消息、Git 或 Memory。所有客户端提供的 `memoryEnabled` 都由主进程覆盖。表中 S + 对象表示合并到同一层。
+**作用域 S** 为本地 `{threadId:string,environmentId?:string,projectId?:string,projectRoot?:string,worktreeId?:string,projectSlug?:string}`。环境 ID 提供时用实际 Connect ID。网关核对本机投影和工作树，重写内部身份、SQLite 和 Vault 路径。远端 S 必须给 `{environmentId,projectId,worktreeId,threadId}` 四个非空字符串，不传本地路径，依赖投影的操作须先上报投影。远端永远不读本机消息、Git 或 Memory。所有客户端提供的 `memoryEnabled` 都由主进程覆盖。表中 S + 对象表示合并到同一层。
 
 | action | payload | 成功结果（省略 ok） |
 | --- | --- | --- |
@@ -115,7 +118,9 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted,workspaceSummary,advisorHint,ctoMode,lastMessageAtMs}`，sync.sequence 是已提交的同步序号，analyzedThrough 初始为 0，仅有效 verdict 或空输入 director 巡检推进，证据不足时保持原值。ctoMode 为本地项目模式，远端为 null。lastMessageAtMs 为当前作用域未删除且已结束流式传输消息的最大创建时间，缺省为 null |
 | `companion:thread:reportRemoteProjection` | S + `{projection:{threadId,sequence,messages,full?,waitingUser?,interrupted?,running?,activeSubagent?}}` | 同 thread:state，消息及删除语义见 M1 |
 | `companion:analyze` | S + `{mode?:"director"\|"verdict"\|"translate_question"\|"rewrite_prompt"\|"ask"\|"predict_next",text?:string,history?:Array<{role:"user"\|"assistant",text:string}>,diffs?:Record<string,string>,automatic?:boolean}` | `{analysis:Final,revision,rounds}`，默认 verdict；ask 必填非空 text、不推进 analyzedThrough、不写台账、远端无投影允许纯文字；predict_next 允许空 text（自动使用默认中文提示）、不推进 analyzedThrough、不写台账、远端无投影时须提供非空 text 否则返回 COMPANION_UNAVAILABLE；history 可选，最多取尾部 6 条（脱敏后单条按 1024 字节截断） |
-| `companion:rewrite` | S + `{text:string,diffs?:Record<string,string>,automatic?:boolean}` | 同 analyze，强制 rewrite_prompt，空输入拒绝 |
+| `companion:rewrite` | S + `{text:string,history?:Array<{role:"user"\|"assistant",text:string}>,diffs?:Record<string,string>,automatic?:boolean}` | 同 analyze，强制 rewrite_prompt，空输入拒绝 |
+| `companion:chat:history` | S + `{limit?:integer,allThreads?:boolean}` | `{turns:ChatTurn[],total:number}`。默认 40 条，限制在 1～100 条，取最新记录按 id 升序返回，total 是截取前的总条数。默认仅当前会话。仅本机允许 `allThreads:true` 查看同项目所有会话，远端请求该选项返回 `INVALID_PARAMS` |
+| `companion:chat:clear` | S | `{cleared:number}`。仅删除当前会话的助手聊天记录，返回删除条数。保留其他会话、主聊天消息镜像、要求和台账事件 |
 | `companion:cancel` | S | `{cancelled:true}`，同作用域在途和排队调用失效 |
 | `companion:ledger:list` | S | `{revision:number,claims:Claim[]}` |
 | `companion:ledger:confirm` | S + `{baseRevision:number,id:string}` | 本地 `{revision,brief,markdown}`，远端 `{revision}`。仅用户明确确认后调用，冲突时重拉。本地立即同步已确认规则和漏项，移除被替代的旧条目 |
@@ -124,6 +129,13 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:redaction:stats` | S | `{messages:number,blocked:number}`，当前镜像消息数和阻断版本数 |
 | `companion:supervise:start` | S | `{supervising:true,maxRounds,l2AutoSendExperimental}` |
 | `companion:supervise:stop` | S | `{supervising:false,maxRounds,l2AutoSendExperimental}`，同时取消分析 |
+
+### 聊天历史
+
+- `ChatTurn={id:number,threadId:string,role:"user"|"assistant",text:string,draftPrompt:string|null,verdict:string|null,decisionKind:string|null,refs:string[],createdAtMs:number}`。时间为 Unix 毫秒。用户消息的草稿和判断为 null，引用为空数组。
+- 手动分析和改写成功且未取消时，按顺序保存非空用户输入和助手回复。先对全文脱敏，再按 UTF-8 字节截断，保留完整字符和脱敏占位符。用户正文和助手回复各限 16 KiB，草稿限 32 KiB。每个作用域保留最近 200 条消息。本机使用项目 SQLite，远端仅在会话内存中保存，查询和清空无需投影。单会话读取仅在活会话内恢复允许显示的业务词，重开服务或跨会话查询均保留脱敏占位符，密钥始终不还原。
+- `companion:chat:history` 单次 JSON 响应预算为 512 KiB，按业务词还原和 JSON 转义后的实际字节数计算。优先保留能放下的最新连续记录，按 id 升序返回。若最新一条就超限，仅裁剪本次返回的正文和草稿，不改写历史。`total` 始终为查询范围内截取前的真实总条数。
+- 手动请求省略 `history` 或传入空数组时，用当前会话最近 6 条脱敏消息填入 `chatHistory`。客户端提供非空历史时只用该历史。`automatic:true` 不自动补入历史，也不写入记录。
 
 ### 设置和返回值
 
@@ -152,8 +164,8 @@ pub fn config(self) -> CompanionModelConfig
 - `route={routeKind:"direct_meta_subscription"|"local_proxy"|"anthropic_direct"|"codex_cli",billingNote:string,baseUrl?:string|null,blockApiKeyFallback?:boolean}`。Claude 仅投影代理 origin，去掉路径、查询与片段。路由来自本机设置，不能代替服务商账单。
 - `codex_cli` 使用本机 Codex 登录态。默认从子进程环境移除 `OPENAI_API_KEY` 和 `CODEX_API_KEY`，仅在 `blockApiKeyFallback=false` 时保留。CLI 在临时只读工作区运行，忽略用户配置与规则，禁用 Shell、应用、浏览器和网页搜索。提示仅通过 stdin 传入。JSONL 中仅允许 `agent_message` 和 `reasoning` 两类 item，只有已完成的前者可作答，其他类型或缺少类型均阻断。
 - `SyncReport={sequence,changed,blocked,state}`。state 为 running、waiting_user、candidate_done、verifying、idle 或 interrupted。自动监督由宿主观察投影后以 automatic=true 发起，受启用状态、静音与轮数限制。默认 L1 仅展示草稿。实验开关本身不发送聊天。
-- `director` 空输入巡检漏项、跑偏、未实测和过度设计，非空输入可在运行中问进度或细化目标。远端无投影仅允许非空 director 输入。director 和 verdict 均可提议台账项。面向用户的 text、summary 和 nextSuggestion 用简明中文。
-- 会话助手的 `primary_action.draft_prompt` 和项目总管的 `draftPrompt` 共用双段提示。非空草稿第一段以 `【大白话目标（可直接改）】` 开头，在一行内用一两句话说明目标、体验和禁区。第二段以 `【给主 AI 的工程细节】` 开头，列出文件或模块边界、红线、先红后绿步骤和验收命令，注明老板修改第一段后以第一段为准。旧格式仍可读取。
+- `director` 空输入巡检漏项、跑偏、未实测和过度设计，非空输入可在运行中问进度或细化目标。远端无投影仅允许非空 director 输入。director 和 verdict 均可提议台账项。会话助手的 `text` 和项目总管的 `summary`、`nextSuggestion` 按 CTO 向非技术 CEO 口头简报的方式写。先说结论，30 秒内讲清进度、有无跑偏或过度设计、影响与风险，给出 1～2 个拍板选项。正文严禁出现目录、绝对或相对路径、代码文件名、行号、Git 分支名或提交哈希、函数名、字段名、接口名和底层开发黑话。仍可用 `NeedRead` 核实代码、文件与改动，把事实转述成业务大白话。
+- 会话助手的 `primary_action.draft_prompt` 和项目总管的 `draftPrompt` 共用双段提示。非空草稿第一段以 `【大白话目标（可直接改）】` 开头，在一行内用一两句话说明目标、体验和禁区，禁止路径、文件名和开发黑话。第二段以 `【给主 AI 的工程细节】` 开头，列出文件或模块边界、红线、先红后绿步骤和验收命令，注明老板修改第一段后以第一段为准。旧格式仍可读取。
 - `decision_kind` 为 `fix_gap | verify_risk | correct_drift | ask_decision | propose_next_scope | ready_to_close`。模型返回 NeedRead 时该字段必须为 null。兼容旧 Final，由缺项、证据不足、等待用户、完成且有草稿、完成且无草稿分别推导为补漏、验证、拍板、下一步或收尾。
 - `Final={type:"Final",decision_kind:DecisionKind,verdict:"complete"|"missing_items"|"insufficient_evidence"|"waiting_user",text:string,refs:string[],primary_action:{draft_prompt:string}|null,hop?:1|2|3|4,usage?:Usage[]}`。每跳 `Usage={inputTokens,cachedTokens,outputTokens}`。missing_items 和成功改写必须带非空草稿；verdict 的 complete、ask 与 predict_next 模式均允许 primary_action 附带 draft_prompt 或为 null。无效模型输出安全降级为 insufficient_evidence，不提供可发送草稿。refs 须为可见消息 ID 或节点 ID。
 - `Message={seq,messageId,version,contentHash,role,actor,streaming,createdAtMs,redactedText,attachmentsMetaJson}`。 `Claim={id,scopeKey,kind,polarity,text,sourceMessageId,sourceVersion,sourceSpan:[start,end],sourceHash,actor,status,supersedesId,expiresAtMs,evidenceIds,revision}`。枚举均用 snake_case，scopeKey 为四维 ID 对象。模型只可提议基于可见人类原文的 claims，宿主补来源、哈希、权限和版本。
