@@ -146,18 +146,9 @@ fn local_state(db: &Connection, thread: &str) -> Result<State> {
         EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status='waiting'),
         EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN ('running','starting','queued','preparing','pending')) OR
         EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND status IN ('running','starting','pending','waiting','queued','in_progress'))",[thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
-    let run_cols = columns(db, "orchestration_v2_projection_runs")?;
-    let latest = [
-        "updated_at",
-        "started_at",
-        "requested_at",
-        "ordinal",
-        "created_at",
-    ]
-    .into_iter()
-    .find(|c| run_cols.contains(*c));
+    let latest = latest_run_order(db)?;
     let interrupted = if let Some(order) = latest {
-        db.query_row(&format!("SELECT status IN ('interrupted','cancelled','canceled','failed') FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY {order} DESC LIMIT 1"),[thread],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false)
+        db.query_row(&format!("SELECT status IN ('interrupted','cancelled','canceled','failed') FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY {order} LIMIT 1"),[thread],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false)
     } else {
         false
     };
@@ -170,6 +161,21 @@ fn local_state(db: &Connection, thread: &str) -> Result<State> {
     } else {
         State::CandidateDone
     })
+}
+pub(crate) fn latest_run_order(db: &Connection) -> Result<Option<&'static str>> {
+    let cols = columns(db, "orchestration_v2_projection_runs")?;
+    if cols.contains("requested_at") && cols.contains("ordinal") {
+        return Ok(Some("requested_at DESC, ordinal DESC"));
+    }
+    Ok([
+        ("updated_at", "updated_at DESC"),
+        ("started_at", "started_at DESC"),
+        ("requested_at", "requested_at DESC"),
+        ("ordinal", "ordinal DESC"),
+        ("created_at", "created_at DESC"),
+    ]
+    .into_iter()
+    .find_map(|(name, order)| cols.contains(name).then_some(order)))
 }
 fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
     Ok(db

@@ -111,6 +111,8 @@ fn analyze(values: Vec<String>, mode: AnalyzeMode) -> Result<Value> {
         scope: &scope,
         memory: mem,
         diffs: &Value::Null,
+        workspace: None,
+        project_root: None,
     };
     ctx.run(
         &MockRunner(Mutex::new(values)),
@@ -278,6 +280,8 @@ fn overflow_skips_runner_and_blank_input_is_rejected() -> Test {
         scope: &scope,
         memory: mem,
         diffs: &Value::Null,
+        workspace: None,
+        project_root: None,
     };
     let runner = MockRunner(Mutex::new(vec![]));
     let cancel = AtomicBool::new(false);
@@ -376,6 +380,8 @@ fn long_thread_materializes_expandable_roots() -> Test {
             vault_dir: Path::new("/absent"),
         },
         diffs: &Value::Null,
+        workspace: None,
+        project_root: None,
     };
     ctx.run(
         &Roots,

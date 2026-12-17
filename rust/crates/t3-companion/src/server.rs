@@ -194,6 +194,9 @@ impl Service {
             );
         }
         let local = scope.environment_id == "local";
+        if !local && state.store.is_none() {
+            state.store = Some(Store::in_memory(cfg.policy()?)?);
+        }
         if state.store.is_none() {
             let key = t3_core::sha256_hex(&serde_json::to_vec(&(
                 &scope.environment_id,
@@ -229,10 +232,26 @@ impl Service {
             state.report = serde_json::to_value(&report)?;
             state.report["state"] = json!(state.lifecycle.observe(scope, &report, synced_through));
         }
+        let workspace = || {
+            if !local {
+                return None;
+            }
+            workspace::Workspace::local(
+                scope,
+                Path::new(p["projectRoot"].as_str()?),
+                &self.hub,
+                Path::new(p["statePath"].as_str()?),
+            )
+        };
         match action {
-            "companion:thread:state" | "companion:thread:reportRemoteProjection" => Ok(
-                json!({"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
-            ),
+            "companion:thread:state" | "companion:thread:reportRemoteProjection" => {
+                let summary = workspace()
+                    .map(|ws| workspace::clean_value(db.session(scope)?, ws.summary()))
+                    .transpose()?;
+                Ok(
+                    json!({"workspaceSummary":summary,"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                )
+            }
             "companion:ledger:list" => {
                 Ok(json!({"revision":db.revision(scope)?,"claims":db.claims(scope)?}))
             }
@@ -305,19 +324,26 @@ impl Service {
                 {
                     return Err(Error::Invalid);
                 }
+                let workspace = workspace();
+                let project_root = workspace.as_ref().map(workspace::Workspace::root);
                 let memory_enabled = local && p["memoryEnabled"] == true;
                 if memory_enabled
-                    && (!Path::new(string(p, "vaultDir")?).is_absolute()
-                        || !Path::new(string(p, "projectRoot")?).is_absolute())
+                    && (!Path::new(string(p, "vaultDir")?).is_absolute() || project_root.is_none())
                 {
                     return Err(Error::Invalid);
                 }
                 let memory = ProjectMemory {
                     memory_enabled,
                     vault_dir: Path::new(p["vaultDir"].as_str().unwrap_or("")),
-                    project_root: Path::new(p["projectRoot"].as_str().unwrap_or("")),
+                    project_root: project_root.unwrap_or(Path::new("")),
                 };
+                let context = workspace
+                    .as_ref()
+                    .map(workspace::Workspace::context)
+                    .transpose()?;
                 let mut analysis = Analysis {
+                    project_root,
+                    workspace: context.as_ref(),
                     store: db,
                     scope,
                     memory,

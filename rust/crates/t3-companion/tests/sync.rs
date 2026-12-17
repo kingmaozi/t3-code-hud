@@ -245,6 +245,14 @@ fn local_state_detects_interrupted_from_requested_at_and_ordinal_runs() -> Resul
         db.sync_local(&s, &req_path)?.state,
         TurnLifecycleState::CandidateDone
     );
+    req_src.execute_batch(
+        "INSERT INTO orchestration_v2_projection_runs VALUES
+            ('t','failed',4,'2026-01-01T00:02:00Z','2026-01-01T00:02:05Z');",
+    )?;
+    assert_eq!(
+        db.sync_local(&s, &req_path)?.state,
+        TurnLifecycleState::Interrupted
+    );
     drop(req_src);
 
     let ord_path = dir.join("ordinal_only.sqlite");
@@ -279,7 +287,23 @@ fn local_state_detects_interrupted_from_requested_at_and_ordinal_runs() -> Resul
     Ok(())
 }
 #[test]
-fn open_default_rejects_unsafe_slugs() {
+fn open_default_rejects_unsafe_slugs() -> Result<()> {
+    // Isolate HOME in a child, without mutating the parallel test runner's environment.
+    if std::env::var_os("COMPANION_SLUG_CHILD").is_none() {
+        let home = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("bunny-slug-{}", std::process::id()));
+        fs::create_dir(&home)?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "open_default_rejects_unsafe_slugs"])
+            .env("HOME", &home)
+            .env("COMPANION_SLUG_CHILD", "1")
+            .status()?;
+        let empty = fs::read_dir(&home)?.next().is_none();
+        fs::remove_dir_all(home)?;
+        assert!(status.success() && empty);
+        return Ok(());
+    }
     let over_limit = "a".repeat(129);
     for bad in [
         "",
@@ -297,4 +321,5 @@ fn open_default_rejects_unsafe_slugs() {
             Err(Error::Invalid)
         ));
     }
+    Ok(())
 }

@@ -1,4 +1,4 @@
-# t3-companion · M2 接口
+# t3-companion · M5 接口
 
 从 crate 根导入类型。下文的 `Result<T>` 是 `std::result::Result<T, t3_companion::Error>`，`Path` 来自 `std::path`，`Value` 来自 `serde_json`。生命周期观察器位于 `t3_companion::sync::Lifecycle`。
 
@@ -109,7 +109,7 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:config:set` | `{config:Partial<Settings>}` | `{config:Settings}`，redaction 和 supervision 按字段合并，数组整体替换，切换底座同时传对应 modelId |
 | `companion:redaction:test` | `{text:string}` | `{outcome:{Masked:{text,kinds:string[]}}}` 或 `{outcome:{Blocked:{kinds:string[]}}}`，独立临时会话 |
 | `companion:probe` | S | `{elapsedMs,usage,route}`，一次固定合成请求，仅用户明确试跑时调用 |
-| `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted}`，sync.sequence 是已提交的同步序号，analyzedThrough 是当前队列最近一次有效 verdict 的序号，初始为 0 |
+| `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted,workspaceSummary}`，sync.sequence 是已提交的同步序号，analyzedThrough 是当前队列最近一次有效 verdict 的序号，初始为 0 |
 | `companion:thread:reportRemoteProjection` | S + `{projection:{threadId,sequence,messages,full?,waitingUser?,interrupted?,running?,activeSubagent?}}` | 同 thread:state，消息及删除语义见 M1 |
 | `companion:analyze` | S + `{mode?:"verdict"\|"translate_question"\|"rewrite_prompt",text?:string,diffs?:Record<string,string>,automatic?:boolean}` | `{analysis:Final,revision,rounds}`，默认 verdict |
 | `companion:rewrite` | S + `{text:string,diffs?:Record<string,string>,automatic?:boolean}` | 同 analyze，强制 rewrite_prompt，空输入拒绝 |
@@ -146,4 +146,24 @@ pub fn config(self) -> CompanionModelConfig
 
 `t3-hub companiond --socket <absolute-path> [--hub-dir <absolute-path>] [--watch-pid <positive-pid>] [--ready-json]`。就绪行 `{ok:true,pid,socket,socketPath}`。主守护进程按需启动，UDS 权限 0600，单连接单 JSON 行，上限 1 MiB。内部请求 `{id,action,payload}`，响应 `{id,result}`。前端必须走主守护进程，不能直连此内部端点。
 
-第一跳由 Rust 拼装项目微索引、硬约束与台账、提取式摘要、回忆指针、最近消息、增量和 diff 清单。diff 来自宿主传入的相对路径到文本的映射，最多 32 项。模型只可请求一次 `{"type":"NeedRead","requests":[...]}`，请求数组含 1 至 4 项。支持 `{op:"search_messages",query}`、`{op:"read_message",id,around?,offset?}`、`{op:"expand_node",id}`、`{op:"read_git_diff",path}`、`{op:"search_project_memory",query}`。回读按请求顺序返回 `{data:string,truncated:boolean}`，单段序列化不超过 4096 字节，整个数组不超过 12288 字节。第二跳只接收 Final。不会根据模型输入打开任意路径或启动 MCP。
+第一跳由 Rust 拼装项目微索引、硬约束与台账、提取式摘要、回忆指针、最近消息、增量、工作区证据和 diff 清单。模型只可请求一次 `{"type":"NeedRead","requests":[...]}`，请求数组含 1 至 4 项。第二跳只接收 Final，不会启动 MCP。
+
+### M5 本地工作区
+
+仅 `environmentId == "local"` 且宿主核验的 `projectRoot` 是无符号链接的现存绝对目录时启用。远端的 `workspaceSummary` 为 `null`，不采集本机项目、计划、Git、Memory 或投影库。远端投影和台账仅保存在当前队列内存中，队列回收、配置重置或进程退出后须重新上报完整投影。
+
+- `companion:thread:state` 返回 `workspaceSummary: {branch:string|null,headShort:string|null,dirtyFiles:number,planTitle:string|null,planCompleted:number,planTotal:number,siblingThreads:number}|null`。dirtyFiles 统计通过路径过滤的改动，包含未跟踪文件。状态查询不生成 diff 正文。无 Git 时分支和提交为 null。
+- `companion:analyze` 和 `companion:rewrite` 的首跳 `workspace` 包含两层、最多 80 项的 tree，合计最多 4096 字节的 docs 摘录，git（最多 60 条状态、8 条提交及 diffStat），plan（优先当前线程，否则同项目最近计划，最多 20 条 text/status，进度按完整清单统计），以及 siblingThreads（排除当前、归档、删除和其他项目，最近 8 条，仅 threadId/title/updatedAt/status）。计划来自 Hub task-plans，兄弟会话查询不访问消息表。
+- 自动 diff 仅含已跟踪改动，每文件最多 16 KiB，二进制或无效 UTF-8 以跳过标记表示。宿主 diffs 优先，同路径覆盖，合并最多 32 项。非 Git 项目仍可分析。所有工作区证据和回读均在本机通过当前会话脱敏，命中阻断即返回 REDACTION_BLOCKED。
+
+| NeedRead 请求 | 范围 |
+| --- | --- |
+| `{op:"search_messages",query}` | 当前会话消息 |
+| `{op:"read_message",id,around?,offset?}` | 已显示的消息 ID |
+| `{op:"expand_node",id}` | 已显示的摘要节点 |
+| `{op:"read_git_diff",path}` | 首跳 diff 清单内的相对路径，仅访问快照 |
+| `{op:"search_project_memory",query}` | 已启用的本机项目 Memory |
+| `{op:"read_project_file",path,offset?}` | 仅本机，常规 UTF-8 文本文件最多 2 MiB。先脱敏，再按 UTF-8 字节偏移读取，默认 0，上限 1 MiB |
+| `{op:"list_project_dir",path?}` | 仅本机，省略或传空串列根目录。按字典序返回最多 60 个项目相对路径，目录带尾斜杠，传参时去掉尾斜杠 |
+
+文件与目录路径按段校验，拒绝绝对路径、穿越、符号链接、敏感文件和构建目录。非法回读安全降级为 insufficient_evidence。回读按请求顺序返回 `{data:string,truncated:boolean}`，单段序列化不超过 4096 字节，整个数组不超过 12288 字节。

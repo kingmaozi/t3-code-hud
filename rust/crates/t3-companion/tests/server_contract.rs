@@ -62,6 +62,54 @@ fn local_completed_before_analysis() -> Result<()> {
     let service = Service::new(&dir.0, Arc::new(Final))?;
     let p = json!({"environmentId":"local","projectId":"p","worktreeId":"w","threadId":"t","statePath":path});
     check_before_analysis(&service, "companion:thread:state", &p);
+    assert_eq!(
+        service
+            .dispatch("companion:thread:state", &p)
+            .get("workspaceSummary"),
+        Some(&Value::Null)
+    );
+    let root = dir.0.join("project");
+    fs::create_dir(&root)?;
+    let mut p = p;
+    p["projectRoot"] = json!(root);
+    let plans = dir.0.join("task-plans");
+    fs::create_dir(&plans)?;
+    let sample = ["sk", "-synthetic", "1010101010"].concat();
+    fs::write(plans.join("t.json"),json!({"threadId":"t","projectRoot":root,"title":sample,"steps":[{"text":"first","status":"completed"},{"text":"last","status":"pending"}]}).to_string())?;
+    let state = service.dispatch("companion:thread:state", &p);
+    let summary = &state["workspaceSummary"];
+    assert_eq!(summary["planCompleted"], 1, "{state}");
+    assert_eq!(summary["planTotal"], 2);
+    assert_eq!(summary["dirtyFiles"], 0);
+    assert_eq!(summary["siblingThreads"], 0);
+    assert!(
+        summary["planTitle"]
+            .as_str()
+            .is_some_and(|s| s.contains("{{API_KEY_"))
+    );
+    assert!(!state.to_string().contains(&sample));
+    fs::write(
+        root.join("README.md"),
+        ["PROD", "_ROOT_", "PASSWORD", "=synthetic"].concat(),
+    )?;
+    p["text"] = json!("rewrite");
+    for action in ["companion:analyze", "companion:rewrite"] {
+        assert_eq!(service.dispatch(action, &p)["code"], "REDACTION_BLOCKED");
+    }
+    symlink(&root, dir.0.join("alias"))?;
+    for invalid in [
+        json!(dir.0.join("alias")),
+        json!(root.join("README.md")),
+        json!("project"),
+    ] {
+        p["projectRoot"] = invalid;
+        assert_eq!(
+            service
+                .dispatch("companion:thread:state", &p)
+                .get("workspaceSummary"),
+            Some(&Value::Null)
+        );
+    }
     Ok(())
 }
 #[test]
@@ -69,6 +117,12 @@ fn remote_completed_before_analysis() -> Result<()> {
     let dir = Fixture::new("remote")?;
     let service = Service::new(&dir.0, Arc::new(Final))?;
     let mut p = json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","projection":{"sequence":1,"threadId":"t","messages":[{"messageId":"m","role":"user","createdAt":1,"text":"ship"}]}});
+    p["projectRoot"] = json!(dir.0);
+    p["statePath"] = json!(dir.0.join("forged.sqlite"));
+    fs::write(
+        dir.0.join("README.md"),
+        ["PROD", "_ROOT_", "PASSWORD", "=synthetic"].concat(),
+    )?;
     let action = "companion:thread:reportRemoteProjection";
     check_before_analysis(&service, action, &p);
     assert_eq!(
@@ -79,6 +133,14 @@ fn remote_completed_before_analysis() -> Result<()> {
         service.dispatch("companion:thread:state", &p)["analyzedThrough"],
         1
     );
+    assert_eq!(
+        service
+            .dispatch("companion:thread:state", &p)
+            .get("workspaceSummary"),
+        Some(&Value::Null)
+    );
+    // Service initialization creates the settings directory. Remote dispatch must leave it empty.
+    assert!(fs::read_dir(dir.0.join("companion"))?.next().is_none());
     p["projection"]["sequence"] = 2.into();
     p["projection"]["messages"] = json!([]);
     let next = service.dispatch(action, &p);

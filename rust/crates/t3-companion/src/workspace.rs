@@ -1,0 +1,720 @@
+//! Host-bound, read-only workspace evidence. Model paths never reach Git.
+use crate::{Error, Result, ScopeKey, sync::latest_run_order};
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::Read,
+    path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use t3_core::SafePathGuard;
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSummary {
+    pub branch: Option<String>,
+    pub head_short: Option<String>,
+    pub dirty_files: usize,
+    pub plan_title: Option<String>,
+    pub plan_completed: usize,
+    pub plan_total: usize,
+    pub sibling_threads: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceContext {
+    pub tree: Vec<String>,
+    pub docs: Vec<(String, String)>,
+    pub git: Option<GitSnapshot>,
+    // Bodies are separately merged into the bounded diff index.
+    #[serde(skip)]
+    pub auto_diffs: Map<String, Value>,
+    pub plan: Option<PlanSnapshot>,
+    pub sibling_threads: Vec<SiblingThread>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSnapshot {
+    pub branch: Option<String>,
+    pub head_short: Option<String>,
+    pub status: Vec<String>,
+    pub recent_commits: Vec<String>,
+    pub diff_stat: String,
+}
+
+#[derive(Serialize)]
+pub struct PlanSnapshot {
+    pub title: String,
+    pub completed: usize,
+    pub total: usize,
+    pub steps: Vec<PlanStep>,
+}
+#[derive(Serialize)]
+pub struct PlanStep {
+    pub text: String,
+    pub status: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiblingThread {
+    pub thread_id: String,
+    pub title: String,
+    pub updated_at: String,
+    pub status: Option<String>,
+}
+
+pub struct Workspace<'a> {
+    guard: SafePathGuard,
+    scope: &'a ScopeKey,
+    hub: &'a Path,
+    state: &'a Path,
+}
+impl<'a> Workspace<'a> {
+    pub fn local(scope: &'a ScopeKey, root: &Path, hub: &'a Path, state: &'a Path) -> Option<Self> {
+        if scope.environment_id != "local" || !root.is_absolute() {
+            return None;
+        }
+        Some(Self {
+            guard: SafePathGuard::open_existing_dir_no_follow(root).ok()?,
+            scope,
+            hub,
+            state,
+        })
+    }
+    pub fn root(&self) -> &Path {
+        self.guard.anchor()
+    }
+    pub fn summary(&self) -> WorkspaceSummary {
+        if !still_bound(&self.guard) {
+            return WorkspaceSummary::default();
+        }
+        let git = git_status(&self.guard).unwrap_or_default();
+        let plan = self.plan();
+        WorkspaceSummary {
+            branch: git.snapshot.branch,
+            head_short: git.snapshot.head_short,
+            dirty_files: git.dirty,
+            plan_completed: plan.as_ref().map_or(0, |p| p.completed),
+            plan_total: plan.as_ref().map_or(0, |p| p.total),
+            plan_title: plan.map(|p| p.title),
+            sibling_threads: self.siblings().unwrap_or_default().len(),
+        }
+    }
+    pub fn context(&self) -> Result<WorkspaceContext> {
+        let mut tree = Vec::new();
+        for entry in list(&self.guard, "", 80)? {
+            if tree.len() == 80 {
+                break;
+            }
+            let dir = entry.strip_suffix('/');
+            if let Some(dir) = dir {
+                tree.push(entry.to_owned());
+                if tree.len() < 80 {
+                    tree.extend(list(&self.guard, dir, 80 - tree.len()).unwrap_or_default());
+                }
+            } else {
+                tree.push(entry);
+            }
+        }
+        let mut auto_diffs = Map::new();
+        let git = git_status(&self.guard).map(|g| g.details(&self.guard, &mut auto_diffs));
+        Ok(WorkspaceContext {
+            tree,
+            docs: docs(&self.guard),
+            git,
+            auto_diffs,
+            plan: self.plan(),
+            sibling_threads: self.siblings().unwrap_or_default(),
+        })
+    }
+    fn plan(&self) -> Option<PlanSnapshot> {
+        let guard =
+            SafePathGuard::open_existing_dir_no_follow(&self.hub.join("task-plans")).ok()?;
+        let mut best = None;
+        for entry in fs::read_dir(guard.anchor()).ok()?.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if !name.ends_with(".json") || is_denied_rel_path(&name) {
+                continue;
+            }
+            let Ok(bytes) = guard.read_regular_limited(&name, 1 << 20) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let same_thread = v["threadId"] == self.scope.thread_id;
+            if !v["steps"].is_array()
+                || v.get("environmentId").is_some_and(|id| id != "local")
+                || v.get("projectId")
+                    .is_some_and(|id| id != &self.scope.project_id)
+                || match v["projectRoot"].as_str() {
+                    Some(root) if !root.is_empty() => Path::new(root) != self.root(),
+                    _ => !same_thread,
+                }
+            {
+                continue;
+            }
+            let updated = v["updatedAt"]
+                .as_str()
+                .filter(|s| s.is_ascii())
+                .and_then(t3_memory::time::parse_iso_to_epoch_ms)
+                .or_else(|| v["updatedAt"].as_i64())
+                .unwrap_or_default();
+            let key = (same_thread, updated, name);
+            if best.as_ref().is_none_or(|(old, _)| key > *old) {
+                best = Some((key, v));
+            }
+        }
+        let (_, v) = best?;
+        let steps = v["steps"].as_array()?;
+        Some(PlanSnapshot {
+            title: clip(v["title"].as_str().unwrap_or_default(), 512).into(),
+            completed: steps
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s["status"].as_str(),
+                        Some("completed" | "complete" | "done" | "finished" | "checked")
+                    )
+                })
+                .count(),
+            total: steps.len(),
+            steps: steps
+                .iter()
+                .take(20)
+                .filter_map(|s| {
+                    Some(PlanStep {
+                        text: clip(s["text"].as_str()?, 1024).into(),
+                        status: clip(s["status"].as_str().unwrap_or("pending"), 64).into(),
+                    })
+                })
+                .collect(),
+        })
+    }
+    fn siblings(&self) -> Result<Vec<SiblingThread>> {
+        let db =
+            t3_telemetry::store::open_readonly_sqlite(self.state)?.ok_or(Error::Unavailable)?;
+        let status=latest_run_order(&db)?.map_or_else(||"NULL".into(),|order|format!(
+            "(SELECT status FROM orchestration_v2_projection_runs r WHERE r.thread_id=t.thread_id ORDER BY {order} LIMIT 1)"
+        ));
+        let mut stmt=db.prepare(&format!(
+            "SELECT t.thread_id, coalesce(t.title,''), coalesce(CAST(t.updated_at AS TEXT),''), {status}
+            FROM orchestration_v2_projection_threads t
+            WHERE t.project_id=?1 AND t.thread_id<>?2 AND t.deleted_at IS NULL AND t.archived_at IS NULL
+            ORDER BY t.updated_at DESC, t.thread_id LIMIT 8"
+        ))?;
+        Ok(stmt
+            .query_map([&self.scope.project_id, &self.scope.thread_id], |r| {
+                Ok(SiblingThread {
+                    thread_id: r.get(0)?,
+                    title: clip(&r.get::<_, String>(1)?, 512).into(),
+                    updated_at: r.get(2)?,
+                    status: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+pub fn is_denied_rel_path(path: &str) -> bool {
+    path.len() > 512
+        || path.contains("..")
+        || path.contains(['~', '\\', ':'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| {
+            let s = part.to_ascii_lowercase();
+            matches!(
+                s.as_str(),
+                "" | "."
+                    | ".."
+                    | ".git"
+                    | "node_modules"
+                    | "target"
+                    | "dist"
+                    | "build"
+                    | ".next"
+                    | ".nuxt"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | ".cache"
+                    | ".turbo"
+                    | ".env"
+                    | ".npmrc"
+                    | ".netrc"
+                    | ".pypirc"
+            ) || [".env.", "credentials", "secrets"]
+                .iter()
+                .any(|p| s.starts_with(p))
+                || ["id_rsa", "id_ed25519", ".sqlite-", ".db-"]
+                    .iter()
+                    .any(|p| s.contains(p))
+                || [
+                    ".pem",
+                    ".key",
+                    ".p12",
+                    ".pfx",
+                    ".jks",
+                    ".keystore",
+                    ".sqlite",
+                    ".db",
+                ]
+                .iter()
+                .any(|p| s.ends_with(p))
+                || s.contains("secret")
+                    && [".json", ".yaml", ".yml", ".toml"]
+                        .iter()
+                        .any(|p| s.ends_with(p))
+        })
+}
+fn clip(s: &str, n: usize) -> &str {
+    &s[..s.floor_char_boundary(n.min(s.len()))]
+}
+
+fn file_text(guard: &SafePathGuard, rel: &str) -> Result<String> {
+    if is_denied_rel_path(rel) {
+        return Err(Error::Invalid);
+    }
+    let bytes = guard
+        .read_regular_limited(rel, 2 << 20)
+        .map_err(|_| Error::Invalid)?;
+    if bytes.contains(&0) {
+        return Err(Error::Invalid);
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Invalid)
+}
+pub(crate) fn slice(text: &str, offset: usize, max_bytes: usize) -> Result<(String, bool)> {
+    if offset > text.len() {
+        return Err(Error::Invalid);
+    }
+    let tail = &text[text.ceil_char_boundary(offset)..];
+    let chunk = clip(tail, max_bytes);
+    Ok((chunk.into(), chunk.len() < tail.len()))
+}
+pub fn read_project_file(
+    project_root: &Path,
+    rel_path: &str,
+    offset: usize,
+    max_bytes: usize,
+) -> Result<(String, bool)> {
+    let guard = SafePathGuard::open_existing_dir_no_follow(project_root)?;
+    slice(&file_text(&guard, rel_path)?, offset, max_bytes)
+}
+pub fn list_project_dir(project_root: &Path, rel_path: &str, limit: usize) -> Result<Vec<String>> {
+    let guard = SafePathGuard::open_existing_dir_no_follow(project_root)?;
+    list(&guard, rel_path, limit)
+}
+// std::fs::read_dir and Command::current_dir take paths rather than dirfds.
+// Recheck their absolute pathname against the pinned guard before and after use.
+fn still_bound(guard: &SafePathGuard) -> bool {
+    SafePathGuard::open_existing_dir_no_follow(guard.anchor())
+        .is_ok_and(|current| (current.dev(), current.ino()) == (guard.dev(), guard.ino()))
+}
+fn list(guard: &SafePathGuard, rel: &str, limit: usize) -> Result<Vec<String>> {
+    if !still_bound(guard) || (!rel.is_empty() && is_denied_rel_path(rel)) {
+        return Err(Error::Invalid);
+    }
+    let dir = Path::new(rel);
+    let (_pin, dev, ino) = guard
+        .open_verified_dir(dir, false)
+        .map_err(|_| Error::Invalid)?;
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(guard.anchor().join(dir))?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let mut path = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        if is_denied_rel_path(&path) {
+            continue;
+        }
+        // Revalidate each returned name through the pinned root, even if a
+        // directory was replaced during enumeration.
+        if guard.open_verified_dir(Path::new(&path), false).is_ok() {
+            path.push('/');
+        } else if guard.open_regular_nofollow(&path).is_err() {
+            continue;
+        }
+        names.insert(path);
+        if names.len() > limit {
+            names.pop_last();
+        }
+    }
+    let (_, after_dev, after_ino) = guard.open_verified_dir(dir, false)?;
+    if !still_bound(guard) || (dev, ino) != (after_dev, after_ino) {
+        return Err(Error::Invalid);
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn docs(guard: &SafePathGuard) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut remaining = 4096;
+    for name in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "README.md",
+        "README.zh-CN.md",
+        "docs/HANDOFF.md",
+        "docs/architecture-wiki/INDEX.md",
+        "package.json",
+        "Cargo.toml",
+    ] {
+        if remaining <= name.len() {
+            break;
+        }
+        let Ok(mut text) = file_text(guard, name) else {
+            continue;
+        };
+        if name == "package.json" {
+            let Ok(Value::Object(mut obj)) = serde_json::from_str(&text) else {
+                continue;
+            };
+            obj.retain(|key, _| matches!(key.as_str(), "name" | "version" | "scripts"));
+            text = Value::Object(obj).to_string();
+        } else if name == "Cargo.toml" {
+            text = cargo_summary(&text);
+        }
+        let excerpt = clip(&text, remaining - name.len());
+        if !excerpt.is_empty() {
+            remaining -= name.len() + excerpt.len();
+            out.push((name.into(), excerpt.into()));
+        }
+    }
+    out
+}
+// Only include simple manifest declarations. Do not copy dependency or tool sections.
+fn cargo_summary(text: &str) -> String {
+    let mut section = "";
+    let mut lines = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+            if matches!(section, "[workspace]" | "[package]" | "[workspace.package]") {
+                lines.push(line);
+            }
+        } else if let Some((key, _)) = line.split_once('=') {
+            let keep = match section {
+                "[workspace]" => matches!(key.trim(), "members" | "resolver" | "default-members"),
+                "[package]" | "[workspace.package]" => matches!(
+                    key.trim(),
+                    "name"
+                        | "version"
+                        | "edition"
+                        | "rust-version"
+                        | "version.workspace"
+                        | "edition.workspace"
+                ),
+                _ => false,
+            };
+            if keep {
+                lines.push(line);
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+const SUMMARY_TIMEOUT: Duration = Duration::from_millis(1500);
+const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
+const DIFF_LIMIT: usize = 16 << 10;
+
+fn drain(mut pipe: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.by_ref().take(limit as u64).read_to_end(&mut bytes)?;
+    std::io::copy(&mut pipe, &mut std::io::sink())?;
+    Ok(bytes)
+}
+fn run_git(
+    root: &SafePathGuard,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if !still_bound(root) || root.assert_no_symlink_segments(".git", false).is_err() {
+        return None;
+    }
+    let start = Instant::now();
+    let mut child = Command::new("git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .current_dir(root.anchor())
+        .args([
+            "--no-pager",
+            "--no-optional-locks",
+            "--literal-pathspecs",
+            "--git-dir=.git",
+            "--work-tree=.",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "log.showSignature=false",
+        ])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let result = (|| {
+        let stdout = child.stdout.take()?;
+        let stderr = child.stderr.take()?;
+        let out = thread::Builder::new()
+            .spawn(move || drain(stdout, max_bytes))
+            .ok()?;
+        let err = thread::Builder::new()
+            .spawn(move || drain(stderr, 4096))
+            .ok()?;
+        while start.elapsed() < timeout {
+            if out.is_finished()
+                && err.is_finished()
+                && let Some(status) = child.try_wait().ok()?
+            {
+                err.join().ok()?.ok()?;
+                return status.success().then(|| out.join().ok()?.ok()).flatten();
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        None
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.filter(|_| still_bound(root) && root.assert_no_symlink_segments(".git", false).is_ok())
+}
+
+#[derive(Default)]
+struct GitStatus {
+    snapshot: GitSnapshot,
+    dirty: usize,
+    tracked: Vec<String>,
+}
+fn git_status(guard: &SafePathGuard) -> Option<GitStatus> {
+    // Never implicitly discover a repository in a parent directory. Linked
+    // worktrees use a regular .git file instead of a directory.
+    if guard.open_verified_dir(Path::new(".git"), false).is_err()
+        && guard.open_regular_nofollow(".git").is_err()
+    {
+        return None;
+    }
+    let started = Instant::now();
+    // Git status can execute repository-defined clean filters even for a read.
+    let keys = run_git(
+        guard,
+        &["config", "--name-only", "--list", "-z"],
+        SUMMARY_TIMEOUT,
+        65536,
+    )?;
+    if keys.len() == 65536
+        || keys.split(|b| *b == 0).any(|k| {
+            k.starts_with(b"filter.") && (k.ends_with(b".clean") || k.ends_with(b".process"))
+        })
+    {
+        return None;
+    }
+    let bytes = run_git(
+        guard,
+        &[
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--untracked-files=all",
+            "-z",
+        ],
+        SUMMARY_TIMEOUT.checked_sub(started.elapsed())?,
+        1 << 20,
+    )?;
+    let mut git = GitStatus::default();
+    for record in bytes.split_inclusive(|b| *b == 0) {
+        let Some(line) = record
+            .strip_suffix(&[0])
+            .and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            continue;
+        };
+        if let Some(branch) = line.strip_prefix("# branch.head ") {
+            git.snapshot.branch = Some(clip(branch, 256).into());
+            continue;
+        }
+        if let Some(oid) = line.strip_prefix("# branch.oid ") {
+            git.snapshot.head_short = oid
+                .get(..7)
+                .filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned);
+            continue;
+        }
+        let (status, path) = if let Some(path) = line.strip_prefix("? ") {
+            ("??", path)
+        } else {
+            let n = match line.as_bytes().first() {
+                Some(b'1') => 9,
+                Some(b'u') => 11,
+                _ => continue,
+            };
+            let parts: Vec<_> = line.splitn(n, ' ').collect();
+            if parts.len() != n || parts[3..6].contains(&"120000") {
+                continue;
+            }
+            (parts[1], parts[n - 1])
+        };
+        if is_denied_rel_path(path) {
+            continue;
+        }
+        if guard.open_regular_nofollow(path).is_err()
+            && !(status.contains('D') && guard.assert_no_symlink_segments(path, true).is_ok())
+        {
+            continue;
+        }
+        git.dirty += 1;
+        if git.snapshot.status.len() < 60 {
+            git.snapshot.status.push(format!("{status} {path}"));
+        }
+        if status != "??" && git.tracked.len() < 32 {
+            git.tracked.push(path.into());
+        }
+    }
+    Some(git)
+}
+impl GitStatus {
+    fn details(mut self, root: &SafePathGuard, diffs: &mut Map<String, Value>) -> GitSnapshot {
+        let head = self.snapshot.head_short.is_some();
+        if head
+            && let Some(log) = run_git(
+                root,
+                &[
+                    "log",
+                    "-n",
+                    "8",
+                    "--oneline",
+                    "--no-decorate",
+                    "--no-show-signature",
+                ],
+                SUMMARY_TIMEOUT,
+                32768,
+            )
+            && let Ok(log) = String::from_utf8(log)
+        {
+            self.snapshot.recent_commits =
+                log.lines().take(8).map(|s| clip(s, 512).into()).collect();
+        }
+        if self.tracked.is_empty() {
+            return self.snapshot;
+        }
+        // Limit both the stat and patches to vetted literal paths. Disable
+        // external drivers, text conversion, rename detection and submodules.
+        let start = Instant::now();
+        let modes: &[&str] = if head { &["HEAD"] } else { &["--cached", ""] };
+        let diff = |mode: &str, stat: bool, paths: &[&str], limit: usize| {
+            let mut args = vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ];
+            if stat {
+                args.push("--stat");
+            }
+            if !mode.is_empty() {
+                args.push(mode);
+            }
+            args.push("--");
+            args.extend_from_slice(paths);
+            run_git(
+                root,
+                &args,
+                DIFF_TIMEOUT.checked_sub(start.elapsed())?,
+                limit,
+            )
+        };
+        let paths = self.tracked.iter().map(String::as_str).collect::<Vec<_>>();
+        for mode in modes {
+            if let Some(stat) =
+                diff(mode, true, &paths, 8192).and_then(|b| String::from_utf8(b).ok())
+            {
+                self.snapshot.diff_stat.push_str(&stat);
+            }
+        }
+        for path in self.tracked {
+            let mut patch = String::new();
+            for mode in modes {
+                let Some(bytes) = diff(mode, false, &[&path], DIFF_LIMIT + 4) else {
+                    patch.clear();
+                    break;
+                };
+                let text = match std::str::from_utf8(&bytes) {
+                    Ok(s) => Some(s),
+                    Err(e) if e.error_len().is_none() && bytes.len() > DIFF_LIMIT => {
+                        std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()
+                    }
+                    Err(_) => None,
+                };
+                let Some(s) = text.filter(|s| {
+                    !s.contains('\0') && !s.lines().any(|l| l.starts_with("Binary files "))
+                }) else {
+                    patch = "[skipped: binary or non-UTF-8]".into();
+                    break;
+                };
+                patch.push_str(clip(s, DIFF_LIMIT - patch.len()));
+                if patch.len() >= DIFF_LIMIT {
+                    break;
+                }
+            }
+            if !patch.is_empty() {
+                diffs.insert(path, Value::String(patch));
+            }
+        }
+        self.snapshot
+    }
+}
+
+// Scan individual strings before JSON escaping can hide delimiters from Magpie.
+pub(crate) fn clean_value(vault: &mut crate::SessionVault, data: impl Serialize) -> Result<Value> {
+    fn visit(vault: &mut crate::SessionVault, value: &mut Value) -> Result<()> {
+        match value {
+            Value::String(s) => *s = vault.clean(s)?,
+            Value::Array(a) => {
+                for item in a {
+                    visit(vault, item)?;
+                }
+            }
+            Value::Object(o) => {
+                for item in o.values_mut() {
+                    visit(vault, item)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    let mut value = serde_json::to_value(data)?;
+    visit(vault, &mut value)?;
+    Ok(value)
+}
