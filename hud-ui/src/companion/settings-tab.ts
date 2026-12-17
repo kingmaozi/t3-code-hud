@@ -12,6 +12,8 @@ import type {
   CompanionSettings,
 } from "./types";
 import { REDACTION_KINDS } from "./types";
+import { clampAdvisorInt, DEFAULT_ADVISOR_SETTINGS, type CompanionAdvisorLimitKey, type CompanionAdvisorStatus } from "./handoff-types";
+export { clampAdvisorInt };
 
 export interface CompanionSettingsViewState {
   readonly settings: CompanionSettings | null;
@@ -26,6 +28,7 @@ export interface CompanionSettingsViewState {
   readonly ruleAction: string;
   readonly savingRule: boolean;
   readonly refreshingRoute: boolean;
+  readonly advisorStatus?: CompanionAdvisorStatus | null;
 }
 
 export interface SettingsHelpers {
@@ -154,7 +157,36 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
     `<label class="t3-comp-check"><input type="checkbox" name="companionL2Experimental"${checked(s.supervision.l2AutoSendExperimental)}><span>${esc(tr("实验：允许 L2 自动发送", "Experimental: allow L2 auto-send"))}</span></label>` +
     `<p class="t3-comp-warn-note">${esc(tr("默认关闭。开启也仅是实验开关，小助手不会替你自动发送消息——填入后仍需你确认。", "Off by default. Even when on (experimental), the companion never sends for you — filled text still needs your confirmation."))}</p>` +
     `<p class="t3-comp-meta">${esc(tr("已静音会话数", "Muted threads"))}：${esc(String(s.mutedThreads.length))}</p>` +
-    `</section></div>`;
+    `</section>` + renderAdvisorSettings(vm, h) + `</div>`;
+}
+
+function advisorNumField(name: string, label: string, value: number, min: number, max: number, h: SettingsHelpers): string {
+  return `<label class="t3-comp-field"><span>${escLabel(label, h)}</span><input class="t3-comp-input" type="number" min="${min}" max="${max}" name="${name}" value="${escLabel(String(value), h)}"></label>`;
+}
+function escLabel(v: string, { esc }: SettingsHelpers): string { return esc(v); }
+
+function renderAdvisorSettings(vm: CompanionSettingsViewState, h: SettingsHelpers): string {
+  const { tr, esc } = h;
+  const s = vm.settings; if (!s) return "";
+  const a = s.advisor ?? DEFAULT_ADVISOR_SETTINGS;
+  const status = vm.advisorStatus;
+  const statusText = status
+    ? status.available ? tr("外援程序已就绪（不占主 AI 额度）", "Advisor ready (separate quota)") : (status.reason || tr("外援程序未就绪", "Advisor unavailable"))
+    : tr("正在确认外援状态…", "Checking advisor status…");
+  const num = (key: CompanionAdvisorLimitKey, name: string, label: string, min: number, max: number): string =>
+    advisorNumField(name, label, a[key], min, max, h);
+  return `<section class="t3-comp-card"><h4>${esc(tr("Gemini.app Neon 外援雷达", "Gemini.app Neon advisor radar"))}</h4>` +
+    `<p class="t3-comp-meta">${esc(statusText)}</p>` +
+    `<label class="t3-comp-check"><input type="checkbox" name="companionAdvisorEnabled"${checked(a.enabled)}><span>${esc(tr("启用外援", "Enable advisor"))}</span></label>` +
+    `<label class="t3-comp-check"><input type="checkbox" name="companionAdvisorAuto"${checked(a.autoEscalate)}><span>${esc(tr("自动请外援", "Auto advisor"))}</span></label>` +
+    num("cooldownMins", "companionAdvisorCooldown", tr("自动外援冷却（分钟，1–240）", "Advisor cooldown (mins, 1–240)"), 1, 240) +
+    num("maxAutoPerThread", "companionAdvisorMaxAuto", tr("单会话自动上限（次，1–50）", "Per-thread auto cap (1–50)"), 1, 50) +
+    num("dirtyFilesThreshold", "companionAdvisorDirty", tr("改动文件阈值（1–200）", "Dirty files threshold (1–200)"), 1, 200) +
+    num("turnsHygieneThreshold", "companionAdvisorHygiene", tr("主会话轮次阈值（4–200）", "Thread turns threshold (4–200)"), 4, 200) +
+    num("stalledTurnsThreshold", "companionAdvisorStalled", tr("停滞轮次阈值（3–50）", "Stalled turns threshold (3–50)"), 3, 50) +
+    num("projectTurnsThreshold", "companionAdvisorProjectTurns", tr("项目轮次阈值（6–500）", "Project turns threshold (6–500)"), 6, 500) +
+    num("projectSessionsThreshold", "companionAdvisorProjectSessions", tr("项目会话数阈值（2–50）", "Project sessions threshold (2–50)"), 2, 50) +
+    `<p class="t3-comp-meta">${esc(tr("自动外援只给建议和草稿，不自动发送；计数达上限后只提示、不再自动调用。", "Auto advisor only suggests drafts — never sends; it stops auto-calling at the cap."))}</p></section>`;
 }
 
 function sRouteBase(route: CompanionRoute | null): string {

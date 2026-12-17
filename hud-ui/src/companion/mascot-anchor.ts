@@ -230,9 +230,15 @@ export function isComposerOccludedByModal(doc: Document | null | undefined): boo
   return false;
 }
 
+export interface MascotMicroPill {
+  readonly text: string;
+  readonly tone: "idle" | "checking" | "advisor" | "warn" | "ask" | "ok";
+}
+
 export interface MascotAnchorOptions {
   readonly document?: Document;
   readonly onClick?: () => void;
+  readonly onPillClick?: () => void;
   readonly initialSkin?: MascotSkin;
   readonly initialState?: MascotVisualState;
   readonly livelyMotion?: boolean;
@@ -241,9 +247,11 @@ export interface MascotAnchorOptions {
 export interface MascotAnchorController {
   readonly host: HTMLElement;
   readonly bubbleHost: HTMLElement;
+  readonly microPill: HTMLElement;
   setState(state: MascotVisualState): void;
   setSkin(skin: MascotSkin): void;
   setLively(lively: boolean): void;
+  setMicroPill(pill: MascotMicroPill | null): void;
   refresh(): void;
   dispose(): void;
 }
@@ -274,6 +282,19 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   const bubbleHost = doc.createElement("div");
   bubbleHost.className = "t3-comp-bubble-host";
   host.appendChild(bubbleHost);
+
+  const microPillEl = doc.createElement("button");
+  microPillEl.className = "t3-comp-micro-pill is-idle";
+  microPillEl.type = "button";
+  microPillEl.setAttribute("aria-label", "伴随小助手状态");
+  microPillEl.textContent = "小助手";
+  microPillEl.hidden = true;
+  const onPillClick = (): void => {
+    if (disposed) return;
+    (opts.onPillClick ?? opts.onClick)?.();
+  };
+  microPillEl.addEventListener("click", onPillClick);
+  host.appendChild(microPillEl);
 
   let prevStateClass = "";
   const renderVisual = (): void => {
@@ -371,6 +392,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   return {
     host,
     bubbleHost,
+    microPill: microPillEl,
     setState(next: MascotVisualState): void {
       if (disposed || next === state) {
         if (!disposed && next === state) renderVisual();
@@ -389,6 +411,17 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       lively = next;
       renderVisual();
     },
+    setMicroPill(pill: MascotMicroPill | null): void {
+      if (disposed) return;
+      if (!pill) {
+        microPillEl.hidden = true;
+        return;
+      }
+      // textContent only — pill text is never parsed as HTML.
+      microPillEl.textContent = pill.text;
+      microPillEl.className = `t3-comp-micro-pill is-${pill.tone}`;
+      microPillEl.hidden = false;
+    },
     refresh(): void {
       if (disposed) return;
       renderVisual();
@@ -398,6 +431,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       if (disposed) return;
       disposed = true;
       button.removeEventListener("click", onButtonClick);
+      microPillEl.removeEventListener("click", onPillClick);
       view?.removeEventListener?.("resize", onViewportChange);
       view?.removeEventListener?.("scroll", onViewportChange, true);
       mutation?.disconnect();

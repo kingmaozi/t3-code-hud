@@ -9,6 +9,7 @@ import {
   type CompanionSettings,
 } from "./types";
 import type { CompanionClient, CompanionViewState, SettingsUpdate } from "./companion-client";
+import { clampAdvisorInt, narrowAdvisorAdvice, narrowProjectBrief, type CompanionAdvisorLimitKey, type CompanionAdvisorSettings } from "./handoff-types";
 
 export interface CompanionActionsDeps {
   readonly ctx: PluginContext;
@@ -18,6 +19,7 @@ export interface CompanionActionsDeps {
   readonly fillDraft: (draft: string) => Promise<void>;
   readonly runAnalyze: (mode: "verdict" | "translate_question", text?: string) => Promise<void>;
   readonly runRewrite: (text: string) => Promise<void>;
+  readonly runAdvisor?: (opts: { readonly automatic: boolean; readonly trigger?: string; readonly question?: string }) => Promise<void>;
   readonly toggleMute: () => Promise<void>;
   readonly fail: (error: unknown) => void;
   readonly renderPanes: (explicit?: boolean) => void;
@@ -53,7 +55,55 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     }
   };
 
+  const applyBrief = (res: Record<string, unknown>, expectedWriteSeq?: number): void => {
+    if (expectedWriteSeq !== undefined && expectedWriteSeq !== client.briefWriteSeq()) return;
+    state.brief = narrowProjectBrief(res["brief"]);
+    state.briefMarkdown = typeof res["markdown"] === "string" ? res["markdown"] : state.briefMarkdown;
+    const advice = narrowAdvisorAdvice(res["advice"]);
+    if (advice) state.lastAdvice = advice;
+    deps.renderPanes();
+  };
+  const briefCall = (op: string, action: Parameters<typeof callRpc>[0], extra: Record<string, unknown>): void => {
+    void withBusy(op, async () => {
+      const atEpoch = client.epoch();
+      const req = callRpc(action, extra, { op });
+      const atBriefSeq = client.briefWriteSeq();
+      const res = await req;
+      if (atEpoch !== client.epoch() || ctx.isDisposed()) return;
+      applyBrief(res, atBriefSeq);
+    });
+  };
+
   const click: Record<string, (target: HTMLElement, id: string | undefined, event: Event) => void> = {
+    "companion-brief-refresh": () => { briefCall("brief-refresh", "companion:brief:refresh", {}); },
+    "companion-brief-copy": () => {
+      if (!state.briefMarkdown) return;
+      void ctx.copyText(state.briefMarkdown).then(() => ctx.toast(tr("交接单已复制，去新对话粘贴即可。", "Handoff brief copied — paste it into a new chat."))).catch(() => undefined);
+    },
+    "companion-brief-promote-text": () => {
+      const text = state.briefRuleText.trim();
+      if (!text) return;
+      state.briefRuleText = "";
+      briefCall("brief-promote", "companion:brief:promote", { text });
+    },
+    "companion-brief-promote-claim": (target, id) => {
+      const claimId = id || target.dataset?.id || "";
+      if (!claimId) return;
+      briefCall("brief-promote", "companion:brief:promote", { claimId });
+    },
+    "companion-brief-dismiss": (target, id) => {
+      const itemId = id || target.dataset?.id || "";
+      if (!itemId) return;
+      briefCall("brief-dismiss", "companion:brief:dismiss", { id: itemId });
+    },
+    "companion-advisor-run": () => {
+      if (deps.runAdvisor) void deps.runAdvisor({ automatic: false });
+      else briefCall("advisor-run", "companion:advisor:run", { automatic: false });
+    },
+    "companion-advisor-fill": () => {
+      const draft = state.lastAdvice?.draftPrompt ?? null;
+      if (draft) void deps.fillDraft(draft);
+    },
     "companion-refresh": () => { void client.loadThread(); },
     "companion-analyze": () => { void deps.runAnalyze("verdict"); },
     "companion-translate-question": () => { void deps.runAnalyze("translate_question", state.lastFinal?.text || undefined); },
@@ -181,6 +231,7 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     else if (name === "companionRedTestText") state.redactionTestText = inputValue(target);
     else if (name === "companionRulePrefix") state.rulePrefix = inputValue(target);
     else if (name === "companionRuleAction") state.ruleAction = inputValue(target);
+    else if (name === "companionBriefRule") state.briefRuleText = inputValue(target);
     else return false;
     return true;
   };
@@ -233,6 +284,20 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
       save({ supervision: { maxRounds: clampMaxRounds(Number(value)) } });
     } else if (name === "companionL2Experimental") {
       save({ supervision: { l2AutoSendExperimental: checked } });
+    } else if (name === "companionAdvisorEnabled") {
+      save({ advisor: { enabled: checked } });
+    } else if (name === "companionAdvisorAuto") {
+      save({ advisor: { autoEscalate: checked } });
+    } else if (name.startsWith("companionAdvisor")) {
+      const keys: Record<string, CompanionAdvisorLimitKey> = {
+        companionAdvisorCooldown: "cooldownMins", companionAdvisorMaxAuto: "maxAutoPerThread",
+        companionAdvisorDirty: "dirtyFilesThreshold", companionAdvisorHygiene: "turnsHygieneThreshold",
+        companionAdvisorStalled: "stalledTurnsThreshold", companionAdvisorProjectTurns: "projectTurnsThreshold",
+        companionAdvisorProjectSessions: "projectSessionsThreshold",
+      };
+      const key = keys[name]; if (!key) return false;
+      const patch: Partial<CompanionAdvisorSettings> = { [key]: clampAdvisorInt(key, Number(value)) };
+      save({ advisor: patch });
     } else {
       return false;
     }

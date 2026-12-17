@@ -15,6 +15,7 @@ export interface SupervisionDeps {
   readonly epoch: () => number;
   readonly snapshot: () => SupervisionSnapshot;
   readonly runAnalyze: (mode: "verdict" | "translate_question", opts: { readonly automatic: true }) => Promise<void>;
+  readonly runAdvisor?: (opts: { readonly automatic: boolean; readonly trigger: string }) => Promise<void>;
   readonly refresh: () => Promise<void>;
   readonly isDocumentHidden: () => boolean;
   readonly later: (fn: () => void, delay: number) => ReturnType<typeof setTimeout>;
@@ -33,7 +34,7 @@ export interface SupervisionController {
 const FALLBACK_MS = 15000;
 
 export function createSupervisionController(deps: SupervisionDeps): SupervisionController {
-  let current = { epoch: deps.epoch(), busy: false, sequence: -1 };
+  let current = { epoch: deps.epoch(), busy: false, sequence: -1, advisorKey: "" };
   let lastRunning: boolean | null = null;
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
@@ -43,13 +44,35 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
   const maybeRun = async (): Promise<void> => {
     if (isDisposed()) return;
     const epoch = deps.epoch();
-    if (epoch !== current.epoch) current = { epoch, busy: false, sequence: -1 };
+    if (epoch !== current.epoch) current = { epoch, busy: false, sequence: -1, advisorKey: "" };
     const run = current;
     if (run.busy) return;
     const { threadState, settings, busyOp } = deps.snapshot();
     if (!threadState?.supervising || threadState.muted) return;
     const sync = threadState.sync;
     if (!sync) return;
+    // M7.1 advisor radar: local-only (remote hint is null), deduped per
+    // epoch+trigger+autoRunsUsed+sequence so polling never double-spends.
+    const hint = threadState.advisorHint;
+    const advisor = settings?.advisor;
+    if (deps.runAdvisor && hint?.available && hint.triggerReason && advisor?.enabled && advisor.autoEscalate &&
+      hint.cooldownRemainingSecs <= 0 && hint.autoRunsUsed < (hint.maxAutoPerThread || advisor.maxAutoPerThread) &&
+      busyOp !== "advisor" && busyOp !== "analyze") {
+      const key = `${epoch}|${hint.triggerReason}|${hint.autoRunsUsed}|${sync.sequence}`;
+      if (key !== run.advisorKey) {
+        run.advisorKey = key;
+        run.busy = true;
+        try {
+          await deps.runAdvisor({ automatic: true, trigger: hint.triggerReason });
+          return;
+        } catch {
+          // runAdvisor surfaces its own errors in the bubble.
+        } finally {
+          run.busy = false;
+        }
+        return;
+      }
+    }
     const maxRounds = settings?.supervision.maxRounds ?? 2;
     if (threadState.rounds >= maxRounds) return;
     if (sync.state !== "candidate_done" && sync.state !== "waiting_user") return;

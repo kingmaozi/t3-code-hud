@@ -1,0 +1,488 @@
+// Bubble orchestration: Ask turns, quick actions, advisor runs, handoff,
+// micro-pill derivation. Owns bubble display state so index.ts stays thin.
+
+import { buildBubbleFromFinal, friendlyModelLabel, type BubbleController, type BubbleViewModel } from "./bubble";
+import { buildBackendSwitchPatch } from "./settings-tab";
+import { safeFillComposer } from "./tiptap-fill";
+import { companionErrorCode, narrowFinal, type CompanionFinal } from "./types";
+import { narrowAdvisorAdvice, narrowAdvisorSettings, narrowProjectBrief, type CompanionAskTurn } from "./handoff-types";
+import type { CompanionClient } from "./companion-client";
+import type { MascotMicroPill } from "./mascot-anchor";
+import { deriveMicroPill, draftLabel, fillBlockLabel, plainErrorText, settingOf, type MicroPillSnapshot } from "./bubble-ops";
+
+export { deriveMicroPill, fillBlockLabel, plainErrorText, type MicroPillSnapshot };
+
+export interface BubbleFlowDeps {
+  readonly tr: (zh: string, en: string) => string; readonly client: CompanionClient;
+  readonly isDisposed: () => boolean; readonly bubble: () => BubbleController | null;
+  readonly setMicroPill: (pill: MascotMicroPill) => void; readonly toast: (msg: string) => void;
+  readonly copyText: (text: string) => Promise<void>; readonly openDrawer: () => void;
+  readonly openSettings: () => void; readonly toggleMute: () => Promise<void>;
+  readonly toggleSupervise: (next: boolean) => Promise<void>; readonly renderPanes: () => void;
+  readonly syncMascot: () => void; readonly fail: (error: unknown) => void;
+  readonly loadEvidence: (ref: string) => Promise<void>;
+}
+
+export interface BubbleFlow {
+  toggle(): void;
+  showMenuBubble(): void;
+  repaint(): void;
+  reset(): void;
+  syncMicroPill(): void;
+  setAskDraft(value: string): void;
+  submitBubbleInput(target: HTMLElement): void;
+  handleAction(action: string, target: HTMLElement): void;
+  handleMenuAction(action: string): void;
+  handleQuickChange(target: HTMLElement): void;
+  handlePrimary(): Promise<void>;
+  setEvidenceText(text: string | null): void;
+  fillDraft(draft: string, opts?: { readonly handoff?: boolean; readonly title?: string; readonly primaryLabel?: string }): Promise<void>;
+  runAnalyzeUnified(mode: "verdict" | "translate_question" | "ask", opts?: { readonly automatic?: boolean; readonly text?: string; readonly source?: string }): Promise<void>;
+  runRewriteBubble(text: string): Promise<void>;
+  runAdvisor(opts: { readonly automatic: boolean; readonly trigger?: string; readonly question?: string }): Promise<void>;
+  runBriefHandoff(): Promise<void>;
+}
+
+export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
+  const { tr, client } = deps;
+  const state = client.state;
+  let vm: BubbleViewModel | null = null;
+  let askHistory: CompanionAskTurn[] = [];
+  let askDraft = "";
+  let loadingText: string | null = null;
+  let errorText: string | null = null;
+  let quickSettingsOpen = false;
+  let adviceVisible = false;
+  let adviceFresh = false;
+  let opSeq = 0;
+  let manualBusy = false;
+  const isManualBusy = (): boolean => manualBusy;
+  const makeAlive = (atEpoch: number, myOp: number): (() => boolean) => () => atEpoch === client.epoch() && !deps.isDisposed() && myOp === opSeq;
+
+  const routeLabel = (): string => friendlyModelLabel(state.settings?.modelId ?? "");
+  const isLocal = (): boolean => {
+    const built = client.scopeNow();
+    return built.ok && !built.remote;
+  };
+  const advisorGate = (): { readonly disabled: boolean; readonly text: string | null } => {
+    if (!isLocal()) return { disabled: true, text: tr("外援仅本机可用，远端会话不能调用本机外援。", "Advisor is local-only.") };
+    const adv = state.settings ? narrowAdvisorSettings(state.settings.advisor) : null;
+    if (adv && !adv.enabled) return { disabled: true, text: tr("外援还没开启，去快捷设置里打开。", "Advisor is off — enable it in quick settings.") };
+    if (state.advisorStatus && !state.advisorStatus.available) return { disabled: true, text: tr("外援程序未就绪。", "Advisor program unavailable.") };
+    return { disabled: false, text: null };
+  };
+  const advisorCounts = (): string | null => {
+    const hint = state.threadState?.advisorHint;
+    const adv = state.settings?.advisor;
+    if (!hint || !adv) return null;
+    return `本会话 ${hint.threadTurns}/${adv.turnsHygieneThreshold} 轮 · 项目 ${hint.projectTurns}/${adv.projectTurnsThreshold} 轮 · 已用 ${hint.autoRunsUsed}/${hint.maxAutoPerThread || adv.maxAutoPerThread} 次`;
+  };
+  const currentVm = (): BubbleViewModel | null => {
+    if (!vm) return null;
+    const s = state.settings;
+    const gate = advisorGate();
+    const backendOptions: Array<readonly [string, string]> = [["muse-code", "Muse Code"], ["claude-code", "Claude Code"]];
+    const modelOptions = state.models.filter((m) => m.backend === (s?.backend ?? "muse-code"))
+      .map((m) => [m.modelId, `${m.modelId} · ${m.effort}${m.default ? " ★" : ""}`] as readonly [string, string]);
+    if (s && !modelOptions.some(([v]) => v === s.modelId)) modelOptions.unshift([s.modelId, s.modelId]);
+    return {
+      ...vm, turns: askHistory, askDraft, loadingText, busy: manualBusy || Boolean(loadingText), errorText, quickSettingsOpen,
+      skinLabel: s?.skin === "claude-pixel" ? tr("换 Muse 团子", "Switch to Muse") : tr("换 Claude 小橘人", "Switch to Claude"),
+      livelyMotion: s?.livelyMotion ?? true, muted: state.threadState?.muted === true,
+      supervising: state.threadState?.supervising === true, advisorEnabled: s?.advisor.enabled ?? true,
+      advisorAuto: s?.advisor.autoEscalate ?? true, advisorCountsText: advisorCounts(),
+      advisorDisabled: gate.disabled, advisorDisabledText: gate.text,
+      backendOptions, backendValue: s?.backend ?? "muse-code", modelOptions, modelValue: s?.modelId ?? "",
+      advice: adviceVisible ? state.lastAdvice : null,
+    };
+  };
+  const showCurrent = (): void => {
+    const next = currentVm();
+    const b = deps.bubble();
+    if (next && b) b.show(next);
+  };
+  const syncMicroPill = (): void => {
+    deps.setMicroPill(deriveMicroPill({
+      busyOp: state.busyOp, verdict: state.lastFinal?.verdict ?? null,
+      supervising: state.threadState?.supervising === true, muted: state.threadState?.muted === true,
+      hint: state.threadState?.advisorHint ?? null, adviceFresh,
+    }));
+  };
+  const repaint = (): void => {
+    if (deps.bubble()?.isVisible()) showCurrent();
+    syncMicroPill();
+  };
+  const baseVm = (title: string, tone: BubbleViewModel["tone"]): BubbleViewModel => ({
+    tone, title, body: "", routeLabel: routeLabel(), draftPrompt: null, refs: [], primaryLabel: "",
+    secondaryLabel: tr("先不管，这样就行", "Leave it — this is fine"), statusText: null, evidenceText: null, showDraftPreview: false,
+  });
+  const showMenuBubble = (): void => {
+    adviceVisible = false;
+    vm = baseVm(tr("小助手 · 随时问我", "Companion · ask me anything"), "ok");
+    showCurrent();
+    syncMicroPill();
+  };
+  const toggle = (): void => {
+    const b = deps.bubble();
+    if (!b) { deps.openDrawer(); return; }
+    if (b.isVisible()) { b.hide(); return; }
+    adviceFresh = false;
+    if (vm) showCurrent(); else showMenuBubble();
+    syncMicroPill();
+  };
+
+  const fillDraft: BubbleFlow["fillDraft"] = async (draft, opts) => {
+    if (isManualBusy() && !opts?.handoff) return;
+    const atEpoch = client.epoch();
+    const myOp = opSeq;
+    const alive = makeAlive(atEpoch, myOp);
+    if (!alive()) return;
+    const result = safeFillComposer(draft, state.lastFinal?.verdict === "waiting_user" ? { answeringQuestion: true } : {});
+    if (!alive()) return;
+    if (result.filled) {
+      deps.toast(tr("已填入输入框，未自动发送，确认后回车即可（填错按 Cmd+Z 撤销）", "Filled — not sent. Enter to send, Cmd+Z to undo."));
+      if (vm || opts?.handoff || opts?.title) {
+        if (opts?.handoff) adviceVisible = false;
+        const base = opts?.handoff ? baseVm(opts.title ?? tr("项目交接单已备好", "Handoff brief ready"), "ok") : (vm ?? baseVm(opts?.title ?? tr("草稿已备好", "Draft ready"), "ok"));
+        vm = {
+          ...base, ...(opts?.title ? { title: opts.title } : {}), ...(opts?.primaryLabel !== undefined ? { primaryLabel: opts.primaryLabel } : {}),
+          statusText: tr("已填入输入框，未自动发送，确认后回车即可。填错了按 Cmd+Z 撤销。", "Filled — not sent."), showDraftPreview: true, draftPrompt: draft,
+        };
+        showCurrent();
+      }
+      return;
+    }
+    const reason = result.reason ?? "editor_unavailable";
+    let copied = false;
+    try { await deps.copyText(draft); copied = true; } catch { copied = false; }
+    if (!alive()) return;
+    if (opts?.handoff) adviceVisible = false;
+    const prefix = opts?.handoff ? tr("交接单已备好。", "Handoff brief ready. ") : "";
+    const status = `${prefix}${fillBlockLabel(reason, tr)} ${copied ? tr("已复制到剪贴板，草稿预览如下。", "Copied — preview below.") : tr("复制也失败了，草稿预览如下。", "Copy failed — preview below.")}`;
+    const base = opts?.handoff ? baseVm(opts.title ?? tr("项目交接单已备好", "Handoff brief ready"), "warn") : (vm ?? baseVm(opts?.title ?? tr("草稿已备好", "Draft ready"), "warn"));
+    vm = {
+      ...base, ...(opts?.title ? { title: opts.title } : {}), ...(opts?.primaryLabel !== undefined ? { primaryLabel: opts.primaryLabel } : {}),
+      draftPrompt: draft, statusText: status, showDraftPreview: true,
+    };
+    showCurrent();
+  };
+
+  const applyFinal = (final: CompanionFinal, res: Record<string, unknown>, mode: string, automatic: boolean, askText?: string): void => {
+    state.lastFinal = final;
+    if (typeof res["revision"] === "number") state.ledgerRevision = Math.max(state.ledgerRevision, res["revision"] as number);
+    if (state.threadState && typeof res["rounds"] === "number") state.threadState = { ...state.threadState, rounds: res["rounds"] as number };
+    adviceVisible = false;
+    if (mode === "ask") {
+      const userText = askText ?? "";
+      if (userText) askHistory = [...askHistory, { role: "user" as const, text: userText }, { role: "assistant" as const, text: final.text }].slice(-12);
+      const draft = final.primary_action?.draft_prompt ?? null;
+      vm = {
+        ...baseVm(final.verdict === "complete" ? tr("小助手 · 随时问我", "Companion · ask me anything") : tr("小助手回复", "Companion reply"),
+          final.verdict === "complete" ? "ok" : final.verdict === "waiting_user" ? "ask" : "warn"),
+        body: final.text, draftPrompt: draft && draft.trim() ? draft : null,
+        refs: final.refs.slice(0, 4), primaryLabel: draft && draft.trim() ? draftLabel(draft) : "",
+      };
+      showCurrent();
+    } else {
+      const built = buildBubbleFromFinal(final, routeLabel(), tr, { automatic, mode });
+      if (!built) {
+        if (!deps.bubble()?.isVisible()) vm = null;
+      } else {
+        vm = built;
+        showCurrent();
+      }
+    }
+    deps.syncMascot();
+    deps.renderPanes();
+  };
+
+  const finishBusy = (atEpoch: number, myOp: number): void => {
+    if (atEpoch !== client.epoch() || deps.isDisposed() || myOp !== opSeq) return;
+    manualBusy = false; state.busyOp = null; loadingText = null;
+    deps.syncMascot(); deps.renderPanes(); syncMicroPill();
+  };
+  const failBubble = (e: unknown): void => {
+    errorText = plainErrorText(companionErrorCode(e), tr);
+    deps.fail(e);
+    if (deps.bubble()?.isVisible()) showCurrent();
+    else if (vm) showCurrent();
+  };
+
+  const runAnalyzeUnified: BubbleFlow["runAnalyzeUnified"] = async (mode, opts) => {
+    const automatic = opts?.automatic === true;
+    if (isManualBusy()) return;
+    const atEpoch = client.epoch();
+    const myOp = automatic ? opSeq : ++opSeq;
+    if (!automatic) manualBusy = true;
+    const alive = makeAlive(atEpoch, myOp);
+    const fromBubble = opts?.source === "bubble";
+    state.busyOp = mode === "ask" ? "ask" : "analyze";
+    loadingText = mode === "ask" ? tr("正在整理你的问题…", "Thinking…")
+      : mode === "translate_question" ? tr("正在翻译 AI 的问题…", "Translating the AI question…")
+      : tr("正在翻看聊天记录和 Git 改动…", "Reviewing chat and Git changes…");
+    errorText = null;
+    if (fromBubble || deps.bubble()?.isVisible()) { if (!vm) vm = baseVm(tr("小助手 · 随时问我", "Companion · ask me anything"), "ok"); showCurrent(); }
+    deps.syncMascot();
+    syncMicroPill();
+    try {
+      const built = client.scopeNow();
+      if (built.ok && built.remote && mode !== "ask") {
+        const reported = await client.ensureRemoteProjection();
+        if (!alive()) return;
+        if (reported !== "reported" && reported !== "current") return;
+      }
+      const extra: Record<string, unknown> = { mode, automatic, ...(opts?.text ? { text: opts.text } : {}) };
+      if (mode === "ask") extra["history"] = askHistory.slice(-6);
+      const res = await client.callRpc("companion:analyze", extra, { op: `analyze-${mode}` });
+      if (!alive()) return;
+      const final = narrowFinal(res["analysis"] ?? res);
+      if (!final) { errorText = plainErrorText("COMPANION_UNAVAILABLE", tr); showCurrent(); return; }
+      applyFinal(final, res, mode, automatic, opts?.text);
+    } catch (e) {
+      if (alive()) failBubble(e);
+    } finally { finishBusy(atEpoch, myOp); }
+  };
+
+  const runRewriteBubble = async (text: string): Promise<void> => {
+    if (isManualBusy()) return;
+    if (!text.trim()) { deps.toast(tr("先写一句大白话，我再帮你说清楚。", "Write a plain sentence first.")); return; }
+    const atEpoch = client.epoch();
+    const myOp = ++opSeq;
+    manualBusy = true;
+    const alive = makeAlive(atEpoch, myOp);
+    state.busyOp = "rewrite";
+    loadingText = tr("正在帮你说清楚…", "Rewriting clearly…");
+    errorText = null;
+    if (deps.bubble()?.isVisible()) showCurrent();
+    deps.syncMascot();
+    syncMicroPill();
+    try {
+      const res = await client.callRpc("companion:rewrite", { text, automatic: false }, { op: "rewrite" });
+      if (!alive()) return;
+      const final = narrowFinal(res["analysis"] ?? res);
+      if (!final) { errorText = plainErrorText("COMPANION_UNAVAILABLE", tr); showCurrent(); return; }
+      applyFinal(final, res, "rewrite", false);
+    } catch (e) {
+      if (alive()) failBubble(e);
+    } finally { finishBusy(atEpoch, myOp); }
+  };
+
+  const runAdvisor: BubbleFlow["runAdvisor"] = async (opts) => {
+    if (isManualBusy()) return;
+    if (!isLocal()) {
+      errorText = tr("外援仅本机可用，远端会话不能调用本机外援。", "Advisor is local-only.");
+      if (!vm) vm = baseVm(tr("小助手 · 随时问我", "Companion · ask me anything"), "ok");
+      showCurrent();
+      return;
+    }
+    const gate = advisorGate();
+    if (gate.disabled) {
+      errorText = gate.text;
+      if (!vm) vm = baseVm(tr("小助手 · 随时问我", "Companion · ask me anything"), "ok");
+      showCurrent();
+      return;
+    }
+    const atEpoch = client.epoch();
+    const myOp = opts.automatic ? opSeq : ++opSeq;
+    if (!opts.automatic) manualBusy = true;
+    const alive = makeAlive(atEpoch, myOp);
+    state.busyOp = "advisor";
+    loadingText = tr("正在请 Gemini.app Neon 外援深度梳理（不占 AGY 额度）…", "Asking the Neon advisor (separate quota)…");
+    errorText = null;
+    if (deps.bubble()?.isVisible()) showCurrent();
+    else if (!opts.automatic) { if (!vm) vm = baseVm(tr("小助手 · 随时问我", "Companion · ask me anything"), "ok"); showCurrent(); }
+    deps.syncMascot();
+    syncMicroPill();
+    try {
+      const req = client.callRpc("companion:advisor:run", {
+        automatic: opts.automatic === true,
+        ...(opts.trigger ? { trigger: opts.trigger } : {}),
+        ...(opts.question ? { question: opts.question } : {}),
+      }, { op: "advisor-run" });
+      const atBriefSeq = client.briefWriteSeq();
+      const res = await req;
+      if (!alive()) return;
+      const advice = narrowAdvisorAdvice(res["advice"]);
+      if (res["brief"] && atBriefSeq === client.briefWriteSeq()) {
+        state.brief = narrowProjectBrief(res["brief"]);
+        state.briefMarkdown = typeof res["markdown"] === "string" ? res["markdown"] : state.briefMarkdown;
+      }
+      if (!advice) { errorText = plainErrorText("COMPANION_UNAVAILABLE", tr); showCurrent(); return; }
+      state.lastAdvice = advice;
+      adviceVisible = true;
+      adviceFresh = true;
+      vm = {
+        ...baseVm(tr("外援深度建议 · Neon", "Advisor deep dive · Neon"), "advisor"),
+        body: advice.nextSuggestion ?? advice.summary,
+        draftPrompt: advice.draftPrompt,
+        primaryLabel: advice.draftPrompt ? draftLabel(advice.draftPrompt) : "",
+      };
+      showCurrent();
+    } catch (e) {
+      if (alive()) failBubble(e);
+    } finally { finishBusy(atEpoch, myOp); }
+  };
+
+  const runBriefHandoff = async (): Promise<void> => {
+    if (isManualBusy()) return;
+    if (!isLocal()) {
+      errorText = tr("交接单仅本机项目可用，远端会话请继续用当前对话。", "Handoff brief is local-only.");
+      if (!vm) vm = baseVm(tr("小助手 · 随时问我", "Companion · ask me anything"), "ok");
+      showCurrent();
+      return;
+    }
+    const atEpoch = client.epoch();
+    const myOp = ++opSeq;
+    manualBusy = true;
+    const alive = makeAlive(atEpoch, myOp);
+    state.busyOp = "brief";
+    loadingText = tr("正在整理交接单…", "Preparing handoff brief…");
+    errorText = null;
+    showCurrent();
+    deps.syncMascot();
+    syncMicroPill();
+    try {
+      const req = client.callRpc("companion:brief:refresh", {}, { op: "brief-refresh" });
+      const atBriefSeq = client.briefWriteSeq();
+      const res = await req;
+      if (!alive()) return;
+      const markdown = typeof res["markdown"] === "string" ? res["markdown"] : "";
+      if (atBriefSeq === client.briefWriteSeq()) {
+        state.brief = narrowProjectBrief(res["brief"]);
+        state.briefMarkdown = markdown;
+      }
+      loadingText = null;
+      if (markdown) {
+        await fillDraft(markdown, {
+          handoff: true,
+          title: tr("项目交接单已备好", "Handoff brief ready"),
+          primaryLabel: tr("一键填入：项目进度交接单", "Fill in: project handoff brief"),
+        });
+      } else if (alive()) { errorText = tr("交接单暂时是空的，先用刷新交接本试试。", "Handoff brief is still empty."); showCurrent(); }
+    } catch (e) {
+      if (alive()) failBubble(e);
+    } finally { finishBusy(atEpoch, myOp); }
+  };
+
+  const runAsk = (text: string): void => {
+    if (isManualBusy()) return;
+    const trimmed = text.trim();
+    if (!trimmed) { deps.toast(tr("先写一句，我再帮你看。", "Type something first.")); return; }
+    askDraft = "";
+    deps.bubble()?.clearInput();
+    void runAnalyzeUnified("ask", { automatic: false, text: trimmed, source: "bubble" });
+  };
+
+  const flow: BubbleFlow = {
+    toggle,
+    showMenuBubble,
+    repaint,
+    reset(): void {
+      opSeq += 1;
+      manualBusy = false;
+      vm = null;
+      askHistory = [];
+      askDraft = "";
+      loadingText = null;
+      errorText = null;
+      quickSettingsOpen = false;
+      adviceVisible = false;
+      adviceFresh = false;
+      deps.bubble()?.clearInput();
+      deps.bubble()?.hide();
+    },
+    syncMicroPill,
+    setAskDraft(value: string): void { askDraft = value; },
+    submitBubbleInput(target: HTMLElement): void {
+      const v = (target as HTMLInputElement).value;
+      runAsk(typeof v === "string" && v ? v : askDraft);
+    },
+    handlePrimary(): Promise<void> {
+      const draft = vm?.draftPrompt ?? state.lastFinal?.primary_action?.draft_prompt ?? state.lastAdvice?.draftPrompt ?? null;
+      return draft ? fillDraft(draft) : Promise.resolve();
+    },
+    setEvidenceText(text: string | null): void {
+      if (!vm) return;
+      vm = { ...vm, evidenceText: text };
+      if (deps.bubble()?.isVisible()) showCurrent();
+    },
+    fillDraft,
+    runAnalyzeUnified,
+    runRewriteBubble,
+    runAdvisor,
+    runBriefHandoff,
+    handleAction(action: string): void {
+      switch (action) {
+        case "quick-progress":
+          void runAnalyzeUnified("ask", { automatic: false, text: tr("看看现在的项目进度、最近的 Git 改动，还有什么没完成。", "Where does this project stand, what changed lately, what remains?"), source: "bubble" });
+          break;
+        case "quick-check":
+          void runAnalyzeUnified("verdict", { automatic: false, source: "bubble" });
+          break;
+        case "quick-translate":
+          void runAnalyzeUnified("translate_question", { automatic: false, text: state.lastFinal?.text || undefined, source: "bubble" });
+          break;
+        case "quick-advisor": {
+          const q = askDraft.trim();
+          void runAdvisor({ automatic: false, ...(q ? { question: q } : {}) });
+          break;
+        }
+        case "bubble-ask": runAsk(askDraft); break;
+        case "bubble-rewrite": void runRewriteBubble(askDraft); break;
+        case "bubble-cancel":
+          opSeq += 1;
+          manualBusy = false;
+          loadingText = null;
+          state.busyOp = null;
+          client.bumpCancelGeneration();
+          void client.callRpc("companion:cancel", {}, { op: "cancel" }).catch(() => undefined);
+          deps.syncMascot();
+          repaint();
+          break;
+        case "bubble-handoff": void runBriefHandoff(); break;
+        case "toggle-quick-settings":
+          quickSettingsOpen = !quickSettingsOpen;
+          repaint();
+          break;
+        case "open-settings": deps.openSettings(); break;
+        case "open-drawer": deps.openDrawer(); break;
+        default: break;
+      }
+    },
+    handleMenuAction(action: string): void {
+      if (action === "menu-rewrite") {
+        if (!deps.bubble()?.isVisible()) showMenuBubble();
+        deps.toast(tr("在下面输入框里写大白话，点「帮我说清楚」。", "Type plainly below and tap Say it clearly."));
+      } else if (action === "menu-analyze") {
+        void runAnalyzeUnified("verdict", { automatic: false });
+      } else if (action === "menu-ledger") {
+        deps.openDrawer();
+      } else if (action === "menu-mute") {
+        void deps.toggleMute().then(() => repaint());
+      } else if (action === "menu-settings") {
+        deps.openSettings();
+      }
+    },
+    handleQuickChange(target: HTMLElement): void {
+      const setting = settingOf(target);
+      const checked = (target as HTMLInputElement).checked === true;
+      const raw = (target as HTMLInputElement | HTMLSelectElement).value;
+      const value = typeof raw === "string" ? raw : "";
+      if (setting === "livelyMotion") {
+        void client.saveSettings({ livelyMotion: checked }).then(() => repaint());
+      } else if (setting === "muted") {
+        void deps.toggleMute().then(() => repaint());
+      } else if (setting === "supervising") {
+        void deps.toggleSupervise(checked).then(() => { syncMicroPill(); repaint(); });
+      } else if (setting === "advisorAuto") {
+        void client.saveSettings({ advisor: { autoEscalate: checked } }).then(() => repaint());
+      } else if (setting === "backend") {
+        void client.saveSettings(buildBackendSwitchPatch(value === "claude-code" ? "claude-code" : "muse-code", state.models)).then(() => repaint());
+      } else if (setting === "model") {
+        const preset = state.models.find((m) => m.modelId === value);
+        void client.saveSettings({ modelId: value, ...(preset ? { effort: preset.effort } : {}) }).then(() => repaint());
+      }
+    },
+  };
+  return flow;
+}

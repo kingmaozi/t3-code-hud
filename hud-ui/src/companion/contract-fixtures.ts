@@ -18,7 +18,21 @@ export const SETTINGS = {
   skin: "muse-3d", livelyMotion: true, mutedThreads: [],
   redaction: { secrets: true, personal: true, kinds: {}, customWords: [], customRules: [], allowWords: [], blockKinds: [] },
   supervision: { l2AutoSendExperimental: false, maxRounds: 2 },
+  advisor: { enabled: true, autoEscalate: true, cooldownMins: 15, maxAutoPerThread: 20, dirtyFilesThreshold: 8, turnsHygieneThreshold: 10, stalledTurnsThreshold: 6, projectTurnsThreshold: 20, projectSessionsThreshold: 4 },
 };
+export const BRIEF = {
+  schemaVersion: 1, updatedAtMs: 1700000000000,
+  confirmedRules: [
+    { id: "rule-1", text: "千万别动老数据", kind: "prohibition", polarity: "forbid" },
+    { id: "rule-2", text: "报表页要清爽", kind: "goal", polarity: "require" },
+  ],
+  openGaps: [{ id: "gap-1", text: "导出按钮还没测通", kind: "gap", polarity: "allow" }],
+  advisorNotes: [{ summary: "上次外援说先补自测", driftDetected: false, memoryHygieneNeeded: false, createdAtMs: 1700000000000 }],
+  workspaceSnapshot: { branch: "feat/x", headShort: "abc123", dirtyFiles: 3, planTitle: "收尾计划", planCompleted: 2, planTotal: 5, siblingThreads: 2, recentCommits: ["abc123 修复"], tree: ["src/a.ts"], planSteps: [] },
+  lastAdvisorProjectTurns: 12, lastAdvisorProjectSessions: 3,
+};
+export const ADVICE = { summary: "没有跑偏，先补自测再收尾", driftDetected: false, memoryHygieneNeeded: true, nextSuggestion: "补齐自测并说明结果", draftPrompt: "请补齐自测并说明结果" };
+export const BRIEF_MARKDOWN = "# 项目交接单\n- 千万别动老数据\n- 导出按钮还没测通";
 export const MODELS = [
   { backend: "muse-code", modelId: "muse-ember-1.1", effort: "max", default: true },
   { backend: "muse-code", modelId: "muse-ember-1.0", effort: "max", default: false },
@@ -66,6 +80,10 @@ export function defaultRpc(action: string, payload: { config?: Partial<typeof SE
     case "companion:supervise:stop": return { ok: true, supervising: false, maxRounds: 2, l2AutoSendExperimental: false };
     case "companion:redaction:test": return { ok: true, outcome: { Masked: { text: "a***@example.com", kinds: ["EMAIL"] } } };
     case "companion:probe": return { ok: true, elapsedMs: 12, usage: { inputTokens: 10, cachedTokens: 3, outputTokens: 2 }, route: ROUTE };
+    case "companion:brief:get": case "companion:brief:refresh": case "companion:brief:promote": case "companion:brief:dismiss":
+      return { ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN };
+    case "companion:advisor:status": return { ok: true, available: true, enabled: true, autoEscalate: true, reason: "" };
+    case "companion:advisor:run": return { ok: true, advice: ADVICE, brief: BRIEF, markdown: BRIEF_MARKDOWN };
     default: return { ok: true };
   }
 }
@@ -191,7 +209,7 @@ export function makeHarness({ makeDocument, makeFakeEditor, MiniEl }: Dom, run: 
 }
 
 
-const SCOPED_PREFIXES = ["companion:thread:", "companion:ledger:", "companion:analyze", "companion:rewrite", "companion:evidence:", "companion:redaction:stats", "companion:supervise:"];
+const SCOPED_PREFIXES = ["companion:thread:", "companion:ledger:", "companion:analyze", "companion:rewrite", "companion:evidence:", "companion:redaction:stats", "companion:supervise:", "companion:brief:", "companion:advisor:run"];
 export function scopedCallsAfter(h: {calls: {action: string}[]}, mark: number) {
   return h.calls.slice(mark).filter((c) => SCOPED_PREFIXES.some((p) => c.action.startsWith(p)));
 }

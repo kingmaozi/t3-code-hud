@@ -1,5 +1,7 @@
 // Strongly-typed contract for the 18 companion:* gateway RPCs (API.md M2).
 // External responses are narrowed at runtime; nothing here trusts payloads.
+import { DEFAULT_ADVISOR_SETTINGS, HANDOFF_ACTIONS, narrowAdvisorHint, narrowAdvisorSettings, type CompanionAdvisorHint, type CompanionAdvisorSettings } from "./handoff-types";
+export type { CompanionAdvisorHint, CompanionAdvisorSettings } from "./handoff-types";
 
 export type CompanionBackend = "muse-code" | "claude-code";
 export type CompanionSkin = "muse-3d" | "claude-pixel";
@@ -16,7 +18,7 @@ export const COMPANION_ACTIONS = [
   "companion:redaction:test", "companion:probe", "companion:thread:state", "companion:thread:reportRemoteProjection",
   "companion:analyze", "companion:rewrite", "companion:cancel", "companion:ledger:list", "companion:ledger:confirm",
   "companion:ledger:forget", "companion:evidence:read", "companion:redaction:stats",
-  "companion:supervise:start", "companion:supervise:stop",
+  "companion:supervise:start", "companion:supervise:stop", ...HANDOFF_ACTIONS,
 ] as const;
 export type CompanionAction = (typeof COMPANION_ACTIONS)[number];
 
@@ -52,6 +54,7 @@ export interface CompanionSettings {
   readonly skin: CompanionSkin; readonly livelyMotion: boolean; readonly mutedThreads: readonly string[];
   readonly redaction: CompanionRedactionSettings;
   readonly supervision: { readonly l2AutoSendExperimental: boolean; readonly maxRounds: number };
+  readonly advisor: CompanionAdvisorSettings;
 }
 
 export const DEFAULT_COMPANION_SETTINGS: CompanionSettings = {
@@ -59,7 +62,7 @@ export const DEFAULT_COMPANION_SETTINGS: CompanionSettings = {
   blockApiKeyFallback: true, enforceContributorOff: true, timeoutSecs: 35,
   skin: "muse-3d", livelyMotion: true, mutedThreads: [],
   redaction: { secrets: true, personal: true, kinds: {}, customWords: [], customRules: [], allowWords: [], blockKinds: [] },
-  supervision: { l2AutoSendExperimental: false, maxRounds: 2 },
+  supervision: { l2AutoSendExperimental: false, maxRounds: 2 }, advisor: DEFAULT_ADVISOR_SETTINGS,
 };
 
 export interface CompanionModelPreset {
@@ -109,8 +112,8 @@ export interface CompanionThreadState {
   readonly revision: number;
   readonly supervising: boolean;
   readonly rounds: number;
-  readonly muted: boolean;
-  readonly workspaceSummary: CompanionWorkspaceSummary | null;
+  readonly muted: boolean; readonly workspaceSummary: CompanionWorkspaceSummary | null;
+  readonly advisorHint: CompanionAdvisorHint | null;
 }
 
 export type CompanionRedactionOutcome =
@@ -149,13 +152,8 @@ export type CompanionScopeResult =
   | { readonly ok: true; readonly remote: boolean; readonly scope: Record<string, string> }
   | { readonly ok: false; readonly remote: boolean; readonly reason: string };
 
-function nonEmpty(v: unknown): string {
-  return typeof v === "string" ? v.trim() : "";
-}
-
-const NON_ENV_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
-  "threads", "_chat", "chat", "projects", "project", "workspaces", "workspace", "draft", "new", "_t3_env_", "settings", "usage", "pair",
-]);
+function nonEmpty(v: unknown): string { return typeof v === "string" ? v.trim() : ""; }
+const NON_ENV_ROUTE_SEGMENTS: ReadonlySet<string> = new Set(["threads", "_chat", "chat", "projects", "project", "workspaces", "workspace", "draft", "new", "_t3_env_", "settings", "usage", "pair"]);
 
 /** Environment ID from a /_t3_env_/<env>/... hint, else a native /<env>/<thread> hint. */
 export function extractRouteEnvId(raw: string): string {
@@ -308,7 +306,7 @@ export function narrowSettings(value: unknown): CompanionSettings {
       l2AutoSendExperimental: boolOr(sup["l2AutoSendExperimental"], d.supervision.l2AutoSendExperimental),
       // Rust validate() rejects max_rounds == 0; floor is 1.
       maxRounds: Math.max(1, Math.round(num(sup["maxRounds"]) || d.supervision.maxRounds)),
-    },
+    }, advisor: narrowAdvisorSettings(value["advisor"]),
   };
 }
 
@@ -442,8 +440,8 @@ export function narrowThreadState(value: unknown): CompanionThreadState | null {
     revision: num(value["revision"]),
     supervising: value["supervising"] === true,
     rounds: num(value["rounds"]),
-    muted: value["muted"] === true,
-    workspaceSummary: narrowWorkspaceSummary(value["workspaceSummary"]),
+    muted: value["muted"] === true, workspaceSummary: narrowWorkspaceSummary(value["workspaceSummary"]),
+    advisorHint: narrowAdvisorHint(value["advisorHint"]),
   };
 }
 

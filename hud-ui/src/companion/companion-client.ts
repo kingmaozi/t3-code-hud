@@ -3,34 +3,21 @@
 
 import type { PluginContext } from "../drawer/types";
 import {
-  buildCompanionScope,
-  isRecord,
-  narrowClaims,
-  narrowModelPresets,
-  narrowSettings,
-  narrowStatus,
-  narrowThreadState,
-  sanitizeCompanionPayload,
-  type CompanionAction,
-  type CompanionClaim,
-  type CompanionFinal,
-  type CompanionMessage,
-  type CompanionModelPreset,
-  type CompanionRoute,
-  type CompanionSettings,
-  type CompanionThreadState,
-  type CompanionScopeInput,
-  type CompanionScopeResult,
-  type CompanionRedactionOutcome,
-  type CompanionProbeResult,
-  type CompanionStatus,
+  buildCompanionScope, isRecord, narrowClaims, narrowModelPresets, narrowSettings,
+  narrowStatus, narrowThreadState, sanitizeCompanionPayload,
+  type CompanionAction, type CompanionClaim, type CompanionFinal, type CompanionMessage,
+  type CompanionModelPreset, type CompanionRoute, type CompanionSettings, type CompanionThreadState,
+  type CompanionScopeInput, type CompanionScopeResult, type CompanionRedactionOutcome,
+  type CompanionProbeResult, type CompanionStatus,
 } from "./types";
 import { buildRemoteProjectionPayload, type createRemoteProjectionReader } from "./remote-projection";
 import { resolveSession } from "./scope";
+import { narrowAdvisorStatus, narrowProjectBrief, type CompanionAdvisorAdvice, type CompanionAdvisorSettings, type CompanionAdvisorStatus, type CompanionBrief } from "./handoff-types";
 
-export type SettingsPatch = Partial<Omit<CompanionSettings, "redaction" | "supervision">> & {
+export type SettingsPatch = Partial<Omit<CompanionSettings, "redaction" | "supervision" | "advisor">> & {
   redaction?: Partial<CompanionSettings["redaction"]>;
   supervision?: Partial<CompanionSettings["supervision"]>;
+  advisor?: Partial<CompanionAdvisorSettings>;
 };
 export type SettingsUpdate = SettingsPatch | ((current: CompanionSettings) => SettingsPatch);
 
@@ -57,6 +44,11 @@ export interface CompanionViewState {
   ruleAction: string;
   savingRule: boolean;
   refreshingRoute: boolean;
+  brief: CompanionBrief | null;
+  briefMarkdown: string;
+  advisorStatus: CompanionAdvisorStatus | null;
+  lastAdvice: CompanionAdvisorAdvice | null;
+  briefRuleText: string;
 }
 
 export function rec(v: unknown): Record<string, unknown> {
@@ -75,11 +67,8 @@ export function staleError(): Error & { code?: string } {
 }
 
 const UNSCOPED_ACTIONS: ReadonlySet<string> = new Set([
-  "companion:status",
-  "companion:models:list",
-  "companion:config:get",
-  "companion:config:set",
-  "companion:redaction:test",
+  "companion:status", "companion:models:list", "companion:config:get", "companion:config:set",
+  "companion:redaction:test", "companion:advisor:status",
 ]);
 
 export type EnsureRemoteProjectionResult = "reported" | "current" | "unavailable" | "not_remote" | "incomplete" | "stale";
@@ -103,11 +92,14 @@ export interface CompanionClient {
   callRpc(action: CompanionAction, extra?: Record<string, unknown>, opts?: { scoped?: boolean; op?: string }): Promise<Record<string, unknown>>;
   ensureRemoteProjection(): Promise<EnsureRemoteProjectionResult>;
   cancelScope(payload: Record<string, string> | null): void;
+  bumpCancelGeneration(): void;
+  briefWriteSeq(): number;
   bumpEpoch(): void;
   clearInflight(): void;
   epoch(): number;
   loadSettings(): Promise<void>;
   loadModelsAndStatus(): Promise<void>;
+  loadAdvisorStatus(): Promise<void>;
   loadThread(): Promise<void>;
   saveSettings(patch: SettingsUpdate): Promise<void>;
 }
@@ -115,7 +107,14 @@ export interface CompanionClient {
 const WRITE_ACTIONS: ReadonlySet<string> = new Set([
   "companion:ledger:confirm", "companion:ledger:forget", "companion:config:set",
   "companion:supervise:start", "companion:supervise:stop", "companion:analyze", "companion:rewrite",
-  "companion:thread:reportRemoteProjection",
+  "companion:thread:reportRemoteProjection", "companion:brief:refresh", "companion:brief:promote",
+  "companion:brief:dismiss", "companion:advisor:run",
+]);
+const CANCELLABLE_WRITES: ReadonlySet<string> = new Set([
+  "companion:analyze", "companion:rewrite", "companion:advisor:run", "companion:brief:refresh",
+]);
+const BRIEF_WRITE_ACTIONS: ReadonlySet<string> = new Set([
+  "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss", "companion:advisor:run",
 ]);
 
 function stableStringify(value: unknown): string {
@@ -135,34 +134,20 @@ function scopeSignatureOf(payload: Record<string, unknown>): string {
 
 export function createCompanionViewState(): CompanionViewState {
   return {
-    settings: null,
-    models: [],
-    route: null,
-    status: null,
-    threadState: null,
-    lastFinal: null,
-    claims: [],
-    ledgerRevision: 0,
-    redactionStats: null,
-    evidencePreview: null,
-    rewriteText: "",
-    forgetTerm: "",
-    redactionTestText: "",
-    redactionOutcome: null,
-    probeResult: null,
-    busyOp: null,
-    errorText: "",
-    scopeHint: "",
-    rulePrefix: "",
-    ruleAction: "Mask",
-    savingRule: false,
-    refreshingRoute: false,
+    settings: null, models: [], route: null, status: null, threadState: null, lastFinal: null,
+    claims: [], ledgerRevision: 0, redactionStats: null, evidencePreview: null,
+    rewriteText: "", forgetTerm: "", redactionTestText: "", redactionOutcome: null, probeResult: null,
+    busyOp: null, errorText: "", scopeHint: "", rulePrefix: "", ruleAction: "Mask",
+    savingRule: false, refreshingRoute: false,
+    brief: null, briefMarkdown: "", advisorStatus: null, lastAdvice: null, briefRuleText: "",
   };
 }
 
 export function createCompanionClient(ctx: PluginContext, hooks: CompanionClientHooks): CompanionClient {
   const state = createCompanionViewState();
   let epoch = 0;
+  let superviseIntentGen = 0;
+  let superviseDesired: boolean | null = null;
   const inflight = new Map<string, Promise<Record<string, unknown>>>();
 
   const renderAll = (routeChanged = false): void => {
@@ -187,8 +172,16 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     return record;
   };
 
+  const cancelGenerations = new Map<string, number>();
+  const cancelGenOf = (scopeSig: string): number => cancelGenerations.get(scopeSig) ?? 0;
+  const bumpCancelGen = (scopeSig: string): void => { cancelGenerations.set(scopeSig, cancelGenOf(scopeSig) + 1); };
+  const bumpCancelGeneration = (): void => {
+    const built = scopeNow();
+    if (built.ok) bumpCancelGen(scopeSignatureOf(built.scope));
+  };
   const cancelScope = (payload: Record<string, string> | null): void => {
     if (!payload) return;
+    bumpCancelGen(scopeSignatureOf(payload));
     void rawRequest("companion:cancel", { ...payload }).catch(() => undefined);
   };
 
@@ -207,6 +200,8 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   let lastReportedSequence = -1;
   let configVersion = 0;
   let ledgerGeneration = 0;
+  let briefGeneration = 0;
+  let briefWriteSeq = 0;
 
   const ensureRemoteProjection = async (resolved = session()): Promise<EnsureRemoteProjectionResult> => {
     const { input, source } = resolved;
@@ -253,11 +248,25 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     return send(action, payload, scoped || action === "companion:probe");
   };
 
-  const send = (action: CompanionAction, payload: Record<string, unknown>, scoped: boolean) => {
+  const send = (action: CompanionAction, payload: Record<string, unknown>, scoped: boolean, rearmGen?: number) => {
     const atEpoch = epoch;
+    const scopeSig = scoped ? scopeSignatureOf(payload) : "global";
+    const isSupervise = action === "companion:supervise:start" || action === "companion:supervise:stop";
+    // Only explicit toggles change intent. Record them synchronously, before the FIFO.
+    if (isSupervise && rearmGen === undefined) {
+      superviseIntentGen++;
+      superviseDesired = action === "companion:supervise:start";
+    }
+    const isCancellable = scoped && CANCELLABLE_WRITES.has(action);
+    const isBriefWrite = BRIEF_WRITE_ACTIONS.has(action);
+    if (action === "companion:cancel") bumpCancelGen(scopeSig);
+    if (isBriefWrite) { briefGeneration += 1; briefWriteSeq += 1; }
+    const atCancelGen = isCancellable ? cancelGenOf(scopeSig) : 0;
     const exec = async (): Promise<Record<string, unknown>> => {
       if (hooks.isDisposed()) throw staleError();
       if (scoped && epoch !== atEpoch) throw staleError();
+      if (rearmGen !== undefined && rearmGen !== superviseIntentGen) throw staleError();
+      if (isCancellable && cancelGenOf(scopeSig) !== atCancelGen) throw codedError("CANCELLED", "cancelled");
       if (action === "companion:ledger:confirm") payload["baseRevision"] = state.ledgerRevision;
       let result: Record<string, unknown>;
       try {
@@ -267,9 +276,11 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
         if (atEpoch === epoch && (action === "companion:ledger:confirm" || action === "companion:ledger:forget")) {
           ledgerGeneration++;
         }
+        if (atEpoch === epoch && isBriefWrite) briefGeneration++;
       }
       if (hooks.isDisposed()) throw staleError();
       if (scoped && epoch !== atEpoch) throw staleError();
+      if (isCancellable && cancelGenOf(scopeSig) !== atCancelGen) throw codedError("CANCELLED", "cancelled");
       if (action === "companion:ledger:confirm" && typeof result["revision"] === "number") {
         state.ledgerRevision = Math.max(state.ledgerRevision, result["revision"]);
       }
@@ -277,10 +288,10 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     };
     if (action === "companion:cancel") return exec();
     if (WRITE_ACTIONS.has(action)) {
-      const key = `${action}|${scoped ? scopeSignatureOf(payload) : "global"}`;
+      const key = `${isSupervise ? "companion:supervise" : action}|${scopeSig}`;
       return enqueueWrite(key, exec);
     }
-    const generation = action === "companion:ledger:list" ? ledgerGeneration : 0;
+    const generation = action === "companion:ledger:list" ? ledgerGeneration : action === "companion:brief:get" ? briefGeneration : 0;
     const key = `${action}|${generation}|${stableStringify(payload)}`;
     const existing = inflight.get(key);
     if (existing) return existing;
@@ -336,6 +347,16 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       renderAll();
     }).catch(hooks.fail)]);
   };
+  const loadAdvisorStatus = async (): Promise<void> => {
+    try {
+      const res = await callRpc("companion:advisor:status", {}, { scoped: false, op: "advisor-status" });
+      if (hooks.isDisposed()) return;
+      state.advisorStatus = narrowAdvisorStatus(res);
+      renderAll();
+    } catch {
+      state.advisorStatus = null;
+    }
+  };
 
   const loadThread = async (): Promise<void> => {
     if (hooks.isDisposed()) return;
@@ -367,10 +388,13 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       ? Promise.resolve(null)
       : send("companion:thread:state", { ...built.scope }, true);
     const generation = ledgerGeneration;
-    const [threadRes, ledgerRes, statsRes] = await Promise.allSettled([
+    const briefGen = briefGeneration;
+    const briefPromise = built.remote ? Promise.resolve(null) : send("companion:brief:get", { ...built.scope }, true);
+    const [threadRes, ledgerRes, statsRes, briefRes] = await Promise.allSettled([
       threadPromise,
       send("companion:ledger:list", { ...built.scope }, true),
       send("companion:redaction:stats", { ...built.scope }, true),
+      briefPromise,
     ]);
     // Epoch guard: a stale load must never write thread-scoped state back.
     if (epoch !== atEpoch || hooks.isDisposed()) return;
@@ -388,6 +412,10 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
         blocked: typeof statsRes.value["blocked"] === "number" ? (statsRes.value["blocked"] as number) : 0,
       };
     }
+    if (!built.remote && briefGen === briefGeneration && briefRes.status === "fulfilled" && briefRes.value) {
+      state.brief = narrowProjectBrief(briefRes.value["brief"]);
+      state.briefMarkdown = typeof briefRes.value["markdown"] === "string" ? briefRes.value["markdown"] : "";
+    }
     if (!skipThreadState && threadRes.status === "rejected") hooks.fail(threadRes.reason);
     renderAll();
     hooks.onThreadLoaded?.();
@@ -401,6 +429,9 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       await enqueueWrite("companion:config:set|global", async () => {
         if (hooks.isDisposed() || !state.settings) throw staleError();
         const prev = state.settings;
+        const genBefore = superviseIntentGen;
+        const wasSupervising = state.threadState?.supervising === true;
+        const atEpoch = epoch;
         const config = typeof update === "function" ? update(prev) : update;
         const res = await rawRequest("companion:config:set", { config });
         if (hooks.isDisposed()) throw staleError();
@@ -416,6 +447,25 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
           renderAll(true);
         }
         void refreshStatus({ force: true });
+        if (atEpoch !== epoch || hooks.isDisposed()) return res;
+        const built = scopeNow();
+        if (!built.ok) return res;
+        const shouldRearm = superviseIntentGen === genBefore ? wasSupervising : superviseDesired === true;
+        if (!shouldRearm) {
+          if (state.threadState?.supervising) state.threadState = { ...state.threadState, supervising: false };
+          return res;
+        }
+        const rearmGen = superviseIntentGen;
+        const current = () => rearmGen === superviseIntentGen && atEpoch === epoch && !hooks.isDisposed();
+        try {
+          const supRes = await send("companion:supervise:start", built.scope, true, rearmGen);
+          if (supRes["supervising"] !== true) throw codedError("COMPANION_UNAVAILABLE", "supervision_restore_failed");
+          if (current() && state.threadState) state.threadState = { ...state.threadState, supervising: true };
+        } catch (supErr) {
+          if (!current()) return res;
+          if (state.threadState) state.threadState = { ...state.threadState, supervising: false };
+          hooks.fail(supErr);
+        }
         return res;
       });
     } catch (e) {
@@ -433,11 +483,14 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     callRpc,
     ensureRemoteProjection,
     cancelScope,
-    bumpEpoch: (): void => { epoch += 1; },
+    bumpCancelGeneration,
+    briefWriteSeq: (): number => briefWriteSeq,
+    bumpEpoch: (): void => { epoch++; briefGeneration++; superviseIntentGen++; superviseDesired = null; },
     clearInflight: (): void => { inflight.clear(); },
     epoch: (): number => epoch,
     loadSettings,
     loadModelsAndStatus,
+    loadAdvisorStatus,
     loadThread,
     saveSettings,
   };

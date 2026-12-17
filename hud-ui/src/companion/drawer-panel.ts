@@ -9,6 +9,7 @@ import type {
   CompanionSettings,
   CompanionThreadState,
 } from "./types";
+import type { CompanionAdvisorAdvice, CompanionAdvisorStatus, CompanionBrief } from "./handoff-types";
 
 export interface DrawerHelpers {
   readonly tr: (zh: string, en: string) => string;
@@ -31,6 +32,12 @@ export interface CompanionDrawerViewState {
   readonly busyOp: string | null;
   readonly errorText: string;
   readonly scopeReady: boolean;
+  readonly brief?: CompanionBrief | null;
+  readonly briefMarkdown?: string;
+  readonly lastAdvice?: CompanionAdvisorAdvice | null;
+  readonly advisorStatus?: CompanionAdvisorStatus | null;
+  readonly briefRuleText?: string;
+  readonly localOnly?: boolean;
 }
 
 export function verdictLabel(verdict: CompanionFinal["verdict"], tr: DrawerHelpers["tr"]): string {
@@ -99,6 +106,49 @@ function renderWorkspaceAwareness(ts: CompanionThreadState | null, { tr, esc }: 
     `<span class="t3-comp-meta">${esc(siblingText)}</span></div>`;
 }
 
+function renderProjectBrief(vm: CompanionDrawerViewState, h: DrawerHelpers): string {
+  const { tr, esc, button } = h;
+  const busy = vm.busyOp !== null;
+  const local = vm.localOnly === true;
+  if (!local) {
+    return `<section class="t3-comp-card"><h4>${esc(tr("项目进度交接本", "Project handoff brief"))}</h4>` +
+      `<p class="t3-comp-meta">${esc(tr("交接本仅本机项目可用，远端会话只保留聊天级隔离。", "Handoff brief is local-only; remote chats stay chat-isolated."))}</p></section>`;
+  }
+  const brief = vm.brief;
+  const snap = brief?.workspaceSnapshot ?? null;
+  const snapText = snap
+    ? [snap.branch && snap.headShort ? `${snap.branch} (${snap.headShort})` : snap.branch || snap.headShort || "",
+       snap.dirtyFiles > 0 ? tr(`改动 ${snap.dirtyFiles} 个文件`, `${snap.dirtyFiles} dirty files`) : tr("工作区干净", "Clean tree"),
+       tr(`计划 ${snap.planCompleted}/${snap.planTotal}`, `Plan ${snap.planCompleted}/${snap.planTotal}`)].filter(Boolean).join(" · ")
+    : "";
+  const ruleRow = (id: string, text: string, label: string): string =>
+    `<div class="t3-comp-row"><span class="t3-comp-claim-text" style="margin:0">${esc(text)}</span>` +
+    button("companion-brief-dismiss", label, { small: true, attrs: `data-id="${esc(id)}"` }) + `</div>`;
+  const rules = (brief?.confirmedRules ?? []).map((r) => ruleRow(r.id, r.text, tr("移出", "Remove"))).join("");
+  const gaps = (brief?.openGaps ?? []).map((g) => ruleRow(g.id, g.text, tr("移出", "Remove"))).join("");
+  const notes = (brief?.advisorNotes ?? []).map((note) => `<p class="t3-comp-claim-text">${esc(note.summary)}</p>`).join("");
+  const advice = vm.lastAdvice
+    ? `<p class="t3-comp-claim-text">${esc(vm.lastAdvice.summary)}</p>` +
+      (vm.lastAdvice.nextSuggestion ? `<p class="t3-comp-claim-text">${esc(vm.lastAdvice.nextSuggestion)}</p>` : "")
+    : "";
+  return `<section class="t3-comp-card"><h4>${esc(tr("项目进度交接本", "Project handoff brief"))}</h4>` +
+    (snapText ? `<div class="t3-comp-row"><span class="t3-comp-meta">${esc(snapText)}</span></div>` : "") +
+    (rules ? `<div class="t3-comp-row"><strong>${esc(tr("长期红线与规则", "Long-term rules"))}</strong></div>${rules}` : "") +
+    (gaps ? `<div class="t3-comp-row"><strong>${esc(tr("还没闭环的漏项", "Open gaps"))}</strong></div>${gaps}` : "") +
+    (notes ? `<div class="t3-comp-row"><strong>${esc(tr("最近外援诊断", "Latest advisor notes"))}</strong></div>${notes}` : "") +
+    advice +
+    `<div class="t3-comp-row">` +
+    button("companion-brief-refresh", tr("刷新交接本", "Refresh brief"), { small: true, disabled: busy }) +
+    button("companion-brief-copy", tr("一键复制交接单", "Copy handoff brief"), { small: true, disabled: busy || !vm.briefMarkdown }) +
+    button("companion-advisor-run", tr("请外援梳理", "Ask advisor"), { small: true, primary: true, disabled: busy }) +
+    `</div>` +
+    `<div class="t3-comp-row"><input class="t3-comp-input" type="text" name="companionBriefRule" value="${esc(vm.briefRuleText ?? "")}" placeholder="${esc(tr("写一条长期规矩，以后都照着来…", "Add a long-term rule…"))}">` +
+    button("companion-brief-promote-text", tr("新增长期规矩", "Add rule"), { small: true, disabled: busy }) +
+    `</div>` +
+    (vm.briefMarkdown ? `<pre class="t3-comp-bubble-draft">${esc(vm.briefMarkdown)}</pre>` : "") +
+    `</section>`;
+}
+
 export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHelpers): string {
   const { tr, esc, button } = h;
   const busy = vm.busyOp !== null;
@@ -113,13 +163,14 @@ export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHel
   const overview =
     `<section class="t3-comp-card"><h4>${esc(tr("当前会话", "Current thread"))}</h4>` +
     `<div class="t3-comp-row"><span class="t3-comp-meta">${esc(tr("底座/模型", "Backend/model"))}：${esc(modelNote)}</span></div>` +
+    `<details class="t3-comp-details"><summary>${esc(tr("高级状态与技术参数", "Advanced status & parameters"))}</summary>` +
     `<div class="t3-comp-row"><span class="t3-comp-meta">${esc(tr("计费路由", "Billing route"))}：${esc(routeNote)}</span></div>` +
     `<div class="t3-comp-row"><span class="t3-comp-meta">${esc(tr("同步水位", "Sync watermark"))}：${esc(num(ts?.sync?.sequence))}</span>` +
     `<span class="t3-comp-meta">${esc(tr("已核对至", "Analyzed through"))}：${esc(num(ts?.analyzedThrough ?? null))}</span>` +
     `<span class="t3-comp-meta">${esc(tr("账本版本", "Ledger revision"))}：${esc(num(vm.ledgerRevision))}</span></div>` +
     `<div class="t3-comp-row"><span class="t3-comp-meta">${esc(tr("已脱敏消息", "Redacted messages"))}：${esc(num(vm.redactionStats?.messages ?? null))}</span>` +
     `<span class="t3-comp-meta">${esc(tr("已拦截", "Blocked"))}：${esc(num(vm.redactionStats?.blocked ?? null))}</span>` +
-    `<span class="t3-comp-meta">${esc(tr("监工轮次", "Supervision rounds"))}：${esc(num(ts?.rounds ?? null))}</span></div>` +
+    `<span class="t3-comp-meta">${esc(tr("监工轮次", "Supervision rounds"))}：${esc(num(ts?.rounds ?? null))}</span></div></details>` +
     renderWorkspaceAwareness(ts, h) +
     `<div class="t3-comp-row">` +
     (ts?.supervising
@@ -167,6 +218,7 @@ export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHel
         ? `<button type="button" class="hub-btn hub-small" data-action="companion-evidence-read" data-id="${esc(c.id)}">${esc(tr("看原话证据", "Evidence"))}</button>`
         : "") +
       `<button type="button" class="hub-btn hub-small" data-action="companion-ledger-forget" data-term="${esc(c.text)}">${esc(tr("忘了这条", "Forget this"))}</button>` +
+      (vm.localOnly ? button("companion-brief-promote-claim", tr("升进项目交接本", "Promote to brief"), { small: true, attrs: `data-id="${esc(c.id)}"` }) : "") +
       `</div></div>`;
   };
   const sorted = sortClaimsForDisplay(vm.claims);
@@ -192,5 +244,5 @@ export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHel
     ? `<div class="t3-comp-card" role="alert"><strong>${esc(tr("出了点问题", "Something went wrong"))}</strong><p class="t3-comp-claim-text">${esc(vm.errorText)}</p></div>`
     : "";
 
-  return `<div class="t3-comp-panel">${error}${overview}${actions}${analysis}${evidence}${ledger}</div>`;
+  return `<div class="t3-comp-panel">${error}${renderProjectBrief(vm, h)}${overview}${actions}${analysis}${evidence}${ledger}</div>`;
 }

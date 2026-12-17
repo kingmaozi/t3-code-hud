@@ -1,38 +1,24 @@
-// Low-attention single-action bubble. Complete verdicts stay quiet.
-// Every dynamic string passes through ctx.esc — no bare innerHTML injection.
+// Low-attention in-place bubble controller. Manual completes stay visible;
+// automatic completes stay silent. Every dynamic string passes ctx.esc.
 
 import type { CompanionFinal, CompanionRoute } from "./types";
+import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel } from "./bubble-render";
 
-export type BubbleTone = "ok" | "warn" | "info";
+export type { BubbleEscHelpers, BubbleMenuModel, BubbleTone, BubbleViewModel };
+export { renderBubbleMarkup, renderBubbleMenuMarkup };
 
-export interface BubbleViewModel {
-  readonly tone: BubbleTone;
-  readonly title: string;
-  readonly body: string;
-  readonly routeLabel: string;
-  readonly draftPrompt: string | null;
-  readonly refs: readonly string[];
-  readonly primaryLabel: string;
-  readonly secondaryLabel: string;
-  readonly statusText: string | null;
-  readonly evidenceText: string | null;
-  readonly showDraftPreview: boolean;
-}
-
-export interface BubbleMenuModel {
-  readonly routeLabel: string;
-  readonly skinLabel: string;
-  readonly muted: boolean;
-}
-
-export interface BubbleEscHelpers {
-  readonly tr: (zh: string, en: string) => string;
-  readonly esc: (value: unknown) => string;
+/** Friendly model label only — never surface raw routeKind jargon in the bubble head. */
+export function friendlyModelLabel(modelId: string): string {
+  const raw = String(modelId || "").trim().replace(/\[(?:1m|200k)\]$/i, "");
+  const tail = raw.includes("/") ? (raw.split("/").pop() ?? raw) : raw;
+  const pretty = tail.replace(/^muse[-_]/i, "").replace(/[-_]/g, " ").trim();
+  if (!pretty) return "小助手";
+  return pretty.charAt(0).toUpperCase() + pretty.slice(1);
 }
 
 export function routeLabelOf(route: CompanionRoute | null | undefined, modelId: string): string {
-  if (!route) return modelId;
-  return modelId ? `${route.routeKind} · ${modelId}` : route.routeKind;
+  void route;
+  return friendlyModelLabel(modelId);
 }
 
 export function verdictTitle(verdict: CompanionFinal["verdict"], tr: BubbleEscHelpers["tr"]): string {
@@ -40,7 +26,7 @@ export function verdictTitle(verdict: CompanionFinal["verdict"], tr: BubbleEscHe
     case "complete":
       return tr("这一轮达标了", "This turn is complete");
     case "missing_items":
-      return tr("还差一点，我帮你补齐", "Almost there — let me fill the gaps");
+      return tr("发现遗漏", "Gaps found");
     case "waiting_user":
       return tr("AI 在等你回答", "AI is waiting for your answer");
     case "insufficient_evidence":
@@ -48,74 +34,50 @@ export function verdictTitle(verdict: CompanionFinal["verdict"], tr: BubbleEscHe
   }
 }
 
-/** Complete stays silent. Other verdicts (and rewrites, which arrive as missing_items text) get one bubble. */
+function toneOf(verdict: CompanionFinal["verdict"]): BubbleTone {
+  switch (verdict) {
+    case "complete": return "ok";
+    case "missing_items": return "warn";
+    case "waiting_user": return "ask";
+    default: return "info";
+  }
+}
+
+/**
+ * Automatic completes stay silent (return null). Manual completes render an
+ * ok card so the user actually sees the result. opts omitted = manual.
+ */
 export function buildBubbleFromFinal(
   final: CompanionFinal,
   routeLabel: string,
   tr: BubbleEscHelpers["tr"],
+  opts?: { readonly automatic?: boolean; readonly mode?: string },
 ): BubbleViewModel | null {
-  if (final.verdict === "complete") return null;
+  if (final.verdict === "complete" && opts?.automatic === true) return null;
   const draft = final.primary_action?.draft_prompt ?? null;
   const hasDraft = Boolean(draft && draft.trim());
+  const isRewrite = opts?.mode === "rewrite";
+  const tone: BubbleTone = isRewrite && hasDraft ? "rewrite" : toneOf(final.verdict);
+  const title = isRewrite && hasDraft
+    ? tr("这一句说清楚了", "Said clearly now")
+    : final.verdict === "missing_items"
+      ? tr(`发现遗漏 · ${routeLabel}`, `Gaps found · ${routeLabel}`)
+      : verdictTitle(final.verdict, tr);
   return {
-    tone: final.verdict === "missing_items" ? "info" : "warn",
-    title: verdictTitle(final.verdict, tr),
+    tone,
+    title,
     body: final.text,
     routeLabel,
     draftPrompt: hasDraft ? draft : null,
     refs: final.refs.slice(0, 4),
     primaryLabel: hasDraft
       ? tr("一键填入：让它补齐并自测", "Fill in: ask it to complete and self-test")
-      : tr("看看随身账本", "Open the ledger"),
+      : "",
     secondaryLabel: tr("先不管，这样就行", "Leave it — this is fine"),
     statusText: null,
     evidenceText: null,
     showDraftPreview: false,
   };
-}
-
-export function renderBubbleMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  const { tr, esc } = helpers;
-  const tagClass = vm.tone === "warn" ? " is-warn" : vm.tone === "ok" ? " is-ok" : "";
-  const refs = vm.refs.length
-    ? `<div class="t3-comp-bubble-refs">${vm.refs
-        .map((r) => `<button type="button" class="t3-comp-bubble-ref" data-bubble-action="evidence" data-ref-id="${esc(r)}">${esc(tr("看原话", "Evidence"))}</button>`)
-        .join("")}</div>`
-    : "";
-  const draft = vm.draftPrompt && vm.showDraftPreview
-    ? `<pre class="t3-comp-bubble-draft">${esc(vm.draftPrompt)}</pre>`
-    : "";
-  const evidence = vm.evidenceText
-    ? `<pre class="t3-comp-bubble-draft">${esc(vm.evidenceText)}</pre>`
-    : "";
-  const status = vm.statusText ? `<p class="t3-comp-bubble-status">${esc(vm.statusText)}</p>` : "";
-  return `<div class="t3-comp-bubble" role="dialog" aria-label="${esc(vm.title)}">` +
-    `<div class="t3-comp-bubble-head"><span class="t3-comp-bubble-tag${tagClass}">${esc(vm.title)}</span>` +
-    `<span class="t3-comp-bubble-route" title="${esc(vm.routeLabel)}">${esc(vm.routeLabel)}</span>` +
-    `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="toggle-skin" aria-label="${esc(tr("切换形象", "Switch skin"))}" title="${esc(tr("切换形象", "Switch skin"))}">◐</button>` +
-    `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="close" aria-label="${esc(tr("收起", "Close"))}">×</button></div>` +
-    `<p class="t3-comp-bubble-body">${esc(vm.body)}</p>${refs}${draft}${evidence}${status}` +
-    `<div class="t3-comp-bubble-actions">` +
-    `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="primary">${esc(vm.primaryLabel)}</button>` +
-    `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="dismiss">${esc(vm.secondaryLabel)}</button></div></div>`;
-}
-
-export function renderBubbleMenuMarkup(model: BubbleMenuModel, helpers: BubbleEscHelpers): string {
-  const { tr, esc } = helpers;
-  const item = (action: string, label: string, icon: string): string =>
-    `<button type="button" data-bubble-action="${action}">${esc(icon)} ${esc(label)}</button>`;
-  return `<div class="t3-comp-bubble" role="dialog" aria-label="${esc(tr("小助手快捷操作", "Companion shortcuts"))}">` +
-    `<div class="t3-comp-bubble-head"><span class="t3-comp-bubble-tag">${esc(tr("小助手", "Companion"))}</span>` +
-    `<span class="t3-comp-bubble-route" title="${esc(model.routeLabel)}">${esc(model.routeLabel)}</span>` +
-    `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="toggle-skin" aria-label="${esc(tr("切换形象", "Switch skin"))}" title="${esc(model.skinLabel)}">◐</button>` +
-    `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="close" aria-label="${esc(tr("收起", "Close"))}">×</button></div>` +
-    `<div class="t3-comp-bubble-menu">` +
-    item("menu-rewrite", tr("帮我说清楚", "Say it clearly for me"), "✎") +
-    item("menu-analyze", tr("核对这一轮", "Check this turn"), "✓") +
-    item("menu-ledger", tr("打开随身账本", "Open ledger"), "▤") +
-    item("menu-mute", model.muted ? tr("取消静音本会话", "Unmute this thread") : tr("静音本会话", "Mute this thread"), "◌") +
-    item("menu-settings", tr("打开设置", "Open settings"), "⚙") +
-    `</div></div>`;
 }
 
 export interface BubbleControllerOptions {
@@ -127,26 +89,101 @@ export interface BubbleControllerOptions {
   readonly onToggleSkin?: () => void;
   readonly onOpenEvidence?: (refId: string) => void;
   readonly onMenuAction?: (action: string) => void;
+  readonly onBubbleAction?: (action: string, target: HTMLElement) => void;
+  readonly onBubbleInput?: (target: HTMLElement) => void;
+  readonly onBubbleChange?: (target: HTMLElement) => void;
+  readonly onBubbleSubmitInput?: (target: HTMLElement) => void;
 }
 
 export interface BubbleController {
   show(vm: BubbleViewModel): void;
+  showUnified(vm: BubbleViewModel): void;
   showMenu(model: BubbleMenuModel): void;
   hide(): void;
+  clearInput(): void;
   isVisible(): boolean;
   dispose(): void;
+}
+
+function bubbleInputOf(host: HTMLElement): HTMLInputElement | null {
+  try {
+    return (host.querySelector?.('[data-bubble-input="true"]') as HTMLInputElement | null) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+interface BubbleShell {
+  readonly root: HTMLElement;
+  readonly dynamic: HTMLElement;
+  readonly input: HTMLInputElement;
+  readonly askBtn: HTMLButtonElement;
+  readonly rewriteBtn: HTMLButtonElement;
+  readonly handoffBtn: HTMLButtonElement;
+  readonly drawerBtn: HTMLButtonElement;
+}
+
+function setBtnDisabled(btn: HTMLButtonElement, disabled: boolean): void {
+  btn.disabled = disabled;
+  if (disabled) btn.setAttribute("disabled", "");
+  else btn.removeAttribute("disabled");
 }
 
 export function createBubbleController(opts: BubbleControllerOptions): BubbleController {
   const host = opts.host;
   let visible = false;
   let disposed = false;
+  let shell: BubbleShell | null = null;
+
+  const ensureShell = (vm: BubbleViewModel): BubbleShell | null => {
+    if (shell && shell.root.parentElement === host) return shell;
+    const doc = host.ownerDocument;
+    if (!doc || typeof doc.createElement !== "function") return null;
+    host.innerHTML = "";
+    const root = doc.createElement("div");
+    root.className = "t3-comp-bubble";
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-label", vm.title);
+    const dynamic = doc.createElement("div");
+    dynamic.className = "t3-comp-bubble-dynamic";
+    const form = doc.createElement("div");
+    form.className = "t3-comp-ask-form";
+    const input = doc.createElement("input") as HTMLInputElement;
+    input.className = "t3-comp-bubble-input";
+    input.type = "text";
+    input.setAttribute("type", "text");
+    input.setAttribute("data-bubble-input", "true");
+    input.setAttribute("placeholder", opts.tr("直接问进度，或说句大白话让主 AI 听懂…", "Ask about progress, or say it plainly…"));
+    input.value = vm.askDraft ?? "";
+    const makeBtn = (cls: string, action: string, label: string): HTMLButtonElement => {
+      const b = doc.createElement("button") as HTMLButtonElement;
+      b.type = "button";
+      b.setAttribute("type", "button");
+      b.className = cls;
+      b.setAttribute("data-bubble-action", action);
+      b.textContent = label;
+      return b;
+    };
+    const askBtn = makeBtn("t3-comp-bubble-secondary", "bubble-ask", opts.tr("问小助手", "Ask"));
+    const rewriteBtn = makeBtn("t3-comp-bubble-secondary", "bubble-rewrite", opts.tr("帮我说清楚", "Say it clearly"));
+    form.appendChild(input); form.appendChild(askBtn); form.appendChild(rewriteBtn);
+    const foot = doc.createElement("div");
+    foot.className = "t3-comp-bubble-foot";
+    const handoffBtn = makeBtn("t3-comp-bubble-link", "bubble-handoff", `📋 ${opts.tr("交接进度给新对话", "Hand off to a new chat")}`);
+    const drawerBtn = makeBtn("t3-comp-bubble-link", "open-drawer", opts.tr("工作台", "Workspace"));
+    foot.appendChild(handoffBtn); foot.appendChild(drawerBtn);
+    root.appendChild(dynamic); root.appendChild(form); root.appendChild(foot);
+    host.appendChild(root);
+    shell = { root, dynamic, input, askBtn, rewriteBtn, handoffBtn, drawerBtn };
+    return shell;
+  };
 
   const onClick = (event: Event): void => {
     if (disposed) return;
     const target = event.target as Element | null;
     const btn = target?.closest?.("[data-bubble-action]") as HTMLElement | null;
     if (!btn) return;
+    if ((btn as HTMLButtonElement).disabled === true || btn.getAttribute?.("disabled") !== null) return;
     const action = btn.getAttribute?.("data-bubble-action") ?? "";
     if (action === "close" || action === "dismiss") {
       hide();
@@ -160,27 +197,82 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       if (refId) opts.onOpenEvidence?.(refId);
     } else if (action.startsWith("menu-")) {
       opts.onMenuAction?.(action);
+    } else if (action) {
+      opts.onBubbleAction?.(action, btn);
     }
   };
+
+  const onInput = (event: Event): void => {
+    if (disposed) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.getAttribute?.("data-bubble-input") === "true") opts.onBubbleInput?.(target);
+  };
+
+  const onChange = (event: Event): void => {
+    if (disposed) return;
+    const target = event.target as HTMLElement | null;
+    const setting = target?.dataset?.["bubbleSetting"] ?? target?.getAttribute?.("data-bubble-setting") ?? "";
+    if (setting) opts.onBubbleChange?.(target as HTMLElement);
+  };
+
+  const onKeydown = (event: Event): void => {
+    if (disposed) return;
+    const target = event.target as (HTMLElement & { readonly isComposing?: boolean }) | null;
+    if (target?.getAttribute?.("data-bubble-input") !== "true") return;
+    const key = (event as KeyboardEvent).key ?? "";
+    if (key !== "Enter") return;
+    if ((event as KeyboardEvent).isComposing === true || target.isComposing === true) return;
+    event.preventDefault?.();
+    opts.onBubbleSubmitInput?.(target);
+  };
+
   host.addEventListener("click", onClick);
+  host.addEventListener("input", onInput);
+  host.addEventListener("change", onChange);
+  host.addEventListener("keydown", onKeydown);
 
   function hide(): void {
     visible = false;
+    shell = null;
     host.innerHTML = "";
   }
 
-  return {
-    show(vm: BubbleViewModel): void {
-      if (disposed) return;
-      visible = true;
+  function clearInput(): void {
+    if (shell) { shell.input.value = ""; return; }
+    const inp = bubbleInputOf(host);
+    if (inp) inp.value = "";
+  }
+
+  const show = (vm: BubbleViewModel): void => {
+    if (disposed) return;
+    visible = true;
+    const s = ensureShell(vm);
+    if (!s) {
       host.innerHTML = renderBubbleMarkup(vm, { tr: opts.tr, esc: opts.esc });
-    },
+      return;
+    }
+    s.root.setAttribute("aria-label", vm.title);
+    s.dynamic.innerHTML = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
+    const busy = Boolean(vm.loadingText || vm.busy);
+    setBtnDisabled(s.askBtn, busy);
+    setBtnDisabled(s.rewriteBtn, busy);
+    setBtnDisabled(s.handoffBtn, busy);
+    const ph = opts.tr("直接问进度，或说句大白话让主 AI 听懂…", "Ask about progress, or say it plainly…");
+    if (s.input.getAttribute("placeholder") !== ph) s.input.setAttribute("placeholder", ph);
+    s.askBtn.textContent = opts.tr("问小助手", "Ask");
+    s.rewriteBtn.textContent = opts.tr("帮我说清楚", "Say it clearly");
+    s.handoffBtn.textContent = `📋 ${opts.tr("交接进度给新对话", "Hand off to a new chat")}`;
+    s.drawerBtn.textContent = opts.tr("工作台", "Workspace");
+  };
+
+  return {
+    show,
+    showUnified: show,
     showMenu(model: BubbleMenuModel): void {
-      if (disposed) return;
-      visible = true;
-      host.innerHTML = renderBubbleMenuMarkup(model, { tr: opts.tr, esc: opts.esc });
+      show(bubbleMenuToViewModel(model, opts.tr));
     },
     hide,
+    clearInput,
     isVisible(): boolean {
       return visible;
     },
@@ -188,6 +280,10 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       if (disposed) return;
       disposed = true;
       host.removeEventListener("click", onClick);
+      host.removeEventListener("input", onInput);
+      host.removeEventListener("change", onChange);
+      host.removeEventListener("keydown", onKeydown);
+      shell = null;
       host.innerHTML = "";
       visible = false;
     },

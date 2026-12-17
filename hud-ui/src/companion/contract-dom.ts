@@ -38,6 +38,7 @@ export class MiniEl {
   name = "";
   type = "";
   checked = false;
+  disabled = false;
   isConnected = true;
   editor?: object;
   style = { setProperty: () => {}, getPropertyValue: () => "" };
@@ -65,7 +66,11 @@ export class MiniEl {
   }
   get textContent(): string { return this._text + this.children.map((c) => c.textContent).join(""); }
   set textContent(v) { this._text = String(v ?? ""); this.children = []; }
-  get innerHTML() { return this._innerHTML; }
+  get innerHTML() {
+    if (this._innerHTML) return this._innerHTML;
+    if (this.children.length) return this.children.map((c) => c._toHtml()).join("");
+    return "";
+  }
   set innerHTML(html) {
     for (const child of this.children) child.parentElement = null;
     this._innerHTML = String(html ?? "");
@@ -86,8 +91,25 @@ export class MiniEl {
       }
       if (tag === "textarea") child.value = (m[3] || "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
       if (/\bchecked\b/.test(attrs)) child.checked = true;
+      if (/\bdisabled\b/.test(attrs)) child.disabled = true;
       this.children.push(child);
     }
+  }
+  _toHtml(): string {
+    const tag = this.tagName.toLowerCase();
+    const escAttr = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    let attrs = "";
+    if (this.className && !this._attrs.has("class")) attrs += ` class="${escAttr(this.className)}"`;
+    for (const [k, v] of this._attrs) {
+      if (k === "disabled") attrs += " disabled";
+      else attrs += ` ${k}="${escAttr(v)}"`;
+    }
+    if (this.disabled && !this._attrs.has("disabled")) attrs += " disabled";
+    if (this.checked && !this._attrs.has("checked")) attrs += " checked";
+    if (tag === "input" && this.value && !this._attrs.has("value")) attrs += ` value="${escAttr(this.value)}"`;
+    if (tag === "input") return `<input${attrs}>`;
+    const body = this._innerHTML || (this.children.length ? this.children.map((c) => c._toHtml()).join("") : this._text);
+    return `<${tag}${attrs}>${body}</${tag}>`;
   }
   setAttribute(k: string, v: string) {
     v = String(v);
@@ -100,6 +122,8 @@ export class MiniEl {
     }
     if (k === "value") this.value = v;
     if (k === "name") this.name = v;
+    if (k === "type") this.type = v;
+    if (k === "disabled") this.disabled = true;
   }
   getAttribute(k: string) {
     if (k === "id") return this._id || null;
@@ -110,7 +134,10 @@ export class MiniEl {
     }
     return this._attrs.get(k) ?? null;
   }
-  removeAttribute(k: string) { this._attrs.delete(k); }
+  removeAttribute(k: string) {
+    this._attrs.delete(k);
+    if (k === "disabled") this.disabled = false;
+  }
   appendChild(child: MiniEl) {
     if (child.parentElement) child.remove();
     child.parentElement = this;
