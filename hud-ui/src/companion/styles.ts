@@ -129,7 +129,10 @@ export const COMPANION_CSS: string = [
   `.t3-comp-bubble-icon-btn.is-busy{opacity:.55;animation:t3-comp-busy-pulse 1s ease-in-out infinite}`,
   `.t3-comp-bubble-icon-btn.is-active{background:var(--t3-comp-ink);color:var(--t3-comp-bg)}`,
   `.t3-comp-control-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px}`,
-  `.t3-comp-memory-book{display:flex;flex-direction:column;gap:10px}`,
+  `.t3-comp-bubble-scroll{overflow-x:hidden;min-width:0;max-width:100%}`,
+  `.t3-comp-memory-book{display:flex;flex-direction:column;gap:10px;min-width:0;max-width:100%}`,
+  `.t3-comp-memory-sec{min-width:0;max-width:100%}`,
   `.t3-comp-memory-sec h4{margin:0 0 4px;font-size:12px}`,
-  `.t3-comp-memory-sec ul{margin:0;padding-left:16px}`,
+  `.t3-comp-memory-sec ul{margin:0;padding-left:16px;min-width:0;max-width:100%}`,
+  `.t3-comp-memory-sec li{overflow-wrap:anywhere;word-break:break-word;white-space:pre-wrap}`,
 ].join("\n") + "\n" + MASCOT_HYBRID_CSS;
