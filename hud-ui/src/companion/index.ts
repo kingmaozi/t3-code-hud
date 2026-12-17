@@ -3,7 +3,7 @@ import { buildBubbleFromFinal, createBubbleController, type BubbleController } f
 import { createAutopilotController, detectHighRiskDraft, findMainSendButton, safeSendComposer, type AutopilotController } from "./autopilot";
 import { createBubbleFlow, deriveMicroPill, fillBlockLabel, type BubbleFlow } from "./bubble-flow";
 import { createCompanionActions } from "./companion-actions";
-import { createCompanionClient, rec, strVal, type CompanionClient } from "./companion-client";
+import { createCompanionClient, rec, scopeSignatureOf, strVal, type CompanionClient } from "./companion-client";
 import { renderCompanionDrawer, type CompanionDrawerViewState } from "./drawer-panel";
 import {
   createMascotAnchor, findMainComposerShell, isComposerOccludedByModal, renderClaudePixelSvg,
@@ -16,6 +16,8 @@ import {
   buildRemoteProjectionPayload, createRemoteProjectionReader, normalizeRemoteProjectionPayload, readFiberRemoteProjection,
 } from "./remote-projection";
 import { createSupervisionController, type SupervisionController } from "./supervision";
+import { createGhostSuggestController } from "./ghost-suggest";
+import { humanizeAdvisorTrigger } from "./handoff-types";
 import { buildCompanionScope, companionErrorCode, extractRouteEnvId, isRecord, narrowMessages, narrowSettings } from "./types";
 import { evaluateFillGuards, inspectDocEmpty, safeFillComposer } from "./tiptap-fill";
 export const PLUGIN_ID = "t3-hub-companion";
@@ -42,6 +44,11 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   };
   let supervision: SupervisionController | null = null;
   let autopilot: AutopilotController | null = null;
+  let ghostCtrl: ReturnType<typeof createGhostSuggestController> | null = null;
+  let lastAutoSuperviseKey = "", scopeSwitched = false, initialBackendKey = "";
+  let autoArmedScopePayload: Record<string, string> | null = null;
+  const manualStoppedThreads = new Set<string>(), autopilotArmedThreads = new Set<string>();
+  const stableKeyOfPayload = (p: Record<string, string>): string => JSON.stringify([p["environmentId"] ?? "local", p["projectId"] ?? "", p["threadId"] ?? ""]);
   const readRemoteProjection = createRemoteProjectionReader(
     () => (typeof window !== "undefined" ? window.__t3HubCompanionHooks : undefined), doc);
   const client: CompanionClient = createCompanionClient(ctx, {
@@ -56,11 +63,22 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     renderPanes: () => renderPanes(),
     renderAll: changed => renderAll(false, changed),
     syncScope: built => syncScope(built),
-    onThreadLoaded: () => { void supervision?.maybeRun(); },
+    onThreadLoaded: () => {
+      const curKey = stableThreadKey(client.scopeNow());
+      if (state.threadState?.supervising === true && !scopeSwitched && curKey && (!autoArmedScopePayload || stableKeyOfPayload(autoArmedScopePayload) !== curKey)) initialBackendKey = curKey;
+      void maybeAutoSupervise(); void supervision?.maybeRun();
+    },
     readRemoteProjection,
   });
-  const state = client.state;
-  const callRpc = client.callRpc;
+  const state = client.state, callRpc = client.callRpc;
+  const stableThreadKey = (built: ReturnType<typeof client.scopeNow>): string => (built.ok ? stableKeyOfPayload(built.scope) : "");
+  const isAutopilotEffective = (): boolean => {
+    const key = stableThreadKey(client.scopeNow());
+    return Boolean(key && state.settings?.supervision.l2AutoSendExperimental && !autopilot?.isHardStopped()
+      && (autopilotArmedThreads.has(key) || (!scopeSwitched && initialBackendKey === key)) && !manualStoppedThreads.has(key));
+  };
+  const armAutopilot = (): void => { const k = stableThreadKey(client.scopeNow()); if (k) { autopilotArmedThreads.add(k); manualStoppedThreads.delete(k); } };
+  const disarmAutopilot = (): void => { const k = stableThreadKey(client.scopeNow()); if (!k) return; autopilotArmedThreads.delete(k); if (initialBackendKey === k) initialBackendKey = ""; };
   ctx.injectStyle(COMPANION_CSS);
   function syncMascot(): void {
     if (!anchor || isDisposed()) return;
@@ -82,7 +100,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     flow.toggle();
   };
   const fillDraft = async (draft: string): Promise<void> => { await flow?.fillDraft(draft); };
-  const runAnalyze = async (mode: "verdict" | "translate_question", text?: string, opts?: { readonly automatic?: boolean }): Promise<void> => {
+  const runAnalyze = async (mode: "verdict" | "translate_question" | "director", text?: string, opts?: { readonly automatic?: boolean }): Promise<void> => {
     await flow?.runAnalyzeUnified(mode, { automatic: opts?.automatic === true, text, source: opts?.automatic ? "auto" : "drawer" });
   };
   const runRewrite = async (text: string): Promise<void> => { await flow?.runRewriteBubble(text); };
@@ -126,6 +144,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     isDocumentHidden: () => doc?.hidden === true,
     later: (fn, delay) => ctx.later(fn, delay),
     cancelTimer: (tid) => ctx.cancelTimer(tid),
+    isAutopilotEffective,
   });
   const toggleMute = async (): Promise<void> => {
     const settings = state.settings;
@@ -141,14 +160,47 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     flow?.repaint();
   };
   let superviseIntentSeq = 0;
+  async function maybeAutoSupervise(): Promise<void> {
+    if (isDisposed()) return;
+    const built = client.scopeNow();
+    if (!built.ok || built.remote) return;
+    const ts = state.threadState;
+    if (!ts || ts.supervising || ts.muted) return;
+    const stableKey = stableThreadKey(built);
+    if (stableKey && manualStoppedThreads.has(stableKey)) return;
+    const key = `${client.epoch()}|${scopeEventKey(built)}`;
+    if (key === lastAutoSuperviseKey) return;
+    lastAutoSuperviseKey = key;
+    const atEpoch = client.epoch();
+    const armedScope = { ...built.scope };
+    autoArmedScopePayload = armedScope; // A switch can invalidate the reply after the server starts supervising.
+    let res: Record<string, unknown>;
+    try {
+      res = await callRpc("companion:supervise:start", {}, { op: "supervise-auto" });
+    } catch (error) {
+      if (autoArmedScopePayload !== armedScope || atEpoch !== client.epoch() || companionErrorCode(error) === "STALE_SCOPE") return;
+      autoArmedScopePayload = null; lastAutoSuperviseKey = "";
+      return;
+    }
+    if (atEpoch !== client.epoch() || isDisposed() || autoArmedScopePayload !== armedScope) return;
+    if (res["supervising"] !== true) autoArmedScopePayload = null;
+    else if (state.threadState) state.threadState = { ...state.threadState, supervising: true };
+    syncMascot(); renderPanes();
+    if (res["supervising"] === true) void supervision?.maybeRun();
+  }
   const toggleSupervise = async (next: boolean): Promise<void> => {
+    const stableKey = stableThreadKey(client.scopeNow());
+    if (!next) {
+      if (stableKey) { manualStoppedThreads.add(stableKey); autopilotArmedThreads.delete(stableKey); if (initialBackendKey === stableKey) initialBackendKey = ""; }
+      autopilot?.cancel();
+    } else if (stableKey) manualStoppedThreads.delete(stableKey);
     superviseIntentSeq += 1;
-    if (!next) autopilot?.cancel();
     const atEpoch = client.epoch();
     state.busyOp = "supervise";
     try {
       await callRpc(next ? "companion:supervise:start" : "companion:supervise:stop", {}, { op: "supervise" });
       if (atEpoch !== client.epoch() || isDisposed()) return;
+      if (!next && autoArmedScopePayload && stableKeyOfPayload(autoArmedScopePayload) === stableKey) autoArmedScopePayload = null;
       if (state.threadState) state.threadState = { ...state.threadState, supervising: next };
     } catch (e) {
       if (atEpoch === client.epoch() && !isDisposed()) fail(e);
@@ -197,29 +249,20 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const syncScope = (built: ReturnType<typeof client.scopeNow>): boolean => {
     const key = scopeEventKey(built);
     if (key === lastScopeKey) return false;
-    const prev = lastScopePayload;
+    const prevKey = lastScopeKey, prev = lastScopePayload;
     lastScopeKey = key;
-    client.bumpEpoch();
-    client.clearInflight();
+    if (prevKey) scopeSwitched = true;
+    client.bumpEpoch(); client.clearInflight();
     if (prev) client.cancelScope(prev);
+    if (built.ok && !built.remote && autoArmedScopePayload && scopeSignatureOf(autoArmedScopePayload) !== scopeSignatureOf(built.scope)) {
+      client.stopScope(autoArmedScopePayload); autoArmedScopePayload = null;
+    }
     lastScopePayload = built.ok ? built.scope : null;
-    state.threadState = null;
-    state.claims = [];
-    state.ledgerRevision = 0;
-    state.lastFinal = null;
-    state.evidencePreview = null;
-    state.redactionStats = null;
-    state.rewriteText = "";
-    state.forgetTerm = "";
-    state.errorText = state.scopeHint = "";
-    state.busyOp = null;
-    state.brief = null;
-    state.briefMarkdown = "";
-    state.lastAdvice = null;
-    state.briefRuleText = "";
-    flow?.reset();
-    syncMascot();
-    renderPanes();
+    state.threadState = null; state.claims = []; state.ledgerRevision = 0; state.lastFinal = null;
+    state.evidencePreview = null; state.redactionStats = null; state.rewriteText = ""; state.forgetTerm = "";
+    state.errorText = state.scopeHint = ""; state.busyOp = null; state.brief = null; state.briefMarkdown = "";
+    state.lastAdvice = null; state.briefRuleText = "";
+    flow?.reset(); syncMascot(); renderPanes();
     return true;
   };
   const onScopeEvent = (): void => {
@@ -256,7 +299,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       autopilot = createAutopilotController({
         document: doc, isDisposed, epoch: client.epoch,
         scopeKey: () => { const b = client.scopeNow(); return b.ok && !b.remote ? scopeEventKey(b) : null; },
-        stillActive: () => Boolean(state.threadState?.supervising && state.settings?.supervision.l2AutoSendExperimental
+        stillActive: () => Boolean(state.threadState?.supervising && isAutopilotEffective()
           && !state.threadState.muted && state.threadState.sync?.state !== "waiting_user"),
         later: (fn, delay) => ctx.later(fn, delay), cancelTimer: (tid) => ctx.cancelTimer(tid),
         onStateChange: () => { flow?.repaint(); },
@@ -266,17 +309,19 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
         },
         onStallEscalate: () => { void flow?.runAdvisor({ automatic: true, trigger: "consecutive_missing" }); },
       });
+      ghostCtrl = createGhostSuggestController({ document: doc });
       flow = createBubbleFlow({
-        tr, client, isDisposed, bubble: () => bubble,
+        tr, esc, client, isDisposed, bubble: () => bubble, ghost: ghostCtrl,
         setMicroPill: (pill) => { anchor?.setMicroPill(pill); },
         toast: (msg) => ctx.toast(msg), copyText: (text) => ctx.copyText(text),
         openDrawer: () => ctx.openDrawer("companion"), openSettings: () => ctx.openSettings("companion"),
         toggleMute, toggleSupervise, superviseIntentVersion: () => superviseIntentSeq, renderPanes: () => renderAll(false), syncMascot: () => syncMascot(),
-        fail, loadEvidence: (ref) => loadEvidence(ref), autopilot,
+        fail, loadEvidence: (ref) => loadEvidence(ref), autopilot, isAutopilotEffective, armAutopilot, disarmAutopilot,
       });
       flow.syncMicroPill();
     }
   } catch {
+    ghostCtrl?.dispose(); ghostCtrl = null;
     anchor = null;
     bubble = null;
   }
@@ -371,10 +416,13 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     client.bumpEpoch();
     client.clearInflight();
     client.cancelScope(lastScopePayload);
+    client.stopScope(autoArmedScopePayload); autoArmedScopePayload = null;
     supervision?.dispose();
     supervision = null;
     autopilot?.dispose();
     autopilot = null;
+    ghostCtrl?.dispose();
+    ghostCtrl = null;
     for (const disposeListener of listenDisposers.splice(0)) {
       try { disposeListener(); } catch { /* already removed */ }
     }
@@ -419,6 +467,8 @@ export interface CompanionTestHooks {
   readonly findMainSendButton: typeof findMainSendButton;
   readonly safeSendComposer: typeof safeSendComposer;
   readonly createAutopilotController: typeof createAutopilotController;
+  readonly createGhostSuggestController: typeof createGhostSuggestController;
+  readonly humanizeAdvisorTrigger: typeof humanizeAdvisorTrigger;
 }
 declare global {
   interface Window {
@@ -434,6 +484,7 @@ if (typeof window !== "undefined") {
     renderClaudePixelSvg, findMainComposerShell, isComposerOccludedByModal, createCompanionPlugin,
     narrowSettings, clampMaxRounds, clampTimeoutSecs, deriveMicroPill, buildBubbleFromFinal,
     detectHighRiskDraft, findMainSendButton, safeSendComposer, createAutopilotController,
+    createGhostSuggestController, humanizeAdvisorTrigger,
   };
   const host = window.__t3HubPluginHost;
   if (host && typeof host.register === "function") host.register(PLUGIN_ID, createCompanionPlugin);

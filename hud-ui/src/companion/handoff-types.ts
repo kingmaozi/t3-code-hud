@@ -3,8 +3,33 @@
 
 export const HANDOFF_ACTIONS = [
   "companion:brief:get", "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss",
-  "companion:advisor:status", "companion:advisor:run",
+  "companion:brief:setMode", "companion:advisor:status", "companion:advisor:run",
 ] as const;
+
+export type CompanionDecisionKind =
+  | "fix_gap" | "verify_risk" | "correct_drift" | "ask_decision" | "propose_next_scope" | "ready_to_close";
+const DECISION_KINDS: readonly CompanionDecisionKind[] = [
+  "fix_gap", "verify_risk", "correct_drift", "ask_decision", "propose_next_scope", "ready_to_close",
+];
+export function narrowDecisionKind(v: unknown): CompanionDecisionKind | null {
+  return typeof v === "string" && (DECISION_KINDS as readonly string[]).includes(v) ? (v as CompanionDecisionKind) : null;
+}
+export type CompanionCtoMode = "milestone" | "explore";
+export function narrowCtoMode(v: unknown): CompanionCtoMode | null {
+  return v === "milestone" || v === "explore" ? v : null;
+}
+export function humanizeAdvisorTrigger(trigger: string | null | undefined, tr: (zh: string, en: string) => string): string {
+  switch (trigger ?? "") {
+    case "": return "";
+    case "consecutive_missing": return tr("连续遗漏，已借脑诊断", "Consecutive gaps — advisor diagnosed");
+    case "large_diff_drift": return tr("改动偏大，已借脑防偏航", "Large diff — advisor checked for drift");
+    case "stalled_progress": return tr("多轮未推进，已借脑排查", "Stalled progress — advisor checked");
+    case "memory_hygiene_due": return tr("对话较长，已自动整理记忆", "Long thread — memory hygiene reviewed");
+    case "project_turns_due": return tr("阶段复盘，已借脑梳理", "Milestone review — advisor reviewed");
+    case "manual": return tr("手动借脑梳理", "Manual advisor review");
+    default: return tr("已借脑梳理", "Advisor reviewed");
+  }
+}
 
 export interface CompanionAdvisorSettings {
   readonly enabled: boolean; readonly autoEscalate: boolean; readonly cooldownMins: number;
@@ -39,7 +64,8 @@ export interface CompanionAdvisorAdvice {
 export interface CompanionBriefRule { readonly id: string; readonly text: string; readonly kind: string; readonly polarity: string; }
 export interface CompanionBriefGap { readonly id: string; readonly text: string; readonly kind: string; readonly polarity: string; }
 export interface CompanionAdvisorNote {
-  readonly summary: string; readonly driftDetected: boolean; readonly memoryHygieneNeeded: boolean; readonly createdAtMs: number;
+  readonly summary: string; readonly driftDetected: boolean; readonly memoryHygieneNeeded: boolean;
+  readonly createdAtMs: number; readonly trigger?: string;
 }
 export interface CompanionBriefSnapshot {
   readonly branch: string | null; readonly headShort: string | null; readonly dirtyFiles: number;
@@ -51,10 +77,11 @@ export interface CompanionBrief {
   readonly confirmedRules: readonly CompanionBriefRule[]; readonly openGaps: readonly CompanionBriefGap[];
   readonly advisorNotes: readonly CompanionAdvisorNote[]; readonly workspaceSnapshot: CompanionBriefSnapshot | null;
   readonly lastAdvisorProjectTurns: number; readonly lastAdvisorProjectSessions: number;
+  readonly ctoMode: CompanionCtoMode;
 }
 export const EMPTY_BRIEF: CompanionBrief = {
   schemaVersion: 1, updatedAtMs: 0, confirmedRules: [], openGaps: [], advisorNotes: [], workspaceSnapshot: null,
-  lastAdvisorProjectTurns: 0, lastAdvisorProjectSessions: 0,
+  lastAdvisorProjectTurns: 0, lastAdvisorProjectSessions: 0, ctoMode: "milestone",
 };
 export interface CompanionAskTurn { readonly role: "user" | "assistant"; readonly text: string; }
 
@@ -105,9 +132,13 @@ export function narrowProjectBrief(value: unknown): CompanionBrief {
   const rules = (Array.isArray(value["confirmedRules"]) ? value["confirmedRules"] : []).map(briefItem).filter((x): x is CompanionBriefRule => x !== null).slice(0, 40);
   const gaps = (Array.isArray(value["openGaps"]) ? value["openGaps"] : []).map(briefItem).filter((x): x is CompanionBriefRule => x !== null).slice(0, 20);
   const notesRaw = Array.isArray(value["advisorNotes"]) ? value["advisorNotes"] : [];
-  const notes: CompanionAdvisorNote[] = notesRaw.filter(isRec).map((r) => ({
-    summary: s(r["summary"]), driftDetected: r["driftDetected"] === true, memoryHygieneNeeded: r["memoryHygieneNeeded"] === true, createdAtMs: n(r["createdAtMs"]),
-  })).filter((x) => Boolean(x.summary)).slice(0, 3);
+  const notes: CompanionAdvisorNote[] = notesRaw.filter(isRec).map((r) => {
+    const trigger = s(r["trigger"]);
+    return {
+      summary: s(r["summary"]), driftDetected: r["driftDetected"] === true, memoryHygieneNeeded: r["memoryHygieneNeeded"] === true,
+      createdAtMs: n(r["createdAtMs"]), ...(trigger ? { trigger } : {}),
+    };
+  }).filter((x) => Boolean(x.summary)).slice(0, 3);
   const snapRaw = isRec(value["workspaceSnapshot"]) ? value["workspaceSnapshot"] : null;
   const snapshot: CompanionBriefSnapshot | null = snapRaw ? {
     branch: typeof snapRaw["branch"] === "string" ? snapRaw["branch"] : null,
@@ -120,6 +151,7 @@ export function narrowProjectBrief(value: unknown): CompanionBrief {
     schemaVersion: n(value["schemaVersion"]) || 1, updatedAtMs: n(value["updatedAtMs"]), confirmedRules: rules, openGaps: gaps,
     advisorNotes: notes, workspaceSnapshot: snapshot,
     lastAdvisorProjectTurns: n(value["lastAdvisorProjectTurns"]), lastAdvisorProjectSessions: n(value["lastAdvisorProjectSessions"]),
+    ctoMode: narrowCtoMode(value["ctoMode"]) ?? "milestone",
   };
 }
 export function narrowAskHistory(value: unknown): CompanionAskTurn[] {

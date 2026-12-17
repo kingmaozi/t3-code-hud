@@ -115,6 +115,7 @@ export interface AutopilotEvalInput {
   readonly supervising: boolean; readonly l2AutoSendExperimental: boolean; readonly muted: boolean;
   readonly isRemote: boolean; readonly verdict: CompanionVerdict; readonly draft: string | null | undefined;
   readonly rounds: number; readonly maxRounds: number;
+  readonly decisionKind?: string | null;
 }
 
 export interface AutopilotEvalResult { readonly scheduled: boolean; readonly pausedReason: string | null; }
@@ -220,6 +221,8 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
       return pauseWith("自动托管仅支持本机项目会话，远端会话请使用非托管预测。");
     }
     const trimmed = (input.draft ?? "").trim();
+    if (input.decisionKind === "ready_to_close") return pauseWith("已全部完成，托管已结束。");
+    if (input.decisionKind === "ask_decision") return pauseWith("主 AI 正在等你拍板，自动托管已暂停。");
     if (input.verdict === "waiting_user") return pauseWith("主 AI 正在等你回答，自动托管已暂停。");
     if (input.verdict === "insufficient_evidence") return pauseWith("证据不足，自动托管已暂停，请人工确认。");
     if (!trimmed) return pauseWith("没有可自动发送的草稿，自动托管已暂停。");

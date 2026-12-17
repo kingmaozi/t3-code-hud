@@ -1,7 +1,7 @@
 // Strongly-typed contract for the 18 companion:* gateway RPCs (API.md M2).
 // External responses are narrowed at runtime; nothing here trusts payloads.
-import { DEFAULT_ADVISOR_SETTINGS, HANDOFF_ACTIONS, narrowAdvisorHint, narrowAdvisorSettings, type CompanionAdvisorHint, type CompanionAdvisorSettings } from "./handoff-types";
-export type { CompanionAdvisorHint, CompanionAdvisorSettings } from "./handoff-types";
+import { DEFAULT_ADVISOR_SETTINGS, HANDOFF_ACTIONS, narrowAdvisorHint, narrowAdvisorSettings, narrowCtoMode, narrowDecisionKind, type CompanionAdvisorHint, type CompanionAdvisorSettings, type CompanionCtoMode, type CompanionDecisionKind } from "./handoff-types";
+export type { CompanionAdvisorHint, CompanionAdvisorSettings, CompanionCtoMode, CompanionDecisionKind } from "./handoff-types";
 
 export type CompanionBackend = "muse-code" | "claude-code";
 export type CompanionSkin = "muse-3d" | "claude-pixel";
@@ -79,7 +79,7 @@ export interface CompanionUsage { readonly inputTokens: number; readonly cachedT
 export interface CompanionFinal {
   readonly type: "Final"; readonly verdict: CompanionVerdict; readonly text: string; readonly refs: readonly string[];
   readonly primary_action: { readonly draft_prompt: string } | null;
-  readonly hop?: number; readonly usage?: readonly CompanionUsage[];
+  readonly hop?: number; readonly usage?: readonly CompanionUsage[]; readonly decision_kind?: CompanionDecisionKind;
 }
 
 export interface CompanionClaim {
@@ -113,7 +113,7 @@ export interface CompanionThreadState {
   readonly supervising: boolean;
   readonly rounds: number;
   readonly muted: boolean; readonly workspaceSummary: CompanionWorkspaceSummary | null;
-  readonly advisorHint: CompanionAdvisorHint | null;
+  readonly advisorHint: CompanionAdvisorHint | null; readonly ctoMode: CompanionCtoMode | null; readonly lastMessageAtMs: number | null;
 }
 
 export type CompanionRedactionOutcome =
@@ -341,7 +341,6 @@ export function narrowUsage(value: unknown): CompanionUsage | null {
   return { inputTokens: num(value["inputTokens"]), cachedTokens: num(value["cachedTokens"]), outputTokens: num(value["outputTokens"]) };
 }
 
-
 const VERDICTS: readonly CompanionVerdict[] = ["complete", "missing_items", "insufficient_evidence", "waiting_user"];
 export function narrowFinal(value: unknown): CompanionFinal | null {
   if (!isRecord(value)) return null;
@@ -352,6 +351,7 @@ export function narrowFinal(value: unknown): CompanionFinal | null {
   const usage = Array.isArray(value["usage"])
     ? value["usage"].map(narrowUsage).filter((u): u is CompanionUsage => u !== null)
     : undefined;
+  const decisionKind = narrowDecisionKind(value["decision_kind"]);
   return {
     type: "Final",
     verdict: verdict as CompanionVerdict,
@@ -360,6 +360,7 @@ export function narrowFinal(value: unknown): CompanionFinal | null {
     primary_action: draft ? { draft_prompt: draft } : null,
     ...(typeof value["hop"] === "number" ? { hop: value["hop"] } : {}),
     ...(usage && usage.length ? { usage } : {}),
+    ...(decisionKind ? { decision_kind: decisionKind } : {}),
   };
 }
 
@@ -441,7 +442,8 @@ export function narrowThreadState(value: unknown): CompanionThreadState | null {
     supervising: value["supervising"] === true,
     rounds: num(value["rounds"]),
     muted: value["muted"] === true, workspaceSummary: narrowWorkspaceSummary(value["workspaceSummary"]),
-    advisorHint: narrowAdvisorHint(value["advisorHint"]),
+    advisorHint: narrowAdvisorHint(value["advisorHint"]), ctoMode: narrowCtoMode(value["ctoMode"]),
+    lastMessageAtMs: typeof value["lastMessageAtMs"] === "number" && Number.isFinite(value["lastMessageAtMs"]) && value["lastMessageAtMs"] > 0 ? value["lastMessageAtMs"] : null,
   };
 }
 

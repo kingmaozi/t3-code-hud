@@ -56,6 +56,7 @@ export function buildBubbleFromFinal(
 ): BubbleViewModel | null {
   const draft = final.primary_action?.draft_prompt ?? null;
   const hasDraft = Boolean(draft && draft.trim());
+  if (opts?.automatic === true && final.decision_kind === "ready_to_close") return null;
   if (final.verdict === "complete" && opts?.automatic === true && !hasDraft) return null;
   const isRewrite = opts?.mode === "rewrite";
   const isPredict = opts?.mode === "predict_next" || (final.verdict === "complete" && opts?.automatic === true);
@@ -74,11 +75,7 @@ export function buildBubbleFromFinal(
     routeLabel,
     draftPrompt: hasDraft ? draft : null,
     refs: final.refs.slice(0, 4),
-    primaryLabel: hasDraft
-      ? isPredict
-        ? draftLabel(draft!)
-        : tr("一键填入：让它补齐并自测", "Fill in: ask it to complete and self-test")
-      : "",
+    primaryLabel: hasDraft ? draftLabel(draft!) : "",
     secondaryLabel: tr("先不管，这样就行", "Leave it — this is fine"),
     statusText: null,
     evidenceText: null,
@@ -125,7 +122,6 @@ interface BubbleShell {
   readonly dynamic: HTMLElement;
   readonly input: HTMLInputElement;
   readonly askBtn: HTMLButtonElement;
-  readonly rewriteBtn: HTMLButtonElement;
   readonly handoffBtn: HTMLButtonElement;
   readonly drawerBtn: HTMLButtonElement;
 }
@@ -160,7 +156,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     input.type = "text";
     input.setAttribute("type", "text");
     input.setAttribute("data-bubble-input", "true");
-    input.setAttribute("placeholder", opts.tr("直接问进度，或说句大白话让主 AI 听懂…", "Ask about progress, or say it plainly…"));
+    input.setAttribute("placeholder", opts.tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…"));
     input.value = vm.askDraft ?? "";
     const makeBtn = (cls: string, action: string, label: string): HTMLButtonElement => {
       const b = doc.createElement("button") as HTMLButtonElement;
@@ -171,11 +167,10 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       b.textContent = label;
       return b;
     };
-    const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", opts.tr("问小助手", "Ask"));
-    const rewriteBtn = makeBtn("t3-comp-bubble-secondary", "bubble-rewrite", opts.tr("帮我说清楚", "Say it clearly"));
+    const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", opts.tr("发送", "Send"));
     const actions = doc.createElement("div");
     actions.className = "t3-comp-ask-actions";
-    actions.appendChild(rewriteBtn); actions.appendChild(askBtn);
+    actions.appendChild(askBtn);
     const foot = doc.createElement("div");
     foot.className = "t3-comp-bubble-foot";
     const handoffBtn = makeBtn("t3-comp-bubble-link", "bubble-handoff", `📋 ${opts.tr("交接进度给新对话", "Hand off to a new chat")}`);
@@ -184,7 +179,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     form.appendChild(input); form.appendChild(actions);
     root.appendChild(dynamic); root.appendChild(form); root.appendChild(foot);
     host.appendChild(root);
-    shell = { root, dynamic, input, askBtn, rewriteBtn, handoffBtn, drawerBtn };
+    shell = { root, dynamic, input, askBtn, handoffBtn, drawerBtn };
     return shell;
   };
 
@@ -265,12 +260,10 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     s.dynamic.innerHTML = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
     const busy = Boolean(vm.loadingText || vm.busy);
     setBtnDisabled(s.askBtn, busy);
-    setBtnDisabled(s.rewriteBtn, busy);
     setBtnDisabled(s.handoffBtn, busy);
-    const ph = opts.tr("直接问进度，或说句大白话让主 AI 听懂…", "Ask about progress, or say it plainly…");
+    const ph = opts.tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…");
     if (s.input.getAttribute("placeholder") !== ph) s.input.setAttribute("placeholder", ph);
-    s.askBtn.textContent = opts.tr("问小助手", "Ask");
-    s.rewriteBtn.textContent = opts.tr("帮我说清楚", "Say it clearly");
+    s.askBtn.textContent = opts.tr("发送", "Send");
     s.handoffBtn.textContent = `📋 ${opts.tr("交接进度给新对话", "Hand off to a new chat")}`;
     s.drawerBtn.textContent = opts.tr("工作台", "Workspace");
   };

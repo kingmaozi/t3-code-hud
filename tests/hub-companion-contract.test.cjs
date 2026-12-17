@@ -286,7 +286,7 @@ test("P1-09: supervise start/stop release busy and immediately re-render enabled
     assert.doesNotMatch(el.innerHTML,new RegExp('data-action="companion-supervise-'+next+'"[^>]*disabled'));
   }
 });
-const candidate=(sequence,state="candidate_done")=>({supervising:true,sync:{sequence,state,changed:1,blocked:0},analyzedThrough:5,revision:3,rounds:0,muted:false});
+const candidate=(sequence,state="candidate_done")=>({supervising:true,sync:{sequence,state,changed:1,blocked:0},analyzedThrough:5,revision:3,rounds:0,muted:false,lastMessageAtMs:Date.now()});
 test("P1-09: L1 auto-supervision fires automatic analyze once per sequence (draft only)", async () => {
   let seq=10, count=0;
   const h=createHarness({rpcHandler:(a,p)=>{
@@ -295,7 +295,7 @@ test("P1-09: L1 auto-supervision fires automatic analyze once per sequence (draf
     return defaultRpc(a,p);
   }});
   const composer=h.mountComposer(); await mountPlugin(h);
-  deep(rpcCalls(h,"analyze").map(p=>[p.automatic,p.mode]),[[true,"verdict"]]);
+  deep(rpcCalls(h,"analyze").map(p=>[p.automatic,p.mode]),[[true,"director"]]);
   includes(bubble(h).innerHTML,"一键填入"); eq(composer.calls.dispatch.length,0);
   click(h,"refresh"); await sleep(); eq(rpcCalls(h,"analyze").length,1); seq++;
   for(const isRunning of [true,false]) h.fireWindow("t3-hud-task-runtime",{taskRuntime:{isRunning}});
@@ -303,7 +303,7 @@ test("P1-09: L1 auto-supervision fires automatic analyze once per sequence (draf
 });
 test("P1-09: waiting_user auto-supervision uses translate_question; muted/supervising-off stay silent", async () => {
   for(const state of [candidate(8,"waiting_user"),{...candidate(8),muted:true},{...candidate(8),supervising:false}]) {
-    const h=await mounted((a,p)=>a.endsWith("thread:state")?state:defaultRpc(a,p));
+    const h=await mounted((a,p)=>a.endsWith("thread:state")?state:!state.supervising&&a.endsWith("supervise:start")?{ok:true,supervising:false}:defaultRpc(a,p));
     deep(rpcCalls(h,"analyze").map(p=>[p.automatic,p.mode]),state.muted||!state.supervising?[]:[[true,"translate_question"]]);
   }
 });
@@ -449,7 +449,7 @@ test("R3 P1-08 latest CAS revision and conflict retry hint",async()=>{
 });
 test("R3 P1-09 B candidate not blocked by same sequence pending in A",async()=>{
   const gate=deferred();
-  const h=createHarness({rpcHandler:(a,p)=>a.endsWith("thread:state") ? {supervising:true,sync:{sequence:5,state:"candidate_done"}} :
+  const h=createHarness({rpcHandler:(a,p)=>a.endsWith("thread:state") ? {supervising:true,sync:{sequence:5,state:"candidate_done"},analyzedThrough:0,lastMessageAtMs:Date.now()} :
     a.endsWith("analyze") && p.threadId==="t1" ? gate.promise : defaultRpc(a,p)});
   await mountPlugin(h); switchContext(h,{threadId:"t2",ok:true}); await sleep();
   assert.deepEqual(rpcCalls(h,"analyze").map(p=>[p.threadId,p.automatic]),[["t1",true],["t2",true]]);
@@ -571,10 +571,10 @@ test("M6 CSS: 392px white-tail bubble, blue pill primary, micro-pill left of hos
     ".t3-comp-micro-pill","right:calc(100% + 6px)","bottom:10px",".t3-comp-bubble-tag.is-advisor",".t3-comp-bubble-tag.is-ask");
   ok(css.indexOf("t3-comp-jelly-poke .55s")>=0 && css.indexOf("prefers-reduced-motion")>css.indexOf("t3-comp-jelly-poke .55s"));
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML,"小助手 · 随时问我","📊 看现在进度","🔍 验收这一轮","💬 翻译 AI 提问","🧠 请外援梳理","换 Claude 小橘人","直接问进度，或说句大白话让主 AI 听懂…");
-  excludes(bubble(h).innerHTML,"direct_meta_subscription","local_proxy","anthropic_direct","计费路由代码");
+  includes(bubble(h).innerHTML,"小助手 · 随时问我",'data-bubble-action="quick-advisor"',"🧠",'data-bubble-action="toggle-memory-book"',"📒",'data-bubble-action="toggle-quick-settings"',"⚙","○ 托管模式","稳健·成熟","高频·探索","输入你的目标，或随时问现在在干嘛…",'data-bubble-action="bubble-ask"',"发送");
+  excludes(bubble(h).innerHTML,"📊 看现在进度","🔍 验收这一轮","✨ 预测下一步","💬 翻译 AI 提问","🧠 请外援梳理","帮我说清楚","问小助手","● 监工中","○ 开启监工","direct_meta_subscription","local_proxy","anthropic_direct","计费路由代码");
 });
-test("M6 micro-pill tones: idle supervising, busy checking, warn, ask, ok, advisor", async () => {
+test("M6 micro-pill tones: supervising idle/complete hidden, waiting ?, missing !", async () => {
   const hint={available:true,triggerReason:"stalled_progress",cooldownRemainingSecs:0,autoRunsUsed:0,maxAutoPerThread:20,threadTurns:5,projectTurns:12,projectSessions:3};
   let mode="idle";
   const h=await mounted((a,p)=>{
@@ -594,41 +594,42 @@ test("M6 micro-pill tones: idle supervising, busy checking, warn, ask, ok, advis
   mode="idle"; click(h,"refresh"); await sleep();
   // supervising variant
   const h2=await mounted((a,p)=>a.endsWith("thread:state")?{...defaultRpc(a,p),supervising:true,sync:{sequence:5,changed:1,blocked:0,state:"idle"}}:defaultRpc(a,p));
-  eq(microPill(h2).hidden,false); includes(microPill(h2).textContent,"监工中");
-  mode="waiting"; click(h,"analyze"); await sleep(); eq(pill().hidden,false); includes(pill().textContent,"帮选方案"); includes(pill().className,"is-ask");
-  mode="complete"; click(h,"analyze"); await sleep(); eq(pill().hidden,false); includes(pill().textContent,"达标"); includes(pill().className,"is-ok");
-  mode="idle"; click(h,"analyze"); await sleep(); eq(pill().hidden,false); includes(pill().textContent,"有漏项"); includes(pill().className,"is-warn");
+  eq(microPill(h2).hidden,true); eq(microPill(h2).textContent,"");
+  mode="waiting"; click(h,"analyze"); await sleep(); eq(pill().hidden,false); eq(pill().textContent,"?"); includes(pill().className,"is-ask");
+  mode="complete"; click(h,"analyze"); await sleep(); eq(pill().hidden,true); eq(pill().textContent,"");
+  mode="idle"; click(h,"analyze"); await sleep(); eq(pill().hidden,false); eq(pill().textContent,"!"); includes(pill().className,"is-warn");
 });
-test("M6 quick pills dispatch analyze modes + advisor with bubble question", async () => {
-  const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="ask"
+test("M6 minimal bubble dispatches director ask, advisor with question, and drawer verdict", async () => {
+  const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="director"
     ? {ok:true,analysis:{type:"Final",verdict:"complete",text:"进度回复",refs:[],primary_action:null},revision:3,rounds:1} : defaultRpc(a,p));
   h.mountComposer(); openBubble(h); await sleep();
-  bubbleAction(h,"quick-progress"); await sleep();
-  let call=rpcCalls(h,"analyze").at(-1); eq(call.mode,"ask"); eq(call.automatic,false); ok(call.text.includes("进度"));
+  for(const removed of ["quick-progress","quick-check","quick-predict","quick-translate"])
+    eq(bubble(h).querySelector(`[data-bubble-action="${removed}"]`),null);
+  setBubbleInput(h,"看看现在进度"); bubbleAction(h,"bubble-ask"); await sleep();
+  let call=rpcCalls(h,"analyze").at(-1); eq(call.mode,"director"); eq(call.automatic,false); ok(call.text.includes("进度"));
   setBubbleInput(h,"梳理一下缺口"); bubbleAction(h,"quick-advisor"); await sleep();
   const adv=rpcCalls(h,"advisor:run").at(-1); ok(adv); eq(adv.automatic,false); eq(adv.question,"梳理一下缺口");
   includes(bubble(h).innerHTML,"外援深度建议","没有跑偏，先补自测再收尾");
-  bubbleAction(h,"quick-check"); await sleep(); eq(rpcCalls(h,"analyze").at(-1).mode,"verdict"); eq(rpcCalls(h,"analyze").at(-1).automatic,false);
-  bubbleAction(h,"quick-translate"); await sleep(); eq(rpcCalls(h,"analyze").at(-1).mode,"translate_question");
+  click(h,"analyze"); await sleep(); eq(rpcCalls(h,"analyze").at(-1).mode,"verdict"); eq(rpcCalls(h,"analyze").at(-1).automatic,false);
 });
 test("M6 manual loading stays open with cancel; errors become plain bubble text", async () => {
   const gate=deferred();
   const h=await mounted(async(a,p)=>{ if(a.endsWith(":analyze")) await gate.promise; return defaultRpc(a,p); });
-  h.mountComposer(); openBubble(h); await sleep(); bubbleAction(h,"quick-check"); await sleep(20);
-  includes(bubble(h).innerHTML,"正在翻看聊天记录和 Git 改动","取消"); includes(microPill(h).textContent,"核对中");
+  h.mountComposer(); openBubble(h); await sleep(); click(h,"analyze"); await sleep(20);
+  includes(bubble(h).innerHTML,"正在翻看聊天记录和 Git 改动","取消"); eq(microPill(h).textContent,"···");
   bubbleAction(h,"bubble-cancel"); await sleep(); ok(rpcCalls(h,"cancel").length>=1); gate.resolve(); await sleep();
   const h2=await mounted((a,p)=>a.endsWith(":analyze")?{ok:false,code:"REDACTION_BLOCKED",error:"raw-secret-token"}:defaultRpc(a,p));
-  h2.mountComposer(); openBubble(h2); await sleep(); bubbleAction(h2,"quick-check"); await sleep();
+  h2.mountComposer(); openBubble(h2); await sleep(); click(h2,"analyze"); await sleep();
   includes(bubble(h2).innerHTML,"敏感信息"); excludes(bubble(h2).innerHTML,"raw-secret-token");
 });
 test("M6 Ask multi-turn history (cap 6), IME guard, thread switch clears, draft survives repaint", async () => {
-  const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="ask"
+  const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="director"
     ? {ok:true,analysis:{type:"Final",verdict:"complete",text:"回复:"+p.text,refs:[],primary_action:null},revision:3,rounds:1} : defaultRpc(a,p));
   h.mountComposer(); openBubble(h); await sleep();
   let el=setBubbleInput(h,"第一问 <img src=x onerror=alert(1)>");
   submitBubble(h,el,{isComposing:true}); await sleep(); eq(rpcCalls(h,"analyze").length,0);
   submitBubble(h,el); await sleep();
-  let call=rpcCalls(h,"analyze").at(-1); eq(call.mode,"ask"); deep(plain(call.history??[]),[]);
+  let call=rpcCalls(h,"analyze").at(-1); eq(call.mode,"director"); deep(plain(call.history??[]),[]);
   includes(bubble(h).innerHTML,"回复:第一问","&lt;img src=x onerror=alert(1)&gt;"); excludes(bubble(h).innerHTML,"<img src=x onerror=alert(1)>");
   el=setBubbleInput(h,"第二问"); click(h,"refresh"); await sleep();
   eq(bubbleInput(h).value,"第二问");
@@ -643,11 +644,11 @@ test("M6 bubble rewrite stays in bubble (no openDrawer); quick-settings stay in 
   let drawerOpens=0, settingsOpens=0;
   const h=await mounted(); h.ctx.openDrawer=()=>{drawerOpens++;}; h.ctx.openSettings=()=>{settingsOpens++;};
   h.mountComposer(); openBubble(h); await sleep();
-  setBubbleInput(h,"帮我把话说专业点"); bubbleAction(h,"bubble-rewrite"); await sleep();
+  input(h,"RewriteText","帮我把话说专业点"); click(h,"rewrite-submit"); await sleep();
   const rw=h.calls.filter(c=>c.action==="companion:rewrite").at(-1); ok(rw); eq(rw.payload.text,"帮我把话说专业点"); eq(drawerOpens,0);
   includes(bubble(h).innerHTML,"改写好了","一键填入");
   bubbleAction(h,"toggle-quick-settings"); await sleep();
-  includes(bubble(h).innerHTML,"活泼动效","自动监工","自动请外援","静音本会话","高级脱敏与外援阈值"); eq(settingsOpens,0);
+  includes(bubble(h).innerHTML,"t3-comp-quick-settings","换 Claude 小橘人","活泼动效","自动监工","自动请外援","静音本会话","高级脱敏与外援阈值"); eq(settingsOpens,0);
   bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"livelyMotion"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.livelyMotion,false);
   bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"backend"},value:"claude-code",checked:false,getAttribute() { return null; }}});
@@ -660,7 +661,7 @@ test("M6 auto advisor radar fires once per trigger, gates muted/remote; manual r
   const h=await mounted((a,p)=>a.endsWith("thread:state")?ts:defaultRpc(a,p));
   await sleep(30);
   const runs=rpcCalls(h,"advisor:run"); eq(runs.length,1); eq(runs[0].automatic,true); eq(runs[0].trigger,"stalled_progress");
-  includes(microPill(h).textContent,"外援建议"); includes(bubble(h).innerHTML,"外援深度建议");
+  eq(microPill(h).textContent,"!"); includes(bubble(h).innerHTML,"外援深度建议");
   click(h,"refresh"); await sleep(); eq(rpcCalls(h,"advisor:run").length,1);
   for(const variant of [{...ts,muted:true},{...ts,advisorHint:null}]) {
     const hx=await mounted((a,p)=>a.endsWith("thread:state")?variant:defaultRpc(a,p)); await sleep(20);
@@ -697,13 +698,14 @@ test("M6 bubble handoff fills or copies markdown locally; settings advisor clamp
   change(h,"AdvisorMaxAuto","999"); await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.advisor.maxAutoPerThread,50);
   change(h,"AdvisorEnabled","",false); await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.advisor.enabled,false);
 });
-test("M6 auto complete stays silent (no bubble pop); manual complete pill still lights 达标", async () => {
+test("M6 auto complete stays silent (no bubble, pill hidden); manual complete card keeps pill hidden", async () => {
   const h=await mounted((a,p)=>{
-    if(a.endsWith("thread:state")) return {supervising:true,sync:{sequence:9,state:"candidate_done",changed:1,blocked:0},analyzedThrough:5,revision:3,rounds:0,muted:false};
+    if(a.endsWith("thread:state")) return {supervising:true,sync:{sequence:9,state:"candidate_done",changed:1,blocked:0},analyzedThrough:5,revision:3,rounds:0,muted:false,lastMessageAtMs:Date.now()};
     if(a.endsWith(":analyze")) return {ok:true,analysis:{type:"Final",verdict:"complete",text:"都做完了",refs:[],primary_action:null},revision:3,rounds:1};
     return defaultRpc(a,p);
   });
-  await sleep(30); eq(bubble(h).innerHTML,""); includes(microPill(h).textContent,"达标");
+  await sleep(30); eq(rpcCalls(h,"analyze").length,1); eq(bubble(h).innerHTML,""); eq(microPill(h).hidden,true); eq(microPill(h).textContent,"");
+  click(h,"analyze"); await sleep(30); includes(bubble(h).innerHTML,"这一轮达标了","都做完了"); eq(microPill(h).hidden,true); eq(microPill(h).textContent,"");
 });
 test("M6 title button prefers in-place bubble when composer anchored, falls back to drawer without", async () => {
   const h=await mounted(); let opens=0; h.ctx.openDrawer=()=>{opens++;};
@@ -717,7 +719,7 @@ test("M6R1 P1-01: cancelled late analyze/advisor/handoff packets never fill, ref
   const gate=deferred();
   const h=await mounted(async(a,p)=>{ if(a.endsWith(":analyze")) await gate.promise; return defaultRpc(a,p); });
   const comp=h.mountComposer(); openBubble(h); await sleep();
-  bubbleAction(h,"quick-check"); await sleep(20);
+  click(h,"analyze"); await sleep(20);
   includes(bubble(h).innerHTML,"正在翻看聊天记录和 Git 改动");
   bubbleAction(h,"bubble-cancel"); await sleep();
   gate.resolve(); await sleep(30);
@@ -746,7 +748,7 @@ test("M6R1 P1-01: cancelled late analyze/advisor/handoff packets never fill, ref
   switchContext(hr,{remote:true,environmentId:"env-9",projectId:"p1",worktreeId:"w1",threadId:"t1"}); await sleep();
   hr.mountComposer(); openBubble(hr); await sleep();
   const analyzeBefore=rpcCalls(hr,"analyze").length;
-  bubbleAction(hr,"quick-check"); await sleep(20);
+  click(hr,"analyze"); await sleep(20);
   bubbleAction(hr,"bubble-cancel"); await sleep();
   gateR.resolve(); await sleep(30);
   eq(rpcCalls(hr,"analyze").length,analyzeBefore);
@@ -759,7 +761,7 @@ test("M6R1 P1-02: double advisor click emits once; queued brief:refresh after ca
   includes(bubble(h).innerHTML,'data-bubble-action="quick-advisor" disabled');
   eq(bubble(h).querySelector('[data-bubble-action="bubble-ask"]').disabled,true);
   eq(bubble(h).querySelector('[data-bubble-action="bubble-handoff"]').disabled,true);
-  bubbleAction(h,"quick-advisor"); bubbleAction(h,"quick-check"); bubbleAction(h,"bubble-handoff"); await sleep();
+  bubbleAction(h,"quick-advisor"); click(h,"analyze"); bubbleAction(h,"bubble-handoff"); await sleep();
   eq(rpcCalls(h,"advisor:run").length,1); eq(rpcCalls(h,"analyze").length,0); eq(rpcCalls(h,"brief:refresh").length,0);
   bubbleAction(h,"bubble-cancel"); await sleep(); gate.resolve(); await sleep(30);
   excludes(bubble(h).innerHTML,"外援深度建议");
@@ -773,14 +775,14 @@ test("M6R1 P1-02: double advisor click emits once; queued brief:refresh after ca
   click(h2,"brief-refresh"); await sleep(20);
   click(h2,"brief-refresh"); await sleep(20);
   eq(briefCalls,1);
-  bubbleAction(h2,"quick-check"); await sleep(20);
+  click(h2,"analyze"); await sleep(20);
   includes(bubble(h2).innerHTML,"取消");
   bubbleAction(h2,"bubble-cancel"); await sleep();
   gate2.resolve(); gateA.resolve(); await sleep(40);
   eq(rpcCalls(h2,"brief:refresh").length,1);
 });
 test("M6R1 P1-03: Ask submit clears DOM+draft; background repaint keeps same input node; auto complete keeps open bubble", async () => {
-  const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="ask"
+  const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="director"
     ? {ok:true,analysis:{type:"Final",verdict:"complete",text:"回复:"+p.text,refs:[],primary_action:null},revision:3,rounds:1} : defaultRpc(a,p));
   h.mountComposer(); openBubble(h); await sleep();
   const input0=bubbleInput(h); ok(input0);
@@ -831,7 +833,7 @@ test("M6R1 P1-05: config:set while supervising restores supervise:start; failure
   });
   await sleep(10);
   h.mountComposer(); openBubble(h); await sleep();
-  includes(microPill(h).textContent,"监工中");
+  includes(pane(h).innerHTML,"L1 连续监工进行中");
   bubbleAction(h,"toggle-quick-settings"); await sleep();
   const mark=h.calls.length;
   bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"advisorAuto"},checked:false,value:"on",getAttribute() { return null; }}});
@@ -840,7 +842,6 @@ test("M6R1 P1-05: config:set while supervising restores supervise:start; failure
   const cfgIdx=after.indexOf("companion:config:set"), supIdx=after.indexOf("companion:supervise:start");
   ok(cfgIdx>=0 && supIdx>cfgIdx,"supervise:start must follow config:set: "+after.join(","));
   eq(serverSupervising,true);
-  includes(microPill(h).textContent,"监工中");
   includes(pane(h).innerHTML,"L1 连续监工进行中");
   let server2=true;
   const h2=await mounted((a,p)=>{
@@ -853,7 +854,6 @@ test("M6R1 P1-05: config:set while supervising restores supervise:start; failure
   bubbleAction(h2,"toggle-quick-settings"); await sleep();
   bubble(h2).dispatch("change",{target:{dataset:{bubbleSetting:"advisorAuto"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(40);
-  excludes(microPill(h2).textContent,"监工中");
   includes(pane(h2).innerHTML,"连续监工未开启");
   excludes(pane(h2).innerHTML,"L1 连续监工进行中");
 });
@@ -876,7 +876,7 @@ test("M6R1 NOTE1/2/3: stale brief:get discarded, radar shows threadTurns, bubble
   includes(cssOf(h),".t3-comp-bubble{","max-height:min(560px,calc(100vh - 140px))","display:flex;flex-direction:column",".t3-comp-bubble-scroll{overflow-y:auto;min-height:0;flex:1 1 auto}");
   const hint={available:true,triggerReason:"stalled_progress",cooldownRemainingSecs:0,autoRunsUsed:3,maxAutoPerThread:20,threadTurns:7,projectTurns:12,projectSessions:3};
   const h2=await mounted((a,p)=>a.endsWith("thread:state")?{...defaultRpc(a,p),supervising:false,advisorHint:hint,sync:{sequence:5,changed:1,blocked:0,state:"idle"}}:defaultRpc(a,p));
-  h2.mountComposer(); openBubble(h2); await sleep();
+  h2.mountComposer(); if (!bubble(h2).innerHTML) openBubble(h2); await sleep();
   bubbleAction(h2,"toggle-quick-settings"); await sleep();
   includes(bubble(h2).innerHTML,"本会话 7/10 轮");
   excludes(bubble(h2).innerHTML,"本会话 3/20 轮");
@@ -886,6 +886,7 @@ const flushRpc = () => new Promise(resolve => setImmediate(resolve));
 async function savingWithSupervision(t, initial, startGate, stopGate) {
   const config = deferred();
   let supervising = initial;
+  let ready = false;
   const h = await mounted(async (a,p) => {
     if (a.endsWith("thread:state")) return { ...defaultRpc(a,p), supervising: p.threadId === "t1" && supervising };
     if (a.endsWith("config:set")) {
@@ -893,6 +894,8 @@ async function savingWithSupervision(t, initial, startGate, stopGate) {
       supervising = false; // Saving replaces the service and clears its supervision state.
     }
     if (a.endsWith("supervise:start")) {
+      // Keep mount-time / new-thread auto-supervise from mutating the controlled scenario.
+      if (!ready || p.threadId !== "t1") return { ok: true, supervising: false, maxRounds: 2, l2AutoSendExperimental: false };
       if (startGate) await startGate.promise;
       supervising = true;
     }
@@ -902,6 +905,8 @@ async function savingWithSupervision(t, initial, startGate, stopGate) {
     }
     return defaultRpc(a,p);
   });
+  ready = true;
+  const baseline = rpcCalls(h,"supervise:start").length;
   t.after(() => h.instance.dispose());
   h.mountComposer(); openBubble(h); bubbleAction(h,"toggle-quick-settings");
   const mark = h.calls.length;
@@ -912,12 +917,11 @@ async function savingWithSupervision(t, initial, startGate, stopGate) {
   await flushRpc();
   eq(rpcCalls(h,"config:set").length, 1);
   return {
-    h, config, toggle: checked => quick("supervising", checked),
+    h, config, baseline, toggle: checked => quick("supervising", checked),
     trace: () => h.calls.slice(mark).map(c => c.action),
     check(on) {
       eq(supervising, on);
       includes(pane(h).innerHTML, on ? "L1 连续监工进行中" : "连续监工未开启");
-      eq(microPill(h).textContent.includes("监工中"), on);
     },
   };
 }
@@ -937,13 +941,13 @@ for (const entry of ["bubble", "drawer"]) {
 }
 
 test("M6R3: enabling during config:set rearms the replacement service", async t => {
-  const { h, config, toggle, check } = await savingWithSupervision(t, false);
+  const { h, config, baseline, toggle, check } = await savingWithSupervision(t, false);
   toggle(true);
   await flushRpc();
   check(true);
   config.resolve();
   await flushRpc();
-  eq(rpcCalls(h,"supervise:start").length, 2);
+  eq(rpcCalls(h,"supervise:start").length, baseline + 2);
   check(true);
 });
 
@@ -976,7 +980,6 @@ test("M6R3: stop after rearm dispatch runs last even when start is delayed", asy
   eq(rpcCalls(h,"supervise:stop").length, 1);
   // The stale start response must not repaint the UI while stop is pending.
   includes(pane(h).innerHTML, "连续监工未开启");
-  excludes(microPill(h).textContent, "监工中");
   stop.resolve(); await flushRpc();
   check(false);
 });
@@ -985,8 +988,9 @@ test("M6R3: config:set from the previous thread cannot rearm the new thread", as
   const { h, config, check } = await savingWithSupervision(t, true);
   local(h,"t2"); await flushRpc();
   eq(rpcCalls(h,"thread:state").at(-1).threadId, "t2");
+  const startsAfterSwitch = rpcCalls(h,"supervise:start").length;
   config.resolve(); await flushRpc();
-  eq(rpcCalls(h,"supervise:start").length, 0);
+  eq(rpcCalls(h,"supervise:start").length, startsAfterSwitch);
   check(false);
 });
 
@@ -1031,14 +1035,17 @@ test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and three-row bubbl
   eq(askFormEl.querySelector(".t3-comp-bubble-foot"), null);
   eq(askActionsEl.querySelector(".t3-comp-bubble-foot"), null);
   eq(footEl.querySelector(".t3-comp-ask-actions"), null);
-  ok(askActionsEl.querySelector('[data-bubble-action="bubble-rewrite"]') && askActionsEl.querySelector('[data-bubble-action="bubble-ask"]'));
+  eq(askActionsEl.querySelector('[data-bubble-action="bubble-rewrite"]'), null);
+  const askBtnEl = askActionsEl.querySelector('[data-bubble-action="bubble-ask"]');
+  ok(askBtnEl && askBtnEl.textContent === "发送");
+  eq(inp0.getAttribute("placeholder"), "输入你的目标，或随时问现在在干嘛…");
   ok(footEl.querySelector('[data-bubble-action="bubble-handoff"]') && footEl.querySelector('[data-bubble-action="open-drawer"]'));
   setBubbleInput(h, "保持同一输入节点");
   bubbleAction(h, "toggle-quick-settings"); await sleep();
   eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "保持同一输入节点");
   includes(uiSource, "小助手思考超时了，我没自动重试，稍后再试。");
   const hDead = await mounted((a, p) => a.endsWith(":analyze") ? { ok: false, code: "DEADLINE_EXCEEDED", error: "raw-timeout" } : defaultRpc(a, p));
-  hDead.mountComposer(); openBubble(hDead); await sleep(); bubbleAction(hDead, "quick-check"); await sleep();
+  hDead.mountComposer(); openBubble(hDead); await sleep(); click(hDead, "analyze"); await sleep();
   includes(bubble(hDead).innerHTML, "小助手思考超时了，我没自动重试，稍后再试。");
   excludes(bubble(hDead).innerHTML, "raw-timeout");
 });
@@ -1072,25 +1079,25 @@ test("M8 defaults sync: effort medium, timeout 60, maxRounds 5 clamped 1..20, se
   includes(html, 'name="companionMaxRounds"', 'min="1"', 'max="20"', "自动连干（3 秒倒计时可急停）", "3 秒倒计时且可一键急停");
 });
 
-test("M8 supervise bar: toggle + mode seg switch between assist and autopilot", async () => {
+test("M8 control bar: toggle-autopilot + cto mode seg buttons", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep(30);
-  includes(bubble(h).innerHTML, "t3-comp-supervise-bar", "○ 开启监工", "非托管·预测", "⚡ 托管·连干", "0/2轮");
-  const assistBtn = () => bubble(h).querySelector('[data-bubble-action="mode-assist"]');
-  const autoBtn = () => bubble(h).querySelector('[data-bubble-action="mode-autopilot"]');
-  const toggleBtn = () => bubble(h).querySelector('[data-bubble-action="toggle-supervise"]');
-  ok(assistBtn().className.includes("is-active")); ok(!autoBtn().className.includes("is-autopilot"));
-  bubbleAction(h, "mode-autopilot"); await sleep(60);
+  includes(bubble(h).innerHTML, "t3-comp-control-bar", "○ 托管模式", "稳健·成熟", "高频·探索", "0/2轮");
+  excludes(bubble(h).innerHTML, "t3-comp-supervise-bar", "mode-assist", "mode-autopilot", "● 监工中");
+  const toggleBtn = () => bubble(h).querySelector('[data-bubble-action="toggle-autopilot"]');
+  const milestoneBtn = () => bubble(h).querySelector('[data-bubble-action="cto-mode-milestone"]');
+  const exploreBtn = () => bubble(h).querySelector('[data-bubble-action="cto-mode-explore"]');
+  ok(toggleBtn() && !toggleBtn().className.includes("is-on"));
+  ok(milestoneBtn().className.includes("is-active")); ok(!exploreBtn().className.includes("is-active"));
+  bubbleAction(h, "toggle-autopilot"); await sleep(60);
   ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === true));
   ok(rpcCalls(h, "supervise:start").length >= 1);
-  includes(bubble(h).innerHTML, "● 监工中");
-  ok(toggleBtn().className.includes("is-on")); ok(autoBtn().className.includes("is-autopilot")); ok(!assistBtn().className.includes("is-active"));
-  bubbleAction(h, "mode-assist"); await sleep(60);
+  ok(toggleBtn().className.includes("is-on"));
+  includes(bubble(h).innerHTML, "⚡ 托管中");
+  bubbleAction(h, "toggle-autopilot"); await sleep(60);
   ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === false));
-  includes(bubble(h).innerHTML, "● 监工中");
-  bubbleAction(h, "toggle-supervise"); await sleep(60);
-  ok(rpcCalls(h, "supervise:stop").length >= 1);
-  includes(bubble(h).innerHTML, "○ 开启监工");
+  ok(!toggleBtn().className.includes("is-on"));
+  includes(bubble(h).innerHTML, "○ 托管模式");
 });
 
 test("M8 remote session forbids autopilot mode with inline error and untouched config", async () => {
@@ -1099,12 +1106,12 @@ test("M8 remote session forbids autopilot mode with inline error and untouched c
   switchContext(h, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" }); await sleep();
   openBubble(h); await sleep();
   const before = rpcCalls(h, "config:set").filter((p) => p.config?.supervision?.l2AutoSendExperimental === true).length;
-  bubbleAction(h, "mode-autopilot"); await sleep(60);
+  bubbleAction(h, "toggle-autopilot"); await sleep(60);
   includes(bubble(h).innerHTML, "自动托管仅支持本机项目会话，远端会话请使用非托管预测。");
   eq(rpcCalls(h, "config:set").filter((p) => p.config?.supervision?.l2AutoSendExperimental === true).length, before);
 });
 
-test("M8 quick-predict pill + complete-with-draft predict card; complete-without-draft silent", async () => {
+test("M8 quick-predict pill absent + complete-with-draft predict card; complete-without-draft silent", async () => {
   const tr = (zh) => zh;
   const h0 = await mounted(), hooks = h0.hooks;
   eq(typeof hooks.buildBubbleFromFinal, "function");
@@ -1117,16 +1124,13 @@ test("M8 quick-predict pill + complete-with-draft predict card; complete-without
   includes(manualPredict.title, "💡 预测下一步 · Ember"); eq(manualPredict.tagTone, "is-predict");
   const manualComplete = hooks.buildBubbleFromFinal({ ...draftFinal, primary_action: null }, "Ember", tr, { automatic: false, mode: "verdict" });
   eq(manualComplete.title, "这一轮达标了");
-  const h = await mounted((a, p) => a.endsWith(":analyze") && p.mode === "predict_next"
-    ? { ok: true, analysis: draftFinal, revision: 3, rounds: 1 } : defaultRpc(a, p));
+  const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML, "✨ 预测下一步");
-  bubbleAction(h, "quick-predict"); await sleep();
-  const call = rpcCalls(h, "analyze").at(-1); eq(call.mode, "predict_next"); eq(call.automatic, false);
-  includes(bubble(h).innerHTML, "💡 预测下一步");
+  excludes(bubble(h).innerHTML, "✨ 预测下一步");
+  eq(bubble(h).querySelector('[data-bubble-action="quick-predict"]'), null);
   includes(uiSource, "正在结合项目进度预测你的下一步需求…");
   const h2 = await mounted((a, p) => {
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 9, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 9, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() };
     if (a.endsWith(":analyze")) return { ok: true, analysis: draftFinal, revision: 3, rounds: 1 };
     return defaultRpc(a, p);
   });
@@ -1203,8 +1207,8 @@ test("M8 autopilot controller brakes: remote/waiting/insufficient/empty/rounds/h
   eq(r.scheduled, true); ctrl.cancel();
   r = ctrl.evaluateAndSchedule(base);
   eq(r.scheduled, true); eq(escalates, 1); ctrl.dispose();
-  eq(hooks.deriveMicroPill({ busyOp: "ask", verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 3, autopilotEnabled: true }).text, "⚡ 3s 自动发");
-  eq(hooks.deriveMicroPill({ busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: true }).text, "⚡ 托管监工中");
+  eq(hooks.deriveMicroPill({ busyOp: "ask", verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 3, autopilotEnabled: true }).text, "⚡ 3s");
+  eq(hooks.deriveMicroPill({ busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: true }), null);
 });
 
 const m8AutopilotHarness = async (analysis) => {
@@ -1244,7 +1248,8 @@ test("M8 UI manual ■ 立即暂停托管 cancels countdown, keeps supervision, 
   ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === false));
   includes(bubble(h).innerHTML, "已手动暂停托管");
   excludes(bubble(h).innerHTML, "立即暂停托管");
-  includes(bubble(h).innerHTML, "● 监工中");
+  includes(bubble(h).innerHTML, "○ 托管模式");
+  includes(pane(h).innerHTML, "L1 连续监工进行中");
   await sleep(3400);
   eq(clicks.send, 0); eq(clicks.stop, 0); eq(m.calls.dispatch.length, 0);
 });
@@ -1307,8 +1312,8 @@ test("R2 P1-3 closing supervise during mode save must not be overwritten by the 
     return defaultRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep(30);
-  bubbleAction(h, "mode-autopilot"); await sleep(30); // config:set now parked on the gate
-  bubbleAction(h, "toggle-supervise"); await sleep(30); // user explicitly closes supervision meanwhile
+  bubbleAction(h, "toggle-autopilot"); await sleep(30); // config:set now parked on the gate
+  click(h, "supervise-stop"); await sleep(30); // user explicitly closes supervision meanwhile
   ok(rpcCalls(h, "supervise:stop").length >= 1);
   gate.resolve(); await sleep(80);
   eq(rpcCalls(h, "supervise:start").length, 0);
@@ -1630,4 +1635,500 @@ test("Wave2A R2 NOTE: claude-pixel poke rAF is cancelled when switching back to 
   btn.dispatch("click", { target: btn }); // schedules poke rAF (macrotask)
   await change(h, "Skin", "muse-3d"); await sleep(30);
   eq(host.classList.contains("t3-comp-poke"), false, "stale claude poke class must not land after back-switch");
+});
+
+// ---- Wave 2B: ghost suggest, minimal auto, auto-supervise, minimal bubble, autopilot decisionKind, micro pill ----
+
+test("Wave2B ghost: Tab fills full text, Esc/printable/composition dismiss, dismissed sequence no-reshow, non-empty blocked, placeholder restored", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const { editorEl, shell } = m;
+  editorEl.setAttribute("placeholder", "输入消息…");
+  const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document,
+    window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+  eq(typeof ctrl.show, "function");
+  eq(ctrl.show("  下一步\n补齐自测  ", { sequence: 7 }), true);
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost);
+  includes(ghost.textContent, "下一步 补齐自测", "⇥ Tab");
+  eq(editorEl.getAttribute("placeholder"), null);
+  let prevented = false;
+  editorEl.dispatch("keydown", { key: "Tab", target: editorEl, preventDefault() { prevented = true; }, stopImmediatePropagation() {} });
+  eq(prevented, true);
+  deep(fills, ["下一步\n补齐自测"]);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  eq(editorEl.getAttribute("placeholder"), "输入消息…");
+  eq(ctrl.show("再推进一步", { sequence: 7 }), false);
+  eq(ctrl.show("再推进一步", { sequence: 8 }), true);
+  editorEl.dispatch("keydown", { key: "Escape", target: editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  ok(!h.document.getElementById("t3-hud-prompt-ghost"));
+  eq(ctrl.show("第三步", { sequence: 9 }), true);
+  editorEl.dispatch("keydown", { key: "a", target: editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  ok(!h.document.getElementById("t3-hud-prompt-ghost"));
+  eq(ctrl.show("第四步", { sequence: 10 }), true);
+  editorEl.dispatch("compositionstart", { target: editorEl });
+  ok(!h.document.getElementById("t3-hud-prompt-ghost"));
+  ctrl.dispose();
+  shell.remove();
+  const m2 = h.mountComposer({ editorOpts: { text: "已有字" } });
+  const ctrl2 = h.hooks.createGhostSuggestController({
+    document: h.document,
+    window: h.window,
+    safeFill: () => ({ filled: true }),
+  });
+  eq(ctrl2.show("不应显示"), false);
+  ok(!h.document.getElementById("t3-hud-prompt-ghost"));
+  ctrl2.dispose();
+  m2.shell.remove();
+});
+
+test("Wave2B minimal auto: stale history zero auto analyze; fresh candidate_done director once, propose_next_scope=milestone ghost silent no bubble; ready_to_close silent", async () => {
+  const runCase = async (final, lastMs) => {
+    const h = createHarness({
+      rpcHandler: async (a, p) => {
+        if (a.endsWith("thread:state")) {
+          return {
+            supervising: true,
+            sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 },
+            analyzedThrough: 5,
+            revision: 3,
+            rounds: 0,
+            muted: false,
+            ctoMode: "milestone",
+            lastMessageAtMs: lastMs,
+          };
+        }
+        if (a.endsWith(":analyze")) return { ok: true, analysis: final, revision: 3, rounds: 1 };
+        return defaultRpc(a, p);
+      },
+    });
+    const m = h.mountComposer();
+    h.instance = await mountPlugin(h);
+    await sleep(80);
+    return { h, m };
+  };
+  const proposeFinal = {
+    type: "Final",
+    verdict: "complete",
+    decision_kind: "propose_next_scope",
+    text: "下一步建议",
+    refs: [],
+    primary_action: { draft_prompt: "请继续完成下一步" },
+  };
+  const stale = await runCase(proposeFinal, Date.now() - 3600_000);
+  eq(rpcCalls(stale.h, "analyze").filter((p) => p.automatic).length, 0);
+  await sleep(30);
+  eq(rpcCalls(stale.h, "analyze").filter((p) => p.automatic).length, 0);
+  stale.h.instance.dispose();
+  stale.m.shell.remove();
+
+  const fresh = await runCase(proposeFinal, Date.now() - 60_000);
+  const autoFresh = rpcCalls(fresh.h, "analyze").filter((p) => p.automatic);
+  eq(autoFresh.length, 1);
+  eq(autoFresh[0].mode, "director");
+  eq(autoFresh[0].automatic, true);
+  eq(bubble(fresh.h).innerHTML, "");
+  const ghost = fresh.h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost);
+  includes(ghost.textContent, "请继续完成下一步", "⇥ Tab");
+  eq(microPill(fresh.h).hidden, true);
+  fresh.h.instance.dispose();
+  fresh.m.shell.remove();
+
+  const readyFinal = {
+    type: "Final",
+    verdict: "complete",
+    decision_kind: "ready_to_close",
+    text: "都完成了",
+    refs: [],
+    primary_action: null,
+  };
+  const ready = await runCase(readyFinal, Date.now() - 60_000);
+  const autoReady = rpcCalls(ready.h, "analyze").filter((p) => p.automatic);
+  eq(autoReady.length, 1);
+  eq(autoReady[0].mode, "director");
+  eq(bubble(ready.h).innerHTML, "");
+  eq(ready.h.document.getElementById("t3-hud-prompt-ghost"), null);
+  ok(!ready.h.toasts.some((t) => t.includes("托管自动结束")));
+  ready.h.instance.dispose();
+  ready.m.shell.remove();
+});
+
+test("Wave2B auto-supervise: local load starts once, refresh dedupes, manual stop sticks, muted never starts", async () => {
+  let starts = 0;
+  const h = await mounted((a, p) => {
+    if (a.endsWith("supervise:start")) { starts++; return { ok: true, supervising: true }; }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  });
+  await sleep(40);
+  eq(starts, 1);
+  click(h, "refresh");
+  await sleep(40);
+  eq(starts, 1);
+  click(h, "supervise-stop");
+  await sleep(30);
+  click(h, "refresh");
+  await sleep(40);
+  eq(starts, 1);
+
+  let starts2 = 0;
+  const h2 = await mounted((a, p) => {
+    if (a.endsWith("supervise:start")) { starts2++; return { ok: true, supervising: true }; }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: true };
+    return defaultRpc(a, p);
+  });
+  await sleep(40);
+  eq(starts2, 0);
+  void h2;
+});
+
+test("Wave2B minimal bubble: neo icons, memory book 4 sections, cto setMode RPC, director ask", async () => {
+  const h = await mounted((a, p) =>
+    a.endsWith("brief:setMode")
+      ? { ok: true, brief: { ...BRIEF, ctoMode: p.ctoMode }, markdown: BRIEF_MARKDOWN }
+      : defaultRpc(a, p),
+  );
+  h.mountComposer();
+  openBubble(h);
+  await sleep();
+  includes(
+    bubble(h).innerHTML,
+    'data-bubble-action="quick-advisor"',
+    'data-bubble-action="toggle-memory-book"',
+    'data-bubble-action="toggle-quick-settings"',
+    "稳健·成熟",
+    "高频·探索",
+    "输入你的目标，或随时问现在在干嘛…",
+    'data-bubble-action="bubble-ask"',
+  );
+  excludes(bubble(h).innerHTML, "看现在进度", "验收这一轮", "预测下一步", "翻译 AI 提问", "请外援梳理", "帮我说清楚", "问小助手");
+  bubbleAction(h, "toggle-memory-book");
+  await sleep();
+  includes(bubble(h).innerHTML, "📌 我的要求与红线", "📊 当前实况与进度", "⚠️ 遗漏与风险", "🧠 最新借脑梳理", "千万别动老数据", "导出按钮还没测通", "交接进度给新对话");
+  bubbleAction(h, "toggle-memory-book");
+  await sleep();
+  bubbleAction(h, "cto-mode-explore");
+  await sleep();
+  const sm = rpcCalls(h, "brief:setMode").at(-1);
+  ok(sm);
+  eq(sm.ctoMode, "explore");
+  eq(sm.threadId, "t1");
+  const el = setBubbleInput(h, "我现在该干嘛");
+  submitBubble(h, el);
+  await sleep();
+  const call = rpcCalls(h, "analyze").at(-1);
+  eq(call.mode, "director");
+  eq(call.automatic, false);
+  eq(call.text, "我现在该干嘛");
+  ok(Array.isArray(call.history));
+});
+
+test("Wave2B autopilot decisionKind: propose schedules, ready stops, ask_decision pauses, high-risk brakes; UI ready_to_close toasts and never sends", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const ctrl = h.hooks.createAutopilotController({ document: h.document, countdownSecs: 3 });
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "complete", draft: "请继续下一步", rounds: 0, maxRounds: 5 };
+  let r = ctrl.evaluateAndSchedule({ ...base, decisionKind: "propose_next_scope" });
+  eq(r.scheduled, true);
+  ctrl.cancel();
+  r = ctrl.evaluateAndSchedule({ ...base, decisionKind: "ready_to_close" });
+  eq(r.scheduled, false);
+  includes(ctrl.getState().pausedReason, "已全部完成");
+  r = ctrl.evaluateAndSchedule({ ...base, decisionKind: "ask_decision" });
+  eq(r.scheduled, false);
+  includes(ctrl.getState().pausedReason, "拍板");
+  r = ctrl.evaluateAndSchedule({ ...base, verdict: "missing_items", decisionKind: "fix_gap", draft: "rm -rf /tmp/x" });
+  eq(r.scheduled, false);
+  includes(ctrl.getState().pausedReason, "高风险");
+  ctrl.dispose();
+  m.shell.remove();
+
+  const { h: hh, m: mm, clicks } = await m8AutopilotHarness({
+    type: "Final",
+    verdict: "complete",
+    decision_kind: "ready_to_close",
+    text: "都完成了",
+    refs: [],
+    primary_action: null,
+  });
+  await sleep(300);
+  ok(hh.toasts.some((t) => t.includes("用户需求已全部完成，托管自动结束")));
+  eq(clicks.send, 0);
+  eq(mm.calls.dispatch.length, 0);
+  hh.instance.dispose();
+  mm.shell.remove();
+});
+
+test("Wave2B micro pill minimal symbols", async () => {
+  const { hooks } = await mounted();
+  const base = { busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: false };
+  eq(hooks.deriveMicroPill({ ...base, busyOp: "advisor" }).text, "···");
+  eq(hooks.deriveMicroPill({ ...base, busyOp: "analyze" }).text, "···");
+  eq(hooks.deriveMicroPill({ ...base, verdict: "complete" }), null);
+  eq(hooks.deriveMicroPill({ ...base, decisionKind: "ready_to_close" }), null);
+  eq(hooks.deriveMicroPill({ ...base, decisionKind: "propose_next_scope" }), null);
+  eq(hooks.deriveMicroPill({ ...base, verdict: "missing_items" }).text, "!");
+  eq(hooks.deriveMicroPill({ ...base, decisionKind: "fix_gap" }).text, "!");
+  eq(hooks.deriveMicroPill({ ...base, verdict: "insufficient_evidence" }).text, "!");
+  eq(hooks.deriveMicroPill({ ...base, verdict: "waiting_user" }).text, "?");
+  eq(hooks.deriveMicroPill({ ...base, decisionKind: "ask_decision" }).text, "?");
+  eq(hooks.deriveMicroPill({ ...base, autopilotSecs: 3 }).text, "⚡ 3s");
+  eq(hooks.deriveMicroPill(base), null);
+  eq(hooks.humanizeAdvisorTrigger("consecutive_missing", (zh) => zh), "连续遗漏，已借脑诊断");
+  eq(hooks.humanizeAdvisorTrigger("large_diff_drift", (zh) => zh), "改动偏大，已借脑防偏航");
+});
+
+// ---- Wave 2B R2 (Astra R1 P1-1..P1-6 + NOTE1..3): red before the fix ----
+const missingFinalR2 = { type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } };
+
+test("Wave2B R2 P1-1: closing bubble via toggle or Enter Ask cancels autopilot countdown", async () => {
+  const a = await m8AutopilotHarness(missingFinalR2);
+  await sleep(250); includes(bubble(a.h).innerHTML, "立即暂停托管");
+  openBubble(a.h); await sleep(3400);
+  eq(a.clicks.send, 0); eq(a.m.calls.dispatch.length, 0);
+  a.h.instance.dispose(); a.m.shell.remove();
+  const b = await m8AutopilotHarness(missingFinalR2);
+  await sleep(250); includes(bubble(b.h).innerHTML, "立即暂停托管");
+  const el = setBubbleInput(b.h, "我在问一句");
+  submitBubble(b.h, el); await sleep(3400);
+  eq(b.clicks.send, 0); eq(b.m.calls.dispatch.length, 0);
+  b.h.instance.dispose(); b.m.shell.remove();
+});
+
+test("Wave2B R2 P1-2: manual supervise stop sticks across thread switch; autopilot never inherited", async () => {
+  let starts = 0, stops = 0;
+  const h = await mounted((a, p) => {
+    if (a.endsWith("supervise:start")) { starts++; return { ok: true, supervising: true }; }
+    if (a.endsWith("supervise:stop")) { stops++; return { ok: true, supervising: false }; }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  });
+  await sleep(60); eq(starts, 1);
+  click(h, "supervise-stop"); await sleep(40); ok(stops >= 1);
+  local(h, "t2"); await sleep(100); eq(starts, 2);
+  local(h, "t1"); await sleep(100); eq(starts, 2);
+  h.instance.dispose();
+
+  const mk = () => createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const hh = mk(); const mm = hh.mountComposer();
+  mm.view.dispatch = (tr) => { mm.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); mm.view.state.doc = makeDoc(tr._text, false); };
+  const clicks2 = { send: 0 };
+  const sendBtn2 = hh.document.createElement("button"); sendBtn2.setAttribute("aria-label", "发送消息"); sendBtn2.click = () => clicks2.send++; mm.shell.appendChild(sendBtn2);
+  hh.instance = await mountPlugin(hh); await sleep(250);
+  includes(bubble(hh).innerHTML, "立即暂停托管");
+  local(hh, "t2"); await sleep(400);
+  ok(rpcCalls(hh, "analyze").filter((p) => p.automatic).length >= 2);
+  excludes(bubble(hh).innerHTML, "立即暂停托管", "后自动发送给主 AI");
+  eq(clicks2.send, 0); eq(mm.calls.dispatch.length, 0);
+  hh.instance.dispose(); mm.shell.remove();
+});
+
+test("Wave2B R2 P1-3: complete+empty draft under propose_next_scope hard-stops and disarms autopilot", async () => {
+  let seq = 10, step = 0;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a.endsWith(":analyze")) { step++; return step === 1
+      ? { ok: true, analysis: { type: "Final", verdict: "complete", decision_kind: "propose_next_scope", text: "都完成了", refs: [], primary_action: null }, revision: 3, rounds: 1 }
+      : { ok: true, analysis: missingFinalR2, revision: 3, rounds: 2 }; }
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h); await sleep(300);
+  ok(h.toasts.some((t) => t.includes("用户需求已全部完成，托管自动结束")));
+  ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === false));
+  seq = 11; click(h, "refresh"); await sleep(300);
+  excludes(bubble(h).innerHTML, "立即暂停托管", "后自动发送给主 AI");
+  eq(clicks.send, 0); eq(m.calls.dispatch.length, 0);
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("Wave2B R2 P1-4: changed=0 sequence advance and cross-thread running edge never auto-analyze stale history", async () => {
+  let seq = 10, changed = 0;
+  const staleMs = Date.now() - 3600_000;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: staleMs };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer(); h.instance = await mountPlugin(h); await sleep(150);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0);
+  seq = 11; changed = 0; click(h, "refresh"); await sleep(200);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0);
+  h.fireWindow("t3-hud-task-runtime", { taskRuntime: { isRunning: true } }); await sleep(20);
+  local(h, "t2"); await sleep(150);
+  h.fireWindow("t3-hud-task-runtime", { taskRuntime: { isRunning: false } }); await sleep(20);
+  click(h, "refresh"); await sleep(200);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0);
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("Wave2B R2 P1-5: auto-supervise start, idle same-sequence, and advisor round all reach round-end prediction", async () => {
+  const a = createHarness({ rpcHandler: async (x, p) => {
+    if (x.endsWith("supervise:start")) return { ok: true, supervising: true };
+    if (x.endsWith("thread:state")) return { supervising: false, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (x.endsWith(":analyze")) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
+    return defaultRpc(x, p);
+  } });
+  const am = a.mountComposer(); a.instance = await mountPlugin(a); await sleep(250);
+  eq(rpcCalls(a, "analyze").filter((p) => p.automatic).length, 1);
+  a.instance.dispose(); am.shell.remove();
+
+  const mkIdle = (withHint) => createHarness({ rpcHandler: async (x, p) => {
+    if (x.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "idle", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000,
+      advisorHint: withHint ? { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 } : null };
+    if (x.endsWith(":analyze")) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
+    return defaultRpc(x, p);
+  } });
+  const b = mkIdle(false); const bm = b.mountComposer(); b.instance = await mountPlugin(b); await sleep(250);
+  const ba = rpcCalls(b, "analyze").filter((p) => p.automatic);
+  eq(ba.length, 1); eq(ba[0].mode, "director");
+  b.instance.dispose(); bm.shell.remove();
+
+  const c = mkIdle(true); const cm = c.mountComposer(); c.instance = await mountPlugin(c); await sleep(300);
+  eq(rpcCalls(c, "advisor:run").filter((p) => p.automatic).length, 1);
+  const ca = rpcCalls(c, "analyze").filter((p) => p.automatic);
+  eq(ca.length, 1); eq(ca[0].mode, "director");
+  c.instance.dispose(); cm.shell.remove();
+});
+
+test("Wave2B R2 P1-6: auto-started supervision is stopped on thread switch and on dispose", async () => {
+  const mkAuto = () => createHarness({ rpcHandler: async (x, p) => {
+    if (x.endsWith("supervise:start")) return { ok: true, supervising: true };
+    if (x.endsWith("supervise:stop")) return { ok: true, supervising: false };
+    if (x.endsWith("thread:state")) return { ...defaultRpc(x, p), supervising: false, muted: false };
+    return defaultRpc(x, p);
+  } });
+  const h = mkAuto(); const m = h.mountComposer(); h.instance = await mountPlugin(h); await sleep(80);
+  ok(rpcCalls(h, "supervise:start").some((p) => p.threadId === "t1"));
+  local(h, "t2"); await sleep(150);
+  ok(rpcCalls(h, "supervise:stop").some((p) => p.threadId === "t1"));
+  h.instance.dispose(); m.shell.remove();
+
+  const h2 = mkAuto(); const m2 = h2.mountComposer(); h2.instance = await mountPlugin(h2); await sleep(80);
+  ok(rpcCalls(h2, "supervise:start").some((p) => p.threadId === "t1"));
+  h2.instance.dispose(); await sleep(50);
+  ok(rpcCalls(h2, "supervise:stop").some((p) => p.threadId === "t1"));
+  m2.shell.remove();
+});
+
+test("Wave2B R2 NOTE: ghost source clean types, Tab yields to late native suggestion, automatic advisor failure silent", async () => {
+  const src = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/ghost-suggest.ts"), "utf8");
+  excludes(src, "as unknown as", "as any", "@ts-ignore");
+  const h = await mounted();
+  const m = h.mountComposer();
+  const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({ document: h.document, window: h.window, safeFill: (t) => { fills.push(t); return { filled: true }; } });
+  eq(ctrl.show("下一步补齐", { sequence: 1 }), true);
+  const native = h.document.createElement("div"); native.setAttribute("data-testid", "prompt-suggestion"); native.textContent = "原生建议"; m.shell.appendChild(native);
+  let prevented = false;
+  m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() { prevented = true; }, stopImmediatePropagation() {} });
+  eq(prevented, false); deep(fills, []); eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  ctrl.dispose(); m.shell.remove();
+
+  const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
+  const h2 = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, advisorHint: hint, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5 };
+    if (a.endsWith("advisor:run")) return { ok: false, code: "COMPANION_UNAVAILABLE", error: "boom" };
+    return defaultRpc(a, p);
+  });
+  h2.mountComposer(); openBubble(h2); await sleep(250);
+  eq(rpcCalls(h2, "advisor:run").filter((p) => p.automatic).length, 1);
+  excludes(bubble(h2).innerHTML, 'role="alert"', "小助手暂时连不上");
+  h2.instance.dispose();
+});
+
+test("Wave2B R3 P1-6: switch and dispose queue cleanup behind each in-flight auto-start", async t => {
+  const first = deferred(), second = deferred(), trace = [];
+  const h = await mounted(async (action, p) => {
+    if (action.endsWith("supervise:start")) {
+      trace.push("start:" + p.threadId);
+      await (p.threadId === "t1" ? first : second).promise;
+    }
+    if (action.endsWith("supervise:stop")) trace.push("stop:" + p.threadId);
+    return defaultRpc(action, p);
+  });
+  t.after(() => { first.resolve(); second.resolve(); h.instance.dispose(); });
+  deep(trace, ["start:t1"]);
+  local(h, "t2"); await flushRpc();
+  const beforeReply = [...trace];
+  first.resolve(); await flushRpc();
+  h.instance.dispose(); await flushRpc();
+  const beforeDisposeReply = [...trace];
+  second.resolve(); await flushRpc();
+  deep(trace, ["start:t1", "stop:t1", "start:t2", "stop:t2"]);
+  deep(beforeReply, ["start:t1"]);
+  deep(beforeDisposeReply, trace.slice(0, 3));
+  deep(rpcCalls(h, "supervise:stop"), rpcCalls(h, "supervise:start"));
+});
+
+test("Wave2B R3 P1-6: 65 local switches and repeated remote detours never overlap auto slots", async t => {
+  const active = new Set();
+  let peak = 0;
+  const h = await mounted(async (action, p) => {
+    if (action.endsWith("supervise:start")) {
+      active.add(p.threadId);
+      peak = Math.max(peak, active.size);
+    }
+    if (action.endsWith("supervise:stop")) {
+      await flushRpc(); // A new scope must wait for the old server slot to be released.
+      active.delete(p.threadId);
+    }
+    if (action.endsWith("thread:state")) return { ...defaultRpc(action, p), supervising: active.has(p.threadId) };
+    return defaultRpc(action, p);
+  });
+  t.after(() => h.instance.dispose());
+  for (let i = 2; i <= 76; i++) {
+    if (i > 66) {
+      const mark = h.calls.length;
+      switchContext(h, remote); await flushRpc();
+      switchContext(h, null); await flushRpc();
+      eq(scopedCallsAfter(h, mark).length, 0);
+    }
+    local(h, "t" + i); await flushRpc(); await flushRpc();
+    deep([...active], ["t" + i]);
+  }
+  h.instance.dispose(); await flushRpc(); await flushRpc();
+  eq(active.size, 0);
+  eq(peak, 1);
+});
+
+test("Wave2B R3 P1-6: rejected or declined auto-start leaves no cleanup for dispose", async () => {
+  for (const response of [{ ok: false, code: "COMPANION_UNAVAILABLE" }, { ok: true, supervising: false }]) {
+    const h = await mounted((a, p) => a.endsWith("supervise:start") ? response : defaultRpc(a, p));
+    h.instance.dispose(); await flushRpc();
+    eq(rpcCalls(h, "supervise:start").length, 1);
+    eq(rpcCalls(h, "supervise:stop").length, 0);
+  }
+});
+
+test("Wave2B R3 P1-6: same thread ID in another worktree releases the original slot", async () => {
+  const h = await mounted();
+  switchContext(h, { threadId: "t1", environmentId: "local", worktreeId: "w2", projectRoot: "/tmp/w2" });
+  await flushRpc();
+  h.instance.dispose(); await flushRpc();
+  deep(rpcCalls(h, "supervise:stop").map(p => p.projectRoot), ["/tmp/proj", "/tmp/w2"]);
+});
+
+test("Wave2B R3 P1-6: switching before a queued manual stop runs still cleans up the auto slot", async () => {
+  const start = deferred();
+  const h = await mounted((a, p) => a.endsWith("supervise:start") ? start.promise : defaultRpc(a, p));
+  click(h, "supervise-stop");
+  local(h, "t2");
+  start.resolve({ ok: true, supervising: true }); await flushRpc();
+  h.instance.dispose(); await flushRpc();
+  deep(rpcCalls(h, "supervise:stop").map(p => p.threadId), ["t1", "t2"]);
 });

@@ -2,7 +2,7 @@
 
 import type { FillBlockReason } from "./tiptap-fill";
 import type { CompanionFinal } from "./types";
-import type { CompanionAdvisorHint } from "./handoff-types";
+import type { CompanionAdvisorHint, CompanionDecisionKind } from "./handoff-types";
 import type { MascotMicroPill } from "./mascot-anchor";
 
 export function fillBlockLabel(reason: FillBlockReason, tr: (zh: string, en: string) => string): string {
@@ -38,27 +38,24 @@ export function plainErrorText(code: string, tr: (zh: string, en: string) => str
 
 export interface MicroPillSnapshot {
   readonly busyOp: string | null; readonly verdict: CompanionFinal["verdict"] | null;
+  readonly decisionKind?: CompanionDecisionKind | null;
   readonly supervising: boolean; readonly muted: boolean;
   readonly hint: CompanionAdvisorHint | null; readonly adviceFresh: boolean;
   readonly autopilotSecs?: number; readonly autopilotEnabled?: boolean;
 }
 
 export function deriveMicroPill(s: MicroPillSnapshot): MascotMicroPill | null {
-  if ((s.autopilotSecs ?? 0) > 0) return { text: `⚡ ${s.autopilotSecs}s 自动发`, tone: "warn" };
-  if (s.busyOp === "advisor") return { text: "🧠 外援分析中…", tone: "advisor" };
-  if (s.busyOp === "ask") return { text: "思考中…", tone: "checking" };
-  if (s.busyOp === "analyze" || s.busyOp === "rewrite" || s.busyOp === "brief" || s.busyOp === "brief-refresh") {
-    return { text: "核对中…", tone: "checking" };
+  if ((s.autopilotSecs ?? 0) > 0) return { text: `⚡ ${s.autopilotSecs}s`, tone: "warn" };
+  if (s.busyOp !== null) return { text: "···", tone: "checking" };
+  const dk = s.decisionKind ?? null;
+  if (s.verdict === "waiting_user" || dk === "ask_decision") return { text: "?", tone: "ask" };
+  if (
+    s.verdict === "missing_items" || s.verdict === "insufficient_evidence" ||
+    dk === "fix_gap" || dk === "verify_risk" || dk === "correct_drift"
+  ) {
+    return { text: "!", tone: "warn" };
   }
-  if (s.adviceFresh || (s.hint?.available && s.hint.triggerReason)) return { text: "🧠 外援建议", tone: "advisor" };
-  switch (s.verdict) {
-    case "missing_items": return { text: "! 有漏项", tone: "warn" };
-    case "insufficient_evidence": return { text: "! 证据不足", tone: "warn" };
-    case "waiting_user": return { text: "? 帮选方案", tone: "ask" };
-    case "complete": return { text: "✓ 达标", tone: "ok" };
-    default: break;
-  }
-  if (s.supervising && !s.muted) return s.autopilotEnabled ? { text: "⚡ 托管监工中", tone: "ok" } : { text: "● 监工中", tone: "idle" };
+  if (s.adviceFresh || (s.hint?.available && s.hint.triggerReason)) return { text: "!", tone: "warn" };
   return null;
 }
 

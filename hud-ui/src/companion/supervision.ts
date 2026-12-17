@@ -14,12 +14,14 @@ export interface SupervisionDeps {
   readonly isDisposed: () => boolean;
   readonly epoch: () => number;
   readonly snapshot: () => SupervisionSnapshot;
-  readonly runAnalyze: (mode: "verdict" | "translate_question", opts: { readonly automatic: true }) => Promise<void>;
+  readonly runAnalyze: (mode: "verdict" | "translate_question" | "director", opts: { readonly automatic: true }) => Promise<void>;
   readonly runAdvisor?: (opts: { readonly automatic: boolean; readonly trigger: string }) => Promise<void>;
   readonly refresh: () => Promise<void>;
   readonly isDocumentHidden: () => boolean;
   readonly later: (fn: () => void, delay: number) => ReturnType<typeof setTimeout>;
   readonly cancelTimer: (tid: ReturnType<typeof setTimeout>) => void;
+  readonly now?: () => number;
+  readonly isAutopilotEffective?: () => boolean;
 }
 
 export interface SupervisionController {
@@ -32,57 +34,99 @@ export interface SupervisionController {
 }
 
 const FALLBACK_MS = 15000;
+const FRESH_WINDOW_MS = 5 * 60 * 1000;
+
+interface EpochState {
+  epoch: number;
+  busy: boolean;
+  sequence: number;
+  advisorKey: string;
+  firstSequence: number | null;
+  firstLastMessageAtMs: number | null;
+  pendingEdge: boolean;
+  lastRunning: boolean | null;
+}
 
 export function createSupervisionController(deps: SupervisionDeps): SupervisionController {
-  let current = { epoch: deps.epoch(), busy: false, sequence: -1, advisorKey: "" };
-  let lastRunning: boolean | null = null;
+  const newEpochState = (epoch: number): EpochState => ({
+    epoch, busy: false, sequence: -1, advisorKey: "",
+    firstSequence: null, firstLastMessageAtMs: null, pendingEdge: false, lastRunning: null,
+  });
+  let current: EpochState = newEpochState(deps.epoch());
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
   const isDisposed = (): boolean => disposed || deps.isDisposed();
+  const syncEpoch = (): EpochState => {
+    const epoch = deps.epoch();
+    if (epoch !== current.epoch) current = newEpochState(epoch);
+    return current;
+  };
 
   const maybeRun = async (): Promise<void> => {
     if (isDisposed()) return;
-    const epoch = deps.epoch();
-    if (epoch !== current.epoch) current = { epoch, busy: false, sequence: -1, advisorKey: "" };
-    const run = current;
+    const run = syncEpoch();
     if (run.busy) return;
-    const { threadState, settings, busyOp } = deps.snapshot();
+    let { threadState, settings, busyOp } = deps.snapshot();
     if (!threadState?.supervising || threadState.muted) return;
-    const sync = threadState.sync;
+    let sync = threadState.sync;
     if (!sync) return;
-    // M7.1 advisor radar: local-only (remote hint is null), deduped per
+    if (run.firstSequence === null) {
+      run.firstSequence = sync.sequence;
+      run.firstLastMessageAtMs = typeof threadState.lastMessageAtMs === "number" && Number.isFinite(threadState.lastMessageAtMs)
+        ? threadState.lastMessageAtMs
+        : null;
+    }
+    // M7.1 advisor radar: runs first regardless of sync.state, deduped per
     // epoch+trigger+autoRunsUsed+sequence so polling never double-spends.
     const hint = threadState.advisorHint;
     const advisor = settings?.advisor;
     if (deps.runAdvisor && hint?.available && hint.triggerReason && advisor?.enabled && advisor.autoEscalate &&
       hint.cooldownRemainingSecs <= 0 && hint.autoRunsUsed < (hint.maxAutoPerThread || advisor.maxAutoPerThread) &&
       busyOp !== "advisor" && busyOp !== "analyze") {
-      const key = `${epoch}|${hint.triggerReason}|${hint.autoRunsUsed}|${sync.sequence}`;
+      const key = `${run.epoch}|${hint.triggerReason}|${hint.autoRunsUsed}|${sync.sequence}`;
       if (key !== run.advisorKey) {
         run.advisorKey = key;
         run.busy = true;
         try {
           await deps.runAdvisor({ automatic: true, trigger: hint.triggerReason });
-          return;
         } catch {
           // runAdvisor surfaces its own errors in the bubble.
         } finally {
           run.busy = false;
         }
-        return;
+        if (isDisposed() || deps.epoch() !== run.epoch) return;
+        const after = deps.snapshot();
+        threadState = after.threadState;
+        settings = after.settings;
+        busyOp = after.busyOp;
+        if (!threadState?.supervising || threadState.muted || !threadState.sync) return;
+        sync = threadState.sync;
       }
     }
     const maxRounds = settings?.supervision.maxRounds ?? 5;
     if (threadState.rounds >= maxRounds) return;
-    if (sync.state !== "candidate_done" && sync.state !== "waiting_user") return;
+    if (sync.state !== "candidate_done" && sync.state !== "waiting_user" && sync.state !== "idle") return;
     if (!(sync.sequence > 0) || sync.sequence <= threadState.analyzedThrough) return;
     if (run.sequence === sync.sequence) return;
     if (busyOp === "analyze") return;
+    const nowMs = (deps.now ?? Date.now)();
+    const lastMsgMs = threadState.lastMessageAtMs;
+    const recentMessage = typeof lastMsgMs === "number" && Number.isFinite(lastMsgMs) && lastMsgMs > 0
+      && (nowMs - lastMsgMs) <= FRESH_WINDOW_MS;
+    const msgAdvanced =
+      (run.firstSequence !== null && sync.sequence > run.firstSequence && sync.changed > 0) ||
+      (typeof lastMsgMs === "number" && run.firstLastMessageAtMs !== null && lastMsgMs > run.firstLastMessageAtMs);
+    const autopilotEffective = deps.isAutopilotEffective
+      ? deps.isAutopilotEffective()
+      : settings?.supervision.l2AutoSendExperimental === true;
+    const fresh = run.pendingEdge || msgAdvanced || recentMessage || autopilotEffective;
+    if (!fresh) return;
     run.busy = true;
     run.sequence = sync.sequence;
+    run.pendingEdge = false;
     try {
-      await deps.runAnalyze(sync.state === "waiting_user" ? "translate_question" : "verdict", { automatic: true });
+      await deps.runAnalyze(sync.state === "waiting_user" ? "translate_question" : "director", { automatic: true });
     } catch {
       // runAnalyze surfaces its own errors; the trigger must never throw.
     } finally {
@@ -92,9 +136,12 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
 
   const onTaskRuntime = (running: boolean | null): boolean => {
     if (running === null) return false;
-    const was = lastRunning;
-    lastRunning = running;
-    return was === true && running === false;
+    const run = syncEpoch();
+    const was = run.lastRunning;
+    run.lastRunning = running;
+    const edge = was === true && running === false;
+    if (edge) run.pendingEdge = true;
+    return edge;
   };
 
   const scheduleFallback = (): void => {

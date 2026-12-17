@@ -92,6 +92,7 @@ export interface CompanionClient {
   callRpc(action: CompanionAction, extra?: Record<string, unknown>, opts?: { scoped?: boolean; op?: string }): Promise<Record<string, unknown>>;
   ensureRemoteProjection(): Promise<EnsureRemoteProjectionResult>;
   cancelScope(payload: Record<string, string> | null): void;
+  stopScope(payload: Record<string, string> | null): void;
   bumpCancelGeneration(): void;
   briefWriteSeq(): number;
   bumpEpoch(): void;
@@ -108,13 +109,13 @@ const WRITE_ACTIONS: ReadonlySet<string> = new Set([
   "companion:ledger:confirm", "companion:ledger:forget", "companion:config:set",
   "companion:supervise:start", "companion:supervise:stop", "companion:analyze", "companion:rewrite",
   "companion:thread:reportRemoteProjection", "companion:brief:refresh", "companion:brief:promote",
-  "companion:brief:dismiss", "companion:advisor:run",
+  "companion:brief:dismiss", "companion:brief:setMode", "companion:advisor:run",
 ]);
 const CANCELLABLE_WRITES: ReadonlySet<string> = new Set([
   "companion:analyze", "companion:rewrite", "companion:advisor:run", "companion:brief:refresh",
 ]);
 const BRIEF_WRITE_ACTIONS: ReadonlySet<string> = new Set([
-  "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss", "companion:advisor:run",
+  "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss", "companion:brief:setMode", "companion:advisor:run",
 ]);
 
 function stableStringify(value: unknown): string {
@@ -125,7 +126,7 @@ function stableStringify(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(record[k])}`).join(",")}}`;
 }
 
-function scopeSignatureOf(payload: Record<string, unknown>): string {
+export function scopeSignatureOf(payload: Record<string, unknown>): string {
   return stableStringify({
     environmentId: payload["environmentId"] ?? "", projectId: payload["projectId"] ?? "",
     worktreeId: payload["worktreeId"] ?? "", threadId: payload["threadId"] ?? "", projectRoot: payload["projectRoot"] ?? "",
@@ -184,7 +185,11 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     bumpCancelGen(scopeSignatureOf(payload));
     void rawRequest("companion:cancel", { ...payload }).catch(() => undefined);
   };
-
+  let pendingStop: Promise<unknown> | undefined;
+  const stopScope = (payload: Record<string, string> | null): void => {
+    if (payload) pendingStop = enqueueWrite(`companion:supervise|${scopeSignatureOf(payload)}`,
+      () => rawRequest("companion:supervise:stop", { ...payload })).catch(() => undefined);
+  };
   // Parameterized writes serialize FIFO per action+scope; identical reads dedupe by payload signature.
   const writeTails = new Map<string, Promise<void>>();
   const enqueueWrite = (key: string, task: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> => {
@@ -335,7 +340,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       statusPending = null;
       const changed = state.refreshingRoute;
       state.refreshingRoute = false;
-      renderAll(changed);
+      if (state.busyOp !== "config") renderAll(changed);
     });
     return statusPending;
   };
@@ -382,7 +387,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
         if (epoch === atEpoch && !hooks.isDisposed()) renderAll();
         return;
       }
-    }
+    } else if (pendingStop) await pendingStop; // Release the old slot before reading or arming the next local scope.
     if (epoch !== atEpoch || hooks.isDisposed()) return;
     const threadPromise: Promise<Record<string, unknown> | null> = skipThreadState
       ? Promise.resolve(null)
@@ -477,12 +482,9 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   };
 
   return {
-    state,
-    scopeNow,
-    currentScopeInput,
-    callRpc,
+    state, scopeNow, currentScopeInput, callRpc,
     ensureRemoteProjection,
-    cancelScope,
+    cancelScope, stopScope,
     bumpCancelGeneration,
     briefWriteSeq: (): number => briefWriteSeq,
     bumpEpoch: (): void => { epoch++; briefGeneration++; superviseIntentGen++; superviseDesired = null; },

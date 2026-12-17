@@ -124,4 +124,12 @@ export const COMPANION_CSS: string = [
   `@media (prefers-color-scheme:dark){.t3-comp-autopilot-bar{color:#fbbf24}.t3-comp-sup-toggle.is-on{color:#4ade80}}`,
   `.t3-comp-autopilot-stop{flex:none;border:0;border-radius:999px;padding:4px 10px;background:#dc2626;color:#ffffff;font:700 11px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;white-space:nowrap;cursor:pointer}`,
   `.t3-comp-autopilot-stop:hover{background:#b91c1c}`,
+  `@keyframes t3-comp-busy-pulse{0%,100%{opacity:.55}50%{opacity:1}}`,
+  `.t3-comp-bubble-icon-btn:disabled{opacity:.45;cursor:not-allowed}`,
+  `.t3-comp-bubble-icon-btn.is-busy{opacity:.55;animation:t3-comp-busy-pulse 1s ease-in-out infinite}`,
+  `.t3-comp-bubble-icon-btn.is-active{background:var(--t3-comp-ink);color:var(--t3-comp-bg)}`,
+  `.t3-comp-control-bar{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px}`,
+  `.t3-comp-memory-book{display:flex;flex-direction:column;gap:10px}`,
+  `.t3-comp-memory-sec h4{margin:0 0 4px;font-size:12px}`,
+  `.t3-comp-memory-sec ul{margin:0;padding-left:16px}`,
 ].join("\n") + "\n" + MASCOT_HYBRID_CSS;
