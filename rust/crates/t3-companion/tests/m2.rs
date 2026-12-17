@@ -395,3 +395,202 @@ fn long_thread_materializes_expandable_roots() -> Test {
     assert_eq!(db.expand_node(&s, &roots[0].node_id)?.len(), 16);
     Ok(())
 }
+#[test]
+fn ask_mode_redacts_history_truncates_and_enforces_invariants() -> Test {
+    struct CaptureRunner {
+        replies: Mutex<Vec<String>>,
+        prompts: Mutex<Vec<String>>,
+    }
+    impl CompanionRunner for CaptureRunner {
+        fn run(&self, _: &Settings, prompt: &str, _: &AtomicBool) -> Result<Output> {
+            let secret = ["Hidden", "Pass", "987"].concat();
+            assert!(!prompt.contains(&secret));
+            self.prompts
+                .lock()
+                .map_err(|_| Error::Invalid)?
+                .push(prompt.to_owned());
+            let text = self
+                .replies
+                .lock()
+                .map_err(|_| Error::Invalid)?
+                .pop()
+                .ok_or(Error::Invalid)?;
+            Ok(Output {
+                text,
+                usage: Usage::default(),
+            })
+        }
+    }
+    let mut store = Store::in_memory(Config::default())?;
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    store.upsert_redacted_message(&scope, &Incoming::human("id1", 1, "hello"))?;
+    let mut ctx = Analysis {
+        store: &mut store,
+        scope: &scope,
+        memory: ProjectMemory {
+            memory_enabled: false,
+            project_root: Path::new("/missing"),
+            vault_dir: Path::new("/missing"),
+        },
+        diffs: &Value::Null,
+        workspace: None,
+        project_root: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let cfg = Settings::default();
+    let runner = CaptureRunner {
+        replies: Mutex::new(vec![
+            json!({"type":"Final","verdict":"complete","text":"ok"}).to_string(),
+            json!({"type":"Final","verdict":"missing_items","text":"gap","primary_action":null}).to_string(),
+            json!({"type":"Final","verdict":"complete","text":"建议下一步","primary_action":{"draft_prompt":"继续修单测"}}).to_string(),
+            json!({"type":"Final","verdict":"complete","text":"大白话结论","primary_action":null}).to_string(),
+        ]),
+        prompts: Mutex::new(vec![]),
+    };
+    assert!(
+        ctx.run_with_history(&runner, &cfg, AnalyzeMode::Ask, "   ", &[], &cancel)
+            .is_err()
+    );
+    assert!(
+        ctx.run_with_history(
+            &runner,
+            &cfg,
+            AnalyzeMode::Ask,
+            "问题",
+            &[("system".into(), "bad".into())],
+            &cancel
+        )
+        .is_err()
+    );
+    let secret = ["Hidden", "Pass", "987"].concat();
+    let long_zh = "中".repeat(500);
+    let history = vec![
+        ("user".into(), "dropped-0".into()),
+        ("assistant".into(), "dropped-1".into()),
+        ("user".into(), format!("secret password={secret}")),
+        ("assistant".into(), long_zh),
+        ("user".into(), "turn-4".into()),
+        ("assistant".into(), "turn-5".into()),
+        ("user".into(), "turn-6".into()),
+        ("assistant".into(), "turn-7".into()),
+    ];
+    let first = ctx.run_with_history(
+        &runner,
+        &cfg,
+        AnalyzeMode::Ask,
+        "现在怎么样",
+        &history,
+        &cancel,
+    )?;
+    assert_eq!(first["verdict"], "complete");
+    assert!(first["primary_action"].is_null());
+    let second = ctx.run_with_history(
+        &runner,
+        &cfg,
+        AnalyzeMode::Ask,
+        "下一步呢",
+        &history,
+        &cancel,
+    )?;
+    assert_eq!(second["verdict"], "complete");
+    assert_eq!(second["primary_action"]["draft_prompt"], "继续修单测");
+    let missing = ctx.run_with_history(&runner, &cfg, AnalyzeMode::Ask, "缺啥", &[], &cancel)?;
+    assert_eq!(missing["verdict"], "insufficient_evidence");
+    let rewrite = ctx.run(
+        &runner,
+        &cfg,
+        AnalyzeMode::RewritePrompt,
+        "改写一下",
+        &cancel,
+    )?;
+    assert_eq!(rewrite["verdict"], "insufficient_evidence");
+    let prompts = runner.prompts.lock().map_err(|_| Error::Invalid)?;
+    let p0 = prompts.first().ok_or(Error::Invalid)?;
+    assert!(p0.contains("\"mode\":\"ask\"") && p0.contains("\"chatHistory\""));
+    assert!(p0.contains("{{PASSWORD_") && !p0.contains(&secret));
+    assert!(!p0.contains("dropped-0") && !p0.contains("dropped-1"));
+    assert!(p0.contains("turn-7") && p0.contains("中中中") && !p0.contains(&"中".repeat(400)));
+    Ok(())
+}
+#[test]
+fn ask_service_validates_history_preserves_watermark_and_allows_remote_text() -> Test {
+    let dir = std::env::temp_dir().join(format!("m2ask-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let dir = dir.canonicalize()?;
+    let runner = Arc::new(MockRunner(Mutex::new(vec![
+        json!({"type":"Final","verdict":"complete","text":"ask-2","primary_action":null}).to_string(),
+        json!({"type":"Final","verdict":"complete","text":"verdict-1"}).to_string(),
+        json!({"type":"Final","verdict":"complete","text":"ask-1","primary_action":null,"claims":[{"source_message_id":"id1","kind":"goal","polarity":"require","quote":"ship"}]}).to_string(),
+        json!({"type":"Final","verdict":"complete","text":"remote-text-only","primary_action":null}).to_string(),
+    ])));
+    let service = Service::new(&dir, runner)?;
+    let base = json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t"});
+    for bad in [
+        json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"   "}),
+        json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"hi","history":"bad"}),
+        json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"hi","history":[{"role":"system","text":"x"}]}),
+        json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"hi","history":[{"role":"user","text":"  "}]}),
+    ] {
+        assert_eq!(
+            service.dispatch("companion:analyze", &bad)["code"],
+            "INVALID_PARAMS",
+            "{bad}"
+        );
+    }
+    let remote_ask = service.dispatch(
+        "companion:analyze",
+        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"纯文字提问"}),
+    );
+    assert_eq!(remote_ask["ok"], true, "{remote_ask}");
+    assert_eq!(remote_ask["analysis"]["verdict"], "complete");
+    assert!(remote_ask["analysis"]["primary_action"].is_null());
+    assert_eq!(
+        service.dispatch("companion:analyze", &base)["code"],
+        "COMPANION_UNAVAILABLE"
+    );
+    let mut p = json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","projection":{"sequence":1,"threadId":"t","messages":[{"messageId":"id1","role":"user","createdAt":1,"text":"ship"}]}});
+    assert_eq!(
+        service.dispatch("companion:thread:reportRemoteProjection", &p)["ok"],
+        true
+    );
+    let history_secret = format!("password={}", ["Hidden", "Pass", "987"].concat());
+    let ask1 = service.dispatch(
+        "companion:analyze",
+        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"现在进度如何","history":[{"role":"user","text":history_secret}]}),
+    );
+    assert_eq!(ask1["ok"], true, "{ask1}");
+    assert_eq!(
+        service.dispatch("companion:thread:state", &base)["analyzedThrough"],
+        0
+    );
+    assert_eq!(
+        service.dispatch("companion:ledger:list", &base)["claims"],
+        json!([])
+    );
+    assert_eq!(
+        service.dispatch("companion:analyze", &base)["analysis"]["verdict"],
+        "complete"
+    );
+    assert_eq!(
+        service.dispatch("companion:thread:state", &base)["analyzedThrough"],
+        1
+    );
+    p["projection"]["sequence"] = 2.into();
+    p["projection"]["messages"] = json!([]);
+    assert_eq!(
+        service.dispatch("companion:thread:reportRemoteProjection", &p)["ok"],
+        true
+    );
+    let ask2 = service.dispatch(
+        "companion:analyze",
+        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"再问一句"}),
+    );
+    assert_eq!(ask2["ok"], true, "{ask2}");
+    assert_eq!(
+        service.dispatch("companion:thread:state", &base)["analyzedThrough"],
+        1
+    );
+    drop(service);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

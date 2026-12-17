@@ -32,6 +32,31 @@ fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|v| !v.trim().is_empty())
         .ok_or(Error::Invalid)
 }
+fn parse_history(p: &Value) -> Result<Vec<(String, String)>> {
+    let Some(raw) = p.get("history").filter(|v| !v.is_null()) else {
+        return Ok(vec![]);
+    };
+    let items = raw.as_array().ok_or(Error::Invalid)?;
+    let skip = items.len().saturating_sub(6);
+    let mut out = Vec::with_capacity(items.len().min(6));
+    for (idx, item) in items.iter().enumerate() {
+        let obj = item.as_object().ok_or(Error::Invalid)?;
+        let role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .filter(|r| matches!(*r, "user" | "assistant"))
+            .ok_or(Error::Invalid)?;
+        let text = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .ok_or(Error::Invalid)?;
+        if idx >= skip {
+            out.push((role.to_owned(), text.to_owned()));
+        }
+    }
+    Ok(out)
+}
 #[derive(Default)]
 struct ThreadState {
     store: Option<Store>,
@@ -309,7 +334,15 @@ impl Service {
                         .transpose()?
                         .unwrap_or(AnalyzeMode::Verdict)
                 };
-                if !local && state.report.is_null() && mode != AnalyzeMode::RewritePrompt {
+                let text = p["text"].as_str().unwrap_or_default();
+                if mode == AnalyzeMode::Ask && text.trim().is_empty() {
+                    return Err(Error::Invalid);
+                }
+                let history = parse_history(p)?;
+                if !local
+                    && state.report.is_null()
+                    && !matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask)
+                {
                     return Err(Error::Unavailable);
                 }
                 let blocked:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",[scope.canonical()?],|r|r.get(0))?;
@@ -349,11 +382,12 @@ impl Service {
                     memory,
                     diffs: &p["diffs"],
                 };
-                let result = analysis.run(
+                let result = analysis.run_with_history(
                     self.runner.as_ref(),
                     cfg,
                     mode,
-                    p["text"].as_str().unwrap_or_default(),
+                    text,
+                    &history,
                     cancel,
                 )?;
                 if automatic {
