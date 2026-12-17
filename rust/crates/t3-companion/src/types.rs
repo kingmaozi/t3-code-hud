@@ -50,7 +50,7 @@ enums! {
     ClaimStatus{Anchored,Confirmed,Inferred,Revoked}
     NodeStatus{Active,Invalidated}
     TurnLifecycleState{Running,WaitingUser,CandidateDone,Verifying,Idle,Interrupted}
-    CompanionBackend{MuseCode,ClaudeCode}
+    CompanionBackend{MuseCode,ClaudeCode,Codex}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

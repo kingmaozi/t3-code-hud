@@ -48,12 +48,14 @@ pub trait CompanionRunner: Send + Sync {
 }
 pub struct MuseRunner;
 pub struct ClaudeRunner;
+pub struct CodexRunner;
 pub struct CliRunner;
 impl CompanionRunner for CliRunner {
     fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
         match s.backend {
             Backend::MuseCode => MuseRunner.run(s, p, c),
             Backend::ClaudeCode => ClaudeRunner.run(s, p, c),
+            Backend::Codex => CodexRunner.run(s, p, c),
         }
     }
 }
@@ -105,6 +107,11 @@ pub fn route(s: &Settings) -> Result<Value> {
             let proxy = proxy_origin(&home()?)?;
             json!({"routeKind":if proxy.is_some(){"local_proxy"}else{"anthropic_direct"},"baseUrl":proxy,"billingNote":if proxy.is_some(){"由代理路由并计费，可能按量扣费，请核对代理账单。"}else{"Anthropic 直连，实际计费取决于登录和订阅状态，可能按量扣费。"},"blockApiKeyFallback":s.block_api_key_fallback})
         }
+        Backend::Codex => json!({
+            "routeKind": "codex_cli",
+            "billingNote": "走本机 Codex CLI（已忽略用户 config/rules，遵循 Codex 登录态计费）",
+            "blockApiKeyFallback": s.block_api_key_fallback
+        }),
     })
 }
 struct Sandbox(PathBuf);
@@ -186,6 +193,44 @@ impl ClaudeRunner {
         ]);
         if s.block_api_key_fallback {
             cmd.env_remove("ANTHROPIC_API_KEY");
+        }
+        cmd
+    }
+}
+impl CodexRunner {
+    pub fn command(s: &Settings, schema: &Path, workspace: &Path) -> Command {
+        let mut cmd = Command::new("codex");
+        cmd.args([
+            "exec",
+            "--json",
+            "--model",
+            &s.model_id,
+            "-c",
+            &format!("model_reasoning_effort={}", s.effort),
+            "-c",
+            r#"web_search="disabled""#,
+            "--sandbox",
+            "read-only",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--disable",
+            "shell_tool",
+            "--disable",
+            "apps",
+            "--disable",
+            "browser_use",
+            "--color",
+            "never",
+            "--output-schema",
+        ])
+        .arg(schema)
+        .arg("-C")
+        .arg(workspace)
+        .arg("-");
+        if s.block_api_key_fallback {
+            cmd.env_remove("OPENAI_API_KEY").env_remove("CODEX_API_KEY");
         }
         cmd
     }
@@ -358,6 +403,33 @@ fn check_tools(v: &Value) -> Result<()> {
     }
     Ok(())
 }
+pub fn parse_codex(raw: &str) -> Result<Output> {
+    let mut answer = None;
+    let mut usage = Usage::default();
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+        let v: Value = serde_json::from_str(line)?;
+        check_tools(&v)?;
+        match v["type"].as_str().ok_or(Error::Invalid)? {
+            "error" | "turn.failed" => return Err(Error::Unavailable),
+            "turn.completed" => usage = Usage::from_json(&v["usage"]),
+            event if event.starts_with("item.") => {
+                let item = &v["item"];
+                match item["type"].as_str() {
+                    Some("agent_message") if event == "item.completed" => {
+                        answer = Some(item["text"].as_str().ok_or(Error::Invalid)?.to_owned());
+                    }
+                    Some("agent_message" | "reasoning") => {}
+                    _ => return Err(Error::Blocked),
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Output {
+        text: answer.ok_or(Error::Invalid)?,
+        usage,
+    })
+}
 pub fn parse_muse(raw: &str) -> Result<Output> {
     let mut usage = Usage::default();
     let mut answer = None;
@@ -478,6 +550,21 @@ impl CompanionRunner for ClaudeRunner {
             text: v["result"].as_str().ok_or(Error::Invalid)?.into(),
             usage: Usage::from_json(&v["usage"]),
         })
+    }
+}
+
+impl CompanionRunner for CodexRunner {
+    fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
+        s.validate()?;
+        let dir = Sandbox::create()?;
+        let schema = dir.0.join("schema.json");
+        t3_core::SafePathGuard::open_existing_dir_no_follow(&dir.0)?.atomic_write_0600(
+            "schema.json",
+            &serde_json::to_vec(&crate::protocol::schema())?,
+        )?;
+        let cmd = Self::command(s, &schema, &dir.0.join("work"));
+        let raw = run_child(cmd, &dir, s, p, c)?;
+        parse_codex(&raw)
     }
 }
 

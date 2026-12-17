@@ -126,11 +126,11 @@ pub fn schema() -> Value {
         "required": ["type", "verdict", "decision_kind", "text", "refs", "primary_action", "claims", "requests"],
         "additionalProperties": false,
         "properties": {
-            "type": {"enum": ["Final", "NeedRead"]},
-            "decision_kind": {"anyOf":[{"enum":["fix_gap","verify_risk","correct_drift","ask_decision","propose_next_scope","ready_to_close"]},{"type":"null"}]},
+            "type": {"type": "string", "enum": ["Final", "NeedRead"]},
+            "decision_kind": {"anyOf":[{"type": "string", "enum":["fix_gap","verify_risk","correct_drift","ask_decision","propose_next_scope","ready_to_close"]},{"type":"null"}]},
             "verdict": {
                 "anyOf": [
-                    {"enum": ["complete", "missing_items", "insufficient_evidence", "waiting_user"]},
+                    {"type": "string", "enum": ["complete", "missing_items", "insufficient_evidence", "waiting_user"]},
                     {"type": "null"}
                 ]
             },
@@ -165,21 +165,20 @@ pub fn schema() -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "source_message_id": {"type": "string"},
-                        "kind": {"enum": ["goal", "done_when", "correction", "prohibition", "open_question", "gap"]},
-                        "polarity": {"enum": ["allow", "forbid", "require"]},
+                        "kind": {"type": "string", "enum": ["goal", "done_when", "correction", "prohibition", "open_question", "gap"]},
+                        "polarity": {"type": "string", "enum": ["allow", "forbid", "require"]},
                         "quote": {"type": "string"}
                     }
                 }
             },
             "requests": {
                 "type": "array",
-                "maxItems": 4,
                 "items": {
                     "type": "object",
                     "required": ["op", "query", "id", "path", "around", "offset"],
                     "additionalProperties": false,
                     "properties": {
-                        "op": {"enum": ["search_messages", "read_message", "expand_node", "read_git_diff", "search_project_memory", "read_project_file", "list_project_dir"]},
+                        "op": {"type": "string", "enum": ["search_messages", "read_message", "expand_node", "read_git_diff", "search_project_memory", "read_project_file", "list_project_dir"]},
                         "query": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                         "id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
                         "path": {"anyOf": [{"type": "string"}, {"type": "null"}]},

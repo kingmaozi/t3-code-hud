@@ -25,7 +25,7 @@ fn billing_guards_and_args() -> Test {
             "--model",
             "muse-ember-1.1",
             "--reasoning-effort",
-            "medium",
+            "max",
             "--contributor-mode",
             "off",
             "--preset",
@@ -62,7 +62,7 @@ fn billing_guards_and_args() -> Test {
             "--model",
             "claude-sonnet-5-5",
             "--effort",
-            "medium",
+            "max",
             "--output-format",
             "json",
             "--no-session-persistence",
@@ -75,7 +75,7 @@ fn billing_guards_and_args() -> Test {
         cmd.get_envs()
             .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_none())
     );
-    assert_eq!(builtin_model_presets().len(), 8);
+    assert_eq!(builtin_model_presets().len(), 11);
     assert!(parse_muse(r#"{"type":"item.started","item":{"type":"command_execution"}}"#).is_err());
     let out = parse_muse(
         "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":4,\"cached_tokens\":3,\"output_tokens\":2}}",
@@ -83,6 +83,172 @@ fn billing_guards_and_args() -> Test {
     assert_eq!(out.usage.cached_tokens, 3);
     Ok(())
 }
+#[test]
+fn codex_command_uses_stdin_and_controls_key_inheritance() {
+    for block in [true, false] {
+        let cfg = Settings {
+            backend: Backend::Codex,
+            model_id: "gpt-6.2-sol".into(),
+            effort: "high".into(),
+            block_api_key_fallback: block,
+            ..Settings::default()
+        };
+        let cmd = CodexRunner::command(&cfg, Path::new("/schema.json"), Path::new("/work"));
+        assert_eq!(cmd.get_program(), "codex");
+        // Exact argv leaves no prompt argument. The final dash selects stdin.
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "exec",
+                "--json",
+                "--model",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=high",
+                "-c",
+                r#"web_search="disabled""#,
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--disable",
+                "shell_tool",
+                "--disable",
+                "apps",
+                "--disable",
+                "browser_use",
+                "--color",
+                "never",
+                "--output-schema",
+                "/schema.json",
+                "-C",
+                "/work",
+                "-"
+            ]
+        );
+        for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
+            let change = cmd.get_envs().find(|(k, _)| *k == key);
+            assert_eq!(change.map(|(_, value)| value), block.then_some(None));
+        }
+    }
+}
+
+#[test]
+fn codex_stream_extracts_only_completed_messages_and_usage() -> Test {
+    let out = parse_codex(
+        r#"{"type":"thread.started","thread_id":"t"}
+{"type":"turn.started"}
+
+{"type":"item.completed","item":{"id":"0","type":"reasoning","text":"first"}}
+{"type":"item.completed","item":{"id":"1","type":"agent_message","text":"answer"}}
+{"type":"item.completed","item":{"id":"2","type":"reasoning","text":"last"}}
+{"type":"turn.completed","usage":{"input_tokens":73,"cached_input_tokens":61,"output_tokens":12}}"#,
+    )?;
+    assert_eq!(out.text, "answer");
+    assert_eq!(out.usage.input_tokens, 73);
+    assert_eq!(out.usage.cached_tokens, 61);
+    assert_eq!(out.usage.output_tokens, 12);
+    for line in [
+        r#"{"type":"item.completed","item":{"type":"reasoning","text":"hidden"}}"#,
+        r#"{"type":"item.updated","item":{"type":"agent_message","text":"partial"}}"#,
+    ] {
+        assert!(matches!(parse_codex(line), Err(Error::Invalid)));
+    }
+    Ok(())
+}
+
+#[test]
+fn codex_stream_rejects_tools_unknown_items_and_failures() {
+    let answer = r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#;
+    for event in [
+        "item.started",
+        "item.updated",
+        "item.completed",
+        "item.other",
+    ] {
+        for item in [
+            json!({"type":"command_execution"}),
+            json!({"type":"mcp_tool_call"}),
+            json!({"type":"file_change"}),
+            json!({"type":"web_search"}),
+            json!({"type":"computer_call"}),
+            json!({"type":"apply_patch"}),
+            json!({"type":"future_tool"}),
+            json!({"type":"unknown"}),
+            json!({}),
+            json!({"type":"agent_message","tool_calls":[{}]}),
+        ] {
+            let line = json!({"type":event,"item":item});
+            assert!(
+                matches!(
+                    parse_codex(&format!("{answer}\n{line}")),
+                    Err(Error::Blocked)
+                ),
+                "{line}"
+            );
+        }
+    }
+    for event in ["turn.failed", "error"] {
+        let line = json!({"type":event});
+        assert!(matches!(
+            parse_codex(&format!("{answer}\n{line}")),
+            Err(Error::Unavailable)
+        ));
+    }
+    assert!(parse_codex(&format!("{answer}\ninvalid")).is_err());
+}
+
+#[test]
+fn codex_settings_and_model_routes() -> Test {
+    use Backend::*;
+    assert_eq!(json!(CompanionBackend::Codex), "codex");
+    let mut cfg: Settings =
+        serde_json::from_value(json!({"backend":"codex","modelId":"gpt-6.3-astra"}))?;
+    assert_eq!(cfg.backend, Codex);
+    assert_eq!(json!(cfg)["backend"], "codex");
+    for block in [true, false] {
+        cfg.block_api_key_fallback = block;
+        let info = route(&cfg)?;
+        assert_eq!(info["routeKind"], "codex_cli");
+        assert_eq!(info["blockApiKeyFallback"], block);
+        let fields = info.as_object().ok_or(Error::Invalid)?;
+        assert_eq!(fields.len(), 3);
+        assert!(
+            fields
+                .values()
+                .any(|v| v == "走本机 Codex CLI（已忽略用户 config/rules，遵循 Codex 登录态计费）")
+        );
+    }
+    for (preset, (backend, model, effort)) in builtin_model_presets().into_iter().zip([
+        (MuseCode, "muse-ember-1.1", "max"),
+        (MuseCode, "muse-ember-1.0", "max"),
+        (MuseCode, "muse-wonder-1.0", "max"),
+        (MuseCode, "muse-spark-1.3", "max"),
+        (ClaudeCode, "muse/muse-ember-1.1[1m]", "max"),
+        (ClaudeCode, "claude-sonnet-5-5", "max"),
+        (ClaudeCode, "claude-opus-5-5", "max"),
+        (ClaudeCode, "claude-haiku-5-5", "high"),
+        (Codex, "gpt-6.3-astra", "max"),
+        (Codex, "gpt-6.2-astra", "max"),
+        (Codex, "gpt-6.2-sol", "high"),
+    ]) {
+        assert_eq!(
+            (preset.backend, preset.model_id, preset.effort),
+            (backend, model, effort)
+        );
+        assert_eq!(preset.default, model == "muse-ember-1.1");
+        cfg.backend = backend;
+        cfg.model_id = model.into();
+        cfg.effort = effort.into();
+        cfg.validate()?;
+        cfg.backend = if backend == Codex { MuseCode } else { Codex };
+        assert!(matches!(cfg.validate(), Err(Error::Invalid)));
+    }
+    Ok(())
+}
+
 struct MockRunner(Mutex<Vec<String>>);
 impl CompanionRunner for MockRunner {
     fn run(&self, _: &Settings, prompt: &str, _: &AtomicBool) -> Result<Output> {
@@ -721,6 +887,30 @@ fn real_muse_stream_blocks_tools_and_terminal_failures() -> Test {
     Ok(())
 }
 #[test]
+fn strict_schema_uses_typed_enums_and_runtime_read_limit() -> Test {
+    fn check(node: &Value) {
+        match node {
+            Value::Object(obj) => {
+                assert!(!obj.contains_key("maxItems"));
+                if obj.contains_key("enum") {
+                    assert_eq!(node["type"], "string", "{node}");
+                }
+                obj.values().for_each(check);
+            }
+            Value::Array(items) => items.iter().for_each(check),
+            _ => {}
+        }
+    }
+    check(&schema());
+    let good = json!({"type":"Final","verdict":"complete","text":"ok"}).to_string();
+    for (count, verdict) in [(4, "complete"), (5, "insufficient_evidence")] {
+        let need = json!({"type":"NeedRead","requests":vec![json!({"op":"read_message","id":"id1"});count]});
+        let result = analyze(vec![good.clone(), need.to_string()], AnalyzeMode::Verdict)?;
+        assert_eq!(result["verdict"], verdict, "{count} requests");
+    }
+    Ok(())
+}
+#[test]
 fn meta_strict_schema_and_reply_tolerance() -> Test {
     let s = schema();
     let props = s["properties"].as_object().ok_or(Error::Invalid)?;
@@ -1010,7 +1200,7 @@ fn config_load_caps_legacy_supervision_rounds_only() -> Test {
     let mut cfg = Settings::default();
     cfg.save(&dir)?;
     let path = dir.join("companion/config.json");
-    let legacy = r#"{"supervision":{"maxRounds":25}}"#;
+    let legacy = r#"{"effort":"medium","supervision":{"maxRounds":25}}"#;
     std::fs::write(&path, legacy)?;
     let loaded = Settings::load(&dir);
     let saved = std::fs::read_to_string(&path)?;
@@ -1020,7 +1210,9 @@ fn config_load_caps_legacy_supervision_rounds_only() -> Test {
     let save = cfg.save(&dir);
     std::fs::remove_dir_all(dir)?;
 
-    assert_eq!(loaded?.supervision.max_rounds, 20);
+    let loaded = loaded?;
+    assert_eq!(loaded.supervision.max_rounds, 20);
+    assert_eq!(loaded.effort, "medium");
     assert_eq!(saved, legacy);
     assert!(matches!(zero, Err(Error::Invalid)));
     assert!(matches!(save, Err(Error::Invalid)));
@@ -1029,7 +1221,7 @@ fn config_load_caps_legacy_supervision_rounds_only() -> Test {
 #[test]
 fn config_defaults_and_supervision_max_rounds_bounds() -> Test {
     let mut cfg = Settings::default();
-    assert_eq!(cfg.effort, "medium");
+    assert_eq!(cfg.effort, "max");
     assert_eq!(cfg.timeout_secs, 60);
     assert_eq!(cfg.supervision.max_rounds, 5);
     assert!(cfg.validate().is_ok());
@@ -1038,7 +1230,7 @@ fn config_defaults_and_supervision_max_rounds_bounds() -> Test {
             .iter()
             .any(|p| p.backend == Backend::MuseCode
                 && p.model_id == "muse-ember-1.1"
-                && p.effort == "medium"
+                && p.effort == "max"
                 && p.default)
     );
     for invalid in [0, 21] {

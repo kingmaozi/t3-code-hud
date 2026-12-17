@@ -13,6 +13,7 @@ const MAX_SUPERVISION_ROUNDS: u8 = 20;
 pub enum Backend {
     MuseCode,
     ClaudeCode,
+    Codex,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -103,7 +104,7 @@ impl Default for Settings {
             advisor: AdvisorConfig::default(),
             backend: Backend::MuseCode,
             model_id: "muse-ember-1.1".into(),
-            effort: "medium".into(),
+            effort: "max".into(),
             block_api_key_fallback: true,
             enforce_contributor_off: true,
             timeout_secs: 60,
@@ -123,17 +124,20 @@ pub struct Preset {
     pub effort: &'static str,
     pub default: bool,
 }
-pub fn builtin_model_presets() -> [Preset; 8] {
+pub fn builtin_model_presets() -> [Preset; 11] {
     use Backend::*;
     [
-        (MuseCode, "muse-ember-1.1", "medium"),
+        (MuseCode, "muse-ember-1.1", "max"),
         (MuseCode, "muse-ember-1.0", "max"),
-        (MuseCode, "muse-wonder-1.0", "high"),
-        (MuseCode, "muse-spark-1.3", "high"),
+        (MuseCode, "muse-wonder-1.0", "max"),
+        (MuseCode, "muse-spark-1.3", "max"),
         (ClaudeCode, "muse/muse-ember-1.1[1m]", "max"),
-        (ClaudeCode, "claude-sonnet-5-5", "high"),
-        (ClaudeCode, "claude-haiku-5-5", "medium"),
-        (ClaudeCode, "claude-opus-5-5", "high"),
+        (ClaudeCode, "claude-sonnet-5-5", "max"),
+        (ClaudeCode, "claude-opus-5-5", "max"),
+        (ClaudeCode, "claude-haiku-5-5", "high"),
+        (Codex, "gpt-6.3-astra", "max"),
+        (Codex, "gpt-6.2-astra", "max"),
+        (Codex, "gpt-6.2-sol", "high"),
     ]
     .map(|(backend, model_id, effort)| Preset {
         backend,
