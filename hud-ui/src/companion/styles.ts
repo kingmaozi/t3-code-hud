@@ -1,4 +1,5 @@
 // Desktop-only companion styles. Prefix .t3-comp- ; no responsive/mobile layout.
+import { MASCOT_HYBRID_CSS } from "./mascot-styles";
 
 export const COMPANION_CSS: string = [
   `.t3-comp-mascot-host{position:fixed;z-index:9900;width:64px;height:72px;pointer-events:none;-webkit-app-region:no-drag;--t3-comp-bg:var(--hub-bg,#ffffff);--t3-comp-ink:var(--hub-ink,#17171a);--t3-comp-secondary:var(--hub-secondary,#52525b);--t3-comp-border:var(--hub-border,#e4e4e7);--t3-comp-link:#1d4ed8;--t3-comp-shadow:0 18px 44px rgba(15,15,20,.18),0 2px 8px rgba(15,15,20,.08)}`,
@@ -123,4 +124,4 @@ export const COMPANION_CSS: string = [
   `@media (prefers-color-scheme:dark){.t3-comp-autopilot-bar{color:#fbbf24}.t3-comp-sup-toggle.is-on{color:#4ade80}}`,
   `.t3-comp-autopilot-stop{flex:none;border:0;border-radius:999px;padding:4px 10px;background:#dc2626;color:#ffffff;font:700 11px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;white-space:nowrap;cursor:pointer}`,
   `.t3-comp-autopilot-stop:hover{background:#b91c1c}`,
-].join("\n");
+].join("\n") + "\n" + MASCOT_HYBRID_CSS;

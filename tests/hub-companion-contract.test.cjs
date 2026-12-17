@@ -1441,3 +1441,193 @@ test("R2 Item8 missing_items -> waiting_user -> missing_items does not count as 
   eq(ctrl.evaluateAndSchedule({ ...base, verdict: "missing_items" }).scheduled, true);
   eq(escalates, 0); ctrl.dispose();
 });
+
+// ---- Wave 2A: hybrid mascot ----
+test("Wave2A: busy/verifying/running outrank stale complete verdict", async () => {
+  const { hooks } = await mounted();
+  eq(hooks.resolveMascotVisualState({ verdict: "complete", busy: true }), "checking");
+  eq(hooks.resolveMascotVisualState({ verdict: "complete", syncState: "verifying" }), "verifying");
+  eq(hooks.resolveMascotVisualState({ verdict: "complete", syncState: "running" }), "running");
+  eq(hooks.resolveMascotVisualState({ verdict: "complete" }), "complete");
+  eq(hooks.resolveMascotVisualState({ verdict: "missing_items", busy: true }), "checking");
+  eq(hooks.resolveMascotVisualState({ verdict: "waiting_user" }), "waiting_user");
+});
+test("Wave2A: hybrid border geometry, typing/poke/peekaboo states", async () => {
+  const h = await mounted(), { document } = h;
+  const { editorEl } = h.mountComposer();
+  const fireVisible = async () => { for (const fn of h.eventHandlers.visible || []) fn({}); await sleep(30); };
+  await fireVisible();
+  const host = document.getElementById("t3-comp-mascot-host"); ok(host); eq(host.hidden, false);
+  ok(host.classList.contains("t3-comp-skin-muse-3d"));
+  eq(host.style.left, "812px"); eq(host.style.top, "436px");
+  const hybrid = host.querySelector(".t3-comp-hybrid"); ok(hybrid);
+  eq(hybrid.dataset.hybridState, "idle");
+  includes(host.innerHTML, "t3-comp-hybrid-face-svg", "t3-comp-perch-shadow", "t3-comp-upper-stage", "t3-comp-fg-paw");
+  editorEl.value = "hello"; editorEl.dispatch("input", { target: editorEl }); await sleep(10);
+  eq(hybrid.dataset.hybridState, "typing");
+  const btn = host.querySelector(".t3-comp-mascot-btn"); ok(btn);
+  btn.dispatch("click", { target: btn }); await sleep(10);
+  eq(hybrid.dataset.hybridState, "poke");
+  btn.dispatch("click", { target: btn }); btn.dispatch("click", { target: btn }); await sleep(10);
+  eq(hybrid.dataset.hybridState, "peekaboo");
+});
+test("Wave2A: claude-pixel skin zero-regression geometry and hybrid CSS contract", async () => {
+  const h = await mounted(), { document } = h, css = h.styles.join("\n");
+  const museRule = css.match(/\.t3-comp-skin-muse-3d\{([^}]*)\}/)?.[1] ?? "";
+  includes(museRule, "width:80px", "height:74px");
+  const stageRule = css.match(/\.t3-comp-upper-stage\{([^}]*)\}/)?.[1] ?? "";
+  includes(stageRule, "height:64px", "overflow:hidden");
+  const shadowRule = css.match(/\.t3-comp-perch-shadow\{([^}]*)\}/)?.[1] ?? "";
+  includes(shadowRule, "top:61px");
+  includes(css, "prefers-reduced-motion: reduce", ".t3-comp-motion-off .t3-comp-hybrid");
+  excludes(css, "fx-spark", "spark-pop");
+  h.mountComposer();
+  const fireVisible = async () => { for (const fn of h.eventHandlers.visible || []) fn({}); await sleep(30); };
+  await fireVisible();
+  change(h, "Skin", "claude-pixel"); await sleep(50); await fireVisible();
+  const host = document.getElementById("t3-comp-mascot-host"); ok(host);
+  ok(host.classList.contains("t3-comp-skin-claude"));
+  eq(host.style.left, "834px"); eq(host.style.top, "448px");
+  const btn = host.querySelector(".t3-comp-mascot-btn"); ok(btn);
+  includes(btn.innerHTML, "t3-comp-claude-svg");
+  excludes(btn.innerHTML, "t3-comp-hybrid", "<span");
+  const hybridSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/muse-hybrid.ts"), "utf8");
+  includes(hybridSrc, "passive: true", "translate3d(", "45000", "3200", "2400");
+  eq((hybridSrc.match(/\.innerHTML =/g) || []).length, 1);
+  const anchorSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/mascot-anchor.ts"), "utf8");
+  includes(anchorSrc, "rect.right - 88", "rect.top - 64", "rect.right - 66", "rect.top - 52");
+  includes(uiSource, "data:image/webp");
+});
+
+// ---- Wave 2A R2: skin-switch detach + document.hidden cancel-all (red before the fix) ----
+function trackTimerIds() {
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  const pending = new Map(); let seq = 0;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    const id = ++seq;
+    const t = realSet(() => { pending.delete(id); fn(...args); }, ms);
+    pending.set(id, { t, ms });
+    return t;
+  };
+  globalThis.clearTimeout = (t) => {
+    for (const [id, e] of pending) if (e.t === t) pending.delete(id);
+    return realClear(t);
+  };
+  return { pending, restore() { globalThis.setTimeout = realSet; globalThis.clearTimeout = realClear; } };
+}
+function trackDocument(doc) {
+  const reg = new Map();
+  doc.hidden = false;
+  doc.addEventListener = (ev, cb) => { if (!reg.has(ev)) reg.set(ev, new Set()); reg.get(ev).add(cb); };
+  doc.removeEventListener = (ev, cb) => { reg.get(ev)?.delete(cb); };
+  return {
+    count: (ev) => reg.get(ev)?.size || 0,
+    fire: (ev, e = {}) => { for (const cb of [...(reg.get(ev) || [])]) cb(e); },
+  };
+}
+const listenerCount = (el, ev) => el?._listeners?.get(ev)?.size || 0;
+
+test("Wave2A R2: muse-3d -> claude-pixel detaches input/pointermove/visibilitychange and clears typing/poke/gaze timers; claude-pixel input stays silent; back-switch resumes clean idle", async () => {
+  const timers = trackTimerIds();
+  let h;
+  try {
+    h = createHarness();
+    const { document } = h, docTrack = trackDocument(document);
+    const { editorEl } = h.mountComposer();
+    h.instance = await mountPlugin(h);
+    const fireVisible = async () => { for (const fn of h.eventHandlers.visible || []) fn({}); await sleep(30); };
+    await fireVisible();
+    const host = document.getElementById("t3-comp-mascot-host"); ok(host); eq(host.hidden, false);
+    const hybridEl = () => host.querySelector(".t3-comp-hybrid");
+    const hybridBefore = hybridEl(); ok(hybridBefore);
+    eq(listenerCount(editorEl, "input"), 1); eq((h.winListeners.pointermove || []).length, 1); eq(docTrack.count("visibilitychange"), 1);
+    const newByDelay = (before, delays) => [...timers.pending.entries()]
+      .filter(([id, e]) => !before.has(id) && delays.includes(e.ms)).map(([id]) => id);
+    let before = new Set(timers.pending.keys());
+    editorEl.value = "hello"; editorEl.dispatch("input", { target: editorEl });
+    eq(hybridBefore.dataset.hybridState, "typing");
+    const typingIds = newByDelay(before, [2400]); ok(typingIds.length >= 1, "typing 2400ms timer scheduled");
+    before = new Set(timers.pending.keys());
+    for (const fn of [...(h.winListeners.pointermove || [])]) fn({ clientX: 260, clientY: 125 });
+    const gazeIds = newByDelay(before, [0, 1]); ok(gazeIds.length >= 1, "gaze rAF scheduled");
+    before = new Set(timers.pending.keys());
+    const btn = host.querySelector(".t3-comp-mascot-btn"); ok(btn);
+    btn.dispatch("click", { target: btn });
+    eq(hybridBefore.dataset.hybridState, "poke");
+    const pokeIds = newByDelay(before, [1100, 1800]); ok(pokeIds.length >= 1, "poke timer scheduled");
+    await change(h, "Skin", "claude-pixel"); await sleep(30); // flush the void-fired saveSettings -> syncMascot -> setSkin chain
+    eq(listenerCount(editorEl, "input"), 0, "input listener detached on skin switch");
+    eq((h.winListeners.pointermove || []).length, 0, "pointermove listener detached on skin switch");
+    eq(docTrack.count("visibilitychange"), 0, "visibilitychange listener detached on skin switch");
+    for (const id of [...typingIds, ...gazeIds, ...pokeIds]) eq(timers.pending.has(id), false, "hybrid timer/rAF cleared on suspend");
+    eq(hybridBefore.dataset.hybridState, "idle", "transient poke/typing overlay cleared on suspend");
+    ok(host.classList.contains("t3-comp-skin-claude"));
+    // position()/refresh equivalent + input while claude-pixel: silent, no typing, no fresh 2400ms timer.
+    const snap = new Set(timers.pending.keys());
+    editorEl.value = "still typing"; editorEl.dispatch("input", { target: editorEl });
+    await fireVisible();
+    eq(hybridBefore.dataset.hybridState, "idle");
+    eq(newByDelay(snap, [2400]).length, 0, "no typing timer created while claude-pixel");
+    eq(listenerCount(editorEl, "input"), 0); eq(docTrack.count("visibilitychange"), 0);
+    // Back to muse-3d: clean idle, listeners rebind, typing responds again.
+    await change(h, "Skin", "muse-3d"); await fireVisible();
+    const hybrid2 = hybridEl(); ok(hybrid2);
+    eq(hybrid2.dataset.hybridState, "idle", "clean idle after back-switch (no stale poke/typing)");
+    eq(listenerCount(editorEl, "input"), 1); eq((h.winListeners.pointermove || []).length, 1); eq(docTrack.count("visibilitychange"), 1);
+    editorEl.value = "again"; editorEl.dispatch("input", { target: editorEl }); await sleep(10);
+    eq(hybrid2.dataset.hybridState, "typing");
+  } finally {
+    try { h?.instance?.dispose(); } catch { /* detached roots may already be gone */ }
+    timers.restore();
+  }
+});
+
+test("Wave2A R2: document.hidden clears every hybrid timer+rAF synchronously; visible again resumes", async () => {
+  const timers = trackTimerIds();
+  let h, document;
+  try {
+    h = createHarness(); document = h.document;
+    const docTrack = trackDocument(document);
+    const { editorEl } = h.mountComposer();
+    h.instance = await mountPlugin(h);
+    const fireVisible = async () => { for (const fn of h.eventHandlers.visible || []) fn({}); await sleep(30); };
+    await fireVisible();
+    const host = document.getElementById("t3-comp-mascot-host"); ok(host);
+    const hybridEl = host.querySelector(".t3-comp-hybrid"); ok(hybridEl);
+    const newByDelay = (before, delays) => [...timers.pending.entries()]
+      .filter(([id, e]) => !before.has(id) && delays.includes(e.ms)).map(([id]) => id);
+    let before = new Set(timers.pending.keys());
+    editorEl.value = "hello"; editorEl.dispatch("input", { target: editorEl });
+    eq(hybridEl.dataset.hybridState, "typing");
+    const typingIds = newByDelay(before, [2400]); ok(typingIds.length >= 1);
+    before = new Set(timers.pending.keys());
+    for (const fn of [...(h.winListeners.pointermove || [])]) fn({ clientX: 260, clientY: 125 });
+    const gazeIds = newByDelay(before, [0, 1]); ok(gazeIds.length >= 1, "gaze rAF scheduled");
+    before = new Set(timers.pending.keys());
+    const btn = host.querySelector(".t3-comp-mascot-btn"); btn.dispatch("click", { target: btn });
+    eq(hybridEl.dataset.hybridState, "poke");
+    const pokeIds = newByDelay(before, [1100, 1800]); ok(pokeIds.length >= 1);
+    document.hidden = true; docTrack.fire("visibilitychange");
+    for (const id of [...typingIds, ...gazeIds, ...pokeIds]) eq(timers.pending.has(id), false, "timer/rAF cleared on document.hidden");
+    eq(hybridEl.dataset.hybridState, "idle", "transient overlay cleared on document.hidden");
+    document.hidden = false; docTrack.fire("visibilitychange"); await sleep(10);
+    editorEl.value = "back"; editorEl.dispatch("input", { target: editorEl }); await sleep(10);
+    eq(hybridEl.dataset.hybridState, "typing", "typing resumes after visible again");
+  } finally {
+    try { if (document) document.hidden = false; h?.instance?.dispose(); } catch { /* ignore */ }
+    timers.restore();
+  }
+});
+
+test("Wave2A R2 NOTE: claude-pixel poke rAF is cancelled when switching back to muse-3d", async () => {
+  const h = await mounted(), { document } = h;
+  const { editorEl } = h.mountComposer(); void editorEl;
+  const fireVisible = async () => { for (const fn of h.eventHandlers.visible || []) fn({}); await sleep(30); };
+  await fireVisible();
+  await change(h, "Skin", "claude-pixel"); await fireVisible();
+  const host = document.getElementById("t3-comp-mascot-host"); ok(host);
+  const btn = host.querySelector(".t3-comp-mascot-btn"); ok(btn);
+  btn.dispatch("click", { target: btn }); // schedules poke rAF (macrotask)
+  await change(h, "Skin", "muse-3d"); await sleep(30);
+  eq(host.classList.contains("t3-comp-poke"), false, "stale claude poke class must not land after back-switch");
+});

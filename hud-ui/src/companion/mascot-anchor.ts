@@ -3,6 +3,7 @@
 // Claude skin is a classic pixel SVG drawn inline — no network assets.
 
 import type { CompanionSkin, CompanionVerdict } from "./types";
+import { createMascotHybrid, type MascotHybridController } from "./muse-hybrid";
 import museAskUrl from "../../../plugins/t3-hub-companion/assets/muse-ask.png";
 import museCheckingUrl from "../../../plugins/t3-hub-companion/assets/muse-checking.png";
 import museOkUrl from "../../../plugins/t3-hub-companion/assets/muse-ok.png";
@@ -54,15 +55,15 @@ export function resolveMascotVisualState(input: {
   readonly busy?: boolean;
   readonly rewriteReady?: boolean;
 }): MascotVisualState {
+  const s = input.syncState ?? "";
+  if (s === "verifying") return "verifying";
+  if (s === "running") return "running";
+  if (input.busy) return "checking";
   const v = input.verdict;
   if (v === "complete") return "complete";
   if (v === "missing_items") return "missing_items";
   if (v === "waiting_user") return "waiting_user";
   if (v === "insufficient_evidence") return "insufficient_evidence";
-  const s = input.syncState ?? "";
-  if (s === "verifying") return "verifying";
-  if (s === "running") return "running";
-  if (input.busy) return "checking";
   if (input.rewriteReady) return "rewrite";
   if (s === "interrupted") return "blocked";
   return "idle";
@@ -261,7 +262,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   let state: MascotVisualState = opts.initialState ?? "idle";
   let lively = opts.livelyMotion !== false;
   let disposed = false;
-  let rafId = 0;
+  let rafId = 0, pokeRafId = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const host = doc.createElement("div");
@@ -293,35 +294,64 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   host.appendChild(microPillEl);
 
   let prevStateClass = "";
+  let hybrid: MascotHybridController | null = null;
+  let hybridFailed = false;
+  const ensureHybrid = (): void => {
+    if (hybrid || hybridFailed) return;
+    try {
+      hybrid = createMascotHybrid(doc, { livelyMotion: lively, isVisible: () => skin === "muse-3d" && !host.hidden });
+    } catch {
+      hybridFailed = true;
+    }
+  };
+  const cancelClaudePoke = (): void => {
+    if (pokeRafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pokeRafId);
+    pokeRafId = 0;
+    host.classList.remove("t3-comp-poke");
+  };
   const renderVisual = (): void => {
     const warn = isWarningState(state);
     const badge = stateBadge(state);
     host.classList.toggle("t3-comp-lively", lively);
     host.classList.toggle("t3-comp-motion-off", !lively);
     host.classList.toggle("t3-comp-state-warning", warn);
+    host.classList.toggle("t3-comp-skin-claude", skin === "claude-pixel");
+    host.classList.toggle("t3-comp-skin-muse-3d", skin === "muse-3d");
     if (prevStateClass) host.classList.remove(prevStateClass);
     prevStateClass = `t3-comp-state-${state}`;
     host.classList.add(prevStateClass);
-    let visual: string;
     if (skin === "claude-pixel") {
-      visual = renderClaudePixelSvg(state, lively);
+      hybrid?.setSuspended(true);
+      button.innerHTML = renderClaudePixelSvg(state, lively);
     } else {
-      visual = `<img class="t3-comp-avatar" src="${selectMuseAsset(state)}" alt="" draggable="false">`;
+      cancelClaudePoke();
+      ensureHybrid();
+      if (hybrid) {
+        if (hybrid.root.parentElement !== button) {
+          button.innerHTML = "";
+          button.appendChild(hybrid.root);
+        }
+        hybrid.setSuspended(false);
+        hybrid.setLively(lively);
+        hybrid.setBaseState(state);
+      } else {
+        const badgeHtml = badge
+          ? `<span class="t3-comp-mascot-badge${state === "waiting_user" ? " is-ask" : ""}" aria-hidden="true">${badge}</span>`
+          : "";
+        button.innerHTML = `<img class="t3-comp-avatar" src="${selectMuseAsset(state)}" alt="" draggable="false">${badgeHtml}`;
+      }
     }
-    const badgeHtml = badge && skin !== "claude-pixel"
-      ? `<span class="t3-comp-mascot-badge${state === "waiting_user" ? " is-ask" : ""}" aria-hidden="true">${badge}</span>`
-      : "";
-    button.innerHTML = visual + badgeHtml;
   };
 
   const onButtonClick = (): void => {
-    host.classList.remove("t3-comp-poke");
-    // Restart the poke animation on the next frame.
-    const restart = (): void => {
-      if (!disposed) host.classList.add("t3-comp-poke");
-    };
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(restart);
-    else restart();
+    if (skin === "muse-3d" && hybrid) {
+      hybrid.notePoke();
+    } else {
+      cancelClaudePoke();
+      const restart = (): void => { pokeRafId = 0; if (!disposed && skin === "claude-pixel") host.classList.add("t3-comp-poke"); };
+      if (typeof requestAnimationFrame === "function") pokeRafId = requestAnimationFrame(restart);
+      else restart();
+    }
     opts.onClick?.();
   };
   button.addEventListener("click", onButtonClick);
@@ -331,16 +361,34 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     const shell = findMainComposerShell(doc);
     if (!shell || isComposerOccludedByModal(doc)) {
       host.hidden = true;
+      hybrid?.syncVisibility();
       return;
     }
     const rect = rectOf(shell);
     if (!rect) {
       host.hidden = true;
+      hybrid?.syncVisibility();
       return;
     }
     host.hidden = false;
-    host.style.left = `${Math.max(0, rect.right - 66)}px`;
-    host.style.top = `${Math.max(0, rect.top - 52)}px`;
+    if (skin === "muse-3d") {
+      host.style.left = `${Math.max(0, rect.right - 88)}px`;
+      host.style.top = `${Math.max(0, rect.top - 64)}px`;
+    } else {
+      host.style.left = `${Math.max(0, rect.right - 66)}px`;
+      host.style.top = `${Math.max(0, rect.top - 52)}px`;
+    }
+    hybrid?.syncVisibility();
+    if (skin === "muse-3d" && hybrid) {
+      let editorEl: Element | null = null;
+      try {
+        editorEl = shell.querySelector?.('[data-testid="composer-editor"]')
+          ?? shell.querySelector?.("textarea")
+          ?? shell.querySelector?.("input")
+          ?? null;
+      } catch { editorEl = null; }
+      hybrid.attachInputTarget(editorEl);
+    }
   };
 
   const schedule = (): void => {
@@ -401,10 +449,12 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       if (disposed) return;
       skin = next;
       renderVisual();
+      position();
     },
     setLively(next: boolean): void {
       if (disposed) return;
       lively = next;
+      hybrid?.setLively(next);
       renderVisual();
     },
     setMicroPill(pill: MascotMicroPill | null): void {
@@ -427,6 +477,9 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      cancelClaudePoke();
+      hybrid?.dispose();
+      hybrid = null;
       button.removeEventListener("click", onButtonClick);
       microPillEl.removeEventListener("click", onPillClick);
       view?.removeEventListener?.("resize", onViewportChange);

@@ -213,7 +213,7 @@ export async function buildBundle({ entryRel, outRel, packDrawer = false, isRend
     bundle: true,
     format: "iife",
     target: "es2022",
-    loader: { ".png": "dataurl" },
+    loader: { ".png": "dataurl", ".webp": "dataurl" },
     charset: "utf8",
     legalComments: isRenderer ? "inline" : "none",
     minifyWhitespace,
