@@ -378,8 +378,14 @@ impl Service {
                         string(p, "id")?,
                     )?
                 } else {
-                    handoff.db.add_forgotten_rule(scope, string(p, "term")?)?;
-                    handoff.db.revision(scope)?
+                    match (&p["id"], &p["term"]) {
+                        (Value::String(id), Value::Null) => handoff.db.revoke_claim(scope, id)?,
+                        (Value::Null, Value::String(term)) => {
+                            handoff.db.add_forgotten_rule(scope, term)?;
+                            handoff.db.revision(scope)?
+                        }
+                        _ => return Err(Error::Invalid),
+                    }
                 };
                 let mut response = if local {
                     handoff.refresh_brief_for_thread(None)?

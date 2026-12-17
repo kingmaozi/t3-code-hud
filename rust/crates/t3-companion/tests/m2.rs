@@ -524,12 +524,55 @@ fn remote_ledger_evidence_and_memory_denial() -> Test {
             .as_str()
             .is_some_and(|s| !s.contains("HiddenPass987"))
     );
+    p.as_object_mut().ok_or(Error::Invalid)?.remove("id");
     p["term"] = "ship".into();
     assert_eq!(service.dispatch("companion:ledger:forget", &p)["ok"], true);
     assert_eq!(
         service.dispatch("companion:ledger:list", &p)["claims"],
         json!([])
     );
+    drop(service);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn remote_forget_by_id_keeps_evidence_in_memory_only() -> Test {
+    let dir = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("m2-forget-id-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let answer = json!({"type":"Final","verdict":"complete","text":"done","claims":[
+        {"source_message_id":"m1","kind":"goal","polarity":"require","quote":"ship"}
+    ]});
+    let runner = Arc::new(MockRunner(Mutex::new(vec![answer.to_string()])));
+    let service = Service::new(&dir, runner)?;
+    let mut p = json!({
+        "environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t",
+        "projection":{"sequence":1,"threadId":"t","messages":[
+            {"messageId":"m1","role":"user","createdAt":1,"text":"ship"}
+        ]}
+    });
+    assert_eq!(
+        service.dispatch("companion:thread:reportRemoteProjection", &p)["ok"],
+        true
+    );
+    assert_eq!(service.dispatch("companion:analyze", &p)["revision"], 1);
+    p["id"] = service.dispatch("companion:ledger:list", &p)["claims"][0]["id"].clone();
+    assert_eq!(
+        service.dispatch("companion:ledger:forget", &p),
+        json!({"ok":true, "revision":2})
+    );
+    assert_eq!(
+        service.dispatch("companion:ledger:list", &p)["claims"],
+        json!([])
+    );
+    p["messageId"] = json!("m1");
+    assert_eq!(
+        service.dispatch("companion:evidence:read", &p)["messages"][0]["redactedText"],
+        "ship"
+    );
+    assert!(std::fs::read_dir(dir.join("companion"))?.next().is_none());
     drop(service);
     std::fs::remove_dir_all(dir)?;
     Ok(())

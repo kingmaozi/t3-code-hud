@@ -38,6 +38,7 @@ pub fn search_messages_fts(&self, scope: &ScopeKey, query: &str, limit: usize) -
 pub fn read_message_around(&self, scope: &ScopeKey, id: &str, around: usize, mut offset: usize, mut max_bytes: usize) -> Result<Vec<Message>>
 pub fn revision(&self, scope: &ScopeKey) -> Result<i64>
 pub fn claims(&self, scope: &ScopeKey) -> Result<Vec<Claim>>
+pub fn revoke_claim(&mut self, scope: &ScopeKey, id: &str) -> Result<i64>
 pub fn append_ledger_delta_cas(&mut self, scope: &ScopeKey, base_revision: i64, ops: &[Claim]) -> Result<i64>
 pub fn confirm_claim_cas(&mut self, scope: &ScopeKey, base_revision: i64, id: &str) -> Result<i64>
 pub fn pending_summaries(&self, scope: &ScopeKey, level: u32) -> Result<Vec<SummaryNode>>
@@ -118,7 +119,7 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:cancel` | S | `{cancelled:true}`，同作用域在途和排队调用失效 |
 | `companion:ledger:list` | S | `{revision:number,claims:Claim[]}` |
 | `companion:ledger:confirm` | S + `{baseRevision:number,id:string}` | 本地 `{revision,brief,markdown}`，远端 `{revision}`。仅用户明确确认后调用，冲突时重拉。本地立即同步已确认规则和漏项，移除被替代的旧条目 |
-| `companion:ledger:forget` | S + `{term:string}` | 本地 `{revision,brief,markdown}`，远端 `{revision}`。按词遗忘并撤销关联证据，同步清理本地交接本中的关联台账条目 |
+| `companion:ledger:forget` | S + `{id:string}` 或 `{term:string}`，二选一，`null` 视为未传 | 本地同步刷新交接本并返回 `{revision,brief,markdown}`，远端仅在内存中处理并返回 `{revision}`。`id` 仅撤销指定条目和通过 `evidence_ids` 依赖它的派生项，保留源消息和同消息的独立条目，不添加遗忘规则。`term` 按词遗忘匹配消息、撤销关联证据并持续过滤后续匹配消息。参数冲突、缺失、类型错误或 ID 不存在、已撤销均返回 `INVALID_PARAMS` |
 | `companion:evidence:read` | S + `{messageId,around?:number,offset?:number}` 或 S + `{nodeId}` | `{messages:Message[],truncated:boolean}`，around 上限 5，offset 按 UTF-8 字节计 |
 | `companion:redaction:stats` | S | `{messages:number,blocked:number}`，当前镜像消息数和阻断版本数 |
 | `companion:supervise:start` | S | `{supervising:true,maxRounds,l2AutoSendExperimental}` |

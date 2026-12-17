@@ -919,6 +919,121 @@ fn advisor_parse_rejects_empty_and_whitespace_json_strings() -> Result<()> {
 }
 
 #[test]
+fn revoke_claim_follows_only_evidence_dependencies_in_scope() -> Result<()> {
+    let mut db = Store::in_memory(Config::default())?;
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    let other = ScopeKey::new("local", "p", "w", "other")?;
+    for s in [&scope, &other] {
+        db.upsert_redacted_message(s, &Incoming::human("m", 1, "a b c d"))?;
+        let msg = db.message(s, "m")?.ok_or(Error::Invalid)?;
+        let anchor = |id| Claim::anchor(s, &msg, id, Kind::Goal, Polarity::Require, id);
+        let mut b = anchor("b")?;
+        b.evidence_ids.push("a".into());
+        let mut c = anchor("c")?;
+        c.evidence_ids.push("b".into());
+        db.append_ledger_delta_cas(s, 0, &[anchor("a")?, b, c, anchor("d")?])?;
+    }
+    assert_eq!(db.revoke_claim(&scope, "a")?, 2);
+    let remaining = db.claims(&scope)?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "d");
+    assert_eq!(db.revision(&other)?, 1);
+    assert_eq!(db.claims(&other)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn forget_by_id_preserves_confirmed_sibling_and_future_messages() -> Result<()> {
+    let f = Fixture::new("forget-id")?;
+    let s = f.service("exit 9")?;
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    let dir = f.dir()?;
+    fs::create_dir(&dir)?;
+    let mut db = Store::open(&dir.join("companion.sqlite"), Config::default())?;
+    let key = project_brief_key("p")?;
+    let rule = "不要删除原始订单";
+    let preference = "报表要清爽";
+    db.upsert_redacted_message(
+        &scope,
+        &Incoming::human("m1", 1, "不要删除原始订单，报表要清爽"),
+    )?;
+    let msg = db.message(&scope, "m1")?.ok_or(Error::Invalid)?;
+    let first = Claim::anchor(
+        &scope,
+        &msg,
+        "keep",
+        Kind::Prohibition,
+        Polarity::Forbid,
+        rule,
+    )?;
+    let second = Claim::anchor(
+        &scope,
+        &msg,
+        "style",
+        Kind::Goal,
+        Polarity::Require,
+        preference,
+    )?;
+    let rev = db.append_ledger_delta_cas(&scope, 0, &[first, second])?;
+    let mut confirm = f.params();
+    confirm["baseRevision"] = json!(rev);
+    confirm["id"] = json!("keep");
+    assert_eq!(
+        s.dispatch("companion:ledger:confirm", &confirm)["revision"],
+        rev + 1
+    );
+    assert_eq!(load_brief(&f.0, &key)?.confirmed_rules[0].text, rule);
+
+    let mut p = f.params();
+    p["id"] = json!("style");
+    let v = s.dispatch("companion:ledger:forget", &p);
+    assert_eq!(v["revision"], rev + 2, "{v}");
+    let claims = db.claims(&scope)?;
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].id, "keep");
+    assert_eq!(claims[0].status, ClaimStatus::Confirmed);
+    assert_eq!(v["brief"]["confirmedRules"][0]["text"], rule);
+    assert!(v["markdown"].as_str().is_some_and(|m| m.contains(rule)));
+    assert_eq!(load_brief(&f.0, &key)?.confirmed_rules[0].text, rule);
+    assert!(db.message(&scope, "m1")?.is_some());
+    db.upsert_redacted_message(&scope, &Incoming::human("m2", 2, "新版报表要清爽"))?;
+    assert!(db.message(&scope, "m2")?.is_some());
+
+    for args in [
+        json!({"id":"style"}),
+        json!({"id":"missing"}),
+        json!({"id":"bad id"}),
+        json!({"id":"keep","term":preference}),
+        json!({"id":false,"term":preference}),
+        json!({"id":"keep","term":42}),
+        json!({"id":42}),
+        json!({"term":[]}),
+        json!({"id":null,"term":null}),
+        json!({}),
+    ] {
+        let mut p = f.params();
+        p.as_object_mut()
+            .ok_or(Error::Invalid)?
+            .extend(args.as_object().ok_or(Error::Invalid)?.clone());
+        assert_eq!(
+            s.dispatch("companion:ledger:forget", &p)["code"],
+            "INVALID_PARAMS",
+            "{args}"
+        );
+    }
+    assert_eq!(db.revision(&scope)?, rev + 2);
+    assert!(db.message(&scope, "m2")?.is_some());
+    p["id"] = json!("keep");
+    p["term"] = Value::Null;
+    assert_eq!(
+        s.dispatch("companion:ledger:forget", &p)["revision"],
+        rev + 3
+    );
+    assert!(load_brief(&f.0, &key)?.confirmed_rules.is_empty());
+    Ok(())
+}
+
+#[test]
 fn confirm_replaces_and_forget_removes_brief_rule_immediately() -> Result<()> {
     let f = Fixture::new("ledger-live")?;
     let s = f.service("exit 9")?;
@@ -952,6 +1067,7 @@ fn confirm_replaces_and_forget_removes_brief_rule_immediately() -> Result<()> {
             "REVISION_CONFLICT"
         );
     }
+    p.as_object_mut().ok_or(Error::Invalid)?.remove("id");
     p["term"] = json!("新目标");
     let v = s.dispatch("companion:ledger:forget", &p);
     assert_eq!(v["ok"], true);

@@ -103,6 +103,25 @@ impl Store {
             .filter(|c| c.expires_at_ms.is_none_or(|t| t > now))
             .collect())
     }
+    /// Revoke one claim and its dependents without forgetting the source message.
+    pub fn revoke_claim(&mut self, scope: &ScopeKey, id: &str) -> Result<i64> {
+        if !valid_id(id) {
+            return Err(Error::Invalid);
+        }
+        let key = scope.canonical()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let all = active(&tx, &key)?;
+        if !all.iter().any(|c| c.id == id) {
+            return Err(Error::Invalid);
+        }
+        let rev = current(&tx, &key)? + 1;
+        let removed = revoke(&tx, &key, rev, &all, HashSet::from([id.to_owned()]))?;
+        record(&tx, &key, rev, json!({"revoke": removed}))?;
+        tx.commit()?;
+        Ok(rev)
+    }
     /// Proposals never grant authority. Only the host's explicit user action may confirm.
     pub fn append_ledger_delta_cas(
         &mut self,
