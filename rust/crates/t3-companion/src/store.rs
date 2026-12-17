@@ -23,20 +23,47 @@ pub(crate) fn valid_id(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:%/@+".contains(&b))
 }
+pub(crate) const MAPPED_ID_PREFIX: &str = "cid_";
+pub(crate) fn normalize_message_id(
+    key: &str,
+    vault: &SessionVault,
+    raw_id: &str,
+) -> Result<String> {
+    if raw_id.trim().is_empty() {
+        return Err(Error::Invalid);
+    }
+    if !raw_id.starts_with(MAPPED_ID_PREFIX) && valid_id(raw_id) && !vault.sensitive_id(raw_id) {
+        return Ok(raw_id.to_owned());
+    }
+    Ok(format!(
+        "{MAPPED_ID_PREFIX}{}",
+        &scope_digest(key, raw_id)[..32]
+    ))
+}
+fn callback_actor(role: &str) -> Actor {
+    if role == "assistant" {
+        Actor::MainAssistant
+    } else {
+        Actor::SubagentCallback
+    }
+}
 const COLUMNS: &str = "m.seq,m.message_id,m.version,m.content_hash,m.role,m.actor,m.streaming_state,m.created_at_ms,m.redacted_text,m.attachments_meta_json";
 fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+    let role: String = row.get(4)?;
     Ok(Message {
         seq: row.get(0)?,
         message_id: row.get(1)?,
         version: row.get(2)?,
         content_hash: row.get(3)?,
-        role: row.get(4)?,
         actor: match row.get::<_, String>(5)?.as_str() {
             "Human" => Actor::Human,
-            "AgentCallback" => Actor::AgentCallback,
+            "MainAssistant" => Actor::MainAssistant,
+            "SubagentCallback" => Actor::SubagentCallback,
+            "AgentCallback" => callback_actor(&role),
             "CompanionAuto" => Actor::CompanionAuto,
             _ => Actor::System,
         },
+        role,
         streaming: row.get(6)?,
         created_at_ms: row.get(7)?,
         redacted_text: row.get(8)?,
@@ -60,7 +87,7 @@ fn forgotten(db: &Connection, key: &str, text: &str) -> Result<bool> {
 }
 // A session HMAC cannot serve as a persistent blacklist key. For masked rules
 // compare scope-bound fingerprints in memory, never bind original strings to SQLite.
-fn rule_digest(key: &str, raw: &str) -> String {
+fn scope_digest(key: &str, raw: &str) -> String {
     sha256_hex(format!("{key}\0{raw}").as_bytes())
 }
 fn forgotten_raw(db: &Connection, key: &str, raw: &str) -> Result<bool> {
@@ -74,7 +101,7 @@ fn forgotten_raw(db: &Connection, key: &str, raw: &str) -> Result<bool> {
                 break;
             };
             if let Some(word) = raw.get(start..end)
-                && rule_digest(key, word) == digest
+                && scope_digest(key, word) == digest
             {
                 return Ok(true);
             }
@@ -130,6 +157,10 @@ impl Store {
         db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-64000;")?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("schema.sql"))?;
+        if tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 2 {
+            // Reclassify legacy callbacks from the original projection on the next sync.
+            tx.execute_batch("DELETE FROM sync_cursors; PRAGMA user_version=2;")?;
+        }
         tx.commit()?;
         Ok(Self {
             db,
@@ -156,7 +187,8 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = Self::apply_message(&tx, vault, &key, input);
+        let id = normalize_message_id(&key, vault, &input.message_id)?;
+        let result = Self::apply_message(&tx, vault, &key, &id, input);
         if result.is_ok() || matches!(result, Err(Error::Blocked)) {
             tx.commit()?;
         }
@@ -166,11 +198,11 @@ impl Store {
         tx: &Connection,
         vault: &mut SessionVault,
         key: &str,
+        id: &str,
         input: &Incoming,
     ) -> Result<bool> {
-        let id = &input.message_id;
-        if !valid_id(id)
-            || input.version < 0
+        // Both entry points supply the internal ID. A raw cid_ must be mapped exactly once.
+        if input.version < 0
             || (!input.deleted
                 && (input.created_at_ms <= 0
                     || !matches!(
@@ -182,9 +214,11 @@ impl Store {
             return Err(Error::Invalid);
         }
 
-        if vault.sensitive_id(id) {
-            return Err(Error::Invalid);
-        }
+        let actor = if input.actor == Actor::AgentCallback {
+            callback_actor(&input.role)
+        } else {
+            input.actor
+        };
         let clean = (|| -> Result<(String, String)> {
             if input.deleted {
                 return Ok((String::new(), "[]".into()));
@@ -204,14 +238,15 @@ impl Store {
             Ok((text, serde_json::to_string(&meta)?))
         })();
 
-        let prior: Option<(i64, bool)> = tx
+        let prior: Option<(i64, bool, bool)> = tx
             .query_row(
-                "SELECT version,deleted FROM companion_messages WHERE scope_key=? AND message_id=?",
+                "SELECT version, deleted, actor='AgentCallback' FROM companion_messages
+                 WHERE scope_key=? AND message_id=?",
                 params![key, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if prior.is_some_and(|(v, d)| v > input.version || (d && v == input.version)) {
+        if prior.is_some_and(|(v, d, _)| v > input.version || (d && v == input.version)) {
             return Ok(false);
         }
         let (text, meta) = match clean {
@@ -239,7 +274,9 @@ impl Store {
             if !deleted
                 && prev.version == input.version
                 && prev.content_hash == hash
-                && prev.actor == input.actor
+                && prev.actor == actor
+                // Decoding upgrades the in-memory actor, but SQL filters need the new stored value.
+                && !matches!(prior, Some((_, _, true)))
                 && prev.streaming == input.streaming
                 && prev.attachments_meta_json == meta
                 && prev.role == input.role
@@ -251,7 +288,7 @@ impl Store {
         }
         tx.execute("INSERT INTO companion_messages(scope_key,message_id,version,content_hash,role,actor,streaming_state,created_at_ms,redacted_text,attachments_meta_json,deleted)
           VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_key,message_id) DO UPDATE SET version=excluded.version,content_hash=excluded.content_hash,role=excluded.role,actor=excluded.actor,streaming_state=excluded.streaming_state,created_at_ms=excluded.created_at_ms,redacted_text=excluded.redacted_text,attachments_meta_json=excluded.attachments_meta_json,deleted=excluded.deleted",
-          params![key,id,input.version,if deleted{""}else{&hash},if deleted{"system"}else{&input.role},format!("{:?}",input.actor),input.streaming&&!deleted,input.created_at_ms,if deleted{""}else{&text},if deleted{"[]"}else{&meta},deleted])?;
+          params![key,id,input.version,if deleted{""}else{&hash},if deleted{"system"}else{&input.role},format!("{actor:?}"),input.streaming&&!deleted,input.created_at_ms,if deleted{""}else{&text},if deleted{"[]"}else{&meta},deleted])?;
         if !deleted {
             // A late assistant reply extends the final completed turn.
             if prior.is_none() && input.actor != Actor::Human {
@@ -271,10 +308,12 @@ impl Store {
         Ok(true)
     }
     pub fn revoke_by_source_message(&mut self, scope: &ScopeKey, id: &str) -> Result<()> {
+        let key = scope.canonical()?;
+        let id = normalize_message_id(&key, self.session(scope)?, id)?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        remove(&tx, &scope.canonical()?, id)?;
+        remove(&tx, &key, &id)?;
         tx.commit()?;
         Ok(())
     }
@@ -283,7 +322,7 @@ impl Store {
         if term.trim().is_empty() {
             return Err(Error::Invalid);
         }
-        let digest = rule_digest(&key, term);
+        let digest = scope_digest(&key, term);
         let masked = self.session(scope)?.clean(term)?;
         let raw_len = if masked == term { 0 } else { term.len() as i64 };
         let term = masked;

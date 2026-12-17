@@ -77,6 +77,23 @@ fn local_completed_before_analysis() -> Result<()> {
     let sample = ["sk", "-synthetic", "1010101010"].concat();
     fs::write(plans.join("t.json"),json!({"threadId":"t","projectRoot":root,"title":sample,"steps":[{"text":"first","status":"completed"},{"text":"last","status":"pending"}]}).to_string())?;
     let state = service.dispatch("companion:thread:state", &p);
+    assert_eq!(state["ctoMode"], "milestone");
+    assert_eq!(state["lastMessageAtMs"], 1);
+    p["ctoMode"] = json!("explore");
+    assert_eq!(
+        service.dispatch("companion:brief:setMode", &p)["brief"]["ctoMode"],
+        "explore"
+    );
+    let reopened = Service::new(&dir.0, Arc::new(Final))?;
+    assert_eq!(
+        reopened.dispatch("companion:thread:state", &p)["ctoMode"],
+        "explore"
+    );
+    p["ctoMode"] = json!("invalid");
+    assert_eq!(
+        service.dispatch("companion:brief:setMode", &p)["code"],
+        "INVALID_PARAMS"
+    );
     let summary = &state["workspaceSummary"];
     assert_eq!(summary["planCompleted"], 1, "{state}");
     assert_eq!(summary["planTotal"], 2);
@@ -123,8 +140,28 @@ fn remote_completed_before_analysis() -> Result<()> {
         dir.0.join("README.md"),
         ["PROD", "_ROOT_", "PASSWORD", "=synthetic"].concat(),
     )?;
+    p["mode"] = json!("director");
+    assert_eq!(
+        service.dispatch("companion:analyze", &p)["code"],
+        "COMPANION_UNAVAILABLE"
+    );
+    p["text"] = json!("进展如何");
+    assert_eq!(
+        service.dispatch("companion:analyze", &p)["analysis"]["decision_kind"],
+        "ready_to_close"
+    );
+    assert_eq!(
+        service.dispatch("companion:brief:setMode", &p)["code"],
+        "INVALID_PARAMS"
+    );
     let action = "companion:thread:reportRemoteProjection";
     check_before_analysis(&service, action, &p);
+    assert_eq!(service.dispatch("companion:analyze", &p)["ok"], true);
+    let state = service.dispatch("companion:thread:state", &p);
+    assert_eq!(state.get("ctoMode"), Some(&Value::Null));
+    assert_eq!(state["lastMessageAtMs"], 1);
+    assert_eq!(state["analyzedThrough"], 0);
+    p["text"] = json!("  ");
     assert_eq!(
         service.dispatch("companion:analyze", &p)["analysis"]["verdict"],
         "complete"
@@ -176,6 +213,65 @@ fn socket_is_private_in_traversable_directory() -> Result<()> {
     assert_eq!(
         socket.symlink_metadata()?.permissions().mode() & 0o7777,
         0o600
+    );
+    Ok(())
+}
+
+#[test]
+fn running_director_uses_local_brief_and_preserves_turn_end_review() -> Result<()> {
+    struct Director;
+    impl CompanionRunner for Director {
+        fn run(&self, _: &Settings, prompt: &str, _: &AtomicBool) -> Result<Output> {
+            let data: Value =
+                serde_json::from_str(prompt.rsplit_once("证据=").ok_or(Error::Invalid)?.1)?;
+            assert_eq!(data["mode"], "director");
+            assert_eq!(data["projectBrief"]["ctoMode"], "explore");
+            assert_eq!(
+                data["projectBrief"]["confirmedRules"][0]["text"],
+                "keep desktop"
+            );
+            assert_eq!(data["liveStreamingPreview"], "checking");
+            assert!(prompt.contains("大白话") && prompt.contains("验收门禁命令"));
+            Ok(Output {
+                text:json!({"type":"Final","verdict":"complete","text":"正在检查","refs":["m"],
+                    "claims":[{"source_message_id":"m","kind":"goal","polarity":"require","quote":"ship"}]}).to_string(),
+                usage:Usage::default(),
+            })
+        }
+    }
+    let dir = Fixture::new("director")?;
+    let path = dir.0.join("source.sqlite");
+    let src = rusqlite::Connection::open(&path)?;
+    src.execute_batch(r#"CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
+        INSERT INTO orchestration_events VALUES('thread','t',4);
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at INTEGER) STRICT;
+        INSERT INTO orchestration_v2_projection_messages VALUES
+        ('t','m','user','{"text":"ship"}',2),
+        ('t','draft','assistant','{"text":"checking","streaming":true}',3),
+        ('t','gone','user','{"deleted":true}',4);
+        CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT,status TEXT) STRICT;
+        INSERT INTO orchestration_v2_projection_runs VALUES('t','running');
+        CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT,status TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,status TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT,status TEXT) STRICT;"#)?;
+    let service = Service::new(&dir.0, Arc::new(Director))?;
+    let mut p = json!({"environmentId":"local","projectId":"p","worktreeId":"w","threadId":"sibling","statePath":path,"ctoMode":"explore","text":"keep desktop"});
+    assert_eq!(service.dispatch("companion:brief:promote", &p)["ok"], true);
+    assert_eq!(service.dispatch("companion:brief:setMode", &p)["ok"], true);
+    p["threadId"] = json!("t");
+    p["text"] = json!("现在在干嘛");
+    p["mode"] = json!("director");
+    let result = service.dispatch("companion:analyze", &p);
+    assert_eq!(result["revision"], 1, "{result}");
+    let state = service.dispatch("companion:thread:state", &p);
+    assert_eq!(state["sync"]["state"], "running");
+    assert_eq!(state["analyzedThrough"], 0);
+    assert_eq!(state["lastMessageAtMs"], 2);
+    assert_eq!(state["ctoMode"], "explore");
+    p["projectId"] = json!("other");
+    assert_eq!(
+        service.dispatch("companion:brief:get", &p)["brief"]["ctoMode"],
+        "milestone"
     );
     Ok(())
 }

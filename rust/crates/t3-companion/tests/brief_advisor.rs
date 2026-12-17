@@ -313,6 +313,11 @@ echo '{}'"#,json!({"plan":format!("{}{}",sample(),"长".repeat(1700)),"driftDete
         assert!(!v.to_string().contains(&sample()));
     }
     let prompt = fs::read_to_string(f.0.join("captured"))?;
+    assert!(
+        prompt.contains("oversized_dirty_files")
+            && prompt.contains("大白话")
+            && prompt.contains("验收")
+    );
     assert!(!prompt.contains(&sample()) && prompt.contains("{{API_KEY_"));
     let brief = load_brief(&f.0, &project_brief_key("p")?)?;
     assert_eq!(brief.advisor_notes.len(), 3);

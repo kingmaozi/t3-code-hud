@@ -46,6 +46,36 @@ pub struct WorkspaceContext {
     pub auto_diffs: Map<String, Value>,
     pub plan: Option<PlanSnapshot>,
     pub sibling_threads: Vec<SiblingThread>,
+    pub live_activity: Option<LiveActivity>,
+    pub bloat_signals: BloatSignals,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveActivity {
+    pub active_run_status: Option<String>,
+    pub subagents: Vec<LiveSubagent>,
+    pub recent_items: Vec<LiveTurnItem>,
+}
+#[derive(Serialize)]
+pub struct LiveSubagent {
+    pub title: String,
+    pub status: String,
+    pub provider: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveTurnItem {
+    pub item_type: String,
+    pub status: String,
+    pub label: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BloatSignals {
+    pub oversized_dirty_files: Vec<(String, usize)>,
+    pub diff_churn_lines: usize,
+    pub wiki_docs: Vec<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -134,36 +164,91 @@ impl<'a> Workspace<'a> {
         }
         Ok(tree)
     }
-    pub(crate) fn brief_snapshot(&self) -> Result<crate::brief::BriefWorkspaceSnapshot> {
+    pub(crate) fn brief_snapshot(
+        &self,
+    ) -> Result<(crate::brief::BriefWorkspaceSnapshot, Vec<String>)> {
         let mut git = git_status(&self.guard).unwrap_or_default();
         git.read_log(&self.guard);
         let plan = self.plan();
-        Ok(crate::brief::BriefWorkspaceSnapshot {
-            branch: git.snapshot.branch,
-            head_short: git.snapshot.head_short,
-            dirty_files: git.dirty,
-            recent_commits: git.snapshot.recent_commits,
-            tree: self.tree()?,
-            plan_completed: plan.as_ref().map_or(0, |p| p.completed),
-            plan_total: plan.as_ref().map_or(0, |p| p.total),
-            plan_steps: plan
-                .as_ref()
-                .map(|p| {
-                    p.steps
-                        .iter()
-                        .map(|s| format!("[{}] {}", s.status, s.text))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            plan_title: plan.map(|p| p.title),
-            sibling_threads: self.siblings().unwrap_or_default().len(),
-        })
+        Ok((
+            crate::brief::BriefWorkspaceSnapshot {
+                branch: git.snapshot.branch,
+                head_short: git.snapshot.head_short,
+                dirty_files: git.dirty,
+                recent_commits: git.snapshot.recent_commits,
+                tree: self.tree()?,
+                plan_completed: plan.as_ref().map_or(0, |p| p.completed),
+                plan_total: plan.as_ref().map_or(0, |p| p.total),
+                plan_steps: plan
+                    .as_ref()
+                    .map(|p| {
+                        p.steps
+                            .iter()
+                            .map(|s| format!("[{}] {}", s.status, s.text))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                plan_title: plan.map(|p| p.title),
+                sibling_threads: self.siblings().unwrap_or_default().len(),
+            },
+            git.snapshot.status,
+        ))
+    }
+    pub(crate) fn oversized_dirty_files(&self, status: &[String]) -> Vec<(String, usize)> {
+        status
+            .iter()
+            .filter_map(|entry| {
+                let (_, path) = entry.split_once(' ')?;
+                let lines = file_text(&self.guard, path).ok()?.lines().count();
+                (lines > 500).then(|| (path.to_owned(), lines))
+            })
+            .take(8)
+            .collect()
     }
     pub fn context(&self) -> Result<WorkspaceContext> {
         let tree = self.tree()?;
         let mut auto_diffs = Map::new();
         let git = git_status(&self.guard).map(|g| g.details(&self.guard, &mut auto_diffs));
+        let oversized_dirty_files = git
+            .as_ref()
+            .map(|g| self.oversized_dirty_files(&g.status))
+            .unwrap_or_default();
+        let diff_churn_lines = auto_diffs
+            .values()
+            .filter_map(Value::as_str)
+            .map(|patch| {
+                // Inside a hunk, even "+++ " can be an actual added line.
+                let mut in_hunk = false;
+                patch
+                    .lines()
+                    .filter(|line| {
+                        if line.starts_with("diff --git ") {
+                            in_hunk = false;
+                        } else if line.starts_with("@@ ") {
+                            in_hunk = true;
+                        }
+                        in_hunk && line.starts_with(['+', '-'])
+                    })
+                    .count()
+            })
+            .sum();
+        let wiki_docs = list(&self.guard, "docs/architecture-wiki", 12)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|path| {
+                path.rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .collect();
         Ok(WorkspaceContext {
+            live_activity: self.live_activity(),
+            bloat_signals: BloatSignals {
+                oversized_dirty_files,
+                diff_churn_lines,
+                wiki_docs,
+            },
             tree,
             docs: docs(&self.guard),
             git,
@@ -190,13 +275,16 @@ impl<'a> Workspace<'a> {
                 continue;
             };
             let same_thread = v["threadId"] == self.scope.thread_id;
+            if !same_thread {
+                continue;
+            }
             if !v["steps"].is_array()
                 || v.get("environmentId").is_some_and(|id| id != "local")
                 || v.get("projectId")
                     .is_some_and(|id| id != &self.scope.project_id)
                 || match v["projectRoot"].as_str() {
                     Some(root) if !root.is_empty() => Path::new(root) != self.root(),
-                    _ => !same_thread,
+                    _ => false,
                 }
             {
                 continue;
@@ -207,7 +295,7 @@ impl<'a> Workspace<'a> {
                 .and_then(t3_memory::time::parse_iso_to_epoch_ms)
                 .or_else(|| v["updatedAt"].as_i64())
                 .unwrap_or_default();
-            let key = (same_thread, updated, name);
+            let key = (updated, name);
             if best.as_ref().is_none_or(|(old, _)| key > *old) {
                 best = Some((key, v));
             }
@@ -237,6 +325,60 @@ impl<'a> Workspace<'a> {
                 })
                 .collect(),
         })
+    }
+    fn live_activity(&self) -> Option<LiveActivity> {
+        let db = t3_telemetry::store::open_readonly_sqlite(self.state).ok()??;
+        let thread = &self.scope.thread_id;
+        let active_run_status = latest_run_order(&db).ok().flatten().and_then(|order| {
+            let sql = format!(
+                "SELECT status FROM orchestration_v2_projection_runs
+                 WHERE thread_id=? ORDER BY {order} LIMIT 1"
+            );
+            indexed_rows(&db, thread, &sql, |r| r.get(0)).pop()
+        });
+        let subagents = indexed_rows(
+            &db,
+            thread,
+            "SELECT status, provider, CASE WHEN json_valid(payload_json) THEN
+               CASE WHEN json_type(payload_json,'$.title')='text'
+               THEN substr(json_extract(payload_json,'$.title'),1,160) END END
+             FROM orchestration_v2_projection_subagents WHERE thread_id=?
+             ORDER BY started_at DESC, subagent_id DESC LIMIT 8",
+            |r| {
+                Ok(LiveSubagent {
+                    title: clip(&r.get::<_, Option<String>>(2)?.unwrap_or_default(), 160).into(),
+                    status: r.get(0)?,
+                    provider: r.get(1)?,
+                })
+            },
+        );
+        // Extract only string labels. Never fetch work output or a full payload into Rust.
+        let recent_items = indexed_rows(
+            &db,
+            thread,
+            "SELECT type, status, CASE WHEN json_valid(payload_json) THEN substr(
+               CASE WHEN json_type(payload_json,'$.title')='text' THEN json_extract(payload_json,'$.title')
+                    WHEN json_type(payload_json,'$.toolName')='text' THEN json_extract(payload_json,'$.toolName')
+                    WHEN json_type(payload_json,'$.summary')='text' THEN json_extract(payload_json,'$.summary')
+                    WHEN json_type(payload_json,'$.command')='text' THEN json_extract(payload_json,'$.command')
+               END,1,120) END
+             FROM orchestration_v2_projection_turn_items WHERE thread_id=?
+             ORDER BY ordinal DESC, turn_item_id DESC LIMIT 10",
+            |r| {
+                let label = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                Ok(LiveTurnItem {
+                    item_type: r.get(0)?,
+                    status: r.get(1)?,
+                    label: clip(label.lines().next().unwrap_or_default(), 120).into(),
+                })
+            },
+        );
+        (active_run_status.is_some() || !subagents.is_empty() || !recent_items.is_empty())
+            .then_some(LiveActivity {
+                active_run_status,
+                subagents,
+                recent_items,
+            })
     }
     fn siblings(&self) -> Result<Vec<SiblingThread>> {
         let db =
@@ -331,6 +473,25 @@ impl<'a> Workspace<'a> {
             total_human_turns: usize::try_from(total_human_turns).map_err(|_| Error::Invalid)?,
         })
     }
+}
+
+// An older projection may lack a column or a thread index. Skip that source
+// independently instead of scanning a potentially very large host table.
+fn indexed_rows<T>(
+    db: &rusqlite::Connection,
+    thread: &str,
+    sql: &str,
+    decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Vec<T> {
+    let plan = db.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [thread], |r| {
+        r.get::<_, String>(3)
+    });
+    if !plan.is_ok_and(|detail| detail.starts_with("SEARCH ")) {
+        return vec![];
+    }
+    db.prepare(sql)
+        .and_then(|mut stmt| stmt.query_map([thread], decode)?.collect())
+        .unwrap_or_default()
 }
 
 pub fn is_denied_rel_path(path: &str) -> bool {

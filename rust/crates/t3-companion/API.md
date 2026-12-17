@@ -1,4 +1,4 @@
-# t3-companion · M7 接口
+# t3-companion · M9A 接口
 
 从 crate 根导入类型。下文的 `Result<T>` 是 `std::result::Result<T, t3_companion::Error>`，`Path` 来自 `std::path`，`Value` 来自 `serde_json`。生命周期观察器位于 `t3_companion::sync::Lifecycle`。
 
@@ -6,6 +6,8 @@
 
 - 宿主验证项目路径、slug、环境、工作树、线程和用户操作。按项目打开 Store，按四维 ScopeKey 分隔数据和 SessionVault。仅环境 ID 为 `local` 时允许读本机投影。不要把模型提供的 actor、路径或 scope 作为身份依据。
 - `Incoming` 只供可信宿主写入。正文与附件文件名会先通过脱敏。直接写入如返回 `Error::Blocked`，或同步报告的 `blocked > 0`，必须跳过本轮外发。内存中的原值和随机 HMAC 密钥随会话对象销毁，不可依赖跨进程还原。L2 项目微索引、项目检索结果和外部 diff 均须先经过当前会话的 redact 再拼入提示。
+- 写入和撤销使用宿主原始消息 ID。空白 ID 无效，超过 512 字节、字符不合规、命中敏感规则或以 `cid_` 开头时，内部 ID 为 `cid_` 加 SHA-256 前 32 个十六进制字符。摘要输入依次为规范化四维作用域、一个零字节、原始 ID。证据查询和引用一律使用返回的内部 ID。含映射 ID 的流式消息收尾时重读本线程投影。首次打开旧镜像只清同步游标，保留台账、遗忘规则和习惯，下一次同步重新分类。
+- 消息区分 `human`、`main_assistant`、`subagent_callback`、`companion_auto` 与 `system`。监控通知和委派回报归入回调。旧 `AgentCallback` 按角色兼容读取。投影可关联 run 时排除 rolled_back、queued、cancelled 和 canceled 轮次。
 - 远端投影使用正整数 `sequence`、`threadId`、`messages`，可附 `environmentId/projectId/worktreeId`。仅 `full: true` 表示缺席即删除。消息含 `messageId/role/text/createdAt`，可附 `version/streaming/createdBy/delegatedCompletion/attachments`，删除用 `deleted: true`。时间为 ISO 时间戳或正整数毫秒。状态使用 `waitingUser/interrupted/running/activeSubagent`。每次 observe 必须传入新同步结果及已核查到的事件序号，不能用台账 revision 代替序号。
 - `source_span` 是脱敏正文的 UTF-8 字节半开区间。模型生成的待确认项只能通过 append 进入。confirm 仅供宿主收到明确用户确认后调用。证据依赖使用 claim ID。Prompt 预算按 Unicode 字符数计算，ConstraintOverflow 必须停止自动判断。Precheck 的序列化结果上限是 400 字节。around 的 offset 与 max_bytes 仅计算正文，M2 还需校验完整响应大小。
 - 叶节点按 16 次人类发话组装，每 6 个节点合并一层。对 pending 返回的节点只填 summary_text，保持其余字段不变。expand 校验按序序列化的 Message 数组 SHA-256，返回脱敏后的逐字记录。
@@ -109,9 +111,9 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:config:set` | `{config:Partial<Settings>}` | `{config:Settings}`，redaction、supervision 和 advisor 按字段合并，数组整体替换，切换底座同时传对应 modelId |
 | `companion:redaction:test` | `{text:string}` | `{outcome:{Masked:{text,kinds:string[]}}}` 或 `{outcome:{Blocked:{kinds:string[]}}}`，独立临时会话 |
 | `companion:probe` | S | `{elapsedMs,usage,route}`，一次固定合成请求，仅用户明确试跑时调用 |
-| `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted,workspaceSummary,advisorHint}`，sync.sequence 是已提交的同步序号，analyzedThrough 是当前队列最近一次有效 verdict 的序号，初始为 0 |
+| `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted,workspaceSummary,advisorHint,ctoMode,lastMessageAtMs}`，sync.sequence 是已提交的同步序号，analyzedThrough 初始为 0，仅有效 verdict 或空输入 director 巡检推进，证据不足时保持原值。ctoMode 为本地项目模式，远端为 null。lastMessageAtMs 为当前作用域未删除且已结束流式传输消息的最大创建时间，缺省为 null |
 | `companion:thread:reportRemoteProjection` | S + `{projection:{threadId,sequence,messages,full?,waitingUser?,interrupted?,running?,activeSubagent?}}` | 同 thread:state，消息及删除语义见 M1 |
-| `companion:analyze` | S + `{mode?:"verdict"\|"translate_question"\|"rewrite_prompt"\|"ask"\|"predict_next",text?:string,history?:Array<{role:"user"\|"assistant",text:string}>,diffs?:Record<string,string>,automatic?:boolean}` | `{analysis:Final,revision,rounds}`，默认 verdict；ask 必填非空 text、不推进 analyzedThrough、不写台账、远端无投影允许纯文字；predict_next 允许空 text（自动使用默认中文提示）、不推进 analyzedThrough、不写台账、远端无投影时须提供非空 text 否则返回 COMPANION_UNAVAILABLE；history 可选，最多取尾部 6 条（脱敏后单条按 1024 字节截断） |
+| `companion:analyze` | S + `{mode?:"director"\|"verdict"\|"translate_question"\|"rewrite_prompt"\|"ask"\|"predict_next",text?:string,history?:Array<{role:"user"\|"assistant",text:string}>,diffs?:Record<string,string>,automatic?:boolean}` | `{analysis:Final,revision,rounds}`，默认 verdict；ask 必填非空 text、不推进 analyzedThrough、不写台账、远端无投影允许纯文字；predict_next 允许空 text（自动使用默认中文提示）、不推进 analyzedThrough、不写台账、远端无投影时须提供非空 text 否则返回 COMPANION_UNAVAILABLE；history 可选，最多取尾部 6 条（脱敏后单条按 1024 字节截断） |
 | `companion:rewrite` | S + `{text:string,diffs?:Record<string,string>,automatic?:boolean}` | 同 analyze，强制 rewrite_prompt，空输入拒绝 |
 | `companion:cancel` | S | `{cancelled:true}`，同作用域在途和排队调用失效 |
 | `companion:ledger:list` | S | `{revision:number,claims:Claim[]}` |
@@ -140,7 +142,9 @@ pub fn config(self) -> CompanionModelConfig
 - secrets 必须为 true。kinds 按 EMAIL、PHONE、ID_CARD、BANK_CARD、PERSON_NAME、PRIVATE_IP 启停。customWords、allowWords、blockKinds 和 mutedThreads 均为字符串数组。customRules 最多 32 条，使用 `{"Prefix":{"prefix":"internal-","action":"Mask"}}` 或 `{"Regex":{"pattern":"ACME[0-9]+","action":"Block"}}`，action 为 Mask、Allow 或 Block。允许词不能放行硬密钥。仅 BIZ_TERM 可在最终 UI 恢复。
 - `route={routeKind:"direct_meta_subscription"|"local_proxy"|"anthropic_direct",billingNote:string,baseUrl?:string|null,blockApiKeyFallback?:boolean}`。Claude 仅投影代理 origin，去掉路径、查询与片段。路由来自本机设置，不能代替服务商账单。
 - `SyncReport={sequence,changed,blocked,state}`。state 为 running、waiting_user、candidate_done、verifying、idle 或 interrupted。自动监督由宿主观察投影后以 automatic=true 发起，受启用状态、静音与轮数限制。默认 L1 仅展示草稿。实验开关本身不发送聊天。
-- `Final={type:"Final",verdict:"complete"|"missing_items"|"insufficient_evidence"|"waiting_user",text:string,refs:string[],primary_action:{draft_prompt:string}|null,hop?:1|2,usage?:Usage[]}`。每跳 `Usage={inputTokens,cachedTokens,outputTokens}`。missing_items 和成功改写必须带非空草稿；verdict 的 complete、ask 与 predict_next 模式均允许 primary_action 附带 draft_prompt 或为 null。无效模型输出安全降级为 insufficient_evidence，不提供可发送草稿。refs 须为可见消息 ID 或节点 ID。
+- `director` 空输入巡检漏项、跑偏、未实测和过度设计，非空输入可在运行中问进度或细化目标。远端无投影仅允许非空 director 输入。director 和 verdict 均可提议台账项并参与本地外援判断。面向用户的 text、summary 和 nextSuggestion 用简明中文，给主 AI 的草稿写明目标、改动边界、红线和验收命令。
+- `decision_kind` 为 `fix_gap | verify_risk | correct_drift | ask_decision | propose_next_scope | ready_to_close`。模型返回 NeedRead 时该字段必须为 null。兼容旧 Final，由缺项、证据不足、等待用户、完成且有草稿、完成且无草稿分别推导为补漏、验证、拍板、下一步或收尾。
+- `Final={type:"Final",decision_kind:DecisionKind,verdict:"complete"|"missing_items"|"insufficient_evidence"|"waiting_user",text:string,refs:string[],primary_action:{draft_prompt:string}|null,hop?:1|2|3|4,usage?:Usage[]}`。每跳 `Usage={inputTokens,cachedTokens,outputTokens}`。missing_items 和成功改写必须带非空草稿；verdict 的 complete、ask 与 predict_next 模式均允许 primary_action 附带 draft_prompt 或为 null。无效模型输出安全降级为 insufficient_evidence，不提供可发送草稿。refs 须为可见消息 ID 或节点 ID。
 - `Message={seq,messageId,version,contentHash,role,actor,streaming,createdAtMs,redactedText,attachmentsMetaJson}`。 `Claim={id,scopeKey,kind,polarity,text,sourceMessageId,sourceVersion,sourceSpan:[start,end],sourceHash,actor,status,supersedesId,expiresAtMs,evidenceIds,revision}`。枚举均用 snake_case，scopeKey 为四维 ID 对象。模型只可提议基于可见人类原文的 claims，宿主补来源、哈希、权限和版本。
 - 错误码包括 INVALID_PARAMS、PROJECT_MISMATCH、REVISION_CONFLICT、REDACTION_BLOCKED、CANCELLED、BUSY、DEADLINE_EXCEEDED、COMPANION_UNAVAILABLE。后者可在短暂退避后查询状态，避免自动重放模型调用。
 
@@ -148,14 +152,17 @@ pub fn config(self) -> CompanionModelConfig
 
 `t3-hub companiond --socket <absolute-path> [--hub-dir <absolute-path>] [--watch-pid <positive-pid>] [--ready-json]`。就绪行 `{ok:true,pid,socket,socketPath}`。主守护进程按需启动，UDS 权限 0600，单连接单 JSON 行，上限 1 MiB。内部请求 `{id,action,payload}`，响应 `{id,result}`。前端必须走主守护进程，不能直连此内部端点。
 
-第一跳由 Rust 拼装项目微索引、硬约束与台账、提取式摘要、回忆指针、最近消息、增量、工作区证据和 diff 清单。模型只可请求一次 `{"type":"NeedRead","requests":[...]}`，请求数组含 1 至 4 项。第二跳只接收 Final，不会启动 MCP。
+首跳包含硬约束、台账、本地项目交接本摘要（模式、前 16 条规则、前 10 个漏项、最新一条诊断）与 Memory 微索引。独立读取最近 10 条人类发言、6 条主助手回复和 6 条回调，分别放入 `humanTimeline`、`mainReplies`、`subagentSummaries`。人类发言每条最多 2048 字节，主回复最近两条各 8192 字节，其余各 2048 字节，均保留首尾。回调每条最多 400 字节。`liveStreamingPreview` 仅显示正在生成的主回复末尾最多 1024 字节，不可引用。另附工作区、回忆指针、摘要根和 diff 清单。
+
+最多调用四跳，收到 Final 立即结束。前三跳各可请求一次 `{"type":"NeedRead","requests":[...]}`，请求数组含 1 至 4 项。第四跳继续要求回读时降级为证据不足，不启动 MCP。
 
 ### M5 本地工作区
 
 仅 `environmentId == "local"` 且宿主核验的 `projectRoot` 是无符号链接的现存绝对目录时启用。远端的 `workspaceSummary` 为 `null`，不采集本机项目、计划、Git、Memory 或投影库。远端投影和台账仅保存在当前队列内存中，队列回收、配置重置或进程退出后须重新上报完整投影。
 
 - `companion:thread:state` 返回 `workspaceSummary: {branch:string|null,headShort:string|null,dirtyFiles:number,planTitle:string|null,planCompleted:number,planTotal:number,siblingThreads:number}|null`。dirtyFiles 统计通过路径过滤的改动，包含未跟踪文件。状态查询不生成 diff 正文。无 Git 时分支和提交为 null。
-- `companion:analyze` 和 `companion:rewrite` 的首跳 `workspace` 包含两层、最多 80 项的 tree，合计最多 4096 字节的 docs 摘录，git（最多 60 条状态、8 条提交及 diffStat），plan（优先当前线程，否则同项目最近计划，最多 20 条 text/status，进度按完整清单统计），以及 siblingThreads（排除当前、归档、删除和其他项目，最近 8 条，仅 threadId/title/updatedAt/status）。计划来自 Hub task-plans，兄弟会话查询不访问消息表。
+- `companion:analyze` 和 `companion:rewrite` 的首跳 `workspace` 包含两层、最多 80 项的 tree，合计最多 4096 字节的 docs 摘录，git（最多 60 条状态、8 条提交及 diffStat），plan（只取当前线程，最多 20 条 text/status，进度按完整清单统计），以及 siblingThreads（排除当前、归档、删除和其他项目，最近 8 条，仅 threadId/title/updatedAt/status）。计划来自 Hub task-plans，兄弟会话查询不访问消息表。
+- `liveActivity` 仅按本线程索引读取最新运行状态、最近 8 个子代理和 10 条活动，缺列或缺索引时跳过对应数据。标题和活动标签分别限 160 和 120 字节，不传命令输出。`bloatSignals` 列出超过 500 行的改动文本文件（最多 8 个）、自动 diff 增删行数和架构 Wiki 文件名（最多 12 个）。
 - 自动 diff 仅含已跟踪改动，每文件最多 16 KiB，二进制或无效 UTF-8 以跳过标记表示。宿主 diffs 优先，同路径覆盖，合并最多 32 项。非 Git 项目仍可分析。所有工作区证据和回读均在本机通过当前会话脱敏，命中阻断即返回 REDACTION_BLOCKED。
 
 | NeedRead 请求 | 范围 |
@@ -168,15 +175,16 @@ pub fn config(self) -> CompanionModelConfig
 | `{op:"read_project_file",path,offset?}` | 仅本机，常规 UTF-8 文本文件最多 2 MiB。先脱敏，再按 UTF-8 字节偏移读取，默认 0，上限 1 MiB |
 | `{op:"list_project_dir",path?}` | 仅本机，省略或传空串列根目录。按字典序返回最多 60 个项目相对路径，目录带尾斜杠，传参时去掉尾斜杠 |
 
-文件与目录路径按段校验，拒绝绝对路径、穿越、符号链接、敏感文件和构建目录。非法回读安全降级为 insufficient_evidence。回读按请求顺序返回 `{data:string,truncated:boolean}`，单段序列化不超过 4096 字节，整个数组不超过 12288 字节。
+文件与目录路径按段校验，拒绝绝对路径、穿越、符号链接、敏感文件和构建目录。非法回读安全降级为 insufficient_evidence。回读按请求顺序返回 `{data:string,truncated:boolean}`，单段序列化不超过 4096 字节，每轮数组不超过 12288 字节，三轮累计最多 36 KiB。
 
 ### M7 项目交接与 Gemini.app 外援
 
-以下六项沿用 Companion 插件开关。带 S 的操作只接受已验证的本地作用域，远端在打开小人数据库、读取工作区或调用 CLI 前返回 `INVALID_PARAMS`。
+以下七项沿用 Companion 插件开关。带 S 的操作只接受已验证的本地作用域，远端在打开小人数据库、读取工作区或调用 CLI 前返回 `INVALID_PARAMS`。
 
 | action | payload | 成功结果（省略 ok） |
 | --- | --- | --- |
 | `companion:brief:get` | S | `{brief,markdown}`，缺文件返回空交接本，不建目录 |
+| `companion:brief:setMode` | S + `{ctoMode:"milestone"\|"explore"}` | `{brief,markdown}`，本地项目内跨线程持久化 |
 | `companion:brief:refresh` | S | `{brief,markdown}`，采集真实快照，同步本线程已确认台账，保留其他会话与手写规则 |
 | `companion:brief:promote` | S + `{claimId}` 或 `{text,kind?,polarity?}` | `{brief,markdown}`，台账项须来自本线程人类原话。手写默认 goal、require，prohibition 默认 forbid |
 | `companion:brief:dismiss` | S + `{id}` | `{brief,markdown}`，移除交接本规则或漏项。不会修改台账，后续刷新会重新同步仍已确认的条目 |
@@ -185,7 +193,7 @@ pub fn config(self) -> CompanionModelConfig
 
 交接本写入 `<hub_dir>/companion/<key>/PROJECT_BRIEF.json`。key 是 UTF-8 紧凑 JSON 数组 `["local",projectId]` 的 SHA-256 十六进制值。通过 SafePathGuard 原子替换，权限 0600。小人不写项目目录、Git 或正式 Memory。写入前逐字段经当前 SessionVault 脱敏，外发前再次检查整段提示，阻断返回 `REDACTION_BLOCKED`。
 
-- `brief` 包含 `schemaVersion:1`、`updatedAtMs`、`confirmedRules`（最多 40，禁止项优先）、`openGaps`（最多 20，来自已确认的 gap 和 open_question）、`advisorNotes`（最新 3 条，摘要最多 1500 字符）、可空的 `workspaceSnapshot` 以及跨会话水位 `lastAdvisorProjectTurns` 与 `lastAdvisorProjectSessions`（缺省为 0）。快照在 workspaceSummary 基础上添加 recentCommits、tree 和 planSteps。中文 Markdown 最多 6 KiB。
+- `brief` 包含 `schemaVersion:1`、`ctoMode`（默认 milestone，explore 主动讨论待定边界）、`updatedAtMs`、`confirmedRules`（最多 40，禁止项优先）、`openGaps`（最多 20，来自已确认的 gap 和 open_question）、`advisorNotes`（最新 3 条，摘要最多 1500 字符）、可空的 `workspaceSnapshot` 以及跨会话水位 `lastAdvisorProjectTurns` 与 `lastAdvisorProjectSessions`（缺省为 0）。快照在 workspaceSummary 基础上添加 recentCommits、tree 和 planSteps。中文 Markdown 最多 6 KiB。
 - `advice` 包含 `summary,driftDetected,memoryHygieneNeeded,nextSuggestion,draftPrompt`，后两项可空。建议和草稿只供展示，不触发写库或发送消息。
 - `thread:state.advisorHint` 为 `{available,triggerReason,cooldownRemainingSecs,autoRunsUsed,maxAutoPerThread,threadTurns,projectTurns,projectSessions}`，远端为 null。宿主收到非空 triggerReason 后，以 `automatic:true` 和该 trigger 调用 run。状态查询仅探测可用性，不执行模型请求。服务重新判定条件，拒绝伪造或过期触发。
 - 自动触发要求监督中、enabled、autoEscalate、未静音、冷却归零且线程自动次数未达上限。按优先级依次判定：1 连续两次 verdict 为 missing_items 或 insufficient_evidence（`consecutive_missing`）；2 改动文件达阈值且计划未完成（`large_diff_drift`）；3 距停滞基线已达 `stalledTurnsThreshold` 轮且计划未推进、存在脏改动或上次 verdict 未完成（`stalled_progress`）；4 本线程已完成人类发言达到 `turnsHygieneThreshold` 新整数倍（`memory_hygiene_due`）；5 项目跨会话活跃人类发言达 `projectTurnsThreshold` 新整数倍或活跃会话数达 `projectSessionsThreshold` 新整数倍（`project_turns_due`，水位取内存与 `PROJECT_BRIEF.json` 较大值）。`complete` 重置连续漏项并重锚停滞基线，其他非漏项 verdict 清空连续次数。自动调用在启动前占用项目冷却、线程次数与各类水位，失败或取消也计次；任意成功外援落盘后同步更新 `lastAdvisorProjectTurns`、`lastAdvisorProjectSessions` 与当前线程基线，避免立即重复触发。手动调用仍须 enabled，可跳过自动条件。

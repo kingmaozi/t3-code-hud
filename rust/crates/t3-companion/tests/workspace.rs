@@ -194,7 +194,8 @@ fn plan_priority_and_siblings_without_message_table() -> Result<()> {
     );
     fs::remove_file(plans.join("first.json"))?;
     let summary = ws.summary();
-    assert_eq!(summary.plan_title.as_deref(), Some("last"));
+    // 同一项目的其他线程不能替当前线程提供计划。
+    assert!(summary.plan_title.is_none());
     assert_eq!(summary.sibling_threads, 1);
     Ok(())
 }
@@ -228,6 +229,7 @@ fn analyze(
 ) -> Result<Value> {
     let mut store = Store::in_memory(Config::default())?;
     Analysis {
+        brief: None,
         store: &mut store,
         scope,
         project_root: Some(root),
@@ -281,6 +283,7 @@ fn real_git_two_pass_and_remote_denial() -> Result<()> {
     assert!(git.diff_stat.contains("file name"));
     assert!(!serde_json::to_string(&ctx)?.contains(".env"));
     assert_eq!(ctx.auto_diffs.len(), 1);
+    assert_eq!(json!(ctx)["bloatSignals"]["diffChurnLines"], 3);
     let runner = Script {
         requests: json!([{"op":"read_git_diff","path":"file name"},{"op":"read_project_file","path":"file name","offset":512},{"op":"list_project_dir"}]),
         ..Default::default()
@@ -494,5 +497,53 @@ fn replaced_project_root_cannot_redirect_git() -> Result<()> {
     f.git(&["init", "-b", "redirected"])?;
     assert!(ws.summary().branch.is_none());
     assert!(ws.context().is_err());
+    Ok(())
+}
+
+#[test]
+fn live_metadata_and_bloat_are_local_and_bounded() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let root = f.root();
+    f.git(&["init", "-b", "example"])?;
+    fs::write(root.join("large file"), "row\n".repeat(501))?;
+    fs::write(root.join("changes"), "++ actual content\n")?;
+    f.git(&["add", "changes"])?;
+    fs::write(root.join(".env"), "secret\n".repeat(600))?;
+    fs::write(root.join("binary"), "\0\n".repeat(600))?;
+    fs::create_dir_all(root.join("docs/architecture-wiki"))?;
+    fs::write(root.join("docs/architecture-wiki/INDEX.md"), "ok")?;
+    let path = f.0.join("state.sqlite");
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch("CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT,status TEXT,ordinal INTEGER) STRICT;
+    CREATE INDEX runs ON orchestration_v2_projection_runs(thread_id,ordinal);
+    INSERT INTO orchestration_v2_projection_runs VALUES ('t','running',1),('other','failed',2);
+    CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT,status TEXT,provider TEXT,started_at INTEGER,subagent_id TEXT,payload_json TEXT) STRICT;
+    CREATE INDEX subs ON orchestration_v2_projection_subagents(thread_id,started_at,subagent_id);
+    CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,status TEXT,type TEXT,ordinal INTEGER,turn_item_id TEXT,payload_json TEXT) STRICT;
+    CREATE INDEX items ON orchestration_v2_projection_turn_items(thread_id,ordinal,turn_item_id);")?;
+    for i in 1..=12 {
+        db.execute("INSERT INTO orchestration_v2_projection_subagents VALUES('t','running','provider',?1,?1,?2)",rusqlite::params![i,json!({"title":format!("{i}{}","中".repeat(80))}).to_string()])?;
+        db.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES('t','running','command_execution',?1,?1,?2)",rusqlite::params![i,json!({"command":format!("cmd {i}\nprivate-line"),"output":"private-output"}).to_string()])?;
+    }
+    let scope = local()?;
+    let ws = Workspace::local(&scope, &root, &f.0, &path).ok_or(Error::Invalid)?;
+    let ctx = json!(ws.context()?);
+    let live = &ctx["liveActivity"];
+    assert_eq!(live["activeRunStatus"], "running");
+    assert_eq!(live["subagents"].as_array().map(Vec::len), Some(8));
+    assert!(
+        live["subagents"][0]["title"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("12") && s.len() <= 160)
+    );
+    assert_eq!(live["recentItems"].as_array().map(Vec::len), Some(10));
+    assert_eq!(live["recentItems"][0]["label"], "cmd 12");
+    assert!(!live.to_string().contains("private"));
+    assert_eq!(
+        ctx["bloatSignals"]["oversizedDirtyFiles"],
+        json!([["large file", 501]])
+    );
+    assert_eq!(ctx["bloatSignals"]["wikiDocs"], json!(["INDEX.md"]));
+    assert_eq!(ctx["bloatSignals"]["diffChurnLines"], 1);
     Ok(())
 }

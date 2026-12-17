@@ -109,6 +109,7 @@ fn analyze(values: Vec<String>, mode: AnalyzeMode) -> Result<Value> {
         vault_dir: Path::new("/missing"),
     };
     let mut ctx = Analysis {
+        brief: None,
         store: &mut store,
         scope: &scope,
         memory: mem,
@@ -125,13 +126,24 @@ fn analyze(values: Vec<String>, mode: AnalyzeMode) -> Result<Value> {
     )
 }
 #[test]
-fn two_hops_and_seven_invalid_replies() -> Test {
+fn four_hops_and_seven_invalid_replies() -> Test {
     let need = json!({"type":"NeedRead","requests":[{"op":"read_message","id":"id1"}]}).to_string();
     let good=json!({"type":"Final","verdict":"missing_items","text":"fix","refs":["id1"],"primary_action":{"draft_prompt":"repair"}}).to_string();
     assert_eq!(
         analyze(vec![good, need.clone()], AnalyzeMode::Verdict)?["verdict"],
         "missing_items"
     );
+    let fourth = analyze(
+        vec![
+            json!({"type":"Final","verdict":"complete","text":"ok"}).to_string(),
+            need.clone(),
+            need.clone(),
+            need.clone(),
+        ],
+        AnalyzeMode::Verdict,
+    )?;
+    assert_eq!(fourth["hop"], 4);
+    assert_eq!(fourth["decision_kind"], "ready_to_close");
     for bad in [
         "{",
         r#"{"type":"Final","verdict":"bad","text":"x"}"#,
@@ -148,7 +160,7 @@ fn two_hops_and_seven_invalid_replies() -> Test {
         );
     }
     assert_eq!(
-        analyze(vec![need.clone(), need], AnalyzeMode::Verdict)?["verdict"],
+        analyze(vec![need; 4], AnalyzeMode::Verdict)?["verdict"],
         "insufficient_evidence"
     );
     assert_eq!(
@@ -278,6 +290,7 @@ fn overflow_skips_runner_and_blank_input_is_rejected() -> Test {
         vault_dir: Path::new("/missing"),
     };
     let mut ctx = Analysis {
+        brief: None,
         store: &mut store,
         scope: &scope,
         memory: mem,
@@ -374,6 +387,7 @@ fn long_thread_materializes_expandable_roots() -> Test {
         db.upsert_redacted_message(&s, &Incoming::human(&format!("m{n}"), n, "sample"))?;
     }
     let mut ctx = Analysis {
+        brief: None,
         store: &mut db,
         scope: &s,
         memory: ProjectMemory {
@@ -427,6 +441,7 @@ fn ask_mode_redacts_history_truncates_and_enforces_invariants() -> Test {
     let scope = ScopeKey::new("local", "p", "w", "t")?;
     store.upsert_redacted_message(&scope, &Incoming::human("id1", 1, "hello"))?;
     let mut ctx = Analysis {
+        brief: None,
         store: &mut store,
         scope: &scope,
         memory: ProjectMemory {
@@ -757,6 +772,7 @@ fn meta_strict_schema_and_reply_tolerance() -> Test {
         "insufficient_evidence"
     );
     for bad_need in [
+        json!({"type":"NeedRead","decision_kind":"verify_risk","requests":[{"op":"read_message","id":"id1"}]}),
         json!({"type":"NeedRead","verdict":"complete","text":null,"refs":[],"primary_action":null,"claims":[],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}),
         json!({"type":"NeedRead","verdict":null,"text":"leaked","refs":[],"primary_action":null,"claims":[],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}),
         json!({"type":"NeedRead","verdict":null,"text":null,"refs":["id1"],"primary_action":null,"claims":[],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}),
@@ -865,6 +881,7 @@ fn verdict_proposals_best_effort_filters_invalid_claims() -> Test {
     let cancel = AtomicBool::new(false);
     let cfg = Settings::default();
     let mut ctx = Analysis {
+        brief: None,
         store: &mut store,
         scope: &scope,
         memory: ProjectMemory {
@@ -1031,6 +1048,152 @@ fn config_defaults_and_supervision_max_rounds_bounds() -> Test {
     for valid in [1, 20] {
         cfg.supervision.max_rounds = valid;
         assert!(cfg.validate().is_ok(), "max_rounds={valid}");
+    }
+    Ok(())
+}
+
+#[test]
+fn four_hop_serialized_evidence_budget() -> Test {
+    struct Reads(Mutex<usize>);
+    impl CompanionRunner for Reads {
+        fn run(&self, _: &Settings, prompt: &str, _: &AtomicBool) -> Result<Output> {
+            let mut round = self.0.lock().map_err(|_| Error::Invalid)?;
+            *round += 1;
+            let text = if *round < 4 {
+                json!({"type":"NeedRead","requests":vec![json!({"op":"read_git_diff","path":"big"});4]})
+            } else {
+                let arrays: Vec<_> = prompt
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("回读结果")?.rsplit_once('：').map(|p| p.1))
+                    .collect();
+                assert_eq!(arrays.len(), 3);
+                for a in &arrays {
+                    assert!(a.len() <= 12288);
+                    assert_eq!(serde_json::from_str::<Vec<Value>>(a)?.len(), 4);
+                }
+                let bytes = arrays.iter().map(|a| a.len()).sum::<usize>();
+                assert!((35000..=36 * 1024).contains(&bytes), "{bytes}");
+                json!({"type":"Final","verdict":"complete","text":"ok","decision_kind":"correct_drift"})
+            };
+            Ok(Output {
+                text: text.to_string(),
+                usage: Usage::default(),
+            })
+        }
+    }
+    let mut db = Store::in_memory(Config::default())?;
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    let out = Analysis {
+        brief: None,
+        store: &mut db,
+        scope: &scope,
+        memory: ProjectMemory {
+            memory_enabled: false,
+            project_root: Path::new("/missing"),
+            vault_dir: Path::new("/missing"),
+        },
+        diffs: &json!({"big":"x".repeat(20000)}),
+        project_root: None,
+        workspace: None,
+    }
+    .run(
+        &Reads(Mutex::new(0)),
+        &Settings::default(),
+        AnalyzeMode::Verdict,
+        "",
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(out["hop"], 4);
+    assert_eq!(out["decision_kind"], "correct_drift");
+    Ok(())
+}
+
+#[test]
+fn independent_timeline_tail_and_stream_visibility() -> Test {
+    struct Tracks;
+    impl CompanionRunner for Tracks {
+        fn run(&self, _: &Settings, prompt: &str, _: &AtomicBool) -> Result<Output> {
+            let data: Value =
+                serde_json::from_str(prompt.rsplit_once("证据=").ok_or(Error::Invalid)?.1)?;
+            for (field, n) in [
+                ("humanTimeline", 10),
+                ("mainReplies", 6),
+                ("subagentSummaries", 6),
+            ] {
+                assert_eq!(data[field].as_array().map(Vec::len), Some(n), "{field}");
+            }
+            assert!(data["humanTimeline"].to_string().contains("human1\""));
+            assert!(!data["humanTimeline"].to_string().contains("human0\""));
+            assert!(data["mainReplies"].to_string().contains("endmarker"));
+            let preview = data["liveStreamingPreview"]
+                .as_str()
+                .ok_or(Error::Invalid)?;
+            assert!(preview.ends_with("live-end") && preview.len() <= 1024);
+            assert!(!prompt.contains("stream-id"));
+            Ok(Output{text:json!({"type":"Final","verdict":"complete","text":"ok","refs":["human1","main6","agent19"]}).to_string(),usage:Usage::default()})
+        }
+    }
+    let mut db = Store::in_memory(Config::default())?;
+    let scope = ScopeKey::new("remote", "p", "w", "t")?;
+    let mut rows = vec![];
+    for i in 0..11 {
+        rows.push(
+            json!({"messageId":format!("human{i}"),"role":"user","createdAt":1,"text":"goal"}),
+        );
+    }
+    for i in 0..7 {
+        rows.push(json!({"messageId":format!("main{i}"),"role":"assistant","createdAt":2,"text":format!("start{}endmarker","中".repeat(3200))}));
+    }
+    for i in 0..20 {
+        rows.push(json!({"messageId":format!("agent{i}"),"role":"user","createdBy":"agent","createdAt":3,"text":"callback"}));
+    }
+    rows.push(json!({"messageId":"stream-id","role":"assistant","createdAt":4,"streaming":true,"text":format!("{}live-end","中".repeat(600))}));
+    db.ingest_remote_projection(
+        &scope,
+        &json!({"threadId":"t","sequence":1,"messages":rows}),
+    )?;
+    let mut ctx = Analysis {
+        brief: None,
+        store: &mut db,
+        scope: &scope,
+        memory: ProjectMemory {
+            memory_enabled: false,
+            project_root: Path::new("/missing"),
+            vault_dir: Path::new("/missing"),
+        },
+        diffs: &Value::Null,
+        project_root: None,
+        workspace: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let cfg = Settings::default();
+    assert_eq!(
+        ctx.run(&Tracks, &cfg, AnalyzeMode::Verdict, "", &cancel)?["verdict"],
+        "complete"
+    );
+    let bad = MockRunner(Mutex::new(vec![
+        json!({"type":"Final","verdict":"complete","text":"ok","refs":["stream-id"]}).to_string(),
+    ]));
+    assert_eq!(
+        ctx.run(&bad, &cfg, AnalyzeMode::Verdict, "", &cancel)?["verdict"],
+        "insufficient_evidence"
+    );
+    Ok(())
+}
+
+#[test]
+fn director_infers_legacy_decisions() -> Test {
+    for (verdict, draft, expected) in [
+        ("missing_items", true, "fix_gap"),
+        ("waiting_user", false, "ask_decision"),
+        ("insufficient_evidence", false, "verify_risk"),
+        ("complete", true, "propose_next_scope"),
+        ("complete", false, "ready_to_close"),
+    ] {
+        let reply = json!({"type":"Final","text":"ok","verdict":verdict,"primary_action":draft.then(||json!({"draft_prompt":"test"}))});
+        let out = analyze(vec![reply.to_string()], AnalyzeMode::Director)?;
+        assert_eq!(out["decision_kind"], expected);
+        assert_eq!(out["hop"], 1);
     }
     Ok(())
 }

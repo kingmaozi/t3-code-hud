@@ -31,6 +31,7 @@ impl HubRouter {
             | "companion:config:set"
             | "companion:redaction:test" => return Ok(()),
             "companion:brief:get"
+            | "companion:brief:setMode"
             | "companion:brief:refresh"
             | "companion:brief:promote"
             | "companion:brief:dismiss"
@@ -162,6 +163,7 @@ mod tests {
         );
         let actions = [
             "companion:brief:get",
+            "companion:brief:setMode",
             "companion:brief:refresh",
             "companion:brief:promote",
             "companion:brief:dismiss",

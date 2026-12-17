@@ -46,7 +46,7 @@ macro_rules! enums {
 enums! {
     Kind{Goal,DoneWhen,Correction,Prohibition,OpenQuestion,Gap}
     Polarity{Allow,Forbid,Require}
-    Actor{Human,AgentCallback,CompanionAuto,System}
+    Actor{Human,MainAssistant,SubagentCallback,AgentCallback,CompanionAuto,System}
     ClaimStatus{Anchored,Confirmed,Inferred,Revoked}
     NodeStatus{Active,Invalidated}
     TurnLifecycleState{Running,WaitingUser,CandidateDone,Verifying,Idle,Interrupted}

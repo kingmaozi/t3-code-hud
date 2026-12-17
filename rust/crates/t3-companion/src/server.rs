@@ -287,6 +287,13 @@ impl Service {
             state.report = serde_json::to_value(&report)?;
             state.report["state"] = json!(state.lifecycle.observe(scope, &report, synced_through));
         }
+        let project_brief = || {
+            local
+                .then(|| {
+                    brief::load_brief(&self.hub, &brief::project_brief_key(&scope.project_id)?)
+                })
+                .transpose()
+        };
         let workspace = || {
             if !local {
                 return None;
@@ -317,7 +324,14 @@ impl Service {
                     .as_ref()
                     .map(|s| workspace::clean_value(db.session(scope)?, s))
                     .transpose()?;
-                let hint = if local {
+                let brief = project_brief()?;
+                let last_message_at_ms: Option<i64> = db.db.query_row(
+                    "SELECT MAX(created_at_ms) FROM companion_messages
+                     WHERE scope_key=? AND deleted=0 AND streaming_state=0",
+                    [scope.canonical()?],
+                    |r| r.get(0),
+                )?;
+                let hint = if let Some(disk) = &brief {
                     let activity = ws
                         .as_ref()
                         .map(|w| w.project_activity())
@@ -330,12 +344,12 @@ impl Service {
                         supervising: state.supervising,
                         cancel,
                     }
-                    .hint(raw.as_ref(), activity)?
+                    .hint(raw.as_ref(), activity, disk)?
                 } else {
                     Value::Null
                 };
                 Ok(
-                    json!({"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"ctoMode":brief.map(|b|b.cto_mode),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
             "companion:ledger:list" => {
@@ -403,7 +417,8 @@ impl Service {
                 if !local
                     && state.report.is_null()
                     && !matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask)
-                    && !(mode == AnalyzeMode::PredictNext && !text.trim().is_empty())
+                    && (!matches!(mode, AnalyzeMode::PredictNext | AnalyzeMode::Director)
+                        || text.trim().is_empty())
                 {
                     return Err(Error::Unavailable);
                 }
@@ -436,7 +451,9 @@ impl Service {
                     .as_ref()
                     .map(workspace::Workspace::context)
                     .transpose()?;
+                let brief = project_brief()?;
                 let mut analysis = Analysis {
+                    brief: brief.as_ref(),
                     project_root,
                     workspace: context.as_ref(),
                     store: db,
@@ -455,7 +472,7 @@ impl Service {
                 if automatic {
                     state.rounds += 1;
                 }
-                if local && mode == AnalyzeMode::Verdict {
+                if local && matches!(mode, AnalyzeMode::Verdict | AnalyzeMode::Director) {
                     let current_turns = handoff::human_turns(db, scope)?;
                     lock(self.project(scope)?.as_ref())?.observe(
                         scope,
@@ -463,7 +480,10 @@ impl Service {
                         current_turns,
                     );
                 }
-                if mode == AnalyzeMode::Verdict && result["verdict"] != "insufficient_evidence" {
+                if (mode == AnalyzeMode::Verdict
+                    || (mode == AnalyzeMode::Director && text.trim().is_empty()))
+                    && result["verdict"] != "insufficient_evidence"
+                {
                     state.analyzed_through = state.report["sequence"].as_i64().unwrap_or_default();
                 }
                 Ok(json!({"analysis":result,"revision":db.revision(scope)?,"rounds":state.rounds}))

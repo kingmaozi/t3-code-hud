@@ -113,17 +113,19 @@ fn parse(row: &Value, human_candidate: bool) -> Result<Incoming> {
         input.deleted = true;
         return Ok(input);
     }
+    let delegated = !row["delegatedCompletion"].is_null() && row["delegatedCompletion"] != false;
     input.actor = match input.role.as_str() {
         "user"
             if human_candidate
                 && (row["createdBy"].is_null() || row["createdBy"] == "user")
-                && (row["delegatedCompletion"].is_null()
-                    || row["delegatedCompletion"] == false)
+                && !delegated
+                && row["notification"]["source"]["kind"] != "monitor"
                 && !input.text.trim_start().starts_with("Delegated task ") =>
         {
             Actor::Human
         }
-        "user" | "assistant" => Actor::AgentCallback,
+        "assistant" if !delegated => Actor::MainAssistant,
+        "user" | "assistant" => Actor::SubagentCallback,
         _ => Actor::System,
     };
     input.streaming = row["streaming"] == true || row["streaming"] == 1;
@@ -190,7 +192,13 @@ struct Batch {
     full: bool,
 }
 fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
-    let mut ids: HashSet<String> = old.pending.iter().cloned().collect();
+    // Digest IDs cannot be looked up in the source projection.
+    let mut ids: HashSet<String> = old
+        .pending
+        .iter()
+        .filter(|id| !id.starts_with(store::MAPPED_ID_PREFIX))
+        .cloned()
+        .collect();
     let payload = if columns(db, "orchestration_events")?.contains("payload_json") {
         "CASE WHEN json_valid(payload_json) THEN coalesce(json_extract(payload_json,'$.messageId'),json_extract(payload_json,'$.message.id')) END"
     } else {
@@ -201,7 +209,7 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
         sequence: old.sequence,
         state: local_state(db, thread)?,
         rows: vec![],
-        full: false,
+        full: ids.len() != old.pending.len(),
     };
     for result in stmt.query_map(params![thread, old.sequence], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
@@ -214,12 +222,18 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
             batch.full = true;
         }
     }
-    if batch.sequence == old.sequence && ids.is_empty() {
+    if !batch.full && batch.sequence == old.sequence && ids.is_empty() {
         return Ok(batch);
     }
     // Unattributed events (including rollbacks) must reconcile this thread only.
     batch.full |= old.sequence == 0;
     let cols = columns(db, "orchestration_v2_projection_messages")?;
+    let runs = columns(db, "orchestration_v2_projection_runs")?;
+    let visible = if cols.contains("run_id") && runs.contains("run_id") && runs.contains("status") {
+        "AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.run_id=m.run_id AND r.status IN ('rolled_back','queued','cancelled','canceled'))"
+    } else {
+        ""
+    };
     let col = |s: &str| {
         if cols.contains(s) {
             s.to_owned()
@@ -233,7 +247,7 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
         AND COALESCE(json_extract(payload_json,'$.createdBy'),'user') != 'agent'
         AND COALESCE(json_type(payload_json,'$.delegatedCompletion'),'null') IN ('null','false')
         ELSE 0 END
-        FROM orchestration_v2_projection_messages WHERE thread_id=?1
+        FROM orchestration_v2_projection_messages m WHERE thread_id=?1 {visible}
         AND (?2 OR message_id IN (SELECT value FROM json_each(?3))) ORDER BY {},message_id",
         col("created_at"),
         col("streaming"),
@@ -363,8 +377,13 @@ impl Store {
         if current.sequence != old.sequence || current.pending != old.pending {
             return Err(Error::CasConflict);
         }
+        let mapped = batch
+            .rows
+            .iter()
+            .map(|r| store::normalize_message_id(&key, vault, &r.message_id))
+            .collect::<Result<Vec<_>>>()?;
         if batch.full {
-            let seen: HashSet<_> = batch.rows.iter().map(|r| r.message_id.as_str()).collect();
+            let seen: HashSet<_> = mapped.iter().map(String::as_str).collect();
             let ids = tx
                 .prepare(
                     "SELECT message_id FROM companion_messages WHERE scope_key=? AND deleted=0",
@@ -378,17 +397,17 @@ impl Store {
                 }
             }
         }
-        for row in &batch.rows {
+        for (row, id) in batch.rows.iter().zip(&mapped) {
             // The cursor orders projection removals, including those with no
             // message version. Preserve the last known version on the tombstone.
             if row.deleted {
-                if tx.query_row("SELECT EXISTS(SELECT 1 FROM companion_messages WHERE scope_key=? AND message_id=? AND deleted=0)",params![key,row.message_id],|r|r.get::<_,bool>(0))?{
-                    store::remove(&tx,&key,&row.message_id)?;
+                if tx.query_row("SELECT EXISTS(SELECT 1 FROM companion_messages WHERE scope_key=? AND message_id=? AND deleted=0)",params![key,id],|r|r.get::<_,bool>(0))?{
+                    store::remove(&tx,&key,id)?;
                     report.changed+=1;
                 }
                 continue;
             }
-            match Store::apply_message(&tx, vault, &key, row) {
+            match Store::apply_message(&tx, vault, &key, id, row) {
                 Ok(changed) => report.changed += usize::from(changed),
                 Err(Error::Blocked) => report.blocked += 1,
                 Err(e) => return Err(e),

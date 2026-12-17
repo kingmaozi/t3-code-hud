@@ -13,10 +13,20 @@ use t3_core::{SafePathGuard, T3Error, sha256_hex};
 const FILE: &str = "PROJECT_BRIEF.json";
 const MAX_BYTES: u64 = 512 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CtoMode {
+    #[default]
+    Milestone,
+    Explore,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectBrief {
     pub schema_version: u32,
+    #[serde(default)]
+    pub cto_mode: CtoMode,
     pub updated_at_ms: i64,
     pub confirmed_rules: Vec<BriefRule>,
     pub open_gaps: Vec<BriefGap>,
@@ -31,6 +41,7 @@ impl Default for ProjectBrief {
     fn default() -> Self {
         Self {
             schema_version: 1,
+            cto_mode: CtoMode::default(),
             updated_at_ms: 0,
             confirmed_rules: vec![],
             open_gaps: vec![],
