@@ -76,6 +76,29 @@ function num(v: number | null | undefined): string {
   return v === null || v === undefined ? "–" : String(v);
 }
 
+function renderWorkspaceAwareness(ts: CompanionThreadState | null, { tr, esc }: DrawerHelpers): string {
+  if (!ts) return "";
+  const label = esc(tr("项目感知", "Project awareness"));
+  const ws = ts.workspaceSummary;
+  if (!ws) {
+    return `<div class="t3-comp-row"><span class="t3-comp-meta">${label}：${esc(tr("仅聊天级隔离（远端不读本机文件）", "Chat-only isolation (remote does not read local files)"))}</span></div>`;
+  }
+  const branch = ws.branch?.trim() || "";
+  const head = ws.headShort?.trim() || "";
+  const gitText = branch && head ? `${branch} (${head})` : branch || head || tr("非 Git 目录", "Not a Git repo");
+  const dirtyText = ws.dirtyFiles > 0
+    ? tr(`改动 ${ws.dirtyFiles} 个文件`, `${ws.dirtyFiles} dirty files`)
+    : tr("工作区干净", "Working tree clean");
+  const planTitle = ws.planTitle?.trim() || "";
+  const planBase = tr(`计划 ${ws.planCompleted}/${ws.planTotal}`, `Plan ${ws.planCompleted}/${ws.planTotal}`);
+  const planText = planTitle ? `${planBase} · ${planTitle}` : planBase;
+  const siblingText = tr(`同项目会话 ${ws.siblingThreads} 个`, `${ws.siblingThreads} sibling threads`);
+  return `<div class="t3-comp-row"><span class="t3-comp-meta">${label}：${esc(gitText)}</span>` +
+    `<span class="t3-comp-meta">${esc(dirtyText)}</span>` +
+    `<span class="t3-comp-meta">${esc(planText)}</span>` +
+    `<span class="t3-comp-meta">${esc(siblingText)}</span></div>`;
+}
+
 export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHelpers): string {
   const { tr, esc, button } = h;
   const busy = vm.busyOp !== null;
@@ -97,6 +120,7 @@ export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHel
     `<div class="t3-comp-row"><span class="t3-comp-meta">${esc(tr("已脱敏消息", "Redacted messages"))}：${esc(num(vm.redactionStats?.messages ?? null))}</span>` +
     `<span class="t3-comp-meta">${esc(tr("已拦截", "Blocked"))}：${esc(num(vm.redactionStats?.blocked ?? null))}</span>` +
     `<span class="t3-comp-meta">${esc(tr("监工轮次", "Supervision rounds"))}：${esc(num(ts?.rounds ?? null))}</span></div>` +
+    renderWorkspaceAwareness(ts, h) +
     `<div class="t3-comp-row">` +
     (ts?.supervising
       ? button("companion-supervise-stop", tr("停止连续监工", "Stop supervision"), { small: true, disabled: busy || !vm.scopeReady })

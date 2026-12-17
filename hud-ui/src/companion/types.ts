@@ -95,10 +95,12 @@ export interface CompanionMessage {
 }
 
 export interface CompanionSyncReport {
-  readonly sequence: number;
-  readonly changed: number;
-  readonly blocked: number;
-  readonly state: string;
+  readonly sequence: number; readonly changed: number; readonly blocked: number; readonly state: string;
+}
+
+export interface CompanionWorkspaceSummary {
+  readonly branch: string | null; readonly headShort: string | null; readonly dirtyFiles: number;
+  readonly planTitle: string | null; readonly planCompleted: number; readonly planTotal: number; readonly siblingThreads: number;
 }
 
 export interface CompanionThreadState {
@@ -108,6 +110,7 @@ export interface CompanionThreadState {
   readonly supervising: boolean;
   readonly rounds: number;
   readonly muted: boolean;
+  readonly workspaceSummary: CompanionWorkspaceSummary | null;
 }
 
 export type CompanionRedactionOutcome =
@@ -421,6 +424,13 @@ export function narrowMessages(value: unknown): CompanionMessage[] {
   return list.map(narrowMessage).filter((m): m is CompanionMessage => m !== null);
 }
 
+export function narrowWorkspaceSummary(value: unknown): CompanionWorkspaceSummary | null {
+  if (!isRecord(value)) return null;
+  const optStr = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  return { branch: optStr(value["branch"]), headShort: optStr(value["headShort"]), dirtyFiles: num(value["dirtyFiles"]),
+    planTitle: optStr(value["planTitle"]), planCompleted: num(value["planCompleted"]), planTotal: num(value["planTotal"]), siblingThreads: num(value["siblingThreads"]) };
+}
+
 export function narrowThreadState(value: unknown): CompanionThreadState | null {
   if (!isRecord(value)) return null;
   const syncRaw = isRecord(value["sync"]) ? value["sync"] : null;
@@ -433,6 +443,7 @@ export function narrowThreadState(value: unknown): CompanionThreadState | null {
     supervising: value["supervising"] === true,
     rounds: num(value["rounds"]),
     muted: value["muted"] === true,
+    workspaceSummary: narrowWorkspaceSummary(value["workspaceSummary"]),
   };
 }
 

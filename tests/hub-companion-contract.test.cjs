@@ -122,8 +122,10 @@ test("visual regression: mascot z-index below drawer; drawer/settings occlusion 
   ok(zMatch,"mascot host z-index missing"); ok(Number(zMatch[1])<9993,"mascot z-index "+zMatch[1]+" must be < 9993 (drawer root)");
   const rowRule=css.match(/\.t3-comp-row\{([^}]*)\}/)?.[1] ?? "";
   includes(rowRule,"min-width:0");
-  const inputRule=css.match(/\.t3-comp-input\{([^}]*)\}/)?.[1] ?? "";
-  includes(inputRule,"flex:1 1 180px"); includes(inputRule,"min-width:0"); excludes(inputRule,"min-width:180px");
+  const inputRule=css.match(/(?:^|\n)\.t3-comp-input\{([^}]*)\}/)?.[1] ?? "";
+  excludes(inputRule,"flex:1 1 180px"); includes(inputRule,"min-width:0"); excludes(inputRule,"min-width:180px");
+  const rowInputRule=css.match(/\.t3-comp-row > \.t3-comp-input\{([^}]*)\}/)?.[1] ?? "";
+  includes(rowInputRule,"flex:1 1 180px"); includes(rowInputRule,"min-width:0");
   const {hooks,document}=h; h.mountComposer();
   const host=()=>document.getElementById("t3-comp-mascot-host");
   const fireVisible=async()=>{ for(const fn of h.eventHandlers.visible||[]) fn({}); await sleep(30); };
@@ -524,4 +526,29 @@ test("R3 P1-08 conflict bypasses pending stale ledger read", async () => {
   const el=pane(h); click(h,"refresh"); click(h,"ledger-confirm","c1"); await sleep();
   eq(reads,3); includes(el.innerHTML,"请再确认一次"); gate.resolve({revision:1,claims:[]}); await sleep();
   includes(el.innerHTML,"红线禁令","请再确认一次");
+});
+test("M5: workspaceSummary narrowing + drawer project awareness escapes branch/planTitle (XSS)", async () => {
+  const evil={branch:"feat/<img src=x onerror=alert(1)>",headShort:"a1b2c3d",dirtyFiles:3,planTitle:"<script>alert(1)</script>计划",planCompleted:2,planTotal:5,siblingThreads:4};
+  const h=await mounted((a,p)=>a.endsWith("thread:state")?{...defaultRpc(a,p),workspaceSummary:evil}:defaultRpc(a,p));
+  const html=pane(h).innerHTML;
+  includes(html,"项目感知","a1b2c3d","改动 3 个文件","计划 2/5","同项目会话 4 个","&lt;img src=x onerror=alert(1)&gt;","&lt;script&gt;alert(1)&lt;/script&gt;计划");
+  excludes(html,"<img src=x onerror=alert(1)>","<script>alert(1)</script>","仅聊天级隔离");
+});
+test("M5: malformed workspaceSummary coerces safely; null/missing renders remote isolation hint", async () => {
+  const bad={branch:123,headShort:{},dirtyFiles:"x",planTitle:false,planCompleted:Infinity,planTotal:undefined,siblingThreads:null};
+  const h1=await mounted((a,p)=>a.endsWith("thread:state")?{...defaultRpc(a,p),workspaceSummary:bad}:defaultRpc(a,p));
+  const html1=pane(h1).innerHTML;
+  includes(html1,"项目感知","非 Git 目录","工作区干净","计划 0/0","同项目会话 0 个");
+  excludes(html1,"[object Object]","NaN","Infinity");
+  for(const ws of [null,undefined]) {
+    const h=await mounted((a,p)=>{
+      if(!a.endsWith("thread:state")) return defaultRpc(a,p);
+      const base=defaultRpc(a,p); if(ws===undefined) delete base.workspaceSummary; else base.workspaceSummary=null; return base;
+    });
+    const html=pane(h).innerHTML;
+    includes(html,"项目感知","仅聊天级隔离（远端不读本机文件）"); excludes(html,"非 Git 目录","工作区干净");
+  }
+  const clean={branch:null,headShort:null,dirtyFiles:0,planTitle:null,planCompleted:0,planTotal:0,siblingThreads:0};
+  const h2=await mounted((a,p)=>a.endsWith("thread:state")?{...defaultRpc(a,p),workspaceSummary:clean}:defaultRpc(a,p));
+  includes(pane(h2).innerHTML,"非 Git 目录","工作区干净");
 });
