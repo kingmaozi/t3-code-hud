@@ -102,6 +102,7 @@ export interface CompanionClient {
   loadModelsAndStatus(): Promise<void>;
   loadAdvisorStatus(): Promise<void>;
   loadThread(): Promise<void>;
+  readonly isConfigSaving: () => boolean;
   saveSettings(patch: SettingsUpdate): Promise<void>;
 }
 
@@ -490,10 +491,9 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     bumpEpoch: (): void => { epoch++; briefGeneration++; superviseIntentGen++; superviseDesired = null; },
     clearInflight: (): void => { inflight.clear(); },
     epoch: (): number => epoch,
-    loadSettings,
-    loadModelsAndStatus,
-    loadAdvisorStatus,
-    loadThread,
+    loadSettings, loadModelsAndStatus,
+    loadAdvisorStatus, loadThread,
+    isConfigSaving: (): boolean => pendingSettings > 0,
     saveSettings,
   };
 }

@@ -1,9 +1,9 @@
 // Strongly-typed contract for the 18 companion:* gateway RPCs (API.md M2).
 // External responses are narrowed at runtime; nothing here trusts payloads.
-import { DEFAULT_ADVISOR_SETTINGS, HANDOFF_ACTIONS, narrowAdvisorHint, narrowAdvisorSettings, narrowCtoMode, narrowDecisionKind, type CompanionAdvisorHint, type CompanionAdvisorSettings, type CompanionCtoMode, type CompanionDecisionKind } from "./handoff-types";
+import { DEFAULT_ADVISOR_SETTINGS, HANDOFF_ACTIONS, narrowAdvisorHint, narrowAdvisorSettings, narrowBackend, narrowCtoMode, narrowDecisionKind, type CompanionAdvisorHint, type CompanionAdvisorSettings, type CompanionCtoMode, type CompanionDecisionKind } from "./handoff-types";
 export type { CompanionAdvisorHint, CompanionAdvisorSettings, CompanionCtoMode, CompanionDecisionKind } from "./handoff-types";
 
-export type CompanionBackend = "muse-code" | "claude-code";
+export type CompanionBackend = "muse-code" | "codex" | "claude-code";
 export type CompanionSkin = "muse-3d" | "claude-pixel";
 export type CompanionEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type CompanionVerdict = "complete" | "missing_items" | "insufficient_evidence" | "waiting_user";
@@ -58,7 +58,7 @@ export interface CompanionSettings {
 }
 
 export const DEFAULT_COMPANION_SETTINGS: CompanionSettings = {
-  backend: "muse-code", modelId: "muse-ember-1.1", effort: "medium",
+  backend: "muse-code", modelId: "muse-ember-1.1", effort: "max",
   blockApiKeyFallback: true, enforceContributorOff: true, timeoutSecs: 60,
   skin: "muse-3d", livelyMotion: true, mutedThreads: [],
   redaction: { secrets: true, personal: true, kinds: {}, customWords: [], customRules: [], allowWords: [], blockKinds: [] },
@@ -284,7 +284,7 @@ export function narrowSettings(value: unknown): CompanionSettings {
     : [];
   const timeoutRaw = num(value["timeoutSecs"]) || d.timeoutSecs;
   return {
-    backend: value["backend"] === "claude-code" ? "claude-code" : "muse-code",
+    backend: narrowBackend(value["backend"]) ?? "muse-code",
     modelId: str(value["modelId"]) || d.modelId,
     effort: narrowEffort(value["effort"], d.effort),
     blockApiKeyFallback: boolOr(value["blockApiKeyFallback"], d.blockApiKeyFallback),
@@ -315,7 +315,7 @@ export function narrowModelPresets(value: unknown): CompanionModelPreset[] {
   const out: CompanionModelPreset[] = [];
   for (const item of list) {
     if (!isRecord(item)) continue;
-    const backend = item["backend"] === "claude-code" ? "claude-code" : item["backend"] === "muse-code" ? "muse-code" : null;
+    const backend = narrowBackend(item["backend"]);
     const modelId = str(item["modelId"]);
     if (!backend || !modelId) continue;
     out.push({ backend, modelId, effort: narrowEffort(item["effort"], "max"), default: item["default"] === true });

@@ -1,5 +1,15 @@
 // M7 handoff brief + Gemini.app advisor contracts (API.md M7).
 // Split from types.ts (499 lines) — every value is runtime-narrowed here.
+import type { CompanionBackend } from "./types";
+
+export const BACKEND_OPTIONS: readonly (readonly [CompanionBackend, string])[] = [
+  ["muse-code", "Muse Code"],
+  ["codex", "Codex"],
+  ["claude-code", "Claude Code"],
+];
+export function narrowBackend(v: unknown): CompanionBackend | null {
+  return v === "muse-code" || v === "codex" || v === "claude-code" ? v : null;
+}
 
 export const HANDOFF_ACTIONS = [
   "companion:brief:get", "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss",

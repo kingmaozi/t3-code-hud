@@ -36,12 +36,15 @@ export const BRIEF_MARKDOWN = "# 项目交接单\n- 千万别动老数据\n- 导
 export const MODELS = [
   { backend: "muse-code", modelId: "muse-ember-1.1", effort: "max", default: true },
   { backend: "muse-code", modelId: "muse-ember-1.0", effort: "max", default: false },
-  { backend: "muse-code", modelId: "muse-wonder-1.0", effort: "high", default: false },
-  { backend: "muse-code", modelId: "muse-spark-1.3", effort: "high", default: false },
+  { backend: "muse-code", modelId: "muse-wonder-1.0", effort: "max", default: false },
+  { backend: "muse-code", modelId: "muse-spark-1.3", effort: "max", default: false },
   { backend: "claude-code", modelId: "muse/muse-ember-1.1[1m]", effort: "max", default: false },
-  { backend: "claude-code", modelId: "claude-sonnet-5-5", effort: "high", default: false },
-  { backend: "claude-code", modelId: "claude-haiku-5-5", effort: "medium", default: false },
-  { backend: "claude-code", modelId: "claude-opus-5-5", effort: "high", default: false },
+  { backend: "claude-code", modelId: "claude-sonnet-5-5", effort: "max", default: false },
+  { backend: "claude-code", modelId: "claude-opus-5-5", effort: "max", default: false },
+  { backend: "claude-code", modelId: "claude-haiku-5-5", effort: "high", default: false },
+  { backend: "codex", modelId: "gpt-6.3-astra", effort: "max", default: false },
+  { backend: "codex", modelId: "gpt-6.2-astra", effort: "max", default: false },
+  { backend: "codex", modelId: "gpt-6.2-sol", effort: "high", default: false },
 ];
 export const CLAIM_EVIL = {
   id: "c1", kind: "prohibition", polarity: "forbid",

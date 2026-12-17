@@ -12,7 +12,7 @@ import type {
   CompanionSettings,
 } from "./types";
 import { REDACTION_KINDS } from "./types";
-import { clampAdvisorInt, DEFAULT_ADVISOR_SETTINGS, type CompanionAdvisorLimitKey, type CompanionAdvisorStatus } from "./handoff-types";
+import { BACKEND_OPTIONS, clampAdvisorInt, DEFAULT_ADVISOR_SETTINGS, type CompanionAdvisorLimitKey, type CompanionAdvisorStatus } from "./handoff-types";
 export { clampAdvisorInt };
 
 export interface CompanionSettingsViewState {
@@ -43,7 +43,8 @@ export function clampTimeoutSecs(value: number): number {
 
 /** Static paired defaults mirroring the Rust builtin presets, used before models:list lands. */
 export const STATIC_BACKEND_DEFAULTS: Readonly<Record<CompanionBackend, { readonly modelId: string; readonly effort: CompanionEffort }>> = {
-  "muse-code": { modelId: "muse-ember-1.1", effort: "medium" },
+  "muse-code": { modelId: "muse-ember-1.1", effort: "max" },
+  "codex": { modelId: "gpt-6.3-astra", effort: "max" },
   "claude-code": { modelId: "muse/muse-ember-1.1[1m]", effort: "max" },
 };
 
@@ -90,10 +91,7 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
   }
   const opts = (pairs: ReadonlyArray<readonly [string, string]>, current: string): string =>
     pairs.map(([v, label]) => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(label)}</option>`).join("");
-  const backendPairs: Array<readonly [string, string]> = [
-    ["muse-code", tr("Muse Code", "Muse Code")],
-    ["claude-code", tr("Claude Code", "Claude Code")],
-  ];
+  const backendPairs: ReadonlyArray<readonly [string, string]> = BACKEND_OPTIONS;
   const modelPairs: Array<readonly [string, string]> = vm.models
     .filter((m) => m.backend === s.backend)
     .map((m) => [m.modelId, `${m.modelId} · ${m.effort}${m.default ? " ★" : ""}`] as readonly [string, string]);

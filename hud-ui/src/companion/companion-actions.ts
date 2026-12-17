@@ -10,7 +10,7 @@ import {
 } from "./types";
 import type { CompanionClient, CompanionViewState, SettingsUpdate } from "./companion-client";
 import type { AutopilotController } from "./autopilot";
-import { clampAdvisorInt, narrowAdvisorAdvice, narrowProjectBrief, type CompanionAdvisorLimitKey, type CompanionAdvisorSettings } from "./handoff-types";
+import { clampAdvisorInt, narrowAdvisorAdvice, narrowBackend, narrowProjectBrief, type CompanionAdvisorLimitKey, type CompanionAdvisorSettings } from "./handoff-types";
 
 export interface CompanionActionsDeps {
   readonly ctx: PluginContext;
@@ -254,7 +254,7 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     };
     const lines = (v: string): string[] => v.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     if (name === "companionBackend") {
-      save(buildBackendSwitchPatch(value === "claude-code" ? "claude-code" : "muse-code", state.models));
+      save(buildBackendSwitchPatch(narrowBackend(value) ?? "muse-code", state.models));
     } else if (name === "companionModel") {
       const preset = state.models.find((m) => m.modelId === value && m.backend === settings.backend);
       save({ modelId: value, ...(preset ? { effort: preset.effort } : {}) });

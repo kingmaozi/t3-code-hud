@@ -71,3 +71,22 @@ export function settingOf(target: HTMLElement): string {
 export const EFFORT_OPTIONS: readonly (readonly [string, string])[] = [
   ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"],
 ];
+
+export const STARTER_PILLS: readonly (readonly [string, string])[] = [
+  ["starter-progress", "✦ 主会话现在在干嘛？有没有跑偏"],
+  ["starter-check", "☰ 查缺补漏：核对目标与遗漏"],
+  ["starter-next", "↺ 扫描项目进度，帮我想下一步"],
+];
+
+export function starterAskText(action: string, tr: (zh: string, en: string) => string): string | null {
+  switch (action) {
+    case "starter-progress":
+      return tr("主会话现在在干嘛？有没有跑偏", "What is the main session doing right now? Is it off track?");
+    case "starter-check":
+      return tr("查缺补漏：核对现有目标、已完成项和遗漏，告诉我还差什么", "Check for gaps: review current goals, completed items, and omissions, and tell me what is still missing.");
+    case "starter-next":
+      return tr("扫描项目进度，帮我想下一步该做什么", "Scan project progress and help me figure out what to do next.");
+    default:
+      return null;
+  }
+}

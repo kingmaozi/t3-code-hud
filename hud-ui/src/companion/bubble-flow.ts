@@ -6,11 +6,11 @@ import { buildBackendSwitchPatch } from "./settings-tab";
 import { renderMemoryBookHtml } from "./memory-book";
 import { safeFillComposer } from "./tiptap-fill";
 import { companionErrorCode, narrowEffort, narrowFinal, type CompanionFinal } from "./types";
-import { narrowAdvisorAdvice, narrowAdvisorSettings, narrowProjectBrief, type CompanionAskTurn } from "./handoff-types";
+import { BACKEND_OPTIONS, narrowAdvisorAdvice, narrowAdvisorSettings, narrowBackend, narrowProjectBrief, type CompanionAskTurn } from "./handoff-types";
 import type { CompanionClient } from "./companion-client";
 import type { MascotMicroPill } from "./mascot-anchor";
 import type { AutopilotController } from "./autopilot";
-import { deriveMicroPill, draftLabel, EFFORT_OPTIONS, fillBlockLabel, plainErrorText, settingOf, type MicroPillSnapshot } from "./bubble-ops";
+import { deriveMicroPill, draftLabel, EFFORT_OPTIONS, fillBlockLabel, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./bubble-ops";
 
 export { deriveMicroPill, fillBlockLabel, plainErrorText, type MicroPillSnapshot };
 
@@ -41,8 +41,11 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   const state = client.state;
   let vm: BubbleViewModel | null = null, askHistory: CompanionAskTurn[] = [], askDraft = "";
   let loadingText: string | null = null, errorText: string | null = null;
-  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, manualBusy = false, opSeq = 0;
+  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, manualBusy = false, docked = true, opSeq = 0;
   const isManualBusy = (): boolean => manualBusy;
+  const isConfigBusy = (): boolean => client.isConfigSaving?.() === true || state.busyOp === "config";
+  const isOpBusy = (): boolean => manualBusy || Boolean(loadingText) || (state.busyOp !== null && state.busyOp !== "config");
+  const isAnyBusy = (): boolean => isOpBusy() || isConfigBusy();
   const makeAlive = (atEpoch: number, myOp: number): (() => boolean) => () => atEpoch === client.epoch() && !deps.isDisposed() && myOp === opSeq;
 
   const routeLabel = (): string => friendlyModelLabel(state.settings?.modelId ?? "");
@@ -72,21 +75,20 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const ap = deps.autopilot?.getState() ?? null;
     const apActive = Boolean(ap && ap.active && ap.remainingSecs > 0);
     const gate = advisorGate();
-    const backendOptions: Array<readonly [string, string]> = [["muse-code", "Muse Code"], ["claude-code", "Claude Code"]];
     const modelOptions = state.models.filter((m) => m.backend === (s?.backend ?? "muse-code")).map((m) => [m.modelId, `${m.modelId} · ${m.effort}${m.default ? " ★" : ""}`] as readonly [string, string]);
     if (s && !modelOptions.some(([v]) => v === s.modelId)) modelOptions.unshift([s.modelId, s.modelId]);
     return {
-      ...vm, turns: askHistory, askDraft, loadingText, busy: manualBusy || Boolean(loadingText), errorText, quickSettingsOpen,
+      ...vm, turns: askHistory, askDraft, loadingText, busy: isAnyBusy(), errorText, quickSettingsOpen,
       skinLabel: s?.skin === "claude-pixel" ? tr("换 Muse 团子", "Switch to Muse") : tr("换 Claude 小橘人", "Switch to Claude"),
       livelyMotion: s?.livelyMotion ?? true, muted: state.threadState?.muted === true, advisorEnabled: s?.advisor.enabled ?? true,
       supervising: state.threadState?.supervising === true, autopilotEnabled: isAutopilotEffective(),
       autopilotSecs: apActive ? ap!.remainingSecs : 0, autopilotRound: ap?.round ?? 0, autopilotMaxRounds: ap?.maxRounds ?? s?.supervision.maxRounds ?? 5,
       rounds: state.threadState?.rounds ?? 0, maxRounds: s?.supervision.maxRounds ?? 5, showDraftPreview: vm.showDraftPreview || apActive, statusText: vm.statusText ?? ap?.pausedReason ?? null,
       advisorAuto: s?.advisor.autoEscalate ?? true, advisorCountsText: advisorCounts(), advisorDisabled: gate.disabled, advisorDisabledText: gate.text,
-      backendOptions, backendValue: s?.backend ?? "muse-code", modelOptions, modelValue: s?.modelId ?? "", effortOptions: EFFORT_OPTIONS, effortValue: s?.effort ?? "medium",
+      backendOptions: BACKEND_OPTIONS, backendValue: s?.backend ?? "muse-code", modelOptions, modelValue: s?.modelId ?? "", effortOptions: EFFORT_OPTIONS, effortValue: s?.effort ?? "max",
       advice: adviceVisible ? state.lastAdvice : null, memoryBookOpen,
       memoryBookHtml: memoryBookOpen ? renderMemoryBookHtml({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr, esc: deps.esc }) : undefined,
-      advisorBusy: state.busyOp === "advisor", ctoMode: state.threadState?.ctoMode ?? state.brief?.ctoMode ?? "milestone", remoteMode: !isLocal(),
+      advisorBusy: state.busyOp === "advisor", ctoMode: state.threadState?.ctoMode ?? state.brief?.ctoMode ?? "milestone", remoteMode: !isLocal(), docked,
     };
   };
   const showCurrent = (): void => { const next = currentVm(), b = deps.bubble(); if (next && b) b.show(next); };
@@ -185,7 +187,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         if (userText) askHistory = [...askHistory, { role: "user" as const, text: userText }, { role: "assistant" as const, text: final.text }].slice(-12);
         vm = { ...baseVm(final.verdict === "complete" ? tr("小助手 · 随时问我", "Companion · ask me anything") : tr("小助手回复", "Companion reply"),
             final.verdict === "complete" ? "ok" : final.verdict === "waiting_user" ? "ask" : "warn"),
-          body: final.text, draftPrompt: draft, refs: final.refs.slice(0, 4), primaryLabel: draft ? draftLabel(draft) : "" };
+          body: final.text, bodyInTurns: true, draftPrompt: draft, refs: final.refs.slice(0, 4), primaryLabel: draft ? draftLabel(draft) : "" };
         showCurrent();
       } else {
         const built = buildBubbleFromFinal(final, routeLabel(), tr, { automatic, mode });
@@ -216,6 +218,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   const failBubble = (e: unknown): void => { errorText = plainErrorText(companionErrorCode(e), tr); deps.fail(e); if (deps.bubble()?.isVisible() || vm) showCurrent(); };
 
   const runAnalyzeUnified: BubbleFlow["runAnalyzeUnified"] = async (mode, opts) => {
+    if (isConfigBusy()) return;
     const automatic = opts?.automatic === true;
     if (isManualBusy()) return;
     const atEpoch = client.epoch(), myOp = automatic ? opSeq : ++opSeq;
@@ -247,6 +250,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   };
 
   const runRewriteBubble = async (text: string): Promise<void> => {
+    if (isConfigBusy()) return;
     if (isManualBusy()) return;
     if (!text.trim()) { deps.toast(tr("先写一句大白话，我再帮你说清楚。", "Write a plain sentence first.")); return; }
     const atEpoch = client.epoch(), myOp = ++opSeq;
@@ -265,6 +269,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   };
 
   const runAdvisor: BubbleFlow["runAdvisor"] = async (opts) => {
+    if (isConfigBusy()) return;
     if (isManualBusy()) return;
     const auto = opts.automatic === true;
     if (!isLocal()) {
@@ -301,6 +306,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   };
 
   const runBriefHandoff = async (): Promise<void> => {
+    if (isConfigBusy()) return;
     if (isManualBusy()) return;
     if (!isLocal()) { errorText = tr("交接单仅本机项目可用，远端会话请继续用当前对话。", "Handoff brief is local-only."); if (!vm) vm = baseVm(tr("小助手 · 随时问我", "Companion · ask me anything"), "ok"); showCurrent(); return; }
     const atEpoch = client.epoch(), myOp = ++opSeq;
@@ -321,12 +327,12 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     } catch (e) { if (alive()) failBubble(e); } finally { finishBusy(atEpoch, myOp); }
   };
 
-  const runAsk = (text: string): void => {
+  const runAsk = (text: string, clearInput = true): void => {
     deps.autopilot?.cancel();
-    if (isManualBusy()) return;
+    if (isAnyBusy()) return;
     const trimmed = text.trim();
     if (!trimmed) { deps.toast(tr("先写一句，我再帮你看。", "Type something first.")); return; }
-    askDraft = ""; deps.bubble()?.clearInput();
+    if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); }
     void runAnalyzeUnified("director", { automatic: false, text: trimmed, source: "bubble" });
   };
 
@@ -355,7 +361,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     reset(): void {
       deps.autopilot?.reset(); deps.ghost?.reset();
       opSeq += 1; manualBusy = false; vm = null; askHistory = []; askDraft = "";
-      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false;
+      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; docked = true;
       deps.bubble()?.clearInput(); deps.bubble()?.hide();
     },
     syncMicroPill,
@@ -435,6 +441,10 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
           deps.syncMascot(); repaint(); break;
         case "bubble-handoff": void runBriefHandoff(); break;
         case "toggle-quick-settings": quickSettingsOpen = !quickSettingsOpen; repaint(); break;
+        case "toggle-dock": docked = !docked; repaint(); break;
+        case "starter-progress": case "starter-check": case "starter-next": {
+          const t = starterAskText(action, tr); if (t) runAsk(t, false); break;
+        }
         case "open-settings": deps.openSettings(); break;
         case "open-drawer": deps.openDrawer(); break;
         default: break;
@@ -463,13 +473,15 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         void deps.toggleSupervise(checked).then(() => { syncMicroPill(); repaint(); });
       } else if (setting === "advisorAuto") {
         void client.saveSettings({ advisor: { autoEscalate: checked } }).then(() => repaint());
-      } else if (setting === "backend") {
-        void client.saveSettings(buildBackendSwitchPatch(value === "claude-code" ? "claude-code" : "muse-code", state.models)).then(() => repaint());
-      } else if (setting === "model") {
-        const preset = state.models.find((m) => m.modelId === value);
-        void client.saveSettings({ modelId: value, ...(preset ? { effort: preset.effort } : {}) }).then(() => repaint());
-      } else if (setting === "effort") {
-        void client.saveSettings({ effort: narrowEffort(value, state.settings?.effort ?? "medium") }).then(() => repaint());
+      } else if (setting === "backend" || setting === "model" || setting === "effort") {
+        if (isAnyBusy()) { repaint(); return; }
+        const p = setting === "backend"
+          ? client.saveSettings(buildBackendSwitchPatch(narrowBackend(value) ?? "muse-code", state.models))
+          : setting === "model"
+            ? (() => { const preset = state.models.find((m) => m.modelId === value); return client.saveSettings({ modelId: value, ...(preset ? { effort: preset.effort } : {}) }); })()
+            : client.saveSettings({ effort: narrowEffort(value, state.settings?.effort ?? "max") });
+        void p.then(() => repaint());
+        repaint();
       }
     },
   };

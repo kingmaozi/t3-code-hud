@@ -731,7 +731,7 @@ test("M6R1 P1-01: cancelled late analyze/advisor/handoff packets never fill, ref
   bubbleAction(h2,"quick-advisor"); await sleep(20);
   bubbleAction(h2,"bubble-cancel"); await sleep();
   gate2.resolve(); await sleep(30);
-  excludes(bubble(h2).innerHTML,"外援深度建议","没有跑偏");
+  excludes(bubble(h2).innerHTML,"外援深度建议","没有跑偏，先补自测再收尾");
   eq(rpcCalls(h2,"advisor:run").length,1);
   const gate3=deferred();
   const h3=await mounted(async(a,p)=>{ if(a.endsWith("brief:refresh")) await gate3.promise; return defaultRpc(a,p); });
@@ -1067,11 +1067,11 @@ test("M8 high-risk draft detection covers commands/git/db/funds/secrets case-ins
   }
 });
 
-test("M8 defaults sync: effort medium, timeout 60, maxRounds 5 clamped 1..20, settings input max=20", async () => {
+test("M8 defaults sync: effort max, timeout 60, maxRounds 5 clamped 1..20, settings input max=20", async () => {
   const h = await mounted(), hooks = h.hooks;
   eq(typeof hooks.narrowSettings, "function"); eq(typeof hooks.clampMaxRounds, "function"); eq(typeof hooks.clampTimeoutSecs, "function");
   const d = hooks.narrowSettings({});
-  eq(d.effort, "medium"); eq(d.timeoutSecs, 60); eq(d.supervision.maxRounds, 5); eq(d.supervision.l2AutoSendExperimental, false);
+  eq(d.effort, "max"); eq(d.timeoutSecs, 60); eq(d.supervision.maxRounds, 5); eq(d.supervision.l2AutoSendExperimental, false);
   eq(hooks.clampMaxRounds(0), 1); eq(hooks.clampMaxRounds(1), 1); eq(hooks.clampMaxRounds(20), 20);
   eq(hooks.clampMaxRounds(21), 20); eq(hooks.clampMaxRounds(999), 20); eq(hooks.clampMaxRounds(NaN), 5);
   eq(hooks.clampTimeoutSecs(NaN), 60); eq(hooks.clampTimeoutSecs(0), 1); eq(hooks.clampTimeoutSecs(999), 90);
@@ -2132,3 +2132,354 @@ test("Wave2B R3 P1-6: switching before a queued manual stop runs still cleans up
   h.instance.dispose(); await flushRpc();
   deep(rpcCalls(h, "supervise:stop").map(p => p.threadId), ["t1", "t2"]);
 });
+
+test("Wave4B: default max effort, 3 backends (muse-code/codex/claude-code), and composer pickers sync", async () => {
+  let cfg = { ...SETTINGS };
+  const h = await mounted((a, p) => {
+    if (a === "companion:config:get") return { ok: true, config: cfg };
+    if (a === "companion:config:set") {
+      const patch = p.config || {};
+      cfg = { ...cfg, ...patch, redaction: { ...cfg.redaction, ...patch.redaction }, supervision: { ...cfg.supervision, ...patch.supervision } };
+      return { ok: true, config: cfg };
+    }
+    return defaultRpc(a, p);
+  });
+  eq(h.hooks.narrowSettings({}).effort, "max");
+  eq(h.hooks.narrowSettings({ backend: "codex", modelId: "gpt-6.3-astra", effort: "max" }).backend, "codex");
+  eq(MODELS.length, 11);
+  eq(MODELS.filter((m) => m.backend === "codex").length, 3);
+
+  const hm = await mounted((a, p) => a === "companion:models:list"
+    ? { ok: true, models: [{ backend: "bogus", modelId: "bad-model", effort: "low", default: false }, { backend: "codex", modelId: "gpt-6.2-sol", effort: "high", default: false }] }
+    : defaultRpc(a, p));
+  change(hm, "Backend", "codex"); await sleep();
+  const filteredPatch = rpcCalls(hm, "config:set").at(-1).config;
+  eq(filteredPatch.backend, "codex"); eq(filteredPatch.modelId, "gpt-6.2-sol"); eq(filteredPatch.effort, "high");
+  const filteredHtml = pane(hm, true).innerHTML;
+  includes(filteredHtml, "gpt-6.2-sol"); excludes(filteredHtml, "bad-model", "bogus");
+  hm.instance.dispose();
+
+  includes(pane(h, true).innerHTML, 'value="codex"');
+  change(h, "Backend", "codex"); await sleep();
+  const codexPatch = rpcCalls(h, "config:set").at(-1).config;
+  eq(codexPatch.backend, "codex"); eq(codexPatch.modelId, "gpt-6.3-astra"); eq(codexPatch.effort, "max");
+
+  h.mountComposer(); openBubble(h); await sleep();
+  const backendSel = bubble(h).querySelector('[data-bubble-setting="backend"]');
+  ok(backendSel); eq(backendSel.tagName, "SELECT");
+  eq(backendSel.value, "codex");
+  ok(backendSel.children.some((o) => o.value === "codex"));
+
+  backendSel.value = "claude-code";
+  bubble(h).dispatch("change", { target: backendSel }); await sleep();
+  const ccPatch = rpcCalls(h, "config:set").at(-1).config;
+  eq(ccPatch.backend, "claude-code"); eq(ccPatch.modelId, "muse/muse-ember-1.1[1m]"); eq(ccPatch.effort, "max");
+
+  const effortSel = bubble(h).querySelector('[data-bubble-setting="effort"]');
+  ok(effortSel); eq(effortSel.tagName, "SELECT");
+  effortSel.value = "high";
+  bubble(h).dispatch("change", { target: effortSel }); await sleep();
+  eq(rpcCalls(h, "config:set").at(-1).config.effort, "high");
+
+  bubbleAction(h, "toggle-quick-settings"); await sleep();
+  includes(bubble(h).innerHTML, 'option value="claude-code" selected');
+  h.instance.dispose();
+});
+
+test("Wave4B: sidechat default, welcome canvas, starter-next director ask, and body deduplication", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep();
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root); ok(root.classList.contains("is-sidechat"));
+  const css = h.styles.join("\n");
+  includes(css, ".t3-comp-bubble.is-sidechat{position:fixed;top:52px;right:12px;bottom:14px;width:416px", ".t3-comp-bubble.is-floating{height:min(560px,calc(100vh - 150px))");
+  const baseRule = css.match(/\.t3-comp-bubble\{([^}]*)\}/)?.[1] ?? "";
+  includes(baseRule, "width:392px");
+
+  const welcomeHtml = bubble(h).innerHTML;
+  includes(welcomeHtml, "有什么想聊的？", "随时问我主会话进度、查缺补漏，或说说你的目标", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+
+  bubbleAction(h, "starter-next"); await sleep();
+  const call = rpcCalls(h, "analyze").at(-1);
+  ok(call); eq(call.mode, "director"); ok(call.text.includes("下一步"));
+  const afterHtml = bubble(h).innerHTML;
+  eq(afterHtml.split("还差自测").length - 1, 1);
+  includes(afterHtml, 'data-bubble-action="primary"', 'data-bubble-action="evidence"');
+  h.instance.dispose();
+
+  const h2 = await mounted();
+  h2.mountComposer(); click(h2, "analyze"); await sleep();
+  const verdictHtml = bubble(h2).innerHTML;
+  ok(verdictHtml.split("还差自测").length - 1 >= 1);
+  includes(verdictHtml, "t3-comp-bubble-body");
+  h2.instance.dispose();
+});
+
+test("Wave4B: toggle-dock switches sidechat/floating and resize handle clamps and cleans up listeners", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep();
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root); ok(root.classList.contains("is-sidechat"));
+
+  bubbleAction(h, "toggle-dock"); await sleep();
+  ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
+  bubbleAction(h, "toggle-dock"); await sleep();
+  ok(root.classList.contains("is-sidechat")); ok(!root.classList.contains("is-floating"));
+
+  const handle = bubble(h).querySelector(".t3-comp-resize-handle");
+  ok(handle);
+  root._rect.width = 416;
+  handle.dispatch("pointerdown", { clientX: 400, pointerId: 1, preventDefault() {} });
+  handle.dispatch("pointermove", { clientX: 300 });
+  eq(root.style.width, "516px");
+  handle.dispatch("pointermove", { clientX: -500 });
+  eq(root.style.width, "640px");
+  handle.dispatch("pointerup", { pointerId: 1 });
+  eq(handle._listeners.get("pointermove")?.size ?? 0, 0);
+  eq(handle._listeners.get("pointerup")?.size ?? 0, 0);
+
+  handle.dispatch("pointerdown", { clientX: 400, pointerId: 2, preventDefault() {} });
+  bubbleAction(h, "close"); await sleep();
+  eq(handle._listeners.get("pointermove")?.size ?? 0, 0);
+  eq(handle._listeners.get("pointerup")?.size ?? 0, 0);
+
+  openBubble(h); await sleep();
+  const handle2 = bubble(h).querySelector(".t3-comp-resize-handle");
+  ok(handle2);
+  handle2.dispatch("pointerdown", { clientX: 400, pointerId: 3, preventDefault() {} });
+  h.instance.dispose();
+  eq(handle2._listeners.get("pointermove")?.size ?? 0, 0);
+  eq(handle2._listeners.get("pointerup")?.size ?? 0, 0);
+});
+
+// ---- Wave4B R2 (R1 P1-01..03 + NOTE1..5): red before the fix ----
+test("Wave4B R2 P1-01: config write in flight disables entries/selects and blocks ask/advisor/handoff until saved", async () => {
+  const gate = deferred();
+  let cfg = { ...SETTINGS };
+  const h = await mounted(async (a, p) => {
+    if (a === "companion:config:get") return { ok: true, config: cfg };
+    if (a === "companion:config:set") {
+      await gate.promise;
+      const patch = p.config || {};
+      cfg = { ...cfg, ...patch, redaction: { ...cfg.redaction, ...patch.redaction }, supervision: { ...cfg.supervision, ...patch.supervision } };
+      return { ok: true, config: cfg };
+    }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "toggle-quick-settings"); await sleep();
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  const advisorBefore = rpcCalls(h, "advisor:run").length;
+  const refreshBefore = rpcCalls(h, "brief:refresh").length;
+  const configBefore = rpcCalls(h, "config:set").length;
+  const backendSel = bubble(h).querySelectorAll('[data-bubble-setting="backend"]').at(-1);
+  ok(backendSel);
+  backendSel.value = "codex";
+  bubble(h).dispatch("change", { target: backendSel }); await sleep(20);
+  eq(rpcCalls(h, "config:set").length, configBefore + 1);
+  const askBtn = bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
+  ok(askBtn); eq(askBtn.disabled, true);
+  const effortSel = bubble(h).querySelectorAll('[data-bubble-setting="effort"]').at(-1);
+  ok(effortSel); eq(effortSel.disabled, true); eq(backendSel.disabled, true);
+  ok(bubble(h).querySelectorAll('[data-bubble-setting="backend"]').every((s) => s.disabled === true), "every backend select disabled while config in flight");
+  ok(bubble(h).querySelectorAll('[data-bubble-setting="model"]').every((s) => s.disabled === true), "every model select disabled while config in flight");
+  setBubbleInput(h, "配置中提问");
+  bubbleAction(h, "bubble-ask"); await sleep(20);
+  eq(rpcCalls(h, "analyze").length, analyzeBefore);
+  eq(bubbleInput(h).value, "配置中提问");
+  bubbleAction(h, "quick-advisor"); await sleep(20);
+  eq(rpcCalls(h, "advisor:run").length, advisorBefore);
+  bubbleAction(h, "bubble-handoff"); await sleep(20);
+  eq(rpcCalls(h, "brief:refresh").length, refreshBefore);
+  gate.resolve(); await sleep(40);
+  eq(askBtn.disabled, false);
+  eq(backendSel.disabled, false);
+  eq(backendSel.value, "codex");
+  h.instance.dispose();
+});
+
+test("Wave4B R2 P1-02: backend/model/effort change during in-flight analyze is ignored and select restored, never config:set", async () => {
+  const gate = deferred();
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith(":analyze")) await gate.promise;
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  setBubbleInput(h, "分析中问题");
+  bubbleAction(h, "bubble-ask"); await sleep(20);
+  eq(rpcCalls(h, "analyze").length, 1);
+  const backendSel = bubble(h).querySelector('[data-bubble-setting="backend"]');
+  const effortSel = bubble(h).querySelector('[data-bubble-setting="effort"]');
+  ok(backendSel); ok(effortSel);
+  backendSel.value = "codex";
+  bubble(h).dispatch("change", { target: backendSel }); await sleep(20);
+  eq(rpcCalls(h, "config:set").length, 0);
+  eq(backendSel.value, "muse-code");
+  effortSel.value = "low";
+  bubble(h).dispatch("change", { target: effortSel }); await sleep(20);
+  eq(rpcCalls(h, "config:set").length, 0);
+  eq(effortSel.value, "max");
+  gate.resolve(); await sleep(30);
+  eq(rpcCalls(h, "config:set").length, 0);
+  backendSel.value = "codex";
+  bubble(h).dispatch("change", { target: backendSel }); await sleep(30);
+  eq(rpcCalls(h, "config:set").length, 1);
+  eq(rpcCalls(h, "config:set").at(-1).config.backend, "codex");
+  h.instance.dispose();
+});
+
+test("Wave4B R2 P1-03: autopilot bar fixed outside scroll container; scroll preserved except on new turns", async () => {
+  const { h, m } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  await sleep(200);
+  const html = bubble(h).innerHTML;
+  const controlIdx = html.indexOf("t3-comp-control-bar");
+  const autopilotIdx = html.indexOf("t3-comp-autopilot-bar");
+  const scrollIdx = html.indexOf("t3-comp-bubble-scroll");
+  ok(controlIdx >= 0 && autopilotIdx > controlIdx && scrollIdx > autopilotIdx, "autopilot bar must sit between controlBar and scroll div");
+  includes(html, "立即暂停托管");
+  h.instance.dispose(); m.shell.remove();
+  const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
+  includes(renderSrc, 'controlBar + autopilotBar + `<div class="t3-comp-bubble-scroll">` + scrollBody + quickSettings');
+  excludes(renderSrc, '`<div class="t3-comp-bubble-scroll">` + autopilotBar + scrollBody');
+  const bubbleSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble.ts"), "utf8");
+  includes(bubbleSrc, "lastTurnsCount", "prevScrollTop", "nextTurnsCount > lastTurnsCount", "Math.min(prevScrollTop, sc.scrollHeight)");
+  ok((bubbleSrc.split("lastTurnsCount = 0").length - 1) >= 2, "lastTurnsCount reset in hide() and dispose()");
+});
+
+test("Wave4B R2 NOTE-1: ask body deduped via bodyInTurns only; later verdict with same text still shows body", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "starter-next"); await sleep();
+  eq(bubble(h).innerHTML.split("还差自测").length - 1, 1);
+  click(h, "analyze"); await sleep();
+  eq(bubble(h).innerHTML.split("还差自测").length - 1, 2);
+  includes(bubble(h).innerHTML, "t3-comp-bubble-body");
+  h.instance.dispose();
+  const flowSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-flow.ts"), "utf8");
+  const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
+  includes(flowSrc, "bodyInTurns: true");
+  includes(renderSrc, "bodyInTurns", "!vm.bodyInTurns");
+});
+
+test("Wave4B R2 NOTE-2: starter pills preserve unsent draft; normal ask still clears; welcome gate complete", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep();
+  setBubbleInput(h, "我还没发出去的草稿");
+  bubbleAction(h, "starter-check"); await sleep();
+  eq(bubbleInput(h).value, "我还没发出去的草稿");
+  setBubbleInput(h, "正式问题");
+  bubbleAction(h, "bubble-ask"); await sleep();
+  eq(rpcCalls(h, "analyze").at(-1).mode, "director");
+  eq(bubbleInput(h).value, "");
+  h.instance.dispose();
+  const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
+  includes(renderSrc, "!vm.draftPrompt", "!vm.primaryLabel", "!vm.evidenceText", "!vm.statusText", "vm.refs.length === 0");
+  const flowSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-flow.ts"), "utf8");
+  includes(flowSrc, "runAsk(t, false)");
+});
+
+test("Wave4B R2 NOTE-3/5: floating height capped for 640px windows; dark user turn contrast", async () => {
+  const h = await mounted();
+  const css = h.styles.join("\n");
+  includes(css, ".t3-comp-bubble.is-floating{height:auto;min-height:min(340px,calc(100vh - 200px));max-height:min(520px,calc(100vh - 180px))");
+  includes(css, "@media (prefers-color-scheme:dark){.t3-comp-ask-turn.is-user{background:rgba(37,99,235,.32);color:#f8fafc}}");
+  h.instance.dispose();
+});
+
+test("Wave4B R2 NOTE-4: resize drag listens to lostpointercapture and cleans up on capture loss", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep();
+  const handle = bubble(h).querySelector(".t3-comp-resize-handle");
+  ok(handle);
+  handle.dispatch("pointerdown", { clientX: 400, pointerId: 7, preventDefault() {} });
+  eq(handle._listeners.get("lostpointercapture")?.size ?? 0, 1);
+  handle.dispatch("lostpointercapture", { pointerId: 7 });
+  eq(handle._listeners.get("pointermove")?.size ?? 0, 0);
+  eq(handle._listeners.get("pointerup")?.size ?? 0, 0);
+  eq(handle._listeners.get("lostpointercapture")?.size ?? 0, 0);
+  h.instance.dispose();
+});
+
+test("Wave4B R2 source contract: isConfigBusy/isOpBusy/isAnyBusy, setSelectDisabled, busy-disabled selects, entry guards", () => {
+  const flowSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-flow.ts"), "utf8");
+  const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
+  const bubbleSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble.ts"), "utf8");
+  includes(flowSrc, 'state.busyOp === "config"', "isConfigBusy", "isOpBusy", "isAnyBusy()", "busy: isAnyBusy()");
+  ok((flowSrc.split("if (isConfigBusy()) return;").length - 1) >= 4, "config-busy entry guards on analyze/rewrite/advisor/handoff");
+  includes(bubbleSrc, "setSelectDisabled");
+  ok((renderSrc.split('data-bubble-setting="backend"${busyDisabledAttr}').length - 1) >= 2, "backend selects busy-disabled in quick settings and bottom bar");
+  ok((renderSrc.split('data-bubble-setting="effort"${busyDisabledAttr}').length - 1) >= 2, "effort selects busy-disabled in quick settings and bottom bar");
+  includes(renderSrc, 'data-bubble-setting="model"${busyDisabledAttr}');
+});
+
+for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
+  test(`Wave4B R3 P1-01: supervise:${supervise} cannot unlock a pending backend save (${succeeds ? "success" : "failure"})`, async t => {
+    const gate = deferred();
+    let cfg = SETTINGS, mounting = true;
+    const h = await mounted(async (a, p) => {
+      if (a === "companion:config:get") return { ok: true, config: cfg };
+      if (a === "companion:supervise:start" && supervise === "start" && mounting) return { ok: true, supervising: false };
+      if (a === "companion:config:set") {
+        await gate.promise;
+        if (!succeeds) return { ok: false, error: { code: "COMPANION_UNAVAILABLE", message: "save failed" } };
+        cfg = defaultRpc(a, p).config;
+        return { ok: true, config: cfg };
+      }
+      return defaultRpc(a, p);
+    });
+    mounting = false;
+    t.after(() => { gate.resolve(); h.instance.dispose(); });
+    h.mountComposer(); openBubble(h); bubbleAction(h, "toggle-quick-settings");
+    const setting = name => bubble(h).querySelectorAll(`[data-bubble-setting="${name}"]`).at(-1);
+    const askBtn = bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
+    const backend = setting("backend"), effort = setting("effort");
+    backend.value = "codex";
+    bubble(h).dispatch("change", { target: backend });
+    await flushRpc();
+    eq(rpcCalls(h, "config:set").length, 1);
+    eq(rpcCalls(h, "config:set")[0].config.backend, "codex");
+    eq(askBtn.disabled, true);
+
+    const toggle = setting("supervising");
+    eq(toggle.checked, supervise === "stop");
+    const before = rpcCalls(h, "supervise:" + supervise).length;
+    toggle.checked = !toggle.checked;
+    bubble(h).dispatch("change", { target: toggle });
+    await flushRpc();
+    eq(rpcCalls(h, "supervise:" + supervise).length, before + 1);
+    eq(setting("supervising").checked, supervise === "start");
+    eq(askBtn.disabled, true, "supervision finished before config:set");
+    eq(backend.disabled, true); eq(effort.disabled, true);
+    const dynamic = bubble(h).querySelector(".t3-comp-bubble-dynamic");
+    for (const key of ["backend", "model", "effort"]) includes(dynamic.innerHTML, `data-bubble-setting="${key}" disabled`);
+    effort.value = "low";
+    bubble(h).dispatch("change", { target: effort });
+    eq(effort.value, cfg.effort);
+
+    bubbleAction(h, "toggle-quick-settings");
+    eq(bubble(h).querySelector('[data-bubble-action="starter-next"]').disabled, true);
+    bubbleAction(h, "starter-next");
+    const draft = "切换底座时保留这句";
+    const el = setBubbleInput(h, draft);
+    bubbleAction(h, "bubble-ask"); submitBubble(h, el);
+    bubbleAction(h, "bubble-handoff");
+    click(h, "analyze"); click(h, "advisor-run");
+    input(h, "RewriteText", draft); click(h, "rewrite-submit");
+    await flushRpc();
+    for (const action of ["analyze", "advisor:run", "rewrite", "brief:refresh"]) eq(rpcCalls(h, action).length, 0, action);
+    eq(bubbleInput(h).value, draft);
+
+    gate.resolve(); await flushRpc();
+    eq(rpcCalls(h, "config:set").length, 1);
+    eq(askBtn.disabled, false); eq(backend.disabled, false); eq(effort.disabled, false);
+    eq(backend.value, succeeds ? "codex" : "muse-code");
+    eq(backend.value, cfg.backend); eq(effort.value, cfg.effort);
+    bubbleAction(h, "toggle-quick-settings");
+    for (const value of [cfg.backend, cfg.modelId, cfg.effort]) includes(dynamic.innerHTML, `option value="${value}" selected`);
+    eq(bubbleInput(h).value, draft);
+    bubbleAction(h, "bubble-ask"); await flushRpc();
+    eq(rpcCalls(h, "analyze").length, 1);
+    eq(rpcCalls(h, "analyze")[0].text, draft);
+    includes(bubble(h).innerHTML, "还差自测");
+  });
+}
