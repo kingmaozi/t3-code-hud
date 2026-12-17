@@ -1,5 +1,8 @@
 //! Host-bound, read-only workspace evidence. Model paths never reach Git.
-use crate::{Error, Result, ScopeKey, sync::latest_run_order};
+use crate::{
+    Error, Result, ScopeKey,
+    sync::{columns, latest_run_order},
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
@@ -23,6 +26,13 @@ pub struct WorkspaceSummary {
     pub plan_completed: usize,
     pub plan_total: usize,
     pub sibling_threads: usize,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectActivity {
+    pub active_sessions: usize,
+    pub total_human_turns: usize,
 }
 
 #[derive(Serialize)]
@@ -250,6 +260,76 @@ impl<'a> Workspace<'a> {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn project_activity(&self) -> ProjectActivity {
+        self.project_activity_inner().unwrap_or_default()
+    }
+    fn project_activity_inner(&self) -> Result<ProjectActivity> {
+        if !still_bound(&self.guard) {
+            return Ok(ProjectActivity::default());
+        }
+        let Some(db) = t3_telemetry::store::open_readonly_sqlite(self.state)? else {
+            return Ok(ProjectActivity::default());
+        };
+        let thread_cols = columns(&db, "orchestration_v2_projection_threads")?;
+        if !thread_cols.contains("thread_id") || !thread_cols.contains("project_id") {
+            return Ok(ProjectActivity::default());
+        }
+        let mut thread_where = String::from("t.project_id=?1");
+        if thread_cols.contains("deleted_at") {
+            thread_where.push_str(" AND t.deleted_at IS NULL");
+        }
+        if thread_cols.contains("archived_at") {
+            thread_where.push_str(" AND t.archived_at IS NULL");
+        }
+        let active_sessions: i64 = db.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM orchestration_v2_projection_threads t WHERE {thread_where}"
+            ),
+            [&self.scope.project_id],
+            |r| r.get(0),
+        )?;
+        let active_sessions = usize::try_from(active_sessions).map_err(|_| Error::Invalid)?;
+        let msg_cols = columns(&db, "orchestration_v2_projection_messages")?;
+        if !msg_cols.contains("thread_id") || !msg_cols.contains("role") {
+            return Ok(ProjectActivity {
+                active_sessions,
+                total_human_turns: 0,
+            });
+        }
+        let mut msg_where = String::from("m.role='user'");
+        if msg_cols.contains("streaming") {
+            msg_where.push_str(" AND COALESCE(m.streaming,0)=0");
+        }
+        if msg_cols.contains("deleted_at") {
+            msg_where.push_str(" AND m.deleted_at IS NULL");
+        }
+        if msg_cols.contains("payload_json") {
+            msg_where.push_str(
+                " AND json_valid(m.payload_json)
+                  AND json_type(m.payload_json)='object'
+                  AND COALESCE(json_extract(m.payload_json,'$.streaming'),0)=0
+                  AND COALESCE(json_extract(m.payload_json,'$.createdBy'),'user')='user'
+                  AND COALESCE(json_type(m.payload_json,'$.delegatedCompletion'),'null') IN ('null','false')
+                  AND COALESCE(json_extract(m.payload_json,'$.deleted'),0)=0
+                  AND COALESCE(json_extract(m.payload_json,'$.revoked'),0)=0
+                  AND COALESCE(json_type(m.payload_json,'$.deletedAt'),'null')='null'",
+            );
+        }
+        let total_human_turns: i64 = db.query_row(
+            &format!(
+                "SELECT COUNT(*)
+                 FROM orchestration_v2_projection_messages m
+                 INNER JOIN orchestration_v2_projection_threads t ON t.thread_id=m.thread_id
+                 WHERE {thread_where} AND {msg_where}"
+            ),
+            [&self.scope.project_id],
+            |r| r.get(0),
+        )?;
+        Ok(ProjectActivity {
+            active_sessions,
+            total_human_turns: usize::try_from(total_human_turns).map_err(|_| Error::Invalid)?,
+        })
     }
 }
 

@@ -22,6 +22,10 @@ pub struct ProjectBrief {
     pub open_gaps: Vec<BriefGap>,
     pub advisor_notes: Vec<AdvisorNote>,
     pub workspace_snapshot: Option<BriefWorkspaceSnapshot>,
+    #[serde(default)]
+    pub last_advisor_project_turns: usize,
+    #[serde(default)]
+    pub last_advisor_project_sessions: usize,
 }
 impl Default for ProjectBrief {
     fn default() -> Self {
@@ -32,6 +36,8 @@ impl Default for ProjectBrief {
             open_gaps: vec![],
             advisor_notes: vec![],
             workspace_snapshot: None,
+            last_advisor_project_turns: 0,
+            last_advisor_project_sessions: 0,
         }
     }
 }

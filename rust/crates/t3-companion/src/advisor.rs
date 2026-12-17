@@ -62,6 +62,22 @@ impl GeminiCliAdvisor {
         Ok(cmd)
     }
     fn probe(&self, cancel: &AtomicBool) -> Result<bool> {
+        // One retry absorbs transient spawn/timeout failures under load; a
+        // definitive Ok(false) (policy disabled) is never retried.
+        let mut attempt = 0;
+        loop {
+            match self.probe_once(cancel) {
+                Ok(available) => return Ok(available),
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= 2 || cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+    fn probe_once(&self, cancel: &AtomicBool) -> Result<bool> {
         let (exit, bytes) = capture(
             self.command()?.arg("status"),
             Duration::from_secs(2),
@@ -173,7 +189,7 @@ fn parse(raw: &str) -> Result<AdvisorResult> {
     let summary = ["summary", "plan", "text", "output", "markdown"]
         .into_iter()
         .find_map(|k| value[k].as_str().filter(|s| !s.trim().is_empty()))
-        .or_else(|| value.as_str())
+        .or_else(|| value.as_str().filter(|s| !s.trim().is_empty()))
         .ok_or(Error::Unavailable)?
         .to_owned();
     if !value.is_object() {

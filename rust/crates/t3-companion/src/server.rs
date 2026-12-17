@@ -311,12 +311,17 @@ impl Service {
         }
         match action {
             "companion:thread:state" | "companion:thread:reportRemoteProjection" => {
-                let raw = workspace().map(|ws| ws.summary());
+                let ws = workspace();
+                let raw = ws.as_ref().map(workspace::Workspace::summary);
                 let summary = raw
                     .as_ref()
                     .map(|s| workspace::clean_value(db.session(scope)?, s))
                     .transpose()?;
                 let hint = if local {
+                    let activity = ws
+                        .as_ref()
+                        .map(|w| w.project_activity())
+                        .unwrap_or_default();
                     Handoff {
                         service: self,
                         scope,
@@ -325,7 +330,7 @@ impl Service {
                         supervising: state.supervising,
                         cancel,
                     }
-                    .hint(raw.as_ref())?
+                    .hint(raw.as_ref(), activity)?
                 } else {
                     Value::Null
                 };
@@ -450,7 +455,12 @@ impl Service {
                     state.rounds += 1;
                 }
                 if local && mode == AnalyzeMode::Verdict {
-                    lock(self.project(scope)?.as_ref())?.observe(scope, &result["verdict"]);
+                    let current_turns = handoff::human_turns(db, scope)?;
+                    lock(self.project(scope)?.as_ref())?.observe(
+                        scope,
+                        &result["verdict"],
+                        current_turns,
+                    );
                 }
                 if mode == AnalyzeMode::Verdict && result["verdict"] != "insufficient_evidence" {
                     state.analyzed_through = state.report["sequence"].as_i64().unwrap_or_default();

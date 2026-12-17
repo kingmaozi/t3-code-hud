@@ -7,7 +7,7 @@ use crate::{
         render_brief_markdown,
     },
     config::AdvisorConfig,
-    workspace::{Workspace, WorkspaceSummary, clean_value},
+    workspace::{ProjectActivity, Workspace, WorkspaceSummary, clean_value},
 };
 use std::collections::HashSet;
 use t3_memory::time::now_epoch_ms;
@@ -15,6 +15,8 @@ use t3_memory::time::now_epoch_ms;
 #[derive(Default)]
 pub(super) struct ProjectState {
     last_auto: Option<Instant>,
+    project_turns_through: usize,
+    project_sessions_through: usize,
     threads: HashMap<String, Progress>,
 }
 #[derive(Default)]
@@ -22,21 +24,45 @@ struct Progress {
     missing: u8,
     runs: u8,
     hygiene_through: usize,
+    stalled_base_turns: usize,
+    stalled_base_plan_completed: Option<usize>,
+    last_verdict_incomplete: bool,
+}
+impl Progress {
+    fn sync_plan(&mut self, turns: usize, plan_completed: usize, plan_total: usize) {
+        match self.stalled_base_plan_completed {
+            Some(base) if plan_completed > base => {
+                self.stalled_base_turns = turns;
+                self.stalled_base_plan_completed = Some(plan_completed);
+            }
+            None if plan_total > 0 => {
+                self.stalled_base_plan_completed = Some(plan_completed);
+            }
+            _ => {}
+        }
+    }
 }
 impl ProjectState {
     fn progress(&mut self, scope: &ScopeKey) -> &mut Progress {
         self.threads.entry(scope.thread_id.to_owned()).or_default()
     }
-    pub(super) fn observe(&mut self, scope: &ScopeKey, verdict: &Value) {
+    pub(super) fn observe(&mut self, scope: &ScopeKey, verdict: &Value, current_turns: usize) {
         let p = self.progress(scope);
-        p.missing = if matches!(
-            verdict.as_str(),
-            Some("missing_items" | "insufficient_evidence")
-        ) {
-            p.missing.saturating_add(1)
-        } else {
-            0
-        };
+        match verdict.as_str() {
+            Some("missing_items" | "insufficient_evidence") => {
+                p.missing = p.missing.saturating_add(1);
+                p.last_verdict_incomplete = true;
+            }
+            Some("complete") => {
+                p.missing = 0;
+                p.last_verdict_incomplete = false;
+                p.stalled_base_turns = current_turns;
+                p.stalled_base_plan_completed = None;
+            }
+            _ => {
+                p.missing = 0;
+            }
+        }
     }
     fn cooldown(&self, now: Instant, cfg: &AdvisorConfig) -> u64 {
         self.last_auto.map_or(0, |last| {
@@ -45,24 +71,44 @@ impl ProjectState {
         })
     }
 }
-fn trigger(
-    p: &Progress,
-    cfg: &AdvisorConfig,
+struct TriggerInput {
     dirty: usize,
-    incomplete: bool,
+    plan_completed: usize,
+    plan_total: usize,
     turns: usize,
+    project_turns: usize,
+    project_sessions: usize,
+    project_turns_through: usize,
+    project_sessions_through: usize,
     cooldown: u64,
-) -> Option<&'static str> {
-    if cooldown != 0 || p.runs >= cfg.max_auto_per_thread {
+}
+fn trigger(p: &Progress, cfg: &AdvisorConfig, input: &TriggerInput) -> Option<&'static str> {
+    if input.cooldown != 0 || p.runs >= cfg.max_auto_per_thread {
         return None;
     }
-    let threshold = usize::from(cfg.turns_hygiene_threshold);
+    let incomplete = input.plan_completed < input.plan_total;
+    let hygiene_thr = usize::from(cfg.turns_hygiene_threshold).max(1);
+    let stalled_thr = usize::from(cfg.stalled_turns_threshold);
+    let proj_turns_thr = usize::from(cfg.project_turns_threshold).max(1);
+    let proj_sessions_thr = usize::from(cfg.project_sessions_threshold).max(1);
+    let stalled_plan = incomplete
+        && p.stalled_base_plan_completed
+            .is_none_or(|base| input.plan_completed <= base);
     if p.missing >= 2 {
         Some("consecutive_missing")
-    } else if dirty >= usize::from(cfg.dirty_files_threshold) && incomplete {
+    } else if input.dirty >= usize::from(cfg.dirty_files_threshold) && incomplete {
         Some("large_diff_drift")
-    } else if turns / threshold > p.hygiene_through / threshold {
+    } else if input.turns.saturating_sub(p.stalled_base_turns) >= stalled_thr
+        && (stalled_plan || input.dirty > 0 || p.last_verdict_incomplete)
+    {
+        Some("stalled_progress")
+    } else if input.turns / hygiene_thr > p.hygiene_through / hygiene_thr {
         Some("memory_hygiene_due")
+    } else if input.project_turns / proj_turns_thr > input.project_turns_through / proj_turns_thr
+        || input.project_sessions / proj_sessions_thr
+            > input.project_sessions_through / proj_sessions_thr
+    {
+        Some("project_turns_due")
     } else {
         None
     }
@@ -103,6 +149,15 @@ fn optional<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>> {
         .map(|_| string(p, k))
         .transpose()
 }
+pub(super) fn human_turns(db: &Store, scope: &ScopeKey) -> Result<usize> {
+    let count: i64 = db.db.query_row(
+        "SELECT count(*) FROM companion_messages WHERE scope_key=? AND actor='Human'
+         AND role='user' AND deleted=0 AND streaming_state=0",
+        [scope.canonical()?],
+        |r| r.get(0),
+    )?;
+    usize::try_from(count).map_err(|_| Error::Invalid)
+}
 impl Handoff<'_> {
     fn allowed(&self) -> bool {
         self.supervising
@@ -110,40 +165,62 @@ impl Handoff<'_> {
             && self.cfg.advisor.auto_escalate
             && !self.cfg.muted_threads.contains(&self.scope.thread_id)
     }
-    fn turns(&self) -> Result<usize> {
-        let count: i64 = self.db.db.query_row(
-            "SELECT count(*) FROM companion_messages WHERE scope_key=? AND actor='Human'
-             AND role='user' AND deleted=0 AND streaming_state=0",
-            [self.scope.canonical()?],
-            |r| r.get(0),
-        )?;
-        usize::try_from(count).map_err(|_| Error::Invalid)
-    }
-    pub(super) fn hint(&self, w: Option<&WorkspaceSummary>) -> Result<Value> {
+    pub(super) fn hint(
+        &self,
+        w: Option<&WorkspaceSummary>,
+        activity: ProjectActivity,
+    ) -> Result<Value> {
         let cfg = &self.cfg.advisor;
         let available = cfg.enabled && self.service.available()?;
-        let turns = self.turns()?;
+        let turns = human_turns(self.db, self.scope)?;
+        let key = project_brief_key(&self.scope.project_id)?;
+        let disk = load_brief(&self.service.hub, &key)?;
         let project = self.service.project(self.scope)?;
         let mut project = lock(&project)?;
+        project.project_turns_through = project
+            .project_turns_through
+            .max(disk.last_advisor_project_turns);
+        project.project_sessions_through = project
+            .project_sessions_through
+            .max(disk.last_advisor_project_sessions);
+        let project_turns_through = project.project_turns_through;
+        let project_sessions_through = project.project_sessions_through;
         let cooldown = project.cooldown(Instant::now(), cfg);
         let prog = project.progress(self.scope);
+        if let Some(w) = w {
+            prog.sync_plan(turns, w.plan_completed, w.plan_total);
+        }
         let reason = if self.allowed() && available {
             w.and_then(|w| {
                 trigger(
                     prog,
                     cfg,
-                    w.dirty_files,
-                    w.plan_completed < w.plan_total,
-                    turns,
-                    cooldown,
+                    &TriggerInput {
+                        dirty: w.dirty_files,
+                        plan_completed: w.plan_completed,
+                        plan_total: w.plan_total,
+                        turns,
+                        project_turns: activity.total_human_turns,
+                        project_sessions: activity.active_sessions,
+                        project_turns_through,
+                        project_sessions_through,
+                        cooldown,
+                    },
                 )
             })
         } else {
             None
         };
-        Ok(
-            json!({"available":available,"triggerReason":reason,"cooldownRemainingSecs":cooldown,"autoRunsUsed":prog.runs,"maxAutoPerThread":cfg.max_auto_per_thread}),
-        )
+        Ok(json!({
+            "available": available,
+            "triggerReason": reason,
+            "cooldownRemainingSecs": cooldown,
+            "autoRunsUsed": prog.runs,
+            "maxAutoPerThread": cfg.max_auto_per_thread,
+            "threadTurns": turns,
+            "projectTurns": activity.total_human_turns,
+            "projectSessions": activity.active_sessions,
+        }))
     }
     fn upsert_entry(&self, brief: &mut ProjectBrief, rule: BriefRule) {
         let same_claim = |existing_id: &str| {
@@ -344,23 +421,44 @@ impl Handoff<'_> {
         }
         let hub = &self.service.hub;
         let mut context = load_brief(hub, key)?;
+        let disk_project_turns = context.last_advisor_project_turns;
+        let disk_project_sessions = context.last_advisor_project_sessions;
         let snapshot = ws.brief_snapshot()?;
+        let activity = ws.project_activity();
         let dirty = snapshot.dirty_files;
-        let incomplete = snapshot.plan_completed < snapshot.plan_total;
-        let turns = self.turns()?;
+        let plan_completed = snapshot.plan_completed;
+        let plan_total = snapshot.plan_total;
+        let turns = human_turns(self.db, self.scope)?;
         let project = self.service.project(self.scope)?;
         let choose = |state: &mut ProjectState| -> Result<&str> {
+            state.project_turns_through = state.project_turns_through.max(disk_project_turns);
+            state.project_sessions_through =
+                state.project_sessions_through.max(disk_project_sessions);
+            state
+                .progress(self.scope)
+                .sync_plan(turns, plan_completed, plan_total);
             if !auto {
                 return Ok(requested.unwrap_or("manual"));
             }
+            let project_turns_through = state.project_turns_through;
+            let project_sessions_through = state.project_sessions_through;
             let cooldown = state.cooldown(Instant::now(), cfg);
+            let prog = state.progress(self.scope);
+            prog.sync_plan(turns, plan_completed, plan_total);
             trigger(
-                state.progress(self.scope),
+                prog,
                 cfg,
-                dirty,
-                incomplete,
-                turns,
-                cooldown,
+                &TriggerInput {
+                    dirty,
+                    plan_completed,
+                    plan_total,
+                    turns,
+                    project_turns: activity.total_human_turns,
+                    project_sessions: activity.active_sessions,
+                    project_turns_through,
+                    project_sessions_through,
+                    cooldown,
+                },
             )
             .filter(|reason| requested.is_none_or(|r| r == *reason))
             .ok_or(Error::Invalid)
@@ -386,11 +484,17 @@ impl Handoff<'_> {
             // Reserve before launch, including failed attempts, so two threads cannot race the cooldown.
             let mut state = lock(&project)?;
             choose(&mut state)?;
+            state.project_turns_through =
+                state.project_turns_through.max(activity.total_human_turns);
+            state.project_sessions_through =
+                state.project_sessions_through.max(activity.active_sessions);
+            state.last_auto = Some(Instant::now());
             let prog = state.progress(self.scope);
-            prog.runs += 1;
+            prog.runs = prog.runs.saturating_add(1);
             prog.missing = 0;
             prog.hygiene_through = prog.hygiene_through.max(turns);
-            state.last_auto = Some(Instant::now());
+            prog.stalled_base_turns = turns;
+            prog.stalled_base_plan_completed = Some(plan_completed);
         }
         let advice = self.service.advisor.advise(
             ws.root(),
@@ -399,7 +503,7 @@ impl Handoff<'_> {
             self.cancel,
         )?;
         let advice: advisor::AdvisorResult = serde_json::from_value(clean_value(vault, advice)?)?;
-        let _guard = lock(&project)?;
+        let mut state = lock(&project)?;
         if self.cancel.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
@@ -419,8 +523,26 @@ impl Handoff<'_> {
                 created_at_ms: now,
             },
         );
+        brief.last_advisor_project_turns = brief
+            .last_advisor_project_turns
+            .max(activity.total_human_turns);
+        brief.last_advisor_project_sessions = brief
+            .last_advisor_project_sessions
+            .max(activity.active_sessions);
         brief.updated_at_ms = now;
         brief.persist(hub, key, vault)?;
+        state.project_turns_through = state
+            .project_turns_through
+            .max(brief.last_advisor_project_turns);
+        state.project_sessions_through = state
+            .project_sessions_through
+            .max(brief.last_advisor_project_sessions);
+        let prog = state.progress(self.scope);
+        prog.missing = 0;
+        prog.last_verdict_incomplete = false;
+        prog.hygiene_through = prog.hygiene_through.max(turns);
+        prog.stalled_base_turns = turns;
+        prog.stalled_base_plan_completed = Some(plan_completed);
         let mut response = result(&brief);
         response["advice"] = json!(advice);
         Ok(response)
@@ -430,37 +552,95 @@ impl Handoff<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn input(
+        dirty: usize,
+        plan_completed: usize,
+        plan_total: usize,
+        turns: usize,
+        cooldown: u64,
+    ) -> TriggerInput {
+        TriggerInput {
+            dirty,
+            plan_completed,
+            plan_total,
+            turns,
+            project_turns: 0,
+            project_sessions: 0,
+            project_turns_through: 0,
+            project_sessions_through: 0,
+            cooldown,
+        }
+    }
     #[test]
     fn exact_thresholds_reset_and_caps() -> Result<()> {
         let cfg = AdvisorConfig::default();
         let scope = ScopeKey::new("local", "p", "w", "t")?;
         let mut s = ProjectState::default();
-        for v in ["missing_items", "complete", "insufficient_evidence"] {
-            s.observe(&scope, &json!(v));
+        for (v, turns) in [
+            ("missing_items", 1),
+            ("complete", 2),
+            ("insufficient_evidence", 3),
+        ] {
+            s.observe(&scope, &json!(v), turns);
         }
-        assert_eq!(trigger(s.progress(&scope), &cfg, 7, true, 15, 0), None);
-        s.observe(&scope, &json!("missing_items"));
+        assert_eq!(
+            trigger(s.progress(&scope), &cfg, &input(7, 0, 1, 7, 0)),
+            None
+        );
+        s.observe(&scope, &json!("missing_items"), 3);
         let p = s.progress(&scope);
         assert_eq!(
-            trigger(p, &cfg, 0, false, 0, 0),
+            trigger(p, &cfg, &input(0, 0, 0, 0, 0)),
             Some("consecutive_missing")
         );
         p.missing = 0;
-        assert_eq!(trigger(p, &cfg, 8, false, 0, 0), None);
-        assert_eq!(trigger(p, &cfg, 8, true, 0, 0), Some("large_diff_drift"));
+        p.last_verdict_incomplete = false;
+        assert_eq!(trigger(p, &cfg, &input(8, 0, 0, 0, 0)), None);
         assert_eq!(
-            trigger(p, &cfg, 0, false, 16, 0),
+            trigger(p, &cfg, &input(8, 0, 1, 0, 0)),
+            Some("large_diff_drift")
+        );
+        p.stalled_base_turns = 2;
+        p.sync_plan(7, 1, 2);
+        assert_eq!(trigger(p, &cfg, &input(0, 1, 2, 7, 0)), None);
+        assert_eq!(
+            trigger(p, &cfg, &input(0, 1, 2, 8, 0)),
+            Some("stalled_progress")
+        );
+        p.sync_plan(8, 2, 3);
+        assert_eq!(p.stalled_base_turns, 8);
+        assert_eq!(trigger(p, &cfg, &input(0, 2, 3, 9, 0)), None);
+        assert_eq!(
+            trigger(p, &cfg, &input(0, 0, 0, 10, 0)),
             Some("memory_hygiene_due")
         );
-        p.hygiene_through = 16;
-        assert_eq!(trigger(p, &cfg, 0, false, 31, 0), None);
+        p.hygiene_through = 10;
+        assert_eq!(trigger(p, &cfg, &input(0, 0, 0, 19, 0)), None);
         assert_eq!(
-            trigger(p, &cfg, 0, false, 32, 0),
+            trigger(p, &cfg, &input(0, 0, 0, 20, 0)),
             Some("memory_hygiene_due")
         );
-        assert_eq!(trigger(p, &cfg, 8, true, 32, 1), None);
-        p.runs = 2;
-        assert_eq!(trigger(p, &cfg, 8, true, 32, 0), None);
+        let mut proj_in = input(0, 0, 0, 19, 0);
+        proj_in.project_turns = 19;
+        proj_in.project_sessions = 3;
+        assert_eq!(trigger(p, &cfg, &proj_in), None);
+        proj_in.project_turns = 20;
+        assert_eq!(trigger(p, &cfg, &proj_in), Some("project_turns_due"));
+        proj_in.project_turns_through = 20;
+        proj_in.project_turns = 39;
+        assert_eq!(trigger(p, &cfg, &proj_in), None);
+        proj_in.project_sessions = 4;
+        assert_eq!(trigger(p, &cfg, &proj_in), Some("project_turns_due"));
+        proj_in.project_sessions_through = 4;
+        assert_eq!(trigger(p, &cfg, &proj_in), None);
+        assert_eq!(trigger(p, &cfg, &input(8, 0, 1, 20, 1)), None);
+        p.runs = 19;
+        assert_eq!(
+            trigger(p, &cfg, &input(8, 0, 1, 20, 0)),
+            Some("large_diff_drift")
+        );
+        p.runs = 20;
+        assert_eq!(trigger(p, &cfg, &input(8, 0, 1, 20, 0)), None);
         let start = Instant::now();
         s.last_auto = Some(start);
         assert_eq!(s.cooldown(start + Duration::from_secs(899), &cfg), 1);

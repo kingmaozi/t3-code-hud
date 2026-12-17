@@ -208,7 +208,7 @@ fn confirmed_ledger_and_caps() -> Result<()> {
 fn automatic_boundaries_cooldown_and_manual_override() -> Result<()> {
     for (name, turns) in [
         ("consecutive_missing", 1),
-        ("memory_hygiene_due", 16),
+        ("memory_hygiene_due", 10),
         ("large_diff_drift", 1),
     ] {
         let f = Fixture::new(name)?;
@@ -260,6 +260,8 @@ fn automatic_boundaries_cooldown_and_manual_override() -> Result<()> {
         assert_eq!(v["brief"]["advisorNotes"][0]["trigger"], name, "{v}");
         let hint = &s.dispatch("companion:thread:state", &p)["advisorHint"];
         assert_eq!(hint["autoRunsUsed"], 1);
+        assert_eq!(hint["maxAutoPerThread"], 20);
+        assert_eq!(hint["threadTurns"], turns);
         assert_eq!(hint["triggerReason"], Value::Null);
         assert!(
             hint["cooldownRemainingSecs"]
@@ -363,11 +365,26 @@ echo unexpected"#,
 fn config_defaults_and_validation() -> Result<()> {
     let old: Settings = serde_json::from_str("{}")?;
     assert!(old.advisor.enabled && old.advisor.auto_escalate);
+    assert_eq!(old.advisor.max_auto_per_thread, 20);
+    assert_eq!(old.advisor.turns_hygiene_threshold, 10);
+    assert_eq!(old.advisor.stalled_turns_threshold, 6);
+    assert_eq!(old.advisor.project_turns_threshold, 20);
+    assert_eq!(old.advisor.project_sessions_threshold, 4);
     for (field, value) in [
         ("cooldownMins", 0),
-        ("maxAutoPerThread", 11),
+        ("cooldownMins", 241),
+        ("maxAutoPerThread", 0),
+        ("maxAutoPerThread", 51),
+        ("dirtyFilesThreshold", 0),
         ("dirtyFilesThreshold", 201),
         ("turnsHygieneThreshold", 3),
+        ("turnsHygieneThreshold", 201),
+        ("stalledTurnsThreshold", 2),
+        ("stalledTurnsThreshold", 51),
+        ("projectTurnsThreshold", 5),
+        ("projectTurnsThreshold", 501),
+        ("projectSessionsThreshold", 1),
+        ("projectSessionsThreshold", 51),
     ] {
         let config: Settings = serde_json::from_value(json!({"advisor":{(field):value}}))?;
         assert!(config.validate().is_err());
@@ -620,6 +637,249 @@ fn unavailable_or_disabled_cli_fails_closed() -> Result<()> {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
         let result = cli.status();
         assert!(!result.available && result.reason.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_progress_trigger_and_plan_reanchor() -> Result<()> {
+    let f = Fixture::new("stalled")?;
+    f.projection(6)?;
+    fs::create_dir(f.0.join("task-plans"))?;
+    let plan_path = f.0.join("task-plans/t.json");
+    fs::write(
+        &plan_path,
+        json!({"threadId":"t","steps":[{"text":"a","status":"pending"},{"text":"b","status":"pending"}]})
+            .to_string(),
+    )?;
+    let s = f.service("echo '# stalled advice'")?;
+    let mut p = f.params();
+    s.dispatch("companion:supervise:start", &p);
+    let v = s.dispatch("companion:thread:state", &p);
+    assert_eq!(v["advisorHint"]["triggerReason"], "stalled_progress", "{v}");
+    assert_eq!(v["advisorHint"]["threadTurns"], 6);
+    fs::write(
+        &plan_path,
+        json!({"threadId":"t","steps":[{"text":"a","status":"completed"},{"text":"b","status":"pending"}]})
+            .to_string(),
+    )?;
+    let v = s.dispatch("companion:thread:state", &p);
+    assert_eq!(v["advisorHint"]["triggerReason"], Value::Null, "{v}");
+    let db = rusqlite::Connection::open(f.0.join("projection.sqlite"))?;
+    for i in 7..=12 {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('t',?,'user',?,?)",
+            rusqlite::params![
+                format!("m{i}"),
+                json!({"text":"ship"}).to_string(),
+                i as i64
+            ],
+        )?;
+    }
+    db.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',2)",
+        [],
+    )?;
+    let v = s.dispatch("companion:thread:state", &p);
+    assert_eq!(v["advisorHint"]["triggerReason"], "stalled_progress", "{v}");
+    assert_eq!(v["advisorHint"]["threadTurns"], 12);
+    p["automatic"] = json!(true);
+    p["trigger"] = json!("stalled_progress");
+    let run = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(
+        run["brief"]["advisorNotes"][0]["trigger"], "stalled_progress",
+        "{run}"
+    );
+    let after = s.dispatch("companion:thread:state", &p);
+    assert_eq!(
+        after["advisorHint"]["triggerReason"],
+        Value::Null,
+        "{after}"
+    );
+    Ok(())
+}
+
+#[test]
+fn project_turns_due_across_sessions_and_service_restart() -> Result<()> {
+    let f = Fixture::new("project-turns")?;
+    let db = rusqlite::Connection::open(f.0.join("projection.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
+        INSERT INTO orchestration_events VALUES('thread','t1',1);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,project_id TEXT,title TEXT,updated_at INTEGER,deleted_at INTEGER,archived_at INTEGER) STRICT;
+        INSERT INTO orchestration_v2_projection_threads VALUES
+            ('t1','p','one',1,NULL,NULL),
+            ('t2','p','two',2,NULL,NULL),
+            ('t3','p','three',3,NULL,NULL),
+            ('t_del','p','deleted',4,1,NULL),
+            ('t_arch','p','archived',5,NULL,1),
+            ('t_other','other','other',6,NULL,NULL);
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at INTEGER,streaming INTEGER) STRICT;",
+    )?;
+    for table in ["runs", "runtime_requests", "turn_items", "subagents"] {
+        db.execute_batch(&format!(
+            "CREATE TABLE orchestration_v2_projection_{table}(thread_id TEXT,status TEXT) STRICT;"
+        ))?;
+    }
+    let mut seq = 1i64;
+    for (thread, count) in [("t1", 7), ("t2", 7), ("t3", 6)] {
+        for i in 1..=count {
+            let text = if thread == "t2" && i == 1 {
+                "  Delegated task wording from human"
+            } else {
+                "ship"
+            };
+            db.execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES(?,?,'user',?,?,0)",
+                rusqlite::params![
+                    thread,
+                    format!("{thread}-m{i}"),
+                    json!({"text": text}).to_string(),
+                    seq
+                ],
+            )?;
+            seq += 1;
+        }
+    }
+    for (id, thread, role, payload, streaming) in [
+        ("x1", "t1", "assistant", json!({"text":"reply"}), 0),
+        ("x2", "t1", "user", json!({"text":"streaming-col"}), 1),
+        (
+            "x3",
+            "t1",
+            "user",
+            json!({"text":"streaming-json","streaming":true}),
+            0,
+        ),
+        (
+            "x4",
+            "t1",
+            "user",
+            json!({"text":"agent","createdBy":"agent"}),
+            0,
+        ),
+        (
+            "x5",
+            "t1",
+            "user",
+            json!({"text":"delegated","delegatedCompletion":true}),
+            0,
+        ),
+        (
+            "x6",
+            "t1",
+            "user",
+            json!({"text":"deleted","deleted":true}),
+            0,
+        ),
+        (
+            "x7",
+            "t1",
+            "user",
+            json!({"text":"revoked","revoked":true}),
+            0,
+        ),
+        (
+            "x8",
+            "t1",
+            "user",
+            json!({"text":"deletedAt","deletedAt":1}),
+            0,
+        ),
+        (
+            "x9",
+            "t1",
+            "user",
+            json!({"text":"  Delegated task check","createdBy":"system"}),
+            0,
+        ),
+        ("x10", "t_del", "user", json!({"text":"ship"}), 0),
+        ("x11", "t_arch", "user", json!({"text":"ship"}), 0),
+        ("x12", "t_other", "user", json!({"text":"ship"}), 0),
+    ] {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?,?,?,?)",
+            rusqlite::params![thread, id, role, payload.to_string(), seq, streaming],
+        )?;
+        seq += 1;
+    }
+    let s1 = f.service("echo '# project advice'")?;
+    let mut p = f.params();
+    p["threadId"] = json!("t1");
+    s1.dispatch("companion:supervise:start", &p);
+    let v = s1.dispatch("companion:thread:state", &p);
+    // Mirror threadTurns counts x3 (payload streaming, column 0); projectTurns
+    // excludes it via payload check, hence 8 vs 20 (not 21).
+    assert_eq!(v["advisorHint"]["threadTurns"], 8, "{v}");
+    assert_eq!(v["advisorHint"]["projectTurns"], 20, "{v}");
+    assert_eq!(v["advisorHint"]["projectSessions"], 3, "{v}");
+    assert_eq!(
+        v["advisorHint"]["triggerReason"], "project_turns_due",
+        "{v}"
+    );
+    p["automatic"] = json!(true);
+    p["trigger"] = json!("project_turns_due");
+    let run = s1.dispatch("companion:advisor:run", &p);
+    assert_eq!(run["ok"], true, "{run}");
+    assert_eq!(run["brief"]["lastAdvisorProjectTurns"], 20);
+    assert_eq!(run["brief"]["lastAdvisorProjectSessions"], 3);
+    drop(s1);
+    let s2 = f.service("echo '# restarted advice'")?;
+    s2.dispatch("companion:supervise:start", &p);
+    let restarted = s2.dispatch("companion:thread:state", &p);
+    assert_eq!(
+        restarted["advisorHint"]["triggerReason"],
+        Value::Null,
+        "{restarted}"
+    );
+    for i in 8..=26 {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('t2',?,'user',?,?,0)",
+            rusqlite::params![format!("t2-m{i}"), json!({"text":"ship"}).to_string(), seq],
+        )?;
+        seq += 1;
+    }
+    let before_next = s2.dispatch("companion:thread:state", &p);
+    assert_eq!(
+        before_next["advisorHint"]["projectTurns"], 39,
+        "{before_next}"
+    );
+    assert_eq!(
+        before_next["advisorHint"]["triggerReason"],
+        Value::Null,
+        "{before_next}"
+    );
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t2','t2-m27','user',?,?,0)",
+        rusqlite::params![json!({"text":"ship"}).to_string(), seq],
+    )?;
+    let next_multiple = s2.dispatch("companion:thread:state", &p);
+    assert_eq!(
+        next_multiple["advisorHint"]["projectTurns"], 40,
+        "{next_multiple}"
+    );
+    assert_eq!(
+        next_multiple["advisorHint"]["triggerReason"], "project_turns_due",
+        "{next_multiple}"
+    );
+    Ok(())
+}
+
+#[test]
+fn advisor_parse_rejects_empty_and_whitespace_json_strings() -> Result<()> {
+    let f = Fixture::new("parse-empty")?;
+    for payload in [r#""""#, r#""   \t\n ""#] {
+        let cli = f.cli(&format!("printf '%s' '{payload}'"))?;
+        let res = cli.advise(
+            &f.0.join("project"),
+            "brief",
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
+        assert!(
+            matches!(res, Err(Error::Unavailable)),
+            "{payload} => {res:?}"
+        );
     }
     Ok(())
 }

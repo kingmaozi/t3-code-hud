@@ -131,7 +131,7 @@ pub fn config(self) -> CompanionModelConfig
   "skin":"muse-3d","livelyMotion":true,"mutedThreads":[],
   "redaction":{"secrets":true,"personal":true,"kinds":{},"customWords":[],"customRules":[],"allowWords":[],"blockKinds":[]},
   "supervision":{"l2AutoSendExperimental":false,"maxRounds":2},
-  "advisor":{"enabled":true,"autoEscalate":true,"cooldownMins":15,"maxAutoPerThread":2,"dirtyFilesThreshold":8,"turnsHygieneThreshold":16}
+  "advisor":{"enabled":true,"autoEscalate":true,"cooldownMins":15,"maxAutoPerThread":20,"dirtyFilesThreshold":8,"turnsHygieneThreshold":10,"stalledTurnsThreshold":6,"projectTurnsThreshold":20,"projectSessionsThreshold":4}
 }
 ```
 
@@ -184,12 +184,12 @@ pub fn config(self) -> CompanionModelConfig
 
 交接本写入 `<hub_dir>/companion/<key>/PROJECT_BRIEF.json`。key 是 UTF-8 紧凑 JSON 数组 `["local",projectId]` 的 SHA-256 十六进制值。通过 SafePathGuard 原子替换，权限 0600。小人不写项目目录、Git 或正式 Memory。写入前逐字段经当前 SessionVault 脱敏，外发前再次检查整段提示，阻断返回 `REDACTION_BLOCKED`。
 
-- `brief` 包含 `schemaVersion:1`、`updatedAtMs`、`confirmedRules`（最多 40，禁止项优先）、`openGaps`（最多 20，来自已确认的 gap 和 open_question）、`advisorNotes`（最新 3 条，摘要最多 1500 字符）和可空的 `workspaceSnapshot`。快照在 workspaceSummary 基础上添加 recentCommits、tree 和 planSteps。中文 Markdown 最多 6 KiB。
+- `brief` 包含 `schemaVersion:1`、`updatedAtMs`、`confirmedRules`（最多 40，禁止项优先）、`openGaps`（最多 20，来自已确认的 gap 和 open_question）、`advisorNotes`（最新 3 条，摘要最多 1500 字符）、可空的 `workspaceSnapshot` 以及跨会话水位 `lastAdvisorProjectTurns` 与 `lastAdvisorProjectSessions`（缺省为 0）。快照在 workspaceSummary 基础上添加 recentCommits、tree 和 planSteps。中文 Markdown 最多 6 KiB。
 - `advice` 包含 `summary,driftDetected,memoryHygieneNeeded,nextSuggestion,draftPrompt`，后两项可空。建议和草稿只供展示，不触发写库或发送消息。
-- `thread:state.advisorHint` 为 `{available,triggerReason,cooldownRemainingSecs,autoRunsUsed,maxAutoPerThread}`，远端为 null。宿主收到非空 triggerReason 后，以 `automatic:true` 和该 trigger 调用 run。状态查询仅探测可用性，不执行模型请求。服务重新判定条件，拒绝伪造或过期触发。
-- 自动触发要求监督中、enabled、autoEscalate、未静音。按顺序判定连续两次 verdict 为 missing_items 或 insufficient_evidence（`consecutive_missing`）、改动文件达阈值且计划未完成（`large_diff_drift`）、已完成的人类发言达到新整数倍（`memory_hygiene_due`）。其他 verdict 清空连续次数。自动调用在启动前占用项目冷却和线程次数，失败或取消也计次，计数仅保留在当前 companiond 进程。手动调用仍须 enabled，可跳过自动条件。
-- 旧设置自动补默认值。cooldownMins 为 1–240，maxAutoPerThread 为 1–10，dirtyFilesThreshold 为 1–200，turnsHygieneThreshold 为 4–200。
-- 唯一外援程序为 `~/.t3/bin/t3-gemini-review`，隔离测试可用绝对路径环境变量 `T3_GEMINI_REVIEW_BIN`。status 最多 2 秒，advise 使用 `--cwd <已核验项目根> --mode plan --brief <脱敏提示>`，最多 240 秒。网关 280 秒，桌面桥接 300 秒。退出 11、3、4 分别映射为 `REDACTION_BLOCKED`、`ADVISOR_NEEDS_INTERACTION`、`DEADLINE_EXCEEDED`，其他非零退出返回 `COMPANION_UNAVAILABLE`。
+- `thread:state.advisorHint` 为 `{available,triggerReason,cooldownRemainingSecs,autoRunsUsed,maxAutoPerThread,threadTurns,projectTurns,projectSessions}`，远端为 null。宿主收到非空 triggerReason 后，以 `automatic:true` 和该 trigger 调用 run。状态查询仅探测可用性，不执行模型请求。服务重新判定条件，拒绝伪造或过期触发。
+- 自动触发要求监督中、enabled、autoEscalate、未静音、冷却归零且线程自动次数未达上限。按优先级依次判定：1 连续两次 verdict 为 missing_items 或 insufficient_evidence（`consecutive_missing`）；2 改动文件达阈值且计划未完成（`large_diff_drift`）；3 距停滞基线已达 `stalledTurnsThreshold` 轮且计划未推进、存在脏改动或上次 verdict 未完成（`stalled_progress`）；4 本线程已完成人类发言达到 `turnsHygieneThreshold` 新整数倍（`memory_hygiene_due`）；5 项目跨会话活跃人类发言达 `projectTurnsThreshold` 新整数倍或活跃会话数达 `projectSessionsThreshold` 新整数倍（`project_turns_due`，水位取内存与 `PROJECT_BRIEF.json` 较大值）。`complete` 重置连续漏项并重锚停滞基线，其他非漏项 verdict 清空连续次数。自动调用在启动前占用项目冷却、线程次数与各类水位，失败或取消也计次；任意成功外援落盘后同步更新 `lastAdvisorProjectTurns`、`lastAdvisorProjectSessions` 与当前线程基线，避免立即重复触发。手动调用仍须 enabled，可跳过自动条件。
+- 旧设置自动补默认值。cooldownMins 为 1–240，maxAutoPerThread 为 1–50，dirtyFilesThreshold 为 1–200，turnsHygieneThreshold 为 4–200，stalledTurnsThreshold 为 3–50，projectTurnsThreshold 为 6–500，projectSessionsThreshold 为 2–50。
+- 唯一外援程序为 `~/.t3/bin/t3-gemini-review`，隔离测试可用绝对路径环境变量 `T3_GEMINI_REVIEW_BIN`。status 单次最多 2 秒（瞬时启动/超时失败重试 1 次，明确禁用不重试），advise 使用 `--cwd <已核验项目根> --mode plan --brief <脱敏提示>`，最多 240 秒。网关 280 秒，桌面桥接 300 秒。退出 11、3、4 分别映射为 `REDACTION_BLOCKED`、`ADVISOR_NEEDS_INTERACTION`、`DEADLINE_EXCEEDED`，其他非零退出返回 `COMPANION_UNAVAILABLE`。
 
 #### t3_hub 只读 MCP
 

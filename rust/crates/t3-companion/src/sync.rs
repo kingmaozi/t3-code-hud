@@ -177,7 +177,7 @@ pub(crate) fn latest_run_order(db: &Connection) -> Result<Option<&'static str>> 
     .into_iter()
     .find_map(|(name, order)| cols.contains(name).then_some(order)))
 }
-fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
+pub(crate) fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
     Ok(db
         .prepare("SELECT name FROM pragma_table_info(?)")?
         .query_map([table], |r| r.get(0))?
