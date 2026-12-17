@@ -111,7 +111,7 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:probe` | S | `{elapsedMs,usage,route}`，一次固定合成请求，仅用户明确试跑时调用 |
 | `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted,workspaceSummary,advisorHint}`，sync.sequence 是已提交的同步序号，analyzedThrough 是当前队列最近一次有效 verdict 的序号，初始为 0 |
 | `companion:thread:reportRemoteProjection` | S + `{projection:{threadId,sequence,messages,full?,waitingUser?,interrupted?,running?,activeSubagent?}}` | 同 thread:state，消息及删除语义见 M1 |
-| `companion:analyze` | S + `{mode?:"verdict"\|"translate_question"\|"rewrite_prompt"\|"ask",text?:string,history?:Array<{role:"user"\|"assistant",text:string}>,diffs?:Record<string,string>,automatic?:boolean}` | `{analysis:Final,revision,rounds}`，默认 verdict；ask 必填非空 text、不推进 analyzedThrough、远端无投影允许纯文字；history 可选，最多取尾部 6 条（脱敏后单条按 1024 字节截断） |
+| `companion:analyze` | S + `{mode?:"verdict"\|"translate_question"\|"rewrite_prompt"\|"ask"\|"predict_next",text?:string,history?:Array<{role:"user"\|"assistant",text:string}>,diffs?:Record<string,string>,automatic?:boolean}` | `{analysis:Final,revision,rounds}`，默认 verdict；ask 必填非空 text、不推进 analyzedThrough、不写台账、远端无投影允许纯文字；predict_next 允许空 text（自动使用默认中文提示）、不推进 analyzedThrough、不写台账、远端无投影时须提供非空 text 否则返回 COMPANION_UNAVAILABLE；history 可选，最多取尾部 6 条（脱敏后单条按 1024 字节截断） |
 | `companion:rewrite` | S + `{text:string,diffs?:Record<string,string>,automatic?:boolean}` | 同 analyze，强制 rewrite_prompt，空输入拒绝 |
 | `companion:cancel` | S | `{cancelled:true}`，同作用域在途和排队调用失效 |
 | `companion:ledger:list` | S | `{revision:number,claims:Claim[]}` |
@@ -126,20 +126,21 @@ pub fn config(self) -> CompanionModelConfig
 
 ```json
 {
-  "backend":"muse-code","modelId":"muse-ember-1.1","effort":"max",
-  "blockApiKeyFallback":true,"enforceContributorOff":true,"timeoutSecs":35,
+  "backend":"muse-code","modelId":"muse-ember-1.1","effort":"medium",
+  "blockApiKeyFallback":true,"enforceContributorOff":true,"timeoutSecs":60,
   "skin":"muse-3d","livelyMotion":true,"mutedThreads":[],
   "redaction":{"secrets":true,"personal":true,"kinds":{},"customWords":[],"customRules":[],"allowWords":[],"blockKinds":[]},
-  "supervision":{"l2AutoSendExperimental":false,"maxRounds":2},
+  "supervision":{"l2AutoSendExperimental":false,"maxRounds":5},
   "advisor":{"enabled":true,"autoEscalate":true,"cooldownMins":15,"maxAutoPerThread":20,"dirtyFilesThreshold":8,"turnsHygieneThreshold":10,"stalledTurnsThreshold":6,"projectTurnsThreshold":20,"projectSessionsThreshold":4}
 }
 ```
 
-- backend 取 `muse-code` 或 `claude-code`，模型与列表中的底座配对。effort 取 low、medium、high、xhigh、max，timeoutSecs 为每跳 1 至 90 秒，skin 取 muse-3d 或 claude-pixel。Muse 始终关闭 Contributor。配置写入 `<hub_dir>/companion/config.json`，权限 0600，原子替换，更新会撤销旧会话。
+- backend 取 `muse-code` 或 `claude-code`，模型与列表中的底座配对。effort 取 low、medium、high、xhigh、max，timeoutSecs 为每跳 1 至 90 秒，supervision.maxRounds 为 1 至 20，skin 取 muse-3d 或 claude-pixel。Muse 始终关闭 Contributor。配置写入 `<hub_dir>/companion/config.json`，权限 0600，原子替换，更新会撤销旧会话。
+- 加载旧配置时，`supervision.maxRounds` 超过 20 的值仅在内存中降至 20，0 仍无效，保存时严格校验 1 至 20。
 - secrets 必须为 true。kinds 按 EMAIL、PHONE、ID_CARD、BANK_CARD、PERSON_NAME、PRIVATE_IP 启停。customWords、allowWords、blockKinds 和 mutedThreads 均为字符串数组。customRules 最多 32 条，使用 `{"Prefix":{"prefix":"internal-","action":"Mask"}}` 或 `{"Regex":{"pattern":"ACME[0-9]+","action":"Block"}}`，action 为 Mask、Allow 或 Block。允许词不能放行硬密钥。仅 BIZ_TERM 可在最终 UI 恢复。
 - `route={routeKind:"direct_meta_subscription"|"local_proxy"|"anthropic_direct",billingNote:string,baseUrl?:string|null,blockApiKeyFallback?:boolean}`。Claude 仅投影代理 origin，去掉路径、查询与片段。路由来自本机设置，不能代替服务商账单。
 - `SyncReport={sequence,changed,blocked,state}`。state 为 running、waiting_user、candidate_done、verifying、idle 或 interrupted。自动监督由宿主观察投影后以 automatic=true 发起，受启用状态、静音与轮数限制。默认 L1 仅展示草稿。实验开关本身不发送聊天。
-- `Final={type:"Final",verdict:"complete"|"missing_items"|"insufficient_evidence"|"waiting_user",text:string,refs:string[],primary_action:{draft_prompt:string}|null,hop?:1|2,usage?:Usage[]}`。每跳 `Usage={inputTokens,cachedTokens,outputTokens}`。missing_items 和成功改写必须带非空草稿；ask 模式允许 primary_action 为 null（仅商量下一步时可选附带 draft_prompt）。无效模型输出安全降级为 insufficient_evidence，不提供可发送草稿。refs 为消息 ID 或节点 ID。
+- `Final={type:"Final",verdict:"complete"|"missing_items"|"insufficient_evidence"|"waiting_user",text:string,refs:string[],primary_action:{draft_prompt:string}|null,hop?:1|2,usage?:Usage[]}`。每跳 `Usage={inputTokens,cachedTokens,outputTokens}`。missing_items 和成功改写必须带非空草稿；verdict 的 complete、ask 与 predict_next 模式均允许 primary_action 附带 draft_prompt 或为 null。无效模型输出安全降级为 insufficient_evidence，不提供可发送草稿。refs 须为可见消息 ID 或节点 ID。
 - `Message={seq,messageId,version,contentHash,role,actor,streaming,createdAtMs,redactedText,attachmentsMetaJson}`。 `Claim={id,scopeKey,kind,polarity,text,sourceMessageId,sourceVersion,sourceSpan:[start,end],sourceHash,actor,status,supersedesId,expiresAtMs,evidenceIds,revision}`。枚举均用 snake_case，scopeKey 为四维 ID 对象。模型只可提议基于可见人类原文的 claims，宿主补来源、哈希、权限和版本。
 - 错误码包括 INVALID_PARAMS、PROJECT_MISMATCH、REVISION_CONFLICT、REDACTION_BLOCKED、CANCELLED、BUSY、DEADLINE_EXCEEDED、COMPANION_UNAVAILABLE。后者可在短暂退避后查询状态，避免自动重放模型调用。
 

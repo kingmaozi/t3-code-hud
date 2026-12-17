@@ -403,6 +403,7 @@ impl Service {
                 if !local
                     && state.report.is_null()
                     && !matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask)
+                    && !(mode == AnalyzeMode::PredictNext && !text.trim().is_empty())
                 {
                     return Err(Error::Unavailable);
                 }

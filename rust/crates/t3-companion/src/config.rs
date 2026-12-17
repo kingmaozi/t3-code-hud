@@ -6,6 +6,8 @@ use std::{
 };
 use t3_core::SafePathGuard;
 
+const MAX_SUPERVISION_ROUNDS: u8 = 20;
+
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Backend {
@@ -22,7 +24,7 @@ impl Default for Supervision {
     fn default() -> Self {
         Self {
             l2_auto_send_experimental: false,
-            max_rounds: 2,
+            max_rounds: 5,
         }
     }
 }
@@ -101,10 +103,10 @@ impl Default for Settings {
             advisor: AdvisorConfig::default(),
             backend: Backend::MuseCode,
             model_id: "muse-ember-1.1".into(),
-            effort: "max".into(),
+            effort: "medium".into(),
             block_api_key_fallback: true,
             enforce_contributor_off: true,
-            timeout_secs: 35,
+            timeout_secs: 60,
             skin: "muse-3d".into(),
             lively_motion: true,
             muted_threads: vec![],
@@ -124,7 +126,7 @@ pub struct Preset {
 pub fn builtin_model_presets() -> [Preset; 8] {
     use Backend::*;
     [
-        (MuseCode, "muse-ember-1.1", "max"),
+        (MuseCode, "muse-ember-1.1", "medium"),
         (MuseCode, "muse-ember-1.0", "max"),
         (MuseCode, "muse-wonder-1.0", "high"),
         (MuseCode, "muse-spark-1.3", "high"),
@@ -192,7 +194,7 @@ impl Settings {
             || !(3..=50).contains(&self.advisor.stalled_turns_threshold)
             || !(6..=500).contains(&self.advisor.project_turns_threshold)
             || !(2..=50).contains(&self.advisor.project_sessions_threshold)
-            || self.supervision.max_rounds == 0
+            || !(1..=MAX_SUPERVISION_ROUNDS).contains(&self.supervision.max_rounds)
             || !builtin_model_presets()
                 .iter()
                 .any(|p| p.backend == self.backend && p.model_id == self.model_id)
@@ -231,8 +233,10 @@ impl Settings {
         if !dir.anchor().join("config.json").try_exists()? {
             return Ok(Self::default());
         }
-        let config: Self =
+        let mut config: Self =
             serde_json::from_slice(&dir.read_regular_limited("config.json", 262144)?)?;
+        // Older configs allowed any nonzero u8. Keep zero invalid.
+        config.supervision.max_rounds = config.supervision.max_rounds.min(MAX_SUPERVISION_ROUNDS);
         config.validate()?;
         Ok(config)
     }

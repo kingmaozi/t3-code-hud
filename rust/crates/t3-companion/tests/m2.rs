@@ -25,7 +25,7 @@ fn billing_guards_and_args() -> Test {
             "--model",
             "muse-ember-1.1",
             "--reasoning-effort",
-            "max",
+            "medium",
             "--contributor-mode",
             "off",
             "--preset",
@@ -62,7 +62,7 @@ fn billing_guards_and_args() -> Test {
             "--model",
             "claude-sonnet-5-5",
             "--effort",
-            "max",
+            "medium",
             "--output-format",
             "json",
             "--no-session-persistence",
@@ -796,5 +796,241 @@ fn real_muse_runner_short_synthetic() -> Test {
     assert!(out.text.contains("\"Final\""), "{}", out.text);
     assert!(out.text.contains("ok"), "{}", out.text);
     assert!(out.usage.input_tokens > 0, "{:?}", out.usage);
+    Ok(())
+}
+#[test]
+fn verdict_proposals_best_effort_filters_invalid_claims() -> Test {
+    let mut store = Store::in_memory(Config::default())?;
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    store.upsert_redacted_message(&scope, &Incoming::human("id1", 1, "ship must pass tests"))?;
+    store.upsert_redacted_message(
+        &scope,
+        &Incoming {
+            role: "assistant".into(),
+            actor: Actor::AgentCallback,
+            ..Incoming::human("id2", 2, "assistant quote")
+        },
+    )?;
+    let many_tokens: Vec<String> = (0..18).map(|i| format!("tok{i:02}")).collect();
+    store.upsert_redacted_message(&scope, &Incoming::human("id3", 3, &many_tokens.join(" ")))?;
+    let mut many_claims = Vec::with_capacity(18);
+    for tok in &many_tokens {
+        many_claims.push(json!({
+            "source_message_id": "id3",
+            "kind": "goal",
+            "polarity": "require",
+            "quote": tok
+        }));
+    }
+    let second_reply = json!({
+        "type": "Final",
+        "verdict": "complete",
+        "text": "capped",
+        "refs": ["id3"],
+        "primary_action": null,
+        "claims": many_claims,
+        "requests": []
+    })
+    .to_string();
+    let first_reply = json!({
+        "type": "Final",
+        "verdict": "complete",
+        "text": "done",
+        "refs": ["id1"],
+        "primary_action": null,
+        "claims": [
+            {"source_message_id": "id1", "kind": "goal", "polarity": "require", "quote": "ship must pass tests"},
+            {"source_message_id": "id1", "kind": "goal", "polarity": "forbid", "quote": "ship"},
+            {"source_message_id": "id1", "kind": "goal", "polarity": "require", "quote": "rewritten quote not verbatim"},
+            {"source_message_id": "unknown-id", "kind": "goal", "polarity": "require", "quote": "ship"},
+            {"source_message_id": "id2", "kind": "goal", "polarity": "require", "quote": "assistant quote"}
+        ],
+        "requests": []
+    })
+    .to_string();
+    let third_reply = json!({
+        "type": "Final",
+        "verdict": "complete",
+        "text": "after-revoke",
+        "refs": ["id1"],
+        "primary_action": null,
+        "claims": [
+            {"source_message_id": "id1", "kind": "goal", "polarity": "require", "quote": "ship must pass tests"},
+            {"source_message_id": "id1", "kind": "done_when", "polarity": "require", "quote": "pass tests"}
+        ],
+        "requests": []
+    })
+    .to_string();
+    let runner = MockRunner(Mutex::new(vec![third_reply, second_reply, first_reply]));
+    let cancel = AtomicBool::new(false);
+    let cfg = Settings::default();
+    let mut ctx = Analysis {
+        store: &mut store,
+        scope: &scope,
+        memory: ProjectMemory {
+            memory_enabled: false,
+            project_root: Path::new("/missing"),
+            vault_dir: Path::new("/missing"),
+        },
+        diffs: &Value::Null,
+        workspace: None,
+        project_root: None,
+    };
+    let out = ctx.run(&runner, &cfg, AnalyzeMode::Verdict, "", &cancel)?;
+    assert_eq!(out["verdict"], "complete");
+    let claims = ctx.store.claims(&scope)?;
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].text, "ship must pass tests");
+    let out2 = ctx.run(&runner, &cfg, AnalyzeMode::Verdict, "", &cancel)?;
+    assert_eq!(out2["verdict"], "complete");
+    assert_eq!(ctx.store.claims(&scope)?.len(), 17);
+    let src = ctx.store.message(&scope, "id1")?.ok_or("missing id1")?;
+    let mut replacement =
+        Claim::anchor(&scope, &src, "sup1", Kind::Goal, Polarity::Require, "ship")?;
+    replacement.supersedes_id = Some(claims[0].id.clone());
+    let rev = ctx.store.revision(&scope)?;
+    let rev = ctx
+        .store
+        .append_ledger_delta_cas(&scope, rev, &[replacement])?;
+    ctx.store.confirm_claim_cas(&scope, rev, "sup1")?;
+    assert!(
+        !ctx.store
+            .claims(&scope)?
+            .iter()
+            .any(|c| c.id == claims[0].id)
+    );
+    let out3 = ctx.run(&runner, &cfg, AnalyzeMode::Verdict, "", &cancel)?;
+    assert_eq!(out3["verdict"], "complete");
+    let after = ctx.store.claims(&scope)?;
+    assert!(after.iter().any(|c| c.text == "pass tests"));
+    assert!(!after.iter().any(|c| c.id == claims[0].id));
+    Ok(())
+}
+#[test]
+fn predict_next_preserves_watermark_skips_claims_and_checks_remote_guard() -> Test {
+    let dir = std::env::temp_dir().join(format!("m2predict-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let dir = dir.canonicalize()?;
+    let runner = Arc::new(MockRunner(Mutex::new(vec![
+        json!({"type":"Final","verdict":"complete","text":"after-seq2","refs":[],"primary_action":{"draft_prompt":"继续收尾"},"claims":[],"requests":[]}).to_string(),
+        json!({"type":"Final","verdict":"complete","text":"verdict-1","refs":[],"primary_action":null,"claims":[],"requests":[]}).to_string(),
+        json!({"type":"Final","verdict":"complete","text":"all-done","refs":[],"primary_action":null,"claims":[{"source_message_id":"id1","kind":"goal","polarity":"require","quote":"ship"}],"requests":[]}).to_string(),
+        json!({"type":"Final","verdict":"complete","text":"remote-predict","refs":[],"primary_action":{"draft_prompt":"先跑单测"},"claims":[],"requests":[]}).to_string(),
+    ])));
+    let service = Service::new(&dir, runner)?;
+    let base = json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t"});
+    let remote_empty = service.dispatch(
+        "companion:analyze",
+        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"predict_next","text":"   "}),
+    );
+    assert_eq!(remote_empty["code"], "COMPANION_UNAVAILABLE");
+    let remote_text = service.dispatch(
+        "companion:analyze",
+        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"predict_next","text":"接下来做什么"}),
+    );
+    assert_eq!(remote_text["ok"], true, "{remote_text}");
+    assert_eq!(remote_text["analysis"]["verdict"], "complete");
+    assert_eq!(
+        remote_text["analysis"]["primary_action"]["draft_prompt"],
+        "先跑单测"
+    );
+    let mut p = json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","projection":{"sequence":1,"threadId":"t","messages":[{"messageId":"id1","role":"user","createdAt":1,"text":"ship"}]}});
+    assert_eq!(
+        service.dispatch("companion:thread:reportRemoteProjection", &p)["ok"],
+        true
+    );
+    let pred1 = service.dispatch(
+        "companion:analyze",
+        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"predict_next"}),
+    );
+    assert_eq!(pred1["ok"], true, "{pred1}");
+    assert_eq!(pred1["analysis"]["verdict"], "complete");
+    assert!(pred1["analysis"]["primary_action"].is_null());
+    assert_eq!(
+        service.dispatch("companion:thread:state", &base)["analyzedThrough"],
+        0
+    );
+    assert_eq!(
+        service.dispatch("companion:ledger:list", &base)["claims"],
+        json!([])
+    );
+    assert_eq!(
+        service.dispatch("companion:analyze", &base)["analysis"]["verdict"],
+        "complete"
+    );
+    assert_eq!(
+        service.dispatch("companion:thread:state", &base)["analyzedThrough"],
+        1
+    );
+    p["projection"]["sequence"] = 2.into();
+    p["projection"]["messages"] = json!([]);
+    assert_eq!(
+        service.dispatch("companion:thread:reportRemoteProjection", &p)["ok"],
+        true
+    );
+    let pred2 = service.dispatch(
+        "companion:analyze",
+        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"predict_next","text":""}),
+    );
+    assert_eq!(pred2["ok"], true, "{pred2}");
+    assert_eq!(
+        pred2["analysis"]["primary_action"]["draft_prompt"],
+        "继续收尾"
+    );
+    assert_eq!(
+        service.dispatch("companion:thread:state", &base)["analyzedThrough"],
+        1
+    );
+    drop(service);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+#[test]
+fn config_load_caps_legacy_supervision_rounds_only() -> Test {
+    let dir = std::env::temp_dir().join(format!("m2rounds-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let dir = dir.canonicalize()?;
+    let mut cfg = Settings::default();
+    cfg.save(&dir)?;
+    let path = dir.join("companion/config.json");
+    let legacy = r#"{"supervision":{"maxRounds":25}}"#;
+    std::fs::write(&path, legacy)?;
+    let loaded = Settings::load(&dir);
+    let saved = std::fs::read_to_string(&path)?;
+    std::fs::write(&path, r#"{"supervision":{"maxRounds":0}}"#)?;
+    let zero = Settings::load(&dir);
+    cfg.supervision.max_rounds = 21;
+    let save = cfg.save(&dir);
+    std::fs::remove_dir_all(dir)?;
+
+    assert_eq!(loaded?.supervision.max_rounds, 20);
+    assert_eq!(saved, legacy);
+    assert!(matches!(zero, Err(Error::Invalid)));
+    assert!(matches!(save, Err(Error::Invalid)));
+    Ok(())
+}
+#[test]
+fn config_defaults_and_supervision_max_rounds_bounds() -> Test {
+    let mut cfg = Settings::default();
+    assert_eq!(cfg.effort, "medium");
+    assert_eq!(cfg.timeout_secs, 60);
+    assert_eq!(cfg.supervision.max_rounds, 5);
+    assert!(cfg.validate().is_ok());
+    assert!(
+        builtin_model_presets()
+            .iter()
+            .any(|p| p.backend == Backend::MuseCode
+                && p.model_id == "muse-ember-1.1"
+                && p.effort == "medium"
+                && p.default)
+    );
+    for invalid in [0, 21] {
+        cfg.supervision.max_rounds = invalid;
+        assert!(cfg.validate().is_err(), "max_rounds={invalid}");
+    }
+    for valid in [1, 20] {
+        cfg.supervision.max_rounds = valid;
+        assert!(cfg.validate().is_ok(), "max_rounds={valid}");
+    }
     Ok(())
 }
