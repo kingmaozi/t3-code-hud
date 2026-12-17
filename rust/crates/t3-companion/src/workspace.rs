@@ -205,6 +205,51 @@ impl<'a> Workspace<'a> {
             .take(8)
             .collect()
     }
+    /// Each document gets space even when AGENTS.md alone exceeds the budget.
+    pub(crate) fn advisor_docs(&self, vault: &mut crate::SessionVault) -> Result<String> {
+        let wiki = list(&self.guard, "docs/architecture-wiki", 32)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|path| !path.ends_with('/'))
+            .collect::<Vec<_>>();
+        let mut out = String::from("wiki_docs\n");
+        for path in &wiki {
+            let name = vault.clean(path)?;
+            if out.len() + name.len() + 1 > 1024 {
+                break;
+            }
+            out.push_str(&name);
+            out.push('\n');
+        }
+        out.push_str("docs\n");
+        let core = [
+            "AGENTS.md",
+            "README.md",
+            "README.zh-CN.md",
+            "docs/HANDOFF.md",
+            "docs/architecture-wiki/INDEX.md",
+        ];
+        let children = wiki
+            .iter()
+            .map(String::as_str)
+            .filter(|path| path.ends_with(".md") && !path.ends_with("/INDEX.md"))
+            .take(3);
+        let paths = core.into_iter().chain(children).collect::<Vec<_>>();
+        for (i, path) in paths.iter().enumerate() {
+            let Ok(text) = file_text(&self.guard, path) else {
+                continue;
+            };
+            let budget = (8192 - out.len()) / (paths.len() - i);
+            let header = format!("\n[{}]\n", vault.clean(path)?);
+            if header.len() >= budget {
+                continue;
+            }
+            out.push_str(&header);
+            // Detect credentials on complete input, including matches spanning a cut.
+            out.push_str(clip(&vault.clean(&text)?, budget - header.len()));
+        }
+        Ok(out)
+    }
     pub fn context(&self) -> Result<WorkspaceContext> {
         let tree = self.tree()?;
         let mut auto_diffs = Map::new();

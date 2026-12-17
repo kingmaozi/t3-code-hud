@@ -56,6 +56,8 @@ fi
         let db = rusqlite::Connection::open(self.0.join("projection.sqlite"))?;
         db.execute_batch("CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
         INSERT INTO orchestration_events VALUES('thread','t',1);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,project_id TEXT) STRICT;
+        INSERT INTO orchestration_v2_projection_threads VALUES('t','p');
         CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at INTEGER) STRICT;")?;
         for i in 1..=turns {
             db.execute(
@@ -206,78 +208,53 @@ fn confirmed_ledger_and_caps() -> Result<()> {
 }
 #[test]
 fn automatic_boundaries_cooldown_and_manual_override() -> Result<()> {
-    for (name, turns) in [
-        ("consecutive_missing", 1),
-        ("memory_hygiene_due", 10),
-        ("large_diff_drift", 1),
-    ] {
-        let f = Fixture::new(name)?;
-        f.projection(turns)?;
-        let mut p = f.params();
-        if name == "large_diff_drift" {
-            let status = std::process::Command::new("git")
-                .args(["init", "-q"])
-                .current_dir(f.0.join("project"))
-                .status()?;
-            assert!(status.success());
-            for i in 0..8 {
-                fs::write(f.0.join(format!("project/f{i}")), "test")?;
-            }
-            fs::create_dir(f.0.join("task-plans"))?;
-            fs::write(
-                f.0.join("task-plans/t.json"),
-                json!({"threadId":"t","steps":[{"text":"pending","status":"pending"}]}).to_string(),
-            )?;
-        }
-        let s = f.service("echo '# advice'")?;
-        p["automatic"] = json!(true);
-        assert_eq!(
-            s.dispatch("companion:advisor:run", &p)["code"],
-            "INVALID_PARAMS"
-        );
-        s.dispatch("companion:supervise:start", &p);
-        if name == "consecutive_missing" {
-            for _ in 0..2 {
-                assert_eq!(
-                    s.dispatch("companion:thread:state", &p)["advisorHint"]["triggerReason"],
-                    Value::Null
-                );
-                assert_eq!(
-                    s.dispatch("companion:analyze", &p)["analysis"]["verdict"],
-                    "missing_items"
-                );
-            }
-        }
-        let v = s.dispatch("companion:thread:state", &p);
-        assert_eq!(v["advisorHint"]["triggerReason"], name, "{v}");
-        p["trigger"] = json!("bogus");
-        assert_eq!(
-            s.dispatch("companion:advisor:run", &p)["code"],
-            "INVALID_PARAMS"
-        );
-        p["trigger"] = json!(name);
-        let v = s.dispatch("companion:advisor:run", &p);
-        assert_eq!(v["brief"]["advisorNotes"][0]["trigger"], name, "{v}");
-        let hint = &s.dispatch("companion:thread:state", &p)["advisorHint"];
-        assert_eq!(hint["autoRunsUsed"], 1);
-        assert_eq!(hint["maxAutoPerThread"], 20);
-        assert_eq!(hint["threadTurns"], turns);
-        assert_eq!(hint["triggerReason"], Value::Null);
-        assert!(
-            hint["cooldownRemainingSecs"]
-                .as_u64()
-                .is_some_and(|s| s > 890 && s <= 900)
-        );
-        assert_eq!(
-            s.dispatch("companion:advisor:run", &p)["code"],
-            "INVALID_PARAMS"
-        );
-        p["automatic"] = json!(false);
-        assert_eq!(
-            s.dispatch("companion:advisor:run", &p)["advice"]["summary"],
-            "# advice"
-        );
-    }
+    let f = Fixture::new("bootstrap")?;
+    f.projection(1)?;
+    let mut p = f.params();
+    let s = f.service("echo '# advice'")?;
+    p["automatic"] = json!(true);
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "INVALID_PARAMS"
+    );
+    s.dispatch("companion:supervise:start", &p);
+    let v = s.dispatch("companion:thread:state", &p);
+    assert_eq!(
+        v["advisorHint"]["triggerReason"], "project_bootstrap",
+        "{v}"
+    );
+    assert_eq!(v["advisorHint"]["nextAdvisorTurnsRemaining"], 0);
+    p["trigger"] = json!("bogus");
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "INVALID_PARAMS"
+    );
+    p["trigger"] = json!("project_bootstrap");
+    let v = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(
+        v["brief"]["advisorNotes"][0]["trigger"], "project_bootstrap",
+        "{v}"
+    );
+    assert_eq!(v["brief"]["lastAdvisorProjectTurns"], 1);
+    let hint = &s.dispatch("companion:thread:state", &p)["advisorHint"];
+    assert_eq!(hint["autoRunsUsed"], 1);
+    assert_eq!(hint["maxAutoPerThread"], 20);
+    assert_eq!(hint["threadTurns"], 1);
+    assert_eq!(hint["triggerReason"], Value::Null);
+    assert_eq!(hint["nextAdvisorTurnsRemaining"], 20);
+    assert!(
+        hint["cooldownRemainingSecs"]
+            .as_u64()
+            .is_some_and(|s| s > 890 && s <= 900)
+    );
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "INVALID_PARAMS"
+    );
+    p["automatic"] = json!(false);
+    let manual = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(manual["advice"]["summary"], "# advice");
+    assert_eq!(manual["brief"]["advisorNotes"][0]["trigger"], "manual");
     Ok(())
 }
 #[test]
@@ -315,7 +292,8 @@ echo '{}'"#,json!({"plan":format!("{}{}",sample(),"长".repeat(1700)),"driftDete
     let prompt = fs::read_to_string(f.0.join("captured"))?;
     assert!(
         prompt.contains("oversized_dirty_files")
-            && prompt.contains("大白话")
+            && prompt.contains("【大白话目标（可直接改）】")
+            && prompt.contains("【给主 AI 的工程细节】")
             && prompt.contains("验收")
     );
     assert!(!prompt.contains(&sample()) && prompt.contains("{{API_KEY_"));
@@ -443,8 +421,12 @@ echo complete"#,
         let mut second = f.params();
         second["threadId"] = json!("other");
         second["text"] = json!("并发写入");
+        let busy = service.dispatch("companion:advisor:run", &second);
+        let cancelled = service.dispatch("companion:cancel", &second);
         let promoted = service.dispatch("companion:brief:promote", &second);
         fs::write(f.0.join("released"), "")?;
+        assert_eq!(busy["code"], "COMPANION_UNAVAILABLE");
+        assert_eq!(cancelled["cancelled"], true);
         assert_eq!(promoted["ok"], true);
         let result = task.join().map_err(|_| Error::Unavailable)?;
         assert_eq!(result["brief"]["confirmedRules"][0]["text"], "并发写入");
@@ -669,60 +651,85 @@ fn unavailable_or_disabled_cli_fails_closed() -> Result<()> {
 }
 
 #[test]
-fn stalled_progress_trigger_and_plan_reanchor() -> Result<()> {
-    let f = Fixture::new("stalled")?;
-    f.projection(6)?;
-    fs::create_dir(f.0.join("task-plans"))?;
-    let plan_path = f.0.join("task-plans/t.json");
-    fs::write(
-        &plan_path,
-        json!({"threadId":"t","steps":[{"text":"a","status":"pending"},{"text":"b","status":"pending"}]})
-            .to_string(),
-    )?;
-    let s = f.service("echo '# stalled advice'")?;
+fn only_twenty_new_project_turns_trigger_after_bootstrap() -> Result<()> {
+    let f = Fixture::new("strict")?;
+    f.projection(1)?;
     let mut p = f.params();
+    p["automatic"] = json!(true);
+    let s = f.service("echo initial")?;
     s.dispatch("companion:supervise:start", &p);
-    let v = s.dispatch("companion:thread:state", &p);
-    assert_eq!(v["advisorHint"]["triggerReason"], "stalled_progress", "{v}");
-    assert_eq!(v["advisorHint"]["threadTurns"], 6);
+    let run = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(
+        run["brief"]["advisorNotes"][0]["trigger"], "project_bootstrap",
+        "{run}"
+    );
+    drop(s);
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(f.0.join("project"))
+            .status()?
+            .success()
+    );
+    for i in 0..20 {
+        fs::write(f.0.join(format!("project/f{i}")), "test")?;
+    }
+    fs::create_dir(f.0.join("task-plans"))?;
     fs::write(
-        &plan_path,
-        json!({"threadId":"t","steps":[{"text":"a","status":"completed"},{"text":"b","status":"pending"}]})
-            .to_string(),
+        f.0.join("task-plans/t.json"),
+        json!({"threadId":"t","steps":[{"text":"pending","status":"pending"}]}).to_string(),
     )?;
-    let v = s.dispatch("companion:thread:state", &p);
-    assert_eq!(v["advisorHint"]["triggerReason"], Value::Null, "{v}");
     let db = rusqlite::Connection::open(f.0.join("projection.sqlite"))?;
-    for i in 7..=12 {
+    db.execute_batch(
+        "INSERT INTO orchestration_v2_projection_threads VALUES('a','p'), ('b','p'), ('c','p');
+        INSERT INTO orchestration_events VALUES('thread','t',2);",
+    )?;
+    for i in 2..=20 {
         db.execute(
-            "INSERT INTO orchestration_v2_projection_messages VALUES('t',?,'user',?,?)",
+            "INSERT INTO orchestration_v2_projection_messages VALUES(?,?,'user',?,?)",
             rusqlite::params![
+                if i <= 15 { "t" } else { "a" },
                 format!("m{i}"),
                 json!({"text":"ship"}).to_string(),
-                i as i64
+                i
             ],
         )?;
     }
+    let s = f.service("echo due")?;
+    s.dispatch("companion:supervise:start", &p);
+    for _ in 0..3 {
+        assert_eq!(
+            s.dispatch("companion:analyze", &p)["analysis"]["verdict"],
+            "missing_items"
+        );
+    }
+    let v = s.dispatch("companion:thread:state", &p);
+    assert_eq!(v["workspaceSummary"]["dirtyFiles"], 20, "{v}");
+    let h = &v["advisorHint"];
+    assert_eq!(h["threadTurns"], 15);
+    assert_eq!(h["projectSessions"], 4);
+    assert_eq!(h["projectTurns"], 20);
+    assert_eq!(h["triggerReason"], Value::Null);
+    assert_eq!(h["nextAdvisorTurnsRemaining"], 1);
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "INVALID_PARAMS"
+    );
     db.execute(
-        "INSERT INTO orchestration_events VALUES('thread','t',2)",
-        [],
+        "INSERT INTO orchestration_v2_projection_messages VALUES('b','m21','user',?,21)",
+        [json!({"text":"ship"}).to_string()],
     )?;
     let v = s.dispatch("companion:thread:state", &p);
-    assert_eq!(v["advisorHint"]["triggerReason"], "stalled_progress", "{v}");
-    assert_eq!(v["advisorHint"]["threadTurns"], 12);
-    p["automatic"] = json!(true);
-    p["trigger"] = json!("stalled_progress");
+    assert_eq!(v["advisorHint"]["nextAdvisorTurnsRemaining"], 0);
+    assert_eq!(v["advisorHint"]["triggerReason"], "project_turns_due");
     let run = s.dispatch("companion:advisor:run", &p);
-    assert_eq!(
-        run["brief"]["advisorNotes"][0]["trigger"], "stalled_progress",
-        "{run}"
-    );
-    let after = s.dispatch("companion:thread:state", &p);
-    assert_eq!(
-        after["advisorHint"]["triggerReason"],
-        Value::Null,
-        "{after}"
-    );
+    assert_eq!(run["brief"]["lastAdvisorProjectTurns"], 21, "{run}");
+    drop(s);
+    let s = f.service("exit 9")?;
+    s.dispatch("companion:supervise:start", &p);
+    let h = &s.dispatch("companion:thread:state", &p)["advisorHint"];
+    assert_eq!(h["triggerReason"], Value::Null);
+    assert_eq!(h["nextAdvisorTurnsRemaining"], 20);
     Ok(())
 }
 
@@ -841,11 +848,11 @@ fn project_turns_due_across_sessions_and_service_restart() -> Result<()> {
     assert_eq!(v["advisorHint"]["projectTurns"], 20, "{v}");
     assert_eq!(v["advisorHint"]["projectSessions"], 3, "{v}");
     assert_eq!(
-        v["advisorHint"]["triggerReason"], "project_turns_due",
+        v["advisorHint"]["triggerReason"], "project_bootstrap",
         "{v}"
     );
     p["automatic"] = json!(true);
-    p["trigger"] = json!("project_turns_due");
+    p["trigger"] = json!("project_bootstrap");
     let run = s1.dispatch("companion:advisor:run", &p);
     assert_eq!(run["ok"], true, "{run}");
     assert_eq!(run["brief"]["lastAdvisorProjectTurns"], 20);
@@ -908,5 +915,326 @@ fn advisor_parse_rejects_empty_and_whitespace_json_strings() -> Result<()> {
             "{payload} => {res:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn confirm_replaces_and_forget_removes_brief_rule_immediately() -> Result<()> {
+    let f = Fixture::new("ledger-live")?;
+    let s = f.service("exit 9")?;
+    let mut p = f.params();
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    let dir = f.dir()?;
+    fs::create_dir(&dir)?;
+    let mut db = Store::open(&dir.join("companion.sqlite"), Config::default())?;
+    let key = project_brief_key("p")?;
+    for (n, text) in [(1, "旧目标"), (2, "新目标")] {
+        let id = n.to_string();
+        db.upsert_redacted_message(&scope, &Incoming::human(&id, n, text))?;
+        let msg = db.message(&scope, &id)?.ok_or(Error::Invalid)?;
+        let mut c = Claim::anchor(&scope, &msg, &id, Kind::Goal, Polarity::Require, text)?;
+        if n == 2 {
+            c.supersedes_id = Some("1".into());
+        }
+        let rev = db.append_ledger_delta_cas(&scope, db.revision(&scope)?, &[c])?;
+        p["baseRevision"] = json!(rev);
+        p["id"] = json!(id);
+        let v = s.dispatch("companion:ledger:confirm", &p);
+        assert_eq!(v["revision"], rev + 1, "{v}");
+        assert_eq!(v["ok"], true);
+        assert!(v["markdown"].as_str().is_some_and(|m| m.contains(text)));
+        assert_eq!(v["brief"]["confirmedRules"][0]["text"], text);
+        let b = load_brief(&f.0, &key)?;
+        assert_eq!(b.confirmed_rules.len(), 1);
+        assert_eq!(b.confirmed_rules[0].text, text);
+        assert_eq!(
+            s.dispatch("companion:ledger:confirm", &p)["code"],
+            "REVISION_CONFLICT"
+        );
+    }
+    p["term"] = json!("新目标");
+    let v = s.dispatch("companion:ledger:forget", &p);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["brief"]["confirmedRules"], json!([]));
+    assert!(
+        v["markdown"]
+            .as_str()
+            .is_some_and(|m| !m.contains("新目标"))
+    );
+    assert!(load_brief(&f.0, &key)?.confirmed_rules.is_empty());
+    Ok(())
+}
+
+struct Paused {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Barrier,
+}
+impl AdvisorRunner for Paused {
+    fn status(&self) -> advisor::AdvisorStatus {
+        advisor::AdvisorStatus {
+            available: true,
+            reason: None,
+        }
+    }
+    fn advise(
+        &self,
+        _: &std::path::Path,
+        _: &str,
+        _: Duration,
+        _: &AtomicBool,
+    ) -> Result<advisor::AdvisorResult> {
+        self.entered.send(()).map_err(|_| Error::Unavailable)?;
+        self.release.wait();
+        Ok(advisor::AdvisorResult {
+            summary: "finished".into(),
+            ..Default::default()
+        })
+    }
+}
+
+#[test]
+fn advisor_releases_same_thread_queue() -> Result<()> {
+    let f = Fixture::new("paused")?;
+    f.projection(1)?;
+    let mut p = f.params();
+    p["text"] = json!("请改写这个测试需求");
+    let (entered, started) = std::sync::mpsc::channel();
+    let advisor = Arc::new(Paused {
+        entered,
+        release: std::sync::Barrier::new(2),
+    });
+    let s = Service::with_advisor(&f.0, Arc::new(Missing), advisor.clone())?;
+    thread::scope(|scope| -> Result<()> {
+        let task = scope.spawn(|| s.dispatch("companion:advisor:run", &p));
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| Error::Unavailable)?;
+        let (send, recv) = std::sync::mpsc::channel();
+        let (service, params) = (&s, &p);
+        scope.spawn(move || {
+            for action in [
+                "companion:analyze",
+                "companion:thread:state",
+                "companion:ledger:list",
+                "companion:rewrite",
+            ] {
+                let _ = send.send(service.dispatch(action, params));
+            }
+        });
+        let results = (0..4)
+            .map(|_| recv.recv_timeout(Duration::from_secs(2)))
+            .collect::<std::result::Result<Vec<_>, _>>();
+        advisor.release.wait();
+        let done = task.join().map_err(|_| Error::Unavailable)?;
+        let results = results.map_err(|_| Error::Deadline)?;
+        for v in &results {
+            assert_eq!(v["ok"], true, "{v}");
+        }
+        assert_eq!(results[1]["advisorHint"]["advisorRunning"], true);
+        assert_eq!(done["ok"], true, "{done}");
+        Ok(())
+    })?;
+    assert_eq!(
+        s.dispatch("companion:thread:state", &p)["advisorHint"]["advisorRunning"],
+        false
+    );
+    assert_eq!(
+        load_brief(&f.0, &project_brief_key("p")?)?.advisor_notes[0].summary,
+        "finished"
+    );
+    Ok(())
+}
+
+#[test]
+fn advisor_collects_guarded_redacted_project_and_session_evidence() -> Result<()> {
+    let f = Fixture::new("context")?;
+    f.projection(1)?;
+    let project = f.0.join("project");
+    let wiki = project.join("docs/architecture-wiki");
+    fs::create_dir_all(&wiki)?;
+    fs::write(
+        project.join("AGENTS.md"),
+        format!(
+            "agent-rules BareFixtureWord987 {} {}",
+            sample(),
+            "长".repeat(4000)
+        ),
+    )?;
+    fs::write(wiki.join("INDEX.md"), "wiki-index")?;
+    for i in 1..=4 {
+        fs::write(wiki.join(format!("{i}.md")), format!("wiki-body-{i}"))?;
+    }
+    fs::write(f.0.join("outside"), "outside-secret")?;
+    symlink(f.0.join("outside"), wiki.join("0.md"))?;
+    let vault_dir = f.0.join("memory");
+    let vault = t3_memory::MemoryVault::open_offline(&vault_dir)?;
+    vault.save(&serde_json::from_value(json!({"projectRoot":project,"title":"SyntheticAdvisorMemory","content":"SyntheticAdvisorMemory local index","kind":"constraint","tags":["pinned"]}))?)?;
+    drop(vault);
+    let db = rusqlite::Connection::open(f.0.join("projection.sqlite"))?;
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m2','assistant',?,2)",
+        [json!({"text":format!("recent-reply {}",sample())}).to_string()],
+    )?;
+    let s = f.service(
+        r#"printf '%s' "$7" > "$3/../captured"
+echo complete"#,
+    )?;
+    let mut p = f.params();
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    let dir = f.dir()?;
+    fs::create_dir(&dir)?;
+    let mut mirror = Store::open(&dir.join("companion.sqlite"), Config::default())?;
+    mirror.sync_local(&scope, &f.0.join("projection.sqlite"))?;
+    let msg = mirror.message(&scope, "m1")?.ok_or(Error::Invalid)?;
+    let c = Claim::anchor(
+        &scope,
+        &msg,
+        "pending",
+        Kind::Goal,
+        Polarity::Require,
+        "ship",
+    )?;
+    mirror.append_ledger_delta_cas(&scope, 0, &[c])?;
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m3','user',?,3)",
+        [json!({"text":"latest-owner password=BareFixtureWord987"}).to_string()],
+    )?;
+    db.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',2)",
+        [],
+    )?;
+    p["memoryEnabled"] = json!(true);
+    p["vaultDir"] = json!(vault_dir);
+    let v = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(v["ok"], true, "{v}");
+    let captured = f.0.join("captured");
+    let prompt = fs::read_to_string(&captured)?;
+    for evidence in [
+        "AGENTS.md",
+        "agent-rules",
+        "docs/architecture-wiki/INDEX.md",
+        "wiki-index",
+        "wiki-body-1",
+        "wiki-body-3",
+        "SyntheticAdvisorMemory",
+        "recent-reply",
+        "latest-owner",
+        "anchored",
+        "{{API_KEY_",
+    ] {
+        assert!(prompt.contains(evidence), "missing {evidence}");
+    }
+    let (_, docs) = prompt.split_once("wiki_docs\n").ok_or(Error::Invalid)?;
+    let (docs, tail) = docs.split_once("\nproject_memory=").ok_or(Error::Invalid)?;
+    assert!(docs.len() + "wiki_docs\n".len() <= 8192);
+    let (_, session) = tail.split_once("\nrecent\n").ok_or(Error::Invalid)?;
+    assert!(session.len() + "recent\n".len() <= 4096);
+    assert_eq!(session.matches("ship").count(), 2);
+    for denied in [
+        "outside-secret",
+        "wiki-body-4",
+        "BareFixtureWord987",
+        &sample(),
+    ] {
+        assert!(!prompt.contains(denied));
+    }
+    p["vaultDir"] = Value::Null;
+    assert_eq!(s.dispatch("companion:advisor:run", &p)["ok"], true);
+    assert!(fs::read_to_string(&captured)?.contains("SyntheticAdvisorMemory"));
+    p["vaultDir"] = json!("relative");
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "INVALID_PARAMS"
+    );
+    p["memoryEnabled"] = json!(false);
+    assert_eq!(s.dispatch("companion:advisor:run", &p)["ok"], true);
+    assert!(!fs::read_to_string(&captured)?.contains("SyntheticAdvisorMemory"));
+    fs::remove_file(&captured)?;
+    fs::write(wiki.join("1.md"), blocked())?;
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "REDACTION_BLOCKED"
+    );
+    assert!(!captured.exists());
+    fs::write(wiki.join("1.md"), "clean")?;
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m4','user',?,4)",
+        [json!({"text":blocked()}).to_string()],
+    )?;
+    db.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',3)",
+        [],
+    )?;
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "REDACTION_BLOCKED"
+    );
+    assert!(!captured.exists());
+    Ok(())
+}
+
+#[test]
+fn config_change_cancels_advisor_and_discards_late_success() -> Result<()> {
+    let f = Fixture::new("config-cancel")?;
+    f.projection(1)?;
+    let p = f.params();
+    let (entered, started) = std::sync::mpsc::channel();
+    let advisor = Arc::new(Paused {
+        entered,
+        release: std::sync::Barrier::new(2),
+    });
+    let s = Service::with_advisor(&f.0, Arc::new(Missing), advisor.clone())?;
+    thread::scope(|scope| -> Result<()> {
+        let task = scope.spawn(|| s.dispatch("companion:advisor:run", &p));
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| Error::Unavailable)?;
+        let changed = s.dispatch(
+            "companion:config:set",
+            &json!({"config":{"advisor":{"autoEscalate":false}}}),
+        );
+        let analysis = s.dispatch("companion:analyze", &p);
+        advisor.release.wait();
+        let done = task.join().map_err(|_| Error::Unavailable)?;
+        assert_eq!(changed["ok"], true, "{changed}");
+        assert_eq!(analysis["ok"], true, "{analysis}");
+        assert_eq!(done["code"], "CANCELLED", "{done}");
+        Ok(())
+    })?;
+    assert_eq!(
+        s.dispatch("companion:thread:state", &p)["advisorHint"]["advisorRunning"],
+        false
+    );
+    assert!(!f.dir()?.join("PROJECT_BRIEF.json").exists());
+    Ok(())
+}
+
+#[test]
+fn failed_auto_reserves_quota_and_releases_project() -> Result<()> {
+    let f = Fixture::new("failed-auto")?;
+    f.projection(3)?;
+    let mut p = f.params();
+    let s = f.service("exit 4")?;
+    s.dispatch("companion:supervise:start", &p);
+    p["automatic"] = json!(true);
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "DEADLINE_EXCEEDED"
+    );
+    let h = &s.dispatch("companion:thread:state", &p)["advisorHint"];
+    assert_eq!(h["advisorRunning"], false);
+    assert_eq!(h["autoRunsUsed"], 1);
+    assert_eq!(h["nextAdvisorTurnsRemaining"], 20);
+    assert_eq!(h["triggerReason"], Value::Null);
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "INVALID_PARAMS"
+    );
+    assert!(!f.dir()?.join("PROJECT_BRIEF.json").exists());
+    p["automatic"] = json!(false);
+    assert_eq!(
+        s.dispatch("companion:advisor:run", &p)["code"],
+        "DEADLINE_EXCEEDED"
+    );
     Ok(())
 }

@@ -118,6 +118,9 @@ impl Service {
         for q in queues.values() {
             q.cancel()?
         }
+        for project in lock(&self.projects)?.values() {
+            lock(project)?.cancel_advisor(None);
+        }
         queues.clear();
         Ok(())
     }
@@ -206,15 +209,28 @@ impl Service {
             }
             queues.entry(scope.clone()).or_default().clone()
         };
-        if action == "companion:cancel" {
+        if matches!(action, "companion:cancel" | "companion:supervise:stop") {
             queue.cancel()?;
-            return Ok(json!({"cancelled":true}));
+            if let Some(project) = lock(&self.projects)?.get(&scope.project_id) {
+                lock(project)?.cancel_advisor(Some(&scope));
+            }
+            if action == "companion:cancel" {
+                return Ok(json!({"cancelled":true}));
+            }
         }
-        if action == "companion:supervise:stop" {
-            queue.cancel()?;
+        let cfg = settings.clone();
+        if action == "companion:advisor:run" {
+            // Register before releasing settings so clear/cancel cannot miss a launch.
+            let run = handoff::AdvisorRun::start(self.project(&scope)?, &scope)?;
+            drop(settings);
+            let response = run.advise(self, &queue, &scope, &cfg, p);
+            return if run.cancelled() {
+                Ok(json!({"ok":false,"code":"CANCELLED"}))
+            } else {
+                response
+            };
         }
         let cancel = lock(&queue.generation)?.clone();
-        let cfg = settings.clone();
         drop(settings);
         let mut state = lock(&queue.state)?;
         let cancelled = || Ok(json!({"ok":false,"code":"CANCELLED"}));
@@ -226,6 +242,26 @@ impl Service {
             return cancelled();
         }
         response
+    }
+    fn store<'a>(
+        &self,
+        scope: &ScopeKey,
+        cfg: &Settings,
+        slot: &'a mut Option<Store>,
+    ) -> Result<&'a mut Store> {
+        if scope.environment_id != "local" && slot.is_none() {
+            *slot = Some(Store::in_memory(cfg.policy()?)?);
+        }
+        if slot.is_none() {
+            let key = brief::project_brief_key(&scope.project_id)?;
+            let dir =
+                SafePathGuard::open_or_create_dir_no_follow(&self.hub.join("companion").join(key))?;
+            *slot = Some(Store::open(
+                &dir.anchor().join("companion.sqlite"),
+                cfg.policy()?,
+            )?);
+        }
+        slot.as_mut().ok_or(Error::Unavailable)
     }
     fn scoped(
         &self,
@@ -252,19 +288,7 @@ impl Service {
             let key = brief::project_brief_key(&scope.project_id)?;
             return Ok(handoff::result(&brief::load_brief(&self.hub, &key)?));
         }
-        if !local && state.store.is_none() {
-            state.store = Some(Store::in_memory(cfg.policy()?)?);
-        }
-        if state.store.is_none() {
-            let key = brief::project_brief_key(&scope.project_id)?;
-            let dir =
-                SafePathGuard::open_or_create_dir_no_follow(&self.hub.join("companion").join(key))?;
-            state.store = Some(Store::open(
-                &dir.anchor().join("companion.sqlite"),
-                cfg.policy()?,
-            )?);
-        }
-        let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+        let db = self.store(scope, cfg, &mut state.store)?;
         let report = if action == "companion:thread:reportRemoteProjection" {
             if local || p["projection"]["sequence"].as_i64().is_none_or(|n| n <= 0) {
                 return Err(Error::Invalid);
@@ -305,15 +329,14 @@ impl Service {
                 Path::new(p["statePath"].as_str()?),
             )
         };
-        if action.starts_with("companion:brief:") || action == "companion:advisor:run" {
-            let mut handoff = Handoff {
-                service: self,
-                scope,
-                cfg,
-                db,
-                supervising: state.supervising,
-                cancel,
-            };
+        let mut handoff = Handoff {
+            service: self,
+            scope,
+            cfg,
+            db,
+            supervising: state.supervising,
+        };
+        if action.starts_with("companion:brief:") {
             return handoff.dispatch(action, p, workspace());
         }
         match action {
@@ -322,10 +345,10 @@ impl Service {
                 let raw = ws.as_ref().map(workspace::Workspace::summary);
                 let summary = raw
                     .as_ref()
-                    .map(|s| workspace::clean_value(db.session(scope)?, s))
+                    .map(|s| workspace::clean_value(handoff.db.session(scope)?, s))
                     .transpose()?;
                 let brief = project_brief()?;
-                let last_message_at_ms: Option<i64> = db.db.query_row(
+                let last_message_at_ms: Option<i64> = handoff.db.db.query_row(
                     "SELECT MAX(created_at_ms) FROM companion_messages
                      WHERE scope_key=? AND deleted=0 AND streaming_state=0",
                     [scope.canonical()?],
@@ -336,15 +359,7 @@ impl Service {
                         .as_ref()
                         .map(|w| w.project_activity())
                         .unwrap_or_default();
-                    Handoff {
-                        service: self,
-                        scope,
-                        cfg,
-                        db,
-                        supervising: state.supervising,
-                        cancel,
-                    }
-                    .hint(raw.as_ref(), activity, disk)?
+                    handoff.hint(raw.as_ref(), activity, disk)?
                 } else {
                     Value::Null
                 };
@@ -355,12 +370,24 @@ impl Service {
             "companion:ledger:list" => {
                 Ok(json!({"revision":db.revision(scope)?,"claims":db.claims(scope)?}))
             }
-            "companion:ledger:confirm" => Ok(
-                json!({"revision":db.confirm_claim_cas(scope,p["baseRevision"].as_i64().ok_or(Error::Invalid)?,string(p,"id")?)?}),
-            ),
-            "companion:ledger:forget" => {
-                db.add_forgotten_rule(scope, string(p, "term")?)?;
-                Ok(json!({"revision":db.revision(scope)?}))
+            "companion:ledger:confirm" | "companion:ledger:forget" => {
+                let revision = if action.ends_with(":confirm") {
+                    handoff.db.confirm_claim_cas(
+                        scope,
+                        p["baseRevision"].as_i64().ok_or(Error::Invalid)?,
+                        string(p, "id")?,
+                    )?
+                } else {
+                    handoff.db.add_forgotten_rule(scope, string(p, "term")?)?;
+                    handoff.db.revision(scope)?
+                };
+                let mut response = if local {
+                    handoff.refresh_brief_for_thread(None)?
+                } else {
+                    json!({})
+                };
+                response["revision"] = json!(revision);
+                Ok(response)
             }
             "companion:evidence:read" => {
                 let node_id = p["nodeId"].as_str();
@@ -471,14 +498,6 @@ impl Service {
                 )?;
                 if automatic {
                     state.rounds += 1;
-                }
-                if local && matches!(mode, AnalyzeMode::Verdict | AnalyzeMode::Director) {
-                    let current_turns = handoff::human_turns(db, scope)?;
-                    lock(self.project(scope)?.as_ref())?.observe(
-                        scope,
-                        &result["verdict"],
-                        current_turns,
-                    );
                 }
                 if (mode == AnalyzeMode::Verdict
                     || (mode == AnalyzeMode::Director && text.trim().is_empty()))

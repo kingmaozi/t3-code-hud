@@ -117,8 +117,8 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:rewrite` | S + `{text:string,diffs?:Record<string,string>,automatic?:boolean}` | 同 analyze，强制 rewrite_prompt，空输入拒绝 |
 | `companion:cancel` | S | `{cancelled:true}`，同作用域在途和排队调用失效 |
 | `companion:ledger:list` | S | `{revision:number,claims:Claim[]}` |
-| `companion:ledger:confirm` | S + `{baseRevision:number,id:string}` | `{revision}`，仅用户明确确认后调用，冲突时重拉 |
-| `companion:ledger:forget` | S + `{term:string}` | `{revision}`，按词遗忘并撤销关联证据 |
+| `companion:ledger:confirm` | S + `{baseRevision:number,id:string}` | 本地 `{revision,brief,markdown}`，远端 `{revision}`。仅用户明确确认后调用，冲突时重拉。本地立即同步已确认规则和漏项，移除被替代的旧条目 |
+| `companion:ledger:forget` | S + `{term:string}` | 本地 `{revision,brief,markdown}`，远端 `{revision}`。按词遗忘并撤销关联证据，同步清理本地交接本中的关联台账条目 |
 | `companion:evidence:read` | S + `{messageId,around?:number,offset?:number}` 或 S + `{nodeId}` | `{messages:Message[],truncated:boolean}`，around 上限 5，offset 按 UTF-8 字节计 |
 | `companion:redaction:stats` | S | `{messages:number,blocked:number}`，当前镜像消息数和阻断版本数 |
 | `companion:supervise:start` | S | `{supervising:true,maxRounds,l2AutoSendExperimental}` |
@@ -151,7 +151,8 @@ pub fn config(self) -> CompanionModelConfig
 - `route={routeKind:"direct_meta_subscription"|"local_proxy"|"anthropic_direct"|"codex_cli",billingNote:string,baseUrl?:string|null,blockApiKeyFallback?:boolean}`。Claude 仅投影代理 origin，去掉路径、查询与片段。路由来自本机设置，不能代替服务商账单。
 - `codex_cli` 使用本机 Codex 登录态。默认从子进程环境移除 `OPENAI_API_KEY` 和 `CODEX_API_KEY`，仅在 `blockApiKeyFallback=false` 时保留。CLI 在临时只读工作区运行，忽略用户配置与规则，禁用 Shell、应用、浏览器和网页搜索。提示仅通过 stdin 传入。JSONL 中仅允许 `agent_message` 和 `reasoning` 两类 item，只有已完成的前者可作答，其他类型或缺少类型均阻断。
 - `SyncReport={sequence,changed,blocked,state}`。state 为 running、waiting_user、candidate_done、verifying、idle 或 interrupted。自动监督由宿主观察投影后以 automatic=true 发起，受启用状态、静音与轮数限制。默认 L1 仅展示草稿。实验开关本身不发送聊天。
-- `director` 空输入巡检漏项、跑偏、未实测和过度设计，非空输入可在运行中问进度或细化目标。远端无投影仅允许非空 director 输入。director 和 verdict 均可提议台账项并参与本地外援判断。面向用户的 text、summary 和 nextSuggestion 用简明中文，给主 AI 的草稿写明目标、改动边界、红线和验收命令。
+- `director` 空输入巡检漏项、跑偏、未实测和过度设计，非空输入可在运行中问进度或细化目标。远端无投影仅允许非空 director 输入。director 和 verdict 均可提议台账项。面向用户的 text、summary 和 nextSuggestion 用简明中文。
+- 会话助手的 `primary_action.draft_prompt` 和项目总管的 `draftPrompt` 共用双段提示。非空草稿第一段以 `【大白话目标（可直接改）】` 开头，在一行内用一两句话说明目标、体验和禁区。第二段以 `【给主 AI 的工程细节】` 开头，列出文件或模块边界、红线、先红后绿步骤和验收命令，注明老板修改第一段后以第一段为准。旧格式仍可读取。
 - `decision_kind` 为 `fix_gap | verify_risk | correct_drift | ask_decision | propose_next_scope | ready_to_close`。模型返回 NeedRead 时该字段必须为 null。兼容旧 Final，由缺项、证据不足、等待用户、完成且有草稿、完成且无草稿分别推导为补漏、验证、拍板、下一步或收尾。
 - `Final={type:"Final",decision_kind:DecisionKind,verdict:"complete"|"missing_items"|"insufficient_evidence"|"waiting_user",text:string,refs:string[],primary_action:{draft_prompt:string}|null,hop?:1|2|3|4,usage?:Usage[]}`。每跳 `Usage={inputTokens,cachedTokens,outputTokens}`。missing_items 和成功改写必须带非空草稿；verdict 的 complete、ask 与 predict_next 模式均允许 primary_action 附带 draft_prompt 或为 null。无效模型输出安全降级为 insufficient_evidence，不提供可发送草稿。refs 须为可见消息 ID 或节点 ID。
 - `Message={seq,messageId,version,contentHash,role,actor,streaming,createdAtMs,redactedText,attachmentsMetaJson}`。 `Claim={id,scopeKey,kind,polarity,text,sourceMessageId,sourceVersion,sourceSpan:[start,end],sourceHash,actor,status,supersedesId,expiresAtMs,evidenceIds,revision}`。枚举均用 snake_case，scopeKey 为四维 ID 对象。模型只可提议基于可见人类原文的 claims，宿主补来源、哈希、权限和版本。
@@ -204,10 +205,13 @@ pub fn config(self) -> CompanionModelConfig
 
 - `brief` 包含 `schemaVersion:1`、`ctoMode`（默认 milestone，explore 主动讨论待定边界）、`updatedAtMs`、`confirmedRules`（最多 40，禁止项优先）、`openGaps`（最多 20，来自已确认的 gap 和 open_question）、`advisorNotes`（最新 3 条，摘要最多 1500 字符）、可空的 `workspaceSnapshot` 以及跨会话水位 `lastAdvisorProjectTurns` 与 `lastAdvisorProjectSessions`（缺省为 0）。快照在 workspaceSummary 基础上添加 recentCommits、tree 和 planSteps。中文 Markdown 最多 6 KiB。
 - `advice` 包含 `summary,driftDetected,memoryHygieneNeeded,nextSuggestion,draftPrompt`，后两项可空。建议和草稿只供展示，不触发写库或发送消息。
-- `thread:state.advisorHint` 为 `{available,triggerReason,cooldownRemainingSecs,autoRunsUsed,maxAutoPerThread,threadTurns,projectTurns,projectSessions}`，远端为 null。宿主收到非空 triggerReason 后，以 `automatic:true` 和该 trigger 调用 run。状态查询仅探测可用性，不执行模型请求。服务重新判定条件，拒绝伪造或过期触发。
-- 自动触发要求监督中、enabled、autoEscalate、未静音、冷却归零且线程自动次数未达上限。按优先级依次判定：1 连续两次 verdict 为 missing_items 或 insufficient_evidence（`consecutive_missing`）；2 改动文件达阈值且计划未完成（`large_diff_drift`）；3 距停滞基线已达 `stalledTurnsThreshold` 轮且计划未推进、存在脏改动或上次 verdict 未完成（`stalled_progress`）；4 本线程已完成人类发言达到 `turnsHygieneThreshold` 新整数倍（`memory_hygiene_due`）；5 项目跨会话活跃人类发言达 `projectTurnsThreshold` 新整数倍或活跃会话数达 `projectSessionsThreshold` 新整数倍（`project_turns_due`，水位取内存与 `PROJECT_BRIEF.json` 较大值）。`complete` 重置连续漏项并重锚停滞基线，其他非漏项 verdict 清空连续次数。自动调用在启动前占用项目冷却、线程次数与各类水位，失败或取消也计次；任意成功外援落盘后同步更新 `lastAdvisorProjectTurns`、`lastAdvisorProjectSessions` 与当前线程基线，避免立即重复触发。手动调用仍须 enabled，可跳过自动条件。
+- `thread:state.advisorHint` 为 `{available,triggerReason,cooldownRemainingSecs,autoRunsUsed,maxAutoPerThread,threadTurns,projectTurns,projectSessions,advisorRunning,nextAdvisorTurnsRemaining}`，远端为 null。只读字段 `advisorRunning` 表示本项目是否有总管任务，`nextAdvisorTurnsRemaining` 表示距离下一次自动梳理还缺的人类发言轮数。轮数已足时为 0，冷却和其他限制独立判断。查询状态不会启动梳理。宿主收到非空 triggerReason 后，传入 `automatic:true` 和该 trigger。服务重新判定条件，拒绝伪造或过期触发。
+- 每个项目同时只运行一个总管，重复请求返回 `COMPANION_UNAVAILABLE`。调用总管期间，同一会话可继续分析、改写、读写台账和查询状态。发起会话的取消、停止监督或配置更新会取消在途调用，忽略迟到结果。完成时合并最新交接本，保留并发写入。
+- 自动梳理要求开启监督、enabled、autoEscalate、未静音、外援可用、项目空闲、冷却归零且线程自动次数未达上限。项目尚无诊断记录且未建基线时，首个有效人类发言触发一次 `project_bootstrap`。已有基线后，项目活跃会话合计从上次基线新增 `projectTurnsThreshold` 轮（默认 20）才触发 `project_turns_due`。单会话轮数、连续漏项、脏文件、计划停滞和会话数量均不再触发，原配置字段保留兼容。
+- 自动调用在启动前占用内存中的项目基线、冷却和线程次数，失败或取消也计次。手动调用记为 `manual`，仍须 enabled，可跳过自动条件。任一成功调用都将启动时的项目轮数与旧水位取较大值写入 `lastAdvisorProjectTurns`，最小为 1，重建服务后沿用。会话数水位只作记录。
+- 总管只读采集交接本、工作区快照、超过 500 行的改动文件，以及合计最多 8 KiB 的文档和 Wiki 清单、摘要。文档包括 AGENTS.md、中英文 README、docs/HANDOFF.md、架构 Wiki 的 INDEX.md 和最多 3 篇子文档。会话镜像提供最近 6 条已结束的人类和主 AI 发言与最多 10 条待确认原话，合计最多 4 KiB。仅宿主传入 `memoryEnabled:true` 时，才从绝对路径 `vaultDir`（缺省为 `<hub_dir>/memory`）离线只读获取本项目微索引。相对路径被拒绝，索引不可用时省略内容。全部证据经 Magpie 脱敏或阻断。
 - 旧设置自动补默认值。cooldownMins 为 1–240，maxAutoPerThread 为 1–50，dirtyFilesThreshold 为 1–200，turnsHygieneThreshold 为 4–200，stalledTurnsThreshold 为 3–50，projectTurnsThreshold 为 6–500，projectSessionsThreshold 为 2–50。
-- 唯一外援程序为 `~/.t3/bin/t3-gemini-review`，隔离测试可用绝对路径环境变量 `T3_GEMINI_REVIEW_BIN`。status 单次最多 2 秒（瞬时启动/超时失败重试 1 次，明确禁用不重试），advise 使用 `--cwd <已核验项目根> --mode plan --brief <脱敏提示>`，最多 240 秒。网关 280 秒，桌面桥接 300 秒。退出 11、3、4 分别映射为 `REDACTION_BLOCKED`、`ADVISOR_NEEDS_INTERACTION`、`DEADLINE_EXCEEDED`，其他非零退出返回 `COMPANION_UNAVAILABLE`。
+- 唯一外援程序为 `~/.t3/bin/t3-gemini-review`，隔离测试可用绝对路径环境变量 `T3_GEMINI_REVIEW_BIN`。status 单次最多 2 秒（瞬时启动/超时失败重试 1 次，明确禁用不重试），advise 使用 `--cwd <已核验项目根> --mode plan --brief <脱敏提示>`，Rust 后端超时上限为 1800 秒。退出 11、3、4 分别映射为 `REDACTION_BLOCKED`、`ADVISOR_NEEDS_INTERACTION`、`DEADLINE_EXCEEDED`，其他非零退出返回 `COMPANION_UNAVAILABLE`。
 
 #### t3_hub 只读 MCP
 
