@@ -15,7 +15,7 @@ type Test = std::result::Result<(), Box<dyn std::error::Error>>;
 fn billing_guards_and_args() -> Test {
     let cfg = Settings::default();
     let p = Path::new("/synthetic");
-    let cmd = MuseRunner::command(&cfg, p, p, p);
+    let cmd = MuseRunner::command(&cfg, p, p, p, p);
     let args: Vec<_> = cmd.get_args().collect();
     assert_eq!(
         args,
@@ -37,6 +37,8 @@ fn billing_guards_and_args() -> Test {
             "--disable-request-user-input",
             "--no-foreign-personal-context",
             "--output-schema",
+            "/synthetic",
+            "--prompt-file",
             "/synthetic",
             "--workspace",
             "/synthetic"
@@ -592,5 +594,207 @@ fn ask_service_validates_history_preserves_watermark_and_allows_remote_text() ->
     );
     drop(service);
     std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+#[test]
+fn real_muse_stream_terminal_precedence_usage_and_delta_fallback() -> Test {
+    let event = |payload_type: &str, payload: Value| {
+        json!({"schema_version":1,"payload_type":payload_type,"payload":payload}).to_string()
+    };
+    let head = vec![
+        event(
+            "runtime.command.accepted",
+            json!({"client_id":null,"command_id":"c1","command_kind":"turn.submit","kind":"command_accepted"}),
+        ),
+        event(
+            "session.run.linked",
+            json!({"command_id":"c1","kind":"session_run_linked"}),
+        ),
+        event(
+            "run.model.configured",
+            json!({"command_id":"c1","kind":"run_model_configured","model_id":"muse-ember-1.1"}),
+        ),
+        event(
+            "turn.input.user",
+            json!({"command_id":"c1","kind":"turn_input_user","prompt":"synthetic"}),
+        ),
+        event(
+            "run.lifecycle.started",
+            json!({"command_id":"c1","kind":"run_started","prompt":"synthetic"}),
+        ),
+        event(
+            "task.stream.linked",
+            json!({"command_id":"c1","kind":"task_stream_linked","task_id":"t1"}),
+        ),
+        event(
+            "task.lifecycle.proposed",
+            json!({"command_id":"c1","kind":"task_lifecycle","event":{"kind":"proposed","task_id":"t1","task_kind":"model.meta.response"}}),
+        ),
+        event(
+            "task.lifecycle.accepted",
+            json!({"command_id":"c1","kind":"task_lifecycle","event":{"kind":"accepted","task_id":"t1"}}),
+        ),
+        event(
+            "task.lifecycle.side_effect_intent",
+            json!({"command_id":"c1","kind":"task_lifecycle","event":{"kind":"side_effect_intent","operation":"model.meta.response","task_id":"t1"}}),
+        ),
+        event(
+            "task.lifecycle.started",
+            json!({"command_id":"c1","kind":"task_lifecycle","event":{"kind":"started","task_id":"t1"}}),
+        ),
+        event(
+            "task.lifecycle.status",
+            json!({"command_id":"c1","kind":"task_lifecycle","event":{"kind":"status","task_id":"t1","message":"opening"}}),
+        ),
+        event(
+            "run.output.delta",
+            json!({"command_id":"c1","kind":"run_output_delta","text":"partial-"}),
+        ),
+        event(
+            "run.output.delta",
+            json!({"command_id":"c1","kind":"run_output_delta","text":"junk"}),
+        ),
+        event(
+            "task.lifecycle.completed",
+            json!({"command_id":"c1","kind":"task_lifecycle","event":{"kind":"completed","task_id":"t1"}}),
+        ),
+        event(
+            "run.usage",
+            json!({"command_id":"c1","kind":"run_usage","models":[{"cached_tokens":13300,"calls":1,"input_tokens":24069,"model":"muse-ember-1.1","output_tokens":87,"reasoning_tokens":55},{"cached_tokens":10,"calls":1,"input_tokens":20,"model":"muse-ember-1.1","output_tokens":3,"reasoning_tokens":1}]}),
+        ),
+    ];
+    let terminal_text = r#"{"type":"Final","verdict":"complete","text":"ok","refs":[],"primary_action":null,"claims":[],"requests":[]}"#;
+    let mut full = head.clone();
+    full.push(event(
+        "run.terminal.completed",
+        json!({"command_id":"c1","kind":"run_terminal","terminal":"completed","text":terminal_text}),
+    ));
+    let out = parse_muse(&full.join("\n"))?;
+    assert_eq!(out.text, terminal_text);
+    assert_eq!(out.usage.input_tokens, 24089);
+    assert_eq!(out.usage.cached_tokens, 13310);
+    assert_eq!(out.usage.output_tokens, 90);
+    let fallback_out = parse_muse(&head.join("\n"))?;
+    assert_eq!(fallback_out.text, "partial-junk");
+    assert_eq!(fallback_out.usage.input_tokens, 24089);
+    Ok(())
+}
+#[test]
+fn real_muse_stream_blocks_tools_and_terminal_failures() -> Test {
+    let blocked = [
+        json!({"payload_type":"task.lifecycle.proposed","payload":{"kind":"task_lifecycle","event":{"kind":"proposed","task_id":"t1","task_kind":"tool.shell"}}}).to_string(),
+        json!({"payload_type":"runtime.command.accepted","payload":{"command_kind":"shell.run","kind":"command_accepted"}}).to_string(),
+        json!({"payload_type":"runtime.command.accepted","payload":{"kind":"command_accepted"}}).to_string(),
+        json!({"payload_type":"runtime.command.accepted","payload":{"command_kind":null,"kind":"command_accepted"}}).to_string(),
+        r#"{"kind":"command_started"}"#.to_string(),
+        r#"{"kind":"command.run"}"#.to_string(),
+        r#"{"kind":"command_accepted"}"#.to_string(),
+        r#"{"event":{"kind":"tool_call"}}"#.to_string(),
+        json!({"payload_type":"tool_call","payload":{"kind":"tool_call"}}).to_string(),
+    ];
+    for raw in &blocked {
+        assert!(matches!(parse_muse(raw), Err(Error::Blocked)), "{raw}");
+    }
+    let failed = [
+        json!({"payload_type":"run.terminal.failed","payload":{"kind":"run_terminal","terminal":"failed","text":""}}).to_string(),
+        json!({"payload_type":"run.terminal.cancelled","payload":{"kind":"run_terminal","terminal":"cancelled","text":""}}).to_string(),
+        json!({"payload":{"kind":"run_terminal","terminal":"failed","text":""}}).to_string(),
+    ];
+    for raw in &failed {
+        assert!(matches!(parse_muse(raw), Err(Error::Unavailable)), "{raw}");
+    }
+    Ok(())
+}
+#[test]
+fn meta_strict_schema_and_reply_tolerance() -> Test {
+    let s = schema();
+    let props = s["properties"].as_object().ok_or(Error::Invalid)?;
+    let required = s["required"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(required.len(), props.len());
+    for key in props.keys() {
+        assert!(
+            required.iter().any(|r| r.as_str() == Some(key.as_str())),
+            "required missing {key}"
+        );
+    }
+    let pa = &s["properties"]["primary_action"];
+    assert!(
+        pa["anyOf"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|b| b["type"] == "null")),
+        "{pa}"
+    );
+    assert!(
+        pa["anyOf"].as_array().is_some_and(|a| a
+            .iter()
+            .any(|b| b["type"] == "object" && b["additionalProperties"] == false)),
+        "{pa}"
+    );
+    assert_eq!(
+        s["properties"]["claims"]["items"]["additionalProperties"],
+        false
+    );
+    let req_items = &s["properties"]["requests"]["items"];
+    assert_eq!(req_items["additionalProperties"], false);
+    let req_required = req_items["required"].as_array().ok_or(Error::Invalid)?;
+    let req_props = req_items["properties"].as_object().ok_or(Error::Invalid)?;
+    assert_eq!(req_required.len(), req_props.len());
+    let v2_final = json!({"type":"Final","verdict":"complete","text":"ok","refs":[],"primary_action":null,"claims":[],"requests":[]}).to_string();
+    assert_eq!(
+        analyze(vec![v2_final], AnalyzeMode::Verdict)?["verdict"],
+        "complete"
+    );
+    let v2_need = json!({"type":"NeedRead","verdict":null,"text":null,"refs":[],"primary_action":null,"claims":[],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}).to_string();
+    let good = json!({"type":"Final","verdict":"missing_items","text":"fix","refs":["id1"],"primary_action":{"draft_prompt":"repair"}}).to_string();
+    assert_eq!(
+        analyze(vec![good.clone(), v2_need], AnalyzeMode::Verdict)?["verdict"],
+        "missing_items"
+    );
+    // Mutual exclusion: Final with non-empty requests and NeedRead with populated Final fields degrade.
+    let bad_final = json!({"type":"Final","verdict":"complete","text":"ok","refs":[],"primary_action":null,"claims":[],"requests":[{"op":"read_message","id":"id1"}]}).to_string();
+    assert_eq!(
+        analyze(vec![bad_final], AnalyzeMode::Verdict)?["verdict"],
+        "insufficient_evidence"
+    );
+    for bad_need in [
+        json!({"type":"NeedRead","verdict":"complete","text":null,"refs":[],"primary_action":null,"claims":[],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}),
+        json!({"type":"NeedRead","verdict":null,"text":"leaked","refs":[],"primary_action":null,"claims":[],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}),
+        json!({"type":"NeedRead","verdict":null,"text":null,"refs":["id1"],"primary_action":null,"claims":[],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}),
+        json!({"type":"NeedRead","verdict":null,"text":null,"refs":[],"primary_action":{"draft_prompt":"x"},"claims":[],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}),
+        json!({"type":"NeedRead","verdict":null,"text":null,"refs":[],"primary_action":null,"claims":[{"source_message_id":"id1","kind":"goal","polarity":"require","quote":"q"}],"requests":[{"op":"read_message","query":null,"id":"id1","path":null,"around":null,"offset":null}]}),
+    ] {
+        assert_eq!(
+            analyze(
+                vec![good.clone(), bad_need.to_string()],
+                AnalyzeMode::Verdict
+            )?["verdict"],
+            "insufficient_evidence",
+            "{bad_need}"
+        );
+    }
+    Ok(())
+}
+#[test]
+#[ignore = "real muse exec (meta quota); run explicitly with --ignored"]
+fn real_muse_runner_short_synthetic() -> Test {
+    let cfg = Settings {
+        effort: "low".into(),
+        ..Settings::default()
+    };
+    let start = std::time::Instant::now();
+    let out = MuseRunner.run(
+        &cfg,
+        "Return only JSON conforming to the schema: type Final, verdict complete, text ok, refs empty, primary_action null, claims empty, requests empty.",
+        &AtomicBool::new(false),
+    )?;
+    eprintln!(
+        "real_muse_runner elapsed={:?} usage={:?} text={}",
+        start.elapsed(),
+        out.usage,
+        out.text
+    );
+    assert!(out.text.contains("\"Final\""), "{}", out.text);
+    assert!(out.text.contains("ok"), "{}", out.text);
+    assert!(out.usage.input_tokens > 0, "{:?}", out.usage);
     Ok(())
 }

@@ -27,9 +27,21 @@ enum Reply {
         primary_action: Option<ActionDraft>,
         #[serde(default)]
         claims: Vec<Proposal>,
+        #[serde(default)]
+        requests: Option<Vec<Value>>,
     },
     NeedRead {
         requests: Vec<Request>,
+        #[serde(default)]
+        verdict: Option<Verdict>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        refs: Vec<String>,
+        #[serde(default)]
+        primary_action: Option<ActionDraft>,
+        #[serde(default)]
+        claims: Vec<Proposal>,
     },
 }
 #[derive(Deserialize)]
@@ -54,45 +66,112 @@ struct ActionDraft {
     draft_prompt: String,
 }
 #[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "op", rename_all = "snake_case")]
 enum Request {
     SearchMessages {
-        query: String,
+        #[serde(default)]
+        query: Option<String>,
     },
     ReadMessage {
-        id: String,
         #[serde(default)]
-        around: usize,
+        id: Option<String>,
         #[serde(default)]
-        offset: usize,
+        around: Option<usize>,
+        #[serde(default)]
+        offset: Option<usize>,
     },
     ExpandNode {
-        id: String,
+        #[serde(default)]
+        id: Option<String>,
     },
     ReadGitDiff {
-        path: String,
+        #[serde(default)]
+        path: Option<String>,
     },
     ReadProjectFile {
-        path: String,
         #[serde(default)]
-        offset: usize,
+        path: Option<String>,
+        #[serde(default)]
+        offset: Option<usize>,
     },
     ListProjectDir {
         #[serde(default)]
-        path: String,
+        path: Option<String>,
     },
     SearchProjectMemory {
-        query: String,
+        #[serde(default)]
+        query: Option<String>,
     },
 }
 pub fn schema() -> Value {
-    json!({"type":"object","required":["type"],"additionalProperties":false,"properties":{
-    "type":{"enum":["Final","NeedRead"]},"verdict":{"enum":["complete","missing_items","insufficient_evidence","waiting_user"]},
-    "text":{"type":"string"},"refs":{"type":"array","items":{"type":"string"}},
-    "primary_action":{"type":"object","required":["draft_prompt"],"properties":{"draft_prompt":{"type":"string"}}},
-    "claims":{"type":"array","items":{"type":"object","required":["source_message_id","kind","polarity","quote"],"properties":{"source_message_id":{"type":"string"},"kind":{"enum":["goal","done_when","correction","prohibition","open_question","gap"]},"polarity":{"enum":["allow","forbid","require"]},"quote":{"type":"string"}}}},
-    "requests":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","required":["op"],"properties":{"op":{"enum":["search_messages","read_message","expand_node","read_git_diff","search_project_memory","read_project_file","list_project_dir"]},"query":{"type":"string"},"id":{"type":"string"},"path":{"type":"string"},"around":{"type":"integer"},"offset":{"type":"integer"}}}}
-    }})
+    json!({
+        "type": "object",
+        "required": ["type", "verdict", "text", "refs", "primary_action", "claims", "requests"],
+        "additionalProperties": false,
+        "properties": {
+            "type": {"enum": ["Final", "NeedRead"]},
+            "verdict": {
+                "anyOf": [
+                    {"enum": ["complete", "missing_items", "insufficient_evidence", "waiting_user"]},
+                    {"type": "null"}
+                ]
+            },
+            "text": {
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "null"}
+                ]
+            },
+            "refs": {
+                "type": "array",
+                "items": {"type": "string"}
+            },
+            "primary_action": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "required": ["draft_prompt"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "draft_prompt": {"type": "string"}
+                        }
+                    },
+                    {"type": "null"}
+                ]
+            },
+            "claims": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["source_message_id", "kind", "polarity", "quote"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "source_message_id": {"type": "string"},
+                        "kind": {"enum": ["goal", "done_when", "correction", "prohibition", "open_question", "gap"]},
+                        "polarity": {"enum": ["allow", "forbid", "require"]},
+                        "quote": {"type": "string"}
+                    }
+                }
+            },
+            "requests": {
+                "type": "array",
+                "maxItems": 4,
+                "items": {
+                    "type": "object",
+                    "required": ["op", "query", "id", "path", "around", "offset"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "op": {"enum": ["search_messages", "read_message", "expand_node", "read_git_diff", "search_project_memory", "read_project_file", "list_project_dir"]},
+                        "query": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "around": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        "offset": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+                    }
+                }
+            }
+        }
+    })
 }
 fn valid_path(path: &str) -> bool {
     !workspace::is_denied_rel_path(path)
@@ -279,6 +358,7 @@ impl<'a> Analysis<'a> {
         };
         let rows = match req {
             Request::ReadGitDiff { path } => {
+                let path = path.ok_or(Error::Invalid)?;
                 let body = self
                     .diff_entries()
                     .into_iter()
@@ -288,6 +368,8 @@ impl<'a> Analysis<'a> {
                 return Ok((self.clean(body)?, false));
             }
             Request::ReadProjectFile { path, offset } => {
+                let path = path.ok_or(Error::Invalid)?;
+                let offset = offset.unwrap_or_default();
                 let root = self.local_root().ok_or(Error::Invalid)?;
                 if offset > 1 << 20 {
                     return Err(Error::Invalid);
@@ -298,6 +380,7 @@ impl<'a> Analysis<'a> {
                 return workspace::slice(&self.clean(&text)?, offset, 4096);
             }
             Request::ListProjectDir { path } => {
+                let path = path.unwrap_or_default();
                 let root = self.local_root().ok_or(Error::Invalid)?;
                 let names = workspace::list_project_dir(root, &path, 61)?;
                 let more = names.len() > 60;
@@ -308,6 +391,7 @@ impl<'a> Analysis<'a> {
                 return Ok((self.clean(&rows.to_string())?, more));
             }
             Request::SearchProjectMemory { query: q } => {
+                let q = q.ok_or(Error::Invalid)?;
                 if scope.environment_id != "local" || !self.memory.memory_enabled {
                     return Err(Error::Invalid);
                 }
@@ -316,10 +400,14 @@ impl<'a> Analysis<'a> {
                 return Ok((self.clean(&serde_json::to_string(&rows)?)?, false));
             }
             Request::SearchMessages { query: q } => {
+                let q = q.ok_or(Error::Invalid)?;
                 query(&q)?;
                 self.store.search_messages_fts(scope, &q, 8)?
             }
             Request::ReadMessage { id, around, offset } => {
+                let id = id.ok_or(Error::Invalid)?;
+                let around = around.unwrap_or_default();
+                let offset = offset.unwrap_or_default();
                 if !crate::store::valid_id(&id)
                     || !refs.contains(&id)
                     || around > 4
@@ -331,6 +419,7 @@ impl<'a> Analysis<'a> {
                     .read_message_around(scope, &id, around, offset, 8192)?
             }
             Request::ExpandNode { id } => {
+                let id = id.ok_or(Error::Invalid)?;
                 if !refs.contains(&id) {
                     return Err(Error::Invalid);
                 }
@@ -416,8 +505,20 @@ impl<'a> Analysis<'a> {
             }
             usage.push(output.usage);
             match serde_json::from_str::<Reply>(&output.text) {
-                Ok(Reply::NeedRead { requests })
-                    if hop == 1 && (1..=4).contains(&requests.len()) =>
+                Ok(Reply::NeedRead {
+                    requests,
+                    verdict,
+                    text,
+                    refs,
+                    primary_action,
+                    claims,
+                }) if hop == 1
+                    && (1..=4).contains(&requests.len())
+                    && verdict.is_none()
+                    && text.as_ref().is_none_or(|s| s.trim().is_empty())
+                    && refs.is_empty()
+                    && primary_action.is_none()
+                    && claims.is_empty() =>
                 {
                     let mut evidence = vec![];
                     let mut remaining = 12288 - 6;
@@ -454,9 +555,11 @@ impl<'a> Analysis<'a> {
                     refs,
                     primary_action,
                     claims,
+                    requests,
                 }) => {
                     let draft = primary_action.map(|a| a.draft_prompt);
-                    if text.trim().is_empty()
+                    if requests.as_ref().is_some_and(|r| !r.is_empty())
+                        || text.trim().is_empty()
                         || text.len() > 16384
                         || refs.len() > 32
                         || refs.iter().any(|r| !visible.contains(r))

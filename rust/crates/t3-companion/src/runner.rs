@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, symlink},
+        fs::{DirBuilderExt, OpenOptionsExt, symlink},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -128,7 +128,13 @@ impl Drop for Sandbox {
     }
 }
 impl MuseRunner {
-    pub fn command(s: &Settings, xdg: &Path, schema: &Path, workspace: &Path) -> Command {
+    pub fn command(
+        s: &Settings,
+        xdg: &Path,
+        schema: &Path,
+        prompt_file: &Path,
+        workspace: &Path,
+    ) -> Command {
         let mut cmd = Command::new("muse");
         cmd.env("XDG_CONFIG_HOME", xdg)
             .args([
@@ -151,6 +157,8 @@ impl MuseRunner {
                 "--output-schema",
             ])
             .arg(schema)
+            .arg("--prompt-file")
+            .arg(prompt_file)
             .arg("--workspace")
             .arg(workspace);
         if s.block_api_key_fallback {
@@ -199,6 +207,27 @@ fn run_child(
     let input = fs::File::open(&path)?;
     fs::remove_file(path)?;
     cmd.current_dir(dir.0.join("work")).stdin(input);
+    let (status, bytes) = capture(
+        &mut cmd,
+        Duration::from_secs(s.timeout_secs.min(90)),
+        cancel,
+        2_097_152,
+    )?;
+    if !status.success() {
+        return Err(Error::Unavailable);
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Invalid)
+}
+fn run_child_null_stdin(
+    mut cmd: Command,
+    dir: &Sandbox,
+    s: &Settings,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Unavailable);
+    }
+    cmd.current_dir(dir.0.join("work")).stdin(Stdio::null());
     let (status, bytes) = capture(
         &mut cmd,
         Duration::from_secs(s.timeout_secs.min(90)),
@@ -266,23 +295,49 @@ pub(crate) fn capture(
         thread::sleep(Duration::from_millis(15));
     }
 }
+fn is_blocked_ident(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    [
+        "tool",
+        "command",
+        "shell",
+        "web_search",
+        "file_change",
+        "mcp",
+        "function_call",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+}
+fn is_valid_turn_submit_payload(o: &serde_json::Map<String, Value>) -> bool {
+    o.get("kind").and_then(Value::as_str) == Some("command_accepted")
+        && o.get("command_kind").and_then(Value::as_str) == Some("turn.submit")
+}
 fn check_tools(v: &Value) -> Result<()> {
     match v {
         Value::Object(o) => {
-            if let Some(kind) = v["type"].as_str().or_else(|| v["kind"].as_str())
-                && [
-                    "tool",
-                    "command",
-                    "shell",
-                    "web_search",
-                    "file_change",
-                    "mcp",
-                    "function_call",
-                ]
-                .iter()
-                .any(|k| kind.to_ascii_lowercase().contains(k))
-            {
+            let task_kind_ok = match o.get("task_kind") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.starts_with("model."),
+                Some(_) => false,
+            };
+            if !task_kind_ok {
                 return Err(Error::Blocked);
+            }
+            let valid_payload = is_valid_turn_submit_payload(o);
+            let valid_envelope = o.get("payload_type").and_then(Value::as_str)
+                == Some("runtime.command.accepted")
+                && o.get("payload")
+                    .and_then(Value::as_object)
+                    .is_some_and(is_valid_turn_submit_payload);
+            for key in ["type", "kind", "payload_type"] {
+                if let Some(val) = v[key].as_str() {
+                    let exempted = (key == "kind" && valid_payload)
+                        || (key == "payload_type" && valid_envelope);
+                    if !exempted && is_blocked_ident(val) {
+                        return Err(Error::Blocked);
+                    }
+                }
             }
             for (k, item) in o {
                 if matches!(k.as_str(), "tool_calls" | "tool_use" | "toolCalls")
@@ -296,7 +351,7 @@ fn check_tools(v: &Value) -> Result<()> {
         }
         Value::Array(a) => {
             for item in a {
-                check_tools(item)?
+                check_tools(item)?;
             }
         }
         _ => {}
@@ -306,21 +361,53 @@ fn check_tools(v: &Value) -> Result<()> {
 pub fn parse_muse(raw: &str) -> Result<Output> {
     let mut usage = Usage::default();
     let mut answer = None;
+    let mut delta = String::new();
     for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        let v: Value = serde_json::from_str(line)?;
-        check_tools(&v)?;
-        let v = v
+        let raw_v: Value = serde_json::from_str(line)?;
+        check_tools(&raw_v)?;
+        let payload_type = raw_v["payload_type"].as_str();
+        if matches!(
+            payload_type,
+            Some("run.terminal.failed" | "run.terminal.cancelled")
+        ) {
+            return Err(Error::Unavailable);
+        }
+        let v = raw_v
             .pointer("/payload/event")
-            .or_else(|| v.get("event").filter(|e| e.is_object()))
-            .unwrap_or(&v);
+            .filter(|e| e.is_object())
+            .or_else(|| raw_v.get("event").filter(|e| e.is_object()))
+            .or_else(|| raw_v.get("payload").filter(|e| e.is_object()))
+            .unwrap_or(&raw_v);
         let kind = v["kind"].as_str().or_else(|| v["type"].as_str());
         if matches!(kind, Some("error" | "turn.failed" | "turn_failed")) {
             return Err(Error::Unavailable);
         }
-        if let Some(u) = v.get("usage").or_else(|| v.pointer("/turn/usage")) {
-            usage = Usage::from_json(u)
+        if (payload_type == Some("run.usage") || kind == Some("run_usage"))
+            && let Some(models) = v.get("models").and_then(Value::as_array)
+        {
+            let mut total = Usage::default();
+            for entry in models {
+                let part = Usage::from_json(entry);
+                total.input_tokens = total.input_tokens.saturating_add(part.input_tokens);
+                total.cached_tokens = total.cached_tokens.saturating_add(part.cached_tokens);
+                total.output_tokens = total.output_tokens.saturating_add(part.output_tokens);
+            }
+            usage = total;
+        } else if let Some(u) = v.get("usage").or_else(|| v.pointer("/turn/usage")) {
+            usage = Usage::from_json(u);
         }
-        if matches!(
+        if kind == Some("run_terminal") {
+            if v["terminal"].as_str() != Some("completed") {
+                return Err(Error::Unavailable);
+            }
+            if let Some(text) = v["text"].as_str() {
+                answer = Some(text.to_owned());
+            }
+        } else if payload_type == Some("run.output.delta") || kind == Some("run_output_delta") {
+            if let Some(text) = v["text"].as_str() {
+                delta.push_str(text);
+            }
+        } else if matches!(
             kind,
             Some(
                 "assistant_message"
@@ -328,6 +415,7 @@ pub fn parse_muse(raw: &str) -> Result<Output> {
                     | "final_answer"
                     | "message_completed"
                     | "turn_completed"
+                    | "model_completed"
             )
         ) && let Some(text) = v["text"]
             .as_str()
@@ -337,17 +425,19 @@ pub fn parse_muse(raw: &str) -> Result<Output> {
         {
             answer = Some(text.to_owned());
         } else if v["item"]["type"] == "agent_message" && v["type"] == "item.completed" {
-            answer = v["item"]["text"].as_str().map(str::to_owned)
+            answer = v["item"]["text"].as_str().map(str::to_owned);
         } else if let Some(t) = v["result"].as_str().or_else(|| v["output_text"].as_str()) {
-            answer = Some(t.to_owned())
+            answer = Some(t.to_owned());
         } else if matches!(v["type"].as_str(), Some("Final" | "NeedRead")) {
-            answer = Some(line.into())
+            answer = Some(line.into());
         }
     }
-    Ok(Output {
-        text: answer.ok_or(Error::Invalid)?,
-        usage,
-    })
+    let text = match answer {
+        Some(text) => text,
+        None if !delta.is_empty() => delta,
+        None => return Err(Error::Invalid),
+    };
+    Ok(Output { text, usage })
 }
 impl CompanionRunner for MuseRunner {
     fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
@@ -363,8 +453,16 @@ impl CompanionRunner for MuseRunner {
         fs::write(config.join("settings.json"),br#"{"schema_version":1,"contributor_mode_enabled":false,"mcpServers":{},"telemetry":{"enabled":false}}"#)?;
         let schema = dir.0.join("schema.json");
         fs::write(&schema, serde_json::to_vec(&crate::protocol::schema())?)?;
-        let cmd = Self::command(s, &xdg, &schema, &dir.0.join("work"));
-        parse_muse(&run_child(cmd, &dir, s, p, c)?)
+        let prompt_file = dir.0.join("prompt.txt");
+        let mut prompt_out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&prompt_file)?;
+        prompt_out.write_all(p.as_bytes())?;
+        drop(prompt_out);
+        let cmd = Self::command(s, &xdg, &schema, &prompt_file, &dir.0.join("work"));
+        parse_muse(&run_child_null_stdin(cmd, &dir, s, c)?)
     }
 }
 impl CompanionRunner for ClaudeRunner {
