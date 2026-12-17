@@ -44,10 +44,11 @@ function isEventTargetLike(value: unknown): value is EventTargetLike {
 export function createGhostSuggestController(deps: GhostSuggestDeps = {}): GhostSuggestController {
   const doc = deps.document !== undefined ? deps.document : (typeof document !== "undefined" ? document : null);
   const win = deps.window !== undefined ? deps.window : (typeof window !== "undefined" ? window : null);
-  let disposed = false, visible = false, filling = false, fullText = "", savedHostPosition = "";
+  let disposed = false, visible = false, filling = false, pendingListenerAttached = false, fullText = "", savedHostPosition = "";
   let activeSequence: number | null = null, ghostEl: HTMLElement | null = null;
   let activeEditor: Element | null = null, savedHost: Element | null = null;
   let savedEditorPlaceholder: { el: Element; value: string } | null = null;
+  let pendingShow: { text: string; opts: GhostSuggestShowOpts } | null = null;
   const savedPlaceholders: Array<{ el: Element; visibility: string }> = [];
   const dismissedSequences = new Set<number>();
   const listeners: Array<() => void> = [];
@@ -65,6 +66,8 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
   const dismissCurrent = (): void => { if (activeSequence !== null) dismissedSequences.add(activeSequence); };
 
   const clear = (): void => {
+    pendingShow = null;
+    pendingListenerAttached = false;
     removeListeners();
     if (ghostEl) { try { ghostEl.remove(); } catch { /* detached */ } ghostEl = null; }
     if (savedHost) {
@@ -118,15 +121,30 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
   };
 
   const onEditorMutate = (): void => { if (!visible || filling) return; dismissCurrent(); clear(); };
-  const onVisibilityChange = (): void => { if (visible && (doc as { hidden?: boolean } | null)?.hidden === true) clear(); };
+  const onVisibilityChange = (): void => {
+    if (disposed || !doc || (doc as { hidden?: boolean }).hidden === true) return;
+    if (!pendingShow) return;
+    const next = pendingShow;
+    pendingShow = null;
+    show(next.text, next.opts);
+  };
 
   const show = (text: string, opts: GhostSuggestShowOpts = {}): boolean => {
-    clear();
-    if (disposed || !doc || (doc as { hidden?: boolean }).hidden === true) return false;
     const raw = typeof text === "string" ? text : "";
     const singleLine = raw.replace(/\s+/g, " ").trim();
-    if (!singleLine) return false;
     const seq = typeof opts.sequence === "number" && Number.isFinite(opts.sequence) ? opts.sequence : null;
+    if (!disposed && doc && (doc as { hidden?: boolean }).hidden === true) {
+      if (!singleLine || (seq !== null && dismissedSequences.has(seq))) return false;
+      pendingShow = { text: raw, opts: { ...opts } };
+      if (!pendingListenerAttached) {
+        addGuardedListener(doc, "visibilitychange", onVisibilityChange, true);
+        pendingListenerAttached = true;
+      }
+      return false;
+    }
+    clear();
+    if (disposed || !doc) return false;
+    if (!singleLine) return false;
     if (seq !== null && dismissedSequences.has(seq)) return false;
 
     const shell = findMainComposerShell(doc);
@@ -205,6 +223,7 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
     addGuardedListener(editor, "input", onEditorMutate, true);
     addGuardedListener(editor, "compositionstart", onEditorMutate, true);
     addGuardedListener(doc, "visibilitychange", onVisibilityChange, true);
+    pendingListenerAttached = true;
     return true;
   };
 

@@ -2,7 +2,8 @@
 
 import type { FillBlockReason } from "./tiptap-fill";
 import type { CompanionFinal } from "./types";
-import type { CompanionAdvisorHint, CompanionDecisionKind } from "./handoff-types";
+import type { CompanionViewState } from "./companion-client";
+import { narrowAdvisorSettings, type CompanionAdvisorHint, type CompanionDecisionKind } from "./handoff-types";
 import type { MascotMicroPill } from "./mascot-anchor";
 
 export function fillBlockLabel(reason: FillBlockReason, tr: (zh: string, en: string) => string): string {
@@ -46,7 +47,6 @@ export interface MicroPillSnapshot {
 
 export function deriveMicroPill(s: MicroPillSnapshot): MascotMicroPill | null {
   if ((s.autopilotSecs ?? 0) > 0) return { text: `⚡ ${s.autopilotSecs}s`, tone: "warn" };
-  if (s.busyOp !== null) return { text: "···", tone: "checking" };
   const dk = s.decisionKind ?? null;
   if (s.verdict === "waiting_user" || dk === "ask_decision") return { text: "?", tone: "ask" };
   if (
@@ -89,4 +89,18 @@ export function starterAskText(action: string, tr: (zh: string, en: string) => s
     default:
       return null;
   }
+}
+
+export function advisorGate(state: CompanionViewState, local: boolean, tr: (zh: string, en: string) => string): { readonly disabled: boolean; readonly text: string | null } {
+  const adv = state.settings ? narrowAdvisorSettings(state.settings.advisor) : null;
+  if (!local) return { disabled: true, text: tr("外援仅本机可用，远端会话不能调用本机外援。", "Advisor is local-only.") };
+  if (adv && !adv.enabled) return { disabled: true, text: tr("外援还没开启，去快捷设置里打开。", "Advisor is off — enable it in quick settings.") };
+  if (state.advisorStatus && !state.advisorStatus.available) return { disabled: true, text: tr("外援程序未就绪。", "Advisor program unavailable.") };
+  return { disabled: false, text: null };
+}
+export function advisorCounts(state: CompanionViewState): string | null {
+  const hint = state.threadState?.advisorHint;
+  const adv = state.settings?.advisor;
+  if (!hint || !adv) return null;
+  return `本会话 ${hint.threadTurns}/${adv.turnsHygieneThreshold} 轮 · 项目 ${hint.projectTurns}/${adv.projectTurnsThreshold} 轮 · 已用 ${hint.autoRunsUsed}/${hint.maxAutoPerThread || adv.maxAutoPerThread} 次`;
 }

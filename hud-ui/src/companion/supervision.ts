@@ -77,7 +77,47 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
         ? threadState.lastMessageAtMs
         : null;
     }
-    // M7.1 advisor radar: runs first regardless of sync.state, deduped per
+    const maxRounds = settings?.supervision.maxRounds ?? 5;
+    if (
+      threadState.rounds < maxRounds &&
+      (sync.state === "candidate_done" || sync.state === "waiting_user" || sync.state === "idle") &&
+      sync.sequence > 0 &&
+      sync.sequence > threadState.analyzedThrough &&
+      run.sequence !== sync.sequence &&
+      busyOp !== "analyze"
+    ) {
+      const nowMs = (deps.now ?? Date.now)();
+      const lastMsgMs = threadState.lastMessageAtMs;
+      const recentMessage = typeof lastMsgMs === "number" && Number.isFinite(lastMsgMs) && lastMsgMs > 0
+        && (nowMs - lastMsgMs) <= FRESH_WINDOW_MS;
+      const msgAdvanced =
+        (run.firstSequence !== null && sync.sequence > run.firstSequence && sync.changed > 0) ||
+        (typeof lastMsgMs === "number" && run.firstLastMessageAtMs !== null && lastMsgMs > run.firstLastMessageAtMs);
+      const autopilotEffective = deps.isAutopilotEffective
+        ? deps.isAutopilotEffective()
+        : settings?.supervision.l2AutoSendExperimental === true;
+      const fresh = run.pendingEdge || msgAdvanced || recentMessage || autopilotEffective;
+      if (fresh) {
+        run.busy = true;
+        run.sequence = sync.sequence;
+        run.pendingEdge = false;
+        try {
+          await deps.runAnalyze(sync.state === "waiting_user" ? "translate_question" : "director", { automatic: true });
+        } catch {
+          // runAnalyze surfaces its own errors; the trigger must never throw.
+        } finally {
+          run.busy = false;
+        }
+        if (isDisposed() || deps.epoch() !== run.epoch) return;
+        const after = deps.snapshot();
+        threadState = after.threadState;
+        settings = after.settings;
+        busyOp = after.busyOp;
+        if (!threadState?.supervising || threadState.muted || !threadState.sync) return;
+        sync = threadState.sync;
+      }
+    }
+    // M7.1 advisor radar: runs after director regardless of sync.state, deduped per
     // epoch+trigger+autoRunsUsed+sequence so polling never double-spends.
     const hint = threadState.advisorHint;
     const advisor = settings?.advisor;
@@ -95,42 +135,7 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
         } finally {
           run.busy = false;
         }
-        if (isDisposed() || deps.epoch() !== run.epoch) return;
-        const after = deps.snapshot();
-        threadState = after.threadState;
-        settings = after.settings;
-        busyOp = after.busyOp;
-        if (!threadState?.supervising || threadState.muted || !threadState.sync) return;
-        sync = threadState.sync;
       }
-    }
-    const maxRounds = settings?.supervision.maxRounds ?? 5;
-    if (threadState.rounds >= maxRounds) return;
-    if (sync.state !== "candidate_done" && sync.state !== "waiting_user" && sync.state !== "idle") return;
-    if (!(sync.sequence > 0) || sync.sequence <= threadState.analyzedThrough) return;
-    if (run.sequence === sync.sequence) return;
-    if (busyOp === "analyze") return;
-    const nowMs = (deps.now ?? Date.now)();
-    const lastMsgMs = threadState.lastMessageAtMs;
-    const recentMessage = typeof lastMsgMs === "number" && Number.isFinite(lastMsgMs) && lastMsgMs > 0
-      && (nowMs - lastMsgMs) <= FRESH_WINDOW_MS;
-    const msgAdvanced =
-      (run.firstSequence !== null && sync.sequence > run.firstSequence && sync.changed > 0) ||
-      (typeof lastMsgMs === "number" && run.firstLastMessageAtMs !== null && lastMsgMs > run.firstLastMessageAtMs);
-    const autopilotEffective = deps.isAutopilotEffective
-      ? deps.isAutopilotEffective()
-      : settings?.supervision.l2AutoSendExperimental === true;
-    const fresh = run.pendingEdge || msgAdvanced || recentMessage || autopilotEffective;
-    if (!fresh) return;
-    run.busy = true;
-    run.sequence = sync.sequence;
-    run.pendingEdge = false;
-    try {
-      await deps.runAnalyze(sync.state === "waiting_user" ? "translate_question" : "director", { automatic: true });
-    } catch {
-      // runAnalyze surfaces its own errors; the trigger must never throw.
-    } finally {
-      run.busy = false;
     }
   };
 

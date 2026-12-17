@@ -616,7 +616,7 @@ test("M6 manual loading stays open with cancel; errors become plain bubble text"
   const gate=deferred();
   const h=await mounted(async(a,p)=>{ if(a.endsWith(":analyze")) await gate.promise; return defaultRpc(a,p); });
   h.mountComposer(); openBubble(h); await sleep(); click(h,"analyze"); await sleep(20);
-  includes(bubble(h).innerHTML,"正在翻看聊天记录和 Git 改动","取消"); eq(microPill(h).textContent,"···");
+  includes(bubble(h).innerHTML,"正在翻看聊天记录和 Git 改动","取消"); eq(microPill(h).textContent,""); eq(microPill(h).hidden,true);
   bubbleAction(h,"bubble-cancel"); await sleep(); ok(rpcCalls(h,"cancel").length>=1); gate.resolve(); await sleep();
   const h2=await mounted((a,p)=>a.endsWith(":analyze")?{ok:false,code:"REDACTION_BLOCKED",error:"raw-secret-token"}:defaultRpc(a,p));
   h2.mountComposer(); openBubble(h2); await sleep(); click(h2,"analyze"); await sleep();
@@ -1398,15 +1398,17 @@ test("R3 P1-1 dismiss after fill cancels the pending send before the button beco
 test("R3 P1-2 waiting_user refresh clears countdown without filling or sending while translation is pending", async (t) => {
   const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
   const translation = deferred(), request = h.ctx.request;
+  let translationStarted = false;
   t.after(() => { h.instance.dispose(); translation.resolve({}); });
   includes(bubble(h).innerHTML, "后自动发送给主 AI");
   h.ctx.request = (action, payload) => {
     if (action === "companion:thread:state") return candidate(11, "waiting_user");
-    if (action === "companion:analyze" && payload.mode === "translate_question") return translation.promise;
+    if (action === "companion:analyze" && payload.mode === "translate_question") { translationStarted = true; return translation.promise; }
     return request(action, payload);
   };
   click(h, "refresh"); await sleep(50);
-  includes(bubble(h).innerHTML, "正在翻译 AI 的问题");
+  eq(translationStarted, true, "automatic translation is pending");
+  excludes(bubble(h).innerHTML, "正在翻译 AI 的问题");
   await sleep(3300);
   eq(m.calls.dispatch.length, 0); eq(clicks.send, 0); eq(clicks.stop, 0);
   excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管");
@@ -1867,8 +1869,8 @@ test("Wave2B autopilot decisionKind: propose schedules, ready stops, ask_decisio
 test("Wave2B micro pill minimal symbols", async () => {
   const { hooks } = await mounted();
   const base = { busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: false };
-  eq(hooks.deriveMicroPill({ ...base, busyOp: "advisor" }).text, "···");
-  eq(hooks.deriveMicroPill({ ...base, busyOp: "analyze" }).text, "···");
+  eq(hooks.deriveMicroPill({ ...base, busyOp: "advisor" }), null);
+  eq(hooks.deriveMicroPill({ ...base, busyOp: "analyze" }), null);
   eq(hooks.deriveMicroPill({ ...base, verdict: "complete" }), null);
   eq(hooks.deriveMicroPill({ ...base, decisionKind: "ready_to_close" }), null);
   eq(hooks.deriveMicroPill({ ...base, decisionKind: "propose_next_scope" }), null);
@@ -2483,3 +2485,328 @@ for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
     includes(bubble(h).innerHTML, "还差自测");
   });
 }
+
+// ---- Wave 5: background auto ops never lock manual send; supervision order; ghost visibility; zero-seam mascot ----
+test("Wave5 P1: hanging automatic advisor never locks send/selectors; manual ask preempts via companion:cancel before analyze", async () => {
+  const gate = deferred();
+  const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, advisorHint: hint, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 3600_000 };
+    if (a.endsWith("advisor:run") && p.automatic) await gate.promise;
+    return defaultRpc(a, p);
+  });
+  await sleep(60);
+  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
+  excludes(bubble(h).innerHTML, "正在请 Gemini.app Neon 外援深度梳理");
+  h.mountComposer(); openBubble(h); await sleep(20);
+  excludes(bubble(h).innerHTML, "正在请 Gemini.app Neon 外援深度梳理");
+  const askBtn = () => bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
+  const sel = (name) => bubble(h).querySelectorAll(`[data-bubble-setting="${name}"]`);
+  ok(askBtn()); eq(askBtn().disabled, false);
+  ok(sel("backend").length >= 1); ok(sel("backend").every((s) => s.disabled === false));
+  ok(sel("effort").length >= 1); ok(sel("effort").every((s) => s.disabled === false));
+  const starter = bubble(h).querySelector('[data-bubble-action="starter-next"]');
+  ok(starter); eq(starter.disabled, false);
+  const cancelBefore = rpcCalls(h, "cancel").length;
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  setBubbleInput(h, "外援忙时也要发出去");
+  bubbleAction(h, "bubble-ask"); await sleep(40);
+  eq(rpcCalls(h, "cancel").length, cancelBefore + 1);
+  eq(rpcCalls(h, "analyze").length, analyzeBefore + 1);
+  const manual = rpcCalls(h, "analyze").at(-1);
+  eq(manual.automatic, false); ok(manual.text.includes("外援忙时"));
+  const actions = h.calls.map((c) => c.action);
+  ok(actions.lastIndexOf("companion:cancel") < actions.lastIndexOf("companion:analyze"), "cancel must release the queue before manual analyze");
+  includes(bubble(h).innerHTML, "还差自测");
+  gate.resolve(); await sleep(40);
+  includes(bubble(h).innerHTML, "还差自测");
+  excludes(bubble(h).innerHTML, "外援深度建议", "没有跑偏，先补自测再收尾");
+  h.instance.dispose();
+});
+
+test("Wave5 P2: supervision runs director before advisor; director-ineligible still reaches advisor", async () => {
+  const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
+  const mk = (trace, analyzedThrough, state) => createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state, changed: 1, blocked: 0 }, analyzedThrough, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000, advisorHint: hint };
+    if (a.endsWith(":analyze")) trace.push(`analyze:${p.mode}`);
+    if (a.endsWith("advisor:run")) trace.push("advisor");
+    return a.endsWith(":analyze") ? { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 } : defaultRpc(a, p);
+  } });
+  const trace1 = [];
+  const h1 = mk(trace1, 5, "candidate_done");
+  const m1 = h1.mountComposer(); h1.instance = await mountPlugin(h1); await sleep(300);
+  deep(trace1, ["analyze:director", "advisor"]);
+  h1.instance.dispose(); m1.shell.remove();
+  const trace2 = [];
+  const h2 = mk(trace2, 10, "idle");
+  const m2 = h2.mountComposer(); h2.instance = await mountPlugin(h2); await sleep(300);
+  deep(trace2, ["advisor"]);
+  eq(rpcCalls(h2, "analyze").filter((p) => p.automatic).length, 0);
+  h2.instance.dispose(); m2.shell.remove();
+});
+
+test("Wave5 P2: ghost survives visibility hidden; show during hidden replays on visible and Tab fills", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const docTrack = trackDocument(h.document);
+  const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document,
+    window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+  eq(ctrl.show("切窗前预测", { sequence: 31 }), true);
+  ok(h.document.getElementById("t3-hud-prompt-ghost"));
+  h.document.hidden = true; docTrack.fire("visibilitychange");
+  ok(h.document.getElementById("t3-hud-prompt-ghost"));
+  eq(ctrl.isVisible(), true);
+  includes(ctrl.currentText() ?? "", "切窗前预测");
+  h.document.hidden = false; docTrack.fire("visibilitychange");
+  ok(h.document.getElementById("t3-hud-prompt-ghost"));
+  h.document.hidden = true;
+  eq(ctrl.show("后台预测词", { sequence: 32 }), false);
+  h.document.hidden = false; docTrack.fire("visibilitychange");
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost); includes(ghost.textContent, "后台预测词");
+  let prevented = false;
+  m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() { prevented = true; }, stopImmediatePropagation() {} });
+  eq(prevented, true); deep(fills, ["后台预测词"]);
+  h.document.hidden = true;
+  eq(ctrl.show("不应复活", { sequence: 33 }), false);
+  ctrl.clear();
+  h.document.hidden = false; docTrack.fire("visibilitychange");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  eq(ctrl.show("恢复后预测", { sequence: 33 }), true);
+  ctrl.dispose();
+  m.shell.remove();
+});
+
+test("Wave5 P3/P4/P5: zero-seam mascot grow-from-border, double-dot removal, opaque sidechat, nowrap cancel", async () => {
+  const h = await mounted();
+  const css = h.styles.join("\n");
+  const stageRule = css.match(/\.t3-comp-upper-stage\{([^}]*)\}/)?.[1] ?? "";
+  includes(stageRule, "height:64px", "overflow:hidden");
+  const light = "background:linear-gradient(180deg,var(--t3-comp-bg,#ffffff) 0%,var(--t3-comp-bg,#ffffff) 52%,#eef5ff 100%)";
+  const dark = "background:linear-gradient(180deg,var(--t3-comp-bg,#18181b) 0%,var(--t3-comp-bg,#18181b) 56%,#172033 100%)";
+  includes(css,
+    ".t3-comp-body-mover{position:relative;left:-3px;top:0;width:86px;height:70px;transform-origin:50% 100%;will-change:transform;transition:transform .34s}",
+    ".t3-comp-body-img{position:absolute;inset:0;width:86px;height:70px;object-fit:contain;",
+    "@keyframes t3-comp-h-breathe{0%,100%{transform:translateY(2px) rotate(-1.4deg) scale(1,1)}50%{transform:translateY(0) rotate(1.4deg) scale(1.015,.985)}}",
+    "@keyframes t3-comp-h-think-sway{0%,100%{transform:translateY(2px) rotate(-2.5deg)}50%{transform:translateY(-1px) rotate(2.5deg)}}",
+    "@keyframes t3-comp-h-warn-wiggle{0%,100%{transform:translateY(2px) rotate(0deg)}25%{transform:translateY(1px) rotate(-4deg)}75%{transform:translateY(1px) rotate(4deg)}}",
+    "@keyframes t3-comp-h-wait-tilt{0%,100%{transform:translateY(3px) rotate(-7deg)}50%{transform:translateY(3px) rotate(-10deg)}}",
+    "@keyframes t3-comp-h-typing-lean{0%,100%{transform:translateY(2px) rotate(-1.5deg)}50%{transform:translateY(4px) rotate(1.5deg)}}",
+    "@keyframes t3-comp-h-jelly{0%{transform:translateY(1px) scale(1,1)}28%{transform:translateY(2px) scale(1.14,.84)}54%{transform:translateY(0) scale(.94,1.06)}78%{transform:translateY(1px) scale(1.04,.97)}100%{transform:translateY(1px) scale(1,1)}}",
+    '.t3-comp-hybrid[data-hybrid-state="waiting"] .t3-comp-body-mover{transform:translateY(3px) rotate(-8deg)}',
+    light, dark,
+    ".t3-comp-bubble-loading button{flex:none;white-space:nowrap}",
+  );
+  ok(css.split(light).length - 1 >= 2, "opaque light gradient on sidechat and floating");
+  ok(css.split(dark).length - 1 >= 2, "opaque dark gradient on sidechat and floating");
+  excludes(css, "t3-comp-fx-think", "t3-comp-td1", "t3-comp-td2", "t3-comp-td3", "rgba(219,234,254,.55)", "rgba(30,58,138,.28)");
+  const hybridSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/muse-hybrid.ts"), "utf8");
+  excludes(hybridSrc, "t3-comp-fx-think", "t3-comp-td1");
+  includes(hybridSrc, "t3-comp-fx-zzz", "t3-comp-fx-heart");
+  const opsSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-ops.ts"), "utf8");
+  excludes(opsSrc, '"···"');
+  const base = { busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: false };
+  eq(h.hooks.deriveMicroPill({ ...base, busyOp: "advisor" }), null);
+  eq(h.hooks.deriveMicroPill({ ...base, busyOp: "analyze" }), null);
+  h.instance.dispose();
+});
+
+// ---- Wave 5 R2: cancel barrier / automatic ownership / countdown draft lock (red before the fix) ----
+test("Wave5 R2 P1-01: manual analyze waits for the cancel barrier; cancel or thread-switch during the wait never emits it", async () => {
+  const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
+  const mkHanging = async () => {
+    const advisorGate = deferred(), cancelGate = deferred();
+    const h = await mounted(async (a, p) => {
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, advisorHint: hint, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 3600_000 };
+      if (a.endsWith("advisor:run") && p.automatic) await advisorGate.promise;
+      if (a === "companion:cancel") await cancelGate.promise;
+      return defaultRpc(a, p);
+    });
+    await sleep(60);
+    eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
+    h.mountComposer(); openBubble(h); await sleep(20);
+    const manualCount = () => rpcCalls(h, "analyze").filter((p) => p.automatic === false).length;
+    return { h, advisorGate, cancelGate, manualCount, cancelBefore: rpcCalls(h, "cancel").length, manualBefore: manualCount() };
+  };
+  // A: delayed cancel must gate the manual analyze; a second send during the wait is blocked.
+  {
+    const { h, advisorGate, cancelGate, manualCount, cancelBefore, manualBefore } = await mkHanging();
+    setBubbleInput(h, "取消没回来前别发 analyze");
+    bubbleAction(h, "bubble-ask"); await sleep(50);
+    eq(rpcCalls(h, "cancel").length, cancelBefore + 1, "preempt must emit exactly one companion:cancel");
+    eq(manualCount(), manualBefore, "manual analyze must not be emitted before companion:cancel resolves");
+    setBubbleInput(h, "屏障等待中第二发不应发出");
+    bubbleAction(h, "bubble-ask"); await sleep(30);
+    eq(manualCount(), manualBefore, "second send during the cancel barrier must stay blocked");
+    eq(rpcCalls(h, "cancel").length, cancelBefore + 1);
+    cancelGate.resolve(); await sleep(60);
+    eq(manualCount(), manualBefore + 1);
+    const actions = h.calls.map((c) => c.action);
+    ok(actions.lastIndexOf("companion:cancel") < actions.lastIndexOf("companion:analyze"), "cancel must complete before manual analyze is emitted");
+    advisorGate.resolve(); await sleep(30); h.instance.dispose();
+  }
+  // B: pressing bubble-cancel during the barrier aborts the pending manual analyze.
+  {
+    const { h, advisorGate, cancelGate, manualCount, manualBefore } = await mkHanging();
+    setBubbleInput(h, "取消期间的问询不应落盘");
+    bubbleAction(h, "bubble-ask"); await sleep(50);
+    eq(manualCount(), manualBefore, "manual analyze must wait behind the cancel barrier");
+    bubbleAction(h, "bubble-cancel"); await sleep(30);
+    cancelGate.resolve(); await sleep(60);
+    eq(manualCount(), manualBefore, "bubble-cancel during the barrier must drop the manual analyze, never emit it late");
+    advisorGate.resolve(); await sleep(30); h.instance.dispose();
+  }
+  // C: switching thread during the barrier aborts the pending manual analyze.
+  {
+    const { h, advisorGate, cancelGate, manualCount, manualBefore } = await mkHanging();
+    setBubbleInput(h, "切线程后旧问询不应发出");
+    bubbleAction(h, "bubble-ask"); await sleep(50);
+    eq(manualCount(), manualBefore, "manual analyze must wait behind the cancel barrier");
+    local(h, "t3"); await sleep(30);
+    cancelGate.resolve(); await sleep(60);
+    eq(manualCount(), manualBefore, "thread switch during the barrier must drop the manual analyze");
+    advisorGate.resolve(); await sleep(30); h.instance.dispose();
+  }
+});
+
+test("Wave5 R2 P1-02: consecutive_missing advisor survives the outer director finally; manual send cancels it exactly once before analyze", async () => {
+  let seq = 10;
+  const advisorGate = deferred();
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a.endsWith(":analyze") && p.automatic) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "手动问询已发出", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+    if (a.endsWith("advisor:run") && p.automatic) { eq(p.trigger, "consecutive_missing"); await advisorGate.promise; }
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h); await sleep(250);
+  includes(bubble(h).innerHTML, "立即暂停托管");
+  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 0);
+  seq = 11; click(h, "refresh"); await sleep(200);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic && p.mode === "director").length, 2);
+  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
+  eq(h.instance.snapshot().companionBusy, "advisor", "outer director finally must not clear the inner consecutive_missing advisor");
+  const cancelBefore = rpcCalls(h, "cancel").length;
+  const manualBefore = rpcCalls(h, "analyze").filter((p) => p.automatic === false).length;
+  setBubbleInput(h, "外援在途时手动发送");
+  bubbleAction(h, "bubble-ask"); await sleep(80);
+  eq(rpcCalls(h, "cancel").length, cancelBefore + 1, "manual send must preempt the in-flight automatic advisor with exactly one cancel");
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic === false).length, manualBefore + 1);
+  const actions = h.calls.map((c) => c.action);
+  ok(actions.lastIndexOf("companion:cancel") < actions.lastIndexOf("companion:analyze"), "cancel must be emitted before the manual analyze");
+  const manual = rpcCalls(h, "analyze").filter((p) => p.automatic === false).at(-1);
+  eq(manual.mode, "director"); ok(manual.text.includes("外援在途时手动发送"));
+  includes(bubble(h).innerHTML, "手动问询已发出");
+  advisorGate.resolve(); await sleep(40);
+  eq(clicks.send, 0);
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("Wave5 R2 P1-03: autopilot countdown preview and auto-send stay locked to the pending draft despite a later automatic advisor draft", async () => {
+  const DRAFT_A = "托管草稿甲AAA请补齐自测";
+  const DRAFT_B = "外援草稿乙BBB请这样补齐";
+  const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000, advisorHint: hint };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差补测", refs: [], primary_action: { draft_prompt: DRAFT_A } }, revision: 3, rounds: 1 };
+    if (a.endsWith("advisor:run") && p.automatic) return { ok: true, advice: { summary: "外援摘要乙", driftDetected: false, memoryHygieneNeeded: false, nextSuggestion: "外援建议乙BBB", draftPrompt: DRAFT_B }, brief: BRIEF, markdown: BRIEF_MARKDOWN };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0, stop: 0 };
+  const stopBtn = h.document.createElement("button"); stopBtn.setAttribute("aria-label", "停止"); stopBtn.click = () => clicks.stop++; m.shell.appendChild(stopBtn);
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h); await sleep(500);
+  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
+  includes(bubble(h).innerHTML, "立即暂停托管", DRAFT_A);
+  excludes(bubble(h).innerHTML, DRAFT_B, "外援建议乙BBB");
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  if (ghost) excludes(ghost.textContent ?? "", DRAFT_B);
+  eq(clicks.send, 0);
+  await sleep(3400);
+  eq(clicks.send, 1); eq(clicks.stop, 0);
+  eq(m.calls.dispatch.at(-1).text, DRAFT_A, "countdown expiry must auto-send the locked pending draft A");
+  ok(m.calls.dispatch.every((c) => c.text !== DRAFT_B), "advisor draft B must never be filled or sent");
+  excludes(bubble(h).innerHTML, DRAFT_B, "外援建议乙BBB");
+  h.instance.dispose(); m.shell.remove();
+});
+
+// Wave5 R3: advance only the bundle's four-second cancellation deadline.
+async function stalledCancelHarness(t) {
+  const timers = new Set(), never = new Promise(() => {});
+  let cancels = 0;
+  const h = makeHarness(dom, sandbox => {
+    sandbox.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 4000) return setTimeout(fn, ms, ...args);
+      const timer = { fire: fn, unref() { this.unrefed = true; } };
+      timers.add(timer);
+      return timer;
+    };
+    sandbox.clearTimeout = id => { if (!timers.delete(id)) clearTimeout(id); };
+    vm.runInNewContext(uiSource, sandbox, { filename: "ui.js" });
+  }, { rpcHandler: (a, p) => {
+    if (a === "companion:advisor:run" || (a === "companion:cancel" && ++cancels === 1)) return never;
+    return defaultRpc(a, p);
+  } });
+  h.instance = await mountPlugin(h);
+  t.after(() => h.instance.dispose());
+  h.mountComposer(); openBubble(h);
+  const ask = text => { setBubbleInput(h, text); bubbleAction(h, "bubble-ask"); };
+  const send = () => bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
+  bubbleAction(h, "quick-advisor"); await sleep(0);
+  eq(rpcCalls(h, "advisor:run").length, 1);
+  bubbleAction(h, "bubble-cancel");
+  ask("取消未确认，不能发出");
+  eq(rpcCalls(h, "cancel").length, 1);
+  eq(send().disabled, true);
+  return { h, timers, ask, send };
+}
+
+test("Wave5 R3: a hung cancel times out without sending, unlocks the bubble and allows a fresh cancel and retry", async t => {
+  const { h, timers, ask, send } = await stalledCancelHarness(t);
+  for (const timer of timers) { eq(timer.unrefed, true); timer.fire(); }
+  await sleep(0);
+  eq(rpcCalls(h, "analyze").length, 0);
+  eq(send().disabled, false, "deadline must release the manual send button");
+  includes(bubble(h).innerHTML, "小助手思考超时了");
+  excludes(bubble(h).innerHTML, "正在结合项目和对话梳理");
+  eq(timers.size, 0);
+  bubbleAction(h, "quick-advisor");
+  bubbleAction(h, "bubble-cancel");
+  ask("确认取消后重试"); await sleep(0);
+  eq(rpcCalls(h, "cancel").length, 2);
+  deep(rpcCalls(h, "analyze").map(p => p.text), ["确认取消后重试"]);
+  includes(bubble(h).innerHTML, "还差自测");
+  excludes(bubble(h).innerHTML, "小助手思考超时了");
+  eq(send().disabled, false);
+  eq(timers.size, 0);
+});
+
+test("Wave5 R3: a second cancel replaces the stuck barrier immediately, and route reset clears its timer", async t => {
+  const { h, timers, ask } = await stalledCancelHarness(t);
+  const [first] = timers;
+  bubbleAction(h, "bubble-cancel");
+  eq(timers.has(first), false);
+  ask("不等旧取消"); await sleep(0);
+  deep(rpcCalls(h, "analyze").map(p => p.text), ["不等旧取消"]);
+  eq(timers.size, 0);
+  bubbleAction(h, "quick-advisor");
+  bubbleAction(h, "bubble-cancel");
+  ask("切换后不能发出");
+  eq(timers.size, 1);
+  local(h, "cancel-reset");
+  eq(timers.size, 0);
+  await sleep(0);
+  eq(rpcCalls(h, "analyze").length, 1);
+});
