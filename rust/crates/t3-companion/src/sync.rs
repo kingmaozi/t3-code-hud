@@ -147,9 +147,15 @@ fn local_state(db: &Connection, thread: &str) -> Result<State> {
         EXISTS(SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=?1 AND status IN ('running','starting','queued','preparing','pending')) OR
         EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id=?1 AND status IN ('running','starting','pending','waiting','queued','in_progress'))",[thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let run_cols = columns(db, "orchestration_v2_projection_runs")?;
-    let latest = ["updated_at", "started_at", "created_at"]
-        .into_iter()
-        .find(|c| run_cols.contains(*c));
+    let latest = [
+        "updated_at",
+        "started_at",
+        "requested_at",
+        "ordinal",
+        "created_at",
+    ]
+    .into_iter()
+    .find(|c| run_cols.contains(*c));
     let interrupted = if let Some(order) = latest {
         db.query_row(&format!("SELECT status IN ('interrupted','cancelled','canceled','failed') FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY {order} DESC LIMIT 1"),[thread],|r|r.get::<_,bool>(0)).optional()?.unwrap_or(false)
     } else {

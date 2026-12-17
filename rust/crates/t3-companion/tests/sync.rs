@@ -157,3 +157,144 @@ fn remote_deltas_and_unversioned_tombstones() -> Result<()> {
     assert!(db.message(&s, "m")?.is_none());
     Ok(())
 }
+#[test]
+fn local_sync_accepts_long_percent_encoded_message_id() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-antigravity-id-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("source.sqlite");
+    let src = rusqlite::Connection::open(&path)?;
+    src.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
+        INSERT INTO orchestration_events VALUES('thread','t',1);
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at TEXT,streaming INTEGER) STRICT;",
+    )?;
+    for table in ["runs", "runtime_requests", "turn_items", "subagents"] {
+        src.execute_batch(&format!(
+            "CREATE TABLE orchestration_v2_projection_{table}(thread_id TEXT,status TEXT) STRICT;"
+        ))?;
+    }
+    let long_id = format!(
+        "antigravity%3Asession%3Aturn%3A{}/part@1+final",
+        "x".repeat(240)
+    );
+    assert!(long_id.len() > 256 && long_id.len() <= 512);
+    let neighbor_payload = json!({"text": "neighbor message"}).to_string();
+    let long_payload = json!({"text": "antigravity synced body"}).to_string();
+    src.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t',?,'user',?,?,0)",
+        ["m-prev", neighbor_payload.as_str(), "2026-01-01T00:00:00Z"],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t',?,'assistant',?,?,0)",
+        [
+            long_id.as_str(),
+            long_payload.as_str(),
+            "2026-01-01T00:00:01Z",
+        ],
+    )?;
+    let mut db = Store::in_memory(Config::default())?;
+    let s = ScopeKey::new("local", "p", "w", "t")?;
+    let report = db.sync_local(&s, &path)?;
+    assert_eq!(report.sequence, 1);
+    assert_eq!(report.changed, 2);
+    assert_eq!(report.blocked, 0);
+    let stored = db.message(&s, &long_id)?.ok_or(Error::Invalid)?;
+    assert_eq!(stored.message_id, long_id);
+    assert_eq!(stored.redacted_text, "antigravity synced body");
+    let window = db.read_message_around(&s, &long_id, 1, 0, 4096)?;
+    assert_eq!(window.len(), 2);
+    assert_eq!(window[0].message_id, "m-prev");
+    assert_eq!(window[1].message_id, long_id);
+    assert_eq!(window[1].redacted_text, "antigravity synced body");
+    drop(src);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+#[test]
+fn local_state_detects_interrupted_from_requested_at_and_ordinal_runs() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-runs-order-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let s = ScopeKey::new("local", "p", "w", "t")?;
+
+    let req_path = dir.join("requested_at.sqlite");
+    let req_src = rusqlite::Connection::open(&req_path)?;
+    req_src.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
+        INSERT INTO orchestration_events VALUES('thread','t',1);
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at TEXT,streaming INTEGER) STRICT;
+        CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT,status TEXT,ordinal INTEGER,requested_at TEXT,completed_at TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT,status TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,status TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT,status TEXT) STRICT;
+        INSERT INTO orchestration_v2_projection_runs VALUES
+            ('t','completed',1,'2026-01-01T00:00:00Z','2026-01-01T00:00:05Z'),
+            ('t','interrupted',2,'2026-01-01T00:01:00Z','2026-01-01T00:01:05Z');",
+    )?;
+    let mut db = Store::in_memory(Config::default())?;
+    assert_eq!(
+        db.sync_local(&s, &req_path)?.state,
+        TurnLifecycleState::Interrupted
+    );
+    req_src.execute_batch(
+        "INSERT INTO orchestration_v2_projection_runs VALUES
+            ('t','completed',3,'2026-01-01T00:02:00Z','2026-01-01T00:02:05Z');",
+    )?;
+    assert_eq!(
+        db.sync_local(&s, &req_path)?.state,
+        TurnLifecycleState::CandidateDone
+    );
+    drop(req_src);
+
+    let ord_path = dir.join("ordinal_only.sqlite");
+    let ord_src = rusqlite::Connection::open(&ord_path)?;
+    ord_src.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
+        INSERT INTO orchestration_events VALUES('thread','t',1);
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at TEXT,streaming INTEGER) STRICT;
+        CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT,status TEXT,ordinal INTEGER) STRICT;
+        CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT,status TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,status TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT,status TEXT) STRICT;
+        INSERT INTO orchestration_v2_projection_runs VALUES
+            ('t','completed',1),
+            ('t','failed',2);",
+    )?;
+    let mut db_ord = Store::in_memory(Config::default())?;
+    assert_eq!(
+        db_ord.sync_local(&s, &ord_path)?.state,
+        TurnLifecycleState::Interrupted
+    );
+    ord_src.execute_batch(
+        "INSERT INTO orchestration_v2_projection_runs VALUES ('t','completed',3);",
+    )?;
+    assert_eq!(
+        db_ord.sync_local(&s, &ord_path)?.state,
+        TurnLifecycleState::CandidateDone
+    );
+    drop(ord_src);
+
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+#[test]
+fn open_default_rejects_unsafe_slugs() {
+    let over_limit = "a".repeat(129);
+    for bad in [
+        "",
+        ".",
+        "..",
+        "bad%slug",
+        "bad/slug",
+        "bad:slug",
+        "bad@slug",
+        "bad+slug",
+        over_limit.as_str(),
+    ] {
+        assert!(matches!(
+            Store::open_default(bad, Config::default()),
+            Err(Error::Invalid)
+        ));
+    }
+}

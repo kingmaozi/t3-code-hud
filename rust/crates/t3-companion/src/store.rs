@@ -10,11 +10,18 @@ pub struct Store {
     config: Config,
     pub(crate) sessions: HashMap<String, SessionVault>,
 }
+fn valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
 pub(crate) fn valid_id(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 256
+        && s.len() <= 512
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:%/@+".contains(&b))
 }
 const COLUMNS: &str = "m.seq,m.message_id,m.version,m.content_hash,m.role,m.actor,m.streaming_state,m.created_at_ms,m.redacted_text,m.attachments_meta_json";
 fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -91,7 +98,7 @@ pub(crate) fn remove(db: &Connection, key: &str, id: &str) -> Result<()> {
 }
 impl Store {
     pub fn open_default(slug: &str, config: Config) -> Result<Self> {
-        if !valid_id(slug) || matches!(slug, "." | "..") {
+        if !valid_slug(slug) {
             return Err(Error::Invalid);
         }
         let home = std::env::var_os("HOME").ok_or(Error::Unavailable)?;

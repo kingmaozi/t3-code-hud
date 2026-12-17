@@ -205,6 +205,20 @@ export function findMainComposerShell(doc: Document | null | undefined, pathname
 export function isComposerOccludedByModal(doc: Document | null | undefined): boolean {
   if (!doc || typeof doc.querySelectorAll !== "function") return false;
   try {
+    try {
+      if (doc.querySelector?.("#t3-sidecar-hub-root.is-open")) return true;
+    } catch { /* unsupported selector in test doubles: fall through to getElementById */ }
+    if (typeof doc.getElementById === "function") {
+      if (doc.getElementById("t3-sidecar-hub-root")?.classList?.contains("is-open")) return true;
+    }
+    let settingsPanel: HTMLElement | null = null;
+    try {
+      settingsPanel = (doc.querySelector?.("#t3-hub-settings-panel") as HTMLElement | null) ?? null;
+    } catch { settingsPanel = null; }
+    if (!settingsPanel && typeof doc.getElementById === "function") {
+      settingsPanel = doc.getElementById("t3-hub-settings-panel");
+    }
+    if (settingsPanel && !settingsPanel.hidden) return true;
     const dialogs = doc.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
     for (const d of Array.from(dialogs)) {
       const rect = rectOf(d);
@@ -341,6 +355,10 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     try {
       mutation = new MutationObserver(() => schedule());
       mutation.observe(doc.body, { childList: true, subtree: true, attributes: false });
+      for (const id of ["t3-sidecar-hub-root", "t3-hub-settings-panel"]) {
+        const panel = doc.getElementById?.(id);
+        if (panel) mutation.observe(panel, { attributes: true, attributeFilter: ["class", "hidden"] });
+      }
     } catch {
       mutation = null;
     }

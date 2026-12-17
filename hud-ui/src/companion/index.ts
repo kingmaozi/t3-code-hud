@@ -398,6 +398,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   ctx.on("project-reset", () => onScopeEvent());
   ctx.on("lang", () => renderPanes());
   ctx.on("theme", () => renderPanes());
+  ctx.on("visible", () => anchor?.refresh());
   ctx.on("t3-hub-sse-event", (detail) => {
     const d = rec(detail);
     const type = strVal(d["event"]) || strVal(d["type"]) || strVal(d["action"]);

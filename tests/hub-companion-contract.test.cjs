@@ -115,6 +115,36 @@ test("mascot anchoring excludes side-chat and modal occlusion", async () => {
   dialog._rect={width:400,height:300,top:10,right:500,bottom:310,left:100,x:100,y:10};
   eq(hooks.isComposerOccludedByModal(document),true);
 });
+test("visual regression: mascot z-index below drawer; drawer/settings occlusion hides mascot", async () => {
+  const h=await mounted(), css=h.styles.join("\n");
+  const hostRule=css.match(/\.t3-comp-mascot-host\{([^}]*)\}/)?.[1] ?? "";
+  const zMatch=hostRule.match(/z-index:\s*(\d+)/);
+  ok(zMatch,"mascot host z-index missing"); ok(Number(zMatch[1])<9993,"mascot z-index "+zMatch[1]+" must be < 9993 (drawer root)");
+  const rowRule=css.match(/\.t3-comp-row\{([^}]*)\}/)?.[1] ?? "";
+  includes(rowRule,"min-width:0");
+  const inputRule=css.match(/\.t3-comp-input\{([^}]*)\}/)?.[1] ?? "";
+  includes(inputRule,"flex:1 1 180px"); includes(inputRule,"min-width:0"); excludes(inputRule,"min-width:180px");
+  const {hooks,document}=h; h.mountComposer();
+  const host=()=>document.getElementById("t3-comp-mascot-host");
+  const fireVisible=async()=>{ for(const fn of h.eventHandlers.visible||[]) fn({}); await sleep(30); };
+  eq(hooks.isComposerOccludedByModal(document),false);
+  await fireVisible(); ok(host()); eq(host().hidden,false);
+  const drawer=document.body.appendChild(document.createElement("div"));
+  drawer.id="t3-sidecar-hub-root"; drawer.classList.add("is-open");
+  eq(hooks.isComposerOccludedByModal(document),true);
+  await fireVisible(); eq(host().hidden,true);
+  drawer.classList.remove("is-open");
+  eq(hooks.isComposerOccludedByModal(document),false);
+  await fireVisible(); eq(host().hidden,false);
+  const panel=document.body.appendChild(document.createElement("div"));
+  panel.id="t3-hub-settings-panel"; panel.hidden=false;
+  eq(hooks.isComposerOccludedByModal(document),true);
+  await fireVisible(); eq(host().hidden,true);
+  panel.hidden=true;
+  eq(hooks.isComposerOccludedByModal(document),false);
+  await fireVisible(); eq(host().hidden,false);
+  drawer.remove(); panel.remove();
+});
 test("analyze shows escaped bubble; fill degrades to copy when composer non-empty", async () => {
   const h=createHarness(), composer=h.mountComposer(); await mountPlugin(h); click(h,"analyze"); await sleep();
   const request=rpcCalls(h,"analyze")[0]; eq(request.threadId,"t1"); ok(!Object.hasOwn(request,"fallbackCwd"));
