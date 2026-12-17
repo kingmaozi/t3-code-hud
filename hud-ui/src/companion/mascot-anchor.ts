@@ -283,7 +283,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   microPillEl.className = "t3-comp-micro-pill is-idle";
   microPillEl.type = "button";
   microPillEl.setAttribute("aria-label", "伴随小助手状态");
-  microPillEl.textContent = "小助手";
+  microPillEl.textContent = "";
   microPillEl.hidden = true;
   const onPillClick = (): void => {
     if (disposed) return;
@@ -409,7 +409,8 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     },
     setMicroPill(pill: MascotMicroPill | null): void {
       if (disposed) return;
-      if (!pill) {
+      if (!pill || !pill.text) {
+        microPillEl.textContent = "";
         microPillEl.hidden = true;
         return;
       }

@@ -16,7 +16,7 @@ export { deriveMicroPill, fillBlockLabel, plainErrorText, type MicroPillSnapshot
 export interface BubbleFlowDeps {
   readonly tr: (zh: string, en: string) => string; readonly client: CompanionClient;
   readonly isDisposed: () => boolean; readonly bubble: () => BubbleController | null;
-  readonly setMicroPill: (pill: MascotMicroPill) => void; readonly toast: (msg: string) => void;
+  readonly setMicroPill: (pill: MascotMicroPill | null) => void; readonly toast: (msg: string) => void;
   readonly copyText: (text: string) => Promise<void>; readonly openDrawer: () => void; readonly openSettings: () => void;
   readonly toggleMute: () => Promise<void>; readonly toggleSupervise: (next: boolean) => Promise<void>; readonly superviseIntentVersion?: () => number; readonly renderPanes: () => void;
   readonly syncMascot: () => void; readonly fail: (error: unknown) => void; readonly loadEvidence: (ref: string) => Promise<void>; readonly autopilot?: AutopilotController | null;

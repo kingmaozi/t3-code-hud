@@ -590,14 +590,14 @@ test("M6 micro-pill tones: idle supervising, busy checking, warn, ask, ok, advis
     return defaultRpc(a,p);
   });
   const pill=()=>microPill(h);
-  ok(pill()); includes(pill().className,"is-idle"); eq(pill().textContent,"小助手");
+  ok(pill()); eq(pill().hidden,true); eq(pill().textContent,"");
   mode="idle"; click(h,"refresh"); await sleep();
   // supervising variant
   const h2=await mounted((a,p)=>a.endsWith("thread:state")?{...defaultRpc(a,p),supervising:true,sync:{sequence:5,changed:1,blocked:0,state:"idle"}}:defaultRpc(a,p));
-  includes(microPill(h2).textContent,"监工中");
-  mode="waiting"; click(h,"analyze"); await sleep(); includes(pill().textContent,"帮选方案"); includes(pill().className,"is-ask");
-  mode="complete"; click(h,"analyze"); await sleep(); includes(pill().textContent,"达标"); includes(pill().className,"is-ok");
-  mode="idle"; click(h,"analyze"); await sleep(); includes(pill().textContent,"有漏项"); includes(pill().className,"is-warn");
+  eq(microPill(h2).hidden,false); includes(microPill(h2).textContent,"监工中");
+  mode="waiting"; click(h,"analyze"); await sleep(); eq(pill().hidden,false); includes(pill().textContent,"帮选方案"); includes(pill().className,"is-ask");
+  mode="complete"; click(h,"analyze"); await sleep(); eq(pill().hidden,false); includes(pill().textContent,"达标"); includes(pill().className,"is-ok");
+  mode="idle"; click(h,"analyze"); await sleep(); eq(pill().hidden,false); includes(pill().textContent,"有漏项"); includes(pill().className,"is-warn");
 });
 test("M6 quick pills dispatch analyze modes + advisor with bubble question", async () => {
   const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="ask"
