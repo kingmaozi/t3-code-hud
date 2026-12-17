@@ -73,7 +73,7 @@ fn is_heavy(action: &str) -> bool {
 pub(crate) fn rpc_deadline(action: &str) -> Instant {
     Instant::now()
         + Duration::from_secs(match action {
-            "companion:advisor:run" => 280,
+            "companion:advisor:run" => 1920,
             "companion:analyze" | "companion:rewrite" | "companion:probe" => 185,
             "quota:external" => 10,
             _ if action.starts_with("git:") => 12,

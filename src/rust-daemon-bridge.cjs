@@ -14,7 +14,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_CHUNKS = 32;
 const SIGKILL_GRACE_MS = 2_500;
-const HUB_RPC_LONG_ACTION_TIMEOUT_MS = Object.freeze(Object.assign(Object.create(null), { "hub:update:apply": 180_000, "companion:analyze": 195_000, "companion:advisor:run": 300_000, "companion:rewrite": 195_000, "companion:probe": 120_000 })); // long-RPC floors, issue #44
+const HUB_RPC_LONG_ACTION_TIMEOUT_MS = Object.freeze(Object.assign(Object.create(null), { "hub:update:apply": 180_000, "companion:analyze": 195_000, "companion:advisor:run": 1_950_000, "companion:rewrite": 195_000, "companion:probe": 120_000 })); // long-RPC floors, issue #44
 function parsePositiveMs(v) { if (v == null || typeof v === "boolean" || v === "") return null; const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; }
 function resolveHubRpcTimeoutMs(action, baseTimeoutMs, explicitTimeoutMs) {
   const explicit = parsePositiveMs(explicitTimeoutMs), base = parsePositiveMs(baseTimeoutMs) ?? DEFAULT_REQUEST_TIMEOUT_MS, lift = typeof action === "string" ? HUB_RPC_LONG_ACTION_TIMEOUT_MS[action] : undefined;
@@ -95,6 +95,7 @@ function createRustDaemonBridge(options = {}) {
   const binPath = resolveRustBinaryPath(options);
   const posNum = (v, fb) => parsePositiveMs(v) ?? fb;
   const readyTimeoutMs = posNum(options.readyTimeoutMs, DEFAULT_READY_TIMEOUT_MS), explicitRequestTimeoutMs = parsePositiveMs(options.requestTimeoutMs), requestTimeoutMs = explicitRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const rpcTimeoutMs = (action, opts) => resolveHubRpcTimeoutMs(action, requestTimeoutMs, posNum(opts.timeoutMs, explicitRequestTimeoutMs));
   const extraEnv = options.env && typeof options.env === "object" ? options.env : null;
   const daemonArgs = buildDaemonArgs(options);
 
@@ -194,7 +195,7 @@ function createRustDaemonBridge(options = {}) {
     const headers = {};
     if (opts.token !== null) headers["X-T3-Hud-Token"] = typeof opts.token === "string" ? opts.token : ready.token;
     if (typeof opts.origin === "string" && opts.origin) headers.Origin = opts.origin;
-    return httpJsonRequest({ url: ready.url, method: "POST", pathName: "/hub-rpc", headers, body: { action, payload: payload ?? {} }, timeoutMs: resolveHubRpcTimeoutMs(action, requestTimeoutMs, parsePositiveMs(opts.timeoutMs) ?? explicitRequestTimeoutMs) });
+    return httpJsonRequest({ url: ready.url, method: "POST", pathName: "/hub-rpc", headers, body: { action, payload: payload ?? {} }, timeoutMs: rpcTimeoutMs(action, opts) });
   }
 
   async function reload(opts = {}, reqOpts = {}) {
@@ -228,7 +229,7 @@ function createRustDaemonBridge(options = {}) {
 
   async function udsCall(action, payload = {}, opts = {}) {
     const ready = await ensureStarted();
-    const timeoutMs = posNum(opts.timeoutMs, requestTimeoutMs);
+    const timeoutMs = rpcTimeoutMs(action, opts);
     const id = nextUdsId++;
     return new Promise((resolve, reject) => {
       let settled = false, buf = "";

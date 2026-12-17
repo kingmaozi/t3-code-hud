@@ -130,7 +130,7 @@ impl HubRouter {
         let timeout = deadline.map_or_else(
             || {
                 if action == "companion:advisor:run" {
-                    Duration::from_secs(280)
+                    Duration::from_secs(1920)
                 } else {
                     Duration::from_secs(185)
                 }
@@ -176,11 +176,22 @@ mod tests {
                 "PLUGIN_DISABLED"
             );
         }
+        // Cross-layer timeout consistency: the daemon RPC deadline for
+        // `companion:advisor:run` must cover the companion execution budget
+        // `t3_companion::advisor::MAX_ADVISE_TIMEOUT` (1800s) plus 120s of
+        // upper-layer overhead => 1920s total.
+        let advisor_remaining = super::super::rpc_deadline("companion:advisor:run")
+            .saturating_duration_since(std::time::Instant::now());
         assert!(
-            super::super::rpc_deadline("companion:advisor:run")
-                .saturating_duration_since(std::time::Instant::now())
-                .as_secs()
-                >= 279
+            advisor_remaining > std::time::Duration::from_secs(1800),
+            "advisor RPC deadline {advisor_remaining:?} must strictly exceed \
+             MAX_ADVISE_TIMEOUT (1800s)"
+        );
+        assert!(
+            advisor_remaining <= std::time::Duration::from_secs(1920)
+                && advisor_remaining > std::time::Duration::from_secs(1919),
+            "advisor RPC deadline {advisor_remaining:?} must be ~1920s \
+             (1800s budget + 120s overhead)"
         );
         router.plugin_host.install(InstallRequest {
             id: Some(id.into()),

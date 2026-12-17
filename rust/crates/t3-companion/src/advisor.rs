@@ -10,6 +10,14 @@ use std::{
     time::Duration,
 };
 
+/// 方案 A（全员 Carbon + 30 分钟预算）：单次 `advise` 外层超时硬顶 1800s（旧 240s）。
+pub const MAX_ADVISE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// `advise` 实际执行超时：调用方传参超过硬顶时截断至 `MAX_ADVISE_TIMEOUT`。
+pub fn capped_advise_timeout(timeout: Duration) -> Duration {
+    timeout.min(MAX_ADVISE_TIMEOUT)
+}
+
 #[derive(Debug, Default)]
 pub struct AdvisorStatus {
     pub available: bool,
@@ -123,7 +131,7 @@ impl AdvisorRunner for GeminiCliAdvisor {
                 .arg("--cwd")
                 .arg(project_root)
                 .args(["--mode", "plan", "--brief", redacted_brief]),
-            timeout.min(Duration::from_secs(240)),
+            capped_advise_timeout(timeout),
             cancel,
             256 * 1024,
         )

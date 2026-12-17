@@ -506,7 +506,7 @@ impl Handoff<'_> {
         let advice = self.service.advisor.advise(
             ws.root(),
             &prompt,
-            Duration::from_secs(240),
+            Duration::from_secs(1800),
             self.cancel,
         )?;
         let advice: advisor::AdvisorResult = serde_json::from_value(clean_value(vault, advice)?)?;

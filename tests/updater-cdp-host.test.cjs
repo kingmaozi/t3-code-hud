@@ -326,7 +326,7 @@ test("resolveHubRpcTimeoutMs and createRustDaemonBridge enforce explicit, lifted
   assert.equal(resolveHubRpcTimeoutMs("daemon:status", 30_000), 30_000);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply"), 180_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:analyze"), 195_000);
-  assert.equal(resolveHubRpcTimeoutMs("companion:advisor:run"), 300_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:advisor:run"), 1_950_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:rewrite"), 195_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:probe"), 120_000);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply", 240_000), 240_000);
@@ -378,6 +378,31 @@ server.listen(0, "127.0.0.1", () => {
   const liftedRes = await defaultBridge.hubRpc("hub:update:apply", {});
   assert.equal(liftedRes.ok, true);
   assert.equal(liftedRes.action, "hub:update:apply");
+
+  const request = t.mock.method(http, "request");
+  await defaultBridge.hubRpc("companion:advisor:run");
+  assert.equal(request.mock.calls[0].arguments[0].timeout, 1_950_000);
+});
+
+test("UDS lifts the advisor deadline, keeps ordinary calls short and honors overrides", async t => {
+  const { root, cleanup } = sandbox(t);
+  const stubBin = path.join(root, "uds-daemon");
+  fs.writeFileSync(stubBin, `#!${process.execPath}
+const socketPath = require("node:path").join(__dirname, "rpc.sock");
+require("node:net").createServer(socket => {
+  socket.once("data", () => socket.end('{"result":true}\\n'));
+}).listen(socketPath, () => {
+  console.log(JSON.stringify({ ok: true, url: "unused", token: "stub", socketPath }));
+});
+`, { mode: 0o700 });
+  const bridge = createRustDaemonBridge({ binaryPath: stubBin });
+  cleanup.push(() => bridge.dispose());
+  await bridge.start();
+  const timer = t.mock.method(globalThis, "setTimeout");
+  assert.equal(await bridge.udsCall("companion:advisor:run"), true);
+  assert.equal(await bridge.udsCall("daemon:status"), true);
+  assert.equal(await bridge.udsCall("companion:advisor:run", {}, { timeoutMs: 2_500 }), true);
+  assert.deepEqual(timer.mock.calls.map(call => call.arguments[1]), [1_950_000, 15_000, 2_500]);
 });
 
 test("hub-bridge rust-daemon survives hub:update:apply when an old hud-cdp-host restarts its rust-host", async t => {

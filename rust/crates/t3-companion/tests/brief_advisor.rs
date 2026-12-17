@@ -367,6 +367,28 @@ echo unexpected"#,
     Ok(())
 }
 #[test]
+fn advise_timeout_cap_allows_over_240s_up_to_1800s() {
+    use t3_companion::advisor::{MAX_ADVISE_TIMEOUT, capped_advise_timeout};
+    // 方案 A（全员 Carbon + 30 分钟预算）：旧 240s 硬顶放宽至 1800s。
+    assert_eq!(MAX_ADVISE_TIMEOUT, Duration::from_secs(1800));
+    assert_eq!(
+        capped_advise_timeout(Duration::from_secs(241)),
+        Duration::from_secs(241)
+    );
+    assert_eq!(
+        capped_advise_timeout(Duration::from_secs(1800)),
+        Duration::from_secs(1800)
+    );
+    assert_eq!(
+        capped_advise_timeout(Duration::from_secs(3600)),
+        Duration::from_secs(1800)
+    );
+    assert_eq!(
+        capped_advise_timeout(Duration::from_secs(5)),
+        Duration::from_secs(5)
+    );
+}
+#[test]
 fn config_defaults_and_validation() -> Result<()> {
     let old: Settings = serde_json::from_str("{}")?;
     assert!(old.advisor.enabled && old.advisor.auto_escalate);
