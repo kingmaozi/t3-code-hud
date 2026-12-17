@@ -109,6 +109,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     const atEpoch = client.epoch();
     const stillCurrent = (): boolean => atEpoch === client.epoch() && !isDisposed();
     state.busyOp = "evidence";
+    renderAll(false);
     try {
       let result: Record<string, unknown>;
       if (byNode) {
@@ -131,7 +132,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     } catch (e) {
       if (stillCurrent()) { fail(e); renderPanes(); }
     } finally {
-      if (stillCurrent()) { state.busyOp = null; syncMascot(); renderPanes(); }
+      if (stillCurrent()) { state.busyOp = null; renderAll(false); }
     }
   };
   supervision = createSupervisionController({
@@ -292,7 +293,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
         onOpenEvidence: (refId) => { void loadEvidence(refId); },
         onMenuAction: (action) => { flow?.handleMenuAction(action); },
         onBubbleAction: (action, target) => { flow?.handleAction(action, target); },
-        onBubbleInput: (target) => { const v = (target as HTMLInputElement).value; flow?.setAskDraft(typeof v === "string" ? v : ""); },
+        onBubbleInput: (target) => { const v = (target as HTMLInputElement).value; if (target.getAttribute?.("data-steward-rule-input") === "true") flow?.setRuleDraft(typeof v === "string" ? v : ""); else flow?.setAskDraft(typeof v === "string" ? v : ""); },
         onBubbleChange: (target) => { flow?.handleQuickChange(target); },
         onBubbleSubmitInput: (target) => { flow?.submitBubbleInput(target); },
       });
@@ -427,6 +428,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       try { disposeListener(); } catch { /* already removed */ }
     }
     if (sseTimer) { ctx.cancelTimer(sseTimer); sseTimer = null; }
+    flow?.reset();
     bubble?.dispose();
     bubble = null;
     anchor?.dispose();

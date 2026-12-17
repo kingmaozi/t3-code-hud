@@ -36,6 +36,7 @@ export function humanizeAdvisorTrigger(trigger: string | null | undefined, tr: (
     case "stalled_progress": return tr("多轮未推进，已借脑排查", "Stalled progress — advisor checked");
     case "memory_hygiene_due": return tr("对话较长，已自动整理记忆", "Long thread — memory hygiene reviewed");
     case "project_turns_due": return tr("阶段复盘，已借脑梳理", "Milestone review — advisor reviewed");
+    case "project_bootstrap": return tr("首次项目基线梳理", "Initial project baseline review");
     case "manual": return tr("手动借脑梳理", "Manual advisor review");
     default: return tr("已借脑梳理", "Advisor reviewed");
   }
@@ -63,6 +64,7 @@ export interface CompanionAdvisorHint {
   readonly available: boolean; readonly triggerReason: string | null; readonly cooldownRemainingSecs: number;
   readonly autoRunsUsed: number; readonly maxAutoPerThread: number; readonly threadTurns: number;
   readonly projectTurns: number; readonly projectSessions: number;
+  readonly advisorRunning?: boolean; readonly nextAdvisorTurnsRemaining?: number;
 }
 export interface CompanionAdvisorStatus {
   readonly available: boolean; readonly enabled: boolean; readonly autoEscalate: boolean; readonly reason: string;
@@ -114,10 +116,14 @@ export function narrowAdvisorSettings(value: unknown): CompanionAdvisorSettings 
 export function narrowAdvisorHint(value: unknown): CompanionAdvisorHint | null {
   if (!isRec(value)) return null;
   const trigger = s(value["triggerReason"]);
+  const nextRaw = value["nextAdvisorTurnsRemaining"];
+  const nextAdvisorTurnsRemaining = typeof nextRaw === "number" && Number.isFinite(nextRaw) ? Math.max(0, Math.round(nextRaw)) : undefined;
   return {
     available: value["available"] === true, triggerReason: trigger || null, cooldownRemainingSecs: n(value["cooldownRemainingSecs"]),
     autoRunsUsed: n(value["autoRunsUsed"]), maxAutoPerThread: n(value["maxAutoPerThread"]) || 20,
     threadTurns: n(value["threadTurns"]), projectTurns: n(value["projectTurns"]), projectSessions: n(value["projectSessions"]),
+    advisorRunning: value["advisorRunning"] === true,
+    ...(nextAdvisorTurnsRemaining !== undefined ? { nextAdvisorTurnsRemaining } : {}),
   };
 }
 export function narrowAdvisorStatus(value: unknown): CompanionAdvisorStatus | null {

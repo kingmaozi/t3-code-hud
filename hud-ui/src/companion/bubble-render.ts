@@ -49,6 +49,8 @@ export interface BubbleViewModel {
   readonly advice?: CompanionAdvisorAdvice | null;
   readonly memoryBookOpen?: boolean;
   readonly memoryBookHtml?: string;
+  readonly anchoredCount?: number;
+  readonly inlineMemoryHtml?: string;
   readonly ctoMode?: CompanionCtoMode | null;
   readonly advisorBusy?: boolean;
   readonly remoteMode?: boolean;
@@ -88,6 +90,8 @@ export interface BubbleMenuModel {
   readonly busy?: boolean;
   readonly memoryBookOpen?: boolean;
   readonly memoryBookHtml?: string;
+  readonly anchoredCount?: number;
+  readonly inlineMemoryHtml?: string;
   readonly ctoMode?: CompanionCtoMode | null;
   readonly advisorBusy?: boolean;
   readonly remoteMode?: boolean;
@@ -181,11 +185,17 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
   const bodyHtml = vm.body && !vm.bodyInTurns
     ? `<p class="t3-comp-bubble-body">${esc(vm.body)}</p>`
     : "";
+  const anchoredCount = vm.anchoredCount ?? 0;
+  const viewTabs = `<div class="t3-comp-view-tabs">` +
+    `<button type="button" class="t3-comp-view-tab${!vm.memoryBookOpen ? " is-active" : ""}" data-bubble-action="view-chat">${esc(tr("💬 当前会话", "💬 Current chat"))}</button>` +
+    `<span class="t3-comp-view-tab-wrap"><button type="button" class="t3-comp-view-tab${vm.memoryBookOpen ? " is-active" : ""}" data-bubble-action="view-steward">${esc(tr("🧭 项目总管", "🧭 Project steward"))}</button>${anchoredCount > 0 ? `<span class="t3-comp-view-badge">${esc(anchoredCount)}</span>` : ""}</span>` +
+    `</div>`;
+  const inlineMemory = turnList.length > 0 || vm.body ? (vm.inlineMemoryHtml ?? "") : "";
   const scrollBody = vm.memoryBookOpen && vm.memoryBookHtml
-    ? vm.memoryBookHtml
+    ? error + evidence + vm.memoryBookHtml
     : welcome +
       (vm.advisorDisabledText ? `<p class="t3-comp-bubble-status">${esc(vm.advisorDisabledText)}</p>` : "") +
-      loading + error + turns + bodyHtml + advice + refs + draft + evidence + status + primaryRow;
+      loading + error + turns + bodyHtml + advice + refs + draft + evidence + status + primaryRow + inlineMemory;
   return `<div class="t3-comp-bubble-head"><span class="t3-comp-bubble-tag${tagSuffix(vm)}">${esc(vm.title)}</span>` +
     `<div class="t3-comp-bubble-head-right">` +
     `<button type="button" class="t3-comp-bubble-icon-btn${vm.advisorBusy ? " is-busy" : ""}" data-bubble-action="quick-advisor"${advisorDisabledAttr} aria-label="${esc(tr("借脑", "Advisor"))}">🧠</button>` +
@@ -193,7 +203,7 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
     `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="toggle-quick-settings" aria-label="${esc(tr("快捷设置", "Quick settings"))}">⚙</button>` +
     `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="toggle-dock" aria-label="${esc(tr("切换侧边栏 / 悬浮窗", "Toggle side panel / floating window"))}">◫</button>` +
     `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="close" aria-label="${esc(tr("收起", "Close"))}">×</button></div></div>` +
-    controlBar + autopilotBar + `<div class="t3-comp-bubble-scroll">` + scrollBody + quickSettings + `</div>`;
+    viewTabs + controlBar + autopilotBar + `<div class="t3-comp-bubble-scroll">` + scrollBody + quickSettings + `</div>`;
 }
 
 export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
@@ -232,6 +242,7 @@ export function bubbleMenuToViewModel(model: BubbleMenuModel, tr: BubbleEscHelpe
     effortOptions: model.effortOptions, effortValue: model.effortValue,
     advice: model.advice, errorText: model.errorText, loadingText: model.loadingText, busy: model.busy,
     memoryBookOpen: model.memoryBookOpen, memoryBookHtml: model.memoryBookHtml,
+    anchoredCount: model.anchoredCount, inlineMemoryHtml: model.inlineMemoryHtml,
     ctoMode: model.ctoMode, advisorBusy: model.advisorBusy, remoteMode: model.remoteMode,
   };
 }

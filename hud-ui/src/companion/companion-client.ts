@@ -51,20 +51,14 @@ export interface CompanionViewState {
   briefRuleText: string;
 }
 
-export function rec(v: unknown): Record<string, unknown> {
-  return isRecord(v) ? v : {};
-}
-export function strVal(v: unknown): string {
-  return typeof v === "string" ? v.trim() : "";
-}
+export function rec(v: unknown): Record<string, unknown> { return isRecord(v) ? v : {}; }
+export function strVal(v: unknown): string { return typeof v === "string" ? v.trim() : ""; }
 export function codedError(code: string, message: string): Error & { code?: string } {
   const e = new Error(message || code) as Error & { code?: string };
   e.code = code;
   return e;
 }
-export function staleError(): Error & { code?: string } {
-  return codedError("STALE_SCOPE", "stale_scope");
-}
+export function staleError(): Error & { code?: string } { return codedError("STALE_SCOPE", "stale_scope"); }
 
 const UNSCOPED_ACTIONS: ReadonlySet<string> = new Set([
   "companion:status", "companion:models:list", "companion:config:get", "companion:config:set",
@@ -85,11 +79,13 @@ export interface CompanionClientHooks {
   readonly readRemoteProjection: ReturnType<typeof createRemoteProjectionReader>;
 }
 
+export type LoadedScope = Readonly<{ atEpoch: number; remote: boolean; sig: string }>;
 export interface CompanionClient {
   readonly state: CompanionViewState;
+  loadedScope(): LoadedScope | null;
   scopeNow(): CompanionScopeResult;
   currentScopeInput(): CompanionScopeInput;
-  callRpc(action: CompanionAction, extra?: Record<string, unknown>, opts?: { scoped?: boolean; op?: string }): Promise<Record<string, unknown>>;
+  callRpc(action: CompanionAction, extra?: Record<string, unknown>, opts?: { scoped?: boolean; op?: string; target?: LoadedScope }): Promise<Record<string, unknown>>;
   ensureRemoteProjection(): Promise<EnsureRemoteProjectionResult>;
   cancelScope(payload: Record<string, string> | null): void;
   stopScope(payload: Record<string, string> | null): void;
@@ -116,7 +112,8 @@ const CANCELLABLE_WRITES: ReadonlySet<string> = new Set([
   "companion:analyze", "companion:rewrite", "companion:advisor:run", "companion:brief:refresh",
 ]);
 const BRIEF_WRITE_ACTIONS: ReadonlySet<string> = new Set([
-  "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss", "companion:brief:setMode", "companion:advisor:run",
+  "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss", "companion:brief:setMode",
+  "companion:advisor:run", "companion:ledger:confirm", "companion:ledger:forget",
 ]);
 
 function stableStringify(value: unknown): string {
@@ -148,6 +145,7 @@ export function createCompanionViewState(): CompanionViewState {
 export function createCompanionClient(ctx: PluginContext, hooks: CompanionClientHooks): CompanionClient {
   const state = createCompanionViewState();
   let epoch = 0;
+  let loadedScope: LoadedScope | null = null;
   let superviseIntentGen = 0;
   let superviseDesired: boolean | null = null;
   const inflight = new Map<string, Promise<Record<string, unknown>>>();
@@ -205,9 +203,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   let lastReportedScopeKey = "";
   let lastReportedSequence = -1;
   let configVersion = 0;
-  let ledgerGeneration = 0;
-  let briefGeneration = 0;
-  let briefWriteSeq = 0;
+  let ledgerGeneration = 0, briefGeneration = 0, briefWriteSeq = 0;
 
   const ensureRemoteProjection = async (resolved = session()): Promise<EnsureRemoteProjectionResult> => {
     const { input, source } = resolved;
@@ -249,6 +245,8 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
         hooks.onScopeIncomplete(built.reason);
         return Promise.reject(codedError("COMPANION_SCOPE_INCOMPLETE", built.reason));
       }
+      const target = opts.target;
+      if (target && (epoch !== target.atEpoch || built.remote !== target.remote || scopeSignatureOf(built.scope) !== target.sig)) return Promise.reject(staleError());
       payload = sanitizeCompanionPayload({ ...built.scope, ...extra }, built.remote);
     }
     return send(action, payload, scoped || action === "companion:probe");
@@ -289,6 +287,10 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       if (isCancellable && cancelGenOf(scopeSig) !== atCancelGen) throw codedError("CANCELLED", "cancelled");
       if (action === "companion:ledger:confirm" && typeof result["revision"] === "number") {
         state.ledgerRevision = Math.max(state.ledgerRevision, result["revision"]);
+      }
+      if ((action === "companion:ledger:confirm" || action === "companion:ledger:forget") && isRecord(result["brief"])) {
+        state.brief = narrowProjectBrief(result["brief"]);
+        if (typeof result["markdown"] === "string") state.briefMarkdown = result["markdown"];
       }
       return result;
     };
@@ -404,6 +406,9 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     ]);
     // Epoch guard: a stale load must never write thread-scoped state back.
     if (epoch !== atEpoch || hooks.isDisposed()) return;
+    if (skipThreadState || threadRes.status === "fulfilled" || ledgerRes.status === "fulfilled" || briefRes.status === "fulfilled") {
+      loadedScope = { atEpoch, remote: built.remote, sig: scopeSignatureOf(built.scope) };
+    }
     if (!skipThreadState && threadRes.status === "fulfilled" && threadRes.value) {
       state.threadState = narrowThreadState(threadRes.value);
       if (state.threadState) state.ledgerRevision = Math.max(state.ledgerRevision, state.threadState.revision);
@@ -483,17 +488,13 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   };
 
   return {
-    state, scopeNow, currentScopeInput, callRpc,
-    ensureRemoteProjection,
-    cancelScope, stopScope,
-    bumpCancelGeneration,
+    state, scopeNow, currentScopeInput, callRpc, ensureRemoteProjection,
+    cancelScope, stopScope, bumpCancelGeneration,
+    loadedScope: () => loadedScope,
     briefWriteSeq: (): number => briefWriteSeq,
-    bumpEpoch: (): void => { epoch++; briefGeneration++; superviseIntentGen++; superviseDesired = null; },
+    epoch: () => epoch, bumpEpoch: (): void => { epoch++; loadedScope = null; briefGeneration++; superviseIntentGen++; superviseDesired = null; },
     clearInflight: (): void => { inflight.clear(); },
-    epoch: (): number => epoch,
-    loadSettings, loadModelsAndStatus,
-    loadAdvisorStatus, loadThread,
-    isConfigSaving: (): boolean => pendingSettings > 0,
-    saveSettings,
+    loadSettings, loadModelsAndStatus, loadAdvisorStatus, loadThread,
+    isConfigSaving: (): boolean => pendingSettings > 0, saveSettings,
   };
 }

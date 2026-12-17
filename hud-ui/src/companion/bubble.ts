@@ -305,6 +305,12 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     } else if (action.startsWith("menu-")) {
       opts.onMenuAction?.(action);
     } else if (action) {
+      if (action === "steward-add-rule") {
+        try {
+          const inp = host.querySelector?.('[data-steward-rule-input="true"]') as HTMLInputElement | null;
+          if (inp && btn.dataset) btn.dataset["stewardRuleText"] = inp.value ?? "";
+        } catch {}
+      }
       opts.onBubbleAction?.(action, btn);
     }
   };
@@ -312,7 +318,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   const onInput = (event: Event): void => {
     if (disposed) return;
     const target = event.target as HTMLElement | null;
-    if (target?.getAttribute?.("data-bubble-input") === "true") opts.onBubbleInput?.(target);
+    if (target?.getAttribute?.("data-bubble-input") === "true" || target?.getAttribute?.("data-steward-rule-input") === "true") opts.onBubbleInput?.(target);
   };
 
   const onChange = (event: Event): void => {
@@ -325,6 +331,13 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   const onKeydown = (event: Event): void => {
     if (disposed) return;
     const target = event.target as (HTMLElement & { readonly isComposing?: boolean }) | null;
+    if (target?.getAttribute?.("data-steward-rule-input") === "true") {
+      if ((event as KeyboardEvent).key !== "Enter") return;
+      if ((event as KeyboardEvent).isComposing === true || target.isComposing === true) return;
+      event.preventDefault?.();
+      opts.onBubbleAction?.("steward-add-rule", target);
+      return;
+    }
     if (target?.getAttribute?.("data-bubble-input") !== "true") return;
     const key = (event as KeyboardEvent).key ?? "";
     if (key !== "Enter") return;
@@ -370,6 +383,17 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       if (prevSc && typeof prevSc.scrollTop === "number") prevScrollTop = prevSc.scrollTop;
     } catch {}
     const nextTurnsCount = vm.turns?.length ?? 0;
+    let ruleHadFocus = false; let ruleSelStart = -1; let ruleSelEnd = -1;
+    try {
+      const ae = (s.root.ownerDocument ?? host.ownerDocument)?.activeElement as HTMLInputElement | null | undefined;
+      if (ae && ae.getAttribute?.("data-steward-rule-input") === "true") {
+        ruleHadFocus = true;
+        if (typeof ae.selectionStart === "number") {
+          ruleSelStart = ae.selectionStart;
+          ruleSelEnd = typeof ae.selectionEnd === "number" ? ae.selectionEnd : ae.selectionStart;
+        }
+      }
+    } catch {}
     s.dynamic.innerHTML = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
     const busy = Boolean(vm.loadingText || vm.busy);
     setBtnDisabled(s.askBtn, busy);
@@ -390,6 +414,22 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
         else sc.scrollTop = Math.min(prevScrollTop, sc.scrollHeight);
       }
     } catch {}
+    if (ruleHadFocus) {
+      try {
+        const nxt = s.dynamic.querySelector?.("[data-steward-rule-input=\"true\"]") as HTMLInputElement | null;
+        if (nxt) {
+          nxt.focus?.();
+          if (ruleSelStart >= 0) {
+            if (typeof (nxt as Partial<HTMLInputElement>).setSelectionRange === "function") {
+              try { nxt.setSelectionRange(ruleSelStart, ruleSelEnd); } catch {}
+            } else {
+              nxt.selectionStart = ruleSelStart;
+              nxt.selectionEnd = ruleSelEnd;
+            }
+          }
+        }
+      } catch {}
+    }
     lastTurnsCount = nextTurnsCount;
   };
 

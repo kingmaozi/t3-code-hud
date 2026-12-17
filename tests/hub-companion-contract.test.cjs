@@ -2810,3 +2810,401 @@ test("Wave5 R3: a second cancel replaces the stuck barrier immediately, and rout
   await sleep(0);
   eq(rpcCalls(h, "analyze").length, 1);
 });
+
+// ---- Wave 6B: dual view tabs + zero-burden auto-memory capsule + steward memory cards ----
+const W6B_CLAIM_A = { ...CLAIM_EVIL, id: "w6a", kind: "prohibition", polarity: "forbid", actor: "human", status: "anchored", text: "绝不推倒老库", sourceMessageId: "mw6a", supersedesId: null };
+const W6B_CLAIM_B = { ...CLAIM_EVIL, id: "w6b", kind: "correction", polarity: "require", actor: "human", status: "anchored", text: "报表改走清爽风", sourceMessageId: "mw6b", supersedesId: "w6old" };
+const W6B_HINT_RUNNING = { available: true, triggerReason: null, cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3, advisorRunning: true };
+const W6B_BRIEF_NEW = { ...BRIEF, confirmedRules: [...BRIEF.confirmedRules, { id: "rule-new6b", text: "六B新沉淀红线", kind: "prohibition", polarity: "forbid" }] };
+
+test("Wave6B: humanizeAdvisorTrigger project_bootstrap + advisorRunning/nextTurns banner narrowing", async () => {
+  const { hooks } = await mounted();
+  eq(hooks.humanizeAdvisorTrigger("project_bootstrap", (zh) => zh), "首次项目基线梳理");
+  const hRun = await mounted((a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), advisorHint: W6B_HINT_RUNNING } : defaultRpc(a, p));
+  hRun.mountComposer(); openBubble(hRun); await sleep();
+  bubbleAction(hRun, "view-steward"); await sleep();
+  includes(bubble(hRun).innerHTML, "项目总管正在后台梳理全项目");
+  const hNext = await mounted((a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), advisorHint: { ...W6B_HINT_RUNNING, advisorRunning: false, nextAdvisorTurnsRemaining: 7.6 } } : defaultRpc(a, p));
+  hNext.mountComposer(); openBubble(hNext); await sleep();
+  bubbleAction(hNext, "view-steward"); await sleep();
+  includes(bubble(hNext).innerHTML, "距下次自动梳理还差 8 轮");
+  const hDef = await mounted();
+  hDef.mountComposer(); openBubble(hDef); await sleep();
+  bubbleAction(hDef, "view-steward"); await sleep();
+  includes(bubble(hDef).innerHTML, "项目总管（首次基线 + 每累计 20 轮后台梳理）");
+});
+
+test("Wave6B: dual view tabs, anchored badge, Chinese steward cards, toggle-memory-book sync", async () => {
+  const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] } : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  includes(bubble(h).innerHTML, "t3-comp-view-tabs", "💬 当前会话", "🧭 项目总管", 'data-bubble-action="view-chat"', 'data-bubble-action="view-steward"', "t3-comp-view-badge");
+  ok(bubble(h).innerHTML.includes('class="t3-comp-view-badge">2<'), "badge shows anchored count 2");
+  bubbleAction(h, "view-steward"); await sleep();
+  includes(bubble(h).innerHTML, "🔴 红线", "🔄 改要求", "替代旧要求", "绝不推倒老库", "报表改走清爽风", "一键全部钉进项目 (2)", "📌 我的要求与红线", "📊 当前实况与进度", "⚠️ 遗漏与风险", "🧠 最新借脑梳理");
+  excludes(bubble(h).innerHTML, "correction require", "prohibition forbid");
+  bubbleAction(h, "view-chat"); await sleep();
+  excludes(bubble(h).innerHTML, "一键全部钉进项目");
+  bubbleAction(h, "toggle-memory-book"); await sleep();
+  includes(bubble(h).innerHTML, "一键全部钉进项目");
+});
+
+test("Wave6B: inline auto-memory capsule in chat view with pin/forget, max 2, hidden on welcome", async () => {
+  const third = { ...W6B_CLAIM_A, id: "w6c", text: "第三条自动记忆" };
+  const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, { ...W6B_CLAIM_B, supersedesId: null }, third] } : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  excludes(bubble(h).innerHTML, "t3-comp-mem-strip");
+  setBubbleInput(h, "绝不推倒老库"); bubbleAction(h, "bubble-ask"); await sleep(80);
+  includes(bubble(h).innerHTML, "t3-comp-mem-strip", "已自动记下", "钉进项目", "别记");
+  eq(bubble(h).innerHTML.split("已自动记下").length - 1, 2, "strip shows at most 2 recent anchored human claims");
+  ok(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'));
+  ok(bubble(h).querySelector('[data-bubble-action="steward-forget-claim"]'));
+});
+
+test("Wave6B: pin claim consumes confirm brief and stale brief:get cannot overwrite it", async () => {
+  const gate = deferred(); let briefGets = 0; let serverBrief = BRIEF;
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+    if (a.endsWith("brief:get")) { briefGets++; return briefGets === 2 ? gate.promise.then(() => ({ ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN })) : { ok: true, brief: serverBrief, markdown: BRIEF_MARKDOWN }; }
+    if (a.endsWith("ledger:confirm")) { serverBrief = W6B_BRIEF_NEW; return { ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" }; }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  click(h, "refresh"); await sleep(30);
+  bubbleAction(h, "steward-pin-claim"); await sleep(80);
+  eq(rpcCalls(h, "ledger:confirm").at(-1)?.id, "w6a");
+  includes(bubble(h).innerHTML, "六B新沉淀红线");
+  gate.resolve(); await sleep(80);
+  includes(bubble(h).innerHTML, "六B新沉淀红线");
+  ok(h.toasts.some((t) => t.includes("已钉进项目红线")));
+});
+
+test("Wave6B: pin-all serial, forget by id, quick-add rule via click + Enter, dismiss rule", async () => {
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] };
+    if (a.endsWith("ledger:confirm")) return { ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" };
+    if (a.endsWith("ledger:forget")) return { ok: true, revision: 10, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" };
+    if (a.endsWith("brief:promote")) return { ok: true, brief: { ...W6B_BRIEF_NEW, confirmedRules: [...W6B_BRIEF_NEW.confirmedRules, { id: "rule-added6b", text: p.text, kind: "goal", polarity: "require" }] }, markdown: "# 六B交接" };
+    if (a.endsWith("brief:dismiss")) return { ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN };
+    if (a.endsWith("brief:get")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" };
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-pin-all"); await sleep(200);
+  deep(rpcCalls(h, "ledger:confirm").map((p) => p.id), ["w6a", "w6b"]);
+  ok(h.toasts.some((t) => t.includes("已将 2 条全部沉淀进项目总管")));
+  bubbleAction(h, "steward-forget-claim"); await sleep(120);
+  eq(rpcCalls(h, "ledger:forget").at(-1)?.id, "w6a");
+  eq(rpcCalls(h, "ledger:forget").at(-1)?.term, undefined);
+  ok(h.toasts.some((t) => t.includes("已撤回这条记忆")));
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "quick-add rule input present");
+  inp.value = "随手红线XYZ"; bubbleAction(h, "steward-add-rule"); await sleep(120);
+  eq(rpcCalls(h, "brief:promote").at(-1)?.text, "随手红线XYZ");
+  ok(h.toasts.some((t) => t.includes("已记入跨会话项目红线")));
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp2, "quick-add rule input re-rendered");
+  inp2.value = "回车红线ABC"; submitBubble(h, inp2); await sleep(120);
+  eq(rpcCalls(h, "brief:promote").at(-1)?.text, "回车红线ABC");
+  eq(rpcCalls(h, "analyze").length, analyzeBefore);
+  bubbleAction(h, "steward-dismiss-rule"); await sleep(120);
+  eq(rpcCalls(h, "brief:dismiss").at(-1)?.id, "rule-1");
+});
+
+// ---- Wave 6B R2: scope snapshot, exact-id forget, draft/focus survival, busy lock, write-seq, evidence, remote copy, unicode, dark badges ----
+test("Wave6B R2 P1-2: steward forget sends exact claim id, never term", async () => {
+  const h = await mounted((a, p) =>
+    a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] }
+    : a.endsWith("ledger:forget") ? { ok: true, revision: 10, brief: W6B_BRIEF_NEW, markdown: "# x" }
+    : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-forget-claim"); await sleep(120);
+  const call = rpcCalls(h, "ledger:forget").at(-1);
+  eq(call?.id, "w6a");
+  eq(call?.term, undefined);
+});
+
+test("Wave6B R2 P1-1: pin-all aborts before next confirm when live scope switches mid-flight", async () => {
+  const gate = deferred(); let confirms = 0;
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] };
+    if (a.endsWith("ledger:confirm")) { confirms++; return confirms === 1 ? gate.promise.then(() => ({ ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# x" })) : { ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# x" }; }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-pin-all"); await sleep(40);
+  eq(rpcCalls(h, "ledger:confirm").length, 1);
+  h.ctx.state.context = { threadId: "t-other", environmentId: "local", projectRoot: "/tmp/t-other" };
+  h.ctx.state.projectRoot = "/tmp/t-other"; h.ctx.state.threadId = "t-other"; h.ctx.currentThreadId = () => "t-other";
+  gate.resolve(); await sleep(160);
+  eq(rpcCalls(h, "ledger:confirm").length, 1, "old claim must never be confirmed into the new thread");
+  ok(!h.toasts.some((t) => t.includes("全部沉淀")), "no pin-all toast after scope switch");
+});
+
+test("Wave6B R2 P1-3: background repaint preserves steward rule draft, focus and caret", async () => {
+  const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A] } : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.focus(); inp.value = "红线草稿保留XYZ"; bubble(h).dispatch("input", { target: inp });
+  inp.selectionStart = 3; inp.selectionEnd = 3;
+  click(h, "refresh"); await sleep(80);
+  const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp2, "rule input after repaint");
+  eq(inp2.value, "红线草稿保留XYZ");
+  eq(h.document.activeElement, inp2);
+  eq(inp2.selectionStart, 3);
+});
+
+test("Wave6B R2 P1-3: failed add-rule keeps the draft and shows the error above the memory book", async () => {
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+    if (a.endsWith("brief:promote")) { const e = new Error("bad params"); e.code = "INVALID_PARAMS"; throw e; }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.value = "失败也要留住"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(140);
+  eq(rpcCalls(h, "brief:promote").length, 1);
+  const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]');
+  eq(inp2?.value, "失败也要留住");
+  const html = bubble(h).innerHTML;
+  ok(html.includes("t3-comp-bubble-error"), "error alert rendered in steward view");
+  ok(html.indexOf("t3-comp-bubble-error") < html.indexOf("t3-comp-memory-book"), "error renders above the memory book");
+});
+
+test("Wave6B R2 P1-3: successful add-rule clears the draft only after success", async () => {
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+    if (a.endsWith("brief:promote")) return { ok: true, brief: { ...W6B_BRIEF_NEW, confirmedRules: [...W6B_BRIEF_NEW.confirmedRules, { id: "rule-ok6b", text: p.text, kind: "goal", polarity: "require" }] }, markdown: "# x" };
+    if (a.endsWith("brief:get")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: "# x" };
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.value = "成功后清空"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(140);
+  eq(rpcCalls(h, "brief:promote").at(-1)?.text, "成功后清空");
+  const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]');
+  eq(inp2?.value, "");
+});
+
+test("Wave6B R2 P1-4: double forget click is locked to a single RPC", async () => {
+  const gate = deferred();
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] };
+    if (a.endsWith("ledger:forget")) return gate.promise.then(() => ({ ok: true, revision: 10, brief: W6B_BRIEF_NEW, markdown: "# x" }));
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-forget-claim"); await sleep(30);
+  bubbleAction(h, "steward-forget-claim"); await sleep(30);
+  gate.resolve(); await sleep(160);
+  eq(rpcCalls(h, "ledger:forget").length, 1);
+  eq(h.toasts.filter((t) => t.includes("已撤回")).length, 1);
+});
+
+test("Wave6B R2 P1-4/Extra1: add-rule refused while a manual ask is busy, draft survives", async () => {
+  const gate = deferred();
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+    if (a.endsWith("analyze")) return gate.promise.then(() => defaultRpc(a, p));
+    if (a.endsWith("brief:promote")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: "# x" };
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.value = "分析忙时草稿"; bubble(h).dispatch("input", { target: inp });
+  setBubbleInput(h, "看看进度"); bubbleAction(h, "bubble-ask"); await sleep(40);
+  eq(rpcCalls(h, "analyze").length, 1);
+  bubbleAction(h, "steward-add-rule"); await sleep(60);
+  eq(rpcCalls(h, "brief:promote").length, 0);
+  gate.resolve(); await sleep(180);
+  const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]');
+  eq(inp2?.value, "分析忙时草稿");
+});
+
+test("Wave6B R2 Extra1: stale dismiss response cannot overwrite a newer brief write", async () => {
+  const gate = deferred();
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+    if (a.endsWith("brief:get")) return { ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN };
+    if (a.endsWith("brief:refresh")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" };
+    if (a.endsWith("brief:dismiss")) return gate.promise.then(() => ({ ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN }));
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-dismiss-rule"); await sleep(40);
+  eq(rpcCalls(h, "brief:dismiss").length, 1);
+  bubbleAction(h, "bubble-handoff"); await sleep(180);
+  includes(bubble(h).innerHTML, "六B新沉淀红线");
+  gate.resolve(); await sleep(200);
+  includes(bubble(h).innerHTML, "六B新沉淀红线");
+});
+
+test("Wave6B R2 P1-5: evidence opens inside steward view and buttons re-enable afterwards", async () => {
+  const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A] } : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "evidence"); await sleep(180);
+  includes(bubble(h).innerHTML, "原话");
+  const pin = bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'); ok(pin, "pin button present");
+  eq(pin.disabled, false);
+});
+
+test("Wave6B R2 Extra2: remote pin toasts say confirmed in this remote session", async () => {
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+    if (a.endsWith("ledger:confirm")) return { ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# x" };
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  h.hooks.readRemoteProjection = () => fakeRemotePayload();
+  switchContext(h, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" }); await sleep(80);
+  openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-pin-claim"); await sleep(180);
+  ok(h.toasts.some((t) => t.includes("已在当前远端会话确认")), "remote pin toast");
+  ok(!h.toasts.some((t) => t.includes("跨会话生效")), "no cross-chat claim on remote");
+  bubbleAction(h, "steward-pin-all"); await sleep(220);
+  ok(h.toasts.some((t) => t.includes("已在当前远端会话确认 1 条")), "remote pin-all toast");
+});
+
+test("Wave6B R2 Extra3: inline strip truncates by code point, never splits a surrogate pair", async () => {
+  const uni = { ...W6B_CLAIM_A, id: "w6u", text: "红线" + "😀".repeat(40) };
+  const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [uni] } : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  setBubbleInput(h, "绝不推倒老库"); bubbleAction(h, "bubble-ask"); await sleep(140);
+  const m = bubble(h).innerHTML.match(/已自动记下：「([\s\S]*?)」/); ok(m, "strip text present");
+  const inner = m[1].replace(/…$/, "");
+  eq(Array.from(inner).length, 36);
+  ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(inner), "no lone surrogates");
+});
+
+test("Wave6B R2 Extra4: dark-mode memory badges ship high-contrast light-on-dark rules", async () => {
+  const h = await mounted();
+  const css = h.styles.join("\n");
+  includes(css, "@media (prefers-color-scheme:dark){.t3-comp-mem-badge{color:#f4f4f5");
+  for (const sel of [".t3-comp-mem-badge.is-forbid{color:#fecaca", ".t3-comp-mem-badge.is-goal{color:#bbf7d0", ".t3-comp-mem-badge.is-correction{color:#bfdbfe", ".t3-comp-mem-badge.is-done{color:#99f6e4", ".t3-comp-mem-badge.is-gap{color:#fde68a"]) {
+    ok(css.includes(sel), "dark badge rule " + sel);
+  }
+});
+
+// Wave 6B R3: live context can move before the host emits its route event.
+function w6bMoveSilently(h, toRemote = false) {
+  const threadId = "t-other";
+  const context = toRemote ? { ...remote, threadId } : { environmentId: "local", projectRoot: "/tmp/t-other", threadId };
+  if (toRemote) h.hooks.readRemoteProjection = () => fakeRemotePayload(threadId);
+  Object.assign(h.ctx.state, { context, threadId, projectRoot: context.projectRoot ?? null });
+  h.ctx.currentThreadId = () => threadId;
+}
+
+function w6bScopeRpc(a, p) {
+  if (p.threadId === "t1" && a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] };
+  if (p.threadId === "t1" && a.endsWith("brief:get")) {
+    return { ok: true, brief: { ...BRIEF, confirmedRules: [{ ...BRIEF.confirmedRules[0], id: "r1" }] }, markdown: BRIEF_MARKDOWN };
+  }
+  return defaultRpc(a, p);
+}
+
+const w6bWrites = h => h.calls.filter(c => /^companion:(ledger:(confirm|forget)|brief:(promote|dismiss))$/.test(c.action));
+for (const [view, action] of [
+  ["steward", "forget-claim"], ["steward", "pin-claim"], ["steward", "pin-all"],
+  ["steward", "dismiss-rule"], ["steward", "add-rule"], ["inline", "forget-claim"],
+  ["remote", "pin-claim"], ["remote", "dismiss-rule"], ["remote", "add-rule"],
+]) {
+  test(`Wave6B R3: stale ${view} ${action} refuses every write and reloads the live thread before route`, async () => {
+    const h = await mounted(w6bScopeRpc);
+    h.mountComposer(); openBubble(h); await sleep();
+    if (view === "inline") {
+      setBubbleInput(h, "绝不推倒老库"); bubbleAction(h, "bubble-ask"); await sleep(80);
+      includes(bubble(h).innerHTML, "t3-comp-mem-strip");
+    } else {
+      bubbleAction(h, "view-steward"); await sleep();
+      includes(bubble(h).innerHTML, 'data-rule-id="r1"');
+    }
+    includes(bubble(h).innerHTML, 'data-claim-id="w6a"');
+    if (action === "add-rule") {
+      const target = bubble(h).querySelector('[data-steward-rule-input="true"]');
+      target.value = "线程 A 未保存的红线"; bubble(h).dispatch("input", { target });
+    }
+    w6bMoveSilently(h, view === "remote");
+    bubbleAction(h, "steward-" + action); await sleep(40);
+    deep(w6bWrites(h), []);
+    ok(rpcCalls(h, "ledger:list").some(p => p.threadId === "t-other"), "refresh missing for t-other");
+  });
+}
+
+test("Wave6B R3: late load keeps its request scope even when live context changed before response", async () => {
+  const gate = deferred();
+  const h = await mounted((a, p) => a.endsWith("ledger:list") && p.threadId === "t1"
+    ? gate.promise.then(() => w6bScopeRpc(a, p)) : w6bScopeRpc(a, p));
+  w6bMoveSilently(h); gate.resolve(); await sleep();
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  includes(bubble(h).innerHTML, 'data-claim-id="w6a"');
+  bubbleAction(h, "steward-pin-claim"); await sleep(40);
+  deep(w6bWrites(h), []);
+  ok(rpcCalls(h, "ledger:list").some(p => p.threadId === "t-other"));
+});
+
+test("Wave6B R3: unrecognized claim and rule ids never write within a matching scope", async () => {
+  const h = await mounted(w6bScopeRpc);
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  for (const action of ["pin-claim", "forget-claim", "dismiss-rule"]) {
+    const target = bubble(h).querySelector(`[data-bubble-action="steward-${action}"]`);
+    target.setAttribute(action === "dismiss-rule" ? "data-rule-id" : "data-claim-id", "unknown");
+    bubble(h).dispatch("click", { target }); await sleep();
+    deep(w6bWrites(h), []);
+  }
+});
+
+test("Wave6B R3: switching mid-confirm stops REVISION_CONFLICT retry and remaining pins", async () => {
+  const gate = deferred();
+  const h = await mounted((a, p) => a.endsWith("ledger:confirm") ? gate.promise : w6bScopeRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-pin-all"); await sleep();
+  const [first] = rpcCalls(h, "ledger:confirm");
+  deep([first.threadId, first.id, first.baseRevision], ["t1", "w6a", 5]);
+  w6bMoveSilently(h); gate.resolve({ ok: false, code: "REVISION_CONFLICT" }); await sleep(40);
+  eq(w6bWrites(h).length, 1);
+  ok(!h.toasts.some(t => t.includes("全部沉淀")));
+});
+
+test("Wave6B R3: no loaded scope blocks add-rule without losing the same-thread draft", async () => {
+  const gate = deferred();
+  const h = await mounted((a, p) => a.endsWith("ledger:list") ? gate.promise.then(() => w6bScopeRpc(a, p)) : w6bScopeRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  const target = bubble(h).querySelector('[data-steward-rule-input="true"]');
+  target.value = "尚未加载时的草稿"; bubble(h).dispatch("input", { target });
+  submitBubble(h, target); await sleep();
+  gate.resolve(); await sleep(40);
+  deep(w6bWrites(h), []);
+  eq(bubble(h).querySelector('[data-steward-rule-input="true"]').value, "尚未加载时的草稿");
+  bubbleAction(h, "steward-add-rule"); await sleep();
+  eq(rpcCalls(h, "brief:promote").length, 1);
+});
+
+test("Wave6B R3: confirm retry requires claim membership after conflict refresh", async () => {
+  let conflict = false;
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:confirm")) { conflict = true; return { ok: false, code: "REVISION_CONFLICT" }; }
+    if (a.endsWith("ledger:list") && conflict) return { ok: true, revision: 6, claims: [] };
+    return w6bScopeRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-pin-claim"); await sleep(40);
+  eq(rpcCalls(h, "ledger:list").length, 2);
+  eq(w6bWrites(h).length, 1);
+});
