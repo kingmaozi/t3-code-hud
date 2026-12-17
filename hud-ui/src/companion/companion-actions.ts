@@ -9,6 +9,7 @@ import {
   type CompanionSettings,
 } from "./types";
 import type { CompanionClient, CompanionViewState, SettingsUpdate } from "./companion-client";
+import type { AutopilotController } from "./autopilot";
 import { clampAdvisorInt, narrowAdvisorAdvice, narrowProjectBrief, type CompanionAdvisorLimitKey, type CompanionAdvisorSettings } from "./handoff-types";
 
 export interface CompanionActionsDeps {
@@ -21,6 +22,8 @@ export interface CompanionActionsDeps {
   readonly runRewrite: (text: string) => Promise<void>;
   readonly runAdvisor?: (opts: { readonly automatic: boolean; readonly trigger?: string; readonly question?: string }) => Promise<void>;
   readonly toggleMute: () => Promise<void>;
+  readonly toggleSupervise?: (next: boolean) => Promise<void>;
+  readonly autopilot?: AutopilotController | null;
   readonly fail: (error: unknown) => void;
   readonly renderPanes: (explicit?: boolean) => void;
   readonly syncMascot: () => void;
@@ -113,6 +116,7 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
       if (draft) void deps.fillDraft(draft);
     },
     "companion-supervise-start": () => {
+      if (deps.toggleSupervise) { void deps.toggleSupervise(true); return; }
       void withBusy("supervise", async () => {
         await callRpc("companion:supervise:start", {}, { op: "supervise" });
         if (state.threadState) state.threadState = { ...state.threadState, supervising: true };
@@ -120,6 +124,7 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
       });
     },
     "companion-supervise-stop": () => {
+      if (deps.toggleSupervise) { void deps.toggleSupervise(false); return; }
       void withBusy("supervise", async () => {
         await callRpc("companion:supervise:stop", {}, { op: "supervise" });
         if (state.threadState) state.threadState = { ...state.threadState, supervising: false };
@@ -283,6 +288,7 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     } else if (name === "companionMaxRounds") {
       save({ supervision: { maxRounds: clampMaxRounds(Number(value)) } });
     } else if (name === "companionL2Experimental") {
+      if (checked) deps.autopilot?.clearHardStop();
       save({ supervision: { l2AutoSendExperimental: checked } });
     } else if (name === "companionAdvisorEnabled") {
       save({ advisor: { enabled: checked } });

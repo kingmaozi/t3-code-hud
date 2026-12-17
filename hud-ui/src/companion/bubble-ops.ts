@@ -40,9 +40,11 @@ export interface MicroPillSnapshot {
   readonly busyOp: string | null; readonly verdict: CompanionFinal["verdict"] | null;
   readonly supervising: boolean; readonly muted: boolean;
   readonly hint: CompanionAdvisorHint | null; readonly adviceFresh: boolean;
+  readonly autopilotSecs?: number; readonly autopilotEnabled?: boolean;
 }
 
 export function deriveMicroPill(s: MicroPillSnapshot): MascotMicroPill {
+  if ((s.autopilotSecs ?? 0) > 0) return { text: `⚡ ${s.autopilotSecs}s 自动发`, tone: "warn" };
   if (s.busyOp === "advisor") return { text: "🧠 外援分析中…", tone: "advisor" };
   if (s.busyOp === "ask") return { text: "思考中…", tone: "checking" };
   if (s.busyOp === "analyze" || s.busyOp === "rewrite" || s.busyOp === "brief" || s.busyOp === "brief-refresh") {
@@ -56,7 +58,7 @@ export function deriveMicroPill(s: MicroPillSnapshot): MascotMicroPill {
     case "complete": return { text: "✓ 达标", tone: "ok" };
     default: break;
   }
-  if (s.supervising && !s.muted) return { text: "● 监工中", tone: "idle" };
+  if (s.supervising && !s.muted) return s.autopilotEnabled ? { text: "⚡ 托管监工中", tone: "ok" } : { text: "● 监工中", tone: "idle" };
   return { text: "小助手", tone: "idle" };
 }
 
@@ -68,3 +70,7 @@ export function draftLabel(draft: string): string {
 export function settingOf(target: HTMLElement): string {
   return target.dataset?.["bubbleSetting"] ?? target.getAttribute?.("data-bubble-setting") ?? "";
 }
+
+export const EFFORT_OPTIONS: readonly (readonly [string, string])[] = [
+  ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"],
+];

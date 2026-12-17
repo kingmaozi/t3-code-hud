@@ -1042,3 +1042,402 @@ test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and three-row bubbl
   includes(bubble(hDead).innerHTML, "小助手思考超时了，我没自动重试，稍后再试。");
   excludes(bubble(hDead).innerHTML, "raw-timeout");
 });
+
+// ---- M8: autopilot （托管自动连干） ----
+
+test("M8 high-risk draft detection covers commands/git/db/funds/secrets case-insensitively", async () => {
+  const { hooks } = await mounted();
+  eq(typeof hooks.detectHighRiskDraft, "function");
+  for (const text of [
+    "rm -rf /tmp/x", "RM -FR build", "rm -rfv dist", "git push origin main", "git push --force", "force push",
+    "git reset --hard HEAD", "git push --hard", "DROP TABLE users", "delete from t", "TRUNCATE TABLE t",
+    "sudo apt install x", "bash install.sh", "重启 T3", "重启t3", "杀掉 T3", "删除数据库", "清空数据库",
+    "清空数据", "删库跑路", "强制推送", "请付款", "转账给他", "退款处理", "打款", "支付一笔", "提现",
+    "私钥在这里", "密码是 x", "api_key=1", "access_token", "private_key", "-".repeat(5) + "BEGIN RSA PRIVATE KEY" + "-".repeat(5),
+  ]) ok(hooks.detectHighRiskDraft(text), "should block: " + text);
+  for (const text of ["请补齐并自测", "运行测试并说明结果", "", "git pull", "删除临时文件并重建索引", "清空缓存后重试"]) {
+    eq(hooks.detectHighRiskDraft(text), null, "should allow: " + text);
+  }
+});
+
+test("M8 defaults sync: effort medium, timeout 60, maxRounds 5 clamped 1..20, settings input max=20", async () => {
+  const h = await mounted(), hooks = h.hooks;
+  eq(typeof hooks.narrowSettings, "function"); eq(typeof hooks.clampMaxRounds, "function"); eq(typeof hooks.clampTimeoutSecs, "function");
+  const d = hooks.narrowSettings({});
+  eq(d.effort, "medium"); eq(d.timeoutSecs, 60); eq(d.supervision.maxRounds, 5); eq(d.supervision.l2AutoSendExperimental, false);
+  eq(hooks.clampMaxRounds(0), 1); eq(hooks.clampMaxRounds(1), 1); eq(hooks.clampMaxRounds(20), 20);
+  eq(hooks.clampMaxRounds(21), 20); eq(hooks.clampMaxRounds(999), 20); eq(hooks.clampMaxRounds(NaN), 5);
+  eq(hooks.clampTimeoutSecs(NaN), 60); eq(hooks.clampTimeoutSecs(0), 1); eq(hooks.clampTimeoutSecs(999), 90);
+  const html = pane(h, true).innerHTML;
+  includes(html, 'name="companionMaxRounds"', 'min="1"', 'max="20"', "自动连干（3 秒倒计时可急停）", "3 秒倒计时且可一键急停");
+});
+
+test("M8 supervise bar: toggle + mode seg switch between assist and autopilot", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep(30);
+  includes(bubble(h).innerHTML, "t3-comp-supervise-bar", "○ 开启监工", "非托管·预测", "⚡ 托管·连干", "0/2轮");
+  const assistBtn = () => bubble(h).querySelector('[data-bubble-action="mode-assist"]');
+  const autoBtn = () => bubble(h).querySelector('[data-bubble-action="mode-autopilot"]');
+  const toggleBtn = () => bubble(h).querySelector('[data-bubble-action="toggle-supervise"]');
+  ok(assistBtn().className.includes("is-active")); ok(!autoBtn().className.includes("is-autopilot"));
+  bubbleAction(h, "mode-autopilot"); await sleep(60);
+  ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === true));
+  ok(rpcCalls(h, "supervise:start").length >= 1);
+  includes(bubble(h).innerHTML, "● 监工中");
+  ok(toggleBtn().className.includes("is-on")); ok(autoBtn().className.includes("is-autopilot")); ok(!assistBtn().className.includes("is-active"));
+  bubbleAction(h, "mode-assist"); await sleep(60);
+  ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === false));
+  includes(bubble(h).innerHTML, "● 监工中");
+  bubbleAction(h, "toggle-supervise"); await sleep(60);
+  ok(rpcCalls(h, "supervise:stop").length >= 1);
+  includes(bubble(h).innerHTML, "○ 开启监工");
+});
+
+test("M8 remote session forbids autopilot mode with inline error and untouched config", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep();
+  switchContext(h, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" }); await sleep();
+  openBubble(h); await sleep();
+  const before = rpcCalls(h, "config:set").filter((p) => p.config?.supervision?.l2AutoSendExperimental === true).length;
+  bubbleAction(h, "mode-autopilot"); await sleep(60);
+  includes(bubble(h).innerHTML, "自动托管仅支持本机项目会话，远端会话请使用非托管预测。");
+  eq(rpcCalls(h, "config:set").filter((p) => p.config?.supervision?.l2AutoSendExperimental === true).length, before);
+});
+
+test("M8 quick-predict pill + complete-with-draft predict card; complete-without-draft silent", async () => {
+  const tr = (zh) => zh;
+  const h0 = await mounted(), hooks = h0.hooks;
+  eq(typeof hooks.buildBubbleFromFinal, "function");
+  const draftFinal = { type: "Final", verdict: "complete", text: "下一步建议", refs: [], primary_action: { draft_prompt: "请先补回归测试再收尾" } };
+  const autoDraft = hooks.buildBubbleFromFinal(draftFinal, "Ember", tr, { automatic: true, mode: "verdict" });
+  ok(autoDraft); includes(autoDraft.title, "💡 预测下一步 · Ember"); eq(autoDraft.tagTone, "is-predict");
+  includes(autoDraft.primaryLabel, "一键填入", "请先补回归测试");
+  eq(hooks.buildBubbleFromFinal({ ...draftFinal, primary_action: null }, "Ember", tr, { automatic: true, mode: "verdict" }), null);
+  const manualPredict = hooks.buildBubbleFromFinal(draftFinal, "Ember", tr, { automatic: false, mode: "predict_next" });
+  includes(manualPredict.title, "💡 预测下一步 · Ember"); eq(manualPredict.tagTone, "is-predict");
+  const manualComplete = hooks.buildBubbleFromFinal({ ...draftFinal, primary_action: null }, "Ember", tr, { automatic: false, mode: "verdict" });
+  eq(manualComplete.title, "这一轮达标了");
+  const h = await mounted((a, p) => a.endsWith(":analyze") && p.mode === "predict_next"
+    ? { ok: true, analysis: draftFinal, revision: 3, rounds: 1 } : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  includes(bubble(h).innerHTML, "✨ 预测下一步");
+  bubbleAction(h, "quick-predict"); await sleep();
+  const call = rpcCalls(h, "analyze").at(-1); eq(call.mode, "predict_next"); eq(call.automatic, false);
+  includes(bubble(h).innerHTML, "💡 预测下一步");
+  includes(uiSource, "正在结合项目进度预测你的下一步需求…");
+  const h2 = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 9, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: draftFinal, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  });
+  await sleep(60);
+  includes(bubble(h2).innerHTML, "💡 预测下一步");
+});
+
+test("M8 safeSendComposer fills then clicks main-shell 发送消息 once, never 停止; guards fail-closed", async () => {
+  const h = await mounted(), hooks = h.hooks, document = h.document;
+  eq(typeof hooks.safeSendComposer, "function"); eq(typeof hooks.findMainSendButton, "function");
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0, stop: 0 };
+  const stopBtn = document.createElement("button"); stopBtn.setAttribute("aria-label", "停止"); stopBtn.click = () => clicks.stop++; m.shell.appendChild(stopBtn);
+  const sendBtn = document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  eq(hooks.findMainSendButton(document), sendBtn);
+  sendBtn.disabled = true; eq(hooks.findMainSendButton(document), null);
+  sendBtn.disabled = false; sendBtn.setAttribute("disabled", ""); eq(hooks.findMainSendButton(document), null);
+  sendBtn.removeAttribute("disabled"); eq(hooks.findMainSendButton(document), sendBtn);
+  const res = await hooks.safeSendComposer("请补齐并自测", { document, editorElement: m.editorEl });
+  eq(res.sent, true); eq(res.filled, true); eq(clicks.send, 1); eq(clicks.stop, 0);
+  eq(m.calls.dispatch.length, 1); eq(m.calls.dispatch[0].text, "请补齐并自测");
+  const risky = await hooks.safeSendComposer("执行 rm -rf / 并截图", { document, editorElement: m.editorEl });
+  eq(risky.sent, false); eq(risky.filled, false); eq(risky.reason, "high_risk"); ok(risky.riskReason);
+  eq(m.calls.dispatch.length, 1); eq(clicks.send, 1);
+  sendBtn.remove(); m.view.state.doc = makeDoc("", false);
+  const noBtn = await hooks.safeSendComposer("新的草稿", { document, editorElement: m.editorEl });
+  eq(noBtn.sent, false); eq(noBtn.filled, true); eq(noBtn.reason, "send_button_unavailable");
+  eq(clicks.send, 1); eq(clicks.stop, 0);
+});
+
+test("M8 autopilot controller brakes: remote/waiting/insufficient/empty/rounds/high-risk/typing/stall/maxRounds", async () => {
+  const h = await mounted(), hooks = h.hooks;
+  eq(typeof hooks.createAutopilotController, "function"); eq(typeof hooks.deriveMicroPill, "function");
+  const m = h.mountComposer();
+  const sends = []; let escalates = 0, sentCbs = 0, timerSeq = 0;
+  const pending = new Map();
+  const ctrl = hooks.createAutopilotController({
+    document: h.document, countdownSecs: 2,
+    later: (fn) => { const id = ++timerSeq; pending.set(id, fn); return id; },
+    cancelTimer: (id) => pending.delete(id),
+    fillOptions: () => ({ document: h.document, editorElement: m.editorEl }),
+    safeSend: async (draft) => { sends.push(draft); return { sent: true, filled: true }; },
+    onSent: () => sentCbs++, onStallEscalate: () => escalates++,
+  });
+  const runTimers = () => { let guard = 0; while (pending.size && guard++ < 12) { const [id, fn] = pending.entries().next().value; pending.delete(id); fn(); } };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  let r = ctrl.evaluateAndSchedule({ ...base, isRemote: true });
+  eq(r.scheduled, false); includes(ctrl.getState().pausedReason, "仅支持本机");
+  r = ctrl.evaluateAndSchedule({ ...base, verdict: "waiting_user" });
+  eq(r.scheduled, false); includes(ctrl.getState().pausedReason, "等你回答");
+  r = ctrl.evaluateAndSchedule({ ...base, verdict: "insufficient_evidence" });
+  eq(r.scheduled, false); includes(ctrl.getState().pausedReason, "证据不足");
+  r = ctrl.evaluateAndSchedule({ ...base, draft: null });
+  eq(r.scheduled, false); includes(ctrl.getState().pausedReason, "没有可自动发送的草稿");
+  r = ctrl.evaluateAndSchedule({ ...base, rounds: 5 });
+  eq(r.scheduled, false); includes(ctrl.getState().pausedReason, "轮次");
+  r = ctrl.evaluateAndSchedule({ ...base, verdict: "complete", draft: "运行 sudo 命令" });
+  eq(r.scheduled, false); includes(ctrl.getState().pausedReason, "高风险");
+  eq(sends.length, 0); eq(escalates, 0);
+  r = ctrl.evaluateAndSchedule(base);
+  eq(r.scheduled, true); eq(ctrl.getState().active, true); eq(ctrl.getState().remainingSecs, 2);
+  m.editorEl.dispatch("keydown", { key: "a" });
+  eq(ctrl.getState().active, false); includes(ctrl.getState().pausedReason, "正在输入");
+  runTimers(); eq(sends.length, 0);
+  ctrl.reset();
+  r = ctrl.evaluateAndSchedule(base);
+  eq(r.scheduled, true);
+  runTimers(); await sleep(10);
+  deep(sends, ["请补齐并自测"]); eq(sentCbs, 1); eq(ctrl.getState().active, false);
+  r = ctrl.evaluateAndSchedule(base);
+  eq(r.scheduled, false); eq(escalates, 1); includes(ctrl.getState().pausedReason, "连续 2 轮");
+  r = ctrl.evaluateAndSchedule({ ...base, verdict: "complete" });
+  eq(r.scheduled, true); ctrl.cancel();
+  r = ctrl.evaluateAndSchedule(base);
+  eq(r.scheduled, true); eq(escalates, 1); ctrl.dispose();
+  eq(hooks.deriveMicroPill({ busyOp: "ask", verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 3, autopilotEnabled: true }).text, "⚡ 3s 自动发");
+  eq(hooks.deriveMicroPill({ busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: true }).text, "⚡ 托管监工中");
+});
+
+const m8AutopilotHarness = async (analysis) => {
+  let seq = 10;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) { await sleep(5); return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false }; }
+    if (a.endsWith(":analyze")) return { ok: true, analysis, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0, stop: 0 };
+  const stopBtn = h.document.createElement("button"); stopBtn.setAttribute("aria-label", "停止"); stopBtn.click = () => clicks.stop++; m.shell.appendChild(stopBtn);
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h);
+  return { h, m, clicks, sendBtn };
+};
+
+test("M8 UI autopilot countdown shows bar+draft then auto-sends via 发送消息 only", async () => {
+  const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  await sleep(200);
+  includes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管", "请补齐并自测");
+  eq(clicks.send, 0); eq(clicks.stop, 0);
+  await sleep(4000);
+  eq(clicks.send, 1); eq(clicks.stop, 0);
+  eq(m.calls.dispatch.at(-1).text, "请补齐并自测");
+  ok(h.toasts.some((t) => t.includes("已自动发送")));
+  excludes(bubble(h).innerHTML, "立即暂停托管");
+});
+
+test("M8 UI manual ■ 立即暂停托管 cancels countdown, keeps supervision, restores assist mode", async () => {
+  const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  await sleep(200);
+  includes(bubble(h).innerHTML, "立即暂停托管");
+  bubbleAction(h, "autopilot-stop"); await sleep(80);
+  ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === false));
+  includes(bubble(h).innerHTML, "已手动暂停托管");
+  excludes(bubble(h).innerHTML, "立即暂停托管");
+  includes(bubble(h).innerHTML, "● 监工中");
+  await sleep(3400);
+  eq(clicks.send, 0); eq(clicks.stop, 0); eq(m.calls.dispatch.length, 0);
+});
+
+// ---- M8 R2: 8 blind-review counterexamples (must be red before the fix) ----
+
+test("R2 P1-1 real ProseMirror text node (isText+isAtom+text) is not a composer atom; safeSend still sends", async () => {
+  const h = await mounted(), hooks = h.hooks, document = h.document;
+  const wrapDoc = (inner) => ({
+    isAtom: false, type: { name: "doc" },
+    content: { forEach(fn) { fn({ isAtom: false, type: { name: "paragraph" }, content: { forEach(f2) { if (inner) f2(inner, 0); } } }, 0); } },
+  });
+  const realText = { isText: true, isAtom: true, type: { name: "text" }, text: "继续补齐测试" };
+  const seen = hooks.inspectDocEmpty(wrapDoc(realText));
+  eq(seen.hasComposerAtom, false); eq(seen.text, "继续补齐测试"); eq(seen.docEmpty, false);
+  eq(hooks.inspectDocEmpty(wrapDoc({ isAtom: true, type: { name: "image" }, content: { forEach() {} } })).hasComposerAtom, true);
+  eq(hooks.inspectDocEmpty(wrapDoc({ isAtom: true, type: { name: "composer-mention" }, content: { forEach() {} } })).hasComposerAtom, true);
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = wrapDoc({ isText: true, isAtom: true, type: { name: "text" }, text: tr._text }); };
+  let clicks = 0;
+  const sendBtn = document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks++; m.shell.appendChild(sendBtn);
+  const res = await hooks.safeSendComposer("继续补齐测试", { document, editorElement: m.editorEl });
+  eq(res.sent, true, JSON.stringify(res)); eq(res.filled, true); eq(clicks, 1); eq(m.calls.dispatch.length, 1);
+});
+
+test("R2 P1-2 scope switch before route event brakes countdown: no fill, no click (unit + UI)", async () => {
+  const h = await mounted(), hooks = h.hooks;
+  const m = h.mountComposer();
+  let scopeVal = "local/t1", timerSeq = 0; const pending = new Map(); const sends = [];
+  const ctrl = hooks.createAutopilotController({
+    document: h.document, countdownSecs: 2, scopeKey: () => scopeVal,
+    later: (fn) => { const id = ++timerSeq; pending.set(id, fn); return id; }, cancelTimer: (id) => pending.delete(id),
+    fillOptions: () => ({ document: h.document, editorElement: m.editorEl }),
+    safeSend: async (draft, opts) => { sends.push({ draft, aborted: opts?.shouldAbort?.() === true }); return { sent: true, filled: true }; },
+  });
+  const runTimers = () => { let g = 0; while (pending.size && g++ < 12) { const [id, fn] = pending.entries().next().value; pending.delete(id); fn(); } };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  scopeVal = null;
+  eq(ctrl.evaluateAndSchedule(base).scheduled, false); // null scope at start: brake, never schedule
+  scopeVal = "local/t1";
+  eq(ctrl.evaluateAndSchedule(base).scheduled, true);
+  scopeVal = null; // switched away before any route event invalidated the epoch
+  runTimers(); await sleep(10);
+  eq(sends.length, 0); eq(ctrl.getState().active, false);
+  ctrl.dispose();
+  // UI: identical switch via pathname + routeKey, deliberately NOT firing route handlers.
+  const u = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  await sleep(200); includes(bubble(u.h).innerHTML, "立即暂停托管");
+  u.h.window.location.pathname = "/_t3_env_/remote-env/t2";
+  u.h.ctx.routeKey = () => "/_t3_env_/remote-env/t2"; u.h.ctx.currentThreadId = () => "t2";
+  await sleep(3400);
+  eq(u.clicks.send, 0); eq(u.clicks.stop, 0); eq(u.m.calls.dispatch.length, 0);
+});
+
+test("R2 P1-3 closing supervise during mode save must not be overwritten by the slow config:set reply", async () => {
+  const gate = deferred();
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith("config:set") && p.config?.supervision?.l2AutoSendExperimental === true) await gate.promise;
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 5, state: "idle", changed: 0, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(30);
+  bubbleAction(h, "mode-autopilot"); await sleep(30); // config:set now parked on the gate
+  bubbleAction(h, "toggle-supervise"); await sleep(30); // user explicitly closes supervision meanwhile
+  ok(rpcCalls(h, "supervise:stop").length >= 1);
+  gate.resolve(); await sleep(80);
+  eq(rpcCalls(h, "supervise:start").length, 0);
+});
+
+test("R2 P1-4 hardStop locks autopilot while the stop save is delayed; a fresh verdict cannot restart it", async () => {
+  const h0 = await mounted(), hooks = h0.hooks;
+  const m0 = h0.mountComposer();
+  const ctrl = hooks.createAutopilotController({
+    document: h0.document, countdownSecs: 2,
+    fillOptions: () => ({ document: h0.document, editorElement: m0.editorEl }),
+    safeSend: async () => ({ sent: true, filled: true }),
+  });
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  eq(typeof ctrl.hardStop, "function"); eq(typeof ctrl.clearHardStop, "function"); eq(typeof ctrl.isHardStopped, "function");
+  ctrl.hardStop("已手动暂停托管，保留监工。");
+  eq(ctrl.isHardStopped(), true); eq(ctrl.evaluateAndSchedule(base).scheduled, false);
+  eq(ctrl.evaluateAndSchedule({ ...base, l2AutoSendExperimental: true }).scheduled, false);
+  ctrl.clearHardStop(); eq(ctrl.isHardStopped(), false);
+  eq(ctrl.evaluateAndSchedule(base).scheduled, true); ctrl.cancel();
+  ctrl.hardStop("已手动暂停托管，保留监工。"); ctrl.reset(); eq(ctrl.isHardStopped(), false); ctrl.dispose();
+  // UI: stop save parked on a gate; a second automatic verdict arrives before it lands.
+  const gate = deferred(); let seqN = 10;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("config:set") && p.config?.supervision?.l2AutoSendExperimental === false) await gate.promise;
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seqN++, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h); await sleep(250);
+  includes(bubble(h).innerHTML, "立即暂停托管");
+  bubbleAction(h, "autopilot-stop"); await sleep(50);
+  click(h, "refresh"); await sleep(150); // fresh automatic verdict while config:set is still parked
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "is-autopilot");
+  eq(clicks.send, 0); eq(m.calls.dispatch.length, 0);
+  gate.resolve(); await sleep(50); h.instance.dispose();
+});
+
+test("R2 P1-5 automatic translate_question returning complete+draft under waiting_user never auto-sends", async () => {
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "waiting_user", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "你选哪个方案？", refs: [], primary_action: { draft_prompt: "按方案 B 执行" } }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer(); h.instance = await mountPlugin(h); await sleep(200);
+  const analyze = rpcCalls(h, "analyze").at(-1);
+  eq(analyze?.mode, "translate_question"); eq(analyze?.automatic, true);
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管");
+  includes(bubble(h).innerHTML, "等你回答");
+  eq(m.calls.dispatch.length, 0);
+});
+
+test("R2 P1-6 dismissing the bubble (先不管 ×) cancels the running autopilot countdown", async () => {
+  const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  await sleep(200); includes(bubble(h).innerHTML, "立即暂停托管");
+  bubbleAction(h, "dismiss"); await sleep(3400);
+  eq(clicks.send, 0); eq(clicks.stop, 0); eq(m.calls.dispatch.length, 0);
+});
+
+test("R3 P1-1 dismiss after fill cancels the pending send before the button becomes ready", { timeout: 6000 }, async (t) => {
+  const { h, m, clicks, sendBtn } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  t.after(() => h.instance.dispose());
+  sendBtn.disabled = true;
+  const filled = deferred(), dispatch = m.view.dispatch;
+  m.view.dispatch = (tr) => { dispatch(tr); filled.resolve(); };
+  await filled.promise;
+  eq(m.calls.dispatch[0].text, "请补齐并自测");
+  eq(clicks.send, 0);
+  const ready = sleep(150).then(() => { sendBtn.disabled = false; });
+  bubbleAction(h, "dismiss");
+  await ready;
+  await sleep(300);
+  eq(clicks.send, 0); eq(clicks.stop, 0);
+});
+
+test("R3 P1-2 waiting_user refresh clears countdown without filling or sending while translation is pending", async (t) => {
+  const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  const translation = deferred(), request = h.ctx.request;
+  t.after(() => { h.instance.dispose(); translation.resolve({}); });
+  includes(bubble(h).innerHTML, "后自动发送给主 AI");
+  h.ctx.request = (action, payload) => {
+    if (action === "companion:thread:state") return candidate(11, "waiting_user");
+    if (action === "companion:analyze" && payload.mode === "translate_question") return translation.promise;
+    return request(action, payload);
+  };
+  click(h, "refresh"); await sleep(50);
+  includes(bubble(h).innerHTML, "正在翻译 AI 的问题");
+  await sleep(3300);
+  eq(m.calls.dispatch.length, 0); eq(clicks.send, 0); eq(clicks.stop, 0);
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管");
+  excludes(microPill(h).textContent, "s 自动发");
+});
+
+test("R2 P1-7 split rm flags are high-risk; safeSend never clicks a button that only appears past the deadline", async () => {
+  const h = await mounted(), hooks = h.hooks, document = h.document;
+  for (const text of ["rm -r -f ./dist", "rm -f -r /tmp/x", "rm --recursive --force dir", "rm -rf dist", "rm -fr dist", "rm --no-preserve-root /"])
+    ok(hooks.detectHighRiskDraft(text), "should block: " + text);
+  for (const text of ["rm foo.tmp", "rm temp.txt", "请补齐并自测"]) eq(hooks.detectHighRiskDraft(text), null, "should allow: " + text);
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  let clicks = 0;
+  const sendBtn = document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.disabled = true; sendBtn.click = () => clicks++; m.shell.appendChild(sendBtn);
+  let t = 0;
+  const res = await hooks.safeSendComposer("请补齐并自测", {
+    document, editorElement: m.editorEl, waitMs: 400, stepMs: 150,
+    now: () => t, delay: async (ms) => { t += ms + 60; if (t >= 450) sendBtn.disabled = false; },
+  });
+  eq(res.sent, false, JSON.stringify(res)); eq(res.filled, true); eq(res.reason, "send_button_unavailable"); eq(clicks, 0);
+});
+
+test("R2 Item8 missing_items -> waiting_user -> missing_items does not count as two consecutive missing rounds", async () => {
+  const h = await mounted(), hooks = h.hooks;
+  const m = h.mountComposer();
+  let escalates = 0, timerSeq = 0; const pending = new Map();
+  const ctrl = hooks.createAutopilotController({
+    document: h.document, countdownSecs: 2,
+    later: (fn) => { const id = ++timerSeq; pending.set(id, fn); return id; }, cancelTimer: (id) => pending.delete(id),
+    fillOptions: () => ({ document: h.document, editorElement: m.editorEl }),
+    safeSend: async () => ({ sent: true, filled: true }), onStallEscalate: () => escalates++,
+  });
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  eq(ctrl.evaluateAndSchedule({ ...base, verdict: "missing_items" }).scheduled, true); ctrl.cancel();
+  eq(ctrl.evaluateAndSchedule({ ...base, verdict: "waiting_user" }).scheduled, false);
+  eq(ctrl.evaluateAndSchedule({ ...base, verdict: "missing_items" }).scheduled, true);
+  eq(escalates, 0); ctrl.dispose();
+});

@@ -73,7 +73,7 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
         return;
       }
     }
-    const maxRounds = settings?.supervision.maxRounds ?? 2;
+    const maxRounds = settings?.supervision.maxRounds ?? 5;
     if (threadState.rounds >= maxRounds) return;
     if (sync.state !== "candidate_done" && sync.state !== "waiting_user") return;
     if (!(sync.sequence > 0) || sync.sequence <= threadState.analyzedThrough) return;

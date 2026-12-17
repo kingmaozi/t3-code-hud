@@ -1,6 +1,7 @@
 import type { PluginContext, PluginInstance } from "../drawer/types";
-import { createBubbleController, type BubbleController } from "./bubble";
-import { createBubbleFlow, fillBlockLabel, type BubbleFlow } from "./bubble-flow";
+import { buildBubbleFromFinal, createBubbleController, type BubbleController } from "./bubble";
+import { createAutopilotController, detectHighRiskDraft, findMainSendButton, safeSendComposer, type AutopilotController } from "./autopilot";
+import { createBubbleFlow, deriveMicroPill, fillBlockLabel, type BubbleFlow } from "./bubble-flow";
 import { createCompanionActions } from "./companion-actions";
 import { createCompanionClient, rec, strVal, type CompanionClient } from "./companion-client";
 import { renderCompanionDrawer, type CompanionDrawerViewState } from "./drawer-panel";
@@ -8,14 +9,14 @@ import {
   createMascotAnchor, findMainComposerShell, isComposerOccludedByModal, renderClaudePixelSvg,
   resolveMascotVisualState, resolveMascotVisualStateForVerdict, selectMuseAsset, type MascotAnchorController,
 } from "./mascot-anchor";
-import { renderCompanionSettings, updateSettingsControls, type CompanionSettingsViewState } from "./settings-tab";
+import { clampMaxRounds, clampTimeoutSecs, renderCompanionSettings, updateSettingsControls, type CompanionSettingsViewState } from "./settings-tab";
 import { routeKey } from "./scope";
 import { COMPANION_CSS } from "./styles";
 import {
   buildRemoteProjectionPayload, createRemoteProjectionReader, normalizeRemoteProjectionPayload, readFiberRemoteProjection,
 } from "./remote-projection";
 import { createSupervisionController, type SupervisionController } from "./supervision";
-import { buildCompanionScope, companionErrorCode, extractRouteEnvId, isRecord, narrowMessages } from "./types";
+import { buildCompanionScope, companionErrorCode, extractRouteEnvId, isRecord, narrowMessages, narrowSettings } from "./types";
 import { evaluateFillGuards, inspectDocEmpty, safeFillComposer } from "./tiptap-fill";
 export const PLUGIN_ID = "t3-hub-companion";
 export { fillBlockLabel };
@@ -40,6 +41,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     state.errorText = ctx.errorText ? ctx.errorText(error) : String(error ?? "");
   };
   let supervision: SupervisionController | null = null;
+  let autopilot: AutopilotController | null = null;
   const readRemoteProjection = createRemoteProjectionReader(
     () => (typeof window !== "undefined" ? window.__t3HubCompanionHooks : undefined), doc);
   const client: CompanionClient = createCompanionClient(ctx, {
@@ -138,7 +140,10 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     flow?.syncMicroPill();
     flow?.repaint();
   };
+  let superviseIntentSeq = 0;
   const toggleSupervise = async (next: boolean): Promise<void> => {
+    superviseIntentSeq += 1;
+    if (!next) autopilot?.cancel();
     const atEpoch = client.epoch();
     state.busyOp = "supervise";
     try {
@@ -226,7 +231,12 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       bubble = createBubbleController({
         host: anchor.bubbleHost, tr, esc,
         onPrimary: () => { void flow?.handlePrimary(); },
-        onDismiss: () => undefined,
+        onDismiss: () => {
+          if (autopilot?.isPending()) {
+            autopilot.cancel(tr("已关闭提示，自动托管倒计时已取消。", "Dismissed — autopilot countdown cancelled."));
+            flow?.syncMicroPill();
+          }
+        },
         onToggleSkin: () => {
           void (async (): Promise<void> => {
             const atEpoch = client.epoch();
@@ -243,13 +253,26 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
         onBubbleChange: (target) => { flow?.handleQuickChange(target); },
         onBubbleSubmitInput: (target) => { flow?.submitBubbleInput(target); },
       });
+      autopilot = createAutopilotController({
+        document: doc, isDisposed, epoch: client.epoch,
+        scopeKey: () => { const b = client.scopeNow(); return b.ok && !b.remote ? scopeEventKey(b) : null; },
+        stillActive: () => Boolean(state.threadState?.supervising && state.settings?.supervision.l2AutoSendExperimental
+          && !state.threadState.muted && state.threadState.sync?.state !== "waiting_user"),
+        later: (fn, delay) => ctx.later(fn, delay), cancelTimer: (tid) => ctx.cancelTimer(tid),
+        onStateChange: () => { flow?.repaint(); },
+        onSent: ({ round, maxRounds }) => {
+          ctx.toast(tr(`已自动发送给主 AI（第 ${round}/${maxRounds} 轮）`, `Auto-sent to main AI (round ${round}/${maxRounds})`));
+          flow?.repaint();
+        },
+        onStallEscalate: () => { void flow?.runAdvisor({ automatic: true, trigger: "consecutive_missing" }); },
+      });
       flow = createBubbleFlow({
         tr, client, isDisposed, bubble: () => bubble,
         setMicroPill: (pill) => { anchor?.setMicroPill(pill); },
         toast: (msg) => ctx.toast(msg), copyText: (text) => ctx.copyText(text),
         openDrawer: () => ctx.openDrawer("companion"), openSettings: () => ctx.openSettings("companion"),
-        toggleMute, toggleSupervise, renderPanes: () => renderAll(false), syncMascot: () => syncMascot(),
-        fail, loadEvidence: (ref) => loadEvidence(ref),
+        toggleMute, toggleSupervise, superviseIntentVersion: () => superviseIntentSeq, renderPanes: () => renderAll(false), syncMascot: () => syncMascot(),
+        fail, loadEvidence: (ref) => loadEvidence(ref), autopilot,
       });
       flow.syncMicroPill();
     }
@@ -299,7 +322,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     },
   });
   ctx.registerActions(createCompanionActions({
-    ctx, state, client, loadEvidence, fillDraft, runAnalyze, runRewrite, toggleMute,
+    ctx, state, client, loadEvidence, fillDraft, runAnalyze, runRewrite, toggleMute, toggleSupervise, autopilot,
     runAdvisor: (opts) => flow?.runAdvisor(opts) ?? Promise.resolve(),
     fail, renderPanes: renderAll, syncMascot,
   }));
@@ -350,6 +373,8 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     client.cancelScope(lastScopePayload);
     supervision?.dispose();
     supervision = null;
+    autopilot?.dispose();
+    autopilot = null;
     for (const disposeListener of listenDisposers.splice(0)) {
       try { disposeListener(); } catch { /* already removed */ }
     }
@@ -388,6 +413,12 @@ export interface CompanionTestHooks {
   readonly findMainComposerShell: typeof findMainComposerShell;
   readonly isComposerOccludedByModal: typeof isComposerOccludedByModal;
   readonly createCompanionPlugin: typeof createCompanionPlugin;
+  readonly narrowSettings: typeof narrowSettings; readonly clampMaxRounds: typeof clampMaxRounds;
+  readonly clampTimeoutSecs: typeof clampTimeoutSecs; readonly deriveMicroPill: typeof deriveMicroPill; readonly buildBubbleFromFinal: typeof buildBubbleFromFinal;
+  readonly detectHighRiskDraft: typeof detectHighRiskDraft;
+  readonly findMainSendButton: typeof findMainSendButton;
+  readonly safeSendComposer: typeof safeSendComposer;
+  readonly createAutopilotController: typeof createAutopilotController;
 }
 declare global {
   interface Window {
@@ -401,6 +432,8 @@ if (typeof window !== "undefined") {
     evaluateFillGuards, inspectDocEmpty, safeFillComposer, fillBlockLabel,
     selectMuseAsset, resolveMascotVisualState, resolveMascotVisualStateForVerdict,
     renderClaudePixelSvg, findMainComposerShell, isComposerOccludedByModal, createCompanionPlugin,
+    narrowSettings, clampMaxRounds, clampTimeoutSecs, deriveMicroPill, buildBubbleFromFinal,
+    detectHighRiskDraft, findMainSendButton, safeSendComposer, createAutopilotController,
   };
   const host = window.__t3HubPluginHost;
   if (host && typeof host.register === "function") host.register(PLUGIN_ID, createCompanionPlugin);

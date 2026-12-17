@@ -58,11 +58,11 @@ export interface CompanionSettings {
 }
 
 export const DEFAULT_COMPANION_SETTINGS: CompanionSettings = {
-  backend: "muse-code", modelId: "muse-ember-1.1", effort: "max",
-  blockApiKeyFallback: true, enforceContributorOff: true, timeoutSecs: 35,
+  backend: "muse-code", modelId: "muse-ember-1.1", effort: "medium",
+  blockApiKeyFallback: true, enforceContributorOff: true, timeoutSecs: 60,
   skin: "muse-3d", livelyMotion: true, mutedThreads: [],
   redaction: { secrets: true, personal: true, kinds: {}, customWords: [], customRules: [], allowWords: [], blockKinds: [] },
-  supervision: { l2AutoSendExperimental: false, maxRounds: 2 }, advisor: DEFAULT_ADVISOR_SETTINGS,
+  supervision: { l2AutoSendExperimental: false, maxRounds: 5 }, advisor: DEFAULT_ADVISOR_SETTINGS,
 };
 
 export interface CompanionModelPreset {

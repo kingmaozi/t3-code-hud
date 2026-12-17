@@ -37,13 +37,13 @@ export interface SettingsHelpers {
 }
 
 export function clampTimeoutSecs(value: number): number {
-  if (!Number.isFinite(value)) return 35;
+  if (!Number.isFinite(value)) return 60;
   return Math.min(90, Math.max(1, Math.round(value)));
 }
 
 /** Static paired defaults mirroring the Rust builtin presets, used before models:list lands. */
 export const STATIC_BACKEND_DEFAULTS: Readonly<Record<CompanionBackend, { readonly modelId: string; readonly effort: CompanionEffort }>> = {
-  "muse-code": { modelId: "muse-ember-1.1", effort: "max" },
+  "muse-code": { modelId: "muse-ember-1.1", effort: "medium" },
   "claude-code": { modelId: "muse/muse-ember-1.1[1m]", effort: "max" },
 };
 
@@ -59,10 +59,10 @@ export function buildBackendSwitchPatch(
   return { backend, modelId: fallback.modelId, effort: fallback.effort };
 }
 
-/** Rust validate() rejects max_rounds == 0; the floor is 1. */
+/** Rust validate() rejects max_rounds == 0; valid range is 1..=20, fallback 5. */
 export function clampMaxRounds(value: number): number {
-  if (!Number.isFinite(value)) return 1;
-  return Math.max(1, Math.round(value));
+  if (!Number.isFinite(value)) return 5;
+  return Math.min(20, Math.max(1, Math.round(value)));
 }
 
 export function validateCustomRulesCount(rules: readonly CompanionCustomRule[]): boolean {
@@ -153,9 +153,9 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
     outcomeBlock +
     `</section>` +
     `<section class="t3-comp-card"><h4>${esc(tr("连续监工与实验项", "Supervision & experiments"))}</h4>` +
-    `<label class="t3-comp-field"><span>${esc(tr("最大监工轮次", "Max supervision rounds"))}</span><input class="t3-comp-input" type="number" min="1" max="10" name="companionMaxRounds" value="${esc(String(s.supervision.maxRounds))}"></label>` +
-    `<label class="t3-comp-check"><input type="checkbox" name="companionL2Experimental"${checked(s.supervision.l2AutoSendExperimental)}><span>${esc(tr("实验：允许 L2 自动发送", "Experimental: allow L2 auto-send"))}</span></label>` +
-    `<p class="t3-comp-warn-note">${esc(tr("默认关闭。开启也仅是实验开关，小助手不会替你自动发送消息——填入后仍需你确认。", "Off by default. Even when on (experimental), the companion never sends for you — filled text still needs your confirmation."))}</p>` +
+    `<label class="t3-comp-field"><span>${esc(tr("最大监工轮次", "Max supervision rounds"))}</span><input class="t3-comp-input" type="number" min="1" max="20" name="companionMaxRounds" value="${esc(String(s.supervision.maxRounds))}"></label>` +
+    `<label class="t3-comp-check"><input type="checkbox" name="companionL2Experimental"${checked(s.supervision.l2AutoSendExperimental)}><span>${esc(tr("托管模式：自动连干（3 秒倒计时可急停）", "Autopilot: auto-send (3s countdown, instant stop)"))}</span></label>` +
+    `<p class="t3-comp-warn-note">${esc(tr("默认关闭，仅本机项目会话可用。开启后自动发送前有 3 秒倒计时且可一键急停；遇高风险指令、AI 提问、证据不足、连续 2 轮遗漏、输入框不空闲、用户击键或达轮次上限均自动刹车暂停。", "Off by default; local sessions only. Auto-sending uses a 3s countdown with instant stop and brakes on high-risk commands, AI questions, insufficient evidence, 2 consecutive gaps, busy composer, user typing, or round cap."))}</p>` +
     `<p class="t3-comp-meta">${esc(tr("已静音会话数", "Muted threads"))}：${esc(String(s.mutedThreads.length))}</p>` +
     `</section>` + renderAdvisorSettings(vm, h) + `</div>`;
 }

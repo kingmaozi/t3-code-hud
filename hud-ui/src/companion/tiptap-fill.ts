@@ -94,7 +94,7 @@ export function inspectDocEmpty(doc: PmNodeLike | null | undefined): {
   let hasComposerAtom = false;
   const visit = (node: PmNodeLike): void => {
     const name = nodeTypeName(node);
-    if (node.isAtom === true || name.startsWith("composer-")) {
+    if (name.startsWith("composer-")) {
       hasComposerAtom = true;
       return;
     }
@@ -104,6 +104,10 @@ export function inspectDocEmpty(doc: PmNodeLike | null | undefined): {
     }
     if (node.isText === true && typeof node.textContent === "string") {
       text += node.textContent;
+      return;
+    }
+    if (node.isAtom === true && name !== "text") {
+      hasComposerAtom = true;
       return;
     }
     const content = node.content;

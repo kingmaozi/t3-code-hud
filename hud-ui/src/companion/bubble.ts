@@ -2,6 +2,7 @@
 // automatic completes stay silent. Every dynamic string passes ctx.esc.
 
 import type { CompanionFinal, CompanionRoute } from "./types";
+import { draftLabel } from "./bubble-ops";
 import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel } from "./bubble-render";
 
 export type { BubbleEscHelpers, BubbleMenuModel, BubbleTone, BubbleViewModel };
@@ -53,16 +54,19 @@ export function buildBubbleFromFinal(
   tr: BubbleEscHelpers["tr"],
   opts?: { readonly automatic?: boolean; readonly mode?: string },
 ): BubbleViewModel | null {
-  if (final.verdict === "complete" && opts?.automatic === true) return null;
   const draft = final.primary_action?.draft_prompt ?? null;
   const hasDraft = Boolean(draft && draft.trim());
+  if (final.verdict === "complete" && opts?.automatic === true && !hasDraft) return null;
   const isRewrite = opts?.mode === "rewrite";
+  const isPredict = opts?.mode === "predict_next" || (final.verdict === "complete" && opts?.automatic === true);
   const tone: BubbleTone = isRewrite && hasDraft ? "rewrite" : toneOf(final.verdict);
-  const title = isRewrite && hasDraft
-    ? tr("这一句说清楚了", "Said clearly now")
-    : final.verdict === "missing_items"
-      ? tr(`发现遗漏 · ${routeLabel}`, `Gaps found · ${routeLabel}`)
-      : verdictTitle(final.verdict, tr);
+  const title = isPredict
+    ? tr(`💡 预测下一步 · ${routeLabel}`, `💡 Predict next · ${routeLabel}`)
+    : isRewrite && hasDraft
+      ? tr("这一句说清楚了", "Said clearly now")
+      : final.verdict === "missing_items"
+        ? tr(`发现遗漏 · ${routeLabel}`, `Gaps found · ${routeLabel}`)
+        : verdictTitle(final.verdict, tr);
   return {
     tone,
     title,
@@ -71,12 +75,15 @@ export function buildBubbleFromFinal(
     draftPrompt: hasDraft ? draft : null,
     refs: final.refs.slice(0, 4),
     primaryLabel: hasDraft
-      ? tr("一键填入：让它补齐并自测", "Fill in: ask it to complete and self-test")
+      ? isPredict
+        ? draftLabel(draft!)
+        : tr("一键填入：让它补齐并自测", "Fill in: ask it to complete and self-test")
       : "",
     secondaryLabel: tr("先不管，这样就行", "Leave it — this is fine"),
     statusText: null,
     evidenceText: null,
     showDraftPreview: false,
+    ...(isPredict ? { tagTone: "is-predict" } : {}),
   };
 }
 
