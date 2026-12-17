@@ -1389,3 +1389,27 @@ fn director_infers_legacy_decisions() -> Test {
     }
     Ok(())
 }
+
+#[test]
+fn codex_parse_ignores_nonfatal_error_item_without_blocking() -> Test {
+    let raw = [
+        r#"{"type":"item.completed","item":{"id":"i0","type":"error","message":"skipped broken agent"}}"#,
+        r#"{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"{\"type\":\"Final\",\"verdict\":\"complete\",\"text\":\"ok\"}"}}"#,
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":5}}"#,
+    ]
+    .join("\n");
+    let out = parse_codex(&raw)?;
+    assert_eq!(
+        out.text,
+        r#"{"type":"Final","verdict":"complete","text":"ok"}"#
+    );
+    assert_eq!(out.usage.cached_tokens, 4);
+    let err_only =
+        r#"{"type":"item.completed","item":{"id":"i0","type":"error","message":"warn"}}"#;
+    assert!(matches!(parse_codex(err_only), Err(Error::Invalid)));
+    assert!(matches!(
+        parse_codex(r#"{"type":"error","message":"fatal"}"#),
+        Err(Error::Unavailable)
+    ));
+    Ok(())
+}

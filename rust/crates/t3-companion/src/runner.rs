@@ -418,7 +418,7 @@ pub fn parse_codex(raw: &str) -> Result<Output> {
                     Some("agent_message") if event == "item.completed" => {
                         answer = Some(item["text"].as_str().ok_or(Error::Invalid)?.to_owned());
                     }
-                    Some("agent_message" | "reasoning") => {}
+                    Some("agent_message" | "reasoning" | "error") => {}
                     _ => return Err(Error::Blocked),
                 }
             }
