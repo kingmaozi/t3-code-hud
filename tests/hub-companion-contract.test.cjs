@@ -97,6 +97,10 @@ test("dual skins: muse 4-state asset mapping and claude pixel SVG", async () => 
   const svg=hooks.renderClaudePixelSvg("complete",true);
   includes(svg,"#d97757","#e6896b","#b85a3d",'stroke="#18181b"'); eq(svg.match(/t3-comp-claude-foot/g)?.length,4);
   assert.doesNotMatch(svg,/https?:\/\//);
+  const vb=svg.match(/viewBox="(\d+)\s+(\d+)\s+(\d+)\s+(\d+)"/); ok(vb && Number(vb[3])>Number(vb[4]),"claude svg must be wide (w > h)");
+  excludes(svg,"#8a3f27");
+  for(const [state,text] of [["missing_items","#b45309"],["waiting_user","#7c3aed"],["running","t3-comp-think-dot"],["verifying","t3-comp-think-dot"]])
+    includes(hooks.renderClaudePixelSvg(state,true),text);
   for(const [state,text] of [["missing_items",">!</text>"],["waiting_user",">?"],["checking","t3-comp-think-dot"]])
     includes(hooks.renderClaudePixelSvg(state,true),text);
 });
@@ -984,4 +988,57 @@ test("M6R3: config:set from the previous thread cannot rearm the new thread", as
   config.resolve(); await flushRpc();
   eq(rpcCalls(h,"supervise:start").length, 0);
   check(false);
+});
+
+test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and three-row bubble layout", async () => {
+  const h = await mounted();
+  const css = cssOf(h);
+  const mascotBtnRule = css.match(/\.t3-comp-mascot-btn\{([^}]*)\}/)?.[1] ?? "";
+  includes(mascotBtnRule, "display:flex", "align-items:flex-end", "justify-content:center");
+  const claudeSvgRule = css.match(/\.t3-comp-claude-svg\{([^}]*)\}/)?.[1] ?? "";
+  includes(claudeSvgRule, "width:54px", "height:40px", "margin-bottom:12px", "overflow:visible");
+  includes(css, ".t3-comp-mascot-badge{", "background:#b45309", ".t3-comp-mascot-badge.is-ask{background:#7c3aed}");
+  const thinkDotRule = css.match(/\.t3-comp-lively \.t3-comp-think-dot\{([^}]*)\}/)?.[1] ?? "";
+  includes(thinkDotRule, "transform-box:fill-box", "transform-origin:center");
+  includes(css, "--t3-comp-link:#1d4ed8", "prefers-color-scheme:dark", "--t3-comp-link:#60a5fa");
+  const linkRule = css.match(/\.t3-comp-bubble-link\{([^}]*)\}/)?.[1] ?? "";
+  includes(linkRule, "var(--t3-comp-link,#1d4ed8)");
+  includes(css, ".t3-comp-lively.t3-comp-state-running .t3-comp-claude-eyes", ".t3-comp-lively.t3-comp-state-verifying .t3-comp-claude-eyes");
+  const formRule = css.match(/\.t3-comp-ask-form\{([^}]*)\}/)?.[1] ?? "";
+  includes(formRule, "flex-direction:column");
+  const bubbleInputRule = css.match(/\.t3-comp-bubble-input\{([^}]*)\}/)?.[1] ?? "";
+  includes(bubbleInputRule, "width:100%");
+  const askActionsRule = css.match(/\.t3-comp-ask-actions\{([^}]*)\}/)?.[1] ?? "";
+  includes(askActionsRule, "justify-content:flex-end", "gap:8px");
+  const footRule = css.match(/\.t3-comp-bubble-foot\{([^}]*)\}/)?.[1] ?? "";
+  includes(footRule, "flex-wrap:wrap", "gap:6px 12px");
+  excludes(css, ".t3-comp-ask-row", ".t3-comp-ask-btns");
+  h.mountComposer();
+  click(h, "analyze"); await sleep();
+  const mascotBtn = h.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-mascot-btn");
+  includes(mascotBtn.innerHTML, 'class="t3-comp-mascot-badge"');
+  change(h, "Skin", "claude-pixel"); await sleep();
+  includes(mascotBtn.innerHTML, "t3-comp-mascot-badge-svg", ">!</text>", "#b45309");
+  excludes(mascotBtn.innerHTML, "<span", 'class="t3-comp-mascot-badge"');
+  if (!bubbleInput(h)) { openBubble(h); await sleep(); }
+  const inp0 = bubbleInput(h); ok(inp0);
+  includes(bubble(h).innerHTML, 'class="t3-comp-ask-actions"', 'class="t3-comp-bubble-foot"', 'class="t3-comp-bubble-ask"');
+  excludes(bubble(h).innerHTML, 'class="t3-comp-ask-row"', 'class="t3-comp-ask-btns"');
+  const askFormEl = bubble(h).querySelector(".t3-comp-ask-form");
+  const askActionsEl = bubble(h).querySelector(".t3-comp-ask-actions");
+  const footEl = bubble(h).querySelector(".t3-comp-bubble-foot");
+  ok(askFormEl && askActionsEl && footEl);
+  eq(askFormEl.querySelector(".t3-comp-bubble-foot"), null);
+  eq(askActionsEl.querySelector(".t3-comp-bubble-foot"), null);
+  eq(footEl.querySelector(".t3-comp-ask-actions"), null);
+  ok(askActionsEl.querySelector('[data-bubble-action="bubble-rewrite"]') && askActionsEl.querySelector('[data-bubble-action="bubble-ask"]'));
+  ok(footEl.querySelector('[data-bubble-action="bubble-handoff"]') && footEl.querySelector('[data-bubble-action="open-drawer"]'));
+  setBubbleInput(h, "保持同一输入节点");
+  bubbleAction(h, "toggle-quick-settings"); await sleep();
+  eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "保持同一输入节点");
+  includes(uiSource, "小助手思考超时了，我没自动重试，稍后再试。");
+  const hDead = await mounted((a, p) => a.endsWith(":analyze") ? { ok: false, code: "DEADLINE_EXCEEDED", error: "raw-timeout" } : defaultRpc(a, p));
+  hDead.mountComposer(); openBubble(hDead); await sleep(); bubbleAction(hDead, "quick-check"); await sleep();
+  includes(bubble(hDead).innerHTML, "小助手思考超时了，我没自动重试，稍后再试。");
+  excludes(bubble(hDead).innerHTML, "raw-timeout");
 });

@@ -88,33 +88,29 @@ function isCheckingState(state: MascotVisualState): boolean {
 
 /** Classic pixel Claude: #d97757 body, #e6896b top light, #b85a3d base shade, 4 feet on the border. */
 export function renderClaudePixelSvg(state: MascotVisualState, lively = true): string {
-  const warn = isWarningState(state);
   const checking = isCheckingState(state);
   const complete = state === "complete";
   const eyeShift = checking ? 2 : 0;
   const badge = stateBadge(state);
+  const badgeFill = state === "waiting_user" ? "#7c3aed" : "#b45309";
   const badgeText = badge
-    ? `<g class="t3-comp-mascot-badge-svg"><circle cx="40" cy="7" r="6" fill="#dc2626"/><text x="40" y="11" text-anchor="middle" font-size="9" font-weight="700" fill="#ffffff" font-family="monospace">${badge}</text></g>`
+    ? `<g class="t3-comp-mascot-badge-svg"><rect x="46" y="1" width="13" height="13" rx="3" fill="${badgeFill}"/><text x="52.5" y="11" text-anchor="middle" font-size="10" font-weight="700" fill="#ffffff" font-family="monospace">${badge}</text></g>`
     : "";
   const glasses = complete
-    ? `<g fill="rgba(255,255,255,0.16)" stroke="#18181b" stroke-width="1.4"><rect x="17" y="17" width="8" height="7"/><rect x="26" y="17" width="8" height="7"/><path d="M25 20h1" stroke="#18181b"/></g>`
+    ? `<g fill="rgba(255,255,255,0.2)" stroke="#18181b" stroke-width="1.6"><rect x="15" y="12" width="10" height="12"/><rect x="33" y="12" width="10" height="12"/><path d="M25 17h8M10 17h5M43 17h5" stroke="#18181b"/></g>`
     : "";
-  const thinkDot = checking ? `<circle class="t3-comp-think-dot" cx="39" cy="10" r="2.6" fill="#60a5fa"/>` : "";
-  const rightArm = warn
-    ? `<rect class="t3-comp-claude-arm-r" x="34" y="6" width="5" height="12" fill="#d97757"/><rect x="34" y="6" width="5" height="3" fill="#e6896b"/>`
-    : checking
-      ? `<rect class="t3-comp-claude-arm-r" x="33" y="22" width="7" height="5" fill="#d97757"/><rect x="33" y="22" width="7" height="2" fill="#e6896b"/>`
-      : `<rect class="t3-comp-claude-arm-r" x="34" y="18" width="5" height="9" fill="#d97757"/><rect x="34" y="18" width="5" height="3" fill="#b85a3d"/>`;
+  const thinkDot = checking ? `<circle class="t3-comp-think-dot" cx="54" cy="7" r="3" fill="#60a5fa"/>` : "";
   const livelyClass = lively ? " t3-comp-lively-svg" : "";
-  return `<svg class="t3-comp-claude-svg${livelyClass}" viewBox="0 0 48 48" shape-rendering="crispEdges" aria-hidden="true" focusable="false">` +
-    `<rect x="9" y="18" width="5" height="9" fill="#d97757"/><rect x="9" y="18" width="5" height="3" fill="#e6896b"/>${rightArm}` +
-    `<rect x="14" y="10" width="20" height="22" fill="#d97757"/>` +
-    `<rect x="16" y="8" width="16" height="3" fill="#d97757"/><rect x="14" y="10" width="20" height="4" fill="#e6896b"/><rect x="16" y="8" width="16" height="2" fill="#e6896b"/>` +
-    `<rect x="14" y="28" width="20" height="4" fill="#b85a3d"/>` +
-    `<g class="t3-comp-claude-eyes" fill="#18181b"><rect x="${19 + eyeShift}" y="19" width="3" height="4"/><rect x="${26 + eyeShift}" y="19" width="3" height="4"/></g>` +
-    `<rect x="22" y="26" width="5" height="2" fill="#8a3f27"/>${glasses}${thinkDot}` +
-    `<g fill="#b85a3d"><rect class="t3-comp-claude-foot" x="15" y="32" width="4" height="6"/><rect class="t3-comp-claude-foot" x="20" y="32" width="4" height="6"/><rect class="t3-comp-claude-foot" x="25" y="32" width="4" height="6"/><rect class="t3-comp-claude-foot" x="30" y="32" width="4" height="6"/></g>` +
-    `<g fill="#8a3f27"><rect x="15" y="37" width="4" height="2"/><rect x="20" y="37" width="4" height="2"/><rect x="25" y="37" width="4" height="2"/><rect x="30" y="37" width="4" height="2"/></g>${badgeText}</svg>`;
+  return `<svg class="t3-comp-claude-svg${livelyClass}" viewBox="0 0 60 44" shape-rendering="crispEdges" aria-hidden="true" focusable="false">` +
+    `<rect x="4" y="14" width="6" height="7" fill="#d97757"/><rect x="4" y="14" width="6" height="2" fill="#e6896b"/>` +
+    `<g class="t3-comp-claude-arm-r"><rect x="48" y="14" width="6" height="7" fill="#d97757"/><rect x="48" y="14" width="6" height="2" fill="#e6896b"/></g>` +
+    `<rect x="10" y="8" width="38" height="22" fill="#d97757"/>` +
+    `<rect x="10" y="8" width="38" height="3" fill="#e6896b"/>` +
+    `<rect x="10" y="27" width="38" height="3" fill="#b85a3d"/>` +
+    `<g class="t3-comp-claude-eyes" fill="#18181b"><rect x="${18 + eyeShift}" y="14" width="4" height="8"/><rect x="${36 + eyeShift}" y="14" width="4" height="8"/></g>` +
+    `${glasses}${thinkDot}` +
+    `<g fill="#d97757"><rect class="t3-comp-claude-foot" x="13" y="30" width="4" height="8"/><rect class="t3-comp-claude-foot" x="19" y="30" width="4" height="8"/><rect class="t3-comp-claude-foot" x="35" y="30" width="4" height="8"/><rect class="t3-comp-claude-foot" x="41" y="30" width="4" height="8"/></g>` +
+    `<g fill="#b85a3d"><rect x="13" y="36" width="4" height="2"/><rect x="19" y="36" width="4" height="2"/><rect x="35" y="36" width="4" height="2"/><rect x="41" y="36" width="4" height="2"/></g>${badgeText}</svg>`;
 }
 
 // ---- anchoring ------------------------------------------------------------
@@ -312,7 +308,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     } else {
       visual = `<img class="t3-comp-avatar" src="${selectMuseAsset(state)}" alt="" draggable="false">`;
     }
-    const badgeHtml = badge
+    const badgeHtml = badge && skin !== "claude-pixel"
       ? `<span class="t3-comp-mascot-badge${state === "waiting_user" ? " is-ask" : ""}" aria-hidden="true">${badge}</span>`
       : "";
     button.innerHTML = visual + badgeHtml;

@@ -25,7 +25,7 @@ export function plainErrorText(code: string, tr: (zh: string, en: string) => str
   switch (code) {
     case "REDACTION_BLOCKED": return tr("这句里有敏感信息，我先拦下来了，换个说法再问我。", "That contains sensitive info — blocked. Please rephrase.");
     case "ADVISOR_NEEDS_INTERACTION": return tr("外援那边需要你先点一下确认，弄好后我再请它。", "The advisor needs your confirmation first.");
-    case "DEADLINE_EXCEEDED": return tr("外援超时了，我先不重复请，稍后再试。", "Advisor timed out — not retrying automatically.");
+    case "DEADLINE_EXCEEDED": return tr("小助手思考超时了，我没自动重试，稍后再试。", "Companion timed out — not retrying automatically.");
     case "COMPANION_UNAVAILABLE": return tr("小助手暂时连不上，我没发出去任何东西，稍等再试。", "Companion is unreachable — nothing was sent.");
     case "BUSY": return tr("我正在处理上一件事，等一下再试。", "Still working on the previous request.");
     case "CANCELLED": return tr("已取消。", "Cancelled.");
