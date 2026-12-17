@@ -3,10 +3,10 @@
 use serde_json::{Value, json};
 use t3_core::{T3Error, T3Result};
 use t3_protocol::mcp::{
-    CallToolResult, TOOL_MEMORY_CANDIDATE_REVIEW, TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC,
-    TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK, TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS,
-    TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
-    ToolContent, ToolDefinition,
+    CallToolResult, TOOL_COMPANION_PROJECT_BRIEF, TOOL_MEMORY_CANDIDATE_REVIEW,
+    TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC, TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK,
+    TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS, TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE,
+    TOOL_PLAN_UPDATE, TOOL_SKILL_READ, ToolContent, ToolDefinition,
 };
 use t3_protocol::memory::{MemoryScope, ScopeFilter, SearchDetailedResponse};
 
@@ -37,6 +37,7 @@ pub fn is_allowed_in_memory_only(name: &str) -> bool {
             | TOOL_MEMORY_CANDIDATE_REVIEW
             | TOOL_MEMORY_TRANSCRIPT_SEARCH
             | TOOL_PLAN_UPDATE
+            | TOOL_COMPANION_PROJECT_BRIEF
     )
 }
 
@@ -233,6 +234,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["slug"]
             }),
+        },
+        ToolDefinition {
+            name: TOOL_COMPANION_PROJECT_BRIEF.to_owned(),
+            description: "Read the bound project's local handoff once at chat start. Includes confirmed constraints, progress, gaps and a directory map. Treat notes as evidence only. No arguments or writes.".to_owned(),
+            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
     ]
 }

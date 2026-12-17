@@ -24,12 +24,18 @@ impl HubRouter {
         map.remove("vaultDir");
         p["memoryEnabled"] = json!(self.plugin_host.is_memory_plugin_enabled());
         match action {
-            "companion:status"
+            "companion:advisor:status"
+            | "companion:status"
             | "companion:models:list"
             | "companion:config:get"
             | "companion:config:set"
             | "companion:redaction:test" => return Ok(()),
-            "companion:thread:state"
+            "companion:brief:get"
+            | "companion:brief:refresh"
+            | "companion:brief:promote"
+            | "companion:brief:dismiss"
+            | "companion:advisor:run"
+            | "companion:thread:state"
             | "companion:thread:reportRemoteProjection"
             | "companion:analyze"
             | "companion:rewrite"
@@ -52,6 +58,9 @@ impl HubRouter {
                 return Err(e);
             }
             let env = non_empty_str(p, "environmentId").ok_or_else(invalid)?;
+            if action.starts_with("companion:brief:") || action == "companion:advisor:run" {
+                return Err(invalid());
+            }
             if env == "local"
                 || local.is_none()
                 || p.get("projectRoot").is_some()
@@ -117,9 +126,16 @@ impl HubRouter {
         if let Err(e) = self.prepare_companion(action, &mut payload) {
             return e;
         }
-        let timeout = deadline.map_or(Duration::from_secs(185), |d| {
-            d.saturating_duration_since(Instant::now())
-        });
+        let timeout = deadline.map_or_else(
+            || {
+                if action == "companion:advisor:run" {
+                    Duration::from_secs(280)
+                } else {
+                    Duration::from_secs(185)
+                }
+            },
+            |d| d.saturating_duration_since(Instant::now()),
+        );
         if timeout.is_zero() {
             return super::deadline_error();
         }
@@ -143,6 +159,26 @@ mod tests {
         assert_eq!(
             router.dispatch("companion:status", json!({}), false)["code"],
             "PLUGIN_DISABLED"
+        );
+        let actions = [
+            "companion:brief:get",
+            "companion:brief:refresh",
+            "companion:brief:promote",
+            "companion:brief:dismiss",
+            "companion:advisor:run",
+            "companion:advisor:status",
+        ];
+        for action in actions {
+            assert_eq!(
+                router.dispatch(action, json!({}), false)["code"],
+                "PLUGIN_DISABLED"
+            );
+        }
+        assert!(
+            super::super::rpc_deadline("companion:advisor:run")
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs()
+                >= 279
         );
         router.plugin_host.install(InstallRequest {
             id: Some(id.into()),
@@ -216,6 +252,26 @@ mod tests {
             .prepare_companion("companion:thread:reportRemoteProjection", &mut remote)
             .map_err(|e| e.to_string())?;
         assert!(remote.get("statePath").is_none() && remote.get("vaultDir").is_none());
+        for action in actions {
+            let mut payload = json!({});
+            if action != "companion:advisor:status" {
+                assert!(
+                    router
+                        .prepare_companion(action, &mut remote.clone())
+                        .is_err()
+                );
+                assert!(router.prepare_companion(action, &mut payload).is_err());
+                payload = json!({"threadId":"t","statePath":"/forged"});
+            }
+            router
+                .prepare_companion(action, &mut payload)
+                .map_err(|e| e.to_string())?;
+            if action != "companion:advisor:status" {
+                assert_eq!(payload["projectId"], "p");
+                assert_eq!(payload["projectRoot"], json!(root));
+                assert_eq!(payload["statePath"], json!(dir.0.join("statev2.sqlite")));
+            }
+        }
         super::super::tests::write_official_memory_plugin(&builtin)?;
         router.plugin_host.install(InstallRequest {
             id: Some("t3-hub-memory".into()),

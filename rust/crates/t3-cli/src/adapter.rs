@@ -30,6 +30,8 @@ const SKILL_READ_MAX_BYTES: u64 = 64 * 1024;
 /// Result of resolving a trusted T3 project identity for `t3-hub mcp`.
 #[derive(Debug, Clone)]
 pub struct McpBindingResolution {
+    /// Unique project ID from the same verified host projection as the root.
+    pub project_id: Option<String>,
     /// Verified, inode-pinned project identity (`None` when unbound).
     pub identity: Option<VerifiedProjectIdentity>,
     /// Provenance of the binding (`"cli-arg"`, `"t3-env"`, `"t3-thread"`, `"t3-workspace"`, `"t3-worktree"`).
@@ -41,14 +43,20 @@ pub struct McpBindingResolution {
 impl McpBindingResolution {
     fn unbound(reason: impl Into<String>) -> Self {
         Self {
+            project_id: None,
             identity: None,
             source: None,
             reason: reason.into(),
         }
     }
 
-    fn bound(identity: VerifiedProjectIdentity, source: &'static str) -> Self {
+    fn bound(
+        identity: VerifiedProjectIdentity,
+        source: &'static str,
+        project_id: Option<String>,
+    ) -> Self {
         Self {
+            project_id,
             identity: Some(identity),
             source: Some(source.to_owned()),
             reason: "matched".to_owned(),
@@ -306,7 +314,23 @@ fn bind_trusted_path(
     ) {
         return McpBindingResolution::unbound("invalid_context");
     }
-    McpBindingResolution::bound(identity, source)
+    let projection = resolve_t3_projection_context(
+        identity.canonical_root(),
+        home_dir,
+        t3_home,
+        None,
+        None,
+        vault_dir,
+    );
+    let project_id = projection
+        .identity
+        .filter(|p| {
+            p.canonical_root() == identity.canonical_root()
+                && p.dev() == identity.dev()
+                && p.ino() == identity.ino()
+        })
+        .and(projection.project_id);
+    McpBindingResolution::bound(identity, source, project_id)
 }
 
 fn canonical_dir_or_none(path: &Path) -> Option<PathBuf> {
@@ -633,7 +657,7 @@ fn query_t3_projection(
         let Ok(identity) = VerifiedProjectIdentity::bind(&project_root) else {
             return McpBindingResolution::unbound("invalid_context");
         };
-        return McpBindingResolution::bound(identity, "t3-thread");
+        return McpBindingResolution::bound(identity, "t3-thread", Some(thread.project_id.clone()));
     }
 
     // Case 2: Match `cwd` against registered projects and verified linked worktrees.
@@ -809,7 +833,7 @@ fn query_t3_projection(
     let Ok(identity) = VerifiedProjectIdentity::bind(&project_root) else {
         return McpBindingResolution::unbound("invalid_context");
     };
-    McpBindingResolution::bound(identity, source)
+    McpBindingResolution::bound(identity, source, project_ids.into_iter().next())
 }
 
 /// Adapter bridging [`MemoryVault`] to the object-safe [`MemoryBackend`] trait of `t3-mcp`.

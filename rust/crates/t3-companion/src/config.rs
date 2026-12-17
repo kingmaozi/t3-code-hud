@@ -52,7 +52,31 @@ impl Default for Redaction {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct AdvisorConfig {
+    pub enabled: bool,
+    pub auto_escalate: bool,
+    pub cooldown_mins: u16,
+    pub max_auto_per_thread: u8,
+    pub dirty_files_threshold: u16,
+    pub turns_hygiene_threshold: u16,
+}
+impl Default for AdvisorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_escalate: true,
+            cooldown_mins: 15,
+            max_auto_per_thread: 2,
+            dirty_files_threshold: 8,
+            turns_hygiene_threshold: 16,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default)]
+    pub advisor: AdvisorConfig,
     pub backend: Backend,
     pub model_id: String,
     pub effort: String,
@@ -68,6 +92,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            advisor: AdvisorConfig::default(),
             backend: Backend::MuseCode,
             model_id: "muse-ember-1.1".into(),
             effort: "max".into(),
@@ -154,6 +179,10 @@ impl Settings {
             "low" | "medium" | "high" | "xhigh" | "max"
         ) || !matches!(self.skin.as_str(), "muse-3d" | "claude-pixel")
             || !(1..=90).contains(&self.timeout_secs)
+            || !(1..=240).contains(&self.advisor.cooldown_mins)
+            || !(1..=10).contains(&self.advisor.max_auto_per_thread)
+            || !(1..=200).contains(&self.advisor.dirty_files_threshold)
+            || !(4..=200).contains(&self.advisor.turns_hygiene_threshold)
             || self.supervision.max_rounds == 0
             || !builtin_model_presets()
                 .iter()

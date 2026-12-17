@@ -106,7 +106,7 @@ impl<'a> Workspace<'a> {
             sibling_threads: self.siblings().unwrap_or_default().len(),
         }
     }
-    pub fn context(&self) -> Result<WorkspaceContext> {
+    fn tree(&self) -> Result<Vec<String>> {
         let mut tree = Vec::new();
         for entry in list(&self.guard, "", 80)? {
             if tree.len() == 80 {
@@ -122,6 +122,35 @@ impl<'a> Workspace<'a> {
                 tree.push(entry);
             }
         }
+        Ok(tree)
+    }
+    pub(crate) fn brief_snapshot(&self) -> Result<crate::brief::BriefWorkspaceSnapshot> {
+        let mut git = git_status(&self.guard).unwrap_or_default();
+        git.read_log(&self.guard);
+        let plan = self.plan();
+        Ok(crate::brief::BriefWorkspaceSnapshot {
+            branch: git.snapshot.branch,
+            head_short: git.snapshot.head_short,
+            dirty_files: git.dirty,
+            recent_commits: git.snapshot.recent_commits,
+            tree: self.tree()?,
+            plan_completed: plan.as_ref().map_or(0, |p| p.completed),
+            plan_total: plan.as_ref().map_or(0, |p| p.total),
+            plan_steps: plan
+                .as_ref()
+                .map(|p| {
+                    p.steps
+                        .iter()
+                        .map(|s| format!("[{}] {}", s.status, s.text))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            plan_title: plan.map(|p| p.title),
+            sibling_threads: self.siblings().unwrap_or_default().len(),
+        })
+    }
+    pub fn context(&self) -> Result<WorkspaceContext> {
+        let tree = self.tree()?;
         let mut auto_diffs = Map::new();
         let git = git_status(&self.guard).map(|g| g.details(&self.guard, &mut auto_diffs));
         Ok(WorkspaceContext {
@@ -603,7 +632,7 @@ fn git_status(guard: &SafePathGuard) -> Option<GitStatus> {
     Some(git)
 }
 impl GitStatus {
-    fn details(mut self, root: &SafePathGuard, diffs: &mut Map<String, Value>) -> GitSnapshot {
+    fn read_log(&mut self, root: &SafePathGuard) {
         let head = self.snapshot.head_short.is_some();
         if head
             && let Some(log) = run_git(
@@ -624,6 +653,10 @@ impl GitStatus {
             self.snapshot.recent_commits =
                 log.lines().take(8).map(|s| clip(s, 512).into()).collect();
         }
+    }
+    fn details(mut self, root: &SafePathGuard, diffs: &mut Map<String, Value>) -> GitSnapshot {
+        self.read_log(root);
+        let head = self.snapshot.head_short.is_some();
         if self.tracked.is_empty() {
             return self.snapshot;
         }

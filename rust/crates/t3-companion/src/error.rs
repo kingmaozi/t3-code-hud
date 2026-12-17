@@ -14,6 +14,10 @@ pub enum Error {
     Integrity,
     #[error("invalid redaction rule")]
     Rule,
+    #[error("advisor needs user interaction")]
+    AdvisorNeedsInteraction,
+    #[error("deadline exceeded")]
+    Deadline,
     #[error("source unavailable")]
     Unavailable,
     #[error("sqlite operation failed")]

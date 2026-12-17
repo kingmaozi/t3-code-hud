@@ -1,4 +1,4 @@
-# t3-companion · M5 接口
+# t3-companion · M7 接口
 
 从 crate 根导入类型。下文的 `Result<T>` 是 `std::result::Result<T, t3_companion::Error>`，`Path` 来自 `std::path`，`Value` 来自 `serde_json`。生命周期观察器位于 `t3_companion::sync::Lifecycle`。
 
@@ -97,7 +97,7 @@ pub fn config(self) -> CompanionModelConfig
 
 ## M2 网关契约（供 M3）
 
-前端调用 `hubCall(action, payload)`，直接取结果对象。每个下表成功结果另有 `ok:true`。错误为 `{ok:false,code?:string,error?:string,pluginId?:string}`，其中主机项目解析失败可能只有 `error`。模型证据不足是成功响应，由 `analysis.verdict` 判断。插件 ID 为 `t3-hub-companion`，通过现有 `hubPlugins:install {id}` 和 `hubPlugins:setEnabled {id,enabled}` 管理。未安装或禁用时全部 18 个接口返回 `PLUGIN_DISABLED`，状态表损坏返回 `PLUGIN_STATE_CORRUPT`。
+前端调用 `hubCall(action, payload)`，直接取结果对象。每个下表成功结果另有 `ok:true`。错误为 `{ok:false,code?:string,error?:string,pluginId?:string}`，其中主机项目解析失败可能只有 `error`。模型证据不足是成功响应，由 `analysis.verdict` 判断。插件 ID 为 `t3-hub-companion`，通过现有 `hubPlugins:install {id}` 和 `hubPlugins:setEnabled {id,enabled}` 管理。未安装或禁用时全部接口返回 `PLUGIN_DISABLED`，状态表损坏返回 `PLUGIN_STATE_CORRUPT`。
 
 **作用域 S** 为本地 `{threadId:string,environmentId?:string,projectId?:string,projectRoot?:string,worktreeId?:string,projectSlug?:string}`。环境 ID 提供时用实际 Connect ID。网关核对本机投影和工作树，重写内部身份、SQLite 和 Vault 路径。远端 S 必须给 `{environmentId,projectId,worktreeId,threadId}` 四个非空字符串，不传本地路径，先上报投影。远端永远不读本机消息、Git 或 Memory。所有客户端提供的 `memoryEnabled` 都由主进程覆盖。表中 S + 对象表示合并到同一层。
 
@@ -106,10 +106,10 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:status` | `{}` | `{pid,backend,modelId,route,memoryEnabled}` |
 | `companion:models:list` | `{}` | `{models:[{backend,modelId,effort,default:boolean}]}`，8 个预设 |
 | `companion:config:get` | `{}` | `{config:Settings}` |
-| `companion:config:set` | `{config:Partial<Settings>}` | `{config:Settings}`，redaction 和 supervision 按字段合并，数组整体替换，切换底座同时传对应 modelId |
+| `companion:config:set` | `{config:Partial<Settings>}` | `{config:Settings}`，redaction、supervision 和 advisor 按字段合并，数组整体替换，切换底座同时传对应 modelId |
 | `companion:redaction:test` | `{text:string}` | `{outcome:{Masked:{text,kinds:string[]}}}` 或 `{outcome:{Blocked:{kinds:string[]}}}`，独立临时会话 |
 | `companion:probe` | S | `{elapsedMs,usage,route}`，一次固定合成请求，仅用户明确试跑时调用 |
-| `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted,workspaceSummary}`，sync.sequence 是已提交的同步序号，analyzedThrough 是当前队列最近一次有效 verdict 的序号，初始为 0 |
+| `companion:thread:state` | S | `{sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted,workspaceSummary,advisorHint}`，sync.sequence 是已提交的同步序号，analyzedThrough 是当前队列最近一次有效 verdict 的序号，初始为 0 |
 | `companion:thread:reportRemoteProjection` | S + `{projection:{threadId,sequence,messages,full?,waitingUser?,interrupted?,running?,activeSubagent?}}` | 同 thread:state，消息及删除语义见 M1 |
 | `companion:analyze` | S + `{mode?:"verdict"\|"translate_question"\|"rewrite_prompt"\|"ask",text?:string,history?:Array<{role:"user"\|"assistant",text:string}>,diffs?:Record<string,string>,automatic?:boolean}` | `{analysis:Final,revision,rounds}`，默认 verdict；ask 必填非空 text、不推进 analyzedThrough、远端无投影允许纯文字；history 可选，最多取尾部 6 条（脱敏后单条按 1024 字节截断） |
 | `companion:rewrite` | S + `{text:string,diffs?:Record<string,string>,automatic?:boolean}` | 同 analyze，强制 rewrite_prompt，空输入拒绝 |
@@ -130,7 +130,8 @@ pub fn config(self) -> CompanionModelConfig
   "blockApiKeyFallback":true,"enforceContributorOff":true,"timeoutSecs":35,
   "skin":"muse-3d","livelyMotion":true,"mutedThreads":[],
   "redaction":{"secrets":true,"personal":true,"kinds":{},"customWords":[],"customRules":[],"allowWords":[],"blockKinds":[]},
-  "supervision":{"l2AutoSendExperimental":false,"maxRounds":2}
+  "supervision":{"l2AutoSendExperimental":false,"maxRounds":2},
+  "advisor":{"enabled":true,"autoEscalate":true,"cooldownMins":15,"maxAutoPerThread":2,"dirtyFilesThreshold":8,"turnsHygieneThreshold":16}
 }
 ```
 
@@ -167,3 +168,31 @@ pub fn config(self) -> CompanionModelConfig
 | `{op:"list_project_dir",path?}` | 仅本机，省略或传空串列根目录。按字典序返回最多 60 个项目相对路径，目录带尾斜杠，传参时去掉尾斜杠 |
 
 文件与目录路径按段校验，拒绝绝对路径、穿越、符号链接、敏感文件和构建目录。非法回读安全降级为 insufficient_evidence。回读按请求顺序返回 `{data:string,truncated:boolean}`，单段序列化不超过 4096 字节，整个数组不超过 12288 字节。
+
+### M7 项目交接与 Gemini.app 外援
+
+以下六项沿用 Companion 插件开关。带 S 的操作只接受已验证的本地作用域，远端在打开小人数据库、读取工作区或调用 CLI 前返回 `INVALID_PARAMS`。
+
+| action | payload | 成功结果（省略 ok） |
+| --- | --- | --- |
+| `companion:brief:get` | S | `{brief,markdown}`，缺文件返回空交接本，不建目录 |
+| `companion:brief:refresh` | S | `{brief,markdown}`，采集真实快照，同步本线程已确认台账，保留其他会话与手写规则 |
+| `companion:brief:promote` | S + `{claimId}` 或 `{text,kind?,polarity?}` | `{brief,markdown}`，台账项须来自本线程人类原话。手写默认 goal、require，prohibition 默认 forbid |
+| `companion:brief:dismiss` | S + `{id}` | `{brief,markdown}`，移除交接本规则或漏项。不会修改台账，后续刷新会重新同步仍已确认的条目 |
+| `companion:advisor:status` | `{}` | `{available,enabled,autoEscalate,reason}`，分别报告 CLI 可用性与本地设置 |
+| `companion:advisor:run` | S + `{question?,trigger?,automatic?:boolean}` | `{advice,brief,markdown}`，默认手动，成功才保存诊断。相同 S 的 `companion:cancel` 可中止进程 |
+
+交接本写入 `<hub_dir>/companion/<key>/PROJECT_BRIEF.json`。key 是 UTF-8 紧凑 JSON 数组 `["local",projectId]` 的 SHA-256 十六进制值。通过 SafePathGuard 原子替换，权限 0600。小人不写项目目录、Git 或正式 Memory。写入前逐字段经当前 SessionVault 脱敏，外发前再次检查整段提示，阻断返回 `REDACTION_BLOCKED`。
+
+- `brief` 包含 `schemaVersion:1`、`updatedAtMs`、`confirmedRules`（最多 40，禁止项优先）、`openGaps`（最多 20，来自已确认的 gap 和 open_question）、`advisorNotes`（最新 3 条，摘要最多 1500 字符）和可空的 `workspaceSnapshot`。快照在 workspaceSummary 基础上添加 recentCommits、tree 和 planSteps。中文 Markdown 最多 6 KiB。
+- `advice` 包含 `summary,driftDetected,memoryHygieneNeeded,nextSuggestion,draftPrompt`，后两项可空。建议和草稿只供展示，不触发写库或发送消息。
+- `thread:state.advisorHint` 为 `{available,triggerReason,cooldownRemainingSecs,autoRunsUsed,maxAutoPerThread}`，远端为 null。宿主收到非空 triggerReason 后，以 `automatic:true` 和该 trigger 调用 run。状态查询仅探测可用性，不执行模型请求。服务重新判定条件，拒绝伪造或过期触发。
+- 自动触发要求监督中、enabled、autoEscalate、未静音。按顺序判定连续两次 verdict 为 missing_items 或 insufficient_evidence（`consecutive_missing`）、改动文件达阈值且计划未完成（`large_diff_drift`）、已完成的人类发言达到新整数倍（`memory_hygiene_due`）。其他 verdict 清空连续次数。自动调用在启动前占用项目冷却和线程次数，失败或取消也计次，计数仅保留在当前 companiond 进程。手动调用仍须 enabled，可跳过自动条件。
+- 旧设置自动补默认值。cooldownMins 为 1–240，maxAutoPerThread 为 1–10，dirtyFilesThreshold 为 1–200，turnsHygieneThreshold 为 4–200。
+- 唯一外援程序为 `~/.t3/bin/t3-gemini-review`，隔离测试可用绝对路径环境变量 `T3_GEMINI_REVIEW_BIN`。status 最多 2 秒，advise 使用 `--cwd <已核验项目根> --mode plan --brief <脱敏提示>`，最多 240 秒。网关 280 秒，桌面桥接 300 秒。退出 11、3、4 分别映射为 `REDACTION_BLOCKED`、`ADVISOR_NEEDS_INTERACTION`、`DEADLINE_EXCEEDED`，其他非零退出返回 `COMPANION_UNAVAILABLE`。
+
+#### t3_hub 只读 MCP
+
+新会话可调用一次 `companion_project_brief({})`，包括 `--memory-only` 模式。所有参数（含 projectRoot、path、projectId）均拒绝。工具只验证进程已绑定的 ProjectBinding，使用启动时从相同项目投影核验的唯一 ID，不读写正式 Memory，不启动外援，不刷新或创建交接本。
+
+返回 `{ok:true,available,projectId,markdown,brief}`。未绑定或绑定失效返回 `{ok:false,error:"project_not_bound"}`。缺文件或已绑定路径没有唯一投影 ID 时，available 为 false、markdown 为空、brief 为 null。损坏或符号链接文件返回 `brief_unavailable`。

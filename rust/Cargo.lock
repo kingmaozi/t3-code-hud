@@ -702,6 +702,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "t3-companion",
  "t3-core",
  "t3-protocol",
  "toml_edit",

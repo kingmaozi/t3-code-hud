@@ -20,6 +20,34 @@ use t3_protocol::memory::{
 };
 
 impl McpServer {
+    pub(super) fn call_project_brief(&self) -> CallToolResult {
+        use t3_companion::brief::{project_brief_key, read_brief, render_brief_markdown};
+        let Some(identity) = self
+            .identity
+            .as_ref()
+            .filter(|id| id.verify_unchanged().is_ok())
+        else {
+            return json_error_result(&json!({"ok":false,"error":"project_not_bound"}));
+        };
+        // ProjectBinding pins paths, while T3 assigns the opaque project ID.
+        // Neither a slug nor a path hash can stand in for that projection ID.
+        let unavailable = || {
+            json_text_result(
+                &json!({"ok":true,"available":false,"projectId":self.project_id,"markdown":"","brief":null}),
+            )
+        };
+        let (Some(hub), Some(id)) = (&self.hub_dir, &self.project_id) else {
+            return unavailable();
+        };
+        match project_brief_key(id).and_then(|key| read_brief(hub, &key)) {
+            Ok(Some(brief)) if identity.verify_unchanged().is_ok() => json_text_result(
+                &json!({"ok":true,"available":true,"projectId":id,"markdown":render_brief_markdown(&brief,None),"brief":brief}),
+            ),
+            Ok(None) => unavailable(),
+            _ => json_error_result(&json!({"ok":false,"error":"brief_unavailable"})),
+        }
+    }
+
     fn resolve_bound_identity(&self, args: &Value) -> T3Result<&VerifiedProjectIdentity> {
         let Some(identity) = &self.identity else {
             return Err(T3Error::InvalidProjectScope(format!(

@@ -306,3 +306,37 @@ fn mcp_candidate_to_spec_and_session_map_roundtrip() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn companion_handoff_roundtrips_via_registered_projection_id() -> Result<()> {
+    let box_dir = Sandbox::new()?;
+    let root = box_dir.0.join("project");
+    let userdata = box_dir.0.join(".t3/userdata");
+    fs::create_dir_all(&userdata)?;
+    let db = Connection::open(userdata.join("statev2.sqlite"))?;
+    db.execute_batch("CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,project_id TEXT,payload_json TEXT,deleted_at TEXT) STRICT;")?;
+    db.execute(
+        "INSERT INTO projection_projects VALUES('proj-opaque',?1,NULL)",
+        [root.to_string_lossy().as_ref()],
+    )?;
+    let service = t3_companion::server::Service::new(
+        &box_dir.0,
+        std::sync::Arc::new(t3_companion::runner::CliRunner),
+    )?;
+    let promoted=service.dispatch("companion:brief:promote",&json!({"environmentId":"local","projectId":"proj-opaque","worktreeId":"w","threadId":"t","text":"交接验收"}));
+    assert_eq!(promoted["ok"], true);
+    let read = box_dir.mcp(&root, "companion_project_brief", json!({}))?;
+    assert_eq!(read["projectId"], "proj-opaque", "{read}");
+    assert_eq!(read["brief"], promoted["brief"]);
+    assert_eq!(read["markdown"], promoted["markdown"]);
+    db.execute(
+        "INSERT INTO projection_projects VALUES('conflict',?1,NULL)",
+        [root.to_string_lossy().as_ref()],
+    )?;
+    let ambiguous = box_dir.mcp(&root, "companion_project_brief", json!({}))?;
+    assert_eq!(ambiguous["available"], false);
+    assert!(ambiguous["brief"].is_null());
+    assert!(!box_dir.0.join("memory").exists());
+    Ok(())
+}

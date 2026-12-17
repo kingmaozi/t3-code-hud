@@ -198,18 +198,45 @@ fn run_child(
     drop(input);
     let input = fs::File::open(&path)?;
     fs::remove_file(path)?;
+    cmd.current_dir(dir.0.join("work")).stdin(input);
+    let (status, bytes) = capture(
+        &mut cmd,
+        Duration::from_secs(s.timeout_secs.min(90)),
+        cancel,
+        2_097_152,
+    )?;
+    if !status.success() {
+        return Err(Error::Unavailable);
+    }
+    String::from_utf8(bytes).map_err(|_| Error::Invalid)
+}
+
+// Drain both pipes concurrently. Retain only bounded stdout, never log stderr.
+pub(crate) fn capture(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    limit: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Unavailable);
+    }
+    let end = Instant::now() + timeout;
     let mut child = cmd
         .process_group(0)
-        .current_dir(dir.0.join("work"))
-        .stdin(input)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()?;
-    let end = Instant::now() + Duration::from_secs(s.timeout_secs.min(90));
-    let stdout = child.stdout.take().ok_or(Error::Unavailable)?;
+    let mut stdout = child.stdout.take().ok_or(Error::Unavailable)?;
+    let mut stderr = child.stderr.take().ok_or(Error::Unavailable)?;
+    let drain = thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
     let reader = thread::spawn(move || {
         let mut bytes = vec![];
-        stdout.take(2_097_153).read_to_end(&mut bytes)?;
+        stdout
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        std::io::copy(&mut stdout, &mut std::io::sink())?;
         Ok::<_, std::io::Error>(bytes)
     });
     loop {
@@ -219,16 +246,22 @@ fn run_child(
                 libc::kill(-(child.id() as i32), libc::SIGKILL);
             }
             let _ = child.wait();
-            return Err(Error::Unavailable);
+            return Err(if cancel.load(Ordering::Acquire) {
+                Error::Unavailable
+            } else {
+                Error::Deadline
+            });
         }
-        if reader.is_finished()
+        if drain.is_finished()
+            && reader.is_finished()
             && let Some(status) = child.try_wait()?
         {
             let bytes = reader.join().map_err(|_| Error::Unavailable)??;
-            if !status.success() || bytes.len() > 2_097_152 {
+            drain.join().map_err(|_| Error::Unavailable)??;
+            if status.success() && bytes.len() > limit {
                 return Err(Error::Unavailable);
             }
-            return String::from_utf8(bytes).map_err(|_| Error::Invalid);
+            return Ok((status, bytes));
         }
         thread::sleep(Duration::from_millis(15));
     }

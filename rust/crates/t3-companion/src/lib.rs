@@ -14,6 +14,8 @@ pub use redact::{
 pub use store::Store;
 pub use sync::SyncReport;
 pub use types::*;
+pub mod advisor;
+pub mod brief;
 pub mod config;
 pub mod protocol;
 pub mod runner;

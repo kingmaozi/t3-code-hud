@@ -478,7 +478,7 @@ fn memory_only_mode_filters_tools_list_and_fails_closed_on_disallowed_calls()
         .with_memory_only(true);
     assert!(server.is_memory_only());
 
-    // tools/list exposes only the 9 memory tools + plan_update (skill_read hidden)
+    // tools/list exposes only the 9 memory tools + plan_update + read-only brief (skill_read hidden)
     let list_resp = server.handle_request(&JsonRpcRequest {
         jsonrpc: JSONRPC_VERSION.to_owned(),
         id: JsonRpcId::Number(1),
@@ -501,6 +501,7 @@ fn memory_only_mode_filters_tools_list_and_fails_closed_on_disallowed_calls()
             "memory_candidate_review",
             "memory_transcript_search",
             TOOL_PLAN_UPDATE,
+            TOOL_COMPANION_PROJECT_BRIEF,
         ]
     );
     assert!(!names.contains(&TOOL_SKILL_READ));
@@ -666,5 +667,72 @@ fn transcript_search_default_disabled_and_strips_secrets_thinking_system()
             Some(true)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn companion_brief_uses_only_pinned_projection_and_never_creates_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    use t3_companion::brief::{BriefRule, ProjectBrief, project_brief_key, save_brief};
+    use t3_companion::{Kind, Polarity};
+    let hub = TempDir::new("handoff-hub")?;
+    let project = TempDir::new("handoff-project")?;
+    let call = |s: &mut McpServer| -> Result<Value, Box<dyn std::error::Error>> {
+        let response = s.handle_request(&call_tool_req(1, TOOL_COMPANION_PROJECT_BRIEF, json!({})));
+        let result = decode_tool_result(&response)?;
+        let ToolContent::Text { text } = result.content.first().ok_or("empty")?;
+        Ok(serde_json::from_str(text)?)
+    };
+    let mut unbound = McpServer::new(None, Box::new(MockBackend::default()));
+    assert_eq!(call(&mut unbound)?["error"], "project_not_bound");
+    let mut server = McpServer::new(
+        Some(VerifiedProjectIdentity::bind(&project.0)?),
+        Box::new(MockBackend::default()),
+    )
+    .with_hub_dir(&hub.0)
+    .with_projection_project_id(Some("p1".into()))
+    .with_memory_only(true);
+    assert_eq!(call(&mut server)?["available"], false);
+    assert!(!hub.0.join("companion").exists());
+    for field in ["projectRoot", "path", "projectId"] {
+        let res = server.handle_request(&call_tool_req(
+            2,
+            TOOL_COMPANION_PROJECT_BRIEF,
+            json!({(field):"other"}),
+        ));
+        assert_eq!(
+            res.error.ok_or("accepted override")?.code,
+            ERR_INVALID_PARAMS
+        );
+    }
+    let brief = ProjectBrief {
+        confirmed_rules: vec![BriefRule {
+            id: "a".into(),
+            kind: Kind::Goal,
+            polarity: Polarity::Require,
+            text: "本项目计划".into(),
+            source_thread_id: "t".into(),
+            promoted_at_ms: 1,
+        }],
+        ..Default::default()
+    };
+    save_brief(&hub.0, &project_brief_key("other")?, &brief)?;
+    assert_eq!(call(&mut server)?["available"], false);
+    let key = project_brief_key("p1")?;
+    save_brief(&hub.0, &key, &brief)?;
+    let file = hub.0.join("companion").join(key).join("PROJECT_BRIEF.json");
+    let before = fs::metadata(&file)?.modified()?;
+    let got = call(&mut server)?;
+    assert_eq!(got["projectId"], "p1");
+    assert_eq!(got["available"], true);
+    assert!(
+        got["markdown"]
+            .as_str()
+            .is_some_and(|s| s.contains("本项目计划"))
+    );
+    assert_eq!(fs::metadata(&file)?.modified()?, before);
+    fs::rename(&file, hub.0.join("other.json"))?;
+    std::os::unix::fs::symlink(hub.0.join("other.json"), &file)?;
+    assert_eq!(call(&mut server)?["ok"], false);
     Ok(())
 }

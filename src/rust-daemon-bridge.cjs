@@ -14,7 +14,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_CHUNKS = 32;
 const SIGKILL_GRACE_MS = 2_500;
-const HUB_RPC_LONG_ACTION_TIMEOUT_MS = Object.freeze(Object.assign(Object.create(null), { "hub:update:apply": 180_000, "companion:analyze": 195_000, "companion:rewrite": 195_000, "companion:probe": 120_000 })); // long-RPC floors, issue #44
+const HUB_RPC_LONG_ACTION_TIMEOUT_MS = Object.freeze(Object.assign(Object.create(null), { "hub:update:apply": 180_000, "companion:analyze": 195_000, "companion:advisor:run": 300_000, "companion:rewrite": 195_000, "companion:probe": 120_000 })); // long-RPC floors, issue #44
 function parsePositiveMs(v) { if (v == null || typeof v === "boolean" || v === "") return null; const n = Number(v); return Number.isFinite(n) && n > 0 ? n : null; }
 function resolveHubRpcTimeoutMs(action, baseTimeoutMs, explicitTimeoutMs) {
   const explicit = parsePositiveMs(explicitTimeoutMs), base = parsePositiveMs(baseTimeoutMs) ?? DEFAULT_REQUEST_TIMEOUT_MS, lift = typeof action === "string" ? HUB_RPC_LONG_ACTION_TIMEOUT_MS[action] : undefined;

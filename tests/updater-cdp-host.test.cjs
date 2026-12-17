@@ -326,6 +326,7 @@ test("resolveHubRpcTimeoutMs and createRustDaemonBridge enforce explicit, lifted
   assert.equal(resolveHubRpcTimeoutMs("daemon:status", 30_000), 30_000);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply"), 180_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:analyze"), 195_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:advisor:run"), 300_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:rewrite"), 195_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:probe"), 120_000);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply", 240_000), 240_000);

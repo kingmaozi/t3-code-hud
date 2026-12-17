@@ -20,7 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 use t3_core::SafePathGuard;
+mod handoff;
 mod socket;
+use handoff::{Handoff, ProjectState};
 use socket::{admit_peer, current_euid};
 pub use socket::{bind, socket_dir};
 
@@ -84,9 +86,19 @@ pub struct Service {
     config: Mutex<Settings>,
     runner: Arc<dyn CompanionRunner>,
     queues: Mutex<HashMap<ScopeKey, Arc<Queue>>>,
+    advisor: Arc<dyn advisor::AdvisorRunner>,
+    projects: Mutex<HashMap<String, Arc<Mutex<ProjectState>>>>,
+    advisor_status: Mutex<Option<(Instant, bool)>>,
 }
 impl Service {
     pub fn new(hub: &Path, runner: Arc<dyn CompanionRunner>) -> Result<Self> {
+        Self::with_advisor(hub, runner, Arc::new(advisor::GeminiCliAdvisor::default()))
+    }
+    pub fn with_advisor(
+        hub: &Path,
+        runner: Arc<dyn CompanionRunner>,
+        advisor: Arc<dyn advisor::AdvisorRunner>,
+    ) -> Result<Self> {
         let config = Settings::load(hub)?;
         if config.backend == config::Backend::ClaudeCode {
             let _ = route(&config);
@@ -95,6 +107,9 @@ impl Service {
             hub: hub.into(),
             config: Mutex::new(config),
             runner,
+            advisor,
+            projects: Mutex::default(),
+            advisor_status: Mutex::default(),
             queues: Mutex::default(),
         })
     }
@@ -115,13 +130,22 @@ impl Service {
                 v
             }
             Err(e) => {
-                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
+                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::AdvisorNeedsInteraction=>"ADVISOR_NEEDS_INTERACTION",Error::Deadline=>"DEADLINE_EXCEEDED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
             }
         }
     }
     fn handle(&self, action: &str, p: &Value) -> Result<Value> {
         let mut settings = lock(&self.config)?;
         match action {
+            "companion:advisor:status" => {
+                let cfg = settings.advisor.clone();
+                drop(settings);
+                let status = self.advisor.status();
+                *lock(&self.advisor_status)? = Some((Instant::now(), status.available));
+                return Ok(
+                    json!({"available":status.available,"enabled":cfg.enabled,"autoEscalate":cfg.auto_escalate,"reason":status.reason}),
+                );
+            }
             "companion:models:list" => return Ok(json!({"models":builtin_model_presets()})),
             "companion:status" => {
                 return Ok(
@@ -132,7 +156,7 @@ impl Service {
             "companion:config:set" => {
                 let mut merged = serde_json::to_value(&*settings)?;
                 for (key, value) in p["config"].as_object().ok_or(Error::Invalid)? {
-                    if matches!(key.as_str(), "redaction" | "supervision") {
+                    if matches!(key.as_str(), "redaction" | "supervision" | "advisor") {
                         for (field, v) in value.as_object().ok_or(Error::Invalid)? {
                             merged[key][field] = v.clone();
                         }
@@ -159,6 +183,11 @@ impl Service {
             string(p, "worktreeId")?,
             string(p, "threadId")?,
         )?;
+        if scope.environment_id != "local"
+            && (action.starts_with("companion:brief:") || action == "companion:advisor:run")
+        {
+            return Err(Error::Invalid);
+        }
         let queue = {
             let mut queues = lock(&self.queues)?;
             if queues.len() >= 64 && !queues.contains_key(&scope) {
@@ -219,14 +248,15 @@ impl Service {
             );
         }
         let local = scope.environment_id == "local";
+        if action == "companion:brief:get" {
+            let key = brief::project_brief_key(&scope.project_id)?;
+            return Ok(handoff::result(&brief::load_brief(&self.hub, &key)?));
+        }
         if !local && state.store.is_none() {
             state.store = Some(Store::in_memory(cfg.policy()?)?);
         }
         if state.store.is_none() {
-            let key = t3_core::sha256_hex(&serde_json::to_vec(&(
-                &scope.environment_id,
-                &scope.project_id,
-            ))?);
+            let key = brief::project_brief_key(&scope.project_id)?;
             let dir =
                 SafePathGuard::open_or_create_dir_no_follow(&self.hub.join("companion").join(key))?;
             state.store = Some(Store::open(
@@ -268,13 +298,39 @@ impl Service {
                 Path::new(p["statePath"].as_str()?),
             )
         };
+        if action.starts_with("companion:brief:") || action == "companion:advisor:run" {
+            let mut handoff = Handoff {
+                service: self,
+                scope,
+                cfg,
+                db,
+                supervising: state.supervising,
+                cancel,
+            };
+            return handoff.dispatch(action, p, workspace());
+        }
         match action {
             "companion:thread:state" | "companion:thread:reportRemoteProjection" => {
-                let summary = workspace()
-                    .map(|ws| workspace::clean_value(db.session(scope)?, ws.summary()))
+                let raw = workspace().map(|ws| ws.summary());
+                let summary = raw
+                    .as_ref()
+                    .map(|s| workspace::clean_value(db.session(scope)?, s))
                     .transpose()?;
+                let hint = if local {
+                    Handoff {
+                        service: self,
+                        scope,
+                        cfg,
+                        db,
+                        supervising: state.supervising,
+                        cancel,
+                    }
+                    .hint(raw.as_ref())?
+                } else {
+                    Value::Null
+                };
                 Ok(
-                    json!({"workspaceSummary":summary,"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
             "companion:ledger:list" => {
@@ -393,6 +449,9 @@ impl Service {
                 if automatic {
                     state.rounds += 1;
                 }
+                if local && mode == AnalyzeMode::Verdict {
+                    lock(self.project(scope)?.as_ref())?.observe(scope, &result["verdict"]);
+                }
                 if mode == AnalyzeMode::Verdict && result["verdict"] != "insufficient_evidence" {
                     state.analyzed_through = state.report["sequence"].as_i64().unwrap_or_default();
                 }
@@ -490,6 +549,9 @@ mod tests {
             hub: PathBuf::new(),
             config: Mutex::default(),
             runner: Arc::new(CliRunner),
+            advisor: Arc::new(advisor::GeminiCliAdvisor::default()),
+            projects: Mutex::default(),
+            advisor_status: Mutex::default(),
             queues: Mutex::default(),
         };
         let mut state = ThreadState {

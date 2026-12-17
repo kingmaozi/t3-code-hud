@@ -697,6 +697,7 @@ fn run_mcp_cmd(args: &[String]) -> ExitCode {
 
     let mut server = McpServer::new(resolution.identity, Box::new(adapter))
         .with_binding_meta(resolution.source, resolution.reason)
+        .with_projection_project_id(resolution.project_id)
         .with_hub_dir(hub_dir)
         .with_plan_backend(Box::new(plan_backend))
         .with_skill_backend(Box::new(skill_backend))
@@ -1259,7 +1260,7 @@ mod tests {
             .and_then(|r| r.get("tools"))
             .and_then(Value::as_array)
             .ok_or("missing tools array")?;
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
 
         // memory_status
         let status_resp = server
@@ -1476,6 +1477,7 @@ mod tests {
             &vault_dir,
         );
         assert_eq!(reg.source.as_deref(), Some("t3-workspace"));
+        assert_eq!(reg.project_id.as_deref(), Some("proj_1"));
         assert_eq!(
             reg.identity.as_ref().map(|i| i.canonical_root()),
             Some(registered_proj.as_path())
