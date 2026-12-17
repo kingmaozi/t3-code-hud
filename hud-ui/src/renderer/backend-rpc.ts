@@ -185,6 +185,69 @@ window.__t3HubRpc = async (action: string, payload?: Record<string, unknown>): P
     Boolean(scheduleTimer) &&
     (actionStr === "quota:external" ||
       /^(?:[^:]+:)+(?:get|read|list|search|status|context|resolve|check|overview|health|stats|vectorStats|worktreeInfo|catalog|matrix|slashPrompt)(?:[A-Z:]|$)/.test(actionStr));
+  if (actionStr.startsWith("companion:")) {
+    const compUrl = typeof bridge?.url === "string" ? bridge.url : "";
+    const compToken = typeof bridge?.token === "string" ? bridge.token : "";
+    const compPortMatch = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/.exec(compUrl);
+    const compPort = compPortMatch ? Number(compPortMatch[1]) : NaN;
+    if (compPortMatch && compPort >= 1 && compPort <= 65535 && compToken.trim().length > 0) {
+      const compController = isReadOnlyHub && scheduleTimer && typeof AbortController === "function" ? new AbortController() : null;
+      let compTimer: ReturnType<typeof setTimeout> | undefined;
+      let compTimedOut = false;
+      try {
+        const doCompFetch = async (): Promise<unknown> => {
+          const r = await fetch(compUrl + "/hub-rpc", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-T3-Hud-Token": compToken },
+            body: JSON.stringify({ action, payload: normalizedPayload }),
+            redirect: "error",
+            ...(compController ? { signal: compController.signal } : {}),
+          });
+          let parsed: unknown;
+          try {
+            parsed = await r.json();
+          } catch {
+            if (compTimedOut || compController?.signal?.aborted) {
+              throw new Error(`HUD RPC timed out: ${actionStr}`);
+            }
+            return { ok: false, code: "COMPANION_UNAVAILABLE", error: `HTTP ${Number(r.status) || 0}` };
+          }
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+          return { ok: false, code: "COMPANION_UNAVAILABLE", error: `HTTP ${Number(r.status) || 0}` };
+        };
+        return isReadOnlyHub && scheduleTimer
+          ? await Promise.race([
+              doCompFetch(),
+              new Promise<never>((_, reject) => {
+                compTimer = scheduleTimer(() => {
+                  compTimedOut = true;
+                  reject(new Error(`HUD RPC timed out: ${actionStr}`));
+                  compController?.abort();
+                }, HUB_RPC_TIMEOUT_MS);
+              }),
+            ])
+          : await doCompFetch();
+      } catch (compErr) {
+        if (compTimedOut || compController?.signal?.aborted) throw compErr;
+        const errObj = compErr as { code?: unknown; name?: unknown; message?: unknown } | null;
+        const rawMsg =
+          typeof errObj?.message === "string" && errObj.message.trim()
+            ? errObj.message
+            : typeof errObj?.code === "string" && errObj.code.trim()
+              ? errObj.code
+              : typeof errObj?.name === "string" && errObj.name.trim()
+                ? errObj.name
+                : typeof compErr === "string"
+                  ? compErr
+                  : "NetworkError";
+        const sanitized = rawMsg.split(compToken).join("[redacted]").replace(/[\r\n\t]+/g, " ").trim().slice(0, 160) || "NetworkError";
+        return { ok: false, code: "COMPANION_UNAVAILABLE", error: sanitized };
+      } finally {
+        if (compTimer !== undefined && cancelTimer) cancelTimer(compTimer);
+      }
+    }
+    return await callRpc<Record<string, unknown> | null>("getGitGraph", "__HUB_RPC__", action, payload || {});
+  }
   const monoNow = (): number => {
     const ms =
       typeof performance === "object" && performance !== null && typeof performance.now === "function"

@@ -402,3 +402,171 @@ test("renderer update footer syncs bidirectionally via t3-hud-update-state witho
   assert.equal(dispatched[1].detail.status, "available");
   assert.equal(dispatched[1].detail.availableVersion, "1.0.11");
 });
+
+function companionTimers() {
+  const scheduled = [];
+  let nextId = 1;
+  return {
+    scheduled,
+    setTimeout(cb, ms) {
+      const entry = { id: nextId++, cb, ms, cleared: false };
+      scheduled.push(entry);
+      return entry.id;
+    },
+    clearTimeout(id) {
+      const entry = scheduled.find((t) => t.id === id);
+      if (entry) entry.cleared = true;
+    },
+    fireAll() {
+      for (const entry of scheduled) if (!entry.cleared) entry.cb();
+    },
+  };
+}
+
+function companionDispatcher({ bridge, callRpc, fetch, timers }) {
+  const window = {};
+  if (bridge !== undefined) window.__t3HubSidecarBridge = bridge;
+  vm.runInNewContext(sourceBetween("  window.__t3HubRpc = async", "  function formatCompactTokens("), {
+    window,
+    callRpc,
+    fetch,
+    AbortController,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+  return window.__t3HubRpc;
+}
+
+test("companion long actions route directly to the sidecar /hub-rpc without callRpc or an 8s deadline", async () => {
+  for (const action of ["companion:analyze", "companion:rewrite", "companion:advisor:run"]) {
+    const timers = companionTimers();
+    const requests = [];
+    let mainCalls = 0;
+    const rpc = companionDispatcher({
+      bridge: { url: "http://127.0.0.1:43212", token: "sidecar" },
+      timers,
+      callRpc: async () => { mainCalls++; return { ok: true, via: "main" }; },
+      fetch: async (url, options) => {
+        requests.push({ url, ...options });
+        return { ok: true, status: 200, json: async () => ({ ok: true, via: "sidecar", action }) };
+      },
+    });
+    const result = await rpc(action, { threadId: "t1" });
+    assert.equal(result.via, "sidecar", `${action} must use the sidecar`);
+    assert.equal(mainCalls, 0, `${action} must not call callRpc`);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url, "http://127.0.0.1:43212/hub-rpc");
+    assert.equal(requests[0].method, "POST");
+    assert.equal(requests[0].headers["X-T3-Hud-Token"], "sidecar");
+    assert.equal(requests[0].redirect, "error");
+    assert.deepEqual(JSON.parse(requests[0].body), { action, payload: { threadId: "t1" } });
+    assert.equal(requests[0].signal, undefined, `${action} must not carry an AbortSignal`);
+    assert.equal(timers.scheduled.length, 0, `${action} must not schedule the 8s read deadline`);
+  }
+});
+
+test("companion:status keeps the 8s read deadline and aborts on timeout without callRpc", async () => {
+  const timers = companionTimers();
+  const requests = [];
+  let mainCalls = 0;
+  const rpc = companionDispatcher({
+    bridge: { url: "http://127.0.0.1:43212", token: "sidecar" },
+    timers,
+    callRpc: async () => { mainCalls++; return { ok: true, via: "main" }; },
+    fetch: async (url, options) => {
+      requests.push({ url, ...options });
+      return new Promise(() => {}); // sidecar never responds
+    },
+  });
+  const pending = rpc("companion:status", {});
+  const assertion = assert.rejects(pending, /HUD RPC timed out: companion:status/);
+  assert.equal(timers.scheduled.length, 1);
+  assert.equal(timers.scheduled[0].ms, 8000);
+  assert.ok(requests[0].signal, "read-only companion must carry an AbortSignal");
+  timers.fireAll();
+  await assertion;
+  assert.equal(requests[0].signal.aborted, true, "timeout must abort the fetch");
+  assert.equal(timers.scheduled[0].cleared, true, "finally must clear the timer");
+  assert.equal(mainCalls, 0);
+});
+
+test("invalid companion sidecar bridge never fetches and falls back to callRpc", async () => {
+  const cases = [
+    { bridge: { url: "https://evil.example", token: "sidecar" }, label: "non-loopback url" },
+    { bridge: { url: "http://127.0.0.1:70000", token: "sidecar" }, label: "out-of-range port" },
+    { bridge: { url: "http://127.0.0.1:43212", token: "   " }, label: "blank token" },
+    { bridge: undefined, label: "missing bridge" },
+  ];
+  for (const { bridge, label } of cases) {
+    const timers = companionTimers();
+    let fetchCalls = 0;
+    let mainCalls = 0;
+    const rpc = companionDispatcher({
+      bridge,
+      timers,
+      callRpc: async (method, tunnel, action) => {
+        mainCalls++;
+        assert.equal(method, "getGitGraph");
+        assert.equal(tunnel, "__HUB_RPC__");
+        assert.equal(action, "companion:analyze");
+        return { ok: true, via: "main" };
+      },
+      fetch: async () => { fetchCalls++; throw new Error("must not fetch"); },
+    });
+    const result = await rpc("companion:analyze", { threadId: "t1" });
+    assert.equal(result.via, "main", `${label} must fall back to callRpc`);
+    assert.equal(mainCalls, 1, label);
+    assert.equal(fetchCalls, 0, `${label} must never fetch (no token leak)`);
+  }
+  for (const fallbackRes of [{ ok: false, error: "Unknown method" }, { ok: false, error: "unknown action: companion:rewrite" }, null]) {
+    const timers = companionTimers();
+    let fetchCalls = 0;
+    const rpc = companionDispatcher({
+      bridge: { url: "https://evil.example", token: "sidecar" },
+      timers,
+      callRpc: async () => fallbackRes,
+      fetch: async () => { fetchCalls++; throw new Error("must not enter generic bridge fallback"); },
+    });
+    const result = await rpc("companion:rewrite", { text: "hi" });
+    assert.deepEqual(result, fallbackRes);
+    assert.equal(fetchCalls, 0, "invalid bridge must never hit generic HTTP fallback even on Unknown method/null");
+  }
+});
+
+test("companion sidecar HTTP errors keep their code and network failures fail closed without callRpc replay", async () => {
+  {
+    const timers = companionTimers();
+    let mainCalls = 0;
+    let fetchCalls = 0;
+    const rpc = companionDispatcher({
+      bridge: { url: "http://127.0.0.1:43212", token: "sidecar" },
+      timers,
+      callRpc: async () => { mainCalls++; return { ok: true, via: "main" }; },
+      fetch: async () => {
+        fetchCalls++;
+        return { ok: false, status: 500, json: async () => ({ ok: false, code: "DEADLINE_EXCEEDED", error: "deadline" }) };
+      },
+    });
+    const result = await rpc("companion:analyze", {});
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "DEADLINE_EXCEEDED", "sidecar error code must be preserved");
+    assert.equal(fetchCalls, 1);
+    assert.equal(mainCalls, 0, "HTTP error must not replay through callRpc");
+  }
+  {
+    const timers = companionTimers();
+    let mainCalls = 0;
+    let fetchCalls = 0;
+    const rpc = companionDispatcher({
+      bridge: { url: "http://127.0.0.1:43212", token: "sidecar" },
+      timers,
+      callRpc: async () => { mainCalls++; return { ok: true, via: "main" }; },
+      fetch: async () => { fetchCalls++; throw new TypeError("Failed to fetch"); },
+    });
+    const result = await rpc("companion:rewrite", {});
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "COMPANION_UNAVAILABLE");
+    assert.equal(fetchCalls, 1);
+    assert.equal(mainCalls, 0, "network failure must fail closed without callRpc replay");
+  }
+});
