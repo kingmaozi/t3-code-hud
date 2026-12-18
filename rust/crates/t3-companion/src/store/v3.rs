@@ -75,7 +75,7 @@ fn archive(dir: &Path) -> Result<Option<(String, Vec<u8>)>> {
     }
     Ok(None)
 }
-const MAX_CARD_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_CARD_BYTES: usize = 64 * 1024;
 
 fn import(db: &Connection, key: &str, digest: &str, bytes: &[u8], config: &Config) -> Result<()> {
     #[derive(serde::Deserialize)]
@@ -225,7 +225,7 @@ pub(super) fn migrate(
     Ok(())
 }
 
-fn save_card(db: &Connection, key: &str, card: &Value) -> Result<()> {
+pub(crate) fn save_card(db: &Connection, key: &str, card: &Value) -> Result<()> {
     if serde_json::to_vec(card)?.len() > MAX_CARD_BYTES {
         return Err(Error::ConstraintOverflow);
     }
@@ -272,16 +272,21 @@ fn cas(p: &Value, rev: i64) -> Result<()> {
 }
 impl Store {
     pub(crate) fn apply_card(&mut self, scope: &ScopeKey, p: &Value) -> Result<Value> {
-        let vault = self.session(scope)?;
+        let key = scope.canonical()?;
+        self.session(scope)?;
         let op = field(p, "op")?;
-        let input = match op {
-            "add" | "update" => workspace::clean_value(vault, &p["item"])?,
-            "setPreferences" => workspace::clean_value(vault, &p["preferences"])?,
-            _ => Value::Null,
+        let input = {
+            let vault = self.sessions.get_mut(&key).ok_or(Error::Unavailable)?;
+            match op {
+                "add" | "update" => workspace::clean_value(vault, &p["item"])?,
+                "setPreferences" => workspace::clean_value(vault, &p["preferences"])?,
+                _ => Value::Null,
+            }
         };
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let vault = self.sessions.get_mut(&key).ok_or(Error::Unavailable)?;
         let mut c = card(&tx, scope)?;
         let rev = c["revision"].as_i64().ok_or(Error::Invalid)?;
         cas(p, rev)?;
@@ -346,9 +351,10 @@ impl Store {
                         .iter()
                         .find(|v| v["id"] == *id)
                         .ok_or(Error::Invalid)?;
-                    selected.push(field(item, "text")?);
+                    selected.push((field(item, "kind")?, field(item, "text")?));
                 }
-                return Ok(json!({"revision":rev,"handoffPackage":selected.join("\n")}));
+                let package = prompts_v3::format_handoff_items(&selected, vault)?;
+                return Ok(json!({"revision":rev,"handoffPackage":package}));
             }
             _ => return Err(Error::Invalid),
         }
@@ -379,7 +385,7 @@ impl Session {
                 generation: r.get(1)?,
                 working: parse(r.get(2)?)?,
                 locked: parse(r.get(3)?)?,
-                grill: parse(r.get(4)?)?,
+                grill: grill::normalize_value(&parse(r.get(4)?)?)?,
                 model: r
                     .get::<_, Option<String>>(5)?
                     .map(parse)
@@ -394,7 +400,7 @@ impl Session {
             generation: 0,
             working: json!({"goal":"","decisions":"","constraints":"","openQuestion":"","nextStep":""}),
             locked: json!([]),
-            grill: json!({"step":"idle","approvalId":null,"approvedSpecDigest":null,"approvedRevision":null}),
+            grill: grill::default_state_value(),
             model: Value::Null,
             l2: json!({"authGeneration":0,"sentRounds":0,"maxRounds":5,"pendingAttempt":null}),
             analyzed: 0,
@@ -458,130 +464,102 @@ impl Store {
         &mut self,
         scope: &ScopeKey,
         p: &Value,
-        grill: bool,
+        is_grill: bool,
         cfg: &config::Settings,
         supervising: bool,
     ) -> Result<Value> {
+        if is_grill {
+            return grill::apply_request(self, scope, p);
+        }
         let op = field(p, "op")?;
-        let input = if grill {
-            workspace::clean_value(self.session(scope)?, &p["value"])?
-        } else {
-            Value::Null
-        };
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut s = Session::read(&tx, scope)?;
         cas(p, s.revision)?;
         let key = scope.canonical()?;
-        if grill {
-            let step = field(&s.grill, "step")?;
-            match (op, step) {
-                ("start", "idle") => s.grill["step"] = json!("question"),
-                ("answer", "question") | ("review", "question") => {
-                    let v = input
-                        .as_str()
-                        .filter(|v| !v.trim().is_empty() && v.len() <= 16384)
-                        .ok_or(Error::Invalid)?;
-                    if op == "answer" {
-                        s.grill["answer"] = json!(v)
-                    } else {
-                        s.grill["spec"] = json!(v);
-                        s.grill["step"] = json!("review")
-                    }
-                }
-                ("back", "review") => {
-                    s.grill["step"] = json!("question");
-                    s.grill["spec"] = Value::Null;
-                }
-                ("exit", "question" | "review") => {
-                    s.grill = json!({"step":"idle","approvalId":null,"approvedSpecDigest":null,"approvedRevision":null})
-                }
-                _ => return Err(Error::Invalid),
+        match op {
+            "setModelOverride" => {
+                s.model = serde_json::to_value(preset(p.get("modelOverride").unwrap_or(p))?)?
             }
-        } else {
-            match op {
-                "setModelOverride" => {
-                    s.model = serde_json::to_value(preset(p.get("modelOverride").unwrap_or(p))?)?
+            "clearModelOverride" => s.model = Value::Null,
+            "addLockedConstraint" => {
+                let m = message(&tx, &key, field(p, "messageId")?)?
+                    .filter(|m| {
+                        m.actor == Actor::Human
+                            && !m.streaming
+                            && m.role == "user"
+                            && !m.redacted_text.trim().is_empty()
+                    })
+                    .ok_or(Error::Invalid)?;
+                if p.get("version").is_some_and(|v| *v != m.version)
+                    || p.get("contentHash").is_some_and(|v| *v != m.content_hash)
+                {
+                    return Err(Error::Invalid);
                 }
-                "clearModelOverride" => s.model = Value::Null,
-                "addLockedConstraint" => {
-                    let m = message(&tx, &key, field(p, "messageId")?)?
-                        .filter(|m| {
-                            m.actor == Actor::Human
-                                && !m.streaming
-                                && m.role == "user"
-                                && !m.redacted_text.trim().is_empty()
-                        })
-                        .ok_or(Error::Invalid)?;
-                    if p.get("version").is_some_and(|v| *v != m.version)
-                        || p.get("contentHash").is_some_and(|v| *v != m.content_hash)
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    let locked = s.locked.as_array_mut().ok_or(Error::Invalid)?;
-                    if !locked.iter().any(|v| {
-                        v["message_id"] == m.message_id && v["content_hash"] == m.content_hash
-                    }) {
-                        locked.push(json!({"message_id":m.message_id,"version":m.version,"content_hash":m.content_hash,"text":m.redacted_text}));
-                    }
-                    if serde_json::to_vec(&s.locked)?.len() > 65536 {
-                        return Err(Error::ConstraintOverflow);
-                    }
+                let locked = s.locked.as_array_mut().ok_or(Error::Invalid)?;
+                if !locked
+                    .iter()
+                    .any(|v| v["message_id"] == m.message_id && v["content_hash"] == m.content_hash)
+                {
+                    locked.push(json!({"message_id":m.message_id,"version":m.version,"content_hash":m.content_hash,"text":m.redacted_text}));
                 }
-                "claimL2Attempt" => {
-                    let id = field(p, "attemptId")?;
-                    let digest = field(p, "draftDigest")?;
-                    let seq: i64 = tx
-                        .query_row(
-                            "SELECT sequence FROM sync_cursors WHERE scope_key=?",
-                            [key],
-                            |r| r.get(0),
-                        )
-                        .optional()?
-                        .ok_or(Error::Invalid)?;
-                    let prev = &s.l2["pendingAttempt"];
-                    if p["protocolVersion"] != 3
-                        || !supervising
-                        || !cfg.supervision.l2_auto_send_experimental
-                        || cfg.muted_threads.contains(&scope.thread_id)
-                        || s.rounds() >= u64::from(cfg.supervision.max_rounds)
-                        || !valid_id(id)
-                        || digest.len() != 64
-                        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-                        || p["sourceSequence"] != seq
-                        || seq <= 0
-                        || p["authGeneration"] != s.l2["authGeneration"]
-                        || (!prev.is_null()
-                            && (prev["state"] != "confirmed"
-                                || prev["attemptId"] == id
-                                || prev["sourceSequence"].as_i64().is_none_or(|n| n >= seq)))
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    s.l2["maxRounds"] = json!(cfg.supervision.max_rounds);
-                    s.l2["pendingAttempt"] = json!({"attemptId":id,"sourceSequence":seq,"draftDigest":digest,"state":"claimed"});
+                if serde_json::to_vec(&s.locked)?.len() > 65536 {
+                    return Err(Error::ConstraintOverflow);
                 }
-                "reportL2Attempt" => {
-                    let id = field(p, "attemptId")?;
-                    let state = field(p, "state")?;
-                    let prev = &s.l2["pendingAttempt"];
-                    if prev["attemptId"] != id
-                        || !matches!(
-                            (prev["state"].as_str(), state),
-                            (Some("claimed"), "sent_unknown" | "confirmed")
-                                | (Some("sent_unknown"), "confirmed")
-                        )
-                    {
-                        return Err(Error::Invalid);
-                    }
-                    if state == "confirmed" {
-                        s.l2["sentRounds"] = json!(s.rounds() + 1);
-                    }
-                    s.l2["pendingAttempt"]["state"] = json!(state);
-                }
-                _ => return Err(Error::Invalid),
             }
+            "claimL2Attempt" => {
+                let id = field(p, "attemptId")?;
+                let digest = field(p, "draftDigest")?;
+                let seq: i64 = tx
+                    .query_row(
+                        "SELECT sequence FROM sync_cursors WHERE scope_key=?",
+                        [key],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .ok_or(Error::Invalid)?;
+                let prev = &s.l2["pendingAttempt"];
+                if p["protocolVersion"] != 3
+                    || !supervising
+                    || !cfg.supervision.l2_auto_send_experimental
+                    || cfg.muted_threads.contains(&scope.thread_id)
+                    || s.rounds() >= u64::from(cfg.supervision.max_rounds)
+                    || !valid_id(id)
+                    || digest.len() != 64
+                    || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                    || p["sourceSequence"] != seq
+                    || seq <= 0
+                    || p["authGeneration"] != s.l2["authGeneration"]
+                    || (!prev.is_null()
+                        && (prev["state"] != "confirmed"
+                            || prev["attemptId"] == id
+                            || prev["sourceSequence"].as_i64().is_none_or(|n| n >= seq)))
+                {
+                    return Err(Error::Invalid);
+                }
+                s.l2["maxRounds"] = json!(cfg.supervision.max_rounds);
+                s.l2["pendingAttempt"] = json!({"attemptId":id,"sourceSequence":seq,"draftDigest":digest,"state":"claimed"});
+            }
+            "reportL2Attempt" => {
+                let id = field(p, "attemptId")?;
+                let state = field(p, "state")?;
+                let prev = &s.l2["pendingAttempt"];
+                if prev["attemptId"] != id
+                    || !matches!(
+                        (prev["state"].as_str(), state),
+                        (Some("claimed"), "sent_unknown" | "confirmed")
+                            | (Some("sent_unknown"), "confirmed")
+                    )
+                {
+                    return Err(Error::Invalid);
+                }
+                if state == "confirmed" {
+                    s.l2["sentRounds"] = json!(s.rounds() + 1);
+                }
+                s.l2["pendingAttempt"]["state"] = json!(state);
+            }
+            _ => return Err(Error::Invalid),
         }
         s.save(&tx, scope)?;
         tx.commit()?;

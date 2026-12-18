@@ -350,14 +350,9 @@ impl Service {
         match action {
             "companion:strategy:get" => return card(&db.db, scope),
             "companion:strategy:apply" => return db.apply_card(scope, p),
-            "companion:session:apply" | "companion:grill:apply" => {
-                return db.change_session(
-                    scope,
-                    p,
-                    action == "companion:grill:apply",
-                    cfg,
-                    state.supervising,
-                );
+            "companion:grill:apply" => return grill::apply_request(db, scope, p),
+            "companion:session:apply" => {
+                return db.change_session(scope, p, false, cfg, state.supervising);
             }
             _ => {}
         }
@@ -426,9 +421,10 @@ impl Service {
                     Value::Null
                 };
                 let session = Session::read(&db.db, scope)?;
+                let grill_state = grill::normalize_value(&session.grill)?;
                 let c = card(&db.db, scope)?;
                 Ok(
-                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"grill":session.grill,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
             "companion:chat:history" => {

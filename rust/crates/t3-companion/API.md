@@ -109,7 +109,7 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:probe` | S | `{elapsedMs,usage,route}`，一次固定合成请求，仅用户明确试跑时调用 |
 | `companion:thread:state` | S | `{protocolVersion:3,sessionRevision,generation,modelOverride,strategySummary,grill,pendingL2,authGeneration,sync:SyncReport|null,analyzedThrough,revision,supervising,rounds,muted,workspaceSummary,advisorHint,ctoMode,lastMessageAtMs}`，sync.sequence 是已提交的同步序号，analyzedThrough 初始为 0，仅有效 verdict 或空输入 director 巡检推进，证据不足时保持原值。ctoMode 为本地项目模式，远端为 null。lastMessageAtMs 为当前作用域未删除且已结束流式传输消息的最大创建时间，缺省为 null |
 | `companion:thread:reportRemoteProjection` | S + `{projection:{threadId,sequence,messages,full?,waitingUser?,interrupted?,running?,activeSubagent?}}` | 同 thread:state，消息及删除语义见 M1 |
-| `companion:analyze` | S + `{protocolVersion?:3,requestId?:string,intent?:string,baseRevision?:number,mode?,text?,diffs?,automatic?:boolean}` | `{analysis:Final,sessionRevision,revision,rounds,replayed?}`。默认 verdict。可选 director、ask、translate_question、rewrite_prompt、predict_next。人工请求在历史保留期内按作用域和 requestId 重放，不重复推理或写入。baseRevision 校验会话版本 |
+| `companion:analyze` | S + `{protocolVersion?:3,requestId?:string,intent?:string,baseRevision?:number,mode?,text?,diffs?,automatic?:boolean}` | `{analysis:Final,sessionRevision,revision,rounds,grill,replayed?}`。默认 verdict。可选 director、ask、translate_question、rewrite_prompt、predict_next。`intent` 允许省略或 `"btw" \| "grill" \| "armory:*"` 等合法 id。人工请求在历史保留期内按作用域和 requestId 重放，不重复推理或写入。baseRevision 校验会话版本 |
 | `companion:rewrite` | S + `{text:string,requestId?,baseRevision?,protocolVersion?:3,diffs?}` | 同 analyze，强制 rewrite_prompt |
 | `companion:chat:history` | S + `{limit?:integer,allThreads?:boolean}` | `{turns:ChatTurn[],total:number}`。默认 40 条，限制在 1～100 条，取最新记录按 id 升序返回，total 是截取前的总条数。默认仅当前会话。仅本机允许 `allThreads:true` 查看同项目所有会话，远端请求该选项返回 `INVALID_PARAMS` |
 | `companion:chat:clear` | S | `{cleared:number}`。仅删除当前会话的助手聊天记录，返回删除条数。推进 generation，保留锁定约束、工作态、发送计数、模型和主聊天镜像 |
@@ -124,16 +124,18 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:strategy:get` | S | `{revision,mode,items,preferences,ephemeral}`，本地按项目共享，远端按会话留在内存 |
 | `companion:strategy:apply` | S + `{baseRevision,op,...}` | 更新后返回战略卡。packHandoff 只返回 `{revision,handoffPackage}` |
 | `companion:session:apply` | S + `{baseRevision,op,...}` | `{sessionRevision,modelOverride,pendingL2,rounds,grill}` |
-| `companion:grill:apply` | S + `{baseRevision,op,value?}` | 同 session:apply。仅存储问答和评审状态 |
+| `companion:grill:apply` | S + `{baseRevision,op,grillRevision?,projectBaseRevision?,reframe?,question?,decision?,spec?,value?,questionId?,choiceId?,label?,customText?,approvalId?,approvedSpecDigest?}` | 非拍板操作返回同 `session:apply`（含规范化 `grill`）；`approve` 返回 `{idempotentReplay,sessionRevision,approvedRevision,approvedSpecDigest,approvalId,handoffPackage,grill,strategyCard}` |
 
 ### 版本和权限
 
 四个新操作均在本机处理，无模型调用。战略卡使用卡片 revision，会话和 Grill 共用 sessionRevision。过期写入返回 `REVISION_CONFLICT`。超限返回 `SIZE_LIMIT_EXCEEDED`，不裁剪红线。
 
-- 战略卡 `add/update` 传 `item:{id?,kind,text}`，更新必须标明 id。kind 取 goal、redline、preference、spec。手动来源固定为 manual，旧确认项为 legacy_confirmed，grill_approved 保留给后续拍板流程。整卡最多 64 KiB，单 spec 最多 16 KiB。remove 传 id，setMode 传 stable 或 active 的 mode，setPreferences 传 preferences 对象，packHandoff 传明确选择的 ids 数组。打包不会发送消息。
+- 战略卡 `add/update` 传 `item:{id?,kind,text}`，更新必须标明 id。kind 取 goal、redline、preference、spec。公开接口手动来源固定为 manual（拒绝外部传入 `grill_approved`），旧确认项为 legacy_confirmed，`grill_approved` 仅由服务端 `companion:grill:apply` `approve` 原子事务写入。整卡最多 64 KiB，单 spec 最多 16 KiB。remove 传 id，setMode 传 stable 或 active 的 mode，setPreferences 传 preferences 对象，packHandoff 传明确选择的 ids 数组，输出经脱敏校验的大白话交底包，不升 revision、不落库、不进 L2。
 - 会话 `setModelOverride` 传 modelId 或 modelOverride 对象，backend 和 effort 如提供必须与内置预设一致。clearModelOverride 恢复默认值。每次分析启动时冻结预设，切换不调用全局设置。addLockedConstraint 按 messageId 从宿主镜像读取已完成的人类原话，可同时校验 version 与 contentHash。持久化绑定原消息版本和摘要，模型不能覆盖或删除。
 - `claimL2Attempt` 需要 protocolVersion 为 3、attemptId、sourceSequence、authGeneration 和 64 位十六进制 draftDigest。须已开启监督及 L2、未静音、当前序号匹配且未达上限。reportL2Attempt 传 attemptId 和 state。claimed 可转 sent_unknown 或 confirmed，未知态仅能补确认，阻止并发发送。确认后才增加 rounds，启停监督推进授权代次，保留计数和占用记录。这些操作不发送消息。
-- Grill 支持 start、answer、review、back、exit。answer 与 review 传非空字符串 value，最多 16 KiB。review 后可 back，exit 回到 idle。approvalId、approvedSpecDigest 和 approvedRevision 保留给后续拍板。模型输出不会直接提交。
+- Grill 规范状态 `grill = {step, grillRevision, reframe, currentQuestion, decisions, spec, approvalId, approvedSpecDigest, approvedRevision, handoffPackage}`（向后兼容 Wave 1A 旧行自动补默认值），`step` 取 `idle | reframe | question | review | approved | package_ready`，`spec.digest` 由 Rust 对规范化 SPEC 内容确定性计算 SHA-256（绝不轻信外部摘要），单 SPEC 上限 16 KiB。
+  - `companion:grill:apply` 在单事务 `BEGIN IMMEDIATE` 中支持 8 类操作：`start`（`idle|approved|package_ready` 启动）、`reframe`（目标降噪与词汇升维）、`askQuestion`（提问卡片）、`answer`（支持结构化决策与旧 `value` 字符串，校验可选 `grillRevision` 防双击）、`review`（写入结构化或旧 `value` 规格并计算摘要）、`back` / `editDecision`（退回 `question`，可选按 `questionId` 截断后续决策并强制清空 `spec`/`approvalId`/`approvedSpecDigest`/`handoffPackage` 作废旧摘要）、`approve`（优先校验超时重放幂等恢复：`approvalId` 与 `approvedSpecDigest` 匹配已落盘 `package_ready` 且 `baseRevision <= session.revision`、`projectBaseRevision <= card.revision` 时零写库零升版返回 `idempotentReplay: true` 与逐字一致的 `handoffPackage`；正常拍板严格校验 `baseRevision == session.revision`、`projectBaseRevision == card.revision`、可选 `grillRevision` 与 `approvedSpecDigest == spec.digest`，单事务原子写入 `companion_strategy` `source:"grill_approved"` 条目（校验 16 KiB 单条与 64 KiB 整卡上限，绝不静默丢红线）、零 LLM 确定性编译 `#3` `handoffPackage` 并推进 `step="package_ready"`）、`directFastAnswer` / `exit`（切回 `idle` 并清空活跃拍板态）。
+  - 模型 `Final.grill` 仅允许键 `{action, reframe, question, spec}` 与 `action ∈ {"reframe","question","spec","direct_fast_answer"}`，解码器与状态机双重硬拒绝 `approve`/`approved`/`package_ready`、`approvalId`/`approvedSpecDigest`/`handoffPackage`/`digest` 等非法字段；人工私聊安全非批准跃迁随 `commit_analysis` 原子持久化，自动巡检与 L2 执行上下文绝不注入或修改 `grill`。
 
 ### 聊天历史
 
@@ -173,7 +175,7 @@ pub fn config(self) -> CompanionModelConfig
 - director 空输入做轮末巡检，非空输入讨论当前现场。ask 需要非空 text。远端缺少投影时允许纯文字 ask 和 rewrite，director、predict_next 需要文字或投影。
 - V3 Final 使用 `schema_version:3`、verdict、text、refs、decision_kind 和空 requests。可选 `suggested_reply` 只供人工采纳。可选 `execution_intent` 仅在 V3 L2 核验中返回，允许 request_existing_verification、fill_missing_result 或 recheck_public_acceptance，不能与草稿或状态修改同出。旧 primary_action 不进入 L2。
 - `decision_kind` 为 `fix_gap | verify_risk | correct_drift | ask_decision | propose_next_scope | ready_to_close`。模型返回 NeedRead 时该字段必须为 null。兼容旧 Final，由缺项、证据不足、等待用户、完成且有草稿、完成且无草稿分别推导为补漏、验证、拍板、下一步或收尾。
-- working_delta 只允许工作态的五个字段。strategy_candidate、signal、grill 为可选提议。NeedRead 只允许请求，禁带写状态、执行意图、草稿或结论。非法枚举、伪造引用和字段冲突降级为 insufficient_evidence，清空可执行输出。
+- working_delta 只允许工作态的五个字段。strategy_candidate、signal、grill 为可选提议；其中 `Final.grill` 仅允许非批准动作 `reframe | question | spec | direct_fast_answer` 且禁止携带拍板或摘要字段。NeedRead 只允许请求，禁带写状态、执行意图、草稿或结论。非法枚举、伪造引用和字段冲突降级为 insufficient_evidence，清空可执行输出。
 - `Message={seq,messageId,version,contentHash,role,actor,streaming,createdAtMs,redactedText,attachmentsMetaJson}`。 `Claim={id,scopeKey,kind,polarity,text,sourceMessageId,sourceVersion,sourceSpan:[start,end],sourceHash,actor,status,supersedesId,expiresAtMs,evidenceIds,revision}`。枚举均用 snake_case，scopeKey 为四维 ID 对象。模型只可提议基于可见人类原文的 claims，宿主补来源、哈希、权限和版本。
 - 错误码包括 INVALID_PARAMS、PROJECT_MISMATCH、REVISION_CONFLICT、REDACTION_BLOCKED、CANCELLED、BUSY、DEADLINE_EXCEEDED、COMPANION_UNAVAILABLE。后者可在短暂退避后查询状态，避免自动重放模型调用。
 

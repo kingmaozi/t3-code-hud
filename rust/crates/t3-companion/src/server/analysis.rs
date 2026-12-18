@@ -15,10 +15,15 @@ impl Service {
         cancel: &AtomicBool,
     ) -> Result<Value> {
         let auto = p["automatic"] == true;
-        if p.get("protocolVersion").is_some_and(|v| v != 3)
-            || p.get("intent")
-                .is_some_and(|v| !v.as_str().is_some_and(store::valid_id))
-        {
+        let intent = match p.get("intent") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .filter(|s| store::valid_id(s))
+                    .ok_or(Error::Invalid)?,
+            ),
+        };
+        if p.get("protocolVersion").is_some_and(|v| v != 3) {
             return Err(Error::Invalid);
         }
         let mode = if action.ends_with(":rewrite") {
@@ -89,7 +94,7 @@ impl Service {
         let mut session = Session::read(&db.db, scope)?;
         if !auto && let Some(analysis) = db.replay(scope, &request)? {
             return Ok(
-                json!({"analysis":analysis,"replayed":true,"revision":db.revision(scope)?,"sessionRevision":session.revision,"rounds":session.rounds()}),
+                json!({"analysis":analysis,"replayed":true,"revision":db.revision(scope)?,"sessionRevision":session.revision,"rounds":session.rounds(),"grill":session.grill}),
             );
         }
         if p.get("baseRevision")
@@ -121,14 +126,17 @@ impl Service {
             workspace: context.as_ref(),
             diffs: &p["diffs"],
         }
-        .prepare(mode, text, purpose);
+        .prepare_with_intent(mode, text, purpose, intent);
         let mut run = match prepared {
             Err(Error::ConstraintOverflow) => {
+                let normalized_grill = grill::normalize_value(&session.grill)
+                    .unwrap_or_else(|_| grill::default_state_value());
                 return Ok(json!({
                     "analysis":protocol::fallback(),
                     "sessionRevision":session.revision,
                     "revision":db.revision(scope)?,
-                    "rounds":session.rounds()
+                    "rounds":session.rounds(),
+                    "grill":normalized_grill
                 }));
             }
             other => other?,
@@ -181,6 +189,30 @@ impl Service {
             {
                 return Err(Error::Unavailable);
             }
+            if !auto
+                && purpose == Purpose::Manual
+                && mode == AnalyzeMode::Ask
+                && intent != Some("btw")
+                && !result["grill"].is_null()
+            {
+                let mut candidate_grill = session.grill.clone();
+                let vault = db.session(scope)?;
+                match grill::apply_cleaned_model_output_with_intent(
+                    &mut candidate_grill,
+                    &result["grill"],
+                    intent,
+                    vault,
+                ) {
+                    Ok(true) => {
+                        session.grill = candidate_grill;
+                    }
+                    Ok(false) => {}
+                    Err(Error::Blocked) => return Err(Error::Blocked),
+                    Err(_) => {
+                        result["grill"] = Value::Null;
+                    }
+                }
+            }
             db.commit_analysis(
                 scope,
                 &mut session,
@@ -196,7 +228,7 @@ impl Service {
             )?;
             *active = None;
             return Ok(
-                json!({"analysis":result,"sessionRevision":session.revision,"revision":db.revision(scope)?,"rounds":session.rounds()}),
+                json!({"analysis":result,"sessionRevision":session.revision,"revision":db.revision(scope)?,"rounds":session.rounds(),"grill":session.grill}),
             );
         }
     }

@@ -64,6 +64,7 @@ pub(crate) fn attach(
     db: &mut Store,
     scope: &ScopeKey,
     purpose: Purpose,
+    intent: Option<&str>,
 ) -> Result<()> {
     if purpose == Purpose::Execution {
         return Ok(());
@@ -73,6 +74,18 @@ pub(crate) fn attach(
     data["lockedConstraints"] = session.locked;
     data["workingState"] = session.working;
     if purpose == Purpose::Manual {
+        let grill = grill::normalize_value(&session.grill)?;
+        data["grillState"] = json!({
+            "step": grill["step"],
+            "grillRevision": grill["grillRevision"],
+            "reframe": grill["reframe"],
+            "currentQuestion": grill["currentQuestion"],
+            "decisions": grill["decisions"],
+            "spec": grill["spec"],
+        });
+        if let Some(intent) = intent {
+            data["intent"] = json!(intent);
+        }
         let h = history(db, scope)?;
         if h.as_array().is_some_and(|a| !a.is_empty()) {
             data["chatHistory"] = h;

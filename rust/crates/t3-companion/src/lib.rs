@@ -18,6 +18,8 @@ pub use types::*;
 pub mod advisor;
 pub mod brief;
 pub mod config;
+pub mod grill;
+pub mod prompts_v3;
 pub mod protocol;
 pub mod runner;
 pub mod server;

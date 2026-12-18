@@ -130,7 +130,7 @@ const EXTRA: [(&str, &[&str]); 4] = [
     ),
     ("strategy_candidate", &["kind", "text"]),
     ("signal", &["kind", "reason"]),
-    ("grill", &["question", "spec"]),
+    ("grill", &["action", "reframe", "question", "spec"]),
 ];
 fn decode_reply(text: &str) -> Result<Reply> {
     let mut v: Value = serde_json::from_str(text)?;
@@ -168,6 +168,10 @@ fn decode_reply(text: &str) -> Result<Reply> {
                     if v[key].is_null() {
                         continue;
                     }
+                    if key == "grill" {
+                        grill::validate_model_grill(&v[key])?;
+                        continue;
+                    }
                     let obj = v[key].as_object().ok_or(Error::Invalid)?;
                     if obj.iter().any(|(k, val)| {
                         !names.contains(&k.as_str())
@@ -197,6 +201,99 @@ pub fn schema() -> Value {
         json!({"anyOf":[{"type":"object","additionalProperties":false,"properties":properties,"required":fields},{"type":"null"}]})
     };
 
+    let grill_schema = json!({
+        "anyOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action", "reframe", "question", "spec"],
+                "properties": {
+                    "action": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["reframe", "question", "spec", "direct_fast_answer"]},
+                            {"type": "null"}
+                        ]
+                    },
+                    "reframe": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["summary", "goal", "terms"],
+                                "properties": {
+                                    "summary": {"type": "string"},
+                                    "goal": {"type": "string"},
+                                    "terms": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": ["raw", "formal"],
+                                            "properties": {
+                                                "raw": {"type": "string"},
+                                                "formal": {"type": "string"}
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            {"type": "null"}
+                        ]
+                    },
+                    "question": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["id", "index", "total", "question", "options", "allowCustom"],
+                                "properties": {
+                                    "id": {"type": "string"},
+                                    "index": {"type": "integer"},
+                                    "total": {"type": "integer"},
+                                    "question": {"type": "string"},
+                                    "options": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "additionalProperties": false,
+                                            "required": ["id", "label", "tradeOff", "recommended"],
+                                            "properties": {
+                                                "id": {"type": "string"},
+                                                "label": {"type": "string"},
+                                                "tradeOff": {"type": "string"},
+                                                "recommended": {"type": "boolean"}
+                                            }
+                                        }
+                                    },
+                                    "allowCustom": {"type": "boolean"}
+                                }
+                            },
+                            {"type": "null"}
+                        ]
+                    },
+                    "spec": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["goal", "invariants", "nonGoals", "contract", "acceptance"],
+                                "properties": {
+                                    "goal": {"type": "string"},
+                                    "invariants": {"type": "array", "items": {"type": "string"}},
+                                    "nonGoals": {"type": "array", "items": {"type": "string"}},
+                                    "contract": {"type": "string"},
+                                    "acceptance": {"type": "array", "items": {"type": "string"}}
+                                }
+                            },
+                            {"type": "null"}
+                        ]
+                    }
+                }
+            },
+            {"type": "null"}
+        ]
+    });
+
     json!({
         "type": "object",
         "required": ["type", "verdict", "decision_kind", "text", "refs", "schema_version","suggested_reply","execution_intent","working_delta","strategy_candidate","signal","grill","requests"],
@@ -223,7 +320,7 @@ pub fn schema() -> Value {
             "schema_version":{"type":"integer","enum":[3]},
             "suggested_reply":{"anyOf":[{"type":"string"},{"type":"null"}]},
             "execution_intent":{"anyOf":[{"type":"string","enum":["request_existing_verification","fill_missing_result","recheck_public_acceptance"]},{"type":"null"}]},
-            "working_delta":extra(EXTRA[0].1),"strategy_candidate":extra(EXTRA[1].1),"signal":extra(EXTRA[2].1),"grill":extra(EXTRA[3].1),
+            "working_delta":extra(EXTRA[0].1),"strategy_candidate":extra(EXTRA[1].1),"signal":extra(EXTRA[2].1),"grill":grill_schema,
             "requests": {
                 "type": "array",
                 "items": {
@@ -351,6 +448,7 @@ impl<'a> Analysis<'a> {
         mode: AnalyzeMode,
         text: &str,
         purpose: Purpose,
+        intent: Option<&str>,
         refs: &mut HashSet<String>,
     ) -> Result<String> {
         let ledger = if purpose == Purpose::Execution {
@@ -417,14 +515,30 @@ impl<'a> Analysis<'a> {
             "workspace":workspace, "summaries":roots, "pointers":pointers,
             "mode":mode, "text":clip(&delta,16384), "diff":diff
         });
-        context::attach(&mut data, self.store, self.scope, purpose)?;
+        context::attach(&mut data, self.store, self.scope, purpose, intent)?;
         let policy = if purpose == Purpose::Execution {
             "只核验公开现场。禁止返回建议、私聊或状态。确需核验时仅填写受限的 execution_intent。"
         } else {
             "仅提供人工建议，execution_intent 必须为 null。"
         };
+        let anti_bloat = if purpose == Purpose::Execution {
+            ""
+        } else {
+            prompts_v3::CTO_ANTI_BLOAT_RULE
+        };
+        let grill_step = data["grillState"]["step"].as_str().unwrap_or("idle");
+        let grill_locked = matches!(grill_step, "review" | "approved" | "package_ready");
+        let grill_rule = if purpose == Purpose::Manual
+            && mode == AnalyzeMode::Ask
+            && intent != Some("btw")
+            && (!grill_locked || intent == Some("grill"))
+        {
+            prompts_v3::GRILL_ME_PROMPT_RULE
+        } else {
+            ""
+        };
         Ok(format!(
-            "{policy}{CTO_SPEAK_RULE}text 是面向老板的正文。只读核查，可通过 NeedRead 核实代码、diff 和文件。严守禁止项，绝不猜测、改写或展开占位符。只输出一个 JSON。schema_version 必须为 3。suggested_reply 仅供人工采纳，40～160 字。{DRAFT_FORMAT}
+            "{policy}{CTO_SPEAK_RULE}{anti_bloat}{grill_rule}text 是面向老板的正文。只读核查，可通过 NeedRead 核实代码、diff 和文件。严守禁止项，绝不猜测、改写或展开占位符。只输出一个 JSON。schema_version 必须为 3。suggested_reply 仅供人工采纳，40～160 字。{DRAFT_FORMAT}
 mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗漏、跑偏、未实测项和职责膨胀；不凭行数下结论。完结无需继续督促时返回 complete、ready_to_close。输入非空时结合 liveActivity、liveStreamingPreview 和现场证据回答进度，讨论范围、权限、异常和验收。strategy.mode 为 active 时主动讨论未定边界，stable 时只提示关键问题。
 优先 Final。证据不足最多三轮 NeedRead，每轮 1 至 4 项，只填请求，其余字段留空，绝不携带草稿、状态或执行意图。第四跳只返回 Final。Final 必须含 verdict、非空 text、requests=[]。人工建议模式下 missing_items 或 rewrite_prompt 给出 suggested_reply。翻译问题用简明中文，改写保留所有约束。ask 结合真实聊天和工作区回答，predict_next 给出下一步建议。execution_intent 仅用于执行核验，不得与建议或状态同出，禁止自由文本执行。working_delta 仅记录变化，缺项用 null，不能修改 lockedConstraints。refs 只能为证据中出现的消息或摘要 ID，不能引用流式预览、路径或提交号。用 query 搜索，id 回读，path 从 diff 选取，仅本机可只读项目相对路径。\nSchema={}\n硬禁止区与L1={}\n证据={}",
             schema(),
@@ -551,6 +665,15 @@ mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗�
         text: &str,
         purpose: Purpose,
     ) -> Result<Conversation> {
+        self.prepare_with_intent(mode, text, purpose, None)
+    }
+    pub(crate) fn prepare_with_intent(
+        &mut self,
+        mode: AnalyzeMode,
+        text: &str,
+        purpose: Purpose,
+        intent: Option<&str>,
+    ) -> Result<Conversation> {
         if matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask) && text.trim().is_empty() {
             return Err(Error::Invalid);
         }
@@ -560,7 +683,7 @@ mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗�
             text
         };
         let mut visible = HashSet::new();
-        let prompt = self.prefix(mode, text, purpose, &mut visible)?;
+        let prompt = self.prefix(mode, text, purpose, intent, &mut visible)?;
         Ok(Conversation {
             mode,
             purpose,
@@ -723,7 +846,14 @@ mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗�
                 let mut result = json!({"type":"Final","schema_version":if legacy{2}else{3},"decision_kind":decision_kind,"verdict":verdict,"text":text,"refs":refs,"primary_action":action,"suggested_reply":suggested,"execution_intent":if run.purpose==Purpose::Execution{execution_intent}else{None},"usage":usage,"hop":hop});
                 if run.purpose != Purpose::Execution {
                     for ((key, _), extra) in EXTRA.into_iter().zip(extras) {
-                        result[key] = workspace::clean_value(vault, extra)?;
+                        result[key] = if key == "grill" {
+                            match extra {
+                                Some(v) => grill::clean_model_grill(&v, vault)?,
+                                None => Value::Null,
+                            }
+                        } else {
+                            workspace::clean_value(vault, extra)?
+                        };
                     }
                 }
                 return Ok(Some(result));
