@@ -190,47 +190,18 @@ fn automatic_boundaries_cooldown_and_manual_override() -> Result<()> {
     f.projection(1)?;
     let mut p = f.params();
     let s = f.service("echo '# advice'")?;
-    p["automatic"] = json!(true);
-    assert_eq!(
-        s.dispatch("companion:advisor:run", &p)["code"],
-        "INVALID_PARAMS"
-    );
     s.dispatch("companion:supervise:start", &p);
     let v = s.dispatch("companion:thread:state", &p);
-    assert_eq!(
-        v["advisorHint"]["triggerReason"], "project_bootstrap",
-        "{v}"
-    );
-    assert_eq!(v["advisorHint"]["nextAdvisorTurnsRemaining"], 0);
-    p["trigger"] = json!("bogus");
-    assert_eq!(
-        s.dispatch("companion:advisor:run", &p)["code"],
-        "INVALID_PARAMS"
-    );
+    assert_eq!(v["advisorHint"], Value::Null, "{v}");
+    p["automatic"] = json!(true);
     p["trigger"] = json!("project_bootstrap");
-    let v = s.dispatch("companion:advisor:run", &p);
-    assert_eq!(
-        v["brief"]["advisorNotes"][0]["trigger"], "project_bootstrap",
-        "{v}"
-    );
-    assert_eq!(v["brief"]["lastAdvisorProjectTurns"], 1);
-    let hint = &s.dispatch("companion:thread:state", &p)["advisorHint"];
-    assert_eq!(hint["autoRunsUsed"], 1);
-    assert_eq!(hint["maxAutoPerThread"], 20);
-    assert_eq!(hint["threadTurns"], 1);
-    assert_eq!(hint["triggerReason"], Value::Null);
-    assert_eq!(hint["nextAdvisorTurnsRemaining"], 20);
-    assert!(
-        hint["cooldownRemainingSecs"]
-            .as_u64()
-            .is_some_and(|s| s > 890 && s <= 900)
-    );
-    assert_eq!(
-        s.dispatch("companion:advisor:run", &p)["code"],
-        "INVALID_PARAMS"
-    );
+    let retired = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(retired["code"], "PROTOCOL_RETIRED", "{retired}");
+    assert_eq!(retired["retired"], true, "{retired}");
+    assert_eq!(retired["skipped"], true, "{retired}");
     p["automatic"] = json!(false);
     let manual = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(manual["ok"], true, "{manual}");
     assert_eq!(manual["advice"]["summary"], "# advice");
     assert_eq!(manual["brief"]["advisorNotes"][0]["trigger"], "manual");
     Ok(())
@@ -554,14 +525,9 @@ fn only_twenty_new_project_turns_trigger_after_bootstrap() -> Result<()> {
     f.projection(1)?;
     let mut p = f.params();
     p["automatic"] = json!(true);
-    let s = f.service("echo initial")?;
+    let s = f.service("exit 9")?;
     s.dispatch("companion:supervise:start", &p);
-    let run = s.dispatch("companion:advisor:run", &p);
-    assert_eq!(
-        run["brief"]["advisorNotes"][0]["trigger"], "project_bootstrap",
-        "{run}"
-    );
-    drop(s);
+    // Automatic radar is retired even with dirty files, multiple sessions, and 20+ turns.
     assert!(
         std::process::Command::new("git")
             .args(["init", "-q"])
@@ -572,17 +538,12 @@ fn only_twenty_new_project_turns_trigger_after_bootstrap() -> Result<()> {
     for i in 0..20 {
         fs::write(f.0.join(format!("project/f{i}")), "test")?;
     }
-    fs::create_dir(f.0.join("task-plans"))?;
-    fs::write(
-        f.0.join("task-plans/t.json"),
-        json!({"threadId":"t","steps":[{"text":"pending","status":"pending"}]}).to_string(),
-    )?;
     let db = rusqlite::Connection::open(f.0.join("projection.sqlite"))?;
     db.execute_batch(
         "INSERT INTO orchestration_v2_projection_threads VALUES('a','p'), ('b','p'), ('c','p');
         INSERT INTO orchestration_events VALUES('thread','t',2);",
     )?;
-    for i in 2..=20 {
+    for i in 2..=21 {
         db.execute(
             "INSERT INTO orchestration_v2_projection_messages VALUES(?,?,'user',?,?)",
             rusqlite::params![
@@ -593,41 +554,13 @@ fn only_twenty_new_project_turns_trigger_after_bootstrap() -> Result<()> {
             ],
         )?;
     }
-    let s = f.service("echo due")?;
-    s.dispatch("companion:supervise:start", &p);
-    for _ in 0..3 {
-        assert_eq!(
-            s.dispatch("companion:analyze", &p)["analysis"]["verdict"],
-            "missing_items"
-        );
-    }
     let v = s.dispatch("companion:thread:state", &p);
     assert_eq!(v["workspaceSummary"]["dirtyFiles"], 20, "{v}");
-    let h = &v["advisorHint"];
-    assert_eq!(h["threadTurns"], 15);
-    assert_eq!(h["projectSessions"], 4);
-    assert_eq!(h["projectTurns"], 20);
-    assert_eq!(h["triggerReason"], Value::Null);
-    assert_eq!(h["nextAdvisorTurnsRemaining"], 1);
-    assert_eq!(
-        s.dispatch("companion:advisor:run", &p)["code"],
-        "INVALID_PARAMS"
-    );
-    db.execute(
-        "INSERT INTO orchestration_v2_projection_messages VALUES('b','m21','user',?,21)",
-        [json!({"text":"ship"}).to_string()],
-    )?;
-    let v = s.dispatch("companion:thread:state", &p);
-    assert_eq!(v["advisorHint"]["nextAdvisorTurnsRemaining"], 0);
-    assert_eq!(v["advisorHint"]["triggerReason"], "project_turns_due");
-    let run = s.dispatch("companion:advisor:run", &p);
-    assert_eq!(run["brief"]["lastAdvisorProjectTurns"], 21, "{run}");
-    drop(s);
-    let s = f.service("exit 9")?;
-    s.dispatch("companion:supervise:start", &p);
-    let h = &s.dispatch("companion:thread:state", &p)["advisorHint"];
-    assert_eq!(h["triggerReason"], Value::Null);
-    assert_eq!(h["nextAdvisorTurnsRemaining"], 20);
+    assert_eq!(v["advisorHint"], Value::Null, "{v}");
+    let auto_run = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(auto_run["code"], "PROTOCOL_RETIRED", "{auto_run}");
+    assert_eq!(auto_run["retired"], true);
+    assert_eq!(auto_run["skipped"], true);
     Ok(())
 }
 
@@ -740,59 +673,23 @@ fn project_turns_due_across_sessions_and_service_restart() -> Result<()> {
     p["threadId"] = json!("t1");
     s1.dispatch("companion:supervise:start", &p);
     let v = s1.dispatch("companion:thread:state", &p);
-    // Mirror threadTurns counts x3 (payload streaming, column 0); projectTurns
-    // excludes it via payload check, hence 8 vs 20 (not 21).
-    assert_eq!(v["advisorHint"]["threadTurns"], 8, "{v}");
-    assert_eq!(v["advisorHint"]["projectTurns"], 20, "{v}");
-    assert_eq!(v["advisorHint"]["projectSessions"], 3, "{v}");
-    assert_eq!(
-        v["advisorHint"]["triggerReason"], "project_bootstrap",
-        "{v}"
-    );
+    assert_eq!(v["advisorHint"], Value::Null, "{v}");
     p["automatic"] = json!(true);
-    p["trigger"] = json!("project_bootstrap");
-    let run = s1.dispatch("companion:advisor:run", &p);
-    assert_eq!(run["ok"], true, "{run}");
-    assert_eq!(run["brief"]["lastAdvisorProjectTurns"], 20);
-    assert_eq!(run["brief"]["lastAdvisorProjectSessions"], 3);
+    let auto = s1.dispatch("companion:advisor:run", &p);
+    assert_eq!(auto["code"], "PROTOCOL_RETIRED", "{auto}");
+    assert_eq!(auto["retired"], true);
+    // Manual advisor still records project turns & sessions accurately.
+    p["automatic"] = json!(false);
+    let manual = s1.dispatch("companion:advisor:run", &p);
+    assert_eq!(manual["ok"], true, "{manual}");
+    assert_eq!(manual["brief"]["lastAdvisorProjectTurns"], 20);
+    assert_eq!(manual["brief"]["lastAdvisorProjectSessions"], 3);
     drop(s1);
-    let s2 = f.service("echo '# restarted advice'")?;
+    let s2 = f.service("exit 9")?;
     s2.dispatch("companion:supervise:start", &p);
-    let restarted = s2.dispatch("companion:thread:state", &p);
     assert_eq!(
-        restarted["advisorHint"]["triggerReason"],
-        Value::Null,
-        "{restarted}"
-    );
-    for i in 8..=26 {
-        db.execute(
-            "INSERT INTO orchestration_v2_projection_messages VALUES('t2',?,'user',?,?,0)",
-            rusqlite::params![format!("t2-m{i}"), json!({"text":"ship"}).to_string(), seq],
-        )?;
-        seq += 1;
-    }
-    let before_next = s2.dispatch("companion:thread:state", &p);
-    assert_eq!(
-        before_next["advisorHint"]["projectTurns"], 39,
-        "{before_next}"
-    );
-    assert_eq!(
-        before_next["advisorHint"]["triggerReason"],
-        Value::Null,
-        "{before_next}"
-    );
-    db.execute(
-        "INSERT INTO orchestration_v2_projection_messages VALUES('t2','t2-m27','user',?,?,0)",
-        rusqlite::params![json!({"text":"ship"}).to_string(), seq],
-    )?;
-    let next_multiple = s2.dispatch("companion:thread:state", &p);
-    assert_eq!(
-        next_multiple["advisorHint"]["projectTurns"], 40,
-        "{next_multiple}"
-    );
-    assert_eq!(
-        next_multiple["advisorHint"]["triggerReason"], "project_turns_due",
-        "{next_multiple}"
+        s2.dispatch("companion:thread:state", &p)["advisorHint"],
+        Value::Null
     );
     Ok(())
 }
@@ -1036,13 +933,13 @@ fn advisor_releases_same_thread_queue() -> Result<()> {
         for v in &results {
             assert_eq!(v["ok"], true, "{v}");
         }
-        assert_eq!(results[1]["advisorHint"]["advisorRunning"], true);
+        assert_eq!(results[1]["advisorHint"], Value::Null);
         assert_eq!(done["ok"], true, "{done}");
         Ok(())
     })?;
     assert_eq!(
-        s.dispatch("companion:thread:state", &p)["advisorHint"]["advisorRunning"],
-        false
+        s.dispatch("companion:thread:state", &p)["advisorHint"],
+        Value::Null
     );
     assert!(read_brief(&f.0, &project_brief_key("p")?)?.is_none());
     Ok(())
@@ -1202,8 +1099,8 @@ fn config_change_cancels_advisor_and_discards_late_success() -> Result<()> {
         Ok(())
     })?;
     assert_eq!(
-        s.dispatch("companion:thread:state", &p)["advisorHint"]["advisorRunning"],
-        false
+        s.dispatch("companion:thread:state", &p)["advisorHint"],
+        Value::Null
     );
     assert!(!f.dir()?.join("PROJECT_BRIEF.json").exists());
     Ok(())
@@ -1217,20 +1114,17 @@ fn failed_auto_reserves_quota_and_releases_project() -> Result<()> {
     let s = f.service("exit 4")?;
     s.dispatch("companion:supervise:start", &p);
     p["automatic"] = json!(true);
+    // Automatic advisor is retired: zero CLI execution, immediate retired/skipped response.
+    let retired = s.dispatch("companion:advisor:run", &p);
+    assert_eq!(retired["code"], "PROTOCOL_RETIRED", "{retired}");
+    assert_eq!(retired["retired"], true);
+    assert_eq!(retired["skipped"], true);
     assert_eq!(
-        s.dispatch("companion:advisor:run", &p)["code"],
-        "DEADLINE_EXCEEDED"
-    );
-    let h = &s.dispatch("companion:thread:state", &p)["advisorHint"];
-    assert_eq!(h["advisorRunning"], false);
-    assert_eq!(h["autoRunsUsed"], 1);
-    assert_eq!(h["nextAdvisorTurnsRemaining"], 20);
-    assert_eq!(h["triggerReason"], Value::Null);
-    assert_eq!(
-        s.dispatch("companion:advisor:run", &p)["code"],
-        "INVALID_PARAMS"
+        s.dispatch("companion:thread:state", &p)["advisorHint"],
+        Value::Null
     );
     assert!(!f.dir()?.join("PROJECT_BRIEF.json").exists());
+    // Manual advisor still invokes CLI and propagates DEADLINE_EXCEEDED.
     p["automatic"] = json!(false);
     assert_eq!(
         s.dispatch("companion:advisor:run", &p)["code"],

@@ -48,6 +48,51 @@ pub struct WorkspaceContext {
     pub sibling_threads: Vec<SiblingThread>,
     pub live_activity: Option<LiveActivity>,
     pub bloat_signals: BloatSignals,
+    pub test_evidence: TestEvidence,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestEvidence {
+    pub has_recent_test_tool: bool,
+    pub note: String,
+}
+
+fn infer_test_evidence(activity: Option<&LiveActivity>) -> TestEvidence {
+    const TEST_MARKERS: [&str; 13] = [
+        "cargo test",
+        "cargo clippy",
+        "npm test",
+        "pnpm test",
+        "yarn test",
+        "node --test",
+        "pytest",
+        "vitest",
+        "jest",
+        "go test",
+        "rust-gate",
+        "verify",
+        "unit test",
+    ];
+    let has_recent_test_tool = activity.is_some_and(|act| {
+        act.recent_items.iter().any(|item| {
+            let ty = item.item_type.to_ascii_lowercase();
+            let label = item.label.to_ascii_lowercase();
+            TEST_MARKERS
+                .iter()
+                .any(|marker| ty.contains(marker) || label.contains(marker))
+        })
+    });
+    let note = if has_recent_test_tool {
+        "最近工具活动中观测到测试或验证相关记录，仍需核对真实输出结论。".to_owned()
+    } else {
+        "最近工具列表中未见显式测试工具记录；但工具列表缺失不能作为“未运行测试”的铁证，禁止据此武断指控未实测。"
+            .to_owned()
+    };
+    TestEvidence {
+        has_recent_test_tool,
+        note,
+    }
 }
 
 #[derive(Serialize)]
@@ -287,13 +332,16 @@ impl<'a> Workspace<'a> {
                     .map(str::to_owned)
             })
             .collect();
+        let live_activity = self.live_activity();
+        let test_evidence = infer_test_evidence(live_activity.as_ref());
         Ok(WorkspaceContext {
-            live_activity: self.live_activity(),
+            live_activity,
             bloat_signals: BloatSignals {
                 oversized_dirty_files,
                 diff_churn_lines,
                 wiki_docs,
             },
+            test_evidence,
             tree,
             docs: docs(&self.guard),
             git,

@@ -10,6 +10,119 @@ pub const CTO_ANTI_BLOAT_RULE: &str = "【顶级 CTO 防膨胀总纲】\
 证据驱动：结论必须锚定已核实的现场证据，缺证据就先读再断，绝不拍脑袋猜测。\
 架构大改永不自动托管：涉及架构变更、状态机重构、资金或权限红线的决策一律交老板人工拍板，严禁自动执行。";
 
+/// Stable (defense/subtraction) CTO mode rule.
+pub const STABLE_MODE_RULE: &str = "【稳定模式（守城减法）】\
+最小改动、先删后加、绝不无端推进大重构。只针对已有明确证据的红线冲突、越界膨胀、验收缺失或同类复犯给出 1 句精准纠偏；禁止输出 active_explore 或缺乏现场实证的架构重写建议。";
+
+/// Active (5-lens exploration under anti-bloat discipline) CTO mode rule.
+pub const ACTIVE_MODE_RULE: &str = "【积极模式（五维发散透镜，严守防膨胀总纲）】\
+在已核实证据前提下，可从五维视角识别高价值打磨机会：①100x 性能瓶颈与基准 ②删掉一半代码保全部功能 ③极端边界与逻辑漏洞 ④无限 Token 视角重审最优方案 ⑤顶级工程师打磨体验。\
+每条积极提案必须同时答清四问：依据是什么 / 业务收益是什么 / 顺手删掉或替换哪段旧逻辑 / 是否需要老板明确授权；任何架构大改永不自动托管。";
+
+/// Selects the active CTO mode rule (`"active"` vs default `"stable"`).
+pub fn mode_rule(mode: &str) -> &'static str {
+    if mode == "active" {
+        ACTIVE_MODE_RULE
+    } else {
+        STABLE_MODE_RULE
+    }
+}
+
+/// Complete list of the 6 heavy armory intents (`#2`, `#4`–`#8`).
+pub const ARMORY_INTENTS: [&str; 6] = [
+    "armory:first",
+    "armory:100x",
+    "armory:cut50",
+    "armory:hunt",
+    "armory:redteam",
+    "armory:immune",
+];
+
+/// Returns `true` if `intent` is one of the 6 heavy armory intents.
+pub fn is_armory_intent(intent: &str) -> bool {
+    ARMORY_INTENTS.contains(&intent)
+}
+
+/// Returns the dedicated prompt rule for each of the 6 heavy armory intents (`#2`, `#4`–`#8`).
+/// Armory prompts are strictly for manual boss consultation and never enter L2 auto-execution.
+pub fn armory_prompt_for_intent(intent: &str) -> Option<&'static str> {
+    match intent {
+        "armory:first" => Some(
+            "【兵器库 #2 · 第一性原理拆解（仅人工决策，严禁自动托管）】\
+抛开历史包袱与局部修补，从业务终局和核心物理/数据约束重新推演最短路径：\
+1) 拆出当前方案里真正不可妥协的 2–3 条本质约束；\
+2) 标出哪些现有中间层只是历史惯性产物、可直接砍掉；\
+3) 给出最简替代路线、顺手可删的旧逻辑以及迁移风险，交老板拍板。",
+        ),
+        "armory:100x" => Some(
+            "【兵器库 #4 · 100 倍性能基准与瓶颈定位（仅人工决策，严禁自动托管）】\
+围绕实测热点而非臆测做数量级性能诊断：\
+1) 指出当前链路里真正卡吞吐、延迟或内存的 1–2 个主导瓶颈，并说明如何量化基准；\
+2) 对比渐进微调与数量级重构的收益/复杂度权衡，严禁为假设流量叠无用缓存；\
+3) 明确优化落地后顺手移除的旧慢路径及回归基线。",
+        ),
+        "armory:cut50" => Some(
+            "【兵器库 #5 · 删掉一半代码保留全部功能（仅人工决策，严禁自动托管）】\
+以极限减法审视当前改动与周边模块：\
+1) 列出所有重复抽象、防御性死分支、过度配置和可合并的数据流；\
+2) 说明删减合并后如何 100% 保持既有行为与边界语义不变；\
+3) 给出先删后改的执行顺序和最小验证闭环。",
+        ),
+        "armory:hunt" => Some(
+            "【兵器库 #6 · 极端边界条件与逻辑漏洞狩猎（仅人工决策，严禁自动托管）】\
+针对当前改动做对抗性边界审计：\
+1) 重点排查空值/极值/并发竞态/重入/热重载中断/权限越界/脱敏绕过/状态机非法跃迁；\
+2) 每条漏洞必须指明具体触发路径、真实业务后果和最小复现反例；\
+3) 按致命度排序，优先给出直修根因的 1 刀方案。",
+        ),
+        "armory:redteam" => Some(
+            "【兵器库 #7 · 上线前红队审查与回归防线（仅人工决策，严禁自动托管）】\
+站在最挑剔的上线守门人角度做发布前红队核验：\
+1) 逐条核对已锁定红线、数据契约兼容性、回滚安全与未实测盲区；\
+2) 指出一旦上线最可能引发事故或返工的 1–3 个硬缺口；\
+3) 给出放行前必须补齐的可机测门禁与实证清单。",
+        ),
+        "armory:immune" => Some(
+            "【兵器库 #8 · 同类 Bug 永久免疫与防复发护栏（仅人工决策，严禁自动托管）】\
+针对反复出现的同类缺陷，设计一次根治的永久免疫机制：\
+1) 提炼该类错误反复复发的共性根因，禁止再打表面创可贴；\
+2) 设计能把此类错误前移到编译期、类型系统、数据库约束或自动化契约测试的结构性护栏；\
+3) 明确可顺手清理的旧临时补丁与永久回归用例。",
+        ),
+        _ => None,
+    }
+}
+
+/// Seven-symptom one-liner correction rubric with strict anti-false-positive gates.
+pub const SEVEN_SYMPTOMS_RULE: &str = "【7 症状一句话纠偏规范（宁漏勿滥报，每轮最多 1 项）】\
+仅在确凿证据下填写 signal{kind, reason}，严格从以下 7 类按优先级 1→7 选取最致命 1 项，无确凿问题则填 null：\
+1) redline_conflict：触犯已锁定红线、禁区或硬约束；\
+2) scope_bloat：越界膨胀、画蛇添足、只加不删或擅改无关范围；\
+3) missing_verification：声明完成却缺失可核实实测结果或漏跑既有验收（严禁仅凭工具列表未见测试记录就武断指控没跑测试，证据不足时仅温和提醒补充实测输出）；\
+4) repeat_mistake：同类错误跨轮次复犯，需推动永久免疫；\
+5) root_cause_bypass：打创可贴、绕过校验、治标不治本；\
+6) jargon_or_vague：回复充斥底层黑话或含糊其辞，老板看不懂业务影响；\
+7) active_explore：仅 strategy.mode=\"active\" 且有明确实证时放行的高价值五维打磨提案（stable 模式永久禁发）。\
+纠偏文案用 1 句大白话说清问题与下一步动作。";
+
+/// Tab context prediction quality lock enforcing concrete plain-language next steps.
+pub fn tab_prediction_rule(tab_length: Option<&str>) -> &'static str {
+    match tab_length {
+        Some("short") => {
+            "【Tab 上下文预测质量锁（精简档 40–80 字）】\
+suggested_reply 必须综合项目战略卡、当前会话工作态与主会话真实进展，生成 1–2 句、约 40–80 字的中文大白话下一步具体指令；严禁输出“继续吧”“好的”“下一步”“行”“可以”等敷衍短词。"
+        }
+        Some("long") => {
+            "【Tab 上下文预测质量锁（详尽档 80–160 字）】\
+suggested_reply 必须综合项目战略卡、当前会话工作态与主会话真实进展，生成 2–3 句、约 80–160 字的中文大白话下一步具体指令，讲清要做什么、守住哪条红线以及如何验收；严禁输出“继续吧”“好的”“下一步”“行”“可以”等敷衍短词。"
+        }
+        _ => {
+            "【Tab 上下文预测质量锁（标准档 60–120 字，允许范围 40–160 字）】\
+suggested_reply 必须综合项目战略卡、当前会话工作态与主会话真实进展，生成 1–3 句、约 60–120 字（整体 40–160 字）的中文大白话下一步具体指令；严禁输出“继续吧”“好的”“下一步”“行”“可以”等敷衍短词。"
+        }
+    }
+}
+
 /// Boss `#1` requirement deep grilling & vocabulary elevation rule.
 pub const GRILL_ME_PROMPT_RULE: &str = "【需求互搏与词汇升维规范】\
 智能分流：遇到 /btw 或明确的随手快问时，直接给出简洁答复，保持 grill 为 null 或返回 grill.action=\"direct_fast_answer\"（旁路快问保持 grill 为 null 或 direct_fast_answer 均不会破坏已进行中的拍板状态或已拍板交付包）；遇到明确 /grill 或存在关键歧义的新需求时，按状态机推进 grill。\

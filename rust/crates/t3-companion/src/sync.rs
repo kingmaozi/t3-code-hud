@@ -310,6 +310,36 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
     }
     Ok(batch)
 }
+fn l2_attempt_eligible(pending: &store::v3::L2PendingAttempt) -> bool {
+    matches!(
+        pending.state.as_str(),
+        "claimed" | "sent_unknown" | "confirmed"
+    ) && pending
+        .claim_auth_generation
+        .is_none_or(|auth_gen| auth_gen == pending.current_auth_generation)
+}
+fn l2_row_matches_pending(
+    row: &Incoming,
+    existing: Option<&Message>,
+    batch_seq: i64,
+    pending: &store::v3::L2PendingAttempt,
+) -> bool {
+    if row.role != "user" || !matches!(row.actor, Actor::Human | Actor::CompanionAuto) {
+        return false;
+    }
+    if batch_seq <= pending.source_sequence
+        && !existing.is_some_and(|m| m.seq > pending.source_sequence)
+    {
+        return false;
+    }
+    if row.actor != Actor::CompanionAuto && !existing.is_none_or(|m| m.streaming) {
+        return false;
+    }
+    let raw_digest = t3_core::sha256_hex(row.text.as_bytes());
+    let trimmed_digest = t3_core::sha256_hex(row.text.trim().as_bytes());
+    pending.draft_digest.eq_ignore_ascii_case(&raw_digest)
+        || pending.draft_digest.eq_ignore_ascii_case(&trimmed_digest)
+}
 impl Store {
     pub fn sync_local(&mut self, scope: &ScopeKey, path: &Path) -> Result<SyncReport> {
         if scope.environment_id != "local" {
@@ -374,7 +404,12 @@ impl Store {
             },
         )
     }
-    fn apply_batch(&mut self, scope: &ScopeKey, old: Cursor, batch: Batch) -> Result<SyncReport> {
+    fn apply_batch(
+        &mut self,
+        scope: &ScopeKey,
+        old: Cursor,
+        mut batch: Batch,
+    ) -> Result<SyncReport> {
         let key = scope.canonical()?;
         let mut report = SyncReport {
             sequence: batch.sequence,
@@ -396,6 +431,7 @@ impl Store {
         if current.sequence != old.sequence || current.pending != old.pending {
             return Err(Error::CasConflict);
         }
+        let mut pending_l2 = store::v3::read_l2_pending_attempt(&tx, scope)?;
         let mapped = batch
             .rows
             .iter()
@@ -416,7 +452,37 @@ impl Store {
                 }
             }
         }
-        for (row, id) in batch.rows.iter().zip(&mapped) {
+        let selected_bind_id = if let Some(pending) = pending_l2.as_ref()
+            && l2_attempt_eligible(pending)
+            && pending.matched_message_id.is_none()
+        {
+            let mut best: Option<((bool, i64, usize), String)> = None;
+            for (idx, (row, id)) in batch.rows.iter().zip(&mapped).enumerate() {
+                if row.deleted
+                    || row.role != "user"
+                    || !matches!(row.actor, Actor::Human | Actor::CompanionAuto)
+                {
+                    continue;
+                }
+                let existing = store::v3::existing_message(&tx, &key, id)?;
+                if existing
+                    .as_ref()
+                    .is_some_and(|m| m.actor == Actor::CompanionAuto)
+                {
+                    continue;
+                }
+                if l2_row_matches_pending(row, existing.as_ref(), batch.sequence, pending) {
+                    let rank = (row.actor != Actor::CompanionAuto, row.created_at_ms, idx);
+                    if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                        best = Some((rank, id.clone()));
+                    }
+                }
+            }
+            best.map(|(_, id)| id)
+        } else {
+            None
+        };
+        for (row, id) in batch.rows.iter_mut().zip(&mapped) {
             // The cursor orders projection removals, including those with no
             // message version. Preserve the last known version on the tombstone.
             if row.deleted {
@@ -426,8 +492,36 @@ impl Store {
                 }
                 continue;
             }
+            let existing = store::v3::existing_message(&tx, &key, id)?;
+            let mut bind_attempt_id: Option<String> = None;
+            if existing
+                .as_ref()
+                .is_some_and(|m| m.actor == Actor::CompanionAuto)
+            {
+                row.actor = Actor::CompanionAuto;
+            } else if let Some(pending) = pending_l2.as_ref()
+                && l2_attempt_eligible(pending)
+                && pending.matched_message_id.as_deref().map_or(
+                    selected_bind_id.as_deref() == Some(id.as_str()),
+                    |matched| matched == id.as_str(),
+                )
+                && l2_row_matches_pending(row, existing.as_ref(), batch.sequence, pending)
+            {
+                row.actor = Actor::CompanionAuto;
+                if pending.matched_message_id.is_none() {
+                    bind_attempt_id = Some(pending.attempt_id.clone());
+                }
+            }
             match Store::apply_message(&tx, vault, &key, id, row) {
-                Ok(changed) => report.changed += usize::from(changed),
+                Ok(changed) => {
+                    report.changed += usize::from(changed);
+                    if let Some(attempt_id) = bind_attempt_id {
+                        store::v3::bind_l2_matched_message(&tx, scope, &attempt_id, id)?;
+                        if let Some(pending) = pending_l2.as_mut() {
+                            pending.matched_message_id = Some(id.clone());
+                        }
+                    }
+                }
                 Err(Error::Blocked) => report.blocked += 1,
                 Err(e) => return Err(e),
             }

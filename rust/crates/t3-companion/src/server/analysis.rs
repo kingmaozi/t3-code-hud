@@ -93,9 +93,16 @@ impl Service {
         let db = state.store.as_mut().ok_or(Error::Unavailable)?;
         let mut session = Session::read(&db.db, scope)?;
         if !auto && let Some(analysis) = db.replay(scope, &request)? {
-            return Ok(
-                json!({"analysis":analysis,"replayed":true,"revision":db.revision(scope)?,"sessionRevision":session.revision,"rounds":session.rounds(),"grill":session.grill}),
-            );
+            return Ok(json!({
+                "analysis": analysis,
+                "executionDraft": Value::Null,
+                "supervision": Value::Null,
+                "replayed": true,
+                "revision": db.revision(scope)?,
+                "sessionRevision": session.revision,
+                "rounds": session.rounds(),
+                "grill": session.grill
+            }));
         }
         if p.get("baseRevision")
             .is_some_and(|v| *v != session.revision)
@@ -132,11 +139,13 @@ impl Service {
                 let normalized_grill = grill::normalize_value(&session.grill)
                     .unwrap_or_else(|_| grill::default_state_value());
                 return Ok(json!({
-                    "analysis":protocol::fallback(),
-                    "sessionRevision":session.revision,
-                    "revision":db.revision(scope)?,
-                    "rounds":session.rounds(),
-                    "grill":normalized_grill
+                    "analysis": protocol::fallback(),
+                    "executionDraft": Value::Null,
+                    "supervision": Value::Null,
+                    "sessionRevision": session.revision,
+                    "revision": db.revision(scope)?,
+                    "rounds": session.rounds(),
+                    "grill": normalized_grill
                 }));
             }
             other => other?,
@@ -150,6 +159,7 @@ impl Service {
             {
                 return Err(Error::CasConflict);
             }
+            let live_supervising = state.supervising;
             let db = state.store.as_mut().ok_or(Error::Unavailable)?;
             let live = Session::read(&db.db, scope)?;
             if (live.generation, live.revision) != (session.generation, session.revision)
@@ -157,6 +167,8 @@ impl Service {
             {
                 return Err(Error::CasConflict);
             }
+            let strategy_card = store::v3::card(&db.db, scope)?;
+            let strategy_mode = strategy_card["mode"].as_str().unwrap_or("stable");
             let mut analysis = Analysis {
                 store: db,
                 scope,
@@ -177,6 +189,21 @@ impl Service {
                 result["suggested_reply"] = Value::Null;
                 result["primary_action"] = Value::Null;
             }
+            let exec_intent: Option<ExecutionIntent> = if p["protocolVersion"] == 3 {
+                serde_json::from_value(result["execution_intent"].clone()).ok()
+            } else {
+                None
+            };
+            let execution_draft = supervision::resolve_execution_draft(
+                purpose,
+                exec_intent,
+                live_supervising,
+                cfg.muted_threads.contains(&scope.thread_id),
+                session.rounds(),
+                u64::from(cfg.supervision.max_rounds),
+                strategy_mode,
+                intent,
+            );
             let through = ((mode == AnalyzeMode::Verdict
                 || (mode == AnalyzeMode::Director && text.trim().is_empty()))
                 && result["verdict"] != "insufficient_evidence")
@@ -226,10 +253,35 @@ impl Service {
                     strategy_revision,
                 },
             )?;
+            let supervision_outcome = if purpose != Purpose::Execution {
+                let candidates = supervision::extract_model_candidates(&result, context.as_ref());
+                let adjudicated = supervision::adjudicate(
+                    db,
+                    scope,
+                    &supervision::AdjudicationInput {
+                        mode: strategy_mode,
+                        preferences: &strategy_card["preferences"],
+                        sequence,
+                        now_ms: t3_memory::time::now_epoch_ms(),
+                        verdict: result["verdict"].as_str(),
+                        workspace: context.as_ref(),
+                        candidates: &candidates,
+                    },
+                )?;
+                serde_json::to_value(adjudicated)?
+            } else {
+                Value::Null
+            };
             *active = None;
-            return Ok(
-                json!({"analysis":result,"sessionRevision":session.revision,"revision":db.revision(scope)?,"rounds":session.rounds(),"grill":session.grill}),
-            );
+            return Ok(json!({
+                "analysis": result,
+                "executionDraft": execution_draft,
+                "supervision": supervision_outcome,
+                "sessionRevision": session.revision,
+                "revision": db.revision(scope)?,
+                "rounds": session.rounds(),
+                "grill": session.grill
+            }));
         }
     }
 }

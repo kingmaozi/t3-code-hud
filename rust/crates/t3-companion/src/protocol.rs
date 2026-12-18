@@ -134,6 +134,9 @@ const EXTRA: [(&str, &[&str]); 4] = [
 ];
 fn decode_reply(text: &str) -> Result<Reply> {
     let mut v: Value = serde_json::from_str(text)?;
+    if v.get("execution_draft").is_some() || v.get("executionDraft").is_some() {
+        return Err(Error::Invalid);
+    }
     let new = [
         "suggested_reply",
         "execution_intent",
@@ -177,6 +180,12 @@ fn decode_reply(text: &str) -> Result<Reply> {
                         !names.contains(&k.as_str())
                             || !(val.is_null() || val.as_str().is_some_and(|s| s.len() <= 16384))
                     }) {
+                        return Err(Error::Invalid);
+                    }
+                    if key == "signal"
+                        && let Some(kind) = obj.get("kind").and_then(Value::as_str)
+                        && supervision::SymptomKind::from_str_kind(kind).is_none()
+                    {
                         return Err(Error::Invalid);
                     }
                 }
@@ -294,6 +303,37 @@ pub fn schema() -> Value {
         ]
     });
 
+    let signal_schema = json!({
+        "anyOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "reason"],
+                "properties": {
+                    "kind": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": [
+                                    "redline_conflict",
+                                    "scope_bloat",
+                                    "missing_verification",
+                                    "repeat_mistake",
+                                    "root_cause_bypass",
+                                    "jargon_or_vague",
+                                    "active_explore"
+                                ]
+                            },
+                            {"type": "null"}
+                        ]
+                    },
+                    "reason": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+                }
+            },
+            {"type": "null"}
+        ]
+    });
+
     json!({
         "type": "object",
         "required": ["type", "verdict", "decision_kind", "text", "refs", "schema_version","suggested_reply","execution_intent","working_delta","strategy_candidate","signal","grill","requests"],
@@ -320,7 +360,7 @@ pub fn schema() -> Value {
             "schema_version":{"type":"integer","enum":[3]},
             "suggested_reply":{"anyOf":[{"type":"string"},{"type":"null"}]},
             "execution_intent":{"anyOf":[{"type":"string","enum":["request_existing_verification","fill_missing_result","recheck_public_acceptance"]},{"type":"null"}]},
-            "working_delta":extra(EXTRA[0].1),"strategy_candidate":extra(EXTRA[1].1),"signal":extra(EXTRA[2].1),"grill":grill_schema,
+            "working_delta":extra(EXTRA[0].1),"strategy_candidate":extra(EXTRA[1].1),"signal":signal_schema,"grill":grill_schema,
             "requests": {
                 "type": "array",
                 "items": {
@@ -526,11 +566,35 @@ impl<'a> Analysis<'a> {
         } else {
             prompts_v3::CTO_ANTI_BLOAT_RULE
         };
+        let strategy_mode = data["strategy"]["mode"].as_str().unwrap_or("stable");
+        let mode_rule = if purpose == Purpose::Execution {
+            ""
+        } else {
+            prompts_v3::mode_rule(strategy_mode)
+        };
+        let symptoms_rule = if purpose == Purpose::Execution {
+            ""
+        } else {
+            prompts_v3::SEVEN_SYMPTOMS_RULE
+        };
+        let armory_rule = if purpose == Purpose::Manual {
+            intent
+                .and_then(prompts_v3::armory_prompt_for_intent)
+                .unwrap_or("")
+        } else {
+            ""
+        };
+        let tab_rule = if purpose == Purpose::Execution {
+            ""
+        } else {
+            prompts_v3::tab_prediction_rule(data["strategy"]["preferences"]["tabLength"].as_str())
+        };
         let grill_step = data["grillState"]["step"].as_str().unwrap_or("idle");
         let grill_locked = matches!(grill_step, "review" | "approved" | "package_ready");
         let grill_rule = if purpose == Purpose::Manual
             && mode == AnalyzeMode::Ask
             && intent != Some("btw")
+            && armory_rule.is_empty()
             && (!grill_locked || intent == Some("grill"))
         {
             prompts_v3::GRILL_ME_PROMPT_RULE
@@ -538,7 +602,7 @@ impl<'a> Analysis<'a> {
             ""
         };
         Ok(format!(
-            "{policy}{CTO_SPEAK_RULE}{anti_bloat}{grill_rule}text 是面向老板的正文。只读核查，可通过 NeedRead 核实代码、diff 和文件。严守禁止项，绝不猜测、改写或展开占位符。只输出一个 JSON。schema_version 必须为 3。suggested_reply 仅供人工采纳，40～160 字。{DRAFT_FORMAT}
+            "{policy}{CTO_SPEAK_RULE}{anti_bloat}{mode_rule}{symptoms_rule}{armory_rule}{tab_rule}{grill_rule}text 是面向老板的正文。只读核查，可通过 NeedRead 核实代码、diff 和文件。严守禁止项，绝不猜测、改写或展开占位符。只输出一个 JSON。schema_version 必须为 3。suggested_reply 仅供人工采纳，40～160 字。{DRAFT_FORMAT}
 mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗漏、跑偏、未实测项和职责膨胀；不凭行数下结论。完结无需继续督促时返回 complete、ready_to_close。输入非空时结合 liveActivity、liveStreamingPreview 和现场证据回答进度，讨论范围、权限、异常和验收。strategy.mode 为 active 时主动讨论未定边界，stable 时只提示关键问题。
 优先 Final。证据不足最多三轮 NeedRead，每轮 1 至 4 项，只填请求，其余字段留空，绝不携带草稿、状态或执行意图。第四跳只返回 Final。Final 必须含 verdict、非空 text、requests=[]。人工建议模式下 missing_items 或 rewrite_prompt 给出 suggested_reply。翻译问题用简明中文，改写保留所有约束。ask 结合真实聊天和工作区回答，predict_next 给出下一步建议。execution_intent 仅用于执行核验，不得与建议或状态同出，禁止自由文本执行。working_delta 仅记录变化，缺项用 null，不能修改 lockedConstraints。refs 只能为证据中出现的消息或摘要 ID，不能引用流式预览、路径或提交号。用 query 搜索，id 回读，path 从 diff 选取，仅本机可只读项目相对路径。\nSchema={}\n硬禁止区与L1={}\n证据={}",
             schema(),

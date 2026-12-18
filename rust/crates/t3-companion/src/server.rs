@@ -24,7 +24,7 @@ use t3_core::SafePathGuard;
 mod analysis;
 mod handoff;
 mod socket;
-use handoff::{Handoff, ProjectState};
+use handoff::ProjectState;
 use socket::{admit_peer, current_euid};
 pub use socket::{bind, socket_dir};
 
@@ -389,42 +389,28 @@ impl Service {
                 Path::new(p["statePath"].as_str()?),
             )
         };
-        let handoff = Handoff {
-            service: self,
-            scope,
-            cfg,
-            db,
-            supervising: state.supervising,
-        };
         match action {
             "companion:thread:state" | "companion:thread:reportRemoteProjection" => {
                 let ws = workspace();
                 let raw = ws.as_ref().map(workspace::Workspace::summary);
                 let summary = raw
                     .as_ref()
-                    .map(|s| workspace::clean_value(handoff.db.session(scope)?, s))
+                    .map(|s| workspace::clean_value(db.session(scope)?, s))
                     .transpose()?;
 
-                let last_message_at_ms: Option<i64> = handoff.db.db.query_row(
+                let last_message_at_ms: Option<i64> = db.db.query_row(
                     "SELECT MAX(created_at_ms) FROM companion_messages
                      WHERE scope_key=? AND deleted=0 AND streaming_state=0",
                     [scope.canonical()?],
                     |r| r.get(0),
                 )?;
-                let hint = if local {
-                    let activity = ws
-                        .as_ref()
-                        .map(|w| w.project_activity())
-                        .unwrap_or_default();
-                    handoff.hint(raw.as_ref(), activity)?
-                } else {
-                    Value::Null
-                };
+                let hint = handoff::hint();
                 let session = Session::read(&db.db, scope)?;
                 let grill_state = grill::normalize_value(&session.grill)?;
                 let c = card(&db.db, scope)?;
+                let observations = store::v3::list_observations(&db.db, scope, 50)?;
                 Ok(
-                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
             "companion:chat:history" => {
@@ -451,17 +437,17 @@ impl Service {
             }
             "companion:ledger:confirm" | "companion:ledger:forget" => {
                 let revision = if action.ends_with(":confirm") {
-                    handoff.db.confirm_claim_cas(
+                    db.confirm_claim_cas(
                         scope,
                         p["baseRevision"].as_i64().ok_or(Error::Invalid)?,
                         string(p, "id")?,
                     )?
                 } else {
                     match (&p["id"], &p["term"]) {
-                        (Value::String(id), Value::Null) => handoff.db.revoke_claim(scope, id)?,
+                        (Value::String(id), Value::Null) => db.revoke_claim(scope, id)?,
                         (Value::Null, Value::String(term)) => {
-                            handoff.db.add_forgotten_rule(scope, term)?;
-                            handoff.db.revision(scope)?
+                            db.add_forgotten_rule(scope, term)?;
+                            db.revision(scope)?
                         }
                         _ => return Err(Error::Invalid),
                     }

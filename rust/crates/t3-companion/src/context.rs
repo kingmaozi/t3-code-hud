@@ -4,8 +4,8 @@ use crate::{
     *,
 };
 use serde_json::{Value, json};
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Purpose {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
     Manual,
     Supervision,
     Execution,

@@ -1,10 +1,10 @@
-//! The project lock serializes read-modify-write and quota reservation across
-//! threads. It is never held while running the advisor or collecting Git data.
+//! The project lock serializes read-modify-write across threads.
+//! It is never held while running the advisor or collecting Git data.
+//! Automatic advisor radar is retired in V3 Wave 4A; explicit manual advisor runs remain active.
 use super::*;
 use crate::{
     brief::{AdvisorNote, ProjectBrief, render_brief_markdown},
-    config::AdvisorConfig,
-    workspace::{ProjectActivity, Workspace, WorkspaceSummary, clean_value},
+    workspace::{Workspace, clean_value},
 };
 
 use t3_memory::time::now_epoch_ms;
@@ -15,60 +15,11 @@ fn baseline(db: &Store) -> Result<usize> {
 
 #[derive(Default)]
 pub(super) struct ProjectState {
-    last_auto: Option<Instant>,
-    project_turns_through: usize,
-    bootstrapped: bool,
-    auto_runs: HashMap<String, u8>,
     advisor_running: bool,
     advisor_owner: Option<ScopeKey>,
     advisor_cancel: Arc<AtomicBool>,
 }
 impl ProjectState {
-    fn sync_baseline(&mut self, disk: &ProjectBrief) {
-        self.bootstrapped |= !disk.advisor_notes.is_empty() || disk.last_advisor_project_turns != 0;
-        self.project_turns_through = self
-            .project_turns_through
-            .max(disk.last_advisor_project_turns);
-    }
-    fn runs(&self, scope: &ScopeKey) -> u8 {
-        self.auto_runs
-            .get(&scope.thread_id)
-            .copied()
-            .unwrap_or_default()
-    }
-    fn remaining(&self, cfg: &AdvisorConfig, turns: usize) -> usize {
-        let target = if self.bootstrapped {
-            self.project_turns_through
-                .saturating_add(usize::from(cfg.project_turns_threshold).max(1))
-        } else {
-            1
-        };
-        target.saturating_sub(turns)
-    }
-    fn trigger(
-        &self,
-        cfg: &AdvisorConfig,
-        scope: &ScopeKey,
-        turns: usize,
-        cooldown: u64,
-    ) -> Option<&'static str> {
-        if cooldown != 0
-            || self.runs(scope) >= cfg.max_auto_per_thread
-            || self.remaining(cfg, turns) != 0
-        {
-            None
-        } else if self.bootstrapped {
-            Some("project_turns_due")
-        } else {
-            Some("project_bootstrap")
-        }
-    }
-    fn cooldown(&self, now: Instant, cfg: &AdvisorConfig) -> u64 {
-        self.last_auto.map_or(0, |last| {
-            (60 * u64::from(cfg.cooldown_mins))
-                .saturating_sub(now.saturating_duration_since(last).as_secs())
-        })
-    }
     pub(super) fn cancel_advisor(&self, owner: Option<&ScopeKey>) {
         if self.advisor_running && (owner.is_none() || owner == self.advisor_owner.as_ref()) {
             self.advisor_cancel.store(true, Ordering::Release);
@@ -112,24 +63,6 @@ impl Service {
             .or_default()
             .clone())
     }
-    fn available(&self) -> Result<bool> {
-        let mut cached = lock(&self.advisor_status)?;
-        if let Some((at, available)) = *cached
-            && at.elapsed() < Duration::from_secs(30)
-        {
-            return Ok(available);
-        }
-        let available = self.advisor.status().available;
-        *cached = Some((Instant::now(), available));
-        Ok(available)
-    }
-}
-pub(super) struct Handoff<'a> {
-    pub service: &'a Service,
-    pub scope: &'a ScopeKey,
-    pub cfg: &'a Settings,
-    pub db: &'a mut Store,
-    pub supervising: bool,
 }
 pub(super) fn result(brief: &ProjectBrief) -> Value {
     json!({"brief":brief,"markdown":render_brief_markdown(brief,None)})
@@ -140,58 +73,15 @@ fn optional<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>> {
         .map(|_| string(p, k))
         .transpose()
 }
-pub(super) fn human_turns(db: &Store, scope: &ScopeKey) -> Result<usize> {
-    let count: i64 = db.db.query_row(
-        "SELECT count(*) FROM companion_messages WHERE scope_key=? AND actor='Human'
-         AND role='user' AND deleted=0 AND streaming_state=0",
-        [scope.canonical()?],
-        |r| r.get(0),
-    )?;
-    usize::try_from(count).map_err(|_| Error::Invalid)
-}
-impl Handoff<'_> {
-    pub(super) fn hint(
-        &self,
-        w: Option<&WorkspaceSummary>,
-        activity: ProjectActivity,
-    ) -> Result<Value> {
-        let cfg = &self.cfg.advisor;
-        let turns = human_turns(self.db, self.scope)?;
-        let project = self.service.project(self.scope)?;
-        let running = lock(&project)?.advisor_running;
-        let available = cfg.enabled && (running || self.service.available()?);
-        let through = baseline(self.db)?;
-        let mut project = lock(&project)?;
 
-        project.bootstrapped |= through > 0;
-        project.project_turns_through = project.project_turns_through.max(through);
-        let cooldown = project.cooldown(Instant::now(), cfg);
-        let reason = if self.supervising
-            && auto_allowed(self.cfg, self.scope)
-            && available
-            && w.is_some()
-            && !project.advisor_running
-        {
-            project.trigger(cfg, self.scope, activity.total_human_turns, cooldown)
-        } else {
-            None
-        };
-        Ok(json!({
-            "available": available,
-            "triggerReason": reason,
-            "cooldownRemainingSecs": cooldown,
-            "autoRunsUsed": project.runs(self.scope),
-            "advisorRunning": project.advisor_running,
-            "nextAdvisorTurnsRemaining": project.remaining(cfg, activity.total_human_turns),
-            "maxAutoPerThread": cfg.max_auto_per_thread,
-            "threadTurns": turns,
-            "projectTurns": activity.total_human_turns,
-            "projectSessions": activity.active_sessions,
-        }))
-    }
+/// Old automatic advisor radar is retired: `thread:state.advisorHint` is always `null`.
+pub(super) fn hint() -> Value {
+    Value::Null
 }
-fn auto_allowed(cfg: &Settings, scope: &ScopeKey) -> bool {
-    cfg.advisor.auto_escalate && !cfg.muted_threads.contains(&scope.thread_id)
+
+/// Automatic advisor escalation is permanently retired in V3 Wave 4A.
+pub(super) fn auto_allowed(_cfg: &Settings, _scope: &ScopeKey) -> bool {
+    false
 }
 
 fn session_evidence(db: &mut Store, scope: &ScopeKey) -> Result<String> {
@@ -256,8 +146,17 @@ impl AdvisorRun {
             .map(|v| v.as_bool().ok_or(Error::Invalid))
             .transpose()?
             .unwrap_or(false);
+        if auto || (auto && !auto_allowed(settings, scope)) {
+            return Ok(json!({
+                "ok": false,
+                "code": "PROTOCOL_RETIRED",
+                "retired": true,
+                "skipped": true,
+                "reason": "auto_advisor_retired"
+            }));
+        }
         let cfg = &settings.advisor;
-        if !cfg.enabled || (auto && !auto_allowed(settings, scope)) {
+        if !cfg.enabled {
             return Err(Error::Invalid);
         }
         let question = optional(p, "question")?.unwrap_or("请检查偏航、漏项和记忆整理需求");
@@ -277,21 +176,7 @@ impl AdvisorRun {
             context.last_advisor_project_turns = baseline(db)?;
         }
         let activity = ws.project_activity();
-        let reason = if auto {
-            let mut state = lock(&self.project)?;
-            state.sync_baseline(&context);
-            state
-                .trigger(
-                    cfg,
-                    scope,
-                    activity.total_human_turns,
-                    state.cooldown(Instant::now(), cfg),
-                )
-                .filter(|reason| requested.is_none_or(|r| r == *reason))
-                .ok_or(Error::Invalid)?
-        } else {
-            "manual"
-        };
+        let reason = "manual";
 
         // Raw project evidence never takes the session lock. A dedicated policy
         // vault masks complete strings before clipping and remembers repeats.
@@ -309,9 +194,6 @@ impl AdvisorRun {
             let mut state = lock(&queue.state)?;
             if self.cancelled() {
                 return Err(Error::Unavailable);
-            }
-            if auto && !state.supervising {
-                return Err(Error::Invalid);
             }
             let db = service.store(scope, settings, &mut state.store)?;
             // Manual handoff also works before a host creates its projection.
@@ -331,18 +213,6 @@ impl AdvisorRun {
         {
             return Err(Error::Unavailable);
         }
-        if auto {
-            let mut state = lock(&self.project)?;
-            if self.cancelled() {
-                return Err(Error::Unavailable);
-            }
-            state.bootstrapped = true;
-            state.project_turns_through =
-                state.project_turns_through.max(activity.total_human_turns);
-            state.last_auto = Some(Instant::now());
-            let runs = state.auto_runs.entry(scope.thread_id.clone()).or_default();
-            *runs = runs.saturating_add(1);
-        }
         let advice =
             service
                 .advisor
@@ -356,7 +226,6 @@ impl AdvisorRun {
             let db = state.store.as_mut().ok_or(Error::Unavailable)?;
             serde_json::from_value(clean_value(db.session(scope)?, advice)?)?
         };
-        let mut state = lock(&self.project)?;
         if self.cancelled() {
             return Err(Error::Unavailable);
         }
@@ -386,8 +255,6 @@ impl AdvisorRun {
             .max(activity.active_sessions);
         brief.updated_at_ms = now;
         brief.clean(&mut vault)?;
-        state.sync_baseline(&brief);
-        drop(state);
         let mut q = lock(&queue.state)?;
         let db = q.store.as_mut().ok_or(Error::Unavailable)?;
         if self.cancelled() {
@@ -408,27 +275,11 @@ impl AdvisorRun {
 mod tests {
     use super::*;
     #[test]
-    fn exact_thresholds_reset_and_caps() -> Result<()> {
-        let cfg = AdvisorConfig::default();
+    fn auto_radar_is_permanently_disabled() -> Result<()> {
+        let cfg = Settings::default();
         let scope = ScopeKey::new("local", "p", "w", "t")?;
-        let mut s = ProjectState::default();
-        assert_eq!(s.trigger(&cfg, &scope, 0, 0), None);
-        assert_eq!(s.trigger(&cfg, &scope, 1, 0), Some("project_bootstrap"));
-        assert_eq!(s.trigger(&cfg, &scope, 1, 1), None);
-        s.bootstrapped = true;
-        s.project_turns_through = 7;
-        assert_eq!(s.trigger(&cfg, &scope, 26, 0), None);
-        assert_eq!(s.remaining(&cfg, 26), 1);
-        assert_eq!(s.trigger(&cfg, &scope, 27, 0), Some("project_turns_due"));
-        assert_eq!(s.trigger(&cfg, &scope, 27, 1), None);
-        s.auto_runs.insert(scope.thread_id.clone(), 19);
-        assert_eq!(s.trigger(&cfg, &scope, 27, 0), Some("project_turns_due"));
-        s.auto_runs.insert(scope.thread_id.clone(), 20);
-        assert_eq!(s.trigger(&cfg, &scope, 27, 0), None);
-        let start = Instant::now();
-        s.last_auto = Some(start);
-        assert_eq!(s.cooldown(start + Duration::from_secs(899), &cfg), 1);
-        assert_eq!(s.cooldown(start + Duration::from_secs(900), &cfg), 0);
+        assert!(!auto_allowed(&cfg, &scope));
+        assert_eq!(hint(), Value::Null);
         Ok(())
     }
 }

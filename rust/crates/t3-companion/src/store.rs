@@ -250,17 +250,22 @@ impl Store {
             Ok((text, serde_json::to_string(&meta)?))
         })();
 
-        let prior: Option<(i64, bool, bool)> = tx
+        let prior: Option<(i64, bool, bool, bool)> = tx
             .query_row(
-                "SELECT version, deleted, actor='AgentCallback' FROM companion_messages
+                "SELECT version, deleted, actor='AgentCallback', actor='CompanionAuto' FROM companion_messages
                  WHERE scope_key=? AND message_id=?",
                 params![key, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if prior.is_some_and(|(v, d, _)| v > input.version || (d && v == input.version)) {
+        if prior.is_some_and(|(v, d, _, _)| v > input.version || (d && v == input.version)) {
             return Ok(false);
         }
+        let actor = if prior.is_some_and(|(_, _, _, is_auto)| is_auto) {
+            Actor::CompanionAuto
+        } else {
+            actor
+        };
         let (text, meta) = match clean {
             Ok(v) => v,
             Err(Error::Blocked) => {
@@ -288,7 +293,7 @@ impl Store {
                 && prev.content_hash == hash
                 && prev.actor == actor
                 // Decoding upgrades the in-memory actor, but SQL filters need the new stored value.
-                && !matches!(prior, Some((_, _, true)))
+                && !matches!(prior, Some((_, _, true, _)))
                 && prev.streaming == input.streaming
                 && prev.attachments_meta_json == meta
                 && prev.role == input.role
@@ -299,7 +304,7 @@ impl Store {
             invalidate(tx, key, id, prev.seq)?;
         }
         tx.execute("INSERT INTO companion_messages(scope_key,message_id,version,content_hash,role,actor,streaming_state,created_at_ms,redacted_text,attachments_meta_json,deleted)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_key,message_id) DO UPDATE SET version=excluded.version,content_hash=excluded.content_hash,role=excluded.role,actor=excluded.actor,streaming_state=excluded.streaming_state,created_at_ms=excluded.created_at_ms,redacted_text=excluded.redacted_text,attachments_meta_json=excluded.attachments_meta_json,deleted=excluded.deleted",
+          VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(scope_key,message_id) DO UPDATE SET version=excluded.version,content_hash=excluded.content_hash,role=excluded.role,actor=CASE WHEN companion_messages.actor='CompanionAuto' THEN 'CompanionAuto' ELSE excluded.actor END,streaming_state=excluded.streaming_state,created_at_ms=excluded.created_at_ms,redacted_text=excluded.redacted_text,attachments_meta_json=excluded.attachments_meta_json,deleted=excluded.deleted",
           params![key,id,input.version,if deleted{""}else{&hash},if deleted{"system"}else{&input.role},format!("{actor:?}"),input.streaming&&!deleted,input.created_at_ms,if deleted{""}else{&text},if deleted{"[]"}else{&meta},deleted])?;
         if !deleted {
             // A late assistant reply extends the final completed turn.

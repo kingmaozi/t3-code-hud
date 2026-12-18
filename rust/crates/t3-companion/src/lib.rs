@@ -7,6 +7,7 @@ pub mod store;
 pub mod sync;
 pub mod types;
 
+pub use context::Purpose;
 pub use error::{Error, Result};
 pub use memory::Pointer;
 pub use redact::{
@@ -23,4 +24,5 @@ pub mod prompts_v3;
 pub mod protocol;
 pub mod runner;
 pub mod server;
+pub mod supervision;
 pub mod workspace;

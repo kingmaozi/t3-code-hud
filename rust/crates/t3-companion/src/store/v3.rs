@@ -279,7 +279,10 @@ impl Store {
             let vault = self.sessions.get_mut(&key).ok_or(Error::Unavailable)?;
             match op {
                 "add" | "update" => workspace::clean_value(vault, &p["item"])?,
-                "setPreferences" => workspace::clean_value(vault, &p["preferences"])?,
+                "setPreferences" => crate::supervision::SupervisionPreferences::validate_and_clean(
+                    vault,
+                    &p["preferences"],
+                )?,
                 _ => Value::Null,
             }
         };
@@ -538,8 +541,16 @@ impl Store {
                 {
                     return Err(Error::Invalid);
                 }
+                let auth_gen = s.l2["authGeneration"].as_u64().ok_or(Error::Invalid)?;
                 s.l2["maxRounds"] = json!(cfg.supervision.max_rounds);
-                s.l2["pendingAttempt"] = json!({"attemptId":id,"sourceSequence":seq,"draftDigest":digest,"state":"claimed"});
+                s.l2["pendingAttempt"] = json!({
+                    "attemptId": id,
+                    "sourceSequence": seq,
+                    "draftDigest": digest,
+                    "state": "claimed",
+                    "claimAuthGeneration": auth_gen,
+                    "matchedMessageId": Value::Null,
+                });
             }
             "reportL2Attempt" => {
                 let id = field(p, "attemptId")?;
@@ -566,5 +577,339 @@ impl Store {
         Ok(
             json!({"sessionRevision":s.revision,"modelOverride":s.model,"pendingL2":s.l2["pendingAttempt"],"rounds":s.rounds(),"grill":s.grill}),
         )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct L2PendingAttempt {
+    pub attempt_id: String,
+    pub source_sequence: i64,
+    pub draft_digest: String,
+    pub state: String,
+    pub current_auth_generation: u64,
+    pub claim_auth_generation: Option<u64>,
+    pub matched_message_id: Option<String>,
+}
+
+pub(crate) fn read_l2_pending_attempt(
+    db: &Connection,
+    scope: &ScopeKey,
+) -> Result<Option<L2PendingAttempt>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT l2_state_json FROM companion_session WHERE scope_key=?",
+            [scope.canonical()?],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let l2: Value = serde_json::from_str(&raw)?;
+    let current_auth_generation = l2
+        .get("authGeneration")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let Some(pending) = l2.get("pendingAttempt").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let (Some(attempt_id), Some(source_sequence), Some(draft_digest), Some(state)) = (
+        pending.get("attemptId").and_then(Value::as_str),
+        pending.get("sourceSequence").and_then(Value::as_i64),
+        pending.get("draftDigest").and_then(Value::as_str),
+        pending.get("state").and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let claim_auth_generation = pending.get("claimAuthGeneration").and_then(Value::as_u64);
+    let matched_message_id = pending
+        .get("matchedMessageId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(Some(L2PendingAttempt {
+        attempt_id: attempt_id.to_owned(),
+        source_sequence,
+        draft_digest: draft_digest.to_owned(),
+        state: state.to_owned(),
+        current_auth_generation,
+        claim_auth_generation,
+        matched_message_id,
+    }))
+}
+
+/// Atomically records the matched echo `message_id` on `pendingAttempt` inside the
+/// caller's `BEGIN IMMEDIATE` transaction without changing `sentRounds`, `state`,
+/// or `revision` (`sessionRevision`).
+pub(crate) fn bind_l2_matched_message(
+    tx: &Connection,
+    scope: &ScopeKey,
+    attempt_id: &str,
+    message_id: &str,
+) -> Result<()> {
+    let key = scope.canonical()?;
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT l2_state_json FROM companion_session WHERE scope_key=?",
+            [&key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let mut l2: Value = serde_json::from_str(&raw)?;
+    if l2["pendingAttempt"]["attemptId"].as_str() != Some(attempt_id) {
+        return Ok(());
+    }
+    l2["pendingAttempt"]["matchedMessageId"] = json!(message_id);
+    tx.execute(
+        "UPDATE companion_session SET l2_state_json=?1 WHERE scope_key=?2",
+        params![l2.to_string(), key],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn existing_message(db: &Connection, key: &str, id: &str) -> Result<Option<Message>> {
+    message(db, key, id)
+}
+
+pub(crate) fn is_forgotten(db: &Connection, scope: &ScopeKey, text: &str) -> Result<bool> {
+    let key = scope.canonical()?;
+    Ok(forgotten(db, &key, text)? || forgotten_raw(db, &key, text)?)
+}
+
+fn decode_observation_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<crate::supervision::ObservationRecord> {
+    let evidence_raw: String = r.get(5)?;
+    let evidence_ids: Vec<String> = serde_json::from_str(&evidence_raw).unwrap_or_default();
+    Ok(crate::supervision::ObservationRecord {
+        kind: r.get(0)?,
+        fingerprint: r.get(1)?,
+        hit_count: r.get(2)?,
+        first_sequence: r.get(3)?,
+        last_sequence: r.get(4)?,
+        evidence_ids,
+        shown_at_ms: r.get(6)?,
+        suppressed_until_ms: r.get(7)?,
+        status: r.get(8)?,
+    })
+}
+
+pub(crate) fn get_observation(
+    db: &Connection,
+    scope: &ScopeKey,
+    kind: &str,
+    fingerprint: &str,
+) -> Result<Option<crate::supervision::ObservationRecord>> {
+    Ok(db
+        .query_row(
+            "SELECT kind,fingerprint,hit_count,first_sequence,last_sequence,evidence_ids_json,shown_at_ms,suppressed_until_ms,status \
+             FROM companion_observations WHERE scope_key=?1 AND kind=?2 AND fingerprint=?3",
+            params![scope.canonical()?, kind, fingerprint],
+            decode_observation_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn latest_observation_shown(
+    db: &Connection,
+    scope: &ScopeKey,
+    kind: &str,
+) -> Result<Option<(i64, i64)>> {
+    Ok(db
+        .query_row(
+            "SELECT last_sequence, shown_at_ms FROM companion_observations \
+             WHERE scope_key=?1 AND kind=?2 AND shown_at_ms>0 \
+             ORDER BY shown_at_ms DESC, last_sequence DESC LIMIT 1",
+            params![scope.canonical()?, kind],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+pub(crate) fn list_observations(
+    db: &Connection,
+    scope: &ScopeKey,
+    limit: usize,
+) -> Result<Vec<crate::supervision::ObservationRecord>> {
+    let capped = limit.clamp(1, 128) as i64;
+    let mut stmt = db.prepare(
+        "SELECT kind,fingerprint,hit_count,first_sequence,last_sequence,evidence_ids_json,shown_at_ms,suppressed_until_ms,status \
+         FROM companion_observations \
+         WHERE scope_key=?1 AND status<>'internal' AND kind<>'advisor_baseline' \
+         ORDER BY last_sequence DESC, shown_at_ms DESC, rowid DESC LIMIT ?2",
+    )?;
+    let rows = stmt
+        .query_map(params![scope.canonical()?, capped], decode_observation_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "fields map directly to companion_observations columns"
+)]
+fn record_observation_tx(
+    tx: &Connection,
+    scope: &ScopeKey,
+    kind: &str,
+    fingerprint: &str,
+    sequence: i64,
+    evidence_ids: &[String],
+    shown_at_ms: i64,
+    status: &str,
+) -> Result<crate::supervision::ObservationRecord> {
+    if kind.trim().is_empty() || fingerprint.trim().is_empty() || status.trim().is_empty() {
+        return Err(Error::Invalid);
+    }
+    let key = scope.canonical()?;
+    if let Some(existing) = get_observation(tx, scope, kind, fingerprint)? {
+        // Strict idempotency by last_sequence: polling at the same or older sequence
+        // MUST NEVER increment hit_count.
+        if existing.last_sequence >= sequence {
+            return Ok(existing);
+        }
+        let mut merged = existing.evidence_ids.clone();
+        for id in evidence_ids {
+            if !merged.contains(id) && merged.len() < 16 {
+                merged.push(id.clone());
+            }
+        }
+        let next_hit = existing.hit_count.saturating_add(1);
+        let next_shown = existing.shown_at_ms.max(shown_at_ms);
+        tx.execute(
+            "UPDATE companion_observations \
+             SET hit_count=?1, last_sequence=?2, evidence_ids_json=?3, shown_at_ms=?4, status=?5 \
+             WHERE scope_key=?6 AND kind=?7 AND fingerprint=?8",
+            params![
+                next_hit,
+                sequence,
+                serde_json::to_string(&merged)?,
+                next_shown,
+                status,
+                key,
+                kind,
+                fingerprint,
+            ],
+        )?;
+        return Ok(crate::supervision::ObservationRecord {
+            kind: kind.to_owned(),
+            fingerprint: fingerprint.to_owned(),
+            hit_count: next_hit,
+            first_sequence: existing.first_sequence,
+            last_sequence: sequence,
+            evidence_ids: merged,
+            shown_at_ms: next_shown,
+            suppressed_until_ms: existing.suppressed_until_ms,
+            status: status.to_owned(),
+        });
+    }
+    let bounded_ids: Vec<String> = evidence_ids.iter().take(16).cloned().collect();
+    tx.execute(
+        "INSERT INTO companion_observations(\
+            scope_key,kind,fingerprint,hit_count,first_sequence,last_sequence,\
+            evidence_ids_json,shown_at_ms,suppressed_until_ms,status\
+         ) VALUES(?1,?2,?3,1,?4,?4,?5,?6,0,?7)",
+        params![
+            key,
+            kind,
+            fingerprint,
+            sequence,
+            serde_json::to_string(&bounded_ids)?,
+            shown_at_ms,
+            status,
+        ],
+    )?;
+    Ok(crate::supervision::ObservationRecord {
+        kind: kind.to_owned(),
+        fingerprint: fingerprint.to_owned(),
+        hit_count: 1,
+        first_sequence: sequence,
+        last_sequence: sequence,
+        evidence_ids: bounded_ids,
+        shown_at_ms,
+        suppressed_until_ms: 0,
+        status: status.to_owned(),
+    })
+}
+
+impl Store {
+    /// Idempotently records an observation in `companion_observations` inside `BEGIN IMMEDIATE`.
+    /// If `(scope_key, kind, fingerprint)` already has `last_sequence >= sequence`, `hit_count`
+    /// is never incremented.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fields map directly to companion_observations columns"
+    )]
+    pub fn record_observation(
+        &mut self,
+        scope: &ScopeKey,
+        kind: &str,
+        fingerprint: &str,
+        sequence: i64,
+        evidence_ids: &[String],
+        shown_at_ms: i64,
+        status: &str,
+    ) -> Result<crate::supervision::ObservationRecord> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = record_observation_tx(
+            &tx,
+            scope,
+            kind,
+            fingerprint,
+            sequence,
+            evidence_ids,
+            shown_at_ms,
+            status,
+        )?;
+        tx.commit()?;
+        Ok(record)
+    }
+
+    /// Lists visible observations for the scope (excluding `status='internal'` and `kind='advisor_baseline'`).
+    pub fn list_observations(
+        &self,
+        scope: &ScopeKey,
+        limit: usize,
+    ) -> Result<Vec<crate::supervision::ObservationRecord>> {
+        list_observations(&self.db, scope, limit)
+    }
+
+    /// Suppresses a `(kind, fingerprint)` observation until `until_ms`.
+    pub fn suppress_observation(
+        &mut self,
+        scope: &ScopeKey,
+        kind: &str,
+        fingerprint: &str,
+        until_ms: i64,
+    ) -> Result<bool> {
+        if kind.trim().is_empty() || fingerprint.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
+        let key = scope.canonical()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE companion_observations \
+             SET suppressed_until_ms=max(suppressed_until_ms,?1), status='suppressed' \
+             WHERE scope_key=?2 AND kind=?3 AND fingerprint=?4",
+            params![until_ms, &key, kind, fingerprint],
+        )?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO companion_observations(\
+                    scope_key,kind,fingerprint,hit_count,first_sequence,last_sequence,\
+                    evidence_ids_json,shown_at_ms,suppressed_until_ms,status\
+                 ) VALUES(?1,?2,?3,0,0,0,'[]',0,?4,'suppressed')",
+                params![&key, kind, fingerprint, until_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 }
