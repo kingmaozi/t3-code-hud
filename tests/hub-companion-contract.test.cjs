@@ -4245,18 +4245,64 @@ test("Wave10-7: silent local/remote switch Tab writes nothing; toggleMute clears
   eq(p3.ghost(), undefined, "toggleMute on must clear the live ghost immediately");
 });
 
+// Wave10-8a: automatic ghosts stay strictly gated on running/sequence/muted/waiting_user.
 for (const signal of ["running", "waiting_user", "muted", "sequence"]) {
-  test("Wave10-8: thread reload with " + signal + " revalidates the live ghost away", async t => {
+  test("Wave10-8a automatic: thread reload with " + signal + " revalidates the live ghost away", async t => {
     const p = await wave10Mount(t);
-    await p.analyze("director", false, "fix_gap", "LIVE_W10", "missing_items");
-    eq(p.ghost(), "LIVE_W10   ⇥ Tab");
+    await p.analyze("director", true, "propose_next_scope", "AUTO_LIVE_W10", "missing_items");
+    eq(p.ghost(), "AUTO_LIVE_W10   ⇥ Tab");
     if (signal === "sequence") await p.refresh(11);
     else if (signal === "muted") { p.setMuted(true); await p.refresh(); }
     else await p.refresh(undefined, signal);
-    eq(p.ghost(), undefined, signal + " reload must clear the live ghost via revalidate");
+    eq(p.ghost(), undefined, signal + " reload must clear the automatic ghost via revalidate");
     p.assertNoTab();
   });
 }
+
+test("Wave10-8a automatic: initial running never shows an automatic ghost", async t => {
+  const p = await wave10Mount(t);
+  await p.refresh(undefined, "running");
+  await p.analyze("director", true, "propose_next_scope", "AUTO_RUNNING_W10", "missing_items");
+  eq(p.ghost(), undefined, "automatic ghost must not pop while the main thread is running");
+  p.assertNoTab();
+});
+
+// Wave10-8b: a manual question asked while the main thread runs must pop its plain draft at once.
+test("Wave10-8b manual: initial running pops at once and survives running/sequence refresh until Tab", async t => {
+  const p = await wave10Mount(t);
+  await p.refresh(undefined, "running");
+  await p.analyze("director", false, "fix_gap", "MANUAL_RUNNING_W10", "missing_items");
+  eq(p.ghost(), "MANUAL_RUNNING_W10   ⇥ Tab", "manual ghost must pop while the main thread is running");
+  await p.refresh(undefined, "running");
+  eq(p.ghost(), "MANUAL_RUNNING_W10   ⇥ Tab", "running refresh must keep the manual ghost");
+  await p.refresh(11);
+  eq(p.ghost(), "MANUAL_RUNNING_W10   ⇥ Tab", "sequence advance must keep the manual ghost");
+  const before = p.writes().length;
+  wave10Key(p.m, "Tab");
+  eq(p.writes().length, before + 1, "Tab must write the manual draft after running/sequence refresh");
+  eq(p.writes().at(-1), "MANUAL_RUNNING_W10");
+});
+
+// Wave10-8c: manual ghosts still die on waiting_user/muted/silent switch.
+for (const signal of ["waiting_user", "muted"]) {
+  test("Wave10-8c manual: thread reload with " + signal + " revalidates the live ghost away", async t => {
+    const p = await wave10Mount(t);
+    await p.analyze("director", false, "fix_gap", "MANUAL_LIVE_W10", "missing_items");
+    eq(p.ghost(), "MANUAL_LIVE_W10   ⇥ Tab");
+    if (signal === "muted") { p.setMuted(true); await p.refresh(); }
+    else await p.refresh(undefined, signal);
+    eq(p.ghost(), undefined, signal + " reload must clear the manual ghost via revalidate");
+    p.assertNoTab();
+  });
+}
+
+test("Wave10-8c manual: silent thread switch clears the manual ghost on Tab", async t => {
+  const p = await wave10Mount(t);
+  await p.analyze("director", false, "fix_gap", "MANUAL_SILENT_W10", "missing_items");
+  eq(p.ghost(), "MANUAL_SILENT_W10   ⇥ Tab");
+  w6bMoveSilently(p.h);
+  p.assertNoTab();
+});
 
 test("Wave10-9: drawer workspace shows and fills only the plain draft from a legacy dual draft", async () => {
   const h = await mounted((a, p) => a.endsWith(":analyze")

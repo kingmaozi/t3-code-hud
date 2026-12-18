@@ -62,8 +62,8 @@ function evalGuard(guard: (() => boolean) | undefined): boolean {
 function dismissKeyOf(scopeKey: string | undefined, sequence: number): string {
   return `${scopeKey ?? ""}:${sequence}`;
 }
-function blockedSync(s: string | undefined): boolean {
-  return s === "running" || s === "waiting_user";
+function blockedSync(s: string | undefined, automatic: boolean): boolean {
+  return s === "waiting_user" || (automatic && s === "running");
 }
 function suggestionScope(client: CompanionClient): LoadedScope | null {
   const loaded = client.loadedScope();
@@ -323,6 +323,7 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
   ): boolean => {
     const target = suggestionScope(client);
     if (!target) { clear(); return false; }
+    const isAuto = opts?.automatic === true;
     const atSeq = client.state.threadState?.sync?.sequence;
     const canShowLive = (): boolean => {
       try {
@@ -333,13 +334,13 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
         if (loaded && (loaded.atEpoch !== target.atEpoch || loaded.remote !== target.remote || loaded.sig !== target.sig)) return false;
         const thread = client.state.threadState;
         const curSeq = thread?.sync?.sequence;
-        if (atSeq !== undefined && curSeq !== undefined && curSeq !== atSeq) return false;
-        return !isAutopilotEffective() && !thread?.muted && !blockedSync(thread?.sync?.state)
+        if (isAuto && atSeq !== undefined && curSeq !== undefined && curSeq !== atSeq) return false;
+        return !isAutopilotEffective() && !thread?.muted && !blockedSync(thread?.sync?.state, isAuto)
           && client.state.lastFinal?.verdict !== "waiting_user"
           && client.state.lastFinal?.decision_kind !== "ask_decision";
       } catch { return false; }
     };
-    return show(draft, { sequence: opts?.automatic ? atSeq : undefined, scopeKey: target.sig, guard: canShowLive });
+    return show(draft, { sequence: isAuto ? atSeq : undefined, scopeKey: target.sig, guard: canShowLive });
   };
 
   const revalidate = (): void => {
