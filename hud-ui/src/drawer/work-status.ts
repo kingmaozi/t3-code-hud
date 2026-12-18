@@ -254,7 +254,13 @@ export function classifyWorkStatusThread(
   t: Rec,
   ctx: WorkStatusClassifyContext = {},
 ): { readonly bucket: WorkStatusBucket; readonly needsInput: boolean } | null {
-  if (t.deletedAt || t.archivedAt || t.delegatedFrom || asRec(t.lineage)?.parentThreadId) return null;
+  if (t.deletedAt || t.archivedAt || t.delegatedFrom) return null;
+  const lineage = asRec(t.lineage);
+  if (lineage?.parentThreadId) {
+    const rel = str(lineage.relationshipToParent).toLowerCase();
+    const isFork = rel === "fork" || (Boolean(t.forkedFrom) && rel !== "subagent");
+    if (!isFork) return null;
+  }
   const threadId = threadIdOf(t);
   if (!threadId) return null;
   const environmentId = str(t.environmentId);

@@ -1043,3 +1043,173 @@ test("R1 BLOCK2：异常数字时间戳（如 1 或秒级时间戳）不得覆�
   assert.equal(byId["wk-tiny-num"].elapsedSinceMs, Date.parse(at(45)), "数字 1 与非法 startedAtMs:1 必须被拒绝并回退到 activityStartedAt");
   assert.equal(byId["wt-unix-sec"].elapsedSinceMs, Date.parse(at(30)), "秒级数字时间戳必须被拒绝并回退到 pendingUserInputAt");
 });
+
+test("fork 开分支顶层会话放行：完整活体结构与单字段形态均进入对应桶", () => {
+  const ui = harness();
+  const fullFork = {
+    lineage: { parentThreadId: "orig-1", rootThreadId: "root-1", relationshipToParent: "fork" },
+    forkedFrom: { type: "run", threadId: "orig-1" },
+  };
+  // a) 完整 T3 活体结构：fork + forkedFrom + running -> working
+  assert.equal(
+    ui.workStatusClassifyThread(thread({ id: "fork-full", ...fullFork, latestRun: { status: "running" } }))?.bucket,
+    "working",
+    "完整 fork 活体结构应放行并判 working",
+  );
+  // b) 仅 relationshipToParent=fork（无 forkedFrom）
+  assert.equal(
+    ui.workStatusClassifyThread(
+      thread({ id: "fork-rel-wait", lineage: { parentThreadId: "orig-1", rootThreadId: "root-1", relationshipToParent: "fork" }, hasPendingUserInput: true }),
+    )?.bucket,
+    "waiting",
+    "仅 fork 关系应放行并判 waiting",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(
+      thread({
+        id: "fork-rel-unread",
+        lineage: { parentThreadId: "orig-1", rootThreadId: "root-1", relationshipToParent: "Fork" },
+        latestRun: { status: "completed", completedAt: "2026-12-16T12:00:00Z" },
+        lastVisitedAt: "2026-12-16T11:00:00Z",
+      }),
+    )?.bucket,
+    "unread",
+    "仅 fork 关系（大小写不敏感）应放行并判 unread",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(
+      thread({
+        id: "fork-rel-failed",
+        lineage: { parentThreadId: "orig-1", rootThreadId: "root-1", relationshipToParent: "fork" },
+        latestRun: { status: "failed", completedAt: "2026-12-16T12:00:00Z" },
+        lastVisitedAt: "2026-12-16T11:00:00Z",
+      }),
+    )?.bucket,
+    "failed",
+    "仅 fork 关系应放行并判 failed",
+  );
+  // b) 仅 forkedFrom（无 relationshipToParent）
+  assert.equal(
+    ui.workStatusClassifyThread(
+      thread({
+        id: "fork-from-work",
+        lineage: { parentThreadId: "orig-1", rootThreadId: "root-1" },
+        forkedFrom: { type: "run", threadId: "orig-1" },
+        latestRun: { status: "running" },
+      }),
+    )?.bucket,
+    "working",
+    "仅 forkedFrom 应放行并判 working",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(
+      thread({
+        id: "fork-from-wait",
+        lineage: { parentThreadId: "orig-1", rootThreadId: "root-1" },
+        forkedFrom: { type: "run", threadId: "orig-1" },
+        runStatus: "waiting",
+      }),
+    )?.bucket,
+    "waiting",
+    "仅 forkedFrom 应放行并判 waiting",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(
+      thread({
+        id: "fork-from-failed",
+        lineage: { parentThreadId: "orig-1", rootThreadId: "root-1" },
+        forkedFrom: { type: "run", threadId: "orig-1" },
+        latestRun: { status: "failed", completedAt: "2026-12-16T12:00:00Z" },
+        lastVisitedAt: "2026-12-16T11:00:00Z",
+      }),
+    )?.bucket,
+    "failed",
+    "仅 forkedFrom 应放行并判 failed",
+  );
+});
+
+test("fork 防御性反例：delegatedFrom/subagent/裸 lineage/deleted/archived 仍优先拦截", () => {
+  const ui = harness();
+  const forkLineage = { parentThreadId: "orig-1", rootThreadId: "root-1", relationshipToParent: "fork" };
+  const forkedFrom = { type: "run", threadId: "orig-1" };
+  const running = { latestRun: { status: "running" } };
+  assert.equal(
+    ui.workStatusClassifyThread(thread({ id: "bad-delegated", delegatedFrom: "parent-1", lineage: forkLineage, forkedFrom, ...running })),
+    null,
+    "delegatedFrom 优先拦截（即使带 fork/forkedFrom）",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(
+      thread({
+        id: "bad-subagent",
+        lineage: { parentThreadId: "orig-1", rootThreadId: "root-1", relationshipToParent: "subagent" },
+        forkedFrom,
+        ...running,
+      }),
+    ),
+    null,
+    "relationshipToParent=subagent 优先拦截（即使带 forkedFrom）",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(
+      thread({
+        id: "bad-subagent-case",
+        lineage: { parentThreadId: "orig-1", rootThreadId: "root-1", relationshipToParent: "SubAgent" },
+        forkedFrom: { type: "run", threadId: "orig-1" },
+        latestRun: { status: "running" },
+      }),
+    ),
+    null,
+    "relationshipToParent 大小写不敏感的 subagent 仍拦截",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(thread({ id: "bad-bare", lineage: { parentThreadId: "parent-1" }, ...running })),
+    null,
+    "裸 lineage.parentThreadId（既无 fork 又无 forkedFrom）继续拦截",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(thread({ id: "bad-deleted-fork", deletedAt: "2026-12-16T00:00:00Z", lineage: forkLineage, forkedFrom, ...running })),
+    null,
+    "deletedAt 的 fork 继续拦截",
+  );
+  assert.equal(
+    ui.workStatusClassifyThread(thread({ id: "bad-archived-fork", archivedAt: "2026-12-16T00:00:00Z", lineage: forkLineage, forkedFrom, ...running })),
+    null,
+    "archivedAt 的 fork 继续拦截",
+  );
+});
+
+test("fork 与原会话并存：buildWorkStatusItems 同项目两条均展示且不串台", () => {
+  const ui = harness();
+  const snapshot = {
+    threads: [
+      thread({ id: "orig", title: "原会话", projectId: "proj-1", runningSubagentCount: 1, isOwnRunning: false, updatedAt: "2026-12-16T11:00:00Z" }),
+      thread({
+        id: "fork-1",
+        title: "开分支会话",
+        projectId: "proj-1",
+        lineage: { parentThreadId: "orig", rootThreadId: "orig", relationshipToParent: "fork" },
+        forkedFrom: { type: "run", threadId: "orig" },
+        latestRun: { status: "running" },
+        updatedAt: "2026-12-16T12:00:00Z",
+      }),
+    ],
+    projects: [{ id: "proj-1", environmentId: "env-local", workspaceRoot: "/a", title: "同项目" }],
+    environmentLabels: new Map(),
+    router: null,
+    source: "fiber",
+  };
+  const items = ui.workStatusBuildItems(snapshot, {});
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(items.map((i) => i.threadId).sort())),
+    ["fork-1", "orig"],
+    "原会话与开分支会话两条均展示",
+  );
+  const byId = Object.fromEntries(items.map((i) => [i.threadId, i]));
+  assert.equal(byId.orig.bucket, "waiting", "原会话等子代理判 waiting");
+  assert.equal(byId.orig.runningSubagents, 1, "原会话子代理计数不串台");
+  assert.equal(byId["fork-1"].bucket, "working", "开分支会话判 working");
+  assert.equal(byId["fork-1"].runningSubagents, 0, "开分支子代理计数不串台");
+  assert.equal(byId["fork-1"].title, "开分支会话");
+  assert.equal(byId["fork-1"].projectLabel, "同项目");
+});
