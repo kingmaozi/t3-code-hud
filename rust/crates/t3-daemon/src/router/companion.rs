@@ -30,7 +30,11 @@ impl HubRouter {
             | "companion:config:get"
             | "companion:config:set"
             | "companion:redaction:test" => return Ok(()),
-            "companion:brief:get"
+            "companion:strategy:get"
+            | "companion:strategy:apply"
+            | "companion:session:apply"
+            | "companion:grill:apply"
+            | "companion:brief:get"
             | "companion:brief:setMode"
             | "companion:brief:refresh"
             | "companion:brief:promote"
@@ -120,7 +124,7 @@ impl HubRouter {
         p["environmentId"] = json!("local");
         p["projectRoot"] = json!(root);
         p["statePath"] = json!(userdata.join("statev2.sqlite"));
-        p["vaultDir"] = json!(self.memory_vault.vault_dir());
+
         Ok(())
     }
     pub(super) fn dispatch_companion(
@@ -167,6 +171,10 @@ mod tests {
             "PLUGIN_DISABLED"
         );
         let actions = [
+            "companion:strategy:get",
+            "companion:strategy:apply",
+            "companion:session:apply",
+            "companion:grill:apply",
             "companion:brief:get",
             "companion:brief:setMode",
             "companion:brief:refresh",
@@ -297,10 +305,19 @@ mod tests {
         for action in actions {
             let mut payload = json!({});
             if action != "companion:advisor:status" {
-                assert!(
+                let remote_allowed = matches!(
+                    action,
+                    "companion:strategy:get"
+                        | "companion:strategy:apply"
+                        | "companion:grill:apply"
+                        | "companion:session:apply"
+                );
+                assert_eq!(
                     router
                         .prepare_companion(action, &mut remote.clone())
-                        .is_err()
+                        .is_ok(),
+                    remote_allowed,
+                    "{action}"
                 );
                 assert!(router.prepare_companion(action, &mut payload).is_err());
                 payload = json!({"threadId":"t","statePath":"/forged"});

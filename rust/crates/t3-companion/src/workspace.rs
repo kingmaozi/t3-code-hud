@@ -497,6 +497,9 @@ impl<'a> Workspace<'a> {
                   AND json_type(m.payload_json)='object'
                   AND COALESCE(json_extract(m.payload_json,'$.streaming'),0)=0
                   AND COALESCE(json_extract(m.payload_json,'$.createdBy'),'user')='user'
+                  AND COALESCE(json_extract(m.payload_json,'$.companionAuto'),0) NOT IN (1,'true')
+                  AND COALESCE(json_extract(m.payload_json,'$.source'),'')<>'companion_auto'
+                  AND COALESCE(json_extract(m.payload_json,'$.actor'),'')<>'companion_auto'
                   AND COALESCE(json_type(m.payload_json,'$.delegatedCompletion'),'null') IN ('null','false')
                   AND COALESCE(json_extract(m.payload_json,'$.deleted'),0)=0
                   AND COALESCE(json_extract(m.payload_json,'$.revoked'),0)=0
@@ -1036,4 +1039,36 @@ pub(crate) fn clean_value(vault: &mut crate::SessionVault, data: impl Serialize)
     let mut value = serde_json::to_value(data)?;
     visit(vault, &mut value)?;
     Ok(value)
+}
+
+#[test]
+fn project_activity_excludes_companion_auto_across_sessions() -> Result<()> {
+    let root = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("companion-activity-{}", std::process::id()));
+    fs::create_dir(&root)?;
+    let state = root.join("projection.sqlite");
+    rusqlite::Connection::open(&state)?.execute_batch(
+        r#"CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,project_id TEXT) STRICT;
+           INSERT INTO orchestration_v2_projection_threads VALUES ('a','p'),('b','p');
+           CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,role TEXT,payload_json TEXT) STRICT;
+           INSERT INTO orchestration_v2_projection_messages VALUES
+             ('a','user','{"text":"human"}'),
+             ('b','user','{"text":"human","createdBy":"user","companionAuto":false}'),
+             ('a','user','{"text":"auto","companionAuto":true}'),
+             ('b','user','{"companionAuto":"true"}'),
+             ('b','user','{"companionAuto":1}'),
+             ('b','user','{"source":"companion_auto"}'),
+             ('b','user','{"actor":"companion_auto"}'),
+             ('b','user','{"createdBy":"companion"}');"#,
+    )?;
+    let scope = ScopeKey::new("local", "p", "w", "a")?;
+    let activity = Workspace::local(&scope, &root, &root, &state)
+        .ok_or(Error::Invalid)?
+        .project_activity_inner()?;
+    fs::remove_file(state)?;
+    fs::remove_dir(root)?;
+    assert_eq!(activity.active_sessions, 2);
+    assert_eq!(activity.total_human_turns, 2);
+    Ok(())
 }

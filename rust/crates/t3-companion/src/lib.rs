@@ -1,4 +1,5 @@
 //! Thread-scoped companion mirror, policy, model adapters and local RPC service.
+mod context;
 pub mod error;
 pub mod memory;
 pub mod redact;
@@ -7,7 +8,7 @@ pub mod sync;
 pub mod types;
 
 pub use error::{Error, Result};
-pub use memory::{Pointer, ProjectMemory};
+pub use memory::Pointer;
 pub use redact::{
     Action, Config, RedactionOutcome, Rule, SessionVault, Word, strip_media_payloads,
 };

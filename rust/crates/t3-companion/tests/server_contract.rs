@@ -79,21 +79,26 @@ fn local_completed_before_analysis() -> Result<()> {
     let state = service.dispatch("companion:thread:state", &p);
     assert_eq!(state["ctoMode"], "milestone");
     assert_eq!(state["lastMessageAtMs"], 1);
-    p["ctoMode"] = json!("explore");
+    p["op"] = json!("setMode");
+    p["baseRevision"] = json!(0);
+    p["mode"] = json!("active");
     assert_eq!(
-        service.dispatch("companion:brief:setMode", &p)["brief"]["ctoMode"],
-        "explore"
+        service.dispatch("companion:strategy:apply", &p)["mode"],
+        "active"
     );
     let reopened = Service::new(&dir.0, Arc::new(Final))?;
     assert_eq!(
         reopened.dispatch("companion:thread:state", &p)["ctoMode"],
         "explore"
     );
-    p["ctoMode"] = json!("invalid");
     assert_eq!(
         service.dispatch("companion:brief:setMode", &p)["code"],
-        "INVALID_PARAMS"
+        "PROTOCOL_RETIRED"
     );
+    p.as_object_mut()
+        .ok_or(Error::Invalid)?
+        .remove("baseRevision");
+    p.as_object_mut().ok_or(Error::Invalid)?.remove("mode");
     let summary = &state["workspaceSummary"];
     assert_eq!(summary["planCompleted"], 1, "{state}");
     assert_eq!(summary["planTotal"], 2);
@@ -225,11 +230,8 @@ fn running_director_uses_local_brief_and_preserves_turn_end_review() -> Result<(
             let data: Value =
                 serde_json::from_str(prompt.rsplit_once("证据=").ok_or(Error::Invalid)?.1)?;
             assert_eq!(data["mode"], "director");
-            assert_eq!(data["projectBrief"]["ctoMode"], "explore");
-            assert_eq!(
-                data["projectBrief"]["confirmedRules"][0]["text"],
-                "keep desktop"
-            );
+            assert_eq!(data["strategy"]["mode"], "active");
+            assert_eq!(data["strategy"]["items"][0]["text"], "keep desktop");
             assert_eq!(data["liveStreamingPreview"], "checking");
             assert!(prompt.contains("大白话") && prompt.contains("验收门禁命令"));
             Ok(Output {
@@ -256,13 +258,22 @@ fn running_director_uses_local_brief_and_preserves_turn_end_review() -> Result<(
         CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT,status TEXT) STRICT;"#)?;
     let service = Service::new(&dir.0, Arc::new(Director))?;
     let mut p = json!({"environmentId":"local","projectId":"p","worktreeId":"w","threadId":"sibling","statePath":path,"ctoMode":"explore","text":"keep desktop"});
-    assert_eq!(service.dispatch("companion:brief:promote", &p)["ok"], true);
-    assert_eq!(service.dispatch("companion:brief:setMode", &p)["ok"], true);
+    p["op"] = json!("add");
+    p["baseRevision"] = json!(0);
+    p["item"] = json!({"kind":"goal","text":"keep desktop"});
+    assert_eq!(service.dispatch("companion:strategy:apply", &p)["ok"], true);
+    p["op"] = json!("setMode");
+    p["mode"] = json!("active");
+    p["baseRevision"] = json!(1);
+    assert_eq!(service.dispatch("companion:strategy:apply", &p)["ok"], true);
+    p.as_object_mut()
+        .ok_or(Error::Invalid)?
+        .remove("baseRevision");
     p["threadId"] = json!("t");
     p["text"] = json!("现在在干嘛");
     p["mode"] = json!("director");
     let result = service.dispatch("companion:analyze", &p);
-    assert_eq!(result["revision"], 1, "{result}");
+    assert_eq!(result["revision"], 0, "{result}");
     let state = service.dispatch("companion:thread:state", &p);
     assert_eq!(state["sync"]["state"], "running");
     assert_eq!(state["analyzedThrough"], 0);

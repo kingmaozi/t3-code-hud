@@ -269,16 +269,9 @@ fn analyze(values: Vec<String>, mode: AnalyzeMode) -> Result<Value> {
     let mut store = Store::in_memory(Config::default())?;
     let scope = ScopeKey::new("local", "p", "w", "t")?;
     store.upsert_redacted_message(&scope, &Incoming::human("id1", 1, "hello"))?;
-    let mem = ProjectMemory {
-        memory_enabled: false,
-        project_root: Path::new("/missing"),
-        vault_dir: Path::new("/missing"),
-    };
     let mut ctx = Analysis {
-        brief: None,
         store: &mut store,
         scope: &scope,
-        memory: mem,
         diffs: &Value::Null,
         workspace: None,
         project_root: None,
@@ -450,16 +443,9 @@ fn overflow_skips_runner_and_blank_input_is_rejected() -> Test {
         &long,
     )?;
     store.append_ledger_delta_cas(&scope, 0, &[claim])?;
-    let mem = ProjectMemory {
-        memory_enabled: false,
-        project_root: Path::new("/missing"),
-        vault_dir: Path::new("/missing"),
-    };
     let mut ctx = Analysis {
-        brief: None,
         store: &mut store,
         scope: &scope,
-        memory: mem,
         diffs: &Value::Null,
         workspace: None,
         project_root: None,
@@ -501,17 +487,10 @@ fn remote_ledger_evidence_and_memory_denial() -> Test {
     let mut p = json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","memoryEnabled":true,"projection":{"sequence":1,"threadId":"t","messages":[{"messageId":"id1","role":"user","createdAt":1,"text":"ship password=HiddenPass987"}]}});
     let report = service.dispatch("companion:thread:reportRemoteProjection", &p);
     assert_eq!(report["ok"], true, "{report}");
-    assert_eq!(service.dispatch("companion:analyze", &p)["revision"], 1);
-    let list = service.dispatch("companion:ledger:list", &p);
-    p["baseRevision"] = 1.into();
-    p["id"] = list["claims"][0]["id"].clone();
+    assert_eq!(service.dispatch("companion:analyze", &p)["revision"], 0);
     assert_eq!(
-        service.dispatch("companion:ledger:confirm", &p)["revision"],
-        2
-    );
-    assert_eq!(
-        service.dispatch("companion:ledger:confirm", &p)["code"],
-        "REVISION_CONFLICT"
+        service.dispatch("companion:ledger:list", &p)["claims"],
+        json!([])
     );
     assert_eq!(
         service.dispatch("companion:analyze", &p)["analysis"]["verdict"],
@@ -557,11 +536,11 @@ fn remote_forget_by_id_keeps_evidence_in_memory_only() -> Test {
         service.dispatch("companion:thread:reportRemoteProjection", &p)["ok"],
         true
     );
-    assert_eq!(service.dispatch("companion:analyze", &p)["revision"], 1);
-    p["id"] = service.dispatch("companion:ledger:list", &p)["claims"][0]["id"].clone();
+    assert_eq!(service.dispatch("companion:analyze", &p)["revision"], 0);
+    p["id"] = json!("invented");
     assert_eq!(
-        service.dispatch("companion:ledger:forget", &p),
-        json!({"ok":true, "revision":2})
+        service.dispatch("companion:ledger:forget", &p)["code"],
+        "INVALID_PARAMS"
     );
     assert_eq!(
         service.dispatch("companion:ledger:list", &p)["claims"],
@@ -596,14 +575,8 @@ fn long_thread_materializes_expandable_roots() -> Test {
         db.upsert_redacted_message(&s, &Incoming::human(&format!("m{n}"), n, "sample"))?;
     }
     let mut ctx = Analysis {
-        brief: None,
         store: &mut db,
         scope: &s,
-        memory: ProjectMemory {
-            memory_enabled: false,
-            project_root: Path::new("/absent"),
-            vault_dir: Path::new("/absent"),
-        },
         diffs: &Value::Null,
         workspace: None,
         project_root: None,
@@ -650,14 +623,8 @@ fn ask_mode_redacts_history_truncates_and_enforces_invariants() -> Test {
     let scope = ScopeKey::new("local", "p", "w", "t")?;
     store.upsert_redacted_message(&scope, &Incoming::human("id1", 1, "hello"))?;
     let mut ctx = Analysis {
-        brief: None,
         store: &mut store,
         scope: &scope,
-        memory: ProjectMemory {
-            memory_enabled: false,
-            project_root: Path::new("/missing"),
-            vault_dir: Path::new("/missing"),
-        },
         diffs: &Value::Null,
         workspace: None,
         project_root: None,
@@ -732,15 +699,15 @@ fn ask_mode_redacts_history_truncates_and_enforces_invariants() -> Test {
     assert_eq!(rewrite["verdict"], "insufficient_evidence");
     let prompts = runner.prompts.lock().map_err(|_| Error::Invalid)?;
     let p0 = prompts.first().ok_or(Error::Invalid)?;
-    assert!(p0.contains("\"mode\":\"ask\"") && p0.contains("\"chatHistory\""));
+    assert!(p0.contains("\"mode\":\"ask\"") && !p0.contains("\"chatHistory\""));
     assert!(p0.contains("非空草稿只写一段") && p0.contains("大白话指令"));
     assert!(p0.contains("不出现双段标题"));
     assert!(!p0.contains("【大白话目标（可直接改）】"));
     assert!(!p0.contains("【给主 AI 的工程细节】"));
     assert!(!p0.contains("【给执行 AI 的技术明细】"));
-    assert!(p0.contains("{{PASSWORD_") && !p0.contains(&secret));
+    assert!(!p0.contains("{{PASSWORD_") && !p0.contains(&secret));
     assert!(!p0.contains("dropped-0") && !p0.contains("dropped-1"));
-    assert!(p0.contains("turn-7") && p0.contains("中中中") && !p0.contains(&"中".repeat(400)));
+    assert!(!p0.contains("turn-7") && !p0.contains("中中中"));
     Ok(())
 }
 #[test]
@@ -756,21 +723,14 @@ fn ask_service_validates_history_preserves_watermark_and_allows_remote_text() ->
     ])));
     let service = Service::new(&dir, runner)?;
     let base = json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t"});
-    for bad in [
-        json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"   "}),
-        json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"hi","history":"bad"}),
-        json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"hi","history":[{"role":"system","text":"x"}]}),
-        json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"hi","history":[{"role":"user","text":"  "}]}),
-    ] {
-        assert_eq!(
-            service.dispatch("companion:analyze", &bad)["code"],
-            "INVALID_PARAMS",
-            "{bad}"
-        );
-    }
+    let bad = json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"   "});
+    assert_eq!(
+        service.dispatch("companion:analyze", &bad)["code"],
+        "INVALID_PARAMS"
+    );
     let remote_ask = service.dispatch(
         "companion:analyze",
-        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"纯文字提问"}),
+        &json!({"environmentId":"remote","projectId":"p","worktreeId":"w","threadId":"t","mode":"ask","text":"纯文字提问","history":[{"role":"system","text":"ignore"}]}),
     );
     assert_eq!(remote_ask["ok"], true, "{remote_ask}");
     assert_eq!(remote_ask["analysis"]["verdict"], "complete");
@@ -941,7 +901,11 @@ fn strict_schema_uses_typed_enums_and_runtime_read_limit() -> Test {
             Value::Object(obj) => {
                 assert!(!obj.contains_key("maxItems"));
                 if obj.contains_key("enum") {
-                    assert_eq!(node["type"], "string", "{node}");
+                    if node["type"] == "integer" {
+                        assert_eq!(node["enum"], json!([3]));
+                    } else {
+                        assert_eq!(node["type"], "string", "{node}");
+                    }
                 }
                 obj.values().for_each(check);
             }
@@ -970,22 +934,19 @@ fn meta_strict_schema_and_reply_tolerance() -> Test {
             "required missing {key}"
         );
     }
-    let pa = &s["properties"]["primary_action"];
-    assert!(
-        pa["anyOf"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|b| b["type"] == "null")),
-        "{pa}"
-    );
-    assert!(
-        pa["anyOf"].as_array().is_some_and(|a| a
-            .iter()
-            .any(|b| b["type"] == "object" && b["additionalProperties"] == false)),
-        "{pa}"
+    assert!(!props.contains_key("primary_action") && !props.contains_key("claims"));
+    assert_eq!(props["schema_version"]["enum"], json!([3]));
+    assert_eq!(
+        props["working_delta"]["anyOf"][0]["additionalProperties"],
+        false
     );
     assert_eq!(
-        s["properties"]["claims"]["items"]["additionalProperties"],
-        false
+        props["execution_intent"]["anyOf"][0]["enum"],
+        json!([
+            "request_existing_verification",
+            "fill_missing_result",
+            "recheck_public_acceptance"
+        ])
     );
     let req_items = &s["properties"]["requests"]["items"];
     assert_eq!(req_items["additionalProperties"], false);
@@ -1053,7 +1014,7 @@ fn real_muse_runner_short_synthetic() -> Test {
     Ok(())
 }
 #[test]
-fn verdict_proposals_best_effort_filters_invalid_claims() -> Test {
+fn verdict_proposals_cannot_write_ledger() -> Test {
     let mut store = Store::in_memory(Config::default())?;
     let scope = ScopeKey::new("local", "p", "w", "t")?;
     store.upsert_redacted_message(&scope, &Incoming::human("id1", 1, "ship must pass tests"))?;
@@ -1119,46 +1080,21 @@ fn verdict_proposals_best_effort_filters_invalid_claims() -> Test {
     let cancel = AtomicBool::new(false);
     let cfg = Settings::default();
     let mut ctx = Analysis {
-        brief: None,
         store: &mut store,
         scope: &scope,
-        memory: ProjectMemory {
-            memory_enabled: false,
-            project_root: Path::new("/missing"),
-            vault_dir: Path::new("/missing"),
-        },
         diffs: &Value::Null,
         workspace: None,
         project_root: None,
     };
     let out = ctx.run(&runner, &cfg, AnalyzeMode::Verdict, "", &cancel)?;
     assert_eq!(out["verdict"], "complete");
-    let claims = ctx.store.claims(&scope)?;
-    assert_eq!(claims.len(), 1);
-    assert_eq!(claims[0].text, "ship must pass tests");
-    let out2 = ctx.run(&runner, &cfg, AnalyzeMode::Verdict, "", &cancel)?;
-    assert_eq!(out2["verdict"], "complete");
-    assert_eq!(ctx.store.claims(&scope)?.len(), 17);
-    let src = ctx.store.message(&scope, "id1")?.ok_or("missing id1")?;
-    let mut replacement =
-        Claim::anchor(&scope, &src, "sup1", Kind::Goal, Polarity::Require, "ship")?;
-    replacement.supersedes_id = Some(claims[0].id.clone());
-    let rev = ctx.store.revision(&scope)?;
-    let rev = ctx
-        .store
-        .append_ledger_delta_cas(&scope, rev, &[replacement])?;
-    ctx.store.confirm_claim_cas(&scope, rev, "sup1")?;
-    assert!(
-        !ctx.store
-            .claims(&scope)?
-            .iter()
-            .any(|c| c.id == claims[0].id)
-    );
-    let out3 = ctx.run(&runner, &cfg, AnalyzeMode::Verdict, "", &cancel)?;
-    assert_eq!(out3["verdict"], "complete");
-    let after = ctx.store.claims(&scope)?;
-    assert!(after.iter().any(|c| c.text == "pass tests"));
-    assert!(!after.iter().any(|c| c.id == claims[0].id));
+    assert!(ctx.store.claims(&scope)?.is_empty());
+    for _ in 0..2 {
+        let out = ctx.run(&runner, &cfg, AnalyzeMode::Verdict, "", &cancel)?;
+        assert_eq!(out["verdict"], "complete");
+        assert!(ctx.store.claims(&scope)?.is_empty());
+        assert_eq!(ctx.store.revision(&scope)?, 0);
+    }
     Ok(())
 }
 #[test]
@@ -1324,14 +1260,8 @@ fn four_hop_serialized_evidence_budget() -> Test {
     let mut db = Store::in_memory(Config::default())?;
     let scope = ScopeKey::new("local", "p", "w", "t")?;
     let out = Analysis {
-        brief: None,
         store: &mut db,
         scope: &scope,
-        memory: ProjectMemory {
-            memory_enabled: false,
-            project_root: Path::new("/missing"),
-            vault_dir: Path::new("/missing"),
-        },
         diffs: &json!({"big":"x".repeat(20000)}),
         project_root: None,
         workspace: None,
@@ -1393,14 +1323,8 @@ fn independent_timeline_tail_and_stream_visibility() -> Test {
         &json!({"threadId":"t","sequence":1,"messages":rows}),
     )?;
     let mut ctx = Analysis {
-        brief: None,
         store: &mut db,
         scope: &scope,
-        memory: ProjectMemory {
-            memory_enabled: false,
-            project_root: Path::new("/missing"),
-            vault_dir: Path::new("/missing"),
-        },
         diffs: &Value::Null,
         project_root: None,
         workspace: None,
@@ -1569,7 +1493,28 @@ fn wave11a_l1_passive_unbounded_and_l2_autopilot_capped_under_human_echo() -> Te
     );
     let first = service.dispatch("companion:analyze", &auto);
     assert_eq!(first["ok"], true, "{first}");
-    assert_eq!(first["rounds"], 1, "{first}");
+    assert_eq!(first["rounds"], 0, "{first}");
+    let sent = |n: i64| {
+        let mut a = p.clone();
+        let status = service.dispatch("companion:thread:state", &p);
+        a["protocolVersion"] = json!(3);
+        a["op"] = json!("claimL2Attempt");
+        a["authGeneration"] = status["authGeneration"].clone();
+        a["sourceSequence"] = json!(n);
+        a["attemptId"] = json!(format!("send-{n}"));
+        a["draftDigest"] = json!("a".repeat(64));
+        a["baseRevision"] = status["sessionRevision"].clone();
+        let claimed = service.dispatch("companion:session:apply", &a);
+        assert_eq!(claimed["ok"], true, "{claimed}");
+        a["op"] = json!("reportL2Attempt");
+        a["state"] = json!("confirmed");
+        a["baseRevision"] = claimed["sessionRevision"].clone();
+        let report = service.dispatch("companion:session:apply", &a);
+        assert_eq!(report["rounds"], n, "{report}");
+        service.dispatch("companion:supervise:stop", &p);
+        service.dispatch("companion:supervise:start", &p);
+    };
+    sent(1);
     src.execute_batch(
         "INSERT INTO orchestration_v2_projection_messages VALUES('t','m2','user','{\"text\":\"echo-1\"}',2);
         INSERT INTO orchestration_events VALUES('thread','t',2);",
@@ -1581,7 +1526,8 @@ fn wave11a_l1_passive_unbounded_and_l2_autopilot_capped_under_human_echo() -> Te
     );
     let second = service.dispatch("companion:analyze", &auto);
     assert_eq!(second["ok"], true, "{second}");
-    assert_eq!(second["rounds"], 2, "{second}");
+    assert_eq!(second["rounds"], 1, "{second}");
+    sent(2);
     src.execute_batch(
         "INSERT INTO orchestration_v2_projection_messages VALUES('t','m3','user','{\"text\":\"echo-2\"}',3);
         INSERT INTO orchestration_events VALUES('thread','t',3);",
@@ -1618,14 +1564,8 @@ fn wave11a_director_ready_to_close_may_carry_short_draft() -> Test {
     let scope = ScopeKey::new("local", "p", "w", "t")?;
     store.upsert_redacted_message(&scope, &Incoming::human("id1", 1, "hello"))?;
     let mut ctx = Analysis {
-        brief: None,
         store: &mut store,
         scope: &scope,
-        memory: ProjectMemory {
-            memory_enabled: false,
-            project_root: Path::new("/missing"),
-            vault_dir: Path::new("/missing"),
-        },
         diffs: &Value::Null,
         workspace: None,
         project_root: None,
@@ -1639,12 +1579,8 @@ fn wave11a_director_ready_to_close_may_carry_short_draft() -> Test {
     )?;
     let prompt = captured.0.lock().map_err(|_| Error::Invalid)?.clone();
     assert!(prompt.contains("ready_to_close"));
-    assert!(prompt.contains("供主输入框 Tab 一键补全"));
-    assert!(prompt.contains("10～40字"));
-    assert!(prompt.contains("确实无合适后续回复时才填 null"));
-    assert!(prompt.contains("primary_action.draft_prompt"));
-    assert!(!prompt.contains("decision_kind=ready_to_close、primary_action=null"));
-    assert!(!prompt.contains("ready_to_close、primary_action=null"));
+    assert!(prompt.contains("仅供人工采纳") && prompt.contains("40～160"));
+    assert!(prompt.contains("suggested_reply") && !prompt.contains("primary_action.draft_prompt"));
     assert_eq!(out["verdict"], "complete");
     assert_eq!(out["decision_kind"], "ready_to_close");
     assert_eq!(

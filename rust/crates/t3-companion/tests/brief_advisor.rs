@@ -120,43 +120,18 @@ fn brief_lifecycle_atomic_redaction_and_remote_denial() -> Result<()> {
     );
     fs::write(f.0.join("project/README.md"), "text")?;
     p["text"] = json!(sample());
-    let v = s.dispatch("companion:brief:promote", &p);
-    assert_eq!(v["ok"], true, "{v}");
-    assert!(
-        v["markdown"]
-            .as_str()
-            .is_some_and(|s| s.contains("{{API_KEY_"))
-    );
+    for op in ["promote", "refresh", "dismiss", "setMode"] {
+        assert_eq!(
+            s.dispatch(&format!("companion:brief:{op}"), &p)["code"],
+            "PROTOCOL_RETIRED"
+        );
+    }
+    assert!(!f.dir()?.exists());
+    fs::create_dir(f.dir()?)?;
     let file = f.dir()?.join("PROJECT_BRIEF.json");
-    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
-    let before = fs::read_to_string(&file)?;
-    assert!(!before.contains(&sample()));
-    p["text"] = json!(blocked());
-    assert_eq!(
-        s.dispatch("companion:brief:promote", &p)["code"],
-        "REDACTION_BLOCKED"
-    );
-    assert_eq!(fs::read_to_string(&file)?, before);
-    p["text"] = json!("不要重启");
-    p["kind"] = json!("prohibition");
-    let v = s.dispatch("companion:brief:promote", &p);
-    assert_eq!(v["brief"]["confirmedRules"][0]["polarity"], "forbid");
-    p["id"] = v["brief"]["confirmedRules"][0]["id"].clone();
-    let v = s.dispatch("companion:brief:refresh", &p);
-    assert_eq!(
-        v["brief"]["workspaceSnapshot"]["tree"][0], "README.md",
-        "{v}"
-    );
-    assert_eq!(
-        s.dispatch("companion:brief:dismiss", &p)["brief"]["confirmedRules"]
-            .as_array()
-            .map(Vec::len),
-        Some(1)
-    );
-    fs::remove_file(&file)?;
     symlink(f.0.join("project/README.md"), &file)?;
     assert!(load_brief(&f.0, &project_brief_key("p")?).is_err());
-    assert!(save_brief(&f.0, &project_brief_key("p")?, &ProjectBrief::default()).is_err());
+    assert!(Store::open(&f.dir()?.join("companion.sqlite"), Config::default()).is_err());
     assert_eq!(fs::read_to_string(f.0.join("project/README.md"))?, "text");
     Ok(())
 }
@@ -179,8 +154,9 @@ fn confirmed_ledger_and_caps() -> Result<()> {
     let rev = db.confirm_claim_cas(&scope, rev, "a")?;
     db.confirm_claim_cas(&scope, rev, "b")?;
     let v = s.dispatch("companion:brief:refresh", &p);
-    assert_eq!(v["brief"]["confirmedRules"][0]["text"], "计划", "{v}");
-    assert_eq!(v["brief"]["openGaps"][0]["text"], "漏项");
+    assert_eq!(v["code"], "PROTOCOL_RETIRED");
+    assert_eq!(db.claims(&scope)?.len(), 2);
+    assert!(!dir.join("PROJECT_BRIEF.json").exists());
     let mut brief = ProjectBrief::default();
     for i in 0..50 {
         brief.confirmed_rules.push(BriefRule {
@@ -198,8 +174,10 @@ fn confirmed_ledger_and_caps() -> Result<()> {
             updated_at_ms: i,
         });
     }
-    let key = project_brief_key("p")?;
-    save_brief(&f.0, &key, &brief)?;
+    let key = project_brief_key("cold")?;
+    let dir = f.0.join("companion").join(&key);
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("PROJECT_BRIEF.json"), serde_json::to_vec(&brief)?)?;
     let brief = load_brief(&f.0, &key)?;
     assert_eq!(brief.confirmed_rules.len(), 40);
     assert_eq!(brief.open_gaps.len(), 20);
@@ -298,8 +276,8 @@ echo '{}'"#,json!({"plan":format!("{}{}",sample(),"长".repeat(1700)),"driftDete
     assert!(!prompt.contains("【给执行 AI 的技术明细】"));
     assert!(!prompt.contains(&sample()) && prompt.contains("{{API_KEY_"));
     let brief = load_brief(&f.0, &project_brief_key("p")?)?;
-    assert_eq!(brief.advisor_notes.len(), 3);
-    assert_eq!(brief.advisor_notes[0].summary.chars().count(), 1500);
+    assert!(brief.advisor_notes.is_empty());
+    assert!(!f.dir()?.join("PROJECT_BRIEF.json").exists());
     assert_eq!(
         f.service(&format!("echo '{}'", blocked()))?
             .dispatch("companion:advisor:run", &p)["code"],
@@ -423,20 +401,27 @@ echo complete"#,
         second["text"] = json!("并发写入");
         let busy = service.dispatch("companion:advisor:run", &second);
         let cancelled = service.dispatch("companion:cancel", &second);
-        let promoted = service.dispatch("companion:brief:promote", &second);
+        second["op"] = json!("add");
+        second["item"] = json!({"kind":"goal","text":"并发写入"});
+        second["baseRevision"] = json!(0);
+        let promoted = service.dispatch("companion:strategy:apply", &second);
         fs::write(f.0.join("released"), "")?;
         assert_eq!(busy["code"], "COMPANION_UNAVAILABLE");
         assert_eq!(cancelled["cancelled"], true);
         assert_eq!(promoted["ok"], true);
         let result = task.join().map_err(|_| Error::Unavailable)?;
-        assert_eq!(result["brief"]["confirmedRules"][0]["text"], "并发写入");
+        assert_eq!(
+            service.dispatch("companion:strategy:get", &p)["items"][0]["text"],
+            "并发写入"
+        );
+        assert!(!result.to_string().contains("并发写入"));
         assert_eq!(result["brief"]["advisorNotes"][0]["summary"], "complete");
         Ok(())
     })
 }
 
 #[test]
-fn anchored_promote_survives_refresh_and_dedupes_on_confirm() -> Result<()> {
+fn anchored_claims_cannot_be_promoted_into_private_strategy_by_legacy_calls() -> Result<()> {
     let f = Fixture::new("anchored-promote")?;
     let s = f.service("exit 9")?;
     let p = f.params();
@@ -469,97 +454,18 @@ fn anchored_promote_survives_refresh_and_dedupes_on_confirm() -> Result<()> {
     let rev = db.append_ledger_delta_cas(&scope, 0, &ops)?;
 
     let mut pp = p.clone();
-    pp["claimId"] = json!("prohibit");
-    let v = s.dispatch("companion:brief:promote", &pp);
-    assert_eq!(v["ok"], true, "{v}");
-    assert!(
-        v["brief"]["confirmedRules"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|r| r["text"] == "禁止重启服务")),
-        "{v}"
-    );
-
-    let mut pp = p.clone();
-    pp["claimId"] = json!("gap");
-    let v = s.dispatch("companion:brief:promote", &pp);
-    assert_eq!(v["ok"], true, "{v}");
-    assert!(
-        v["brief"]["openGaps"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|g| g["text"] == "漏项待确认")),
-        "{v}"
-    );
-    assert!(
-        v["brief"]["confirmedRules"]
-            .as_array()
-            .is_some_and(|a| a.iter().all(|r| r["text"] != "漏项待确认")),
-        "{v}"
-    );
-
-    let v = s.dispatch("companion:brief:refresh", &p);
-    assert_eq!(v["ok"], true, "{v}");
-    assert!(
-        v["brief"]["confirmedRules"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|r| r["text"] == "禁止重启服务"
-                && r["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("promoted-claim-")))),
-        "{v}"
-    );
-    assert!(
-        v["brief"]["openGaps"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|g| g["text"] == "漏项待确认"
-                && g["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("promoted-claim-")))),
-        "{v}"
-    );
-
-    let rev = db.confirm_claim_cas(&scope, rev, "prohibit")?;
-    let _ = rev;
-    let v = s.dispatch("companion:brief:refresh", &p);
-    assert_eq!(v["ok"], true, "{v}");
-    let for_text: Vec<&Value> = v["brief"]["confirmedRules"]
-        .as_array()
-        .map(|a| a.iter().filter(|r| r["text"] == "禁止重启服务").collect())
-        .unwrap_or_default();
-    assert_eq!(for_text.len(), 1, "{v}");
-    assert!(
-        for_text[0]["id"]
-            .as_str()
-            .is_some_and(|id| id.starts_with("claim-") && !id.starts_with("promoted-")),
-        "{v}"
-    );
-    assert!(
-        v["brief"]["openGaps"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|g| g["text"] == "漏项待确认")),
-        "{v}"
-    );
-
-    let mut fp = p.clone();
-    fp["term"] = json!("漏项待确认");
-    let v = s.dispatch("companion:ledger:forget", &fp);
-    assert_eq!(v["ok"], true, "{v}");
-    let v = s.dispatch("companion:brief:refresh", &p);
-    assert_eq!(v["ok"], true, "{v}");
-    assert!(
-        v["brief"]["openGaps"]
-            .as_array()
-            .is_some_and(|a| a.iter().all(|g| g["text"] != "漏项待确认")),
-        "{v}"
-    );
-    assert!(
-        v["brief"]["confirmedRules"]
-            .as_array()
-            .is_some_and(|a| a.iter().all(|r| r["text"] != "漏项待确认")),
-        "{v}"
-    );
+    for id in ["prohibit", "gap"] {
+        pp["claimId"] = json!(id);
+        assert_eq!(
+            s.dispatch("companion:brief:promote", &pp)["code"],
+            "PROTOCOL_RETIRED"
+        );
+    }
+    assert_eq!(db.revision(&scope)?, rev);
+    assert_eq!(s.dispatch("companion:strategy:get", &p)["items"], json!([]));
+    assert!(!dir.join("PROJECT_BRIEF.json").exists());
     Ok(())
 }
-
 #[test]
 fn advisor_unwraps_fenced_structured_plan_and_falls_back_to_text() -> Result<()> {
     let f = Fixture::new("advisor-fence")?;
@@ -608,17 +514,9 @@ fn explicit_null_params_are_accepted() -> Result<()> {
     p["kind"] = Value::Null;
     p["polarity"] = Value::Null;
     p["text"] = json!("手动规则");
-    let v = s.dispatch("companion:brief:promote", &p);
-    assert_eq!(v["ok"], true, "{v}");
-    assert_eq!(v["brief"]["confirmedRules"][0]["text"], "手动规则");
-    assert_eq!(v["brief"]["confirmedRules"][0]["kind"], "goal");
-    assert_eq!(v["brief"]["confirmedRules"][0]["polarity"], "require");
-    let mut bad = p.clone();
-    bad["text"] = json!("另一条规则");
-    bad["kind"] = json!(123);
     assert_eq!(
-        s.dispatch("companion:brief:promote", &bad)["code"],
-        "INVALID_PARAMS"
+        s.dispatch("companion:brief:promote", &p)["code"],
+        "PROTOCOL_RETIRED"
     );
     let s = f.service("echo null-ok")?;
     let mut p = f.params();
@@ -982,7 +880,7 @@ fn forget_by_id_preserves_confirmed_sibling_and_future_messages() -> Result<()> 
         s.dispatch("companion:ledger:confirm", &confirm)["revision"],
         rev + 1
     );
-    assert_eq!(load_brief(&f.0, &key)?.confirmed_rules[0].text, rule);
+    assert!(read_brief(&f.0, &key)?.is_none());
 
     let mut p = f.params();
     p["id"] = json!("style");
@@ -992,9 +890,9 @@ fn forget_by_id_preserves_confirmed_sibling_and_future_messages() -> Result<()> 
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].id, "keep");
     assert_eq!(claims[0].status, ClaimStatus::Confirmed);
-    assert_eq!(v["brief"]["confirmedRules"][0]["text"], rule);
-    assert!(v["markdown"].as_str().is_some_and(|m| m.contains(rule)));
-    assert_eq!(load_brief(&f.0, &key)?.confirmed_rules[0].text, rule);
+    assert_eq!(claims[0].text, rule);
+    assert!(v.get("brief").is_none());
+    assert!(read_brief(&f.0, &key)?.is_none());
     assert!(db.message(&scope, "m1")?.is_some());
     db.upsert_redacted_message(&scope, &Incoming::human("m2", 2, "新版报表要清爽"))?;
     assert!(db.message(&scope, "m2")?.is_some());
@@ -1057,11 +955,8 @@ fn confirm_replaces_and_forget_removes_brief_rule_immediately() -> Result<()> {
         let v = s.dispatch("companion:ledger:confirm", &p);
         assert_eq!(v["revision"], rev + 1, "{v}");
         assert_eq!(v["ok"], true);
-        assert!(v["markdown"].as_str().is_some_and(|m| m.contains(text)));
-        assert_eq!(v["brief"]["confirmedRules"][0]["text"], text);
-        let b = load_brief(&f.0, &key)?;
-        assert_eq!(b.confirmed_rules.len(), 1);
-        assert_eq!(b.confirmed_rules[0].text, text);
+        assert!(read_brief(&f.0, &key)?.is_none());
+        assert_eq!(db.claims(&scope)?[0].text, text);
         assert_eq!(
             s.dispatch("companion:ledger:confirm", &p)["code"],
             "REVISION_CONFLICT"
@@ -1071,12 +966,7 @@ fn confirm_replaces_and_forget_removes_brief_rule_immediately() -> Result<()> {
     p["term"] = json!("新目标");
     let v = s.dispatch("companion:ledger:forget", &p);
     assert_eq!(v["ok"], true);
-    assert_eq!(v["brief"]["confirmedRules"], json!([]));
-    assert!(
-        v["markdown"]
-            .as_str()
-            .is_some_and(|m| !m.contains("新目标"))
-    );
+    assert!(db.claims(&scope)?.is_empty());
     assert!(load_brief(&f.0, &key)?.confirmed_rules.is_empty());
     Ok(())
 }
@@ -1154,10 +1044,7 @@ fn advisor_releases_same_thread_queue() -> Result<()> {
         s.dispatch("companion:thread:state", &p)["advisorHint"]["advisorRunning"],
         false
     );
-    assert_eq!(
-        load_brief(&f.0, &project_brief_key("p")?)?.advisor_notes[0].summary,
-        "finished"
-    );
+    assert!(read_brief(&f.0, &project_brief_key("p")?)?.is_none());
     Ok(())
 }
 
@@ -1232,7 +1119,6 @@ echo complete"#,
         "wiki-index",
         "wiki-body-1",
         "wiki-body-3",
-        "SyntheticAdvisorMemory",
         "recent-reply",
         "latest-owner",
         "anchored",
@@ -1241,9 +1127,10 @@ echo complete"#,
         assert!(prompt.contains(evidence), "missing {evidence}");
     }
     let (_, docs) = prompt.split_once("wiki_docs\n").ok_or(Error::Invalid)?;
-    let (docs, tail) = docs.split_once("\nproject_memory=").ok_or(Error::Invalid)?;
+    assert!(!prompt.contains("SyntheticAdvisorMemory"));
+    let (docs, session) = docs.split_once("\nrecent\n").ok_or(Error::Invalid)?;
     assert!(docs.len() + "wiki_docs\n".len() <= 8192);
-    let (_, session) = tail.split_once("\nrecent\n").ok_or(Error::Invalid)?;
+
     assert!(session.len() + "recent\n".len() <= 4096);
     assert_eq!(session.matches("ship").count(), 2);
     for denied in [
@@ -1256,12 +1143,9 @@ echo complete"#,
     }
     p["vaultDir"] = Value::Null;
     assert_eq!(s.dispatch("companion:advisor:run", &p)["ok"], true);
-    assert!(fs::read_to_string(&captured)?.contains("SyntheticAdvisorMemory"));
+    assert!(!fs::read_to_string(&captured)?.contains("SyntheticAdvisorMemory"));
     p["vaultDir"] = json!("relative");
-    assert_eq!(
-        s.dispatch("companion:advisor:run", &p)["code"],
-        "INVALID_PARAMS"
-    );
+    assert_eq!(s.dispatch("companion:advisor:run", &p)["ok"], true);
     p["memoryEnabled"] = json!(false);
     assert_eq!(s.dispatch("companion:advisor:run", &p)["ok"], true);
     assert!(!fs::read_to_string(&captured)?.contains("SyntheticAdvisorMemory"));

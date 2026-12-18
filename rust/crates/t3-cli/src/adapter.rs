@@ -30,8 +30,6 @@ const SKILL_READ_MAX_BYTES: u64 = 64 * 1024;
 /// Result of resolving a trusted T3 project identity for `t3-hub mcp`.
 #[derive(Debug, Clone)]
 pub struct McpBindingResolution {
-    /// Unique project ID from the same verified host projection as the root.
-    pub project_id: Option<String>,
     /// Verified, inode-pinned project identity (`None` when unbound).
     pub identity: Option<VerifiedProjectIdentity>,
     /// Provenance of the binding (`"cli-arg"`, `"t3-env"`, `"t3-thread"`, `"t3-workspace"`, `"t3-worktree"`).
@@ -43,20 +41,14 @@ pub struct McpBindingResolution {
 impl McpBindingResolution {
     fn unbound(reason: impl Into<String>) -> Self {
         Self {
-            project_id: None,
             identity: None,
             source: None,
             reason: reason.into(),
         }
     }
 
-    fn bound(
-        identity: VerifiedProjectIdentity,
-        source: &'static str,
-        project_id: Option<String>,
-    ) -> Self {
+    fn bound(identity: VerifiedProjectIdentity, source: &'static str) -> Self {
         Self {
-            project_id,
             identity: Some(identity),
             source: Some(source.to_owned()),
             reason: "matched".to_owned(),
@@ -314,23 +306,7 @@ fn bind_trusted_path(
     ) {
         return McpBindingResolution::unbound("invalid_context");
     }
-    let projection = resolve_t3_projection_context(
-        identity.canonical_root(),
-        home_dir,
-        t3_home,
-        None,
-        None,
-        vault_dir,
-    );
-    let project_id = projection
-        .identity
-        .filter(|p| {
-            p.canonical_root() == identity.canonical_root()
-                && p.dev() == identity.dev()
-                && p.ino() == identity.ino()
-        })
-        .and(projection.project_id);
-    McpBindingResolution::bound(identity, source, project_id)
+    McpBindingResolution::bound(identity, source)
 }
 
 fn canonical_dir_or_none(path: &Path) -> Option<PathBuf> {
@@ -445,6 +421,11 @@ struct ProjectionThread {
     worktree_path: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROJECTION_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Resolves a T3 project context strictly from `statev2.sqlite` projections + `cwd`
 /// (Rust port of `resolveMemoryProjectContext` in `src/hub-memory-project-context.cjs`).
 #[must_use]
@@ -456,6 +437,9 @@ pub fn resolve_t3_projection_context(
     explicit_db: Option<&Path>,
     vault_dir: &Path,
 ) -> McpBindingResolution {
+    #[cfg(test)]
+    PROJECTION_LOOKUPS.set(PROJECTION_LOOKUPS.get() + 1);
+
     let Some(cwd) = canonical_dir_or_none(cwd_raw) else {
         return McpBindingResolution::unbound("invalid_context");
     };
@@ -657,7 +641,7 @@ fn query_t3_projection(
         let Ok(identity) = VerifiedProjectIdentity::bind(&project_root) else {
             return McpBindingResolution::unbound("invalid_context");
         };
-        return McpBindingResolution::bound(identity, "t3-thread", Some(thread.project_id.clone()));
+        return McpBindingResolution::bound(identity, "t3-thread");
     }
 
     // Case 2: Match `cwd` against registered projects and verified linked worktrees.
@@ -833,7 +817,7 @@ fn query_t3_projection(
     let Ok(identity) = VerifiedProjectIdentity::bind(&project_root) else {
         return McpBindingResolution::unbound("invalid_context");
     };
-    McpBindingResolution::bound(identity, source, project_ids.into_iter().next())
+    McpBindingResolution::bound(identity, source)
 }
 
 /// Adapter bridging [`MemoryVault`] to the object-safe [`MemoryBackend`] trait of `t3-mcp`.
@@ -1521,6 +1505,28 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn trusted_path_binds_without_projection_lookup() -> T3Result<()> {
+        let root = TempDir::new("trusted-path")?;
+        let project = root.0.join("project");
+        fs::create_dir(&project)?;
+        let before = PROJECTION_LOOKUPS.get();
+        let binding = bind_trusted_path(
+            &project,
+            "cli-arg",
+            Some(&root.0),
+            None,
+            &root.0.join("vault"),
+        );
+        assert_eq!(binding.source.as_deref(), Some("cli-arg"));
+        assert_eq!(
+            binding.identity.as_ref().map(|i| i.canonical_root()),
+            Some(project.as_path())
+        );
+        assert_eq!(PROJECTION_LOOKUPS.get(), before);
+        Ok(())
     }
 
     #[test]

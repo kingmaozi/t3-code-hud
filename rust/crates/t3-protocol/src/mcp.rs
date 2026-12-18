@@ -38,10 +38,8 @@ pub const TOOL_SKILL_READ: &str = "skill_read";
 pub const TOOL_MEMORY_EXPORT_SPEC: &str = "memory_export_spec";
 pub const TOOL_MEMORY_CANDIDATE_REVIEW: &str = "memory_candidate_review";
 pub const TOOL_MEMORY_TRANSCRIPT_SEARCH: &str = "memory_transcript_search";
-/// Read the verified project companion handoff without mutating any state.
-pub const TOOL_COMPANION_PROJECT_BRIEF: &str = "companion_project_brief";
 /// Complete list of active T3 Hub MCP tool names.
-pub const ACTIVE_TOOL_NAMES: [&str; 12] = [
+pub const ACTIVE_TOOL_NAMES: [&str; 11] = [
     TOOL_MEMORY_STATUS,
     TOOL_MEMORY_SEARCH,
     TOOL_MEMORY_READ,
@@ -53,7 +51,6 @@ pub const ACTIVE_TOOL_NAMES: [&str; 12] = [
     TOOL_MEMORY_TRANSCRIPT_SEARCH,
     TOOL_PLAN_UPDATE,
     TOOL_SKILL_READ,
-    TOOL_COMPANION_PROJECT_BRIEF,
 ];
 
 /// JSON-RPC 2.0 request/response identifier (integer or string).
@@ -282,7 +279,6 @@ mod tests {
                 "memory_transcript_search",
                 "plan_update",
                 "skill_read",
-                "companion_project_brief",
             ]
         );
 

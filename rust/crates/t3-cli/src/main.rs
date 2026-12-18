@@ -697,7 +697,6 @@ fn run_mcp_cmd(args: &[String]) -> ExitCode {
 
     let mut server = McpServer::new(resolution.identity, Box::new(adapter))
         .with_binding_meta(resolution.source, resolution.reason)
-        .with_projection_project_id(resolution.project_id)
         .with_hub_dir(hub_dir)
         .with_plan_backend(Box::new(plan_backend))
         .with_skill_backend(Box::new(skill_backend))
@@ -1245,7 +1244,7 @@ mod tests {
             ))
             .with_skill_backend(Box::new(LocalSkillBackend::new(hub_dir)));
 
-        // tools/list returns 11 tools
+        // The full MCP surface must still exclude private Companion state.
         let list_resp = server
             .handle_raw_value(&json!({
                 "jsonrpc": "2.0",
@@ -1260,7 +1259,12 @@ mod tests {
             .and_then(|r| r.get("tools"))
             .and_then(Value::as_array)
             .ok_or("missing tools array")?;
-        assert_eq!(tools.len(), 12);
+        let names = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().ok_or("missing tool name"))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(names, t3_mcp::active_tools());
+        assert!(!names.contains(&"companion_project_brief"));
 
         // memory_status
         let status_resp = server
@@ -1477,7 +1481,6 @@ mod tests {
             &vault_dir,
         );
         assert_eq!(reg.source.as_deref(), Some("t3-workspace"));
-        assert_eq!(reg.project_id.as_deref(), Some("proj_1"));
         assert_eq!(
             reg.identity.as_ref().map(|i| i.canonical_root()),
             Some(registered_proj.as_path())
@@ -1494,6 +1497,24 @@ mod tests {
         );
         assert!(mismatch.identity.is_none());
         assert_eq!(mismatch.reason, "cwd_mismatch");
+
+        // Distinct project IDs for the same root are ambiguous, even without a thread.
+        Connection::open(&db_path)?.execute(
+            "INSERT INTO projection_projects (project_id, workspace_root) VALUES ('proj_2', ?1)",
+            [registered_proj.to_string_lossy().as_ref()],
+        )?;
+        for thread in [None, Some("thr_1")] {
+            let ambiguous = resolve_t3_projection_context(
+                &registered_proj,
+                Some(&fake_home),
+                None,
+                thread,
+                Some(&db_path),
+                &vault_dir,
+            );
+            assert!(ambiguous.identity.is_none());
+            assert_eq!(ambiguous.reason, "ambiguous");
+        }
 
         Ok(())
     }

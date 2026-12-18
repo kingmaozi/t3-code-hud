@@ -8,7 +8,6 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    borrow::Cow,
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -20,7 +19,9 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use store::v3::{Session, card};
 use t3_core::SafePathGuard;
+mod analysis;
 mod handoff;
 mod socket;
 use handoff::{Handoff, ProjectState};
@@ -35,47 +36,44 @@ fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|v| !v.trim().is_empty())
         .ok_or(Error::Invalid)
 }
-fn parse_history(p: &Value) -> Result<Vec<(String, String)>> {
-    let Some(raw) = p.get("history").filter(|v| !v.is_null()) else {
-        return Ok(vec![]);
-    };
-    let items = raw.as_array().ok_or(Error::Invalid)?;
-    let skip = items.len().saturating_sub(6);
-    let mut out = Vec::with_capacity(items.len().min(6));
-    for (idx, item) in items.iter().enumerate() {
-        let obj = item.as_object().ok_or(Error::Invalid)?;
-        let role = obj
-            .get("role")
-            .and_then(Value::as_str)
-            .filter(|r| matches!(*r, "user" | "assistant"))
-            .ok_or(Error::Invalid)?;
-        let text = obj
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|t| !t.trim().is_empty())
-            .ok_or(Error::Invalid)?;
-        if idx >= skip {
-            out.push((role.to_owned(), text.to_owned()));
-        }
-    }
-    Ok(out)
-}
 #[derive(Default)]
 struct ThreadState {
     store: Option<Store>,
     supervising: bool,
-    rounds: u8,
     report: Value,
     lifecycle: sync::Lifecycle,
-    analyzed_through: i64,
 }
 #[derive(Default)]
 struct Queue {
     state: Mutex<ThreadState>,
     generation: Mutex<Arc<AtomicBool>>,
+    active: Mutex<Option<(Arc<AtomicBool>, bool)>>,
 }
 impl Queue {
+    fn begin(&self, automatic: bool) -> Result<Arc<AtomicBool>> {
+        let mut active = lock(&self.active)?;
+        if let Some((previous, auto)) = active.as_ref()
+            && !previous.load(Ordering::Acquire)
+        {
+            if automatic || !auto {
+                return Err(Error::Unavailable);
+            }
+            previous.store(true, Ordering::Release);
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        *active = Some((token.clone(), automatic));
+        Ok(token)
+    }
+    fn cancel_active(&self, auto_only: bool) -> Result<()> {
+        if let Some((token, auto)) = lock(&self.active)?.as_ref()
+            && (!auto_only || *auto)
+        {
+            token.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
     fn cancel(&self) -> Result<()> {
+        self.cancel_active(false)?;
         let mut generation = lock(&self.generation)?;
         generation.store(true, Ordering::Release);
         *generation = Arc::default();
@@ -134,7 +132,7 @@ impl Service {
                 v
             }
             Err(e) => {
-                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::AdvisorNeedsInteraction=>"ADVISOR_NEEDS_INTERACTION",Error::Deadline=>"DEADLINE_EXCEEDED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
+                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::AdvisorNeedsInteraction=>"ADVISOR_NEEDS_INTERACTION",Error::Deadline=>"DEADLINE_EXCEEDED",Error::ConstraintOverflow=>"SIZE_LIMIT_EXCEEDED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
             }
         }
     }
@@ -153,7 +151,7 @@ impl Service {
             "companion:models:list" => return Ok(json!({"models":builtin_model_presets()})),
             "companion:status" => {
                 return Ok(
-                    json!({"pid":std::process::id(),"backend":settings.backend,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                    json!({"protocolVersion":3,"schemaVersion":3,"features":{"privateMemory":true,"grill":true,"executionPermit":true},"pid":std::process::id(),"backend":settings.backend,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
                 );
             }
             "companion:config:get" => return Ok(json!({"config":*settings})),
@@ -170,7 +168,33 @@ impl Service {
                 }
                 let next: Settings = serde_json::from_value(merged)?;
                 next.save(&self.hub)?;
-                self.clear()?;
+                let policy = settings.redaction != next.redaction;
+                let security = policy
+                    || (!settings.block_api_key_fallback && next.block_api_key_fallback)
+                    || (!settings.enforce_contributor_off && next.enforce_contributor_off);
+                for (scope, q) in lock(&self.queues)?.iter() {
+                    if security {
+                        q.cancel()?;
+                    } else if (settings.supervision.l2_auto_send_experimental
+                        && !next.supervision.l2_auto_send_experimental)
+                        || next.supervision.max_rounds < settings.supervision.max_rounds
+                        || (!settings.muted_threads.contains(&scope.thread_id)
+                            && next.muted_threads.contains(&scope.thread_id))
+                    {
+                        q.cancel_active(true)?;
+                    }
+                    if policy && let Some(db) = lock(&q.state)?.store.as_mut() {
+                        db.reconfigure(next.policy()?);
+                    }
+                }
+                if security
+                    || (settings.advisor.enabled && !next.advisor.enabled)
+                    || (settings.advisor.auto_escalate && !next.advisor.auto_escalate)
+                {
+                    for project in lock(&self.projects)?.values() {
+                        lock(project)?.cancel_advisor(None);
+                    }
+                }
                 *settings = next;
                 return Ok(json!({"config":*settings}));
             }
@@ -211,7 +235,11 @@ impl Service {
             queues.entry(scope.clone()).or_default().clone()
         };
         if matches!(action, "companion:cancel" | "companion:supervise:stop") {
-            queue.cancel()?;
+            if action == "companion:supervise:stop" {
+                queue.cancel_active(true)?
+            } else {
+                queue.cancel()?
+            }
             if let Some(project) = lock(&self.projects)?.get(&scope.project_id) {
                 lock(project)?.cancel_advisor(Some(&scope));
             }
@@ -230,6 +258,28 @@ impl Service {
             } else {
                 response
             };
+        }
+        if matches!(action, "companion:analyze" | "companion:rewrite") {
+            let auto = p
+                .get("automatic")
+                .map(|v| v.as_bool().ok_or(Error::Invalid))
+                .transpose()?
+                .unwrap_or(false);
+            let token = queue.begin(auto)?;
+            drop(settings);
+            let result = self.analyze(action, p, &scope, cfg, &queue, &token);
+            let mut active = lock(&queue.active)?;
+            if active.as_ref().is_some_and(|(t, _)| Arc::ptr_eq(t, &token)) {
+                *active = None;
+            }
+            return if token.load(Ordering::Acquire) {
+                Ok(json!({"ok":false,"code":"CANCELLED"}))
+            } else {
+                result
+            };
+        }
+        if action == "companion:chat:clear" {
+            queue.cancel_active(false)?;
         }
         let cancel = lock(&queue.generation)?.clone();
         drop(settings);
@@ -275,9 +325,13 @@ impl Service {
     ) -> Result<Value> {
         if action == "companion:probe" {
             let start = Instant::now();
-            let output=self.runner.run(cfg,r#"Synthetic connectivity probe. Return only {"type":"Final","verdict":"complete","text":"ok"}"#,cancel)?;
+            let output=self.runner.run(cfg,&format!("Synthetic connectivity probe. Return a schema_version 3 Final, verdict complete, text ok, all optional fields null, arrays empty. Schema={}",protocol::schema()),cancel)?;
             let v: Value = serde_json::from_str(&output.text)?;
-            if v["type"] != "Final" || v["text"] != "ok" {
+            if v["type"] != "Final"
+                || v["text"] != "ok"
+                || v["schema_version"] != 3
+                || !v["execution_intent"].is_null()
+            {
                 return Err(Error::Invalid);
             }
             return Ok(
@@ -289,7 +343,24 @@ impl Service {
             let key = brief::project_brief_key(&scope.project_id)?;
             return Ok(handoff::result(&brief::load_brief(&self.hub, &key)?));
         }
+        if action.starts_with("companion:brief:") {
+            return Ok(json!({"ok":false,"code":"PROTOCOL_RETIRED"}));
+        }
         let db = self.store(scope, cfg, &mut state.store)?;
+        match action {
+            "companion:strategy:get" => return card(&db.db, scope),
+            "companion:strategy:apply" => return db.apply_card(scope, p),
+            "companion:session:apply" | "companion:grill:apply" => {
+                return db.change_session(
+                    scope,
+                    p,
+                    action == "companion:grill:apply",
+                    cfg,
+                    state.supervising,
+                );
+            }
+            _ => {}
+        }
         let report = if action == "companion:thread:reportRemoteProjection" {
             if local || p["projection"]["sequence"].as_i64().is_none_or(|n| n <= 0) {
                 return Err(Error::Invalid);
@@ -312,13 +383,6 @@ impl Service {
             state.report = serde_json::to_value(&report)?;
             state.report["state"] = json!(state.lifecycle.observe(scope, &report, synced_through));
         }
-        let project_brief = || {
-            local
-                .then(|| {
-                    brief::load_brief(&self.hub, &brief::project_brief_key(&scope.project_id)?)
-                })
-                .transpose()
-        };
         let workspace = || {
             if !local {
                 return None;
@@ -330,16 +394,13 @@ impl Service {
                 Path::new(p["statePath"].as_str()?),
             )
         };
-        let mut handoff = Handoff {
+        let handoff = Handoff {
             service: self,
             scope,
             cfg,
             db,
             supervising: state.supervising,
         };
-        if action.starts_with("companion:brief:") {
-            return handoff.dispatch(action, p, workspace());
-        }
         match action {
             "companion:thread:state" | "companion:thread:reportRemoteProjection" => {
                 let ws = workspace();
@@ -348,24 +409,26 @@ impl Service {
                     .as_ref()
                     .map(|s| workspace::clean_value(handoff.db.session(scope)?, s))
                     .transpose()?;
-                let brief = project_brief()?;
+
                 let last_message_at_ms: Option<i64> = handoff.db.db.query_row(
                     "SELECT MAX(created_at_ms) FROM companion_messages
                      WHERE scope_key=? AND deleted=0 AND streaming_state=0",
                     [scope.canonical()?],
                     |r| r.get(0),
                 )?;
-                let hint = if let Some(disk) = &brief {
+                let hint = if local {
                     let activity = ws
                         .as_ref()
                         .map(|w| w.project_activity())
                         .unwrap_or_default();
-                    handoff.hint(raw.as_ref(), activity, disk)?
+                    handoff.hint(raw.as_ref(), activity)?
                 } else {
                     Value::Null
                 };
+                let session = Session::read(&db.db, scope)?;
+                let c = card(&db.db, scope)?;
                 Ok(
-                    json!({"ctoMode":brief.map(|b|b.cto_mode),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":state.analyzed_through,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":state.rounds,"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"grill":session.grill,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
             "companion:chat:history" => {
@@ -407,13 +470,7 @@ impl Service {
                         _ => return Err(Error::Invalid),
                     }
                 };
-                let mut response = if local {
-                    handoff.refresh_brief_for_thread(None)?
-                } else {
-                    json!({})
-                };
-                response["revision"] = json!(revision);
-                Ok(response)
+                Ok(json!({"revision":revision}))
             }
             "companion:evidence:read" => {
                 let node_id = p["nodeId"].as_str();
@@ -447,103 +504,17 @@ impl Service {
                 Ok(json!({"messages":messages,"blocked":blocked}))
             }
             "companion:supervise:start" | "companion:supervise:stop" => {
-                state.supervising = action.ends_with(":start");
-                state.rounds = 0;
+                let next = action.ends_with(":start");
+                if state.supervising != next {
+                    db.advance_authorization(scope, cfg.supervision.max_rounds)?;
+                }
+                state.supervising = next;
+
                 Ok(
                     json!({"supervising":state.supervising,"maxRounds":cfg.supervision.max_rounds,"l2AutoSendExperimental":cfg.supervision.l2_auto_send_experimental}),
                 )
             }
-            "companion:analyze" | "companion:rewrite" => {
-                let mode = if action.ends_with(":rewrite") {
-                    AnalyzeMode::RewritePrompt
-                } else {
-                    p.get("mode")
-                        .map(|v| serde_json::from_value(v.clone()))
-                        .transpose()?
-                        .unwrap_or(AnalyzeMode::Verdict)
-                };
-                let text = p["text"].as_str().unwrap_or_default();
-                if mode == AnalyzeMode::Ask && text.trim().is_empty() {
-                    return Err(Error::Invalid);
-                }
-                let mut history = parse_history(p)?;
-                if !local
-                    && state.report.is_null()
-                    && !matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask)
-                    && (!matches!(mode, AnalyzeMode::PredictNext | AnalyzeMode::Director)
-                        || text.trim().is_empty())
-                {
-                    return Err(Error::Unavailable);
-                }
-                let blocked:bool=db.db.query_row("SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",[scope.canonical()?],|r|r.get(0))?;
-                if blocked {
-                    return Err(Error::Blocked);
-                }
-                let automatic = p["automatic"] == true;
-                let autopilot_on = cfg.supervision.l2_auto_send_experimental;
-                if automatic
-                    && (!state.supervising
-                        || cfg.muted_threads.contains(&scope.thread_id)
-                        || (autopilot_on && state.rounds >= cfg.supervision.max_rounds))
-                {
-                    return Err(Error::Invalid);
-                }
-                let workspace = workspace();
-                let project_root = workspace.as_ref().map(workspace::Workspace::root);
-                let memory_enabled = local && p["memoryEnabled"] == true;
-                if memory_enabled
-                    && (!Path::new(string(p, "vaultDir")?).is_absolute() || project_root.is_none())
-                {
-                    return Err(Error::Invalid);
-                }
-                let memory = ProjectMemory {
-                    memory_enabled,
-                    vault_dir: Path::new(p["vaultDir"].as_str().unwrap_or("")),
-                    project_root: project_root.unwrap_or(Path::new("")),
-                };
-                let context = workspace
-                    .as_ref()
-                    .map(workspace::Workspace::context)
-                    .transpose()?;
-                let brief = project_brief()?;
-                if !automatic && history.is_empty() {
-                    history = db.recent_chat_history(scope, 6)?;
-                }
-                let mut analysis = Analysis {
-                    brief: brief.as_ref(),
-                    project_root,
-                    workspace: context.as_ref(),
-                    store: db,
-                    scope,
-                    memory,
-                    diffs: &p["diffs"],
-                };
-                let result = analysis.run_with_history(
-                    self.runner.as_ref(),
-                    cfg,
-                    mode,
-                    text,
-                    &history,
-                    cancel,
-                )?;
-                if automatic && autopilot_on {
-                    state.rounds += 1;
-                } else if !automatic && !cancel.load(Ordering::Acquire) {
-                    // History can restore a draft into the composer. A translation is read-only.
-                    let mut turn = Cow::Borrowed(&result);
-                    if mode == AnalyzeMode::TranslateQuestion {
-                        turn.to_mut()["primary_action"] = Value::Null;
-                    }
-                    db.append_chat_turn(scope, text, &turn, cancel)?;
-                }
-                if (mode == AnalyzeMode::Verdict
-                    || (mode == AnalyzeMode::Director && text.trim().is_empty()))
-                    && result["verdict"] != "insufficient_evidence"
-                {
-                    state.analyzed_through = state.report["sequence"].as_i64().unwrap_or_default();
-                }
-                Ok(json!({"analysis":result,"revision":db.revision(scope)?,"rounds":state.rounds}))
-            }
+            "companion:analyze" | "companion:rewrite" => Ok(json!({})),
             _ => Err(Error::Invalid),
         }
     }

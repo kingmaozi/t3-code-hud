@@ -1,5 +1,7 @@
 mod chat;
+pub(crate) mod v3;
 pub use chat::ChatTurn;
+pub(crate) use chat::Commit;
 mod ledger;
 mod summaries;
 use crate::*;
@@ -149,26 +151,34 @@ impl Store {
         let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
             | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
             | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        Self::init(Connection::open_with_flags(path, flags)?, config)
+        let existing = path.try_exists()?;
+        Self::init(
+            Connection::open_with_flags(&path, flags)?,
+            config,
+            Some(&path),
+            existing,
+        )
     }
     pub fn in_memory(config: Config) -> Result<Self> {
-        Self::init(Connection::open_in_memory()?, config)
+        Self::init(Connection::open_in_memory()?, config, None, false)
     }
-    fn init(mut db: Connection, config: Config) -> Result<Self> {
+    fn init(
+        mut db: Connection,
+        config: Config,
+        path: Option<&Path>,
+        existing: bool,
+    ) -> Result<Self> {
         SessionVault::new(config.clone())?;
-        db.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA cache_size=-64000;")?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(include_str!("schema.sql"))?;
-        if tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? < 2 {
-            // Reclassify legacy callbacks from the original projection on the next sync.
-            tx.execute_batch("DELETE FROM sync_cursors; PRAGMA user_version=2;")?;
-        }
-        tx.commit()?;
+        v3::migrate(&mut db, path, existing, &config)?;
         Ok(Self {
             db,
             config,
             sessions: HashMap::new(),
         })
+    }
+    pub(crate) fn reconfigure(&mut self, config: Config) {
+        self.sessions.clear();
+        self.config = config;
     }
     pub fn session(&mut self, scope: &ScopeKey) -> Result<&mut SessionVault> {
         Ok(match self.sessions.entry(scope.canonical()?) {

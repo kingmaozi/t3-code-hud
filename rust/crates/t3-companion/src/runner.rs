@@ -46,6 +46,33 @@ pub struct Output {
 pub trait CompanionRunner: Send + Sync {
     fn run(&self, settings: &Settings, prompt: &str, cancel: &AtomicBool) -> Result<Output>;
 }
+/// A single wall-clock budget for every backend, including follow-up reads.
+pub(crate) fn run_before(
+    runner: &dyn CompanionRunner,
+    cfg: &Settings,
+    prompt: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Output> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Unavailable);
+    }
+    let mut cfg = cfg.clone();
+    cfg.timeout_secs = cfg
+        .timeout_secs
+        .min(deadline.saturating_duration_since(Instant::now()).as_secs());
+    if cfg.timeout_secs == 0 {
+        return Err(Error::Deadline);
+    }
+    let out = runner.run(&cfg, prompt, cancel)?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(Error::Unavailable);
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::Deadline);
+    }
+    Ok(out)
+}
 pub struct MuseRunner;
 pub struct ClaudeRunner;
 pub struct CodexRunner;

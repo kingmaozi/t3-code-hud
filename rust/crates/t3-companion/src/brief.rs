@@ -1,6 +1,6 @@
 //! Project-scoped handoff. Readers never create a directory or a database.
 use crate::{
-    Config, Error, Kind, Polarity, Result, SessionVault,
+    Error, Kind, Polarity, Result, SessionVault,
     workspace::{WorkspaceSummary, clean_value},
 };
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use std::{
 use t3_core::{SafePathGuard, T3Error, sha256_hex};
 
 const FILE: &str = "PROJECT_BRIEF.json";
-const MAX_BYTES: u64 = 512 * 1024;
+pub(crate) const MAX_BYTES: u64 = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,12 +115,31 @@ fn directory(hub: &Path, key: &str) -> Result<PathBuf> {
     Ok(hub.join("companion").join(key))
 }
 pub fn read_brief(hub: &Path, key: &str) -> Result<Option<ProjectBrief>> {
-    let bytes = SafePathGuard::open_existing_dir_no_follow(&directory(hub, key)?)
-        .and_then(|guard| guard.read_regular_limited(FILE, MAX_BYTES));
-    let bytes = match bytes {
+    let dir = directory(hub, key)?;
+    let guard = match SafePathGuard::open_existing_dir_no_follow(&dir) {
         Err(T3Error::Io(e)) if e.kind() == ErrorKind::NotFound => return Ok(None),
         other => other?,
     };
+    let dir = guard.anchor();
+    if !dir.join(FILE).try_exists()? {
+        return Ok(None);
+    }
+    // Never expose a public file recreated by an old process after migration.
+    if let Some(db) = t3_telemetry::store::open_readonly_sqlite(dir.join("companion.sqlite"))?
+        && db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? >= 3
+    {
+        return Ok(None);
+    }
+    if std::fs::read_dir(dir)?.any(|e| {
+        e.is_ok_and(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".private-brief-")
+        })
+    }) {
+        return Ok(None);
+    }
+    let bytes = guard.read_regular_limited(FILE, MAX_BYTES)?;
     let mut brief: ProjectBrief = serde_json::from_slice(&bytes)?;
     brief.normalize()?;
     Ok(Some(brief))
@@ -159,27 +178,7 @@ impl ProjectBrief {
             serde_json::from_value(clean_value(vault, &self.workspace_snapshot)?)?;
         self.normalize()
     }
-    pub(crate) fn persist(
-        &mut self,
-        hub: &Path,
-        key: &str,
-        vault: &mut SessionVault,
-    ) -> Result<()> {
-        self.clean(vault)?;
-        let bytes = serde_json::to_vec(self)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(Error::Invalid);
-        }
-        SafePathGuard::open_or_create_dir_no_follow(&directory(hub, key)?)?
-            .atomic_write_0600(FILE, &bytes)?;
-        Ok(())
-    }
 }
-pub fn save_brief(hub: &Path, key: &str, brief: &ProjectBrief) -> Result<()> {
-    let mut owned: ProjectBrief = serde_json::from_value(serde_json::to_value(brief)?)?;
-    owned.persist(hub, key, &mut SessionVault::new(Config::default())?)
-}
-
 pub fn render_brief_markdown(brief: &ProjectBrief, live: Option<&WorkspaceSummary>) -> String {
     fn section(out: &mut String, title: &str, body: String, budget: usize) {
         out.push_str(&format!("\n## {title}\n"));

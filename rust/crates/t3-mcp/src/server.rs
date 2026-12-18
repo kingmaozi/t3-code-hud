@@ -31,10 +31,9 @@ use t3_core::{T3Result, VerifiedProjectIdentity};
 use t3_protocol::mcp::{
     CallToolParams, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE,
     JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
-    TOOL_COMPANION_PROJECT_BRIEF, TOOL_MEMORY_CANDIDATE_REVIEW, TOOL_MEMORY_CONSOLIDATE,
-    TOOL_MEMORY_EXPORT_SPEC, TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK, TOOL_MEMORY_SEARCH,
-    TOOL_MEMORY_STATUS, TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE,
-    TOOL_SKILL_READ,
+    TOOL_MEMORY_CANDIDATE_REVIEW, TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC,
+    TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK, TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS,
+    TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
 };
 
 #[cfg(unix)]
@@ -53,7 +52,6 @@ pub const DEFAULT_SERVER_NAME: &str = "t3-hub";
 /// Zero-trust MCP JSON-RPC 2.0 server with pinned [`VerifiedProjectIdentity`].
 pub struct McpServer {
     identity: Option<VerifiedProjectIdentity>,
-    project_id: Option<String>,
     binding_source: Option<String>,
     binding_reason: String,
     memory: Box<dyn MemoryBackend>,
@@ -80,7 +78,6 @@ impl McpServer {
         };
         Self {
             identity,
-            project_id: None,
             binding_source: None,
             binding_reason,
             memory,
@@ -95,13 +92,6 @@ impl McpServer {
             max_frame_bytes: MAX_FRAME_BYTES,
             frame_body_timeout: DEFAULT_FRAME_BODY_TIMEOUT,
         }
-    }
-
-    /// Supply the unique projection ID resolved alongside the pinned process identity.
-    #[must_use]
-    pub fn with_projection_project_id(mut self, project_id: Option<String>) -> Self {
-        self.project_id = project_id;
-        self
     }
 
     /// Attaches provenance metadata reported by `memory_status`.
@@ -147,8 +137,8 @@ impl McpServer {
 
     /// Enables or disables `--memory-only` mode, exposing only the memory toolset
     /// (`memory_status`, `memory_search`, `memory_read`, `memory_write`,
-    /// `memory_consolidate`, `memory_rollback`, export, review and transcript search) plus `plan_update` and read-only project brief, and failing
-    /// closed on any non-allowlisted tool call (such as `skill_read`).
+    /// `memory_consolidate`, `memory_rollback`, export, review and transcript search)
+    /// plus `plan_update`. Other tool calls (such as `skill_read`) fail closed.
     #[must_use]
     pub const fn with_memory_only(mut self, memory_only: bool) -> Self {
         self.memory_only = memory_only;
@@ -454,18 +444,6 @@ impl McpServer {
         };
 
         let tool_result = match call_params.name.as_str() {
-            TOOL_COMPANION_PROJECT_BRIEF => {
-                if !args.as_object().is_some_and(Map::is_empty) {
-                    return JsonRpcResponse::err(
-                        Some(req.id.clone()),
-                        JsonRpcError::new(
-                            ERR_INVALID_PARAMS,
-                            "companion_project_brief accepts no arguments",
-                        ),
-                    );
-                }
-                self.call_project_brief()
-            }
             TOOL_MEMORY_STATUS => self.call_memory_status(),
             TOOL_MEMORY_SEARCH => self.call_memory_search(&args),
             TOOL_MEMORY_READ => self.call_memory_read(&args),

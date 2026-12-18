@@ -1,0 +1,203 @@
+//! The queue owns the live database. Inference owns only a sanitized prompt,
+//! its reference allowlist, immutable routing and a cancellation token.
+use super::*;
+use context::Purpose;
+use store::Commit;
+
+impl Service {
+    pub(super) fn analyze(
+        &self,
+        action: &str,
+        p: &Value,
+        scope: &ScopeKey,
+        mut cfg: Settings,
+        queue: &Queue,
+        cancel: &AtomicBool,
+    ) -> Result<Value> {
+        let auto = p["automatic"] == true;
+        if p.get("protocolVersion").is_some_and(|v| v != 3)
+            || p.get("intent")
+                .is_some_and(|v| !v.as_str().is_some_and(store::valid_id))
+        {
+            return Err(Error::Invalid);
+        }
+        let mode = if action.ends_with(":rewrite") {
+            AnalyzeMode::RewritePrompt
+        } else {
+            p.get("mode")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or(AnalyzeMode::Verdict)
+        };
+        let text = p["text"].as_str().unwrap_or_default();
+        let local = scope.environment_id == "local";
+        let purpose = if !auto {
+            Purpose::Manual
+        } else if cfg.supervision.l2_auto_send_experimental {
+            Purpose::Execution
+        } else {
+            Purpose::Supervision
+        };
+        let request = match p.get("requestId") {
+            Some(v) => v
+                .as_str()
+                .filter(|id| {
+                    store::valid_id(id)
+                        && !id.starts_with("legacy:")
+                        && !id.starts_with("generated:")
+                })
+                .ok_or(Error::Invalid)?
+                .to_owned(),
+            None => format!(
+                "generated:{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| Error::Unavailable)?
+                    .as_nanos()
+            ),
+        };
+        let ws = if local {
+            p["projectRoot"].as_str().and_then(|r| {
+                workspace::Workspace::local(
+                    scope,
+                    Path::new(r),
+                    &self.hub,
+                    Path::new(p["statePath"].as_str()?),
+                )
+            })
+        } else {
+            None
+        };
+        let root = ws.as_ref().map(workspace::Workspace::root);
+        let context = ws.as_ref().map(workspace::Workspace::context).transpose()?;
+        let mut state = lock(&queue.state)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
+        self.scoped(action, p, scope, &cfg, &mut state, cancel)?;
+        if !local
+            && state.report.is_null()
+            && !matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask)
+            && (!matches!(mode, AnalyzeMode::PredictNext | AnalyzeMode::Director)
+                || text.trim().is_empty())
+        {
+            return Err(Error::Unavailable);
+        }
+        let sequence = state.report["sequence"].as_i64().unwrap_or_default();
+        let supervising = state.supervising;
+        let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+        let mut session = Session::read(&db.db, scope)?;
+        if !auto && let Some(analysis) = db.replay(scope, &request)? {
+            return Ok(
+                json!({"analysis":analysis,"replayed":true,"revision":db.revision(scope)?,"sessionRevision":session.revision,"rounds":session.rounds()}),
+            );
+        }
+        if p.get("baseRevision")
+            .is_some_and(|v| *v != session.revision)
+        {
+            return Err(Error::CasConflict);
+        }
+        if db.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",
+            [scope.canonical()?],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::Blocked);
+        }
+        if auto
+            && (!supervising
+                || cfg.muted_threads.contains(&scope.thread_id)
+                || (purpose == Purpose::Execution
+                    && session.rounds() >= u64::from(cfg.supervision.max_rounds)))
+        {
+            return Err(Error::Invalid);
+        }
+        session.apply_model(&mut cfg)?;
+        let strategy_revision = store::v3::card_revision(&db.db, scope)?;
+        let prepared = Analysis {
+            store: db,
+            scope,
+            project_root: root,
+            workspace: context.as_ref(),
+            diffs: &p["diffs"],
+        }
+        .prepare(mode, text, purpose);
+        let mut run = match prepared {
+            Err(Error::ConstraintOverflow) => {
+                return Ok(json!({
+                    "analysis":protocol::fallback(),
+                    "sessionRevision":session.revision,
+                    "revision":db.revision(scope)?,
+                    "rounds":session.rounds()
+                }));
+            }
+            other => other?,
+        };
+        drop(state);
+        loop {
+            let output = run.infer(self.runner.as_ref(), &cfg, cancel)?;
+            let mut state = lock(&queue.state)?;
+            if cancel.load(Ordering::Acquire)
+                || state.report["sequence"].as_i64().unwrap_or_default() != sequence
+            {
+                return Err(Error::CasConflict);
+            }
+            let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+            let live = Session::read(&db.db, scope)?;
+            if (live.generation, live.revision) != (session.generation, session.revision)
+                || store::v3::card_revision(&db.db, scope)? != strategy_revision
+            {
+                return Err(Error::CasConflict);
+            }
+            let mut analysis = Analysis {
+                store: db,
+                scope,
+                project_root: root,
+                workspace: context.as_ref(),
+                diffs: &p["diffs"],
+            };
+            let Some(mut result) = analysis.advance(&mut run, output)? else {
+                continue;
+            };
+            if p["protocolVersion"] != 3 {
+                result["execution_intent"] = Value::Null;
+            }
+            if auto || p["protocolVersion"] == 3 {
+                result["primary_action"] = Value::Null;
+            }
+            if purpose == Purpose::Execution || mode == AnalyzeMode::TranslateQuestion {
+                result["suggested_reply"] = Value::Null;
+                result["primary_action"] = Value::Null;
+            }
+            let through = ((mode == AnalyzeMode::Verdict
+                || (mode == AnalyzeMode::Director && text.trim().is_empty()))
+                && result["verdict"] != "insufficient_evidence")
+                .then_some(sequence);
+            let mut active = lock(&queue.active)?;
+            if cancel.load(Ordering::Acquire)
+                || !active
+                    .as_ref()
+                    .is_some_and(|(t, _)| std::ptr::eq(t.as_ref(), cancel))
+            {
+                return Err(Error::Unavailable);
+            }
+            db.commit_analysis(
+                scope,
+                &mut session,
+                Commit {
+                    request_id: &request,
+                    model_id: &cfg.model_id,
+                    text,
+                    result: &result,
+                    manual: !auto,
+                    through,
+                    strategy_revision,
+                },
+            )?;
+            *active = None;
+            return Ok(
+                json!({"analysis":result,"sessionRevision":session.revision,"revision":db.revision(scope)?,"rounds":session.rounds()}),
+            );
+        }
+    }
+}

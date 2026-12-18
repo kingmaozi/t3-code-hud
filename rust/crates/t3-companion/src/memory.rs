@@ -1,9 +1,5 @@
 use crate::*;
 use serde::Serialize;
-use serde_json::json;
-use std::path::Path;
-use t3_memory::{MemoryVault, MicroIndexRequest};
-
 pub(crate) fn negated(text: &str) -> bool {
     let text = text.to_lowercase();
     [
@@ -148,38 +144,5 @@ impl Store {
             }
         }
         Ok(lines.join("\n"))
-    }
-}
-
-/// Construct with host-verified paths only. Disabled reads return before path validation.
-pub struct ProjectMemory<'a> {
-    pub memory_enabled: bool,
-    pub vault_dir: &'a Path,
-    pub project_root: &'a Path,
-}
-impl ProjectMemory<'_> {
-    pub fn micro_index(&self) -> Result<String> {
-        if !self.memory_enabled {
-            return Ok(String::new());
-        }
-        let identity = t3_core::ProjectBinding::bind(self.project_root)?.resolve_identity()?;
-        let vault = MemoryVault::open_readonly_offline(self.vault_dir)?;
-        Ok(vault
-            .build_micro_index_with_identity(&identity, &MicroIndexRequest::default())?
-            .text)
-    }
-    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<(String, String, String)>> {
-        if !self.memory_enabled || query.trim().is_empty() || limit == 0 {
-            return Ok(vec![]);
-        }
-        let identity = t3_core::ProjectBinding::bind(self.project_root)?.resolve_identity()?;
-        let vault = MemoryVault::open_readonly_offline(self.vault_dir)?;
-        let request = serde_json::from_value(json!({"query":query,"limit":limit.min(50)}))?;
-        Ok(vault
-            .search_readonly_with_identity(&identity, &request)?
-            .items
-            .into_iter()
-            .map(|m| (m.id, m.title, m.content))
-            .collect())
     }
 }

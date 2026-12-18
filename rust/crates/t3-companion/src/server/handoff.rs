@@ -2,15 +2,16 @@
 //! threads. It is never held while running the advisor or collecting Git data.
 use super::*;
 use crate::{
-    brief::{
-        AdvisorNote, BriefGap, BriefRule, ProjectBrief, load_brief, project_brief_key,
-        render_brief_markdown,
-    },
+    brief::{AdvisorNote, ProjectBrief, render_brief_markdown},
     config::AdvisorConfig,
     workspace::{ProjectActivity, Workspace, WorkspaceSummary, clean_value},
 };
-use std::collections::HashSet;
+
 use t3_memory::time::now_epoch_ms;
+fn baseline(db: &Store) -> Result<usize> {
+    let n=db.db.query_row("SELECT coalesce(max(last_sequence),0) FROM companion_observations WHERE kind='advisor_baseline'",[],|r|r.get::<_,i64>(0))?;
+    usize::try_from(n).map_err(|_| Error::Invalid)
+}
 
 #[derive(Default)]
 pub(super) struct ProjectState {
@@ -153,15 +154,17 @@ impl Handoff<'_> {
         &self,
         w: Option<&WorkspaceSummary>,
         activity: ProjectActivity,
-        disk: &ProjectBrief,
     ) -> Result<Value> {
         let cfg = &self.cfg.advisor;
         let turns = human_turns(self.db, self.scope)?;
         let project = self.service.project(self.scope)?;
         let running = lock(&project)?.advisor_running;
         let available = cfg.enabled && (running || self.service.available()?);
+        let through = baseline(self.db)?;
         let mut project = lock(&project)?;
-        project.sync_baseline(disk);
+
+        project.bootstrapped |= through > 0;
+        project.project_turns_through = project.project_turns_through.max(through);
         let cooldown = project.cooldown(Instant::now(), cfg);
         let reason = if self.supervising
             && auto_allowed(self.cfg, self.scope)
@@ -186,195 +189,7 @@ impl Handoff<'_> {
             "projectSessions": activity.active_sessions,
         }))
     }
-    fn upsert_entry(&self, brief: &mut ProjectBrief, rule: BriefRule) {
-        let same_claim = |existing_id: &str| {
-            existing_id == rule.id
-                || rule
-                    .id
-                    .strip_prefix("claim-")
-                    .is_some_and(|h| existing_id.strip_prefix("promoted-claim-") == Some(h))
-                || rule
-                    .id
-                    .strip_prefix("promoted-claim-")
-                    .is_some_and(|h| existing_id.strip_prefix("claim-") == Some(h))
-        };
-        brief.confirmed_rules.retain(|r| !same_claim(&r.id));
-        brief.open_gaps.retain(|g| !same_claim(&g.id));
-        if matches!(rule.kind, Kind::Gap | Kind::OpenQuestion) {
-            brief.open_gaps.insert(
-                0,
-                BriefGap {
-                    id: rule.id,
-                    text: rule.text,
-                    source_thread_id: rule.source_thread_id,
-                    updated_at_ms: rule.promoted_at_ms,
-                },
-            );
-        } else {
-            brief.confirmed_rules.insert(0, rule);
-        }
-    }
-    fn claim_entry_id(&self, claim: &Claim) -> Result<String> {
-        let hash = t3_core::sha256_hex(&serde_json::to_vec(&(self.scope, &claim.id))?);
-        let prefix = match claim.status {
-            ClaimStatus::Confirmed => "claim",
-            ClaimStatus::Anchored => "promoted-claim",
-            _ => return Err(Error::Invalid),
-        };
-        Ok(format!("{prefix}-{hash}"))
-    }
-    fn rule(&self, claim: Claim, now: i64) -> Result<BriefRule> {
-        let id = self.claim_entry_id(&claim)?;
-        Ok(BriefRule {
-            id,
-            kind: claim.kind,
-            polarity: claim.polarity,
-            text: claim.text,
-            source_thread_id: self.scope.thread_id.to_owned(),
-            promoted_at_ms: now,
-        })
-    }
-    fn refresh(&self, brief: &mut ProjectBrief, now: i64) -> Result<()> {
-        let thread = &self.scope.thread_id;
-        let claims = self.db.claims(self.scope)?;
-        let mut still_anchored = HashSet::new();
-        for claim in &claims {
-            if claim.actor == Actor::Human && claim.status == ClaimStatus::Anchored {
-                still_anchored.insert(self.claim_entry_id(claim)?);
-            }
-        }
-        let keep = |source_thread_id: &str, id: &str| {
-            if source_thread_id != *thread {
-                return true;
-            }
-            if id.starts_with("claim-") {
-                return false;
-            }
-            if id.starts_with("promoted-claim-") {
-                return still_anchored.contains(id);
-            }
-            true
-        };
-        brief
-            .confirmed_rules
-            .retain(|r| keep(&r.source_thread_id, &r.id));
-        brief.open_gaps.retain(|g| keep(&g.source_thread_id, &g.id));
-        for claim in claims
-            .into_iter()
-            .filter(|c| c.status == ClaimStatus::Confirmed)
-        {
-            let r = self.rule(claim, now)?;
-            self.upsert_entry(brief, r);
-        }
-        Ok(())
-    }
-    pub(super) fn refresh_brief_for_thread(
-        &mut self,
-        snapshot: Option<brief::BriefWorkspaceSnapshot>,
-    ) -> Result<Value> {
-        let key = project_brief_key(&self.scope.project_id)?;
-        let project = self.service.project(self.scope)?;
-        let _guard = lock(&project)?;
-        let mut brief = load_brief(&self.service.hub, &key)?;
-        if snapshot.is_some() {
-            brief.workspace_snapshot = snapshot;
-        }
-        let now = now_epoch_ms();
-        self.refresh(&mut brief, now)?;
-        brief.updated_at_ms = now;
-        brief.persist(&self.service.hub, &key, self.db.session(self.scope)?)?;
-        Ok(result(&brief))
-    }
-    pub(super) fn dispatch(
-        &mut self,
-        action: &str,
-        p: &Value,
-        workspace: Option<Workspace<'_>>,
-    ) -> Result<Value> {
-        let key = project_brief_key(&self.scope.project_id)?;
-        let hub = &self.service.hub;
-        if action == "companion:brief:refresh" {
-            return self.refresh_brief_for_thread(Some(
-                workspace.ok_or(Error::Invalid)?.brief_snapshot()?.0,
-            ));
-        }
-        let project = self.service.project(self.scope)?;
-        let _guard = lock(&project)?;
-        let mut brief = load_brief(hub, &key)?;
-        let now = now_epoch_ms();
-        match action {
-            "companion:brief:setMode" => {
-                brief.cto_mode = match string(p, "ctoMode")? {
-                    "milestone" => brief::CtoMode::Milestone,
-                    "explore" => brief::CtoMode::Explore,
-                    _ => return Err(Error::Invalid),
-                };
-            }
-            "companion:brief:promote" => {
-                let rule = match (optional(p, "claimId")?, optional(p, "text")?) {
-                    (Some(id), None) => {
-                        let claim = self
-                            .db
-                            .claims(self.scope)?
-                            .into_iter()
-                            .find(|c| {
-                                c.id == id
-                                    && c.actor == Actor::Human
-                                    && matches!(
-                                        c.status,
-                                        ClaimStatus::Confirmed | ClaimStatus::Anchored
-                                    )
-                            })
-                            .ok_or(Error::Invalid)?;
-                        self.rule(claim, now)?
-                    }
-                    (None, Some(text)) if text.len() <= 8192 => {
-                        let kind = p
-                            .get("kind")
-                            .filter(|v| !v.is_null())
-                            .map(|v| serde_json::from_value(v.clone()))
-                            .transpose()?
-                            .unwrap_or(Kind::Goal);
-                        let polarity = p
-                            .get("polarity")
-                            .filter(|v| !v.is_null())
-                            .map(|v| serde_json::from_value(v.clone()))
-                            .transpose()?
-                            .unwrap_or(if kind == Kind::Prohibition {
-                                Polarity::Forbid
-                            } else {
-                                Polarity::Require
-                            });
-                        let text = self.db.session(self.scope)?.clean(text)?;
-                        let id = t3_core::sha256_hex(&serde_json::to_vec(&(
-                            self.scope, kind, polarity, &text,
-                        ))?);
-                        BriefRule {
-                            id: format!("rule-{id}"),
-                            kind,
-                            polarity,
-                            text,
-                            source_thread_id: self.scope.thread_id.to_owned(),
-                            promoted_at_ms: now,
-                        }
-                    }
-                    _ => return Err(Error::Invalid),
-                };
-                self.upsert_entry(&mut brief, rule);
-            }
-            "companion:brief:dismiss" => {
-                let id = string(p, "id")?;
-                brief.confirmed_rules.retain(|r| r.id != id);
-                brief.open_gaps.retain(|g| g.id != id);
-            }
-            _ => return Err(Error::Invalid),
-        }
-        brief.updated_at_ms = now;
-        brief.persist(hub, &key, self.db.session(self.scope)?)?;
-        Ok(result(&brief))
-    }
 }
-
 fn auto_allowed(cfg: &Settings, scope: &ScopeKey) -> bool {
     cfg.advisor.auto_escalate && !cfg.muted_threads.contains(&scope.thread_id)
 }
@@ -454,8 +269,13 @@ impl AdvisorRun {
         let source = Path::new(string(p, "statePath")?);
         let ws = Workspace::local(scope, Path::new(string(p, "projectRoot")?), hub, source)
             .ok_or(Error::Invalid)?;
-        let key = project_brief_key(&scope.project_id)?;
-        let mut context = load_brief(hub, &key)?;
+
+        let mut context = ProjectBrief::default();
+        {
+            let mut state = lock(&queue.state)?;
+            let db = service.store(scope, settings, &mut state.store)?;
+            context.last_advisor_project_turns = baseline(db)?;
+        }
         let activity = ws.project_activity();
         let reason = if auto {
             let mut state = lock(&self.project)?;
@@ -476,30 +296,13 @@ impl AdvisorRun {
         // Raw project evidence never takes the session lock. A dedicated policy
         // vault masks complete strings before clipping and remembers repeats.
         let mut vault = SessionVault::new(settings.policy()?)?;
-        let memory = if p["memoryEnabled"] == true {
-            let fallback = hub.join("memory");
-            let vault_dir = optional(p, "vaultDir")?.map(Path::new).unwrap_or(&fallback);
-            if !vault_dir.is_absolute() {
-                return Err(Error::Invalid);
-            }
-            let index = ProjectMemory {
-                memory_enabled: true,
-                vault_dir,
-                project_root: ws.root(),
-            }
-            .micro_index()
-            .unwrap_or_default();
-            vault.clean(&index)?
-        } else {
-            String::new()
-        };
         let (snapshot, status) = ws.brief_snapshot()?;
         context.workspace_snapshot = Some(snapshot);
         context.clean(&mut vault)?;
         let oversized = clean_value(&mut vault, ws.oversized_dirty_files(&status))?;
         let docs = ws.advisor_docs(&mut vault)?;
         let project_prompt = vault.clean(&format!(
-            "{}summary 和 nextSuggestion 是面向老板的正文。仅做只读诊断，不猜测或展开占位符。用中文返回 JSON，字段 summary、driftDetected、memoryHygieneNeeded、nextSuggestion、draftPrompt。draftPrompt 的要求如下。{}结合 oversized_dirty_files（超过 500 行的改动文件）检查职责膨胀和过度设计，不凭行数判定。对照项目记忆库、文档、会话和已确认要求，指出冲突和过时记忆。\n触发原因：{reason}\n问题：{question}\n{}\noversized_dirty_files={oversized}\n{docs}\nproject_memory={memory}",
+            "{}summary 和 nextSuggestion 是面向老板的正文。仅做只读诊断，不猜测或展开占位符。用中文返回 JSON，字段 summary、driftDetected、memoryHygieneNeeded、nextSuggestion、draftPrompt。draftPrompt 的要求如下。{}结合 oversized_dirty_files（超过 500 行的改动文件）检查职责膨胀和过度设计，不凭行数判定。对照文档、会话和已确认要求，指出冲突和过时记忆。\n触发原因：{reason}\n问题：{question}\n{}\noversized_dirty_files={oversized}\n{docs}",
             protocol::CTO_SPEAK_RULE, protocol::DRAFT_FORMAT,render_brief_markdown(&context,None)
         ))?;
         let prompt = {
@@ -557,8 +360,8 @@ impl AdvisorRun {
         if self.cancelled() {
             return Err(Error::Unavailable);
         }
-        // Merge into the latest file, never the pre-call snapshot.
-        let mut brief = load_brief(hub, &key)?;
+        // Legacy response only. No public handoff is written.
+        let mut brief = ProjectBrief::default();
         let now = now_epoch_ms();
         let id = t3_core::sha256_hex(&serde_json::to_vec(&(scope, now, &advice.summary))?);
         brief.advisor_notes.insert(
@@ -582,9 +385,19 @@ impl AdvisorRun {
             .last_advisor_project_sessions
             .max(activity.active_sessions);
         brief.updated_at_ms = now;
-        brief.persist(hub, &key, &mut vault)?;
+        brief.clean(&mut vault)?;
         state.sync_baseline(&brief);
         drop(state);
+        let mut q = lock(&queue.state)?;
+        let db = q.store.as_mut().ok_or(Error::Unavailable)?;
+        if self.cancelled() {
+            return Err(Error::Unavailable);
+        }
+        let tx = db
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO companion_observations VALUES(?,'advisor_baseline','turns',1,0,?,'[]',0,0,'internal') ON CONFLICT(scope_key,kind,fingerprint) DO UPDATE SET last_sequence=max(last_sequence,excluded.last_sequence)",rusqlite::params![scope.canonical()?,brief.last_advisor_project_turns as i64])?;
+        tx.commit()?;
         let mut response = result(&brief);
         response["advice"] = json!(advice);
         Ok(response)

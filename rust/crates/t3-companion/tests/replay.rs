@@ -220,13 +220,6 @@ fn streaming_edit_tamper_and_budget() -> Result<()> {
 }
 #[test]
 fn disabled_vault_and_models() -> Result<()> {
-    let absent = std::path::Path::new("/absent/companion/fixture");
-    let bridge = ProjectMemory {
-        memory_enabled: false,
-        vault_dir: absent,
-        project_root: absent,
-    };
-    assert!(bridge.micro_index()?.is_empty() && bridge.search("hello", 3)?.is_empty());
     assert_eq!(PRESETS.len(), 5);
     assert_eq!(
         CompanionModelConfig::default().backend,
@@ -284,15 +277,16 @@ fn sandbox_project_memory_read_only() -> Result<()> {
     vault.save(&req)?;
     drop(vault);
     let before = fs::read(vault_dir.join("index.sqlite"))?;
-    let bridge = ProjectMemory {
-        memory_enabled: true,
-        vault_dir: &vault_dir,
-        project_root: &project_root,
-    };
-    assert!(bridge.micro_index()?.contains("SyntheticBunnyFixture"));
-    let matches = bridge.search("SyntheticBunnyFixture", 3)?;
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].1, "SyntheticBunnyFixture");
+    let db = Store::open(&dir.join("companion.sqlite"), Config::default())?;
+    assert!(
+        db.precheck(&scope()?, "SyntheticBunnyFixture", &[])?
+            .is_empty()
+    );
+    assert!(
+        !protocol::schema()
+            .to_string()
+            .contains("search_project_memory")
+    );
     assert_eq!(before, fs::read(vault_dir.join("index.sqlite"))?);
     fs::remove_dir_all(dir)?;
     Ok(())

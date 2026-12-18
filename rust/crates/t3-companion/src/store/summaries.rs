@@ -154,3 +154,42 @@ impl Store {
         self.expand_summary_node(scope, id)
     }
 }
+
+impl Store {
+    pub(crate) fn summarize(&self, node: &SummaryNode) -> Result<String> {
+        let mut slots = [String::new(), String::new(), String::new(), String::new()];
+        for row in range(
+            &self.db,
+            &node.scope_key.canonical()?,
+            node.msg_seq_start,
+            node.msg_seq_end,
+        )? {
+            let t = &row.redacted_text;
+            let i = match row.actor {
+                Actor::MainAssistant => 3,
+                Actor::Human
+                    if [
+                        "但是", "不要", "禁止", "纠正", "不能", "改为", "不得", "不许",
+                    ]
+                    .iter()
+                    .any(|s| t.contains(s)) =>
+                {
+                    1
+                }
+                Actor::Human if t.contains(['？', '?']) => 2,
+                Actor::Human if slots[0].is_empty() => 0,
+                _ => continue,
+            };
+            // Budget escaped JSON, not just UTF-8 bytes. Never cut an
+            // already serialized object or lose a correction at the end.
+            let mut limit = 210;
+            let mut value = context::clip(t, limit, 30);
+            while serde_json::to_vec(&value)?.len() > 236 {
+                limit = limit * 3 / 4;
+                value = context::clip(t, limit, 30);
+            }
+            slots[i] = value;
+        }
+        Ok(serde_json::json!({"goal":slots[0],"correction":slots[1],"openQuestion":slots[2],"result":slots[3]}).to_string())
+    }
+}

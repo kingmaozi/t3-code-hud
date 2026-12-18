@@ -116,6 +116,14 @@ fn parse(row: &Value, human_candidate: bool) -> Result<Incoming> {
     let delegated = !row["delegatedCompletion"].is_null() && row["delegatedCompletion"] != false;
     input.actor = match input.role.as_str() {
         "user"
+            if row["companionAuto"] == true
+                || row["createdBy"] == "companion"
+                || row["source"] == "companion_auto"
+                || row["actor"] == "companion_auto" =>
+        {
+            Actor::CompanionAuto
+        }
+        "user"
             if human_candidate
                 && (row["createdBy"].is_null() || row["createdBy"] == "user")
                 && !delegated

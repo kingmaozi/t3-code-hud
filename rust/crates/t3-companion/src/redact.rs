@@ -18,7 +18,7 @@ pub enum Action {
     Block,
     Allow,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Rule {
     Prefix { prefix: String, action: Action },
     Regex { pattern: String, action: Action },

@@ -487,7 +487,7 @@ fn mirror_v2_resets_only_cursors_once() -> Result<()> {
     assert_eq!(db.revision(&s)?, 1);
     assert_eq!(
         conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        2
+        3
     );
     for (table, count) in [
         ("sync_cursors", 0),

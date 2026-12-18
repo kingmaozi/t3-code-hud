@@ -308,7 +308,7 @@ fn mcp_candidate_to_spec_and_session_map_roundtrip() -> Result<()> {
 }
 
 #[test]
-fn companion_handoff_roundtrips_via_registered_projection_id() -> Result<()> {
+fn companion_private_state_unavailable_to_mcp() -> Result<()> {
     let box_dir = Sandbox::new()?;
     let root = box_dir.0.join("project");
     let userdata = box_dir.0.join(".t3/userdata");
@@ -324,19 +324,23 @@ fn companion_handoff_roundtrips_via_registered_projection_id() -> Result<()> {
         &box_dir.0,
         std::sync::Arc::new(t3_companion::runner::CliRunner),
     )?;
-    let promoted=service.dispatch("companion:brief:promote",&json!({"environmentId":"local","projectId":"proj-opaque","worktreeId":"w","threadId":"t","text":"交接验收"}));
-    assert_eq!(promoted["ok"], true);
-    let read = box_dir.mcp(&root, "companion_project_brief", json!({}))?;
-    assert_eq!(read["projectId"], "proj-opaque", "{read}");
-    assert_eq!(read["brief"], promoted["brief"]);
-    assert_eq!(read["markdown"], promoted["markdown"]);
-    db.execute(
-        "INSERT INTO projection_projects VALUES('conflict',?1,NULL)",
-        [root.to_string_lossy().as_ref()],
-    )?;
-    let ambiguous = box_dir.mcp(&root, "companion_project_brief", json!({}))?;
-    assert_eq!(ambiguous["available"], false);
-    assert!(ambiguous["brief"].is_null());
+    let saved=service.dispatch("companion:strategy:apply",&json!({"environmentId":"local","projectId":"proj-opaque","worktreeId":"w","threadId":"t","op":"add","baseRevision":0,"item":{"id":"x","kind":"goal","text":"private-sentinel"}}));
+    assert_eq!(saved["ok"], true);
+    let out=box_dir.run(&["mcp","--project-root",root.to_str().ok_or("root")?,"--embed-url","offline"],concat!(
+ r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,"
+",
+ r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,"
+",
+ r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"companion_project_brief","arguments":{}}}"#,"
+"))?;
+    let rows = out
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert!(rows[1]["result"]["tools"].is_array());
+    assert!(!rows[1].to_string().contains("companion_project_brief"));
+    assert_eq!(rows[2]["error"]["code"], -32602);
+    assert!(!out.contains("private-sentinel"));
     assert!(!box_dir.0.join("memory").exists());
     Ok(())
 }

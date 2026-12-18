@@ -327,13 +327,7 @@ impl HubRouter {
                 } else {
                     self.handle_plugins_uninstall(&payload)
                 };
-                if result["ok"] == true
-                    && (action == "hubPlugins:uninstall" || payload["enabled"] == false)
-                    && matches!(
-                        result["id"].as_str(),
-                        Some("t3-hub-companion" | "t3-hub-memory")
-                    )
-                {
+                if stops_companion(action, &payload, &result) {
                     self.companion.stop_active();
                 }
                 result
@@ -502,5 +496,32 @@ fn with_ok_true<T: serde::Serialize>(val: T) -> Value {
         }
         Ok(other) => other,
         Err(err) => err_json("SERIALIZE_ERROR", format!("serialization failed: {err}")),
+    }
+}
+
+fn stops_companion(action: &str, payload: &Value, result: &Value) -> bool {
+    result["ok"] == true
+        && (action == "hubPlugins:uninstall" || payload["enabled"] == false)
+        && result["id"] == "t3-hub-companion"
+}
+#[test]
+fn memory_changes_do_not_stop_companion() {
+    for action in ["hubPlugins:setEnabled", "hubPlugins:uninstall"] {
+        let p = json!({"enabled":false});
+        assert!(!stops_companion(
+            action,
+            &p,
+            &json!({"ok":true,"id":"t3-hub-memory"})
+        ));
+        assert!(stops_companion(
+            action,
+            &p,
+            &json!({"ok":true,"id":"t3-hub-companion"})
+        ));
+        assert!(!stops_companion(
+            action,
+            &p,
+            &json!({"ok":false,"id":"t3-hub-companion"})
+        ));
     }
 }

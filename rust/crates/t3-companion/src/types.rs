@@ -44,6 +44,7 @@ macro_rules! enums {
     )+}
 }
 enums! {
+    ExecutionIntent{RequestExistingVerification,FillMissingResult,RecheckPublicAcceptance}
     Kind{Goal,DoneWhen,Correction,Prohibition,OpenQuestion,Gap}
     Polarity{Allow,Forbid,Require}
     Actor{Human,MainAssistant,SubagentCallback,AgentCallback,CompanionAuto,System}

@@ -229,16 +229,10 @@ fn analyze(
 ) -> Result<Value> {
     let mut store = Store::in_memory(Config::default())?;
     Analysis {
-        brief: None,
         store: &mut store,
         scope,
         project_root: Some(root),
         workspace: Some(ctx),
-        memory: ProjectMemory {
-            memory_enabled: false,
-            project_root: root,
-            vault_dir: root,
-        },
         diffs,
     }
     .run(

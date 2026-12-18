@@ -179,7 +179,7 @@ fn redaction_is_persistent_and_only_live_scope_restores_business_words() -> Resu
     p["text"] = json!(format!("MoonCo {key} Bearer {token}"));
     call(&s, ANALYZE, &p);
     let stored: String = f.db()?.query_row(
-        "SELECT group_concat(redacted_text || coalesce(draft_prompt,'')) FROM companion_chat_turns",
+        "SELECT group_concat(user_text || assistant_text || coalesce(suggested_reply,'')) FROM companion_exchanges",
         [],
         |r| r.get(0),
     )?;
@@ -219,12 +219,12 @@ fn scope_clear_preserves_sibling_evidence_and_ledger() -> Result<()> {
     sibling["threadId"] = json!("b");
     call(&s, ANALYZE, &sibling);
     let ledger = call(&s, "companion:ledger:list", &p);
-    assert_eq!(ledger["claims"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ledger["claims"].as_array().map(Vec::len), Some(0));
     let stats = || -> Result<(i64, i64, i64)> {
         Ok(f.db()?.query_row("SELECT (SELECT count(*) FROM claims),(SELECT count(*) FROM ledger_events),(SELECT count(*) FROM companion_messages)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)
     };
     let before = stats()?;
-    assert!(before.0 > 0 && before.1 > 0 && before.2 > 0);
+    assert!(before.0 == 0 && before.1 == 0 && before.2 > 0);
     assert_eq!(call(&s, HISTORY, &p)["total"], 2);
     p["allThreads"] = json!(true);
     let all = call(&s, HISTORY, &p);
@@ -248,7 +248,7 @@ fn scope_clear_preserves_sibling_evidence_and_ledger() -> Result<()> {
 }
 
 #[test]
-fn fallback_history_is_redacted_recent_and_overridden_by_client() -> Result<()> {
+fn server_history_is_redacted_recent_and_ignores_client() -> Result<()> {
     let f = Fixture::new("context")?;
     let s = f.service()?;
     let mut p = f.params();
@@ -265,19 +265,22 @@ fn fallback_history_is_redacted_recent_and_overridden_by_client() -> Result<()> 
     call(&s, ANALYZE, &p);
     let prompts = f.fake.0.lock().map_err(|_| Error::Invalid)?;
     let prior = evidence(&prompts[4])?;
-    assert_eq!(prior["chatHistory"].as_array().map(Vec::len), Some(6));
+    assert_eq!(prior["chatHistory"].as_array().map(Vec::len), Some(8));
     assert_eq!(
         prior["chatHistory"][0],
-        json!({"role":"user","text":"turn1"})
+        json!({"role":"user","text":"turn0"})
     );
     assert_eq!(
         prior["chatHistory"][5],
         json!({"role":"assistant","text":"完成检查"})
     );
     assert_eq!(
-        evidence(&prompts[5])?["chatHistory"],
-        json!([{"role":"user","text":"from-client"}])
+        evidence(&prompts[5])?["chatHistory"]
+            .as_array()
+            .map(Vec::len),
+        Some(10)
     );
+    assert!(!prompts[5].contains("from-client"));
     assert!(evidence(&prompts[6])?.get("chatHistory").is_none());
     Ok(())
 }
@@ -331,18 +334,17 @@ fn history_limits_and_retention() -> Result<()> {
     let mut p = f.params();
     call(&s, ANALYZE, &p);
     let key = ScopeKey::new("local", "p", "w", "t")?.canonical()?;
-    f.db()?.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<198)
-        INSERT INTO companion_chat_turns(scope_key,project_id,thread_id,role,redacted_text,created_at_ms)
-        SELECT ?,'p','t','user','seed',i FROM n",[key])?;
+    f.db()?.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<99)
+        INSERT INTO companion_exchanges(scope_key,request_id,kind,user_text,assistant_text,refs_json,model_id,created_at_ms) SELECT ?,i,'complete:','seed','reply','[]','fake',i FROM n",[key])?;
     call(&s, ANALYZE, &p);
     let out = call(&s, HISTORY, &p);
     assert_eq!(out["total"], 200);
     assert_eq!(out["turns"].as_array().map(Vec::len), Some(40));
     assert_eq!(
         f.db()?
-            .query_row("SELECT min(id) FROM companion_chat_turns", [], |r| r
+            .query_row("SELECT min(id) FROM companion_exchanges", [], |r| r
                 .get::<_, i64>(0))?,
-        3
+        2
     );
     for (limit, count) in [(-2, 1), (0, 1), (1000, 100)] {
         p["limit"] = json!(limit);
@@ -370,8 +372,7 @@ fn empty_input_saves_reply_only_and_failed_insert_leaves_no_partial_turn() -> Re
     assert_eq!(before["total"], 1);
     assert_eq!(before["turns"][0]["role"], "assistant");
     f.db()?.execute_batch(
-        "CREATE TRIGGER reject_assistant BEFORE INSERT ON companion_chat_turns
-         WHEN NEW.role='assistant' BEGIN SELECT RAISE(ABORT,'simulated failure'); END;",
+        "CREATE TRIGGER reject_assistant BEFORE INSERT ON companion_exchanges BEGIN SELECT RAISE(ABORT,'simulated failure'); END;",
     )?;
     p["mode"] = json!("ask");
     p["text"] = json!("继续");
@@ -397,8 +398,7 @@ fn oversized_user_text_is_masked_before_utf8_clipping() -> Result<()> {
         };
         call(&s, ANALYZE, &p);
         let (chars, stored): (i64, String) = f.db()?.query_row(
-            "SELECT length(redacted_text),redacted_text FROM companion_chat_turns
-             WHERE role='user' ORDER BY id DESC LIMIT 1",
+            "SELECT length(user_text),user_text FROM companion_exchanges ORDER BY id DESC LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -430,7 +430,7 @@ fn oversized_history_budgets_serialized_live_and_cross_thread_pages() -> Result<
     call(&s, ANALYZE, &p);
     let db = f.db()?;
     let (scope, token): (String, String) = db.query_row(
-        "SELECT scope_key,redacted_text FROM companion_chat_turns WHERE role='user'",
+        "SELECT scope_key,user_text FROM companion_exchanges",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -439,13 +439,13 @@ fn oversized_history_budgets_serialized_live_and_cross_thread_pages() -> Result<
     let mut draft = token.repeat(512);
     draft.push_str(&"\n".repeat(32 * 1024 - draft.len()));
     db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100)
-        INSERT INTO companion_chat_turns(scope_key,project_id,thread_id,role,redacted_text,draft_prompt,created_at_ms)
-        SELECT ?,'p','t','assistant',?,?,i FROM n", [&scope, &body, &draft])?;
+        INSERT INTO companion_exchanges(scope_key,request_id,kind,user_text,assistant_text,suggested_reply,refs_json,model_id,created_at_ms)
+        SELECT ?,i,'complete:','',?,?,'[]','fake',i FROM n", [&scope, &body, &draft])?;
     for (legacy, with_draft) in [(false, true), (true, true), (true, false)] {
         if legacy {
             let large = "中\n\"\\".repeat(900 * 1024 / 6);
-            db.execute("INSERT INTO companion_chat_turns(scope_key,project_id,thread_id,role,redacted_text,draft_prompt,created_at_ms)
-                VALUES(?1,'p','t','assistant',?2,?3,101)", rusqlite::params![scope, large, with_draft.then_some(&large)])?;
+            db.execute("INSERT INTO companion_exchanges(scope_key,request_id,kind,user_text,assistant_text,suggested_reply,refs_json,model_id,created_at_ms)
+                VALUES(?1,hex(randomblob(8)),'complete:','',?2,?3,'[]','fake',101)", rusqlite::params![scope, large, with_draft.then_some(&large)])?;
         }
         for all in [false, true] {
             p["allThreads"] = json!(all);
@@ -458,7 +458,8 @@ fn oversized_history_budgets_serialized_live_and_cross_thread_pages() -> Result<
             );
             assert!(size < 600 * 1024);
             assert!(size <= 512 * 1024);
-            let total = 102 + usize::from(legacy) + usize::from(!with_draft);
+            let total = 100;
+            let latest = 101 + usize::from(legacy) + usize::from(!with_draft);
             assert_eq!(out["total"], total);
             assert_eq!(
                 turns.len(),
@@ -471,7 +472,7 @@ fn oversized_history_budgets_serialized_live_and_cross_thread_pages() -> Result<
                 }
             );
             for (i, turn) in turns.iter().rev().enumerate() {
-                assert_eq!(turn["id"], total - i);
+                assert_eq!(turn["id"], (latest - i) * 2);
                 let text = turn["text"].as_str().ok_or(Error::Invalid)?;
                 let prompt = turn["draftPrompt"].as_str();
                 if legacy {
@@ -540,8 +541,7 @@ fn clipping_preserves_ordinary_braces_in_text_drafts_and_oversized_pages() -> Re
     call(&s, ANALYZE, &p);
 
     f.db()?.execute(
-        "UPDATE companion_chat_turns SET redacted_text=?,draft_prompt=NULL
-         WHERE id=(SELECT max(id) FROM companion_chat_turns)",
+        "UPDATE companion_exchanges SET assistant_text=?,suggested_reply=NULL WHERE id=(SELECT max(id) FROM companion_exchanges)",
         [String::from("{{") + &"x".repeat(600 * 1024)],
     )?;
     let page = call(&s, HISTORY, &p);
@@ -581,7 +581,7 @@ fn clipping_rolls_back_only_inside_a_complete_vault_placeholder() -> Result<()> 
         p["text"] = json!(input);
         call(&s, ANALYZE, &p);
         let stored: String = f.db()?.query_row(
-            "SELECT redacted_text FROM companion_chat_turns WHERE role='user' ORDER BY id DESC LIMIT 1",
+            "SELECT user_text FROM companion_exchanges ORDER BY id DESC LIMIT 1",
             [],
             |r| r.get(0),
         )?;
@@ -611,7 +611,7 @@ fn clipping_skips_blank_users_and_drafts_and_retries_the_reply() -> Result<()> {
     assert!(out["turns"][0]["draftPrompt"].is_null());
     let stored: String =
         f.db()?
-            .query_row("SELECT redacted_text FROM companion_chat_turns", [], |r| {
+            .query_row("SELECT assistant_text FROM companion_exchanges", [], |r| {
                 r.get(0)
             })?;
     assert!(stored.starts_with("{{BIZ_TERM_") && stored.ends_with("}}"));
@@ -632,7 +632,7 @@ fn clipping_skips_blank_users_and_drafts_and_retries_the_reply() -> Result<()> {
     let prompts = f.fake.0.lock().map_err(|_| Error::Invalid)?;
     let context = evidence(&prompts[0])?;
     let history = context["chatHistory"].as_array().ok_or(Error::Invalid)?;
-    assert_eq!(history.len(), 3);
+    assert_eq!(history.len(), 2);
     assert!(
         history
             .iter()
@@ -651,9 +651,9 @@ fn translate_question_keeps_text_without_persisting_draft_after_reopen() -> Resu
     p["automatic"] = json!(false);
     p["text"] = json!("Keep the current settings?");
     let result = call(&s, ANALYZE, &p);
-    assert_eq!(
-        result["analysis"]["primary_action"]["draft_prompt"],
-        "TRANS_DRAFT"
+    assert!(
+        result["analysis"]["primary_action"].is_null()
+            && result["analysis"]["suggested_reply"].is_null()
     );
     drop(s);
 
@@ -664,7 +664,7 @@ fn translate_question_keeps_text_without_persisting_draft_after_reopen() -> Resu
     assert_eq!(reply["text"], text);
     assert_eq!(reply.get("draftPrompt"), Some(&Value::Null));
     let stored: Option<String> = f.db()?.query_row(
-        "SELECT draft_prompt FROM companion_chat_turns WHERE role='assistant'",
+        "SELECT suggested_reply FROM companion_exchanges",
         [],
         |row| row.get(0),
     )?;
