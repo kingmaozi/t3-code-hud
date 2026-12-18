@@ -480,10 +480,11 @@ impl Service {
                     return Err(Error::Blocked);
                 }
                 let automatic = p["automatic"] == true;
+                let autopilot_on = cfg.supervision.l2_auto_send_experimental;
                 if automatic
                     && (!state.supervising
                         || cfg.muted_threads.contains(&scope.thread_id)
-                        || state.rounds >= cfg.supervision.max_rounds)
+                        || (autopilot_on && state.rounds >= cfg.supervision.max_rounds))
                 {
                     return Err(Error::Invalid);
                 }
@@ -525,9 +526,9 @@ impl Service {
                     &history,
                     cancel,
                 )?;
-                if automatic {
+                if automatic && autopilot_on {
                     state.rounds += 1;
-                } else if !cancel.load(Ordering::Acquire) {
+                } else if !automatic && !cancel.load(Ordering::Acquire) {
                     // History can restore a draft into the composer. A translation is read-only.
                     let mut turn = Cow::Borrowed(&result);
                     if mode == AnalyzeMode::TranslateQuestion {

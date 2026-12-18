@@ -1461,3 +1461,195 @@ fn codex_parse_ignores_nonfatal_error_item_without_blocking() -> Test {
     ));
     Ok(())
 }
+
+#[test]
+fn wave11a_visit_recorded_events_do_not_advance_sync_sequence() -> Test {
+    let dir = std::env::temp_dir().join(format!("wave11a-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("source.sqlite");
+    let src = rusqlite::Connection::open(&path)?;
+    src.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER,event_type TEXT,payload_json TEXT) STRICT;
+        INSERT INTO orchestration_events VALUES('thread','t',1,'message.updated','{\"messageId\":\"m1\"}');
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at INTEGER,streaming INTEGER) STRICT;
+        INSERT INTO orchestration_v2_projection_messages VALUES('t','m1','user','{\"text\":\"ship\"}',1,0);",
+    )?;
+    for table in ["runs", "runtime_requests", "turn_items", "subagents"] {
+        src.execute_batch(&format!(
+            "CREATE TABLE orchestration_v2_projection_{table}(thread_id TEXT,status TEXT) STRICT;"
+        ))?;
+    }
+    let mut db = Store::in_memory(Config::default())?;
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    let first = db.sync_local(&scope, &path)?;
+    assert_eq!(first.sequence, 1);
+    assert_eq!(first.changed, 1);
+    // seq2 has NULL event_type (must not be filtered out), seq3 is a visit
+    // event (must be skipped without blocking later events), seq4 carries m3.
+    src.execute_batch(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m2','user','{\"text\":\"null-typed\"}',2,0),('t','m3','user','{\"text\":\"next\"}',3,0);
+        INSERT INTO orchestration_events VALUES('thread','t',2,NULL,'{\"messageId\":\"m2\"}'),('thread','t',3,'thread.visit-recorded','{\"messageId\":\"m2\"}'),('thread','t',4,'message.updated','{\"messageId\":\"m3\"}');",
+    )?;
+    let mixed = db.sync_local(&scope, &path)?;
+    assert_eq!(
+        mixed.sequence, 4,
+        "visit-recorded must not block later events"
+    );
+    assert_eq!(mixed.changed, 2, "NULL event_type m2 and m3 must both sync");
+    src.execute_batch(
+        "INSERT INTO orchestration_events VALUES('thread','t',5,'thread.visit-recorded','{\"messageId\":\"m3\"}');",
+    )?;
+    let visit = db.sync_local(&scope, &path)?;
+    assert_eq!(
+        visit.sequence, 4,
+        "visit-recorded must not advance sequence"
+    );
+    assert_eq!(visit.changed, 0);
+    drop(src);
+    drop(db);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn wave11a_l1_passive_unbounded_and_l2_autopilot_capped_under_human_echo() -> Test {
+    let dir = std::env::temp_dir().join(format!("wave11a-rounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    let hub = dir.join("hub");
+    std::fs::create_dir_all(&hub)?;
+    let path = dir.join("source.sqlite");
+    let src = rusqlite::Connection::open(&path)?;
+    src.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
+        INSERT INTO orchestration_events VALUES('thread','t',1);
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at INTEGER) STRICT;
+        INSERT INTO orchestration_v2_projection_messages VALUES('t','m1','user','{\"text\":\"ship\"}',1);",
+    )?;
+    for table in ["runs", "runtime_requests", "turn_items", "subagents"] {
+        src.execute_batch(&format!(
+            "CREATE TABLE orchestration_v2_projection_{table}(thread_id TEXT,status TEXT) STRICT;"
+        ))?;
+    }
+    let reply = json!({"type":"Final","verdict":"complete","text":"done"}).to_string();
+    let runner = Arc::new(MockRunner(Mutex::new(vec![reply; 8])));
+    let service = Service::new(&hub, runner)?;
+    let p = json!({"environmentId":"local","projectId":"p","worktreeId":"w","threadId":"t","statePath":path});
+    let mut auto = p.clone();
+    auto["automatic"] = true.into();
+    // L1 passive: automatic analyzes never consume max_rounds.
+    let set_l1 = service.dispatch(
+        "companion:config:set",
+        &json!({"config":{"supervision":{"maxRounds":2,"l2AutoSendExperimental":false}}}),
+    );
+    assert_eq!(set_l1["ok"], true, "{set_l1}");
+    assert_eq!(
+        service.dispatch("companion:supervise:start", &p)["supervising"],
+        true
+    );
+    for _ in 0..4 {
+        let out = service.dispatch("companion:analyze", &auto);
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            out["rounds"], 0,
+            "L1 passive must not consume rounds: {out}"
+        );
+    }
+    // L2 autopilot: the rounds cap holds even when each auto-sent message
+    // echoes back through sync as a human user message.
+    let set_l2 = service.dispatch(
+        "companion:config:set",
+        &json!({"config":{"supervision":{"maxRounds":2,"l2AutoSendExperimental":true}}}),
+    );
+    assert_eq!(set_l2["ok"], true, "{set_l2}");
+    assert_eq!(
+        service.dispatch("companion:supervise:start", &p)["supervising"],
+        true
+    );
+    let first = service.dispatch("companion:analyze", &auto);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["rounds"], 1, "{first}");
+    src.execute_batch(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m2','user','{\"text\":\"echo-1\"}',2);
+        INSERT INTO orchestration_events VALUES('thread','t',2);",
+    )?;
+    let echo_state = service.dispatch("companion:thread:state", &p);
+    assert_eq!(
+        echo_state["rounds"], 1,
+        "human echo must not reset L2 rounds: {echo_state}"
+    );
+    let second = service.dispatch("companion:analyze", &auto);
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["rounds"], 2, "{second}");
+    src.execute_batch(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m3','user','{\"text\":\"echo-2\"}',3);
+        INSERT INTO orchestration_events VALUES('thread','t',3);",
+    )?;
+    let echo_state = service.dispatch("companion:thread:state", &p);
+    assert_eq!(
+        echo_state["rounds"], 2,
+        "human echo must not reset L2 rounds: {echo_state}"
+    );
+    let blocked = service.dispatch("companion:analyze", &auto);
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(blocked["code"], "INVALID_PARAMS", "{blocked}");
+    drop(src);
+    drop(service);
+    std::fs::remove_dir_all(&dir)?;
+    Ok(())
+}
+
+#[test]
+fn wave11a_director_ready_to_close_may_carry_short_draft() -> Test {
+    struct Capturing(Mutex<String>);
+    impl CompanionRunner for Capturing {
+        fn run(&self, _: &Settings, prompt: &str, _: &AtomicBool) -> Result<Output> {
+            *self.0.lock().map_err(|_| Error::Invalid)? = prompt.to_owned();
+            Ok(Output {
+                text: json!({"type":"Final","verdict":"complete","decision_kind":"ready_to_close","text":"完成","primary_action":{"draft_prompt":"我先验收一下，没问题再推送"}})
+                    .to_string(),
+                usage: Usage::default(),
+            })
+        }
+    }
+    let captured = Arc::new(Capturing(Mutex::new(String::new())));
+    let mut store = Store::in_memory(Config::default())?;
+    let scope = ScopeKey::new("local", "p", "w", "t")?;
+    store.upsert_redacted_message(&scope, &Incoming::human("id1", 1, "hello"))?;
+    let mut ctx = Analysis {
+        brief: None,
+        store: &mut store,
+        scope: &scope,
+        memory: ProjectMemory {
+            memory_enabled: false,
+            project_root: Path::new("/missing"),
+            vault_dir: Path::new("/missing"),
+        },
+        diffs: &Value::Null,
+        workspace: None,
+        project_root: None,
+    };
+    let out = ctx.run(
+        captured.as_ref(),
+        &Settings::default(),
+        AnalyzeMode::Director,
+        "",
+        &AtomicBool::new(false),
+    )?;
+    let prompt = captured.0.lock().map_err(|_| Error::Invalid)?.clone();
+    assert!(prompt.contains("ready_to_close"));
+    assert!(prompt.contains("供主输入框 Tab 一键补全"));
+    assert!(prompt.contains("10～40字"));
+    assert!(prompt.contains("确实无合适后续回复时才填 null"));
+    assert!(prompt.contains("primary_action.draft_prompt"));
+    assert!(!prompt.contains("decision_kind=ready_to_close、primary_action=null"));
+    assert!(!prompt.contains("ready_to_close、primary_action=null"));
+    assert_eq!(out["verdict"], "complete");
+    assert_eq!(out["decision_kind"], "ready_to_close");
+    assert_eq!(
+        out["primary_action"]["draft_prompt"],
+        "我先验收一下，没问题再推送"
+    );
+    Ok(())
+}

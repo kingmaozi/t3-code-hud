@@ -199,12 +199,23 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
         .filter(|id| !id.starts_with(store::MAPPED_ID_PREFIX))
         .cloned()
         .collect();
-    let payload = if columns(db, "orchestration_events")?.contains("payload_json") {
+    let event_cols = columns(db, "orchestration_events")?;
+    let payload = if event_cols.contains("payload_json") {
         "CASE WHEN json_valid(payload_json) THEN coalesce(json_extract(payload_json,'$.messageId'),json_extract(payload_json,'$.message.id')) END"
     } else {
         "NULL"
     };
-    let mut stmt=db.prepare(&format!("SELECT sequence,{payload} FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=? AND sequence>? ORDER BY sequence"))?;
+    let visit_filter = if event_cols.contains("event_type") {
+        "AND event_type IS NOT 'thread.visit-recorded'"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT sequence,{payload} FROM orchestration_events \
+         WHERE aggregate_kind='thread' AND stream_id=? AND sequence>? {visit_filter} \
+         ORDER BY sequence"
+    );
+    let mut stmt = db.prepare(&sql)?;
     let mut batch = Batch {
         sequence: old.sequence,
         state: local_state(db, thread)?,
