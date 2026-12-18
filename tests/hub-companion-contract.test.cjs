@@ -722,7 +722,7 @@ test("M6 bubble handoff fills or copies markdown locally; settings advisor clamp
   ok(rpcCalls(h,"brief:get").length>=1);
   ok(h.copied.some(t=>t.includes("项目交接单")));
   const el=pane(h,true);
-  includes(el.innerHTML,"外援雷达","自动请外援");
+  excludes(el.innerHTML,"外援雷达","自动请外援",'name="companionAdvisorAuto"'); // Wave4B: retired radar form no longer rendered; clamp handlers kept below
   change(h,"AdvisorCooldown","999"); await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.advisor.cooldownMins,240);
   change(h,"AdvisorMaxAuto","999"); await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.advisor.maxAutoPerThread,50);
   change(h,"AdvisorEnabled","",false); await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.advisor.enabled,false);
@@ -1208,7 +1208,7 @@ test("M8 autopilot controller brakes: remote/waiting/insufficient/empty/rounds/h
     onSent: () => sentCbs++, onStallEscalate: () => escalates++,
   });
   const runTimers = () => { let guard = 0; while (pending.size && guard++ < 12) { const [id, fn] = pending.entries().next().value; pending.delete(id); fn(); } };
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", executionDraft: FILL_TEMPLATE, draftSource: "execution_intent" };
   let r = ctrl.evaluateAndSchedule({ ...base, isRemote: true });
   eq(r.scheduled, false); includes(ctrl.getState().pausedReason, "仅支持本机");
   r = ctrl.evaluateAndSchedule({ ...base, verdict: "waiting_user" });
@@ -1254,7 +1254,7 @@ const m8AutopilotHarness = async (analysis, opts = {}) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
     if (a.endsWith(":status")) return { ...defaultRpc(a,p), protocolVersion: opts.status ?? 3 };
     if (a.endsWith("thread:state")) { await sleep(5); return { ...candidate(opts.seq ?? 10), protocolVersion: opts.thread ?? 3, sessionRevision: 7, authGeneration: 4, pendingL2: opts.pending ?? null, rounds: opts.rounds ?? 0 }; }
-    if (a.endsWith(":analyze")) return { ok: true, analysis, revision: 3, sessionRevision: 8, rounds: opts.rounds ?? 1 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis, executionDraft: opts.executionDraft !== undefined ? opts.executionDraft : (analysis.execution_intent === "fill_missing_result" ? FILL_TEMPLATE : analysis.execution_intent === "request_existing_verification" ? "请补充运行与本次改动对应的既有验证并贴出真实结果。" : analysis.execution_intent === "recheck_public_acceptance" ? "请按本会话已公开的验收项逐条复核并贴出实测结论。" : null), revision: 3, sessionRevision: 8, rounds: opts.rounds ?? 1 };
     if (a.endsWith("ledger:list") && opts.ledger) await opts.ledger.promise;
     if (a.endsWith("session:apply")) return opts.apply ? opts.apply(p) : sessionAttempt(p);
     return defaultRpc(a, p);
@@ -1330,7 +1330,7 @@ test("R2 P1-2 scope switch before route event brakes countdown: no fill, no clic
     safeSend: async (draft, opts) => { sends.push({ draft, aborted: opts?.shouldAbort?.() === true }); return { sent: true, filled: true }; },
   });
   const runTimers = () => { let g = 0; while (pending.size && g++ < 12) { const [id, fn] = pending.entries().next().value; pending.delete(id); fn(); } };
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", executionDraft: FILL_TEMPLATE, draftSource: "execution_intent" };
   scopeVal = null;
   eq(ctrl.evaluateAndSchedule(base).scheduled, false); // null scope at start: brake, never schedule
   scopeVal = "local/t1";
@@ -1371,7 +1371,7 @@ test("R2 P1-4 hardStop locks autopilot while the stop save is delayed; a fresh v
     fillOptions: () => ({ document: h0.document, editorElement: m0.editorEl }),
     safeSend: async () => ({ sent: true, filled: true }),
   });
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", executionDraft: FILL_TEMPLATE, draftSource: "execution_intent" };
   eq(typeof ctrl.hardStop, "function"); eq(typeof ctrl.clearHardStop, "function"); eq(typeof ctrl.isHardStopped, "function");
   ctrl.hardStop("已手动暂停托管，保留监工。");
   eq(ctrl.isHardStopped(), true); eq(ctrl.evaluateAndSchedule(base).scheduled, false);
@@ -1385,7 +1385,7 @@ test("R2 P1-4 hardStop locks autopilot while the stop save is delayed; a fresh v
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
     if (a.endsWith("config:set") && p.config?.supervision?.l2AutoSendExperimental === false) await gate.promise;
     if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seqN++, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
-    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, revision: 3, rounds: 1 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, revision: 3, rounds: 1 };
     return defaultRpc(a, p);
   } });
   const m = h.mountComposer();
@@ -1487,7 +1487,7 @@ test("R2 Item8 missing_items -> waiting_user -> missing_items does not count as 
     fillOptions: () => ({ document: h.document, editorElement: m.editorEl }),
     safeSend: async () => ({ sent: true, filled: true }), onStallEscalate: () => escalates++,
   });
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", executionDraft: FILL_TEMPLATE, draftSource: "execution_intent" };
   eq(ctrl.evaluateAndSchedule({ ...base, verdict: "missing_items" }).scheduled, true); ctrl.cancel();
   eq(ctrl.evaluateAndSchedule({ ...base, verdict: "waiting_user" }).scheduled, false);
   eq(ctrl.evaluateAndSchedule({ ...base, verdict: "missing_items" }).scheduled, true);
@@ -1884,7 +1884,7 @@ test("Wave2B autopilot decisionKind: propose schedules, ready stops, ask_decisio
   const h = await mounted();
   const m = h.mountComposer();
   const ctrl = h.hooks.createAutopilotController({ permit: unitPermit, document: h.document, countdownSecs: 3 });
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "complete", draft: "请继续下一步", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "complete", draft: "请继续下一步", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", executionDraft: FILL_TEMPLATE, draftSource: "execution_intent" };
   let r = ctrl.evaluateAndSchedule({ ...base, decisionKind: "propose_next_scope" });
   eq(r.scheduled, true);
   ctrl.cancel();
@@ -2714,7 +2714,7 @@ test("Wave5 R2 P1-02: consecutive_missing advisor survives the outer director fi
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
     if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
-    if (a.endsWith(":analyze") && p.automatic) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
+    if (a.endsWith(":analyze") && p.automatic) return { ok: true, analysis: missingFinalR2, executionDraft: FILL_TEMPLATE, revision: 3, rounds: 1 };
     if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "手动问询已发出", refs: [], primary_action: null }, revision: 3, rounds: 1 };
     if (a.endsWith("advisor:run") && p.automatic) { eq(p.trigger, "consecutive_missing"); await advisorGate.promise; }
     return defaultRpc(a, p);
@@ -2753,7 +2753,7 @@ test("Wave5 R2 P1-03: autopilot countdown preview and auto-send stay locked to t
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
     if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000, advisorHint: hint };
-    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管自由文本甲", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, revision: 3, rounds: 1 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管自由文本甲", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, executionDraft: FILL_TEMPLATE, revision: 3, rounds: 1 };
     if (a.endsWith("session:apply")) return sessionAttempt(p);
     if (a.endsWith("advisor:run") && p.automatic) return { ok: true, advice: { summary: "外援摘要乙", driftDetected: false, memoryHygieneNeeded: false, nextSuggestion: "外援建议乙BBB", draftPrompt: DRAFT_B }, brief: BRIEF, markdown: BRIEF_MARKDOWN };
     return defaultRpc(a, p);
@@ -3511,7 +3511,7 @@ const w7bR2AutopilotHarness = async () => {
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
     if (a.endsWith("thread:state")) { await sleep(5); return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false }; }
-    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管草稿请发送", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, revision: 3, rounds: 1 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管草稿请发送", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, executionDraft: FILL_TEMPLATE, revision: 3, rounds: 1 };
     if (a.endsWith("chat:history")) {
       if (p.allThreads === true) return { ok: true, turns: [...W7B_T1_TURNS, ...W7B_T2_TURNS], total: 4 };
       const turns = p.threadId === "t1" ? W7B_T1_TURNS : [];
@@ -3747,7 +3747,7 @@ test("Wave8 R2 P1-1: chat-clear cancels pending autopilot before the cancel barr
     if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
     if (a.endsWith(":analyze") && p.automatic) { autoAnalyzes += 1; if (autoAnalyzes >= 2) await analyzeGate.promise; }
     if (a.endsWith(":cancel")) await cancelGate.promise;
-    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管草稿请发送", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, revision: 3, rounds: 1 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管草稿请发送", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, executionDraft: FILL_TEMPLATE, revision: 3, rounds: 1 };
     if (a.endsWith("chat:history")) {
       if (p.allThreads === true) return { ok: true, turns: [...W7B_T1_TURNS, ...W7B_T2_TURNS], total: 4 };
       const turns = p.threadId === "t1" ? W7B_T1_TURNS : [];
@@ -4740,7 +4740,7 @@ test("Wave11B R3-1: L2 countdown stops on visibilitychange or a silent hidden tr
       const result = defaultRpc(a, p);
       if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
       if (a.endsWith("thread:state")) return { ...result, supervising: true, analyzedThrough: 0, lastMessageAtMs: Date.now() };
-      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "请补齐并自测", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, revision: 3, rounds: 1 };
+      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "请补齐并自测", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, executionDraft: FILL_TEMPLATE, revision: 3, rounds: 1 };
       return result;
     } });
     const events = trackDocument(h.document);
@@ -4766,7 +4766,7 @@ test("Wave11B R3-1: L2 countdown stops on visibilitychange or a silent hidden tr
   let escalations = 0;
   const ctrl = h.hooks.createAutopilotController({ permit: unitPermit, document: h.document, onStallEscalate: () => escalations++ });
   t.after(() => ctrl.dispose());
-  const input = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
+  const input = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", executionDraft: FILL_TEMPLATE, draftSource: "execution_intent" };
   for (let i = 0; i < 2; i++) {
     const result = ctrl.evaluateAndSchedule(input);
     eq(result.scheduled, false);
@@ -4902,7 +4902,7 @@ test("Wave2 autopilot hard isolation: suggested/primary drafts and protocol!=3 n
     safeSend: async (d) => { sends.push(d); return { sent: true, filled: true }; },
   });
   const runTimers = () => { let g = 0; while (pending.size && g++ < 8) { const [id, fn] = pending.entries().next().value; pending.delete(id); fn(); } };
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "complete", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent", draft: "请重新核验缺口" };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "complete", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", executionDraft: FILL_TEMPLATE, draftSource: "execution_intent", draft: "请重新核验缺口" };
   eq(ctrl.evaluateAndSchedule({ ...base, draftSource: "suggested_reply", executionIntent: null }).scheduled, false, "suggested_reply must never enter L2");
   eq(ctrl.evaluateAndSchedule({ ...base, draftSource: "primary_action", executionIntent: null }).scheduled, false, "primary_action draft must never enter L2");
   eq(ctrl.evaluateAndSchedule({ ...base, protocolVersion: 2 }).scheduled, false, "protocolVersion!=3 locks L2");
@@ -4949,6 +4949,11 @@ test("Wave2 ghost lifecycle: type-suspend, delete-to-empty 0-fill restore, Tab-f
   setDoc("");
   ok(h.document.getElementById("t3-hud-prompt-ghost"), "Tab-fill then delete-all restores ghost");
   deep(fills, ["第一行\n第二行建议全文"], "restore after Tab-delete is 0 additional fills");
+  // Wave4B: Enter on the still-empty composer keeps the visible ghost (nothing to send yet).
+  m.editorEl.dispatch("keydown", { key: "Enter", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  ok(h.document.getElementById("t3-hud-prompt-ghost"), "Wave4B empty-Enter keeps visible ghost");
+  m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  setDoc("第一行\n第二行建议全文");
   m.editorEl.dispatch("keydown", { key: "Enter", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
   eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "sendingPending hides ghost immediately");
   setDoc("");
@@ -5254,6 +5259,7 @@ test("Wave2 adversarial P1-04 newer persisted exchange invalidates suspended man
 
 test("Wave2 adversarial P1-05 host running confirms a pending send without sequence change", async t=>{
   const {h,m,state}=await manualHarness(t);
+  editDoc(m,"建议甲"); // Wave4B: sending-pending starts from a filled (non-empty) composer, not empty-Enter
   m.editorEl.dispatch("keydown",{key:"Enter",target:m.editorEl});
   state.phase="running"; click(h,"refresh"); await sleep(40);
   state.phase="idle"; click(h,"refresh"); await sleep(1300); editDoc(m,""); pressTab(m);
@@ -5279,7 +5285,7 @@ test("Wave2 R3 BLOCK-1: L2 maxRounds=2 sends 2 continuous rounds after confirmed
       const analysis = seq === 10
         ? { type: "Final", schema_version: 3, verdict: "missing_items", text: "第一轮补结果", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }
         : { type: "Final", schema_version: 3, verdict: "complete", text: "第" + seq + "轮补充验证", refs: [], decision_kind: "verify_risk", suggested_reply: null, execution_intent: "request_existing_verification", primary_action: null };
-      return { ok: true, analysis, revision: 3, sessionRevision, rounds };
+      return { ok: true, analysis, executionDraft: seq === 10 ? FILL_TEMPLATE : "请补充运行与本次改动对应的既有验证并贴出真实结果。", revision: 3, sessionRevision, rounds };
     }
     if (a.endsWith("session:apply")) {
       if (p.baseRevision !== sessionRevision) return { ok: false, code: "REVISION_CONFLICT" };
@@ -5534,7 +5540,7 @@ async function r4Session({ legacy = false, intercept } = {}) {
   state.settings.supervision.l2AutoSendExperimental = true;
   state.lastFinal = v3Execution;
   const snapshot = () => [state.threadState.sessionRevision, state.threadState.authGeneration, state.threadState.supervising];
-  const input = () => ({ schemaVersion: 3, sourceSequence: 5, executionIntent: v3Execution.execution_intent,
+  const input = () => ({ schemaVersion: 3, sourceSequence: 5, executionIntent: v3Execution.execution_intent, executionDraft: FILL_TEMPLATE,
     authGeneration: state.threadState.authGeneration, supervising: true, l2AutoSendExperimental: true,
     verdict: "missing_items", rounds: 0, maxRounds: 2, protocolVersion: 3, draft: FILL_TEMPLATE });
   return { client, controls, permit, input, snapshot, h, failures, rpc };
@@ -5677,7 +5683,7 @@ test("Wave2 R4 T8 unchecking cancels countdown before save, remains disarmed on 
   const { h, set, checkbox } = await r4Settings(t, { started: true, intercept(a, p, rpc) {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { ...SETTINGS.supervision, l2AutoSendExperimental: true } } };
     if (a.endsWith("thread:state")) return { ...rpc(a, p), ...candidate(10) };
-    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, sessionRevision: 5 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, sessionRevision: 5 };
     if (a.endsWith("config:set")) {
       activeAtSave = bubble(h).innerHTML.includes("后自动发送给主 AI");
       return gate.promise.then(() => ({ ok: false, code: "COMPANION_UNAVAILABLE" }));
@@ -6801,5 +6807,544 @@ test("Wave3B R3 P1-3: late memory-pack-selected (strategy:apply packHandoff) fro
   deep(packs().map(p => p.threadId), ["t1", "t-other"]);
   eq(comp.calls.dispatch.length, 1, "session B packHandoff fills composer once");
   eq(comp.calls.dispatch[0].text, "交底包B：B项目红线");
+  h.instance.dispose();
+});
+
+// ---- Wave 4B: armory menu, CEO settings, supervision consumption, L2 draft lock, ghost Tiptap regain ----
+test("Wave4B-1 armory: slash menu filters, Esc closes menu only, pick/direct send armory intents as manual ask (never L2)", async () => {
+  let srev = 3;
+  const final = { type: "Final", schema_version: 3, verdict: "missing_items", text: "大招答复正文", refs: [], decision_kind: "fix_gap", suggested_reply: "请按这个大招继续", execution_intent: null, primary_action: { draft_prompt: "请按这个大招继续" } };
+  const h = await mounted((a, p) => a.endsWith(":analyze")
+    ? { ok: true, analysis: final, revision: 3, sessionRevision: ++srev, rounds: 0, executionDraft: null, supervision: null }
+    : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep(60);
+  eq(bubble(h).querySelector('[data-armory-menu="true"]'), null, "armory menu starts closed");
+  bubbleAction(h, "open-armory"); await sleep(40);
+  const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
+  eq(menuBtns().length, 7, "slash button opens exactly 7 armory commands");
+  for (const [cmd, intent] of [["/grill", "grill"], ["/first", "armory:first"], ["/100x", "armory:100x"], ["/cut50", "armory:cut50"], ["/hunt", "armory:hunt"], ["/redteam", "armory:redteam"], ["/immune", "armory:immune"]]) {
+    const el = bubble(h).querySelector(`[data-armory-command="${cmd}"]`);
+    ok(el, "missing armory command " + cmd);
+    eq(el.getAttribute("data-armory-intent"), intent, cmd + " intent");
+    ok(bubble(h).innerHTML.includes(">" + cmd + " "), cmd + " label");
+  }
+  const el100 = setBubbleInput(h, "/100"); await sleep(40);
+  eq(menuBtns().length, 1, "/100 filters to exactly one command");
+  ok(bubble(h).querySelector('[data-armory-command="/100x"]'), "/100x survives filter");
+  eq(bubble(h).querySelector('[data-armory-command="/cut50"]'), null, "/cut50 filtered out");
+  // Esc closes only the menu, bubble + input stay alive.
+  ok(menuBtns().length > 0, "menu buttons present before Esc close");
+  bubble(h).dispatch("keydown", { target: el100, key: "Escape", isComposing: false, preventDefault() {} });
+  await sleep(40);
+  eq(bubble(h).querySelector('[data-armory-menu="true"]'), null, "Esc closes armory menu first");
+  eq(menuBtns().length, 0, "Esc removes every armory menu button");
+  ok(bubbleInput(h), "bubble input survives Esc-close-menu");
+  ok(bubble(h).innerHTML.includes("t3-comp-bubble"), "bubble itself stays open after Esc-close-menu");
+  // Typing a slash prefix reopens filtered; picking /cut50 sends manual ask with armory intent.
+  setBubbleInput(h, "/cu"); await sleep(40);
+  ok(bubble(h).querySelector('[data-armory-command="/cut50"]'), "/cu reopens menu filtered to /cut50");
+  const beforeAnalyze = rpcCalls(h, "analyze").length;
+  w3bClick(h, bubble(h).querySelector('[data-armory-command="/cut50"]'), "pick /cut50");
+  await sleep(100);
+  eq(rpcCalls(h, "analyze").length, beforeAnalyze + 1, "pick sends exactly one analyze");
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "armory:cut50");
+  ok(String(rpcCalls(h, "analyze").at(-1).text).startsWith("/cut50"), "pick text carries /cut50");
+  // Direct typed commands parse to armory intents, still manual ask.
+  setBubbleInput(h, "/100x 帮我看看这个接口慢在哪"); bubbleAction(h, "bubble-ask"); await sleep(100);
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "armory:100x");
+  setBubbleInput(h, "/first 为什么要这样设计"); bubbleAction(h, "bubble-ask"); await sleep(100);
+  eq(rpcCalls(h, "analyze").at(-1).intent, "armory:first");
+  eq(rpcCalls(h, "session:apply").filter(p => p.op === "claimL2Attempt").length, 0, "armory intents never enter L2");
+  h.instance.dispose();
+});
+
+test("Wave4B-2 CEO settings: 4 blocks, folded tech diag, retired radar gone, preferences/mode/export wire", async () => {
+  let rev = 2, mode = "stable";
+  let prefs = {};
+  const items = [{ id: "s1", kind: "redline", text: "绝不推main", source: "manual" }];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:get")) return { ok: true, revision: rev, mode, items, preferences: prefs, ephemeral: false };
+    if (a.endsWith("strategy:apply")) {
+      if (p.op === "packHandoff") return p.baseRevision === rev ? { ok: true, revision: rev, handoffPackage: "脱敏战略卡：绝不推main" } : { ok: false, code: "REVISION_CONFLICT" };
+      if (p.baseRevision !== rev) return { ok: false, code: "REVISION_CONFLICT" };
+      if (p.op === "setPreferences") prefs = p.preferences;
+      if (p.op === "setMode") mode = p.mode;
+      rev++;
+      return { ok: true, revision: rev, mode, items, preferences: prefs, ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  await sleep(60);
+  const el = pane(h, true);
+  const html = el.innerHTML;
+  for (const n of [1, 2, 3, 4]) ok(html.includes(`data-ceo-block="${n}"`), "CEO block " + n + " rendered");
+  ok(html.indexOf('data-ceo-block="1"') < html.indexOf('data-ceo-block="2"') && html.indexOf('data-ceo-block="2"') < html.indexOf('data-ceo-block="3"') && html.indexOf('data-ceo-block="3"') < html.indexOf('data-ceo-block="4"'), "CEO blocks in order");
+  includes(html, 'name="companionSensitivity"', 'name="companionTabLength"', 'name="companionL2Experimental"', 'name="companionMaxRounds"',
+    "🔒 小人独立记忆 · 主会话默认 0 可见", 'data-action="companion-export-strategy"',
+    '<details class="t3-comp-tech-diag">', "技术诊断与高级脱敏",
+    "底部切模型仅作用于当前会话", "10 轮", "架构大改", "永不自动托管");
+  for (const kind of ["redline_conflict", "scope_bloat", "missing_verification", "repeat_mistake", "root_cause_bypass", "jargon_or_vague", "active_explore"]) {
+    ok(html.includes(`name="companionSymptom-${kind}"`), "symptom switch " + kind);
+  }
+  ok(!/<details class="t3-comp-tech-diag"[^>]*\bopen\b/.test(html), "tech diag starts folded");
+  const diagAt = html.indexOf('<details class="t3-comp-tech-diag">');
+  ok(diagAt > html.indexOf('data-ceo-block="4"'), "tech diag lives inside block 4");
+  for (const name of ["companionTimeout", "companionBlockApiKeyFallback", "companionEnforceContributorOff", "companionRedSecrets", "companionRedPersonal", "companionCustomWords", "companionAllowWords", "companionBlockKinds", "companionRulePrefix", "companionRuleAction", "companionRedTestText"]) {
+    ok(html.indexOf(`name="${name}"`) > diagAt, name + " folded inside tech diag");
+  }
+  ok(html.indexOf('data-action="companion-probe"') > diagAt, "probe folded inside tech diag");
+  ok(html.indexOf("data-companion-route") > diagAt, "route folded inside tech diag");
+  excludes(html, 'name="companionAdvisorAuto"', 'name="companionAdvisorCooldown"', 'name="companionAdvisorMaxAuto"', 'name="companionAdvisorDirty"',
+    'name="companionAdvisorHygiene"', 'name="companionAdvisorStalled"', 'name="companionAdvisorProjectTurns"', 'name="companionAdvisorProjectSessions"');
+  // Sensitivity -> setPreferences with CAS + full narrowed defaults merged.
+  change(h, "Sensitivity", "high"); await sleep(100);
+  let call = rpcCalls(h, "strategy:apply").at(-1);
+  eq(call.op, "setPreferences"); eq(call.baseRevision, 2); eq(call.preferences.sensitivity, "high"); eq(call.preferences.tabLength, "medium");
+  deep(Object.keys(plain(call.preferences.enabledSymptoms)).sort(), ["active_explore", "jargon_or_vague", "missing_verification", "redline_conflict", "repeat_mistake", "root_cause_bypass", "scope_bloat"]);
+  ok(Object.values(plain(call.preferences.enabledSymptoms)).every(v => v === true), "all 7 symptoms default enabled");
+  // One symptom switch off keeps the rest + earlier sensitivity.
+  change(h, "Symptom-scope_bloat", "", false); await sleep(100);
+  call = rpcCalls(h, "strategy:apply").at(-1);
+  eq(call.op, "setPreferences"); eq(call.preferences.sensitivity, "high");
+  eq(call.preferences.enabledSymptoms.scope_bloat, false); eq(call.preferences.enabledSymptoms.redline_conflict, true);
+  // Tab length preference.
+  change(h, "TabLength", "long"); await sleep(100);
+  call = rpcCalls(h, "strategy:apply").at(-1);
+  eq(call.op, "setPreferences"); eq(call.preferences.tabLength, "long");
+  // Project mode via setMode CAS.
+  const modeTarget = { getAttribute: (n) => n === "data-mode" ? "active" : null, dataset: { mode: "active" } };
+  h.actions.click["companion-set-mode"](modeTarget, undefined, {}); await sleep(100);
+  call = rpcCalls(h, "strategy:apply").at(-1);
+  eq(call.op, "setMode"); eq(call.mode, "active");
+  // Export redacted strategy card copies server package.
+  h.copied.length = 0;
+  click(h, "export-strategy"); await sleep(150);
+  ok(rpcCalls(h, "strategy:apply").some(p => p.op === "packHandoff"), "export calls packHandoff");
+  ok(h.copied.some(t => t.includes("脱敏战略卡")), "export copies redacted package to clipboard");
+  h.instance.dispose();
+});
+
+test("Wave4B-2b CEO settings: remote project mode is read-only with a plain hint", async () => {
+  const h = createHarness({ context: { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" } });
+  h.hooks.readRemoteProjection = () => fakeRemotePayload();
+  h.instance = await mountPlugin(h); await sleep(100);
+  const html = pane(h, true).innerHTML;
+  includes(html, "远端会话只读");
+  ok(/companion-set-mode[^>]*disabled/.test(html), "remote mode buttons disabled");
+  h.instance.dispose();
+});
+
+test("Wave4B-3 observations+nudge: backend observations fill layer 3 zero-dot; nudge needs a manual click (never L2)", async () => {
+  let srev = 3;
+  const supervision = {
+    mode: "stable",
+    symptom: { kind: "repeat_mistake", priority: 4, reason: "复犯", fingerprint: "fp", hitCount: 3, repeatEscalation: true, recommendedArmory: "armory:immune", evidenceIds: ["m1"] },
+    armoryNudge: { intent: "armory:immune", label: "#8 同类 Bug 永久免疫", reason: "同类问题复犯", milestoneKey: "repeat:fp" },
+    softHint: "慢一点", droppedCount: 0,
+  };
+  const observations = [
+    { kind: "repeat_mistake", fingerprint: "fp-repeat", hitCount: 3, firstSequence: 1, lastSequence: 9, evidenceIds: ["m1"], shownAtMs: 1, suppressedUntilMs: 0, status: "active" },
+    { kind: "scope_bloat", fingerprint: "fp-bloat", hitCount: 1, firstSequence: 2, lastSequence: 8, evidenceIds: [], shownAtMs: 0, suppressedUntilMs: 0, status: "active" },
+  ];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), observations };
+    if (a.endsWith(":analyze")) return {
+      ok: true,
+      analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "复犯答复正文", refs: [], decision_kind: "fix_gap", suggested_reply: "先按 #8 设计防复发", execution_intent: null, primary_action: { draft_prompt: "先按 #8 设计防复发" } },
+      revision: 3, sessionRevision: ++srev, rounds: 0, executionDraft: null, supervision,
+    };
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  const book = bubble(h).innerHTML;
+  includes(book, "repeat_mistake · 命中 3 次", "scope_bloat · 命中 1 次");
+  ok(!book.includes("第 3 层 · 监工观察（"), "layer 3 stays zero-dot with backend observations");
+  bubbleAction(h, "view-chat"); await sleep(40);
+  setBubbleInput(h, "为什么总复犯？"); bubbleAction(h, "bubble-ask"); await sleep(120);
+  const nudgeBtn = bubble(h).querySelector('[data-bubble-action="armory-nudge"]');
+  ok(nudgeBtn, "armory nudge bar rendered as one clickable line");
+  includes(bubble(h).innerHTML, "#8 同类 Bug 永久免疫");
+  eq(nudgeBtn.getAttribute("data-armory-intent"), "armory:immune");
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  eq(rpcCalls(h, "analyze").filter(p => p.intent === "armory:immune").length, 0, "nudge must not auto-fire");
+  w3bClick(h, nudgeBtn, "click armory nudge");
+  await sleep(120);
+  eq(rpcCalls(h, "analyze").length, analyzeBefore + 1, "nudge click sends exactly one analyze");
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "armory:immune");
+  eq(rpcCalls(h, "session:apply").filter(p => p.op === "claimL2Attempt").length, 0, "nudge never enters L2");
+  h.instance.dispose();
+});
+
+function wave4bL2Harness({ maxRounds, executionDraft }) {
+  return (async () => {
+    let seq = 10, roundsNow = 0, srev = 7;
+    const h = createHarness({ rpcHandler: async (a, p) => {
+      if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds } } };
+      if (a.endsWith("thread:state")) { await sleep(5); return { protocolVersion: 3, authGeneration: 4, sessionRevision: srev, generation: 0, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: roundsNow, muted: false, lastMessageAtMs: Date.now() }; }
+      if (a.endsWith(":analyze") && p.automatic) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管正文", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, executionDraft, supervision: null, revision: 3, sessionRevision: ++srev, rounds: roundsNow };
+      if (a.endsWith("session:apply")) {
+        const confirmed = p.op === "reportL2Attempt" && p.state === "confirmed";
+        if (confirmed) roundsNow = 1;
+        return { ok: true, sessionRevision: ++srev, pendingL2: { attemptId: p.attemptId, sourceSequence: p.sourceSequence, draftDigest: p.draftDigest, state: p.state ?? "claimed" }, rounds: confirmed ? 1 : maxRounds, grill: null };
+      }
+      return defaultRpc(a, p);
+    } });
+    const m = h.mountComposer();
+    m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+    const clicks = { send: 0, stop: 0 };
+    const stopBtn = h.document.createElement("button"); stopBtn.setAttribute("aria-label", "停止"); stopBtn.click = () => clicks.stop++; m.shell.appendChild(stopBtn);
+    const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+    h.instance = await mountPlugin(h);
+    return { h, m, clicks, bumpSeq: () => { seq = 11; } };
+  })();
+}
+
+test("Wave4B-3b L2 executionDraft lock: server draft mismatching the whitelist template hard-pauses (0 claim, 0 send)", async () => {
+  const { h, clicks } = await wave4bL2Harness({ maxRounds: 5, executionDraft: "模型自吐的野草稿绝不发送" });
+  for (let i = 0; i < 30 && rpcCalls(h, "analyze").filter(p => p.automatic).length === 0; i++) await sleep(100);
+  ok(rpcCalls(h, "analyze").some(p => p.automatic), "automatic analyze ran");
+  await sleep(1200);
+  includes(bubble(h).innerHTML, "服务端执行草稿不一致");
+  eq(rpcCalls(h, "session:apply").filter(p => p.op === "claimL2Attempt").length, 0, "mismatched executionDraft must never claim");
+  eq(clicks.send, 0, "mismatched executionDraft must never send");
+  h.instance.dispose();
+});
+
+test("Wave4B-3c L2 maxRounds=1: claimed attempt still sends once, report syncs rounds=1 immediately, second cycle blocked", { timeout: 30000 }, async () => {
+  const { h, m, clicks, bumpSeq } = await wave4bL2Harness({ maxRounds: 1, executionDraft: "请补齐刚才声明完成但尚未贴出的真实执行结果或测试输出。" });
+  for (let i = 0; i < 60 && clicks.send === 0; i++) await sleep(100);
+  eq(clicks.send, 1, "maxRounds=1 must send exactly once (claimed attempt must not zero-send)");
+  eq(m.calls.dispatch.length, 1, "exactly one composer fill");
+  await sleep(300);
+  eq(rpcCalls(h, "session:apply").filter(p => p.op === "reportL2Attempt" && p.state === "confirmed").length, 1, "one confirmed report");
+  bumpSeq();
+  click(h, "refresh"); await sleep(4000);
+  eq(clicks.send, 1, "no second send after rounds synced to 1");
+  eq(m.calls.dispatch.length, 1);
+  h.instance.dispose();
+});
+
+test("Wave4B-4 ghost Tiptap regain: keyup/MutationObserver re-show after DOM-only clear (0 RPC); empty Enter never hides ghost", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const { editorEl, shell } = m;
+  const observers = [];
+  class FakeMO {
+    constructor(cb) { this.cb = cb; this.el = null; this.opts = null; this.disconnected = false; observers.push(this); }
+    observe(el, opts) { this.el = el; this.opts = opts; }
+    disconnect() { this.disconnected = true; }
+    trigger() { this.cb([], this); }
+  }
+  h.window.MutationObserver = FakeMO;
+  const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document, window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+  eq(ctrl.show("删空后复现的预测词", { sequence: 21 }), true);
+  const ghostNow = () => h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghostNow());
+  // Printable key suspends; a DOM-only clear (no native input event, Tiptap style) + keyup re-shows.
+  editorEl.dispatch("keydown", { key: "a", target: editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  eq(ghostNow(), null, "printable suspends ghost");
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  editorEl.dispatch("keyup", { key: "Backspace", target: editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  ok(ghostNow(), "keyup after DOM-only clear re-shows ghost");
+  includes(ghostNow().textContent, "删空后复现的预测词");
+  // Suspend again, then MutationObserver-only regain.
+  editorEl.dispatch("keydown", { key: "b", target: editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  eq(ghostNow(), null);
+  const mo = observers.at(-1);
+  ok(mo, "MutationObserver created on editor bind");
+  eq(mo.el, editorEl, "observer watches the editor element");
+  deep(plain(mo.opts), { childList: true, characterData: true, subtree: true });
+  mo.trigger();
+  ok(ghostNow(), "MutationObserver regain re-shows ghost without any input event");
+  // Empty-composer Enter must not hide the ghost (no beginSending on empty).
+  editorEl.dispatch("keydown", { key: "Enter", target: editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  ok(ghostNow(), "Enter on empty composer keeps the ghost visible");
+  eq(rpcCalls(h, "analyze").length, analyzeBefore, "ghost regain fires zero RPC");
+  ctrl.dispose();
+  eq(mo.disconnected, true, "dispose disconnects the MutationObserver");
+  shell.remove();
+});
+
+// ---- Wave4B R2-reinforce (Astra xhigh R1 P1-01..05 + NOTE 6..9): red before the fix ----
+const W4B_R2_ALL_ON = { redline_conflict: true, scope_bloat: true, missing_verification: true, repeat_mistake: true, root_cause_bypass: true, jargon_or_vague: true, active_explore: true };
+
+test("Wave4B R2-reinforce R2-1: queued preference patches merge onto the latest card at dequeue and keep every custom field", async () => {
+  let rev = 2;
+  let prefs = { sensitivity: "normal", tabLength: "medium", enabledSymptoms: { ...W4B_R2_ALL_ON }, customKeep: "keep-me", anotherCustom: 42 };
+  let firstApply = true;
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith("strategy:get")) return { ok: true, revision: rev, mode: "stable", items: [], preferences: plain(prefs), ephemeral: false };
+    if (a.endsWith("strategy:apply")) {
+      if (firstApply) { firstApply = false; await sleep(90); }
+      if (p.baseRevision !== rev) return { ok: false, code: "REVISION_CONFLICT" };
+      if (p.op === "setPreferences") prefs = p.preferences;
+      rev++;
+      return { ok: true, revision: rev, mode: "stable", items: [], preferences: plain(prefs), ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  await sleep(80);
+  change(h, "Symptom-scope_bloat", "", false);
+  await sleep(12);
+  change(h, "TabLength", "long");
+  await sleep(400);
+  const applies = rpcCalls(h, "strategy:apply").filter(p => p.op === "setPreferences");
+  eq(applies.length, 2, "both queued preference writes land");
+  eq(applies[0].preferences.enabledSymptoms.scope_bloat, false);
+  eq(applies[0].preferences.tabLength, "medium");
+  eq(applies[1].preferences.tabLength, "long");
+  eq(applies[1].preferences.enabledSymptoms.scope_bloat, false, "second patch must merge onto the first result, not the stale snapshot");
+  eq(applies[1].preferences.customKeep, "keep-me", "custom preference fields survive queued patches");
+  eq(applies[1].preferences.anotherCustom, 42);
+  eq(applies[1].preferences.sensitivity, "normal");
+  h.instance.dispose();
+});
+
+test("Wave4B R2-reinforce R2-1b: first strategy:get failure retries at dequeue and keeps server high sensitivity", async () => {
+  let rev = 5, gets = 0;
+  let prefs = { sensitivity: "high", tabLength: "short", enabledSymptoms: { ...W4B_R2_ALL_ON }, customKeep: "server-custom" };
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith("strategy:get")) { gets++; if (gets === 1) return { ok: false, code: "COMPANION_UNAVAILABLE" }; return { ok: true, revision: rev, mode: "stable", items: [], preferences: plain(prefs), ephemeral: false }; }
+    if (a.endsWith("strategy:apply")) {
+      if (p.baseRevision !== rev) return { ok: false, code: "REVISION_CONFLICT" };
+      if (p.op === "setPreferences") prefs = p.preferences;
+      rev++;
+      return { ok: true, revision: rev, mode: "stable", items: [], preferences: plain(prefs), ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  await sleep(80);
+  change(h, "TabLength", "long");
+  await sleep(300);
+  const applies = rpcCalls(h, "strategy:apply").filter(p => p.op === "setPreferences");
+  eq(applies.length, 1);
+  eq(applies[0].preferences.sensitivity, "high", "retry must keep server high sensitivity, never narrowed defaults");
+  eq(applies[0].preferences.tabLength, "long");
+  eq(applies[0].preferences.customKeep, "server-custom");
+  eq(applies[0].baseRevision, 5);
+  h.instance.dispose();
+});
+
+test("Wave4B R2-reinforce R2-2: queued write revalidates protocol at dequeue and sends nothing after downgrade to v2", async () => {
+  let rev = 2, proto = 3;
+  const gate = deferred();
+  let gated = false;
+  let prefs = { sensitivity: "normal", tabLength: "medium", enabledSymptoms: { ...W4B_R2_ALL_ON }, customKeep: "keep" };
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), protocolVersion: proto };
+    if (a.endsWith("strategy:get")) return { ok: true, revision: rev, mode: "stable", items: [], preferences: plain(prefs), ephemeral: false };
+    if (a.endsWith("strategy:apply")) {
+      if (!gated) { gated = true; await gate.promise; }
+      if (p.baseRevision !== rev) return { ok: false, code: "REVISION_CONFLICT" };
+      if (p.op === "setPreferences") prefs = p.preferences;
+      rev++;
+      return { ok: true, revision: rev, mode: "stable", items: [], preferences: plain(prefs), ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  await sleep(80);
+  change(h, "Symptom-scope_bloat", "", false);
+  await sleep(12);
+  change(h, "TabLength", "long");
+  await sleep(30);
+  proto = 2;
+  click(h, "refresh");
+  await sleep(200);
+  gate.resolve();
+  await sleep(300);
+  const applies = rpcCalls(h, "strategy:apply").filter(p => p.op === "setPreferences");
+  eq(applies.length, 1, "second queued write must be blocked at dequeue after protocol downgrade");
+  eq(applies[0].preferences.tabLength, "medium");
+  h.instance.dispose();
+});
+
+test("Wave4B R2-reinforce R2-3: project switch re-renders focused strategy controls and stale controls cannot write the new project", async () => {
+  const server = {
+    "t1": { rev: 2, prefs: { sensitivity: "normal", tabLength: "medium", enabledSymptoms: { ...W4B_R2_ALL_ON }, customFor: "A" } },
+    "t-other": { rev: 7, prefs: { sensitivity: "low", tabLength: "short", enabledSymptoms: { ...W4B_R2_ALL_ON }, customFor: "B" } },
+  };
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith("strategy:get")) { const s = server[p.threadId] || server["t1"]; return { ok: true, revision: s.rev, mode: "stable", items: [], preferences: plain(s.prefs), ephemeral: false }; }
+    if (a.endsWith("strategy:apply")) {
+      const s = server[p.threadId] || server["t1"];
+      if (p.baseRevision !== s.rev) return { ok: false, code: "REVISION_CONFLICT" };
+      if (p.op === "setPreferences") s.prefs = p.preferences;
+      s.rev++;
+      return { ok: true, revision: s.rev, mode: "stable", items: [], preferences: plain(s.prefs), ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  await sleep(80);
+  let el = pane(h, true);
+  let boxA = el.querySelector('[name="companionSymptom-scope_bloat"]');
+  for (let i = 0; i < 30 && !boxA; i++) { await sleep(100); el = pane(h, true); boxA = el.querySelector('[name="companionSymptom-scope_bloat"]'); }
+  ok(boxA, "project A symptom control rendered");
+  const tokA = boxA.getAttribute("data-strategy-scope");
+  ok(tokA, "strategy controls carry a bound scope token");
+  ok(/name="companionSensitivity"[^>]*data-strategy-scope="[^"]+"/.test(el.innerHTML), "sensitivity select carries the bound scope token");
+  boxA.focus();
+  local(h, "t-other");
+  await sleep(200);
+  const boxB = el.querySelector('[name="companionSymptom-scope_bloat"]');
+  ok(boxB, "project B symptom control rendered");
+  ok(boxB !== boxA, "project switch must fully re-render settings even while a strategy control is focused");
+  const tokB = boxB.getAttribute("data-strategy-scope");
+  ok(tokB && tokB !== tokA, "re-rendered control binds the new project scope");
+  const before = rpcCalls(h, "strategy:apply").length;
+  boxA.checked = false;
+  eq(h.actions.change({ target: boxA }), true);
+  await sleep(150);
+  eq(rpcCalls(h, "strategy:apply").length, before, "stale project A control must never write project B");
+  boxB.checked = false;
+  h.actions.change({ target: boxB });
+  await sleep(200);
+  const applies = rpcCalls(h, "strategy:apply").filter(p => p.op === "setPreferences");
+  eq(applies.length, 1, "bound project B control still writes exactly once");
+  eq(applies[0].threadId, "t-other");
+  eq(applies[0].preferences.sensitivity, "low");
+  eq(applies[0].preferences.enabledSymptoms.scope_bloat, false);
+  eq(applies[0].preferences.customFor, "B");
+  h.instance.dispose();
+});
+
+test("Wave4B R2-reinforce R2-4: remote bubble mode capsule is disabled and the toggle sends no strategy write", async () => {
+  const h = createHarness({ context: { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" } });
+  h.hooks.readRemoteProjection = () => fakeRemotePayload();
+  h.instance = await mountPlugin(h);
+  await sleep(100);
+  h.mountComposer();
+  openBubble(h);
+  await sleep(80);
+  const btn = bubble(h).querySelector('[data-bubble-action="strategy-mode-toggle"]');
+  ok(btn, "remote bubble renders the project mode capsule");
+  ok(btn.disabled === true || /strategy-mode-toggle[^>]*disabled/.test(bubble(h).innerHTML), "remote mode capsule must be disabled");
+  const before = rpcCalls(h, "strategy:apply").length;
+  bubble(h).dispatch("click", { target: btn });
+  await sleep(150);
+  eq(rpcCalls(h, "strategy:apply").length, before, "remote toggle must send zero strategy writes");
+  includes(bubble(h).innerHTML, "远端会话只读");
+  h.instance.dispose();
+});
+
+test("Wave4B R2-reinforce R2-5: L2 strict executionDraft double-lock rejects null/empty/object/mismatch with zero claim/fill/send", { timeout: 30000 }, async () => {
+  const h0 = await mounted(), hooks = h0.hooks, m0 = h0.mountComposer();
+  let seq = 0;
+  const pending = new Map();
+  const ctrl = hooks.createAutopilotController({ permit: unitPermit, document: h0.document, countdownSecs: 1,
+    later: (fn) => { const id = ++seq; pending.set(id, fn); return id; }, cancelTimer: (id) => pending.delete(id),
+    fillOptions: () => ({ document: h0.document, editorElement: m0.editorEl }), safeSend: async () => ({ sent: true, filled: true }) });
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
+  for (const bad of [null, "", {}, undefined, "失配的服务端草稿"]) {
+    const r = ctrl.evaluateAndSchedule({ ...base, executionDraft: bad });
+    eq(r.scheduled, false, "autopilot must reject executionDraft " + JSON.stringify(bad));
+    includes(ctrl.getState().pausedReason, "服务端执行草稿不一致");
+  }
+  eq(ctrl.evaluateAndSchedule({ ...base, executionDraft: FILL_TEMPLATE }).scheduled, true, "exact server draft schedules");
+  ctrl.dispose();
+  m0.shell.remove();
+  const { permit, input, controls } = await r4Session();
+  await controls.maybeAutoSupervise();
+  eq(permit.valid({ ...input(), executionDraft: FILL_TEMPLATE }), true, "permit accepts the exact server draft");
+  for (const bad of [null, "", {}, "失配文本", undefined]) {
+    eq(permit.valid({ ...input(), executionDraft: bad }), false, "permit must reject executionDraft " + JSON.stringify(bad));
+  }
+  await assert.rejects(permit.claim({ ...input(), executionDraft: null }, () => true), /stale_candidate/);
+  for (const bad of [{}, ""]) {
+    const { h, m, clicks } = await wave4bL2Harness({ maxRounds: 5, executionDraft: bad });
+    for (let i = 0; i < 30 && rpcCalls(h, "analyze").filter(p => p.automatic).length === 0; i++) await sleep(100);
+    ok(rpcCalls(h, "analyze").some(p => p.automatic), "automatic analyze ran for bad draft case");
+    await sleep(1200);
+    includes(bubble(h).innerHTML, "服务端执行草稿不一致");
+    eq(rpcCalls(h, "session:apply").filter(p => p.op === "claimL2Attempt").length, 0, "bad executionDraft must never claim");
+    eq(clicks.send, 0, "bad executionDraft must never send");
+    eq(m.calls.dispatch.length, 0, "bad executionDraft must never fill the composer");
+    h.instance.dispose();
+  }
+});
+
+test("Wave4B R2-reinforce R2-6: late reportL2Attempt response never rolls sessionRevision back or overwrites newer pendingL2", async () => {
+  const gate = deferred();
+  const { permit, input, controls, client } = await r4Session({ intercept(a, p, rpc) {
+    if (a.endsWith("session:apply") && p.op === "reportL2Attempt") return gate.promise.then(() => ({ ok: true, sessionRevision: 10, rounds: 1, pendingL2: { attemptId: p.attemptId, state: "confirmed" } }));
+    return rpc(a, p);
+  } });
+  const state = client.state;
+  await controls.maybeAutoSupervise();
+  const attempt = await permit.claim({ ...input(), executionDraft: FILL_TEMPLATE }, () => true);
+  const reporting = permit.report(attempt, true);
+  await flushRpc();
+  const newer = { attemptId: "newer-attempt", state: "claimed", sourceSequence: 9 };
+  state.threadState = { ...state.threadState, sessionRevision: 11, rounds: 5, pendingL2: newer };
+  gate.resolve();
+  await reporting;
+  eq(state.threadState.sessionRevision, 11, "late report must not roll sessionRevision back");
+  eq(state.threadState.rounds, 5, "late report must not roll rounds back");
+  deep(plain(state.threadState.pendingL2), newer, "late report must not overwrite the newer pendingL2");
+});
+
+test("Wave4B R2-reinforce R2-7: null armoryNudge never synthesizes a frontend nudge from repeatEscalation", async () => {
+  let srev = 3;
+  const supervision = {
+    mode: "stable",
+    symptom: { kind: "repeat_mistake", priority: 4, reason: "复犯", fingerprint: "fp", hitCount: 3, repeatEscalation: true, recommendedArmory: "armory:immune", evidenceIds: ["m1"] },
+    armoryNudge: null, softHint: "慢一点", droppedCount: 0, repeatEscalation: true,
+  };
+  const h = await mounted((a, p) => a.endsWith(":analyze")
+    ? { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "复犯正文", refs: [], decision_kind: "fix_gap", suggested_reply: "先设计防复发", execution_intent: null, primary_action: { draft_prompt: "先设计防复发" } }, revision: 3, sessionRevision: ++srev, rounds: 0, executionDraft: null, supervision }
+    : defaultRpc(a, p));
+  h.mountComposer();
+  openBubble(h);
+  await sleep(60);
+  setBubbleInput(h, "为什么总复犯？");
+  bubbleAction(h, "bubble-ask");
+  await sleep(150);
+  const nudgeBtn = bubble(h).querySelector('[data-bubble-action="armory-nudge"]');
+  const nudgeHtml = bubble(h).innerHTML;
+  h.instance.dispose();
+  eq(nudgeBtn, null, "backend-cooled nudge must stay absent");
+  excludes(nudgeHtml, 'data-bubble-action="armory-nudge"');
+});
+
+test("Wave4B R2-reinforce R2-8: empty strategy card export prompts empty and never falls back to brief:get", async () => {
+  const h = await mounted();
+  await sleep(80);
+  const beforeBrief = rpcCalls(h, "brief:get").length;
+  const beforeApply = rpcCalls(h, "strategy:apply").length;
+  h.copied.length = 0;
+  h.toasts.length = 0;
+  click(h, "export-strategy");
+  await sleep(200);
+  ok(h.toasts.some(t => t.includes("项目战略卡为空，暂无需导出")), "empty card export must prompt 项目战略卡为空，暂无需导出");
+  eq(rpcCalls(h, "brief:get").length, beforeBrief, "empty card export must not call legacy brief:get");
+  eq(rpcCalls(h, "strategy:apply").length, beforeApply, "empty card export must not call packHandoff");
+  eq(h.copied.length, 0, "empty card export copies nothing");
+  h.instance.dispose();
+});
+
+test("Wave4B R2-reinforce R2-9: armory menu buttons > 0 when open and === 0 after Esc while the bubble stays open", async () => {
+  const h = await mounted();
+  h.mountComposer();
+  openBubble(h);
+  await sleep(60);
+  bubbleAction(h, "open-armory");
+  await sleep(40);
+  const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
+  ok(menuBtns().length > 0, "open armory menu renders menu buttons");
+  eq(menuBtns().length, 7);
+  const inp = bubbleInput(h);
+  ok(inp, "bubble input present before Esc");
+  bubble(h).dispatch("keydown", { target: inp, key: "Escape", isComposing: false, preventDefault() {} });
+  await sleep(40);
+  eq(menuBtns().length, 0, "Esc removes every armory menu button");
+  ok(bubbleInput(h), "bubble input still present after Esc");
+  ok(bubble(h).innerHTML.includes("t3-comp-bubble"), "bubble itself stays open after Esc");
   h.instance.dispose();
 });

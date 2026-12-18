@@ -8,7 +8,7 @@ import {
 import { buildRemoteProjectionPayload, type createRemoteProjectionReader } from "./remote-projection";
 import { resolveSession } from "./scope";
 import { narrowChatHistory, type CompanionChatTurn } from "./chat-history";
-import { isProtocolV3, narrowSessionMeta, narrowStrategyCard, scopeSignatureOf, stableStringify, type CompanionSessionMeta, type CompanionStrategyCard } from "./protocol-v3";
+import { isProtocolV3, narrowExecutionDraft, narrowSessionMeta, narrowStrategyCard, narrowSupervisionOutcome, scopeSignatureOf, stableStringify, type CompanionSessionMeta, type CompanionStrategyCard, type CompanionSupervisionOutcome } from "./protocol-v3";
 
 export { scopeSignatureOf } from "./protocol-v3";
 
@@ -20,24 +20,17 @@ export type SettingsUpdate = SettingsPatch | ((current: CompanionSettings) => Se
 export interface CompanionViewState {
   settings: CompanionSettings | null; models: CompanionModelPreset[]; route: CompanionRoute | null;
   status: CompanionStatus | null; threadState: CompanionThreadState | null; lastFinal: CompanionFinal | null;
-  claims: CompanionClaim[]; ledgerRevision: number;
-  redactionStats: { messages: number; blocked: number } | null;
-  evidencePreview: { refId: string; messages: CompanionMessage[]; truncated: boolean } | null;
-  rewriteText: string; forgetTerm: string; redactionTestText: string;
-  redactionOutcome: CompanionRedactionOutcome | null; probeResult: CompanionProbeResult | null;
-  busyOp: string | null; errorText: string; scopeHint: string;
-  rulePrefix: string; ruleAction: string; savingRule: boolean; refreshingRoute: boolean;
-  brief: CompanionBrief | null; briefMarkdown: string;
-  advisorStatus: CompanionAdvisorStatus | null; lastAdvice: CompanionAdvisorAdvice | null;
+  claims: CompanionClaim[]; ledgerRevision: number; redactionStats: { messages: number; blocked: number } | null; evidencePreview: { refId: string; messages: CompanionMessage[]; truncated: boolean } | null;
+  rewriteText: string; forgetTerm: string; redactionTestText: string; redactionOutcome: CompanionRedactionOutcome | null; probeResult: CompanionProbeResult | null;
+  busyOp: string | null; errorText: string; scopeHint: string; rulePrefix: string; ruleAction: string; savingRule: boolean; refreshingRoute: boolean;
+  brief: CompanionBrief | null; briefMarkdown: string; advisorStatus: CompanionAdvisorStatus | null; lastAdvice: CompanionAdvisorAdvice | null;
   briefRuleText: string; chatTurns: CompanionChatTurn[]; projectChatTurns: CompanionChatTurn[]; projectChatLoaded: boolean;
-  statusProtocolVersion: number; threadProtocolVersion: number; strategyCard: CompanionStrategyCard | null; sessionMeta: CompanionSessionMeta | null;
+  statusProtocolVersion: number; threadProtocolVersion: number; strategyCard: CompanionStrategyCard | null; sessionMeta: CompanionSessionMeta | null; lastSupervision: CompanionSupervisionOutcome | null; lastExecutionDraft: string | null;
 }
 
 export function rec(v: unknown): Record<string, unknown> { return isRecord(v) ? v : {}; }
 export function strVal(v: unknown): string { return typeof v === "string" ? v.trim() : ""; }
-export function codedError(code: string, message: string): Error & { code?: string } {
-  return Object.assign(new Error(message || code), { code });
-}
+export function codedError(code: string, message: string): Error & { code?: string } { return Object.assign(new Error(message || code), { code }); }
 export function staleError(): Error & { code?: string } { return codedError("STALE_SCOPE", "stale_scope"); }
 
 const UNSCOPED_ACTIONS: ReadonlySet<string> = new Set(["companion:status", "companion:models:list", "companion:config:get", "companion:config:set", "companion:redaction:test", "companion:advisor:status"]);
@@ -52,16 +45,18 @@ export interface CompanionClientHooks {
 }
 
 export type LoadedScope = Readonly<{ atEpoch: number; remote: boolean; sig: string }>;
+export type CompanionLivePatch = (payload: Record<string, unknown>) => Record<string, unknown> | Promise<Record<string, unknown>>;
+export type StrategyPreferencesPatch = (latest: Record<string, unknown>) => Record<string, unknown>;
+function isPrefsPatch(v: Record<string, unknown> | StrategyPreferencesPatch): v is StrategyPreferencesPatch { return typeof v === "function"; }
 export type GrillApplyInput = { readonly op: string; readonly grillRevision?: number; readonly projectBaseRevision?: number; readonly reframe?: unknown; readonly question?: unknown; readonly decision?: unknown; readonly spec?: unknown; readonly value?: string; readonly questionId?: string; readonly choiceId?: string; readonly label?: string; readonly customText?: string; readonly approvalId?: string; readonly approvedSpecDigest?: string };
 export type StrategyApplyInput =
-  | { readonly op: "add"; readonly item: { readonly kind: string; readonly text: string; readonly id?: string } }
-  | { readonly op: "update"; readonly item: { readonly id: string; readonly kind?: string; readonly text?: string } }
+  | { readonly op: "add"; readonly item: { readonly kind: string; readonly text: string; readonly id?: string } } | { readonly op: "update"; readonly item: { readonly id: string; readonly kind?: string; readonly text?: string } }
   | { readonly op: "remove"; readonly id: string } | { readonly op: "setMode"; readonly mode: "stable" | "active" }
-  | { readonly op: "setPreferences"; readonly preferences: Record<string, unknown> } | { readonly op: "packHandoff"; readonly ids: readonly string[] };
+  | { readonly op: "setPreferences"; readonly preferences: Record<string, unknown> | ((latest: Record<string, unknown>) => Record<string, unknown>) } | { readonly op: "packHandoff"; readonly ids: readonly string[] };
 export interface CompanionClient {
   readonly state: CompanionViewState;
   loadedScope(): LoadedScope | null; scopeNow(): CompanionScopeResult; currentScopeInput(): CompanionScopeInput;
-  callRpc(action: CompanionAction, extra?: Record<string, unknown>, opts?: { scoped?: boolean; op?: string; target?: LoadedScope; liveBase?: boolean }): Promise<Record<string, unknown>>;
+  callRpc(action: CompanionAction, extra?: Record<string, unknown>, opts?: { scoped?: boolean; op?: string; target?: LoadedScope; liveBase?: boolean; livePatch?: CompanionLivePatch }): Promise<Record<string, unknown>>;
   ensureRemoteProjection(): Promise<EnsureRemoteProjectionResult>;
   cancelScope(payload: Record<string, string> | null): void; stopScope(payload: Record<string, string> | null): void;
   bumpCancelGeneration(): void; briefWriteSeq(): number; bumpEpoch(): void; clearInflight(): void; epoch(): number;
@@ -72,23 +67,20 @@ export interface CompanionClient {
   applyGrill(input: GrillApplyInput): Promise<Record<string, unknown>>; applyStrategy(input: StrategyApplyInput): Promise<Record<string, unknown>>;
 }
 
+const V3_WRITE_ACTIONS: ReadonlySet<string> = new Set(["companion:strategy:apply", "companion:session:apply", "companion:grill:apply"]);
+const STRATEGY_MUTATING_OPS: ReadonlySet<string> = new Set(["add", "update", "remove", "setMode", "setPreferences"]);
 const WRITE_ACTIONS: ReadonlySet<string> = new Set([
-  "companion:ledger:confirm", "companion:ledger:forget", "companion:config:set",
-  "companion:supervise:start", "companion:supervise:stop", "companion:analyze", "companion:rewrite",
-  "companion:thread:reportRemoteProjection", "companion:advisor:run", "companion:chat:clear",
-  "companion:strategy:apply", "companion:session:apply", "companion:grill:apply",
+  "companion:ledger:confirm", "companion:ledger:forget", "companion:config:set", "companion:supervise:start", "companion:supervise:stop",
+  "companion:analyze", "companion:rewrite", "companion:thread:reportRemoteProjection", "companion:advisor:run", "companion:chat:clear", ...V3_WRITE_ACTIONS,
 ]);
 const CANCELLABLE_WRITES: ReadonlySet<string> = new Set(["companion:analyze", "companion:rewrite", "companion:advisor:run"]);
 const BRIEF_WRITE_ACTIONS: ReadonlySet<string> = new Set(["companion:strategy:apply", "companion:advisor:run", "companion:ledger:confirm", "companion:ledger:forget"]);
 
 export function createCompanionViewState(): CompanionViewState {
   return {
-    settings: null, models: [], route: null, status: null, threadState: null, lastFinal: null,
-    claims: [], ledgerRevision: 0, redactionStats: null, evidencePreview: null,
-    rewriteText: "", forgetTerm: "", redactionTestText: "", redactionOutcome: null, probeResult: null,
-    busyOp: null, errorText: "", scopeHint: "", rulePrefix: "", ruleAction: "Mask", savingRule: false, refreshingRoute: false,
-    brief: null, briefMarkdown: "", advisorStatus: null, lastAdvice: null, briefRuleText: "", chatTurns: [], projectChatTurns: [], projectChatLoaded: false,
-    statusProtocolVersion: 0, threadProtocolVersion: 0, strategyCard: null, sessionMeta: null,
+    settings: null, models: [], route: null, status: null, threadState: null, lastFinal: null, claims: [], ledgerRevision: 0, redactionStats: null, evidencePreview: null, rewriteText: "", forgetTerm: "",
+    redactionTestText: "", redactionOutcome: null, probeResult: null, busyOp: null, errorText: "", scopeHint: "", rulePrefix: "", ruleAction: "Mask", savingRule: false, refreshingRoute: false, brief: null, briefMarkdown: "",
+    advisorStatus: null, lastAdvice: null, briefRuleText: "", chatTurns: [], projectChatTurns: [], projectChatLoaded: false, statusProtocolVersion: 0, threadProtocolVersion: 0, strategyCard: null, sessionMeta: null, lastSupervision: null, lastExecutionDraft: null,
   };
 }
 
@@ -118,13 +110,11 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   const bumpCancelGeneration = (): void => { const built = scopeNow(); if (built.ok) bumpCancelGen(scopeSignatureOf(built.scope)); };
   const cancelScope = (payload: Record<string, string> | null): void => {
     if (!payload) return;
-    bumpCancelGen(scopeSignatureOf(payload));
-    void rawRequest("companion:cancel", { ...payload }).catch(() => undefined);
+    bumpCancelGen(scopeSignatureOf(payload)); void rawRequest("companion:cancel", { ...payload }).catch(() => undefined);
   };
   let pendingStop: Promise<unknown> | undefined;
   const stopScope = (payload: Record<string, string> | null): void => {
-    if (payload) pendingStop = enqueueWrite(`companion:session|${scopeSignatureOf(payload)}`,
-      () => rawRequest("companion:supervise:stop", { ...payload })).catch(() => undefined);
+    if (payload) pendingStop = enqueueWrite(`companion:session|${scopeSignatureOf(payload)}`, () => rawRequest("companion:supervise:stop", { ...payload })).catch(() => undefined);
   };
   // Session mutations share one FIFO per scope. Reads dedupe by payload signature.
   const writeTails = new Map<string, Promise<void>>();
@@ -177,6 +167,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     state.sessionMeta = meta;
     state.ledgerRevision = Math.max(state.ledgerRevision, revision);
     state.threadState = { ...ts, ...meta, revision };
+    if (action === "companion:analyze" || action === "companion:rewrite") { state.lastSupervision = narrowSupervisionOutcome(res["supervision"]); state.lastExecutionDraft = narrowExecutionDraft(res); }
   };
 
   const ensureRemoteProjection = async (resolved = session()): Promise<EnsureRemoteProjectionResult> => {
@@ -209,10 +200,10 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       if (target && (epoch !== target.atEpoch || built.remote !== target.remote || scopeSignatureOf(built.scope) !== target.sig)) return Promise.reject(staleError());
       payload = sanitizeCompanionPayload({ ...built.scope, ...extra }, built.remote);
     }
-    return send(action, payload, scoped || action === "companion:probe", opts);
+    return send(action, payload, scoped || action === "companion:probe", { target: opts.target, liveBase: opts.liveBase, livePatch: opts.livePatch });
   };
 
-  const send = (action: CompanionAction, payload: Record<string, unknown>, scoped: boolean, { rearmGen, liveBase }: { rearmGen?: number; liveBase?: boolean } = {}) => {
+  const send = (action: CompanionAction, payload: Record<string, unknown>, scoped: boolean, { rearmGen, liveBase, target, livePatch }: { rearmGen?: number; liveBase?: boolean; target?: LoadedScope; livePatch?: CompanionLivePatch } = {}) => {
     const atEpoch = epoch, scopeSig = scoped ? scopeSignatureOf(payload) : "global";
     const isSupervise = action === "companion:supervise:start" || action === "companion:supervise:stop";
     // Only explicit toggles change intent. Record them synchronously, before the FIFO.
@@ -225,18 +216,30 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     if (isBriefWrite) { briefGeneration += 1; briefWriteSeq += 1; }
     if (isChatWrite) { chatGeneration++; if (trackChatWrite) chatWritesInflight++; }
     const atCancelGen = isCancellable ? cancelGenOf(scopeSig) : 0;
+    const revalidateV3 = (): void => {
+      if (!V3_WRITE_ACTIONS.has(action)) return;
+      if (!(action === "companion:session:apply" && payload["op"] === "reportL2Attempt") && !negotiated()) throw codedError("PROTOCOL_RETIRED", "protocol_v3_required");
+      const cur = scopeNow(); if (!cur.ok) throw staleError();
+      const sig = scopeSignatureOf(cur.scope), op = payload["op"];
+      if (sig !== scopeSig || (target && (epoch !== target.atEpoch || cur.remote !== target.remote || sig !== target.sig))) throw staleError();
+      if (action === "companion:strategy:apply" && cur.remote && typeof op === "string" && STRATEGY_MUTATING_OPS.has(op)) throw codedError("REMOTE_READONLY", "remote_readonly");
+    };
     const exec = async (): Promise<Record<string, unknown>> => {
       let result: Record<string, unknown>;
       try {
         if (hooks.isDisposed() || (scoped && epoch !== atEpoch) || (rearmGen !== undefined && rearmGen !== superviseIntentGen)) throw staleError();
         if (isCancellable && cancelGenOf(scopeSig) !== atCancelGen) throw codedError("CANCELLED", "cancelled");
+        revalidateV3();
         if (action === "companion:ledger:confirm") payload["baseRevision"] = state.ledgerRevision;
         if (liveBase && action === "companion:session:apply") {
           if (!state.threadState) throw staleError();
           if (payload["op"] === "claimL2Attempt" && payload["authGeneration"] !== state.threadState.authGeneration) throw codedError("INVALID_PARAMS", "stale_candidate");
           payload["baseRevision"] = state.threadState.sessionRevision;
-        } else if (liveBase && action === "companion:strategy:apply" && state.strategyCard) {
-          payload["baseRevision"] = state.strategyCard.revision;
+        } else if (liveBase && action === "companion:strategy:apply" && state.strategyCard) payload["baseRevision"] = state.strategyCard.revision;
+        if (livePatch) {
+          payload = await livePatch(payload);
+          if (hooks.isDisposed() || (scoped && epoch !== atEpoch) || (rearmGen !== undefined && rearmGen !== superviseIntentGen)) throw staleError();
+          revalidateV3();
         }
         result = await rawRequest(action, payload);
       } finally {
@@ -303,29 +306,25 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
 
   const loadModelsAndStatus = async (): Promise<void> => {
     await Promise.all([refreshStatus(), callRpc("companion:models:list").then(res => {
-      if (hooks.isDisposed()) return;
-      state.models = narrowModelPresets(res); renderAll();
+      if (!hooks.isDisposed()) { state.models = narrowModelPresets(res); renderAll(); }
     }).catch(hooks.fail)]);
   };
   const loadAdvisorStatus = async (): Promise<void> => {
-    try {
-      const res = await callRpc("companion:advisor:status", {}, { scoped: false, op: "advisor-status" });
-      if (hooks.isDisposed()) return;
-      state.advisorStatus = narrowAdvisorStatus(res); renderAll();
-    } catch { state.advisorStatus = null; }
+    try { const res = await callRpc("companion:advisor:status", {}, { scoped: false, op: "advisor-status" }); if (!hooks.isDisposed()) { state.advisorStatus = narrowAdvisorStatus(res); renderAll(); } }
+    catch { state.advisorStatus = null; }
   };
-
   const loadStrategy = async (): Promise<void> => {
-    try {
-      const res = await callRpc("companion:strategy:get", {}, { op: "strategy-get" });
-      if (!hooks.isDisposed()) { syncCard(res); renderAll(); }
-    } catch (e) { if (!hooks.isDisposed()) hooks.fail(e); }
+    try { const res = await callRpc("companion:strategy:get", {}, { op: "strategy-get" }); if (!hooks.isDisposed()) { syncCard(res); renderAll(); } }
+    catch (e) { if (!hooks.isDisposed()) hooks.fail(e); }
   };
-
+  const reloadStrategyIfLive = async (target: LoadedScope): Promise<void> => {
+    const cur = scopeNow(); if (epoch === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig) await loadStrategy();
+  };
   const changeSetting = async (action: "companion:strategy:apply" | "companion:session:apply", extra: Record<string, unknown>): Promise<void> => {
-    const target = loadedScope;
-    if (!target || !negotiated() || !state.threadState || pendingSettings || settingChange) return;
-    const strategy = action === "companion:strategy:apply";
+    const target = loadedScope, strategy = action === "companion:strategy:apply";
+    if (!target || !negotiated()) return;
+    if (strategy && target.remote) throw codedError("REMOTE_READONLY", "remote_readonly");
+    if (!state.threadState || pendingSettings || settingChange) return;
     settingChange = true; renderAll();
     try {
       if (strategy && !state.strategyCard) await loadStrategy();
@@ -333,10 +332,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       if (baseRevision === undefined) throw staleError();
       await callRpc(action, { ...extra, baseRevision }, { target, liveBase: !strategy });
     } catch (error) {
-      if (strategy && companionErrorCode(error) === "REVISION_CONFLICT") {
-        const cur = scopeNow();
-        if (epoch === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig) await loadStrategy();
-      }
+      if (strategy && companionErrorCode(error) === "REVISION_CONFLICT") await reloadStrategyIfLive(target);
       throw error;
     } finally { settingChange = false; if (!hooks.isDisposed()) renderAll(); }
   };
@@ -346,10 +342,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   const applyGrill = async (input: GrillApplyInput): Promise<Record<string, unknown>> => {
     if (!negotiated()) throw codedError("PROTOCOL_RETIRED", "protocol_v3_required");
     const target = loadedScope, payload: Record<string, unknown> = { op: input.op };
-    const keys: ReadonlyArray<Exclude<keyof GrillApplyInput, "op">> = [
-      "grillRevision", "projectBaseRevision", "reframe", "question", "decision", "spec",
-      "value", "questionId", "choiceId", "label", "customText", "approvalId", "approvedSpecDigest",
-    ];
+    const keys: ReadonlyArray<Exclude<keyof GrillApplyInput, "op">> = ["grillRevision", "projectBaseRevision", "reframe", "question", "decision", "spec", "value", "questionId", "choiceId", "label", "customText", "approvalId", "approvedSpecDigest"];
     for (const k of keys) if (input[k] !== undefined) payload[k] = input[k];
     const liveRev = state.threadState?.sessionRevision ?? state.sessionMeta?.sessionRevision;
     if (payload["baseRevision"] === undefined && typeof liveRev === "number") payload["baseRevision"] = liveRev;
@@ -365,26 +358,28 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   };
   const applyStrategy = async (input: StrategyApplyInput): Promise<Record<string, unknown>> => {
     if (!negotiated()) throw codedError("PROTOCOL_RETIRED", "protocol_v3_required");
-    const target = loadedScope;
-    if (!target) throw staleError();
+    const target = loadedScope; if (!target) throw staleError();
+    if (target.remote && input.op !== "packHandoff") throw codedError("REMOTE_READONLY", "remote_readonly");
+    const patchFn = input.op === "setPreferences" && isPrefsPatch(input.preferences) ? input.preferences : null;
     if (!state.strategyCard) await loadStrategy();
     const card = state.strategyCard;
-    if (!card || (input.op === "remove" && !card.items.some((item) => item.id === input.id))) throw staleError();
-    const payload: Record<string, unknown> = { op: input.op, baseRevision: card.revision };
+    if (!patchFn && (!card || (input.op === "remove" && !card.items.some((item) => item.id === input.id)))) throw staleError();
+    const payload: Record<string, unknown> = { op: input.op, baseRevision: card?.revision ?? 0 };
     if (input.op === "add" || input.op === "update") payload["item"] = input.item;
     else if (input.op === "remove") payload["id"] = input.id;
     else if (input.op === "setMode") payload["mode"] = input.mode;
-    else if (input.op === "setPreferences") payload["preferences"] = input.preferences;
+    else if (input.op === "setPreferences") payload["preferences"] = patchFn ? {} : input.preferences;
     else if (input.op === "packHandoff") payload["ids"] = [...input.ids];
-    try {
-      return await callRpc("companion:strategy:apply", payload, { op: "strategy-apply", target, liveBase: true });
-    } catch (error) {
-      if (companionErrorCode(error) === "REVISION_CONFLICT") {
-        const cur = scopeNow();
-        if (epoch === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig) await loadStrategy();
-      }
-      throw error;
-    }
+    const livePatch: CompanionLivePatch | undefined = patchFn ? async (next) => {
+      if (!state.strategyCard) await loadStrategy();
+      if (hooks.isDisposed() || epoch !== target.atEpoch) throw staleError();
+      const latest = state.strategyCard;
+      if (!latest) throw codedError("COMPANION_UNAVAILABLE", "strategy_unavailable");
+      next["baseRevision"] = latest.revision; next["preferences"] = patchFn({ ...latest.preferences });
+      return next;
+    } : undefined;
+    try { return await callRpc("companion:strategy:apply", payload, { op: "strategy-apply", target, liveBase: true, ...(livePatch ? { livePatch } : {}) }); }
+    catch (error) { if (companionErrorCode(error) === "REVISION_CONFLICT") await reloadStrategyIfLive(target); throw error; }
   };
   const loadThread = async (): Promise<void> => {
     if (hooks.isDisposed()) return;

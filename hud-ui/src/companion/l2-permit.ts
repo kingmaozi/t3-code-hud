@@ -1,5 +1,6 @@
 import type { AutopilotEvalInput } from "./autopilot";
 import { codedError, rec, type CompanionClient } from "./companion-client";
+import { narrowSessionMeta } from "./protocol-v3";
 import { isLiveTarget } from "./scope";
 
 export function executionTemplate(intent: unknown): string | null {
@@ -18,15 +19,18 @@ export function createL2Permit(client: CompanionClient, visible: () => boolean) 
     return generation === undefined || generation < 0 || generation !== input.authGeneration;
   };
   const valid = (input: AutopilotEvalInput, attemptId?: string): boolean => {
-    const ts = state.threadState, target = client.loadedScope();
+    const ts = state.threadState, target = client.loadedScope(), settings = state.settings;
     if (!client.isProtocolV3() || input.schemaVersion !== 3 || state.lastFinal?.schema_version !== 3
         || state.lastFinal.execution_intent !== input.executionIntent || !visible() || !target || target.remote
         || !isLiveTarget(client, target) || !ts || !ts.supervising || ts.muted || client.isConfigSaving()
-        || !state.settings?.supervision.l2AutoSendExperimental || ts.rounds >= state.settings.supervision.maxRounds
+        || !settings?.supervision.l2AutoSendExperimental
         || !ts.sync || ts.sync.sequence <= 0 || ts.sync.sequence !== input.sourceSequence
         || ts.sync.state === "running" || ts.sync.state === "waiting_user" || authorizationChanged(input)) return false;
+    const template = executionTemplate(input.executionIntent);
+    if (!template || typeof input.executionDraft !== "string" || !input.executionDraft || input.executionDraft !== template) return false;
     const pending = rec(ts.pendingL2);
     if (!attemptId) {
+      if (ts.rounds >= settings.supervision.maxRounds) return false;
       return ts.pendingL2 === null
         || (pending["state"] === "confirmed"
             && typeof pending["sourceSequence"] === "number"
@@ -61,7 +65,14 @@ export function createL2Permit(client: CompanionClient, visible: () => boolean) 
     const result = await client.callRpc("companion:session:apply", {
       op: "reportL2Attempt", baseRevision, attemptId, state: sent ? "confirmed" : "sent_unknown",
     }, { target, liveBase: true });
-    if (typeof result["sessionRevision"] !== "number" || result["sessionRevision"] <= baseRevision) throw new Error("invalid_report");
+    const nextRev = result["sessionRevision"];
+    if (typeof nextRev !== "number" || nextRev <= baseRevision) throw new Error("invalid_report");
+    const ts = state.threadState, rounds = result["rounds"];
+    if (isLiveTarget(client, target) && ts && nextRev >= ts.sessionRevision && typeof rounds === "number" && Number.isFinite(rounds)) {
+      const next = { ...ts, rounds, pendingL2: result["pendingL2"] ?? ts.pendingL2, sessionRevision: nextRev };
+      state.threadState = next;
+      state.sessionMeta = narrowSessionMeta(next);
+    }
   };
   return { valid, authorizationChanged, claim, report };
 }

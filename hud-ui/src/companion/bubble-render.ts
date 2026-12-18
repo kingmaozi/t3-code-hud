@@ -63,6 +63,8 @@ export interface BubbleViewModel {
   readonly strategyCandidateHtml?: string;
   readonly strategyMode?: "stable" | "active";
   readonly memoryAttention?: boolean;
+  readonly armoryHtml?: string;
+  readonly armoryNudgeHtml?: string;
 }
 
 export interface BubbleMenuModel {
@@ -152,7 +154,7 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
   const scrollBody = vm.memoryBookOpen && vm.memoryBookHtml
     ? error + evidence + status + draft + vm.memoryBookHtml
     : (isWelcome ? renderQuickChips(vm, helpers) : "") +
-      loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") + refs + draft + evidence + status + primaryRow;
+      loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") + refs + draft + evidence + status + (vm.armoryHtml ?? "") + (vm.armoryNudgeHtml ?? "") + primaryRow;
   return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody + `</div>`;
 }
 

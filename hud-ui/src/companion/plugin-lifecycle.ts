@@ -13,6 +13,7 @@ import { createMascotAnchor, type MascotAnchorController } from "./mascot-anchor
 import { renderCompanionDrawer, type CompanionDrawerViewState } from "./drawer-panel";
 import { renderCompanionSettings, updateSettingsControls, type CompanionSettingsViewState } from "./settings-tab";
 import { isLiveTarget, routeKey } from "./scope";
+import { isProtocolV3, narrowSupervisionPreferences, scopeSignatureOf } from "./protocol-v3";
 
 export function stableThreadKeyOfPayload(p: Record<string, string>): string {
   return JSON.stringify([p["environmentId"] ?? "local", p["projectId"] ?? "", p["worktreeId"] ?? "", p["threadId"] ?? ""]);
@@ -164,6 +165,8 @@ export function createPaneRenderer(deps: PaneRendererDeps) {
   const tr = ctx.tr;
   const esc = ctx.esc;
   const checkDisposed = deps.isDisposed ?? (() => ctx.isDisposed());
+  let settingsScopeSig: string | null = null;
+  let settingsScopeEl: HTMLElement | null = null;
 
   const drawerVm = (): CompanionDrawerViewState => {
     const built = deps.scopeNow();
@@ -178,29 +181,48 @@ export function createPaneRenderer(deps: PaneRendererDeps) {
     };
   };
 
-  const settingsVm = (): CompanionSettingsViewState => ({
-    settings: state.settings && { ...state.settings, supervision: { ...state.settings.supervision, l2AutoSendExperimental: deps.isAutopilotEffective() } },
-    models: state.models, route: state.route,
-    probeResult: state.probeResult, redactionTestText: state.redactionTestText,
-    redactionOutcome: state.redactionOutcome, busyOp: state.busyOp, errorText: state.scopeHint || state.errorText,
-    rulePrefix: state.rulePrefix, ruleAction: state.ruleAction, savingRule: state.savingRule, refreshingRoute: state.refreshingRoute,
-    advisorStatus: state.advisorStatus,
-  });
+  const settingsVm = (): CompanionSettingsViewState => {
+    const built = deps.scopeNow();
+    const strategyMode = state.strategyCard?.mode ?? (state.threadState?.strategySummary?.["mode"] === "active" ? "active" : "stable");
+    const strategyScopeSig = built.ok ? encodeURIComponent(scopeSignatureOf(built.scope)) : "";
+    if (panes.settingsEl && (settingsScopeSig === null || settingsScopeEl !== panes.settingsEl)) {
+      settingsScopeEl = panes.settingsEl;
+      settingsScopeSig = strategyScopeSig;
+    }
+    return {
+      settings: state.settings && { ...state.settings, supervision: { ...state.settings.supervision, l2AutoSendExperimental: deps.isAutopilotEffective() } },
+      models: state.models, route: state.route,
+      probeResult: state.probeResult, redactionTestText: state.redactionTestText,
+      redactionOutcome: state.redactionOutcome, busyOp: state.busyOp, errorText: state.scopeHint || state.errorText,
+      rulePrefix: state.rulePrefix, ruleAction: state.ruleAction, savingRule: state.savingRule, refreshingRoute: state.refreshingRoute,
+      advisorStatus: state.advisorStatus, strategyMode, strategyScopeSig,
+      supervisionPreferences: narrowSupervisionPreferences(state.strategyCard?.preferences),
+      remoteMode: built.remote,
+      strategyEditable: isProtocolV3(state.statusProtocolVersion, state.threadProtocolVersion) && built.ok && !built.remote,
+    };
+  };
 
   function renderPanes(explicit = false, routeChanged = false): void {
     if (checkDisposed()) return;
     if (panes.drawerEl) {
       try { panes.drawerEl.innerHTML = renderCompanionDrawer(drawerVm(), { tr, esc, button: ctx.button }); } catch { /* detached */ }
     }
+    const built = deps.scopeNow();
+    const nextScopeSig = built.ok ? encodeURIComponent(scopeSignatureOf(built.scope)) : "";
+    const scopeChanged = settingsScopeSig !== null && nextScopeSig !== settingsScopeSig;
     const active = doc?.activeElement;
     const switching = routeChanged && /^companion(Backend|Model)$/.test(active?.getAttribute?.("name") || "");
-    if (!explicit && !switching && active && panes.settingsEl?.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName)) {
+    if (!explicit && !switching && !scopeChanged && active && panes.settingsEl?.contains(active) && /^(INPUT|SELECT|TEXTAREA)$/.test(active.tagName)) {
       if (active.getAttribute("name") === "companionL2Experimental" && state.busyOp !== "config") (active as HTMLInputElement).checked = deps.isAutopilotEffective();
       updateSettingsControls(panes.settingsEl, settingsVm(), { tr, esc }, routeChanged);
       return;
     }
     if (panes.settingsEl) {
-      try { panes.settingsEl.innerHTML = renderCompanionSettings(settingsVm(), { tr, esc }); } catch { /* detached */ }
+      try {
+        panes.settingsEl.innerHTML = renderCompanionSettings(settingsVm(), { tr, esc });
+        settingsScopeEl = panes.settingsEl;
+        settingsScopeSig = nextScopeSig;
+      } catch { /* detached */ }
     }
   }
 

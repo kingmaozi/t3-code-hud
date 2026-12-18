@@ -2,6 +2,7 @@
 // companion:probe fires only from its explicit button.
 
 import type {
+  CompanionAdvisorStatus,
   CompanionBackend,
   CompanionCustomRule,
   CompanionEffort,
@@ -10,10 +11,21 @@ import type {
   CompanionRedactionOutcome,
   CompanionRoute,
   CompanionSettings,
+  CompanionSupervisionPreferences,
+  CompanionSymptomKind,
 } from "./types";
-import { REDACTION_KINDS } from "./types";
-import { BACKEND_OPTIONS, clampAdvisorInt, DEFAULT_ADVISOR_SETTINGS, type CompanionAdvisorLimitKey, type CompanionAdvisorStatus } from "./types";
+import { BACKEND_OPTIONS, clampAdvisorInt, narrowSupervisionPreferences, REDACTION_KINDS, SYMPTOM_KINDS } from "./types";
 export { clampAdvisorInt };
+
+const SYMPTOM_LABELS: Readonly<Record<CompanionSymptomKind, readonly [string, string]>> = {
+  redline_conflict: ["红线冲突", "Redline conflict"],
+  scope_bloat: ["范围膨胀", "Scope bloat"],
+  missing_verification: ["缺少验证", "Missing verification"],
+  repeat_mistake: ["重复踩坑", "Repeat mistake"],
+  root_cause_bypass: ["绕过根因", "Root cause bypass"],
+  jargon_or_vague: ["含糊黑话", "Jargon or vague"],
+  active_explore: ["主动发散探索", "Active exploration"],
+};
 
 export interface CompanionSettingsViewState {
   readonly settings: CompanionSettings | null;
@@ -29,6 +41,11 @@ export interface CompanionSettingsViewState {
   readonly savingRule: boolean;
   readonly refreshingRoute: boolean;
   readonly advisorStatus?: CompanionAdvisorStatus | null;
+  readonly strategyMode?: "stable" | "active";
+  readonly strategyScopeSig?: string;
+  readonly supervisionPreferences?: CompanionSupervisionPreferences | null;
+  readonly remoteMode?: boolean;
+  readonly strategyEditable?: boolean;
 }
 
 export interface SettingsHelpers {
@@ -120,22 +137,62 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
       : `<div class="t3-comp-card" role="alert"><strong>${esc(tr("已拦截", "Blocked"))}</strong><p class="t3-comp-claim-text">${esc(outcome.Blocked.kinds.join(", "))}</p></div>`
     : "";
 
+  const prefs = narrowSupervisionPreferences(vm.supervisionPreferences);
+  const editable = vm.strategyEditable === true;
+  const dis = editable ? "" : " disabled";
+  const scopeAttr = vm.strategyScopeSig ? ` data-strategy-scope="${esc(vm.strategyScopeSig)}"` : "";
+  const mode = vm.strategyMode === "active" ? "active" : "stable";
+  const sensitivityPairs: ReadonlyArray<readonly [string, string]> = [
+    ["low", tr("低（少打扰）", "Low (quiet)")],
+    ["normal", tr("标准", "Normal")],
+    ["high", tr("高（更严格）", "High (strict)")],
+  ];
+  const tabLengthPairs: ReadonlyArray<readonly [string, string]> = [
+    ["short", tr("短 · 40–80 字", "Short · 40–80 chars")],
+    ["medium", tr("中 · 60–120 字", "Medium · 60–120 chars")],
+    ["long", tr("长 · 80–160 字", "Long · 80–160 chars")],
+  ];
+  const symptomToggles = SYMPTOM_KINDS.map((k) => {
+    const [zh, en] = SYMPTOM_LABELS[k];
+    return `<label class="t3-comp-check"><input type="checkbox" name="companionSymptom-${esc(k)}"${scopeAttr}${checked(prefs.enabledSymptoms[k])}${dis}><span>${esc(tr(zh, en))}</span></label>`;
+  }).join("");
+
   return `<div class="t3-comp-panel">` +
     (vm.errorText ? `<div class="t3-comp-card" role="alert"><p class="t3-comp-claim-text">${esc(vm.errorText)}</p></div>` : "") +
-    `<section class="t3-comp-card"><h4>${esc(tr("模型底座", "Model backend"))}</h4>` +
+    `<section class="t3-comp-card" data-ceo-block="1"><h4>${esc(tr("大脑模型与上下文", "Brain, model & context"))}</h4>` +
     `<label class="t3-comp-field"><span>${esc(tr("底座", "Backend"))}</span><select class="t3-comp-select" name="companionBackend">${opts(backendPairs, s.backend)}</select></label>` +
     `<label class="t3-comp-field"><span>${esc(tr("模型预设", "Model preset"))}</span><select class="t3-comp-select" name="companionModel">${opts(modelPairs, s.modelId)}</select></label>` +
     `<label class="t3-comp-field"><span>${esc(tr("思考档位", "Effort"))}</span><select class="t3-comp-select" name="companionEffort">${opts(effortPairs, s.effort)}</select></label>` +
+    `<label class="t3-comp-field"><span>${esc(tr("小伙伴皮肤", "Companion skin"))}</span><select class="t3-comp-select" name="companionSkin">${opts(skinPairs, s.skin)}</select></label>` +
+    `<label class="t3-comp-check"><input type="checkbox" name="companionLively"${checked(s.livelyMotion)}><span>${esc(tr("活泼动效", "Lively motion"))}</span></label>` +
+    `<p class="t3-comp-meta">${esc(tr("底部切模型仅作用于当前会话，连续 10 轮不断片，不用重开对话。", "Switching models at the bottom applies only to this session — keeps context across 10+ turns without restarting."))}</p>` +
+    `</section>` +
+    `<section class="t3-comp-card" data-ceo-block="2"><h4>${esc(tr("项目模式、监工灵敏度与弹药开关", "Project mode, supervision sensitivity & checks"))}</h4>` +
+    `<div class="t3-comp-row">` +
+    `<button type="button" class="hub-btn hub-small" data-action="companion-set-mode" data-mode="stable"${scopeAttr}${dis} aria-pressed="${mode === "stable" ? "true" : "false"}">${esc(tr("🛡️ 稳定守城", "🛡️ Stable"))}</button>` +
+    `<button type="button" class="hub-btn hub-small" data-action="companion-set-mode" data-mode="active"${scopeAttr}${dis} aria-pressed="${mode === "active" ? "true" : "false"}">${esc(tr("🚀 积极发散", "🚀 Active"))}</button>` +
+    `</div>` +
+    `<label class="t3-comp-field"><span>${esc(tr("监工灵敏度", "Supervision sensitivity"))}</span><select class="t3-comp-select" name="companionSensitivity"${scopeAttr}${dis}>${opts(sensitivityPairs, prefs.sensitivity)}</select></label>` +
+    symptomToggles +
+    (vm.remoteMode === true ? `<p class="t3-comp-warn-note">${esc(tr("远端会话只读：项目模式与监工偏好在本机项目会话中修改。", "Remote session is read-only: change project mode and supervision preferences in a local session."))}</p>` : "") +
+    `</section>` +
+    `<section class="t3-comp-card" data-ceo-block="3"><h4>${esc(tr("Tab 预测与托管上限", "Tab suggestions & autopilot cap"))}</h4>` +
+    `<label class="t3-comp-field"><span>${esc(tr("Tab 预测长度", "Tab suggestion length"))}</span><select class="t3-comp-select" name="companionTabLength"${scopeAttr}${dis}>${opts(tabLengthPairs, prefs.tabLength)}</select></label>` +
+    `<label class="t3-comp-field"><span>${esc(tr("最大监工轮次", "Max supervision rounds"))}</span><input class="t3-comp-input" type="number" min="1" max="20" name="companionMaxRounds" value="${esc(String(s.supervision.maxRounds))}"></label>` +
+    `<label class="t3-comp-check"><input type="checkbox" name="companionL2Experimental"${checked(s.supervision.l2AutoSendExperimental)}><span>${esc(tr("托管模式：自动连干（3 秒倒计时可急停）", "Autopilot: auto-send (3s countdown, instant stop)"))}</span></label>` +
+    `<p class="t3-comp-warn-note">${esc(tr("默认关闭，仅本机项目会话可用。开启后自动发送前有 3 秒倒计时且可一键急停；遇高风险指令、AI 提问、证据不足、连续 2 轮遗漏、输入框不空闲、用户击键或达轮次上限均自动刹车暂停。", "Off by default; local sessions only. Auto-sending uses a 3s countdown with instant stop and brakes on high-risk commands, AI questions, insufficient evidence, 2 consecutive gaps, busy composer, user typing, or round cap."))}</p>` +
+    `<p class="t3-comp-meta">${esc(tr("已静音会话数", "Muted threads"))}：${esc(String(s.mutedThreads.length))}</p>` +
+    `<p class="t3-comp-meta">${esc(tr("架构大改、新方向与 #1–#8 大招永不自动托管，只会先给你建议。", "Major refactors, new directions, and #1–#8 armory plays never auto-send — they always ask you first."))}</p>` +
+    `</section>` +
+    `<section class="t3-comp-card" data-ceo-block="4"><h4>${esc(tr("隐私隔离与导出", "Privacy isolation & export"))}</h4>` +
+    `<p class="t3-comp-mem-privacy-lock">${esc(tr("🔒 小人独立记忆 · 主会话默认 0 可见", "🔒 Private companion memory · 0 visibility to main chat by default"))}</p>` +
+    `<div class="t3-comp-row"><button type="button" class="hub-btn hub-small" data-action="companion-export-strategy">${esc(tr("导出脱敏战略卡", "Export redacted strategy card"))}</button></div>` +
+    `<details class="t3-comp-tech-diag"><summary>${esc(tr("技术诊断与高级脱敏 ▾", "Technical diagnostics & advanced redaction ▾"))}</summary>` +
+    routeBlock +
     `<label class="t3-comp-field"><span>${esc(tr("单跳超时（秒，1–90）", "Per-hop timeout (sec, 1–90)"))}</span><input class="t3-comp-input" type="number" min="1" max="90" name="companionTimeout" value="${esc(String(s.timeoutSecs))}"></label>` +
     `<label class="t3-comp-check"><input type="checkbox" name="companionBlockApiKeyFallback"${checked(s.blockApiKeyFallback)}><span>${esc(tr("禁止 API Key 回退", "Block API key fallback"))}</span></label>` +
     `<label class="t3-comp-check"><input type="checkbox" name="companionEnforceContributorOff"${checked(s.enforceContributorOff)}><span>${esc(tr("强制关闭 Contributor", "Enforce Contributor off"))}</span></label>` +
-    `</section>` +
-    routeBlock +
-    `<section class="t3-comp-card"><h4>${esc(tr("形象与动效", "Appearance & motion"))}</h4>` +
-    `<label class="t3-comp-field"><span>${esc(tr("小伙伴皮肤", "Companion skin"))}</span><select class="t3-comp-select" name="companionSkin">${opts(skinPairs, s.skin)}</select></label>` +
-    `<label class="t3-comp-check"><input type="checkbox" name="companionLively"${checked(s.livelyMotion)}><span>${esc(tr("活泼动效", "Lively motion"))}</span></label>` +
-    `</section>` +
-    `<section class="t3-comp-card"><h4>${esc(tr("脱敏防火墙（Magpie）", "Redaction firewall (Magpie)"))}</h4>` +
+    `<h4>${esc(tr("脱敏防火墙（Magpie）", "Redaction firewall (Magpie)"))}</h4>` +
     `<label class="t3-comp-check"><input type="checkbox" name="companionRedSecrets" checked disabled><span>${esc(tr("硬密钥脱敏（强制开启，不可关闭）", "Hard secrets redaction (always on)"))}</span></label>` +
     `<label class="t3-comp-check"><input type="checkbox" name="companionRedPersonal"${checked(red.personal)}><span>${esc(tr("个人隐私脱敏", "Personal data redaction"))}</span></label>` +
     kindsToggle +
@@ -149,42 +206,7 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
     `<label class="t3-comp-field"><span>${esc(tr("实时脱敏测试", "Live redaction test"))}</span><textarea class="t3-comp-textarea" name="companionRedTestText" placeholder="${esc(tr("粘贴一句话试试脱敏效果…", "Paste a sentence to test redaction…"))}">${esc(vm.redactionTestText)}</textarea></label>` +
     `<div class="t3-comp-row"><button type="button" class="hub-btn hub-small" data-action="companion-redaction-test">${esc(tr("测试脱敏", "Test redaction"))}</button></div>` +
     outcomeBlock +
-    `</section>` +
-    `<section class="t3-comp-card"><h4>${esc(tr("连续监工与实验项", "Supervision & experiments"))}</h4>` +
-    `<label class="t3-comp-field"><span>${esc(tr("最大监工轮次", "Max supervision rounds"))}</span><input class="t3-comp-input" type="number" min="1" max="20" name="companionMaxRounds" value="${esc(String(s.supervision.maxRounds))}"></label>` +
-    `<label class="t3-comp-check"><input type="checkbox" name="companionL2Experimental"${checked(s.supervision.l2AutoSendExperimental)}><span>${esc(tr("托管模式：自动连干（3 秒倒计时可急停）", "Autopilot: auto-send (3s countdown, instant stop)"))}</span></label>` +
-    `<p class="t3-comp-warn-note">${esc(tr("默认关闭，仅本机项目会话可用。开启后自动发送前有 3 秒倒计时且可一键急停；遇高风险指令、AI 提问、证据不足、连续 2 轮遗漏、输入框不空闲、用户击键或达轮次上限均自动刹车暂停。", "Off by default; local sessions only. Auto-sending uses a 3s countdown with instant stop and brakes on high-risk commands, AI questions, insufficient evidence, 2 consecutive gaps, busy composer, user typing, or round cap."))}</p>` +
-    `<p class="t3-comp-meta">${esc(tr("已静音会话数", "Muted threads"))}：${esc(String(s.mutedThreads.length))}</p>` +
-    `</section>` + renderAdvisorSettings(vm, h) + `</div>`;
-}
-
-function advisorNumField(name: string, label: string, value: number, min: number, max: number, h: SettingsHelpers): string {
-  return `<label class="t3-comp-field"><span>${escLabel(label, h)}</span><input class="t3-comp-input" type="number" min="${min}" max="${max}" name="${name}" value="${escLabel(String(value), h)}"></label>`;
-}
-function escLabel(v: string, { esc }: SettingsHelpers): string { return esc(v); }
-
-function renderAdvisorSettings(vm: CompanionSettingsViewState, h: SettingsHelpers): string {
-  const { tr, esc } = h;
-  const s = vm.settings; if (!s) return "";
-  const a = s.advisor ?? DEFAULT_ADVISOR_SETTINGS;
-  const status = vm.advisorStatus;
-  const statusText = status
-    ? status.available ? tr("外援程序已就绪（不占主 AI 额度）", "Advisor ready (separate quota)") : (status.reason || tr("外援程序未就绪", "Advisor unavailable"))
-    : tr("正在确认外援状态…", "Checking advisor status…");
-  const num = (key: CompanionAdvisorLimitKey, name: string, label: string, min: number, max: number): string =>
-    advisorNumField(name, label, a[key], min, max, h);
-  return `<section class="t3-comp-card"><h4>${esc(tr("Gemini.app Neon 外援雷达", "Gemini.app Neon advisor radar"))}</h4>` +
-    `<p class="t3-comp-meta">${esc(statusText)}</p>` +
-    `<label class="t3-comp-check"><input type="checkbox" name="companionAdvisorEnabled"${checked(a.enabled)}><span>${esc(tr("启用外援", "Enable advisor"))}</span></label>` +
-    `<label class="t3-comp-check"><input type="checkbox" name="companionAdvisorAuto"${checked(a.autoEscalate)}><span>${esc(tr("自动请外援", "Auto advisor"))}</span></label>` +
-    num("cooldownMins", "companionAdvisorCooldown", tr("自动外援冷却（分钟，1–240）", "Advisor cooldown (mins, 1–240)"), 1, 240) +
-    num("maxAutoPerThread", "companionAdvisorMaxAuto", tr("单会话自动上限（次，1–50）", "Per-thread auto cap (1–50)"), 1, 50) +
-    num("dirtyFilesThreshold", "companionAdvisorDirty", tr("改动文件阈值（1–200）", "Dirty files threshold (1–200)"), 1, 200) +
-    num("turnsHygieneThreshold", "companionAdvisorHygiene", tr("主会话轮次阈值（4–200）", "Thread turns threshold (4–200)"), 4, 200) +
-    num("stalledTurnsThreshold", "companionAdvisorStalled", tr("停滞轮次阈值（3–50）", "Stalled turns threshold (3–50)"), 3, 50) +
-    num("projectTurnsThreshold", "companionAdvisorProjectTurns", tr("项目轮次阈值（6–500）", "Project turns threshold (6–500)"), 6, 500) +
-    num("projectSessionsThreshold", "companionAdvisorProjectSessions", tr("项目会话数阈值（2–50）", "Project sessions threshold (2–50)"), 2, 50) +
-    `<p class="t3-comp-meta">${esc(tr("自动外援只给建议和草稿，不自动发送；计数达上限后只提示、不再自动调用。", "Auto advisor only suggests drafts — never sends; it stops auto-calling at the cap."))}</p></section>`;
+    `</details></section></div>`;
 }
 
 function sRouteBase(route: CompanionRoute | null): string {

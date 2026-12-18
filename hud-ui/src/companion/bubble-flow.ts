@@ -15,6 +15,7 @@ import type { MascotMicroPill } from "./mascot-anchor";
 import type { AutopilotController } from "./autopilot";
 import { advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
 import { appendFinalChatTurns, pickHistoryTurn, plainDraftText, renderChatHistoryHtml } from "./chat-history";
+import { ARMORY_COMMANDS, armoryCommandForIntent, armoryFilterForDraft, parseArmoryCommand, renderArmoryMenu, renderArmoryNudge } from "./armory-menu";
 
 export { deriveMicroPill, fillBlockLabel, plainErrorText } from "./chat-view";
 export type { MicroPillSnapshot } from "./chat-view";
@@ -47,7 +48,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   let renderedScopeSig: string | null = null;
   let vm: BubbleViewModel | null = null, askDraft = "", lastGrillText = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
-  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, manualBusy = false, docked = false;
+  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, manualBusy = false, docked = false, armoryOpen = false;
   let opSeq = 0, autoSeq = 0, activeAutoId = 0, historyRenderSeq = 0, evidenceViewSeq = 0;
   let cancelBarrier: Promise<"ok" | "timeout"> | null = null, stopCancel: (() => void) | null = null;
   const isManualBusy = (): boolean => manualBusy; let memIsBusy: () => boolean = () => false;
@@ -120,7 +121,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       advice: adviceVisible ? state.lastAdvice : null, memoryBookOpen,
       memoryBookHtml: memoryBookOpen ? renderMemoryBookHtml({ strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined,
       advisorBusy: state.busyOp === "advisor", ctoMode: state.threadState?.ctoMode ?? state.brief?.ctoMode ?? "milestone", remoteMode: !isLocal(), docked,
-      strategyMode: strategyModeNow(),
+      strategyMode: strategyModeNow(), armoryHtml: armoryOpen ? renderArmoryMenu({ open: true, query: armoryFilterForDraft(askDraft).query, tr, esc: deps.esc }) : "", armoryNudgeHtml: renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }),
       memoryAttention: adviceFresh || state.lastFinal?.verdict === "missing_items" || state.lastFinal?.verdict === "waiting_user" || state.lastFinal?.decision_kind === "ask_decision" || state.lastFinal?.decision_kind === "fix_gap" || state.lastFinal?.decision_kind === "verify_risk" || state.lastFinal?.decision_kind === "correct_drift",
     };
   };
@@ -238,7 +239,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         isRemote: !builtScope.ok || builtScope.remote, verdict: brakeWaiting ? "waiting_user" : final.verdict, decisionKind: dk,
         draft: (dk === "ask_decision" || brakeWaiting) ? null : executionText, protocolVersion: client.protocolVersion(), schemaVersion: final.schema_version, executionIntent, sourceSequence, authGeneration,
         draftSource: executionIntent ? "execution_intent" : (suggested ? "suggested_reply" : (legacyDraft ? "primary_action" : "execution_intent")),
-        rounds: state.threadState?.rounds ?? 0, maxRounds: state.settings?.supervision.maxRounds ?? 5,
+        rounds: state.threadState?.rounds ?? 0, maxRounds: state.settings?.supervision.maxRounds ?? 5, executionDraft: res["executionDraft"],
       });
     }
     deps.syncMascot(); deps.renderPanes();
@@ -392,9 +393,9 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     if (isAnyBusy()) return;
     const trimmed = text.trim();
     if (!trimmed) { deps.toast(tr("先写一句，我再帮你看。", "Type something first.")); return; }
-    const intent = trimmed.startsWith("/grill") ? "grill" : trimmed.startsWith("/btw") ? "btw" : undefined;
+    const intent = parseArmoryCommand(trimmed)?.intent ?? (trimmed.startsWith("/btw") ? "btw" : undefined);
     if (intent === "grill") lastGrillText = trimmed;
-    if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); }
+    armoryOpen = false; if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); }
     const useAsk = intent !== undefined || state.threadState?.grill?.step === "reframe" || state.threadState?.grill?.step === "question";
     void runAnalyzeUnified(useAsk ? "ask" : "director", { automatic: false, text: trimmed, source: "bubble", ...(intent ? { intent } : {}) });
   };
@@ -411,11 +412,11 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     reset(): void {
       renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
       opSeq += 1; historyRenderSeq += 1; evidenceViewSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; clearCancel(); vm = null; askDraft = ""; lastGrillText = "";
-      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; docked = false; ruleDraft = "";
+      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; docked = false; armoryOpen = false; ruleDraft = "";
       grillController.reset(); memoryBookController.reset(); deps.bubble()?.clearInput(); deps.bubble()?.hide();
     },
     syncMicroPill,
-    setAskDraft(value: string): void { askDraft = value; }, setRuleDraft(value: string): void { ruleDraft = value; },
+    setAskDraft(value: string): void { askDraft = value; const prev = armoryOpen; armoryOpen = armoryFilterForDraft(value).open; if (armoryOpen !== prev || armoryOpen) repaint(); }, setRuleDraft(value: string): void { ruleDraft = value; },
     submitBubbleInput(target: HTMLElement): void { const v = (target as HTMLInputElement).value; runAsk(typeof v === "string" && v ? v : askDraft); },
     handlePrimary(): Promise<void> { if (!liveView()) return Promise.resolve(); deps.autopilot?.cancel(); const fromVm = vm?.draftPrompt; const draft = fromVm ?? state.lastFinal?.suggested_reply ?? state.lastFinal?.primary_action?.draft_prompt ?? state.lastAdvice?.draftPrompt ?? null; return draft ? fillDraft(draft, fromVm && vm?.isHandoff ? { handoff: true, title: vm.title, primaryLabel: vm.primaryLabel } : undefined) : Promise.resolve(); },
     setEvidenceText(text: string | null): void { if (!vm) return; vm = { ...vm, evidenceText: text }; if (deps.bubble()?.isVisible()) showCurrent(); }, evidenceViewToken(): number { return evidenceViewSeq; },
@@ -454,9 +455,12 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
           const gen = target?.getAttribute?.("data-history-gen") ?? target?.dataset?.["historyGen"] ?? "", idRaw = target?.getAttribute?.("data-turn-id") ?? target?.dataset?.["turnId"] ?? "", idxRaw = target?.getAttribute?.("data-turn-index") ?? target?.dataset?.["turnIndex"] ?? "";
           const turn = pickHistoryTurn(state.chatTurns, { gen, currentGen: historyRenderSeq, ...(idRaw ? { id: Number(idRaw) } : {}), index: idxRaw ? Number(idxRaw) : -1 });
           if (!turn?.draftPrompt) break; deps.autopilot?.cancel(); syncMicroPill(); void fillDraft(turn.draftPrompt, { fromHistory: true, target: snap }); break; }
-        case "strategy-mode-toggle": { if (!liveView() || isAnyBusy()) break; const snap = client.loadedScope(); const atEpoch = client.epoch(); const next = strategyModeNow() === "active" ? "stable" : "active"; void client.setProjectMode(next).then(() => repaint(), (e) => { if (snap && atEpoch === client.epoch() && isLiveTarget(client, snap)) failBubble(e); repaint(); }); break; }
+        case "strategy-mode-toggle": { if (!isLocal()) { liveView(); errorText = tr("远端会话只读：项目模式请在本机项目会话中修改。", "Remote sessions are read-only — change project mode in a local session."); if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); break; } if (!liveView() || isAnyBusy()) break; const snap = client.loadedScope(); const atEpoch = client.epoch(); const next = strategyModeNow() === "active" ? "stable" : "active"; void client.setProjectMode(next).then(() => repaint(), (e) => { if (snap && atEpoch === client.epoch() && isLiveTarget(client, snap)) failBubble(e); repaint(); }); break; }
         case "bubble-ask": deps.autopilot?.cancel(); runAsk(askDraft); break;
-        case "open-armory": deps.toast(tr("兵器库即将推出，这里先留个入口。", "Armory coming soon — placeholder entry for now.")); break;
+        case "open-armory": armoryOpen = !armoryOpen; repaint(); break;
+        case "armory-close": armoryOpen = false; repaint(); break;
+        case "armory-pick": { const cmd = target?.getAttribute?.("data-armory-command") ?? target?.dataset?.["armoryCommand"] ?? "", t = askDraft.trim(), first = t.split(/\s+/)[0] ?? "", suffix = t.startsWith("/") ? t.slice(first.length) : ""; armoryOpen = false; if (cmd) runAsk(cmd + suffix); else repaint(); break; }
+        case "armory-nudge": { const intent = target?.getAttribute?.("data-armory-intent") ?? target?.dataset?.["armoryIntent"] ?? "", cmd = armoryCommandForIntent(intent); armoryOpen = false; if (cmd) runAsk(cmd); else repaint(); break; }
         case "bubble-rewrite": deps.autopilot?.cancel(); void runRewriteBubble(askDraft); break;
         case "bubble-cancel": opSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; loadingText = null; state.busyOp = null; startCancel(); deps.syncMascot(); repaint(); break;
         case "bubble-handoff": void runBriefHandoff(); break;

@@ -124,6 +124,7 @@ export interface AutopilotEvalInput {
   readonly protocolVersion?: number | null; readonly schemaVersion: unknown;
   readonly sourceSequence?: number; readonly authGeneration?: number;
   readonly executionIntent?: string | null;
+  readonly executionDraft?: unknown;
   readonly draftSource?: string;
 }
 
@@ -241,6 +242,7 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
     if (input.verdict === "waiting_user") return pauseWith("主 AI 正在等你回答，自动托管已暂停。");
     if (input.verdict === "insufficient_evidence") return pauseWith("证据不足，自动托管已暂停，请人工确认。");
     if (!input.draft?.trim() || !trimmed) return pauseWith("没有可自动发送的草稿，自动托管已暂停。");
+    if (typeof input.executionDraft !== "string" || !input.executionDraft || input.executionDraft !== trimmed) return pauseWith("服务端执行草稿不一致，与白名单模板不匹配，已拒绝自动发送。");
     if (input.rounds >= input.maxRounds) return pauseWith(`已达最大托管轮次（${input.maxRounds} 轮），自动托管已暂停。`);
     const doc = deps.document ?? (typeof document !== "undefined" ? document : null);
     if (doc?.hidden === true) return pauseWith("页面在后台，自动托管已暂停。");

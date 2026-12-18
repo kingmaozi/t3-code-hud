@@ -347,7 +347,7 @@ export interface CompanionThreadStateV3 {
   readonly sessionRevision: number; readonly generation: number; readonly modelOverride: CompanionModelOverride | null;
   readonly strategySummary: Record<string, unknown> | null; readonly grill: CompanionGrillState;
   readonly workingState: CompanionWorkingState; readonly lockedConstraints: readonly string[];
-  readonly pendingL2: unknown | null; readonly authGeneration: number;
+  readonly pendingL2: unknown | null; readonly authGeneration: number; readonly observations: readonly CompanionObservationRecord[];
 }
 export type CompanionThreadState = CompanionThreadStateV3;
 
@@ -365,7 +365,7 @@ export function narrowThreadState(value: unknown): CompanionThreadStateV3 | null
     strategySummary: isRecord(value["strategySummary"]) ? value["strategySummary"] : null,
     grill: narrowGrillState(value["grill"]), workingState: narrowWorkingState(value["workingState"]),
     lockedConstraints: narrowLockedConstraints(value["lockedConstraints"]),
-    pendingL2: value["pendingL2"] ?? null, authGeneration: num(value["authGeneration"]),
+    pendingL2: value["pendingL2"] ?? null, authGeneration: num(value["authGeneration"]), observations: narrowObservations(value["observations"]),
   };
 }
 
@@ -439,3 +439,58 @@ export function scopeSignatureOf(payload: Record<string, unknown>): string {
     worktreeId: payload["worktreeId"] ?? "", threadId: payload["threadId"] ?? "", projectRoot: payload["projectRoot"] ?? "",
   });
 }
+
+export const SYMPTOM_KINDS = ["redline_conflict", "scope_bloat", "missing_verification", "repeat_mistake", "root_cause_bypass", "jargon_or_vague", "active_explore"] as const;
+export type CompanionSymptomKind = (typeof SYMPTOM_KINDS)[number];
+export const COMPANION_ARMORY_INTENTS = ["armory:first", "armory:100x", "armory:cut50", "armory:hunt", "armory:redteam", "armory:immune"] as const;
+function isSymptomKind(v: unknown): v is CompanionSymptomKind { return typeof v === "string" && (SYMPTOM_KINDS as readonly string[]).includes(v); }
+function isArmoryIntent(v: unknown): v is string { return typeof v === "string" && (COMPANION_ARMORY_INTENTS as readonly string[]).includes(v); }
+export interface CompanionObservationRecord {
+  readonly kind: string; readonly fingerprint: string; readonly hitCount: number; readonly firstSequence: number;
+  readonly lastSequence: number; readonly shownAtMs: number; readonly suppressedUntilMs: number; readonly status: string; readonly evidenceIds: readonly string[];
+}
+export function narrowObservationRecord(v: unknown): CompanionObservationRecord | null {
+  if (!isRecord(v)) return null;
+  const kind = str(v["kind"]), fingerprint = str(v["fingerprint"]);
+  if (!kind || !fingerprint) return null;
+  return { kind, fingerprint, hitCount: num(v["hitCount"]), firstSequence: num(v["firstSequence"]), lastSequence: num(v["lastSequence"]), shownAtMs: num(v["shownAtMs"]), suppressedUntilMs: num(v["suppressedUntilMs"]), status: str(v["status"]), evidenceIds: narrowStringArray(v["evidenceIds"]) };
+}
+export function narrowObservations(v: unknown): CompanionObservationRecord[] {
+  const list = isRecord(v) && Array.isArray(v["observations"]) ? v["observations"] : Array.isArray(v) ? v : [];
+  return list.map(narrowObservationRecord).filter((o): o is CompanionObservationRecord => o !== null && o.status !== "internal" && o.kind !== "advisor_baseline").slice(0, 50);
+}
+export interface CompanionSupervisionPreferences {
+  readonly sensitivity: "low" | "normal" | "high"; readonly tabLength: "short" | "medium" | "long"; readonly enabledSymptoms: Record<CompanionSymptomKind, boolean>;
+}
+export function narrowSupervisionPreferences(v: unknown): CompanionSupervisionPreferences {
+  const r = isRecord(v) ? v : {}, raw = isRecord(r["enabledSymptoms"]) ? r["enabledSymptoms"] : {}, s = r["sensitivity"], t = r["tabLength"];
+  const enabledSymptoms: Record<CompanionSymptomKind, boolean> = { redline_conflict: true, scope_bloat: true, missing_verification: true, repeat_mistake: true, root_cause_bypass: true, jargon_or_vague: true, active_explore: true };
+  for (const k of SYMPTOM_KINDS) { const b = raw[k]; if (typeof b === "boolean") enabledSymptoms[k] = b; }
+  return { sensitivity: s === "low" || s === "normal" || s === "high" ? s : "normal", tabLength: t === "short" || t === "medium" || t === "long" ? t : "medium", enabledSymptoms };
+}
+export interface CompanionAdjudicatedSymptom {
+  readonly kind: CompanionSymptomKind; readonly priority: number; readonly reason: string; readonly fingerprint: string;
+  readonly hitCount: number; readonly repeatEscalation: boolean; readonly recommendedArmory: string | null; readonly evidenceIds: readonly string[];
+}
+export interface CompanionArmoryNudge { readonly intent: string; readonly label: string; readonly reason: string; readonly milestoneKey: string; }
+export interface CompanionSupervisionOutcome {
+  readonly mode: string; readonly symptom: CompanionAdjudicatedSymptom | null; readonly armoryNudge: CompanionArmoryNudge | null;
+  readonly softHint: string | null; readonly droppedCount: number; readonly repeatEscalation: boolean;
+}
+export function narrowSupervisionOutcome(v: unknown): CompanionSupervisionOutcome | null {
+  if (!isRecord(v)) return null;
+  const sRaw = isRecord(v["symptom"]) ? v["symptom"] : null;
+  const sKind = sRaw?.["kind"], sArmory = sRaw?.["recommendedArmory"];
+  const symptom: CompanionAdjudicatedSymptom | null = sRaw && isSymptomKind(sKind) ? {
+    kind: sKind, priority: num(sRaw["priority"]), reason: str(sRaw["reason"]), fingerprint: str(sRaw["fingerprint"]),
+    hitCount: num(sRaw["hitCount"]), repeatEscalation: sRaw["repeatEscalation"] === true,
+    recommendedArmory: isArmoryIntent(sArmory) ? sArmory : null, evidenceIds: narrowStringArray(sRaw["evidenceIds"]),
+  } : null;
+  const nRaw = isRecord(v["armoryNudge"]) ? v["armoryNudge"] : null;
+  const nIntent = nRaw?.["intent"], nLabel = nRaw ? str(nRaw["label"]) : "";
+  const armoryNudge: CompanionArmoryNudge | null = nRaw && isArmoryIntent(nIntent) ? {
+    intent: nIntent, label: nLabel.trim() ? nLabel : nIntent, reason: str(nRaw["reason"]), milestoneKey: str(nRaw["milestoneKey"]),
+  } : null;
+  return { mode: str(v["mode"]), symptom, armoryNudge, softHint: nonEmptyStr(v["softHint"]), droppedCount: num(v["droppedCount"]), repeatEscalation: v["repeatEscalation"] === true || symptom?.repeatEscalation === true };
+}
+export function narrowExecutionDraft(v: unknown): string | null { return typeof v === "string" ? (v || null) : isRecord(v) ? nonEmptyStr(v["executionDraft"]) : null; }

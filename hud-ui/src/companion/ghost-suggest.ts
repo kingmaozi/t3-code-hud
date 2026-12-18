@@ -31,6 +31,15 @@ const INTERACTIVE_TAGS: ReadonlySet<string> = new Set(["BUTTON", "INPUT", "TEXTA
 const MAX_DISMISSED_SEQUENCES = 64;
 type StyleRecord = Record<string, string>;
 type EventTargetLike = { addEventListener: (type: string, listener: (ev: unknown) => void, capture?: boolean) => void; removeEventListener?: (type: string, listener: (ev: unknown) => void, capture?: boolean) => void };
+type MutationObserverLike = { observe: (target: Node, options?: MutationObserverInit) => void; disconnect: () => void };
+type MutationObserverCtor = new (callback: () => void) => MutationObserverLike;
+function isMutationObserverCtor(value: unknown): value is MutationObserverCtor { return typeof value === "function"; }
+function resolveMutationObserverCtor(w: (Window & { readonly MutationObserver?: unknown }) | null): MutationObserverCtor | null {
+  const fromWin = w && "MutationObserver" in w ? w.MutationObserver : undefined;
+  if (isMutationObserverCtor(fromWin)) return fromWin;
+  if (typeof MutationObserver === "function") return MutationObserver;
+  return null;
+}
 function safeQuery(el: Element | null | undefined, selector: string): Element | null { try { return el?.querySelector?.(selector) ?? null; } catch { return null; } }
 function safeQueryAll(el: Element | null | undefined, selector: string): Element[] { try { const list = el?.querySelectorAll?.(selector); return list ? Array.from(list) : []; } catch { return []; } }
 function styleOf(el: unknown): StyleRecord | null {
@@ -67,11 +76,16 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
   let fullText = "", savedHostPosition = "";
   let activeSequence: number | null = null, activeScopeKey: string | undefined, activeGuard: (() => boolean) | undefined;
   let ghostEl: HTMLElement | null = null, activeEditor: Element | null = null, boundEditor: Element | null = null, savedHost: Element | null = null;
+  let editorObserver: MutationObserverLike | null = null;
   let savedEditorPlaceholder: { el: Element; value: string } | null = null;
   let pendingShow: { text: string; opts: GhostSuggestShowOpts; pendingScopeKey?: string; guard?: () => boolean } | null = null;
   const savedPlaceholders: Array<{ el: Element; visibility: string }> = [], dismissedSequences = new Set<string>(), listeners: Array<() => void> = [], editorDisposers: Array<() => void> = [];
   const removeListeners = (): void => { for (const off of listeners.splice(0)) { try { off(); } catch { /* detached */ } } globalListenersAttached = false; pendingListenerAttached = false; };
-  const removeEditorListeners = (): void => { for (const off of editorDisposers.splice(0)) { try { off(); } catch { /* detached */ } } boundEditor = null; };
+  const removeEditorListeners = (): void => {
+    if (editorObserver) { try { editorObserver.disconnect(); } catch { /* detached */ } editorObserver = null; }
+    for (const off of editorDisposers.splice(0)) { try { off(); } catch { /* detached */ } }
+    boundEditor = null;
+  };
   const addGuardedListener = (target: unknown, type: string, handler: (ev: unknown) => void, capture = true, bucket: Array<() => void> = listeners): void => {
     if (!isEventTargetLike(target)) return;
     try { target.addEventListener(type, handler, capture); bucket.push(() => { if (typeof target.removeEventListener === "function") target.removeEventListener(type, handler, capture); }); } catch { /* unsupported target */ }
@@ -167,7 +181,7 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
       suspend(); return;
     }
     if (key === "Escape" && !composing) { if (store.current() || visible) dismiss(); return; }
-    if (key === "Enter" && noMods && !composing) { if (store.current()) beginSending(); return; }
+    if (key === "Enter" && noMods && !composing) { if (store.current() && !isEditorEmptyNow()) beginSending(); return; }
     if (key.length === 1 && !ev["ctrlKey"] && !ev["altKey"] && !ev["metaKey"]) { if (viewState === "visible") suspend(); }
   };
   const ensureEditorListeners = (editor: Element): void => {
@@ -180,10 +194,24 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
       if (button && target && button.contains(target)) beginSending();
     }, true, editorDisposers);
     addGuardedListener(editor, "keydown", makeKeydownHandler(true), true, editorDisposers);
+    addGuardedListener(editor, "keyup", onEditorMutate, true, editorDisposers);
     addGuardedListener(editor, "beforeinput", onEditorMutate, true, editorDisposers);
     addGuardedListener(editor, "input", onEditorMutate, true, editorDisposers);
+    addGuardedListener(editor, "cut", onEditorMutate, true, editorDisposers);
+    addGuardedListener(editor, "paste", onEditorMutate, true, editorDisposers);
     addGuardedListener(editor, "compositionstart", onCompositionStart, true, editorDisposers);
     addGuardedListener(editor, "compositionend", onEditorMutate, true, editorDisposers);
+    const ObserverCtor = resolveMutationObserverCtor(win);
+    if (ObserverCtor) {
+      try {
+        const obs = new ObserverCtor(() => {
+          if (filling || (viewState === "visible" && isEditorEmptyNow())) return;
+          onEditorMutate();
+        });
+        obs.observe(editor, { childList: true, characterData: true, subtree: true });
+        editorObserver = obs;
+      } catch { editorObserver = null; }
+    }
   };
   const rebindIfEditorReplaced = (): void => {
     if (!doc) return;

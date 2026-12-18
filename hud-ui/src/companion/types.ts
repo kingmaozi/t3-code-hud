@@ -2,13 +2,14 @@
 // External responses are narrowed at runtime; nothing here trusts payloads.
 import { COMPANION_V3_ACTIONS, narrowCtoMode, type CompanionCtoMode } from "./protocol-v3";
 export {
-  CLAIM_KINDS, CLAIM_POLARITIES, CLAIM_ACTORS, CLAIM_STATUSES,
+  CLAIM_KINDS, CLAIM_POLARITIES, CLAIM_ACTORS, CLAIM_STATUSES, SYMPTOM_KINDS, COMPANION_ARMORY_INTENTS,
   isClaimKind, isClaimPolarity, isClaimActor, isClaimStatus,
   narrowFinalV3, narrowFinalV3 as narrowFinal, narrowStatus, narrowThreadState,
   narrowWorkspaceSummary, narrowClaim, narrowClaims, narrowMessage, narrowMessages,
   narrowModelOverride, narrowStrategyCard, narrowSessionMeta,
   narrowDecisionKind, narrowCtoMode, narrowAdvisorHint,
   narrowGrillState, narrowWorkingState, narrowLockedConstraints,
+  narrowObservations, narrowSupervisionPreferences, narrowSupervisionOutcome, narrowExecutionDraft,
   isProtocolV3, buildAnalyzeExtra, COMPANION_V3_ACTIONS,
 } from "./protocol-v3";
 export type {
@@ -21,7 +22,8 @@ export type {
   CompanionDecisionKind, CompanionCtoMode, CompanionAdvisorHint,
   CompanionGrillState, CompanionGrillStep, CompanionGrillReframe, CompanionGrillTerm,
   CompanionGrillQuestion, CompanionGrillOption, CompanionGrillDecision, CompanionGrillSpec,
-  CompanionWorkingState,
+  CompanionWorkingState, CompanionObservationRecord, CompanionSupervisionPreferences,
+  CompanionSupervisionOutcome, CompanionAdjudicatedSymptom, CompanionArmoryNudge, CompanionSymptomKind,
 } from "./protocol-v3";
 
 export type CompanionBackend = "muse-code" | "codex" | "claude-code";

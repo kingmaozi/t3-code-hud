@@ -3,14 +3,28 @@
 import type { PluginActionHandlerEntry, PluginContext } from "../drawer/types";
 import { buildBackendSwitchPatch, capCustomRules, clampMaxRounds, clampTimeoutSecs } from "./settings-tab";
 import {
-  clampAdvisorInt, companionErrorCode, narrowAdvisorAdvice, narrowBackend, narrowProbeResult,
-  narrowProjectBrief, narrowRedactionOutcome, narrowStrategyCard,
-  type CompanionAdvisorLimitKey, type CompanionAdvisorSettings, type CompanionClaim, type CompanionSettings,
+  clampAdvisorInt, companionErrorCode, isRecord, narrowAdvisorAdvice, narrowBackend, narrowProbeResult,
+  narrowProjectBrief, narrowRedactionOutcome, narrowStrategyCard, narrowSupervisionPreferences, SYMPTOM_KINDS,
+  type CompanionAdvisorLimitKey, type CompanionAdvisorSettings, type CompanionClaim, type CompanionSettings, type CompanionSupervisionPreferences, type CompanionSymptomKind,
 } from "./types";
 import { staleError, type CompanionClient, type CompanionViewState, type LoadedScope, type SettingsUpdate } from "./companion-client";
 import { scopeSignatureOf } from "./protocol-v3";
 import { narrowChatHistory } from "./chat-history";
 
+type SupervisionPreferencePatch = { readonly sensitivity: CompanionSupervisionPreferences["sensitivity"] } | { readonly tabLength: CompanionSupervisionPreferences["tabLength"] } | { readonly symptom: CompanionSymptomKind; readonly enabled: boolean };
+function mergeSupervisionPreference(latest: Record<string, unknown>, patch: SupervisionPreferencePatch): Record<string, unknown> {
+  const base = narrowSupervisionPreferences(latest), enabledSymptoms = { ...base.enabledSymptoms };
+  if ("symptom" in patch) enabledSymptoms[patch.symptom] = patch.enabled;
+  return { ...(isRecord(latest) ? latest : {}), sensitivity: "sensitivity" in patch ? patch.sensitivity : base.sensitivity, tabLength: "tabLength" in patch ? patch.tabLength : base.tabLength, enabledSymptoms };
+}
+interface ScopeTokenTarget { readonly getAttribute?: (name: string) => string | null; readonly dataset?: Readonly<Record<string, string | undefined>>; }
+function matchesBoundStrategyScope(client: CompanionClient, target: ScopeTokenTarget): boolean {
+  const attr = typeof target.getAttribute === "function" ? target.getAttribute("data-strategy-scope") : null;
+  const ds = target.dataset?.["strategyScope"], token = typeof attr === "string" && attr ? attr : (typeof ds === "string" ? ds : "");
+  if (!token) return true;
+  const cur = client.scopeNow();
+  return token === (cur.ok ? encodeURIComponent(scopeSignatureOf(cur.scope)) : "");
+}
 function isLiveTarget(client: CompanionClient, target: LoadedScope): boolean {
   const cur = client.scopeNow();
   return client.epoch() === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig;
@@ -153,13 +167,13 @@ function inputValue(target: HTMLElement): string {
 
 export async function packHandoffBrief(
   client: CompanionClient,
-  opts: { readonly alive?: () => boolean } = {},
+  opts: { readonly alive?: () => boolean; readonly allowBriefFallback?: boolean } = {},
 ): Promise<string> {
-  const { state } = client, atEpoch = client.epoch();
+  const { state } = client, atEpoch = client.epoch(), allowFallback = opts.allowBriefFallback !== false;
   const isAlive = (): boolean => atEpoch === client.epoch() && opts.alive?.() !== false;
   const fallbackBriefGet = async (): Promise<string> => {
     const built = client.scopeNow();
-    if (!built.ok || built.remote) return "";
+    if (!allowFallback || !built.ok || built.remote) return "";
     const atSeq = client.briefWriteSeq();
     const res = await client.callRpc("companion:brief:get", {}, { op: "brief-get" });
     if (!isAlive()) return "";
@@ -188,7 +202,7 @@ export async function packHandoffBrief(
         if (companionErrorCode(err) !== "REVISION_CONFLICT" || !isAlive()) throw err;
         card = await fetchCard();
         if (!isAlive()) return "";
-        if (!card || card.items.length === 0) return fallbackBriefGet();
+        if (!card || card.items.length === 0) return allowFallback ? fallbackBriefGet() : "";
         req = sendPack(card); atSeq = client.briefWriteSeq(); res = await req;
       }
       if (!isAlive()) return "";
@@ -197,7 +211,7 @@ export async function packHandoffBrief(
       return pkg;
     }
   }
-  return fallbackBriefGet();
+  return allowFallback ? fallbackBriefGet() : "";
 }
 
 export function createCompanionActions(deps: CompanionActionsDeps): CompanionActions {
@@ -388,6 +402,24 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
         return { redaction: { customRules: rules } };
       });
     },
+    "companion-set-mode": (el, id) => {
+      const mode = (typeof el.getAttribute === "function" ? el.getAttribute("data-mode") : null) ?? el.dataset?.["mode"] ?? (id === "stable" || id === "active" ? id : "");
+      if ((mode !== "stable" && mode !== "active") || !matchesBoundStrategyScope(client, el)) return;
+      const scope = client.loadedScope();
+      if (!scope || scope.remote || !client.isProtocolV3()) { ctx.toast(tr("远端会话只读：项目模式请在本机项目会话中修改。", "Remote sessions are read-only — change project mode in a local session.")); return; }
+      void client.applyStrategy({ op: "setMode", mode }).then(() => { if (isLiveTarget(client, scope)) deps.renderPanes(); }, (e) => { if (isLiveTarget(client, scope)) deps.fail(e); });
+    },
+    "companion-export-strategy": () => {
+      const emptyToast = (): void => { ctx.toast(tr("项目战略卡为空，暂无需导出", "Project strategy card is empty — nothing to export.")); };
+      if (state.strategyCard && state.strategyCard.items.length === 0) { emptyToast(); return; }
+      const atEpoch = client.epoch();
+      void packHandoffBrief(client, { alive: () => atEpoch === client.epoch() && !ctx.isDisposed(), allowBriefFallback: false }).then(async (md) => {
+        if (atEpoch !== client.epoch() || ctx.isDisposed()) return;
+        if (!md) { emptyToast(); return; }
+        await ctx.copyText(md);
+        if (atEpoch === client.epoch() && !ctx.isDisposed()) ctx.toast(tr("已复制脱敏战略卡，去新对话粘贴即可。", "Redacted strategy card copied — paste it into a new chat."));
+      }).catch((e) => { if (atEpoch === client.epoch() && !ctx.isDisposed()) deps.fail(e); });
+    },
   };
 
   const input = (event: Event): boolean => {
@@ -412,51 +444,32 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     const checked = (target as HTMLInputElement).checked === true;
     const value = typeof target.value === "string" ? target.value : "";
     const save = (patch: SettingsUpdate): void => { void client.saveSettings(patch); };
-    const redPatch = (patch: Partial<CompanionSettings["redaction"]>): void => {
-      save({ redaction: patch });
-    };
+    const redPatch = (patch: Partial<CompanionSettings["redaction"]>): void => { save({ redaction: patch }); };
     const lines = (v: string): string[] => v.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    if (name === "companionBackend") {
-      save(buildBackendSwitchPatch(narrowBackend(value) ?? "muse-code", state.models));
-    } else if (name === "companionModel") {
+    if (name === "companionBackend") { save(buildBackendSwitchPatch(narrowBackend(value) ?? "muse-code", state.models)); }
+    else if (name === "companionModel") {
       const preset = state.models.find((m) => m.modelId === value && m.backend === settings.backend);
       save({ modelId: value, ...(preset ? { effort: preset.effort } : {}) });
-    } else if (name === "companionEffort") {
-      save({ effort: value === "low" || value === "medium" || value === "high" || value === "xhigh" ? value : "max" });
-    } else if (name === "companionTimeout") {
-      save({ timeoutSecs: clampTimeoutSecs(Number(value)) });
-    } else if (name === "companionBlockApiKeyFallback") {
-      save({ blockApiKeyFallback: checked });
-    } else if (name === "companionEnforceContributorOff") {
-      save({ enforceContributorOff: checked });
-    } else if (name === "companionSkin") {
-      save({ skin: value === "claude-pixel" ? "claude-pixel" : "muse-3d" });
-    } else if (name === "companionLively") {
-      save({ livelyMotion: checked });
-    } else if (name === "companionRedPersonal") {
-      redPatch({ personal: checked });
-    } else if (name === "companionRedSecrets") {
-      return true; // hard secrets stay locked on
-    } else if (name.startsWith("companionRedKind-")) {
+    } else if (name === "companionEffort") { save({ effort: value === "low" || value === "medium" || value === "high" || value === "xhigh" ? value : "max" }); }
+    else if (name === "companionTimeout") { save({ timeoutSecs: clampTimeoutSecs(Number(value)) }); }
+    else if (name === "companionBlockApiKeyFallback") { save({ blockApiKeyFallback: checked }); }
+    else if (name === "companionEnforceContributorOff") { save({ enforceContributorOff: checked }); }
+    else if (name === "companionSkin") { save({ skin: value === "claude-pixel" ? "claude-pixel" : "muse-3d" }); }
+    else if (name === "companionLively") { save({ livelyMotion: checked }); }
+    else if (name === "companionRedPersonal") { redPatch({ personal: checked }); }
+    else if (name === "companionRedSecrets") { return true; } // hard secrets stay locked on
+    else if (name.startsWith("companionRedKind-")) {
       const kind = name.slice("companionRedKind-".length);
       save(current => ({ redaction: { kinds: { ...current.redaction.kinds, [kind]: checked } } }));
-    } else if (name === "companionCustomWords") {
-      redPatch({ customWords: lines(value) });
-    } else if (name === "companionAllowWords") {
-      redPatch({ allowWords: lines(value) });
-    } else if (name === "companionBlockKinds") {
-      redPatch({ blockKinds: lines(value) });
-    } else if (name === "companionRuleAction") {
-      state.ruleAction = value === "Block" || value === "Allow" ? value : "Mask";
-    } else if (name === "companionMaxRounds") {
-      save({ supervision: { maxRounds: clampMaxRounds(Number(value)) } });
-    } else if (name === "companionL2Experimental") {
-      void deps.setAutopilot(checked);
-    } else if (name === "companionAdvisorEnabled") {
-      save({ advisor: { enabled: checked } });
-    } else if (name === "companionAdvisorAuto") {
-      save({ advisor: { autoEscalate: checked } });
-    } else if (name.startsWith("companionAdvisor")) {
+    } else if (name === "companionCustomWords") { redPatch({ customWords: lines(value) }); }
+    else if (name === "companionAllowWords") { redPatch({ allowWords: lines(value) }); }
+    else if (name === "companionBlockKinds") { redPatch({ blockKinds: lines(value) }); }
+    else if (name === "companionRuleAction") { state.ruleAction = value === "Block" || value === "Allow" ? value : "Mask"; }
+    else if (name === "companionMaxRounds") { save({ supervision: { maxRounds: clampMaxRounds(Number(value)) } }); }
+    else if (name === "companionL2Experimental") { void deps.setAutopilot(checked); }
+    else if (name === "companionAdvisorEnabled") { save({ advisor: { enabled: checked } }); }
+    else if (name === "companionAdvisorAuto") { save({ advisor: { autoEscalate: checked } }); }
+    else if (name.startsWith("companionAdvisor")) {
       const keys: Record<string, CompanionAdvisorLimitKey> = {
         companionAdvisorCooldown: "cooldownMins", companionAdvisorMaxAuto: "maxAutoPerThread",
         companionAdvisorDirty: "dirtyFilesThreshold", companionAdvisorHygiene: "turnsHygieneThreshold",
@@ -466,9 +479,15 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
       const key = keys[name]; if (!key) return false;
       const patch: Partial<CompanionAdvisorSettings> = { [key]: clampAdvisorInt(key, Number(value)) };
       save({ advisor: patch });
-    } else {
-      return false;
-    }
+    } else if (name === "companionSensitivity" || name === "companionTabLength" || name.startsWith("companionSymptom-")) {
+      const scope = client.loadedScope(); if (!matchesBoundStrategyScope(client, target) || !scope || scope.remote || !client.isProtocolV3()) return true;
+      let patch: SupervisionPreferencePatch | null = null;
+      if (name === "companionSensitivity") patch = { sensitivity: value === "low" || value === "high" ? value : "normal" };
+      else if (name === "companionTabLength") patch = { tabLength: value === "short" || value === "long" ? value : "medium" };
+      else { const sym = SYMPTOM_KINDS.find((k) => k === name.slice("companionSymptom-".length)); if (sym) patch = { symptom: sym, enabled: checked }; }
+      const nextPatch = patch; if (!nextPatch) return true;
+      void client.applyStrategy({ op: "setPreferences", preferences: (latest) => mergeSupervisionPreference(latest, nextPatch) }).then(() => { if (isLiveTarget(client, scope)) deps.renderPanes(); }, (e) => { if (isLiveTarget(client, scope)) deps.fail(e); });
+    } else { return false; }
     return true;
   };
 

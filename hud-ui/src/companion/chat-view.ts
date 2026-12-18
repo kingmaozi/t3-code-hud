@@ -108,14 +108,14 @@ export function optionsHtml(
 
 export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { tr, esc } = helpers;
-  const busyDisabled = Boolean(vm.loadingText || vm.busy) ? " disabled" : "";
+  const modeDisabled = Boolean(vm.loadingText || vm.busy || vm.remoteMode === true) ? " disabled" : "";
   const modeLabel = vm.strategyMode === "active"
     ? tr("🚀 积极", "🚀 Active")
     : tr("🛡️ 稳定", "🛡️ Stable");
   return `<div class="t3-comp-topbar">` +
     `<button type="button" class="t3-comp-topbar-tab${!vm.memoryBookOpen ? " is-active" : ""}" data-bubble-action="view-chat">${esc(tr("对话", "Chat"))}</button>` +
     `<button type="button" class="t3-comp-topbar-tab${vm.memoryBookOpen ? " is-active" : ""}${vm.memoryAttention ? " is-attention" : ""}" data-bubble-action="view-steward">${esc(tr("记忆", "Memory"))}</button>` +
-    `<button type="button" class="t3-comp-mode-capsule" data-bubble-action="strategy-mode-toggle"${busyDisabled}>${esc(modeLabel)}</button>` +
+    `<button type="button" class="t3-comp-mode-capsule" data-bubble-action="strategy-mode-toggle"${modeDisabled}>${esc(modeLabel)}</button>` +
     `<span class="t3-comp-topbar-spacer"></span>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="toggle-dock" aria-label="${esc(tr("浮窗/通栏切换", "Toggle floating/docked"))}">◫</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="open-settings" aria-label="${esc(tr("设置", "Settings"))}">⚙</button>` +
@@ -194,6 +194,13 @@ export function observationsOf(input: {
     out.push(tr(`已自动核对 ${threadState.rounds} 轮`, `Auto-checked ${threadState.rounds} rounds`));
   }
   const seen = new Set<string>();
+  for (const obs of threadState?.observations ?? []) {
+    if (!obs.kind) continue;
+    const label = tr(`${obs.kind} · 命中 ${obs.hitCount} 次`, `${obs.kind} · hit ${obs.hitCount}x`);
+    if (seen.has(label)) continue;
+    seen.add(label);
+    out.push(label);
+  }
   let gapCount = 0;
   for (const g of brief?.openGaps ?? []) {
     const t = g.text.trim();

@@ -160,7 +160,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       client.stopScope(refs.autoArmedScopePayload); refs.autoArmedScopePayload = null;
     }
     lastScopePayload = built.ok ? built.scope : null;
-    state.threadState = null; state.claims = []; state.ledgerRevision = 0; state.lastFinal = null;
+    state.threadState = null; state.claims = []; state.ledgerRevision = 0; state.lastFinal = null; state.lastSupervision = null; state.lastExecutionDraft = null;
     state.evidencePreview = null; state.redactionStats = null; state.rewriteText = ""; state.forgetTerm = "";
     state.errorText = state.scopeHint = ""; state.busyOp = null; state.brief = null; state.briefMarkdown = "";
     state.lastAdvice = null; state.briefRuleText = ""; state.chatTurns = []; state.projectChatTurns = []; state.projectChatLoaded = false;

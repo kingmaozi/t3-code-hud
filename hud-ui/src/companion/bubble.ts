@@ -292,8 +292,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     const target = event.target as Element | null;
     const btn = target?.closest?.("[data-bubble-action]") as HTMLElement | null;
     if (!btn) return;
-    if ((btn as HTMLButtonElement).disabled === true || btn.getAttribute?.("disabled") !== null) return;
     const action = btn.getAttribute?.("data-bubble-action") ?? "";
+    if (action !== "strategy-mode-toggle" && (("disabled" in btn && btn.disabled === true) || btn.getAttribute?.("disabled") !== null)) return;
     if (action === "close" || action === "dismiss") {
       hide();
       opts.onDismiss?.();
@@ -343,8 +343,9 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     if (target?.getAttribute?.("data-bubble-input") !== "true") return;
     const key = (event as KeyboardEvent).key ?? "";
     const composing = (event as KeyboardEvent).isComposing === true || target.isComposing === true;
-    if (key === "Escape" && !composing && !lastDocked && ((target as HTMLInputElement).value ?? "") === "") {
-      event.preventDefault?.(); hide(); opts.onDismiss?.(); return;
+    if (key === "Escape" && !composing) {
+      if (host.querySelector?.('[data-armory-menu="true"]') || host.querySelector?.("[data-armory-command]")) { event.preventDefault?.(); opts.onBubbleAction?.("armory-close", target); return; }
+      if (!lastDocked && ((target as HTMLInputElement).value ?? "") === "") { event.preventDefault?.(); hide(); opts.onDismiss?.(); return; }
     }
     if (key !== "Enter" || composing) return;
     event.preventDefault?.();
