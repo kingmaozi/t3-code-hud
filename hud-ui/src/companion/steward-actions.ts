@@ -1,9 +1,8 @@
-// Steward memory actions: pin/pin-all/forget ledger claims and add/dismiss brief rules.
+// Steward memory actions: pin/pin-all/forget ledger claims and edit strategy rules.
 
 import { narrowChatHistory } from "./chat-history";
-import { scopeSignatureOf, type CompanionClient, type LoadedScope } from "./companion-client";
-import { narrowProjectBrief } from "./handoff-types";
-import { companionErrorCode, isRecord } from "./types";
+import { scopeSignatureOf, staleError, type CompanionClient, type LoadedScope } from "./companion-client";
+import { companionErrorCode, type CompanionClaim } from "./types";
 
 export interface StewardActionsDeps {
   readonly tr: (zh: string, en: string) => string;
@@ -64,6 +63,22 @@ export function liveTargetSnapshot(
   return null;
 }
 
+type RuleChange = { op: "add"; item: { kind: "redline" | "goal"; text: string } } | { op: "remove"; id: string };
+export async function applyStrategyRule(client: CompanionClient, target: LoadedScope, change: RuleChange): Promise<void> {
+  const card = client.state.strategyCard;
+  if (!card || !client.isProtocolV3() || (change.op === "remove" && !card.items.some(item => item.id === change.id))) throw staleError();
+  try {
+    await client.callRpc("companion:strategy:apply", { ...change, baseRevision: card.revision }, { target });
+  } catch (error) {
+    if (companionErrorCode(error) === "REVISION_CONFLICT" && isLiveTarget(client, target)) await client.loadStrategy();
+    throw error;
+  }
+}
+
+export function claimRule(claim: CompanionClaim): { kind: "redline" | "goal"; text: string } {
+  return { kind: claim.kind === "prohibition" || claim.polarity === "forbid" ? "redline" : "goal", text: claim.text };
+}
+
 export function createStewardActions(deps: StewardActionsDeps): StewardActions {
   const { tr, client } = deps;
   let busy = false;
@@ -83,26 +98,27 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
   };
   const hasClaim = (id: string): boolean => client.state.claims.some((claim) => claim.id === id);
 
-  const applyBrief = (res: Record<string, unknown>): void => {
-    if (!isRecord(res["brief"])) return;
-    client.state.brief = narrowProjectBrief(res["brief"]);
-    if (typeof res["markdown"] === "string") client.state.briefMarkdown = res["markdown"];
-  };
-
   const confirmOnceWithRetry = async (claimId: string, snap: LoadedScope): Promise<boolean> => {
     if (!sameTarget(snap) || !hasClaim(claimId)) return false;
-    const confirm = () => client.callRpc("companion:ledger:confirm", { id: claimId }, { op: "steward-pin", target: snap });
-    try {
-      await confirm();
+    const confirm = async () => {
+      const claim = client.state.claims.find(c => c.id === claimId);
+      if (!claim || !client.isProtocolV3() || !client.state.strategyCard) return false;
+      await client.callRpc("companion:ledger:confirm", { id: claimId }, { op: "steward-pin", target: snap });
       return sameTarget(snap);
+    };
+    try {
+      if (!(await confirm())) return false;
     } catch (error) {
       if (companionErrorCode(error) !== "REVISION_CONFLICT") throw error;
       if (!sameTarget(snap)) return false;
       await client.loadThread();
       if (!sameTarget(snap) || !hasClaim(claimId)) return false;
-      await confirm();
-      return sameTarget(snap);
+      if (!(await confirm())) return false;
     }
+    const claim = client.state.claims.find(c => c.id === claimId);
+    if (!claim || !sameTarget(snap)) return false;
+    await applyStrategyRule(client, snap, { op: "add", item: claimRule(claim) });
+    return sameTarget(snap);
   };
 
   const pinClaim = async (claimId: string): Promise<void> => {
@@ -205,18 +221,15 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     if (busy || deps.isDisposed() || deps.isConfigBusy() || deps.isBusy()) return;
     if (!ruleId) return;
     const snap = snapshot();
-    if (!snap || snap.remote || !client.state.brief?.confirmedRules.some((rule) => rule.id === ruleId)) return;
+    if (!snap || snap.remote || !client.state.strategyCard?.items.some((rule) => rule.id === ruleId)) return;
     busy = true;
     deps.repaint();
     try {
       if (!sameTarget(snap)) return;
       if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return;
       if (!sameTarget(snap)) return;
-      const req = client.callRpc("companion:brief:dismiss", { id: ruleId }, { op: "steward-dismiss", target: snap });
-      const writeSeq = client.briefWriteSeq();
-      const res = await req;
-      if (!sameTarget(snap) || writeSeq !== client.briefWriteSeq()) return;
-      applyBrief(res);
+      await applyStrategyRule(client, snap, { op: "remove", id: ruleId });
+      if (!sameTarget(snap)) return;
       deps.repaint();
     } catch (error) {
       if (sameTarget(snap)) {
@@ -241,11 +254,8 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
       if (!sameTarget(snap)) return false;
       if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return false;
       if (!sameTarget(snap)) return false;
-      const req = client.callRpc("companion:brief:promote", { text: trimmed }, { op: "steward-add-rule", target: snap });
-      const writeSeq = client.briefWriteSeq();
-      const res = await req;
-      if (!sameTarget(snap) || writeSeq !== client.briefWriteSeq()) return false;
-      applyBrief(res);
+      await applyStrategyRule(client, snap, { op: "add", item: { kind: "redline", text: trimmed } });
+      if (!sameTarget(snap)) return false;
       deps.toast(tr("已记入跨会话项目红线", "Saved to cross-chat project rules"));
       deps.repaint();
       return true;

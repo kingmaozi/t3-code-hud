@@ -119,8 +119,8 @@ pub fn config(self) -> CompanionModelConfig
 | `companion:ledger:forget` | S + `{id:string}` 或 `{term:string}` | `{revision}`，撤销指定条目及依赖，或添加遗忘规则 |
 | `companion:evidence:read` | S + `{messageId,around?:number,offset?:number}` 或 S + `{nodeId}` | `{messages:Message[],truncated:boolean}`，around 上限 5，offset 按 UTF-8 字节计 |
 | `companion:redaction:stats` | S | `{messages:number,blocked:number}`，当前镜像消息数和阻断版本数 |
-| `companion:supervise:start` | S | `{supervising:true,maxRounds,l2AutoSendExperimental}` |
-| `companion:supervise:stop` | S | `{supervising:false,maxRounds,l2AutoSendExperimental}`，取消自动巡检，保留已确认发送计数 |
+| `companion:supervise:start` | S | `{supervising:true,sessionRevision,authGeneration,maxRounds,l2AutoSendExperimental}`，开启时两个版本号各加 1，重复开启返回当前值 |
+| `companion:supervise:stop` | S | `{supervising:false,sessionRevision,authGeneration,maxRounds,l2AutoSendExperimental}`，关闭时两个版本号各加 1，重复关闭返回当前值。取消自动巡检，保留已确认发送计数 |
 | `companion:strategy:get` | S | `{revision,mode,items,preferences,ephemeral}`，本地按项目共享，远端按会话留在内存 |
 | `companion:strategy:apply` | S + `{baseRevision,op,...}` | 更新后返回战略卡。packHandoff 只返回 `{revision,handoffPackage}` |
 | `companion:session:apply` | S + `{baseRevision,op,...}` | `{sessionRevision,modelOverride,pendingL2,rounds,grill}` |

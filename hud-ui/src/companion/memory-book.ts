@@ -7,11 +7,13 @@ import {
   type CompanionAdvisorHint,
   type CompanionBrief,
 } from "./handoff-types";
+import type { CompanionStrategyCard } from "./protocol-v3";
 import type { CompanionClaim, CompanionFinal, CompanionThreadState } from "./types";
 import { renderProjectHistoryHtml, type CompanionChatTurn } from "./chat-history";
 
 export interface MemoryBookInput {
   readonly brief: CompanionBrief | null;
+  readonly strategyCard: CompanionStrategyCard | null;
   readonly threadState: CompanionThreadState | null;
   readonly lastFinal: CompanionFinal | null;
   readonly advice: CompanionAdvisorAdvice | null;
@@ -116,7 +118,7 @@ function renderAnchoredSection(
 }
 
 function renderRulesSection(
-  brief: CompanionBrief | null,
+  card: CompanionStrategyCard | null,
   localProject: boolean,
   ruleDraft: string,
   busy: boolean,
@@ -130,14 +132,13 @@ function renderRulesSection(
       `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="steward-add-rule"${dis}>${esc(tr("记住", "Save"))}</button>` +
       `</div>`
     : "";
-  const rules = (brief?.confirmedRules ?? [])
-    .map((r) => ({ id: r.id, text: r.text.trim(), kind: r.kind, polarity: r.polarity }))
+  const rules = (card?.items ?? [])
     .filter((r) => Boolean(r.text))
     .slice(0, 8);
   const body = rules.length === 0
     ? `<p>${esc(tr("暂无记录", "No records yet"))}</p>`
     : rules.map((r) => {
-        const isForbid = r.kind === "prohibition" || r.polarity === "forbid";
+        const isForbid = r.kind === "redline";
         const badge = isForbid ? tr("🔴 红线", "🔴 Red line") : tr("📌 要求", "📌 Rule");
         return `<div class="t3-comp-mem-card t3-comp-rule-card">` +
           `<span class="t3-comp-mem-badge ${isForbid ? "is-forbid" : "is-req"}">${esc(badge)}</span>` +
@@ -169,7 +170,7 @@ export function renderMemoryBookHtml(input: MemoryBookInput): string {
     ? renderStewardBanner(hint, advisorDisabled, busy, tr, esc)
     : "";
   const anchoredSec = renderAnchoredSection(input.claims ?? [], busy, tr, esc);
-  const rulesSec = renderRulesSection(brief, input.localProject === true, input.ruleDraft ?? "", busy, tr, esc);
+  const rulesSec = renderRulesSection(input.strategyCard, input.localProject === true, input.ruleDraft ?? "", busy, tr, esc);
 
   const current: string[] = [];
   const snap = brief?.workspaceSnapshot ?? threadState?.workspaceSummary ?? null;

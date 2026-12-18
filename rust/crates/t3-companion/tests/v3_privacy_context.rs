@@ -719,3 +719,26 @@ fn r2_replay_restores_business_words_only() -> Result<()> {
     assert_eq!(replay["analysis"].get("primary_action"), Some(&Value::Null));
     Ok(())
 }
+
+#[test]
+fn supervise_returns_current_session_authorization() -> Result<()> {
+    let f = Fixture::new("supervise-authorization")?;
+    let p = params();
+    let initial = call(&f.1, "thread:state", &p);
+    for (action, active, delta) in [
+        ("supervise:start", true, 1),
+        ("supervise:start", true, 1),
+        ("supervise:stop", false, 2),
+        ("supervise:stop", false, 2),
+    ] {
+        let reply = call(&f.1, action, &p);
+        let current = call(&f.1, "thread:state", &p);
+        assert_eq!(reply["supervising"], active);
+        for field in ["sessionRevision", "authGeneration"] {
+            let base = initial[field].as_u64().ok_or(Error::Invalid)?;
+            assert_eq!(reply[field], base + delta, "{action} {field}");
+            assert_eq!(reply[field], current[field]);
+        }
+    }
+    Ok(())
+}

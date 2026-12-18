@@ -1,5 +1,6 @@
 // M8 autopilot: high-risk draft guard, safe composer send, and countdown controller.
 
+import { executionTemplate, type createL2Permit } from "./l2-permit";
 import { findMainComposerShell } from "./mascot-anchor";
 import {
   collectComposerGuardState,
@@ -8,7 +9,7 @@ import {
   safeFillComposer,
   type SafeFillOptions,
 } from "./tiptap-fill";
-import type { CompanionVerdict } from "./types";
+import { companionErrorCode, type CompanionVerdict } from "./types";
 
 const HIGH_RISK_RULES: readonly (readonly [RegExp, string])[] = [
   [/\brm\b(?=[^\n;&|]*(?:-[a-z]*r|--recursive))(?=[^\n;&|]*(?:-[a-z]*f|--force))/i, "包含危险删除命令 (rm -rf)"],
@@ -43,6 +44,7 @@ export function findMainSendButton(doc: Document | null | undefined, pathname?: 
   if (!candidates.length) {
     try { candidates = Array.from(shell.querySelectorAll("button")); } catch { candidates = []; }
   }
+  let unique: HTMLButtonElement | null = null;
   for (const el of candidates) {
     const btn = el as HTMLButtonElement;
     const label = btn.getAttribute?.("aria-label") ?? "";
@@ -51,9 +53,11 @@ export function findMainSendButton(doc: Document | null | undefined, pathname?: 
     const disabledAttr = typeof btn.getAttribute === "function" ? btn.getAttribute("disabled") : null;
     if (disabledAttr !== null) continue;
     if (btn.getAttribute?.("aria-busy") === "true") continue;
-    return btn;
+    if (btn.hidden || btn.getAttribute?.("aria-disabled") === "true") continue;
+    if (unique) return null;
+    unique = btn;
   }
-  return null;
+  return unique;
 }
 
 export interface SafeSendOptions extends SafeFillOptions {
@@ -76,7 +80,7 @@ export async function safeSendComposer(draft: string, opts: SafeSendOptions = {}
   const now = opts.now ?? (() => Date.now());
   const delay = opts.delay ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const doc = opts.document ?? (typeof document !== "undefined" ? document : null);
-  const expected = draft.trim();
+  const expected = draft;
   const start = now();
   const deadline = start + waitMs;
   const maxSteps = Math.max(1, Math.ceil(waitMs / stepMs) + 2);
@@ -91,12 +95,13 @@ export async function safeSendComposer(draft: string, opts: SafeSendOptions = {}
     if (g.hasQueuedTurn) return { sent: false, filled: true, reason: "has_queued_turn" };
     if (g.answeringQuestion) return { sent: false, filled: true, reason: "answering_question" };
     if (g.hasComposerAtom) return { sent: false, filled: true, reason: "composer_atom" };
-    if (inspectDocEmpty(collected.editor.state.doc).text.trim() !== expected) {
+    if (inspectDocEmpty(collected.editor.state.doc).text !== expected) {
       return { sent: false, filled: true, reason: "draft_changed" };
     }
     if (now() > deadline) break;
     const btn = findMainSendButton(doc, opts.pathname);
     if (btn) {
+      if (opts.shouldAbort?.()) return { sent: false, filled: true, reason: "aborted" };
       try { btn.click(); return { sent: true, filled: true }; } catch { return { sent: false, filled: true, reason: "click_failed" }; }
     }
     const remain = deadline - now();
@@ -116,11 +121,16 @@ export interface AutopilotEvalInput {
   readonly isRemote: boolean; readonly verdict: CompanionVerdict; readonly draft: string | null | undefined;
   readonly rounds: number; readonly maxRounds: number;
   readonly decisionKind?: string | null;
+  readonly protocolVersion?: number | null; readonly schemaVersion: unknown;
+  readonly sourceSequence?: number; readonly authGeneration?: number;
+  readonly executionIntent?: string | null;
+  readonly draftSource?: string;
 }
 
 export interface AutopilotEvalResult { readonly scheduled: boolean; readonly pausedReason: string | null; }
 
 export interface AutopilotDeps {
+  readonly permit?: ReturnType<typeof createL2Permit>;
   readonly document?: Document | null; readonly isDisposed?: () => boolean; readonly epoch?: () => number;
   readonly scopeKey?: () => string | null;
   readonly stillActive?: () => boolean; readonly countdownSecs?: number; readonly countdownSeconds?: number;
@@ -138,7 +148,7 @@ export interface AutopilotController {
   isPending(): boolean;
   snapshot(): AutopilotState;
   evaluateAndSchedule(input: AutopilotEvalInput): AutopilotEvalResult;
-  cancel(reason?: string): void;
+  revalidate(): void; cancel(reason?: string): void;
   hardStop(reason?: string): void;
   clearHardStop(): void;
   isHardStopped(): boolean;
@@ -152,7 +162,7 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
   const sendFn = deps.safeSend ?? safeSendComposer;
   let disposed = false;
   let hardStopped = false;
-  let sending = false;
+  let sending = false, validatePending: (() => boolean) | null = null;
   let token = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const listeners: Array<() => void> = [];
@@ -165,7 +175,7 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
   const emit = (): void => { if (!isDisposed()) deps.onStateChange?.(getState()); };
   const clearListeners = (): void => { for (const off of listeners.splice(0)) { try { off(); } catch { /* detached */ } } };
   const clearPending = (): void => {
-    sending = false;
+    sending = false; validatePending = null;
     if (timer !== null) { cancelTimer(timer); timer = null; }
     clearListeners();
   };
@@ -213,7 +223,7 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
     }
   };
   const evaluateAndSchedule = (input: AutopilotEvalInput): AutopilotEvalResult => {
-    if (isDisposed()) return { scheduled: false, pausedReason: null };
+    if (isDisposed() || sending || deps.permit?.authorizationChanged?.(input)) return { scheduled: false, pausedReason: null };
     if (input.verdict !== "missing_items") consecutiveMissing = 0;
     if (hardStopped) return pauseWith(state.pausedReason ?? "已手动暂停托管，保留监工。");
     if (!input.supervising || !input.l2AutoSendExperimental || input.muted) return { scheduled: false, pausedReason: null };
@@ -225,15 +235,19 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
       token += 1;
       return pauseWith("自动托管仅支持本机项目会话，远端会话请使用非托管预测。");
     }
-    const trimmed = (input.draft ?? "").trim();
+    const trimmed = executionTemplate(input.executionIntent);
     if (input.decisionKind === "ready_to_close") return pauseWith("已全部完成，托管已结束。");
     if (input.decisionKind === "ask_decision") return pauseWith("主 AI 正在等你拍板，自动托管已暂停。");
     if (input.verdict === "waiting_user") return pauseWith("主 AI 正在等你回答，自动托管已暂停。");
     if (input.verdict === "insufficient_evidence") return pauseWith("证据不足，自动托管已暂停，请人工确认。");
-    if (!trimmed) return pauseWith("没有可自动发送的草稿，自动托管已暂停。");
+    if (!input.draft?.trim() || !trimmed) return pauseWith("没有可自动发送的草稿，自动托管已暂停。");
     if (input.rounds >= input.maxRounds) return pauseWith(`已达最大托管轮次（${input.maxRounds} 轮），自动托管已暂停。`);
     const doc = deps.document ?? (typeof document !== "undefined" ? document : null);
     if (doc?.hidden === true) return pauseWith("页面在后台，自动托管已暂停。");
+    if (input.protocolVersion !== 3 || input.schemaVersion !== 3) return pauseWith("协议版本未就绪（需要 V3），自动托管已暂停。");
+    if (input.draftSource === "suggested_reply" || input.draftSource === "primary_action") return pauseWith("建议回复仅供人工采纳，自动托管已暂停。");
+    const permit = deps.permit;
+    if (!permit?.valid(input) || deps.stillActive?.() === false) return pauseWith("当前会话未满足发送条件，自动托管已暂停。");
     if (input.verdict === "missing_items") {
       consecutiveMissing += 1;
       if (consecutiveMissing >= 2) {
@@ -242,9 +256,9 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
         return res;
       }
     }
-    const risk = detectHighRiskDraft(trimmed);
+    const risk = detectHighRiskDraft(input.draft);
     if (risk) return pauseWith(`命中高风险拦截（${risk}），已暂停自动发送，保留手工卡片。`);
-    const fillOpts: SafeSendOptions = { document: doc, ...(deps.fillOptions?.() ?? {}) };
+    const fillOpts: SafeSendOptions = { document: doc, ...deps.fillOptions?.() };
     const collected = collectComposerGuardState(fillOpts);
     if (!collected.editor || !evaluateFillGuards(collected.guards).ok) return pauseWith("输入框当前不空闲，自动托管已暂停。");
     const totalSecs = Math.max(0, Math.round(deps.countdownSecs ?? deps.countdownSeconds ?? 3));
@@ -254,11 +268,14 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
     state = { active: true, remainingSecs: totalSecs, draft: trimmed, round: nextRound, maxRounds: input.maxRounds, pausedReason: null };
     attachUserListeners(doc);
     emit();
+    let ownedId: string | undefined;
     const stillValid = (): boolean =>
       !isDisposed() && !hardStopped && myToken === token && doc?.hidden !== true
       && (deps.epoch ? deps.epoch() === atEpoch : true)
       && (deps.scopeKey ? deps.scopeKey() === startedScope : true)
-      && (deps.stillActive ? deps.stillActive() : true);
+      && (deps.stillActive ? deps.stillActive() : true)
+      && input.schemaVersion === 3 && permit.valid(input, ownedId);
+    validatePending = stillValid;
     const tick = (): void => {
       timer = null;
       if (!stillValid() || !state.active) {
@@ -269,13 +286,12 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
       const rem = state.remainingSecs - 1;
       if (rem > 0) { state = { ...state, remainingSecs: rem }; emit(); timer = later(tick, 1000); return; }
       if (!stillValid()) { clearPending(); state = { ...state, active: false, remainingSecs: 0 }; emit(); return; }
-      clearPending();
       state = { ...state, active: false, remainingSecs: 0 };
-      const sendOpts: SafeSendOptions = { document: doc, ...(deps.fillOptions?.() ?? {}), shouldAbort: () => !stillValid() };
+      const sendOpts: SafeSendOptions = { document: doc, ...deps.fillOptions?.(), shouldAbort: () => !stillValid() };
       sending = true;
       const finishSend = (res: SafeSendResult): void => {
         if (myToken !== token) return;
-        sending = false;
+        clearPending();
         if (isDisposed() || (deps.epoch && deps.epoch() !== atEpoch) || (deps.scopeKey && deps.scopeKey() !== startedScope)) return;
         if (res.sent) {
           state = { ...state, active: false, remainingSecs: 0, draft: null, pausedReason: null };
@@ -287,12 +303,37 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
           emit();
         }
       };
-      void sendFn(trimmed, sendOpts).then(finishSend, () => finishSend({ sent: false, filled: false, reason: "send_failed" }));
+      const sendOnce = async (): Promise<SafeSendResult> => {
+        const attempt = await permit.claim(input, stillValid);
+        ownedId = attempt.attemptId;
+        let result: SafeSendResult = { sent: false, filled: false, reason: "aborted" };
+        try {
+          if (stillValid()) {
+            clearListeners();
+            result = await sendFn(trimmed, sendOpts);
+          }
+        } finally {
+          await permit.report(attempt, result.sent);
+        }
+        return result;
+      };
+      void sendOnce().then(result => {
+        if (!result.sent && myToken === token) hardStopped = true;
+        finishSend(result);
+      }, (error) => {
+        if (!ownedId && ["STALE_CANDIDATE", "INVALID_PARAMS"].includes(companionErrorCode(error))) {
+          if (myToken === token) { consecutiveMissing = 0; cancel(); }
+          return;
+        }
+        if (myToken === token) hardStopped = true;
+        finishSend({ sent: false, filled: false, reason: "permit_failed" });
+      });
     };
     timer = later(tick, totalSecs > 0 ? 1000 : 0);
     return { scheduled: true, pausedReason: null };
   };
   return {
+    revalidate(): void { if (validatePending && !validatePending()) cancel("会话状态已改变，自动托管已暂停。"); },
     getState, isPending, snapshot: getState, evaluateAndSchedule, cancel, hardStop, clearHardStop, isHardStopped,
     reset(): void { hardStopped = false; token += 1; clearPending(); consecutiveMissing = 0; state = { active: false, remainingSecs: 0, draft: null, round: 0, maxRounds: 5, pausedReason: null }; emit(); },
     dispose(): void { disposed = true; token += 1; clearPending(); state = { ...state, active: false, remainingSecs: 0 }; },

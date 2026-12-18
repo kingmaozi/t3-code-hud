@@ -2,7 +2,7 @@
 // automatic completes stay silent. Every dynamic string passes ctx.esc.
 
 import type { CompanionFinal, CompanionRoute } from "./types";
-import { draftLabel } from "./bubble-ops";
+import { draftLabel } from "./chat-view";
 import { plainDraftText } from "./chat-history";
 import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel } from "./bubble-render";
 
@@ -55,12 +55,13 @@ export function buildBubbleFromFinal(
   tr: BubbleEscHelpers["tr"],
   opts?: { readonly automatic?: boolean; readonly mode?: string },
 ): BubbleViewModel | null {
-  const cleanDraft = final.primary_action?.draft_prompt ? plainDraftText(final.primary_action.draft_prompt) : null;
+  const suggestedRaw = typeof final.suggested_reply === "string" ? final.suggested_reply : null;
+  const cleanDraft = suggestedRaw?.trim() ? plainDraftText(suggestedRaw) : (final.primary_action?.draft_prompt ? plainDraftText(final.primary_action.draft_prompt) : null);
   const hasDraft = Boolean(cleanDraft);
   if (opts?.automatic === true && final.decision_kind === "ready_to_close") return null;
-  if (final.verdict === "complete" && opts?.automatic === true && !hasDraft) return null;
+  if (final.verdict === "complete" && opts?.automatic === true && !hasDraft && !final.execution_intent) return null;
   const isRewrite = opts?.mode === "rewrite";
-  const isPredict = opts?.mode === "predict_next" || (final.verdict === "complete" && opts?.automatic === true);
+  const isPredict = opts?.mode === "predict_next" || (final.verdict === "complete" && opts?.automatic === true && hasDraft);
   const tone: BubbleTone = isRewrite && hasDraft ? "rewrite" : toneOf(final.verdict);
   const title = isPredict
     ? tr("💡 下一步建议", "💡 Suggested next step")
@@ -123,11 +124,14 @@ interface BubbleShell {
   readonly handle: HTMLElement;
   readonly dynamic: HTMLElement;
   readonly input: HTMLInputElement;
-  readonly backendSelect: HTMLSelectElement;
-  readonly effortSelect: HTMLSelectElement;
+  readonly slashBtn: HTMLButtonElement;
+  readonly modelSelect: HTMLSelectElement;
   readonly askBtn: HTMLButtonElement;
-  readonly handoffBtn: HTMLButtonElement;
-  readonly drawerBtn: HTMLButtonElement;
+}
+
+interface OutsideEventTarget {
+  addEventListener?(type: string, listener: (event: Event) => void): void;
+  removeEventListener?(type: string, listener: (event: Event) => void): void;
 }
 
 function setBtnDisabled(btn: HTMLButtonElement, disabled: boolean): void {
@@ -182,8 +186,10 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   const host = opts.host;
   let visible = false;
   let disposed = false;
+  let lastDocked = false;
   let shell: BubbleShell | null = null;
   let dragCleanup: (() => void) | null = null;
+  let outsideCleanup: (() => void) | null = null;
   let lastTurnsCount = 0;
 
   const endDrag = (): void => {
@@ -263,26 +269,21 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       sel.setAttribute("aria-label", label);
       return sel;
     };
-    const pickers = doc.createElement("div");
-    pickers.className = "t3-comp-composer-pickers";
-    const backendSelect = makeSelect("backend", opts.tr("模型底座", "Model backend"));
-    const effortSelect = makeSelect("effort", opts.tr("思考档位", "Effort"));
-    pickers.appendChild(backendSelect);
-    pickers.appendChild(effortSelect);
-    const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", opts.tr("发送", "Send"));
+    const slashBtn = makeBtn("t3-comp-slash-btn", "open-armory", "/");
+    slashBtn.setAttribute("aria-label", opts.tr("/ 兵器库", "/ Armory"));
+    const modelSelect = makeSelect("modelOverride", opts.tr("模型胶囊", "Model capsule"));
+    modelSelect.className = "t3-comp-model-capsule";
+    const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", "↑");
+    askBtn.setAttribute("aria-label", opts.tr("发送", "Send"));
     const actions = doc.createElement("div");
     actions.className = "t3-comp-ask-actions";
-    actions.appendChild(pickers);
+    actions.appendChild(slashBtn);
+    actions.appendChild(modelSelect);
     actions.appendChild(askBtn);
-    const foot = doc.createElement("div");
-    foot.className = "t3-comp-bubble-foot";
-    const handoffBtn = makeBtn("t3-comp-bubble-link", "bubble-handoff", `📋 ${opts.tr("交接进度给新对话", "Hand off to a new chat")}`);
-    const drawerBtn = makeBtn("t3-comp-bubble-link", "open-drawer", opts.tr("工作台", "Workspace"));
-    foot.appendChild(handoffBtn); foot.appendChild(drawerBtn);
     form.appendChild(input); form.appendChild(actions);
-    root.appendChild(handle); root.appendChild(dynamic); root.appendChild(form); root.appendChild(foot);
+    root.appendChild(handle); root.appendChild(dynamic); root.appendChild(form);
     host.appendChild(root);
-    shell = { root, handle, dynamic, input, backendSelect, effortSelect, askBtn, handoffBtn, drawerBtn };
+    shell = { root, handle, dynamic, input, slashBtn, modelSelect, askBtn };
     return shell;
   };
 
@@ -341,8 +342,11 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     }
     if (target?.getAttribute?.("data-bubble-input") !== "true") return;
     const key = (event as KeyboardEvent).key ?? "";
-    if (key !== "Enter") return;
-    if ((event as KeyboardEvent).isComposing === true || target.isComposing === true) return;
+    const composing = (event as KeyboardEvent).isComposing === true || target.isComposing === true;
+    if (key === "Escape" && !composing && !lastDocked && ((target as HTMLInputElement).value ?? "") === "") {
+      event.preventDefault?.(); hide(); opts.onDismiss?.(); return;
+    }
+    if (key !== "Enter" || composing) return;
     event.preventDefault?.();
     opts.onBubbleSubmitInput?.(target);
   };
@@ -352,12 +356,38 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   host.addEventListener("change", onChange);
   host.addEventListener("keydown", onKeydown);
 
+  const docForOutside = host.ownerDocument;
+  const outsideTarget: OutsideEventTarget | null = docForOutside && typeof docForOutside.addEventListener === "function"
+    ? docForOutside : (docForOutside?.body ?? null);
+  const isOutsideExempt = (node: unknown): boolean => {
+    const el = node as Element | null | undefined;
+    if (!el || typeof el !== "object") return false;
+    if (el.id === "t3-comp-mascot-host" || el.id === "t3-hub-plugin-title-slot") return true;
+    if (el.classList?.contains?.("t3-comp-title-btn")) return true;
+    try {
+      if (typeof el.closest === "function" && (el.closest(".t3-comp-title-btn") || el.closest("#t3-hub-plugin-title-slot"))) return true;
+    } catch {}
+    return false;
+  };
+  const onOutsideClick = (event: Event): void => {
+    if (disposed || !visible || lastDocked) return;
+    const t = event.target as Node | null;
+    const doc = host.ownerDocument;
+    const path = event.composedPath?.() ?? [];
+    const mascot = doc.getElementById("t3-comp-mascot-host");
+    const titleSlot = doc.getElementById("t3-hub-plugin-title-slot");
+    if (path.includes(host) || (mascot && path.includes(mascot)) || (titleSlot && path.includes(titleSlot)) || path.some(isOutsideExempt)) return;
+    if (isOutsideExempt(t) || isOutsideExempt(t?.parentElement)) return;
+    try { if (t && (host.contains(t) || mascot?.contains(t) || titleSlot?.contains(t))) return; } catch { return; }
+    hide(); opts.onDismiss?.();
+  };
+  try {
+    outsideTarget?.addEventListener?.("click", onOutsideClick);
+    outsideCleanup = () => { try { outsideTarget?.removeEventListener?.("click", onOutsideClick); } catch {} };
+  } catch { outsideCleanup = null; }
+
   function hide(): void {
-    endDrag();
-    visible = false;
-    shell = null;
-    lastTurnsCount = 0;
-    host.innerHTML = "";
+    endDrag(); visible = false; lastDocked = false; shell = null; lastTurnsCount = 0; host.innerHTML = "";
   }
 
   function clearInput(): void {
@@ -368,13 +398,15 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
 
   const show = (vm: BubbleViewModel): void => {
     if (disposed) return;
+    const wasVisible = visible;
     visible = true;
+    const docked = vm.docked === true;
+    lastDocked = docked;
     const s = ensureShell(vm);
     if (!s) {
       host.innerHTML = renderBubbleMarkup(vm, { tr: opts.tr, esc: opts.esc });
       return;
     }
-    const docked = vm.docked === true;
     s.root.classList?.toggle?.("is-sidechat", docked);
     s.root.classList?.toggle?.("is-floating", !docked);
     s.root.setAttribute("aria-label", vm.title);
@@ -397,17 +429,13 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     } catch {}
     s.dynamic.innerHTML = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
     const busy = Boolean(vm.loadingText || vm.busy);
+    setBtnDisabled(s.slashBtn, false);
     setBtnDisabled(s.askBtn, busy);
-    setBtnDisabled(s.handoffBtn, busy);
-    setSelectDisabled(s.backendSelect, busy);
-    setSelectDisabled(s.effortSelect, busy);
-    syncSelect(s.backendSelect, vm.backendOptions, vm.backendValue);
-    syncSelect(s.effortSelect, vm.effortOptions, vm.effortValue);
+    setSelectDisabled(s.modelSelect, busy);
+    syncSelect(s.modelSelect, vm.modelOptions, vm.modelValue);
     const ph = opts.tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…");
     if (s.input.getAttribute("placeholder") !== ph) s.input.setAttribute("placeholder", ph);
-    s.askBtn.textContent = opts.tr("发送", "Send");
-    s.handoffBtn.textContent = `📋 ${opts.tr("交接进度给新对话", "Hand off to a new chat")}`;
-    s.drawerBtn.textContent = opts.tr("工作台", "Workspace");
+    s.askBtn.textContent = "↑";
     try {
       const sc = s.dynamic.querySelector?.(".t3-comp-bubble-scroll") as HTMLElement | null;
       if (sc && typeof sc.scrollHeight === "number") {
@@ -432,6 +460,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       } catch {}
     }
     lastTurnsCount = nextTurnsCount;
+    if (!wasVisible) { try { s.input.focus?.(); } catch {} }
   };
 
   return {
@@ -449,11 +478,14 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       if (disposed) return;
       disposed = true;
       endDrag();
+      outsideCleanup?.();
+      outsideCleanup = null;
       host.removeEventListener("click", onClick);
       host.removeEventListener("input", onInput);
       host.removeEventListener("change", onChange);
       host.removeEventListener("keydown", onKeydown);
       shell = null;
+      lastDocked = false;
       lastTurnsCount = 0;
       host.innerHTML = "";
       visible = false;

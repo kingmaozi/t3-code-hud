@@ -1,7 +1,24 @@
 // Strongly-typed contract for the 18 companion:* gateway RPCs (API.md M2).
 // External responses are narrowed at runtime; nothing here trusts payloads.
-import { DEFAULT_ADVISOR_SETTINGS, HANDOFF_ACTIONS, narrowAdvisorHint, narrowAdvisorSettings, narrowBackend, narrowCtoMode, narrowDecisionKind, type CompanionAdvisorHint, type CompanionAdvisorSettings, type CompanionCtoMode, type CompanionDecisionKind } from "./handoff-types";
+import { DEFAULT_ADVISOR_SETTINGS, HANDOFF_ACTIONS, narrowAdvisorSettings, narrowBackend, type CompanionAdvisorSettings } from "./handoff-types";
 export type { CompanionAdvisorHint, CompanionAdvisorSettings, CompanionCtoMode, CompanionDecisionKind } from "./handoff-types";
+import { COMPANION_V3_ACTIONS } from "./protocol-v3";
+export {
+  CLAIM_KINDS, CLAIM_POLARITIES, CLAIM_ACTORS, CLAIM_STATUSES,
+  isClaimKind, isClaimPolarity, isClaimActor, isClaimStatus,
+  narrowFinalV3, narrowFinalV3 as narrowFinal, narrowStatus, narrowThreadState,
+  narrowWorkspaceSummary, narrowClaim, narrowClaims, narrowMessage, narrowMessages,
+  narrowModelOverride, narrowStrategyCard, narrowSessionMeta,
+  isProtocolV3, buildAnalyzeExtra, COMPANION_V3_ACTIONS,
+} from "./protocol-v3";
+export type {
+  CompanionVerdictV3, CompanionFinal, CompanionFinalV3, CompanionStatus, CompanionStatusV3,
+  CompanionThreadState, CompanionThreadStateV3, CompanionClaimKind, CompanionPolarity,
+  CompanionActor, CompanionClaimStatus, CompanionClaim, CompanionMessage, CompanionSyncReport,
+  CompanionWorkspaceSummary, CompanionStrategyCard, CompanionStrategyItem, CompanionSessionMeta,
+  CompanionModelOverride, CompanionExecutionIntent, CompanionV3Action, CompanionRouteLike,
+  CompanionUsageLike, CompanionAnalyzeExtraInput,
+} from "./protocol-v3";
 
 export type CompanionBackend = "muse-code" | "codex" | "claude-code";
 export type CompanionSkin = "muse-3d" | "claude-pixel";
@@ -18,25 +35,11 @@ export const COMPANION_ACTIONS = [
   "companion:redaction:test", "companion:probe", "companion:thread:state", "companion:thread:reportRemoteProjection",
   "companion:analyze", "companion:rewrite", "companion:cancel", "companion:ledger:list", "companion:ledger:confirm",
   "companion:ledger:forget", "companion:evidence:read", "companion:redaction:stats",
-  "companion:supervise:start", "companion:supervise:stop", ...HANDOFF_ACTIONS,
+  "companion:supervise:start", "companion:supervise:stop", ...HANDOFF_ACTIONS, ...COMPANION_V3_ACTIONS,
 ] as const;
 export type CompanionAction = (typeof COMPANION_ACTIONS)[number];
 
 export const REDACTION_KINDS: readonly CompanionRedactionKind[] = ["EMAIL", "PHONE", "ID_CARD", "BANK_CARD", "PERSON_NAME", "PRIVATE_IP"];
-
-// Rust ledger enums (types.rs): snake_case wire values, mirrored exactly.
-export type CompanionClaimKind = "goal" | "done_when" | "correction" | "prohibition" | "open_question" | "gap";
-export type CompanionPolarity = "allow" | "forbid" | "require";
-export type CompanionActor = "human" | "agent_callback" | "companion_auto" | "system";
-export type CompanionClaimStatus = "anchored" | "confirmed" | "inferred" | "revoked";
-export const CLAIM_KINDS: readonly CompanionClaimKind[] = ["goal", "done_when", "correction", "prohibition", "open_question", "gap"];
-export const CLAIM_POLARITIES: readonly CompanionPolarity[] = ["allow", "forbid", "require"];
-export const CLAIM_ACTORS: readonly CompanionActor[] = ["human", "agent_callback", "companion_auto", "system"];
-export const CLAIM_STATUSES: readonly CompanionClaimStatus[] = ["anchored", "confirmed", "inferred", "revoked"];
-export function isClaimKind(v: string): v is CompanionClaimKind { return (CLAIM_KINDS as readonly string[]).includes(v); }
-export function isClaimPolarity(v: string): v is CompanionPolarity { return (CLAIM_POLARITIES as readonly string[]).includes(v); }
-export function isClaimActor(v: string): v is CompanionActor { return (CLAIM_ACTORS as readonly string[]).includes(v); }
-export function isClaimStatus(v: string): v is CompanionClaimStatus { return (CLAIM_STATUSES as readonly string[]).includes(v); }
 
 export interface CompanionRedactionSettings {
   readonly secrets: boolean;
@@ -76,46 +79,6 @@ export interface CompanionRoute {
 
 export interface CompanionUsage { readonly inputTokens: number; readonly cachedTokens: number; readonly outputTokens: number; }
 
-export interface CompanionFinal {
-  readonly type: "Final"; readonly verdict: CompanionVerdict; readonly text: string; readonly refs: readonly string[];
-  readonly primary_action: { readonly draft_prompt: string } | null;
-  readonly hop?: number; readonly usage?: readonly CompanionUsage[]; readonly decision_kind?: CompanionDecisionKind;
-}
-
-export interface CompanionClaim {
-  readonly id: string; readonly scopeKey: Record<string, unknown>;
-  readonly kind: CompanionClaimKind; readonly polarity: CompanionPolarity; readonly text: string;
-  readonly sourceMessageId: string; readonly sourceVersion: number; readonly sourceSpan: readonly [number, number];
-  readonly sourceHash: string; readonly actor: CompanionActor; readonly status: string;
-  readonly supersedesId: string | null; readonly expiresAtMs: number | null;
-  readonly evidenceIds: readonly string[]; readonly revision: number;
-}
-
-export interface CompanionMessage {
-  readonly seq: number; readonly messageId: string; readonly version: number; readonly contentHash: string;
-  readonly role: string; readonly actor: string; readonly streaming: boolean; readonly createdAtMs: number;
-  readonly redactedText: string; readonly attachmentsMetaJson: string;
-}
-
-export interface CompanionSyncReport {
-  readonly sequence: number; readonly changed: number; readonly blocked: number; readonly state: string;
-}
-
-export interface CompanionWorkspaceSummary {
-  readonly branch: string | null; readonly headShort: string | null; readonly dirtyFiles: number;
-  readonly planTitle: string | null; readonly planCompleted: number; readonly planTotal: number; readonly siblingThreads: number;
-}
-
-export interface CompanionThreadState {
-  readonly sync: CompanionSyncReport | null;
-  readonly analyzedThrough: number;
-  readonly revision: number;
-  readonly supervising: boolean;
-  readonly rounds: number;
-  readonly muted: boolean; readonly workspaceSummary: CompanionWorkspaceSummary | null;
-  readonly advisorHint: CompanionAdvisorHint | null; readonly ctoMode: CompanionCtoMode | null; readonly lastMessageAtMs: number | null;
-}
-
 export type CompanionRedactionOutcome =
   | { readonly Masked: { readonly text: string; readonly kinds: readonly string[] } }
   | { readonly Blocked: { readonly kinds: readonly string[] } };
@@ -124,14 +87,6 @@ export interface CompanionProbeResult {
   readonly elapsedMs: number;
   readonly usage: CompanionUsage | null;
   readonly route: CompanionRoute | null;
-}
-
-export interface CompanionStatus {
-  readonly pid: number | null;
-  readonly backend: string;
-  readonly modelId: string;
-  readonly route: CompanionRoute | null;
-  readonly memoryEnabled: boolean;
 }
 
 // ---- scope ---------------------------------------------------------------
@@ -341,112 +296,6 @@ export function narrowUsage(value: unknown): CompanionUsage | null {
   return { inputTokens: num(value["inputTokens"]), cachedTokens: num(value["cachedTokens"]), outputTokens: num(value["outputTokens"]) };
 }
 
-const VERDICTS: readonly CompanionVerdict[] = ["complete", "missing_items", "insufficient_evidence", "waiting_user"];
-export function narrowFinal(value: unknown): CompanionFinal | null {
-  if (!isRecord(value)) return null;
-  const verdict = value["verdict"];
-  if (typeof verdict !== "string" || !(VERDICTS as readonly string[]).includes(verdict)) return null;
-  const pa = isRecord(value["primary_action"]) ? value["primary_action"] : null;
-  const draft = pa ? str(pa["draft_prompt"]) : "";
-  const usage = Array.isArray(value["usage"])
-    ? value["usage"].map(narrowUsage).filter((u): u is CompanionUsage => u !== null)
-    : undefined;
-  const decisionKind = narrowDecisionKind(value["decision_kind"]);
-  return {
-    type: "Final",
-    verdict: verdict as CompanionVerdict,
-    text: str(value["text"]),
-    refs: narrowStringArray(value["refs"]),
-    primary_action: draft ? { draft_prompt: draft } : null,
-    ...(typeof value["hop"] === "number" ? { hop: value["hop"] } : {}),
-    ...(usage && usage.length ? { usage } : {}),
-    ...(decisionKind ? { decision_kind: decisionKind } : {}),
-  };
-}
-
-export function narrowClaim(value: unknown): CompanionClaim | null {
-  if (!isRecord(value)) return null;
-  const id = str(value["id"]);
-  const text = str(value["text"]);
-  if (!id || !text) return null;
-  const span = Array.isArray(value["sourceSpan"]) ? value["sourceSpan"] : [];
-  const kindRaw = str(value["kind"]);
-  const polarityRaw = str(value["polarity"]);
-  const actorRaw = str(value["actor"]);
-  const statusRaw = str(value["status"]);
-  return {
-    id,
-    scopeKey: isRecord(value["scopeKey"]) ? value["scopeKey"] : {},
-    // Unknown wire values degrade to the least-privileged enum member (never human/anchored).
-    kind: isClaimKind(kindRaw) ? kindRaw : "gap",
-    polarity: isClaimPolarity(polarityRaw) ? polarityRaw : "allow",
-    text,
-    sourceMessageId: str(value["sourceMessageId"]),
-    sourceVersion: num(value["sourceVersion"]),
-    sourceSpan: [num(span[0]), num(span[1])],
-    sourceHash: str(value["sourceHash"]),
-    actor: isClaimActor(actorRaw) ? actorRaw : "system",
-    status: isClaimStatus(statusRaw) ? statusRaw : "inferred",
-    supersedesId: typeof value["supersedesId"] === "string" ? value["supersedesId"] : null,
-    expiresAtMs: typeof value["expiresAtMs"] === "number" ? value["expiresAtMs"] : null,
-    evidenceIds: narrowStringArray(value["evidenceIds"]),
-    revision: num(value["revision"]),
-  };
-}
-
-export function narrowClaims(value: unknown): CompanionClaim[] {
-  const list = isRecord(value) && Array.isArray(value["claims"]) ? value["claims"] : Array.isArray(value) ? value : [];
-  return list.map(narrowClaim).filter((c): c is CompanionClaim => c !== null);
-}
-
-export function narrowMessage(value: unknown): CompanionMessage | null {
-  if (!isRecord(value)) return null;
-  const messageId = str(value["messageId"]);
-  if (!messageId) return null;
-  const text = str(value["redactedText"]) || str(value["text"]);
-  return {
-    seq: num(value["seq"]),
-    messageId,
-    version: num(value["version"]),
-    contentHash: str(value["contentHash"]),
-    role: str(value["role"]),
-    actor: str(value["actor"]),
-    streaming: value["streaming"] === true,
-    createdAtMs: num(value["createdAtMs"]),
-    redactedText: text,
-    attachmentsMetaJson: str(value["attachmentsMetaJson"]),
-  };
-}
-
-export function narrowMessages(value: unknown): CompanionMessage[] {
-  const list = isRecord(value) && Array.isArray(value["messages"]) ? value["messages"] : Array.isArray(value) ? value : [];
-  return list.map(narrowMessage).filter((m): m is CompanionMessage => m !== null);
-}
-
-export function narrowWorkspaceSummary(value: unknown): CompanionWorkspaceSummary | null {
-  if (!isRecord(value)) return null;
-  const optStr = (v: unknown): string | null => (typeof v === "string" ? v : null);
-  return { branch: optStr(value["branch"]), headShort: optStr(value["headShort"]), dirtyFiles: num(value["dirtyFiles"]),
-    planTitle: optStr(value["planTitle"]), planCompleted: num(value["planCompleted"]), planTotal: num(value["planTotal"]), siblingThreads: num(value["siblingThreads"]) };
-}
-
-export function narrowThreadState(value: unknown): CompanionThreadState | null {
-  if (!isRecord(value)) return null;
-  const syncRaw = isRecord(value["sync"]) ? value["sync"] : null;
-  return {
-    sync: syncRaw
-      ? { sequence: num(syncRaw["sequence"]), changed: num(syncRaw["changed"]), blocked: num(syncRaw["blocked"]), state: str(syncRaw["state"]) }
-      : null,
-    analyzedThrough: num(value["analyzedThrough"]),
-    revision: num(value["revision"]),
-    supervising: value["supervising"] === true,
-    rounds: num(value["rounds"]),
-    muted: value["muted"] === true, workspaceSummary: narrowWorkspaceSummary(value["workspaceSummary"]),
-    advisorHint: narrowAdvisorHint(value["advisorHint"]), ctoMode: narrowCtoMode(value["ctoMode"]),
-    lastMessageAtMs: typeof value["lastMessageAtMs"] === "number" && Number.isFinite(value["lastMessageAtMs"]) && value["lastMessageAtMs"] > 0 ? value["lastMessageAtMs"] : null,
-  };
-}
-
 export function narrowRedactionOutcome(value: unknown): CompanionRedactionOutcome | null {
   const outer = isRecord(value) && isRecord(value["outcome"]) ? value["outcome"] : value;
   if (!isRecord(outer)) return null;
@@ -462,17 +311,6 @@ export function narrowRedactionOutcome(value: unknown): CompanionRedactionOutcom
 export function narrowProbeResult(value: unknown): CompanionProbeResult | null {
   if (!isRecord(value)) return null;
   return { elapsedMs: num(value["elapsedMs"]), usage: narrowUsage(value["usage"]), route: narrowRoute(value["route"]) };
-}
-
-export function narrowStatus(value: unknown): CompanionStatus | null {
-  if (!isRecord(value)) return null;
-  return {
-    pid: typeof value["pid"] === "number" ? value["pid"] : null,
-    backend: str(value["backend"]),
-    modelId: str(value["modelId"]),
-    route: narrowRoute(value["route"]),
-    memoryEnabled: value["memoryEnabled"] === true,
-  };
 }
 
 export interface CompanionErrorInfo {

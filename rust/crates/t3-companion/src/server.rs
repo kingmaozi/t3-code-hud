@@ -509,9 +509,9 @@ impl Service {
                     db.advance_authorization(scope, cfg.supervision.max_rounds)?;
                 }
                 state.supervising = next;
-
+                let session = Session::read(&db.db, scope)?;
                 Ok(
-                    json!({"supervising":state.supervising,"maxRounds":cfg.supervision.max_rounds,"l2AutoSendExperimental":cfg.supervision.l2_auto_send_experimental}),
+                    json!({"supervising":state.supervising,"sessionRevision":session.revision,"authGeneration":session.l2["authGeneration"],"maxRounds":cfg.supervision.max_rounds,"l2AutoSendExperimental":cfg.supervision.l2_auto_send_experimental}),
                 )
             }
             "companion:analyze" | "companion:rewrite" => Ok(json!({})),

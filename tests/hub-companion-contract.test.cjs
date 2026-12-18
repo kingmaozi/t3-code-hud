@@ -13,7 +13,7 @@ const sleep = (ms = 10) => new Promise((r) => setTimeout(r, ms));
 const dom = require("../hud-ui/src/companion/contract-dom.ts");
 const { makeDoc, makeFakeEditor } = dom;
 const { ROUTE, SETTINGS, MODELS, CLAIM_EVIL, BRIEF, ADVICE, BRIEF_MARKDOWN, defaultRpc, makeHarness, scopedCallsAfter, fakeRemotePayload } = require("../hud-ui/src/companion/contract-fixtures.ts");
-const createHarness = opts => makeHarness(dom, sandbox => vm.runInNewContext(uiSource, sandbox, {filename:"ui.js"}), opts);
+const createHarness = opts => makeHarness(dom, sandbox => vm.runInNewContext(uiSource, Object.assign(sandbox, {crypto: require("node:crypto").webcrypto, TextEncoder}), {filename:"ui.js"}), opts);
 
 async function mountPlugin(h) {
   assert.equal(typeof h.pendingFactory, "function", "plugin should self-register into __t3HubPendingPlugins");
@@ -21,6 +21,26 @@ async function mountPlugin(h) {
 }
 
 const deferred = () => Promise.withResolvers();
+
+function strategyFixture(brief = BRIEF, revision = 2) {
+  let items = brief.confirmedRules.map(({id,text,polarity}) => ({id,text,kind:polarity==="forbid"?"redline":"goal",source:"legacy_confirmed"}));
+  return (action,p) => {
+    if (action.endsWith("strategy:apply")) {
+      if (p.baseRevision !== revision) return {ok:false,code:"REVISION_CONFLICT"};
+      if (p.op === "packHandoff") {
+        const ids = Array.isArray(p.ids) ? p.ids : [];
+        if (!ids.length) return {ok:false,code:"INVALID_PARAMS"};
+        const selected = ids.map(id => items.find(item => item.id === id)?.text).filter(Boolean);
+        if (selected.length !== ids.length) return {ok:false,code:"INVALID_PARAMS"};
+        return {ok:true,revision,handoffPackage:selected.join("\n")};
+      }
+      if (p.op === "add") items = [...items,{...p.item,id:"manual-"+(revision+1),source:"manual"}];
+      if (p.op === "remove") items = items.filter(item=>item.id!==p.id);
+      revision++;
+    }
+    return {ok:true,revision,mode:p.mode??"stable",items,preferences:{},ephemeral:false};
+  };
+}
 
 function switchContext(h, context, projectRoot) {
   h.ctx.state.context = context;
@@ -559,6 +579,7 @@ test("M5: malformed workspaceSummary coerces safely; null/missing renders remote
 
 // ---- M6: Demo bubble / micro-pill / Ask / advisor radar / handoff brief ----
 const bubbleAction=(h,action)=>{const t=bubble(h).querySelector(`[data-bubble-action="${action}"]`); ok(t,"missing bubble action "+action); bubble(h).dispatch("click",{target:t});};
+const syntheticAction=(h,action)=>{const t=h.document.createElement("button"); t.setAttribute("data-bubble-action",action); bubble(h).dispatch("click",{target:t});};
 const openBubble=h=>{const host=h.document.getElementById("t3-comp-mascot-host"); if(h.hooks.findMainComposerShell(h.document)) host.hidden=false; const b=host.querySelector(".t3-comp-mascot-btn"); ok(b); b.dispatch("click",{target:b});};
 const bubbleInput=h=>bubble(h).querySelector('[data-bubble-input="true"]');
 const setBubbleInput=(h,value)=>{const el=bubbleInput(h); ok(el,"missing bubble input"); el.value=value; bubble(h).dispatch("input",{target:el}); return el;};
@@ -571,7 +592,7 @@ test("M6 CSS: 392px white-tail bubble, blue pill primary, micro-pill left of hos
     ".t3-comp-micro-pill","right:calc(100% + 6px)","bottom:10px",".t3-comp-bubble-tag.is-advisor",".t3-comp-bubble-tag.is-ask");
   ok(css.indexOf("t3-comp-jelly-poke .55s")>=0 && css.indexOf("prefers-reduced-motion")>css.indexOf("t3-comp-jelly-poke .55s"));
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML,"技术总监 · 随时汇报",'data-bubble-action="quick-advisor"',"🧠",'data-bubble-action="toggle-memory-book"',"📒",'data-bubble-action="toggle-quick-settings"',"⚙","○ 托管模式","稳健·成熟","高频·探索","输入你的目标，或随时问现在在干嘛…",'data-bubble-action="bubble-ask"',"发送");
+  includes(bubble(h).innerHTML,"t3-comp-topbar","对话","记忆","稳定","◫","⚙","×","输入你的目标，或随时问现在在干嘛…",'data-bubble-action="bubble-ask"',"↑",'data-bubble-setting="modelOverride"');
   excludes(bubble(h).innerHTML,"📊 看现在进度","🔍 验收这一轮","✨ 预测下一步","💬 翻译 AI 提问","🧠 请外援梳理","帮我说清楚","问小助手","● 监工中","○ 开启监工","direct_meta_subscription","local_proxy","anthropic_direct","计费路由代码");
 });
 test("M6 micro-pill tones: supervising idle/complete hidden, waiting ?, missing !", async () => {
@@ -607,7 +628,7 @@ test("M6 minimal bubble dispatches director ask, advisor with question, and draw
     eq(bubble(h).querySelector(`[data-bubble-action="${removed}"]`),null);
   setBubbleInput(h,"看看现在进度"); bubbleAction(h,"bubble-ask"); await sleep();
   let call=rpcCalls(h,"analyze").at(-1); eq(call.mode,"director"); eq(call.automatic,false); ok(call.text.includes("进度"));
-  setBubbleInput(h,"梳理一下缺口"); bubbleAction(h,"quick-advisor"); await sleep();
+  setBubbleInput(h,"梳理一下缺口"); syntheticAction(h,"quick-advisor"); await sleep();
   const adv=rpcCalls(h,"advisor:run").at(-1); ok(adv); eq(adv.automatic,false); eq(adv.question,"梳理一下缺口");
   includes(bubble(h).innerHTML,"外援深度建议","没有跑偏，先补自测再收尾");
   click(h,"analyze"); await sleep(); eq(rpcCalls(h,"analyze").at(-1).mode,"verdict"); eq(rpcCalls(h,"analyze").at(-1).automatic,false);
@@ -622,37 +643,39 @@ test("M6 manual loading stays open with cancel; errors become plain bubble text"
   h2.mountComposer(); openBubble(h2); await sleep(); click(h2,"analyze"); await sleep();
   includes(bubble(h2).innerHTML,"敏感信息"); excludes(bubble(h2).innerHTML,"raw-secret-token");
 });
-test("M6 Ask multi-turn history (cap 6), IME guard, thread switch clears, draft survives repaint", async () => {
-  const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="director"
-    ? {ok:true,analysis:{type:"Final",verdict:"complete",text:"回复:"+p.text,refs:[],primary_action:null},revision:3,rounds:1} : defaultRpc(a,p));
+test("M6 Ask multi-turn (0 history upload, server-owned context), IME guard, thread switch clears, draft survives repaint", async () => {
+  const savedTurns=[];
+  const h=await mounted((a,p)=>{
+    if(a.endsWith("chat:history")) return {ok:true,turns:savedTurns.map(t=>({...t})),total:savedTurns.length};
+    if(a.endsWith(":analyze")&&p.mode==="director"){ savedTurns.push({role:"user",text:p.text},{role:"assistant",text:"回复:"+p.text}); return {ok:true,analysis:{type:"Final",verdict:"complete",text:"回复:"+p.text,refs:[],primary_action:null},revision:3,rounds:1}; }
+    return defaultRpc(a,p);
+  });
   h.mountComposer(); openBubble(h); await sleep();
   let el=setBubbleInput(h,"第一问 <img src=x onerror=alert(1)>");
   submitBubble(h,el,{isComposing:true}); await sleep(); eq(rpcCalls(h,"analyze").length,0);
   submitBubble(h,el); await sleep();
-  let call=rpcCalls(h,"analyze").at(-1); eq(call.mode,"director"); deep(plain(call.history??[]),[]);
+  let call=rpcCalls(h,"analyze").at(-1); eq(call.mode,"director"); eq(Object.hasOwn(call,"history"),false,"history must never be uploaded (server owns context)");
   includes(bubble(h).innerHTML,"回复:第一问","&lt;img src=x onerror=alert(1)&gt;"); excludes(bubble(h).innerHTML,"<img src=x onerror=alert(1)>");
   el=setBubbleInput(h,"第二问"); click(h,"refresh"); await sleep();
   eq(bubbleInput(h).value,"第二问");
   submitBubble(h,bubbleInput(h)); await sleep();
   call=rpcCalls(h,"analyze").at(-1);
-  deep(plain(call.history.map(t=>t.role)),["user","assistant"]); ok(call.history[1].text.includes("第一问"));
+  eq(Object.hasOwn(call,"history"),false); includes(bubble(h).innerHTML,"回复:第二问","第一问");
   local(h,"t2"); await sleep(); openBubble(h); await sleep();
   el=setBubbleInput(h,"新线程问题"); submitBubble(h,el); await sleep();
-  deep(plain(rpcCalls(h,"analyze").at(-1).history??[]),[]);
+  eq(Object.hasOwn(rpcCalls(h,"analyze").at(-1),"history"),false);
 });
-test("M6 bubble rewrite stays in bubble (no openDrawer); quick-settings stay in bubble (no openSettings)", async () => {
+test("M6 bubble rewrite stays in bubble (no openDrawer); retired quick-settings replaced by settings pane (no openSettings until ⚙)", async () => {
   let drawerOpens=0, settingsOpens=0;
   const h=await mounted(); h.ctx.openDrawer=()=>{drawerOpens++;}; h.ctx.openSettings=()=>{settingsOpens++;};
   h.mountComposer(); openBubble(h); await sleep();
   input(h,"RewriteText","帮我把话说专业点"); click(h,"rewrite-submit"); await sleep();
   const rw=h.calls.filter(c=>c.action==="companion:rewrite").at(-1); ok(rw); eq(rw.payload.text,"帮我把话说专业点"); eq(drawerOpens,0);
   includes(bubble(h).innerHTML,"改写好了","一键填入");
-  bubbleAction(h,"toggle-quick-settings"); await sleep();
-  includes(bubble(h).innerHTML,"t3-comp-quick-settings","换 Claude 小橘人","活泼动效","自动盯进度","每20轮自动复盘项目","静音本会话","更多安全与规则设置"); eq(settingsOpens,0);
+  excludes(bubble(h).innerHTML,"t3-comp-quick-settings"); eq(settingsOpens,0);
   bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"livelyMotion"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.livelyMotion,false);
-  bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"backend"},value:"claude-code",checked:false,getAttribute() { return null; }}});
-  await sleep(); const cfg=rpcCalls(h,"config:set").at(-1).config; eq(cfg.backend,"claude-code"); ok(cfg.modelId);
+  change(h,"Backend","claude-code"); await sleep(); const cfg=rpcCalls(h,"config:set").at(-1).config; eq(cfg.backend,"claude-code"); ok(cfg.modelId);
   bubbleAction(h,"open-settings"); await sleep(); eq(settingsOpens,1);
 });
 test("M6 auto advisor radar fires once per trigger, gates muted/remote; manual remote blocked in bubble", async () => {
@@ -670,27 +693,33 @@ test("M6 auto advisor radar fires once per trigger, gates muted/remote; manual r
   const hr=await mounted(); hr.mountComposer(); openBubble(hr); await sleep();
   hr.hooks.readRemoteProjection=()=>fakeRemotePayload();
   switchContext(hr,{remote:true,environmentId:"env-9",projectId:"p1",worktreeId:"w1",threadId:"t1"}); await sleep();
-  openBubble(hr); await sleep(); bubbleAction(hr,"quick-advisor"); await sleep();
+  openBubble(hr); await sleep(); syntheticAction(hr,"quick-advisor"); await sleep();
   eq(rpcCalls(hr,"advisor:run").length,0); includes(bubble(hr).innerHTML,"仅本机");
 });
 test("M6 brief drawer: details-folded jargon, refresh/promote/dismiss/copy, promote-from-ledger, XSS escaped", async () => {
   const evilBrief={...BRIEF,confirmedRules:[{id:"rule-e",text:"别动 <script>alert(1)</script> 老数据",kind:"prohibition",polarity:"forbid"}],openGaps:[{id:"gap-e",text:"漏 <img src=x onerror=alert(1)>",kind:"gap",polarity:"allow"}]};
-  const h=await mounted((a,p)=>a.endsWith("brief:get")?{ok:true,brief:evilBrief,markdown:"# 交接 <script>x</script>"}:defaultRpc(a,p));
+  const strategy = strategyFixture(evilBrief);
+  const h=await mounted((a,p)=>a.includes(":strategy:")?strategy(a,p):a.endsWith("brief:get")?{ok:true,brief:evilBrief,markdown:"# 交接 <script>x</script>"}:defaultRpc(a,p));
   const el=pane(h), html=el.innerHTML;
-  includes(html,"项目进度交接本","刷新交接本","一键复制交接单","&lt;script&gt;alert(1)&lt;/script&gt;","&lt;img src=x onerror=alert(1)&gt;","升进项目交接本");
+  excludes(html,"项目进度交接本","刷新交接本","一键复制交接单");
+  includes(html,"升进项目交接本");
+  h.mountComposer(); openBubble(h); bubbleAction(h, "view-steward");
+  includes(bubble(h).innerHTML,"别动 &lt;script&gt;alert(1)&lt;/script&gt; 老数据","漏 &lt;img src=x onerror=alert(1)&gt;");
+  excludes(bubble(h).innerHTML,"<script>alert(1)</script>","<img src=x onerror=alert(1)>");
   excludes(html,"<script>alert(1)</script>","<img src=x onerror=alert(1)>");
   ok(html.includes('<details class="t3-comp-details">')); ok(html.indexOf("高级状态与技术参数")<html.indexOf("同步水位"));
-  click(h,"brief-refresh"); await sleep(); ok(rpcCalls(h,"brief:refresh").length>=1);
+  click(h,"brief-refresh"); await sleep(); eq(rpcCalls(h,"brief:refresh").length,0); ok(rpcCalls(h,"strategy:apply").some(p=>p.op==="packHandoff"));
   h.actions.input({target:{name:"companionBriefRule",value:"新增长期规矩"}}); click(h,"brief-promote-text"); await sleep();
-  eq(rpcCalls(h,"brief:promote").at(-1).text,"新增长期规矩");
-  click(h,"brief-promote-claim","c1"); await sleep(); eq(rpcCalls(h,"brief:promote").at(-1).claimId,"c1");
-  click(h,"brief-dismiss","rule-1"); await sleep(); eq(rpcCalls(h,"brief:dismiss").at(-1).id,"rule-1");
-  click(h,"brief-copy"); await sleep(); ok(h.copied.some(t=>t.includes("项目交接单")));
+  eq(rpcCalls(h,"strategy:apply").at(-1).item.text,"新增长期规矩");
+  click(h,"brief-promote-claim","c1"); await sleep(); eq(rpcCalls(h,"strategy:apply").at(-1).item.text,CLAIM_EVIL.text);
+  click(h,"brief-dismiss","rule-e"); await sleep(); eq(rpcCalls(h,"strategy:apply").at(-1).id,"rule-e");
+  click(h,"brief-copy"); await sleep(); ok(h.copied.some(t=>t.includes("老数据")));
 });
 test("M6 bubble handoff fills or copies markdown locally; settings advisor clamps", async () => {
   const h=await mounted(); h.mountComposer(); openBubble(h); await sleep();
-  bubbleAction(h,"bubble-handoff"); await sleep();
-  ok(rpcCalls(h,"brief:refresh").length>=1);
+  syntheticAction(h,"bubble-handoff"); await sleep();
+  eq(rpcCalls(h,"brief:refresh").length,0);
+  ok(rpcCalls(h,"brief:get").length>=1);
   ok(h.copied.some(t=>t.includes("项目交接单")) || bubble(h).innerHTML.includes("交接单已备好") || bubble(h).innerHTML.includes("已填入"));
   const el=pane(h,true);
   includes(el.innerHTML,"外援雷达","自动请外援");
@@ -728,20 +757,21 @@ test("M6R1 P1-01: cancelled late analyze/advisor/handoff packets never fill, ref
   const gate2=deferred();
   const h2=await mounted(async(a,p)=>{ if(a.endsWith("advisor:run")) await gate2.promise; return defaultRpc(a,p); });
   h2.mountComposer(); openBubble(h2); await sleep();
-  bubbleAction(h2,"quick-advisor"); await sleep(20);
+  syntheticAction(h2,"quick-advisor"); await sleep(20);
   bubbleAction(h2,"bubble-cancel"); await sleep();
   gate2.resolve(); await sleep(30);
   excludes(bubble(h2).innerHTML,"外援深度建议","没有跑偏，先补自测再收尾");
   eq(rpcCalls(h2,"advisor:run").length,1);
-  const gate3=deferred();
-  const h3=await mounted(async(a,p)=>{ if(a.endsWith("brief:refresh")) await gate3.promise; return defaultRpc(a,p); });
+  const gate3=deferred(), strat3=strategyFixture();
+  const h3=await mounted(async(a,p)=>{ if(a.endsWith("strategy:apply")&&p.op==="packHandoff") await gate3.promise; if(a.includes(":strategy:")) return strat3(a,p); return defaultRpc(a,p); });
   const comp3=h3.mountComposer(); openBubble(h3); await sleep();
-  bubbleAction(h3,"bubble-handoff"); await sleep(20);
+  syntheticAction(h3,"bubble-handoff"); await sleep(20);
   bubbleAction(h3,"bubble-cancel"); await sleep();
   gate3.resolve(); await sleep(30);
   eq(comp3.calls.dispatch.length,0);
   ok(!h3.copied.some(t=>t.includes("千万别动老数据")));
   excludes(bubble(h3).innerHTML,"项目交接单已备好");
+  eq(rpcCalls(h3,"brief:refresh").length,0);
   const gateR=deferred();
   const hr=await mounted(async(a,p)=>{ if(a==="companion:thread:reportRemoteProjection") await gateR.promise; return defaultRpc(a,p); });
   hr.hooks.readRemoteProjection=()=>fakeRemotePayload();
@@ -753,33 +783,34 @@ test("M6R1 P1-01: cancelled late analyze/advisor/handoff packets never fill, ref
   gateR.resolve(); await sleep(30);
   eq(rpcCalls(hr,"analyze").length,analyzeBefore);
 });
-test("M6R1 P1-02: double advisor click emits once; queued brief:refresh after cancel never reaches RPC", async () => {
+test("M6R1 P1-02: double advisor click emits once; double brief-refresh dedupes and never calls retired brief:refresh", async () => {
   const gate=deferred();
   const h=await mounted(async(a,p)=>{ if(a.endsWith("advisor:run")) await gate.promise; return defaultRpc(a,p); });
   h.mountComposer(); openBubble(h); await sleep();
-  bubbleAction(h,"quick-advisor"); await sleep(20);
-  includes(bubble(h).innerHTML,'data-bubble-action="quick-advisor" disabled');
+  syntheticAction(h,"quick-advisor"); await sleep(20);
   eq(bubble(h).querySelector('[data-bubble-action="bubble-ask"]').disabled,true);
-  eq(bubble(h).querySelector('[data-bubble-action="bubble-handoff"]').disabled,true);
-  bubbleAction(h,"quick-advisor"); click(h,"analyze"); bubbleAction(h,"bubble-handoff"); await sleep();
+  eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]').disabled,true);
+  syntheticAction(h,"quick-advisor"); click(h,"analyze"); syntheticAction(h,"bubble-handoff"); await sleep();
   eq(rpcCalls(h,"advisor:run").length,1); eq(rpcCalls(h,"analyze").length,0); eq(rpcCalls(h,"brief:refresh").length,0);
   bubbleAction(h,"bubble-cancel"); await sleep(); gate.resolve(); await sleep(30);
   excludes(bubble(h).innerHTML,"外援深度建议");
-  const gate2=deferred(); const gateA=deferred(); let briefCalls=0;
+  const gate2=deferred(); const gateA=deferred(); const strat2=strategyFixture(); let packCalls=0;
   const h2=await mounted(async(a,p)=>{
-    if(a.endsWith("brief:refresh")){ briefCalls++; await gate2.promise; }
+    if(a.endsWith("strategy:apply")&&p.op==="packHandoff"){ packCalls++; await gate2.promise; return strat2(a,p); }
+    if(a.includes(":strategy:")) return strat2(a,p);
     if(a.endsWith(":analyze")) await gateA.promise;
     return defaultRpc(a,p);
   });
   h2.mountComposer(); openBubble(h2); await sleep();
   click(h2,"brief-refresh"); await sleep(20);
   click(h2,"brief-refresh"); await sleep(20);
-  eq(briefCalls,1);
+  eq(packCalls,1);
   click(h2,"analyze"); await sleep(20);
   includes(bubble(h2).innerHTML,"取消");
   bubbleAction(h2,"bubble-cancel"); await sleep();
   gate2.resolve(); gateA.resolve(); await sleep(40);
-  eq(rpcCalls(h2,"brief:refresh").length,1);
+  eq(rpcCalls(h2,"brief:refresh").length,0);
+  eq(rpcCalls(h2,"strategy:apply").filter(p=>p.op==="packHandoff").length,1);
 });
 test("M6R1 P1-03: Ask submit clears DOM+draft; background repaint keeps same input node; auto complete keeps open bubble", async () => {
   const h=await mounted((a,p)=>a.endsWith(":analyze")&&p.mode==="director"
@@ -797,7 +828,7 @@ test("M6R1 P1-03: Ask submit clears DOM+draft; background repaint keeps same inp
   bubbleAction(h,"bubble-ask"); await sleep();
   eq(rpcCalls(h,"analyze").length,before);
   setBubbleInput(h,"编辑中别动");
-  bubbleAction(h,"toggle-quick-settings"); await sleep();
+  bubbleAction(h,"toggle-dock"); await sleep();
   eq(bubbleInput(h),input0); eq(bubbleInput(h).value,"编辑中别动");
   let seq=9;
   const h2=await mounted((a,p)=>{
@@ -815,9 +846,9 @@ test("M6R1 P1-04: handoff degrade preview title+primaryLabel+draft all handoff e
   const h=await mounted();
   const comp=h.mountComposer({editorOpts:{text:"主框已有字"}});
   openBubble(h); await sleep();
-  bubbleAction(h,"quick-advisor"); await sleep();
+  syntheticAction(h,"quick-advisor"); await sleep();
   includes(bubble(h).innerHTML,"外援深度建议","请补齐自测并说明结果");
-  bubbleAction(h,"bubble-handoff"); await sleep();
+  syntheticAction(h,"bubble-handoff"); await sleep();
   includes(bubble(h).innerHTML,"项目交接单已备好","一键填入：项目进度交接单","千万别动老数据");
   excludes(bubble(h).innerHTML,"外援深度建议","请补齐自测并说明结果");
   ok(h.copied.some(t=>t.includes("项目交接单")));
@@ -834,7 +865,6 @@ test("M6R1 P1-05: config:set while supervising restores supervise:start; failure
   await sleep(10);
   h.mountComposer(); openBubble(h); await sleep();
   includes(pane(h).innerHTML,"L1 连续监工进行中");
-  bubbleAction(h,"toggle-quick-settings"); await sleep();
   const mark=h.calls.length;
   bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"advisorAuto"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(40);
@@ -851,35 +881,35 @@ test("M6R1 P1-05: config:set while supervising restores supervise:start; failure
     return defaultRpc(a,p);
   });
   h2.mountComposer(); openBubble(h2); await sleep();
-  bubbleAction(h2,"toggle-quick-settings"); await sleep();
   bubble(h2).dispatch("change",{target:{dataset:{bubbleSetting:"advisorAuto"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(40);
   includes(pane(h2).innerHTML,"连续监工未开启");
   excludes(pane(h2).innerHTML,"L1 连续监工进行中");
 });
-test("M6R1 NOTE1/2/3: stale brief:get discarded, radar shows threadTurns, bubble max-height css", async () => {
+test("M6R1 NOTE1/2/3: stale brief:get discarded, advisor radar counts retired, bubble max-height css", async () => {
   const gate=deferred();
-  const newBrief={...BRIEF,confirmedRules:[{id:"rule-new",text:"新规矩生效",kind:"prohibition",polarity:"forbid"}]};
+  const newBrief={...BRIEF,confirmedRules:[{id:"rule-new",text:"NEW_BRIEF_MD",kind:"prohibition",polarity:"forbid"}]};
+  const strat=strategyFixture(newBrief);
   const h=await mounted(async(a,p)=>{
     if(a.endsWith("brief:get")){ await gate.promise; return {ok:true,brief:BRIEF,markdown:"OLD_STALE_MD"}; }
-    if(a.endsWith("brief:promote")) return {ok:true,brief:newBrief,markdown:"NEW_BRIEF_MD"};
+    if(a.includes(":strategy:")) return strat(a,p);
     return defaultRpc(a,p);
   });
   await sleep(10);
   const el=pane(h);
-  h.actions.input({target:{name:"companionBriefRule",value:"新增长期规矩"}});
-  click(h,"brief-promote-text"); await sleep(30);
-  includes(el.innerHTML,"NEW_BRIEF_MD");
+  click(h,"brief-refresh"); await sleep(30);
+  eq(rpcCalls(h,"brief:refresh").length,0);
+  ok(rpcCalls(h,"strategy:apply").some(p=>p.op==="packHandoff"));
   gate.resolve(); await sleep(40);
-  includes(el.innerHTML,"NEW_BRIEF_MD");
+  click(h,"brief-copy"); await sleep(10);
+  ok(h.copied.some(t=>t==="NEW_BRIEF_MD"), "stale brief:get must not overwrite the packed handoff markdown");
   excludes(el.innerHTML,"OLD_STALE_MD");
   includes(cssOf(h),".t3-comp-bubble{","max-height:min(560px,calc(100vh - 140px))","display:flex;flex-direction:column",".t3-comp-bubble-scroll{overflow-y:auto;min-height:0;flex:1 1 auto}");
   const hint={available:true,triggerReason:"stalled_progress",cooldownRemainingSecs:0,autoRunsUsed:3,maxAutoPerThread:20,threadTurns:7,projectTurns:12,projectSessions:3};
   const h2=await mounted((a,p)=>a.endsWith("thread:state")?{...defaultRpc(a,p),supervising:false,advisorHint:hint,sync:{sequence:5,changed:1,blocked:0,state:"idle"}}:defaultRpc(a,p));
   h2.mountComposer(); if (!bubble(h2).innerHTML) openBubble(h2); await sleep();
-  bubbleAction(h2,"toggle-quick-settings"); await sleep();
-  includes(bubble(h2).innerHTML,"本会话 7/10 轮");
-  excludes(bubble(h2).innerHTML,"本会话 3/20 轮");
+  excludes(bubble(h2).innerHTML,"本会话 7/10 轮","本会话 3/20 轮");
+  includes(bubble(h2).innerHTML,"t3-comp-topbar");
 });
 
 const flushRpc = () => new Promise(resolve => setImmediate(resolve));
@@ -908,7 +938,7 @@ async function savingWithSupervision(t, initial, startGate, stopGate) {
   ready = true;
   const baseline = rpcCalls(h,"supervise:start").length;
   t.after(() => h.instance.dispose());
-  h.mountComposer(); openBubble(h); bubbleAction(h,"toggle-quick-settings");
+  h.mountComposer(); openBubble(h);
   const mark = h.calls.length;
   const quick = (bubbleSetting, checked) => bubble(h).dispatch("change", {
     target: { dataset: { bubbleSetting }, checked, value: "on", getAttribute() { return null; } },
@@ -994,7 +1024,7 @@ test("M6R3: config:set from the previous thread cannot rearm the new thread", as
   check(false);
 });
 
-test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and three-row bubble layout", async () => {
+test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and Wave2 composer-row bubble layout", async () => {
   const h = await mounted();
   const css = cssOf(h);
   const mascotBtnRule = css.match(/\.t3-comp-mascot-btn\{([^}]*)\}/)?.[1] ?? "";
@@ -1014,8 +1044,9 @@ test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and three-row bubbl
   includes(bubbleInputRule, "width:100%");
   const askActionsRule = css.match(/\.t3-comp-ask-actions\{([^}]*)\}/)?.[1] ?? "";
   includes(askActionsRule, "justify-content:flex-end", "gap:8px");
-  const footRule = css.match(/\.t3-comp-bubble-foot\{([^}]*)\}/)?.[1] ?? "";
-  includes(footRule, "flex-wrap:wrap", "gap:6px 12px");
+  const composerRowRule = css.match(/\.t3-comp-composer-row\{([^}]*)\}/)?.[1] ?? "";
+  includes(composerRowRule, "display:flex", "align-items:center", "gap:6px");
+  excludes(css, ".t3-comp-bubble-foot{");
   excludes(css, ".t3-comp-ask-row", ".t3-comp-ask-btns");
   h.mountComposer();
   click(h, "analyze"); await sleep();
@@ -1026,22 +1057,20 @@ test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and three-row bubbl
   excludes(mascotBtn.innerHTML, "<span", 'class="t3-comp-mascot-badge"');
   if (!bubbleInput(h)) { openBubble(h); await sleep(); }
   const inp0 = bubbleInput(h); ok(inp0);
-  includes(bubble(h).innerHTML, 'class="t3-comp-ask-actions"', 'class="t3-comp-bubble-foot"', 'class="t3-comp-bubble-ask"');
-  excludes(bubble(h).innerHTML, 'class="t3-comp-ask-row"', 'class="t3-comp-ask-btns"');
+  includes(bubble(h).innerHTML, 'class="t3-comp-ask-actions"', 'class="t3-comp-bubble-ask"', 'data-bubble-action="open-armory"', 'data-bubble-setting="modelOverride"');
+  excludes(bubble(h).innerHTML, 'class="t3-comp-ask-row"', 'class="t3-comp-ask-btns"', 'class="t3-comp-bubble-foot"');
   const askFormEl = bubble(h).querySelector(".t3-comp-ask-form");
-  const askActionsEl = bubble(h).querySelector(".t3-comp-ask-actions");
-  const footEl = bubble(h).querySelector(".t3-comp-bubble-foot");
-  ok(askFormEl && askActionsEl && footEl);
-  eq(askFormEl.querySelector(".t3-comp-bubble-foot"), null);
-  eq(askActionsEl.querySelector(".t3-comp-bubble-foot"), null);
-  eq(footEl.querySelector(".t3-comp-ask-actions"), null);
-  eq(askActionsEl.querySelector('[data-bubble-action="bubble-rewrite"]'), null);
-  const askBtnEl = askActionsEl.querySelector('[data-bubble-action="bubble-ask"]');
-  ok(askBtnEl && askBtnEl.textContent === "发送");
+  const composerRowEl = bubble(h).querySelector(".t3-comp-ask-actions");
+  ok(askFormEl && composerRowEl);
+  eq(askFormEl.querySelector(".t3-comp-ask-actions"), composerRowEl);
+  eq(composerRowEl.querySelector('[data-bubble-action="bubble-rewrite"]'), null);
+  const askBtnEl = composerRowEl.querySelector('[data-bubble-action="bubble-ask"]');
+  ok(askBtnEl && askBtnEl.textContent === "↑");
   eq(inp0.getAttribute("placeholder"), "输入你的目标，或随时问现在在干嘛…");
-  ok(footEl.querySelector('[data-bubble-action="bubble-handoff"]') && footEl.querySelector('[data-bubble-action="open-drawer"]'));
+  eq(bubble(h).querySelector('[data-bubble-action="bubble-handoff"]'), null);
+  eq(bubble(h).querySelector('[data-bubble-action="open-drawer"]'), null);
   setBubbleInput(h, "保持同一输入节点");
-  bubbleAction(h, "toggle-quick-settings"); await sleep();
+  bubbleAction(h, "toggle-dock"); await sleep();
   eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "保持同一输入节点");
   includes(uiSource, "小助手思考超时了，我没自动重试，稍后再试。");
   const hDead = await mounted((a, p) => a.endsWith(":analyze") ? { ok: false, code: "DEADLINE_EXCEEDED", error: "raw-timeout" } : defaultRpc(a, p));
@@ -1079,26 +1108,22 @@ test("M8 defaults sync: effort max, timeout 60, maxRounds 5 clamped 1..20, setti
   includes(html, 'name="companionMaxRounds"', 'min="1"', 'max="20"', "自动连干（3 秒倒计时可急停）", "3 秒倒计时且可一键急停");
 });
 
-test("M8 control bar: toggle-autopilot + cto mode seg buttons", async () => {
+test("M8 topbar: strategy capsule + autopilot toggle flow (control bar retired)", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep(30);
-  includes(bubble(h).innerHTML, "t3-comp-control-bar", "○ 托管模式", "稳健·成熟", "高频·探索", "0/2轮");
-  excludes(bubble(h).innerHTML, "t3-comp-supervise-bar", "mode-assist", "mode-autopilot", "● 监工中");
-  const toggleBtn = () => bubble(h).querySelector('[data-bubble-action="toggle-autopilot"]');
-  const milestoneBtn = () => bubble(h).querySelector('[data-bubble-action="cto-mode-milestone"]');
-  const exploreBtn = () => bubble(h).querySelector('[data-bubble-action="cto-mode-explore"]');
-  ok(toggleBtn() && !toggleBtn().className.includes("is-on"));
-  ok(milestoneBtn().className.includes("is-active")); ok(!exploreBtn().className.includes("is-active"));
-  bubbleAction(h, "toggle-autopilot"); await sleep(60);
+  includes(bubble(h).innerHTML, "t3-comp-topbar", "对话", "记忆", "🛡️ 稳定");
+  excludes(bubble(h).innerHTML, "t3-comp-control-bar", "t3-comp-supervise-bar", "○ 托管模式", "稳健·成熟", "高频·探索", "0/2轮");
+  eq(bubble(h).querySelector('[data-bubble-action="cto-mode-milestone"]'), null);
+  eq(bubble(h).querySelector('[data-bubble-action="toggle-autopilot"]'), null, "autopilot toggle button retired from topbar");
+  syntheticAction(h, "toggle-autopilot"); await sleep(60);
   ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === true));
   ok(rpcCalls(h, "supervise:start").length >= 1);
-  ok(toggleBtn().className.includes("is-on"));
-  includes(bubble(h).innerHTML, "⚡ 托管中");
-  bubbleAction(h, "toggle-autopilot"); await sleep(60);
+  includes(bubble(h).innerHTML, "t3-comp-l2-bar", "立即暂停");
+  syntheticAction(h, "toggle-autopilot"); await sleep(60);
   ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === false));
-  ok(!toggleBtn().className.includes("is-on"));
-  includes(bubble(h).innerHTML, "○ 托管模式");
+  excludes(bubble(h).innerHTML, "t3-comp-l2-bar");
 });
+
 
 test("M8 remote session forbids autopilot mode with inline error and untouched config", async () => {
   const h = await mounted();
@@ -1106,7 +1131,7 @@ test("M8 remote session forbids autopilot mode with inline error and untouched c
   switchContext(h, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" }); await sleep();
   openBubble(h); await sleep();
   const before = rpcCalls(h, "config:set").filter((p) => p.config?.supervision?.l2AutoSendExperimental === true).length;
-  bubbleAction(h, "toggle-autopilot"); await sleep(60);
+  syntheticAction(h,"toggle-autopilot"); await sleep(60);
   includes(bubble(h).innerHTML, "自动托管仅支持本机项目会话，远端会话请使用非托管预测。");
   eq(rpcCalls(h, "config:set").filter((p) => p.config?.supervision?.l2AutoSendExperimental === true).length, before);
 });
@@ -1130,7 +1155,7 @@ test("M8 quick-predict pill absent + complete-with-draft predict card; complete-
   eq(bubble(h).querySelector('[data-bubble-action="quick-predict"]'), null);
   includes(uiSource, "正在结合项目进度预测你的下一步需求…");
   const h2 = await mounted((a, p) => {
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 9, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 9, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() };
     if (a.endsWith(":analyze")) return { ok: true, analysis: draftFinal, revision: 3, rounds: 1 };
     return defaultRpc(a, p);
   });
@@ -1168,7 +1193,7 @@ test("M8 autopilot controller brakes: remote/waiting/insufficient/empty/rounds/h
   const m = h.mountComposer();
   const sends = []; let escalates = 0, sentCbs = 0, timerSeq = 0;
   const pending = new Map();
-  const ctrl = hooks.createAutopilotController({
+  const ctrl = hooks.createAutopilotController({ permit: unitPermit,
     document: h.document, countdownSecs: 2,
     later: (fn) => { const id = ++timerSeq; pending.set(id, fn); return id; },
     cancelTimer: (id) => pending.delete(id),
@@ -1177,7 +1202,7 @@ test("M8 autopilot controller brakes: remote/waiting/insufficient/empty/rounds/h
     onSent: () => sentCbs++, onStallEscalate: () => escalates++,
   });
   const runTimers = () => { let guard = 0; while (pending.size && guard++ < 12) { const [id, fn] = pending.entries().next().value; pending.delete(id); fn(); } };
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
   let r = ctrl.evaluateAndSchedule({ ...base, isRemote: true });
   eq(r.scheduled, false); includes(ctrl.getState().pausedReason, "仅支持本机");
   r = ctrl.evaluateAndSchedule({ ...base, verdict: "waiting_user" });
@@ -1200,7 +1225,7 @@ test("M8 autopilot controller brakes: remote/waiting/insufficient/empty/rounds/h
   r = ctrl.evaluateAndSchedule(base);
   eq(r.scheduled, true);
   runTimers(); await sleep(10);
-  deep(sends, ["请补齐并自测"]); eq(sentCbs, 1); eq(ctrl.getState().active, false);
+  deep(sends, [FILL_TEMPLATE]); eq(sentCbs, 1); eq(ctrl.getState().active, false);
   r = ctrl.evaluateAndSchedule(base);
   eq(r.scheduled, false); eq(escalates, 1); includes(ctrl.getState().pausedReason, "连续 2 轮");
   r = ctrl.evaluateAndSchedule({ ...base, verdict: "complete" });
@@ -1211,12 +1236,21 @@ test("M8 autopilot controller brakes: remote/waiting/insufficient/empty/rounds/h
   eq(hooks.deriveMicroPill({ busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: true }), null);
 });
 
-const m8AutopilotHarness = async (analysis) => {
-  let seq = 10;
+const unitPermit = { valid: () => true, claim: async () => ({ attemptId: "owned" }), report: async () => {} };
+const FILL_TEMPLATE = "请补齐刚才声明完成但尚未贴出的真实执行结果或测试输出。";
+const v3Execution = { type: "Final", schema_version: 3, verdict: "missing_items", execution_intent: "fill_missing_result", text: "自由文本不可执行", refs: [], primary_action: null };
+function sessionAttempt(p) {
+  const pendingL2 = { attemptId: p.attemptId, sourceSequence: p.sourceSequence, draftDigest: p.draftDigest, state: p.state ?? "claimed" };
+  return { ok: true, sessionRevision: p.baseRevision + 1, pendingL2, rounds: p.state === "confirmed" ? 2 : 1 };
+}
+const m8AutopilotHarness = async (analysis, opts = {}) => {
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) { await sleep(5); return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false }; }
-    if (a.endsWith(":analyze")) return { ok: true, analysis, revision: 3, rounds: 1 };
+    if (a.endsWith(":status")) return { ...defaultRpc(a,p), protocolVersion: opts.status ?? 3 };
+    if (a.endsWith("thread:state")) { await sleep(5); return { ...candidate(opts.seq ?? 10), protocolVersion: opts.thread ?? 3, sessionRevision: 7, authGeneration: 4, pendingL2: opts.pending ?? null, rounds: opts.rounds ?? 0 }; }
+    if (a.endsWith(":analyze")) return { ok: true, analysis, revision: 3, sessionRevision: 8, rounds: opts.rounds ?? 1 };
+    if (a.endsWith("ledger:list") && opts.ledger) await opts.ledger.promise;
+    if (a.endsWith("session:apply")) return opts.apply ? opts.apply(p) : sessionAttempt(p);
     return defaultRpc(a, p);
   } });
   const m = h.mountComposer();
@@ -1229,26 +1263,30 @@ const m8AutopilotHarness = async (analysis) => {
 };
 
 test("M8 UI autopilot countdown shows bar+draft then auto-sends via 发送消息 only", async () => {
-  const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  const { h, m, clicks } = await m8AutopilotHarness(v3Execution);
   await sleep(200);
-  includes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管", "请补齐并自测");
+  includes(bubble(h).innerHTML, "3s 后自动发送给主 AI", "立即暂停", FILL_TEMPLATE);
   eq(clicks.send, 0); eq(clicks.stop, 0);
   await sleep(4000);
   eq(clicks.send, 1); eq(clicks.stop, 0);
-  eq(m.calls.dispatch.at(-1).text, "请补齐并自测");
+  eq(m.calls.dispatch.at(-1).text, FILL_TEMPLATE);
+  const [claim, report] = rpcCalls(h, "session:apply");
+  deep([claim.op, claim.protocolVersion, claim.baseRevision, claim.authGeneration, claim.sourceSequence], ["claimL2Attempt",3,8,4,10]);
+  eq(claim.draftDigest, require("node:crypto").createHash("sha256").update(FILL_TEMPLATE).digest("hex"));
+  ok(claim.attemptId); deep([report.op,report.baseRevision,report.attemptId,report.state], ["reportL2Attempt",9,claim.attemptId,"confirmed"]);
   ok(h.toasts.some((t) => t.includes("已自动发送")));
-  excludes(bubble(h).innerHTML, "立即暂停托管");
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI");
 });
 
-test("M8 UI manual ■ 立即暂停托管 cancels countdown, keeps supervision, restores assist mode", async () => {
-  const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+test("M8 UI manual ■ 立即暂停 cancels countdown, keeps supervision, restores assist mode", async () => {
+  const { h, m, clicks } = await m8AutopilotHarness(v3Execution);
   await sleep(200);
-  includes(bubble(h).innerHTML, "立即暂停托管");
+  includes(bubble(h).innerHTML, "立即暂停");
   bubbleAction(h, "autopilot-stop"); await sleep(80);
   ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === false));
   includes(bubble(h).innerHTML, "已手动暂停托管");
-  excludes(bubble(h).innerHTML, "立即暂停托管");
-  includes(bubble(h).innerHTML, "○ 托管模式");
+  excludes(bubble(h).innerHTML, "立即暂停");
+  excludes(bubble(h).innerHTML, "t3-comp-l2-bar");
   includes(pane(h).innerHTML, "L1 连续监工进行中");
   await sleep(3400);
   eq(clicks.send, 0); eq(clicks.stop, 0); eq(m.calls.dispatch.length, 0);
@@ -1279,14 +1317,14 @@ test("R2 P1-2 scope switch before route event brakes countdown: no fill, no clic
   const h = await mounted(), hooks = h.hooks;
   const m = h.mountComposer();
   let scopeVal = "local/t1", timerSeq = 0; const pending = new Map(); const sends = [];
-  const ctrl = hooks.createAutopilotController({
+  const ctrl = hooks.createAutopilotController({ permit: unitPermit,
     document: h.document, countdownSecs: 2, scopeKey: () => scopeVal,
     later: (fn) => { const id = ++timerSeq; pending.set(id, fn); return id; }, cancelTimer: (id) => pending.delete(id),
     fillOptions: () => ({ document: h.document, editorElement: m.editorEl }),
     safeSend: async (draft, opts) => { sends.push({ draft, aborted: opts?.shouldAbort?.() === true }); return { sent: true, filled: true }; },
   });
   const runTimers = () => { let g = 0; while (pending.size && g++ < 12) { const [id, fn] = pending.entries().next().value; pending.delete(id); fn(); } };
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
   scopeVal = null;
   eq(ctrl.evaluateAndSchedule(base).scheduled, false); // null scope at start: brake, never schedule
   scopeVal = "local/t1";
@@ -1296,8 +1334,8 @@ test("R2 P1-2 scope switch before route event brakes countdown: no fill, no clic
   eq(sends.length, 0); eq(ctrl.getState().active, false);
   ctrl.dispose();
   // UI: identical switch via pathname + routeKey, deliberately NOT firing route handlers.
-  const u = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
-  await sleep(200); includes(bubble(u.h).innerHTML, "立即暂停托管");
+  const u = await m8AutopilotHarness(v3Execution);
+  await sleep(200); includes(bubble(u.h).innerHTML, "立即暂停");
   u.h.window.location.pathname = "/_t3_env_/remote-env/t2";
   u.h.ctx.routeKey = () => "/_t3_env_/remote-env/t2"; u.h.ctx.currentThreadId = () => "t2";
   await sleep(3400);
@@ -1308,11 +1346,11 @@ test("R2 P1-3 closing supervise during mode save must not be overwritten by the 
   const gate = deferred();
   const h = await mounted(async (a, p) => {
     if (a.endsWith("config:set") && p.config?.supervision?.l2AutoSendExperimental === true) await gate.promise;
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 5, state: "idle", changed: 0, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 5, state: "idle", changed: 0, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
     return defaultRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep(30);
-  bubbleAction(h, "toggle-autopilot"); await sleep(30); // config:set now parked on the gate
+  syntheticAction(h,"toggle-autopilot"); await sleep(30); // config:set now parked on the gate
   click(h, "supervise-stop"); await sleep(30); // user explicitly closes supervision meanwhile
   ok(rpcCalls(h, "supervise:stop").length >= 1);
   gate.resolve(); await sleep(80);
@@ -1322,12 +1360,12 @@ test("R2 P1-3 closing supervise during mode save must not be overwritten by the 
 test("R2 P1-4 hardStop locks autopilot while the stop save is delayed; a fresh verdict cannot restart it", async () => {
   const h0 = await mounted(), hooks = h0.hooks;
   const m0 = h0.mountComposer();
-  const ctrl = hooks.createAutopilotController({
+  const ctrl = hooks.createAutopilotController({ permit: unitPermit,
     document: h0.document, countdownSecs: 2,
     fillOptions: () => ({ document: h0.document, editorElement: m0.editorEl }),
     safeSend: async () => ({ sent: true, filled: true }),
   });
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
   eq(typeof ctrl.hardStop, "function"); eq(typeof ctrl.clearHardStop, "function"); eq(typeof ctrl.isHardStopped, "function");
   ctrl.hardStop("已手动暂停托管，保留监工。");
   eq(ctrl.isHardStopped(), true); eq(ctrl.evaluateAndSchedule(base).scheduled, false);
@@ -1340,8 +1378,8 @@ test("R2 P1-4 hardStop locks autopilot while the stop save is delayed; a fresh v
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
     if (a.endsWith("config:set") && p.config?.supervision?.l2AutoSendExperimental === false) await gate.promise;
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seqN++, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
-    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } }, revision: 3, rounds: 1 };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seqN++, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, revision: 3, rounds: 1 };
     return defaultRpc(a, p);
   } });
   const m = h.mountComposer();
@@ -1349,7 +1387,8 @@ test("R2 P1-4 hardStop locks autopilot while the stop save is delayed; a fresh v
   const clicks = { send: 0 };
   const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
   h.instance = await mountPlugin(h); await sleep(250);
-  includes(bubble(h).innerHTML, "立即暂停托管");
+  includes(bubble(h).innerHTML, "3s 后自动发送给主 AI（第 2/5 轮）", "立即暂停", FILL_TEMPLATE);
+  eq(rpcCalls(h, "session:apply").length, 0);
   bubbleAction(h, "autopilot-stop"); await sleep(50);
   click(h, "refresh"); await sleep(150); // fresh automatic verdict while config:set is still parked
   excludes(bubble(h).innerHTML, "后自动发送给主 AI", "is-autopilot");
@@ -1360,33 +1399,33 @@ test("R2 P1-4 hardStop locks autopilot while the stop save is delayed; a fresh v
 test("R2 P1-5 automatic translate_question returning complete+draft under waiting_user never auto-sends", async () => {
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "waiting_user", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: "waiting_user", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
     if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "你选哪个方案？", refs: [], primary_action: { draft_prompt: "按方案 B 执行" } }, revision: 3, rounds: 1 };
     return defaultRpc(a, p);
   } });
   const m = h.mountComposer(); h.instance = await mountPlugin(h); await sleep(200);
   const analyze = rpcCalls(h, "analyze").at(-1);
   eq(analyze?.mode, "translate_question"); eq(analyze?.automatic, true);
-  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管");
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI");
   includes(bubble(h).innerHTML, "等你回答");
   eq(m.calls.dispatch.length, 0);
 });
 
 test("R2 P1-6 dismissing the bubble (先不管 ×) cancels the running autopilot countdown", async () => {
-  const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
-  await sleep(200); includes(bubble(h).innerHTML, "立即暂停托管");
+  const { h, m, clicks } = await m8AutopilotHarness(v3Execution);
+  await sleep(200); includes(bubble(h).innerHTML, "立即暂停");
   bubbleAction(h, "dismiss"); await sleep(3400);
   eq(clicks.send, 0); eq(clicks.stop, 0); eq(m.calls.dispatch.length, 0);
 });
 
 test("R3 P1-1 dismiss after fill cancels the pending send before the button becomes ready", { timeout: 6000 }, async (t) => {
-  const { h, m, clicks, sendBtn } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  const { h, m, clicks, sendBtn } = await m8AutopilotHarness(v3Execution);
   t.after(() => h.instance.dispose());
   sendBtn.disabled = true;
   const filled = deferred(), dispatch = m.view.dispatch;
   m.view.dispatch = (tr) => { dispatch(tr); filled.resolve(); };
   await filled.promise;
-  eq(m.calls.dispatch[0].text, "请补齐并自测");
+  eq(m.calls.dispatch[0].text, FILL_TEMPLATE);
   eq(clicks.send, 0);
   const ready = sleep(150).then(() => { sendBtn.disabled = false; });
   bubbleAction(h, "dismiss");
@@ -1396,7 +1435,7 @@ test("R3 P1-1 dismiss after fill cancels the pending send before the button beco
 });
 
 test("R3 P1-2 waiting_user refresh clears countdown without filling or sending while translation is pending", async (t) => {
-  const { h, m, clicks } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  const { h, m, clicks } = await m8AutopilotHarness(v3Execution);
   const translation = deferred(), request = h.ctx.request;
   let translationStarted = false;
   t.after(() => { h.instance.dispose(); translation.resolve({}); });
@@ -1411,7 +1450,7 @@ test("R3 P1-2 waiting_user refresh clears countdown without filling or sending w
   excludes(bubble(h).innerHTML, "正在翻译 AI 的问题");
   await sleep(3300);
   eq(m.calls.dispatch.length, 0); eq(clicks.send, 0); eq(clicks.stop, 0);
-  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管");
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI");
   excludes(microPill(h).textContent, "s 自动发");
 });
 
@@ -1436,13 +1475,13 @@ test("R2 Item8 missing_items -> waiting_user -> missing_items does not count as 
   const h = await mounted(), hooks = h.hooks;
   const m = h.mountComposer();
   let escalates = 0, timerSeq = 0; const pending = new Map();
-  const ctrl = hooks.createAutopilotController({
+  const ctrl = hooks.createAutopilotController({ permit: unitPermit,
     document: h.document, countdownSecs: 2,
     later: (fn) => { const id = ++timerSeq; pending.set(id, fn); return id; }, cancelTimer: (id) => pending.delete(id),
     fillOptions: () => ({ document: h.document, editorElement: m.editorEl }),
     safeSend: async () => ({ sent: true, filled: true }), onStallEscalate: () => escalates++,
   });
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
   eq(ctrl.evaluateAndSchedule({ ...base, verdict: "missing_items" }).scheduled, true); ctrl.cancel();
   eq(ctrl.evaluateAndSchedule({ ...base, verdict: "waiting_user" }).scheduled, false);
   eq(ctrl.evaluateAndSchedule({ ...base, verdict: "missing_items" }).scheduled, true);
@@ -1656,7 +1695,7 @@ test("Wave2B ghost: Tab fills full text, Esc/printable/composition dismiss, dism
   eq(ctrl.show("  下一步\n补齐自测  ", { sequence: 7 }), true);
   const ghost = h.document.getElementById("t3-hud-prompt-ghost");
   ok(ghost);
-  includes(ghost.textContent, "下一步 补齐自测", "⇥ Tab");
+  includes(ghost.textContent, "下一步\n补齐自测", "⇥ Tab");
   eq(editorEl.getAttribute("placeholder"), null);
   let prevented = false;
   editorEl.dispatch("keydown", { key: "Tab", target: editorEl, preventDefault() { prevented = true; }, stopImmediatePropagation() {} });
@@ -1664,7 +1703,7 @@ test("Wave2B ghost: Tab fills full text, Esc/printable/composition dismiss, dism
   deep(fills, ["下一步\n补齐自测"]);
   eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
   eq(editorEl.getAttribute("placeholder"), "输入消息…");
-  eq(ctrl.show("再推进一步", { sequence: 7 }), false);
+  eq(ctrl.show("再推进一步", { sequence: 7 }), true, "Tab suspends (retains candidate), it must not dismiss the sequence");
   eq(ctrl.show("再推进一步", { sequence: 8 }), true);
   editorEl.dispatch("keydown", { key: "Escape", target: editorEl, preventDefault() {}, stopImmediatePropagation() {} });
   ok(!h.document.getElementById("t3-hud-prompt-ghost"));
@@ -1694,7 +1733,7 @@ test("Wave2B minimal auto: stale history zero auto analyze; fresh candidate_done
       rpcHandler: async (a, p) => {
         if (a.endsWith("thread:state")) {
           return {
-            supervising: true,
+            protocolVersion: 3, supervising: true,
             sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 },
             analyzedThrough: 5,
             revision: 3,
@@ -1789,37 +1828,42 @@ test("Wave2B auto-supervise: local load starts once, refresh dedupes, manual sto
   void h2;
 });
 
-test("Wave2B minimal bubble: neo icons, memory book 4 sections, cto setMode RPC, director ask", async () => {
-  const h = await mounted((a, p) =>
-    a.endsWith("brief:setMode")
-      ? { ok: true, brief: { ...BRIEF, ctoMode: p.ctoMode }, markdown: BRIEF_MARKDOWN }
-      : defaultRpc(a, p),
-  );
+test("Wave2B minimal bubble: 36px topbar, memory book 4 sections, strategy setMode RPC, director ask", async () => {
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:get")) return strategyFixture()(a,p);
+    if (a.endsWith("strategy:apply")) return { ok: true, revision: 3, mode: p.mode, items: [], preferences: {}, ephemeral: false };
+    return defaultRpc(a, p);
+  });
   h.mountComposer();
   openBubble(h);
   await sleep();
   includes(
     bubble(h).innerHTML,
-    'data-bubble-action="quick-advisor"',
-    'data-bubble-action="toggle-memory-book"',
-    'data-bubble-action="toggle-quick-settings"',
-    "稳健·成熟",
-    "高频·探索",
+    "t3-comp-topbar",
+    'data-bubble-action="view-chat"',
+    'data-bubble-action="view-steward"',
+    'data-bubble-action="strategy-mode-toggle"',
+    'data-bubble-action="toggle-dock"',
+    'data-bubble-action="open-settings"',
+    'data-bubble-action="close"',
+    "🛡️ 稳定",
     "输入你的目标，或随时问现在在干嘛…",
     'data-bubble-action="bubble-ask"',
   );
   excludes(bubble(h).innerHTML, "看现在进度", "验收这一轮", "预测下一步", "翻译 AI 提问", "请外援梳理", "帮我说清楚", "问小助手");
-  bubbleAction(h, "toggle-memory-book");
+  bubbleAction(h, "view-steward");
   await sleep();
-  includes(bubble(h).innerHTML, "📌 我的要求与红线", "📊 当前实况与进度", "⚠️ 遗漏与风险", "🧠 最新借脑梳理", "千万别动老数据", "导出按钮还没测通", "交接进度给新对话");
-  bubbleAction(h, "toggle-memory-book");
+  includes(bubble(h).innerHTML, "📌 我的要求与红线", "📊 当前实况与进度", "⚠️ 遗漏与风险", "🧠 最新借脑梳理", "千万别动老数据", "导出按钮还没测通");
+  bubbleAction(h, "view-chat");
   await sleep();
-  bubbleAction(h, "cto-mode-explore");
+  bubbleAction(h, "strategy-mode-toggle");
   await sleep();
-  const sm = rpcCalls(h, "brief:setMode").at(-1);
+  const sm = rpcCalls(h, "strategy:apply").at(-1);
   ok(sm);
-  eq(sm.ctoMode, "explore");
-  eq(sm.threadId, "t1");
+  eq(sm.op, "setMode");
+  eq(sm.mode, "active");
+  eq(sm.baseRevision, 2);
+  eq(rpcCalls(h, "brief:setMode").length, 0, "retired brief:setMode must never be called");
   const el = setBubbleInput(h, "我现在该干嘛");
   submitBubble(h, el);
   await sleep();
@@ -1827,14 +1871,14 @@ test("Wave2B minimal bubble: neo icons, memory book 4 sections, cto setMode RPC,
   eq(call.mode, "director");
   eq(call.automatic, false);
   eq(call.text, "我现在该干嘛");
-  ok(Array.isArray(call.history));
+  eq(Object.hasOwn(call, "history"), false);
 });
 
 test("Wave2B autopilot decisionKind: propose schedules, ready stops, ask_decision pauses, high-risk brakes; UI ready_to_close toasts and never sends", async () => {
   const h = await mounted();
   const m = h.mountComposer();
-  const ctrl = h.hooks.createAutopilotController({ document: h.document, countdownSecs: 3 });
-  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "complete", draft: "请继续下一步", rounds: 0, maxRounds: 5 };
+  const ctrl = h.hooks.createAutopilotController({ permit: unitPermit, document: h.document, countdownSecs: 3 });
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "complete", draft: "请继续下一步", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
   let r = ctrl.evaluateAndSchedule({ ...base, decisionKind: "propose_next_scope" });
   eq(r.scheduled, true);
   ctrl.cancel();
@@ -1886,16 +1930,16 @@ test("Wave2B micro pill minimal symbols", async () => {
 });
 
 // ---- Wave 2B R2 (Astra R1 P1-1..P1-6 + NOTE1..3): red before the fix ----
-const missingFinalR2 = { type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } };
+const missingFinalR2 = { type: "Final", schema_version: 3, verdict: "missing_items", text: "请补齐并自测", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null };
 
 test("Wave2B R2 P1-1: closing bubble via toggle or Enter Ask cancels autopilot countdown", async () => {
   const a = await m8AutopilotHarness(missingFinalR2);
-  await sleep(250); includes(bubble(a.h).innerHTML, "立即暂停托管");
+  await sleep(250); includes(bubble(a.h).innerHTML, "立即暂停");
   openBubble(a.h); await sleep(3400);
   eq(a.clicks.send, 0); eq(a.m.calls.dispatch.length, 0);
   a.h.instance.dispose(); a.m.shell.remove();
   const b = await m8AutopilotHarness(missingFinalR2);
-  await sleep(250); includes(bubble(b.h).innerHTML, "立即暂停托管");
+  await sleep(250); includes(bubble(b.h).innerHTML, "立即暂停");
   const el = setBubbleInput(b.h, "我在问一句");
   submitBubble(b.h, el); await sleep(3400);
   eq(b.clicks.send, 0); eq(b.m.calls.dispatch.length, 0);
@@ -1918,7 +1962,7 @@ test("Wave2B R2 P1-2: manual supervise stop sticks across thread switch; autopil
 
   const mk = () => createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
     if (a.endsWith(":analyze")) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
     return defaultRpc(a, p);
   } });
@@ -1927,10 +1971,10 @@ test("Wave2B R2 P1-2: manual supervise stop sticks across thread switch; autopil
   const clicks2 = { send: 0 };
   const sendBtn2 = hh.document.createElement("button"); sendBtn2.setAttribute("aria-label", "发送消息"); sendBtn2.click = () => clicks2.send++; mm.shell.appendChild(sendBtn2);
   hh.instance = await mountPlugin(hh); await sleep(250);
-  includes(bubble(hh).innerHTML, "立即暂停托管");
+  includes(bubble(hh).innerHTML, "立即暂停");
   local(hh, "t2"); await sleep(400);
   ok(rpcCalls(hh, "analyze").filter((p) => p.automatic).length >= 2);
-  excludes(bubble(hh).innerHTML, "立即暂停托管", "后自动发送给主 AI");
+  excludes(bubble(hh).innerHTML, "立即暂停", "后自动发送给主 AI");
   eq(clicks2.send, 0); eq(mm.calls.dispatch.length, 0);
   hh.instance.dispose(); mm.shell.remove();
 });
@@ -1939,7 +1983,7 @@ test("Wave2B R2 P1-3: complete+empty draft under propose_next_scope hard-stops a
   let seq = 10, step = 0;
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
     if (a.endsWith(":analyze")) { step++; return step === 1
       ? { ok: true, analysis: { type: "Final", verdict: "complete", decision_kind: "propose_next_scope", text: "都完成了", refs: [], primary_action: null }, revision: 3, rounds: 1 }
       : { ok: true, analysis: missingFinalR2, revision: 3, rounds: 2 }; }
@@ -1953,7 +1997,7 @@ test("Wave2B R2 P1-3: complete+empty draft under propose_next_scope hard-stops a
   ok(h.toasts.some((t) => t.includes("用户需求已全部完成，托管自动结束")));
   ok(rpcCalls(h, "config:set").some((p) => p.config?.supervision?.l2AutoSendExperimental === false));
   seq = 11; click(h, "refresh"); await sleep(300);
-  excludes(bubble(h).innerHTML, "立即暂停托管", "后自动发送给主 AI");
+  excludes(bubble(h).innerHTML, "立即暂停", "后自动发送给主 AI");
   eq(clicks.send, 0); eq(m.calls.dispatch.length, 0);
   h.instance.dispose(); m.shell.remove();
 });
@@ -1962,7 +2006,7 @@ test("Wave2B R2 P1-4: changed=0 sequence advance and cross-thread running edge n
   let seq = 10, changed = 0;
   const staleMs = Date.now() - 3600_000;
   const h = createHarness({ rpcHandler: async (a, p) => {
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: staleMs };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: staleMs };
     if (a.endsWith(":analyze")) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
     return defaultRpc(a, p);
   } });
@@ -1990,7 +2034,7 @@ test("Wave2B R2 P1-5: auto-supervise start, idle same-sequence, and advisor roun
   a.instance.dispose(); am.shell.remove();
 
   const mkIdle = (withHint) => createHarness({ rpcHandler: async (x, p) => {
-    if (x.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "idle", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000,
+    if (x.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: "idle", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000,
       advisorHint: withHint ? { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 } : null };
     if (x.endsWith(":analyze")) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
     return defaultRpc(x, p);
@@ -2135,7 +2179,7 @@ test("Wave2B R3 P1-6: switching before a queued manual stop runs still cleans up
   deep(rpcCalls(h, "supervise:stop").map(p => p.threadId), ["t1", "t2"]);
 });
 
-test("Wave4B: default max effort, 3 backends (muse-code/codex/claude-code), and composer pickers sync", async () => {
+test("Wave4B: default max effort, 3 backends (muse-code/codex/claude-code), settings-pane switch + bubble model capsule sync", async () => {
   let cfg = { ...SETTINGS };
   const h = await mounted((a, p) => {
     if (a === "companion:config:get") return { ok: true, config: cfg };
@@ -2167,28 +2211,27 @@ test("Wave4B: default max effort, 3 backends (muse-code/codex/claude-code), and 
   eq(codexPatch.backend, "codex"); eq(codexPatch.modelId, "gpt-6.3-astra"); eq(codexPatch.effort, "max");
 
   h.mountComposer(); openBubble(h); await sleep();
-  const backendSel = bubble(h).querySelector('[data-bubble-setting="backend"]');
-  ok(backendSel); eq(backendSel.tagName, "SELECT");
-  eq(backendSel.value, "codex");
-  ok(backendSel.children.some((o) => o.value === "codex"));
-
-  backendSel.value = "claude-code";
-  bubble(h).dispatch("change", { target: backendSel }); await sleep();
+  // Wave2: bubble backend/effort selects retired. Backend/effort switch via settings pane;
+  // the bubble carries only the single modelOverride capsule (session:apply, never config:set).
+  eq(bubble(h).querySelector('[data-bubble-setting="backend"]'), null);
+  eq(bubble(h).querySelector('[data-bubble-setting="effort"]'), null);
+  change(h, "Backend", "claude-code"); await sleep();
   const ccPatch = rpcCalls(h, "config:set").at(-1).config;
   eq(ccPatch.backend, "claude-code"); eq(ccPatch.modelId, "muse/muse-ember-1.1[1m]"); eq(ccPatch.effort, "max");
-
-  const effortSel = bubble(h).querySelector('[data-bubble-setting="effort"]');
-  ok(effortSel); eq(effortSel.tagName, "SELECT");
-  effortSel.value = "high";
-  bubble(h).dispatch("change", { target: effortSel }); await sleep();
+  const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
+  ok(capsule); eq(capsule.tagName, "SELECT"); eq(capsule.value, "muse/muse-ember-1.1[1m]");
+  const cfgBefore = rpcCalls(h, "config:set").length;
+  capsule.value = "claude-sonnet-5-5";
+  bubble(h).dispatch("change", { target: capsule }); await sleep();
+  eq(rpcCalls(h, "session:apply").at(-1).op, "setModelOverride");
+  eq(rpcCalls(h, "session:apply").at(-1).modelId, "claude-sonnet-5-5");
+  eq(rpcCalls(h, "config:set").length, cfgBefore, "model capsule must not call config:set");
+  change(h, "Effort", "high"); await sleep();
   eq(rpcCalls(h, "config:set").at(-1).config.effort, "high");
-
-  bubbleAction(h, "toggle-quick-settings"); await sleep();
-  includes(bubble(h).innerHTML, 'option value="claude-code" selected');
   h.instance.dispose();
 });
 
-test("Wave4B: sidechat default, welcome canvas, starter-next director ask, and body deduplication", async () => {
+test("Wave4B: sidechat default, welcome quick chips, starter-next director ask, and body deduplication", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep();
   const root = bubble(h).querySelector(".t3-comp-bubble");
@@ -2199,7 +2242,8 @@ test("Wave4B: sidechat default, welcome canvas, starter-next director ask, and b
   includes(baseRule, "width:392px");
 
   const welcomeHtml = bubble(h).innerHTML;
-  includes(welcomeHtml, "老板好，今天先看哪块？", "我是你的技术总裁。随时问我团队在忙啥、有没有跑偏，或直接说说你的新想法", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  includes(welcomeHtml, "问进度", "立项拍板", "查漏防偏", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  excludes(welcomeHtml, "老板好，今天先看哪块？", "我是你的技术总裁。");
 
   bubbleAction(h, "starter-next"); await sleep();
   const call = rpcCalls(h, "analyze").at(-1);
@@ -2269,34 +2313,28 @@ test("Wave4B R2 P1-01: config write in flight disables entries/selects and block
     return defaultRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep();
-  bubbleAction(h, "toggle-quick-settings"); await sleep();
   const analyzeBefore = rpcCalls(h, "analyze").length;
   const advisorBefore = rpcCalls(h, "advisor:run").length;
   const refreshBefore = rpcCalls(h, "brief:refresh").length;
   const configBefore = rpcCalls(h, "config:set").length;
-  const backendSel = bubble(h).querySelectorAll('[data-bubble-setting="backend"]').at(-1);
-  ok(backendSel);
-  backendSel.value = "codex";
-  bubble(h).dispatch("change", { target: backendSel }); await sleep(20);
+  change(h, "Backend", "codex"); await sleep(20);
   eq(rpcCalls(h, "config:set").length, configBefore + 1);
   const askBtn = bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
   ok(askBtn); eq(askBtn.disabled, true);
-  const effortSel = bubble(h).querySelectorAll('[data-bubble-setting="effort"]').at(-1);
-  ok(effortSel); eq(effortSel.disabled, true); eq(backendSel.disabled, true);
-  ok(bubble(h).querySelectorAll('[data-bubble-setting="backend"]').every((s) => s.disabled === true), "every backend select disabled while config in flight");
-  ok(bubble(h).querySelectorAll('[data-bubble-setting="model"]').every((s) => s.disabled === true), "every model select disabled while config in flight");
+  const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
+  ok(capsule); eq(capsule.disabled, true);
   setBubbleInput(h, "配置中提问");
   bubbleAction(h, "bubble-ask"); await sleep(20);
   eq(rpcCalls(h, "analyze").length, analyzeBefore);
   eq(bubbleInput(h).value, "配置中提问");
-  bubbleAction(h, "quick-advisor"); await sleep(20);
+  syntheticAction(h,"quick-advisor"); await sleep(20);
   eq(rpcCalls(h, "advisor:run").length, advisorBefore);
-  bubbleAction(h, "bubble-handoff"); await sleep(20);
+  syntheticAction(h,"bubble-handoff"); await sleep(20);
   eq(rpcCalls(h, "brief:refresh").length, refreshBefore);
   gate.resolve(); await sleep(40);
   eq(askBtn.disabled, false);
-  eq(backendSel.disabled, false);
-  eq(backendSel.value, "codex");
+  eq(capsule.disabled, false);
+  eq(capsule.value, "gpt-6.3-astra");
   h.instance.dispose();
 });
 
@@ -2310,38 +2348,38 @@ test("Wave4B R2 P1-02: backend/model/effort change during in-flight analyze is i
   setBubbleInput(h, "分析中问题");
   bubbleAction(h, "bubble-ask"); await sleep(20);
   eq(rpcCalls(h, "analyze").length, 1);
-  const backendSel = bubble(h).querySelector('[data-bubble-setting="backend"]');
-  const effortSel = bubble(h).querySelector('[data-bubble-setting="effort"]');
-  ok(backendSel); ok(effortSel);
-  backendSel.value = "codex";
-  bubble(h).dispatch("change", { target: backendSel }); await sleep(20);
+  const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
+  ok(capsule);
+  capsule.value = "muse-ember-1.0";
+  bubble(h).dispatch("change", { target: capsule }); await sleep(20);
+  eq(rpcCalls(h, "session:apply").length, 0);
   eq(rpcCalls(h, "config:set").length, 0);
-  eq(backendSel.value, "muse-code");
-  effortSel.value = "low";
-  bubble(h).dispatch("change", { target: effortSel }); await sleep(20);
-  eq(rpcCalls(h, "config:set").length, 0);
-  eq(effortSel.value, "max");
+  eq(capsule.value, "muse-ember-1.1");
   gate.resolve(); await sleep(30);
+  eq(rpcCalls(h, "session:apply").length, 0);
   eq(rpcCalls(h, "config:set").length, 0);
-  backendSel.value = "codex";
-  bubble(h).dispatch("change", { target: backendSel }); await sleep(30);
-  eq(rpcCalls(h, "config:set").length, 1);
-  eq(rpcCalls(h, "config:set").at(-1).config.backend, "codex");
+  capsule.value = "muse-ember-1.0";
+  bubble(h).dispatch("change", { target: capsule }); await sleep(30);
+  eq(rpcCalls(h, "session:apply").length, 1);
+  eq(rpcCalls(h, "session:apply").at(-1).op, "setModelOverride");
+  eq(rpcCalls(h, "session:apply").at(-1).modelId, "muse-ember-1.0");
+  eq(rpcCalls(h, "config:set").length, 0);
   h.instance.dispose();
 });
 
 test("Wave4B R2 P1-03: autopilot bar fixed outside scroll container; scroll preserved except on new turns", async () => {
-  const { h, m } = await m8AutopilotHarness({ type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: "请补齐并自测" } });
+  const { h, m } = await m8AutopilotHarness(v3Execution);
   await sleep(200);
   const html = bubble(h).innerHTML;
-  const controlIdx = html.indexOf("t3-comp-control-bar");
-  const autopilotIdx = html.indexOf("t3-comp-autopilot-bar");
+  const topbarIdx = html.indexOf("t3-comp-topbar");
+  const autopilotIdx = html.indexOf("t3-comp-l2-bar");
   const scrollIdx = html.indexOf("t3-comp-bubble-scroll");
-  ok(controlIdx >= 0 && autopilotIdx > controlIdx && scrollIdx > autopilotIdx, "autopilot bar must sit between controlBar and scroll div");
-  includes(html, "立即暂停托管");
+  ok(topbarIdx >= 0 && autopilotIdx > topbarIdx && scrollIdx > autopilotIdx, "L2 bar must sit between topbar and scroll div");
+  includes(html, "立即暂停");
+
   h.instance.dispose(); m.shell.remove();
   const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
-  includes(renderSrc, 'controlBar + autopilotBar + `<div class="t3-comp-bubble-scroll">` + scrollBody + quickSettings');
+  includes(renderSrc, 'renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody');
   excludes(renderSrc, '`<div class="t3-comp-bubble-scroll">` + autopilotBar + scrollBody');
   const bubbleSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble.ts"), "utf8");
   includes(bubbleSrc, "lastTurnsCount", "prevScrollTop", "nextTurnsCount > lastTurnsCount", "Math.min(prevScrollTop, sc.scrollHeight)");
@@ -2404,14 +2442,13 @@ test("Wave4B R2 NOTE-4: resize drag listens to lostpointercapture and cleans up 
 
 test("Wave4B R2 source contract: isConfigBusy/isOpBusy/isAnyBusy, setSelectDisabled, busy-disabled selects, entry guards", () => {
   const flowSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-flow.ts"), "utf8");
-  const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
+  const chatViewSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/chat-view.ts"), "utf8");
   const bubbleSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble.ts"), "utf8");
   includes(flowSrc, 'state.busyOp === "config"', "isConfigBusy", "isOpBusy", "isAnyBusy()", "busy: isAnyBusy()");
   ok((flowSrc.split("if (isConfigBusy()) return;").length - 1) >= 4, "config-busy entry guards on analyze/rewrite/advisor/handoff");
-  includes(bubbleSrc, "setSelectDisabled");
-  ok((renderSrc.split('data-bubble-setting="backend"${busyDisabledAttr}').length - 1) >= 2, "backend selects busy-disabled in quick settings and bottom bar");
-  ok((renderSrc.split('data-bubble-setting="effort"${busyDisabledAttr}').length - 1) >= 2, "effort selects busy-disabled in quick settings and bottom bar");
-  includes(renderSrc, 'data-bubble-setting="model"${busyDisabledAttr}');
+  includes(bubbleSrc, "setSelectDisabled", "setSelectDisabled(s.modelSelect, busy)");
+  includes(chatViewSrc, 'data-bubble-setting="modelOverride"');
+  includes(bubbleSrc, "syncSelect(s.modelSelect, vm.modelOptions, vm.modelValue)");
 });
 
 for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
@@ -2431,53 +2468,45 @@ for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
     });
     mounting = false;
     t.after(() => { gate.resolve(); h.instance.dispose(); });
-    h.mountComposer(); openBubble(h); bubbleAction(h, "toggle-quick-settings");
-    const setting = name => bubble(h).querySelectorAll(`[data-bubble-setting="${name}"]`).at(-1);
-    const askBtn = bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
-    const backend = setting("backend"), effort = setting("effort");
-    backend.value = "codex";
-    bubble(h).dispatch("change", { target: backend });
+    h.mountComposer(); openBubble(h); await sleep();
+    // Wave2: pending backend save driven from the settings pane; bubble capsule carries busy state.
+    change(h, "Backend", "codex");
     await flushRpc();
     eq(rpcCalls(h, "config:set").length, 1);
     eq(rpcCalls(h, "config:set")[0].config.backend, "codex");
+    bubbleAction(h, "toggle-dock"); await flushRpc();
+    const askBtn = bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
+    const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
+    ok(askBtn); ok(capsule);
     eq(askBtn.disabled, true);
-
-    const toggle = setting("supervising");
-    eq(toggle.checked, supervise === "stop");
+    eq(capsule.disabled, true);
     const before = rpcCalls(h, "supervise:" + supervise).length;
-    toggle.checked = !toggle.checked;
-    bubble(h).dispatch("change", { target: toggle });
+    click(h, supervise === "stop" ? "supervise-stop" : "supervise-start");
     await flushRpc();
     eq(rpcCalls(h, "supervise:" + supervise).length, before + 1);
-    eq(setting("supervising").checked, supervise === "start");
     eq(askBtn.disabled, true, "supervision finished before config:set");
-    eq(backend.disabled, true); eq(effort.disabled, true);
-    const dynamic = bubble(h).querySelector(".t3-comp-bubble-dynamic");
-    for (const key of ["backend", "model", "effort"]) includes(dynamic.innerHTML, `data-bubble-setting="${key}" disabled`);
-    effort.value = "low";
-    bubble(h).dispatch("change", { target: effort });
-    eq(effort.value, cfg.effort);
-
-    bubbleAction(h, "toggle-quick-settings");
-    eq(bubble(h).querySelector('[data-bubble-action="starter-next"]').disabled, true);
+    eq(capsule.disabled, true);
+    includes(pane(h).innerHTML, supervise === "start" ? "L1 连续监工进行中" : "连续监工未开启");
+    capsule.value = "muse-ember-1.0";
+    bubble(h).dispatch("change", { target: capsule });
+    eq(capsule.value, cfg.modelId);
+    const starterBtn = bubble(h).querySelector('[data-bubble-action="starter-next"]');
+    ok(starterBtn); eq(starterBtn.disabled, true);
     bubbleAction(h, "starter-next");
     const draft = "切换底座时保留这句";
     const el = setBubbleInput(h, draft);
     bubbleAction(h, "bubble-ask"); submitBubble(h, el);
-    bubbleAction(h, "bubble-handoff");
+    syntheticAction(h,"bubble-handoff");
     click(h, "analyze"); click(h, "advisor-run");
     input(h, "RewriteText", draft); click(h, "rewrite-submit");
     await flushRpc();
     for (const action of ["analyze", "advisor:run", "rewrite", "brief:refresh"]) eq(rpcCalls(h, action).length, 0, action);
     eq(bubbleInput(h).value, draft);
-
-    gate.resolve(); await flushRpc();
+    gate.resolve(); await flushRpc(); await flushRpc();
     eq(rpcCalls(h, "config:set").length, 1);
-    eq(askBtn.disabled, false); eq(backend.disabled, false); eq(effort.disabled, false);
-    eq(backend.value, succeeds ? "codex" : "muse-code");
-    eq(backend.value, cfg.backend); eq(effort.value, cfg.effort);
-    bubbleAction(h, "toggle-quick-settings");
-    for (const value of [cfg.backend, cfg.modelId, cfg.effort]) includes(dynamic.innerHTML, `option value="${value}" selected`);
+    eq(askBtn.disabled, false); eq(capsule.disabled, false);
+    eq(capsule.value, cfg.modelId);
+    includes(pane(h, true).innerHTML, `option value="${cfg.backend}" selected`);
     eq(bubbleInput(h).value, draft);
     bubbleAction(h, "bubble-ask"); await flushRpc();
     eq(rpcCalls(h, "analyze").length, 1);
@@ -2503,8 +2532,8 @@ test("Wave5 P1: hanging automatic advisor never locks send/selectors; manual ask
   const askBtn = () => bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
   const sel = (name) => bubble(h).querySelectorAll(`[data-bubble-setting="${name}"]`);
   ok(askBtn()); eq(askBtn().disabled, false);
-  ok(sel("backend").length >= 1); ok(sel("backend").every((s) => s.disabled === false));
-  ok(sel("effort").length >= 1); ok(sel("effort").every((s) => s.disabled === false));
+  ok(sel("modelOverride").length >= 1); ok(sel("modelOverride").every((s) => s.disabled === false));
+  eq(sel("backend").length, 0); eq(sel("effort").length, 0);
   const starter = bubble(h).querySelector('[data-bubble-action="starter-next"]');
   ok(starter); eq(starter.disabled, false);
   const cancelBefore = rpcCalls(h, "cancel").length;
@@ -2527,7 +2556,7 @@ test("Wave5 P1: hanging automatic advisor never locks send/selectors; manual ask
 test("Wave5 P2: supervision runs director before advisor; director-ineligible still reaches advisor", async () => {
   const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
   const mk = (trace, analyzedThrough, state) => createHarness({ rpcHandler: async (a, p) => {
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state, changed: 1, blocked: 0 }, analyzedThrough, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000, advisorHint: hint };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state, changed: 1, blocked: 0 }, analyzedThrough, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000, advisorHint: hint };
     if (a.endsWith(":analyze")) trace.push(`analyze:${p.mode}`);
     if (a.endsWith("advisor:run")) trace.push("advisor");
     return a.endsWith(":analyze") ? { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 } : defaultRpc(a, p);
@@ -2607,8 +2636,8 @@ test("Wave5 P3/P4/P5: zero-seam mascot grow-from-border, double-dot removal, opa
   const hybridSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/muse-hybrid.ts"), "utf8");
   excludes(hybridSrc, "t3-comp-fx-think", "t3-comp-td1");
   includes(hybridSrc, "t3-comp-fx-zzz", "t3-comp-fx-heart");
-  const opsSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-ops.ts"), "utf8");
-  excludes(opsSrc, '"···"');
+  const chatViewSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/chat-view.ts"), "utf8");
+  excludes(chatViewSrc, '"···"');
   const base = { busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: false };
   eq(h.hooks.deriveMicroPill({ ...base, busyOp: "advisor" }), null);
   eq(h.hooks.deriveMicroPill({ ...base, busyOp: "analyze" }), null);
@@ -2678,7 +2707,7 @@ test("Wave5 R2 P1-02: consecutive_missing advisor survives the outer director fi
   const advisorGate = deferred();
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
     if (a.endsWith(":analyze") && p.automatic) return { ok: true, analysis: missingFinalR2, revision: 3, rounds: 1 };
     if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "手动问询已发出", refs: [], primary_action: null }, revision: 3, rounds: 1 };
     if (a.endsWith("advisor:run") && p.automatic) { eq(p.trigger, "consecutive_missing"); await advisorGate.promise; }
@@ -2689,7 +2718,7 @@ test("Wave5 R2 P1-02: consecutive_missing advisor survives the outer director fi
   const clicks = { send: 0 };
   const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
   h.instance = await mountPlugin(h); await sleep(250);
-  includes(bubble(h).innerHTML, "立即暂停托管");
+  includes(bubble(h).innerHTML, "立即暂停");
   eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 0);
   seq = 11; click(h, "refresh"); await sleep(200);
   eq(rpcCalls(h, "analyze").filter((p) => p.automatic && p.mode === "director").length, 2);
@@ -2712,13 +2741,14 @@ test("Wave5 R2 P1-02: consecutive_missing advisor survives the outer director fi
 });
 
 test("Wave5 R2 P1-03: autopilot countdown preview and auto-send stay locked to the pending draft despite a later automatic advisor draft", async () => {
-  const DRAFT_A = "托管草稿甲AAA请补齐自测";
+  const DRAFT_A = FILL_TEMPLATE;
   const DRAFT_B = "外援草稿乙BBB请这样补齐";
   const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000, advisorHint: hint };
-    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差补测", refs: [], primary_action: { draft_prompt: DRAFT_A } }, revision: 3, rounds: 1 };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000, advisorHint: hint };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管自由文本甲", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, revision: 3, rounds: 1 };
+    if (a.endsWith("session:apply")) return sessionAttempt(p);
     if (a.endsWith("advisor:run") && p.automatic) return { ok: true, advice: { summary: "外援摘要乙", driftDetected: false, memoryHygieneNeeded: false, nextSuggestion: "外援建议乙BBB", draftPrompt: DRAFT_B }, brief: BRIEF, markdown: BRIEF_MARKDOWN };
     return defaultRpc(a, p);
   } });
@@ -2729,7 +2759,7 @@ test("Wave5 R2 P1-03: autopilot countdown preview and auto-send stay locked to t
   const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
   h.instance = await mountPlugin(h); await sleep(500);
   eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
-  includes(bubble(h).innerHTML, "立即暂停托管", DRAFT_A);
+  includes(bubble(h).innerHTML, "立即暂停", DRAFT_A);
   excludes(bubble(h).innerHTML, DRAFT_B, "外援建议乙BBB");
   const ghost = h.document.getElementById("t3-hud-prompt-ghost");
   if (ghost) excludes(ghost.textContent ?? "", DRAFT_B);
@@ -2764,7 +2794,7 @@ async function stalledCancelHarness(t) {
   h.mountComposer(); openBubble(h);
   const ask = text => { setBubbleInput(h, text); bubbleAction(h, "bubble-ask"); };
   const send = () => bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
-  bubbleAction(h, "quick-advisor"); await sleep(0);
+  syntheticAction(h,"quick-advisor"); await sleep(0);
   eq(rpcCalls(h, "advisor:run").length, 1);
   bubbleAction(h, "bubble-cancel");
   ask("取消未确认，不能发出");
@@ -2782,7 +2812,7 @@ test("Wave5 R3: a hung cancel times out without sending, unlocks the bubble and 
   includes(bubble(h).innerHTML, "小助手思考超时了");
   excludes(bubble(h).innerHTML, "正在结合项目和对话梳理");
   eq(timers.size, 0);
-  bubbleAction(h, "quick-advisor");
+  syntheticAction(h,"quick-advisor");
   bubbleAction(h, "bubble-cancel");
   ask("确认取消后重试"); await sleep(0);
   eq(rpcCalls(h, "cancel").length, 2);
@@ -2801,7 +2831,7 @@ test("Wave5 R3: a second cancel replaces the stuck barrier immediately, and rout
   ask("不等旧取消"); await sleep(0);
   deep(rpcCalls(h, "analyze").map(p => p.text), ["不等旧取消"]);
   eq(timers.size, 0);
-  bubbleAction(h, "quick-advisor");
+  syntheticAction(h,"quick-advisor");
   bubbleAction(h, "bubble-cancel");
   ask("切换后不能发出");
   eq(timers.size, 1);
@@ -2834,37 +2864,43 @@ test("Wave6B: humanizeAdvisorTrigger project_bootstrap + advisorRunning/nextTurn
   includes(bubble(hDef).innerHTML, "聊满 20 轮自动全面盘点一次");
 });
 
-test("Wave6B: dual view tabs, anchored badge, Chinese steward cards, toggle-memory-book sync", async () => {
+test("Wave6B: 36px topbar tabs, amber attention dot (0 numeric badge), Chinese steward cards, view-steward sync", async () => {
   const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML, "t3-comp-view-tabs", "💬 当前会话", "🧭 项目总管", 'data-bubble-action="view-chat"', 'data-bubble-action="view-steward"', "t3-comp-view-badge");
-  ok(bubble(h).innerHTML.includes('class="t3-comp-view-badge">2<'), "badge shows anchored count 2");
+  includes(bubble(h).innerHTML, "t3-comp-topbar", "对话", "记忆", 'data-bubble-action="view-chat"', 'data-bubble-action="view-steward"');
+  excludes(bubble(h).innerHTML, "t3-comp-view-tabs", "t3-comp-view-badge", 'class="t3-comp-view-badge">2<');
+  ok(!(bubble(h).innerHTML.includes("is-attention")), "no numeric badge; attention class only for real hints");
+  click(h, "analyze"); await sleep();
+  ok(bubble(h).innerHTML.includes("is-attention"), "missing_items verdict lights the soft amber attention dot");
   bubbleAction(h, "view-steward"); await sleep();
   includes(bubble(h).innerHTML, "🔴 红线", "🔄 改要求", "替代旧要求", "绝不推倒老库", "报表改走清爽风", "一键全部钉进项目 (2)", "📌 我的要求与红线", "📊 当前实况与进度", "⚠️ 遗漏与风险", "🧠 最新借脑梳理");
   excludes(bubble(h).innerHTML, "correction require", "prohibition forbid");
   bubbleAction(h, "view-chat"); await sleep();
   excludes(bubble(h).innerHTML, "一键全部钉进项目");
-  bubbleAction(h, "toggle-memory-book"); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
   includes(bubble(h).innerHTML, "一键全部钉进项目");
 });
 
-test("Wave6B: inline auto-memory capsule in chat view with pin/forget, max 2, hidden on welcome", async () => {
+test("Wave6B: inline auto-memory strip retired from chat view; pin/forget live in steward view", async () => {
   const third = { ...W6B_CLAIM_A, id: "w6c", text: "第三条自动记忆" };
   const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, { ...W6B_CLAIM_B, supersedesId: null }, third] } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
   excludes(bubble(h).innerHTML, "t3-comp-mem-strip");
   setBubbleInput(h, "绝不推倒老库"); bubbleAction(h, "bubble-ask"); await sleep(80);
-  includes(bubble(h).innerHTML, "t3-comp-mem-strip", "已自动记下", "钉进项目", "别记");
-  eq(bubble(h).innerHTML.split("已自动记下").length - 1, 2, "strip shows at most 2 recent anchored human claims");
+  excludes(bubble(h).innerHTML, "t3-comp-mem-strip", "已自动记下");
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin lives in steward view, not the chat stream");
+  bubbleAction(h, "view-steward"); await sleep();
   ok(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'));
   ok(bubble(h).querySelector('[data-bubble-action="steward-forget-claim"]'));
 });
 
 test("Wave6B: pin claim consumes confirm brief and stale brief:get cannot overwrite it", async () => {
   const gate = deferred(); let briefGets = 0; let serverBrief = BRIEF;
+  const strategy = strategyFixture();
   const h = await mounted((a, p) => {
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
-    if (a.endsWith("brief:get")) { briefGets++; return briefGets === 2 ? gate.promise.then(() => ({ ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN })) : { ok: true, brief: serverBrief, markdown: BRIEF_MARKDOWN }; }
+    if (a.includes(":strategy:")) return strategy(a,p);
+    if (a.endsWith("brief:get")) { briefGets++; return briefGets === 2 ? gate.promise.then(() => ({ ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN })) : { ok: true, brief: serverBrief, markdown: serverBrief === BRIEF ? BRIEF_MARKDOWN : "# 六B交接" }; }
     if (a.endsWith("ledger:confirm")) { serverBrief = W6B_BRIEF_NEW; return { ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" }; }
     return defaultRpc(a, p);
   });
@@ -2873,19 +2909,22 @@ test("Wave6B: pin claim consumes confirm brief and stale brief:get cannot overwr
   click(h, "refresh"); await sleep(30);
   bubbleAction(h, "steward-pin-claim"); await sleep(80);
   eq(rpcCalls(h, "ledger:confirm").at(-1)?.id, "w6a");
-  includes(bubble(h).innerHTML, "六B新沉淀红线");
+  eq(rpcCalls(h, "strategy:apply").at(-1).item.text, W6B_CLAIM_A.text);
+  click(h,"brief-copy"); await sleep(); eq(h.copied.at(-1),"# 六B交接");
+  includes(bubble(h).innerHTML, "绝不推倒老库", 'data-rule-id="manual-3"');
   gate.resolve(); await sleep(80);
-  includes(bubble(h).innerHTML, "六B新沉淀红线");
+  click(h,"brief-copy"); await sleep(); eq(h.copied.at(-1),"# 六B交接");
+  includes(bubble(h).innerHTML, "绝不推倒老库", 'data-rule-id="manual-3"');
   ok(h.toasts.some((t) => t.includes("已钉进项目红线")));
 });
 
 test("Wave6B: pin-all serial, forget by id, quick-add rule via click + Enter, dismiss rule", async () => {
+  const strategy = strategyFixture();
   const h = await mounted((a, p) => {
+    if (a.includes(":strategy:")) return strategy(a,p);
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] };
     if (a.endsWith("ledger:confirm")) return { ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" };
     if (a.endsWith("ledger:forget")) return { ok: true, revision: 10, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" };
-    if (a.endsWith("brief:promote")) return { ok: true, brief: { ...W6B_BRIEF_NEW, confirmedRules: [...W6B_BRIEF_NEW.confirmedRules, { id: "rule-added6b", text: p.text, kind: "goal", polarity: "require" }] }, markdown: "# 六B交接" };
-    if (a.endsWith("brief:dismiss")) return { ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN };
     if (a.endsWith("brief:get")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" };
     return defaultRpc(a, p);
   });
@@ -2900,15 +2939,17 @@ test("Wave6B: pin-all serial, forget by id, quick-add rule via click + Enter, di
   ok(h.toasts.some((t) => t.includes("已撤回这条记忆")));
   const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "quick-add rule input present");
   inp.value = "随手红线XYZ"; bubbleAction(h, "steward-add-rule"); await sleep(120);
-  eq(rpcCalls(h, "brief:promote").at(-1)?.text, "随手红线XYZ");
+  eq(rpcCalls(h, "strategy:apply").at(-1)?.item.text, "随手红线XYZ");
   ok(h.toasts.some((t) => t.includes("已记入跨会话项目红线")));
   const analyzeBefore = rpcCalls(h, "analyze").length;
   const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp2, "quick-add rule input re-rendered");
   inp2.value = "回车红线ABC"; submitBubble(h, inp2); await sleep(120);
-  eq(rpcCalls(h, "brief:promote").at(-1)?.text, "回车红线ABC");
+  eq(rpcCalls(h, "strategy:apply").at(-1)?.item.text, "回车红线ABC");
   eq(rpcCalls(h, "analyze").length, analyzeBefore);
   bubbleAction(h, "steward-dismiss-rule"); await sleep(120);
-  eq(rpcCalls(h, "brief:dismiss").at(-1)?.id, "rule-1");
+  eq(rpcCalls(h, "strategy:apply").at(-1)?.id, "rule-1");
+  deep(rpcCalls(h,"strategy:apply").map(p=>[p.op,p.baseRevision]),[["add",2],["add",3],["add",4],["add",5],["remove",6]]);
+  includes(bubble(h).innerHTML, "回车红线ABC"); excludes(bubble(h).innerHTML, "千万别动老数据");
 });
 
 // ---- Wave 6B R2: scope snapshot, exact-id forget, draft/focus survival, busy lock, write-seq, evidence, remote copy, unicode, dark badges ----
@@ -2960,7 +3001,7 @@ test("Wave6B R2 P1-3: background repaint preserves steward rule draft, focus and
 test("Wave6B R2 P1-3: failed add-rule keeps the draft and shows the error above the memory book", async () => {
   const h = await mounted((a, p) => {
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
-    if (a.endsWith("brief:promote")) { const e = new Error("bad params"); e.code = "INVALID_PARAMS"; throw e; }
+    if (a.endsWith("strategy:apply")) { const e = new Error("bad params"); e.code = "INVALID_PARAMS"; throw e; }
     return defaultRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep();
@@ -2968,7 +3009,7 @@ test("Wave6B R2 P1-3: failed add-rule keeps the draft and shows the error above 
   const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
   inp.value = "失败也要留住"; bubble(h).dispatch("input", { target: inp });
   bubbleAction(h, "steward-add-rule"); await sleep(140);
-  eq(rpcCalls(h, "brief:promote").length, 1);
+  eq(rpcCalls(h, "strategy:apply").length, 1);
   const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]');
   eq(inp2?.value, "失败也要留住");
   const html = bubble(h).innerHTML;
@@ -2979,7 +3020,6 @@ test("Wave6B R2 P1-3: failed add-rule keeps the draft and shows the error above 
 test("Wave6B R2 P1-3: successful add-rule clears the draft only after success", async () => {
   const h = await mounted((a, p) => {
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
-    if (a.endsWith("brief:promote")) return { ok: true, brief: { ...W6B_BRIEF_NEW, confirmedRules: [...W6B_BRIEF_NEW.confirmedRules, { id: "rule-ok6b", text: p.text, kind: "goal", polarity: "require" }] }, markdown: "# x" };
     if (a.endsWith("brief:get")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: "# x" };
     return defaultRpc(a, p);
   });
@@ -2988,7 +3028,7 @@ test("Wave6B R2 P1-3: successful add-rule clears the draft only after success", 
   const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
   inp.value = "成功后清空"; bubble(h).dispatch("input", { target: inp });
   bubbleAction(h, "steward-add-rule"); await sleep(140);
-  eq(rpcCalls(h, "brief:promote").at(-1)?.text, "成功后清空");
+  eq(rpcCalls(h, "strategy:apply").at(-1)?.item.text, "成功后清空");
   const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]');
   eq(inp2?.value, "");
 });
@@ -3014,7 +3054,6 @@ test("Wave6B R2 P1-4/Extra1: add-rule refused while a manual ask is busy, draft 
   const h = await mounted((a, p) => {
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
     if (a.endsWith("analyze")) return gate.promise.then(() => defaultRpc(a, p));
-    if (a.endsWith("brief:promote")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: "# x" };
     return defaultRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep();
@@ -3024,7 +3063,7 @@ test("Wave6B R2 P1-4/Extra1: add-rule refused while a manual ask is busy, draft 
   setBubbleInput(h, "看看进度"); bubbleAction(h, "bubble-ask"); await sleep(40);
   eq(rpcCalls(h, "analyze").length, 1);
   bubbleAction(h, "steward-add-rule"); await sleep(60);
-  eq(rpcCalls(h, "brief:promote").length, 0);
+  eq(rpcCalls(h, "strategy:apply").length, 0);
   gate.resolve(); await sleep(180);
   const inp2 = bubble(h).querySelector('[data-steward-rule-input="true"]');
   eq(inp2?.value, "分析忙时草稿");
@@ -3032,21 +3071,23 @@ test("Wave6B R2 P1-4/Extra1: add-rule refused while a manual ask is busy, draft 
 
 test("Wave6B R2 Extra1: stale dismiss response cannot overwrite a newer brief write", async () => {
   const gate = deferred();
+  let strategyGets = 0;
   const h = await mounted((a, p) => {
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
-    if (a.endsWith("brief:get")) return { ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN };
-    if (a.endsWith("brief:refresh")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: "# 六B交接" };
-    if (a.endsWith("brief:dismiss")) return gate.promise.then(() => ({ ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN }));
+    if (a.endsWith("brief:get")) return { ok: true, brief: W6B_BRIEF_NEW, markdown: strategyGets > 1 ? "# 六B交接" : BRIEF_MARKDOWN };
+    if (a.endsWith("strategy:get")) { strategyGets++; return strategyGets === 1 ? strategyFixture()(a,p) : { ok: true, revision: 2, mode: "stable", items: [], preferences: {}, ephemeral: false }; }
+    if (a.endsWith("strategy:apply")) return gate.promise.then(() => ({ ...strategyFixture()(a,p), markdown: "STALE_DISMISS_MD" }));
     return defaultRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
   bubbleAction(h, "steward-dismiss-rule"); await sleep(40);
-  eq(rpcCalls(h, "brief:dismiss").length, 1);
-  bubbleAction(h, "bubble-handoff"); await sleep(180);
-  includes(bubble(h).innerHTML, "六B新沉淀红线");
+  eq(rpcCalls(h, "strategy:apply").length, 1);
+  syntheticAction(h,"bubble-handoff"); await sleep(180);
+  eq(rpcCalls(h, "brief:refresh").length, 0);
+  click(h,"brief-copy"); await sleep(); eq(h.copied.at(-1),"# 六B交接");
   gate.resolve(); await sleep(200);
-  includes(bubble(h).innerHTML, "六B新沉淀红线");
+  click(h,"brief-copy"); await sleep(); eq(h.copied.at(-1),"# 六B交接");
 });
 
 test("Wave6B R2 P1-5: evidence opens inside steward view and buttons re-enable afterwards", async () => {
@@ -3077,15 +3118,15 @@ test("Wave6B R2 Extra2: remote pin toasts say confirmed in this remote session",
   ok(h.toasts.some((t) => t.includes("已在当前远端会话确认 1 条")), "remote pin-all toast");
 });
 
-test("Wave6B R2 Extra3: inline strip truncates by code point, never splits a surrogate pair", async () => {
+test("Wave6B R2 Extra3: inline strip retired; steward card keeps full unicode text, never splits a surrogate pair", async () => {
   const uni = { ...W6B_CLAIM_A, id: "w6u", text: "红线" + "😀".repeat(40) };
   const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [uni] } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
   setBubbleInput(h, "绝不推倒老库"); bubbleAction(h, "bubble-ask"); await sleep(140);
-  const m = bubble(h).innerHTML.match(/已自动记下：「([\s\S]*?)」/); ok(m, "strip text present");
-  const inner = m[1].replace(/…$/, "");
-  eq(Array.from(inner).length, 36);
-  ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(inner), "no lone surrogates");
+  excludes(bubble(h).innerHTML, "已自动记下", "t3-comp-mem-strip");
+  bubbleAction(h, "view-steward"); await sleep();
+  includes(bubble(h).innerHTML, "红线" + "😀".repeat(10));
+  ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(bubble(h).innerHTML), "no lone surrogates");
 });
 
 test("Wave6B R2 Extra4: dark-mode memory badges ship high-contrast light-on-dark rules", async () => {
@@ -3107,6 +3148,7 @@ function w6bMoveSilently(h, toRemote = false) {
 }
 
 function w6bScopeRpc(a, p) {
+  if (a.endsWith("strategy:get")) return strategyFixture({...BRIEF,confirmedRules:[{...BRIEF.confirmedRules[0],id:"r1"}]})(a,p);
   if (p.threadId === "t1" && a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] };
   if (p.threadId === "t1" && a.endsWith("brief:get")) {
     return { ok: true, brief: { ...BRIEF, confirmedRules: [{ ...BRIEF.confirmedRules[0], id: "r1" }] }, markdown: BRIEF_MARKDOWN };
@@ -3114,7 +3156,7 @@ function w6bScopeRpc(a, p) {
   return defaultRpc(a, p);
 }
 
-const w6bWrites = h => h.calls.filter(c => /^companion:(ledger:(confirm|forget)|brief:(promote|dismiss))$/.test(c.action));
+const w6bWrites = h => h.calls.filter(c => /^companion:(ledger:(confirm|forget)|strategy:apply|brief:(promote|dismiss))$/.test(c.action));
 for (const [view, action] of [
   ["steward", "forget-claim"], ["steward", "pin-claim"], ["steward", "pin-all"],
   ["steward", "dismiss-rule"], ["steward", "add-rule"], ["inline", "forget-claim"],
@@ -3125,7 +3167,8 @@ for (const [view, action] of [
     h.mountComposer(); openBubble(h); await sleep();
     if (view === "inline") {
       setBubbleInput(h, "绝不推倒老库"); bubbleAction(h, "bubble-ask"); await sleep(80);
-      includes(bubble(h).innerHTML, "t3-comp-mem-strip");
+      excludes(bubble(h).innerHTML, "t3-comp-mem-strip");
+      bubbleAction(h, "view-steward"); await sleep();
     } else {
       bubbleAction(h, "view-steward"); await sleep();
       includes(bubble(h).innerHTML, 'data-rule-id="r1"');
@@ -3192,7 +3235,7 @@ test("Wave6B R3: no loaded scope blocks add-rule without losing the same-thread 
   deep(w6bWrites(h), []);
   eq(bubble(h).querySelector('[data-steward-rule-input="true"]').value, "尚未加载时的草稿");
   bubbleAction(h, "steward-add-rule"); await sleep();
-  eq(rpcCalls(h, "brief:promote").length, 1);
+  eq(rpcCalls(h, "strategy:apply").length, 1);
 });
 
 test("Wave6B R3: confirm retry requires claim membership after conflict refresh", async () => {
@@ -3251,16 +3294,11 @@ test("Wave7B-1: default open is right floating window; toggle-dock flips sidecha
 test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML, "技术总监 · 随时汇报", "老板好，今天先看哪块？",
-    "我是你的技术总裁。随时问我团队在忙啥、有没有跑偏，或直接说说你的新想法",
-    "✦ 团队现在忙到哪一步了？有没有跑偏",
-    "☰ 帮我核对一下：刚才有没有漏掉什么",
-    "↺ 盘点项目进度，给我下一步建议");
-  bubbleAction(h, "toggle-quick-settings"); await sleep();
-  includes(bubble(h).innerHTML, "<span>自动盯进度</span>", "<span>每20轮自动复盘项目</span>",
-    "<span>智能大脑</span>", "<span>模型版本</span>", "<span>思考深度</span>", "更多安全与规则设置 →");
+  includes(bubble(h).innerHTML, "技术总监 · 随时汇报", "问进度", "立项拍板", "查漏防偏");
+  excludes(bubble(h).innerHTML, "老板好，今天先看哪块？", "我是你的技术总裁。随时问我团队在忙啥、有没有跑偏，或直接说说你的新想法",
+    "✦ 团队现在忙到哪一步了？有没有跑偏", "☰ 帮我核对一下：刚才有没有漏掉什么", "↺ 盘点项目进度，给我下一步建议");
+  excludes(bubble(h).innerHTML, "t3-comp-quick-settings", "自动盯进度", "每20轮自动复盘项目", "智能大脑", "模型版本", "思考深度", "更多安全与规则设置 →");
   excludes(bubble(h).innerHTML, "自动监工", "自动请外援", "高级脱敏与外援阈值");
-  bubbleAction(h, "toggle-quick-settings"); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
   includes(bubble(h).innerHTML, "项目总管待命中", "当前有 3 处改动待验收", "计划推进：已完成 2/5 步", "已自动核对 0 轮");
   excludes(bubble(h).innerHTML, "分支：", "提交：", "feat/x", "abc123");
@@ -3285,7 +3323,7 @@ test("Wave7B-3: persisted thread history restores on open, fill + clear, silent 
   const h = await mounted(w7bChatRpc);
   const comp = h.mountComposer(); openBubble(h); await sleep(60);
   includes(bubble(h).innerHTML, "第一句历史问题", "历史答复一", 'data-bubble-action="chat-clear"', "🗑 新开一聊", "t3-comp-chat-time");
-  excludes(bubble(h).innerHTML, "老板好，今天先看哪块？");
+  excludes(bubble(h).innerHTML, "问进度");
   eq(rpcCalls(h, "chat:history")[0].limit, 40);
   const fillBtn = bubble(h).querySelector('[data-bubble-action="history-fill-draft"]');
   ok(fillBtn); eq(fillBtn.getAttribute("data-turn-index"), "1");
@@ -3299,7 +3337,7 @@ test("Wave7B-3: persisted thread history restores on open, fill + clear, silent 
   excludes(bubble(h).innerHTML, "第一句历史问题");
   bubbleAction(h, "chat-clear"); await sleep(60);
   eq(rpcCalls(h, "chat:clear").length, 1); eq(rpcCalls(h, "chat:clear")[0].threadId, "t2");
-  includes(bubble(h).innerHTML, "老板好，今天先看哪块？");
+  includes(bubble(h).innerHTML, "问进度");
   excludes(bubble(h).innerHTML, "新线程历史问题");
   ok(h.toasts.some(t => t.includes("已开启新话题")), "clear toast mentions project memory kept");
   h.instance.dispose();
@@ -3444,8 +3482,8 @@ const w7bR2AutopilotHarness = async () => {
   let seq = 10;
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) { await sleep(5); return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false }; }
-    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "托管答复", refs: [], primary_action: { draft_prompt: "托管草稿请发送" } }, revision: 3, rounds: 1 };
+    if (a.endsWith("thread:state")) { await sleep(5); return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false }; }
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管草稿请发送", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, revision: 3, rounds: 1 };
     if (a.endsWith("chat:history")) {
       if (p.allThreads === true) return { ok: true, turns: [...W7B_T1_TURNS, ...W7B_T2_TURNS], total: 4 };
       const turns = p.threadId === "t1" ? W7B_T1_TURNS : [];
@@ -3463,7 +3501,7 @@ const w7bR2AutopilotHarness = async () => {
   return { h, m, clicks, sendBtn };
 };
 async function w7bR2WaitAutopilot(h) {
-  for (let i = 0; i < 25; i++) { if (bubble(h).innerHTML.includes("立即暂停托管")) return; await sleep(100); }
+  for (let i = 0; i < 25; i++) { if (bubble(h).innerHTML.includes("立即暂停")) return; await sleep(100); }
   ok(false, "autopilot countdown bar never appeared");
 }
 
@@ -3473,7 +3511,7 @@ test("Wave7B R2 P1-05: history-fill and chat-clear cancel pending autopilot (0 a
   const fillBtn = bubble(a.h).querySelector('[data-bubble-action="history-fill-draft"]');
   ok(fillBtn, "history fill button must exist during autopilot countdown");
   bubble(a.h).dispatch("click", { target: fillBtn }); await sleep(150);
-  excludes(bubble(a.h).innerHTML, "立即暂停托管");
+  excludes(bubble(a.h).innerHTML, "后自动发送给主 AI");
   await sleep(3600);
   eq(a.clicks.send, 0, "history fill must cancel the pending autopilot send");
   a.h.instance.dispose();
@@ -3481,7 +3519,7 @@ test("Wave7B R2 P1-05: history-fill and chat-clear cancel pending autopilot (0 a
   const b = await w7bR2AutopilotHarness();
   await w7bR2WaitAutopilot(b.h);
   bubbleAction(b.h, "chat-clear"); await sleep(150);
-  excludes(bubble(b.h).innerHTML, "立即暂停托管");
+  excludes(bubble(b.h).innerHTML, "后自动发送给主 AI");
   eq(rpcCalls(b.h, "chat:clear").length, 1, "valid chat-clear must still clear the thread");
   await sleep(3600);
   eq(b.clicks.send, 0, "chat-clear must cancel the pending autopilot send");
@@ -3595,13 +3633,13 @@ test("Wave8: evidence preview clears on view switch so welcome is not blocked", 
   includes(bubble(h).innerHTML, "原话", "在这里");
   bubbleAction(h, "view-chat"); await sleep();
   excludes(bubble(h).innerHTML, "在这里");
-  includes(bubble(h).innerHTML, "老板好，今天先看哪块？", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
   bubbleAction(h, "view-steward"); await sleep();
   bubbleAction(h, "evidence"); await sleep(180);
   includes(bubble(h).innerHTML, "在这里");
-  bubbleAction(h, "toggle-memory-book"); await sleep();
+  syntheticAction(h,"toggle-memory-book"); await sleep();
   excludes(bubble(h).innerHTML, "在这里");
-  includes(bubble(h).innerHTML, "老板好，今天先看哪块？", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
   h.instance.dispose();
 });
 
@@ -3610,7 +3648,7 @@ test("Wave8: steward writes preempt hanging automatic analyze (cancel before wri
   const mkAnalyzeHanging = async (withClaim) => {
     const analyzeGate = deferred(), cancelGate = deferred();
     const h = await mounted(async (a, p) => {
-      if (a.endsWith("thread:state")) return candidate(10);
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a,p), ...candidate(10) };
       if (a.endsWith(":analyze") && p.automatic) await analyzeGate.promise;
       if (a.endsWith(":cancel")) await cancelGate.promise;
       if (a.endsWith("ledger:list") && withClaim) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
@@ -3676,10 +3714,10 @@ test("Wave8 R2 P1-1: chat-clear cancels pending autopilot before the cancel barr
   let seq = 10, autoAnalyzes = 0;
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
     if (a.endsWith(":analyze") && p.automatic) { autoAnalyzes += 1; if (autoAnalyzes >= 2) await analyzeGate.promise; }
     if (a.endsWith(":cancel")) await cancelGate.promise;
-    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "托管答复", refs: [], primary_action: { draft_prompt: "托管草稿请发送" } }, revision: 3, rounds: 1 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "托管草稿请发送", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, revision: 3, rounds: 1 };
     if (a.endsWith("chat:history")) {
       if (p.allThreads === true) return { ok: true, turns: [...W7B_T1_TURNS, ...W7B_T2_TURNS], total: 4 };
       const turns = p.threadId === "t1" ? W7B_T1_TURNS : [];
@@ -3694,7 +3732,7 @@ test("Wave8 R2 P1-1: chat-clear cancels pending autopilot before the cancel barr
   const stopBtn = h.document.createElement("button"); stopBtn.setAttribute("aria-label", "停止"); stopBtn.click = () => clicks.stop++; m.shell.appendChild(stopBtn);
   const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
   h.instance = await mountPlugin(h);
-  ok(await waitFor(() => bubble(h).innerHTML.includes("立即暂停托管")), "autopilot countdown must be pending");
+  ok(await waitFor(() => bubble(h).innerHTML.includes("立即暂停")), "autopilot countdown must be pending");
   seq = 11; click(h, "refresh");
   ok(await waitFor(() => autoAnalyzes >= 2), "second automatic analyze must be hanging");
   const cancelBefore = rpcCalls(h, "cancel").length;
@@ -3719,9 +3757,9 @@ test("Wave8 R2 P1-2: late evidence read after view-chat switch must not cover we
   for (let i = 0; i < 50 && rpcCalls(h, "evidence:read").length === 0; i++) await sleep(20);
   eq(rpcCalls(h, "evidence:read").length, 1, "evidence read must be in flight");
   bubbleAction(h, "view-chat"); await sleep();
-  includes(bubble(h).innerHTML, "老板好，今天先看哪块？");
+  includes(bubble(h).innerHTML, "问进度");
   evidenceGate.resolve(); await sleep(180);
-  includes(bubble(h).innerHTML, "老板好，今天先看哪块？", 'data-bubble-action="starter-progress"');
+  includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"');
   excludes(bubble(h).innerHTML, "在这里");
   bubbleAction(h, "view-steward"); await sleep();
   const pinBtn = bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]');
@@ -3735,7 +3773,7 @@ test("Wave8 R2 P2: preempted auto analyze late DEADLINE_EXCEEDED stays silent af
   const waitFor = async (fn) => { for (let i = 0; i < 100; i++) { if (fn()) return true; await sleep(20); } return fn(); };
   const analyzeGate = deferred(), cancelGate = deferred();
   const h = await mounted(async (a, p) => {
-    if (a.endsWith("thread:state")) return candidate(10);
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a,p), ...candidate(10) };
     if (a.endsWith(":analyze") && p.automatic) { await analyzeGate.promise; return { ok: false, code: "DEADLINE_EXCEEDED", error: "raw-timeout" }; }
     if (a.endsWith(":cancel")) await cancelGate.promise;
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
@@ -3804,14 +3842,14 @@ test("GhostBeta-2: dual draft shows only the plain goal in the ghost line and Ta
   eq(ctrl.show(dual, { sequence: 51 }), true);
   const ghost = h.document.getElementById("t3-hud-prompt-ghost");
   ok(ghost);
-  eq(ghost.textContent, "帮我把小窗调到右边   ⇥ Tab");
+  eq(ghost.textContent, "帮我把小窗调到右边⇥ Tab");
   excludes(ghost.textContent, "大白话目标", "工程细节", "styles.ts");
   eq(ctrl.currentText(), "帮我把小窗调到右边", "Tab buffer must contain only the plain draft");
   m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
   deep(fills, ["帮我把小窗调到右边"], "Tab must fill only the plain draft, never the tech segment");
   eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
   eq(ctrl.show("纯单段预测词", { sequence: 52 }), true);
-  eq(h.document.getElementById("t3-hud-prompt-ghost").textContent, "纯单段预测词   ⇥ Tab");
+  eq(h.document.getElementById("t3-hud-prompt-ghost").textContent, "纯单段预测词⇥ Tab");
   ctrl.dispose(); m.shell.remove();
 });
 
@@ -3877,13 +3915,13 @@ test("GhostR2-3: dismissed scoped by scopeKey+sequence, reset keeps dismissals, 
   key("Tab");
   deep(fills, ["t2 第五序预测"]);
   eq(ctrl.show("t1 切回第五序", { sequence: 5, scopeKey: "t1" }), false, "t1->t2->t1 same sequence must not reshow");
-  eq(ctrl.show("t2 切回第五序", { sequence: 5, scopeKey: "t2" }), false);
+  eq(ctrl.show("t2 切回第五序", { sequence: 5, scopeKey: "t2" }), true, "Tab suspends only; a fresh show at the same sequence still pops");
   ctrl.reset();
   eq(ctrl.show("reset 后 t1 第五序", { sequence: 5, scopeKey: "t1" }), false, "reset must keep scoped dismissals");
   eq(ctrl.show("无作用域第五序", { sequence: 5 }), true, "legacy no-scopeKey dismissal is a separate key");
   key("Tab");
   ctrl.reset();
-  eq(ctrl.show("legacy reset 后", { sequence: 5 }), false, "reset must keep legacy dismissals too");
+  eq(ctrl.show("legacy reset 后", { sequence: 5 }), true, "Tab never records a dismissal, reset or not");
   for (let s = 100; s < 170; s++) {
     eq(ctrl.show("fifo" + s, { sequence: s, scopeKey: "tF" }), true);
     key("Escape");
@@ -4026,7 +4064,7 @@ test("Wave10-2: Esc blocks only automatic reshow in that scope+sequence; manual 
   eq(typeof ctrl.showLive, "function", "showLive must exist");
   eq(typeof ctrl.revalidate, "function", "revalidate must exist");
   eq(ctrl.restore, undefined, "restore() must be deleted (Scheme A)");
-  eq(ctrl.dismiss, undefined, "dismiss() must be deleted");
+  eq(typeof ctrl.dismiss, "function", "dismiss() is the Wave2 explicit-refusal API");
   eq(ctrl.dismissForClient, undefined, "dismissForClient() must be deleted");
   const clientA = wave10FakeClient("tA", wave10ClientState(10));
   const clientB = wave10FakeClient("tB", wave10ClientState(10));
@@ -4037,7 +4075,7 @@ test("Wave10-2: Esc blocks only automatic reshow in that scope+sequence; manual 
   eq(ctrl.showLive("AUTO_B", clientB, () => false, { automatic: true }), true, "Esc in scope A must not block scope B at same sequence");
   wave10Key(m, "Escape");
   eq(ctrl.showLive("MANUAL_A", clientA, () => false), true, "manual same-sequence question must pop despite Esc");
-  eq(ghost().textContent, "MANUAL_A   ⇥ Tab");
+  eq(ghost().textContent, "MANUAL_A⇥ Tab");
   wave10Key(m, "Tab");
   deep(fills, ["MANUAL_A"]);
   eq(ctrl.showLive("MANUAL_A2", clientA, () => false, {}), true, "manual with empty opts must also pop");
@@ -4106,7 +4144,7 @@ test("Wave10-4: hidden pending live ghost invalidated while hidden never pops wh
   h.document.hidden = true;
   eq(ctrl.showLive("HIDDEN_OK", client2, () => false, { automatic: true }), false);
   h.document.hidden = false; docTrack.fire("visibilitychange");
-  eq(ghost() && ghost().textContent, "HIDDEN_OK   ⇥ Tab", "still-valid pending ghost must pop on visible");
+  eq(ghost() && ghost().textContent, "HIDDEN_OK⇥ Tab", "still-valid pending ghost must pop on visible");
   ctrl.dispose(); m.shell.remove();
 });
 
@@ -4172,7 +4210,7 @@ async function wave10Mount(t) {
 test("Wave10-5: same sequence clear cases then manual new question pops plain ghost at once", async t => {
   const p = await wave10Mount(t);
   await p.analyze("director", false, "fix_gap", "SEED_DRAFT", "missing_items");
-  eq(p.ghost(), "SEED_DRAFT   ⇥ Tab");
+  eq(p.ghost(), "SEED_DRAFT⇥ Tab");
   const clears = [
     ["no-draft insufficient", "verdict", "fix_gap", null, "insufficient_evidence"],
     ["ready_to_close no-draft", "verdict", "ready_to_close", null, "complete"],
@@ -4181,32 +4219,32 @@ test("Wave10-5: same sequence clear cases then manual new question pops plain gh
     ["translate_question", "translate_question", "propose_next_scope", "TRANS_DRAFT", "missing_items"],
   ];
   for (const [name, mode, decision, draft, verdict] of clears) {
-    eq(p.ghost(), "SEED_DRAFT   ⇥ Tab", name + " setup ghost");
+    eq(p.ghost(), "SEED_DRAFT⇥ Tab", name + " setup ghost");
     await p.analyze(mode, false, decision, draft, verdict);
     eq(p.ghost(), undefined, name + " must clear the old ghost immediately");
     await p.refresh();
     p.assertNoTab();
     await p.analyze("director", false, "fix_gap", W7B_DUAL_DRAFT, "missing_items");
-    eq(p.ghost(), "让小窗默认靠右停好   ⇥ Tab", name + " manual new question must pop plain ghost at same sequence");
+    eq(p.ghost(), "让小窗默认靠右停好⇥ Tab", name + " manual new question must pop plain ghost at same sequence");
     wave10Key(p.m, "Escape");
     eq(p.ghost(), undefined);
     await p.analyze("director", false, "fix_gap", "SEED_DRAFT", "missing_items");
-    eq(p.ghost(), "SEED_DRAFT   ⇥ Tab", name + " next manual must pop again (no deadlock)");
+    eq(p.ghost(), "SEED_DRAFT⇥ Tab", name + " next manual must pop again (no deadlock)");
     const before = p.writes().length;
     wave10Key(p.m, "Tab");
     eq(p.writes().length, before + 1, name + " Tab must fill the reseeded manual draft");
     eq(p.writes().at(-1), "SEED_DRAFT");
     await p.analyze("director", false, "fix_gap", "SEED_DRAFT", "missing_items");
-    eq(p.ghost(), "SEED_DRAFT   ⇥ Tab", name + " reseed for next clear case");
+    eq(p.ghost(), "SEED_DRAFT⇥ Tab", name + " reseed for next clear case");
   }
 });
 
 test("Wave10-6: automatic Esc blocks automatic same-sequence reshow but manual same-sequence still pops", async t => {
   const p = await wave10Mount(t);
   await p.analyze("director", false, "fix_gap", "SEED_W10", "missing_items");
-  eq(p.ghost(), "SEED_W10   ⇥ Tab");
+  eq(p.ghost(), "SEED_W10⇥ Tab");
   await p.analyze("director", true, "propose_next_scope", "AUTO_W10");
-  eq(p.ghost(), "AUTO_W10   ⇥ Tab");
+  eq(p.ghost(), "AUTO_W10⇥ Tab");
   wave10Key(p.m, "Escape");
   eq(p.ghost(), undefined);
   await p.analyze("director", true, "propose_next_scope", "AUTO_W10_AGAIN");
@@ -4214,7 +4252,7 @@ test("Wave10-6: automatic Esc blocks automatic same-sequence reshow but manual s
   await p.refresh();
   eq(p.ghost(), undefined, "refresh must not revive the Esc-dismissed automatic ghost");
   await p.analyze("director", false, "fix_gap", "MANUAL_W10", "missing_items");
-  eq(p.ghost(), "MANUAL_W10   ⇥ Tab", "manual same sequence must pop despite Esc");
+  eq(p.ghost(), "MANUAL_W10⇥ Tab", "manual same sequence must pop despite Esc");
   wave10Key(p.m, "Tab");
   eq(p.writes().at(-1), "MANUAL_W10");
 });
@@ -4222,7 +4260,7 @@ test("Wave10-6: automatic Esc blocks automatic same-sequence reshow but manual s
 test("Wave10-7: silent local/remote switch Tab writes nothing; toggleMute clears live ghost at once", async t => {
   const p = await wave10Mount(t);
   await p.analyze("director", false, "fix_gap", "SILENT_SEED", "missing_items");
-  eq(p.ghost(), "SILENT_SEED   ⇥ Tab");
+  eq(p.ghost(), "SILENT_SEED⇥ Tab");
   w6bMoveSilently(p.h);
   wave10Key(p.m, "Tab");
   deep(p.writes(), [], "Tab after silent local switch must write nothing");
@@ -4230,7 +4268,7 @@ test("Wave10-7: silent local/remote switch Tab writes nothing; toggleMute clears
 
   const p2 = await wave10Mount(t);
   await p2.analyze("director", false, "fix_gap", "SILENT_SEED_R", "missing_items");
-  eq(p2.ghost(), "SILENT_SEED_R   ⇥ Tab");
+  eq(p2.ghost(), "SILENT_SEED_R⇥ Tab");
   w6bMoveSilently(p2.h, true);
   wave10Key(p2.m, "Tab");
   deep(p2.writes(), [], "Tab after silent remote switch must write nothing");
@@ -4238,7 +4276,7 @@ test("Wave10-7: silent local/remote switch Tab writes nothing; toggleMute clears
 
   const p3 = await wave10Mount(t);
   await p3.analyze("director", false, "fix_gap", "MUTE_SEED", "missing_items");
-  eq(p3.ghost(), "MUTE_SEED   ⇥ Tab");
+  eq(p3.ghost(), "MUTE_SEED⇥ Tab");
   await sleep(50);
   click(p3.h, "mute-toggle");
   await sleep(80);
@@ -4250,7 +4288,7 @@ for (const signal of ["running", "waiting_user", "muted", "sequence"]) {
   test("Wave10-8a automatic: thread reload with " + signal + " revalidates the live ghost away", async t => {
     const p = await wave10Mount(t);
     await p.analyze("director", true, "propose_next_scope", "AUTO_LIVE_W10", "missing_items");
-    eq(p.ghost(), "AUTO_LIVE_W10   ⇥ Tab");
+    eq(p.ghost(), "AUTO_LIVE_W10⇥ Tab");
     if (signal === "sequence") await p.refresh(11);
     else if (signal === "muted") { p.setMuted(true); await p.refresh(); }
     else await p.refresh(undefined, signal);
@@ -4272,11 +4310,11 @@ test("Wave10-8b manual: initial running pops at once and survives running/sequen
   const p = await wave10Mount(t);
   await p.refresh(undefined, "running");
   await p.analyze("director", false, "fix_gap", "MANUAL_RUNNING_W10", "missing_items");
-  eq(p.ghost(), "MANUAL_RUNNING_W10   ⇥ Tab", "manual ghost must pop while the main thread is running");
+  eq(p.ghost(), "MANUAL_RUNNING_W10⇥ Tab", "manual ghost must pop while the main thread is running");
   await p.refresh(undefined, "running");
-  eq(p.ghost(), "MANUAL_RUNNING_W10   ⇥ Tab", "running refresh must keep the manual ghost");
+  eq(p.ghost(), "MANUAL_RUNNING_W10⇥ Tab", "running refresh must keep the manual ghost");
   await p.refresh(11);
-  eq(p.ghost(), "MANUAL_RUNNING_W10   ⇥ Tab", "sequence advance must keep the manual ghost");
+  eq(p.ghost(), "MANUAL_RUNNING_W10⇥ Tab", "sequence advance must keep the manual ghost");
   const before = p.writes().length;
   wave10Key(p.m, "Tab");
   eq(p.writes().length, before + 1, "Tab must write the manual draft after running/sequence refresh");
@@ -4288,7 +4326,7 @@ for (const signal of ["waiting_user", "muted"]) {
   test("Wave10-8c manual: thread reload with " + signal + " revalidates the live ghost away", async t => {
     const p = await wave10Mount(t);
     await p.analyze("director", false, "fix_gap", "MANUAL_LIVE_W10", "missing_items");
-    eq(p.ghost(), "MANUAL_LIVE_W10   ⇥ Tab");
+    eq(p.ghost(), "MANUAL_LIVE_W10⇥ Tab");
     if (signal === "muted") { p.setMuted(true); await p.refresh(); }
     else await p.refresh(undefined, signal);
     eq(p.ghost(), undefined, signal + " reload must clear the manual ghost via revalidate");
@@ -4299,7 +4337,7 @@ for (const signal of ["waiting_user", "muted"]) {
 test("Wave10-8c manual: silent thread switch clears the manual ghost on Tab", async t => {
   const p = await wave10Mount(t);
   await p.analyze("director", false, "fix_gap", "MANUAL_SILENT_W10", "missing_items");
-  eq(p.ghost(), "MANUAL_SILENT_W10   ⇥ Tab");
+  eq(p.ghost(), "MANUAL_SILENT_W10⇥ Tab");
   w6bMoveSilently(p.h);
   p.assertNoTab();
 });
@@ -4320,9 +4358,10 @@ test("Wave10-9: drawer workspace shows and fills only the plain draft from a leg
 
 test("Wave10-10: handoff markdown fills verbatim even when it contains dual-draft headings", async () => {
   const markdown = "# 项目交接单\n【给主 AI 的工程细节】这一行必须原样保留\n- 第二行";
-  const h = await mounted((a, p) => a.endsWith("brief:refresh") ? { ok: true, brief: BRIEF, markdown } : defaultRpc(a, p));
+  const h = await mounted((a, p) => a.endsWith("brief:get") ? { ok: true, brief: BRIEF, markdown } : defaultRpc(a, p));
   const comp = h.mountComposer(); openBubble(h); await sleep();
-  bubbleAction(h, "bubble-handoff"); await sleep(80);
+  syntheticAction(h,"bubble-handoff"); await sleep(80);
+  eq(rpcCalls(h,"brief:refresh").length, 0);
   eq(comp.calls.dispatch.at(-1).text, markdown, "handoff must fill the markdown verbatim");
   h.instance.dispose(); comp.shell.remove();
 });
@@ -4335,7 +4374,7 @@ test("Wave10-11: pure single-section draft verbatim; tech-only legacy and adviso
   setBubbleInput(hp, "看看纯单段");
   bubbleAction(hp, "bubble-ask"); await sleep(80);
   includes(bubble(hp).innerHTML, "纯单段草稿XYZ");
-  eq(hp.document.getElementById("t3-hud-prompt-ghost").textContent, "纯单段草稿XYZ   ⇥ Tab");
+  eq(hp.document.getElementById("t3-hud-prompt-ghost").textContent, "纯单段草稿XYZ⇥ Tab");
   wave10Key(compP, "Tab");
   eq(compP.calls.dispatch.at(-1).text, "纯单段草稿XYZ", "Tab must fill the pure single-section draft verbatim");
   hp.instance.dispose(); compP.shell.remove();
@@ -4358,7 +4397,7 @@ test("Wave10-11: pure single-section draft verbatim; tech-only legacy and adviso
     ? { ok: true, advice: { ...ADVICE, draftPrompt: W7B_DUAL_DRAFT }, brief: BRIEF, markdown: BRIEF_MARKDOWN }
     : defaultRpc(a, p));
   const compA = ha.mountComposer(); openBubble(ha); await sleep();
-  bubbleAction(ha, "quick-advisor"); await sleep(80);
+  syntheticAction(ha,"quick-advisor"); await sleep(80);
   excludes(bubble(ha).innerHTML, "工程细节XYZ", "【给主 AI 的工程细节】", '<details class="t3-comp-details">');
   primary(ha); await sleep(80);
   eq(compA.calls.dispatch.at(-1).text, "让小窗默认靠右停好", "advisor primary must fill only the plain draft");
@@ -4369,13 +4408,13 @@ test("Wave10-11: pure single-section draft verbatim; tech-only legacy and adviso
 test("Wave10 R2-1: handoff with legacy dual separators stays verbatim through preview and primary, then resets", async () => {
   const markdown = "# 项目交接单\n【大白话目标（可直接改）】把报表导出来\n【给主 AI 的工程细节】\n交接单后半段RAW_KEEP\n- 收尾行";
   const h = await mounted((a) => {
-    if (a.endsWith("brief:refresh")) return { ok: true, brief: BRIEF, markdown };
+    if (a.endsWith("brief:get")) return { ok: true, brief: BRIEF, markdown };
     if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "普通答复", refs: [], primary_action: { draft_prompt: W7B_DUAL_DRAFT } }, revision: 3, rounds: 1 };
     return defaultRpc(a, {});
   });
   const comp = h.mountComposer({ editorOpts: { text: "主框已有字XXX" } });
   openBubble(h); await sleep();
-  bubbleAction(h, "bubble-handoff"); await sleep(80);
+  syntheticAction(h,"bubble-handoff"); await sleep(80);
   let html = bubble(h).innerHTML;
   ok(/<pre class="t3-comp-bubble-draft">[^<]*交接单后半段RAW_KEEP/.test(html), "handoff preview must keep RAW_KEEP verbatim: " + html.slice(-500));
   eq(h.copied.at(-1), markdown, "handoff clipboard must keep the full markdown when composer is non-empty");
@@ -4407,10 +4446,10 @@ test("Wave10 R2-1: handoff with legacy dual separators stays verbatim through pr
 
 test("Wave10 R2-2: handoff starting with the tech heading stays verbatim in preview and primary", async () => {
   const markdown = "【给主 AI 的工程细节】\n交接单开头RAW_KEEP2\n- 第二行";
-  const h = await mounted((a) => a.endsWith("brief:refresh") ? { ok: true, brief: BRIEF, markdown } : defaultRpc(a, {}));
+  const h = await mounted((a) => a.endsWith("brief:get") ? { ok: true, brief: BRIEF, markdown } : defaultRpc(a, {}));
   const comp = h.mountComposer({ editorOpts: { text: "主框已有字YYY" } });
   openBubble(h); await sleep();
-  bubbleAction(h, "bubble-handoff"); await sleep(80);
+  syntheticAction(h,"bubble-handoff"); await sleep(80);
   const html = bubble(h).innerHTML;
   ok(/<pre class="t3-comp-bubble-draft">[^<]*交接单开头RAW_KEEP2/.test(html), "tech-heading handoff must show a verbatim preview instead of vanishing: " + html.slice(-500));
   eq(h.copied.at(-1), markdown, "tech-heading handoff must copy verbatim");
@@ -4431,7 +4470,7 @@ test("Wave11B-1: automatic ready_to_close with draft pops silent Tab ghost, bubb
   await p.analyze("director", true, "ready_to_close", "帮我把这些改动推送到 GitHub", "complete");
   eq(bubble(p.h).innerHTML, "", "ready_to_close must not pop a bubble");
   eq(microPill(p.h).hidden, true, "ready_to_close must keep the micro pill hidden");
-  eq(p.ghost(), "帮我把这些改动推送到 GitHub   ⇥ Tab", "automatic ready_to_close draft must pop the silent Tab ghost at once");
+  eq(p.ghost(), "帮我把这些改动推送到 GitHub⇥ Tab", "automatic ready_to_close draft must pop the silent Tab ghost at once");
   deep(p.writes(), [], "automatic ready_to_close must not fill before Tab");
   eq(clicks.send, 0, "automatic ready_to_close must never click send");
   wave10Key(p.m, "Tab");
@@ -4442,7 +4481,7 @@ test("Wave11B-1: automatic ready_to_close with draft pops silent Tab ghost, bubb
 test("Wave11B-2: automatic ready_to_close with draft under L2 hard-stops, toasts, never sends, shows no ghost", async () => {
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
-    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
     if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", decision_kind: "ready_to_close", text: "都完成了", refs: [], primary_action: { draft_prompt: "帮我把这些改动推送到 GitHub" } }, revision: 3, rounds: 1 };
     return defaultRpc(a, p);
   } });
@@ -4468,7 +4507,7 @@ test("Wave11B-3: supervision retries a running->completed edge at 1200ms (max 3)
     let syncState = "running";
     const h = makeHarness(dom, sandbox => vm.runInNewContext(source, sandbox, { filename: "ui.js" }), {
       rpcHandler: async (a, p) => {
-        if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: syncState, changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 1000 };
+        if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: syncState, changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 1000 };
         if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差收尾", refs: [], primary_action: { draft_prompt: "请收尾" } }, revision: 3, rounds: 1 };
         return defaultRpc(a, p);
       },
@@ -4548,7 +4587,7 @@ async function mountSupR2({ rounds = 0 } = {}) {
   const h = makeHarness(dom, sandbox => vm.runInNewContext(uiSourceSupR2, sandbox, { filename: "ui.js" }), {
     rpcHandler: async (a, p) => {
       if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: false, maxRounds: 5 } } };
-      if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: syncState, changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds, muted: false, lastMessageAtMs: Date.now() - 1000 };
+      if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: syncState, changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds, muted: false, lastMessageAtMs: Date.now() - 1000 };
       if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差收尾", refs: [], primary_action: { draft_prompt: "请收尾" } }, revision: 3, rounds: rounds + 1 };
       return defaultRpc(a, p);
     },
@@ -4627,7 +4666,7 @@ test("Wave11B R2-3: rounds=maxRounds=5 still auto-analyzes for L1 read-only but 
   async function mountBudgetCase(l2AutoSendExperimental) {
     const h = createHarness({ rpcHandler: async (a, p) => {
       if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental, maxRounds: 5 } } };
-      if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 5, muted: false, lastMessageAtMs: Date.now() - 1000 };
+      if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 5, muted: false, lastMessageAtMs: Date.now() - 1000 };
       if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差收尾", refs: [], primary_action: { draft_prompt: "请收尾" } }, revision: 3, rounds: 6 };
       return defaultRpc(a, p);
     } });
@@ -4649,6 +4688,7 @@ test("Wave11B R3-1: L2 countdown stops on visibilitychange or a silent hidden tr
       const result = defaultRpc(a, p);
       if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
       if (a.endsWith("thread:state")) return { ...result, supervising: true, analyzedThrough: 0, lastMessageAtMs: Date.now() };
+      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "请补齐并自测", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }, revision: 3, rounds: 1 };
       return result;
     } });
     const events = trackDocument(h.document);
@@ -4659,7 +4699,7 @@ test("Wave11B R3-1: L2 countdown stops on visibilitychange or a silent hidden tr
     send.setAttribute("aria-label", "发送消息"); send.click = () => clicks.send++; m.shell.appendChild(send);
     t.after(() => { h.document.hidden = false; h.instance?.dispose(); m.shell.remove(); });
     h.instance = await mountPlugin(h);
-    includes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管");
+    includes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停");
     h.document.hidden = true;
     if (fireEvent) events.fire("visibilitychange");
     return { h, m, clicks, immediate: bubble(h).innerHTML };
@@ -4667,14 +4707,14 @@ test("Wave11B R3-1: L2 countdown stops on visibilitychange or a silent hidden tr
   await sleep(3600);
   deep(cases.map(({ clicks, m }) => ({ send: clicks.send, dispatch: m.calls.dispatch.length })),
     [{ send: 0, dispatch: 0 }, { send: 0, dispatch: 0 }]);
-  excludes(cases[0].immediate, "立即暂停托管");
+  excludes(cases[0].immediate, "后自动发送给主 AI");
   includes(cases[0].immediate, "页面切到后台，自动托管已暂停。");
 
   const { h } = cases[0];
   let escalations = 0;
-  const ctrl = h.hooks.createAutopilotController({ document: h.document, onStallEscalate: () => escalations++ });
+  const ctrl = h.hooks.createAutopilotController({ permit: unitPermit, document: h.document, onStallEscalate: () => escalations++ });
   t.after(() => ctrl.dispose());
-  const input = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  const input = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent" };
   for (let i = 0; i < 2; i++) {
     const result = ctrl.evaluateAndSchedule(input);
     eq(result.scheduled, false);
@@ -4736,4 +4776,1010 @@ test("Wave11B R3-3: hidden task-runtime edges and SSE timers never refresh or an
   h.fireWindow("t3-hub-sse-event", { event: "resync" });
   await fire(600);
   deep(counts(), before.map(n => n + 1), "visible SSE still refreshes and analyzes");
+});
+
+// ---- Wave 2 (V3 protocol + ghost separation + 36px chat view) ----
+const compSrc = name => fs.readFileSync(path.join(REPO, "hud-ui/src/companion", name), "utf8");
+const compLines = name => compSrc(name).split("\n").length;
+
+test("Wave2 files+lines: protocol-v3/plugin-lifecycle/ghost-candidate/chat-view exist, bubble-ops deleted, line caps", () => {
+  for (const f of ["protocol-v3.ts", "plugin-lifecycle.ts", "ghost-candidate.ts", "chat-view.ts"]) {
+    ok(fs.existsSync(path.join(REPO, "hud-ui/src/companion", f)), f + " must exist");
+  }
+  eq(fs.existsSync(path.join(REPO, "hud-ui/src/companion/bubble-ops.ts")), false, "bubble-ops.ts must be deleted");
+  ok(compLines("types.ts") <= 350, "types.ts lines=" + compLines("types.ts"));
+  ok(compLines("index.ts") <= 320, "index.ts lines=" + compLines("index.ts"));
+  ok(compLines("companion-client.ts") <= 440, "companion-client.ts lines=" + compLines("companion-client.ts"));
+  const files = fs.readdirSync(path.join(REPO, "hud-ui/src/companion")).filter(f => f.endsWith(".ts"));
+  const over = files.filter(f => compLines(f) > 500).map(f => f + "=" + compLines(f));
+  deep(over, [], "companion files over 500 lines");
+  includes(compSrc("types.ts"), "protocol-v3");
+  excludes(compSrc("types.ts"), "export function narrowFinalV3");
+});
+
+test("Wave2 protocol-v3 pure narrowing: FinalV3/StrategyCard/SessionMeta + analyze payload hygiene", async () => {
+  const { hooks } = await mounted();
+  for (const k of ["narrowFinalV3", "narrowStrategyCard", "narrowSessionMeta", "buildAnalyzeExtra", "stableThreadKeyOfPayload"]) {
+    eq(typeof hooks[k], "function", k + " hook missing");
+  }
+  const fin = hooks.narrowFinalV3({ type: "Final", schema_version: 3, verdict: "missing_items", text: "还差", refs: ["m1"], decision_kind: "fix_gap", suggested_reply: "建议这样回", execution_intent: null, primary_action: { draft_prompt: "旧草稿" } });
+  ok(fin); eq(fin.schema_version, 3); eq(fin.suggested_reply, "建议这样回"); eq(fin.execution_intent, null);
+  eq(fin.primary_action.draft_prompt, "旧草稿");
+  const bad = hooks.narrowFinalV3({ schema_version: 3, verdict: "missing_items", text: "x", refs: [], suggested_reply: "s", execution_intent: "run arbitrary shell" });
+  eq(bad.execution_intent, null, "unknown execution_intent must degrade to null");
+  const card = hooks.narrowStrategyCard({ revision: 4, mode: "active", items: [{ id: "i1", kind: "goal", text: "目标", source: "manual" }, { id: "i2", kind: "evil", text: "坏" }], preferences: { a: 1 }, ephemeral: false });
+  eq(card.revision, 4); eq(card.mode, "active"); eq(card.items.length, 1); eq(card.items[0].text, "目标");
+  const meta = hooks.narrowSessionMeta({ sessionRevision: 9, modelOverride: { backend: "codex", modelId: "gpt-6.3-astra", effort: "max" }, pendingL2: null, rounds: 2, grill: { status: "idle" } });
+  eq(meta.sessionRevision, 9); eq(meta.modelOverride.modelId, "gpt-6.3-astra"); eq(meta.rounds, 2);
+  const extra = hooks.buildAnalyzeExtra({ mode: "ask", text: "你好", automatic: false, protocolVersion: 3, requestId: undefined, baseRevision: undefined, intent: undefined });
+  eq(Object.hasOwn(extra, "history"), false); eq(Object.hasOwn(extra, "requestId"), false);
+  eq(Object.hasOwn(extra, "baseRevision"), false); eq(Object.hasOwn(extra, "intent"), false);
+  eq(extra.protocolVersion, 3); eq(extra.mode, "ask"); eq(extra.text, "你好");
+  ok(!JSON.stringify(extra).includes(":null"), "no explicit null in analyze payload: " + JSON.stringify(extra));
+  const k1 = hooks.stableThreadKeyOfPayload({ environmentId: "local", projectId: "p1", worktreeId: "w1", threadId: "t1" });
+  const k2 = hooks.stableThreadKeyOfPayload({ environmentId: "local", projectId: "p1", worktreeId: "w2", threadId: "t1" });
+  eq(k1, JSON.stringify(["local", "p1", "w1", "t1"])); ok(k1 !== k2, "worktreeId must scope the stable key");
+});
+
+test("Wave2 analyze/rewrite payloads carry 0 history and no explicit null optionals", async () => {
+  const h = await mounted(); h.mountComposer(); openBubble(h); await sleep();
+  setBubbleInput(h, "现在进度如何");
+  bubbleAction(h, "bubble-ask"); await sleep();
+  const analyze = rpcCalls(h, "analyze").at(-1);
+  ok(analyze); eq(Object.hasOwn(analyze, "history"), false, "history must not be uploaded");
+  for (const k of ["requestId", "baseRevision", "intent", "protocolVersion"]) {
+    if (Object.hasOwn(analyze, k)) { ok(analyze[k] !== null, k + " must not be explicit null"); }
+  }
+  if (Object.hasOwn(analyze, "protocolVersion")) eq(analyze.protocolVersion, 3);
+  const bubbleSrcText = compSrc("bubble-flow.ts");
+  excludes(bubbleSrcText, 'extra["history"]', ".slice(-6)", ".slice(-12)");
+});
+
+test("Wave2 autopilot hard isolation: suggested/primary drafts and protocol!=3 never auto-send; execution_intent may", async () => {
+  const h = await mounted(), hooks = h.hooks, m = h.mountComposer();
+  const sends = []; let seq = 0; const pending = new Map();
+  const ctrl = hooks.createAutopilotController({ permit: unitPermit,
+    document: h.document, countdownSecs: 1,
+    later: (fn) => { const id = ++seq; pending.set(id, fn); return id; },
+    cancelTimer: (id) => pending.delete(id),
+    fillOptions: () => ({ document: h.document, editorElement: m.editorEl }),
+    safeSend: async (d) => { sends.push(d); return { sent: true, filled: true }; },
+  });
+  const runTimers = () => { let g = 0; while (pending.size && g++ < 8) { const [id, fn] = pending.entries().next().value; pending.delete(id); fn(); } };
+  const base = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "complete", rounds: 0, maxRounds: 5, protocolVersion: 3, schemaVersion: 3, sourceSequence: 10, authGeneration: 4, executionIntent: "fill_missing_result", draftSource: "execution_intent", draft: "请重新核验缺口" };
+  eq(ctrl.evaluateAndSchedule({ ...base, draftSource: "suggested_reply", executionIntent: null }).scheduled, false, "suggested_reply must never enter L2");
+  eq(ctrl.evaluateAndSchedule({ ...base, draftSource: "primary_action", executionIntent: null }).scheduled, false, "primary_action draft must never enter L2");
+  eq(ctrl.evaluateAndSchedule({ ...base, protocolVersion: 2 }).scheduled, false, "protocolVersion!=3 locks L2");
+  eq(ctrl.evaluateAndSchedule(base).scheduled, true, "V3 execution_intent draft may schedule");
+  runTimers(); await sleep(10); deep(sends, [FILL_TEMPLATE]);
+  ctrl.dispose(); m.shell.remove();
+});
+
+test("Wave2 ghost candidate store: auto vs manual validity split", async () => {
+  const { hooks } = await mounted();
+  eq(typeof hooks.createGhostCandidateStore, "function", "createGhostCandidateStore hook missing");
+  const store = hooks.createGhostCandidateStore();
+  const auto = store.set({ text: "自动建议", scopeSignature: "sig1", sourceSequence: 10, exchangeId: "ex-auto", source: "auto" });
+  const manual = store.set({ text: "手动建议", scopeSignature: "sig1", sourceSequence: 10, exchangeId: "ex-9", source: "manual" });
+  eq(store.current().text, "手动建议"); ok(manual.generation > auto.generation);
+  eq(store.isCurrentFor({ sourceSequence: 99, exchangeId: "ex-9", scopeSignature: "sig1" }), true, "manual survives main-AI sequence advance");
+  eq(store.isCurrentFor({ sourceSequence: 99, exchangeId: "ex-other", scopeSignature: "sig1" }), false);
+  store.suspend(); eq(store.current().text, "手动建议", "suspend retains candidate"); eq(store.isSuspended(), true);
+  const auto2 = store.set({ text: "自动2", scopeSignature: "sig1", sourceSequence: 10, exchangeId: "ex-auto", source: "auto" });
+  eq(store.isCurrentFor({ sourceSequence: 11, exchangeId: "ex-auto", scopeSignature: "sig1" }), false, "auto dies when its sequence advances");
+  eq(store.isCurrentFor({ sourceSequence: 10, exchangeId: "ex-auto", scopeSignature: "sig1" }), true);
+  store.invalidate(); eq(store.current(), null); eq(store.isCurrentFor({ sourceSequence: 10, exchangeId: "ex-auto", scopeSignature: "sig1" }), false);
+});
+
+test("Wave2 ghost lifecycle: type-suspend, delete-to-empty 0-fill restore, Tab-fill-delete restore, sendingPending, Esc dismiss", async () => {
+  const h = await mounted(); const m = h.mountComposer();
+  const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({ document: h.document, window: h.window, safeFill: (t) => { fills.push(t); return { filled: true }; } });
+  const setDoc = (t) => { m.editor.state.doc = makeDoc(t, false); m.editorEl.dispatch("input", { target: m.editorEl }); };
+  eq(ctrl.show("第一行\n第二行建议全文", { sequence: 5 }), true);
+  let ghost = h.document.getElementById("t3-hud-prompt-ghost"); ok(ghost);
+  includes(ghost.textContent, "第一行\n第二行建议全文", "⇥ Tab");
+  eq(ghost.style["whiteSpace"], "pre-wrap"); eq(ghost.style["WebkitLineClamp"], "3"); ok(ghost.style["textOverflow"] !== "ellipsis");
+  setDoc("我打的字");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "typing suspends the ghost view");
+  ok(ctrl.currentCandidate && ctrl.currentCandidate(), "candidate retained after typing suspend");
+  setDoc("");
+  ghost = h.document.getElementById("t3-hud-prompt-ghost"); ok(ghost, "delete-to-empty restores same candidate in place");
+  includes(ghost.textContent, "第二行建议全文"); deep(fills, [], "restore must be 0 model/fill calls");
+  m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  deep(fills, ["第一行\n第二行建议全文"], "Tab fills the full candidate text once");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "Tab fill suspends view, retains candidate");
+  setDoc("第一行\n第二行建议全文"); ok(!h.document.getElementById("t3-hud-prompt-ghost"));
+  setDoc("");
+  ok(h.document.getElementById("t3-hud-prompt-ghost"), "Tab-fill then delete-all restores ghost");
+  deep(fills, ["第一行\n第二行建议全文"], "restore after Tab-delete is 0 additional fills");
+  m.editorEl.dispatch("keydown", { key: "Enter", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "sendingPending hides ghost immediately");
+  setDoc("");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "sendingPending never flashes the stale ghost on empty");
+  await sleep(1600);
+  ok(h.document.getElementById("t3-hud-prompt-ghost"), "failed send in same turn restores ghost");
+  const sendButton = m.shell.appendChild(h.document.createElement("button"));
+  sendButton.setAttribute("aria-label", "Send message");
+  sendButton.click = () => m.shell.dispatch("click", { target: sendButton });
+  setDoc("发送失败保留原文"); sendButton.click(); setDoc("");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  setDoc("发送失败保留原文"); await sleep(1600); setDoc("");
+  ok(h.document.getElementById("t3-hud-prompt-ghost"), "click failure restores after deletion");
+  m.editorEl.dispatch("keydown", { key: "Escape", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  setDoc("");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "Esc dismisses candidate permanently");
+  ctrl.dispose(); m.shell.remove();
+});
+
+test("Wave2 ghost IME: composition suspends and Tab is never intercepted while composing", async () => {
+  const h = await mounted(); const m = h.mountComposer(); const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({ document: h.document, window: h.window, safeFill: (t) => { fills.push(t); return { filled: true }; } });
+  eq(ctrl.show("中文建议", { sequence: 3 }), true);
+  let prevented = false;
+  m.editorEl.dispatch("keydown", { key: "Tab", isComposing: true, target: m.editorEl, preventDefault() { prevented = true; }, stopImmediatePropagation() {} });
+  eq(prevented, false); deep(fills, []);
+  m.editorEl.dispatch("compositionstart", { target: m.editorEl });
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "IME composition suspends ghost view");
+  ctrl.dispose(); m.shell.remove();
+});
+
+test("Wave2 manual suggested_reply feeds ghost+Tab preview (not L2); primary_action alone does not auto-send", async () => {
+  const final = { type: "Final", schema_version: 3, verdict: "missing_items", text: "还差自测", refs: [], decision_kind: "fix_gap", suggested_reply: "建议回复全文请补测", execution_intent: null, primary_action: null };
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith(":analyze")) return { ok: true, analysis: final, revision: 3, rounds: 1 };
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), protocolVersion: 3, sessionRevision: 7 };
+    if (a.endsWith("status")) return { ...defaultRpc(a, p), protocolVersion: 3, schemaVersion: 3, features: { privateMemory: true, grill: true, executionPermit: true } };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer(); h.instance = await mountPlugin(h); await sleep(20);
+  click(h, "analyze"); await sleep();
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost, "suggested_reply must surface as manual ghost preview"); includes(ghost.textContent, "建议回复全文请补测");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("Wave2 36px topbar+composer: 对话/记忆/模式胶囊/◫⚙×, 0 badge/0 mem-strip/0 foot links, slash+model capsule, focus&Esc/outside", async () => {
+  const h = createHarness(), events = trackDocument(h.document); h.mountComposer(); h.instance = await mountPlugin(h);
+  const host = h.document.getElementById("t3-comp-mascot-host"), mascot = host.querySelector(".t3-comp-mascot-btn");
+  const fire = (root, target) => {
+    const path = []; for (let el = target; el; el = el.parentElement) path.push(el);
+    const event = { target, composedPath: () => path };
+    root.dispatch("click", event); events.fire("click", event);
+  };
+  fire(mascot, mascot); await sleep();
+  const html = bubble(h).innerHTML;
+  includes(html, "t3-comp-topbar", "对话", "记忆", "稳定", "◫", "⚙");
+  excludes(html, "t3-comp-control-bar", "t3-comp-view-tabs", "t3-comp-view-badge", "t3-comp-mem-strip", "已自动记下", "交接进度给新对话");
+  includes(html, "问进度", "立项拍板", "查漏防偏");
+  includes(html, 'data-bubble-setting="modelOverride"');
+  excludes(html, 'data-bubble-setting="backend"');
+  const css = cssOf(h);
+  includes(css, ".t3-comp-topbar"); ok(/t3-comp-topbar\{[^}]*36px/.test(css), "topbar must be 36px: " + (css.match(/t3-comp-topbar\{[^}]*\}/)?.[0] || ""));
+  excludes(css, ".t3-comp-view-badge");
+  eq(h.document.activeElement, bubbleInput(h), "opening the bubble focuses the private-chat input");
+  fire(bubble(h), bubble(h).querySelector('[data-bubble-action="view-steward"]'));
+  includes(bubble(h).innerHTML, "t3-comp-memory-book");
+  fire(bubble(h), bubble(h).querySelector('[data-bubble-action="view-chat"]'));
+  const inp = bubbleInput(h); inp.value = "";
+  bubble(h).dispatch("keydown", { target: inp, key: "Escape", isComposing: false, preventDefault() {} });
+  await sleep();
+  eq(bubble(h).innerHTML, "", "Esc on empty floating input closes back to the mascot");
+  openBubble(h); await sleep();
+  const outside = h.document.body.appendChild(h.document.createElement("div"));
+  outside.dispatch ? outside.dispatch("click", { target: outside }) : null;
+  events.fire("click", { target: outside }); await sleep();
+  eq(bubble(h).innerHTML, "", "outside click closes the floating (non-docked) bubble");
+  openBubble(h); await sleep();
+  bubbleAction(h, "toggle-dock"); await sleep();
+  events.fire("click", { target: outside }); await sleep();
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "outside click must not close the docked sidechat");
+  bubbleAction(h, "close"); await sleep();
+  eq(bubble(h).innerHTML, "", "explicit × still closes the docked sidechat");
+  h.instance.dispose();
+});
+
+test("Wave2 topbar mode capsule uses strategy:apply setMode (0 brief:setMode, 0 config:set); model capsule uses session:apply (0 config:set)", async () => {
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("strategy:get")) return { ok: true, revision: 2, mode: "stable", items: [], preferences: {}, ephemeral: false };
+    if (a.endsWith("strategy:apply")) return { ok: true, revision: 3, mode: p.mode, items: [], preferences: {}, ephemeral: false };
+    if (a.endsWith("session:apply")) return { ok: true, sessionRevision: 8, modelOverride: { backend: "muse-code", modelId: p.modelId, effort: "max" }, pendingL2: null, rounds: 0, grill: null };
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), protocolVersion: 3, sessionRevision: 7, strategySummary: { mode: "stable", revision: 2 } };
+    if (a.endsWith("status")) return { ...defaultRpc(a, p), protocolVersion: 3, schemaVersion: 3 };
+    return defaultRpc(a, p);
+  } });
+  h.mountComposer(); h.instance = await mountPlugin(h); await sleep(30); openBubble(h); await sleep();
+  const cfgBefore = rpcCalls(h, "config:set").length;
+  bubbleAction(h, "strategy-mode-toggle"); await sleep();
+  const applies = rpcCalls(h, "strategy:apply");
+  ok(applies.length >= 1, "mode capsule must call companion:strategy:apply");
+  eq(applies.at(-1).op, "setMode"); eq(applies.at(-1).mode, "active"); eq(applies.at(-1).baseRevision, 2);
+  eq(rpcCalls(h, "brief:setMode").length, 0);
+  const sel = bubble(h).querySelector('[data-bubble-setting="modelOverride"]'); ok(sel, "model capsule select missing");
+  sel.value = "muse-ember-1.0";
+  bubble(h).dispatch("change", { target: sel }); await sleep();
+  const sess = rpcCalls(h, "session:apply");
+  ok(sess.length >= 1, "model capsule must call companion:session:apply");
+  eq(sess.at(-1).op, "setModelOverride"); eq(sess.at(-1).modelId, "muse-ember-1.0");
+  eq(rpcCalls(h, "config:set").length, cfgBefore, "model/mode capsules must never call config:set");
+  h.instance.dispose();
+});
+
+test("Wave2 L2 pause bar sits outside scroll under topbar and sends only the execution text", async () => {
+  const final = { type: "Final", schema_version: 3, verdict: "missing_items", text: "请核验并补齐缺口", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null };
+  const { h, m, clicks } = await m8AutopilotHarness(final);
+  await sleep(250);
+  const html = bubble(h).innerHTML;
+  includes(html, "t3-comp-l2-bar", "立即暂停");
+  ok(html.indexOf("t3-comp-topbar") < html.indexOf("t3-comp-l2-bar") && html.indexOf("t3-comp-l2-bar") < html.indexOf("t3-comp-bubble-scroll"), "L2 bar must sit between topbar and scroll container");
+  await sleep(4200);
+  eq(clicks.send, 1); eq(m.calls.dispatch.at(-1).text, FILL_TEMPLATE);
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("Wave2 adversarial P0-01 raw schema and independent status/thread versions", async t => {
+  const { hooks } = createHarness();
+  for (const schema_version of [undefined, 2, "3"]) {
+    const f = hooks.narrowFinalV3({ ...v3Execution, schema_version });
+    eq(f.execution_intent, null); eq(f.schema_version, schema_version);
+  }
+  for (const opts of [{status:2}, {thread:0}, {thread:2}]) {
+    const {h,m,clicks} = await m8AutopilotHarness(v3Execution, opts); t.after(()=>h.instance.dispose());
+    excludes(bubble(h).innerHTML, "后自动发送给主 AI"); eq(m.calls.dispatch.length,0); eq(clicks.send,0);
+  }
+});
+
+test("Wave2 adversarial P0-02 legacy drafts, invalid intent, pending permits and exhausted rounds cannot schedule", async t => {
+  const legacy = {type:"Final",text:"自由文本",verdict:"missing_items",primary_action:{draft_prompt:"不能执行"}};
+  for (const [final, opts] of [[legacy,{}],[{...legacy,schema_version:3,execution_intent:"toString"},{}],
+    [v3Execution,{pending:{state:"sent_unknown"}}],[v3Execution,{pending:{state:"claimed"}}],[v3Execution,{rounds:5}]]) {
+    const {h,m,clicks} = await m8AutopilotHarness(final,opts); t.after(()=>h.instance.dispose());
+    excludes(bubble(h).innerHTML, "后自动发送给主 AI"); eq(m.calls.dispatch.length,0); eq(clicks.send,0);
+    eq(rpcCalls(h,"session:apply").length,0);
+  }
+});
+
+test("Wave2 adversarial P0 countdown downgrade, sequence change, absent UI, CAS failure and ambiguous send", async t => {
+  const all = await Promise.all(["downgrade","advance","hidden","conflict","ambiguous","late","slowLedger","duringClaim","changedText","pending","limit"].map(async kind => {
+    const opts = kind === "conflict" ? {apply:()=>({ok:false,code:"REVISION_CONFLICT"})} : {};
+    const u = await m8AutopilotHarness(v3Execution,opts); const {h,m,sendBtn} = u; t.after(()=>h.instance.dispose());
+    includes(bubble(h).innerHTML,"后自动发送给主 AI");
+    if (kind === "hidden") bubble(h).innerHTML = "";
+    if (kind === "ambiguous") m.shell.appendChild(h.document.createElement("button")).setAttribute("aria-label","Send message");
+    if (kind === "changedText") {
+      const dispatch = m.view.dispatch;
+      m.view.dispatch = tr => { dispatch(tr); m.view.state.doc = makeDoc(tr._text+" ",false); };
+    }
+    if (kind === "duringClaim") opts.apply = async p => {
+      if (p.op === "claimL2Attempt") { opts.thread = 2; click(h,"refresh"); await sleep(60); }
+      return sessionAttempt(p);
+    };
+    if (kind === "late") {
+      sendBtn.disabled = true;
+      const dispatch = m.view.dispatch;
+      m.view.dispatch = tr => { dispatch(tr); opts.thread = 2; click(h,"refresh"); setTimeout(()=>sendBtn.disabled=false,80); };
+    }
+    if (["downgrade","advance","slowLedger","pending","limit"].includes(kind)) {
+      if (kind === "slowLedger") { opts.ledger = deferred(); t.after(()=>opts.ledger.resolve()); }
+      if (kind === "advance") opts.seq = 11;
+      else if (kind === "pending") opts.pending = {state:"sent_unknown"};
+      else if (kind === "limit") opts.rounds = 5;
+      else opts.thread = 2;
+      click(h,"refresh"); await sleep(80); excludes(bubble(h).innerHTML,"后自动发送给主 AI");
+    }
+    return {kind,...u};
+  }));
+  await sleep(3700);
+  for (const {kind,h,m,clicks} of all) {
+    eq(clicks.send,0,kind);
+    const ops = rpcCalls(h,"session:apply");
+    if (["late","ambiguous","duringClaim","changedText"].includes(kind)) {
+      if (kind === "duringClaim") eq(m.calls.dispatch.length,0,kind);
+      eq(ops.at(-1)?.state,"sent_unknown",kind); eq(ops.length,2);
+    } else { eq(m.calls.dispatch.length,0,kind); eq(ops.length,kind==="conflict"?1:0,kind); }
+  }
+});
+
+for (const action of ["strategy-mode-toggle", "model", "primary", "drawer"]) {
+  test("Wave2 adversarial P1-02 stale scope blocks "+action, async t => {
+    for (const remote of [false,true]) {
+      const h = createHarness(), m = h.mountComposer(); h.instance = await mountPlugin(h); t.after(()=>h.instance.dispose());
+      click(h,"analyze"); await sleep();
+      w6bMoveSilently(h,remote);
+      if (action === "model") {
+        const target = bubble(h).querySelector('[data-bubble-setting="modelOverride"]'); target.value="muse-ember-1.0"; bubble(h).dispatch("change",{target});
+      } else if (action === "primary") primary(h);
+      else if (action === "drawer") click(h,"fill-draft");
+      else bubbleAction(h,action);
+      await sleep(30);
+      eq(rpcCalls(h,"strategy:apply").length+rpcCalls(h,"session:apply").length,0);
+      eq(m.calls.dispatch.length,0); ok(rpcCalls(h,remote?report:"thread:state").some(p=>p.threadId==="t-other"));
+    }
+  });
+}
+
+test("Wave2 adversarial P1-03 session CAS follows analysis and rewrite immediately", async t => {
+  for (const op of ["analyze","rewrite-submit"]) {
+    const h = await mounted((a,p)=> {
+      if (a.endsWith("thread:state")) return {...defaultRpc(a,p),sessionRevision:7};
+      if (a.endsWith(":analyze") || a.endsWith(":rewrite")) return {...defaultRpc(a,p),sessionRevision:8};
+      return defaultRpc(a,p);
+    }); t.after(()=>h.instance.dispose()); h.mountComposer(); input(h,"RewriteText","问题"); click(h,op); await sleep();
+    const target = bubble(h).querySelector('[data-bubble-setting="modelOverride"]'); ok(target); target.value="muse-ember-1.0";
+    bubble(h).dispatch("change",{target}); await sleep(); eq(rpcCalls(h,"session:apply").at(-1)?.baseRevision,8,op);
+  }
+});
+
+const manualFinal = text => ({ ...v3Execution, execution_intent:null, text:"回答"+text, suggested_reply:text, primary_action:null });
+const ghostAt = h => h.document.getElementById("t3-hud-prompt-ghost");
+function editDoc(m,text) { m.editor.state.doc=makeDoc(text,false); m.editorEl.dispatch("input",{target:m.editorEl}); }
+function pressTab(m) { m.editorEl.dispatch("keydown",{key:"Tab",target:m.editorEl,preventDefault(){},stopImmediatePropagation(){}}); }
+async function manualHarness(t) {
+  const state = { text:"建议甲", sequence:5, phase:"idle" };
+  const strategy = strategyFixture();
+  const h = createHarness({rpcHandler:(a,p)=>{
+    const r = defaultRpc(a,p);
+    if (a.includes(":strategy:")) return strategy(a,p);
+    if (a.endsWith(":analyze")) return {...r,analysis:manualFinal(state.text)};
+    if (a.endsWith("chat:history") && state.history) return {ok:true,turns:state.history};
+    if (a.endsWith("thread:state")) return {...r,sync:{...r.sync,sequence:state.sequence,state:state.phase},analyzedThrough:state.sequence};
+    return r;
+  }});
+  const m = h.mountComposer(); h.instance = await mountPlugin(h); t.after(()=>h.instance.dispose());
+  click(h,"analyze"); await sleep(); ok(ghostAt(h)); return {h,m,state};
+}
+
+test("Wave2 adversarial P1-04 suspended replacement and Tab use latest exchange", async t=>{
+  const {h,m,state} = await manualHarness(t);
+  editDoc(m,"正在编辑"); state.text="最新建议乙"; click(h,"analyze"); await sleep(); eq(ghostAt(h),null);
+  editDoc(m,""); includes(ghostAt(h).textContent,state.text); pressTab(m); eq(m.calls.dispatch[0].text,state.text);
+});
+
+test("Wave2 adversarial P1-05 only main sends suspend, failure restores and progress confirms", async t=>{
+  const {h,m,state} = await manualHarness(t);
+  for (const fn of h.winListeners.keydown) fn({key:"Enter",target:bubbleInput(h)});
+  ok(ghostAt(h),"unrelated Enter");
+  const button = m.shell.appendChild(h.document.createElement("button")); button.setAttribute("aria-label","发送消息");
+  button.click = () => {
+    const event = {target:button, composedPath:()=>[button,m.shell,h.document.body,h.document]};
+    m.shell.dispatch("click",event); button.dispatch("click",event);
+  };
+  const send = () => button.click();
+  editDoc(m,"没发走"); send(); editDoc(m,""); eq(ghostAt(h),null); editDoc(m,"没发走");
+  await sleep(1600); editDoc(m,""); ok(ghostAt(h),"failed send recovers after deletion");
+  send(); state.sequence++; click(h,"refresh"); await sleep(1600); editDoc(m,""); eq(ghostAt(h),null);
+});
+
+test("Wave2 adversarial P1-06 migrate ghost to live editor and yield to native", async t=>{
+  const {h,m} = await manualHarness(t);
+  m.shell.remove(); const next=h.mountComposer(); click(h,"refresh"); await sleep(40);
+  ok(ghostAt(h),"ghost moved"); pressTab(m); eq(m.calls.dispatch.length,0); pressTab(next); eq(next.calls.dispatch.length,1);
+  editDoc(next,""); ok(ghostAt(h)); next.shell.appendChild(h.document.createElement("span")).setAttribute("data-prompt-suggestion","true");
+  click(h,"refresh"); await sleep(30); eq(ghostAt(h),null);
+});
+
+test("Wave2 adversarial P1-07 drawer uses suggested_reply and memory mutations share strategy CAS", async t=>{
+  const {h,m,state}=await manualHarness(t); includes(pane(h).innerHTML,"companion-fill-draft");
+  click(h,"fill-draft"); eq(m.calls.dispatch[0]?.text,state.text);
+  bubbleAction(h,"view-steward"); bubbleAction(h,"steward-pin-claim"); await sleep(50);
+  const target = bubble(h).querySelector('[data-steward-rule-input="true"]'); target.value="新约定"; submitBubble(h,target); await sleep(40);
+  bubbleAction(h,"steward-dismiss-rule"); await sleep(40);
+  const ops=rpcCalls(h,"strategy:apply"); deep(ops.map(p=>[p.op,p.baseRevision]),[["add",2],["add",3],["remove",4]]);
+  eq(ops[0].item.text,CLAIM_EVIL.text); eq(ops[1].item.text,"新约定"); ok(ops[2].id);
+  eq(rpcCalls(h,"brief:promote").length+rpcCalls(h,"brief:dismiss").length,0);
+});
+
+test("Wave2 adversarial P0 exact whitelist mappings ignore all model prose", async t=>{
+  await Promise.all([
+    ["request_existing_verification","请补充运行与本次改动对应的既有验证并贴出真实结果。"],
+    ["fill_missing_result",FILL_TEMPLATE],
+    ["recheck_public_acceptance","请按本会话已公开的验收项逐条复核并贴出实测结论。"],
+  ].map(async ([execution_intent,template])=>{
+    const {h,m,clicks}=await m8AutopilotHarness({...v3Execution,execution_intent,suggested_reply:"模型建议",primary_action:{draft_prompt:"旧提示"}});
+    t.after(()=>h.instance.dispose());
+    includes(bubble(h).innerHTML,template,"后自动发送给主 AI");
+    await sleep(3400);
+    deep(m.calls.dispatch.map(d=>d.text),[template]); eq(clicks.send,1);
+    const [claim,report]=rpcCalls(h,"session:apply");
+    eq(claim.draftDigest,require("node:crypto").createHash("sha256").update(template).digest("hex"));
+    eq(report.state,"confirmed");
+  }));
+});
+
+test("Wave2 adversarial P1-04 newer persisted exchange invalidates suspended manual Tab", async t=>{
+  const {h,m,state}=await manualHarness(t);
+  editDoc(m,"还在编辑");
+  state.history=[{id:19,role:"assistant",text:"另一轮问答",draftPrompt:"新草稿"}];
+  click(h,"refresh"); await sleep(40); editDoc(m,""); pressTab(m);
+  eq(ghostAt(h),null); eq(m.calls.dispatch.length,0);
+});
+
+test("Wave2 adversarial P1-05 host running confirms a pending send without sequence change", async t=>{
+  const {h,m,state}=await manualHarness(t);
+  m.editorEl.dispatch("keydown",{key:"Enter",target:m.editorEl});
+  state.phase="running"; click(h,"refresh"); await sleep(40);
+  state.phase="idle"; click(h,"refresh"); await sleep(1300); editDoc(m,""); pressTab(m);
+  eq(ghostAt(h),null); eq(m.calls.dispatch.length,0);
+});
+
+// ---- Wave 2 R3: 4 Carbon R2 BLOCK adversarial regressions ----
+test("Wave2 R3 BLOCK-1: L2 maxRounds=2 sends 2 continuous rounds after confirmed pendingL2, stops at round 3, rejects same-seq & sent_unknown", async t => {
+  const VERIFY_TEMPLATE = "请补充运行与本次改动对应的既有验证并贴出真实结果。";
+  let seq = 10, analyzedThrough = 5, sessionRevision = 7, rounds = 0, pendingL2 = null;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 2 } } };
+    if (a.endsWith(":status")) return { ...defaultRpc(a, p), protocolVersion: 3 };
+    if (a.endsWith("thread:state")) {
+      await sleep(5);
+      return {
+        ...candidate(seq), analyzedThrough, protocolVersion: 3, sessionRevision, authGeneration: 4, pendingL2, rounds,
+      };
+    }
+    if (a.endsWith(":analyze")) {
+      analyzedThrough = seq;
+      sessionRevision += 1;
+      const analysis = seq === 10
+        ? { type: "Final", schema_version: 3, verdict: "missing_items", text: "第一轮补结果", refs: [], decision_kind: "fix_gap", suggested_reply: null, execution_intent: "fill_missing_result", primary_action: null }
+        : { type: "Final", schema_version: 3, verdict: "complete", text: "第" + seq + "轮补充验证", refs: [], decision_kind: "verify_risk", suggested_reply: null, execution_intent: "request_existing_verification", primary_action: null };
+      return { ok: true, analysis, revision: 3, sessionRevision, rounds };
+    }
+    if (a.endsWith("session:apply")) {
+      if (p.baseRevision !== sessionRevision) return { ok: false, code: "REVISION_CONFLICT" };
+      if (p.op === "claimL2Attempt") {
+        if (pendingL2 && (pendingL2.state !== "confirmed" || pendingL2.sourceSequence >= seq)) return { ok: false, code: "INVALID_PARAMS" };
+        if (rounds >= 2) return { ok: false, code: "INVALID_PARAMS" };
+        sessionRevision += 1;
+        pendingL2 = { attemptId: p.attemptId, sourceSequence: p.sourceSequence, draftDigest: p.draftDigest, state: "claimed" };
+        return { ok: true, sessionRevision, pendingL2, rounds, modelOverride: null, grill: null };
+      }
+      if (p.op === "reportL2Attempt") {
+        if (!pendingL2 || pendingL2.attemptId !== p.attemptId) return { ok: false, code: "INVALID_PARAMS" };
+        sessionRevision += 1;
+        if (p.state === "confirmed") rounds += 1;
+        pendingL2 = { ...pendingL2, state: p.state };
+        return { ok: true, sessionRevision, pendingL2, rounds, modelOverride: null, grill: null };
+      }
+    }
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button");
+  sendBtn.setAttribute("aria-label", "发送消息");
+  sendBtn.click = () => { clicks.send += 1; m.view.state.doc = makeDoc("", false); };
+  m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h); t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  // Round 1 (seq=10)
+  await sleep(3600);
+  eq(clicks.send, 1, "round 1 must send");
+  eq(rounds, 1); eq(pendingL2.state, "confirmed"); eq(pendingL2.sourceSequence, 10);
+  eq(m.calls.dispatch.at(-1).text, FILL_TEMPLATE);
+  // Same-seq=10 must remain blocked even though pendingL2 is confirmed
+  analyzedThrough = 9; click(h, "refresh"); await sleep(300);
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "same sourceSequence=10 must not schedule");
+  eq(clicks.send, 1);
+  // Round 2 (seq=11) must claim and send despite persisted confirmed pendingL2{sourceSequence:10}
+  seq = 11; analyzedThrough = 10; click(h, "refresh"); await sleep(3600);
+  eq(clicks.send, 2, "round 2 must claim and send after confirmed pendingL2(seq=10)");
+  eq(rounds, 2); eq(pendingL2.state, "confirmed"); eq(pendingL2.sourceSequence, 11);
+  eq(m.calls.dispatch.at(-1).text, VERIFY_TEMPLATE);
+  // Round 3 (seq=12) must stop because rounds === maxRounds (2)
+  seq = 12; analyzedThrough = 11; click(h, "refresh"); await sleep(400);
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "round 3 must stop at maxRounds=2");
+  eq(clicks.send, 2);
+  eq(rpcCalls(h, "session:apply").length, 4, "exact 2 claims + 2 reports across 2 rounds");
+
+  // Also verify same-seq confirmed and sent_unknown both remain 0-send
+  for (const pending of [
+    { attemptId: "a-same", sourceSequence: 10, draftDigest: "0".repeat(64), state: "confirmed" },
+    { attemptId: "a-unk", sourceSequence: 9, draftDigest: "0".repeat(64), state: "sent_unknown" },
+  ]) {
+    const u = await m8AutopilotHarness(v3Execution, { seq: 10, pending, rounds: 1 });
+    t.after(() => { u.h.instance.dispose(); u.m.shell.remove(); });
+    await sleep(250);
+    excludes(bubble(u.h).innerHTML, "后自动发送给主 AI");
+    eq(u.clicks.send, 0);
+    eq(rpcCalls(u.h, "session:apply").length, 0);
+  }
+});
+
+test("Wave2 R3 BLOCK-2: clicking .t3-comp-title-btn in !docked mode with document bubbling keeps bubble open and skips onDismiss", async t => {
+  const h = createHarness(), events = trackDocument(h.document);
+  h.ctx.titleSlot.id = "t3-hub-plugin-title-slot";
+  h.document.body.appendChild(h.ctx.titleSlot);
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h); t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  h.document.getElementById("t3-comp-mascot-host").hidden = false;
+  const titleBtn = h.ctx.titleSlot.querySelector(".t3-comp-title-btn");
+  ok(titleBtn, ".t3-comp-title-btn must be mounted");
+  eq(bubble(h).innerHTML, "", "bubble starts closed");
+  // 1) Real click with bubbling to document (if stopPropagation was not called)
+  let stopped = false;
+  const path = [titleBtn, h.ctx.titleSlot, h.document.body, h.document];
+  const ev1 = { target: titleBtn, composedPath: () => path, stopPropagation() { stopped = true; } };
+  titleBtn.dispatch("click", ev1);
+  if (!stopped) events.fire("click", ev1);
+  await sleep();
+  eq(stopped, true, "mountTitleButton click must stopPropagation");
+  includes(bubble(h).innerHTML, "t3-comp-topbar");
+  // 2) Even if a click event from titleBtn or titleSlot reaches document onOutsideClick directly, it must stay exempt
+  events.fire("click", { target: titleBtn, composedPath: () => path });
+  await sleep();
+  includes(bubble(h).innerHTML, "t3-comp-topbar");
+  events.fire("click", { target: h.ctx.titleSlot, composedPath: () => [h.ctx.titleSlot, h.document.body, h.document] });
+  await sleep();
+  includes(bubble(h).innerHTML, "t3-comp-topbar");
+  // 3) Clicking .t3-comp-title-btn a second time toggles bubble closed (no onDismiss during open/exempt clicks)
+  const dismissedBefore = h.toasts.length;
+  let stopped2 = false;
+  const ev2 = { target: titleBtn, composedPath: () => path, stopPropagation() { stopped2 = true; } };
+  titleBtn.dispatch("click", ev2);
+  if (!stopped2) events.fire("click", ev2);
+  await sleep();
+  eq(stopped2, true);
+  eq(bubble(h).innerHTML, "", "second click on .t3-comp-title-btn toggles bubble closed");
+  eq(h.toasts.length, dismissedBefore);
+
+  // 4) Direct verify: while an autopilot countdown is pending and bubble is floating, outside click on .t3-comp-title-btn does NOT fire onDismiss
+  const u = await m8AutopilotHarness(v3Execution);
+  const eventsU = trackDocument(u.h.document);
+  u.h.ctx.titleSlot.id = "t3-hub-plugin-title-slot";
+  u.h.document.body.appendChild(u.h.ctx.titleSlot);
+  const titleBtnU = u.h.ctx.titleSlot.querySelector(".t3-comp-title-btn");
+  t.after(() => { u.h.instance.dispose(); u.m.shell.remove(); });
+  await sleep(200);
+  includes(bubble(u.h).innerHTML, "后自动发送给主 AI");
+  eventsU.fire("click", { target: titleBtnU, composedPath: () => [titleBtnU, u.h.ctx.titleSlot, u.h.document.body, u.h.document] });
+  await sleep(50);
+  includes(bubble(u.h).innerHTML, "后自动发送给主 AI");
+  excludes(bubble(u.h).innerHTML, "已关闭提示");
+});
+
+test("Wave2 R3 BLOCK-3: non-empty & IME auto director/advisor updates suspended candidate B over A; clear+Tab fills B with 0 RPC", async t => {
+  let seq = 10, analyzedThrough = 5, autoDraft = "旧自动候选A";
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) {
+      return {
+        ...defaultRpc(a, p), protocolVersion: 3, supervising: true,
+        sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 },
+        analyzedThrough, lastMessageAtMs: Date.now() - 30_000,
+      };
+    }
+    if (a.endsWith(":analyze")) {
+      analyzedThrough = seq;
+      return {
+        ok: true, revision: 3, sessionRevision: 8, rounds: 0,
+        analysis: {
+          type: "Final", schema_version: 3, verdict: "complete", text: "进展顺利",
+          refs: [], decision_kind: "propose_next_scope", suggested_reply: autoDraft,
+          execution_intent: null, primary_action: null,
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h); t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await sleep(60);
+  ok(ghostAt(h), "candidate A initially shown");
+  includes(ghostAt(h).textContent, "旧自动候选A");
+  // User starts typing -> A suspends
+  editDoc(m, "正在打字草稿");
+  eq(ghostAt(h), null, "ghost hidden while composer is non-empty");
+  // New auto director candidate B arrives while composer is non-empty
+  seq = 11; autoDraft = "新自动候选B";
+  click(h, "refresh"); await sleep(80);
+  eq(ghostAt(h), null, "must never inject ghost DOM into non-empty composer");
+  const callsBeforeClear = h.calls.length;
+  // User clears composer -> B resurrects (not A) with 0 extra RPC calls
+  editDoc(m, "");
+  eq(h.calls.length, callsBeforeClear, "restoring suspended candidate B must make 0 RPC calls");
+  ok(ghostAt(h), "candidate B must appear after clearing composer");
+  includes(ghostAt(h).textContent, "新自动候选B");
+  excludes(ghostAt(h).textContent, "旧自动候选A");
+  pressTab(m);
+  eq(m.calls.dispatch.at(-1)?.text, "新自动候选B", "Tab must fill latest auto candidate B");
+
+  // Part B: IME composition active while new auto candidate C arrives
+  m.view.state.doc = makeDoc("", false);
+  m.view.composing = true;
+  m.editorEl.dispatch("compositionstart", { target: m.editorEl });
+  eq(ghostAt(h), null, "ghost hidden during IME composition");
+  seq = 12; autoDraft = "IME后自动候选C";
+  click(h, "refresh"); await sleep(80);
+  eq(ghostAt(h), null, "must never inject ghost DOM during IME composition");
+  const callsBeforeImeEnd = h.calls.length;
+  m.view.composing = false;
+  m.editor.state.doc = makeDoc("", false);
+  m.editorEl.dispatch("compositionend", { target: m.editorEl });
+  eq(h.calls.length, callsBeforeImeEnd, "restoring IME suspended candidate C must make 0 RPC calls");
+  ok(ghostAt(h), "candidate C must appear once IME ends with empty composer");
+  includes(ghostAt(h).textContent, "IME后自动候选C");
+  pressTab(m);
+  eq(m.calls.dispatch.at(-1)?.text, "IME后自动候选C", "Tab must fill candidate C after IME");
+});
+
+test("Wave2 R3 BLOCK-4a: memory handoff & drawer refresh never call brief:refresh; use V3 strategy:apply(packHandoff) or brief:get", async t => {
+  const strategy = strategyFixture(BRIEF, 2);
+  const h = await mounted((a, p) => a.includes(":strategy:") ? strategy(a, p) : defaultRpc(a, p));
+  const m = h.mountComposer(); t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "bubble-handoff"); await sleep(60);
+  eq(rpcCalls(h, "brief:refresh").length, 0, "memory handoff must never call retired companion:brief:refresh");
+  const packCalls = rpcCalls(h, "strategy:apply").filter(p => p.op === "packHandoff");
+  ok(packCalls.length >= 1, "memory handoff must call companion:strategy:apply(packHandoff)");
+  eq(packCalls.at(-1).baseRevision, 2);
+  deep(plain(packCalls.at(-1).ids), ["rule-1", "rule-2"]);
+  eq(m.calls.dispatch.at(-1)?.text, "千万别动老数据\n报表页要清爽");
+
+  click(h, "brief-refresh"); await sleep(60);
+  eq(rpcCalls(h, "brief:refresh").length, 0, "drawer brief-refresh must never call retired companion:brief:refresh");
+  ok(rpcCalls(h, "strategy:apply").filter(p => p.op === "packHandoff").length >= 2);
+  click(h, "brief-copy"); await sleep();
+  eq(h.copied.at(-1), "千万别动老数据\n报表页要清爽");
+
+  // Fallback when strategyCard is empty: read-only brief:get, still 0 brief:refresh
+  const hEmpty = await mounted();
+  const mEmpty = hEmpty.mountComposer(); t.after(() => { hEmpty.instance.dispose(); mEmpty.shell.remove(); });
+  openBubble(hEmpty); await sleep();
+  syntheticAction(hEmpty, "bubble-handoff"); await sleep(60);
+  eq(rpcCalls(hEmpty, "brief:refresh").length, 0, "empty strategy fallback must never call brief:refresh");
+  ok(rpcCalls(hEmpty, "brief:get").length >= 1, "empty strategy fallback reads companion:brief:get");
+  eq(mEmpty.calls.dispatch.at(-1)?.text, BRIEF_MARKDOWN);
+});
+
+test("Wave2 R3 BLOCK-4b: contract-fixtures returns PROTOCOL_RETIRED for retired brief actions and real packHandoff payload", () => {
+  for (const retired of ["companion:brief:refresh", "companion:brief:setMode", "companion:brief:promote", "companion:brief:dismiss"]) {
+    deep(defaultRpc(retired, {}), { ok: false, code: "PROTOCOL_RETIRED" }, retired + " must return PROTOCOL_RETIRED");
+  }
+  eq(defaultRpc("companion:brief:get", {}).ok, true);
+  const packed = defaultRpc("companion:strategy:apply", { op: "packHandoff", baseRevision: 2, ids: ["rule-1", "rule-2"] });
+  eq(packed.ok, true);
+  eq(packed.revision, 2);
+  ok(typeof packed.handoffPackage === "string" && packed.handoffPackage.length > 0, "packHandoff must return handoffPackage");
+  eq(defaultRpc("companion:strategy:apply", { op: "packHandoff", baseRevision: 2, ids: [] }).ok, false);
+});
+
+// Wave 2 R4. Bundle the real factories in memory so races can be paused at the RPC
+// boundary without publishing additional hooks on the production window.
+const { createSessionRpc } = require("../hud-ui/src/companion/contract-fixtures.ts");
+let r4Factories;
+async function r4Session({ legacy = false, intercept } = {}) {
+  if (!r4Factories) {
+    const uiRequire = require("node:module").createRequire(path.join(REPO, "hud-ui/package.json"));
+    const { outputFiles } = uiRequire("esbuild").buildSync({
+      stdin: { resolveDir: path.join(REPO, "hud-ui/src/companion"), contents: `
+        export { createCompanionClient } from "./companion-client";
+        export { createSupervisionControls } from "./plugin-lifecycle";
+        export { createL2Permit } from "./l2-permit";
+      ` }, bundle: true, write: false, format: "iife", globalName: "factories", loader: { ".png": "empty", ".webp": "empty" },
+    });
+    r4Factories = vm.runInNewContext(outputFiles[0].text + "\nfactories", { crypto: require("node:crypto").webcrypto, TextEncoder });
+  }
+  const rpc = createSessionRpc({ legacy }), failures = [], noop = () => {};
+  const h = createHarness({ rpcHandler: (a, p) => intercept?.(a, p, rpc) ?? rpc(a, p) });
+  const hooks = { isDisposed: () => false, fail: e => failures.push(e.code), syncScope: noop,
+    syncMascot: noop, renderPanes: noop, renderAll: noop, readRemoteProjection: () => null };
+  const client = r4Factories.createCompanionClient(h.ctx, hooks);
+  await Promise.all([client.loadModelsAndStatus(), client.loadSettings(), client.loadThread()]);
+  const controls = r4Factories.createSupervisionControls({
+    ...hooks, client, ctx: h.ctx, refs: {}, manualStoppedThreads: new Set(),
+    stableThreadKey: () => "t1", scopeEventKey: () => "t1", maybeRunSupervision: noop,
+    armAutopilot: noop, disarmAutopilot: noop, getAutopilot: () => null, getFlow: () => null,
+  });
+  const permit = r4Factories.createL2Permit(client, () => true), state = client.state;
+  state.settings.supervision.l2AutoSendExperimental = true;
+  state.lastFinal = v3Execution;
+  const snapshot = () => [state.threadState.sessionRevision, state.threadState.authGeneration, state.threadState.supervising];
+  const input = () => ({ schemaVersion: 3, sourceSequence: 5, executionIntent: v3Execution.execution_intent,
+    authGeneration: state.threadState.authGeneration, supervising: true, l2AutoSendExperimental: true,
+    verdict: "missing_items", rounds: 0, maxRounds: 2, protocolVersion: 3, draft: FILL_TEMPLATE });
+  return { client, controls, permit, input, snapshot, h, failures, rpc };
+}
+
+test("Wave2 R4 T1 manual start advances model CAS to 4", async () => {
+  const { client, controls, h, snapshot } = await r4Session();
+  await controls.toggleSupervise(true);
+  await client.setSessionModelOverride("muse-ember-1.0");
+  deep(rpcCalls(h, "session:apply").map(p => [p.op, p.baseRevision]), [["setModelOverride", 4]]);
+  deep(snapshot(), [5, 1, true]);
+  await controls.toggleSupervise(false);
+  deep(snapshot(), [6, 2, false]);
+});
+
+test("Wave2 R4 T2 auto start invalidates old candidate, fresh claim uses authorization 1", async () => {
+  const { controls, permit, input, h } = await r4Session();
+  const stale = input();
+  await controls.maybeAutoSupervise();
+  const m = h.mountComposer();
+  const ctrl = h.hooks.createAutopilotController({ document: h.document, permit });
+  const rejected = ctrl.evaluateAndSchedule(stale);
+  eq(rejected.scheduled, false); eq(rejected.pausedReason, null); eq(ctrl.isHardStopped(), false);
+  await assert.rejects(permit.claim(stale, () => true), /stale_candidate/);
+  eq(rpcCalls(h, "session:apply").length, 0);
+  const attempt = await permit.claim(input(), () => true);
+  await permit.report(attempt, true);
+  const [claim, report] = rpcCalls(h, "session:apply");
+  deep([claim.op, claim.authGeneration, claim.baseRevision], ["claimL2Attempt", 1, 4]);
+  deep([report.op, report.baseRevision], ["reportL2Attempt", 5]);
+  ctrl.dispose();
+
+  let tick;
+  const revoked = h.hooks.createAutopilotController({
+    document: h.document, countdownSecs: 0, later: fn => { tick = fn; return 1; },
+    permit: { ...unitPermit, claim: async () => { throw Object.assign(new Error("revoked"), { code: "INVALID_PARAMS" }); } },
+  });
+  eq(revoked.evaluateAndSchedule(input()).scheduled, true); tick(); await flushRpc();
+  eq(revoked.isPending(), false); eq(revoked.isHardStopped(), false); eq(revoked.getState().pausedReason, null);
+  eq(m.calls.dispatch.length, 0); revoked.dispose();
+});
+
+test("Wave2 R4 T3 config rearm after daemon restart refreshes both counters independently of save success", async () => {
+  let rejectStart = false;
+  const { client, controls, rpc, snapshot, failures } = await r4Session({
+    intercept: a => rejectStart && a.endsWith("supervise:start") ? { ok: false, code: "COMPANION_UNAVAILABLE" } : undefined,
+  });
+  await controls.maybeAutoSupervise(); rpc.restart();
+  const saved = await client.saveSettings({ livelyMotion: false });
+  deep(snapshot(), [5, 2, true]); eq(saved, true);
+  rejectStart = true;
+  eq(await client.saveSettings({ livelyMotion: true }), true);
+  deep(snapshot(), [5, 2, false]); deep(failures, ["COMPANION_UNAVAILABLE"]);
+});
+
+test("Wave2 R4 T4 delayed thread snapshot cannot roll back supervision or session metadata", async () => {
+  const gate = deferred();
+  let delay = false;
+  const { client, controls, snapshot } = await r4Session({ intercept(a, p, rpc) {
+    if (delay && a.endsWith("thread:state")) { const old = rpc(a, p); return gate.promise.then(() => old); }
+  } });
+  delay = true;
+  const read = client.loadThread();
+  await controls.toggleSupervise(true);
+  gate.resolve(); await read;
+  deep(snapshot(), [4, 1, true]); eq(client.state.sessionMeta.sessionRevision, 4);
+});
+
+test("Wave2 R4 T5 model queues behind in-flight start, grill keeps its original CAS", async t => {
+  const gate = deferred();
+  const { client, controls, h } = await r4Session({ intercept(a, p, rpc) {
+    if (a.endsWith("supervise:start")) return gate.promise.then(() => rpc(a, p));
+  } });
+  const start = controls.toggleSupervise(true); await flushRpc();
+  const model = client.setSessionModelOverride("muse-ember-1.0");
+  const grill = client.applyGrill("start").catch(e => e.code);
+  await flushRpc();
+  const early = rpcCalls(h, "session:apply").length + rpcCalls(h, "grill:apply").length;
+  gate.resolve(); await Promise.all([start, model]);
+  eq(early, 0); eq(rpcCalls(h, "session:apply")[0].baseRevision, 4);
+  eq(await grill, "REVISION_CONFLICT"); eq(rpcCalls(h, "grill:apply")[0].baseRevision, 3);
+
+  const held = deferred(); let block = false;
+  const { h: ui } = await r4Settings(t, { intercept(a, p, rpc) {
+    if (block && a.endsWith("supervise:start")) return held.promise.then(() => rpc(a, p));
+  } });
+  block = true;
+  click(ui, "supervise-start"); await flushRpc();
+  const target = bubble(ui).querySelector('[data-bubble-setting="modelOverride"]');
+  target.value = "muse-ember-1.0"; bubble(ui).dispatch("change", { target }); await flushRpc();
+  eq(rpcCalls(ui, "session:apply").length, 0);
+  held.resolve(); await flushRpc();
+  deep(rpcCalls(ui, "session:apply").map(p => [p.op, p.baseRevision]), [["setModelOverride", 6]]);
+});
+
+test("Wave2 R4 T6 legacy supervise blocks claims without RPC until next thread load", async () => {
+  const { client, controls, permit, input, h, snapshot } = await r4Session({ legacy: true });
+  const mark = h.calls.length;
+  await controls.toggleSupervise(true);
+  eq(permit.valid(input()), false);
+  await assert.rejects(permit.claim(input(), () => true), /stale_candidate/);
+  deep(h.calls.slice(mark).map(c => c.action), ["companion:supervise:start"]);
+  deep(snapshot(), [3, -1, true]);
+  await client.loadThread();
+  deep(snapshot(), [4, 1, true]); eq(permit.valid(input()), true);
+});
+
+async function r4Settings(t, { context, muted, started, intercept } = {}) {
+  const rpc = createSessionRpc();
+  if (started) rpc("companion:supervise:start");
+  const h = createHarness({ context, rpcHandler: (a, p) => {
+    if (muted && a.endsWith("thread:state")) return { ...rpc(a, p), muted: true };
+    return intercept?.(a, p, rpc) ?? rpc(a, p);
+  } });
+  if (context?.remote) h.hooks.readRemoteProjection = () => fakeRemotePayload();
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  if (!started && !context?.remote && !muted) { click(h, "supervise-stop"); await flushRpc(); }
+  if (!bubble(h).innerHTML) openBubble(h);
+  const el = pane(h, true), checkbox = () => el.querySelector('[name="companionL2Experimental"]');
+  const set = checked => {
+    const target = checkbox(); ok(target); target.focus(); target.checked = checked;
+    eq(h.actions.change({ target }), true);
+  };
+  const mark = h.calls.length;
+  const writes = () => h.calls.slice(mark).filter(c => /:(config:set|supervise:start)$/.test(c.action)).map(c => c.action);
+  return { h, set, checkbox, writes };
+}
+test("Wave2 R4 T7 local settings checkbox commits before starting supervision and shows L2 bar immediately", async t => {
+  const { h, set, checkbox, writes } = await r4Settings(t);
+  set(true); await flushRpc();
+  deep(writes(), ["companion:config:set", "companion:supervise:start"]);
+  eq(checkbox().checked, true); includes(bubble(h).innerHTML, "t3-comp-l2-bar", "立即暂停");
+});
+
+test("Wave2 R4 T8 unchecking cancels countdown before save, remains disarmed on save failure", async t => {
+  const gate = deferred(); t.after(() => gate.resolve());
+  let activeAtSave;
+  const { h, set, checkbox } = await r4Settings(t, { started: true, intercept(a, p, rpc) {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { ...SETTINGS.supervision, l2AutoSendExperimental: true } } };
+    if (a.endsWith("thread:state")) return { ...rpc(a, p), ...candidate(10) };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, sessionRevision: 5 };
+    if (a.endsWith("config:set")) {
+      activeAtSave = bubble(h).innerHTML.includes("后自动发送给主 AI");
+      return gate.promise.then(() => ({ ok: false, code: "COMPANION_UNAVAILABLE" }));
+    }
+  } });
+  includes(bubble(h).innerHTML, "后自动发送给主 AI"); eq(checkbox().checked, true);
+  set(false); excludes(bubble(h).innerHTML, "后自动发送给主 AI", "t3-comp-l2-bar");
+  await flushRpc(); eq(activeAtSave, false); eq(rpcCalls(h, "config:set")[0].config.supervision.l2AutoSendExperimental, false);
+  gate.resolve(); await flushRpc();
+  excludes(bubble(h).innerHTML, "t3-comp-l2-bar"); eq(checkbox().checked, false);
+  eq(rpcCalls(h, "session:apply").length, 0);
+});
+
+test("Wave2 R4 T9 failed enable resets focused checkbox without arming or starting", async t => {
+  const { h, set, checkbox, writes } = await r4Settings(t, {
+    intercept: a => a.endsWith("config:set") ? { ok: false, code: "COMPANION_UNAVAILABLE" } : undefined,
+  });
+  set(true); await flushRpc();
+  deep(writes(), ["companion:config:set"]); eq(checkbox().checked, false);
+  excludes(bubble(h).innerHTML, "t3-comp-l2-bar");
+  syntheticAction(h, "mode-assist"); await flushRpc();
+  deep(writes(), ["companion:config:set", "companion:config:set"]);
+
+  let fail = false;
+  const start = await r4Settings(t, { intercept: a => fail && a.endsWith("supervise:start") ? { ok: false, code: "COMPANION_UNAVAILABLE" } : undefined });
+  fail = true; start.set(true); await flushRpc();
+  deep(start.writes(), ["companion:config:set", "companion:supervise:start"]);
+  eq(start.checkbox().checked, false); excludes(bubble(start.h).innerHTML, "t3-comp-l2-bar");
+  const legacy = await r4Settings(t, { intercept: (a, p, rpc) => a.endsWith("thread:state") ? { ...rpc(a, p), protocolVersion: 2 } : undefined });
+  legacy.set(true); await flushRpc();
+  deep(legacy.writes(), []); eq(legacy.checkbox().checked, false); ok(legacy.h.toasts.length);
+});
+
+for (const [number, opts] of [[10, { context: remote }], [11, { muted: true }]]) {
+  test("Wave2 R4 T" + number + " rejects " + (opts.muted ? "muted" : "remote") + " enable without either write", async t => {
+    const { h, set, writes, checkbox } = await r4Settings(t, opts);
+    set(true); await flushRpc();
+    deep(writes(), []); eq(checkbox().checked, false); ok(h.toasts.length);
+    excludes(bubble(h).innerHTML, "t3-comp-l2-bar");
+  });
+}
+
+test("Wave2 R4 T12 switching threads during save cannot arm the destination", async t => {
+  const gate = deferred(); t.after(() => gate.resolve());
+  const { h, set, checkbox } = await r4Settings(t, { intercept(a, p, rpc) {
+    if (a.endsWith("config:set")) return gate.promise.then(() => rpc(a, p));
+  } });
+  set(true); await flushRpc(); eq(rpcCalls(h, "config:set").length, 1);
+  local(h, "t2"); await flushRpc();
+  const before = rpcCalls(h, "supervise:start").length;
+  gate.resolve(); await flushRpc(); openBubble(h);
+  eq(rpcCalls(h, "supervise:start").length, before);
+  eq(checkbox().checked, false); excludes(bubble(h).innerHTML, "t3-comp-l2-bar");
+
+  // Also switch before the queued enable gets its turn in the global config FIFO.
+  const first = deferred(); t.after(() => first.resolve());
+  const queued = await r4Settings(t, { intercept(a, p, rpc) {
+    if (a.endsWith("config:set") && "livelyMotion" in p.config) return first.promise.then(() => rpc(a, p));
+  } });
+  change(queued.h, "Lively", "", false); queued.set(true); await flushRpc();
+  local(queued.h, "t2"); await flushRpc();
+  const starts = rpcCalls(queued.h, "supervise:start").length;
+  first.resolve(); await flushRpc();
+  eq(rpcCalls(queued.h, "config:set").length, 2);
+  eq(rpcCalls(queued.h, "supervise:start").length, starts, "queued save must not rearm the destination");
+  eq(queued.checkbox().checked, false);
+});
+
+test("Wave2 R4 T13 rapid on/off never rearms on late enable, last persisted intent is false", async t => {
+  const enable = deferred(), disable = deferred(), saved = [];
+  t.after(() => { enable.resolve(); disable.resolve(); });
+  const { h, set, checkbox } = await r4Settings(t, { started: true, intercept(a, p, rpc) {
+    if (a.endsWith("config:set")) {
+      const value = p.config.supervision.l2AutoSendExperimental;
+      return (value ? enable : disable).promise.then(() => { saved.push(value); return rpc(a, p); });
+    }
+  } });
+  set(true); set(false); await flushRpc(); eq(rpcCalls(h, "config:set").length, 1);
+  enable.resolve(); await flushRpc(); deep(saved, [true]); eq(rpcCalls(h, "config:set").length, 2);
+  excludes(bubble(h).innerHTML, "t3-comp-l2-bar");
+  disable.resolve(); await flushRpc(); deep(saved, [true, false]);
+  eq(checkbox().checked, false); excludes(bubble(h).innerHTML, "t3-comp-l2-bar");
+});
+
+// ---- Wave 2 R4-patch: late old thread:state must not roll back newer session meta ----
+test("Wave2 R4-patch: late old thread:state must not roll back newer pendingL2 a2 to a1 and must not misreport sent_unknown", async () => {
+  const gate = deferred();
+  let mode = "live", a1Pending = null;
+  const { client, controls, permit, input, h } = await r4Session({ intercept(a, p, rpc) {
+    if (mode === "old" && a.endsWith("thread:state")) {
+      const live = rpc(a, p);
+      const old = { ...live, sessionRevision: 6, authGeneration: 1, pendingL2: a1Pending, sync: { ...live.sync, sequence: 5 } };
+      return gate.promise.then(() => old);
+    }
+  } });
+  const state = client.state;
+  await controls.toggleSupervise(true);
+  // Round 1: claim + confirm a1 (sourceSequence 5).
+  const round1 = await permit.claim(input(), () => true);
+  const a1 = round1.attemptId;
+  await permit.report(round1, true);
+  a1Pending = { ...state.threadState.pendingL2 };
+  eq(a1Pending.attemptId, a1); eq(a1Pending.state, "confirmed"); eq(a1Pending.sourceSequence, 5);
+  eq(state.sessionMeta.sessionRevision, 6);
+  // Round 2: claim a2 on the next sequence; this advances sessionRevision to 7.
+  state.threadState = { ...state.threadState, sync: { ...state.threadState.sync, sequence: 6 } };
+  const input2 = { ...input(), sourceSequence: 6 };
+  const round2 = await permit.claim(input2, () => true);
+  const a2 = round2.attemptId;
+  eq(state.threadState.pendingL2.attemptId, a2); eq(state.threadState.pendingL2.state, "claimed");
+  eq(state.sessionMeta.sessionRevision, 7);
+  // A delayed old thread:state (sessionRevision 6, pendingL2 still a1) now arrives.
+  mode = "old";
+  const read = client.loadThread();
+  await flushRpc(); await flushRpc();
+  gate.resolve(); await read;
+  eq(state.threadState.sessionRevision, 7);
+  eq(state.threadState.pendingL2.attemptId, a2, "late old thread:state must not overwrite newer pendingL2 a2 with a1");
+  eq(state.threadState.pendingL2.state, "claimed");
+  // Round 2 is not mis-killed: it still reports confirmed, never sent_unknown.
+  await permit.report(round2, true);
+  eq(state.threadState.pendingL2.attemptId, a2); eq(state.threadState.pendingL2.state, "confirmed");
+  eq(rpcCalls(h, "session:apply").filter(p => p.op === "reportL2Attempt" && p.state === "sent_unknown").length, 0);
+  eq(rpcCalls(h, "session:apply").filter(p => p.op === "reportL2Attempt").at(-1).state, "confirmed");
+});
+
+test("Wave2 R4-patch: late old thread:state must not clear authGeneration -1 fail-closed until a fresh snapshot arrives", async () => {
+  const gate = deferred();
+  let mode = "live";
+  const { client, controls, permit, input, h, snapshot } = await r4Session({ legacy: true, intercept(a, p, rpc) {
+    if (a.endsWith(":analyze")) return { ...rpc(a, p), sessionRevision: 4 };
+    if (a.endsWith(":rewrite")) return { ...rpc(a, p), sessionRevision: 5 };
+    if (a.endsWith("thread:state") && mode === "old") {
+      const live = rpc(a, p);
+      const old = { ...live, sessionRevision: 3, authGeneration: 0, pendingL2: null };
+      return gate.promise.then(() => old);
+    }
+    if (a.endsWith("thread:state") && mode === "fresh") return { ...rpc(a, p), sessionRevision: 5, authGeneration: 1 };
+  } });
+  const state = client.state;
+  await controls.toggleSupervise(true);
+  deep(snapshot(), [3, -1, true]);
+  eq(permit.valid(input()), false);
+  // analyze/rewrite advance sessionRevision but must keep the -1 fail-closed auth.
+  await client.callRpc("companion:analyze", { text: "advance" });
+  deep(snapshot(), [4, -1, true]);
+  await client.callRpc("companion:rewrite", { text: "advance" });
+  deep(snapshot(), [5, -1, true]);
+  eq(state.sessionMeta.sessionRevision, 5);
+  // Delayed old thread:state (sessionRevision 3 < 5, authGeneration 0) must not clear -1.
+  mode = "old";
+  const read = client.loadThread();
+  await flushRpc(); await flushRpc();
+  gate.resolve(); await read;
+  eq(state.threadState.authGeneration, -1, "late old thread:state must not clear authGeneration -1");
+  deep(snapshot(), [5, -1, true]);
+  eq(permit.valid(input()), false);
+  await assert.rejects(permit.claim(input(), () => true), /stale_candidate/);
+  eq(rpcCalls(h, "session:apply").length, 0, "fail-closed claim must issue 0 session:apply RPCs");
+  // Only a fresh snapshot (sessionRevision >= sessionMeta) clears -1.
+  mode = "fresh";
+  await client.loadThread();
+  deep(snapshot(), [5, 1, true]);
+  eq(permit.valid(input()), true);
 });

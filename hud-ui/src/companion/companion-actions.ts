@@ -6,10 +6,11 @@ import {
   companionErrorCode,
   narrowProbeResult,
   narrowRedactionOutcome,
+  narrowStrategyCard,
   type CompanionSettings,
 } from "./types";
 import type { CompanionClient, CompanionViewState, SettingsUpdate } from "./companion-client";
-import type { AutopilotController } from "./autopilot";
+import { applyStrategyRule, claimRule, isLiveTarget } from "./steward-actions";
 import { clampAdvisorInt, narrowAdvisorAdvice, narrowBackend, narrowProjectBrief, type CompanionAdvisorLimitKey, type CompanionAdvisorSettings } from "./handoff-types";
 
 export interface CompanionActionsDeps {
@@ -22,8 +23,8 @@ export interface CompanionActionsDeps {
   readonly runRewrite: (text: string) => Promise<void>;
   readonly runAdvisor?: (opts: { readonly automatic: boolean; readonly trigger?: string; readonly question?: string }) => Promise<void>;
   readonly toggleMute: () => Promise<void>;
-  readonly toggleSupervise?: (next: boolean) => Promise<void>;
-  readonly autopilot?: AutopilotController | null;
+  readonly toggleSupervise: (next: boolean) => Promise<void>;
+  readonly setAutopilot: (on: boolean) => Promise<boolean>;
   readonly fail: (error: unknown) => void;
   readonly renderPanes: (explicit?: boolean) => void;
   readonly syncMascot: () => void;
@@ -36,6 +37,55 @@ function inputValue(target: HTMLElement): string {
   return typeof v === "string" ? v : "";
 }
 
+export async function packHandoffBrief(
+  client: CompanionClient,
+  opts: { readonly alive?: () => boolean } = {},
+): Promise<string> {
+  const { state } = client, atEpoch = client.epoch();
+  const isAlive = (): boolean => atEpoch === client.epoch() && opts.alive?.() !== false;
+  const fallbackBriefGet = async (): Promise<string> => {
+    const built = client.scopeNow();
+    if (!built.ok || built.remote) return "";
+    const atSeq = client.briefWriteSeq();
+    const res = await client.callRpc("companion:brief:get", {}, { op: "brief-get" });
+    if (!isAlive()) return "";
+    const markdown = typeof res["markdown"] === "string" ? res["markdown"] : "";
+    if (atSeq === client.briefWriteSeq()) { state.brief = narrowProjectBrief(res["brief"]); state.briefMarkdown = markdown; }
+    return markdown;
+  };
+  if (client.isProtocolV3()) {
+    const fetchCard = async () => {
+      const res = await client.callRpc("companion:strategy:get", {}, { op: "strategy-get" });
+      if (!isAlive()) return null;
+      const card = narrowStrategyCard(res);
+      state.strategyCard = card;
+      if (state.threadState) state.threadState = { ...state.threadState, strategySummary: { ...state.threadState.strategySummary, mode: card.mode, revision: card.revision, count: card.items.length } };
+      return card;
+    };
+    let card = await fetchCard();
+    if (!isAlive()) return "";
+    if (card && card.items.length > 0) {
+      const sendPack = (c: NonNullable<typeof card>) =>
+        client.callRpc("companion:strategy:apply", { baseRevision: c.revision, op: "packHandoff", ids: c.items.map((i) => i.id) }, { op: "pack-handoff" });
+      let req = sendPack(card), atSeq = client.briefWriteSeq(), res: Record<string, unknown>;
+      try {
+        res = await req;
+      } catch (err) {
+        if (companionErrorCode(err) !== "REVISION_CONFLICT" || !isAlive()) throw err;
+        card = await fetchCard();
+        if (!isAlive()) return "";
+        if (!card || card.items.length === 0) return fallbackBriefGet();
+        req = sendPack(card); atSeq = client.briefWriteSeq(); res = await req;
+      }
+      if (!isAlive()) return "";
+      const pkg = typeof res["handoffPackage"] === "string" ? res["handoffPackage"] : "";
+      if (atSeq === client.briefWriteSeq() && pkg) state.briefMarkdown = pkg;
+      return pkg;
+    }
+  }
+  return fallbackBriefGet();
+}
+
 export function createCompanionActions(deps: CompanionActionsDeps): CompanionActions {
   const { ctx, state, client } = deps;
   const tr = ctx.tr;
@@ -44,7 +94,7 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
   const withBusy = async (op: string, work: () => Promise<void>): Promise<void> => {
     const epoch = client.epoch();
     state.busyOp = op;
-    deps.syncMascot();
+    deps.syncMascot(); deps.renderPanes();
     try {
       await work();
     } catch (e) {
@@ -77,8 +127,20 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     });
   };
 
+  const editStrategy = (change: Parameters<typeof applyStrategyRule>[2]): void => {
+    const target = client.loadedScope();
+    if (!target || !isLiveTarget(client, target)) { void client.loadThread(); return; }
+    void withBusy("strategy", () => applyStrategyRule(client, target, change));
+  };
   const click: Record<string, (target: HTMLElement, id: string | undefined, event: Event) => void> = {
-    "companion-brief-refresh": () => { briefCall("brief-refresh", "companion:brief:refresh", {}); },
+    "companion-brief-refresh": () => {
+      if (state.busyOp === "brief-refresh") return;
+      void withBusy("brief-refresh", async () => {
+        const atEpoch = client.epoch();
+        await packHandoffBrief(client, { alive: () => atEpoch === client.epoch() && !ctx.isDisposed() });
+        if (atEpoch === client.epoch() && !ctx.isDisposed()) deps.renderPanes();
+      });
+    },
     "companion-brief-copy": () => {
       if (!state.briefMarkdown) return;
       void ctx.copyText(state.briefMarkdown).then(() => ctx.toast(tr("交接单已复制，去新对话粘贴即可。", "Handoff brief copied — paste it into a new chat."))).catch(() => undefined);
@@ -87,17 +149,18 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
       const text = state.briefRuleText.trim();
       if (!text) return;
       state.briefRuleText = "";
-      briefCall("brief-promote", "companion:brief:promote", { text });
+      editStrategy({ op: "add", item: { kind: "redline", text } });
     },
     "companion-brief-promote-claim": (target, id) => {
       const claimId = id || target.dataset?.id || "";
       if (!claimId) return;
-      briefCall("brief-promote", "companion:brief:promote", { claimId });
+      const claim = state.claims.find(c => c.id === claimId);
+      if (claim) editStrategy({ op: "add", item: claimRule(claim) });
     },
     "companion-brief-dismiss": (target, id) => {
       const itemId = id || target.dataset?.id || "";
       if (!itemId) return;
-      briefCall("brief-dismiss", "companion:brief:dismiss", { id: itemId });
+      editStrategy({ op: "remove", id: itemId });
     },
     "companion-advisor-run": () => {
       if (deps.runAdvisor) void deps.runAdvisor({ automatic: false });
@@ -112,25 +175,11 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     "companion-translate-question": () => { void deps.runAnalyze("translate_question", state.lastFinal?.text || undefined); },
     "companion-rewrite-submit": () => { void deps.runRewrite(state.rewriteText); },
     "companion-fill-draft": () => {
-      const draft = state.lastFinal?.primary_action?.draft_prompt ?? null;
+      const draft = state.lastFinal?.suggested_reply ?? state.lastFinal?.primary_action?.draft_prompt ?? null;
       if (draft) void deps.fillDraft(draft);
     },
-    "companion-supervise-start": () => {
-      if (deps.toggleSupervise) { void deps.toggleSupervise(true); return; }
-      void withBusy("supervise", async () => {
-        await callRpc("companion:supervise:start", {}, { op: "supervise" });
-        if (state.threadState) state.threadState = { ...state.threadState, supervising: true };
-        deps.renderPanes();
-      });
-    },
-    "companion-supervise-stop": () => {
-      if (deps.toggleSupervise) { void deps.toggleSupervise(false); return; }
-      void withBusy("supervise", async () => {
-        await callRpc("companion:supervise:stop", {}, { op: "supervise" });
-        if (state.threadState) state.threadState = { ...state.threadState, supervising: false };
-        deps.renderPanes();
-      });
-    },
+    "companion-supervise-start": () => { void deps.toggleSupervise(true); },
+    "companion-supervise-stop": () => { void deps.toggleSupervise(false); },
     "companion-mute-toggle": () => { void deps.toggleMute(); },
     "companion-ledger-confirm": (target, id) => {
       const claimId = id || target.dataset?.id || "";
@@ -288,8 +337,7 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     } else if (name === "companionMaxRounds") {
       save({ supervision: { maxRounds: clampMaxRounds(Number(value)) } });
     } else if (name === "companionL2Experimental") {
-      if (checked) deps.autopilot?.clearHardStop();
-      save({ supervision: { l2AutoSendExperimental: checked } });
+      void deps.setAutopilot(checked);
     } else if (name === "companionAdvisorEnabled") {
       save({ advisor: { enabled: checked } });
     } else if (name === "companionAdvisorAuto") {

@@ -1,5 +1,7 @@
-// Pure bubble helpers: fill-block labels, error mapping, micro-pill derivation.
+// Pure chat-view markup & bubble helper functions. Every dynamic string
+// passes through helpers.esc; buttons never contain nested tags.
 
+import type { BubbleEscHelpers, BubbleViewModel } from "./bubble-render";
 import type { FillBlockReason } from "./tiptap-fill";
 import type { CompanionFinal } from "./types";
 import type { CompanionViewState } from "./companion-client";
@@ -70,16 +72,6 @@ export function settingOf(target: HTMLElement): string {
   return target.dataset?.["bubbleSetting"] ?? target.getAttribute?.("data-bubble-setting") ?? "";
 }
 
-export const EFFORT_OPTIONS: readonly (readonly [string, string])[] = [
-  ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"],
-];
-
-export const STARTER_PILLS: readonly (readonly [string, string])[] = [
-  ["starter-progress", "✦ 团队现在忙到哪一步了？有没有跑偏"],
-  ["starter-check", "☰ 帮我核对一下：刚才有没有漏掉什么"],
-  ["starter-next", "↺ 盘点项目进度，给我下一步建议"],
-];
-
 export function starterAskText(action: string, tr: (zh: string, en: string) => string): string | null {
   switch (action) {
     case "starter-progress":
@@ -100,9 +92,68 @@ export function advisorGate(state: CompanionViewState, local: boolean, tr: (zh: 
   if (state.advisorStatus && !state.advisorStatus.available) return { disabled: true, text: tr("外援程序未就绪。", "Advisor program unavailable.") };
   return { disabled: false, text: null };
 }
-export function advisorCounts(state: CompanionViewState): string | null {
-  const hint = state.threadState?.advisorHint;
-  const adv = state.settings?.advisor;
-  if (!hint || !adv) return null;
-  return `本会话 ${hint.threadTurns}/${adv.turnsHygieneThreshold} 轮 · 项目 ${hint.projectTurns}/${adv.projectTurnsThreshold} 轮 · 已用 ${hint.autoRunsUsed}/${hint.maxAutoPerThread || adv.maxAutoPerThread} 次`;
+
+export function optionsHtml(
+  pairs: readonly (readonly [string, string])[] | undefined,
+  current: string | undefined,
+  esc: BubbleEscHelpers["esc"],
+): string {
+  return (pairs ?? []).map(([v, label]) => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(label)}</option>`).join("");
+}
+
+export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+  const { tr, esc } = helpers;
+  const busyDisabled = Boolean(vm.loadingText || vm.busy) ? " disabled" : "";
+  const modeLabel = vm.strategyMode === "active"
+    ? tr("🚀 积极", "🚀 Active")
+    : tr("🛡️ 稳定", "🛡️ Stable");
+  return `<div class="t3-comp-topbar">` +
+    `<button type="button" class="t3-comp-topbar-tab${!vm.memoryBookOpen ? " is-active" : ""}" data-bubble-action="view-chat">${esc(tr("对话", "Chat"))}</button>` +
+    `<button type="button" class="t3-comp-topbar-tab${vm.memoryBookOpen ? " is-active" : ""}${vm.memoryAttention ? " is-attention" : ""}" data-bubble-action="view-steward">${esc(tr("记忆", "Memory"))}</button>` +
+    `<button type="button" class="t3-comp-mode-capsule" data-bubble-action="strategy-mode-toggle"${busyDisabled}>${esc(modeLabel)}</button>` +
+    `<span class="t3-comp-topbar-spacer"></span>` +
+    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="toggle-dock" aria-label="${esc(tr("浮窗/通栏切换", "Toggle floating/docked"))}">◫</button>` +
+    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="open-settings" aria-label="${esc(tr("设置", "Settings"))}">⚙</button>` +
+    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="close" aria-label="${esc(tr("关闭", "Close"))}">×</button>` +
+    `</div>`;
+}
+
+export function renderL2PauseBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+  if (vm.autopilotEnabled !== true) return "";
+  const { tr, esc } = helpers;
+  const round = vm.autopilotRound ?? 1;
+  const maxRounds = vm.autopilotMaxRounds ?? vm.maxRounds ?? 5;
+  const statusText = (vm.autopilotSecs ?? 0) > 0
+    ? tr(
+        `⚡ ${vm.autopilotSecs}s 后自动发送给主 AI（第 ${round}/${maxRounds} 轮）`,
+        `⚡ Auto-sending in ${vm.autopilotSecs}s (round ${round}/${maxRounds})`,
+      )
+    : tr("L2 自动托管中", "L2 autopilot on");
+  return `<div class="t3-comp-l2-bar" role="status"><span>${esc(statusText)}</span>` +
+    `<button type="button" class="t3-comp-l2-stop" data-bubble-action="autopilot-stop">${esc(tr("立即暂停", "Pause now"))}</button></div>`;
+}
+
+export function renderQuickChips(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+  const { tr, esc } = helpers;
+  const busyDisabled = Boolean(vm.loadingText || vm.busy) ? " disabled" : "";
+  const chips: readonly (readonly [string, string])[] = [
+    ["starter-progress", tr("问进度", "Check progress")],
+    ["starter-next", tr("立项拍板", "Decide next")],
+    ["starter-check", tr("查漏防偏", "Spot gaps")],
+  ];
+  return `<div class="t3-comp-quick-chips">` +
+    chips.map(([action, label]) => `<button type="button" class="t3-comp-quick-chip" data-bubble-action="${esc(action)}"${busyDisabled}>${esc(label)}</button>`).join("") +
+    `</div>`;
+}
+
+export function renderChatComposerMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+  const { tr, esc } = helpers;
+  const busyDisabled = Boolean(vm.loadingText || vm.busy) ? " disabled" : "";
+  return `<div class="t3-comp-ask-form t3-comp-composer">` +
+    `<input class="t3-comp-bubble-input" type="text" data-bubble-input="true" value="${esc(vm.askDraft ?? "")}" placeholder="${esc(tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…"))}">` +
+    `<div class="t3-comp-composer-row">` +
+    `<button type="button" class="t3-comp-slash-btn" data-bubble-action="open-armory" aria-label="${esc(tr("/ 兵器库", "/ Armory"))}">/</button>` +
+    `<select class="t3-comp-model-capsule" data-bubble-setting="modelOverride" aria-label="${esc(tr("模型", "Model"))}">${optionsHtml(vm.modelOptions, vm.modelValue, esc)}</select>` +
+    `<button type="button" class="t3-comp-bubble-ask" data-bubble-action="bubble-ask"${busyDisabled} aria-label="${esc(tr("发送", "Send"))}">↑</button>` +
+    `</div></div>`;
 }

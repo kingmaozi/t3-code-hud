@@ -54,13 +54,17 @@ export const CLAIM_EVIL = {
   supersedesId: null, expiresAtMs: null,
 };
 export const FINAL_MISSING = {
-  type: "Final", verdict: "missing_items",
+  type: "Final", schema_version: 3, verdict: "missing_items",
   text: "还差自测 <img src=x onerror=alert(1)> 没跑",
   refs: ["m1"],
+  decision_kind: "fix_gap",
+  suggested_reply: "请补齐并自测 <b>现在</b>",
+  execution_intent: null,
   primary_action: { draft_prompt: "请补齐并自测 <b>现在</b>" },
 };
 
-export function defaultRpc(action: string, payload: { config?: Partial<typeof SETTINGS> }) {
+export function defaultRpc(action: string, payload: { config?: Partial<typeof SETTINGS>; [key: string]: unknown } = {}) {
+  const p: Record<string, unknown> = payload || {};
   switch (action) {
     case "companion:config:get": return { ok: true, config: SETTINGS };
     case "companion:config:set": {
@@ -68,13 +72,13 @@ export function defaultRpc(action: string, payload: { config?: Partial<typeof SE
       return { ok: true, config: { ...SETTINGS, ...patch, redaction: { ...SETTINGS.redaction, ...patch.redaction }, supervision: { ...SETTINGS.supervision, ...patch.supervision } } };
     }
     case "companion:models:list": return { ok: true, models: MODELS };
-    case "companion:status": return { ok: true, pid: 42, backend: "muse-code", modelId: "muse-ember-1.1", route: ROUTE, memoryEnabled: false };
-    case "companion:thread:state": return { ok: true, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5, revision: 3, supervising: false, rounds: 0, muted: false };
-    case "companion:thread:reportRemoteProjection": return { ok: true, sync: { sequence: 7, changed: 1, blocked: 0, state: "candidate_done" }, analyzedThrough: 0, revision: 3, supervising: false, rounds: 0, muted: false };
+    case "companion:status": return { ok: true, pid: 42, backend: "muse-code", modelId: "muse-ember-1.1", route: ROUTE, memoryEnabled: false, protocolVersion: 3, schemaVersion: 3, features: { privateMemory: true, grill: true, executionPermit: true } };
+    case "companion:thread:state": return { ok: true, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5, revision: 3, supervising: false, rounds: 0, muted: false, protocolVersion: 3, sessionRevision: 3, generation: 0, modelOverride: null, strategySummary: null, grill: null, pendingL2: null, authGeneration: 0 };
+    case "companion:thread:reportRemoteProjection": return { ok: true, sync: { sequence: 7, changed: 1, blocked: 0, state: "candidate_done" }, analyzedThrough: 0, revision: 3, supervising: false, rounds: 0, muted: false, protocolVersion: 3, sessionRevision: 3, generation: 0, modelOverride: null, strategySummary: null, grill: null, pendingL2: null, authGeneration: 0 };
     case "companion:ledger:list": return { ok: true, revision: 3, claims: [CLAIM_EVIL, { ...CLAIM_EVIL, id: "c2", kind: "goal", polarity: "require", actor: "agent_callback", status: "inferred", text: "普通约定" }] };
     case "companion:redaction:stats": return { ok: true, messages: 4, blocked: 1 };
-    case "companion:analyze": return { ok: true, analysis: FINAL_MISSING, revision: 3, rounds: 1 };
-    case "companion:rewrite": return { ok: true, analysis: { ...FINAL_MISSING, text: "改写好了" }, revision: 3, rounds: 1 };
+    case "companion:analyze": return { ok: true, analysis: FINAL_MISSING, revision: 3, sessionRevision: 3, rounds: 1 };
+    case "companion:rewrite": return { ok: true, analysis: { ...FINAL_MISSING, text: "改写好了" }, revision: 3, sessionRevision: 3, rounds: 1 };
     case "companion:cancel": return { ok: true, cancelled: true };
     case "companion:evidence:read": return { ok: true, messages: [{ messageId: "m1", redactedText: "原话 <script>x</script> 在这里", role: "user", seq: 1, version: 1 }], truncated: false };
     case "companion:ledger:confirm": return { ok: true, revision: 4 };
@@ -83,11 +87,28 @@ export function defaultRpc(action: string, payload: { config?: Partial<typeof SE
     case "companion:supervise:stop": return { ok: true, supervising: false, maxRounds: 2, l2AutoSendExperimental: false };
     case "companion:redaction:test": return { ok: true, outcome: { Masked: { text: "a***@example.com", kinds: ["EMAIL"] } } };
     case "companion:probe": return { ok: true, elapsedMs: 12, usage: { inputTokens: 10, cachedTokens: 3, outputTokens: 2 }, route: ROUTE };
-    case "companion:brief:get": case "companion:brief:refresh": case "companion:brief:promote": case "companion:brief:dismiss":
+    case "companion:brief:get":
       return { ok: true, brief: BRIEF, markdown: BRIEF_MARKDOWN };
+    case "companion:brief:refresh":
+    case "companion:brief:setMode":
+    case "companion:brief:promote":
+    case "companion:brief:dismiss":
+      return { ok: false, code: "PROTOCOL_RETIRED" };
     case "companion:advisor:status": return { ok: true, available: true, enabled: true, autoEscalate: true, reason: "" };
     case "companion:advisor:run": return { ok: true, advice: ADVICE, brief: BRIEF, markdown: BRIEF_MARKDOWN };
-    default: return { ok: true };
+    case "companion:strategy:get": return { ok: true, revision: 2, mode: "stable", items: [], preferences: {}, ephemeral: false };
+    case "companion:strategy:apply": {
+      if (p["op"] === "packHandoff") {
+        const rev = typeof p["baseRevision"] === "number" ? p["baseRevision"] : 2;
+        const ids = Array.isArray(p["ids"]) ? p["ids"].filter((id): id is string => typeof id === "string" && id.length > 0) : [];
+        if (!ids.length) return { ok: false, code: "INVALID_PARAMS" };
+        return { ok: true, revision: rev, handoffPackage: ids.join("\n") };
+      }
+      return { ok: true, revision: typeof p["baseRevision"] === "number" ? p["baseRevision"] + 1 : 3, mode: typeof p["mode"] === "string" ? p["mode"] : "stable", items: [], preferences: {}, ephemeral: false };
+    }
+    case "companion:session:apply": return { ok: true, sessionRevision: typeof p["baseRevision"] === "number" ? p["baseRevision"] + 1 : 1, modelOverride: p["modelId"] ? { backend: String(p["backend"] ?? "muse-code"), modelId: String(p["modelId"]), effort: String(p["effort"] ?? "max") } : (p["modelOverride"] ?? null), pendingL2: null, rounds: 0, grill: null };
+    case "companion:grill:apply": return { ok: true, sessionRevision: typeof p["baseRevision"] === "number" ? p["baseRevision"] + 1 : 1, modelOverride: null, pendingL2: null, rounds: 0, grill: p["value"] ?? null };
+    default: return action.startsWith("companion:brief:") ? { ok: false, code: "PROTOCOL_RETIRED" } : { ok: true };
   }
 }
 
@@ -227,3 +248,27 @@ export function fakeRemotePayload(threadId = "t1", sequence = 7) {
   };
 }
 
+export function createSessionRpc({ legacy = false } = {}) {
+  let rev = 3, auth = 0, sup = false, pendingL2: Rec | null = null;
+  return Object.assign((action: string, p: Rec = {}) => {
+    const result = defaultRpc(action, p);
+    if (action === "companion:thread:state") {
+      return { ...result, sessionRevision: rev, authGeneration: auth, supervising: sup, pendingL2 };
+    }
+    if (action === "companion:supervise:start" || action === "companion:supervise:stop") {
+      const next = action.endsWith(":start");
+      if (sup !== next) { sup = next; rev++; auth++; }
+      return legacy ? result : { ...result, sessionRevision: rev, authGeneration: auth };
+    }
+    if (action === "companion:session:apply" || action === "companion:grill:apply") {
+      if (p["baseRevision"] !== rev) return { ok: false, code: "REVISION_CONFLICT" };
+      if (p["op"] === "claimL2Attempt") {
+        if (!sup || p["authGeneration"] !== auth) return { ok: false, code: "INVALID_PARAMS" };
+        pendingL2 = { attemptId: p["attemptId"], sourceSequence: p["sourceSequence"], draftDigest: p["draftDigest"], state: "claimed" };
+      }
+      if (p["op"] === "reportL2Attempt" && pendingL2) pendingL2["state"] = p["state"];
+      return { ...result, sessionRevision: ++rev, pendingL2 };
+    }
+    return result;
+  }, { restart() { sup = false; } });
+}

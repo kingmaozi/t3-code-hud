@@ -2,8 +2,8 @@
 // passes through helpers.esc; buttons never contain nested tags.
 
 import type { CompanionAdvisorAdvice, CompanionAskTurn, CompanionCtoMode } from "./handoff-types";
-import { STARTER_PILLS } from "./bubble-ops";
 import { plainDraftText } from "./chat-history";
+import { renderChatComposerMarkup, renderChatTopBar, renderL2PauseBar, renderQuickChips } from "./chat-view";
 
 export type BubbleTone = "ok" | "warn" | "info" | "ask" | "checking" | "advisor" | "rewrite";
 
@@ -59,6 +59,8 @@ export interface BubbleViewModel {
   readonly docked?: boolean;
   readonly bodyInTurns?: boolean;
   readonly chatHistoryHtml?: string;
+  readonly strategyMode?: "stable" | "active";
+  readonly memoryAttention?: boolean;
 }
 
 export interface BubbleMenuModel {
@@ -99,6 +101,8 @@ export interface BubbleMenuModel {
   readonly advisorBusy?: boolean;
   readonly remoteMode?: boolean;
   readonly chatHistoryHtml?: string;
+  readonly strategyMode?: "stable" | "active";
+  readonly memoryAttention?: boolean;
 }
 
 export interface BubbleEscHelpers {
@@ -106,30 +110,8 @@ export interface BubbleEscHelpers {
   readonly esc: (value: unknown) => string;
 }
 
-function tagSuffix(vm: BubbleViewModel): string {
-  if (vm.tagTone) return vm.tagTone.startsWith("is-") ? ` ${vm.tagTone}` : ` is-${vm.tagTone}`;
-  switch (vm.tone) {
-    case "warn": return " is-warn";
-    case "ok": return " is-ok";
-    case "ask": return " is-ask";
-    case "checking": return " is-checking";
-    case "advisor": return " is-advisor";
-    case "rewrite": return " is-rewrite";
-    default: return "";
-  }
-}
-
-function optionsHtml(pairs: readonly (readonly [string, string])[] | undefined, current: string | undefined, esc: BubbleEscHelpers["esc"]): string {
-  return (pairs ?? []).map(([v, label]) => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(label)}</option>`).join("");
-}
-
-function checkItem(setting: string, label: string, on: boolean, esc: BubbleEscHelpers["esc"]): string {
-  return `<label class="t3-comp-check"><input type="checkbox" data-bubble-setting="${esc(setting)}"${on ? " checked" : ""}><span>${esc(label)}</span></label>`;
-}
-
 export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { tr, esc } = helpers;
-  const skinLabel = vm.skinLabel ?? tr("换 Claude 小橘人", "Switch to Claude");
   const refs = vm.refs.length
     ? `<div class="t3-comp-bubble-refs">${vm.refs.map((r) => `<button type="button" class="t3-comp-bubble-ref" data-bubble-action="evidence" data-ref-id="${esc(r)}">${esc(tr("看原话", "Evidence"))}</button>`).join("")}</div>`
     : "";
@@ -155,79 +137,23 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
       (vm.advice.memoryHygieneNeeded ? `<p class="t3-comp-bubble-status">${esc(tr("交接本该整理了", "Handoff brief needs tidying"))}</p>` : "") +
       (vm.advice.nextSuggestion ? `<p class="t3-comp-bubble-body">${esc(vm.advice.nextSuggestion)}</p>` : "") + `</div>`
     : "";
-  const isBusy = Boolean(vm.loadingText || vm.busy);
-  const busyDisabledAttr = isBusy ? " disabled" : "";
-  const quickSettings = vm.quickSettingsOpen
-    ? `<div class="t3-comp-quick-settings">` +
-      `<button type="button" class="t3-comp-bubble-skin-toggle" data-bubble-action="toggle-skin">${esc(skinLabel)}</button>` +
-      checkItem("livelyMotion", tr("活泼动效", "Lively motion"), vm.livelyMotion === true, esc) +
-      checkItem("supervising", tr("自动盯进度", "Auto supervision"), vm.supervising === true, esc) +
-      checkItem("advisorAuto", tr("每20轮自动复盘项目", "Auto advisor"), vm.advisorAuto === true, esc) +
-      checkItem("muted", tr("静音本会话", "Mute thread"), vm.muted === true, esc) +
-      (vm.advisorCountsText ? `<p class="t3-comp-bubble-status">${esc(vm.advisorCountsText)}</p>` : "") +
-      `<label class="t3-comp-field"><span>${esc(tr("智能大脑", "Backend"))}</span><select class="t3-comp-select" data-bubble-setting="backend"${busyDisabledAttr}>${optionsHtml(vm.backendOptions, vm.backendValue, esc)}</select></label>` +
-      `<label class="t3-comp-field"><span>${esc(tr("模型版本", "Model preset"))}</span><select class="t3-comp-select" data-bubble-setting="model"${busyDisabledAttr}>${optionsHtml(vm.modelOptions, vm.modelValue, esc)}</select></label>` +
-      `<label class="t3-comp-field"><span>${esc(tr("思考深度", "Effort"))}</span><select class="t3-comp-select" data-bubble-setting="effort"${busyDisabledAttr}>${optionsHtml(vm.effortOptions, vm.effortValue, esc)}</select></label>` +
-      `<button type="button" class="t3-comp-bubble-link" data-bubble-action="open-settings">${esc(tr("更多安全与规则设置 →", "Advanced redaction & advisor thresholds →"))}</button></div>`
-    : "";
-  const primaryRow = vm.primaryLabel
+  const primaryRow = vm.primaryLabel || vm.autopilotSecs
     ? `<div class="t3-comp-bubble-actions"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="dismiss">${esc(vm.secondaryLabel)}</button>` +
-      `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="primary">${esc(vm.primaryLabel)}</button></div>`
+      (vm.primaryLabel ? `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="primary">${esc(vm.primaryLabel)}</button>` : "") + `</div>`
     : "";
-  const advisorDisabledAttr = isBusy || vm.advisorDisabled ? " disabled" : "";
-  const controlBar = `<div class="t3-comp-control-bar">` +
-    `<button type="button" class="t3-comp-sup-toggle${vm.autopilotEnabled ? " is-on" : ""}" data-bubble-action="toggle-autopilot"${busyDisabledAttr}>${esc(vm.autopilotEnabled ? tr("⚡ 托管中", "⚡ Autopilot on") : tr("○ 托管模式", "○ Autopilot"))}</button>` +
-    `<span class="t3-comp-sup-rounds">${esc(`${vm.rounds ?? 0}/${vm.maxRounds ?? 5}轮`)}</span>` +
-    (vm.remoteMode ? "" : `<div class="t3-comp-mode-seg"><button type="button" class="t3-comp-mode-btn${vm.ctoMode !== "explore" ? " is-active" : ""}" data-bubble-action="cto-mode-milestone"${busyDisabledAttr}>稳健·成熟</button><button type="button" class="t3-comp-mode-btn${vm.ctoMode === "explore" ? " is-active" : ""}" data-bubble-action="cto-mode-explore"${busyDisabledAttr}>高频·探索</button></div>`) +
-    `</div>`;
-  const autopilotBar = (vm.autopilotSecs ?? 0) > 0
-    ? `<div class="t3-comp-autopilot-bar" role="status"><span>${esc(tr(`⚡ ${vm.autopilotSecs}s 后自动发送给主 AI（第 ${vm.autopilotRound ?? 1}/${vm.autopilotMaxRounds ?? vm.maxRounds ?? 5} 轮）`, `⚡ Auto-sending in ${vm.autopilotSecs}s (round ${vm.autopilotRound ?? 1}/${vm.autopilotMaxRounds ?? vm.maxRounds ?? 5})`))}</span>` +
-      `<button type="button" class="t3-comp-autopilot-stop" data-bubble-action="autopilot-stop">${esc(tr("■ 立即暂停托管", "■ Stop autopilot"))}</button></div>`
-    : "";
-  const isWelcome = turnList.length === 0 && !vm.chatHistoryHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !vm.quickSettingsOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
-  const welcome = isWelcome
-    ? `<div class="t3-comp-chat-welcome"><div class="t3-comp-welcome-mark">✦</div>` +
-      `<div class="t3-comp-welcome-title">${esc(tr("老板好，今天先看哪块？", "Welcome back — what should we look at first?"))}</div>` +
-      `<div class="t3-comp-welcome-sub">${esc(tr("我是你的技术总裁。随时问我团队在忙啥、有没有跑偏，或直接说说你的新想法", "I'm your Tech Director. Ask what the team is working on, whether anything drifted, or share a new idea."))}</div>` +
-      `<div class="t3-comp-starter-pills">${STARTER_PILLS.map(([action, label]) => `<button type="button" class="t3-comp-starter-pill" data-bubble-action="${esc(action)}"${busyDisabledAttr}>${esc(label)}</button>`).join("")}</div></div>`
-    : "";
+  const isWelcome = turnList.length === 0 && !vm.chatHistoryHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
   const bodyHtml = vm.body && !vm.bodyInTurns
     ? `<p class="t3-comp-bubble-body">${esc(vm.body)}</p>`
     : "";
-  const anchoredCount = vm.anchoredCount ?? 0;
-  const viewTabs = `<div class="t3-comp-view-tabs">` +
-    `<button type="button" class="t3-comp-view-tab${!vm.memoryBookOpen ? " is-active" : ""}" data-bubble-action="view-chat">${esc(tr("💬 当前会话", "💬 Current chat"))}</button>` +
-    `<span class="t3-comp-view-tab-wrap"><button type="button" class="t3-comp-view-tab${vm.memoryBookOpen ? " is-active" : ""}" data-bubble-action="view-steward">${esc(tr("🧭 项目总管", "🧭 Project steward"))}</button>${anchoredCount > 0 ? `<span class="t3-comp-view-badge">${esc(anchoredCount)}</span>` : ""}</span>` +
-    `</div>`;
-  const inlineMemory = turnList.length > 0 || Boolean(historyHtml) || vm.body ? (vm.inlineMemoryHtml ?? "") : "";
   const scrollBody = vm.memoryBookOpen && vm.memoryBookHtml
     ? error + evidence + vm.memoryBookHtml
-    : welcome +
-      (vm.advisorDisabledText ? `<p class="t3-comp-bubble-status">${esc(vm.advisorDisabledText)}</p>` : "") +
-      loading + error + (historyHtml || turns) + bodyHtml + advice + refs + draft + evidence + status + primaryRow + inlineMemory;
-  return `<div class="t3-comp-bubble-head"><span class="t3-comp-bubble-tag${tagSuffix(vm)}">${esc(vm.title)}</span>` +
-    `<div class="t3-comp-bubble-head-right">` +
-    `<button type="button" class="t3-comp-bubble-icon-btn${vm.advisorBusy ? " is-busy" : ""}" data-bubble-action="quick-advisor"${advisorDisabledAttr} aria-label="${esc(tr("借脑", "Advisor"))}">🧠</button>` +
-    `<button type="button" class="t3-comp-bubble-icon-btn${vm.memoryBookOpen ? " is-active" : ""}" data-bubble-action="toggle-memory-book" aria-label="${esc(tr("记忆本", "Memory book"))}">📒</button>` +
-    `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="toggle-quick-settings" aria-label="${esc(tr("快捷设置", "Quick settings"))}">⚙</button>` +
-    `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="toggle-dock" aria-label="${esc(tr("切换侧边栏 / 悬浮窗", "Toggle side panel / floating window"))}">◫</button>` +
-    `<button type="button" class="t3-comp-bubble-icon-btn" data-bubble-action="close" aria-label="${esc(tr("收起", "Close"))}">×</button></div></div>` +
-    viewTabs + controlBar + autopilotBar + `<div class="t3-comp-bubble-scroll">` + scrollBody + quickSettings + `</div>`;
+    : (isWelcome ? renderQuickChips(vm, helpers) : "") +
+      loading + error + (historyHtml || turns) + bodyHtml + advice + refs + draft + evidence + status + primaryRow;
+  return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody + `</div>`;
 }
 
 export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  const { tr, esc } = helpers;
-  const busyDisabledAttr = Boolean(vm.loadingText || vm.busy) ? " disabled" : "";
-  return `<div class="t3-comp-ask-form"><input class="t3-comp-bubble-input" type="text" data-bubble-input="true" value="${esc(vm.askDraft ?? "")}" placeholder="${esc(tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…"))}">` +
-    `<div class="t3-comp-ask-actions">` +
-    `<div class="t3-comp-composer-pickers">` +
-    `<select class="t3-comp-composer-select" data-bubble-setting="backend"${busyDisabledAttr} aria-label="${esc(tr("模型底座", "Model backend"))}">${optionsHtml(vm.backendOptions, vm.backendValue, esc)}</select>` +
-    `<select class="t3-comp-composer-select" data-bubble-setting="effort"${busyDisabledAttr} aria-label="${esc(tr("思考档位", "Effort"))}">${optionsHtml(vm.effortOptions, vm.effortValue, esc)}</select>` +
-    `</div>` +
-    `<button type="button" class="t3-comp-bubble-ask" data-bubble-action="bubble-ask"${busyDisabledAttr}>${esc(tr("发送", "Send"))}</button>` +
-    `</div></div>` +
-    `<div class="t3-comp-bubble-foot"><button type="button" class="t3-comp-bubble-link" data-bubble-action="bubble-handoff"${busyDisabledAttr}>📋 ${esc(tr("交接进度给新对话", "Hand off to a new chat"))}</button>` +
-    `<button type="button" class="t3-comp-bubble-link" data-bubble-action="open-drawer">${esc(tr("工作台", "Workspace"))}</button></div>`;
+  return renderChatComposerMarkup(vm, helpers);
 }
 
 export function renderBubbleMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
@@ -253,6 +179,7 @@ export function bubbleMenuToViewModel(model: BubbleMenuModel, tr: BubbleEscHelpe
     memoryBookOpen: model.memoryBookOpen, memoryBookHtml: model.memoryBookHtml,
     anchoredCount: model.anchoredCount, inlineMemoryHtml: model.inlineMemoryHtml,
     ctoMode: model.ctoMode, advisorBusy: model.advisorBusy, remoteMode: model.remoteMode,
+    strategyMode: model.strategyMode, memoryAttention: model.memoryAttention,
   };
 }
 
