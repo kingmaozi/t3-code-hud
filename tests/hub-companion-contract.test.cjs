@@ -328,7 +328,7 @@ test("NOTE-2/M6: manual complete stays in bubble as 达标 card (was: clears dra
   const h=await mounted((a,p)=>a.endsWith(":analyze") && ++count===2 ?
     {analysis:{type:"Final",verdict:"complete",text:"这一轮都做完了",refs:[],primary_action:null},revision:3,rounds:1}:defaultRpc(a,p));
   click(h,"analyze"); await sleep(); includes(bubble(h).innerHTML,"一键填入");
-  click(h,"analyze"); await sleep(); includes(bubble(h).innerHTML,"这一轮达标了","这一轮都做完了"); excludes(bubble(h).innerHTML,"一键填入");
+  click(h,"analyze"); await sleep(); includes(bubble(h).innerHTML,"这一轮达标了","这一轮都做完了",'data-bubble-action="history-fill-draft"'); excludes(bubble(h).innerHTML,'data-bubble-action="primary"');
 });
 test("NOTE-3: config:get resolving after a thread switch still applies settings", async () => {
   const gate=deferred(), h=await mounted((a,p)=>a.endsWith("config:get")?gate.promise:defaultRpc(a,p));
@@ -571,7 +571,7 @@ test("M6 CSS: 392px white-tail bubble, blue pill primary, micro-pill left of hos
     ".t3-comp-micro-pill","right:calc(100% + 6px)","bottom:10px",".t3-comp-bubble-tag.is-advisor",".t3-comp-bubble-tag.is-ask");
   ok(css.indexOf("t3-comp-jelly-poke .55s")>=0 && css.indexOf("prefers-reduced-motion")>css.indexOf("t3-comp-jelly-poke .55s"));
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML,"小助手 · 随时问我",'data-bubble-action="quick-advisor"',"🧠",'data-bubble-action="toggle-memory-book"',"📒",'data-bubble-action="toggle-quick-settings"',"⚙","○ 托管模式","稳健·成熟","高频·探索","输入你的目标，或随时问现在在干嘛…",'data-bubble-action="bubble-ask"',"发送");
+  includes(bubble(h).innerHTML,"技术总监 · 随时汇报",'data-bubble-action="quick-advisor"',"🧠",'data-bubble-action="toggle-memory-book"',"📒",'data-bubble-action="toggle-quick-settings"',"⚙","○ 托管模式","稳健·成熟","高频·探索","输入你的目标，或随时问现在在干嘛…",'data-bubble-action="bubble-ask"',"发送");
   excludes(bubble(h).innerHTML,"📊 看现在进度","🔍 验收这一轮","✨ 预测下一步","💬 翻译 AI 提问","🧠 请外援梳理","帮我说清楚","问小助手","● 监工中","○ 开启监工","direct_meta_subscription","local_proxy","anthropic_direct","计费路由代码");
 });
 test("M6 micro-pill tones: supervising idle/complete hidden, waiting ?, missing !", async () => {
@@ -648,7 +648,7 @@ test("M6 bubble rewrite stays in bubble (no openDrawer); quick-settings stay in 
   const rw=h.calls.filter(c=>c.action==="companion:rewrite").at(-1); ok(rw); eq(rw.payload.text,"帮我把话说专业点"); eq(drawerOpens,0);
   includes(bubble(h).innerHTML,"改写好了","一键填入");
   bubbleAction(h,"toggle-quick-settings"); await sleep();
-  includes(bubble(h).innerHTML,"t3-comp-quick-settings","换 Claude 小橘人","活泼动效","自动监工","自动请外援","静音本会话","高级脱敏与外援阈值"); eq(settingsOpens,0);
+  includes(bubble(h).innerHTML,"t3-comp-quick-settings","换 Claude 小橘人","活泼动效","自动盯进度","每20轮自动复盘项目","静音本会话","更多安全与规则设置"); eq(settingsOpens,0);
   bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"livelyMotion"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.livelyMotion,false);
   bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"backend"},value:"claude-code",checked:false,getAttribute() { return null; }}});
@@ -712,7 +712,7 @@ test("M6 title button prefers in-place bubble when composer anchored, falls back
   const btn=h.ctx.titleSlot.querySelector("button");
   btn.dispatch("click",{target:btn}); await sleep(); eq(opens,1); ok(bubble(h).innerHTML==="");
   h.mountComposer(); h.document.getElementById("t3-comp-mascot-host").hidden=false;
-  btn.dispatch("click",{target:btn}); await sleep(); eq(opens,1); ok(bubble(h).innerHTML.includes("小助手"));
+  btn.dispatch("click",{target:btn}); await sleep(); eq(opens,1); ok(bubble(h).innerHTML.includes("技术总监"));
 });
 // ---- M6 R1 blind-review fixes (Astra xhigh P1-01..05 + NOTE1..3) ----
 test("M6R1 P1-01: cancelled late analyze/advisor/handoff packets never fill, refetch or repaint", async () => {
@@ -807,9 +807,9 @@ test("M6R1 P1-03: Ask submit clears DOM+draft; background repaint keeps same inp
   });
   await sleep(40);
   h2.mountComposer(); openBubble(h2); await sleep();
-  includes(bubble(h2).innerHTML,"小助手");
+  includes(bubble(h2).innerHTML,"技术总监");
   seq=10; click(h2,"refresh"); await sleep(60);
-  ok(bubbleInput(h2)); includes(bubble(h2).innerHTML,"小助手");
+  ok(bubbleInput(h2)); includes(bubble(h2).innerHTML,"技术总监");
 });
 test("M6R1 P1-04: handoff degrade preview title+primaryLabel+draft all handoff even after advisor suggestion", async () => {
   const h=await mounted();
@@ -1117,11 +1117,11 @@ test("M8 quick-predict pill absent + complete-with-draft predict card; complete-
   eq(typeof hooks.buildBubbleFromFinal, "function");
   const draftFinal = { type: "Final", verdict: "complete", text: "下一步建议", refs: [], primary_action: { draft_prompt: "请先补回归测试再收尾" } };
   const autoDraft = hooks.buildBubbleFromFinal(draftFinal, "Ember", tr, { automatic: true, mode: "verdict" });
-  ok(autoDraft); includes(autoDraft.title, "💡 预测下一步 · Ember"); eq(autoDraft.tagTone, "is-predict");
+  ok(autoDraft); includes(autoDraft.title, "💡 下一步建议"); excludes(autoDraft.title, "Ember"); eq(autoDraft.tagTone, "is-predict");
   includes(autoDraft.primaryLabel, "一键填入", "请先补回归测试");
   eq(hooks.buildBubbleFromFinal({ ...draftFinal, primary_action: null }, "Ember", tr, { automatic: true, mode: "verdict" }), null);
   const manualPredict = hooks.buildBubbleFromFinal(draftFinal, "Ember", tr, { automatic: false, mode: "predict_next" });
-  includes(manualPredict.title, "💡 预测下一步 · Ember"); eq(manualPredict.tagTone, "is-predict");
+  includes(manualPredict.title, "💡 下一步建议"); excludes(manualPredict.title, "Ember"); eq(manualPredict.tagTone, "is-predict");
   const manualComplete = hooks.buildBubbleFromFinal({ ...draftFinal, primary_action: null }, "Ember", tr, { automatic: false, mode: "verdict" });
   eq(manualComplete.title, "这一轮达标了");
   const h = await mounted();
@@ -1135,7 +1135,7 @@ test("M8 quick-predict pill absent + complete-with-draft predict card; complete-
     return defaultRpc(a, p);
   });
   await sleep(60);
-  includes(bubble(h2).innerHTML, "💡 预测下一步");
+  includes(bubble(h2).innerHTML, "💡 下一步建议");
 });
 
 test("M8 safeSendComposer fills then clicks main-shell 发送消息 once, never 停止; guards fail-closed", async () => {
@@ -2192,14 +2192,14 @@ test("Wave4B: sidechat default, welcome canvas, starter-next director ask, and b
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep();
   const root = bubble(h).querySelector(".t3-comp-bubble");
-  ok(root); ok(root.classList.contains("is-sidechat"));
+  ok(root); ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
   const css = h.styles.join("\n");
-  includes(css, ".t3-comp-bubble.is-sidechat{position:fixed;top:52px;right:12px;bottom:14px;width:416px", ".t3-comp-bubble.is-floating{height:min(560px,calc(100vh - 150px))");
+  includes(css, ".t3-comp-bubble.is-sidechat{position:fixed;top:52px;right:12px;bottom:14px;width:416px", ".t3-comp-bubble.is-floating{position:fixed;right:16px;bottom:88px;width:400px");
   const baseRule = css.match(/\.t3-comp-bubble\{([^}]*)\}/)?.[1] ?? "";
   includes(baseRule, "width:392px");
 
   const welcomeHtml = bubble(h).innerHTML;
-  includes(welcomeHtml, "有什么想聊的？", "随时问我主会话进度、查缺补漏，或说说你的目标", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  includes(welcomeHtml, "老板好，今天先看哪块？", "我是你的技术总裁。随时问我团队在忙啥、有没有跑偏，或直接说说你的新想法", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
 
   bubbleAction(h, "starter-next"); await sleep();
   const call = rpcCalls(h, "analyze").at(-1);
@@ -2221,12 +2221,12 @@ test("Wave4B: toggle-dock switches sidechat/floating and resize handle clamps an
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep();
   const root = bubble(h).querySelector(".t3-comp-bubble");
-  ok(root); ok(root.classList.contains("is-sidechat"));
+  ok(root); ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
 
   bubbleAction(h, "toggle-dock"); await sleep();
-  ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
-  bubbleAction(h, "toggle-dock"); await sleep();
   ok(root.classList.contains("is-sidechat")); ok(!root.classList.contains("is-floating"));
+  bubbleAction(h, "toggle-dock"); await sleep();
+  ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
 
   const handle = bubble(h).querySelector(".t3-comp-resize-handle");
   ok(handle);
@@ -2383,7 +2383,7 @@ test("Wave4B R2 NOTE-2: starter pills preserve unsent draft; normal ask still cl
 test("Wave4B R2 NOTE-3/5: floating height capped for 640px windows; dark user turn contrast", async () => {
   const h = await mounted();
   const css = h.styles.join("\n");
-  includes(css, ".t3-comp-bubble.is-floating{height:auto;min-height:min(340px,calc(100vh - 200px));max-height:min(520px,calc(100vh - 180px))");
+  includes(css, ".t3-comp-bubble.is-floating{position:fixed;right:16px;bottom:88px;width:400px;max-width:calc(100vw - 32px);height:auto;min-height:min(360px,calc(100vh - 200px));max-height:min(560px,calc(100vh - 150px))");
   includes(css, "@media (prefers-color-scheme:dark){.t3-comp-ask-turn.is-user{background:rgba(37,99,235,.32);color:#f8fafc}}");
   h.instance.dispose();
 });
@@ -2823,15 +2823,15 @@ test("Wave6B: humanizeAdvisorTrigger project_bootstrap + advisorRunning/nextTurn
   const hRun = await mounted((a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), advisorHint: W6B_HINT_RUNNING } : defaultRpc(a, p));
   hRun.mountComposer(); openBubble(hRun); await sleep();
   bubbleAction(hRun, "view-steward"); await sleep();
-  includes(bubble(hRun).innerHTML, "项目总管正在后台梳理全项目");
+  includes(bubble(hRun).innerHTML, "项目总管正在后台全面盘点进度与文档，不影响我们聊天");
   const hNext = await mounted((a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), advisorHint: { ...W6B_HINT_RUNNING, advisorRunning: false, nextAdvisorTurnsRemaining: 7.6 } } : defaultRpc(a, p));
   hNext.mountComposer(); openBubble(hNext); await sleep();
   bubbleAction(hNext, "view-steward"); await sleep();
-  includes(bubble(hNext).innerHTML, "距下次自动梳理还差 8 轮");
+  includes(bubble(hNext).innerHTML, "项目总管待命中 · 再聊 8 轮自动全面盘点一次");
   const hDef = await mounted();
   hDef.mountComposer(); openBubble(hDef); await sleep();
   bubbleAction(hDef, "view-steward"); await sleep();
-  includes(bubble(hDef).innerHTML, "项目总管（首次基线 + 每累计 20 轮后台梳理）");
+  includes(bubble(hDef).innerHTML, "聊满 20 轮自动全面盘点一次");
 });
 
 test("Wave6B: dual view tabs, anchored badge, Chinese steward cards, toggle-memory-book sync", async () => {
@@ -3208,3 +3208,378 @@ test("Wave6B R3: confirm retry requires claim membership after conflict refresh"
   eq(rpcCalls(h, "ledger:list").length, 2);
   eq(w6bWrites(h).length, 1);
 });
+
+// ---- Wave 7B: right-side floating default, CEO plain language, persisted chat history ----
+const W7B_DUAL_DRAFT = "【大白话目标（可直接改）】让小窗默认靠右停好\n【给主 AI 的工程细节】fn main() { /* 工程细节XYZ */ }";
+const W7B_HISTORY_DRAFT = "【大白话目标（可直接改）】把报表导出来\n【给执行 AI 的技术明细】SELECT * FROM reports /* 明细ABC */";
+const W7B_T1_TURNS = [
+  { id: 1, threadId: "t1", role: "user", text: "第一句历史问题", createdAtMs: 1700000000000 },
+  { id: 2, threadId: "t1", role: "assistant", text: "历史答复一", draftPrompt: W7B_HISTORY_DRAFT, verdict: "missing_items", decisionKind: "fix_gap", refs: [], createdAtMs: 1700000060000 },
+];
+const W7B_T2_TURNS = [
+  { id: 3, threadId: "t2", role: "user", text: "新线程历史问题", createdAtMs: 1700000120000 },
+  { id: 4, threadId: "t2", role: "assistant", text: "新线程历史答复", draftPrompt: null, verdict: "complete", decisionKind: "ready_to_close", refs: [], createdAtMs: 1700000180000 },
+];
+function w7bChatRpc(a, p) {
+  if (a.endsWith("chat:history")) {
+    if (p.allThreads === true) return { ok: true, turns: [...W7B_T1_TURNS, ...W7B_T2_TURNS], total: 4 };
+    const turns = p.threadId === "t2" ? W7B_T2_TURNS : p.threadId === "t1" ? W7B_T1_TURNS : [];
+    return { ok: true, turns, total: turns.length };
+  }
+  if (a.endsWith("chat:clear")) return { ok: true, cleared: 2 };
+  return defaultRpc(a, p);
+}
+
+test("Wave7B-1: default open is right floating window; toggle-dock flips sidechat and back", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep();
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root); ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
+  const css = h.styles.join("\n");
+  includes(css,
+    ".t3-comp-bubble.is-floating{position:fixed;right:16px;bottom:88px;width:400px",
+    "max-height:min(560px,calc(100vh - 150px))",
+    ".t3-comp-bubble.is-floating::after{display:none}",
+    ".t3-comp-bubble.is-floating .t3-comp-resize-handle{display:block}");
+  bubbleAction(h, "toggle-dock"); await sleep();
+  ok(root.classList.contains("is-sidechat")); ok(!root.classList.contains("is-floating"));
+  bubbleAction(h, "toggle-dock"); await sleep();
+  ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
+  h.instance.dispose();
+});
+
+test("Wave7B-2: CEO plain language, no Git jargon, dual draft folded but filled in full", async () => {
+  const h = await mounted();
+  h.mountComposer(); openBubble(h); await sleep();
+  includes(bubble(h).innerHTML, "技术总监 · 随时汇报", "老板好，今天先看哪块？",
+    "我是你的技术总裁。随时问我团队在忙啥、有没有跑偏，或直接说说你的新想法",
+    "✦ 团队现在忙到哪一步了？有没有跑偏",
+    "☰ 帮我核对一下：刚才有没有漏掉什么",
+    "↺ 盘点项目进度，给我下一步建议");
+  bubbleAction(h, "toggle-quick-settings"); await sleep();
+  includes(bubble(h).innerHTML, "<span>自动盯进度</span>", "<span>每20轮自动复盘项目</span>",
+    "<span>智能大脑</span>", "<span>模型版本</span>", "<span>思考深度</span>", "更多安全与规则设置 →");
+  excludes(bubble(h).innerHTML, "自动监工", "自动请外援", "高级脱敏与外援阈值");
+  bubbleAction(h, "toggle-quick-settings"); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  includes(bubble(h).innerHTML, "项目总管待命中", "当前有 3 处改动待验收", "计划推进：已完成 2/5 步", "已自动核对 0 轮");
+  excludes(bubble(h).innerHTML, "分支：", "提交：", "feat/x", "abc123");
+  h.instance.dispose();
+
+  const h2 = await mounted((a, p) => a.endsWith(":analyze")
+    ? { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: W7B_DUAL_DRAFT } }, revision: 3, rounds: 1 }
+    : defaultRpc(a, p));
+  const comp = h2.mountComposer(); openBubble(h2); await sleep();
+  setBubbleInput(h2, "帮我看看小窗");
+  bubbleAction(h2, "bubble-ask"); await sleep(60);
+  const html = bubble(h2).innerHTML;
+  includes(html, "一键填入：让小窗默认靠右停好", "展开给执行 AI 看的技术明细（老板可不看）", "工程细节XYZ");
+  excludes(html, "【大白话目标（可直接改）】");
+  ok(html.indexOf('<details class="t3-comp-details">') >= 0
+    && html.indexOf('<details class="t3-comp-details">') < html.indexOf("工程细节XYZ")
+    && html.indexOf("让小窗默认靠右停好") < html.indexOf("工程细节XYZ"), "plain first, tech folded in details");
+  primary(h2); await sleep();
+  eq(comp.calls.dispatch.at(-1).text, W7B_DUAL_DRAFT, "fill must insert the full dual draft");
+  h2.instance.dispose();
+});
+
+test("Wave7B-3: persisted thread history restores on open, fill + clear, silent switch never clears", async () => {
+  const h = await mounted(w7bChatRpc);
+  const comp = h.mountComposer(); openBubble(h); await sleep(60);
+  includes(bubble(h).innerHTML, "第一句历史问题", "历史答复一", 'data-bubble-action="chat-clear"', "🗑 新开一聊", "t3-comp-chat-time");
+  excludes(bubble(h).innerHTML, "老板好，今天先看哪块？");
+  eq(rpcCalls(h, "chat:history")[0].limit, 40);
+  const fillBtn = bubble(h).querySelector('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtn); eq(fillBtn.getAttribute("data-turn-index"), "1");
+  bubble(h).dispatch("click", { target: fillBtn }); await sleep(60);
+  eq(comp.calls.dispatch.at(-1).text, W7B_HISTORY_DRAFT, "history fill must insert the full dual draft");
+  local(h, "t2"); await sleep(60);
+  openBubble(h); await sleep(60);
+  includes(bubble(h).innerHTML, "新线程历史问题", "新线程历史答复");
+  excludes(bubble(h).innerHTML, "第一句历史问题");
+  bubbleAction(h, "chat-clear"); await sleep(60);
+  eq(rpcCalls(h, "chat:clear").length, 1); eq(rpcCalls(h, "chat:clear")[0].threadId, "t2");
+  includes(bubble(h).innerHTML, "老板好，今天先看哪块？");
+  excludes(bubble(h).innerHTML, "新线程历史问题");
+  ok(h.toasts.some(t => t.includes("已开启新话题")), "clear toast mentions project memory kept");
+  h.instance.dispose();
+
+  const h2 = await mounted(w7bChatRpc);
+  h2.mountComposer(); openBubble(h2); await sleep(60);
+  includes(bubble(h2).innerHTML, "第一句历史问题");
+  w6bMoveSilently(h2);
+  bubbleAction(h2, "chat-clear"); await sleep(60);
+  eq(rpcCalls(h2, "chat:clear").length, 0, "silent thread move must never clear the wrong thread");
+  h2.instance.dispose();
+});
+
+test("Wave7B-4: steward project history loads all threads locally; remote never shows or calls it", async () => {
+  const h = await mounted(w7bChatRpc);
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep();
+  includes(bubble(h).innerHTML, "📜 项目近期沟通记录", 'data-bubble-action="steward-load-project-chat"', "查看历史沟通记录");
+  excludes(bubble(h).innerHTML, "新线程历史答复");
+  bubbleAction(h, "steward-load-project-chat"); await sleep(60);
+  ok(rpcCalls(h, "chat:history").some(p => p.allThreads === true && p.limit === 30), "project load must request allThreads limit 30");
+  includes(bubble(h).innerHTML, "第一句历史问题", "新线程历史问题", "新线程历史答复");
+  h.instance.dispose();
+
+  const hr = await mounted(w7bChatRpc);
+  hr.hooks.readRemoteProjection = () => fakeRemotePayload();
+  switchContext(hr, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" }); await sleep(80);
+  hr.mountComposer(); openBubble(hr); await sleep(60);
+  bubbleAction(hr, "view-steward"); await sleep();
+  excludes(bubble(hr).innerHTML, "查看历史沟通记录", "📜 项目近期沟通记录");
+  eq(bubble(hr).querySelector('[data-bubble-action="steward-load-project-chat"]'), null);
+  ok(rpcCalls(hr, "chat:history").every(p => p.allThreads !== true), "remote must never call allThreads history");
+  hr.instance.dispose();
+});
+
+// ---- Wave 7B R2: Astra xhigh P1-01..P1-05 + NOTE (red-first counterexamples) ----
+const W7B_R2_B_DRAFT = "建议B草稿：补齐导出自测并贴结果";
+const W7B_R2_B_FINAL = { type: "Final", verdict: "missing_items", text: "建议B答复文本", refs: [], primary_action: { draft_prompt: W7B_R2_B_DRAFT } };
+function w7bR2Rpc(a, p) {
+  if (a.endsWith(":analyze")) return { ok: true, analysis: W7B_R2_B_FINAL, revision: 3, rounds: 1 };
+  return w7bChatRpc(a, p);
+}
+
+test("Wave7B R2 P1-01: silent thread switch blocks analyze/rewrite RPC (local + remote)", async () => {
+  const h = await mounted(w7bR2Rpc);
+  h.mountComposer(); openBubble(h); await sleep(60);
+  includes(bubble(h).innerHTML, "历史答复一");
+  w6bMoveSilently(h);
+  setBubbleInput(h, "切线程后不该发出去的问题");
+  bubbleAction(h, "bubble-ask"); await sleep(100);
+  eq(rpcCalls(h, "analyze").length, 0, "silent switch: analyze must stay at 0 RPC (local)");
+  ok(rpcCalls(h, "chat:history").some(p => p.threadId === "t-other"), "abort must reload the live thread");
+  h.instance.dispose();
+
+  const hr = await mounted(w7bR2Rpc);
+  hr.mountComposer(); openBubble(hr); await sleep(60);
+  includes(bubble(hr).innerHTML, "历史答复一");
+  w6bMoveSilently(hr, true);
+  setBubbleInput(hr, "远端切线程后不该发");
+  bubbleAction(hr, "bubble-ask"); await sleep(150);
+  eq(rpcCalls(hr, "analyze").length, 0, "silent switch: analyze must stay at 0 RPC (remote)");
+  hr.instance.dispose();
+});
+
+test("Wave7B R2 P1-02: silent thread switch blocks history-fill-draft writes (local + remote)", async () => {
+  const h = await mounted(w7bChatRpc);
+  const comp = h.mountComposer(); openBubble(h); await sleep(60);
+  const fillBtn = bubble(h).querySelector('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtn); ok(fillBtn.getAttribute("data-history-gen"), "history fill button must carry a render generation");
+  eq(fillBtn.getAttribute("data-turn-id"), "2", "history fill button must carry the turn id");
+  w6bMoveSilently(h);
+  const before = comp.calls.dispatch.length;
+  bubble(h).dispatch("click", { target: fillBtn }); await sleep(60);
+  eq(comp.calls.dispatch.length, before, "stale history button must never write into the new composer (local)");
+  h.instance.dispose();
+
+  const hr = await mounted(w7bChatRpc);
+  const compR = hr.mountComposer(); openBubble(hr); await sleep(60);
+  const fillBtnR = bubble(hr).querySelector('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtnR);
+  w6bMoveSilently(hr, true);
+  const beforeR = compR.calls.dispatch.length;
+  bubble(hr).dispatch("click", { target: fillBtnR }); await sleep(80);
+  eq(compR.calls.dispatch.length, beforeR, "stale history button must never write into the new composer (remote)");
+  hr.instance.dispose();
+});
+
+test("Wave7B R2 P1-03: history fill A never hijacks the primary button (still fills/copies B)", async () => {
+  const h = await mounted(w7bR2Rpc);
+  const comp = h.mountComposer(); openBubble(h); await sleep(60);
+  setBubbleInput(h, "看看项目进度");
+  bubbleAction(h, "bubble-ask"); await sleep(80);
+  includes(bubble(h).innerHTML, "建议B答复文本");
+  const fillBtnA = bubble(h).querySelector('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtnA); eq(fillBtnA.getAttribute("data-turn-index"), "1", "first history fill button is draft A");
+  bubble(h).dispatch("click", { target: fillBtnA }); await sleep(60);
+  eq(comp.calls.dispatch.at(-1)?.text, W7B_HISTORY_DRAFT, "history fill A itself must fill draft A");
+  primary(h); await sleep(60);
+  const lastFill = comp.calls.dispatch.at(-1)?.text;
+  ok(lastFill === W7B_R2_B_DRAFT || h.copied.includes(W7B_R2_B_DRAFT),
+    "primary must still fill/copy suggestion B after history fill A, lastFill=" + JSON.stringify(lastFill) + " copied=" + JSON.stringify(h.copied));
+  excludes(h.copied.join("\n"), W7B_HISTORY_DRAFT, "primary must never copy the hijacked history draft A");
+  h.instance.dispose();
+});
+
+test("Wave7B R2 P1-04: clear invalidates project cache + ghost, delayed copy never resurrects, refresh stays", async () => {
+  const h = await mounted(w7bR2Rpc);
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-load-project-chat"); await sleep(60);
+  includes(bubble(h).innerHTML, "第一句历史问题", "新线程历史问题");
+  ok(bubble(h).querySelector('[data-bubble-action="steward-load-project-chat"]'), "refresh button must stay visible after project history loaded");
+  bubbleAction(h, "view-chat"); await sleep();
+  setBubbleInput(h, "再看一眼进度");
+  bubbleAction(h, "bubble-ask"); await sleep(80);
+  ok(h.document.getElementById("t3-hud-prompt-ghost"), "ghost suggestion should be showing before clear");
+  bubbleAction(h, "chat-clear"); await sleep(80);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "clear must remove the Tab ghost suggestion");
+  eq(bubble(h).querySelector('[data-bubble-action="primary"]'), null, "clear must reset to no-draft welcome (no primary)");
+  bubbleAction(h, "view-steward"); await sleep();
+  excludes(bubble(h).innerHTML, "第一句历史问题", "新线程历史答复");
+  ok(bubble(h).querySelector('[data-bubble-action="steward-load-project-chat"]'), "refresh button must return after cache invalidation");
+  h.instance.dispose();
+
+  const h2 = await mounted(w7bChatRpc);
+  const comp2 = h2.mountComposer({ editorOpts: { text: "已有内容XYZ" } });
+  openBubble(h2); await sleep(60);
+  const gate = deferred(); const copiedGated = [];
+  h2.ctx.copyText = async (t) => { copiedGated.push(t); await gate.promise; };
+  const fillBtn2 = bubble(h2).querySelector('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtn2);
+  bubble(h2).dispatch("click", { target: fillBtn2 }); await sleep(40);
+  eq(copiedGated.length, 1, "non-empty composer must fall back to gated clipboard copy");
+  bubbleAction(h2, "chat-clear"); await sleep(80);
+  gate.resolve(); await sleep(80);
+  excludes(bubble(h2).innerHTML, "草稿预览如下", "历史答复一");
+  eq(comp2.calls.dispatch.length, 0, "delayed copy must never resurrect the cleared draft into the composer");
+  h2.instance.dispose();
+});
+
+const w7bR2AutopilotHarness = async () => {
+  let seq = 10;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) { await sleep(5); return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false }; }
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "托管答复", refs: [], primary_action: { draft_prompt: "托管草稿请发送" } }, revision: 3, rounds: 1 };
+    if (a.endsWith("chat:history")) {
+      if (p.allThreads === true) return { ok: true, turns: [...W7B_T1_TURNS, ...W7B_T2_TURNS], total: 4 };
+      const turns = p.threadId === "t1" ? W7B_T1_TURNS : [];
+      return { ok: true, turns, total: turns.length };
+    }
+    if (a.endsWith("chat:clear")) return { ok: true, cleared: 2 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0, stop: 0 };
+  const stopBtn = h.document.createElement("button"); stopBtn.setAttribute("aria-label", "停止"); stopBtn.click = () => clicks.stop++; m.shell.appendChild(stopBtn);
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h);
+  return { h, m, clicks, sendBtn };
+};
+async function w7bR2WaitAutopilot(h) {
+  for (let i = 0; i < 25; i++) { if (bubble(h).innerHTML.includes("立即暂停托管")) return; await sleep(100); }
+  ok(false, "autopilot countdown bar never appeared");
+}
+
+test("Wave7B R2 P1-05: history-fill and chat-clear cancel pending autopilot (0 auto-send)", { timeout: 30000 }, async () => {
+  const a = await w7bR2AutopilotHarness();
+  await w7bR2WaitAutopilot(a.h);
+  const fillBtn = bubble(a.h).querySelector('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtn, "history fill button must exist during autopilot countdown");
+  bubble(a.h).dispatch("click", { target: fillBtn }); await sleep(150);
+  excludes(bubble(a.h).innerHTML, "立即暂停托管");
+  await sleep(3600);
+  eq(a.clicks.send, 0, "history fill must cancel the pending autopilot send");
+  a.h.instance.dispose();
+
+  const b = await w7bR2AutopilotHarness();
+  await w7bR2WaitAutopilot(b.h);
+  bubbleAction(b.h, "chat-clear"); await sleep(150);
+  excludes(bubble(b.h).innerHTML, "立即暂停托管");
+  eq(rpcCalls(b.h, "chat:clear").length, 1, "valid chat-clear must still clear the thread");
+  await sleep(3600);
+  eq(b.clicks.send, 0, "chat-clear must cancel the pending autopilot send");
+  b.h.instance.dispose();
+});
+
+test("Wave7B R2 NOTE: in-flight manual analyze + concurrent loadThread never duplicates the new Q&A", async () => {
+  const gate = deferred();
+  let includeNew = false;
+  const NEW_U = { id: 90, threadId: "t1", role: "user", text: "并发新问题XYZ", createdAtMs: 1700001000000 };
+  const NEW_A = { id: 91, threadId: "t1", role: "assistant", text: "并发答复唯一文本", draftPrompt: null, verdict: "complete", decisionKind: "ready_to_close", refs: [], createdAtMs: 1700001060000 };
+  const h = await mounted((a, p) => {
+    if (a.endsWith(":analyze")) return gate.promise.then(() => ({ ok: true, analysis: { type: "Final", verdict: "complete", text: "并发答复唯一文本", refs: [], primary_action: { draft_prompt: "" } }, revision: 3, rounds: 1 }));
+    if (a.endsWith("chat:history")) {
+      if (p.allThreads === true) return { ok: true, turns: [...W7B_T1_TURNS, ...W7B_T2_TURNS], total: 4 };
+      const base = p.threadId === "t1" ? W7B_T1_TURNS : [];
+      const turns = includeNew && p.threadId === "t1" ? [...base, NEW_U, NEW_A] : base;
+      return { ok: true, turns, total: turns.length };
+    }
+    return w7bChatRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  includes(bubble(h).innerHTML, "历史答复一");
+  setBubbleInput(h, "并发新问题XYZ");
+  bubbleAction(h, "bubble-ask");
+  for (let i = 0; i < 30 && rpcCalls(h, "analyze").length === 0; i++) await sleep(10);
+  eq(rpcCalls(h, "analyze").length, 1, "manual analyze must be in flight");
+  includeNew = true;
+  click(h, "refresh"); await sleep(100);
+  gate.resolve(); await sleep(120);
+  const html = bubble(h).innerHTML;
+  eq(html.split("并发答复唯一文本").length - 1, 1, "new answer must appear exactly once, html tail: " + html.slice(-600));
+  h.instance.dispose();
+});
+
+// Wave 7B R3 P1-06: drain the mock RPC microtasks without releasing gated writes.
+const w7bR3Flush = () => new Promise(resolve => setImmediate(resolve));
+async function w7bR3Ask(h, text) {
+  setBubbleInput(h, text);
+  bubbleAction(h, "bubble-ask");
+  await w7bR3Flush();
+}
+
+test("Wave7B R3 P1-06: B restores history before A's pending analysis settles", async t => {
+  const a = deferred();
+  const h = await mounted((action, p) => action.endsWith(":analyze") ? a.promise : w7bChatRpc(action, p));
+  t.after(() => { a.resolve(); h.instance.dispose(); });
+  h.mountComposer(); openBubble(h);
+  await w7bR3Ask(h, "旧线程待回答");
+  eq(rpcCalls(h, "analyze")[0]?.threadId, "t1");
+  local(h, "t2"); await w7bR3Flush();
+  openBubble(h); await w7bR3Flush();
+  ok(rpcCalls(h, "chat:history").some(p => p.threadId === "t2" && !p.allThreads));
+  includes(bubble(h).innerHTML, "新线程历史问题", "新线程历史答复");
+  a.resolve(w7bR2Rpc("companion:analyze", {})); await w7bR3Flush();
+  includes(bubble(h).innerHTML, "新线程历史答复");
+  excludes(bubble(h).innerHTML, "历史答复一", W7B_R2_B_FINAL.text);
+});
+
+for (const switchThread of [true, false]) {
+  const scenario = switchThread ? "A rejects during B's analysis" : "two manual writes queue in one epoch";
+  test("Wave7B R3 P1-06: refresh respects the remaining write when " + scenario, async t => {
+    const first = deferred(), second = deferred();
+    const threadId = switchThread ? "t2" : "t1";
+    const question = "本轮并发问题", answer = "本轮唯一答复";
+    const base = switchThread ? W7B_T2_TURNS : W7B_T1_TURNS;
+    const turns = [...base, { ...base[0], id: 80, text: question }, { ...base[1], id: 81, text: answer }];
+    let writes = 0, refreshes = 0;
+    const h = await mounted((action, p) => {
+      if (action.endsWith(":analyze")) return ++writes === 1 ? first.promise : second.promise;
+      if (action.endsWith("chat:history") && p.threadId === threadId && writes === 2) {
+        refreshes++;
+        return { ok: true, turns, total: turns.length };
+      }
+      return w7bChatRpc(action, p);
+    });
+    t.after(() => { first.resolve(); second.resolve(); h.instance.dispose(); });
+    h.mountComposer(); openBubble(h);
+    await w7bR3Ask(h, "第一笔挂起");
+    eq(writes, 1);
+    if (switchThread) {
+      local(h, threadId); await w7bR3Flush();
+      openBubble(h); await w7bR3Flush();
+    } else {
+      bubbleAction(h, "bubble-cancel"); await w7bR3Flush();
+    }
+    await w7bR3Ask(h, question);
+    eq(writes, switchThread ? 2 : 1, "only same-scope writes should serialize");
+    first.reject(new Error("cancelled first write")); await w7bR3Flush();
+    eq(rpcCalls(h, "analyze")[1]?.threadId, threadId);
+    click(h, "refresh"); await w7bR3Flush();
+    eq(refreshes, 1);
+    excludes(bubble(h).innerHTML, answer);
+    second.resolve({ ok: true, analysis: { ...W7B_R2_B_FINAL, text: answer }, revision: 3, rounds: 1 });
+    await w7bR3Flush();
+    eq(bubble(h).innerHTML.split(answer).length - 1, 1, "refresh must not duplicate the pending answer");
+    turns.push({ ...base[0], id: 82, text: "写入结束后可刷新" });
+    click(h, "refresh"); await w7bR3Flush();
+    includes(bubble(h).innerHTML, "写入结束后可刷新");
+  });
+}

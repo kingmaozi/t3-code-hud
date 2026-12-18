@@ -1,5 +1,6 @@
 // Steward memory actions: pin/pin-all/forget ledger claims and add/dismiss brief rules.
 
+import { narrowChatHistory } from "./chat-history";
 import { scopeSignatureOf, type CompanionClient, type LoadedScope } from "./companion-client";
 import { narrowProjectBrief } from "./handoff-types";
 import { companionErrorCode, isRecord } from "./types";
@@ -14,6 +15,8 @@ export interface StewardActionsDeps {
   readonly toast: (msg: string) => void;
   readonly fail: (error: unknown) => void;
   readonly repaint: () => void;
+  readonly onChatClearConfirmed?: () => void;
+  readonly onChatCleared?: () => void;
 }
 
 export interface StewardActions {
@@ -22,7 +25,42 @@ export interface StewardActions {
   forgetClaim(claimId: string): Promise<void>;
   dismissRule(ruleId: string): Promise<void>;
   addRule(text: string): Promise<boolean>;
+  clearChatHistory(): Promise<void>;
+  loadProjectChatHistory(): Promise<void>;
   isBusy(): boolean;
+}
+
+export function isLiveTarget(client: CompanionClient, target: LoadedScope): boolean {
+  const cur = client.scopeNow();
+  return client.epoch() === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig;
+}
+
+export function liveTargetSnapshot(
+  client: CompanionClient,
+  renderedSig: string | null,
+  hasTurns: boolean,
+): LoadedScope | null {
+  const loaded = client.loadedScope();
+  const live = client.scopeNow();
+  if (loaded === null && !hasTurns) {
+    if (live.ok) {
+      return { atEpoch: client.epoch(), remote: live.remote, sig: scopeSignatureOf(live.scope) };
+    }
+    void client.loadThread();
+    return null;
+  }
+  if (
+    loaded &&
+    loaded.atEpoch === client.epoch() &&
+    (renderedSig === null || renderedSig === loaded.sig) &&
+    live.ok &&
+    live.remote === loaded.remote &&
+    scopeSignatureOf(live.scope) === loaded.sig
+  ) {
+    return { atEpoch: loaded.atEpoch, remote: live.remote, sig: scopeSignatureOf(live.scope) };
+  }
+  void client.loadThread();
+  return null;
 }
 
 export function createStewardActions(deps: StewardActionsDeps): StewardActions {
@@ -213,5 +251,58 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     }
   };
 
-  return { pinClaim, pinAllClaims, forgetClaim, dismissRule, addRule, isBusy: () => busy };
+  const clearChatHistory = async (): Promise<void> => {
+    if (busy || deps.isDisposed() || deps.isConfigBusy() || deps.isBusy()) return;
+    const snap = snapshot();
+    if (!snap) return;
+    busy = true;
+    deps.repaint();
+    try {
+      if (!sameTarget(snap)) return;
+      deps.onChatClearConfirmed?.();
+      await client.callRpc("companion:chat:clear", {}, { op: "steward-chat-clear", target: snap });
+      if (!sameTarget(snap)) return;
+      client.state.chatTurns = [];
+      client.state.projectChatTurns = [];
+      client.state.projectChatLoaded = false;
+      client.state.lastFinal = null;
+      deps.onChatCleared?.();
+      deps.toast(tr("已开启新话题（项目记忆和红线都保留着）", "Started a new topic (project memory and rules are kept)"));
+      deps.repaint();
+    } catch (error) {
+      if (sameTarget(snap)) {
+        deps.fail(error);
+        deps.repaint();
+      }
+    } finally {
+      busy = false;
+      deps.repaint();
+    }
+  };
+
+  const loadProjectChatHistory = async (): Promise<void> => {
+    if (busy || deps.isDisposed() || deps.isConfigBusy() || deps.isBusy()) return;
+    const snap = snapshot();
+    if (!snap || snap.remote) return;
+    busy = true;
+    deps.repaint();
+    try {
+      if (!sameTarget(snap)) return;
+      const res = await client.callRpc("companion:chat:history", { allThreads: true, limit: 30 }, { op: "steward-project-chat", target: snap });
+      if (!sameTarget(snap)) return;
+      client.state.projectChatTurns = narrowChatHistory(res["turns"]);
+      client.state.projectChatLoaded = true;
+      deps.repaint();
+    } catch (error) {
+      if (sameTarget(snap)) {
+        deps.fail(error);
+        deps.repaint();
+      }
+    } finally {
+      busy = false;
+      deps.repaint();
+    }
+  };
+
+  return { pinClaim, pinAllClaims, forgetClaim, dismissRule, addRule, clearChatHistory, loadProjectChatHistory, isBusy: () => busy };
 }

@@ -8,6 +8,7 @@ import {
   type CompanionBrief,
 } from "./handoff-types";
 import type { CompanionClaim, CompanionFinal, CompanionThreadState } from "./types";
+import { renderProjectHistoryHtml, type CompanionChatTurn } from "./chat-history";
 
 export interface MemoryBookInput {
   readonly brief: CompanionBrief | null;
@@ -22,6 +23,8 @@ export interface MemoryBookInput {
   readonly busy?: boolean;
   readonly localProject?: boolean;
   readonly ruleDraft?: string;
+  readonly projectChatTurns?: readonly CompanionChatTurn[];
+  readonly projectChatLoaded?: boolean;
 }
 
 export function claimBadge(kind: string, polarity: string, tr: (zh: string, en: string) => string): string {
@@ -72,13 +75,13 @@ function renderStewardBanner(
   esc: (value: unknown) => string,
 ): string {
   const text = hint?.advisorRunning
-    ? tr("🧭 项目总管正在后台梳理全项目（Wiki / Git / 记忆库），不影响当前聊天", "🧭 Project steward is reviewing the project (Wiki / Git / memory) in the background — chat is unaffected")
+    ? tr("🧭 项目总管正在后台全面盘点进度与文档，不影响我们聊天", "🧭 Project steward is reviewing the project (Wiki / Git / memory) in the background — chat is unaffected")
     : typeof hint?.nextAdvisorTurnsRemaining === "number"
       ? tr(
-          `🧭 项目总管待命中 · 距下次自动梳理还差 ${hint.nextAdvisorTurnsRemaining} 轮（每累计 20 轮 1 次）`,
+          `🧭 项目总管待命中 · 再聊 ${hint.nextAdvisorTurnsRemaining} 轮自动全面盘点一次`,
           `🧭 Project steward standing by · ${hint.nextAdvisorTurnsRemaining} turns until next auto-review (every 20 turns)`,
         )
-      : tr("🧭 项目总管（首次基线 + 每累计 20 轮后台梳理）", "🧭 Project steward (initial baseline + auto-review every 20 turns)");
+      : tr("🧭 项目总管待命中 · 聊满 20 轮自动全面盘点一次", "🧭 Project steward (initial baseline + auto-review every 20 turns)");
   const dis = advisorDisabled || busy ? " disabled" : "";
   return `<div class="t3-comp-steward-banner"><span>${esc(text)}</span>` +
     `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="quick-advisor"${dis}>🧠 ${esc(tr("立即梳理", "Review now"))}</button></div>`;
@@ -171,21 +174,21 @@ export function renderMemoryBookHtml(input: MemoryBookInput): string {
   const current: string[] = [];
   const snap = brief?.workspaceSnapshot ?? threadState?.workspaceSummary ?? null;
   if (snap) {
-    const gitParts: string[] = [];
-    const branch = snap.branch?.trim() ?? "";
-    const head = snap.headShort?.trim() ?? "";
-    if (branch) gitParts.push(`分支：${branch}`);
-    if (head) gitParts.push(`提交：${head}`);
-    if (Number.isFinite(snap.dirtyFiles)) gitParts.push(`未提交文件：${snap.dirtyFiles}`);
-    if (gitParts.length > 0) current.push(gitParts.join(" · "));
+    if (Number.isFinite(snap.dirtyFiles)) {
+      current.push(
+        snap.dirtyFiles > 0
+          ? tr(`当前有 ${snap.dirtyFiles} 处改动待验收`, `${snap.dirtyFiles} pending changes to review`)
+          : tr("当前没有待验收的改动", "No pending changes to review"),
+      );
+    }
     const planTitle = snap.planTitle?.trim() ?? "";
     if (planTitle || snap.planTotal > 0) {
-      const progress = `计划已完成 ${snap.planCompleted}/${snap.planTotal}`;
+      const progress = `计划推进：已完成 ${snap.planCompleted}/${snap.planTotal} 步`;
       current.push(planTitle ? `${planTitle} · ${progress}` : progress);
     }
   }
   if (threadState) {
-    current.push(tr(`监工轮次：${threadState.rounds} 轮`, `Supervision rounds: ${threadState.rounds}`));
+    current.push(tr(`已自动核对 ${threadState.rounds} 轮`, `Auto-checked ${threadState.rounds} rounds`));
   }
   const finalText = lastFinal?.text.trim() ?? "";
   if (finalText) current.push(finalText);
@@ -213,11 +216,13 @@ export function renderMemoryBookHtml(input: MemoryBookInput): string {
     if (next) advisorItems.push(next);
   }
 
+  const projectHistory = renderProjectHistoryHtml(input.projectChatTurns ?? [], input.projectChatLoaded === true, input.localProject === true, busy, tr, esc);
   const handoffBtn = `<button type="button" class="t3-comp-bubble-link" data-bubble-action="bubble-handoff">📋 ${esc(tr("交接进度给新对话", "Hand off to a new chat"))}</button>`;
   return `<div class="t3-comp-memory-book">` +
     banner +
     anchoredSec +
     rulesSec +
+    projectHistory +
     renderSection("📊 当前实况与进度", current, esc) +
     renderSection("⚠️ 遗漏与风险", gaps, esc) +
     renderSection("🧠 最新借脑梳理", advisorItems, esc) +

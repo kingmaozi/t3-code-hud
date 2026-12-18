@@ -62,11 +62,11 @@ export function buildBubbleFromFinal(
   const isPredict = opts?.mode === "predict_next" || (final.verdict === "complete" && opts?.automatic === true);
   const tone: BubbleTone = isRewrite && hasDraft ? "rewrite" : toneOf(final.verdict);
   const title = isPredict
-    ? tr(`💡 预测下一步 · ${routeLabel}`, `💡 Predict next · ${routeLabel}`)
+    ? tr("💡 下一步建议", "💡 Suggested next step")
     : isRewrite && hasDraft
       ? tr("这一句说清楚了", "Said clearly now")
       : final.verdict === "missing_items"
-        ? tr(`发现遗漏 · ${routeLabel}`, `Gaps found · ${routeLabel}`)
+        ? tr("发现遗漏", "Gaps found")
         : verdictTitle(final.verdict, tr);
   return {
     tone,
@@ -198,7 +198,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     endDrag();
     host.innerHTML = "";
     const root = doc.createElement("div");
-    root.className = "t3-comp-bubble is-sidechat";
+    root.className = "t3-comp-bubble is-floating";
     root.setAttribute("role", "dialog");
     root.setAttribute("aria-label", vm.title);
     const handle = doc.createElement("div");
@@ -373,7 +373,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.innerHTML = renderBubbleMarkup(vm, { tr: opts.tr, esc: opts.esc });
       return;
     }
-    const docked = vm.docked !== false;
+    const docked = vm.docked === true;
     s.root.classList?.toggle?.("is-sidechat", docked);
     s.root.classList?.toggle?.("is-floating", !docked);
     s.root.setAttribute("aria-label", vm.title);

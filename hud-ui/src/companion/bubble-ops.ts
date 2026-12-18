@@ -5,6 +5,7 @@ import type { CompanionFinal } from "./types";
 import type { CompanionViewState } from "./companion-client";
 import { narrowAdvisorSettings, type CompanionAdvisorHint, type CompanionDecisionKind } from "./handoff-types";
 import type { MascotMicroPill } from "./mascot-anchor";
+import { splitDualDraft } from "./chat-history";
 
 export function fillBlockLabel(reason: FillBlockReason, tr: (zh: string, en: string) => string): string {
   switch (reason) {
@@ -60,8 +61,9 @@ export function deriveMicroPill(s: MicroPillSnapshot): MascotMicroPill | null {
 }
 
 export function draftLabel(draft: string): string {
-  const t = draft.trim();
-  return t.length > 24 ? `一键填入：${t.slice(0, 24)}…` : `一键填入：${t}`;
+  const { plain, tech } = splitDualDraft(draft);
+  const base = plain || tech || draft.trim();
+  return base.length > 24 ? `一键填入：${base.slice(0, 24)}…` : `一键填入：${base}`;
 }
 
 export function settingOf(target: HTMLElement): string {
@@ -73,19 +75,19 @@ export const EFFORT_OPTIONS: readonly (readonly [string, string])[] = [
 ];
 
 export const STARTER_PILLS: readonly (readonly [string, string])[] = [
-  ["starter-progress", "✦ 主会话现在在干嘛？有没有跑偏"],
-  ["starter-check", "☰ 查缺补漏：核对目标与遗漏"],
-  ["starter-next", "↺ 扫描项目进度，帮我想下一步"],
+  ["starter-progress", "✦ 团队现在忙到哪一步了？有没有跑偏"],
+  ["starter-check", "☰ 帮我核对一下：刚才有没有漏掉什么"],
+  ["starter-next", "↺ 盘点项目进度，给我下一步建议"],
 ];
 
 export function starterAskText(action: string, tr: (zh: string, en: string) => string): string | null {
   switch (action) {
     case "starter-progress":
-      return tr("主会话现在在干嘛？有没有跑偏", "What is the main session doing right now? Is it off track?");
+      return tr("团队现在忙到哪一步了？有没有跑偏", "What is the main session doing right now? Is it off track?");
     case "starter-check":
-      return tr("查缺补漏：核对现有目标、已完成项和遗漏，告诉我还差什么", "Check for gaps: review current goals, completed items, and omissions, and tell me what is still missing.");
+      return tr("帮我核对一下：刚才有没有漏掉什么", "Check for gaps: review current goals, completed items, and omissions, and tell me what is still missing.");
     case "starter-next":
-      return tr("扫描项目进度，帮我想下一步该做什么", "Scan project progress and help me figure out what to do next.");
+      return tr("盘点项目进度，给我下一步建议", "Scan project progress and help me figure out what to do next.");
     default:
       return null;
   }

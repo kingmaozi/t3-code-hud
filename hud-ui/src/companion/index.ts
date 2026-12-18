@@ -262,7 +262,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     state.threadState = null; state.claims = []; state.ledgerRevision = 0; state.lastFinal = null;
     state.evidencePreview = null; state.redactionStats = null; state.rewriteText = ""; state.forgetTerm = "";
     state.errorText = state.scopeHint = ""; state.busyOp = null; state.brief = null; state.briefMarkdown = "";
-    state.lastAdvice = null; state.briefRuleText = "";
+    state.lastAdvice = null; state.briefRuleText = ""; state.chatTurns = []; state.projectChatTurns = []; state.projectChatLoaded = false;
     flow?.reset(); syncMascot(); renderPanes();
     return true;
   };

@@ -14,6 +14,7 @@ export function narrowBackend(v: unknown): CompanionBackend | null {
 export const HANDOFF_ACTIONS = [
   "companion:brief:get", "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss",
   "companion:brief:setMode", "companion:advisor:status", "companion:advisor:run",
+  "companion:chat:history", "companion:chat:clear",
 ] as const;
 
 export type CompanionDecisionKind =
