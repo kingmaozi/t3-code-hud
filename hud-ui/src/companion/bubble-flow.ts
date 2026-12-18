@@ -188,8 +188,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const cto = state.threadState?.ctoMode ?? state.brief?.ctoMode ?? "milestone", l2Before = isAutopilotEffective(), bubbleVisible = deps.bubble()?.isVisible() === true;
     const isCompleteStop = dk === "ready_to_close" || (final.verdict === "complete" && !draft);
     const milestone = automatic && dk === "propose_next_scope" && !l2Before && cto === "milestone";
-    const shouldShow = Boolean(draft && !isCompleteStop && !l2Before && mode !== "translate_question" && final.verdict !== "waiting_user" && dk !== "ask_decision"
-      && (!automatic || milestone || dk === "fix_gap" || dk === "verify_risk" || dk === "correct_drift" || mode === "director" || mode === "ask"));
+    const shouldShow = Boolean(draft && !l2Before && mode !== "translate_question" && final.verdict !== "waiting_user" && dk !== "ask_decision"
+      && (!automatic || milestone || dk === "ready_to_close" || dk === "fix_gap" || dk === "verify_risk" || dk === "correct_drift" || mode === "director" || mode === "ask"));
     if (shouldShow && draft) {
       if (ghost?.showLive) ghost.showLive(draft, client, isAutopilotEffective, { automatic });
       else ghost?.show(draft, { sequence: automatic ? state.threadState?.sync?.sequence : undefined });

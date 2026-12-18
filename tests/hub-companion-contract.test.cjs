@@ -4175,7 +4175,7 @@ test("Wave10-5: same sequence clear cases then manual new question pops plain gh
   eq(p.ghost(), "SEED_DRAFT   ⇥ Tab");
   const clears = [
     ["no-draft insufficient", "verdict", "fix_gap", null, "insufficient_evidence"],
-    ["ready_to_close", "verdict", "ready_to_close", "READY_DRAFT", "complete"],
+    ["ready_to_close no-draft", "verdict", "ready_to_close", null, "complete"],
     ["waiting_user", "verdict", "propose_next_scope", "WAIT_DRAFT", "waiting_user"],
     ["ask_decision", "verdict", "ask_decision", "ASK_DRAFT", "complete"],
     ["translate_question", "translate_question", "propose_next_scope", "TRANS_DRAFT", "missing_items"],
@@ -4421,4 +4421,319 @@ test("Wave10 R2-2: handoff starting with the tech heading stays verbatim in prev
   primary(h); await sleep(80);
   eq(comp.calls.dispatch.at(-1)?.text, markdown, "primary must dispatch the tech-heading handoff verbatim into the cleared composer");
   h.instance.dispose(); comp.shell.remove();
+});
+
+// ---- Wave 11B: ready_to_close silent Tab ghost (non-L2) + L2 hard stop + supervision 1.2s edge retry ----
+test("Wave11B-1: automatic ready_to_close with draft pops silent Tab ghost, bubble/pill stay hidden, Tab fills without sending", async t => {
+  const p = await wave10Mount(t);
+  const clicks = { send: 0 };
+  const sendBtn = p.h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; p.m.shell.appendChild(sendBtn);
+  await p.analyze("director", true, "ready_to_close", "帮我把这些改动推送到 GitHub", "complete");
+  eq(bubble(p.h).innerHTML, "", "ready_to_close must not pop a bubble");
+  eq(microPill(p.h).hidden, true, "ready_to_close must keep the micro pill hidden");
+  eq(p.ghost(), "帮我把这些改动推送到 GitHub   ⇥ Tab", "automatic ready_to_close draft must pop the silent Tab ghost at once");
+  deep(p.writes(), [], "automatic ready_to_close must not fill before Tab");
+  eq(clicks.send, 0, "automatic ready_to_close must never click send");
+  wave10Key(p.m, "Tab");
+  deep(p.writes(), ["帮我把这些改动推送到 GitHub"], "Tab must fill the full ready_to_close draft");
+  eq(clicks.send, 0, "Tab fill must never auto-send");
+});
+
+test("Wave11B-2: automatic ready_to_close with draft under L2 hard-stops, toasts, never sends, shows no ghost", async () => {
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", decision_kind: "ready_to_close", text: "都完成了", refs: [], primary_action: { draft_prompt: "帮我把这些改动推送到 GitHub" } }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h);
+  await sleep(300);
+  ok(rpcCalls(h, "analyze").filter((p) => p.automatic).length >= 1, "L2 ready_to_close case must run through automatic analyze");
+  ok(h.toasts.some((t) => t.includes("用户需求已全部完成，托管自动结束")), "L2 ready_to_close must hard-stop with the completion toast");
+  eq(clicks.send, 0, "L2 ready_to_close must never click send");
+  eq(m.calls.dispatch.length, 0, "L2 ready_to_close must never fill the composer");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "L2 ready_to_close must show no Tab ghost");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("Wave11B-3: supervision retries a running->completed edge at 1200ms (max 3), cancels on dispose/epoch switch", async () => {
+  const source = uiSource.replace(/\bdispose:\s*disposePlugin\b/, "$&,supervision");
+  ok(source !== uiSource, "test exposure of the supervision controller failed");
+  async function mountSup() {
+    const timers = new Map(); let timerSeq = 0;
+    let syncState = "running";
+    const h = makeHarness(dom, sandbox => vm.runInNewContext(source, sandbox, { filename: "ui.js" }), {
+      rpcHandler: async (a, p) => {
+        if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: syncState, changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 1000 };
+        if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差收尾", refs: [], primary_action: { draft_prompt: "请收尾" } }, revision: 3, rounds: 1 };
+        return defaultRpc(a, p);
+      },
+    });
+    h.ctx.later = (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; };
+    h.ctx.cancelTimer = (id) => { timers.delete(id); };
+    const m = h.mountComposer();
+    const instance = await mountPlugin(h);
+    await sleep(30);
+    return {
+      h, m, instance, sup: instance.supervision, timers,
+      setSyncState(v) { syncState = v; },
+      edge: () => [...timers.values()].filter((t) => t.delay === 1200),
+      async fireEdge() {
+        const entry = [...timers.entries()].find(([, t]) => t.delay === 1200);
+        ok(entry, "expected a pending 1200ms edge-retry timer");
+        timers.delete(entry[0]); entry[1].fn(); await sleep(50);
+      },
+    };
+  }
+
+  // Success path: pending edge + running registers one 1200ms retry; firing it into
+  // candidate_done refreshes and runs the automatic director exactly once.
+  const a = await mountSup();
+  ok(a.sup && typeof a.sup.onTaskRuntime === "function" && typeof a.sup.maybeRun === "function", "expected the exposed supervision controller");
+  eq(rpcCalls(a.h, "analyze").filter((p) => p.automatic).length, 0, "initial running sync must not analyze");
+  a.sup.onTaskRuntime(true);
+  eq(a.sup.onTaskRuntime(false), true, "true->false must be a task-runtime edge");
+  await a.sup.maybeRun();
+  eq(a.edge().length, 1, "running edge must register exactly one 1200ms retry");
+  eq(rpcCalls(a.h, "analyze").length, 0, "running edge must not analyze before the retry fires");
+  a.setSyncState("candidate_done");
+  await a.fireEdge();
+  await sleep(30);
+  deep(rpcCalls(a.h, "analyze").filter((p) => p.automatic).map((p) => [p.mode, p.automatic]), [["director", true]], "retry refresh into candidate_done must run automatic director once");
+  eq(a.edge().length, 0, "consumed edge must leave no pending retry");
+  a.instance.dispose(); a.m.shell.remove();
+
+  // Always running: at most 3 quick retries, then stop (15s fallback only).
+  const b = await mountSup();
+  b.sup.onTaskRuntime(true); b.sup.onTaskRuntime(false);
+  await b.sup.maybeRun();
+  eq(b.edge().length, 1, "always-running edge must arm the first retry");
+  for (let i = 0; i < 3; i++) await b.fireEdge();
+  eq(b.edge().length, 0, "always-running edge must stop after 3 quick retries");
+  eq(rpcCalls(b.h, "analyze").filter((p) => p.automatic).length, 0, "always-running edge must never analyze");
+  await b.sup.maybeRun();
+  eq(b.edge().length, 0, "exhausted edge retries must not re-arm without a new task-runtime edge");
+  b.instance.dispose(); b.m.shell.remove();
+
+  // Dispose cancels a pending retry immediately.
+  const c = await mountSup();
+  c.sup.onTaskRuntime(true); c.sup.onTaskRuntime(false);
+  await c.sup.maybeRun();
+  eq(c.edge().length, 1, "dispose case must arm a pending retry first");
+  c.instance.dispose();
+  eq(c.edge().length, 0, "dispose must cancel the pending edge retry");
+  c.m.shell.remove();
+
+  // Epoch (thread) switch cancels a pending retry immediately.
+  const d = await mountSup();
+  d.sup.onTaskRuntime(true); d.sup.onTaskRuntime(false);
+  await d.sup.maybeRun();
+  eq(d.edge().length, 1, "epoch-switch case must arm a pending retry first");
+  local(d.h, "t2");
+  await sleep(80);
+  eq(d.edge().length, 0, "epoch switch must cancel the pending edge retry");
+  d.instance.dispose(); d.m.shell.remove();
+});
+
+// ---- Wave 11B R2 (P1-04): hidden edge-retry recheck + single-edge cap 3 + L1/L2 round budget ----
+const uiSourceSupR2 = uiSource.replace(/\bdispose:\s*disposePlugin\b/, "$&,supervision");
+async function mountSupR2({ rounds = 0 } = {}) {
+  ok(uiSourceSupR2 !== uiSource, "test exposure of the supervision controller failed");
+  const timers = new Map(); let timerSeq = 0; let arms = 0;
+  let syncState = "running";
+  const h = makeHarness(dom, sandbox => vm.runInNewContext(uiSourceSupR2, sandbox, { filename: "ui.js" }), {
+    rpcHandler: async (a, p) => {
+      if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: false, maxRounds: 5 } } };
+      if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: syncState, changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds, muted: false, lastMessageAtMs: Date.now() - 1000 };
+      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差收尾", refs: [], primary_action: { draft_prompt: "请收尾" } }, revision: 3, rounds: rounds + 1 };
+      return defaultRpc(a, p);
+    },
+  });
+  h.ctx.later = (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); if (delay === 1200) arms++; return id; };
+  h.ctx.cancelTimer = (id) => { timers.delete(id); };
+  const m = h.mountComposer();
+  const instance = await mountPlugin(h);
+  await sleep(30);
+  return {
+    h, m, instance, sup: instance.supervision,
+    arms: () => arms,
+    setSyncState(v) { syncState = v; },
+    edge: () => [...timers.values()].filter((t) => t.delay === 1200),
+    async fireEdge() {
+      const entry = [...timers.entries()].find(([, t]) => t.delay === 1200);
+      ok(entry, "expected a pending 1200ms edge-retry timer");
+      timers.delete(entry[0]); entry[1].fn(); await sleep(50);
+    },
+    async fireFallback() {
+      const entry = [...timers.entries()].find(([, t]) => t.delay === 15000);
+      ok(entry, "expected a pending 15000ms fallback timer");
+      timers.delete(entry[0]); entry[1].fn(); await sleep(50);
+    },
+  };
+}
+
+test("Wave11B R2-1: edge-retry timer rechecks document.hidden and never refreshes or analyzes in background", async () => {
+  const a = await mountSupR2();
+  ok(a.sup && typeof a.sup.onTaskRuntime === "function" && typeof a.sup.maybeRun === "function", "expected the exposed supervision controller");
+  a.sup.onTaskRuntime(true);
+  eq(a.sup.onTaskRuntime(false), true, "true->false must be a task-runtime edge");
+  await a.sup.maybeRun();
+  eq(a.edge().length, 1, "foreground running edge must arm one 1200ms retry");
+  const refreshBefore = rpcCalls(a.h, "thread:state").length;
+  const analyzeBefore = rpcCalls(a.h, "analyze").filter((p) => p.automatic).length;
+  a.h.document.hidden = true;
+  a.setSyncState("candidate_done");
+  await a.fireEdge();
+  await sleep(30);
+  eq(rpcCalls(a.h, "thread:state").length - refreshBefore, 0, "hidden edge-retry callback must not refresh");
+  eq(rpcCalls(a.h, "analyze").filter((p) => p.automatic).length - analyzeBefore, 0, "hidden edge-retry callback must not auto-analyze");
+  a.h.document.hidden = false;
+  a.instance.dispose(); a.m.shell.remove();
+});
+
+test("Wave11B R2-2: single edge caps at 3 retries across interrupted->running; only a new edge re-arms", async () => {
+  const b = await mountSupR2();
+  ok(b.sup && typeof b.sup.onTaskRuntime === "function" && typeof b.sup.maybeRun === "function", "expected the exposed supervision controller");
+  b.sup.onTaskRuntime(true);
+  eq(b.sup.onTaskRuntime(false), true, "true->false must be a task-runtime edge");
+  await b.sup.maybeRun();
+  eq(b.edge().length, 1, "single edge must arm the first retry");
+  eq(b.arms(), 1, "single edge must start with one armed retry");
+  for (let i = 0; i < 3; i++) await b.fireEdge();
+  eq(b.arms(), 3, "single edge must cap at exactly 3 armed retries while running");
+  eq(b.edge().length, 0, "exhausted edge must leave no pending retry");
+  b.setSyncState("interrupted");
+  await b.fireFallback();
+  b.setSyncState("running");
+  await b.fireFallback();
+  await sleep(30);
+  eq(b.arms(), 3, "interrupted detour must not refund the single-edge retry budget");
+  eq(b.edge().length, 0, "interrupted detour must not re-arm a retry without a new edge");
+  await b.sup.maybeRun();
+  eq(b.arms(), 3, "returning to running without a new edge must not re-arm");
+  eq(b.sup.onTaskRuntime(true), false, "false->true is not an edge");
+  eq(b.sup.onTaskRuntime(false), true, "a fresh true->false sample is a new edge");
+  await b.sup.maybeRun();
+  eq(b.edge().length, 1, "a new edge must re-arm exactly one retry");
+  eq(b.arms(), 4, "only the new edge may extend the retry count");
+  b.instance.dispose(); b.m.shell.remove();
+});
+
+test("Wave11B R2-3: rounds=maxRounds=5 still auto-analyzes for L1 read-only but stays capped for L2 autopilot", async () => {
+  async function mountBudgetCase(l2AutoSendExperimental) {
+    const h = createHarness({ rpcHandler: async (a, p) => {
+      if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental, maxRounds: 5 } } };
+      if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 5, muted: false, lastMessageAtMs: Date.now() - 1000 };
+      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差收尾", refs: [], primary_action: { draft_prompt: "请收尾" } }, revision: 3, rounds: 6 };
+      return defaultRpc(a, p);
+    } });
+    const m = h.mountComposer();
+    h.instance = await mountPlugin(h);
+    await sleep(300);
+    const count = rpcCalls(h, "analyze").filter((p) => p.automatic && p.mode === "director").length;
+    h.instance.dispose(); m.shell.remove();
+    return count;
+  }
+  eq(await mountBudgetCase(false), 1, "L1 read-only supervision must still auto-analyze at rounds=maxRounds=5");
+  eq(await mountBudgetCase(true), 0, "L2 autopilot supervision must stay capped at rounds=maxRounds=5");
+});
+
+// ---- Wave 11B R3 (P1-04): background isolation across countdown, Advisor and refresh ----
+test("Wave11B R3-1: L2 countdown stops on visibilitychange or a silent hidden transition before fill/send", async t => {
+  const cases = await Promise.all([true, false].map(async fireEvent => {
+    const h = createHarness({ rpcHandler(a, p) {
+      const result = defaultRpc(a, p);
+      if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+      if (a.endsWith("thread:state")) return { ...result, supervising: true, analyzedThrough: 0, lastMessageAtMs: Date.now() };
+      return result;
+    } });
+    const events = trackDocument(h.document);
+    const m = h.mountComposer(), clicks = { send: 0 };
+    const dispatch = m.view.dispatch.bind(m.view);
+    m.view.dispatch = tr => { dispatch(tr); m.view.state.doc = makeDoc(tr._text, false); };
+    const send = h.document.createElement("button");
+    send.setAttribute("aria-label", "发送消息"); send.click = () => clicks.send++; m.shell.appendChild(send);
+    t.after(() => { h.document.hidden = false; h.instance?.dispose(); m.shell.remove(); });
+    h.instance = await mountPlugin(h);
+    includes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停托管");
+    h.document.hidden = true;
+    if (fireEvent) events.fire("visibilitychange");
+    return { h, m, clicks, immediate: bubble(h).innerHTML };
+  }));
+  await sleep(3600);
+  deep(cases.map(({ clicks, m }) => ({ send: clicks.send, dispatch: m.calls.dispatch.length })),
+    [{ send: 0, dispatch: 0 }, { send: 0, dispatch: 0 }]);
+  excludes(cases[0].immediate, "立即暂停托管");
+  includes(cases[0].immediate, "页面切到后台，自动托管已暂停。");
+
+  const { h } = cases[0];
+  let escalations = 0;
+  const ctrl = h.hooks.createAutopilotController({ document: h.document, onStallEscalate: () => escalations++ });
+  t.after(() => ctrl.dispose());
+  const input = { supervising: true, l2AutoSendExperimental: true, muted: false, isRemote: false, verdict: "missing_items", draft: "请补齐并自测", rounds: 0, maxRounds: 5 };
+  for (let i = 0; i < 2; i++) {
+    const result = ctrl.evaluateAndSchedule(input);
+    eq(result.scheduled, false);
+    eq(result.pausedReason, "页面在后台，自动托管已暂停。");
+  }
+  eq(escalations, 0, "hidden evaluations must not trigger the consecutive-missing Advisor");
+});
+
+test("Wave11B R3-2: hidden supervision skips automatic Advisor without consuming the foreground trigger", async t => {
+  const source = uiSource.replace(/\bdispose:\s*disposePlugin\b/, "$&,createSupervisionController");
+  const h = makeHarness(dom, sandbox => vm.runInNewContext(source, sandbox, { filename: "ui.js" }));
+  const instance = await mountPlugin(h);
+  t.after(() => { h.document.hidden = false; instance.dispose(); });
+  const advisorHint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20 };
+  const threadState = { ...defaultRpc("companion:thread:state", {}), supervising: true, advisorHint };
+  const calls = [];
+  const sup = instance.createSupervisionController({
+    isDisposed: () => false, epoch: () => 1, isDocumentHidden: () => h.document.hidden,
+    snapshot: () => ({ threadState, settings: SETTINGS, busyOp: null }),
+    runAdvisor: async opts => { calls.push(opts); },
+  });
+  t.after(() => sup.dispose());
+  h.document.hidden = true;
+  await sup.maybeRun();
+  eq(calls.length, 0, "no automatic Advisor while hidden");
+  h.document.hidden = false;
+  await sup.maybeRun(); await sup.maybeRun();
+  deep(plain(calls), [{ automatic: true, trigger: "stalled_progress" }]);
+});
+
+test("Wave11B R3-3: hidden task-runtime edges and SSE timers never refresh or analyze", async t => {
+  let ready = false;
+  const h = createHarness({ rpcHandler(a, p) {
+    if (ready && a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, analyzedThrough: 0, lastMessageAtMs: Date.now() };
+    return defaultRpc(a, p);
+  } });
+  const timers = new Map();
+  h.ctx.later = (fn, delay) => { timers.set(fn, delay); return fn; };
+  h.ctx.cancelTimer = fn => timers.delete(fn);
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.document.hidden = false; h.instance.dispose(); });
+  ready = true;
+  const counts = () => ["thread:state", "analyze"].map(action => rpcCalls(h, action).length);
+  const before = counts();
+  const fire = async delay => {
+    const fn = [...timers.keys()].find(fn => timers.get(fn) === delay);
+    ok(fn, `expected a foreground ${delay}ms refresh timer`);
+    timers.delete(fn); fn(); await sleep();
+  };
+  h.document.hidden = true;
+  for (const isRunning of [true, false]) h.fireWindow("t3-hud-task-runtime", { taskRuntime: { isRunning } });
+  const armedInBackground = [...timers.values()].includes(400);
+  h.document.hidden = false;
+  h.fireWindow("t3-hub-sse-event", { event: "resync" });
+  h.document.hidden = true;
+  await fire(600);
+  deep({ armedInBackground, counts: counts() }, { armedInBackground: false, counts: before });
+  h.document.hidden = false;
+  h.fireWindow("t3-hub-sse-event", { event: "resync" });
+  await fire(600);
+  deep(counts(), before.map(n => n + 1), "visible SSE still refreshes and analyzes");
 });

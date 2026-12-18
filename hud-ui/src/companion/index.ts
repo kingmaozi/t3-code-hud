@@ -301,7 +301,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       autopilot = createAutopilotController({
         document: doc, isDisposed, epoch: client.epoch,
         scopeKey: () => { const b = client.scopeNow(); return b.ok && !b.remote ? scopeEventKey(b) : null; },
-        stillActive: () => Boolean(state.threadState?.supervising && isAutopilotEffective()
+        stillActive: () => Boolean(doc?.hidden !== true && state.threadState?.supervising && isAutopilotEffective()
           && !state.threadState.muted && state.threadState.sync?.state !== "waiting_user"),
         later: (fn, delay) => ctx.later(fn, delay), cancelTimer: (tid) => ctx.cancelTimer(tid),
         onStateChange: () => { flow?.repaint(); },
@@ -374,9 +374,11 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     fail, renderPanes: renderAll, syncMascot,
   }));
   const scheduleRefresh = (delay = 600): void => {
-    if (isDisposed()) return;
+    if (isDisposed() || doc?.hidden === true) return;
     if (sseTimer) ctx.cancelTimer(sseTimer);
-    sseTimer = ctx.later(() => { sseTimer = null; void client.loadThread(); }, delay);
+    sseTimer = ctx.later(() => {
+      sseTimer = null; if (!isDisposed() && doc?.hidden !== true) void client.loadThread();
+    }, delay);
   };
   ctx.on("route", () => onScopeEvent());
   ctx.on("context", () => onScopeEvent());

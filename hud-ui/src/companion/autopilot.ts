@@ -195,6 +195,11 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
   const attachUserListeners = (doc: Document | null): void => {
     clearListeners();
     if (!doc) return;
+    const onVisibilityChange = (): void => {
+      if (doc.hidden === true) cancel("页面切到后台，自动托管已暂停。");
+    };
+    doc.addEventListener?.("visibilitychange", onVisibilityChange);
+    listeners.push(() => doc.removeEventListener?.("visibilitychange", onVisibilityChange));
     const shell = findMainComposerShell(doc);
     const editorEl = shell?.querySelector?.('[data-testid="composer-editor"]') ?? null;
     const targets = [shell, editorEl].filter((el, idx, arr): el is Element => Boolean(el) && arr.indexOf(el) === idx);
@@ -227,6 +232,8 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
     if (input.verdict === "insufficient_evidence") return pauseWith("证据不足，自动托管已暂停，请人工确认。");
     if (!trimmed) return pauseWith("没有可自动发送的草稿，自动托管已暂停。");
     if (input.rounds >= input.maxRounds) return pauseWith(`已达最大托管轮次（${input.maxRounds} 轮），自动托管已暂停。`);
+    const doc = deps.document ?? (typeof document !== "undefined" ? document : null);
+    if (doc?.hidden === true) return pauseWith("页面在后台，自动托管已暂停。");
     if (input.verdict === "missing_items") {
       consecutiveMissing += 1;
       if (consecutiveMissing >= 2) {
@@ -237,7 +244,6 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
     }
     const risk = detectHighRiskDraft(trimmed);
     if (risk) return pauseWith(`命中高风险拦截（${risk}），已暂停自动发送，保留手工卡片。`);
-    const doc = deps.document ?? (typeof document !== "undefined" ? document : null);
     const fillOpts: SafeSendOptions = { document: doc, ...(deps.fillOptions?.() ?? {}) };
     const collected = collectComposerGuardState(fillOpts);
     if (!collected.editor || !evaluateFillGuards(collected.guards).ok) return pauseWith("输入框当前不空闲，自动托管已暂停。");
@@ -249,7 +255,7 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
     attachUserListeners(doc);
     emit();
     const stillValid = (): boolean =>
-      !isDisposed() && !hardStopped && myToken === token
+      !isDisposed() && !hardStopped && myToken === token && doc?.hidden !== true
       && (deps.epoch ? deps.epoch() === atEpoch : true)
       && (deps.scopeKey ? deps.scopeKey() === startedScope : true)
       && (deps.stillActive ? deps.stillActive() : true);

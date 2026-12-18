@@ -34,6 +34,8 @@ export interface SupervisionController {
 }
 
 const FALLBACK_MS = 15000;
+const EDGE_RETRY_MS = 1200;
+const MAX_EDGE_RETRIES = 3;
 const FRESH_WINDOW_MS = 5 * 60 * 1000;
 
 interface EpochState {
@@ -44,28 +46,40 @@ interface EpochState {
   firstSequence: number | null;
   firstLastMessageAtMs: number | null;
   pendingEdge: boolean;
+  edgeRetries: number;
   lastRunning: boolean | null;
 }
 
 export function createSupervisionController(deps: SupervisionDeps): SupervisionController {
   const newEpochState = (epoch: number): EpochState => ({
     epoch, busy: false, sequence: -1, advisorKey: "",
-    firstSequence: null, firstLastMessageAtMs: null, pendingEdge: false, lastRunning: null,
+    firstSequence: null, firstLastMessageAtMs: null, pendingEdge: false, edgeRetries: 0, lastRunning: null,
   });
   let current: EpochState = newEpochState(deps.epoch());
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  let edgeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
 
   const isDisposed = (): boolean => disposed || deps.isDisposed();
+  const cancelEdgeRetry = (): void => {
+    if (edgeRetryTimer !== null) {
+      deps.cancelTimer(edgeRetryTimer);
+      edgeRetryTimer = null;
+    }
+  };
   const syncEpoch = (): EpochState => {
     const epoch = deps.epoch();
-    if (epoch !== current.epoch) current = newEpochState(epoch);
+    if (epoch !== current.epoch) {
+      cancelEdgeRetry();
+      current = newEpochState(epoch);
+    }
     return current;
   };
 
   const maybeRun = async (): Promise<void> => {
     if (isDisposed()) return;
     const run = syncEpoch();
+    if (deps.isDocumentHidden()) cancelEdgeRetry();
     if (run.busy) return;
     let { threadState, settings, busyOp } = deps.snapshot();
     if (!threadState?.supervising || threadState.muted) return;
@@ -78,8 +92,13 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
         : null;
     }
     const maxRounds = settings?.supervision.maxRounds ?? 5;
+    const autopilotEffective = deps.isAutopilotEffective
+      ? deps.isAutopilotEffective()
+      : settings?.supervision.l2AutoSendExperimental === true;
+    let withinRoundBudget = !autopilotEffective || threadState.rounds < maxRounds;
     if (
-      threadState.rounds < maxRounds &&
+      !deps.isDocumentHidden() &&
+      withinRoundBudget &&
       (sync.state === "candidate_done" || sync.state === "waiting_user" || sync.state === "idle") &&
       sync.sequence > 0 &&
       sync.sequence > threadState.analyzedThrough &&
@@ -93,9 +112,6 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
       const msgAdvanced =
         (run.firstSequence !== null && sync.sequence > run.firstSequence && sync.changed > 0) ||
         (typeof lastMsgMs === "number" && run.firstLastMessageAtMs !== null && lastMsgMs > run.firstLastMessageAtMs);
-      const autopilotEffective = deps.isAutopilotEffective
-        ? deps.isAutopilotEffective()
-        : settings?.supervision.l2AutoSendExperimental === true;
       const fresh = run.pendingEdge || msgAdvanced || recentMessage || autopilotEffective;
       if (fresh) {
         run.busy = true;
@@ -113,15 +129,50 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
         threadState = after.threadState;
         settings = after.settings;
         busyOp = after.busyOp;
-        if (!threadState?.supervising || threadState.muted || !threadState.sync) return;
+        if (!threadState?.supervising || threadState.muted || !threadState.sync) {
+          if (deps.isDocumentHidden()) cancelEdgeRetry();
+          return;
+        }
         sync = threadState.sync;
+        const nextMaxRounds = settings?.supervision.maxRounds ?? 5;
+        const nextAutopilot = deps.isAutopilotEffective
+          ? deps.isAutopilotEffective()
+          : settings?.supervision.l2AutoSendExperimental === true;
+        withinRoundBudget = !nextAutopilot || threadState.rounds < nextMaxRounds;
       }
+    }
+    if (deps.isDocumentHidden()) {
+      cancelEdgeRetry();
+      if (sync.state === "interrupted") run.pendingEdge = false;
+    } else if (run.pendingEdge && sync.state === "running") {
+      if (
+        withinRoundBudget &&
+        busyOp !== "analyze" &&
+        !deps.isDocumentHidden() &&
+        run.edgeRetries < MAX_EDGE_RETRIES &&
+        edgeRetryTimer === null
+      ) {
+        run.edgeRetries += 1;
+        const atEpoch = run.epoch;
+        edgeRetryTimer = deps.later(() => {
+          edgeRetryTimer = null;
+          if (isDisposed() || deps.epoch() !== atEpoch || deps.isDocumentHidden()) return;
+          void deps.refresh();
+        }, EDGE_RETRY_MS);
+        if (isRecord(edgeRetryTimer) && typeof edgeRetryTimer["unref"] === "function") {
+          const unref = edgeRetryTimer["unref"];
+          unref.call(edgeRetryTimer);
+        }
+      }
+    } else {
+      cancelEdgeRetry();
+      if (sync.state === "interrupted") run.pendingEdge = false;
     }
     // M7.1 advisor radar: runs after director regardless of sync.state, deduped per
     // epoch+trigger+autoRunsUsed+sequence so polling never double-spends.
     const hint = threadState.advisorHint;
     const advisor = settings?.advisor;
-    if (deps.runAdvisor && hint?.available && hint.triggerReason && advisor?.enabled && advisor.autoEscalate &&
+    if (!deps.isDocumentHidden() && deps.runAdvisor && hint?.available && hint.triggerReason && advisor?.enabled && advisor.autoEscalate &&
       hint.cooldownRemainingSecs <= 0 && hint.autoRunsUsed < (hint.maxAutoPerThread || advisor.maxAutoPerThread) &&
       busyOp !== "advisor" && busyOp !== "analyze") {
       const key = `${run.epoch}|${hint.triggerReason}|${hint.autoRunsUsed}|${sync.sequence}`;
@@ -145,7 +196,11 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
     const was = run.lastRunning;
     run.lastRunning = running;
     const edge = was === true && running === false;
-    if (edge) run.pendingEdge = true;
+    if (edge) {
+      cancelEdgeRetry();
+      run.pendingEdge = true;
+      run.edgeRetries = 0;
+    }
     return edge;
   };
 
@@ -173,6 +228,7 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
     dispose(): void {
       disposed = true;
       if (fallbackTimer !== null) { deps.cancelTimer(fallbackTimer); fallbackTimer = null; }
+      cancelEdgeRetry();
     },
   };
 }
