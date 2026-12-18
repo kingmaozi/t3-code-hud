@@ -2375,7 +2375,7 @@ test("Wave4B R2 NOTE-2: starter pills preserve unsent draft; normal ask still cl
   eq(bubbleInput(h).value, "");
   h.instance.dispose();
   const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
-  includes(renderSrc, "!vm.draftPrompt", "!vm.primaryLabel", "!vm.evidenceText", "!vm.statusText", "vm.refs.length === 0");
+  includes(renderSrc, "!cleanDraft", "!vm.primaryLabel", "!vm.evidenceText", "!vm.statusText", "vm.refs.length === 0");
   const flowSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-flow.ts"), "utf8");
   includes(flowSrc, "runAsk(t, false)");
 });
@@ -3248,7 +3248,7 @@ test("Wave7B-1: default open is right floating window; toggle-dock flips sidecha
   h.instance.dispose();
 });
 
-test("Wave7B-2: CEO plain language, no Git jargon, dual draft folded but filled in full", async () => {
+test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep();
   includes(bubble(h).innerHTML, "技术总监 · 随时汇报", "老板好，今天先看哪块？",
@@ -3273,13 +3273,11 @@ test("Wave7B-2: CEO plain language, no Git jargon, dual draft folded but filled 
   setBubbleInput(h2, "帮我看看小窗");
   bubbleAction(h2, "bubble-ask"); await sleep(60);
   const html = bubble(h2).innerHTML;
-  includes(html, "一键填入：让小窗默认靠右停好", "展开给执行 AI 看的技术明细（老板可不看）", "工程细节XYZ");
-  excludes(html, "【大白话目标（可直接改）】");
-  ok(html.indexOf('<details class="t3-comp-details">') >= 0
-    && html.indexOf('<details class="t3-comp-details">') < html.indexOf("工程细节XYZ")
-    && html.indexOf("让小窗默认靠右停好") < html.indexOf("工程细节XYZ"), "plain first, tech folded in details");
+  includes(html, "一键填入：让小窗默认靠右停好", "让小窗默认靠右停好");
+  excludes(html, "【大白话目标（可直接改）】", "【给主 AI 的工程细节】", "展开给执行 AI 看的技术明细", "工程细节XYZ", '<details class="t3-comp-details">');
   primary(h2); await sleep();
-  eq(comp.calls.dispatch.at(-1).text, W7B_DUAL_DRAFT, "fill must insert the full dual draft");
+  eq(comp.calls.dispatch.at(-1).text, "让小窗默认靠右停好", "fill must insert only the plain draft");
+  excludes(h2.copied.join("\n"), "工程细节XYZ", "【给主 AI 的工程细节】");
   h2.instance.dispose();
 });
 
@@ -3292,7 +3290,9 @@ test("Wave7B-3: persisted thread history restores on open, fill + clear, silent 
   const fillBtn = bubble(h).querySelector('[data-bubble-action="history-fill-draft"]');
   ok(fillBtn); eq(fillBtn.getAttribute("data-turn-index"), "1");
   bubble(h).dispatch("click", { target: fillBtn }); await sleep(60);
-  eq(comp.calls.dispatch.at(-1).text, W7B_HISTORY_DRAFT, "history fill must insert the full dual draft");
+  eq(comp.calls.dispatch.at(-1).text, "把报表导出来", "history fill must insert only the plain draft");
+  includes(bubble(h).innerHTML, "把报表导出来");
+  excludes(bubble(h).innerHTML, "明细ABC", '<details class="t3-comp-details">');
   local(h, "t2"); await sleep(60);
   openBubble(h); await sleep(60);
   includes(bubble(h).innerHTML, "新线程历史问题", "新线程历史答复");
@@ -3396,12 +3396,12 @@ test("Wave7B R2 P1-03: history fill A never hijacks the primary button (still fi
   const fillBtnA = bubble(h).querySelector('[data-bubble-action="history-fill-draft"]');
   ok(fillBtnA); eq(fillBtnA.getAttribute("data-turn-index"), "1", "first history fill button is draft A");
   bubble(h).dispatch("click", { target: fillBtnA }); await sleep(60);
-  eq(comp.calls.dispatch.at(-1)?.text, W7B_HISTORY_DRAFT, "history fill A itself must fill draft A");
+  eq(comp.calls.dispatch.at(-1)?.text, "把报表导出来", "history fill A itself must fill only the plain draft A");
   primary(h); await sleep(60);
   const lastFill = comp.calls.dispatch.at(-1)?.text;
   ok(lastFill === W7B_R2_B_DRAFT || h.copied.includes(W7B_R2_B_DRAFT),
     "primary must still fill/copy suggestion B after history fill A, lastFill=" + JSON.stringify(lastFill) + " copied=" + JSON.stringify(h.copied));
-  excludes(h.copied.join("\n"), W7B_HISTORY_DRAFT, "primary must never copy the hijacked history draft A");
+  excludes(h.copied.join("\n"), "把报表导出来", "明细ABC");
   h.instance.dispose();
 });
 
@@ -3751,4 +3751,628 @@ test("Wave8 R2 P2: preempted auto analyze late DEADLINE_EXCEEDED stays silent af
   excludes(bubble(h).innerHTML, "小助手思考超时了", "小助手暂时连不上", "raw-timeout");
   ok(h.toasts.some((t) => t.includes("已钉进项目")), "late error must not overwrite pin success");
   h.instance.dispose();
+});
+
+// GhostBeta regressions: T3 Beta grid sibling placeholder, padding alignment,
+// and plain-only ghost line (Wave 10 Scheme A: no restore revival).
+test("GhostBeta-1: Beta grid sibling placeholder hidden under ghost and restored on Tab/clear; padding aligns ghost", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const { editorEl, shell } = m;
+  editorEl.setAttribute("aria-placeholder", "想问什么都可以。@ 引用文件，$ 使用技能，/ 输入命令");
+  editorEl._rect = { width: 600, height: 40, top: 102, right: 900, bottom: 142, left: 304, x: 304, y: 102 };
+  shell._rect = { width: 600, height: 80, top: 100, right: 900, bottom: 180, left: 300, x: 300, y: 100 };
+  const sibling = h.document.createElement("div");
+  sibling.className = "pointer-events-none relative col-start-1 row-start-1 text-start leading-relaxed";
+  sibling.textContent = "想问什么都可以。@ 引用文件，$ 使用技能，/ 输入命令";
+  h.document.body.appendChild(sibling);
+  const fills = [];
+  h.window.getComputedStyle = (el) => el === editorEl
+    ? { paddingLeft: "4px", paddingTop: "2px", font: "", lineHeight: "", color: "", position: "" }
+    : { paddingLeft: "0px", paddingTop: "0px", pointerEvents: el === sibling ? "none" : "", position: "" };
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document,
+    window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+  eq(ctrl.show("让它把那两处老按钮补齐并自测", { sequence: 41 }), true);
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost);
+  eq(sibling.style.visibility, "hidden", "Beta grid sibling placeholder must hide under ghost");
+  eq(ghost.style.left, "8px", "ghost left must include editor paddingLeft (304-300+4)");
+  eq(ghost.style.top, "4px", "ghost top must include editor paddingTop (102-100+2)");
+  editorEl.dispatch("keydown", { key: "Tab", target: editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  deep(fills, ["让它把那两处老按钮补齐并自测"]);
+  eq(sibling.style.visibility ?? "", "", "sibling placeholder visibility must be restored after Tab fill");
+  eq(ctrl.show("第二条预测", { sequence: 43 }), true);
+  eq(sibling.style.visibility, "hidden");
+  ctrl.clear();
+  eq(sibling.style.visibility ?? "", "", "clear must restore sibling placeholder");
+  ctrl.dispose(); shell.remove(); sibling.remove();
+});
+
+test("GhostBeta-2: dual draft shows only the plain goal in the ghost line and Tab fills only the plain draft", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document,
+    window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+  const dual = "【大白话目标（可直接改）】\n帮我把小窗调到右边\n【给主 AI 的工程细节】\n改 styles.ts";
+  eq(ctrl.show(dual, { sequence: 51 }), true);
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost);
+  eq(ghost.textContent, "帮我把小窗调到右边   ⇥ Tab");
+  excludes(ghost.textContent, "大白话目标", "工程细节", "styles.ts");
+  eq(ctrl.currentText(), "帮我把小窗调到右边", "Tab buffer must contain only the plain draft");
+  m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  deep(fills, ["帮我把小窗调到右边"], "Tab must fill only the plain draft, never the tech segment");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  eq(ctrl.show("纯单段预测词", { sequence: 52 }), true);
+  eq(h.document.getElementById("t3-hud-prompt-ghost").textContent, "纯单段预测词   ⇥ Tab");
+  ctrl.dispose(); m.shell.remove();
+});
+
+
+// GhostR2 regressions (R1 blind-review P1/P2): live scope guard, pending replay
+// guard, scoped dismissals surviving reset, exact placeholder matching, fallbacks.
+
+test("GhostR2-2: pendingShow replay and Tab recheck guard after running/muted/waiting_user/empty/user/autopilot refresh", async () => {
+  for (const label of ["running", "muted", "waiting_user", "empty", "user", "autopilot"]) {
+    const h = await mounted();
+    const m = h.mountComposer();
+    const docTrack = trackDocument(h.document);
+    const fills = [];
+    const live = { ok: true };
+    const ctrl = h.hooks.createGhostSuggestController({
+      document: h.document, window: h.window,
+      safeFill: (t) => { fills.push(t); return { filled: true }; },
+    });
+    h.document.hidden = true;
+    eq(ctrl.show("后台旧灰字-" + label, { sequence: 90, scopeKey: "t1", guard: () => live.ok }), false);
+    live.ok = false;
+    h.document.hidden = false; docTrack.fire("visibilitychange");
+    eq(h.document.getElementById("t3-hud-prompt-ghost"), null, label + " refresh must not replay stale ghost");
+    m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+    deep(fills, [], label + " Tab must not fill");
+    h.document.hidden = true;
+    eq(ctrl.show("不应挂起-" + label, { sequence: 91, scopeKey: "t1", guard: () => live.ok }), false);
+    live.ok = true;
+    h.document.hidden = false; docTrack.fire("visibilitychange");
+    eq(h.document.getElementById("t3-hud-prompt-ghost"), null, label + " guard-false show must never pend");
+    ctrl.dispose(); m.shell.remove();
+  }
+  const h = await mounted();
+  const m = h.mountComposer();
+  const fills = [];
+  const live = { ok: true };
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document, window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+  eq(ctrl.show("显示中预测", { sequence: 92, scopeKey: "t1", guard: () => live.ok }), true);
+  ok(h.document.getElementById("t3-hud-prompt-ghost"));
+  live.ok = false;
+  m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  deep(fills, [], "Tab with a flipped guard must write nothing");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  ctrl.dispose(); m.shell.remove();
+});
+
+test("GhostR2-3: dismissed scoped by scopeKey+sequence, reset keeps dismissals, FIFO cap 64 evicts oldest", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document, window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+  const key = (k) => m.editorEl.dispatch("keydown", { key: k, target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  eq(ctrl.show("t1 第五序预测", { sequence: 5, scopeKey: "t1" }), true);
+  key("Escape");
+  eq(ctrl.show("t1 第五序再弹", { sequence: 5, scopeKey: "t1" }), false);
+  eq(ctrl.show("t2 第五序预测", { sequence: 5, scopeKey: "t2" }), true, "same sequence in another scope must show");
+  key("Tab");
+  deep(fills, ["t2 第五序预测"]);
+  eq(ctrl.show("t1 切回第五序", { sequence: 5, scopeKey: "t1" }), false, "t1->t2->t1 same sequence must not reshow");
+  eq(ctrl.show("t2 切回第五序", { sequence: 5, scopeKey: "t2" }), false);
+  ctrl.reset();
+  eq(ctrl.show("reset 后 t1 第五序", { sequence: 5, scopeKey: "t1" }), false, "reset must keep scoped dismissals");
+  eq(ctrl.show("无作用域第五序", { sequence: 5 }), true, "legacy no-scopeKey dismissal is a separate key");
+  key("Tab");
+  ctrl.reset();
+  eq(ctrl.show("legacy reset 后", { sequence: 5 }), false, "reset must keep legacy dismissals too");
+  for (let s = 100; s < 170; s++) {
+    eq(ctrl.show("fifo" + s, { sequence: s, scopeKey: "tF" }), true);
+    key("Escape");
+  }
+  eq(ctrl.show("fifo 最旧应淘汰", { sequence: 100, scopeKey: "tF" }), true, "oldest dismissal must be FIFO-evicted beyond 64");
+  key("Escape");
+  eq(ctrl.show("fifo 最新仍拦截", { sequence: 169, scopeKey: "tF" }), false, "recent dismissal must survive the FIFO cap");
+  ctrl.dispose(); m.shell.remove();
+});
+
+test("GhostR2-4: no aria-placeholder — exact-token precision, interactive/descendant/disabled: guards, throwing contains()", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const btn = h.document.createElement("button");
+  btn.className = "disabled:pointer-events-none col-start-1";
+  btn.textContent = "启用按钮";
+  const exactBtn = h.document.createElement("button");
+  exactBtn.className = "pointer-events-none col-start-1";
+  exactBtn.textContent = "真按钮占位";
+  const container = h.document.createElement("div");
+  container.className = "pointer-events-none col-start-1";
+  container.textContent = "容器提示";
+  const innerBtn = h.document.createElement("button");
+  innerBtn.textContent = "点我";
+  container.appendChild(innerBtn);
+  const unrelated = h.document.createElement("div");
+  unrelated.className = "pointer-events-none relative";
+  unrelated.textContent = "无关提示文本";
+  const pure = h.document.createElement("div");
+  pure.className = "pointer-events-none col-start-1 relative";
+  pure.textContent = "纯网格占位文本";
+  const throwing = h.document.createElement("div");
+  throwing.className = "pointer-events-none col-start-1";
+  throwing.textContent = "抛错占位文本";
+  throwing.contains = () => { throw new Error("contains boom"); };
+  const siblings = [btn, exactBtn, container, unrelated, pure, throwing];
+  for (const el of siblings) h.document.body.appendChild(el);
+  h.window.getComputedStyle = () => ({ paddingLeft: "0px", paddingTop: "0px", pointerEvents: "", position: "", font: "", lineHeight: "", color: "" });
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document, window: h.window,
+    safeFill: () => ({ filled: true }),
+  });
+  let shown;
+  assert.doesNotThrow(() => { shown = ctrl.show("占位精度预测", { sequence: 71 }); });
+  eq(shown, true);
+  eq(btn.style.visibility ?? "", "", "disabled: variant must never match the exact pointer-events-none token");
+  eq(exactBtn.style.visibility ?? "", "", "interactive elements must never be hidden");
+  eq(container.style.visibility ?? "", "", "containers with interactive descendants must never be hidden");
+  eq(unrelated.style.visibility ?? "", "", "unrelated text without aria match or grid tokens must stay visible");
+  eq(pure.style.visibility, "hidden", "exact pe-none+col-start-1 non-interactive sibling hides via the grid rule");
+  eq(throwing.style.visibility ?? "", "", "throwing contains() must be skipped, not hidden, not thrown");
+  ctrl.clear();
+  eq(pure.style.visibility ?? "", "", "grid placeholder must be restored on clear");
+  ctrl.dispose(); m.shell.remove();
+  for (const el of siblings) el.remove();
+});
+
+test("GhostR2-5: blank-plain legacy dual never leaks tech segment; Infinity padding coerces to finite offset", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  m.editorEl._rect = { width: 600, height: 40, top: 102, right: 900, bottom: 142, left: 304, x: 304, y: 102 };
+  m.shell._rect = { width: 600, height: 80, top: 100, right: 900, bottom: 180, left: 300, x: 300, y: 100 };
+  h.window.getComputedStyle = (el) => el === m.editorEl
+    ? { paddingLeft: "Infinity", paddingTop: "Infinity", pointerEvents: "", position: "", font: "", lineHeight: "", color: "" }
+    : { paddingLeft: "0px", paddingTop: "0px", pointerEvents: "", position: "", font: "", lineHeight: "", color: "" };
+  const fills = [];
+  const ctrl = h.hooks.createGhostSuggestController({
+    document: h.document, window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+  const dual = "【大白话目标（可直接改）】\n【给主 AI 的工程细节】\n改 styles.ts";
+  eq(ctrl.show(dual, { sequence: 81 }), false, "blank plain segment must show nothing");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "tech-only legacy draft must never leak into the ghost");
+  deep(fills, [], "blank plain draft must fill nothing");
+  eq(ctrl.show("纯大白话预测词", { sequence: 82 }), true);
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost);
+  excludes(ghost.style.left ?? "", "Infinity");
+  excludes(ghost.style.top ?? "", "Infinity");
+  ok(Number.isFinite(Number.parseFloat(ghost.style.left)), "left must be finite: " + ghost.style.left);
+  ok(Number.isFinite(Number.parseFloat(ghost.style.top)), "top must be finite: " + ghost.style.top);
+  eq(ghost.style.left, "4px", "Infinity paddingLeft must coerce to 0 (rect delta only)");
+  eq(ghost.style.top, "2px", "Infinity paddingTop must coerce to 0 (rect delta only)");
+  eq(ctrl.currentText(), "纯大白话预测词");
+  m.editorEl.dispatch("keydown", { key: "Tab", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  deep(fills, ["纯大白话预测词"], "Tab must fill only the plain draft");
+  ctrl.dispose(); m.shell.remove();
+});
+
+
+// Wave 10 regressions: Scheme A live-only ghost (no restore revival, no
+// same-sequence deadlock) and a single plain-language draft everywhere.
+const wave10Key = (m, key) => m.editorEl.dispatch("keydown", { key, target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+function wave10ClientState(sequence) {
+  return {
+    chatTurns: [{ role: "assistant", text: "历史答复", draftPrompt: W7B_HISTORY_DRAFT, verdict: "missing_items", decisionKind: "fix_gap" }],
+    threadState: { sync: { sequence, state: "candidate_done" }, muted: false },
+    lastFinal: null,
+  };
+}
+function wave10FakeClient(threadId, state) {
+  const scope = { environmentId: "local", projectId: "p1", projectRoot: "/tmp/p1", threadId, worktreeId: "w1" };
+  return {
+    state,
+    epoch: () => 1,
+    loadedScope: () => null,
+    scopeNow: () => ({ ok: true, remote: false, scope }),
+  };
+}
+function wave10Ctrl(h, fills) {
+  return h.hooks.createGhostSuggestController({
+    document: h.document, window: h.window,
+    safeFill: (t) => { fills.push(t); return { filled: true }; },
+  });
+}
+
+test("Wave10-1: loadThread never revives a history draft ghost on open, refresh or switch-back", async () => {
+  const h = createHarness({ rpcHandler: (a, p) => w7bChatRpc(a, p) });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(150);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "history draft must not revive on first load");
+  click(h, "refresh"); await sleep(100);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "refresh must not revive from chatTurns");
+  local(h, "t2"); await sleep(120);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "thread t2 must not revive a ghost");
+  local(h, "t1"); await sleep(120);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "switch-back must not revive the old thread draft");
+  wave10Key(m, "Tab");
+  eq(m.calls.dispatch.length, 0, "Tab with no live ghost must write nothing");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("Wave10-2: Esc blocks only automatic reshow in that scope+sequence; manual same-sequence still pops", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const fills = [];
+  const ctrl = wave10Ctrl(h, fills);
+  const ghost = () => h.document.getElementById("t3-hud-prompt-ghost");
+  eq(typeof ctrl.showLive, "function", "showLive must exist");
+  eq(typeof ctrl.revalidate, "function", "revalidate must exist");
+  eq(ctrl.restore, undefined, "restore() must be deleted (Scheme A)");
+  eq(ctrl.dismiss, undefined, "dismiss() must be deleted");
+  eq(ctrl.dismissForClient, undefined, "dismissForClient() must be deleted");
+  const clientA = wave10FakeClient("tA", wave10ClientState(10));
+  const clientB = wave10FakeClient("tB", wave10ClientState(10));
+  eq(ctrl.showLive("AUTO_A", clientA, () => false, { automatic: true }), true);
+  wave10Key(m, "Escape");
+  eq(ghost(), null);
+  eq(ctrl.showLive("AUTO_A_AGAIN", clientA, () => false, { automatic: true }), false, "automatic same sequence+scope must not reshow after Esc");
+  eq(ctrl.showLive("AUTO_B", clientB, () => false, { automatic: true }), true, "Esc in scope A must not block scope B at same sequence");
+  wave10Key(m, "Escape");
+  eq(ctrl.showLive("MANUAL_A", clientA, () => false), true, "manual same-sequence question must pop despite Esc");
+  eq(ghost().textContent, "MANUAL_A   ⇥ Tab");
+  wave10Key(m, "Tab");
+  deep(fills, ["MANUAL_A"]);
+  eq(ctrl.showLive("MANUAL_A2", clientA, () => false, {}), true, "manual with empty opts must also pop");
+  ctrl.dispose(); m.shell.remove();
+});
+
+test("Wave10-3: revalidate() only clears a live ghost and never shows one", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const fills = [];
+  const ctrl = wave10Ctrl(h, fills);
+  ctrl.revalidate();
+  eq(ctrl.isVisible(), false, "revalidate on an idle controller must never show a ghost");
+  let autopilot = false;
+  const isAp = () => autopilot;
+  const scenarios = [
+    ["running", (st) => { st.threadState.sync.state = "running"; }],
+    ["waiting_user sync", (st) => { st.threadState.sync.state = "waiting_user"; }],
+    ["muted", (st) => { st.threadState.muted = true; }],
+    ["autopilot", () => { autopilot = true; }],
+    ["sequence advanced", (st) => { st.threadState.sync.sequence = 11; }],
+    ["lastFinal waiting_user", (st) => { st.lastFinal = { verdict: "waiting_user" }; }],
+    ["lastFinal ask_decision", (st) => { st.lastFinal = { verdict: "complete", decision_kind: "ask_decision" }; }],
+  ];
+  for (const [name, flip] of scenarios) {
+    autopilot = false;
+    const st = wave10ClientState(10);
+    const client = wave10FakeClient("tR", st);
+    eq(ctrl.showLive("LIVE_" + name, client, isAp, { automatic: true }), true, name + " setup must show");
+    flip(st);
+    ctrl.revalidate();
+    eq(ctrl.isVisible(), false, name + " must clear on revalidate");
+    wave10Key(m, "Tab");
+    deep(fills, [], name + " Tab after revalidate must write nothing");
+  }
+  autopilot = false;
+  const st2 = wave10ClientState(10);
+  const client2 = wave10FakeClient("tR", st2);
+  eq(ctrl.showLive("STILL_LIVE", client2, isAp, { automatic: true }), true);
+  ctrl.revalidate();
+  eq(ctrl.isVisible(), true, "revalidate must keep a still-valid live ghost");
+  wave10Key(m, "Tab");
+  deep(fills, ["STILL_LIVE"]);
+  ctrl.dispose(); m.shell.remove();
+});
+
+test("Wave10-4: hidden pending live ghost invalidated while hidden never pops when visible again", async () => {
+  const h = await mounted();
+  const docTrack = trackDocument(h.document);
+  const m = h.mountComposer();
+  const fills = [];
+  const ctrl = wave10Ctrl(h, fills);
+  const ghost = () => h.document.getElementById("t3-hud-prompt-ghost");
+  const st = wave10ClientState(10);
+  const client = wave10FakeClient("tH", st);
+  h.document.hidden = true;
+  eq(ctrl.showLive("HIDDEN_LIVE", client, () => false, { automatic: true }), false, "hidden show must pend, not display");
+  eq(ghost(), null);
+  st.threadState.sync.state = "running";
+  h.document.hidden = false; docTrack.fire("visibilitychange");
+  eq(ghost(), null, "stale pending ghost must not pop after visible");
+  wave10Key(m, "Tab");
+  deep(fills, []);
+  const st2 = wave10ClientState(10);
+  const client2 = wave10FakeClient("tH2", st2);
+  h.document.hidden = true;
+  eq(ctrl.showLive("HIDDEN_OK", client2, () => false, { automatic: true }), false);
+  h.document.hidden = false; docTrack.fire("visibilitychange");
+  eq(ghost() && ghost().textContent, "HIDDEN_OK   ⇥ Tab", "still-valid pending ghost must pop on visible");
+  ctrl.dispose(); m.shell.remove();
+});
+
+// Plugin-level harness: direct flow calls at a fixed sequence, with the
+// persisted-turns server simulation kept independent of optimistic UI state.
+async function wave10Mount(t) {
+  const source = uiSource.replace(/\bdispose:\s*disposePlugin\b/, "$&,client,flow,ghostCtrl");
+  const persistedTurns = [];
+  let sequence = 10, syncState = "candidate_done", muted = false, final = null;
+  const h = makeHarness(dom, sandbox => vm.runInNewContext(source, sandbox, { filename: "ui.js" }), {
+    rpcHandler(action, p) {
+      const base = defaultRpc(action, p);
+      if (action === "companion:supervise:start") return { ok: true, supervising: false };
+      if (action === "companion:thread:state") return { ...base, supervising: false, muted, analyzedThrough: sequence, sync: { ...base.sync, sequence, state: syncState }, lastMessageAtMs: Date.now() - 1000 };
+      if (action === "companion:analyze") {
+        if (!p.automatic) {
+          const append = turn => persistedTurns.push({ id: persistedTurns.length + 1, threadId: p.threadId, createdAtMs: Date.now(), ...turn });
+          if (p.text && p.text.trim()) append({ role: "user", text: p.text });
+          append({ role: "assistant", text: final.text, draftPrompt: final.primary_action && final.primary_action.draft_prompt ? final.primary_action.draft_prompt : null, decisionKind: final.decision_kind || null, verdict: final.verdict, refs: [] });
+        }
+        return { ...base, analysis: final };
+      }
+      if (action === "companion:chat:history") {
+        const turns = persistedTurns.filter(turn => p.allThreads || turn.threadId === p.threadId).map(turn => ({ ...turn }));
+        return { ok: true, turns, total: turns.length };
+      }
+      return base;
+    },
+  });
+  const m = h.mountComposer();
+  const instance = await mountPlugin(h);
+  t.after(() => { instance.dispose(); m.shell.remove(); });
+  ok(instance.client && instance.flow && instance.ghostCtrl, "expected access to the mounted plugin in the test VM");
+  const ghostById = () => h.document.getElementById("t3-hud-prompt-ghost");
+  const ghost = () => ghostById() ? ghostById().textContent : undefined;
+  const writes = () => m.calls.dispatch.map(tr => tr.text);
+  async function analyze(mode, automatic, decision, draft, verdict) {
+    final = { type: "Final", text: "结论:" + decision, verdict: verdict || "complete", decision_kind: decision, primary_action: draft ? { draft_prompt: draft } : null, refs: [] };
+    const before = rpcCalls(h, "analyze").length;
+    await instance.flow.runAnalyzeUnified(mode, { automatic });
+    deep(rpcCalls(h, "analyze").slice(before).map(p => [p.mode, p.automatic]), [[mode, automatic]]);
+  }
+  async function refresh(nextSequence, nextState) {
+    if (nextSequence !== undefined) sequence = nextSequence;
+    if (nextState !== undefined) syncState = nextState;
+    const before = rpcCalls(h, "chat:history").length;
+    await instance.client.loadThread();
+    eq(rpcCalls(h, "chat:history").length, before + 1);
+  }
+  function assertNoTab() {
+    const beforeWrites = writes().length;
+    wave10Key(m, "Tab");
+    eq(ghost(), undefined, "no ghost may be displayed");
+    eq(writes().length, beforeWrites, "Tab must write nothing");
+  }
+  return {
+    h, m, client: instance.client, flow: instance.flow, ghostCtrl: instance.ghostCtrl,
+    ghost, writes, analyze, refresh, persistedTurns, assertNoTab,
+    setSyncState(v) { syncState = v; }, setMuted(v) { muted = v; },
+  };
+}
+
+test("Wave10-5: same sequence clear cases then manual new question pops plain ghost at once", async t => {
+  const p = await wave10Mount(t);
+  await p.analyze("director", false, "fix_gap", "SEED_DRAFT", "missing_items");
+  eq(p.ghost(), "SEED_DRAFT   ⇥ Tab");
+  const clears = [
+    ["no-draft insufficient", "verdict", "fix_gap", null, "insufficient_evidence"],
+    ["ready_to_close", "verdict", "ready_to_close", "READY_DRAFT", "complete"],
+    ["waiting_user", "verdict", "propose_next_scope", "WAIT_DRAFT", "waiting_user"],
+    ["ask_decision", "verdict", "ask_decision", "ASK_DRAFT", "complete"],
+    ["translate_question", "translate_question", "propose_next_scope", "TRANS_DRAFT", "missing_items"],
+  ];
+  for (const [name, mode, decision, draft, verdict] of clears) {
+    eq(p.ghost(), "SEED_DRAFT   ⇥ Tab", name + " setup ghost");
+    await p.analyze(mode, false, decision, draft, verdict);
+    eq(p.ghost(), undefined, name + " must clear the old ghost immediately");
+    await p.refresh();
+    p.assertNoTab();
+    await p.analyze("director", false, "fix_gap", W7B_DUAL_DRAFT, "missing_items");
+    eq(p.ghost(), "让小窗默认靠右停好   ⇥ Tab", name + " manual new question must pop plain ghost at same sequence");
+    wave10Key(p.m, "Escape");
+    eq(p.ghost(), undefined);
+    await p.analyze("director", false, "fix_gap", "SEED_DRAFT", "missing_items");
+    eq(p.ghost(), "SEED_DRAFT   ⇥ Tab", name + " next manual must pop again (no deadlock)");
+    const before = p.writes().length;
+    wave10Key(p.m, "Tab");
+    eq(p.writes().length, before + 1, name + " Tab must fill the reseeded manual draft");
+    eq(p.writes().at(-1), "SEED_DRAFT");
+    await p.analyze("director", false, "fix_gap", "SEED_DRAFT", "missing_items");
+    eq(p.ghost(), "SEED_DRAFT   ⇥ Tab", name + " reseed for next clear case");
+  }
+});
+
+test("Wave10-6: automatic Esc blocks automatic same-sequence reshow but manual same-sequence still pops", async t => {
+  const p = await wave10Mount(t);
+  await p.analyze("director", false, "fix_gap", "SEED_W10", "missing_items");
+  eq(p.ghost(), "SEED_W10   ⇥ Tab");
+  await p.analyze("director", true, "propose_next_scope", "AUTO_W10");
+  eq(p.ghost(), "AUTO_W10   ⇥ Tab");
+  wave10Key(p.m, "Escape");
+  eq(p.ghost(), undefined);
+  await p.analyze("director", true, "propose_next_scope", "AUTO_W10_AGAIN");
+  eq(p.ghost(), undefined, "automatic same sequence must not reshow after Esc");
+  await p.refresh();
+  eq(p.ghost(), undefined, "refresh must not revive the Esc-dismissed automatic ghost");
+  await p.analyze("director", false, "fix_gap", "MANUAL_W10", "missing_items");
+  eq(p.ghost(), "MANUAL_W10   ⇥ Tab", "manual same sequence must pop despite Esc");
+  wave10Key(p.m, "Tab");
+  eq(p.writes().at(-1), "MANUAL_W10");
+});
+
+test("Wave10-7: silent local/remote switch Tab writes nothing; toggleMute clears live ghost at once", async t => {
+  const p = await wave10Mount(t);
+  await p.analyze("director", false, "fix_gap", "SILENT_SEED", "missing_items");
+  eq(p.ghost(), "SILENT_SEED   ⇥ Tab");
+  w6bMoveSilently(p.h);
+  wave10Key(p.m, "Tab");
+  deep(p.writes(), [], "Tab after silent local switch must write nothing");
+  eq(p.ghost(), undefined);
+
+  const p2 = await wave10Mount(t);
+  await p2.analyze("director", false, "fix_gap", "SILENT_SEED_R", "missing_items");
+  eq(p2.ghost(), "SILENT_SEED_R   ⇥ Tab");
+  w6bMoveSilently(p2.h, true);
+  wave10Key(p2.m, "Tab");
+  deep(p2.writes(), [], "Tab after silent remote switch must write nothing");
+  eq(p2.ghost(), undefined);
+
+  const p3 = await wave10Mount(t);
+  await p3.analyze("director", false, "fix_gap", "MUTE_SEED", "missing_items");
+  eq(p3.ghost(), "MUTE_SEED   ⇥ Tab");
+  await sleep(50);
+  click(p3.h, "mute-toggle");
+  await sleep(80);
+  eq(p3.ghost(), undefined, "toggleMute on must clear the live ghost immediately");
+});
+
+for (const signal of ["running", "waiting_user", "muted", "sequence"]) {
+  test("Wave10-8: thread reload with " + signal + " revalidates the live ghost away", async t => {
+    const p = await wave10Mount(t);
+    await p.analyze("director", false, "fix_gap", "LIVE_W10", "missing_items");
+    eq(p.ghost(), "LIVE_W10   ⇥ Tab");
+    if (signal === "sequence") await p.refresh(11);
+    else if (signal === "muted") { p.setMuted(true); await p.refresh(); }
+    else await p.refresh(undefined, signal);
+    eq(p.ghost(), undefined, signal + " reload must clear the live ghost via revalidate");
+    p.assertNoTab();
+  });
+}
+
+test("Wave10-9: drawer workspace shows and fills only the plain draft from a legacy dual draft", async () => {
+  const h = await mounted((a, p) => a.endsWith(":analyze")
+    ? { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "还差自测", refs: [], primary_action: { draft_prompt: W7B_DUAL_DRAFT } }, revision: 3, rounds: 1 }
+    : defaultRpc(a, p));
+  const comp = h.mountComposer();
+  click(h, "analyze"); await sleep(80);
+  const html = pane(h).innerHTML;
+  includes(html, "让小窗默认靠右停好");
+  excludes(html, "【大白话目标（可直接改）】", "【给主 AI 的工程细节】", "工程细节XYZ");
+  click(h, "fill-draft"); await sleep(80);
+  eq(comp.calls.dispatch.at(-1).text, "让小窗默认靠右停好", "drawer fill must insert only the plain draft");
+  h.instance.dispose(); comp.shell.remove();
+});
+
+test("Wave10-10: handoff markdown fills verbatim even when it contains dual-draft headings", async () => {
+  const markdown = "# 项目交接单\n【给主 AI 的工程细节】这一行必须原样保留\n- 第二行";
+  const h = await mounted((a, p) => a.endsWith("brief:refresh") ? { ok: true, brief: BRIEF, markdown } : defaultRpc(a, p));
+  const comp = h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "bubble-handoff"); await sleep(80);
+  eq(comp.calls.dispatch.at(-1).text, markdown, "handoff must fill the markdown verbatim");
+  h.instance.dispose(); comp.shell.remove();
+});
+
+test("Wave10-11: pure single-section draft verbatim; tech-only legacy and advisor dual drafts stay plain-only", async () => {
+  const hp = await mounted((a, p) => a.endsWith(":analyze")
+    ? { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "纯单段答复", refs: [], primary_action: { draft_prompt: "纯单段草稿XYZ" } }, revision: 3, rounds: 1 }
+    : defaultRpc(a, p));
+  const compP = hp.mountComposer(); openBubble(hp); await sleep();
+  setBubbleInput(hp, "看看纯单段");
+  bubbleAction(hp, "bubble-ask"); await sleep(80);
+  includes(bubble(hp).innerHTML, "纯单段草稿XYZ");
+  eq(hp.document.getElementById("t3-hud-prompt-ghost").textContent, "纯单段草稿XYZ   ⇥ Tab");
+  wave10Key(compP, "Tab");
+  eq(compP.calls.dispatch.at(-1).text, "纯单段草稿XYZ", "Tab must fill the pure single-section draft verbatim");
+  hp.instance.dispose(); compP.shell.remove();
+
+  const techOnly = "【大白话目标（可直接改）】\n【给主 AI 的工程细节】ONLY_TECH_XYZ";
+  const ht = await mounted((a, p) => a.endsWith(":analyze")
+    ? { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "畸形旧答复", refs: [], primary_action: { draft_prompt: techOnly } }, revision: 3, rounds: 1 }
+    : defaultRpc(a, p));
+  const compT = ht.mountComposer(); openBubble(ht); await sleep();
+  setBubbleInput(ht, "看看畸形旧草稿");
+  bubbleAction(ht, "bubble-ask"); await sleep(80);
+  excludes(bubble(ht).innerHTML, "ONLY_TECH_XYZ", "【给主 AI 的工程细节】", '<details class="t3-comp-details">');
+  eq(bubble(ht).querySelector('[data-bubble-action="primary"]'), null, "tech-only legacy draft must offer no fill button");
+  eq(ht.document.getElementById("t3-hud-prompt-ghost"), null, "tech-only legacy draft must show no ghost");
+  wave10Key(compT, "Tab");
+  eq(compT.calls.dispatch.length, 0, "tech-only legacy draft must fill nothing");
+  ht.instance.dispose(); compT.shell.remove();
+
+  const ha = await mounted((a, p) => a.endsWith("advisor:run")
+    ? { ok: true, advice: { ...ADVICE, draftPrompt: W7B_DUAL_DRAFT }, brief: BRIEF, markdown: BRIEF_MARKDOWN }
+    : defaultRpc(a, p));
+  const compA = ha.mountComposer(); openBubble(ha); await sleep();
+  bubbleAction(ha, "quick-advisor"); await sleep(80);
+  excludes(bubble(ha).innerHTML, "工程细节XYZ", "【给主 AI 的工程细节】", '<details class="t3-comp-details">');
+  primary(ha); await sleep(80);
+  eq(compA.calls.dispatch.at(-1).text, "让小窗默认靠右停好", "advisor primary must fill only the plain draft");
+  ha.instance.dispose(); compA.shell.remove();
+});
+
+// Wave 10 R2: handoff verbatim passthrough to bubble preview and primary refills.
+test("Wave10 R2-1: handoff with legacy dual separators stays verbatim through preview and primary, then resets", async () => {
+  const markdown = "# 项目交接单\n【大白话目标（可直接改）】把报表导出来\n【给主 AI 的工程细节】\n交接单后半段RAW_KEEP\n- 收尾行";
+  const h = await mounted((a) => {
+    if (a.endsWith("brief:refresh")) return { ok: true, brief: BRIEF, markdown };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "普通答复", refs: [], primary_action: { draft_prompt: W7B_DUAL_DRAFT } }, revision: 3, rounds: 1 };
+    return defaultRpc(a, {});
+  });
+  const comp = h.mountComposer({ editorOpts: { text: "主框已有字XXX" } });
+  openBubble(h); await sleep();
+  bubbleAction(h, "bubble-handoff"); await sleep(80);
+  let html = bubble(h).innerHTML;
+  ok(/<pre class="t3-comp-bubble-draft">[^<]*交接单后半段RAW_KEEP/.test(html), "handoff preview must keep RAW_KEEP verbatim: " + html.slice(-500));
+  eq(h.copied.at(-1), markdown, "handoff clipboard must keep the full markdown when composer is non-empty");
+  eq(comp.calls.dispatch.length, 0, "non-empty composer must not be overwritten");
+  primary(h); await sleep(80);
+  html = bubble(h).innerHTML;
+  eq(h.copied.at(-1), markdown, "primary with non-empty composer must copy the full handoff markdown, not a plain-truncated draft");
+  ok(/<pre class="t3-comp-bubble-draft">[^<]*交接单后半段RAW_KEEP/.test(html), "primary refill must keep bubble preview verbatim");
+  ok(bubble(h).querySelector('[data-bubble-action="primary"]'), "primary button must stay after refill");
+  comp.view.state.doc = makeDoc("", false);
+  primary(h); await sleep(80);
+  eq(comp.calls.dispatch.at(-1)?.text, markdown, "primary must dispatch the full handoff markdown into the cleared composer");
+  ok(bubble(h).querySelector('[data-bubble-action="primary"]'), "primary button must stay after a successful fill");
+  comp.view.state.doc = makeDoc("", false);
+  primary(h); await sleep(80);
+  eq(comp.calls.dispatch.at(-1)?.text, markdown, "second primary click must fill the full handoff markdown again");
+  setBubbleInput(h, "普通手动提问XYZ");
+  bubbleAction(h, "bubble-ask"); await sleep(80);
+  html = bubble(h).innerHTML;
+  includes(html, "让小窗默认靠右停好");
+  excludes(html, "交接单后半段RAW_KEEP", "工程细节XYZ", "【给主 AI 的工程细节】");
+  const copiedBefore = h.copied.length;
+  comp.view.state.doc = makeDoc("", false);
+  primary(h); await sleep(80);
+  eq(comp.calls.dispatch.at(-1)?.text, "让小窗默认靠右停好", "after a normal draft, primary must strip the tech segment again (isHandoff reset)");
+  eq(h.copied.length, copiedBefore, "successful plain fill must not copy");
+  h.instance.dispose(); comp.shell.remove();
+});
+
+test("Wave10 R2-2: handoff starting with the tech heading stays verbatim in preview and primary", async () => {
+  const markdown = "【给主 AI 的工程细节】\n交接单开头RAW_KEEP2\n- 第二行";
+  const h = await mounted((a) => a.endsWith("brief:refresh") ? { ok: true, brief: BRIEF, markdown } : defaultRpc(a, {}));
+  const comp = h.mountComposer({ editorOpts: { text: "主框已有字YYY" } });
+  openBubble(h); await sleep();
+  bubbleAction(h, "bubble-handoff"); await sleep(80);
+  const html = bubble(h).innerHTML;
+  ok(/<pre class="t3-comp-bubble-draft">[^<]*交接单开头RAW_KEEP2/.test(html), "tech-heading handoff must show a verbatim preview instead of vanishing: " + html.slice(-500));
+  eq(h.copied.at(-1), markdown, "tech-heading handoff must copy verbatim");
+  primary(h); await sleep(80);
+  eq(h.copied.at(-1), markdown, "primary must copy the tech-heading handoff verbatim, not silently no-op on an empty plain draft");
+  ok(bubble(h).querySelector('[data-bubble-action="primary"]'), "primary button must stay for the tech-heading handoff");
+  comp.view.state.doc = makeDoc("", false);
+  primary(h); await sleep(80);
+  eq(comp.calls.dispatch.at(-1)?.text, markdown, "primary must dispatch the tech-heading handoff verbatim into the cleared composer");
+  h.instance.dispose(); comp.shell.remove();
 });

@@ -3,7 +3,7 @@
 
 import type { CompanionAdvisorAdvice, CompanionAskTurn, CompanionCtoMode } from "./handoff-types";
 import { STARTER_PILLS } from "./bubble-ops";
-import { splitDualDraft } from "./chat-history";
+import { plainDraftText } from "./chat-history";
 
 export type BubbleTone = "ok" | "warn" | "info" | "ask" | "checking" | "advisor" | "rewrite";
 
@@ -13,6 +13,7 @@ export interface BubbleViewModel {
   readonly body: string;
   readonly routeLabel: string;
   readonly draftPrompt: string | null;
+  readonly isHandoff?: boolean;
   readonly refs: readonly string[];
   readonly primaryLabel: string;
   readonly secondaryLabel: string;
@@ -132,13 +133,10 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
   const refs = vm.refs.length
     ? `<div class="t3-comp-bubble-refs">${vm.refs.map((r) => `<button type="button" class="t3-comp-bubble-ref" data-bubble-action="evidence" data-ref-id="${esc(r)}">${esc(tr("看原话", "Evidence"))}</button>`).join("")}</div>`
     : "";
+  const cleanDraft = vm.draftPrompt ? (vm.isHandoff ? vm.draftPrompt : plainDraftText(vm.draftPrompt)) : "";
   let draft = "";
-  if (vm.draftPrompt && (vm.showDraftPreview || !vm.bodyInTurns)) {
-    const { plain, tech } = splitDualDraft(vm.draftPrompt);
-    if (plain) draft += `<pre class="t3-comp-bubble-draft">${esc(plain)}</pre>`;
-    if (tech) {
-      draft += `<details class="t3-comp-details"><summary>${esc(tr("展开给执行 AI 看的技术明细（老板可不看）", "Expand technical details for execution AI (optional)"))}</summary><pre class="t3-comp-bubble-draft">${esc(tech)}</pre></details>`;
-    }
+  if (cleanDraft && (vm.showDraftPreview || !vm.bodyInTurns)) {
+    draft = `<pre class="t3-comp-bubble-draft">${esc(cleanDraft)}</pre>`;
   }
   const evidence = vm.evidenceText ? `<pre class="t3-comp-bubble-draft">${esc(vm.evidenceText)}</pre>` : "";
   const status = vm.statusText ? `<p class="t3-comp-bubble-status">${esc(vm.statusText)}</p>` : "";
@@ -186,7 +184,7 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
     ? `<div class="t3-comp-autopilot-bar" role="status"><span>${esc(tr(`⚡ ${vm.autopilotSecs}s 后自动发送给主 AI（第 ${vm.autopilotRound ?? 1}/${vm.autopilotMaxRounds ?? vm.maxRounds ?? 5} 轮）`, `⚡ Auto-sending in ${vm.autopilotSecs}s (round ${vm.autopilotRound ?? 1}/${vm.autopilotMaxRounds ?? vm.maxRounds ?? 5})`))}</span>` +
       `<button type="button" class="t3-comp-autopilot-stop" data-bubble-action="autopilot-stop">${esc(tr("■ 立即暂停托管", "■ Stop autopilot"))}</button></div>`
     : "";
-  const isWelcome = turnList.length === 0 && !vm.chatHistoryHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !vm.quickSettingsOpen && !vm.draftPrompt && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
+  const isWelcome = turnList.length === 0 && !vm.chatHistoryHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !vm.quickSettingsOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
   const welcome = isWelcome
     ? `<div class="t3-comp-chat-welcome"><div class="t3-comp-welcome-mark">✦</div>` +
       `<div class="t3-comp-welcome-title">${esc(tr("老板好，今天先看哪块？", "Welcome back — what should we look at first?"))}</div>` +

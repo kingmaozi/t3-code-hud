@@ -3,6 +3,7 @@
 
 import type { CompanionFinal, CompanionRoute } from "./types";
 import { draftLabel } from "./bubble-ops";
+import { plainDraftText } from "./chat-history";
 import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel } from "./bubble-render";
 
 export type { BubbleEscHelpers, BubbleMenuModel, BubbleTone, BubbleViewModel };
@@ -54,8 +55,8 @@ export function buildBubbleFromFinal(
   tr: BubbleEscHelpers["tr"],
   opts?: { readonly automatic?: boolean; readonly mode?: string },
 ): BubbleViewModel | null {
-  const draft = final.primary_action?.draft_prompt ?? null;
-  const hasDraft = Boolean(draft && draft.trim());
+  const cleanDraft = final.primary_action?.draft_prompt ? plainDraftText(final.primary_action.draft_prompt) : null;
+  const hasDraft = Boolean(cleanDraft);
   if (opts?.automatic === true && final.decision_kind === "ready_to_close") return null;
   if (final.verdict === "complete" && opts?.automatic === true && !hasDraft) return null;
   const isRewrite = opts?.mode === "rewrite";
@@ -73,9 +74,9 @@ export function buildBubbleFromFinal(
     title,
     body: final.text,
     routeLabel,
-    draftPrompt: hasDraft ? draft : null,
+    draftPrompt: hasDraft ? cleanDraft : null,
     refs: final.refs.slice(0, 4),
-    primaryLabel: hasDraft ? draftLabel(draft!) : "",
+    primaryLabel: hasDraft ? draftLabel(cleanDraft!) : "",
     secondaryLabel: tr("先不管，这样就行", "Leave it — this is fine"),
     statusText: null,
     evidenceText: null,

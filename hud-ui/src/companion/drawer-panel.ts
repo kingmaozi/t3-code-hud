@@ -10,6 +10,7 @@ import type {
   CompanionThreadState,
 } from "./types";
 import type { CompanionAdvisorAdvice, CompanionAdvisorStatus, CompanionBrief } from "./handoff-types";
+import { plainDraftText } from "./chat-history";
 
 export interface DrawerHelpers {
   readonly tr: (zh: string, en: string) => string;
@@ -181,7 +182,7 @@ export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHel
     `</div>` +
     `<div class="t3-comp-row"><span class="t3-comp-meta">${ts?.supervising ? esc(tr("L1 连续监工进行中（只给草稿，不自动发送）", "L1 supervision on (drafts only, never auto-sends)")) : esc(tr("连续监工未开启", "Supervision off"))}</span></div></section>`;
 
-  const draft = vm.lastFinal?.primary_action?.draft_prompt ?? null;
+  const draft = vm.lastFinal?.primary_action?.draft_prompt ? plainDraftText(vm.lastFinal.primary_action.draft_prompt) : "";
   const refs = vm.lastFinal && vm.lastFinal.refs.length
     ? `<div class="t3-comp-row">${vm.lastFinal.refs
         .map((r) => `<button type="button" class="hub-btn hub-small" data-action="companion-evidence" data-id="${esc(r)}">${esc(tr("看原话", "Evidence"))}</button>`)

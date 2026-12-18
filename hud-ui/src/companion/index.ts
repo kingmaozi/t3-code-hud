@@ -67,6 +67,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       const curKey = stableThreadKey(client.scopeNow());
       if (state.threadState?.supervising === true && !scopeSwitched && curKey && (!autoArmedScopePayload || stableKeyOfPayload(autoArmedScopePayload) !== curKey)) initialBackendKey = curKey;
       void maybeAutoSupervise(); void supervision?.maybeRun();
+      ghostCtrl?.revalidate();
     },
     readRemoteProjection,
   });
@@ -77,7 +78,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     return Boolean(key && state.settings?.supervision.l2AutoSendExperimental && !autopilot?.isHardStopped()
       && (autopilotArmedThreads.has(key) || (!scopeSwitched && initialBackendKey === key)) && !manualStoppedThreads.has(key));
   };
-  const armAutopilot = (): void => { const k = stableThreadKey(client.scopeNow()); if (k) { autopilotArmedThreads.add(k); manualStoppedThreads.delete(k); } };
+  const armAutopilot = (): void => { ghostCtrl?.clear(); const k = stableThreadKey(client.scopeNow()); if (k) { autopilotArmedThreads.add(k); manualStoppedThreads.delete(k); } };
   const disarmAutopilot = (): void => { const k = stableThreadKey(client.scopeNow()); if (!k) return; autopilotArmedThreads.delete(k); if (initialBackendKey === k) initialBackendKey = ""; };
   ctx.injectStyle(COMPANION_CSS);
   function syncMascot(): void {
@@ -155,7 +156,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     await client.saveSettings(({ mutedThreads }) => ({ mutedThreads: mutedThreads.includes(threadId)
       ? mutedThreads.filter(t => t !== threadId) : [...mutedThreads, threadId] }));
     if (atEpoch !== client.epoch() || isDisposed()) return;
-    if (state.threadState) state.threadState = { ...state.threadState, muted: state.settings?.mutedThreads.includes(threadId) === true };
+    if (state.threadState) state.threadState = { ...state.threadState, muted: state.settings?.mutedThreads.includes(threadId) === true }; if (state.threadState?.muted) ghostCtrl?.clear();
     renderPanes();
     flow?.syncMicroPill();
     flow?.repaint();
@@ -263,7 +264,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     state.evidencePreview = null; state.redactionStats = null; state.rewriteText = ""; state.forgetTerm = "";
     state.errorText = state.scopeHint = ""; state.busyOp = null; state.brief = null; state.briefMarkdown = "";
     state.lastAdvice = null; state.briefRuleText = ""; state.chatTurns = []; state.projectChatTurns = []; state.projectChatLoaded = false;
-    flow?.reset(); syncMascot(); renderPanes();
+    flow?.reset(); ghostCtrl?.clear(); syncMascot(); renderPanes();
     return true;
   };
   const onScopeEvent = (): void => {

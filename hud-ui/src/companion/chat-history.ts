@@ -87,6 +87,10 @@ export function splitDualDraft(draft: string): { plain: string; tech: string } {
   return { plain, tech };
 }
 
+export function plainDraftText(draft: string): string {
+  return splitDualDraft(draft).plain;
+}
+
 function formatTurnTime(createdAtMs: number | undefined, esc: (value: unknown) => string): string {
   if (typeof createdAtMs !== "number" || !Number.isFinite(createdAtMs) || createdAtMs <= 0) return "";
   const d = new Date(createdAtMs);
@@ -97,12 +101,10 @@ function formatTurnTime(createdAtMs: number | undefined, esc: (value: unknown) =
 }
 
 function fillDraftLabel(
-  plain: string,
-  tech: string,
   draft: string,
   tr: (zh: string, en: string) => string,
 ): string {
-  const base = (plain || tech || draft).trim();
+  const base = draft.trim();
   const short = base.length > 24 ? `${base.slice(0, 24)}…` : base;
   return `${tr("一键填入：", "Fill: ")}${short}`;
 }
@@ -170,14 +172,10 @@ export function renderChatHistoryHtml(
     const who = isUser ? tr("我", "Me") : tr("技术总监", "Tech Director");
     const time = formatTurnTime(turn.createdAtMs, esc);
     let extra = "";
-    const draft = !isUser && typeof turn.draftPrompt === "string" ? turn.draftPrompt.trim() : "";
+    const draft = !isUser && typeof turn.draftPrompt === "string" ? plainDraftText(turn.draftPrompt) : "";
     if (draft) {
-      const { plain, tech } = splitDualDraft(draft);
-      if (plain) extra += `<pre class="t3-comp-bubble-draft">${esc(plain)}</pre>`;
-      if (tech) {
-        extra += `<details class="t3-comp-details"><summary>${esc(tr("展开给执行 AI 看的技术明细（老板可不看）", "Expand technical details for execution AI (optional)"))}</summary><pre class="t3-comp-bubble-draft">${esc(tech)}</pre></details>`;
-      }
-      const label = fillDraftLabel(plain, tech, draft, tr);
+      extra += `<pre class="t3-comp-bubble-draft">${esc(draft)}</pre>`;
+      const label = fillDraftLabel(draft, tr);
       const idAttr = turn.id !== undefined ? ` data-turn-id="${esc(turn.id)}"` : "";
       extra += `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="history-fill-draft" data-history-gen="${genAttr}"${idAttr} data-turn-index="${esc(index)}">${esc(label)}</button>`;
     }

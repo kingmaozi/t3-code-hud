@@ -5,7 +5,7 @@ import type { CompanionFinal } from "./types";
 import type { CompanionViewState } from "./companion-client";
 import { narrowAdvisorSettings, type CompanionAdvisorHint, type CompanionDecisionKind } from "./handoff-types";
 import type { MascotMicroPill } from "./mascot-anchor";
-import { splitDualDraft } from "./chat-history";
+import { plainDraftText } from "./chat-history";
 
 export function fillBlockLabel(reason: FillBlockReason, tr: (zh: string, en: string) => string): string {
   switch (reason) {
@@ -61,8 +61,8 @@ export function deriveMicroPill(s: MicroPillSnapshot): MascotMicroPill | null {
 }
 
 export function draftLabel(draft: string): string {
-  const { plain, tech } = splitDualDraft(draft);
-  const base = plain || tech || draft.trim();
+  const base = plainDraftText(draft);
+  if (!base) return "";
   return base.length > 24 ? `一键填入：${base.slice(0, 24)}…` : `一键填入：${base}`;
 }
 
