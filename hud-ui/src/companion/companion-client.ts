@@ -1,13 +1,12 @@
 // Companion gateway: scoped RPC queues, sanitized payloads, and versioned view state.
 import type { PluginContext } from "../drawer/types";
 import {
-  buildCompanionScope, isRecord, narrowClaims, narrowModelPresets, narrowSettings, narrowStatus, narrowThreadState, sanitizeCompanionPayload,
-  type CompanionAction, type CompanionClaim, type CompanionFinal, type CompanionMessage, type CompanionModelPreset, type CompanionRoute,
+  buildCompanionScope, companionErrorCode, isRecord, narrowAdvisorStatus, narrowClaims, narrowModelPresets, narrowProjectBrief, narrowSettings, narrowStatus, narrowThreadState, sanitizeCompanionPayload,
+  type CompanionAction, type CompanionAdvisorAdvice, type CompanionAdvisorSettings, type CompanionAdvisorStatus, type CompanionBrief, type CompanionClaim, type CompanionFinal, type CompanionMessage, type CompanionModelPreset, type CompanionRoute,
   type CompanionSettings, type CompanionThreadState, type CompanionScopeInput, type CompanionScopeResult, type CompanionRedactionOutcome, type CompanionProbeResult, type CompanionStatus,
 } from "./types";
 import { buildRemoteProjectionPayload, type createRemoteProjectionReader } from "./remote-projection";
 import { resolveSession } from "./scope";
-import { narrowAdvisorStatus, narrowProjectBrief, type CompanionAdvisorAdvice, type CompanionAdvisorSettings, type CompanionAdvisorStatus, type CompanionBrief } from "./handoff-types";
 import { narrowChatHistory, type CompanionChatTurn } from "./chat-history";
 import { isProtocolV3, narrowSessionMeta, narrowStrategyCard, scopeSignatureOf, stableStringify, type CompanionSessionMeta, type CompanionStrategyCard } from "./protocol-v3";
 
@@ -53,6 +52,12 @@ export interface CompanionClientHooks {
 }
 
 export type LoadedScope = Readonly<{ atEpoch: number; remote: boolean; sig: string }>;
+export type GrillApplyInput = { readonly op: string; readonly grillRevision?: number; readonly projectBaseRevision?: number; readonly reframe?: unknown; readonly question?: unknown; readonly decision?: unknown; readonly spec?: unknown; readonly value?: string; readonly questionId?: string; readonly choiceId?: string; readonly label?: string; readonly customText?: string; readonly approvalId?: string; readonly approvedSpecDigest?: string };
+export type StrategyApplyInput =
+  | { readonly op: "add"; readonly item: { readonly kind: string; readonly text: string; readonly id?: string } }
+  | { readonly op: "update"; readonly item: { readonly id: string; readonly kind?: string; readonly text?: string } }
+  | { readonly op: "remove"; readonly id: string } | { readonly op: "setMode"; readonly mode: "stable" | "active" }
+  | { readonly op: "setPreferences"; readonly preferences: Record<string, unknown> } | { readonly op: "packHandoff"; readonly ids: readonly string[] };
 export interface CompanionClient {
   readonly state: CompanionViewState;
   loadedScope(): LoadedScope | null; scopeNow(): CompanionScopeResult; currentScopeInput(): CompanionScopeInput;
@@ -63,7 +68,8 @@ export interface CompanionClient {
   loadSettings(): Promise<void>; loadModelsAndStatus(): Promise<void>; loadAdvisorStatus(): Promise<void>; loadThread(): Promise<void>;
   readonly isConfigSaving: () => boolean; saveSettings(patch: SettingsUpdate): Promise<boolean>;
   protocolVersion(): number; isProtocolV3(): boolean; loadStrategy(): Promise<void>;
-  setProjectMode(mode: "stable" | "active"): Promise<void>; setSessionModelOverride(modelId: string): Promise<void>; applyGrill(op: string, value?: string): Promise<void>;
+  setProjectMode(mode: "stable" | "active"): Promise<void>; setSessionModelOverride(modelId: string): Promise<void>;
+  applyGrill(input: GrillApplyInput): Promise<Record<string, unknown>>; applyStrategy(input: StrategyApplyInput): Promise<Record<string, unknown>>;
 }
 
 const WRITE_ACTIONS: ReadonlySet<string> = new Set([
@@ -153,6 +159,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     if (ts) state.threadState = { ...ts, strategySummary: { ...ts.strategySummary, mode: card.mode, revision: card.revision, count: card.items.length } };
   };
   const syncWrite = (action: CompanionAction, res: Record<string, unknown>, currentIntent: boolean): void => {
+    if (isRecord(res["strategyCard"])) syncCard(res["strategyCard"]);
     const strategy = action === "companion:strategy:apply";
     if (strategy) syncCard(res);
     const ts = state.threadState, rev = res["sessionRevision"], auth = res["authGeneration"];
@@ -228,6 +235,8 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
           if (!state.threadState) throw staleError();
           if (payload["op"] === "claimL2Attempt" && payload["authGeneration"] !== state.threadState.authGeneration) throw codedError("INVALID_PARAMS", "stale_candidate");
           payload["baseRevision"] = state.threadState.sessionRevision;
+        } else if (liveBase && action === "companion:strategy:apply" && state.strategyCard) {
+          payload["baseRevision"] = state.strategyCard.revision;
         }
         result = await rawRequest(action, payload);
       } finally {
@@ -240,6 +249,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
         }
       }
       if (hooks.isDisposed() || (scoped && epoch !== atEpoch)) throw staleError();
+      if (scoped) { const cur = scopeNow(); if (!cur.ok || scopeSignatureOf(cur.scope) !== scopeSig) throw staleError(); }
       if (isCancellable && cancelGenOf(scopeSig) !== atCancelGen) throw codedError("CANCELLED", "cancelled");
       if (action === "companion:ledger:confirm" && typeof result["revision"] === "number") state.ledgerRevision = Math.max(state.ledgerRevision, result["revision"]);
       if ((action === "companion:ledger:confirm" || action === "companion:ledger:forget") && isRecord(result["brief"])) {
@@ -315,22 +325,66 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   const changeSetting = async (action: "companion:strategy:apply" | "companion:session:apply", extra: Record<string, unknown>): Promise<void> => {
     const target = loadedScope;
     if (!target || !negotiated() || !state.threadState || pendingSettings || settingChange) return;
+    const strategy = action === "companion:strategy:apply";
     settingChange = true; renderAll();
     try {
-      const strategy = action === "companion:strategy:apply";
       if (strategy && !state.strategyCard) await loadStrategy();
       const baseRevision = strategy ? state.strategyCard?.revision : state.threadState.sessionRevision;
       if (baseRevision === undefined) throw staleError();
       await callRpc(action, { ...extra, baseRevision }, { target, liveBase: !strategy });
+    } catch (error) {
+      if (strategy && companionErrorCode(error) === "REVISION_CONFLICT") {
+        const cur = scopeNow();
+        if (epoch === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig) await loadStrategy();
+      }
+      throw error;
     } finally { settingChange = false; if (!hooks.isDisposed()) renderAll(); }
   };
   const setProjectMode = (mode: "stable" | "active") => changeSetting("companion:strategy:apply", { op: "setMode", mode });
   const setSessionModelOverride = (modelId: string) => changeSetting("companion:session:apply", { op: "setModelOverride", modelId });
 
-  const applyGrill = async (op: string, value?: string): Promise<void> => {
-    const baseRevision = state.sessionMeta?.sessionRevision ?? state.threadState?.sessionRevision;
-    await callRpc("companion:grill:apply", { op, ...(value !== undefined ? { value } : {}), ...(baseRevision !== undefined ? { baseRevision } : {}) }, { op: "grill-apply" });
+  const applyGrill = async (input: GrillApplyInput): Promise<Record<string, unknown>> => {
+    if (!negotiated()) throw codedError("PROTOCOL_RETIRED", "protocol_v3_required");
+    const target = loadedScope, payload: Record<string, unknown> = { op: input.op };
+    const keys: ReadonlyArray<Exclude<keyof GrillApplyInput, "op">> = [
+      "grillRevision", "projectBaseRevision", "reframe", "question", "decision", "spec",
+      "value", "questionId", "choiceId", "label", "customText", "approvalId", "approvedSpecDigest",
+    ];
+    for (const k of keys) if (input[k] !== undefined) payload[k] = input[k];
+    const liveRev = state.threadState?.sessionRevision ?? state.sessionMeta?.sessionRevision;
+    if (payload["baseRevision"] === undefined && typeof liveRev === "number") payload["baseRevision"] = liveRev;
+    if (input.op === "approve" && input.projectBaseRevision === undefined) {
+      if (!state.strategyCard) await loadStrategy();
+      const rev = state.strategyCard?.revision;
+      if (rev === undefined) throw codedError("COMPANION_UNAVAILABLE", "strategy_unavailable");
+      payload["projectBaseRevision"] = rev;
+    }
+    const res = await callRpc("companion:grill:apply", payload, { op: "grill-apply", ...(target ? { target } : {}) });
     if (!hooks.isDisposed()) renderAll();
+    return res;
+  };
+  const applyStrategy = async (input: StrategyApplyInput): Promise<Record<string, unknown>> => {
+    if (!negotiated()) throw codedError("PROTOCOL_RETIRED", "protocol_v3_required");
+    const target = loadedScope;
+    if (!target) throw staleError();
+    if (!state.strategyCard) await loadStrategy();
+    const card = state.strategyCard;
+    if (!card || (input.op === "remove" && !card.items.some((item) => item.id === input.id))) throw staleError();
+    const payload: Record<string, unknown> = { op: input.op, baseRevision: card.revision };
+    if (input.op === "add" || input.op === "update") payload["item"] = input.item;
+    else if (input.op === "remove") payload["id"] = input.id;
+    else if (input.op === "setMode") payload["mode"] = input.mode;
+    else if (input.op === "setPreferences") payload["preferences"] = input.preferences;
+    else if (input.op === "packHandoff") payload["ids"] = [...input.ids];
+    try {
+      return await callRpc("companion:strategy:apply", payload, { op: "strategy-apply", target, liveBase: true });
+    } catch (error) {
+      if (companionErrorCode(error) === "REVISION_CONFLICT") {
+        const cur = scopeNow();
+        if (epoch === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig) await loadStrategy();
+      }
+      throw error;
+    }
   };
   const loadThread = async (): Promise<void> => {
     if (hooks.isDisposed()) return;
@@ -434,6 +488,6 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     clearInflight: () => inflight.clear(), loadSettings, loadModelsAndStatus, loadAdvisorStatus, loadThread,
     isConfigSaving: (): boolean => pendingSettings > 0 || settingChange, saveSettings,
     protocolVersion: () => negotiated() ? 3 : 0, isProtocolV3: negotiated,
-    loadStrategy, setProjectMode, setSessionModelOverride, applyGrill,
+    loadStrategy, setProjectMode, setSessionModelOverride, applyGrill, applyStrategy,
   };
 }

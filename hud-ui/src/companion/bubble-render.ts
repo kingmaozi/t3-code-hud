@@ -1,7 +1,7 @@
 // Pure markup for the Demo-style companion bubble. Every dynamic string
 // passes through helpers.esc; buttons never contain nested tags.
 
-import type { CompanionAdvisorAdvice, CompanionAskTurn, CompanionCtoMode } from "./handoff-types";
+import type { CompanionAdvisorAdvice, CompanionAskTurn, CompanionCtoMode } from "./types";
 import { plainDraftText } from "./chat-history";
 import { renderChatComposerMarkup, renderChatTopBar, renderL2PauseBar, renderQuickChips } from "./chat-view";
 
@@ -59,6 +59,8 @@ export interface BubbleViewModel {
   readonly docked?: boolean;
   readonly bodyInTurns?: boolean;
   readonly chatHistoryHtml?: string;
+  readonly grillHtml?: string;
+  readonly strategyCandidateHtml?: string;
   readonly strategyMode?: "stable" | "active";
   readonly memoryAttention?: boolean;
 }
@@ -101,6 +103,8 @@ export interface BubbleMenuModel {
   readonly advisorBusy?: boolean;
   readonly remoteMode?: boolean;
   readonly chatHistoryHtml?: string;
+  readonly grillHtml?: string;
+  readonly strategyCandidateHtml?: string;
   readonly strategyMode?: "stable" | "active";
   readonly memoryAttention?: boolean;
 }
@@ -141,14 +145,14 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
     ? `<div class="t3-comp-bubble-actions"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="dismiss">${esc(vm.secondaryLabel)}</button>` +
       (vm.primaryLabel ? `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="primary">${esc(vm.primaryLabel)}</button>` : "") + `</div>`
     : "";
-  const isWelcome = turnList.length === 0 && !vm.chatHistoryHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
+  const isWelcome = turnList.length === 0 && !vm.chatHistoryHtml && !vm.grillHtml && !vm.strategyCandidateHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
   const bodyHtml = vm.body && !vm.bodyInTurns
     ? `<p class="t3-comp-bubble-body">${esc(vm.body)}</p>`
     : "";
   const scrollBody = vm.memoryBookOpen && vm.memoryBookHtml
-    ? error + evidence + vm.memoryBookHtml
+    ? error + evidence + status + draft + vm.memoryBookHtml
     : (isWelcome ? renderQuickChips(vm, helpers) : "") +
-      loading + error + (historyHtml || turns) + bodyHtml + advice + refs + draft + evidence + status + primaryRow;
+      loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") + refs + draft + evidence + status + primaryRow;
   return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody + `</div>`;
 }
 
@@ -168,7 +172,7 @@ export function bubbleMenuToViewModel(model: BubbleMenuModel, tr: BubbleEscHelpe
     tone: "ok", title: tr("技术总监 · 随时汇报", "Director · ask me anything"), body: "", routeLabel: model.routeLabel,
     draftPrompt: null, refs: [], primaryLabel: "", secondaryLabel: tr("先不管，这样就行", "Leave it — this is fine"),
     statusText: null, evidenceText: null, showDraftPreview: false, skinLabel: model.skinLabel,
-    turns: model.turns, chatHistoryHtml: model.chatHistoryHtml, askDraft: model.askDraft, quickSettingsOpen: model.quickSettingsOpen, livelyMotion: model.livelyMotion,
+    turns: model.turns, chatHistoryHtml: model.chatHistoryHtml, grillHtml: model.grillHtml, strategyCandidateHtml: model.strategyCandidateHtml, askDraft: model.askDraft, quickSettingsOpen: model.quickSettingsOpen, livelyMotion: model.livelyMotion,
     muted: model.muted, supervising: model.supervising, advisorEnabled: model.advisorEnabled, advisorAuto: model.advisorAuto,
     autopilotEnabled: model.autopilotEnabled, autopilotSecs: model.autopilotSecs, autopilotRound: model.autopilotRound,
     autopilotMaxRounds: model.autopilotMaxRounds, rounds: model.rounds, maxRounds: model.maxRounds,

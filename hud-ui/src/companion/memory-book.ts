@@ -1,14 +1,19 @@
-// Pure markup for the companion memory book view inside the bubble.
-// Every dynamic string passes through input.esc; buttons contain no nested tags.
+// Pure markup for the 3-layer private companion memory book drawer.
+// Every dynamic string passes through input.esc; all buttons are type="button" with no inline handlers.
 
-import {
-  humanizeAdvisorTrigger,
-  type CompanionAdvisorAdvice,
-  type CompanionAdvisorHint,
-  type CompanionBrief,
-} from "./handoff-types";
-import type { CompanionStrategyCard } from "./protocol-v3";
-import type { CompanionClaim, CompanionFinal, CompanionThreadState } from "./types";
+import type { CompanionClient, LoadedScope } from "./companion-client";
+import type { CompanionStrategyCard, CompanionStrategyItem } from "./protocol-v3";
+import { isLiveTarget } from "./scope";
+import { companionErrorCode } from "./types";
+import type {
+  CompanionAdvisorAdvice,
+  CompanionAdvisorHint,
+  CompanionBrief,
+  CompanionClaim,
+  CompanionFinal,
+  CompanionThreadState,
+  CompanionWorkingState,
+} from "./types";
 import { renderProjectHistoryHtml, type CompanionChatTurn } from "./chat-history";
 
 export interface MemoryBookInput {
@@ -19,214 +24,449 @@ export interface MemoryBookInput {
   readonly advice: CompanionAdvisorAdvice | null;
   readonly tr: (zh: string, en: string) => string;
   readonly esc: (value: unknown) => string;
-  readonly claims?: readonly CompanionClaim[];
-  readonly advisorHint?: CompanionAdvisorHint | null;
-  readonly advisorDisabled?: boolean;
   readonly busy?: boolean;
   readonly localProject?: boolean;
   readonly ruleDraft?: string;
+  readonly workingState?: CompanionWorkingState | null;
+  readonly lockedConstraints?: readonly string[];
+  readonly observations?: readonly string[];
+  readonly mutedObservations?: readonly string[];
+  readonly selectedIds?: readonly string[];
+  readonly editingRuleId?: string | null;
+  readonly editDraft?: string | null;
   readonly projectChatTurns?: readonly CompanionChatTurn[];
   readonly projectChatLoaded?: boolean;
+  // Compatibility fields kept optional until bubble-flow stops passing them; never rendered.
+  readonly claims?: readonly CompanionClaim[];
+  readonly advisorHint?: CompanionAdvisorHint | null;
+  readonly advisorDisabled?: boolean;
 }
 
-export function claimBadge(kind: string, polarity: string, tr: (zh: string, en: string) => string): string {
-  if (kind === "prohibition" || polarity === "forbid") return tr("🔴 红线", "🔴 Red line");
-  if (kind === "goal") return tr("🎯 目标", "🎯 Goal");
-  if (kind === "correction") return tr("🔄 改要求", "🔄 Change");
-  if (kind === "done_when") return tr("✅ 验收", "✅ Done when");
-  if (kind === "gap" || kind === "open_question") return tr("⚠️ 待确认", "⚠️ To confirm");
-  return tr("📌 要求", "📌 Rule");
+const EMPTY_WORKING_STATE: CompanionWorkingState = {
+  goal: "",
+  decisions: "",
+  constraints: "",
+  openQuestion: "",
+  nextStep: "",
+};
+
+function strategyItemBadge(
+  item: CompanionStrategyItem,
+  tr: (zh: string, en: string) => string,
+): { readonly label: string; readonly cls: string } {
+  if (item.source === "grill_approved") {
+    return { label: tr("已拍板 SPEC", "Approved SPEC"), cls: "is-done" };
+  }
+  if (item.source === "legacy_confirmed") {
+    return { label: tr("历史确认", "Legacy confirmed"), cls: "is-gap" };
+  }
+  switch (item.kind) {
+    case "redline":
+      return { label: tr("🔴 红线", "🔴 Red line"), cls: "is-forbid" };
+    case "goal":
+      return { label: tr("🎯 目标", "🎯 Goal"), cls: "is-goal" };
+    case "preference":
+      return { label: tr("📌 偏好", "📌 Preference"), cls: "is-req" };
+    case "spec":
+      return { label: tr("📐 SPEC", "📐 SPEC"), cls: "is-done" };
+    default:
+      return { label: tr("📌 要求", "📌 Rule"), cls: "is-req" };
+  }
 }
 
-function badgeClass(kind: string, polarity: string): string {
-  if (kind === "prohibition" || polarity === "forbid") return "is-forbid";
-  if (kind === "goal") return "is-goal";
-  if (kind === "correction") return "is-correction";
-  if (kind === "done_when") return "is-done";
-  if (kind === "gap" || kind === "open_question") return "is-gap";
-  return "is-req";
-}
-
-export function renderInlineMemoryStrip(
-  claims: readonly CompanionClaim[],
+function renderPrivacyLockHeader(
   tr: (zh: string, en: string) => string,
   esc: (value: unknown) => string,
 ): string {
-  const recent = claims.filter((c) => c.status === "anchored" && c.actor === "human").slice(-2);
-  if (recent.length === 0) return "";
-  const rows = recent.map((c) => {
-    const raw = c.text.trim();
-    const points = Array.from(raw);
-    const short = points.length > 36 ? points.slice(0, 36).join("") + "…" : raw;
-    const sup = c.supersedesId ? `<span class="t3-comp-mem-sup">🔄 ${esc(tr("替代旧要求", "Replaces earlier"))}</span>` : "";
-    return `<div class="t3-comp-mem-strip-row">` +
-      `<span class="t3-comp-mem-strip-text">🧠 ${esc(tr("已自动记下", "Auto-saved"))}：「${esc(short)}」</span>` +
-      sup +
-      `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="steward-pin-claim" data-claim-id="${esc(c.id)}">📌 ${esc(tr("钉进项目", "Pin to project"))}</button>` +
-      `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="steward-forget-claim" data-claim-id="${esc(c.id)}">× ${esc(tr("别记", "Forget"))}</button>` +
-      `</div>`;
-  }).join("");
-  return `<div class="t3-comp-mem-strip">${rows}</div>`;
+  const lockText = tr(
+    "🔒 小人独立记忆 · 主会话默认 0 可见",
+    "🔒 Companion private memory · 0% visible to main chat by default",
+  );
+  const noteText = tr(
+    "只有你确认并填入主框的提示词才会进入主对话。",
+    "Only prompts you confirm and fill into the main composer enter the main chat.",
+  );
+  return (
+    `<div class="t3-comp-mem-privacy-lock">${esc(lockText)}</div>` +
+    `<div class="t3-comp-mem-privacy-note">${esc(noteText)}</div>`
+  );
 }
 
-function renderStewardBanner(
-  hint: CompanionAdvisorHint | null,
-  advisorDisabled: boolean,
-  busy: boolean,
-  tr: (zh: string, en: string) => string,
-  esc: (value: unknown) => string,
-): string {
-  const text = hint?.advisorRunning
-    ? tr("🧭 项目总管正在后台全面盘点进度与文档，不影响我们聊天", "🧭 Project steward is reviewing the project (Wiki / Git / memory) in the background — chat is unaffected")
-    : typeof hint?.nextAdvisorTurnsRemaining === "number"
-      ? tr(
-          `🧭 项目总管待命中 · 再聊 ${hint.nextAdvisorTurnsRemaining} 轮自动全面盘点一次`,
-          `🧭 Project steward standing by · ${hint.nextAdvisorTurnsRemaining} turns until next auto-review (every 20 turns)`,
-        )
-      : tr("🧭 项目总管待命中 · 聊满 20 轮自动全面盘点一次", "🧭 Project steward (initial baseline + auto-review every 20 turns)");
-  const dis = advisorDisabled || busy ? " disabled" : "";
-  return `<div class="t3-comp-steward-banner"><span>${esc(text)}</span>` +
-    `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="quick-advisor"${dis}>🧠 ${esc(tr("立即梳理", "Review now"))}</button></div>`;
-}
-
-function renderAnchoredSection(
-  claims: readonly CompanionClaim[],
-  busy: boolean,
-  tr: (zh: string, en: string) => string,
-  esc: (value: unknown) => string,
-): string {
-  const anchored = claims.filter((c) => c.status === "anchored");
-  if (anchored.length === 0) return "";
+function renderStrategyLayer(input: MemoryBookInput, busy: boolean): string {
+  const { strategyCard, tr, esc } = input;
+  const writable = input.localProject === true;
   const dis = busy ? " disabled" : "";
-  const pinAll = `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="steward-pin-all"${dis}>📌 ${esc(tr(`一键全部钉进项目 (${anchored.length})`, `Pin all to project (${anchored.length})`))}</button>`;
-  const cards = anchored.slice(0, 8).map((c) => {
-    const sup = c.supersedesId ? `<span class="t3-comp-mem-sup">${esc(tr("替代旧要求", "Replaces earlier"))}</span>` : "";
-    const evidence = c.sourceMessageId
-      ? `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="evidence" data-ref-id="${esc(c.sourceMessageId)}">${esc(tr("看原话", "View source"))}</button>`
-      : "";
-    return `<div class="t3-comp-mem-card">` +
-      `<span class="t3-comp-mem-badge ${badgeClass(c.kind, c.polarity)}">${esc(claimBadge(c.kind, c.polarity, tr))}</span>` +
-      sup +
-      `<div class="t3-comp-mem-text">${esc(c.text)}</div>` +
-      `<div class="t3-comp-mem-actions">` +
-      `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="steward-pin-claim" data-claim-id="${esc(c.id)}"${dis}>📌 ${esc(tr("钉进项目", "Pin to project"))}</button>` +
-      evidence +
-      `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="steward-forget-claim" data-claim-id="${esc(c.id)}"${dis}>× ${esc(tr("别记", "Forget"))}</button>` +
-      `</div></div>`;
-  }).join("");
-  return `<section class="t3-comp-memory-sec"><h4><span>🧠 ${esc(tr("本会话已自动记下", "Auto-saved in this chat"))}</span>${pinAll}</h4>${cards}</section>`;
-}
+  const selected = new Set(input.selectedIds ?? []);
+  const packDis = busy || selected.size === 0 ? " disabled" : "";
+  const modeLabel =
+    strategyCard?.mode === "active"
+      ? tr("🚀 积极", "🚀 Active")
+      : tr("🛡️ 稳定", "🛡️ Stable");
+  const packBtn = writable
+    ? `<button type="button" class="t3-comp-bubble-secondary t3-comp-mem-pack-btn"` +
+      ` data-bubble-action="memory-pack-selected"${packDis}>` +
+      `${esc(tr("打包勾选项填入主框", "Pack selected into composer"))}` +
+      `</button>`
+    : "";
 
-function renderRulesSection(
-  card: CompanionStrategyCard | null,
-  localProject: boolean,
-  ruleDraft: string,
-  busy: boolean,
-  tr: (zh: string, en: string) => string,
-  esc: (value: unknown) => string,
-): string {
-  const dis = busy ? " disabled" : "";
-  const quickAdd = localProject
+  const items = strategyCard?.items ?? [];
+  const listHtml =
+    items.length === 0
+      ? `<p class="t3-comp-mem-empty">${esc(tr("暂无记录", "No records yet"))}</p>`
+      : items
+          .map((item) => {
+            const badge = strategyItemBadge(item, tr);
+            const badgeHtml = `<span class="t3-comp-mem-badge ${badge.cls}">${esc(badge.label)}</span>`;
+            if (!writable) {
+              return `<div class="t3-comp-mem-card t3-comp-rule-card">${badgeHtml}<span class="t3-comp-mem-text">${esc(item.text)}</span></div>`;
+            }
+            const checkedAttr = selected.has(item.id) ? " checked" : "";
+            const checkboxHtml =
+              `<input type="checkbox" class="t3-comp-mem-check"` +
+              ` data-memory-pack-check="true"` +
+              ` data-bubble-action="memory-pack-toggle"` +
+              ` data-rule-id="${esc(item.id)}"${checkedAttr}${dis}>`;
+            const contentHtml =
+              input.editingRuleId === item.id
+                ? `<input class="t3-comp-mem-edit-input" type="text" data-memory-edit-input="true" value="${esc(input.editDraft ?? item.text)}"${dis}>` +
+                  `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="memory-save-rule" data-rule-id="${esc(item.id)}"${dis}>${esc(tr("保存", "Save"))}</button>` +
+                  `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="memory-cancel-edit" data-rule-id="${esc(item.id)}"${dis}>${esc(tr("取消", "Cancel"))}</button>`
+                : `<span class="t3-comp-mem-text">${esc(item.text)}</span>` +
+                  `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="memory-edit-rule" data-rule-id="${esc(item.id)}"${dis}>${esc(tr("编辑", "Edit"))}</button>`;
+            const deleteHtml = `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="steward-dismiss-rule" data-rule-id="${esc(item.id)}"${dis}>×</button>`;
+            return `<div class="t3-comp-mem-card t3-comp-rule-card">${checkboxHtml}${badgeHtml}${contentHtml}${deleteHtml}</div>`;
+          })
+          .join("");
+
+  const addRowHtml = writable
     ? `<div class="t3-comp-rule-quick-add">` +
-      `<input class="t3-comp-rule-input" type="text" data-steward-rule-input="true" value="${esc(ruleDraft)}" placeholder="${esc(tr("随手补一条跨会话红线或目标…", "Add a cross-chat rule or goal…"))}">` +
+      `<select class="t3-comp-mem-kind-select" data-memory-kind-select="true"${dis}>` +
+      `<option value="redline">${esc(tr("红线", "Red line"))}</option>` +
+      `<option value="goal">${esc(tr("目标", "Goal"))}</option>` +
+      `<option value="preference">${esc(tr("偏好", "Preference"))}</option>` +
+      `</select>` +
+      `<input class="t3-comp-rule-input" type="text" data-steward-rule-input="true" value="${esc(input.ruleDraft ?? "")}" placeholder="${esc(tr("随手补一条跨会话红线或目标…", "Add a cross-chat rule or goal…"))}"${dis}>` +
       `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="steward-add-rule"${dis}>${esc(tr("记住", "Save"))}</button>` +
       `</div>`
     : "";
-  const rules = (card?.items ?? [])
-    .filter((r) => Boolean(r.text))
-    .slice(0, 8);
-  const body = rules.length === 0
-    ? `<p>${esc(tr("暂无记录", "No records yet"))}</p>`
-    : rules.map((r) => {
-        const isForbid = r.kind === "redline";
-        const badge = isForbid ? tr("🔴 红线", "🔴 Red line") : tr("📌 要求", "📌 Rule");
-        return `<div class="t3-comp-mem-card t3-comp-rule-card">` +
-          `<span class="t3-comp-mem-badge ${isForbid ? "is-forbid" : "is-req"}">${esc(badge)}</span>` +
-          `<span class="t3-comp-mem-text">${esc(r.text)}</span>` +
-          `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="steward-dismiss-rule" data-rule-id="${esc(r.id)}"${dis}>×</button>` +
-          `</div>`;
-      }).join("");
-  return `<section class="t3-comp-memory-sec"><h4>${esc("📌 我的要求与红线")}</h4>${quickAdd}${body}</section>`;
+
+  return (
+    `<section class="t3-comp-memory-sec t3-comp-mem-layer" data-mem-layer="1">` +
+    `<h4><span>${esc(tr("第 1 层 · 项目战略卡", "Layer 1 · Project Strategy Card"))}</span>` +
+    `<span class="t3-comp-mem-mode">${esc(modeLabel)}</span></h4>` +
+    packBtn +
+    listHtml +
+    addRowHtml +
+    packBtn +
+    `</section>`
+  );
 }
 
-function renderSection(
-  heading: string,
-  items: readonly string[],
-  esc: (value: unknown) => string,
-): string {
-  const list = items.length > 0
-    ? items.map((item) => `<li>${esc(item)}</li>`).join("")
-    : `<li>暂无记录</li>`;
-  return `<section class="t3-comp-memory-sec"><h4>${esc(heading)}</h4><ul>${list}</ul></section>`;
+function renderWorkingStateLayer(input: MemoryBookInput): string {
+  const { tr, esc } = input;
+  const ws =
+    input.workingState ?? input.threadState?.workingState ?? EMPTY_WORKING_STATE;
+  const emptyText = tr("暂无", "None");
+  const rows: readonly (readonly [string, string])[] = [
+    [tr("目标", "Goal"), ws.goal],
+    [tr("已定决策", "Decisions"), ws.decisions],
+    [tr("临时约束", "Temp constraints"), ws.constraints],
+    [tr("待解问题", "Open question"), ws.openQuestion],
+    [tr("下一步", "Next step"), ws.nextStep],
+  ];
+  const rowsHtml = rows
+    .map(
+      ([label, val]) =>
+        `<div class="t3-comp-mem-work-row">` +
+        `<span class="t3-comp-mem-work-label">${esc(label)}</span>` +
+        `<span class="t3-comp-mem-work-value">${esc(val.trim() || emptyText)}</span>` +
+        `</div>`,
+    )
+    .join("");
+
+  const locked =
+    input.lockedConstraints ?? input.threadState?.lockedConstraints ?? [];
+  const lockedBody =
+    locked.length > 0
+      ? `<ul class="t3-comp-mem-locked-list">${locked.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`
+      : `<p class="t3-comp-mem-empty">${esc(emptyText)}</p>`;
+
+  return (
+    `<section class="t3-comp-memory-sec t3-comp-mem-layer" data-mem-layer="2">` +
+    `<h4>${esc(tr("第 2 层 · 当前会话工作态", "Layer 2 · Current Session Working State"))}</h4>` +
+    rowsHtml +
+    `<div class="t3-comp-mem-locked">` +
+    `<div class="t3-comp-mem-locked-title">${esc(tr("宿主锁死红线（清空私聊不解除）", "Host-locked red lines (persist across chat clear)"))}</div>` +
+    lockedBody +
+    `</div>` +
+    `</section>`
+  );
+}
+
+function renderObservationsLayer(input: MemoryBookInput, busy: boolean): string {
+  const { tr, esc } = input;
+  const writable = input.localProject === true;
+  const dis = busy ? " disabled" : "";
+  const muted = new Set(input.mutedObservations ?? []);
+  const observations = (input.observations ?? []).filter((obs) => !muted.has(obs));
+  const body =
+    observations.length === 0
+      ? `<p class="t3-comp-mem-empty">${esc(tr("暂无观察", "No observations yet"))}</p>`
+      : observations
+          .map((obs) => {
+            const actionsHtml = writable
+              ? `<div class="t3-comp-mem-obs-actions">` +
+                `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="memory-corrective-fill" data-observation-text="${esc(obs)}"${dis}>${esc(tr("生成纠偏词填入主框", "Generate corrective prompt"))}</button>` +
+                `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="memory-mute-observation" data-observation-text="${esc(obs)}"${dis}>${esc(tr("不再提醒", "Don't remind"))}</button>` +
+                `</div>`
+              : "";
+            return `<div class="t3-comp-mem-card t3-comp-mem-obs-card"><span class="t3-comp-mem-obs-text">${esc(obs)}</span>${actionsHtml}</div>`;
+          })
+          .join("");
+
+  return (
+    `<section class="t3-comp-memory-sec t3-comp-mem-layer" data-mem-layer="3">` +
+    `<h4>${esc(tr("第 3 层 · 监工观察", "Layer 3 · Supervisor Observations"))}</h4>` +
+    body +
+    `</section>`
+  );
 }
 
 export function renderMemoryBookHtml(input: MemoryBookInput): string {
-  const { brief, threadState, lastFinal, advice, tr, esc } = input;
-  const hint = input.advisorHint !== undefined ? input.advisorHint : (threadState?.advisorHint ?? null);
+  const { tr, esc } = input;
   const busy = input.busy === true;
-  const advisorDisabled = input.advisorDisabled === true;
-
-  const banner = input.localProject !== false
-    ? renderStewardBanner(hint, advisorDisabled, busy, tr, esc)
-    : "";
-  const anchoredSec = renderAnchoredSection(input.claims ?? [], busy, tr, esc);
-  const rulesSec = renderRulesSection(input.strategyCard, input.localProject === true, input.ruleDraft ?? "", busy, tr, esc);
-
-  const current: string[] = [];
-  const snap = brief?.workspaceSnapshot ?? threadState?.workspaceSummary ?? null;
-  if (snap) {
-    if (Number.isFinite(snap.dirtyFiles)) {
-      current.push(
-        snap.dirtyFiles > 0
-          ? tr(`当前有 ${snap.dirtyFiles} 处改动待验收`, `${snap.dirtyFiles} pending changes to review`)
-          : tr("当前没有待验收的改动", "No pending changes to review"),
-      );
-    }
-    const planTitle = snap.planTitle?.trim() ?? "";
-    if (planTitle || snap.planTotal > 0) {
-      const progress = `计划推进：已完成 ${snap.planCompleted}/${snap.planTotal} 步`;
-      current.push(planTitle ? `${planTitle} · ${progress}` : progress);
-    }
-  }
-  if (threadState) {
-    current.push(tr(`已自动核对 ${threadState.rounds} 轮`, `Auto-checked ${threadState.rounds} rounds`));
-  }
-  const finalText = lastFinal?.text.trim() ?? "";
-  if (finalText) current.push(finalText);
-
-  const gaps = (brief?.openGaps ?? [])
-    .map((g) => g.text.trim())
-    .filter(Boolean)
-    .slice(0, 6);
-  if (lastFinal?.verdict === "missing_items" && finalText && !gaps.includes(finalText)) {
-    gaps.push(finalText);
-  }
-
-  const advisorItems: string[] = [];
-  const latestNote = brief?.advisorNotes?.[0] ?? null;
-  if (latestNote && latestNote.summary.trim()) {
-    advisorItems.push(latestNote.summary.trim());
-    if (latestNote.trigger) {
-      const triggerLine = humanizeAdvisorTrigger(latestNote.trigger, tr);
-      if (triggerLine) advisorItems.push(triggerLine);
-    }
-  } else if (advice) {
-    const summary = advice.summary.trim();
-    if (summary) advisorItems.push(summary);
-    const next = advice.nextSuggestion?.trim() ?? "";
-    if (next) advisorItems.push(next);
-  }
-
-  const projectHistory = renderProjectHistoryHtml(input.projectChatTurns ?? [], input.projectChatLoaded === true, input.localProject === true, busy, tr, esc);
-  const handoffBtn = `<button type="button" class="t3-comp-bubble-link" data-bubble-action="bubble-handoff">📋 ${esc(tr("交接进度给新对话", "Hand off to a new chat"))}</button>`;
-  return `<div class="t3-comp-memory-book">` +
-    banner +
-    anchoredSec +
-    rulesSec +
+  const projectHistory = renderProjectHistoryHtml(
+    input.projectChatTurns ?? [],
+    input.projectChatLoaded === true,
+    input.localProject === true,
+    busy,
+    tr,
+    esc,
+  );
+  return (
+    `<div class="t3-comp-memory-book">` +
+    renderPrivacyLockHeader(tr, esc) +
+    renderStrategyLayer(input, busy) +
+    renderWorkingStateLayer(input) +
+    renderObservationsLayer(input, busy) +
     projectHistory +
-    renderSection("📊 当前实况与进度", current, esc) +
-    renderSection("⚠️ 遗漏与风险", gaps, esc) +
-    renderSection("🧠 最新借脑梳理", advisorItems, esc) +
-    handoffBtn +
-    `</div>`;
+    `</div>`
+  );
 }
+
+export interface MemoryBookControllerDeps {
+  readonly client: CompanionClient;
+  readonly tr: (zh: string, en: string) => string;
+  readonly esc: (value: unknown) => string;
+  readonly toast: (msg: string) => void;
+  readonly fail: (error: unknown) => void;
+  readonly repaint: () => void;
+  readonly fillDraft: (
+    draft: string,
+    opts?: { readonly handoff?: boolean; readonly title?: string; readonly primaryLabel?: string },
+  ) => Promise<void>;
+  readonly addRule: (text: string, kind: string) => Promise<boolean>;
+  readonly dismissRule: (id: string) => Promise<void>;
+  readonly onRuleAdded: (submitted: string, target: HTMLElement) => void;
+  readonly getRenderedScopeSig: () => string | null;
+}
+
+export interface MemoryBookController {
+  selectedIds(): readonly string[];
+  mutedObservations(): readonly string[];
+  editingRuleId(): string | null;
+  editDraft(): string | null;
+  handle(action: string, target: HTMLElement): boolean;
+  reset(): void;
+}
+
+const VALID_RULE_KINDS: ReadonlySet<string> = new Set(["redline", "goal", "preference", "spec"]);
+
+export function createMemoryBookController(deps: MemoryBookControllerDeps): MemoryBookController {
+  const selected = new Set<string>();
+  const muted = new Set<string>();
+  let editingId: string | null = null, editDraftState: string | null = null, trackedSig: string | null = null;
+  let busy = false, opSeq = 0, activeToken = 0;
+
+  const liveSnap = (): LoadedScope | null => {
+    const loaded = deps.client.loadedScope(), renderedSig = deps.getRenderedScopeSig();
+    if (loaded && (renderedSig === null || renderedSig === loaded.sig) && isLiveTarget(deps.client, loaded)) {
+      if (loaded.sig !== trackedSig) { trackedSig = loaded.sig; opSeq += 1; activeToken = 0; busy = false; }
+      return loaded;
+    }
+    void deps.client.loadThread();
+    return null;
+  };
+  const runLocked = (s: LoadedScope, fn: (alive: () => boolean) => Promise<void>): void => {
+    if (busy) return;
+    const token = ++opSeq;
+    activeToken = token; busy = true; deps.repaint();
+    const alive = (): boolean => activeToken === token && isLiveTarget(deps.client, s);
+    void (async (): Promise<void> => {
+      try { await fn(alive); }
+      catch (e) { if (alive()) deps.fail(e); }
+      finally {
+        if (activeToken === token) { busy = false; activeToken = 0; if (isLiveTarget(deps.client, s)) deps.repaint(); }
+      }
+    })();
+  };
+  const attr = (target: HTMLElement, name: string, dataKey: string): string =>
+    target.getAttribute?.(name) ?? target.dataset?.[dataKey] ?? "";
+  const inputOf = (
+    target: HTMLElement,
+    attrName: string,
+  ): HTMLInputElement | HTMLSelectElement | null => {
+    const selector = `[${attrName}="true"]`;
+    if (target.getAttribute?.(attrName) === "true") {
+      return target as HTMLInputElement | HTMLSelectElement;
+    }
+    const found =
+      target
+        .closest?.(".t3-comp-memory-book, .t3-comp-bubble-dynamic, .t3-comp-bubble")
+        ?.querySelector?.(selector) ?? target.ownerDocument?.querySelector?.(selector);
+    return (found as HTMLInputElement | HTMLSelectElement | null) ?? null;
+  };
+
+  const handle = (action: string, target: HTMLElement): boolean => {
+    switch (action) {
+      case "memory-pack-toggle": {
+        const id = attr(target, "data-rule-id", "ruleId");
+        if (id) {
+          if (selected.has(id)) selected.delete(id);
+          else selected.add(id);
+          deps.repaint();
+        }
+        return true;
+      }
+      case "memory-pack-selected": {
+        const s = liveSnap();
+        if (!s || s.remote || busy) return true;
+        if (selected.size === 0) {
+          deps.toast(deps.tr("先勾选至少一条战略卡再打包。", "Select at least one strategy item first."));
+          return true;
+        }
+        const ids = [...selected];
+        runLocked(s, async (alive) => {
+          const res = await deps.client.applyStrategy({ op: "packHandoff", ids });
+          if (!alive()) return;
+          const pkg = typeof res["handoffPackage"] === "string" ? res["handoffPackage"] : "";
+          if (pkg) {
+            await deps.fillDraft(pkg, {
+              handoff: true,
+              title: deps.tr("战略卡交底包已备好", "Strategy handoff ready"),
+              primaryLabel: deps.tr("一键填入：战略卡交底包", "Fill in: strategy handoff"),
+            });
+          } else if (alive()) {
+            deps.toast(deps.tr("打包结果是空的，请先勾选条目再试。", "Nothing packed — select items first."));
+          }
+        });
+        return true;
+      }
+      case "memory-edit-rule":
+        editingId = attr(target, "data-rule-id", "ruleId") || null;
+        editDraftState = null;
+        deps.repaint();
+        return true;
+      case "memory-cancel-edit":
+        editingId = null;
+        editDraftState = null;
+        deps.repaint();
+        return true;
+      case "memory-save-rule": {
+        const s = liveSnap();
+        if (!s || s.remote || busy) return true;
+        const trimmed = (inputOf(target, "data-memory-edit-input")?.value ?? "").trim();
+        const id = editingId;
+        if (!trimmed || !id) return true;
+        const kind = deps.client.state.strategyCard?.items.find((item) => item.id === id)?.kind ?? "redline";
+        runLocked(s, async (alive) => {
+          try {
+            await deps.client.applyStrategy({ op: "update", item: { id, kind, text: trimmed } });
+            if (!alive()) return;
+            editDraftState = null;
+            editingId = null;
+          } catch (e) {
+            if (alive() && companionErrorCode(e) === "REVISION_CONFLICT") {
+              editDraftState = trimmed;
+              await deps.client.loadStrategy();
+              if (alive()) {
+                deps.toast(deps.tr(
+                  "战略卡刚更新过，我已刷新到最新版本——你正在改的草稿已保留，请再保存一次。",
+                  "Strategy card just changed — refreshed to the latest version. Your draft is kept; please save again.",
+                ));
+              }
+            } else {
+              throw e;
+            }
+          }
+        });
+        return true;
+      }
+      case "memory-corrective-fill": {
+        const obs = attr(target, "data-observation-text", "observationText");
+        if (!obs) return true;
+        void deps.fillDraft(deps.tr(
+          `请纠偏并按项目战略卡重新对齐：${obs}`,
+          "Please correct course against the project strategy card: " + obs,
+        ));
+        return true;
+      }
+      case "memory-mute-observation": {
+        const obs = attr(target, "data-observation-text", "observationText");
+        if (!obs) return true;
+        const s = liveSnap();
+        if (!s || s.remote) return true;
+        if (muted.has(obs)) {
+          deps.toast(deps.tr("这条观察已经静默过了。", "Observation already muted."));
+          deps.repaint();
+          return true;
+        }
+        if (busy) return true;
+        runLocked(s, async (alive) => {
+          await deps.client.callRpc("companion:ledger:forget", { term: obs }, { op: "ledger-forget", target: s });
+          if (!alive()) return;
+          muted.add(obs);
+          deps.toast(deps.tr("这条观察已静默，以后不再提醒。", "Observation muted — you will not be reminded again."));
+        });
+        return true;
+      }
+      case "steward-add-rule": {
+        const inpVal = inputOf(target, "data-steward-rule-input")?.value;
+        const text = (inpVal && inpVal.length > 0 ? inpVal : undefined) ?? target.dataset?.["stewardRuleText"] ?? "";
+        const submitted = text.trim();
+        if (!submitted) return true;
+        const s = liveSnap();
+        if (!s || s.remote) return true;
+        const rawKind = inputOf(target, "data-memory-kind-select")?.value ?? "";
+        const kind = VALID_RULE_KINDS.has(rawKind) ? rawKind : "redline";
+        void deps.addRule(text, kind).then((okAdd) => {
+          if (okAdd) deps.onRuleAdded(submitted, target);
+        });
+        return true;
+      }
+      case "steward-dismiss-rule": {
+        const id = attr(target, "data-rule-id", "ruleId");
+        if (!id) return true;
+        const s = liveSnap();
+        if (!s || s.remote) return true;
+        void deps.dismissRule(id);
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
+
+  return {
+    selectedIds: () => [...selected],
+    mutedObservations: () => [...muted],
+    editingRuleId: () => editingId,
+    editDraft: () => editDraftState,
+    handle,
+    reset: () => {
+      selected.clear(); muted.clear(); editingId = null; editDraftState = null;
+      opSeq += 1; activeToken = 0; busy = false; trackedSig = null;
+    },
+  };
+}
+

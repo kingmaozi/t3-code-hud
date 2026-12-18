@@ -3,9 +3,12 @@
 
 import type { BubbleEscHelpers, BubbleViewModel } from "./bubble-render";
 import type { FillBlockReason } from "./tiptap-fill";
-import type { CompanionFinal } from "./types";
 import type { CompanionViewState } from "./companion-client";
-import { narrowAdvisorSettings, type CompanionAdvisorHint, type CompanionDecisionKind } from "./handoff-types";
+import {
+  humanizeAdvisorTrigger, narrowAdvisorSettings,
+  type CompanionAdvisorAdvice, type CompanionAdvisorHint, type CompanionBrief,
+  type CompanionDecisionKind, type CompanionFinal, type CompanionThreadState,
+} from "./types";
 import type { MascotMicroPill } from "./mascot-anchor";
 import { plainDraftText } from "./chat-history";
 
@@ -36,6 +39,8 @@ export function plainErrorText(code: string, tr: (zh: string, en: string) => str
     case "INVALID_PARAMS": return tr("这次没带对上下文，我先停在这里，没乱发。", "Missing context — stopped without sending.");
     case "COMPANION_SCOPE_INCOMPLETE":
     case "PROJECT_MISMATCH": return tr("当前会话还没对齐，我先不发请求。", "Session scope not ready — no request sent.");
+    case "REVISION_CONFLICT": return tr("项目记忆刚被更新过，我已刷新到最新版，草稿还留着，请再点一次。", "Project memory just changed — refreshed to the latest. Your draft is kept; please try again.");
+    case "SIZE_LIMIT_EXCEEDED": return tr("项目战略卡太满了，这条没存下，我没有丢掉任何一条旧记录。", "The strategy card is full — this entry was not saved and nothing old was dropped.");
     default: return tr("小助手出了点问题，我先停在这里。", "Something went wrong — stopping here.");
   }
 }
@@ -156,4 +161,59 @@ export function renderChatComposerMarkup(vm: BubbleViewModel, helpers: BubbleEsc
     `<select class="t3-comp-model-capsule" data-bubble-setting="modelOverride" aria-label="${esc(tr("模型", "Model"))}">${optionsHtml(vm.modelOptions, vm.modelValue, esc)}</select>` +
     `<button type="button" class="t3-comp-bubble-ask" data-bubble-action="bubble-ask"${busyDisabled} aria-label="${esc(tr("发送", "Send"))}">↑</button>` +
     `</div></div>`;
+}
+
+export function observationsOf(input: {
+  readonly brief: CompanionBrief | null;
+  readonly threadState: CompanionThreadState | null;
+  readonly lastFinal: CompanionFinal | null;
+  readonly advice: CompanionAdvisorAdvice | null;
+  readonly tr: (zh: string, en: string) => string;
+}): string[] {
+  const { brief, threadState, lastFinal, advice, tr } = input;
+  const out: string[] = [];
+  const snap = brief?.workspaceSnapshot ?? threadState?.workspaceSummary;
+  if (snap && Number.isFinite(snap.dirtyFiles)) {
+    out.push(
+      snap.dirtyFiles > 0
+        ? tr(`当前有 ${snap.dirtyFiles} 处改动待验收`, `${snap.dirtyFiles} changed files awaiting review`)
+        : tr("当前没有待验收的改动", "No pending changes awaiting review"),
+    );
+  }
+  if (snap && (snap.planTitle || snap.planTotal > 0)) {
+    out.push(
+      snap.planTotal > 0
+        ? tr(
+            `计划推进：已完成 ${snap.planCompleted}/${snap.planTotal} 步${snap.planTitle ? `（${snap.planTitle}）` : ""}`,
+            `Plan progress: ${snap.planCompleted}/${snap.planTotal} steps done${snap.planTitle ? ` (${snap.planTitle})` : ""}`,
+          )
+        : tr(`当前计划：${snap.planTitle}`, `Current plan: ${snap.planTitle}`),
+    );
+  }
+  if (threadState) {
+    out.push(tr(`已自动核对 ${threadState.rounds} 轮`, `Auto-checked ${threadState.rounds} rounds`));
+  }
+  const seen = new Set<string>();
+  let gapCount = 0;
+  for (const g of brief?.openGaps ?? []) {
+    const t = g.text.trim();
+    if (!t || seen.has(t)) continue;
+    seen.add(t);
+    out.push(t);
+    if (++gapCount >= 6) break;
+  }
+  if (lastFinal?.verdict === "missing_items") {
+    const t = lastFinal.text.trim();
+    if (t && !seen.has(t)) { seen.add(t); out.push(t); }
+  }
+  const note = brief?.advisorNotes[0];
+  if (note?.summary?.trim()) {
+    out.push(note.summary.trim());
+    const trig = humanizeAdvisorTrigger(note.trigger, tr);
+    if (trig) out.push(trig);
+  } else if (advice) {
+    if (advice.summary.trim()) out.push(advice.summary.trim());
+    if (advice.nextSuggestion?.trim()) out.push(advice.nextSuggestion.trim());
+  }
+  return out.slice(0, 8);
 }

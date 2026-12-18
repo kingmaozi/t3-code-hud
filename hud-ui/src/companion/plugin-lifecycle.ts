@@ -3,7 +3,6 @@
 
 import type { PluginContext } from "../drawer/types";
 import { companionErrorCode, type CompanionScopeResult } from "./types";
-import { isLiveTarget } from "./steward-actions";
 import { rec, strVal, type CompanionClient, type CompanionViewState } from "./companion-client";
 import { createBubbleFlow, type BubbleFlow } from "./bubble-flow";
 import { createL2Permit } from "./l2-permit";
@@ -13,7 +12,7 @@ import { createBubbleController, type BubbleController } from "./bubble";
 import { createMascotAnchor, type MascotAnchorController } from "./mascot-anchor";
 import { renderCompanionDrawer, type CompanionDrawerViewState } from "./drawer-panel";
 import { renderCompanionSettings, updateSettingsControls, type CompanionSettingsViewState } from "./settings-tab";
-import { routeKey } from "./scope";
+import { isLiveTarget, routeKey } from "./scope";
 
 export function stableThreadKeyOfPayload(p: Record<string, string>): string {
   return JSON.stringify([p["environmentId"] ?? "local", p["projectId"] ?? "", p["worktreeId"] ?? "", p["threadId"] ?? ""]);

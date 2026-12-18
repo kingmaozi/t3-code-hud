@@ -3,15 +3,129 @@
 import type { PluginActionHandlerEntry, PluginContext } from "../drawer/types";
 import { buildBackendSwitchPatch, capCustomRules, clampMaxRounds, clampTimeoutSecs } from "./settings-tab";
 import {
-  companionErrorCode,
-  narrowProbeResult,
-  narrowRedactionOutcome,
-  narrowStrategyCard,
-  type CompanionSettings,
+  clampAdvisorInt, companionErrorCode, narrowAdvisorAdvice, narrowBackend, narrowProbeResult,
+  narrowProjectBrief, narrowRedactionOutcome, narrowStrategyCard,
+  type CompanionAdvisorLimitKey, type CompanionAdvisorSettings, type CompanionClaim, type CompanionSettings,
 } from "./types";
-import type { CompanionClient, CompanionViewState, SettingsUpdate } from "./companion-client";
-import { applyStrategyRule, claimRule, isLiveTarget } from "./steward-actions";
-import { clampAdvisorInt, narrowAdvisorAdvice, narrowBackend, narrowProjectBrief, type CompanionAdvisorLimitKey, type CompanionAdvisorSettings } from "./handoff-types";
+import { staleError, type CompanionClient, type CompanionViewState, type LoadedScope, type SettingsUpdate } from "./companion-client";
+import { scopeSignatureOf } from "./protocol-v3";
+import { narrowChatHistory } from "./chat-history";
+
+function isLiveTarget(client: CompanionClient, target: LoadedScope): boolean {
+  const cur = client.scopeNow();
+  return client.epoch() === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig;
+}
+
+type RuleChange = { op: "add"; item: { kind: "redline" | "goal"; text: string } } | { op: "remove"; id: string };
+export async function applyStrategyRule(client: CompanionClient, target: LoadedScope, change: RuleChange): Promise<void> {
+  const card = client.state.strategyCard;
+  if (!card || !client.isProtocolV3() || (change.op === "remove" && !card.items.some((item) => item.id === change.id))) throw staleError();
+  try {
+    await client.callRpc("companion:strategy:apply", { ...change, baseRevision: card.revision }, { target });
+  } catch (error) {
+    if (companionErrorCode(error) === "REVISION_CONFLICT" && isLiveTarget(client, target)) await client.loadStrategy();
+    throw error;
+  }
+}
+
+export function claimRule(claim: CompanionClaim): { kind: "redline" | "goal"; text: string } {
+  return { kind: claim.kind === "prohibition" || claim.polarity === "forbid" ? "redline" : "goal", text: claim.text };
+}
+
+export interface BubbleMemoryActionsDeps {
+  readonly tr: (zh: string, en: string) => string; readonly client: CompanionClient;
+  readonly isDisposed: () => boolean; readonly isConfigBusy: () => boolean; readonly isBusy: () => boolean;
+  readonly getRenderedScopeSig: () => string | null;
+  readonly toast: (msg: string) => void; readonly fail: (error: unknown) => void; readonly repaint: () => void;
+  readonly preemptAutoAnalyze?: (alive: () => boolean) => Promise<boolean>;
+  readonly onChatClearConfirmed?: () => void; readonly onChatCleared?: () => void;
+}
+export interface BubbleMemoryActions {
+  clearChatHistory(): Promise<void>; loadProjectChatHistory(): Promise<void>;
+  addRule(text: string, kind?: string): Promise<boolean>; dismissRule(id: string): Promise<void>; isBusy(): boolean;
+}
+const BUBBLE_RULE_KINDS: ReadonlySet<string> = new Set(["goal", "redline", "preference", "spec"]);
+export function createBubbleMemoryActions(deps: BubbleMemoryActionsDeps): BubbleMemoryActions {
+  const { tr, client } = deps;
+  let busy = false;
+  const sameTarget = (snap: LoadedScope): boolean => !deps.isDisposed() && isLiveTarget(client, snap);
+  const snapshot = (): LoadedScope | null => {
+    const loaded = client.loadedScope(), renderedSig = deps.getRenderedScopeSig();
+    if (loaded && renderedSig && renderedSig === loaded.sig && sameTarget(loaded)) return loaded;
+    void client.loadThread();
+    return null;
+  };
+  const blocked = (): boolean => busy || deps.isDisposed() || deps.isConfigBusy() || deps.isBusy();
+  const runGuarded = async (snap: LoadedScope, fn: () => Promise<void>, beforePreempt?: () => void): Promise<void> => {
+    busy = true; deps.repaint();
+    try {
+      if (!sameTarget(snap)) return;
+      beforePreempt?.();
+      if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return;
+      if (!sameTarget(snap)) return;
+      await fn();
+    } catch (error) {
+      if (sameTarget(snap)) { deps.fail(error); deps.repaint(); }
+    } finally { busy = false; deps.repaint(); }
+  };
+
+  const addRule = async (text: string, kind?: string): Promise<boolean> => {
+    if (blocked()) return false;
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    const snap = snapshot();
+    if (!snap || snap.remote || !client.isProtocolV3()) return false;
+    const ruleKind = kind && BUBBLE_RULE_KINDS.has(kind) ? kind : "redline";
+    let added = false;
+    await runGuarded(snap, async () => {
+      await client.applyStrategy({ op: "add", item: { kind: ruleKind, text: trimmed } });
+      if (!sameTarget(snap)) return;
+      deps.toast(tr("已记入跨会话项目红线", "Saved to cross-chat project rules"));
+      deps.repaint(); added = true;
+    });
+    return added;
+  };
+
+  const dismissRule = async (id: string): Promise<void> => {
+    if (blocked() || !id) return;
+    const snap = snapshot();
+    if (!snap || snap.remote || !client.state.strategyCard?.items.some((r) => r.id === id) || !client.isProtocolV3()) return;
+    await runGuarded(snap, async () => {
+      await client.applyStrategy({ op: "remove", id });
+      if (sameTarget(snap)) deps.repaint();
+    });
+  };
+
+  const clearChatHistory = async (): Promise<void> => {
+    if (blocked()) return;
+    const snap = snapshot();
+    if (!snap) return;
+    await runGuarded(snap, async () => {
+      await client.callRpc("companion:chat:clear", {}, { op: "steward-chat-clear", target: snap });
+      if (!sameTarget(snap)) return;
+      client.state.chatTurns = []; client.state.projectChatTurns = [];
+      client.state.projectChatLoaded = false; client.state.lastFinal = null;
+      deps.onChatCleared?.();
+      deps.toast(tr("已开启新话题（项目记忆和红线都保留着）", "Started a new topic (project memory and rules are kept)"));
+      deps.repaint();
+    }, () => deps.onChatClearConfirmed?.());
+  };
+
+  const loadProjectChatHistory = async (): Promise<void> => {
+    if (blocked()) return;
+    const snap = snapshot();
+    if (!snap || snap.remote) return;
+    await runGuarded(snap, async () => {
+      const res = await client.callRpc("companion:chat:history", { allThreads: true, limit: 30 }, { op: "steward-project-chat", target: snap });
+      if (!sameTarget(snap)) return;
+      client.state.projectChatTurns = narrowChatHistory(res["turns"]);
+      client.state.projectChatLoaded = true;
+      deps.repaint();
+    });
+  };
+
+  return { clearChatHistory, loadProjectChatHistory, addRule, dismissRule, isBusy: () => busy };
+}
 
 export interface CompanionActionsDeps {
   readonly ctx: PluginContext;

@@ -12,7 +12,7 @@ import type {
   CompanionSettings,
 } from "./types";
 import { REDACTION_KINDS } from "./types";
-import { BACKEND_OPTIONS, clampAdvisorInt, DEFAULT_ADVISOR_SETTINGS, type CompanionAdvisorLimitKey, type CompanionAdvisorStatus } from "./handoff-types";
+import { BACKEND_OPTIONS, clampAdvisorInt, DEFAULT_ADVISOR_SETTINGS, type CompanionAdvisorLimitKey, type CompanionAdvisorStatus } from "./types";
 export { clampAdvisorInt };
 
 export interface CompanionSettingsViewState {

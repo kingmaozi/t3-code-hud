@@ -16,7 +16,7 @@ import {
 import { createSupervisionController, type SupervisionController } from "./supervision";
 import { createGhostSuggestController, type GhostSuggestController } from "./ghost-suggest";
 import { createGhostCandidateStore } from "./ghost-candidate";
-import { humanizeAdvisorTrigger } from "./handoff-types";
+import { humanizeAdvisorTrigger } from "./types";
 import { buildAnalyzeExtra, narrowFinalV3, narrowSessionMeta, narrowStrategyCard } from "./protocol-v3";
 import { buildCompanionScope, companionErrorCode, extractRouteEnvId, narrowMessages, narrowSettings } from "./types";
 import { evaluateFillGuards, inspectDocEmpty, safeFillComposer } from "./tiptap-fill";

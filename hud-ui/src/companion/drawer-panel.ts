@@ -9,7 +9,7 @@ import type {
   CompanionSettings,
   CompanionThreadState,
 } from "./types";
-import type { CompanionAdvisorAdvice, CompanionAdvisorStatus, CompanionBrief } from "./handoff-types";
+import type { CompanionAdvisorAdvice, CompanionAdvisorStatus, CompanionBrief } from "./types";
 import { plainDraftText } from "./chat-history";
 
 export interface DrawerHelpers {

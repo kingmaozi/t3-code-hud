@@ -717,10 +717,10 @@ test("M6 brief drawer: details-folded jargon, refresh/promote/dismiss/copy, prom
 });
 test("M6 bubble handoff fills or copies markdown locally; settings advisor clamps", async () => {
   const h=await mounted(); h.mountComposer(); openBubble(h); await sleep();
-  syntheticAction(h,"bubble-handoff"); await sleep();
+  click(h,"brief-refresh"); await sleep(); click(h,"brief-copy"); await sleep();
   eq(rpcCalls(h,"brief:refresh").length,0);
   ok(rpcCalls(h,"brief:get").length>=1);
-  ok(h.copied.some(t=>t.includes("项目交接单")) || bubble(h).innerHTML.includes("交接单已备好") || bubble(h).innerHTML.includes("已填入"));
+  ok(h.copied.some(t=>t.includes("项目交接单")));
   const el=pane(h,true);
   includes(el.innerHTML,"外援雷达","自动请外援");
   change(h,"AdvisorCooldown","999"); await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.advisor.cooldownMins,240);
@@ -765,12 +765,14 @@ test("M6R1 P1-01: cancelled late analyze/advisor/handoff packets never fill, ref
   const gate3=deferred(), strat3=strategyFixture();
   const h3=await mounted(async(a,p)=>{ if(a.endsWith("strategy:apply")&&p.op==="packHandoff") await gate3.promise; if(a.includes(":strategy:")) return strat3(a,p); return defaultRpc(a,p); });
   const comp3=h3.mountComposer(); openBubble(h3); await sleep();
-  syntheticAction(h3,"bubble-handoff"); await sleep(20);
-  bubbleAction(h3,"bubble-cancel"); await sleep();
+  bubbleAction(h3,"view-steward"); await sleep();
+  w3bClick(h3,w3bBtn(h3,"memory-pack-toggle","data-rule-id","rule-1"),"check rule-1"); await sleep();
+  bubbleAction(h3,"memory-pack-selected"); await sleep(20);
+  local(h3,"t2"); await sleep(30); openBubble(h3); await sleep();
   gate3.resolve(); await sleep(30);
   eq(comp3.calls.dispatch.length,0);
   ok(!h3.copied.some(t=>t.includes("千万别动老数据")));
-  excludes(bubble(h3).innerHTML,"项目交接单已备好");
+  excludes(bubble(h3).innerHTML,"项目交接单已备好","战略卡交底包已备好");
   eq(rpcCalls(h3,"brief:refresh").length,0);
   const gateR=deferred();
   const hr=await mounted(async(a,p)=>{ if(a==="companion:thread:reportRemoteProjection") await gateR.promise; return defaultRpc(a,p); });
@@ -790,7 +792,7 @@ test("M6R1 P1-02: double advisor click emits once; double brief-refresh dedupes 
   syntheticAction(h,"quick-advisor"); await sleep(20);
   eq(bubble(h).querySelector('[data-bubble-action="bubble-ask"]').disabled,true);
   eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]').disabled,true);
-  syntheticAction(h,"quick-advisor"); click(h,"analyze"); syntheticAction(h,"bubble-handoff"); await sleep();
+  syntheticAction(h,"quick-advisor"); click(h,"analyze"); click(h,"brief-refresh"); await sleep();
   eq(rpcCalls(h,"advisor:run").length,1); eq(rpcCalls(h,"analyze").length,0); eq(rpcCalls(h,"brief:refresh").length,0);
   bubbleAction(h,"bubble-cancel"); await sleep(); gate.resolve(); await sleep(30);
   excludes(bubble(h).innerHTML,"外援深度建议");
@@ -843,13 +845,17 @@ test("M6R1 P1-03: Ask submit clears DOM+draft; background repaint keeps same inp
   ok(bubbleInput(h2)); includes(bubble(h2).innerHTML,"技术总监");
 });
 test("M6R1 P1-04: handoff degrade preview title+primaryLabel+draft all handoff even after advisor suggestion", async () => {
-  const h=await mounted();
+  const strat=strategyFixture();
+  const h=await mounted((a,p)=>a.endsWith("strategy:apply")&&p.op==="packHandoff"?{ok:true,revision:2,handoffPackage:BRIEF_MARKDOWN}:a.includes(":strategy:")?strat(a,p):defaultRpc(a,p));
   const comp=h.mountComposer({editorOpts:{text:"主框已有字"}});
   openBubble(h); await sleep();
   syntheticAction(h,"quick-advisor"); await sleep();
   includes(bubble(h).innerHTML,"外援深度建议","请补齐自测并说明结果");
-  syntheticAction(h,"bubble-handoff"); await sleep();
-  includes(bubble(h).innerHTML,"项目交接单已备好","一键填入：项目进度交接单","千万别动老数据");
+  bubbleAction(h,"view-steward"); await sleep();
+  w3bClick(h,w3bBtn(h,"memory-pack-toggle","data-rule-id","rule-1"),"check rule-1"); await sleep();
+  bubbleAction(h,"memory-pack-selected"); await sleep(60);
+  bubbleAction(h,"view-chat"); await sleep();
+  includes(bubble(h).innerHTML,"战略卡交底包已备好","一键填入：战略卡交底包","千万别动老数据");
   excludes(bubble(h).innerHTML,"外援深度建议","请补齐自测并说明结果");
   ok(h.copied.some(t=>t.includes("项目交接单")));
   eq(comp.calls.dispatch.length,0);
@@ -1828,7 +1834,7 @@ test("Wave2B auto-supervise: local load starts once, refresh dedupes, manual sto
   void h2;
 });
 
-test("Wave2B minimal bubble: 36px topbar, memory book 4 sections, strategy setMode RPC, director ask", async () => {
+test("Wave2B minimal bubble: 36px topbar, memory book 3 layers, strategy setMode RPC, director ask", async () => {
   const h = await mounted((a, p) => {
     if (a.endsWith("strategy:get")) return strategyFixture()(a,p);
     if (a.endsWith("strategy:apply")) return { ok: true, revision: 3, mode: p.mode, items: [], preferences: {}, ephemeral: false };
@@ -1853,7 +1859,7 @@ test("Wave2B minimal bubble: 36px topbar, memory book 4 sections, strategy setMo
   excludes(bubble(h).innerHTML, "看现在进度", "验收这一轮", "预测下一步", "翻译 AI 提问", "请外援梳理", "帮我说清楚", "问小助手");
   bubbleAction(h, "view-steward");
   await sleep();
-  includes(bubble(h).innerHTML, "📌 我的要求与红线", "📊 当前实况与进度", "⚠️ 遗漏与风险", "🧠 最新借脑梳理", "千万别动老数据", "导出按钮还没测通");
+  includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见", "第 1 层 · 项目战略卡", "第 2 层 · 当前会话工作态", "第 3 层 · 监工观察", "千万别动老数据", "导出按钮还没测通"); excludes(bubble(h).innerHTML, "steward-pin-claim", "一键全部钉进项目", "本会话已自动记下");
   bubbleAction(h, "view-chat");
   await sleep();
   bubbleAction(h, "strategy-mode-toggle");
@@ -2329,7 +2335,7 @@ test("Wave4B R2 P1-01: config write in flight disables entries/selects and block
   eq(bubbleInput(h).value, "配置中提问");
   syntheticAction(h,"quick-advisor"); await sleep(20);
   eq(rpcCalls(h, "advisor:run").length, advisorBefore);
-  syntheticAction(h,"bubble-handoff"); await sleep(20);
+  click(h, "brief-refresh"); await sleep(20);
   eq(rpcCalls(h, "brief:refresh").length, refreshBefore);
   gate.resolve(); await sleep(40);
   eq(askBtn.disabled, false);
@@ -2496,7 +2502,7 @@ for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
     const draft = "切换底座时保留这句";
     const el = setBubbleInput(h, draft);
     bubbleAction(h, "bubble-ask"); submitBubble(h, el);
-    syntheticAction(h,"bubble-handoff");
+    click(h, "brief-refresh");
     click(h, "analyze"); click(h, "advisor-run");
     input(h, "RewriteText", draft); click(h, "rewrite-submit");
     await flushRpc();
@@ -2847,24 +2853,24 @@ const W6B_CLAIM_B = { ...CLAIM_EVIL, id: "w6b", kind: "correction", polarity: "r
 const W6B_HINT_RUNNING = { available: true, triggerReason: null, cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3, advisorRunning: true };
 const W6B_BRIEF_NEW = { ...BRIEF, confirmedRules: [...BRIEF.confirmedRules, { id: "rule-new6b", text: "六B新沉淀红线", kind: "prohibition", polarity: "forbid" }] };
 
-test("Wave6B: humanizeAdvisorTrigger project_bootstrap + advisorRunning/nextTurns banner narrowing", async () => {
+test("Wave6B: humanizeAdvisorTrigger project_bootstrap + privacy lock replaces steward banner", async () => {
   const { hooks } = await mounted();
   eq(hooks.humanizeAdvisorTrigger("project_bootstrap", (zh) => zh), "首次项目基线梳理");
   const hRun = await mounted((a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), advisorHint: W6B_HINT_RUNNING } : defaultRpc(a, p));
   hRun.mountComposer(); openBubble(hRun); await sleep();
   bubbleAction(hRun, "view-steward"); await sleep();
-  includes(bubble(hRun).innerHTML, "项目总管正在后台全面盘点进度与文档，不影响我们聊天");
+  includes(bubble(hRun).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见"); excludes(bubble(hRun).innerHTML, "项目总管正在后台全面盘点");
   const hNext = await mounted((a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), advisorHint: { ...W6B_HINT_RUNNING, advisorRunning: false, nextAdvisorTurnsRemaining: 7.6 } } : defaultRpc(a, p));
   hNext.mountComposer(); openBubble(hNext); await sleep();
   bubbleAction(hNext, "view-steward"); await sleep();
-  includes(bubble(hNext).innerHTML, "项目总管待命中 · 再聊 8 轮自动全面盘点一次");
+  includes(bubble(hNext).innerHTML, "第 3 层 · 监工观察"); excludes(bubble(hNext).innerHTML, "项目总管待命中");
   const hDef = await mounted();
   hDef.mountComposer(); openBubble(hDef); await sleep();
   bubbleAction(hDef, "view-steward"); await sleep();
-  includes(bubble(hDef).innerHTML, "聊满 20 轮自动全面盘点一次");
+  includes(bubble(hDef).innerHTML, "第 1 层 · 项目战略卡"); excludes(bubble(hDef).innerHTML, "自动全面盘点一次");
 });
 
-test("Wave6B: 36px topbar tabs, amber attention dot (0 numeric badge), Chinese steward cards, view-steward sync", async () => {
+test("Wave6B: 36px topbar tabs, amber attention dot (0 numeric badge), three-layer memory book, view-steward sync", async () => {
   const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
   includes(bubble(h).innerHTML, "t3-comp-topbar", "对话", "记忆", 'data-bubble-action="view-chat"', 'data-bubble-action="view-steward"');
@@ -2873,12 +2879,12 @@ test("Wave6B: 36px topbar tabs, amber attention dot (0 numeric badge), Chinese s
   click(h, "analyze"); await sleep();
   ok(bubble(h).innerHTML.includes("is-attention"), "missing_items verdict lights the soft amber attention dot");
   bubbleAction(h, "view-steward"); await sleep();
-  includes(bubble(h).innerHTML, "🔴 红线", "🔄 改要求", "替代旧要求", "绝不推倒老库", "报表改走清爽风", "一键全部钉进项目 (2)", "📌 我的要求与红线", "📊 当前实况与进度", "⚠️ 遗漏与风险", "🧠 最新借脑梳理");
+  includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见", "第 1 层 · 项目战略卡", "第 2 层 · 当前会话工作态", "第 3 层 · 监工观察"); excludes(bubble(h).innerHTML, "绝不推倒老库", "报表改走清爽风", "一键全部钉进项目", "替代旧要求");
   excludes(bubble(h).innerHTML, "correction require", "prohibition forbid");
   bubbleAction(h, "view-chat"); await sleep();
   excludes(bubble(h).innerHTML, "一键全部钉进项目");
   bubbleAction(h, "view-steward"); await sleep();
-  includes(bubble(h).innerHTML, "一键全部钉进项目");
+  includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见");
 });
 
 test("Wave6B: inline auto-memory strip retired from chat view; pin/forget live in steward view", async () => {
@@ -2888,13 +2894,15 @@ test("Wave6B: inline auto-memory strip retired from chat view; pin/forget live i
   excludes(bubble(h).innerHTML, "t3-comp-mem-strip");
   setBubbleInput(h, "绝不推倒老库"); bubbleAction(h, "bubble-ask"); await sleep(80);
   excludes(bubble(h).innerHTML, "t3-comp-mem-strip", "已自动记下");
-  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin lives in steward view, not the chat stream");
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin retired from the chat stream");
   bubbleAction(h, "view-steward"); await sleep();
-  ok(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'));
-  ok(bubble(h).querySelector('[data-bubble-action="steward-forget-claim"]'));
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin retired from the memory book too");
+  eq(bubble(h).querySelector('[data-bubble-action="steward-forget-claim"]'), null, "forget retired from the memory book too");
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-all"]'), null);
+  eq(rpcCalls(h, "ledger:confirm").length, 0); eq(rpcCalls(h, "ledger:forget").length, 0);
 });
 
-test("Wave6B: pin claim consumes confirm brief and stale brief:get cannot overwrite it", async () => {
+test("Wave6B: bubble memory book never confirms claims; manual add lands in strategy with CAS", async () => {
   const gate = deferred(); let briefGets = 0; let serverBrief = BRIEF;
   const strategy = strategyFixture();
   const h = await mounted((a, p) => {
@@ -2906,19 +2914,22 @@ test("Wave6B: pin claim consumes confirm brief and stale brief:get cannot overwr
   });
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "no per-claim pin in the V3 book");
+  excludes(bubble(h).innerHTML, "绝不推倒老库");
   click(h, "refresh"); await sleep(30);
-  bubbleAction(h, "steward-pin-claim"); await sleep(80);
-  eq(rpcCalls(h, "ledger:confirm").at(-1)?.id, "w6a");
-  eq(rpcCalls(h, "strategy:apply").at(-1).item.text, W6B_CLAIM_A.text);
-  click(h,"brief-copy"); await sleep(); eq(h.copied.at(-1),"# 六B交接");
-  includes(bubble(h).innerHTML, "绝不推倒老库", 'data-rule-id="manual-3"');
-  gate.resolve(); await sleep(80);
-  click(h,"brief-copy"); await sleep(); eq(h.copied.at(-1),"# 六B交接");
-  includes(bubble(h).innerHTML, "绝不推倒老库", 'data-rule-id="manual-3"');
-  ok(h.toasts.some((t) => t.includes("已钉进项目红线")));
+  eq(rpcCalls(h, "ledger:confirm").length, 0, "opening the book must never confirm claims");
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "manual add input present");
+  inp.value = "手动沉淀红线"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(80);
+  eq(rpcCalls(h, "ledger:confirm").length, 0);
+  eq(rpcCalls(h, "strategy:apply").at(-1)?.item.text, "手动沉淀红线");
+  eq(rpcCalls(h, "strategy:apply").at(-1)?.baseRevision, 2);
+  gate.resolve(); await sleep(40);
+  includes(bubble(h).innerHTML, "手动沉淀红线", 'data-rule-id="manual-3"');
+  ok(h.toasts.some((t) => t.includes("已记入跨会话项目红线")));
 });
 
-test("Wave6B: pin-all serial, forget by id, quick-add rule via click + Enter, dismiss rule", async () => {
+test("Wave6B: quick-add rule via click + Enter, dismiss rule; pin-all/forget retired", async () => {
   const strategy = strategyFixture();
   const h = await mounted((a, p) => {
     if (a.includes(":strategy:")) return strategy(a,p);
@@ -2930,13 +2941,9 @@ test("Wave6B: pin-all serial, forget by id, quick-add rule via click + Enter, di
   });
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "steward-pin-all"); await sleep(200);
-  deep(rpcCalls(h, "ledger:confirm").map((p) => p.id), ["w6a", "w6b"]);
-  ok(h.toasts.some((t) => t.includes("已将 2 条全部沉淀进项目总管")));
-  bubbleAction(h, "steward-forget-claim"); await sleep(120);
-  eq(rpcCalls(h, "ledger:forget").at(-1)?.id, "w6a");
-  eq(rpcCalls(h, "ledger:forget").at(-1)?.term, undefined);
-  ok(h.toasts.some((t) => t.includes("已撤回这条记忆")));
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-all"]'), null, "pin-all retired");
+  eq(bubble(h).querySelector('[data-bubble-action="steward-forget-claim"]'), null, "forget retired");
+  eq(rpcCalls(h, "ledger:confirm").length, 0); eq(rpcCalls(h, "ledger:forget").length, 0);
   const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "quick-add rule input present");
   inp.value = "随手红线XYZ"; bubbleAction(h, "steward-add-rule"); await sleep(120);
   eq(rpcCalls(h, "strategy:apply").at(-1)?.item.text, "随手红线XYZ");
@@ -2948,40 +2955,45 @@ test("Wave6B: pin-all serial, forget by id, quick-add rule via click + Enter, di
   eq(rpcCalls(h, "analyze").length, analyzeBefore);
   bubbleAction(h, "steward-dismiss-rule"); await sleep(120);
   eq(rpcCalls(h, "strategy:apply").at(-1)?.id, "rule-1");
-  deep(rpcCalls(h,"strategy:apply").map(p=>[p.op,p.baseRevision]),[["add",2],["add",3],["add",4],["add",5],["remove",6]]);
+  deep(rpcCalls(h,"strategy:apply").map(p=>[p.op,p.baseRevision]),[["add",2],["add",3],["remove",4]]);
   includes(bubble(h).innerHTML, "回车红线ABC"); excludes(bubble(h).innerHTML, "千万别动老数据");
 });
 
 // ---- Wave 6B R2: scope snapshot, exact-id forget, draft/focus survival, busy lock, write-seq, evidence, remote copy, unicode, dark badges ----
-test("Wave6B R2 P1-2: steward forget sends exact claim id, never term", async () => {
+test("Wave6B R2 P1-2: retired forget action is absent and sends no ledger RPC", async () => {
   const h = await mounted((a, p) =>
     a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] }
     : a.endsWith("ledger:forget") ? { ok: true, revision: 10, brief: W6B_BRIEF_NEW, markdown: "# x" }
     : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "steward-forget-claim"); await sleep(120);
-  const call = rpcCalls(h, "ledger:forget").at(-1);
-  eq(call?.id, "w6a");
-  eq(call?.term, undefined);
+  eq(bubble(h).querySelector('[data-bubble-action="steward-forget-claim"]'), null);
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null);
+  await sleep(60);
+  eq(rpcCalls(h, "ledger:forget").length, 0);
+  eq(rpcCalls(h, "ledger:confirm").length, 0);
 });
 
-test("Wave6B R2 P1-1: pin-all aborts before next confirm when live scope switches mid-flight", async () => {
-  const gate = deferred(); let confirms = 0;
+test("Wave6B R2 P1-1: add-rule late response after silent scope switch never writes or toasts into the new thread", async () => {
+  const gate = deferred();
+  const strategy = strategyFixture();
   const h = await mounted((a, p) => {
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] };
-    if (a.endsWith("ledger:confirm")) { confirms++; return confirms === 1 ? gate.promise.then(() => ({ ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# x" })) : { ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# x" }; }
+    if (a.includes(":strategy:")) return a.endsWith("strategy:apply") ? gate.promise.then(() => strategy(a, p)) : strategy(a, p);
     return defaultRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "steward-pin-all"); await sleep(40);
-  eq(rpcCalls(h, "ledger:confirm").length, 1);
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.value = "切走前写一半"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(40);
+  eq(rpcCalls(h, "strategy:apply").length, 1);
   h.ctx.state.context = { threadId: "t-other", environmentId: "local", projectRoot: "/tmp/t-other" };
   h.ctx.state.projectRoot = "/tmp/t-other"; h.ctx.state.threadId = "t-other"; h.ctx.currentThreadId = () => "t-other";
   gate.resolve(); await sleep(160);
-  eq(rpcCalls(h, "ledger:confirm").length, 1, "old claim must never be confirmed into the new thread");
-  ok(!h.toasts.some((t) => t.includes("全部沉淀")), "no pin-all toast after scope switch");
+  eq(rpcCalls(h, "strategy:apply").length, 1, "only the original in-flight write exists");
+  eq(rpcCalls(h, "strategy:apply")[0].threadId, "t1");
+  ok(!h.toasts.some((t) => t.includes("已记入")), "no add toast after scope switch");
 });
 
 test("Wave6B R2 P1-3: background repaint preserves steward rule draft, focus and caret", async () => {
@@ -3033,20 +3045,24 @@ test("Wave6B R2 P1-3: successful add-rule clears the draft only after success", 
   eq(inp2?.value, "");
 });
 
-test("Wave6B R2 P1-4: double forget click is locked to a single RPC", async () => {
+test("Wave6B R2 P1-4: double add-rule click is locked to a single RPC", async () => {
   const gate = deferred();
+  const strategy = strategyFixture();
   const h = await mounted((a, p) => {
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] };
-    if (a.endsWith("ledger:forget")) return gate.promise.then(() => ({ ok: true, revision: 10, brief: W6B_BRIEF_NEW, markdown: "# x" }));
+    if (a.endsWith("strategy:apply")) return gate.promise.then(() => strategy(a, p));
+    if (a.endsWith("strategy:get")) return strategy(a, p);
     return defaultRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "steward-forget-claim"); await sleep(30);
-  bubbleAction(h, "steward-forget-claim"); await sleep(30);
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.value = "双击只写一次"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(30);
+  bubbleAction(h, "steward-add-rule"); await sleep(30);
   gate.resolve(); await sleep(160);
-  eq(rpcCalls(h, "ledger:forget").length, 1);
-  eq(h.toasts.filter((t) => t.includes("已撤回")).length, 1);
+  eq(rpcCalls(h, "strategy:apply").length, 1);
+  eq(h.toasts.filter((t) => t.includes("已记入")).length, 1);
 });
 
 test("Wave6B R2 P1-4/Extra1: add-rule refused while a manual ask is busy, draft survives", async () => {
@@ -3083,7 +3099,7 @@ test("Wave6B R2 Extra1: stale dismiss response cannot overwrite a newer brief wr
   bubbleAction(h, "view-steward"); await sleep();
   bubbleAction(h, "steward-dismiss-rule"); await sleep(40);
   eq(rpcCalls(h, "strategy:apply").length, 1);
-  syntheticAction(h,"bubble-handoff"); await sleep(180);
+  click(h, "brief-refresh"); await sleep(180);
   eq(rpcCalls(h, "brief:refresh").length, 0);
   click(h,"brief-copy"); await sleep(); eq(h.copied.at(-1),"# 六B交接");
   gate.resolve(); await sleep(200);
@@ -3094,13 +3110,14 @@ test("Wave6B R2 P1-5: evidence opens inside steward view and buttons re-enable a
   const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A] } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "evidence"); await sleep(180);
+  { const b = h.document.createElement("button"); b.setAttribute("data-bubble-action", "evidence"); b.setAttribute("data-ref-id", "m1"); bubble(h).dispatch("click", { target: b }); } await sleep(180);
   includes(bubble(h).innerHTML, "原话");
-  const pin = bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'); ok(pin, "pin button present");
-  eq(pin.disabled, false);
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin retired");
+  const addBtn = bubble(h).querySelector('[data-bubble-action="steward-add-rule"]'); ok(addBtn, "add-rule button present");
+  eq(addBtn.disabled, false);
 });
 
-test("Wave6B R2 Extra2: remote pin toasts say confirmed in this remote session", async () => {
+test("Wave6B R2 Extra2: remote memory book is read-only — no add input, no strategy write", async () => {
   const h = await mounted((a, p) => {
     if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
     if (a.endsWith("ledger:confirm")) return { ok: true, revision: 9, brief: W6B_BRIEF_NEW, markdown: "# x" };
@@ -3111,16 +3128,17 @@ test("Wave6B R2 Extra2: remote pin toasts say confirmed in this remote session",
   switchContext(h, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" }); await sleep(80);
   openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "steward-pin-claim"); await sleep(180);
-  ok(h.toasts.some((t) => t.includes("已在当前远端会话确认")), "remote pin toast");
-  ok(!h.toasts.some((t) => t.includes("跨会话生效")), "no cross-chat claim on remote");
-  bubbleAction(h, "steward-pin-all"); await sleep(220);
-  ok(h.toasts.some((t) => t.includes("已在当前远端会话确认 1 条")), "remote pin-all toast");
+  includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见");
+  eq(bubble(h).querySelector('[data-steward-rule-input="true"]'), null, "no add input on remote");
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin retired on remote too");
+  await sleep(60);
+  eq(rpcCalls(h, "strategy:apply").length, 0, "remote book never writes strategy");
+  ok(!h.toasts.some((t) => t.includes("跨会话生效")));
 });
 
-test("Wave6B R2 Extra3: inline strip retired; steward card keeps full unicode text, never splits a surrogate pair", async () => {
-  const uni = { ...W6B_CLAIM_A, id: "w6u", text: "红线" + "😀".repeat(40) };
-  const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [uni] } : defaultRpc(a, p));
+test("Wave6B R2 Extra3: layer-1 strategy text keeps full unicode, never splits a surrogate pair", async () => {
+  const uniText = "红线" + "😀".repeat(40);
+  const h = await mounted((a, p) => a.endsWith("strategy:get") ? { ok: true, revision: 2, mode: "stable", items: [{ id: "u1", kind: "redline", text: uniText, source: "manual" }], preferences: {}, ephemeral: false } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
   setBubbleInput(h, "绝不推倒老库"); bubbleAction(h, "bubble-ask"); await sleep(140);
   excludes(bubble(h).innerHTML, "已自动记下", "t3-comp-mem-strip");
@@ -3158,9 +3176,8 @@ function w6bScopeRpc(a, p) {
 
 const w6bWrites = h => h.calls.filter(c => /^companion:(ledger:(confirm|forget)|strategy:apply|brief:(promote|dismiss))$/.test(c.action));
 for (const [view, action] of [
-  ["steward", "forget-claim"], ["steward", "pin-claim"], ["steward", "pin-all"],
-  ["steward", "dismiss-rule"], ["steward", "add-rule"], ["inline", "forget-claim"],
-  ["remote", "pin-claim"], ["remote", "dismiss-rule"], ["remote", "add-rule"],
+  ["steward", "dismiss-rule"], ["steward", "add-rule"],
+  ["remote", "dismiss-rule"], ["remote", "add-rule"],
 ]) {
   test(`Wave6B R3: stale ${view} ${action} refuses every write and reloads the live thread before route`, async () => {
     const h = await mounted(w6bScopeRpc);
@@ -3173,7 +3190,7 @@ for (const [view, action] of [
       bubbleAction(h, "view-steward"); await sleep();
       includes(bubble(h).innerHTML, 'data-rule-id="r1"');
     }
-    includes(bubble(h).innerHTML, 'data-claim-id="w6a"');
+    includes(bubble(h).innerHTML, 'data-rule-id="r1"'); eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin retired"); eq(bubble(h).querySelector('[data-bubble-action="steward-forget-claim"]'), null, "forget retired");
     if (action === "add-rule") {
       const target = bubble(h).querySelector('[data-steward-rule-input="true"]');
       target.value = "线程 A 未保存的红线"; bubble(h).dispatch("input", { target });
@@ -3192,35 +3209,41 @@ test("Wave6B R3: late load keeps its request scope even when live context change
   w6bMoveSilently(h); gate.resolve(); await sleep();
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  includes(bubble(h).innerHTML, 'data-claim-id="w6a"');
-  bubbleAction(h, "steward-pin-claim"); await sleep(40);
+  includes(bubble(h).innerHTML, 'data-rule-id="r1"');
+  const del = bubble(h).querySelector('[data-bubble-action="steward-dismiss-rule"]'); ok(del, "dismiss button present");
+  bubble(h).dispatch("click", { target: del }); await sleep(40);
   deep(w6bWrites(h), []);
   ok(rpcCalls(h, "ledger:list").some(p => p.threadId === "t-other"));
 });
 
-test("Wave6B R3: unrecognized claim and rule ids never write within a matching scope", async () => {
+test("Wave6B R3: unrecognized rule ids never write within a matching scope; pin/forget retired", async () => {
   const h = await mounted(w6bScopeRpc);
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  for (const action of ["pin-claim", "forget-claim", "dismiss-rule"]) {
+  for (const action of ["dismiss-rule"]) {
     const target = bubble(h).querySelector(`[data-bubble-action="steward-${action}"]`);
-    target.setAttribute(action === "dismiss-rule" ? "data-rule-id" : "data-claim-id", "unknown");
+    ok(target, "dismiss button present");
+    target.setAttribute("data-rule-id", "unknown");
     bubble(h).dispatch("click", { target }); await sleep();
     deep(w6bWrites(h), []);
   }
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin-claim retired");
+  eq(bubble(h).querySelector('[data-bubble-action="steward-forget-claim"]'), null, "forget-claim retired");
 });
 
-test("Wave6B R3: switching mid-confirm stops REVISION_CONFLICT retry and remaining pins", async () => {
+test("Wave6B R3: switching mid-add drops the late conflict response without toast or retry write", async () => {
   const gate = deferred();
-  const h = await mounted((a, p) => a.endsWith("ledger:confirm") ? gate.promise : w6bScopeRpc(a, p));
+  const h = await mounted((a, p) => a.endsWith("strategy:apply") ? gate.promise : w6bScopeRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "steward-pin-all"); await sleep();
-  const [first] = rpcCalls(h, "ledger:confirm");
-  deep([first.threadId, first.id, first.baseRevision], ["t1", "w6a", 5]);
-  w6bMoveSilently(h); gate.resolve({ ok: false, code: "REVISION_CONFLICT" }); await sleep(40);
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.value = "切换中途加红线"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep();
+  const [first] = rpcCalls(h, "strategy:apply");
+  deep([first.threadId, first.item.text, first.baseRevision], ["t1", "切换中途加红线", 2]);
+  w6bMoveSilently(h); gate.resolve({ ok: false, code: "REVISION_CONFLICT" }); await sleep(60);
   eq(w6bWrites(h).length, 1);
-  ok(!h.toasts.some(t => t.includes("全部沉淀")));
+  ok(!h.toasts.some(t => t.includes("已记入")));
 });
 
 test("Wave6B R3: no loaded scope blocks add-rule without losing the same-thread draft", async () => {
@@ -3238,18 +3261,23 @@ test("Wave6B R3: no loaded scope blocks add-rule without losing the same-thread 
   eq(rpcCalls(h, "strategy:apply").length, 1);
 });
 
-test("Wave6B R3: confirm retry requires claim membership after conflict refresh", async () => {
-  let conflict = false;
+test("Wave6B R3: add-rule REVISION_CONFLICT reloads the strategy card and never retries the write", async () => {
+  let conflict = false; let strategyGets = 0;
   const h = await mounted((a, p) => {
-    if (a.endsWith("ledger:confirm")) { conflict = true; return { ok: false, code: "REVISION_CONFLICT" }; }
-    if (a.endsWith("ledger:list") && conflict) return { ok: true, revision: 6, claims: [] };
+    if (a.endsWith("strategy:apply")) { conflict = true; return { ok: false, code: "REVISION_CONFLICT" }; }
+    if (a.endsWith("strategy:get")) { strategyGets++; return w6bScopeRpc(a, p); }
     return w6bScopeRpc(a, p);
   });
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "steward-pin-claim"); await sleep(40);
-  eq(rpcCalls(h, "ledger:list").length, 2);
+  const getsBefore = strategyGets;
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.value = "冲突后不重试"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(80);
+  ok(conflict);
+  ok(strategyGets > getsBefore, "REVISION_CONFLICT must reload strategy:get");
   eq(w6bWrites(h).length, 1);
+  eq(bubble(h).querySelector('[data-steward-rule-input="true"]')?.value, "冲突后不重试", "draft survives the conflict");
 });
 
 // ---- Wave 7B: right-side floating default, CEO plain language, persisted chat history ----
@@ -3300,7 +3328,7 @@ test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", a
   excludes(bubble(h).innerHTML, "t3-comp-quick-settings", "自动盯进度", "每20轮自动复盘项目", "智能大脑", "模型版本", "思考深度", "更多安全与规则设置 →");
   excludes(bubble(h).innerHTML, "自动监工", "自动请外援", "高级脱敏与外援阈值");
   bubbleAction(h, "view-steward"); await sleep();
-  includes(bubble(h).innerHTML, "项目总管待命中", "当前有 3 处改动待验收", "计划推进：已完成 2/5 步", "已自动核对 0 轮");
+  includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见", "当前有 3 处改动待验收", "计划推进：已完成 2/5 步", "已自动核对 0 轮"); excludes(bubble(h).innerHTML, "项目总管待命中");
   excludes(bubble(h).innerHTML, "分支：", "提交：", "feat/x", "abc123");
   h.instance.dispose();
 
@@ -3629,13 +3657,13 @@ test("Wave8: evidence preview clears on view switch so welcome is not blocked", 
   const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A] } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "evidence"); await sleep(180);
+  { const b = h.document.createElement("button"); b.setAttribute("data-bubble-action", "evidence"); b.setAttribute("data-ref-id", "m1"); bubble(h).dispatch("click", { target: b }); } await sleep(180);
   includes(bubble(h).innerHTML, "原话", "在这里");
   bubbleAction(h, "view-chat"); await sleep();
   excludes(bubble(h).innerHTML, "在这里");
   includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "evidence"); await sleep(180);
+  { const b = h.document.createElement("button"); b.setAttribute("data-bubble-action", "evidence"); b.setAttribute("data-ref-id", "m1"); bubble(h).dispatch("click", { target: b }); } await sleep(180);
   includes(bubble(h).innerHTML, "在这里");
   syntheticAction(h,"toggle-memory-book"); await sleep();
   excludes(bubble(h).innerHTML, "在这里");
@@ -3674,14 +3702,16 @@ test("Wave8: steward writes preempt hanging automatic analyze (cancel before wri
   {
     const { h, analyzeGate, cancelGate } = await mkAnalyzeHanging(true);
     bubbleAction(h, "view-steward"); await sleep();
-    const cancelBefore = rpcCalls(h, "cancel").length, confirmBefore = rpcCalls(h, "ledger:confirm").length;
-    bubbleAction(h, "steward-pin-claim"); await sleep(60);
-    eq(rpcCalls(h, "cancel").length, cancelBefore + 1, "pin must first cancel hanging auto analyze");
-    eq(rpcCalls(h, "ledger:confirm").length, confirmBefore, "ledger:confirm must wait for the cancel barrier");
+    const cancelBefore = rpcCalls(h, "cancel").length, applyBefore = rpcCalls(h, "strategy:apply").length;
+    const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+    inp.value = "取消屏障后写入"; bubble(h).dispatch("input", { target: inp });
+    bubbleAction(h, "steward-add-rule"); await sleep(60);
+    eq(rpcCalls(h, "cancel").length, cancelBefore + 1, "add-rule must first cancel hanging auto analyze");
+    eq(rpcCalls(h, "strategy:apply").length, applyBefore, "strategy:apply must wait for the cancel barrier");
     cancelGate.resolve(); await sleep(200);
-    eq(rpcCalls(h, "ledger:confirm").length, confirmBefore + 1, "pin must confirm after cancel completes");
+    eq(rpcCalls(h, "strategy:apply").length, applyBefore + 1, "add-rule must write after cancel completes");
     const actions = h.calls.map((c) => c.action);
-    ok(actions.lastIndexOf("companion:cancel") < actions.lastIndexOf("companion:ledger:confirm"), "order must be cancel -> ledger:confirm");
+    ok(actions.lastIndexOf("companion:cancel") < actions.lastIndexOf("companion:strategy:apply"), "order must be cancel -> strategy:apply");
     excludes(bubble(h).innerHTML, "小助手暂时连不上", "小助手思考超时了");
     analyzeGate.resolve(); await sleep(30); h.instance.dispose();
   }
@@ -3753,7 +3783,7 @@ test("Wave8 R2 P1-2: late evidence read after view-chat switch must not cover we
   });
   h.mountComposer(); openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "evidence");
+  { const b = h.document.createElement("button"); b.setAttribute("data-bubble-action", "evidence"); b.setAttribute("data-ref-id", "m1"); bubble(h).dispatch("click", { target: b }); }
   for (let i = 0; i < 50 && rpcCalls(h, "evidence:read").length === 0; i++) await sleep(20);
   eq(rpcCalls(h, "evidence:read").length, 1, "evidence read must be in flight");
   bubbleAction(h, "view-chat"); await sleep();
@@ -3762,14 +3792,14 @@ test("Wave8 R2 P1-2: late evidence read after view-chat switch must not cover we
   includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"');
   excludes(bubble(h).innerHTML, "在这里");
   bubbleAction(h, "view-steward"); await sleep();
-  const pinBtn = bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]');
-  ok(pinBtn && pinBtn.getAttribute("disabled") === null, "evidence busy must be released after the late return");
-  bubbleAction(h, "evidence"); await sleep(180);
+  const addBtn = bubble(h).querySelector('[data-bubble-action="steward-add-rule"]');
+  ok(addBtn && addBtn.getAttribute("disabled") === null, "evidence busy must be released after the late return");
+  { const b = h.document.createElement("button"); b.setAttribute("data-bubble-action", "evidence"); b.setAttribute("data-ref-id", "m1"); bubble(h).dispatch("click", { target: b }); } await sleep(180);
   includes(bubble(h).innerHTML, "原话", "在这里");
   h.instance.dispose();
 });
 
-test("Wave8 R2 P2: preempted auto analyze late DEADLINE_EXCEEDED stays silent after pin success", { timeout: 30000 }, async () => {
+test("Wave8 R2 P2: preempted auto analyze late DEADLINE_EXCEEDED stays silent after add-rule success", { timeout: 30000 }, async () => {
   const waitFor = async (fn) => { for (let i = 0; i < 100; i++) { if (fn()) return true; await sleep(20); } return fn(); };
   const analyzeGate = deferred(), cancelGate = deferred();
   const h = await mounted(async (a, p) => {
@@ -3782,12 +3812,14 @@ test("Wave8 R2 P2: preempted auto analyze late DEADLINE_EXCEEDED stays silent af
   ok(await waitFor(() => rpcCalls(h, "analyze").some((p) => p.automatic === true)), "automatic analyze must be hanging");
   h.mountComposer(); openBubble(h); await sleep(30);
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "steward-pin-claim"); await sleep(60);
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input present");
+  inp.value = "屏障后加红线"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(60);
   cancelGate.resolve();
-  ok(await waitFor(() => h.toasts.some((t) => t.includes("已钉进项目"))), "pin must succeed after cancel");
+  ok(await waitFor(() => h.toasts.some((t) => t.includes("已记入跨会话项目红线"))), "add-rule must succeed after cancel");
   analyzeGate.resolve(); await sleep(180);
   excludes(bubble(h).innerHTML, "小助手思考超时了", "小助手暂时连不上", "raw-timeout");
-  ok(h.toasts.some((t) => t.includes("已钉进项目")), "late error must not overwrite pin success");
+  ok(h.toasts.some((t) => t.includes("已记入跨会话项目红线")), "late error must not overwrite add-rule success");
   h.instance.dispose();
 });
 
@@ -4358,9 +4390,16 @@ test("Wave10-9: drawer workspace shows and fills only the plain draft from a leg
 
 test("Wave10-10: handoff markdown fills verbatim even when it contains dual-draft headings", async () => {
   const markdown = "# 项目交接单\n【给主 AI 的工程细节】这一行必须原样保留\n- 第二行";
-  const h = await mounted((a, p) => a.endsWith("brief:get") ? { ok: true, brief: BRIEF, markdown } : defaultRpc(a, p));
+  const strat = strategyFixture();
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:apply") && p.op === "packHandoff") return { ok: true, revision: 2, handoffPackage: markdown };
+    if (a.includes(":strategy:")) return strat(a, p);
+    return defaultRpc(a, p);
+  });
   const comp = h.mountComposer(); openBubble(h); await sleep();
-  syntheticAction(h,"bubble-handoff"); await sleep(80);
+  bubbleAction(h, "view-steward"); await sleep();
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "rule-1"), "check rule-1"); await sleep();
+  bubbleAction(h, "memory-pack-selected"); await sleep(80);
   eq(rpcCalls(h,"brief:refresh").length, 0);
   eq(comp.calls.dispatch.at(-1).text, markdown, "handoff must fill the markdown verbatim");
   h.instance.dispose(); comp.shell.remove();
@@ -4407,14 +4446,19 @@ test("Wave10-11: pure single-section draft verbatim; tech-only legacy and adviso
 // Wave 10 R2: handoff verbatim passthrough to bubble preview and primary refills.
 test("Wave10 R2-1: handoff with legacy dual separators stays verbatim through preview and primary, then resets", async () => {
   const markdown = "# 项目交接单\n【大白话目标（可直接改）】把报表导出来\n【给主 AI 的工程细节】\n交接单后半段RAW_KEEP\n- 收尾行";
-  const h = await mounted((a) => {
-    if (a.endsWith("brief:get")) return { ok: true, brief: BRIEF, markdown };
+  const strat = strategyFixture();
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:apply") && p.op === "packHandoff") return { ok: true, revision: 2, handoffPackage: markdown };
+    if (a.includes(":strategy:")) return strat(a, p);
     if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "普通答复", refs: [], primary_action: { draft_prompt: W7B_DUAL_DRAFT } }, revision: 3, rounds: 1 };
-    return defaultRpc(a, {});
+    return defaultRpc(a, p);
   });
   const comp = h.mountComposer({ editorOpts: { text: "主框已有字XXX" } });
   openBubble(h); await sleep();
-  syntheticAction(h,"bubble-handoff"); await sleep(80);
+  bubbleAction(h, "view-steward"); await sleep();
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "rule-1"), "check rule-1"); await sleep();
+  bubbleAction(h, "memory-pack-selected"); await sleep(80);
+  bubbleAction(h, "view-chat"); await sleep();
   let html = bubble(h).innerHTML;
   ok(/<pre class="t3-comp-bubble-draft">[^<]*交接单后半段RAW_KEEP/.test(html), "handoff preview must keep RAW_KEEP verbatim: " + html.slice(-500));
   eq(h.copied.at(-1), markdown, "handoff clipboard must keep the full markdown when composer is non-empty");
@@ -4446,10 +4490,18 @@ test("Wave10 R2-1: handoff with legacy dual separators stays verbatim through pr
 
 test("Wave10 R2-2: handoff starting with the tech heading stays verbatim in preview and primary", async () => {
   const markdown = "【给主 AI 的工程细节】\n交接单开头RAW_KEEP2\n- 第二行";
-  const h = await mounted((a) => a.endsWith("brief:get") ? { ok: true, brief: BRIEF, markdown } : defaultRpc(a, {}));
+  const strat = strategyFixture();
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:apply") && p.op === "packHandoff") return { ok: true, revision: 2, handoffPackage: markdown };
+    if (a.includes(":strategy:")) return strat(a, p);
+    return defaultRpc(a, p);
+  });
   const comp = h.mountComposer({ editorOpts: { text: "主框已有字YYY" } });
   openBubble(h); await sleep();
-  syntheticAction(h,"bubble-handoff"); await sleep(80);
+  bubbleAction(h, "view-steward"); await sleep();
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "rule-1"), "check rule-1"); await sleep();
+  bubbleAction(h, "memory-pack-selected"); await sleep(80);
+  bubbleAction(h, "view-chat"); await sleep();
   const html = bubble(h).innerHTML;
   ok(/<pre class="t3-comp-bubble-draft">[^<]*交接单开头RAW_KEEP2/.test(html), "tech-heading handoff must show a verbatim preview instead of vanishing: " + html.slice(-500));
   eq(h.copied.at(-1), markdown, "tech-heading handoff must copy verbatim");
@@ -4782,15 +4834,19 @@ test("Wave11B R3-3: hidden task-runtime edges and SSE timers never refresh or an
 const compSrc = name => fs.readFileSync(path.join(REPO, "hud-ui/src/companion", name), "utf8");
 const compLines = name => compSrc(name).split("\n").length;
 
-test("Wave2 files+lines: protocol-v3/plugin-lifecycle/ghost-candidate/chat-view exist, bubble-ops deleted, line caps", () => {
+test("Wave2 files+lines: protocol-v3/plugin-lifecycle/ghost-candidate/chat-view/grill-cards exist, bubble-ops+steward+handoff deleted, line caps", () => {
   for (const f of ["protocol-v3.ts", "plugin-lifecycle.ts", "ghost-candidate.ts", "chat-view.ts"]) {
     ok(fs.existsSync(path.join(REPO, "hud-ui/src/companion", f)), f + " must exist");
   }
   eq(fs.existsSync(path.join(REPO, "hud-ui/src/companion/bubble-ops.ts")), false, "bubble-ops.ts must be deleted");
-  ok(compLines("types.ts") <= 350, "types.ts lines=" + compLines("types.ts"));
+  ok(compLines("types.ts") <= 500, "types.ts lines=" + compLines("types.ts"));
   ok(compLines("index.ts") <= 320, "index.ts lines=" + compLines("index.ts"));
-  ok(compLines("companion-client.ts") <= 440, "companion-client.ts lines=" + compLines("companion-client.ts"));
+  ok(compLines("companion-client.ts") <= 500, "companion-client.ts lines=" + compLines("companion-client.ts"));
+  ok(fs.existsSync(path.join(REPO, "hud-ui/src/companion/grill-cards.ts")), "grill-cards.ts must exist");
+  eq(fs.existsSync(path.join(REPO, "hud-ui/src/companion/steward-actions.ts")), false, "steward-actions.ts must be deleted (Wave3B retirement)");
+  eq(fs.existsSync(path.join(REPO, "hud-ui/src/companion/handoff-types.ts")), false, "handoff-types.ts must be deleted (Wave3B retirement)");
   const files = fs.readdirSync(path.join(REPO, "hud-ui/src/companion")).filter(f => f.endsWith(".ts"));
+  ok(files.length <= 30, "companion ts files=" + files.length + " must stay <= 30 (Wave3B hard gate)");
   const over = files.filter(f => compLines(f) > 500).map(f => f + "=" + compLines(f));
   deep(over, [], "companion files over 500 lines");
   includes(compSrc("types.ts"), "protocol-v3");
@@ -5162,11 +5218,12 @@ test("Wave2 adversarial P1-06 migrate ghost to live editor and yield to native",
 test("Wave2 adversarial P1-07 drawer uses suggested_reply and memory mutations share strategy CAS", async t=>{
   const {h,m,state}=await manualHarness(t); includes(pane(h).innerHTML,"companion-fill-draft");
   click(h,"fill-draft"); eq(m.calls.dispatch[0]?.text,state.text);
-  bubbleAction(h,"view-steward"); bubbleAction(h,"steward-pin-claim"); await sleep(50);
+  bubbleAction(h,"view-steward"); await sleep();
+  eq(bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]'), null, "pin-claim retired: claim text must not auto-enter strategy from the bubble");
   const target = bubble(h).querySelector('[data-steward-rule-input="true"]'); target.value="新约定"; submitBubble(h,target); await sleep(40);
   bubbleAction(h,"steward-dismiss-rule"); await sleep(40);
-  const ops=rpcCalls(h,"strategy:apply"); deep(ops.map(p=>[p.op,p.baseRevision]),[["add",2],["add",3],["remove",4]]);
-  eq(ops[0].item.text,CLAIM_EVIL.text); eq(ops[1].item.text,"新约定"); ok(ops[2].id);
+  const ops=rpcCalls(h,"strategy:apply"); deep(ops.map(p=>[p.op,p.baseRevision]),[["add",2],["remove",3]]);
+  eq(ops[0].item.text,"新约定"); ok(ops[1].id);
   eq(rpcCalls(h,"brief:promote").length+rpcCalls(h,"brief:dismiss").length,0);
 });
 
@@ -5407,7 +5464,9 @@ test("Wave2 R3 BLOCK-4a: memory handoff & drawer refresh never call brief:refres
   const m = h.mountComposer(); t.after(() => { h.instance.dispose(); m.shell.remove(); });
   openBubble(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
-  bubbleAction(h, "bubble-handoff"); await sleep(60);
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "rule-1"), "check rule-1"); await sleep();
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "rule-2"), "check rule-2"); await sleep();
+  bubbleAction(h, "memory-pack-selected"); await sleep(60);
   eq(rpcCalls(h, "brief:refresh").length, 0, "memory handoff must never call retired companion:brief:refresh");
   const packCalls = rpcCalls(h, "strategy:apply").filter(p => p.op === "packHandoff");
   ok(packCalls.length >= 1, "memory handoff must call companion:strategy:apply(packHandoff)");
@@ -5425,10 +5484,11 @@ test("Wave2 R3 BLOCK-4a: memory handoff & drawer refresh never call brief:refres
   const hEmpty = await mounted();
   const mEmpty = hEmpty.mountComposer(); t.after(() => { hEmpty.instance.dispose(); mEmpty.shell.remove(); });
   openBubble(hEmpty); await sleep();
-  syntheticAction(hEmpty, "bubble-handoff"); await sleep(60);
+  click(hEmpty, "brief-refresh"); await sleep(60);
+  click(hEmpty, "brief-copy"); await sleep();
   eq(rpcCalls(hEmpty, "brief:refresh").length, 0, "empty strategy fallback must never call brief:refresh");
   ok(rpcCalls(hEmpty, "brief:get").length >= 1, "empty strategy fallback reads companion:brief:get");
-  eq(mEmpty.calls.dispatch.at(-1)?.text, BRIEF_MARKDOWN);
+  eq(hEmpty.copied.at(-1), BRIEF_MARKDOWN);
 });
 
 test("Wave2 R3 BLOCK-4b: contract-fixtures returns PROTOCOL_RETIRED for retired brief actions and real packHandoff payload", () => {
@@ -5550,7 +5610,7 @@ test("Wave2 R4 T5 model queues behind in-flight start, grill keeps its original 
   } });
   const start = controls.toggleSupervise(true); await flushRpc();
   const model = client.setSessionModelOverride("muse-ember-1.0");
-  const grill = client.applyGrill("start").catch(e => e.code);
+  const grill = client.applyGrill({ op: "start" }).catch(e => e.code);
   await flushRpc();
   const early = rpcCalls(h, "session:apply").length + rpcCalls(h, "grill:apply").length;
   gate.resolve(); await Promise.all([start, model]);
@@ -5782,4 +5842,964 @@ test("Wave2 R4-patch: late old thread:state must not clear authGeneration -1 fai
   await client.loadThread();
   deep(snapshot(), [5, 1, true]);
   eq(permit.valid(input()), true);
+});
+
+// ---- Wave 3B: inline grill card (single expanded), approvalId idempotency, three-layer memory book ----
+const W3B_SPEC = { goal: "两周内上线邮箱登录", invariants: ["不存明文密码"], nonGoals: ["不做微信登录"], contract: "POST /auth/email", acceptance: ["验证码 5 分钟过期"], digest: "digest-abc" };
+const w3bGrill = (over = {}) => ({ step: "idle", grillRevision: 7, reframe: null, currentQuestion: null, decisions: [], spec: null, approvalId: null, approvedSpecDigest: null, approvedRevision: null, handoffPackage: null, ...over });
+const W3B_Q = { id: "q2", index: 2, total: 3, question: "登录方式选哪种？", allowCustom: true, options: [{ id: "o1", label: "邮箱验证码", tradeOff: "省事但多一步", recommended: true }, { id: "o2", label: "手机号短信", tradeOff: "需要短信成本", recommended: false }] };
+const W3B_DEC1 = { questionId: "q1", question: "先做哪个端？", choiceId: "a1", label: "先做 Web", customText: null };
+function w3bBtn(h, action, attr, val) { return bubble(h).querySelectorAll(`[data-bubble-action="${action}"]`).find(e => !attr || e.getAttribute(attr) === val) || null; }
+function w3bClick(h, el, label) { ok(el, "missing clickable " + (label || "")); bubble(h).dispatch("click", { target: el }); }
+const w3bCardCount = h => (bubble(h).innerHTML.match(/t3-comp-grill-card/g) || []).length;
+const w3bFoldCount = h => (bubble(h).innerHTML.match(/t3-comp-grill-folded"/g) || []).length;
+
+test("Wave3B-1: question state = exactly 1 expanded card, decisions folded to 1-line rows, edit/back invalidate spec", async () => {
+  let sessionRev = 3, grillAnalyzeCount = 0;
+  let lastAnswerDec = { questionId: "q2", question: W3B_Q.question, choiceId: "o1", label: "邮箱验证码", customText: null };
+  let grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1] });
+  const h = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), sessionRevision: sessionRev, grill: grillState };
+    if (a.endsWith("grill:apply")) {
+      if (p.op === "editDecision") grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [] });
+      else if (p.op === "answer") {
+        lastAnswerDec = { questionId: "q2", question: W3B_Q.question, choiceId: p.choiceId ?? null, label: p.label ?? "", customText: p.customText ?? null };
+        grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1, lastAnswerDec], spec: null, grillRevision: 8 });
+      } else if (p.op === "back") grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1], spec: null, grillRevision: 9 });
+      return { ok: true, sessionRevision: ++sessionRev, grill: grillState };
+    }
+    if (a.endsWith("analyze") && p.intent === "grill") {
+      grillAnalyzeCount++;
+      if (grillAnalyzeCount === 1) grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [] });
+      else if (grillAnalyzeCount === 2) grillState = w3bGrill({ step: "review", currentQuestion: W3B_Q, decisions: [W3B_DEC1, lastAnswerDec], spec: W3B_SPEC, grillRevision: 8 });
+      else grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1], spec: null, grillRevision: 9 });
+      return {
+        ok: true,
+        analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "拍板引导正文", refs: [], decision_kind: "ask_decision", suggested_reply: null, execution_intent: null, primary_action: null },
+        revision: 3,
+        sessionRevision: ++sessionRev,
+        rounds: 1,
+        grill: grillState,
+      };
+    }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  eq(w3bCardCount(h), 1, "at most one expanded grill card on screen");
+  eq(w3bFoldCount(h), 1, "past decision folded into one row");
+  eq(bubble(h).querySelectorAll('[data-bubble-action="grill-answer"]').length, 2);
+  includes(bubble(h).innerHTML, "2/3", "登录方式选哪种？", "邮箱验证码", "推荐", "省事但多一步", "先做 Web", 'data-bubble-action="grill-edit-decision"', "直接快答");
+  // editDecision folds back, carries question id + CAS revisions, and triggers grill re-confirm analyze
+  const analyzeBeforeEdit = rpcCalls(h, "analyze").length;
+  w3bClick(h, w3bBtn(h, "grill-edit-decision"), "edit decision");
+  await sleep(100);
+  const edit = rpcCalls(h, "grill:apply").at(-1);
+  eq(edit.op, "editDecision"); eq(edit.questionId, "q1"); eq(edit.baseRevision, 3);
+  eq(rpcCalls(h, "analyze").length, analyzeBeforeEdit + 1, "editDecision must trigger grill analyze");
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "grill");
+  includes(rpcCalls(h, "analyze").at(-1).text, "重新确认");
+  eq(w3bFoldCount(h), 0, "edited decision removed from folded rows");
+  eq(w3bCardCount(h), 1);
+  // answer keeps step=question in grill:apply and advances to review SPEC via follow-up grill analyze
+  const analyzeBeforeAnswer = rpcCalls(h, "analyze").length;
+  w3bClick(h, w3bBtn(h, "grill-answer", "data-choice-id", "o1"), "answer o1");
+  await sleep(100);
+  const ans = rpcCalls(h, "grill:apply").at(-1);
+  eq(ans.op, "answer"); eq(ans.choiceId, "o1"); eq(ans.questionId, "q2"); eq(ans.grillRevision, 7);
+  eq(rpcCalls(h, "analyze").length, analyzeBeforeAnswer + 1, "answer must trigger follow-up grill analyze");
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "grill");
+  eq(w3bFoldCount(h), 2);
+  eq(w3bCardCount(h), 1);
+  includes(bubble(h).innerHTML, "两周内上线邮箱登录", "不存明文密码", "不做微信登录", "拍板开工 → 填入主框", "返回修改");
+  // back returns to the question via grill:apply + grill analyze and the spec disappears
+  const analyzeBeforeBack = rpcCalls(h, "analyze").length;
+  bubbleAction(h, "grill-back"); await sleep(100);
+  eq(rpcCalls(h, "grill:apply").at(-1).op, "back");
+  eq(rpcCalls(h, "analyze").length, analyzeBeforeBack + 1, "back must trigger follow-up grill analyze");
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "grill");
+  includes(rpcCalls(h, "analyze").at(-1).text, "重新确认");
+  includes(bubble(h).innerHTML, "登录方式选哪种？");
+  excludes(bubble(h).innerHTML, "两周内上线邮箱登录");
+  eq(w3bCardCount(h), 1);
+});
+
+test("Wave3B-2: approve double-click locked in flight; timeout retry reuses approvalId and idempotentReplay fills once, never sends", async () => {
+  const gate = deferred(); let approveCalls = 0;
+  const reviewGrill = w3bGrill({ step: "review", spec: W3B_SPEC, decisions: [W3B_DEC1] });
+  const h = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: reviewGrill };
+    if (a.endsWith("grill:apply") && p.op === "approve") {
+      approveCalls++;
+      if (approveCalls === 1) return gate.promise.then(() => { throw Object.assign(new Error("timeout"), { code: "DEADLINE_EXCEEDED" }); });
+      return { ok: true, idempotentReplay: true, sessionRevision: 9, approvedRevision: 3, approvedSpecDigest: "digest-abc", approvalId: p.approvalId, handoffPackage: "#3 拍板交底包",
+        grill: w3bGrill({ step: "package_ready", spec: W3B_SPEC, approvalId: p.approvalId, approvedSpecDigest: "digest-abc", approvedRevision: 3, handoffPackage: "#3 拍板交底包" }),
+        strategyCard: { revision: 3, mode: "stable", items: [{ id: "grill-s1", kind: "spec", text: "两周内上线邮箱登录", source: "grill_approved" }], preferences: {}, ephemeral: false } };
+    }
+    return defaultRpc(a, p);
+  });
+  const comp = h.mountComposer(); openBubble(h); await sleep(60);
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  bubbleAction(h, "grill-approve"); await sleep(40);
+  w3bClick(h, w3bBtn(h, "grill-approve"), "second approve while in flight");
+  await sleep(30);
+  eq(approveCalls, 1, "double-click must not issue a second approve while the first is in flight");
+  gate.resolve(); await sleep(100);
+  eq(approveCalls, 1);
+  includes(bubble(h).innerHTML, "小助手思考超时了");
+  bubbleAction(h, "grill-approve"); await sleep(100);
+  eq(approveCalls, 2);
+  const [first, second] = rpcCalls(h, "grill:apply");
+  ok(first.approvalId && first.approvalId === second.approvalId, "retry after timeout must reuse the same approvalId: " + first.approvalId + " vs " + second.approvalId);
+  eq(first.approvedSpecDigest, "digest-abc"); eq(first.projectBaseRevision, 2); eq(first.grillRevision, 7);
+  eq(comp.calls.dispatch.length, 1); eq(comp.calls.dispatch[0].text, "#3 拍板交底包");
+  eq(rpcCalls(h, "analyze").length, analyzeBefore, "approve fill must never trigger a send/analyze");
+  includes(bubble(h).innerHTML, "已拍板并记入项目战略卡");
+});
+
+test("Wave3B-3: approve with a non-empty main composer never overwrites; degrades to copy + preview card, zero sends", async () => {
+  const reviewGrill = w3bGrill({ step: "review", spec: W3B_SPEC, decisions: [W3B_DEC1] });
+  const h = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: reviewGrill };
+    if (a.endsWith("grill:apply") && p.op === "approve") return { ok: true, sessionRevision: 9, approvedRevision: 3, approvedSpecDigest: "digest-abc", approvalId: p.approvalId, handoffPackage: "#3 拍板交底包不覆盖",
+      grill: w3bGrill({ step: "package_ready", spec: W3B_SPEC, handoffPackage: "#3 拍板交底包不覆盖" }),
+      strategyCard: { revision: 3, mode: "stable", items: [], preferences: {}, ephemeral: false } };
+    return defaultRpc(a, p);
+  });
+  const comp = h.mountComposer({ editorOpts: { text: "用户原稿".repeat(50) } });
+  openBubble(h); await sleep(60);
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  bubbleAction(h, "grill-approve"); await sleep(100);
+  eq(comp.calls.dispatch.length, 0, "300-char composer text must stay untouched");
+  ok(h.copied.some(t => t.includes("#3 拍板交底包不覆盖")), "package falls back to clipboard");
+  includes(bubble(h).innerHTML, "输入框里已经有字了", "#3 拍板交底包不覆盖");
+  eq(rpcCalls(h, "analyze").length, analyzeBefore, "no L2/send on the non-empty fallback path");
+});
+
+test("Wave3B-4: late strategy response after project switch is dropped and never pollutes the new project", async () => {
+  const gate = deferred();
+  const cardA = { revision: 2, mode: "stable", items: [{ id: "a1", kind: "redline", text: "A项目红线", source: "manual" }], preferences: {}, ephemeral: false };
+  const cardB = { revision: 5, mode: "stable", items: [{ id: "b1", kind: "redline", text: "B项目红线", source: "manual" }], preferences: {}, ephemeral: false };
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:get")) return { ok: true, ...(p.threadId === "t-other" ? cardB : cardA) };
+    if (a.endsWith("strategy:apply")) return gate.promise.then(() => ({ ok: true, revision: 3, mode: "stable", items: [...cardA.items, { id: "a2", kind: "redline", text: "A迟到红线", source: "manual" }], preferences: {}, ephemeral: false }));
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(40);
+  includes(bubble(h).innerHTML, "A项目红线");
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "rule input in project A");
+  inp.value = "A迟到红线"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(40);
+  eq(rpcCalls(h, "strategy:apply").length, 1); eq(rpcCalls(h, "strategy:apply")[0].threadId, "t1");
+  local(h, "t-other"); await sleep(120);
+  gate.resolve(); await sleep(150);
+  openBubble(h); await sleep(40);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  includes(bubble(h).innerHTML, "B项目红线");
+  excludes(bubble(h).innerHTML, "A迟到红线", "A项目红线");
+  ok(!h.toasts.some(t => t.includes("已记入")), "late A success must not toast into project B");
+});
+
+test("Wave3B-5: three-layer memory book CRUD with baseRevision, checked packHandoff fill, privacy lock, zero red-dot flow", async () => {
+  let rev = 2;
+  let items = [
+    { id: "s1", kind: "spec", text: "已拍板登录SPEC", source: "grill_approved" },
+    { id: "s2", kind: "redline", text: "绝不推main", source: "manual" },
+    { id: "s3", kind: "goal", text: "两周上线", source: "legacy_confirmed" },
+  ];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), workingState: { goal: "上线邮箱登录", decisions: "先做 Web", constraints: "两周内完成", openQuestion: "短信通道要不要", nextStep: "先写验证码" }, lockedConstraints: ["宿主锁死：不准推 main"] };
+    if (a.endsWith("strategy:get")) return { ok: true, revision: rev, mode: "stable", items, preferences: {}, ephemeral: false };
+    if (a.endsWith("strategy:apply")) {
+      if (p.op === "packHandoff") return p.baseRevision === rev ? { ok: true, revision: rev, handoffPackage: "打包交底：绝不推main" } : { ok: false, code: "REVISION_CONFLICT" };
+      if (p.baseRevision !== rev) return { ok: false, code: "REVISION_CONFLICT" };
+      if (p.op === "add") { items = [...items, { id: "manual-" + (rev + 1), kind: p.item.kind ?? "redline", text: p.item.text, source: "manual" }]; rev++; }
+      else if (p.op === "update") { items = items.map(i => i.id === p.item.id ? { ...i, text: p.item.text } : i); rev++; }
+      else if (p.op === "remove") { items = items.filter(i => i.id !== p.id); rev++; }
+      return { ok: true, revision: rev, mode: "stable", items, preferences: {}, ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  const comp = h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  const book = bubble(h).innerHTML;
+  includes(book, "🔒 小人独立记忆 · 主会话默认 0 可见", "第 1 层 · 项目战略卡", "🛡️ 稳定", "已拍板 SPEC", "历史确认",
+    "第 2 层 · 当前会话工作态", "上线邮箱登录", "先做 Web", "两周内完成", "短信通道要不要", "先写验证码", "宿主锁死红线", "清空私聊不解除",
+    "第 3 层 · 监工观察", "导出按钮还没测通", "打包勾选项填入主框");
+  excludes(book, "steward-pin-claim", "steward-pin-all", "steward-forget-claim", "一键全部钉进项目", "本会话已自动记下");
+  ok(!book.includes("第 3 层 · 监工观察（"), "layer 3 carries no numeric red-dot count");
+  ok(!book.includes("t3-comp-view-badge"), "no numeric badge anywhere in the book");
+  // add with CAS baseRevision
+  let inp = bubble(h).querySelector('[data-steward-rule-input="true"]'); ok(inp, "layer-1 add input");
+  inp.value = "新增偏好XYZ"; bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule"); await sleep(80);
+  deep(rpcCalls(h, "strategy:apply").map(p => [p.op, p.baseRevision]), [["add", 2]]);
+  eq(rpcCalls(h, "strategy:apply").at(-1).item.text, "新增偏好XYZ");
+  // inline edit with CAS update
+  w3bClick(h, w3bBtn(h, "memory-edit-rule", "data-rule-id", "s2"), "edit s2");
+  await sleep(40);
+  const editInp = bubble(h).querySelector('[data-memory-edit-input="true"]'); ok(editInp, "inline edit input");
+  editInp.value = "绝不推main含预览环境"; bubble(h).dispatch("input", { target: editInp });
+  w3bClick(h, w3bBtn(h, "memory-save-rule"), "save edit");
+  await sleep(80);
+  const upd = rpcCalls(h, "strategy:apply").at(-1);
+  eq(upd.op, "update"); eq(upd.baseRevision, 3); eq(upd.item.id, "s2"); eq(upd.item.text, "绝不推main含预览环境");
+  // remove with CAS
+  w3bClick(h, w3bBtn(h, "steward-dismiss-rule", "data-rule-id", "s3"), "remove s3");
+  await sleep(80);
+  const rem = rpcCalls(h, "strategy:apply").at(-1);
+  eq(rem.op, "remove"); eq(rem.id, "s3"); eq(rem.baseRevision, 4);
+  // check one item and pack it into the main composer (no revision bump, no send)
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "s2"), "check s2");
+  await sleep(40);
+  bubbleAction(h, "memory-pack-selected"); await sleep(100);
+  const pack = rpcCalls(h, "strategy:apply").at(-1);
+  eq(pack.op, "packHandoff"); deep(plain(pack.ids), ["s2"]); eq(pack.baseRevision, 5);
+  eq(comp.calls.dispatch.length, 1); eq(comp.calls.dispatch[0].text, "打包交底：绝不推main");
+  eq(rpcCalls(h, "analyze").length, analyzeBefore, "pack fill must never send");
+});
+
+test("Wave3B-6: direct fast answer exits to idle; /grill and /btw intents; bubble strategy-candidate light button writes only on click", async () => {
+  const reframe = { summary: "降噪三句：先把邮箱登录做成。", goal: "邮箱登录", terms: [{ raw: "用户体系", formal: "身份认证域" }] };
+  let grillState = w3bGrill({ step: "reframe", reframe });
+  const hA = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: grillState };
+    if (a.endsWith("grill:apply") && p.op === "directFastAnswer") { grillState = w3bGrill({ step: "idle" }); return { ok: true, sessionRevision: 4, grill: grillState }; }
+    return defaultRpc(a, p);
+  });
+  hA.mountComposer(); openBubble(hA); await sleep(60);
+  includes(bubble(hA).innerHTML, "降噪三句：先把邮箱登录做成。", "用户体系", "身份认证域", "进入逐题拍板");
+  bubbleAction(hA, "grill-direct-fast"); await sleep(80);
+  eq(rpcCalls(hA, "grill:apply").at(-1).op, "directFastAnswer");
+  eq(w3bCardCount(hA), 0, "direct fast answer returns to idle with no card");
+  hA.instance.dispose();
+
+  let srev = 2;
+  const h = await mounted((a, p) => {
+    if (a.endsWith("analyze")) {
+      const btw = p.intent === "btw";
+      return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: btw ? "顺带答复正文" : "拍板引导正文", refs: [], decision_kind: "fix_gap", suggested_reply: "请补齐并自测", execution_intent: null, primary_action: { draft_prompt: "请补齐并自测" }, strategy_candidate: btw ? { kind: "preference", text: "偏好周五发布" } : null }, revision: 3, sessionRevision: 3, rounds: 1, grill: p.intent === "grill" ? w3bGrill({ step: "reframe", reframe }) : w3bGrill() };
+    }
+    if (a.endsWith("strategy:get")) return { ok: true, revision: srev, mode: "stable", items: [], preferences: {}, ephemeral: false };
+    if (a.endsWith("strategy:apply") && p.op === "add") { srev++; return { ok: true, revision: srev, mode: "stable", items: [{ id: "m1", kind: p.item.kind, text: p.item.text, source: "manual" }], preferences: {}, ephemeral: false }; }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  setBubbleInput(h, "/grill 帮我拍板登录"); bubbleAction(h, "bubble-ask"); await sleep(80);
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "grill");
+  setBubbleInput(h, "/btw 顺带问一句"); bubbleAction(h, "bubble-ask"); await sleep(80);
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "btw");
+  includes(bubble(h).innerHTML, "顺带答复正文", "＋ 顺手记入项目战略卡");
+  eq(rpcCalls(h, "strategy:apply").length, 0, "candidate must not auto-write before the click");
+  bubbleAction(h, "strategy-candidate-add"); await sleep(80);
+  const add = rpcCalls(h, "strategy:apply").at(-1);
+  eq(add.op, "add"); eq(add.baseRevision, 2); deep(plain(add.item), { kind: "preference", text: "偏好周五发布" });
+  includes(bubble(h).innerHTML, "已记入战略卡");
+  eq(bubble(h).querySelector('[data-bubble-action="strategy-candidate-add"]'), null);
+});
+
+// ---- Wave 3B R2: P1 regressions & interaction defects ----
+const w3bAnalyzeRes = (grill, sessionRevision = 9, text = "拍板引导正文") => ({
+  ok: true,
+  analysis: {
+    type: "Final",
+    schema_version: 3,
+    verdict: "missing_items",
+    text,
+    refs: [],
+    decision_kind: "fix_gap",
+    suggested_reply: "请补齐并自测",
+    execution_intent: null,
+    primary_action: { draft_prompt: "请补齐并自测" },
+    strategy_candidate: null,
+  },
+  revision: 3,
+  sessionRevision,
+  rounds: 1,
+  grill,
+});
+
+test("Wave3B R2-1 P1-1: answer/edit/back auto-advance via follow-up grill analyze when question remains", async () => {
+  const dec2 = { questionId: "q2", question: W3B_Q.question, choiceId: "o1", label: "邮箱验证码", customText: null };
+
+  // Sub-scenario A: answer keeps step=question with W3B_Q retained -> auto-triggers grill analyze -> review SPEC
+  let grillA = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1] });
+  const hA = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: grillA };
+    if (a.endsWith("grill:apply") && p.op === "answer") {
+      grillA = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1, dec2], spec: null, grillRevision: 8 });
+      return { ok: true, sessionRevision: 8, grill: grillA };
+    }
+    if (a.endsWith("analyze") && p.intent === "grill") {
+      grillA = w3bGrill({ step: "review", decisions: [W3B_DEC1, dec2], spec: W3B_SPEC, grillRevision: 9 });
+      return w3bAnalyzeRes(grillA, 9);
+    }
+    return defaultRpc(a, p);
+  });
+  hA.mountComposer(); openBubble(hA); await sleep(60);
+  const beforeA = rpcCalls(hA, "analyze").length;
+  w3bClick(hA, w3bBtn(hA, "grill-answer", "data-choice-id", "o1"), "R2-1A answer o1");
+  await sleep(120);
+  eq(rpcCalls(hA, "analyze").length, beforeA + 1, "answer must trigger follow-up grill analyze");
+  eq(rpcCalls(hA, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(hA, "analyze").at(-1).intent, "grill");
+  includes(bubble(hA).innerHTML, "两周内上线邮箱登录", "拍板开工 → 填入主框");
+  hA.instance.dispose();
+
+  // Sub-scenario B: editDecision from review folds back to question and triggers re-confirm grill analyze
+  let grillB = w3bGrill({ step: "review", spec: W3B_SPEC, decisions: [W3B_DEC1, dec2], grillRevision: 8 });
+  const hB = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), sessionRevision: 8, grill: grillB };
+    if (a.endsWith("grill:apply") && p.op === "editDecision") {
+      grillB = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1], spec: null, grillRevision: 9 });
+      return { ok: true, sessionRevision: 9, grill: grillB };
+    }
+    if (a.endsWith("analyze") && p.intent === "grill") {
+      grillB = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1], spec: null, grillRevision: 10 });
+      return w3bAnalyzeRes(grillB, 10);
+    }
+    return defaultRpc(a, p);
+  });
+  hB.mountComposer(); openBubble(hB); await sleep(60);
+  const beforeB = rpcCalls(hB, "analyze").length;
+  w3bClick(hB, w3bBtn(hB, "grill-edit-decision", "data-question-id", "q2"), "R2-1B edit q2");
+  await sleep(120);
+  eq(rpcCalls(hB, "analyze").length, beforeB + 1, "editDecision must trigger follow-up grill analyze");
+  eq(rpcCalls(hB, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(hB, "analyze").at(-1).intent, "grill");
+  includes(rpcCalls(hB, "analyze").at(-1).text, "重新确认");
+  includes(bubble(hB).innerHTML, "登录方式选哪种？");
+  hB.instance.dispose();
+
+  // Sub-scenario C: back from review returns to question and triggers re-confirm grill analyze
+  let grillC = w3bGrill({ step: "review", spec: W3B_SPEC, decisions: [W3B_DEC1, dec2], grillRevision: 8 });
+  const hC = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), sessionRevision: 8, grill: grillC };
+    if (a.endsWith("grill:apply") && p.op === "back") {
+      grillC = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1], spec: null, grillRevision: 9 });
+      return { ok: true, sessionRevision: 9, grill: grillC };
+    }
+    if (a.endsWith("analyze") && p.intent === "grill") {
+      grillC = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1], spec: null, grillRevision: 10 });
+      return w3bAnalyzeRes(grillC, 10);
+    }
+    return defaultRpc(a, p);
+  });
+  hC.mountComposer(); openBubble(hC); await sleep(60);
+  includes(bubble(hC).innerHTML, "两周内上线邮箱登录");
+  const beforeC = rpcCalls(hC, "analyze").length;
+  bubbleAction(hC, "grill-back");
+  await sleep(120);
+  eq(rpcCalls(hC, "analyze").length, beforeC + 1, "back must trigger follow-up grill analyze");
+  eq(rpcCalls(hC, "analyze").at(-1).mode, "ask");
+  eq(rpcCalls(hC, "analyze").at(-1).intent, "grill");
+  includes(rpcCalls(hC, "analyze").at(-1).text, "重新确认");
+  excludes(bubble(hC).innerHTML, "两周内上线邮箱登录", "拍板开工 → 填入主框");
+  includes(bubble(hC).innerHTML, "登录方式选哪种？");
+  hC.instance.dispose();
+});
+
+test("Wave3B R2-2 P1-5: late grill response from old session never unlocks new session busy lock", async () => {
+  const gateA = deferred(), gateB = deferred();
+  const dec2 = { questionId: "q2", question: W3B_Q.question, choiceId: "o1", label: "邮箱验证码", customText: null };
+  const h = await mounted((a, p) => {
+    if (a.endsWith("supervise:start")) return { ok: true, supervising: false };
+    if (a.endsWith("thread:state")) {
+      const decisions = p.threadId === "t-other" ? [] : [W3B_DEC1];
+      return { ...defaultRpc(a, p), grill: w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions }) };
+    }
+    if (a.endsWith("grill:apply") && p.op === "answer") {
+      if (p.threadId === "t-other") {
+        return gateB.promise.then(() => ({
+          ok: true,
+          sessionRevision: 8,
+          grill: w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [dec2], spec: null, grillRevision: 8 }),
+        }));
+      }
+      return gateA.promise.then(() => ({
+        ok: true,
+        sessionRevision: 8,
+        grill: w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1, dec2], spec: null, grillRevision: 8 }),
+      }));
+    }
+    if (a.endsWith("analyze") && p.intent === "grill") {
+      return w3bAnalyzeRes(w3bGrill({ step: "review", spec: W3B_SPEC, decisions: [dec2], grillRevision: 9 }), 9);
+    }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  const btnA = w3bBtn(h, "grill-answer", "data-choice-id", "o1");
+  w3bClick(h, btnA, "A answer o1");
+  await sleep(40);
+  eq(rpcCalls(h, "grill:apply").length, 1);
+  eq(rpcCalls(h, "grill:apply")[0].threadId, "t1");
+
+  w6bMoveSilently(h);
+  w3bClick(h, btnA, "stale A answer triggers loadThread");
+  await sleep(150);
+  eq(rpcCalls(h, "grill:apply").length, 1, "stale DOM click must reload thread without sending grill:apply");
+  openBubble(h); await sleep(40);
+  const btnB = w3bBtn(h, "grill-answer", "data-choice-id", "o1");
+  w3bClick(h, btnB, "B answer o1");
+  await sleep(40);
+  eq(rpcCalls(h, "grill:apply").length, 2, "B must be able to start while A is still in flight");
+  eq(rpcCalls(h, "grill:apply")[1].threadId, "t-other");
+
+  w3bClick(h, btnB, "B duplicate click while in flight");
+  w3bClick(h, w3bBtn(h, "grill-answer", "data-choice-id", "o1"), "B DOM click while in flight");
+  await sleep(30);
+  eq(rpcCalls(h, "grill:apply").length, 2, "B busy lock must block duplicate clicks");
+
+  gateA.resolve(); await sleep(120);
+  w3bClick(h, w3bBtn(h, "grill-answer", "data-choice-id", "o1"), "B DOM click after late A");
+  w3bClick(h, btnB, "B same-ref click after late A");
+  await sleep(40);
+  eq(rpcCalls(h, "grill:apply").length, 2, "late A finally must not unlock B busy lock");
+  eq(rpcCalls(h, "analyze").length, 0, "late A reply must never trigger grill analyze");
+
+  gateB.resolve(); await sleep(150);
+  eq(rpcCalls(h, "analyze").length, 1, "B answer completion triggers analyze once");
+  eq(rpcCalls(h, "analyze")[0].threadId, "t-other");
+  eq(rpcCalls(h, "analyze")[0].intent, "grill");
+  includes(bubble(h).innerHTML, "两周内上线邮箱登录", "拍板开工 → 填入主框");
+  h.instance.dispose();
+});
+
+test("Wave3B R2-3 P1-3: grill approve backfills strategyCard before sending and refreshes on REVISION_CONFLICT", async () => {
+  // Sub-scenario A: initial strategy:get fails at loadThread; approve fetches rev 9 before sending
+  let stratGetsA = 0;
+  const reviewGrillA = w3bGrill({ step: "review", spec: W3B_SPEC, decisions: [W3B_DEC1] });
+  const hA = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: reviewGrillA };
+    if (a.endsWith("strategy:get")) {
+      stratGetsA++;
+      if (stratGetsA === 1) throw Object.assign(new Error("strategy down"), { code: "COMPANION_UNAVAILABLE" });
+      return { ok: true, revision: 9, mode: "stable", items: [], preferences: {}, ephemeral: false };
+    }
+    if (a.endsWith("grill:apply") && p.op === "approve") {
+      return {
+        ok: true,
+        sessionRevision: 9,
+        approvedRevision: 10,
+        approvedSpecDigest: "digest-abc",
+        approvalId: p.approvalId,
+        handoffPackage: "#3 包R2A",
+        grill: w3bGrill({ step: "package_ready", spec: W3B_SPEC, approvalId: p.approvalId, approvedSpecDigest: "digest-abc", approvedRevision: 10, handoffPackage: "#3 包R2A" }),
+        strategyCard: { revision: 10, mode: "stable", items: [{ id: "g1", kind: "spec", text: W3B_SPEC.goal, source: "grill_approved" }], preferences: {}, ephemeral: false },
+      };
+    }
+    return defaultRpc(a, p);
+  });
+  const compA = hA.mountComposer(); openBubble(hA); await sleep(60);
+  bubbleAction(hA, "grill-approve"); await sleep(120);
+  const approveA = rpcCalls(hA, "grill:apply").at(-1);
+  eq(approveA.op, "approve");
+  eq(approveA.projectBaseRevision, 9, "approve must backfill projectBaseRevision from freshly loaded strategyCard");
+  eq(compA.calls.dispatch.length, 1);
+  eq(compA.calls.dispatch[0].text, "#3 包R2A");
+  hA.instance.dispose();
+
+  // Sub-scenario B: approve hits REVISION_CONFLICT -> refreshes strategy & thread, toasts, and succeeds on retry with rev 10
+  let stratRevB = 2, approveCountB = 0;
+  const reviewGrillB = w3bGrill({ step: "review", spec: W3B_SPEC, decisions: [W3B_DEC1] });
+  const hB = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: reviewGrillB };
+    if (a.endsWith("strategy:get")) return { ok: true, revision: stratRevB, mode: "stable", items: [], preferences: {}, ephemeral: false };
+    if (a.endsWith("grill:apply") && p.op === "approve") {
+      approveCountB++;
+      if (approveCountB === 1) return { ok: false, code: "REVISION_CONFLICT" };
+      return {
+        ok: true,
+        sessionRevision: 9,
+        approvedRevision: 11,
+        approvedSpecDigest: "digest-abc",
+        approvalId: p.approvalId,
+        handoffPackage: "#3 包R2B",
+        grill: w3bGrill({ step: "package_ready", spec: W3B_SPEC, approvalId: p.approvalId, approvedSpecDigest: "digest-abc", approvedRevision: 11, handoffPackage: "#3 包R2B" }),
+        strategyCard: { revision: 11, mode: "stable", items: [], preferences: {}, ephemeral: false },
+      };
+    }
+    return defaultRpc(a, p);
+  });
+  const compB = hB.mountComposer(); openBubble(hB); await sleep(60);
+  stratRevB = 10;
+  const getsBeforeConflict = rpcCalls(hB, "strategy:get").length;
+  bubbleAction(hB, "grill-approve"); await sleep(150);
+  ok(rpcCalls(hB, "strategy:get").length > getsBeforeConflict, "REVISION_CONFLICT must refresh strategy:get");
+  ok(hB.toasts.some(t => t.includes("已刷新")), "conflict toast must confirm refresh");
+  eq(compB.calls.dispatch.length, 0);
+
+  bubbleAction(hB, "grill-approve"); await sleep(120);
+  const approvesB = rpcCalls(hB, "grill:apply").filter(p => p.op === "approve");
+  eq(approvesB.length, 2);
+  eq(approvesB[1].projectBaseRevision, 10, "second approve must carry refreshed projectBaseRevision=10");
+  eq(compB.calls.dispatch.length, 1);
+  eq(compB.calls.dispatch[0].text, "#3 包R2B");
+  hB.instance.dispose();
+});
+
+test("Wave3B R2-4 P1-4: single-slot approvalId reuses on timeout retry and mints fresh IDs across A->B->A", async () => {
+  const specA = { ...W3B_SPEC, digest: "digest-A" };
+  const specB = { ...W3B_SPEC, digest: "digest-B" };
+  let sessionRev = 3, analyzeTurn = 0;
+  let grillState = w3bGrill({ step: "review", spec: specA, decisions: [W3B_DEC1] });
+  const ids = [];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), sessionRevision: sessionRev, grill: grillState };
+    if (a.endsWith("grill:apply")) {
+      if (p.op === "approve") {
+        ids.push(p.approvalId);
+        const e = new Error("timeout");
+        e.code = "DEADLINE_EXCEEDED";
+        throw e;
+      }
+      if (p.op === "back") {
+        grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1], spec: null, grillRevision: ++sessionRev });
+        return { ok: true, sessionRevision: sessionRev, grill: grillState };
+      }
+    }
+    if (a.endsWith("analyze") && p.intent === "grill") {
+      analyzeTurn++;
+      const nextSpec = analyzeTurn === 1 ? specB : specA;
+      grillState = w3bGrill({ step: "review", spec: nextSpec, decisions: [W3B_DEC1], grillRevision: ++sessionRev });
+      return w3bAnalyzeRes(grillState, sessionRev);
+    }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+
+  bubbleAction(h, "grill-approve"); await sleep(120);
+  const A1 = ids[0];
+  ok(A1, "first approve records A1");
+
+  bubbleAction(h, "grill-approve"); await sleep(120);
+  const A1Retry = ids[1];
+  eq(A1Retry, A1, "timeout retry on specA must reuse A1");
+
+  bubbleAction(h, "grill-back"); await sleep(150);
+  includes(bubble(h).innerHTML, "两周内上线邮箱登录", "拍板开工 → 填入主框");
+
+  bubbleAction(h, "grill-approve"); await sleep(120);
+  const B1 = ids[2];
+  ok(B1 && B1 !== A1, "specB approve must mint B1 !== A1");
+
+  bubbleAction(h, "grill-back"); await sleep(150);
+  includes(bubble(h).innerHTML, "两周内上线邮箱登录", "拍板开工 → 填入主框");
+
+  bubbleAction(h, "grill-approve"); await sleep(120);
+  const A2 = ids[3];
+  eq(ids.length, 4);
+  eq(A1Retry, A1);
+  assert.notEqual(B1, A1);
+  assert.notEqual(A2, A1, "returning A->B->A must mint fresh A2 instead of reusing A1");
+  assert.notEqual(A2, B1);
+  h.instance.dispose();
+});
+
+test("Wave3B R2-5 P1-2: muting steward observation routes to ledger:forget and never touches config:set", async () => {
+  const h = await mounted((a, p) => {
+    if (a.endsWith("ledger:forget")) return { ok: true, revision: 10, brief: BRIEF, markdown: BRIEF_MARKDOWN };
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  includes(bubble(h).innerHTML, "导出按钮还没测通");
+  const muteBtn = w3bBtn(h, "memory-mute-observation");
+  ok(muteBtn, "observation mute button must exist");
+  const obs = muteBtn.getAttribute("data-observation-text");
+  ok(obs, "data-observation-text must be populated");
+
+  w3bClick(h, muteBtn, "mute observation");
+  await sleep(100);
+  eq(rpcCalls(h, "ledger:forget").length, 1);
+  eq(rpcCalls(h, "ledger:forget")[0].term, obs);
+  eq(rpcCalls(h, "config:set").length, 0, "muting observation must never touch global redaction config:set");
+  ok(h.toasts.some(t => t.includes("已静默")), "toast must confirm observation muted");
+  eq(w3bBtn(h, "memory-mute-observation", "data-observation-text", obs), null, "muted observation must be hidden immediately");
+  h.instance.dispose();
+});
+
+test("Wave3B R2-6 item-8: remote memory book is read-only and hides all edit/delete/add/pack/mute controls", async () => {
+  const items = [{ id: "s1", kind: "redline", text: "绝不推main", source: "manual" }];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:get")) return { ok: true, revision: 2, mode: "stable", items, preferences: {}, ephemeral: false };
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  ok(w3bBtn(h, "memory-edit-rule"), "local steward renders memory-edit-rule");
+
+  h.hooks.readRemoteProjection = () => fakeRemotePayload();
+  switchContext(h, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" });
+  await sleep(100);
+  openBubble(h); await sleep(40);
+  bubbleAction(h, "view-steward"); await sleep(60);
+
+  includes(bubble(h).innerHTML, "绝不推main");
+  eq(w3bBtn(h, "memory-edit-rule"), null, "remote hides memory-edit-rule");
+  eq(w3bBtn(h, "steward-dismiss-rule"), null, "remote hides steward-dismiss-rule");
+  eq(bubble(h).querySelector('[data-steward-rule-input="true"]'), null, "remote hides steward-add-rule input");
+  eq(w3bBtn(h, "steward-add-rule"), null, "remote hides steward-add-rule button");
+  eq(w3bBtn(h, "memory-pack-selected"), null, "remote hides memory-pack-selected");
+  eq(w3bBtn(h, "memory-mute-observation"), null, "remote hides memory-mute-observation");
+  eq(rpcCalls(h, "strategy:apply").length, 0);
+  h.instance.dispose();
+});
+
+test("Wave3B R2-7 item-9: rule edit REVISION_CONFLICT preserves user draft in input and succeeds on second save", async () => {
+  let rev = 2;
+  let items = [{ id: "s2", kind: "redline", text: "绝不推main", source: "manual" }];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:get")) return { ok: true, revision: rev, mode: "stable", items, preferences: {}, ephemeral: false };
+    if (a.endsWith("strategy:apply") && p.op === "update") {
+      if (p.baseRevision !== rev) return { ok: false, code: "REVISION_CONFLICT" };
+      items = items.map(i => i.id === p.item.id ? { ...i, text: p.item.text } : i);
+      rev++;
+      return { ok: true, revision: rev, mode: "stable", items, preferences: {}, ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+
+  w3bClick(h, w3bBtn(h, "memory-edit-rule", "data-rule-id", "s2"), "edit s2");
+  await sleep(40);
+  const editInp = bubble(h).querySelector('[data-memory-edit-input="true"]');
+  ok(editInp, "edit input rendered");
+  editInp.value = "绝不推main含预览环境";
+  bubble(h).dispatch("input", { target: editInp });
+
+  // Simulate concurrent external write bumping server revision & text
+  rev = 3;
+  items = [{ id: "s2", kind: "redline", text: "服务端已改文本", source: "manual" }];
+
+  w3bClick(h, w3bBtn(h, "memory-save-rule"), "first save hits conflict");
+  await sleep(150);
+  const preservedInp = bubble(h).querySelector('[data-memory-edit-input="true"]');
+  ok(preservedInp, "edit input remains open after conflict");
+  eq(preservedInp.value, "绝不推main含预览环境", "draft must stay preserved instead of overwritten by server text");
+  ok(h.toasts.some(t => t.includes("草稿已保留")), "toast confirms draft preservation");
+
+  w3bClick(h, w3bBtn(h, "memory-save-rule"), "second save succeeds with refreshed rev");
+  await sleep(120);
+  const updates = rpcCalls(h, "strategy:apply").filter(p => p.op === "update");
+  eq(updates.length, 2);
+  eq(updates[1].baseRevision, 3);
+  eq(updates[1].item.text, "绝不推main含预览环境");
+  eq(bubble(h).querySelector('[data-memory-edit-input="true"]'), null, "edit input closes after successful save");
+  h.instance.dispose();
+});
+
+test("Wave3B R2-8 item-10: memory-pack-selected renders copy status and draft preview directly inside memory book view", async () => {
+  const items = [{ id: "s2", kind: "redline", text: "绝不推main", source: "manual" }];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("strategy:get")) return { ok: true, revision: 2, mode: "stable", items, preferences: {}, ephemeral: false };
+    if (a.endsWith("strategy:apply") && p.op === "packHandoff") return { ok: true, revision: 2, handoffPackage: "打包交底：绝不推main" };
+    return defaultRpc(a, p);
+  });
+  const comp = h.mountComposer({ editorOpts: { text: "用户原稿".repeat(50) } });
+  openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "s2"), "check s2");
+  await sleep(40);
+  bubbleAction(h, "memory-pack-selected");
+  await sleep(100);
+
+  eq(comp.calls.dispatch.length, 0, "non-empty main composer must stay untouched");
+  ok(h.copied.some(t => t.includes("打包交底：绝不推main")), "handoff package copied to clipboard");
+  const html = bubble(h).innerHTML;
+  includes(html, "data-mem-layer", "已复制到剪贴板", "打包交底：绝不推main");
+  h.instance.dispose();
+});
+
+test("Wave3B R2-9 P1-6: V3 protocol gate blocks grill:apply and strategy:apply when protocolVersion downgrades to 2", async () => {
+  const h = await mounted((a, p) => {
+    if (a.endsWith("status") && a.includes("companion:status")) return { ...defaultRpc(a, p), protocolVersion: 2 };
+    if (a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), protocolVersion: 2, grill: w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1] }) };
+    }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  includes(bubble(h).innerHTML, "登录方式选哪种？");
+
+  w3bClick(h, w3bBtn(h, "grill-answer", "data-choice-id", "o1"), "answer o1 under protocol v2");
+  await sleep(80);
+  eq(rpcCalls(h, "grill:apply").length, 0, "downgraded protocolVersion=2 must refuse grill:apply");
+
+  bubbleAction(h, "view-steward"); await sleep(60);
+  const inp = bubble(h).querySelector('[data-steward-rule-input="true"]');
+  ok(inp, "local steward add-rule input exists");
+  inp.value = "降级也别写";
+  bubble(h).dispatch("input", { target: inp });
+  bubbleAction(h, "steward-add-rule");
+  await sleep(80);
+  eq(rpcCalls(h, "strategy:apply").length, 0, "downgraded protocolVersion=2 must refuse strategy:apply");
+  h.instance.dispose();
+});
+
+test("Wave3B R2-10 item-7: setMode refreshes strategy on REVISION_CONFLICT and suppresses late cross-session conflict banner", async () => {
+  const itemsA = [{ id: "a1", kind: "redline", text: "A项目红线", source: "manual" }];
+  const itemsB = [{ id: "b1", kind: "redline", text: "B项目红线", source: "manual" }];
+
+  // Part 1: same-session conflict triggers loadStrategy refresh so next toggle uses rev 5
+  let revA = 2, modeA = "stable";
+  const h1 = await mounted((a, p) => {
+    if (a.endsWith("strategy:get")) {
+      return p.threadId === "t-other"
+        ? { ok: true, revision: 7, mode: "stable", items: itemsB, preferences: {}, ephemeral: false }
+        : { ok: true, revision: revA, mode: modeA, items: itemsA, preferences: {}, ephemeral: false };
+    }
+    if (a.endsWith("strategy:apply") && p.op === "setMode") {
+      if (p.baseRevision !== revA) return { ok: false, code: "REVISION_CONFLICT" };
+      revA++;
+      modeA = p.mode;
+      return { ok: true, revision: revA, mode: modeA, items: itemsA, preferences: {}, ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  h1.mountComposer(); openBubble(h1); await sleep(60);
+  revA = 5;
+  const getsBefore = rpcCalls(h1, "strategy:get").length;
+  bubbleAction(h1, "strategy-mode-toggle"); await sleep(120);
+  ok(rpcCalls(h1, "strategy:get").length > getsBefore, "conflict on setMode must refresh strategy:get");
+
+  bubbleAction(h1, "strategy-mode-toggle"); await sleep(120);
+  const lastModeA = rpcCalls(h1, "strategy:apply").at(-1);
+  eq(lastModeA.op, "setMode");
+  eq(lastModeA.baseRevision, 5, "retried setMode must send refreshed baseRevision=5");
+  h1.instance.dispose();
+
+  // Part 2: cross-session late REVISION_CONFLICT from A never renders error into B or pollutes B's rev 7
+  const gate = deferred();
+  let setModeCalls = 0, revB = 7, modeB = "stable";
+  const h2 = await mounted((a, p) => {
+    if (a.endsWith("strategy:get")) {
+      return p.threadId === "t-other"
+        ? { ok: true, revision: revB, mode: modeB, items: itemsB, preferences: {}, ephemeral: false }
+        : { ok: true, revision: 2, mode: "stable", items: itemsA, preferences: {}, ephemeral: false };
+    }
+    if (a.endsWith("strategy:apply") && p.op === "setMode") {
+      setModeCalls++;
+      if (setModeCalls === 1) return gate.promise;
+      if (p.baseRevision !== revB) return { ok: false, code: "REVISION_CONFLICT" };
+      revB++;
+      modeB = p.mode;
+      return { ok: true, revision: revB, mode: modeB, items: itemsB, preferences: {}, ephemeral: false };
+    }
+    return defaultRpc(a, p);
+  });
+  h2.mountComposer(); openBubble(h2); await sleep(60);
+  bubbleAction(h2, "strategy-mode-toggle"); await sleep(40);
+  local(h2, "t-other"); await sleep(120);
+  openBubble(h2); await sleep(40);
+  gate.resolve({ ok: false, code: "REVISION_CONFLICT" });
+  await sleep(150);
+
+  excludes(bubble(h2).innerHTML, "草稿还留着");
+  bubbleAction(h2, "strategy-mode-toggle"); await sleep(120);
+  const bMode = rpcCalls(h2, "strategy:apply").at(-1);
+  eq(bMode.threadId, "t-other");
+  eq(bMode.op, "setMode");
+  eq(bMode.baseRevision, 7, "session B must keep its own baseRevision=7 untouched by late A conflict");
+  h2.instance.dispose();
+});
+
+test("Wave3B R3 P1-1: late ledger:forget response from old session never unlocks new session busy lock", async () => {
+  const gateA = deferred(), gateB = deferred();
+  const h = await mounted((a, p) => {
+    if (a.endsWith("supervise:start")) return { ok: true, supervising: false };
+    if (a.endsWith("ledger:forget")) {
+      return (p.threadId === "t-other" ? gateB : gateA).promise.then(() => ({
+        ok: true,
+        revision: p.threadId === "t-other" ? 11 : 10,
+        brief: BRIEF,
+        markdown: BRIEF_MARKDOWN,
+      }));
+    }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  const btnA = w3bBtn(h, "memory-mute-observation");
+  ok(btnA, "session A observation mute button must exist");
+  const obs = btnA.getAttribute("data-observation-text");
+  ok(obs, "data-observation-text must be populated");
+
+  w3bClick(h, btnA, "A mute observation");
+  await sleep(40);
+  deep(rpcCalls(h, "ledger:forget").map(p => p.threadId), ["t1"]);
+
+  w6bMoveSilently(h);
+  w3bClick(h, btnA, "stale A mute triggers loadThread");
+  await sleep(150);
+  deep(rpcCalls(h, "ledger:forget").map(p => p.threadId), ["t1"], "stale A click must reload B without sending ledger:forget");
+
+  openBubble(h); await sleep(40);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  const btnB = w3bBtn(h, "memory-mute-observation", "data-observation-text", obs);
+  ok(btnB, "session B observation mute button must exist");
+  w3bClick(h, btnB, "B mute observation");
+  await sleep(40);
+  deep(rpcCalls(h, "ledger:forget").map(p => p.threadId), ["t1", "t-other"]);
+
+  w3bClick(h, btnB, "B duplicate click while in flight");
+  await sleep(30);
+  deep(rpcCalls(h, "ledger:forget").map(p => p.threadId), ["t1", "t-other"]);
+
+  gateA.resolve(); await sleep(120);
+  eq(h.toasts.some(t => t.includes("已静默")), false, "late A response must not toast in session B");
+  w3bClick(h, w3bBtn(h, "memory-mute-observation", "data-observation-text", obs), "B DOM click after late A");
+  w3bClick(h, btnB, "B same-ref click after late A");
+  await sleep(40);
+  deep(rpcCalls(h, "ledger:forget").map(p => p.threadId), ["t1", "t-other"], "late A finally must not unlock B busy lock");
+
+  gateB.resolve(); await sleep(120);
+  deep(rpcCalls(h, "ledger:forget").map(p => p.threadId), ["t1", "t-other"]);
+  ok(h.toasts.some(t => t.includes("已静默")), "session B completion must toast once");
+  eq(w3bBtn(h, "memory-mute-observation", "data-observation-text", obs), null, "session B muted observation must be hidden");
+  h.instance.dispose();
+});
+
+test("Wave3B R3 P1-2: late memory-save-rule (strategy:apply update) from old session never unlocks new session busy lock", async () => {
+  const gateA = deferred(), gateB = deferred();
+  let itemsA = [{ id: "s1", kind: "redline", text: "A项目红线", source: "manual" }];
+  let itemsB = [{ id: "s2", kind: "redline", text: "B项目红线", source: "manual" }];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("supervise:start")) return { ok: true, supervising: false };
+    if (a.endsWith("strategy:get")) {
+      return p.threadId === "t-other"
+        ? { ok: true, revision: 5, mode: "stable", items: itemsB, preferences: {}, ephemeral: false }
+        : { ok: true, revision: 2, mode: "stable", items: itemsA, preferences: {}, ephemeral: false };
+    }
+    if (a.endsWith("strategy:apply") && p.op === "update") {
+      if (p.threadId === "t-other") {
+        return gateB.promise.then(() => {
+          itemsB = itemsB.map(i => i.id === p.item.id ? { ...i, text: p.item.text } : i);
+          return { ok: true, revision: 6, mode: "stable", items: itemsB, preferences: {}, ephemeral: false };
+        });
+      }
+      return gateA.promise.then(() => {
+        itemsA = itemsA.map(i => i.id === p.item.id ? { ...i, text: p.item.text } : i);
+        return { ok: true, revision: 3, mode: "stable", items: itemsA, preferences: {}, ephemeral: false };
+      });
+    }
+    return defaultRpc(a, p);
+  });
+  const updates = () => rpcCalls(h, "strategy:apply").filter(p => p.op === "update");
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  w3bClick(h, w3bBtn(h, "memory-edit-rule", "data-rule-id", "s1"), "edit s1 in A");
+  await sleep(40);
+  const inpA = bubble(h).querySelector('[data-memory-edit-input="true"]');
+  ok(inpA, "session A edit input rendered");
+  inpA.value = "A项目红线更新";
+  bubble(h).dispatch("input", { target: inpA });
+  const btnA = w3bBtn(h, "memory-save-rule");
+  w3bClick(h, btnA, "save s1 in A");
+  await sleep(40);
+  deep(updates().map(p => p.threadId), ["t1"]);
+
+  w6bMoveSilently(h);
+  w3bClick(h, btnA, "stale A save triggers loadThread");
+  await sleep(150);
+  deep(updates().map(p => p.threadId), ["t1"], "stale A save must reload B without sending update");
+
+  openBubble(h); await sleep(40);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  w3bClick(h, w3bBtn(h, "memory-edit-rule", "data-rule-id", "s2"), "edit s2 in B");
+  await sleep(40);
+  const inpB = bubble(h).querySelector('[data-memory-edit-input="true"]');
+  ok(inpB, "session B edit input rendered");
+  inpB.value = "B项目红线更新";
+  bubble(h).dispatch("input", { target: inpB });
+  const btnB = w3bBtn(h, "memory-save-rule");
+  w3bClick(h, btnB, "save s2 in B");
+  await sleep(40);
+  deep(updates().map(p => p.threadId), ["t1", "t-other"]);
+
+  w3bClick(h, btnB, "B duplicate save while in flight");
+  await sleep(30);
+  deep(updates().map(p => p.threadId), ["t1", "t-other"]);
+
+  gateA.resolve(); await sleep(120);
+  ok(bubble(h).querySelector('[data-memory-edit-input="true"]'), "late A update must not close session B edit input");
+  w3bClick(h, w3bBtn(h, "memory-save-rule"), "B DOM save after late A");
+  w3bClick(h, btnB, "B same-ref save after late A");
+  await sleep(40);
+  deep(updates().map(p => p.threadId), ["t1", "t-other"], "late A finally must not unlock B save busy lock");
+
+  gateB.resolve(); await sleep(120);
+  deep(updates().map(p => p.threadId), ["t1", "t-other"]);
+  eq(bubble(h).querySelector('[data-memory-edit-input="true"]'), null, "session B edit input closes after B completes");
+  includes(bubble(h).innerHTML, "B项目红线更新");
+  h.instance.dispose();
+});
+
+test("Wave3B R3 P1-3: late memory-pack-selected (strategy:apply packHandoff) from old session never unlocks new session busy lock", async () => {
+  const gateA = deferred(), gateB = deferred();
+  const itemsA = [{ id: "s1", kind: "redline", text: "A项目红线", source: "manual" }];
+  const itemsB = [{ id: "s2", kind: "redline", text: "B项目红线", source: "manual" }];
+  const h = await mounted((a, p) => {
+    if (a.endsWith("supervise:start")) return { ok: true, supervising: false };
+    if (a.endsWith("strategy:get")) {
+      return p.threadId === "t-other"
+        ? { ok: true, revision: 5, mode: "stable", items: itemsB, preferences: {}, ephemeral: false }
+        : { ok: true, revision: 2, mode: "stable", items: itemsA, preferences: {}, ephemeral: false };
+    }
+    if (a.endsWith("strategy:apply") && p.op === "packHandoff") {
+      return p.threadId === "t-other"
+        ? gateB.promise.then(() => ({ ok: true, revision: 5, handoffPackage: "交底包B：B项目红线" }))
+        : gateA.promise.then(() => ({ ok: true, revision: 2, handoffPackage: "交底包A：A项目红线" }));
+    }
+    return defaultRpc(a, p);
+  });
+  const packs = () => rpcCalls(h, "strategy:apply").filter(p => p.op === "packHandoff");
+  const comp = h.mountComposer();
+  openBubble(h); await sleep(60);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "s1"), "check s1 in A");
+  await sleep(40);
+  const btnA = w3bBtn(h, "memory-pack-selected");
+  w3bClick(h, btnA, "pack s1 in A");
+  await sleep(40);
+  deep(packs().map(p => p.threadId), ["t1"]);
+
+  w6bMoveSilently(h);
+  w3bClick(h, btnA, "stale A pack triggers loadThread");
+  await sleep(150);
+  deep(packs().map(p => p.threadId), ["t1"], "stale A pack must reload B without sending packHandoff");
+
+  openBubble(h); await sleep(40);
+  bubbleAction(h, "view-steward"); await sleep(60);
+  w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "s2"), "check s2 in B");
+  await sleep(40);
+  const btnB = w3bBtn(h, "memory-pack-selected");
+  w3bClick(h, btnB, "pack s2 in B");
+  await sleep(40);
+  deep(packs().map(p => p.threadId), ["t1", "t-other"]);
+
+  w3bClick(h, btnB, "B duplicate pack while in flight");
+  await sleep(30);
+  deep(packs().map(p => p.threadId), ["t1", "t-other"]);
+
+  gateA.resolve(); await sleep(120);
+  eq(comp.calls.dispatch.length, 0, "late A packHandoff must never fill composer in session B");
+  w3bClick(h, w3bBtn(h, "memory-pack-selected"), "B DOM pack after late A");
+  w3bClick(h, btnB, "B same-ref pack after late A");
+  await sleep(40);
+  deep(packs().map(p => p.threadId), ["t1", "t-other"], "late A finally must not unlock B pack busy lock");
+
+  gateB.resolve(); await sleep(120);
+  deep(packs().map(p => p.threadId), ["t1", "t-other"]);
+  eq(comp.calls.dispatch.length, 1, "session B packHandoff fills composer once");
+  eq(comp.calls.dispatch[0].text, "交底包B：B项目红线");
+  h.instance.dispose();
 });

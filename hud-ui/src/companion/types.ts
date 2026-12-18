@@ -1,14 +1,14 @@
 // Strongly-typed contract for the 18 companion:* gateway RPCs (API.md M2).
 // External responses are narrowed at runtime; nothing here trusts payloads.
-import { DEFAULT_ADVISOR_SETTINGS, HANDOFF_ACTIONS, narrowAdvisorSettings, narrowBackend, type CompanionAdvisorSettings } from "./handoff-types";
-export type { CompanionAdvisorHint, CompanionAdvisorSettings, CompanionCtoMode, CompanionDecisionKind } from "./handoff-types";
-import { COMPANION_V3_ACTIONS } from "./protocol-v3";
+import { COMPANION_V3_ACTIONS, narrowCtoMode, type CompanionCtoMode } from "./protocol-v3";
 export {
   CLAIM_KINDS, CLAIM_POLARITIES, CLAIM_ACTORS, CLAIM_STATUSES,
   isClaimKind, isClaimPolarity, isClaimActor, isClaimStatus,
   narrowFinalV3, narrowFinalV3 as narrowFinal, narrowStatus, narrowThreadState,
   narrowWorkspaceSummary, narrowClaim, narrowClaims, narrowMessage, narrowMessages,
   narrowModelOverride, narrowStrategyCard, narrowSessionMeta,
+  narrowDecisionKind, narrowCtoMode, narrowAdvisorHint,
+  narrowGrillState, narrowWorkingState, narrowLockedConstraints,
   isProtocolV3, buildAnalyzeExtra, COMPANION_V3_ACTIONS,
 } from "./protocol-v3";
 export type {
@@ -18,6 +18,10 @@ export type {
   CompanionWorkspaceSummary, CompanionStrategyCard, CompanionStrategyItem, CompanionSessionMeta,
   CompanionModelOverride, CompanionExecutionIntent, CompanionV3Action, CompanionRouteLike,
   CompanionUsageLike, CompanionAnalyzeExtraInput,
+  CompanionDecisionKind, CompanionCtoMode, CompanionAdvisorHint,
+  CompanionGrillState, CompanionGrillStep, CompanionGrillReframe, CompanionGrillTerm,
+  CompanionGrillQuestion, CompanionGrillOption, CompanionGrillDecision, CompanionGrillSpec,
+  CompanionWorkingState,
 } from "./protocol-v3";
 
 export type CompanionBackend = "muse-code" | "codex" | "claude-code";
@@ -29,6 +33,18 @@ export type CompanionRuleAction = "Mask" | "Allow" | "Block";
 export type CompanionCustomRule =
   | { readonly Prefix: { readonly prefix: string; readonly action: CompanionRuleAction } }
   | { readonly Regex: { readonly pattern: string; readonly action: CompanionRuleAction } };
+
+export const BACKEND_OPTIONS: readonly (readonly [CompanionBackend, string])[] = [
+  ["muse-code", "Muse Code"], ["codex", "Codex"], ["claude-code", "Claude Code"],
+];
+export function narrowBackend(v: unknown): CompanionBackend | null {
+  return v === "muse-code" || v === "codex" || v === "claude-code" ? v : null;
+}
+export const HANDOFF_ACTIONS = [
+  "companion:brief:get", "companion:brief:refresh", "companion:brief:promote", "companion:brief:dismiss",
+  "companion:brief:setMode", "companion:advisor:status", "companion:advisor:run",
+  "companion:chat:history", "companion:chat:clear",
+] as const;
 
 export const COMPANION_ACTIONS = [
   "companion:status", "companion:models:list", "companion:config:get", "companion:config:set",
@@ -49,6 +65,25 @@ export interface CompanionRedactionSettings {
   readonly customRules: readonly CompanionCustomRule[];
   readonly allowWords: readonly string[];
   readonly blockKinds: readonly string[];
+}
+
+export interface CompanionAdvisorSettings {
+  readonly enabled: boolean; readonly autoEscalate: boolean; readonly cooldownMins: number;
+  readonly maxAutoPerThread: number; readonly dirtyFilesThreshold: number; readonly turnsHygieneThreshold: number;
+  readonly stalledTurnsThreshold: number; readonly projectTurnsThreshold: number; readonly projectSessionsThreshold: number;
+}
+export const DEFAULT_ADVISOR_SETTINGS: CompanionAdvisorSettings = {
+  enabled: true, autoEscalate: true, cooldownMins: 15, maxAutoPerThread: 20, dirtyFilesThreshold: 8,
+  turnsHygieneThreshold: 10, stalledTurnsThreshold: 6, projectTurnsThreshold: 20, projectSessionsThreshold: 4,
+};
+export const ADVISOR_LIMITS = {
+  cooldownMins: [1, 240], maxAutoPerThread: [1, 50], dirtyFilesThreshold: [1, 200], turnsHygieneThreshold: [4, 200],
+  stalledTurnsThreshold: [3, 50], projectTurnsThreshold: [6, 500], projectSessionsThreshold: [2, 50],
+} as const;
+export type CompanionAdvisorLimitKey = keyof typeof ADVISOR_LIMITS;
+export function clampAdvisorInt(key: CompanionAdvisorLimitKey, value: number): number {
+  const d = DEFAULT_ADVISOR_SETTINGS[key]; const [lo, hi] = ADVISOR_LIMITS[key];
+  return Number.isFinite(value) ? Math.min(hi, Math.max(lo, Math.round(value))) : d;
 }
 
 export interface CompanionSettings {
@@ -334,4 +369,114 @@ export function companionErrorCode(error: unknown): string {
     if (typeof code === "string" && code) return code;
   }
   return parseCompanionError(error).code;
+}
+
+// ---- handoff brief & advisor ----------------------------------------------
+
+export function humanizeAdvisorTrigger(trigger: string | null | undefined, tr: (zh: string, en: string) => string): string {
+  switch (trigger ?? "") {
+    case "": return "";
+    case "consecutive_missing": return tr("连续遗漏，已借脑诊断", "Consecutive gaps — advisor diagnosed");
+    case "large_diff_drift": return tr("改动偏大，已借脑防偏航", "Large diff — advisor checked for drift");
+    case "stalled_progress": return tr("多轮未推进，已借脑排查", "Stalled progress — advisor checked");
+    case "memory_hygiene_due": return tr("对话较长，已自动整理记忆", "Long thread — memory hygiene reviewed");
+    case "project_turns_due": return tr("阶段复盘，已借脑梳理", "Milestone review — advisor reviewed");
+    case "project_bootstrap": return tr("首次项目基线梳理", "Initial project baseline review");
+    case "manual": return tr("手动借脑梳理", "Manual advisor review");
+    default: return tr("已借脑梳理", "Advisor reviewed");
+  }
+}
+export interface CompanionAdvisorStatus {
+  readonly available: boolean; readonly enabled: boolean; readonly autoEscalate: boolean; readonly reason: string;
+}
+export interface CompanionAdvisorAdvice {
+  readonly summary: string; readonly driftDetected: boolean; readonly memoryHygieneNeeded: boolean;
+  readonly nextSuggestion: string | null; readonly draftPrompt: string | null;
+}
+export interface CompanionBriefRule { readonly id: string; readonly text: string; readonly kind: string; readonly polarity: string; }
+export interface CompanionBriefGap { readonly id: string; readonly text: string; readonly kind: string; readonly polarity: string; }
+export interface CompanionAdvisorNote {
+  readonly summary: string; readonly driftDetected: boolean; readonly memoryHygieneNeeded: boolean;
+  readonly createdAtMs: number; readonly trigger?: string;
+}
+export interface CompanionBriefSnapshot {
+  readonly branch: string | null; readonly headShort: string | null; readonly dirtyFiles: number;
+  readonly planTitle: string | null; readonly planCompleted: number; readonly planTotal: number;
+  readonly siblingThreads: number; readonly recentCommits: readonly string[]; readonly tree: readonly string[];
+}
+export interface CompanionBrief {
+  readonly schemaVersion: number; readonly updatedAtMs: number;
+  readonly confirmedRules: readonly CompanionBriefRule[]; readonly openGaps: readonly CompanionBriefGap[];
+  readonly advisorNotes: readonly CompanionAdvisorNote[]; readonly workspaceSnapshot: CompanionBriefSnapshot | null;
+  readonly lastAdvisorProjectTurns: number; readonly lastAdvisorProjectSessions: number;
+  readonly ctoMode: CompanionCtoMode;
+}
+export const EMPTY_BRIEF: CompanionBrief = {
+  schemaVersion: 1, updatedAtMs: 0, confirmedRules: [], openGaps: [], advisorNotes: [], workspaceSnapshot: null,
+  lastAdvisorProjectTurns: 0, lastAdvisorProjectSessions: 0, ctoMode: "milestone",
+};
+export interface CompanionAskTurn { readonly role: "user" | "assistant"; readonly text: string; }
+
+export function narrowAdvisorSettings(value: unknown): CompanionAdvisorSettings {
+  const d = DEFAULT_ADVISOR_SETTINGS; const r = isRecord(value) ? value : {};
+  const int = (key: CompanionAdvisorLimitKey): number => clampAdvisorInt(key, num(r[key]) || d[key]);
+  return {
+    enabled: boolOr(r["enabled"], d.enabled), autoEscalate: boolOr(r["autoEscalate"], d.autoEscalate),
+    cooldownMins: int("cooldownMins"), maxAutoPerThread: int("maxAutoPerThread"), dirtyFilesThreshold: int("dirtyFilesThreshold"),
+    turnsHygieneThreshold: int("turnsHygieneThreshold"), stalledTurnsThreshold: int("stalledTurnsThreshold"),
+    projectTurnsThreshold: int("projectTurnsThreshold"), projectSessionsThreshold: int("projectSessionsThreshold"),
+  };
+}
+export function narrowAdvisorStatus(value: unknown): CompanionAdvisorStatus | null {
+  if (!isRecord(value)) return null;
+  return { available: value["available"] === true, enabled: boolOr(value["enabled"], true), autoEscalate: boolOr(value["autoEscalate"], true), reason: str(value["reason"]) };
+}
+export function narrowAdvisorAdvice(value: unknown): CompanionAdvisorAdvice | null {
+  if (!isRecord(value)) return null;
+  const opt = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  const summary = str(value["summary"]); if (!summary) return null;
+  return {
+    summary, driftDetected: value["driftDetected"] === true, memoryHygieneNeeded: value["memoryHygieneNeeded"] === true,
+    nextSuggestion: opt(value["nextSuggestion"]), draftPrompt: opt(value["draftPrompt"]) ?? opt(value["draft_prompt"]),
+  };
+}
+function briefItem(v: unknown): CompanionBriefRule | null {
+  if (!isRecord(v)) return null; const id = str(v["id"]); const text = str(v["text"]); if (!id || !text) return null;
+  return { id, text, kind: str(v["kind"]) || "goal", polarity: str(v["polarity"]) || "require" };
+}
+export function narrowProjectBrief(value: unknown): CompanionBrief {
+  if (!isRecord(value)) return EMPTY_BRIEF;
+  const rules = (Array.isArray(value["confirmedRules"]) ? value["confirmedRules"] : []).map(briefItem).filter((x): x is CompanionBriefRule => x !== null).slice(0, 40);
+  const gaps = (Array.isArray(value["openGaps"]) ? value["openGaps"] : []).map(briefItem).filter((x): x is CompanionBriefRule => x !== null).slice(0, 20);
+  const notesRaw = Array.isArray(value["advisorNotes"]) ? value["advisorNotes"] : [];
+  const notes: CompanionAdvisorNote[] = notesRaw.filter(isRecord).map((r) => {
+    const trigger = str(r["trigger"]);
+    return {
+      summary: str(r["summary"]), driftDetected: r["driftDetected"] === true, memoryHygieneNeeded: r["memoryHygieneNeeded"] === true,
+      createdAtMs: num(r["createdAtMs"]), ...(trigger ? { trigger } : {}),
+    };
+  }).filter((x) => Boolean(x.summary)).slice(0, 3);
+  const snapRaw = isRecord(value["workspaceSnapshot"]) ? value["workspaceSnapshot"] : null;
+  const snapshot: CompanionBriefSnapshot | null = snapRaw ? {
+    branch: typeof snapRaw["branch"] === "string" ? snapRaw["branch"] : null,
+    headShort: typeof snapRaw["headShort"] === "string" ? snapRaw["headShort"] : null, dirtyFiles: num(snapRaw["dirtyFiles"]),
+    planTitle: typeof snapRaw["planTitle"] === "string" ? snapRaw["planTitle"] : null,
+    planCompleted: num(snapRaw["planCompleted"]), planTotal: num(snapRaw["planTotal"]), siblingThreads: num(snapRaw["siblingThreads"]),
+    recentCommits: narrowStringArray(snapRaw["recentCommits"]), tree: narrowStringArray(snapRaw["tree"]),
+  } : null;
+  return {
+    schemaVersion: num(value["schemaVersion"]) || 1, updatedAtMs: num(value["updatedAtMs"]), confirmedRules: rules, openGaps: gaps,
+    advisorNotes: notes, workspaceSnapshot: snapshot,
+    lastAdvisorProjectTurns: num(value["lastAdvisorProjectTurns"]), lastAdvisorProjectSessions: num(value["lastAdvisorProjectSessions"]),
+    ctoMode: narrowCtoMode(value["ctoMode"]) ?? "milestone",
+  };
+}
+export function narrowAskHistory(value: unknown): CompanionAskTurn[] {
+  if (!Array.isArray(value)) return [];
+  const out: CompanionAskTurn[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue; const role = item["role"]; const text = str(item["text"]);
+    if ((role === "user" || role === "assistant") && text) out.push({ role, text });
+  }
+  return out.slice(-6);
 }

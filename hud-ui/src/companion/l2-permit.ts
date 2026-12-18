@@ -1,6 +1,6 @@
 import type { AutopilotEvalInput } from "./autopilot";
 import { codedError, rec, type CompanionClient } from "./companion-client";
-import { isLiveTarget } from "./steward-actions";
+import { isLiveTarget } from "./scope";
 
 export function executionTemplate(intent: unknown): string | null {
   switch (intent) {

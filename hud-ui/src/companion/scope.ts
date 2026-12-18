@@ -1,4 +1,6 @@
 import type { PluginContext } from "../drawer/types";
+import type { CompanionClient, LoadedScope } from "./companion-client";
+import { scopeSignatureOf } from "./protocol-v3";
 import { extractRouteEnvId, isRecord, sameEnvironment, type CompanionScopeInput } from "./types";
 import { projectionIdentity, type createRemoteProjectionReader } from "./remote-projection";
 
@@ -54,4 +56,37 @@ export function resolveSession(ctx: PluginContext, read: ReturnType<typeof creat
     projectId: host.projectId || fiber?.projectId, worktreeId: host.worktreeId || fiber?.worktreeId,
   };
   return { input, source };
+}
+
+export function isLiveTarget(client: CompanionClient, target: LoadedScope): boolean {
+  const cur = client.scopeNow();
+  return client.epoch() === target.atEpoch && cur.ok && cur.remote === target.remote && scopeSignatureOf(cur.scope) === target.sig;
+}
+
+export function liveTargetSnapshot(
+  client: CompanionClient,
+  renderedSig: string | null,
+  hasTurns: boolean,
+): LoadedScope | null {
+  const loaded = client.loadedScope();
+  const live = client.scopeNow();
+  if (loaded === null && !hasTurns) {
+    if (live.ok) {
+      return { atEpoch: client.epoch(), remote: live.remote, sig: scopeSignatureOf(live.scope) };
+    }
+    void client.loadThread();
+    return null;
+  }
+  if (
+    loaded &&
+    loaded.atEpoch === client.epoch() &&
+    (renderedSig === null || renderedSig === loaded.sig) &&
+    live.ok &&
+    live.remote === loaded.remote &&
+    scopeSignatureOf(live.scope) === loaded.sig
+  ) {
+    return { atEpoch: loaded.atEpoch, remote: live.remote, sig: scopeSignatureOf(live.scope) };
+  }
+  void client.loadThread();
+  return null;
 }
