@@ -3583,3 +3583,172 @@ for (const switchThread of [true, false]) {
     includes(bubble(h).innerHTML, "写入结束后可刷新");
   });
 }
+
+// Wave8 QA regressions: evidence preview must not leak across view switches;
+// steward writes must preempt a hanging automatic analyze (cancel first),
+// but must never cancel the decoupled automatic advisor.
+test("Wave8: evidence preview clears on view switch so welcome is not blocked", async () => {
+  const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A] } : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "evidence"); await sleep(180);
+  includes(bubble(h).innerHTML, "原话", "在这里");
+  bubbleAction(h, "view-chat"); await sleep();
+  excludes(bubble(h).innerHTML, "在这里");
+  includes(bubble(h).innerHTML, "老板好，今天先看哪块？", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "evidence"); await sleep(180);
+  includes(bubble(h).innerHTML, "在这里");
+  bubbleAction(h, "toggle-memory-book"); await sleep();
+  excludes(bubble(h).innerHTML, "在这里");
+  includes(bubble(h).innerHTML, "老板好，今天先看哪块？", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  h.instance.dispose();
+});
+
+test("Wave8: steward writes preempt hanging automatic analyze (cancel before write); automatic advisor is never cancelled", { timeout: 30000 }, async () => {
+  const waitFor = async (fn) => { for (let i = 0; i < 50; i++) { if (fn()) return true; await sleep(20); } return fn(); };
+  const mkAnalyzeHanging = async (withClaim) => {
+    const analyzeGate = deferred(), cancelGate = deferred();
+    const h = await mounted(async (a, p) => {
+      if (a.endsWith("thread:state")) return candidate(10);
+      if (a.endsWith(":analyze") && p.automatic) await analyzeGate.promise;
+      if (a.endsWith(":cancel")) await cancelGate.promise;
+      if (a.endsWith("ledger:list") && withClaim) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+      return w7bChatRpc(a, p);
+    });
+    ok(await waitFor(() => rpcCalls(h, "analyze").some((p) => p.automatic === true)), "automatic analyze must be hanging");
+    h.mountComposer(); openBubble(h); await sleep(30);
+    return { h, analyzeGate, cancelGate };
+  };
+  {
+    const { h, analyzeGate, cancelGate } = await mkAnalyzeHanging(false);
+    const cancelBefore = rpcCalls(h, "cancel").length, clearBefore = rpcCalls(h, "chat:clear").length;
+    bubbleAction(h, "chat-clear"); await sleep(60);
+    eq(rpcCalls(h, "cancel").length, cancelBefore + 1, "chat-clear must first cancel hanging auto analyze");
+    eq(rpcCalls(h, "chat:clear").length, clearBefore, "chat:clear must wait for the cancel barrier");
+    cancelGate.resolve(); await sleep(150);
+    eq(rpcCalls(h, "chat:clear").length, clearBefore + 1, "chat:clear must run after cancel completes");
+    const actions = h.calls.map((c) => c.action);
+    ok(actions.lastIndexOf("companion:cancel") < actions.lastIndexOf("companion:chat:clear"), "order must be cancel -> chat:clear");
+    excludes(bubble(h).innerHTML, "小助手暂时连不上", "小助手思考超时了");
+    analyzeGate.resolve(); await sleep(30); h.instance.dispose();
+  }
+  {
+    const { h, analyzeGate, cancelGate } = await mkAnalyzeHanging(true);
+    bubbleAction(h, "view-steward"); await sleep();
+    const cancelBefore = rpcCalls(h, "cancel").length, confirmBefore = rpcCalls(h, "ledger:confirm").length;
+    bubbleAction(h, "steward-pin-claim"); await sleep(60);
+    eq(rpcCalls(h, "cancel").length, cancelBefore + 1, "pin must first cancel hanging auto analyze");
+    eq(rpcCalls(h, "ledger:confirm").length, confirmBefore, "ledger:confirm must wait for the cancel barrier");
+    cancelGate.resolve(); await sleep(200);
+    eq(rpcCalls(h, "ledger:confirm").length, confirmBefore + 1, "pin must confirm after cancel completes");
+    const actions = h.calls.map((c) => c.action);
+    ok(actions.lastIndexOf("companion:cancel") < actions.lastIndexOf("companion:ledger:confirm"), "order must be cancel -> ledger:confirm");
+    excludes(bubble(h).innerHTML, "小助手暂时连不上", "小助手思考超时了");
+    analyzeGate.resolve(); await sleep(30); h.instance.dispose();
+  }
+  {
+    const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
+    const advisorGate = deferred();
+    const h = await mounted(async (a, p) => {
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, advisorHint: hint, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 3600_000 };
+      if (a.endsWith("advisor:run") && p.automatic) await advisorGate.promise;
+      return w7bChatRpc(a, p);
+    });
+    ok(await waitFor(() => rpcCalls(h, "advisor:run").some((p) => p.automatic === true)), "automatic advisor must be hanging");
+    h.mountComposer(); openBubble(h); await sleep(30);
+    const cancelBefore = rpcCalls(h, "cancel").length;
+    bubbleAction(h, "chat-clear"); await sleep(150);
+    eq(rpcCalls(h, "cancel").length, cancelBefore, "chat-clear must never cancel the decoupled automatic advisor");
+    eq(rpcCalls(h, "chat:clear").length, 1, "chat-clear must still succeed while the advisor runs");
+    excludes(bubble(h).innerHTML, "小助手暂时连不上", "小助手思考超时了");
+    advisorGate.resolve(); await sleep(30); h.instance.dispose();
+  }
+});
+
+// Wave8 R2 regressions (R1 blind review P1-1/P1-2/P2): chat-clear must cancel
+// the pending autopilot synchronously before awaiting the cancel barrier; a
+// late evidence read must not cover the welcome view after a view switch;
+// a preempted automatic analyze's late DEADLINE_EXCEEDED must stay silent.
+test("Wave8 R2 P1-1: chat-clear cancels pending autopilot before the cancel barrier (0 auto-send while cancel hangs)", { timeout: 30000 }, async () => {
+  const waitFor = async (fn) => { for (let i = 0; i < 100; i++) { if (fn()) return true; await sleep(20); } return fn(); };
+  const analyzeGate = deferred(), cancelGate = deferred();
+  let seq = 10, autoAnalyzes = 0;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false };
+    if (a.endsWith(":analyze") && p.automatic) { autoAnalyzes += 1; if (autoAnalyzes >= 2) await analyzeGate.promise; }
+    if (a.endsWith(":cancel")) await cancelGate.promise;
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "托管答复", refs: [], primary_action: { draft_prompt: "托管草稿请发送" } }, revision: 3, rounds: 1 };
+    if (a.endsWith("chat:history")) {
+      if (p.allThreads === true) return { ok: true, turns: [...W7B_T1_TURNS, ...W7B_T2_TURNS], total: 4 };
+      const turns = p.threadId === "t1" ? W7B_T1_TURNS : [];
+      return { ok: true, turns, total: turns.length };
+    }
+    if (a.endsWith("chat:clear")) return { ok: true, cleared: 2 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text, from: tr._from, to: tr._to, metas: { ...tr.metas } }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0, stop: 0 };
+  const stopBtn = h.document.createElement("button"); stopBtn.setAttribute("aria-label", "停止"); stopBtn.click = () => clicks.stop++; m.shell.appendChild(stopBtn);
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h);
+  ok(await waitFor(() => bubble(h).innerHTML.includes("立即暂停托管")), "autopilot countdown must be pending");
+  seq = 11; click(h, "refresh");
+  ok(await waitFor(() => autoAnalyzes >= 2), "second automatic analyze must be hanging");
+  const cancelBefore = rpcCalls(h, "cancel").length;
+  bubbleAction(h, "chat-clear"); await sleep(60);
+  eq(rpcCalls(h, "cancel").length, cancelBefore + 1, "chat-clear must start cancelling the hanging auto analyze");
+  await sleep(4000); // countdown reaches 0 while the cancel barrier is still held
+  eq(clicks.send, 0, "chat-clear must cancel the pending autopilot send before awaiting cancel");
+  cancelGate.resolve(); analyzeGate.resolve(); await sleep(150);
+  h.instance.dispose();
+});
+
+test("Wave8 R2 P1-2: late evidence read after view-chat switch must not cover welcome and must unlock", async () => {
+  const evidenceGate = deferred();
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+    if (a.endsWith("evidence:read")) { await evidenceGate.promise; return defaultRpc(a, p); }
+    return defaultRpc(a, p);
+  });
+  h.mountComposer(); openBubble(h); await sleep();
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "evidence");
+  for (let i = 0; i < 50 && rpcCalls(h, "evidence:read").length === 0; i++) await sleep(20);
+  eq(rpcCalls(h, "evidence:read").length, 1, "evidence read must be in flight");
+  bubbleAction(h, "view-chat"); await sleep();
+  includes(bubble(h).innerHTML, "老板好，今天先看哪块？");
+  evidenceGate.resolve(); await sleep(180);
+  includes(bubble(h).innerHTML, "老板好，今天先看哪块？", 'data-bubble-action="starter-progress"');
+  excludes(bubble(h).innerHTML, "在这里");
+  bubbleAction(h, "view-steward"); await sleep();
+  const pinBtn = bubble(h).querySelector('[data-bubble-action="steward-pin-claim"]');
+  ok(pinBtn && pinBtn.getAttribute("disabled") === null, "evidence busy must be released after the late return");
+  bubbleAction(h, "evidence"); await sleep(180);
+  includes(bubble(h).innerHTML, "原话", "在这里");
+  h.instance.dispose();
+});
+
+test("Wave8 R2 P2: preempted auto analyze late DEADLINE_EXCEEDED stays silent after pin success", { timeout: 30000 }, async () => {
+  const waitFor = async (fn) => { for (let i = 0; i < 100; i++) { if (fn()) return true; await sleep(20); } return fn(); };
+  const analyzeGate = deferred(), cancelGate = deferred();
+  const h = await mounted(async (a, p) => {
+    if (a.endsWith("thread:state")) return candidate(10);
+    if (a.endsWith(":analyze") && p.automatic) { await analyzeGate.promise; return { ok: false, code: "DEADLINE_EXCEEDED", error: "raw-timeout" }; }
+    if (a.endsWith(":cancel")) await cancelGate.promise;
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 5, claims: [W6B_CLAIM_A] };
+    return w7bChatRpc(a, p);
+  });
+  ok(await waitFor(() => rpcCalls(h, "analyze").some((p) => p.automatic === true)), "automatic analyze must be hanging");
+  h.mountComposer(); openBubble(h); await sleep(30);
+  bubbleAction(h, "view-steward"); await sleep();
+  bubbleAction(h, "steward-pin-claim"); await sleep(60);
+  cancelGate.resolve();
+  ok(await waitFor(() => h.toasts.some((t) => t.includes("已钉进项目"))), "pin must succeed after cancel");
+  analyzeGate.resolve(); await sleep(180);
+  excludes(bubble(h).innerHTML, "小助手思考超时了", "小助手暂时连不上", "raw-timeout");
+  ok(h.toasts.some((t) => t.includes("已钉进项目")), "late error must not overwrite pin success");
+  h.instance.dispose();
+});

@@ -31,7 +31,7 @@ export interface BubbleFlow {
   toggle(): void; showMenuBubble(): void; repaint(): void; reset(): void; syncMicroPill(): void;
   setAskDraft(value: string): void; setRuleDraft(value: string): void; submitBubbleInput(target: HTMLElement): void;
   handleAction(action: string, target: HTMLElement): void; handleMenuAction(action: string): void;
-  handleQuickChange(target: HTMLElement): void; handlePrimary(): Promise<void>; setEvidenceText(text: string | null): void;
+  handleQuickChange(target: HTMLElement): void; handlePrimary(): Promise<void>; setEvidenceText(text: string | null): void; evidenceViewToken(): number;
   fillDraft(draft: string, opts?: { readonly handoff?: boolean; readonly title?: string; readonly primaryLabel?: string; readonly fromHistory?: boolean; readonly target?: LoadedScope }): Promise<void>;
   runAnalyzeUnified(mode: "verdict" | "translate_question" | "ask" | "predict_next" | "director", opts?: { readonly automatic?: boolean; readonly text?: string; readonly source?: string }): Promise<void>;
   runRewriteBubble(text: string): Promise<void>; runBriefHandoff(): Promise<void>;
@@ -45,7 +45,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   let vm: BubbleViewModel | null = null, askHistory: CompanionAskTurn[] = [], askDraft = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
   let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, manualBusy = false, docked = false;
-  let opSeq = 0, autoSeq = 0, activeAutoId = 0, historyRenderSeq = 0;
+  let opSeq = 0, autoSeq = 0, activeAutoId = 0, historyRenderSeq = 0, evidenceViewSeq = 0;
   let cancelBarrier: Promise<"ok" | "timeout"> | null = null, stopCancel: (() => void) | null = null;
   const isManualBusy = (): boolean => manualBusy; let stewardIsBusy: () => boolean = () => false;
   const isConfigBusy = (): boolean => client.isConfigSaving?.() === true || state.busyOp === "config";
@@ -65,8 +65,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const release = () => { if (cancelBarrier === pending) clearCancel(); };
     void pending.then(release, release);
   };
-  const preemptAuto = async (alive: () => boolean): Promise<boolean> => {
-    if (autoBusyOp !== null) { autoBusyOp = null; activeAutoId = 0; startCancel(); }
+  const preemptAuto = async (alive: () => boolean, onlyAnalyze = false): Promise<boolean> => {
+    if (onlyAnalyze ? autoBusyOp === "analyze" : autoBusyOp !== null) { if (onlyAnalyze && state.busyOp === "analyze") { state.busyOp = null; deps.syncMascot(); } autoBusyOp = null; activeAutoId = 0; startCancel(); }
     if (cancelBarrier !== null) {
       const pending = cancelBarrier, outcome = await pending;
       if (cancelBarrier === pending) clearCancel();
@@ -77,7 +77,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     }
     return alive();
   };
-  const makeAlive = (atEpoch: number, myOp: number): (() => boolean) => () => atEpoch === client.epoch() && !deps.isDisposed() && myOp === opSeq;
+  const makeAlive = (atEpoch: number, myOp: number, myAutoId = 0): (() => boolean) => () => atEpoch === client.epoch() && !deps.isDisposed() && myOp === opSeq && (myAutoId === 0 || activeAutoId === myAutoId);
   const routeLabel = (): string => friendlyModelLabel(state.settings?.modelId ?? "");
   const isLocal = (): boolean => { const b = client.scopeNow(); return b.ok && !b.remote; };
   const isAutopilotEffective = (): boolean =>
@@ -240,9 +240,9 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     deps.syncMascot(); deps.renderPanes(); syncMicroPill();
   };
   const failBubble = (e: unknown): void => { errorText = plainErrorText(companionErrorCode(e), tr); deps.fail(e); if (deps.bubble()?.isVisible() || vm) showCurrent(); };
-  const stewardActions = createStewardActions({ tr, client, isDisposed: deps.isDisposed, isConfigBusy, isBusy: isAnyBusy,
+  const stewardActions = createStewardActions({ tr, client, isDisposed: deps.isDisposed, isConfigBusy, isBusy: isAnyBusy, preemptAutoAnalyze: (alive) => preemptAuto(alive, true),
     toast: deps.toast, fail: failBubble, repaint, getRenderedScopeSig: () => renderedScopeSig, onChatClearConfirmed: () => { deps.autopilot?.cancel(); syncMicroPill(); },
-    onChatCleared: () => { deps.ghost?.clear(); opSeq += 1; historyRenderSeq += 1; askHistory = []; adviceVisible = false; errorText = null; vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); } });
+    onChatCleared: () => { deps.ghost?.clear(); opSeq += 1; historyRenderSeq += 1; evidenceViewSeq += 1; askHistory = []; adviceVisible = false; errorText = null; vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); } });
   stewardIsBusy = () => stewardActions.isBusy();
   const stewardRuleInputOf = (target?: HTMLElement): HTMLInputElement | null => {
     if (target?.getAttribute?.("data-steward-rule-input") === "true") return target as HTMLInputElement;
@@ -262,7 +262,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     if (isManualBusy()) return;
     const automatic = opts?.automatic === true, atEpoch = client.epoch(), myOp = automatic ? opSeq : ++opSeq, myAutoId = automatic ? ++autoSeq : 0;
     if (automatic) { activeAutoId = myAutoId; autoBusyOp = "analyze"; } else manualBusy = true;
-    const alive = makeAlive(atEpoch, myOp), fromBubble = opts?.source === "bubble";
+    const alive = makeAlive(atEpoch, myOp, myAutoId), fromBubble = opts?.source === "bubble";
     state.busyOp = mode === "ask" ? "ask" : "analyze"; errorText = null;
     loadingText = automatic ? null
       : mode === "ask" ? tr("正在整理你的问题…", "Thinking…") : mode === "director" ? tr("正在结合项目和对话梳理…", "Reviewing the project and chat…")
@@ -323,7 +323,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (!auto) { errorText = gate.text; if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); }
       return;
     }
-    const atEpoch = client.epoch(), myOp = auto ? opSeq : ++opSeq, myAutoId = auto ? ++autoSeq : 0, alive = makeAlive(atEpoch, myOp);
+    const atEpoch = client.epoch(), myOp = auto ? opSeq : ++opSeq, myAutoId = auto ? ++autoSeq : 0, alive = makeAlive(atEpoch, myOp, myAutoId);
     if (auto) { activeAutoId = myAutoId; autoBusyOp = "advisor"; } else manualBusy = true;
     state.busyOp = "advisor"; loadingText = auto ? null : tr("正在请 Gemini.app Neon 外援深度梳理（不占 AGY 额度）…", "Asking the Neon advisor (separate quota)…"); errorText = null;
     if (!auto) { if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); }
@@ -400,7 +400,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     toggle, showMenuBubble, repaint,
     reset(): void {
       renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
-      opSeq += 1; historyRenderSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; clearCancel(); vm = null; askHistory = []; askDraft = "";
+      opSeq += 1; historyRenderSeq += 1; evidenceViewSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; clearCancel(); vm = null; askHistory = []; askDraft = "";
       loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; docked = false; ruleDraft = "";
       deps.bubble()?.clearInput(); deps.bubble()?.hide();
     },
@@ -408,7 +408,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     setAskDraft(value: string): void { askDraft = value; }, setRuleDraft(value: string): void { ruleDraft = value; },
     submitBubbleInput(target: HTMLElement): void { const v = (target as HTMLInputElement).value; runAsk(typeof v === "string" && v ? v : askDraft); },
     handlePrimary(): Promise<void> { deps.autopilot?.cancel(); const draft = vm?.draftPrompt ?? state.lastFinal?.primary_action?.draft_prompt ?? state.lastAdvice?.draftPrompt ?? null; return draft ? fillDraft(draft) : Promise.resolve(); },
-    setEvidenceText(text: string | null): void { if (!vm) return; vm = { ...vm, evidenceText: text }; if (deps.bubble()?.isVisible()) showCurrent(); },
+    setEvidenceText(text: string | null): void { if (!vm) return; vm = { ...vm, evidenceText: text }; if (deps.bubble()?.isVisible()) showCurrent(); }, evidenceViewToken(): number { return evidenceViewSeq; },
     fillDraft, runAnalyzeUnified, runRewriteBubble, runAdvisor, runBriefHandoff,
     handleAction(action: string, target?: HTMLElement): void {
       switch (action) {
@@ -429,9 +429,9 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "mode-autopilot": startAutopilot(); break;
         case "autopilot-stop": stopAutopilot(); break;
         case "toggle-autopilot": if (isAutopilotEffective()) stopAutopilot(); else startAutopilot(); break;
-        case "toggle-memory-book": memoryBookOpen = !memoryBookOpen; repaint(); break;
-        case "view-chat": memoryBookOpen = false; repaint(); break;
-        case "view-steward": memoryBookOpen = true; repaint(); break;
+        case "toggle-memory-book": evidenceViewSeq += 1; memoryBookOpen = !memoryBookOpen; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
+        case "view-chat": evidenceViewSeq += 1; memoryBookOpen = false; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
+        case "view-steward": evidenceViewSeq += 1; memoryBookOpen = true; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
         case "steward-pin-claim": { const id = target?.getAttribute?.("data-claim-id") ?? target?.dataset?.["claimId"] ?? ""; void stewardActions.pinClaim(id); break; }
         case "steward-pin-all": void stewardActions.pinAllClaims(); break;
         case "steward-forget-claim": { const id = target?.getAttribute?.("data-claim-id") ?? target?.dataset?.["claimId"] ?? ""; void stewardActions.forgetClaim(id); break; }

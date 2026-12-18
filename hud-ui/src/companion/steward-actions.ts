@@ -15,6 +15,7 @@ export interface StewardActionsDeps {
   readonly toast: (msg: string) => void;
   readonly fail: (error: unknown) => void;
   readonly repaint: () => void;
+  readonly preemptAutoAnalyze?: (alive: () => boolean) => Promise<boolean>;
   readonly onChatClearConfirmed?: () => void;
   readonly onChatCleared?: () => void;
 }
@@ -113,6 +114,7 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     deps.repaint();
     try {
       if (!sameTarget(snap)) return;
+      if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return;
       if (!(await confirmOnceWithRetry(claimId, snap))) return;
       if (!sameTarget(snap)) return;
       await client.loadThread();
@@ -144,6 +146,8 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     deps.repaint();
     let count = 0;
     try {
+      if (!sameTarget(snap)) return;
+      if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return;
       for (const id of ids) {
         if (!sameTarget(snap)) return;
         if (!(await confirmOnceWithRetry(id, snap))) return;
@@ -178,6 +182,8 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     deps.repaint();
     try {
       if (!sameTarget(snap)) return;
+      if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return;
+      if (!sameTarget(snap)) return;
       await client.callRpc("companion:ledger:forget", { id: claimId }, { op: "steward-forget", target: snap });
       if (!sameTarget(snap)) return;
       await client.loadThread();
@@ -203,6 +209,8 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     busy = true;
     deps.repaint();
     try {
+      if (!sameTarget(snap)) return;
+      if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return;
       if (!sameTarget(snap)) return;
       const req = client.callRpc("companion:brief:dismiss", { id: ruleId }, { op: "steward-dismiss", target: snap });
       const writeSeq = client.briefWriteSeq();
@@ -230,6 +238,8 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     busy = true;
     deps.repaint();
     try {
+      if (!sameTarget(snap)) return false;
+      if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return false;
       if (!sameTarget(snap)) return false;
       const req = client.callRpc("companion:brief:promote", { text: trimmed }, { op: "steward-add-rule", target: snap });
       const writeSeq = client.briefWriteSeq();
@@ -260,6 +270,8 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     try {
       if (!sameTarget(snap)) return;
       deps.onChatClearConfirmed?.();
+      if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return;
+      if (!sameTarget(snap)) return;
       await client.callRpc("companion:chat:clear", {}, { op: "steward-chat-clear", target: snap });
       if (!sameTarget(snap)) return;
       client.state.chatTurns = [];
@@ -287,6 +299,8 @@ export function createStewardActions(deps: StewardActionsDeps): StewardActions {
     busy = true;
     deps.repaint();
     try {
+      if (!sameTarget(snap)) return;
+      if (deps.preemptAutoAnalyze && !(await deps.preemptAutoAnalyze(() => sameTarget(snap)))) return;
       if (!sameTarget(snap)) return;
       const res = await client.callRpc("companion:chat:history", { allThreads: true, limit: 30 }, { op: "steward-project-chat", target: snap });
       if (!sameTarget(snap)) return;

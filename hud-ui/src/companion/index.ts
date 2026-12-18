@@ -106,7 +106,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const runRewrite = async (text: string): Promise<void> => { await flow?.runRewriteBubble(text); };
   const loadEvidence = async (refOrMessageId: string, byNode = false): Promise<void> => {
     if (!refOrMessageId) return;
-    const atEpoch = client.epoch();
+    const atEpoch = client.epoch(), startViewToken = flow?.evidenceViewToken?.() ?? 0;
     const stillCurrent = (): boolean => atEpoch === client.epoch() && !isDisposed();
     state.busyOp = "evidence";
     renderAll(false);
@@ -118,11 +118,11 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
         try {
           result = await callRpc("companion:evidence:read", { messageId: refOrMessageId, around: 2 }, { op: "evidence" });
         } catch (e) {
-          if (!stillCurrent() || ["STALE_SCOPE", "CANCELLED"].includes(companionErrorCode(e))) return;
+          if (!stillCurrent() || (flow?.evidenceViewToken?.() ?? 0) !== startViewToken || ["STALE_SCOPE", "CANCELLED"].includes(companionErrorCode(e))) return;
           result = await callRpc("companion:evidence:read", { nodeId: refOrMessageId }, { op: "evidence-node" });
         }
       }
-      if (!stillCurrent()) return;
+      if (!stillCurrent() || (flow?.evidenceViewToken?.() ?? 0) !== startViewToken) return;
       const messages = narrowMessages(result);
       state.evidencePreview = { refId: refOrMessageId, messages, truncated: result["truncated"] === true };
       if (bubble?.isVisible()) {
@@ -130,7 +130,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       }
       renderPanes();
     } catch (e) {
-      if (stillCurrent()) { fail(e); renderPanes(); }
+      if (stillCurrent() && (flow?.evidenceViewToken?.() ?? 0) === startViewToken) { fail(e); renderPanes(); }
     } finally {
       if (stillCurrent()) { state.busyOp = null; renderAll(false); }
     }
