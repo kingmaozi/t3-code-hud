@@ -283,7 +283,7 @@ fn fallback_history_is_redacted_recent_and_overridden_by_client() -> Result<()> 
 }
 
 #[test]
-fn both_prompts_require_plain_language_and_separate_engineering_details() -> Result<()> {
+fn both_prompts_require_a_single_plain_language_draft_paragraph() -> Result<()> {
     let f = Fixture::new("prompt")?;
     let s = f.service()?;
     let p = f.params();
@@ -309,11 +309,16 @@ fn both_prompts_require_plain_language_and_separate_engineering_details() -> Res
             "SQLite",
             "30 秒",
             "拍板",
-            "【大白话目标（可直接改）】",
-            "【给主 AI 的工程细节】",
+            "非空草稿只写一段",
+            "中文大白话指令",
+            "不出现双段标题",
+            "自行定位代码执行",
         ] {
             assert!(prompt.contains(phrase), "{phrase}");
         }
+        assert!(!prompt.contains("【大白话目标（可直接改）】"));
+        assert!(!prompt.contains("【给主 AI 的工程细节】"));
+        assert!(!prompt.contains("【给执行 AI 的技术明细】"));
     }
     assert!(prompts[0].contains("NeedRead"));
     Ok(())
@@ -633,5 +638,36 @@ fn clipping_skips_blank_users_and_drafts_and_retries_the_reply() -> Result<()> {
             .iter()
             .all(|t| t["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
     );
+    Ok(())
+}
+
+#[test]
+fn translate_question_keeps_text_without_persisting_draft_after_reopen() -> Result<()> {
+    let f = Fixture::new("translate-question")?;
+    let text = "是否保留原设置？";
+    let s = masked_reply_service(&f, text, "TRANS_DRAFT")?;
+    let mut p = f.params();
+    p["mode"] = json!("translate_question");
+    p["automatic"] = json!(false);
+    p["text"] = json!("Keep the current settings?");
+    let result = call(&s, ANALYZE, &p);
+    assert_eq!(
+        result["analysis"]["primary_action"]["draft_prompt"],
+        "TRANS_DRAFT"
+    );
+    drop(s);
+
+    let history = call(&f.service()?, HISTORY, &p);
+    assert_eq!(history["total"], 2);
+    let reply = &history["turns"][1];
+    assert_eq!(reply["role"], "assistant");
+    assert_eq!(reply["text"], text);
+    assert_eq!(reply.get("draftPrompt"), Some(&Value::Null));
+    let stored: Option<String> = f.db()?.query_row(
+        "SELECT draft_prompt FROM companion_chat_turns WHERE role='assistant'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(stored, None);
     Ok(())
 }

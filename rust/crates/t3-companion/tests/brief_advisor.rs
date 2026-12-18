@@ -290,12 +290,12 @@ echo '{}'"#,json!({"plan":format!("{}{}",sample(),"长".repeat(1700)),"driftDete
         assert!(!v.to_string().contains(&sample()));
     }
     let prompt = fs::read_to_string(f.0.join("captured"))?;
-    assert!(
-        prompt.contains("oversized_dirty_files")
-            && prompt.contains("【大白话目标（可直接改）】")
-            && prompt.contains("【给主 AI 的工程细节】")
-            && prompt.contains("验收")
-    );
+    assert!(prompt.contains("oversized_dirty_files") && prompt.contains("验收"));
+    assert!(prompt.contains("非空草稿只写一段") && prompt.contains("大白话指令"));
+    assert!(prompt.contains("不出现双段标题"));
+    assert!(!prompt.contains("【大白话目标（可直接改）】"));
+    assert!(!prompt.contains("【给主 AI 的工程细节】"));
+    assert!(!prompt.contains("【给执行 AI 的技术明细】"));
     assert!(!prompt.contains(&sample()) && prompt.contains("{{API_KEY_"));
     let brief = load_brief(&f.0, &project_brief_key("p")?)?;
     assert_eq!(brief.advisor_notes.len(), 3);

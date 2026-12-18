@@ -8,6 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::{UnixListener, UnixStream},
@@ -527,7 +528,12 @@ impl Service {
                 if automatic {
                     state.rounds += 1;
                 } else if !cancel.load(Ordering::Acquire) {
-                    db.append_chat_turn(scope, text, &result, cancel)?;
+                    // History can restore a draft into the composer. A translation is read-only.
+                    let mut turn = Cow::Borrowed(&result);
+                    if mode == AnalyzeMode::TranslateQuestion {
+                        turn.to_mut()["primary_action"] = Value::Null;
+                    }
+                    db.append_chat_turn(scope, text, &turn, cancel)?;
                 }
                 if (mode == AnalyzeMode::Verdict
                     || (mode == AnalyzeMode::Director && text.trim().is_empty()))

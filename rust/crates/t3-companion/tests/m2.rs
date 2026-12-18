@@ -733,8 +733,11 @@ fn ask_mode_redacts_history_truncates_and_enforces_invariants() -> Test {
     let prompts = runner.prompts.lock().map_err(|_| Error::Invalid)?;
     let p0 = prompts.first().ok_or(Error::Invalid)?;
     assert!(p0.contains("\"mode\":\"ask\"") && p0.contains("\"chatHistory\""));
-    assert!(p0.contains("【大白话目标（可直接改）】"));
-    assert!(p0.contains("【给主 AI 的工程细节】"));
+    assert!(p0.contains("非空草稿只写一段") && p0.contains("大白话指令"));
+    assert!(p0.contains("不出现双段标题"));
+    assert!(!p0.contains("【大白话目标（可直接改）】"));
+    assert!(!p0.contains("【给主 AI 的工程细节】"));
+    assert!(!p0.contains("【给执行 AI 的技术明细】"));
     assert!(p0.contains("{{PASSWORD_") && !p0.contains(&secret));
     assert!(!p0.contains("dropped-0") && !p0.contains("dropped-1"));
     assert!(p0.contains("turn-7") && p0.contains("中中中") && !p0.contains(&"中".repeat(400)));
