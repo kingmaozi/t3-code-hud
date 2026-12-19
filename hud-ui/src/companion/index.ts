@@ -66,7 +66,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       if (previous !== undefined && current !== undefined && current > previous) state.lastFinal = null;
       // Thread metadata arrives before independent ledger and history reads settle.
       if (current !== undefined && state.threadState?.tabSuggestion?.sequence === current) followups.cancel();
-      if (state.threadState?.askFinal) ghostCtrl?.clear();
+      if (state.threadState?.askFinal || state.threadState?.riskAlert) ghostCtrl?.clear();
       else { ghostCtrl?.revalidate(); restoreTab(); }
     },
     onSettingsLoaded: () => { void controls?.maybeAutoSupervise(); maybeRunL2(); },
@@ -103,7 +103,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   function syncMascot(): void {
     if (!anchor || isDisposed()) return;
     anchor.setState(resolveMascotVisualState({
-      verdict: state.threadState?.askFinal || state.threadState?.sync?.state === "waiting_user" || state.lastFinal?.decision_kind === "ask_decision" ? "waiting_user" : state.lastFinal?.verdict ?? null, syncState: state.threadState?.sync?.state ?? null,
+      verdict: state.threadState?.riskAlert || state.threadState?.askFinal || state.threadState?.sync?.state === "waiting_user" || state.lastFinal?.decision_kind === "ask_decision" ? "waiting_user" : state.lastFinal?.verdict ?? null, syncState: state.threadState?.sync?.state ?? null,
       busy: state.busyOp !== null, rewriteReady: Boolean(state.lastFinal?.primary_action?.draft_prompt),
     }));
     if (state.settings) { anchor.setSkin(state.settings.skin); anchor.setLively(state.settings.livelyMotion); }
@@ -194,7 +194,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     loadEvidence: (ref) => loadEvidence(ref), toggleMute, toggleSupervise, superviseIntentVersion,
     renderAll: () => renderAll(false), syncMascot, isAutopilotEffective, setAutopilot,
     scopeKeyForAutopilot: () => { const b = client.scopeNow(); return b.ok && !b.remote ? scopeEventKey(b) : null; },
-    autopilotStillActive: () => doc?.hidden !== true && isAutopilotEffective() && !state.threadState?.askFinal && state.threadState?.sync?.state !== "waiting_user",
+    autopilotStillActive: () => doc?.hidden !== true && isAutopilotEffective() && !state.threadState?.riskAlert && !state.threadState?.askFinal && state.threadState?.sync?.state !== "waiting_user",
     toast: (msg) => ctx.toast(msg), copyText: (text) => ctx.copyText(text),
     openDrawer: () => ctx.openDrawer("companion"), openSettings: () => ctx.openSettings("companion"),
   });

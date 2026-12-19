@@ -9212,3 +9212,223 @@ test("Phase1B-R2 BLOCK-1: renderer preserves loading, cancel and escaped errors 
   ok(markup.indexOf("bubble-cancel") < markup.indexOf("探讨卡仍在"));
   ok(markup.indexOf('role="alert"') < markup.indexOf("探讨卡仍在"));
 });
+
+// Phase 2B — private project Wiki and high-risk decisions through the real bubble.
+const phase2Alert = {
+  sequence: 5, fingerprint: "fp-5", boundarySummary: "不要更改线上配置", question: "这次如何验证？", createdAtMs: 100,
+  options: [{ id: "safe", label: "只看本地", recommended: true }, { id: "stop", label: "先暂停" }, { id: "more", label: "补充限制" }],
+};
+function phase2Wiki(overview = "## 目标说明\n- [小人锁定] 保持私有\n- [T3 Memory 只读] 保留约定") {
+  const pages = { index: "内部目录", overview, boundaries: "禁止外发", progress: "联调进行中", log: "已完成第一期" };
+  return {
+    projectKey: "p1", isolated: true, wikiDir: null, riskAlert: null,
+    docs: Object.entries(pages).map(([slug, bodyMd]) => ({ slug, bodyMd, title: slug, revision: 1, updatedAtMs: 100 })),
+    hubMemory: { available: true, readonly: true, boundaryCount: 1, boundaries: [{ id: "b1", category: "规范", summary: "不改外部配置" }] },
+  };
+}
+async function phase2Mount(t, intercept) {
+  const h = createHarness({ rpcHandler: (a, p) => intercept(a, p) ?? defaultRpc(a, p) });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  return { h, m };
+}
+function phase2Tab(h, slug) { w3bClick(h, bubble(h).querySelector(`[data-wiki-slug="${slug}"]`), slug); }
+
+test("Phase2-1: cards stay the lazy default, all four Wiki tabs and the log shortcut work", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase2Wiki() : null);
+  openBubble(h); bubbleAction(h, "view-steward");
+  const layers = ["第 1 层 · 项目战略卡", "第 2 层 · 当前会话工作态", "第 3 层 · 监工观察"];
+  includes(bubble(h).innerHTML, ...layers, "记忆卡片", "项目 Wiki 规范", "项目日志");
+  eq(rpcCalls(h, "wiki:get").length, 0);
+  bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  const req = rpcCalls(h, "wiki:get")[0];
+  eq(req.scope.threadId, "t1"); eq(req.projectRoot, "/tmp/proj");
+  includes(bubble(h).innerHTML, "🔒 小人私有自动 Wiki · 主会话默认 0 感知", "T3 Memory 只读 · 1 条边界",
+    "概览与目标", "红线与边界", "当前进度", "项目日志", "t3-comp-md-h", "目标说明", "t3-comp-wiki-src-lock", "t3-comp-wiki-src-hub");
+  excludes(bubble(h).innerHTML, ...layers, "内部目录", "禁止外发");
+  deep(bubble(h).querySelectorAll('[data-bubble-action="wiki-tab"]').map(el => el.getAttribute("data-wiki-slug")), ["overview", "boundaries", "progress", "log"]);
+  phase2Tab(h, "boundaries"); includes(bubble(h).innerHTML, "禁止外发", "不改外部配置");
+  phase2Tab(h, "progress"); includes(bubble(h).innerHTML, "联调进行中");
+  phase2Tab(h, "log"); includes(bubble(h).innerHTML, "已完成第一期");
+  bubbleAction(h, "wiki-mode-cards"); includes(bubble(h).innerHTML, ...layers);
+  bubbleAction(h, "wiki-open-log"); await flushRpc(); includes(bubble(h).innerHTML, "已完成第一期");
+  eq(rpcCalls(h, "wiki:get").length, 1);
+});
+
+test("Phase2-1b: loading, malformed response, retry, missing document and disconnected Memory", async t => {
+  const gate = deferred(); let reads = 0;
+  const { h } = await phase2Mount(t, a => a !== "companion:wiki:get" ? null : ++reads === 1 ? gate.promise :
+    { ...phase2Wiki(), docs: [{ slug: "bogus", bodyMd: "不能显示" }], hubMemory: { available: false, readonly: true, boundaryCount: 0, boundaries: [] } });
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki");
+  includes(bubble(h).innerHTML, 'role="status"');
+  gate.resolve({ docs: "garbage" }); await flushRpc();
+  includes(bubble(h).innerHTML, 'role="alert"', "重试");
+  bubbleAction(h, "wiki-refresh"); await flushRpc();
+  includes(bubble(h).innerHTML, "未连接 T3 Memory", "暂无"); excludes(bubble(h).innerHTML, "不能显示", 'role="alert"');
+  eq(reads, 2);
+});
+
+test("Phase2-2: late Wiki reads cannot cross a thread change or overwrite a newer refresh", async t => {
+  const stale = deferred(), slow = deferred(); let reads = 0;
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a !== "companion:wiki:get") return null;
+    if (p.scope.threadId === "t1") return stale.promise;
+    return ++reads === 1 ? slow.promise : phase2Wiki("新会话最新内容");
+  });
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  local(h, "t2"); await flushRpc(); openBubble(h); bubbleAction(h, "view-steward");
+  includes(bubble(h).innerHTML, "第 1 层 · 项目战略卡");
+  bubbleAction(h, "wiki-mode-wiki"); await flushRpc(); bubbleAction(h, "wiki-refresh"); await flushRpc();
+  includes(bubble(h).innerHTML, "新会话最新内容");
+  slow.resolve(phase2Wiki("同会话旧内容")); stale.resolve(phase2Wiki("跨项目旧内容")); await flushRpc();
+  includes(bubble(h).innerHTML, "新会话最新内容"); excludes(bubble(h).innerHTML, "同会话旧内容", "跨项目旧内容");
+  eq(rpcCalls(h, "wiki:get").length, 3);
+});
+
+test("Phase2-3: Wiki Markdown, read-only boundaries, drawer and private choices escape hostile input", async t => {
+  const evil = '<img onerror=boom><script>boom</script>';
+  const riskAlert = { ...phase2Alert, boundarySummary: "红线" + evil, question: "问题" + evil,
+    options: [{ id: 'a" onclick="boom', label: "选项" + evil }] };
+  const wiki = phase2Wiki("## [小人锁定] " + evil + "\n**[T3 Memory 只读]**");
+  wiki.hubMemory.boundaries[0].summary = "外部" + evil;
+  const { h } = await phase2Mount(t, (a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), riskAlert } : a.endsWith("wiki:get") ? wiki : null);
+  includes(bubble(h).innerHTML, "红线&lt;img", "选项&lt;img", "问题&lt;img");
+  includes(pane(h).innerHTML, "红线&lt;img", "待拍板");
+  excludes(pane(h).innerHTML + bubble(h).innerHTML, "<img onerror", "<script>", ' onclick="boom');
+  bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  includes(bubble(h).innerHTML, "t3-comp-wiki-src-lock", "t3-comp-wiki-src-hub", "&lt;script&gt;boom");
+  excludes(bubble(h).innerHTML, "<img onerror", "<script>");
+  phase2Tab(h, "boundaries"); includes(bubble(h).innerHTML, "外部&lt;img"); excludes(bubble(h).innerHTML, "<img onerror", "<script>");
+});
+
+test("Phase2-4: high-risk decisions use only private ask, dismiss by identity and dedupe across refresh", async t => {
+  let riskAlert = phase2Alert, sent = 0;
+  const { h, m } = await phase2Mount(t, (a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), riskAlert, tabSuggestion: { sequence: 5, text: "冲突的草稿" } };
+    if (a.endsWith("wiki:dismissAlert")) return { dismissed: true };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "收到私聊", suggested_reply: "绝不写入主框", refs: [] } };
+  });
+  const btn = h.document.createElement("button"); btn.setAttribute("aria-label", "发送消息"); btn.click = () => sent++; m.shell.appendChild(btn);
+  const choices = () => bubble(h).querySelectorAll('[data-bubble-action="discussion-select"]');
+  includes(bubble(h).innerHTML, riskAlert.boundarySummary, riskAlert.question, "只看本地", "先暂停", "补充限制");
+  deep(choices().map(el => el.getAttribute("aria-checked")), ["true", "false", "false"]);
+  w3bClick(h, choices()[1]); click(h, "refresh"); await flushRpc();
+  deep(choices().map(el => el.getAttribute("aria-checked")), ["false", "true", "false"]);
+  bubbleAction(h, "discussion-submit"); await flushRpc();
+  const asks = rpcCalls(h, "analyze"); deep(asks.map(p => [p.mode, p.automatic]), [["ask", false]]);
+  includes(asks[0].text, riskAlert.boundarySummary, riskAlert.question, "先暂停"); excludes(asks[0].text, "只看本地");
+  includes(bubble(h).innerHTML, "收到私聊"); excludes(bubble(h).innerHTML, "绝不写入主框", "discussion-submit");
+  bubbleAction(h, "close"); click(h, "refresh"); await flushRpc(); eq(bubble(h).innerHTML, "");
+  riskAlert = { ...phase2Alert, fingerprint: "fp-6" }; click(h, "refresh"); await flushRpc();
+  bubbleAction(h, "discussion-later"); click(h, "refresh"); await flushRpc(); eq(bubble(h).innerHTML, "");
+  deep(rpcCalls(h, "wiki:dismissAlert").map(p => [p.scope.threadId, p.sequence, p.fingerprint]), [["t1", 5, "fp-5"], ["t1", 5, "fp-6"]]);
+  eq(rpcCalls(h, "analyze").length, 1); eq(Boolean(ghostAt(h)), false); pressTab(m);
+  eq(m.calls.dispatch.length, 0); eq(sent, 0); eq(rpcCalls(h, "session:apply").filter(p => p.op === "claimL2Attempt").length, 0);
+});
+
+test("Phase2-4b: malformed risks never open a decision, a new valid one interrupts an open view only once", async t => {
+  let riskAlert = { ...phase2Alert, options: [{ id: "x", label: " " }] };
+  const { h } = await phase2Mount(t, (a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), riskAlert } : null);
+  eq(bubble(h).innerHTML, ""); openBubble(h);
+  riskAlert = { ...phase2Alert, options: phase2Alert.options.map(o => ({ ...o, recommended: true })) };
+  click(h, "refresh"); await flushRpc();
+  includes(bubble(h).innerHTML, riskAlert.question); eq(bubble(h).innerHTML.match(/t3-comp-opt-badge/g)?.length, 1);
+  bubbleAction(h, "view-chat"); click(h, "refresh"); await flushRpc(); excludes(bubble(h).innerHTML, "discussion-submit");
+  eq(rpcCalls(h, "wiki:dismissAlert").length, 0);
+});
+
+test("Phase2-5: opt-out suppresses risk popups and remote decisions never write a dismissal", async t => {
+  let enabled = false;
+  const { h, m } = await phase2Mount(t, (a, p) => {
+    if (a.endsWith("config:get")) return { config: { ...SETTINGS, supervision: { ...SETTINGS.supervision, autoPopupOnAsk: enabled } } };
+    if (a.endsWith("thread:state") || a.endsWith(report)) return { ...defaultRpc(a, p), riskAlert: phase2Alert };
+    if (a.endsWith("wiki:get")) return phase2Wiki();
+  });
+  eq(bubble(h).innerHTML, ""); includes(pane(h).innerHTML, phase2Alert.boundarySummary);
+  enabled = true; change(h, "AutoPopupOnAsk", "", true); await flushRpc();
+  h.hooks.readRemoteProjection = id => fakeRemotePayload(id);
+  for (const [i, action] of ["discussion-later", "discussion-submit"].entries()) {
+    switchContext(h, { ...remote, threadId: "r" + i, projectRoot: "/private" }, "/private"); await flushRpc();
+    includes(bubble(h).innerHTML, phase2Alert.boundarySummary);
+    bubbleAction(h, action); await flushRpc(); eq(rpcCalls(h, "wiki:dismissAlert").length, 0);
+  }
+  deep(rpcCalls(h, "analyze").map(p => [p.threadId, p.mode, p.automatic]), [["r1", "ask", false]]);
+  bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-open-log"); await flushRpc();
+  const read = rpcCalls(h, "wiki:get").at(-1); eq(read.remote, true); deep(Object.keys(read.scope).sort(), scopeKeys);
+  excludes(JSON.stringify(read), "projectRoot", "/private", "fallbackCwd"); eq(m.calls.dispatch.length, 0);
+});
+
+test("Phase2-6: one new Wiki module fits the companion source budget", () => {
+  const files = fs.readdirSync(path.join(REPO, "hud-ui/src/companion")).filter(f => f.endsWith(".ts"));
+  eq(files.length, 30); ok(files.includes("wiki-panel.ts"));
+  for (const file of files) {
+    const cap = file === "index.ts" ? 320 : file === "wiki-panel.ts" ? 450 : 500;
+    ok(compLines(file) <= cap, file + " exceeds " + cap);
+    assert.doesNotMatch(compSrc(file), /\bas\s+any\b|\bas\s+unknown\s+as\b|@ts-ignore|\beval\s*\(|new\s+Function\s*\(|document\.write\s*\(|\binsertAdjacentHTML\b/);
+  }
+});
+
+test("Phase2-4c: slow chat history must not delay a risk decision or block its private answer", async t => {
+  const history = deferred(), dismiss = deferred();
+  const { h, m } = await phase2Mount(t, (a, p) => {
+    if (a.endsWith("chat:history")) return history.promise;
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), riskAlert: phase2Alert };
+    if (a.endsWith("wiki:dismissAlert")) return dismiss.promise;
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "私聊答复", refs: [] } };
+  });
+  t.after(() => { history.resolve({ turns: [] }); dismiss.resolve({ dismissed: false }); });
+  includes(bubble(h).innerHTML, phase2Alert.question);
+  bubbleAction(h, "discussion-submit"); await flushRpc();
+  includes(bubble(h).innerHTML, "私聊答复"); eq(rpcCalls(h, "wiki:dismissAlert").length, 1);
+  deep(rpcCalls(h, "analyze").map(p => [p.mode, p.automatic]), [["ask", false]]);
+  history.resolve({ turns: [] }); dismiss.resolve({ ok: false, code: "ALERT_GONE" }); await flushRpc();
+  includes(bubble(h).innerHTML, "私聊答复"); excludes(bubble(h).innerHTML, "discussion-submit"); eq(m.calls.dispatch.length, 0);
+});
+
+test("Phase2-4d: manual questions, Bot Skills and quick checks leave a risk card without losing feedback", async t => {
+  for (const action of ["runAsk", "bot-skill-run", "quick-check"]) {
+    const gate = deferred();
+    const { h, m } = await phase2Mount(t, (a, p) => {
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), riskAlert: phase2Alert };
+      if (a.endsWith(":analyze")) return gate.promise;
+    });
+    includes(bubble(h).innerHTML, phase2Alert.question);
+    if (action === "runAsk") submitBubble(h, setBubbleInput(h, "只问私聊"));
+    else if (action === "bot-skill-run") bubbleAction(h, action);
+    else syntheticAction(h, action);
+    await flushRpc();
+    includes(bubble(h).innerHTML, "t3-comp-bubble-loading", "bubble-cancel"); excludes(bubble(h).innerHTML, "discussion-submit");
+    gate.resolve({ ok: false, code: "REDACTION_BLOCKED" }); await flushRpc();
+    includes(bubble(h).innerHTML, 'role="alert"', "敏感信息"); excludes(bubble(h).innerHTML, "discussion-submit");
+    eq(rpcCalls(h, "wiki:dismissAlert").length, 0); eq(m.calls.dispatch.length, 0);
+  }
+});
+
+test("Phase2-1c: reopening Memory starts with cards, leaving the current thread clears its cached Wiki", async t => {
+  const { h } = await phase2Mount(t, (a, p) => a.endsWith("wiki:get") ? phase2Wiki("目标项目 " + p.scope.threadId) : null);
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  includes(bubble(h).innerHTML, "目标项目 t1");
+  bubbleAction(h, "view-chat"); bubbleAction(h, "view-steward");
+  includes(bubble(h).innerHTML, "第 1 层 · 项目战略卡"); excludes(bubble(h).innerHTML, "目标项目 t1");
+  local(h, "t2"); await flushRpc(); openBubble(h); bubbleAction(h, "view-steward");
+  excludes(bubble(h).innerHTML, "目标项目 t1", "只读 1");
+  bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  includes(bubble(h).innerHTML, "目标项目 t2"); excludes(bubble(h).innerHTML, "目标项目 t1");
+});
+
+test("Phase2-4e: a late local dismissal cannot clear the next risk, even with matching sequence", async t => {
+  let riskAlert = phase2Alert; const gate = deferred();
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), riskAlert };
+    if (a.endsWith("wiki:dismissAlert")) return gate.promise;
+  });
+  bubbleAction(h, "discussion-later");
+  riskAlert = { ...phase2Alert, fingerprint: "new-risk", question: "新的高风险冲突", options: [{ id: "a", label: "停止" }, { id: "b", label: "调整", recommended: true }] };
+  click(h, "refresh"); await flushRpc(); gate.resolve({ dismissed: true }); await flushRpc();
+  includes(bubble(h).innerHTML, riskAlert.question);
+  deep(bubble(h).querySelectorAll('[data-bubble-action="discussion-select"]').map(el => el.getAttribute("aria-checked")), ["false", "true"]);
+  bubbleAction(h, "discussion-submit"); await flushRpc();
+  includes(rpcCalls(h, "analyze").at(-1).text, riskAlert.question, "调整");
+  deep(rpcCalls(h, "wiki:dismissAlert").map(p => p.fingerprint), ["fp-5", "new-risk"]);
+});

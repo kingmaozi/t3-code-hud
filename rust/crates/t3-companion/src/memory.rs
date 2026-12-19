@@ -146,3 +146,92 @@ impl Store {
         Ok(lines.join("\n"))
     }
 }
+
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Serialize, Clone)]
+pub struct HubBoundaryRef {
+    pub id: String,
+    pub category: String,
+    pub summary: String,
+}
+fn configured_vault() -> Option<PathBuf> {
+    ["T3_MEMORY_VAULT_DIR", "T3_HUB_MEMORY_DIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+pub fn read_project_hub_boundaries(root: &Path) -> Result<Vec<HubBoundaryRef>> {
+    let Some(dir) =
+        configured_vault().or_else(|| std::env::home_dir().map(|p| p.join(".t3/hub/memory")))
+    else {
+        return Ok(vec![]);
+    };
+    read_project_hub_boundaries_from_vault(root, &dir)
+}
+pub fn read_project_hub_boundaries_from_vault(
+    root: &Path,
+    vault_dir: &Path,
+) -> Result<Vec<HubBoundaryRef>> {
+    Ok(boundaries(root, vault_dir).unwrap_or_default())
+}
+pub(crate) fn hub_refs(root: &Path, hub: &Path) -> (bool, Vec<HubBoundaryRef>) {
+    let dir = configured_vault().unwrap_or_else(|| hub.join("memory"));
+    match boundaries(root, &dir) {
+        Ok(items) => (true, items),
+        Err(_) => (false, vec![]),
+    }
+}
+fn boundaries(root: &Path, dir: &Path) -> Result<Vec<HubBoundaryRef>> {
+    let path = dir.join("index.sqlite");
+    if !path.is_file() || path.is_symlink() {
+        return Err(Error::Unavailable);
+    }
+    let identity = t3_core::ProjectBinding::bind(root).and_then(|b| b.resolve_identity())?;
+    let vault = t3_memory::MemoryVault::open_readonly_offline(dir)?;
+    // Default filters require active lifecycle and verified tier. Never include candidates or history.
+    let req = serde_json::from_value(serde_json::json!({"limit":100,"trackRead":false}))?;
+    let mut guard = SessionVault::new(Config::default())?;
+    let mut out = vec![];
+    for m in vault.search_readonly_with_identity(&identity, &req)?.items {
+        let module = serde_json::to_value(m.module)?;
+        if !(matches!(module.as_str(), Some("constraints" | "architecture"))
+            || matches!(
+                m.kind.as_str(),
+                "constraint" | "redline" | "boundary" | "architecture" | "decision"
+            ))
+            || m.tags.iter().any(|s| {
+                matches!(
+                    s.to_lowercase().as_str(),
+                    "archived"
+                        | "deprecated"
+                        | "sensitive"
+                        | "wip"
+                        | "unverified"
+                        | "已废弃"
+                        | "已归档"
+                )
+            })
+            || m.spec
+                .evidence_state
+                .is_some_and(|s| serde_json::to_value(s).is_ok_and(|v| v != "verified"))
+        {
+            continue;
+        }
+        let raw = format!("{} · {}", m.title, m.content);
+        if !matches!(guard.redact(&format!("{} {} {}",m.id,m.kind,raw)),RedactionOutcome::Masked{kinds,..} if kinds.is_empty())
+        {
+            continue;
+        }
+        out.push(HubBoundaryRef {
+            id: m.id,
+            category: m.kind,
+            summary: raw.chars().take(180).collect(),
+        });
+        if out.len() == 12 {
+            break;
+        }
+    }
+    Ok(out)
+}

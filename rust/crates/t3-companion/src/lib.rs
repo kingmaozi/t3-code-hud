@@ -25,4 +25,5 @@ pub mod protocol;
 pub mod runner;
 pub mod server;
 pub mod supervision;
+pub mod wiki;
 pub mod workspace;

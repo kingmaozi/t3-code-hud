@@ -78,6 +78,7 @@ fn start(args: &[String]) -> Result<()> {
         service.set_userdata_dir(&dir);
     }
     let inspector = t3_companion::server::prewarm::spawn(service.clone(), stop.clone())?;
+    let wiki = t3_companion::server::wiki_worker::spawn(service.clone(), stop.clone())?;
     if ready {
         println!(
             "{}",
@@ -86,6 +87,7 @@ fn start(args: &[String]) -> Result<()> {
     }
     let result = serve(listener, service, stop.clone(), watch);
     stop.store(true, Ordering::Release);
+    wiki.join().map_err(|_| Error::Unavailable)?;
     inspector.join().map_err(|_| Error::Unavailable)?;
     if fs::symlink_metadata(&socket).is_ok_and(|m| m.ino() == owned.ino() && m.dev() == owned.dev())
     {

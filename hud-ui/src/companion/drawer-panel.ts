@@ -139,6 +139,13 @@ export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHel
     `</div>` +
     `<div class="t3-comp-row"><span class="t3-comp-meta">${ts?.supervising ? esc(tr("L1 连续监工进行中（只给草稿，不自动发送）", "L1 supervision on (drafts only, never auto-sends)")) : esc(tr("连续监工未开启", "Supervision off"))}</span></div></section>`;
 
+  const risk = ts?.riskAlert;
+  const wiki = `<section class="t3-comp-card"><h4>${esc(tr("🔒 小人私有自动 Wiki", "🔒 Private companion Wiki"))}</h4>` +
+    `<p class="t3-comp-meta">${esc(tr("独立保存，主会话默认 0 感知。可在小人「记忆」中查看规范与日志。", "Stored separately and hidden from main chat. See Memory for rules and logs."))}</p>` +
+    (risk ? `<p class="t3-comp-claim-text"><strong>${esc(tr("高风险边界待拍板", "High-risk decision pending"))}</strong> · ${esc(risk.boundarySummary)}</p>`
+      : `<span class="t3-comp-meta">${esc(ts ? tr("暂无待拍板的高风险边界", "No pending high-risk decisions") : tr("等待会话同步", "Waiting for thread sync"))}</span>`) +
+    "</section>";
+
   const draftSource = vm.lastFinal?.suggested_reply?.trim()
     ? plainDraftText(vm.lastFinal.suggested_reply)
     : (vm.lastFinal?.primary_action?.draft_prompt ? plainDraftText(vm.lastFinal.primary_action.draft_prompt) : "");
@@ -205,5 +212,5 @@ export function renderCompanionDrawer(vm: CompanionDrawerViewState, h: DrawerHel
     ? `<div class="t3-comp-card" role="alert"><strong>${esc(tr("出了点问题", "Something went wrong"))}</strong><p class="t3-comp-claim-text">${esc(vm.errorText)}</p></div>`
     : "";
 
-  return `<div class="t3-comp-panel">${error}${overview}${actions}${analysis}${evidence}${ledger}</div>`;
+  return `<div class="t3-comp-panel">${error}${overview}${wiki}${actions}${analysis}${evidence}${ledger}</div>`;
 }

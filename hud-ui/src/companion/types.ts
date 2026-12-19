@@ -1,5 +1,6 @@
 // External responses are narrowed at runtime; nothing here trusts payloads.
 import { botSkillIdOf } from "./armory-menu";
+import type { CompanionRiskAlert } from "./wiki-panel";
 import { COMPANION_V3_ACTIONS, narrowCtoMode, narrowThreadState as narrowThreadV3, type CompanionThreadStateV3, type CompanionFinalV3, type CompanionCtoMode } from "./protocol-v3";
 export {
   CLAIM_KINDS, CLAIM_POLARITIES, CLAIM_ACTORS, CLAIM_STATUSES, SYMPTOM_KINDS, COMPANION_ARMORY_INTENTS,
@@ -25,10 +26,9 @@ export type {
   CompanionWorkingState, CompanionObservationRecord, CompanionSupervisionPreferences,
   CompanionSupervisionOutcome, CompanionAdjudicatedSymptom, CompanionArmoryNudge, CompanionSymptomKind,
 } from "./protocol-v3";
-
 export type CompanionBackend = "muse-code" | "codex" | "claude-code";
 export type CompanionFinal = CompanionFinalV3 & { readonly discussionSequence?: number };
-export type CompanionThreadState = CompanionThreadStateV3 & { readonly askFinal?: unknown };
+export type CompanionThreadState = CompanionThreadStateV3 & { readonly askFinal?: unknown; readonly riskAlert?: CompanionRiskAlert | null };
 export function narrowThreadState(value: unknown): CompanionThreadState | null {
   const ts = narrowThreadV3(value);
   if (!ts || !isRecord(value)) return ts;
@@ -54,8 +54,8 @@ export const HANDOFF_ACTIONS = [
   "companion:brief:get", "companion:advisor:status", "companion:advisor:run",
   "companion:chat:history", "companion:chat:clear",
 ] as const;
-
 export const COMPANION_ACTIONS = [
+  "companion:wiki:get", "companion:wiki:dismissAlert",
   "companion:status", "companion:models:list", "companion:config:get", "companion:config:set",
   "companion:redaction:test", "companion:probe", "companion:thread:state", "companion:thread:reportRemoteProjection",
   "companion:analyze", "companion:rewrite", "companion:cancel", "companion:ledger:list", "companion:ledger:confirm",

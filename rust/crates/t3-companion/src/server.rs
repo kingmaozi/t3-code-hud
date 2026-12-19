@@ -26,6 +26,7 @@ mod handoff;
 pub mod prewarm;
 mod socket;
 mod tab_predict;
+pub mod wiki_worker;
 use handoff::ProjectState;
 use socket::{admit_peer, current_euid};
 pub use socket::{bind, socket_dir};
@@ -270,6 +271,7 @@ impl Queue {
 }
 pub struct Service {
     state_path: std::sync::OnceLock<PathBuf>,
+    wiki_seen: Mutex<HashMap<ScopeKey, i64>>,
     hub: PathBuf,
     config: Mutex<Settings>,
     runner: Arc<dyn CompanionRunner>,
@@ -294,6 +296,7 @@ impl Service {
         }
         Ok(Self {
             state_path: Default::default(),
+            wiki_seen: Mutex::default(),
             hub: hub.into(),
             config: Mutex::new(config),
             runner,
@@ -345,7 +348,7 @@ impl Service {
             "companion:models:list" => return Ok(json!({"models":builtin_model_presets()})),
             "companion:status" => {
                 return Ok(
-                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateMemory":true,"grill":true,"executionPermit":true},"pid":std::process::id(),"backend":settings.backend,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true},"pid":std::process::id(),"backend":settings.backend,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
                 );
             }
             "companion:config:get" => return Ok(json!({"config":*settings})),
@@ -425,6 +428,13 @@ impl Service {
             }
             _ => {}
         }
+        let expanded;
+        let p = if action.starts_with("companion:wiki:") && p["scope"].is_object() {
+            expanded = wiki::expand_scope(p)?;
+            &expanded
+        } else {
+            p
+        };
         let scope = ScopeKey::new(
             string(p, "environmentId")?,
             string(p, "projectId")?,
@@ -444,6 +454,11 @@ impl Service {
                 .filter(|p| p.is_file())
         {
             self.state_path.get_or_init(|| path.to_owned());
+        }
+        if matches!(action, "companion:wiki:get" | "companion:wiki:dismissAlert") {
+            let cfg = settings.clone();
+            drop(settings);
+            return self.wiki_request(action, p, &scope, &cfg);
         }
         let queue = {
             let mut queues = lock(&self.queues)?;
@@ -537,6 +552,24 @@ impl Service {
             queue.cancel_tab()?;
         }
         queue.sync_level(&state);
+        drop(state);
+        if action == "companion:ledger:forget"
+            && response.is_ok()
+            && scope.environment_id == "local"
+        {
+            let (_, dir) = wiki::export_location(&self.hub, &scope)?;
+            if dir.is_dir() {
+                let mut slot = None;
+                let db = self.store(&scope, &cfg, &mut slot)?;
+                wiki::refresh(
+                    db,
+                    &scope,
+                    &self.hub,
+                    p["projectRoot"].as_str().map(Path::new),
+                    p["statePath"].as_str().map(Path::new),
+                )?;
+            }
+        }
         if cancel.load(Ordering::Acquire) {
             return cancelled();
         }
@@ -730,7 +763,7 @@ impl Service {
                     None => Value::Null,
                 };
                 Ok(
-                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"workingState":working_state,"lockedConstraints":locked_constraints,"tabSuggestion":tab_suggestion,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising(),"supervisionLevel":state.supervision_level.as_str(),"manualStopped":session.manual_stopped(),"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"protocolVersion":3,"riskAlert":wiki::alert(db,scope)?,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"workingState":working_state,"lockedConstraints":locked_constraints,"tabSuggestion":tab_suggestion,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising(),"supervisionLevel":state.supervision_level.as_str(),"manualStopped":session.manual_stopped(),"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
             "companion:chat:history" => {
@@ -962,6 +995,7 @@ mod tests {
         }
         let service = Service {
             state_path: Default::default(),
+            wiki_seen: Mutex::default(),
             hub: PathBuf::new(),
             config: Mutex::default(),
             runner: Arc::new(CliRunner),

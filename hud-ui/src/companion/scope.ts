@@ -318,7 +318,7 @@ export function createL2Trigger(
   return () => {
     const { threadState: ts, settings, busyOp, lastFinal } = client.state;
     const target = client.loadedScope(), sync = ts?.sync;
-    if (!ts || ts.askFinal || !sync || !settings || !target || target.remote || busyOp || !enabled() || !isLiveTarget(client, target)) return;
+    if (!ts || ts.askFinal || ts.riskAlert || !sync || !settings || !target || target.remote || busyOp || !enabled() || !isLiveTarget(client, target)) return;
     if (ts.rounds >= settings.supervision.maxRounds || sync.sequence <= Math.max(0, ts.analyzedThrough)
       || !["idle", "candidate_done", "waiting_user"].includes(sync.state)) return;
     const key = `${target.atEpoch}:${target.sig}:${sync.sequence}`;
@@ -359,7 +359,7 @@ export function restoreTabSuggestion(input: {
 }): void {
   const { client, ghost, isTaskRunning, isAutopilotEffective } = input;
   const ts = client.state.threadState, tab = ts?.tabSuggestion;
-  if (!ts || ts.askFinal || !tab || !ghost || ts.muted || tab.sequence !== ts.sync?.sequence) return;
+  if (!ts || ts.askFinal || ts.riskAlert || !tab || !ghost || ts.muted || tab.sequence !== ts.sync?.sequence) return;
   if (!client.isProtocolV3() || isTaskRunning() || isAutopilotEffective() || ts.supervisionLevel === "l2") return;
   if (ts.sync?.state === "running" || ts.sync?.state === "waiting_user") return;
   const built = client.scopeNow(), sig = built.ok ? scopeSignatureOf(built.scope) : "";

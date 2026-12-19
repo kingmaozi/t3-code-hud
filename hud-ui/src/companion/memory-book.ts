@@ -15,6 +15,8 @@ import type {
 import { renderProjectHistoryHtml, type CompanionChatTurn } from "./chat-history";
 
 export interface MemoryBookInput {
+  readonly wikiSubNavHtml?: string;
+  readonly wikiPanelHtml?: string;
   readonly brief: CompanionBrief | null;
   readonly strategyCard: CompanionStrategyCard | null;
   readonly threadState: CompanionThreadState | null;
@@ -228,6 +230,8 @@ function renderObservationsLayer(input: MemoryBookInput, busy: boolean): string 
 
 export function renderMemoryBookHtml(input: MemoryBookInput): string {
   const { tr, esc } = input;
+  const start = `<div class="t3-comp-memory-book">${input.wikiSubNavHtml ?? ""}`;
+  if (input.wikiPanelHtml !== undefined) return start + input.wikiPanelHtml + "</div>";
   const busy = input.busy === true;
   const projectHistory = renderProjectHistoryHtml(
     input.projectChatTurns ?? [],
@@ -238,7 +242,7 @@ export function renderMemoryBookHtml(input: MemoryBookInput): string {
     esc,
   );
   return (
-    `<div class="t3-comp-memory-book">` +
+    start +
     renderPrivacyLockHeader(tr, esc) +
     renderStrategyLayer(input, busy) +
     renderWorkingStateLayer(input) +

@@ -8,8 +8,8 @@ import {
 import { buildRemoteProjectionPayload, type createRemoteProjectionReader } from "./remote-projection";
 import { applySuperviseWriteResult, clearedChatThreadState, mergeStaleThreadMeta, resolveSession } from "./scope";
 import { narrowChatHistory, type CompanionChatTurn } from "./chat-history";
+import { normalizeRiskAlert, sameRisk, wikiRpcPayload } from "./wiki-panel";
 import { isProtocolV3, narrowExecutionDraft, narrowSessionMeta, narrowStrategyCard, narrowSupervisionOutcome, scopeSignatureOf, stableStringify, type CompanionSessionMeta, type CompanionStrategyCard, type CompanionSupervisionOutcome } from "./protocol-v3";
-
 export { scopeSignatureOf } from "./protocol-v3";
 
 export type SettingsPatch = Partial<Omit<CompanionSettings, "redaction" | "supervision" | "advisor">> & {
@@ -88,13 +88,10 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   const state = createCompanionViewState();
   let epoch = 0, loadedScope: LoadedScope | null = null, superviseIntentGen = 0, superviseDesired: boolean | null = null;
   const inflight = new Map<string, Promise<Record<string, unknown>>>();
-
   const renderAll = hooks.renderAll ?? (() => { hooks.syncMascot(); hooks.renderPanes(); });
-
   const session = () => resolveSession(ctx, hooks.readRemoteProjection);
   const currentScopeInput = (): CompanionScopeInput => session().input;
   const scopeNow = (): CompanionScopeResult => buildCompanionScope(currentScopeInput());
-
   const rawRequest = async (action: CompanionAction, payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
     const record = rec(typeof ctx.request === "function" ? await ctx.request(action, payload) : await ctx.hubRpc(action, payload));
     if (record["ok"] === false || record["success"] === false) {
@@ -129,7 +126,8 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   let lastReportedScopeKey = "", lastReportedSequence = -1, configVersion = 0, observedChangedSig = "", observedChangedSeq = -1, observedChanged = 0, steadySkipped = false;
   let ledgerGeneration = 0, briefGeneration = 0, briefWriteSeq = 0, chatGeneration = 0, chatWritesInflight = 0;
   const negotiated = () => isProtocolV3(state.statusProtocolVersion, state.threadProtocolVersion);
-  const syncThreadMeta = (ts: CompanionThreadState | null, sigNow = "", prev = state.threadState): void => {
+  const syncThreadMeta = (raw: Record<string, unknown>, sigNow: string, remote: boolean, prev = state.threadState): void => {
+    let ts = narrowThreadState(raw);
     if (!ts) { state.threadState = null; state.threadProtocolVersion = 0; return; }
     if (prev && ts.generation < prev.generation) return;
     if (ts.sync && sigNow) {
@@ -143,8 +141,10 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     state.ledgerRevision = Math.max(state.ledgerRevision, ts.revision);
     state.threadProtocolVersion = ts.protocolVersion;
     if (state.sessionMeta && ts.sessionRevision < state.sessionMeta.sessionRevision) ts = mergeStaleThreadMeta(ts, state.sessionMeta, prev);
-    state.threadState = ts;
+    state.threadState = { ...ts, riskAlert: normalizeRiskAlert(raw["riskAlert"]) };
     state.sessionMeta = narrowSessionMeta(ts);
+    // A confirmed decision must not wait for unrelated history or ledger reads.
+    if (!sameRisk(state.threadState.riskAlert, prev?.riskAlert)) { loadedScope = { atEpoch: epoch, remote, sig: sigNow }; renderAll(); }
   };
   const syncCard = (res: Record<string, unknown>): void => {
     if (typeof res["revision"] !== "number" || res["revision"] < (state.strategyCard?.revision ?? 0)) return;
@@ -173,7 +173,6 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     state.threadState = { ...ts, ...meta, revision };
     if (action === "companion:analyze" || action === "companion:rewrite") { state.lastSupervision = narrowSupervisionOutcome(res["supervision"]); state.lastExecutionDraft = narrowExecutionDraft(res); }
   };
-
   const ensureRemoteProjection = async (resolved = session()): Promise<EnsureRemoteProjectionResult> => {
     const { input, source } = resolved;
     const built = buildCompanionScope(input);
@@ -190,23 +189,26 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     const res = await send("companion:thread:reportRemoteProjection", { ...built.scope, projection: payload }, true);
     if (hooks.isDisposed() || epoch !== atEpoch || version !== configVersion) return "stale";
     lastReportedScopeKey = scopeKey; lastReportedSequence = payload.sequence;
-    syncThreadMeta(narrowThreadState(res), scopeSignatureOf(built.scope));
+    syncThreadMeta(res, scopeSignatureOf(built.scope), built.remote);
     return "reported";
   };
-
   const callRpc: CompanionClient["callRpc"] = (action, extra = {}, opts = {}) => {
-    const scoped = opts.scoped ?? !UNSCOPED_ACTIONS.has(action);
+    const wiki = action === "companion:wiki:get" || action === "companion:wiki:dismissAlert";
+    const scoped = wiki || (opts.scoped ?? !UNSCOPED_ACTIONS.has(action));
     let payload: Record<string, unknown> = { ...extra };
     if (scoped || action === "companion:probe") {
       const built = scopeNow();
       if (!built.ok) { hooks.onScopeIncomplete(built.reason); return Promise.reject(codedError("COMPANION_SCOPE_INCOMPLETE", built.reason)); }
       const target = opts.target;
       if (target && (epoch !== target.atEpoch || built.remote !== target.remote || scopeSignatureOf(built.scope) !== target.sig)) return Promise.reject(staleError());
+      if (wiki) {
+        if (!target || hooks.isDisposed() || (target.remote && action === "companion:wiki:dismissAlert")) return Promise.reject(staleError());
+        return rawRequest(action, wikiRpcPayload(action, built.scope, built.remote, extra));
+      }
       payload = sanitizeCompanionPayload({ ...built.scope, ...extra }, built.remote);
     }
     return send(action, payload, scoped || action === "companion:probe", { target: opts.target, liveBase: opts.liveBase, livePatch: opts.livePatch });
   };
-
   const send = (action: CompanionAction, payload: Record<string, unknown>, scoped: boolean, { rearmGen, liveBase, target, livePatch }: { rearmGen?: number; liveBase?: boolean; target?: LoadedScope; livePatch?: CompanionLivePatch } = {}) => {
     const atEpoch = epoch, scopeSig = scoped ? scopeSignatureOf(payload) : "global";
     const isSupervise = action === "companion:supervise:start" || action === "companion:supervise:stop";
@@ -403,7 +405,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     // A slow history or ledger read must never delay revoking permission to send.
     const threadPromise = skipThreadState ? null : send("companion:thread:state", { ...built.scope }, true).then(raw => {
       if (epoch !== atEpoch || hooks.isDisposed()) return;
-      syncThreadMeta(narrowThreadState(raw), sigNow);
+      syncThreadMeta(raw, sigNow, built.remote);
       hooks.revalidate?.();
     }, error => {
       if (epoch === atEpoch && !hooks.isDisposed()) { state.threadProtocolVersion = 0; hooks.revalidate?.(); }
@@ -418,9 +420,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     ]);
     // Epoch guard: a stale load must never write thread-scoped state back.
     if (epoch !== atEpoch || hooks.isDisposed()) return;
-    if (skipThreadState || threadRes.status === "fulfilled" || (ledgerRes.status === "fulfilled" && ledgerRes.value) || (briefRes.status === "fulfilled" && briefRes.value)) {
-      loadedScope = { atEpoch, remote: built.remote, sig: sigNow };
-    }
+    if (skipThreadState || threadRes.status === "fulfilled" || (ledgerRes.status === "fulfilled" && ledgerRes.value) || (briefRes.status === "fulfilled" && briefRes.value)) loadedScope = { atEpoch, remote: built.remote, sig: sigNow };
     if (generation === ledgerGeneration && ledgerRes.status === "fulfilled" && ledgerRes.value) {
       state.claims = narrowClaims(ledgerRes.value);
       if (typeof ledgerRes.value["revision"] === "number") state.ledgerRevision = Math.max(state.ledgerRevision, ledgerRes.value["revision"]);

@@ -19,6 +19,21 @@ impl HubRouter {
     fn prepare_companion(&self, action: &str, p: &mut Value) -> Result<(), Value> {
         self.check_companion_plugin_gate()?;
         let invalid = || err_json("INVALID_PARAMS", "Missing or conflicting companion scope");
+        if action.starts_with("companion:wiki:") && p["scope"].is_object() {
+            for field in ["environmentId", "projectId", "worktreeId", "threadId"] {
+                if p["scope"][field].is_null() {
+                    continue;
+                }
+                if !p[field].is_null() && p[field] != p["scope"][field] {
+                    return Err(invalid());
+                }
+                p[field] = p["scope"][field].clone();
+            }
+            p.as_object_mut().ok_or_else(invalid)?.remove("scope");
+        }
+        if action == "companion:wiki:dismissAlert" && p["remote"] == true {
+            return Err(err_json("REMOTE_READONLY", "Remote wiki is read-only"));
+        }
         let map = p.as_object_mut().ok_or_else(invalid)?;
         map.remove("statePath");
         map.remove("vaultDir");
@@ -40,6 +55,8 @@ impl HubRouter {
             | "companion:brief:promote"
             | "companion:brief:dismiss"
             | "companion:advisor:run"
+            | "companion:wiki:get"
+            | "companion:wiki:dismissAlert"
             | "companion:thread:state"
             | "companion:thread:reportRemoteProjection"
             | "companion:analyze"
@@ -64,6 +81,9 @@ impl HubRouter {
         if let Err(e) = self.bind_local_request("memory:search", p) {
             if e["isRemote"] != true {
                 return Err(e);
+            }
+            if action == "companion:wiki:dismissAlert" {
+                return Err(err_json("REMOTE_READONLY", "Remote wiki is read-only"));
             }
             let env = non_empty_str(p, "environmentId").ok_or_else(invalid)?;
             if action.starts_with("companion:brief:")
@@ -248,6 +268,22 @@ mod tests {
         assert_eq!(scope["projectRoot"], json!(root));
         assert_eq!(scope["statePath"], json!(dir.0.join("statev2.sqlite")));
         assert_eq!(scope["memoryEnabled"], false);
+        for action in ["companion:wiki:get", "companion:wiki:dismissAlert"] {
+            let mut wiki = json!({"scope":{"threadId":"t"},"sequence":42,"fingerprint":"fp"});
+            router
+                .prepare_companion(action, &mut wiki)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(wiki["projectRoot"], json!(root));
+            assert_eq!(wiki["sequence"], 42);
+            assert_eq!(wiki["fingerprint"], "fp");
+        }
+        assert_eq!(
+            router
+                .prepare_companion("companion:wiki:dismissAlert", &mut json!({"remote":true}))
+                .err()
+                .ok_or("remote accepted")?["code"],
+            "REMOTE_READONLY"
+        );
         assert!(
             router
                 .prepare_companion(

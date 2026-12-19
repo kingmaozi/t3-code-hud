@@ -465,6 +465,24 @@ fn bounded(text: &str, limit: usize, more: bool) -> Result<Value> {
 pub(crate) fn fallback() -> Value {
     json!({"schema_version":3,"suggested_reply":null,"execution_intent":null,"type":"Final","decision_kind":"verify_risk","verdict":"insufficient_evidence","text":"证据不足，无法可靠判断。","refs":[],"primary_action":null})
 }
+// Strategy and session data also enter the prompt outside the wiki layer.
+fn omit_forgotten(db: &Store, scope: &ScopeKey, value: &mut Value) -> Result<()> {
+    match value {
+        Value::String(text) if store::v3::is_forgotten(&db.db, scope, text)? => text.clear(),
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                omit_forgotten(db, scope, v)?
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                omit_forgotten(db, scope, v)?
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 pub struct Analysis<'a> {
     pub store: &'a mut Store,
     pub scope: &'a ScopeKey,
@@ -618,6 +636,26 @@ impl<'a> Analysis<'a> {
             "mode":mode, "text":clip(&delta,16384), "diff":diff
         });
         context::attach(&mut data, self.store, self.scope, purpose, intent)?;
+        if matches!(
+            mode,
+            AnalyzeMode::Ask | AnalyzeMode::Director | AnalyzeMode::Verdict
+        ) {
+            for field in [
+                "strategy",
+                "lockedConstraints",
+                "workingState",
+                "grillState",
+                "chatHistory",
+            ] {
+                if let Some(value) = data.get_mut(field) {
+                    omit_forgotten(self.store, self.scope, value)?;
+                }
+            }
+            let hot = wiki::hot(self.store, self.scope)?;
+            if !hot.is_empty() {
+                data["privateWiki"] = json!(hot);
+            }
+        }
         let policy = if purpose == Purpose::Execution {
             "只核验公开现场。禁止返回建议、私聊或状态。确需核验时仅填写受限的 execution_intent。"
         } else {
