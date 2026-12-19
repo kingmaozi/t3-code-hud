@@ -6687,6 +6687,94 @@
       e.preventDefault();
     });
   })();
+  var providerCatalogCache = new WeakMap();
+  function sanitizeProviderCatalog(rawArr) {
+    if (!Array.isArray(rawArr) || rawArr.length === 0) return [];
+    const cached = providerCatalogCache.get(rawArr);
+    if (cached && cached.refs.length === rawArr.length * 2) {
+      let unchanged = true;
+      for (let i = 0; i < rawArr.length; i++) {
+        const item = rawArr[i];
+        const snap = item && typeof item === "object" && item.snapshot && typeof item.snapshot === "object" ? item.snapshot : null;
+        const limits = item && typeof item === "object" ? item.usageLimits ?? snap?.usageLimits : void 0;
+        const wins = limits && typeof limits === "object" ? limits.windows : void 0;
+        if (limits !== cached.refs[i * 2] || wins !== cached.refs[i * 2 + 1]) {
+          unchanged = false;
+          break;
+        }
+      }
+      if (unchanged) return cached.result;
+    }
+    const refs = [];
+    const result = [];
+    const toStamp = (value) => {
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        return trimmed ? trimmed : void 0;
+      }
+      if (typeof value === "number" && Number.isFinite(value)) return value;
+      return void 0;
+    };
+    const pickString = (...values) => {
+      for (const value of values) {
+        if (typeof value === "string" && value.trim()) return value.trim();
+      }
+      return "";
+    };
+    for (let i = 0; i < rawArr.length; i++) {
+      const rawItem = rawArr[i];
+      const raw = rawItem && typeof rawItem === "object" && !Array.isArray(rawItem) ? rawItem : null;
+      const snap = raw && raw.snapshot && typeof raw.snapshot === "object" && !Array.isArray(raw.snapshot) ? raw.snapshot : null;
+      const limitsRaw = raw ? raw.usageLimits ?? snap?.usageLimits : void 0;
+      const winsRaw = limitsRaw && typeof limitsRaw === "object" ? limitsRaw.windows : void 0;
+      refs.push(limitsRaw, winsRaw);
+      if (result.length >= 32 || !raw || !limitsRaw || typeof limitsRaw !== "object" || Array.isArray(limitsRaw)) continue;
+      const limits = limitsRaw;
+      const rawWindows = Array.isArray(limits.windows) ? limits.windows : [];
+      if (!rawWindows.length) continue;
+      const windows = [];
+      for (let j = 0; j < rawWindows.length && windows.length < 16; j++) {
+        const wRaw = rawWindows[j];
+        if (!wRaw || typeof wRaw !== "object" || Array.isArray(wRaw)) continue;
+        const w = wRaw;
+        const usedPercent = w.usedPercent;
+        if (typeof usedPercent !== "number" || !Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100) continue;
+        const win = {
+          id: typeof w.id === "string" ? w.id : "",
+          kind: typeof w.kind === "string" ? w.kind : "",
+          label: typeof w.label === "string" ? w.label : "",
+          usedPercent
+        };
+        if (typeof w.resetsAt === "string" && w.resetsAt.trim()) {
+          win.resetsAt = w.resetsAt.trim();
+        } else if (typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt)) {
+          const resetDate = new Date(w.resetsAt);
+          if (Number.isFinite(resetDate.getTime())) win.resetsAt = resetDate.toISOString();
+        }
+        if (typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0) {
+          win.windowDurationMins = w.windowDurationMins;
+        }
+        const windowCheckedAt = toStamp(w.checkedAt);
+        if (windowCheckedAt !== void 0) win.checkedAt = windowCheckedAt;
+        windows.push(win);
+      }
+      if (!windows.length) continue;
+      const instanceId = pickString(snap?.instanceId, snap?.providerInstanceId, raw.instanceId, raw.providerInstanceId);
+      const driver = pickString(snap?.driver, snap?.driverKind, raw.driver, raw.driverKind);
+      if (!instanceId || !driver || instanceId.length > 128 || driver.length > 128) continue;
+      const usageLimits = { windows };
+      const limitsCheckedAt = toStamp(limits.checkedAt);
+      if (limitsCheckedAt !== void 0) usageLimits.checkedAt = limitsCheckedAt;
+      const provider = { instanceId, driver, usageLimits };
+      const displayName = pickString(snap?.displayName, raw.displayName);
+      if (displayName) provider.displayName = displayName;
+      const providerCheckedAt = toStamp(raw.checkedAt) ?? toStamp(snap?.checkedAt) ?? limitsCheckedAt;
+      if (providerCheckedAt !== void 0) provider.checkedAt = providerCheckedAt;
+      result.push(provider);
+    }
+    providerCatalogCache.set(rawArr, { refs, result });
+    return result;
+  }
   function readLiveT3State() {
     let usage = null;
     let contextWindow = null;
@@ -6724,22 +6812,65 @@
       if (entry?.return && !entry.stateNode?.current) {
         return { usage, contextWindow, selectedModel, selectedProvider, environmentId };
       }
-      const stack = [entry?.stateNode?.current || entry?.current || entry];
+      const rootFiber = entry?.stateNode?.current || entry?.current || entry;
+      const stack = [
+        { fiber: rootFiber, underOwner: false, inheritedEnv: "" }
+      ];
+      const catalogByEnv = new Map();
+      const catalogRankByEnv = new Map();
+      const catalogState = {
+        owner: null,
+        ownerRank: Number.POSITIVE_INFINITY
+      };
+      const recordCatalog = (raw2, rank, envKey) => {
+        const catalog = sanitizeProviderCatalog(raw2);
+        if (!catalog.length) return false;
+        if (envKey !== null) {
+          const prevRank = catalogRankByEnv.get(envKey);
+          if (prevRank === void 0 || rank < prevRank) {
+            catalogByEnv.set(envKey, catalog);
+            catalogRankByEnv.set(envKey, rank);
+          }
+        } else if (!catalogState.owner || rank < catalogState.ownerRank) {
+          catalogState.owner = catalog;
+          catalogState.ownerRank = rank;
+        }
+        return true;
+      };
+      const collectCatalog = (fiberNode, props, envKey) => {
+        if (Array.isArray(props.providers) && recordCatalog(props.providers, 0, envKey)) return;
+        if (Array.isArray(props.instanceEntries) && recordCatalog(props.instanceEntries, 1, envKey)) return;
+        if (Array.isArray(props.providerEntries) && recordCatalog(props.providerEntries, 2, envKey)) return;
+        if (envKey === null) return;
+        if (typeof props.providerInstanceId !== "string" || !Array.isArray(props.sources)) return;
+        let hook = fiberNode.memoizedState;
+        const seenHooks = new Set();
+        for (let i = 0; i < 24 && hook && typeof hook === "object" && !seenHooks.has(hook); i++) {
+          seenHooks.add(hook);
+          if (Array.isArray(hook.memoizedState) && recordCatalog(hook.memoizedState, 3, envKey)) return;
+          hook = hook.next;
+        }
+      };
       const seen = new Set();
       while (stack.length && seen.size < 2e4) {
-        const f = stack.pop();
+        const frame = stack.pop();
+        if (!frame) break;
+        const f = frame.fiber;
         if (!f || seen.has(f)) continue;
         seen.add(f);
         const p = f.memoizedProps;
-        if (f.sibling) stack.push(f.sibling);
+        if (f.sibling) stack.push({ fiber: f.sibling, underOwner: frame.underOwner, inheritedEnv: frame.inheritedEnv });
         if (p?.popout?.threadRef || p?.["data-side-chat-pane"] != null) continue;
+        let nextUnderOwner = frame.underOwner;
+        let nextInheritedEnv = frame.inheritedEnv;
         if (p) {
           const scopeMatches = threadId ? p.isServerThread === true && p.threadId === threadId : draftId ? p.draftId === draftId : explicitDraft || isLauncher ? p.isServerThread === false : !isDraft;
           const pAnchor = p.anchor;
           const ownerMatches = (!routeEnv || p.environmentId === routeEnv) && scopeMatches && (!header || !pAnchor || pAnchor.current === header);
           const foreignScope = routeEnv && p.environmentId && p.environmentId !== routeEnv || p.threadId && (threadId || p.embedded) && p.threadId !== threadId || draftId && p.draftId && p.draftId !== draftId;
           if ((p.embedded || typeof p.isServerThread === "boolean") && foreignScope) continue;
-          if (!usage && ownerMatches && typeof p.isServerThread === "boolean") {
+          const isOwnerNode = Boolean(ownerMatches && typeof p.isServerThread === "boolean");
+          if (!usage && isOwnerNode) {
             environmentId = routeEnv || (typeof p.environmentId === "string" ? p.environmentId : "");
             needsOwner = false;
           }
@@ -6760,14 +6891,33 @@
             selectedModel = pModelSel.model;
             selectedProvider = (typeof pModelSel.instanceId === "string" ? pModelSel.instanceId : typeof pModelSel.provider === "string" ? pModelSel.provider : null) || selectedProvider;
           }
+          const propEnv = typeof p.environmentId === "string" && p.environmentId.trim() ? p.environmentId : "";
+          const inOwner = frame.underOwner || isOwnerNode;
+          const activeEnv = routeEnv || environmentId || "";
+          if (propEnv) {
+            if (!routeEnv || propEnv === routeEnv) collectCatalog(f, p, propEnv);
+          } else if (inOwner && (!frame.inheritedEnv || !activeEnv || frame.inheritedEnv === activeEnv)) {
+            collectCatalog(f, p, null);
+          }
+          nextUnderOwner = inOwner;
+          nextInheritedEnv = propEnv || frame.inheritedEnv;
         }
-        if (usage && selectedModel && (contextWindow || usage.contextWindow)) break;
-        if (f.child) stack.push(f.child);
+        const hasInlineProviders = Array.isArray(usage?.providers) && usage.providers.length > 0;
+        const resolvedEnv = environmentId || routeEnv || "";
+        const hasMatchingCatalog = Boolean(resolvedEnv && catalogByEnv.has(resolvedEnv)) || Boolean(catalogState.owner);
+        if (usage && selectedModel && (contextWindow || usage.contextWindow) && (hasInlineProviders || hasMatchingCatalog)) break;
+        if (f.child) stack.push({ fiber: f.child, underOwner: nextUnderOwner, inheritedEnv: nextInheritedEnv });
       }
       if (needsOwner) {
         selectedModel = null;
         selectedProvider = null;
         contextWindow = null;
+      } else if (!(Array.isArray(usage?.providers) && usage.providers.length > 0)) {
+        const resolvedEnv = environmentId || routeEnv || "";
+        const catalog = resolvedEnv ? catalogByEnv.get(resolvedEnv) || catalogState.owner : catalogState.owner;
+        if (catalog && catalog.length) {
+          usage = usage ? { ...usage, providers: catalog } : { providers: catalog };
+        }
       }
       if (environmentId === null && draftId && typeof getRouteHint === "function") {
         const promotedEnv = /^\/_t3_env_\/([^/]+)\/[^/]+$/.exec(getRouteHint())?.[1];

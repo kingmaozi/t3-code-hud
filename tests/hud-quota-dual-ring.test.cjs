@@ -1071,3 +1071,192 @@ test("B3 unknown local environment cannot scan remote Fiber threads", () => {
   assert.deepEqual(fiber(remote), []);
   assert.deepEqual(fiber({ ...remote, environmentId: "local" }), ["muse"]);
 });
+
+// ---------- T3 Code 0.1.17: Fiber provider catalog restoration feeds header quota rings ----------
+
+function catalogProviders017() {
+  return [
+    {
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      auth: { email: "private@example.com", workspaceId: "workspace-secret" },
+      models: [{ id: "gpt-5-codex" }],
+      usageLimits: {
+        checkedAt: "2026-12-19T00:00:00.000Z",
+        windows: [
+          { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 21, resetsAt: "3d" },
+        ],
+      },
+    },
+    {
+      instanceId: "antigravity",
+      driver: "antigravity",
+      displayName: "AGY",
+      auth: { email: "agy@example.com" },
+      usageLimits: {
+        windows: [
+          { id: "3p-5h", kind: "fiveHour", label: "Claude & GPT · 5-hour", windowDurationMins: 300, usedPercent: 49, resetsAt: "2h" },
+          { id: "gem-5h", kind: "fiveHour", label: "Gemini · 5-hour", windowDurationMins: 300, usedPercent: 19, resetsAt: "57m" },
+          { id: "3p-wk", kind: "weekly", label: "Claude & GPT · Weekly", windowDurationMins: 10080, usedPercent: 53, resetsAt: "4.1d" },
+          { id: "gem-wk", kind: "weekly", label: "Gemini · Weekly", windowDurationMins: 10080, usedPercent: 5, resetsAt: "6.8d" },
+        ],
+      },
+    },
+  ];
+}
+
+function catalogFixtureTree(env, tid, providers, usage) {
+  const owner = {
+    memoizedProps: {
+      environmentId: env,
+      threadId: tid,
+      isServerThread: true,
+      selectedModel: "gpt-5-codex",
+      selectedProvider: "codex",
+      usage,
+    },
+  };
+  const catalogNode = { memoizedProps: { environmentId: env, providers } };
+  catalogNode.sibling = owner;
+  return { child: catalogNode };
+}
+
+function catalogHarness({ env, tid, rootFiber, externalQuotaProviders = [] }) {
+  const route = "/" + encodeURIComponent(env) + "/" + encodeURIComponent(tid);
+  const ctx = vm.createContext({
+    window: { location: { pathname: route } },
+    document: { getElementById: () => ({ __reactContainer$fixture: { stateNode: { current: rootFiber } } }) },
+    getRouteHint: () => route,
+    formatResetShort: (v) => (v ? String(v) : ""),
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+    hudLocalQuotaEnvironmentId: env,
+    externalQuotaProviders,
+    agyManualState: { canProbe: true, cooldownUntil: null, latched: false, probing: false, lastError: null },
+    providerCatalogCache: new WeakMap(),
+  });
+  const fn = (name) => {
+    const match = source.match(new RegExp("  function " + name + "\\([^]*?\\n  \\}"));
+    assert.ok(match, `missing bundled function ${name}`);
+    return match[0];
+  };
+  vm.runInContext(
+    [
+      fn("getHudReactRoot"),
+      fn("extractEnvironmentIdFromRouteHint"),
+      fn("sanitizeProviderCatalog"),
+      fn("readLiveT3State"),
+      sliceBetween("  function toEpochMs(", "  // src/renderer/backend-rpc.ts"),
+      sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair("),
+      "this.readLive = readLiveT3State;",
+      "this.readProviders = readHudQuotaProviders;",
+      "this.compute = computeQuotaAndContext;",
+    ].join("\n"),
+    ctx
+  );
+  return ctx;
+}
+
+function frozenUsage017() {
+  return Object.freeze({
+    providerInstanceId: "codex",
+    model: "gpt-5-codex",
+    sources: Object.freeze([]),
+    contextWindow: Object.freeze({ usedTokens: 12000, maxTokens: 200000, updatedAt: "2026-12-19T00:00:00.000Z" }),
+  });
+}
+
+test("T3 0.1.17 Fiber catalog restores Codex and dual AGY rings and suppresses a 13-day-old manual AGY snapshot", () => {
+  const env = "remote:west";
+  const tid = "catalog-thread";
+  const staleAt = Date.now() - 13 * 24 * 60 * 60_000;
+  const staleManualAgy = [{
+    instanceId: "antigravity",
+    driver: "antigravity",
+    displayName: "AGY Stale Manual",
+    checkedAt: staleAt,
+    usageLimits: {
+      checkedAt: staleAt,
+      windows: [
+        { id: "3p-5h", kind: "fiveHour", label: "Claude & GPT · 5-hour", windowDurationMins: 300, usedPercent: 99, resetsAt: "59m" },
+        { id: "gem-5h", kind: "fiveHour", label: "Gemini · 5-hour", windowDurationMins: 300, usedPercent: 99, resetsAt: "59m" },
+        { id: "3p-wk", kind: "weekly", label: "Claude & GPT · Weekly", windowDurationMins: 10080, usedPercent: 99, resetsAt: "1d" },
+        { id: "gem-wk", kind: "weekly", label: "Gemini · Weekly", windowDurationMins: 10080, usedPercent: 99, resetsAt: "1d" },
+      ],
+    },
+  }];
+  const usage = frozenUsage017();
+  const rootFiber = catalogFixtureTree(env, tid, catalogProviders017(), usage);
+  const ctx = catalogHarness({ env, tid, rootFiber, externalQuotaProviders: staleManualAgy });
+
+  const live = ctx.readLive();
+  assert.equal(live.usage.providerInstanceId, "codex");
+  assert.equal(live.usage.providers.length, 2);
+  assert.equal(live.usage.providers.find((p) => p.instanceId === "antigravity").usageLimits.windows.length, 4);
+
+  const merged = JSON.parse(JSON.stringify(ctx.readProviders(live.usage, env, env, staleManualAgy, Date.now())));
+  assert.equal(merged.length, 2);
+  const mergedAgy = merged.find((p) => p.driver === "antigravity");
+  assert.ok(mergedAgy);
+  assert.equal(mergedAgy.displayName, "AGY");
+  assert.deepEqual(mergedAgy.usageLimits.windows.map((w) => w.usedPercent).sort((a, b) => a - b), [5, 19, 49, 53]);
+
+  const out = JSON.parse(JSON.stringify(ctx.compute({ ok: true, provider: "codex", tokens: {}, cache: {} })));
+  assert.equal(out.providerQuotas.length, 3, "Codex + AGY Gemini + AGY Claude rings");
+  const codex = out.providerQuotas.find((p) => p.instanceId === "codex");
+  const agyGem = out.providerQuotas.find((p) => p.instanceId === "antigravity:gemini");
+  const agyClaude = out.providerQuotas.find((p) => p.instanceId === "antigravity:claude");
+  assert.ok(codex && agyGem && agyClaude);
+  assert.equal(codex.weekly.remainingPct, 79);
+  assert.equal(agyGem.weekly.remainingPct, 95);
+  assert.equal(agyGem.fiveHour.remainingPct, 81);
+  assert.equal(agyClaude.weekly.remainingPct, 47);
+  assert.equal(agyClaude.fiveHour.remainingPct, 51);
+  assert.equal(agyClaude.logoKey, "antigravity-claude");
+  assert.equal(agyGem.manualProbeEligible, false);
+  assert.equal(agyClaude.manualProbeEligible, false);
+  assert.equal(out.providerQuotas.some((p) => p.instanceId === "antigravity:manual"), false);
+  assert.equal(JSON.stringify(out).includes("AGY Stale Manual"), false);
+});
+
+test("empty-window T3 0.1.17 catalog neither overrides usage nor drops a 30-minute native quota snapshot", () => {
+  const env = "remote:west";
+  const tid = "empty-catalog-thread";
+  const providers = catalogProviders017().map((provider) => ({
+    ...provider,
+    usageLimits: { ...provider.usageLimits, windows: [] },
+  }));
+  const usage = frozenUsage017();
+  const rootFiber = catalogFixtureTree(env, tid, providers, usage);
+  const ctx = catalogHarness({ env, tid, rootFiber });
+
+  const live = ctx.readLive();
+  assert.equal(live.usage, usage, "empty-window catalog must not shallow-copy/override usage");
+  assert.equal("providers" in live.usage, false);
+
+  const nativeUsage = {
+    sources: [],
+    providers: [{
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      usageLimits: {
+        checkedAt: "2026-12-19T00:00:00.000Z",
+        windows: [{ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 21, resetsAt: "3d" }],
+      },
+    }],
+  };
+  const t0 = Date.now();
+  const seeded = JSON.parse(JSON.stringify(ctx.readProviders(nativeUsage, env, env, [], t0)));
+  assert.equal(seeded.length, 1);
+  assert.equal(seeded[0].instanceId, "codex");
+
+  const withinTtl = JSON.parse(JSON.stringify(ctx.readProviders(live.usage, env, env, [], t0 + 10 * 60_000)));
+  assert.equal(withinTtl.length, 1, "30-minute native snapshot survives empty-window catalog");
+  assert.equal(withinTtl[0].instanceId, "codex");
+  assert.equal(withinTtl[0].usageLimits.windows[0].usedPercent, 21);
+
+  const afterTtl = JSON.parse(JSON.stringify(ctx.readProviders(live.usage, env, env, [], t0 + 31 * 60_000)));
+  assert.deepEqual(afterTtl, [], "snapshot expires after 30 minutes");
+});

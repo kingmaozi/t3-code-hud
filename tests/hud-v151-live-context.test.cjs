@@ -15,7 +15,7 @@ const functions = [
   const match = source.match(new RegExp("  function " + name + "\\([^]*?\\n  \\}"));
   assert.ok(match, name);
   return match[0];
-}).join("\n");
+}).join("\n") + "\n" + (source.match(/  function sanitizeProviderCatalog\([^]*?\n  \}/)?.[0] || "");
 
 const env = "remote:west";
 const tid = "legacy-thread";
@@ -29,6 +29,7 @@ function renderer(current = {}, pathname = route) {
     window: { location: { pathname } },
     document: { getElementById: () => ({ __reactContainer$fixture: entry }) },
     getRouteHint: () => pathname,
+    providerCatalogCache: new WeakMap(),
   });
   vm.runInContext(functions, ctx);
   ctx.price = projection => ctx.buildLocalProjectionFallback(ctx.buildProjectionPayload(projection, env));
@@ -294,4 +295,268 @@ test("refreshStats fills missing and shell-only Connect projections, rejecting f
       }
     }
   }
+});
+
+// ---------- T3 Code 0.1.17: provider catalog moved out of usage into Fiber providersValueAtom(environmentId) ----------
+
+const catalogRoute = "/" + encodeURIComponent(env) + "/" + tid;
+
+function rawProviderCatalog() {
+  return [
+    {
+      instanceId: "codex",
+      driver: "codex",
+      displayName: "Codex",
+      auth: { email: "private@example.com", workspaceId: "workspace-secret", token: "secret-token" },
+      models: [{ id: "gpt-5-codex" }],
+      skills: [{ name: "secret-skill" }],
+      slashCommands: [{ name: "/secret-command" }],
+      checkedAt: "2026-12-19T00:00:00.000Z",
+      usageLimits: {
+        checkedAt: "2026-12-19T00:00:00.000Z",
+        windows: [
+          { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 21, resetsAt: "3d", checkedAt: "2026-12-19T00:00:00.000Z" },
+        ],
+      },
+    },
+    {
+      instanceId: "antigravity",
+      driver: "antigravity",
+      displayName: "AGY",
+      auth: { email: "agy@example.com", workspaceId: "agy-workspace" },
+      usageLimits: {
+        windows: [
+          { id: "3p-5h", kind: "fiveHour", label: "Claude & GPT · 5-hour", windowDurationMins: 300, usedPercent: 49, resetsAt: "2h" },
+          { id: "gem-5h", kind: "fiveHour", label: "Gemini · 5-hour", windowDurationMins: 300, usedPercent: 19, resetsAt: "57m" },
+          { id: "3p-wk", kind: "weekly", label: "Claude & GPT · Weekly", windowDurationMins: 10080, usedPercent: 53, resetsAt: "4.1d" },
+          { id: "gem-wk", kind: "weekly", label: "Gemini · Weekly", windowDurationMins: 10080, usedPercent: 5, resetsAt: "6.8d" },
+        ],
+      },
+    },
+  ];
+}
+
+function usage017() {
+  return Object.freeze({
+    providerInstanceId: "codex",
+    model: "gpt-5-codex",
+    sources: Object.freeze([]),
+    contextWindow: Object.freeze({ usedTokens: 12000, maxTokens: 200000, updatedAt: "2026-12-19T00:00:00.000Z" }),
+  });
+}
+
+function owner017(usage = usage017(), { environmentId = env, threadId = tid, label = "main" } = {}) {
+  return {
+    memoizedProps: {
+      environmentId,
+      threadId,
+      gitCwd: "/" + label,
+      isServerThread: true,
+      selectedModel: "gpt-5-codex",
+      selectedProvider: "codex",
+      usage,
+    },
+  };
+}
+
+function chainSiblings(...nodes) {
+  for (let i = 0; i < nodes.length - 1; i++) nodes[i].sibling = nodes[i + 1];
+  return nodes[0];
+}
+
+function assertSanitizedCatalog(providers, label) {
+  const list = Array.from(providers || []);
+  assert.equal(list.length, 2, `${label}: codex + antigravity restored`);
+  const byId = Object.fromEntries(list.map((p) => [p.instanceId, p]));
+  assert.deepEqual(Object.keys(byId).sort(), ["antigravity", "codex"], label);
+  assert.equal(byId.codex.driver, "codex", label);
+  assert.equal(byId.codex.usageLimits.windows.length, 1, label);
+  assert.equal(byId.codex.usageLimits.windows[0].usedPercent, 21, label);
+  assert.equal(byId.antigravity.driver, "antigravity", label);
+  assert.equal(byId.antigravity.usageLimits.windows.length, 4, label);
+  const allowedProvider = new Set(["instanceId", "driver", "displayName", "checkedAt", "usageLimits"]);
+  const allowedLimits = new Set(["checkedAt", "windows"]);
+  const allowedWindow = new Set(["id", "kind", "label", "usedPercent", "resetsAt", "windowDurationMins", "checkedAt"]);
+  for (const provider of list) {
+    for (const key of Object.keys(provider)) {
+      assert.ok(allowedProvider.has(key), `${label}: unexpected provider key ${key}`);
+    }
+    for (const key of Object.keys(provider.usageLimits)) {
+      assert.ok(allowedLimits.has(key), `${label}: unexpected usageLimits key ${key}`);
+    }
+    for (const win of Array.from(provider.usageLimits.windows)) {
+      for (const key of Object.keys(win)) {
+        assert.ok(allowedWindow.has(key), `${label}: unexpected window key ${key}`);
+      }
+    }
+  }
+  const serialized = JSON.stringify(list);
+  assert.doesNotMatch(serialized, /private@example\.com|workspace-secret|secret-token|agy@example\.com|secret-skill|secret-command|nested-secret/);
+  assert.doesNotMatch(serialized, /"auth"|"models"|"skills"|"slashCommands"/);
+}
+
+test("T3 0.1.17 restores the sanitized provider catalog from same-env providers, instanceEntries, owner providerEntries and usage hooks", () => {
+  const modes = ["providers", "instanceEntries", "ownerProviderEntries", "usageHooks"];
+  for (const mode of modes) {
+    const raw = rawProviderCatalog();
+    if (mode === "providers" || mode === "usageHooks") {
+      raw.push(
+        { instanceId: "empty", driver: "empty", auth: { email: "drop@example.com" }, usageLimits: { windows: [] } },
+        { instanceId: "invalid", driver: "invalid", usageLimits: { windows: [{ id: "x", kind: "weekly", label: "X", usedPercent: 101 }] } },
+      );
+    }
+    const pUsage = usage017();
+    const owner = owner017(pUsage);
+    let root;
+    if (mode === "providers") {
+      const catalogNode = { memoizedProps: { environmentId: env, providers: raw } };
+      root = { child: chainSiblings(catalogNode, owner) };
+    } else if (mode === "instanceEntries") {
+      const wrapped = raw.map((snapshot, index) => ({
+        instanceId: snapshot.instanceId,
+        driverKind: snapshot.driver,
+        displayName: snapshot.displayName,
+        snapshot: index === 0
+          ? { auth: { email: "nested-secret@example.com" }, usageLimits: snapshot.usageLimits }
+          : snapshot,
+      }));
+      const catalogNode = { memoizedProps: { environmentId: env, instanceEntries: wrapped } };
+      root = { child: chainSiblings(catalogNode, owner) };
+    } else if (mode === "ownerProviderEntries") {
+      const wrapped = raw.map((snapshot, index) => ({
+        instanceId: snapshot.instanceId,
+        driverKind: snapshot.driver,
+        displayName: snapshot.displayName,
+        snapshot: index === 0 ? { usageLimits: snapshot.usageLimits } : snapshot,
+      }));
+      owner.child = { memoizedProps: { providerEntries: wrapped } };
+      root = owner;
+    } else {
+      const mfNode = {
+        memoizedProps: { environmentId: env, providerInstanceId: "codex", model: "gpt-5-codex", sources: [], cwd: "/tmp" },
+        memoizedState: {
+          memoizedState: "hook-0",
+          next: {
+            memoizedState: { unrelated: true },
+            next: { memoizedState: raw, next: { memoizedState: raw, next: null } },
+          },
+        },
+      };
+      root = { child: chainSiblings(mfNode, owner) };
+    }
+    const live = renderer(root, catalogRoute).readLiveT3State();
+    assert.ok(live.usage, `${mode}: usage present`);
+    assert.notEqual(live.usage, pUsage, `${mode}: usage is shallow-copied, never mutated in place`);
+    assert.equal(live.usage.providerInstanceId, "codex", mode);
+    assert.equal(live.usage.model, "gpt-5-codex", mode);
+    assert.deepEqual(Array.from(live.usage.sources), [], mode);
+    assert.equal(pUsage.providers, undefined, `${mode}: frozen React usage object untouched`);
+    assert.equal(live.usage.contextWindow.usedTokens, 12000, mode);
+    assertSanitizedCatalog(live.usage.providers, mode);
+    if (mode === "instanceEntries" || mode === "ownerProviderEntries") {
+      const wrappedProviders = Array.from(live.usage.providers);
+      assert.equal(wrappedProviders.find((p) => p.instanceId === "codex").driver, "codex", `${mode}: outer driverKind fallback`);
+      assert.equal(wrappedProviders.find((p) => p.instanceId === "antigravity").displayName, "AGY", `${mode}: snapshot displayName`);
+    }
+  }
+});
+
+test("T3 0.1.17 provider catalog keeps referential stability until providers or usageLimits changes", () => {
+  const raw = rawProviderCatalog();
+  const catalogNode = { memoizedProps: { environmentId: env, providers: raw } };
+  const owner = owner017();
+  const ctx = renderer({ child: chainSiblings(catalogNode, owner) }, catalogRoute);
+  const first = ctx.readLiveT3State();
+  const second = ctx.readLiveT3State();
+  assert.ok(first.usage?.providers, "catalog attached");
+  assert.equal(first.usage.providers, second.usage.providers, "identical catalog array reference across ticks");
+
+  const baseProviders = first.usage.providers;
+  raw[0].usageLimits = {
+    ...raw[0].usageLimits,
+    windows: [{ ...raw[0].usageLimits.windows[0], usedPercent: 30 }],
+  };
+  const third = ctx.readLiveT3State();
+  assert.notEqual(third.usage.providers, baseProviders, "updated usageLimits reference yields a new providers array");
+  assert.equal(third.usage.providers.find((p) => p.instanceId === "codex").usageLimits.windows[0].usedPercent, 30);
+
+  const updatedRef = third.usage.providers;
+  catalogNode.memoizedProps.providers = raw.map((provider) => ({ ...provider }));
+  const fourth = ctx.readLiveT3State();
+  assert.notEqual(fourth.usage.providers, updatedRef, "replaced providers array yields a new providers array");
+  assert.equal(fourth.usage.providers.find((p) => p.instanceId === "codex").usageLimits.windows[0].usedPercent, 30);
+});
+
+test("legacy non-empty usage.providers is never overwritten by a Fiber provider catalog", () => {
+  const inlineProviders = [{
+    instanceId: "codex",
+    driver: "codex",
+    usageLimits: { windows: [{ id: "weekly", kind: "weekly", label: "Weekly", usedPercent: 60 }] },
+  }];
+  const legacyUsage = Object.freeze({ providers: inlineProviders, providerInstanceId: "codex", model: "gpt-5-codex", sources: [] });
+  const owner = owner017(legacyUsage);
+  const catalogNode = { memoizedProps: { environmentId: env, providers: rawProviderCatalog() } };
+  const live = renderer({ child: chainSiblings(catalogNode, owner) }, catalogRoute).readLiveT3State();
+  assert.equal(live.usage, legacyUsage);
+  assert.equal(live.usage.providers, inlineProviders);
+  assert.equal(live.usage.providers.length, 1);
+  assert.equal(live.usage.providers[0].usageLimits.windows[0].usedPercent, 60);
+});
+
+test("T3 0.1.17 catalog rejects foreign-env nodes, providerEntriesByEnvironment, popouts, side panes and non-MF hooks", () => {
+  const catalog = rawProviderCatalog();
+  const pUsage = usage017();
+  const owner = owner017(pUsage);
+  const foreignProviders = { memoizedProps: { environmentId: "other-env", providers: catalog } };
+  const foreignEntries = {
+    memoizedProps: {
+      environmentId: "other-env",
+      instanceEntries: catalog.map((snapshot) => ({ instanceId: snapshot.instanceId, driverKind: snapshot.driver, snapshot })),
+    },
+  };
+  const sidebarMap = { memoizedProps: { providerEntriesByEnvironment: { [env]: catalog, "other-env": catalog } } };
+  const hookWithoutMfProps = {
+    memoizedProps: { environmentId: env, providerInstanceId: "codex" },
+    memoizedState: { memoizedState: catalog },
+  };
+  const popout = {
+    memoizedProps: { popout: { threadRef: { environmentId: env, threadId: tid } }, environmentId: env, providers: catalog },
+    child: { memoizedProps: { environmentId: env, providers: catalog } },
+  };
+  const sidePane = {
+    memoizedProps: { "data-side-chat-pane": "side", environmentId: env, providers: catalog },
+    child: { memoizedProps: { environmentId: env, providers: catalog } },
+  };
+  const root = { child: chainSiblings(foreignProviders, foreignEntries, sidebarMap, hookWithoutMfProps, popout, sidePane, owner) };
+  const live = renderer(root, catalogRoute).readLiveT3State();
+  assert.equal(live.usage, pUsage, "no rejected source overrides usage");
+  assert.equal(live.usage.providers, undefined);
+});
+
+test("T3 0.1.17 catalog stays fail-closed when the route owner is missing or conflicts", () => {
+  for (const mode of ["missing", "foreignEnv", "foreignThread"]) {
+    const catalogNode = { memoizedProps: { environmentId: env, providers: rawProviderCatalog() } };
+    let wrongOwner = null;
+    if (mode === "foreignEnv") wrongOwner = owner017(usage017(), { environmentId: "other-env" });
+    if (mode === "foreignThread") wrongOwner = owner017(usage017(), { threadId: "other-thread" });
+    const root = wrongOwner ? { child: chainSiblings(catalogNode, wrongOwner) } : { child: catalogNode };
+    const live = renderer(root, catalogRoute).readLiveT3State();
+    assert.equal(live.usage, null, mode);
+    assert.equal(live.selectedModel, null, mode);
+    assert.equal(live.contextWindow, null, mode);
+  }
+});
+
+test("T3 0.1.17 providers with only empty windows never attach an empty catalog override", () => {
+  const emptyCatalog = rawProviderCatalog().map((provider) => ({
+    ...provider,
+    usageLimits: { ...provider.usageLimits, windows: [] },
+  }));
+  const pUsage = usage017();
+  const owner = owner017(pUsage);
+  const catalogNode = { memoizedProps: { environmentId: env, providers: emptyCatalog } };
+  const live = renderer({ child: chainSiblings(catalogNode, owner) }, catalogRoute).readLiveT3State();
+  assert.equal(live.usage, pUsage);
+  assert.equal("providers" in live.usage, false);
+  assert.equal(live.usage.providers, undefined);
 });
