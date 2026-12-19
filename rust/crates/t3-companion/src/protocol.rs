@@ -589,6 +589,11 @@ impl<'a> Analysis<'a> {
         } else {
             prompts_v3::tab_prediction_rule(data["strategy"]["preferences"]["tabLength"].as_str())
         };
+        let supervision_tab_rule = if purpose == Purpose::Supervision {
+            prompts_v3::SUPERVISION_TAB_REQUIRED_RULE
+        } else {
+            ""
+        };
         let grill_step = data["grillState"]["step"].as_str().unwrap_or("idle");
         let grill_locked = matches!(grill_step, "review" | "approved" | "package_ready");
         let grill_rule = if purpose == Purpose::Manual
@@ -602,8 +607,8 @@ impl<'a> Analysis<'a> {
             ""
         };
         Ok(format!(
-            "{policy}{CTO_SPEAK_RULE}{anti_bloat}{mode_rule}{symptoms_rule}{armory_rule}{tab_rule}{grill_rule}text 是面向老板的正文。只读核查，可通过 NeedRead 核实代码、diff 和文件。严守禁止项，绝不猜测、改写或展开占位符。只输出一个 JSON。schema_version 必须为 3。suggested_reply 仅供人工采纳，40～160 字。{DRAFT_FORMAT}
-mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗漏、跑偏、未实测项和职责膨胀；不凭行数下结论。完结无需继续督促时返回 complete、ready_to_close。输入非空时结合 liveActivity、liveStreamingPreview 和现场证据回答进度，讨论范围、权限、异常和验收。strategy.mode 为 active 时主动讨论未定边界，stable 时只提示关键问题。
+            "{policy}{CTO_SPEAK_RULE}{anti_bloat}{mode_rule}{symptoms_rule}{armory_rule}{tab_rule}{supervision_tab_rule}{grill_rule}text 是面向老板的正文。只读核查，可通过 NeedRead 核实代码、diff 和文件。严守禁止项，绝不猜测、改写或展开占位符。只输出一个 JSON。schema_version 必须为 3。suggested_reply 仅供人工采纳，40～160 字。{DRAFT_FORMAT}
+mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗漏、跑偏、未实测项和职责膨胀；不凭行数下结论。完结无需继续督促时返回 complete、ready_to_close，只要不是 waiting_user、非 insufficient_evidence（证据充足）且非执行核验模式，仍必须输出一条有上下文依据的 40～160 字大白话 suggested_reply，严禁偷懒留 null（insufficient_evidence 保持 suggested_reply 为 null）。输入非空时结合 liveActivity、liveStreamingPreview 和现场证据回答进度，讨论范围、权限、异常和验收。strategy.mode 为 active 时主动讨论未定边界，stable 时只提示关键问题。
 优先 Final。证据不足最多三轮 NeedRead，每轮 1 至 4 项，只填请求，其余字段留空，绝不携带草稿、状态或执行意图。第四跳只返回 Final。Final 必须含 verdict、非空 text、requests=[]。人工建议模式下 missing_items 或 rewrite_prompt 给出 suggested_reply。翻译问题用简明中文，改写保留所有约束。ask 结合真实聊天和工作区回答，predict_next 给出下一步建议。execution_intent 仅用于执行核验，不得与建议或状态同出，禁止自由文本执行。working_delta 仅记录变化，缺项用 null，不能修改 lockedConstraints。refs 只能为证据中出现的消息或摘要 ID，不能引用流式预览、路径或提交号。用 query 搜索，id 回读，path 从 diff 选取，仅本机可只读项目相对路径。\nSchema={}\n硬禁止区与L1={}\n证据={}",
             schema(),
             json!(self.clean(&ledger)?),

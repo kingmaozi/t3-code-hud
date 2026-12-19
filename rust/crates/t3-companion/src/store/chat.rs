@@ -244,6 +244,7 @@ impl Store {
         let mut s = Session::read(&tx, scope)?;
         s.generation += 1;
         s.save(&tx, scope)?;
+        v3::clear_tab_suggestion_tx(&tx, scope)?;
         tx.commit()?;
         Ok(count as usize)
     }

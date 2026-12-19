@@ -136,6 +136,18 @@ impl Service {
         .prepare_with_intent(mode, text, purpose, intent);
         let mut run = match prepared {
             Err(Error::ConstraintOverflow) => {
+                if purpose == Purpose::Supervision || mode == AnalyzeMode::PredictNext {
+                    let mut active = lock(&queue.active)?;
+                    if cancel.load(Ordering::Acquire)
+                        || !active
+                            .as_ref()
+                            .is_some_and(|(t, _)| std::ptr::eq(t.as_ref(), cancel))
+                    {
+                        return Err(Error::Unavailable);
+                    }
+                    db.clear_tab_suggestion_checked(scope, &session, strategy_revision)?;
+                    *active = None;
+                }
                 let normalized_grill = grill::normalize_value(&session.grill)
                     .unwrap_or_else(|_| grill::default_state_value());
                 return Ok(json!({
@@ -240,6 +252,34 @@ impl Service {
                     }
                 }
             }
+            session.tab_suggestion_write =
+                if purpose == Purpose::Supervision || (!auto && mode == AnalyzeMode::PredictNext) {
+                    let verdict = result["verdict"].as_str();
+                    let suggested = result["suggested_reply"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if sequence > 0
+                        && verdict != Some("waiting_user")
+                        && verdict != Some("insufficient_evidence")
+                        && let Some(raw_suggested) = suggested
+                    {
+                        match db.session(scope)?.clean(raw_suggested) {
+                            Ok(cleaned) if !cleaned.trim().is_empty() => {
+                                store::v3::TabSuggestionWrite::Set {
+                                    sequence,
+                                    text: cleaned,
+                                }
+                            }
+                            Ok(_) | Err(Error::Blocked) => store::v3::TabSuggestionWrite::Clear,
+                            Err(e) => return Err(e),
+                        }
+                    } else {
+                        store::v3::TabSuggestionWrite::Clear
+                    }
+                } else {
+                    store::v3::TabSuggestionWrite::Keep
+                };
             db.commit_analysis(
                 scope,
                 &mut session,

@@ -123,6 +123,13 @@ suggested_reply 必须综合项目战略卡、当前会话工作态与主会话�
     }
 }
 
+/// Mandatory non-null Tab suggestion rule for automatic end-of-turn supervision (`Purpose::Supervision`).
+pub const SUPERVISION_TAB_REQUIRED_RULE: &str = "【轮末自动巡检 Tab 预测强产出约束】\
+仅当 verdict 不为 waiting_user 且不为 insufficient_evidence（证据充足）时，即便 verdict 为 complete 或 decision_kind 为 ready_to_close，\
+也必须结合项目战略卡、当前会话工作态与主会话刚完成的结果，\
+输出一条有上下文依据的 40–160 字中文大白话 suggested_reply（预测老板下一步最可能下达的具体指令），严禁偷懒留 null；\
+若 verdict 为 insufficient_evidence，仍必须保持 suggested_reply 为 null。";
+
 /// Boss `#1` requirement deep grilling & vocabulary elevation rule.
 pub const GRILL_ME_PROMPT_RULE: &str = "【需求互搏与词汇升维规范】\
 智能分流：遇到 /btw 或明确的随手快问时，直接给出简洁答复，保持 grill 为 null 或返回 grill.action=\"direct_fast_answer\"（旁路快问保持 grill 为 null 或 direct_fast_answer 均不会破坏已进行中的拍板状态或已拍板交付包）；遇到明确 /grill 或存在关键歧义的新需求时，按状态机推进 grill。\

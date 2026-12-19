@@ -170,6 +170,10 @@ impl Store {
     ) -> Result<Self> {
         SessionVault::new(config.clone())?;
         v3::migrate(&mut db, path, existing, &config)?;
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_companion_messages_scope_created \
+             ON companion_messages(scope_key, deleted, streaming_state, created_at_ms);",
+        )?;
         Ok(Self {
             db,
             config,

@@ -1643,3 +1643,813 @@ fn r3_batch_prefers_explicit_companion_auto_over_earlier_human() -> Result<()> {
     call_ok(&f.service, "companion:session:apply", &lock_human);
     Ok(())
 }
+
+#[test]
+fn opt_a1_thread_state_returns_redacted_working_state_and_locked_constraints() -> Result<()> {
+    let f = Fixture::new("opt-a1-l2-memory")?;
+    let fake_key = ["sk", "-", "proj-", "9988776655443322"].concat();
+    let fake_email = ["owner", "@", "acme.example"].concat();
+    let fake_pass = ["SuperSecret", "Pass42"].concat();
+    let fake_pem = ["-----BEGIN ", "PRIVATE KEY-----"].concat();
+
+    f.init_projection(
+        1,
+        &[(
+            "m-boss-1",
+            "user",
+            &format!("严格禁止改接口，联系 {fake_email} 令牌 {fake_key}"),
+            1000,
+        )],
+    )?;
+    let p = f.local_params();
+    let st0 = call_ok(&f.service, "companion:thread:state", &p);
+
+    // Lock the human constraint.
+    let mut lock_req = p.clone();
+    lock_req["op"] = json!("addLockedConstraint");
+    lock_req["baseRevision"] = st0["sessionRevision"].clone();
+    lock_req["messageId"] = json!("m-boss-1");
+    call_ok(&f.service, "companion:session:apply", &lock_req);
+
+    // Populate workingState via manual ask returning working_delta.
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "已同步工作态。",
+        "refs": ["m-boss-1"],
+        "working_delta": {
+            "goal": format!("守住契约并通知 {fake_email}"),
+            "decisions": format!("采用最小改动方案，绝不使用 {fake_key}"),
+            "constraints": format!("password={fake_pass}"),
+            "openQuestion": "是否需要补充边界测试？",
+            "nextStep": "先补复现单测再落地实现"
+        }
+    }));
+    let mut ask = p.clone();
+    ask["mode"] = json!("ask");
+    ask["text"] = json!("同步一下当前目标与约束");
+    ask["requestId"] = json!("opt-a1-ask-1");
+    call_ok(&f.service, "companion:analyze", &ask);
+
+    // Verify thread:state exposes workingState and lockedConstraints with secrets/PII redacted
+    // and technical fields (message_id / version / content_hash) untouched.
+    let st = call_ok(&f.service, "companion:thread:state", &p);
+    let working = st["workingState"]
+        .as_object()
+        .ok_or_else(|| Error::Invalid)?;
+    assert_eq!(working["openQuestion"], "是否需要补充边界测试？");
+    assert_eq!(working["nextStep"], "先补复现单测再落地实现");
+    let working_dump = st["workingState"].to_string();
+    for leaked in [&fake_key, &fake_email, &fake_pass] {
+        assert!(
+            !working_dump.contains(leaked.as_str()),
+            "workingState leaked secret/PII ({leaked}): {working_dump}"
+        );
+    }
+
+    let locked = st["lockedConstraints"]
+        .as_array()
+        .ok_or_else(|| Error::Invalid)?;
+    assert_eq!(locked.len(), 1, "expected 1 locked constraint: {st}");
+    assert_eq!(locked[0]["message_id"], "m-boss-1");
+    assert_eq!(locked[0]["version"], 1);
+    let orig_hash = locked[0]["content_hash"]
+        .as_str()
+        .ok_or(Error::Invalid)?
+        .to_owned();
+    assert_eq!(orig_hash.len(), 64);
+    let locked_text = locked[0]["text"].as_str().ok_or(Error::Invalid)?;
+    assert!(locked_text.contains("严格禁止改接口"));
+    assert!(!locked_text.contains(&fake_key));
+    assert!(!locked_text.contains(&fake_email));
+
+    // Also verify field-level redaction when raw secret/PII/PEM exists directly in SQLite
+    // (e.g. legacy row or after redaction rule update): technical fields stay untouched,
+    // secrets/PII are masked, and blocked PEM does not leak or crash thread:state.
+    let proj_key = t3_companion::brief::project_brief_key("proj-l2")?;
+    let db_path = f
+        .root
+        .join("companion")
+        .join(proj_key)
+        .join("companion.sqlite");
+    let raw_db = rusqlite::Connection::open(&db_path)?;
+    let raw_working = json!({
+        "goal": format!("直接落库 {fake_key} {fake_email}"),
+        "decisions": format!("含阻断密钥 {fake_pem}"),
+        "constraints": "不改公开字段",
+        "openQuestion": "",
+        "nextStep": "验收"
+    })
+    .to_string();
+    let raw_locked = json!([{
+        "message_id": "m-boss-1",
+        "version": 1,
+        "content_hash": orig_hash,
+        "text": format!("锁定原话 {fake_key} {fake_email}")
+    }])
+    .to_string();
+    raw_db.execute(
+        "UPDATE companion_session SET working_state_json=?1, locked_constraints_json=?2",
+        rusqlite::params![raw_working, raw_locked],
+    )?;
+    drop(raw_db);
+
+    let reopened = Service::with_advisor(&f.root, f.runner.clone(), f.advisor.clone())?;
+    let st_reopened = call_ok(&reopened, "companion:thread:state", &p);
+    let dump2 = json!({
+        "w": &st_reopened["workingState"],
+        "l": &st_reopened["lockedConstraints"]
+    })
+    .to_string();
+    for leaked in [&fake_key, &fake_email, &fake_pem] {
+        assert!(
+            !dump2.contains(leaked.as_str()),
+            "reopened thread:state leaked raw secret/PII ({leaked}): {dump2}"
+        );
+    }
+    assert_eq!(
+        st_reopened["lockedConstraints"][0]["message_id"],
+        "m-boss-1"
+    );
+    assert_eq!(st_reopened["lockedConstraints"][0]["version"], 1);
+    assert_eq!(
+        st_reopened["lockedConstraints"][0]["content_hash"],
+        orig_hash
+    );
+    Ok(())
+}
+
+#[test]
+fn opt_a2_tab_suggestion_persists_for_same_sequence_and_expires_on_advance_or_dismiss() -> Result<()>
+{
+    let f = Fixture::new("opt-a2-tab-persist")?;
+    f.init_projection(1, &[("m1", "user", "帮我把支付回调的幂等校验补齐", 1000)])?;
+    let p = f.local_params();
+
+    // Start supervision in L1 (l2AutoSendExperimental remains false => Purpose::Supervision).
+    call_ok(&f.service, "companion:supervise:start", &p);
+    call_ok(&f.service, "companion:thread:state", &p);
+
+    let suggestion_seq1 = "既然支付回调幂等校验已经落地，请补充一轮重复回调与并发重入的回归测试，确认不会重复入账后再给出四行白话验收结果。";
+    assert!(suggestion_seq1.chars().count() >= 40);
+
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "decision_kind": "ready_to_close",
+        "text": "主会话已完成当前改动，建议顺手确认幂等重入回归。",
+        "suggested_reply": suggestion_seq1,
+        "refs": ["m1"]
+    }));
+
+    let mut auto_req = p.clone();
+    auto_req["automatic"] = json!(true);
+    auto_req["mode"] = json!("director");
+    auto_req["text"] = json!("");
+    call_ok(&f.service, "companion:analyze", &auto_req);
+
+    // Verify supervision prompt includes the mandatory Tab prediction rule even on complete/ready_to_close.
+    {
+        let calls = f.runner.calls.lock().map_err(|_| Error::Unavailable)?;
+        let last_prompt = calls.last().ok_or(Error::Invalid)?;
+        assert!(
+            last_prompt.contains("waiting_user") && last_prompt.contains("ready_to_close"),
+            "supervision prompt must enforce non-null suggested_reply even on complete/ready_to_close"
+        );
+    }
+
+    // Immediate state must return tabSuggestion for seq=1 and keep observations empty.
+    let st1 = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st1["tabSuggestion"],
+        json!({"sequence": 1, "text": suggestion_seq1}),
+        "expected persisted tabSuggestion: {st1}"
+    );
+    assert_eq!(st1["observations"].as_array().map(Vec::len), Some(0));
+
+    // Close and reopen Service (simulating companiond hot-reload restart).
+    let reopened = Service::with_advisor(&f.root, f.runner.clone(), f.advisor.clone())?;
+    let st_reopened = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(
+        st_reopened["tabSuggestion"],
+        json!({"sequence": 1, "text": suggestion_seq1}),
+        "tabSuggestion must survive Service restart for same sequence: {st_reopened}"
+    );
+    assert_eq!(
+        st_reopened["observations"].as_array().map(Vec::len),
+        Some(0),
+        "internal tab_suggestion must never pollute layer-3 observations"
+    );
+
+    // When main thread enters running state => tabSuggestion immediately becomes null.
+    let proj_db = rusqlite::Connection::open(f.root.join("projection.sqlite"))?;
+    proj_db.execute(
+        "INSERT INTO orchestration_v2_projection_runs VALUES('thread-1','running')",
+        [],
+    )?;
+    let st_running = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(st_running["sync"]["state"], "running");
+    assert_eq!(st_running["tabSuggestion"], Value::Null);
+
+    // When main thread enters waiting_user state => tabSuggestion immediately becomes null.
+    proj_db.execute("DELETE FROM orchestration_v2_projection_runs", [])?;
+    proj_db.execute(
+        "INSERT INTO orchestration_v2_projection_runtime_requests VALUES('thread-1','pending')",
+        [],
+    )?;
+    let st_waiting = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(st_waiting["sync"]["state"], "waiting_user");
+    assert_eq!(st_waiting["tabSuggestion"], Value::Null);
+
+    // Clear waiting_user => seq is still 1, tabSuggestion returns again; then advance seq to 2 => immediately null!
+    proj_db.execute(
+        "DELETE FROM orchestration_v2_projection_runtime_requests",
+        [],
+    )?;
+    let st_back = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(
+        st_back["tabSuggestion"],
+        json!({"sequence": 1, "text": suggestion_seq1})
+    );
+    drop(proj_db);
+
+    f.init_projection(2, &[("m2", "user", "继续推进下一步验证", 2000)])?;
+    let st_seq2 = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(st_seq2["sync"]["sequence"], 2);
+    assert_eq!(
+        st_seq2["tabSuggestion"],
+        Value::Null,
+        "advancing sequence must immediately expire old-turn tabSuggestion"
+    );
+
+    // Produce a new suggestion via manual predict_next at seq=2, then dismiss via session:apply.
+    let suggestion_seq2 =
+        "请直接核对新增索引在查询计划中的命中情况，并补跑核心包全量测试确认没有破坏既有行为。";
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "下一步建议已生成。",
+        "suggested_reply": suggestion_seq2,
+        "refs": ["m2"]
+    }));
+    let mut pred_req = p.clone();
+    pred_req["mode"] = json!("predict_next");
+    pred_req["text"] = json!("");
+    pred_req["requestId"] = json!("opt-a2-pred-2");
+    call_ok(&reopened, "companion:analyze", &pred_req);
+
+    let st_before_dismiss = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(
+        st_before_dismiss["tabSuggestion"],
+        json!({"sequence": 2, "text": suggestion_seq2})
+    );
+
+    // Dismiss via companion:session:apply { op: "dismissTabSuggestion" } with CAS baseRevision.
+    let mut dismiss_req = p.clone();
+    dismiss_req["op"] = json!("dismissTabSuggestion");
+    dismiss_req["baseRevision"] = st_before_dismiss["sessionRevision"].clone();
+    call_ok(&reopened, "companion:session:apply", &dismiss_req);
+
+    let st_after_dismiss = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(st_after_dismiss["tabSuggestion"], Value::Null);
+
+    // Reopen Service again => dismissed tabSuggestion must NOT resurrect!
+    let reopened2 = Service::with_advisor(&f.root, f.runner.clone(), f.advisor.clone())?;
+    let st_reopened2 = call_ok(&reopened2, "companion:thread:state", &p);
+    assert_eq!(st_reopened2["tabSuggestion"], Value::Null);
+
+    // Also verify chat:clear clears any persisted tabSuggestion.
+    let mut pred_req3 = p.clone();
+    pred_req3["mode"] = json!("predict_next");
+    pred_req3["text"] = json!("");
+    pred_req3["requestId"] = json!("opt-a2-pred-3");
+    call_ok(&reopened2, "companion:analyze", &pred_req3);
+    let st_before_clear = call_ok(&reopened2, "companion:thread:state", &p);
+    assert_eq!(
+        st_before_clear["tabSuggestion"],
+        json!({"sequence": 2, "text": suggestion_seq2})
+    );
+    call_ok(&reopened2, "companion:chat:clear", &p);
+    let st_after_clear = call_ok(&reopened2, "companion:thread:state", &p);
+    assert_eq!(st_after_clear["tabSuggestion"], Value::Null);
+
+    // Also verify waiting_user verdict from predict_next clears persisted tabSuggestion,
+    // and Purpose::Execution (L2) never receives tabSuggestion in its prompt.
+    let mut pred_req4 = p.clone();
+    pred_req4["mode"] = json!("predict_next");
+    pred_req4["text"] = json!("");
+    pred_req4["requestId"] = json!("opt-a2-pred-4");
+    call_ok(&reopened2, "companion:analyze", &pred_req4);
+    assert_eq!(
+        call_ok(&reopened2, "companion:thread:state", &p)["tabSuggestion"],
+        json!({"sequence": 2, "text": suggestion_seq2})
+    );
+
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "waiting_user",
+        "text": "主会话正在等待老板确认。",
+        "suggested_reply": suggestion_seq2,
+        "refs": ["m2"]
+    }));
+    let mut pred_wait = p.clone();
+    pred_wait["mode"] = json!("predict_next");
+    pred_wait["text"] = json!("");
+    pred_wait["requestId"] = json!("opt-a2-pred-wait");
+    call_ok(&reopened2, "companion:analyze", &pred_wait);
+    assert_eq!(
+        call_ok(&reopened2, "companion:thread:state", &p)["tabSuggestion"],
+        Value::Null,
+        "waiting_user verdict must clear persisted tabSuggestion"
+    );
+
+    // Re-seed suggestion_seq2, then run Purpose::Execution (L2) and ensure prompt never contains it.
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "重新生成建议。",
+        "suggested_reply": suggestion_seq2,
+        "refs": ["m2"]
+    }));
+    let mut pred_req5 = p.clone();
+    pred_req5["mode"] = json!("predict_next");
+    pred_req5["text"] = json!("");
+    pred_req5["requestId"] = json!("opt-a2-pred-5");
+    call_ok(&reopened2, "companion:analyze", &pred_req5);
+
+    call_ok(
+        &reopened2,
+        "companion:config:set",
+        &json!({"config":{"supervision":{"l2AutoSendExperimental":true,"maxRounds":3}}}),
+    );
+    call_ok(&reopened2, "companion:supervise:start", &p);
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "公开现场核验完毕。",
+        "refs": ["m2"]
+    }));
+    let mut l2_req = p;
+    l2_req["automatic"] = json!(true);
+    l2_req["mode"] = json!("director");
+    l2_req["text"] = json!("");
+    call_ok(&reopened2, "companion:analyze", &l2_req);
+    let calls = f.runner.calls.lock().map_err(|_| Error::Unavailable)?;
+    let l2_prompt = calls.last().ok_or(Error::Invalid)?;
+    assert!(
+        !l2_prompt.contains(suggestion_seq2) && !l2_prompt.contains("tabSuggestion"),
+        "tabSuggestion must never be injected into Purpose::Execution / L2"
+    );
+    Ok(())
+}
+
+#[test]
+fn opt_a3_git_cache_and_created_at_index_exist() -> Result<()> {
+    let f = Fixture::new("opt-a3-perf")?;
+    // 1) Verify Store::open creates idx_companion_messages_scope_created in sqlite_master.
+    let db_path = f.root.join("perf-store.sqlite");
+    let _store = Store::open(&db_path, Config::default())?;
+    let conn = rusqlite::Connection::open(&db_path)?;
+    let idx_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_companion_messages_scope_created')",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        idx_exists,
+        "idx_companion_messages_scope_created must exist in sqlite_master"
+    );
+    let plan: String = conn.query_row(
+        "EXPLAIN QUERY PLAN SELECT MAX(created_at_ms) FROM companion_messages WHERE scope_key=? AND deleted=0 AND streaming_state=0",
+        ["[\"local\",\"p\",\"w\",\"t\"]"],
+        |r| r.get(3),
+    )?;
+    assert!(
+        plan.contains("idx_companion_messages_scope_created"),
+        "MAX(created_at_ms) must use covering index, got plan: {plan}"
+    );
+
+    // 2) Verify Workspace::summary() consecutive calls and immediate invalidation on .git/index update.
+    let project = f.root.join("project");
+    fs::write(project.join("a.txt"), "hello\n")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+        &["add", "a.txt"][..],
+        &["commit", "-q", "-m", "initial"][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status()?;
+        assert!(status.success(), "git {args:?} failed");
+    }
+    let scope = ScopeKey::new("local", "proj-l2", "wt-1", "thread-1")?;
+    let state_path = f.root.join("projection.sqlite");
+    let ws = t3_companion::workspace::Workspace::local(&scope, &project, &f.root, &state_path)
+        .ok_or(Error::Invalid)?;
+
+    let s1 = ws.summary();
+    let s2 = ws.summary();
+    assert_eq!(s1.branch.as_deref(), Some("main"));
+    assert_eq!(s1.dirty_files, 0);
+    assert_eq!(s2.branch, s1.branch);
+    assert_eq!(s2.head_short, s1.head_short);
+    assert_eq!(s2.dirty_files, 0);
+
+    // Stage a new file (updates .git/index) => summary() must immediately reflect dirty_files == 1!
+    fs::write(project.join("b.txt"), "second\n")?;
+    let status = std::process::Command::new("git")
+        .args(["add", "b.txt"])
+        .current_dir(&project)
+        .status()?;
+    assert!(status.success());
+    let s3 = ws.summary();
+    assert_eq!(
+        s3.dirty_files, 1,
+        "updating .git/index must invalidate git summary cache immediately"
+    );
+
+    // Commit b.txt (updates .git/HEAD / refs / .git/index) => summary() must immediately reflect clean tree & new head!
+    let status = std::process::Command::new("git")
+        .args(["commit", "-q", "-m", "add b"])
+        .current_dir(&project)
+        .status()?;
+    assert!(status.success());
+    let s4 = ws.summary();
+    assert_eq!(s4.dirty_files, 0);
+    assert_ne!(
+        s4.head_short, s1.head_short,
+        "head_short must update immediately after commit"
+    );
+    Ok(())
+}
+
+#[test]
+fn opt_a_r2_constraint_overflow_clears_stale_tab_suggestion() -> Result<()> {
+    let f = Fixture::new("opt-a-r2-ovf-clear")?;
+    f.init_projection(1, &[("m1", "user", "请补齐退款幂等与并发测试", 1000)])?;
+    let p = f.local_params();
+    call_ok(&f.service, "companion:thread:state", &p);
+
+    let suggestion =
+        "请先补充退款回调重复投递的回归用例，再核对库存扣减与状态机原子更新的边界测试结果。";
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "已生成当前序号的下一步建议。",
+        "suggested_reply": suggestion,
+        "refs": ["m1"]
+    }));
+
+    let mut pred1 = p.clone();
+    pred1["mode"] = json!("predict_next");
+    pred1["text"] = json!("");
+    pred1["requestId"] = json!("r2-ovf-pred-1");
+    call_ok(&f.service, "companion:analyze", &pred1);
+
+    let st_before = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st_before["tabSuggestion"],
+        json!({"sequence": 1, "text": suggestion}),
+        "expected persisted tabSuggestion before overflow: {st_before}"
+    );
+
+    // At the SAME sequence 1, insert an oversized Prohibition claim (>8000 chars) to trigger ConstraintOverflow.
+    let proj_key = t3_companion::brief::project_brief_key("proj-l2")?;
+    let db_path = f
+        .root
+        .join("companion")
+        .join(proj_key)
+        .join("companion.sqlite");
+    let scope_obj = ScopeKey::new("local", "proj-l2", "wt-1", "thread-1")?;
+    let scope_key = scope_obj.canonical()?;
+    let claim = Claim {
+        id: "c-r2-overflow".into(),
+        scope_key: scope_obj,
+        kind: Kind::Prohibition,
+        polarity: Polarity::Forbid,
+        text: "禁止".repeat(4500),
+        source_message_id: "m1".into(),
+        source_version: 1,
+        source_span: (0, 0),
+        source_hash: "h".into(),
+        actor: Actor::Human,
+        status: ClaimStatus::Anchored,
+        supersedes_id: None,
+        expires_at_ms: None,
+        evidence_ids: vec![],
+        revision: 1,
+    };
+    rusqlite::Connection::open(&db_path)?.execute(
+        "INSERT INTO claims(scope_key,id,source_message_id,revision,status,claim_json)
+         VALUES(?,?,?,?,?,?)",
+        rusqlite::params![
+            scope_key,
+            claim.id,
+            claim.source_message_id,
+            claim.revision,
+            "anchored",
+            serde_json::to_string(&claim)?
+        ],
+    )?;
+
+    let mut pred2 = p.clone();
+    pred2["mode"] = json!("predict_next");
+    pred2["text"] = json!("");
+    pred2["requestId"] = json!("r2-ovf-pred-2");
+    let ovf_res = call_ok(&f.service, "companion:analyze", &pred2);
+    assert_eq!(
+        ovf_res["analysis"]["verdict"], "insufficient_evidence",
+        "ConstraintOverflow must degrade to insufficient_evidence: {ovf_res}"
+    );
+
+    let st_after = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st_after["tabSuggestion"],
+        Value::Null,
+        "ConstraintOverflow on predict_next must atomically clear stale tabSuggestion: {st_after}"
+    );
+    Ok(())
+}
+
+#[test]
+fn opt_a_r2_chat_clear_and_updated_redaction_rules_apply_to_tab_suggestion() -> Result<()> {
+    let f = Fixture::new("opt-a-r2-redact-clear")?;
+    f.init_projection(1, &[("m1", "user", "推进当前发布计划的回归验收", 1000)])?;
+    let p = f.local_params();
+    call_ok(&f.service, "companion:thread:state", &p);
+
+    let codename = "ApolloReleasePlan";
+    let suggestion = format!(
+        "请按 {codename} 的灰度和回滚清单逐项核对核心指标，确认所有自动化测试通过后再汇报四行验收单。"
+    );
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "已产出下一步建议。",
+        "suggested_reply": suggestion,
+        "refs": ["m1"]
+    }));
+
+    let mut pred1 = p.clone();
+    pred1["mode"] = json!("predict_next");
+    pred1["text"] = json!("");
+    pred1["requestId"] = json!("r2-redact-pred-1");
+    call_ok(&f.service, "companion:analyze", &pred1);
+
+    let st_initial = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st_initial["tabSuggestion"],
+        json!({"sequence": 1, "text": suggestion})
+    );
+
+    // 1) Add customRules(Block) matching codename => thread:state must return tabSuggestion: null.
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customRules": [Rule::Regex {
+                        pattern: codename.into(),
+                        action: Action::Block,
+                    }]
+                }
+            }
+        }),
+    );
+    let st_blocked = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st_blocked["tabSuggestion"],
+        Value::Null,
+        "Block customRule must suppress persisted tabSuggestion on read: {st_blocked}"
+    );
+
+    // 2) Switch to customRules(Mask) matching codename => masked text without plaintext codename.
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customRules": [Rule::Regex {
+                        pattern: codename.into(),
+                        action: Action::Mask,
+                    }]
+                }
+            }
+        }),
+    );
+    let st_masked = call_ok(&f.service, "companion:thread:state", &p);
+    let masked_text = st_masked["tabSuggestion"]["text"]
+        .as_str()
+        .ok_or(Error::Invalid)?;
+    assert_eq!(st_masked["tabSuggestion"]["sequence"], 1);
+    assert!(
+        !masked_text.contains(codename),
+        "Mask customRule must redact codename on read: {masked_text}"
+    );
+    assert!(
+        masked_text.contains("{{CUSTOM_"),
+        "Mask customRule should emit placeholder token: {masked_text}"
+    );
+
+    // 3) Switch to customWords matching codename => must also redact on read without restoring plaintext.
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customRules": [],
+                    "customWords": [codename]
+                }
+            }
+        }),
+    );
+    let st_word_masked = call_ok(&f.service, "companion:thread:state", &p);
+    let word_masked_text = st_word_masked["tabSuggestion"]["text"]
+        .as_str()
+        .ok_or(Error::Invalid)?;
+    assert_eq!(st_word_masked["tabSuggestion"]["sequence"], 1);
+    assert!(
+        !word_masked_text.contains(codename),
+        "newly added customWords must redact persisted tabSuggestion on read: {word_masked_text}"
+    );
+
+    // 4) Clear redaction rules, re-persist tabSuggestion, then companion:chat:clear => tabSuggestion: null.
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customRules": [],
+                    "customWords": []
+                }
+            }
+        }),
+    );
+    let mut pred2 = p.clone();
+    pred2["mode"] = json!("predict_next");
+    pred2["text"] = json!("");
+    pred2["requestId"] = json!("r2-redact-pred-2");
+    call_ok(&f.service, "companion:analyze", &pred2);
+    assert_eq!(
+        call_ok(&f.service, "companion:thread:state", &p)["tabSuggestion"],
+        json!({"sequence": 1, "text": suggestion})
+    );
+
+    call_ok(&f.service, "companion:chat:clear", &p);
+    let st_cleared = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st_cleared["tabSuggestion"],
+        Value::Null,
+        "companion:chat:clear must clear tabSuggestion inside the transaction: {st_cleared}"
+    );
+    Ok(())
+}
+
+#[test]
+fn opt_a_r2_sibling_count_caps_at_8_and_dismiss_returns_null() -> Result<()> {
+    let f = Fixture::new("opt-a-r2-sib-dismiss")?;
+    let project = f.root.join("project");
+    fs::create_dir_all(project.join("sub"))?;
+    fs::write(project.join("sub/tracked.txt"), "v1\n")?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test User"][..],
+        &["add", "sub/tracked.txt"][..],
+        &["commit", "-q", "-m", "initial"][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&project)
+            .status()?;
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    let db = rusqlite::Connection::open(f.root.join("projection.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
+         CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,title TEXT,project_id TEXT,updated_at TEXT,deleted_at TEXT,archived_at TEXT) STRICT;
+         CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at INTEGER) STRICT;
+         CREATE TABLE orchestration_v2_projection_runs(thread_id TEXT,status TEXT) STRICT;
+         CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT,status TEXT) STRICT;
+         CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT,status TEXT) STRICT;
+         CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT,status TEXT) STRICT;",
+    )?;
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES('thread-1','main','proj-l2','2026-01-01T00:00:00Z',NULL,NULL)",
+        [],
+    )?;
+    for idx in 1..=9 {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads VALUES(?1,?2,'proj-l2','2026-01-01T00:00:00Z',NULL,NULL)",
+            rusqlite::params![format!("sib-{idx}"), format!("sibling {idx}")],
+        )?;
+    }
+    db.execute(
+        "INSERT INTO orchestration_events VALUES('thread','thread-1',1)",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('thread-1','m1','user',?,1000)",
+        [json!({"text": "验证兄弟线程上限与清除返回"}).to_string()],
+    )?;
+    drop(db);
+
+    let p = f.local_params();
+    let st1 = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st1["workspaceSummary"]["siblingThreads"], 8,
+        "9 active sibling threads must cap sibling_threads at 8: {st1}"
+    );
+    assert_eq!(st1["workspaceSummary"]["dirtyFiles"], 0);
+
+    // Modifying a tracked file inside a subdirectory does not change git_stamp,
+    // so sync_local reporting report.changed > 0 must pierce workspaceSummary cache.
+    fs::write(project.join("sub/tracked.txt"), "v2-dirty\n")?;
+    {
+        let db = rusqlite::Connection::open(f.root.join("projection.sqlite"))?;
+        db.execute(
+            "INSERT INTO orchestration_events VALUES('thread','thread-1',2)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('thread-1','m2','assistant',?,2000)",
+            [json!({"text": "已修改子目录跟踪文件"}).to_string()],
+        )?;
+    }
+    let st2 = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st2["workspaceSummary"]["dirtyFiles"], 1,
+        "report.changed > 0 must pierce workspaceSummary and git summary caches: {st2}"
+    );
+
+    // Persist a tabSuggestion and dismiss it => dismissTabSuggestion response must explicitly contain "tabSuggestion": null.
+    let suggestion =
+        "请把本次变更相关的边界单测全部跑通，并核对没有遗漏任何契约字段后再进入下一步。";
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "已生成建议。",
+        "suggested_reply": suggestion,
+        "refs": ["m2"]
+    }));
+    let mut pred = p.clone();
+    pred["mode"] = json!("predict_next");
+    pred["text"] = json!("");
+    pred["requestId"] = json!("r2-dismiss-pred-1");
+    call_ok(&f.service, "companion:analyze", &pred);
+
+    let st_before = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(
+        st_before["tabSuggestion"],
+        json!({"sequence": 2, "text": suggestion})
+    );
+
+    let mut dismiss = p;
+    dismiss["op"] = json!("dismissTabSuggestion");
+    dismiss["baseRevision"] = st_before["sessionRevision"].clone();
+    let dismiss_resp = call_ok(&f.service, "companion:session:apply", &dismiss);
+    assert_eq!(
+        dismiss_resp.get("tabSuggestion"),
+        Some(&Value::Null),
+        "dismissTabSuggestion response must explicitly include \"tabSuggestion\": null: {dismiss_resp}"
+    );
+
+    // Prompt consistency check: both SUPERVISION_TAB_REQUIRED_RULE and final assembled director prompt
+    // must explicitly exempt insufficient_evidence alongside waiting_user (matching protocol.rs:856).
+    assert!(
+        prompts_v3::SUPERVISION_TAB_REQUIRED_RULE.contains("insufficient_evidence")
+            && prompts_v3::SUPERVISION_TAB_REQUIRED_RULE.contains("waiting_user"),
+        "SUPERVISION_TAB_REQUIRED_RULE must explicitly exempt insufficient_evidence alongside waiting_user"
+    );
+    let last_prompt = f
+        .runner
+        .calls
+        .lock()
+        .map_err(|_| Error::Unavailable)?
+        .last()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        last_prompt.contains("非 insufficient_evidence")
+            && last_prompt.contains("insufficient_evidence 保持 suggested_reply 为 null"),
+        "final assembled prompt must also exempt insufficient_evidence: {last_prompt}"
+    );
+    Ok(())
+}

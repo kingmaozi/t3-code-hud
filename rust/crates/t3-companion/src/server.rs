@@ -36,12 +36,81 @@ fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|v| !v.trim().is_empty())
         .ok_or(Error::Invalid)
 }
+const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(3);
+
+struct CachedWorkspaceSummary {
+    root: PathBuf,
+    state_path: PathBuf,
+    stamp: workspace::SummaryCacheStamp,
+    cached_at: Instant,
+    summary: Value,
+}
+
 #[derive(Default)]
 struct ThreadState {
     store: Option<Store>,
     supervising: bool,
     report: Value,
     lifecycle: sync::Lifecycle,
+    cached_summary: Option<CachedWorkspaceSummary>,
+}
+
+fn sanitize_text_field(vault: &mut SessionVault, raw: &str, restore_biz: bool) -> Result<String> {
+    match vault.clean(raw) {
+        Ok(cleaned) => Ok(if restore_biz {
+            vault.restore_for_ui(&cleaned)
+        } else {
+            cleaned
+        }),
+        Err(Error::Blocked) => Ok("[redacted]".to_owned()),
+        Err(e) => Err(e),
+    }
+}
+
+fn sanitize_working_state(
+    working: &Value,
+    vault: &mut SessionVault,
+    restore_biz: bool,
+) -> Result<Value> {
+    let mut out = serde_json::Map::new();
+    for field in [
+        "goal",
+        "decisions",
+        "constraints",
+        "openQuestion",
+        "nextStep",
+    ] {
+        let raw = working
+            .get(field)
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let cleaned = sanitize_text_field(vault, raw, restore_biz)?;
+        out.insert(field.to_owned(), Value::String(cleaned));
+    }
+    Ok(Value::Object(out))
+}
+
+fn sanitize_locked_constraints(
+    locked: &Value,
+    vault: &mut SessionVault,
+    restore_biz: bool,
+) -> Result<Value> {
+    let Some(items) = locked.as_array() else {
+        return Ok(Value::Array(Vec::new()));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let mut next = obj.clone();
+        if let Some(raw_text) = obj.get("text").and_then(Value::as_str) {
+            let cleaned = sanitize_text_field(vault, raw_text, restore_biz)?;
+            next.insert("text".to_owned(), Value::String(cleaned));
+        }
+        out.push(Value::Object(next));
+    }
+    Ok(Value::Array(out))
 }
 #[derive(Default)]
 struct Queue {
@@ -183,8 +252,12 @@ impl Service {
                     {
                         q.cancel_active(true)?;
                     }
-                    if policy && let Some(db) = lock(&q.state)?.store.as_mut() {
-                        db.reconfigure(next.policy()?);
+                    if policy {
+                        let mut guard = lock(&q.state)?;
+                        guard.cached_summary = None;
+                        if let Some(db) = guard.store.as_mut() {
+                            db.reconfigure(next.policy()?);
+                        }
                     }
                 }
                 if security
@@ -371,6 +444,10 @@ impl Service {
         } else {
             None
         };
+        let report_changed = report.as_ref().is_some_and(|r| r.changed > 0);
+        if report_changed {
+            state.cached_summary = None;
+        }
         if let Some(report) = report {
             // Both sync paths return only after the mirror and cursor commit.
             // Pending streams already keep report.state out of CandidateDone.
@@ -392,11 +469,45 @@ impl Service {
         match action {
             "companion:thread:state" | "companion:thread:reportRemoteProjection" => {
                 let ws = workspace();
-                let raw = ws.as_ref().map(workspace::Workspace::summary);
-                let summary = raw
-                    .as_ref()
-                    .map(|s| workspace::clean_value(db.session(scope)?, s))
-                    .transpose()?;
+                let summary = match ws.as_ref() {
+                    Some(ws) => {
+                        let state_path = Path::new(p["statePath"].as_str().unwrap_or_default());
+                        let stamp = ws.summary_cache_stamp();
+                        if !report_changed
+                            && let Some(ref stamp) = stamp
+                            && let Some(ref cached) = state.cached_summary
+                            && cached.cached_at.elapsed() < SUMMARY_CACHE_TTL
+                            && cached.root == ws.root()
+                            && cached.state_path == state_path
+                            && cached.stamp == *stamp
+                        {
+                            Some(cached.summary.clone())
+                        } else {
+                            let raw = if report_changed {
+                                ws.summary_fresh()
+                            } else {
+                                ws.summary()
+                            };
+                            let cleaned = workspace::clean_value(db.session(scope)?, &raw)?;
+                            if let Some(stamp) = stamp {
+                                state.cached_summary = Some(CachedWorkspaceSummary {
+                                    root: ws.root().to_path_buf(),
+                                    state_path: state_path.to_path_buf(),
+                                    stamp,
+                                    cached_at: Instant::now(),
+                                    summary: cleaned.clone(),
+                                });
+                            } else {
+                                state.cached_summary = None;
+                            }
+                            Some(cleaned)
+                        }
+                    }
+                    None => {
+                        state.cached_summary = None;
+                        None
+                    }
+                };
 
                 let last_message_at_ms: Option<i64> = db.db.query_row(
                     "SELECT MAX(created_at_ms) FROM companion_messages
@@ -409,8 +520,41 @@ impl Service {
                 let grill_state = grill::normalize_value(&session.grill)?;
                 let c = card(&db.db, scope)?;
                 let observations = store::v3::list_observations(&db.db, scope, 50)?;
+                let tab_suggestion_raw = match (
+                    state.report["sequence"].as_i64().filter(|&s| s > 0),
+                    state.report["state"].as_str(),
+                ) {
+                    (Some(sync_seq), state_str)
+                        if !matches!(state_str, Some("running" | "waiting_user")) =>
+                    {
+                        match store::v3::read_tab_suggestion(&db.db, scope)? {
+                            Some((seq, raw_text))
+                                if seq == sync_seq
+                                    && !store::v3::is_forgotten(&db.db, scope, &raw_text)? =>
+                            {
+                                Some((seq, raw_text))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let vault = db.session(scope)?;
+                let working_state = sanitize_working_state(&session.working, vault, local)?;
+                let locked_constraints =
+                    sanitize_locked_constraints(&session.locked, vault, local)?;
+                let tab_suggestion = match tab_suggestion_raw {
+                    Some((seq, raw_text)) => match vault.clean(&raw_text) {
+                        Ok(cleaned) if !cleaned.trim().is_empty() => {
+                            json!({"sequence": seq, "text": cleaned})
+                        }
+                        Ok(_) | Err(Error::Blocked) => Value::Null,
+                        Err(e) => return Err(e),
+                    },
+                    None => Value::Null,
+                };
                 Ok(
-                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"workingState":working_state,"lockedConstraints":locked_constraints,"tabSuggestion":tab_suggestion,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
             "companion:chat:history" => {

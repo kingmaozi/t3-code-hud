@@ -6,13 +6,16 @@ use crate::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
+    ffi::OsString,
     fs,
     io::Read,
-    path::Path,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use t3_core::SafePathGuard;
 
@@ -176,20 +179,62 @@ impl<'a> Workspace<'a> {
         self.guard.anchor()
     }
     pub fn summary(&self) -> WorkspaceSummary {
+        self.summary_inner(true)
+    }
+    pub(crate) fn summary_fresh(&self) -> WorkspaceSummary {
+        self.summary_inner(false)
+    }
+    fn summary_inner(&self, use_git_cache: bool) -> WorkspaceSummary {
         if !still_bound(&self.guard) {
             return WorkspaceSummary::default();
         }
-        let git = git_status(&self.guard).unwrap_or_default();
+        let git = if use_git_cache {
+            git_summary_cached(&self.guard)
+        } else {
+            git_summary_fresh(&self.guard)
+        }
+        .unwrap_or_default();
         let plan = self.plan();
         WorkspaceSummary {
-            branch: git.snapshot.branch,
-            head_short: git.snapshot.head_short,
+            branch: git.branch,
+            head_short: git.head_short,
             dirty_files: git.dirty,
             plan_completed: plan.as_ref().map_or(0, |p| p.completed),
             plan_total: plan.as_ref().map_or(0, |p| p.total),
             plan_title: plan.map(|p| p.title),
-            sibling_threads: self.siblings().unwrap_or_default().len(),
+            sibling_threads: self.sibling_count().unwrap_or_default(),
         }
+    }
+    pub(crate) fn summary_cache_stamp(&self) -> Option<SummaryCacheStamp> {
+        if !still_bound(&self.guard) {
+            return None;
+        }
+        let mut wal_os = OsString::from(self.state.as_os_str());
+        wal_os.push("-wal");
+        let wal_path = PathBuf::from(wal_os);
+        let mut plans = Vec::new();
+        if let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(&self.hub.join("task-plans"))
+            && let Ok(entries) = fs::read_dir(guard.anchor())
+        {
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !name.ends_with(".json") || is_denied_rel_path(&name) {
+                    continue;
+                }
+                let stamp = file_stamp(&guard.anchor().join(&name));
+                plans.push((name, stamp));
+            }
+            plans.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        Some(SummaryCacheStamp {
+            root_identity: (self.guard.dev(), self.guard.ino()),
+            git: git_stamp(&self.guard),
+            state_db: file_stamp(self.state),
+            state_wal: file_stamp(&wal_path),
+            plans,
+        })
     }
     fn tree(&self) -> Result<Vec<String>> {
         let mut tree = Vec::new();
@@ -234,7 +279,7 @@ impl<'a> Workspace<'a> {
                     })
                     .unwrap_or_default(),
                 plan_title: plan.map(|p| p.title),
-                sibling_threads: self.siblings().unwrap_or_default().len(),
+                sibling_threads: self.sibling_count().unwrap_or_default(),
             },
             git.snapshot.status,
         ))
@@ -298,7 +343,20 @@ impl<'a> Workspace<'a> {
     pub fn context(&self) -> Result<WorkspaceContext> {
         let tree = self.tree()?;
         let mut auto_diffs = Map::new();
-        let git = git_status(&self.guard).map(|g| g.details(&self.guard, &mut auto_diffs));
+        let git = git_status(&self.guard).map(|g| {
+            if let Some(stamp) = git_stamp(&self.guard) {
+                store_git_summary_cache(
+                    &self.guard,
+                    stamp,
+                    Some(GitSummary {
+                        branch: g.snapshot.branch.clone(),
+                        head_short: g.snapshot.head_short.clone(),
+                        dirty: g.dirty,
+                    }),
+                );
+            }
+            g.details(&self.guard, &mut auto_diffs)
+        });
         let oversized_dirty_files = git
             .as_ref()
             .map(|g| self.oversized_dirty_files(&g.status))
@@ -472,6 +530,18 @@ impl<'a> Workspace<'a> {
                 subagents,
                 recent_items,
             })
+    }
+    fn sibling_count(&self) -> Result<usize> {
+        let db =
+            t3_telemetry::store::open_readonly_sqlite(self.state)?.ok_or(Error::Unavailable)?;
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*)
+             FROM orchestration_v2_projection_threads t
+             WHERE t.project_id=?1 AND t.thread_id<>?2 AND t.deleted_at IS NULL AND t.archived_at IS NULL",
+            [&self.scope.project_id, &self.scope.thread_id],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).map_err(|_| Error::Invalid)?.min(8))
     }
     fn siblings(&self) -> Result<Vec<SiblingThread>> {
         let db =
@@ -795,6 +865,154 @@ fn cargo_summary(text: &str) -> String {
 const SUMMARY_TIMEOUT: Duration = Duration::from_millis(1500);
 const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
 const DIFF_LIMIT: usize = 16 << 10;
+const GIT_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(3);
+const GIT_SUMMARY_CACHE_MAX_ENTRIES: usize = 64;
+
+type FileStamp = (u64, u64, Option<SystemTime>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct GitStamp {
+    git_entry: Option<FileStamp>,
+    head: Option<FileStamp>,
+    head_ref: Option<FileStamp>,
+    index: Option<FileStamp>,
+    logs_head: Option<FileStamp>,
+    root_dir: Option<FileStamp>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SummaryCacheStamp {
+    root_identity: (u64, u64),
+    git: Option<GitStamp>,
+    state_db: Option<FileStamp>,
+    state_wal: Option<FileStamp>,
+    plans: Vec<(String, Option<FileStamp>)>,
+}
+
+#[derive(Clone, Default)]
+struct GitSummary {
+    branch: Option<String>,
+    head_short: Option<String>,
+    dirty: usize,
+}
+
+type GitCacheKey = (u64, u64, PathBuf);
+
+struct GitCacheEntry {
+    cached_at: Instant,
+    stamp: GitStamp,
+    summary: Option<GitSummary>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    Some((meta.ino(), meta.len(), meta.modified().ok()))
+}
+
+fn resolve_git_dir(guard: &SafePathGuard) -> Option<PathBuf> {
+    if !still_bound(guard) || guard.assert_no_symlink_segments(".git", false).is_err() {
+        return None;
+    }
+    if guard.open_verified_dir(Path::new(".git"), false).is_ok() {
+        return Some(guard.anchor().join(".git"));
+    }
+    if guard.open_regular_nofollow(".git").is_ok() {
+        let bytes = guard.read_regular_limited(".git", 4096).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let raw = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let target = Path::new(raw);
+        let resolved = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            guard.anchor().join(target)
+        };
+        return Some(resolved);
+    }
+    None
+}
+
+fn head_ref_stamp(git_dir: &Path) -> Option<FileStamp> {
+    let head_path = git_dir.join("HEAD");
+    let mut file = fs::File::open(&head_path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf).ok()?;
+    let line = std::str::from_utf8(&buf[..n]).ok()?.lines().next()?.trim();
+    let rel = line.strip_prefix("ref:")?.trim();
+    if rel.is_empty() || rel.contains("..") || Path::new(rel).is_absolute() {
+        return None;
+    }
+    file_stamp(&git_dir.join(rel))
+}
+
+fn git_stamp(guard: &SafePathGuard) -> Option<GitStamp> {
+    let git_dir = resolve_git_dir(guard)?;
+    Some(GitStamp {
+        git_entry: file_stamp(&guard.anchor().join(".git")),
+        head: file_stamp(&git_dir.join("HEAD")),
+        head_ref: head_ref_stamp(&git_dir),
+        index: file_stamp(&git_dir.join("index")),
+        logs_head: file_stamp(&git_dir.join("logs").join("HEAD")),
+        root_dir: file_stamp(guard.anchor()),
+    })
+}
+
+fn git_summary_cache() -> &'static Mutex<HashMap<GitCacheKey, GitCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<GitCacheKey, GitCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn store_git_summary_cache(guard: &SafePathGuard, stamp: GitStamp, summary: Option<GitSummary>) {
+    let key = (guard.dev(), guard.ino(), guard.anchor().to_path_buf());
+    if let Ok(mut cache) = git_summary_cache().lock() {
+        if cache.len() >= GIT_SUMMARY_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+            cache.retain(|_, v| v.cached_at.elapsed() < GIT_SUMMARY_CACHE_TTL);
+            if cache.len() >= GIT_SUMMARY_CACHE_MAX_ENTRIES
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            key,
+            GitCacheEntry {
+                cached_at: Instant::now(),
+                stamp,
+                summary,
+            },
+        );
+    }
+}
+
+fn git_summary_fresh(guard: &SafePathGuard) -> Option<GitSummary> {
+    let summary = git_status(guard).map(|g| GitSummary {
+        branch: g.snapshot.branch,
+        head_short: g.snapshot.head_short,
+        dirty: g.dirty,
+    });
+    if let Some(stamp) = git_stamp(guard) {
+        store_git_summary_cache(guard, stamp, summary.clone());
+    }
+    summary
+}
+
+fn git_summary_cached(guard: &SafePathGuard) -> Option<GitSummary> {
+    let stamp = git_stamp(guard)?;
+    let key = (guard.dev(), guard.ino(), guard.anchor().to_path_buf());
+    if let Ok(cache) = git_summary_cache().lock()
+        && let Some(entry) = cache.get(&key)
+        && entry.cached_at.elapsed() < GIT_SUMMARY_CACHE_TTL
+        && entry.stamp == stamp
+    {
+        return entry.summary.clone();
+    }
+    git_summary_fresh(guard)
+}
 
 fn drain(mut pipe: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();

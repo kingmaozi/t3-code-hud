@@ -368,24 +368,42 @@ impl Store {
     }
 }
 
+pub(crate) const TAB_SUGGESTION_KIND: &str = "tab_suggestion";
+pub(crate) const TAB_SUGGESTION_FINGERPRINT: &str = "latest";
+
+#[derive(Debug, Default)]
+pub(crate) enum TabSuggestionWrite {
+    #[default]
+    Keep,
+    Set {
+        sequence: i64,
+        text: String,
+    },
+    Clear,
+}
+
 pub(crate) struct Session {
     pub revision: i64,
     pub generation: i64,
+    initial_generation: i64,
     pub working: Value,
     pub locked: Value,
     pub grill: Value,
     pub model: Value,
     pub l2: Value,
     pub analyzed: i64,
+    pub(crate) tab_suggestion_write: TabSuggestionWrite,
 }
 impl Session {
     pub fn read(db: &Connection, scope: &ScopeKey) -> Result<Self> {
         let mut stmt=db.prepare("SELECT revision,generation,working_state_json,locked_constraints_json,grill_state_json,model_override_json,l2_state_json,analyzed_through FROM companion_session WHERE scope_key=?")?;
         let mut rows = stmt.query([scope.canonical()?])?;
         if let Some(r) = rows.next()? {
+            let generation: i64 = r.get(1)?;
             return Ok(Self {
                 revision: r.get(0)?,
-                generation: r.get(1)?,
+                generation,
+                initial_generation: generation,
                 working: parse(r.get(2)?)?,
                 locked: parse(r.get(3)?)?,
                 grill: grill::normalize_value(&parse(r.get(4)?)?)?,
@@ -396,17 +414,20 @@ impl Session {
                     .unwrap_or_default(),
                 l2: parse(r.get(6)?)?,
                 analyzed: r.get(7)?,
+                tab_suggestion_write: TabSuggestionWrite::Keep,
             });
         }
         Ok(Self {
             revision: 0,
             generation: 0,
+            initial_generation: 0,
             working: json!({"goal":"","decisions":"","constraints":"","openQuestion":"","nextStep":""}),
             locked: json!([]),
             grill: grill::default_state_value(),
             model: Value::Null,
             l2: json!({"authGeneration":0,"sentRounds":0,"maxRounds":5,"pendingAttempt":null}),
             analyzed: 0,
+            tab_suggestion_write: TabSuggestionWrite::Keep,
         })
     }
     pub fn save(&mut self, db: &Connection, scope: &ScopeKey) -> Result<()> {
@@ -426,6 +447,21 @@ impl Session {
                 now_epoch_ms()
             ],
         )?;
+        let generation_changed = self.generation != self.initial_generation;
+        self.initial_generation = self.generation;
+        let write = std::mem::replace(&mut self.tab_suggestion_write, TabSuggestionWrite::Keep);
+        match write {
+            TabSuggestionWrite::Set { sequence, text } if !generation_changed => {
+                upsert_tab_suggestion_tx(db, scope, sequence, &text)?;
+            }
+            TabSuggestionWrite::Clear | TabSuggestionWrite::Set { .. } => {
+                clear_tab_suggestion_tx(db, scope)?;
+            }
+            TabSuggestionWrite::Keep if generation_changed => {
+                clear_tab_suggestion_tx(db, scope)?;
+            }
+            TabSuggestionWrite::Keep => {}
+        }
         Ok(())
     }
     pub fn rounds(&self) -> u64 {
@@ -570,13 +606,44 @@ impl Store {
                 }
                 s.l2["pendingAttempt"]["state"] = json!(state);
             }
+            "dismissTabSuggestion" => {
+                s.tab_suggestion_write = TabSuggestionWrite::Clear;
+            }
             _ => return Err(Error::Invalid),
         }
         s.save(&tx, scope)?;
         tx.commit()?;
-        Ok(
-            json!({"sessionRevision":s.revision,"modelOverride":s.model,"pendingL2":s.l2["pendingAttempt"],"rounds":s.rounds(),"grill":s.grill}),
-        )
+        let mut response = json!({
+            "sessionRevision": s.revision,
+            "modelOverride": s.model,
+            "pendingL2": s.l2["pendingAttempt"],
+            "rounds": s.rounds(),
+            "grill": s.grill
+        });
+        if op == "dismissTabSuggestion" {
+            response["tabSuggestion"] = Value::Null;
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn clear_tab_suggestion_checked(
+        &mut self,
+        scope: &ScopeKey,
+        session: &Session,
+        strategy_revision: i64,
+    ) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = Session::read(&tx, scope)?;
+        if (current.revision, current.generation) != (session.revision, session.generation)
+            || card_revision(&tx, scope)? != strategy_revision
+        {
+            return Err(Error::CasConflict);
+        }
+        clear_tab_suggestion_tx(&tx, scope)?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -677,6 +744,89 @@ pub(crate) fn existing_message(db: &Connection, key: &str, id: &str) -> Result<O
 pub(crate) fn is_forgotten(db: &Connection, scope: &ScopeKey, text: &str) -> Result<bool> {
     let key = scope.canonical()?;
     Ok(forgotten(db, &key, text)? || forgotten_raw(db, &key, text)?)
+}
+
+pub(crate) fn upsert_tab_suggestion_tx(
+    tx: &Connection,
+    scope: &ScopeKey,
+    sequence: i64,
+    cleaned_text: &str,
+) -> Result<()> {
+    let trimmed = cleaned_text.trim();
+    if sequence <= 0 || trimmed.is_empty() {
+        return clear_tab_suggestion_tx(tx, scope);
+    }
+    let key = scope.canonical()?;
+    let payload = json!({ "text": trimmed }).to_string();
+    let now = now_epoch_ms();
+    tx.execute(
+        "INSERT INTO companion_observations(\
+            scope_key,kind,fingerprint,hit_count,first_sequence,last_sequence,\
+            evidence_ids_json,shown_at_ms,suppressed_until_ms,status\
+         ) VALUES(?1,?2,?3,1,?4,?4,?5,?6,0,'internal') \
+         ON CONFLICT(scope_key,kind,fingerprint) DO UPDATE SET \
+            hit_count=1, first_sequence=excluded.first_sequence, \
+            last_sequence=excluded.last_sequence, \
+            evidence_ids_json=excluded.evidence_ids_json, \
+            shown_at_ms=excluded.shown_at_ms, \
+            suppressed_until_ms=0, status='internal'",
+        params![
+            key,
+            TAB_SUGGESTION_KIND,
+            TAB_SUGGESTION_FINGERPRINT,
+            sequence,
+            payload,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn clear_tab_suggestion_tx(tx: &Connection, scope: &ScopeKey) -> Result<()> {
+    tx.execute(
+        "DELETE FROM companion_observations \
+         WHERE scope_key=?1 AND kind=?2 AND fingerprint=?3",
+        params![
+            scope.canonical()?,
+            TAB_SUGGESTION_KIND,
+            TAB_SUGGESTION_FINGERPRINT
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_tab_suggestion(
+    db: &Connection,
+    scope: &ScopeKey,
+) -> Result<Option<(i64, String)>> {
+    let row: Option<(i64, String)> = db
+        .query_row(
+            "SELECT last_sequence, evidence_ids_json \
+             FROM companion_observations \
+             WHERE scope_key=?1 AND kind=?2 AND fingerprint=?3 AND status='internal'",
+            params![
+                scope.canonical()?,
+                TAB_SUGGESTION_KIND,
+                TAB_SUGGESTION_FINGERPRINT
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((seq, raw)) = row else {
+        return Ok(None);
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    let Some(text) = parsed
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    Ok(Some((seq, text.to_owned())))
 }
 
 fn decode_observation_row(
