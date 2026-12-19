@@ -4,6 +4,7 @@
 import type {
   CompanionAdvisorStatus,
   CompanionBackend,
+  CompanionBotSkillsSettings,
   CompanionCustomRule,
   CompanionEffort,
   CompanionModelPreset,
@@ -15,6 +16,7 @@ import type {
   CompanionSymptomKind,
 } from "./types";
 import { BACKEND_OPTIONS, clampAdvisorInt, narrowSupervisionPreferences, REDACTION_KINDS, SYMPTOM_KINDS } from "./types";
+import { BOT_SKILL_COMMANDS, isBotSkillDisabled, type BotSkillId } from "./armory-menu";
 export { clampAdvisorInt };
 
 const SYMPTOM_LABELS: Readonly<Record<CompanionSymptomKind, readonly [string, string]>> = {
@@ -100,6 +102,21 @@ function checked(v: boolean): string {
   return v ? " checked" : "";
 }
 
+export function botSkillSettingId(name: string): BotSkillId | "enabled" | undefined {
+  if (name === "companionBotSkillsEnabled") return "enabled";
+  return BOT_SKILL_COMMANDS.find(c => name === `companionBotSkill-${c.id}`)?.id;
+}
+
+export function applyBotSkillsChange(
+  id: BotSkillId | "enabled",
+  checkedOn: boolean,
+  current: CompanionBotSkillsSettings,
+): CompanionBotSkillsSettings {
+  if (id === "enabled") return { enabled: checkedOn, disabled: current.disabled };
+  const rest = current.disabled.filter((x) => x !== id);
+  return { enabled: current.enabled, disabled: checkedOn ? rest : [...rest, id] };
+}
+
 export function renderCompanionSettings(vm: CompanionSettingsViewState, h: SettingsHelpers): string {
   const { tr, esc } = h;
   const s = vm.settings;
@@ -156,6 +173,11 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
     const [zh, en] = SYMPTOM_LABELS[k];
     return `<label class="t3-comp-check"><input type="checkbox" name="companionSymptom-${esc(k)}"${scopeAttr}${checked(prefs.enabledSymptoms[k])}${dis}><span>${esc(tr(zh, en))}</span></label>`;
   }).join("");
+  const botSkills = s.botSkills;
+  const botSkillChips = BOT_SKILL_COMMANDS.map((c) => {
+    const on = !isBotSkillDisabled(botSkills, c.id);
+    return `<label class="t3-comp-botskill-chip${on ? " is-on" : ""}"><input type="checkbox" name="companionBotSkill-${esc(c.id)}"${checked(on)}${botSkills.enabled ? "" : " disabled"}><span>${esc(`${c.command} ${tr(c.zh, c.en)}`)}</span></label>`;
+  }).join("");
 
   return `<div class="t3-comp-panel">` +
     (vm.errorText ? `<div class="t3-comp-card" role="alert"><p class="t3-comp-claim-text">${esc(vm.errorText)}</p></div>` : "") +
@@ -175,6 +197,11 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
     `<label class="t3-comp-field"><span>${esc(tr("监工灵敏度", "Supervision sensitivity"))}</span><select class="t3-comp-select" name="companionSensitivity"${scopeAttr}${dis}>${opts(sensitivityPairs, prefs.sensitivity)}</select></label>` +
     symptomToggles +
     (vm.remoteMode === true ? `<p class="t3-comp-warn-note">${esc(tr("远端会话只读：项目模式与监工偏好在本机项目会话中修改。", "Remote session is read-only: change project mode and supervision preferences in a local session."))}</p>` : "") +
+    `</section>` +
+    `<section class="t3-comp-card" data-bot-skills="true"><h4>${esc(tr("监工驯服技能（Bot Skills）", "Supervisor bot skills"))}</h4>` +
+    `<label class="t3-comp-check"><input type="checkbox" name="companionBotSkillsEnabled"${checked(botSkills.enabled)}><span>${esc(tr("开启内置驯服技能总开关", "Enable built-in taming skills"))}</span></label>` +
+    `<div class="t3-comp-botskill-chips">${botSkillChips}</div>` +
+    `<p class="t3-comp-meta">${esc(tr("6 大内置监工技能也可在气泡 / 菜单直接调用；关闭的技能在菜单里灰显不可点。", "The 6 built-in supervisor skills are also available from the / menu; disabled skills are greyed out there."))}</p>` +
     `</section>` +
     `<section class="t3-comp-card" data-ceo-block="3"><h4>${esc(tr("Tab 预测与托管上限", "Tab suggestions & autopilot cap"))}</h4>` +
     `<label class="t3-comp-field"><span>${esc(tr("Tab 预测长度", "Tab suggestion length"))}</span><select class="t3-comp-select" name="companionTabLength"${scopeAttr}${dis}>${opts(tabLengthPairs, prefs.tabLength)}</select></label>` +

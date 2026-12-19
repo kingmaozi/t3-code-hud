@@ -23,6 +23,7 @@ use store::v3::{Session, card};
 use t3_core::SafePathGuard;
 mod analysis;
 mod handoff;
+pub mod prewarm;
 mod socket;
 mod tab_predict;
 use handoff::ProjectState;
@@ -268,6 +269,7 @@ impl Queue {
     }
 }
 pub struct Service {
+    state_path: std::sync::OnceLock<PathBuf>,
     hub: PathBuf,
     config: Mutex<Settings>,
     runner: Arc<dyn CompanionRunner>,
@@ -291,6 +293,7 @@ impl Service {
             let _ = route(&config);
         }
         Ok(Self {
+            state_path: Default::default(),
             hub: hub.into(),
             config: Mutex::new(config),
             runner,
@@ -342,14 +345,17 @@ impl Service {
             "companion:models:list" => return Ok(json!({"models":builtin_model_presets()})),
             "companion:status" => {
                 return Ok(
-                    json!({"protocolVersion":3,"schemaVersion":3,"features":{"privateMemory":true,"grill":true,"executionPermit":true},"pid":std::process::id(),"backend":settings.backend,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateMemory":true,"grill":true,"executionPermit":true},"pid":std::process::id(),"backend":settings.backend,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
                 );
             }
             "companion:config:get" => return Ok(json!({"config":*settings})),
             "companion:config:set" => {
                 let mut merged = serde_json::to_value(&*settings)?;
                 for (key, value) in p["config"].as_object().ok_or(Error::Invalid)? {
-                    if matches!(key.as_str(), "redaction" | "supervision" | "advisor") {
+                    if matches!(
+                        key.as_str(),
+                        "redaction" | "supervision" | "advisor" | "botSkills"
+                    ) {
                         for (field, v) in value.as_object().ok_or(Error::Invalid)? {
                             merged[key][field] = v.clone();
                         }
@@ -429,6 +435,15 @@ impl Service {
             && (action.starts_with("companion:brief:") || action == "companion:advisor:run")
         {
             return Err(Error::Invalid);
+        }
+        if scope.environment_id == "local"
+            && self.state_path.get().is_none()
+            && let Some(path) = p["statePath"]
+                .as_str()
+                .map(Path::new)
+                .filter(|p| p.is_file())
+        {
+            self.state_path.get_or_init(|| path.to_owned());
         }
         let queue = {
             let mut queues = lock(&self.queues)?;
@@ -914,6 +929,7 @@ pub fn serve(
             Err(e) => return Err(e.into()),
         }
     }
+    stop.store(true, Ordering::Release);
     service.clear()?;
     let until = Instant::now() + Duration::from_millis(500);
     while workers.iter().any(|t| !t.is_finished()) && Instant::now() < until {
@@ -945,6 +961,7 @@ mod tests {
             db.insert_summary_node(node)?;
         }
         let service = Service {
+            state_path: Default::default(),
             hub: PathBuf::new(),
             config: Mutex::default(),
             runner: Arc::new(CliRunner),

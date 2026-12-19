@@ -23,6 +23,14 @@ impl Service {
                     .ok_or(Error::Invalid)?,
             ),
         };
+        if let Some(i) = intent
+            && (auto
+                || !(matches!(i, "grill" | "btw")
+                    || prompts_v3::is_armory_intent(i)
+                    || prompts_v3::bot_skill_prompt_for_intent(i, &cfg.bot_skills).is_some()))
+        {
+            return Err(Error::Invalid);
+        }
         if p.get("protocolVersion").is_some_and(|v| v != 3) {
             return Err(Error::Invalid);
         }
@@ -136,7 +144,7 @@ impl Service {
             workspace: context.as_ref(),
             diffs: &p["diffs"],
         }
-        .prepare_with_intent(mode, text, purpose, intent);
+        .prepare_with_intent(mode, text, purpose, intent, &cfg.bot_skills);
         let mut run = match prepared {
             Err(Error::ConstraintOverflow) => {
                 if purpose == Purpose::Supervision || mode == AnalyzeMode::PredictNext {

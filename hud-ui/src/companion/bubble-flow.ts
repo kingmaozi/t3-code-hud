@@ -14,8 +14,8 @@ import type { GhostSuggestController } from "./ghost-suggest";
 import type { MascotMicroPill } from "./mascot-anchor";
 import type { AutopilotController } from "./autopilot";
 import { advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
-import { appendFinalChatTurns, pickHistoryTurn, plainDraftText, renderChatHistoryHtml } from "./chat-history";
-import { ARMORY_COMMANDS, armoryCommandForIntent, armoryFilterForDraft, parseArmoryCommand, renderArmoryMenu, renderArmoryNudge } from "./armory-menu";
+import { appendFinalChatTurns, followupPromptFromTarget, historyFillTextFromTarget, optionPromptFromTarget, plainDraftText, renderChatHistoryHtml } from "./chat-history";
+import { armoryCommandForIntent, armoryFilterForDraft, botSkillPrompt, isBotSkillDisabled, parseArmoryCommand, renderArmoryMenu, renderArmoryNudge, skillIntentFromTarget } from "./armory-menu";
 
 export { deriveMicroPill, fillBlockLabel, plainErrorText } from "./chat-view";
 export type { MicroPillSnapshot } from "./chat-view";
@@ -117,11 +117,11 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       autopilotSecs: apActive ? ap!.remainingSecs : 0, autopilotRound: ap?.round ?? 0, autopilotMaxRounds: ap?.maxRounds ?? s?.supervision.maxRounds ?? 5,
       rounds: state.threadState?.rounds ?? 0, maxRounds: s?.supervision.maxRounds ?? 5, showDraftPreview: Boolean(apDraft) || vm.showDraftPreview || apActive, statusText: vm.statusText ?? ap?.pausedReason ?? null,
       advisorDisabled: gate.disabled, advisorDisabledText: gate.text,
-      modelOptions, modelValue,
+      modelOptions, modelValue, botSkills: s?.botSkills,
       advice: adviceVisible ? state.lastAdvice : null, memoryBookOpen,
       memoryBookHtml: memoryBookOpen ? renderMemoryBookHtml({ strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined,
       advisorBusy: state.busyOp === "advisor", ctoMode: state.threadState?.ctoMode ?? state.brief?.ctoMode ?? "milestone", remoteMode: !isLocal(), docked,
-      strategyMode: strategyModeNow(), armoryHtml: armoryOpen ? renderArmoryMenu({ open: true, query: armoryFilterForDraft(askDraft).query, tr, esc: deps.esc }) : "", armoryNudgeHtml: renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }),
+      strategyMode: strategyModeNow(), armoryHtml: armoryOpen ? renderArmoryMenu({ open: true, query: armoryFilterForDraft(askDraft).query, botSkills: s?.botSkills, tr, esc: deps.esc }) : "", armoryNudgeHtml: renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }),
       memoryAttention: adviceFresh || state.lastFinal?.verdict === "missing_items" || state.lastFinal?.verdict === "waiting_user" || state.lastFinal?.decision_kind === "ask_decision" || state.lastFinal?.decision_kind === "fix_gap" || state.lastFinal?.decision_kind === "verify_risk" || state.lastFinal?.decision_kind === "correct_drift",
     };
   };
@@ -396,6 +396,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const trimmed = text.trim();
     if (!trimmed) { deps.toast(tr("先写一句，我再帮你看。", "Type something first.")); return; }
     const intent = parseArmoryCommand(trimmed)?.intent ?? (trimmed.startsWith("/btw") ? "btw" : undefined);
+    if (intent?.startsWith("bot:") && isBotSkillDisabled(state.settings?.botSkills, intent)) { deps.toast(tr("该技能已关闭，可在设置中开启。", "This skill is off. Enable it in settings.")); return; }
     if (intent === "grill") lastGrillText = trimmed;
     armoryOpen = false; if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); }
     const useAsk = intent !== undefined || state.threadState?.grill?.step === "reframe" || state.threadState?.grill?.step === "question";
@@ -452,11 +453,12 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "view-steward": { const opening = !memoryBookOpen; evidenceViewSeq += 1; memoryBookOpen = true; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); if (opening && client.needsFullRefresh?.()) void client.loadThread(); break; }
         case "chat-clear": void memoryActions.clearChatHistory(); break;
         case "steward-load-project-chat": void memoryActions.loadProjectChatHistory(); break;
-        case "history-fill-draft": {
-          const snap = liveTargetSnapshot(client, renderedScopeSig, state.chatTurns.length > 0); if (!snap) break;
-          const gen = target?.getAttribute?.("data-history-gen") ?? target?.dataset?.["historyGen"] ?? "", idRaw = target?.getAttribute?.("data-turn-id") ?? target?.dataset?.["turnId"] ?? "", idxRaw = target?.getAttribute?.("data-turn-index") ?? target?.dataset?.["turnIndex"] ?? "";
-          const turn = pickHistoryTurn(state.chatTurns, { gen, currentGen: historyRenderSeq, ...(idRaw ? { id: Number(idRaw) } : {}), index: idxRaw ? Number(idxRaw) : -1 });
-          if (!turn?.draftPrompt) break; deps.autopilot?.cancel(); syncMicroPill(); void fillDraft(turn.draftPrompt, { fromHistory: true, target: snap }); break; }
+        case "history-fill-draft": { const snap = liveTargetSnapshot(client, renderedScopeSig, state.chatTurns.length > 0), text = snap ? historyFillTextFromTarget(state.chatTurns, historyRenderSeq, target) : ""; if (!snap || !text) break; deps.autopilot?.cancel(); syncMicroPill(); void fillDraft(text, { fromHistory: true, target: snap }); break; }
+        case "history-copy-draft": { const text = historyFillTextFromTarget(state.chatTurns, historyRenderSeq, target); if (text) void deps.copyText(text).then(() => deps.toast(tr("草稿已复制。", "Draft copied."))).catch(() => {}); break; }
+        case "history-rephrase-draft": { const text = historyFillTextFromTarget(state.chatTurns, historyRenderSeq, target); if (text) { deps.autopilot?.cancel(); void runRewriteBubble(text); } break; }
+        case "history-pick-option": case "followup-ask": { const prompt = action === "history-pick-option" ? optionPromptFromTarget(target) : followupPromptFromTarget(target); if (prompt) runAsk(prompt, false); break; }
+        case "bot-skill-run": { if (isAnyBusy()) break;
+          const intent = skillIntentFromTarget(target), prompt = botSkillPrompt(intent, tr, state.settings?.botSkills); if (prompt) { deps.autopilot?.cancel(); void runAnalyzeUnified("ask", { automatic: false, text: prompt, source: "bubble", intent }); } break; }
         case "strategy-mode-toggle": { if (!isLocal()) { liveView(); errorText = tr("远端会话只读：项目模式请在本机项目会话中修改。", "Remote sessions are read-only — change project mode in a local session."); if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); break; } if (!liveView() || isAnyBusy()) break; const snap = client.loadedScope(); const atEpoch = client.epoch(); const next = strategyModeNow() === "active" ? "stable" : "active"; void client.setProjectMode(next).then(() => repaint(), (e) => { if (snap && atEpoch === client.epoch() && isLiveTarget(client, snap)) failBubble(e); repaint(); }); break; }
         case "bubble-ask": deps.autopilot?.cancel(); runAsk(askDraft); break;
         case "open-armory": armoryOpen = !armoryOpen; repaint(); break;

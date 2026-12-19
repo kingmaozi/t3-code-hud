@@ -290,3 +290,101 @@ pub fn format_handoff_items(items: &[(&str, &str)], vault: &mut SessionVault) ->
     }
     vault.clean(out.trim_end())
 }
+
+use crate::{Purpose, config::BotSkillsSettings, protocol::AnalyzeMode};
+#[derive(serde::Serialize)]
+pub struct BotSkillDef {
+    pub id: &'static str,
+    pub intent: &'static str,
+    pub zh: &'static str,
+    pub en: &'static str,
+    #[serde(skip)]
+    pub prompt: &'static str,
+}
+pub const BOT_SKILLS: &[BotSkillDef] = &[
+    BotSkillDef {
+        id: "align",
+        intent: "bot:align",
+        zh: "需求与边界对齐",
+        en: "Spec & Boundary Alignment",
+        prompt: "逐项对齐①目标是什么 ②边界与禁区 ③架构最小方案 ④审查与搜索依据 ⑤可验收拍板清单。已确认项锁成硬约束，有歧义先请老板拍板。",
+    },
+    BotSkillDef {
+        id: "watch",
+        intent: "bot:watch",
+        zh: "防跑偏防偷懒监工",
+        en: "Anti-Drift Supervisor",
+        prompt: "盯紧主 AI 是否擅改范围、偷懒糊弄、跳过验证、编造结果或碰禁区。发现偏差就给出可直接执行的纠偏指令。",
+    },
+    BotSkillDef {
+        id: "arch",
+        intent: "bot:arch",
+        zh: "架构与先删后加",
+        en: "Minimal Architecture",
+        prompt: "先删后加，指出能删掉的冗余。拒绝过度设计和无依据的抽象或依赖，优先最简、最稳、可回滚的方案。",
+    },
+    BotSkillDef {
+        id: "audit",
+        intent: "bot:audit",
+        zh: "证据审查与搜索",
+        en: "Evidence Audit & Search",
+        prompt: "要求主 AI 先查真实源码、日志、运行态或复现测试再下结论。区分实测、推断和未知，不接受口头保证。",
+    },
+    BotSkillDef {
+        id: "verify",
+        intent: "bot:verify",
+        zh: "真实验收防假完成",
+        en: "Verification Gate",
+        prompt: "要求主 AI 跑通真实构建、测试和边界回归，核实回滚保障再报完工。标明缺失的验收证据。",
+    },
+    BotSkillDef {
+        id: "plain",
+        intent: "bot:plain",
+        zh: "大白话结构化翻译",
+        en: "Plain-Language Translator",
+        prompt: "把技术报错和代码细节翻译成老板三秒看懂的结论、分点和可点击拍板选项，说明每个选项的实际影响。",
+    },
+];
+pub fn bot_skills_catalog_json() -> Value {
+    serde_json::json!(BOT_SKILLS)
+}
+pub fn is_bot_skill_intent(intent: &str) -> bool {
+    BOT_SKILLS.iter().any(|s| s.intent == intent)
+}
+pub fn bot_skill_prompt_for_intent(intent: &str, cfg: &BotSkillsSettings) -> Option<&'static str> {
+    BOT_SKILLS
+        .iter()
+        .find(|s| cfg.enabled && s.intent == intent && !cfg.disabled.iter().any(|d| d == s.id))
+        .map(|s| s.prompt)
+}
+pub fn select_bot_skills(
+    purpose: Purpose,
+    mode: AnalyzeMode,
+    intent: Option<&str>,
+    has_grill: bool,
+    cfg: &BotSkillsSettings,
+) -> Vec<&'static str> {
+    if !cfg.enabled || purpose == Purpose::Execution {
+        return vec![];
+    }
+    let get = |i| bot_skill_prompt_for_intent(i, cfg);
+    if purpose == Purpose::Supervision {
+        return get("bot:watch").into_iter().collect();
+    }
+    if let Some(i) = intent.filter(|i| is_bot_skill_intent(i)) {
+        let Some(rule) = get(i) else { return vec![] };
+        return std::iter::once(rule)
+            .chain(get("bot:plain").filter(|_| i != "bot:plain"))
+            .collect();
+    }
+    let pair = if has_grill {
+        ["bot:align", "bot:arch"]
+    } else {
+        match mode {
+            AnalyzeMode::Verdict => ["bot:audit", "bot:verify"],
+            AnalyzeMode::Director => ["bot:watch", "bot:verify"],
+            _ => ["bot:watch", "bot:plain"],
+        }
+    };
+    pair.into_iter().filter_map(get).collect()
+}

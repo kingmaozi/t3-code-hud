@@ -149,7 +149,7 @@ fn parse(row: &Value, human_candidate: bool) -> Result<Incoming> {
     }
     Ok(input)
 }
-fn local_state(db: &Connection, thread: &str) -> Result<State> {
+pub(crate) fn local_state(db: &Connection, thread: &str) -> Result<State> {
     let (waiting,running):(bool,bool)=db.query_row("SELECT
         EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id=?1 AND status='pending') OR
         EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id=?1 AND status='waiting') OR

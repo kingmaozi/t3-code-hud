@@ -3340,7 +3340,11 @@ test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", a
   setBubbleInput(h2, "帮我看看小窗");
   bubbleAction(h2, "bubble-ask"); await sleep(60);
   const html = bubble(h2).innerHTML;
-  includes(html, "一键填入：让小窗默认靠右停好", "让小窗默认靠右停好");
+  includes(html, "t3-comp-draft-card", "发给主 AI", 'data-bubble-action="history-fill-draft"', ">一键填入</button>", '<pre class="t3-comp-bubble-draft">让小窗默认靠右停好</pre>');
+  const fillBtns = bubble(h2).querySelectorAll('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtns.length >= 2, "assistant turn arrow and compact draft card fill button both rendered");
+  eq(bubble(h2).querySelectorAll(".t3-comp-turn-fill-arrow").length, 1, "assistant turn arrow button rendered");
+  ok(bubble(h2).querySelectorAll(".t3-comp-draft-card-btn").some((b) => b.getAttribute("data-bubble-action") === "history-fill-draft"), "compact draft card fill button rendered");
   excludes(html, "【大白话目标（可直接改）】", "【给主 AI 的工程细节】", "展开给执行 AI 看的技术明细", "工程细节XYZ", '<details class="t3-comp-details">');
   primary(h2); await sleep();
   eq(comp.calls.dispatch.at(-1).text, "让小窗默认靠右停好", "fill must insert only the plain draft");
@@ -6808,10 +6812,16 @@ test("Wave4B-1 armory: slash menu filters, Esc closes menu only, pick/direct sen
   eq(bubble(h).querySelector('[data-armory-menu="true"]'), null, "armory menu starts closed");
   bubbleAction(h, "open-armory"); await sleep(40);
   const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
-  eq(menuBtns().length, 7, "slash button opens exactly 7 armory commands");
+  eq(menuBtns().length, 13, "slash button opens 7 heavy weapons + 6 supervisor bot skills");
   for (const [cmd, intent] of [["/grill", "grill"], ["/first", "armory:first"], ["/100x", "armory:100x"], ["/cut50", "armory:cut50"], ["/hunt", "armory:hunt"], ["/redteam", "armory:redteam"], ["/immune", "armory:immune"]]) {
     const el = bubble(h).querySelector(`[data-armory-command="${cmd}"]`);
     ok(el, "missing armory command " + cmd);
+    eq(el.getAttribute("data-armory-intent"), intent, cmd + " intent");
+    ok(bubble(h).innerHTML.includes(">" + cmd + " "), cmd + " label");
+  }
+  for (const [cmd, intent] of [["/align", "bot:align"], ["/watch", "bot:watch"], ["/arch", "bot:arch"], ["/audit", "bot:audit"], ["/verify", "bot:verify"], ["/plain", "bot:plain"]]) {
+    const el = bubble(h).querySelector(`[data-armory-command="${cmd}"]`);
+    ok(el, "missing bot skill command " + cmd);
     eq(el.getAttribute("data-armory-intent"), intent, cmd + " intent");
     ok(bubble(h).innerHTML.includes(">" + cmd + " "), cmd + " label");
   }
@@ -7325,7 +7335,7 @@ test("Wave4B R2-reinforce R2-9: armory menu buttons > 0 when open and === 0 afte
   await sleep(40);
   const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
   ok(menuBtns().length > 0, "open armory menu renders menu buttons");
-  eq(menuBtns().length, 7);
+  eq(menuBtns().length, 13);
   const inp = bubbleInput(h);
   ok(inp, "bubble input present before Esc");
   bubble(h).dispatch("keydown", { target: inp, key: "Escape", isComposing: false, preventDefault() {} });
@@ -9359,3 +9369,318 @@ for (const [label, applyState] of [
     eq(h.document.getElementById("t3-hud-prompt-ghost"), null, label + ": ghost must be cleared");
   });
 }
+
+// ---- Wave 5B: structured bubble prose, arrow fill, draft cards, option cards, quick bar, bot skills ----
+const W5B_WALL = "结论：这一步可以先小步快跑推进，风险可控但要盯紧验收。一是先把需求边界写成三条不可触碰的红线，二是把架构改动限制在一个文件里，三是跑完回归再交出草稿。风险：直接改全局配置可能影响其他会话。建议：先在独立链路验证。拍板选项：选项一：先做最小改动并跑回归；选项二：先暂停改需求再整体重排；推荐选一。";
+const W5B_HISTORY_TURNS = [
+  { id: 1, role: "user", text: "第一问", createdAtMs: 1700000000000 },
+  { id: 2, role: "assistant", text: "建议A正文", draftPrompt: "【大白话目标（可直接改）】把报表导出来\n【给执行 AI 的技术明细】SELECT 明细ABC", createdAtMs: 1700000060000 },
+  { id: 3, role: "user", text: "第二问", createdAtMs: 1700000120000 },
+  { id: 4, role: "assistant", text: "第二条普通回复正文", draftPrompt: null, createdAtMs: 1700000180000 },
+];
+const W5B_OPTION_TURNS = [
+  { id: 1, role: "user", text: "给我两个拍板选项", createdAtMs: 1700000000000 },
+  { id: 2, role: "assistant", text: "结论：两条路可选。\n选项一：先做最小改动并跑回归。\n选项二：先暂停改需求再整体重排。\n推荐选一。", draftPrompt: null, createdAtMs: 1700000060000 },
+];
+function w5bHistoryRpc(turns) {
+  return (a, p) => a.endsWith("chat:history") ? { ok: true, turns, total: turns.length } : defaultRpc(a, p);
+}
+
+test("Wave5B-1: prose wall splits into lead/list/notes, escapes payloads, and renders clickable option cards", async () => {
+  const wallTurns = [{ id: 1, role: "user", text: "帮我拍板", createdAtMs: 1700000000000 }, { id: 2, role: "assistant", text: W5B_WALL, draftPrompt: null, createdAtMs: 1700000060000 }];
+  const h = await mounted(w5bHistoryRpc(wallTurns));
+  h.mountComposer(); openBubble(h); await sleep(60);
+  const html = bubble(h).innerHTML;
+  includes(html, '<div class="t3-comp-fmt-lead">', '<span class="t3-comp-fmt-tag">结论</span>', '<ul class="t3-comp-fmt-list">');
+  ok((html.match(/<li>/g) || []).length >= 3, "three '一是/二是/三是' lines render as list items");
+  ok((html.match(/t3-comp-fmt-note/g) || []).length >= 2, "risk and advice lines render as notes");
+  includes(html, "t3-comp-opt-cards", 'data-bubble-action="history-pick-option"', 'data-option-label="选项一"', 'data-option-label="选项二"', "is-rec", ">推荐</span>");
+  includes(html, 'data-option-prompt="按「选项一」推进，请把下一步发给主 AI 的可执行指令整理好"');
+  includes(html, "t3-comp-followups", 'data-bubble-action="followup-ask"', "展开细说", "帮我写给主 AI", "按推荐推进");
+  const optBtns = bubble(h).querySelectorAll('[data-bubble-action="history-pick-option"]');
+  eq(optBtns.length, 2, "two clickable option cards");
+  includes(html, ">选项一：先做最小改动并跑回归</button>", ">选项二：先暂停改需求再整体重排</button>");
+  h.instance.dispose();
+
+  const evilTurns = [{ id: 9, role: "assistant", text: "结论：<script>alert(1)</script><img src=x onerror=alert(1)> **加粗**\n- 第一点\n- 第二点\n风险：<svg onload=alert(1)>\n建议：**先测**\n选项一：A\n选项二：B\n推荐选一", draftPrompt: null }];
+  const h2 = await mounted(w5bHistoryRpc(evilTurns));
+  h2.mountComposer(); openBubble(h2); await sleep(60);
+  const evilHtml = bubble(h2).innerHTML;
+  includes(evilHtml, "&lt;script&gt;alert(1)&lt;/script&gt;", "&lt;img src=x onerror=alert(1)&gt;", "<strong>加粗</strong>", "<strong>先测</strong>");
+  excludes(evilHtml, "<script>", "<img src=x", "<svg onload");
+  h2.instance.dispose();
+});
+
+test("Wave5B-2: every assistant turn has right arrow fill, draft card copy/rephrase work, never auto-sends", async () => {
+  const h = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
+  const comp = h.mountComposer(); openBubble(h); await sleep(60);
+  const html = bubble(h).innerHTML;
+  eq((html.match(/class="t3-comp-turn-fill-arrow"/g) || []).length, 2, "both assistant turns (draft + plain) carry the right arrow");
+  eq((html.match(/class="t3-comp-draft-card"/g) || []).length, 1, "one compact draft card");
+  includes(html, "发给主 AI", ">一键填入</button>", ">复制</button>", ">换个说法</button>", '<pre class="t3-comp-bubble-draft">把报表导出来</pre>');
+  excludes(html, "明细ABC");
+  const arrows = bubble(h).querySelectorAll(".t3-comp-turn-fill-arrow");
+  eq(arrows.length, 2, "both assistant turns carry arrow buttons");
+  eq(bubble(h).querySelectorAll(".t3-comp-draft-card-btn").length, 3, "draft card has fill/copy/rephrase buttons");
+  const plainArrow = arrows.find((b) => b.getAttribute("data-turn-index") === "3");
+  ok(plainArrow, "plain assistant turn arrow exists");
+  bubble(h).dispatch("click", { target: plainArrow }); await sleep(60);
+  eq(comp.calls.dispatch.at(-1)?.text, "第二条普通回复正文", "arrow on a plain assistant turn fills its text");
+  eq(rpcCalls(h, "analyze").length, 0, "fill never auto-sends");
+  h.instance.dispose();
+
+  const h2 = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
+  const comp2 = h2.mountComposer(); openBubble(h2); await sleep(60);
+  const draftArrow = bubble(h2).querySelectorAll(".t3-comp-turn-fill-arrow").find((b) => b.getAttribute("data-turn-index") === "1");
+  ok(draftArrow, "draft assistant turn arrow exists");
+  bubble(h2).dispatch("click", { target: draftArrow }); await sleep(60);
+  eq(comp2.calls.dispatch.at(-1)?.text, "把报表导出来", "arrow on a draft turn fills only the plain draft");
+  excludes(h2.copied.join("\n"), "明细ABC");
+  h2.instance.dispose();
+
+  const h2b = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
+  const comp2b = h2b.mountComposer(); openBubble(h2b); await sleep(60);
+  const cardFill = bubble(h2b).querySelectorAll(".t3-comp-draft-card-btn").find((b) => b.getAttribute("data-bubble-action") === "history-fill-draft");
+  ok(cardFill, "compact draft card fill button exists");
+  bubble(h2b).dispatch("click", { target: cardFill }); await sleep(60);
+  eq(comp2b.calls.dispatch.at(-1)?.text, "把报表导出来", "compact card fill button fills only the plain draft");
+  h2b.instance.dispose();
+
+  const h3 = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
+  h3.mountComposer(); openBubble(h3); await sleep(60);
+  const copyBtn = bubble(h3).querySelector('[data-bubble-action="history-copy-draft"]');
+  ok(copyBtn, "copy button exists");
+  bubble(h3).dispatch("click", { target: copyBtn }); await sleep(40);
+  ok(h3.copied.some((t) => t === "把报表导出来"), "copy button copies the plain draft");
+  excludes(h3.copied.join("\n"), "明细ABC");
+  h3.instance.dispose();
+
+  const h4 = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
+  h4.mountComposer(); openBubble(h4); await sleep(60);
+  const rephraseBtn = bubble(h4).querySelector('[data-bubble-action="history-rephrase-draft"]');
+  ok(rephraseBtn, "rephrase button exists");
+  bubble(h4).dispatch("click", { target: rephraseBtn }); await sleep(80);
+  eq(rpcCalls(h4, "rewrite").length, 1, "rephrase triggers companion:rewrite");
+  eq(rpcCalls(h4, "rewrite").at(-1).text, "把报表导出来", "rephrase sends the plain draft text");
+  h4.instance.dispose();
+});
+
+test("Wave5B-3: option cards and persistent 5-dim quick bar send real companion:analyze requests", async () => {
+  const h = await mounted(w5bHistoryRpc(W5B_OPTION_TURNS));
+  const comp = h.mountComposer(); openBubble(h); await sleep(60);
+  const optBtns = bubble(h).querySelectorAll('[data-bubble-action="history-pick-option"]');
+  eq(optBtns.length, 2, "two option cards");
+  const second = optBtns.find((b) => b.getAttribute("data-option-label") === "选项二");
+  ok(second, "second option card present");
+  bubble(h).dispatch("click", { target: second }); await sleep(80);
+  eq(rpcCalls(h, "analyze").length, 1, "option card dispatches one analyze");
+  ok(String(rpcCalls(h, "analyze").at(-1).text).includes("按「选项二」推进"), "option click sends its prompt");
+  eq(comp.calls.dispatch.length, 0, "option click never fills or sends the main composer");
+  h.instance.dispose();
+
+  const h2 = await mounted(w5bHistoryRpc(W5B_OPTION_TURNS));
+  h2.mountComposer(); openBubble(h2); await sleep(60);
+  const recommended = bubble(h2).querySelectorAll('[data-bubble-action="followup-ask"]').find((b) => String(b.getAttribute("data-followup-prompt")).startsWith("按「选项一」推进"));
+  ok(recommended, "recommended followup chip present");
+  const followupPrompts = bubble(h2).querySelectorAll('[data-bubble-action="followup-ask"]').map((b) => b.getAttribute("data-followup-prompt") || "");
+  ok(followupPrompts.length === 3 && followupPrompts.some((p) => p.includes("展开细说")) && followupPrompts.some((p) => p.includes("主 AI")), "two base followups plus recommended option chip");
+  bubble(h2).dispatch("click", { target: recommended }); await sleep(80);
+  ok(String(rpcCalls(h2, "analyze").at(-1).text).includes("按「选项一」推进"), "recommended followup sends the recommended option");
+  h2.instance.dispose();
+
+  const h3 = await mounted();
+  h3.mountComposer(); openBubble(h3); await sleep(60);
+  const welcomeHtml = bubble(h3).innerHTML;
+  includes(welcomeHtml, "t3-comp-quick-bar", "对需求定边界", "看架构", "查跑偏", "核证据");
+  const quickBtns = bubble(h3).querySelectorAll('[data-bubble-action="bot-skill-run"]');
+  eq(quickBtns.length, 4, "quick bar keeps four buttons on welcome (no history)");
+  const alignBtn = quickBtns.find((b) => b.getAttribute("data-skill-intent") === "bot:align");
+  ok(alignBtn, "bot:align quick button present");
+  bubble(h3).dispatch("click", { target: alignBtn }); await sleep(80);
+  eq(rpcCalls(h3, "analyze").length, 1, "quick bar sends analyze");
+  const alignPayload = rpcCalls(h3, "analyze").at(-1);
+  eq(alignPayload.intent, "bot:align", "quick bar carries intent bot:align");
+  eq(alignPayload.mode, "ask", "quick bar uses ask mode");
+  ok(String(alignPayload.text).includes("目标") && String(alignPayload.text).includes("边界与禁区") && String(alignPayload.text).includes("拍板清单"), "bot:align prompt covers the five dimensions");
+  h3.instance.dispose();
+});
+
+test("Wave5B-4: bot skills settings master/single toggles persist and disable / menu items", async () => {
+  const h = await mounted();
+  await sleep(60);
+  let html = pane(h, true).innerHTML;
+  includes(html, "监工驯服技能（Bot Skills）", 'name="companionBotSkillsEnabled"', "需求与边界 5 维对齐", "防跑偏防偷懒监工", "架构与先删后加", "证据审查与搜索", "真实验收防假完成", "大白话结构化翻译");
+  for (const id of ["align", "watch", "arch", "audit", "verify", "plain"]) {
+    includes(html, "/" + id, `name="companionBotSkill-${id}"`);
+  }
+  ok(/name="companionBotSkillsEnabled"[^>]* checked/.test(html), "master toggle defaults on");
+  ok(/name="companionBotSkill-align"[^>]* checked/.test(html), "skills default on");
+  const defaults = h.hooks.narrowSettings({});
+  eq(defaults.botSkills.enabled, true);
+  deep(Array.from(defaults.botSkills.disabled), []);
+
+  change(h, "BotSkillsEnabled", "", false); await sleep(100);
+  deep(plain(rpcCalls(h, "config:set").at(-1).config.botSkills), { enabled: false, disabled: [] });
+  html = pane(h, true).innerHTML;
+  ok(!/name="companionBotSkillsEnabled"[^>]* checked/.test(html), "master toggle off is reflected");
+
+  change(h, "BotSkillsEnabled", "", true); await sleep(100);
+  change(h, "BotSkill-watch", "", false); await sleep(100);
+  deep(plain(rpcCalls(h, "config:set").at(-1).config.botSkills), { enabled: true, disabled: ["watch"] });
+  html = pane(h, true).innerHTML;
+  ok(!/name="companionBotSkill-watch"[^>]* checked/.test(html), "watch skill unchecked");
+  ok(/name="companionBotSkill-align"[^>]* checked/.test(html), "align skill remains checked");
+
+  h.mountComposer(); openBubble(h); await sleep(60);
+  bubbleAction(h, "open-armory"); await sleep(40);
+  const watchBtn = bubble(h).querySelector('[data-armory-command="/watch"]');
+  ok(watchBtn, "watch item present in / menu");
+  eq(watchBtn.disabled, true, "disabled bot skill greyed in / menu");
+  const alignBtn = bubble(h).querySelector('[data-armory-command="/align"]');
+  ok(alignBtn, "align item present in / menu");
+  eq(alignBtn.disabled, false, "enabled bot skill stays clickable");
+  h.instance.dispose();
+});
+
+test("Wave5B-5: backend short IDs drive settings, slash menu and quick bar together", async t => {
+  const botSkills = { enabled: true, disabled: ["watch"] };
+  const h = await mounted((a, p) => a.endsWith("config:get") ? { ok: true, config: { ...SETTINGS, botSkills } } : defaultRpc(a, p));
+  t.after(() => h.instance.dispose());
+  h.mountComposer(); openBubble(h); await flushRpc();
+  bubbleAction(h, "open-armory");
+  const settings = pane(h, true);
+  for (const id of ["watch", "align"]) {
+    const off = id === "watch";
+    eq(settings.querySelector(`[name="companionBotSkill-${id}"]`)?.checked, !off, id + " checkbox");
+    eq(bubble(h).querySelector(`[data-armory-command="/${id}"]`)?.disabled, off, id + " slash menu");
+    eq(bubble(h).querySelector(`[data-skill-intent="bot:${id}"]`)?.disabled, off, id + " quick bar");
+  }
+  const stale = bubble(h).querySelector('[data-skill-intent="bot:watch"]');
+  stale.removeAttribute("disabled");
+  bubble(h).dispatch("click", { target: stale });
+  await flushRpc();
+  eq(rpcCalls(h, "analyze").length, 0, "stale enabled button cannot bypass settings");
+  submitBubble(h, setBubbleInput(h, "/watch 核查"));
+  await flushRpc();
+  eq(rpcCalls(h, "analyze").length, 0, "typed disabled skill cannot bypass settings");
+  eq(bubbleInput(h).value, "/watch 核查");
+  change(h, "BotSkillsEnabled", "", false); await flushRpc();
+  deep(plain(rpcCalls(h, "config:set").at(-1).config.botSkills), { enabled: false, disabled: ["watch"] });
+  const buttons = bubble(h).querySelectorAll('[data-bubble-action="bot-skill-run"]');
+  eq(buttons.length, 4);
+  ok(buttons.every(b => b.disabled), "master off disables every shortcut");
+  change(h, "BotSkillsEnabled", "", true); await flushRpc();
+  change(h, "BotSkill-watch", "", true); await flushRpc();
+  deep(plain(rpcCalls(h, "config:set").at(-1).config.botSkills), { enabled: true, disabled: [] });
+  eq(bubble(h).querySelector('[data-skill-intent="bot:watch"]').disabled, false);
+});
+
+test("Wave5B-5: merge back-to-back toggles at dequeue", async () => {
+  const writes = await queued("config:set", h => {
+    const inputs = pane(h, true).querySelectorAll("input");
+    for (const id of ["watch", "arch"]) {
+      const target = inputs.find(el => el.name.startsWith("companionBotSkill-") && el.name.endsWith(id));
+      ok(target);
+      target.checked = false;
+      h.actions.change({ target });
+    }
+  });
+  deep(plain(writes.map(p => p.config.botSkills)), [
+    { enabled: true, disabled: ["watch"] }, { enabled: true, disabled: ["watch", "arch"] },
+  ]);
+});
+
+test("Wave5B-5: mixed legacy IDs narrow to unique valid short IDs only", async t => {
+  const h = await mounted();
+  t.after(() => h.instance.dispose());
+  const disabled = ["bot:watch", "watch", "bogus", "bot:bogus", "bot:bot:align", "bot:align", null, 1, "arch", "audit", "verify", "plain"];
+  deep(plain(h.hooks.narrowSettings({ botSkills: { enabled: false, disabled } }).botSkills),
+    { enabled: false, disabled: ["watch", "align", "arch", "audit", "verify", "plain"] });
+  change(h, "BotSkill-bogus", "", false); await flushRpc();
+  eq(rpcCalls(h, "config:set").length, 0);
+});
+
+test("Wave5B-5: stale shortcut cannot interrupt an in-flight supervision change", async t => {
+  const gate = deferred();
+  const h = await mounted((a, p) => a.endsWith("supervise:stop") ? gate.promise.then(() => defaultRpc(a, p)) : defaultRpc(a, p));
+  t.after(() => { gate.resolve(); h.instance.dispose(); });
+  h.mountComposer(); openBubble(h); await flushRpc();
+  const target = bubble(h).querySelector('[data-skill-intent="bot:align"]');
+  eq(target.disabled, false);
+  click(h, "supervise-stop"); await flushRpc();
+  eq(h.instance.snapshot().companionBusy, "supervise");
+  bubble(h).dispatch("click", { target }); await flushRpc();
+  eq(rpcCalls(h, "analyze").length, 0);
+});
+
+const { extractProseOptions, formatCompanionBodyHtml } = require("../hud-ui/src/companion/chat-history.ts");
+for (const text of [
+  "我们之前对比了方案一和方案二，最后决定保持原样不做修改。",
+  "选项10和选项20都已经下线了",
+  "选项10：保持现有方案；选项20：整个架构重做",
+  "方案AB：保持现有方案；方案CD：重新设计方案",
+  "方案一 和 方案二 继续沿用之前的安排",
+  "方案一：保持现状\n方案二：重做",
+]) test("Wave5B-5: ordinary prose or insufficient detail yields no cards — " + text, () => {
+  deep(extractProseOptions(text), []);
+});
+
+test("Wave5B-5: only explicit recommendations mark an option and notes never enter detail", () => {
+  const short = "方案A：保持现状\n方案B：重做\n建议：用A类方案";
+  ok(!extractProseOptions(short).some(o => o.recommended));
+  const options = "方案A：保持现状\n方案B：重做架构";
+  for (const note of ["建议：用A类方案", "风险：会延期", "注意：要备份", "推荐优先评估", "推荐AB"]) {
+    deep(extractProseOptions(options + "\n  " + note), [
+      { label: "方案A", detail: "保持现状", recommended: false },
+      { label: "方案B", detail: "重做架构", recommended: false },
+    ]);
+  }
+  deep(extractProseOptions("选项一：先做A\n选项二：先做B\n风险：...\n建议：..."), []);
+  const detailed = "选项一：先做A验证\n选项二：先做B验证\n风险：...\n建议：...";
+  eq(extractProseOptions(detailed)[1].detail, "先做B验证");
+  deep(extractProseOptions(options + "\n推荐选择方案B。").map(o => o.recommended), [false, true]);
+  deep(extractProseOptions(options + "\n推荐优先 选择 方案 B。").map(o => o.recommended), [false, true]);
+});
+
+test("Wave5B-5: long unbroken prose keeps 一是 inside words intact", () => {
+  const text = "我们需要统一是否启用这个设置，唯一是时间需要再次确认，万一是误操作也能原路恢复。".repeat(2);
+  eq(formatCompanionBodyHtml(text, String), `<div class="t3-comp-fmt-p">${text}</div>`);
+});
+
+test("Wave5B-5: inline 拍板选项一 wall keeps lead, three bullets, two clickable cards and one recommendation", async t => {
+  const text = "结论：这一步可以小步快跑。 一是先把需求边界写成三条红线，二是把架构改动限制在一个文件里，三是跑完回归再交出草稿。拍板选项一，先做最小改动并跑回归；选项二，先暂停改需求再整体重排。推荐选一。";
+  const h = await mounted(w5bHistoryRpc([{ id: 1, role: "assistant", text }]));
+  t.after(() => h.instance.dispose());
+  h.mountComposer(); openBubble(h); await flushRpc();
+  const html = bubble(h).innerHTML;
+  includes(html, '<div class="t3-comp-fmt-lead">', '<ul class="t3-comp-fmt-list">');
+  eq((html.match(/<li>/g) || []).length, 3);
+  eq((html.match(/class="t3-comp-opt-badge"/g) || []).length, 1);
+  const cards = bubble(h).querySelectorAll('[data-bubble-action="history-pick-option"]');
+  includes(html, ">选项一：先做最小改动并跑回归</button>", ">选项二：先暂停改需求再整体重排</button>");
+  deep(cards.map(b => [b.getAttribute("data-option-label"), b.classList.contains("is-rec")]), [
+    ["选项一", true], ["选项二", false],
+  ]);
+  bubble(h).dispatch("click", { target: cards[0] }); await flushRpc();
+  includes(rpcCalls(h, "analyze").at(-1).text, "按「选项一」推进");
+});
+
+test("Wave5B-5: draft text has no delegated fill action", async t => {
+  const h = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
+  t.after(() => h.instance.dispose());
+  h.mountComposer(); openBubble(h); await flushRpc();
+  const html = bubble(h).innerHTML;
+  includes(html, '<div class="t3-comp-draft-card">', '<pre class="t3-comp-bubble-draft">把报表导出来</pre>');
+  eq((html.match(/data-bubble-action="history-fill-draft"/g) || []).length, 3, "two arrows and one fill button only");
+});
+
+test("Wave5B-5: draft copy rejection is handled without filling the composer", async t => {
+  const h = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
+  t.after(() => h.instance.dispose());
+  const comp = h.mountComposer(); openBubble(h); await flushRpc();
+  let attempts = 0;
+  h.ctx.copyText = async () => { attempts++; throw new Error("clipboard denied"); };
+  bubbleAction(h, "history-copy-draft"); await flushRpc();
+  eq(attempts, 1);
+  eq(comp.calls.dispatch.length, 0);
+});

@@ -83,7 +83,22 @@ impl Default for AdvisorConfig {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct BotSkillsSettings {
+    pub enabled: bool,
+    pub disabled: Vec<String>,
+}
+impl Default for BotSkillsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disabled: Vec::new(),
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
+    pub bot_skills: BotSkillsSettings,
     #[serde(default)]
     pub advisor: AdvisorConfig,
     pub backend: Backend,
@@ -101,6 +116,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            bot_skills: Default::default(),
             advisor: AdvisorConfig::default(),
             backend: Backend::MuseCode,
             model_id: "muse-ember-1.1".into(),
@@ -186,6 +202,14 @@ impl Settings {
         })
     }
     pub fn validate(&self) -> Result<()> {
+        if self
+            .bot_skills
+            .disabled
+            .iter()
+            .any(|id| !crate::prompts_v3::BOT_SKILLS.iter().any(|s| s.id == id))
+        {
+            return Err(Error::Invalid);
+        }
         if !matches!(
             self.effort.as_str(),
             "low" | "medium" | "high" | "xhigh" | "max"

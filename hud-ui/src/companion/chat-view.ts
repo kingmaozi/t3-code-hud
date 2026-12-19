@@ -11,6 +11,7 @@ import {
 } from "./types";
 import type { MascotMicroPill } from "./mascot-anchor";
 import { plainDraftText } from "./chat-history";
+import { isBotSkillDisabled, QUICK_BOT_ACTIONS } from "./armory-menu";
 
 export function fillBlockLabel(reason: FillBlockReason, tr: (zh: string, en: string) => string): string {
   switch (reason) {
@@ -150,6 +151,15 @@ export function renderQuickChips(vm: BubbleViewModel, helpers: BubbleEscHelpers)
   return `<div class="t3-comp-quick-chips">` +
     chips.map(([action, label]) => `<button type="button" class="t3-comp-quick-chip" data-bubble-action="${esc(action)}"${busyDisabled}>${esc(label)}</button>`).join("") +
     `</div>`;
+}
+
+export function renderQuickSkillBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+  const { tr, esc } = helpers;
+  const buttons = QUICK_BOT_ACTIONS.map((a) => {
+    const disabled = vm.loadingText || vm.busy || isBotSkillDisabled(vm.botSkills, a.intent);
+    return `<button type="button" class="t3-comp-quick-bar-btn" data-bubble-action="bot-skill-run" data-skill-intent="${esc(a.intent)}"${disabled ? " disabled" : ""}>${esc(tr(a.zh, a.en))}</button>`;
+  }).join("");
+  return `<div class="t3-comp-quick-bar" role="toolbar" aria-label="${esc(tr("对需求快捷行动", "Quick requirement actions"))}">${buttons}</div>`;
 }
 
 export function renderChatComposerMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {

@@ -27,10 +27,18 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 fn start(args: &[String]) -> Result<()> {
     let (mut socket, mut hub, mut watch, mut ready) = (None, None, None, false);
+    let mut userdata = None;
     let mut args = args.iter();
     while let Some(key) = args.next() {
         match key.as_str() {
             "--socket" => socket = args.next().map(PathBuf::from),
+            "--userdata-dir" => {
+                userdata = Some(PathBuf::from(
+                    args.next()
+                        .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                        .ok_or(Error::Invalid)?,
+                ))
+            }
             "--hub-dir" => {
                 hub = Some(PathBuf::from(
                     args.next()
@@ -66,13 +74,19 @@ fn start(args: &[String]) -> Result<()> {
         }
         signal.store(true, Ordering::Release);
     })?;
+    if let Some(dir) = userdata {
+        service.set_userdata_dir(&dir);
+    }
+    let inspector = t3_companion::server::prewarm::spawn(service.clone(), stop.clone())?;
     if ready {
         println!(
             "{}",
             serde_json::json!({"ok":true,"pid":std::process::id(),"socket":socket,"socketPath":socket})
         );
     }
-    let result = serve(listener, service, stop, watch);
+    let result = serve(listener, service, stop.clone(), watch);
+    stop.store(true, Ordering::Release);
+    inspector.join().map_err(|_| Error::Unavailable)?;
     if fs::symlink_metadata(&socket).is_ok_and(|m| m.ino() == owned.ino() && m.dev() == owned.dev())
     {
         fs::remove_file(socket)?;

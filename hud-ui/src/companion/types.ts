@@ -1,5 +1,6 @@
 // Strongly-typed contract for the 18 companion:* gateway RPCs (API.md M2).
 // External responses are narrowed at runtime; nothing here trusts payloads.
+import { botSkillIdOf } from "./armory-menu";
 import { COMPANION_V3_ACTIONS, narrowCtoMode, type CompanionCtoMode } from "./protocol-v3";
 export {
   CLAIM_KINDS, CLAIM_POLARITIES, CLAIM_ACTORS, CLAIM_STATUSES, SYMPTOM_KINDS, COMPANION_ARMORY_INTENTS,
@@ -87,6 +88,7 @@ export function clampAdvisorInt(key: CompanionAdvisorLimitKey, value: number): n
   return Number.isFinite(value) ? Math.min(hi, Math.max(lo, Math.round(value))) : d;
 }
 
+export interface CompanionBotSkillsSettings { readonly enabled: boolean; readonly disabled: readonly string[]; }
 export interface CompanionSettings {
   readonly backend: CompanionBackend; readonly modelId: string; readonly effort: CompanionEffort;
   readonly blockApiKeyFallback: boolean; readonly enforceContributorOff: boolean; readonly timeoutSecs: number;
@@ -94,6 +96,7 @@ export interface CompanionSettings {
   readonly redaction: CompanionRedactionSettings;
   readonly supervision: { readonly l2AutoSendExperimental: boolean; readonly maxRounds: number };
   readonly advisor: CompanionAdvisorSettings;
+  readonly botSkills: CompanionBotSkillsSettings;
 }
 
 export const DEFAULT_COMPANION_SETTINGS: CompanionSettings = {
@@ -102,6 +105,7 @@ export const DEFAULT_COMPANION_SETTINGS: CompanionSettings = {
   skin: "muse-3d", livelyMotion: true, mutedThreads: [],
   redaction: { secrets: true, personal: true, kinds: {}, customWords: [], customRules: [], allowWords: [], blockKinds: [] },
   supervision: { l2AutoSendExperimental: false, maxRounds: 5 }, advisor: DEFAULT_ADVISOR_SETTINGS,
+  botSkills: { enabled: true, disabled: [] },
 };
 
 export interface CompanionModelPreset {
@@ -258,6 +262,11 @@ export function narrowCustomRule(v: unknown): CompanionCustomRule | null {
 }
 
 /** Merge a (possibly partial) gateway settings object over defaults. */
+export function narrowBotSkillsSettings(value: unknown): CompanionBotSkillsSettings {
+  const r = isRecord(value) ? value : {}, d = DEFAULT_COMPANION_SETTINGS.botSkills;
+  const disabled = narrowStringArray(r["disabled"]).map(botSkillIdOf).filter(Boolean);
+  return { enabled: boolOr(r["enabled"], d.enabled), disabled: [...new Set(disabled)] };
+}
 export function narrowSettings(value: unknown): CompanionSettings {
   const d = DEFAULT_COMPANION_SETTINGS;
   if (!isRecord(value)) return d;
@@ -298,6 +307,7 @@ export function narrowSettings(value: unknown): CompanionSettings {
       // Rust validate() rejects max_rounds == 0; floor is 1.
       maxRounds: Math.max(1, Math.round(num(sup["maxRounds"]) || d.supervision.maxRounds)),
     }, advisor: narrowAdvisorSettings(value["advisor"]),
+    botSkills: narrowBotSkillsSettings(value["botSkills"]),
   };
 }
 

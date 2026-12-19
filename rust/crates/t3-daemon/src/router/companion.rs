@@ -149,7 +149,7 @@ impl HubRouter {
             return super::deadline_error();
         }
         self.companion
-            .request(action, &payload, timeout)
+            .request(action, &payload, timeout, &self.t3_userdata_dir())
             .unwrap_or_else(|_| err_json("COMPANION_UNAVAILABLE", "Companion did not respond"))
     }
 }

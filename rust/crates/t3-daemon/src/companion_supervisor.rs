@@ -61,7 +61,7 @@ impl Supervisor {
             }),
         }
     }
-    fn start(&self, s: &mut State, timeout: Duration) -> T3Result<()> {
+    fn start(&self, s: &mut State, timeout: Duration, userdata: &std::path::Path) -> T3Result<()> {
         if !self.socket.parent().is_some_and(|p| p.is_dir()) {
             return Err(unavailable());
         }
@@ -71,6 +71,8 @@ impl Supervisor {
             .arg(&self.socket)
             .arg("--hub-dir")
             .arg(&self.hub)
+            .arg("--userdata-dir")
+            .arg(userdata)
             .arg("--watch-pid")
             .arg(std::process::id().to_string())
             .arg("--ready-json")
@@ -105,6 +107,7 @@ impl Supervisor {
         action: &str,
         payload: &Value,
         timeout: Duration,
+        userdata: &std::path::Path,
     ) -> T3Result<Value> {
         let end = Instant::now() + timeout;
         let pid = {
@@ -120,7 +123,11 @@ impl Supervisor {
                 return Err(unavailable());
             }
             if s.child.is_none()
-                && let Err(e) = self.start(&mut s, end.saturating_duration_since(Instant::now()))
+                && let Err(e) = self.start(
+                    &mut s,
+                    end.saturating_duration_since(Instant::now()),
+                    userdata,
+                )
             {
                 s.stop();
                 s.failed();
@@ -177,7 +184,8 @@ mod tests {
             s.request(
                 "companion:status",
                 &serde_json::json!({}),
-                Duration::from_millis(50)
+                Duration::from_millis(50),
+                std::path::Path::new("/nonexistent/userdata")
             )
             .is_err()
         );
@@ -187,7 +195,8 @@ mod tests {
             s.request(
                 "companion:status",
                 &serde_json::json!({}),
-                Duration::from_millis(50)
+                Duration::from_millis(50),
+                std::path::Path::new("/nonexistent/userdata")
             )
             .is_err()
         );

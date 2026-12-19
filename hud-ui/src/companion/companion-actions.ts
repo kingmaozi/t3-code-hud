@@ -1,7 +1,7 @@
 // Plugin action handlers (click/input/change) for drawer + settings panes.
 
 import type { PluginActionHandlerEntry, PluginContext } from "../drawer/types";
-import { buildBackendSwitchPatch, capCustomRules, clampMaxRounds, clampTimeoutSecs } from "./settings-tab";
+import { applyBotSkillsChange, botSkillSettingId, buildBackendSwitchPatch, capCustomRules, clampMaxRounds, clampTimeoutSecs } from "./settings-tab";
 import {
   clampAdvisorInt, companionErrorCode, isRecord, narrowAdvisorAdvice, narrowBackend, narrowProbeResult,
   narrowProjectBrief, narrowRedactionOutcome, narrowStrategyCard, narrowSupervisionPreferences, SYMPTOM_KINDS,
@@ -435,7 +435,6 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     else return false;
     return true;
   };
-
   const change = (event: Event): boolean => {
     const target = event.target as (HTMLInputElement & HTMLSelectElement) | null;
     const settings = state.settings;
@@ -487,9 +486,11 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
       else { const sym = SYMPTOM_KINDS.find((k) => k === name.slice("companionSymptom-".length)); if (sym) patch = { symptom: sym, enabled: checked }; }
       const nextPatch = patch; if (!nextPatch) return true;
       void client.applyStrategy({ op: "setPreferences", preferences: (latest) => mergeSupervisionPreference(latest, nextPatch) }).then(() => { if (isLiveTarget(client, scope)) deps.renderPanes(); }, (e) => { if (isLiveTarget(client, scope)) deps.fail(e); });
-    } else { return false; }
+    } else {
+      const id = botSkillSettingId(name); if (!id) return false;
+      save((cur) => ({ botSkills: applyBotSkillsChange(id, checked, cur.botSkills) }));
+    }
     return true;
   };
-
   return { click, input, change, keydown: null };
 }
