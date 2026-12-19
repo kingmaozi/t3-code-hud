@@ -12,8 +12,28 @@ const pkg = path.resolve(__dirname, "..");
 const release = "hud-plugin/hud-release.json";
 const binaries = ["bin/t3-hud", "bin/t3-mcp-router", "bin/t3-hub"];
 const extraFiles = [["hud-plugin/embed-server.py", "src/embed-server.py", 0o700]];
-const supported = ["1.4.1", "1.5.0", "1.5.1", "1.5.2", "1.5.3", "1.5.4", "1.5.5", "1.5.6", "1.5.7", "1.5.8"];
+const STABLE_VERSION = /^(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})\.(0|[1-9]\d{0,6})$/;
+const MIN_SUPPORTED_FROM = "1.4.1";
 const usage = "Close T3 Code first. Usage: node scripts/upgrade-hud.cjs --check | --apply | --rollback [backup-dir] [--save-renderer]";
+
+function compareVersions(a, b) {
+  const partsA = a.split(".").map(Number);
+  const partsB = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if (partsA[i] !== partsB[i]) return partsA[i] - partsB[i];
+  }
+  return 0;
+}
+
+function isSupportedUpgrade(from, target) {
+  return typeof from === "string" && typeof target === "string" &&
+    STABLE_VERSION.test(from) && STABLE_VERSION.test(target) &&
+    compareVersions(from, MIN_SUPPORTED_FROM) >= 0 && compareVersions(from, target) < 0;
+}
+
+function backupPrefix(targetVersion) {
+  return "hud-upgrade-" + targetVersion + "-";
+}
 const stat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
 
 function ensure(ok, message) {
@@ -132,13 +152,13 @@ function validateNative(version, sources, files, native) {
   }
 }
 
-function loadPackage(sources, createBundle) {
+function loadPackage(sources, createBundle, targetVersion) {
   for (const rel of ["package.json", ...Object.values(sources), ...extraFiles.map(([, src]) => src)]) {
     read(path.join(pkg, rel));
   }
   const { assembleRenderer } = require("../src/hud-release.cjs");
   const { version, files } = createBundle(pkg);
-  ensure(version === "1.5.9", "Expected the 1.5.9 release package");
+  ensure(version === targetVersion, `Expected the ${targetVersion} release package`);
   const output = {};
   for (const name of Object.keys(sources)) {
     output["hud-plugin/" + name] = image(Buffer.from(files[name]), 0o600);
@@ -192,10 +212,9 @@ function withInstallerLock(root, checkOnly, action, allowLive = false) {
   } finally { fs.rmdirSync(lock); }
 }
 
-const prefix = "hud-upgrade-1.5.9-";
 const metadata = (file) => file && { hash: file.hash, mode: file.mode };
 function apply(root, changes, from, to, allowLive = false) {
-  const backupDir = fs.mkdtempSync(path.join(root, prefix + Date.now() + "-"));
+  const backupDir = fs.mkdtempSync(path.join(root, backupPrefix(to) + Date.now() + "-"));
   const files = {};
   for (const { rel, before, after } of changes) {
     files[rel] = { before: metadata(before), after: metadata(after) };
@@ -206,7 +225,8 @@ function apply(root, changes, from, to, allowLive = false) {
   return { from, to, backupDir };
 }
 
-function rollback(root, names, arg, saveRenderer) {
+function rollback(root, names, arg, saveRenderer, targetVersion) {
+  const prefix = backupPrefix(targetVersion);
   if (!arg) {
     const last = fs.readdirSync(root).filter((name) => name.startsWith(prefix)).sort().at(-1);
     ensure(last, "No HUD upgrade backup found");
@@ -216,7 +236,7 @@ function rollback(root, names, arg, saveRenderer) {
   ensure(path.dirname(backupDir) === root && path.basename(backupDir).startsWith(prefix) &&
     directory(backupDir) && !(stat(backupDir).mode & 0o077), "Invalid or non-private backup directory");
   const manifest = JSON.parse(read(path.join(backupDir, "manifest.json")).data);
-  ensure(manifest.root === root && supported.includes(manifest.from) && manifest.to === "1.5.9" &&
+  ensure(manifest.root === root && isSupportedUpgrade(manifest.from, targetVersion) && manifest.to === targetVersion &&
     Object.keys(manifest.files).length === names.length, "Invalid backup manifest");
   let renderer;
   // Only use paths from the package allowlist, never paths supplied by a manifest.
@@ -263,17 +283,21 @@ function main(args) {
   const root = path.join(process.env.HOME, ".t3");
   ensure(directory(path.join(root, "hud-plugin")) && directory(path.join(root, "bin")), "Existing HUD required");
   read(path.join(pkg, "scripts/build-hud-update.cjs"));
+  const targetVersion = JSON.parse(read(path.join(pkg, "package.json")).data).version;
+  ensure(typeof targetVersion === "string" && STABLE_VERSION.test(targetVersion) &&
+    compareVersions(targetVersion, MIN_SUPPORTED_FROM) > 0,
+    `Expected release package version > ${MIN_SUPPORTED_FROM}`);
   const { HOT_SOURCES, OPTIONAL_HOT_SOURCES, createBundle } = require("./build-hud-update.cjs");
   const sources = { ...HOT_SOURCES, ...OPTIONAL_HOT_SOURCES };
   const names = [...Object.keys(sources).map((name) => "hud-plugin/" + name),
     ...extraFiles.map(([dest]) => dest), "hud-plugin/renderer-ui.js", ...binaries, release];
   return withInstallerLock(root, action === "--check", () => {
-    if (action === "--rollback") return rollback(root, names, backup, saveRenderer);
+    if (action === "--rollback") return rollback(root, names, backup, saveRenderer, targetVersion);
     const before = Object.fromEntries(names.map((rel) => [rel, read(path.join(root, rel), true)]));
     ensure(before[release] && before["hud-plugin/renderer-ui.js"] && before["bin/t3-hud"], "Existing HUD required");
     const from = JSON.parse(before[release].data).version;
-    ensure(supported.includes(from), "Expected installed HUD 1.4.1, 1.5.0, 1.5.1, 1.5.2, 1.5.3, 1.5.4, 1.5.5, 1.5.6, 1.5.7 or 1.5.8");
-    const { version, output } = loadPackage(sources, createBundle);
+    ensure(isSupportedUpgrade(from, targetVersion), `Expected installed HUD >= ${MIN_SUPPORTED_FROM} and < ${targetVersion}`);
+    const { version, output } = loadPackage(sources, createBundle, targetVersion);
     if (action === "--check") return { from, to: version };
     const changes = names.map((rel) => ({ rel, file: path.join(root, rel), before: before[rel], after: output[rel] }));
     return apply(root, changes, from, version, allowLive);

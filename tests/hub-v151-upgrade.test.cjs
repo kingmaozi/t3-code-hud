@@ -12,6 +12,7 @@ const { assembleRenderer } = require("../src/hud-release.cjs");
 
 const sources = { ...HOT_SOURCES, ...OPTIONAL_HOT_SOURCES };
 const repo = path.join(__dirname, "..");
+const targetVersion = JSON.parse(fs.readFileSync(path.join(repo, "package.json"), "utf8")).version;
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 const mode = (file) => fs.statSync(file).mode & 0o777;
 function write(file, data, permissions = 0o600) {
@@ -54,7 +55,7 @@ function fixture(t, version = "1.4.1") {
     const data = fs.readFileSync(path.join(pkg, sources[name]));
     return { name, sourcePath: sources[name], bytes: data.length, sha256: sha(data) };
   });
-  const info = { ok: true, binary: "t3-hub", version: "1.5.9", assets,
+  const info = { ok: true, binary: "t3-hub", version: targetVersion, assets,
     capabilities: { rustDaemon: true, rustMemory: true, embeddedAssets: true, mcpMemoryOnly: true } };
   const binary = path.join(pkg, "bin/t3-hub");
   function updateProbe() {
@@ -108,14 +109,14 @@ fs.renameSync = function (src, dest) {
   return { home, root, pkg, hud, run, info, updateProbe };
 }
 
-for (const version of ["1.4.1", "1.5.0", "1.5.1", "1.5.2", "1.5.3", "1.5.4", "1.5.5", "1.5.6", "1.5.7", "1.5.8"]) {
+for (const version of ["1.4.1", "1.5.0", "1.5.8", "1.5.9", "1.6.0", "1.6.3", "1.6.4", "1.6.5"]) {
   test(`offline HUD ${version} upgrade and rollback preserve private files, modes and old-only files`, (t) => {
     const { root, pkg, hud, run } = fixture(t, version);
     const original = snapshot(root);
-    assert.deepEqual(run(["--check"]), { ok: true, from: version, to: "1.5.9" });
+    assert.deepEqual(run(["--check"]), { ok: true, from: version, to: targetVersion });
     assert.deepEqual(snapshot(root, true), original);
     const { backupDir } = run(["--apply"]);
-    assert.match(path.basename(backupDir), /^hud-upgrade-1\.5\.9-/);
+    assert.match(path.basename(backupDir), new RegExp(`^hud-upgrade-${targetVersion.replace(/\./g, "\\.")}-`));
     assert.equal(mode(backupDir), 0o700);
     assert.equal(mode(path.join(backupDir, "manifest.json")), 0o600);
     const installed = snapshot(root);
@@ -128,9 +129,9 @@ for (const version of ["1.4.1", "1.5.0", "1.5.1", "1.5.2", "1.5.3", "1.5.4", "1.
       expected[rel] = [0o700, sha(fs.readFileSync(path.join(pkg, rel)))];
     }
     const renderer = assembleRenderer(fs.readFileSync(path.join(pkg, "src/renderer-ui.js"), "utf8"),
-      fs.readFileSync(path.join(pkg, "src/hub-drawer-ui.js"), "utf8"), { version: "1.5.9" });
+      fs.readFileSync(path.join(pkg, "src/hub-drawer-ui.js"), "utf8"), { version: targetVersion });
     expected["hud-plugin/renderer-ui.js"] = [0o600, sha(renderer)];
-    expected["hud-plugin/hud-release.json"] = [0o600, sha('{"version":"1.5.9"}\n')];
+    expected["hud-plugin/hud-release.json"] = [0o600, sha(JSON.stringify({ version: targetVersion }) + "\n")];
     assert.deepEqual(installed, expected);
     write(path.join(hud, "config.json"), "user changed setting");
     original["hud-plugin/config.json"] = [0o600, sha("user changed setting")];
@@ -145,7 +146,7 @@ test("rejects stale native version, missing capabilities, mismatched or duplicat
   info.version = "1.5.8";
   updateProbe();
   run(["--apply"], /version does not match/);
-  info.version = "1.5.9";
+  info.version = targetVersion;
   info.capabilities.embeddedAssets = false;
   updateProbe();
   run(["--check"], /capability/);
@@ -161,7 +162,7 @@ test("rejects stale native version, missing capabilities, mismatched or duplicat
   assert.deepEqual(snapshot(root, true), original);
 });
 
-for (const version of ["1.5.9", "1.4.0"]) {
+for (const version of ["1.4.0", targetVersion, "9.9.9", "1.6.0-beta.1"]) {
   test(`rejects unsupported installed HUD ${version} without changing any files`, (t) => {
     const { root, run } = fixture(t, version);
     const original = snapshot(root, true);
@@ -171,7 +172,7 @@ for (const version of ["1.5.9", "1.4.0"]) {
 }
 
 test("refuses absent installs, unexpected options and incomplete packages", (t) => {
-  const { root, run, pkg, hud } = fixture(t, "1.5.9");
+  const { root, run, pkg, hud } = fixture(t, targetVersion);
   const original = snapshot(root);
   run(["--apply", "--save-renderer"], /Usage/);
   run([], /Usage/);
@@ -274,14 +275,14 @@ test("allow-live-hud skips only active.pid during --check/--apply while still en
   const activePid = path.join(hud, "run/active.pid");
   write(activePid, String(process.pid));
   run(["--check"], /active HUD/);
-  assert.deepEqual(run(["--check", "--allow-live-hud"]), { ok: true, from: "1.5.6", to: "1.5.9" });
+  assert.deepEqual(run(["--check", "--allow-live-hud"]), { ok: true, from: "1.5.6", to: targetVersion });
   const updLock = path.join(hud, "run/hud-update-pending.json");
   write(updLock, "{}");
   run(["--apply", "--allow-live-hud"], /pending/);
   fs.unlinkSync(updLock);
   const applied = run(["--apply", "--allow-live-hud"]);
   assert.equal(applied.from, "1.5.6");
-  assert.equal(applied.to, "1.5.9");
-  assert.equal(JSON.parse(fs.readFileSync(path.join(hud, "hud-release.json"), "utf8")).version, "1.5.9");
+  assert.equal(applied.to, targetVersion);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(hud, "hud-release.json"), "utf8")).version, targetVersion);
   run(["--rollback", "--allow-live-hud"], /Usage:/);
 });
