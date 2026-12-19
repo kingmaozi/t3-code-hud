@@ -36,13 +36,6 @@ impl Service {
         };
         let text = p["text"].as_str().unwrap_or_default();
         let local = scope.environment_id == "local";
-        let purpose = if !auto {
-            Purpose::Manual
-        } else if cfg.supervision.l2_auto_send_experimental {
-            Purpose::Execution
-        } else {
-            Purpose::Supervision
-        };
         let request = match p.get("requestId") {
             Some(v) => v
                 .as_str()
@@ -89,7 +82,14 @@ impl Service {
             return Err(Error::Unavailable);
         }
         let sequence = state.report["sequence"].as_i64().unwrap_or_default();
-        let supervising = state.supervising;
+        let supervising = state.supervising();
+        let purpose = if !auto {
+            Purpose::Manual
+        } else if cfg.supervision.l2_auto_send_experimental && state.l2_authorized() {
+            Purpose::Execution
+        } else {
+            Purpose::Supervision
+        };
         let db = state.store.as_mut().ok_or(Error::Unavailable)?;
         let mut session = Session::read(&db.db, scope)?;
         if !auto && let Some(analysis) = db.replay(scope, &request)? {
@@ -171,7 +171,8 @@ impl Service {
             {
                 return Err(Error::CasConflict);
             }
-            let live_supervising = state.supervising;
+            let live_l2_authorized =
+                state.l2_authorized() && cfg.supervision.l2_auto_send_experimental;
             let db = state.store.as_mut().ok_or(Error::Unavailable)?;
             let live = Session::read(&db.db, scope)?;
             if (live.generation, live.revision) != (session.generation, session.revision)
@@ -209,7 +210,7 @@ impl Service {
             let execution_draft = supervision::resolve_execution_draft(
                 purpose,
                 exec_intent,
-                live_supervising,
+                live_l2_authorized,
                 cfg.muted_threads.contains(&scope.thread_id),
                 session.rounds(),
                 u64::from(cfg.supervision.max_rounds),

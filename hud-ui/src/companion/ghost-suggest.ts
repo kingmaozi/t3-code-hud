@@ -8,6 +8,7 @@ import { collectComposerGuardState, evaluateFillGuards, inspectDocEmpty, safeFil
 export interface GhostSuggestDeps {
   readonly document?: Document | null; readonly window?: Window | null;
   readonly safeFill?: (text: string) => SafeFillResult | { readonly filled: boolean; readonly reason?: string }; readonly now?: () => number;
+  readonly onAutoDismiss?: (info: { readonly sequence: number; readonly scopeSignature: string }) => void;
 }
 export interface GhostSuggestShowOpts {
   readonly sequence?: number; readonly scopeKey?: string; readonly guard?: () => boolean;
@@ -21,7 +22,7 @@ export interface GhostSuggestController {
   suspend(): void; invalidate(): void; dismiss(): void;
   beginSending(): void; confirmSending(): void; failSending(): void;
   currentCandidate(): SuggestionCandidate | null; revalidate(): void;
-  clear(): void; reset(): void; dispose(): void; isVisible(): boolean; currentText(): string | null;
+  clear(): void; reset(): void; dispose(): void; isVisible(): boolean; currentText(): string | null; isComposerEmpty(): boolean; wasDismissed(sequence: number, scopeKey?: string): boolean;
 }
 const GHOST_ID = "t3-hud-prompt-ghost";
 const NATIVE_SUGGESTION_SELECTOR = '[data-prompt-suggestion],[data-slot="prompt-suggestion"],[data-testid="prompt-suggestion"]';
@@ -77,9 +78,15 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
   let activeSequence: number | null = null, activeScopeKey: string | undefined, activeGuard: (() => boolean) | undefined;
   let ghostEl: HTMLElement | null = null, activeEditor: Element | null = null, boundEditor: Element | null = null, savedHost: Element | null = null;
   let editorObserver: MutationObserverLike | null = null;
+  let mutateFrame: number | null = null;
   let savedEditorPlaceholder: { el: Element; value: string } | null = null;
   let pendingShow: { text: string; opts: GhostSuggestShowOpts; pendingScopeKey?: string; guard?: () => boolean } | null = null;
   const savedPlaceholders: Array<{ el: Element; visibility: string }> = [], dismissedSequences = new Set<string>(), listeners: Array<() => void> = [], editorDisposers: Array<() => void> = [];
+  const cancelFrame = (): void => {
+    if (mutateFrame === null) return;
+    const id = mutateFrame; mutateFrame = null;
+    try { if (win && typeof win.cancelAnimationFrame === "function") win.cancelAnimationFrame(id); } catch { /* ignore */ }
+  };
   const removeListeners = (): void => { for (const off of listeners.splice(0)) { try { off(); } catch { /* detached */ } } globalListenersAttached = false; pendingListenerAttached = false; };
   const removeEditorListeners = (): void => {
     if (editorObserver) { try { editorObserver.disconnect(); } catch { /* detached */ } editorObserver = null; }
@@ -106,17 +113,23 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
     visible = false;
   };
   const resetActiveFields = (): void => { activeEditor = null; activeSequence = null; activeScopeKey = undefined; activeGuard = undefined; fullText = ""; };
-  const invalidate = (): void => { stopSending(); readSync = undefined; pendingShow = null; teardownView(); removeListeners(); removeEditorListeners(); store.invalidate(); resetActiveFields(); viewState = "none"; };
+  const invalidate = (): void => { cancelFrame(); stopSending(); readSync = undefined; pendingShow = null; teardownView(); removeListeners(); removeEditorListeners(); store.invalidate(); resetActiveFields(); viewState = "none"; };
   const clear = (): void => { invalidate(); };
   const suspend = (): void => { if (!store.current()) { teardownView(); viewState = "none"; return; } teardownView(); store.suspend(); viewState = "suspended"; };
   const dismiss = (): void => {
     const cand = store.current();
+    let autoInfo: { readonly sequence: number; readonly scopeSignature: string } | null = null;
     if (cand) {
-      if (cand.source === "auto" && cand.sourceSequence !== null) recordDismissedKey(dismissKeyOf(cand.scopeSignature, cand.sourceSequence));
+      if (cand.source === "auto" && cand.sourceSequence !== null) {
+        recordDismissedKey(dismissKeyOf(cand.scopeSignature, cand.sourceSequence));
+        autoInfo = { sequence: cand.sourceSequence, scopeSignature: cand.scopeSignature };
+      }
     } else if (activeSequence !== null) {
       recordDismissedKey(dismissKeyOf(activeScopeKey, activeSequence));
+      autoInfo = { sequence: activeSequence, scopeSignature: activeScopeKey ?? "" };
     }
     invalidate();
+    if (autoInfo) { try { deps.onAutoDismiss?.(autoInfo); } catch { /* ignore */ } }
   };
   const beginSending = (): void => {
     if (!store.current() || viewState === "sending") return;
@@ -151,6 +164,17 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
       if (!evaluateFillGuards({ ...collected.guards, docEmpty: domEmpty }).ok) return null;
     }
     return editor;
+  };
+  const cheapNonEmpty = (): boolean => {
+    try {
+      if (!doc) return false;
+      let editor = boundEditor;
+      if (!editor) {
+        const shell = findMainComposerShell(doc);
+        editor = shell ? (safeQuery(shell, '[data-testid="composer-editor"]') ?? shell) : null;
+      }
+      return editor ? (editor.textContent ?? "").trim().length > 0 : false;
+    } catch { return false; }
   };
   const isEditorEmptyNow = (): boolean => {
     try {
@@ -224,11 +248,21 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
     if (editor) ensureEditorListeners(editor);
   };
   const onCompositionStart = (): void => { if (filling) return; rebindIfEditorReplaced(); if (viewState === "sending" || !store.current()) return; suspend(); };
-  const onEditorMutate = (): void => {
+  const flushMutate = (): void => {
     if (filling) return;
     rebindIfEditorReplaced();
     if (viewState === "sending" || !store.current()) return;
     if (isEditorEmptyNow() && evalGuard(activeGuard)) { const cur = store.current(); if (cur) showCandidate(cur); } else { suspend(); }
+  };
+  const onEditorMutate = (): void => {
+    if (filling) return;
+    if (!visible && store.current() && cheapNonEmpty()) return;
+    if (win && typeof win.requestAnimationFrame === "function") {
+      if (mutateFrame !== null) return;
+      mutateFrame = win.requestAnimationFrame(() => { mutateFrame = null; flushMutate(); });
+    } else {
+      flushMutate();
+    }
   };
   const onVisibilityChange = (): void => {
     if (disposed || !doc || (doc as { hidden?: boolean }).hidden === true || !pendingShow) return;
@@ -403,7 +437,9 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
   return {
     show, showCandidate, showLive, suspend, invalidate, dismiss, beginSending, confirmSending, failSending,
     currentCandidate: (): SuggestionCandidate | null => store.current(), revalidate, clear,
-    reset(): void { clear(); }, dispose(): void { disposed = true; clear(); dismissedSequences.clear(); },
+    reset(): void { clear(); }, dispose(): void { disposed = true; cancelFrame(); clear(); dismissedSequences.clear(); },
     isVisible: (): boolean => visible, currentText: (): string | null => (visible ? fullText : null),
+    isComposerEmpty: (): boolean => (disposed || cheapNonEmpty() ? false : isEditorEmptyNow()),
+    wasDismissed: (sequence: number, scopeKey?: string): boolean => dismissedSequences.has(dismissKeyOf(scopeKey, sequence)),
   };
 }

@@ -41,6 +41,7 @@ export function plainErrorText(code: string, tr: (zh: string, en: string) => str
     case "PROJECT_MISMATCH": return tr("当前会话还没对齐，我先不发请求。", "Session scope not ready — no request sent.");
     case "REVISION_CONFLICT": return tr("项目记忆刚被更新过，我已刷新到最新版，草稿还留着，请再点一次。", "Project memory just changed — refreshed to the latest. Your draft is kept; please try again.");
     case "SIZE_LIMIT_EXCEEDED": return tr("项目战略卡太满了，这条没存下，我没有丢掉任何一条旧记录。", "The strategy card is full — this entry was not saved and nothing old was dropped.");
+    case "PROTOCOL_RETIRED": return tr("小助手前后端版本不对齐，这次没发出去任何东西，刷新或更新后再试。", "Companion client and backend versions do not match — nothing was sent. Reload or update and try again.");
     default: return tr("小助手出了点问题，我先停在这里。", "Something went wrong — stopping here.");
   }
 }
@@ -63,7 +64,7 @@ export function deriveMicroPill(s: MicroPillSnapshot): MascotMicroPill | null {
   ) {
     return { text: "!", tone: "warn" };
   }
-  if (s.adviceFresh || (s.hint?.available && s.hint.triggerReason)) return { text: "!", tone: "warn" };
+  if (s.adviceFresh) return { text: "!", tone: "warn" };
   return null;
 }
 

@@ -22,7 +22,8 @@ export function createL2Permit(client: CompanionClient, visible: () => boolean) 
     const ts = state.threadState, target = client.loadedScope(), settings = state.settings;
     if (!client.isProtocolV3() || input.schemaVersion !== 3 || state.lastFinal?.schema_version !== 3
         || state.lastFinal.execution_intent !== input.executionIntent || !visible() || !target || target.remote
-        || !isLiveTarget(client, target) || !ts || !ts.supervising || ts.muted || client.isConfigSaving()
+        || !isLiveTarget(client, target) || !ts || !ts.supervising || ts.supervisionLevel === "l1" || ts.supervisionLevel === "off"
+        || ts.muted || client.isConfigSaving()
         || !settings?.supervision.l2AutoSendExperimental
         || !ts.sync || ts.sync.sequence <= 0 || ts.sync.sequence !== input.sourceSequence
         || ts.sync.state === "running" || ts.sync.state === "waiting_user" || authorizationChanged(input)) return false;

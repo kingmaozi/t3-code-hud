@@ -1,7 +1,7 @@
 import type { PluginContext } from "../drawer/types";
 import type { CompanionClient, LoadedScope } from "./companion-client";
-import { scopeSignatureOf } from "./protocol-v3";
-import { extractRouteEnvId, isRecord, sameEnvironment, type CompanionScopeInput } from "./types";
+import { scopeSignatureOf, type CompanionSessionMeta } from "./protocol-v3";
+import { extractRouteEnvId, isRecord, sameEnvironment, type CompanionScopeInput, type CompanionScopeResult, type CompanionThreadState } from "./types";
 import { projectionIdentity, type createRemoteProjectionReader } from "./remote-projection";
 
 type Rec = Record<string, unknown>;
@@ -89,4 +89,213 @@ export function liveTargetSnapshot(
   }
   void client.loadThread();
   return null;
+}
+
+export type SupervisionLevel = "off" | "l1" | "l2";
+
+export function narrowSupervisionLevel(v: unknown): SupervisionLevel | undefined {
+  return v === "off" || v === "l1" || v === "l2" ? v : undefined;
+}
+
+export function applySuperviseWriteResult(
+  ts: CompanionThreadState,
+  res: Record<string, unknown>,
+  currentIntent: boolean,
+): CompanionThreadState {
+  const rev = res["sessionRevision"], auth = res["authGeneration"];
+  const supervising = currentIntent ? res["supervising"] === true : ts.supervising;
+  const lvl = narrowSupervisionLevel(res["supervisionLevel"]);
+  const ms = typeof res["manualStopped"] === "boolean" ? res["manualStopped"] : undefined;
+  const versioned = typeof rev === "number" && Number.isSafeInteger(rev) && typeof auth === "number" && Number.isSafeInteger(auth) && auth >= 0;
+  return {
+    ...ts,
+    supervising,
+    ...(currentIntent && lvl !== undefined ? { supervisionLevel: lvl } : {}),
+    ...(currentIntent && ms !== undefined ? { manualStopped: ms } : {}),
+    sessionRevision: versioned ? rev : ts.sessionRevision,
+    authGeneration: versioned ? Math.max(ts.authGeneration, auth) : -1,
+  };
+}
+
+export function mergeStaleThreadMeta(
+  ts: CompanionThreadState,
+  sessionMeta: CompanionSessionMeta,
+  prev: CompanionThreadState | null,
+): CompanionThreadState {
+  return {
+    ...ts,
+    ...sessionMeta,
+    pendingL2: sessionMeta.pendingL2 ?? ts.pendingL2,
+    supervising: prev?.supervising ?? ts.supervising,
+    ...(prev?.supervisionLevel !== undefined ? { supervisionLevel: prev.supervisionLevel } : {}),
+    ...(prev?.manualStopped !== undefined ? { manualStopped: prev.manualStopped } : {}),
+    authGeneration: prev?.authGeneration === -1 ? -1 : Math.max(prev?.authGeneration ?? -1, ts.authGeneration),
+    rounds: Math.max(ts.rounds, sessionMeta.rounds),
+  };
+}
+
+export interface ScopeFlagStore {
+  readonly autoArmedScopes: Set<string>;
+  readonly stoppedScopes: Set<string>;
+  readonly autoArmedOverflow: boolean;
+  ownedAutoPayload: Record<string, unknown> | null;
+  persist(): void;
+}
+
+export function canInheritInitialL2(
+  store: ScopeFlagStore,
+  sig: string,
+  level: SupervisionLevel | undefined,
+  hasLocalRef: boolean,
+): boolean {
+  if (level === "l1" || level === "off" || hasLocalRef) return false;
+  if (sig && store.autoArmedScopes.has(sig)) return false;
+  if (level === "l2") return true;
+  return !store.autoArmedOverflow;
+}
+
+export function nextInitialBackendKey(input: {
+  readonly prev: string; readonly curKey: string; readonly curSig: string; readonly hasLocalRef: boolean;
+  readonly scopeSwitched: boolean; readonly ts: CompanionThreadState | null; readonly l2Enabled: boolean | undefined;
+  readonly scopeFlags: ScopeFlagStore;
+}): string {
+  const { prev, curKey, curSig, hasLocalRef, scopeSwitched, ts, l2Enabled, scopeFlags } = input;
+  const canInherit = canInheritInitialL2(scopeFlags, curSig, ts?.supervisionLevel, hasLocalRef);
+  if (ts?.supervising === true && l2Enabled !== false && !scopeSwitched && curKey && canInherit) return curKey;
+  if (curKey && prev === curKey && !canInherit) return "";
+  return prev;
+}
+
+export function computeAutopilotEffective(input: {
+  readonly scope: CompanionScopeResult; readonly key: string; readonly sig: string; readonly hasLocalRef: boolean;
+  readonly ts: CompanionThreadState | null; readonly l2Enabled: boolean; readonly protocolV3: boolean;
+  readonly hardStopped: boolean; readonly scopeSwitched: boolean; readonly initialBackendKey: string;
+  readonly autopilotArmedThreads: ReadonlySet<string>; readonly manualStoppedThreads: ReadonlySet<string>;
+  readonly scopeFlags: ScopeFlagStore;
+}): boolean {
+  const { scope, key, sig, hasLocalRef, ts, l2Enabled, protocolV3, hardStopped, scopeSwitched, initialBackendKey, autopilotArmedThreads, manualStoppedThreads, scopeFlags } = input;
+  const lvl = ts?.supervisionLevel;
+  const explicitlyArmed = Boolean(key && autopilotArmedThreads.has(key));
+  const inherited = Boolean(key && !scopeSwitched && initialBackendKey === key && canInheritInitialL2(scopeFlags, sig, lvl, hasLocalRef));
+  return Boolean(key && scope.ok && !scope.remote && ts?.supervising && !ts.muted && ts.manualStopped !== true
+    && lvl !== "l1" && lvl !== "off" && protocolV3 && l2Enabled && !hardStopped
+    && !(sig && scopeFlags.autoArmedScopes.has(sig)) && (explicitlyArmed || inherited)
+    && !manualStoppedThreads.has(key) && !(sig && scopeFlags.stoppedScopes.has(sig)));
+}
+
+export function resolveDisposeAutoStop(input: {
+  readonly lastScopePayload: Record<string, string> | null; readonly lastScopeRemote: boolean;
+  readonly autoArmedScopePayload: Record<string, unknown> | null; readonly curKey: string;
+  readonly ts: CompanionThreadState | null; readonly l2Enabled: boolean;
+  readonly autopilotArmedThreads: ReadonlySet<string>; readonly manualStoppedThreads: ReadonlySet<string>;
+  readonly scopeFlags: ScopeFlagStore;
+}): Record<string, unknown> | null {
+  const { autoArmedScopePayload, curKey, ts, l2Enabled, autopilotArmedThreads } = input;
+  if (!l2Enabled) return null;
+  const explicitL2 = Boolean((curKey && autopilotArmedThreads.has(curKey)) || ts?.supervisionLevel === "l2");
+  if (explicitL2) return null;
+  return autoArmedScopePayload ? { ...autoArmedScopePayload, level: "l1", auto: true } : null;
+}
+
+declare global {
+  interface Window {
+    __t3HubCompanionScopeFlags?: ScopeFlagStore;
+  }
+}
+
+const SCOPE_FLAGS_STORAGE_KEY = "t3.hub.companion.scopeFlags.v1";
+
+function readStorage(): { storage: Storage | null; failed: boolean } {
+  try {
+    return {
+      storage: typeof window !== "undefined" && window.sessionStorage ? window.sessionStorage : null,
+      failed: false,
+    };
+  } catch {
+    return { storage: null, failed: true };
+  }
+}
+
+function trimSet(set: Set<string>, max = 128): string[] {
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+  return [...set];
+}
+
+export function getCompanionScopeFlags(): ScopeFlagStore {
+  const win = typeof window !== "undefined" ? window : null;
+  if (win?.__t3HubCompanionScopeFlags) return win.__t3HubCompanionScopeFlags;
+  const autoArmedScopes = new Set<string>();
+  const stoppedScopes = new Set<string>();
+  let overflow = false;
+  const initial = readStorage();
+  if (initial.failed) overflow = true;
+  if (initial.storage) {
+    try {
+      const raw = initial.storage.getItem(SCOPE_FLAGS_STORAGE_KEY);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (!isRecord(parsed)) {
+          overflow = true;
+        } else {
+          if (parsed["o"] === 1 || parsed["o"] === true || parsed["autoArmedOverflow"] === true) overflow = true;
+          const hasAuto = parsed["autoArmed"] !== undefined;
+          const hasStopped = parsed["stopped"] !== undefined;
+          if ((hasAuto && !Array.isArray(parsed["autoArmed"])) || (hasStopped && !Array.isArray(parsed["stopped"]))) {
+            overflow = true;
+          } else if (!overflow && !hasAuto && !hasStopped) {
+            overflow = true;
+          }
+          if (Array.isArray(parsed["autoArmed"])) {
+            for (const item of parsed["autoArmed"]) {
+              if (typeof item === "string" && item) autoArmedScopes.add(item);
+              else overflow = true;
+            }
+          }
+          if (Array.isArray(parsed["stopped"])) {
+            for (const item of parsed["stopped"]) {
+              if (typeof item === "string" && item) stoppedScopes.add(item);
+            }
+          }
+          if (autoArmedScopes.size > 128) {
+            overflow = true;
+            trimSet(autoArmedScopes, 128);
+          }
+        }
+      }
+    } catch {
+      overflow = true;
+    }
+  }
+  const store: ScopeFlagStore = {
+    autoArmedScopes,
+    stoppedScopes,
+    ownedAutoPayload: null,
+    get autoArmedOverflow(): boolean { return overflow; },
+    persist(): void {
+      if (autoArmedScopes.size > 128) overflow = true;
+      const autoArmed = trimSet(autoArmedScopes, 128);
+      const stopped = trimSet(stoppedScopes, 128);
+      const { storage: st, failed } = readStorage();
+      if (failed) { overflow = true; return; }
+      if (!st) return;
+      const payload = overflow ? JSON.stringify({ o: 1, autoArmed, stopped }) : JSON.stringify({ autoArmed, stopped });
+      try {
+        st.setItem(SCOPE_FLAGS_STORAGE_KEY, payload);
+      } catch {
+        overflow = true;
+        try { st.removeItem(SCOPE_FLAGS_STORAGE_KEY); } catch { /* ignore */ }
+        try { st.setItem(SCOPE_FLAGS_STORAGE_KEY, '{"o":1}'); } catch { /* quota/private */ }
+      }
+    },
+  };
+  if (win) {
+    try {
+      Object.defineProperty(win, "__t3HubCompanionScopeFlags", { value: store, enumerable: false, configurable: true, writable: true });
+    } catch { /* non-extensible window */ }
+  }
+  return store;
 }

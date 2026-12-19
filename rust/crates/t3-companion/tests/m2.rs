@@ -1487,8 +1487,10 @@ fn wave11a_l1_passive_unbounded_and_l2_autopilot_capped_under_human_echo() -> Te
         &json!({"config":{"supervision":{"maxRounds":2,"l2AutoSendExperimental":true}}}),
     );
     assert_eq!(set_l2["ok"], true, "{set_l2}");
+    let mut start_l2 = p.clone();
+    start_l2["level"] = json!("l2");
     assert_eq!(
-        service.dispatch("companion:supervise:start", &p)["supervising"],
+        service.dispatch("companion:supervise:start", &start_l2)["supervising"],
         true
     );
     let first = service.dispatch("companion:analyze", &auto);
@@ -1512,7 +1514,7 @@ fn wave11a_l1_passive_unbounded_and_l2_autopilot_capped_under_human_echo() -> Te
         let report = service.dispatch("companion:session:apply", &a);
         assert_eq!(report["rounds"], n, "{report}");
         service.dispatch("companion:supervise:stop", &p);
-        service.dispatch("companion:supervise:start", &p);
+        service.dispatch("companion:supervise:start", &start_l2);
     };
     sent(1);
     src.execute_batch(

@@ -15,18 +15,23 @@ export interface SupervisionDeps {
   readonly epoch: () => number;
   readonly snapshot: () => SupervisionSnapshot;
   readonly runAnalyze: (mode: "verdict" | "translate_question" | "director", opts: { readonly automatic: true }) => Promise<void>;
-  readonly runAdvisor?: (opts: { readonly automatic: boolean; readonly trigger: string }) => Promise<void>;
   readonly refresh: () => Promise<void>;
   readonly isDocumentHidden: () => boolean;
   readonly later: (fn: () => void, delay: number) => ReturnType<typeof setTimeout>;
   readonly cancelTimer: (tid: ReturnType<typeof setTimeout>) => void;
   readonly now?: () => number;
   readonly isAutopilotEffective?: () => boolean;
+  readonly scopeSignature?: () => string;
+  readonly isComposerEmpty?: () => boolean;
+  readonly hasLiveSuggestion?: () => boolean;
+  readonly wasSuggestionDismissed?: (sequence: number) => boolean;
 }
 
 export interface SupervisionController {
   /** Re-evaluate the trigger after a fresh thread-state load. */
   maybeRun(): Promise<void>;
+  /** Record that the document transitioned to hidden even if maybeRun never runs in background. */
+  markHidden(): void;
   /** Feed a task-runtime isRunning sample; returns true on a true->false edge. */
   onTaskRuntime(running: boolean | null): boolean;
   startFallback(): void;
@@ -40,22 +45,24 @@ const FRESH_WINDOW_MS = 5 * 60 * 1000;
 
 interface EpochState {
   epoch: number;
+  scopeSig: string;
   busy: boolean;
   sequence: number;
-  advisorKey: string;
   firstSequence: number | null;
   firstLastMessageAtMs: number | null;
   pendingEdge: boolean;
   edgeRetries: number;
   lastRunning: boolean | null;
+  sawHidden: boolean;
 }
 
 export function createSupervisionController(deps: SupervisionDeps): SupervisionController {
-  const newEpochState = (epoch: number): EpochState => ({
-    epoch, busy: false, sequence: -1, advisorKey: "",
-    firstSequence: null, firstLastMessageAtMs: null, pendingEdge: false, edgeRetries: 0, lastRunning: null,
+  const newEpochState = (epoch: number, scopeSig: string): EpochState => ({
+    epoch, scopeSig, busy: false, sequence: -1,
+    firstSequence: null, firstLastMessageAtMs: null, pendingEdge: false, edgeRetries: 0, lastRunning: null, sawHidden: false,
   });
-  let current: EpochState = newEpochState(deps.epoch());
+  let current: EpochState = newEpochState(deps.epoch(), deps.scopeSignature?.() ?? "");
+  const coldStartTriedKeys = new Set<string>();
   let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
   let edgeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
@@ -69,9 +76,14 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
   };
   const syncEpoch = (): EpochState => {
     const epoch = deps.epoch();
+    const sig = deps.scopeSignature?.() ?? "";
     if (epoch !== current.epoch) {
       cancelEdgeRetry();
-      current = newEpochState(epoch);
+      const carryEdge = Boolean(sig && sig === current.scopeSig && current.pendingEdge);
+      current = newEpochState(epoch, sig);
+      if (carryEdge) current.pendingEdge = true;
+    } else if (!current.scopeSig && sig) {
+      current.scopeSig = sig;
     }
     return current;
   };
@@ -79,12 +91,17 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
   const maybeRun = async (): Promise<void> => {
     if (isDisposed()) return;
     const run = syncEpoch();
-    if (deps.isDocumentHidden()) cancelEdgeRetry();
+    if (deps.isDocumentHidden()) {
+      run.sawHidden = true;
+      cancelEdgeRetry();
+    }
     if (run.busy) return;
     let { threadState, settings, busyOp } = deps.snapshot();
     if (!threadState?.supervising || threadState.muted) return;
     let sync = threadState.sync;
     if (!sync) return;
+    const wakeCatchUp = run.sawHidden;
+    if (!deps.isDocumentHidden()) run.sawHidden = false;
     if (run.firstSequence === null) {
       run.firstSequence = sync.sequence;
       run.firstLastMessageAtMs = typeof threadState.lastMessageAtMs === "number" && Number.isFinite(threadState.lastMessageAtMs)
@@ -96,6 +113,14 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
       ? deps.isAutopilotEffective()
       : settings?.supervision.l2AutoSendExperimental === true;
     let withinRoundBudget = !autopilotEffective || threadState.rounds < maxRounds;
+    const nowMs = (deps.now ?? Date.now)();
+    const lastMsgMs = threadState.lastMessageAtMs;
+    const recentMessage = typeof lastMsgMs === "number" && Number.isFinite(lastMsgMs) && lastMsgMs > 0
+      && (nowMs - lastMsgMs) <= FRESH_WINDOW_MS;
+    const msgAdvanced =
+      (run.firstSequence !== null && sync.sequence > run.firstSequence && sync.changed > 0) ||
+      (typeof lastMsgMs === "number" && run.firstLastMessageAtMs !== null && lastMsgMs > run.firstLastMessageAtMs);
+    const fresh = run.pendingEdge || msgAdvanced || recentMessage || autopilotEffective;
     if (
       !deps.isDocumentHidden() &&
       withinRoundBudget &&
@@ -105,14 +130,6 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
       run.sequence !== sync.sequence &&
       busyOp !== "analyze"
     ) {
-      const nowMs = (deps.now ?? Date.now)();
-      const lastMsgMs = threadState.lastMessageAtMs;
-      const recentMessage = typeof lastMsgMs === "number" && Number.isFinite(lastMsgMs) && lastMsgMs > 0
-        && (nowMs - lastMsgMs) <= FRESH_WINDOW_MS;
-      const msgAdvanced =
-        (run.firstSequence !== null && sync.sequence > run.firstSequence && sync.changed > 0) ||
-        (typeof lastMsgMs === "number" && run.firstLastMessageAtMs !== null && lastMsgMs > run.firstLastMessageAtMs);
-      const fresh = run.pendingEdge || msgAdvanced || recentMessage || autopilotEffective;
       if (fresh) {
         run.busy = true;
         run.sequence = sync.sequence;
@@ -139,6 +156,37 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
           ? deps.isAutopilotEffective()
           : settings?.supervision.l2AutoSendExperimental === true;
         withinRoundBudget = !nextAutopilot || threadState.rounds < nextMaxRounds;
+      } else {
+        const sig = deps.scopeSignature?.() ?? "";
+        const coldKey = sig ? `${sig}:${sync.sequence}` : "";
+        const neverAnalyzed = threadState.analyzedThrough === 0;
+        const realAdvance = sync.changed > 0 && run.firstSequence !== null && sync.sequence > run.firstSequence;
+        if (
+          sig &&
+          !coldStartTriedKeys.has(coldKey) &&
+          (sync.state === "candidate_done" || sync.state === "idle") &&
+          sync.sequence > threadState.analyzedThrough &&
+          typeof lastMsgMs === "number" && Number.isFinite(lastMsgMs) && lastMsgMs > 0 &&
+          !autopilotEffective &&
+          settings?.supervision.l2AutoSendExperimental !== true &&
+          !threadState.tabSuggestion &&
+          (neverAnalyzed || wakeCatchUp || realAdvance) &&
+          deps.isComposerEmpty?.() === true &&
+          deps.hasLiveSuggestion?.() === false &&
+          deps.wasSuggestionDismissed?.(sync.sequence) !== true
+        ) {
+          if (coldStartTriedKeys.size > 128) coldStartTriedKeys.clear();
+          coldStartTriedKeys.add(coldKey);
+          run.busy = true;
+          run.sequence = sync.sequence;
+          try {
+            await deps.runAnalyze("director", { automatic: true });
+          } catch {
+            // runAnalyze surfaces its own errors; the trigger must never throw.
+          } finally {
+            run.busy = false;
+          }
+        }
       }
     }
     if (deps.isDocumentHidden()) {
@@ -167,26 +215,6 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
     } else {
       cancelEdgeRetry();
       if (sync.state === "interrupted") run.pendingEdge = false;
-    }
-    // M7.1 advisor radar: runs after director regardless of sync.state, deduped per
-    // epoch+trigger+autoRunsUsed+sequence so polling never double-spends.
-    const hint = threadState.advisorHint;
-    const advisor = settings?.advisor;
-    if (!deps.isDocumentHidden() && deps.runAdvisor && hint?.available && hint.triggerReason && advisor?.enabled && advisor.autoEscalate &&
-      hint.cooldownRemainingSecs <= 0 && hint.autoRunsUsed < (hint.maxAutoPerThread || advisor.maxAutoPerThread) &&
-      busyOp !== "advisor" && busyOp !== "analyze") {
-      const key = `${run.epoch}|${hint.triggerReason}|${hint.autoRunsUsed}|${sync.sequence}`;
-      if (key !== run.advisorKey) {
-        run.advisorKey = key;
-        run.busy = true;
-        try {
-          await deps.runAdvisor({ automatic: true, trigger: hint.triggerReason });
-        } catch {
-          // runAdvisor surfaces its own errors in the bubble.
-        } finally {
-          run.busy = false;
-        }
-      }
     }
   };
 
@@ -221,8 +249,16 @@ export function createSupervisionController(deps: SupervisionDeps): SupervisionC
     }
   };
 
+  const markHidden = (): void => {
+    if (isDisposed()) return;
+    const run = syncEpoch();
+    run.sawHidden = true;
+    cancelEdgeRetry();
+  };
+
   return {
     maybeRun,
+    markHidden,
     onTaskRuntime,
     startFallback(): void { scheduleFallback(); },
     dispose(): void {

@@ -48,7 +48,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   let renderedScopeSig: string | null = null;
   let vm: BubbleViewModel | null = null, askDraft = "", lastGrillText = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
-  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, manualBusy = false, docked = false, armoryOpen = false;
+  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, manualBusy = false, docked = false, armoryOpen = false, hasOpenedBubble = false;
   let opSeq = 0, autoSeq = 0, activeAutoId = 0, historyRenderSeq = 0, evidenceViewSeq = 0;
   let cancelBarrier: Promise<"ok" | "timeout"> | null = null, stopCancel: (() => void) | null = null;
   const isManualBusy = (): boolean => manualBusy; let memIsBusy: () => boolean = () => false;
@@ -116,7 +116,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       supervising: state.threadState?.supervising === true, autopilotEnabled: isAutopilotEffective(),
       autopilotSecs: apActive ? ap!.remainingSecs : 0, autopilotRound: ap?.round ?? 0, autopilotMaxRounds: ap?.maxRounds ?? s?.supervision.maxRounds ?? 5,
       rounds: state.threadState?.rounds ?? 0, maxRounds: s?.supervision.maxRounds ?? 5, showDraftPreview: Boolean(apDraft) || vm.showDraftPreview || apActive, statusText: vm.statusText ?? ap?.pausedReason ?? null,
-      advisorAuto: s?.advisor.autoEscalate ?? true, advisorDisabled: gate.disabled, advisorDisabledText: gate.text,
+      advisorDisabled: gate.disabled, advisorDisabledText: gate.text,
       modelOptions, modelValue,
       advice: adviceVisible ? state.lastAdvice : null, memoryBookOpen,
       memoryBookHtml: memoryBookOpen ? renderMemoryBookHtml({ strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined,
@@ -127,7 +127,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   };
   const showCurrent = (): void => {
     const b = deps.bubble(), next = b ? currentVm() : null;
-    if (next && b) { renderedScopeSig = client.loadedScope()?.sig ?? null; b.show(next); }
+    if (next && b) { renderedScopeSig = client.loadedScope()?.sig ?? null; hasOpenedBubble = true; b.show(next); }
   };
   const syncMicroPill = (): void => {
     const ap = deps.autopilot?.getState() ?? null;
@@ -151,9 +151,11 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (deps.autopilot?.isPending()) { deps.autopilot.cancel(tr("已收起提示，自动托管倒计时已取消。", "Closed — autopilot countdown cancelled.")); syncMicroPill(); }
       b.hide(); return;
     }
+    const shouldReload = hasOpenedBubble || client.needsFullRefresh?.() === true;
     adviceFresh = false;
     if (vm) showCurrent(); else showMenuBubble();
     syncMicroPill();
+    if (shouldReload) void client.loadThread();
   };
   const fillDraft: BubbleFlow["fillDraft"] = async (draft, opts) => {
     if (isManualBusy() && !opts?.handoff) return;
@@ -412,7 +414,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     reset(): void {
       renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
       opSeq += 1; historyRenderSeq += 1; evidenceViewSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; clearCancel(); vm = null; askDraft = ""; lastGrillText = "";
-      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; docked = false; armoryOpen = false; ruleDraft = "";
+      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; docked = false; armoryOpen = false; hasOpenedBubble = false; ruleDraft = "";
       grillController.reset(); memoryBookController.reset(); deps.bubble()?.clearInput(); deps.bubble()?.hide();
     },
     syncMicroPill,
@@ -445,9 +447,9 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "mode-autopilot": startAutopilot(); break;
         case "autopilot-stop": stopAutopilot(); break;
         case "toggle-autopilot": if (isAutopilotEffective()) stopAutopilot(); else startAutopilot(); break;
-        case "toggle-memory-book": evidenceViewSeq += 1; memoryBookOpen = !memoryBookOpen; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
+        case "toggle-memory-book": { const opening = !memoryBookOpen; evidenceViewSeq += 1; memoryBookOpen = opening; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); if (opening && client.needsFullRefresh?.()) void client.loadThread(); break; }
         case "view-chat": evidenceViewSeq += 1; memoryBookOpen = false; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
-        case "view-steward": evidenceViewSeq += 1; memoryBookOpen = true; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
+        case "view-steward": { const opening = !memoryBookOpen; evidenceViewSeq += 1; memoryBookOpen = true; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); if (opening && client.needsFullRefresh?.()) void client.loadThread(); break; }
         case "chat-clear": void memoryActions.clearChatHistory(); break;
         case "steward-load-project-chat": void memoryActions.loadProjectChatHistory(); break;
         case "history-fill-draft": {
@@ -486,7 +488,6 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (setting === "livelyMotion") void client.saveSettings({ livelyMotion: checked }).then(() => repaint());
       else if (setting === "muted") void deps.toggleMute().then(() => repaint());
       else if (setting === "supervising") { if (!checked) deps.autopilot?.cancel(); void deps.toggleSupervise(checked).then(() => { syncMicroPill(); repaint(); }); }
-      else if (setting === "advisorAuto") void client.saveSettings({ advisor: { autoEscalate: checked } }).then(() => repaint());
       else if (setting === "modelOverride") { if (!liveView()) return; if (isOpBusy(true) || isConfigBusy()) { repaint(); return; } void client.setSessionModelOverride(value).then(() => repaint(), (e) => { failBubble(e); repaint(); }); repaint(); }
     },
   };

@@ -341,12 +341,12 @@ export function narrowLockedConstraints(value: unknown): readonly string[] {
 
 export interface CompanionThreadStateV3 {
   readonly sync: CompanionSyncReport | null; readonly analyzedThrough: number; readonly revision: number;
-  readonly supervising: boolean; readonly rounds: number; readonly muted: boolean;
+  readonly supervising: boolean; readonly supervisionLevel?: "off" | "l1" | "l2"; readonly manualStopped?: boolean; readonly rounds: number; readonly muted: boolean;
   readonly workspaceSummary: CompanionWorkspaceSummary | null; readonly advisorHint: CompanionAdvisorHint | null;
   readonly ctoMode: CompanionCtoMode | null; readonly lastMessageAtMs: number | null; readonly protocolVersion: number;
   readonly sessionRevision: number; readonly generation: number; readonly modelOverride: CompanionModelOverride | null;
   readonly strategySummary: Record<string, unknown> | null; readonly grill: CompanionGrillState;
-  readonly workingState: CompanionWorkingState; readonly lockedConstraints: readonly string[];
+  readonly workingState: CompanionWorkingState; readonly lockedConstraints: readonly string[]; readonly tabSuggestion: { readonly sequence: number; readonly text: string } | null;
   readonly pendingL2: unknown | null; readonly authGeneration: number; readonly observations: readonly CompanionObservationRecord[];
 }
 export type CompanionThreadState = CompanionThreadStateV3;
@@ -354,9 +354,11 @@ export type CompanionThreadState = CompanionThreadStateV3;
 export function narrowThreadState(value: unknown): CompanionThreadStateV3 | null {
   if (!isRecord(value)) return null;
   const syncRaw = isRecord(value["sync"]) ? value["sync"] : null;
+  const lvl = value["supervisionLevel"], ms = value["manualStopped"];
   return {
     sync: syncRaw ? { sequence: num(syncRaw["sequence"]), changed: num(syncRaw["changed"]), blocked: num(syncRaw["blocked"]), state: str(syncRaw["state"]) } : null,
     analyzedThrough: num(value["analyzedThrough"]), revision: num(value["revision"]), supervising: value["supervising"] === true,
+    ...(lvl === "off" || lvl === "l1" || lvl === "l2" ? { supervisionLevel: lvl } : {}), ...(typeof ms === "boolean" ? { manualStopped: ms } : {}),
     rounds: num(value["rounds"]), muted: value["muted"] === true, workspaceSummary: narrowWorkspaceSummary(value["workspaceSummary"]),
     advisorHint: narrowAdvisorHint(value["advisorHint"]), ctoMode: narrowCtoMode(value["ctoMode"]),
     lastMessageAtMs: typeof value["lastMessageAtMs"] === "number" && Number.isFinite(value["lastMessageAtMs"]) && value["lastMessageAtMs"] > 0 ? value["lastMessageAtMs"] : null,
@@ -365,6 +367,7 @@ export function narrowThreadState(value: unknown): CompanionThreadStateV3 | null
     strategySummary: isRecord(value["strategySummary"]) ? value["strategySummary"] : null,
     grill: narrowGrillState(value["grill"]), workingState: narrowWorkingState(value["workingState"]),
     lockedConstraints: narrowLockedConstraints(value["lockedConstraints"]),
+    tabSuggestion: ((r: unknown) => { if (!isRecord(r)) return null; const sequence = num(r["sequence"]), text = str(r["text"]); return sequence > 0 && text.trim() ? { sequence, text } : null; })(value["tabSuggestion"]),
     pendingL2: value["pendingL2"] ?? null, authGeneration: num(value["authGeneration"]), observations: narrowObservations(value["observations"]),
   };
 }

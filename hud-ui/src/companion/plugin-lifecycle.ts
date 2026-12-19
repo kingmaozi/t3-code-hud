@@ -2,8 +2,8 @@
 // runtime mounting (mascot/bubble/autopilot/ghost/flow), and supervision controls.
 
 import type { PluginContext } from "../drawer/types";
-import { companionErrorCode, type CompanionScopeResult } from "./types";
-import { rec, strVal, type CompanionClient, type CompanionViewState } from "./companion-client";
+import { isRecord, type CompanionScopeResult } from "./types";
+import { rec, staleError, strVal, type CompanionClient, type CompanionViewState } from "./companion-client";
 import { createBubbleFlow, type BubbleFlow } from "./bubble-flow";
 import { createL2Permit } from "./l2-permit";
 import { createAutopilotController, type AutopilotController } from "./autopilot";
@@ -12,66 +12,41 @@ import { createBubbleController, type BubbleController } from "./bubble";
 import { createMascotAnchor, type MascotAnchorController } from "./mascot-anchor";
 import { renderCompanionDrawer, type CompanionDrawerViewState } from "./drawer-panel";
 import { renderCompanionSettings, updateSettingsControls, type CompanionSettingsViewState } from "./settings-tab";
-import { isLiveTarget, routeKey } from "./scope";
+import { isLiveTarget, routeKey, type ScopeFlagStore } from "./scope";
 import { isProtocolV3, narrowSupervisionPreferences, scopeSignatureOf } from "./protocol-v3";
 
-export function stableThreadKeyOfPayload(p: Record<string, string>): string {
-  return JSON.stringify([p["environmentId"] ?? "local", p["projectId"] ?? "", p["worktreeId"] ?? "", p["threadId"] ?? ""]);
+export function stableThreadKeyOfPayload(p: Record<string, unknown>): string {
+  const s = (k: string, d = "") => (typeof p[k] === "string" ? p[k] : d);
+  return JSON.stringify([s("environmentId", "local"), s("projectId"), s("worktreeId"), s("threadId")]);
 }
 
 export function scopeEventKeyOf(ctx: PluginContext, built: CompanionScopeResult): string {
   return JSON.stringify([routeKey(ctx), ctx.currentThreadId(), ctx.state?.threadId, built]);
 }
 
-export interface PaneRefs {
-  drawerEl: HTMLElement | null;
-  settingsEl: HTMLElement | null;
-}
+export interface PaneRefs { drawerEl: HTMLElement | null; settingsEl: HTMLElement | null; }
+export interface SupervisionRefs { autoArmedScopePayload: Record<string, unknown> | null; initialBackendKey: string; scopeSwitched: boolean; }
 
-export interface SupervisionRefs {
-  autoArmedScopePayload: Record<string, string> | null;
-  initialBackendKey: string;
-  scopeSwitched: boolean;
-}
-
-export function mountTitleButton(
-  ctx: PluginContext,
-  doc: Document | null,
-  tr: (zh: string, en: string) => string,
-  onClick: () => void,
-): HTMLButtonElement | null {
+export function mountTitleButton(ctx: PluginContext, doc: Document | null, tr: (zh: string, en: string) => string, onClick: () => void): HTMLButtonElement | null {
   try {
     const slot = ctx.titleSlot;
     if (slot && doc && typeof doc.createElement === "function") {
       const titleBtn = doc.createElement("button");
-      titleBtn.className = "t3-comp-title-btn";
-      titleBtn.type = "button";
+      titleBtn.className = "t3-comp-title-btn"; titleBtn.type = "button";
       titleBtn.textContent = tr("小助手", "Companion");
       titleBtn.setAttribute("aria-label", tr("打开伴随小助手", "Open companion"));
-      titleBtn.addEventListener("click", (event: Event) => {
-        event?.stopPropagation?.();
-        onClick();
-      });
+      titleBtn.addEventListener("click", (event: Event) => { event?.stopPropagation?.(); onClick(); });
       slot.appendChild(titleBtn);
       return titleBtn;
     }
-  } catch {
-    return null;
-  }
+  } catch { return null; }
   return null;
 }
 
 export interface RegisterCompanionSurfacesDeps {
-  readonly pluginId?: string;
-  readonly tr: (zh: string, en: string) => string;
-  readonly esc: (value: unknown) => string;
-  readonly panes: PaneRefs;
-  readonly drawerVm: () => CompanionDrawerViewState;
-  readonly settingsVm: () => CompanionSettingsViewState;
-  readonly onDrawerOpen: () => void;
-  readonly onSettingsActivate: () => void;
-  readonly renderPanes: () => void;
-  readonly addListenDisposer: (d: () => void) => void;
+  readonly pluginId?: string; readonly tr: (zh: string, en: string) => string; readonly esc: (value: unknown) => string;
+  readonly panes: PaneRefs; readonly drawerVm: () => CompanionDrawerViewState; readonly settingsVm: () => CompanionSettingsViewState;
+  readonly onDrawerOpen: () => void; readonly onSettingsActivate: () => void; readonly renderPanes: () => void; readonly addListenDisposer: (d: () => void) => void;
 }
 
 export function registerCompanionSurfaces(ctx: PluginContext, deps: RegisterCompanionSurfacesDeps): void {
@@ -106,23 +81,26 @@ export function registerCompanionSurfaces(ctx: PluginContext, deps: RegisterComp
 }
 
 export interface MountHostListenersDeps {
-  readonly isDisposed: () => boolean;
-  readonly onScopeEvent: () => void;
-  readonly renderPanes: (explicit?: boolean) => void;
-  readonly refreshAnchor: () => void;
-  readonly scheduleRefresh: (delay?: number) => void;
-  readonly onTaskRuntime: (running: boolean | null) => void;
-  readonly disposePlugin: () => void;
-  readonly listenDisposers: Array<() => void>;
+  readonly isDisposed: () => boolean; readonly onScopeEvent: () => void; readonly renderPanes: (explicit?: boolean) => void;
+  readonly refreshAnchor: () => void; readonly scheduleRefresh: (delay?: number) => void;
+  readonly onDocumentHidden?: () => void; readonly onVisibleWake?: (fromVisibilityChange?: boolean) => void;
+  readonly onTaskRuntime: (running: boolean | null) => void; readonly disposePlugin: () => void; readonly listenDisposers: Array<() => void>;
 }
 
-export function mountHostListeners(ctx: PluginContext, _doc: Document | null, deps: MountHostListenersDeps): void {
+export function mountHostListeners(ctx: PluginContext, doc: Document | null, deps: MountHostListenersDeps): void {
   ctx.on("route", () => deps.onScopeEvent());
   ctx.on("context", () => deps.onScopeEvent());
   ctx.on("project-reset", () => deps.onScopeEvent());
   ctx.on("lang", () => deps.renderPanes());
   ctx.on("theme", () => deps.renderPanes());
-  ctx.on("visible", () => deps.refreshAnchor());
+  ctx.on("visible", () => { if (deps.isDisposed() || doc?.hidden === true) return; deps.refreshAnchor(); deps.scheduleRefresh(150); deps.onVisibleWake?.(false); });
+  if (doc) {
+    deps.listenDisposers.push(ctx.listen(doc, "visibilitychange", () => {
+      if (deps.isDisposed()) return;
+      if (doc.hidden === true) deps.onDocumentHidden?.();
+      else { deps.refreshAnchor(); deps.onVisibleWake?.(true); }
+    }));
+  }
   ctx.on("t3-hub-sse-event", (detail) => {
     const d = rec(detail);
     const type = strVal(d["event"]) || strVal(d["type"]) || strVal(d["action"]);
@@ -162,11 +140,9 @@ export interface PaneRendererDeps {
 
 export function createPaneRenderer(deps: PaneRendererDeps) {
   const { ctx, doc, panes, state } = deps;
-  const tr = ctx.tr;
-  const esc = ctx.esc;
+  const tr = ctx.tr; const esc = ctx.esc;
   const checkDisposed = deps.isDisposed ?? (() => ctx.isDisposed());
-  let settingsScopeSig: string | null = null;
-  let settingsScopeEl: HTMLElement | null = null;
+  let settingsScopeSig: string | null = null; let settingsScopeEl: HTMLElement | null = null;
 
   const drawerVm = (): CompanionDrawerViewState => {
     const built = deps.scopeNow();
@@ -186,8 +162,7 @@ export function createPaneRenderer(deps: PaneRendererDeps) {
     const strategyMode = state.strategyCard?.mode ?? (state.threadState?.strategySummary?.["mode"] === "active" ? "active" : "stable");
     const strategyScopeSig = built.ok ? encodeURIComponent(scopeSignatureOf(built.scope)) : "";
     if (panes.settingsEl && (settingsScopeSig === null || settingsScopeEl !== panes.settingsEl)) {
-      settingsScopeEl = panes.settingsEl;
-      settingsScopeSig = strategyScopeSig;
+      settingsScopeEl = panes.settingsEl; settingsScopeSig = strategyScopeSig;
     }
     return {
       settings: state.settings && { ...state.settings, supervision: { ...state.settings.supervision, l2AutoSendExperimental: deps.isAutopilotEffective() } },
@@ -220,17 +195,14 @@ export function createPaneRenderer(deps: PaneRendererDeps) {
     if (panes.settingsEl) {
       try {
         panes.settingsEl.innerHTML = renderCompanionSettings(settingsVm(), { tr, esc });
-        settingsScopeEl = panes.settingsEl;
-        settingsScopeSig = nextScopeSig;
+        settingsScopeEl = panes.settingsEl; settingsScopeSig = nextScopeSig;
       } catch { /* detached */ }
     }
   }
 
   /** Full repaint after busy release: panes + mascot + visible bubble. */
   function renderAll(explicit = false, routeChanged = false): void {
-    renderPanes(explicit, routeChanged);
-    deps.syncMascot();
-    deps.getFlow()?.repaint();
+    renderPanes(explicit, routeChanged); deps.syncMascot(); deps.getFlow()?.repaint();
   }
 
   return { drawerVm, settingsVm, renderPanes, renderAll };
@@ -239,28 +211,14 @@ export function createPaneRenderer(deps: PaneRendererDeps) {
 export type CompanionClientLike = CompanionClient;
 
 export interface MountCompanionRuntimeDeps {
-  readonly doc: Document | null;
-  readonly tr: (zh: string, en: string) => string;
-  readonly esc: (value: unknown) => string;
-  readonly ctx: PluginContext;
-  readonly isDisposed: () => boolean;
-  readonly client: CompanionClientLike;
-  readonly fail: (e: unknown) => void;
-  readonly onToggleMenu: () => void;
-  readonly loadEvidence: (ref: string) => Promise<void>;
-  readonly toggleMute: () => Promise<void>;
-  readonly toggleSupervise: (n: boolean) => Promise<void>;
-  readonly superviseIntentVersion: () => number;
-  readonly renderAll: () => void;
-  readonly syncMascot: () => void;
-  readonly isAutopilotEffective: () => boolean;
-  readonly setAutopilot: (on: boolean, reason?: string) => Promise<boolean>;
-  readonly scopeKeyForAutopilot: () => string | null;
-  readonly autopilotStillActive: () => boolean;
-  readonly toast: (msg: string) => void;
-  readonly copyText: (t: string) => Promise<void>;
-  readonly openDrawer: () => void;
-  readonly openSettings: () => void;
+  readonly doc: Document | null; readonly tr: (zh: string, en: string) => string; readonly esc: (value: unknown) => string;
+  readonly ctx: PluginContext; readonly isDisposed: () => boolean; readonly client: CompanionClientLike;
+  readonly fail: (e: unknown) => void; readonly onToggleMenu: () => void; readonly loadEvidence: (ref: string) => Promise<void>;
+  readonly toggleMute: () => Promise<void>; readonly toggleSupervise: (n: boolean) => Promise<void>; readonly superviseIntentVersion: () => number;
+  readonly renderAll: () => void; readonly syncMascot: () => void; readonly isAutopilotEffective: () => boolean;
+  readonly setAutopilot: (on: boolean, reason?: string) => Promise<boolean>; readonly scopeKeyForAutopilot: () => string | null;
+  readonly autopilotStillActive: () => boolean; readonly toast: (msg: string) => void; readonly copyText: (t: string) => Promise<void>;
+  readonly openDrawer: () => void; readonly openSettings: () => void;
 }
 
 export interface CompanionRuntimeHandles {
@@ -328,9 +286,18 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
           deps.toast(tr(`已自动发送给主 AI（第 ${round}/${maxRounds} 轮）`, `Auto-sent to main AI (round ${round}/${maxRounds})`));
           flow?.repaint();
         },
-        onStallEscalate: () => { void flow?.runAdvisor({ automatic: true, trigger: "consecutive_missing" }); },
       });
-      ghostCtrl = createGhostSuggestController({ document: doc });
+      ghostCtrl = createGhostSuggestController({
+        document: doc,
+        onAutoDismiss: (info: { readonly scopeSignature: string; readonly sequence: number }) => {
+          const tsNow = deps.client.state.threadState, target = deps.client.loadedScope();
+          if (!target || target.sig !== info.scopeSignature || tsNow?.sync?.sequence !== info.sequence || tsNow?.tabSuggestion?.sequence !== info.sequence) return;
+          void deps.client.callRpc("companion:session:apply", { op: "dismissTabSuggestion" }, {
+            liveBase: true, target,
+            livePatch: (next) => { if (deps.client.state.threadState?.sync?.sequence !== info.sequence) throw staleError(); return next; },
+          }).catch(() => undefined);
+        },
+      });
       flow = createBubbleFlow({
         tr, esc, client, isDisposed, bubble: () => bubble, ghost: ghostCtrl,
         setMicroPill: (pill) => { anchor?.setMicroPill(pill); },
@@ -351,101 +318,121 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
 }
 
 export interface SupervisionControlsDeps {
-  readonly client: CompanionClient;
-  readonly isDisposed: () => boolean;
-  readonly refs: SupervisionRefs;
-  readonly manualStoppedThreads: Set<string>;
-  readonly getAutopilot: () => AutopilotController | null;
-  readonly getGhost: () => { clear(): void } | null;
-  readonly getFlow: () => BubbleFlow | null;
-  readonly syncMascot: () => void;
-  readonly syncMicroPill: () => void;
-  readonly renderPanes: () => void;
-  readonly renderAll: (explicit?: boolean, routeChanged?: boolean) => void;
-  readonly fail: (e: unknown) => void;
-  readonly stableThreadKey: () => string;
-  readonly scopeEventKey: (built: CompanionScopeResult) => string;
-  readonly maybeRunSupervision: () => void;
-  readonly armAutopilot: () => void;
-  readonly disarmAutopilot: (key?: string) => void;
-  readonly ctx: Pick<PluginContext, "toast" | "tr">;
+  readonly client: CompanionClient; readonly isDisposed: () => boolean; readonly refs: SupervisionRefs;
+  readonly manualStoppedThreads: Set<string>; readonly scopeFlags?: ScopeFlagStore;
+  readonly getAutopilot: () => AutopilotController | null; readonly getGhost: () => { clear(): void } | null; readonly getFlow: () => BubbleFlow | null;
+  readonly syncMascot: () => void; readonly syncMicroPill: () => void; readonly renderPanes: () => void;
+  readonly renderAll: (explicit?: boolean, routeChanged?: boolean) => void; readonly fail: (e: unknown) => void;
+  readonly stableThreadKey: () => string; readonly scopeEventKey: (built: CompanionScopeResult) => string;
+  readonly maybeRunSupervision: () => void; readonly armAutopilot: () => void; readonly disarmAutopilot: (key?: string) => void;
+  readonly ctx: Pick<PluginContext, "toast" | "tr" | "later" | "cancelTimer">;
 }
 
 export function createSupervisionControls(deps: SupervisionControlsDeps) {
   const { client, isDisposed, refs, manualStoppedThreads } = deps;
+  const scopeFlags: ScopeFlagStore = deps.scopeFlags ?? { autoArmedScopes: new Set<string>(), stoppedScopes: new Set<string>(), autoArmedOverflow: false, ownedAutoPayload: null, persist() {} };
   const state = client.state;
-  let lastAutoSuperviseKey = "", superviseIntentGen = 0, apGen = 0;
+  let lastAutoSuperviseKey = "", superviseIntentGen = 0, apGen = 0, autoRetryTimer: ReturnType<typeof setTimeout> | null = null, autoRetryScopeSig = "";
+  const autoFailAt = new Map<string, number>();
+  const cancelAutoRetry = (): void => { if (autoRetryTimer !== null) { deps.ctx.cancelTimer(autoRetryTimer); autoRetryTimer = null; } autoRetryScopeSig = ""; };
+  const scheduleAutoRetry = (scopeSig: string, delayMs: number): void => {
+    cancelAutoRetry();
+    autoRetryScopeSig = scopeSig;
+    autoRetryTimer = deps.ctx.later(() => {
+      autoRetryTimer = null; autoRetryScopeSig = ""; autoFailAt.delete(scopeSig);
+      if (!isDisposed()) void maybeAutoSupervise();
+    }, Math.max(1, delayMs));
+    const t = autoRetryTimer;
+    if (isRecord(t) && typeof t["unref"] === "function") t["unref"].call(t);
+  };
 
   const toggleMute = async (): Promise<void> => {
     const settings = state.settings, threadId = client.currentScopeInput().threadId;
     if (!settings || !threadId) return;
     const atEpoch = client.epoch();
     await client.saveSettings(({ mutedThreads }) => ({
-      mutedThreads: mutedThreads.includes(threadId)
-        ? mutedThreads.filter((t) => t !== threadId) : [...mutedThreads, threadId],
+      mutedThreads: mutedThreads.includes(threadId) ? mutedThreads.filter((t) => t !== threadId) : [...mutedThreads, threadId],
     }));
     if (atEpoch !== client.epoch() || isDisposed()) return;
-    if (state.threadState) {
-      state.threadState = { ...state.threadState, muted: state.settings?.mutedThreads.includes(threadId) === true };
-    }
+    if (state.threadState) state.threadState = { ...state.threadState, muted: state.settings?.mutedThreads.includes(threadId) === true };
     if (state.threadState?.muted) deps.getGhost()?.clear();
-    deps.renderPanes();
-    deps.syncMicroPill();
-    deps.getFlow()?.repaint();
+    deps.renderPanes(); deps.syncMicroPill(); deps.getFlow()?.repaint();
   };
 
   async function maybeAutoSupervise(): Promise<void> {
     if (isDisposed()) return;
-    const built = client.scopeNow();
-    if (!built.ok || built.remote) return;
-    const ts = state.threadState;
-    if (!ts || ts.supervising || ts.muted) return;
-    const stableKey = stableThreadKeyOfPayload(built.scope);
-    if (stableKey && manualStoppedThreads.has(stableKey)) return;
+    const built = client.scopeNow(), ts = state.threadState;
+    if (!built.ok || built.remote || !ts || ts.supervising || ts.muted || ts.manualStopped === true || !state.settings) return;
+    const stableKey = stableThreadKeyOfPayload(built.scope), scopeSig = scopeSignatureOf(built.scope);
+    if ((stableKey && manualStoppedThreads.has(stableKey)) || (scopeSig && scopeFlags.stoppedScopes.has(scopeSig))) return;
+    const failAt = autoFailAt.get(scopeSig);
+    if (failAt !== undefined) {
+      const elapsed = Date.now() - failAt;
+      if (elapsed < 5000) {
+        if (autoRetryScopeSig !== scopeSig || autoRetryTimer === null) scheduleAutoRetry(scopeSig, 5000 - elapsed);
+        return;
+      }
+      autoFailAt.delete(scopeSig);
+    }
     const key = `${client.epoch()}|${deps.scopeEventKey(built)}`;
     if (key === lastAutoSuperviseKey) return;
     lastAutoSuperviseKey = key;
-    const atEpoch = client.epoch();
-    const armedScope = { ...built.scope };
+    const atEpoch = client.epoch(), armedScope: Record<string, unknown> = { ...built.scope, level: "l1", auto: true };
     refs.autoArmedScopePayload = armedScope; // A switch can invalidate the reply after the server starts supervising.
+    if (scopeSig) { scopeFlags.autoArmedScopes.add(scopeSig); scopeFlags.persist(); }
     let res: Record<string, unknown>;
     try {
-      res = await client.callRpc("companion:supervise:start", {}, { op: "supervise-auto" });
-    } catch (error) {
-      if (refs.autoArmedScopePayload !== armedScope || atEpoch !== client.epoch() || companionErrorCode(error) === "STALE_SCOPE") return;
-      refs.autoArmedScopePayload = null;
-      lastAutoSuperviseKey = "";
+      res = await client.callRpc("companion:supervise:start", { level: "l1", auto: true }, { op: "supervise-auto" });
+    } catch {
+      if (refs.autoArmedScopePayload !== armedScope || atEpoch !== client.epoch() || isDisposed()) return;
+      refs.autoArmedScopePayload = null; lastAutoSuperviseKey = "";
+      // Fail closed: keep scopeSig in autoArmedScopes on uncertain RPC failure so a lost reply after backend start never inherits L2 across remount.
+      autoFailAt.set(scopeSig, Date.now());
+      scheduleAutoRetry(scopeSig, 5000);
       return;
     }
     if (atEpoch !== client.epoch() || isDisposed() || refs.autoArmedScopePayload !== armedScope) return;
-    if (res["supervising"] !== true) refs.autoArmedScopePayload = null;
-    deps.syncMascot();
-    deps.renderPanes();
+    autoFailAt.delete(scopeSig);
+    if (autoRetryScopeSig === scopeSig) cancelAutoRetry();
+    if (res["supervising"] !== true) {
+      refs.autoArmedScopePayload = null;
+      if (scopeSig) { scopeFlags.autoArmedScopes.delete(scopeSig); scopeFlags.persist(); }
+    }
+    deps.syncMascot(); deps.renderPanes();
     if (res["supervising"] === true) deps.maybeRunSupervision();
   }
 
-  const toggleSupervise = async (next: boolean): Promise<void> => {
-    const stableKey = deps.stableThreadKey();
+  const runToggleSupervise = async (next: boolean, level: "l1" | "l2" = "l1"): Promise<boolean> => {
+    const stableKey = deps.stableThreadKey(), built = client.scopeNow();
+    const scopeSig = built.ok ? scopeSignatureOf(built.scope) : "";
     if (!next) {
-      if (stableKey) {
-        manualStoppedThreads.add(stableKey);
-        deps.disarmAutopilot(stableKey);
-      }
+      if (stableKey) { manualStoppedThreads.add(stableKey); deps.disarmAutopilot(stableKey); }
+      if (refs.autoArmedScopePayload && stableThreadKeyOfPayload(refs.autoArmedScopePayload) === stableKey) refs.autoArmedScopePayload = null;
+      if (scopeSig) { scopeFlags.stoppedScopes.add(scopeSig); scopeFlags.autoArmedScopes.delete(scopeSig); scopeFlags.persist(); }
       deps.getAutopilot()?.cancel();
-    } else if (stableKey) {
-      manualStoppedThreads.delete(stableKey);
+    } else {
+      if (stableKey) manualStoppedThreads.delete(stableKey);
+      if (scopeSig) {
+        scopeFlags.stoppedScopes.delete(scopeSig);
+        if (level === "l1") scopeFlags.autoArmedScopes.add(scopeSig);
+        else scopeFlags.autoArmedScopes.delete(scopeSig);
+        scopeFlags.persist();
+      }
+      if (level === "l2" && refs.autoArmedScopePayload && stableThreadKeyOfPayload(refs.autoArmedScopePayload) === stableKey) refs.autoArmedScopePayload = null;
     }
     superviseIntentGen += 1;
     const atEpoch = client.epoch();
     state.busyOp = "supervise";
     try {
-      await client.callRpc(next ? "companion:supervise:start" : "companion:supervise:stop", {}, { op: "supervise" });
-      if (atEpoch !== client.epoch() || isDisposed()) return;
+      await client.callRpc(next ? "companion:supervise:start" : "companion:supervise:stop", next ? { level } : {}, { op: "supervise" });
+      if (atEpoch !== client.epoch() || isDisposed()) return false;
       if (!next && refs.autoArmedScopePayload && stableThreadKeyOfPayload(refs.autoArmedScopePayload) === stableKey) {
         refs.autoArmedScopePayload = null;
       }
+      return true;
     } catch (e) {
       if (atEpoch === client.epoch() && !isDisposed()) deps.fail(e);
+      return false;
     } finally {
       if (atEpoch === client.epoch() && !isDisposed()) {
         state.busyOp = null;
@@ -453,6 +440,7 @@ export function createSupervisionControls(deps: SupervisionControlsDeps) {
       }
     }
   };
+  const toggleSupervise = async (next: boolean, level: "l1" | "l2" = "l1"): Promise<void> => { await runToggleSupervise(next, level); };
 
   const setAutopilot = async (on: boolean, reason?: string): Promise<boolean> => {
     const gen = ++apGen, epoch = client.epoch(), intent = superviseIntentGen, key = deps.stableThreadKey();
@@ -470,19 +458,24 @@ export function createSupervisionControls(deps: SupervisionControlsDeps) {
       toast(tr("托管需要本机、未静音且已连接 V3 的会话。", "Autopilot requires a local, unmuted V3 session."));
       repaint(); return false;
     }
+    const builtNow = client.scopeNow(), sigNow = builtNow.ok ? scopeSignatureOf(builtNow.scope) : "";
+    const wasAutoArmed = Boolean(sigNow && scopeFlags.autoArmedScopes.has(sigNow)), hadOverflow = scopeFlags.autoArmedOverflow;
     const ok = await client.saveSettings({ supervision: { l2AutoSendExperimental: true } });
     if (!ok || !allowed() || intent !== superviseIntentGen) {
       if (!ok && current()) { ap?.hardStop(); deps.disarmAutopilot(key); }
       repaint(); return false;
     }
     ap?.clearHardStop(); deps.armAutopilot();
-    const start = !state.threadState?.supervising;
-    if (start) await toggleSupervise(true);
-    const active = allowed() && superviseIntentGen === intent + Number(start) && state.threadState?.supervising === true;
-    if (!active && (gen === apGen || key !== deps.stableThreadKey())) {
-      deps.disarmAutopilot(key); if (current()) ap?.hardStop();
+    const start = !state.threadState?.supervising || state.threadState?.supervisionLevel === "l1" || wasAutoArmed || hadOverflow;
+    const startedOk = start ? await runToggleSupervise(true, "l2") : true;
+    const tsAfter = state.threadState;
+    const active = allowed() && startedOk && superviseIntentGen === intent + Number(start)
+      && tsAfter?.supervising === true && tsAfter.supervisionLevel !== "l1" && tsAfter.supervisionLevel !== "off";
+    if (!active) {
+      if (wasAutoArmed && sigNow) { scopeFlags.autoArmedScopes.add(sigNow); scopeFlags.persist(); }
+      if (gen === apGen || key !== deps.stableThreadKey()) { deps.disarmAutopilot(key); if (current()) ap?.hardStop(); }
     }
     repaint(); return active;
   };
-  return { toggleMute, maybeAutoSupervise, toggleSupervise, setAutopilot, intentVersion: () => superviseIntentGen };
+  return { toggleMute, maybeAutoSupervise, toggleSupervise, setAutopilot, intentVersion: () => superviseIntentGen, onScopeSwitch: cancelAutoRetry, dispose: cancelAutoRetry };
 }

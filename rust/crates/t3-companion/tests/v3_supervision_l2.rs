@@ -723,7 +723,9 @@ fn t4_l2_deterministic_template_firewall() -> Result<()> {
         "messages": [{"messageId": "m1", "role": "user", "createdAt": 1, "text": "请完成验收"}]
     });
     call_ok(&f.service, "companion:thread:reportRemoteProjection", &p);
-    call_ok(&f.service, "companion:supervise:start", &p);
+    let mut start_l2 = p.clone();
+    start_l2["level"] = json!("l2");
+    call_ok(&f.service, "companion:supervise:start", &start_l2);
 
     let mut analyze = f.remote_params();
     analyze["automatic"] = json!(true);
@@ -796,7 +798,9 @@ fn t5_l2_echo_marked_companion_auto_across_all_three_states() -> Result<()> {
             "messages": [{"messageId": "h1", "role": "user", "createdAt": 1, "text": "正常业务需求"}]
         });
         call_ok(&f.service, "companion:thread:reportRemoteProjection", &proj);
-        call_ok(&f.service, "companion:supervise:start", &base);
+        let mut start_l2 = base.clone();
+        start_l2["level"] = json!("l2");
+        call_ok(&f.service, "companion:supervise:start", &start_l2);
 
         let st = call_ok(&f.service, "companion:thread:state", &base);
         let mut claim = base.clone();
@@ -872,7 +876,9 @@ fn t6_max_rounds_one_exact_and_hot_reload_sent_unknown_blocks_duplicate() -> Res
     f.init_projection(1, &[("m1", "user", "先做第一步", 1)])?;
     let p = f.local_params();
     call_ok(&f.service, "companion:thread:state", &p);
-    call_ok(&f.service, "companion:supervise:start", &p);
+    let mut start_l2 = p.clone();
+    start_l2["level"] = json!("l2");
+    call_ok(&f.service, "companion:supervise:start", &start_l2);
 
     let draft = render_execution_draft(ExecutionIntent::FillMissingResult);
     let digest = t3_core::sha256_hex(draft.as_bytes());
@@ -921,7 +927,9 @@ fn t6_max_rounds_one_exact_and_hot_reload_sent_unknown_blocks_duplicate() -> Res
     f2.init_projection(1, &[("m1", "user", "任务1", 1)])?;
     let p2 = f2.local_params();
     call_ok(&f2.service, "companion:thread:state", &p2);
-    call_ok(&f2.service, "companion:supervise:start", &p2);
+    let mut start_l2_2 = p2.clone();
+    start_l2_2["level"] = json!("l2");
+    call_ok(&f2.service, "companion:supervise:start", &start_l2_2);
 
     let st_a = call_ok(&f2.service, "companion:thread:state", &p2);
     let mut claim_a = p2.clone();
@@ -944,7 +952,7 @@ fn t6_max_rounds_one_exact_and_hot_reload_sent_unknown_blocks_duplicate() -> Res
     let reopened = Service::with_advisor(&f2.root, f2.runner.clone(), f2.advisor.clone())?;
     f2.init_projection(2, &[("m2", "user", "热重载后的新消息", 2)])?;
     call_ok(&reopened, "companion:thread:state", &p2);
-    call_ok(&reopened, "companion:supervise:start", &p2);
+    call_ok(&reopened, "companion:supervise:start", &start_l2_2);
     let st_reopened = call_ok(&reopened, "companion:thread:state", &p2);
     assert_eq!(st_reopened["pendingL2"]["state"], "sent_unknown");
     assert_eq!(st_reopened["pendingL2"]["attemptId"], "unknown-att-1");
@@ -1025,7 +1033,9 @@ fn r2_b1_full_resync_preserves_companion_auto_and_single_attempt_never_mislabels
         "companion:thread:reportRemoteProjection",
         &proj1,
     );
-    call_ok(&f.service, "companion:supervise:start", &base);
+    let mut start_l2 = base.clone();
+    start_l2["level"] = json!("l2");
+    call_ok(&f.service, "companion:supervise:start", &start_l2);
 
     // Round 1: claim template A -> echo-1 classified CompanionAuto -> confirmed.
     let st1 = call_ok(&f.service, "companion:thread:state", &base);
@@ -1152,7 +1162,9 @@ fn r2_b1_full_resync_preserves_companion_auto_and_single_attempt_never_mislabels
         "companion:thread:reportRemoteProjection",
         &stop_proj1,
     );
-    call_ok(&f.service, "companion:supervise:start", &stop_base);
+    let mut stop_start_l2 = stop_base.clone();
+    stop_start_l2["level"] = json!("l2");
+    call_ok(&f.service, "companion:supervise:start", &stop_start_l2);
     let stop_st = call_ok(&f.service, "companion:thread:state", &stop_base);
     let mut stop_claim = stop_base.clone();
     stop_claim["op"] = json!("claimL2Attempt");
@@ -1464,7 +1476,9 @@ fn r3_out_of_order_batch_binds_earliest_echo_not_later_human() -> Result<()> {
         "companion:thread:reportRemoteProjection",
         &proj1,
     );
-    call_ok(&f.service, "companion:supervise:start", &base);
+    let mut start_l2 = base.clone();
+    start_l2["level"] = json!("l2");
+    call_ok(&f.service, "companion:supervise:start", &start_l2);
 
     let st1 = call_ok(&f.service, "companion:thread:state", &base);
     let mut claim = base.clone();
@@ -1563,7 +1577,9 @@ fn r3_batch_prefers_explicit_companion_auto_over_earlier_human() -> Result<()> {
         "companion:thread:reportRemoteProjection",
         &proj1,
     );
-    call_ok(&f.service, "companion:supervise:start", &base);
+    let mut start_l2 = base.clone();
+    start_l2["level"] = json!("l2");
+    call_ok(&f.service, "companion:supervise:start", &start_l2);
 
     let st1 = call_ok(&f.service, "companion:thread:state", &base);
     let mut claim = base.clone();
@@ -1987,7 +2003,9 @@ fn opt_a2_tab_suggestion_persists_for_same_sequence_and_expires_on_advance_or_di
         "companion:config:set",
         &json!({"config":{"supervision":{"l2AutoSendExperimental":true,"maxRounds":3}}}),
     );
-    call_ok(&reopened2, "companion:supervise:start", &p);
+    let mut start_l2 = p.clone();
+    start_l2["level"] = json!("l2");
+    call_ok(&reopened2, "companion:supervise:start", &start_l2);
     *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
         "type": "Final",
         "schema_version": 3,
@@ -2450,6 +2468,451 @@ fn opt_a_r2_sibling_count_caps_at_8_and_dismiss_returns_null() -> Result<()> {
         last_prompt.contains("非 insufficient_evidence")
             && last_prompt.contains("insufficient_evidence 保持 suggested_reply 为 null"),
         "final assembled prompt must also exempt insufficient_evidence: {last_prompt}"
+    );
+    Ok(())
+}
+
+#[test]
+fn r4_supervise_level_fail_closed_and_l1_blocks_l2() -> Result<()> {
+    let f = Fixture::new("r4-level-fail-closed")?;
+    let p = f.remote_params();
+    let mut proj = p.clone();
+    proj["projection"] = json!({
+        "threadId": "thread-1",
+        "sequence": 1,
+        "messages": [{"messageId": "m1", "role": "user", "createdAt": 1, "text": "完成全部公开验收"}]
+    });
+    call_ok(&f.service, "companion:thread:reportRemoteProjection", &proj);
+
+    // Invalid level / auto parameters must be rejected.
+    for bad in [
+        json!({"level": "off"}),
+        json!({"level": "l3"}),
+        json!({"level": 1}),
+        json!({"level": null}),
+        json!({"auto": "true"}),
+        json!({"auto": 1}),
+        json!({"auto": null}),
+    ] {
+        let mut req = p.clone();
+        if let Some(obj) = bad.as_object() {
+            for (k, v) in obj {
+                req[k] = v.clone();
+            }
+        }
+        assert_eq!(
+            f.service.dispatch("companion:supervise:start", &req)["code"],
+            "INVALID_PARAMS",
+            "expected INVALID_PARAMS for start {bad}"
+        );
+        assert_eq!(
+            f.service.dispatch("companion:supervise:stop", &req)["code"],
+            "INVALID_PARAMS",
+            "expected INVALID_PARAMS for stop {bad}"
+        );
+    }
+
+    // Requesting L2 while global l2AutoSendExperimental is false must fail closed.
+    let mut start_l2 = p.clone();
+    start_l2["level"] = json!("l2");
+    assert_eq!(
+        f.service.dispatch("companion:supervise:start", &start_l2)["code"],
+        "INVALID_PARAMS"
+    );
+
+    // Enable global L2=true, then start supervision WITHOUT specifying level => MUST default to "l1"!
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({"config":{"supervision":{"l2AutoSendExperimental":true,"maxRounds":3}}}),
+    );
+    let started_default = call_ok(&f.service, "companion:supervise:start", &p);
+    assert_eq!(started_default["supervising"], true);
+    assert_eq!(started_default["supervisionLevel"], "l1");
+    assert_eq!(started_default["manualStopped"], false);
+
+    // Explicit level:"l1" is idempotent and keeps supervisionLevel=="l1".
+    let mut start_l1 = p.clone();
+    start_l1["level"] = json!("l1");
+    let started_l1 = call_ok(&f.service, "companion:supervise:start", &start_l1);
+    assert_eq!(started_l1["supervisionLevel"], "l1");
+    assert_eq!(
+        started_l1["sessionRevision"],
+        started_default["sessionRevision"]
+    );
+    assert_eq!(
+        started_l1["authGeneration"],
+        started_default["authGeneration"]
+    );
+
+    let st_l1 = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(st_l1["supervising"], true);
+    assert_eq!(st_l1["supervisionLevel"], "l1");
+    assert_eq!(st_l1["manualStopped"], false);
+
+    // Even with global L2=true, an L1 slot runs Purpose::Supervision (executionDraft == null).
+    *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "missing_items",
+        "text": "缺少验证结论",
+        "refs": ["m1"],
+        "execution_intent": "recheck_public_acceptance"
+    }));
+    let mut analyze = p.clone();
+    analyze["automatic"] = json!(true);
+    analyze["mode"] = json!("director");
+    analyze["text"] = json!("");
+    let l1_analysis = call_ok(&f.service, "companion:analyze", &analyze);
+    assert!(
+        l1_analysis["executionDraft"].is_null(),
+        "L1 slot must never emit executionDraft: {l1_analysis}"
+    );
+    assert!(
+        l1_analysis["analysis"]["execution_intent"].is_null(),
+        "L1 slot must not run Purpose::Execution: {l1_analysis}"
+    );
+    assert!(
+        l1_analysis["supervision"].is_object(),
+        "L1 slot must run Purpose::Supervision adjudication: {l1_analysis}"
+    );
+
+    // claimL2Attempt must reject an L1 slot with INVALID_PARAMS even when global L2=true.
+    let draft = render_execution_draft(ExecutionIntent::RecheckPublicAcceptance);
+    let digest = t3_core::sha256_hex(draft.as_bytes());
+    let st_before_claim = call_ok(&f.service, "companion:thread:state", &p);
+    let mut claim = p.clone();
+    claim["op"] = json!("claimL2Attempt");
+    claim["baseRevision"] = st_before_claim["sessionRevision"].clone();
+    claim["authGeneration"] = st_before_claim["authGeneration"].clone();
+    claim["sourceSequence"] = json!(1);
+    claim["attemptId"] = json!("r4-l1-blocked");
+    claim["draftDigest"] = json!(digest);
+    assert_eq!(
+        f.service.dispatch("companion:session:apply", &claim)["code"],
+        "INVALID_PARAMS",
+        "L1 slot must reject claimL2Attempt even when global l2=true"
+    );
+
+    // Upgrading L1 -> L2 advances sessionRevision & authGeneration (+1 each) and unlocks Execution & claimL2Attempt.
+    let rev_before = st_before_claim["sessionRevision"]
+        .as_u64()
+        .ok_or(Error::Invalid)?;
+    let auth_before = st_before_claim["authGeneration"]
+        .as_u64()
+        .ok_or(Error::Invalid)?;
+    let upgraded = call_ok(&f.service, "companion:supervise:start", &start_l2);
+    assert_eq!(upgraded["supervising"], true);
+    assert_eq!(upgraded["supervisionLevel"], "l2");
+    assert_eq!(upgraded["manualStopped"], false);
+    assert_eq!(upgraded["sessionRevision"], rev_before + 1);
+    assert_eq!(upgraded["authGeneration"], auth_before + 1);
+
+    // Duplicate L2 start is idempotent.
+    let upgraded_again = call_ok(&f.service, "companion:supervise:start", &start_l2);
+    assert_eq!(upgraded_again["sessionRevision"], rev_before + 1);
+    assert_eq!(upgraded_again["authGeneration"], auth_before + 1);
+
+    let l2_analysis = call_ok(&f.service, "companion:analyze", &analyze);
+    assert_eq!(
+        l2_analysis["analysis"]["execution_intent"],
+        "recheck_public_acceptance"
+    );
+    assert_eq!(l2_analysis["executionDraft"], draft);
+    assert!(l2_analysis["supervision"].is_null());
+
+    let st_l2 = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(st_l2["supervisionLevel"], "l2");
+    claim["baseRevision"] = st_l2["sessionRevision"].clone();
+    claim["authGeneration"] = st_l2["authGeneration"].clone();
+    claim["attemptId"] = json!("r4-l2-allowed");
+    let claimed = call_ok(&f.service, "companion:session:apply", &claim);
+    assert_eq!(claimed["pendingL2"]["state"], "claimed");
+    Ok(())
+}
+
+#[test]
+fn r4_manual_stop_blocks_auto_start_and_l1_stop_preserves_l2() -> Result<()> {
+    struct BlockingRunner {
+        started: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    }
+    impl CompanionRunner for BlockingRunner {
+        fn run(&self, _: &Settings, _: &str, cancel: &AtomicBool) -> Result<Output> {
+            self.started.store(true, Ordering::Release);
+            while !self.release.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Error::Unavailable);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(Output {
+                text: json!({
+                    "type": "Final",
+                    "schema_version": 3,
+                    "verdict": "missing_items",
+                    "text": "请复核验收",
+                    "refs": ["m1"],
+                    "execution_intent": "recheck_public_acceptance"
+                })
+                .to_string(),
+                usage: Usage::default(),
+            })
+        }
+    }
+
+    let f = Fixture::new("r4-manual-stop-l1-noop")?;
+    f.init_projection(1, &[("m1", "user", "执行回归验证", 1000)])?;
+    let p = f.local_params();
+
+    // Auto start L1 -> auto stop L1 does NOT set manualStopped -> auto start L1 works again.
+    let mut auto_start_l1 = p.clone();
+    auto_start_l1["level"] = json!("l1");
+    auto_start_l1["auto"] = json!(true);
+    let s1 = call_ok(&f.service, "companion:supervise:start", &auto_start_l1);
+    assert_eq!(s1["supervisionLevel"], "l1");
+    assert_eq!(s1["manualStopped"], false);
+
+    let mut auto_stop_l1 = p.clone();
+    auto_stop_l1["level"] = json!("l1");
+    auto_stop_l1["auto"] = json!(true);
+    let stopped_auto = call_ok(&f.service, "companion:supervise:stop", &auto_stop_l1);
+    assert_eq!(stopped_auto["supervising"], false);
+    assert_eq!(stopped_auto["supervisionLevel"], "off");
+    assert_eq!(stopped_auto["manualStopped"], false);
+
+    let s2 = call_ok(&f.service, "companion:supervise:start", &auto_start_l1);
+    assert_eq!(s2["supervising"], true);
+    assert_eq!(s2["supervisionLevel"], "l1");
+
+    // Manual stop persists manualStopped=true across Service reopen and blocks auto start without advancing versions.
+    let stopped_manual = call_ok(&f.service, "companion:supervise:stop", &p);
+    assert_eq!(stopped_manual["supervising"], false);
+    assert_eq!(stopped_manual["supervisionLevel"], "off");
+    assert_eq!(stopped_manual["manualStopped"], true);
+    let rev_stopped = stopped_manual["sessionRevision"]
+        .as_u64()
+        .ok_or(Error::Invalid)?;
+    let auth_stopped = stopped_manual["authGeneration"]
+        .as_u64()
+        .ok_or(Error::Invalid)?;
+
+    // Duplicate manual stop is idempotent.
+    let stopped_dup = call_ok(&f.service, "companion:supervise:stop", &p);
+    assert_eq!(stopped_dup["sessionRevision"], rev_stopped);
+    assert_eq!(stopped_dup["authGeneration"], auth_stopped);
+
+    // Reopen Service with blocking runner to test both persistence and non-cancellation on late L1 stop.
+    let started_flag = Arc::new(AtomicBool::new(false));
+    let release_flag = Arc::new(AtomicBool::new(false));
+    let blocking_runner = Arc::new(BlockingRunner {
+        started: started_flag.clone(),
+        release: release_flag.clone(),
+    });
+    let reopened = Arc::new(Service::with_advisor(
+        &f.root,
+        blocking_runner,
+        f.advisor.clone(),
+    )?);
+
+    let st_reopened = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(st_reopened["supervising"], false);
+    assert_eq!(st_reopened["supervisionLevel"], "off");
+    assert_eq!(st_reopened["manualStopped"], true);
+
+    let refused = call_ok(&reopened, "companion:supervise:start", &auto_start_l1);
+    assert_eq!(refused["supervising"], false);
+    assert_eq!(refused["supervisionLevel"], "off");
+    assert_eq!(refused["manualStopped"], true);
+    assert_eq!(refused["sessionRevision"], rev_stopped);
+    assert_eq!(refused["authGeneration"], auth_stopped);
+
+    // Enable global L2 and explicitly start L2 => clears manualStopped=false in the same transaction (+1 rev, +1 auth).
+    call_ok(
+        &reopened,
+        "companion:config:set",
+        &json!({"config":{"supervision":{"l2AutoSendExperimental":true,"maxRounds":3}}}),
+    );
+    let mut start_l2 = p.clone();
+    start_l2["level"] = json!("l2");
+    let l2_started = call_ok(&reopened, "companion:supervise:start", &start_l2);
+    assert_eq!(l2_started["supervising"], true);
+    assert_eq!(l2_started["supervisionLevel"], "l2");
+    assert_eq!(l2_started["manualStopped"], false);
+    assert_eq!(l2_started["sessionRevision"], rev_stopped + 1);
+    assert_eq!(l2_started["authGeneration"], auth_stopped + 1);
+
+    // Launch an in-flight automatic L2 analysis, then send a late stop { level:"l1", auto:true }.
+    // The lock-free AtomicU8 check must skip cancel_active so the in-flight L2 analysis completes uncancelled.
+    let svc_bg = reopened.clone();
+    let mut analyze = p.clone();
+    analyze["automatic"] = json!(true);
+    analyze["mode"] = json!("director");
+    analyze["text"] = json!("");
+    let analyze_bg = analyze.clone();
+    let handle = std::thread::spawn(move || svc_bg.dispatch("companion:analyze", &analyze_bg));
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !started_flag.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < deadline, "runner did not start");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    let noop_stop = call_ok(&reopened, "companion:supervise:stop", &auto_stop_l1);
+    assert_eq!(noop_stop["supervising"], true);
+    assert_eq!(noop_stop["supervisionLevel"], "l2");
+    assert_eq!(noop_stop["manualStopped"], false);
+    assert_eq!(noop_stop["sessionRevision"], rev_stopped + 1);
+    assert_eq!(noop_stop["authGeneration"], auth_stopped + 1);
+
+    release_flag.store(true, Ordering::Release);
+    let bg_out = handle.join().map_err(|_| Error::Unavailable)?;
+    assert_eq!(
+        bg_out["ok"], true,
+        "late L1 stop must not cancel in-flight L2 analysis: {bg_out}"
+    );
+    assert_eq!(
+        bg_out["executionDraft"],
+        render_execution_draft(ExecutionIntent::RecheckPublicAcceptance)
+    );
+
+    // Global l2: true -> false -> true must downgrade in-memory L2 -> L1, advance authorization, and never resurrect L2.
+    let st_before_disable = call_ok(&reopened, "companion:thread:state", &p);
+    let rev_before_disable = st_before_disable["sessionRevision"]
+        .as_u64()
+        .ok_or(Error::Invalid)?;
+    let auth_before_disable = st_before_disable["authGeneration"]
+        .as_u64()
+        .ok_or(Error::Invalid)?;
+
+    call_ok(
+        &reopened,
+        "companion:config:set",
+        &json!({"config":{"supervision":{"l2AutoSendExperimental":false,"maxRounds":3}}}),
+    );
+    let st_disabled = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(st_disabled["supervising"], true);
+    assert_eq!(st_disabled["supervisionLevel"], "l1");
+    assert_eq!(st_disabled["sessionRevision"], rev_before_disable + 1);
+    assert_eq!(st_disabled["authGeneration"], auth_before_disable + 1);
+
+    // Re-enabling global l2=true MUST NOT resurrect old L2 authorization!
+    call_ok(
+        &reopened,
+        "companion:config:set",
+        &json!({"config":{"supervision":{"l2AutoSendExperimental":true,"maxRounds":3}}}),
+    );
+    let st_reenabled = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(st_reenabled["supervising"], true);
+    assert_eq!(st_reenabled["supervisionLevel"], "l1");
+
+    let after_reenable = call_ok(&reopened, "companion:analyze", &analyze);
+    assert!(
+        after_reenable["executionDraft"].is_null(),
+        "re-enabling global l2 must never resurrect old L2: {after_reenable}"
+    );
+    let st_after_analyze = call_ok(&reopened, "companion:thread:state", &p);
+    let draft = render_execution_draft(ExecutionIntent::RecheckPublicAcceptance);
+    let mut claim = p;
+    claim["op"] = json!("claimL2Attempt");
+    claim["baseRevision"] = st_after_analyze["sessionRevision"].clone();
+    claim["authGeneration"] = st_after_analyze["authGeneration"].clone();
+    claim["sourceSequence"] = json!(1);
+    claim["attemptId"] = json!("r4-resurrect-blocked");
+    claim["draftDigest"] = json!(t3_core::sha256_hex(draft.as_bytes()));
+    assert_eq!(
+        reopened.dispatch("companion:session:apply", &claim)["code"],
+        "INVALID_PARAMS",
+        "downgraded L1 slot must reject claimL2Attempt after global l2 true->false->true"
+    );
+    Ok(())
+}
+
+#[test]
+fn r4_patch_auto_rearm_never_resurrects_l2_or_clears_manual_stop() -> Result<()> {
+    let f = Fixture::new("r4-patch-auto-rearm")?;
+    f.init_projection(1, &[("m1", "user", "双窗口设置保存防越权", 1000)])?;
+    let p = f.local_params();
+
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({"config":{"supervision":{"l2AutoSendExperimental":true,"maxRounds":3}}}),
+    );
+
+    // (a) Protocol-level hard rejection: auto:true + level:"l2" must return INVALID_PARAMS even when global l2=true.
+    let mut auto_l2 = p.clone();
+    auto_l2["level"] = json!("l2");
+    auto_l2["auto"] = json!(true);
+    assert_eq!(
+        f.service.dispatch("companion:supervise:start", &auto_l2)["code"],
+        "INVALID_PARAMS",
+        "auto:true must never authorize level:l2"
+    );
+
+    // (b) Under active L2, receiving {level:"l1", auto:true} preserves L2 and does not bump versions.
+    let mut start_l2 = p.clone();
+    start_l2["level"] = json!("l2");
+    let l2_on = call_ok(&f.service, "companion:supervise:start", &start_l2);
+    assert_eq!(l2_on["supervising"], true);
+    assert_eq!(l2_on["supervisionLevel"], "l2");
+    let rev_l2 = l2_on["sessionRevision"].as_u64().ok_or(Error::Invalid)?;
+    let auth_l2 = l2_on["authGeneration"].as_u64().ok_or(Error::Invalid)?;
+
+    let mut auto_l1 = p.clone();
+    auto_l1["level"] = json!("l1");
+    auto_l1["auto"] = json!(true);
+    let keep_l2 = call_ok(&f.service, "companion:supervise:start", &auto_l1);
+    assert_eq!(keep_l2["supervising"], true);
+    assert_eq!(keep_l2["supervisionLevel"], "l2");
+    assert_eq!(keep_l2["manualStopped"], false);
+    assert_eq!(keep_l2["sessionRevision"], rev_l2);
+    assert_eq!(keep_l2["authGeneration"], auth_l2);
+
+    // (c) After manual stop (e.g. Window B), receiving {level:"l1", auto:true} stays off + manualStopped=true.
+    let stopped = call_ok(&f.service, "companion:supervise:stop", &p);
+    assert_eq!(stopped["supervising"], false);
+    assert_eq!(stopped["supervisionLevel"], "off");
+    assert_eq!(stopped["manualStopped"], true);
+    let rev_stop = stopped["sessionRevision"].as_u64().ok_or(Error::Invalid)?;
+    let auth_stop = stopped["authGeneration"].as_u64().ok_or(Error::Invalid)?;
+
+    let after_stop = call_ok(&f.service, "companion:supervise:start", &auto_l1);
+    assert_eq!(after_stop["supervising"], false);
+    assert_eq!(after_stop["supervisionLevel"], "off");
+    assert_eq!(after_stop["manualStopped"], true);
+    assert_eq!(after_stop["sessionRevision"], rev_stop);
+    assert_eq!(after_stop["authGeneration"], auth_stop);
+
+    // (d) Re-arm L2 explicitly, flip global l2 true->false->true (downgrading L2->L1), then {level:"l1", auto:true} stays L1 and never resurrects L2.
+    let l2_again = call_ok(&f.service, "companion:supervise:start", &start_l2);
+    assert_eq!(l2_again["supervisionLevel"], "l2");
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({"config":{"supervision":{"l2AutoSendExperimental":false,"maxRounds":3}}}),
+    );
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({"config":{"supervision":{"l2AutoSendExperimental":true,"maxRounds":3}}}),
+    );
+    let after_downgrade = call_ok(&f.service, "companion:supervise:start", &auto_l1);
+    assert_eq!(after_downgrade["supervising"], true);
+    assert_eq!(after_downgrade["supervisionLevel"], "l1");
+    assert_eq!(after_downgrade["manualStopped"], false);
+
+    let draft = render_execution_draft(ExecutionIntent::RecheckPublicAcceptance);
+    let mut claim = p;
+    claim["op"] = json!("claimL2Attempt");
+    claim["baseRevision"] = after_downgrade["sessionRevision"].clone();
+    claim["authGeneration"] = after_downgrade["authGeneration"].clone();
+    claim["sourceSequence"] = json!(1);
+    claim["attemptId"] = json!("r4-patch-no-resurrect");
+    claim["draftDigest"] = json!(t3_core::sha256_hex(draft.as_bytes()));
+    assert_eq!(
+        f.service.dispatch("companion:session:apply", &claim)["code"],
+        "INVALID_PARAMS",
+        "auto rearm after global l2 flip must keep L1 and reject claimL2Attempt"
     );
     Ok(())
 }

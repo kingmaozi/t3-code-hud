@@ -38,7 +38,6 @@ export interface BubbleViewModel {
   readonly rounds?: number;
   readonly maxRounds?: number;
   readonly advisorEnabled?: boolean;
-  readonly advisorAuto?: boolean;
   readonly advisorCountsText?: string | null;
   readonly advisorDisabled?: boolean;
   readonly advisorDisabledText?: string | null;
@@ -83,7 +82,6 @@ export interface BubbleMenuModel {
   readonly rounds?: number;
   readonly maxRounds?: number;
   readonly advisorEnabled?: boolean;
-  readonly advisorAuto?: boolean;
   readonly advisorCountsText?: string | null;
   readonly advisorDisabled?: boolean;
   readonly advisorDisabledText?: string | null;
@@ -175,7 +173,7 @@ export function bubbleMenuToViewModel(model: BubbleMenuModel, tr: BubbleEscHelpe
     draftPrompt: null, refs: [], primaryLabel: "", secondaryLabel: tr("先不管，这样就行", "Leave it — this is fine"),
     statusText: null, evidenceText: null, showDraftPreview: false, skinLabel: model.skinLabel,
     turns: model.turns, chatHistoryHtml: model.chatHistoryHtml, grillHtml: model.grillHtml, strategyCandidateHtml: model.strategyCandidateHtml, askDraft: model.askDraft, quickSettingsOpen: model.quickSettingsOpen, livelyMotion: model.livelyMotion,
-    muted: model.muted, supervising: model.supervising, advisorEnabled: model.advisorEnabled, advisorAuto: model.advisorAuto,
+    muted: model.muted, supervising: model.supervising, advisorEnabled: model.advisorEnabled,
     autopilotEnabled: model.autopilotEnabled, autopilotSecs: model.autopilotSecs, autopilotRound: model.autopilotRound,
     autopilotMaxRounds: model.autopilotMaxRounds, rounds: model.rounds, maxRounds: model.maxRounds,
     advisorCountsText: model.advisorCountsText, advisorDisabled: model.advisorDisabled, advisorDisabledText: model.advisorDisabledText,

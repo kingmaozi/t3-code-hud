@@ -893,12 +893,14 @@ fn legacy_wave1a_row_normalizes_and_execution_excludes_grill_state() -> Result<(
     st["baseRevision"] = json!(0);
     st["reframe"] = json!({"summary": "private-grill-secret", "goal": "g", "terms": []});
     call_ok(&f.service, "grill:apply", &st);
-    call_ok(&f.service, "supervise:start", &r);
     call_ok(
         &f.service,
         "config:set",
         &json!({"config":{"supervision":{"l2AutoSendExperimental":true}}}),
     );
+    let mut start_l2 = r.clone();
+    start_l2["level"] = json!("l2");
+    call_ok(&f.service, "supervise:start", &start_l2);
     *f.runner.reply.lock().map_err(|_| Error::Invalid)? = Some(json!({
         "type": "Final",
         "schema_version": 3,

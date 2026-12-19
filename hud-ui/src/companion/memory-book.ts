@@ -7,9 +7,7 @@ import { isLiveTarget } from "./scope";
 import { companionErrorCode } from "./types";
 import type {
   CompanionAdvisorAdvice,
-  CompanionAdvisorHint,
   CompanionBrief,
-  CompanionClaim,
   CompanionFinal,
   CompanionThreadState,
   CompanionWorkingState,
@@ -36,10 +34,6 @@ export interface MemoryBookInput {
   readonly editDraft?: string | null;
   readonly projectChatTurns?: readonly CompanionChatTurn[];
   readonly projectChatLoaded?: boolean;
-  // Compatibility fields kept optional until bubble-flow stops passing them; never rendered.
-  readonly claims?: readonly CompanionClaim[];
-  readonly advisorHint?: CompanionAdvisorHint | null;
-  readonly advisorDisabled?: boolean;
 }
 
 const EMPTY_WORKING_STATE: CompanionWorkingState = {

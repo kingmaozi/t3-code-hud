@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -46,13 +46,68 @@ struct CachedWorkspaceSummary {
     summary: Value,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum SupervisionLevel {
+    #[default]
+    Off = 0,
+    L1 = 1,
+    L2 = 2,
+}
+
+impl SupervisionLevel {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::L1 => "l1",
+            Self::L2 => "l2",
+        }
+    }
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::L1,
+            2 => Self::L2,
+            _ => Self::Off,
+        }
+    }
+    fn parse_active(v: &Value) -> Result<Self> {
+        match v.as_str() {
+            Some("l1") => Ok(Self::L1),
+            Some("l2") => Ok(Self::L2),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
+fn parse_supervise_params(p: &Value) -> Result<(Option<SupervisionLevel>, bool)> {
+    let level = p
+        .get("level")
+        .map(SupervisionLevel::parse_active)
+        .transpose()?;
+    let auto = p
+        .get("auto")
+        .map(|v| v.as_bool().ok_or(Error::Invalid))
+        .transpose()?
+        .unwrap_or(false);
+    Ok((level, auto))
+}
+
 #[derive(Default)]
 struct ThreadState {
     store: Option<Store>,
-    supervising: bool,
+    supervision_level: SupervisionLevel,
     report: Value,
     lifecycle: sync::Lifecycle,
     cached_summary: Option<CachedWorkspaceSummary>,
+}
+
+impl ThreadState {
+    pub(super) fn supervising(&self) -> bool {
+        self.supervision_level != SupervisionLevel::Off
+    }
+    pub(super) fn l2_authorized(&self) -> bool {
+        self.supervision_level == SupervisionLevel::L2
+    }
 }
 
 fn sanitize_text_field(vault: &mut SessionVault, raw: &str, restore_biz: bool) -> Result<String> {
@@ -115,10 +170,22 @@ fn sanitize_locked_constraints(
 #[derive(Default)]
 struct Queue {
     state: Mutex<ThreadState>,
+    supervision_level: AtomicU8,
     generation: Mutex<Arc<AtomicBool>>,
     active: Mutex<Option<(Arc<AtomicBool>, bool)>>,
 }
 impl Queue {
+    fn level(&self) -> SupervisionLevel {
+        SupervisionLevel::from_u8(self.supervision_level.load(Ordering::Acquire))
+    }
+    fn sync_level(&self, state: &ThreadState) {
+        self.supervision_level
+            .store(state.supervision_level as u8, Ordering::Release);
+    }
+    fn set_level(&self, state: &mut ThreadState, level: SupervisionLevel) {
+        state.supervision_level = level;
+        self.sync_level(state);
+    }
     fn begin(&self, automatic: bool) -> Result<Arc<AtomicBool>> {
         let mut active = lock(&self.active)?;
         if let Some((previous, auto)) = active.as_ref()
@@ -241,22 +308,30 @@ impl Service {
                 let security = policy
                     || (!settings.block_api_key_fallback && next.block_api_key_fallback)
                     || (!settings.enforce_contributor_off && next.enforce_contributor_off);
+                let l2_disabled = settings.supervision.l2_auto_send_experimental
+                    && !next.supervision.l2_auto_send_experimental;
                 for (scope, q) in lock(&self.queues)?.iter() {
                     if security {
                         q.cancel()?;
-                    } else if (settings.supervision.l2_auto_send_experimental
-                        && !next.supervision.l2_auto_send_experimental)
+                    } else if l2_disabled
                         || next.supervision.max_rounds < settings.supervision.max_rounds
                         || (!settings.muted_threads.contains(&scope.thread_id)
                             && next.muted_threads.contains(&scope.thread_id))
                     {
                         q.cancel_active(true)?;
                     }
-                    if policy {
+                    if policy || l2_disabled {
                         let mut guard = lock(&q.state)?;
-                        guard.cached_summary = None;
-                        if let Some(db) = guard.store.as_mut() {
-                            db.reconfigure(next.policy()?);
+                        if policy {
+                            guard.cached_summary = None;
+                            if let Some(db) = guard.store.as_mut() {
+                                db.reconfigure(next.policy()?);
+                            }
+                        }
+                        if l2_disabled && guard.supervision_level == SupervisionLevel::L2 {
+                            let db = self.store(scope, &next, &mut guard.store)?;
+                            db.advance_authorization(scope, next.supervision.max_rounds)?;
+                            q.set_level(&mut guard, SupervisionLevel::L1);
                         }
                     }
                 }
@@ -296,7 +371,7 @@ impl Service {
                     .iter()
                     .find(|(_, v)| {
                         Arc::strong_count(v) == 1
-                            && v.state.try_lock().is_ok_and(|s| !s.supervising)
+                            && v.state.try_lock().is_ok_and(|s| !s.supervising())
                     })
                     .map(|(k, _)| k.clone())
                 {
@@ -307,18 +382,21 @@ impl Service {
             }
             queues.entry(scope.clone()).or_default().clone()
         };
-        if matches!(action, "companion:cancel" | "companion:supervise:stop") {
-            if action == "companion:supervise:stop" {
-                queue.cancel_active(true)?
-            } else {
-                queue.cancel()?
+        if action == "companion:supervise:stop" {
+            let (stop_level, _) = parse_supervise_params(p)?;
+            if !(stop_level == Some(SupervisionLevel::L1) && queue.level() == SupervisionLevel::L2)
+            {
+                queue.cancel_active(true)?;
+                if let Some(project) = lock(&self.projects)?.get(&scope.project_id) {
+                    lock(project)?.cancel_advisor(Some(&scope));
+                }
             }
+        } else if action == "companion:cancel" {
+            queue.cancel()?;
             if let Some(project) = lock(&self.projects)?.get(&scope.project_id) {
                 lock(project)?.cancel_advisor(Some(&scope));
             }
-            if action == "companion:cancel" {
-                return Ok(json!({"cancelled":true}));
-            }
+            return Ok(json!({"cancelled":true}));
         }
         let cfg = settings.clone();
         if action == "companion:advisor:run" {
@@ -362,6 +440,7 @@ impl Service {
             return cancelled();
         }
         let response = self.scoped(action, p, &scope, &cfg, &mut state, &cancel);
+        queue.sync_level(&state);
         if cancel.load(Ordering::Acquire) {
             return cancelled();
         }
@@ -419,13 +498,14 @@ impl Service {
         if action.starts_with("companion:brief:") {
             return Ok(json!({"ok":false,"code":"PROTOCOL_RETIRED"}));
         }
+        let l2_authorized = state.l2_authorized();
         let db = self.store(scope, cfg, &mut state.store)?;
         match action {
             "companion:strategy:get" => return card(&db.db, scope),
             "companion:strategy:apply" => return db.apply_card(scope, p),
             "companion:grill:apply" => return grill::apply_request(db, scope, p),
             "companion:session:apply" => {
-                return db.change_session(scope, p, false, cfg, state.supervising);
+                return db.change_session(scope, p, false, cfg, l2_authorized);
             }
             _ => {}
         }
@@ -554,7 +634,7 @@ impl Service {
                     None => Value::Null,
                 };
                 Ok(
-                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"workingState":working_state,"lockedConstraints":locked_constraints,"tabSuggestion":tab_suggestion,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising,"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"protocolVersion":3,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"workingState":working_state,"lockedConstraints":locked_constraints,"tabSuggestion":tab_suggestion,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising(),"supervisionLevel":state.supervision_level.as_str(),"manualStopped":session.manual_stopped(),"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
             }
             "companion:chat:history" => {
@@ -629,16 +709,70 @@ impl Service {
                 let (messages,blocked):(i64,i64)=db.db.query_row("SELECT (SELECT count(*) FROM companion_messages WHERE scope_key=?1 AND deleted=0),(SELECT count(*) FROM blocked_messages WHERE scope_key=?1)",[scope.canonical()?],|r|Ok((r.get(0)?,r.get(1)?)))?;
                 Ok(json!({"messages":messages,"blocked":blocked}))
             }
-            "companion:supervise:start" | "companion:supervise:stop" => {
-                let next = action.ends_with(":start");
-                if state.supervising != next {
-                    db.advance_authorization(scope, cfg.supervision.max_rounds)?;
+            "companion:supervise:start" => {
+                let (requested_opt, auto) = parse_supervise_params(p)?;
+                let requested = requested_opt.unwrap_or(SupervisionLevel::L1);
+                if requested == SupervisionLevel::L2
+                    && (auto || !cfg.supervision.l2_auto_send_experimental)
+                {
+                    return Err(Error::Invalid);
                 }
-                state.supervising = next;
-                let session = Session::read(&db.db, scope)?;
-                Ok(
-                    json!({"supervising":state.supervising,"sessionRevision":session.revision,"authGeneration":session.l2["authGeneration"],"maxRounds":cfg.supervision.max_rounds,"l2AutoSendExperimental":cfg.supervision.l2_auto_send_experimental}),
-                )
+                let current_session = Session::read(&db.db, scope)?;
+                let session = if (auto && current_session.manual_stopped())
+                    || (auto
+                        && requested == SupervisionLevel::L1
+                        && state.supervision_level == SupervisionLevel::L2)
+                {
+                    current_session
+                } else {
+                    let level_changed = state.supervision_level != requested;
+                    let manual_stopped = if auto { None } else { Some(false) };
+                    let updated = db.update_supervision_session(
+                        scope,
+                        cfg.supervision.max_rounds,
+                        level_changed,
+                        manual_stopped,
+                    )?;
+                    state.supervision_level = requested;
+                    updated
+                };
+                Ok(json!({
+                    "supervising": state.supervising(),
+                    "supervisionLevel": state.supervision_level.as_str(),
+                    "manualStopped": session.manual_stopped(),
+                    "sessionRevision": session.revision,
+                    "authGeneration": session.l2["authGeneration"],
+                    "maxRounds": cfg.supervision.max_rounds,
+                    "l2AutoSendExperimental": cfg.supervision.l2_auto_send_experimental,
+                }))
+            }
+            "companion:supervise:stop" => {
+                let (stop_level, auto) = parse_supervise_params(p)?;
+                let session = if stop_level == Some(SupervisionLevel::L1)
+                    && state.supervision_level == SupervisionLevel::L2
+                {
+                    Session::read(&db.db, scope)?
+                } else {
+                    let level_changed = state.supervision_level != SupervisionLevel::Off;
+                    let manual_stopped = if auto { None } else { Some(true) };
+                    let updated = db.update_supervision_session(
+                        scope,
+                        cfg.supervision.max_rounds,
+                        level_changed,
+                        manual_stopped,
+                    )?;
+                    state.supervision_level = SupervisionLevel::Off;
+                    updated
+                };
+                Ok(json!({
+                    "supervising": state.supervising(),
+                    "supervisionLevel": state.supervision_level.as_str(),
+                    "manualStopped": session.manual_stopped(),
+                    "sessionRevision": session.revision,
+                    "authGeneration": session.l2["authGeneration"],
+                    "maxRounds": cfg.supervision.max_rounds,
+                    "l2AutoSendExperimental": cfg.supervision.l2_auto_send_experimental,
+                }))
             }
             "companion:analyze" | "companion:rewrite" => Ok(json!({})),
             _ => Err(Error::Invalid),

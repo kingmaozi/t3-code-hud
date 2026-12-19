@@ -467,6 +467,9 @@ impl Session {
     pub fn rounds(&self) -> u64 {
         self.l2["sentRounds"].as_u64().unwrap_or_default()
     }
+    pub fn manual_stopped(&self) -> bool {
+        self.l2["manualStopped"].as_bool().unwrap_or(false)
+    }
     pub fn apply_model(&self, cfg: &mut config::Settings) -> Result<()> {
         if !self.model.is_null() {
             let preset = preset(&self.model)?;
@@ -489,15 +492,34 @@ fn preset(v: &Value) -> Result<config::Preset> {
 }
 impl Store {
     pub(crate) fn advance_authorization(&mut self, scope: &ScopeKey, max: u8) -> Result<()> {
+        self.update_supervision_session(scope, max, true, None)?;
+        Ok(())
+    }
+    pub(crate) fn update_supervision_session(
+        &mut self,
+        scope: &ScopeKey,
+        max: u8,
+        advance_auth: bool,
+        manual_stopped: Option<bool>,
+    ) -> Result<Session> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut s = Session::read(&tx, scope)?;
-        s.l2["authGeneration"] = json!(s.l2["authGeneration"].as_u64().ok_or(Error::Invalid)? + 1);
-        s.l2["maxRounds"] = json!(max);
-        s.save(&tx, scope)?;
+        let manual_changed = manual_stopped.is_some_and(|flag| s.manual_stopped() != flag);
+        if advance_auth {
+            s.l2["authGeneration"] =
+                json!(s.l2["authGeneration"].as_u64().ok_or(Error::Invalid)? + 1);
+            s.l2["maxRounds"] = json!(max);
+        }
+        if let Some(flag) = manual_stopped {
+            s.l2["manualStopped"] = json!(flag);
+        }
+        if advance_auth || manual_changed {
+            s.save(&tx, scope)?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(s)
     }
     pub(crate) fn change_session(
         &mut self,
@@ -505,7 +527,7 @@ impl Store {
         p: &Value,
         is_grill: bool,
         cfg: &config::Settings,
-        supervising: bool,
+        l2_authorized: bool,
     ) -> Result<Value> {
         if is_grill {
             return grill::apply_request(self, scope, p);
@@ -560,7 +582,7 @@ impl Store {
                     .ok_or(Error::Invalid)?;
                 let prev = &s.l2["pendingAttempt"];
                 if p["protocolVersion"] != 3
-                    || !supervising
+                    || !l2_authorized
                     || !cfg.supervision.l2_auto_send_experimental
                     || cfg.muted_threads.contains(&scope.thread_id)
                     || s.rounds() >= u64::from(cfg.supervision.max_rounds)

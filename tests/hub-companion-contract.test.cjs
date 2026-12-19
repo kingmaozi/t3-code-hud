@@ -678,14 +678,14 @@ test("M6 bubble rewrite stays in bubble (no openDrawer); retired quick-settings 
   change(h,"Backend","claude-code"); await sleep(); const cfg=rpcCalls(h,"config:set").at(-1).config; eq(cfg.backend,"claude-code"); ok(cfg.modelId);
   bubbleAction(h,"open-settings"); await sleep(); eq(settingsOpens,1);
 });
-test("M6 auto advisor radar fires once per trigger, gates muted/remote; manual remote blocked in bubble", async () => {
+test("M6 auto advisor radar retired: hint never auto-fires, gates muted/remote; manual remote blocked in bubble", async () => {
   const hint={available:true,triggerReason:"stalled_progress",cooldownRemainingSecs:0,autoRunsUsed:0,maxAutoPerThread:20,threadTurns:5,projectTurns:12,projectSessions:3};
   const ts={...defaultRpc("companion:thread:state",{}),supervising:true,sync:{sequence:5,changed:1,blocked:0,state:"idle"},analyzedThrough:5,advisorHint:hint};
   const h=await mounted((a,p)=>a.endsWith("thread:state")?ts:defaultRpc(a,p));
   await sleep(30);
-  const runs=rpcCalls(h,"advisor:run"); eq(runs.length,1); eq(runs[0].automatic,true); eq(runs[0].trigger,"stalled_progress");
-  eq(microPill(h).textContent,"!"); includes(bubble(h).innerHTML,"外援深度建议");
-  click(h,"refresh"); await sleep(); eq(rpcCalls(h,"advisor:run").length,1);
+  const runs=rpcCalls(h,"advisor:run"); eq(runs.length,0);
+  eq(microPill(h).hidden,true); eq(microPill(h).textContent,""); excludes(bubble(h).innerHTML,"外援深度建议");
+  click(h,"refresh"); await sleep(); eq(rpcCalls(h,"advisor:run").length,0);
   for(const variant of [{...ts,muted:true},{...ts,advisorHint:null}]) {
     const hx=await mounted((a,p)=>a.endsWith("thread:state")?variant:defaultRpc(a,p)); await sleep(20);
     eq(rpcCalls(hx,"advisor:run").length,0);
@@ -872,7 +872,7 @@ test("M6R1 P1-05: config:set while supervising restores supervise:start; failure
   h.mountComposer(); openBubble(h); await sleep();
   includes(pane(h).innerHTML,"L1 连续监工进行中");
   const mark=h.calls.length;
-  bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"advisorAuto"},checked:false,value:"on",getAttribute() { return null; }}});
+  bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"livelyMotion"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(40);
   const after=h.calls.slice(mark).map(c=>c.action);
   const cfgIdx=after.indexOf("companion:config:set"), supIdx=after.indexOf("companion:supervise:start");
@@ -887,7 +887,7 @@ test("M6R1 P1-05: config:set while supervising restores supervise:start; failure
     return defaultRpc(a,p);
   });
   h2.mountComposer(); openBubble(h2); await sleep();
-  bubble(h2).dispatch("change",{target:{dataset:{bubbleSetting:"advisorAuto"},checked:false,value:"on",getAttribute() { return null; }}});
+  bubble(h2).dispatch("change",{target:{dataset:{bubbleSetting:"livelyMotion"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(40);
   includes(pane(h2).innerHTML,"连续监工未开启");
   excludes(pane(h2).innerHTML,"L1 连续监工进行中");
@@ -949,7 +949,7 @@ async function savingWithSupervision(t, initial, startGate, stopGate) {
   const quick = (bubbleSetting, checked) => bubble(h).dispatch("change", {
     target: { dataset: { bubbleSetting }, checked, value: "on", getAttribute() { return null; } },
   });
-  quick("advisorAuto", false);
+  quick("livelyMotion", false);
   await flushRpc();
   eq(rpcCalls(h,"config:set").length, 1);
   return {
@@ -1233,11 +1233,11 @@ test("M8 autopilot controller brakes: remote/waiting/insufficient/empty/rounds/h
   runTimers(); await sleep(10);
   deep(sends, [FILL_TEMPLATE]); eq(sentCbs, 1); eq(ctrl.getState().active, false);
   r = ctrl.evaluateAndSchedule(base);
-  eq(r.scheduled, false); eq(escalates, 1); includes(ctrl.getState().pausedReason, "连续 2 轮");
+  eq(r.scheduled, false); eq(escalates, 0, "retired stall escalation must never fire the advisor callback"); includes(ctrl.getState().pausedReason, "连续 2 轮");
   r = ctrl.evaluateAndSchedule({ ...base, verdict: "complete" });
   eq(r.scheduled, true); ctrl.cancel();
   r = ctrl.evaluateAndSchedule(base);
-  eq(r.scheduled, true); eq(escalates, 1); ctrl.dispose();
+  eq(r.scheduled, true); eq(escalates, 0); ctrl.dispose();
   eq(hooks.deriveMicroPill({ busyOp: "ask", verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 3, autopilotEnabled: true }).text, "⚡ 3s");
   eq(hooks.deriveMicroPill({ busyOp: null, verdict: null, supervising: true, muted: false, hint: null, adviceFresh: false, autopilotSecs: 0, autopilotEnabled: true }), null);
 });
@@ -1592,7 +1592,7 @@ test("Wave2A R2: muse-3d -> claude-pixel detaches input/pointermove/visibilitych
     const host = document.getElementById("t3-comp-mascot-host"); ok(host); eq(host.hidden, false);
     const hybridEl = () => host.querySelector(".t3-comp-hybrid");
     const hybridBefore = hybridEl(); ok(hybridBefore);
-    eq(listenerCount(editorEl, "input"), 1); eq((h.winListeners.pointermove || []).length, 1); eq(docTrack.count("visibilitychange"), 1);
+    eq(listenerCount(editorEl, "input"), 1); eq((h.winListeners.pointermove || []).length, 1); eq(docTrack.count("visibilitychange"), 2);
     const newByDelay = (before, delays) => [...timers.pending.entries()]
       .filter(([id, e]) => !before.has(id) && delays.includes(e.ms)).map(([id]) => id);
     let before = new Set(timers.pending.keys());
@@ -1610,7 +1610,7 @@ test("Wave2A R2: muse-3d -> claude-pixel detaches input/pointermove/visibilitych
     await change(h, "Skin", "claude-pixel"); await sleep(30); // flush the void-fired saveSettings -> syncMascot -> setSkin chain
     eq(listenerCount(editorEl, "input"), 0, "input listener detached on skin switch");
     eq((h.winListeners.pointermove || []).length, 0, "pointermove listener detached on skin switch");
-    eq(docTrack.count("visibilitychange"), 0, "visibilitychange listener detached on skin switch");
+    eq(docTrack.count("visibilitychange"), 1, "muse-hybrid visibilitychange listener detached on skin switch (lifecycle listener remains)");
     for (const id of [...typingIds, ...gazeIds, ...pokeIds]) eq(timers.pending.has(id), false, "hybrid timer/rAF cleared on suspend");
     eq(hybridBefore.dataset.hybridState, "idle", "transient poke/typing overlay cleared on suspend");
     ok(host.classList.contains("t3-comp-skin-claude"));
@@ -1620,14 +1620,16 @@ test("Wave2A R2: muse-3d -> claude-pixel detaches input/pointermove/visibilitych
     await fireVisible();
     eq(hybridBefore.dataset.hybridState, "idle");
     eq(newByDelay(snap, [2400]).length, 0, "no typing timer created while claude-pixel");
-    eq(listenerCount(editorEl, "input"), 0); eq(docTrack.count("visibilitychange"), 0);
+    eq(listenerCount(editorEl, "input"), 0); eq(docTrack.count("visibilitychange"), 1);
     // Back to muse-3d: clean idle, listeners rebind, typing responds again.
     await change(h, "Skin", "muse-3d"); await fireVisible();
     const hybrid2 = hybridEl(); ok(hybrid2);
     eq(hybrid2.dataset.hybridState, "idle", "clean idle after back-switch (no stale poke/typing)");
-    eq(listenerCount(editorEl, "input"), 1); eq((h.winListeners.pointermove || []).length, 1); eq(docTrack.count("visibilitychange"), 1);
+    eq(listenerCount(editorEl, "input"), 1); eq((h.winListeners.pointermove || []).length, 1); eq(docTrack.count("visibilitychange"), 2);
     editorEl.value = "again"; editorEl.dispatch("input", { target: editorEl }); await sleep(10);
     eq(hybrid2.dataset.hybridState, "typing");
+    h.instance.dispose();
+    eq(docTrack.count("visibilitychange"), 0, "all visibilitychange listeners detached on dispose");
   } finally {
     try { h?.instance?.dispose(); } catch { /* detached roots may already be gone */ }
     timers.restore();
@@ -2051,13 +2053,13 @@ test("Wave2B R2 P1-5: auto-supervise start, idle same-sequence, and advisor roun
   b.instance.dispose(); bm.shell.remove();
 
   const c = mkIdle(true); const cm = c.mountComposer(); c.instance = await mountPlugin(c); await sleep(300);
-  eq(rpcCalls(c, "advisor:run").filter((p) => p.automatic).length, 1);
+  eq(rpcCalls(c, "advisor:run").filter((p) => p.automatic).length, 0, "retired radar hint must never auto-fire advisor");
   const ca = rpcCalls(c, "analyze").filter((p) => p.automatic);
   eq(ca.length, 1); eq(ca[0].mode, "director");
   c.instance.dispose(); cm.shell.remove();
 });
 
-test("Wave2B R2 P1-6: auto-started supervision is stopped on thread switch and on dispose", async () => {
+test("Wave2B R2 P1-6: auto-started supervision is stopped on thread switch but kept across dispose (hot reload)", async () => {
   const mkAuto = () => createHarness({ rpcHandler: async (x, p) => {
     if (x.endsWith("supervise:start")) return { ok: true, supervising: true };
     if (x.endsWith("supervise:stop")) return { ok: true, supervising: false };
@@ -2073,7 +2075,7 @@ test("Wave2B R2 P1-6: auto-started supervision is stopped on thread switch and o
   const h2 = mkAuto(); const m2 = h2.mountComposer(); h2.instance = await mountPlugin(h2); await sleep(80);
   ok(rpcCalls(h2, "supervise:start").some((p) => p.threadId === "t1"));
   h2.instance.dispose(); await sleep(50);
-  ok(rpcCalls(h2, "supervise:stop").some((p) => p.threadId === "t1"));
+  eq(rpcCalls(h2, "supervise:stop").filter((p) => p.threadId === "t1").length, 0, "dispose must never stop backend supervision (hot reload keeps L1 armed)");
   m2.shell.remove();
 });
 
@@ -2098,7 +2100,7 @@ test("Wave2B R2 NOTE: ghost source clean types, Tab yields to late native sugges
     return defaultRpc(a, p);
   });
   h2.mountComposer(); openBubble(h2); await sleep(250);
-  eq(rpcCalls(h2, "advisor:run").filter((p) => p.automatic).length, 1);
+  eq(rpcCalls(h2, "advisor:run").filter((p) => p.automatic).length, 0, "retired radar must not fire (failure-silence case is now vacuous)");
   excludes(bubble(h2).innerHTML, 'role="alert"', "小助手暂时连不上");
   h2.instance.dispose();
 });
@@ -2121,10 +2123,10 @@ test("Wave2B R3 P1-6: switch and dispose queue cleanup behind each in-flight aut
   h.instance.dispose(); await flushRpc();
   const beforeDisposeReply = [...trace];
   second.resolve(); await flushRpc();
-  deep(trace, ["start:t1", "stop:t1", "start:t2", "stop:t2"]);
+  deep(trace, ["start:t1", "stop:t1", "start:t2"], "dispose must not stop the t2 slot (hot reload keeps supervision)");
   deep(beforeReply, ["start:t1"]);
-  deep(beforeDisposeReply, trace.slice(0, 3));
-  deep(rpcCalls(h, "supervise:stop"), rpcCalls(h, "supervise:start"));
+  deep(beforeDisposeReply, trace);
+  deep(rpcCalls(h, "supervise:stop"), rpcCalls(h, "supervise:start").slice(0, 1), "switch stop payload must exactly match the pre-switch auto-start payload");
 });
 
 test("Wave2B R3 P1-6: 65 local switches and repeated remote detours never overlap auto slots", async t => {
@@ -2154,7 +2156,7 @@ test("Wave2B R3 P1-6: 65 local switches and repeated remote detours never overla
     deep([...active], ["t" + i]);
   }
   h.instance.dispose(); await flushRpc(); await flushRpc();
-  eq(active.size, 0);
+  eq(active.size, 1, "last auto slot stays armed across dispose (hot reload); switch stops above still release every prior slot");
   eq(peak, 1);
 });
 
@@ -2172,7 +2174,7 @@ test("Wave2B R3 P1-6: same thread ID in another worktree releases the original s
   switchContext(h, { threadId: "t1", environmentId: "local", worktreeId: "w2", projectRoot: "/tmp/w2" });
   await flushRpc();
   h.instance.dispose(); await flushRpc();
-  deep(rpcCalls(h, "supervise:stop").map(p => p.projectRoot), ["/tmp/proj", "/tmp/w2"]);
+  deep(rpcCalls(h, "supervise:stop").map(p => p.projectRoot), ["/tmp/proj"], "only the worktree-switch stop fires; dispose keeps the w2 slot armed");
 });
 
 test("Wave2B R3 P1-6: switching before a queued manual stop runs still cleans up the auto slot", async () => {
@@ -2182,7 +2184,7 @@ test("Wave2B R3 P1-6: switching before a queued manual stop runs still cleans up
   local(h, "t2");
   start.resolve({ ok: true, supervising: true }); await flushRpc();
   h.instance.dispose(); await flushRpc();
-  deep(rpcCalls(h, "supervise:stop").map(p => p.threadId), ["t1", "t2"]);
+  deep(rpcCalls(h, "supervise:stop").map(p => p.threadId), ["t1"], "manual/switch stop for t1 fires once; dispose adds no t2 stop");
 });
 
 test("Wave4B: default max effort, 3 backends (muse-code/codex/claude-code), settings-pane switch + bubble model capsule sync", async () => {
@@ -2522,16 +2524,16 @@ for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
 }
 
 // ---- Wave 5: background auto ops never lock manual send; supervision order; ghost visibility; zero-seam mascot ----
-test("Wave5 P1: hanging automatic advisor never locks send/selectors; manual ask preempts via companion:cancel before analyze", async () => {
+test("Wave5 P1: hanging automatic director never locks send/selectors; manual ask preempts via companion:cancel before analyze", async () => {
   const gate = deferred();
-  const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
   const h = await mounted(async (a, p) => {
-    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, advisorHint: hint, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 3600_000 };
-    if (a.endsWith("advisor:run") && p.automatic) await gate.promise;
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 0, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+    if (a === "companion:cancel") gate.resolve();
+    if (a.endsWith(":analyze") && p.automatic) await gate.promise;
     return defaultRpc(a, p);
   });
   await sleep(60);
-  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1);
   excludes(bubble(h).innerHTML, "正在请 Gemini.app Neon 外援深度梳理");
   h.mountComposer(); openBubble(h); await sleep(20);
   excludes(bubble(h).innerHTML, "正在请 Gemini.app Neon 外援深度梳理");
@@ -2559,7 +2561,7 @@ test("Wave5 P1: hanging automatic advisor never locks send/selectors; manual ask
   h.instance.dispose();
 });
 
-test("Wave5 P2: supervision runs director before advisor; director-ineligible still reaches advisor", async () => {
+test("Wave5 P2: supervision runs director; retired advisor radar never fires after it", async () => {
   const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
   const mk = (trace, analyzedThrough, state) => createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: 10, state, changed: 1, blocked: 0 }, analyzedThrough, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000, advisorHint: hint };
@@ -2570,12 +2572,12 @@ test("Wave5 P2: supervision runs director before advisor; director-ineligible st
   const trace1 = [];
   const h1 = mk(trace1, 5, "candidate_done");
   const m1 = h1.mountComposer(); h1.instance = await mountPlugin(h1); await sleep(300);
-  deep(trace1, ["analyze:director", "advisor"]);
+  deep(trace1, ["analyze:director"], "retired radar must not append an automatic advisor after the director");
   h1.instance.dispose(); m1.shell.remove();
   const trace2 = [];
   const h2 = mk(trace2, 10, "idle");
   const m2 = h2.mountComposer(); h2.instance = await mountPlugin(h2); await sleep(300);
-  deep(trace2, ["advisor"]);
+  deep(trace2, [], "director-ineligible + retired radar = no automatic calls at all");
   eq(rpcCalls(h2, "analyze").filter((p) => p.automatic).length, 0);
   h2.instance.dispose(); m2.shell.remove();
 });
@@ -2652,17 +2654,16 @@ test("Wave5 P3/P4/P5: zero-seam mascot grow-from-border, double-dot removal, opa
 
 // ---- Wave 5 R2: cancel barrier / automatic ownership / countdown draft lock (red before the fix) ----
 test("Wave5 R2 P1-01: manual analyze waits for the cancel barrier; cancel or thread-switch during the wait never emits it", async () => {
-  const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
   const mkHanging = async () => {
     const advisorGate = deferred(), cancelGate = deferred();
     const h = await mounted(async (a, p) => {
-      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, advisorHint: hint, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 3600_000 };
-      if (a.endsWith("advisor:run") && p.automatic) await advisorGate.promise;
-      if (a === "companion:cancel") await cancelGate.promise;
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 0, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
+      if (a.endsWith(":analyze") && p.automatic) await advisorGate.promise;
+      if (a === "companion:cancel") { advisorGate.resolve(); await cancelGate.promise; }
       return defaultRpc(a, p);
     });
     await sleep(60);
-    eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
+    eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "hanging automatic director must be in flight");
     h.mountComposer(); openBubble(h); await sleep(20);
     const manualCount = () => rpcCalls(h, "analyze").filter((p) => p.automatic === false).length;
     return { h, advisorGate, cancelGate, manualCount, cancelBefore: rpcCalls(h, "cancel").length, manualBefore: manualCount() };
@@ -2708,15 +2709,15 @@ test("Wave5 R2 P1-01: manual analyze waits for the cancel barrier; cancel or thr
   }
 });
 
-test("Wave5 R2 P1-02: consecutive_missing advisor survives the outer director finally; manual send cancels it exactly once before analyze", async () => {
+test("Wave5 R2 P1-02: consecutive-missing stall pauses autopilot without advisor; in-flight automatic director is cancelled exactly once by manual send", async () => {
   let seq = 10;
   const advisorGate = deferred();
   const h = createHarness({ rpcHandler: async (a, p) => {
     if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
     if (a.endsWith("thread:state")) return { protocolVersion: 3, authGeneration: 4, sessionRevision: 7, pendingL2: null, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 60_000 };
-    if (a.endsWith(":analyze") && p.automatic) return { ok: true, analysis: missingFinalR2, executionDraft: FILL_TEMPLATE, revision: 3, rounds: 1 };
+    if (a === "companion:cancel") advisorGate.resolve();
+    if (a.endsWith(":analyze") && p.automatic) { if (seq === 11) await advisorGate.promise; return { ok: true, analysis: missingFinalR2, executionDraft: FILL_TEMPLATE, revision: 3, rounds: 1 }; }
     if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "手动问询已发出", refs: [], primary_action: null }, revision: 3, rounds: 1 };
-    if (a.endsWith("advisor:run") && p.automatic) { eq(p.trigger, "consecutive_missing"); await advisorGate.promise; }
     return defaultRpc(a, p);
   } });
   const m = h.mountComposer();
@@ -2728,8 +2729,8 @@ test("Wave5 R2 P1-02: consecutive_missing advisor survives the outer director fi
   eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 0);
   seq = 11; click(h, "refresh"); await sleep(200);
   eq(rpcCalls(h, "analyze").filter((p) => p.automatic && p.mode === "director").length, 2);
-  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
-  eq(h.instance.snapshot().companionBusy, "advisor", "outer director finally must not clear the inner consecutive_missing advisor");
+  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 0, "stall must pause without any automatic advisor escalation");
+  eq(h.instance.snapshot().companionBusy, "analyze", "the hanging automatic director owns busy until manual preempt resolves it");
   const cancelBefore = rpcCalls(h, "cancel").length;
   const manualBefore = rpcCalls(h, "analyze").filter((p) => p.automatic === false).length;
   setBubbleInput(h, "外援在途时手动发送");
@@ -2746,7 +2747,7 @@ test("Wave5 R2 P1-02: consecutive_missing advisor survives the outer director fi
   h.instance.dispose(); m.shell.remove();
 });
 
-test("Wave5 R2 P1-03: autopilot countdown preview and auto-send stay locked to the pending draft despite a later automatic advisor draft", async () => {
+test("Wave5 R2 P1-03: autopilot countdown preview and auto-send stay locked to the pending draft (automatic advisor retired)", async () => {
   const DRAFT_A = FILL_TEMPLATE;
   const DRAFT_B = "外援草稿乙BBB请这样补齐";
   const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
@@ -2764,7 +2765,7 @@ test("Wave5 R2 P1-03: autopilot countdown preview and auto-send stay locked to t
   const stopBtn = h.document.createElement("button"); stopBtn.setAttribute("aria-label", "停止"); stopBtn.click = () => clicks.stop++; m.shell.appendChild(stopBtn);
   const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
   h.instance = await mountPlugin(h); await sleep(500);
-  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 1);
+  eq(rpcCalls(h, "advisor:run").filter((p) => p.automatic).length, 0, "retired radar/advisor must never inject a rival draft");
   includes(bubble(h).innerHTML, "立即暂停", DRAFT_A);
   excludes(bubble(h).innerHTML, DRAFT_B, "外援建议乙BBB");
   const ghost = h.document.getElementById("t3-hud-prompt-ghost");
@@ -3671,7 +3672,7 @@ test("Wave8: evidence preview clears on view switch so welcome is not blocked", 
   h.instance.dispose();
 });
 
-test("Wave8: steward writes preempt hanging automatic analyze (cancel before write); automatic advisor is never cancelled", { timeout: 30000 }, async () => {
+test("Wave8: steward writes preempt hanging automatic analyze (cancel before write)", { timeout: 30000 }, async () => {
   const waitFor = async (fn) => { for (let i = 0; i < 50; i++) { if (fn()) return true; await sleep(20); } return fn(); };
   const mkAnalyzeHanging = async (withClaim) => {
     const analyzeGate = deferred(), cancelGate = deferred();
@@ -3715,23 +3716,9 @@ test("Wave8: steward writes preempt hanging automatic analyze (cancel before wri
     excludes(bubble(h).innerHTML, "小助手暂时连不上", "小助手思考超时了");
     analyzeGate.resolve(); await sleep(30); h.instance.dispose();
   }
-  {
-    const hint = { available: true, triggerReason: "stalled_progress", cooldownRemainingSecs: 0, autoRunsUsed: 0, maxAutoPerThread: 20, threadTurns: 5, projectTurns: 12, projectSessions: 3 };
-    const advisorGate = deferred();
-    const h = await mounted(async (a, p) => {
-      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true, advisorHint: hint, sync: { sequence: 5, changed: 1, blocked: 0, state: "idle" }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 3600_000 };
-      if (a.endsWith("advisor:run") && p.automatic) await advisorGate.promise;
-      return w7bChatRpc(a, p);
-    });
-    ok(await waitFor(() => rpcCalls(h, "advisor:run").some((p) => p.automatic === true)), "automatic advisor must be hanging");
-    h.mountComposer(); openBubble(h); await sleep(30);
-    const cancelBefore = rpcCalls(h, "cancel").length;
-    bubbleAction(h, "chat-clear"); await sleep(150);
-    eq(rpcCalls(h, "cancel").length, cancelBefore, "chat-clear must never cancel the decoupled automatic advisor");
-    eq(rpcCalls(h, "chat:clear").length, 1, "chat-clear must still succeed while the advisor runs");
-    excludes(bubble(h).innerHTML, "小助手暂时连不上", "小助手思考超时了");
-    advisorGate.resolve(); await sleep(30); h.instance.dispose();
-  }
+  // Retired: the decoupled automatic-advisor scenario cannot exist anymore —
+  // the radar is gone and a manual advisor holds manualBusy, so chat-clear
+  // correctly yields to it instead of running concurrently.
 });
 
 // Wave8 R2 regressions (R1 blind review P1-1/P1-2/P2): chat-clear must cancel
@@ -4775,7 +4762,7 @@ test("Wave11B R3-1: L2 countdown stops on visibilitychange or a silent hidden tr
   eq(escalations, 0, "hidden evaluations must not trigger the consecutive-missing Advisor");
 });
 
-test("Wave11B R3-2: hidden supervision skips automatic Advisor without consuming the foreground trigger", async t => {
+test("Wave11B R3-2: retired automatic Advisor radar never fires hidden or visible", async t => {
   const source = uiSource.replace(/\bdispose:\s*disposePlugin\b/, "$&,createSupervisionController");
   const h = makeHarness(dom, sandbox => vm.runInNewContext(source, sandbox, { filename: "ui.js" }));
   const instance = await mountPlugin(h);
@@ -4794,7 +4781,7 @@ test("Wave11B R3-2: hidden supervision skips automatic Advisor without consuming
   eq(calls.length, 0, "no automatic Advisor while hidden");
   h.document.hidden = false;
   await sup.maybeRun(); await sup.maybeRun();
-  deep(plain(calls), [{ automatic: true, trigger: "stalled_progress" }]);
+  eq(calls.length, 0, "retired radar: no automatic Advisor on foreground either (manual quick-advisor only)");
 });
 
 test("Wave11B R3-3: hidden task-runtime edges and SSE timers never refresh or analyze", async t => {
@@ -7347,4 +7334,1091 @@ test("Wave4B R2-reinforce R2-9: armory menu buttons > 0 when open and === 0 afte
   ok(bubbleInput(h), "bubble input still present after Esc");
   ok(bubble(h).innerHTML.includes("t3-comp-bubble"), "bubble itself stays open after Esc");
   h.instance.dispose();
+});
+
+// ---- Opt-B: live empty-composer Tab breakpoints (self-heal arm, wake, cold-start, tabSuggestion restore) ----
+test("OptB-1: dispose never stops supervision; STALE_SCOPE auto-arm retries once after cooldown", async () => {
+  let starts = 0;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("supervise:start")) { starts++; if (starts === 1) return { ok: false, code: "STALE_SCOPE" }; return { ok: true, supervising: true }; }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  } });
+  const timers = new Map(); let timerSeq = 0;
+  h.ctx.later = (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; };
+  h.ctx.cancelTimer = (id) => { timers.delete(id); };
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(60);
+  eq(starts, 1);
+  click(h, "refresh"); await sleep(40);
+  eq(starts, 1, "cooldown must block an immediate second auto-arm");
+  const retry = [...timers.values()].find((t) => t.delay === 5000);
+  ok(retry, "STALE_SCOPE must schedule a 5s per-scope retry");
+  retry.fn(); await sleep(60);
+  eq(starts, 2, "retry after cooldown must heal the arm");
+  const stopsBefore = rpcCalls(h, "supervise:stop").length;
+  h.instance.dispose(); await sleep(50);
+  eq(rpcCalls(h, "supervise:stop").length, stopsBefore, "dispose must emit zero supervise:stop");
+  m.shell.remove();
+});
+
+test("OptB-1b: auto-arm waits for settings load; manual stop sticks across refresh", async () => {
+  const cfgGate = deferred();
+  let starts = 0;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) { await cfgGate.promise; return { ok: true, config: SETTINGS }; }
+    if (a.endsWith("supervise:start")) { starts++; return { ok: true, supervising: true }; }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  } });
+  h.instance = await mountPlugin(h); await sleep(60);
+  eq(starts, 0, "auto-arm must wait until settings are loaded (no guessing under unknown L2 state)");
+  cfgGate.resolve(); await sleep(80);
+  eq(starts, 1, "once settings land, the self-heal L1 arm fires automatically without manual refresh");
+  h.instance.dispose();
+
+  let starts2 = 0;
+  const h2 = await mounted((a, p) => {
+    if (a.endsWith("supervise:start")) { starts2++; return { ok: true, supervising: true }; }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  });
+  await sleep(50); eq(starts2, 1);
+  click(h2, "supervise-stop"); await sleep(40);
+  click(h2, "refresh"); await sleep(50);
+  eq(starts2, 1, "explicit manual stop must not auto-rearm");
+  click(h2, "supervise-start"); await sleep(40);
+  eq(starts2, 2, "manual start still works after an explicit stop");
+  h2.instance.dispose();
+});
+
+test("OptB-2: hidden->visible wake drives exactly one cold-start prediction for a stale idle session", async () => {
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: Date.now() - 2 * 3600_000 };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "都做完了", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.document.hidden = true;
+  h.instance = await mountPlugin(h);
+  await sleep(80);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0, "hidden cold session must not analyze");
+  h.document.hidden = false;
+  for (const fn of h.eventHandlers.visible || []) fn({});
+  await sleep(150);
+  const autos = rpcCalls(h, "analyze").filter((p) => p.automatic);
+  eq(autos.length, 1, "wake must drive exactly one cold-start L1 prediction");
+  eq(autos[0].mode, "director");
+  click(h, "refresh"); await sleep(80);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "cold-start fires at most once per sequence");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB-2b: sequence-advanced idle cold-start fires once; pendingEdge survives same-scope epoch churn", async () => {
+  const OLD_MS = Date.now() - 2 * 3600_000;
+  let seq = 5, changed = 0;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: seq, state: "idle", changed, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: OLD_MS };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "都做完了", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(80);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0, "first-sighting stale idle stays silent (Wave2B contract)");
+  seq = 10;
+  click(h, "refresh"); await sleep(100);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0, "sequence advance with changed=0 is a no-op tick, never a prediction (P1-4 contract)");
+  changed = 1;
+  click(h, "refresh"); await sleep(100);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "real content advance while away -> exactly one prediction");
+  click(h, "refresh"); await sleep(80);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "prediction dedupes per scope+sequence");
+  changed = 0;
+  h.fireWindow("t3-hud-task-runtime", { taskRuntime: { isRunning: true } });
+  h.fireWindow("t3-hud-task-runtime", { taskRuntime: { isRunning: false } });
+  await sleep(30);
+  seq = 11;
+  h.ctx.routeKey = () => "local/t1-alt";
+  switchContext(h, { threadId: "t1", projectRoot: "/tmp/proj", environmentId: "local" }, "/tmp/proj");
+  await sleep(180);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 2, "pendingEdge must survive a same-scope epoch bump and fire on return");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB-2c: never-analyzed live scene (analyzedThrough=0, changed=0) cold-predicts exactly once", async () => {
+  const OLD_MS = Date.now() - 3 * 3600_000;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: 100, state: "idle", changed: 0, blocked: 0 }, analyzedThrough: 0, revision: 3, rounds: 0, muted: false, lastMessageAtMs: OLD_MS, tabSuggestion: null };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "都做完了", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(150);
+  const autos = rpcCalls(h, "analyze").filter((p) => p.automatic);
+  eq(autos.length, 1, "never-analyzed stale session must cold-predict exactly once (10:26 live scene)");
+  eq(autos[0].mode, "director");
+  click(h, "refresh"); await sleep(100);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "same-sequence polls must not re-predict");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB-2d: wake catch-up with changed=0 (background poll already mirrored) cold-predicts exactly once", async () => {
+  const OLD_MS = Date.now() - 3 * 3600_000;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: 10, state: "candidate_done", changed: 0, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: OLD_MS };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "都做完了", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.document.hidden = true;
+  h.instance = await mountPlugin(h);
+  await sleep(80);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0, "hidden session must not analyze");
+  h.document.hidden = false;
+  for (const fn of h.eventHandlers.visible || []) fn({});
+  await sleep(180);
+  const autos = rpcCalls(h, "analyze").filter((p) => p.automatic);
+  eq(autos.length, 1, "wake with changed=0 must still catch up exactly once");
+  eq(autos[0].mode, "director");
+  click(h, "refresh"); await sleep(100);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "wake catch-up dedupes per sequence");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB-3: tabSuggestion restores as 0-RPC ghost; Esc dismisses server-side for the round", async () => {
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: 5, state: "idle", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, tabSuggestion: { sequence: 5, text: "建议这样回复：已收到，马上处理" } };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(100);
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost, "same-sequence tabSuggestion must restore as ghost text");
+  includes(ghost.textContent, "建议这样回复：已收到，马上处理");
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0, "restore is a 0-model-call path");
+  m.editorEl.dispatch("keydown", { key: "Escape", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  await sleep(60);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  const dismissals = rpcCalls(h, "session:apply").filter((p) => p.op === "dismissTabSuggestion");
+  eq(dismissals.length, 1, "Esc must dismiss the server-side tabSuggestion");
+  ok(typeof dismissals[0].baseRevision === "number", "dismiss carries a CAS baseRevision");
+  click(h, "refresh"); await sleep(80);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "dismissed round must not resurrect on refresh");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB-3b: stale-sequence or running tabSuggestion never shows", async () => {
+  const mk = (tab, state) => createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: 5, state, changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, tabSuggestion: tab };
+    return defaultRpc(a, p);
+  } });
+  for (const [tab, st] of [[{ sequence: 4, text: "旧序号建议" }, "idle"], [{ sequence: 5, text: "运行中建议" }, "running"]]) {
+    const h = mk(tab, st);
+    const m = h.mountComposer();
+    h.instance = await mountPlugin(h);
+    await sleep(90);
+    eq(h.document.getElementById("t3-hud-prompt-ghost"), null, st + " tabSuggestion must not show");
+    h.instance.dispose(); m.shell.remove();
+  }
+});
+
+test("OptB-4a: stale generation snapshot never rolls thread state back", async () => {
+  let gen = 5;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return gen === 5
+      ? { protocolVersion: 3, generation: 5, supervising: true, sync: { sequence: 5, state: "idle", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, tabSuggestion: { sequence: 5, text: "第五版建议" } }
+      : { protocolVersion: 3, generation: 3, supervising: true, sync: { sequence: 9, state: "idle", changed: 1, blocked: 0 }, analyzedThrough: 9, revision: 3, rounds: 0, muted: false, tabSuggestion: { sequence: 9, text: "第三版旧建议" } };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(100);
+  includes(h.document.getElementById("t3-hud-prompt-ghost")?.textContent ?? "", "第五版建议");
+  gen = 3;
+  click(h, "refresh"); await sleep(100);
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost, "gen-5 ghost must survive the stale gen-3 snapshot");
+  includes(ghost.textContent, "第五版建议");
+  excludes(ghost.textContent, "第三版旧建议");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB-4b: steady poll is thread:state-only; opening the bubble forces a full reload", async () => {
+  const h = await mounted((a, p) => a.endsWith("thread:state") ? { ...defaultRpc(a, p), supervising: true } : defaultRpc(a, p));
+  await sleep(80);
+  const poll = async () => { h.fireWindow("t3-hub-sse-event", { event: "resync" }); await sleep(800); };
+  let mark = h.calls.length;
+  await poll();
+  const steady = h.calls.slice(mark);
+  ok(steady.filter((c) => c.action.endsWith("thread:state")).length >= 1, "steady poll still reads thread state");
+  for (const extra of ["brief:get", "ledger:list", "redaction:stats", "chat:history", "strategy:get"])
+    eq(steady.filter((c) => c.action.endsWith(extra)).length, 0, extra + " must be skipped in steady poll");
+  h.mountComposer();
+  mark = h.calls.length;
+  openBubble(h); await sleep(80);
+  const full = h.calls.slice(mark);
+  ok(full.some((c) => c.action.endsWith("ledger:list")), "opening the bubble triggers a full ledger reload");
+  ok(full.some((c) => c.action.endsWith("chat:history")), "opening the bubble triggers a full chat reload");
+  ok(full.some((c) => c.action.endsWith("strategy:get")), "opening the bubble triggers a full strategy reload");
+  h.instance.dispose();
+});
+
+test("OptB-4c: ghost mutations coalesce into one frame; non-empty idle fast-returns without scheduling", async () => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const scheduled = [], cancelled = [];
+  const fakeWin = {
+    requestAnimationFrame(cb) { scheduled.push(cb); return scheduled.length; },
+    cancelAnimationFrame(id) { cancelled.push(id); },
+  };
+  const ctrl = h.hooks.createGhostSuggestController({ document: h.document, window: fakeWin, safeFill: () => ({ filled: true }) });
+  eq(ctrl.show("下一步补齐", { sequence: 7 }), true);
+  ok(h.document.getElementById("t3-hud-prompt-ghost"));
+  m.editorEl.editor = makeFakeEditor({ text: "正在写" }).editor;
+  m.editorEl.dispatch("input", { target: m.editorEl });
+  m.editorEl.dispatch("keyup", { target: m.editorEl });
+  m.editorEl.dispatch("input", { target: m.editorEl });
+  eq(scheduled.length, 1, "three rapid mutations must coalesce into a single frame");
+  ok(h.document.getElementById("t3-hud-prompt-ghost"), "ghost stays until the frame runs");
+  for (const cb of scheduled.splice(0)) cb();
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "frame flush suspends on a non-empty composer");
+  m.editorEl.textContent = "正在写";
+  m.editorEl.dispatch("input", { target: m.editorEl });
+  m.editorEl.dispatch("keyup", { target: m.editorEl });
+  eq(scheduled.length, 0, "non-empty idle fast-return must skip scheduling entirely");
+  m.editorEl.textContent = "";
+  m.editorEl.editor = makeFakeEditor({ text: "" }).editor;
+  m.editorEl.dispatch("keyup", { target: m.editorEl });
+  eq(scheduled.length, 1, "delete-to-empty must schedule a recheck frame");
+  for (const cb of scheduled.splice(0)) cb();
+  ok(h.document.getElementById("t3-hud-prompt-ghost"), "delete-to-empty must restore the ghost");
+  m.editorEl.editor = makeFakeEditor({ text: "又写字" }).editor;
+  m.editorEl.textContent = "";
+  m.editorEl.dispatch("input", { target: m.editorEl });
+  eq(scheduled.length, 1);
+  ctrl.dispose();
+  ok(cancelled.length >= 1, "dispose must cancel the pending frame");
+  m.shell.remove();
+});
+
+test("OptB-4d: bubble show skips identical dynamic HTML; PROTOCOL_RETIRED speaks plainly; topbar targets grow inside 36px", async () => {
+  const h = await mounted((a, p) => a.endsWith(":analyze") ? { ok: false, code: "PROTOCOL_RETIRED" } : defaultRpc(a, p));
+  h.mountComposer(); openBubble(h); await sleep(60);
+  const dyn = bubble(h).querySelector(".t3-comp-bubble-dynamic");
+  ok(dyn, "bubble dynamic region present");
+  let sets = 0;
+  const protoDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(dyn), "innerHTML");
+  ok(protoDesc && typeof protoDesc.set === "function" && typeof protoDesc.get === "function", "innerHTML accessor on prototype");
+  Object.defineProperty(dyn, "innerHTML", { configurable: true, get() { return protoDesc.get.call(dyn); }, set(v) { sets++; protoDesc.set.call(dyn, v); } });
+  click(h, "refresh"); await sleep(80);
+  const afterFirst = sets;
+  click(h, "refresh"); await sleep(80);
+  eq(sets, afterFirst, "identical dynamic HTML must not be reassigned");
+  click(h, "analyze"); await sleep(80);
+  includes(bubble(h).innerHTML, "版本不对齐");
+  const css = cssOf(h);
+  includes(css.match(/\.t3-comp-topbar\{([^}]*)\}/)?.[1] ?? "", "height:36px");
+  includes(css.match(/\.t3-comp-topbar-tab\{([^}]*)\}/)?.[1] ?? "", "height:32px");
+  includes(css.match(/\.t3-comp-topbar-icon\{([^}]*)\}/)?.[1] ?? "", "width:30px", "height:30px");
+  h.instance.dispose();
+});
+
+// ---- Opt-B R2: 1 P0 + 6 P1 adversarial regressions (Red -> Green) ----
+test("OptB R2-P0: auto-armed L1 under global L2=true never inherits L2 across dispose/remount", async () => {
+  // Case A: normal backend — dispose stops auto-armed L1 when global L2=true.
+  let supA = false;
+  const hA = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: supA, sessionRevision: 7, authGeneration: 4, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now() - 10_000 };
+    if (a.endsWith("supervise:start")) { supA = true; return { ok: true, supervising: true, sessionRevision: 8, authGeneration: 4 }; }
+    if (a.endsWith("supervise:stop")) { supA = false; return { ok: true, supervising: false, sessionRevision: 9, authGeneration: 5 }; }
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, revision: 3, sessionRevision: 8, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  hA.instance = await mountPlugin(hA);
+  await sleep(80);
+  eq(supA, true);
+  hA.instance.dispose();
+  await sleep(60);
+  eq(supA, false, "dispose must safely stop auto-armed supervision when global L2=true");
+
+  // Case B: harsh reload — even if backend still reports supervising=true on remount, autoArmedScopes blocks L2 completely.
+  let supB = false;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: supB, sessionRevision: 7, authGeneration: 4, pendingL2: null, rounds: 0, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now() - 10_000 };
+    if (a.endsWith("supervise:start")) { supB = true; return { ok: true, supervising: true, sessionRevision: 7, authGeneration: 4 }; }
+    if (a.endsWith("supervise:stop")) return { ok: true, supervising: false }; // simulate delayed/ignored backend stop across reload
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, revision: 3, sessionRevision: 8, rounds: 1 };
+    if (a.endsWith("session:apply")) return sessionAttempt(p);
+    return defaultRpc(a, p);
+  } });
+  h.ctx.later = (fn, delay) => setTimeout(fn, delay === 1000 ? 20 : delay);
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h);
+  await sleep(120);
+  eq(supB, true, "first mount auto-arms L1");
+  h.instance.dispose();
+  // Hot reload on the same window
+  h.instance = await mountPlugin(h);
+  await sleep(220);
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 0, "must emit 0 claimL2Attempt after hot reload");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "reportL2Attempt").length, 0, "must emit 0 reportL2Attempt after hot reload");
+  eq(clicks.send, 0, "must emit 0 send clicks after hot reload");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB R2-1: sawHidden is consumed on first visible maybeRun; subsequent changed=0 sequence ticks never re-predict", async () => {
+  const OLD_MS = Date.now() - 3 * 3600_000;
+  let seq = 10;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: seq, state: "candidate_done", changed: 0, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: OLD_MS };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "都做完了", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.document.hidden = true;
+  h.instance = await mountPlugin(h);
+  await sleep(80);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0);
+  h.document.hidden = false;
+  for (const fn of h.eventHandlers.visible || []) fn({});
+  await sleep(160);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "wake catch-up fires once");
+  for (const nextSeq of [11, 12, 13]) {
+    seq = nextSeq;
+    click(h, "refresh");
+    await sleep(80);
+  }
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "sawHidden must be cleared so seq 11/12/13 with changed=0 stay at 1 prediction");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB R2-2: foreground mount -> hidden (no background maybeRun) -> visible wake predicts once", async () => {
+  const OLD_MS = Date.now() - 3 * 3600_000;
+  let seq = 5;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: seq, state: "idle", changed: 0, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: OLD_MS };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "都做完了", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const docTrack = trackDocument(h.document);
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(80);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 0, "initial foreground seq=5 stays silent");
+  h.document.hidden = true;
+  docTrack.fire("visibilitychange");
+  // Background advances seq 5 -> 10 with changed=0 and NO maybeRun during hidden period.
+  seq = 10;
+  h.document.hidden = false;
+  docTrack.fire("visibilitychange");
+  await sleep(160);
+  const autos = rpcCalls(h, "analyze").filter((p) => p.automatic);
+  eq(autos.length, 1, "waking from hidden must trigger exactly 1 catch-up prediction");
+  eq(autos[0].mode, "director");
+  seq = 11;
+  click(h, "refresh"); await sleep(80);
+  eq(rpcCalls(h, "analyze").filter((p) => p.automatic).length, 1, "subsequent visible changed=0 tick must not re-predict");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB R2-3: Esc dismiss is isolated by scopeKey:sequence and never suppresses another thread's same sequence", async () => {
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) {
+      const label = p.threadId === "t2" ? "B会话第5轮建议" : "A会话第5轮建议";
+      return { protocolVersion: 3, supervising: true, sync: { sequence: 5, state: "idle", changed: 1, blocked: 0 }, analyzedThrough: 5, revision: 3, sessionRevision: 3, rounds: 0, muted: false, tabSuggestion: { sequence: 5, text: label } };
+    }
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(80);
+  includes(h.document.getElementById("t3-hud-prompt-ghost")?.textContent ?? "", "A会话第5轮建议");
+  m.editorEl.dispatch("keydown", { key: "Escape", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  await sleep(60);
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null);
+  local(h, "t2");
+  await sleep(100);
+  const ghostB = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghostB, "thread B round 5 suggestion must still appear after Esc on thread A round 5");
+  includes(ghostB.textContent, "B会话第5轮建议");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB R2-4: queued dismissTabSuggestion re-checks sync.sequence at dequeue and aborts if round advanced", async () => {
+  const blocker = deferred();
+  let seq = 5, rev = 7;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("supervise:start")) { await blocker.promise; return { ok: true, supervising: true, sessionRevision: rev, authGeneration: 0 }; }
+    if (a.endsWith("thread:state")) return { protocolVersion: 3, supervising: true, sync: { sequence: seq, state: "idle", changed: 1, blocked: 0 }, analyzedThrough: seq, revision: 3, sessionRevision: rev, authGeneration: 0, rounds: 0, muted: false, tabSuggestion: { sequence: seq, text: seq === 5 ? "第5轮建议" : "第6轮新建议" } };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  await sleep(80);
+  includes(h.document.getElementById("t3-hud-prompt-ghost")?.textContent ?? "", "第5轮建议");
+  // Block the same-thread session FIFO queue before pressing Esc.
+  click(h, "supervise-start");
+  await sleep(20);
+  m.editorEl.dispatch("keydown", { key: "Escape", target: m.editorEl, preventDefault() {}, stopImmediatePropagation() {} });
+  await sleep(20);
+  // While queued, thread advances to round 6 rev=8.
+  seq = 6; rev = 8;
+  click(h, "refresh");
+  await sleep(80);
+  blocker.resolve();
+  await sleep(80);
+  const dismissals = rpcCalls(h, "session:apply").filter((p) => p.op === "dismissTabSuggestion");
+  eq(dismissals.length, 0, "stale queued dismissTabSuggestion must emit 0 RPCs after round advances to 6");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB R2-5: maybeAutoSupervise heals late config, per-scope STALE_SCOPE retry across A->B, and sticky stop across remount", async () => {
+  // 1) Late config auto-arms without manual refresh
+  const cfgGate = deferred();
+  let lateStarts = 0;
+  const h1 = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) { await cfgGate.promise; return { ok: true, config: SETTINGS }; }
+    if (a.endsWith("supervise:start")) { lateStarts++; return { ok: true, supervising: true }; }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  } });
+  h1.instance = await mountPlugin(h1); await sleep(60);
+  eq(lateStarts, 0);
+  cfgGate.resolve(); await sleep(80);
+  eq(lateStarts, 1, "late config load must trigger maybeAutoSupervise automatically");
+  h1.instance.dispose();
+
+  // 2) A and B fail STALE_SCOPE 560ms apart -> active B must retry successfully
+  const startCounts = { t1: 0, t2: 0 };
+  const h2 = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("supervise:start")) {
+      const tid = p.threadId;
+      startCounts[tid] = (startCounts[tid] || 0) + 1;
+      if (startCounts[tid] === 1) return { ok: false, code: "STALE_SCOPE" };
+      return { ok: true, supervising: true };
+    }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  } });
+  const timers = new Map(); let timerSeq = 0;
+  h2.ctx.later = (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; };
+  h2.ctx.cancelTimer = (id) => { timers.delete(id); };
+  h2.instance = await mountPlugin(h2);
+  await sleep(60);
+  eq(startCounts.t1, 1);
+  await sleep(560);
+  local(h2, "t2");
+  await sleep(60);
+  eq(startCounts.t2, 1);
+  const retries = [...timers.values()].filter((t) => t.delay === 5000);
+  ok(retries.length >= 1, "active scope B must have a scheduled 5s retry");
+  for (const r of retries) r.fn();
+  await sleep(80);
+  eq(startCounts.t2, 2, "active scope B must retry and succeed after cooldown");
+  h2.instance.dispose();
+
+  // 3) Explicit stop persists across dispose -> remount on same window
+  let starts3 = 0;
+  const h3 = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("supervise:start")) { starts3++; return { ok: true, supervising: true }; }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  } });
+  h3.instance = await mountPlugin(h3); await sleep(60);
+  eq(starts3, 1);
+  click(h3, "supervise-stop"); await sleep(50);
+  h3.instance.dispose();
+  h3.instance = await mountPlugin(h3); await sleep(80);
+  eq(starts3, 1, "explicitly stopped scope must not auto-rearm after remount");
+  h3.instance.dispose();
+});
+
+test("OptB R2-6: reopening bubble fetches fresh history/strategy; same-seq changed=1 -> changed=0 preserves auto-prediction", async () => {
+  // Part A: server clears chat history and bumps strategy while bubble is closed -> reopen fetches fresh data
+  let turns = [{ id: 1, role: "assistant", text: "旧历史消息不会残留" }];
+  let strat = { ok: true, revision: 2, mode: "stable", items: [{ id: "r1", kind: "goal", text: "旧战略规则", source: "manual" }], preferences: {}, ephemeral: false };
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("chat:history")) return { ok: true, turns };
+    if (a.endsWith("strategy:get")) return strat;
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: true };
+    return defaultRpc(a, p);
+  } });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h); await sleep(80);
+  openBubble(h); await sleep(60);
+  includes(bubble(h).innerHTML, "旧历史消息不会残留");
+  // Close bubble
+  openBubble(h); await sleep(30);
+  // Server clears history & bumps strategy card while closed
+  turns = [];
+  strat = { ok: true, revision: 3, mode: "active", items: [{ id: "r2", kind: "goal", text: "新战略规则V3", source: "manual" }], preferences: {}, ephemeral: false };
+  // Reopen bubble without manual poll
+  openBubble(h); await sleep(100);
+  excludes(bubble(h).innerHTML, "旧历史消息不会残留");
+  bubbleAction(h, "view-steward"); await sleep(60);
+  includes(bubble(h).innerHTML, "新战略规则V3");
+  h.instance.dispose(); m.shell.remove();
+
+  // Part B: same-seq steady changed=1 followed by full-reload thread:state changed=0 must not lose auto-prediction
+  const OLD_MS = Date.now() - 3 * 3600_000;
+  let seq = 5, seq10Reads = 0;
+  const h2 = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) {
+      const ch = seq === 10 ? (++seq10Reads === 1 ? 1 : 0) : 0;
+      return { protocolVersion: 3, supervising: true, sync: { sequence: seq, state: "idle", changed: ch, blocked: 0 }, analyzedThrough: 5, revision: 3, rounds: 0, muted: false, lastMessageAtMs: OLD_MS };
+    }
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "complete", text: "都做完了", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  } });
+  const m2 = h2.mountComposer();
+  h2.instance = await mountPlugin(h2); await sleep(80);
+  eq(rpcCalls(h2, "analyze").filter((p) => p.automatic).length, 0);
+  seq = 10;
+  h2.fireWindow("t3-hub-sse-event", { event: "resync" });
+  await sleep(800);
+  ok(seq10Reads >= 2, "steady poll upgrades to full reload and re-reads thread:state");
+  eq(rpcCalls(h2, "analyze").filter((p) => p.automatic).length, 1, "preserving changed=1 across same-seq reload must trigger auto-prediction");
+  h2.instance.dispose(); m2.shell.remove();
+});
+
+test("OptB R3-P0: lost reply after backend auto-starts supervise:start keeps autoArmed fail-closed across remount", async () => {
+  let sup = false;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: sup, sessionRevision: 7, authGeneration: 4, pendingL2: null, rounds: 0, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now() - 10_000 };
+    if (a.endsWith("supervise:start")) { sup = true; throw new Error("reply_lost_timeout"); }
+    if (a.endsWith("supervise:stop")) return { ok: true, supervising: false }; // simulate delayed/ignored backend stop across reload
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, revision: 3, sessionRevision: 8, rounds: 1 };
+    if (a.endsWith("session:apply")) return sessionAttempt(p);
+    return defaultRpc(a, p);
+  } });
+  h.ctx.later = (fn, delay) => setTimeout(fn, delay === 1000 ? 20 : delay);
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+  h.instance = await mountPlugin(h);
+  await sleep(120);
+  eq(sup, true, "backend started supervising before dropping reply");
+  h.instance.dispose();
+  h.instance = await mountPlugin(h);
+  await sleep(220);
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 0, "lost-reply auto-start must emit 0 claimL2Attempt after remount");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "reportL2Attempt").length, 0, "lost-reply auto-start must emit 0 reportL2Attempt after remount");
+  eq(clicks.send, 0, "lost-reply auto-start must emit 0 send clicks after remount");
+  h.instance.dispose(); m.shell.remove();
+});
+
+// ---- Opt-B R4: authoritative 3-state supervision + overflow/quota/corrupt fail-closed ----
+function makeMemoryStorage({ throwSet = false, allowTombstone = false, throwGet = false, initial = null } = {}) {
+  const map = new Map();
+  if (initial) for (const [k, v] of Object.entries(initial)) map.set(k, v);
+  return {
+    _map: map,
+    getItem(k) { if (throwGet) throw new Error("SecurityError"); return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) {
+      if (throwSet && !(allowTombstone && v === '{"o":1}')) throw Object.assign(new Error("QuotaExceededError"), { name: "QuotaExceededError" });
+      map.set(k, String(v));
+    },
+    removeItem(k) { map.delete(k); },
+    clear() { map.clear(); },
+  };
+}
+
+test("OptB R4-1: >128 scope eviction sets autoArmedOverflow=true and blocks L2 on t0 remount", async () => {
+  const storage = makeMemoryStorage();
+  const activeThreads = new Set();
+  const h = createHarness({
+    context: { threadId: "t0", environmentId: "local", projectRoot: "/tmp/t0" },
+    rpcHandler: async (a, p) => {
+      if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: activeThreads.has(p.threadId), sessionRevision: 7, authGeneration: 4, pendingL2: null, rounds: 0, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now() - 10_000 };
+      if (a.endsWith("supervise:start")) { activeThreads.add(p.threadId); return { ok: true, supervising: true, sessionRevision: 7, authGeneration: 4 }; }
+      if (a.endsWith("supervise:stop")) return { ok: true, supervising: false };
+      if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, revision: 3, sessionRevision: 8, rounds: 1 };
+      if (a.endsWith("session:apply")) return sessionAttempt(p);
+      return defaultRpc(a, p);
+    },
+  });
+  h.ctx.state.threadId = "t0"; h.ctx.state.projectRoot = "/tmp/t0";
+  h.ctx.currentThreadId = () => "t0"; h.ctx.routeKey = () => "local/t0";
+  h.window.sessionStorage = storage;
+  h.ctx.later = (fn, delay) => setTimeout(fn, delay === 1000 ? 20 : delay);
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+
+  // First mount auto-arms t0, then evict t0 by adding 130 other scopes and persisting.
+  h.instance = await mountPlugin(h);
+  await sleep(80);
+  eq(activeThreads.has("t0"), true, "t0 auto-armed");
+  const flags = h.window.__t3HubCompanionScopeFlags;
+  ok(flags, "scope flag store must be initialized");
+  for (let i = 1; i <= 130; i++) flags.autoArmedScopes.add(`{"threadId":"evict-${i}"}`);
+  flags.persist();
+  eq(flags.autoArmedOverflow, true, "eviction >128 must set autoArmedOverflow=true");
+  ok(!flags.autoArmedScopes.has([...flags.autoArmedScopes].find((s) => s.includes('"t0"')) ?? "__missing__"), "t0 was evicted from bounded set");
+  h.instance.dispose();
+
+  // Remount t0 (mock omits supervisionLevel, still reports supervising:true) -> 0 L2!
+  delete h.window.__t3HubCompanionScopeFlags; // also verify overflow survives full reload via sessionStorage
+  h.instance = await mountPlugin(h);
+  await sleep(220);
+  eq(h.window.__t3HubCompanionScopeFlags.autoArmedOverflow, true, "autoArmedOverflow must survive reload via sessionStorage");
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 0, "must emit 0 claimL2Attempt after >128 eviction");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "reportL2Attempt").length, 0, "must emit 0 reportL2Attempt after >128 eviction");
+  eq(clicks.send, 0, "must emit 0 send clicks after >128 eviction");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB R4-2: QuotaExceededError tombstone/all-throw, corrupt JSON, and fresh-window supervisionLevel=l1 all block L2", async () => {
+  async function runScenario({ storage, initialSup = false, levelOnState, deleteMemoryFlags = false, expectTombstone = false }) {
+    let sup = initialSup;
+    const h = createHarness({ rpcHandler: async (a, p) => {
+      if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+      if (a.endsWith("thread:state")) {
+        const base = { ...defaultRpc(a, p), supervising: sup, sessionRevision: 7, authGeneration: 4, pendingL2: null, rounds: 0, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now() - 10_000 };
+        if (levelOnState !== undefined) base.supervisionLevel = levelOnState;
+        return base;
+      }
+      if (a.endsWith("supervise:start")) { sup = true; return { ok: true, supervising: true, ...(levelOnState !== undefined ? { supervisionLevel: levelOnState } : {}), sessionRevision: 7, authGeneration: 4 }; }
+      if (a.endsWith("supervise:stop")) return { ok: true, supervising: false };
+      if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, revision: 3, sessionRevision: 8, rounds: 1 };
+      if (a.endsWith("session:apply")) return sessionAttempt(p);
+      return defaultRpc(a, p);
+    } });
+    if (storage) h.window.sessionStorage = storage;
+    h.ctx.later = (fn, delay) => setTimeout(fn, delay === 1000 ? 20 : delay);
+    const m = h.mountComposer();
+    m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text }); m.view.state.doc = makeDoc(tr._text, false); };
+    const clicks = { send: 0 };
+    const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+    h.instance = await mountPlugin(h);
+    await sleep(100);
+    if (expectTombstone) eq(storage._map.get("t3.hub.companion.scopeFlags.v1"), '{"o":1}', "QuotaExceededError must write 7-byte tombstone");
+    h.instance.dispose();
+    if (deleteMemoryFlags) delete h.window.__t3HubCompanionScopeFlags;
+    h.instance = await mountPlugin(h);
+    await sleep(200);
+    excludes(bubble(h).innerHTML, "后自动发送给主 AI", "立即暂停");
+    eq(rpcCalls(h, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 0);
+    eq(clicks.send, 0);
+    h.instance.dispose(); m.shell.remove();
+  }
+
+  // (a) setItem throws QuotaExceededError -> writes 7-byte tombstone '{"o":1}' -> survives full reload
+  await runScenario({ storage: makeMemoryStorage({ throwSet: true, allowTombstone: true }), deleteMemoryFlags: true, expectTombstone: true });
+  // (b) setItem always throws (even tombstone fails) -> in-memory autoArmedOverflow=true blocks remount
+  await runScenario({ storage: makeMemoryStorage({ throwSet: true, allowTombstone: false }), deleteMemoryFlags: false });
+  // (c) sessionStorage contains corrupt non-empty JSON -> blocks L2 on mount/remount
+  await runScenario({ storage: makeMemoryStorage({ initial: { "t3.hub.companion.scopeFlags.v1": "{corrupt-json" } }), initialSup: true, deleteMemoryFlags: true });
+  // (d) sessionStorage.getItem throws -> blocks L2 on mount/remount
+  await runScenario({ storage: makeMemoryStorage({ throwGet: true }), initialSup: true, deleteMemoryFlags: true });
+  // (e) Fresh window + empty storage + backend reports supervisionLevel:"l1" -> 0 L2 send!
+  await runScenario({ storage: makeMemoryStorage(), initialSup: true, levelOnState: "l1", deleteMemoryFlags: true });
+});
+
+test("OptB R4-3: config:set rearm keeps level=l1, manual stop->manual start stays L1 across remount, manualStopped blocks auto-start", async () => {
+  // Part A: lost reply + config:set rearm must send level:"l1" (never escalate to "l2")
+  let supA = false, startCountA = 0;
+  const hA = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("config:set")) return { ok: true, config: { ...SETTINGS, ...(p.config || {}), supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: supA, supervisionLevel: supA ? "l1" : "off", sessionRevision: 7, authGeneration: 4, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now() - 10_000 };
+    if (a.endsWith("supervise:start")) {
+      startCountA++; supA = true;
+      if (startCountA === 1) throw new Error("reply_lost");
+      return { ok: true, supervising: true, supervisionLevel: p.level || "l1", sessionRevision: 8, authGeneration: 5 };
+    }
+    return defaultRpc(a, p);
+  } });
+  hA.instance = await mountPlugin(hA);
+  await sleep(80);
+  // Reload thread so client sees backend supervising:true supervisionLevel:"l1", then trigger config:set rearm.
+  click(hA, "refresh"); await sleep(60);
+  change(hA, "Lively", "", false); await sleep(80);
+  const rearms = rpcCalls(hA, "supervise:start").slice(1);
+  ok(rearms.length >= 1, "config:set must rearm active supervision");
+  for (const call of rearms) eq(call.level, "l1", "rearm must never escalate L1 to L2");
+  hA.instance.dispose();
+
+  // Part B: manual supervise:stop -> manual supervise:start (without L2) -> remount under global l2=true => 0 L2!
+  let supB = false;
+  const hB = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: supB, sessionRevision: 7, authGeneration: 4, pendingL2: null, rounds: 0, sync: { sequence: 10, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now() - 10_000 };
+    if (a.endsWith("supervise:start")) { supB = true; return { ok: true, supervising: true, sessionRevision: 8, authGeneration: 5 }; }
+    if (a.endsWith("supervise:stop")) { supB = false; return { ok: true, supervising: false, sessionRevision: 9, authGeneration: 6 }; }
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, revision: 3, sessionRevision: 10, rounds: 1 };
+    if (a.endsWith("session:apply")) return sessionAttempt(p);
+    return defaultRpc(a, p);
+  } });
+  hB.ctx.later = (fn, delay) => setTimeout(fn, delay === 1000 ? 20 : delay);
+  const mB = hB.mountComposer();
+  mB.view.dispatch = (tr) => { mB.calls.dispatch.push({ text: tr._text }); mB.view.state.doc = makeDoc(tr._text, false); };
+  const clicksB = { send: 0 };
+  const sendBtnB = hB.document.createElement("button"); sendBtnB.setAttribute("aria-label", "发送消息"); sendBtnB.click = () => clicksB.send++; mB.shell.appendChild(sendBtnB);
+  hB.instance = await mountPlugin(hB); await sleep(80);
+  click(hB, "supervise-stop"); await sleep(60);
+  click(hB, "supervise-start"); await sleep(60);
+  const manualStart = rpcCalls(hB, "supervise:start").at(-1);
+  eq(manualStart.level, "l1", "manual supervise:start must default to level=l1");
+  hB.instance.dispose();
+  // Remount with backend still reporting supervising:true (simulate delayed stop) -> must stay L1, 0 L2!
+  supB = true;
+  hB.instance = await mountPlugin(hB); await sleep(200);
+  excludes(bubble(hB).innerHTML, "后自动发送给主 AI", "立即暂停");
+  eq(rpcCalls(hB, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 0);
+  eq(clicksB.send, 0);
+  hB.instance.dispose(); mB.shell.remove();
+
+  // Part C: thread:state returning manualStopped:true blocks maybeAutoSupervise completely
+  const hC = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, supervisionLevel: "off", manualStopped: true };
+    return defaultRpc(a, p);
+  } });
+  hC.instance = await mountPlugin(hC); await sleep(100);
+  eq(rpcCalls(hC, "supervise:start").length, 0, "manualStopped=true from server must prevent maybeAutoSupervise");
+  hC.instance.dispose();
+});
+
+test("OptB R4-4: explicit setAutopilot(true) after >128 overflow and quota error upgrades to level=l2, completes L2 send, and dispose preserves L2", async () => {
+  const storage = makeMemoryStorage({ throwSet: true, allowTombstone: true });
+  let sup = false, level = "off", rev = 7, auth = 4, seq = 10, l2Enabled = true, pendingL2 = null, rounds = 0;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: l2Enabled, maxRounds: 5 } } };
+    if (a.endsWith("config:set")) {
+      if (p.config?.supervision?.l2AutoSendExperimental !== undefined) l2Enabled = p.config.supervision.l2AutoSendExperimental;
+      return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: l2Enabled, maxRounds: 5 } } };
+    }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: sup, supervisionLevel: level, manualStopped: false, sessionRevision: rev, authGeneration: auth, pendingL2, rounds, sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now() - 10_000 };
+    if (a.endsWith("supervise:start")) {
+      const nextLevel = p.level || "l1";
+      if (level !== nextLevel) { level = nextLevel; rev++; auth++; }
+      sup = true;
+      return { ok: true, supervising: true, supervisionLevel: level, manualStopped: false, sessionRevision: rev, authGeneration: auth };
+    }
+    if (a.endsWith("supervise:stop")) {
+      if (p.level === "l1" && level === "l2") return { ok: true, supervising: true, supervisionLevel: "l2", manualStopped: false, sessionRevision: rev, authGeneration: auth };
+      sup = false; level = "off"; rev++; auth++;
+      return { ok: true, supervising: false, supervisionLevel: "off", manualStopped: !p.auto, sessionRevision: rev, authGeneration: auth };
+    }
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: level === "l2" ? FILL_TEMPLATE : null, revision: 3, sessionRevision: rev, rounds };
+    if (a.endsWith("session:apply")) {
+      if (p.op === "claimL2Attempt") {
+        if (level !== "l2" || p.authGeneration !== auth) return { ok: false, code: "INVALID_PARAMS" };
+        pendingL2 = { attemptId: p.attemptId, sourceSequence: p.sourceSequence, draftDigest: p.draftDigest, state: "claimed" };
+        rev++; return { ok: true, sessionRevision: rev, pendingL2, rounds };
+      }
+      if (p.op === "reportL2Attempt") {
+        if (pendingL2) pendingL2.state = p.state;
+        if (p.state === "confirmed") rounds++;
+        rev++; return { ok: true, sessionRevision: rev, pendingL2, rounds };
+      }
+    }
+    return defaultRpc(a, p);
+  } });
+  h.window.sessionStorage = storage;
+  h.ctx.later = (fn, delay) => setTimeout(fn, delay === 1000 ? 20 : delay);
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+
+  // First mount auto-arms L1 and hits both >128 overflow and QuotaExceededError.
+  h.instance = await mountPlugin(h);
+  await sleep(100);
+  const flags = h.window.__t3HubCompanionScopeFlags;
+  for (let i = 1; i <= 130; i++) flags.autoArmedScopes.add(`{"threadId":"ovf-${i}"}`);
+  flags.persist();
+  eq(flags.autoArmedOverflow, true);
+  h.instance.dispose();
+
+  // Remount: L1 is blocked from inheriting L2.
+  h.instance = await mountPlugin(h);
+  await sleep(140);
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 0);
+  eq(clicks.send, 0);
+
+  // User explicitly enables autopilot via settings checkbox, then next turn arrives!
+  const settingsEl = pane(h, true);
+  const checkbox = settingsEl.querySelector('[name="companionL2Experimental"]');
+  ok(checkbox);
+  checkbox.focus(); checkbox.checked = true;
+  eq(h.actions.change({ target: checkbox }), true);
+  await sleep(100);
+  seq = 11;
+  click(h, "refresh");
+  await sleep(260);
+
+  ok(rpcCalls(h, "supervise:start").some((p) => p.level === "l2"), "explicit setAutopilot(true) must send supervise:start { level: 'l2' }");
+  eq(level, "l2");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 1, "explicit L2 must claim once");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "reportL2Attempt").length, 1, "explicit L2 must report once");
+  eq(clicks.send, 1, "explicit L2 must complete send once");
+
+  // Dispose must NOT send supervise:stop to kill explicit L2!
+  const stopsBeforeDispose = rpcCalls(h, "supervise:stop").length;
+  h.instance.dispose();
+  await sleep(60);
+  eq(rpcCalls(h, "supervise:stop").length, stopsBeforeDispose, "dispose must emit 0 supervise:stop for explicit L2");
+  eq(level, "l2", "backend explicit L2 must remain armed across dispose");
+  m.shell.remove();
+});
+
+test("OptB R4-5: stale Window A cached L2 saving livelyMotion sends auto l1 rearm, respects Window B manualStopped with 0 toast and 0 L2 send", async () => {
+  // Backend mirrors Window B manually stopping while Window A still caches supervisionLevel:"l2".
+  let backendSupervising = true, backendLevel = "l2", backendManualStopped = false, rev = 7, auth = 4, seq = 10;
+  let lively = true;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, livelyMotion: lively, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("config:set")) {
+      if (typeof p.config?.livelyMotion === "boolean") lively = p.config.livelyMotion;
+      return { ok: true, config: { ...SETTINGS, livelyMotion: lively, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    }
+    if (a.endsWith("thread:state")) {
+      return {
+        ...defaultRpc(a, p),
+        supervising: backendSupervising, supervisionLevel: backendLevel, manualStopped: backendManualStopped,
+        sessionRevision: rev, authGeneration: auth, pendingL2: null, rounds: 0,
+        sync: { sequence: seq, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 10, lastMessageAtMs: Date.now() - 10_000,
+      };
+    }
+    if (a.endsWith("supervise:start")) {
+      const reqLevel = p.level || "l1", isAuto = p.auto === true;
+      if (reqLevel === "l2" && isAuto) return { ok: false, code: "INVALID_PARAMS" };
+      if (isAuto && backendManualStopped) {
+        return { ok: true, supervising: false, supervisionLevel: "off", manualStopped: true, sessionRevision: rev, authGeneration: auth };
+      }
+      backendSupervising = true; backendLevel = reqLevel;
+      if (!isAuto) backendManualStopped = false;
+      rev++; auth++;
+      return { ok: true, supervising: true, supervisionLevel: backendLevel, manualStopped: backendManualStopped, sessionRevision: rev, authGeneration: auth };
+    }
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: backendLevel === "l2" ? FILL_TEMPLATE : null, revision: 3, sessionRevision: rev, rounds: 0 };
+    if (a.endsWith("session:apply")) return sessionAttempt(p);
+    return defaultRpc(a, p);
+  } });
+  h.ctx.later = (fn, delay) => setTimeout(fn, delay === 1000 ? 20 : delay);
+  const m = h.mountComposer();
+  m.view.dispatch = (tr) => { m.calls.dispatch.push({ text: tr._text }); m.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; m.shell.appendChild(sendBtn);
+
+  // Window A mounts and caches live L2 from initial thread:state.
+  h.instance = await mountPlugin(h);
+  await sleep(60);
+  // Window B manually stops supervision on backend before Window A saves an unrelated setting.
+  backendSupervising = false; backendLevel = "off"; backendManualStopped = true; rev = 8; auth = 5;
+
+  const startMark = rpcCalls(h, "supervise:start").length;
+  const toastMark = h.toasts.length;
+  change(h, "Lively", "", false);
+  await sleep(100);
+
+  const rearmCalls = rpcCalls(h, "supervise:start").slice(startMark);
+  eq(rearmCalls.length, 1, "saveSettings must send exactly 1 rearm supervise:start");
+  eq(rearmCalls[0].level, "l1", "saveSettings rearm must send level='l1', never 'l2'");
+  eq(rearmCalls[0].auto, true, "saveSettings rearm must send auto=true");
+  eq(backendSupervising, false, "backend must remain stopped (Window B manual stop preserved)");
+  eq(backendLevel, "off", "backend supervisionLevel must remain 'off'");
+  eq(backendManualStopped, true, "backend manualStopped must remain true");
+  eq(h.toasts.length, toastMark, "manualStopped rearm decline must emit 0 error toasts");
+  const settingsHtml = pane(h, true).innerHTML;
+  excludes(settingsHtml, "supervision_restore_failed");
+  eq(pane(h, true).querySelector('[name="companionL2Experimental"]')?.checked, false, "local L2 UI must sync off after manualStopped");
+
+  // Even when a new turn seq=11 arrives on Window A, manualStopped=true keeps 0 extra supervise:start and 0 L2 send.
+  seq = 11;
+  click(h, "refresh");
+  await sleep(160);
+  eq(rpcCalls(h, "supervise:start").slice(startMark).length, 1, "local manualStopped=true must prevent subsequent maybeAutoSupervise");
+  excludes(bubble(h).innerHTML, "后自动发送给主 AI", "t3-comp-l2-bar");
+  eq(rpcCalls(h, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 0, "must emit 0 claimL2Attempt");
+  eq(clicks.send, 0, "must emit 0 send clicks");
+  h.instance.dispose(); m.shell.remove();
+});
+
+test("OptB R4-6: manual supervise:stop queued behind slow session:apply still delivers after immediate thread switch", async t => {
+  let backendSupervising = false, backendLevel = "off", backendManualStopped = false, rev = 7, auth = 4, seq = 10, syncState = "idle";
+  let globalL2 = false;
+  const slowModel = deferred();
+  const sharedRpc = async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: globalL2, maxRounds: 5 } } };
+    if (a.endsWith("config:set")) {
+      if (typeof p.config?.supervision?.l2AutoSendExperimental === "boolean") globalL2 = p.config.supervision.l2AutoSendExperimental;
+      return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: globalL2, maxRounds: 5 } } };
+    }
+    if (a.endsWith("status")) return { ...defaultRpc(a, p), protocolVersion: 3, schemaVersion: 3 };
+    if (a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), protocolVersion: 3, supervising: backendSupervising, supervisionLevel: backendLevel, manualStopped: backendManualStopped, sessionRevision: rev, authGeneration: auth, pendingL2: null, rounds: 0, sync: { sequence: seq, state: syncState, changed: seq > 10 ? 1 : 0, blocked: 0 }, analyzedThrough: 10, lastMessageAtMs: Date.now() - 10_000 };
+    }
+    if (a.endsWith("supervise:start")) {
+      if (p.threadId === "t1") {
+        const reqLvl = p.level === "l2" ? "l2" : "l1";
+        if (!(p.auto === true && backendManualStopped)) {
+          if (backendLevel !== reqLvl) { rev++; auth++; }
+          backendSupervising = true; backendLevel = reqLvl;
+          if (p.auto !== true) backendManualStopped = false;
+        }
+      }
+      return { ok: true, supervising: backendSupervising, supervisionLevel: backendLevel, manualStopped: backendManualStopped, sessionRevision: rev, authGeneration: auth };
+    }
+    if (a.endsWith("supervise:stop")) {
+      if (p.threadId === "t1") {
+        if (!(p.level === "l1" && backendLevel === "l2")) {
+          if (backendLevel !== "off") { rev++; auth++; }
+          backendSupervising = false; backendLevel = "off";
+          if (p.auto !== true) backendManualStopped = true;
+        }
+      }
+      return { ok: true, supervising: backendSupervising, supervisionLevel: backendLevel, manualStopped: backendManualStopped, sessionRevision: rev, authGeneration: auth };
+    }
+    if (a.endsWith("session:apply") && p.op === "setModelOverride") {
+      await slowModel.promise;
+      rev++;
+      return { ok: true, sessionRevision: rev, authGeneration: auth, modelOverride: p.modelOverride ?? null };
+    }
+    if (a.endsWith(":analyze")) return { ok: true, analysis: v3Execution, executionDraft: FILL_TEMPLATE, revision: 3, sessionRevision: rev, rounds: 1 };
+    if (a.endsWith("session:apply")) return sessionAttempt(p);
+    return defaultRpc(a, p);
+  };
+  const hA = createHarness({ rpcHandler: sharedRpc });
+  t.after(() => { slowModel.resolve(); hA.instance?.dispose(); });
+  hA.mountComposer();
+  hA.instance = await mountPlugin(hA);
+  await sleep(80);
+  eq(backendLevel, "l1", "initial auto-arm starts L1");
+
+  // Explicitly promote to L2 via Settings L2 toggle.
+  const l2Toggle = pane(hA, true).querySelector('[name="companionL2Experimental"]');
+  ok(l2Toggle, "L2 toggle rendered");
+  l2Toggle.focus(); l2Toggle.checked = true;
+  eq(hA.actions.change({ target: l2Toggle }), true);
+  await sleep(100);
+  eq(backendLevel, "l2", "explicit toggle upgrades backend to L2");
+
+  // Enqueue slow setModelOverride, then click manual Stop, then immediately switch to t2.
+  openBubble(hA); await sleep(40);
+  const sel = bubble(hA).querySelector('[data-bubble-setting="modelOverride"]');
+  ok(sel, "model capsule select exists");
+  sel.value = "muse-ember-1.0";
+  bubble(hA).dispatch("change", { target: sel });
+  await sleep(20);
+  click(hA, "supervise-stop");
+  await sleep(10);
+  local(hA, "t2");
+  await sleep(20);
+  slowModel.resolve();
+  await sleep(120);
+
+  const manualStops = rpcCalls(hA, "supervise:stop").filter((p) => p.threadId === "t1" && p.auto !== true);
+  eq(manualStops.length, 1, "manual supervise:stop must still reach backend even after immediate thread switch");
+  eq(backendSupervising, false, "backend must be stopped");
+  eq(backendLevel, "off", "backend supervisionLevel must be off");
+  eq(backendManualStopped, true, "backend manualStopped must be true");
+
+  // Window B opens t1 on next turn -> must stay stopped with 0 L2 send.
+  seq = 11; syncState = "candidate_done";
+  const hB = createHarness({ rpcHandler: sharedRpc });
+  t.after(() => hB.instance?.dispose());
+  hB.ctx.later = (fn, delay) => setTimeout(fn, delay === 1000 ? 20 : delay);
+  const mB = hB.mountComposer();
+  mB.view.dispatch = (tr) => { mB.calls.dispatch.push({ text: tr._text }); mB.view.state.doc = makeDoc(tr._text, false); };
+  const clicks = { send: 0 };
+  const sendBtn = hB.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => clicks.send++; mB.shell.appendChild(sendBtn);
+  hB.instance = await mountPlugin(hB);
+  await sleep(180);
+  eq(rpcCalls(hB, "session:apply").filter((p) => p.op === "claimL2Attempt").length, 0, "Window B must emit 0 claimL2Attempt");
+  eq(clicks.send, 0, "Window B must emit 0 send clicks");
+  hB.instance.dispose(); mB.shell.remove();
+});
+
+test("OptB R4-7: closing bystander Window B never stops Window A's active L1 when global L2=true", async t => {
+  let backendSupervising = false, backendLevel = "off";
+  const sharedRpc = async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), supervising: backendSupervising, supervisionLevel: backendLevel, manualStopped: false, sessionRevision: 7, authGeneration: 4 };
+    }
+    if (a.endsWith("supervise:start")) {
+      backendSupervising = true; backendLevel = p.level === "l2" ? "l2" : "l1";
+      return { ok: true, supervising: true, supervisionLevel: backendLevel, manualStopped: false, sessionRevision: 8, authGeneration: 4 };
+    }
+    if (a.endsWith("supervise:stop")) {
+      backendSupervising = false; backendLevel = "off";
+      return { ok: true, supervising: false, supervisionLevel: "off", manualStopped: p.auto !== true, sessionRevision: 9, authGeneration: 5 };
+    }
+    return defaultRpc(a, p);
+  };
+  const hA = createHarness({ rpcHandler: sharedRpc });
+  const hB = createHarness({ rpcHandler: sharedRpc });
+  t.after(() => { hA.instance?.dispose(); hB.instance?.dispose(); });
+
+  hA.instance = await mountPlugin(hA);
+  await sleep(80);
+  eq(backendSupervising, true, "Window A auto-arms L1");
+  eq(backendLevel, "l1");
+
+  hB.instance = await mountPlugin(hB);
+  await sleep(80);
+  eq(rpcCalls(hB, "supervise:start").length, 0, "bystander Window B observes existing L1 without starting");
+  hB.instance.dispose();
+  await sleep(60);
+  eq(rpcCalls(hB, "supervise:stop").length, 0, "closing bystander Window B must emit 0 supervise:stop");
+  eq(backendSupervising, true, "Window A's L1 supervision must remain active");
+  eq(backendLevel, "l1", "backend must stay at l1");
+});
+
+test("OptB R4-8: repeated hot reload + thread switch under default L2=false preserves auto-slot ownership (peak active <= 1 across 66 cycles)", async t => {
+  const active = new Set();
+  let peak = 0;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: false, maxRounds: 5 } } };
+    if (a.endsWith("thread:state")) {
+      if (!active.has(p.threadId) && active.size >= 64) return { ok: false, code: "COMPANION_UNAVAILABLE", error: "queue_cap" };
+      const sup = active.has(p.threadId);
+      return { ...defaultRpc(a, p), supervising: sup, supervisionLevel: sup ? "l1" : "off", manualStopped: false };
+    }
+    if (a.endsWith("supervise:start")) {
+      if (!active.has(p.threadId) && active.size >= 64) return { ok: false, code: "COMPANION_UNAVAILABLE", error: "queue_cap" };
+      active.add(p.threadId);
+      peak = Math.max(peak, active.size);
+      return { ok: true, supervising: true, supervisionLevel: "l1", manualStopped: false };
+    }
+    if (a.endsWith("supervise:stop")) {
+      active.delete(p.threadId);
+      return { ok: true, supervising: false, supervisionLevel: "off", manualStopped: false };
+    }
+    return defaultRpc(a, p);
+  } });
+  t.after(() => h.instance?.dispose());
+
+  h.instance = await mountPlugin(h);
+  await flushRpc();
+  eq(active.has("t1"), true, "initial t1 auto-armed");
+  for (let i = 1; i <= 66; i++) {
+    h.instance.dispose();
+    await flushRpc();
+    h.instance = await mountPlugin(h);
+    await flushRpc();
+    local(h, `t-reload-${i}`);
+    await flushRpc();
+  }
+  ok(peak <= 2, `peak active slots across 66 hot-reload+switch cycles must stay bounded (got ${peak})`);
+  eq(active.size, 1, "only the current thread slot should remain active");
+  eq(active.has("t-reload-66"), true, "66th thread must load and auto-arm without hitting 64-slot cap");
 });

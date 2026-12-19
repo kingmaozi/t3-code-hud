@@ -141,7 +141,6 @@ export interface AutopilotDeps {
   readonly safeSend?: (draft: string, opts?: SafeSendOptions) => Promise<SafeSendResult>;
   readonly onStateChange?: (state: AutopilotState) => void;
   readonly onSent?: (info: { readonly draft: string; readonly round: number; readonly maxRounds: number }) => void;
-  readonly onStallEscalate?: () => void;
 }
 
 export interface AutopilotController {
@@ -253,9 +252,7 @@ export function createAutopilotController(deps: AutopilotDeps = {}): AutopilotCo
     if (input.verdict === "missing_items") {
       consecutiveMissing += 1;
       if (consecutiveMissing >= 2) {
-        const res = pauseWith("连续 2 轮仍有遗漏，自动托管已暂停并升级外援梳理。");
-        deps.onStallEscalate?.();
-        return res;
+        return pauseWith("连续 2 轮仍有遗漏，自动托管已暂停。");
       }
     }
     const risk = detectHighRiskDraft(input.draft);

@@ -434,6 +434,9 @@ fn execution_context_and_untrusted_model_output_are_isolated() -> Result<()> {
         "config:set",
         &json!({"config":{"supervision":{"l2AutoSendExperimental":true}}}),
     );
+    let mut start_l2 = auto.clone();
+    start_l2["level"] = json!("l2");
+    call(&f.1, "supervise:start", &start_l2);
     let valid = json!({"type":"Final","schema_version":3,"verdict":"missing_items","text":"check","execution_intent":"request_existing_verification","refs":["public"]});
     let ask = |reply: Value| -> Result<Value> {
         *f.2.reply.lock().map_err(|_| Error::Invalid)? = Some(reply);
@@ -502,6 +505,9 @@ fn legacy_client_cannot_claim_an_execution_attempt() -> Result<()> {
         "config:set",
         &json!({"config":{"supervision":{"l2AutoSendExperimental":true}}}),
     );
+    let mut start_l2 = p.clone();
+    start_l2["level"] = json!("l2");
+    call(&f.1, "supervise:start", &start_l2);
     let state = call(&f.1, "thread:state", &p);
     p["op"] = json!("claimL2Attempt");
     p["baseRevision"] = state["sessionRevision"].clone();

@@ -190,7 +190,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   let shell: BubbleShell | null = null;
   let dragCleanup: (() => void) | null = null;
   let outsideCleanup: (() => void) | null = null;
-  let lastTurnsCount = 0;
+  let lastTurnsCount = 0, lastDynamicHtml: string | null = null;
 
   const endDrag = (): void => {
     const fn = dragCleanup;
@@ -283,7 +283,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     form.appendChild(input); form.appendChild(actions);
     root.appendChild(handle); root.appendChild(dynamic); root.appendChild(form);
     host.appendChild(root);
-    shell = { root, handle, dynamic, input, slashBtn, modelSelect, askBtn };
+    shell = { root, handle, dynamic, input, slashBtn, modelSelect, askBtn }; lastDynamicHtml = null;
     return shell;
   };
 
@@ -388,7 +388,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   } catch { outsideCleanup = null; }
 
   function hide(): void {
-    endDrag(); visible = false; lastDocked = false; shell = null; lastTurnsCount = 0; host.innerHTML = "";
+    endDrag(); visible = false; lastDocked = false; shell = null; lastDynamicHtml = null; lastTurnsCount = 0; host.innerHTML = "";
   }
 
   function clearInput(): void {
@@ -405,6 +405,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     lastDocked = docked;
     const s = ensureShell(vm);
     if (!s) {
+      lastDynamicHtml = null;
       host.innerHTML = renderBubbleMarkup(vm, { tr: opts.tr, esc: opts.esc });
       return;
     }
@@ -428,7 +429,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
         }
       }
     } catch {}
-    s.dynamic.innerHTML = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
+    const nextDynamicHtml = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
+    if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
     const busy = Boolean(vm.loadingText || vm.busy);
     setBtnDisabled(s.slashBtn, false);
     setBtnDisabled(s.askBtn, busy);
@@ -485,7 +487,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.removeEventListener("input", onInput);
       host.removeEventListener("change", onChange);
       host.removeEventListener("keydown", onKeydown);
-      shell = null;
+      shell = null; lastDynamicHtml = null;
       lastDocked = false;
       lastTurnsCount = 0;
       host.innerHTML = "";
