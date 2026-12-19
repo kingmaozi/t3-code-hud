@@ -245,6 +245,7 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
         host: anchor.bubbleHost, tr, esc,
         onPrimary: () => { void flow?.handlePrimary(); },
         onDismiss: () => {
+          flow?.clearDiscussion();
           if (autopilot?.isPending()) {
             autopilot.cancel(tr("已关闭提示，自动托管倒计时已取消。", "Dismissed — autopilot countdown cancelled."));
             flow?.syncMicroPill();
@@ -264,7 +265,8 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
         onBubbleAction: (action, target) => { flow?.handleAction(action, target); },
         onBubbleInput: (target) => {
           const v = (target as HTMLInputElement).value;
-          if (target.getAttribute?.("data-steward-rule-input") === "true") flow?.setRuleDraft(typeof v === "string" ? v : "");
+          if (target.getAttribute?.("data-memory-edit-input") === "true") flow?.setEditDraft(typeof v === "string" ? v : "");
+          else if (target.getAttribute?.("data-steward-rule-input") === "true") flow?.setRuleDraft(typeof v === "string" ? v : "");
           else flow?.setAskDraft(typeof v === "string" ? v : "");
         },
         onBubbleChange: (target) => { flow?.handleQuickChange(target); },

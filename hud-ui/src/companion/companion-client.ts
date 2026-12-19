@@ -432,7 +432,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       state.brief = narrowProjectBrief(briefRes.value["brief"]);
       state.briefMarkdown = typeof briefRes.value["markdown"] === "string" ? briefRes.value["markdown"] : "";
     }
-    if (chatGen === chatGeneration && chatWritesInflight === 0 && chatRes.status === "fulfilled" && chatRes.value) state.chatTurns = narrowChatHistory(chatRes.value["turns"]);
+    if (chatGen === chatGeneration && chatWritesInflight === 0 && chatRes.status === "fulfilled" && chatRes.value) state.chatTurns = narrowChatHistory(chatRes.value["turns"], state.chatTurns);
     if (strategyRes.status === "fulfilled" && strategyRes.value) syncCard(strategyRes.value);
     if (!skipThreadState && threadRes.status === "rejected") hooks.fail(threadRes.reason);
     const nextTs = state.threadState;

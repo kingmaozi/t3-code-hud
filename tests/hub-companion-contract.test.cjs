@@ -9432,3 +9432,199 @@ test("Phase2-4e: a late local dismissal cannot clear the next risk, even with ma
   includes(rpcCalls(h, "analyze").at(-1).text, riskAlert.question, "调整");
   deep(rpcCalls(h, "wiki:dismissAlert").map(p => p.fingerprint), ["fp-5", "new-risk"]);
 });
+
+// Interaction regressions exercise the shipped bundle and its real delegated events.
+test("CompanionUI: private discussion follows history and can collapse in place", async t => {
+  const { h, m } = await discussionWithHistory(t);
+  const html = bubble(h).innerHTML;
+  includes(html, "此前的私聊记录", 'class="t3-comp-discussion"', "收起此卡");
+  ok(html.indexOf("此前的私聊记录") < html.indexOf('class="t3-comp-discussion"'));
+  const card = html.slice(html.indexOf('class="t3-comp-discussion"'), html.indexOf("</section>", html.indexOf('class="t3-comp-discussion"')));
+  includes(card, 'data-bubble-action="view-chat"', "稍后再说", "提交给小人探讨");
+  const collapse = bubble(h).querySelectorAll('[data-bubble-action="view-chat"]').at(-1);
+  w3bClick(h, collapse); await flushRpc();
+  includes(bubble(h).innerHTML, "此前的私聊记录"); excludes(bubble(h).innerHTML, "discussion-submit");
+  eq(m.calls.dispatch.length + rpcCalls(h, "analyze").length, 0);
+});
+
+for (const via of ["close", "outside", "Escape", "mascot"]) {
+  test("CompanionUI: " + via + " clears the local risk card without acknowledging it", async t => {
+    const { h, m } = await phase2Mount(t, (a, p) => a.endsWith("thread:state")
+      ? { ...defaultRpc(a, p), riskAlert: phase2Alert } : w7bChatRpc(a, p));
+    includes(bubble(h).innerHTML, "discussion-submit");
+    if (via === "close") bubbleAction(h, "close");
+    if (via === "outside") h.document.body.dispatch("click", { target: h.document.body });
+    if (via === "Escape") bubble(h).dispatch("keydown", { target: bubbleInput(h), key: "Escape" });
+    if (via === "mascot") openBubble(h);
+    eq(bubble(h).innerHTML, "");
+    openBubble(h); await flushRpc();
+    includes(bubble(h).innerHTML, "第一句历史问题"); excludes(bubble(h).innerHTML, "discussion-submit");
+    eq(rpcCalls(h, "wiki:dismissAlert").length, 0);
+    eq(m.calls.dispatch.length + rpcCalls(h, "analyze").length, 0);
+  });
+}
+
+for (const selector of [".t3-comp-draft-card-btn", ".t3-comp-turn-fill-arrow"]) {
+  test("CompanionUI: " + selector + " fills during private waiting_user while real composer guards stay active", async t => {
+    const { h, m } = await phase2Mount(t, (a, p) => a.endsWith(":analyze")
+      ? { ok: true, analysis: { schema_version: 3, verdict: "waiting_user", text: "私聊中待确认", refs: [] } } : w7bChatRpc(a, p));
+    click(h, "analyze"); await flushRpc();
+    includes(bubble(h).innerHTML, "discussion-submit"); bubbleAction(h, "view-chat");
+    const fill = () => w3bClick(h, bubble(h).querySelector(selector));
+    fill(); await flushRpc();
+    deep(m.calls.dispatch.map(d => d.text), ["把报表导出来"]); deep(h.copied, []);
+    m.shell.setAttribute("data-answering-question", "true");
+    fill(); await flushRpc();
+    eq(m.calls.dispatch.length, 1); deep(h.copied, ["把报表导出来"]);
+    includes(h.toasts.at(-1), "AI 正在等你回答", "已复制到剪贴板");
+  });
+}
+
+test("CompanionUI: unchanged 600ms refresh and menu repaint keep live draft nodes; same-id edits invalidate all old actions", async t => {
+  let turns = W7B_T1_TURNS;
+  const timers = new Map();
+  const h = createHarness({ rpcHandler: (a, p) => w5bHistoryRpc(turns)(a, p) });
+  h.ctx.later = (fn, ms) => { timers.set(fn, ms); return fn; };
+  h.ctx.cancelTimer = fn => timers.delete(fn);
+  const m = h.mountComposer(); h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  openBubble(h);
+  const buttons = () => bubble(h).querySelectorAll(".t3-comp-draft-card-btn");
+  const original = buttons(), gen = original[0].getAttribute("data-history-gen");
+  eq(original.length, 3);
+  const tick = async () => {
+    const reads = rpcCalls(h, "chat:history").length;
+    h.fireWindow("t3-hub-sse-event", { event: "resync" });
+    const fn = [...timers.keys()].find(cb => timers.get(cb) === 600);
+    ok(fn); timers.delete(fn); fn(); await flushRpc();
+    eq(rpcCalls(h, "chat:history").length, reads + 1);
+  };
+  await tick();
+  eq(buttons()[0].getAttribute("data-history-gen"), gen, "identical RPC history keeps its generation");
+  ok(buttons().every((b, i) => b === original[i]), "refresh must preserve mouse-down targets");
+  bubbleAction(h, "open-armory"); const command = bubble(h).querySelector("[data-armory-command]");
+  await tick();
+  ok(command && bubble(h).querySelector("[data-armory-command]") === command, "unchanged slash menu stays mounted");
+  ok(buttons()[0] === original[0], "menu repaint must not detach draft buttons");
+  turns = [turns[0], { ...turns[1], draftPrompt: "修改过的同一条草稿" }];
+  await tick();
+  ok(Number(buttons()[0].getAttribute("data-history-gen")) > Number(gen));
+  for (const old of original) w3bClick(h, old);
+  await flushRpc();
+  deep(h.toasts.slice(-3), Array(3).fill("当前对话刚刷新，请再点一次。"));
+  eq(m.calls.dispatch.length + h.copied.length + rpcCalls(h, "rewrite").length, 0);
+  w3bClick(h, buttons()[0]); eq(m.calls.dispatch[0].text, "修改过的同一条草稿");
+});
+
+for (const action of ["history-fill-draft", "history-copy-draft", "history-rephrase-draft"]) {
+  test("CompanionUI: " + action + " explains silent scope changes without acting on the old thread", async t => {
+    const { h, m } = await phase2Mount(t, w7bChatRpc);
+    openBubble(h); const old = w3bBtn(h, action);
+    w6bMoveSilently(h); w3bClick(h, old); await flushRpc();
+    eq(h.toasts.at(-1), "当前对话刚刷新，请再点一次。");
+    eq(m.calls.dispatch.length + h.copied.length + rpcCalls(h, "rewrite").length, 0);
+  });
+}
+
+test("CompanionUI: blocked and busy fills announce the cause and clipboard outcome", async t => {
+  const gate = deferred();
+  const { h, m } = await phase2Mount(t, (a, p) => a.endsWith(":analyze") ? gate.promise : w7bChatRpc(a, p));
+  t.after(() => gate.resolve(defaultRpc("companion:analyze")));
+  openBubble(h); m.view.state.doc = makeDoc("已有内容", false);
+  for (const copied of [true, false]) {
+    if (!copied) h.ctx.copyText = async () => { throw new Error("denied"); };
+    bubbleAction(h, "history-fill-draft"); await flushRpc();
+    const outcome = copied ? "已复制到剪贴板" : "复制也失败了";
+    includes(bubble(h).innerHTML, "输入框里已经有字了", outcome);
+    includes(h.toasts.at(-1) ?? "", "输入框里已经有字了", outcome);
+  }
+  click(h, "analyze"); await flushRpc(); bubbleAction(h, "history-fill-draft");
+  includes(h.toasts.at(-1), "正在处理中，请稍后再填入");
+  eq(m.calls.dispatch.length, 0); deep(h.copied, ["把报表导出来"]);
+});
+
+test("CompanionUI: scroll area reserves space below the final draft strip", async t => {
+  const { h } = await phase2Mount(t, w7bChatRpc);
+  assert.match(cssOf(h), /\.t3-comp-bubble-scroll\{[^}]*padding-bottom:18px/);
+});
+
+const screenshotOptions = "1. **选项一：先亲手点验** - 您点一遍小人、斜杠菜单和规范记事本，顺手就收尾，别扭处再定怎么改\n2. **选项二：先收紧检测再点验** - 先把隐晦漏报补严再试，稳一点但慢，还可能动到已验收的做法\n3. **选项三：直接对外发布** - 没亲手确认就发布，万一排版别扭要返工，风险最大\n推荐：选一，先看实感再决定收紧或发布。";
+test("CompanionUI: screenshot options render as three clean cards with just the first recommended", () => {
+  const { renderOptionCardsHtml } = require("../hud-ui/src/companion/chat-history.ts");
+  const html = renderOptionCardsHtml(screenshotOptions, createHarness().ctx.esc);
+  eq((html.match(/data-bubble-action="history-pick-option"/g) || []).length, 3);
+  excludes(html, "**", "2.", "3.", "disabled", "先看实感");
+  includes(html, 'class="t3-comp-opt-card is-rec" data-bubble-action="history-pick-option" data-option-label="选项一"', "先亲手点验 - 您点一遍", "先收紧检测再点验", "直接对外发布");
+  eq((html.match(/t3-comp-opt-card is-rec/g) || []).length, 1);
+  for (const prefix of [" 2. **", " 3) **", "\n- **", "\n* **", " 2、"]) {
+    const raw = "选项一：**先做好** __备份__ `v2.1`" + prefix + "选项二：检查全部数据**";
+    deep(extractProseOptions(raw).map(o => o.detail), ["先做好 备份 v2.1", "检查全部数据"]);
+  }
+});
+
+test("CompanionUI: history options are disabled only while busy", async t => {
+  const gate = deferred();
+  const { h } = await phase2Mount(t, (a, p) => a.endsWith(":analyze") ? gate.promise : w5bHistoryRpc(W5B_OPTION_TURNS)(a, p));
+  openBubble(h);
+  const disabled = () => bubble(h).querySelectorAll('[data-bubble-action="history-pick-option"]').map(b => b.disabled);
+  deep(disabled(), [false, false]);
+  click(h, "analyze"); await flushRpc(); const pending = disabled();
+  gate.resolve(defaultRpc("companion:analyze")); await flushRpc();
+  deep(pending, [true, true]); deep(disabled(), [false, false]);
+});
+
+test("CompanionUI: inline memory edit keeps text, focus and selection across a real repaint", async t => {
+  const strategy = strategyFixture();
+  const { h } = await phase2Mount(t, (a, p) => a.endsWith("strategy:get") ? strategy(a, p) : null);
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "memory-edit-rule");
+  const edit = () => bubble(h).querySelector('[data-memory-edit-input="true"]');
+  const original = edit(), draft = '尚未保存 "新约定" & 边界';
+  original.focus(); original.value = draft; original.selectionStart = 2; original.selectionEnd = 6;
+  bubble(h).dispatch("input", { target: original });
+  bubbleAction(h, "memory-pack-toggle");
+  const next = edit(); ok(next && next !== original, "a new input must have been rendered");
+  eq(next.value, draft); ok(h.document.activeElement === next);
+  deep([next.selectionStart, next.selectionEnd], [2, 6]);
+  eq(bubbleInput(h).value, "");
+  bubbleAction(h, "memory-cancel-edit"); bubbleAction(h, "memory-edit-rule");
+  ok(edit().value !== draft, "cancel must discard this edit");
+});
+
+test("CompanionUI: Escape prioritizes slash menu, preserves IME, text and docking, then closes from buttons and empty fields", async t => {
+  const { h } = await phase2Mount(t, () => null);
+  const escape = (target, isComposing = false) => bubble(h).dispatch("keydown", { key: "Escape", target, isComposing });
+  openBubble(h); bubbleAction(h, "view-steward");
+  const rule = () => bubble(h).querySelector('[data-steward-rule-input="true"]');
+  bubbleAction(h, "open-armory"); escape(rule(), true); includes(bubble(h).innerHTML, "data-armory-command");
+  escape(rule()); excludes(bubble(h).innerHTML, "data-armory-command"); ok(rule());
+  rule().value = "待添加"; escape(rule()); ok(rule());
+  rule().value = ""; escape(rule()); eq(bubble(h).innerHTML, "");
+  openBubble(h); await flushRpc(); bubbleAction(h, "toggle-dock");
+  escape(w3bBtn(h, "toggle-dock")); ok(bubbleInput(h));
+  bubbleAction(h, "toggle-dock");
+  const button = w3bBtn(h, "toggle-dock"); escape(button, true); ok(bubbleInput(h));
+  escape(button); eq(bubble(h).innerHTML, "");
+});
+
+test("CompanionUI: missing Wiki metadata defaults safely, invalid types and hostile markup remain guarded", async t => {
+  const payload = phase2Wiki("概览仍在 <img onerror=x>");
+  const overview = payload.docs.find(d => d.slug === "overview");
+  delete overview.revision; delete overview.updatedAtMs; delete payload.hubMemory.boundaries;
+  const { h } = await phase2Mount(t, a => a.endsWith("wiki:get") ? payload : null);
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  includes(bubble(h).innerHTML, "概览仍在 &lt;img onerror=x&gt;"); excludes(bubble(h).innerHTML, "<img ", 'role="alert"');
+  const uiRequire = require("node:module").createRequire(path.join(REPO, "hud-ui/package.json"));
+  const { outputFiles } = uiRequire("esbuild").buildSync({
+    entryPoints: [path.join(REPO, "hud-ui/src/companion/wiki-panel.ts")], bundle: true, write: false, format: "cjs",
+  });
+  const mod = { exports: {} }; vm.runInNewContext(outputFiles[0].text, { module: mod, exports: mod.exports });
+  const { normalizeWikiPayload } = mod.exports;
+  const result = normalizeWikiPayload(payload);
+  deep(plain(result.docs.find(d => d.slug === "overview")), { ...overview, revision: 1, updatedAtMs: 0 });
+  deep(plain(result.hubMemory.boundaries), []);
+  const missingCount = phase2Wiki(); delete missingCount.hubMemory.boundaryCount;
+  eq(normalizeWikiPayload(missingCount).hubMemory.boundaryCount, 1);
+  for (const invalid of [{ docs: {} }, { isolated: "yes" }, { hubMemory: { ...payload.hubMemory, boundaries: "bad" } }]) {
+    eq(normalizeWikiPayload({ ...payload, ...invalid }), null);
+  }
+  deep(plain(normalizeWikiPayload({ ...payload, docs: [{ ...overview, revision: -1 }] }).docs), []);
+});

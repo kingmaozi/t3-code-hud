@@ -2,6 +2,7 @@
 // passes through helpers.esc; buttons never contain nested tags.
 
 import type { BubbleEscHelpers, BubbleViewModel } from "./bubble-render";
+import type { AutopilotState } from "./autopilot";
 import type { FillBlockReason } from "./tiptap-fill";
 import type { CompanionViewState } from "./companion-client";
 import {
@@ -97,6 +98,28 @@ export function advisorGate(state: CompanionViewState, local: boolean, tr: (zh: 
   if (adv && !adv.enabled) return { disabled: true, text: tr("外援还没开启，去快捷设置里打开。", "Advisor is off — enable it in quick settings.") };
   if (state.advisorStatus && !state.advisorStatus.available) return { disabled: true, text: tr("外援程序未就绪。", "Advisor program unavailable.") };
   return { disabled: false, text: null };
+}
+
+export function bubblePresentation(vm: BubbleViewModel, state: CompanionViewState, ap: AutopilotState | null,
+  local: boolean, autopilotEnabled: boolean, adviceFresh: boolean, tr: BubbleEscHelpers["tr"]): BubbleViewModel {
+  const { settings, threadState, lastFinal } = state;
+  const active = ap?.active && ap.remainingSecs > 0;
+  const gate = advisorGate(state, local, tr);
+  const maxRounds = settings?.supervision.maxRounds ?? 5;
+  return {
+    ...vm, ...modelCapsule(state), botSkills: settings?.botSkills,
+    ...(active && ap.draft ? { draftPrompt: ap.draft, isHandoff: false } : {}),
+    skinLabel: settings?.skin === "claude-pixel" ? tr("换 Muse 团子", "Switch to Muse") : tr("换 Claude 小橘人", "Switch to Claude"),
+    livelyMotion: settings?.livelyMotion ?? true, muted: threadState?.muted === true,
+    supervising: threadState?.supervising === true, autopilotEnabled,
+    autopilotSecs: active ? ap.remainingSecs : 0, autopilotRound: ap?.round ?? 0, autopilotMaxRounds: ap?.maxRounds ?? maxRounds,
+    rounds: threadState?.rounds ?? 0, maxRounds, showDraftPreview: vm.showDraftPreview || Boolean(active),
+    statusText: vm.statusText ?? ap?.pausedReason ?? null,
+    advisorEnabled: settings?.advisor.enabled ?? true, advisorDisabled: gate.disabled, advisorDisabledText: gate.text,
+    advisorBusy: state.busyOp === "advisor", ctoMode: threadState?.ctoMode ?? state.brief?.ctoMode ?? "milestone", remoteMode: !local,
+    memoryAttention: adviceFresh || lastFinal?.verdict === "missing_items" || lastFinal?.verdict === "waiting_user" ||
+      ["ask_decision", "fix_gap", "verify_risk", "correct_drift"].includes(lastFinal?.decision_kind ?? ""),
+  };
 }
 
 export function compactModelLabel(id: string): string {
@@ -284,6 +307,7 @@ export function renderDiscussionCardHtml(card: DiscussionCard, selectedId: strin
   return `<section class="t3-comp-discussion"><strong>${esc(tr("需先和你对齐（仅发给小人探讨，不发主会话）", "Decide together in private chat only"))}</strong>` +
     `<p>${esc(card.boundary)}</p><b>${esc(card.question)}</b><div class="t3-comp-opt-cards" role="radiogroup" aria-label="${esc(card.question)}">${options}</div>` +
     `<div class="t3-comp-bubble-actions"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="discussion-later">${esc(tr("稍后再说", "Later"))}</button>` +
+    `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="view-chat">${esc(tr("收起此卡", "Collapse card"))}</button>` +
     `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="discussion-submit">${esc(tr("提交给小人探讨", "Discuss privately"))}</button></div></section>`;
 }
 

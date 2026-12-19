@@ -149,15 +149,15 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
     : "";
   const isWelcome = !vm.discussionHtml && turnList.length === 0 && !vm.chatHistoryHtml && !vm.grillHtml && !vm.strategyCandidateHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
   const bodyHtml = vm.body && !vm.bodyInTurns
-    ? turnGrid(`<div class="t3-comp-bubble-body">${formatCompanionBodyHtml(vm.body, esc)}</div>` + renderOptionCardsHtml(vm.body, esc) +
+    ? turnGrid(`<div class="t3-comp-bubble-body">${formatCompanionBodyHtml(vm.body, esc)}</div>` + renderOptionCardsHtml(vm.body, esc, vm.busy) +
         (compact ? renderDraftStrip(cleanDraft, tr, esc) : ""),
         `<button type="button" class="t3-comp-turn-fill-arrow" data-bubble-action="current-fill-draft" title="${esc(fillLabel)}" aria-label="${esc(fillLabel)}">↗</button>`)
     : "";
   const scrollBody = vm.memoryBookOpen && vm.memoryBookHtml
     ? error + evidence + status + draft + vm.memoryBookHtml
-    : vm.discussionHtml ? loading + error + vm.discussionHtml
     : (isWelcome ? renderQuickChips(vm, helpers) : "") +
-      loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") + refs + draft + evidence + status + (vm.armoryNudgeHtml ?? "") + primaryRow;
+      loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") +
+      (vm.discussionHtml ?? "") + refs + draft + evidence + status + (vm.armoryNudgeHtml ?? "") + primaryRow;
   return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody + `</div>` + renderQuickSkillBar(vm, helpers);
 }
 

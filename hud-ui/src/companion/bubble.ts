@@ -191,7 +191,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   let shell: BubbleShell | null = null;
   let dragCleanup: (() => void) | null = null;
   let outsideCleanup: (() => void) | null = null;
-  let lastTurnsCount = 0, lastDynamicHtml: string | null = null;
+  let lastTurnsCount = 0, lastDynamicHtml: string | null = null, lastArmoryHtml = "";
 
   const endDrag = (): void => {
     const fn = dragCleanup;
@@ -279,7 +279,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     form.appendChild(input); form.appendChild(actions);
     root.appendChild(handle); root.appendChild(dynamic); root.appendChild(armorySlot); root.appendChild(form);
     host.appendChild(root);
-    shell = { root, handle, dynamic, armorySlot, input, slashBtn, modelSelect, askBtn }; lastDynamicHtml = null;
+    shell = { root, handle, dynamic, armorySlot, input, slashBtn, modelSelect, askBtn }; lastDynamicHtml = null; lastArmoryHtml = "";
     return shell;
   };
 
@@ -316,7 +316,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   const onInput = (event: Event): void => {
     if (disposed) return;
     const target = event.target as HTMLElement | null;
-    if (target?.getAttribute?.("data-bubble-input") === "true" || target?.getAttribute?.("data-steward-rule-input") === "true") opts.onBubbleInput?.(target);
+    if (target && ["data-bubble-input", "data-steward-rule-input", "data-memory-edit-input"].some(attr => target.getAttribute?.(attr) === "true")) opts.onBubbleInput?.(target);
   };
 
   const onChange = (event: Event): void => {
@@ -329,23 +329,23 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   const onKeydown = (event: Event): void => {
     if (disposed) return;
     const target = event.target as (HTMLElement & { readonly isComposing?: boolean }) | null;
-    if (target?.getAttribute?.("data-steward-rule-input") === "true") {
-      if ((event as KeyboardEvent).key !== "Enter") return;
-      if ((event as KeyboardEvent).isComposing === true || target.isComposing === true) return;
-      event.preventDefault?.();
-      opts.onBubbleAction?.("steward-add-rule", target);
+    const { key, isComposing } = event as KeyboardEvent;
+    if (!target || isComposing || target.isComposing) return;
+    if (key === "Escape") {
+      const menuOpen = shell?.armorySlot.hidden === false || host.querySelector?.('[data-armory-menu="true"]');
+      const textField = target.tagName === "TEXTAREA" || (target.tagName === "INPUT" && (target as HTMLInputElement).type !== "checkbox");
+      if (!menuOpen && (lastDocked || (textField && (target as HTMLInputElement).value))) return;
+      event.preventDefault?.(); event.stopPropagation?.();
+      if (menuOpen) opts.onBubbleAction?.("armory-close", target);
+      else { hide(); opts.onDismiss?.(); }
       return;
     }
-    if (!target) return;
-    const key = (event as KeyboardEvent).key ?? "";
-    const composing = (event as KeyboardEvent).isComposing === true || target.isComposing === true;
-    if (key === "Escape" && !composing) {
-      if (host.querySelector?.('[data-armory-menu="true"]') || host.querySelector?.("[data-armory-command]")) { event.preventDefault?.(); opts.onBubbleAction?.("armory-close", target); return; }
-      if (target?.getAttribute?.("data-bubble-input") === "true" && !lastDocked && ((target as HTMLInputElement).value ?? "") === "") { event.preventDefault?.(); hide(); opts.onDismiss?.(); return; }
+    if (key !== "Enter") return;
+    if (target.getAttribute?.("data-steward-rule-input") === "true") {
+      event.preventDefault?.(); opts.onBubbleAction?.("steward-add-rule", target);
+    } else if (target.getAttribute?.("data-bubble-input") === "true") {
+      event.preventDefault?.(); opts.onBubbleSubmitInput?.(target);
     }
-    if (target?.getAttribute?.("data-bubble-input") !== "true" || key !== "Enter" || composing) return;
-    event.preventDefault?.();
-    opts.onBubbleSubmitInput?.(target);
   };
 
   host.addEventListener("click", onClick);
@@ -414,20 +414,25 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       if (prevSc && typeof prevSc.scrollTop === "number") prevScrollTop = prevSc.scrollTop;
     } catch {}
     const nextTurnsCount = vm.turns?.length ?? 0;
-    let ruleHadFocus = false; let ruleSelStart = -1; let ruleSelEnd = -1;
-    try {
-      const ae = (s.root.ownerDocument ?? host.ownerDocument)?.activeElement as HTMLInputElement | null | undefined;
-      if (ae && ae.getAttribute?.("data-steward-rule-input") === "true") {
-        ruleHadFocus = true;
-        if (typeof ae.selectionStart === "number") {
-          ruleSelStart = ae.selectionStart;
-          ruleSelEnd = typeof ae.selectionEnd === "number" ? ae.selectionEnd : ae.selectionStart;
+    const nextDynamicHtml = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
+    if (nextDynamicHtml !== lastDynamicHtml) {
+      const active = host.ownerDocument.activeElement as HTMLInputElement | null;
+      const field = active && s.dynamic.contains(active)
+        ? ["data-steward-rule-input", "data-memory-edit-input"].find(attr => active.getAttribute(attr) === "true") : null;
+      const start = active?.selectionStart, end = active?.selectionEnd, direction = active?.selectionDirection;
+      s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml;
+      if (field) {
+        const next = s.dynamic.querySelector<HTMLInputElement>(`[${field}="true"]`);
+        next?.focus({ preventScroll: true });
+        if (next && start != null) {
+          if (next.setSelectionRange) next.setSelectionRange(start, end ?? start, direction ?? undefined);
+          else { next.selectionStart = start; next.selectionEnd = end ?? start; }
         }
       }
-    } catch {}
-    const nextDynamicHtml = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
-    if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
-    s.armorySlot.innerHTML = vm.armoryHtml || ""; s.armorySlot.hidden = !vm.armoryHtml;
+    }
+    const armoryHtml = vm.armoryHtml ?? "";
+    if (armoryHtml !== lastArmoryHtml) { s.armorySlot.innerHTML = armoryHtml; lastArmoryHtml = armoryHtml; }
+    s.armorySlot.hidden = !armoryHtml;
     s.slashBtn.setAttribute("aria-expanded", String(!s.armorySlot.hidden));
     const busy = Boolean(vm.loadingText || vm.busy);
     setBtnDisabled(s.slashBtn, false);
@@ -444,22 +449,6 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
         else sc.scrollTop = Math.min(prevScrollTop, sc.scrollHeight);
       }
     } catch {}
-    if (ruleHadFocus) {
-      try {
-        const nxt = s.dynamic.querySelector?.("[data-steward-rule-input=\"true\"]") as HTMLInputElement | null;
-        if (nxt) {
-          nxt.focus?.();
-          if (ruleSelStart >= 0) {
-            if (typeof (nxt as Partial<HTMLInputElement>).setSelectionRange === "function") {
-              try { nxt.setSelectionRange(ruleSelStart, ruleSelEnd); } catch {}
-            } else {
-              nxt.selectionStart = ruleSelStart;
-              nxt.selectionEnd = ruleSelEnd;
-            }
-          }
-        }
-      } catch {}
-    }
     lastTurnsCount = nextTurnsCount;
     if (!wasVisible) { try { s.input.focus?.(); } catch {} }
   };

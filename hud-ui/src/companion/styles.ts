@@ -205,7 +205,7 @@ export const COMPANION_CSS: string = [
   `.t3-comp-bubble-icon-btn:disabled{opacity:.45;cursor:not-allowed}`,
   `.t3-comp-bubble-icon-btn.is-busy{opacity:.55;animation:t3-comp-busy-pulse 1s ease-in-out infinite}`,
   `.t3-comp-bubble-icon-btn.is-active{background:var(--t3-comp-ink);color:var(--t3-comp-bg)}`,
-  `.t3-comp-bubble-scroll{overflow-x:hidden;min-width:0;max-width:100%;padding-bottom:14px}`,
+  `.t3-comp-bubble-scroll{overflow-x:hidden;min-width:0;max-width:100%;padding-bottom:18px}`,
   `.t3-comp-memory-book{display:flex;flex-direction:column;gap:10px;min-width:0;max-width:100%}`,
   `.t3-comp-wiki-subnav,.t3-comp-wiki-isolation{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}`,
   `.t3-comp-wiki-subnav{position:sticky;top:0;z-index:1;padding:4px 0;background:var(--t3-comp-bg)}`,

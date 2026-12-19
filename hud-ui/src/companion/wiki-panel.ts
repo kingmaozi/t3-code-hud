@@ -85,12 +85,13 @@ export function normalizeWikiPayload(raw: unknown): CompanionWikiPayload | null 
   const { projectKey, isolated, wikiDir, docs, hubMemory, riskAlert } = raw;
   if (!nonempty(projectKey) || typeof isolated !== "boolean" || !(wikiDir === null || typeof wikiDir === "string")
     || !Array.isArray(docs) || !isRecord(hubMemory)) return null;
-  const { available, readonly, boundaryCount, boundaries } = hubMemory;
-  if (typeof available !== "boolean" || typeof readonly !== "boolean" || !isCount(boundaryCount) || !Array.isArray(boundaries)) return null;
+  const { available, readonly, boundaryCount, boundaries = [] } = hubMemory;
+  if (typeof available !== "boolean" || typeof readonly !== "boolean" || !Array.isArray(boundaries)
+    || (boundaryCount !== undefined && !isCount(boundaryCount))) return null;
   const pages: CompanionWikiDoc[] = [];
   for (const item of docs) {
     if (!isRecord(item)) continue;
-    const { slug, title, bodyMd, revision, updatedAtMs } = item;
+    const { slug, title, bodyMd, revision = 1, updatedAtMs = 0 } = item;
     if ((slug === "index" || isTab(slug)) && typeof title === "string" && typeof bodyMd === "string"
       && isCount(revision) && isCount(updatedAtMs)) pages.push({ slug, title, bodyMd, revision, updatedAtMs });
   }
@@ -100,7 +101,7 @@ export function normalizeWikiPayload(raw: unknown): CompanionWikiPayload | null 
     const { id, category, summary } = item;
     if (nonempty(id) && typeof category === "string" && nonempty(summary)) refs.push({ id, category, summary });
   }
-  return { projectKey, isolated, wikiDir, docs: pages, hubMemory: { available, readonly, boundaryCount, boundaries: refs },
+  return { projectKey, isolated, wikiDir, docs: pages, hubMemory: { available, readonly, boundaryCount: boundaryCount ?? refs.length, boundaries: refs },
     riskAlert: normalizeRiskAlert(riskAlert) };
 }
 

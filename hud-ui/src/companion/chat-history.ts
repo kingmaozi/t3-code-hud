@@ -48,7 +48,14 @@ function finiteNum(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
-export function narrowChatHistory(value: unknown): CompanionChatTurn[] {
+function sameTurn(a: CompanionChatTurn, b: CompanionChatTurn): boolean {
+  return a.id === b.id && a.threadId === b.threadId && a.role === b.role && a.text === b.text &&
+    a.draftPrompt === b.draftPrompt && a.verdict === b.verdict && a.decisionKind === b.decisionKind &&
+    a.createdAtMs === b.createdAtMs && a.refs?.length === b.refs?.length &&
+    (a.refs?.every((ref, i) => ref === b.refs?.[i]) ?? true);
+}
+
+export function narrowChatHistory(value: unknown, previous?: CompanionChatTurn[]): CompanionChatTurn[] {
   const list = Array.isArray(value)
     ? value
     : isRec(value) && Array.isArray(value["turns"])
@@ -79,6 +86,8 @@ export function narrowChatHistory(value: unknown): CompanionChatTurn[] {
       ...(createdAtMs !== undefined ? { createdAtMs } : {}),
     });
   }
+  // An open chat re-reads history on every refresh. Preserve its render generation for identical replies.
+  if (previous && previous.length === out.length && out.every((turn, i) => sameTurn(turn, previous[i]!))) return previous;
   return out;
 }
 
@@ -176,6 +185,8 @@ export function formatCompanionBodyHtml(rawText: string, esc: (value: unknown) =
 
 export function extractProseOptions(rawText: string): ProseOption[] {
   if (typeof rawText !== "string" || !rawText) return [];
+  // Emphasis may span both the option marker and its title. Unwrap it before slicing.
+  rawText = rawText.replace(/\*\*([^*\r\n]+)\*\*|__([^_\r\n]+)__|`([^`\r\n]+)`/g, "$1$2$3");
   const marks: Array<{ index: number; end: number; label: string; key: string }> = [];
   for (const match of rawText.matchAll(OPTION_MARK_SCAN_RE)) {
     const key = match[1]!.toUpperCase();
@@ -193,7 +204,8 @@ export function extractProseOptions(rawText: string): ProseOption[] {
     const tail = rawText.slice(mark.end, end);
     const section = tail.search(OPTION_SECTION_RE);
     const detailRaw = (section < 0 ? tail : tail.slice(0, section))
-      .replace(/^[：:，,、.)）\s]+/, "").replace(/\s+/g, " ").replace(/[；;。.\s]+$/, "");
+      .replace(/\s+/g, " ").replace(/ (?:\d+[.)、]|[-*]) *(?:\*\*)? *$/, "")
+      .replace(/^[：:，,、.)）*\s]+/, "").replace(/[；;。.*\s]+$/, "");
     const content = detailRaw.replace(/[\s\p{P}]/gu, "");
     if (Array.from(content).length < 4 || /^[和或与]+$/.test(content)) continue;
     const chars = Array.from(detailRaw);
@@ -316,7 +328,7 @@ export function appendFinalChatTurns(
 
 // ---- History markup renderers ----
 
-export function renderOptionCardsHtml(rawText: string, esc: (value: unknown) => string): string {
+export function renderOptionCardsHtml(rawText: string, esc: (value: unknown) => string, busy = false): string {
   const options = extractProseOptions(rawText);
   if (options.length < 2) return "";
   const cards = options.map((o) => {
@@ -325,7 +337,7 @@ export function renderOptionCardsHtml(rawText: string, esc: (value: unknown) => 
     const text = o.detail ? `${o.label}：${o.detail}` : o.label;
     const badge = o.recommended ? `<span class="t3-comp-opt-badge" aria-hidden="true">推荐</span>` : "";
     return `<div class="t3-comp-opt-item${rec}">` +
-      `<button type="button" class="t3-comp-opt-card${rec}" data-bubble-action="history-pick-option" data-option-label="${esc(o.label)}" data-option-prompt="${esc(prompt)}" aria-label="${esc(o.recommended ? `${text}（推荐）` : text)}">${esc(text)}</button>${badge}</div>`;
+      `<button type="button" class="t3-comp-opt-card${rec}" data-bubble-action="history-pick-option" data-option-label="${esc(o.label)}" data-option-prompt="${esc(prompt)}" aria-label="${esc(o.recommended ? `${text}（推荐）` : text)}"${busy ? " disabled" : ""}>${esc(text)}</button>${badge}</div>`;
   }).join("");
   return `<div class="t3-comp-opt-cards" role="group" aria-label="拍板选项">${cards}</div>`;
 }
@@ -389,7 +401,7 @@ export function renderChatHistoryHtml(
       bodyHtml = `<div class="t3-comp-chat-body"><span class="t3-comp-chat-text">${esc(turn.text)}</span></div>`;
     } else {
       bodyHtml = `<div class="t3-comp-chat-body is-formatted">${formatCompanionBodyHtml(turn.text, esc)}</div>`;
-      const optionCards = renderOptionCardsHtml(turn.text, esc);
+      const optionCards = renderOptionCardsHtml(turn.text, esc, opts.busy);
       if (optionCards) extra += optionCards;
       const draft = typeof turn.draftPrompt === "string" ? plainDraftText(turn.draftPrompt) : "";
       if (draft) extra += renderDraftStrip(draft, tr, esc, ref);

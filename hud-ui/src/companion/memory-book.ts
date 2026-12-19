@@ -274,6 +274,7 @@ export interface MemoryBookController {
   mutedObservations(): readonly string[];
   editingRuleId(): string | null;
   editDraft(): string | null;
+  setEditDraft(value: string): void;
   handle(action: string, target: HTMLElement): boolean;
   reset(): void;
 }
@@ -460,6 +461,7 @@ export function createMemoryBookController(deps: MemoryBookControllerDeps): Memo
     mutedObservations: () => [...muted],
     editingRuleId: () => editingId,
     editDraft: () => editDraftState,
+    setEditDraft(value) { if (editingId) editDraftState = value; },
     handle,
     reset: () => {
       selected.clear(); muted.clear(); editingId = null; editDraftState = null;
