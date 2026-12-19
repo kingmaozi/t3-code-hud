@@ -85,6 +85,7 @@ export function defaultRpc(action: string, payload: { config?: Partial<typeof SE
     case "companion:ledger:forget": return { ok: true, revision: 4 };
     case "companion:supervise:start": return { ok: true, supervising: true, maxRounds: 2, l2AutoSendExperimental: false };
     case "companion:supervise:stop": return { ok: true, supervising: false, maxRounds: 2, l2AutoSendExperimental: false };
+    case "companion:tab:predict": return { ok: true, tabSuggestion: null, skipped: "mock" };
     case "companion:redaction:test": return { ok: true, outcome: { Masked: { text: "a***@example.com", kinds: ["EMAIL"] } } };
     case "companion:probe": return { ok: true, elapsedMs: 12, usage: { inputTokens: 10, cachedTokens: 3, outputTokens: 2 }, route: ROUTE };
     case "companion:brief:get":

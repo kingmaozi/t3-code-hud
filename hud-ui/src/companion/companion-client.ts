@@ -6,7 +6,7 @@ import {
   type CompanionSettings, type CompanionThreadState, type CompanionScopeInput, type CompanionScopeResult, type CompanionRedactionOutcome, type CompanionProbeResult, type CompanionStatus,
 } from "./types";
 import { buildRemoteProjectionPayload, type createRemoteProjectionReader } from "./remote-projection";
-import { applySuperviseWriteResult, mergeStaleThreadMeta, resolveSession } from "./scope";
+import { applySuperviseWriteResult, clearedChatThreadState, mergeStaleThreadMeta, resolveSession } from "./scope";
 import { narrowChatHistory, type CompanionChatTurn } from "./chat-history";
 import { isProtocolV3, narrowExecutionDraft, narrowSessionMeta, narrowStrategyCard, narrowSupervisionOutcome, scopeSignatureOf, stableStringify, type CompanionSessionMeta, type CompanionStrategyCard, type CompanionSupervisionOutcome } from "./protocol-v3";
 
@@ -153,11 +153,12 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     const ts = state.threadState;
     if (ts) state.threadState = { ...ts, strategySummary: { ...ts.strategySummary, mode: card.mode, revision: card.revision, count: card.items.length } };
   };
-  const syncWrite = (action: CompanionAction, res: Record<string, unknown>, currentIntent: boolean): void => {
+  const syncWrite = (action: CompanionAction, res: Record<string, unknown>, currentIntent: boolean, preGen?: number): void => {
     if (isRecord(res["strategyCard"])) syncCard(res["strategyCard"]);
     const strategy = action === "companion:strategy:apply";
     if (strategy) syncCard(res);
     const ts = state.threadState, rev = res["sessionRevision"];
+    if (action === "companion:chat:clear") { if (ts) state.threadState = clearedChatThreadState(ts, res, preGen); hooks.revalidate?.(); return; }
     if (!ts || (typeof rev === "number" && rev < ts.sessionRevision)) return;
     if (action === "companion:supervise:start" || action === "companion:supervise:stop") {
       state.threadState = applySuperviseWriteResult(ts, res, currentIntent);
@@ -228,7 +229,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       if (action === "companion:strategy:apply" && cur.remote && typeof op === "string" && STRATEGY_MUTATING_OPS.has(op)) throw codedError("REMOTE_READONLY", "remote_readonly");
     };
     const exec = async (): Promise<Record<string, unknown>> => {
-      let result: Record<string, unknown>;
+      let result: Record<string, unknown>, preGen: number | undefined;
       try {
         const isManualStop = action === "companion:supervise:stop" && payload["auto"] !== true;
         if ((!isManualStop && (hooks.isDisposed() || (scoped && epoch !== atEpoch))) || (rearmGen !== undefined && rearmGen !== superviseIntentGen)) throw staleError();
@@ -245,7 +246,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
           if (hooks.isDisposed() || (scoped && epoch !== atEpoch) || (rearmGen !== undefined && rearmGen !== superviseIntentGen)) throw staleError();
           revalidateV3();
         }
-        result = await rawRequest(action, payload);
+        preGen = state.threadState?.generation; result = await rawRequest(action, payload);
       } finally {
         // A CAS failure also requires a new list, never reuse a pre-write read.
         if (atEpoch === epoch) {
@@ -263,7 +264,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
         state.brief = narrowProjectBrief(result["brief"]);
         if (typeof result["markdown"] === "string") state.briefMarkdown = result["markdown"];
       }
-      syncWrite(action, result, intent === superviseIntentGen);
+      syncWrite(action, result, intent === superviseIntentGen, preGen);
       return result;
     };
     if (action === "companion:cancel") return exec();
@@ -293,10 +294,11 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     const seq = ++latestStatusSeq;
     statusPending = rawRequest("companion:status", {}).then(res => {
       if (hooks.isDisposed() || seq !== latestStatusSeq) return;
-      const status = narrowStatus(res);
+      const wasV3 = negotiated(), status = narrowStatus(res);
       state.status = status; state.route = status?.route ?? null; state.statusProtocolVersion = status?.protocolVersion ?? 0;
+      if (!wasV3 && negotiated() && state.threadState) hooks.onThreadLoaded?.(); else if (wasV3 && !negotiated()) hooks.revalidate?.();
     }).catch(error => {
-      if (!hooks.isDisposed() && seq === latestStatusSeq) { state.statusProtocolVersion = 0; hooks.fail(error); }
+      if (!hooks.isDisposed() && seq === latestStatusSeq) { state.statusProtocolVersion = 0; hooks.fail(error); hooks.revalidate?.(); }
     }).finally(() => {
       if (hooks.isDisposed() || seq !== latestStatusSeq) return;
       statusPending = null;
@@ -455,7 +457,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
         configVersion++; lastReportedScopeKey = ""; lastReportedSequence = -1;
         state.settings = narrowSettings(res["config"] ?? res);
         if (state.settings.backend !== prev.backend || state.settings.modelId !== prev.modelId) {
-          state.statusProtocolVersion = 0; state.status = state.route = state.probeResult = null; state.refreshingRoute = true; renderAll(true);
+          state.statusProtocolVersion = 0; state.status = state.route = state.probeResult = null; state.refreshingRoute = true; renderAll(true); hooks.revalidate?.();
         }
         void refreshStatus({ force: true });
         if (atEpoch !== epoch || hooks.isDisposed()) return res;

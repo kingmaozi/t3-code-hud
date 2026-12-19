@@ -15,10 +15,11 @@ export interface GhostSuggestShowOpts {
   readonly readSync?: () => { sequence?: number; state?: string } | null;
   readonly source?: SuggestionSource; readonly exchangeId?: string | null; readonly sourceSequence?: number | null;
 }
+export interface GhostLiveOpts { readonly automatic?: boolean; readonly source?: SuggestionSource; readonly exchangeId?: string | null; readonly isTaskRunning?: () => boolean }
 export interface GhostSuggestController {
   show(text: string, opts?: GhostSuggestShowOpts): boolean;
   showCandidate(candidate: SuggestionCandidate): boolean;
-  showLive(draft: string, client: CompanionClient, isAutopilotEffective: () => boolean, opts?: { readonly automatic?: boolean; readonly source?: SuggestionSource; readonly exchangeId?: string | null }): boolean;
+  showLive(draft: string, client: CompanionClient, isAutopilotEffective: () => boolean, opts?: GhostLiveOpts): boolean;
   suspend(): void; invalidate(): void; dismiss(): void;
   beginSending(): void; confirmSending(): void; failSending(): void;
   currentCandidate(): SuggestionCandidate | null; revalidate(): void;
@@ -198,7 +199,7 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
       if (findEligibleEditor() !== activeEditor) { revalidate(); return; }
       try { (ev["preventDefault"] as (() => void) | undefined)?.(); } catch { /* ignore */ }
       try { (ev["stopImmediatePropagation"] as (() => void) | undefined)?.(); } catch { /* ignore */ }
-      if (!evalGuard(activeGuard)) { suspend(); return; }
+      if (!evalGuard(activeGuard)) { if (store.current()?.source === "auto") invalidate(); else suspend(); return; }
       const textToFill = store.current()?.text ?? fullText, editorEl = activeEditor;
       filling = true;
       try { if (deps.safeFill) deps.safeFill(textToFill); else safeFillComposer(textToFill, { document: doc, editorElement: editorEl }); } finally { filling = false; }
@@ -395,11 +396,12 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
     }
     return renderView(editor, candidate, { guard: opts.guard, sequence: source === "auto" ? srcSeq : null, scopeKey: opts.scopeKey });
   };
-  const showLive = (draft: string, client: CompanionClient, isAutopilotEffective: () => boolean, opts?: { readonly automatic?: boolean; readonly source?: SuggestionSource; readonly exchangeId?: string | null }): boolean => {
+  const showLive = (draft: string, client: CompanionClient, isAutopilotEffective: () => boolean, opts?: GhostLiveOpts): boolean => {
     const target = suggestionScope(client); if (!target) { clear(); return false; }
     const isAuto = opts?.automatic === true, source: SuggestionSource = opts?.source ?? (isAuto ? "auto" : "manual");
     const atSeq = client.state.threadState?.sync?.sequence, exchangeId = source === "manual" ? (opts?.exchangeId ?? lastExchangeId(client, target.sig)) : null;
-    const initialTurn = client.state.chatTurns?.at(-1);
+    const v3 = (): boolean => typeof client.isProtocolV3 === "function" && client.isProtocolV3();
+    const initialTurn = client.state.chatTurns?.at(-1), atGen = client.state.threadState?.generation, atV3 = v3();
     let latestId = exchangeId;
     const canShowLive = (): boolean => {
       try {
@@ -420,6 +422,9 @@ export function createGhostSuggestController(deps: GhostSuggestDeps = {}): Ghost
         }
         const thread = client.state.threadState, curSeq = thread?.sync?.sequence;
         if (source === "auto" && atSeq !== undefined && curSeq !== undefined && curSeq !== atSeq) return false;
+        // Generation bump (chat:clear), protocol downgrade, backend L2 and a running task revoke the ghost.
+        if ((atGen !== undefined && thread?.generation !== atGen) || (atV3 && !v3()) || thread?.supervisionLevel === "l2") return false;
+        if (source === "auto" && opts?.isTaskRunning?.() === true) return false;
         return !isAutopilotEffective() && !thread?.muted && !blockedSync(thread?.sync?.state, source === "auto") && client.state.lastFinal?.verdict !== "waiting_user" && client.state.lastFinal?.decision_kind !== "ask_decision";
       } catch { return false; }
     };

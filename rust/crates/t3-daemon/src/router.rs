@@ -66,6 +66,7 @@ fn is_heavy(action: &str) -> bool {
             | "companion:analyze"
             | "companion:rewrite"
             | "companion:probe"
+            | "companion:tab:predict"
             | "memory:reindex"
     )
 }
@@ -75,6 +76,7 @@ pub(crate) fn rpc_deadline(action: &str) -> Instant {
         + Duration::from_secs(match action {
             "companion:advisor:run" => 1920,
             "companion:analyze" | "companion:rewrite" | "companion:probe" => 185,
+            "companion:tab:predict" => 45,
             "quota:external" => 10,
             _ if action.starts_with("git:") => 12,
             _ => 30,

@@ -52,7 +52,7 @@ export const COMPANION_ACTIONS = [
   "companion:redaction:test", "companion:probe", "companion:thread:state", "companion:thread:reportRemoteProjection",
   "companion:analyze", "companion:rewrite", "companion:cancel", "companion:ledger:list", "companion:ledger:confirm",
   "companion:ledger:forget", "companion:evidence:read", "companion:redaction:stats",
-  "companion:supervise:start", "companion:supervise:stop", ...HANDOFF_ACTIONS, ...COMPANION_V3_ACTIONS,
+  "companion:supervise:start", "companion:supervise:stop", "companion:tab:predict", ...HANDOFF_ACTIONS, ...COMPANION_V3_ACTIONS,
 ] as const;
 export type CompanionAction = (typeof COMPANION_ACTIONS)[number];
 

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -24,6 +24,7 @@ use t3_core::SafePathGuard;
 mod analysis;
 mod handoff;
 mod socket;
+mod tab_predict;
 use handoff::ProjectState;
 use socket::{admit_peer, current_euid};
 pub use socket::{bind, socket_dir};
@@ -173,6 +174,7 @@ struct Queue {
     supervision_level: AtomicU8,
     generation: Mutex<Arc<AtomicBool>>,
     active: Mutex<Option<(Arc<AtomicBool>, bool)>>,
+    tab_inflight: Mutex<Option<(i64, Arc<AtomicBool>)>>,
 }
 impl Queue {
     fn level(&self) -> SupervisionLevel {
@@ -215,6 +217,55 @@ impl Queue {
         *generation = Arc::default();
         Ok(())
     }
+    fn begin_tab(&self, seq: i64) -> Result<Option<Arc<AtomicBool>>> {
+        let mut slot = lock(&self.tab_inflight)?;
+        if let Some((existing_seq, existing_token)) = slot.as_ref()
+            && !existing_token.load(Ordering::Acquire)
+        {
+            if *existing_seq >= seq {
+                return Ok(None);
+            }
+            existing_token.store(true, Ordering::Release);
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        *slot = Some((seq, token.clone()));
+        Ok(Some(token))
+    }
+    fn finish_tab(&self, token: &Arc<AtomicBool>) {
+        if let Ok(mut slot) = self.tab_inflight.lock()
+            && slot.as_ref().is_some_and(|(_, t)| Arc::ptr_eq(t, token))
+        {
+            *slot = None;
+        }
+    }
+    fn cancel_tab(&self) -> Result<()> {
+        if let Some((_, token)) = lock(&self.tab_inflight)?.take() {
+            token.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    fn cancel_tab_if_older(&self, seq: i64) -> Result<()> {
+        let mut slot = lock(&self.tab_inflight)?;
+        if slot
+            .as_ref()
+            .is_some_and(|(inflight_seq, _)| *inflight_seq < seq)
+            && let Some((_, token)) = slot.take()
+        {
+            token.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    fn cancel_tab_if_at_or_older(&self, seq: i64) -> Result<()> {
+        let mut slot = lock(&self.tab_inflight)?;
+        if slot
+            .as_ref()
+            .is_some_and(|(inflight_seq, _)| *inflight_seq <= seq)
+            && let Some((_, token)) = slot.take()
+        {
+            token.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
 }
 pub struct Service {
     hub: PathBuf,
@@ -224,6 +275,7 @@ pub struct Service {
     advisor: Arc<dyn advisor::AdvisorRunner>,
     projects: Mutex<HashMap<String, Arc<Mutex<ProjectState>>>>,
     advisor_status: Mutex<Option<(Instant, bool)>>,
+    tab_policy_epoch: AtomicU64,
 }
 impl Service {
     pub fn new(hub: &Path, runner: Arc<dyn CompanionRunner>) -> Result<Self> {
@@ -246,12 +298,15 @@ impl Service {
             projects: Mutex::default(),
             advisor_status: Mutex::default(),
             queues: Mutex::default(),
+            tab_policy_epoch: AtomicU64::new(0),
         })
     }
     fn clear(&self) -> Result<()> {
+        self.tab_policy_epoch.fetch_add(1, Ordering::SeqCst);
         let mut queues = lock(&self.queues)?;
         for q in queues.values() {
-            q.cancel()?
+            q.cancel()?;
+            q.cancel_tab()?;
         }
         for project in lock(&self.projects)?.values() {
             lock(project)?.cancel_advisor(None);
@@ -310,15 +365,26 @@ impl Service {
                     || (!settings.enforce_contributor_off && next.enforce_contributor_off);
                 let l2_disabled = settings.supervision.l2_auto_send_experimental
                     && !next.supervision.l2_auto_send_experimental;
+                let muted_changed = next.muted_threads != settings.muted_threads;
+                if security || muted_changed {
+                    self.tab_policy_epoch.fetch_add(1, Ordering::SeqCst);
+                }
                 for (scope, q) in lock(&self.queues)?.iter() {
+                    let newly_muted = !settings.muted_threads.contains(&scope.thread_id)
+                        && next.muted_threads.contains(&scope.thread_id);
                     if security {
                         q.cancel()?;
+                        q.cancel_tab()?;
                     } else if l2_disabled
                         || next.supervision.max_rounds < settings.supervision.max_rounds
-                        || (!settings.muted_threads.contains(&scope.thread_id)
-                            && next.muted_threads.contains(&scope.thread_id))
+                        || newly_muted
                     {
                         q.cancel_active(true)?;
+                        if muted_changed {
+                            q.cancel_tab()?;
+                        }
+                    } else if muted_changed {
+                        q.cancel_tab()?;
                     }
                     if policy || l2_disabled {
                         let mut guard = lock(&q.state)?;
@@ -399,6 +465,11 @@ impl Service {
             return Ok(json!({"cancelled":true}));
         }
         let cfg = settings.clone();
+        if action == "companion:tab:predict" {
+            let start_policy_epoch = self.tab_policy_epoch.load(Ordering::SeqCst);
+            drop(settings);
+            return self.predict_tab(p, &scope, cfg, &queue, start_policy_epoch);
+        }
         if action == "companion:advisor:run" {
             // Register before releasing settings so clear/cancel cannot miss a launch.
             let run = handoff::AdvisorRun::start(self.project(&scope)?, &scope)?;
@@ -431,6 +502,7 @@ impl Service {
         }
         if action == "companion:chat:clear" {
             queue.cancel_active(false)?;
+            queue.cancel_tab()?;
         }
         let cancel = lock(&queue.generation)?.clone();
         drop(settings);
@@ -440,6 +512,15 @@ impl Service {
             return cancelled();
         }
         let response = self.scoped(action, p, &scope, &cfg, &mut state, &cancel);
+        if let Some(seq) = state.report["sequence"].as_i64().filter(|&s| s > 0) {
+            queue.cancel_tab_if_older(seq)?;
+        }
+        if (action == "companion:chat:clear"
+            || (action == "companion:session:apply" && p["op"] == "dismissTabSuggestion"))
+            && response.is_ok()
+        {
+            queue.cancel_tab()?;
+        }
         queue.sync_level(&state);
         if cancel.load(Ordering::Acquire) {
             return cancelled();
@@ -871,6 +952,7 @@ mod tests {
             projects: Mutex::default(),
             advisor_status: Mutex::default(),
             queues: Mutex::default(),
+            tab_policy_epoch: AtomicU64::new(0),
         };
         let mut state = ThreadState {
             store: Some(db),

@@ -73,6 +73,9 @@ impl Service {
             return Err(Error::Unavailable);
         }
         self.scoped(action, p, scope, &cfg, &mut state, cancel)?;
+        if let Some(seq) = state.report["sequence"].as_i64().filter(|&s| s > 0) {
+            queue.cancel_tab_if_older(seq)?;
+        }
         if !local
             && state.report.is_null()
             && !matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask)
@@ -146,6 +149,7 @@ impl Service {
                         return Err(Error::Unavailable);
                     }
                     db.clear_tab_suggestion_checked(scope, &session, strategy_revision)?;
+                    queue.cancel_tab_if_at_or_older(sequence)?;
                     *active = None;
                 }
                 let normalized_grill = grill::normalize_value(&session.grill)
@@ -260,11 +264,11 @@ impl Service {
                         .as_str()
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    if sequence > 0
-                        && verdict != Some("waiting_user")
-                        && verdict != Some("insufficient_evidence")
-                        && let Some(raw_suggested) = suggested
+                    if sequence <= 0
+                        || matches!(verdict, Some("waiting_user" | "insufficient_evidence"))
                     {
+                        store::v3::TabSuggestionWrite::Clear
+                    } else if let Some(raw_suggested) = suggested {
                         match db.session(scope)?.clean(raw_suggested) {
                             Ok(cleaned) if !cleaned.trim().is_empty() => {
                                 store::v3::TabSuggestionWrite::Set {
@@ -275,12 +279,20 @@ impl Service {
                             Ok(_) | Err(Error::Blocked) => store::v3::TabSuggestionWrite::Clear,
                             Err(e) => return Err(e),
                         }
+                    } else if purpose == Purpose::Supervision
+                        && matches!(verdict, Some("complete" | "missing_items"))
+                    {
+                        store::v3::TabSuggestionWrite::Keep
                     } else {
                         store::v3::TabSuggestionWrite::Clear
                     }
                 } else {
                     store::v3::TabSuggestionWrite::Keep
                 };
+            let invalidate_fast_tab = matches!(
+                session.tab_suggestion_write,
+                store::v3::TabSuggestionWrite::Clear | store::v3::TabSuggestionWrite::Set { .. }
+            );
             db.commit_analysis(
                 scope,
                 &mut session,
@@ -294,6 +306,9 @@ impl Service {
                     strategy_revision,
                 },
             )?;
+            if invalidate_fast_tab {
+                queue.cancel_tab_if_at_or_older(sequence)?;
+            }
             let supervision_outcome = if purpose != Purpose::Execution {
                 let candidates = supervision::extract_model_candidates(&result, context.as_ref());
                 let adjudicated = supervision::adjudicate(

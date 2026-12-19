@@ -43,8 +43,31 @@ pub struct Output {
     pub text: String,
     pub usage: Usage,
 }
+impl Settings {
+    /// Returns an ephemeral fast-track copy of settings for `companion:tab:predict`.
+    /// Preserves `block_api_key_fallback`, `enforce_contributor_off`, `model_id`, and `backend`.
+    #[must_use]
+    pub fn fast_tab_override(&self) -> Self {
+        let mut next = self.clone();
+        next.effort = match self.backend {
+            Backend::MuseCode => "minimal".into(),
+            Backend::ClaudeCode | Backend::Codex => "low".into(),
+        };
+        next.timeout_secs = self.timeout_secs.min(38);
+        next
+    }
+}
 pub trait CompanionRunner: Send + Sync {
     fn run(&self, settings: &Settings, prompt: &str, cancel: &AtomicBool) -> Result<Output>;
+    fn run_with_schema(
+        &self,
+        settings: &Settings,
+        prompt: &str,
+        _schema: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<Output> {
+        self.run(settings, prompt, cancel)
+    }
 }
 /// A single wall-clock budget for every backend, including follow-up reads.
 pub(crate) fn run_before(
@@ -83,6 +106,19 @@ impl CompanionRunner for CliRunner {
             Backend::MuseCode => MuseRunner.run(s, p, c),
             Backend::ClaudeCode => ClaudeRunner.run(s, p, c),
             Backend::Codex => CodexRunner.run(s, p, c),
+        }
+    }
+    fn run_with_schema(
+        &self,
+        s: &Settings,
+        p: &str,
+        schema: &Value,
+        c: &AtomicBool,
+    ) -> Result<Output> {
+        match s.backend {
+            Backend::MuseCode => MuseRunner.run_with_schema(s, p, schema, c),
+            Backend::ClaudeCode => ClaudeRunner.run_with_schema(s, p, schema, c),
+            Backend::Codex => CodexRunner.run_with_schema(s, p, schema, c),
         }
     }
 }
@@ -198,6 +234,18 @@ impl MuseRunner {
         if s.block_api_key_fallback {
             cmd.env_remove("MUSE_API_KEY");
         }
+        cmd
+    }
+
+    pub fn exec_command(
+        s: &Settings,
+        xdg: &Path,
+        schema: &Path,
+        prompt_file: &Path,
+        workspace: &Path,
+    ) -> Command {
+        let mut cmd = Self::command(s, xdg, schema, prompt_file, workspace);
+        cmd.arg("--no-session-log");
         cmd
     }
 }
@@ -538,9 +586,27 @@ pub fn parse_muse(raw: &str) -> Result<Output> {
     };
     Ok(Output { text, usage })
 }
+fn validate_muse_settings(s: &Settings) -> Result<()> {
+    if s.backend == Backend::MuseCode && s.effort == "minimal" {
+        let mut check = s.clone();
+        check.effort = "low".into();
+        return check.validate();
+    }
+    s.validate()
+}
+
 impl CompanionRunner for MuseRunner {
     fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
-        s.validate()?;
+        self.run_with_schema(s, p, &crate::protocol::schema(), c)
+    }
+    fn run_with_schema(
+        &self,
+        s: &Settings,
+        p: &str,
+        schema_val: &Value,
+        c: &AtomicBool,
+    ) -> Result<Output> {
+        validate_muse_settings(s)?;
         let dir = Sandbox::create()?;
         let xdg = dir.0.join("xdg");
         let config = xdg.join("muse");
@@ -551,7 +617,7 @@ impl CompanionRunner for MuseRunner {
         )?;
         fs::write(config.join("settings.json"),br#"{"schema_version":1,"contributor_mode_enabled":false,"mcpServers":{},"telemetry":{"enabled":false}}"#)?;
         let schema = dir.0.join("schema.json");
-        fs::write(&schema, serde_json::to_vec(&crate::protocol::schema())?)?;
+        fs::write(&schema, serde_json::to_vec(schema_val)?)?;
         let prompt_file = dir.0.join("prompt.txt");
         let mut prompt_out = fs::OpenOptions::new()
             .write(true)
@@ -560,7 +626,7 @@ impl CompanionRunner for MuseRunner {
             .open(&prompt_file)?;
         prompt_out.write_all(p.as_bytes())?;
         drop(prompt_out);
-        let cmd = Self::command(s, &xdg, &schema, &prompt_file, &dir.0.join("work"));
+        let cmd = Self::exec_command(s, &xdg, &schema, &prompt_file, &dir.0.join("work"));
         parse_muse(&run_child_null_stdin(cmd, &dir, s, c)?)
     }
 }
@@ -582,13 +648,20 @@ impl CompanionRunner for ClaudeRunner {
 
 impl CompanionRunner for CodexRunner {
     fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
+        self.run_with_schema(s, p, &crate::protocol::schema(), c)
+    }
+    fn run_with_schema(
+        &self,
+        s: &Settings,
+        p: &str,
+        schema_val: &Value,
+        c: &AtomicBool,
+    ) -> Result<Output> {
         s.validate()?;
         let dir = Sandbox::create()?;
         let schema = dir.0.join("schema.json");
-        t3_core::SafePathGuard::open_existing_dir_no_follow(&dir.0)?.atomic_write_0600(
-            "schema.json",
-            &serde_json::to_vec(&crate::protocol::schema())?,
-        )?;
+        t3_core::SafePathGuard::open_existing_dir_no_follow(&dir.0)?
+            .atomic_write_0600("schema.json", &serde_json::to_vec(schema_val)?)?;
         let cmd = Self::command(s, &schema, &dir.0.join("work"));
         let raw = run_child(cmd, &dir, s, p, c)?;
         parse_codex(&raw)
@@ -648,6 +721,75 @@ mod tests {
             assert!(run_child(cmd, &dir, &Settings::default(), "", &cancel).is_err());
         });
         assert!(start.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn fast_tab_override_and_muse_exec_command_flags() -> Result<()> {
+        let base = Settings {
+            timeout_secs: 60,
+            ..Settings::default()
+        };
+        let fast_muse = base.fast_tab_override();
+        assert_eq!(fast_muse.backend, Backend::MuseCode);
+        assert_eq!(fast_muse.effort, "minimal");
+        assert_eq!(fast_muse.timeout_secs, 38);
+        assert_eq!(fast_muse.model_id, base.model_id);
+        assert_eq!(
+            fast_muse.block_api_key_fallback,
+            base.block_api_key_fallback
+        );
+        assert_eq!(
+            fast_muse.enforce_contributor_off,
+            base.enforce_contributor_off
+        );
+        validate_muse_settings(&fast_muse)?;
+
+        let short_timeout = Settings {
+            timeout_secs: 15,
+            ..Settings::default()
+        };
+        assert_eq!(short_timeout.fast_tab_override().timeout_secs, 15);
+
+        let fast_codex = Settings {
+            backend: Backend::Codex,
+            model_id: "gpt-6.3-astra".into(),
+            effort: "max".into(),
+            ..Settings::default()
+        }
+        .fast_tab_override();
+        assert_eq!(fast_codex.effort, "low");
+        assert_eq!(fast_codex.timeout_secs, 38);
+        fast_codex.validate()?;
+
+        let fast_claude = Settings {
+            backend: Backend::ClaudeCode,
+            model_id: "claude-sonnet-5-5".into(),
+            effort: "max".into(),
+            ..Settings::default()
+        }
+        .fast_tab_override();
+        assert_eq!(fast_claude.effort, "low");
+        assert_eq!(fast_claude.timeout_secs, 38);
+        fast_claude.validate()?;
+
+        let mut bad_muse = fast_muse.clone();
+        bad_muse.effort = "none".into();
+        assert!(validate_muse_settings(&bad_muse).is_err());
+
+        let p = Path::new("/synthetic");
+        let cmd = MuseRunner::exec_command(&fast_muse, p, p, p, p);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.iter().any(|a| *a == "--no-session-log"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--reasoning-effort", "minimal"])
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "XDG_CONFIG_HOME" && v == Some(p.as_os_str()))
+        );
+        assert!(!cmd.get_envs().any(|(k, _)| k == "HOME"));
         Ok(())
     }
 }

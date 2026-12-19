@@ -1,0 +1,432 @@
+//! Fast-track dual-lane Tab suggestion prediction (`companion:tab:predict`).
+//!
+//! Uses a dedicated single-flight slot (`Queue::tab_inflight`) decoupled from
+//! `Queue::active` and `Queue::generation` so switching threads (`companion:cancel`
+//! or `companion:supervise:stop`) lets an in-flight fast prediction finish and
+//! persist to SQLite for instant 0ms recovery when returning.
+use super::*;
+use serde::Deserialize;
+
+const MAX_RECENT_MESSAGES: i64 = 5;
+const MAX_STRATEGY_ITEMS: usize = 8;
+const MAX_MESSAGES_BUDGET_BYTES: usize = 6 * 1024;
+const INITIAL_MESSAGE_CLIP_BYTES: usize = 1800;
+const MIN_MESSAGE_CLIP_BYTES: usize = 64;
+const MAX_ITEM_TEXT_BYTES: usize = 512;
+const MAX_WORKING_FIELD_BYTES: usize = 400;
+const MAX_TAB_REPLY_BYTES: usize = 4000;
+
+const TAB_PREDICT_SYSTEM_PROMPT: &str = "\
+你是极速 Tab 下一步预测器。只输出严格符合 Schema 的 JSON：{\"suggested_reply\": \"...\"} 或 {\"suggested_reply\": null}，禁止任何额外字段、解释或 Markdown。\
+结合刚完成的结果、项目约束与硬禁止项，预测老板下一步最可能直接按 Tab 发送给主 AI 的一句中文大白话指令：\
+1) 长度 25–120 字，具体可落地，严禁“继续吧/好的/下一步”等敷衍短词；\
+2) 严禁出现文件路径、文件名、代码符号、行号、哈希或底层黑话；\
+3) 只写一段连贯指令，严禁分两段或列清单；\
+4) 严禁违背硬禁止项或已锁定约束；\
+5) 仅当主 AI 正在提出开放选择题等待老板拍板、或现场证据为空无法判断时返回 {\"suggested_reply\": null}。\n证据=";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TabReply {
+    suggested_reply: Option<String>,
+}
+
+struct TabInflightGuard<'a> {
+    queue: &'a Queue,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for TabInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.queue.finish_tab(&self.token);
+    }
+}
+
+pub(crate) fn tab_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["suggested_reply"],
+        "additionalProperties": false,
+        "properties": {
+            "suggested_reply": {
+                "anyOf": [
+                    { "type": "string" },
+                    { "type": "null" }
+                ]
+            }
+        }
+    })
+}
+
+fn has_blocked_messages(db: &Store, scope: &ScopeKey) -> Result<bool> {
+    Ok(db.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",
+        [scope.canonical()?],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
+fn build_tab_prompt(db: &mut Store, scope: &ScopeKey, session: &Session) -> Result<String> {
+    let key = scope.canonical()?;
+    let claims = db.claims(scope)?;
+    let card = store::v3::card(&db.db, scope)?;
+
+    let mut raw_messages: Vec<(String, String, String)> = {
+        let mut stmt = db.db.prepare(
+            "SELECT role, actor, redacted_text FROM companion_messages \
+             WHERE scope_key=?1 AND deleted=0 AND streaming_state=0 \
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        stmt.query_map(rusqlite::params![key, MAX_RECENT_MESSAGES], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    raw_messages.reverse();
+
+    let mut visible_prohibitions = Vec::new();
+    for claim in claims {
+        if (claim.kind == Kind::Prohibition || claim.polarity == Polarity::Forbid)
+            && !store::v3::is_forgotten(&db.db, scope, &claim.text)?
+        {
+            visible_prohibitions.push(claim.text);
+        }
+    }
+
+    let mut visible_locked = Vec::new();
+    if let Some(items) = session.locked.as_array() {
+        for item in items {
+            let Some(raw) = item
+                .as_str()
+                .or_else(|| item.get("text").and_then(Value::as_str))
+            else {
+                continue;
+            };
+            if !store::v3::is_forgotten(&db.db, scope, raw)? {
+                visible_locked.push(raw);
+            }
+        }
+    }
+
+    let mut visible_redlines = Vec::new();
+    let mut visible_others = Vec::new();
+    if let Some(items) = card["items"].as_array() {
+        for item in items {
+            let kind = item["kind"].as_str().unwrap_or("goal");
+            let Some(raw) = item["text"].as_str() else {
+                continue;
+            };
+            if store::v3::is_forgotten(&db.db, scope, raw)? {
+                continue;
+            }
+            if kind == "redline" {
+                visible_redlines.push((kind, raw));
+            } else {
+                visible_others.push((kind, raw));
+            }
+        }
+    }
+
+    let mut visible_working = Vec::new();
+    for field in [
+        "goal",
+        "decisions",
+        "constraints",
+        "openQuestion",
+        "nextStep",
+    ] {
+        let Some(raw) = session.working.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        if raw.trim().is_empty() || store::v3::is_forgotten(&db.db, scope, raw)? {
+            continue;
+        }
+        visible_working.push((field, raw));
+    }
+
+    let mut visible_messages = Vec::with_capacity(raw_messages.len());
+    for (role, actor, text) in raw_messages {
+        if !store::v3::is_forgotten(&db.db, scope, &text)? {
+            visible_messages.push((role, actor, text));
+        }
+    }
+
+    let vault = db.session(scope)?;
+
+    let mut prohibitions = Vec::with_capacity(visible_prohibitions.len());
+    for raw in visible_prohibitions {
+        let cleaned = vault.clean(&raw)?;
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            prohibitions.push(context::clip(trimmed, MAX_ITEM_TEXT_BYTES, 60));
+        }
+    }
+
+    let mut locked_constraints = Vec::with_capacity(visible_locked.len());
+    for raw in visible_locked {
+        let cleaned = vault.clean(raw)?;
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            locked_constraints.push(context::clip(trimmed, MAX_ITEM_TEXT_BYTES, 60));
+        }
+    }
+
+    let mut strategy_items = Vec::with_capacity(MAX_STRATEGY_ITEMS);
+    for (kind, raw) in visible_redlines.into_iter().chain(visible_others) {
+        if strategy_items.len() >= MAX_STRATEGY_ITEMS {
+            break;
+        }
+        let cleaned = vault.clean(raw)?;
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        strategy_items.push(json!({
+            "kind": kind,
+            "text": context::clip(trimmed, MAX_ITEM_TEXT_BYTES, 60),
+        }));
+    }
+
+    let mut working_state = serde_json::Map::new();
+    for (field, raw) in visible_working {
+        let cleaned = vault.clean(raw)?;
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            working_state.insert(
+                field.to_owned(),
+                Value::String(context::clip(trimmed, MAX_WORKING_FIELD_BYTES, 60)),
+            );
+        }
+    }
+
+    let mut messages = Vec::with_capacity(visible_messages.len());
+    for (role, actor, raw) in visible_messages {
+        let cleaned = vault.clean(&raw)?;
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        messages.push(json!({
+            "role": role,
+            "actor": actor,
+            "text": context::clip(trimmed, INITIAL_MESSAGE_CLIP_BYTES, 40),
+        }));
+    }
+
+    let mut limit = INITIAL_MESSAGE_CLIP_BYTES;
+    while serde_json::to_vec(&messages)?.len() > MAX_MESSAGES_BUDGET_BYTES {
+        if limit <= MIN_MESSAGE_CLIP_BYTES {
+            if messages.len() > 1 {
+                messages.remove(0);
+                continue;
+            }
+            break;
+        }
+        limit = (limit * 3 / 4).max(MIN_MESSAGE_CLIP_BYTES);
+        for msg in &mut messages {
+            if let Some(text) = msg["text"].as_str() {
+                msg["text"] = Value::String(context::clip(text, limit, 40));
+            }
+        }
+    }
+
+    let evidence = json!({
+        "prohibitions": prohibitions,
+        "lockedConstraints": locked_constraints,
+        "strategyItems": strategy_items,
+        "workingState": Value::Object(working_state),
+        "recentMessages": messages,
+    });
+    Ok(format!("{TAB_PREDICT_SYSTEM_PROMPT}{evidence}"))
+}
+
+impl Service {
+    pub(super) fn predict_tab(
+        &self,
+        p: &Value,
+        scope: &ScopeKey,
+        mut cfg: Settings,
+        queue: &Queue,
+        start_policy_epoch: u64,
+    ) -> Result<Value> {
+        let local = scope.environment_id == "local";
+
+        // Stage 1: sync, cache/dedup check, and build sanitized prompt under queue.state lock.
+        let mut state = lock(&queue.state)?;
+        if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch {
+            return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+        }
+        if local {
+            let state_path = string(p, "statePath")?;
+            let report = self
+                .store(scope, &cfg, &mut state.store)?
+                .sync_local(scope, Path::new(state_path))?;
+            if report.changed > 0 {
+                state.cached_summary = None;
+            }
+            let synced_through = report.sequence;
+            state.report = serde_json::to_value(&report)?;
+            state.report["state"] = json!(state.lifecycle.observe(scope, &report, synced_through));
+            queue.cancel_tab_if_older(report.sequence)?;
+        } else if state.report.is_null() {
+            return Err(Error::Unavailable);
+        }
+
+        if cfg.muted_threads.contains(&scope.thread_id) {
+            return Ok(json!({"tabSuggestion": Value::Null, "skipped": "muted"}));
+        }
+
+        let sequence = state.report["sequence"].as_i64().unwrap_or_default();
+        let sync_state = state.report["state"].as_str().unwrap_or("idle").to_owned();
+
+        let db = self.store(scope, &cfg, &mut state.store)?;
+        if has_blocked_messages(db, scope)? {
+            return Err(Error::Blocked);
+        }
+        if sequence <= 0 || matches!(sync_state.as_str(), "running" | "waiting_user") {
+            return Ok(json!({"tabSuggestion": Value::Null, "skipped": sync_state}));
+        }
+
+        if let Some((cached_seq, raw_cached)) = store::v3::read_tab_suggestion(&db.db, scope)?
+            && cached_seq == sequence
+            && !store::v3::is_forgotten(&db.db, scope, &raw_cached)?
+        {
+            if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch {
+                return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+            }
+            let vault = db.session(scope)?;
+            match vault.clean(&raw_cached) {
+                Ok(cleaned) if !cleaned.trim().is_empty() => {
+                    return Ok(json!({
+                        "cached": true,
+                        "tabSuggestion": {
+                            "sequence": cached_seq,
+                            "text": vault.restore_for_ui(&cleaned),
+                        }
+                    }));
+                }
+                Ok(_) | Err(Error::Blocked) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
+        let Some(tab_token) = queue.begin_tab(sequence)? else {
+            return Ok(json!({"pending": true, "tabSuggestion": Value::Null}));
+        };
+        let _inflight_guard = TabInflightGuard {
+            queue,
+            token: tab_token.clone(),
+        };
+
+        if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch
+            || tab_token.load(Ordering::Acquire)
+        {
+            return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+        }
+
+        let session = Session::read(&db.db, scope)?;
+        let prompt = build_tab_prompt(db, scope, &session)?;
+        session.apply_model(&mut cfg)?;
+        let fast_cfg = cfg.fast_tab_override();
+        let start_generation = session.generation;
+        let schema = tab_schema();
+        drop(state);
+
+        // Stage 2: lock-free fast-track inference.
+        if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch
+            || tab_token.load(Ordering::Acquire)
+        {
+            return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+        }
+        let output = match self
+            .runner
+            .run_with_schema(&fast_cfg, &prompt, &schema, &tab_token)
+        {
+            Ok(out) => out,
+            Err(_)
+                if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch
+                    || tab_token.load(Ordering::Acquire) =>
+            {
+                return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+            }
+            Err(e) => return Err(e),
+        };
+        if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch
+            || tab_token.load(Ordering::Acquire)
+        {
+            return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+        }
+
+        let parsed: TabReply = serde_json::from_str(output.text.trim())?;
+        let raw_reply = parsed
+            .suggested_reply
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_TAB_REPLY_BYTES)
+            .map(str::to_owned);
+
+        // Stage 3: re-verify invariants (config -> drop -> queue.state) and persist atomically.
+        let muted = lock(&self.config)?.muted_threads.contains(&scope.thread_id);
+        let mut state = lock(&queue.state)?;
+        if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch
+            || tab_token.load(Ordering::Acquire)
+            || muted
+            || state.report["sequence"].as_i64().unwrap_or_default() != sequence
+        {
+            return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+        }
+        let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+        if Session::read(&db.db, scope)?.generation != start_generation {
+            return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+        }
+        if has_blocked_messages(db, scope)? {
+            return Err(Error::Blocked);
+        }
+
+        let Some(raw) = raw_reply else {
+            return Ok(json!({"tabSuggestion": Value::Null}));
+        };
+        if store::v3::is_forgotten(&db.db, scope, &raw)? {
+            return Ok(json!({"tabSuggestion": Value::Null}));
+        }
+        let cleaned = {
+            let vault = db.session(scope)?;
+            match vault.clean(&raw) {
+                Ok(c) => c,
+                Err(Error::Blocked) => return Ok(json!({"tabSuggestion": Value::Null})),
+                Err(e) => return Err(e),
+            }
+        };
+        let cleaned = cleaned.trim().to_owned();
+        if cleaned.is_empty() || store::v3::is_forgotten(&db.db, scope, &cleaned)? {
+            return Ok(json!({"tabSuggestion": Value::Null}));
+        }
+        // Re-check policy epoch / cancel token after the SQLite write lock is held so a
+        // mute or Block rule landing during the BEGIN IMMEDIATE wait cannot persist.
+        let still_valid = || {
+            self.tab_policy_epoch.load(Ordering::SeqCst) == start_policy_epoch
+                && !tab_token.load(Ordering::Acquire)
+        };
+        if !db.upsert_tab_suggestion_checked(
+            scope,
+            start_generation,
+            sequence,
+            &cleaned,
+            still_valid,
+        )? {
+            return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
+        }
+        let display = db.session(scope)?.restore_for_ui(&cleaned);
+        Ok(json!({
+            "cached": false,
+            "tabSuggestion": {
+                "sequence": sequence,
+                "text": display,
+            }
+        }))
+    }
+}

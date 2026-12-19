@@ -1,5 +1,7 @@
 import type { PluginContext } from "../drawer/types";
 import type { CompanionClient, LoadedScope } from "./companion-client";
+import type { GhostSuggestController } from "./ghost-suggest";
+import type { PredictTabResult } from "./supervision";
 import { scopeSignatureOf, type CompanionSessionMeta } from "./protocol-v3";
 import { extractRouteEnvId, isRecord, sameEnvironment, type CompanionScopeInput, type CompanionScopeResult, type CompanionThreadState } from "./types";
 import { projectionIdentity, type createRemoteProjectionReader } from "./remote-projection";
@@ -115,6 +117,14 @@ export function applySuperviseWriteResult(
     sessionRevision: versioned ? rev : ts.sessionRevision,
     authGeneration: versioned ? Math.max(ts.authGeneration, auth) : -1,
   };
+}
+
+/** `chat:clear` bumps the server generation and deletes the tab suggestion; mirror it without double-bumping after an out-of-order refresh. */
+export function clearedChatThreadState(ts: CompanionThreadState, res: Rec, preGen?: number): CompanionThreadState {
+  const g = res["generation"];
+  const floor = typeof g === "number" && Number.isFinite(g) ? g : (preGen !== undefined ? preGen + 1 : ts.generation);
+  const generation = Math.max(ts.generation, floor);
+  return generation > ts.generation ? { ...ts, tabSuggestion: null, generation } : { ...ts, generation };
 }
 
 export function mergeStaleThreadMeta(
@@ -298,4 +308,69 @@ export function getCompanionScopeFlags(): ScopeFlagStore {
     } catch { /* non-extensible window */ }
   }
   return store;
+}
+
+export async function runFastTabPredict(input: {
+  readonly client: CompanionClient;
+  readonly targetSeq: number;
+  readonly isDisposed: () => boolean;
+  readonly isAutopilotEffective: () => boolean;
+  readonly isTaskRunning?: () => boolean;
+  readonly getGhost: () => GhostSuggestController | null;
+}): Promise<PredictTabResult> {
+  const { client, targetSeq, isDisposed, isAutopilotEffective, isTaskRunning, getGhost } = input;
+  if (isDisposed() || !client.isProtocolV3() || isTaskRunning?.() === true || isAutopilotEffective()) return "skipped";
+  const tsBefore = client.state.threadState;
+  if (!tsBefore || tsBefore.muted || tsBefore.supervisionLevel === "l2") return "skipped";
+  const atGeneration = tsBefore.generation;
+  const builtBefore = client.scopeNow();
+  if (!builtBefore.ok) return "skipped";
+  const atEpoch = client.epoch();
+  const atSig = scopeSignatureOf(builtBefore.scope);
+  let res: Record<string, unknown>;
+  try {
+    res = await client.callRpc("companion:tab:predict", {}, { op: "tab-predict" });
+  } catch {
+    return "retry";
+  }
+  if (isDisposed() || client.epoch() !== atEpoch) return "retry";
+  const builtAfter = client.scopeNow();
+  if (!builtAfter.ok || scopeSignatureOf(builtAfter.scope) !== atSig) return "retry";
+  if (!client.isProtocolV3() || isTaskRunning?.() === true || isAutopilotEffective()) return "skipped";
+  const ts = client.state.threadState;
+  const sync = ts?.sync;
+  if (!ts || ts.muted || ts.supervisionLevel === "l2" || ts.generation !== atGeneration || !sync || sync.sequence !== targetSeq) return "skipped";
+  if (sync.state !== "idle" && sync.state !== "candidate_done") return "skipped";
+  const ghost = getGhost();
+  if (!ghost || ghost.currentCandidate() !== null || ghost.wasDismissed(targetSeq, atSig) || !ghost.isComposerEmpty()) return "skipped";
+  const rawTab = res["tabSuggestion"];
+  if (isRecord(rawTab)) {
+    const seq = typeof rawTab["sequence"] === "number" && Number.isFinite(rawTab["sequence"]) ? rawTab["sequence"] : 0;
+    const text = typeof rawTab["text"] === "string" ? rawTab["text"] : "";
+    if (seq === targetSeq && text.trim()) {
+      const tabSuggestion = { sequence: seq, text };
+      client.state.threadState = { ...ts, tabSuggestion };
+      const shown = ghost.showLive(text, client, isAutopilotEffective, { automatic: true, isTaskRunning });
+      return shown ? "shown" : "skipped";
+    }
+  }
+  if (res["pending"] === true) return "pending";
+  if (res["skipped"]) return "skipped";
+  return "retry";
+}
+
+export function restoreTabSuggestion(input: {
+  readonly client: CompanionClient;
+  readonly ghost: GhostSuggestController | null;
+  readonly isTaskRunning: () => boolean;
+  readonly isAutopilotEffective: () => boolean;
+}): void {
+  const { client, ghost, isTaskRunning, isAutopilotEffective } = input;
+  const ts = client.state.threadState, tab = ts?.tabSuggestion;
+  if (!ts || !tab || !ghost || ts.muted || tab.sequence !== ts.sync?.sequence) return;
+  if (!client.isProtocolV3() || isTaskRunning() || isAutopilotEffective() || ts.supervisionLevel === "l2") return;
+  if (ts.sync?.state === "running" || ts.sync?.state === "waiting_user") return;
+  const built = client.scopeNow(), sig = built.ok ? scopeSignatureOf(built.scope) : "";
+  if (ghost.currentCandidate() || ghost.wasDismissed(tab.sequence, sig) || !ghost.isComposerEmpty()) return;
+  ghost.showLive(tab.text, client, isAutopilotEffective, { automatic: true, isTaskRunning });
 }

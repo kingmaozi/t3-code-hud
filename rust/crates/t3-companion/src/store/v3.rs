@@ -667,6 +667,37 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+
+    /// `still_valid` runs after the write lock is held and before any write, so policy
+    /// changes that land while waiting on `BEGIN IMMEDIATE` roll back with zero rows.
+    pub(crate) fn upsert_tab_suggestion_checked(
+        &mut self,
+        scope: &ScopeKey,
+        expected_generation: i64,
+        sequence: i64,
+        cleaned_text: &str,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !still_valid() || Session::read(&tx, scope)?.generation != expected_generation {
+            return Ok(false);
+        }
+        let cursor_sequence: Option<i64> = tx
+            .query_row(
+                "SELECT sequence FROM sync_cursors WHERE scope_key=?",
+                [scope.canonical()?],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if cursor_sequence != Some(sequence) {
+            return Ok(false);
+        }
+        upsert_tab_suggestion_tx(&tx, scope, sequence, cleaned_text)?;
+        tx.commit()?;
+        Ok(true)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
