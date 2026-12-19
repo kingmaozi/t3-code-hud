@@ -5,12 +5,12 @@ import type { BubbleEscHelpers, BubbleViewModel } from "./bubble-render";
 import type { FillBlockReason } from "./tiptap-fill";
 import type { CompanionViewState } from "./companion-client";
 import {
-  humanizeAdvisorTrigger, narrowAdvisorSettings,
+  humanizeAdvisorTrigger, narrowAdvisorSettings, isRecord,
   type CompanionAdvisorAdvice, type CompanionAdvisorHint, type CompanionBrief,
   type CompanionDecisionKind, type CompanionFinal, type CompanionThreadState,
 } from "./types";
 import type { MascotMicroPill } from "./mascot-anchor";
-import { plainDraftText } from "./chat-history";
+import { extractProseOptions, plainDraftText } from "./chat-history";
 import { isBotSkillDisabled, QUICK_BOT_ACTIONS } from "./armory-menu";
 
 export function fillBlockLabel(reason: FillBlockReason, tr: (zh: string, en: string) => string): string {
@@ -58,7 +58,6 @@ export interface MicroPillSnapshot {
 export function deriveMicroPill(s: MicroPillSnapshot): MascotMicroPill | null {
   if ((s.autopilotSecs ?? 0) > 0) return { text: `⚡ ${s.autopilotSecs}s`, tone: "warn" };
   const dk = s.decisionKind ?? null;
-  if (s.verdict === "waiting_user" || dk === "ask_decision") return { text: "?", tone: "ask" };
   if (
     s.verdict === "missing_items" || s.verdict === "insufficient_evidence" ||
     dk === "fix_gap" || dk === "verify_risk" || dk === "correct_drift"
@@ -100,6 +99,10 @@ export function advisorGate(state: CompanionViewState, local: boolean, tr: (zh: 
   return { disabled: false, text: null };
 }
 
+export function compactModelLabel(id: string): string {
+  return id.replace(/^.*\//, "").replace(/^muse-/, "").replace(/\[(?:1m|200k)\]$/i, "");
+}
+
 export function optionsHtml(
   pairs: readonly (readonly [string, string])[] | undefined,
   current: string | undefined,
@@ -119,6 +122,7 @@ export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers)
     `<button type="button" class="t3-comp-topbar-tab${vm.memoryBookOpen ? " is-active" : ""}${vm.memoryAttention ? " is-attention" : ""}" data-bubble-action="view-steward">${esc(tr("记忆", "Memory"))}</button>` +
     `<button type="button" class="t3-comp-mode-capsule" data-bubble-action="strategy-mode-toggle"${modeDisabled}>${esc(modeLabel)}</button>` +
     `<span class="t3-comp-topbar-spacer"></span>` +
+    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="chat-clear" title="${esc(tr("新开一聊", "New chat"))}" aria-label="${esc(tr("新开一聊", "New chat"))}"${vm.busy ? " disabled" : ""}>↺</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="toggle-dock" aria-label="${esc(tr("浮窗/通栏切换", "Toggle floating/docked"))}">◫</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="open-settings" aria-label="${esc(tr("设置", "Settings"))}">⚙</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="close" aria-label="${esc(tr("关闭", "Close"))}">×</button>` +
@@ -234,4 +238,77 @@ export function observationsOf(input: {
     if (advice.nextSuggestion?.trim()) out.push(advice.nextSuggestion.trim());
   }
   return out.slice(0, 8);
+}
+
+export interface DiscussionCard {
+  readonly verdict: "waiting_user" | "ask_decision" | "discussion";
+  readonly boundary: string;
+  readonly question: string;
+  readonly options: readonly { id: string; label: string; recommended: boolean }[];
+}
+
+const clean = (value: unknown): string => typeof value === "string" ? value.trim() : "";
+
+export function narrowDiscussionCard(final: unknown, tr: BubbleEscHelpers["tr"] = zh => zh): DiscussionCard | null {
+  if (!isRecord(final)) return null;
+  const raw = isRecord(final["discussion"]) ? final["discussion"] : null;
+  if (!raw && final["verdict"] !== "waiting_user" && final["decision_kind"] !== "ask_decision") return null;
+  const text = clean(final["text"]);
+  const question = clean(raw?.["question"]) || text || tr("接下来要怎么做？", "How should we proceed?");
+  const boundary = clean(raw?.["boundary"]) || tr("AI 在等你回答。先讨论需要你决定的范围，是否采用由你确认。", "The AI is waiting for your answer. You decide what to adopt.");
+  const choices: { label: string; recommended: boolean }[] = [];
+  const add = (label: string, recommended = false): void => {
+    if (label && choices.length < 3 && !choices.some(c => c.label === label)) choices.push({ label, recommended });
+  };
+  if (Array.isArray(raw?.["options"])) {
+    for (const item of raw["options"]) {
+      if (isRecord(item)) add(clean(item["label"]) || clean(item["text"]), item["recommended"] === true);
+      else add(clean(item));
+      if (choices.length === 3) break;
+    }
+  }
+  if (choices.length < 3) for (const option of extractProseOptions(text)) add(option.detail, option.recommended);
+  add(tr("先确认最小可行方案和验收标准", "Clarify the smallest viable plan and acceptance criteria"));
+  add(tr("比较两种做法的风险和代价", "Compare risks and costs of the alternatives"));
+  add(tr("先列出缺失的信息，再做决定", "List what is missing before deciding"));
+  const picked = Math.max(0, choices.findIndex(c => c.recommended));
+  const verdict = final["verdict"] === "waiting_user" ? "waiting_user" : final["decision_kind"] === "ask_decision" ? "ask_decision" : "discussion";
+  return { verdict, boundary, question, options: choices.map(({ label }, i) => ({ id: String(i + 1), label, recommended: i === picked })) };
+}
+
+export function renderDiscussionCardHtml(card: DiscussionCard, selectedId: string, esc: BubbleEscHelpers["esc"], tr: BubbleEscHelpers["tr"]): string {
+  const options = card.options.map(o => {
+    const badge = o.recommended ? `<span class="t3-comp-opt-badge">${esc(tr("推荐", "Recommended"))}</span>` : "";
+    return `<div class="t3-comp-opt-item"><button type="button" class="t3-comp-discussion-choice" role="radio" aria-checked="${esc(String(o.id === selectedId))}" data-bubble-action="discussion-select" data-discussion-id="${esc(o.id)}">${esc(o.label)}</button>${badge}</div>`;
+  }).join("");
+  return `<section class="t3-comp-discussion"><strong>${esc(tr("需先和你对齐（仅发给小人探讨，不发主会话）", "Decide together in private chat only"))}</strong>` +
+    `<p>${esc(card.boundary)}</p><b>${esc(card.question)}</b><div class="t3-comp-opt-cards" role="radiogroup" aria-label="${esc(card.question)}">${options}</div>` +
+    `<div class="t3-comp-bubble-actions"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="discussion-later">${esc(tr("稍后再说", "Later"))}</button>` +
+    `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="discussion-submit">${esc(tr("提交给小人探讨", "Discuss privately"))}</button></div></section>`;
+}
+
+export function discussionForSnapshot(state: CompanionViewState, tr: BubbleEscHelpers["tr"]): DiscussionCard | null {
+  const ts = state.threadState;
+  if (!ts?.sync || ts.sync.state === "running" || ts.grill?.step === "question" || ts.grill?.step === "reframe") return null;
+  const card = narrowDiscussionCard(ts.askFinal, tr);
+  if (card || ts.sync.state !== "waiting_user") return card;
+  const last = state.chatTurns.at(-1);
+  return narrowDiscussionCard({ verdict: "waiting_user", text: last?.role === "assistant" &&
+    (last.verdict === "waiting_user" || last.decisionKind === "ask_decision") ? last.text : "" }, tr);
+}
+
+export function clearStewardRuleInput(target: HTMLElement): void {
+  try {
+    if (target.dataset) delete target.dataset["stewardRuleText"];
+    const input = target.getAttribute?.("data-steward-rule-input") === "true" ? target as HTMLInputElement :
+      target.closest?.(".t3-comp-memory-book, .t3-comp-bubble-dynamic, .t3-comp-bubble")?.querySelector<HTMLInputElement>('[data-steward-rule-input="true"]');
+    if (input) input.value = "";
+  } catch { /* the editor may have been detached during a refresh */ }
+}
+
+export function modelCapsule(state: CompanionViewState) {
+  const modelValue = state.sessionMeta?.modelOverride?.modelId ?? state.settings?.modelId ?? "";
+  const modelOptions = state.models.map(({ modelId }) => [modelId, compactModelLabel(modelId)] as const);
+  if (modelValue && !modelOptions.some(([v]) => v === modelValue)) modelOptions.unshift([modelValue, compactModelLabel(modelValue)]);
+  return { modelValue, modelOptions };
 }

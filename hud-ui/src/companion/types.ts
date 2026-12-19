@@ -1,11 +1,10 @@
-// Strongly-typed contract for the 18 companion:* gateway RPCs (API.md M2).
 // External responses are narrowed at runtime; nothing here trusts payloads.
 import { botSkillIdOf } from "./armory-menu";
-import { COMPANION_V3_ACTIONS, narrowCtoMode, type CompanionCtoMode } from "./protocol-v3";
+import { COMPANION_V3_ACTIONS, narrowCtoMode, narrowThreadState as narrowThreadV3, type CompanionThreadStateV3, type CompanionFinalV3, type CompanionCtoMode } from "./protocol-v3";
 export {
   CLAIM_KINDS, CLAIM_POLARITIES, CLAIM_ACTORS, CLAIM_STATUSES, SYMPTOM_KINDS, COMPANION_ARMORY_INTENTS,
   isClaimKind, isClaimPolarity, isClaimActor, isClaimStatus,
-  narrowFinalV3, narrowFinalV3 as narrowFinal, narrowStatus, narrowThreadState,
+  narrowFinalV3, narrowFinalV3 as narrowFinal, narrowStatus,
   narrowWorkspaceSummary, narrowClaim, narrowClaims, narrowMessage, narrowMessages,
   narrowModelOverride, narrowStrategyCard, narrowSessionMeta,
   narrowDecisionKind, narrowCtoMode, narrowAdvisorHint,
@@ -14,8 +13,8 @@ export {
   isProtocolV3, buildAnalyzeExtra, COMPANION_V3_ACTIONS,
 } from "./protocol-v3";
 export type {
-  CompanionVerdictV3, CompanionFinal, CompanionFinalV3, CompanionStatus, CompanionStatusV3,
-  CompanionThreadState, CompanionThreadStateV3, CompanionClaimKind, CompanionPolarity,
+  CompanionVerdictV3, CompanionFinalV3, CompanionStatus, CompanionStatusV3,
+  CompanionThreadStateV3, CompanionClaimKind, CompanionPolarity,
   CompanionActor, CompanionClaimStatus, CompanionClaim, CompanionMessage, CompanionSyncReport,
   CompanionWorkspaceSummary, CompanionStrategyCard, CompanionStrategyItem, CompanionSessionMeta,
   CompanionModelOverride, CompanionExecutionIntent, CompanionV3Action, CompanionRouteLike,
@@ -28,6 +27,14 @@ export type {
 } from "./protocol-v3";
 
 export type CompanionBackend = "muse-code" | "codex" | "claude-code";
+export type CompanionFinal = CompanionFinalV3 & { readonly discussionSequence?: number };
+export type CompanionThreadState = CompanionThreadStateV3 & { readonly askFinal?: unknown };
+export function narrowThreadState(value: unknown): CompanionThreadState | null {
+  const ts = narrowThreadV3(value);
+  if (!ts || !isRecord(value)) return ts;
+  const askFinal = value["lastFinal"] ?? value["final"] ?? (value["discussion"] ? { discussion: value["discussion"] } : null);
+  return isRecord(askFinal) && (isRecord(askFinal["discussion"]) || askFinal["verdict"] === "waiting_user" || askFinal["decision_kind"] === "ask_decision") ? { ...ts, askFinal } : ts;
+}
 export type CompanionSkin = "muse-3d" | "claude-pixel";
 export type CompanionEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type CompanionVerdict = "complete" | "missing_items" | "insufficient_evidence" | "waiting_user";
@@ -53,7 +60,7 @@ export const COMPANION_ACTIONS = [
   "companion:redaction:test", "companion:probe", "companion:thread:state", "companion:thread:reportRemoteProjection",
   "companion:analyze", "companion:rewrite", "companion:cancel", "companion:ledger:list", "companion:ledger:confirm",
   "companion:ledger:forget", "companion:evidence:read", "companion:redaction:stats",
-  "companion:supervise:start", "companion:supervise:stop", "companion:tab:predict", ...HANDOFF_ACTIONS, ...COMPANION_V3_ACTIONS,
+  "companion:supervise:start", "companion:supervise:stop", ...HANDOFF_ACTIONS, ...COMPANION_V3_ACTIONS,
 ] as const;
 export type CompanionAction = (typeof COMPANION_ACTIONS)[number];
 
@@ -94,7 +101,7 @@ export interface CompanionSettings {
   readonly blockApiKeyFallback: boolean; readonly enforceContributorOff: boolean; readonly timeoutSecs: number;
   readonly skin: CompanionSkin; readonly livelyMotion: boolean; readonly mutedThreads: readonly string[];
   readonly redaction: CompanionRedactionSettings;
-  readonly supervision: { readonly l2AutoSendExperimental: boolean; readonly maxRounds: number };
+  readonly supervision: { readonly autoPopupOnAsk: boolean; readonly l2AutoSendExperimental: boolean; readonly maxRounds: number };
   readonly advisor: CompanionAdvisorSettings;
   readonly botSkills: CompanionBotSkillsSettings;
 }
@@ -104,7 +111,7 @@ export const DEFAULT_COMPANION_SETTINGS: CompanionSettings = {
   blockApiKeyFallback: true, enforceContributorOff: true, timeoutSecs: 60,
   skin: "muse-3d", livelyMotion: true, mutedThreads: [],
   redaction: { secrets: true, personal: true, kinds: {}, customWords: [], customRules: [], allowWords: [], blockKinds: [] },
-  supervision: { l2AutoSendExperimental: false, maxRounds: 5 }, advisor: DEFAULT_ADVISOR_SETTINGS,
+  supervision: { autoPopupOnAsk: true, l2AutoSendExperimental: false, maxRounds: 5 }, advisor: DEFAULT_ADVISOR_SETTINGS,
   botSkills: { enabled: true, disabled: [] },
 };
 
@@ -261,7 +268,6 @@ export function narrowCustomRule(v: unknown): CompanionCustomRule | null {
   return null;
 }
 
-/** Merge a (possibly partial) gateway settings object over defaults. */
 export function narrowBotSkillsSettings(value: unknown): CompanionBotSkillsSettings {
   const r = isRecord(value) ? value : {}, d = DEFAULT_COMPANION_SETTINGS.botSkills;
   const disabled = narrowStringArray(r["disabled"]).map(botSkillIdOf).filter(Boolean);
@@ -303,8 +309,8 @@ export function narrowSettings(value: unknown): CompanionSettings {
       blockKinds: narrowStringArray(red["blockKinds"]),
     },
     supervision: {
+      autoPopupOnAsk: boolOr(sup["autoPopupOnAsk"], true),
       l2AutoSendExperimental: boolOr(sup["l2AutoSendExperimental"], d.supervision.l2AutoSendExperimental),
-      // Rust validate() rejects max_rounds == 0; floor is 1.
       maxRounds: Math.max(1, Math.round(num(sup["maxRounds"]) || d.supervision.maxRounds)),
     }, advisor: narrowAdvisorSettings(value["advisor"]),
     botSkills: narrowBotSkillsSettings(value["botSkills"]),

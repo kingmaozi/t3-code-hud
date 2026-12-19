@@ -20,12 +20,14 @@ pub enum Backend {
 pub struct Supervision {
     pub l2_auto_send_experimental: bool,
     pub max_rounds: u8,
+    pub auto_popup_on_ask: bool,
 }
 impl Default for Supervision {
     fn default() -> Self {
         Self {
             l2_auto_send_experimental: false,
             max_rounds: 5,
+            auto_popup_on_ask: true,
         }
     }
 }

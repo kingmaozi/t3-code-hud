@@ -187,6 +187,14 @@ pub(crate) fn latest_run_order(db: &Connection) -> Result<Option<&'static str>> 
     .into_iter()
     .find_map(|(name, order)| cols.contains(name).then_some(order)))
 }
+pub(crate) fn message_event_filter(columns: &HashSet<String>) -> &'static str {
+    if columns.contains("event_type") {
+        "AND (event_type IS NULL OR event_type NOT IN ('thread.visit-recorded','provider-session.updated'))"
+    } else {
+        ""
+    }
+}
+
 pub(crate) fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
     Ok(db
         .prepare("SELECT name FROM pragma_table_info(?)")?
@@ -213,14 +221,10 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
     } else {
         "NULL"
     };
-    let visit_filter = if event_cols.contains("event_type") {
-        "AND event_type IS NOT 'thread.visit-recorded'"
-    } else {
-        ""
-    };
+    let event_filter = message_event_filter(&event_cols);
     let sql = format!(
         "SELECT sequence,{payload} FROM orchestration_events \
-         WHERE aggregate_kind='thread' AND stream_id=? AND sequence>? {visit_filter} \
+         WHERE aggregate_kind='thread' AND stream_id=? AND sequence>? {event_filter} \
          ORDER BY sequence"
     );
     let mut stmt = db.prepare(&sql)?;

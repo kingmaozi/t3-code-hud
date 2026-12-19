@@ -60,12 +60,26 @@ struct Candidate {
     seq: i64,
 }
 
-#[derive(Default)]
 pub struct Inspector {
+    started_at_unix_secs: i64,
     stamps: Option<(Stamp, Stamp)>,
     // Zero attempts means completed. Three means initial attempt plus both retries exhausted.
     history: VecDeque<(String, i64, u8)>,
     pending: VecDeque<Candidate>,
+}
+impl Default for Inspector {
+    fn default() -> Self {
+        Self {
+            started_at_unix_secs: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+                .unwrap_or_default(),
+            stamps: None,
+            history: VecDeque::new(),
+            pending: VecDeque::new(),
+        }
+    }
 }
 impl Inspector {
     fn attempts(&self, id: &str, seq: i64) -> Option<u8> {
@@ -108,73 +122,81 @@ impl Inspector {
             "SELECT thread_id,project_id,CASE WHEN json_type(payload_json,'$.worktreePath') = 'text' THEN json_extract(payload_json,'$.worktreePath') END
  FROM orchestration_v2_projection_threads
  WHERE deleted_at IS NULL AND archived_at IS NULL
- AND updated_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes')
+ AND updated_at >= strftime('%Y-%m-%dT%H:%M:%S.000Z',min(?1,unixepoch())-1800,'unixepoch')
  AND json_valid(payload_json)
  AND COALESCE(json_extract(payload_json,'$.lineage.relationshipToParent'),'') NOT IN ('subagent','sideChat')
- ORDER BY updated_at DESC LIMIT 12",
+ ORDER BY updated_at DESC LIMIT 64 OFFSET ?2",
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            if stop.load(Ordering::Acquire) {
+        let filter = sync::message_event_filter(&sync::columns(db, "orchestration_events")?);
+        let mut latest = db.prepare(&format!("SELECT COALESCE(MAX(sequence),0) FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=? {filter}"))?;
+        let mut offset = 0_i64;
+        loop {
+            let mut rows = stmt.query([self.started_at_unix_secs, offset])?;
+            let mut count = 0;
+            while let Some(row) = rows.next()? {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(out);
+                }
+                count += 1;
+                let id: String = row.get(0)?;
+                if muted.contains(&id) {
+                    continue;
+                }
+                let seq: i64 = latest.query_row([&id], |r| r.get(0))?;
+                if seq <= 0 || matches!(self.attempts(&id, seq), Some(0 | 3..)) {
+                    continue;
+                }
+                let done = db.query_row(
+                    "SELECT role='assistant' AND streaming=0 FROM orchestration_v2_projection_messages WHERE thread_id=? ORDER BY created_at DESC,message_id DESC LIMIT 1",
+                    [&id], |r| r.get::<_, Option<bool>>(0),
+                ).optional()?.flatten();
+                if done != Some(true)
+                    || matches!(
+                        sync::local_state(db, &id)?,
+                        TurnLifecycleState::Running | TurnLifecycleState::WaitingUser
+                    )
+                {
+                    continue;
+                }
+                let Some(pid) = row
+                    .get::<_, Option<String>>(1)?
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    continue;
+                };
+                let Some((project, workspace)) = lookup
+                    .query_row([pid], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
+                let Some(workspace) = workspace.filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let Some(root) = row
+                    .get::<_, Option<String>>(2)?
+                    .as_deref()
+                    .and_then(|raw| validate_direct_dir(raw, &home))
+                    .or_else(|| validate_direct_dir(&workspace, &home))
+                else {
+                    continue;
+                };
+                let Ok(identity) = ProjectBinding::bind(&root).and_then(|b| b.resolve_identity())
+                else {
+                    continue;
+                };
+                if let Ok(scope) =
+                    ScopeKey::new("local", &project, &identity.worktree().worktree_id, &id)
+                {
+                    out.push_back(Candidate { scope, root, seq });
+                }
+            }
+            if count < 64 {
                 break;
             }
-            let id: String = row.get(0)?;
-            if muted.contains(&id) {
-                continue;
-            }
-            let seq: i64 = db.query_row(
-                "SELECT COALESCE(MAX(sequence),0) FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=?",
-                [&id], |r| r.get(0),
-            )?;
-            if seq <= 0 || matches!(self.attempts(&id, seq), Some(0 | 3..)) {
-                continue;
-            }
-            let done = db.query_row(
-                "SELECT role='assistant' AND streaming=0 FROM orchestration_v2_projection_messages WHERE thread_id=? ORDER BY created_at DESC,message_id DESC LIMIT 1",
-                [&id], |r| r.get::<_, Option<bool>>(0),
-            ).optional()?.flatten();
-            if done != Some(true)
-                || matches!(
-                    sync::local_state(db, &id)?,
-                    TurnLifecycleState::Running | TurnLifecycleState::WaitingUser
-                )
-            {
-                continue;
-            }
-            let Some(pid) = row
-                .get::<_, Option<String>>(1)?
-                .filter(|s| !s.trim().is_empty())
-            else {
-                continue;
-            };
-            let Some((project, workspace)) = lookup
-                .query_row([pid], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                })
-                .optional()?
-            else {
-                continue;
-            };
-            let Some(workspace) = workspace.filter(|s| !s.trim().is_empty()) else {
-                continue;
-            };
-            let Some(root) = row
-                .get::<_, Option<String>>(2)?
-                .as_deref()
-                .and_then(|raw| validate_direct_dir(raw, &home))
-                .or_else(|| validate_direct_dir(&workspace, &home))
-            else {
-                continue;
-            };
-            let Ok(identity) = ProjectBinding::bind(&root).and_then(|b| b.resolve_identity())
-            else {
-                continue;
-            };
-            if let Ok(scope) =
-                ScopeKey::new("local", &project, &identity.worktree().worktree_id, &id)
-            {
-                out.push_back(Candidate { scope, root, seq });
-            }
+            offset += count;
         }
         Ok(out)
     }
@@ -199,7 +221,32 @@ pub fn run_once(service: &Service, w: &mut Inspector, stop: &AtomicBool) -> Resu
             return Ok(());
         };
         let muted = lock(&service.config)?.muted_threads.clone();
-        w.pending = w.scan(&db, &muted, stop)?;
+        let snapshot = db.unchecked_transaction()?;
+        let fresh = w.scan(&snapshot, &muted, stop)?;
+        snapshot.commit()?;
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Keep eligible queued threads in FIFO order even when newer work arrives.
+        let mut by_id: std::collections::HashMap<_, _> = fresh
+            .iter()
+            .map(|c| (c.scope.thread_id.as_str(), c))
+            .collect();
+        w.pending.retain_mut(|queued| {
+            let Some(latest) = by_id.remove(queued.scope.thread_id.as_str()) else {
+                return false;
+            };
+            queued.seq = latest.seq;
+            queued.scope.clone_from(&latest.scope);
+            queued.root.clone_from(&latest.root);
+            true
+        });
+        let new_ids: std::collections::HashSet<_> = by_id.into_keys().map(str::to_owned).collect();
+        w.pending.extend(
+            fresh
+                .into_iter()
+                .filter(|c| new_ids.contains(&c.scope.thread_id)),
+        );
         w.stamps = Some(stamps);
     }
     let mut budget = 2;

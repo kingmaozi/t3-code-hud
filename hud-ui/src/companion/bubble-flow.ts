@@ -4,7 +4,7 @@
 import { buildBubbleFromFinal, friendlyModelLabel, type BubbleController, type BubbleEscHelpers, type BubbleViewModel } from "./bubble";
 import { createMemoryBookController, renderMemoryBookHtml } from "./memory-book";
 import { createGrillController, narrowStrategyCandidate } from "./grill-cards";
-import { isLiveTarget, liveTargetSnapshot } from "./scope";
+import { createCancelBarrier, isLiveTarget, liveTargetSnapshot } from "./scope";
 import { createBubbleMemoryActions, packHandoffBrief } from "./companion-actions";
 import { executionTemplate } from "./l2-permit";
 import { safeFillComposer } from "./tiptap-fill";
@@ -13,7 +13,7 @@ import type { CompanionClient, LoadedScope } from "./companion-client";
 import type { GhostSuggestController } from "./ghost-suggest";
 import type { MascotMicroPill } from "./mascot-anchor";
 import type { AutopilotController } from "./autopilot";
-import { advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
+import { clearStewardRuleInput, modelCapsule, narrowDiscussionCard, discussionForSnapshot, renderDiscussionCardHtml, type DiscussionCard, advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
 import { appendFinalChatTurns, followupPromptFromTarget, historyFillTextFromTarget, optionPromptFromTarget, plainDraftText, renderChatHistoryHtml } from "./chat-history";
 import { armoryCommandForIntent, armoryFilterForDraft, botSkillPrompt, isBotSkillDisabled, parseArmoryCommand, renderArmoryMenu, renderArmoryNudge, skillIntentFromTarget } from "./armory-menu";
 
@@ -45,48 +45,31 @@ export interface BubbleFlow {
 export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   const { tr, client, ghost } = deps;
   const state = client.state;
+  const autoPopupSeen = new Set<string>();
+  let discussion: { card: DiscussionCard; selected: string; seq: number; generation: number } | null = null;
   let renderedScopeSig: string | null = null;
   let vm: BubbleViewModel | null = null, askDraft = "", lastGrillText = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
   let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, manualBusy = false, docked = false, armoryOpen = false, hasOpenedBubble = false;
   let opSeq = 0, autoSeq = 0, activeAutoId = 0, historyRenderSeq = 0, evidenceViewSeq = 0;
-  let cancelBarrier: Promise<"ok" | "timeout"> | null = null, stopCancel: (() => void) | null = null;
+  const barrier = createCancelBarrier(client);
   const isManualBusy = (): boolean => manualBusy; let memIsBusy: () => boolean = () => false;
   const isConfigBusy = (): boolean => client.isConfigSaving?.() === true || state.busyOp === "config";
   const isOpBusy = (allowSupervise = false): boolean => memIsBusy() || manualBusy || Boolean(loadingText)
     || (state.busyOp !== null && state.busyOp !== "config" && state.busyOp !== autoBusyOp && !(allowSupervise && state.busyOp === "supervise"));
   const isAnyBusy = (): boolean => isOpBusy() || isConfigBusy();
-  const clearCancel = (): void => { stopCancel?.(); stopCancel = null; cancelBarrier = null; };
-  const startCancel = (): void => {
-    clearCancel();
-    client.bumpCancelGeneration();
-    const pending = new Promise<"ok" | "timeout">((resolve, reject) => {
-      const timer = setTimeout(() => resolve("timeout"), 4000);
-      (timer as { unref?: () => void }).unref?.();
-      stopCancel = () => { clearTimeout(timer); resolve("timeout"); };
-      void client.callRpc("companion:cancel", {}, { op: "cancel" }).then(() => resolve("ok"), reject);
-    });
-    cancelBarrier = pending;
-    const release = () => { if (cancelBarrier === pending) clearCancel(); };
-    void pending.then(release, release);
-  };
   const preemptAuto = async (alive: () => boolean, onlyAnalyze = false): Promise<boolean> => {
-    if (onlyAnalyze ? autoBusyOp === "analyze" : autoBusyOp !== null) { if (onlyAnalyze && state.busyOp === "analyze") { state.busyOp = null; deps.syncMascot(); } autoBusyOp = null; activeAutoId = 0; startCancel(); }
-    if (cancelBarrier !== null) {
-      const pending = cancelBarrier, outcome = await pending;
-      if (cancelBarrier === pending) clearCancel();
-      if (outcome === "timeout") {
-        if (alive()) { errorText = plainErrorText("DEADLINE_EXCEEDED", tr); showCurrent(); }
-        return false;
-      }
+    if (onlyAnalyze ? autoBusyOp === "analyze" : autoBusyOp !== null) { if (onlyAnalyze && state.busyOp === "analyze") { state.busyOp = null; deps.syncMascot(); } autoBusyOp = null; activeAutoId = 0; barrier.start(); }
+    if (await barrier.wait() === "timeout") {
+      if (alive()) { errorText = plainErrorText("DEADLINE_EXCEEDED", tr); showCurrent(); }
+      return false;
     }
     return alive();
   };
   const makeAlive = (atEpoch: number, myOp: number, myAutoId = 0): (() => boolean) => () => atEpoch === client.epoch() && !deps.isDisposed() && myOp === opSeq && (myAutoId === 0 || activeAutoId === myAutoId);
   const routeLabel = (): string => friendlyModelLabel(state.settings?.modelId ?? "");
   const isLocal = (): boolean => { const b = client.scopeNow(); return b.ok && !b.remote; };
-  const isAutopilotEffective = (): boolean =>
-    deps.isAutopilotEffective ? deps.isAutopilotEffective() : (state.settings?.supervision.l2AutoSendExperimental === true && !deps.autopilot?.isHardStopped());
+  const isAutopilotEffective = (): boolean => deps.isAutopilotEffective ? deps.isAutopilotEffective() : (state.settings?.supervision.l2AutoSendExperimental === true && !deps.autopilot?.isHardStopped());
   const liveView = (): boolean => {
     const loaded = client.loadedScope();
     if (loaded && renderedScopeSig === loaded.sig && isLiveTarget(client, loaded)) return true;
@@ -99,13 +82,11 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const ap = deps.autopilot?.getState() ?? null;
     const apActive = Boolean(ap && ap.active && ap.remainingSecs > 0), apDraft = apActive && ap?.draft ? ap.draft : null;
     const gate = advisorGate(state, isLocal(), tr);
-    const modelOptions = state.models.map((m) => [m.modelId, `${m.modelId} · ${m.effort}${m.default ? " ★" : ""}`] as readonly [string, string]);
-    const modelValue = state.sessionMeta?.modelOverride?.modelId ?? s?.modelId ?? "";
-    if (modelValue && !modelOptions.some(([v]) => v === modelValue)) modelOptions.unshift([modelValue, modelValue]);
     const lastChat = state.chatTurns[state.chatTurns.length - 1];
     const histTurns = vm.body && !vm.bodyInTurns && lastChat?.role === "assistant" && lastChat.text === vm.body ? state.chatTurns.slice(0, -1) : state.chatTurns;
     return {
       ...vm, ...(apDraft ? { draftPrompt: apDraft, isHandoff: false } : {}),
+      discussionHtml: discussion ? renderDiscussionCardHtml(discussion.card, discussion.selected, deps.esc, tr) : undefined,
       turns: state.chatTurns.length ? histTurns.map((t) => ({ role: t.role, text: t.text })) : [],
       chatHistoryHtml: memoryBookOpen ? undefined : (renderChatHistoryHtml(histTurns, { busy: isAnyBusy(), gen: ++historyRenderSeq, tr, esc: deps.esc }) || undefined),
       grillHtml: memoryBookOpen ? undefined : (grillController.render(state.threadState?.grill ?? state.sessionMeta?.grill ?? null, isAnyBusy()) || undefined),
@@ -117,7 +98,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       autopilotSecs: apActive ? ap!.remainingSecs : 0, autopilotRound: ap?.round ?? 0, autopilotMaxRounds: ap?.maxRounds ?? s?.supervision.maxRounds ?? 5,
       rounds: state.threadState?.rounds ?? 0, maxRounds: s?.supervision.maxRounds ?? 5, showDraftPreview: Boolean(apDraft) || vm.showDraftPreview || apActive, statusText: vm.statusText ?? ap?.pausedReason ?? null,
       advisorDisabled: gate.disabled, advisorDisabledText: gate.text,
-      modelOptions, modelValue, botSkills: s?.botSkills,
+      ...modelCapsule(state), botSkills: s?.botSkills,
       advice: adviceVisible ? state.lastAdvice : null, memoryBookOpen,
       memoryBookHtml: memoryBookOpen ? renderMemoryBookHtml({ strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined,
       advisorBusy: state.busyOp === "advisor", ctoMode: state.threadState?.ctoMode ?? state.brief?.ctoMode ?? "milestone", remoteMode: !isLocal(), docked,
@@ -138,7 +119,27 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       autopilotSecs: ap?.active ? ap.remainingSecs : 0, autopilotEnabled: isAutopilotEffective(),
     }));
   };
-  const repaint = (): void => { if (deps.bubble()?.isVisible()) showCurrent(); syncMicroPill(); };
+  const enterChat = (explicit = false): void => { if (discussion || explicit) memoryBookOpen = false; discussion = null; };
+  const openDiscussion = (card: DiscussionCard | null, explicit = false): void => {
+    const ts = state.threadState, target = client.loadedScope(), b = deps.bubble();
+    if (!card || !ts?.sync || !target || !b || !isLiveTarget(client, target) || deps.isDisposed()) return;
+    const seq = ts.sync.sequence, key = `${target.sig}:${seq}:${card.verdict}`;
+    if (!explicit && (!state.settings || state.settings.supervision.autoPopupOnAsk === false || ts.muted || b.isVisible()
+      || autoPopupSeen.has(key) || (typeof document !== "undefined" && document.hidden))) return;
+    for (const verdict of ["waiting_user", "ask_decision", "discussion"]) autoPopupSeen.add(`${target.sig}:${seq}:${verdict}`);
+    ghost?.clear();
+    discussion = { card, selected: card.options.find(o => o.recommended)?.id ?? "1", seq, generation: ts.generation };
+    memoryBookOpen = adviceVisible = armoryOpen = false;
+    vm = baseVm(tr("需先和你对齐", "Private discussion"), "ask");
+    deps.autopilot?.cancel(); showCurrent();
+  };
+  const repaint = (): void => {
+    const ts = state.threadState;
+    if (discussion && (discussion.seq !== ts?.sync?.sequence || discussion.generation !== ts.generation)) discussion = null;
+    if (deps.bubble()?.isVisible()) showCurrent();
+    else if (!state.busyOp) openDiscussion(discussionForSnapshot(state, tr));
+    syncMicroPill();
+  };
   const baseVm = (title: string, tone: BubbleViewModel["tone"]): BubbleViewModel => ({
     tone, title, body: "", routeLabel: routeLabel(), draftPrompt: null, refs: [], primaryLabel: "",
     secondaryLabel: tr("先不管，这样就行", "Leave it — this is fine"), statusText: null, evidenceText: null, showDraftPreview: false,
@@ -192,17 +193,21 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       draftPrompt: textToFill, statusText: status, showDraftPreview: true, isHandoff: opts?.handoff === true };
     showCurrent();
   };
-
-  const applyFinal = (final: CompanionFinal, res: Record<string, unknown>, mode: string, automatic: boolean, askText?: string, sourceSequence?: number, authGeneration?: number): void => {
-    state.lastFinal = final;
+  const applyFinal = (final: CompanionFinal, res: Record<string, unknown>, mode: string, automatic: boolean, askText?: string, sourceSequence?: number, authGeneration?: number, intent?: string): void => {
     const analysisRec = isRecord(res["analysis"]) ? res["analysis"] : res;
+    const translating = automatic && mode === "translate_question";
+    if (translating && sourceSequence !== state.threadState?.sync?.sequence) return;
+    const card = intent === "grill" ? null : narrowDiscussionCard(translating ? { ...analysisRec, verdict: "waiting_user" } : analysisRec, tr);
+    if (!automatic || !card) discussion = null;
+    state.lastFinal = card ? { ...final, discussionSequence: sourceSequence ?? state.threadState?.sync?.sequence,
+      decision_kind: "ask_decision", primary_action: null, suggested_reply: null, execution_intent: null } : final;
     grillController.setCandidate(automatic ? null : narrowStrategyCandidate(analysisRec["strategy_candidate"]));
     if (typeof res["revision"] === "number") state.ledgerRevision = Math.max(state.ledgerRevision, res["revision"] as number);
     adviceVisible = false;
     const dk = final.decision_kind ?? null, suggestedRaw = typeof final.suggested_reply === "string" ? final.suggested_reply : null;
     const suggested = suggestedRaw ? (plainDraftText(suggestedRaw) || null) : null;
     const legacyRaw = final.primary_action?.draft_prompt ?? null, legacyDraft = legacyRaw ? (plainDraftText(legacyRaw) || null) : null;
-    const manualDraft = suggested ?? legacyDraft, executionIntent = final.execution_intent ?? null;
+    const manualDraft = card ? null : suggested ?? legacyDraft, executionIntent = final.execution_intent ?? null;
     const executionText = executionTemplate(executionIntent);
     if (!automatic && final.text.trim()) {
       state.chatTurns = appendFinalChatTurns(state.chatTurns, askText, { role: "assistant", text: final.text, draftPrompt: mode === "translate_question" ? null : manualDraft, verdict: final.verdict, decisionKind: dk, refs: final.refs.slice(0, 4), createdAtMs: Date.now() });
@@ -216,7 +221,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (ghost?.showLive) ghost.showLive(manualDraft, client, isAutopilotEffective, { automatic });
       else ghost?.show(manualDraft, { sequence: automatic ? state.threadState?.sync?.sequence : undefined });
     } else { ghost?.clear(); }
-    if ((automatic && isCompleteStop) || milestone) {
+    if (card) { deps.autopilot?.cancel(); openDiscussion(card, !automatic || Boolean(discussion && bubbleVisible)); }
+    else if ((automatic && isCompleteStop) || milestone) {
       if (!bubbleVisible) vm = null;
       if (isCompleteStop && l2Before) {
         const reason = tr("用户需求已全部完成，托管自动结束。", "Requirements complete — autopilot finished.");
@@ -233,7 +239,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (!built) { if (!bubbleVisible) vm = null; } else { vm = built; showCurrent(); }
     }
     const effective = isAutopilotEffective();
-    if (automatic && effective && deps.autopilot && mode !== "ask") {
+    if (!card && automatic && effective && deps.autopilot && mode !== "ask") {
       const brakeWaiting = mode === "translate_question" || state.threadState?.sync?.state === "waiting_user";
       const builtScope = client.scopeNow();
       deps.autopilot.evaluateAndSchedule({
@@ -246,7 +252,6 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     }
     deps.syncMascot(); deps.renderPanes();
   };
-
   const finishBusy = (atEpoch: number, myOp: number, myAutoId = 0, myAutoKind?: "analyze" | "advisor"): void => {
     if (atEpoch !== client.epoch() || deps.isDisposed()) return;
     if (myAutoId > 0) {
@@ -259,26 +264,15 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     deps.syncMascot(); deps.renderPanes(); syncMicroPill();
   };
   const failBubble = (e: unknown): void => { errorText = plainErrorText(companionErrorCode(e), tr); deps.fail(e); if (deps.bubble()?.isVisible() || vm) showCurrent(); };
-  const memoryActions = createBubbleMemoryActions({ tr, client, isDisposed: deps.isDisposed, isConfigBusy, isBusy: isAnyBusy, preemptAutoAnalyze: (alive) => preemptAuto(alive, true), toast: deps.toast, fail: failBubble, repaint, getRenderedScopeSig: () => renderedScopeSig, onChatClearConfirmed: () => { deps.autopilot?.cancel(); syncMicroPill(); }, onChatCleared: () => { deps.ghost?.clear(); opSeq += 1; historyRenderSeq += 1; evidenceViewSeq += 1; adviceVisible = false; errorText = null; vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); } });
+  const memoryActions = createBubbleMemoryActions({ tr, client, isDisposed: deps.isDisposed, isConfigBusy, isBusy: isAnyBusy, preemptAutoAnalyze: (alive) => preemptAuto(alive, true), toast: deps.toast, fail: failBubble, repaint, getRenderedScopeSig: () => renderedScopeSig, onChatClearConfirmed: () => { deps.autopilot?.cancel(); syncMicroPill(); }, onChatCleared: () => { discussion = null; deps.ghost?.clear(); opSeq += 1; historyRenderSeq += 1; evidenceViewSeq += 1; adviceVisible = false; errorText = null; vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); } });
   memIsBusy = () => memoryActions.isBusy();
   const grillController = createGrillController({ client, tr, esc: deps.esc, toast: deps.toast, fail: failBubble, repaint, fillDraft: (draft, opts) => fillDraft(draft, opts), runGrillAnalyze: (text?: string) => { deps.autopilot?.cancel(); void runAnalyzeUnified("ask", { automatic: false, text: text || lastGrillText || "/grill", source: "bubble", intent: "grill" }); } });
   const memoryBookController = createMemoryBookController({ client, tr, esc: deps.esc, toast: deps.toast, fail: failBubble, repaint, fillDraft: (draft, opts) => fillDraft(draft, opts), addRule: (text, kind) => memoryActions.addRule(text, kind), dismissRule: (id) => memoryActions.dismissRule(id), onRuleAdded: (submitted, target) => { if (ruleDraft.trim() === submitted) { ruleDraft = ""; clearStewardRuleInput(target); repaint(); } }, getRenderedScopeSig: () => renderedScopeSig });
-  const stewardRuleInputOf = (target?: HTMLElement): HTMLInputElement | null => {
-    if (target?.getAttribute?.("data-steward-rule-input") === "true") return target as HTMLInputElement;
-    return (target?.closest?.(".t3-comp-memory-book, .t3-comp-bubble-dynamic, .t3-comp-bubble")?.querySelector?.('[data-steward-rule-input="true"]') as HTMLInputElement | null) ?? null;
-  };
-  const clearStewardRuleInput = (target?: HTMLElement): void => {
-    try {
-      if (target?.dataset && "stewardRuleText" in target.dataset) delete target.dataset["stewardRuleText"];
-      const inp = stewardRuleInputOf(target);
-      if (inp) inp.value = "";
-    } catch {}
-  };
   const runAnalyzeUnified: BubbleFlow["runAnalyzeUnified"] = async (mode, opts) => {
     if (isConfigBusy()) return;
     if (isManualBusy()) return;
     const automatic = opts?.automatic === true, atEpoch = client.epoch(), myOp = automatic ? opSeq : ++opSeq, myAutoId = automatic ? ++autoSeq : 0;
-    if (automatic) { activeAutoId = myAutoId; autoBusyOp = "analyze"; } else manualBusy = true;
+    if (automatic) { activeAutoId = myAutoId; autoBusyOp = "analyze"; } else { enterChat(); manualBusy = true; }
     const alive = makeAlive(atEpoch, myOp, myAutoId), fromBubble = opts?.source === "bubble";
     state.busyOp = mode === "ask" ? "ask" : "analyze"; errorText = null;
     loadingText = automatic ? null
@@ -302,18 +296,18 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (!alive() || !isLiveTarget(client, target)) return;
       const final = narrowFinal(res["analysis"] ?? res);
       if (!final) { errorText = plainErrorText("COMPANION_UNAVAILABLE", tr); showCurrent(); return; }
-      applyFinal(final, res, mode, automatic, opts?.text, source?.sync?.sequence, source?.authGeneration);
+      const reply = opts?.source === "discussion" ? { ...final, primary_action: null, suggested_reply: null, execution_intent: null } : final;
+      applyFinal(reply, res, mode, automatic, opts?.text, source?.sync?.sequence, source?.authGeneration, opts?.intent);
     } catch (e) {
       if (alive() && !(automatic && companionErrorCode(e) === "CANCELLED")) failBubble(e);
     } finally { finishBusy(atEpoch, myOp, myAutoId, "analyze"); }
   };
-
   const runRewriteBubble = async (text: string): Promise<void> => {
     if (isConfigBusy()) return;
     if (isManualBusy()) return;
     if (!text.trim()) { deps.toast(tr("先写一句大白话，我再帮你说清楚。", "Write a plain sentence first.")); return; }
     const atEpoch = client.epoch(), myOp = ++opSeq, alive = makeAlive(atEpoch, myOp);
-    manualBusy = true; state.busyOp = "rewrite"; loadingText = tr("正在帮你说清楚…", "Rewriting clearly…"); errorText = null;
+    enterChat(); manualBusy = true; state.busyOp = "rewrite"; loadingText = tr("正在帮你说清楚…", "Rewriting clearly…"); errorText = null;
     if (deps.bubble()?.isVisible()) showCurrent(); deps.syncMascot(); syncMicroPill();
     try {
       if (!(await preemptAuto(alive))) return;
@@ -327,11 +321,11 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       applyFinal(final, res, "rewrite", false, text);
     } catch (e) { if (alive()) failBubble(e); } finally { finishBusy(atEpoch, myOp); }
   };
-
   const runAdvisor: BubbleFlow["runAdvisor"] = async (opts) => {
     if (isConfigBusy()) return;
     if (isManualBusy()) return;
     const auto = opts.automatic === true;
+    if (!auto) enterChat();
     if (!isLocal()) {
       if (!auto) { errorText = tr("外援仅本机可用，远端会话不能调用本机外援。", "Advisor is local-only."); if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); }
       return;
@@ -372,10 +366,10 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       }
     } catch (e) { if (alive() && !auto) failBubble(e); } finally { finishBusy(atEpoch, myOp, myAutoId, "advisor"); }
   };
-
   const runBriefHandoff = async (): Promise<void> => {
     if (isConfigBusy()) return;
     if (isManualBusy()) return;
+    enterChat();
     if (!isLocal()) { errorText = tr("交接单仅本机项目可用，远端会话请继续用当前对话。", "Handoff brief is local-only."); if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); return; }
     const atEpoch = client.epoch(), myOp = ++opSeq, alive = makeAlive(atEpoch, myOp);
     manualBusy = true; state.busyOp = "brief"; loadingText = tr("正在整理交接单…", "Preparing handoff brief…"); errorText = null;
@@ -390,38 +384,35 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       } else if (alive()) { errorText = tr("交接单暂时是空的，请先在记忆本里添加几条项目约定再试。", "Handoff brief is still empty — add a few project rules first."); showCurrent(); }
     } catch (e) { if (alive()) failBubble(e); } finally { finishBusy(atEpoch, myOp); }
   };
-  const runAsk = (text: string, clearInput = true): void => {
+  const runAsk = (text: string, clearInput = true, privateAsk = false): void => {
     deps.autopilot?.cancel();
     if (isAnyBusy()) return;
     const trimmed = text.trim();
     if (!trimmed) { deps.toast(tr("先写一句，我再帮你看。", "Type something first.")); return; }
-    const intent = parseArmoryCommand(trimmed)?.intent ?? (trimmed.startsWith("/btw") ? "btw" : undefined);
+    const intent = privateAsk ? undefined : parseArmoryCommand(trimmed)?.intent ?? (trimmed.startsWith("/btw") ? "btw" : undefined);
     if (intent?.startsWith("bot:") && isBotSkillDisabled(state.settings?.botSkills, intent)) { deps.toast(tr("该技能已关闭，可在设置中开启。", "This skill is off. Enable it in settings.")); return; }
     if (intent === "grill") lastGrillText = trimmed;
     armoryOpen = false; if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); }
-    const useAsk = intent !== undefined || state.threadState?.grill?.step === "reframe" || state.threadState?.grill?.step === "question";
-    void runAnalyzeUnified(useAsk ? "ask" : "director", { automatic: false, text: trimmed, source: "bubble", ...(intent ? { intent } : {}) });
+    const useAsk = privateAsk || intent !== undefined || state.threadState?.grill?.step === "reframe" || state.threadState?.grill?.step === "question";
+    void runAnalyzeUnified(useAsk ? "ask" : "director", { automatic: false, text: trimmed, source: privateAsk ? "discussion" : "bubble", ...(intent ? { intent } : {}) });
   };
   const startAutopilot = (): void => {
     if (!isLocal()) { errorText = tr("自动托管仅支持本机项目会话，远端会话请使用非托管预测。", "Autopilot is local-only; use Assist · Predict for remote sessions."); if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); return; }
     errorText = null;
     void deps.setAutopilot(true).then(repaint);
   };
-  const stopAutopilot = (): void => {
-    void deps.setAutopilot(false);
-  };
-  const flow: BubbleFlow = {
+  return {
     toggle, showMenuBubble, repaint,
     reset(): void {
-      renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
-      opSeq += 1; historyRenderSeq += 1; evidenceViewSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; clearCancel(); vm = null; askDraft = ""; lastGrillText = "";
+      discussion = null; renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
+      opSeq += 1; historyRenderSeq += 1; evidenceViewSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; barrier.clear(); vm = null; askDraft = ""; lastGrillText = "";
       loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; docked = false; armoryOpen = false; hasOpenedBubble = false; ruleDraft = "";
       grillController.reset(); memoryBookController.reset(); deps.bubble()?.clearInput(); deps.bubble()?.hide();
     },
     syncMicroPill,
     setAskDraft(value: string): void { askDraft = value; const prev = armoryOpen; armoryOpen = armoryFilterForDraft(value).open; if (armoryOpen !== prev || armoryOpen) repaint(); }, setRuleDraft(value: string): void { ruleDraft = value; },
     submitBubbleInput(target: HTMLElement): void { const v = (target as HTMLInputElement).value; runAsk(typeof v === "string" && v ? v : askDraft); },
-    handlePrimary(): Promise<void> { if (!liveView()) return Promise.resolve(); deps.autopilot?.cancel(); const fromVm = vm?.draftPrompt; const draft = fromVm ?? state.lastFinal?.suggested_reply ?? state.lastFinal?.primary_action?.draft_prompt ?? state.lastAdvice?.draftPrompt ?? null; return draft ? fillDraft(draft, fromVm && vm?.isHandoff ? { handoff: true, title: vm.title, primaryLabel: vm.primaryLabel } : undefined) : Promise.resolve(); },
+    handlePrimary(): Promise<void> { if (discussion || !liveView()) return Promise.resolve(); deps.autopilot?.cancel(); const fromVm = vm?.draftPrompt; const draft = fromVm ?? state.lastFinal?.suggested_reply ?? state.lastFinal?.primary_action?.draft_prompt ?? state.lastAdvice?.draftPrompt ?? null; return draft ? fillDraft(draft, fromVm && vm?.isHandoff ? { handoff: true, title: vm.title, primaryLabel: vm.primaryLabel } : undefined) : Promise.resolve(); },
     setEvidenceText(text: string | null): void { if (!vm) return; vm = { ...vm, evidenceText: text }; if (deps.bubble()?.isVisible()) showCurrent(); }, evidenceViewToken(): number { return evidenceViewSeq; },
     fillDraft, runAnalyzeUnified, runRewriteBubble, runAdvisor, runBriefHandoff,
     handleAction(action: string, target: HTMLElement): void {
@@ -432,6 +423,18 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (action.startsWith("grill-") || action === "strategy-candidate-add") { grillController.handle(action, target); return; }
       if (action.startsWith("memory-") || action === "steward-add-rule" || action === "steward-dismiss-rule") { memoryBookController.handle(action, target); return; }
       switch (action) {
+        case "discussion-later": enterChat(); toggle(); break;
+        case "discussion-select": case "discussion-submit": {
+          if (!discussion || !liveView() || isAnyBusy() || discussion.seq !== state.threadState?.sync?.sequence || discussion.generation !== state.threadState.generation) break;
+          const select = action === "discussion-select", id = select ? target.getAttribute("data-discussion-id") : discussion.selected;
+          const { card } = discussion, choice = card.options.find(o => o.id === id);
+          if (!choice) break;
+          if (select) { discussion.selected = choice.id; showCurrent(); break; }
+          discussion = null; runAsk([tr("仅私聊探讨", "Discuss privately"), card.boundary, card.question, choice.label].join("\n"), false, true); break;
+        }
+        case "current-copy-draft": if (!discussion && vm?.draftPrompt && liveView()) void deps.copyText(plainDraftText(vm.draftPrompt)).then(() => deps.toast(tr("草稿已复制。", "Draft copied."))).catch(() => {}); break;
+        case "current-rephrase-draft": if (!discussion && vm?.draftPrompt && liveView()) { deps.autopilot?.cancel(); void runRewriteBubble(plainDraftText(vm.draftPrompt)); } break;
+        case "current-fill-draft": if (!discussion && vm && liveView()) { deps.autopilot?.cancel(); void fillDraft(vm.draftPrompt || vm.body, { fromHistory: true }); } break;
         case "quick-progress": deps.autopilot?.cancel(); void runAnalyzeUnified("director", { automatic: false, text: tr("看看现在的项目进度、最近的 Git 改动，还有什么没完成。", "Where does this project stand, what changed lately, what remains?"), source: "bubble" }); break;
         case "quick-check": deps.autopilot?.cancel(); void runAnalyzeUnified("verdict", { automatic: false, source: "bubble" }); break;
         case "quick-predict": deps.autopilot?.cancel(); void runAnalyzeUnified("predict_next", { automatic: false, source: "bubble" }); break;
@@ -446,12 +449,12 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
           }).then(() => { if (atEpoch === client.epoch() && !deps.isDisposed()) repaint(); }); break;
         }
         case "mode-autopilot": startAutopilot(); break;
-        case "autopilot-stop": stopAutopilot(); break;
-        case "toggle-autopilot": if (isAutopilotEffective()) stopAutopilot(); else startAutopilot(); break;
+        case "autopilot-stop": void deps.setAutopilot(false); break;
+        case "toggle-autopilot": if (isAutopilotEffective()) void deps.setAutopilot(false); else startAutopilot(); break;
         case "toggle-memory-book": { const opening = !memoryBookOpen; evidenceViewSeq += 1; memoryBookOpen = opening; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); if (opening && client.needsFullRefresh?.()) void client.loadThread(); break; }
-        case "view-chat": evidenceViewSeq += 1; memoryBookOpen = false; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
+        case "view-chat": evidenceViewSeq += 1; enterChat(true); state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
         case "view-steward": { const opening = !memoryBookOpen; evidenceViewSeq += 1; memoryBookOpen = true; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); if (opening && client.needsFullRefresh?.()) void client.loadThread(); break; }
-        case "chat-clear": void memoryActions.clearChatHistory(); break;
+        case "chat-clear": enterChat(); void memoryActions.clearChatHistory(); break;
         case "steward-load-project-chat": void memoryActions.loadProjectChatHistory(); break;
         case "history-fill-draft": { const snap = liveTargetSnapshot(client, renderedScopeSig, state.chatTurns.length > 0), text = snap ? historyFillTextFromTarget(state.chatTurns, historyRenderSeq, target) : ""; if (!snap || !text) break; deps.autopilot?.cancel(); syncMicroPill(); void fillDraft(text, { fromHistory: true, target: snap }); break; }
         case "history-copy-draft": { const text = historyFillTextFromTarget(state.chatTurns, historyRenderSeq, target); if (text) void deps.copyText(text).then(() => deps.toast(tr("草稿已复制。", "Draft copied."))).catch(() => {}); break; }
@@ -466,7 +469,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "armory-pick": { const cmd = target?.getAttribute?.("data-armory-command") ?? target?.dataset?.["armoryCommand"] ?? "", t = askDraft.trim(), first = t.split(/\s+/)[0] ?? "", suffix = t.startsWith("/") ? t.slice(first.length) : ""; armoryOpen = false; if (cmd) runAsk(cmd + suffix); else repaint(); break; }
         case "armory-nudge": { const intent = target?.getAttribute?.("data-armory-intent") ?? target?.dataset?.["armoryIntent"] ?? "", cmd = armoryCommandForIntent(intent); armoryOpen = false; if (cmd) runAsk(cmd); else repaint(); break; }
         case "bubble-rewrite": deps.autopilot?.cancel(); void runRewriteBubble(askDraft); break;
-        case "bubble-cancel": opSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; loadingText = null; state.busyOp = null; startCancel(); deps.syncMascot(); repaint(); break;
+        case "bubble-cancel": opSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; loadingText = null; state.busyOp = null; barrier.start(); deps.syncMascot(); repaint(); break;
         case "bubble-handoff": void runBriefHandoff(); break;
         case "toggle-dock": docked = !docked; repaint(); break;
         case "starter-progress": case "starter-check": case "starter-next": { const t = starterAskText(action, tr); if (t) runAsk(t, false); break; }
@@ -493,5 +496,4 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       else if (setting === "modelOverride") { if (!liveView()) return; if (isOpBusy(true) || isConfigBusy()) { repaint(); return; } void client.setSessionModelOverride(value).then(() => repaint(), (e) => { failBubble(e); repaint(); }); repaint(); }
     },
   };
-  return flow;
 }

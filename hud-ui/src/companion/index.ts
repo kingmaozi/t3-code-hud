@@ -13,10 +13,9 @@ import { COMPANION_CSS } from "./styles";
 import {
   buildRemoteProjectionPayload, createRemoteProjectionReader, normalizeRemoteProjectionPayload, readFiberRemoteProjection,
 } from "./remote-projection";
-import { createSupervisionController, type SupervisionController } from "./supervision";
 import { createGhostSuggestController, type GhostSuggestController } from "./ghost-suggest";
 import { createGhostCandidateStore } from "./ghost-candidate";
-import { computeAutopilotEffective, getCompanionScopeFlags, nextInitialBackendKey, resolveDisposeAutoStop, restoreTabSuggestion, runFastTabPredict } from "./scope";
+import { computeAutopilotEffective, getCompanionScopeFlags, nextInitialBackendKey, resolveDisposeAutoStop, restoreTabSuggestion, createL2Trigger, createTabFollowups } from "./scope";
 import { humanizeAdvisorTrigger } from "./types";
 import { buildAnalyzeExtra, narrowFinalV3, narrowSessionMeta, narrowStrategyCard } from "./protocol-v3";
 import { buildCompanionScope, companionErrorCode, extractRouteEnvId, narrowMessages, narrowSettings } from "./types";
@@ -38,7 +37,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const refs: SupervisionRefs = { autoArmedScopePayload: scopeFlags.ownedAutoPayload, initialBackendKey: "", scopeSwitched: false };
   const panes: PaneRefs = { drawerEl: null, settingsEl: null };
   let anchor: MascotAnchorController | null = null, bubble: BubbleController | null = null, flow: BubbleFlow | null = null;
-  let supervision: SupervisionController | null = null, autopilot: AutopilotController | null = null;
+  let liveTaskRunning = false, autopilot: AutopilotController | null = null;
   let ghostCtrl: GhostSuggestController | null = null, titleBtn: HTMLButtonElement | null = null;
   let controls: ReturnType<typeof createSupervisionControls> | null = null;
   const manualStoppedThreads = new Set<string>(), autopilotArmedThreads = new Set<string>();
@@ -61,18 +60,26 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     renderPanes: () => renderPanes(),
     renderAll: (changed) => { autopilot?.revalidate(); renderAll(false, changed); },
     syncScope: (built) => syncScope(built),
-    revalidate: () => { autopilot?.revalidate(); ghostCtrl?.revalidate(); },
-    onSettingsLoaded: () => { void controls?.maybeAutoSupervise(); },
+    revalidate: () => {
+      autopilot?.revalidate();
+      const previous = state.lastFinal?.discussionSequence, current = state.threadState?.sync?.sequence;
+      if (previous !== undefined && current !== undefined && current > previous) state.lastFinal = null;
+      // Thread metadata arrives before independent ledger and history reads settle.
+      if (current !== undefined && state.threadState?.tabSuggestion?.sequence === current) followups.cancel();
+      if (state.threadState?.askFinal) ghostCtrl?.clear();
+      else { ghostCtrl?.revalidate(); restoreTab(); }
+    },
+    onSettingsLoaded: () => { void controls?.maybeAutoSupervise(); maybeRunL2(); },
     onThreadLoaded: () => {
       const built = client.scopeNow(), curKey = stableThreadKey(built), curSig = built.ok ? scopeSignatureOf(built.scope) : "";
       refs.initialBackendKey = nextInitialBackendKey({ prev: refs.initialBackendKey, curKey, curSig, hasLocalRef: Boolean(refs.autoArmedScopePayload && stableThreadKeyOfPayload(refs.autoArmedScopePayload) === curKey), scopeSwitched: refs.scopeSwitched, ts: state.threadState, l2Enabled: state.settings?.supervision.l2AutoSendExperimental, scopeFlags });
-      void controls?.maybeAutoSupervise(); void supervision?.maybeRun(); ghostCtrl?.revalidate(); restoreTab();
+      void controls?.maybeAutoSupervise(); maybeRunL2(); ghostCtrl?.revalidate(); restoreTab();
     },
     isPanelsClosed: () => bubble?.isVisible() !== true,
     readRemoteProjection,
   });
   const state = client.state, callRpc = client.callRpc;
-  const isTaskRunning = (): boolean => supervision?.isTaskRunning() === true;
+  const isTaskRunning = (): boolean => liveTaskRunning;
   const restoreTab = (): void => restoreTabSuggestion({ client, ghost: ghostCtrl, isTaskRunning, isAutopilotEffective });
   const stableThreadKey = (built: ReturnType<typeof client.scopeNow>): string => (built.ok ? stableThreadKeyOfPayload(built.scope) : "");
   const scopeEventKey = (built: ReturnType<typeof client.scopeNow>): string => scopeEventKeyOf(ctx, built);
@@ -96,7 +103,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   function syncMascot(): void {
     if (!anchor || isDisposed()) return;
     anchor.setState(resolveMascotVisualState({
-      verdict: state.lastFinal?.verdict ?? null, syncState: state.threadState?.sync?.state ?? null,
+      verdict: state.threadState?.askFinal || state.threadState?.sync?.state === "waiting_user" || state.lastFinal?.decision_kind === "ask_decision" ? "waiting_user" : state.lastFinal?.verdict ?? null, syncState: state.threadState?.sync?.state ?? null,
       busy: state.busyOp !== null, rewriteReady: Boolean(state.lastFinal?.primary_action?.draft_prompt),
     }));
     if (state.settings) { anchor.setSkin(state.settings.skin); anchor.setLively(state.settings.livelyMotion); }
@@ -141,26 +148,21 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       if (stillCurrent()) { state.busyOp = null; renderAll(false); }
     }
   };
-  supervision = createSupervisionController({
-    isDisposed, epoch: client.epoch,
-    snapshot: () => ({ threadState: state.threadState, settings: state.settings, busyOp: state.busyOp, lastFinal: state.lastFinal }),
-    runAnalyze: (mode, opts) => runAnalyze(mode, undefined, opts),
-    refresh: () => client.loadThread({ steady: true }), isDocumentHidden: () => doc?.hidden === true,
-    later: (fn, delay) => ctx.later(fn, delay), cancelTimer: (tid) => ctx.cancelTimer(tid),
-    isAutopilotEffective,
-    scopeSignature: () => { const b = client.scopeNow(); return b.ok ? scopeSignatureOf(b.scope) : ""; },
-    isComposerEmpty: () => ghostCtrl?.isComposerEmpty() === true,
-    hasLiveSuggestion: () => ghostCtrl !== null && ghostCtrl.currentCandidate() !== null,
-    wasSuggestionDismissed: (seq) => { const b = client.scopeNow(); return ghostCtrl?.wasDismissed(seq, b.ok ? scopeSignatureOf(b.scope) : "") === true; },
-    isProtocolV3: () => client.isProtocolV3(),
-    predictTab: (targetSeq) => runFastTabPredict({ client, targetSeq, isDisposed, isAutopilotEffective, isTaskRunning, getGhost: () => ghostCtrl }),
-  });
+  const maybeRunL2 = createL2Trigger(client,
+    () => !isDisposed() && doc?.hidden !== true && !liveTaskRunning && isAutopilotEffective(),
+    (mode) => runAnalyze(mode, undefined, { automatic: true }));
+  const followups = createTabFollowups(ctx, client, () => !isDisposed() && !doc?.hidden && !liveTaskRunning);
+  const cancelRefresh = (): void => {
+    followups.cancel();
+    if (sseTimer !== null) ctx.cancelTimer(sseTimer);
+    sseTimer = null;
+  };
   controls = createSupervisionControls({
     client, isDisposed, refs, manualStoppedThreads, scopeFlags,
     getAutopilot: () => autopilot, getGhost: () => ghostCtrl, getFlow: () => flow,
     syncMascot, syncMicroPill: () => { flow?.syncMicroPill(); }, renderPanes: () => renderPanes(), renderAll, fail,
     stableThreadKey: () => stableThreadKey(client.scopeNow()), scopeEventKey,
-    maybeRunSupervision: () => { void supervision?.maybeRun(); }, ctx, armAutopilot, disarmAutopilot,
+    maybeRunSupervision: maybeRunL2, ctx, armAutopilot, disarmAutopilot,
   });
   const { toggleMute, toggleSupervise, setAutopilot } = controls;
   const superviseIntentVersion = controls.intentVersion;
@@ -168,7 +170,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     const key = scopeEventKey(built);
     if (key === lastScopeKey) return false;
     const prevKey = lastScopeKey, prev = lastScopePayload;
-    lastScopeKey = key;
+    lastScopeKey = key; liveTaskRunning = false; cancelRefresh();
     if (prevKey) refs.scopeSwitched = true;
     client.bumpEpoch(); client.clearInflight(); controls?.onScopeSwitch();
     if (prev) client.cancelScope(prev);
@@ -192,7 +194,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     loadEvidence: (ref) => loadEvidence(ref), toggleMute, toggleSupervise, superviseIntentVersion,
     renderAll: () => renderAll(false), syncMascot, isAutopilotEffective, setAutopilot,
     scopeKeyForAutopilot: () => { const b = client.scopeNow(); return b.ok && !b.remote ? scopeEventKey(b) : null; },
-    autopilotStillActive: () => doc?.hidden !== true && isAutopilotEffective() && state.threadState?.sync?.state !== "waiting_user",
+    autopilotStillActive: () => doc?.hidden !== true && isAutopilotEffective() && !state.threadState?.askFinal && state.threadState?.sync?.state !== "waiting_user",
     toast: (msg) => ctx.toast(msg), copyText: (text) => ctx.copyText(text),
     openDrawer: () => ctx.openDrawer("companion"), openSettings: () => ctx.openSettings("companion"),
   });
@@ -217,23 +219,33 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   }));
   const scheduleRefresh = (delay = 600): void => {
     if (isDisposed() || doc?.hidden === true) return;
-    if (sseTimer) ctx.cancelTimer(sseTimer);
-    sseTimer = ctx.later(() => {
+    if (sseTimer !== null) ctx.cancelTimer(sseTimer);
+    const timer = ctx.later(() => {
+      if (timer !== sseTimer) return;
       sseTimer = null; if (!isDisposed() && doc?.hidden !== true) void client.loadThread({ steady: true });
     }, delay);
+    sseTimer = timer;
   };
   mountHostListeners(ctx, doc, {
     isDisposed, onScopeEvent, renderPanes,
     refreshAnchor: () => { anchor?.refresh(); }, scheduleRefresh,
-    onDocumentHidden: () => { supervision?.markHidden(); },
+    onDocumentHidden: cancelRefresh,
     onVisibleWake: (fromVisibilityChange) => {
       if (fromVisibilityChange) { void client.loadThread({ steady: true }); return; }
-      void controls?.maybeAutoSupervise(); void supervision?.maybeRun(); restoreTab();
+      void controls?.maybeAutoSupervise(); maybeRunL2(); restoreTab();
     },
-    onTaskRuntime: (running) => { if (running) { ghostCtrl?.confirmSending(); if (ghostCtrl?.currentCandidate()?.source === "auto") ghostCtrl?.invalidate(); } if (supervision?.onTaskRuntime(running)) scheduleRefresh(400); },
+    onTaskRuntime: (running) => {
+      if (running === null || isDisposed()) return;
+      const finished = liveTaskRunning && !running;
+      liveTaskRunning = running;
+      if (running) { followups.cancel(); ghostCtrl?.confirmSending(); ghostCtrl?.revalidate(); }
+      if (!finished || doc?.hidden) return;
+      scheduleRefresh(400);
+      followups.schedule();
+    },
     disposePlugin, listenDisposers,
   });
-  supervision?.startFallback(); syncMascot();
+  syncMascot();
   void client.loadSettings(); void client.loadModelsAndStatus(); void client.loadThread();
   function disposePlugin(): void {
     if (disposed) return;
@@ -244,13 +256,12 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     if (autoStop) { client.stopScope(autoStop); scopeFlags.ownedAutoPayload = null; }
     else scopeFlags.ownedAutoPayload = refs.autoArmedScopePayload;
     refs.autoArmedScopePayload = null;
-    supervision?.dispose(); supervision = null;
+    cancelRefresh();
     autopilot?.dispose(); autopilot = null;
     ghostCtrl?.dispose(); ghostCtrl = null;
     for (const disposeListener of listenDisposers.splice(0)) {
       try { disposeListener(); } catch { /* already removed */ }
     }
-    if (sseTimer) { ctx.cancelTimer(sseTimer); sseTimer = null; }
     flow?.reset();
     bubble?.dispose(); bubble = null;
     anchor?.dispose(); anchor = null;

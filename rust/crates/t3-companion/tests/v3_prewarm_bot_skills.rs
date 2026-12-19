@@ -22,6 +22,7 @@ struct Mock {
     calls: Mutex<Vec<String>>,
     hold: AtomicBool,
     fail: AtomicBool,
+    reply: Mutex<Option<Value>>,
     null_reply: AtomicBool,
 }
 impl CompanionRunner for Mock {
@@ -39,6 +40,12 @@ impl CompanionRunner for Mock {
         }
         if self.fail.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
+        }
+        if let Some(reply) = self.reply.lock().map_err(|_| Error::Unavailable)?.as_ref() {
+            return Ok(Output {
+                text: reply.to_string(),
+                usage: Usage::default(),
+            });
         }
         Ok(Output{text:json!({"type":"Final","schema_version":3,"verdict":"complete","text":"已完成","refs":[],"suggested_reply":"请把新增的极速预测接口跑完单元和集成测试，确认切会话不中断且返回结构完全对齐后再汇报结果。"}).to_string(),usage:Usage::default()})
     }
@@ -281,7 +288,7 @@ fn filters_and_stop() -> Result<()> {
  INSERT INTO orchestration_v2_projection_runs VALUES('running','running');
  INSERT INTO orchestration_v2_projection_runtime_requests VALUES('waiting','pending');
  UPDATE orchestration_v2_projection_threads SET payload_json=json_object('lineage',json_object('relationshipToParent',thread_id)) WHERE thread_id IN ('subagent','sideChat');
- UPDATE orchestration_v2_projection_threads SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-6 minutes') WHERE thread_id='old';
+ UPDATE orchestration_v2_projection_threads SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-31 minutes') WHERE thread_id='old';
  UPDATE orchestration_v2_projection_threads SET archived_at='1' WHERE thread_id='archived';
  UPDATE orchestration_v2_projection_threads SET deleted_at='1' WHERE thread_id='deleted';
  UPDATE orchestration_events SET sequence=0 WHERE stream_id='noevent';
@@ -478,5 +485,140 @@ fn project_lookup_uses_canonical_id() -> Result<()> {
         f.s.dispatch("companion:thread:state", &f.p)["tabSuggestion"]["sequence"],
         1
     );
+    Ok(())
+}
+
+#[test]
+fn phase1_metadata_preserves_cache() -> Result<()> {
+    let f = Fixture::new()?;
+    f.add("done")?;
+    f.db.execute_batch(
+        "ALTER TABLE orchestration_events ADD COLUMN event_type TEXT;
+    UPDATE orchestration_events SET event_type='thread.visit-recorded'",
+    )?;
+    let mut w = prewarm::Inspector::default();
+    let stop = AtomicBool::new(false);
+    prewarm::run_once(&f.s, &mut w, &stop)?;
+    assert_eq!(f.count()?, 0);
+    f.db.execute_batch(
+        "INSERT INTO orchestration_events VALUES('thread','done',2,'message.updated')",
+    )?;
+    prewarm::run_once(&f.s, &mut w, &stop)?;
+    f.db.execute_batch("INSERT INTO orchestration_events VALUES('thread','done',3,'provider-session.updated'),('thread','done',4,'thread.visit-recorded')")?;
+    prewarm::run_once(&f.s, &mut w, &stop)?;
+    assert_eq!(f.s.dispatch("companion:tab:predict", &f.p)["cached"], true);
+    assert_eq!(
+        f.s.dispatch("companion:thread:state", &f.p)["tabSuggestion"]["sequence"],
+        2
+    );
+    assert_eq!(f.count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn phase1_backfill_fifo() -> Result<()> {
+    let f = Fixture::new()?;
+    let other = f.root.join("other");
+    fs::create_dir_all(&other)?;
+    f.db.execute(
+        "INSERT INTO projection_projects VALUES('q',?)",
+        [other.to_string_lossy()],
+    )?;
+    for i in 0..16 {
+        f.add(&format!("old{i}"))?;
+    }
+    f.db.execute_batch("UPDATE orchestration_v2_projection_threads SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-29 minutes'),project_id=CASE WHEN rowid%2=0 THEN 'q' ELSE 'p' END;
+    UPDATE orchestration_v2_projection_messages SET payload_json=json_object('text','原始批次已完成导出校验')")?;
+    let mut w = prewarm::Inspector::default();
+    let stop = AtomicBool::new(false);
+    for i in 0..8 {
+        if i > 0 {
+            f.add(&format!("new{i}"))?;
+        }
+        prewarm::run_once(&f.s, &mut w, &stop)?;
+        assert_eq!(f.count()?, 2 * (i + 1));
+    }
+    assert!(
+        f.mock
+            .calls
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .iter()
+            .all(|p| p.contains("原始批次"))
+    );
+    for _ in 0..4 {
+        prewarm::run_once(&f.s, &mut w, &stop)?;
+    }
+    assert_eq!(f.count()?, 23);
+    Ok(())
+}
+
+#[test]
+fn phase1_popup() -> Result<()> {
+    let f = Fixture::new()?;
+    let old: Settings = serde_json::from_value(json!({"supervision":{"maxRounds":7}}))?;
+    assert_eq!(
+        serde_json::to_value(old)?["supervision"]["autoPopupOnAsk"],
+        true
+    );
+    let set = |v: Value| {
+        f.s.dispatch("companion:config:set", &json!({"config":{"supervision":v}}))
+    };
+    assert_eq!(set(json!({"maxRounds":7}))["ok"], true);
+    let out = set(json!({"autoPopupOnAsk":false}));
+    assert_eq!(out["config"]["supervision"]["maxRounds"], 7);
+    assert_eq!(out["config"]["supervision"]["autoPopupOnAsk"], false);
+    assert_eq!(set(json!({"unknown":true}))["ok"], false);
+    Ok(())
+}
+
+#[test]
+fn phase1_discussion() -> Result<()> {
+    let f = Fixture::new()?;
+    f.add("done")?;
+    let mut p = f.p.clone();
+    p["mode"] = json!("ask");
+    p["text"] = json!("如何选择");
+    let secret = "password=HiddenPass987";
+    for flagged in [false, true] {
+        let opts=(0..3).map(|i|json!({"id":format!("{i} {secret}"),"label":secret,"summary":secret,"recommended":flagged && i>0})).collect::<Vec<_>>();
+        *f.mock.reply.lock().map_err(|_| Error::Unavailable)? = Some(
+            json!({"type":"Final","schema_version":3,"text":"拍板","verdict":"waiting_user","discussion":{"boundary":secret,"question":secret,"options":opts}}),
+        );
+        let out = f.s.dispatch("companion:analyze", &p);
+        let d = &out["analysis"]["discussion"];
+        assert_eq!(
+            d["options"][usize::from(flagged)]["recommended"],
+            true,
+            "{out}"
+        );
+        assert_eq!(d["options"][2]["recommended"], false);
+        assert!(!d.to_string().contains("HiddenPass987"));
+        assert!(
+            d["boundary"]
+                .as_str()
+                .is_some_and(|s| s.contains("{{PASSWORD_"))
+        );
+    }
+    let mut forget = f.p.clone();
+    forget["term"] = json!("遗忘的业务条款");
+    assert_eq!(f.s.dispatch("companion:ledger:forget", &forget)["ok"], true);
+    for n in 1..=4 {
+        let opts = (0..n)
+            .map(|i| json!({"id":i.to_string(),"label":"方案","summary":"说明"}))
+            .collect::<Vec<_>>();
+        *f.mock.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
+            "type":"Final","schema_version":3,"text":"拍板","verdict":"waiting_user",
+            "discussion":{"boundary":"边界","question":if n==3 {"遗忘的业务条款"} else {"如何选择"},"options":opts}
+        }));
+        let out = f.s.dispatch("companion:analyze", &p);
+        assert_eq!(out["analysis"]["verdict"], "waiting_user", "{out}");
+        let d = &out["analysis"]["discussion"];
+        if n == 2 {
+            assert_eq!(d["options"][0]["recommended"], true);
+        } else {
+            assert!(d.is_null(), "{out}");
+        }
+    }
     Ok(())
 }

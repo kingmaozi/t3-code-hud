@@ -465,6 +465,7 @@ export function createCompanionActions(deps: CompanionActionsDeps): CompanionAct
     else if (name === "companionBlockKinds") { redPatch({ blockKinds: lines(value) }); }
     else if (name === "companionRuleAction") { state.ruleAction = value === "Block" || value === "Allow" ? value : "Mask"; }
     else if (name === "companionMaxRounds") { save({ supervision: { maxRounds: clampMaxRounds(Number(value)) } }); }
+    else if (name === "companionAutoPopupOnAsk") { save((cur) => ({ supervision: { ...cur.supervision, autoPopupOnAsk: checked } })); }
     else if (name === "companionL2Experimental") { void deps.setAutopilot(checked); }
     else if (name === "companionAdvisorEnabled") { save({ advisor: { enabled: checked } }); }
     else if (name === "companionAdvisorAuto") { save({ advisor: { autoEscalate: checked } }); }

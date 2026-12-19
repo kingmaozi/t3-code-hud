@@ -388,3 +388,5 @@ pub fn select_bot_skills(
     };
     pair.into_iter().filter_map(get).collect()
 }
+
+pub(crate) const DISCUSSION_RULE: &str = "Final 在 verdict=waiting_user、decision_kind=ask_decision 或发现遗漏、高风险争议需要拍板时填写 discussion。boundary 讲清当前边界，question 只问一个核心问题，options 给出 3 个有区分度的答案，各有唯一 id、简短 label 和说明取舍的 summary，仅一项 recommended=true。这些答案只供小人和老板私下探讨拍板，绝不直接发给主会话。其他情况填 null。";

@@ -2,7 +2,7 @@
 // passes through helpers.esc; buttons never contain nested tags.
 
 import type { CompanionAdvisorAdvice, CompanionAskTurn, CompanionBotSkillsSettings, CompanionCtoMode } from "./types";
-import { formatCompanionBodyHtml, plainDraftText } from "./chat-history";
+import { formatCompanionBodyHtml, plainDraftText, renderChatHistoryHtml, renderOptionCardsHtml, renderDraftStrip, turnGrid } from "./chat-history";
 import { renderChatComposerMarkup, renderChatTopBar, renderL2PauseBar, renderQuickChips, renderQuickSkillBar } from "./chat-view";
 
 export type BubbleTone = "ok" | "warn" | "info" | "ask" | "checking" | "advisor" | "rewrite";
@@ -64,6 +64,7 @@ export interface BubbleViewModel {
   readonly memoryAttention?: boolean;
   readonly botSkills?: CompanionBotSkillsSettings;
   readonly armoryHtml?: string;
+  readonly discussionHtml?: string;
   readonly armoryNudgeHtml?: string;
 }
 
@@ -121,9 +122,10 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
     ? `<div class="t3-comp-bubble-refs">${vm.refs.map((r) => `<button type="button" class="t3-comp-bubble-ref" data-bubble-action="evidence" data-ref-id="${esc(r)}">${esc(tr("看原话", "Evidence"))}</button>`).join("")}</div>`
     : "";
   const cleanDraft = vm.draftPrompt ? (vm.isHandoff ? vm.draftPrompt : plainDraftText(vm.draftPrompt)) : "";
+  const compact = cleanDraft && vm.body && !vm.bodyInTurns && !vm.isHandoff && !vm.autopilotSecs && vm.primaryLabel;
   let draft = "";
-  if (cleanDraft && (vm.showDraftPreview || !vm.bodyInTurns)) {
-    draft = `<pre class="t3-comp-bubble-draft">${esc(cleanDraft)}</pre>`;
+  if (!compact && cleanDraft && (vm.showDraftPreview || !vm.bodyInTurns)) {
+    draft = `<div class="t3-comp-draft-strip"><pre class="t3-comp-bubble-draft">${esc(cleanDraft)}</pre></div>`;
   }
   const evidence = vm.evidenceText ? `<pre class="t3-comp-bubble-draft">${esc(vm.evidenceText)}</pre>` : "";
   const status = vm.statusText ? `<p class="t3-comp-bubble-status">${esc(vm.statusText)}</p>` : "";
@@ -134,44 +136,33 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
   const turnList = vm.turns ?? [];
   const historyHtml = vm.chatHistoryHtml ?? "";
   const fillLabel = tr("一键填入主输入框", "Fill main composer");
-  const turns = !historyHtml && turnList.length
-    ? `<div class="t3-comp-ask-history">${turnList.map((t, idx) => {
-        const isUser = t.role === "user";
-        const who = isUser ? tr("我", "Me") : tr("技术总监", "Tech Director");
-        const arrow = !isUser && t.text.trim()
-          ? `<button type="button" class="t3-comp-turn-fill-arrow" data-bubble-action="history-fill-draft" data-turn-index="${esc(idx)}" title="${esc(fillLabel)}" aria-label="${esc(fillLabel)}">↗</button>`
-          : "";
-        const bodyHtml = isUser
-          ? `<span class="t3-comp-chat-text">${esc(t.text)}</span>`
-          : formatCompanionBodyHtml(t.text, esc);
-        return `<div class="t3-comp-ask-turn ${isUser ? "is-user" : "is-assistant"}" data-turn-index="${esc(idx)}">` +
-          `<div class="t3-comp-chat-head"><span class="t3-comp-chat-who">${esc(who)}</span><div class="t3-comp-chat-head-right">${arrow}</div></div>` +
-          `<div class="t3-comp-chat-body${isUser ? "" : " is-formatted"}">${bodyHtml}</div></div>`;
-      }).join("")}</div>`
-    : "";
+  const turns = !historyHtml ? renderChatHistoryHtml(turnList, { tr, esc, busy: vm.busy }) : "";
   const advice = vm.advice
     ? `<div class="t3-comp-advice-card"><p class="t3-comp-bubble-body">${esc(vm.advice.summary)}</p>` +
       (vm.advice.driftDetected ? `<p class="t3-comp-bubble-status">${esc(tr("检测到进度偏离主线", "Drift detected"))}</p>` : "") +
       (vm.advice.memoryHygieneNeeded ? `<p class="t3-comp-bubble-status">${esc(tr("交接本该整理了", "Handoff brief needs tidying"))}</p>` : "") +
       (vm.advice.nextSuggestion ? `<p class="t3-comp-bubble-body">${esc(vm.advice.nextSuggestion)}</p>` : "") + `</div>`
     : "";
-  const primaryRow = vm.primaryLabel || vm.autopilotSecs
+  const primaryRow = !compact && (vm.primaryLabel || vm.autopilotSecs)
     ? `<div class="t3-comp-bubble-actions"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="dismiss">${esc(vm.secondaryLabel)}</button>` +
       (vm.primaryLabel ? `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="primary">${esc(vm.primaryLabel)}</button>` : "") + `</div>`
     : "";
-  const isWelcome = turnList.length === 0 && !vm.chatHistoryHtml && !vm.grillHtml && !vm.strategyCandidateHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
+  const isWelcome = !vm.discussionHtml && turnList.length === 0 && !vm.chatHistoryHtml && !vm.grillHtml && !vm.strategyCandidateHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
   const bodyHtml = vm.body && !vm.bodyInTurns
-    ? `<p class="t3-comp-bubble-body">${esc(vm.body)}</p>`
+    ? turnGrid(`<div class="t3-comp-bubble-body">${formatCompanionBodyHtml(vm.body, esc)}</div>` + renderOptionCardsHtml(vm.body, esc) +
+        (compact ? renderDraftStrip(cleanDraft, tr, esc) : ""),
+        `<button type="button" class="t3-comp-turn-fill-arrow" data-bubble-action="current-fill-draft" title="${esc(fillLabel)}" aria-label="${esc(fillLabel)}">↗</button>`)
     : "";
   const scrollBody = vm.memoryBookOpen && vm.memoryBookHtml
     ? error + evidence + status + draft + vm.memoryBookHtml
+    : vm.discussionHtml ? loading + error + vm.discussionHtml
     : (isWelcome ? renderQuickChips(vm, helpers) : "") +
-      loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") + refs + draft + evidence + status + (vm.armoryHtml ?? "") + (vm.armoryNudgeHtml ?? "") + primaryRow;
+      loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") + refs + draft + evidence + status + (vm.armoryNudgeHtml ?? "") + primaryRow;
   return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody + `</div>` + renderQuickSkillBar(vm, helpers);
 }
 
 export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  return renderChatComposerMarkup(vm, helpers);
+  return `<div class="t3-comp-armory-slot"${vm.armoryHtml ? "" : " hidden"}>${vm.armoryHtml ?? ""}</div>` + renderChatComposerMarkup(vm, helpers);
 }
 
 export function renderBubbleMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {

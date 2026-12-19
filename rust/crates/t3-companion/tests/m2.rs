@@ -1430,6 +1430,12 @@ fn wave11a_visit_recorded_events_do_not_advance_sync_sequence() -> Test {
         "visit-recorded must not advance sequence"
     );
     assert_eq!(visit.changed, 0);
+    src.execute_batch(r#"INSERT INTO orchestration_events VALUES('thread','t',6,'provider-session.updated','{}'),('thread','t',7,'message.updated','{"messageId":"m4"}'),('thread','t',8,'provider-session.updated','{}');
+    INSERT INTO orchestration_v2_projection_messages VALUES('t','m4','assistant','{"text":"ok"}',4,0);"#)?;
+    let report = db.sync_local(&scope, &path)?;
+    assert_eq!(report.sequence, 7);
+    assert_eq!(report.changed, 1);
+    assert_eq!(db.sync_local(&scope, &path)?.sequence, 7);
     drop(src);
     drop(db);
     std::fs::remove_dir_all(&dir)?;

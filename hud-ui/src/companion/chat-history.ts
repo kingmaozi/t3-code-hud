@@ -33,8 +33,8 @@ const NOTE_LINE_RE = /^(?:风险|注意|建议)[:：]/;
 const BULLET_LINE_RE = /^(?:[-•]\s+|\d+[.)]\s+|[①②③④]\s*|(?:一|二|三|四)是\s*)/;
 const INLINE_ANCHOR_RE = /(?=(?:结论|总结|风险|注意|建议)[:：]|拍板选项|[①②③④]|(?<=^|[。！？；，、\s])(?:[一二三四]是|(?:选项|方案)[一二三四A-Da-d1-4](?=[：:，,、.)）\s])))/g;
 const OPTION_MARK_SCAN_RE = /(?:选项|方案)\s*([一二三四A-Da-d1-4])(?![0-9A-Za-z])(?=[：:，,、.)）\s])/g;
-const RECOMMEND_RE = /推荐[:：，,\s]*(?:(?:优先|先)\s*)?(?:(?:选择|选|用)\s*)?(?:(?:选项|方案)\s*)?([一二三四A-Da-d1-4])(?![0-9A-Za-z])/;
-const OPTION_SECTION_RE = /[\r\n][^\S\r\n]*(?:(?:风险|注意|建议)[:：]|推荐)/;
+const RECOMMEND_RE = /(?:推荐|(?:我)?建议(?![:：]))[:：，,\s]*(?:(?:优先|先)\s*)?(?:(?:选择|选|用)\s*)?(?:(?:选项|方案)\s*)?([一二三四A-Da-d1-4])(?![0-9A-Za-z])/;
+const OPTION_SECTION_RE = /[\r\n][^\S\r\n]*(?:(?:风险|注意|建议)[:：]|推荐|我建议)/;
 
 function isRec(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -119,8 +119,9 @@ function splitBodyLines(raw: string): string[] {
   return src.replace(INLINE_ANCHOR_RE, "\n").split("\n");
 }
 
-function inlineStrong(escaped: string): string {
-  return escaped.replace(/\*\*([^*]+?)\*\*/g, (_match, inner: string) => `<strong>${inner}</strong>`);
+function inlineMarkup(escaped: string): string {
+  return escaped.replace(/`([^`\n]+)`|\*\*([^*\n]+)\*\*/g, (_match, chip: string | undefined, bold: string) =>
+    chip ? `<span class="t3-comp-md-chip">${chip}</span>` : `<strong>${bold}</strong>`);
 }
 
 export function formatCompanionBodyHtml(rawText: string, esc: (value: unknown) => string): string {
@@ -131,31 +132,43 @@ export function formatCompanionBodyHtml(rawText: string, esc: (value: unknown) =
   let listItems: string[] | null = null;
   const flushList = (): void => {
     if (listItems && listItems.length) {
-      out.push(`<ul class="t3-comp-fmt-list">${listItems.map((item) => `<li>${item}</li>`).join("")}</ul>`);
+      out.push(`<ul class="t3-comp-md-ul">${listItems.map((item) => `<li>${item}</li>`).join("")}</ul>`);
     }
     listItems = null;
   };
   for (const line of lines) {
+    const heading = /^#{2,3}\s+(.+)$/.exec(line);
+    const sub = /^(\d+\.)\s+(.{1,64})$/.exec(line);
+    if (heading) {
+      flushList();
+      out.push(`<h4 class="t3-comp-md-h">${inlineMarkup(esc(heading[1]))}</h4>`);
+      continue;
+    }
+    if (sub && !/[。！？!?]$/.test(line)) {
+      flushList();
+      out.push(`<div class="t3-comp-md-sub"><span class="t3-comp-md-num">${esc(sub[1])}</span>${inlineMarkup(esc(sub[2]))}</div>`);
+      continue;
+    }
     const lead = LEAD_LINE_RE.exec(line);
     if (lead) {
       flushList();
-      const content = inlineStrong(esc(line.slice(lead[0].length)));
+      const content = inlineMarkup(esc(line.slice(lead[0].length)));
       out.push(`<div class="t3-comp-fmt-lead"><span class="t3-comp-fmt-tag">结论</span><span class="t3-comp-fmt-lead-text">${content}</span></div>`);
       continue;
     }
     if (NOTE_LINE_RE.test(line)) {
       flushList();
-      out.push(`<div class="t3-comp-fmt-note">${inlineStrong(esc(line))}</div>`);
+      out.push(`<div class="t3-comp-fmt-note">${inlineMarkup(esc(line))}</div>`);
       continue;
     }
     const bullet = BULLET_LINE_RE.exec(line);
     if (bullet) {
       if (!listItems) listItems = [];
-      listItems.push(inlineStrong(esc(line.slice(bullet[0].length))));
+      listItems.push(inlineMarkup(esc(line.slice(bullet[0].length))));
       continue;
     }
     flushList();
-    out.push(`<div class="t3-comp-fmt-p">${inlineStrong(esc(line))}</div>`);
+    out.push(`<div class="${out.length ? "t3-comp-fmt-p" : "t3-comp-md-intro"}">${inlineMarkup(esc(line))}</div>`);
   }
   flushList();
   return out.join("");
@@ -303,7 +316,7 @@ export function appendFinalChatTurns(
 
 // ---- History markup renderers ----
 
-function renderOptionCardsHtml(rawText: string, esc: (value: unknown) => string): string {
+export function renderOptionCardsHtml(rawText: string, esc: (value: unknown) => string): string {
   const options = extractProseOptions(rawText);
   if (options.length < 2) return "";
   const cards = options.map((o) => {
@@ -317,6 +330,30 @@ function renderOptionCardsHtml(rawText: string, esc: (value: unknown) => string)
   return `<div class="t3-comp-opt-cards" role="group" aria-label="拍板选项">${cards}</div>`;
 }
 
+export function turnGrid(bodyHtml: string, arrowHtml: string): string {
+  return `<div class="t3-comp-turn-grid"><div>${bodyHtml}</div><div class="t3-comp-right-rail">${arrowHtml}</div></div>`;
+}
+
+interface TurnRef { gen: number; index: number; id: number | undefined }
+function turnAttrs(ref: TurnRef, esc: (value: unknown) => string): string {
+  const gen = esc(ref.gen);
+  return ` data-history-gen="${gen}" data-chat-gen="${gen}" data-turn-index="${esc(ref.index)}" data-turn-id="${esc(ref.id ?? "")}"`;
+}
+
+export function renderDraftStrip(
+  draft: string, tr: (zh: string, en: string) => string, esc: (value: unknown) => string, ref?: TurnRef,
+): string {
+  const historyAttrs = ref ? turnAttrs(ref, esc) : "";
+  const fill = historyAttrs ? "history-fill-draft" : "primary";
+  const source = historyAttrs ? "history" : "current";
+  return `<div class="t3-comp-draft-strip">` +
+    `<div class="t3-comp-draft-card-head"><span class="t3-comp-draft-card-label">${esc(tr("发给主 AI", "For main AI"))}</span><div class="t3-comp-draft-card-actions">` +
+    `<button type="button" class="t3-comp-draft-card-btn is-primary" data-bubble-action="${esc(fill)}"${historyAttrs}>${esc(tr("一键填入", "Fill"))}</button>` +
+    `<button type="button" class="t3-comp-draft-card-btn" data-bubble-action="${esc(source)}-copy-draft"${historyAttrs}>${esc(tr("复制", "Copy"))}</button>` +
+    `<button type="button" class="t3-comp-draft-card-btn" data-bubble-action="${esc(source)}-rephrase-draft"${historyAttrs}>${esc(tr("换个说法", "Rephrase"))}</button>` +
+    `</div></div><pre class="t3-comp-bubble-draft">${esc(draft)}</pre></div>`;
+}
+
 export function renderChatHistoryHtml(
   turns: readonly CompanionChatTurn[],
   opts: {
@@ -328,7 +365,6 @@ export function renderChatHistoryHtml(
 ): string {
   if (turns.length === 0) return "";
   const { tr, esc } = opts;
-  const genAttr = esc(opts.gen ?? 0);
   const busyAttr = opts.busy ? " disabled" : "";
   let lastAssistantIndex = -1;
   for (let i = turns.length - 1; i >= 0; i--) {
@@ -340,14 +376,13 @@ export function renderChatHistoryHtml(
     const who = isUser ? tr("我", "Me") : tr("技术总监", "Tech Director");
     const time = formatTurnTime(turn.createdAtMs, esc);
     const idxAttr = ` data-turn-index="${esc(index)}"`;
-    const idAttr = ` data-turn-id="${esc(turn.id ?? "")}"`;
-    const genAttrs = ` data-history-gen="${genAttr}" data-chat-gen="${genAttr}"`;
+    const ref = { gen: opts.gen ?? 0, index, id: turn.id };
     const fillText = isUser ? "" : historyTurnFillText(turn);
     const fillLabel = tr("一键填入主输入框", "Fill main composer");
     const arrowBtn = fillText
-      ? `<button type="button" class="t3-comp-turn-fill-arrow" data-bubble-action="history-fill-draft"${genAttrs}${idxAttr}${idAttr} title="${esc(fillLabel)}" aria-label="${esc(fillLabel)}">↗</button>`
+      ? `<button type="button" class="t3-comp-turn-fill-arrow" data-bubble-action="history-fill-draft"${turnAttrs(ref, esc)} title="${esc(fillLabel)}" aria-label="${esc(fillLabel)}">↗</button>`
       : "";
-    const head = `<div class="t3-comp-chat-head"><span class="t3-comp-chat-who">${esc(who)}</span><div class="t3-comp-chat-head-right">${time}${arrowBtn}</div></div>`;
+    const head = `<div class="t3-comp-chat-head"><span class="t3-comp-chat-who">${esc(who)}</span><div class="t3-comp-chat-head-right">${time}</div></div>`;
     let bodyHtml = "";
     let extra = "";
     if (isUser) {
@@ -357,16 +392,7 @@ export function renderChatHistoryHtml(
       const optionCards = renderOptionCardsHtml(turn.text, esc);
       if (optionCards) extra += optionCards;
       const draft = typeof turn.draftPrompt === "string" ? plainDraftText(turn.draftPrompt) : "";
-      if (draft) {
-        const fillAttrs = ` data-bubble-action="history-fill-draft"${genAttrs}${idxAttr}${idAttr}`;
-        const cardAttrs = ` data-history-gen="${genAttr}" data-chat-gen="${genAttr}"${idxAttr}${idAttr}`;
-        extra += `<div class="t3-comp-draft-card">` +
-          `<div class="t3-comp-draft-card-head"><span class="t3-comp-draft-card-label">${esc(tr("发给主 AI", "For main AI"))}</span><div class="t3-comp-draft-card-actions">` +
-          `<button type="button" class="t3-comp-draft-card-btn is-primary"${fillAttrs}>${esc(tr("一键填入", "Fill"))}</button>` +
-          `<button type="button" class="t3-comp-draft-card-btn" data-bubble-action="history-copy-draft"${cardAttrs}>${esc(tr("复制", "Copy"))}</button>` +
-          `<button type="button" class="t3-comp-draft-card-btn" data-bubble-action="history-rephrase-draft"${cardAttrs}>${esc(tr("换个说法", "Rephrase"))}</button>` +
-          `</div></div><pre class="t3-comp-bubble-draft">${esc(draft)}</pre></div>`;
-      }
+      if (draft) extra += renderDraftStrip(draft, tr, esc, ref);
       if (index === lastAssistantIndex) {
         const rec = extractProseOptions(turn.text).find((o) => o.recommended);
         const chips: string[] = [];
@@ -379,11 +405,9 @@ export function renderChatHistoryHtml(
         extra += `<div class="t3-comp-followups">${chips.join("")}</div>`;
       }
     }
-    return `<div class="t3-comp-ask-turn ${cls}"${idxAttr}>${head}${bodyHtml}${extra}</div>`;
+    return `<div class="t3-comp-ask-turn ${cls}"${idxAttr}>${isUser ? head + bodyHtml : turnGrid(head + bodyHtml + extra, arrowBtn)}</div>`;
   }).join("");
-  const dis = opts.busy ? " disabled" : "";
-  const clearRow = `<div class="t3-comp-chat-clear-row"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="chat-clear"${dis}>${esc(tr("🗑 新开一聊", "🗑 New chat"))}</button></div>`;
-  return `<div class="t3-comp-ask-history t3-comp-chat-history">${rows}${clearRow}</div>`;
+  return `<div class="t3-comp-ask-history t3-comp-chat-history">${rows}</div>`;
 }
 
 export function renderProjectHistoryHtml(

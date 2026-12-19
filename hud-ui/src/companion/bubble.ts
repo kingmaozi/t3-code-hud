@@ -123,6 +123,7 @@ interface BubbleShell {
   readonly root: HTMLElement;
   readonly handle: HTMLElement;
   readonly dynamic: HTMLElement;
+  readonly armorySlot: HTMLElement;
   readonly input: HTMLInputElement;
   readonly slashBtn: HTMLButtonElement;
   readonly modelSelect: HTMLSelectElement;
@@ -244,34 +245,29 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     });
     const dynamic = doc.createElement("div");
     dynamic.className = "t3-comp-bubble-dynamic";
+    const armorySlot = doc.createElement("div");
+    armorySlot.className = "t3-comp-armory-slot";
     const form = doc.createElement("div");
     form.className = "t3-comp-ask-form";
     const input = doc.createElement("input") as HTMLInputElement;
     input.className = "t3-comp-bubble-input";
-    input.type = "text";
     input.setAttribute("type", "text");
     input.setAttribute("data-bubble-input", "true");
     input.setAttribute("placeholder", opts.tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…"));
     input.value = vm.askDraft ?? "";
     const makeBtn = (cls: string, action: string, label: string): HTMLButtonElement => {
       const b = doc.createElement("button") as HTMLButtonElement;
-      b.type = "button";
       b.setAttribute("type", "button");
       b.className = cls;
       b.setAttribute("data-bubble-action", action);
       b.textContent = label;
       return b;
     };
-    const makeSelect = (setting: string, label: string): HTMLSelectElement => {
-      const sel = doc.createElement("select") as HTMLSelectElement;
-      sel.className = "t3-comp-composer-select";
-      sel.setAttribute("data-bubble-setting", setting);
-      sel.setAttribute("aria-label", label);
-      return sel;
-    };
     const slashBtn = makeBtn("t3-comp-slash-btn", "open-armory", "/");
     slashBtn.setAttribute("aria-label", opts.tr("/ 兵器库", "/ Armory"));
-    const modelSelect = makeSelect("modelOverride", opts.tr("模型胶囊", "Model capsule"));
+    const modelSelect = doc.createElement("select");
+    modelSelect.setAttribute("data-bubble-setting", "modelOverride");
+    modelSelect.setAttribute("aria-label", opts.tr("模型胶囊", "Model capsule"));
     modelSelect.className = "t3-comp-model-capsule";
     const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", "↑");
     askBtn.setAttribute("aria-label", opts.tr("发送", "Send"));
@@ -281,9 +277,9 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     actions.appendChild(modelSelect);
     actions.appendChild(askBtn);
     form.appendChild(input); form.appendChild(actions);
-    root.appendChild(handle); root.appendChild(dynamic); root.appendChild(form);
+    root.appendChild(handle); root.appendChild(dynamic); root.appendChild(armorySlot); root.appendChild(form);
     host.appendChild(root);
-    shell = { root, handle, dynamic, input, slashBtn, modelSelect, askBtn }; lastDynamicHtml = null;
+    shell = { root, handle, dynamic, armorySlot, input, slashBtn, modelSelect, askBtn }; lastDynamicHtml = null;
     return shell;
   };
 
@@ -340,14 +336,14 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       opts.onBubbleAction?.("steward-add-rule", target);
       return;
     }
-    if (target?.getAttribute?.("data-bubble-input") !== "true") return;
+    if (!target) return;
     const key = (event as KeyboardEvent).key ?? "";
     const composing = (event as KeyboardEvent).isComposing === true || target.isComposing === true;
     if (key === "Escape" && !composing) {
       if (host.querySelector?.('[data-armory-menu="true"]') || host.querySelector?.("[data-armory-command]")) { event.preventDefault?.(); opts.onBubbleAction?.("armory-close", target); return; }
-      if (!lastDocked && ((target as HTMLInputElement).value ?? "") === "") { event.preventDefault?.(); hide(); opts.onDismiss?.(); return; }
+      if (target?.getAttribute?.("data-bubble-input") === "true" && !lastDocked && ((target as HTMLInputElement).value ?? "") === "") { event.preventDefault?.(); hide(); opts.onDismiss?.(); return; }
     }
-    if (key !== "Enter" || composing) return;
+    if (target?.getAttribute?.("data-bubble-input") !== "true" || key !== "Enter" || composing) return;
     event.preventDefault?.();
     opts.onBubbleSubmitInput?.(target);
   };
@@ -431,6 +427,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     } catch {}
     const nextDynamicHtml = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
     if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
+    s.armorySlot.innerHTML = vm.armoryHtml || ""; s.armorySlot.hidden = !vm.armoryHtml;
+    s.slashBtn.setAttribute("aria-expanded", String(!s.armorySlot.hidden));
     const busy = Boolean(vm.loadingText || vm.busy);
     setBtnDisabled(s.slashBtn, false);
     setBtnDisabled(s.askBtn, busy);

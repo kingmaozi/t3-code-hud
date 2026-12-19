@@ -1,7 +1,6 @@
 import type { PluginContext } from "../drawer/types";
 import type { CompanionClient, LoadedScope } from "./companion-client";
 import type { GhostSuggestController } from "./ghost-suggest";
-import type { PredictTabResult } from "./supervision";
 import { scopeSignatureOf, type CompanionSessionMeta } from "./protocol-v3";
 import { extractRouteEnvId, isRecord, sameEnvironment, type CompanionScopeInput, type CompanionScopeResult, type CompanionThreadState } from "./types";
 import { projectionIdentity, type createRemoteProjectionReader } from "./remote-projection";
@@ -310,53 +309,46 @@ export function getCompanionScopeFlags(): ScopeFlagStore {
   return store;
 }
 
-export async function runFastTabPredict(input: {
-  readonly client: CompanionClient;
-  readonly targetSeq: number;
-  readonly isDisposed: () => boolean;
-  readonly isAutopilotEffective: () => boolean;
-  readonly isTaskRunning?: () => boolean;
-  readonly getGhost: () => GhostSuggestController | null;
-}): Promise<PredictTabResult> {
-  const { client, targetSeq, isDisposed, isAutopilotEffective, isTaskRunning, getGhost } = input;
-  if (isDisposed() || !client.isProtocolV3() || isTaskRunning?.() === true || isAutopilotEffective()) return "skipped";
-  const tsBefore = client.state.threadState;
-  if (!tsBefore || tsBefore.muted || tsBefore.supervisionLevel === "l2") return "skipped";
-  const atGeneration = tsBefore.generation;
-  const builtBefore = client.scopeNow();
-  if (!builtBefore.ok) return "skipped";
-  const atEpoch = client.epoch();
-  const atSig = scopeSignatureOf(builtBefore.scope);
-  let res: Record<string, unknown>;
-  try {
-    res = await client.callRpc("companion:tab:predict", {}, { op: "tab-predict" });
-  } catch {
-    return "retry";
-  }
-  if (isDisposed() || client.epoch() !== atEpoch) return "retry";
-  const builtAfter = client.scopeNow();
-  if (!builtAfter.ok || scopeSignatureOf(builtAfter.scope) !== atSig) return "retry";
-  if (!client.isProtocolV3() || isTaskRunning?.() === true || isAutopilotEffective()) return "skipped";
-  const ts = client.state.threadState;
-  const sync = ts?.sync;
-  if (!ts || ts.muted || ts.supervisionLevel === "l2" || ts.generation !== atGeneration || !sync || sync.sequence !== targetSeq) return "skipped";
-  if (sync.state !== "idle" && sync.state !== "candidate_done") return "skipped";
-  const ghost = getGhost();
-  if (!ghost || ghost.currentCandidate() !== null || ghost.wasDismissed(targetSeq, atSig) || !ghost.isComposerEmpty()) return "skipped";
-  const rawTab = res["tabSuggestion"];
-  if (isRecord(rawTab)) {
-    const seq = typeof rawTab["sequence"] === "number" && Number.isFinite(rawTab["sequence"]) ? rawTab["sequence"] : 0;
-    const text = typeof rawTab["text"] === "string" ? rawTab["text"] : "";
-    if (seq === targetSeq && text.trim()) {
-      const tabSuggestion = { sequence: seq, text };
-      client.state.threadState = { ...ts, tabSuggestion };
-      const shown = ghost.showLive(text, client, isAutopilotEffective, { automatic: true, isTaskRunning });
-      return shown ? "shown" : "skipped";
+/** Only an explicitly authorized local L2 session may request automatic analysis. */
+export function createL2Trigger(
+  client: CompanionClient, enabled: () => boolean,
+  analyze: (mode: "director" | "translate_question") => Promise<void>,
+): () => void {
+  let last = "", attempts = 0, retryAt = 0;
+  return () => {
+    const { threadState: ts, settings, busyOp, lastFinal } = client.state;
+    const target = client.loadedScope(), sync = ts?.sync;
+    if (!ts || ts.askFinal || !sync || !settings || !target || target.remote || busyOp || !enabled() || !isLiveTarget(client, target)) return;
+    if (ts.rounds >= settings.supervision.maxRounds || sync.sequence <= Math.max(0, ts.analyzedThrough)
+      || !["idle", "candidate_done", "waiting_user"].includes(sync.state)) return;
+    const key = `${target.atEpoch}:${target.sig}:${sync.sequence}`;
+    if (last !== key) { last = key; attempts = 0; retryAt = 0; }
+    if (attempts >= 3 || Date.now() < retryAt) return;
+    attempts++; retryAt = Infinity;
+    const retryIfFailed = (): void => {
+      if (last === key && isLiveTarget(client, target) && client.state.lastFinal === lastFinal) retryAt = Date.now() + 10000;
+    };
+    void analyze(sync.state === "waiting_user" ? "translate_question" : "director").then(retryIfFailed, retryIfFailed);
+  };
+}
+
+export function createTabFollowups(ctx: PluginContext, client: CompanionClient, active: () => boolean) {
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const cancel = (): void => {
+    for (const timer of timers) ctx.cancelTimer(timer);
+    timers.clear();
+  };
+  const schedule = (): void => {
+    cancel();
+    const epoch = client.epoch();
+    for (const delay of [3000, 6500]) {
+      const timer = ctx.later(() => {
+        if (timers.delete(timer) && epoch === client.epoch() && active()) void client.loadThread({ steady: true });
+      }, delay);
+      timers.add(timer);
     }
-  }
-  if (res["pending"] === true) return "pending";
-  if (res["skipped"]) return "skipped";
-  return "retry";
+  };
+  return { cancel, schedule };
 }
 
 export function restoreTabSuggestion(input: {
@@ -367,10 +359,31 @@ export function restoreTabSuggestion(input: {
 }): void {
   const { client, ghost, isTaskRunning, isAutopilotEffective } = input;
   const ts = client.state.threadState, tab = ts?.tabSuggestion;
-  if (!ts || !tab || !ghost || ts.muted || tab.sequence !== ts.sync?.sequence) return;
+  if (!ts || ts.askFinal || !tab || !ghost || ts.muted || tab.sequence !== ts.sync?.sequence) return;
   if (!client.isProtocolV3() || isTaskRunning() || isAutopilotEffective() || ts.supervisionLevel === "l2") return;
   if (ts.sync?.state === "running" || ts.sync?.state === "waiting_user") return;
   const built = client.scopeNow(), sig = built.ok ? scopeSignatureOf(built.scope) : "";
-  if (ghost.currentCandidate() || ghost.wasDismissed(tab.sequence, sig) || !ghost.isComposerEmpty()) return;
+  if (ghost.currentCandidate() || ghost.wasDismissed(tab.sequence, sig)) return;
+  // showLive checks the editor and IME before rendering, keeping a new candidate suspended while typing.
   ghost.showLive(tab.text, client, isAutopilotEffective, { automatic: true, isTaskRunning });
+}
+
+/** Manual operations must wait for cancellation of an in-flight automatic analysis. */
+export function createCancelBarrier(client: CompanionClient) {
+  let cancelBarrier: Promise<"ok" | "timeout"> | null = null, stopCancel: (() => void) | null = null;
+  const clearCancel = (): void => { stopCancel?.(); stopCancel = null; cancelBarrier = null; };
+  const startCancel = (): void => {
+    clearCancel();
+    client.bumpCancelGeneration();
+    const pending = new Promise<"ok" | "timeout">((resolve, reject) => {
+      const timer = setTimeout(() => resolve("timeout"), 4000);
+      (timer as { unref?: () => void }).unref?.();
+      stopCancel = () => { clearTimeout(timer); resolve("timeout"); };
+      void client.callRpc("companion:cancel", {}, { op: "cancel" }).then(() => resolve("ok"), reject);
+    });
+    cancelBarrier = pending;
+    const release = () => { if (cancelBarrier === pending) clearCancel(); };
+    void pending.then(release, release);
+  };
+  return { start: startCancel, clear: clearCancel, wait: () => cancelBarrier };
 }
