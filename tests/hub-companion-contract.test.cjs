@@ -10156,8 +10156,12 @@ test("Phase45-1: wide workbench default, legacy width rules preserved, and adapt
     ".t3-comp-bubble.is-floating{position:fixed;right:16px;bottom:88px;width:400px",
     ".t3-comp-bubble.is-floating.is-wide{",
     "width:min(780px,calc(100vw - 32px))",
+    "bottom:162px",
+    "z-index:20",
     ".t3-comp-bubble.is-sidechat.is-wide{",
   );
+  const wideSideRule = css.match(/\.t3-comp-bubble\.is-sidechat\.is-wide\{([^}]*)\}/)?.[1] ?? "";
+  includes(wideSideRule, "z-index:20");
   const handle = bubble(h).querySelector(".t3-comp-resize-handle");
   ok(handle);
   root._rect.width = 780;
