@@ -1563,3 +1563,42 @@ fn p1_2_stage3_write_lock_wait_rejects_concurrent_mute_and_block_policy() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn tab_prompt_picks_recommended_direction_instead_of_null_on_followup_choices() -> Result<()> {
+    let f = Fixture::new("tab-prompt-followup-choices")?;
+    f.init_projection(
+        2,
+        &[
+            ("m1", "user", "帮我评估两个池子的方案", 1000),
+            (
+                "m2",
+                "assistant",
+                "最稳下一步是先挂纯只读影子盘跑满周期，不动线上实盘。如果你希望，我可以先落地影子盘方案或先查历史收益差距，你看看先看哪一块？",
+                2000,
+            ),
+        ],
+    )?;
+    f.runner.set_tab_reply(json!({
+        "suggested_reply": "按最稳方案推进，先落地纯只读影子盘跑满观测周期，暂不动线上实盘，同时顺便查清历史收益差距原因。"
+    }))?;
+    let res = call_ok(&f.service, "companion:tab:predict", &f.local_params());
+    assert!(res["tabSuggestion"]["text"].as_str().is_some());
+    let prompt = f
+        .runner
+        .calls
+        .lock()
+        .map_err(|_| Error::Unavailable)?
+        .last()
+        .map(|c| c.prompt.clone())
+        .unwrap_or_default();
+    assert!(
+        !prompt.contains("仅当主 AI 正在提出开放选择题等待老板拍板"),
+        "fast tab prompt must not instruct null on ordinary follow-up choices"
+    );
+    assert!(
+        prompt.contains("不要留 null") && prompt.contains("最稳妥或 AI 推荐"),
+        "fast tab prompt should instruct picking the safest/recommended direction: {prompt}"
+    );
+    Ok(())
+}
