@@ -366,6 +366,26 @@ export function renderDraftStrip(
     `</div></div><pre class="t3-comp-bubble-draft">${esc(draft)}</pre></div>`;
 }
 
+export function renderHistoryDraftTrayHtml(
+  turns: readonly CompanionChatTurn[],
+  opts: {
+    readonly gen?: number;
+    readonly tr: (zh: string, en: string) => string;
+    readonly esc: (value: unknown) => string;
+  },
+): string {
+  const { tr, esc } = opts;
+  const cards: string[] = [];
+  for (let index = 0; index < turns.length; index++) {
+    const turn = turns[index];
+    if (!turn || turn.role !== "assistant") continue;
+    const draft = typeof turn.draftPrompt === "string" ? plainDraftText(turn.draftPrompt) : "";
+    if (!draft) continue;
+    cards.push(renderDraftStrip(draft, tr, esc, { gen: opts.gen ?? 0, index, id: turn.id }));
+  }
+  return cards.join("");
+}
+
 export function renderChatHistoryHtml(
   turns: readonly CompanionChatTurn[],
   opts: {
@@ -385,15 +405,9 @@ export function renderChatHistoryHtml(
   const rows = turns.map((turn, index) => {
     const isUser = turn.role === "user";
     const cls = isUser ? "is-user" : "is-assistant";
-    const who = isUser ? tr("我", "Me") : tr("技术总监", "Tech Director");
+    const who = isUser ? tr("我", "Me") : tr("小人 · Muse 旁听反馈", "Buddy · Muse live");
     const time = formatTurnTime(turn.createdAtMs, esc);
     const idxAttr = ` data-turn-index="${esc(index)}"`;
-    const ref = { gen: opts.gen ?? 0, index, id: turn.id };
-    const fillText = isUser ? "" : historyTurnFillText(turn);
-    const fillLabel = tr("一键填入主输入框", "Fill main composer");
-    const arrowBtn = fillText
-      ? `<button type="button" class="t3-comp-turn-fill-arrow" data-bubble-action="history-fill-draft"${turnAttrs(ref, esc)} title="${esc(fillLabel)}" aria-label="${esc(fillLabel)}">↗</button>`
-      : "";
     const head = `<div class="t3-comp-chat-head"><span class="t3-comp-chat-who">${esc(who)}</span><div class="t3-comp-chat-head-right">${time}</div></div>`;
     let bodyHtml = "";
     let extra = "";
@@ -403,8 +417,6 @@ export function renderChatHistoryHtml(
       bodyHtml = `<div class="t3-comp-chat-body is-formatted">${formatCompanionBodyHtml(turn.text, esc)}</div>`;
       const optionCards = renderOptionCardsHtml(turn.text, esc, opts.busy);
       if (optionCards) extra += optionCards;
-      const draft = typeof turn.draftPrompt === "string" ? plainDraftText(turn.draftPrompt) : "";
-      if (draft) extra += renderDraftStrip(draft, tr, esc, ref);
       if (index === lastAssistantIndex) {
         const rec = extractProseOptions(turn.text).find((o) => o.recommended);
         const chips: string[] = [];
@@ -412,12 +424,12 @@ export function renderChatHistoryHtml(
           chips.push(`<button type="button" class="t3-comp-followup-chip" data-bubble-action="followup-ask" data-followup-prompt="${esc(prompt)}"${busyAttr}>${esc(label)}</button>`);
         };
         addChip(tr("展开细说", "Elaborate"), tr("展开细说刚才的建议，把关键步骤讲得更具体一点。", "Elaborate on the previous advice with more concrete steps."));
-        addChip(tr("帮我写给主 AI", "Draft for main AI"), tr("帮我写给主 AI：把刚才的结论整理成可直接发给主 AI 的指令。", "Write it for the main AI: turn the conclusion into a ready-to-send instruction."));
+        addChip(tr("帮我写给主 AI", "Draft for main AI"), tr("帮我写给主 AI：把刚才的结论整理成可直接交给主 AI 的指令。", "Write it for the main AI: turn the conclusion into a ready-to-send instruction."));
         if (rec) addChip(tr("按推荐推进", "Use recommended"), optionPromptFor(rec.label));
         extra += `<div class="t3-comp-followups">${chips.join("")}</div>`;
       }
     }
-    return `<div class="t3-comp-ask-turn ${cls}"${idxAttr}>${isUser ? head + bodyHtml : turnGrid(head + bodyHtml + extra, arrowBtn)}</div>`;
+    return `<div class="t3-comp-ask-turn ${cls}"${idxAttr}>${head + bodyHtml + extra}</div>`;
   }).join("");
   return `<div class="t3-comp-ask-history t3-comp-chat-history">${rows}</div>`;
 }

@@ -2391,7 +2391,7 @@ test("Wave4B R2 P1-03: autopilot bar fixed outside scroll container; scroll pres
 
   h.instance.dispose(); m.shell.remove();
   const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
-  includes(renderSrc, 'renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody');
+  includes(renderSrc, "export function renderBubbleTopMarkup", "renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers)", '`<div class="t3-comp-bubble-scroll">` + scrollBody');
   excludes(renderSrc, '`<div class="t3-comp-bubble-scroll">` + autopilotBar + scrollBody');
   const bubbleSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble.ts"), "utf8");
   includes(bubbleSrc, "lastTurnsCount", "prevScrollTop", "nextTurnsCount > lastTurnsCount", "Math.min(prevScrollTop, sc.scrollHeight)");
@@ -2425,7 +2425,7 @@ test("Wave4B R2 NOTE-2: starter pills preserve unsent draft; normal ask still cl
   eq(bubbleInput(h).value, "");
   h.instance.dispose();
   const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
-  includes(renderSrc, "!cleanDraft", "!vm.primaryLabel", "!vm.evidenceText", "!vm.statusText", "vm.refs.length === 0");
+  includes(renderSrc, "turnList.length === 0 && !historyHtml && !bodyHtml && !vm.loadingText && !vm.errorText && !vm.strategyCandidateHtml", "export function renderBubbleTrayMarkup");
   const flowSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-flow.ts"), "utf8");
   includes(flowSrc, "runAsk(t, false)");
 });
@@ -3349,11 +3349,13 @@ test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", a
   setBubbleInput(h2, "帮我看看小窗");
   bubbleAction(h2, "bubble-ask"); await sleep(60);
   const html = bubble(h2).innerHTML;
-  includes(html, "t3-comp-draft-card", "发给主 AI", 'data-bubble-action="history-fill-draft"', ">一键填入</button>", '<pre class="t3-comp-bubble-draft">让小窗默认靠右停好</pre>');
-  const fillBtns = bubble(h2).querySelectorAll('[data-bubble-action="history-fill-draft"]');
-  ok(fillBtns.length >= 2, "assistant turn arrow and compact draft card fill button both rendered");
-  eq(bubble(h2).querySelectorAll(".t3-comp-turn-fill-arrow").length, 1, "assistant turn arrow button rendered");
-  ok(bubble(h2).querySelectorAll(".t3-comp-draft-card-btn").some((b) => b.getAttribute("data-bubble-action") === "history-fill-draft"), "compact draft card fill button rendered");
+  const chatPane = bubble(h2).querySelector(".t3-comp-pane-chat");
+  const trayPane = bubble(h2).querySelector(".t3-comp-pane-tray");
+  ok(chatPane && trayPane, "split chat and tray panes rendered");
+  excludes(chatPane.innerHTML, "t3-comp-draft-strip", "t3-comp-turn-fill-arrow", "发给主 AI", "一键填入");
+  includes(trayPane.innerHTML, "t3-comp-draft-strip", "发给主 AI", 'data-bubble-action="history-fill-draft"', ">一键填入</button>", '<pre class="t3-comp-bubble-draft">让小窗默认靠右停好</pre>');
+  eq(bubble(h2).querySelectorAll(".t3-comp-turn-fill-arrow").length, 0, "no inline fill arrows in V5 split chat");
+  ok(trayPane.querySelectorAll(".t3-comp-draft-card-btn").some((b) => b.getAttribute("data-bubble-action") === "history-fill-draft"), "compact draft card fill button rendered in tray");
   excludes(html, "【大白话目标（可直接改）】", "【给主 AI 的工程细节】", "展开给执行 AI 看的技术明细", "工程细节XYZ", '<details class="t3-comp-details">');
   primary(h2); await sleep();
   eq(comp.calls.dispatch.at(-1).text, "让小窗默认靠右停好", "fill must insert only the plain draft");
@@ -8571,45 +8573,35 @@ test("Wave5B-1: prose wall splits into lead/list/notes, escapes payloads, and re
   h2.instance.dispose();
 });
 
-test("Wave5B-2: every assistant turn has right arrow fill, draft card copy/rephrase work, never auto-sends", async () => {
+test("Wave5B-2: pure chat has zero arrows/draft strips; tray draft card fill/copy/rephrase work, never auto-sends", async () => {
   const h = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
-  const comp = h.mountComposer(); openBubble(h); await sleep(60);
-  const html = bubble(h).innerHTML;
-  eq((html.match(/class="t3-comp-turn-fill-arrow"/g) || []).length, 2, "both assistant turns (draft + plain) carry the right arrow");
-  eq((html.match(/class="t3-comp-draft-strip"/g) || []).length, 1, "one compact draft card");
-  includes(html, "发给主 AI", ">一键填入</button>", ">复制</button>", ">换个说法</button>", '<pre class="t3-comp-bubble-draft">把报表导出来</pre>');
-  excludes(html, "明细ABC");
-  const arrows = bubble(h).querySelectorAll(".t3-comp-turn-fill-arrow");
-  eq(arrows.length, 2, "both assistant turns carry arrow buttons");
-  eq(bubble(h).querySelectorAll(".t3-comp-draft-card-btn").length, 3, "draft card has fill/copy/rephrase buttons");
-  const plainArrow = arrows.find((b) => b.getAttribute("data-turn-index") === "3");
-  ok(plainArrow, "plain assistant turn arrow exists");
-  bubble(h).dispatch("click", { target: plainArrow }); await sleep(60);
-  eq(comp.calls.dispatch.at(-1)?.text, "第二条普通回复正文", "arrow on a plain assistant turn fills its text");
-  eq(rpcCalls(h, "analyze").length, 0, "fill never auto-sends");
+  h.mountComposer(); openBubble(h); await sleep(60);
+  const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
+  const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
+  ok(chatPane && trayPane, "split chat and tray panes rendered");
+  excludes(chatPane.innerHTML, "t3-comp-turn-fill-arrow", "t3-comp-draft-strip", "发给主 AI", "一键填入", "明细ABC");
+  const trayHtml = trayPane.innerHTML;
+  eq((trayHtml.match(/class="t3-comp-draft-strip"/g) || []).length, 1, "one compact draft card in right tray");
+  includes(trayHtml, "发给主 AI", ">一键填入</button>", ">复制</button>", ">换个说法</button>", '<pre class="t3-comp-bubble-draft">把报表导出来</pre>');
+  excludes(trayHtml, "明细ABC");
+  eq(bubble(h).querySelectorAll(".t3-comp-turn-fill-arrow").length, 0, "no inline fill arrows");
+  eq(trayPane.querySelectorAll(".t3-comp-draft-card-btn").length, 3, "draft card has fill/copy/rephrase buttons");
   h.instance.dispose();
-
-  const h2 = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
-  const comp2 = h2.mountComposer(); openBubble(h2); await sleep(60);
-  const draftArrow = bubble(h2).querySelectorAll(".t3-comp-turn-fill-arrow").find((b) => b.getAttribute("data-turn-index") === "1");
-  ok(draftArrow, "draft assistant turn arrow exists");
-  bubble(h2).dispatch("click", { target: draftArrow }); await sleep(60);
-  eq(comp2.calls.dispatch.at(-1)?.text, "把报表导出来", "arrow on a draft turn fills only the plain draft");
-  excludes(h2.copied.join("\n"), "明细ABC");
-  h2.instance.dispose();
 
   const h2b = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
   const comp2b = h2b.mountComposer(); openBubble(h2b); await sleep(60);
-  const cardFill = bubble(h2b).querySelectorAll(".t3-comp-draft-card-btn").find((b) => b.getAttribute("data-bubble-action") === "history-fill-draft");
-  ok(cardFill, "compact draft card fill button exists");
+  const cardFill = bubble(h2b).querySelector(".t3-comp-pane-tray").querySelectorAll(".t3-comp-draft-card-btn").find((b) => b.getAttribute("data-bubble-action") === "history-fill-draft");
+  ok(cardFill, "compact draft card fill button exists in tray");
   bubble(h2b).dispatch("click", { target: cardFill }); await sleep(60);
   eq(comp2b.calls.dispatch.at(-1)?.text, "把报表导出来", "compact card fill button fills only the plain draft");
+  eq(rpcCalls(h2b, "analyze").length, 0, "fill never auto-sends");
+  excludes(h2b.copied.join("\n"), "明细ABC");
   h2b.instance.dispose();
 
   const h3 = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
   h3.mountComposer(); openBubble(h3); await sleep(60);
-  const copyBtn = bubble(h3).querySelector('[data-bubble-action="history-copy-draft"]');
-  ok(copyBtn, "copy button exists");
+  const copyBtn = bubble(h3).querySelector(".t3-comp-pane-tray").querySelector('[data-bubble-action="history-copy-draft"]');
+  ok(copyBtn, "copy button exists in tray");
   bubble(h3).dispatch("click", { target: copyBtn }); await sleep(40);
   ok(h3.copied.some((t) => t === "把报表导出来"), "copy button copies the plain draft");
   excludes(h3.copied.join("\n"), "明细ABC");
@@ -8617,8 +8609,8 @@ test("Wave5B-2: every assistant turn has right arrow fill, draft card copy/rephr
 
   const h4 = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
   h4.mountComposer(); openBubble(h4); await sleep(60);
-  const rephraseBtn = bubble(h4).querySelector('[data-bubble-action="history-rephrase-draft"]');
-  ok(rephraseBtn, "rephrase button exists");
+  const rephraseBtn = bubble(h4).querySelector(".t3-comp-pane-tray").querySelector('[data-bubble-action="history-rephrase-draft"]');
+  ok(rephraseBtn, "rephrase button exists in tray");
   bubble(h4).dispatch("click", { target: rephraseBtn }); await sleep(80);
   eq(rpcCalls(h4, "rewrite").length, 1, "rephrase triggers companion:rewrite");
   eq(rpcCalls(h4, "rewrite").at(-1).text, "把报表导出来", "rephrase sends the plain draft text");
@@ -8829,9 +8821,11 @@ test("Wave5B-5: draft text has no delegated fill action", async t => {
   const h = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
   t.after(() => h.instance.dispose());
   h.mountComposer(); openBubble(h); await flushRpc();
-  const html = bubble(h).innerHTML;
-  includes(html, '<div class="t3-comp-draft-strip">', '<pre class="t3-comp-bubble-draft">把报表导出来</pre>');
-  eq((html.match(/data-bubble-action="history-fill-draft"/g) || []).length, 3, "two arrows and one fill button only");
+  const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
+  const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
+  excludes(chatHtml, "history-fill-draft", "t3-comp-draft-strip");
+  includes(trayHtml, '<div class="t3-comp-draft-strip">', '<pre class="t3-comp-bubble-draft">把报表导出来</pre>');
+  eq((trayHtml.match(/data-bubble-action="history-fill-draft"/g) || []).length, 1, "one tray fill button only");
 });
 
 test("Wave5B-5: draft copy rejection is handled without filling the composer", async t => {
@@ -8915,9 +8909,13 @@ test("Phase1B-3: Markdown hierarchy, safe inline formatting, sticky arrow, clean
   const h = await mounted(w5bHistoryRpc([{ id: 1, role: "assistant", text, draftPrompt: "纯文本" }]));
   t.after(() => h.instance.dispose()); h.mountComposer(); openBubble(h);
   const html = bubble(h).innerHTML;
-  includes(html, "t3-comp-md-intro", '<h4 class="t3-comp-md-h"><strong>大标题</strong>', '<h4 class="t3-comp-md-h">标题二',
+  const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
+  const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
+  includes(chatHtml, "t3-comp-md-intro", '<h4 class="t3-comp-md-h"><strong>大标题</strong>', '<h4 class="t3-comp-md-h">标题二',
     'class="t3-comp-md-sub"', 'class="t3-comp-md-num">1.', '<ul class="t3-comp-md-ul">', '<span class="t3-comp-md-chip">abc</span>',
-    "&lt;script&gt;&lt;img onerror=x&gt;", "<strong>&lt;svg onload=x&gt;</strong>", 'class="t3-comp-turn-grid"', 'class="t3-comp-right-rail"', ">↗</button>", "t3-comp-draft-strip");
+    "&lt;script&gt;&lt;img onerror=x&gt;", "<strong>&lt;svg onload=x&gt;</strong>");
+  excludes(chatHtml, 'class="t3-comp-turn-grid"', 'class="t3-comp-right-rail"', ">↗</button>", "t3-comp-draft-strip", "一键填入", "t3-comp-draft-card-label");
+  includes(trayHtml, "t3-comp-draft-strip", "一键填入", "发给主 AI");
   excludes(html, "<script>", "<img ", "<svg ", "🗑", "t3-comp-chat-clear-row");
   includes(html.slice(0, html.indexOf("t3-comp-bubble-scroll")), 'data-bubble-action="chat-clear"', 'title="新开一聊"', ">↺</button>");
   deep(extractProseOptions(text).map(o => [o.detail, o.recommended]), [["保留本地数据", true], ["另做一份备份", false]]);
@@ -9047,15 +9045,17 @@ test("Phase1B-1c: a slow history request does not delay the prewarmed suggestion
   eq(rpcCalls(h, "analyze").length + rpcCalls(h, "tab:predict").length, 0);
 });
 
-test("Phase1B-3b: the current answer also has a sticky fill arrow and compact draft controls", async t => {
+test("Phase1B-3b: current answer prose stays in chat pane while compact draft controls live in right tray", async t => {
   const h = await mounted(); const m = h.mountComposer();
   t.after(() => { h.instance.dispose(); m.shell.remove(); });
   click(h, "analyze"); await flushRpc();
-  const html = bubble(h).innerHTML;
-  includes(html, "t3-comp-turn-grid", "t3-comp-right-rail", "t3-comp-draft-strip", ">复制</button>", ">换个说法</button>");
+  const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
+  const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
+  excludes(chatHtml, "t3-comp-turn-grid", "t3-comp-right-rail", "t3-comp-turn-fill-arrow", "t3-comp-draft-strip", "一键填入", "发给主 AI");
+  includes(trayHtml, "t3-comp-draft-strip", ">一键填入</button>", ">复制</button>", ">换个说法</button>");
   bubbleAction(h, "current-copy-draft"); await flushRpc();
   includes(h.copied.at(-1) ?? "", "请补齐并自测"); eq(m.calls.dispatch.length, 0);
-  bubbleAction(h, "current-fill-draft"); await flushRpc();
+  primary(h); await flushRpc();
   eq(m.calls.dispatch.length, 1); includes(m.calls.dispatch[0].text, "请补齐并自测");
   bubbleAction(h, "current-rephrase-draft"); await flushRpc();
   includes(rpcCalls(h, "rewrite").at(-1).text, "请补齐并自测"); eq(m.calls.dispatch.length, 1);
@@ -9197,20 +9197,22 @@ test("Phase1B-R2 BLOCK-1: a request started from discussion can be cancelled bef
   eq(m.calls.dispatch.length, 0);
 });
 
-test("Phase1B-R2 BLOCK-1: renderer preserves loading, cancel and escaped errors alongside a discussion", () => {
+test("Phase1B-R2 BLOCK-1: renderer separates loading/cancel/errors in chat pane and discussion in right tray", () => {
   const uiRequire = require("node:module").createRequire(path.join(REPO, "hud-ui/package.json"));
   const { outputFiles } = uiRequire("esbuild").buildSync({
     entryPoints: [path.join(REPO, "hud-ui/src/companion/bubble-render.ts")], bundle: true, write: false, format: "iife", globalName: "renderer",
   });
-  const { renderBubbleDynamicMarkup } = vm.runInNewContext(outputFiles[0].text + "\nrenderer");
+  const { renderBubbleDynamicMarkup, renderBubbleTrayMarkup, renderBubbleMarkup } = vm.runInNewContext(outputFiles[0].text + "\nrenderer");
   const { ctx } = createHarness();
-  const markup = renderBubbleDynamicMarkup({
-    refs: [], discussionHtml: "<section>探讨卡仍在</section>", loadingText: "加载中 <script>", errorText: "出错 <img onerror=x>",
-  }, ctx);
-  includes(markup, "加载中 &lt;script&gt;", 'data-bubble-action="bubble-cancel"', 'role="alert"', "出错 &lt;img onerror=x&gt;", "探讨卡仍在");
-  excludes(markup, "<script>", "<img ");
-  ok(markup.indexOf("bubble-cancel") < markup.indexOf("探讨卡仍在"));
-  ok(markup.indexOf('role="alert"') < markup.indexOf("探讨卡仍在"));
+  const vmData = { refs: [], discussionHtml: "<section>探讨卡仍在</section>", loadingText: "加载中 <script>", errorText: "出错 <img onerror=x>" };
+  const chatMarkup = renderBubbleDynamicMarkup(vmData, ctx);
+  includes(chatMarkup, "加载中 &lt;script&gt;", 'data-bubble-action="bubble-cancel"', 'role="alert"', "出错 &lt;img onerror=x&gt;");
+  excludes(chatMarkup, "<script>", "<img ", "探讨卡仍在");
+  const trayMarkup = renderBubbleTrayMarkup(vmData, ctx);
+  includes(trayMarkup, "探讨卡仍在");
+  const full = renderBubbleMarkup(vmData, ctx);
+  ok(full.indexOf("bubble-cancel") < full.indexOf("探讨卡仍在"));
+  ok(full.indexOf('role="alert"') < full.indexOf("探讨卡仍在"));
 });
 
 // Phase 2B — private project Wiki and high-risk decisions through the real bubble.
@@ -9470,21 +9472,21 @@ for (const via of ["close", "outside", "Escape", "mascot"]) {
   });
 }
 
-for (const selector of [".t3-comp-draft-card-btn", ".t3-comp-turn-fill-arrow"]) {
-  test("CompanionUI: " + selector + " fills during private waiting_user while real composer guards stay active", async t => {
-    const { h, m } = await phase2Mount(t, (a, p) => a.endsWith(":analyze")
-      ? { ok: true, analysis: { schema_version: 3, verdict: "waiting_user", text: "私聊中待确认", refs: [] } } : w7bChatRpc(a, p));
-    click(h, "analyze"); await flushRpc();
-    includes(bubble(h).innerHTML, "discussion-submit"); bubbleAction(h, "view-chat");
-    const fill = () => w3bClick(h, bubble(h).querySelector(selector));
-    fill(); await flushRpc();
-    deep(m.calls.dispatch.map(d => d.text), ["把报表导出来"]); deep(h.copied, []);
-    m.shell.setAttribute("data-answering-question", "true");
-    fill(); await flushRpc();
-    eq(m.calls.dispatch.length, 1); deep(h.copied, ["把报表导出来"]);
-    includes(h.toasts.at(-1), "AI 正在等你回答", "已复制到剪贴板");
-  });
-}
+test("CompanionUI: tray .t3-comp-draft-card-btn fills during private waiting_user while inline arrow stays absent and guards stay active", async t => {
+  const { h, m } = await phase2Mount(t, (a, p) => a.endsWith(":analyze")
+    ? { ok: true, analysis: { schema_version: 3, verdict: "waiting_user", text: "私聊中待确认", refs: [] } } : w7bChatRpc(a, p));
+  click(h, "analyze"); await flushRpc();
+  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "discussion-submit");
+  eq(bubble(h).querySelector(".t3-comp-turn-fill-arrow"), null, "inline chat fill arrow removed in V5");
+  bubbleAction(h, "view-chat");
+  const fill = () => w3bClick(h, bubble(h).querySelector(".t3-comp-pane-tray").querySelector(".t3-comp-draft-card-btn"));
+  fill(); await flushRpc();
+  deep(m.calls.dispatch.map(d => d.text), ["把报表导出来"]); deep(h.copied, []);
+  m.shell.setAttribute("data-answering-question", "true");
+  fill(); await flushRpc();
+  eq(m.calls.dispatch.length, 1); deep(h.copied, ["把报表导出来"]);
+  includes(h.toasts.at(-1), "AI 正在等你回答", "已复制到剪贴板");
+});
 
 test("CompanionUI: unchanged 600ms refresh and menu repaint keep live draft nodes; same-id edits invalidate all old actions", async t => {
   let turns = W7B_T1_TURNS;
@@ -10136,7 +10138,7 @@ test("Phase4-12: acceptance checks never leak across projects (reset/syncChecked
   eq(checkedCount(), 1, "project A checks restored from its own storage");
 });
 
-// ---- Phase 4.5: 780px wide workbench, listen-strip clear/panorama pills, hero cards, Esc focus fix ----
+// ---- Phase 4.5: 860px wide split workbench, listen-strip clear pill, hero cards, Esc focus fix ----
 test("Phase45-1: wide workbench default, legacy width rules preserved, and adaptive resize clamp", async t => {
   const h = await mounted(); t.after(() => h.instance.dispose());
   h.mountComposer(); openBubble(h); await sleep();
@@ -10144,7 +10146,7 @@ test("Phase45-1: wide workbench default, legacy width rules preserved, and adapt
   ok(root);
   ok(root.classList.contains("is-floating"), "default opens floating");
   ok(!root.classList.contains("is-sidechat"), "default is not docked");
-  ok(root.classList.contains("is-wide"), "default opens wide 780px workbench");
+  ok(root.classList.contains("is-wide"), "default opens wide 860px split workbench");
   bubbleAction(h, "toggle-dock"); await sleep();
   ok(root.classList.contains("is-sidechat") && root.classList.contains("is-wide"), "docked preserves is-wide");
   bubbleAction(h, "toggle-dock"); await sleep();
@@ -10155,19 +10157,20 @@ test("Phase45-1: wide workbench default, legacy width rules preserved, and adapt
     ".t3-comp-bubble.is-sidechat{position:fixed;top:52px;right:12px;bottom:14px;width:416px",
     ".t3-comp-bubble.is-floating{position:fixed;right:16px;bottom:88px;width:400px",
     ".t3-comp-bubble.is-floating.is-wide{",
-    "width:min(780px,calc(100vw - 32px))",
+    "width:min(860px,calc(100vw - 32px))",
     "bottom:162px",
     "z-index:20",
     ".t3-comp-bubble.is-sidechat.is-wide{",
+    "width:min(860px,calc(100vw - 24px))",
   );
   const wideSideRule = css.match(/\.t3-comp-bubble\.is-sidechat\.is-wide\{([^}]*)\}/)?.[1] ?? "";
   includes(wideSideRule, "z-index:20");
   const handle = bubble(h).querySelector(".t3-comp-resize-handle");
   ok(handle);
-  root._rect.width = 780;
+  root._rect.width = 860;
   handle.dispatch("pointerdown", { clientX: 500, pointerId: 11, preventDefault() {} });
   handle.dispatch("pointermove", { clientX: 350 });
-  eq(root.style.width, "930px", "wide workbench drags smoothly above 640px");
+  eq(root.style.width, "1010px", "wide workbench drags smoothly above 640px");
   handle.dispatch("pointermove", { clientX: -400 });
   eq(root.style.width, "1040px", "wide workbench clamps at 1040px");
   handle.dispatch("pointerup", { pointerId: 11 });
@@ -10178,7 +10181,7 @@ test("Phase45-1: wide workbench default, legacy width rules preserved, and adapt
   handle.dispatch("pointerup", { pointerId: 12 });
 });
 
-test("Phase45-2: listen-strip has flex:none, clear pill (no trash emoji) triggers chat:clear, and panorama accent pill", async t => {
+test("Phase45-2: left pane bar has clear pill (no trash emoji) triggering chat:clear, listen-strip has flex:none + 0 干扰, tray has panorama CTA", async t => {
   const { h } = await phase2Mount(t, a => {
     if (a === "companion:wiki:get") return phase3Wiki();
     if (a === "companion:chat:history") return { ok: true, turns: [{ role: "user", text: "待清屏历史" }], total: 1 };
@@ -10188,33 +10191,34 @@ test("Phase45-2: listen-strip has flex:none, clear pill (no trash emoji) trigger
   const css = h.styles.join("\n");
   const stripRule = css.match(/\.t3-comp-listen-strip\{([^}]*)\}/)?.[1] ?? "";
   includes(stripRule, "flex:none");
-  const html = bubble(h).innerHTML;
-  const stripStart = html.indexOf("t3-comp-listen-strip");
-  ok(stripStart >= 0, "listen strip rendered");
-  const stripHtml = html.slice(stripStart, html.indexOf("t3-comp-bubble-scroll"));
-  includes(stripHtml, "清屏", 'data-bubble-action="chat-clear"', 'data-bubble-action="wiki-panorama-open"', "is-accent");
-  excludes(stripHtml, "🗑");
-  const clearPill = bubble(h).querySelectorAll('[data-bubble-action="chat-clear"]').find(el => el.classList.contains("t3-comp-strip-btn"));
+  const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
+  const headHtml = chatHtml.slice(0, chatHtml.indexOf("t3-comp-bubble-scroll"));
+  includes(headHtml, "💬 侧边私聊", "⚡ Muse 实时旁听", "清屏", 'data-bubble-action="chat-clear"', "t3-comp-listen-strip", "0 干扰");
+  excludes(headHtml, "🗑");
+  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, 'data-bubble-action="wiki-panorama-open"', "t3-comp-tray-cta");
+  const clearPill = bubble(h).querySelector(".t3-comp-pane-chat").querySelectorAll('[data-bubble-action="chat-clear"]').find(el => el.classList.contains("t3-comp-strip-btn"));
   ok(clearPill, "explicit 清屏 pill rendered");
   bubble(h).dispatch("click", { target: clearPill }); await flushRpc();
   eq(rpcCalls(h, "chat:clear").length, 1, "clear pill triggers chat:clear RPC");
 });
 
-test("Phase45-3: welcome hero shows 3 focus cards and 5 board pills opening target panorama tab, hides with history", async t => {
+test("Phase45-3: welcome hero shows 3 focus cards in left chat (hides with history) and 5 board pills live permanently in right tray", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
-  const html = bubble(h).innerHTML;
-  includes(html, "t3-comp-hero-grid", "t3-comp-hero-boards", "问进度", "立项拍板", "查漏防偏",
+  const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
+  const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
+  includes(chatHtml, "t3-comp-hero-grid", "问进度", "立项拍板", "查漏防偏",
     'data-bubble-action="starter-progress"', 'data-bubble-action="starter-next"', 'data-bubble-action="starter-check"');
-  eq(bubble(h).querySelectorAll(".t3-comp-hero-card").length >= 0, true);
-  eq((html.match(/class="t3-comp-hero-card[ "]/g) ?? []).length, 3, "3 hero focus cards");
+  eq((chatHtml.match(/class="t3-comp-hero-card[ "]/g) ?? []).length, 3, "3 hero focus cards in left chat");
+  excludes(chatHtml, "t3-comp-hero-boards");
+  includes(trayHtml, "t3-comp-tray-boards");
   for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
-    includes(html, `data-pano-tab="${tab}"`);
+    includes(trayHtml, `data-pano-tab="${tab}"`);
   }
-  const reqsPill = bubble(h).querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
-  ok(reqsPill, "reqs board shortcut pill rendered");
+  const reqsPill = bubble(h).querySelector(".t3-comp-pane-tray").querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
+  ok(reqsPill, "reqs board shortcut pill rendered in right tray");
   bubble(h).dispatch("click", { target: reqsPill }); await flushRpc();
-  ok(panoHost(h), "panorama opened directly from hero board pill");
+  ok(panoHost(h), "panorama opened directly from tray board pill");
   const activeReqs = panoHost(h).querySelectorAll('[data-bubble-action="wiki-panorama-tab"]')
     .find(el => el.getAttribute("data-pano-tab") === "reqs");
   eq(activeReqs?.getAttribute("aria-pressed"), "true", "reqs tab activated directly");
@@ -10223,7 +10227,8 @@ test("Phase45-3: welcome hero shows 3 focus cards and 5 board pills opening targ
   const { h: h2 } = await phase2Mount(t, a => a === "companion:chat:history"
     ? { ok: true, turns: [{ role: "user", text: "已有历史" }], total: 1 } : null);
   openBubble(h2); await flushRpc();
-  excludes(bubble(h2).innerHTML, "问进度", "t3-comp-hero-grid", "t3-comp-hero-boards");
+  excludes(bubble(h2).querySelector(".t3-comp-pane-chat").innerHTML, "问进度", "t3-comp-hero-grid");
+  includes(bubble(h2).querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-tray-boards", 'data-pano-tab="reqs"');
 });
 
 test("Phase45-4: Escape on panorama restores focus to live panorama button when original trigger is unmounted", async t => {
@@ -10244,4 +10249,108 @@ test("Phase45-4: Escape on panorama restores focus to live panorama button when 
   ok(h.document.activeElement !== h.document.body, "focus must not drop back to BODY");
   ok(h.document.activeElement !== origBtn, "focus must not point at detached original trigger");
   eq(h.document.activeElement?.getAttribute?.("data-bubble-action"), "wiki-panorama-open", "focus restored to live panorama trigger");
+});
+
+// ---- Phase 5: Demo 1 V5 wide split (pure side-chat left + independent advice & draft tray right) ----
+test("Phase5-1: default opens 860px wide split with simultaneous pure chat left and independent tray right", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
+  const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
+  ok(root && chatPane && trayPane);
+  ok(root.classList.contains("is-wide") && !root.classList.contains("is-compact"), "default is wide split, not compact");
+  eq(chatPane.hidden, false); eq(trayPane.hidden, false);
+  includes(bubble(h).innerHTML, 'data-bubble-action="layout-wide"', 'data-bubble-action="layout-compact"', "◫ 宽屏双栏", "▭ 窄窗双 Tab");
+  includes(chatPane.innerHTML, "💬 侧边私聊", "清屏", "0 干扰", "t3-comp-listen-strip");
+  excludes(chatPane.innerHTML, "🗑", "一键填入", "发给主 AI");
+  includes(trayPane.innerHTML, "💡 建议与待拍板", "运转平稳", "主会话运转平稳", "打开 920px 宽屏全景台 →");
+  for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
+    includes(trayPane.innerHTML, `data-pano-tab="${tab}"`);
+  }
+  excludes(bubble(h).innerHTML, "t3-comp-view-badge");
+  const css = h.styles.join("\n");
+  includes(css, ".t3-comp-bubble.is-floating.is-wide{", "width:min(860px,calc(100vw - 32px))", "width:min(860px,calc(100vw - 24px))");
+});
+
+test("Phase5-2: multi-turn drafts live strictly in right tray blue card; fill-only works and left clear resets tray", async t => {
+  const { h, m } = await phase2Mount(t, a => {
+    if (a === "companion:chat:history") {
+      return {
+        ok: true,
+        turns: [
+          { id: 1, role: "user", text: "帮我看看进度" },
+          { id: 2, role: "assistant", text: "结论：只差补测试", draftPrompt: W7B_DUAL_DRAFT },
+          { id: 3, role: "user", text: "还有呢？" },
+          { id: 4, role: "assistant", text: "先检查边界再收尾", draftPrompt: null },
+        ],
+        total: 4,
+      };
+    }
+    if (a === "companion:chat:clear") return { ok: true, cleared: 4 };
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
+  const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
+  excludes(chatPane.innerHTML, "一键填入", "发给主 AI", "t3-comp-draft-strip", "t3-comp-turn-fill-arrow", "先不管，这样就行");
+  includes(chatPane.innerHTML, "帮我看看进度", "只差补测试", "先检查边界再收尾");
+  includes(trayPane.innerHTML, "t3-comp-tray-card is-blue", "有待看", "发给主 AI", ">一键填入</button>", ">复制</button>", ">换个说法</button>", "让小窗默认靠右停好");
+  excludes(trayPane.innerHTML, "工程细节XYZ");
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  const fillBtn = trayPane.querySelector('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtn, "tray fill button rendered");
+  bubble(h).dispatch("click", { target: fillBtn }); await flushRpc();
+  eq(m.calls.dispatch.length, 1); eq(m.calls.dispatch[0].text, "让小窗默认靠右停好");
+  eq(rpcCalls(h, "analyze").length, analyzeBefore, "fill only, never sends");
+  const clearBtn = chatPane.querySelectorAll('[data-bubble-action="chat-clear"]').find(el => el.classList.contains("t3-comp-strip-btn"));
+  ok(clearBtn);
+  bubble(h).dispatch("click", { target: clearBtn }); await flushRpc();
+  eq(rpcCalls(h, "chat:clear").length, 1);
+  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "运转平稳", "主会话运转平稳");
+  excludes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-tray-card is-blue");
+});
+
+test("Phase5-3: riskAlert renders discussion-submit strictly inside right tray while left history remains visible", async t => {
+  const { h } = await phase2Mount(t, a => {
+    if (a === "companion:thread:state") return { ...defaultRpc(a, {}), riskAlert: phase2Alert };
+    if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "左栏完整历史消息" }, { id: 2, role: "assistant", text: "左栏回复仍清晰可见" }], total: 2 };
+    return null;
+  });
+  await flushRpc();
+  const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
+  const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
+  eq(chatPane.hidden, false); eq(trayPane.hidden, false);
+  includes(chatPane.innerHTML, "左栏完整历史消息", "左栏回复仍清晰可见");
+  excludes(chatPane.innerHTML, "discussion-submit", "t3-comp-discussion", "t3-comp-advice-card", "一键填入");
+  includes(trayPane.innerHTML, "t3-comp-tray-card is-amber", "有待看", "discussion-submit", phase2Alert.boundarySummary, phase2Alert.question);
+});
+
+test("Phase5-4: layout-compact toggles mutually exclusive Chat/Advice tabs preserving input, layout-wide restores split, Memory hides tray", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  const split = bubble(h).querySelector(".t3-comp-split-body");
+  const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
+  const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
+  const inp0 = bubbleInput(h); setBubbleInput(h, "切换布局不丢字");
+  bubbleAction(h, "layout-compact"); await flushRpc();
+  ok(root.classList.contains("is-compact") && !root.classList.contains("is-wide"));
+  ok(split.classList.contains("is-single"));
+  eq(chatPane.hidden, false); eq(trayPane.hidden, true);
+  eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "切换布局不丢字");
+  bubbleAction(h, "view-advice"); await flushRpc();
+  eq(chatPane.hidden, true); eq(trayPane.hidden, false);
+  includes(trayPane.innerHTML, "💡 建议与待拍板");
+  bubbleAction(h, "view-chat"); await flushRpc();
+  eq(chatPane.hidden, false); eq(trayPane.hidden, true);
+  eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "切换布局不丢字");
+  bubbleAction(h, "layout-wide"); await flushRpc();
+  ok(root.classList.contains("is-wide") && !root.classList.contains("is-compact"));
+  ok(!split.classList.contains("is-single"));
+  eq(chatPane.hidden, false); eq(trayPane.hidden, false);
+  bubbleAction(h, "view-steward"); await flushRpc();
+  ok(split.classList.contains("is-single"));
+  eq(chatPane.hidden, false); eq(trayPane.hidden, true);
+  includes(chatPane.innerHTML, "小人独立记忆", "项目 Wiki 规范");
 });

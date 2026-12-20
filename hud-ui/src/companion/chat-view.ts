@@ -140,31 +140,44 @@ export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers)
   const modeLabel = vm.strategyMode === "active"
     ? tr("🚀 积极", "🚀 Active")
     : tr("🛡️ 稳定", "🛡️ Stable");
+  const compact = vm.compactLayout === true;
   const adviceActive = !vm.memoryBookOpen && vm.adviceView === true;
+  const chatActive = !vm.memoryBookOpen && !adviceActive;
   const adviceDot = (vm.adviceCount ?? 0) > 0
     ? `<span class="t3-comp-advice-dot" aria-label="${esc(tr("有待看建议", "Pending advice"))}">•</span>` : "";
-  const listenStrip = !vm.memoryBookOpen && vm.adviceView === false
-    ? `<div class="t3-comp-listen-strip">` +
-      `<span class="t3-comp-listen-main"><span class="t3-comp-listen-dot" aria-hidden="true"></span><span>${esc(vm.remoteMode === true
-        ? tr("远端会话只读旁听 · 侧聊不影响主对话", "Remote read-only listening · side-chat won't affect main chat")
-        : tr("Muse 实时旁听主会话 · 侧聊不影响主对话", "Muse listening live · side-chat won't affect main chat"))}</span></span>` +
-      `<span class="t3-comp-strip-acts">` +
-      `<button type="button" class="t3-comp-strip-btn" data-bubble-action="chat-clear"${vm.busy ? " disabled" : ""}>${esc(tr("清屏", "Clear"))}</button>` +
-      `<button type="button" class="t3-comp-strip-btn is-accent" data-bubble-action="wiki-panorama-open">${esc(tr("⛶ 5大看板全景", "⛶ 5-Board Panorama"))}</button>` +
-      `</span></div>`
-    : "";
   return `<div class="t3-comp-topbar">` +
-    `<button type="button" class="t3-comp-topbar-tab${!vm.memoryBookOpen && vm.adviceView !== true ? " is-active" : ""}" data-bubble-action="view-chat">${esc(tr("对话", "Chat"))}</button>` +
+    `<button type="button" class="t3-comp-topbar-tab${chatActive ? " is-active" : ""}" data-bubble-action="view-chat" aria-pressed="${esc(String(chatActive))}">${esc(tr("对话", "Chat"))}</button>` +
     `<button type="button" class="t3-comp-topbar-tab${adviceActive ? " is-active" : ""}" data-bubble-action="view-advice" aria-pressed="${esc(String(adviceActive))}">${esc(tr("建议", "Advice"))}${adviceDot}</button>` +
-    `<button type="button" class="t3-comp-topbar-tab${vm.memoryBookOpen ? " is-active" : ""}${vm.memoryAttention ? " is-attention" : ""}" data-bubble-action="view-steward">${esc(tr("记忆", "Memory"))}</button>` +
+    `<button type="button" class="t3-comp-topbar-tab${vm.memoryBookOpen ? " is-active" : ""}${vm.memoryAttention ? " is-attention" : ""}" data-bubble-action="view-steward" aria-pressed="${esc(String(Boolean(vm.memoryBookOpen)))}">${esc(tr("记忆", "Memory"))}</button>` +
     `<button type="button" class="t3-comp-mode-capsule" data-bubble-action="strategy-mode-toggle"${modeDisabled}>${esc(modeLabel)}</button>` +
+    `<div class="t3-comp-layout-seg" role="group" aria-label="${esc(tr("布局模式切换", "Layout mode"))}">` +
+    `<button type="button" class="t3-comp-layout-btn${!compact ? " is-active" : ""}" data-bubble-action="layout-wide" aria-pressed="${esc(String(!compact))}">${esc(tr("◫ 宽屏双栏", "◫ Split"))}</button>` +
+    `<button type="button" class="t3-comp-layout-btn${compact ? " is-active" : ""}" data-bubble-action="layout-compact" aria-pressed="${esc(String(compact))}">${esc(tr("▭ 窄窗双 Tab", "▭ Tabs"))}</button></div>` +
     `<span class="t3-comp-topbar-spacer"></span>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="chat-clear" title="${esc(tr("新开一聊", "New chat"))}" aria-label="${esc(tr("新开一聊", "New chat"))}"${vm.busy ? " disabled" : ""}>↺</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="toggle-dock" aria-label="${esc(tr("浮窗/通栏切换", "Toggle floating/docked"))}">◫</button>` +
-    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="wiki-panorama-open" title="${esc(tr("打开 760px 宽屏项目全景台", "Open 760px project panorama"))}" aria-label="${esc(tr("打开 760px 宽屏项目全景台", "Open 760px project panorama"))}">⛶</button>` +
+    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="wiki-panorama-open" title="${esc(tr("打开 920px 宽屏项目全景台", "Open 920px project panorama"))}" aria-label="${esc(tr("打开 920px 宽屏项目全景台", "Open 920px project panorama"))}">⛶</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="open-settings" aria-label="${esc(tr("设置", "Settings"))}">⚙</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="close" aria-label="${esc(tr("关闭", "Close"))}">×</button>` +
-    `</div>` + listenStrip;
+    `</div>`;
+}
+
+export function renderChatPaneHead(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+  if (vm.memoryBookOpen) return "";
+  const { tr, esc } = helpers;
+  const clearDisabled = vm.busy ? " disabled" : "";
+  const listenText = vm.remoteMode === true
+    ? tr("远端会话只读旁听 · 不影响主会话", "Remote read-only listening · won't affect main chat")
+    : tr("已读取主会话最新进展 · 不影响主会话", "Reading main session updates · won't affect main chat");
+  return `<div class="t3-comp-pane-bar">` +
+    `<span class="t3-comp-pane-title">${esc(tr("💬 侧边私聊（仅聊天内容）", "💬 Side-chat (pure chat)"))}</span>` +
+    `<span class="t3-comp-pane-acts">` +
+    `<span class="t3-comp-pill is-blue">${esc(tr("⚡ Muse 实时旁听", "⚡ Muse live"))}</span>` +
+    `<button type="button" class="t3-comp-strip-btn" data-bubble-action="chat-clear"${clearDisabled}>${esc(tr("清屏", "Clear"))}</button>` +
+    `</span></div>` +
+    `<div class="t3-comp-listen-strip">` +
+    `<span class="t3-comp-listen-main"><span class="t3-comp-listen-dot" aria-hidden="true"></span><span>${esc(listenText)}</span></span>` +
+    `<span class="t3-comp-listen-tag">${esc(tr("0 干扰", "0 noise"))}</span></div>`;
 }
 
 export function renderL2PauseBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
@@ -191,26 +204,16 @@ export function renderQuickChips(vm: BubbleViewModel, helpers: BubbleEscHelpers)
     ["starter-next", "is-blue", tr("立项拍板", "Decide next"), tr("给出 3 选 1 推荐方案与边界取舍", "Compare 3 options with clear trade-offs")],
     ["starter-check", "is-amber", tr("查漏防偏", "Spot gaps"), tr("核对有没有偏离需求、漏测或碰红线", "Check scope drift, missing tests, or redlines")],
   ];
-  const boards: readonly (readonly [string, string])[] = [
-    ["arch", tr("🏗️ 架构流程图", "🏗️ Architecture")],
-    ["radar", tr("🔍 改动纠偏", "🔍 Change radar")],
-    ["rules", tr("🚦 红绿灯规则", "🚦 Rules wall")],
-    ["reqs", tr("📋 需求看板", "📋 Requirements")],
-    ["accept", tr("✅ 验收打勾", "✅ Acceptance")],
-  ];
   const cardsHtml = cards.map(([action, tone, label, sub]) =>
     `<div class="t3-comp-hero-card ${tone}${busy ? " is-disabled" : ""}">` +
     `<div class="t3-comp-hero-card-top">` +
     `<button type="button" class="t3-comp-hero-card-btn" data-bubble-action="${esc(action)}" aria-describedby="t3-comp-hero-sub-${esc(action)}"${busyDisabled}>${esc(label)}</button>` +
     `<span class="t3-comp-hero-card-arrow" aria-hidden="true">→</span></div>` +
     `<p class="t3-comp-hero-card-sub" id="t3-comp-hero-sub-${esc(action)}">${esc(sub)}</p></div>`).join("");
-  const boardsHtml = boards.map(([tab, label]) =>
-    `<button type="button" class="t3-comp-hero-board-pill" data-bubble-action="wiki-panorama-open" data-pano-tab="${esc(tab)}">${esc(label)}</button>`).join("");
   return `<div class="t3-comp-quick-chips">` +
-    `<div class="t3-comp-hero-head"><h3 class="t3-comp-hero-title">${esc(tr("侧聊指挥台 · 实时读懂当前主会话", "Side-chat Command Deck · Live main session context"))}</h3>` +
-    `<p class="t3-comp-hero-sub">${esc(tr("选一个焦点动作直接开聊，或一键直达 5 大可视化看板", "Pick a focus card to start chatting, or jump straight into the 5 visual boards"))}</p></div>` +
-    `<div class="t3-comp-hero-grid">${cardsHtml}</div>` +
-    `<div class="t3-comp-hero-boards" role="group" aria-label="${esc(tr("直达 5 大可视化看板", "Jump to 5 visual boards"))}">${boardsHtml}</div></div>`;
+    `<div class="t3-comp-hero-head"><h3 class="t3-comp-hero-title">${esc(tr("侧聊只聊人话，建议与草稿在右侧独立箱", "Pure side-chat on the left; advice & drafts live on the right"))}</h3>` +
+    `<p class="t3-comp-hero-sub">${esc(tr("选一个焦点问句直接开聊，不会发给主会话", "Pick a focus card to chat privately without touching the main session"))}</p></div>` +
+    `<div class="t3-comp-hero-grid">${cardsHtml}</div></div>`;
 }
 
 export function renderQuickSkillBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {

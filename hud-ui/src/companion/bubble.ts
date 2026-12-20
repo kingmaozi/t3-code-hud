@@ -4,7 +4,7 @@
 import type { CompanionFinal, CompanionRoute } from "./types";
 import { draftLabel } from "./chat-view";
 import { plainDraftText } from "./chat-history";
-import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel } from "./bubble-render";
+import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, renderBubbleTopMarkup, renderBubbleTrayMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel } from "./bubble-render";
 
 export type { BubbleEscHelpers, BubbleMenuModel, BubbleTone, BubbleViewModel };
 export { renderBubbleMarkup, renderBubbleMenuMarkup };
@@ -25,14 +25,10 @@ export function routeLabelOf(route: CompanionRoute | null | undefined, modelId: 
 
 export function verdictTitle(verdict: CompanionFinal["verdict"], tr: BubbleEscHelpers["tr"]): string {
   switch (verdict) {
-    case "complete":
-      return tr("这一轮达标了", "This turn is complete");
-    case "missing_items":
-      return tr("发现遗漏", "Gaps found");
-    case "waiting_user":
-      return tr("AI 在等你回答", "AI is waiting for your answer");
-    case "insufficient_evidence":
-      return tr("证据还不够，我先不乱猜", "Not enough evidence yet");
+    case "complete": return tr("这一轮达标了", "This turn is complete");
+    case "missing_items": return tr("发现遗漏", "Gaps found");
+    case "waiting_user": return tr("AI 在等你回答", "AI is waiting for your answer");
+    case "insufficient_evidence": return tr("证据还不够，我先不乱猜", "Not enough evidence yet");
   }
 }
 
@@ -102,13 +98,8 @@ export interface BubbleControllerOptions {
 }
 
 export interface BubbleController {
-  show(vm: BubbleViewModel): void;
-  showUnified(vm: BubbleViewModel): void;
-  showMenu(model: BubbleMenuModel): void;
-  hide(): void;
-  clearInput(): void;
-  isVisible(): boolean;
-  dispose(): void;
+  show(vm: BubbleViewModel): void; showUnified(vm: BubbleViewModel): void; showMenu(model: BubbleMenuModel): void;
+  hide(): void; clearInput(): void; isVisible(): boolean; dispose(): void;
 }
 
 function bubbleInputOf(host: HTMLElement): HTMLInputElement | null {
@@ -120,14 +111,17 @@ function bubbleInputOf(host: HTMLElement): HTMLInputElement | null {
 }
 
 interface BubbleShell {
-  readonly root: HTMLElement;
-  readonly handle: HTMLElement;
-  readonly dynamic: HTMLElement;
-  readonly armorySlot: HTMLElement;
-  readonly input: HTMLInputElement;
-  readonly slashBtn: HTMLButtonElement;
-  readonly modelSelect: HTMLSelectElement;
-  readonly askBtn: HTMLButtonElement;
+  readonly root: HTMLElement; readonly handle: HTMLElement;
+  readonly topbarSlot: HTMLElement; readonly splitBody: HTMLElement;
+  readonly paneChat: HTMLElement; readonly paneTray: HTMLElement;
+  readonly dynamic: HTMLElement; readonly armorySlot: HTMLElement;
+  readonly input: HTMLInputElement; readonly slashBtn: HTMLButtonElement;
+  readonly modelSelect: HTMLSelectElement; readonly askBtn: HTMLButtonElement;
+}
+
+function setHidden(el: HTMLElement, hidden: boolean): void {
+  el.hidden = hidden;
+  if (hidden) el.setAttribute?.("hidden", ""); else el.removeAttribute?.("hidden");
 }
 
 interface OutsideEventTarget {
@@ -191,7 +185,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   let shell: BubbleShell | null = null;
   let dragCleanup: (() => void) | null = null;
   let outsideCleanup: (() => void) | null = null;
-  let lastTurnsCount = 0, lastDynamicHtml: string | null = null, lastArmoryHtml = "";
+  let lastTurnsCount = 0, lastTopbarHtml: string | null = null, lastDynamicHtml: string | null = null, lastTrayHtml: string | null = null, lastArmoryHtml = "";
+  let lastCompact: boolean | null = null;
 
   const endDrag = (): void => {
     const fn = dragCleanup;
@@ -205,13 +200,14 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     if (!doc || typeof doc.createElement !== "function") return null;
     endDrag();
     host.innerHTML = "";
-    const root = doc.createElement("div");
-    root.className = "t3-comp-bubble is-floating is-wide";
-    root.setAttribute("role", "dialog");
-    root.setAttribute("aria-label", vm.title);
-    const handle = doc.createElement("div");
-    handle.className = "t3-comp-resize-handle";
-    handle.setAttribute("data-bubble-resize", "true");
+    const makeEl = (tag: string, cls: string, attrs?: Record<string, string>): HTMLElement => {
+      const el = doc.createElement(tag);
+      el.className = cls;
+      if (attrs) for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      return el;
+    };
+    const root = makeEl("div", "t3-comp-bubble is-floating is-wide", { role: "dialog", "aria-label": vm.title });
+    const handle = makeEl("div", "t3-comp-resize-handle", { "data-bubble-resize": "true" });
     handle.addEventListener?.("pointerdown", (event: Event) => {
       if (disposed) return;
       endDrag();
@@ -244,43 +240,32 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
         } catch {}
       };
     });
-    const dynamic = doc.createElement("div");
-    dynamic.className = "t3-comp-bubble-dynamic";
-    const armorySlot = doc.createElement("div");
-    armorySlot.className = "t3-comp-armory-slot";
-    const form = doc.createElement("div");
-    form.className = "t3-comp-ask-form";
-    const input = doc.createElement("input") as HTMLInputElement;
-    input.className = "t3-comp-bubble-input";
-    input.setAttribute("type", "text");
-    input.setAttribute("data-bubble-input", "true");
-    input.setAttribute("placeholder", opts.tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…"));
+    const topbarSlot = makeEl("div", "t3-comp-topbar-slot");
+    const splitBody = makeEl("div", "t3-comp-split-body");
+    const paneChat = makeEl("div", "t3-comp-pane-chat", { role: "region", "aria-label": opts.tr("侧边私聊", "Side-chat") });
+    const paneTray = makeEl("div", "t3-comp-pane-tray", { role: "region", "aria-label": opts.tr("建议与待拍板", "Advice and decisions") });
+    const dynamic = makeEl("div", "t3-comp-bubble-dynamic");
+    const armorySlot = makeEl("div", "t3-comp-armory-slot");
+    const form = makeEl("div", "t3-comp-ask-form");
+    const input = makeEl("input", "t3-comp-bubble-input", { type: "text", "data-bubble-input": "true", placeholder: opts.tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…") }) as HTMLInputElement;
     input.value = vm.askDraft ?? "";
-    const makeBtn = (cls: string, action: string, label: string): HTMLButtonElement => {
-      const b = doc.createElement("button") as HTMLButtonElement;
-      b.setAttribute("type", "button");
-      b.className = cls;
-      b.setAttribute("data-bubble-action", action);
+    const makeBtn = (cls: string, action: string, label: string, aria: string): HTMLButtonElement => {
+      const b = makeEl("button", cls, { type: "button", "data-bubble-action": action, "aria-label": aria }) as HTMLButtonElement;
       b.textContent = label;
       return b;
     };
-    const slashBtn = makeBtn("t3-comp-slash-btn", "open-armory", "/");
-    slashBtn.setAttribute("aria-label", opts.tr("/ 兵器库", "/ Armory"));
-    const modelSelect = doc.createElement("select");
-    modelSelect.setAttribute("data-bubble-setting", "modelOverride");
-    modelSelect.setAttribute("aria-label", opts.tr("模型胶囊", "Model capsule"));
-    modelSelect.className = "t3-comp-model-capsule";
-    const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", "↑");
-    askBtn.setAttribute("aria-label", opts.tr("发送", "Send"));
-    const actions = doc.createElement("div");
-    actions.className = "t3-comp-ask-actions";
-    actions.appendChild(slashBtn);
-    actions.appendChild(modelSelect);
-    actions.appendChild(askBtn);
+    const slashBtn = makeBtn("t3-comp-slash-btn", "open-armory", "/", opts.tr("/ 兵器库", "/ Armory"));
+    const modelSelect = makeEl("select", "t3-comp-model-capsule", { "data-bubble-setting": "modelOverride", "aria-label": opts.tr("模型胶囊", "Model capsule") }) as HTMLSelectElement;
+    const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", "↑", opts.tr("发送", "Send"));
+    const actions = makeEl("div", "t3-comp-ask-actions");
+    actions.appendChild(slashBtn); actions.appendChild(modelSelect); actions.appendChild(askBtn);
     form.appendChild(input); form.appendChild(actions);
-    root.appendChild(handle); root.appendChild(dynamic); root.appendChild(armorySlot); root.appendChild(form);
+    paneChat.appendChild(dynamic); paneChat.appendChild(armorySlot); paneChat.appendChild(form);
+    splitBody.appendChild(paneChat); splitBody.appendChild(paneTray);
+    root.appendChild(handle); root.appendChild(topbarSlot); root.appendChild(splitBody);
     host.appendChild(root);
-    shell = { root, handle, dynamic, armorySlot, input, slashBtn, modelSelect, askBtn }; lastDynamicHtml = null; lastArmoryHtml = "";
+    shell = { root, handle, topbarSlot, splitBody, paneChat, paneTray, dynamic, armorySlot, input, slashBtn, modelSelect, askBtn };
+    lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastArmoryHtml = ""; lastCompact = null;
     return shell;
   };
 
@@ -385,7 +370,9 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   } catch { outsideCleanup = null; }
 
   function hide(): void {
-    endDrag(); visible = false; lastDocked = false; shell = null; lastDynamicHtml = null; lastTurnsCount = 0; host.innerHTML = "";
+    endDrag(); visible = false; lastDocked = false; shell = null;
+    lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastArmoryHtml = ""; lastCompact = null; lastTurnsCount = 0;
+    host.innerHTML = "";
   }
 
   function clearInput(): void {
@@ -406,17 +393,29 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.innerHTML = renderBubbleMarkup(vm, { tr: opts.tr, esc: opts.esc });
       return;
     }
+    const compact = vm.compactLayout === true, memOpen = vm.memoryBookOpen === true;
+    const showChat = memOpen || !compact || vm.adviceView !== true;
+    const showTray = !memOpen && (!compact || vm.adviceView === true);
     s.root.classList?.toggle?.("is-sidechat", docked);
     s.root.classList?.toggle?.("is-floating", !docked);
-    s.root.classList?.toggle?.("is-wide", true);
+    s.root.classList?.toggle?.("is-wide", !compact);
+    s.root.classList?.toggle?.("is-compact", compact);
+    if (lastCompact !== null && lastCompact !== compact && s.root.style) { try { s.root.style.width = ""; } catch {} }
+    lastCompact = compact;
     s.root.setAttribute("aria-label", vm.title);
+    s.splitBody.classList?.toggle?.("is-single", !showChat || !showTray);
+    setHidden(s.paneChat, !showChat); setHidden(s.paneTray, !showTray);
+    s.paneTray.classList?.toggle?.("is-focused", !compact && showTray && vm.adviceView === true);
     let prevScrollTop = 0;
     try {
       const prevSc = s.dynamic.querySelector?.(".t3-comp-bubble-scroll") as HTMLElement | null;
       if (prevSc && typeof prevSc.scrollTop === "number") prevScrollTop = prevSc.scrollTop;
     } catch {}
+    const helpers = { tr: opts.tr, esc: opts.esc };
+    const nextTopbarHtml = renderBubbleTopMarkup(vm, helpers);
+    if (nextTopbarHtml !== lastTopbarHtml) { s.topbarSlot.innerHTML = nextTopbarHtml; lastTopbarHtml = nextTopbarHtml; }
     const nextTurnsCount = vm.turns?.length ?? 0;
-    const nextDynamicHtml = renderBubbleDynamicMarkup(vm, { tr: opts.tr, esc: opts.esc });
+    const nextDynamicHtml = renderBubbleDynamicMarkup(vm, helpers);
     if (nextDynamicHtml !== lastDynamicHtml) {
       const active = host.ownerDocument.activeElement as HTMLInputElement | null;
       const field = active && s.dynamic.contains(active)
@@ -432,6 +431,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
         }
       }
     }
+    const nextTrayHtml = showTray ? renderBubbleTrayMarkup(vm, helpers) : "";
+    if (nextTrayHtml !== lastTrayHtml) { s.paneTray.innerHTML = nextTrayHtml; lastTrayHtml = nextTrayHtml; }
     const armoryHtml = vm.armoryHtml ?? "";
     if (armoryHtml !== lastArmoryHtml) { s.armorySlot.innerHTML = armoryHtml; lastArmoryHtml = armoryHtml; }
     s.armorySlot.hidden = !armoryHtml;
@@ -476,9 +477,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.removeEventListener("input", onInput);
       host.removeEventListener("change", onChange);
       host.removeEventListener("keydown", onKeydown);
-      shell = null; lastDynamicHtml = null;
-      lastDocked = false;
-      lastTurnsCount = 0;
+      shell = null; lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastArmoryHtml = ""; lastCompact = null;
+      lastDocked = false; lastTurnsCount = 0;
       host.innerHTML = "";
       visible = false;
     },

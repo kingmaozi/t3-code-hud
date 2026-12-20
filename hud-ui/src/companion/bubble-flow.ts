@@ -13,7 +13,7 @@ import type { GhostSuggestController } from "./ghost-suggest";
 import type { MascotMicroPill } from "./mascot-anchor";
 import type { AutopilotController } from "./autopilot";
 import { clearStewardRuleInput, bubblePresentation, narrowDiscussionCard, discussionForSnapshot, renderDiscussionCardHtml, type DiscussionCard, advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
-import { appendFinalChatTurns, followupPromptFromTarget, historyFillTextFromTarget, optionPromptFromTarget, plainDraftText, renderChatHistoryHtml } from "./chat-history";
+import { appendFinalChatTurns, followupPromptFromTarget, historyFillTextFromTarget, optionPromptFromTarget, plainDraftText, renderChatHistoryHtml, renderHistoryDraftTrayHtml } from "./chat-history";
 import { armoryCommandForIntent, armoryFilterForDraft, botSkillPrompt, isBotSkillDisabled, parseArmoryCommand, renderArmoryMenu, renderArmoryNudge, skillIntentFromTarget } from "./armory-menu";
 
 export { deriveMicroPill, fillBlockLabel, plainErrorText } from "./chat-view";
@@ -48,7 +48,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   let discussion: { card: DiscussionCard; selected: string; seq?: number; generation: number; activeRiskAlert?: CompanionRiskAlert } | null = null;
   let renderedScopeSig: string | null = null, vm: BubbleViewModel | null = null, askDraft = "", lastGrillText = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
-  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, adviceView = false, manualBusy = false, docked = false, armoryOpen = false, hasOpenedBubble = false;
+  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, adviceView = false, manualBusy = false, docked = false, compactLayout = false, armoryOpen = false, hasOpenedBubble = false;
   let opSeq = 0, autoSeq = 0, activeAutoId = 0, historyRenderSeq = 0, evidenceViewSeq = 0;
   let lastHistoryTurnsRef = state.chatTurns;
   const invalidateHistory = (): void => { lastHistoryTurnsRef = state.chatTurns; historyRenderSeq += 1; };
@@ -86,9 +86,10 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       discussionHtml: discussion ? renderDiscussionCardHtml(discussion.card, discussion.selected, deps.esc, tr) : undefined,
       turns: state.chatTurns.length ? histTurns.map((t) => ({ role: t.role, text: t.text })) : [],
       chatHistoryHtml: memoryBookOpen ? undefined : (renderChatHistoryHtml(histTurns, { busy: isAnyBusy(), gen: historyRenderSeq, tr, esc: deps.esc }) || undefined),
+      historyDraftsHtml: memoryBookOpen ? undefined : (renderHistoryDraftTrayHtml(histTurns, { gen: historyRenderSeq, tr, esc: deps.esc }) || undefined),
       grillHtml: memoryBookOpen ? undefined : (grillController.render(state.threadState?.grill ?? state.sessionMeta?.grill ?? null, isAnyBusy()) || undefined),
       strategyCandidateHtml: memoryBookOpen ? undefined : (grillController.candidateHtml() || undefined),
-      askDraft, loadingText, busy: isAnyBusy(), errorText, quickSettingsOpen,
+      askDraft, loadingText, busy: isAnyBusy(), errorText, quickSettingsOpen, compactLayout,
       advice: adviceVisible ? state.lastAdvice : null, adviceView, adviceCount: Number(Boolean(discussion)) + Number(Boolean(adviceVisible && state.lastAdvice)) + Number(Boolean(!discussion && vm.draftPrompt && vm.showDraftPreview)), memoryBookOpen, docked,
       memoryBookHtml: memoryBookOpen ? renderMemoryBookHtml({ ...wiki.render(), strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined,
       strategyMode: strategyModeNow(), armoryHtml: armoryOpen ? renderArmoryMenu({ open: true, query: armoryFilterForDraft(askDraft).query, botSkills: state.settings?.botSkills, tr, esc: deps.esc }) : "", armoryNudgeHtml: renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }),
@@ -394,7 +395,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     reset(): void {
       discussion = null; renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
       opSeq += 1; invalidateHistory(); evidenceViewSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; barrier.clear(); vm = null; askDraft = ""; lastGrillText = "";
-      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; adviceView = false; docked = false; armoryOpen = false; hasOpenedBubble = false; ruleDraft = "";
+      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; adviceView = false; docked = false; compactLayout = false; armoryOpen = false; hasOpenedBubble = false; ruleDraft = "";
       wiki.closePanorama(); wiki.reset(); grillController.reset(); memoryBookController.reset(); deps.bubble()?.clearInput(); deps.bubble()?.hide();
     },
     syncMicroPill,
@@ -470,6 +471,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "bubble-cancel": opSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; loadingText = null; state.busyOp = null; barrier.start(); deps.syncMascot(); repaint(); break;
         case "bubble-handoff": void runBriefHandoff(); break;
         case "toggle-dock": docked = !docked; repaint(); break;
+        case "layout-wide": compactLayout = false; repaint(); break;
+        case "layout-compact": compactLayout = true; repaint(); break;
         case "starter-progress": case "starter-check": case "starter-next": { const t = starterAskText(action, tr); if (t) runAsk(t, false); break; }
         case "open-settings": deps.openSettings(); break;
         case "open-drawer": deps.openDrawer(); break;
@@ -477,10 +480,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       }
     },
     handleMenuAction(action: string): void {
-      if (action === "menu-rewrite") {
-        if (!deps.bubble()?.isVisible()) showMenuBubble();
-        deps.toast(tr("在下面输入框里写大白话，点「帮我说清楚」。", "Type plainly below and tap Say it clearly."));
-      } else if (action === "menu-analyze") void runAnalyzeUnified("verdict", { automatic: false });
+      if (action === "menu-rewrite") { if (!deps.bubble()?.isVisible()) showMenuBubble(); deps.toast(tr("在下面输入框里写大白话，点「帮我说清楚」。", "Type plainly below and tap Say it clearly.")); }
+      else if (action === "menu-analyze") void runAnalyzeUnified("verdict", { automatic: false });
       else if (action === "menu-ledger") deps.openDrawer();
       else if (action === "menu-mute") void deps.toggleMute().then(() => repaint());
       else if (action === "menu-settings") deps.openSettings();
