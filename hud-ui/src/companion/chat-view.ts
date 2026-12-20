@@ -140,16 +140,26 @@ export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers)
   const modeLabel = vm.strategyMode === "active"
     ? tr("🚀 积极", "🚀 Active")
     : tr("🛡️ 稳定", "🛡️ Stable");
+  const adviceActive = !vm.memoryBookOpen && vm.adviceView === true;
+  const adviceDot = (vm.adviceCount ?? 0) > 0
+    ? `<span class="t3-comp-advice-dot" aria-label="${esc(tr("有待看建议", "Pending advice"))}">•</span>` : "";
+  const listenStrip = !vm.memoryBookOpen && vm.adviceView === false
+    ? `<div class="t3-comp-listen-strip">${esc(vm.remoteMode === true
+        ? tr("🌐 远端会话只读旁听 · 不影响主对话", "🌐 Remote read-only listening · does not affect main chat")
+        : tr("🟢 Muse 实时旁听主会话进展 · 侧聊不影响主对话", "🟢 Muse listening live · side-chat does not affect main chat"))}</div>`
+    : "";
   return `<div class="t3-comp-topbar">` +
-    `<button type="button" class="t3-comp-topbar-tab${!vm.memoryBookOpen ? " is-active" : ""}" data-bubble-action="view-chat">${esc(tr("对话", "Chat"))}</button>` +
+    `<button type="button" class="t3-comp-topbar-tab${!vm.memoryBookOpen && vm.adviceView !== true ? " is-active" : ""}" data-bubble-action="view-chat">${esc(tr("对话", "Chat"))}</button>` +
+    `<button type="button" class="t3-comp-topbar-tab${adviceActive ? " is-active" : ""}" data-bubble-action="view-advice" aria-pressed="${esc(String(adviceActive))}">${esc(tr("建议", "Advice"))}${adviceDot}</button>` +
     `<button type="button" class="t3-comp-topbar-tab${vm.memoryBookOpen ? " is-active" : ""}${vm.memoryAttention ? " is-attention" : ""}" data-bubble-action="view-steward">${esc(tr("记忆", "Memory"))}</button>` +
     `<button type="button" class="t3-comp-mode-capsule" data-bubble-action="strategy-mode-toggle"${modeDisabled}>${esc(modeLabel)}</button>` +
     `<span class="t3-comp-topbar-spacer"></span>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="chat-clear" title="${esc(tr("新开一聊", "New chat"))}" aria-label="${esc(tr("新开一聊", "New chat"))}"${vm.busy ? " disabled" : ""}>↺</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="toggle-dock" aria-label="${esc(tr("浮窗/通栏切换", "Toggle floating/docked"))}">◫</button>` +
+    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="wiki-panorama-open" title="${esc(tr("打开 760px 宽屏项目全景台", "Open 760px project panorama"))}" aria-label="${esc(tr("打开 760px 宽屏项目全景台", "Open 760px project panorama"))}">⛶</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="open-settings" aria-label="${esc(tr("设置", "Settings"))}">⚙</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="close" aria-label="${esc(tr("关闭", "Close"))}">×</button>` +
-    `</div>`;
+    `</div>` + listenStrip;
 }
 
 export function renderL2PauseBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {

@@ -219,7 +219,7 @@ export function isComposerOccludedByModal(doc: Document | null | undefined): boo
     const dialogs = doc.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]');
     for (const d of Array.from(dialogs)) {
       const rect = rectOf(d);
-      if (rect && rect.width > 0 && rect.height > 0 && !safeClosest(d, ".t3-comp-mascot-host")) return true;
+      if (rect && rect.width > 0 && rect.height > 0 && !safeClosest(d, ".t3-comp-mascot-host") && !safeClosest(d, "#t3-comp-panorama-host") && !safeClosest(d, ".t3-comp-pano-dialog")) return true;
     }
   } catch {
     return false;

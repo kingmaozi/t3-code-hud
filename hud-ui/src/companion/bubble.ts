@@ -359,10 +359,10 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   const isOutsideExempt = (node: unknown): boolean => {
     const el = node as Element | null | undefined;
     if (!el || typeof el !== "object") return false;
-    if (el.id === "t3-comp-mascot-host" || el.id === "t3-hub-plugin-title-slot") return true;
-    if (el.classList?.contains?.("t3-comp-title-btn")) return true;
+    if (el.id === "t3-comp-mascot-host" || el.id === "t3-hub-plugin-title-slot" || el.id === "t3-comp-panorama-host") return true;
+    if (el.classList?.contains?.("t3-comp-title-btn") || el.classList?.contains?.("t3-comp-pano-mask") || el.classList?.contains?.("t3-comp-pano-dialog")) return true;
     try {
-      if (typeof el.closest === "function" && (el.closest(".t3-comp-title-btn") || el.closest("#t3-hub-plugin-title-slot"))) return true;
+      if (typeof el.closest === "function" && (el.closest(".t3-comp-title-btn") || el.closest("#t3-hub-plugin-title-slot") || el.closest("#t3-comp-panorama-host") || el.closest(".t3-comp-pano-mask") || el.closest(".t3-comp-pano-dialog"))) return true;
     } catch {}
     return false;
   };

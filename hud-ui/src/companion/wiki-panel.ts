@@ -2,6 +2,7 @@
 import type { CompanionClient, LoadedScope } from "./companion-client";
 import type { DiscussionCard } from "./chat-view";
 import { formatCompanionBodyHtml } from "./chat-history";
+import { parseWikiBoards, renderPanoramaBodyHtml, type PanoramaRuleLevel, type PanoramaTab, type PanoramaWikiInput } from "./drawer-panel";
 import { isLiveTarget } from "./scope";
 import { isRecord } from "./types";
 
@@ -11,56 +12,20 @@ type MemoryMode = "cards" | "wiki";
 type Tr = (zh: string, en: string) => string;
 type Esc = (value: unknown) => string;
 
-export interface CompanionWikiDoc {
-  readonly slug: CompanionWikiSlug;
-  readonly title: string;
-  readonly bodyMd: string;
-  readonly revision: number;
-  readonly updatedAtMs: number;
-}
-
-export interface CompanionHubBoundaryRef {
-  readonly id: string;
-  readonly category: string;
-  readonly summary: string;
-}
-
+export interface CompanionWikiDoc { readonly slug: CompanionWikiSlug; readonly title: string; readonly bodyMd: string; readonly revision: number; readonly updatedAtMs: number; }
+export interface CompanionHubBoundaryRef { readonly id: string; readonly category: string; readonly summary: string; }
 export interface CompanionRiskAlert {
-  readonly sequence: number;
-  readonly fingerprint: string;
-  readonly boundarySummary: string;
-  readonly question: string;
-  readonly options: readonly {
-    readonly id: string;
-    readonly label: string;
-    readonly summary?: string;
-    readonly recommended?: boolean;
-  }[];
+  readonly sequence: number; readonly fingerprint: string; readonly boundarySummary: string; readonly question: string;
+  readonly options: readonly { readonly id: string; readonly label: string; readonly summary?: string; readonly recommended?: boolean; }[];
   readonly createdAtMs: number;
 }
-
 export interface CompanionWikiPayload {
-  readonly projectKey: string;
-  readonly isolated: boolean;
-  readonly wikiDir: string | null;
-  readonly docs: readonly CompanionWikiDoc[];
-  readonly hubMemory: {
-    readonly available: boolean;
-    readonly readonly: boolean;
-    readonly boundaryCount: number;
-    readonly boundaries: readonly CompanionHubBoundaryRef[];
-  };
-  readonly riskAlert: CompanionRiskAlert | null;
-  readonly compiledByLlm?: boolean;
-  readonly lastMode?: string;
+  readonly projectKey: string; readonly isolated: boolean; readonly wikiDir: string | null; readonly docs: readonly CompanionWikiDoc[];
+  readonly hubMemory: { readonly available: boolean; readonly readonly: boolean; readonly boundaryCount: number; readonly boundaries: readonly CompanionHubBoundaryRef[]; };
+  readonly riskAlert: CompanionRiskAlert | null; readonly compiledByLlm?: boolean; readonly lastMode?: string;
 }
-
 const tabs: readonly [WikiTab, string, string][] = [
-  ["requirements", "需求规格", "Requirements"],
-  ["overview", "概览架构", "Overview"],
-  ["boundaries", "红线边界", "Boundaries"],
-  ["progress", "当前进度", "Progress"],
-  ["log", "项目日志", "Project log"],
+  ["requirements", "需求规格", "Requirements"], ["overview", "概览架构", "Overview"], ["boundaries", "红线边界", "Boundaries"], ["progress", "当前进度", "Progress"], ["log", "项目日志", "Project log"],
 ];
 const isTab = (value: unknown): value is WikiTab => tabs.some(([slug]) => slug === value);
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
@@ -112,40 +77,23 @@ export function normalizeWikiPayload(raw: unknown): CompanionWikiPayload | null 
 
 export function riskAlertToDiscussionCard(alert: CompanionRiskAlert): DiscussionCard {
   const selected = Math.max(0, alert.options.findIndex(item => item.recommended));
-  return {
-    verdict: "discussion", boundary: alert.boundarySummary, question: alert.question,
-    options: alert.options.map(({ id, label }, index) => ({ id, label, recommended: index === selected })),
-  };
+  return { verdict: "discussion", boundary: alert.boundarySummary, question: alert.question, options: alert.options.map(({ id, label }, index) => ({ id, label, recommended: index === selected })) };
 }
-
-export function sameRisk(a?: CompanionRiskAlert | null, b?: CompanionRiskAlert | null): boolean {
-  return a?.sequence === b?.sequence && a?.fingerprint === b?.fingerprint;
-}
-
+export function sameRisk(a?: CompanionRiskAlert | null, b?: CompanionRiskAlert | null): boolean { return a?.sequence === b?.sequence && a?.fingerprint === b?.fingerprint; }
 // Unlike ordinary Companion requests, Wiki RPCs carry a nested scope.
-export function wikiRpcPayload(action: "companion:wiki:get" | "companion:wiki:dismissAlert" | "companion:wiki:compile",
-  fields: Record<string, string>, remote: boolean, extra: Record<string, unknown>): Record<string, unknown> {
+export function wikiRpcPayload(action: "companion:wiki:get" | "companion:wiki:dismissAlert" | "companion:wiki:compile", fields: Record<string, string>, remote: boolean, extra: Record<string, unknown>): Record<string, unknown> {
   const scope: Record<string, string> = {};
-  for (const key of ["environmentId", "projectId", "worktreeId", "threadId"]) {
-    if (fields[key]) scope[key] = fields[key];
-  }
+  for (const key of ["environmentId", "projectId", "worktreeId", "threadId"]) { if (fields[key]) scope[key] = fields[key]; }
   const { projectRoot } = fields;
   if (action === "companion:wiki:get") return { scope, ...(remote ? { remote } : projectRoot ? { projectRoot } : {}) };
-  if (action === "companion:wiki:compile") {
-    return { scope, ...(remote ? { remote } : projectRoot ? { projectRoot } : {}),
-      ...(typeof extra["mode"] === "string" && extra["mode"] ? { mode: extra["mode"] } : {}) };
-  }
+  if (action === "companion:wiki:compile") return { scope, ...(remote ? { remote } : projectRoot ? { projectRoot } : {}), ...(typeof extra["mode"] === "string" && extra["mode"] ? { mode: extra["mode"] } : {}) };
   return { scope, sequence: extra["sequence"], fingerprint: extra["fingerprint"] };
 }
-
 export async function fetchCompanionWiki(client: CompanionClient, target: LoadedScope): Promise<CompanionWikiPayload | null> {
-  const raw = await client.callRpc("companion:wiki:get", {}, { target });
-  return normalizeWikiPayload(raw);
+  return normalizeWikiPayload(await client.callRpc("companion:wiki:get", {}, { target }));
 }
-
 export async function compileCompanionWiki(client: CompanionClient, target: LoadedScope, mode = "compile"): Promise<CompanionWikiPayload | null> {
-  const raw = await client.callRpc("companion:wiki:compile", { mode }, { target });
-  return normalizeWikiPayload(raw);
+  return normalizeWikiPayload(await client.callRpc("companion:wiki:compile", { mode }, { target }));
 }
 
 export async function dismissCompanionWikiAlert(client: CompanionClient, alert?: CompanionRiskAlert): Promise<boolean> {
@@ -174,14 +122,8 @@ export function renderMemorySubNavHtml(mode: MemoryMode, activeTab: WikiTab, wik
 }
 
 interface WikiPanelInput {
-  readonly activeSlug: WikiTab;
-  readonly wikiData: CompanionWikiPayload | null;
-  readonly wikiLoading: boolean;
-  readonly wikiCompiling?: boolean;
-  readonly wikiError: string;
-  readonly isRemote?: boolean;
-  readonly tr: Tr;
-  readonly esc: Esc;
+  readonly activeSlug: WikiTab; readonly wikiData: CompanionWikiPayload | null; readonly wikiLoading: boolean;
+  readonly wikiCompiling?: boolean; readonly wikiError: string; readonly isRemote?: boolean; readonly tr: Tr; readonly esc: Esc;
 }
 
 function renderPage({ activeSlug, wikiData, wikiLoading, wikiError, tr, esc }: WikiPanelInput): string {
@@ -218,6 +160,7 @@ export function renderWikiPanelHtml(input: WikiPanelInput): string {
   const compileTitle = isRemote ? ` title="${esc(tr("仅本机可用", "Local only"))}"` : "";
   const actionDis = wikiLoading ? " disabled" : "";
   const toolbar = `<div class="t3-comp-wiki-toolbar">${srcBadge}` +
+    `<button type="button" data-bubble-action="wiki-panorama-open">${esc(tr("⛶ 宽屏看图", "⛶ Panorama"))}</button>` +
     `<button type="button" data-bubble-action="wiki-compile-now"${compileDis}${compileTitle}>${esc(wikiCompiling ? tr("编译中…", "Compiling…") : tr("立即编译", "Compile"))}</button>` +
     `<button type="button" data-bubble-action="wiki-fill-doc"${actionDis}>${esc(tr("一键填入主框", "Fill composer"))}</button>` +
     `<button type="button" data-bubble-action="wiki-copy-doc"${actionDis}>${esc(tr("复制 Markdown", "Copy Markdown"))}</button></div>`;
@@ -230,82 +173,193 @@ export function renderWikiPanelHtml(input: WikiPanelInput): string {
 }
 
 interface WikiDeps {
-  readonly client: CompanionClient;
-  readonly tr: Tr;
-  readonly esc: Esc;
-  readonly repaint: () => void;
-  readonly isDisposed: () => boolean;
+  readonly client: CompanionClient; readonly tr: Tr; readonly esc: Esc; readonly repaint: () => void; readonly isDisposed: () => boolean;
   readonly fillDraft?: (draft: string, opts?: { readonly handoff?: boolean; readonly raw?: boolean; readonly fromHistory?: boolean; readonly target?: LoadedScope }) => Promise<void>;
-  readonly copyText?: (text: string) => Promise<void>;
-  readonly toast?: (msg: string) => void;
+  readonly copyText?: (text: string) => Promise<void>; readonly toast?: (msg: string) => void; readonly askSideChat?: (text: string) => void;
 }
+interface DocWithKeyEvents { addEventListener?(type: string, cb: (e: Event) => void, capture?: boolean): void; removeEventListener?(type: string, cb: (e: Event) => void, capture?: boolean): void; }
+const PANO_TABS: readonly (readonly [PanoramaTab, string, string])[] = [
+  ["arch", "🏗️ 架构", "🏗️ Arch"], ["radar", "🔍 纠偏", "🔍 Radar"], ["rules", "🚦 规则", "🚦 Rules"], ["reqs", "📋 需求", "📋 Reqs"], ["accept", "✅ 验收", "✅ Accept"],
+];
+const isPanoTab = (v: unknown): v is PanoramaTab => PANO_TABS.some(([k]) => k === v);
+const isRuleFilter = (v: unknown): v is "all" | PanoramaRuleLevel => v === "all" || v === "red" || v === "yellow" || v === "green";
 
-export function createWikiController({ client, tr, esc, repaint, isDisposed, fillDraft, copyText, toast }: WikiDeps) {
+export function createWikiController({ client, tr, esc, repaint, isDisposed, fillDraft, copyText, toast, askSideChat }: WikiDeps) {
   let mode: MemoryMode = "cards", activeSlug: WikiTab = "requirements";
-  let data: CompanionWikiPayload | null = null;
-  let owner: LoadedScope | null = null;
+  let data: CompanionWikiPayload | null = null, owner: LoadedScope | null = null;
   let loading = false, compiling = false, error = "", reqSeq = 0;
+  let panoHost: HTMLElement | null = null, panoDialog: HTMLElement | null = null, panoTrigger: HTMLElement | null = null;
+  let panoDocCleanup: (() => void) | null = null;
+  let panoTab: PanoramaTab = "arch", archMode: "boss" | "ai" = "boss", selectedNodeId = "", ruleFilter: "all" | PanoramaRuleLevel = "all", checkedKey = "";
+  const openRuleIds = new Set<string>(), openCorrectIds = new Set<string>(), checkedIds = new Set<string>();
 
-  function openCards(): void {
-    mode = "cards";
-    activeSlug = "requirements";
+  const panoInput = (): PanoramaWikiInput => ({
+    wikiData: data, threadState: client.state.threadState, strategyCard: client.state.strategyCard,
+    brief: client.state.brief, localProject: !Boolean(owner?.remote ?? client.loadedScope()?.remote),
+  });
+  const panoStorage = (): Storage | null => { try { return globalThis.localStorage ?? globalThis.window?.localStorage ?? null; } catch { return null; } };
+  function syncChecked(pk: string): void {
+    if (pk === checkedKey) return;
+    checkedIds.clear(); checkedKey = pk;
+    if (!pk) return;
+    try {
+      const raw = panoStorage()?.getItem(`t3-comp-pano-accept:${pk}`);
+      if (raw) { const arr = JSON.parse(raw); if (Array.isArray(arr)) for (const x of arr) if (typeof x === "string") checkedIds.add(x); }
+    } catch {}
+  }
+  function saveChecked(): void {
+    if (!checkedKey) return;
+    try { panoStorage()?.setItem(`t3-comp-pano-accept:${checkedKey}`, JSON.stringify([...checkedIds])); } catch {}
+  }
+  function onPanoClick(ev: Event): void {
+    if (isDisposed() || !panoHost) return;
+    const el = ev.target as HTMLElement | null;
+    if (el?.classList?.contains?.("t3-comp-pano-mask")) { ev.preventDefault?.(); ev.stopPropagation?.(); closePanorama(true); return; }
+    const btn = el?.closest?.("[data-bubble-action]") as HTMLElement | null;
+    const act = btn?.getAttribute?.("data-bubble-action") ?? "";
+    if (btn && act) { ev.preventDefault?.(); ev.stopPropagation?.(); handle(act, btn); }
+  }
+  function onPanoKeydown(ev: Event): void {
+    if (isDisposed() || !panoHost) return;
+    if ((ev as KeyboardEvent).key !== "Escape") return;
+    ev.preventDefault?.(); ev.stopPropagation?.(); closePanorama(true);
+  }
+  function closePanorama(restoreFocus = false): void {
+    panoHost?.removeEventListener?.("click", onPanoClick);
+    panoHost?.removeEventListener?.("keydown", onPanoKeydown);
+    panoDocCleanup?.(); panoDocCleanup = null;
+    panoHost?.remove?.(); panoHost = null; panoDialog = null;
+    if (restoreFocus) { try { panoTrigger?.focus?.(); } catch {} }
+    panoTrigger = null;
+  }
+  function renderPanorama(): void {
+    const target = client.loadedScope();
+    if (!panoDialog || isDisposed() || !target || !isLiveTarget(client, target)) { closePanorama(false); return; }
+    syncChecked(data?.projectKey ?? "");
+    const isRemote = Boolean(target.remote);
+    const compDis = compiling || loading || isRemote ? " disabled" : "";
+    const tabsHtml = PANO_TABS.map(([k, zh, en]) =>
+      `<button type="button" class="t3-comp-pano-tab${panoTab === k ? " is-active" : ""}" data-bubble-action="wiki-panorama-tab" data-pano-tab="${esc(k)}" aria-pressed="${esc(String(panoTab === k))}">${esc(tr(zh, en))}</button>`).join("");
+    const header = `<div class="t3-comp-pano-head"><div class="t3-comp-pano-tabs">${tabsHtml}</div><div class="t3-comp-pano-hacts">` +
+      `<button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-compile"${compDis}>${esc(compiling ? tr("编译中…", "Compiling…") : tr("立即编译", "Compile"))}</button>` +
+      `<button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-fill" data-fill-kind="handoff">${esc(tr("一键交接", "Handoff"))}</button>` +
+      `<button type="button" class="t3-comp-pano-close" data-bubble-action="wiki-panorama-close" aria-label="${esc(tr("关闭全景台", "Close panorama"))}">×</button></div></div>`;
+    const body = renderPanoramaBodyHtml({ tab: panoTab, archMode, selectedNodeId, ruleFilter, openRuleIds: [...openRuleIds], openCorrectIds: [...openCorrectIds], checkedIds: [...checkedIds] }, panoInput(), tr, esc);
+    panoDialog.innerHTML = header + `<div class="t3-comp-pano-body">${body}</div>`;
+  }
+  function openPanorama(trigger: HTMLElement, target: LoadedScope): void {
+    if (isDisposed() || !isLiveTarget(client, target)) return;
+    const doc = trigger.ownerDocument ?? trigger.closest?.("body")?.ownerDocument ?? null;
+    const body = doc?.body ?? null;
+    if (!doc || !body) return;
+    closePanorama(false);
+    panoTrigger = trigger;
+    const existing = doc.getElementById("t3-comp-panorama-host");
+    if (existing) existing.remove?.();
+    const host = doc.createElement("div"); host.id = "t3-comp-panorama-host";
+    const mask = doc.createElement("div"); mask.className = "t3-comp-pano-mask";
+    const dialog = doc.createElement("div"); dialog.className = "t3-comp-pano-dialog";
+    dialog.setAttribute("tabindex", "-1"); dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-label", tr("项目可视化全景台", "Project visual panorama"));
+    host.appendChild(mask); host.appendChild(dialog); body.appendChild(host);
+    host.addEventListener("click", onPanoClick); host.addEventListener("keydown", onPanoKeydown);
+    const evDoc: DocWithKeyEvents = doc;
+    if (typeof evDoc.addEventListener === "function") {
+      evDoc.addEventListener("keydown", onPanoKeydown, true);
+      panoDocCleanup = () => evDoc.removeEventListener?.("keydown", onPanoKeydown, true);
+    }
+    panoHost = host; panoDialog = dialog;
+    try { dialog.focus?.({ preventScroll: true }); } catch {}
+    syncChecked(data?.projectKey ?? "");
+    renderPanorama();
+    if (!data && !loading) void load(target);
+  }
+  function handlePanoFill(button: HTMLElement, target: LoadedScope): void {
+    const kind = button.getAttribute("data-fill-kind") ?? "";
+    const boards = parseWikiBoards(panoInput());
+    let text = "";
+    if (kind === "correct") {
+      const chg = boards.radar.changes.find((c) => c.id === button.getAttribute("data-change-id"));
+      const reason = button.getAttribute("data-reason") ?? "需要调整";
+      if (chg) text = `关于「${chg.text}」，我觉得${reason}，请先停一下并按这个方向修正。`;
+    } else if (kind === "change-sidechat") {
+      const chg = boards.radar.changes.find((c) => c.id === button.getAttribute("data-change-id"));
+      if (chg) { closePanorama(false); askSideChat?.(`帮我细问一下这条改动的影响与风险：${chg.text}`); }
+      return;
+    } else if (kind === "rule") {
+      const rule = boards.rules.find((r) => r.id === button.getAttribute("data-rule-id"));
+      if (rule) text = `提醒你遵守这条项目规则（${rule.source}）：${rule.text}。`;
+    } else if (kind === "req-next") {
+      const req = boards.reqs.find((r) => r.id === button.getAttribute("data-req-id"));
+      if (req) text = `请接着推进这条需求：${req.text}。先列出改动范围与核对点。`;
+    } else if (kind === "reqs-open") {
+      const open = boards.reqs.filter((r) => r.status === "wip" || r.status === "open");
+      text = open.length ? `请按以下未完成需求继续开工：\n${open.map((r, i) => `${i + 1}. [${r.badge}] ${r.text}`).join("\n")}` : "请帮我核对当前所有需求是否已全部收尾。";
+    } else if (kind === "decide") {
+      const req = boards.reqs.find((r) => r.id === button.getAttribute("data-req-id"));
+      if (req) { closePanorama(false); askSideChat?.(`针对待拍板需求「${req.text}」，请给我 3 个可选方案并标注推荐项，方便我 3 选 1 拍板。`); }
+      return;
+    } else if (kind === "accept-unchecked") {
+      const un = boards.accept.manual.filter((m) => !checkedIds.has(m.id));
+      text = un.length ? `请帮我逐项核实以下未勾选的验收项并说明结果：\n${un.map((m, i) => `${i + 1}. ${m.text}`).join("\n")}` : "全部验收项都已勾选，请给出最终收尾确认。";
+    } else if (kind === "handoff") {
+      const md = client.state.briefMarkdown?.trim();
+      text = md || `# 项目交接摘要\n${boards.reqs.slice(0, 6).map((r) => `- [${r.badge}] ${r.text}`).join("\n")}\n${boards.rules.slice(0, 6).map((r) => `- [${r.source}] ${r.text}`).join("\n")}`.trim();
+    }
+    if (text) void fillDraft?.(text, { raw: true, fromHistory: true, target });
   }
 
-  function reset(): void {
-    reqSeq++;
-    openCards();
-    owner = null; data = null; loading = false; compiling = false; error = "";
-  }
-
+  function openCards(): void { mode = "cards"; activeSlug = "requirements"; }
+  function reset(): void { reqSeq++; closePanorama(false); openCards(); owner = null; data = null; loading = false; compiling = false; error = ""; checkedKey = ""; checkedIds.clear(); openRuleIds.clear(); openCorrectIds.clear(); }
   async function load(target: LoadedScope): Promise<void> {
-    const request = ++reqSeq;
-    owner = target;
-    loading = true; compiling = false; error = ""; repaint();
+    const request = ++reqSeq; owner = target; loading = true; compiling = false; error = ""; repaint();
     const result = await fetchCompanionWiki(client, target).catch(() => null);
     if (isDisposed() || request !== reqSeq || !isLiveTarget(client, target)) return;
-    data = result;
-    loading = false;
+    data = result; loading = false;
     if (!result) error = tr("项目 Wiki 读取失败，请重试。", "Could not load the project Wiki. Try again.");
-    repaint();
+    repaint(); if (panoHost) renderPanorama();
   }
-
   async function compileNow(target: LoadedScope): Promise<void> {
     if (target.remote) { toast?.(tr("远端会话仅只读，编译仅本机可用。", "Compile is local-only for remote sessions.")); return; }
     if (compiling || loading) return;
-    const request = ++reqSeq;
-    owner = target;
-    compiling = true; error = ""; repaint();
+    const request = ++reqSeq; owner = target; compiling = true; error = ""; repaint(); if (panoHost) renderPanorama();
     const result = await compileCompanionWiki(client, target, "compile").catch(() => null);
     if (isDisposed() || request !== reqSeq || !isLiveTarget(client, target)) return;
     compiling = false;
-    if (!result) {
-      error = tr("项目 Wiki 编译失败，请重试。", "Could not compile the project Wiki. Try again.");
-      toast?.(error); repaint(); return;
-    }
-    data = result;
-    const ts = client.state.threadState;
+    if (!result) { error = tr("项目 Wiki 编译失败，请重试。", "Could not compile the project Wiki. Try again."); toast?.(error); repaint(); if (panoHost) renderPanorama(); return; }
+    data = result; const ts = client.state.threadState;
     if (result.riskAlert && ts) client.state.threadState = { ...ts, riskAlert: result.riskAlert };
     toast?.(tr("项目 Wiki 已完成编译整理。", "Project Wiki compiled."));
-    repaint();
+    repaint(); if (panoHost) renderPanorama();
   }
-
   function copyDoc(target: LoadedScope, text: string): void {
     if (!text.trim()) { toast?.(tr("当前章节暂无可复制内容。", "No content in this section to copy.")); return; }
-    const run = async (): Promise<void> => {
+    void (async (): Promise<void> => {
       try {
         if (!copyText) throw new Error("copy_unavailable");
         await copyText(text);
         if (!isDisposed() && isLiveTarget(client, target)) toast?.(tr("当前章节 Markdown 已复制。", "Section Markdown copied."));
-      } catch {
-        if (!isDisposed() && isLiveTarget(client, target)) toast?.(tr("复制失败，请手动复制。", "Copy failed. Please copy manually."));
-      }
-    };
-    void run();
+      } catch { if (!isDisposed() && isLiveTarget(client, target)) toast?.(tr("复制失败，请手动复制。", "Copy failed. Please copy manually.")); }
+    })();
   }
 
   function handle(action: string, button: HTMLElement): void {
     const target = client.loadedScope();
     if (!target || !isLiveTarget(client, target) || isDisposed()) return;
+    if (action.startsWith("wiki-panorama-")) {
+      if (action === "wiki-panorama-open") openPanorama(button, target);
+      else if (action === "wiki-panorama-close") closePanorama(true);
+      else if (action === "wiki-panorama-tab") { const t = button.getAttribute("data-pano-tab"); if (isPanoTab(t)) { panoTab = t; renderPanorama(); } }
+      else if (action === "wiki-panorama-arch-mode") { archMode = archMode === "boss" ? "ai" : "boss"; renderPanorama(); }
+      else if (action === "wiki-panorama-node") { const id = button.getAttribute("data-node-id"); if (id) { selectedNodeId = id; renderPanorama(); } }
+      else if (action === "wiki-panorama-rule-filter") { const f = button.getAttribute("data-rule-filter"); if (isRuleFilter(f)) { ruleFilter = f; renderPanorama(); } }
+      else if (action === "wiki-panorama-rule-ai") { const id = button.getAttribute("data-rule-id"); if (id) { if (openRuleIds.has(id)) openRuleIds.delete(id); else openRuleIds.add(id); renderPanorama(); } }
+      else if (action === "wiki-panorama-correct-toggle") { const id = button.getAttribute("data-change-id"); if (id) { if (openCorrectIds.has(id)) openCorrectIds.delete(id); else openCorrectIds.add(id); renderPanorama(); } }
+      else if (action === "wiki-panorama-check") { const id = button.getAttribute("data-check-id"); if (id && data?.projectKey) { syncChecked(data.projectKey); if (checkedIds.has(id)) checkedIds.delete(id); else checkedIds.add(id); saveChecked(); renderPanorama(); } }
+      else if (action === "wiki-panorama-compile") void compileNow(target);
+      else if (action === "wiki-panorama-fill") handlePanoFill(button, target);
+      return;
+    }
     if (action === "wiki-mode-cards") { mode = "cards"; repaint(); return; }
     if (action === "wiki-compile-now") { mode = "wiki"; void compileNow(target); return; }
     if (action === "wiki-fill-doc" || action === "wiki-copy-doc") {
@@ -334,5 +388,5 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
     return { wikiSubNavHtml, wikiPanelHtml };
   }
 
-  return { handle, render, reset, openCards };
+  return { handle, render, reset, openCards, closePanorama };
 }

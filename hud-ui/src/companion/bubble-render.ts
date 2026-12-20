@@ -66,6 +66,8 @@ export interface BubbleViewModel {
   readonly armoryHtml?: string;
   readonly discussionHtml?: string;
   readonly armoryNudgeHtml?: string;
+  readonly adviceView?: boolean;
+  readonly adviceCount?: number;
 }
 
 export interface BubbleMenuModel {
@@ -147,17 +149,27 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
     ? `<div class="t3-comp-bubble-actions"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="dismiss">${esc(vm.secondaryLabel)}</button>` +
       (vm.primaryLabel ? `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="primary">${esc(vm.primaryLabel)}</button>` : "") + `</div>`
     : "";
-  const isWelcome = !vm.discussionHtml && turnList.length === 0 && !vm.chatHistoryHtml && !vm.grillHtml && !vm.strategyCandidateHtml && !vm.body && !vm.advice && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
+  const isWelcome = (vm.adviceView === false || (!vm.discussionHtml && !vm.advice)) && turnList.length === 0 && !vm.chatHistoryHtml && !vm.grillHtml && !vm.strategyCandidateHtml && !vm.body && !vm.loadingText && !vm.errorText && !vm.memoryBookOpen && !cleanDraft && !vm.primaryLabel && !vm.evidenceText && !vm.statusText && vm.refs.length === 0;
   const bodyHtml = vm.body && !vm.bodyInTurns
     ? turnGrid(`<div class="t3-comp-bubble-body">${formatCompanionBodyHtml(vm.body, esc)}</div>` + renderOptionCardsHtml(vm.body, esc, vm.busy) +
         (compact ? renderDraftStrip(cleanDraft, tr, esc) : ""),
         `<button type="button" class="t3-comp-turn-fill-arrow" data-bubble-action="current-fill-draft" title="${esc(fillLabel)}" aria-label="${esc(fillLabel)}">↗</button>`)
     : "";
+  const adviceEmpty = vm.adviceView === true && !vm.discussionHtml && !advice && !bodyHtml && !draft
+    ? `<div class="t3-comp-advice-empty"><p>${esc(tr("暂无红线冲突或待拍板建议，主会话运转正常", "No redline conflicts or pending decisions — main session is running smoothly"))}</p><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="wiki-panorama-open">${esc(tr("打开 760px+ 宽屏全景台", "Open 760px+ Panorama"))}</button></div>`
+    : "";
   const scrollBody = vm.memoryBookOpen && vm.memoryBookHtml
     ? error + evidence + status + draft + vm.memoryBookHtml
-    : (isWelcome ? renderQuickChips(vm, helpers) : "") +
-      loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") +
-      (vm.discussionHtml ?? "") + refs + draft + evidence + status + (vm.armoryNudgeHtml ?? "") + primaryRow;
+    : vm.adviceView === false
+      ? (isWelcome ? renderQuickChips(vm, helpers) : "") +
+        loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + (vm.strategyCandidateHtml ?? "") +
+        refs + draft + evidence + status + (vm.armoryNudgeHtml ?? "") + primaryRow
+      : vm.adviceView === true
+        ? loading + error + (historyHtml || turns) + (vm.discussionHtml ?? "") + advice + adviceEmpty + (vm.grillHtml ?? "") + bodyHtml +
+          (vm.strategyCandidateHtml ?? "") + refs + draft + evidence + status + (vm.armoryNudgeHtml ?? "") + primaryRow
+        : (isWelcome ? renderQuickChips(vm, helpers) : "") +
+          loading + error + (historyHtml || turns) + (vm.grillHtml ?? "") + bodyHtml + advice + (vm.strategyCandidateHtml ?? "") +
+          (vm.discussionHtml ?? "") + refs + draft + evidence + status + (vm.armoryNudgeHtml ?? "") + primaryRow;
   return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody + `</div>` + renderQuickSkillBar(vm, helpers);
 }
 

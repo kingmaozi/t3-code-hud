@@ -9830,3 +9830,308 @@ test("Phase3-10: companion source budget remains 30 files, <=500 lines each and 
     assert.doesNotMatch(compSrc(file), /\bas\s+any\b|\bas\s+unknown\s+as\b|@ts-ignore|\beval\s*\(|new\s+Function\s*\(|document\.write\s*\(|\binsertAdjacentHTML\b/);
   }
 });
+
+// Phase 4 — Clean side-chat vs advice separation and 760px+ project panorama with 5 boards.
+function panoHost(h) { return h.document.getElementById("t3-comp-panorama-host"); }
+function panoClick(h, el, label = "pano-btn") {
+  const host = panoHost(h);
+  ok(host, `panorama host missing before ${label}`);
+  ok(el, `panorama element missing: ${label}`);
+  host.dispatch("click", { target: el, preventDefault() {}, stopPropagation() {} });
+}
+function panoTab(h, tab) {
+  const host = panoHost(h);
+  const btn = host?.querySelectorAll('[data-bubble-action="wiki-panorama-tab"]').find(el => el.getAttribute("data-pano-tab") === tab);
+  panoClick(h, btn, `tab:${tab}`);
+}
+
+test("Phase4-1: default bubble shows listen strip, advice tab and panorama entry without advice card or banned badge", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  const html = bubble(h).innerHTML;
+  includes(html, "t3-comp-listen-strip", 'data-bubble-action="view-advice"', "建议", 'data-bubble-action="wiki-panorama-open"');
+  excludes(html, "discussion-submit", "t3-comp-advice-card", "t3-comp-view-badge");
+  excludes(h.styles.join("\n"), "t3-comp-view-badge");
+});
+
+test("Phase4-2: riskAlert auto-opens advice view with dot and history before discussion; view-chat restores clean side-chat", async t => {
+  const { h } = await phase2Mount(t, a => {
+    if (a === "companion:thread:state") return { ...defaultRpc(a, {}), riskAlert: phase2Alert };
+    if (a === "companion:chat:history") return { ok: true, turns: [{ role: "user", text: "历史对话先于探讨卡" }], total: 1 };
+    return null;
+  });
+  await flushRpc();
+  const html = bubble(h).innerHTML;
+  includes(html, "t3-comp-advice-dot", "discussion-submit", "历史对话先于探讨卡");
+  ok(html.indexOf("历史对话先于探讨卡") < html.indexOf("t3-comp-discussion"), "history must appear before discussion");
+  bubbleAction(h, "view-chat"); await flushRpc();
+  const cleanHtml = bubble(h).innerHTML;
+  excludes(cleanHtml, "discussion-submit");
+  includes(cleanHtml, "t3-comp-listen-strip");
+});
+
+test("Phase4-3: panorama opens alongside bubble, closes on Escape/mask/scope-switch/dispose with zero residue", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  ok(panoHost(h), "panorama host should mount");
+  includes(bubble(h).innerHTML, "t3-comp-topbar");
+  let prevented = 0, stopped = 0;
+  panoHost(h).dispatch("keydown", { key: "Escape", preventDefault() { prevented++; }, stopPropagation() { stopped++; } });
+  eq(panoHost(h), null, "Escape closes panorama");
+  ok(prevented > 0 && stopped > 0, "Escape prevents default and stops propagation");
+  includes(bubble(h).innerHTML, "t3-comp-topbar");
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  const mask = panoHost(h)?.querySelector(".t3-comp-pano-mask");
+  panoClick(h, mask, "mask");
+  eq(panoHost(h), null, "mask click closes panorama");
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  ok(panoHost(h));
+  local(h, "t2"); await flushRpc();
+  eq(panoHost(h), null, "scope switch clears panorama");
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  ok(panoHost(h));
+  h.instance.dispose();
+  eq(panoHost(h), null, "dispose clears panorama");
+});
+
+test("Phase4-4: arch board renders SVG, node click updates detail card, AI mode shows mermaid+JSON, and escapes XSS", async t => {
+  const wiki = phase3Wiki();
+  wiki.docs.find(d => d.slug === "overview").bodyMd = "## 核心入口 <script>alert(1)</script>\n入口模块说明\n## 存储引擎\n持久层状态说明";
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? wiki : null);
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  const html1 = panoHost(h).innerHTML;
+  includes(html1, "<svg", 'data-bubble-action="wiki-panorama-node"', "&lt;script&gt;alert(1)&lt;/script&gt;");
+  excludes(html1, "<script>");
+  const nodes = panoHost(h).querySelectorAll('[data-bubble-action="wiki-panorama-node"]');
+  ok(nodes.length >= 2, "at least 2 arch nodes");
+  panoClick(h, nodes[1], "second-node");
+  includes(panoHost(h).innerHTML, "存储引擎", "持久层状态说明");
+  const modeBtn = panoHost(h).querySelector('[data-bubble-action="wiki-panorama-arch-mode"]');
+  panoClick(h, modeBtn, "arch-mode");
+  const aiHtml = panoHost(h).innerHTML;
+  includes(aiHtml, "mermaid", "flowchart", "{", "nodes", "&lt;script&gt;alert(1)&lt;/script&gt;");
+  excludes(aiHtml, "<script>");
+});
+
+test("Phase4-5: radar board shows KPIs, change cards, correction toggle and fill-only composer action", async t => {
+  const { h, m } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  panoTab(h, "radar");
+  const html = panoHost(h).innerHTML;
+  includes(html, "3", "2/5", "wiki-panorama-correct-toggle");
+  const toggleBtn = panoHost(h).querySelector('[data-bubble-action="wiki-panorama-correct-toggle"]');
+  panoClick(h, toggleBtn, "correct-toggle");
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  const reasonBtn = panoHost(h).querySelectorAll('[data-fill-kind="correct"]')[0];
+  ok(reasonBtn, "reason fill button appears");
+  const reasonText = reasonBtn.getAttribute("data-reason");
+  panoClick(h, reasonBtn, "correct-reason"); await flushRpc();
+  ok(m.calls.dispatch.length >= 1, "composer filled");
+  includes(m.calls.dispatch.at(-1).text, reasonText);
+  ok(h.toasts.some(x => x.includes("已填入")), "toast indicates filled");
+  eq(rpcCalls(h, "analyze").length, analyzeBefore, "fill does not trigger analyze");
+});
+
+test("Phase4-6: rules board filters red/yellow/green, expands escaped AI JSON and fills reminder", async t => {
+  const wiki = phase3Wiki();
+  wiki.docs.find(d => d.slug === "boundaries").bodyMd = "- [小人锁定] 禁止修改生产库 <script>x</script>\n- [待拍板] 是否允许自动重试\n- 保留中文提示文案";
+  const { h, m } = await phase2Mount(t, a => a === "companion:wiki:get" ? wiki : null);
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  panoTab(h, "rules");
+  const allHtml = panoHost(h).innerHTML;
+  includes(allHtml, 'data-rule-filter="red"', 'data-rule-filter="yellow"', 'data-rule-filter="green"', "禁止修改生产库");
+  const redFilter = panoHost(h).querySelector('[data-rule-filter="red"]');
+  panoClick(h, redFilter, "filter-red");
+  const redHtml = panoHost(h).innerHTML;
+  includes(redHtml, "禁止修改生产库", "t3-comp-pano-rule is-red");
+  excludes(redHtml, "t3-comp-pano-rule is-yellow", "t3-comp-pano-rule is-green");
+  const aiBtn = panoHost(h).querySelector('[data-bubble-action="wiki-panorama-rule-ai"]');
+  panoClick(h, aiBtn, "rule-ai");
+  const aiHtml = panoHost(h).innerHTML;
+  includes(aiHtml, "{", "&lt;script&gt;x&lt;/script&gt;");
+  excludes(aiHtml, "<script>");
+  const fillBtn = panoHost(h).querySelector('[data-fill-kind="rule"]');
+  panoClick(h, fillBtn, "rule-fill"); await flushRpc();
+  ok(m.calls.dispatch.length >= 1);
+  includes(m.calls.dispatch.at(-1).text, "禁止修改生产库");
+});
+
+test("Phase4-7: reqs board renders progress bar, fills open/next work orders, and decide routes to clean ask side-chat", async t => {
+  const { h, m } = await phase2Mount(t, a => {
+    if (a === "companion:wiki:get") return phase3Wiki();
+    if (a === "companion:analyze") return { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "拍板分析结果", refs: [] } };
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  panoTab(h, "reqs");
+  const html = panoHost(h).innerHTML;
+  includes(html, "t3-comp-pano-bar", "顶栏记忆入口", "是否开放导出");
+  const openOrderBtn = panoHost(h).querySelector('[data-fill-kind="reqs-open"]');
+  panoClick(h, openOrderBtn, "reqs-open"); await flushRpc();
+  includes(m.calls.dispatch.at(-1).text, "Wiki 编译");
+  const nextBtn = panoHost(h).querySelector('[data-fill-kind="req-next"]');
+  panoClick(h, nextBtn, "req-next"); await flushRpc();
+  ok(m.calls.dispatch.at(-1).text.includes("Wiki 编译") || m.calls.dispatch.at(-1).text.includes("是否开放导出"));
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  const decideBtn = panoHost(h).querySelector('[data-fill-kind="decide"]');
+  panoClick(h, decideBtn, "decide"); await flushRpc();
+  eq(panoHost(h), null, "decide closes panorama");
+  eq(rpcCalls(h, "analyze").length, analyzeBefore + 1);
+  eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  includes(bubble(h).innerHTML, "t3-comp-listen-strip");
+});
+
+test("Phase4-8: accept board checks persist across reopen and accept-unchecked fills without analyze", async t => {
+  const { h, m } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  panoTab(h, "accept");
+  const firstCheck = panoHost(h).querySelector('[data-bubble-action="wiki-panorama-check"]');
+  ok(firstCheck, "check button exists");
+  panoClick(h, firstCheck, "check-1");
+  const checkedEl = panoHost(h).querySelector('[data-bubble-action="wiki-panorama-check"]');
+  eq(checkedEl.getAttribute("aria-checked"), "true");
+  includes(panoHost(h).innerHTML, "已亲手点验 1");
+  const closeBtn = panoHost(h).querySelector('[data-bubble-action="wiki-panorama-close"]');
+  panoClick(h, closeBtn, "close");
+  eq(panoHost(h), null);
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  panoTab(h, "accept");
+  eq(panoHost(h).querySelector('[data-bubble-action="wiki-panorama-check"]').getAttribute("aria-checked"), "true");
+  const analyzeBefore = rpcCalls(h, "analyze").length;
+  const fillUnchecked = panoHost(h).querySelector('[data-fill-kind="accept-unchecked"]');
+  panoClick(h, fillUnchecked, "accept-unchecked"); await flushRpc();
+  ok(m.calls.dispatch.length >= 1);
+  eq(rpcCalls(h, "analyze").length, analyzeBefore);
+});
+
+test("Phase4-9: empty Wiki renders safe fallbacks across all 5 boards and hostile Wiki escapes all 5 boards", async t => {
+  const emptyWiki = { projectKey: "empty", isolated: true, wikiDir: null, riskAlert: null, docs: [], hubMemory: { available: false, readonly: true, boundaryCount: 0, boundaries: [] } };
+  const { h } = await phase2Mount(t, a => {
+    if (a === "companion:wiki:get") return emptyWiki;
+    if (a === "companion:brief:get") return { ok: true, brief: null, markdown: "" };
+    if (a === "companion:thread:state") return { ...defaultRpc(a, {}), workspaceSummary: null, workingState: null, lockedConstraints: [], observations: [] };
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
+    panoTab(h, tab);
+    ok(panoHost(h).innerHTML.length > 40, `empty ${tab} board renders fallback`);
+  }
+  const evil = '<script>alert(9)</script><img src=x onerror=boom>';
+  const hostileWiki = phase3Wiki();
+  hostileWiki.docs.find(d => d.slug === "overview").bodyMd = `## 恶意模块 ${evil}\n说明 ${evil}`;
+  hostileWiki.docs.find(d => d.slug === "boundaries").bodyMd = `- [小人锁定] ${evil}`;
+  hostileWiki.docs.find(d => d.slug === "requirements").bodyMd = `- [待拍板] ${evil}`;
+  hostileWiki.docs.find(d => d.slug === "progress").bodyMd = `- [进行中] ${evil}`;
+  const { h: h2 } = await phase2Mount(t, a => a === "companion:wiki:get" ? hostileWiki : null);
+  openBubble(h2); await flushRpc();
+  bubbleAction(h2, "wiki-panorama-open"); await flushRpc();
+  for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
+    panoTab(h2, tab);
+    const html = panoHost(h2).innerHTML;
+    excludes(html, "<script", "<img ");
+    includes(html, "&lt;script&gt;");
+  }
+});
+
+test("Phase4-10: companion source budget stays 30 files, <=500 lines, index <=320, zero banned patterns and zero view-badge", () => {
+  const dir = path.join(REPO, "hud-ui/src/companion");
+  const files = fs.readdirSync(dir).filter(f => f.endsWith(".ts")).sort();
+  eq(files.length, 30);
+  excludes(compSrc("styles.ts"), "t3-comp-view-badge");
+  for (const file of files) {
+    const src = compSrc(file);
+    const lines = src.split("\n").length;
+    const cap = file === "index.ts" ? 320 : 500;
+    ok(lines <= cap, `${file} has ${lines} lines > ${cap}`);
+    assert.doesNotMatch(src, /\bas\s+any\b|\bas\s+unknown\s+as\b|@ts-ignore|\beval\s*\(|new\s+Function\s*\(|document\.write\s*\(|\binsertAdjacentHTML\b/);
+    excludes(src, "t3-comp-view-badge");
+  }
+});
+
+test("Phase4-11: panorama dialog does not occlude mascot via isComposerOccludedByModal, ordinary dialogs still do", async () => {
+  const h = await mounted(), { hooks, document } = h;
+  h.mountComposer();
+  const mascotHost = () => document.getElementById("t3-comp-mascot-host");
+  const fireVisible = async () => { for (const fn of h.eventHandlers.visible || []) fn({}); await sleep(30); };
+  eq(hooks.isComposerOccludedByModal(document), false);
+  await fireVisible(); ok(mascotHost()); eq(mascotHost().hidden, false);
+  const pano = document.body.appendChild(document.createElement("div"));
+  pano.id = "t3-comp-panorama-host";
+  const dlg = pano.appendChild(document.createElement("div"));
+  dlg.className = "t3-comp-pano-dialog"; dlg.setAttribute("role", "dialog");
+  dlg._rect = { width: 880, height: 600, top: 10, right: 900, bottom: 610, left: 10, x: 10, y: 10 };
+  eq(hooks.isComposerOccludedByModal(document), false, "#t3-comp-panorama-host dialog must be exempt from occlusion");
+  await fireVisible(); eq(mascotHost().hidden, false, "mascot/bubble stays visible while panorama is open");
+  pano.remove();
+  eq(hooks.isComposerOccludedByModal(document), false);
+  const other = document.body.appendChild(document.createElement("div"));
+  other.setAttribute("role", "dialog");
+  other._rect = { width: 400, height: 300, top: 10, right: 500, bottom: 310, left: 100, x: 100, y: 10 };
+  eq(hooks.isComposerOccludedByModal(document), true, "ordinary role=dialog still occludes the composer");
+  await fireVisible(); eq(mascotHost().hidden, true);
+  other.remove();
+  eq(hooks.isComposerOccludedByModal(document), false);
+  await fireVisible(); eq(mascotHost().hidden, false);
+});
+
+test("Phase4-12: acceptance checks never leak across projects (reset/syncChecked clear, canonical key, cold-start guard)", async t => {
+  const store = new Map();
+  let gate = null, gateArmed = false;
+  const { h, m } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") {
+      const tid = p?.scope?.threadId;
+      if (tid === "t2" && gateArmed) { gateArmed = false; return gate.promise; }
+      return phase3Wiki({ projectKey: tid === "t2" ? "pk-proj-b" : "pk-proj-a" });
+    }
+    return null;
+  });
+  h.window.localStorage = {
+    getItem: k => store.has(k) ? store.get(k) : null,
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: k => { store.delete(k); },
+  };
+  const checkedCount = () => panoHost(h).querySelectorAll('[data-bubble-action="wiki-panorama-check"]')
+    .filter(el => el.getAttribute("aria-checked") === "true").length;
+  const openAccept = async () => {
+    openBubble(h); await flushRpc();
+    bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+    panoTab(h, "accept");
+  };
+  await openAccept();
+  panoClick(h, panoHost(h).querySelector('[data-bubble-action="wiki-panorama-check"]'), "check-a1");
+  eq(checkedCount(), 1, "project A first acceptance checked");
+  const keyA = "t3-comp-pano-accept:pk-proj-a";
+  ok(store.has(keyA), "A checks persisted under canonical projectKey");
+  eq(JSON.parse(store.get(keyA)).length, 1);
+  gate = deferred(); gateArmed = true;
+  local(h, "t2"); await flushRpc();
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open");
+  panoTab(h, "accept");
+  const coldCheck = panoHost(h)?.querySelector('[data-bubble-action="wiki-panorama-check"]');
+  if (coldCheck) panoClick(h, coldCheck, "cold-start-check");
+  for (const k of store.keys()) eq(k, keyA, "cold start must not write under target.sig or any temporary key: " + k);
+  gate.resolve(phase3Wiki({ projectKey: "pk-proj-b" })); await flushRpc();
+  panoTab(h, "accept");
+  eq(checkedCount(), 0, "project B must not inherit project A checks");
+  ok(!store.has("t3-comp-pano-accept:pk-proj-b"), "no B storage written before any B check");
+  const dispatchesBefore = m.calls.dispatch.length;
+  panoClick(h, panoHost(h).querySelector('[data-fill-kind="accept-unchecked"]'), "b-unchecked-fill");
+  await flushRpc();
+  ok(m.calls.dispatch.length > dispatchesBefore, "B unchecked fill reaches composer");
+  const filled = m.calls.dispatch.at(-1).text;
+  includes(filled, "Wiki 编译");
+  excludes(filled, "全部验收项都已勾选");
+  local(h, "t1"); await flushRpc();
+  await openAccept();
+  eq(checkedCount(), 1, "project A checks restored from its own storage");
+});
