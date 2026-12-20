@@ -206,7 +206,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     endDrag();
     host.innerHTML = "";
     const root = doc.createElement("div");
-    root.className = "t3-comp-bubble is-floating";
+    root.className = "t3-comp-bubble is-floating is-wide";
     root.setAttribute("role", "dialog");
     root.setAttribute("aria-label", vm.title);
     const handle = doc.createElement("div");
@@ -223,7 +223,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       } catch {}
       const onMove = (me: Event): void => {
         const cx = typeof (me as PointerEvent).clientX === "number" ? (me as PointerEvent).clientX : startX;
-        const w = Math.max(340, Math.min(640, Math.round(startW + (startX - cx))));
+        const maxW = startW > 640 ? 1040 : 640;
+        const w = Math.max(340, Math.min(maxW, Math.round(startW + (startX - cx))));
         try {
           if (root.style) root.style.width = `${w}px`;
         } catch {}
@@ -407,6 +408,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     }
     s.root.classList?.toggle?.("is-sidechat", docked);
     s.root.classList?.toggle?.("is-floating", !docked);
+    s.root.classList?.toggle?.("is-wide", true);
     s.root.setAttribute("aria-label", vm.title);
     let prevScrollTop = 0;
     try {

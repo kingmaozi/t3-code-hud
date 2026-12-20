@@ -10135,3 +10135,109 @@ test("Phase4-12: acceptance checks never leak across projects (reset/syncChecked
   await openAccept();
   eq(checkedCount(), 1, "project A checks restored from its own storage");
 });
+
+// ---- Phase 4.5: 780px wide workbench, listen-strip clear/panorama pills, hero cards, Esc focus fix ----
+test("Phase45-1: wide workbench default, legacy width rules preserved, and adaptive resize clamp", async t => {
+  const h = await mounted(); t.after(() => h.instance.dispose());
+  h.mountComposer(); openBubble(h); await sleep();
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root);
+  ok(root.classList.contains("is-floating"), "default opens floating");
+  ok(!root.classList.contains("is-sidechat"), "default is not docked");
+  ok(root.classList.contains("is-wide"), "default opens wide 780px workbench");
+  bubbleAction(h, "toggle-dock"); await sleep();
+  ok(root.classList.contains("is-sidechat") && root.classList.contains("is-wide"), "docked preserves is-wide");
+  bubbleAction(h, "toggle-dock"); await sleep();
+  ok(root.classList.contains("is-floating") && root.classList.contains("is-wide"), "floating preserves is-wide");
+  const css = h.styles.join("\n");
+  includes(css,
+    "width:392px",
+    ".t3-comp-bubble.is-sidechat{position:fixed;top:52px;right:12px;bottom:14px;width:416px",
+    ".t3-comp-bubble.is-floating{position:fixed;right:16px;bottom:88px;width:400px",
+    ".t3-comp-bubble.is-floating.is-wide{",
+    "width:min(780px,calc(100vw - 32px))",
+    ".t3-comp-bubble.is-sidechat.is-wide{",
+  );
+  const handle = bubble(h).querySelector(".t3-comp-resize-handle");
+  ok(handle);
+  root._rect.width = 780;
+  handle.dispatch("pointerdown", { clientX: 500, pointerId: 11, preventDefault() {} });
+  handle.dispatch("pointermove", { clientX: 350 });
+  eq(root.style.width, "930px", "wide workbench drags smoothly above 640px");
+  handle.dispatch("pointermove", { clientX: -400 });
+  eq(root.style.width, "1040px", "wide workbench clamps at 1040px");
+  handle.dispatch("pointerup", { pointerId: 11 });
+  root._rect.width = 416;
+  handle.dispatch("pointerdown", { clientX: 400, pointerId: 12, preventDefault() {} });
+  handle.dispatch("pointermove", { clientX: -500 });
+  eq(root.style.width, "640px", "narrow startW <= 640 still clamps at 640px");
+  handle.dispatch("pointerup", { pointerId: 12 });
+});
+
+test("Phase45-2: listen-strip has flex:none, clear pill (no trash emoji) triggers chat:clear, and panorama accent pill", async t => {
+  const { h } = await phase2Mount(t, a => {
+    if (a === "companion:wiki:get") return phase3Wiki();
+    if (a === "companion:chat:history") return { ok: true, turns: [{ role: "user", text: "待清屏历史" }], total: 1 };
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  const css = h.styles.join("\n");
+  const stripRule = css.match(/\.t3-comp-listen-strip\{([^}]*)\}/)?.[1] ?? "";
+  includes(stripRule, "flex:none");
+  const html = bubble(h).innerHTML;
+  const stripStart = html.indexOf("t3-comp-listen-strip");
+  ok(stripStart >= 0, "listen strip rendered");
+  const stripHtml = html.slice(stripStart, html.indexOf("t3-comp-bubble-scroll"));
+  includes(stripHtml, "清屏", 'data-bubble-action="chat-clear"', 'data-bubble-action="wiki-panorama-open"', "is-accent");
+  excludes(stripHtml, "🗑");
+  const clearPill = bubble(h).querySelectorAll('[data-bubble-action="chat-clear"]').find(el => el.classList.contains("t3-comp-strip-btn"));
+  ok(clearPill, "explicit 清屏 pill rendered");
+  bubble(h).dispatch("click", { target: clearPill }); await flushRpc();
+  eq(rpcCalls(h, "chat:clear").length, 1, "clear pill triggers chat:clear RPC");
+});
+
+test("Phase45-3: welcome hero shows 3 focus cards and 5 board pills opening target panorama tab, hides with history", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  const html = bubble(h).innerHTML;
+  includes(html, "t3-comp-hero-grid", "t3-comp-hero-boards", "问进度", "立项拍板", "查漏防偏",
+    'data-bubble-action="starter-progress"', 'data-bubble-action="starter-next"', 'data-bubble-action="starter-check"');
+  eq(bubble(h).querySelectorAll(".t3-comp-hero-card").length >= 0, true);
+  eq((html.match(/class="t3-comp-hero-card[ "]/g) ?? []).length, 3, "3 hero focus cards");
+  for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
+    includes(html, `data-pano-tab="${tab}"`);
+  }
+  const reqsPill = bubble(h).querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
+  ok(reqsPill, "reqs board shortcut pill rendered");
+  bubble(h).dispatch("click", { target: reqsPill }); await flushRpc();
+  ok(panoHost(h), "panorama opened directly from hero board pill");
+  const activeReqs = panoHost(h).querySelectorAll('[data-bubble-action="wiki-panorama-tab"]')
+    .find(el => el.getAttribute("data-pano-tab") === "reqs");
+  eq(activeReqs?.getAttribute("aria-pressed"), "true", "reqs tab activated directly");
+  includes(panoHost(h).innerHTML, "t3-comp-pano-bar");
+
+  const { h: h2 } = await phase2Mount(t, a => a === "companion:chat:history"
+    ? { ok: true, turns: [{ role: "user", text: "已有历史" }], total: 1 } : null);
+  openBubble(h2); await flushRpc();
+  excludes(bubble(h2).innerHTML, "问进度", "t3-comp-hero-grid", "t3-comp-hero-boards");
+});
+
+test("Phase45-4: Escape on panorama restores focus to live panorama button when original trigger is unmounted", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  const origBtn = bubble(h).querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "arch")
+    ?? bubble(h).querySelector('[data-bubble-action="wiki-panorama-open"]');
+  ok(origBtn, "original panorama trigger exists");
+  bubble(h).dispatch("click", { target: origBtn }); await flushRpc();
+  ok(panoHost(h), "panorama mounted");
+  // Simulate bubble repaint unmounting the original trigger while a live topbar/strip trigger remains.
+  origBtn.remove();
+  const liveTrigger = bubble(h).querySelector('[data-bubble-action="wiki-panorama-open"]');
+  ok(liveTrigger && liveTrigger !== origBtn, "a live panorama open button remains mounted");
+  h.document.activeElement = h.document.body;
+  panoHost(h).dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
+  eq(panoHost(h), null, "panorama closed on Escape");
+  ok(h.document.activeElement !== h.document.body, "focus must not drop back to BODY");
+  ok(h.document.activeElement !== origBtn, "focus must not point at detached original trigger");
+  eq(h.document.activeElement?.getAttribute?.("data-bubble-action"), "wiki-panorama-open", "focus restored to live panorama trigger");
+});

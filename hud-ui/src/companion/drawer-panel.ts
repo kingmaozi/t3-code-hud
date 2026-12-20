@@ -371,7 +371,7 @@ export function renderPanoramaBodyHtml(
       const p = pos(i);
       const act = n.id === sel.id ? " is-active" : "";
       const short = n.title.length > 16 ? n.title.slice(0, 16) + "…" : n.title;
-      return `<g class="t3-comp-pano-node${act}" data-bubble-action="wiki-panorama-node" data-node-id="${esc(n.id)}"><rect x="${p.x}" y="${p.y}" width="200" height="54" rx="10"/><text x="${p.x + 100}" y="${p.y + 32}" text-anchor="middle">${esc(short)}</text></g>`;
+      return `<g class="t3-comp-pano-node${act}" data-bubble-action="wiki-panorama-node" data-node-id="${esc(n.id)}"><rect x="${p.x}" y="${p.y}" width="200" height="54" rx="14"/><text x="${p.x + 100}" y="${p.y + 32}" text-anchor="middle">${esc(short)}</text></g>`;
     }).join("");
     const btns = b.arch.nodes.map((n) => `<button type="button" class="t3-comp-pano-node-btn${n.id === sel.id ? " is-active" : ""}" data-bubble-action="wiki-panorama-node" data-node-id="${esc(n.id)}">${esc(n.title)}</button>`).join("");
     return head + `<svg class="t3-comp-pano-svg" viewBox="0 0 680 260" role="img" aria-label="${esc(tr("架构流程图", "Architecture flow"))}"><defs><marker id="t3-comp-pano-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#64748b"/></marker></defs>${edgeSvg}${nodeSvg}</svg>` +

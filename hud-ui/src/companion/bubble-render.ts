@@ -179,7 +179,7 @@ export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEsc
 
 export function renderBubbleMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { esc } = helpers;
-  return `<div class="t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"}" role="dialog" aria-label="${esc(vm.title)}">` +
+  return `<div class="t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"} is-wide" role="dialog" aria-label="${esc(vm.title)}">` +
     `<div class="t3-comp-bubble-dynamic">${renderBubbleDynamicMarkup(vm, helpers)}</div>` +
     renderBubbleBottomMarkup(vm, helpers) + `</div>`;
 }

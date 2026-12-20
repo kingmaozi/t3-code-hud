@@ -189,6 +189,7 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
   let data: CompanionWikiPayload | null = null, owner: LoadedScope | null = null;
   let loading = false, compiling = false, error = "", reqSeq = 0;
   let panoHost: HTMLElement | null = null, panoDialog: HTMLElement | null = null, panoTrigger: HTMLElement | null = null;
+  let panoDoc: Document | null = null;
   let panoDocCleanup: (() => void) | null = null;
   let panoTab: PanoramaTab = "arch", archMode: "boss" | "ai" = "boss", selectedNodeId = "", ruleFilter: "all" | PanoramaRuleLevel = "all", checkedKey = "";
   const openRuleIds = new Set<string>(), openCorrectIds = new Set<string>(), checkedIds = new Set<string>();
@@ -225,12 +226,17 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
     ev.preventDefault?.(); ev.stopPropagation?.(); closePanorama(true);
   }
   function closePanorama(restoreFocus = false): void {
+    const doc = panoDoc;
     panoHost?.removeEventListener?.("click", onPanoClick);
     panoHost?.removeEventListener?.("keydown", onPanoKeydown);
     panoDocCleanup?.(); panoDocCleanup = null;
     panoHost?.remove?.(); panoHost = null; panoDialog = null;
-    if (restoreFocus) { try { panoTrigger?.focus?.(); } catch {} }
-    panoTrigger = null;
+    if (restoreFocus) {
+      const alive = panoTrigger && panoTrigger.isConnected !== false && panoTrigger.parentElement !== null;
+      const target = alive ? panoTrigger : ((doc?.querySelector?.('[data-bubble-action="wiki-panorama-open"]') ?? doc?.querySelector?.('[data-bubble-input="true"]')) as HTMLElement | null);
+      try { target?.focus?.(); } catch {}
+    }
+    panoTrigger = null; panoDoc = null;
   }
   function renderPanorama(): void {
     const target = client.loadedScope();
@@ -253,7 +259,10 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
     const body = doc?.body ?? null;
     if (!doc || !body) return;
     closePanorama(false);
+    const reqTab = trigger.getAttribute?.("data-pano-tab");
+    if (isPanoTab(reqTab)) panoTab = reqTab;
     panoTrigger = trigger;
+    panoDoc = doc;
     const existing = doc.getElementById("t3-comp-panorama-host");
     if (existing) existing.remove?.();
     const host = doc.createElement("div"); host.id = "t3-comp-panorama-host";
