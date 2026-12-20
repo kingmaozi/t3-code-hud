@@ -26,4 +26,5 @@ pub mod runner;
 pub mod server;
 pub mod supervision;
 pub mod wiki;
+pub mod wiki_compiler;
 pub mod workspace;

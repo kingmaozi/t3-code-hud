@@ -36,7 +36,7 @@ export interface BubbleFlow {
   setAskDraft(value: string): void; setRuleDraft(value: string): void; submitBubbleInput(target: HTMLElement): void;
   handleAction(action: string, target: HTMLElement): void; handleMenuAction(action: string): void;
   handleQuickChange(target: HTMLElement): void; handlePrimary(): Promise<void>; setEvidenceText(text: string | null): void; evidenceViewToken(): number;
-  fillDraft(draft: string, opts?: { readonly handoff?: boolean; readonly title?: string; readonly primaryLabel?: string; readonly fromHistory?: boolean; readonly target?: LoadedScope }): Promise<void>;
+  fillDraft(draft: string, opts?: { readonly handoff?: boolean; readonly raw?: boolean; readonly title?: string; readonly primaryLabel?: string; readonly fromHistory?: boolean; readonly target?: LoadedScope }): Promise<void>;
   runAnalyzeUnified(mode: "verdict" | "translate_question" | "ask" | "predict_next" | "director", opts?: { readonly automatic?: boolean; readonly text?: string; readonly source?: string; readonly intent?: string }): Promise<void>;
   runRewriteBubble(text: string): Promise<void>; runBriefHandoff(): Promise<void>;
   runAdvisor(opts: { readonly automatic: boolean; readonly trigger?: string; readonly question?: string }): Promise<void>;
@@ -159,7 +159,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     if (!loaded || !isLiveTarget(client, loaded)) { void client.loadThread(); return; }
     const atEpoch = client.epoch(), myOp = opSeq, alive = makeAlive(atEpoch, myOp);
     if (!alive() || (opts?.target && !isLiveTarget(client, opts.target))) return;
-    const textToFill = opts?.handoff === true ? draft : plainDraftText(draft); if (!textToFill) return;
+    const textToFill = opts?.handoff === true || opts?.raw === true ? draft : plainDraftText(draft); if (!textToFill) return;
     const result = safeFillComposer(textToFill, {});
     if (!alive()) return;
     let statusText: string;
@@ -257,7 +257,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   const failBubble = (e: unknown): void => { errorText = plainErrorText(companionErrorCode(e), tr); deps.fail(e); if (deps.bubble()?.isVisible() || vm) showCurrent(); };
   const memoryActions = createBubbleMemoryActions({ tr, client, isDisposed: deps.isDisposed, isConfigBusy, isBusy: isAnyBusy, preemptAutoAnalyze: (alive) => preemptAuto(alive, true), toast: deps.toast, fail: failBubble, repaint, getRenderedScopeSig: () => renderedScopeSig, onChatClearConfirmed: () => { deps.autopilot?.cancel(); syncMicroPill(); }, onChatCleared: () => { discussion = null; deps.ghost?.clear(); opSeq += 1; invalidateHistory(); evidenceViewSeq += 1; adviceVisible = false; errorText = null; vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); } });
   memIsBusy = () => memoryActions.isBusy();
-  const wiki = createWikiController({ client, tr, esc: deps.esc, repaint, isDisposed: deps.isDisposed });
+  const wiki = createWikiController({ client, tr, esc: deps.esc, repaint, isDisposed: deps.isDisposed, fillDraft, copyText: deps.copyText, toast: deps.toast });
   const grillController = createGrillController({ client, tr, esc: deps.esc, toast: deps.toast, fail: failBubble, repaint, fillDraft: (draft, opts) => fillDraft(draft, opts), runGrillAnalyze: (text?: string) => { deps.autopilot?.cancel(); void runAnalyzeUnified("ask", { automatic: false, text: text || lastGrillText || "/grill", source: "bubble", intent: "grill" }); } });
   const memoryBookController = createMemoryBookController({ client, tr, esc: deps.esc, toast: deps.toast, fail: failBubble, repaint, fillDraft: (draft, opts) => fillDraft(draft, opts), addRule: (text, kind) => memoryActions.addRule(text, kind), dismissRule: (id) => memoryActions.dismissRule(id), onRuleAdded: (submitted, target) => { if (ruleDraft.trim() === submitted) { ruleDraft = ""; clearStewardRuleInput(target); repaint(); } }, getRenderedScopeSig: () => renderedScopeSig });
   const runAnalyzeUnified: BubbleFlow["runAnalyzeUnified"] = async (mode, opts) => {

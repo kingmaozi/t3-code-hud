@@ -329,13 +329,23 @@ test("resolveHubRpcTimeoutMs and createRustDaemonBridge enforce explicit, lifted
   assert.equal(resolveHubRpcTimeoutMs("companion:advisor:run"), 1_950_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:rewrite"), 195_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:probe"), 120_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:wiki:compile"), 75_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:tab:predict"), 55_000);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply", 240_000), 240_000);
   assert.equal(resolveHubRpcTimeoutMs("companion:probe", 150_000), 150_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:wiki:compile", 90_000), 90_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:tab:predict", 90_000), 90_000);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply", 15_000, 2_500), 2_500);
+  assert.equal(resolveHubRpcTimeoutMs("companion:wiki:compile", 15_000, 2_500), 2_500);
+  assert.equal(resolveHubRpcTimeoutMs("companion:tab:predict", 15_000, 2_500), 2_500);
   assert.equal(resolveHubRpcTimeoutMs("daemon:status", 15_000, 500), 500);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply", 15_000, 0), 180_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:wiki:compile", 15_000, 0), 75_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:tab:predict", 15_000, 0), 55_000);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply", 0, -1), 180_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:wiki:compile", 0, -1), 75_000);
   assert.equal(resolveHubRpcTimeoutMs("hub:update:apply", 15_000, true), 180_000);
+  assert.equal(resolveHubRpcTimeoutMs("companion:wiki:compile", 15_000, true), 75_000);
 
   const { root, cleanup } = sandbox(t);
   const stubScript = path.join(root, "slow-daemon.cjs");
@@ -381,7 +391,12 @@ server.listen(0, "127.0.0.1", () => {
 
   const request = t.mock.method(http, "request");
   await defaultBridge.hubRpc("companion:advisor:run");
-  assert.equal(request.mock.calls[0].arguments[0].timeout, 1_950_000);
+  await defaultBridge.hubRpc("companion:wiki:compile");
+  await defaultBridge.hubRpc("companion:tab:predict");
+  assert.deepEqual(
+    request.mock.calls.map(call => call.arguments[0].timeout),
+    [1_950_000, 75_000, 55_000],
+  );
 });
 
 test("UDS lifts the advisor deadline, keeps ordinary calls short and honors overrides", async t => {
@@ -400,9 +415,11 @@ require("node:net").createServer(socket => {
   await bridge.start();
   const timer = t.mock.method(globalThis, "setTimeout");
   assert.equal(await bridge.udsCall("companion:advisor:run"), true);
+  assert.equal(await bridge.udsCall("companion:wiki:compile"), true);
+  assert.equal(await bridge.udsCall("companion:tab:predict"), true);
   assert.equal(await bridge.udsCall("daemon:status"), true);
   assert.equal(await bridge.udsCall("companion:advisor:run", {}, { timeoutMs: 2_500 }), true);
-  assert.deepEqual(timer.mock.calls.map(call => call.arguments[1]), [1_950_000, 15_000, 2_500]);
+  assert.deepEqual(timer.mock.calls.map(call => call.arguments[1]), [1_950_000, 75_000, 55_000, 15_000, 2_500]);
 });
 
 test("hub-bridge rust-daemon survives hub:update:apply when an old hud-cdp-host restarts its rust-host", async t => {

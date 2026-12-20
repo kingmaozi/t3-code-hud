@@ -1,8 +1,161 @@
-//! Low-frequency local projection scan. No model calls or queue locks.
+//! Low-frequency four-source-gated LLM Wiki compiler worker.
+//! Holds zero Mutex or SQLite locks across model invocations.
 use super::*;
+use crate::wiki_compiler::CompileMode;
+use rusqlite::OptionalExtension;
+use std::collections::HashSet;
 use t3_telemetry::store::open_readonly_sqlite;
 
+const MAX_WORKER_COMPILE_FAILURES: u8 = 3;
+
+struct InflightGuard<'a> {
+    service: &'a Service,
+    project_key: String,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = self.service.wiki_inflight.lock() {
+            inflight.remove(&self.project_key);
+        }
+    }
+}
+
 impl Service {
+    fn try_begin_wiki_compile(&self, project_key: &str) -> Result<Option<InflightGuard<'_>>> {
+        let mut inflight = lock(&self.wiki_inflight)?;
+        if !inflight.insert(project_key.to_owned()) {
+            return Ok(None);
+        }
+        Ok(Some(InflightGuard {
+            service: self,
+            project_key: project_key.to_owned(),
+        }))
+    }
+
+    fn clear_wiki_failures(&self, project_key: &str) {
+        if let Ok(mut failures) = self.wiki_fail.lock() {
+            failures.retain(|(k, _), _| k != project_key);
+        }
+    }
+
+    fn record_wiki_failure(&self, project_key: &str, source_hash: &str) -> u8 {
+        if let Ok(mut failures) = self.wiki_fail.lock() {
+            let entry = failures
+                .entry((project_key.to_owned(), source_hash.to_owned()))
+                .or_insert(0);
+            *entry = entry.saturating_add(1);
+            return *entry;
+        }
+        MAX_WORKER_COMPILE_FAILURES
+    }
+
+    fn wiki_failure_count(&self, project_key: &str, source_hash: &str) -> u8 {
+        self.wiki_fail
+            .lock()
+            .ok()
+            .and_then(|f| {
+                f.get(&(project_key.to_owned(), source_hash.to_owned()))
+                    .copied()
+            })
+            .unwrap_or(0)
+    }
+
+    fn resolve_root(p: &Value, s: &ScopeKey, state: Option<&Path>) -> Result<Option<PathBuf>> {
+        let mut root = p["projectRoot"].as_str().map(PathBuf::from);
+        if root.is_none()
+            && let Some(path) = state
+            && let Some(source) = open_readonly_sqlite(path)?
+        {
+            root = source
+                .query_row(
+                    "SELECT coalesce(nullif(json_extract(t.payload_json,'$.worktreePath'),''),p.workspace_root)
+                     FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+                     WHERE t.thread_id=? AND p.project_id=?",
+                    [&s.thread_id, &s.project_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .map(PathBuf::from);
+        }
+        Ok(root)
+    }
+
+    fn compile_manual(
+        &self,
+        p: &Value,
+        s: &ScopeKey,
+        cfg: &Settings,
+        root: Option<&Path>,
+        state: Option<&Path>,
+    ) -> Result<Value> {
+        let mode_raw = match p.get("mode") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or(Error::Invalid)?),
+        };
+        let mode = CompileMode::parse(mode_raw)?;
+        let project_key = wiki::key(s)?;
+        let Some(_inflight) = self.try_begin_wiki_compile(&project_key)? else {
+            return Err(Error::Unavailable);
+        };
+
+        // Stage 1: sync local chat (if provided), enforce redaction circuit breaker,
+        // snapshot evidence + forgotten digest, and release DB/lock.
+        let mut slot = None;
+        let db = self.store(s, cfg, &mut slot)?;
+        let report_blocked = if let Some(path) = state {
+            db.sync_local(s, path)?.blocked > 0
+        } else {
+            false
+        };
+        if report_blocked || wiki::has_blocked_messages(&db.db, s)? {
+            return Err(Error::Blocked);
+        }
+        let start_forgotten_digest = wiki_compiler::forgotten_digest(&db.db, s)?;
+        let source_hash = wiki_compiler::source_hash(db, s, root, &self.hub, state, None)?;
+        let evidence = wiki_compiler::collect_evidence(db, s, root, &self.hub, state, mode, None)?;
+        let seq = evidence.seq;
+        let prompt = wiki_compiler::build_prompt(&evidence);
+        let schema = wiki_compiler::wiki_compile_schema();
+        let mut compile_cfg = cfg.clone();
+        Session::read(&db.db, s)?.apply_model(&mut compile_cfg)?;
+        drop(slot);
+
+        // Stage 2: lock-free LLM invocation (single attempt within 55s / 65s RPC budget).
+        let cancel = AtomicBool::new(false);
+        let output = wiki_compiler::invoke_runner(
+            self.runner.as_ref(),
+            &compile_cfg,
+            &prompt,
+            &schema,
+            &cancel,
+            1,
+        )?;
+
+        // Stage 3: re-open DB, post-verify, and atomically verify blocked_count == 0
+        // and forgotten_digest stability inside BEGIN IMMEDIATE before committing.
+        let mut slot = None;
+        let db = self.store(s, cfg, &mut slot)?;
+        let compiled =
+            wiki_compiler::verify_and_finalize(db, s, mode, &evidence, &output.text, seq)?;
+        let res = wiki::commit_compiled(
+            db,
+            s,
+            wiki::CommitCompiled {
+                hub: &self.hub,
+                root,
+                state,
+                compiled: &compiled,
+                source_hash: &source_hash,
+                expected_forgotten_digest: &start_forgotten_digest,
+                seq,
+            },
+        )?;
+        self.clear_wiki_failures(&project_key);
+        Ok(res)
+    }
+
     pub(super) fn wiki_request(
         &self,
         action: &str,
@@ -11,39 +164,175 @@ impl Service {
         cfg: &Settings,
     ) -> Result<Value> {
         if s.environment_id != "local" || p["remote"] == true {
-            if action.ends_with(":dismissAlert") {
+            if action.ends_with(":dismissAlert") || action.ends_with(":compile") {
                 return Ok(json!({"ok":false,"code":"REMOTE_READONLY"}));
             }
             // Remote projections are ephemeral. Never resolve a local project shard for them.
-            return Ok(
-                json!({"projectKey":t3_core::sha256_hex(s.canonical()?.as_bytes()),"isolated":true,"wikiDir":null,"docs":[],"hubMemory":{"available":false,"readonly":true,"boundaryCount":0,"boundaries":[]},"riskAlert":null}),
-            );
+            return Ok(json!({
+                "projectKey": t3_core::sha256_hex(s.canonical()?.as_bytes()),
+                "isolated": true,
+                "wikiDir": null,
+                "compiledByLlm": false,
+                "lastMode": "baseline",
+                "docs": [],
+                "hubMemory": {
+                    "available": false,
+                    "readonly": true,
+                    "boundaryCount": 0,
+                    "boundaries": []
+                },
+                "riskAlert": null,
+            }));
+        }
+        let state = p["statePath"]
+            .as_str()
+            .map(Path::new)
+            .or_else(|| self.state_path.get().map(PathBuf::as_path));
+        if action.ends_with(":compile") {
+            let root = Self::resolve_root(p, s, state)?;
+            return self.compile_manual(p, s, cfg, root.as_deref(), state);
         }
         let mut slot = None;
         let db = self.store(s, cfg, &mut slot)?;
         if action.ends_with(":dismissAlert") {
             return wiki::dismiss(db, s, p);
         }
-        let state = p["statePath"]
-            .as_str()
-            .map(Path::new)
-            .or_else(|| self.state_path.get().map(PathBuf::as_path));
         if let Some(path) = state {
             db.sync_local(s, path)?;
         }
-        let mut root = p["projectRoot"].as_str().map(PathBuf::from);
-        if root.is_none()
-            && let Some(path) = state
-            && let Some(source) = open_readonly_sqlite(path)?
-        {
-            use rusqlite::OptionalExtension;
-            root=source.query_row("SELECT coalesce(nullif(json_extract(t.payload_json,'$.worktreePath'),''),p.workspace_root)
-                FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
-                WHERE t.thread_id=? AND p.project_id=?",[&s.thread_id,&s.project_id],|r|r.get::<_,Option<String>>(0)).optional()?.flatten().map(PathBuf::from);
-        }
+        let root = Self::resolve_root(p, s, state)?;
         wiki::refresh(db, s, &self.hub, root.as_deref(), state)
     }
 }
+
+fn process_candidate(
+    service: &Service,
+    cfg: &Settings,
+    path: &Path,
+    scope: &ScopeKey,
+    root: &Path,
+    seq: i64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let project_key = wiki::key(scope)?;
+
+    // Read-only five-source fingerprint gate (zero DB writes, zero Runner calls on hit).
+    let mut slot = None;
+    let db = service.store(scope, cfg, &mut slot)?;
+    if wiki::has_blocked_messages(&db.db, scope)? {
+        return Ok(());
+    }
+    let start_cursor = wiki::read_cursor_hash(db, &project_key)?;
+    let source_hash =
+        wiki_compiler::source_hash(db, scope, Some(root), &service.hub, Some(path), Some(seq))?;
+    if wiki::cursor_matches_llm(&start_cursor, &source_hash) {
+        return Ok(());
+    }
+    drop(slot);
+
+    if service.wiki_failure_count(&project_key, &source_hash) >= MAX_WORKER_COMPILE_FAILURES {
+        let mut slot = None;
+        let db = service.store(scope, cfg, &mut slot)?;
+        if db.sync_local(scope, path)?.blocked > 0 || wiki::has_blocked_messages(&db.db, scope)? {
+            return Ok(());
+        }
+        wiki::refresh(db, scope, &service.hub, Some(root), Some(path))?;
+        return Ok(());
+    }
+
+    let Some(_inflight) = service.try_begin_wiki_compile(&project_key)? else {
+        return Ok(());
+    };
+
+    // Sync only if the local mirror trails `seq`, enforce redaction circuit breaker,
+    // and snapshot sanitized evidence + forgotten digest.
+    let mut slot = None;
+    let db = service.store(scope, cfg, &mut slot)?;
+    let synced_seq: i64 = db
+        .db
+        .query_row(
+            "SELECT sequence FROM sync_cursors WHERE scope_key=?",
+            [scope.canonical()?],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let report_blocked = if synced_seq < seq {
+        db.sync_local(scope, path)?.blocked > 0
+    } else {
+        false
+    };
+    if report_blocked || wiki::has_blocked_messages(&db.db, scope)? {
+        return Ok(());
+    }
+    let start_forgotten_digest = wiki_compiler::forgotten_digest(&db.db, scope)?;
+    let evidence = wiki_compiler::collect_evidence(
+        db,
+        scope,
+        Some(root),
+        &service.hub,
+        Some(path),
+        CompileMode::Compile,
+        Some(seq),
+    )?;
+    let prompt = wiki_compiler::build_prompt(&evidence);
+    let schema = wiki_compiler::wiki_compile_schema();
+    let mut compile_cfg = cfg.clone();
+    Session::read(&db.db, scope)?.apply_model(&mut compile_cfg)?;
+    drop(slot);
+
+    // Lock-free compilation with up to 3 bounded backoff retries.
+    match wiki_compiler::invoke_runner(
+        service.runner.as_ref(),
+        &compile_cfg,
+        &prompt,
+        &schema,
+        stop,
+        MAX_WORKER_COMPILE_FAILURES as usize,
+    ) {
+        Ok(output) => {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let mut slot = None;
+            let db = service.store(scope, cfg, &mut slot)?;
+            let compiled = wiki_compiler::verify_and_finalize(
+                db,
+                scope,
+                CompileMode::Compile,
+                &evidence,
+                &output.text,
+                seq,
+            )?;
+            match wiki::commit_compiled(
+                db,
+                scope,
+                wiki::CommitCompiled {
+                    hub: &service.hub,
+                    root: Some(root),
+                    state: Some(path),
+                    compiled: &compiled,
+                    source_hash: &source_hash,
+                    expected_forgotten_digest: &start_forgotten_digest,
+                    seq,
+                },
+            ) {
+                Ok(_) => service.clear_wiki_failures(&project_key),
+                Err(Error::Blocked | Error::CasConflict) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) => {
+            service.record_wiki_failure(&project_key, &source_hash);
+            let mut slot = None;
+            let db = service.store(scope, cfg, &mut slot)?;
+            wiki::refresh(db, scope, &service.hub, Some(root), Some(path))?;
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 pub fn run_once(service: &Service, stop: &AtomicBool) -> Result<()> {
     let Some(path) = service.state_path.get() else {
         return Ok(());
@@ -61,17 +350,31 @@ pub fn run_once(service: &Service, stop: &AtomicBool) -> Result<()> {
     } else {
         ""
     };
-    let rows=source.prepare(&format!("SELECT t.thread_id,p.project_id,coalesce(nullif(json_extract(t.payload_json,'$.worktreePath'),''),p.workspace_root),
- (SELECT max(sequence) FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=t.thread_id {filter})
- FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
- WHERE t.deleted_at IS NULL AND t.archived_at IS NULL {deleted} AND json_valid(t.payload_json)
- AND coalesce(json_extract(t.payload_json,'$.lineage.relationshipToParent'),'') NOT IN ('subagent','sideChat')
- AND t.updated_at>=strftime('%Y-%m-%dT%H:%M:%S.000Z','now','-30 minutes')
- AND (SELECT role='assistant' AND streaming=0 FROM orchestration_v2_projection_messages WHERE thread_id=t.thread_id ORDER BY created_at DESC,message_id DESC LIMIT 1)
- ORDER BY t.updated_at DESC LIMIT 64"))?.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<i64>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    // Process older completions first so the latest thread owns the project snapshot.
-    let mut recent = std::collections::HashSet::new();
-    for (id, pid, root, seq) in rows.into_iter().rev() {
+    let rows = source
+        .prepare(&format!(
+            "SELECT t.thread_id,p.project_id,coalesce(nullif(json_extract(t.payload_json,'$.worktreePath'),''),p.workspace_root),
+             (SELECT max(sequence) FROM orchestration_events WHERE aggregate_kind='thread' AND stream_id=t.thread_id {filter})
+             FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL {deleted} AND json_valid(t.payload_json)
+             AND coalesce(json_extract(t.payload_json,'$.lineage.relationshipToParent'),'') NOT IN ('subagent','sideChat')
+             AND t.updated_at>=strftime('%Y-%m-%dT%H:%M:%S.000Z','now','-30 minutes')
+             AND (SELECT role='assistant' AND streaming=0 FROM orchestration_v2_projection_messages WHERE thread_id=t.thread_id ORDER BY created_at DESC,message_id DESC LIMIT 1)
+             ORDER BY t.updated_at DESC, t.thread_id DESC LIMIT 64"
+        ))?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // Process newest completions first and deduplicate per project_key so each
+    // (environment_id, project_id, worktree_id) drives at most one latest main
+    // thread per worker cycle without cursor ping-pong.
+    let mut seen_projects = HashSet::new();
+    for (id, pid, root, seq) in rows {
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -99,35 +402,17 @@ pub fn run_once(service: &Service, stop: &AtomicBool) -> Result<()> {
             continue;
         };
         let scope = ScopeKey::new("local", &pid, &identity.worktree().worktree_id, &id)?;
-        recent.insert(scope.clone());
-        if lock(&service.wiki_seen)?
-            .get(&scope)
-            .is_some_and(|v| *v >= seq)
-        {
+        let project_key = wiki::key(&scope)?;
+        if !seen_projects.insert(project_key) {
             continue;
         }
-        let update = || -> Result<()> {
-            let mut slot = None;
-            let db = service.store(&scope, &cfg, &mut slot)?;
-            let current:bool=db.db.query_row(
-              "SELECT EXISTS(SELECT 1 FROM companion_wiki_cursor WHERE project_key=? AND last_thread_id=? AND last_sequence>=?)",
-              rusqlite::params![wiki::key(&scope)?,id,seq],|r|r.get(0))?;
-            if !current {
-                db.sync_local(&scope, path)?;
-                wiki::refresh(db, &scope, &service.hub, Some(root), Some(path))?;
-            }
-            Ok(())
-        };
-        match update() {
-            Ok(()) => {
-                lock(&service.wiki_seen)?.insert(scope, seq);
-            }
-            Err(e) => eprintln!("companion wiki project: {e}"),
+        if let Err(e) = process_candidate(service, &cfg, path, &scope, root, seq, stop) {
+            eprintln!("companion wiki project: {e}");
         }
     }
-    lock(&service.wiki_seen)?.retain(|s, _| recent.contains(s));
     Ok(())
 }
+
 pub fn spawn(service: Arc<Service>, stop: Arc<AtomicBool>) -> Result<thread::JoinHandle<()>> {
     Ok(thread::Builder::new()
         .name("companion-wiki".into())

@@ -6661,7 +6661,7 @@ test("Wave4B-1 armory: slash menu filters, Esc closes menu only, pick/direct sen
   eq(bubble(h).querySelector('[data-armory-menu="true"]'), null, "armory menu starts closed");
   bubbleAction(h, "open-armory"); await sleep(40);
   const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
-  eq(menuBtns().length, 13, "slash button opens 7 heavy weapons + 6 supervisor bot skills");
+  eq(menuBtns().length, 16, "slash button opens 7 heavy weapons + 6 supervisor bot skills + 3 wiki skills");
   for (const [cmd, intent] of [["/grill", "grill"], ["/first", "armory:first"], ["/100x", "armory:100x"], ["/cut50", "armory:cut50"], ["/hunt", "armory:hunt"], ["/redteam", "armory:redteam"], ["/immune", "armory:immune"]]) {
     const el = bubble(h).querySelector(`[data-armory-command="${cmd}"]`);
     ok(el, "missing armory command " + cmd);
@@ -7184,7 +7184,7 @@ test("Wave4B R2-reinforce R2-9: armory menu buttons > 0 when open and === 0 afte
   await sleep(40);
   const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
   ok(menuBtns().length > 0, "open armory menu renders menu buttons");
-  eq(menuBtns().length, 13);
+  eq(menuBtns().length, 16);
   const inp = bubbleInput(h);
   ok(inp, "bubble input present before Esc");
   bubble(h).dispatch("keydown", { target: inp, key: "Escape", isComposing: false, preventDefault() {} });
@@ -8894,13 +8894,13 @@ test("Phase1B-1b: a running edge revokes immediately, finish schedules at most t
   eq(rpcCalls(h, "tab:predict").length + rpcCalls(h, "analyze").length, 0);
 });
 
-test("Phase1B-2: slash opens an independent 13-command overlay between the scroll area and composer", async t => {
+test("Phase1B-2: slash opens an independent 16-command overlay between the scroll area and composer", async t => {
   const h = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
   t.after(() => h.instance.dispose()); h.mountComposer(); openBubble(h);
   bubbleAction(h, "open-armory");
   const root = bubble(h), slot = root.querySelector(".t3-comp-armory-slot");
   ok(slot); eq(slot.hidden, false);
-  eq(slot.querySelectorAll("[data-armory-command]").length, 13);
+  eq(slot.querySelectorAll("[data-armory-command]").length, 16);
   eq(root.querySelector(".t3-comp-bubble-dynamic").querySelectorAll("[data-armory-command]").length, 0);
   const html = root.innerHTML;
   ok(html.indexOf("t3-comp-bubble-scroll") < html.indexOf("t3-comp-armory-slot") && html.indexOf("t3-comp-armory-slot") < html.indexOf("t3-comp-ask-form"));
@@ -9245,9 +9245,11 @@ test("Phase2-1: cards stay the lazy default, all four Wiki tabs and the log shor
   const req = rpcCalls(h, "wiki:get")[0];
   eq(req.scope.threadId, "t1"); eq(req.projectRoot, "/tmp/proj");
   includes(bubble(h).innerHTML, "🔒 小人私有自动 Wiki · 主会话默认 0 感知", "T3 Memory 只读 · 1 条边界",
-    "概览与目标", "红线与边界", "当前进度", "项目日志", "t3-comp-md-h", "目标说明", "t3-comp-wiki-src-lock", "t3-comp-wiki-src-hub");
+    "需求规格", "概览架构", "红线边界", "当前进度", "项目日志");
+  deep(bubble(h).querySelectorAll('[data-bubble-action="wiki-tab"]').map(el => el.getAttribute("data-wiki-slug")), ["requirements", "overview", "boundaries", "progress", "log"]);
+  phase2Tab(h, "overview");
+  includes(bubble(h).innerHTML, "t3-comp-md-h", "目标说明", "t3-comp-wiki-src-lock", "t3-comp-wiki-src-hub");
   excludes(bubble(h).innerHTML, ...layers, "内部目录", "禁止外发");
-  deep(bubble(h).querySelectorAll('[data-bubble-action="wiki-tab"]').map(el => el.getAttribute("data-wiki-slug")), ["overview", "boundaries", "progress", "log"]);
   phase2Tab(h, "boundaries"); includes(bubble(h).innerHTML, "禁止外发", "不改外部配置");
   phase2Tab(h, "progress"); includes(bubble(h).innerHTML, "联调进行中");
   phase2Tab(h, "log"); includes(bubble(h).innerHTML, "已完成第一期");
@@ -9280,6 +9282,7 @@ test("Phase2-2: late Wiki reads cannot cross a thread change or overwrite a newe
   local(h, "t2"); await flushRpc(); openBubble(h); bubbleAction(h, "view-steward");
   includes(bubble(h).innerHTML, "第 1 层 · 项目战略卡");
   bubbleAction(h, "wiki-mode-wiki"); await flushRpc(); bubbleAction(h, "wiki-refresh"); await flushRpc();
+  phase2Tab(h, "overview");
   includes(bubble(h).innerHTML, "新会话最新内容");
   slow.resolve(phase2Wiki("同会话旧内容")); stale.resolve(phase2Wiki("跨项目旧内容")); await flushRpc();
   includes(bubble(h).innerHTML, "新会话最新内容"); excludes(bubble(h).innerHTML, "同会话旧内容", "跨项目旧内容");
@@ -9297,6 +9300,7 @@ test("Phase2-3: Wiki Markdown, read-only boundaries, drawer and private choices 
   includes(pane(h).innerHTML, "红线&lt;img", "待拍板");
   excludes(pane(h).innerHTML + bubble(h).innerHTML, "<img onerror", "<script>", ' onclick="boom');
   bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  phase2Tab(h, "overview");
   includes(bubble(h).innerHTML, "t3-comp-wiki-src-lock", "t3-comp-wiki-src-hub", "&lt;script&gt;boom");
   excludes(bubble(h).innerHTML, "<img onerror", "<script>");
   phase2Tab(h, "boundaries"); includes(bubble(h).innerHTML, "外部&lt;img"); excludes(bubble(h).innerHTML, "<img onerror", "<script>");
@@ -9408,12 +9412,14 @@ test("Phase2-4d: manual questions, Bot Skills and quick checks leave a risk card
 test("Phase2-1c: reopening Memory starts with cards, leaving the current thread clears its cached Wiki", async t => {
   const { h } = await phase2Mount(t, (a, p) => a.endsWith("wiki:get") ? phase2Wiki("目标项目 " + p.scope.threadId) : null);
   openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  phase2Tab(h, "overview");
   includes(bubble(h).innerHTML, "目标项目 t1");
   bubbleAction(h, "view-chat"); bubbleAction(h, "view-steward");
   includes(bubble(h).innerHTML, "第 1 层 · 项目战略卡"); excludes(bubble(h).innerHTML, "目标项目 t1");
   local(h, "t2"); await flushRpc(); openBubble(h); bubbleAction(h, "view-steward");
   excludes(bubble(h).innerHTML, "目标项目 t1", "只读 1");
   bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  phase2Tab(h, "overview");
   includes(bubble(h).innerHTML, "目标项目 t2"); excludes(bubble(h).innerHTML, "目标项目 t1");
 });
 
@@ -9611,6 +9617,7 @@ test("CompanionUI: missing Wiki metadata defaults safely, invalid types and host
   delete overview.revision; delete overview.updatedAtMs; delete payload.hubMemory.boundaries;
   const { h } = await phase2Mount(t, a => a.endsWith("wiki:get") ? payload : null);
   openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  phase2Tab(h, "overview");
   includes(bubble(h).innerHTML, "概览仍在 &lt;img onerror=x&gt;"); excludes(bubble(h).innerHTML, "<img ", 'role="alert"');
   const uiRequire = require("node:module").createRequire(path.join(REPO, "hud-ui/package.json"));
   const { outputFiles } = uiRequire("esbuild").buildSync({
@@ -9627,4 +9634,199 @@ test("CompanionUI: missing Wiki metadata defaults safely, invalid types and host
     eq(normalizeWikiPayload({ ...payload, ...invalid }), null);
   }
   deep(plain(normalizeWikiPayload({ ...payload, docs: [{ ...overview, revision: -1 }] }).docs), []);
+});
+
+// Phase 3B — Requirements-first Wiki, compile workflow, 4-color badges, raw fill/copy, and 16-command slash menu.
+function phase3Wiki(overrides = {}) {
+  const req = "## 真实需求规格\n- [已实现] 顶栏记忆入口\n- [进行中] Wiki 编译\n- [待拍板] 是否开放导出\n- [已推翻] 旧悬浮把手\n- [superseded] 历史方案";
+  const pages = { index: "内部目录", requirements: req, overview: "## 概览架构\n核心模块", boundaries: "## 红线边界\n禁止外发", progress: "## 当前进度\nPhase 3B", log: "## 项目日志\n初始化" };
+  return {
+    projectKey: "p3", isolated: true, wikiDir: "/tmp/proj/.t3/wiki", riskAlert: null,
+    docs: Object.entries(pages).map(([slug, bodyMd]) => ({ slug, bodyMd, title: slug, revision: 2, updatedAtMs: 200 })),
+    hubMemory: { available: true, readonly: true, boundaryCount: 1, boundaries: [{ id: "b1", category: "规范", summary: "不改外部配置" }] },
+    ...overrides,
+  };
+}
+
+test("Phase3-1: Wiki opens on requirements by default with 5 ordered tabs; cards stay default on Memory", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); bubbleAction(h, "view-steward");
+  includes(bubble(h).innerHTML, "第 1 层 · 项目战略卡", "记忆卡片", "项目 Wiki 规范", "项目日志");
+  bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  const tabBtns = bubble(h).querySelectorAll('[data-bubble-action="wiki-tab"]');
+  deep(tabBtns.map(el => el.getAttribute("data-wiki-slug")), ["requirements", "overview", "boundaries", "progress", "log"]);
+  deep(tabBtns.map(el => el.getAttribute("aria-pressed")), ["true", "false", "false", "false", "false"]);
+  includes(bubble(h).innerHTML, "需求规格", "概览架构", "红线边界", "当前进度", "项目日志", "真实需求规格", "顶栏记忆入口");
+  bubbleAction(h, "wiki-mode-cards");
+  bubbleAction(h, "wiki-open-log"); await flushRpc();
+  const logTabs = bubble(h).querySelectorAll('[data-bubble-action="wiki-tab"]');
+  eq(logTabs.find(el => el.getAttribute("data-wiki-slug") === "log")?.getAttribute("aria-pressed"), "true");
+  includes(bubble(h).innerHTML, "初始化");
+});
+
+test("Phase3-2: 4-color status badges, LLM badge and strict XSS escaping in requirements", async t => {
+  const evil = '<script>alert(1)</script><img src=x onerror=boom><svg onload=boom>';
+  const wiki = phase3Wiki({ compiledByLlm: true, lastMode: "compile" });
+  wiki.docs.find(d => d.slug === "requirements").bodyMd = "## [已实现] " + evil + "\n- [进行中] 任务\n- [待拍板] 决策\n- [已推翻] 旧规\n- [superseded] 废弃";
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? wiki : null);
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  const html = bubble(h).innerHTML;
+  includes(html, "t3-comp-wiki-src-llm", "✨ LLM 深度编译",
+    '<span class="t3-comp-wiki-st t3-comp-wiki-st-done">已实现</span>',
+    '<span class="t3-comp-wiki-st t3-comp-wiki-st-wip">进行中</span>',
+    '<span class="t3-comp-wiki-st t3-comp-wiki-st-open">待拍板</span>',
+    '<span class="t3-comp-wiki-st t3-comp-wiki-st-sup">已推翻</span>',
+    "&lt;script&gt;alert(1)&lt;/script&gt;", "&lt;img src=x onerror=boom&gt;", "&lt;svg onload=boom&gt;");
+  eq((html.match(/t3-comp-wiki-st-sup/g) || []).length, 2, "both [已推翻] and [superseded] render superseded badge");
+  excludes(html, "<script>", "<img ", "<svg ");
+});
+
+test("Phase3-3: wiki-fill-doc preserves raw Markdown, never auto-sends, protects non-empty composer and handles empty doc", async t => {
+  let sent = 0;
+  const rawMd = "## 规格\n- 第一条\n【给主 AI 的工程细节】\n保留原始 Markdown";
+  const wiki = phase3Wiki();
+  wiki.docs.find(d => d.slug === "requirements").bodyMd = rawMd;
+  wiki.docs.find(d => d.slug === "progress").bodyMd = "   ";
+  const { h, m } = await phase2Mount(t, a => a === "companion:wiki:get" ? wiki : null);
+  const sendBtn = h.document.createElement("button"); sendBtn.setAttribute("aria-label", "发送消息"); sendBtn.click = () => sent++; m.shell.appendChild(sendBtn);
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  bubbleAction(h, "wiki-fill-doc"); await flushRpc();
+  deep(m.calls.dispatch.map(d => d.text), [rawMd]);
+  eq(sent, 0);
+  ok(h.toasts.some(x => x.includes("未自动发送")));
+  excludes(h.toasts.join("\n"), "交接单已备好");
+  m.editor.view.state.doc = makeDoc("用户正在输入草稿", false);
+  bubbleAction(h, "wiki-fill-doc"); await flushRpc();
+  eq(m.calls.dispatch.length, 1, "must not overwrite non-empty composer");
+  deep(h.copied, [rawMd]);
+  ok(h.toasts.at(-1).includes("已复制到剪贴板"));
+  phase2Tab(h, "progress");
+  bubbleAction(h, "wiki-fill-doc"); await flushRpc();
+  eq(m.calls.dispatch.length, 1);
+  ok(h.toasts.at(-1).includes("暂无可填入内容"));
+});
+
+test("Phase3-4: wiki-copy-doc copies active raw Markdown and toasts both success and failure", async t => {
+  let failCopy = false;
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  const origCopy = h.ctx.copyText;
+  h.ctx.copyText = async text => { if (failCopy) throw new Error("denied"); return origCopy(text); };
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  bubbleAction(h, "wiki-copy-doc"); await flushRpc();
+  eq(h.copied.length, 1); includes(h.copied[0], "## 真实需求规格", "[已实现]");
+  ok(h.toasts.at(-1).includes("已复制"));
+  failCopy = true;
+  bubbleAction(h, "wiki-copy-doc"); await flushRpc();
+  ok(h.toasts.at(-1).includes("复制失败"));
+});
+
+test("Phase3-5: wiki-compile-now sends nested compile payload, prevents double click and refreshes LLM badge", async t => {
+  const gate = deferred();
+  const { h } = await phase2Mount(t, a => {
+    if (a === "companion:wiki:get") return phase3Wiki({ compiledByLlm: false });
+    if (a === "companion:wiki:compile") return gate.promise;
+    return null;
+  });
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  includes(bubble(h).innerHTML, "本地快装"); excludes(bubble(h).innerHTML, "t3-comp-wiki-src-llm");
+  bubbleAction(h, "wiki-compile-now");
+  const btn = bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]');
+  eq(btn?.disabled, true, "compile button disabled while compiling");
+  bubbleAction(h, "wiki-compile-now");
+  eq(rpcCalls(h, "wiki:compile").length, 1, "double click sends only one compile RPC");
+  const req = rpcCalls(h, "wiki:compile")[0];
+  eq(req.scope.threadId, "t1"); eq(req.projectRoot, "/tmp/proj"); eq(req.mode, "compile");
+  const compiled = phase3Wiki({ compiledByLlm: true, lastMode: "compile" });
+  compiled.docs.find(d => d.slug === "requirements").bodyMd = "## 编译后的规格\n- [已实现] 全新提炼";
+  gate.resolve(compiled); await flushRpc();
+  includes(bubble(h).innerHTML, "t3-comp-wiki-src-llm", "✨ LLM 深度编译", "编译后的规格", "全新提炼");
+  eq(bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]')?.disabled, false);
+  ok(h.toasts.some(x => x.includes("编译")));
+});
+
+test("Phase3-6: out-of-order cross-session compile is discarded and remote session blocks compile", async t => {
+  const slow = deferred();
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") return phase3Wiki({ docs: [{ slug: "requirements", title: "req", bodyMd: "当前内容 " + p.scope.threadId, revision: 1, updatedAtMs: 1 }] });
+    if (a === "companion:wiki:compile") return slow.promise;
+    return null;
+  });
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  bubbleAction(h, "wiki-compile-now"); await flushRpc();
+  local(h, "t2"); await flushRpc(); openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  const toastsBefore = h.toasts.length;
+  slow.resolve(phase3Wiki({ compiledByLlm: true, riskAlert: phase2Alert, docs: [{ slug: "requirements", title: "req", bodyMd: "旧会话污染", revision: 9, updatedAtMs: 9 }] }));
+  await flushRpc();
+  includes(bubble(h).innerHTML, "当前内容 t2");
+  excludes(bubble(h).innerHTML, "旧会话污染", "t3-comp-wiki-src-llm", "discussion-submit");
+  eq(h.toasts.length, toastsBefore);
+  h.hooks.readRemoteProjection = id => fakeRemotePayload(id);
+  switchContext(h, { ...remote, threadId: "r-wiki", projectRoot: "/private" }, "/private"); await flushRpc();
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  eq(bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]')?.disabled, true);
+  const compilesBefore = rpcCalls(h, "wiki:compile").length;
+  bubbleAction(h, "wiki-compile-now"); await flushRpc();
+  eq(rpcCalls(h, "wiki:compile").length, compilesBefore, "remote disabled button must not send compile RPC");
+  syntheticAction(h, "wiki-compile-now"); await flushRpc();
+  eq(rpcCalls(h, "wiki:compile").length, compilesBefore, "remote controller guard must not send compile RPC");
+  ok(h.toasts.at(-1).includes("仅本机可用"));
+});
+
+test("Phase3-7: compile returning high-risk riskAlert syncs threadState and opens private discussion (0 composer write)", async t => {
+  const { h, m } = await phase2Mount(t, a => {
+    if (a === "companion:wiki:get") return phase3Wiki();
+    if (a === "companion:wiki:compile") return phase3Wiki({ compiledByLlm: true, riskAlert: phase2Alert });
+    if (a === "companion:analyze") return { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "已私聊处理风险", refs: [] } };
+    return null;
+  });
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  bubbleAction(h, "wiki-compile-now"); await flushRpc();
+  includes(bubble(h).innerHTML, phase2Alert.boundarySummary, phase2Alert.question, "discussion-submit");
+  bubbleAction(h, "discussion-submit"); await flushRpc();
+  deep(rpcCalls(h, "analyze").map(p => [p.mode, p.automatic]), [["ask", false]]);
+  includes(bubble(h).innerHTML, "已私聊处理风险");
+  eq(m.calls.dispatch.length, 0);
+});
+
+test("Phase3-8: slash menu renders 3 groups / 16 items, /wiki filters 3 skills and dispatches wiki:* intents", async t => {
+  const { h } = await phase2Mount(t, a => a.endsWith(":analyze")
+    ? { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "Wiki 技能完成", refs: [] } } : null);
+  openBubble(h); bubbleAction(h, "open-armory");
+  const groups = [...bubble(h).innerHTML.matchAll(/data-armory-group="([^"]+)"/g)].map(m => m[1]);
+  deep(groups, ["weapons", "bot-skills", "wiki-skills"]);
+  eq(bubble(h).querySelectorAll("[data-armory-command]").length, 16);
+  setBubbleInput(h, "/wiki");
+  const filtered = bubble(h).querySelectorAll("[data-armory-command]");
+  deep(filtered.map(el => [el.getAttribute("data-armory-command"), el.getAttribute("data-armory-intent")]), [
+    ["/wiki-ingest", "wiki:ingest"],
+    ["/wiki-lint", "wiki:lint"],
+    ["/wiki-compile", "wiki:compile"],
+  ]);
+  for (const [cmd, intent] of [["/wiki-ingest", "wiki:ingest"], ["/wiki-lint", "wiki:lint"], ["/wiki-compile", "wiki:compile"]]) {
+    setBubbleInput(h, "/wiki");
+    w3bClick(h, bubble(h).querySelector(`[data-armory-command="${cmd}"]`), cmd); await flushRpc();
+    eq(rpcCalls(h, "analyze").at(-1).intent, intent);
+    eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
+  }
+});
+
+test("Phase3-9: legacy backend without compiledByLlm or requirements degrades gracefully", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase2Wiki("旧后端概览正文") : null);
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  includes(bubble(h).innerHTML, "本地快装", "暂无内容");
+  excludes(bubble(h).innerHTML, 'role="alert"', "t3-comp-wiki-src-llm");
+  phase2Tab(h, "overview");
+  includes(bubble(h).innerHTML, "旧后端概览正文");
+});
+
+test("Phase3-10: companion source budget remains 30 files, <=500 lines each and index.ts <=320", () => {
+  const dir = path.join(REPO, "hud-ui/src/companion");
+  const files = fs.readdirSync(dir).filter(f => f.endsWith(".ts")).sort();
+  eq(files.length, 30);
+  for (const file of files) {
+    const lines = fs.readFileSync(path.join(dir, file), "utf8").split("\n").length;
+    const cap = file === "index.ts" ? 320 : 500;
+    ok(lines <= cap, `${file} has ${lines} lines > ${cap}`);
+    assert.doesNotMatch(compSrc(file), /\bas\s+any\b|\bas\s+unknown\s+as\b|@ts-ignore|\beval\s*\(|new\s+Function\s*\(|document\.write\s*\(|\binsertAdjacentHTML\b/);
+  }
 });

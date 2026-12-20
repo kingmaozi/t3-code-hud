@@ -28,8 +28,12 @@ mod socket;
 mod tab_predict;
 pub mod wiki_worker;
 use handoff::ProjectState;
-use socket::{admit_peer, current_euid};
+use socket::{admit_peer, current_euid as socket_current_euid};
 pub use socket::{bind, socket_dir};
+
+pub(crate) fn current_euid() -> libc::uid_t {
+    socket_current_euid()
+}
 
 fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock().map_err(|_| Error::Unavailable)
@@ -271,7 +275,8 @@ impl Queue {
 }
 pub struct Service {
     state_path: std::sync::OnceLock<PathBuf>,
-    wiki_seen: Mutex<HashMap<ScopeKey, i64>>,
+    wiki_inflight: Mutex<std::collections::HashSet<String>>,
+    wiki_fail: Mutex<HashMap<(String, String), u8>>,
     hub: PathBuf,
     config: Mutex<Settings>,
     runner: Arc<dyn CompanionRunner>,
@@ -296,7 +301,8 @@ impl Service {
         }
         Ok(Self {
             state_path: Default::default(),
-            wiki_seen: Mutex::default(),
+            wiki_inflight: Mutex::default(),
+            wiki_fail: Mutex::default(),
             hub: hub.into(),
             config: Mutex::new(config),
             runner,
@@ -455,7 +461,10 @@ impl Service {
         {
             self.state_path.get_or_init(|| path.to_owned());
         }
-        if matches!(action, "companion:wiki:get" | "companion:wiki:dismissAlert") {
+        if matches!(
+            action,
+            "companion:wiki:get" | "companion:wiki:dismissAlert" | "companion:wiki:compile"
+        ) {
             let cfg = settings.clone();
             drop(settings);
             return self.wiki_request(action, p, &scope, &cfg);
@@ -557,18 +566,9 @@ impl Service {
             && response.is_ok()
             && scope.environment_id == "local"
         {
-            let (_, dir) = wiki::export_location(&self.hub, &scope)?;
-            if dir.is_dir() {
-                let mut slot = None;
-                let db = self.store(&scope, &cfg, &mut slot)?;
-                wiki::refresh(
-                    db,
-                    &scope,
-                    &self.hub,
-                    p["projectRoot"].as_str().map(Path::new),
-                    p["statePath"].as_str().map(Path::new),
-                )?;
-            }
+            let mut slot = None;
+            let db = self.store(&scope, &cfg, &mut slot)?;
+            wiki::scrub_forgotten(db, &scope, &self.hub)?;
         }
         if cancel.load(Ordering::Acquire) {
             return cancelled();
@@ -995,7 +995,8 @@ mod tests {
         }
         let service = Service {
             state_path: Default::default(),
-            wiki_seen: Mutex::default(),
+            wiki_inflight: Mutex::default(),
+            wiki_fail: Mutex::default(),
             hub: PathBuf::new(),
             config: Mutex::default(),
             runner: Arc::new(CliRunner),

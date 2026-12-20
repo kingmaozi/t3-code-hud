@@ -56,6 +56,58 @@ impl Settings {
         next.timeout_secs = self.timeout_secs.min(38);
         next
     }
+
+    /// Returns an ephemeral copy of settings tuned for Wiki compilation.
+    /// Preserves `backend`, `model_id`, `block_api_key_fallback`, `enforce_contributor_off`,
+    /// and redaction policy, setting `effort = "low"` and capping `timeout_secs` at `55`.
+    #[must_use]
+    pub fn wiki_compile_override(&self) -> Self {
+        let mut next = self.clone();
+        next.effort = "low".into();
+        next.timeout_secs = self.timeout_secs.min(55);
+        next
+    }
+}
+
+/// Validates or initializes an empty `0500` workspace directory owned by `uid`
+/// without traversing symbolic links.
+pub(crate) fn fixed_empty_workspace_at(target: &Path, uid: libc::uid_t) -> Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    static WS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = WS_LOCK.lock().map_err(|_| Error::Unavailable)?;
+    let guard = t3_core::SafePathGuard::open_or_create_dir_no_follow(target)?;
+    let anchor = guard.anchor();
+    let meta = fs::symlink_metadata(anchor)?;
+    if !meta.is_dir() || meta.uid() != uid || (meta.dev(), meta.ino()) != (guard.dev(), guard.ino())
+    {
+        return Err(Error::Unavailable);
+    }
+    if fs::read_dir(anchor)?.next().is_some() {
+        return Err(Error::Unavailable);
+    }
+    if (meta.mode() & 0o777) != 0o500 {
+        fs::set_permissions(anchor, fs::Permissions::from_mode(0o500))?;
+        let recheck = fs::symlink_metadata(anchor)?;
+        if !recheck.is_dir()
+            || recheck.uid() != uid
+            || (recheck.dev(), recheck.ino()) != (guard.dev(), guard.ino())
+        {
+            return Err(Error::Unavailable);
+        }
+    }
+    Ok(anchor.to_path_buf())
+}
+
+/// Returns the shared read-only (`0500`) empty workspace directory for locking
+/// Muse's system prefix cache across invocations.
+pub fn fixed_empty_workspace() -> Result<PathBuf> {
+    let uid = crate::server::current_euid();
+    let target = std::env::temp_dir().join(format!("t3-companion-empty-ws-{uid}"));
+    fixed_empty_workspace_at(&target, uid)
+}
+
+fn workspace_for_muse(fallback: &Path) -> PathBuf {
+    fixed_empty_workspace().unwrap_or_else(|_| fallback.to_path_buf())
 }
 pub trait CompanionRunner: Send + Sync {
     fn run(&self, settings: &Settings, prompt: &str, cancel: &AtomicBool) -> Result<Output>;
@@ -626,7 +678,9 @@ impl CompanionRunner for MuseRunner {
             .open(&prompt_file)?;
         prompt_out.write_all(p.as_bytes())?;
         drop(prompt_out);
-        let cmd = Self::exec_command(s, &xdg, &schema, &prompt_file, &dir.0.join("work"));
+        let fallback_ws = dir.0.join("work");
+        let workspace = workspace_for_muse(&fallback_ws);
+        let cmd = Self::exec_command(s, &xdg, &schema, &prompt_file, &workspace);
         parse_muse(&run_child_null_stdin(cmd, &dir, s, c)?)
     }
 }
@@ -790,6 +844,28 @@ mod tests {
                 .any(|(k, v)| k == "XDG_CONFIG_HOME" && v == Some(p.as_os_str()))
         );
         assert!(!cmd.get_envs().any(|(k, _)| k == "HOME"));
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_empty_workspace_rejects_symlink_and_non_empty() -> Result<()> {
+        let dir = Sandbox::create()?;
+        let uid = crate::server::current_euid();
+        let target = dir.0.join("shared-empty");
+        let created = fixed_empty_workspace_at(&target, uid)?;
+        assert_eq!(created, fixed_empty_workspace_at(&target, uid)?);
+
+        let nonempty = dir.0.join("nonempty");
+        fs::create_dir(&nonempty)?;
+        fs::write(nonempty.join("file.txt"), b"x")?;
+        assert!(fixed_empty_workspace_at(&nonempty, uid).is_err());
+
+        let link = dir.0.join("link");
+        symlink(&target, &link)?;
+        assert!(fixed_empty_workspace_at(&link, uid).is_err());
+
+        let fallback = dir.0.join("work");
+        assert_eq!(workspace_for_muse(&fallback), fixed_empty_workspace()?);
         Ok(())
     }
 }

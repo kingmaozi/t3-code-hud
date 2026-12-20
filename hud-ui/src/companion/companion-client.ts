@@ -193,7 +193,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     return "reported";
   };
   const callRpc: CompanionClient["callRpc"] = (action, extra = {}, opts = {}) => {
-    const wiki = action === "companion:wiki:get" || action === "companion:wiki:dismissAlert";
+    const wiki = action === "companion:wiki:get" || action === "companion:wiki:dismissAlert" || action === "companion:wiki:compile";
     const scoped = wiki || (opts.scoped ?? !UNSCOPED_ACTIONS.has(action));
     let payload: Record<string, unknown> = { ...extra };
     if (scoped || action === "companion:probe") {
@@ -202,7 +202,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       const target = opts.target;
       if (target && (epoch !== target.atEpoch || built.remote !== target.remote || scopeSignatureOf(built.scope) !== target.sig)) return Promise.reject(staleError());
       if (wiki) {
-        if (!target || hooks.isDisposed() || (target.remote && action === "companion:wiki:dismissAlert")) return Promise.reject(staleError());
+        if (!target || hooks.isDisposed() || (target.remote && action !== "companion:wiki:get")) return Promise.reject(staleError());
         return rawRequest(action, wikiRpcPayload(action, built.scope, built.remote, extra));
       }
       payload = sanitizeCompanionPayload({ ...built.scope, ...extra }, built.remote);

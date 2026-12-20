@@ -53,7 +53,13 @@ export function isBotSkillDisabled(botSkills: BotSkillsLike | undefined, intentO
   return !id || (botSkills !== undefined && (!botSkills.enabled || botSkills.disabled.includes(id)));
 }
 
-export const ALL_SLASH_COMMANDS: readonly ArmoryCommand[] = [...ARMORY_COMMANDS, ...BOT_SKILL_COMMANDS];
+export const WIKI_SKILL_COMMANDS: readonly ArmoryCommand[] = [
+  { command: "/wiki-ingest", intent: "wiki:ingest", zh: "吸收对话与记忆更新需求与 Wiki", en: "Ingest chat & memory into Wiki" },
+  { command: "/wiki-lint", intent: "wiki:lint", zh: "语义体检红线冲突与过时规范", en: "Lint redline conflicts & stale docs" },
+  { command: "/wiki-compile", intent: "wiki:compile", zh: "去重重构全部项目 Wiki 章节", en: "Compile & deduplicate Wiki pages" },
+];
+
+export const ALL_SLASH_COMMANDS: readonly ArmoryCommand[] = [...ARMORY_COMMANDS, ...BOT_SKILL_COMMANDS, ...WIKI_SKILL_COMMANDS];
 
 export interface QuickBotAction {
   readonly intent: string;
@@ -127,8 +133,8 @@ export function renderArmoryMenu(
   if (!input.open) return "";
   const q = input.query.toLowerCase();
   const matches = (c: ArmoryCommand): boolean => !q || q === "/" || c.command.toLowerCase().startsWith(q);
-  const weapons = ARMORY_COMMANDS.filter(matches), skills = BOT_SKILL_COMMANDS.filter(matches);
-  if (!weapons.length && !skills.length) return "";
+  const weapons = ARMORY_COMMANDS.filter(matches), skills = BOT_SKILL_COMMANDS.filter(matches), wikiSkills = WIKI_SKILL_COMMANDS.filter(matches);
+  if (!weapons.length && !skills.length && !wikiSkills.length) return "";
   const { tr, esc, botSkills } = input;
   const item = (c: ArmoryCommand, off = false): string =>
     `<button type="button" class="t3-comp-armory-item${off ? " is-disabled" : ""}" data-bubble-action="armory-pick" data-armory-command="${esc(c.command)}" data-armory-intent="${esc(c.intent)}"${off ? " disabled" : ""}>${esc(c.command)} ${esc(tr(c.zh, c.en))}</button>`;
@@ -137,6 +143,7 @@ export function renderArmoryMenu(
   return `<div class="t3-comp-armory-menu" data-armory-menu="true" role="menu">` +
     group("weapons", tr("重武器", "Heavy weapons"), weapons.map((c) => item(c)).join("")) +
     group("bot-skills", tr("监工驯服技能", "Supervisor bot skills"), skills.map((c) => item(c, isBotSkillDisabled(botSkills, c.id))).join("")) +
+    group("wiki-skills", tr("私有 Wiki 治理", "Private Wiki skills"), wikiSkills.map((c) => item(c)).join("")) +
     `</div>`;
 }
 

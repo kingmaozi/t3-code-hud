@@ -31,7 +31,11 @@ impl HubRouter {
             }
             p.as_object_mut().ok_or_else(invalid)?.remove("scope");
         }
-        if action == "companion:wiki:dismissAlert" && p["remote"] == true {
+        if matches!(
+            action,
+            "companion:wiki:dismissAlert" | "companion:wiki:compile"
+        ) && p["remote"] == true
+        {
             return Err(err_json("REMOTE_READONLY", "Remote wiki is read-only"));
         }
         let map = p.as_object_mut().ok_or_else(invalid)?;
@@ -57,6 +61,7 @@ impl HubRouter {
             | "companion:advisor:run"
             | "companion:wiki:get"
             | "companion:wiki:dismissAlert"
+            | "companion:wiki:compile"
             | "companion:thread:state"
             | "companion:thread:reportRemoteProjection"
             | "companion:analyze"
@@ -82,7 +87,10 @@ impl HubRouter {
             if e["isRemote"] != true {
                 return Err(e);
             }
-            if action == "companion:wiki:dismissAlert" {
+            if matches!(
+                action,
+                "companion:wiki:dismissAlert" | "companion:wiki:compile"
+            ) {
                 return Err(err_json("REMOTE_READONLY", "Remote wiki is read-only"));
             }
             let env = non_empty_str(p, "environmentId").ok_or_else(invalid)?;
@@ -160,6 +168,7 @@ impl HubRouter {
         let timeout = deadline.map_or_else(
             || match action {
                 "companion:advisor:run" => Duration::from_secs(1920),
+                "companion:wiki:compile" => Duration::from_secs(65),
                 "companion:tab:predict" => Duration::from_secs(45),
                 _ => Duration::from_secs(185),
             },
@@ -459,6 +468,87 @@ mod tests {
                 .err()
                 .ok_or("expected project mismatch")?["code"],
             "PROJECT_MISMATCH"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn companion_wiki_compile_route_gate_heavy_and_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("companion-wiki-compile")?;
+        let builtin = dir.0.join("builtin");
+        std::fs::create_dir(&builtin)?;
+        let (router, _) = make_test_router(&dir.0, &builtin)?;
+        let id = "t3-hub-companion";
+
+        assert!(super::super::is_heavy("companion:wiki:compile"));
+        let remaining = super::super::rpc_deadline("companion:wiki:compile")
+            .saturating_duration_since(std::time::Instant::now());
+        assert!(
+            remaining <= std::time::Duration::from_secs(65)
+                && remaining > std::time::Duration::from_secs(64),
+            "wiki:compile RPC deadline {remaining:?} must be ~65s"
+        );
+        assert_eq!(
+            router.dispatch("companion:wiki:compile", json!({}), false)["code"],
+            "PLUGIN_DISABLED"
+        );
+
+        router.plugin_host.install(InstallRequest {
+            id: Some(id.into()),
+            ..Default::default()
+        })?;
+        router.plugin_host.set_enabled(id, true)?;
+
+        assert_eq!(
+            router
+                .prepare_companion("companion:wiki:compile", &mut json!({"remote":true}))
+                .err()
+                .ok_or("expected remote readonly")?["code"],
+            "REMOTE_READONLY"
+        );
+
+        let root = dir.0.join("proj");
+        std::fs::create_dir(&root)?;
+        std::fs::write(dir.0.join("environment-id"), "host")?;
+        let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY,workspace_root TEXT,title TEXT,deleted_at TEXT) STRICT;
+             CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,project_id TEXT,title TEXT,default_provider TEXT,updated_at TEXT,payload_json TEXT) STRICT;
+             INSERT INTO orchestration_v2_projection_threads VALUES('t','p','fixture','codex','2026-12-10','{}');",
+        )?;
+        db.execute(
+            "INSERT INTO projection_projects VALUES ('p',?1,'fixture',NULL)",
+            [root.to_string_lossy().as_ref()],
+        )?;
+
+        let mut local = json!({
+            "scope": {"threadId": "t"},
+            "mode": "lint",
+            "statePath": "/forged",
+            "vaultDir": "/forged"
+        });
+        router
+            .prepare_companion("companion:wiki:compile", &mut local)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(local["environmentId"], "local");
+        assert_eq!(local["projectId"], "p");
+        assert_eq!(local["projectRoot"], json!(root));
+        assert_eq!(local["mode"], "lint");
+        assert_eq!(local["statePath"], json!(dir.0.join("statev2.sqlite")));
+
+        let mut remote = json!({
+            "environmentId": "remote",
+            "threadId": "t",
+            "projectId": "p",
+            "worktreeId": "remote-w",
+        });
+        assert_eq!(
+            router
+                .prepare_companion("companion:wiki:compile", &mut remote)
+                .err()
+                .ok_or("expected remote readonly")?["code"],
+            "REMOTE_READONLY"
         );
         Ok(())
     }

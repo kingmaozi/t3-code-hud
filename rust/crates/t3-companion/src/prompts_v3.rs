@@ -345,17 +345,50 @@ pub const BOT_SKILLS: &[BotSkillDef] = &[
         prompt: "把技术报错和代码细节翻译成老板三秒看懂的结论、分点和可点击拍板选项，说明每个选项的实际影响。",
     },
 ];
+pub const WIKI_SKILLS: &[BotSkillDef] = &[
+    BotSkillDef {
+        id: "wiki-ingest",
+        intent: "wiki:ingest",
+        zh: "吸纳需求与进展",
+        en: "Wiki Ingest",
+        prompt: "【Wiki 治理 · Ingest（Karpathy LLM-Wiki 规范）】对照当前私有 Wiki 与只读 T3 Hub Memory 边界，把本轮新需求、口语碎片和代码进展吸纳进项目知识结构：区分 [已实现]/[进行中]/[待拍板]/[已推翻]，标清新增与变更点。面向老板用大白话按大 · 中 · 小三级排版（首行「结论：」，分块用「### 」，重点用「1. **标题**」，细项用「  - 」），严禁出现绝对路径或底层黑话，绝不默改已锁定红线。",
+    },
+    BotSkillDef {
+        id: "wiki-lint",
+        intent: "wiki:lint",
+        zh: "红线冲突体检",
+        en: "Wiki Lint",
+        prompt: "【Wiki 治理 · Lint（Karpathy LLM-Wiki 规范）】对照当前私有 Wiki、需求规格与只读 T3 Hub Memory 边界执行语义红线体检：逐项核对是否存在违背已锁定规则、被推翻需求死灰复燃、前后口径矛盾或缺失验收标准。冲突只标不默改，必须交老板拍板选项。面向老板用大白话按大 · 中 · 小三级排版（首行「结论：」，分块用「### 」，重点用「1. **标题**」，细项用「  - 」），严禁篡改任何 `[小人锁定]` 或 `[T3 Memory 只读]` 条目。",
+    },
+    BotSkillDef {
+        id: "wiki-compile",
+        intent: "wiki:compile",
+        zh: "重编译项目 Wiki",
+        en: "Wiki Compile",
+        prompt: "【Wiki 治理 · Compile（Karpathy LLM-Wiki 规范）】综合最近主会话、项目只读骨架、既有 Wiki 与只读 T3 Hub Memory 边界做全量增量校准：同步梳理核心目标、带状态徽章的需求清单、明确禁区、当前进度与待拍板缺口，并附带一轮语义红线冲突体检（只标不默改）。面向老板用大白话按大 · 中 · 小三级排版（首行「结论：」，分块用「### 」，重点用「1. **标题**」，细项用「  - 」）。",
+    },
+];
 pub fn bot_skills_catalog_json() -> Value {
     serde_json::json!(BOT_SKILLS)
 }
 pub fn is_bot_skill_intent(intent: &str) -> bool {
     BOT_SKILLS.iter().any(|s| s.intent == intent)
 }
+pub fn is_wiki_skill_intent(intent: &str) -> bool {
+    WIKI_SKILLS.iter().any(|s| s.intent == intent)
+}
+pub fn wiki_skill_prompt_for_intent(intent: &str) -> Option<&'static str> {
+    WIKI_SKILLS
+        .iter()
+        .find(|s| s.intent == intent)
+        .map(|s| s.prompt)
+}
 pub fn bot_skill_prompt_for_intent(intent: &str, cfg: &BotSkillsSettings) -> Option<&'static str> {
     BOT_SKILLS
         .iter()
         .find(|s| cfg.enabled && s.intent == intent && !cfg.disabled.iter().any(|d| d == s.id))
         .map(|s| s.prompt)
+        .or_else(|| wiki_skill_prompt_for_intent(intent))
 }
 pub fn select_bot_skills(
     purpose: Purpose,
