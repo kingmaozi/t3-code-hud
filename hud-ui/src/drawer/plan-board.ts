@@ -3,14 +3,10 @@ import type { HudBoardArtifact } from "../generated/protocol";
 import { esc, items } from "./helpers";
 import { createPlanLayout, type PlanLayoutModule } from "./plan-layout";
 import type {
-  DrawerBoardPayload,
-  DrawerBoardStepInput,
-  DrawerRuntime,
-  NormalizedBoard,
-  NormalizedBoardStep,
-  PlanRouteIdentity,
-  PlanStepProgress,
+  DrawerBoardPayload, DrawerBoardStepInput, DrawerRuntime, NormalizedBoard, NormalizedBoardStep, PlanRouteIdentity, PlanStepProgress, RemoteRpcResult,
 } from "./types";
+
+type RemoteRpcWithErr = RemoteRpcResult & { readonly error?: unknown };
 
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -475,8 +471,34 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
     return nativePlan.cleared === true && !mirroredPlan.cleared ? nativePlan : mirroredPlan.cleared || mirroredPlan.unavailable ? mirroredPlan : nativePlan;
   }
 
-  function hasActualPlan(board: NormalizedBoard = boardData()): boolean {
-    return board.steps.length > 0 || !!String(board.planMarkdown || "").trim();
+  function hasActualPlan(board: NormalizedBoard | DrawerBoardPayload | null = boardData()): boolean {
+    return (Array.isArray(board?.steps) && board.steps.length > 0) || !!String(board?.planMarkdown || "").trim();
+  }
+
+  function isTransientBoardError(err: unknown): boolean {
+    if (!err) return false;
+    let code = "";
+    const parts: string[] = [];
+    const push = (v: unknown): void => {
+      if (typeof v === "string" || typeof v === "number") {
+        const s = String(v).trim();
+        if (s && !parts.includes(s)) parts.push(s);
+      }
+    };
+    if (typeof err === "string") push(err);
+    else if (typeof err === "object") {
+      const rec = err as Record<string, unknown>;
+      const nested = rec.error && typeof rec.error === "object" ? (rec.error as Record<string, unknown>) : null;
+      const rawCode = rec.code ?? nested?.code;
+      if (typeof rawCode === "string" || typeof rawCode === "number") code = String(rawCode).trim();
+      if (typeof rec.name === "string" && rec.name !== "Error") push(rec.name);
+      for (const v of [rec.code, rec.message, typeof rec.error === "string" ? rec.error : undefined, typeof nested?.name === "string" && nested.name !== "Error" ? nested.name : undefined, nested?.code, nested?.message]) push(v);
+    }
+    if (code === "board_thread_mismatch") return false;
+    const text = parts.join(" ").trim();
+    if (!text || /(?:forbidden|unauthorized|permission|denied|not\s+found|mismatch|invalid|401|403)/i.test(text)) return false;
+    if (text.toLowerCase() === "remote plan unavailable") return false;
+    return /(?:timeout|timed\s*out|deadline|not\s+connected|offline|abort|disconnect|reconnect|closed|socket|network|fetch|econn|etimedout|ehostunreach|epipe|broken\s+pipe|unavailable|busy|locked|rpc_failed|bridge|502|503|504)/i.test(text);
   }
 
   function buildPlanPopoverHtml(board: NormalizedBoard, planProgress: PlanStepProgress): string {
@@ -580,8 +602,12 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
     const version = ++rt.boardVersion;
     const isCurrent = (): boolean =>
       !rt.disposed && version === rt.boardVersion && scopeVer === rt.boardScopeVersion && route === rt.routeKey() && environmentId === remotePlanEnvironmentId() && threadId === rt.currentThreadId();
+    const sameRemoteBoard = (): boolean =>
+      cache.board?.remote === true &&
+      String(cache.board.environmentId || "").toLowerCase() === environmentId.toLowerCase() &&
+      String(cache.board.threadId || "") === threadId;
     rt.boardLoading = true;
-    if (cache.board && (cache.board.remote !== true || String(cache.board.environmentId || "").toLowerCase() !== environmentId.toLowerCase() || String(cache.board.threadId || "") !== threadId)) {
+    if (cache.board && !sameRemoteBoard()) {
       cache.board = null;
       rt.boardSignature = "";
       rt.planPopoverSig = "";
@@ -597,7 +623,12 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
     }
     try {
       if (typeof window.__t3HudRemoteRpc !== "function") throw new Error("remote plan unavailable");
-      const response = await window.__t3HudRemoteRpc(environmentId, "orchestration.getThreadProjection", { threadId }, 4500);
+      let projectionErr: unknown = null;
+      let projectionMismatch = false;
+      let projectionHardErr = false;
+      let mirrorTransientErr = false;
+      let mirrorHardErr = false;
+      const response = (await window.__t3HudRemoteRpc(environmentId, "orchestration.getThreadProjection", { threadId }, 4500)) as RemoteRpcWithErr | null | undefined;
       if (!isCurrent()) return false;
       const projectRoot = remotePlanProject(environmentId, threadId)?.projectRoot || "";
       let nativePlan: DrawerBoardPayload | null = null;
@@ -606,24 +637,44 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
         try {
           nativePlan = normalizeRemoteThreadPlan(response.value, environmentId, threadId, projectRoot);
         } catch {
-          // ignore invalid projection
+          projectionMismatch = true;
+          projectionHardErr = true;
         }
+      } else {
+        projectionErr = response?.error ?? (!response?.ok && response ? response : "");
+        projectionHardErr = !isTransientBoardError(projectionErr);
       }
-      if (projectRoot) {
+      const relativePath = projectRoot ? await planMirrorRelativePath(threadId).catch(() => null) : null;
+      if (!isCurrent()) return false;
+      if (relativePath) {
+        let mRes: RemoteRpcWithErr;
         try {
-          const relativePath = await planMirrorRelativePath(threadId);
-          if (!isCurrent()) return false;
-          const mRes = await window.__t3HudRemoteRpc(environmentId, "projects.readFile", { cwd: projectRoot, relativePath, allowMissing: true }, 4500);
-          if (!mRes?.ok) throw new Error("remote plan unavailable");
-          const container = (mRes.value ?? mRes.data ?? mRes) as Record<string, unknown> | undefined;
-          const contents = container?.contents;
-          mirroredPlan = normalizeRemotePlanMirror(typeof contents === "string" ? contents : "", environmentId, threadId, projectRoot);
-        } catch {
-          // ignore missing/unreadable mirror
+          mRes = await window.__t3HudRemoteRpc(environmentId, "projects.readFile", { cwd: projectRoot, relativePath, allowMissing: true }, 4500);
+        } catch (err) {
+          mRes = { ok: false, error: err };
+        }
+        if (!mRes?.ok) {
+          mirrorTransientErr = isTransientBoardError(mRes?.error ?? mRes);
+          mirrorHardErr = !mirrorTransientErr;
+        } else {
+          const container = mRes.value ?? mRes.data ?? mRes;
+          try {
+            mirroredPlan = normalizeRemotePlanMirror(typeof container.contents === "string" ? container.contents : "", environmentId, threadId, projectRoot);
+          } catch {
+            mirrorHardErr = true;
+          }
         }
       }
       if (!isCurrent()) return false;
-      if (!nativePlan && !mirroredPlan) throw new Error("remote plan unavailable");
+      const canKeepCachedPlan = !projectionMismatch && !projectionHardErr && !mirrorHardErr;
+      if (canKeepCachedPlan && mirrorTransientErr && !mirroredPlan && sameRemoteBoard() && cache.board?.source === "hub-mirror" && hasActualPlan(boardData()) && (!nativePlan || !hasActualPlan(nativePlan))) {
+        return false;
+      }
+      if (!nativePlan && !mirroredPlan) {
+        const unavailErr: Error & { transient?: boolean } = new Error("remote plan unavailable");
+        unavailErr.transient = canKeepCachedPlan && (isTransientBoardError(projectionErr) || mirrorTransientErr);
+        throw unavailErr;
+      }
       const data = newestRemotePlan(nativePlan, mirroredPlan);
       const recovered = !!errors.board;
       const sig = JSON.stringify(data);
@@ -635,8 +686,11 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
         rt.renderChrome();
       }
       return true;
-    } catch {
+    } catch (e) {
       if (isCurrent()) {
+        const carried = e && typeof e === "object" && "transient" in e ? (e as { transient?: unknown }).transient : undefined;
+        const isTransient = typeof carried === "boolean" ? carried : isTransientBoardError(e);
+        if (isTransient === true && sameRemoteBoard() && hasActualPlan(boardData())) return false;
         cache.board = { remote: true, environmentId, threadId, steps: [], artifacts: [], subagents: [] };
         errors.board = new Error("remote plan unavailable");
         renderLiveBoard();
@@ -696,6 +750,10 @@ export function createPlanBoard(rt: DrawerRuntime): PlanBoardModule {
       return true;
     } catch (e) {
       if (isCurrent()) {
+        const code = (e as { code?: string } | null)?.code;
+        if (code !== "board_thread_mismatch" && isTransientBoardError(e) && cache.board && cache.board.remote !== true && !boardMismatch() && hasActualPlan(boardData())) {
+          return false;
+        }
         errors.board = e;
         renderLiveBoard();
       }

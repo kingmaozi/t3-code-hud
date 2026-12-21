@@ -144,7 +144,7 @@ export async function refreshStats(routeChanged = false): Promise<void> {
       branchDiffBarEl.classList.add("hidden");
       branchDiffBarEl.innerHTML = "";
     }
-    renderTopbarStats({ ok: false });
+    renderTopbarStats({ ok: false, routeReset: true });
   }
   try {
     let stats: StatsSnapshot | null = null;

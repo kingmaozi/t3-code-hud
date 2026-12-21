@@ -186,6 +186,7 @@ export function renderTopbarStats(stats: StatsSnapshot): void {
   const runtimeDetail: Record<string, unknown> = {
     threadId: stats?.threadId || null,
     ok: Boolean(stats?.ok),
+    routeReset: Boolean(stats?.routeReset),
     nonThreadRoute: stats?.nonThreadRoute || null,
     taskRuntime: tr,
   };
@@ -194,6 +195,7 @@ export function renderTopbarStats(stats: StatsSnapshot): void {
   const runtimeSig = JSON.stringify([
     runtimeDetail.threadId,
     runtimeDetail.ok,
+    Boolean(stats?.routeReset),
     runtimeDetail.nonThreadRoute,
     runtimeDetail.environmentId || null,
     tr ? Boolean(tr.isRunning) : null,

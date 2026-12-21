@@ -71,13 +71,36 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
     const found =
       [...(scope.querySelectorAll?.('[data-slot="composer-shell"] textarea,[data-slot="composer-shell"] [contenteditable="true"],[data-slot="composer-shell"] [contenteditable="plaintext-only"],[data-composer] textarea,[data-composer] [contenteditable="true"]') || [])].find(inMain) ||
       null;
-    rt.lastComposer = found;
-    if (!found) {
-      rt.cachedComposerShell = null;
-      rt.cachedComposerSurface = null;
-      rt.cachedNativePillRow = null;
+    if (found) {
+      rt.lastComposer = found;
+      return found;
     }
-    return found;
+    const inMainAnchor = (ed: Element | null | undefined): ed is HTMLElement => {
+      const h = ed as HTMLElement | null | undefined;
+      if (!h?.isConnected || !h.getClientRects?.().length) return false;
+      const css = readStyle(h);
+      const op = css.opacity != null && css.opacity !== "" ? Number(css.opacity) : 1;
+      return Boolean(
+        css.visibility !== "hidden" &&
+          (!Number.isFinite(op) || op > 0.05) &&
+          !h.closest?.("[data-side-chat-pane]") &&
+          !h.closest?.('#t3-sidecar-hub-root,#t3-hub-live-board,[role="dialog"],[role="alertdialog"],dialog') &&
+          !h.closest?.('aside,nav,[role="navigation"],[role="search"],.monaco-editor,.cm-editor') &&
+          (!mainCol || Boolean(mainCol.contains?.(h))),
+      );
+    };
+    const fallback =
+      [...(scope.querySelectorAll?.('[data-slot="composer-shell"] textarea,[data-slot="composer-shell"] [contenteditable],[data-slot="composer-shell"] [data-testid="composer-editor"],[data-composer] textarea,[data-composer] [contenteditable],[data-composer] [data-testid="composer-editor"]') || [])].find(inMainAnchor) ||
+      null;
+    if (fallback) {
+      rt.lastComposer = fallback;
+      return fallback;
+    }
+    rt.lastComposer = null;
+    rt.cachedComposerShell = null;
+    rt.cachedComposerSurface = null;
+    rt.cachedNativePillRow = null;
+    return null;
   }
 
   function composerSurface(editor: HTMLElement | null): HTMLElement | null {
@@ -619,7 +642,12 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
     if (sig !== rt.runtimePillSig) {
       rt.runtimePillSig = sig;
       runtimePill.classList.toggle("is-running", isRunning);
-      runtimePill.innerHTML = `<span class="hub-runtime-dot" aria-hidden="true"></span><span class="hub-runtime-text">${esc(text)}</span>`;
+      const textEl = runtimePill.querySelector?.(".hub-runtime-text");
+      if (textEl) {
+        textEl.textContent = text;
+      } else {
+        runtimePill.innerHTML = `<span class="hub-runtime-dot" aria-hidden="true"></span><span class="hub-runtime-text">${esc(text)}</span>`;
+      }
       runtimePill.title = tip;
       runtimePill.setAttribute("aria-label", `${tip} (${text})`);
     }
@@ -637,12 +665,17 @@ export function createPlanLayout(rt: DrawerRuntime, deps: PlanLayoutDeps): PlanL
     if (evEnv && curEnv && evEnv !== curEnv) return;
     const curTid = rt.currentThreadId();
     const evTid = typeof d.threadId === "string" && d.threadId.trim() ? d.threadId.trim() : "";
-    if (d.nonThreadRoute === "new" || curTid === "__NEW__" || curTid === "__ROUTE_invalid__") {
+    if (d.routeReset === true || d.nonThreadRoute === "new" || curTid === "__NEW__" || curTid === "__ROUTE_invalid__") {
       clearTaskRuntime(true);
       return;
     }
     if (evTid && curTid && evTid !== curTid) return;
-    if (d.ok === false || !d.taskRuntime || typeof d.taskRuntime !== "object") {
+    if (d.ok === false) {
+      if (hasValidTaskRuntime(rt.taskRuntime)) return;
+      clearTaskRuntime(true);
+      return;
+    }
+    if (!d.taskRuntime || typeof d.taskRuntime !== "object") {
       clearTaskRuntime(true);
       return;
     }

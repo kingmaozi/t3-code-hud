@@ -3912,3 +3912,458 @@ test("B6 restored: install.sh bundles every Rust single-track host runtime modul
     assert.ok(installer.includes(mod), `install.sh must copy ${mod}`);
   }
 });
+
+test("routeReset marks only stats route switches, not transient timeout failures", () => {
+  const typesSrc = fs.readFileSync(path.join(repo, "hud-ui/src/renderer/types.ts"), "utf8");
+  const lifecycleSrc = fs.readFileSync(path.join(repo, "hud-ui/src/renderer/lifecycle.ts"), "utf8");
+  const statsRenderSrc = fs.readFileSync(path.join(repo, "hud-ui/src/renderer/stats-render.ts"), "utf8");
+  assert.match(typesSrc, /routeReset\?: boolean/);
+  assert.match(lifecycleSrc, /if \(routeChanged\) \{[\s\S]*?renderTopbarStats\(\{ ok: false, routeReset: true \}\)/);
+  assert.equal((lifecycleSrc.match(/routeReset: true/g) || []).length, 1, "only the routeChanged branch may mark routeReset");
+  assert.match(statsRenderSrc, /routeReset: Boolean\(stats\?\.routeReset\)/);
+  assert.match(statsRenderSrc, /runtimeSig = JSON\.stringify\(\[[\s\S]*?(?:runtimeDetail\.routeReset|Boolean\(stats\?\.routeReset\))/);
+  assert.match(rendererSource, /routeReset/);
+});
+
+test("onTaskRuntimeEvent preserves runtime pill on transient ok=false but clears on routeReset/authoritative-empty", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  const container = node();
+  shell.parentElement = container;
+  container.appendChild(shell);
+  container.querySelectorAll = () => [shell];
+  const intervals = new Map();
+  let nextIntervalId = 1;
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+    setInterval: (fn, ms) => { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval: (id) => { intervals.delete(id); },
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.setCurrentRoute();
+  ui.cache.board = { steps: [] };
+  const startedAtMs = Date.now() - 5000;
+  const valid = { threadId: "thread-a", ok: true, taskRuntime: { isRunning: true, mainRunning: true, activeSubagentCount: 0, startedAtMs, completedAtMs: null, elapsedMs: 5000 } };
+  ui.onTaskRuntimeEvent({ detail: valid });
+  assert.equal(ui.runtimePill.hidden, false);
+  assert.ok(ui.getTaskRuntime());
+  assert.equal(intervals.size, 1);
+
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: false, error: "rpc timeout", taskRuntime: null } });
+  assert.ok(ui.getTaskRuntime(), "transient ok=false must not clear a valid same-thread runtime");
+  assert.equal(ui.runtimePill.hidden, false);
+  assert.equal(ui.runtimePill.classList.contains("is-running"), true);
+  assert.equal(intervals.size, 1);
+
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: false, routeReset: true, taskRuntime: null } });
+  assert.equal(ui.getTaskRuntime(), null, "routeReset must clear the previous thread runtime");
+  assert.equal(ui.runtimePill.hidden, true);
+  assert.equal(intervals.size, 0);
+
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: false, error: "rpc timeout", taskRuntime: null } });
+  assert.equal(ui.getTaskRuntime(), null);
+  assert.equal(ui.runtimePill.hidden, true, "transient failure with no valid runtime stays hidden");
+
+  ui.onTaskRuntimeEvent({ detail: valid });
+  assert.equal(ui.runtimePill.hidden, false);
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: true, taskRuntime: null } });
+  assert.equal(ui.getTaskRuntime(), null, "authoritative ok=true with empty runtime clears");
+  assert.equal(ui.runtimePill.hidden, true);
+  ui.destroy();
+});
+
+test("pollRemotePlan keeps cached completed plan through a transient remote timeout", async () => {
+  const env = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const threadId = "11111111-1111-4111-8111-111111111111";
+  let down = false;
+  const ui = harness(async () => ({}), {
+    location: { pathname: `/${env}/${threadId}`, hash: `#/${env}/${threadId}` },
+    window: {
+      __TSR_ROUTER__: { state: { location: { pathname: `/${env}/${threadId}`, searchStr: "" } } },
+      __t3HudRemoteRpc: async (environmentId, tag) => {
+        if (down) return { ok: false, error: "reconnecting" };
+        if (tag === "orchestration.getThreadProjection") {
+          return { ok: true, value: { thread: { id: threadId }, plans: [{ id: "p1", threadId, kind: "todo_list", status: "active", steps: [1, 2, 3, 4].map((i) => ({ text: `Step ${i}`, status: "completed" })) }], turnItems: [{ threadId, type: "todo_list", planId: "p1", updatedAt: "2026-11-28T13:00:00Z" }], visibleTurnItems: [] } };
+        }
+        return { ok: true, value: { contents: "" } };
+      },
+    },
+  });
+  ui.ready();
+  Object.assign(ui.state, { threadId, connected: false, context: { threadId, environmentId: env, remote: true } });
+  assert.equal(await ui.pollBoard(), true);
+  assert.equal(ui.cache.board.steps.length, 4);
+  assert.equal(ui.planStepProgress().completed, 4);
+  assert.equal(ui.planStepProgress().total, 4);
+  const cached = ui.cache.board;
+  ui.cache.board.environmentId = env.toUpperCase();
+  down = true;
+  assert.equal(await ui.pollBoard(), false);
+  assert.equal(ui.cache.board, cached, "transient remote failure must retain the exact cached board object");
+  assert.equal(ui.cache.board.steps.length, 4);
+  assert.equal(ui.errors.board, undefined, "transient remote failure must not paint a board error over a valid cached plan");
+  ui.destroy();
+});
+
+test("pollBoard keeps cached local plan on transient error but surfaces board_thread_mismatch", async () => {
+  let mode = "ok";
+  const ui = harness(async (action) => {
+    if (action !== "board:get") return {};
+    if (mode === "ok") return { threadId: "thread-a", projectRoot: "/fixture", steps: [{ id: "1", text: "One", status: "completed" }, { id: "2", text: "Two", status: "completed" }], progress: { completed: 2, total: 2 } };
+    if (mode === "timeout") throw new Error("rpc timeout");
+    return { ok: false, error: { message: "session mismatch", code: "board_thread_mismatch" } };
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture", environmentId: "local-env" } });
+  ui.setCurrentRoute();
+  assert.equal(await ui.pollBoard(), true);
+  assert.equal(ui.cache.board.steps.length, 2);
+  const cached = ui.cache.board;
+  mode = "timeout";
+  assert.equal(await ui.pollBoard(), false);
+  assert.equal(ui.cache.board, cached, "transient local failure must retain the exact cached board object");
+  assert.equal(ui.errors.board, undefined, "transient local failure must not set errors.board over a valid cached plan");
+  mode = "mismatch";
+  assert.equal(await ui.pollBoard(), false);
+  assert.equal(ui.errors.board?.code, "board_thread_mismatch", "thread mismatch is authoritative and must still surface");
+  ui.destroy();
+});
+
+test("temporarily disabled/read-only composer keeps plan anchor during reconnect", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  editor.disabled = true;
+  editor.readOnly = true;
+  editor.setAttribute("contenteditable", "false");
+  const mainCol = node();
+  mainCol.contains = (el) => el === mainCol || el === shell || el === editor;
+  mainCol.querySelectorAll = (sel) => (sel.includes("composer-shell") || sel.includes("[contenteditable]") ? [editor] : sel.includes("button") ? [] : [shell]);
+  const container = node();
+  shell.parentElement = container;
+  container.appendChild(shell);
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [] : [shell]);
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    document: {
+      querySelector: (sel) => (sel === "[data-chat-column]" ? mainCol : null),
+      querySelectorAll: (sel) => (sel.includes("composer-shell") || sel.includes("[contenteditable]") ? [editor] : []),
+    },
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.setCurrentRoute();
+  ui.cache.board = { steps: [{ id: "1", text: "Step", status: "completed" }], progress: { completed: 1, total: 1 } };
+  ui.planHandle.getBoundingClientRect = () => ({ left: 0, right: 104, top: 578, bottom: 602, width: 104, height: 24 });
+  ui.runtimePill.getBoundingClientRect = () => ({ left: 0, right: 64, top: 578, bottom: 602, width: 64, height: 24 });
+  ui.positionConversationTools();
+  assert.equal(ui.planHandle.hidden, false, "reconnect-disabled composer must retain the plan anchor instead of hiding both pills");
+  assert.equal(ui.planDock.hidden, false);
+  ui.destroy();
+});
+
+test("renderRuntimePill updates elapsed text in place without rebuilding breathing dot", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  const container = node();
+  shell.parentElement = container;
+  container.appendChild(shell);
+  container.querySelectorAll = () => [shell];
+  const intervals = new Map();
+  let nextIntervalId = 1;
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [editor] : []) },
+    setInterval: (fn, ms) => { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
+    clearInterval: (id) => { intervals.delete(id); },
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.setCurrentRoute();
+  ui.cache.board = { steps: [] };
+  ui.onTaskRuntimeEvent({ detail: { threadId: "thread-a", ok: true, taskRuntime: { isRunning: true, mainRunning: true, activeSubagentCount: 0, startedAtMs: Date.now() - 18000, completedAtMs: null, elapsedMs: 18000 } } });
+  assert.match(ui.runtimePill.innerHTML, /class="hub-runtime-dot"[\s\S]*class="hub-runtime-text">1[89]s<\/span>/);
+  const mountedText = node();
+  ui.runtimePill.querySelector = (sel) => (sel.includes("hub-runtime-text") ? mountedText : null);
+  const beforeHtml = ui.runtimePill.innerHTML;
+  ui.getTaskRuntime().startedAtMs = Date.now() - 25000;
+  ui.renderRuntimePill(false);
+  assert.equal(ui.runtimePill.innerHTML, beforeHtml, "mounted dot/text DOM must not be rebuilt on each tick");
+  assert.match(mountedText.textContent, /^2[56]s$/, "elapsed text updates in place on the mounted text node");
+  assert.equal(ui.runtimePill.classList.contains("is-running"), true);
+  assert.equal(ui.runtimePill.title, "运行时长 · 运行中");
+  ui.destroy();
+});
+
+test("pollRemotePlan clears cached plan on forbidden and thread-mismatch projections but keeps it on RPC timeout", async () => {
+  const env = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const threadId = "11111111-1111-4111-8111-111111111111";
+  let mode = "ok";
+  const ui = harness(async () => ({}), {
+    location: { pathname: `/${env}/${threadId}`, hash: `#/${env}/${threadId}` },
+    window: {
+      __TSR_ROUTER__: { state: { location: { pathname: `/${env}/${threadId}`, searchStr: "" } } },
+      __t3HudRemoteRpc: async (environmentId, tag) => {
+        if (mode === "forbidden") return { ok: false, error: "forbidden" };
+        if (mode === "timeout") return { ok: false, error: "RPC timeout" };
+        if (mode === "thrownTimeout") throw new Error("socket timeout");
+        if (tag === "orchestration.getThreadProjection") {
+          if (mode === "mismatch") return { ok: true, value: { thread: { id: "other-thread" }, plans: [], turnItems: [], visibleTurnItems: [] } };
+          return { ok: true, value: { thread: { id: threadId }, plans: [{ id: "p1", threadId, kind: "todo_list", status: "active", steps: [{ text: "Step 1", status: "completed" }, { text: "Step 2", status: "pending" }] }], turnItems: [{ threadId, type: "todo_list", planId: "p1", updatedAt: "2026-11-28T13:00:00Z" }], visibleTurnItems: [] } };
+        }
+        return { ok: true, value: { contents: "" } };
+      },
+    },
+  });
+  ui.ready();
+  Object.assign(ui.state, { threadId, connected: false, context: { threadId, environmentId: env, remote: true } });
+  const seed = async () => {
+    mode = "ok";
+    assert.equal(await ui.pollBoard(), true);
+    assert.equal(ui.cache.board.steps.length, 2);
+    assert.equal(ui.errors.board, undefined);
+    return ui.cache.board;
+  };
+
+  let cached = await seed();
+  mode = "forbidden";
+  assert.equal(await ui.pollBoard(), false);
+  assert.notEqual(ui.cache.board, cached, "explicit remote rejection must not keep the stale cached plan");
+  assert.equal(ui.cache.board.steps.length, 0);
+  assert.equal(ui.errors.board?.message, "remote plan unavailable", "forbidden projection must surface a board error immediately");
+
+  cached = await seed();
+  mode = "mismatch";
+  assert.equal(await ui.pollBoard(), false);
+  assert.notEqual(ui.cache.board, cached, "a projection for another thread must not keep the stale cached plan");
+  assert.equal(ui.cache.board.steps.length, 0);
+  assert.equal(ui.errors.board?.message, "remote plan unavailable");
+
+  cached = await seed();
+  ui.cache.board.environmentId = env.toUpperCase();
+  mode = "timeout";
+  assert.equal(await ui.pollBoard(), false);
+  assert.equal(ui.cache.board, cached, "RPC timeout is transient and must retain the exact cached board object");
+  assert.equal(ui.cache.board.steps.length, 2);
+  assert.equal(ui.errors.board, undefined);
+  mode = "thrownTimeout";
+  assert.equal(await ui.pollBoard(), false);
+  assert.equal(ui.cache.board, cached, "a thrown socket timeout is transient and must retain the cached board");
+  assert.equal(ui.errors.board, undefined);
+  ui.destroy();
+});
+
+test("pollBoard surfaces non-transient local forbidden errors instead of keeping the cached plan", async () => {
+  let mode = "ok";
+  const ui = harness(async (action) => {
+    if (action !== "board:get") return {};
+    if (mode === "ok") return { threadId: "thread-a", projectRoot: "/fixture", steps: [{ id: "1", text: "One", status: "completed" }], progress: { completed: 1, total: 1 } };
+    return { ok: false, error: { message: "forbidden", code: "forbidden" } };
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture", environmentId: "local-env" } });
+  ui.setCurrentRoute();
+  assert.equal(await ui.pollBoard(), true);
+  assert.equal(ui.cache.board.steps.length, 1);
+  mode = "forbidden";
+  assert.equal(await ui.pollBoard(), false);
+  assert.equal(ui.errors.board?.message, "forbidden", "local forbidden must surface immediately instead of silently keeping the stale plan");
+  assert.equal(ui.errors.board?.code, "forbidden");
+  ui.destroy();
+});
+
+test("remote hub-mirror plan survives a transient projects.readFile timeout over an empty native projection, but not a forbidden mirror read", async () => {
+  const env = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const threadId = "11111111-1111-4111-8111-111111111111";
+  const projectRoot = "/remote/current-project";
+  const mirror = { schemaVersion: 1, threadId, projectRoot, steps: [{ id: "a", text: "Mirror one", status: "completed" }, { id: "b", text: "Mirror two", status: "running" }], source: "hub-mcp", updatedAt: "2026-11-17T12:00:00.000Z" };
+  let mirrorMode = "ok";
+  const ui = harness(async () => ({}), {
+    location: { pathname: `/${env}/${threadId}`, hash: `#/${env}/${threadId}` },
+    window: {
+      __TSR_ROUTER__: { state: { location: { pathname: `/${env}/${threadId}`, searchStr: "" } } },
+      __t3HudRemoteProject: (identity) => (identity.environmentId === env && identity.threadId === threadId ? { environmentId: env, threadId, projectRoot } : null),
+      __t3HudRemoteRpc: async (environmentId, tag) => {
+        if (tag === "orchestration.getThreadProjection") return { ok: true, value: { thread: { id: threadId }, plans: [], turnItems: [], visibleTurnItems: [] } };
+        if (mirrorMode === "timeout") return { ok: false, error: "RPC timeout" };
+        if (mirrorMode === "forbidden") return { ok: false, error: "forbidden" };
+        return { ok: true, value: { contents: JSON.stringify(mirror) } };
+      },
+    },
+  });
+  ui.ready();
+  Object.assign(ui.state, { threadId, connected: false, context: { threadId, environmentId: env, remote: true }, projectRoot: "/local/project" });
+  assert.equal(await ui.pollBoard(), true);
+  assert.equal(ui.cache.board.source, "hub-mirror");
+  assert.equal(ui.cache.board.steps.length, 2);
+  const cached = ui.cache.board;
+
+  mirrorMode = "timeout";
+  assert.equal(await ui.pollBoard(), false);
+  assert.equal(ui.cache.board, cached, "transient mirror-read timeout must not let an empty native projection overwrite the hub-mirror cache");
+  assert.equal(ui.cache.board.source, "hub-mirror");
+  assert.equal(ui.cache.board.steps.length, 2);
+  assert.equal(ui.errors.board, undefined);
+
+  mirrorMode = "forbidden";
+  await ui.pollBoard();
+  assert.notEqual(ui.cache.board, cached, "non-transient mirror failure must not retain the hub-mirror cache over the native projection");
+  assert.equal(ui.cache.board.steps.length, 0);
+  ui.destroy();
+});
+
+for (const source of ["hub-mirror", "t3-connect"]) {
+  for (const [projection, mirror, keep] of [
+    ["forbidden", "timeout", false],
+    ["timeout", "forbidden", false],
+    ["timeout", "thrown forbidden", false],
+    ["timeout", "malformed", false],
+    ["timeout", "wrong thread", false],
+    ["timeout", "missing", true],
+    ["timeout", "timeout", true],
+    ["timeout", "thrown timeout", true],
+  ]) {
+    test(`pollRemotePlan ${keep ? "keeps" : "clears"} ${source} cache on projection=${projection}, mirror=${mirror}`, async (t) => {
+      const environmentId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const threadId = "11111111-1111-4111-8111-111111111111";
+      const projectRoot = "/remote/current-project";
+      const pathname = `/${environmentId}/${threadId}`;
+      const { editor } = composerMock();
+      const calls = [];
+      const ui = harness(undefined, {
+        location: { pathname, hash: `#${pathname}` },
+        document: { querySelectorAll: (sel) => sel.includes("composer-shell") ? [editor] : [] },
+        window: {
+          __TSR_ROUTER__: { state: { location: { pathname, searchStr: "" } } },
+          __t3HudRemoteProject: () => ({ environmentId, threadId, projectRoot }),
+          __t3HudRemoteRpc: async (_, tag) => {
+            calls.push(tag);
+            if (tag === "orchestration.getThreadProjection") return { ok: false, error: projection };
+            if (mirror.startsWith("thrown ")) throw new Error(mirror.slice(7));
+            if (mirror === "missing") return { ok: true, value: { contents: "" } };
+            if (mirror === "malformed") return { ok: true, value: { contents: "{" } };
+            if (mirror === "wrong thread") {
+              const contents = JSON.stringify({ schemaVersion: 1, threadId: "other", projectRoot, steps: [], source: "hub-mcp", updatedAt: "2026-11-17T12:00:00Z" });
+              return { ok: true, value: { contents } };
+            }
+            return { ok: false, error: mirror };
+          },
+        },
+      });
+      t.after(() => ui.destroy());
+      ui.ready();
+      Object.assign(ui.state, { threadId, connected: false, context: { threadId, environmentId, remote: true } });
+      const cached = { remote: true, environmentId, threadId, source, steps: [{ text: "Cached", status: "pending" }] };
+      ui.cache.board = cached;
+      ui.renderLiveBoard();
+      assert.equal(ui.planHandle.hidden, false);
+      assert.equal(await ui.pollBoard(), false);
+      assert.deepEqual(calls, ["orchestration.getThreadProjection", "projects.readFile"]);
+      if (keep) {
+        assert.equal(ui.cache.board, cached);
+        assert.equal(ui.errors.board, undefined);
+        assert.equal(ui.planHandle.hidden, false);
+      } else {
+        assert.equal(ui.errors.board?.message, "remote plan unavailable");
+        assert.notEqual(ui.cache.board, cached);
+        assert.equal(ui.cache.board.steps.length, 0);
+        assert.equal(ui.planHandle.hidden, true);
+      }
+    });
+  }
+}
+
+test("visibleComposer fallback excludes aside/nav/search/editor anchors and transparent-opacity anchors", () => {
+  const { shell, editor } = composerMock({ left: 200, right: 1000, top: 620, bottom: 740, width: 800, height: 120 });
+  editor.disabled = true;
+  editor.readOnly = true;
+  editor.setAttribute("contenteditable", "false");
+  const mainCol = node();
+  mainCol.contains = (el) => el === mainCol || el === shell || el === editor;
+  mainCol.querySelectorAll = (sel) => (sel.includes("composer-shell") || sel.includes("[contenteditable]") ? [editor] : sel.includes("button") ? [] : [shell]);
+  const container = node();
+  shell.parentElement = container;
+  container.appendChild(shell);
+  container.querySelectorAll = (sel) => (sel.includes("button") ? [] : [shell]);
+  const originalClosest = editor.closest;
+  const ui = harness(undefined, {
+    innerWidth: 1200,
+    innerHeight: 900,
+    document: {
+      querySelector: (sel) => (sel === "[data-chat-column]" ? mainCol : null),
+      querySelectorAll: (sel) => (sel.includes("composer-shell") || sel.includes("[contenteditable]") ? [editor] : []),
+    },
+  });
+  ui.ready();
+  Object.assign(ui.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  ui.setCurrentRoute();
+  ui.cache.board = { steps: [{ id: "1", text: "Step", status: "completed" }], progress: { completed: 1, total: 1 } };
+  ui.planHandle.getBoundingClientRect = () => ({ left: 0, right: 104, top: 578, bottom: 602, width: 104, height: 24 });
+  ui.runtimePill.getBoundingClientRect = () => ({ left: 0, right: 64, top: 578, bottom: 602, width: 64, height: 24 });
+
+  editor.closest = (sel) => (String(sel).includes("aside") ? {} : originalClosest(sel));
+  ui.positionConversationTools();
+  assert.equal(ui.planHandle.hidden, true, "fallback anchor inside aside/nav/search/.monaco-editor/.cm-editor must be excluded like composerFor");
+
+  editor.closest = originalClosest;
+  ui.setStyle((el) => (el === editor ? { display: "block", visibility: "visible", opacity: "0" } : { display: "block", visibility: "visible", opacity: "1" }));
+  ui.positionConversationTools();
+  assert.equal(ui.planHandle.hidden, true, "transparent-opacity fallback anchor must be excluded");
+
+  ui.setStyle((el) => (el === editor ? { display: "block", visibility: "visible", opacity: "1" } : { display: "block", visibility: "visible", opacity: "1" }));
+  ui.positionConversationTools();
+  assert.equal(ui.planHandle.hidden, false, "visible reconnect-disabled anchor remains the fallback once exclusions pass");
+  ui.destroy();
+});
+
+test("pollBoard preserves cached plan on ws-rpc 'not connected' and daemon 'DEADLINE_EXCEEDED' transient errors", async () => {
+  const envId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const threadId = "22222222-2222-4222-8222-222222222222";
+  const remoteComp = composerMock();
+  const uiRemote = harness(async () => { assert.fail("remote thread must not fall back to local board"); }, {
+    location: { pathname: `/${envId}/${threadId}`, hash: `#/${envId}/${threadId}` },
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [remoteComp.editor] : []) },
+    window: {
+      __TSR_ROUTER__: { state: { location: { pathname: `/${envId}/${threadId}`, searchStr: "" } } },
+      __t3HudRemoteRpc: async () => ({ ok: false, error: "requested environment is not connected" }),
+    },
+  });
+  uiRemote.ready();
+  Object.assign(uiRemote.state, { threadId, connected: false, context: { threadId, environmentId: envId, remote: true, projectRoot: "/remote/p" } });
+  const cachedRemote = { remote: true, environmentId: envId, threadId, source: "t3-connect", steps: [{ text: "Keep", status: "completed" }] };
+  uiRemote.cache.board = cachedRemote;
+  uiRemote.renderLiveBoard();
+  assert.equal(uiRemote.planHandle.hidden, false);
+
+  assert.equal(await uiRemote.pollBoard(), false);
+  assert.equal(uiRemote.cache.board, cachedRemote, "ws-rpc 'not connected' must keep valid remote plan cached");
+  assert.equal(uiRemote.errors.board, undefined);
+  assert.equal(uiRemote.planHandle.hidden, false);
+  uiRemote.destroy();
+
+  let failLocal = null;
+  const localComp = composerMock();
+  const uiLocal = harness(async (action) => {
+    if (action === "board:get") {
+      if (failLocal) throw failLocal;
+      return { threadId: "thread-a", projectRoot: "/fixture", steps: [{ id: "1", text: "Done", status: "completed" }], progress: { completed: 1, total: 1 } };
+    }
+    return {};
+  }, {
+    document: { querySelectorAll: (sel) => (sel.includes("composer-shell") ? [localComp.editor] : []) },
+  });
+  uiLocal.ready();
+  Object.assign(uiLocal.state, { connected: true, projectRoot: "/fixture", threadId: "thread-a", context: { threadId: "thread-a", projectRoot: "/fixture" } });
+  uiLocal.setCurrentRoute();
+  assert.equal(await uiLocal.pollBoard(), true);
+  const cachedLocal = uiLocal.cache.board;
+  assert.equal(uiLocal.planHandle.hidden, false);
+
+  failLocal = Object.assign(new Error("RPC deadline exceeded"), { code: "DEADLINE_EXCEEDED" });
+  assert.equal(await uiLocal.pollBoard(), false);
+  assert.equal(uiLocal.cache.board, cachedLocal, "daemon DEADLINE_EXCEEDED must keep valid local plan cached");
+  assert.equal(uiLocal.errors.board, undefined);
+  assert.equal(uiLocal.planHandle.hidden, false);
+  uiLocal.destroy();
+});

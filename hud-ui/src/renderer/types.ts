@@ -117,12 +117,14 @@ export interface RendererThreadStats extends Omit<HudThreadStatsResponse,
   isDraftThread?: boolean;
   driver?: string | null;
   descendantChildThreadIds?: string[];
+  routeReset?: boolean;
 }
 
 export type StatsSnapshot =
   | RendererThreadStats
   | {
       ok: false;
+      routeReset?: boolean;
       nonThreadRoute?: string;
       isDraftThread?: boolean;
       error?: string;
