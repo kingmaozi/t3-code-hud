@@ -33,7 +33,20 @@ export function scopeRouteHint(ctx: PluginContext): ScopeRouteHint {
   return { routeKey: routeKey(ctx), contextOk: rec(ctx.state?.context)["ok"] !== false };
 }
 
-export function resolveSession(ctx: PluginContext, read: ReturnType<typeof createRemoteProjectionReader>) {
+export function verifiedLocalEnvId(ctx: PluginContext): string {
+  const context = rec(ctx.state?.context), env = rec(context["environment"]);
+  const routeEnvId = extractRouteEnvId(routeKey(ctx));
+  const rawCurrentTid = id(ctx.currentThreadId());
+  const threadId = rawCurrentTid ? normalizeThreadId(rawCurrentTid) : (normalizeThreadId(ctx.state?.threadId) || normalizeThreadId(context["threadId"]));
+  const hostEnv = id(context["environmentId"]) || id(env["id"]), localEnv = id(context["localEnvironmentId"]);
+  const matching = (!context["threadId"] || normalizeThreadId(context["threadId"]) === threadId) && (!routeEnvId || !hostEnv || sameEnvironment(routeEnvId, hostEnv));
+  const remote = [context, env].some(s => s["remote"] === true || s["isRemote"] === true);
+  if (!matching || remote || context["ok"] === false || Object.keys(context).length === 0) return "";
+  const candidate = localEnv || hostEnv;
+  return !routeEnvId || sameEnvironment(routeEnvId, candidate) ? candidate : "";
+}
+
+export function resolveSession(ctx: PluginContext, read: ReturnType<typeof createRemoteProjectionReader>, knownLocalEnvId = "") {
   const context = rec(ctx.state?.context);
   const env = rec(context["environment"]);
   const project = rec(context["project"]);
@@ -72,16 +85,24 @@ export function resolveSession(ctx: PluginContext, read: ReturnType<typeof creat
   const expectedEnv = routeEnvId || (matching && remote ? hostEnv : "");
   const source = read(threadId, expectedEnv);
   const fiber = source && projectionIdentity(source, expectedEnv);
-  if (fiber?.local) {
-    if (remote || (routeEnvId && !sameEnvironment(routeEnvId, localEnv))) return pending;
+  const ctxEmpty = Object.keys(context).length === 0;
+  const fiberLocal = Boolean(fiber && !fiber.remoteFlag && context["ok"] !== false && (fiber.local || (Boolean(knownLocalEnvId) && sameEnvironment(fiber.environmentId, knownLocalEnvId))));
+  if (fiber && fiberLocal) {
+    if (remote || (routeEnvId && !sameEnvironment(routeEnvId, localEnv || knownLocalEnvId))) return pending;
+    if (!fiber.local && !fiber.projectId && ctxEmpty && routeEnvId && sameEnvironment(routeEnvId, knownLocalEnvId)) {
+      return { input: { ...base, remote: false, environmentId: knownLocalEnvId, localContextPending: true }, source: null };
+    }
     return {
       input: {
-        ...base, remote: false, environmentId: fiber.environmentId,
+        ...base, remote: false, environmentId: fiber.environmentId || knownLocalEnvId,
         ...(fiber.projectId ? { projectId: fiber.projectId } : {}),
         ...(fiber.worktreeId ? { worktreeId: fiber.worktreeId } : {}),
       },
       source: null,
     };
+  }
+  if (!fiber && ctxEmpty && !remote && knownLocalEnvId && routeEnvId && sameEnvironment(routeEnvId, knownLocalEnvId)) {
+    return { input: { ...base, remote: false, environmentId: knownLocalEnvId, localContextPending: true }, source: null };
   }
   const host = projectionIdentity(trusted, expectedEnv);
   if (!host || (host.projectId && fiber?.projectId && host.projectId !== fiber.projectId) ||
@@ -428,7 +449,7 @@ export function isSameLocalProject(prev: Record<string, string> | null, prevRemo
   if (!prev || prevRemote || !next.ok || next.remote) return false;
   const pId = prev["projectId"]?.trim() ?? "", nId = next.scope["projectId"]?.trim() ?? "";
   if (!pId || !nId || pId !== nId) return false;
-  return (prev["environmentId"]?.trim() || "local") === (next.scope["environmentId"]?.trim() || "local");
+  return sameEnvironment(prev["environmentId"]?.trim() || "local", next.scope["environmentId"]?.trim() || "local");
 }
 export function createScopeTracker() {
   let lastKey = "", lastPayload: Record<string, string> | null = null, lastRemote = false;
@@ -439,7 +460,7 @@ export function createScopeTracker() {
       const prevKey = lastKey, prevPayload = lastPayload, prevRemote = lastRemote;
       lastKey = eventKey; lastPayload = next.ok ? next.scope : null; lastRemote = next.ok ? next.remote : false;
       if (!next.ok) {
-        const isNonSession = !next.remote && next.reason === "thread_missing" && (!hint || isGlobalNonSessionRoute(hint.routeKey, hint.contextOk));
+        const isNonSession = (!next.remote && next.reason === "local_context_pending") || (!next.remote && next.reason === "thread_missing" && (!hint || isGlobalNonSessionRoute(hint.routeKey, hint.contextOk)));
         if (!isNonSession) { lastValidPayload = null; lastValidRemote = next.remote; }
         return { kind: (isNonSession ? "non_session" : "other_scope") as ScopeTransitionKind, changed: true, prevKey, prevPayload, prevRemote };
       }

@@ -335,7 +335,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     if (path.includes(host) || (mascot && path.includes(mascot)) || (titleSlot && path.includes(titleSlot)) || path.some(isOutsideExempt)) return;
     if (isOutsideExempt(t) || isOutsideExempt(t?.parentElement)) return;
     try { if (t && (host.contains(t) || mascot?.contains(t) || titleSlot?.contains(t))) return; } catch { return; }
-    hide(); opts.onDismiss?.();
+    const menuOpen = shell?.armorySlot.hidden === false || Boolean(host.querySelector?.('[data-armory-menu="true"]'));
+    if (menuOpen) opts.onBubbleAction?.("armory-close", (t as HTMLElement | null) ?? host);
   };
   try {
     outsideTarget?.addEventListener?.("click", onOutsideClick);

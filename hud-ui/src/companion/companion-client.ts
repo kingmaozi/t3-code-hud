@@ -6,7 +6,7 @@ import {
   type CompanionSettings, type CompanionThreadState, type CompanionScopeInput, type CompanionScopeResult, type CompanionRedactionOutcome, type CompanionProbeResult, type CompanionStatus,
 } from "./types";
 import { buildRemoteProjectionPayload, type createRemoteProjectionReader } from "./remote-projection";
-import { applySuperviseWriteResult, clearedChatThreadState, mergeStaleThreadMeta, resolveSession } from "./scope";
+import { applySuperviseWriteResult, clearedChatThreadState, mergeStaleThreadMeta, resolveSession, verifiedLocalEnvId } from "./scope";
 import { narrowChatHistory, type CompanionChatTurn } from "./chat-history";
 import { normalizeRiskAlert, sameRisk, wikiRpcPayload } from "./wiki-panel";
 import { isProtocolV3, narrowExecutionDraft, narrowSessionMeta, narrowStrategyCard, narrowSupervisionOutcome, scopeSignatureOf, stableStringify, type CompanionSessionMeta, type CompanionStrategyCard, type CompanionSupervisionOutcome } from "./protocol-v3";
@@ -56,7 +56,7 @@ export type StrategyApplyInput =
 export interface CompanionClient {
   readonly state: CompanionViewState;
   loadedScope(): LoadedScope | null; scopeNow(): CompanionScopeResult; currentScopeInput(): CompanionScopeInput;
-  callRpc(action: CompanionAction, extra?: Record<string, unknown>, opts?: { scoped?: boolean; op?: string; target?: LoadedScope; liveBase?: boolean; livePatch?: CompanionLivePatch }): Promise<Record<string, unknown>>;
+  callRpc(action: CompanionAction, extra?: Record<string, unknown>, opts?: { scoped?: boolean; op?: string; target?: LoadedScope; liveBase?: boolean; livePatch?: CompanionLivePatch; surviveSameProject?: boolean }): Promise<Record<string, unknown>>;
   ensureRemoteProjection(): Promise<EnsureRemoteProjectionResult>;
   cancelScope(payload: Record<string, string> | null): void; stopScope(payload: Record<string, unknown> | null): void;
   bumpCancelGeneration(): void; briefWriteSeq(): number; bumpEpoch(): void; clearInflight(): void; epoch(): number;
@@ -86,10 +86,9 @@ export function createCompanionViewState(): CompanionViewState {
 
 export function createCompanionClient(ctx: PluginContext, hooks: CompanionClientHooks): CompanionClient {
   const state = createCompanionViewState();
-  let epoch = 0, loadedScope: LoadedScope | null = null, superviseIntentGen = 0, superviseDesired: boolean | null = null;
-  const inflight = new Map<string, Promise<Record<string, unknown>>>();
-  const renderAll = hooks.renderAll ?? (() => { hooks.syncMascot(); hooks.renderPanes(); });
-  const session = () => resolveSession(ctx, hooks.readRemoteProjection);
+  let epoch = 0, loadedScope: LoadedScope | null = null, superviseIntentGen = 0, superviseDesired: boolean | null = null, knownLocalEnvId = "";
+  const inflight = new Map<string, Promise<Record<string, unknown>>>(), renderAll = hooks.renderAll ?? (() => { hooks.syncMascot(); hooks.renderPanes(); });
+  const session = () => { const v = verifiedLocalEnvId(ctx); if (v && (!knownLocalEnvId || v !== "local")) knownLocalEnvId = v; return resolveSession(ctx, hooks.readRemoteProjection, knownLocalEnvId); };
   const currentScopeInput = (): CompanionScopeInput => session().input;
   const scopeNow = (): CompanionScopeResult => buildCompanionScope(currentScopeInput());
   const rawRequest = async (action: CompanionAction, payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -105,14 +104,9 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   const cancelGenOf = (scopeSig: string): number => cancelGenerations.get(scopeSig) ?? 0;
   const bumpCancelGen = (scopeSig: string): void => { cancelGenerations.set(scopeSig, cancelGenOf(scopeSig) + 1); };
   const bumpCancelGeneration = (): void => { const built = scopeNow(); if (built.ok) bumpCancelGen(scopeSignatureOf(built.scope)); };
-  const cancelScope = (payload: Record<string, string> | null): void => {
-    if (!payload) return;
-    bumpCancelGen(scopeSignatureOf(payload)); void rawRequest("companion:cancel", { ...payload }).catch(() => undefined);
-  };
+  const cancelScope = (payload: Record<string, string> | null): void => { if (payload) { bumpCancelGen(scopeSignatureOf(payload)); void rawRequest("companion:cancel", { ...payload }).catch(() => undefined); } };
   let pendingStop: Promise<unknown> | undefined;
-  const stopScope = (payload: Record<string, unknown> | null): void => {
-    if (payload) pendingStop = enqueueWrite(`companion:session|${scopeSignatureOf(payload)}`, () => rawRequest("companion:supervise:stop", { ...payload })).catch(() => undefined);
-  };
+  const stopScope = (payload: Record<string, unknown> | null): void => { if (payload) pendingStop = enqueueWrite(`companion:session|${scopeSignatureOf(payload)}`, () => rawRequest("companion:supervise:stop", { ...payload })).catch(() => undefined); };
   // Session mutations share one FIFO per scope. Reads dedupe by payload signature.
   const writeTails = new Map<string, Promise<void>>();
   const enqueueWrite = (key: string, task: () => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> => {
@@ -195,7 +189,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   const callRpc: CompanionClient["callRpc"] = (action, extra = {}, opts = {}) => {
     const wiki = action === "companion:wiki:get" || action === "companion:wiki:dismissAlert" || action === "companion:wiki:compile" || action === "companion:wiki:boundarySet";
     const scoped = wiki || (opts.scoped ?? !UNSCOPED_ACTIONS.has(action));
-    let payload: Record<string, unknown> = { ...extra };
+    let payload: Record<string, unknown> = { ...extra }, surviveSameProject = false;
     if (scoped || action === "companion:probe") {
       const built = scopeNow();
       if (!built.ok) { hooks.onScopeIncomplete(built.reason); return Promise.reject(codedError("COMPANION_SCOPE_INCOMPLETE", built.reason)); }
@@ -206,18 +200,19 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
         const wikiPayload = wikiRpcPayload(action, built.scope, built.remote, extra), atEpoch = epoch, scopeSig = scopeSignatureOf(built.scope); return action === "companion:wiki:boundarySet" ? enqueueWrite(`${action}|${scopeSig}`, () => { const cur = scopeNow(); return hooks.isDisposed() || epoch !== atEpoch || !cur.ok || cur.remote || scopeSignatureOf(cur.scope) !== scopeSig || cur.remote !== target.remote ? Promise.reject(staleError()) : rawRequest(action, wikiPayload); }) : rawRequest(action, wikiPayload);
       }
       payload = sanitizeCompanionPayload({ ...built.scope, ...extra }, built.remote);
+      surviveSameProject = opts.surviveSameProject === true && !built.remote && (action === "companion:analyze" || action === "companion:rewrite") && extra["automatic"] !== true;
     }
-    return send(action, payload, scoped || action === "companion:probe", { target: opts.target, liveBase: opts.liveBase, livePatch: opts.livePatch });
+    return send(action, payload, scoped || action === "companion:probe", { target: opts.target, liveBase: opts.liveBase, livePatch: opts.livePatch, surviveSameProject });
   };
-  const send = (action: CompanionAction, payload: Record<string, unknown>, scoped: boolean, { rearmGen, liveBase, target, livePatch }: { rearmGen?: number; liveBase?: boolean; target?: LoadedScope; livePatch?: CompanionLivePatch } = {}) => {
+  const send = (action: CompanionAction, payload: Record<string, unknown>, scoped: boolean, { rearmGen, liveBase, target, livePatch, surviveSameProject }: { rearmGen?: number; liveBase?: boolean; target?: LoadedScope; livePatch?: CompanionLivePatch; surviveSameProject?: boolean } = {}) => {
     const atEpoch = epoch, scopeSig = scoped ? scopeSignatureOf(payload) : "global";
     const isSupervise = action === "companion:supervise:start" || action === "companion:supervise:stop";
     // Only explicit toggles change intent. Record them synchronously, before the FIFO.
     if (isSupervise && rearmGen === undefined) { superviseIntentGen++; superviseDesired = action === "companion:supervise:start"; }
     const intent = superviseIntentGen, sessionWrite = isSupervise || action === "companion:session:apply" || action === "companion:grill:apply";
     const isCancellable = scoped && CANCELLABLE_WRITES.has(action), isBriefWrite = BRIEF_WRITE_ACTIONS.has(action);
-    const isChatWrite = action === "companion:chat:clear" || action === "companion:analyze" || action === "companion:rewrite";
-    const trackChatWrite = isChatWrite && (action === "companion:chat:clear" || payload["automatic"] !== true);
+    const survive = surviveSameProject === true && scoped && (action === "companion:analyze" || action === "companion:rewrite") && payload["automatic"] !== true;
+    const isChatWrite = action === "companion:chat:clear" || action === "companion:analyze" || action === "companion:rewrite", trackChatWrite = isChatWrite && (action === "companion:chat:clear" || payload["automatic"] !== true);
     if (action === "companion:cancel") bumpCancelGen(scopeSig);
     if (isBriefWrite) { briefGeneration += 1; briefWriteSeq += 1; }
     if (isChatWrite) { chatGeneration++; if (trackChatWrite) chatWritesInflight++; }
@@ -255,12 +250,13 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
           if (action === "companion:ledger:confirm" || action === "companion:ledger:forget") ledgerGeneration++;
           if (isBriefWrite) briefGeneration++;
           if (trackChatWrite) chatWritesInflight = Math.max(0, chatWritesInflight - 1);
-          if (isChatWrite) chatGeneration++;
         }
+        if (isChatWrite && (atEpoch === epoch || survive)) chatGeneration++;
       }
-      if (hooks.isDisposed() || (scoped && epoch !== atEpoch)) throw staleError();
-      if (scoped) { const cur = scopeNow(); if (!cur.ok || scopeSignatureOf(cur.scope) !== scopeSig) throw staleError(); }
+      const cur = scoped ? scopeNow() : null, scopeMatches = !scoped || Boolean(cur?.ok && scopeSignatureOf(cur.scope) === scopeSig);
+      if (hooks.isDisposed() || (!survive && ((scoped && epoch !== atEpoch) || !scopeMatches))) throw staleError();
       if (isCancellable && cancelGenOf(scopeSig) !== atCancelGen) throw codedError("CANCELLED", "cancelled");
+      if (survive && (epoch !== atEpoch || !scopeMatches)) return result;
       if (action === "companion:ledger:confirm" && typeof result["revision"] === "number") state.ledgerRevision = Math.max(state.ledgerRevision, result["revision"]);
       if ((action === "companion:ledger:confirm" || action === "companion:ledger:forget") && isRecord(result["brief"])) {
         state.brief = narrowProjectBrief(result["brief"]);
@@ -282,13 +278,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     return run;
   };
   const loadSettings = async (): Promise<void> => {
-    try {
-      const version = configVersion;
-      const res = await callRpc("companion:config:get", {}, { scoped: false, op: "config-get" });
-      if (hooks.isDisposed() || version !== configVersion) return;
-      state.settings = narrowSettings(isRecord(res["config"]) ? res["config"] : res);
-      renderAll(); hooks.onSettingsLoaded?.();
-    } catch (e) { if (!hooks.isDisposed()) { hooks.fail(e); renderAll(); } }
+    try { const version = configVersion, res = await callRpc("companion:config:get", {}, { scoped: false, op: "config-get" }); if (hooks.isDisposed() || version !== configVersion) return; state.settings = narrowSettings(isRecord(res["config"]) ? res["config"] : res); renderAll(); hooks.onSettingsLoaded?.(); } catch (e) { if (!hooks.isDisposed()) { hooks.fail(e); renderAll(); } }
   };
   let latestStatusSeq = 0, statusPending: Promise<void> | null = null;
   const refreshStatus = ({ force = false } = {}): Promise<void> => {

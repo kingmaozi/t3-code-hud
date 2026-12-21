@@ -139,7 +139,7 @@ export interface CompanionProbeResult {
 // ---- scope ---------------------------------------------------------------
 
 export interface CompanionScopeInput {
-  readonly threadId?: string;
+  readonly threadId?: string; readonly localContextPending?: boolean;
   readonly remote?: boolean;
   readonly isRemote?: boolean;
   readonly routeEnvId?: string;
@@ -210,7 +210,7 @@ export function buildCompanionScope(input: CompanionScopeInput): CompanionScopeR
     }
     return { ok: true, remote: true, scope: { environmentId, projectId, worktreeId, threadId } };
   }
-  if (!threadId) return { ok: false, remote: false, reason: "thread_missing" };
+  if (!threadId) return { ok: false, remote: false, reason: "thread_missing" }; if (input.localContextPending) return { ok: false, remote: false, reason: "local_context_pending" };
   const scope: Record<string, string> = { threadId };
   const optional: Array<readonly [string, string | undefined]> = [
     ["environmentId", input.environmentId],

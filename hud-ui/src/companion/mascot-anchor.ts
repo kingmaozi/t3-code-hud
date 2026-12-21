@@ -261,7 +261,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   let skin: MascotSkin = opts.initialSkin ?? "muse-3d";
   let state: MascotVisualState = opts.initialState ?? "idle";
   let lively = opts.livelyMotion !== false;
-  let disposed = false;
+  let disposed = false, sawShell = false;
   let rafId = 0, pokeRafId = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -299,7 +299,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   const ensureHybrid = (): void => {
     if (hybrid || hybridFailed) return;
     try {
-      hybrid = createMascotHybrid(doc, { livelyMotion: lively, isVisible: () => skin === "muse-3d" && !host.hidden });
+      hybrid = createMascotHybrid(doc, { livelyMotion: lively, isVisible: () => skin === "muse-3d" && !host.hidden && !button.hidden });
     } catch {
       hybridFailed = true;
     }
@@ -358,19 +358,14 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
 
   const position = (): void => {
     if (disposed) return;
-    const shell = findMainComposerShell(doc);
-    if (!shell || isComposerOccludedByModal(doc)) {
-      host.hidden = true;
-      hybrid?.syncVisibility();
-      return;
+    const shell = findMainComposerShell(doc), rect = shell ? rectOf(shell) : null;
+    if (isComposerOccludedByModal(doc)) { host.hidden = true; hybrid?.syncVisibility(); return; }
+    if (!shell || !rect) {
+      const keepBubble = sawShell && (bubbleHost.childElementCount ?? bubbleHost.children?.length ?? 0) > 0;
+      host.hidden = !keepBubble; button.hidden = keepBubble; microPillEl.hidden = keepBubble || !microPillEl.textContent;
+      hybrid?.syncVisibility(); return;
     }
-    const rect = rectOf(shell);
-    if (!rect) {
-      host.hidden = true;
-      hybrid?.syncVisibility();
-      return;
-    }
-    host.hidden = false;
+    sawShell = true; host.hidden = false; button.hidden = false; microPillEl.hidden = !microPillEl.textContent;
     if (skin === "muse-3d") {
       host.style.left = `${Math.max(0, rect.right - 88)}px`;
       host.style.top = `${Math.max(0, rect.top - 64)}px`;
@@ -467,7 +462,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       // textContent only — pill text is never parsed as HTML.
       microPillEl.textContent = pill.text;
       microPillEl.className = `t3-comp-micro-pill is-${pill.tone}`;
-      microPillEl.hidden = false;
+      microPillEl.hidden = button.hidden;
     },
     refresh(): void {
       if (disposed) return;

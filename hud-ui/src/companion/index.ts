@@ -52,6 +52,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const client: CompanionClient = createCompanionClient(ctx, {
     isDisposed,
     onScopeIncomplete: (reason) => {
+      if (reason === "local_context_pending") return;
       state.scopeHint = reason === "remote_scope_incomplete" || reason === "route_env_mismatch" || reason === "remote_projection_unavailable"
         ? tr("等待远端会话身份同步，我先不发请求。", "Waiting for the remote session identity to sync — no request sent.")
         : tr("当前会话作用域不完整，我先不发请求。", "This thread's scope is incomplete — no request sent.");
@@ -173,7 +174,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     liveTaskRunning = false; cancelRefresh();
     if (move.prevKey) refs.scopeSwitched = true;
     client.bumpEpoch(); client.clearInflight(); controls?.onScopeSwitch();
-    if (move.prevPayload) client.cancelScope(move.prevPayload);
+    if (move.prevPayload && !flow?.hasManualInflight(move.prevPayload)) client.cancelScope(move.prevPayload);
     if (built.ok && !built.remote && refs.autoArmedScopePayload && scopeSignatureOf(refs.autoArmedScopePayload) !== scopeSignatureOf(built.scope)) {
       client.stopScope(refs.autoArmedScopePayload); refs.autoArmedScopePayload = null; scopeFlags.ownedAutoPayload = null;
     }

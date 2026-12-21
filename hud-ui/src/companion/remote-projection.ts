@@ -193,6 +193,7 @@ export interface ProjectionIdentity {
   projectId: string;
   worktreeId: string;
   local: boolean;
+  readonly remoteFlag: boolean;
 }
 export function projectionIdentity(raw: Rec, expectedEnv: string): ProjectionIdentity | null {
   const thread = rec(raw["thread"]);
@@ -208,9 +209,10 @@ export function projectionIdentity(raw: Rec, expectedEnv: string): ProjectionIde
       envs.some(id => !sameEnvironment(environmentId, id)) ||
       projects.some(id => id !== projects[0]) || trees.some(id => id !== trees[0])) return null;
   const flags = sources.flatMap(s => [s["remote"], s["isRemote"]]);
-  const local = !flags.includes(true) && (flags.includes(false) || sources.some(s => s["isLocal"] === true));
+  const remoteFlag = flags.includes(true);
+  const local = !remoteFlag && (flags.includes(false) || sources.some(s => s["isLocal"] === true));
   return { environmentId, projectId: projects[0] || (trees.length ? spaces[0] : "") || "",
-    worktreeId: trees[0] || spaces[0] || "", local };
+    worktreeId: trees[0] || spaces[0] || "", local, remoteFlag };
 }
 
 function fiberItemsOf(state: Rec, proj: Rec): Rec[] {

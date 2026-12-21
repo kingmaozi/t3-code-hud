@@ -180,7 +180,7 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
     ? `<div class="t3-comp-ask-turn is-assistant"><div class="t3-comp-bubble-body t3-comp-chat-body is-formatted">${formatCompanionBodyHtml(vm.body, esc)}</div>${renderOptionCardsHtml(vm.body, esc, vm.busy)}</div>`
     : "";
   const isWelcome = turnList.length === 0 && !historyHtml && !bodyHtml && !vm.loadingText && !vm.errorText && !vm.strategyCandidateHtml;
-  const scrollBody = (isWelcome ? renderQuickChips(vm, helpers) : "") + loading + error + (historyHtml || turns) + bodyHtml + (vm.strategyCandidateHtml ?? "");
+  const scrollBody = (isWelcome ? renderQuickChips(vm, helpers) : "") + (historyHtml || turns) + bodyHtml + loading + error + (vm.strategyCandidateHtml ?? "");
   return renderChatPaneHead(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody + `</div>`;
 }
 

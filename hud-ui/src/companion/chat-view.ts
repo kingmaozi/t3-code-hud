@@ -11,7 +11,7 @@ import {
   type CompanionDecisionKind, type CompanionFinal, type CompanionThreadState,
 } from "./types";
 import type { MascotMicroPill } from "./mascot-anchor";
-import { extractProseOptions, plainDraftText } from "./chat-history";
+import { extractProseOptions, plainDraftText, type CompanionChatTurn } from "./chat-history";
 import { isBotSkillDisabled, QUICK_BOT_ACTIONS } from "./armory-menu";
 
 export function fillBlockLabel(reason: FillBlockReason, tr: (zh: string, en: string) => string): string {
@@ -163,7 +163,7 @@ export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers)
 export function renderChatPaneHead(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   if (vm.activePage === undefined && vm.memoryBookOpen) return "";
   const { tr, esc } = helpers;
-  const clearDisabled = vm.busy ? " disabled" : "";
+  const clearDisabled = vm.busy && !vm.loadingText ? " disabled" : "";
   const label = vm.remoteMode === true
     ? tr("侧边私聊 · 远端只读旁听", "Side-chat · remote read-only")
     : tr("侧边私聊 · 不影响主会话", "Side-chat · won't affect main chat");
@@ -353,6 +353,81 @@ export function clearStewardRuleInput(target: HTMLElement): void {
       target.closest?.(".t3-comp-memory-book, .t3-comp-bubble-dynamic, .t3-comp-bubble")?.querySelector<HTMLInputElement>('[data-steward-rule-input="true"]');
     if (input) input.value = "";
   } catch { /* the editor may have been detached during a refresh */ }
+}
+
+export interface PendingManualOp {
+  readonly opId: number; readonly projectKey: string; readonly originScope: Record<string, string>;
+  readonly userText: string; readonly loadingText: string; readonly createdAtMs: number;
+}
+const UUID_KEY_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export function localProjectKeyOfScope(scope: Record<string, string> | null | undefined): string {
+  if (!scope) return "";
+  const rawEnv = (scope["environmentId"] ?? "").trim() || "local";
+  const envKey = UUID_KEY_RE.test(rawEnv) ? rawEnv.toLowerCase() : rawEnv;
+  const projId = (scope["projectId"] ?? "").trim();
+  if (projId) return `${envKey}|p:${projId}`;
+  const tid = (scope["threadId"] ?? "").trim();
+  return tid ? `${envKey}|t:${tid}` : "";
+}
+export function sameScopePayload(a: Record<string, string> | null | undefined, b: Record<string, string> | null | undefined): boolean {
+  if (!a || !b) return false;
+  const ka = Object.keys(a).sort(), kb = Object.keys(b).sort();
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k] === b[k]);
+}
+export function turnsWithPendingUser(turns: readonly CompanionChatTurn[], pending: Pick<PendingManualOp, "userText" | "createdAtMs"> | null | undefined): readonly CompanionChatTurn[] {
+  const text = (pending?.userText ?? "").trim();
+  if (!text) return turns;
+  const tail = turns[turns.length - 1], prev = turns[turns.length - 2];
+  if (tail?.role === "user" && tail.text.trim() === text) return turns;
+  if (tail?.role === "assistant" && prev?.role === "user" && prev.text.trim() === text) return turns;
+  return [...turns, { role: "user", text, createdAtMs: pending?.createdAtMs }];
+}
+export function createPendingManualStore(scopeNow: () => { readonly ok: boolean; readonly remote: boolean; readonly scope?: Record<string, string>; readonly reason?: string }) {
+  const pending = new Map<string, PendingManualOp>();
+  let lastKey = "";
+  const curKey = (): string => {
+    const b = scopeNow();
+    if (b.ok && !b.remote && b.scope) { lastKey = localProjectKeyOfScope(b.scope); return lastKey; }
+    return !b.ok && !b.remote && (b.reason === "thread_missing" || b.reason === "local_context_pending") ? lastKey : "";
+  };
+  return {
+    start(opId: number, userText: string, loadingText: string): PendingManualOp | null {
+      const b = scopeNow(), key = b.ok && !b.remote && b.scope ? localProjectKeyOfScope(b.scope) : "";
+      if (!key || !b.ok || !b.scope) return null;
+      const op: PendingManualOp = { opId, projectKey: key, originScope: { ...b.scope }, userText: userText.trim(), loadingText, createdAtMs: Date.now() };
+      pending.set(key, op); lastKey = key; return op;
+    },
+    active: (): PendingManualOp | null => { const k = curKey(); return k ? (pending.get(k) ?? null) : null; },
+    isAlive: (op: PendingManualOp): boolean => pending.get(op.projectKey) === op,
+    isViewing: (key: string): boolean => Boolean(key) && curKey() === key,
+    clearLast: (): void => { lastKey = ""; },
+    finish(op: PendingManualOp): boolean { if (pending.get(op.projectKey) !== op) return false; pending.delete(op.projectKey); return true; },
+    hasInflight(prevPayload?: Record<string, string> | null): boolean {
+      if (pending.size === 0) return false;
+      if (!prevPayload) return true;
+      const k = localProjectKeyOfScope(prevPayload);
+      return Boolean(k && pending.has(k));
+    },
+    cancel(op: PendingManualOp | null, cancelOrigin: (scope: Record<string, string>) => void, forceCancel = false): boolean {
+      if (!op) return true;
+      if (pending.get(op.projectKey) === op) pending.delete(op.projectKey);
+      const cur = scopeNow(), same = cur.ok && !cur.remote && Boolean(cur.scope) && sameScopePayload(op.originScope, cur.scope);
+      if (forceCancel || !same) cancelOrigin(op.originScope);
+      return same;
+    },
+  };
+}
+export function manualReplyDraftOf(final: CompanionFinal): string | null {
+  const s = typeof final.suggested_reply === "string" ? final.suggested_reply : null;
+  return (s ? (plainDraftText(s) || null) : null) ?? (final.primary_action?.draft_prompt ? (plainDraftText(final.primary_action.draft_prompt) || null) : null);
+}
+export function offTargetReplyMeta(final: CompanionFinal, tr: (zh: string, en: string) => string): { title: string; tone: BubbleViewModel["tone"]; draftPrompt: string | null; primaryLabel: string; refs: readonly string[] } {
+  const draftPrompt = manualReplyDraftOf(final), ok = final.verdict === "complete";
+  return {
+    title: ok ? tr("技术总监 · 随时汇报", "Director · ask me anything") : tr("技术总监回复", "Director reply"),
+    tone: ok ? "ok" : final.verdict === "waiting_user" ? "ask" : "warn",
+    draftPrompt, primaryLabel: draftPrompt ? draftLabel(draftPrompt) : "", refs: final.refs.slice(0, 4),
+  };
 }
 
 export function modelCapsule(state: CompanionViewState) {

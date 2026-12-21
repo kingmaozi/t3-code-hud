@@ -4897,8 +4897,12 @@ test("Wave2 36px topbar+composer: 对话/记忆/模式胶囊/◫⚙×, 0 badge/0
   const outside = h.document.body.appendChild(h.document.createElement("div"));
   outside.dispatch ? outside.dispatch("click", { target: outside }) : null;
   events.fire("click", { target: outside }); await sleep();
-  eq(bubble(h).innerHTML, "", "outside click closes the floating (non-docked) bubble");
-  openBubble(h); await sleep();
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "outside click must not close the persistent floating workbench");
+  bubbleAction(h, "open-armory"); await sleep();
+  ok(bubble(h).querySelector('[data-armory-command="/scout"]'), "armory menu opened");
+  events.fire("click", { target: outside }); await sleep();
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "outside click with armory menu still keeps workbench open");
+  eq(bubble(h).querySelector('[data-armory-command="/scout"]'), null, "outside click closes only the armory menu");
   syntheticAction(h, "toggle-dock"); await sleep();
   events.fire("click", { target: outside }); await sleep();
   ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "outside click must not close the docked sidechat");
@@ -9459,12 +9463,18 @@ test("CompanionUI: private discussion follows history and keeps custom option + 
 });
 
 for (const via of ["close", "outside", "Escape", "mascot"]) {
-  test("CompanionUI: " + via + " clears the local risk card without acknowledging it", async t => {
+  test("CompanionUI: " + via + (via === "outside" ? " keeps the floating workbench and risk card open" : " clears the local risk card without acknowledging it"), async t => {
     const { h, m } = await phase2Mount(t, (a, p) => a.endsWith("thread:state")
       ? { ...defaultRpc(a, p), riskAlert: phase2Alert } : w7bChatRpc(a, p));
     includes(bubble(h).innerHTML, "discussion-submit");
     if (via === "close") bubbleAction(h, "close");
-    if (via === "outside") h.document.body.dispatch("click", { target: h.document.body });
+    if (via === "outside") {
+      h.document.body.dispatch("click", { target: h.document.body });
+      ok(bubble(h).innerHTML.includes("discussion-submit"), "outside click must not close the persistent floating workbench");
+      eq(rpcCalls(h, "wiki:dismissAlert").length, 0);
+      eq(m.calls.dispatch.length + rpcCalls(h, "analyze").length, 0);
+      return;
+    }
     if (via === "Escape") bubble(h).dispatch("keydown", { target: bubbleInput(h), key: "Escape" });
     if (via === "mascot") openBubble(h);
     eq(bubble(h).innerHTML, "");
@@ -11313,4 +11323,401 @@ test("V61-14 (R4 BLOCK #2): strict global non-session whitelist wipes Project A 
     await flushRpc();
     excludes(bubble(h).innerHTML, "项目A隐私不许滞留L14", "项目A机密架构L14");
   }
+});
+
+// V6.2: fix real T3 0.1.17 thread-switch loss of window / side-chat / in-flight manual requests.
+const v62EnvUuid = "22222222-3333-4444-8555-666666666666";
+const v62Route = (envId, tid) => `t3code://app/#/${envId}/${tid}|||/${envId}/${tid}`;
+const v62HostCtx = (projectId, threadId, envId = v62EnvUuid, okFlag = true) => {
+  return { ok: okFlag, environmentId: envId, projectId, worktreeId: "wt-" + projectId, projectRoot: "/tmp/" + projectId, threadId };
+};
+const v62MountRealFiber = (h, envId, threadId, projectId, extraState = {}) => {
+  let root = h.document.getElementById("root");
+  if (!root) { root = h.document.body.appendChild(h.document.createElement("div")); root.id = "root"; }
+  const st = { environmentId: envId, ...extraState, projection: { thread: { id: threadId, projectId }, messages: [], full: true } };
+  root.__reactContainerV62 = { stateNode: { current: { memoizedState: { memoizedState: st } } } };
+};
+const v62FireRoute = (h, route, tid) => {
+  h.ctx.routeKey = () => route;
+  h.ctx.state.context = null; h.ctx.state.projectRoot = null;
+  h.ctx.state.threadId = tid; h.ctx.currentThreadId = () => tid;
+  for (const fn of h.eventHandlers["project-reset"] || []) fn({});
+  for (const fn of h.eventHandlers.route || []) fn({});
+};
+
+test("V62-01: real T3 0.1.17 Fiber without remote/isLocal flags keeps same-project switch intact and wipes cross-project", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "真实Fiber看板A62" } });
+    if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "真实Fiber侧聊A62" }], total: 1 };
+    return null;
+  });
+  // Establish verified local env UUID from non-remote host context.
+  h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+  switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  syntheticAction(h, "toggle-dock");
+  navPage(h, "arch"); await flushRpc();
+  setBubbleInput(h, "真实Fiber草稿A62");
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root.classList.contains("is-sidechat"), "docked before switch");
+  // Same-project thread-b with real T3 0.1.17 Fiber (no remote/isRemote/isLocal flags) + state.context=null.
+  v62MountRealFiber(h, v62EnvUuid.toUpperCase(), "thread-b", "proj-a");
+  v62FireRoute(h, v62Route(v62EnvUuid, "thread-b"), "thread-b");
+  ok(root.classList.contains("is-sidechat"), "docked must survive flagless same-project Fiber");
+  eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false, "arch page must survive flagless same-project Fiber");
+  includes(bubble(h).innerHTML, "真实Fiber侧聊A62", "真实Fiber看板A62");
+  excludes(bubble(h).innerHTML, "等待远端会话身份同步");
+  eq(bubbleInput(h).value, "真实Fiber草稿A62");
+  // Delayed hub:getContext arrives matching proj-a.
+  switchContext(h, v62HostCtx("proj-a", "thread-b"), "/tmp/proj-a"); await flushRpc();
+  includes(bubble(h).innerHTML, "真实Fiber侧聊A62", "真实Fiber看板A62");
+  eq(bubbleInput(h).value, "真实Fiber草稿A62");
+  // Cross-project flagless Fiber (proj-b) must immediately wipe proj-a!
+  v62MountRealFiber(h, v62EnvUuid, "thread-c", "proj-b");
+  v62FireRoute(h, v62Route(v62EnvUuid, "thread-c"), "thread-c");
+  excludes(bubble(h).innerHTML, "真实Fiber侧聊A62", "真实Fiber看板A62");
+  eq(bubbleInput(h).value, "");
+  // Flagged remote Fiber claiming same UUID must still fail-closed!
+  h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+  switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+  navPage(h, "arch"); await flushRpc();
+  setBubbleInput(h, "远端标志拦截A62");
+  v62MountRealFiber(h, v62EnvUuid, "thread-r", "proj-a", { remote: true });
+  v62FireRoute(h, v62Route(v62EnvUuid, "thread-r"), "thread-r");
+  excludes(bubble(h).innerHTML, "真实Fiber侧聊A62", "真实Fiber看板A62");
+  eq(bubbleInput(h).value, "");
+});
+
+test("V62-02: local_context_pending keeps same-project state when context=null and fiber=null; remote/ok:false/cold-start stay fail-closed", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "过渡帧看板A62" } });
+    if (a === "companion:chat:history") {
+      if (p.threadId === "thread-b" || p.threadId === "thread-a") return { ok: true, turns: [{ id: 1, role: "user", text: "过渡帧侧聊A62" }], total: 1 };
+      return { ok: true, turns: [{ id: 2, role: "user", text: "项目B独立P62" }], total: 1 };
+    }
+    return null;
+  });
+  h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+  switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  navPage(h, "arch"); await flushRpc();
+  setBubbleInput(h, "过渡帧草稿A62");
+  // Drop context to null with NO fiber yet on same known local env UUID.
+  const callsBefore = h.calls.length;
+  v62FireRoute(h, v62Route(v62EnvUuid, "thread-b"), "thread-b");
+  await flushRpc();
+  eq(scopedCallsAfter(h, callsBefore).length, 0, "local_context_pending must emit zero RPCs");
+  includes(bubble(h).innerHTML, "过渡帧侧聊A62", "过渡帧看板A62");
+  excludes(bubble(h).innerHTML, "等待远端会话身份同步", "remote_scope_incomplete");
+  excludes(pane(h).innerHTML, "等待远端会话身份同步");
+  eq(bubbleInput(h).value, "过渡帧草稿A62");
+  // Delayed context confirms same proj-a -> keeps everything!
+  switchContext(h, v62HostCtx("proj-a", "thread-b"), "/tmp/proj-a"); await flushRpc();
+  includes(bubble(h).innerHTML, "过渡帧侧聊A62", "过渡帧看板A62");
+  eq(bubbleInput(h).value, "过渡帧草稿A62");
+  // Another pending transition followed by different project context -> immediate wipe!
+  v62FireRoute(h, v62Route(v62EnvUuid, "thread-x"), "thread-x");
+  includes(bubble(h).innerHTML, "过渡帧侧聊A62");
+  switchContext(h, v62HostCtx("proj-b", "thread-x"), "/tmp/proj-b");
+  excludes(bubble(h).innerHTML, "过渡帧侧聊A62", "过渡帧看板A62");
+  eq(bubbleInput(h).value, "");
+  // Return to proj-a, then test context.ok === false -> fail-closed wipe!
+  h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+  switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+  setBubbleInput(h, "错误上下文必清A62");
+  v62MountRealFiber(h, v62EnvUuid, "thread-err", "proj-a");
+  h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-err");
+  switchContext(h, { ok: false, environmentId: v62EnvUuid, projectId: "proj-a", threadId: "thread-err" }, null);
+  excludes(bubble(h).innerHTML, "过渡帧侧聊A62");
+  eq(bubbleInput(h).value, "");
+  // Return to proj-a, then mismatched remote env UUID -> fail-closed wipe!
+  h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+  switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+  setBubbleInput(h, "远端UUID必清A62");
+  const remoteEnv = "99999999-8888-4777-8666-555555555555";
+  v62FireRoute(h, v62Route(remoteEnv, "thread-r"), "thread-r");
+  excludes(bubble(h).innerHTML, "过渡帧侧聊A62");
+  eq(bubbleInput(h).value, "");
+  // Cold start without knownLocalEnvId stays fail-closed.
+  const hc = createHarness();
+  hc.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-cold");
+  hc.ctx.state.context = null; hc.ctx.state.threadId = "thread-cold"; hc.ctx.currentThreadId = () => "thread-cold";
+  v62MountRealFiber(hc, v62EnvUuid, "thread-cold", "proj-a");
+  await mountPlugin(hc);
+  eq(scopedCallsAfter(hc, 0).length, 0);
+  includes(pane(hc).innerHTML, "等待远端会话身份同步");
+});
+
+test("V62-03: in-flight manual side-chat shows optimistic question above loading, survives same-project switch & /settings without cancel, cancels originScope on cancel/clear", async t => {
+  // Part A: survive same-project switch + /settings, optimistic user turn above loading, reply fills in.
+  {
+    const gate = deferred();
+    const { h } = await phase2Mount(t, (a, p) => {
+      if (a === "companion:analyze") return gate.promise;
+      if (a === "companion:chat:history") return { ok: true, turns: [], total: 0 };
+      return null;
+    });
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    const cancelsBefore = rpcCalls(h, "cancel").length;
+    const starter = bubble(h).querySelector('[data-bubble-action="starter-progress"]');
+    ok(starter, "starter-progress button missing");
+    bubble(h).dispatch("click", { target: starter }); await flushRpc();
+    const html1 = bubble(h).innerHTML;
+    includes(html1, "团队现在忙到哪一步了？有没有跑偏", "t3-comp-bubble-loading", "bubble-cancel");
+    ok(html1.indexOf("团队现在忙到哪一步了？有没有跑偏") < html1.indexOf("t3-comp-bubble-loading"), "optimistic question must appear above loading spinner");
+    // Switch to same-project thread-b (with context=null then delayed context).
+    v62MountRealFiber(h, v62EnvUuid, "thread-b", "proj-a");
+    v62FireRoute(h, v62Route(v62EnvUuid, "thread-b"), "thread-b");
+    switchContext(h, v62HostCtx("proj-a", "thread-b"), "/tmp/proj-a"); await flushRpc();
+    eq(rpcCalls(h, "cancel").length, cancelsBefore, "same-project switch must NOT send companion:cancel for manual chat");
+    includes(bubble(h).innerHTML, "团队现在忙到哪一步了？有没有跑偏", "t3-comp-bubble-loading", "bubble-cancel");
+    // Visit /settings and return before reply completes.
+    h.ctx.routeKey = () => "file:///app/index.html#/settings|||/settings";
+    switchContext(h, { threadId: null, environmentId: "local", ok: true }, null); await flushRpc();
+    eq(rpcCalls(h, "cancel").length, cancelsBefore, "/settings must NOT send companion:cancel for manual chat");
+    includes(bubble(h).innerHTML, "团队现在忙到哪一步了？有没有跑偏", "t3-comp-bubble-loading");
+    // Resolve while on /settings -> reply fills right into left side-chat!
+    gate.resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "跨会话续接回复V62OK", refs: [] } });
+    await flushRpc();
+    includes(bubble(h).innerHTML, "团队现在忙到哪一步了？有没有跑偏", "跨会话续接回复V62OK");
+    excludes(bubble(h).innerHTML, "t3-comp-bubble-loading", "bubble-cancel");
+  }
+  // Part B: clicking bubble-cancel after switching to thread-b sends companion:cancel with originScope (thread-a).
+  {
+    const gate = deferred();
+    const { h } = await phase2Mount(t, a => a === "companion:analyze" ? gate.promise : null);
+    t.after(() => gate.resolve({}));
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    submitBubble(h, setBubbleInput(h, "跨线程取消我62")); await flushRpc();
+    v62MountRealFiber(h, v62EnvUuid, "thread-b", "proj-a");
+    v62FireRoute(h, v62Route(v62EnvUuid, "thread-b"), "thread-b");
+    switchContext(h, v62HostCtx("proj-a", "thread-b"), "/tmp/proj-a"); await flushRpc();
+    const cancelsBefore = rpcCalls(h, "cancel").length;
+    bubbleAction(h, "bubble-cancel"); await flushRpc();
+    const cancels = rpcCalls(h, "cancel").slice(cancelsBefore);
+    eq(cancels.length, 1, "bubble-cancel must send exactly one cancel");
+    eq(cancels[0].threadId, "thread-a", "cancel must target originScope thread-a");
+    excludes(bubble(h).innerHTML, "跨线程取消我62", "t3-comp-bubble-loading");
+  }
+  // Part C: clicking chat-clear after switching to thread-b sends companion:cancel with originScope (thread-a).
+  {
+    const gate = deferred();
+    const { h } = await phase2Mount(t, a => a === "companion:analyze" ? gate.promise : null);
+    t.after(() => gate.resolve({}));
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    submitBubble(h, setBubbleInput(h, "清屏取消我62")); await flushRpc();
+    v62MountRealFiber(h, v62EnvUuid, "thread-b", "proj-a");
+    v62FireRoute(h, v62Route(v62EnvUuid, "thread-b"), "thread-b");
+    switchContext(h, v62HostCtx("proj-a", "thread-b"), "/tmp/proj-a"); await flushRpc();
+    const cancelsBefore = rpcCalls(h, "cancel").length;
+    bubbleAction(h, "chat-clear"); await flushRpc();
+    const cancels = rpcCalls(h, "cancel").slice(cancelsBefore);
+    ok(cancels.some(c => c.threadId === "thread-a"), "chat-clear must cancel originScope thread-a");
+    excludes(bubble(h).innerHTML, "清屏取消我62", "t3-comp-bubble-loading");
+  }
+});
+
+test("V62-04: in-flight manual chat isolates Project B without cancel; returning to A restores loading or loads SQLite history", async t => {
+  // Case A: return to Project A while still in-flight -> restores question + loading, then fills reply.
+  {
+    const gate = deferred();
+    const { h } = await phase2Mount(t, (a, p) => {
+      if (a === "companion:analyze") return gate.promise;
+      if (a === "companion:chat:history") {
+        if (p.projectId === "proj-b") return { ok: true, turns: [{ id: 10, role: "user", text: "项目B独立记录62" }], total: 1 };
+        return { ok: true, turns: [], total: 0 };
+      }
+      return null;
+    });
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    submitBubble(h, setBubbleInput(h, "项目A在途提问62")); await flushRpc();
+    includes(bubble(h).innerHTML, "项目A在途提问62", "t3-comp-bubble-loading");
+    const cancelsBefore = rpcCalls(h, "cancel").length;
+    // Switch to Project B -> immediate wipe, ZERO cancel!
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-b");
+    switchContext(h, v62HostCtx("proj-b", "thread-b"), "/tmp/proj-b"); await flushRpc();
+    eq(rpcCalls(h, "cancel").length, cancelsBefore, "switching to Project B must NOT cancel Project A manual chat");
+    excludes(bubble(h).innerHTML, "项目A在途提问62", "t3-comp-bubble-loading", "bubble-cancel");
+    includes(bubble(h).innerHTML, "项目B独立记录62");
+    // Switch back to Project A while still running -> question + loading restored!
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    includes(bubble(h).innerHTML, "项目A在途提问62", "t3-comp-bubble-loading", "bubble-cancel");
+    gate.resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "切回项目A后回填62", refs: [] } });
+    await flushRpc();
+    includes(bubble(h).innerHTML, "项目A在途提问62", "切回项目A后回填62");
+    excludes(bubble(h).innerHTML, "t3-comp-bubble-loading");
+  }
+  // Case B: Project A finishes while viewing Project B -> B untouched, returning to A loads SQLite history.
+  {
+    const gate = deferred();
+    let savedToA = false;
+    const { h } = await phase2Mount(t, (a, p) => {
+      if (a === "companion:analyze") return gate.promise;
+      if (a === "companion:chat:history") {
+        if (p.projectId === "proj-b") return { ok: true, turns: [{ id: 10, role: "user", text: "项目B纯净62" }], total: 1 };
+        return { ok: true, turns: savedToA ? [{ id: 21, role: "user", text: "项目A已落盘问62" }, { id: 22, role: "assistant", text: "项目A已落盘答62" }] : [], total: savedToA ? 2 : 0 };
+      }
+      return null;
+    });
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    submitBubble(h, setBubbleInput(h, "项目A后台完成62")); await flushRpc();
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-b");
+    switchContext(h, v62HostCtx("proj-b", "thread-b"), "/tmp/proj-b"); await flushRpc();
+    savedToA = true;
+    gate.resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "绝对不能漏到B62", refs: [] } });
+    await flushRpc();
+    includes(bubble(h).innerHTML, "项目B纯净62");
+    excludes(bubble(h).innerHTML, "项目A后台完成62", "绝对不能漏到B62");
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    includes(bubble(h).innerHTML, "项目A已落盘问62", "项目A已落盘答62");
+    excludes(bubble(h).innerHTML, "t3-comp-bubble-loading");
+  }
+});
+
+test("V62-05: mascot-anchor keeps open bubble host visible when composer shell disappears on /settings while hiding mascot button & pill", async t => {
+  const h = await mounted();
+  const m = h.mountComposer();
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const mascotBtn = host.querySelector(".t3-comp-mascot-btn");
+  const pill = host.querySelector(".t3-comp-micro-pill");
+  const fireVisible = async () => { for (const fn of h.eventHandlers.visible || []) fn({}); await sleep(20); };
+  await fireVisible();
+  eq(host.hidden, false);
+  eq(mascotBtn.hidden, false);
+  // Open floating bubble, then remove composer shell (like /settings or 1-frame React remount).
+  openBubble(h); await flushRpc();
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "bubble opened");
+  m.shell.remove();
+  await fireVisible();
+  eq(host.hidden, false, "host must stay visible when bubble is open without composer shell");
+  eq(mascotBtn.hidden, true, "mascot button must hide without composer shell");
+  eq(pill.hidden, true, "micro pill must hide without composer shell");
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "bubble markup remains intact on /settings");
+  // Modal occlusion must still hide the entire host even when bubble is open.
+  const dlg = h.document.body.appendChild(h.document.createElement("div"));
+  dlg.setAttribute("role", "dialog");
+  dlg._rect = { width: 400, height: 300, top: 10, right: 500, bottom: 310, left: 100, x: 100, y: 10 };
+  await fireVisible();
+  eq(host.hidden, true, "modal occlusion still hides host");
+  dlg.remove();
+  // Return to a chat route with a composer shell -> mascot button restores.
+  h.mountComposer();
+  await fireVisible();
+  eq(host.hidden, false);
+  eq(mascotBtn.hidden, false, "mascot button restores when composer shell returns");
+  // Closing the bubble and removing shell hides the host again.
+  bubbleAction(h, "close"); await flushRpc();
+  for (const el of h.document.querySelectorAll('[data-slot="composer-shell"]')) el.remove();
+  await fireVisible();
+  eq(host.hidden, true, "closed bubble with no composer shell hides host");
+  h.instance.dispose();
+});
+
+test("V62-06 (R2 BLOCK #1): same-thread loading chat-clear emits companion:cancel and blocks late writeback", async t => {
+  const gate = deferred();
+  const { h } = await phase2Mount(t, a => a === "companion:analyze" ? gate.promise : null);
+  h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+  switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  submitBubble(h, setBubbleInput(h, "同线程清屏取消62")); await flushRpc();
+  includes(bubble(h).innerHTML, "同线程清屏取消62", "t3-comp-bubble-loading");
+  const cancelsBefore = rpcCalls(h, "cancel").length;
+  bubbleAction(h, "chat-clear"); await flushRpc();
+  const cancels = rpcCalls(h, "cancel").slice(cancelsBefore);
+  ok(cancels.length >= 1, "same-thread chat-clear must emit companion:cancel");
+  eq(cancels[0].threadId, "thread-a");
+  ok(rpcCalls(h, "chat:clear").length >= 1, "chat:clear must still run");
+  gate.resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "清屏后死灰复燃回复62", refs: [] } });
+  await flushRpc();
+  excludes(bubble(h).innerHTML, "清屏后死灰复燃回复62", "同线程清屏取消62", "t3-comp-bubble-loading");
+});
+
+test("V62-07 (R2 BLOCK #2): settled cancelled p1 never clears manualBusy/loadingText of subsequent p2 or advisor", async t => {
+  // Part A: p1 cancelled -> p2 started -> p1 settles -> p2 keeps loading/optimistic bubble intact.
+  {
+    let n = 0;
+    const g1 = deferred(), g2 = deferred();
+    const { h } = await phase2Mount(t, a => a === "companion:analyze" ? (++n === 1 ? g1.promise : g2.promise) : null);
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    submitBubble(h, setBubbleInput(h, "旧请求P1")); await flushRpc();
+    bubbleAction(h, "bubble-cancel"); await flushRpc();
+    submitBubble(h, setBubbleInput(h, "新请求P2")); await flushRpc();
+    includes(bubble(h).innerHTML, "新请求P2", "t3-comp-bubble-loading", "bubble-cancel");
+    g1.resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "迟到P1回复", refs: [] } });
+    await flushRpc();
+    includes(bubble(h).innerHTML, "新请求P2", "t3-comp-bubble-loading", "bubble-cancel");
+    excludes(bubble(h).innerHTML, "迟到P1回复");
+    g2.resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "正常P2回复", refs: [] } });
+    await flushRpc();
+    includes(bubble(h).innerHTML, "新请求P2", "正常P2回复");
+    excludes(bubble(h).innerHTML, "t3-comp-bubble-loading");
+  }
+  // Part B: p1 cancelled -> runAdvisor started -> p1 settles -> advisor keeps loadingText/busy intact.
+  {
+    const g1 = deferred(), advGate = deferred();
+    const { h } = await phase2Mount(t, a => {
+      if (a === "companion:analyze") return g1.promise;
+      if (a === "companion:advisor:run") return advGate.promise;
+      return null;
+    });
+    h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+    switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    submitBubble(h, setBubbleInput(h, "旧侧聊P1")); await flushRpc();
+    bubbleAction(h, "bubble-cancel"); await flushRpc();
+    syntheticAction(h, "quick-advisor"); await flushRpc();
+    includes(bubble(h).innerHTML, "t3-comp-bubble-loading", "外援", "bubble-cancel");
+    g1.resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "迟到侧聊P1", refs: [] } });
+    await flushRpc();
+    includes(bubble(h).innerHTML, "t3-comp-bubble-loading", "外援", "bubble-cancel");
+    excludes(bubble(h).innerHTML, "迟到侧聊P1");
+    advGate.resolve({ ok: true, advice: { summary: "外援建议成功62", driftDetected: false, memoryHygieneNeeded: false, nextSuggestion: "继续推进62", draftPrompt: null } });
+    await flushRpc();
+    includes(bubble(h).innerHTML, "继续推进62");
+    excludes(bubble(h).innerHTML, "t3-comp-bubble-loading");
+  }
+});
+
+test("V62-08 (R2 BLOCK #3): surviveSameProject reply increments chatGeneration so stale concurrent chat:history cannot erase it", async t => {
+  const analyzeGate = deferred(), staleHistGate = deferred();
+  let holdNextHist = false;
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:analyze") return analyzeGate.promise;
+    if (a === "companion:chat:history") {
+      if (p.threadId === "thread-b" && holdNextHist) { holdNextHist = false; return staleHistGate.promise; }
+      return { ok: true, turns: [{ id: 1, role: "user", text: "历史问62" }, { id: 2, role: "assistant", text: "历史答62" }], total: 2 };
+    }
+    return null;
+  });
+  h.ctx.routeKey = () => v62Route(v62EnvUuid, "thread-a");
+  switchContext(h, v62HostCtx("proj-a", "thread-a"), "/tmp/proj-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  submitBubble(h, setBubbleInput(h, "跨线程先回填62")); await flushRpc();
+  // Switch to same-project thread-b with a delayed chat:history response.
+  holdNextHist = true;
+  v62MountRealFiber(h, v62EnvUuid, "thread-b", "proj-a");
+  v62FireRoute(h, v62Route(v62EnvUuid, "thread-b"), "thread-b");
+  switchContext(h, v62HostCtx("proj-a", "thread-b"), "/tmp/proj-a"); await flushRpc();
+  // Analyze from thread-a finishes FIRST, filling the reply into state.chatTurns.
+  analyzeGate.resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "绝不能被旧历史擦除的新回复62", refs: [] } });
+  await flushRpc();
+  includes(bubble(h).innerHTML, "跨线程先回填62", "绝不能被旧历史擦除的新回复62");
+  // Stale concurrent chat:history from thread-b resolves AFTERWARD -> must NOT erase the reply!
+  staleHistGate.resolve({ ok: true, turns: [{ id: 1, role: "user", text: "历史问62" }, { id: 2, role: "assistant", text: "历史答62" }], total: 2 });
+  await flushRpc();
+  includes(bubble(h).innerHTML, "跨线程先回填62", "绝不能被旧历史擦除的新回复62");
 });
