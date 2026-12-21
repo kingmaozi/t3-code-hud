@@ -34,6 +34,7 @@ struct BridgeEndpoint {
     pid: u32,
     watch_pid: u32,
     url: String,
+    http_socket_path: Option<PathBuf>,
     token: String,
 }
 
@@ -158,7 +159,7 @@ impl<T: HttpTransport> DaemonUpdaterRuntime<T> {
         if bridge.watch_pid != pid
             || bridge.pid == 0
             || bridge.pid == pid
-            || !is_valid_loopback_endpoint(&bridge.url, &bridge.token)
+            || !bridge_endpoint_valid(&bridge)
         {
             return Err(hud_unavailable("bridge endpoint failed validation"));
         }
@@ -179,15 +180,26 @@ impl<T: HttpTransport> DaemonUpdaterRuntime<T> {
 
     fn fallback_daemon_bridge(&self, watch_pid: u32) -> Option<BridgeEndpoint> {
         let meta = self.meta.read().ok()?;
-        if !is_valid_loopback_endpoint(&meta.http_url, &meta.token) {
+        let candidate = if is_valid_loopback_endpoint(&meta.http_url, &meta.token) {
+            BridgeEndpoint {
+                pid: meta.pid,
+                watch_pid,
+                url: meta.http_url.clone(),
+                http_socket_path: None,
+                token: meta.token.clone(),
+            }
+        } else if meta.http_url.is_empty() {
+            BridgeEndpoint {
+                pid: meta.pid,
+                watch_pid,
+                url: String::new(),
+                http_socket_path: meta.http_socket_path.clone(),
+                token: meta.token.clone(),
+            }
+        } else {
             return None;
-        }
-        Some(BridgeEndpoint {
-            pid: meta.pid,
-            watch_pid,
-            url: meta.http_url.clone(),
-            token: meta.token.clone(),
-        })
+        };
+        bridge_endpoint_valid(&candidate).then_some(candidate)
     }
 
     /// Assembles `<plugin_dir>/renderer-ui.js` from `renderer-base.js`,
@@ -330,9 +342,11 @@ impl<T: HttpTransport> DaemonUpdaterRuntime<T> {
 
 impl<T: HttpTransport> UpdaterRuntime for DaemonUpdaterRuntime<T> {
     fn bridge(&self) -> Option<BridgeInfo> {
-        self.read_live_endpoints().ok().map(|rt| BridgeInfo {
-            url: rt.bridge.url,
-            token: rt.bridge.token,
+        self.read_live_endpoints().ok().and_then(|rt| {
+            (!rt.bridge.url.is_empty()).then_some(BridgeInfo {
+                url: rt.bridge.url,
+                token: rt.bridge.token,
+            })
         })
     }
 
@@ -346,13 +360,19 @@ impl<T: HttpTransport> UpdaterRuntime for DaemonUpdaterRuntime<T> {
 
         // Send `originOnly: true` so `hub-bridge.cjs` confirms bridge health without
         // sending SIGTERM to this in-flight Rust daemon before the update finishes.
-        let _ = self.send_json(
-            &rt.bridge.url,
-            "/reload",
-            HttpMethod::Post,
-            &rt.bridge.token,
-            Some(json!({ "originOnly": true })),
-        )?;
+        if !rt.bridge.url.is_empty() {
+            let _ = self.send_json(
+                &rt.bridge.url,
+                "/reload",
+                HttpMethod::Post,
+                &rt.bridge.token,
+                Some(json!({ "originOnly": true })),
+            )?;
+        } else if let Some(ref sock) = rt.bridge.http_socket_path {
+            reload_via_unix_socket(sock, &rt.bridge.token)?;
+        } else {
+            return Err(hud_unavailable("bridge endpoint failed validation"));
+        }
 
         // Hot updates replace JS and assets only. A full backend reload would
         // SIGTERM this rust-host mid-apply or mid-recovery, before journal cleanup.
@@ -451,14 +471,102 @@ fn read_matching_bridge(run_guard: &SafePathGuard, pid: u32) -> Option<BridgeEnd
             .unwrap_or("")
             .trim()
             .to_owned();
+        let http_socket_path = val
+            .get("httpSocketPath")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         return Some(BridgeEndpoint {
             pid: bpid,
             watch_pid,
             url,
+            http_socket_path,
             token,
         });
     }
     None
+}
+
+fn bridge_endpoint_valid(b: &BridgeEndpoint) -> bool {
+    if is_valid_loopback_endpoint(&b.url, &b.token) {
+        return true;
+    }
+    b.url.is_empty()
+        && !b.token.is_empty()
+        && b.http_socket_path
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty())
+}
+
+#[cfg(unix)]
+fn reload_via_unix_socket(sock: &Path, token: &str) -> T3Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    const RELOAD_BODY: &[u8] = br#"{"originOnly":true}"#;
+
+    if sock.as_os_str().is_empty()
+        || token.is_empty()
+        || token.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+    {
+        return Err(hud_unavailable("bridge UDS endpoint failed validation"));
+    }
+
+    let mut stream = UnixStream::connect(sock)
+        .map_err(|_| hud_unavailable("HUD runtime HTTP request failed"))?;
+    stream
+        .set_read_timeout(Some(RUNTIME_HTTP_TIMEOUT))
+        .map_err(|_| hud_unavailable("HUD runtime HTTP request failed"))?;
+    stream
+        .set_write_timeout(Some(RUNTIME_HTTP_TIMEOUT))
+        .map_err(|_| hud_unavailable("HUD runtime HTTP request failed"))?;
+
+    let head = format!(
+        "POST /reload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-T3-Hud-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        RELOAD_BODY.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(RELOAD_BODY))
+        .and_then(|()| stream.flush())
+        .map_err(|_| hud_unavailable("HUD runtime HTTP request failed"))?;
+
+    let read_cap = u64::try_from(MAX_RUNTIME_HTTP_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut raw_resp = Vec::new();
+    stream
+        .take(read_cap)
+        .read_to_end(&mut raw_resp)
+        .map_err(|_| hud_unavailable("HUD runtime HTTP request failed"))?;
+    if raw_resp.len() > MAX_RUNTIME_HTTP_BYTES {
+        return Err(hud_unavailable(
+            "HUD runtime HTTP response exceeded size limit",
+        ));
+    }
+
+    let resp = t3_control::parse_curl_include_response(&raw_resp, MAX_RUNTIME_HTTP_BYTES)
+        .map_err(|_| hud_unavailable("HUD runtime HTTP response is malformed"))?;
+    if !resp.is_success() {
+        return Err(hud_unavailable(
+            "HUD runtime HTTP endpoint returned non-2xx",
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(&resp.body)
+        .map_err(|_| hud_unavailable("HUD runtime HTTP response is not valid JSON"))?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(hud_unavailable(
+            "HUD runtime HTTP response reported ok=false",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn reload_via_unix_socket(_sock: &Path, _token: &str) -> T3Result<()> {
+    Err(hud_unavailable(
+        "HUD runtime UDS HTTP transport is unsupported on this platform",
+    ))
 }
 
 fn is_hex_64(s: &str) -> bool {
@@ -583,6 +691,7 @@ mod tests {
             socket_path: dir.0.join("hubd.sock"),
             http_url: "http://127.0.0.1:41009".to_owned(),
             token: "c".repeat(64),
+            http_socket_path: None,
         }));
         let rt = DaemonUpdaterRuntime::with_transport(
             plugin_dir,
@@ -647,6 +756,7 @@ mod tests {
             socket_path: dir.0.join("hubd.sock"),
             http_url: "http://127.0.0.1:41009".to_owned(),
             token: "c".repeat(64),
+            http_socket_path: None,
         }));
         let rt = DaemonUpdaterRuntime::with_transport(
             plugin_dir,
@@ -702,6 +812,7 @@ mod tests {
             socket_path: dir.0.join("hubd.sock"),
             http_url: String::new(),
             token: String::new(),
+            http_socket_path: None,
         }));
         let rt = DaemonUpdaterRuntime::with_transport(
             dir.0.join("hud-plugin"),
@@ -712,6 +823,410 @@ mod tests {
         );
         assert!(rt.bridge().is_none());
         assert!(rt.ready().is_err());
+        Ok(())
+    }
+
+    struct ShortTempDir(PathBuf);
+
+    impl ShortTempDir {
+        fn new(tag: &str) -> T3Result<Self> {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            // Keep path short for macOS 104-byte Unix socket sun_path limit.
+            let dir = PathBuf::from("/tmp").join(format!("t3r-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir)?;
+            Ok(Self(fs::canonicalize(&dir)?))
+        }
+    }
+
+    impl Drop for ShortTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fallback_daemon_bridge_supports_uds_tcp_and_rejects_incomplete_meta() -> T3Result<()> {
+        let dir = ShortTempDir::new("fb")?;
+        let uds_sock = dir.0.join("http.sock");
+        let tok = "c".repeat(64);
+
+        let make_rt = |http_url: &str, token: &str, http_socket_path: Option<PathBuf>| {
+            let meta = Arc::new(RwLock::new(DaemonRuntimeMeta {
+                pid: 9999,
+                started_at: Instant::now(),
+                version: "0.1.0".to_owned(),
+                socket_path: dir.0.join("hubd.sock"),
+                http_url: http_url.to_owned(),
+                token: token.to_owned(),
+                http_socket_path,
+            }));
+            DaemonUpdaterRuntime::with_transport(
+                dir.0.join("hud-plugin"),
+                Some(4242),
+                meta,
+                MockHttpTransport::new(),
+                Arc::new(|_| true),
+            )
+        };
+
+        // 1. Pure UDS fallback: empty http_url + Some(socket) + non-empty token -> Some UDS endpoint.
+        let rt_uds = make_rt("", &tok, Some(uds_sock.clone()));
+        let ep_uds = rt_uds
+            .fallback_daemon_bridge(4242)
+            .ok_or_else(|| T3Error::Protocol("expected UDS fallback bridge".to_owned()))?;
+        assert_eq!(ep_uds.pid, 9999);
+        assert_eq!(ep_uds.watch_pid, 4242);
+        assert_eq!(ep_uds.url, "");
+        assert_eq!(ep_uds.http_socket_path.as_deref(), Some(uds_sock.as_path()));
+        assert_eq!(ep_uds.token, tok);
+
+        // 2. Valid loopback TCP fallback preserves original behavior.
+        let rt_tcp = make_rt("http://127.0.0.1:41009", &tok, None);
+        let ep_tcp = rt_tcp
+            .fallback_daemon_bridge(4242)
+            .ok_or_else(|| T3Error::Protocol("expected TCP fallback bridge".to_owned()))?;
+        assert_eq!(ep_tcp.pid, 9999);
+        assert_eq!(ep_tcp.watch_pid, 4242);
+        assert_eq!(ep_tcp.url, "http://127.0.0.1:41009");
+        assert!(ep_tcp.http_socket_path.is_none());
+        assert_eq!(ep_tcp.token, tok);
+
+        // 3. Empty token / missing socket path / empty socket path / invalid non-empty URL -> None.
+        assert!(
+            make_rt("", "", Some(uds_sock.clone()))
+                .fallback_daemon_bridge(4242)
+                .is_none()
+        );
+        assert!(
+            make_rt("", &tok, None)
+                .fallback_daemon_bridge(4242)
+                .is_none()
+        );
+        assert!(
+            make_rt("", &tok, Some(PathBuf::new()))
+                .fallback_daemon_bridge(4242)
+                .is_none()
+        );
+        assert!(
+            make_rt("http://example.com:80", &tok, Some(uds_sock))
+                .fallback_daemon_bridge(4242)
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_matching_bridge_parses_optional_http_socket_path() -> T3Result<()> {
+        let dir = ShortTempDir::new("rmb")?;
+        let run_dir = dir.0.join("run");
+        fs::create_dir_all(&run_dir)?;
+        let sock_path = run_dir.join("http.sock");
+        let tok = "d".repeat(64);
+
+        fs::write(
+            run_dir.join("hub-bridge-4242.json"),
+            serde_json::to_string(&json!({
+                "pid": 4243,
+                "watchPid": 4242,
+                "url": "",
+                "httpSocketPath": sock_path.to_string_lossy(),
+                "token": tok,
+            }))
+            .map_err(|e| T3Error::Protocol(e.to_string()))?,
+        )?;
+        let guard = SafePathGuard::open_existing_dir_no_follow(&run_dir)?;
+        let parsed = read_matching_bridge(&guard, 4242)
+            .ok_or_else(|| T3Error::Protocol("expected matching bridge".to_owned()))?;
+        assert_eq!(parsed.url, "");
+        assert_eq!(
+            parsed.http_socket_path.as_deref(),
+            Some(sock_path.as_path())
+        );
+        assert_eq!(parsed.token, tok);
+        assert!(bridge_endpoint_valid(&parsed));
+
+        // Hybrid invalid non-empty URL + UDS socket must fail validation.
+        let mut hybrid = parsed;
+        hybrid.url = "http://evil.example:80".to_owned();
+        assert!(!bridge_endpoint_valid(&hybrid));
+
+        // Null or non-string httpSocketPath degrades cleanly to None without error.
+        for bad in [Value::Null, json!(12345)] {
+            fs::write(
+                run_dir.join("hub-bridge-4242.json"),
+                serde_json::to_string(&json!({
+                    "pid": 4243,
+                    "watchPid": 4242,
+                    "url": "http://127.0.0.1:41002",
+                    "httpSocketPath": bad,
+                    "token": tok,
+                }))
+                .map_err(|e| T3Error::Protocol(e.to_string()))?,
+            )?;
+            let parsed_fallback = read_matching_bridge(&guard, 4242).ok_or_else(|| {
+                T3Error::Protocol("expected bridge with non-string socket".to_owned())
+            })?;
+            assert!(parsed_fallback.http_socket_path.is_none());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_via_unix_socket_posts_origin_only_and_validates_response() -> T3Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        fn spawn_one_shot_reload_server(
+            sock_path: &Path,
+            expected_token: String,
+            status_line: &'static str,
+            resp_body: &'static str,
+        ) -> T3Result<std::thread::JoinHandle<T3Result<()>>> {
+            let listener = UnixListener::bind(sock_path)?;
+            Ok(std::thread::spawn(move || -> T3Result<()> {
+                let (mut stream, _) = listener.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut reader = BufReader::new(stream.try_clone()?);
+                let mut raw_head = String::new();
+                let mut content_len: usize = 0;
+                let mut saw_token = false;
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line)?;
+                    if n == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("Content-Length") {
+                            content_len = v
+                                .trim()
+                                .parse()
+                                .map_err(|_| T3Error::Protocol("bad content-length".to_owned()))?;
+                        } else if k.trim().eq_ignore_ascii_case("X-T3-Hud-Token") {
+                            assert_eq!(v.trim(), expected_token);
+                            saw_token = true;
+                        }
+                    }
+                    raw_head.push_str(&line);
+                }
+                assert!(
+                    raw_head.starts_with("POST /reload HTTP/1.1\r\n"),
+                    "unexpected request line: {raw_head}"
+                );
+                assert!(saw_token, "missing X-T3-Hud-Token header");
+                let mut body = vec![0_u8; content_len];
+                reader.read_exact(&mut body)?;
+                assert_eq!(body, br#"{"originOnly":true}"#);
+
+                write!(
+                    stream,
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                )?;
+                stream.flush()?;
+                Ok(())
+            }))
+        }
+
+        let dir = ShortTempDir::new("uds-rel")?;
+        let token = "e".repeat(64);
+
+        // 1. 200 OK + {"ok":true} -> Ok(())
+        let sock_ok = dir.0.join("ok.sock");
+        let srv_ok = spawn_one_shot_reload_server(
+            &sock_ok,
+            token.clone(),
+            "HTTP/1.1 200 OK",
+            r#"{"ok":true}"#,
+        )?;
+        reload_via_unix_socket(&sock_ok, &token)?;
+        srv_ok
+            .join()
+            .map_err(|_| T3Error::Protocol("fake UDS server panicked".to_owned()))??;
+
+        // 2. 403 Forbidden -> Err(HUD_UNAVAILABLE) without leaking token
+        let sock_403 = dir.0.join("403.sock");
+        let srv_403 = spawn_one_shot_reload_server(
+            &sock_403,
+            token.clone(),
+            "HTTP/1.1 403 Forbidden",
+            r#"{"ok":false,"error":"Forbidden"}"#,
+        )?;
+        let Err(err_403) = reload_via_unix_socket(&sock_403, &token) else {
+            return Err(T3Error::Protocol("403 response must return Err".to_owned()));
+        };
+        assert!(err_403.to_string().contains("HUD_UNAVAILABLE"));
+        assert!(!err_403.to_string().contains(&token));
+        srv_403
+            .join()
+            .map_err(|_| T3Error::Protocol("fake UDS server panicked".to_owned()))??;
+
+        // 3. 200 OK + {"ok":false} -> Err(HUD_UNAVAILABLE) without leaking token
+        let sock_false = dir.0.join("false.sock");
+        let srv_false = spawn_one_shot_reload_server(
+            &sock_false,
+            token.clone(),
+            "HTTP/1.1 200 OK",
+            r#"{"ok":false}"#,
+        )?;
+        let Err(err_false) = reload_via_unix_socket(&sock_false, &token) else {
+            return Err(T3Error::Protocol(
+                "ok=false response must return Err".to_owned(),
+            ));
+        };
+        assert!(err_false.to_string().contains("HUD_UNAVAILABLE"));
+        assert!(!err_false.to_string().contains(&token));
+        srv_false
+            .join()
+            .map_err(|_| T3Error::Protocol("fake UDS server panicked".to_owned()))??;
+
+        // 4. Oversized response (> MAX_RUNTIME_HTTP_BYTES) -> Err(HUD_UNAVAILABLE)
+        let sock_big = dir.0.join("big.sock");
+        let listener_big = UnixListener::bind(&sock_big)?;
+        let srv_big = std::thread::spawn(move || -> T3Result<()> {
+            let (mut stream, _) = listener_big.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut req_buf = [0_u8; 512];
+            let _ = stream.read(&mut req_buf)?;
+            let oversized = vec![b'x'; MAX_RUNTIME_HTTP_BYTES + 32];
+            stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
+            let _ = stream.write_all(&oversized);
+            Ok(())
+        });
+        let Err(err_big) = reload_via_unix_socket(&sock_big, &token) else {
+            return Err(T3Error::Protocol(
+                "oversized response must return Err".to_owned(),
+            ));
+        };
+        assert!(err_big.to_string().contains("HUD_UNAVAILABLE"));
+        assert!(!err_big.to_string().contains(&token));
+        srv_big
+            .join()
+            .map_err(|_| T3Error::Protocol("fake UDS server panicked".to_owned()))??;
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_updater_runtime_uds_mode_hides_browser_bridge_and_reloads_over_socket() -> T3Result<()>
+    {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = ShortTempDir::new("uds-rt")?;
+        let plugin_dir = dir.0.join("hud-plugin");
+        let run_dir = plugin_dir.join("run");
+        fs::create_dir_all(&run_dir)?;
+
+        let main_tok = "a".repeat(64);
+        let bridge_tok = "b".repeat(64);
+        fs::write(run_dir.join("active.pid"), "4242\n")?;
+        fs::write(
+            run_dir.join("rpc-4242.json"),
+            serde_json::to_string(&json!({
+                "pid": 4242,
+                "url": "http://127.0.0.1:41001",
+                "adminToken": main_tok,
+            }))
+            .map_err(|e| T3Error::Protocol(e.to_string()))?,
+        )?;
+        // Intentionally NO hub-bridge-4242.json (skipSidecarBridge mode -> fallback_daemon_bridge).
+        let bridge_code = b"// updated hub-bridge uds\n";
+        let bridge_hash = sha256_hex(bridge_code);
+        fs::write(plugin_dir.join("hub-bridge.cjs"), bridge_code)?;
+        fs::write(plugin_dir.join("renderer-base.js"), "// base\n")?;
+        fs::write(plugin_dir.join("hub-drawer-ui.js"), "// drawer\n")?;
+        fs::write(
+            plugin_dir.join("hud-release.json"),
+            "{\"version\":\"1.4.0\"}\n",
+        )?;
+
+        let http_sock = run_dir.join("http.sock");
+        let listener = UnixListener::bind(&http_sock)?;
+        let expected_tok = bridge_tok.clone();
+        let uds_srv = std::thread::spawn(move || -> T3Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            let mut head = String::new();
+            let mut len: usize = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("Content-Length") {
+                        len = v
+                            .trim()
+                            .parse()
+                            .map_err(|_| T3Error::Protocol("bad length".to_owned()))?;
+                    } else if k.trim().eq_ignore_ascii_case("X-T3-Hud-Token") {
+                        assert_eq!(v.trim(), expected_tok);
+                    }
+                }
+                head.push_str(&line);
+            }
+            assert!(head.starts_with("POST /reload HTTP/1.1\r\n"));
+            let mut body = vec![0_u8; len];
+            reader.read_exact(&mut body)?;
+            assert_eq!(body, br#"{"originOnly":true}"#);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{{\"ok\":true}}"
+            )?;
+            stream.flush()?;
+            Ok(())
+        });
+
+        let http = MockHttpTransport::new();
+        // 1. ready() -> GET /admin/status
+        http.push_json(
+            200,
+            &json!({ "ok": true, "pid": 4242, "mounted": true, "windows": [{ "loading": false }] }),
+        );
+        // 2. reload() -> bridge POST /reload goes over UDS (NOT MockHttpTransport),
+        //    then main POST /admin/reload-ui, POST /rpc, GET /admin/status over TCP.
+        http.push_json(
+            200,
+            &json!({ "ok": true, "results": [{ "injected": true }] }),
+        );
+        http.push_json(200, &json!({ "ok": true, "bridgeHash": bridge_hash }));
+        http.push_json(200, &json!({ "ok": true, "pid": 4242, "mounted": true }));
+
+        let meta = Arc::new(RwLock::new(DaemonRuntimeMeta {
+            pid: 4243,
+            started_at: Instant::now(),
+            version: "0.1.0".to_owned(),
+            socket_path: run_dir.join("hubd.sock"),
+            http_url: String::new(),
+            token: bridge_tok,
+            http_socket_path: Some(http_sock),
+        }));
+        let rt = DaemonUpdaterRuntime::with_transport(
+            plugin_dir,
+            Some(4242),
+            meta,
+            http,
+            Arc::new(|pid| pid == 4242 || pid == 4243),
+        );
+
+        // In UDS-only mode, bridge() MUST return None (no browser-reachable TCP URL).
+        assert!(rt.bridge().is_none());
+        let assembled = rt.assemble_current_renderer()?;
+        assert!(!assembled.contains("window.__t3HubSidecarBridge"));
+        assert!(assembled.contains("1.4.0"));
+
+        rt.ready()?;
+        rt.reload(Some(&bridge_hash))?;
+        uds_srv
+            .join()
+            .map_err(|_| T3Error::Protocol("fake UDS server panicked".to_owned()))??;
+        assert_eq!(rt.transport.recorded_requests().len(), 4);
         Ok(())
     }
 }

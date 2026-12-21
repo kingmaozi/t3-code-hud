@@ -67,6 +67,7 @@ fn start(args: &[String]) -> Result<()> {
     let listener = bind(&socket)?;
     let owned = fs::symlink_metadata(&socket)?;
     let stop = Arc::new(AtomicBool::new(false));
+    service.set_shutdown(stop.clone());
     let signal = stop.clone();
     thread::Builder::new().spawn(move || {
         while !t3_daemon::signal_shutdown_requested() {

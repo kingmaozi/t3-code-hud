@@ -28,6 +28,8 @@ const OPTIONAL_HOT_SOURCES = Object.freeze({
   "plugins/t3-hub-memory/plugin.json": "plugins/t3-hub-memory/plugin.json",
   "plugins/t3-hub-memory/backend.cjs": "plugins/t3-hub-memory/backend.cjs",
   "plugins/t3-hub-memory/ui.js": "plugins/t3-hub-memory/ui.js",
+  "plugins/t3-hub-companion/plugin.json": "plugins/t3-hub-companion/plugin.json",
+  "plugins/t3-hub-companion/ui.js": "plugins/t3-hub-companion/ui.js",
 });
 
 const TRANSITIONAL_HOT_SOURCES = Object.freeze(

@@ -49,6 +49,7 @@ function buildDaemonArgs(options) {
   pushStr("--vault", options.vaultDir);
   pushStr("--builtin-plugins", options.builtinPluginsDir);
   pushStr("--socket", options.socketPath);
+  pushStr("--http-socket", options.httpSocketPath);
   if (Number.isInteger(options.httpPort) && options.httpPort >= 0 && options.httpPort <= 65535) args.push("--http-port", String(options.httpPort));
   if (Number.isInteger(options.watchPid) && options.watchPid > 0) args.push("--watch-pid", String(options.watchPid));
   pushStr("--desktop-origin", options.desktopOrigin);
@@ -57,15 +58,73 @@ function buildDaemonArgs(options) {
   return args;
 }
 
-function httpJsonRequest({ url, method, pathName, headers, body, timeoutMs }) {
+function augmentGuiPath(currentPath = process.env?.PATH || "") {
+  const home = os.homedir();
+  const extra = [path.join(home, ".local", "bin"), path.join(home, ".t3", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
+  for (const rel of [[".volta", "bin"], [".asdf", "shims"], [".local", "share", "mise", "shims"], ["Library", "pnpm"], [".npm-global", "bin"], [".bun", "bin"], [".cargo", "bin"]]) {
+    const dir = path.join(home, ...rel);
+    try { if (fs.existsSync(dir)) extra.push(dir); } catch {}
+  }
+  try {
+    const nvmRoot = path.join(home, ".nvm", "versions", "node");
+    if (fs.existsSync(nvmRoot)) {
+      const ver = fs.readdirSync(nvmRoot).slice(0, 32)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true, sensitivity: "base" }))
+        .find((v) => { try { return fs.existsSync(path.join(nvmRoot, v, "bin")); } catch { return false; } });
+      if (ver) extra.push(path.join(nvmRoot, ver, "bin"));
+    }
+  } catch {}
+  return [...new Set([...extra, ...String(currentPath || "").split(path.delimiter), "/usr/bin", "/bin", "/usr/sbin", "/sbin"].filter(Boolean))].join(path.delimiter);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (err) { return err?.code === "EPERM"; }
+}
+function readJsonFileNoFollow(filePath) {
+  try { return JSON.parse(require("./hud-runtime.cjs").readRegularFileNoFollow(filePath, { maxBytes: 256 * 1024 })); } catch { return null; }
+}
+function effectiveSocketByteLen(sockPath, platform = process.platform) {
+  const raw = path.resolve(sockPath), rawLen = Buffer.byteLength(raw, "utf8");
+  let cur = raw, canon = raw;
+  const tail = [];
+  for (;;) {
+    try { canon = tail.length ? path.join(fs.realpathSync(cur), ...tail.reverse()) : fs.realpathSync(cur); break; } catch {}
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    tail.push(path.basename(cur)); cur = parent;
+  }
+  const adj = (p, n) => (platform === "darwin" && /^\/(tmp|var)\//.test(p) ? n + 8 : n);
+  return Math.max(adj(raw, rawLen), adj(canon, Buffer.byteLength(canon, "utf8")));
+}
+function resolveDaemonRunDir({ runDir, watchPid = 0, daemonRunDir = "", env = process.env, pid = process.pid, platform = process.platform } = {}) {
+  const explicit = (typeof daemonRunDir === "string" && daemonRunDir.trim()) || (env?.T3_HUB_RUST_RUN_DIR || "").trim();
+  const base = explicit ? "" : path.resolve(runDir || path.join(os.homedir(), ".t3", "hud-plugin", "run"));
+  const wPid = Number(watchPid || 0), tag = wPid > 0 ? `rust-daemon-${wPid}` : `rust-daemon-p${pid}`;
+  const candidate = explicit ? path.resolve(explicit) : path.join(base, tag);
+  if (effectiveSocketByteLen(path.join(candidate, "companiond.sock"), platform) <= 96) return candidate;
+  const key = explicit ? `explicit\0${candidate}` : `${base}\0${tag}`;
+  return path.join("/tmp", `t3rd-${crypto.createHash("sha256").update(key).digest("hex").slice(0, 16)}`);
+}
+const ATTACHED_DISCONNECT_CODES = new Set(["ECONNREFUSED", "ENOENT", "EPIPE", "ECONNRESET"]);
+const isAttachedDisconnectError = (err) => Boolean(err && typeof err === "object" && ATTACHED_DISCONNECT_CODES.has(err.code));
+
+function buildHttpEndpoint(url, socketPath, pathName) {
+  const udsPath = typeof socketPath === "string" ? socketPath.trim() : "";
+  if (udsPath) return { socketPath: udsPath, path: pathName };
+  const parsed = new URL(pathName, url);
+  return { hostname: parsed.hostname, port: Number(parsed.port), path: pathName };
+}
+
+function httpJsonRequest({ url, socketPath, method, pathName, headers, body, timeoutMs }) {
   return new Promise((resolve, reject) => {
-    const parsed = new URL(url);
     const payloadBuf = body === undefined ? Buffer.alloc(0) : Buffer.from(JSON.stringify(body), "utf8");
     const reqHeaders = { ...headers };
     if (method === "POST") { reqHeaders["Content-Type"] = "application/json"; reqHeaders["Content-Length"] = String(payloadBuf.length); }
+    const reqOptions = { ...buildHttpEndpoint(url, socketPath, pathName), method, headers: reqHeaders, timeout: timeoutMs };
     let settled = false;
     const finish = (fn, arg) => { if (!settled) { settled = true; fn(arg); } };
-    const req = http.request({ hostname: parsed.hostname, port: Number(parsed.port), path: pathName, method, headers: reqHeaders, timeout: timeoutMs }, (res) => {
+    const req = http.request(reqOptions, (res) => {
       const chunks = [];
       let total = 0;
       res.on("data", (chunk) => {
@@ -97,12 +156,16 @@ function createRustDaemonBridge(options = {}) {
   const readyTimeoutMs = posNum(options.readyTimeoutMs, DEFAULT_READY_TIMEOUT_MS), explicitRequestTimeoutMs = parsePositiveMs(options.requestTimeoutMs), requestTimeoutMs = explicitRequestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const rpcTimeoutMs = (action, opts) => resolveHubRpcTimeoutMs(action, requestTimeoutMs, posNum(opts.timeoutMs, explicitRequestTimeoutMs));
   const extraEnv = options.env && typeof options.env === "object" ? options.env : null;
-  const daemonArgs = buildDaemonArgs(options);
+  let desiredDesktopOrigin = options.desktopOrigin, desiredLoopbackOrigin = options.loopbackOrigin;
+  let hasOriginConfig = options.desktopOrigin !== undefined || options.loopbackOrigin !== undefined;
+  const attachExisting = options.attachExisting === true;
+  const runDir = typeof options.runDir === "string" && options.runDir.trim() ? options.runDir.trim() : "";
+  const watchPid = Number.isInteger(options.watchPid) && options.watchPid > 0 ? options.watchPid : 0;
 
   let activeState = null, retirePromise = Promise.resolve(), startPromise = null, disposePromise = null;
   let procGen = 0, nextUdsId = 1, disposed = false;
 
-  const formatStderr = (state) => state.stderrTail.join("").trim().slice(-500);
+  const formatStderr = (state) => (Array.isArray(state.stderrTail) ? state.stderrTail.join("").trim().slice(-500) : "");
   const trackRetirement = (promise) => {
     const settled = Promise.resolve(promise).catch(() => {});
     retirePromise = retirePromise.then(() => settled, () => settled);
@@ -120,6 +183,7 @@ function createRustDaemonBridge(options = {}) {
       state.rejectReady = null; state.resolveReady = null;
       reject(new Error(detail ? `${reason}: ${detail}` : reason));
     }
+    if (state.attached || !state.child) return state.exitPromise || retirePromise;
     const { child } = state;
     if (child.exitCode !== null || child.signalCode !== null) return trackRetirement(state.exitPromise);
     try { child.kill("SIGTERM"); } catch {}
@@ -131,45 +195,77 @@ function createRustDaemonBridge(options = {}) {
 
   const onProcessExit = () => { if (activeState) retireState(activeState, "parent process exiting"); };
   process.once("exit", onProcessExit);
-  const isAlive = (state) => Boolean(state?.child && !state.retired && state.child.exitCode === null && state.child.signalCode === null && !state.child.killed);
+  const isAlive = (state) => {
+    if (!state || state.retired) return false;
+    if (state.attached) return isPidAlive(state.readyInfo?.pid);
+    return Boolean(state.child && state.child.exitCode === null && state.child.signalCode === null && !state.child.killed);
+  };
+
+  async function syncOriginOnReady(ready) {
+    if (!hasOriginConfig) return;
+    const res = await httpJsonRequest({ url: ready.url, socketPath: ready.httpSocketPath || "", method: "POST", pathName: "/reload", headers: { "X-T3-Hud-Token": ready.token }, body: { desktopOrigin: desiredDesktopOrigin ?? null, loopbackOrigin: desiredLoopbackOrigin ?? null }, timeoutMs: 1500 });
+    if (!res || typeof res !== "object" || res.ok === false) throw new Error("rust daemon origin sync failed");
+  }
+  async function tryAttachExisting() {
+    if (!attachExisting || !runDir || disposed) return null;
+    const files = watchPid > 0 ? [path.join(runDir, `hub-bridge-${watchPid}.json`), path.join(runDir, "hub-bridge.json")] : [path.join(runDir, "hub-bridge.json")];
+    for (const filePath of files) {
+      const rec = readJsonFileNoFollow(filePath);
+      if (!rec || typeof rec !== "object" || !isPidAlive(rec.pid)) continue;
+      if (typeof rec.token !== "string" || !rec.token || typeof rec.socketPath !== "string" || !rec.socketPath) continue;
+      const recHttpSock = typeof rec.httpSocketPath === "string" ? rec.httpSocketPath.trim() : "";
+      const recUrl = typeof rec.url === "string" ? rec.url.trim() : "";
+      const probeSocketPath = recHttpSock && fs.existsSync(recHttpSock) ? recHttpSock : "";
+      if (!probeSocketPath && !recUrl) continue;
+      const candidateReady = { ok: true, pid: rec.pid, url: recUrl, httpSocketPath: probeSocketPath, token: rec.token, socketPath: rec.socketPath };
+      try {
+        const res = await httpJsonRequest({ url: recUrl, socketPath: probeSocketPath, method: "POST", pathName: "/hub-rpc", headers: { "X-T3-Hud-Token": rec.token }, body: { action: "daemon:status", payload: {} }, timeoutMs: 1500 });
+        if (!res || typeof res !== "object" || res.ok === false) continue;
+        await syncOriginOnReady(candidateReady);
+      } catch { continue; }
+      if (disposed) throw new Error("rust daemon bridge has been disposed");
+      const gen = ++procGen;
+      const readyInfo = { ...candidateReady, gen };
+      activeState = { gen, child: null, attached: true, retired: false, readyInfo, readyPromise: Promise.resolve(readyInfo), exitPromise: Promise.resolve() };
+      return readyInfo;
+    }
+    return null;
+  }
 
   function spawnDaemon() {
     if (disposed) throw new Error("rust daemon bridge has been disposed");
     if (!binPath) throw new Error("t3-hub Rust binary not found");
-    const child = spawn(binPath, daemonArgs, { stdio: ["ignore", "pipe", "pipe"], env: extraEnv ? { ...process.env, ...extraEnv } : { ...process.env } });
+    const spawnOpts = { stdio: ["ignore", "pipe", "pipe"], env: extraEnv ? { ...process.env, ...extraEnv } : { ...process.env } };
+    if (runDir) { fs.mkdirSync(runDir, { recursive: true, mode: 0o700 }); spawnOpts.cwd = runDir; }
+    const child = spawn(binPath, buildDaemonArgs({ ...options, desktopOrigin: desiredDesktopOrigin, loopbackOrigin: desiredLoopbackOrigin }), spawnOpts);
     let resolveExit;
     const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
-    const state = { gen: ++procGen, child, retired: false, readyInfo: null, readyPromise: null, resolveReady: null, rejectReady: null, readyTimer: null, decoder: new StringDecoder("utf8"), stdoutBuf: "", stderrTail: [], exitPromise };
+    const state = { gen: ++procGen, child, attached: false, retired: false, readyInfo: null, readyPromise: null, resolveReady: null, rejectReady: null, readyTimer: null, decoder: new StringDecoder("utf8"), stdoutBuf: "", stderrTail: [], exitPromise };
     state.readyPromise = new Promise((resolve, reject) => { state.resolveReady = resolve; state.rejectReady = reject; });
     state.readyPromise.catch(() => {});
     state.readyTimer = setTimeout(() => { if (!state.retired && !state.readyInfo) retireState(state, `rust daemon failed to become ready within ${readyTimeoutMs}ms`); }, readyTimeoutMs);
     state.readyTimer.unref();
-
     child.stdout.on("data", (chunk) => {
       if (state.retired || state.readyInfo) return;
       state.stdoutBuf += state.decoder.write(chunk);
       const nl = state.stdoutBuf.indexOf("\n");
-      if (nl < 0) {
-        if (Buffer.byteLength(state.stdoutBuf, "utf8") > 64 * 1024) retireState(state, "rust daemon ready line exceeded 64KB");
-        return;
-      }
+      if (nl < 0) { if (Buffer.byteLength(state.stdoutBuf, "utf8") > 64 * 1024) retireState(state, "rust daemon ready line exceeded 64KB"); return; }
       const line = state.stdoutBuf.slice(0, nl).trim();
       state.stdoutBuf = "";
       let parsed;
       try { parsed = JSON.parse(line); } catch (err) { retireState(state, `rust daemon emitted invalid ready JSON: ${err.message}`); return; }
-      if (!parsed || parsed.ok !== true || typeof parsed.url !== "string" || typeof parsed.token !== "string" || typeof parsed.socketPath !== "string") {
+      const hasUrl = typeof parsed?.url === "string" && parsed.url.length > 0;
+      const hasHttpSock = typeof parsed?.httpSocketPath === "string" && parsed.httpSocketPath.length > 0;
+      if (!parsed || parsed.ok !== true || typeof parsed.token !== "string" || typeof parsed.socketPath !== "string" || (!hasUrl && !hasHttpSock)) {
         retireState(state, `rust daemon emitted incomplete ready payload: ${line}`); return;
       }
       if (state.readyTimer) { clearTimeout(state.readyTimer); state.readyTimer = null; }
-      state.readyInfo = { ok: true, pid: parsed.pid, url: parsed.url, token: parsed.token, socketPath: parsed.socketPath, gen: state.gen };
+      state.readyInfo = { ok: true, pid: parsed.pid, url: hasUrl ? parsed.url : "", httpSocketPath: hasHttpSock ? parsed.httpSocketPath : "", token: parsed.token, socketPath: parsed.socketPath, gen: state.gen };
       const resolve = state.resolveReady; state.resolveReady = null; state.rejectReady = null; if (resolve) resolve(state.readyInfo);
     });
     child.stderr.on("data", (chunk) => { state.stderrTail.push(chunk.toString("utf8")); if (state.stderrTail.length > MAX_STDERR_CHUNKS) state.stderrTail.shift(); });
     child.once("error", (err) => { retireState(state, `rust daemon spawn error: ${err.message}`); resolveExit(); });
-    child.once("close", (code, signal) => {
-      if (!state.retired) retireState(state, `rust daemon exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`);
-      resolveExit();
-    });
+    child.once("close", (code, signal) => { if (!state.retired) retireState(state, `rust daemon exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`); resolveExit(); });
     activeState = state;
     return state;
   }
@@ -183,49 +279,70 @@ function createRustDaemonBridge(options = {}) {
       await retirePromise;
       if (disposed) throw new Error("rust daemon bridge has been disposed");
       if (isAlive(activeState)) return activeState.readyInfo || activeState.readyPromise;
-      return spawnDaemon().readyPromise;
+      const attached = attachExisting ? await tryAttachExisting() : null;
+      if (attached) return attached;
+      try { return await spawnDaemon().readyPromise; } catch (err) {
+        if (attachExisting && !disposed) {
+          await new Promise((resolve) => setTimeout(resolve, 180));
+          const retryAttached = !disposed ? await tryAttachExisting() : null;
+          if (retryAttached) return retryAttached;
+        }
+        throw err;
+      }
     })();
     try { return await startPromise; } finally { startPromise = null; }
   }
 
   const retire = (reason = "rust daemon retiring") => (activeState ? retireState(activeState, reason) : retirePromise);
 
+  async function withAttachedRetry(fn) {
+    const ready = await ensureStarted(), stateRef = activeState, wasAttached = Boolean(stateRef?.attached);
+    try { return await fn(ready); } catch (err) {
+      if (!wasAttached || disposed || !isAttachedDisconnectError(err)) throw err;
+      if (stateRef && !stateRef.retired) retireState(stateRef, "attached rust daemon disconnected");
+      return await fn(await ensureStarted());
+    }
+  }
   async function hubRpc(action, payload = {}, opts = {}) {
-    const ready = await ensureStarted();
-    const headers = {};
-    if (opts.token !== null) headers["X-T3-Hud-Token"] = typeof opts.token === "string" ? opts.token : ready.token;
-    if (typeof opts.origin === "string" && opts.origin) headers.Origin = opts.origin;
-    return httpJsonRequest({ url: ready.url, method: "POST", pathName: "/hub-rpc", headers, body: { action, payload: payload ?? {} }, timeoutMs: rpcTimeoutMs(action, opts) });
+    return withAttachedRetry((ready) => {
+      const headers = {};
+      if (opts.token !== null) headers["X-T3-Hud-Token"] = typeof opts.token === "string" ? opts.token : ready.token;
+      if (typeof opts.origin === "string" && opts.origin) headers.Origin = opts.origin;
+      return httpJsonRequest({ url: ready.url, socketPath: ready.httpSocketPath || "", method: "POST", pathName: "/hub-rpc", headers, body: { action, payload: payload ?? {} }, timeoutMs: rpcTimeoutMs(action, opts) });
+    });
   }
-
   async function reload(opts = {}, reqOpts = {}) {
-    const ready = await ensureStarted();
-    const headers = { "X-T3-Hud-Token": ready.token };
-    if (typeof reqOpts.origin === "string" && reqOpts.origin) headers.Origin = reqOpts.origin;
-    return httpJsonRequest({ url: ready.url, method: "POST", pathName: "/reload", headers, body: opts ?? {}, timeoutMs: posNum(reqOpts.timeoutMs, requestTimeoutMs) });
+    return withAttachedRetry((ready) => {
+      const headers = { "X-T3-Hud-Token": ready.token };
+      if (typeof reqOpts.origin === "string" && reqOpts.origin) headers.Origin = reqOpts.origin;
+      return httpJsonRequest({ url: ready.url, socketPath: ready.httpSocketPath || "", method: "POST", pathName: "/reload", headers, body: opts ?? {}, timeoutMs: posNum(reqOpts.timeoutMs, requestTimeoutMs) });
+    });
   }
-
-  // Internal SSE open: daemon token injected in-memory only, never returned;
-  // connect timer cleared on response so /events streams stay open indefinitely.
-  async function openEvents(opts = {}) {
-    const ready = await ensureStarted();
-    const target = new URL("/events", ready.url);
+  async function syncOrigins({ desktopOrigin, loopbackOrigin } = {}) {
+    desiredDesktopOrigin = desktopOrigin ?? null; desiredLoopbackOrigin = loopbackOrigin ?? null; hasOriginConfig = true;
+    if (isAlive(activeState)) return reload({ desktopOrigin: desiredDesktopOrigin, loopbackOrigin: desiredLoopbackOrigin });
+    return attachExisting && runDir && !disposed ? tryAttachExisting() : null;
+  }
+  // Internal SSE open: daemon token injected in-memory only; connect timer cleared on response.
+  function openEventsOnce(ready, opts = {}) {
     const headers = { Accept: "text/event-stream", "X-T3-Hud-Token": ready.token };
     const rawLastId = typeof opts.lastEventId === "string" ? opts.lastEventId.replace(/[\r\n\x00-\x1f\x7f]/g, "").trim().slice(0, 64) : "";
     if (rawLastId) headers["Last-Event-ID"] = rawLastId;
     if (typeof opts.origin === "string" && opts.origin) headers.Origin = opts.origin;
     const connectTimeoutMs = posNum(opts.timeoutMs, requestTimeoutMs);
+    const reqOptions = { ...buildHttpEndpoint(ready.url, ready.httpSocketPath, "/events"), method: "GET", headers };
     return new Promise((resolve, reject) => {
       let settled = false;
       const finish = (fn, arg) => { if (!settled) { settled = true; fn(arg); } };
-      const req = http.request({ hostname: target.hostname, port: Number(target.port), path: "/events", method: "GET", headers });
-      const timer = setTimeout(() => { req.destroy(new Error(`rust daemon SSE connect timed out after ${connectTimeoutMs}ms`)); }, connectTimeoutMs);
+      const req = http.request(reqOptions);
+      const timer = setTimeout(() => req.destroy(new Error(`rust daemon SSE connect timed out after ${connectTimeoutMs}ms`)), connectTimeoutMs);
       timer.unref();
       req.on("response", (res) => { clearTimeout(timer); finish(resolve, { req, res }); });
       req.on("error", (err) => { clearTimeout(timer); finish(reject, err); });
       req.end();
     });
   }
+  const openEvents = (opts = {}) => withAttachedRetry((ready) => openEventsOnce(ready, opts));
 
   async function udsCall(action, payload = {}, opts = {}) {
     const ready = await ensureStarted();
@@ -262,7 +379,7 @@ function createRustDaemonBridge(options = {}) {
     return disposePromise;
   }
 
-  return { binaryPath: binPath, start: ensureStarted, retire, getReadyInfo: () => (isAlive(activeState) ? activeState.readyInfo : null), isRunning: () => isAlive(activeState), hubRpc, udsCall, reload, openEvents, dispose };
+  return { binaryPath: binPath, start: ensureStarted, retire, getReadyInfo: () => (isAlive(activeState) ? activeState.readyInfo : null), isRunning: () => isAlive(activeState), hubRpc, udsCall, reload, syncOrigins, openEvents, dispose };
 }
 
 function sanitizeHostPayload(payload) {
@@ -585,33 +702,19 @@ function createRustHostBackend(options = {}) {
   const watchPid = Number(options.watchPid || process.env.T3_WATCH_PID || 0);
   let bridge = null;
   let cachedFallbackRateRules = null;
-  function resolveDaemonRunDir() {
-    if (options.daemonRunDir) return path.resolve(options.daemonRunDir);
-    if (process.env.T3_HUB_RUST_RUN_DIR?.trim()) return path.resolve(process.env.T3_HUB_RUST_RUN_DIR.trim());
-    const tag = watchPid > 0 ? `rust-host-${watchPid}` : `rust-host-p${process.pid}`;
-    const preferred = path.join(runDir, tag);
-    if (Buffer.byteLength(path.join(preferred, "hubd.sock"), "utf8") <= 100) return preferred;
-    const digest = crypto.createHash("sha256").update(`${runDir}\0${tag}`).digest("hex").slice(0, 16);
-    return path.join("/tmp", `t3rh-${digest}`);
-  }
   function ensureBridge() {
     if (bridge) return bridge;
     const binPath = resolveRustBinaryPath({ binaryPath: options.binaryPath || process.env.T3_HUB_RUST_BIN });
     if (!binPath) return null;
-    const daemonRunDir = resolveDaemonRunDir();
-    const builtinPluginsDir = [path.join(pluginDir, "plugins"), path.resolve(__dirname, "..", "plugins")].find((dir) => {
-      try { return fs.statSync(dir).isDirectory(); } catch { return false; }
-    });
-    bridge = createRustDaemonBridge({
-      binaryPath: binPath,
-      hubDir: options.hubDir || process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub"),
-      runDir: daemonRunDir,
-      socketPath: path.join(daemonRunDir, "hubd.sock"),
+    const daemonRunDir = resolveDaemonRunDir({ runDir, watchPid, daemonRunDir: options.daemonRunDir });
+    const builtinPluginsDir = [path.join(pluginDir, "plugins"), path.resolve(__dirname, "..", "plugins")].find((dir) => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } });
+    return (bridge = createRustDaemonBridge({
+      binaryPath: binPath, hubDir: options.hubDir || process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub"),
+      runDir: daemonRunDir, socketPath: path.join(daemonRunDir, "hubd.sock"), httpSocketPath: path.join(daemonRunDir, "http.sock"),
+      attachExisting: true, watchPid: Number.isInteger(watchPid) && watchPid > 0 ? watchPid : undefined,
       vaultDir: options.vaultDir || process.env.T3_MEMORY_VAULT_DIR || process.env.T3_HUB_MEMORY_DIR,
-      builtinPluginsDir,
-      embedUrl: options.embedUrl || process.env.T3_EMBED_URL,
-    });
-    return bridge;
+      builtinPluginsDir, embedUrl: options.embedUrl || process.env.T3_EMBED_URL,
+    }));
   }
   async function hubCall(action, payload = {}) {
     if (/^(hub:getContext$|board:|artifact:|memory:|embed:|git:(?!remote)|telemetry:)/.test(action)) {
@@ -813,6 +916,6 @@ function createRustHostBackend(options = {}) {
   };
 }
 module.exports = {
-  isRustDaemonEnabled, resolveRustBinaryPath, resolveHubRpcTimeoutMs, extractHintThreadId,
-  normalizeThreadStats, createRustDaemonBridge, createRustHostBackend,
+  augmentGuiPath, isRustDaemonEnabled, resolveRustBinaryPath, resolveDaemonRunDir, resolveHubRpcTimeoutMs,
+  extractHintThreadId, normalizeThreadStats, createRustDaemonBridge, createRustHostBackend,
 };

@@ -34,8 +34,8 @@ pub const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/kingmaozi/t3-code-hud/releases/latest";
 /// Release asset filename carrying the hot-update bundle JSON.
 pub const ASSET_NAME: &str = "t3-hub-update.json";
-/// Maximum allowed download size for `t3-hub-update.json` (4 MiB).
-pub const MAX_ASSET_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum allowed download size for `t3-hub-update.json` (8 MiB).
+pub const MAX_ASSET_BYTES: usize = 8 * 1024 * 1024;
 /// Default background check cache TTL (6 hours).
 pub const DEFAULT_BACKGROUND_CACHE_MS: u64 = 6 * 60 * 60 * 1000;
 
@@ -54,7 +54,7 @@ pub const HOT_SOURCES: [(&str, &str); 4] = [
 ];
 
 /// Optional hot-update target files permitted in a valid bundle.
-pub const OPTIONAL_HOT_SOURCES: [(&str, &str); 12] = [
+pub const OPTIONAL_HOT_SOURCES: [(&str, &str); 14] = [
     ("bootstrap.cjs", "src/bootstrap.cjs"),
     ("main-hook.cjs", "src/main-hook.cjs"),
     ("preload-bridge.cjs", "src/preload-bridge.cjs"),
@@ -73,6 +73,14 @@ pub const OPTIONAL_HOT_SOURCES: [(&str, &str); 12] = [
         "plugins/t3-hub-memory/backend.cjs",
     ),
     ("plugins/t3-hub-memory/ui.js", "plugins/t3-hub-memory/ui.js"),
+    (
+        "plugins/t3-hub-companion/plugin.json",
+        "plugins/t3-hub-companion/plugin.json",
+    ),
+    (
+        "plugins/t3-hub-companion/ui.js",
+        "plugins/t3-hub-companion/ui.js",
+    ),
 ];
 
 /// Optional legacy transitional hot-update target files permitted during smooth upgrades.
@@ -389,7 +397,7 @@ pub fn read_installed_version(plugin_dir: &Path) -> Option<String> {
         Err(_) => return None,
     }
     for name in ["renderer-base.js", "renderer-ui.js"] {
-        if let Ok(bytes) = guard.read_regular_limited(Path::new(name), 4 * 1024 * 1024)
+        if let Ok(bytes) = guard.read_regular_limited(Path::new(name), MAX_ASSET_BYTES as u64)
             && let Ok(code) = String::from_utf8(bytes)
             && let Some(ver) = stamped_version(&code)
         {
@@ -2140,6 +2148,36 @@ mod tests {
         )?;
         let loaded = load_journal(&run_guard).map_err(T3Error::from)?;
         assert_eq!(loaded, Some(journal));
+        Ok(())
+    }
+
+    #[test]
+    fn companion_plugin_sources_whitelisted_and_max_asset_bytes_is_8mib() -> T3Result<()> {
+        assert_eq!(MAX_ASSET_BYTES, 8 * 1024 * 1024);
+        assert_eq!(OPTIONAL_HOT_SOURCES.len(), 14);
+        for rel in [
+            "plugins/t3-hub-companion/plugin.json",
+            "plugins/t3-hub-companion/ui.js",
+        ] {
+            assert!(
+                OPTIONAL_HOT_SOURCES.contains(&(rel, rel)),
+                "OPTIONAL_HOT_SOURCES missing {rel}"
+            );
+            assert!(
+                is_allowed_hot_source(rel),
+                "is_allowed_hot_source({rel}) must be true"
+            );
+        }
+        let mut bundle = make_valid_bundle("2.2.0");
+        bundle.files.insert(
+            "plugins/t3-hub-companion/plugin.json".to_owned(),
+            r#"{"id":"t3-hub-companion","official":true}"#.to_owned(),
+        );
+        bundle.files.insert(
+            "plugins/t3-hub-companion/ui.js".to_owned(),
+            "// companion ui\n".to_owned(),
+        );
+        validate_bundle(&bundle, "2.2.0")?;
         Ok(())
     }
 }

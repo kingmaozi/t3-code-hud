@@ -1,7 +1,7 @@
 //! Compile-time embedded browser UI and official plugin assets for single-binary
 //! `t3-hub` distribution.
 //!
-//! Embeds the 4 active browser/plugin assets plus root `package.json` version via
+//! Embeds the 6 active browser/plugin assets plus root `package.json` version via
 //! `include_str!`, exposes cached SHA-256 metadata for `hub:getDrawerScript` and
 //! `t3-hub version` / `t3-hub assets hash`, and provides dirfd-anchored atomic
 //! export via [`SafePathGuard::atomic_write_0600`] with optional
@@ -31,6 +31,10 @@ const EMBEDDED_DRAWER_SCRIPT: &str = include_str!("../../../../src/hub-drawer-ui
 const EMBEDDED_MEMORY_PLUGIN_UI: &str = include_str!("../../../../plugins/t3-hub-memory/ui.js");
 const EMBEDDED_MEMORY_PLUGIN_MANIFEST: &str =
     include_str!("../../../../plugins/t3-hub-memory/plugin.json");
+const EMBEDDED_COMPANION_PLUGIN_UI: &str =
+    include_str!("../../../../plugins/t3-hub-companion/ui.js");
+const EMBEDDED_COMPANION_PLUGIN_MANIFEST: &str =
+    include_str!("../../../../plugins/t3-hub-companion/plugin.json");
 
 /// Metadata describing a single embedded or exported UI asset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +127,19 @@ pub const fn embedded_memory_plugin_manifest() -> &'static str {
     EMBEDDED_MEMORY_PLUGIN_MANIFEST
 }
 
-/// Returns cached byte-length and SHA-256 summaries for all 4 embedded UI/plugin assets.
+/// Returns the embedded `plugins/t3-hub-companion/ui.js` official plugin UI script.
+#[must_use]
+pub const fn embedded_companion_plugin_ui() -> &'static str {
+    EMBEDDED_COMPANION_PLUGIN_UI
+}
+
+/// Returns the embedded `plugins/t3-hub-companion/plugin.json` official plugin manifest.
+#[must_use]
+pub const fn embedded_companion_plugin_manifest() -> &'static str {
+    EMBEDDED_COMPANION_PLUGIN_MANIFEST
+}
+
+/// Returns cached byte-length and SHA-256 summaries for all 6 embedded UI/plugin assets.
 #[must_use]
 pub fn embedded_assets_summary() -> Vec<EmbeddedAssetInfo> {
     static SUMMARY: OnceLock<Vec<EmbeddedAssetInfo>> = OnceLock::new();
@@ -207,7 +223,7 @@ fn build_and_validate_staged_assets(
     effective_version: &str,
     assemble_opts: Option<&AssembleExportOptions>,
 ) -> T3Result<(Vec<StagedAsset>, bool)> {
-    let mut staged = Vec::with_capacity(if assemble_opts.is_some() { 6 } else { 4 });
+    let mut staged = Vec::with_capacity(if assemble_opts.is_some() { 8 } else { 6 });
 
     for (name, source_path, content) in embedded_entries() {
         let bytes = content.as_bytes().to_vec();
@@ -379,7 +395,7 @@ where
         .collect())
 }
 
-const fn embedded_entries() -> [(&'static str, &'static str, &'static str); 4] {
+const fn embedded_entries() -> [(&'static str, &'static str, &'static str); 6] {
     [
         (
             "renderer-base.js",
@@ -400,6 +416,16 @@ const fn embedded_entries() -> [(&'static str, &'static str, &'static str); 4] {
             "plugins/t3-hub-memory/plugin.json",
             "plugins/t3-hub-memory/plugin.json",
             EMBEDDED_MEMORY_PLUGIN_MANIFEST,
+        ),
+        (
+            "plugins/t3-hub-companion/plugin.json",
+            "plugins/t3-hub-companion/plugin.json",
+            EMBEDDED_COMPANION_PLUGIN_MANIFEST,
+        ),
+        (
+            "plugins/t3-hub-companion/ui.js",
+            "plugins/t3-hub-companion/ui.js",
+            EMBEDDED_COMPANION_PLUGIN_UI,
         ),
     ]
 }
@@ -527,7 +553,7 @@ mod tests {
 
         let first = embedded_assets_summary();
         let second = embedded_assets_summary();
-        assert_eq!(first.len(), 4);
+        assert_eq!(first.len(), 6);
         assert_eq!(first, second);
 
         for item in &first {
@@ -558,12 +584,12 @@ mod tests {
     fn export_embedded_assets_writes_atomically_and_assembles_verifiable_release() -> T3Result<()> {
         let dir = TestDir::new("export")?;
 
-        // 1. Raw export without assembly writes exactly 4 files with 0600 permissions.
+        // 1. Raw export without assembly writes exactly 6 files with 0600 permissions.
         let raw_dest = dir.0.join("raw-out");
         let raw_report = export_embedded_assets(&raw_dest, None)?;
         assert!(!raw_report.assembled);
         assert_eq!(raw_report.version, embedded_version());
-        assert_eq!(raw_report.files.len(), 4);
+        assert_eq!(raw_report.files.len(), 6);
         assert!(!raw_dest.join("renderer-ui.js").exists());
         assert!(!raw_dest.join("hud-release.json").exists());
         assert_eq!(
@@ -582,6 +608,14 @@ mod tests {
             fs::read_to_string(raw_dest.join("plugins/t3-hub-memory/plugin.json"))?,
             embedded_memory_plugin_manifest()
         );
+        assert_eq!(
+            fs::read_to_string(raw_dest.join("plugins/t3-hub-companion/plugin.json"))?,
+            embedded_companion_plugin_manifest()
+        );
+        assert_eq!(
+            fs::read_to_string(raw_dest.join("plugins/t3-hub-companion/ui.js"))?,
+            embedded_companion_plugin_ui()
+        );
 
         #[cfg(unix)]
         {
@@ -592,7 +626,7 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // 2. Assembled export writes 6 files including renderer-ui.js & hud-release.json.
+        // 2. Assembled export writes 8 files including renderer-ui.js & hud-release.json.
         let asm_dest = dir.0.join("assembled-out");
         let report = export_embedded_assets(
             &asm_dest,
@@ -606,7 +640,7 @@ mod tests {
         )?;
         assert!(report.assembled);
         assert_eq!(report.version, "9.8.7");
-        assert_eq!(report.files.len(), 6);
+        assert_eq!(report.files.len(), 8);
 
         assert_eq!(read_installed_version(&asm_dest).as_deref(), Some("9.8.7"));
 
@@ -697,7 +731,7 @@ mod tests {
         };
         let (v2_staged, assembled) = build_and_validate_staged_assets("2.0.0", Some(&v2_opts))?;
         assert!(assembled);
-        assert_eq!(v2_staged.len(), 6);
+        assert_eq!(v2_staged.len(), 8);
 
         let guard = ensure_export_dest_dir(&dest_existing)?;
         let err = publish_staged_assets_with_rollback(&guard, &v2_staged, |g, entry| {
@@ -744,6 +778,8 @@ mod tests {
             "hub-drawer-ui.js",
             "plugins/t3-hub-memory/ui.js",
             "plugins/t3-hub-memory/plugin.json",
+            "plugins/t3-hub-companion/plugin.json",
+            "plugins/t3-hub-companion/ui.js",
             "renderer-ui.js",
             "hud-release.json",
         ] {
@@ -788,7 +824,7 @@ mod tests {
                 for _ in 0..3 {
                     let report = export_embedded_assets(&dest_clone, Some(&opts))?;
                     assert_eq!(report.version, version);
-                    assert_eq!(report.files.len(), 6);
+                    assert_eq!(report.files.len(), 8);
                 }
                 Ok(())
             }));
@@ -830,6 +866,38 @@ mod tests {
             assert_eq!(fs::read_to_string(dest.join(name))?, content);
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn export_embedded_assets_includes_companion_plugin_manifest_and_ui() -> T3Result<()> {
+        let summary = embedded_assets_summary();
+        assert_eq!(summary.len(), 6);
+        assert!(
+            summary
+                .iter()
+                .any(|item| item.name == "plugins/t3-hub-companion/plugin.json")
+        );
+        assert!(
+            summary
+                .iter()
+                .any(|item| item.name == "plugins/t3-hub-companion/ui.js")
+        );
+
+        let dir = TestDir::new("companion-export")?;
+        let dest = dir.0.join("out");
+        let report = export_embedded_assets(&dest, None)?;
+        assert_eq!(report.files.len(), 6);
+        let manifest_str = fs::read_to_string(dest.join("plugins/t3-hub-companion/plugin.json"))?;
+        let ui_str = fs::read_to_string(dest.join("plugins/t3-hub-companion/ui.js"))?;
+        assert!(!manifest_str.trim().is_empty());
+        assert!(!ui_str.trim().is_empty());
+        assert_eq!(manifest_str, embedded_companion_plugin_manifest());
+        assert_eq!(ui_str, embedded_companion_plugin_ui());
+        let parsed: Value = serde_json::from_str(&manifest_str)
+            .map_err(|e| T3Error::Protocol(format!("invalid companion plugin.json: {e}")))?;
+        assert_eq!(parsed["id"], "t3-hub-companion");
+        assert_eq!(parsed["official"], true);
         Ok(())
     }
 }

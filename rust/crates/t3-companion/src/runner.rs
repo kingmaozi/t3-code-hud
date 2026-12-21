@@ -6,6 +6,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
     fs,
     io::{Read, Write},
     os::unix::{
@@ -180,6 +182,210 @@ fn home() -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .ok_or(Error::Unavailable)
 }
+
+const MAX_VERSIONED_NODE_BIN_DIRS: usize = 32;
+
+fn parse_version_sort_key(name: &OsStr) -> (Vec<u64>, String) {
+    let lossy = name.to_string_lossy();
+    let trimmed = lossy.strip_prefix('v').unwrap_or(&lossy);
+    let nums: Vec<u64> = trimmed
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect();
+    (nums, lossy.into_owned())
+}
+
+fn collect_versioned_bin_dirs(
+    versions_parent: &Path,
+    bin_rel: &str,
+    remaining_budget: usize,
+) -> Vec<PathBuf> {
+    if remaining_budget == 0 {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(versions_parent) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<(OsString, PathBuf)> = entries
+        .flatten()
+        .take(64)
+        .filter_map(|entry| {
+            let path = entry.path();
+            let bin_dir = path.join(bin_rel);
+            bin_dir.is_dir().then(|| (entry.file_name(), bin_dir))
+        })
+        .collect();
+    subdirs.sort_by_key(|(a, _)| std::cmp::Reverse(parse_version_sort_key(a)));
+    subdirs
+        .into_iter()
+        .take(remaining_budget)
+        .map(|(_, dir)| dir)
+        .collect()
+}
+
+/// Merges `env_path` (preserving caller order first) with standard macOS/Unix CLI installation
+/// directories (including bounded `nvm`/`fnm` Node shim scans), keeping only existing directories
+/// without duplicates. Performs zero subprocess spawns.
+#[must_use]
+pub fn augmented_path_with(env_path: Option<&OsStr>, home_dir: Option<&Path>) -> OsString {
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_if_existing_dir = |candidate: PathBuf| {
+        if !candidate.as_os_str().is_empty() && candidate.is_dir() && seen.insert(candidate.clone())
+        {
+            ordered.push(candidate);
+        }
+    };
+
+    if let Some(raw_path) = env_path {
+        for dir in std::env::split_paths(raw_path) {
+            push_if_existing_dir(dir);
+        }
+    }
+
+    if let Some(h) = home_dir {
+        push_if_existing_dir(h.join(".local/bin"));
+        push_if_existing_dir(h.join(".t3/bin"));
+    }
+    push_if_existing_dir(PathBuf::from("/opt/homebrew/bin"));
+    push_if_existing_dir(PathBuf::from("/usr/local/bin"));
+
+    if let Some(h) = home_dir {
+        for rel in [
+            ".volta/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            "Library/pnpm",
+            ".npm-global/bin",
+            ".bun/bin",
+            ".cargo/bin",
+        ] {
+            push_if_existing_dir(h.join(rel));
+        }
+
+        let mut version_budget = MAX_VERSIONED_NODE_BIN_DIRS;
+        let nvm_dirs =
+            collect_versioned_bin_dirs(&h.join(".nvm/versions/node"), "bin", version_budget);
+        version_budget = version_budget.saturating_sub(nvm_dirs.len());
+        for dir in nvm_dirs {
+            push_if_existing_dir(dir);
+        }
+        let fnm_dirs = collect_versioned_bin_dirs(
+            &h.join(".fnm/node-versions"),
+            "installation/bin",
+            version_budget,
+        );
+        for dir in fnm_dirs {
+            push_if_existing_dir(dir);
+        }
+    }
+
+    for sys in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        push_if_existing_dir(PathBuf::from(sys));
+    }
+
+    std::env::join_paths(ordered).unwrap_or_default()
+}
+
+/// Builds the augmented `PATH` for GUI-launched `companiond` and `github_scout` child processes.
+#[must_use]
+pub fn augmented_path() -> OsString {
+    let env_path = std::env::var_os("PATH");
+    let home_dir = home().ok();
+    augmented_path_with(env_path.as_deref(), home_dir.as_deref())
+}
+
+fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Resolves `name` against `search_path` using pure `stat` (zero subprocesses).
+#[must_use]
+pub fn resolve_cli_binary_in(name: &str, search_path: &OsStr) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('\0') {
+        return None;
+    }
+    if name.chars().any(std::path::is_separator) {
+        let candidate = PathBuf::from(name);
+        return is_executable_regular_file(&candidate).then_some(candidate);
+    }
+    for dir in std::env::split_paths(search_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if is_executable_regular_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Resolves `name` against [`augmented_path`] using pure `stat` (zero subprocesses).
+#[must_use]
+pub fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
+    let path = augmented_path();
+    resolve_cli_binary_in(name, &path)
+}
+
+/// Detects installed companion backends in fixed `[MuseCode, ClaudeCode, Codex]` order
+/// against `search_path` (pure `stat`).
+#[must_use]
+pub fn detect_available_backends_in(search_path: &OsStr) -> Vec<Backend> {
+    [Backend::MuseCode, Backend::ClaudeCode, Backend::Codex]
+        .into_iter()
+        .filter(|b| resolve_cli_binary_in(b.cli_binary_name(), search_path).is_some())
+        .collect()
+}
+
+/// Detects installed companion backends in fixed `[MuseCode, ClaudeCode, Codex]` order.
+#[must_use]
+pub fn detect_available_backends() -> Vec<Backend> {
+    let path = augmented_path();
+    detect_available_backends_in(&path)
+}
+
+/// Formats a sanitized `CliNotFound` detail string carrying only bare binary name and
+/// available backend kebab-case identifiers (never `HOME`, paths, or tokens).
+#[must_use]
+pub fn format_cli_not_found_detail(binary_name: &str, available: &[Backend]) -> String {
+    let avail = if available.is_empty() {
+        "none".to_owned()
+    } else {
+        available
+            .iter()
+            .map(|b| b.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!("{binary_name}; available: {avail}")
+}
+
+fn normalize_backend_not_found(err: Error, backend: Backend) -> Error {
+    match err {
+        Error::CliNotFound(_) => Error::CliNotFound(format_cli_not_found_detail(
+            backend.cli_binary_name(),
+            &detect_available_backends(),
+        )),
+        other => other,
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct ClaudeSettings {
     #[serde(default)]
@@ -213,21 +419,45 @@ fn proxy_origin(home: &Path) -> Result<Option<String>> {
     }
     Ok(Some(format!("{scheme}://{authority}")))
 }
-pub fn route(s: &Settings) -> Result<Value> {
+
+fn custom_proxy_degraded_route(s: &Settings) -> Value {
+    json!({
+        "routeKind": "custom_proxy",
+        "baseUrl": Value::Null,
+        "billingNote": "检测到自定义代理配置（格式非标准，已脱敏隐藏地址），请核对代理账单。",
+        "blockApiKeyFallback": s.block_api_key_fallback
+    })
+}
+
+pub fn route_with_home(s: &Settings, home_dir: Option<&Path>) -> Result<Value> {
     Ok(match s.backend {
         Backend::MuseCode => {
             json!({"routeKind":"direct_meta_subscription","billingNote":"Meta 订阅配额（Contributor 已关闭，无按量扣费）"})
         }
-        Backend::ClaudeCode => {
-            let proxy = proxy_origin(&home()?)?;
-            json!({"routeKind":if proxy.is_some(){"local_proxy"}else{"anthropic_direct"},"baseUrl":proxy,"billingNote":if proxy.is_some(){"由代理路由并计费，可能按量扣费，请核对代理账单。"}else{"Anthropic 直连，实际计费取决于登录和订阅状态，可能按量扣费。"},"blockApiKeyFallback":s.block_api_key_fallback})
-        }
+        Backend::ClaudeCode => match home_dir.ok_or(Error::Unavailable).and_then(proxy_origin) {
+            Ok(proxy) => json!({
+                "routeKind": if proxy.is_some() { "local_proxy" } else { "anthropic_direct" },
+                "baseUrl": proxy,
+                "billingNote": if proxy.is_some() {
+                    "由代理路由并计费，可能按量扣费，请核对代理账单。"
+                } else {
+                    "Anthropic 直连，实际计费取决于登录和订阅状态，可能按量扣费。"
+                },
+                "blockApiKeyFallback": s.block_api_key_fallback
+            }),
+            Err(_) => custom_proxy_degraded_route(s),
+        },
         Backend::Codex => json!({
             "routeKind": "codex_cli",
             "billingNote": "走本机 Codex CLI（已忽略用户 config/rules，遵循 Codex 登录态计费）",
             "blockApiKeyFallback": s.block_api_key_fallback
         }),
     })
+}
+
+pub fn route(s: &Settings) -> Result<Value> {
+    let h = home().ok();
+    route_with_home(s, h.as_deref())
 }
 struct Sandbox(PathBuf);
 impl Sandbox {
@@ -257,8 +487,10 @@ impl MuseRunner {
         prompt_file: &Path,
         workspace: &Path,
     ) -> Command {
-        let mut cmd = Command::new("muse");
-        cmd.env("XDG_CONFIG_HOME", xdg)
+        let prog = resolve_cli_binary("muse").unwrap_or_else(|| PathBuf::from("muse"));
+        let mut cmd = Command::new(prog);
+        cmd.env("PATH", augmented_path())
+            .env("XDG_CONFIG_HOME", xdg)
             .args([
                 "exec",
                 "--json",
@@ -303,8 +535,9 @@ impl MuseRunner {
 }
 impl ClaudeRunner {
     pub fn command(s: &Settings) -> Command {
-        let mut cmd = Command::new("claude");
-        cmd.args([
+        let prog = resolve_cli_binary("claude").unwrap_or_else(|| PathBuf::from("claude"));
+        let mut cmd = Command::new(prog);
+        cmd.env("PATH", augmented_path()).args([
             "-p",
             "--bare",
             "--model",
@@ -325,41 +558,51 @@ impl ClaudeRunner {
     }
 }
 impl CodexRunner {
-    pub fn command(s: &Settings, schema: &Path, workspace: &Path) -> Command {
-        let mut cmd = Command::new("codex");
-        cmd.args([
-            "exec",
-            "--json",
-            "--model",
-            &s.model_id,
-            "-c",
-            &format!("model_reasoning_effort={}", s.effort),
-            "-c",
-            r#"web_search="disabled""#,
-            "--sandbox",
-            "read-only",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--ignore-user-config",
-            "--ignore-rules",
-            "--disable",
-            "shell_tool",
-            "--disable",
-            "apps",
-            "--disable",
-            "browser_use",
-            "--color",
-            "never",
-            "--output-schema",
-        ])
-        .arg(schema)
-        .arg("-C")
-        .arg(workspace)
-        .arg("-");
+    fn build_command(program: &Path, s: &Settings, schema: &Path, workspace: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("PATH", augmented_path())
+            .args([
+                "exec",
+                "--json",
+                "--model",
+                &s.model_id,
+                "-c",
+                &format!("model_reasoning_effort={}", s.effort),
+                "-c",
+                r#"web_search="disabled""#,
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "--ignore-user-config",
+                "--ignore-rules",
+                "--disable",
+                "shell_tool",
+                "--disable",
+                "apps",
+                "--disable",
+                "browser_use",
+                "--color",
+                "never",
+                "--output-schema",
+            ])
+            .arg(schema)
+            .arg("-C")
+            .arg(workspace)
+            .arg("-");
         if s.block_api_key_fallback {
             cmd.env_remove("OPENAI_API_KEY").env_remove("CODEX_API_KEY");
         }
         cmd
+    }
+
+    pub fn command(s: &Settings, schema: &Path, workspace: &Path) -> Command {
+        Self::build_command(Path::new("codex"), s, schema, workspace)
+    }
+
+    pub fn resolved_command(s: &Settings, schema: &Path, workspace: &Path) -> Command {
+        let prog = resolve_cli_binary("codex").unwrap_or_else(|| PathBuf::from("codex"));
+        Self::build_command(&prog, s, schema, workspace)
     }
 }
 fn run_child(
@@ -423,11 +666,42 @@ pub(crate) fn capture(
         return Err(Error::Unavailable);
     }
     let end = Instant::now() + timeout;
-    let mut child = cmd
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let prog_leaf = Path::new(cmd.get_program())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+        .unwrap_or("cli")
+        .to_owned();
+    cmd.process_group(0);
+    // Serialize pipe creation + FIOCLEX + posix_spawn across threads on macOS
+    // (which lacks atomic pipe2(O_CLOEXEC)) so concurrent long-lived children
+    // never inherit another thread's freshly opened pipe write descriptor.
+    static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let mut spawn_attempt = 0u8;
+    let mut child = loop {
+        let spawn_res = {
+            let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        };
+        match spawn_res {
+            Ok(c) => break c,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && spawn_attempt < 5
+                    && !cancel.load(Ordering::Acquire) =>
+            {
+                spawn_attempt += 1;
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::CliNotFound(format_cli_not_found_detail(
+                    &prog_leaf,
+                    &detect_available_backends(),
+                )));
+            }
+            Err(e) => return Err(Error::Io(e)),
+        }
+    };
     let mut stdout = child.stdout.take().ok_or(Error::Unavailable)?;
     let mut stderr = child.stderr.take().ok_or(Error::Unavailable)?;
     let drain = thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::sink()));
@@ -440,6 +714,7 @@ pub(crate) fn capture(
         std::io::copy(&mut stdout, &mut std::io::sink())?;
         Ok::<_, std::io::Error>(bytes)
     });
+    let mut poll_sleep_ms = 1u64;
     loop {
         if cancel.load(Ordering::Acquire) || Instant::now() >= end {
             // SAFETY: process_group(0) created a group owned by this still-unreaped child.
@@ -464,7 +739,8 @@ pub(crate) fn capture(
             }
             return Ok((status, bytes));
         }
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(poll_sleep_ms));
+        poll_sleep_ms = (poll_sleep_ms * 2).min(15);
     }
 }
 fn is_blocked_ident(raw: &str) -> bool {
@@ -681,14 +957,18 @@ impl CompanionRunner for MuseRunner {
         let fallback_ws = dir.0.join("work");
         let workspace = workspace_for_muse(&fallback_ws);
         let cmd = Self::exec_command(s, &xdg, &schema, &prompt_file, &workspace);
-        parse_muse(&run_child_null_stdin(cmd, &dir, s, c)?)
+        let raw = run_child_null_stdin(cmd, &dir, s, c)
+            .map_err(|e| normalize_backend_not_found(e, Backend::MuseCode))?;
+        parse_muse(&raw)
     }
 }
 impl CompanionRunner for ClaudeRunner {
     fn run(&self, s: &Settings, p: &str, c: &AtomicBool) -> Result<Output> {
         s.validate()?;
         let dir = Sandbox::create()?;
-        let v: Value = serde_json::from_str(&run_child(Self::command(s), &dir, s, p, c)?)?;
+        let raw = run_child(Self::command(s), &dir, s, p, c)
+            .map_err(|e| normalize_backend_not_found(e, Backend::ClaudeCode))?;
+        let v: Value = serde_json::from_str(&raw)?;
         check_tools(&v)?;
         if v["is_error"] == true {
             return Err(Error::Unavailable);
@@ -716,8 +996,9 @@ impl CompanionRunner for CodexRunner {
         let schema = dir.0.join("schema.json");
         t3_core::SafePathGuard::open_existing_dir_no_follow(&dir.0)?
             .atomic_write_0600("schema.json", &serde_json::to_vec(schema_val)?)?;
-        let cmd = Self::command(s, &schema, &dir.0.join("work"));
-        let raw = run_child(cmd, &dir, s, p, c)?;
+        let cmd = Self::resolved_command(s, &schema, &dir.0.join("work"));
+        let raw = run_child(cmd, &dir, s, p, c)
+            .map_err(|e| normalize_backend_not_found(e, Backend::Codex))?;
         parse_codex(&raw)
     }
 }
@@ -775,6 +1056,23 @@ mod tests {
             assert!(run_child(cmd, &dir, &Settings::default(), "", &cancel).is_err());
         });
         assert!(start.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_binary_spawn_maps_to_sanitized_cli_not_found() -> Result<()> {
+        let cancel = AtomicBool::new(false);
+        let mut cmd = Command::new("/__t3_missing_dir__/muse");
+        let res = capture(&mut cmd, Duration::from_secs(1), &cancel, 1024);
+        assert!(matches!(res, Err(Error::CliNotFound(_))));
+        if let Err(err) = res {
+            let normalized = normalize_backend_not_found(err, Backend::MuseCode);
+            assert!(matches!(normalized, Error::CliNotFound(_)));
+            if let Error::CliNotFound(detail) = normalized {
+                assert!(detail.starts_with("muse; available: "));
+                assert!(!detail.contains('/'));
+            }
+        }
         Ok(())
     }
 

@@ -1602,3 +1602,374 @@ fn tab_prompt_picks_recommended_direction_instead_of_null_on_followup_choices() 
     );
     Ok(())
 }
+
+fn connect_remote_params(thread_id: &str) -> Value {
+    json!({
+        "environmentId": "env-remote",
+        "projectId": "proj-connect",
+        "worktreeId": "wt-connect",
+        "threadId": thread_id,
+        "protocolVersion": 3
+    })
+}
+
+#[test]
+fn remote_connect_prewarm_predicts_without_local_sqlite_and_caches_at_zero_ms() -> Result<()> {
+    use t3_companion::server::prewarm;
+
+    let f = Fixture::new("remote-connect-e2e")?;
+    f.service.set_userdata_dir(&f.root);
+    assert!(!f.root.join("projection.sqlite").exists());
+    assert!(!f.root.join("statev2.sqlite").exists());
+
+    let suggestion =
+        "请把远端跨设备同步后的边界用例一并补齐验证，确认无回归后直接汇总最终验收结果。";
+    f.runner
+        .set_tab_reply(json!({ "suggested_reply": suggestion }))?;
+
+    let scope_params = connect_remote_params("thread-connect-1");
+    let mut report_req = scope_params.clone();
+    report_req["projection"] = json!({
+        "threadId": "thread-connect-1",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            {
+                "messageId": "m1",
+                "role": "user",
+                "createdAt": 1000,
+                "text": "帮我检查跨设备远端会话的同步与回归情况"
+            },
+            {
+                "messageId": "m2",
+                "role": "assistant",
+                "createdAt": 2000,
+                "streaming": false,
+                "text": "已完成远端会话状态核对，各项核心同步指标均正常。"
+            }
+        ]
+    });
+
+    let initial = call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &report_req,
+    );
+    assert_eq!(initial["tabSuggestion"], Value::Null);
+    assert_eq!(f.runner.call_count()?, 0);
+
+    let mut inspector = prewarm::Inspector::default();
+    let stop = AtomicBool::new(false);
+    prewarm::run_once(&f.service, &mut inspector, &stop)?;
+    assert_eq!(f.runner.call_count()?, 1);
+
+    let st = call_ok(&f.service, "companion:thread:state", &scope_params);
+    assert_eq!(
+        st["tabSuggestion"],
+        json!({ "sequence": 1, "text": suggestion })
+    );
+
+    // Repeating run_once and reportRemoteProjection at the same sequence must not re-invoke LLM.
+    prewarm::run_once(&f.service, &mut inspector, &stop)?;
+    let repeat_report = call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &report_req,
+    );
+    assert_eq!(
+        repeat_report["tabSuggestion"],
+        json!({ "sequence": 1, "text": suggestion })
+    );
+    prewarm::run_once(&f.service, &mut inspector, &stop)?;
+    assert_eq!(f.runner.call_count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn remote_connect_dismiss_prevents_same_seq_resurrection_and_predicts_next_seq() -> Result<()> {
+    use t3_companion::server::prewarm;
+
+    let f = Fixture::new("remote-connect-dismiss")?;
+    f.service.set_userdata_dir(&f.root);
+    let s1 = "第一轮远端建议：请先跑完跨设备会话回归并确认状态一致。";
+    let s2 = "第二轮远端建议：请继续核对新增增量消息后的极速预测缓存表现。";
+    f.runner.set_tab_reply(json!({ "suggested_reply": s1 }))?;
+
+    let scope_params = connect_remote_params("thread-connect-dismiss");
+    let mut report1 = scope_params.clone();
+    report1["projection"] = json!({
+        "threadId": "thread-connect-dismiss",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            { "messageId": "m1", "role": "user", "createdAt": 1000, "text": "推进第一轮远端改造" },
+            { "messageId": "m2", "role": "assistant", "createdAt": 2000, "streaming": false, "text": "第一轮远端改造已经就绪。" }
+        ]
+    });
+
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &report1,
+    );
+    let mut inspector = prewarm::Inspector::default();
+    let stop = AtomicBool::new(false);
+    prewarm::run_once(&f.service, &mut inspector, &stop)?;
+    assert_eq!(f.runner.call_count()?, 1);
+
+    let st1 = call_ok(&f.service, "companion:thread:state", &scope_params);
+    assert_eq!(st1["tabSuggestion"], json!({ "sequence": 1, "text": s1 }));
+
+    let mut dismiss = scope_params.clone();
+    dismiss["op"] = json!("dismissTabSuggestion");
+    dismiss["baseRevision"] = st1["sessionRevision"].clone();
+    let dismiss_out = call_ok(&f.service, "companion:session:apply", &dismiss);
+    assert_eq!(dismiss_out["tabSuggestion"], Value::Null);
+    assert_eq!(
+        call_ok(&f.service, "companion:thread:state", &scope_params)["tabSuggestion"],
+        Value::Null
+    );
+
+    // Same sequence report + prewarm (even with a fresh Inspector) must never resurrect dismissed suggestion.
+    let after_dismiss_report = call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &report1,
+    );
+    assert_eq!(after_dismiss_report["tabSuggestion"], Value::Null);
+    prewarm::run_once(&f.service, &mut inspector, &stop)?;
+    prewarm::run_once(&f.service, &mut prewarm::Inspector::default(), &stop)?;
+    assert_eq!(f.runner.call_count()?, 1);
+    assert_eq!(
+        call_ok(&f.service, "companion:thread:state", &scope_params)["tabSuggestion"],
+        Value::Null
+    );
+
+    // Advancing to sequence 2 with a new completed assistant reply predicts immediately.
+    f.runner.set_tab_reply(json!({ "suggested_reply": s2 }))?;
+    let mut report2 = scope_params.clone();
+    report2["projection"] = json!({
+        "threadId": "thread-connect-dismiss",
+        "sequence": 2,
+        "running": false,
+        "messages": [
+            { "messageId": "m3", "role": "user", "createdAt": 3000, "text": "继续推进第二轮远端改造" },
+            { "messageId": "m4", "role": "assistant", "createdAt": 4000, "streaming": false, "text": "第二轮远端改造与测试均已完成。" }
+        ]
+    });
+    let r2 = call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &report2,
+    );
+    assert_eq!(r2["tabSuggestion"], Value::Null);
+    prewarm::run_once(&f.service, &mut inspector, &stop)?;
+    assert_eq!(f.runner.call_count()?, 2);
+    assert_eq!(
+        call_ok(&f.service, "companion:thread:state", &scope_params)["tabSuggestion"],
+        json!({ "sequence": 2, "text": s2 })
+    );
+    Ok(())
+}
+
+#[test]
+fn remote_connect_negative_cases_never_trigger_prewarm_llm() -> Result<()> {
+    use t3_companion::server::prewarm;
+
+    let f = Fixture::new("remote-connect-negatives")?;
+    f.service.set_userdata_dir(&f.root);
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "mutedThreads": ["thread-neg-muted"],
+                "redaction": {
+                    "customRules": [
+                        Rule::Regex {
+                            pattern: "REMOTE_BLOCK_TOKEN_777".into(),
+                            action: Action::Block,
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+
+    // 1) Last message is user
+    let mut p_user = connect_remote_params("thread-neg-user");
+    p_user["projection"] = json!({
+        "threadId": "thread-neg-user",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            { "messageId": "m1", "role": "assistant", "createdAt": 1000, "streaming": false, "text": "上一轮回复" },
+            { "messageId": "m2", "role": "user", "createdAt": 2000, "text": "老板刚发出的新指令" }
+        ]
+    });
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &p_user,
+    );
+
+    // 2) Last assistant message is streaming: true
+    let mut p_stream = connect_remote_params("thread-neg-stream");
+    p_stream["projection"] = json!({
+        "threadId": "thread-neg-stream",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            { "messageId": "m1", "role": "assistant", "createdAt": 1000, "streaming": true, "text": "正在输出半截内容" }
+        ]
+    });
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &p_stream,
+    );
+
+    // 3) running: true (also verifies an earlier pending prewarm for the same scope is cleared when running=true lands)
+    let mut p_run_seed = connect_remote_params("thread-neg-running");
+    p_run_seed["projection"] = json!({
+        "threadId": "thread-neg-running",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            { "messageId": "m1", "role": "assistant", "createdAt": 1000, "streaming": false, "text": "曾经完成过一轮" }
+        ]
+    });
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &p_run_seed,
+    );
+    let mut p_running = connect_remote_params("thread-neg-running");
+    p_running["projection"] = json!({
+        "threadId": "thread-neg-running",
+        "sequence": 2,
+        "running": true,
+        "messages": [
+            { "messageId": "m2", "role": "assistant", "createdAt": 2000, "streaming": false, "text": "新一轮仍在执行工具调用" }
+        ]
+    });
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &p_running,
+    );
+
+    // 4) waitingUser: true
+    let mut p_waiting = connect_remote_params("thread-neg-waiting");
+    p_waiting["projection"] = json!({
+        "threadId": "thread-neg-waiting",
+        "sequence": 1,
+        "waitingUser": true,
+        "messages": [
+            { "messageId": "m1", "role": "assistant", "createdAt": 1000, "streaming": false, "text": "请确认权限弹窗" }
+        ]
+    });
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &p_waiting,
+    );
+
+    // 5) muted thread
+    let mut p_muted = connect_remote_params("thread-neg-muted");
+    p_muted["projection"] = json!({
+        "threadId": "thread-neg-muted",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            { "messageId": "m1", "role": "assistant", "createdAt": 1000, "streaming": false, "text": "静音线程已完成回复" }
+        ]
+    });
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &p_muted,
+    );
+
+    // 6) message blocked by redaction Block rule
+    let mut p_blocked = connect_remote_params("thread-neg-blocked");
+    p_blocked["projection"] = json!({
+        "threadId": "thread-neg-blocked",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            { "messageId": "m1", "role": "user", "createdAt": 1000, "text": "包含敏感词 REMOTE_BLOCK_TOKEN_777 的输入" },
+            { "messageId": "m2", "role": "assistant", "createdAt": 2000, "streaming": false, "text": "已完成处理。" }
+        ]
+    });
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &p_blocked,
+    );
+
+    let mut inspector = prewarm::Inspector::default();
+    let stop = AtomicBool::new(false);
+    prewarm::run_once(&f.service, &mut inspector, &stop)?;
+    assert_eq!(f.runner.call_count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn remote_connect_prewarm_spawn_wakes_immediately_without_5s_sleep() -> Result<()> {
+    use t3_companion::server::prewarm;
+
+    let f = Fixture::new("remote-connect-wakeup")?;
+    f.service.set_userdata_dir(&f.root);
+    let suggestion = "请确认后台预热线程已被条件变量即时唤醒并把预测结果写入内存库。";
+    f.runner
+        .set_tab_reply(json!({ "suggested_reply": suggestion }))?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    f.service.set_shutdown(stop.clone());
+    let worker = prewarm::spawn(f.service.clone(), stop.clone())?;
+    // Give worker a brief moment to enter its wait loop.
+    thread::sleep(Duration::from_millis(25));
+
+    let scope_params = connect_remote_params("thread-connect-wakeup");
+    let mut report_req = scope_params.clone();
+    report_req["projection"] = json!({
+        "threadId": "thread-connect-wakeup",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            { "messageId": "m1", "role": "user", "createdAt": 1000, "text": "验证即时唤醒" },
+            { "messageId": "m2", "role": "assistant", "createdAt": 2000, "streaming": false, "text": "远端主助手回复已完成。" }
+        ]
+    });
+
+    let started = Instant::now();
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &report_req,
+    );
+
+    let mut got = Value::Null;
+    while started.elapsed() < Duration::from_millis(1500) {
+        let mut st = call_ok(&f.service, "companion:thread:state", &scope_params);
+        if !st["tabSuggestion"].is_null() {
+            got = st["tabSuggestion"].take();
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let wake_elapsed = started.elapsed();
+
+    stop.store(true, Ordering::Release);
+    f.service.set_shutdown(stop);
+    worker.join().map_err(|_| Error::Unavailable)?;
+
+    assert_eq!(
+        got,
+        json!({ "sequence": 1, "text": suggestion }),
+        "expected Condvar wake-up well under 5s interval (elapsed={wake_elapsed:?})"
+    );
+    assert_eq!(f.runner.call_count()?, 1);
+    Ok(())
+}

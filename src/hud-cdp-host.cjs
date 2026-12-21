@@ -16,15 +16,8 @@ const {
   readLiveBridgeRecord,
   resolveNodeRuntime,
 } = require("./hud-runtime.cjs");
-const { createRustHostBackend } = require("./rust-daemon-bridge.cjs");
-
-if (process.env) {
-  process.env.PATH = [...new Set([
-    path.join(os.homedir(), ".local", "bin"), path.join(os.homedir(), ".t3", "bin"),
-    "/opt/homebrew/bin", "/usr/local/bin", ...(process.env.PATH || "").split(path.delimiter),
-    "/usr/bin", "/bin", "/usr/sbin", "/sbin",
-  ].filter(Boolean))].join(path.delimiter);
-}
+const { augmentGuiPath, createRustHostBackend } = require("./rust-daemon-bridge.cjs");
+if (process.env) process.env.PATH = augmentGuiPath(process.env.PATH);
 
 const MOUNT_CHECK = "Boolean(window.__t3HudInitialized && document.getElementById('t3-hud-topbar') && window.__t3SidecarHub && document.getElementById('t3-sidecar-hub-root'))";
 // These are main desktop preload methods. Preview, permission and snapshot
@@ -587,7 +580,9 @@ function createCdpHost(options = {}) {
       if (desired.loopbackOrigin) childEnv.T3_ALLOWED_LOOPBACK_ORIGIN = desired.loopbackOrigin;
       if (runtime.useRunAsNode) childEnv.ELECTRON_RUN_AS_NODE = "1";
       else delete childEnv.ELECTRON_RUN_AS_NODE;
+      ensurePrivateDir(runDir);
       const child = spawn(runtime.bin, [bridgePath], {
+        cwd: runDir,
         env: childEnv,
         detached: true,
         stdio: "ignore",

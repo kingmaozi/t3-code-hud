@@ -17,13 +17,25 @@
 use crate::auth::{OriginPolicy, verify_token};
 use crate::router::HubRouter;
 use serde_json::{Map, Value, json};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use t3_core::{T3Error, T3Result};
+use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result};
+
+#[cfg(unix)]
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
+    net::{UnixListener, UnixStream},
+};
+
+/// Conservative `sockaddr_un.sun_path` byte limit (macOS is 104 bytes including NUL).
+pub const MAX_UNIX_SOCK_PATH_BYTES: usize = 103;
 
 /// Maximum concurrent HTTP request workers.
 pub const MAX_HTTP_WORKERS: usize = 16;
@@ -127,10 +139,107 @@ impl Drop for HttpWorkerPermit {
     }
 }
 
-/// Running loopback HTTP/1.1 + SSE server handle.
+enum HttpStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl HttpStream {
+    fn set_nodelay_if_tcp(&self) {
+        if let Self::Tcp(s) = self {
+            let _ = s.set_nodelay(true);
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "symmetric stream shutdown delegation for TCP and Unix sockets"
+    )]
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+impl Write for &HttpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match *self {
+            HttpStream::Tcp(s) => (&*s).write(buf),
+            #[cfg(unix)]
+            HttpStream::Unix(s) => (&*s).write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match *self {
+            HttpStream::Tcp(s) => (&*s).flush(),
+            #[cfg(unix)]
+            HttpStream::Unix(s) => (&*s).flush(),
+        }
+    }
+}
+
+struct UnixHttpSocketState {
+    socket_path: PathBuf,
+    #[cfg(unix)]
+    bound_dev_ino: (u64, u64),
+    _instance_lock: Mutex<Option<FlockGuard>>,
+    cleaned_up: AtomicBool,
+}
+
+/// Running loopback TCP or Unix Domain Socket HTTP/1.1 + SSE server handle.
 pub struct HttpServerHandle {
     addr: SocketAddr,
     url: String,
+    unix_socket: Option<UnixHttpSocketState>,
     origin_policy: Arc<RwLock<OriginPolicy>>,
     shutdown: Arc<AtomicBool>,
     event_bus: Arc<crate::event_bus::EventBus>,
@@ -181,6 +290,7 @@ impl HttpServerHandle {
         Ok(Self {
             addr,
             url,
+            unix_socket: None,
             origin_policy,
             shutdown,
             event_bus,
@@ -190,16 +300,165 @@ impl HttpServerHandle {
         })
     }
 
-    /// Returns the bound loopback socket address.
+    /// Starts the pure Unix Domain Socket HTTP/1.1 + SSE server at `socket_path` (`0600`)
+    /// without binding any TCP port.
+    #[cfg(unix)]
+    pub fn start_unix(
+        socket_path: &Path,
+        token: String,
+        origin_policy: Arc<RwLock<OriginPolicy>>,
+        router: Arc<HubRouter>,
+        on_origin_changed: Option<OriginChangedCallback>,
+        shutdown: Arc<AtomicBool>,
+    ) -> T3Result<Self> {
+        let raw_len = socket_path.as_os_str().as_bytes().len();
+        if raw_len > MAX_UNIX_SOCK_PATH_BYTES {
+            return Err(T3Error::Protocol(format!(
+                "Unix HTTP socket path exceeds {} bytes ({} bytes): {}",
+                MAX_UNIX_SOCK_PATH_BYTES,
+                raw_len,
+                socket_path.display()
+            )));
+        }
+        let parent = socket_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                T3Error::InvalidProjectScope(format!(
+                    "HTTP socket path must have a parent directory: {}",
+                    socket_path.display()
+                ))
+            })?;
+        let leaf = socket_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\0'))
+            .ok_or_else(|| {
+                T3Error::InvalidProjectScope(format!(
+                    "invalid HTTP socket filename: {}",
+                    socket_path.display()
+                ))
+            })?
+            .to_owned();
+
+        ensure_private_http_socket_dir(parent)?;
+        let dir_guard = SafePathGuard::new(parent)?;
+        verify_private_http_socket_dir(&dir_guard)?;
+        let canonical_socket_path = dir_guard.anchor().join(&leaf);
+
+        let canonical_len = canonical_socket_path.as_os_str().as_bytes().len();
+        if canonical_len > MAX_UNIX_SOCK_PATH_BYTES {
+            return Err(T3Error::Protocol(format!(
+                "Unix HTTP socket path exceeds {} bytes ({} bytes): {}",
+                MAX_UNIX_SOCK_PATH_BYTES,
+                canonical_len,
+                canonical_socket_path.display()
+            )));
+        }
+
+        let lock_leaf = format!("{leaf}.lock");
+        let instance_lock =
+            FlockGuard::try_lock_exclusive_in_guard(&dir_guard, Path::new(&lock_leaf)).map_err(
+                |err| match err {
+                    T3Error::LockBusy { .. } => T3Error::LockBusy {
+                        path: canonical_socket_path.clone(),
+                    },
+                    other => other,
+                },
+            )?;
+
+        let _ = dir_guard.assert_no_symlink_segments(Path::new(&leaf), true)?;
+        prepare_http_unix_socket_slot(&canonical_socket_path)?;
+
+        let listener = UnixListener::bind(&canonical_socket_path)?;
+        let bound_dev_ino = match lock_and_verify_http_unix_socket(&canonical_socket_path) {
+            Ok(dev_ino) => dev_ino,
+            Err(err) => {
+                drop(listener);
+                let _ = remove_if_socket(&canonical_socket_path);
+                return Err(err);
+            }
+        };
+
+        let drain = Arc::new(HttpDrainTracker::new());
+        let event_bus = Arc::clone(&router.event_bus);
+        let ctx = Arc::new(HttpContext {
+            token,
+            origin_policy: Arc::clone(&origin_policy),
+            reload_commit_lock: Mutex::new(()),
+            router,
+            on_origin_changed,
+            shutdown: Arc::clone(&shutdown),
+            drain: Arc::clone(&drain),
+            request_deadline: DEFAULT_REQUEST_DEADLINE,
+            sse_heartbeat: SSE_HEARTBEAT_INTERVAL,
+        });
+
+        let accept_shutdown = Arc::clone(&shutdown);
+        let accept_ctx = Arc::clone(&ctx);
+        let accept_thread = match thread::Builder::new()
+            .name("t3-daemon-http-uds-accept".to_owned())
+            .spawn(move || {
+                run_unix_accept_loop(listener, accept_ctx, accept_shutdown);
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                let _ = remove_if_socket(&canonical_socket_path);
+                return Err(T3Error::Other(format!(
+                    "failed to spawn Unix HTTP accept thread: {err}"
+                )));
+            }
+        };
+
+        Ok(Self {
+            addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            url: String::new(),
+            unix_socket: Some(UnixHttpSocketState {
+                socket_path: canonical_socket_path,
+                bound_dev_ino,
+                _instance_lock: Mutex::new(Some(instance_lock)),
+                cleaned_up: AtomicBool::new(false),
+            }),
+            origin_policy,
+            shutdown,
+            event_bus,
+            drain,
+            accept_thread: Mutex::new(Some(accept_thread)),
+            accept_stopped: AtomicBool::new(false),
+        })
+    }
+
+    /// Non-Unix compile guard for [`Self::start_unix`].
+    #[cfg(not(unix))]
+    pub fn start_unix(
+        _socket_path: &Path,
+        _token: String,
+        _origin_policy: Arc<RwLock<OriginPolicy>>,
+        _router: Arc<HubRouter>,
+        _on_origin_changed: Option<OriginChangedCallback>,
+        _shutdown: Arc<AtomicBool>,
+    ) -> T3Result<Self> {
+        Err(T3Error::Other(
+            "Unix Domain Socket HTTP server is only supported on Unix platforms".to_owned(),
+        ))
+    }
+
+    /// Returns the bound loopback socket address (or `0.0.0.0:0` in pure Unix socket mode).
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// Returns the bound HTTP base URL (`http://127.0.0.1:<port>`).
+    /// Returns the bound HTTP base URL (`http://127.0.0.1:<port>`, or `""` in pure Unix socket mode).
     #[must_use]
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Returns the bound Unix Domain Socket path when running in pure UDS mode, or `None` in TCP mode.
+    #[must_use]
+    pub fn socket_path(&self) -> Option<&Path> {
+        self.unix_socket.as_ref().map(|u| u.socket_path.as_path())
     }
 
     /// Returns a snapshot of the current [`OriginPolicy`].
@@ -211,15 +470,29 @@ impl HttpServerHandle {
             .unwrap_or_default()
     }
 
-    /// Signals shutdown, wakes all SSE waiters and `TcpListener::accept()`, and joins the accept thread.
+    /// Signals shutdown, wakes all SSE waiters and the accept listener, and joins the accept thread.
     pub fn signal_and_join_accept(&self) {
         if self.accept_stopped.swap(true, Ordering::AcqRel) {
             return;
         }
         self.shutdown.store(true, Ordering::Release);
         self.event_bus.notify_shutdown();
-        // Unblock blocking `TcpListener::accept()` immediately.
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+        match &self.unix_socket {
+            Some(unix_state) => {
+                #[cfg(unix)]
+                {
+                    let _ = UnixStream::connect(&unix_state.socket_path);
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = &unix_state.socket_path;
+                }
+            }
+            None => {
+                // Unblock blocking `TcpListener::accept()` immediately.
+                let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+            }
+        }
         if let Ok(mut guard) = self.accept_thread.lock()
             && let Some(handle) = guard.take()
         {
@@ -232,11 +505,35 @@ impl HttpServerHandle {
         self.drain.wait_drained(deadline);
     }
 
-    /// Signals shutdown, wakes the accept loop, joins the accept thread, and waits
-    /// up to `1500ms` for in-flight workers and SSE streams to drain.
+    /// Removes the owned Unix HTTP socket (if `(dev, ino)` still matches) and releases its flock.
+    pub fn cleanup_socket_and_lock(&self) {
+        let Some(unix_state) = &self.unix_socket else {
+            return;
+        };
+        if unix_state.cleaned_up.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            if let Ok(meta) = fs::symlink_metadata(&unix_state.socket_path)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_socket()
+                && (meta.dev(), meta.ino()) == unix_state.bound_dev_ino
+            {
+                let _ = fs::remove_file(&unix_state.socket_path);
+            }
+        }
+        if let Ok(mut lock_guard) = unix_state._instance_lock.lock() {
+            let _ = lock_guard.take();
+        }
+    }
+
+    /// Signals shutdown, wakes the accept loop, joins the accept thread, waits
+    /// up to `1500ms` for in-flight workers and SSE streams to drain, and cleans up any Unix socket.
     pub fn shutdown(&self) {
         self.signal_and_join_accept();
         self.wait_drained(Instant::now() + HTTP_SHUTDOWN_DRAIN_TIMEOUT);
+        self.cleanup_socket_and_lock();
     }
 }
 
@@ -258,6 +555,151 @@ struct HttpContext {
     sse_heartbeat: Duration,
 }
 
+#[cfg(unix)]
+fn ensure_private_http_socket_dir(dir: &Path) -> T3Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(T3Error::SymlinkEscape {
+                    path: dir.to_path_buf(),
+                });
+            }
+            if !meta.file_type().is_dir() {
+                return Err(T3Error::InvalidProjectScope(format!(
+                    "HTTP socket parent is not a directory: {}",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(err) => return Err(T3Error::Io(err)),
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_private_http_socket_dir(dir_guard: &SafePathGuard) -> T3Result<()> {
+    let _ = dir_guard.open_verified_dir(Path::new("."), false)?;
+    let meta = fs::symlink_metadata(dir_guard.anchor())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "HTTP socket parent is not a directory: {}",
+            dir_guard.anchor().display()
+        )));
+    }
+    if (meta.dev(), meta.ino()) != (dir_guard.dev(), dir_guard.ino()) {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "HTTP socket directory {} drifted during anchor verification",
+            dir_guard.anchor().display()
+        )));
+    }
+    let perm_bits = meta.mode() & 0o777;
+    if (perm_bits & 0o022) != 0 {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "HTTP socket directory {} has unsafe group/other write permissions ({:04o})",
+            dir_guard.anchor().display(),
+            perm_bits
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn prepare_http_unix_socket_slot(canonical_socket_path: &Path) -> T3Result<()> {
+    match fs::symlink_metadata(canonical_socket_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(T3Error::Io(err)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(T3Error::SymlinkEscape {
+                    path: canonical_socket_path.to_path_buf(),
+                });
+            }
+            if !meta.file_type().is_socket() {
+                return Err(T3Error::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to overwrite non-socket file at {}",
+                        canonical_socket_path.display()
+                    ),
+                )));
+            }
+            match UnixStream::connect(canonical_socket_path) {
+                Ok(_) => Err(T3Error::LockBusy {
+                    path: canonical_socket_path.to_path_buf(),
+                }),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    if let Ok(cur) = fs::symlink_metadata(canonical_socket_path) {
+                        if cur.file_type().is_symlink()
+                            || !cur.file_type().is_socket()
+                            || (cur.dev(), cur.ino()) != (meta.dev(), meta.ino())
+                        {
+                            return Err(T3Error::LockBusy {
+                                path: canonical_socket_path.to_path_buf(),
+                            });
+                        }
+                        fs::remove_file(canonical_socket_path)?;
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(T3Error::Io(e)),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock_and_verify_http_unix_socket(canonical_socket_path: &Path) -> T3Result<(u64, u64)> {
+    let before = fs::symlink_metadata(canonical_socket_path)?;
+    if before.file_type().is_symlink() {
+        return Err(T3Error::SymlinkEscape {
+            path: canonical_socket_path.to_path_buf(),
+        });
+    }
+    if !before.file_type().is_socket() {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "bound HTTP socket at {} failed type verification",
+            canonical_socket_path.display()
+        )));
+    }
+    fs::set_permissions(canonical_socket_path, fs::Permissions::from_mode(0o600))?;
+    let after = fs::symlink_metadata(canonical_socket_path)?;
+    if after.file_type().is_symlink()
+        || !after.file_type().is_socket()
+        || (after.mode() & 0o777) != 0o600
+        || (after.dev(), after.ino()) != (before.dev(), before.ino())
+    {
+        return Err(T3Error::InvalidProjectScope(format!(
+            "HTTP socket at {} drifted during 0600 permission lock",
+            canonical_socket_path.display()
+        )));
+    }
+    Ok((after.dev(), after.ino()))
+}
+
+#[cfg(unix)]
+fn remove_if_socket(canonical_socket_path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(canonical_socket_path)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_socket()
+    {
+        fs::remove_file(canonical_socket_path)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn reject_overload(stream: &TcpStream) -> io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_millis(100)))?;
     write_json_response(
@@ -267,6 +709,35 @@ fn reject_overload(stream: &TcpStream) -> io::Result<()> {
         None,
         &json!({ "ok": false, "code": "SERVER_BUSY", "error": "too many concurrent HTTP requests" }),
     )
+}
+
+fn reject_overload_stream(stream: &HttpStream) -> io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_millis(100)))?;
+    write_json_response(
+        stream,
+        503,
+        "Service Unavailable",
+        None,
+        &json!({ "ok": false, "code": "SERVER_BUSY", "error": "too many concurrent HTTP requests" }),
+    )
+}
+
+fn spawn_http_worker(stream: HttpStream, ctx: &Arc<HttpContext>) {
+    let Some(permit) = ctx.drain.try_acquire_http(MAX_HTTP_WORKERS) else {
+        let _ = reject_overload_stream(&stream);
+        return;
+    };
+
+    let worker_ctx = Arc::clone(ctx);
+    let spawned = thread::Builder::new()
+        .name("t3-daemon-http-worker".to_owned())
+        .spawn(move || handle_connection(stream, worker_ctx, permit));
+    if spawned.is_err() {
+        ctx.router
+            .counters
+            .http_spawn_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 fn run_accept_loop(listener: TcpListener, ctx: Arc<HttpContext>, shutdown: Arc<AtomicBool>) {
@@ -288,22 +759,31 @@ fn run_accept_loop(listener: TcpListener, ctx: Arc<HttpContext>, shutdown: Arc<A
         if shutdown.load(Ordering::Acquire) {
             break;
         }
+        spawn_http_worker(HttpStream::Tcp(stream), &ctx);
+    }
+}
 
-        let Some(permit) = ctx.drain.try_acquire_http(MAX_HTTP_WORKERS) else {
-            let _ = reject_overload(&stream);
-            continue;
-        };
-
-        let worker_ctx = Arc::clone(&ctx);
-        let spawned = thread::Builder::new()
-            .name("t3-daemon-http-worker".to_owned())
-            .spawn(move || handle_connection(stream, worker_ctx, permit));
-        if spawned.is_err() {
-            ctx.router
-                .counters
-                .http_spawn_failures
-                .fetch_add(1, Ordering::Relaxed);
+#[cfg(unix)]
+fn run_unix_accept_loop(listener: UnixListener, ctx: Arc<HttpContext>, shutdown: Arc<AtomicBool>) {
+    for incoming in listener.incoming() {
+        if shutdown.load(Ordering::Acquire) {
+            break;
         }
+        let stream = match incoming {
+            Ok(s) => s,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        spawn_http_worker(HttpStream::Unix(stream), &ctx);
     }
 }
 
@@ -332,7 +812,7 @@ enum ParseError {
     Closed,
 }
 
-fn write_parse_error(stream: &TcpStream, cors: Option<&str>, err: ParseError) {
+fn write_parse_error(stream: &HttpStream, cors: Option<&str>, err: ParseError) {
     match err {
         ParseError::Closed => {}
         ParseError::Timeout => {
@@ -374,8 +854,8 @@ fn write_parse_error(stream: &TcpStream, cors: Option<&str>, err: ParseError) {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, ctx: Arc<HttpContext>, http_permit: HttpWorkerPermit) {
-    let _ = stream.set_nodelay(true);
+fn handle_connection(mut stream: HttpStream, ctx: Arc<HttpContext>, http_permit: HttpWorkerPermit) {
+    stream.set_nodelay_if_tcp();
     let _ = stream.set_write_timeout(Some(DEFAULT_WRITE_TIMEOUT));
 
     let deadline = Instant::now() + ctx.request_deadline;
@@ -510,7 +990,7 @@ fn handle_connection(mut stream: TcpStream, ctx: Arc<HttpContext>, http_permit: 
     }
 }
 
-fn handle_hub_rpc(stream: &TcpStream, body: &[u8], cors: Option<&str>, router: &HubRouter) {
+fn handle_hub_rpc(stream: &HttpStream, body: &[u8], cors: Option<&str>, router: &HubRouter) {
     let parsed: Value = if body.iter().all(u8::is_ascii_whitespace) {
         Value::Object(Map::new())
     } else {
@@ -560,7 +1040,7 @@ fn handle_hub_rpc(stream: &TcpStream, body: &[u8], cors: Option<&str>, router: &
     let _ = write_json_response(stream, 200, "OK", cors, &result);
 }
 
-fn handle_reload(stream: &TcpStream, body: &[u8], cors: Option<&str>, ctx: &HttpContext) {
+fn handle_reload(stream: &HttpStream, body: &[u8], cors: Option<&str>, ctx: &HttpContext) {
     let parsed: Value = if body.iter().all(u8::is_ascii_whitespace) {
         Value::Object(Map::new())
     } else {
@@ -720,7 +1200,7 @@ fn handle_reload(stream: &TcpStream, body: &[u8], cors: Option<&str>, ctx: &Http
 }
 
 fn handle_sse(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     cors: Option<&str>,
     ctx: &HttpContext,
     http_permit: HttpWorkerPermit,
@@ -808,7 +1288,7 @@ fn handle_sse(
     }
 }
 
-fn read_http_head(stream: &mut TcpStream, deadline: Instant) -> Result<ParsedHead, ParseError> {
+fn read_http_head(stream: &mut HttpStream, deadline: Instant) -> Result<ParsedHead, ParseError> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 4096];
 
@@ -971,7 +1451,7 @@ fn resolve_body_framing(head: &ParsedHead) -> Result<BodyFraming, ParseError> {
 }
 
 fn read_http_body(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     framing: BodyFraming,
     leftover: &[u8],
     deadline: Instant,
@@ -1014,7 +1494,7 @@ fn read_http_body(
 }
 
 fn read_chunked_body(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     initial: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>, ParseError> {
@@ -1097,7 +1577,7 @@ fn read_chunked_body(
 }
 
 fn read_more_into(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     buf: &mut Vec<u8>,
     deadline: Instant,
 ) -> Result<(), ParseError> {
@@ -1146,8 +1626,8 @@ fn append_cors_headers(buf: &mut String, cors: Option<&str>) {
     }
 }
 
-fn write_empty_response(
-    mut stream: &TcpStream,
+fn write_empty_response<W: Write>(
+    mut stream: W,
     status: u16,
     reason: &str,
     cors: Option<&str>,
@@ -1160,8 +1640,8 @@ fn write_empty_response(
     stream.flush()
 }
 
-fn write_json_response(
-    mut stream: &TcpStream,
+fn write_json_response<W: Write>(
+    mut stream: W,
     status: u16,
     reason: &str,
     cors: Option<&str>,
@@ -1288,6 +1768,7 @@ mod tests {
             socket_path: root.join("hubd.sock"),
             http_url: "http://127.0.0.1:0".to_owned(),
             token: "tok".to_owned(),
+            http_socket_path: None,
         }));
         Ok(Arc::new(HubRouter::new(HubRouterServices {
             memory_vault,
@@ -1715,6 +2196,188 @@ mod tests {
         assert_eq!(s_new, 403);
 
         server.shutdown();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_http_server_serves_rpc_reload_sse_without_tcp_and_cleans_up_socket() -> T3Result<()> {
+        use std::io::BufRead;
+
+        fn send_raw_unix_and_read(
+            sock: &Path,
+            raw: &str,
+            half_close_write: bool,
+        ) -> T3Result<(u16, String)> {
+            let mut stream = UnixStream::connect(sock)?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.write_all(raw.as_bytes())?;
+            stream.flush()?;
+            if half_close_write {
+                let _ = stream.shutdown(Shutdown::Write);
+            }
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp)?;
+            let (head, body) = resp
+                .split_once("\r\n\r\n")
+                .ok_or_else(|| T3Error::Protocol(format!("malformed response: {resp}")))?;
+            let status: u16 = head
+                .lines()
+                .next()
+                .and_then(|l| l.split(' ').nth(1))
+                .and_then(|c| c.parse().ok())
+                .ok_or_else(|| T3Error::Protocol("missing status".to_owned()))?;
+            Ok((status, body.to_owned()))
+        }
+
+        let dir = TestDir::new("uds-http")?;
+        let router = make_test_router(&dir.0)?;
+        let token = "d".repeat(64);
+
+        // 1. Overlong socket path (> 103 bytes) is rejected cleanly without panic.
+        let overlong = dir.0.join(format!("{}.sock", "x".repeat(110)));
+        assert!(overlong.as_os_str().as_bytes().len() > MAX_UNIX_SOCK_PATH_BYTES);
+        assert!(
+            HttpServerHandle::start_unix(
+                &overlong,
+                token.clone(),
+                Arc::new(RwLock::new(OriginPolicy::new(None, None))),
+                Arc::clone(&router),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .is_err()
+        );
+
+        let sock_dir = dir.0.join("run");
+        fs::create_dir_all(&sock_dir)?;
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700))?;
+        let sock_path = sock_dir.join("http.sock");
+
+        // 2. Existing regular file at socket_path MUST NOT be deleted and MUST return Err.
+        fs::write(&sock_path, b"regular-file")?;
+        assert!(
+            HttpServerHandle::start_unix(
+                &sock_path,
+                token.clone(),
+                Arc::new(RwLock::new(OriginPolicy::new(None, None))),
+                Arc::clone(&router),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&sock_path)?, b"regular-file");
+        fs::remove_file(&sock_path)?;
+
+        // 3. Stale dead Unix socket IS safely cleaned up on bind.
+        {
+            let stale = UnixListener::bind(&sock_path)?;
+            drop(stale);
+        }
+        assert!(sock_path.exists());
+
+        let reload_hits = Arc::new(AtomicUsize::new(0));
+        let reload_hits_cb = Arc::clone(&reload_hits);
+        let on_changed: OriginChangedCallback = Arc::new(move |_| {
+            reload_hits_cb.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let server = HttpServerHandle::start_unix(
+            &sock_path,
+            token.clone(),
+            Arc::new(RwLock::new(OriginPolicy::new(None, None))),
+            Arc::clone(&router),
+            Some(on_changed),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+
+        // Pure UDS mode binds ZERO TCP port: url() is empty, local_addr().port() == 0, socket_path is Some.
+        assert_eq!(server.url(), "");
+        assert_eq!(server.local_addr().port(), 0);
+        assert_eq!(server.socket_path(), Some(sock_path.as_path()));
+        let mode = fs::symlink_metadata(&sock_path)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // 4. Competing start_unix on active socket is rejected WITHOUT deleting active socket!
+        assert!(
+            HttpServerHandle::start_unix(
+                &sock_path,
+                token.clone(),
+                Arc::new(RwLock::new(OriginPolicy::new(None, None))),
+                Arc::clone(&router),
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .is_err()
+        );
+        assert!(sock_path.exists());
+
+        // 5. Auth check (missing X-T3-Hud-Token -> 403) & valid POST /hub-rpc -> 200.
+        let rpc_body = r#"{"action":"daemon:health","payload":{}}"#;
+        let (s_unauth, _) = send_raw_unix_and_read(
+            &sock_path,
+            &format!(
+                "POST /hub-rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{rpc_body}",
+                rpc_body.len()
+            ),
+            true,
+        )?;
+        assert_eq!(s_unauth, 403);
+
+        let (s_rpc, body_rpc) = send_raw_unix_and_read(
+            &sock_path,
+            &format!(
+                "POST /hub-rpc HTTP/1.1\r\nHost: localhost\r\nX-T3-Hud-Token: {token}\r\nContent-Length: {}\r\n\r\n{rpc_body}",
+                rpc_body.len()
+            ),
+            true,
+        )?;
+        assert_eq!(s_rpc, 200);
+        let v_rpc: Value =
+            serde_json::from_str(&body_rpc).map_err(|e| T3Error::Protocol(e.to_string()))?;
+        assert_eq!(v_rpc["ok"], true);
+
+        // 6. POST /reload updates OriginPolicy & fires callback.
+        let reload_body = r#"{"loopbackOrigin":"http://127.0.0.1:5173"}"#;
+        let (s_rel, _) = send_raw_unix_and_read(
+            &sock_path,
+            &format!(
+                "POST /reload HTTP/1.1\r\nHost: localhost\r\nX-T3-Hud-Token: {token}\r\nContent-Length: {}\r\n\r\n{reload_body}",
+                reload_body.len()
+            ),
+            true,
+        )?;
+        assert_eq!(s_rel, 200);
+        assert_eq!(reload_hits.load(Ordering::SeqCst), 1);
+
+        // 7. GET /events SSE over Unix socket streams `event: ready` and live events.
+        let mut sse_conn = UnixStream::connect(&sock_path)?;
+        sse_conn.set_read_timeout(Some(Duration::from_secs(2)))?;
+        write!(
+            sse_conn,
+            "GET /events HTTP/1.1\r\nHost: localhost\r\nX-T3-Hud-Token: {token}\r\n\r\n"
+        )?;
+        let mut sse_reader = io::BufReader::new(sse_conn);
+        let mut sse_banner = String::new();
+        while !sse_banner.contains("event: ready") {
+            let n = sse_reader.read_line(&mut sse_banner)?;
+            assert_ne!(n, 0);
+        }
+        router
+            .event_bus
+            .publish("plan:changed", json!({"uds": true}));
+        let mut event_frame = String::new();
+        while !event_frame.contains("event: plan:changed") {
+            let n = sse_reader.read_line(&mut event_frame)?;
+            assert_ne!(n, 0);
+        }
+
+        // 8. Shutdown wakes SSE + accept loop and deletes http.sock cleanly.
+        server.shutdown();
+        assert!(!sock_path.exists(), "http.sock must be removed on shutdown");
+        assert_eq!(server.drain.counts.lock().ok().map(|v| *v), Some((0, 0)));
         Ok(())
     }
 }

@@ -18,6 +18,10 @@ pub enum Error {
     AdvisorNeedsInteraction,
     #[error("deadline exceeded")]
     Deadline,
+    #[error("backend CLI not found: {0}")]
+    CliNotFound(String),
+    #[error("unix socket path length {actual} bytes exceeds {max}-byte sun_path limit")]
+    SocketPathTooLong { actual: usize, max: usize },
     #[error("source unavailable")]
     Unavailable,
     #[error("sqlite operation failed")]

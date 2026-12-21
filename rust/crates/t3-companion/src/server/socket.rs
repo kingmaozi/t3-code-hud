@@ -16,6 +16,9 @@ use std::{
 };
 use t3_core::SafePathGuard;
 
+/// Conservative `sockaddr_un.sun_path` byte limit (macOS is 104 bytes including NUL).
+pub const MAX_UNIX_SOCK_PATH_BYTES: usize = 103;
+
 pub(super) fn current_euid() -> libc::uid_t {
     // SAFETY: geteuid has no preconditions.
     unsafe { libc::geteuid() }
@@ -77,11 +80,25 @@ fn socket_stat(dir: BorrowedFd<'_>, leaf: &CStr) -> io::Result<libc::stat> {
 }
 
 pub fn bind(path: &Path) -> Result<UnixListener> {
+    let raw_len = path.as_os_str().as_bytes().len();
+    if raw_len > MAX_UNIX_SOCK_PATH_BYTES {
+        return Err(Error::SocketPathTooLong {
+            actual: raw_len,
+            max: MAX_UNIX_SOCK_PATH_BYTES,
+        });
+    }
     let guard = socket_dir(path)?;
     let leaf = path.file_name().ok_or(Error::Invalid)?;
     let (dir, name) = guard.open_parent_dirfd(Path::new(leaf), false)?;
     let name = CString::new(name.as_bytes()).map_err(|_| Error::Invalid)?;
     let path = guard.anchor().join(leaf);
+    let canonical_len = path.as_os_str().as_bytes().len();
+    if canonical_len > MAX_UNIX_SOCK_PATH_BYTES {
+        return Err(Error::SocketPathTooLong {
+            actual: canonical_len,
+            max: MAX_UNIX_SOCK_PATH_BYTES,
+        });
+    }
     match socket_stat(dir.as_fd(), &name) {
         Ok(stale) => {
             if !matches!(UnixStream::connect(&path),Err(e) if e.kind()==io::ErrorKind::ConnectionRefused)
@@ -211,6 +228,36 @@ mod tests {
         let mode = path.symlink_metadata()?.permissions().mode();
         fs::remove_dir_all(dir)?;
         assert_eq!(mode & 0o077, 0);
+        Ok(())
+    }
+    #[test]
+    fn bind_enforces_103_byte_sun_path_limit() -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let short_dir = std::env::temp_dir().join(format!("c103-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&short_dir);
+        fs::DirBuilder::new().mode(0o700).create(&short_dir)?;
+        let short_sock = short_dir.join("s.sock");
+        assert!(short_sock.as_os_str().as_bytes().len() <= MAX_UNIX_SOCK_PATH_BYTES);
+        let listener = bind(&short_sock)?;
+        drop(listener);
+        let _ = fs::remove_dir_all(&short_dir);
+
+        let overlong = Path::new("/tmp").join(format!("{}.sock", "x".repeat(105)));
+        let actual_len = overlong.as_os_str().as_bytes().len();
+        assert!(actual_len > MAX_UNIX_SOCK_PATH_BYTES);
+        let err = match bind(&overlong) {
+            Ok(_) => return Err(Error::Invalid),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            Error::SocketPathTooLong {
+                actual,
+                max: MAX_UNIX_SOCK_PATH_BYTES
+            } if actual == actual_len
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains(&actual_len.to_string()) && msg.contains("103"));
         Ok(())
     }
 }

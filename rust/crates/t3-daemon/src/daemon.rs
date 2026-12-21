@@ -95,6 +95,9 @@ pub struct DaemonConfig {
     pub builtin_plugins_dir: PathBuf,
     /// Unix Domain Socket path (`<run_dir>/hubd.sock`).
     pub socket_path: PathBuf,
+    /// Optional pure-UDS HTTP/1.1 + SSE socket path (`--http-socket <path>`).
+    /// When `Some`, disables loopback TCP binding (`http_url == ""`) and serves HTTP/SSE over UDS.
+    pub http_socket_path: Option<PathBuf>,
     /// Loopback HTTP listen port (`0` = OS-assigned ephemeral port).
     pub http_port: u16,
     /// Optional host PID to monitor; daemon shuts down automatically when this PID exits.
@@ -165,6 +168,7 @@ impl DaemonConfig {
             vault_dir,
             builtin_plugins_dir,
             socket_path,
+            http_socket_path: None,
             http_port: 0,
             watch_pid,
             watch_interval_ms,
@@ -275,6 +279,7 @@ impl HubDaemon {
             socket_path: config.socket_path.clone(),
             http_url: String::new(),
             token: token.clone(),
+            http_socket_path: None,
         }));
 
         let watch_pid_i32 = config
@@ -328,21 +333,33 @@ impl HubDaemon {
             token: token.clone(),
             socket_path: bound_socket_path.clone(),
             http_url: RwLock::new(String::new()),
+            http_socket_path: RwLock::new(None),
         });
 
         let publisher_cb = Arc::clone(&publisher);
         let on_origin_changed: OriginChangedCallback =
             Arc::new(move |policy: &OriginPolicy| publisher_cb.publish(policy));
 
-        // 2. Start loopback HTTP/1.1 + SSE server.
-        let http_server = match HttpServerHandle::start(
-            config.http_port,
-            token.clone(),
-            Arc::clone(&origin_policy),
-            Arc::clone(&router),
-            Some(on_origin_changed),
-            Arc::clone(&shutdown),
-        ) {
+        // 2. Start HTTP/1.1 + SSE server (pure UDS when `http_socket_path` is set, else loopback TCP).
+        let started_http = match config.http_socket_path.as_deref() {
+            Some(http_sock) => HttpServerHandle::start_unix(
+                http_sock,
+                token.clone(),
+                Arc::clone(&origin_policy),
+                Arc::clone(&router),
+                Some(on_origin_changed),
+                Arc::clone(&shutdown),
+            ),
+            None => HttpServerHandle::start(
+                config.http_port,
+                token.clone(),
+                Arc::clone(&origin_policy),
+                Arc::clone(&router),
+                Some(on_origin_changed),
+                Arc::clone(&shutdown),
+            ),
+        };
+        let http_server = match started_http {
             Ok(srv) => srv,
             Err(err) => {
                 uds_server.shutdown();
@@ -351,12 +368,17 @@ impl HubDaemon {
         };
 
         let http_url = http_server.url().to_owned();
+        let bound_http_socket = http_server.socket_path().map(Path::to_path_buf);
         if let Ok(mut m) = meta.write() {
             m.socket_path = bound_socket_path.clone();
             m.http_url = http_url.clone();
+            m.http_socket_path = bound_http_socket.clone();
         }
         if let Ok(mut u) = publisher.http_url.write() {
             *u = http_url.clone();
+        }
+        if let Ok(mut hs) = publisher.http_socket_path.write() {
+            *hs = bound_http_socket;
         }
 
         // 3. Publish atomic 0600 `hub-bridge.json` & `hub-bridge-<watchPid>.json`.
@@ -562,6 +584,12 @@ impl DaemonHandle {
         &self.socket_path
     }
 
+    /// Returns the canonical HTTP/SSE Unix Domain Socket path when started with `--http-socket`.
+    #[must_use]
+    pub fn http_socket_path(&self) -> Option<&Path> {
+        self.http_server.socket_path()
+    }
+
     /// Returns the runtime directory path.
     #[must_use]
     pub fn run_dir(&self) -> &Path {
@@ -630,6 +658,7 @@ impl DaemonHandle {
         {
             let _ = worker.join();
         }
+        self.http_server.cleanup_socket_and_lock();
         self.uds_server.cleanup_socket_and_lock();
         self.publisher.cleanup_if_owned();
     }
@@ -757,6 +786,7 @@ struct BridgeRecordPublisher {
     token: String,
     socket_path: PathBuf,
     http_url: RwLock<String>,
+    http_socket_path: RwLock<Option<PathBuf>>,
 }
 
 impl BridgeRecordPublisher {
@@ -770,12 +800,13 @@ impl BridgeRecordPublisher {
 
     fn publish(&self, policy: &OriginPolicy) -> T3Result<()> {
         let url = self.http_url.read().map(|g| g.clone()).unwrap_or_default();
-        if url.is_empty() {
+        let http_sock = self.http_socket_path.read().ok().and_then(|g| g.clone());
+        if url.is_empty() && http_sock.is_none() {
             return Err(T3Error::Other(
                 "cannot publish bridge record before HTTP server binds".to_owned(),
             ));
         }
-        let payload = json!({
+        let mut payload = json!({
             "url": url,
             "token": self.token,
             "pid": self.pid,
@@ -784,6 +815,12 @@ impl BridgeRecordPublisher {
             "loopbackOrigin": policy.loopback_origin(),
             "socketPath": self.socket_path.to_string_lossy(),
         });
+        if let (Some(sock), Some(obj)) = (http_sock.as_ref(), payload.as_object_mut()) {
+            obj.insert(
+                "httpSocketPath".to_owned(),
+                Value::String(sock.to_string_lossy().into_owned()),
+            );
+        }
         let encoded = serde_json::to_vec(&payload)
             .map_err(|err| T3Error::Protocol(format!("serialize bridge record failed: {err}")))?;
 
@@ -948,17 +985,21 @@ fn resolve_daemon_retention_scope(config: &DaemonConfig) -> Result<DaemonRetenti
             .map_err(|err| format!("hud_dir failed symlink/dir verification: {err}"))?;
     }
 
+    let mut excluded_paths = vec![
+        config.vault_dir.clone(),
+        config.vault_dir.join("index.sqlite"),
+        config.run_dir.clone(),
+        config.socket_path.clone(),
+        config.builtin_plugins_dir.clone(),
+        config.hub_dir.join("memory"),
+        config.hub_dir.join("task-plans"),
+        config.plugin_dir.join("config.json"),
+    ];
+    if let Some(ref http_sock) = config.http_socket_path {
+        excluded_paths.push(http_sock.clone());
+    }
     let policy = RetentionPolicy {
-        excluded_paths: vec![
-            config.vault_dir.clone(),
-            config.vault_dir.join("index.sqlite"),
-            config.run_dir.clone(),
-            config.socket_path.clone(),
-            config.builtin_plugins_dir.clone(),
-            config.hub_dir.join("memory"),
-            config.hub_dir.join("task-plans"),
-            config.plugin_dir.join("config.json"),
-        ],
+        excluded_paths,
         ..Default::default()
     };
     Ok(DaemonRetentionScope {
@@ -1296,6 +1337,7 @@ mod tests {
             socket_path: run.join("fixture.sock"),
             http_url: url,
             token: token.clone(),
+            http_socket_path: None,
         }));
         let runtime = DaemonUpdaterRuntime::with_transport(
             plugin.clone(),
@@ -1554,6 +1596,7 @@ mod tests {
             vault_dir,
             builtin_plugins_dir,
             socket_path,
+            http_socket_path: None,
             http_port: 0,
             watch_pid: None,
             watch_interval_ms: 100,
@@ -2008,6 +2051,7 @@ mod tests {
             vault_dir,
             builtin_plugins_dir: plugin_dir.join("plugins"),
             socket_path: run_dir.join("hubd.sock"),
+            http_socket_path: None,
             http_port: 0,
             watch_pid: None,
             watch_interval_ms: 100,
@@ -2123,6 +2167,7 @@ mod tests {
             vault_dir,
             builtin_plugins_dir: plugin_dir.join("plugins"),
             socket_path: run_dir.join("hubd.sock"),
+            http_socket_path: None,
             http_port: 0,
             watch_pid: None,
             watch_interval_ms: 100,
@@ -2190,6 +2235,7 @@ mod tests {
             vault_dir: active_vault.clone(),
             builtin_plugins_dir: plugin_dir.join("plugins"),
             socket_path: run_dir.join("hubd.sock"),
+            http_socket_path: None,
             http_port: 0,
             watch_pid: None,
             watch_interval_ms: 100,
@@ -2267,6 +2313,7 @@ mod tests {
             vault_dir,
             builtin_plugins_dir: plugin_dir.join("plugins"),
             socket_path: run_dir.join("hubd.sock"),
+            http_socket_path: None,
             http_port: 0,
             watch_pid: None,
             watch_interval_ms: 100,
@@ -2332,6 +2379,76 @@ mod tests {
         );
         assert!(!sock_path.exists());
         assert!(!bridge_path.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_http_socket_mode_publishes_bridge_records_without_tcp_and_cleans_up() -> T3Result<()>
+    {
+        use std::os::unix::net::UnixStream;
+
+        let dir = ShortTempDir::new("http-sock")?;
+        let mut cfg = test_config(&dir.0);
+        let http_sock_req = cfg.run_dir.join("http.sock");
+        let self_pid = std::process::id();
+        cfg.http_socket_path = Some(http_sock_req);
+        cfg.watch_pid = Some(self_pid);
+
+        let handle = HubDaemon::start(cfg)?;
+        assert_eq!(handle.http_url(), "");
+        let bound_http_sock = handle
+            .http_socket_path()
+            .ok_or_else(|| T3Error::Other("expected http_socket_path in UDS mode".to_owned()))?
+            .to_path_buf();
+        assert!(bound_http_sock.exists());
+
+        // Both hub-bridge.json and hub-bridge-<watchPid>.json include `httpSocketPath` and `url: ""`.
+        for fname in [
+            SHARED_BRIDGE_FILE.to_owned(),
+            format!("hub-bridge-{self_pid}.json"),
+        ] {
+            let raw = fs::read(handle.run_dir().join(&fname))?;
+            let val: Value =
+                serde_json::from_slice(&raw).map_err(|e| T3Error::Protocol(e.to_string()))?;
+            assert_eq!(val["url"], "");
+            assert_eq!(
+                val["httpSocketPath"].as_str(),
+                Some(bound_http_sock.to_string_lossy().as_ref())
+            );
+        }
+
+        // POST /reload over http.sock updates loopbackOrigin and preserves httpSocketPath in bridge JSON.
+        let reload_body = r#"{"loopbackOrigin":"http://127.0.0.1:5173"}"#;
+        let mut stream = UnixStream::connect(&bound_http_sock)?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        write!(
+            stream,
+            "POST /reload HTTP/1.1\r\nHost: localhost\r\nX-T3-Hud-Token: {}\r\nContent-Length: {}\r\n\r\n{reload_body}",
+            handle.token(),
+            reload_body.len()
+        )?;
+        stream.flush()?;
+        let mut resp = String::new();
+        let _ = stream.read_to_string(&mut resp)?;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "reload resp: {resp}");
+
+        let updated_bridge: Value =
+            serde_json::from_slice(&fs::read(handle.run_dir().join(SHARED_BRIDGE_FILE))?)
+                .map_err(|e| T3Error::Protocol(e.to_string()))?;
+        assert_eq!(updated_bridge["loopbackOrigin"], "http://127.0.0.1:5173");
+        assert_eq!(
+            updated_bridge["httpSocketPath"].as_str(),
+            Some(bound_http_sock.to_string_lossy().as_ref())
+        );
+
+        let uds_sock = handle.socket_path().to_path_buf();
+        let run_dir = handle.run_dir().to_path_buf();
+        handle.shutdown();
+        assert!(!bound_http_sock.exists());
+        assert!(!uds_sock.exists());
+        assert!(!run_dir.join(SHARED_BRIDGE_FILE).exists());
+        assert!(!run_dir.join(format!("hub-bridge-{self_pid}.json")).exists());
         Ok(())
     }
 }

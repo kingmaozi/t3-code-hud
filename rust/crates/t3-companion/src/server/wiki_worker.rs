@@ -8,6 +8,62 @@ use t3_telemetry::store::open_readonly_sqlite;
 
 const MAX_WORKER_COMPILE_FAILURES: u8 = 3;
 
+/// RAII cancellation combiner that propagates either an RPC-scoped cancel token
+/// or a daemon-wide shutdown token into a unified [`AtomicBool`] within `<= 25ms`,
+/// unparking and joining its watcher thread immediately on drop.
+pub struct CombinedCancel {
+    flag: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    watcher: Option<thread::JoinHandle<()>>,
+}
+
+impl CombinedCancel {
+    #[must_use]
+    pub fn new(a: Arc<AtomicBool>, b: Arc<AtomicBool>) -> Self {
+        let initial = a.load(Ordering::Acquire) || b.load(Ordering::Acquire);
+        let flag = Arc::new(AtomicBool::new(initial));
+        let done = Arc::new(AtomicBool::new(initial));
+        let watcher = if initial {
+            None
+        } else {
+            let flag_w = Arc::clone(&flag);
+            let done_w = Arc::clone(&done);
+            thread::Builder::new()
+                .name("companion-wiki-cancel".into())
+                .spawn(move || {
+                    while !done_w.load(Ordering::Acquire) {
+                        if a.load(Ordering::Acquire) || b.load(Ordering::Acquire) {
+                            flag_w.store(true, Ordering::Release);
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(25));
+                    }
+                })
+                .ok()
+        };
+        Self {
+            flag,
+            done,
+            watcher,
+        }
+    }
+
+    #[must_use]
+    pub fn token(&self) -> &AtomicBool {
+        &self.flag
+    }
+}
+
+impl Drop for CombinedCancel {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(handle) = self.watcher.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
 struct InflightGuard<'a> {
     service: &'a Service,
     project_key: String,
@@ -89,6 +145,7 @@ impl Service {
         cfg: &Settings,
         root: Option<&Path>,
         state: Option<&Path>,
+        rpc_cancel: &Arc<AtomicBool>,
     ) -> Result<Value> {
         let mode_raw = match p.get("mode") {
             None | Some(Value::Null) => None,
@@ -122,16 +179,22 @@ impl Service {
         Session::read(&db.db, s)?.apply_model(&mut compile_cfg)?;
         drop(slot);
 
-        // Stage 2: lock-free LLM invocation (single attempt within 55s / 65s RPC budget).
-        let cancel = AtomicBool::new(false);
+        // Stage 2: lock-free LLM invocation (single attempt within 55s / 65s RPC budget),
+        // combining RPC-scoped cancel and process shutdown signals.
+        let shutdown = self.shutdown_token();
+        let combined = CombinedCancel::new(Arc::clone(rpc_cancel), Arc::clone(&shutdown));
         let output = wiki_compiler::invoke_runner(
             self.runner.as_ref(),
             &compile_cfg,
             &prompt,
             &schema,
-            &cancel,
+            combined.token(),
             1,
         )?;
+        drop(combined);
+        if rpc_cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return Err(Error::Unavailable);
+        }
 
         // Stage 3: re-open DB, post-verify, and atomically verify blocked_count == 0
         // and forgotten_digest stability inside BEGIN IMMEDIATE before committing.
@@ -162,6 +225,7 @@ impl Service {
         p: &Value,
         s: &ScopeKey,
         cfg: &Settings,
+        rpc_cancel: &Arc<AtomicBool>,
     ) -> Result<Value> {
         if s.environment_id != "local" || p["remote"] == true {
             if action.ends_with(":dismissAlert")
@@ -200,7 +264,7 @@ impl Service {
             .or_else(|| self.state_path.get().map(PathBuf::as_path));
         if action.ends_with(":compile") {
             let root = Self::resolve_root(p, s, state)?;
-            return self.compile_manual(p, s, cfg, root.as_deref(), state);
+            return self.compile_manual(p, s, cfg, root.as_deref(), state, rpc_cancel);
         }
         let mut slot = None;
         let db = self.store(s, cfg, &mut slot)?;

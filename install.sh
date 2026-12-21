@@ -277,11 +277,15 @@ def reject_json_constant(value):
 
 # Match the source/destination pairs in t3-daemon/src/assets.rs. Only open
 # repository paths from this list, never paths supplied by the executable.
-assets = {
+core_assets = {
     "src/renderer-ui.js": "renderer-base.js",
     "src/hub-drawer-ui.js": "hub-drawer-ui.js",
     "plugins/t3-hub-memory/ui.js": "plugins/t3-hub-memory/ui.js",
     "plugins/t3-hub-memory/plugin.json": "plugins/t3-hub-memory/plugin.json",
+}
+companion_assets = {
+    "plugins/t3-hub-companion/ui.js": "plugins/t3-hub-companion/ui.js",
+    "plugins/t3-hub-companion/plugin.json": "plugins/t3-hub-companion/plugin.json",
 }
 mode, source, bin_dir, repo, release = sys.argv[1:]
 
@@ -304,14 +308,17 @@ def verify_binary(executable):
             raise ValueError(f"version mismatch: expected {release}, received {version.get('version')!r}")
 
     reported = version.get("assets")
-    if not isinstance(reported, list) or len(reported) != len(assets):
-        raise ValueError("expected four embedded assets")
+    all_assets = {**core_assets, **companion_assets}
+    if not isinstance(reported, list) or len(reported) not in (len(core_assets), len(all_assets)):
+        raise ValueError("expected six embedded assets")
+    assets = all_assets if len(reported) == len(all_assets) else core_assets
     for source_path, name in assets.items():
         file_path = os.path.join(repo, source_path)
         if not os.path.isfile(file_path):
-            plugin_dir = os.path.join(repo, "plugins/t3-hub-memory")
-            if source_path.startswith("plugins/") and not os.path.isdir(plugin_dir):
-                raise ValueError(f"Missing required official plugin directory: {plugin_dir}")
+            if source_path.startswith("plugins/"):
+                plugin_dir = os.path.dirname(file_path)
+                if not os.path.isdir(plugin_dir):
+                    raise ValueError(f"Missing required official plugin directory: {plugin_dir}")
             raise ValueError(f"Missing required file: {file_path}")
         with open(file_path, "rb") as asset_file:
             content = asset_file.read()
@@ -483,6 +490,15 @@ for pf in plugin.json backend.cjs ui.js; do
   stage_add_file "$SCRIPT_DIR/plugins/t3-hub-memory/$pf" "plugins/t3-hub-memory/$pf"
 done
 
+# Stage official bundled plugins (plugins/t3-hub-companion/) — mandatory
+if [[ ! -d "$SCRIPT_DIR/plugins/t3-hub-companion" ]]; then
+  echo "[t3-hud] Missing required official plugin directory: $SCRIPT_DIR/plugins/t3-hub-companion" >&2
+  exit 1
+fi
+for pf in plugin.json ui.js; do
+  stage_add_file "$SCRIPT_DIR/plugins/t3-hub-companion/$pf" "plugins/t3-hub-companion/$pf"
+done
+
 # Validate syntax of every staged .cjs and .js file with node --check before touching DEST_DIR
 while IFS= read -r rel_path; do
   [[ -n "$rel_path" ]] || continue
@@ -498,6 +514,7 @@ done < "$STAGE_REL_LIST"
 
 if [[ -L "$DEST_DIR/plugins" ]]; then rm -f "$DEST_DIR/plugins"; fi
 if [[ -L "$DEST_DIR/plugins/t3-hub-memory" ]]; then rm -f "$DEST_DIR/plugins/t3-hub-memory"; fi
+if [[ -L "$DEST_DIR/plugins/t3-hub-companion" ]]; then rm -f "$DEST_DIR/plugins/t3-hub-companion"; fi
 
 # Atomic commit: back up existing files into $ROLLBACK_DIR, then mv -f from $STAGE_DIR
 STAGE_COMMIT_ACTIVE=1
@@ -853,6 +870,9 @@ RUST_BIN_STATUS=""
 if ! check_or_install_rust_hub install "$RUST_BIN_SOURCE"; then
   rust_build_guidance
   exit 1
+fi
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  xattr -d com.apple.quarantine "$BIN_DIR/t3-hub" 2>/dev/null || true
 fi
 RUST_BIN_STATUS="installed ($BIN_DIR/t3-hub)"
 

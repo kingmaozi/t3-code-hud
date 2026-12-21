@@ -2,7 +2,7 @@
 // Bounded React-fiber traversal of #root; payloads carry text + attachment
 // [name, mimeType] metadata only — never image/binary bytes or URLs.
 
-import { isRecord, sameEnvironment } from "./types";
+import { buildCompanionScope, isRecord, sameEnvironment, type CompanionScopeInput, type CompanionScopeResult } from "./types";
 
 export interface RemoteAttachmentMeta { readonly name: string; readonly mimeType: string; }
 
@@ -36,10 +36,40 @@ function str(v: unknown): string { return typeof v === "string" ? v : ""; }
 function num(v: unknown): number { return typeof v === "number" && Number.isFinite(v) ? v : 0; }
 function rec(v: unknown): Rec { return isRecord(v) ? v : {}; }
 
+function fnv1aHex(text: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
 function createdValue(item: Rec): string | number | null {
   const v = item["createdAt"] ?? item["created_at"] ?? item["timestamp"] ?? item["createdAtMs"] ?? item["createdMs"];
   if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
   if (typeof v === "string" && v.trim()) return v.trim();
+  if (v instanceof Date || Object.prototype.toString.call(v) === "[object Date]") {
+    try {
+      const ms = Date.prototype.getTime.call(v);
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    } catch { /* fall through */ }
+  }
+  if (isRecord(v)) {
+    const ms = v["epochMilliseconds"] ?? v["epochMillis"] ?? v["ms"];
+    if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) return ms;
+    const toIso = (v as { toISOString?: () => unknown }).toISOString;
+    if (typeof toIso === "function") {
+      try {
+        const iso = toIso.call(v);
+        if (typeof iso === "string" && iso.trim()) return iso.trim();
+      } catch { /* ignore */ }
+    }
+    const valOf = (v as { valueOf?: () => unknown }).valueOf;
+    if (typeof valOf === "function") {
+      try {
+        const raw = valOf.call(v);
+        if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+      } catch { /* ignore */ }
+    }
+  }
   return null;
 }
 
@@ -110,18 +140,29 @@ function firstArray(...values: unknown[]): Rec[] {
 
 function itemStatus(item: Rec): string { return str(item["status"]).toLowerCase(); }
 
+const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(["running", "starting", "in_progress", "queued", "pending"]);
+const INTERRUPTED_RUN_STATUSES: ReadonlySet<string> = new Set(["interrupted", "cancelled", "canceled"]);
+const SETTLED_REQ_STATUSES: ReadonlySet<string> = new Set(["resolved", "completed", "cancelled", "canceled", "rejected", "approved", "dismissed"]);
+
 function payloadFrom(raw: Rec, threadId: string, messages: readonly RemoteProjectionMessage[], sequence: number): RemoteProjectionPayload {
   const thread = rec(raw["thread"]);
   const items = firstArray(raw["turnItems"], raw["items"], raw["visibleTurnItems"]);
   const subagents = Array.isArray(raw["subagents"]) ? raw["subagents"].map((x) => rec(x)) : [];
   const waitingItem = items.some((it) => { const s = itemStatus(it); return s === "waiting" || s === "waiting_user"; });
   const runningItem = items.some((it) => itemStatus(it) === "running");
-  const interruptedItem = items.some((it) => { const s = itemStatus(it); return s === "interrupted" || s === "cancelled" || s === "canceled"; });
+  const interruptedItem = items.some((it) => INTERRUPTED_RUN_STATUSES.has(itemStatus(it)));
+  const runs = Array.isArray(raw["runs"]) ? raw["runs"].map((x) => rec(x)).filter((r) => Object.keys(r).length > 0 && itemStatus(r) !== "rolled_back") : [];
+  const lastRunStatus = runs.length ? itemStatus(runs[runs.length - 1]!) : "";
+  const runningRun = ACTIVE_RUN_STATUSES.has(lastRunStatus);
+  const interruptedRun = INTERRUPTED_RUN_STATUSES.has(lastRunStatus);
+  const streamingMsg = messages.some((m) => !m.deleted && m.streaming === true);
+  const runtimeReqs = Array.isArray(raw["runtimeRequests"]) ? raw["runtimeRequests"].map((x) => rec(x)).filter((r) => Object.keys(r).length > 0) : [];
+  const pendingRuntimeReq = runtimeReqs.some((r) => r["resolvedAt"] == null && !SETTLED_REQ_STATUSES.has(itemStatus(r)));
   return {
     threadId, sequence, messages, full: true,
-    waitingUser: raw["waitingUser"] === true || thread["waitingUser"] === true || waitingItem,
-    interrupted: raw["interrupted"] === true || thread["interrupted"] === true || interruptedItem,
-    running: raw["running"] === true || raw["isRunning"] === true || thread["running"] === true || runningItem,
+    waitingUser: raw["waitingUser"] === true || thread["waitingUser"] === true || waitingItem || pendingRuntimeReq,
+    interrupted: raw["interrupted"] === true || thread["interrupted"] === true || interruptedItem || interruptedRun,
+    running: raw["running"] === true || raw["isRunning"] === true || thread["running"] === true || runningItem || runningRun || streamingMsg,
     activeSubagent: raw["activeSubagent"] === true || num(raw["activeSubagentCount"]) > 0 || subagents.some((s) => itemStatus(s) === "running"),
   };
 }
@@ -211,8 +252,75 @@ export function projectionIdentity(raw: Rec, expectedEnv: string): ProjectionIde
   const flags = sources.flatMap(s => [s["remote"], s["isRemote"]]);
   const remoteFlag = flags.includes(true);
   const local = !remoteFlag && (flags.includes(false) || sources.some(s => s["isLocal"] === true));
+  let worktreeId = trees[0] || spaces[0] || "";
+  if (!worktreeId && projects[0] && Object.prototype.hasOwnProperty.call(thread, "worktreePath")) {
+    const wt = thread["worktreePath"];
+    if (typeof wt === "string" && wt.trim()) worktreeId = `wt:${fnv1aHex(wt.trim())}`;
+    else if (wt === null || (typeof wt === "string" && !wt.trim())) worktreeId = "main";
+  }
   return { environmentId, projectId: projects[0] || (trees.length ? spaces[0] : "") || "",
-    worktreeId: trees[0] || spaces[0] || "", local, remoteFlag };
+    worktreeId, local, remoteFlag };
+}
+
+export interface RemoteFallbackEntry {
+  readonly epoch: number;
+  readonly envId: string;
+  readonly threadId: string;
+  readonly scope: Record<string, string>;
+  readonly source: Rec;
+}
+
+export function applyRemoteFallback(
+  resolved: { readonly input: CompanionScopeInput; readonly source: Rec | null },
+  fallback: RemoteFallbackEntry | null,
+  epoch: number,
+): { input: CompanionScopeInput; source: Rec | null } {
+  const tid = resolved.input.threadId?.trim() || "";
+  const env = resolved.input.routeEnvId?.trim() || resolved.input.environmentId?.trim() || "";
+  if (!fallback || fallback.epoch !== epoch || !resolved.input.remote || fallback.threadId !== tid || !env || !sameEnvironment(fallback.envId, env)) return resolved;
+  const built = buildCompanionScope(resolved.input);
+  if (built.ok && buildRemoteProjectionPayload(resolved.source, tid, JSON.stringify(built.scope))) return resolved;
+  if (!built.ok && built.reason !== "remote_scope_incomplete") return resolved;
+  return {
+    input: {
+      ...resolved.input, remote: true, environmentId: fallback.scope["environmentId"],
+      projectId: resolved.input.projectId || fallback.scope["projectId"],
+      worktreeId: resolved.input.worktreeId || fallback.scope["worktreeId"],
+    },
+    source: fallback.source,
+  };
+}
+
+export function matchRemoteRpcFallback(
+  input: CompanionScopeInput, envId: string, threadId: string, fetched: Rec, epoch: number,
+): { readonly entry: RemoteFallbackEntry; readonly built: Extract<CompanionScopeResult, { ok: true }>; readonly payload: RemoteProjectionPayload } | null {
+  const ident = projectionIdentity(fetched, envId);
+  if (!ident) return null;
+  if ((input.projectId && ident.projectId && input.projectId !== ident.projectId) ||
+      (input.worktreeId && ident.worktreeId && input.worktreeId !== ident.worktreeId)) return null;
+  const nextInput: CompanionScopeInput = {
+    ...input, remote: true, environmentId: ident.environmentId || envId,
+    projectId: input.projectId || ident.projectId, worktreeId: input.worktreeId || ident.worktreeId,
+  };
+  const built = buildCompanionScope(nextInput);
+  if (!built.ok || !built.remote) return null;
+  const payload = buildRemoteProjectionPayload(fetched, threadId, JSON.stringify(built.scope));
+  if (!payload) return null;
+  return { entry: { epoch, envId, threadId, scope: built.scope, source: fetched }, built, payload };
+}
+
+export async function fetchRemoteProjectionViaRpc(envId: string, threadId: string): Promise<Rec | null> {
+  const env = envId.trim(), tid = threadId.trim();
+  if (!env || !tid || typeof window === "undefined" || typeof window.__t3HudRemoteRpc !== "function") return null;
+  try {
+    const res = await window.__t3HudRemoteRpc(env, "orchestration.getThreadProjection", { threadId: tid }, 4500);
+    if (!res?.ok || !isRecord(res.value)) return null;
+    const val = res.value;
+    if (!matchesThread(val, tid) || !projectionIdentity(val, env)) return null;
+    return { ...val, environmentId: env };
+  } catch {
+    return null;
+  }
 }
 
 function fiberItemsOf(state: Rec, proj: Rec): Rec[] {

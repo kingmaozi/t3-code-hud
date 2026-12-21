@@ -15,7 +15,7 @@ import {
 } from "./remote-projection";
 import { createGhostSuggestController, type GhostSuggestController } from "./ghost-suggest";
 import { createGhostCandidateStore } from "./ghost-candidate";
-import { computeAutopilotEffective, createScopeTracker, getCompanionScopeFlags, nextInitialBackendKey, resetScopedViewState, resolveDisposeAutoStop, restoreTabSuggestion, scopeResetOpts, scopeRouteHint, createL2Trigger, createTabFollowups } from "./scope";
+import { computeAutopilotEffective, createScopeTracker, getCompanionScopeFlags, needsRemoteTabFollowup, nextInitialBackendKey, resetScopedViewState, resolveDisposeAutoStop, restoreTabSuggestion, scopeResetOpts, scopeRouteHint, createL2Trigger, createTabFollowups } from "./scope";
 import { humanizeAdvisorTrigger } from "./types";
 import { buildAnalyzeExtra, narrowFinalV3, narrowSessionMeta, narrowStrategyCard } from "./protocol-v3";
 import { buildCompanionScope, companionErrorCode, extractRouteEnvId, narrowMessages, narrowSettings } from "./types";
@@ -32,7 +32,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const doc = typeof document !== "undefined" ? document : null;
   let disposed = false;
   const scopeTracker = createScopeTracker();
-  let sseTimer: ReturnType<typeof setTimeout> | null = null;
+  let sseTimer: ReturnType<typeof setTimeout> | null = null, lastRemoteFollowup = "";
   const listenDisposers: Array<() => void> = [];
   const scopeFlags = getCompanionScopeFlags();
   const refs: SupervisionRefs = { autoArmedScopePayload: scopeFlags.ownedAutoPayload, initialBackendKey: "", scopeSwitched: false };
@@ -76,6 +76,8 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       const built = client.scopeNow(), curKey = stableThreadKey(built), curSig = built.ok ? scopeSignatureOf(built.scope) : "";
       refs.initialBackendKey = nextInitialBackendKey({ prev: refs.initialBackendKey, curKey, curSig, hasLocalRef: Boolean(refs.autoArmedScopePayload && stableThreadKeyOfPayload(refs.autoArmedScopePayload) === curKey), scopeSwitched: refs.scopeSwitched, ts: state.threadState, l2Enabled: state.settings?.supervision.l2AutoSendExperimental, scopeFlags });
       void controls?.maybeAutoSupervise(); maybeRunL2(); ghostCtrl?.revalidate(); restoreTab();
+      const rKey = !doc?.hidden ? needsRemoteTabFollowup(client, ghostCtrl, isTaskRunning, isAutopilotEffective) : "";
+      if (rKey && rKey !== lastRemoteFollowup) { lastRemoteFollowup = rKey; followups.schedule(true); }
     },
     isPanelsClosed: () => bubble?.isVisible() !== true,
     readRemoteProjection,
@@ -171,7 +173,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const syncScope = (built: ReturnType<typeof client.scopeNow>): boolean => {
     const move = scopeTracker.sync(built, scopeEventKey(built), scopeRouteHint(ctx));
     if (!move.changed) return false;
-    liveTaskRunning = false; cancelRefresh();
+    liveTaskRunning = false; lastRemoteFollowup = ""; cancelRefresh();
     if (move.prevKey) refs.scopeSwitched = true;
     client.bumpEpoch(); client.clearInflight(); controls?.onScopeSwitch();
     if (move.prevPayload && !flow?.hasManualInflight(move.prevPayload)) client.cancelScope(move.prevPayload);
@@ -233,12 +235,12 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     },
     onTaskRuntime: (running) => {
       if (running === null || isDisposed()) return;
-      const finished = liveTaskRunning && !running;
+      const finished = (liveTaskRunning || (client.scopeNow().remote && state.threadState?.sync?.state === "running")) && !running;
       liveTaskRunning = running;
       if (running) { followups.cancel(); ghostCtrl?.confirmSending(); ghostCtrl?.revalidate(); }
       if (!finished || doc?.hidden) return;
       scheduleRefresh(400);
-      followups.schedule();
+      followups.schedule(client.scopeNow().remote);
     },
     disposePlugin, listenDisposers,
   });

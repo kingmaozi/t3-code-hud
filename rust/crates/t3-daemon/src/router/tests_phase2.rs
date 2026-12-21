@@ -169,6 +169,7 @@ fn router_dispatches_phase2_context_memory_setup_config_git_and_artifact_rpcs() 
             socket_path: dir.0.join("hubd.sock"),
             http_url: "http://127.0.0.1:0".to_owned(),
             token: "test-token".to_owned(),
+            http_socket_path: None,
         })),
     });
 

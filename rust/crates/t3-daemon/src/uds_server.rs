@@ -1131,6 +1131,7 @@ mod tests {
             socket_path: root.join("run").join("hubd.sock"),
             http_url: "http://127.0.0.1:0".to_owned(),
             token: "test-token".to_owned(),
+            http_socket_path: None,
         }));
         Ok(Arc::new(HubRouter::new(HubRouterServices {
             memory_vault,

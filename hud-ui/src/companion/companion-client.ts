@@ -5,7 +5,7 @@ import {
   type CompanionAction, type CompanionAdvisorAdvice, type CompanionAdvisorSettings, type CompanionAdvisorStatus, type CompanionBrief, type CompanionClaim, type CompanionFinal, type CompanionMessage, type CompanionModelPreset, type CompanionRoute,
   type CompanionSettings, type CompanionThreadState, type CompanionScopeInput, type CompanionScopeResult, type CompanionRedactionOutcome, type CompanionProbeResult, type CompanionStatus,
 } from "./types";
-import { buildRemoteProjectionPayload, type createRemoteProjectionReader } from "./remote-projection";
+import { applyRemoteFallback, buildRemoteProjectionPayload, fetchRemoteProjectionViaRpc, matchRemoteRpcFallback, type RemoteFallbackEntry, type createRemoteProjectionReader } from "./remote-projection";
 import { applySuperviseWriteResult, clearedChatThreadState, mergeStaleThreadMeta, resolveSession, verifiedLocalEnvId } from "./scope";
 import { narrowChatHistory, type CompanionChatTurn } from "./chat-history";
 import { normalizeRiskAlert, sameRisk, wikiRpcPayload } from "./wiki-panel";
@@ -88,7 +88,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   const state = createCompanionViewState();
   let epoch = 0, loadedScope: LoadedScope | null = null, superviseIntentGen = 0, superviseDesired: boolean | null = null, knownLocalEnvId = "";
   const inflight = new Map<string, Promise<Record<string, unknown>>>(), renderAll = hooks.renderAll ?? (() => { hooks.syncMascot(); hooks.renderPanes(); });
-  const session = () => { const v = verifiedLocalEnvId(ctx); if (v && (!knownLocalEnvId || v !== "local")) knownLocalEnvId = v; return resolveSession(ctx, hooks.readRemoteProjection, knownLocalEnvId); };
+  const session = () => { const v = verifiedLocalEnvId(ctx); if (v && (!knownLocalEnvId || v !== "local")) knownLocalEnvId = v; return applyRemoteFallback(resolveSession(ctx, hooks.readRemoteProjection, knownLocalEnvId), remoteFallback, epoch); };
   const currentScopeInput = (): CompanionScopeInput => session().input;
   const scopeNow = (): CompanionScopeResult => buildCompanionScope(currentScopeInput());
   const rawRequest = async (action: CompanionAction, payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -117,7 +117,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     return run;
   };
 
-  let lastReportedScopeKey = "", lastReportedSequence = -1, configVersion = 0, observedChangedSig = "", observedChangedSeq = -1, observedChanged = 0, steadySkipped = false;
+  let lastReportedScopeKey = "", lastReportedSequence = -1, configVersion = 0, observedChangedSig = "", observedChangedSeq = -1, observedChanged = 0, steadySkipped = false, remoteFallback: RemoteFallbackEntry | null = null;
   let ledgerGeneration = 0, briefGeneration = 0, briefWriteSeq = 0, chatGeneration = 0, chatWritesInflight = 0;
   const negotiated = () => isProtocolV3(state.statusProtocolVersion, state.threadProtocolVersion);
   const syncThreadMeta = (raw: Record<string, unknown>, sigNow: string, remote: boolean, prev = state.threadState): void => {
@@ -168,23 +168,27 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     if (action === "companion:analyze" || action === "companion:rewrite") { state.lastSupervision = narrowSupervisionOutcome(res["supervision"]); state.lastExecutionDraft = narrowExecutionDraft(res); }
   };
   const ensureRemoteProjection = async (resolved = session()): Promise<EnsureRemoteProjectionResult> => {
-    const { input, source } = resolved;
-    const built = buildCompanionScope(input);
-    if (!built.ok) { hooks.onScopeIncomplete(built.reason); return "incomplete"; }
+    const { input, source } = resolved, atEpoch = epoch, version = configVersion;
+    let built = buildCompanionScope(input);
+    if (!built.ok && !(built.remote && built.reason === "remote_scope_incomplete")) { hooks.onScopeIncomplete(built.reason); return "incomplete"; }
     if (!built.remote) return "not_remote";
-    const threadId = built.scope["threadId"] ?? "", scopeKey = JSON.stringify(built.scope);
-    const payload = buildRemoteProjectionPayload(source, threadId, scopeKey);
-    if (!payload) { hooks.onScopeIncomplete("remote_projection_unavailable"); return "unavailable"; }
+    const threadId = input.threadId?.trim() || "";
+    let payload = built.ok ? buildRemoteProjectionPayload(source, threadId, JSON.stringify(built.scope)) : null, pendingFallback: RemoteFallbackEntry | null = null;
+    if (!payload) {
+      const envId = input.routeEnvId?.trim() || input.environmentId?.trim() || "", fetched = envId && envId !== "local" && threadId ? await fetchRemoteProjectionViaRpc(envId, threadId) : null;
+      if (hooks.isDisposed() || epoch !== atEpoch || version !== configVersion) return "stale";
+      const matched = fetched ? matchRemoteRpcFallback(input, envId, threadId, fetched, atEpoch) : null;
+      if (!matched) { hooks.onScopeIncomplete(built.ok ? "remote_projection_unavailable" : built.reason); return built.ok ? "unavailable" : "incomplete"; }
+      built = matched.built; payload = matched.payload; pendingFallback = matched.entry;
+    }
+    if (!built.ok) { hooks.onScopeIncomplete(built.reason); return "incomplete"; }
+    const scopeKey = JSON.stringify(built.scope), prevFallback = remoteFallback;
     state.scopeHint = "";
-    const version = configVersion;
+    if (pendingFallback) remoteFallback = pendingFallback;
     if (scopeKey === lastReportedScopeKey && payload.sequence === lastReportedSequence) return "current";
     if (scopeKey === lastReportedScopeKey && payload.sequence < lastReportedSequence) return "stale";
-    const atEpoch = epoch;
-    const res = await send("companion:thread:reportRemoteProjection", { ...built.scope, projection: payload }, true);
-    if (hooks.isDisposed() || epoch !== atEpoch || version !== configVersion) return "stale";
-    lastReportedScopeKey = scopeKey; lastReportedSequence = payload.sequence;
-    syncThreadMeta(res, scopeSignatureOf(built.scope), built.remote);
-    return "reported";
+    try { const res = await send("companion:thread:reportRemoteProjection", { ...built.scope, projection: payload }, true); if (hooks.isDisposed() || epoch !== atEpoch || version !== configVersion) return "stale"; lastReportedScopeKey = scopeKey; lastReportedSequence = payload.sequence; syncThreadMeta(res, scopeSignatureOf(built.scope), built.remote); return "reported"; }
+    catch (e) { if (pendingFallback && remoteFallback === pendingFallback) remoteFallback = prevFallback; throw e; }
   };
   const callRpc: CompanionClient["callRpc"] = (action, extra = {}, opts = {}) => {
     const wiki = action === "companion:wiki:get" || action === "companion:wiki:dismissAlert" || action === "companion:wiki:compile" || action === "companion:wiki:boundarySet";
@@ -373,21 +377,22 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     try { return await callRpc("companion:strategy:apply", payload, { op: "strategy-apply", target, liveBase: true, ...(livePatch ? { livePatch } : {}) }); }
     catch (error) { if (companionErrorCode(error) === "REVISION_CONFLICT") await reloadStrategyIfLive(target); throw error; }
   };
-  const loadThreadInner = async (forceFull: boolean): Promise<void> => {
+  const loadThreadInner = async (forceFull: boolean, retried = false): Promise<void> => {
     if (hooks.isDisposed()) return;
-    const resolved = session(), built = buildCompanionScope(resolved.input);
+    const resolved = session();
+    let built = buildCompanionScope(resolved.input);
     hooks.syncScope(built);
     const atEpoch = epoch;
-    if (!built.ok) { hooks.onScopeIncomplete(built.reason); renderAll(); return; }
+    if (!built.ok && !(built.remote && built.reason === "remote_scope_incomplete")) { hooks.onScopeIncomplete(built.reason); renderAll(); return; }
     let skipThreadState = false;
     if (built.remote) {
       let reported: EnsureRemoteProjectionResult;
       try { reported = await ensureRemoteProjection(resolved); }
       catch (error) { if (atEpoch === epoch && !hooks.isDisposed()) { hooks.fail(error); renderAll(); } return; }
-      if (reported === "reported") skipThreadState = true;
+      if (reported === "reported") { skipThreadState = true; built = buildCompanionScope(session().input); }
       else if (reported !== "current") { if (epoch === atEpoch && !hooks.isDisposed()) renderAll(); return; }
     } else if (pendingStop) await pendingStop; // Release the old slot before reading or arming the next local scope.
-    if (epoch !== atEpoch || hooks.isDisposed()) return;
+    if (epoch !== atEpoch || hooks.isDisposed() || !built.ok) return;
     const prevTs = state.threadState, sigNow = scopeSignatureOf(built.scope), firstForScope = loadedScope?.sig !== sigNow;
     const steady = !forceFull && !built.remote && !firstForScope && !!prevTs && hooks.isPanelsClosed?.() === true;
     steadySkipped = steady;
@@ -426,6 +431,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     if (strategyRes.status === "fulfilled" && strategyRes.value) syncCard(strategyRes.value);
     if (!skipThreadState && threadRes.status === "rejected") hooks.fail(threadRes.reason);
     const nextTs = state.threadState;
+    if (built.remote && !skipThreadState && !retried && nextTs && (!nextTs.sync || nextTs.sync.sequence <= 0)) { lastReportedScopeKey = ""; lastReportedSequence = -1; await loadThreadInner(true, true); return; }
     if (steady && prevTs && nextTs && (nextTs.sync?.sequence !== prevTs.sync?.sequence || nextTs.sessionRevision !== prevTs.sessionRevision || nextTs.revision !== prevTs.revision || nextTs.generation !== prevTs.generation)) {
       await loadThreadInner(true); return;
     }
@@ -480,7 +486,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   return {
     state, scopeNow, currentScopeInput, callRpc, ensureRemoteProjection, cancelScope, stopScope, bumpCancelGeneration,
     loadedScope: () => loadedScope, briefWriteSeq: (): number => briefWriteSeq,
-    epoch: () => epoch, bumpEpoch: (): void => { epoch++; loadedScope = null; state.threadProtocolVersion = 0; state.sessionMeta = null; state.strategyCard = null; briefGeneration++; chatGeneration++; chatWritesInflight = 0; superviseIntentGen++; superviseDesired = null; observedChangedSig = ""; observedChangedSeq = -1; observedChanged = 0; steadySkipped = false; },
+    epoch: () => epoch, bumpEpoch: (): void => { epoch++; loadedScope = null; remoteFallback = null; state.threadProtocolVersion = 0; state.sessionMeta = null; state.strategyCard = null; briefGeneration++; chatGeneration++; chatWritesInflight = 0; superviseIntentGen++; superviseDesired = null; observedChangedSig = ""; observedChangedSeq = -1; observedChanged = 0; steadySkipped = false; },
     clearInflight: () => inflight.clear(), loadSettings, loadModelsAndStatus, loadAdvisorStatus, loadThread: (opts) => loadThreadInner(opts?.steady !== true), needsFullRefresh: (): boolean => steadySkipped,
     isConfigSaving: (): boolean => pendingSettings > 0 || settingChange, saveSettings,
     protocolVersion: () => negotiated() ? 3 : 0, isProtocolV3: negotiated,

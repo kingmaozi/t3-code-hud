@@ -15,6 +15,26 @@ pub enum Backend {
     ClaudeCode,
     Codex,
 }
+
+impl Backend {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MuseCode => "muse-code",
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+        }
+    }
+
+    #[must_use]
+    pub const fn cli_binary_name(self) -> &'static str {
+        match self {
+            Self::MuseCode => "muse",
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Supervision {
@@ -248,6 +268,34 @@ impl Settings {
         }
         Ok(())
     }
+    #[must_use]
+    pub fn smart_default(available: &[Backend]) -> Self {
+        let mut cfg = Self::default();
+        if available.contains(&Backend::MuseCode) {
+            return cfg;
+        }
+        if available.contains(&Backend::ClaudeCode) {
+            cfg.backend = Backend::ClaudeCode;
+            cfg.model_id = "claude-sonnet-5-5".into();
+            cfg.effort = "max".into();
+        } else if available.contains(&Backend::Codex) {
+            cfg.backend = Backend::Codex;
+            cfg.model_id = "gpt-6.3-astra".into();
+            cfg.effort = "max".into();
+        }
+        cfg
+    }
+
+    #[must_use]
+    pub fn auto_detect_backend_enabled_for(raw: Option<&str>) -> bool {
+        !raw.map(str::trim).is_some_and(|v| {
+            v.eq_ignore_ascii_case("0")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no")
+        })
+    }
+
     pub fn save(&self, hub: &Path) -> Result<()> {
         self.validate()?;
         let bytes = serde_json::to_vec_pretty(self)?;
@@ -261,7 +309,12 @@ impl Settings {
     pub fn load(hub: &Path) -> Result<Self> {
         let dir = SafePathGuard::open_or_create_dir_no_follow(&hub.join("companion"))?;
         if !dir.anchor().join("config.json").try_exists()? {
-            return Ok(Self::default());
+            let env_raw = std::env::var("T3_COMPANION_AUTO_DETECT_BACKEND").ok();
+            if !Self::auto_detect_backend_enabled_for(env_raw.as_deref()) {
+                return Ok(Self::default());
+            }
+            let available = crate::runner::detect_available_backends();
+            return Ok(Self::smart_default(&available));
         }
         let mut config: Self =
             serde_json::from_slice(&dir.read_regular_limited("config.json", 262144)?)?;

@@ -45,6 +45,9 @@ fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
 }
 const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(3);
 const MAX_HISTORY_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_REMOTE_PREWARM_QUEUE: usize = 64;
+const MAX_DISMISSED_TAB_ENTRIES: usize = 256;
+const MAX_REMOTE_PREWARM_WAIT: Duration = Duration::from_millis(100);
 
 fn restore_turn_field(turn: &mut Value, field: &str, vault: &SessionVault) -> bool {
     let next = turn[field]
@@ -292,6 +295,7 @@ impl Queue {
 }
 pub struct Service {
     state_path: std::sync::OnceLock<PathBuf>,
+    shutdown: Mutex<Arc<AtomicBool>>,
     wiki_inflight: Mutex<std::collections::HashSet<String>>,
     wiki_fail: Mutex<HashMap<(String, String), u8>>,
     hub: PathBuf,
@@ -303,6 +307,11 @@ pub struct Service {
     projects: Mutex<HashMap<String, Arc<Mutex<ProjectState>>>>,
     advisor_status: Mutex<Option<(Instant, bool)>>,
     tab_policy_epoch: AtomicU64,
+    remote_prewarm: (
+        Mutex<std::collections::VecDeque<(ScopeKey, i64)>>,
+        std::sync::Condvar,
+    ),
+    dismissed_tab: Mutex<HashMap<ScopeKey, i64>>,
 }
 impl Service {
     pub fn new(hub: &Path, runner: Arc<dyn CompanionRunner>) -> Result<Self> {
@@ -339,11 +348,15 @@ impl Service {
         scout: Arc<dyn github_scout::ScoutFetcher>,
     ) -> Result<Self> {
         let config = Settings::load(hub)?;
+        if let Ok(policy) = config.policy() {
+            let _ = SessionVault::new(policy);
+        }
         if config.backend == config::Backend::ClaudeCode {
             let _ = route(&config);
         }
         Ok(Self {
             state_path: Default::default(),
+            shutdown: Mutex::default(),
             wiki_inflight: Mutex::default(),
             wiki_fail: Mutex::default(),
             hub: hub.into(),
@@ -355,7 +368,101 @@ impl Service {
             advisor_status: Mutex::default(),
             queues: Mutex::default(),
             tab_policy_epoch: AtomicU64::new(0),
+            remote_prewarm: Default::default(),
+            dismissed_tab: Mutex::default(),
         })
+    }
+    pub fn set_shutdown(&self, stop: Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.shutdown.lock() {
+            *guard = stop;
+        }
+        self.remote_prewarm.1.notify_all();
+    }
+    pub(crate) fn shutdown_token(&self) -> Arc<AtomicBool> {
+        self.shutdown
+            .lock()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_default()
+    }
+    pub(super) fn enqueue_remote_prewarm(&self, scope: ScopeKey, seq: i64) {
+        let (queue_lock, cv) = &self.remote_prewarm;
+        if let Ok(mut q) = queue_lock.lock() {
+            if let Some(entry) = q.iter_mut().find(|(s, _)| *s == scope) {
+                entry.1 = seq;
+            } else {
+                while q.len() >= MAX_REMOTE_PREWARM_QUEUE {
+                    q.pop_front();
+                }
+                q.push_back((scope, seq));
+            }
+            cv.notify_one();
+        }
+    }
+    pub(super) fn remove_remote_prewarm(&self, scope: &ScopeKey) {
+        if let Ok(mut q) = self.remote_prewarm.0.lock() {
+            q.retain(|(s, _)| s != scope);
+        }
+    }
+    pub(super) fn drain_remote_prewarm(&self) -> Vec<(ScopeKey, i64)> {
+        if let Ok(mut q) = self.remote_prewarm.0.lock() {
+            q.drain(..).collect()
+        } else {
+            Vec::new()
+        }
+    }
+    pub(super) fn wait_remote_prewarm(&self, timeout: Duration) -> bool {
+        let capped = timeout.min(MAX_REMOTE_PREWARM_WAIT);
+        let (queue_lock, cv) = &self.remote_prewarm;
+        let Ok(guard) = queue_lock.lock() else {
+            return false;
+        };
+        if !guard.is_empty() {
+            return true;
+        }
+        if self.shutdown_token().load(Ordering::Acquire) {
+            return false;
+        }
+        cv.wait_timeout(guard, capped)
+            .is_ok_and(|(g, _)| !g.is_empty())
+    }
+    fn record_tab_dismissed(&self, scope: ScopeKey, seq: i64) {
+        if seq <= 0 {
+            return;
+        }
+        if let Ok(mut map) = self.dismissed_tab.lock() {
+            if !map.contains_key(&scope)
+                && map.len() >= MAX_DISMISSED_TAB_ENTRIES
+                && let Some(victim) = map.iter().min_by_key(|(_, s)| **s).map(|(k, _)| k.clone())
+            {
+                map.remove(&victim);
+            }
+            let slot = map.entry(scope).or_insert(seq);
+            *slot = (*slot).max(seq);
+        }
+    }
+    pub(super) fn is_tab_dismissed(&self, scope: &ScopeKey, seq: i64) -> bool {
+        self.dismissed_tab
+            .lock()
+            .ok()
+            .and_then(|map| map.get(scope).copied())
+            .is_some_and(|dismissed_seq| dismissed_seq >= seq)
+    }
+    fn queue_for_scope(&self, scope: &ScopeKey) -> Result<Arc<Queue>> {
+        let mut queues = lock(&self.queues)?;
+        if queues.len() >= 64 && !queues.contains_key(scope) {
+            if let Some(key) = queues
+                .iter()
+                .find(|(_, v)| {
+                    Arc::strong_count(v) == 1 && v.state.try_lock().is_ok_and(|s| !s.supervising())
+                })
+                .map(|(k, _)| k.clone())
+            {
+                queues.remove(&key);
+            } else {
+                return Err(Error::Unavailable);
+            }
+        }
+        Ok(queues.entry(scope.clone()).or_default().clone())
     }
     fn clear(&self) -> Result<()> {
         self.tab_policy_epoch.fetch_add(1, Ordering::SeqCst);
@@ -368,6 +475,10 @@ impl Service {
             lock(project)?.cancel_advisor(None);
         }
         queues.clear();
+        drop(queues);
+        lock(&self.remote_prewarm.0)?.clear();
+        self.remote_prewarm.1.notify_all();
+        lock(&self.dismissed_tab)?.clear();
         Ok(())
     }
     pub fn dispatch(&self, action: &str, p: &Value) -> Value {
@@ -379,7 +490,7 @@ impl Service {
                 v
             }
             Err(e) => {
-                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::AdvisorNeedsInteraction=>"ADVISOR_NEEDS_INTERACTION",Error::Deadline=>"DEADLINE_EXCEEDED",Error::ConstraintOverflow=>"SIZE_LIMIT_EXCEEDED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
+                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::AdvisorNeedsInteraction=>"ADVISOR_NEEDS_INTERACTION",Error::Deadline=>"DEADLINE_EXCEEDED",Error::ConstraintOverflow=>"SIZE_LIMIT_EXCEEDED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::SocketPathTooLong{..}|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",Error::CliNotFound(_)=>"CLI_NOT_FOUND",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
             }
         }
     }
@@ -397,8 +508,9 @@ impl Service {
             }
             "companion:models:list" => return Ok(json!({"models":builtin_model_presets()})),
             "companion:status" => {
+                let available_backends = crate::runner::detect_available_backends();
                 return Ok(
-                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true},"pid":std::process::id(),"backend":settings.backend,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
                 );
             }
             "companion:config:get" => return Ok(json!({"config":*settings})),
@@ -468,6 +580,13 @@ impl Service {
                         lock(project)?.cancel_advisor(None);
                     }
                 }
+                if security {
+                    if let Ok(mut q) = self.remote_prewarm.0.lock() {
+                        q.clear();
+                    }
+                } else if muted_changed && let Ok(mut q) = self.remote_prewarm.0.lock() {
+                    q.retain(|(s, _)| !next.muted_threads.contains(&s.thread_id));
+                }
                 *settings = next;
                 return Ok(json!({"config":*settings}));
             }
@@ -514,26 +633,23 @@ impl Service {
         ) {
             let cfg = settings.clone();
             drop(settings);
-            return self.wiki_request(action, p, &scope, &cfg);
-        }
-        let queue = {
-            let mut queues = lock(&self.queues)?;
-            if queues.len() >= 64 && !queues.contains_key(&scope) {
-                if let Some(key) = queues
-                    .iter()
-                    .find(|(_, v)| {
-                        Arc::strong_count(v) == 1
-                            && v.state.try_lock().is_ok_and(|s| !s.supervising())
-                    })
-                    .map(|(k, _)| k.clone())
-                {
-                    queues.remove(&key);
-                } else {
-                    return Err(Error::Unavailable);
+            if action == "companion:wiki:compile" {
+                let queue = self.queue_for_scope(&scope)?;
+                let cancel = lock(&queue.generation)?.clone();
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(json!({"ok":false,"code":"CANCELLED"}));
                 }
+                let res = self.wiki_request(action, p, &scope, &cfg, &cancel);
+                return if cancel.load(Ordering::Acquire) {
+                    Ok(json!({"ok":false,"code":"CANCELLED"}))
+                } else {
+                    res
+                };
             }
-            queues.entry(scope.clone()).or_default().clone()
-        };
+            let idle_cancel = Arc::new(AtomicBool::new(false));
+            return self.wiki_request(action, p, &scope, &cfg, &idle_cancel);
+        }
+        let queue = self.queue_for_scope(&scope)?;
         if action == "companion:supervise:stop" {
             let (stop_level, _) = parse_supervise_params(p)?;
             if !(stop_level == Some(SupervisionLevel::L1) && queue.level() == SupervisionLevel::L2)
@@ -587,6 +703,7 @@ impl Service {
             };
         }
         if action == "companion:chat:clear" {
+            self.remove_remote_prewarm(&scope);
             queue.cancel_active(false)?;
             queue.cancel_tab()?;
         }
@@ -601,11 +718,33 @@ impl Service {
         if let Some(seq) = state.report["sequence"].as_i64().filter(|&s| s > 0) {
             queue.cancel_tab_if_older(seq)?;
         }
-        if (action == "companion:chat:clear"
-            || (action == "companion:session:apply" && p["op"] == "dismissTabSuggestion"))
+        let current_seq = state.report["sequence"]
+            .as_i64()
+            .filter(|&s| s > 0)
+            .or_else(|| {
+                let db = state.store.as_ref()?;
+                let key = scope.canonical().ok()?;
+                db.db
+                    .query_row(
+                        "SELECT sequence FROM sync_cursors WHERE scope_key=?",
+                        [key],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .ok()
+                    .filter(|&s| s > 0)
+            });
+        if action == "companion:chat:clear" && response.is_ok() {
+            queue.cancel_tab()?;
+            self.remove_remote_prewarm(&scope);
+        } else if action == "companion:session:apply"
+            && p["op"] == "dismissTabSuggestion"
             && response.is_ok()
         {
             queue.cancel_tab()?;
+            self.remove_remote_prewarm(&scope);
+            if let Some(seq) = current_seq {
+                self.record_tab_dismissed(scope.clone(), seq);
+            }
         }
         queue.sync_level(&state);
         drop(state);
@@ -627,35 +766,37 @@ impl Service {
         {
             self.restore_sibling_history_turns(&scope, &cfg, body)?;
         }
-        if action == "companion:ledger:forget"
-            && response.is_ok()
-            && scope.environment_id == "local"
-        {
-            let siblings: Vec<(ScopeKey, Arc<Queue>)> = {
-                let queues = lock(&self.queues)?;
-                queues
-                    .iter()
-                    .filter(|&(s, _)| {
-                        s.environment_id == "local" && s.project_id == scope.project_id
-                    })
-                    .map(|(s, q)| (s.clone(), Arc::clone(q)))
-                    .collect()
-            };
-            let raw_term = p["term"].as_str().filter(|s| !s.trim().is_empty());
-            for (sibling_scope, sibling_queue) in siblings {
-                sibling_queue.cancel_tab()?;
-                if sibling_scope != scope
-                    && let Some(term) = raw_term
-                {
-                    let mut sibling_state = lock(&sibling_queue.state)?;
-                    if let Some(sibling_db) = sibling_state.store.as_mut() {
-                        sibling_db.add_forgotten_rule(&sibling_scope, term)?;
+        if action == "companion:ledger:forget" && response.is_ok() {
+            self.remove_remote_prewarm(&scope);
+            if scope.environment_id != "local" {
+                queue.cancel_tab()?;
+            } else {
+                let siblings: Vec<(ScopeKey, Arc<Queue>)> = {
+                    let queues = lock(&self.queues)?;
+                    queues
+                        .iter()
+                        .filter(|&(s, _)| {
+                            s.environment_id == "local" && s.project_id == scope.project_id
+                        })
+                        .map(|(s, q)| (s.clone(), Arc::clone(q)))
+                        .collect()
+                };
+                let raw_term = p["term"].as_str().filter(|s| !s.trim().is_empty());
+                for (sibling_scope, sibling_queue) in siblings {
+                    sibling_queue.cancel_tab()?;
+                    if sibling_scope != scope
+                        && let Some(term) = raw_term
+                    {
+                        let mut sibling_state = lock(&sibling_queue.state)?;
+                        if let Some(sibling_db) = sibling_state.store.as_mut() {
+                            sibling_db.add_forgotten_rule(&sibling_scope, term)?;
+                        }
                     }
                 }
+                let mut slot = None;
+                let db = self.store(&scope, &cfg, &mut slot)?;
+                wiki::scrub_forgotten(db, &scope, &self.hub)?;
             }
-            let mut slot = None;
-            let db = self.store(&scope, &cfg, &mut slot)?;
-            wiki::scrub_forgotten(db, &scope, &self.hub)?;
         }
         if cancel.load(Ordering::Acquire) {
             return cancelled();
@@ -975,6 +1116,38 @@ impl Service {
                     },
                     None => Value::Null,
                 };
+                if action == "companion:thread:reportRemoteProjection" && !local {
+                    use rusqlite::OptionalExtension;
+                    let state_str = state.report["state"].as_str();
+                    let sync_seq = state.report["sequence"].as_i64().filter(|&s| s > 0);
+                    let blocked_count = state.report["blocked"].as_u64().unwrap_or_default();
+                    if matches!(state_str, Some("running" | "waiting_user")) {
+                        self.remove_remote_prewarm(scope);
+                    } else if tab_suggestion.is_null()
+                        && let Some(seq) = sync_seq
+                        && blocked_count == 0
+                        && !cfg.muted_threads.contains(&scope.thread_id)
+                        && !self.is_tab_dismissed(scope, seq)
+                        && !wiki::has_blocked_messages(&db.db, scope)?
+                    {
+                        let latest_assistant_done = db
+                            .db
+                            .query_row(
+                                "SELECT role='assistant' AND streaming_state=0 FROM companion_messages \
+                                 WHERE scope_key=? AND deleted=0 ORDER BY seq DESC LIMIT 1",
+                                [scope.canonical()?],
+                                |r| r.get::<_, bool>(0),
+                            )
+                            .optional()?;
+                        if latest_assistant_done == Some(true) {
+                            self.enqueue_remote_prewarm(scope.clone(), seq);
+                        } else {
+                            self.remove_remote_prewarm(scope);
+                        }
+                    } else {
+                        self.remove_remote_prewarm(scope);
+                    }
+                }
                 Ok(
                     json!({"protocolVersion":3,"riskAlert":wiki::alert(db,scope)?,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"workingState":working_state,"lockedConstraints":locked_constraints,"tabSuggestion":tab_suggestion,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising(),"supervisionLevel":state.supervision_level.as_str(),"manualStopped":session.manual_stopped(),"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
                 )
@@ -1218,6 +1391,7 @@ mod tests {
         }
         let service = Service {
             state_path: Default::default(),
+            shutdown: Mutex::default(),
             wiki_inflight: Mutex::default(),
             wiki_fail: Mutex::default(),
             hub: PathBuf::new(),
@@ -1229,6 +1403,8 @@ mod tests {
             advisor_status: Mutex::default(),
             queues: Mutex::default(),
             tab_policy_epoch: AtomicU64::new(0),
+            remote_prewarm: Default::default(),
+            dismissed_tab: Mutex::default(),
         };
         let mut state = ThreadState {
             store: Some(db),

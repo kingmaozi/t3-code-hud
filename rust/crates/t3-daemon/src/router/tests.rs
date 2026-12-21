@@ -114,6 +114,7 @@ pub(super) fn make_test_router(
         socket_path: root.join("hubd.sock"),
         http_url: "http://127.0.0.1:0".to_owned(),
         token: "test-token".to_owned(),
+        http_socket_path: None,
     }));
 
     let router = HubRouter::new(HubRouterServices {
@@ -1008,6 +1009,7 @@ fn updater_r2_runtime_ipc_uses_only_authenticated_loopback() -> T3Result<()> {
         socket_path: dir.0.join("hubd.sock"),
         http_url: url,
         token: token.clone(),
+        http_socket_path: None,
     }));
     let transport = HudRuntimeTransport(plugin.clone());
     let denied = HttpRequest::get(

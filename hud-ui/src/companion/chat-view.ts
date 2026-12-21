@@ -36,6 +36,7 @@ export function plainErrorText(code: string, tr: (zh: string, en: string) => str
     case "ADVISOR_NEEDS_INTERACTION": return tr("外援那边需要你先点一下确认，弄好后我再请它。", "The advisor needs your confirmation first.");
     case "DEADLINE_EXCEEDED": return tr("小助手思考超时了，我没自动重试，稍后再试。", "Companion timed out — not retrying automatically.");
     case "COMPANION_UNAVAILABLE": return tr("小助手暂时连不上，我没发出去任何东西，稍等再试。", "Companion is unreachable — nothing was sent.");
+    case "CLI_NOT_FOUND": return tr("本机未安装当前选中的底座 CLI，请点右上角 ⚙ 设置切换已安装的底座（Muse Code / Claude Code / Codex）。", "The selected backend CLI is not installed on this machine. Open ⚙ Settings to switch to an installed backend (Muse Code / Claude Code / Codex).");
     case "BUSY": return tr("我正在处理上一件事，等一下再试。", "Still working on the previous request.");
     case "CANCELLED": return tr("已取消。", "Cancelled.");
     case "INVALID_PARAMS": return tr("这次没带对上下文，我先停在这里，没乱发。", "Missing context — stopped without sending.");

@@ -199,10 +199,17 @@ pub trait ScoutFetcher: Send + Sync {
 #[derive(Default)]
 pub struct GhCliScoutFetcher;
 
-fn merged_gh_path(host_path: Option<OsString>) -> OsString {
+fn merged_gh_path(host_path: Option<OsString>, host_home: Option<OsString>) -> OsString {
+    let home_buf = host_home.map(PathBuf::from).filter(|p| p.is_absolute());
+    let discovered = crate::runner::augmented_path_with(None, home_buf.as_deref());
     match host_path {
         Some(p) if !p.is_empty() => {
             let mut paths: Vec<PathBuf> = std::env::split_paths(&p).collect();
+            for extra in std::env::split_paths(&discovered) {
+                if !paths.iter().any(|existing| existing == &extra) {
+                    paths.push(extra);
+                }
+            }
             for fallback in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
                 let pb = PathBuf::from(fallback);
                 if !paths.iter().any(|existing| existing == &pb) {
@@ -211,6 +218,7 @@ fn merged_gh_path(host_path: Option<OsString>) -> OsString {
             }
             std::env::join_paths(paths).unwrap_or(p)
         }
+        _ if !discovered.is_empty() => discovered,
         _ => OsString::from(DEFAULT_GH_PATH),
     }
 }
@@ -222,7 +230,10 @@ where
     F: Fn(&str) -> Option<OsString>,
 {
     let mut env = Vec::with_capacity(GH_PASSTHROUGH_ENV_KEYS.len() + 4);
-    env.push(("PATH".to_owned(), merged_gh_path(lookup("PATH"))));
+    env.push((
+        "PATH".to_owned(),
+        merged_gh_path(lookup("PATH"), lookup("HOME")),
+    ));
     for &key in GH_PASSTHROUGH_ENV_KEYS {
         if let Some(val) = lookup(key)
             && !val.is_empty()
@@ -236,13 +247,19 @@ where
     env
 }
 
-/// Constructs the minimal controlled environment for `gh` CLI invocations from the host process.
+/// Constructs the minimal controlled environment for `gh` CLI invocations from the host process,
+/// reusing [`crate::runner::augmented_path`] for `PATH`.
 pub fn gh_command_env() -> Vec<(String, OsString)> {
-    gh_command_env_from(|k| std::env::var_os(k))
+    let mut env = gh_command_env_from(|k| std::env::var_os(k));
+    if let Some((_, val)) = env.iter_mut().find(|(k, _)| k == "PATH") {
+        *val = crate::runner::augmented_path();
+    }
+    env
 }
 
 pub fn build_gh_command(query: &str) -> Command {
-    let mut cmd = Command::new("gh");
+    let prog = crate::runner::resolve_cli_binary("gh").unwrap_or_else(|| PathBuf::from("gh"));
+    let mut cmd = Command::new(prog);
     cmd.env_clear();
     for (k, v) in gh_command_env() {
         cmd.env(k, v);

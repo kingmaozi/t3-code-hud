@@ -87,18 +87,21 @@ export interface MountHostListenersDeps {
   readonly onTaskRuntime: (running: boolean | null) => void; readonly disposePlugin: () => void; readonly listenDisposers: Array<() => void>;
 }
 
+const AUTO_RETRY_DELAYS_MS = [5000, 15000, 30000] as const;
+const autoRetryResets = new WeakMap<object, () => void>();
+
 export function mountHostListeners(ctx: PluginContext, doc: Document | null, deps: MountHostListenersDeps): void {
   ctx.on("route", () => deps.onScopeEvent());
   ctx.on("context", () => deps.onScopeEvent());
   ctx.on("project-reset", () => deps.onScopeEvent());
   ctx.on("lang", () => deps.renderPanes());
   ctx.on("theme", () => deps.renderPanes());
-  ctx.on("visible", () => { if (deps.isDisposed() || doc?.hidden === true) return; deps.refreshAnchor(); deps.scheduleRefresh(150); deps.onVisibleWake?.(false); });
+  ctx.on("visible", () => { if (deps.isDisposed() || doc?.hidden === true) return; autoRetryResets.get(ctx)?.(); deps.refreshAnchor(); deps.scheduleRefresh(150); deps.onVisibleWake?.(false); });
   if (doc) {
     deps.listenDisposers.push(ctx.listen(doc, "visibilitychange", () => {
       if (deps.isDisposed()) return;
       if (doc.hidden === true) deps.onDocumentHidden?.();
-      else { deps.refreshAnchor(); deps.onVisibleWake?.(true); }
+      else { autoRetryResets.get(ctx)?.(); deps.refreshAnchor(); deps.onVisibleWake?.(true); }
     }));
   }
   ctx.on("t3-hub-sse-event", (detail) => {
@@ -335,8 +338,13 @@ export function createSupervisionControls(deps: SupervisionControlsDeps) {
   const scopeFlags: ScopeFlagStore = deps.scopeFlags ?? { autoArmedScopes: new Set<string>(), stoppedScopes: new Set<string>(), autoArmedOverflow: false, ownedAutoPayload: null, persist() {} };
   const state = client.state;
   let lastAutoSuperviseKey = "", superviseIntentGen = 0, apGen = 0, autoRetryTimer: ReturnType<typeof setTimeout> | null = null, autoRetryScopeSig = "";
-  const autoFailAt = new Map<string, number>();
+  const autoFailAt = new Map<string, number>(), autoFailCount = new Map<string, number>();
   const cancelAutoRetry = (): void => { if (autoRetryTimer !== null) { deps.ctx.cancelTimer(autoRetryTimer); autoRetryTimer = null; } autoRetryScopeSig = ""; };
+  const clearAutoRetryState = (scopeSig?: string): void => {
+    if (scopeSig !== undefined) { autoFailAt.delete(scopeSig); autoFailCount.delete(scopeSig); if (autoRetryScopeSig === scopeSig) cancelAutoRetry(); return; }
+    cancelAutoRetry(); autoFailAt.clear(); autoFailCount.clear();
+  };
+  autoRetryResets.set(deps.ctx, () => clearAutoRetryState());
   const scheduleAutoRetry = (scopeSig: string, delayMs: number): void => {
     cancelAutoRetry();
     autoRetryScopeSig = scopeSig;
@@ -367,11 +375,14 @@ export function createSupervisionControls(deps: SupervisionControlsDeps) {
     if (!built.ok || built.remote || !ts || ts.supervising || ts.muted || ts.manualStopped === true || !state.settings) return;
     const stableKey = stableThreadKeyOfPayload(built.scope), scopeSig = scopeSignatureOf(built.scope);
     if ((stableKey && manualStoppedThreads.has(stableKey)) || (scopeSig && scopeFlags.stoppedScopes.has(scopeSig))) return;
+    const fails = autoFailCount.get(scopeSig) ?? 0;
+    if (fails > AUTO_RETRY_DELAYS_MS.length) return;
     const failAt = autoFailAt.get(scopeSig);
     if (failAt !== undefined) {
+      const delay = AUTO_RETRY_DELAYS_MS[Math.min(Math.max(fails - 1, 0), AUTO_RETRY_DELAYS_MS.length - 1)] ?? 5000;
       const elapsed = Date.now() - failAt;
-      if (elapsed < 5000) {
-        if (autoRetryScopeSig !== scopeSig || autoRetryTimer === null) scheduleAutoRetry(scopeSig, 5000 - elapsed);
+      if (elapsed < delay) {
+        if (autoRetryScopeSig !== scopeSig || autoRetryTimer === null) scheduleAutoRetry(scopeSig, delay - elapsed);
         return;
       }
       autoFailAt.delete(scopeSig);
@@ -389,13 +400,16 @@ export function createSupervisionControls(deps: SupervisionControlsDeps) {
       if (refs.autoArmedScopePayload !== armedScope || atEpoch !== client.epoch() || isDisposed()) return;
       refs.autoArmedScopePayload = null; lastAutoSuperviseKey = "";
       // Fail closed: keep scopeSig in autoArmedScopes on uncertain RPC failure so a lost reply after backend start never inherits L2 across remount.
-      autoFailAt.set(scopeSig, Date.now());
-      scheduleAutoRetry(scopeSig, 5000);
+      const nextFails = (autoFailCount.get(scopeSig) ?? 0) + 1;
+      autoFailCount.set(scopeSig, nextFails);
+      if (nextFails <= AUTO_RETRY_DELAYS_MS.length) {
+        autoFailAt.set(scopeSig, Date.now());
+        scheduleAutoRetry(scopeSig, AUTO_RETRY_DELAYS_MS[nextFails - 1] ?? 5000);
+      } else { autoFailAt.delete(scopeSig); cancelAutoRetry(); }
       return;
     }
     if (atEpoch !== client.epoch() || isDisposed() || refs.autoArmedScopePayload !== armedScope) return;
-    autoFailAt.delete(scopeSig);
-    if (autoRetryScopeSig === scopeSig) cancelAutoRetry();
+    clearAutoRetryState(scopeSig);
     if (res["supervising"] !== true) {
       refs.autoArmedScopePayload = null;
       if (scopeSig) { scopeFlags.autoArmedScopes.delete(scopeSig); scopeFlags.persist(); }
@@ -407,6 +421,7 @@ export function createSupervisionControls(deps: SupervisionControlsDeps) {
   const runToggleSupervise = async (next: boolean, level: "l1" | "l2" = "l1"): Promise<boolean> => {
     const stableKey = deps.stableThreadKey(), built = client.scopeNow();
     const scopeSig = built.ok ? scopeSignatureOf(built.scope) : "";
+    if (scopeSig) clearAutoRetryState(scopeSig);
     if (!next) {
       if (stableKey) { manualStoppedThreads.add(stableKey); deps.disarmAutopilot(stableKey); }
       if (refs.autoArmedScopePayload && stableThreadKeyOfPayload(refs.autoArmedScopePayload) === stableKey) refs.autoArmedScopePayload = null;
@@ -479,5 +494,5 @@ export function createSupervisionControls(deps: SupervisionControlsDeps) {
     }
     repaint(); return active;
   };
-  return { toggleMute, maybeAutoSupervise, toggleSupervise, setAutopilot, intentVersion: () => superviseIntentGen, onScopeSwitch: cancelAutoRetry, dispose: cancelAutoRetry };
+  return { toggleMute, maybeAutoSupervise, toggleSupervise, setAutopilot, intentVersion: () => superviseIntentGen, onScopeSwitch: () => clearAutoRetryState(), dispose: () => { autoRetryResets.delete(deps.ctx); clearAutoRetryState(); } };
 }

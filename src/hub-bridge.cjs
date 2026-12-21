@@ -12,14 +12,8 @@ const {
   unlinkIfRegular,
   writeFileAtomicNoFollow,
 } = require("./hud-runtime.cjs");
-const { createRustDaemonBridge, resolveRustBinaryPath } = require("./rust-daemon-bridge.cjs");
-
-// GUI launches do not inherit the user's shell PATH. Set this before spawning
-// the Rust daemon so every subprocess sees the same executable search.
-process.env.PATH = [...new Set([
-  path.join(os.homedir(), ".local", "bin"), path.join(os.homedir(), ".t3", "bin"), "/opt/homebrew/bin", "/usr/local/bin",
-  ...(process.env.PATH || "").split(path.delimiter), "/usr/bin", "/bin", "/usr/sbin", "/sbin",
-].filter(Boolean))].join(path.delimiter);
+const { augmentGuiPath, createRustDaemonBridge, resolveDaemonRunDir, resolveRustBinaryPath } = require("./rust-daemon-bridge.cjs");
+process.env.PATH = augmentGuiPath(process.env.PATH);
 
 const watchPid = Number(process.env.T3_WATCH_PID || 0);
 const pluginDir = process.env.T3_HUD_DIR || path.join(os.homedir(), ".t3", "hud-plugin");
@@ -33,37 +27,19 @@ let rustDaemonBridge = null;
 let shuttingDown = false;
 let watchTimer = null;
 
-function resolveRustDaemonRunDir() {
-  if (process.env.T3_HUB_RUST_RUN_DIR && process.env.T3_HUB_RUST_RUN_DIR.trim()) {
-    return path.resolve(process.env.T3_HUB_RUST_RUN_DIR.trim());
-  }
-  const instanceTag = watchPid > 0 ? `rust-daemon-${watchPid}` : `rust-daemon-p${process.pid}`;
-  const preferred = path.join(runDir, instanceTag);
-  const sockCandidate = path.join(preferred, "hubd.sock");
-  if (Buffer.byteLength(sockCandidate, "utf8") <= 100) return preferred;
-  const digest = crypto.createHash("sha256").update(`${runDir}\0${instanceTag}`).digest("hex").slice(0, 16);
-  return path.join("/tmp", `t3rd-${digest}`);
-}
-
 function getRustDaemonBridge() {
   if (rustDaemonBridge) return rustDaemonBridge;
   const binPath = resolveRustBinaryPath({ binaryPath: process.env.T3_HUB_RUST_BIN });
   if (!binPath) return null;
-  const daemonRunDir = resolveRustDaemonRunDir();
-  const builtinPluginsDir = [path.join(pluginDir, "plugins"), path.resolve(__dirname, "..", "plugins")]
-    .find((dir) => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } });
-  rustDaemonBridge = createRustDaemonBridge({
-    binaryPath: binPath,
-    hubDir: process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub"),
-    runDir: daemonRunDir,
-    socketPath: path.join(daemonRunDir, "hubd.sock"),
-    vaultDir: process.env.T3_MEMORY_VAULT_DIR || process.env.T3_HUB_MEMORY_DIR,
-    builtinPluginsDir,
-    desktopOrigin: strippedDesktopOrigin() || undefined,
-    loopbackOrigin: allowedLoopbackOrigin || undefined,
-    embedUrl: process.env.T3_EMBED_URL,
-  });
-  return rustDaemonBridge;
+  const daemonRunDir = resolveDaemonRunDir({ runDir, watchPid });
+  const builtinPluginsDir = [path.join(pluginDir, "plugins"), path.resolve(__dirname, "..", "plugins")].find((dir) => { try { return fs.statSync(dir).isDirectory(); } catch { return false; } });
+  return (rustDaemonBridge = createRustDaemonBridge({
+    binaryPath: binPath, hubDir: process.env.T3_HUB_DIR || path.join(os.homedir(), ".t3", "hub"),
+    runDir: daemonRunDir, socketPath: path.join(daemonRunDir, "hubd.sock"), httpSocketPath: path.join(daemonRunDir, "http.sock"),
+    attachExisting: true, watchPid: Number.isInteger(watchPid) && watchPid > 0 ? watchPid : undefined,
+    vaultDir: process.env.T3_MEMORY_VAULT_DIR || process.env.T3_HUB_MEMORY_DIR, builtinPluginsDir,
+    desktopOrigin: strippedDesktopOrigin() || undefined, loopbackOrigin: allowedLoopbackOrigin || undefined, embedUrl: process.env.T3_EMBED_URL,
+  }));
 }
 
 const activeSseProxies = new Set();
@@ -206,36 +182,21 @@ const server = http.createServer((req, res) => {
         if (parsed && typeof parsed === "object") {
           if (Object.prototype.hasOwnProperty.call(parsed, "desktopOrigin")) {
             const nextDesktop = normalizeDesktopOrigin(parsed.desktopOrigin);
-            if (nextDesktop !== desktopOrigin) {
-              desktopOrigin = nextDesktop;
-              originChanged = true;
-            }
+            if (nextDesktop !== desktopOrigin) { desktopOrigin = nextDesktop; originChanged = true; }
           }
           if (Object.prototype.hasOwnProperty.call(parsed, "loopbackOrigin")) {
             const nextLoopback = normalizeLoopbackOrigin(parsed.loopbackOrigin);
-            if (nextLoopback !== allowedLoopbackOrigin) {
-              allowedLoopbackOrigin = nextLoopback;
-              originChanged = true;
-            }
+            if (nextLoopback !== allowedLoopbackOrigin) { allowedLoopbackOrigin = nextLoopback; originChanged = true; }
           }
         }
-        if (parsed?.originOnly !== true) {
-          await disposeRustDaemonBridge();
-        } else if (originChanged && rustDaemonBridge?.isRunning?.()) {
-          await rustDaemonBridge.reload({
-            desktopOrigin: strippedDesktopOrigin(),
-            loopbackOrigin: allowedLoopbackOrigin,
-          }).catch(() => {});
+        if (parsed?.originOnly !== true) await disposeRustDaemonBridge();
+        else if (originChanged || allowedLoopbackOrigin) {
+          const bridge = getRustDaemonBridge();
+          if (typeof bridge?.syncOrigins === "function") await bridge.syncOrigins({ desktopOrigin: strippedDesktopOrigin(), loopbackOrigin: allowedLoopbackOrigin }).catch(() => {});
         }
-        if (originChanged) {
-          publishBridgeRecords();
-        }
+        if (originChanged) publishBridgeRecords();
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          ok: true,
-          desktopOrigin: strippedDesktopOrigin(),
-          loopbackOrigin: allowedLoopbackOrigin,
-        }));
+        res.end(JSON.stringify({ ok: true, desktopOrigin: strippedDesktopOrigin(), loopbackOrigin: allowedLoopbackOrigin }));
         return;
       }
       if (req.method === "POST" && req.url === "/hub-rpc") {
@@ -243,11 +204,7 @@ const server = http.createServer((req, res) => {
         const rustBridge = getRustDaemonBridge();
         if (!rustBridge) {
           res.writeHead(503, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            ok: false,
-            code: "RUST_DAEMON_UNAVAILABLE",
-            error: "t3-hub Rust binary not found",
-          }));
+          res.end(JSON.stringify({ ok: false, code: "RUST_DAEMON_UNAVAILABLE", error: "t3-hub Rust binary not found" }));
           return;
         }
         const out = await rustBridge.hubRpc(action, sanitizeRpcPayload(payload));
@@ -260,10 +217,7 @@ const server = http.createServer((req, res) => {
     } catch (err) {
       const extra = extractSafeErrorFields(err);
       res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({
-        ok: false, error: err?.message || String(err), ...extra,
-        ...(extra.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { outcomeUnknown: true } : {}),
-      }));
+      res.end(JSON.stringify({ ok: false, error: err?.message || String(err), ...extra, ...(extra.code === "RUST_RPC_TIMEOUT_OUTCOME_UNKNOWN" ? { outcomeUnknown: true } : {}) }));
     }
   });
 });
@@ -298,14 +252,7 @@ function canUpdateSharedBridge() {
 function publishBridgeRecords() {
   const addr = server.address();
   if (!addr || typeof addr !== "object") return false;
-  const payload = JSON.stringify({
-    url: "http://127.0.0.1:" + addr.port,
-    token,
-    pid: process.pid,
-    watchPid,
-    desktopOrigin: strippedDesktopOrigin(),
-    loopbackOrigin: allowedLoopbackOrigin,
-  });
+  const payload = JSON.stringify({ url: "http://127.0.0.1:" + addr.port, token, pid: process.pid, watchPid, desktopOrigin: strippedDesktopOrigin(), loopbackOrigin: allowedLoopbackOrigin });
   return withBridgeLock(() => {
     if (instanceBridgeFile !== sharedBridgeFile) writeFileAtomicNoFollow(instanceBridgeFile, payload);
     const canPublishShared = canUpdateSharedBridge();
@@ -315,22 +262,13 @@ function publishBridgeRecords() {
 }
 
 server.listen(0, "127.0.0.1", () => {
-  try {
-    const published = publishBridgeRecords();
-    if (!published) shutdown(1);
-  } catch (err) {
-    console.error("[t3-hub-bridge] failed to write bridge record:", err?.message || err);
-    shutdown(1);
-  }
+  try { if (!publishBridgeRecords()) shutdown(1); }
+  catch (err) { console.error("[t3-hub-bridge] failed to write bridge record:", err?.message || err); shutdown(1); }
 });
 
 if (watchPid > 0) {
   const rawWatchMs = Number(process.env.T3_BRIDGE_WATCH_MS || 0);
   const watchMs = Number.isFinite(rawWatchMs) && rawWatchMs >= 50 && rawWatchMs <= 60000 ? rawWatchMs : 10000;
-  watchTimer = setInterval(() => {
-    if (!isPidAlive(watchPid)) {
-      shutdown(0);
-    }
-  }, watchMs);
+  watchTimer = setInterval(() => { if (!isPidAlive(watchPid)) shutdown(0); }, watchMs);
   watchTimer.unref();
 }

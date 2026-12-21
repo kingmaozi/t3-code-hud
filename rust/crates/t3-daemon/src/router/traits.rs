@@ -32,6 +32,8 @@ pub struct DaemonRuntimeMeta {
     pub http_url: String,
     /// Active loopback HTTP bearer token (used internally by updater runtime).
     pub token: String,
+    /// Bound HTTP Unix domain socket path in pure UDS mode (`None` in loopback TCP mode).
+    pub http_socket_path: Option<PathBuf>,
 }
 
 /// Object-safe dispatch wrapper over [`ExternalQuotaAggregator`].

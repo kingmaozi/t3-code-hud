@@ -20,14 +20,8 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const electron = require("electron");
 const { ensurePrivateDir, readLiveBridgeRecord, writeFileAtomicNoFollow } = require("./hud-runtime.cjs");
-const { createRustHostBackend } = require("./rust-daemon-bridge.cjs");
-if (process.env) {
-  process.env.PATH = [...new Set([
-    path.join(os.homedir(), ".local", "bin"), path.join(os.homedir(), ".t3", "bin"),
-    "/opt/homebrew/bin", "/usr/local/bin", ...(process.env.PATH || "").split(path.delimiter),
-    "/usr/bin", "/bin", "/usr/sbin", "/sbin",
-  ].filter(Boolean))].join(path.delimiter);
-}
+const { augmentGuiPath, createRustHostBackend } = require("./rust-daemon-bridge.cjs");
+if (process.env && typeof augmentGuiPath === "function") process.env.PATH = augmentGuiPath(process.env.PATH);
 const PLUGIN_DIR = (process.env && process.env.T3_HUD_DIR) || path.join(os.homedir(), ".t3", "hud-plugin");
 const HUD_RUN_DIR = path.join(PLUGIN_DIR, "run");
 let backend = createRustHostBackend({ pluginDir: PLUGIN_DIR, runDir: HUD_RUN_DIR, watchPid: process.pid });
@@ -390,118 +384,54 @@ function registerIpcAndPreload() {
 
   try {
     const guard = (evt) => {
-      try {
-        const url = evt?.senderFrame?.url;
-        if (!url) return false;
-        captureT3Origin();
-        return isMainT3Url(url);
-      } catch {
-        return false;
-      }
+      try { const url = evt?.senderFrame?.url; if (!url) return false; captureT3Origin(); return isMainT3Url(url); } catch { return false; }
     };
-    ipcMain.handle("t3hud:get-thread-stats", (evt, threadHint) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.getThreadStats(threadHint);
-    });
-    ipcMain.handle("t3hud:price-remote-projection", (evt, payload) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.priceRemoteProjection(payload);
-    });
-    ipcMain.handle("t3hud:get-git-graph", (evt, threadHint, maxCommits, fallbackCwd) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.getGitGraph(threadHint, maxCommits, fallbackCwd);
-    });
-    ipcMain.handle("t3hud:get-commit-detail", (evt, threadHint, commitHash, fallbackCwd) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.getCommitDetail(threadHint, commitHash, fallbackCwd);
-    });
-    ipcMain.handle("t3hud:get-remote-git-graph", (evt, bundle) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.getRemoteGitGraph(bundle);
-    });
-    ipcMain.handle("t3hud:get-remote-commit-detail", (evt, req) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.getRemoteCommitDetail(req);
-    });
-    ipcMain.handle("t3hud:get-config", (evt) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.getConfig();
-    });
-    ipcMain.handle("t3hud:set-config", (evt, patch) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.setConfig(patch);
-    });
-    ipcMain.handle("t3hud:hub-call", (evt, action, payload) => {
-      if (!guard(evt)) return { ok: false, error: "Forbidden" };
-      return backend.hubCall(action, payload || {});
-    });
-  } catch {
-    // Ignore duplicate registration
-  }
-
+    const handle = (ch, fn) => ipcMain.handle(ch, (evt, ...a) => (guard(evt) ? fn(...a) : { ok: false, error: "Forbidden" }));
+    handle("t3hud:get-thread-stats", (threadHint) => backend.getThreadStats(threadHint));
+    handle("t3hud:price-remote-projection", (payload) => backend.priceRemoteProjection(payload));
+    handle("t3hud:get-git-graph", (threadHint, maxCommits, fallbackCwd) => backend.getGitGraph(threadHint, maxCommits, fallbackCwd));
+    handle("t3hud:get-commit-detail", (threadHint, commitHash, fallbackCwd) => backend.getCommitDetail(threadHint, commitHash, fallbackCwd));
+    handle("t3hud:get-remote-git-graph", (bundle) => backend.getRemoteGitGraph(bundle));
+    handle("t3hud:get-remote-commit-detail", (req) => backend.getRemoteCommitDetail(req));
+    handle("t3hud:get-config", () => backend.getConfig());
+    handle("t3hud:set-config", (patch) => backend.setConfig(patch));
+    handle("t3hud:hub-call", (action, payload) => backend.hubCall(action, payload || {}));
+  } catch {}
   try {
     const ses = session.defaultSession;
     if (ses && typeof ses.registerPreloadScript === "function") {
-      ses.registerPreloadScript({
-        id: "t3-hud-preload-bridge",
-        type: "frame",
-        filePath: PRELOAD_BRIDGE_PATH,
-      });
+      ses.registerPreloadScript({ id: "t3-hud-preload-bridge", type: "frame", filePath: PRELOAD_BRIDGE_PATH });
     } else if (ses && typeof ses.setPreloads === "function") {
       const existing = typeof ses.getPreloads === "function" ? ses.getPreloads() : [];
-      if (!existing.includes(PRELOAD_BRIDGE_PATH)) {
-        ses.setPreloads([...existing, PRELOAD_BRIDGE_PATH]);
-      }
+      if (!existing.includes(PRELOAD_BRIDGE_PATH)) ses.setPreloads([...existing, PRELOAD_BRIDGE_PATH]);
     }
-  } catch {
-    // Loopback HTTP fallback covers RPC seamlessly
-  }
+  } catch {}
 }
 
 const hookedWindows = new WeakSet();
 function attachWindowHooks(win) {
   if (!win || win.isDestroyed() || hookedWindows.has(win)) return;
   hookedWindows.add(win);
-
   const wc = win.webContents;
   if (!wc) return;
-
-  wc.on("did-finish-load", () => {
-    captureT3Origin();
-    injectHudIntoWindow(win);
-  });
+  wc.on("did-finish-load", () => { captureT3Origin(); injectHudIntoWindow(win); });
   wc.on("did-navigate", () => setTimeout(() => injectHudIntoWindow(win), 150));
   wc.on("dom-ready", () => setTimeout(() => injectHudIntoWindow(win), 150));
-
-  if (!wc.isLoading() && isMainT3Url(wc.getURL())) {
-    injectHudIntoWindow(win);
-  }
+  if (!wc.isLoading() && isMainT3Url(wc.getURL())) injectHudIntoWindow(win);
   setTimeout(() => injectHudIntoWindow(win), 800);
   setTimeout(() => injectHudIntoWindow(win), 2500);
 }
 
 if (electron.app) {
-  electron.app.on("before-quit", () => {
-    void backend.dispose();
-  });
-
-  electron.app.on("browser-window-created", (_event, win) => {
-    attachWindowHooks(win);
-  });
-
+  electron.app.on("before-quit", () => { void backend.dispose(); });
+  electron.app.on("browser-window-created", (_event, win) => attachWindowHooks(win));
   electron.app.whenReady().then(async () => {
     await startLoopbackFallbackServer();
     await ensureSidecarBridge();
     registerIpcAndPreload();
-    for (const win of electron.BrowserWindow.getAllWindows()) {
-      attachWindowHooks(win);
-    }
-    // Gentle self-healing check in case window opens or reloads later
+    for (const win of electron.BrowserWindow.getAllWindows()) attachWindowHooks(win);
     const ensureTimer = setInterval(() => {
-      for (const win of getMainWindows()) {
-        attachWindowHooks(win);
-        injectHudIntoWindow(win);
-      }
+      for (const win of getMainWindows()) { attachWindowHooks(win); injectHudIntoWindow(win); }
     }, 3000);
     ensureTimer.unref();
   });

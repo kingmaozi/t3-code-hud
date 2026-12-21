@@ -11721,3 +11721,326 @@ test("V62-08 (R2 BLOCK #3): surviveSameProject reply increments chatGeneration s
   await flushRpc();
   includes(bubble(h).innerHTML, "跨线程先回填62", "绝不能被旧历史擦除的新回复62");
 });
+
+test("V63-01: CLI_NOT_FOUND renders backend-switch guidance in zh/en without unreachable fallback or raw error leak", async () => {
+  const rpc = (a, p) => a.endsWith(":analyze")
+    ? { ok: false, code: "CLI_NOT_FOUND", error: "raw-muse-missing" }
+    : defaultRpc(a, p);
+  const hZh = await mounted(rpc);
+  hZh.mountComposer(); openBubble(hZh); await sleep(); click(hZh, "analyze"); await sleep();
+  includes(bubble(hZh).innerHTML, "本机未安装当前选中的底座 CLI，请点右上角 ⚙ 设置切换已安装的底座（Muse Code / Claude Code / Codex）。");
+  excludes(bubble(hZh).innerHTML, "暂时连不上", "raw-muse-missing");
+  hZh.instance.dispose();
+
+  const hEn = createHarness({ rpcHandler: rpc });
+  hEn.ctx.tr = (_zh, en) => en;
+  hEn.instance = await mountPlugin(hEn);
+  hEn.mountComposer(); openBubble(hEn); await sleep(); click(hEn, "analyze"); await sleep();
+  includes(bubble(hEn).innerHTML, "The selected backend CLI is not installed on this machine. Open ⚙ Settings to switch to an installed backend (Muse Code / Claude Code / Codex).");
+  excludes(bubble(hEn).innerHTML, "unreachable", "raw-muse-missing");
+  hEn.instance.dispose();
+});
+
+test("V63-02: supervise:start auto-retry uses bounded 5s->15s->30s backoff, stops after 3 retries, and resets on scope switch/visible/success/manual toggle", async () => {
+  let starts = 0, returnOkNotSupervising = false;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("supervise:start")) {
+      starts++;
+      return returnOkNotSupervising ? { ok: true, supervising: false } : { ok: false, code: "COMPANION_UNAVAILABLE" };
+    }
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), supervising: false, muted: false };
+    return defaultRpc(a, p);
+  } });
+  const timers = new Map(); let timerSeq = 0;
+  h.ctx.later = (fn, delay) => { const id = ++timerSeq; timers.set(id, { fn, delay }); return id; };
+  h.ctx.cancelTimer = (id) => { timers.delete(id); };
+  const retryTimers = () => [...timers.values()].filter((t) => [5000, 15000, 30000].includes(t.delay));
+  const fireRetry = async (expectedStarts, expectedDelays, label) => {
+    const entry = [...timers.entries()].find(([, t]) => [5000, 15000, 30000].includes(t.delay));
+    ok(entry, `${label}: retry timer must exist`);
+    timers.delete(entry[0]);
+    entry[1].fn(); await sleep(60);
+    eq(starts, expectedStarts, label);
+    deep(retryTimers().map((t) => t.delay), expectedDelays, label);
+  };
+  h.mountComposer();
+  h.instance = await mountPlugin(h); await sleep(60);
+  eq(starts, 1);
+  deep(retryTimers().map((t) => t.delay), [5000], "1st failure schedules 5000ms");
+  await fireRetry(2, [15000], "2nd failure schedules 15000ms");
+  await fireRetry(3, [30000], "3rd failure schedules 30000ms");
+  await fireRetry(4, [], "4th failure stops auto-retry");
+  click(h, "refresh"); await sleep(60);
+  eq(starts, 4, "exhausted scope must stay stopped on refresh");
+  deep(retryTimers(), [], "exhausted scope must schedule no retry timer on refresh");
+  // Scope switch resets counter -> t2 starts fresh at 5000ms
+  local(h, "t2"); await sleep(60);
+  eq(starts, 5, "scope switch resets retry count");
+  deep(retryTimers().map((t) => t.delay), [5000], "t2 1st failure schedules 5000ms");
+  await fireRetry(6, [15000], "t2 2nd failure schedules 15000ms");
+  await fireRetry(7, [30000], "t2 3rd failure schedules 30000ms");
+  await fireRetry(8, [], "t2 4th failure stops auto-retry");
+  // Visible wake resets counter -> resumes with 5000ms backoff
+  h.document.hidden = false;
+  for (const fn of h.eventHandlers.visible || []) fn({});
+  await sleep(60);
+  eq(starts, 9, "visible wake resets retry count");
+  deep(retryTimers().map((t) => t.delay), [5000], "post-visible failure starts at 5000ms");
+  // Successful RPC clears failure count without scope switch/visible -> subsequent failure on same scope starts at 5000ms (not 15000ms)
+  returnOkNotSupervising = true;
+  await fireRetry(10, [], "success clears pending retry");
+  returnOkNotSupervising = false;
+  h.ctx.routeKey = () => "/t2?after-ok=1";
+  click(h, "refresh"); await sleep(60);
+  eq(starts, 11, "failure after success retries on new scopeEventKey");
+  deep(retryTimers().map((t) => t.delay), [5000], "failure after success resets backoff to 5000ms");
+  // Manual toggle cancels pending retry timer
+  click(h, "supervise-start"); await sleep(60);
+  eq(starts, 12, "manual supervise-start fires directly");
+  deep(retryTimers(), [], "manual supervise-start cancels pending auto-retry");
+  h.instance.dispose();
+});
+
+const v63RemoteEnv = "33333333-4444-4555-8666-777777777777";
+const v63BindRoute = (h, tid) => {
+  h.ctx.state.context = null;
+  h.ctx.state.threadId = tid;
+  h.ctx.currentThreadId = () => tid;
+  h.ctx.routeKey = () => `/_t3_env_/${v63RemoteEnv}/${tid}`;
+};
+const v63MountFiber = (h, proj, extraState = {}) => {
+  let root = h.document.getElementById("root");
+  if (!root) { root = h.document.body.appendChild(h.document.createElement("div")); root.id = "root"; }
+  root.__reactContainerV63 = { stateNode: { current: { memoizedState: { memoizedState: { environmentId: v63RemoteEnv, remote: true, ...extraState, projection: proj } } } } };
+};
+
+test("V63-03: real T3 0.1.17 Fiber parses Effect DateTime.Utc, opaque worktreePath IDs, runs/streaming/runtimeRequests", async t => {
+  const mkProj = (over = {}) => ({
+    thread: { id: "t-r3", projectId: "proj-r3", worktreePath: null },
+    messages: [{ id: "m1", role: "user", text: "你好远端", createdAt: { epochMilliseconds: 1797775204675 } }],
+    runs: [{ status: "completed" }],
+    runtimeRequests: [],
+    full: true,
+    ...over,
+  });
+  const h = createHarness();
+  v63BindRoute(h, "t-r3");
+  v63MountFiber(h, mkProj());
+  h.instance = await mountPlugin(h);
+  t.after(() => h.instance.dispose());
+  await flushRpc();
+  const reports = rpcCalls(h, "thread:reportRemoteProjection");
+  eq(reports.length, 1, "real T3 0.1.17 Fiber must produce a reportRemoteProjection");
+  deep([reports[0].environmentId, reports[0].projectId, reports[0].worktreeId, reports[0].threadId], [v63RemoteEnv, "proj-r3", "main", "t-r3"]);
+  eq("projectRoot" in reports[0] || "fallbackCwd" in reports[0], false);
+  eq(reports[0].projection.running, false);
+  eq(reports[0].projection.waitingUser, false);
+  eq(reports[0].projection.interrupted, false);
+  eq(reports[0].projection.messages[0].createdAt, 1797775204675);
+
+  const build = h.hooks.buildRemoteProjectionPayload;
+  eq(build(mkProj({ runs: [{ status: "running" }] }), "t-r3").running, true);
+  eq(build(mkProj({ runs: [{ status: "running" }, { status: "completed" }] }), "t-r3").running, false);
+  eq(build(mkProj({ runs: [{ status: "completed" }, { status: "rolled_back" }] }), "t-r3").running, false);
+  eq(build(mkProj({ runs: [{ status: "interrupted" }] }), "t-r3").interrupted, true);
+  eq(build(mkProj({ messages: [{ id: "m2", role: "assistant", text: "输出中", createdAt: { epochMilliseconds: 1797775204676 }, streaming: true }] }), "t-r3").running, true);
+  eq(build(mkProj({ runtimeRequests: [{ id: "rq1", status: "pending", resolvedAt: null }] }), "t-r3").waitingUser, true);
+  eq(build(mkProj({ runtimeRequests: [{ id: "rq2", status: "approved", resolvedAt: null }] }), "t-r3").waitingUser, false);
+  eq(build(mkProj({ runtimeRequests: [{ id: "rq3", status: "pending", resolvedAt: 1797775204680 }] }), "t-r3").waitingUser, false);
+  eq(build(mkProj({ messages: [{ id: "md", role: "user", text: "d", createdAt: new Date(1797775204700) }] }), "t-r3").messages[0].createdAt, 1797775204700);
+  eq(build(mkProj({ messages: [{ id: "me", role: "user", text: "e", createdAt: { epochMillis: 1797775204701 } }] }), "t-r3").messages[0].createdAt, 1797775204701);
+  eq(build(mkProj({ messages: [{ id: "mi", role: "user", text: "i", createdAt: { toISOString: () => "2026-12-21T00:00:00.000Z" } }] }), "t-r3").messages[0].createdAt, "2026-12-21T00:00:00.000Z");
+  eq(build(mkProj({ messages: [{ id: "mv", role: "user", text: "v", createdAt: { valueOf: () => 1797775204702 } }] }), "t-r3").messages[0].createdAt, 1797775204702);
+
+  // Linked worktreePath must map to opaque wt:<8hex> with zero raw path leakage.
+  const hWt = createHarness();
+  v63BindRoute(hWt, "t-r3-wt");
+  v63MountFiber(hWt, mkProj({ thread: { id: "t-r3-wt", projectId: "proj-r3", worktreePath: "/Users/remote/repo-wt" } }));
+  hWt.instance = await mountPlugin(hWt);
+  t.after(() => hWt.instance.dispose());
+  await flushRpc();
+  const wtReport = rpcCalls(hWt, "thread:reportRemoteProjection")[0];
+  ok(wtReport, "linked worktreePath Fiber must report");
+  assert.match(wtReport.worktreeId, /^wt:[0-9a-f]{8}$/);
+  excludes(JSON.stringify(wtReport), "/Users/remote", "repo-wt");
+});
+
+test("V63-04: idle remote thread schedules [1800, 4500, 8500] followups, cancels remaining on warm, fills on Tab, zero tab:predict", async t => {
+  let warm = false, lastSeq = 0;
+  const timers = new Map();
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection")) {
+      lastSeq = p.projection.sequence;
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: lastSeq, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null };
+    }
+    if (a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: lastSeq, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: warm ? { sequence: lastSeq, text: "远端预热建议" } : null };
+    }
+    return defaultRpc(a, p);
+  } });
+  h.ctx.later = (fn, ms) => { timers.set(fn, ms); return fn; };
+  h.ctx.cancelTimer = id => timers.delete(id);
+  v63BindRoute(h, "t-r4");
+  v63MountFiber(h, {
+    thread: { id: "t-r4", projectId: "proj-r4", worktreePath: null },
+    messages: [{ id: "m1", role: "user", text: "远端空闲对话", createdAt: { epochMilliseconds: 1797775204675 } }],
+    runs: [{ status: "completed" }],
+    full: true,
+  });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await flushRpc();
+  const rDelays = () => [...timers.values()].filter(ms => [1800, 4500, 8500].includes(ms)).sort((a, b) => a - b);
+  deep(rDelays(), [1800, 4500, 8500], "idle remote thread must schedule [1800, 4500, 8500]");
+  warm = true;
+  const first = [...timers.entries()].find(([, ms]) => ms === 1800);
+  ok(first, "1800ms timer must exist");
+  timers.delete(first[0]);
+  first[0]();
+  await flushRpc();
+  deep(rDelays(), [], "remaining remote followup timers must cancel once tabSuggestion arrives");
+  includes(ghostAt(h)?.textContent ?? "", "远端预热建议");
+  pressTab(m);
+  eq(m.calls.dispatch.length, 1);
+  includes(m.calls.dispatch[0].text, "远端预热建议");
+  eq(rpcCalls(h, "tab:predict").length, 0);
+});
+
+test("V63-05: remote companiond restart returning sync:null clears report cache and retries once without looping", async t => {
+  let reports = 0, restarted = false, alwaysNullSync = false;
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection")) {
+      reports++;
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: alwaysNullSync ? null : { sequence: 7, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: reports === 2 && !alwaysNullSync ? { sequence: 7, text: "重启自愈建议" } : null };
+    }
+    if (a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: restarted ? null : { sequence: 7, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null };
+    }
+    return defaultRpc(a, p);
+  } });
+  v63BindRoute(h, "t-r5");
+  v63MountFiber(h, {
+    thread: { id: "t-r5", projectId: "proj-r5", worktreePath: null },
+    messages: [{ id: "m1", role: "user", text: "远端会话", createdAt: { epochMilliseconds: 1797775204675 } }],
+    sequence: 7,
+    runs: [{ status: "completed" }],
+    full: true,
+  });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await flushRpc();
+  eq(reports, 1);
+  // Simulate companiond restart dropping remote memory state.
+  restarted = true;
+  click(h, "refresh");
+  await flushRpc();
+  eq(reports, 2, "must clear cache and re-report once when thread:state returns sync:null");
+  includes(ghostAt(h)?.textContent ?? "", "重启自愈建议");
+  eq(rpcCalls(h, "tab:predict").length, 0);
+
+  // Guard against infinite retry when reportRemoteProjection also returns sync:null.
+  alwaysNullSync = true;
+  reports = 0;
+  let tsCalls = 0;
+  const hLoop = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection")) {
+      reports++;
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: null, tabSuggestion: null };
+    }
+    if (a.endsWith("thread:state")) {
+      tsCalls++;
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: null, tabSuggestion: null };
+    }
+    return defaultRpc(a, p);
+  } });
+  v63BindRoute(hLoop, "t-r5b");
+  v63MountFiber(hLoop, {
+    thread: { id: "t-r5b", projectId: "proj-r5", worktreePath: null },
+    messages: [{ id: "m1", role: "user", text: "无循环", createdAt: { epochMilliseconds: 1797775204675 } }],
+    sequence: 7,
+    runs: [{ status: "completed" }],
+    full: true,
+  });
+  hLoop.instance = await mountPlugin(hLoop);
+  t.after(() => hLoop.instance.dispose());
+  await flushRpc();
+  eq(reports, 1);
+  click(hLoop, "refresh");
+  await flushRpc();
+  eq(tsCalls, 1);
+  eq(reports, 2, "must stop after single retry without looping");
+});
+
+test("V63-06: missing Fiber messages falls back to __t3HudRemoteRpc and rejects forged cross-env responses", async t => {
+  const rpcLog = [];
+  const validProj = {
+    thread: { id: "t-r6", projectId: "proj-r6", worktreePath: null },
+    messages: [{ id: "m1", role: "user", text: "来自RPC的投影", createdAt: { epochMilliseconds: 1797775204675 } }],
+    runs: [{ status: "completed" }],
+    sequence: 9,
+    full: true,
+  };
+  const forgedProj = { ...validProj, environmentId: "99999999-9999-4999-8999-999999999999" };
+  let mode = "forged";
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 9, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: { sequence: 9, text: "RPC兜底建议" } };
+    }
+    return defaultRpc(a, p);
+  } });
+  h.window.__t3HudRemoteRpc = async (envId, tag, payload, timeoutMs) => {
+    rpcLog.push({ envId, tag, payload, timeoutMs });
+    if (mode === "forged") return { ok: true, value: forgedProj };
+    if (mode === "forged-thread") return { ok: true, value: { ...validProj, thread: { ...validProj.thread, environmentId: "99999999-9999-4999-8999-999999999999" } } };
+    if (mode === "wrong-thread") return { ok: true, value: { ...validProj, thread: { ...validProj.thread, id: "other-thread" } } };
+    return { ok: true, value: validProj };
+  };
+  v63BindRoute(h, "t-r6");
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await flushRpc();
+  eq(rpcCalls(h, "thread:reportRemoteProjection").length, 0, "forged cross-env RPC response must be rejected");
+  eq(rpcLog.length, 1);
+  deep([rpcLog[0].envId, rpcLog[0].tag, rpcLog[0].payload.threadId, rpcLog[0].timeoutMs], [v63RemoteEnv, "orchestration.getThreadProjection", "t-r6", 4500]);
+
+  mode = "forged-thread";
+  click(h, "refresh"); await flushRpc();
+  eq(rpcCalls(h, "thread:reportRemoteProjection").length, 0, "forged thread.environmentId must be rejected");
+
+  mode = "wrong-thread";
+  click(h, "refresh"); await flushRpc();
+  eq(rpcCalls(h, "thread:reportRemoteProjection").length, 0, "mismatched threadId must be rejected");
+
+  mode = "valid";
+  click(h, "refresh"); await flushRpc();
+  const reports = rpcCalls(h, "thread:reportRemoteProjection");
+  eq(reports.length, 1, "valid RPC projection must report");
+  deep([reports[0].environmentId, reports[0].projectId, reports[0].worktreeId, reports[0].threadId], [v63RemoteEnv, "proj-r6", "main", "t-r6"]);
+  includes(ghostAt(h)?.textContent ?? "", "RPC兜底建议");
+  eq(rpcCalls(h, "tab:predict").length, 0);
+
+  // Partial Fiber with identity (no messages) must also trigger RPC fallback.
+  const hPart = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 9, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: { sequence: 9, text: "部分Fiber兜底" } };
+    }
+    return defaultRpc(a, p);
+  } });
+  let partCalls = 0;
+  hPart.window.__t3HudRemoteRpc = async (envId, tag, payload, timeoutMs) => {
+    partCalls++;
+    deep([envId, tag, payload.threadId, timeoutMs], [v63RemoteEnv, "orchestration.getThreadProjection", "t-r6p", 4500]);
+    return { ok: true, value: { ...validProj, thread: { id: "t-r6p", projectId: "proj-r6", worktreePath: null } } };
+  };
+  v63BindRoute(hPart, "t-r6p");
+  v63MountFiber(hPart, { thread: { id: "t-r6p", projectId: "proj-r6", worktreePath: null }, full: true });
+  hPart.instance = await mountPlugin(hPart);
+  t.after(() => hPart.instance.dispose());
+  await flushRpc();
+  eq(partCalls, 1);
+  eq(rpcCalls(hPart, "thread:reportRemoteProjection").length, 1);
+  eq(rpcCalls(hPart, "tab:predict").length, 0);
+});

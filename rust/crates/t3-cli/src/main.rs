@@ -13,7 +13,7 @@
 //! - `t3-hub hook stop [--vault <dir> | --vault-dir <dir>] [--hub-dir <dir>] [--run-dir <dir>] [--home-dir <dir>]`
 //! - `t3-hub memory rpc [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]`
 //! - `t3-hub memory <search|save|overview|health|vector-stats|delete|rollback> [flags]`
-//! - `t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]`
+//! - `t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]`
 //! - `t3-hub maintenance prune [--t3-dir <dir>] [--keep <n>] [--max-age-days <d>] [--dry-run] [--json]`
 //! - `t3-hub status [--socket <path>] [--run-dir <path>]`
 //! - `t3-hub protocol <export-ts|export-schema> [--out <path> | --check <path>]`
@@ -153,7 +153,7 @@ fn print_help() {
         "  t3-hub companiond --socket <path> [--hub-dir <path>] [--watch-pid <pid>] [--ready-json]"
     );
     println!(
-        "  t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
+        "  t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
     );
     println!("  t3-hub status [--socket <path>] [--run-dir <path>]");
     println!("  t3-hub protocol <export-ts|export-schema> [--out <path> | --check <path>]");
@@ -871,7 +871,15 @@ fn run_memory_cmd(args: &[String]) -> ExitCode {
     }
 }
 
-fn run_daemon_cmd(args: &[String]) -> ExitCode {
+enum DaemonCliArgs {
+    Help,
+    Run {
+        cfg: Box<DaemonConfig>,
+        ready_json: bool,
+    },
+}
+
+fn parse_daemon_args(args: &[String]) -> Result<DaemonCliArgs, String> {
     let mut cfg = DaemonConfig::from_env();
     let mut explicit_hub_dir = false;
     let mut explicit_run_dir = false;
@@ -882,115 +890,65 @@ fn run_daemon_cmd(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--hub-dir" => match next_arg(args, &mut i, "--hub-dir") {
-                Ok(v) => {
-                    cfg.hub_dir = PathBuf::from(v);
-                    explicit_hub_dir = true;
-                }
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--run-dir" => match next_arg(args, &mut i, "--run-dir") {
-                Ok(v) => {
-                    cfg.run_dir = PathBuf::from(v);
-                    explicit_run_dir = true;
-                }
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
+            "--hub-dir" => {
+                let v = next_arg(args, &mut i, "--hub-dir")?;
+                cfg.hub_dir = PathBuf::from(v);
+                explicit_hub_dir = true;
+            }
+            "--run-dir" => {
+                let v = next_arg(args, &mut i, "--run-dir")?;
+                cfg.run_dir = PathBuf::from(v);
+                explicit_run_dir = true;
+            }
             "--vault" | "--vault-dir" => {
                 let flag = args[i].as_str();
-                match next_arg(args, &mut i, flag) {
-                    Ok(v) => {
-                        cfg.vault_dir = PathBuf::from(v);
-                        explicit_vault = true;
-                    }
-                    Err(err) => {
-                        eprintln!("t3-hub daemon: {err}");
-                        return ExitCode::from(2);
-                    }
-                }
+                let v = next_arg(args, &mut i, flag)?;
+                cfg.vault_dir = PathBuf::from(v);
+                explicit_vault = true;
             }
-            "--builtin-plugins" => match next_arg(args, &mut i, "--builtin-plugins") {
-                Ok(v) => cfg.builtin_plugins_dir = PathBuf::from(v),
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--socket" => match next_arg(args, &mut i, "--socket") {
-                Ok(v) => {
-                    cfg.socket_path = PathBuf::from(v);
-                    explicit_socket = true;
-                }
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--http-port" => match next_arg(args, &mut i, "--http-port") {
-                Ok(raw) => match raw.parse::<u16>() {
-                    Ok(port) => cfg.http_port = port,
-                    Err(_) => {
-                        eprintln!("t3-hub daemon: invalid --http-port: {raw}");
-                        return ExitCode::from(2);
-                    }
-                },
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--watch-pid" => match next_arg(args, &mut i, "--watch-pid") {
-                Ok(raw) => match raw.parse::<u32>() {
-                    Ok(pid) => cfg.watch_pid = (pid > 0).then_some(pid),
-                    Err(_) => {
-                        eprintln!("t3-hub daemon: invalid --watch-pid: {raw}");
-                        return ExitCode::from(2);
-                    }
-                },
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--desktop-origin" => match next_arg(args, &mut i, "--desktop-origin") {
-                Ok(v) => cfg.desktop_origin = Some(v),
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--loopback-origin" => match next_arg(args, &mut i, "--loopback-origin") {
-                Ok(v) => cfg.loopback_origin = Some(v),
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
-            "--embed-url" => match next_arg(args, &mut i, "--embed-url") {
-                Ok(v) => cfg.embed_url = Some(v),
-                Err(err) => {
-                    eprintln!("t3-hub daemon: {err}");
-                    return ExitCode::from(2);
-                }
-            },
+            "--builtin-plugins" => {
+                let v = next_arg(args, &mut i, "--builtin-plugins")?;
+                cfg.builtin_plugins_dir = PathBuf::from(v);
+            }
+            "--socket" => {
+                let v = next_arg(args, &mut i, "--socket")?;
+                cfg.socket_path = PathBuf::from(v);
+                explicit_socket = true;
+            }
+            "--http-socket" => {
+                let v = next_arg(args, &mut i, "--http-socket")?;
+                cfg.http_socket_path = Some(PathBuf::from(v));
+            }
+            "--http-port" => {
+                let raw = next_arg(args, &mut i, "--http-port")?;
+                cfg.http_port = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --http-port: {raw}"))?;
+            }
+            "--watch-pid" => {
+                let raw = next_arg(args, &mut i, "--watch-pid")?;
+                let pid = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --watch-pid: {raw}"))?;
+                cfg.watch_pid = (pid > 0).then_some(pid);
+            }
+            "--desktop-origin" => {
+                cfg.desktop_origin = Some(next_arg(args, &mut i, "--desktop-origin")?);
+            }
+            "--loopback-origin" => {
+                cfg.loopback_origin = Some(next_arg(args, &mut i, "--loopback-origin")?);
+            }
+            "--embed-url" => {
+                cfg.embed_url = Some(next_arg(args, &mut i, "--embed-url")?);
+            }
             "--ready-json" => {
                 ready_json = true;
             }
             "--help" | "-h" => {
-                println!(
-                    "Usage: t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
-                );
-                return ExitCode::SUCCESS;
+                return Ok(DaemonCliArgs::Help);
             }
             other => {
-                eprintln!("t3-hub daemon: unknown argument: {other}");
-                return ExitCode::from(2);
+                return Err(format!("unknown argument: {other}"));
             }
         }
         i += 1;
@@ -1009,6 +967,44 @@ fn run_daemon_cmd(args: &[String]) -> ExitCode {
         cfg.run_dir = parent.to_path_buf();
     }
 
+    Ok(DaemonCliArgs::Run {
+        cfg: Box::new(cfg),
+        ready_json,
+    })
+}
+
+fn build_daemon_ready_payload(handle: &t3_daemon::DaemonHandle) -> serde_json::Value {
+    let mut ready = serde_json::json!({
+        "ok": true,
+        "pid": handle.pid(),
+        "url": handle.http_url(),
+        "token": handle.token(),
+        "socketPath": handle.socket_path().to_string_lossy(),
+    });
+    if let (Some(http_sock), Some(obj)) = (handle.http_socket_path(), ready.as_object_mut()) {
+        obj.insert(
+            "httpSocketPath".to_owned(),
+            serde_json::Value::String(http_sock.to_string_lossy().into_owned()),
+        );
+    }
+    ready
+}
+
+fn run_daemon_cmd(args: &[String]) -> ExitCode {
+    let (cfg, ready_json) = match parse_daemon_args(args) {
+        Ok(DaemonCliArgs::Help) => {
+            println!(
+                "Usage: t3-hub daemon [--hub-dir <path>] [--run-dir <path>] [--vault <path>] [--builtin-plugins <path>] [--socket <path>] [--http-socket <path>] [--http-port <port>] [--watch-pid <pid>] [--desktop-origin <origin>] [--loopback-origin <origin>] [--ready-json]"
+            );
+            return ExitCode::SUCCESS;
+        }
+        Ok(DaemonCliArgs::Run { cfg, ready_json }) => (*cfg, ready_json),
+        Err(err) => {
+            eprintln!("t3-hub daemon: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
     install_signal_handlers();
     let handle = match HubDaemon::start(cfg) {
         Ok(h) => h,
@@ -1019,13 +1015,7 @@ fn run_daemon_cmd(args: &[String]) -> ExitCode {
     };
 
     if ready_json {
-        let ready = serde_json::json!({
-            "ok": true,
-            "pid": handle.pid(),
-            "url": handle.http_url(),
-            "token": handle.token(),
-            "socketPath": handle.socket_path().to_string_lossy(),
-        });
+        let ready = build_daemon_ready_payload(&handle);
         match serde_json::to_string(&ready) {
             Ok(line) => {
                 let mut out = io::stdout().lock();
@@ -1664,7 +1654,7 @@ mod tests {
         assert_eq!(ver["capabilities"]["hookStop"], true);
         assert_eq!(ver["capabilities"]["mcpMemoryOnly"], true);
         assert_eq!(ver["capabilities"]["retentionMaintenance"], true);
-        assert_eq!(ver["assets"].as_array().map(Vec::len), Some(4));
+        assert_eq!(ver["assets"].as_array().map(Vec::len), Some(6));
 
         let hash_payload = build_assets_hash_payload();
         assert_eq!(hash_payload["ok"], true);
@@ -1776,7 +1766,7 @@ mod tests {
         let report_file = export_embedded_assets(&parsed_dest, file_opts.as_ref())?;
         assert!(report_file.assembled);
         assert_eq!(report_file.version, "2.3.4");
-        assert_eq!(report_file.files.len(), 6);
+        assert_eq!(report_file.files.len(), 8);
         assert_eq!(
             t3_control::read_installed_version(&parsed_dest).as_deref(),
             Some("2.3.4")
@@ -1835,7 +1825,7 @@ mod tests {
         let report_stdin = export_embedded_assets(&stdin_dest, stdin_opts.as_ref())?;
         assert!(report_stdin.assembled);
         assert_eq!(report_stdin.version, "2.3.5");
-        assert_eq!(report_stdin.files.len(), 6);
+        assert_eq!(report_stdin.files.len(), 8);
         let stdin_renderer = fs::read_to_string(stdin_dest.join("renderer-ui.js"))?;
         assert!(stdin_renderer.contains("http://127.0.0.1:45679"));
         assert!(stdin_renderer.contains("stdintoken98765432"));
@@ -1865,5 +1855,59 @@ mod tests {
                 memory_only: true,
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_daemon_http_socket_and_ready_json_payload() -> Result<(), Box<dyn std::error::Error>> {
+        let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert!(parse_daemon_args(&s(&["--http-socket"])).is_err());
+        assert!(parse_daemon_args(&s(&["--http-socket", "   "])).is_err());
+        assert!(parse_daemon_args(&s(&["--http-socket", "--ready-json"])).is_err());
+
+        let root = TestDir::new("hs")?;
+        let hub_dir = root.0.join("h");
+        let run_dir = root.0.join("r");
+        let http_sock = run_dir.join("h.sock");
+        let parsed = parse_daemon_args(&s(&[
+            "--hub-dir",
+            &hub_dir.to_string_lossy(),
+            "--run-dir",
+            &run_dir.to_string_lossy(),
+            "--http-socket",
+            &http_sock.to_string_lossy(),
+            "--embed-url",
+            "offline",
+            "--ready-json",
+        ]))
+        .map_err(io::Error::other)?;
+        let DaemonCliArgs::Run {
+            mut cfg,
+            ready_json,
+        } = parsed
+        else {
+            return Err("expected DaemonCliArgs::Run".into());
+        };
+        assert!(ready_json);
+        assert_eq!(cfg.http_socket_path.as_deref(), Some(http_sock.as_path()));
+        cfg.home_dir = root.0.clone();
+        cfg.plugin_dir = root.0.join("hud");
+        cfg.builtin_plugins_dir = root.0.join("builtin");
+        cfg.force_offline_embed = true;
+        cfg.enable_retention_maintenance = false;
+
+        let handle = HubDaemon::start(*cfg)?;
+        let payload = build_daemon_ready_payload(&handle);
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["url"], "");
+        assert_eq!(
+            payload["httpSocketPath"].as_str(),
+            handle
+                .http_socket_path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .as_deref()
+        );
+        handle.shutdown();
+        Ok(())
     }
 }

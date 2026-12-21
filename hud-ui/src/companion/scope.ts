@@ -393,10 +393,10 @@ export function createTabFollowups(ctx: PluginContext, client: CompanionClient, 
     for (const timer of timers) ctx.cancelTimer(timer);
     timers.clear();
   };
-  const schedule = (): void => {
+  const schedule = (remote = false): void => {
     cancel();
     const epoch = client.epoch();
-    for (const delay of [3000, 6500]) {
+    for (const delay of remote ? [1800, 4500, 8500] : [3000, 6500]) {
       const timer = ctx.later(() => {
         if (timers.delete(timer) && epoch === client.epoch() && active()) void client.loadThread({ steady: true });
       }, delay);
@@ -404,6 +404,15 @@ export function createTabFollowups(ctx: PluginContext, client: CompanionClient, 
     }
   };
   return { cancel, schedule };
+}
+
+export function needsRemoteTabFollowup(
+  client: CompanionClient, ghost: GhostSuggestController | null, isTaskRunning: () => boolean, isAutopilotEffective: () => boolean,
+): string {
+  const built = client.scopeNow(), ts = client.state.threadState, sync = ts?.sync;
+  if (!built.ok || !built.remote || !ts || ts.muted || ts.askFinal || ts.riskAlert || ts.tabSuggestion || !sync || sync.sequence <= 0 || sync.state === "running" || sync.state === "waiting_user") return "";
+  const sig = scopeSignatureOf(built.scope);
+  return client.isProtocolV3() && !isTaskRunning() && !isAutopilotEffective() && !ghost?.currentCandidate() && !ghost?.wasDismissed(sync.sequence, sig) ? `${sig}:${sync.sequence}` : "";
 }
 
 export function restoreTabSuggestion(input: {

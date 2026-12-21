@@ -66,6 +66,7 @@ pub struct Inspector {
     // Zero attempts means completed. Three means initial attempt plus both retries exhausted.
     history: VecDeque<(String, i64, u8)>,
     pending: VecDeque<Candidate>,
+    remote_pending: VecDeque<(ScopeKey, i64)>,
 }
 impl Default for Inspector {
     fn default() -> Self {
@@ -78,6 +79,7 @@ impl Default for Inspector {
             stamps: None,
             history: VecDeque::new(),
             pending: VecDeque::new(),
+            remote_pending: VecDeque::new(),
         }
     }
 }
@@ -143,7 +145,7 @@ impl Inspector {
                     continue;
                 }
                 let seq: i64 = latest.query_row([&id], |r| r.get(0))?;
-                if seq <= 0 || matches!(self.attempts(&id, seq), Some(0 | 3..)) {
+                if seq <= 0 {
                     continue;
                 }
                 let done = db.query_row(
@@ -189,6 +191,8 @@ impl Inspector {
                 };
                 if let Ok(scope) =
                     ScopeKey::new("local", &project, &identity.worktree().worktree_id, &id)
+                    && let Ok(canon) = scope.canonical()
+                    && !matches!(self.attempts(&canon, seq), Some(0 | 3..))
                 {
                     out.push_back(Candidate { scope, root, seq });
                 }
@@ -201,7 +205,129 @@ impl Inspector {
         Ok(out)
     }
 }
+fn run_remote_once(service: &Service, w: &mut Inspector, stop: &AtomicBool) -> Result<()> {
+    for (scope, seq) in service.drain_remote_prewarm() {
+        let Ok(canon) = scope.canonical() else {
+            continue;
+        };
+        if seq <= 0 {
+            w.remote_pending.retain(|(s, _)| s != &scope);
+            continue;
+        }
+        if service.is_tab_dismissed(&scope, seq) {
+            w.remote_pending.retain(|(s, _)| s != &scope);
+            w.record(&canon, seq, 0);
+            continue;
+        }
+        if matches!(w.attempts(&canon, seq), Some(0 | 3..)) {
+            w.remote_pending
+                .retain(|(s, existing_seq)| !(s == &scope && *existing_seq <= seq));
+            continue;
+        }
+        if let Some(existing) = w.remote_pending.iter_mut().find(|(s, _)| *s == scope) {
+            existing.1 = seq;
+        } else {
+            while w.remote_pending.len() >= 64 {
+                w.remote_pending.pop_front();
+            }
+            w.remote_pending.push_back((scope, seq));
+        }
+    }
+    if w.remote_pending.is_empty() {
+        return Ok(());
+    }
+    let muted = lock(&service.config)?.muted_threads.clone();
+    let mut budget = 2usize;
+    for _ in 0..w.remote_pending.len() {
+        if budget == 0 || stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Some((scope, seq)) = w.remote_pending.pop_front() else {
+            break;
+        };
+        let Ok(canon) = scope.canonical() else {
+            continue;
+        };
+        if matches!(w.attempts(&canon, seq), Some(0 | 3..)) {
+            continue;
+        }
+        if service.is_tab_dismissed(&scope, seq) {
+            w.record(&canon, seq, 0);
+            continue;
+        }
+        if muted.contains(&scope.thread_id) {
+            continue;
+        }
+        let q = { lock(&service.queues)?.get(&scope).cloned() };
+        let Some(q) = q else {
+            continue;
+        };
+        if lock(&q.active)?.is_some() {
+            w.remote_pending.push_back((scope, seq));
+            continue;
+        }
+        let eligible = {
+            let state = lock(&q.state)?;
+            let report_seq = state.report["sequence"].as_i64().unwrap_or_default();
+            let state_str = state.report["state"].as_str();
+            let blocked = state.report["blocked"].as_u64().unwrap_or_default();
+            if report_seq != seq
+                || blocked > 0
+                || matches!(state_str, Some("running" | "waiting_user"))
+            {
+                false
+            } else if let Some(db) = state.store.as_ref() {
+                db.db
+                    .query_row(
+                        "SELECT role='assistant' AND streaming_state=0 FROM companion_messages \
+                         WHERE scope_key=? AND deleted=0 ORDER BY seq DESC LIMIT 1",
+                        [&canon],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .optional()?
+                    == Some(true)
+            } else {
+                false
+            }
+        };
+        if !eligible {
+            continue;
+        }
+        let p = json!({
+            "environmentId": scope.environment_id,
+            "projectId": scope.project_id,
+            "worktreeId": scope.worktree_id,
+            "threadId": scope.thread_id,
+        });
+        let result = service.dispatch("companion:tab:predict", &p);
+        let skipped = matches!(
+            result["skipped"].as_str(),
+            Some("muted" | "running" | "waiting_user")
+        );
+        let cached = result["cached"] == true;
+        if !cached && !skipped && result["pending"] != true {
+            budget -= 1;
+        }
+        if result["ok"] == true && result["pending"] != true && result["stale"] != true {
+            w.record(&canon, seq, 0);
+        } else if result["code"] == "REDACTION_BLOCKED" {
+            w.record(&canon, seq, 3);
+        } else {
+            let attempts = w.attempts(&canon, seq).unwrap_or_default() + 1;
+            w.record(&canon, seq, attempts);
+            if attempts < 3 {
+                w.remote_pending.push_back((scope, seq));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn run_once(service: &Service, w: &mut Inspector, stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    run_remote_once(service, w, stop)?;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -257,6 +383,9 @@ pub fn run_once(service: &Service, w: &mut Inspector, stop: &AtomicBool) -> Resu
         let Some(candidate) = w.pending.pop_front() else {
             break;
         };
+        let Ok(canon) = candidate.scope.canonical() else {
+            continue;
+        };
         let scope = &candidate.scope;
         let seq = candidate.seq;
         // Reserve only a free slot. Keep a foreground slot free and never evict
@@ -293,7 +422,6 @@ pub fn run_once(service: &Service, w: &mut Inspector, stop: &AtomicBool) -> Resu
                 queues.remove(scope);
             }
         }
-        let id = &scope.thread_id;
         let skipped = matches!(
             result["skipped"].as_str(),
             Some("muted" | "running" | "waiting_user")
@@ -304,10 +432,10 @@ pub fn run_once(service: &Service, w: &mut Inspector, stop: &AtomicBool) -> Resu
         }
         // dispatch encodes errors as ok=false. A successful null prediction is final.
         if result["ok"] == true && result["pending"] != true && result["stale"] != true {
-            w.record(id, seq, 0);
+            w.record(&canon, seq, 0);
         } else {
-            let attempts = w.attempts(id, seq).unwrap_or_default() + 1;
-            w.record(id, seq, attempts);
+            let attempts = w.attempts(&canon, seq).unwrap_or_default() + 1;
+            w.record(&canon, seq, attempts);
             if attempts < 3 {
                 w.pending.push_back(candidate)
             }
@@ -325,7 +453,12 @@ pub fn spawn(service: Arc<Service>, stop: Arc<AtomicBool>) -> Result<thread::Joi
                     if stop.load(Ordering::Acquire) {
                         return;
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    if service.wait_remote_prewarm(Duration::from_millis(100)) {
+                        break;
+                    }
+                }
+                if stop.load(Ordering::Acquire) {
+                    return;
                 }
                 if let Err(e) = run_once(&service, &mut inspector, &stop) {
                     eprintln!("companion prewarm: {e}");
