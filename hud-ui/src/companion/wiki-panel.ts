@@ -19,11 +19,14 @@ export interface CompanionRiskAlert {
   readonly options: readonly { readonly id: string; readonly label: string; readonly summary?: string; readonly recommended?: boolean; }[];
   readonly createdAtMs: number;
 }
-export interface CompanionWikiPayload {
-  readonly projectKey: string; readonly isolated: boolean; readonly wikiDir: string | null; readonly docs: readonly CompanionWikiDoc[];
-  readonly hubMemory: { readonly available: boolean; readonly readonly: boolean; readonly boundaryCount: number; readonly boundaries: readonly CompanionHubBoundaryRef[]; };
-  readonly riskAlert: CompanionRiskAlert | null; readonly compiledByLlm?: boolean; readonly lastMode?: string;
-}
+export interface CompanionProjectScanModule { readonly step: string; readonly name: string; readonly summary: string; readonly completionPct: number; readonly role: string; readonly cooperation: string; readonly nextStep: string; }
+export interface CompanionProjectScan { readonly overallCompletionPct: number; readonly scannedModulesCount: number; readonly scannedFilesCount: number; readonly scannedAtMs: number; readonly statusSummary: string; readonly modules: readonly CompanionProjectScanModule[]; }
+export type CompanionBoundaryLevel = "red" | "amber" | "green";
+export type CompanionBoundaryStatus = "pending" | "confirmed" | "obsolete";
+export type CompanionBoundaryOp = "confirm" | "obsolete" | "customAdd";
+export interface CompanionBoundaryRecord { readonly boundaryId: string; readonly level: CompanionBoundaryLevel; readonly plainText: string; readonly triggerText: string; readonly techText: string; readonly sourceKind: "locked" | "hub" | "custom"; readonly status: CompanionBoundaryStatus; readonly updatedAtMs: number; }
+export interface CompanionWikiPayload { readonly projectKey: string; readonly isolated: boolean; readonly wikiDir: string | null; readonly docs: readonly CompanionWikiDoc[]; readonly hubMemory: { readonly available: boolean; readonly readonly: boolean; readonly boundaryCount: number; readonly boundaries: readonly CompanionHubBoundaryRef[]; }; readonly riskAlert: CompanionRiskAlert | null; readonly compiledByLlm?: boolean; readonly lastMode?: string; readonly projectScan?: CompanionProjectScan; readonly boundaries?: readonly CompanionBoundaryRecord[]; }
+export interface StudioWikiSnapshot { readonly data: CompanionWikiPayload | null; readonly loading: boolean; readonly compiling: boolean; readonly error: string; readonly selectedArchIdx: number; readonly ruleFilter: "all" | "red" | "amber"; readonly expandedRawIds: readonly string[]; readonly changesSubTab: "radar" | "accept"; readonly checkedIds: readonly string[]; readonly ruleDraft: string; readonly rawMemoryOpen: boolean; readonly activeSlug: WikiTab; }
 const tabs: readonly [WikiTab, string, string][] = [
   ["requirements", "需求规格", "Requirements"], ["overview", "概览架构", "Overview"], ["boundaries", "红线边界", "Boundaries"], ["progress", "当前进度", "Progress"], ["log", "项目日志", "Project log"],
 ];
@@ -34,45 +37,37 @@ const nonempty = (value: unknown): value is string => typeof value === "string" 
 export function normalizeRiskAlert(raw: unknown): CompanionRiskAlert | null {
   if (!isRecord(raw)) return null;
   const { sequence, fingerprint, boundarySummary, question, options, createdAtMs } = raw;
-  if (!isCount(sequence) || !isCount(createdAtMs) || !nonempty(fingerprint) || !nonempty(boundarySummary)
-    || !nonempty(question) || !Array.isArray(options) || !options.length) return null;
-  const ids = new Set<string>();
-  const choices: CompanionRiskAlert["options"][number][] = [];
+  if (!isCount(sequence) || !isCount(createdAtMs) || !nonempty(fingerprint) || !nonempty(boundarySummary) || !nonempty(question) || !Array.isArray(options) || !options.length) return null;
+  const ids = new Set<string>(), choices: CompanionRiskAlert["options"][number][] = [];
   for (const item of options) {
-    if (!isRecord(item)) return null;
-    const { id, label, summary, recommended } = item;
-    if (!nonempty(id) || !nonempty(label) || ids.has(id)) return null;
-    ids.add(id);
-    choices.push({ id, label, ...(nonempty(summary) ? { summary } : {}), recommended: recommended === true });
+    if (!isRecord(item) || !nonempty(item["id"]) || !nonempty(item["label"]) || ids.has(item["id"])) return null;
+    ids.add(item["id"]); choices.push({ id: item["id"], label: item["label"], ...(nonempty(item["summary"]) ? { summary: item["summary"] } : {}), recommended: item["recommended"] === true });
   }
   return { sequence, fingerprint, boundarySummary, question, options: choices, createdAtMs };
 }
 
+const clampPct = (v: unknown): number => typeof v === "number" && Number.isFinite(v) ? Math.min(100, Math.max(0, Math.round(v))) : 0;
+function normalizeProjectScan(raw: unknown): CompanionProjectScan | undefined {
+  if (!isRecord(raw) || !Array.isArray(raw["modules"])) return undefined;
+  const modules: CompanionProjectScanModule[] = raw["modules"].filter(m => isRecord(m) && nonempty(m["name"])).map((m, i) => ({ step: String((m as Record<string, unknown>)["step"] ?? "").trim() || `0${i + 1}`, name: String((m as Record<string, unknown>)["name"]).trim(), summary: String((m as Record<string, unknown>)["summary"] ?? "").trim(), completionPct: clampPct((m as Record<string, unknown>)["completionPct"]), role: String((m as Record<string, unknown>)["role"] ?? "").trim(), cooperation: String((m as Record<string, unknown>)["cooperation"] ?? "").trim(), nextStep: String((m as Record<string, unknown>)["nextStep"] ?? "").trim() }));
+  return { overallCompletionPct: clampPct(raw["overallCompletionPct"]), scannedModulesCount: isCount(raw["scannedModulesCount"]) ? raw["scannedModulesCount"] : modules.length, scannedFilesCount: isCount(raw["scannedFilesCount"]) ? raw["scannedFilesCount"] : 0, scannedAtMs: isCount(raw["scannedAtMs"]) ? raw["scannedAtMs"] : 0, statusSummary: String(raw["statusSummary"] ?? "").trim(), modules };
+}
+export function normalizeBoundary(item: unknown): CompanionBoundaryRecord | null {
+  if (!isRecord(item) || !nonempty(item["boundaryId"]) || !nonempty(item["plainText"])) return null;
+  const lv = item["level"], sk = item["sourceKind"], st = item["status"];
+  return { boundaryId: item["boundaryId"].trim(), level: lv === "red" || lv === "amber" || lv === "green" ? lv : "amber", plainText: item["plainText"].trim(), triggerText: String(item["triggerText"] ?? "").trim(), techText: String(item["techText"] ?? ""), sourceKind: sk === "locked" || sk === "hub" || sk === "custom" ? sk : "locked", status: st === "pending" || st === "confirmed" || st === "obsolete" ? st : "pending", updatedAtMs: isCount(item["updatedAtMs"]) ? item["updatedAtMs"] : 0 };
+}
+export const normalizeBoundaries = (raw: unknown): CompanionBoundaryRecord[] | undefined => Array.isArray(raw) ? raw.map(normalizeBoundary).filter((b): b is CompanionBoundaryRecord => b !== null) : undefined;
 export function normalizeWikiPayload(raw: unknown): CompanionWikiPayload | null {
   if (!isRecord(raw)) return null;
-  const { projectKey, isolated, wikiDir, docs, hubMemory, riskAlert, compiledByLlm, lastMode } = raw;
-  if (!nonempty(projectKey) || typeof isolated !== "boolean" || !(wikiDir === null || typeof wikiDir === "string")
-    || !Array.isArray(docs) || !isRecord(hubMemory)) return null;
-  const { available, readonly, boundaryCount, boundaries = [] } = hubMemory;
-  if (typeof available !== "boolean" || typeof readonly !== "boolean" || !Array.isArray(boundaries)
-    || (boundaryCount !== undefined && !isCount(boundaryCount))) return null;
-  const pages: CompanionWikiDoc[] = [];
-  for (const item of docs) {
-    if (!isRecord(item)) continue;
-    const { slug, title, bodyMd, revision = 1, updatedAtMs = 0 } = item;
-    if ((slug === "index" || isTab(slug)) && typeof title === "string" && typeof bodyMd === "string"
-      && isCount(revision) && isCount(updatedAtMs)) pages.push({ slug, title, bodyMd, revision, updatedAtMs });
-  }
-  const refs: CompanionHubBoundaryRef[] = [];
-  for (const item of boundaries) {
-    if (!isRecord(item)) continue;
-    const { id, category, summary } = item;
-    if (nonempty(id) && typeof category === "string" && nonempty(summary)) refs.push({ id, category, summary });
-  }
-  return { projectKey, isolated, wikiDir, docs: pages, hubMemory: { available, readonly, boundaryCount: boundaryCount ?? refs.length, boundaries: refs },
-    riskAlert: normalizeRiskAlert(riskAlert),
-    ...(typeof compiledByLlm === "boolean" ? { compiledByLlm } : {}),
-    ...(typeof lastMode === "string" && lastMode.trim() ? { lastMode: lastMode.trim() } : {}) };
+  const { projectKey, isolated, wikiDir, docs, hubMemory, riskAlert, compiledByLlm, lastMode, projectScan, boundaries } = raw;
+  if (!nonempty(projectKey) || typeof isolated !== "boolean" || !(wikiDir === null || typeof wikiDir === "string") || !Array.isArray(docs) || !isRecord(hubMemory)) return null;
+  const { available, readonly, boundaryCount, boundaries: hubBounds = [] } = hubMemory;
+  if (typeof available !== "boolean" || typeof readonly !== "boolean" || !Array.isArray(hubBounds) || (boundaryCount !== undefined && !isCount(boundaryCount))) return null;
+  const pages = docs.filter(isRecord).filter(d => (d["slug"] === "index" || isTab(d["slug"])) && typeof d["title"] === "string" && typeof d["bodyMd"] === "string" && isCount(d["revision"] ?? 1) && isCount(d["updatedAtMs"] ?? 0)).map(d => ({ slug: d["slug"] as CompanionWikiSlug, title: d["title"] as string, bodyMd: d["bodyMd"] as string, revision: (d["revision"] ?? 1) as number, updatedAtMs: (d["updatedAtMs"] ?? 0) as number }));
+  const refs = hubBounds.filter(isRecord).filter(r => nonempty(r["id"]) && typeof r["category"] === "string" && nonempty(r["summary"])).map(r => ({ id: r["id"] as string, category: r["category"] as string, summary: r["summary"] as string }));
+  const scan = normalizeProjectScan(projectScan), normBounds = normalizeBoundaries(boundaries);
+  return { projectKey, isolated, wikiDir, docs: pages, hubMemory: { available, readonly, boundaryCount: boundaryCount ?? refs.length, boundaries: refs }, riskAlert: normalizeRiskAlert(riskAlert), ...(typeof compiledByLlm === "boolean" ? { compiledByLlm } : {}), ...(typeof lastMode === "string" && lastMode.trim() ? { lastMode: lastMode.trim() } : {}), ...(scan ? { projectScan: scan } : {}), ...(normBounds ? { boundaries: normBounds } : {}) };
 }
 
 export function riskAlertToDiscussionCard(alert: CompanionRiskAlert): DiscussionCard {
@@ -81,12 +76,17 @@ export function riskAlertToDiscussionCard(alert: CompanionRiskAlert): Discussion
 }
 export function sameRisk(a?: CompanionRiskAlert | null, b?: CompanionRiskAlert | null): boolean { return a?.sequence === b?.sequence && a?.fingerprint === b?.fingerprint; }
 // Unlike ordinary Companion requests, Wiki RPCs carry a nested scope.
-export function wikiRpcPayload(action: "companion:wiki:get" | "companion:wiki:dismissAlert" | "companion:wiki:compile", fields: Record<string, string>, remote: boolean, extra: Record<string, unknown>): Record<string, unknown> {
+export function wikiRpcPayload(action: "companion:wiki:get" | "companion:wiki:dismissAlert" | "companion:wiki:compile" | "companion:wiki:boundarySet", fields: Record<string, string>, remote: boolean, extra: Record<string, unknown>): Record<string, unknown> {
   const scope: Record<string, string> = {};
   for (const key of ["environmentId", "projectId", "worktreeId", "threadId"]) { if (fields[key]) scope[key] = fields[key]; }
   const { projectRoot } = fields;
   if (action === "companion:wiki:get") return { scope, ...(remote ? { remote } : projectRoot ? { projectRoot } : {}) };
   if (action === "companion:wiki:compile") return { scope, ...(remote ? { remote } : projectRoot ? { projectRoot } : {}), ...(typeof extra["mode"] === "string" && extra["mode"] ? { mode: extra["mode"] } : {}) };
+  if (action === "companion:wiki:boundarySet") {
+    const out: Record<string, unknown> = { scope, ...(projectRoot ? { projectRoot } : {}), op: extra["op"] };
+    for (const k of ["boundaryId", "plainText", "triggerText", "level"]) if (typeof extra[k] === "string" && extra[k]) out[k] = extra[k];
+    return out;
+  }
   return { scope, sequence: extra["sequence"], fingerprint: extra["fingerprint"] };
 }
 export async function fetchCompanionWiki(client: CompanionClient, target: LoadedScope): Promise<CompanionWikiPayload | null> {
@@ -187,16 +187,17 @@ const isRuleFilter = (v: unknown): v is "all" | PanoramaRuleLevel => v === "all"
 export function createWikiController({ client, tr, esc, repaint, isDisposed, fillDraft, copyText, toast, askSideChat }: WikiDeps) {
   let mode: MemoryMode = "cards", activeSlug: WikiTab = "requirements";
   let data: CompanionWikiPayload | null = null, owner: LoadedScope | null = null;
-  let loading = false, compiling = false, error = "", reqSeq = 0;
+  let loading = false, compiling = false, error = "", reqSeq = 0, mutSeq = 0, mutResetSeq = 0;
   let panoHost: HTMLElement | null = null, panoDialog: HTMLElement | null = null, panoTrigger: HTMLElement | null = null;
   let panoDoc: Document | null = null;
   let panoDocCleanup: (() => void) | null = null;
   let panoTab: PanoramaTab = "arch", archMode: "boss" | "ai" = "boss", selectedNodeId = "", ruleFilter: "all" | PanoramaRuleLevel = "all", checkedKey = "";
-  const openRuleIds = new Set<string>(), openCorrectIds = new Set<string>(), checkedIds = new Set<string>();
+  let selectedArchIdx = 0, studioRuleFilter: "all" | "red" | "amber" = "all", changesSubTab: "radar" | "accept" = "radar", ruleDraft = "", rawMemoryOpen = false;
+  const openRuleIds = new Set<string>(), openCorrectIds = new Set<string>(), checkedIds = new Set<string>(), expandedRawIds = new Set<string>();
 
   const panoInput = (): PanoramaWikiInput => ({
     wikiData: data, threadState: client.state.threadState, strategyCard: client.state.strategyCard,
-    brief: client.state.brief, localProject: !Boolean(owner?.remote ?? client.loadedScope()?.remote),
+    brief: client.state.brief, localProject: !(owner?.remote ?? client.loadedScope()?.remote),
   });
   const panoStorage = (): Storage | null => { try { return globalThis.localStorage ?? globalThis.window?.localStorage ?? null; } catch { return null; } };
   function syncChecked(pk: string): void {
@@ -317,26 +318,53 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
     }
     if (text) void fillDraft?.(text, { raw: true, fromHistory: true, target });
   }
-
+  async function mutateBoundary(target: LoadedScope, op: CompanionBoundaryOp, opts: { boundaryId?: string; plainText?: string; level?: CompanionBoundaryLevel }): Promise<void> {
+    if (target.remote) { toast?.(tr("远端会话只读，边界规则仅本机可修改。", "Remote sessions are read-only for boundaries.")); return; }
+    const id = opts.boundaryId ?? "", plainText = (opts.plainText ?? "").trim(), lv: CompanionBoundaryLevel = opts.level ?? (op === "customAdd" ? "red" : "amber");
+    if (op === "customAdd" && !plainText) return;
+    if ((op === "confirm" || op === "obsolete") && !data?.boundaries?.some(b => b.boundaryId === id)) return;
+    const atReset = mutResetSeq;
+    try {
+      const res = await client.callRpc("companion:wiki:boundarySet", { op, ...(id ? { boundaryId: id } : {}), ...(plainText ? { plainText } : {}), ...(op === "customAdd" ? { level: lv } : {}) }, { target });
+      if (isDisposed() || atReset !== mutResetSeq || !isLiveTarget(client, target)) return;
+      const next = normalizeBoundaries(res["boundaries"]);
+      if (!next) { toast?.(tr("边界状态保存失败，请重试。", "Failed to save boundary status. Please try again.")); repaint(); return; }
+      mutSeq++;
+      if (data) data = { ...data, boundaries: next };
+      else void load(target);
+      if (op === "customAdd") { ruleDraft = ""; toast?.(tr("已新增并锁定这条边界", "Boundary added and locked")); }
+      else toast?.(op === "confirm" ? tr("已确认这条边界持续有效", "Boundary confirmed") : tr("已更新边界状态", "Boundary status updated"));
+    } catch {
+      if (isDisposed() || atReset !== mutResetSeq || !isLiveTarget(client, target)) return;
+      toast?.(tr("边界状态保存失败，请重试。", "Failed to save boundary status. Please try again."));
+    }
+    repaint();
+  }
   function openCards(): void { mode = "cards"; activeSlug = "requirements"; }
-  function reset(): void { reqSeq++; closePanorama(false); openCards(); owner = null; data = null; loading = false; compiling = false; error = ""; checkedKey = ""; checkedIds.clear(); openRuleIds.clear(); openCorrectIds.clear(); }
+  function reset(): void { reqSeq++; mutResetSeq++; mutSeq++; closePanorama(false); openCards(); owner = null; data = null; loading = false; compiling = false; error = ""; checkedKey = ""; selectedArchIdx = 0; studioRuleFilter = "all"; changesSubTab = "radar"; ruleDraft = ""; rawMemoryOpen = false; checkedIds.clear(); openRuleIds.clear(); openCorrectIds.clear(); expandedRawIds.clear(); }
+  function ensureLoaded(): void {
+    const target = client.loadedScope();
+    if (!target || !isLiveTarget(client, target) || loading || error || (data && owner?.sig === target.sig)) return;
+    void load(target);
+  }
   async function load(target: LoadedScope): Promise<void> {
-    const request = ++reqSeq; owner = target; loading = true; compiling = false; error = ""; repaint();
+    const request = ++reqSeq, mutAtStart = mutSeq; owner = target; loading = true; compiling = false; error = ""; repaint();
     const result = await fetchCompanionWiki(client, target).catch(() => null);
     if (isDisposed() || request !== reqSeq || !isLiveTarget(client, target)) return;
-    data = result; loading = false;
+    data = result && mutSeq !== mutAtStart && data?.boundaries ? { ...result, boundaries: data.boundaries } : result;
+    loading = false;
     if (!result) error = tr("项目 Wiki 读取失败，请重试。", "Could not load the project Wiki. Try again.");
     repaint(); if (panoHost) renderPanorama();
   }
   async function compileNow(target: LoadedScope): Promise<void> {
     if (target.remote) { toast?.(tr("远端会话仅只读，编译仅本机可用。", "Compile is local-only for remote sessions.")); return; }
     if (compiling || loading) return;
-    const request = ++reqSeq; owner = target; compiling = true; error = ""; repaint(); if (panoHost) renderPanorama();
+    const request = ++reqSeq, mutAtStart = mutSeq; owner = target; compiling = true; error = ""; repaint(); if (panoHost) renderPanorama();
     const result = await compileCompanionWiki(client, target, "compile").catch(() => null);
     if (isDisposed() || request !== reqSeq || !isLiveTarget(client, target)) return;
     compiling = false;
     if (!result) { error = tr("项目 Wiki 编译失败，请重试。", "Could not compile the project Wiki. Try again."); toast?.(error); repaint(); if (panoHost) renderPanorama(); return; }
-    data = result; const ts = client.state.threadState;
+    data = mutSeq !== mutAtStart && data?.boundaries ? { ...result, boundaries: data.boundaries } : result; const ts = client.state.threadState;
     if (result.riskAlert && ts) client.state.threadState = { ...ts, riskAlert: result.riskAlert };
     toast?.(tr("项目 Wiki 已完成编译整理。", "Project Wiki compiled."));
     repaint(); if (panoHost) renderPanorama();
@@ -353,8 +381,16 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
   }
 
   function handle(action: string, button: HTMLElement): void {
+    if (isDisposed()) return;
+    if (action === "studio-arch-select") { const idx = Number(button.getAttribute("data-arch-idx")); if (Number.isInteger(idx) && idx >= 0) { selectedArchIdx = idx; repaint(); } return; }
+    if (action === "studio-rule-filter") { const f = button.getAttribute("data-rule-filter"); if (f === "all" || f === "red" || f === "amber") { studioRuleFilter = f; repaint(); } return; }
+    if (action === "studio-boundary-raw") { const id = button.getAttribute("data-boundary-id"); if (id) { if (expandedRawIds.has(id)) expandedRawIds.delete(id); else expandedRawIds.add(id); repaint(); } return; }
+    if (action === "studio-changes-tab") { const t = button.getAttribute("data-changes-tab"); if (t === "radar" || t === "accept") { changesSubTab = t; repaint(); } return; }
+    if (action === "studio-raw-memory-toggle") { rawMemoryOpen = !rawMemoryOpen; repaint(); return; }
     const target = client.loadedScope();
-    if (!target || !isLiveTarget(client, target) || isDisposed()) return;
+    if (!target || !isLiveTarget(client, target)) return;
+    if (action === "wiki-boundary-set") { const op = button.getAttribute("data-boundary-op"), id = button.getAttribute("data-boundary-id") ?? ""; if ((op === "confirm" || op === "obsolete") && id) void mutateBoundary(target, op, { boundaryId: id }); return; }
+    if (action === "wiki-boundary-add") { const inp = (button.closest?.(".t3-comp-page") ?? button.parentElement)?.querySelector?.('[data-studio-rule-input="true"]') as HTMLInputElement | null; void mutateBoundary(target, "customAdd", { plainText: (typeof inp?.value === "string" && inp.value.trim() ? inp.value : ruleDraft), level: "red" }); return; }
     if (action.startsWith("wiki-panorama-")) {
       if (action === "wiki-panorama-open") openPanorama(button, target);
       else if (action === "wiki-panorama-close") closePanorama(true);
@@ -364,7 +400,7 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
       else if (action === "wiki-panorama-rule-filter") { const f = button.getAttribute("data-rule-filter"); if (isRuleFilter(f)) { ruleFilter = f; renderPanorama(); } }
       else if (action === "wiki-panorama-rule-ai") { const id = button.getAttribute("data-rule-id"); if (id) { if (openRuleIds.has(id)) openRuleIds.delete(id); else openRuleIds.add(id); renderPanorama(); } }
       else if (action === "wiki-panorama-correct-toggle") { const id = button.getAttribute("data-change-id"); if (id) { if (openCorrectIds.has(id)) openCorrectIds.delete(id); else openCorrectIds.add(id); renderPanorama(); } }
-      else if (action === "wiki-panorama-check") { const id = button.getAttribute("data-check-id"); if (id && data?.projectKey) { syncChecked(data.projectKey); if (checkedIds.has(id)) checkedIds.delete(id); else checkedIds.add(id); saveChecked(); renderPanorama(); } }
+      else if (action === "wiki-panorama-check") { const id = button.getAttribute("data-check-id"); if (id && data?.projectKey) { syncChecked(data.projectKey); if (checkedIds.has(id)) checkedIds.delete(id); else checkedIds.add(id); saveChecked(); if (panoHost) renderPanorama(); repaint(); } }
       else if (action === "wiki-panorama-compile") void compileNow(target);
       else if (action === "wiki-panorama-fill") handlePanoFill(button, target);
       return;
@@ -388,14 +424,15 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
     else repaint();
   }
 
+  function snapshot(): StudioWikiSnapshot {
+    if (owner && !isLiveTarget(client, owner)) reset();
+    syncChecked(data?.projectKey ?? "");
+    return { data, loading, compiling, error, selectedArchIdx, ruleFilter: studioRuleFilter, expandedRawIds: [...expandedRawIds], changesSubTab, checkedIds: [...checkedIds], ruleDraft, rawMemoryOpen, activeSlug };
+  }
   function render() {
     if (owner && !isLiveTarget(client, owner)) reset();
     const isRemote = Boolean(owner?.remote ?? client.loadedScope()?.remote);
-    const wikiSubNavHtml = renderMemorySubNavHtml(mode, activeSlug, data, tr, esc);
-    const wikiPanelHtml = mode === "wiki"
-      ? renderWikiPanelHtml({ activeSlug, wikiData: data, wikiLoading: loading, wikiCompiling: compiling, wikiError: error, isRemote, tr, esc }) : undefined;
-    return { wikiSubNavHtml, wikiPanelHtml };
+    return { wikiSubNavHtml: renderMemorySubNavHtml(mode, activeSlug, data, tr, esc), wikiPanelHtml: mode === "wiki" ? renderWikiPanelHtml({ activeSlug, wikiData: data, wikiLoading: loading, wikiCompiling: compiling, wikiError: error, isRemote, tr, esc }) : undefined };
   }
-
-  return { handle, render, reset, openCards, closePanorama };
+  return { handle, render, reset, openCards, closePanorama, ensureLoaded, snapshot, setRuleDraft: (v: string) => { ruleDraft = v; } };
 }

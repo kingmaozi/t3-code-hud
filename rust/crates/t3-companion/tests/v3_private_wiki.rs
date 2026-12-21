@@ -1693,7 +1693,7 @@ fn log_entry_preserves_history_across_multiple_compiles_and_populates_index_summ
 
 #[test]
 fn plain_boss_prompt_enforces_non_programmer_language_and_version_salt() -> Result<()> {
-    assert_eq!(wiki_compiler::PROMPT_VERSION, "plain-boss-v2");
+    assert_eq!(wiki_compiler::PROMPT_VERSION, "plain-boss-v3-fullscan");
     let f = Fixture::new()?;
     f.add_dialogue("done")?;
     let _ = f.wiki();

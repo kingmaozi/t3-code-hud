@@ -282,6 +282,7 @@ pub struct Service {
     runner: Arc<dyn CompanionRunner>,
     queues: Mutex<HashMap<ScopeKey, Arc<Queue>>>,
     advisor: Arc<dyn advisor::AdvisorRunner>,
+    pub(crate) scout_fetcher: Arc<dyn github_scout::ScoutFetcher>,
     projects: Mutex<HashMap<String, Arc<Mutex<ProjectState>>>>,
     advisor_status: Mutex<Option<(Instant, bool)>>,
     tab_policy_epoch: AtomicU64,
@@ -295,6 +296,31 @@ impl Service {
         runner: Arc<dyn CompanionRunner>,
         advisor: Arc<dyn advisor::AdvisorRunner>,
     ) -> Result<Self> {
+        Self::with_advisor_scout(
+            hub,
+            runner,
+            advisor,
+            Arc::new(github_scout::GhCliScoutFetcher),
+        )
+    }
+    pub fn with_scout(
+        hub: &Path,
+        runner: Arc<dyn CompanionRunner>,
+        scout: Arc<dyn github_scout::ScoutFetcher>,
+    ) -> Result<Self> {
+        Self::with_advisor_scout(
+            hub,
+            runner,
+            Arc::new(advisor::GeminiCliAdvisor::default()),
+            scout,
+        )
+    }
+    pub fn with_advisor_scout(
+        hub: &Path,
+        runner: Arc<dyn CompanionRunner>,
+        advisor: Arc<dyn advisor::AdvisorRunner>,
+        scout: Arc<dyn github_scout::ScoutFetcher>,
+    ) -> Result<Self> {
         let config = Settings::load(hub)?;
         if config.backend == config::Backend::ClaudeCode {
             let _ = route(&config);
@@ -307,6 +333,7 @@ impl Service {
             config: Mutex::new(config),
             runner,
             advisor,
+            scout_fetcher: scout,
             projects: Mutex::default(),
             advisor_status: Mutex::default(),
             queues: Mutex::default(),
@@ -463,7 +490,10 @@ impl Service {
         }
         if matches!(
             action,
-            "companion:wiki:get" | "companion:wiki:dismissAlert" | "companion:wiki:compile"
+            "companion:wiki:get"
+                | "companion:wiki:dismissAlert"
+                | "companion:wiki:compile"
+                | "companion:wiki:boundarySet"
         ) {
             let cfg = settings.clone();
             drop(settings);
@@ -1001,6 +1031,7 @@ mod tests {
             config: Mutex::default(),
             runner: Arc::new(CliRunner),
             advisor: Arc::new(advisor::GeminiCliAdvisor::default()),
+            scout_fetcher: Arc::new(github_scout::GhCliScoutFetcher),
             projects: Mutex::default(),
             advisor_status: Mutex::default(),
             queues: Mutex::default(),

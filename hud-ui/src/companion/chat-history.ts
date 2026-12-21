@@ -359,8 +359,8 @@ export function renderDraftStrip(
   const fill = historyAttrs ? "history-fill-draft" : "primary";
   const source = historyAttrs ? "history" : "current";
   return `<div class="t3-comp-draft-strip">` +
-    `<div class="t3-comp-draft-card-head"><span class="t3-comp-draft-card-label">${esc(tr("发给主 AI", "For main AI"))}</span><div class="t3-comp-draft-card-actions">` +
-    `<button type="button" class="t3-comp-draft-card-btn is-primary" data-bubble-action="${esc(fill)}"${historyAttrs}>${esc(tr("一键填入", "Fill"))}</button>` +
+    `<div class="t3-comp-draft-card-head"><span class="t3-comp-draft-card-label">${esc(tr("给主 AI 的草稿", "Draft for main AI"))}</span><div class="t3-comp-draft-card-actions">` +
+    `<button type="button" class="t3-comp-draft-card-btn is-primary" data-bubble-action="${esc(fill)}"${historyAttrs}>${esc(tr("填入主框", "Fill"))}</button>` +
     `<button type="button" class="t3-comp-draft-card-btn" data-bubble-action="${esc(source)}-copy-draft"${historyAttrs}>${esc(tr("复制", "Copy"))}</button>` +
     `<button type="button" class="t3-comp-draft-card-btn" data-bubble-action="${esc(source)}-rephrase-draft"${historyAttrs}>${esc(tr("换个说法", "Rephrase"))}</button>` +
     `</div></div><pre class="t3-comp-bubble-draft">${esc(draft)}</pre></div>`;

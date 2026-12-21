@@ -4,6 +4,80 @@ use super::*;
 use context::Purpose;
 use store::Commit;
 
+fn remove_ascii_case_insensitive(haystack: &str, needle: &str) -> String {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return haystack.to_owned();
+    }
+    let needle_bytes = needle.as_bytes();
+    let hay_bytes = haystack.as_bytes();
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < hay_bytes.len() {
+        if i + needle_bytes.len() <= hay_bytes.len()
+            && haystack.is_char_boundary(i)
+            && haystack.is_char_boundary(i + needle_bytes.len())
+            && hay_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            out.push(' ');
+            i += needle_bytes.len();
+        } else if let Some(ch) = haystack[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn read_project_forgotten_terms(
+    db: &rusqlite::Connection,
+    scope: &ScopeKey,
+) -> Result<Vec<String>> {
+    let scope_key = scope.canonical()?;
+    let mut stmt = db.prepare(
+        "SELECT term FROM forgotten_rules \
+         WHERE (scope_key=?1 OR json_extract(scope_key,'$[1]')=?2) AND raw_len=0",
+    )?;
+    let terms = stmt
+        .query_map(rusqlite::params![scope_key, scope.project_id], |r| {
+            r.get::<_, String>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(terms)
+}
+
+fn scrub_scout_input(
+    db: &mut Store,
+    scope: &ScopeKey,
+    raw: &str,
+    forgotten_terms: &[String],
+    fail_on_block: bool,
+) -> Result<String> {
+    let mut scrubbed = raw.to_owned();
+    for term in forgotten_terms {
+        if !term.is_empty() {
+            scrubbed = remove_ascii_case_insensitive(&scrubbed, term);
+        }
+    }
+    let mut kept_words = Vec::new();
+    for word in scrubbed.split_whitespace() {
+        if store::v3::is_forgotten(&db.db, scope, word)? {
+            continue;
+        }
+        kept_words.push(word);
+    }
+    if kept_words.is_empty() {
+        return Ok(String::new());
+    }
+    let joined = kept_words.join(" ");
+    match db.session(scope)?.clean(&joined) {
+        Ok(cleaned) => Ok(cleaned),
+        Err(Error::Blocked) if !fail_on_block => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
 impl Service {
     pub(super) fn analyze(
         &self,
@@ -25,7 +99,7 @@ impl Service {
         };
         if let Some(i) = intent
             && (auto
-                || !(matches!(i, "grill" | "btw")
+                || !(matches!(i, "grill" | "btw" | "scout")
                     || prompts_v3::is_armory_intent(i)
                     || prompts_v3::bot_skill_prompt_for_intent(i, &cfg.bot_skills).is_some()))
         {
@@ -43,6 +117,9 @@ impl Service {
                 .unwrap_or(AnalyzeMode::Verdict)
         };
         let text = p["text"].as_str().unwrap_or_default();
+        if matches!(mode, AnalyzeMode::RewritePrompt | AnalyzeMode::Ask) && text.trim().is_empty() {
+            return Err(Error::Invalid);
+        }
         let local = scope.environment_id == "local";
         let request = match p.get("requestId") {
             Some(v) => v
@@ -62,6 +139,9 @@ impl Service {
                     .as_nanos()
             ),
         };
+        if cancel.load(Ordering::Acquire) {
+            return Ok(json!({"ok":false,"code":"CANCELLED"}));
+        }
         let ws = if local {
             p["projectRoot"].as_str().and_then(|r| {
                 workspace::Workspace::local(
@@ -76,9 +156,15 @@ impl Service {
         };
         let root = ws.as_ref().map(workspace::Workspace::root);
         let context = ws.as_ref().map(workspace::Workspace::context).transpose()?;
+        let scout_triggered = !auto
+            && local
+            && (p["scoutGithub"] == true
+                || intent == Some("scout")
+                || text.trim_start().starts_with("/scout"));
+
         let mut state = lock(&queue.state)?;
         if cancel.load(Ordering::Acquire) {
-            return Err(Error::Unavailable);
+            return Ok(json!({"ok":false,"code":"CANCELLED"}));
         }
         self.scoped(action, p, scope, &cfg, &mut state, cancel)?;
         if let Some(seq) = state.report["sequence"].as_i64().filter(|&s| s > 0) {
@@ -101,32 +187,36 @@ impl Service {
         } else {
             Purpose::Supervision
         };
-        let db = state.store.as_mut().ok_or(Error::Unavailable)?;
-        let mut session = Session::read(&db.db, scope)?;
-        if !auto && let Some(analysis) = db.replay(scope, &request)? {
-            return Ok(json!({
-                "analysis": analysis,
-                "executionDraft": Value::Null,
-                "supervision": Value::Null,
-                "replayed": true,
-                "revision": db.revision(scope)?,
-                "sessionRevision": session.revision,
-                "rounds": session.rounds(),
-                "grill": session.grill
-            }));
-        }
-        if p.get("baseRevision")
-            .is_some_and(|v| *v != session.revision)
-        {
-            return Err(Error::CasConflict);
-        }
-        if db.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",
-            [scope.canonical()?],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err(Error::Blocked);
-        }
+        let mut session = {
+            let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+            let session = Session::read(&db.db, scope)?;
+            if !auto && let Some(analysis) = db.replay(scope, &request)? {
+                return Ok(json!({
+                    "analysis": analysis,
+                    "executionDraft": Value::Null,
+                    "supervision": Value::Null,
+                    "replayed": true,
+                    "revision": db.revision(scope)?,
+                    "sessionRevision": session.revision,
+                    "rounds": session.rounds(),
+                    "grill": session.grill,
+                    "githubScout": Value::Null
+                }));
+            }
+            if p.get("baseRevision")
+                .is_some_and(|v| *v != session.revision)
+            {
+                return Err(Error::CasConflict);
+            }
+            if db.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",
+                [scope.canonical()?],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return Err(Error::Blocked);
+            }
+            session
+        };
         if auto
             && (!supervising
                 || cfg.muted_threads.contains(&scope.thread_id)
@@ -136,7 +226,129 @@ impl Service {
             return Err(Error::Invalid);
         }
         session.apply_model(&mut cfg)?;
-        let strategy_revision = store::v3::card_revision(&db.db, scope)?;
+        let strategy_revision = {
+            let db = state.store.as_ref().ok_or(Error::Unavailable)?;
+            store::v3::card_revision(&db.db, scope)?
+        };
+
+        let (scout_meta, effective_text) = if scout_triggered {
+            let (clean_hints, clean_user_hint, pre_scout_forgotten_digest) = {
+                let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+                // Verify input text passes redaction policy before any outbound scout request.
+                db.session(scope)?.clean(text)?;
+                let forgotten_digest = wiki_compiler::forgotten_digest(&db.db, scope)?;
+                let forgotten_terms = read_project_forgotten_terms(&db.db, scope)?;
+                let mut raw_hints = Vec::new();
+                if let Some(arr) = p["stackHints"].as_array() {
+                    for item in arr.iter().filter_map(Value::as_str).take(16) {
+                        let clipped = &item[..item.floor_char_boundary(128.min(item.len()))];
+                        if !clipped.trim().is_empty() {
+                            raw_hints.push(clipped.to_owned());
+                        }
+                    }
+                }
+                if let Some(ctx) = context.as_ref() {
+                    if !ctx.tree.is_empty() {
+                        let joined = ctx.tree.join(" ");
+                        let clipped = &joined[..joined.floor_char_boundary(1024.min(joined.len()))];
+                        raw_hints.push(clipped.to_owned());
+                    }
+                    for (name, body) in ctx.docs.iter().take(6) {
+                        let clipped_name = &name[..name.floor_char_boundary(64.min(name.len()))];
+                        let clipped_body = &body[..body.floor_char_boundary(512.min(body.len()))];
+                        raw_hints.push(format!("{clipped_name} {clipped_body}"));
+                    }
+                }
+                let mut clean_hints = Vec::with_capacity(raw_hints.len());
+                for raw_hint in &raw_hints {
+                    let cleaned = scrub_scout_input(db, scope, raw_hint, &forgotten_terms, false)?;
+                    if !cleaned.trim().is_empty() {
+                        clean_hints.push(cleaned);
+                    }
+                }
+                let trimmed_text = text.trim_start();
+                let raw_user_hint = trimmed_text
+                    .strip_prefix("/scout")
+                    .filter(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                    .unwrap_or(trimmed_text)
+                    .trim();
+                let clean_user_hint =
+                    scrub_scout_input(db, scope, raw_user_hint, &forgotten_terms, true)?;
+                (clean_hints, clean_user_hint, forgotten_digest)
+            };
+            let mut scout_vault = SessionVault::new(cfg.policy()?)?;
+            // Release queue.state before any outbound network / CLI invocation.
+            drop(state);
+
+            let r = github_scout::scout_github(
+                self.scout_fetcher.as_ref(),
+                &clean_hints,
+                &clean_user_hint,
+                &mut scout_vault,
+                cancel,
+            );
+            if cancel.load(Ordering::Acquire) {
+                return Ok(json!({"ok":false,"code":"CANCELLED"}));
+            }
+            let meta = json!({
+                "query": r.query,
+                "repoCount": r.repos.len(),
+                "degraded": r.degraded,
+            });
+            let extra = if !r.degraded {
+                let mut repo_lines = Vec::with_capacity(r.repos.len());
+                for repo in &r.repos {
+                    let desc_clipped: String = repo.description.chars().take(200).collect();
+                    let safe_desc = scout_vault.clean(&desc_clipped).unwrap_or_default();
+                    repo_lines.push(format!(
+                        "- {}（star {}，{}）：{} {}",
+                        repo.full_name, repo.stargazers_count, repo.language, safe_desc, repo.url
+                    ));
+                }
+                let body = if repo_lines.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", repo_lines.join("\n"))
+                };
+                format!(
+                    "[GitHub 高星方案查阅结果（仅公开仓库摘要）]\n{body}请用老板大白话对比当前项目做法与上述高星方案，列出最值得吸收的 2–3 个亮点并注明改造成本与红线风险，可附可选行动草稿；不要把项目内部路径、名称或密钥写进结论。"
+                )
+            } else {
+                "[GitHub 方案检索暂时不可用，不要编造任何仓库信息，直接基于本地证据回答，并说明本次检索失败。]"
+                    .to_owned()
+            };
+
+            state = lock(&queue.state)?;
+            if cancel.load(Ordering::Acquire) {
+                return Ok(json!({"ok":false,"code":"CANCELLED"}));
+            }
+            if state.report["sequence"].as_i64().unwrap_or_default() != sequence {
+                return Err(Error::CasConflict);
+            }
+            {
+                let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+                let live = Session::read(&db.db, scope)?;
+                if (live.generation, live.revision) != (session.generation, session.revision)
+                    || store::v3::card_revision(&db.db, scope)? != strategy_revision
+                    || wiki_compiler::forgotten_digest(&db.db, scope)? != pre_scout_forgotten_digest
+                {
+                    return Err(Error::CasConflict);
+                }
+                if db.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",
+                    [scope.canonical()?],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(Error::Blocked);
+                }
+                session = live;
+            }
+            (meta, format!("{text}\n{extra}"))
+        } else {
+            (Value::Null, text.to_owned())
+        };
+
+        let db = state.store.as_mut().ok_or(Error::Unavailable)?;
         let prepared = Analysis {
             store: db,
             scope,
@@ -144,7 +356,7 @@ impl Service {
             workspace: context.as_ref(),
             diffs: &p["diffs"],
         }
-        .prepare_with_intent(mode, text, purpose, intent, &cfg.bot_skills);
+        .prepare_with_intent(mode, &effective_text, purpose, intent, &cfg.bot_skills);
         let mut run = match prepared {
             Err(Error::ConstraintOverflow) => {
                 if purpose == Purpose::Supervision || mode == AnalyzeMode::PredictNext {
@@ -169,7 +381,8 @@ impl Service {
                     "sessionRevision": session.revision,
                     "revision": db.revision(scope)?,
                     "rounds": session.rounds(),
-                    "grill": normalized_grill
+                    "grill": normalized_grill,
+                    "githubScout": scout_meta
                 }));
             }
             other => other?,
@@ -344,7 +557,8 @@ impl Service {
                 "sessionRevision": session.revision,
                 "revision": db.revision(scope)?,
                 "rounds": session.rounds(),
-                "grill": session.grill
+                "grill": session.grill,
+                "githubScout": scout_meta
             }));
         }
     }

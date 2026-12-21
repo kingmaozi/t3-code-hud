@@ -70,7 +70,7 @@ export interface CompanionClient {
 const V3_WRITE_ACTIONS: ReadonlySet<string> = new Set(["companion:strategy:apply", "companion:session:apply", "companion:grill:apply"]);
 const STRATEGY_MUTATING_OPS: ReadonlySet<string> = new Set(["add", "update", "remove", "setMode", "setPreferences"]);
 const WRITE_ACTIONS: ReadonlySet<string> = new Set([
-  "companion:ledger:confirm", "companion:ledger:forget", "companion:config:set", "companion:supervise:start", "companion:supervise:stop",
+  "companion:ledger:confirm", "companion:ledger:forget", "companion:config:set", "companion:supervise:start", "companion:supervise:stop", "companion:wiki:boundarySet",
   "companion:analyze", "companion:rewrite", "companion:thread:reportRemoteProjection", "companion:advisor:run", "companion:chat:clear", ...V3_WRITE_ACTIONS,
 ]);
 const CANCELLABLE_WRITES: ReadonlySet<string> = new Set(["companion:analyze", "companion:rewrite", "companion:advisor:run"]);
@@ -193,7 +193,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     return "reported";
   };
   const callRpc: CompanionClient["callRpc"] = (action, extra = {}, opts = {}) => {
-    const wiki = action === "companion:wiki:get" || action === "companion:wiki:dismissAlert" || action === "companion:wiki:compile";
+    const wiki = action === "companion:wiki:get" || action === "companion:wiki:dismissAlert" || action === "companion:wiki:compile" || action === "companion:wiki:boundarySet";
     const scoped = wiki || (opts.scoped ?? !UNSCOPED_ACTIONS.has(action));
     let payload: Record<string, unknown> = { ...extra };
     if (scoped || action === "companion:probe") {
@@ -202,8 +202,8 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       const target = opts.target;
       if (target && (epoch !== target.atEpoch || built.remote !== target.remote || scopeSignatureOf(built.scope) !== target.sig)) return Promise.reject(staleError());
       if (wiki) {
-        if (!target || hooks.isDisposed() || (target.remote && action !== "companion:wiki:get")) return Promise.reject(staleError());
-        return rawRequest(action, wikiRpcPayload(action, built.scope, built.remote, extra));
+        if (!target || hooks.isDisposed() || (target.remote && action !== "companion:wiki:get")) return Promise.reject(target?.remote && action === "companion:wiki:boundarySet" ? codedError("REMOTE_READONLY", "remote_readonly") : staleError());
+        const wikiPayload = wikiRpcPayload(action, built.scope, built.remote, extra), atEpoch = epoch, scopeSig = scopeSignatureOf(built.scope); return action === "companion:wiki:boundarySet" ? enqueueWrite(`${action}|${scopeSig}`, () => { const cur = scopeNow(); return hooks.isDisposed() || epoch !== atEpoch || !cur.ok || cur.remote || scopeSignatureOf(cur.scope) !== scopeSig || cur.remote !== target.remote ? Promise.reject(staleError()) : rawRequest(action, wikiPayload); }) : rawRequest(action, wikiPayload);
       }
       payload = sanitizeCompanionPayload({ ...built.scope, ...extra }, built.remote);
     }

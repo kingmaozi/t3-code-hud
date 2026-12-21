@@ -7,11 +7,14 @@ import { createCancelBarrier, isLiveTarget, liveTargetSnapshot } from "./scope";
 import { createBubbleMemoryActions, packHandoffBrief } from "./companion-actions";
 import { executionTemplate } from "./l2-permit";
 import { safeFillComposer } from "./tiptap-fill";
-import { buildAnalyzeExtra, companionErrorCode, isRecord, narrowAdvisorAdvice, narrowFinal, narrowProjectBrief, type CompanionFinal } from "./types";
+import { buildAnalyzeExtra, companionErrorCode, isProtocolV3, isRecord, narrowAdvisorAdvice, narrowBackend, narrowEffort, narrowFinal, narrowProjectBrief, narrowSupervisionPreferences, type CompanionFinal } from "./types";
 import type { CompanionClient, LoadedScope } from "./companion-client";
 import type { GhostSuggestController } from "./ghost-suggest";
 import type { MascotMicroPill } from "./mascot-anchor";
 import type { AutopilotController } from "./autopilot";
+import { renderStudioPageHtml, type StudioPage } from "./bubble-render";
+import { buildBackendSwitchPatch, type CompanionSettingsViewState } from "./settings-tab";
+import { scopeSignatureOf } from "./protocol-v3";
 import { clearStewardRuleInput, bubblePresentation, narrowDiscussionCard, discussionForSnapshot, renderDiscussionCardHtml, type DiscussionCard, advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
 import { appendFinalChatTurns, followupPromptFromTarget, historyFillTextFromTarget, optionPromptFromTarget, plainDraftText, renderChatHistoryHtml, renderHistoryDraftTrayHtml } from "./chat-history";
 import { armoryCommandForIntent, armoryFilterForDraft, botSkillPrompt, isBotSkillDisabled, parseArmoryCommand, renderArmoryMenu, renderArmoryNudge, skillIntentFromTarget } from "./armory-menu";
@@ -32,12 +35,11 @@ export interface BubbleFlowDeps {
 
 export interface BubbleFlow {
   toggle(): void; showMenuBubble(): void; repaint(): void; reset(): void; syncMicroPill(): void;
-  clearDiscussion(): void; setEditDraft(value: string): void;
-  setAskDraft(value: string): void; setRuleDraft(value: string): void; submitBubbleInput(target: HTMLElement): void;
+  clearDiscussion(): void; setEditDraft(value: string): void; setAskDraft(value: string): void; setRuleDraft(value: string): void; setCustomDecision(value: string): void; submitBubbleInput(target: HTMLElement): void;
   handleAction(action: string, target: HTMLElement): void; handleMenuAction(action: string): void;
   handleQuickChange(target: HTMLElement): void; handlePrimary(): Promise<void>; setEvidenceText(text: string | null): void; evidenceViewToken(): number;
   fillDraft(draft: string, opts?: { readonly handoff?: boolean; readonly raw?: boolean; readonly title?: string; readonly primaryLabel?: string; readonly fromHistory?: boolean; readonly target?: LoadedScope }): Promise<void>;
-  runAnalyzeUnified(mode: "verdict" | "translate_question" | "ask" | "predict_next" | "director", opts?: { readonly automatic?: boolean; readonly text?: string; readonly source?: string; readonly intent?: string }): Promise<void>;
+  runAnalyzeUnified(mode: "verdict" | "translate_question" | "ask" | "predict_next" | "director", opts?: { readonly automatic?: boolean; readonly text?: string; readonly source?: string; readonly intent?: string; readonly scoutGithub?: boolean }): Promise<void>;
   runRewriteBubble(text: string): Promise<void>; runBriefHandoff(): Promise<void>;
   runAdvisor(opts: { readonly automatic: boolean; readonly trigger?: string; readonly question?: string }): Promise<void>;
 }
@@ -45,54 +47,52 @@ export interface BubbleFlow {
 export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   const { tr, client, ghost } = deps, { state } = client;
   const autoPopupSeen = new Set<string>();
-  let discussion: { card: DiscussionCard; selected: string; seq?: number; generation: number; activeRiskAlert?: CompanionRiskAlert } | null = null;
+  let discussion: { card: DiscussionCard; selected: string; customText?: string; seq?: number; generation: number; activeRiskAlert?: CompanionRiskAlert } | null = null;
   let renderedScopeSig: string | null = null, vm: BubbleViewModel | null = null, askDraft = "", lastGrillText = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
-  let quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, adviceView = false, manualBusy = false, docked = false, compactLayout = false, armoryOpen = false, hasOpenedBubble = false;
+  let activePage: StudioPage = "chat", quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, adviceView = false, manualBusy = false, docked = false, compactLayout = false, armoryOpen = false, hasOpenedBubble = false;
   let opSeq = 0, autoSeq = 0, activeAutoId = 0, historyRenderSeq = 0, evidenceViewSeq = 0;
   let lastHistoryTurnsRef = state.chatTurns;
   const invalidateHistory = (): void => { lastHistoryTurnsRef = state.chatTurns; historyRenderSeq += 1; };
   const barrier = createCancelBarrier(client);
   const isManualBusy = (): boolean => manualBusy; let memIsBusy: () => boolean = () => false;
   const isConfigBusy = (): boolean => client.isConfigSaving?.() === true || state.busyOp === "config";
-  const isOpBusy = (allowSupervise = false): boolean => memIsBusy() || manualBusy || Boolean(loadingText)
-    || (state.busyOp !== null && state.busyOp !== "config" && state.busyOp !== autoBusyOp && !(allowSupervise && state.busyOp === "supervise"));
+  const isOpBusy = (allowSupervise = false): boolean => memIsBusy() || manualBusy || Boolean(loadingText) || (state.busyOp !== null && state.busyOp !== "config" && state.busyOp !== autoBusyOp && !(allowSupervise && state.busyOp === "supervise"));
   const isAnyBusy = (): boolean => isOpBusy() || isConfigBusy();
   const preemptAuto = async (alive: () => boolean, onlyAnalyze = false): Promise<boolean> => {
     if (onlyAnalyze ? autoBusyOp === "analyze" : autoBusyOp !== null) { if (onlyAnalyze && state.busyOp === "analyze") { state.busyOp = null; deps.syncMascot(); } autoBusyOp = null; activeAutoId = 0; barrier.start(); }
-    if (await barrier.wait() === "timeout") {
-      if (alive()) { errorText = plainErrorText("DEADLINE_EXCEEDED", tr); showCurrent(); }
-      return false;
-    }
+    if (await barrier.wait() === "timeout") { if (alive()) { errorText = plainErrorText("DEADLINE_EXCEEDED", tr); showCurrent(); } return false; }
     return alive();
   };
   const makeAlive = (atEpoch: number, myOp: number, myAutoId = 0): (() => boolean) => () => atEpoch === client.epoch() && !deps.isDisposed() && myOp === opSeq && (myAutoId === 0 || activeAutoId === myAutoId);
   const routeLabel = (): string => friendlyModelLabel(state.settings?.modelId ?? "");
   const isLocal = (): boolean => { const b = client.scopeNow(); return b.ok && !b.remote; };
   const isAutopilotEffective = (): boolean => deps.isAutopilotEffective ? deps.isAutopilotEffective() : (state.settings?.supervision.l2AutoSendExperimental === true && !deps.autopilot?.isHardStopped());
-  const liveView = (): boolean => {
-    const loaded = client.loadedScope();
-    if (loaded && renderedScopeSig === loaded.sig && isLiveTarget(client, loaded)) return true;
-    void client.loadThread(); return false;
-  };
+  const liveView = (): boolean => { const loaded = client.loadedScope(); if (loaded && renderedScopeSig === loaded.sig && isLiveTarget(client, loaded)) return true; void client.loadThread(); return false; };
   const strategyModeNow = (): "stable" | "active" => { const ss = state.threadState?.strategySummary; if (state.strategyCard?.mode) return state.strategyCard.mode; return ss && typeof ss["mode"] === "string" && ss["mode"] === "active" ? "active" : "stable"; };
+  const studioSettingsVm = (): CompanionSettingsViewState => {
+    const b = client.scopeNow(), remote = !b.ok || b.remote;
+    return { settings: state.settings, models: state.models, route: state.route, probeResult: state.probeResult, redactionTestText: state.redactionTestText, redactionOutcome: state.redactionOutcome, busyOp: state.busyOp, errorText: state.scopeHint || state.errorText, rulePrefix: state.rulePrefix, ruleAction: state.ruleAction, savingRule: state.savingRule, refreshingRoute: state.refreshingRoute, advisorStatus: state.advisorStatus, strategyMode: strategyModeNow(), strategyScopeSig: b.ok ? encodeURIComponent(scopeSignatureOf(b.scope)) : "", supervisionPreferences: narrowSupervisionPreferences(state.strategyCard?.preferences), remoteMode: remote, strategyEditable: isProtocolV3(state.statusProtocolVersion, state.threadProtocolVersion) && !remote };
+  };
   const currentVm = (): BubbleViewModel | null => {
     if (!vm) return null;
     if (state.chatTurns !== lastHistoryTurnsRef) invalidateHistory();
-    const lastChat = state.chatTurns[state.chatTurns.length - 1];
-    const histTurns = vm.body && !vm.bodyInTurns && lastChat?.role === "assistant" && lastChat.text === vm.body ? state.chatTurns.slice(0, -1) : state.chatTurns;
+    const lastChat = state.chatTurns[state.chatTurns.length - 1], histTurns = vm.body && !vm.bodyInTurns && lastChat?.role === "assistant" && lastChat.text === vm.body ? state.chatTurns.slice(0, -1) : state.chatTurns;
+    const isChat = activePage === "chat", wikiSnap = wiki.snapshot();
+    const memHtml = activePage === "memory" ? renderMemoryBookHtml({ ...wiki.render(), strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined;
+    const hasDraft = Boolean(!discussion && (state.chatTurns.some(t => t.role === "assistant" && t.draftPrompt) || (vm.draftPrompt && vm.showDraftPreview)));
     return {
       ...bubblePresentation(vm, state, deps.autopilot?.getState() ?? null, isLocal(), isAutopilotEffective(), adviceFresh, tr),
-      discussionHtml: discussion ? renderDiscussionCardHtml(discussion.card, discussion.selected, deps.esc, tr) : undefined,
+      activePage, studioPageHtml: isChat ? undefined : renderStudioPageHtml(activePage, { wiki: wikiSnap, settingsVm: studioSettingsVm(), threadState: state.threadState, strategyCard: state.strategyCard, brief: state.brief, localProject: isLocal(), busy: isAnyBusy(), memoryBookHtml: memHtml, errorText, evidenceText: vm.evidenceText ?? null, statusText: vm.statusText ?? null, draftText: vm.draftPrompt && (vm.showDraftPreview || !vm.bodyInTurns) ? (vm.isHandoff ? vm.draftPrompt : plainDraftText(vm.draftPrompt)) : null }, { tr, esc: deps.esc }),
+      discussionHtml: discussion ? renderDiscussionCardHtml(discussion.card, discussion.selected, deps.esc, tr, discussion.customText ?? "") : undefined,
       turns: state.chatTurns.length ? histTurns.map((t) => ({ role: t.role, text: t.text })) : [],
-      chatHistoryHtml: memoryBookOpen ? undefined : (renderChatHistoryHtml(histTurns, { busy: isAnyBusy(), gen: historyRenderSeq, tr, esc: deps.esc }) || undefined),
-      historyDraftsHtml: memoryBookOpen ? undefined : (renderHistoryDraftTrayHtml(histTurns, { gen: historyRenderSeq, tr, esc: deps.esc }) || undefined),
-      grillHtml: memoryBookOpen ? undefined : (grillController.render(state.threadState?.grill ?? state.sessionMeta?.grill ?? null, isAnyBusy()) || undefined),
-      strategyCandidateHtml: memoryBookOpen ? undefined : (grillController.candidateHtml() || undefined),
+      chatHistoryHtml: isChat ? (renderChatHistoryHtml(histTurns, { busy: isAnyBusy(), gen: historyRenderSeq, tr, esc: deps.esc }) || undefined) : undefined,
+      historyDraftsHtml: isChat ? (renderHistoryDraftTrayHtml(histTurns, { gen: historyRenderSeq, tr, esc: deps.esc }) || undefined) : undefined,
+      grillHtml: isChat ? (grillController.render(state.threadState?.grill ?? state.sessionMeta?.grill ?? null, isAnyBusy()) || undefined) : undefined,
+      strategyCandidateHtml: isChat ? (grillController.candidateHtml() || undefined) : undefined,
       askDraft, loadingText, busy: isAnyBusy(), errorText, quickSettingsOpen, compactLayout,
-      advice: adviceVisible ? state.lastAdvice : null, adviceView, adviceCount: Number(Boolean(discussion)) + Number(Boolean(adviceVisible && state.lastAdvice)) + Number(Boolean(!discussion && vm.draftPrompt && vm.showDraftPreview)), memoryBookOpen, docked,
-      memoryBookHtml: memoryBookOpen ? renderMemoryBookHtml({ ...wiki.render(), strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined,
-      strategyMode: strategyModeNow(), armoryHtml: armoryOpen ? renderArmoryMenu({ open: true, query: armoryFilterForDraft(askDraft).query, botSkills: state.settings?.botSkills, tr, esc: deps.esc }) : "", armoryNudgeHtml: renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }),
+      advice: adviceVisible ? state.lastAdvice : null, adviceView, adviceCount: Number(Boolean(discussion)) + Number(Boolean(adviceVisible && state.lastAdvice)) + Number(hasDraft), memoryBookOpen, docked,
+      memoryBookHtml: memHtml, strategyMode: strategyModeNow(), armoryHtml: isChat && armoryOpen ? renderArmoryMenu({ open: true, query: armoryFilterForDraft(askDraft).query, botSkills: state.settings?.botSkills, tr, esc: deps.esc }) : "", armoryNudgeHtml: renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }),
     };
   };
   const showCurrent = (): void => {
@@ -109,7 +109,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     }));
   };
   const clearDiscussion = (): void => { discussion = null; adviceView = false; };
-  const enterChat = (explicit = false): void => { if (discussion || explicit) memoryBookOpen = false; adviceView = false; clearDiscussion(); };
+  const enterChat = (explicit = false): void => { if (discussion || explicit) { memoryBookOpen = false; activePage = "chat"; } adviceView = false; clearDiscussion(); };
   const dismissRisk = () => { if (discussion?.activeRiskAlert) void dismissCompanionWikiAlert(client, discussion.activeRiskAlert).then(ok => { if (ok && !deps.isDisposed()) deps.renderPanes(); }); };
   const openDiscussion = (card: DiscussionCard | null, explicit = false, activeRiskAlert?: CompanionRiskAlert): void => {
     const ts = state.threadState, target = client.loadedScope(), b = deps.bubble();
@@ -120,8 +120,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     autoPopupSeen.add(key);
     for (const verdict of ["waiting_user", "ask_decision", "discussion"]) autoPopupSeen.add(`${target.sig}:${seq}:${verdict}`);
     ghost?.clear();
-    discussion = { card, selected: card.options.find(o => o.recommended)?.id ?? "1", seq, generation: ts.generation, activeRiskAlert };
-    memoryBookOpen = adviceVisible = armoryOpen = false; adviceView = true;
+    discussion = { card, selected: card.options.find(o => o.recommended)?.id ?? "1", customText: "", seq, generation: ts.generation, activeRiskAlert };
+    activePage = "chat"; memoryBookOpen = adviceVisible = armoryOpen = false; adviceView = true;
     vm = baseVm(tr("需先和你对齐", "Private discussion"), "ask");
     deps.autopilot?.cancel(); showCurrent();
   };
@@ -156,13 +156,11 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   };
   const fillDraft: BubbleFlow["fillDraft"] = async (draft, opts) => {
     if (isManualBusy() && !opts?.handoff) { deps.toast(tr("正在处理中，请稍后再填入。", "Busy — try filling again shortly.")); return; }
-    const loaded = client.loadedScope();
-    if (!loaded || !isLiveTarget(client, loaded)) { void client.loadThread(); return; }
+    const loaded = client.loadedScope(); if (!loaded || !isLiveTarget(client, loaded)) { void client.loadThread(); return; }
     const atEpoch = client.epoch(), myOp = opSeq, alive = makeAlive(atEpoch, myOp);
     if (!alive() || (opts?.target && !isLiveTarget(client, opts.target))) return;
     const textToFill = opts?.handoff === true || opts?.raw === true ? draft : plainDraftText(draft); if (!textToFill) return;
-    const result = safeFillComposer(textToFill, {});
-    if (!alive()) return;
+    const result = safeFillComposer(textToFill, {}); if (!alive()) return;
     let statusText: string;
     if (result.filled) {
       if (deps.ghost?.suspend) deps.ghost.suspend(); else deps.ghost?.clear();
@@ -170,129 +168,78 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (!vm && !opts?.handoff && !opts?.title) return;
       statusText = tr("已填入输入框，未自动发送，确认后回车即可。填错了按 Cmd+Z 撤销。", "Filled — not sent.");
     } else {
-      let copied = false;
-      try { await deps.copyText(textToFill); copied = true; } catch { /* Show the manual copy fallback below. */ }
+      let copied = false; try { await deps.copyText(textToFill); copied = true; } catch {}
       if (!alive() || !isLiveTarget(client, opts?.target ?? loaded)) return;
-      const prefix = opts?.handoff ? tr("交接单已备好。", "Handoff brief ready. ") : "";
-      statusText = `${prefix}${fillBlockLabel(result.reason ?? "editor_unavailable", tr)} ${copied ? tr("已复制到剪贴板，草稿预览如下。", "Copied — preview below.") : tr("复制也失败了，草稿预览如下。", "Copy failed — preview below.")}`;
+      statusText = `${opts?.handoff ? tr("交接单已备好。", "Handoff brief ready. ") : ""}${fillBlockLabel(result.reason ?? "editor_unavailable", tr)} ${copied ? tr("已复制到剪贴板，草稿预览如下。", "Copied — preview below.") : tr("复制也失败了，草稿预览如下。", "Copy failed — preview below.")}`;
       deps.toast(statusText);
     }
     if (opts?.fromHistory) { if (vm) { vm = { ...vm, statusText }; showCurrent(); } return; }
     if (opts?.handoff) adviceVisible = false;
-    const tone = result.filled ? "ok" : "warn";
-    const base = opts?.handoff ? baseVm(opts.title ?? tr("项目交接单已备好", "Handoff brief ready"), tone) : (vm ?? baseVm(opts?.title ?? tr("草稿已备好", "Draft ready"), tone));
-    vm = { ...base, ...(opts?.title ? { title: opts.title } : {}), ...(opts?.primaryLabel !== undefined ? { primaryLabel: opts.primaryLabel } : {}),
-      draftPrompt: textToFill, statusText, showDraftPreview: true, isHandoff: opts?.handoff === true };
+    const tone = result.filled ? "ok" : "warn", base = opts?.handoff ? baseVm(opts.title ?? tr("项目交接单已备好", "Handoff brief ready"), tone) : (vm ?? baseVm(opts?.title ?? tr("草稿已备好", "Draft ready"), tone));
+    vm = { ...base, ...(opts?.title ? { title: opts.title } : {}), ...(opts?.primaryLabel !== undefined ? { primaryLabel: opts.primaryLabel } : {}), draftPrompt: textToFill, statusText, showDraftPreview: true, isHandoff: opts?.handoff === true };
     showCurrent();
   };
   const applyFinal = (final: CompanionFinal, res: Record<string, unknown>, mode: string, automatic: boolean, askText?: string, sourceSequence?: number, authGeneration?: number, intent?: string): void => {
-    const analysisRec = isRecord(res["analysis"]) ? res["analysis"] : res;
-    const translating = automatic && mode === "translate_question";
+    const analysisRec = isRecord(res["analysis"]) ? res["analysis"] : res, translating = automatic && mode === "translate_question";
     if (automatic && (state.threadState?.riskAlert || (translating && sourceSequence !== state.threadState?.sync?.sequence))) return;
     const card = intent === "grill" ? null : narrowDiscussionCard(translating ? { ...analysisRec, verdict: "waiting_user" } : analysisRec, tr);
     if (!automatic || !card) discussion = null;
-    state.lastFinal = card ? { ...final, discussionSequence: sourceSequence ?? state.threadState?.sync?.sequence,
-      decision_kind: "ask_decision", primary_action: null, suggested_reply: null, execution_intent: null } : final;
+    state.lastFinal = card ? { ...final, discussionSequence: sourceSequence ?? state.threadState?.sync?.sequence, decision_kind: "ask_decision", primary_action: null, suggested_reply: null, execution_intent: null } : final;
     grillController.setCandidate(automatic ? null : narrowStrategyCandidate(analysisRec["strategy_candidate"]));
     if (typeof res["revision"] === "number") state.ledgerRevision = Math.max(state.ledgerRevision, res["revision"] as number);
     adviceVisible = false;
-    const dk = final.decision_kind ?? null, suggestedRaw = typeof final.suggested_reply === "string" ? final.suggested_reply : null;
-    const suggested = suggestedRaw ? (plainDraftText(suggestedRaw) || null) : null;
-    const legacyRaw = final.primary_action?.draft_prompt ?? null, legacyDraft = legacyRaw ? (plainDraftText(legacyRaw) || null) : null;
-    const manualDraft = card ? null : suggested ?? legacyDraft, executionIntent = final.execution_intent ?? null;
-    const executionText = executionTemplate(executionIntent);
-    if (!automatic && final.text.trim()) {
-      state.chatTurns = appendFinalChatTurns(state.chatTurns, askText, { role: "assistant", text: final.text, draftPrompt: mode === "translate_question" ? null : manualDraft, verdict: final.verdict, decisionKind: dk, refs: final.refs.slice(0, 4), createdAtMs: Date.now() });
-    }
+    const dk = final.decision_kind ?? null, suggestedRaw = typeof final.suggested_reply === "string" ? final.suggested_reply : null, suggested = suggestedRaw ? (plainDraftText(suggestedRaw) || null) : null;
+    const legacyRaw = final.primary_action?.draft_prompt ?? null, legacyDraft = legacyRaw ? (plainDraftText(legacyRaw) || null) : null, manualDraft = card ? null : suggested ?? legacyDraft;
+    const executionIntent = final.execution_intent ?? null, executionText = executionTemplate(executionIntent);
+    if (!automatic && final.text.trim()) state.chatTurns = appendFinalChatTurns(state.chatTurns, askText, { role: "assistant", text: final.text, draftPrompt: mode === "translate_question" ? null : manualDraft, verdict: final.verdict, decisionKind: dk, refs: final.refs.slice(0, 4), createdAtMs: Date.now() });
     const cto = state.threadState?.ctoMode ?? state.brief?.ctoMode ?? "milestone", l2Before = isAutopilotEffective(), bubbleVisible = deps.bubble()?.isVisible() === true;
-    const isCompleteStop = dk === "ready_to_close" || (final.verdict === "complete" && !manualDraft && !executionText);
-    const milestone = automatic && dk === "propose_next_scope" && !l2Before && cto === "milestone";
-    const shouldShow = Boolean(manualDraft && client.isProtocolV3() && !l2Before && mode !== "translate_question" && final.verdict !== "waiting_user" && dk !== "ask_decision"
-      && (!automatic || milestone || dk === "ready_to_close" || dk === "fix_gap" || dk === "verify_risk" || dk === "correct_drift" || mode === "director" || mode === "ask"));
-    if (shouldShow && manualDraft) {
-      if (ghost?.showLive) ghost.showLive(manualDraft, client, isAutopilotEffective, { automatic });
-      else ghost?.show(manualDraft, { sequence: automatic ? state.threadState?.sync?.sequence : undefined });
-    } else { ghost?.clear(); }
+    const isCompleteStop = dk === "ready_to_close" || (final.verdict === "complete" && !manualDraft && !executionText), milestone = automatic && dk === "propose_next_scope" && !l2Before && cto === "milestone";
+    const shouldShow = Boolean(manualDraft && client.isProtocolV3() && !l2Before && mode !== "translate_question" && final.verdict !== "waiting_user" && dk !== "ask_decision" && (!automatic || milestone || dk === "ready_to_close" || dk === "fix_gap" || dk === "verify_risk" || dk === "correct_drift" || mode === "director" || mode === "ask"));
+    if (shouldShow && manualDraft) { if (ghost?.showLive) ghost.showLive(manualDraft, client, isAutopilotEffective, { automatic }); else ghost?.show(manualDraft, { sequence: automatic ? state.threadState?.sync?.sequence : undefined }); } else ghost?.clear();
     if (card) { deps.autopilot?.cancel(); openDiscussion(card, !automatic || Boolean(discussion && bubbleVisible)); }
-    else if ((automatic && isCompleteStop) || milestone) {
-      if (!bubbleVisible) vm = null;
-      if (isCompleteStop && l2Before) {
-        const reason = tr("用户需求已全部完成，托管自动结束。", "Requirements complete — autopilot finished.");
-        void deps.setAutopilot(false, reason);
-        deps.toast(reason);
-      }
-    } else if (mode === "ask" || (mode === "director" && askText)) {
-      vm = { ...baseVm(final.verdict === "complete" ? tr("技术总监 · 随时汇报", "Director · ask me anything") : tr("技术总监回复", "Director reply"),
-          final.verdict === "complete" ? "ok" : final.verdict === "waiting_user" ? "ask" : "warn"),
-        body: final.text, bodyInTurns: true, draftPrompt: manualDraft, refs: final.refs.slice(0, 4), primaryLabel: manualDraft ? draftLabel(manualDraft) : "" };
-      showCurrent();
-    } else {
-      const built = buildBubbleFromFinal(final, routeLabel(), tr, { automatic, mode });
-      if (!built) { if (!bubbleVisible) vm = null; } else { vm = built; showCurrent(); }
-    }
+    else if ((automatic && isCompleteStop) || milestone) { if (!bubbleVisible) vm = null; if (isCompleteStop && l2Before) { const reason = tr("用户需求已全部完成，托管自动结束。", "Requirements complete — autopilot finished."); void deps.setAutopilot(false, reason); deps.toast(reason); } }
+    else if (mode === "ask" || (mode === "director" && askText)) { vm = { ...baseVm(final.verdict === "complete" ? tr("技术总监 · 随时汇报", "Director · ask me anything") : tr("技术总监回复", "Director reply"), final.verdict === "complete" ? "ok" : final.verdict === "waiting_user" ? "ask" : "warn"), body: final.text, bodyInTurns: true, draftPrompt: manualDraft, refs: final.refs.slice(0, 4), primaryLabel: manualDraft ? draftLabel(manualDraft) : "" }; showCurrent(); }
+    else { const built = buildBubbleFromFinal(final, routeLabel(), tr, { automatic, mode }); if (!built) { if (!bubbleVisible) vm = null; } else { vm = built; showCurrent(); } }
     const effective = isAutopilotEffective();
     if (!card && automatic && effective && deps.autopilot && mode !== "ask") {
-      const brakeWaiting = mode === "translate_question" || state.threadState?.sync?.state === "waiting_user";
-      const builtScope = client.scopeNow();
-      deps.autopilot.evaluateAndSchedule({
-        supervising: state.threadState?.supervising === true, l2AutoSendExperimental: effective, muted: state.threadState?.muted === true,
-        isRemote: !builtScope.ok || builtScope.remote, verdict: brakeWaiting ? "waiting_user" : final.verdict, decisionKind: dk,
-        draft: (dk === "ask_decision" || brakeWaiting) ? null : executionText, protocolVersion: client.protocolVersion(), schemaVersion: final.schema_version, executionIntent, sourceSequence, authGeneration,
-        draftSource: executionIntent ? "execution_intent" : (suggested ? "suggested_reply" : (legacyDraft ? "primary_action" : "execution_intent")),
-        rounds: state.threadState?.rounds ?? 0, maxRounds: state.settings?.supervision.maxRounds ?? 5, executionDraft: res["executionDraft"],
-      });
+      const brakeWaiting = mode === "translate_question" || state.threadState?.sync?.state === "waiting_user", builtScope = client.scopeNow();
+      deps.autopilot.evaluateAndSchedule({ supervising: state.threadState?.supervising === true, l2AutoSendExperimental: effective, muted: state.threadState?.muted === true, isRemote: !builtScope.ok || builtScope.remote, verdict: brakeWaiting ? "waiting_user" : final.verdict, decisionKind: dk, draft: (dk === "ask_decision" || brakeWaiting) ? null : executionText, protocolVersion: client.protocolVersion(), schemaVersion: final.schema_version, executionIntent, sourceSequence, authGeneration, draftSource: executionIntent ? "execution_intent" : (suggested ? "suggested_reply" : (legacyDraft ? "primary_action" : "execution_intent")), rounds: state.threadState?.rounds ?? 0, maxRounds: state.settings?.supervision.maxRounds ?? 5, executionDraft: res["executionDraft"] });
     }
     deps.syncMascot(); deps.renderPanes();
   };
   const finishBusy = (atEpoch: number, myOp: number, myAutoId = 0, myAutoKind?: "analyze" | "advisor"): void => {
     if (atEpoch !== client.epoch() || deps.isDisposed()) return;
-    if (myAutoId > 0) {
-      if (activeAutoId !== myAutoId) return;
-      autoBusyOp = null; activeAutoId = 0; if (state.busyOp === myAutoKind) state.busyOp = null;
-    } else {
-      if (myOp !== opSeq) return;
-      manualBusy = false; loadingText = null; if (state.busyOp !== autoBusyOp) state.busyOp = null;
-    }
+    if (myAutoId > 0) { if (activeAutoId !== myAutoId) return; autoBusyOp = null; activeAutoId = 0; if (state.busyOp === myAutoKind) state.busyOp = null; }
+    else { if (myOp !== opSeq) return; manualBusy = false; loadingText = null; if (state.busyOp !== autoBusyOp) state.busyOp = null; }
     deps.syncMascot(); deps.renderPanes(); syncMicroPill();
   };
   const failBubble = (e: unknown): void => { errorText = plainErrorText(companionErrorCode(e), tr); deps.fail(e); if (deps.bubble()?.isVisible() || vm) showCurrent(); };
   const memoryActions = createBubbleMemoryActions({ tr, client, isDisposed: deps.isDisposed, isConfigBusy, isBusy: isAnyBusy, preemptAutoAnalyze: (alive) => preemptAuto(alive, true), toast: deps.toast, fail: failBubble, repaint, getRenderedScopeSig: () => renderedScopeSig, onChatClearConfirmed: () => { deps.autopilot?.cancel(); syncMicroPill(); }, onChatCleared: () => { discussion = null; deps.ghost?.clear(); opSeq += 1; invalidateHistory(); evidenceViewSeq += 1; adviceVisible = false; errorText = null; vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); } });
   memIsBusy = () => memoryActions.isBusy();
-  const wiki = createWikiController({ client, tr, esc: deps.esc, repaint, isDisposed: deps.isDisposed, fillDraft, copyText: deps.copyText, toast: deps.toast, askSideChat: (text) => { adviceView = false; memoryBookOpen = false; runAsk(text, false, true); } });
+  const wiki = createWikiController({ client, tr, esc: deps.esc, repaint, isDisposed: deps.isDisposed, fillDraft, copyText: deps.copyText, toast: deps.toast, askSideChat: (text) => { activePage = "chat"; adviceView = false; memoryBookOpen = false; runAsk(text, false, true); } });
   const grillController = createGrillController({ client, tr, esc: deps.esc, toast: deps.toast, fail: failBubble, repaint, fillDraft: (draft, opts) => fillDraft(draft, opts), runGrillAnalyze: (text?: string) => { deps.autopilot?.cancel(); void runAnalyzeUnified("ask", { automatic: false, text: text || lastGrillText || "/grill", source: "bubble", intent: "grill" }); } });
   const memoryBookController = createMemoryBookController({ client, tr, esc: deps.esc, toast: deps.toast, fail: failBubble, repaint, fillDraft: (draft, opts) => fillDraft(draft, opts), addRule: (text, kind) => memoryActions.addRule(text, kind), dismissRule: (id) => memoryActions.dismissRule(id), onRuleAdded: (submitted, target) => { if (ruleDraft.trim() === submitted) { ruleDraft = ""; clearStewardRuleInput(target); repaint(); } }, getRenderedScopeSig: () => renderedScopeSig });
   const runAnalyzeUnified: BubbleFlow["runAnalyzeUnified"] = async (mode, opts) => {
-    if (isConfigBusy()) return; if (isManualBusy()) return;
+    if (isConfigBusy() || isManualBusy()) return;
     const automatic = opts?.automatic === true, atEpoch = client.epoch(), myOp = automatic ? opSeq : ++opSeq, myAutoId = automatic ? ++autoSeq : 0;
     if (automatic) { activeAutoId = myAutoId; autoBusyOp = "analyze"; } else { enterChat(); manualBusy = true; }
     const alive = makeAlive(atEpoch, myOp, myAutoId), fromBubble = opts?.source === "bubble";
     state.busyOp = mode === "ask" ? "ask" : "analyze"; errorText = null;
-    loadingText = automatic ? null
-      : mode === "ask" ? tr("正在整理你的问题…", "Thinking…") : mode === "director" ? tr("正在结合项目和对话梳理…", "Reviewing the project and chat…")
-      : mode === "translate_question" ? tr("正在翻译 AI 的问题…", "Translating the AI question…") : mode === "predict_next" ? tr("正在结合项目进度预测你的下一步需求…", "Predicting your next step from project progress…")
-      : tr("正在翻看聊天记录和 Git 改动…", "Reviewing chat and Git changes…");
+    loadingText = automatic ? null : mode === "ask" ? tr("正在整理你的问题…", "Thinking…") : mode === "director" ? tr("正在结合项目和对话梳理…", "Reviewing the project and chat…") : mode === "translate_question" ? tr("正在翻译 AI 的问题…", "Translating the AI question…") : mode === "predict_next" ? tr("正在结合项目进度预测你的下一步需求…", "Predicting your next step from project progress…") : tr("正在翻看聊天记录和 Git 改动…", "Reviewing chat and Git changes…");
     if (fromBubble || deps.bubble()?.isVisible()) { if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); }
     deps.syncMascot(); syncMicroPill();
     try {
       if (!automatic && !(await preemptAuto(alive))) return;
       const target = liveTargetSnapshot(client, renderedScopeSig, state.chatTurns.length > 0); if (!target) return;
       const built = client.scopeNow();
-      if (built.ok && built.remote && mode !== "ask") {
-        const reported = await client.ensureRemoteProjection();
-        if (!alive() || (reported !== "reported" && reported !== "current") || !isLiveTarget(client, target)) return;
-      }
-      const extra = buildAnalyzeExtra({ mode, automatic, protocolVersion: 3, ...(opts?.text ? { text: opts.text } : {}), ...(opts?.intent ? { intent: opts.intent } : {}) });
+      if (built.ok && built.remote && mode !== "ask") { const reported = await client.ensureRemoteProjection(); if (!alive() || (reported !== "reported" && reported !== "current") || !isLiveTarget(client, target)) return; }
+      const extra = { ...buildAnalyzeExtra({ mode, automatic, protocolVersion: 3, ...(opts?.text ? { text: opts.text } : {}), ...(opts?.intent ? { intent: opts.intent } : {}) }), ...(opts?.scoutGithub === true ? { scoutGithub: true } : {}) };
       if (!isLiveTarget(client, target)) { void client.loadThread(); return; }
-      const source = state.threadState;
-      const res = await client.callRpc("companion:analyze", extra, { op: `analyze-${mode}`, target });
+      const source = state.threadState, res = await client.callRpc("companion:analyze", extra, { op: `analyze-${mode}`, target });
       if (!alive() || !isLiveTarget(client, target)) return;
-      const final = narrowFinal(res["analysis"] ?? res);
-      if (!final) { errorText = plainErrorText("COMPANION_UNAVAILABLE", tr); showCurrent(); return; }
-      const reply = opts?.source === "discussion" ? { ...final, primary_action: null, suggested_reply: null, execution_intent: null } : final;
-      applyFinal(reply, res, mode, automatic, opts?.text, source?.sync?.sequence, source?.authGeneration, opts?.intent);
-    } catch (e) {
-      if (alive() && !(automatic && companionErrorCode(e) === "CANCELLED")) failBubble(e);
-    } finally { finishBusy(atEpoch, myOp, myAutoId, "analyze"); }
+      const final = narrowFinal(res["analysis"] ?? res); if (!final) { errorText = plainErrorText("COMPANION_UNAVAILABLE", tr); showCurrent(); return; }
+      applyFinal(opts?.source === "discussion" ? { ...final, primary_action: null, suggested_reply: null, execution_intent: null } : final, res, mode, automatic, opts?.text, source?.sync?.sequence, source?.authGeneration, opts?.intent);
+    } catch (e) { if (alive() && !(automatic && companionErrorCode(e) === "CANCELLED")) failBubble(e); } finally { finishBusy(atEpoch, myOp, myAutoId, "analyze"); }
   };
   const runRewriteBubble = async (text: string): Promise<void> => {
     if (isConfigBusy()) return; if (isManualBusy()) return;
@@ -383,7 +330,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     if (intent === "grill") lastGrillText = trimmed;
     armoryOpen = false; if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); }
     const useAsk = privateAsk || intent !== undefined || state.threadState?.grill?.step === "reframe" || state.threadState?.grill?.step === "question";
-    void runAnalyzeUnified(useAsk ? "ask" : "director", { automatic: false, text: trimmed, source: privateAsk ? "discussion" : "bubble", ...(intent ? { intent } : {}) });
+    void runAnalyzeUnified(useAsk ? "ask" : "director", { automatic: false, text: trimmed, source: privateAsk ? "discussion" : "bubble", ...(intent ? { intent } : {}), ...(intent === "scout" ? { scoutGithub: true } : {}) });
   };
   const startAutopilot = (): void => {
     if (!isLocal()) { errorText = tr("自动托管仅支持本机项目会话，远端会话请使用非托管预测。", "Autopilot is local-only; use Assist · Predict for remote sessions."); if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); return; }
@@ -395,11 +342,11 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     reset(): void {
       discussion = null; renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
       opSeq += 1; invalidateHistory(); evidenceViewSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; barrier.clear(); vm = null; askDraft = ""; lastGrillText = "";
-      loadingText = null; errorText = null; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; adviceView = false; docked = false; compactLayout = false; armoryOpen = false; hasOpenedBubble = false; ruleDraft = "";
+      loadingText = null; errorText = null; activePage = "chat"; quickSettingsOpen = false; memoryBookOpen = false; adviceVisible = false; adviceFresh = false; adviceView = false; docked = false; compactLayout = false; armoryOpen = false; hasOpenedBubble = false; ruleDraft = "";
       wiki.closePanorama(); wiki.reset(); grillController.reset(); memoryBookController.reset(); deps.bubble()?.clearInput(); deps.bubble()?.hide();
     },
     syncMicroPill,
-    setAskDraft(value: string): void { askDraft = value; const prev = armoryOpen; armoryOpen = armoryFilterForDraft(value).open; if (armoryOpen !== prev || armoryOpen) repaint(); }, setRuleDraft(value: string): void { ruleDraft = value; },
+    setAskDraft(value: string): void { askDraft = value; const prev = armoryOpen; armoryOpen = armoryFilterForDraft(value).open; if (armoryOpen !== prev || armoryOpen) repaint(); }, setRuleDraft(value: string): void { ruleDraft = value; wiki.setRuleDraft(value); }, setCustomDecision(value: string): void { if (discussion) discussion.customText = value; },
     submitBubbleInput(target: HTMLElement): void { const v = (target as HTMLInputElement).value; runAsk(typeof v === "string" && v ? v : askDraft); },
     handlePrimary(): Promise<void> { if (discussion || !liveView()) return Promise.resolve(); deps.autopilot?.cancel(); const fromVm = vm?.draftPrompt; const draft = fromVm ?? state.lastFinal?.suggested_reply ?? state.lastFinal?.primary_action?.draft_prompt ?? state.lastAdvice?.draftPrompt ?? null; return draft ? fillDraft(draft, fromVm && vm?.isHandoff ? { handoff: true, title: vm.title, primaryLabel: vm.primaryLabel } : undefined) : Promise.resolve(); },
     setEvidenceText(text: string | null): void { if (!vm) return; vm = { ...vm, evidenceText: text }; if (deps.bubble()?.isVisible()) showCurrent(); }, evidenceViewToken(): number { return evidenceViewSeq; },
@@ -409,17 +356,49 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         if (action !== "mode-assist" && !isLocal()) startAutopilot();
         return;
       }
-      if (action.startsWith("wiki-")) { if ((memoryBookOpen || action.startsWith("wiki-panorama")) && liveView()) wiki.handle(action, target); return; }
+      if (["studio-arch-select", "studio-rule-filter", "studio-boundary-raw", "studio-changes-tab", "studio-raw-memory-toggle"].includes(action)) { wiki.handle(action, target); return; }
+      if (action !== "studio-rule-input" && (action.startsWith("wiki-") || action.startsWith("studio-boundary-"))) {
+        if ((activePage !== "chat" || memoryBookOpen || action.startsWith("wiki-panorama")) && liveView()) wiki.handle(action, target); return;
+      }
       if (action.startsWith("grill-") || action === "strategy-candidate-add") { grillController.handle(action, target); return; }
       if (action.startsWith("memory-") || action === "steward-add-rule" || action === "steward-dismiss-rule") { memoryBookController.handle(action, target); return; }
       switch (action) {
+        case "discussion-custom-input": if (discussion) discussion.customText = (target as HTMLInputElement).value ?? ""; break;
+        case "studio-rule-input": { const rv = (target as HTMLInputElement).value ?? ""; ruleDraft = rv; wiki.setRuleDraft(rv); break; }
+        case "nav-page": {
+          const pg = target.getAttribute("data-page") as StudioPage | null;
+          if (!pg || !["chat", "arch", "reqs", "rules", "changes", "memory", "settings"].includes(pg)) break;
+          if (pg === "chat") { evidenceViewSeq += 1; enterChat(true); state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; }
+          else { activePage = pg; memoryBookOpen = pg === "memory"; }
+          armoryOpen = false; adviceView = false;
+          if (pg === "settings") { if (!state.settings) void client.loadSettings(); if (!state.models.length) void client.loadModelsAndStatus(); }
+          else if (pg === "memory") { wiki.openCards(); wiki.ensureLoaded(); evidenceViewSeq += 1; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; }
+          else if (pg !== "chat") wiki.ensureLoaded();
+          repaint(); break;
+        }
+        case "strategy-mode-set": {
+          const m = target.getAttribute("data-mode");
+          if (m !== "stable" && m !== "active") break;
+          if (!isLocal()) { errorText = tr("远端会话只读：合作风格请在本机项目会话中修改。", "Remote sessions are read-only."); repaint(); break; }
+          if (liveView() && !isAnyBusy()) void client.setProjectMode(m).then(() => repaint(), (e) => { failBubble(e); repaint(); });
+          break;
+        }
+        case "studio-toggle-autopopup": if (state.settings && !isConfigBusy()) void client.saveSettings(cur => ({ supervision: { ...cur.supervision, autoPopupOnAsk: !cur.supervision.autoPopupOnAsk } })).then(() => repaint()); break;
+        case "studio-skin-set": { const sk = target.getAttribute("data-skin"); if ((sk === "muse-3d" || sk === "claude-pixel") && !isConfigBusy()) void client.saveSettings({ skin: sk }).then(() => repaint()); break; }
         case "discussion-later": dismissRisk(); enterChat(); toggle(); break;
         case "discussion-select": case "discussion-submit": {
           if (!discussion || !liveView() || isAnyBusy() || !currentDiscussion()) break;
           const select = action === "discussion-select", id = select ? target.getAttribute("data-discussion-id") : discussion.selected;
+          if (select) { if (id === "custom" || discussion.card.options.some(o => o.id === id)) { discussion.selected = id ?? "1"; showCurrent(); } break; }
+          if (discussion.selected === "custom") {
+            const customInp = target.closest?.(".t3-comp-discussion")?.querySelector?.('[data-discussion-custom-input="true"]') as HTMLInputElement | null;
+            const custom = (typeof customInp?.value === "string" && customInp.value.trim() ? customInp.value : (discussion.customText ?? "")).trim();
+            if (!custom) { deps.toast(tr("先写一句你的决定，再点记下并继续聊。", "Type your decision first.")); break; }
+            const { card } = discussion; dismissRisk(); discussion = null;
+            runAsk([tr("仅私聊探讨", "Discuss privately"), card.boundary, card.question, custom].join("\n"), false, true); break;
+          }
           const { card } = discussion, choice = card.options.find(o => o.id === id);
           if (!choice) break;
-          if (select) { discussion.selected = choice.id; showCurrent(); break; }
           dismissRisk(); discussion = null; runAsk([tr("仅私聊探讨", "Discuss privately"), card.boundary, card.question, choice.label].join("\n"), false, true); break;
         }
         case "current-copy-draft": if (!discussion && vm?.draftPrompt && liveView()) void deps.copyText(plainDraftText(vm.draftPrompt)).then(() => deps.toast(tr("草稿已复制。", "Draft copied."))).catch(() => {}); break;
@@ -441,9 +420,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "mode-autopilot": startAutopilot(); break;
         case "autopilot-stop": void deps.setAutopilot(false); break;
         case "toggle-autopilot": if (isAutopilotEffective()) void deps.setAutopilot(false); else startAutopilot(); break;
-        case "toggle-memory-book": case "view-steward": { const opening = !memoryBookOpen; if (opening) wiki.openCards(); memoryBookOpen = opening || action === "view-steward"; adviceView = false;
-          evidenceViewSeq += 1; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); if (opening && client.needsFullRefresh?.()) void client.loadThread(); break; }
-        case "view-advice": adviceView = true; memoryBookOpen = false; repaint(); break;
+        case "toggle-memory-book": case "view-steward": { const opening = activePage !== "memory"; if (opening) { wiki.openCards(); wiki.ensureLoaded(); } activePage = opening || action === "view-steward" ? "memory" : "chat"; memoryBookOpen = activePage === "memory"; adviceView = false; evidenceViewSeq += 1; state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); if (opening && client.needsFullRefresh?.()) void client.loadThread(); break; }
+        case "view-advice": activePage = "chat"; adviceView = true; memoryBookOpen = false; repaint(); break;
         case "view-chat": evidenceViewSeq += 1; enterChat(true); state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
         case "chat-clear": enterChat(); void memoryActions.clearChatHistory(); break;
         case "steward-load-project-chat": void memoryActions.loadProjectChatHistory(); break;
@@ -473,8 +451,9 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "toggle-dock": docked = !docked; repaint(); break;
         case "layout-wide": compactLayout = false; repaint(); break;
         case "layout-compact": compactLayout = true; repaint(); break;
-        case "starter-progress": case "starter-check": case "starter-next": { const t = starterAskText(action, tr); if (t) runAsk(t, false); break; }
-        case "open-settings": deps.openSettings(); break;
+        case "starter-progress": case "starter-check": case "starter-next": case "starter-scout": { const t = starterAskText(action, tr); if (t) runAsk(t, false); break; }
+        case "open-settings": activePage = "settings"; memoryBookOpen = false; if (!state.settings) void client.loadSettings(); if (!state.models.length) void client.loadModelsAndStatus(); repaint(); break;
+        case "open-drawer-settings": deps.openSettings(); break;
         case "open-drawer": deps.openDrawer(); break;
         default: break;
       }
@@ -487,12 +466,15 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       else if (action === "menu-settings") deps.openSettings();
     },
     handleQuickChange(target: HTMLElement): void {
+      const studioKey = target.dataset?.["studioSetting"] ?? target.getAttribute?.("data-studio-setting") ?? "";
       const setting = settingOf(target), checked = (target as HTMLInputElement).checked === true;
       const raw = (target as HTMLInputElement | HTMLSelectElement).value, value = typeof raw === "string" ? raw : "";
+      if (studioKey === "backend" && state.settings) { void client.saveSettings(buildBackendSwitchPatch(narrowBackend(value) ?? "muse-code", state.models)).then(() => repaint()); return; }
+      if (studioKey === "modelId" && state.settings) { const preset = state.models.find(m => m.backend === state.settings?.backend && m.modelId === value); void client.saveSettings({ backend: state.settings.backend, modelId: value, ...(preset ? { effort: preset.effort } : {}) }).then(() => repaint()); return; }
+      if (studioKey === "effort" && state.settings) { void client.saveSettings({ effort: narrowEffort(value, state.settings.effort) }).then(() => repaint()); return; }
       if (setting === "livelyMotion") void client.saveSettings({ livelyMotion: checked }).then(() => repaint());
       else if (setting === "muted") void deps.toggleMute().then(() => repaint());
       else if (setting === "supervising") { if (!checked) deps.autopilot?.cancel(); void deps.toggleSupervise(checked).then(() => { syncMicroPill(); repaint(); }); }
-      else if (setting === "modelOverride") { if (!liveView()) return; if (isOpBusy(true) || isConfigBusy()) { repaint(); return; } void client.setSessionModelOverride(value).then(() => repaint(), (e) => { failBubble(e); repaint(); }); repaint(); }
     },
   };
 }

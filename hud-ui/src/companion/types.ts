@@ -55,7 +55,7 @@ export const HANDOFF_ACTIONS = [
   "companion:chat:history", "companion:chat:clear",
 ] as const;
 export const COMPANION_ACTIONS = [
-  "companion:wiki:get", "companion:wiki:dismissAlert", "companion:wiki:compile",
+  "companion:wiki:get", "companion:wiki:dismissAlert", "companion:wiki:compile", "companion:wiki:boundarySet",
   "companion:status", "companion:models:list", "companion:config:get", "companion:config:set",
   "companion:redaction:test", "companion:probe", "companion:thread:state", "companion:thread:reportRemoteProjection",
   "companion:analyze", "companion:rewrite", "companion:cancel", "companion:ledger:list", "companion:ledger:confirm",

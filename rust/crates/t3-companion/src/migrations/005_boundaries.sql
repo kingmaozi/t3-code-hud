@@ -1,0 +1,2 @@
+CREATE TABLE IF NOT EXISTS companion_wiki_boundaries (project_key TEXT NOT NULL, boundary_id TEXT NOT NULL, level TEXT NOT NULL, plain_text TEXT NOT NULL, trigger_text TEXT NOT NULL, tech_text TEXT NOT NULL, source_kind TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (project_key, boundary_id)) STRICT;
+CREATE INDEX IF NOT EXISTS idx_wiki_boundaries_proj ON companion_wiki_boundaries(project_key, status, updated_at_ms DESC);

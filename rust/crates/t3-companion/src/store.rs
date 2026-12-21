@@ -172,6 +172,7 @@ impl Store {
         v3::migrate(&mut db, path, existing, &config)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("migrations/004_wiki.sql"))?;
+        tx.execute_batch(include_str!("migrations/005_boundaries.sql"))?;
         tx.commit()?;
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_companion_messages_scope_created \

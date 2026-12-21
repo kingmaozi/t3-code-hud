@@ -19,6 +19,7 @@ pub use types::*;
 pub mod advisor;
 pub mod brief;
 pub mod config;
+pub mod github_scout;
 pub mod grill;
 pub mod prompts_v3;
 pub mod protocol;

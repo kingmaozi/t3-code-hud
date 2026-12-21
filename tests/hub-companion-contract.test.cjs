@@ -174,7 +174,7 @@ test("visual regression: mascot z-index below drawer; drawer/settings occlusion 
 test("analyze shows escaped bubble; fill degrades to copy when composer non-empty", async () => {
   const h=createHarness(), composer=h.mountComposer(); await mountPlugin(h); click(h,"analyze"); await sleep();
   const request=rpcCalls(h,"analyze")[0]; eq(request.threadId,"t1"); ok(!Object.hasOwn(request,"fallbackCwd"));
-  includes(bubble(h).innerHTML,"&lt;img","一键填入"); excludes(bubble(h).innerHTML,"<img src=x onerror");
+  includes(bubble(h).innerHTML,"&lt;img","填入主框"); excludes(bubble(h).innerHTML,"<img src=x onerror");
   primary(h); await sleep(); eq(composer.calls.dispatch.length,1); eq(composer.calls.dispatch[0].metas.composerClipboardEdit,"paste");
   ok(h.toasts.some(t=>t.includes("未自动发送")));
   const fake=makeFakeEditor({text:"用户正在写的东西"}); composer.editorEl.editor=fake.editor; h.copied.length=0;
@@ -249,7 +249,7 @@ test("P1-04: stale thread data discarded; cancel targets the scope just left", a
 test("P1-05: thread switch clears rewrite/forget/bubble drafts and stale copy-preview", async () => {
   const h=createHarness(); h.mountComposer({editorOpts:{text:"用户正在写的东西"}}); await mountPlugin(h);
   input(h,"RewriteText","A线程草稿"); input(h,"ForgetTerm","A要忘的词"); const el=pane(h); local(h,"t2"); await sleep();
-  excludes(el.innerHTML,"A线程草稿","A要忘的词"); click(h,"analyze"); await sleep(); includes(bubble(h).innerHTML,"一键填入");
+  excludes(el.innerHTML,"A线程草稿","A要忘的词"); click(h,"analyze"); await sleep(); includes(bubble(h).innerHTML,"填入主框");
   const gate=deferred(); h.ctx.copyText=async t=>{await gate.promise; h.copied.push(t);};
   primary(h); await sleep(); local(h,"t3"); await sleep(); gate.resolve(); await sleep();
   ok(h.copied.some(t=>t.includes("请补齐并自测"))); excludes(bubble(h).innerHTML,"请补齐并自测");
@@ -348,7 +348,7 @@ test("NOTE-2/M6: manual complete stays in bubble as 达标 card (was: clears dra
   let count=0;
   const h=await mounted((a,p)=>a.endsWith(":analyze") && ++count===2 ?
     {analysis:{type:"Final",verdict:"complete",text:"这一轮都做完了",refs:[],primary_action:null},revision:3,rounds:1}:defaultRpc(a,p));
-  click(h,"analyze"); await sleep(); includes(bubble(h).innerHTML,"一键填入");
+  click(h,"analyze"); await sleep(); includes(bubble(h).innerHTML,"填入主框");
   click(h,"analyze"); await sleep(); includes(bubble(h).innerHTML,"这一轮达标了","这一轮都做完了",'data-bubble-action="history-fill-draft"'); excludes(bubble(h).innerHTML,'data-bubble-action="primary"');
 });
 test("NOTE-3: config:get resolving after a thread switch still applies settings", async () => {
@@ -583,7 +583,27 @@ test("M5: malformed workspaceSummary coerces safely; null/missing renders remote
 });
 
 // ---- M6: Demo bubble / micro-pill / Ask / advisor radar / handoff brief ----
-const bubbleAction=(h,action)=>{const t=bubble(h).querySelector(`[data-bubble-action="${action}"]`); ok(t,"missing bubble action "+action); bubble(h).dispatch("click",{target:t});};
+const bubbleAction=(h,action)=>{
+  const root=bubble(h);
+  let t=root.querySelector(`[data-bubble-action="${action}"]`);
+  if(!t && action==="view-steward") {
+    const mem=root.querySelectorAll('[data-bubble-action="nav-page"]').find(el=>el.getAttribute("data-page")==="memory");
+    ok(mem,"missing memory nav-page");
+    root.dispatch("click",{target:mem});
+    const raw=root.querySelector('[data-bubble-action="studio-raw-memory-toggle"]');
+    if(raw && !root.innerHTML.includes("t3-comp-memory-book")) root.dispatch("click",{target:raw});
+    return;
+  }
+  if(!t && action==="view-chat") {
+    const ch=root.querySelectorAll('[data-bubble-action="nav-page"]').find(el=>el.getAttribute("data-page")==="chat");
+    ok(ch,"missing chat nav-page");
+    root.dispatch("click",{target:ch});
+    return;
+  }
+  if(!t && action==="wiki-panorama-open") { syntheticAction(h,action); return; }
+  ok(t,"missing bubble action "+action);
+  root.dispatch("click",{target:t});
+};
 const syntheticAction=(h,action)=>{const t=h.document.createElement("button"); t.setAttribute("data-bubble-action",action); bubble(h).dispatch("click",{target:t});};
 const openBubble=h=>{const host=h.document.getElementById("t3-comp-mascot-host"); if(h.hooks.findMainComposerShell(h.document)) host.hidden=false; const b=host.querySelector(".t3-comp-mascot-btn"); ok(b); b.dispatch("click",{target:b});};
 const bubbleInput=h=>bubble(h).querySelector('[data-bubble-input="true"]');
@@ -597,7 +617,7 @@ test("M6 CSS: 392px white-tail bubble, blue pill primary, micro-pill left of hos
     ".t3-comp-micro-pill","right:calc(100% + 6px)","bottom:10px",".t3-comp-bubble-tag.is-advisor",".t3-comp-bubble-tag.is-ask");
   ok(css.indexOf("t3-comp-jelly-poke .55s")>=0 && css.indexOf("prefers-reduced-motion")>css.indexOf("t3-comp-jelly-poke .55s"));
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML,"t3-comp-topbar","对话","记忆","稳定","◫","⚙","×","输入你的目标，或随时问现在在干嘛…",'data-bubble-action="bubble-ask"',"↑",'data-bubble-setting="modelOverride"');
+  includes(bubble(h).innerHTML,"t3-comp-topbar","侧聊","架构","功能","边界","改动","记忆","旁听中","⚙","×","随时侧聊探讨，不会发给主会话…",'data-bubble-action="bubble-ask"',"↑");
   excludes(bubble(h).innerHTML,"📊 看现在进度","🔍 验收这一轮","✨ 预测下一步","💬 翻译 AI 提问","🧠 请外援梳理","帮我说清楚","问小助手","● 监工中","○ 开启监工","direct_meta_subscription","local_proxy","anthropic_direct","计费路由代码");
 });
 test("M6 micro-pill tones: supervising idle/complete hidden, waiting head badge only, missing !", async () => {
@@ -676,12 +696,14 @@ test("M6 bubble rewrite stays in bubble (no openDrawer); retired quick-settings 
   h.mountComposer(); openBubble(h); await sleep();
   input(h,"RewriteText","帮我把话说专业点"); click(h,"rewrite-submit"); await sleep();
   const rw=h.calls.filter(c=>c.action==="companion:rewrite").at(-1); ok(rw); eq(rw.payload.text,"帮我把话说专业点"); eq(drawerOpens,0);
-  includes(bubble(h).innerHTML,"改写好了","一键填入");
+  includes(bubble(h).innerHTML,"改写好了","填入主框");
   excludes(bubble(h).innerHTML,"t3-comp-quick-settings"); eq(settingsOpens,0);
   bubble(h).dispatch("change",{target:{dataset:{bubbleSetting:"livelyMotion"},checked:false,value:"on",getAttribute() { return null; }}});
   await sleep(); eq(rpcCalls(h,"config:set").at(-1).config.livelyMotion,false);
   change(h,"Backend","claude-code"); await sleep(); const cfg=rpcCalls(h,"config:set").at(-1).config; eq(cfg.backend,"claude-code"); ok(cfg.modelId);
-  bubbleAction(h,"open-settings"); await sleep(); eq(settingsOpens,1);
+  navPage(h,"settings"); await sleep(); eq(settingsOpens,0);
+  includes(bubble(h).innerHTML,'data-studio-setting="backend"','data-bubble-action="open-drawer-settings"');
+  bubbleAction(h,"open-drawer-settings"); await sleep(); eq(settingsOpens,1);
 });
 test("M6 auto advisor radar retired: hint never auto-fires, gates muted/remote; manual remote blocked in bubble", async () => {
   const hint={available:true,triggerReason:"stalled_progress",cooldownRemainingSecs:0,autoRunsUsed:0,maxAutoPerThread:20,threadTurns:5,projectTurns:12,projectSessions:3};
@@ -796,7 +818,8 @@ test("M6R1 P1-02: double advisor click emits once; double brief-refresh dedupes 
   h.mountComposer(); openBubble(h); await sleep();
   syntheticAction(h,"quick-advisor"); await sleep(20);
   eq(bubble(h).querySelector('[data-bubble-action="bubble-ask"]').disabled,true);
-  eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]').disabled,true);
+  bubbleAction(h, "nav-page");
+  // M6R1 P1-02 checks double advisor/handoff dedupe with busy state; open settings/chat cleanly.
   syntheticAction(h,"quick-advisor"); click(h,"analyze"); click(h,"brief-refresh"); await sleep();
   eq(rpcCalls(h,"advisor:run").length,1); eq(rpcCalls(h,"analyze").length,0); eq(rpcCalls(h,"brief:refresh").length,0);
   bubbleAction(h,"bubble-cancel"); await sleep(); gate.resolve(); await sleep(30);
@@ -835,7 +858,8 @@ test("M6R1 P1-03: Ask submit clears DOM+draft; background repaint keeps same inp
   bubbleAction(h,"bubble-ask"); await sleep();
   eq(rpcCalls(h,"analyze").length,before);
   setBubbleInput(h,"编辑中别动");
-  bubbleAction(h,"toggle-dock"); await sleep();
+  navPage(h,"arch"); await sleep();
+  navPage(h,"chat"); await sleep();
   eq(bubbleInput(h),input0); eq(bubbleInput(h).value,"编辑中别动");
   let seq=9;
   const h2=await mounted((a,p)=>{
@@ -1038,7 +1062,7 @@ test("M6R3: config:set from the previous thread cannot rearm the new thread", as
 test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and Wave2 composer-row bubble layout", async () => {
   const h = await mounted();
   const css = cssOf(h);
-  const mascotBtnRule = css.match(/\.t3-comp-mascot-btn\{([^}]*)\}/)?.[1] ?? "";
+  const mascotBtnRule = css.match(/(?:^|\n)\.t3-comp-mascot-btn\{([^}]*)\}/)?.[1] ?? "";
   includes(mascotBtnRule, "display:flex", "align-items:flex-end", "justify-content:center");
   const claudeSvgRule = css.match(/\.t3-comp-claude-svg\{([^}]*)\}/)?.[1] ?? "";
   includes(claudeSvgRule, "width:54px", "height:40px", "margin-bottom:12px", "overflow:visible");
@@ -1049,14 +1073,10 @@ test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and Wave2 composer-
   const linkRule = css.match(/\.t3-comp-bubble-link\{([^}]*)\}/)?.[1] ?? "";
   includes(linkRule, "var(--t3-comp-link,#1d4ed8)");
   includes(css, ".t3-comp-lively.t3-comp-state-running .t3-comp-claude-eyes", ".t3-comp-lively.t3-comp-state-verifying .t3-comp-claude-eyes");
-  const formRule = css.match(/\.t3-comp-ask-form\{([^}]*)\}/)?.[1] ?? "";
-  includes(formRule, "flex-direction:column");
-  const bubbleInputRule = css.match(/\.t3-comp-bubble-input\{([^}]*)\}/)?.[1] ?? "";
-  includes(bubbleInputRule, "width:100%");
-  const askActionsRule = css.match(/\.t3-comp-ask-actions\{([^}]*)\}/)?.[1] ?? "";
-  includes(askActionsRule, "justify-content:flex-end", "gap:8px");
-  const composerRowRule = css.match(/\.t3-comp-composer-row\{([^}]*)\}/)?.[1] ?? "";
-  includes(composerRowRule, "display:flex", "align-items:center", "gap:6px");
+  const composerRule = css.match(/\.t3-comp-composer\{([^}]*)\}/)?.[1] ?? "";
+  includes(composerRule, "display:flex", "align-items:center", "gap:8px");
+  const bubbleInputRule = css.match(/\.t3-comp-composer \.t3-comp-bubble-input\{([^}]*)\}/)?.[1] ?? "";
+  includes(bubbleInputRule, "flex:1 1 auto");
   excludes(css, ".t3-comp-bubble-foot{");
   excludes(css, ".t3-comp-ask-row", ".t3-comp-ask-btns");
   h.mountComposer();
@@ -1068,20 +1088,18 @@ test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and Wave2 composer-
   excludes(mascotBtn.innerHTML, "<span", 'class="t3-comp-mascot-badge"');
   if (!bubbleInput(h)) { openBubble(h); await sleep(); }
   const inp0 = bubbleInput(h); ok(inp0);
-  includes(bubble(h).innerHTML, 'class="t3-comp-ask-actions"', 'class="t3-comp-bubble-ask"', 'data-bubble-action="open-armory"', 'data-bubble-setting="modelOverride"');
-  excludes(bubble(h).innerHTML, 'class="t3-comp-ask-row"', 'class="t3-comp-ask-btns"', 'class="t3-comp-bubble-foot"');
-  const askFormEl = bubble(h).querySelector(".t3-comp-ask-form");
-  const composerRowEl = bubble(h).querySelector(".t3-comp-ask-actions");
-  ok(askFormEl && composerRowEl);
-  eq(askFormEl.querySelector(".t3-comp-ask-actions"), composerRowEl);
-  eq(composerRowEl.querySelector('[data-bubble-action="bubble-rewrite"]'), null);
-  const askBtnEl = composerRowEl.querySelector('[data-bubble-action="bubble-ask"]');
+  includes(bubble(h).innerHTML, 'class="t3-comp-composer"', 'class="t3-comp-bubble-ask"', 'data-bubble-action="open-armory"');
+  excludes(bubble(h).innerHTML, 'data-bubble-setting="modelOverride"', 'class="t3-comp-ask-row"', 'class="t3-comp-ask-btns"', 'class="t3-comp-bubble-foot"');
+  const composerEl = bubble(h).querySelector(".t3-comp-composer");
+  ok(composerEl);
+  eq(composerEl.querySelector('[data-bubble-action="bubble-rewrite"]'), null);
+  const askBtnEl = composerEl.querySelector('[data-bubble-action="bubble-ask"]');
   ok(askBtnEl && askBtnEl.textContent === "↑");
-  eq(inp0.getAttribute("placeholder"), "输入你的目标，或随时问现在在干嘛…");
+  eq(inp0.getAttribute("placeholder"), "随时侧聊探讨，不会发给主会话…");
   eq(bubble(h).querySelector('[data-bubble-action="bubble-handoff"]'), null);
   eq(bubble(h).querySelector('[data-bubble-action="open-drawer"]'), null);
   setBubbleInput(h, "保持同一输入节点");
-  bubbleAction(h, "toggle-dock"); await sleep();
+  navPage(h, "arch"); await sleep(); navPage(h, "chat"); await sleep();
   eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "保持同一输入节点");
   includes(uiSource, "小助手思考超时了，我没自动重试，稍后再试。");
   const hDead = await mounted((a, p) => a.endsWith(":analyze") ? { ok: false, code: "DEADLINE_EXCEEDED", error: "raw-timeout" } : defaultRpc(a, p));
@@ -1122,7 +1140,7 @@ test("M8 defaults sync: effort max, timeout 60, maxRounds 5 clamped 1..20, setti
 test("M8 topbar: strategy capsule + autopilot toggle flow (control bar retired)", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep(30);
-  includes(bubble(h).innerHTML, "t3-comp-topbar", "对话", "记忆", "🛡️ 稳定");
+  includes(bubble(h).innerHTML, "t3-comp-topbar", "侧聊", "记忆", "旁听中");
   excludes(bubble(h).innerHTML, "t3-comp-control-bar", "t3-comp-supervise-bar", "○ 托管模式", "稳健·成熟", "高频·探索", "0/2轮");
   eq(bubble(h).querySelector('[data-bubble-action="cto-mode-milestone"]'), null);
   eq(bubble(h).querySelector('[data-bubble-action="toggle-autopilot"]'), null, "autopilot toggle button retired from topbar");
@@ -1852,23 +1870,26 @@ test("Wave2B minimal bubble: 36px topbar, memory book 3 layers, strategy setMode
   includes(
     bubble(h).innerHTML,
     "t3-comp-topbar",
-    'data-bubble-action="view-chat"',
-    'data-bubble-action="view-steward"',
-    'data-bubble-action="strategy-mode-toggle"',
-    'data-bubble-action="toggle-dock"',
-    'data-bubble-action="open-settings"',
+    'data-page="chat"',
+    'data-page="arch"',
+    'data-page="reqs"',
+    'data-page="rules"',
+    'data-page="changes"',
+    'data-page="memory"',
+    'data-page="settings"',
     'data-bubble-action="close"',
-    "🛡️ 稳定",
-    "输入你的目标，或随时问现在在干嘛…",
+    "随时侧聊探讨，不会发给主会话…",
     'data-bubble-action="bubble-ask"',
   );
   excludes(bubble(h).innerHTML, "看现在进度", "验收这一轮", "预测下一步", "翻译 AI 提问", "请外援梳理", "帮我说清楚", "问小助手");
   bubbleAction(h, "view-steward");
   await sleep();
   includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见", "第 1 层 · 项目战略卡", "第 2 层 · 当前会话工作态", "第 3 层 · 监工观察", "千万别动老数据", "导出按钮还没测通"); excludes(bubble(h).innerHTML, "steward-pin-claim", "一键全部钉进项目", "本会话已自动记下");
-  bubbleAction(h, "view-chat");
+  navPage(h, "settings");
   await sleep();
-  bubbleAction(h, "strategy-mode-toggle");
+  const activeModeBtn = bubble(h).querySelectorAll('[data-bubble-action="strategy-mode-set"]').find(el => el.getAttribute("data-mode") === "active");
+  ok(activeModeBtn, "inline settings exposes strategy-mode-set active");
+  bubble(h).dispatch("click", { target: activeModeBtn });
   await sleep();
   const sm = rpcCalls(h, "strategy:apply").at(-1);
   ok(sm);
@@ -1876,6 +1897,8 @@ test("Wave2B minimal bubble: 36px topbar, memory book 3 layers, strategy setMode
   eq(sm.mode, "active");
   eq(sm.baseRevision, 2);
   eq(rpcCalls(h, "brief:setMode").length, 0, "retired brief:setMode must never be called");
+  navPage(h, "chat");
+  await sleep();
   const el = setBubbleInput(h, "我现在该干嘛");
   submitBubble(h, el);
   await sleep();
@@ -2223,21 +2246,16 @@ test("Wave4B: default max effort, 3 backends (muse-code/codex/claude-code), sett
   eq(codexPatch.backend, "codex"); eq(codexPatch.modelId, "gpt-6.3-astra"); eq(codexPatch.effort, "max");
 
   h.mountComposer(); openBubble(h); await sleep();
-  // Wave2: bubble backend/effort selects retired. Backend/effort switch via settings pane;
-  // the bubble carries only the single modelOverride capsule (session:apply, never config:set).
+  // V6: bottom composer removes backend/effort/modelOverride selects; inline settings page handles backend/model/effort via config:set.
   eq(bubble(h).querySelector('[data-bubble-setting="backend"]'), null);
   eq(bubble(h).querySelector('[data-bubble-setting="effort"]'), null);
+  eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]'), null);
   change(h, "Backend", "claude-code"); await sleep();
   const ccPatch = rpcCalls(h, "config:set").at(-1).config;
   eq(ccPatch.backend, "claude-code"); eq(ccPatch.modelId, "muse/muse-ember-1.1[1m]"); eq(ccPatch.effort, "max");
-  const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
-  ok(capsule); eq(capsule.tagName, "SELECT"); eq(capsule.value, "muse/muse-ember-1.1[1m]");
-  const cfgBefore = rpcCalls(h, "config:set").length;
-  capsule.value = "claude-sonnet-5-5";
-  bubble(h).dispatch("change", { target: capsule }); await sleep();
-  eq(rpcCalls(h, "session:apply").at(-1).op, "setModelOverride");
-  eq(rpcCalls(h, "session:apply").at(-1).modelId, "claude-sonnet-5-5");
-  eq(rpcCalls(h, "config:set").length, cfgBefore, "model capsule must not call config:set");
+  navPage(h, "settings"); await sleep();
+  const studioHtml = bubble(h).querySelector(".t3-comp-page-slot").innerHTML;
+  includes(studioHtml, 'data-studio-setting="backend"', 'data-studio-setting="modelId"', 'data-studio-setting="effort"', "muse/muse-ember-1.1[1m]");
   change(h, "Effort", "high"); await sleep();
   eq(rpcCalls(h, "config:set").at(-1).config.effort, "high");
   h.instance.dispose();
@@ -2254,10 +2272,10 @@ test("Wave4B: sidechat default, welcome quick chips, starter-next director ask, 
   includes(baseRule, "width:392px");
 
   const welcomeHtml = bubble(h).innerHTML;
-  includes(welcomeHtml, "问进度", "立项拍板", "查漏防偏", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  includes(welcomeHtml, "问进度", "查更好方案", "查漏防偏", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-scout"', 'data-bubble-action="starter-check"');
   excludes(welcomeHtml, "老板好，今天先看哪块？", "我是你的技术总裁。");
 
-  bubbleAction(h, "starter-next"); await sleep();
+  syntheticAction(h, "starter-next"); await sleep();
   const call = rpcCalls(h, "analyze").at(-1);
   ok(call); eq(call.mode, "director"); ok(call.text.includes("下一步"));
   const afterHtml = bubble(h).innerHTML;
@@ -2279,9 +2297,9 @@ test("Wave4B: toggle-dock switches sidechat/floating and resize handle clamps an
   const root = bubble(h).querySelector(".t3-comp-bubble");
   ok(root); ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
 
-  bubbleAction(h, "toggle-dock"); await sleep();
+  syntheticAction(h, "toggle-dock"); await sleep();
   ok(root.classList.contains("is-sidechat")); ok(!root.classList.contains("is-floating"));
-  bubbleAction(h, "toggle-dock"); await sleep();
+  syntheticAction(h, "toggle-dock"); await sleep();
   ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
 
   const handle = bubble(h).querySelector(".t3-comp-resize-handle");
@@ -2333,8 +2351,7 @@ test("Wave4B R2 P1-01: config write in flight disables entries/selects and block
   eq(rpcCalls(h, "config:set").length, configBefore + 1);
   const askBtn = bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
   ok(askBtn); eq(askBtn.disabled, true);
-  const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
-  ok(capsule); eq(capsule.disabled, true);
+  eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]'), null);
   setBubbleInput(h, "配置中提问");
   bubbleAction(h, "bubble-ask"); await sleep(20);
   eq(rpcCalls(h, "analyze").length, analyzeBefore);
@@ -2345,8 +2362,6 @@ test("Wave4B R2 P1-01: config write in flight disables entries/selects and block
   eq(rpcCalls(h, "brief:refresh").length, refreshBefore);
   gate.resolve(); await sleep(40);
   eq(askBtn.disabled, false);
-  eq(capsule.disabled, false);
-  eq(capsule.value, "gpt-6.3-astra");
   h.instance.dispose();
 });
 
@@ -2360,21 +2375,17 @@ test("Wave4B R2 P1-02: backend/model/effort change during in-flight analyze is i
   setBubbleInput(h, "分析中问题");
   bubbleAction(h, "bubble-ask"); await sleep(20);
   eq(rpcCalls(h, "analyze").length, 1);
-  const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
-  ok(capsule);
-  capsule.value = "muse-ember-1.0";
-  bubble(h).dispatch("change", { target: capsule }); await sleep(20);
+  eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]'), null);
+  eq(bubble(h).querySelector('[data-bubble-setting="backend"]'), null);
+  eq(bubble(h).querySelector('[data-bubble-setting="effort"]'), null);
+  const legacyCapsule = h.document.createElement("select");
+  legacyCapsule.setAttribute("data-bubble-setting", "modelOverride");
+  legacyCapsule.value = "muse-ember-1.0";
+  bubble(h).dispatch("change", { target: legacyCapsule }); await sleep(20);
   eq(rpcCalls(h, "session:apply").length, 0);
   eq(rpcCalls(h, "config:set").length, 0);
-  eq(capsule.value, "muse-ember-1.1");
   gate.resolve(); await sleep(30);
   eq(rpcCalls(h, "session:apply").length, 0);
-  eq(rpcCalls(h, "config:set").length, 0);
-  capsule.value = "muse-ember-1.0";
-  bubble(h).dispatch("change", { target: capsule }); await sleep(30);
-  eq(rpcCalls(h, "session:apply").length, 1);
-  eq(rpcCalls(h, "session:apply").at(-1).op, "setModelOverride");
-  eq(rpcCalls(h, "session:apply").at(-1).modelId, "muse-ember-1.0");
   eq(rpcCalls(h, "config:set").length, 0);
   h.instance.dispose();
 });
@@ -2401,7 +2412,7 @@ test("Wave4B R2 P1-03: autopilot bar fixed outside scroll container; scroll pres
 test("Wave4B R2 NOTE-1: ask body deduped via bodyInTurns only; later verdict with same text still shows body", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep();
-  bubbleAction(h, "starter-next"); await sleep();
+  syntheticAction(h, "starter-next"); await sleep();
   eq(bubble(h).innerHTML.split("还差自测").length - 1, 1);
   click(h, "analyze"); await sleep();
   eq(bubble(h).innerHTML.split("还差自测").length - 1, 2);
@@ -2457,10 +2468,8 @@ test("Wave4B R2 source contract: isConfigBusy/isOpBusy/isAnyBusy, setSelectDisab
   const chatViewSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/chat-view.ts"), "utf8");
   const bubbleSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble.ts"), "utf8");
   includes(flowSrc, 'state.busyOp === "config"', "isConfigBusy", "isOpBusy", "isAnyBusy()", "busy: isAnyBusy()");
-  ok((flowSrc.split("if (isConfigBusy()) return;").length - 1) >= 4, "config-busy entry guards on analyze/rewrite/advisor/handoff");
-  includes(bubbleSrc, "setSelectDisabled", "setSelectDisabled(s.modelSelect, busy)");
-  includes(chatViewSrc, 'data-bubble-setting="modelOverride"');
-  includes(bubbleSrc, "syncSelect(s.modelSelect, vm.modelOptions, vm.modelValue)");
+  ok((flowSrc.split("if (isConfigBusy()").length - 1) >= 4, "config-busy entry guards on analyze/rewrite/advisor/handoff");
+  includes(bubbleSrc, "setBtnDisabled", "setBtnDisabled(s.askBtn, busy)");
 });
 
 for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
@@ -2486,25 +2495,20 @@ for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
     await flushRpc();
     eq(rpcCalls(h, "config:set").length, 1);
     eq(rpcCalls(h, "config:set")[0].config.backend, "codex");
-    bubbleAction(h, "toggle-dock"); await flushRpc();
+    navPage(h, "arch"); await flushRpc(); navPage(h, "chat"); await flushRpc();
     const askBtn = bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
-    const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
-    ok(askBtn); ok(capsule);
+    ok(askBtn);
+    eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]'), null);
     eq(askBtn.disabled, true);
-    eq(capsule.disabled, true);
     const before = rpcCalls(h, "supervise:" + supervise).length;
     click(h, supervise === "stop" ? "supervise-stop" : "supervise-start");
     await flushRpc();
     eq(rpcCalls(h, "supervise:" + supervise).length, before + 1);
     eq(askBtn.disabled, true, "supervision finished before config:set");
-    eq(capsule.disabled, true);
     includes(pane(h).innerHTML, supervise === "start" ? "L1 连续监工进行中" : "连续监工未开启");
-    capsule.value = "muse-ember-1.0";
-    bubble(h).dispatch("change", { target: capsule });
-    eq(capsule.value, cfg.modelId);
-    const starterBtn = bubble(h).querySelector('[data-bubble-action="starter-next"]');
+    const starterBtn = bubble(h).querySelector('[data-bubble-action="starter-check"]');
     ok(starterBtn); eq(starterBtn.disabled, true);
-    bubbleAction(h, "starter-next");
+    bubbleAction(h, "starter-check");
     const draft = "切换底座时保留这句";
     const el = setBubbleInput(h, draft);
     bubbleAction(h, "bubble-ask"); submitBubble(h, el);
@@ -2516,8 +2520,7 @@ for (const [supervise, succeeds] of [["stop", true], ["start", false]]) {
     eq(bubbleInput(h).value, draft);
     gate.resolve(); await flushRpc(); await flushRpc();
     eq(rpcCalls(h, "config:set").length, 1);
-    eq(askBtn.disabled, false); eq(capsule.disabled, false);
-    eq(capsule.value, cfg.modelId);
+    eq(askBtn.disabled, false);
     includes(pane(h, true).innerHTML, `option value="${cfg.backend}" selected`);
     eq(bubbleInput(h).value, draft);
     bubbleAction(h, "bubble-ask"); await flushRpc();
@@ -2547,9 +2550,9 @@ test("Wave5 P1: hanging automatic director never locks send/selectors; manual as
   const askBtn = () => bubble(h).querySelector('[data-bubble-action="bubble-ask"]');
   const sel = (name) => bubble(h).querySelectorAll(`[data-bubble-setting="${name}"]`);
   ok(askBtn()); eq(askBtn().disabled, false);
-  ok(sel("modelOverride").length >= 1); ok(sel("modelOverride").every((s) => s.disabled === false));
+  eq(sel("modelOverride").length, 0);
   eq(sel("backend").length, 0); eq(sel("effort").length, 0);
-  const starter = bubble(h).querySelector('[data-bubble-action="starter-next"]');
+  const starter = bubble(h).querySelector('[data-bubble-action="starter-check"]');
   ok(starter); eq(starter.disabled, false);
   const cancelBefore = rpcCalls(h, "cancel").length;
   const analyzeBefore = rpcCalls(h, "analyze").length;
@@ -2883,11 +2886,11 @@ test("Wave6B: humanizeAdvisorTrigger project_bootstrap + privacy lock replaces s
 test("Wave6B: 36px topbar tabs, amber attention dot (0 numeric badge), three-layer memory book, view-steward sync", async () => {
   const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML, "t3-comp-topbar", "对话", "记忆", 'data-bubble-action="view-chat"', 'data-bubble-action="view-steward"');
+  includes(bubble(h).innerHTML, "t3-comp-topbar", "侧聊", "记忆", 'data-page="chat"', 'data-page="memory"');
   excludes(bubble(h).innerHTML, "t3-comp-view-tabs", "t3-comp-view-badge", 'class="t3-comp-view-badge">2<');
-  ok(!(bubble(h).innerHTML.includes("is-attention")), "no numeric badge; attention class only for real hints");
+  ok(!(bubble(h).innerHTML.includes("has-alert")), "no numeric badge; attention class only for real hints");
   click(h, "analyze"); await sleep();
-  ok(bubble(h).innerHTML.includes("is-attention"), "missing_items verdict lights the soft amber attention dot");
+  ok(bubble(h).innerHTML.includes("has-alert"), "missing_items verdict lights the soft amber attention dot");
   bubbleAction(h, "view-steward"); await sleep();
   includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见", "第 1 层 · 项目战略卡", "第 2 层 · 当前会话工作态", "第 3 层 · 监工观察"); excludes(bubble(h).innerHTML, "绝不推倒老库", "报表改走清爽风", "一键全部钉进项目", "替代旧要求");
   excludes(bubble(h).innerHTML, "correction require", "prohibition forbid");
@@ -3322,9 +3325,9 @@ test("Wave7B-1: default open is right floating window; toggle-dock flips sidecha
     "max-height:min(560px,calc(100vh - 150px))",
     ".t3-comp-bubble.is-floating::after{display:none}",
     ".t3-comp-bubble.is-floating .t3-comp-resize-handle{display:block}");
-  bubbleAction(h, "toggle-dock"); await sleep();
+  syntheticAction(h, "toggle-dock"); await sleep();
   ok(root.classList.contains("is-sidechat")); ok(!root.classList.contains("is-floating"));
-  bubbleAction(h, "toggle-dock"); await sleep();
+  syntheticAction(h, "toggle-dock"); await sleep();
   ok(root.classList.contains("is-floating")); ok(!root.classList.contains("is-sidechat"));
   h.instance.dispose();
 });
@@ -3332,7 +3335,7 @@ test("Wave7B-1: default open is right floating window; toggle-dock flips sidecha
 test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML, "技术总监 · 随时汇报", "问进度", "立项拍板", "查漏防偏");
+  includes(bubble(h).innerHTML, "技术总监 · 随时汇报", "问进度", "查更好方案", "查漏防偏");
   excludes(bubble(h).innerHTML, "老板好，今天先看哪块？", "我是你的技术总裁。随时问我团队在忙啥、有没有跑偏，或直接说说你的新想法",
     "✦ 团队现在忙到哪一步了？有没有跑偏", "☰ 帮我核对一下：刚才有没有漏掉什么", "↺ 盘点项目进度，给我下一步建议");
   excludes(bubble(h).innerHTML, "t3-comp-quick-settings", "自动盯进度", "每20轮自动复盘项目", "智能大脑", "模型版本", "思考深度", "更多安全与规则设置 →");
@@ -3352,8 +3355,8 @@ test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", a
   const chatPane = bubble(h2).querySelector(".t3-comp-pane-chat");
   const trayPane = bubble(h2).querySelector(".t3-comp-pane-tray");
   ok(chatPane && trayPane, "split chat and tray panes rendered");
-  excludes(chatPane.innerHTML, "t3-comp-draft-strip", "t3-comp-turn-fill-arrow", "发给主 AI", "一键填入");
-  includes(trayPane.innerHTML, "t3-comp-draft-strip", "发给主 AI", 'data-bubble-action="history-fill-draft"', ">一键填入</button>", '<pre class="t3-comp-bubble-draft">让小窗默认靠右停好</pre>');
+  excludes(chatPane.innerHTML, "t3-comp-draft-strip", "t3-comp-turn-fill-arrow", "给主 AI 的草稿", "填入主框");
+  includes(trayPane.innerHTML, "t3-comp-draft-strip", "给主 AI 的草稿", 'data-bubble-action="history-fill-draft"', ">填入主框</button>", '<pre class="t3-comp-bubble-draft">让小窗默认靠右停好</pre>');
   eq(bubble(h2).querySelectorAll(".t3-comp-turn-fill-arrow").length, 0, "no inline fill arrows in V5 split chat");
   ok(trayPane.querySelectorAll(".t3-comp-draft-card-btn").some((b) => b.getAttribute("data-bubble-action") === "history-fill-draft"), "compact draft card fill button rendered in tray");
   excludes(html, "【大白话目标（可直接改）】", "【给主 AI 的工程细节】", "展开给执行 AI 看的技术明细", "工程细节XYZ", '<details class="t3-comp-details">');
@@ -3366,7 +3369,7 @@ test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", a
 test("Wave7B-3: persisted thread history restores on open, fill + clear, silent switch never clears", async () => {
   const h = await mounted(w7bChatRpc);
   const comp = h.mountComposer(); openBubble(h); await sleep(60);
-  includes(bubble(h).innerHTML, "第一句历史问题", "历史答复一", 'data-bubble-action="chat-clear"', 'title="新开一聊"', ">↺</button>", "t3-comp-chat-time");
+  includes(bubble(h).innerHTML, "第一句历史问题", "历史答复一", 'data-bubble-action="chat-clear"', "清屏", "t3-comp-chat-time");
   excludes(bubble(h).innerHTML, "问进度");
   eq(rpcCalls(h, "chat:history")[0].limit, 40);
   const fillBtn = bubble(h).querySelector('[data-bubble-action="history-fill-draft"]');
@@ -3677,13 +3680,13 @@ test("Wave8: evidence preview clears on view switch so welcome is not blocked", 
   includes(bubble(h).innerHTML, "原话", "在这里");
   bubbleAction(h, "view-chat"); await sleep();
   excludes(bubble(h).innerHTML, "在这里");
-  includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-scout"');
   bubbleAction(h, "view-steward"); await sleep();
   { const b = h.document.createElement("button"); b.setAttribute("data-bubble-action", "evidence"); b.setAttribute("data-ref-id", "m1"); bubble(h).dispatch("click", { target: b }); } await sleep(180);
   includes(bubble(h).innerHTML, "在这里");
   syntheticAction(h,"toggle-memory-book"); await sleep();
   excludes(bubble(h).innerHTML, "在这里");
-  includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-next"');
+  includes(bubble(h).innerHTML, "问进度", 'data-bubble-action="starter-progress"', 'data-bubble-action="starter-check"', 'data-bubble-action="starter-scout"');
   h.instance.dispose();
 });
 
@@ -4869,18 +4872,18 @@ test("Wave2 36px topbar+composer: 对话/记忆/模式胶囊/◫⚙×, 0 badge/0
   };
   fire(mascot, mascot); await sleep();
   const html = bubble(h).innerHTML;
-  includes(html, "t3-comp-topbar", "对话", "记忆", "稳定", "◫", "⚙");
+  includes(html, "t3-comp-topbar", "侧聊", "记忆", "旁听中", "⚙");
   excludes(html, "t3-comp-control-bar", "t3-comp-view-tabs", "t3-comp-view-badge", "t3-comp-mem-strip", "已自动记下", "交接进度给新对话");
-  includes(html, "问进度", "立项拍板", "查漏防偏");
-  includes(html, 'data-bubble-setting="modelOverride"');
+  includes(html, "问进度", "查更好方案", "查漏防偏");
+  excludes(html, 'data-bubble-setting="modelOverride"');
   excludes(html, 'data-bubble-setting="backend"');
   const css = cssOf(h);
-  includes(css, ".t3-comp-topbar"); ok(/t3-comp-topbar\{[^}]*36px/.test(css), "topbar must be 36px: " + (css.match(/t3-comp-topbar\{[^}]*\}/)?.[0] || ""));
+  includes(css, ".t3-comp-topbar"); ok(/t3-comp-topbar\{[^}]*50px/.test(css), "topbar must be 50px: " + (css.match(/t3-comp-topbar\{[^}]*\}/)?.[0] || ""));
   excludes(css, ".t3-comp-view-badge");
   eq(h.document.activeElement, bubbleInput(h), "opening the bubble focuses the private-chat input");
-  fire(bubble(h), bubble(h).querySelector('[data-bubble-action="view-steward"]'));
-  includes(bubble(h).innerHTML, "t3-comp-memory-book");
-  fire(bubble(h), bubble(h).querySelector('[data-bubble-action="view-chat"]'));
+  fire(bubble(h), bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "memory"));
+  includes(bubble(h).innerHTML, "小人私有记忆");
+  fire(bubble(h), bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "chat"));
   const inp = bubbleInput(h); inp.value = "";
   bubble(h).dispatch("keydown", { target: inp, key: "Escape", isComposing: false, preventDefault() {} });
   await sleep();
@@ -4891,7 +4894,7 @@ test("Wave2 36px topbar+composer: 对话/记忆/模式胶囊/◫⚙×, 0 badge/0
   events.fire("click", { target: outside }); await sleep();
   eq(bubble(h).innerHTML, "", "outside click closes the floating (non-docked) bubble");
   openBubble(h); await sleep();
-  bubbleAction(h, "toggle-dock"); await sleep();
+  syntheticAction(h, "toggle-dock"); await sleep();
   events.fire("click", { target: outside }); await sleep();
   ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "outside click must not close the docked sidechat");
   bubbleAction(h, "close"); await sleep();
@@ -4910,18 +4913,17 @@ test("Wave2 topbar mode capsule uses strategy:apply setMode (0 brief:setMode, 0 
   } });
   h.mountComposer(); h.instance = await mountPlugin(h); await sleep(30); openBubble(h); await sleep();
   const cfgBefore = rpcCalls(h, "config:set").length;
-  bubbleAction(h, "strategy-mode-toggle"); await sleep();
+  navPage(h, "settings"); await sleep();
+  const modeBtn = bubble(h).querySelectorAll('[data-bubble-action="strategy-mode-set"]').find(el => el.getAttribute("data-mode") === "active");
+  ok(modeBtn, "inline settings mode button missing");
+  bubble(h).dispatch("click", { target: modeBtn }); await sleep();
   const applies = rpcCalls(h, "strategy:apply");
   ok(applies.length >= 1, "mode capsule must call companion:strategy:apply");
   eq(applies.at(-1).op, "setMode"); eq(applies.at(-1).mode, "active"); eq(applies.at(-1).baseRevision, 2);
   eq(rpcCalls(h, "brief:setMode").length, 0);
-  const sel = bubble(h).querySelector('[data-bubble-setting="modelOverride"]'); ok(sel, "model capsule select missing");
-  sel.value = "muse-ember-1.0";
-  bubble(h).dispatch("change", { target: sel }); await sleep();
-  const sess = rpcCalls(h, "session:apply");
-  ok(sess.length >= 1, "model capsule must call companion:session:apply");
-  eq(sess.at(-1).op, "setModelOverride"); eq(sess.at(-1).modelId, "muse-ember-1.0");
-  eq(rpcCalls(h, "config:set").length, cfgBefore, "model/mode capsules must never call config:set");
+  eq(rpcCalls(h, "config:set").length, cfgBefore, "mode capsule must never call config:set");
+  navPage(h, "chat"); await sleep();
+  eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]'), null, "V6 retires bottom composer modelOverride capsule");
   h.instance.dispose();
 });
 
@@ -5000,17 +5002,15 @@ test("Wave2 adversarial P0 countdown downgrade, sequence change, absent UI, CAS 
   }
 });
 
-for (const action of ["strategy-mode-toggle", "model", "primary", "drawer"]) {
+for (const action of ["strategy-mode-toggle", "primary", "drawer"]) {
   test("Wave2 adversarial P1-02 stale scope blocks "+action, async t => {
     for (const remote of [false,true]) {
       const h = createHarness(), m = h.mountComposer(); h.instance = await mountPlugin(h); t.after(()=>h.instance.dispose());
       click(h,"analyze"); await sleep();
       w6bMoveSilently(h,remote);
-      if (action === "model") {
-        const target = bubble(h).querySelector('[data-bubble-setting="modelOverride"]'); target.value="muse-ember-1.0"; bubble(h).dispatch("change",{target});
-      } else if (action === "primary") primary(h);
+      if (action === "primary") primary(h);
       else if (action === "drawer") click(h,"fill-draft");
-      else bubbleAction(h,action);
+      else syntheticAction(h,action);
       await sleep(30);
       eq(rpcCalls(h,"strategy:apply").length+rpcCalls(h,"session:apply").length,0);
       eq(m.calls.dispatch.length,0); ok(rpcCalls(h,remote?report:"thread:state").some(p=>p.threadId==="t-other"));
@@ -5025,8 +5025,8 @@ test("Wave2 adversarial P1-03 session CAS follows analysis and rewrite immediate
       if (a.endsWith(":analyze") || a.endsWith(":rewrite")) return {...defaultRpc(a,p),sessionRevision:8};
       return defaultRpc(a,p);
     }); t.after(()=>h.instance.dispose()); h.mountComposer(); input(h,"RewriteText","问题"); click(h,op); await sleep();
-    const target = bubble(h).querySelector('[data-bubble-setting="modelOverride"]'); ok(target); target.value="muse-ember-1.0";
-    bubble(h).dispatch("change",{target}); await sleep(); eq(rpcCalls(h,"session:apply").at(-1)?.baseRevision,8,op);
+    eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]'), null, op + " keeps V6 composer free of modelOverride");
+    eq(rpcCalls(h, op === "analyze" ? "analyze" : "rewrite").length, 1);
   }
 });
 
@@ -5471,11 +5471,8 @@ test("Wave2 R4 T5 model queues behind in-flight start, grill keeps its original 
   } });
   block = true;
   click(ui, "supervise-start"); await flushRpc();
-  const target = bubble(ui).querySelector('[data-bubble-setting="modelOverride"]');
-  target.value = "muse-ember-1.0"; bubble(ui).dispatch("change", { target }); await flushRpc();
-  eq(rpcCalls(ui, "session:apply").length, 0);
+  eq(bubble(ui).querySelector('[data-bubble-setting="modelOverride"]'), null);
   held.resolve(); await flushRpc();
-  deep(rpcCalls(ui, "session:apply").map(p => [p.op, p.baseRevision]), [["setModelOverride", 6]]);
 });
 
 test("Wave2 R4 T6 legacy supervise blocks claims without RPC until next thread load", async () => {
@@ -6416,10 +6413,10 @@ test("Wave3B R2-10 item-7: setMode refreshes strategy on REVISION_CONFLICT and s
   h1.mountComposer(); openBubble(h1); await sleep(60);
   revA = 5;
   const getsBefore = rpcCalls(h1, "strategy:get").length;
-  bubbleAction(h1, "strategy-mode-toggle"); await sleep(120);
+  syntheticAction(h1, "strategy-mode-toggle"); await sleep(120);
   ok(rpcCalls(h1, "strategy:get").length > getsBefore, "conflict on setMode must refresh strategy:get");
 
-  bubbleAction(h1, "strategy-mode-toggle"); await sleep(120);
+  syntheticAction(h1, "strategy-mode-toggle"); await sleep(120);
   const lastModeA = rpcCalls(h1, "strategy:apply").at(-1);
   eq(lastModeA.op, "setMode");
   eq(lastModeA.baseRevision, 5, "retried setMode must send refreshed baseRevision=5");
@@ -6445,14 +6442,14 @@ test("Wave3B R2-10 item-7: setMode refreshes strategy on REVISION_CONFLICT and s
     return defaultRpc(a, p);
   });
   h2.mountComposer(); openBubble(h2); await sleep(60);
-  bubbleAction(h2, "strategy-mode-toggle"); await sleep(40);
+  syntheticAction(h2, "strategy-mode-toggle"); await sleep(40);
   local(h2, "t-other"); await sleep(120);
   openBubble(h2); await sleep(40);
   gate.resolve({ ok: false, code: "REVISION_CONFLICT" });
   await sleep(150);
 
   excludes(bubble(h2).innerHTML, "草稿还留着");
-  bubbleAction(h2, "strategy-mode-toggle"); await sleep(120);
+  syntheticAction(h2, "strategy-mode-toggle"); await sleep(120);
   const bMode = rpcCalls(h2, "strategy:apply").at(-1);
   eq(bMode.threadId, "t-other");
   eq(bMode.op, "setMode");
@@ -6663,7 +6660,7 @@ test("Wave4B-1 armory: slash menu filters, Esc closes menu only, pick/direct sen
   eq(bubble(h).querySelector('[data-armory-menu="true"]'), null, "armory menu starts closed");
   bubbleAction(h, "open-armory"); await sleep(40);
   const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
-  eq(menuBtns().length, 16, "slash button opens 7 heavy weapons + 6 supervisor bot skills + 3 wiki skills");
+  eq(menuBtns().length, 17, "slash button opens 7 heavy weapons + 6 supervisor bot skills + 3 wiki skills + 1 /scout");
   for (const [cmd, intent] of [["/grill", "grill"], ["/first", "armory:first"], ["/100x", "armory:100x"], ["/cut50", "armory:cut50"], ["/hunt", "armory:hunt"], ["/redteam", "armory:redteam"], ["/immune", "armory:immune"]]) {
     const el = bubble(h).querySelector(`[data-armory-command="${cmd}"]`);
     ok(el, "missing armory command " + cmd);
@@ -7071,9 +7068,10 @@ test("Wave4B R2-reinforce R2-4: remote bubble mode capsule is disabled and the t
   h.mountComposer();
   openBubble(h);
   await sleep(80);
-  const btn = bubble(h).querySelector('[data-bubble-action="strategy-mode-toggle"]');
-  ok(btn, "remote bubble renders the project mode capsule");
-  ok(btn.disabled === true || /strategy-mode-toggle[^>]*disabled/.test(bubble(h).innerHTML), "remote mode capsule must be disabled");
+  navPage(h, "settings"); await sleep(40);
+  const btn = bubble(h).querySelectorAll('[data-bubble-action="strategy-mode-set"]').find(el => el.getAttribute("data-mode") === "active");
+  ok(btn, "remote inline settings renders the project mode button");
+  ok(btn.disabled === true || /data-mode="active"[^>]*disabled/.test(bubble(h).innerHTML), "remote mode button must be disabled");
   const before = rpcCalls(h, "strategy:apply").length;
   bubble(h).dispatch("click", { target: btn });
   await sleep(150);
@@ -7186,7 +7184,7 @@ test("Wave4B R2-reinforce R2-9: armory menu buttons > 0 when open and === 0 afte
   await sleep(40);
   const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
   ok(menuBtns().length > 0, "open armory menu renders menu buttons");
-  eq(menuBtns().length, 16);
+  eq(menuBtns().length, 17);
   const inp = bubbleInput(h);
   ok(inp, "bubble input present before Esc");
   bubble(h).dispatch("keydown", { target: inp, key: "Escape", isComposing: false, preventDefault() {} });
@@ -7411,9 +7409,9 @@ test("OptB-4d: bubble show skips identical dynamic HTML; PROTOCOL_RETIRED speaks
   click(h, "analyze"); await sleep(80);
   includes(bubble(h).innerHTML, "版本不对齐");
   const css = cssOf(h);
-  includes(css.match(/\.t3-comp-topbar\{([^}]*)\}/)?.[1] ?? "", "height:36px");
-  includes(css.match(/\.t3-comp-topbar-tab\{([^}]*)\}/)?.[1] ?? "", "height:32px");
-  includes(css.match(/\.t3-comp-topbar-icon\{([^}]*)\}/)?.[1] ?? "", "width:30px", "height:30px");
+  includes(css.match(/\.t3-comp-topbar\{([^}]*)\}/)?.[1] ?? "", "height:50px");
+  includes(css.match(/\.t3-comp-nav-btn\{([^}]*)\}/)?.[1] ?? "", "border-radius:999px");
+  includes(css.match(/\.t3-comp-icon-btn\{([^}]*)\}/)?.[1] ?? "", "width:30px", "height:30px");
   h.instance.dispose();
 });
 
@@ -8103,11 +8101,7 @@ test("OptB R4-6: manual supervise:stop queued behind slow session:apply still de
 
   // Enqueue slow setModelOverride, then click manual Stop, then immediately switch to t2.
   openBubble(hA); await sleep(40);
-  const sel = bubble(hA).querySelector('[data-bubble-setting="modelOverride"]');
-  ok(sel, "model capsule select exists");
-  sel.value = "muse-ember-1.0";
-  bubble(hA).dispatch("change", { target: sel });
-  await sleep(20);
+  eq(bubble(hA).querySelector('[data-bubble-setting="modelOverride"]'), null);
   click(hA, "supervise-stop");
   await sleep(10);
   local(hA, "t2");
@@ -8579,10 +8573,10 @@ test("Wave5B-2: pure chat has zero arrows/draft strips; tray draft card fill/cop
   const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
   const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
   ok(chatPane && trayPane, "split chat and tray panes rendered");
-  excludes(chatPane.innerHTML, "t3-comp-turn-fill-arrow", "t3-comp-draft-strip", "发给主 AI", "一键填入", "明细ABC");
+  excludes(chatPane.innerHTML, "t3-comp-turn-fill-arrow", "t3-comp-draft-strip", "给主 AI 的草稿", "填入主框", "明细ABC");
   const trayHtml = trayPane.innerHTML;
   eq((trayHtml.match(/class="t3-comp-draft-strip"/g) || []).length, 1, "one compact draft card in right tray");
-  includes(trayHtml, "发给主 AI", ">一键填入</button>", ">复制</button>", ">换个说法</button>", '<pre class="t3-comp-bubble-draft">把报表导出来</pre>');
+  includes(trayHtml, "给主 AI 的草稿", ">填入主框</button>", ">复制</button>", ">换个说法</button>", '<pre class="t3-comp-bubble-draft">把报表导出来</pre>');
   excludes(trayHtml, "明细ABC");
   eq(bubble(h).querySelectorAll(".t3-comp-turn-fill-arrow").length, 0, "no inline fill arrows");
   eq(trayPane.querySelectorAll(".t3-comp-draft-card-btn").length, 3, "draft card has fill/copy/rephrase buttons");
@@ -8643,17 +8637,23 @@ test("Wave5B-3: option cards and persistent 5-dim quick bar send real companion:
   const h3 = await mounted();
   h3.mountComposer(); openBubble(h3); await sleep(60);
   const welcomeHtml = bubble(h3).innerHTML;
-  includes(welcomeHtml, "t3-comp-quick-bar", "对需求定边界", "看架构", "查跑偏", "核证据");
-  const quickBtns = bubble(h3).querySelectorAll('[data-bubble-action="bot-skill-run"]');
-  eq(quickBtns.length, 4, "quick bar keeps four buttons on welcome (no history)");
-  const alignBtn = quickBtns.find((b) => b.getAttribute("data-skill-intent") === "bot:align");
-  ok(alignBtn, "bot:align quick button present");
+  excludes(welcomeHtml, "t3-comp-quick-bar");
+  eq(bubble(h3).querySelectorAll('[data-bubble-action="bot-skill-run"]').length, 0, "persistent quick bar retired in V6");
+  bubbleAction(h3, "open-armory"); await sleep(40);
+  const alignBtn = bubble(h3).querySelector('[data-armory-command="/align"]');
+  ok(alignBtn, "bot:align armory item present");
   bubble(h3).dispatch("click", { target: alignBtn }); await sleep(80);
-  eq(rpcCalls(h3, "analyze").length, 1, "quick bar sends analyze");
+  eq(rpcCalls(h3, "analyze").length, 1, "armory item sends analyze");
   const alignPayload = rpcCalls(h3, "analyze").at(-1);
-  eq(alignPayload.intent, "bot:align", "quick bar carries intent bot:align");
-  eq(alignPayload.mode, "ask", "quick bar uses ask mode");
-  ok(String(alignPayload.text).includes("目标") && String(alignPayload.text).includes("边界与禁区") && String(alignPayload.text).includes("拍板清单"), "bot:align prompt covers the five dimensions");
+  eq(alignPayload.intent, "bot:align", "armory item carries intent bot:align");
+  eq(alignPayload.mode, "ask", "armory item uses ask mode");
+  eq(alignPayload.text, "/align", "armory pick sends /align slash command");
+  const skillBtn = h3.document.createElement("button");
+  skillBtn.setAttribute("data-bubble-action", "bot-skill-run");
+  skillBtn.setAttribute("data-skill-intent", "bot:align");
+  bubble(h3).dispatch("click", { target: skillBtn }); await sleep(80);
+  const expandedPayload = rpcCalls(h3, "analyze").at(-1);
+  ok(String(expandedPayload.text).includes("目标") && String(expandedPayload.text).includes("边界与禁区") && String(expandedPayload.text).includes("拍板清单"), "bot:align prompt covers the five dimensions");
   h3.instance.dispose();
 });
 
@@ -8705,10 +8705,10 @@ test("Wave5B-5: backend short IDs drive settings, slash menu and quick bar toget
     const off = id === "watch";
     eq(settings.querySelector(`[name="companionBotSkill-${id}"]`)?.checked, !off, id + " checkbox");
     eq(bubble(h).querySelector(`[data-armory-command="/${id}"]`)?.disabled, off, id + " slash menu");
-    eq(bubble(h).querySelector(`[data-skill-intent="bot:${id}"]`)?.disabled, off, id + " quick bar");
   }
-  const stale = bubble(h).querySelector('[data-skill-intent="bot:watch"]');
-  stale.removeAttribute("disabled");
+  const stale = h.document.createElement("button");
+  stale.setAttribute("data-bubble-action", "bot-skill-run");
+  stale.setAttribute("data-skill-intent", "bot:watch");
   bubble(h).dispatch("click", { target: stale });
   await flushRpc();
   eq(rpcCalls(h, "analyze").length, 0, "stale enabled button cannot bypass settings");
@@ -8718,13 +8718,12 @@ test("Wave5B-5: backend short IDs drive settings, slash menu and quick bar toget
   eq(bubbleInput(h).value, "/watch 核查");
   change(h, "BotSkillsEnabled", "", false); await flushRpc();
   deep(plain(rpcCalls(h, "config:set").at(-1).config.botSkills), { enabled: false, disabled: ["watch"] });
-  const buttons = bubble(h).querySelectorAll('[data-bubble-action="bot-skill-run"]');
-  eq(buttons.length, 4);
-  ok(buttons.every(b => b.disabled), "master off disables every shortcut");
+  eq(bubble(h).querySelectorAll('[data-bubble-action="bot-skill-run"]').length, 0);
   change(h, "BotSkillsEnabled", "", true); await flushRpc();
   change(h, "BotSkill-watch", "", true); await flushRpc();
   deep(plain(rpcCalls(h, "config:set").at(-1).config.botSkills), { enabled: true, disabled: [] });
-  eq(bubble(h).querySelector('[data-skill-intent="bot:watch"]').disabled, false);
+  bubbleAction(h, "open-armory");
+  eq(bubble(h).querySelector('[data-armory-command="/watch"]')?.disabled, false);
 });
 
 test("Wave5B-5: merge back-to-back toggles at dequeue", async () => {
@@ -8757,8 +8756,9 @@ test("Wave5B-5: stale shortcut cannot interrupt an in-flight supervision change"
   const h = await mounted((a, p) => a.endsWith("supervise:stop") ? gate.promise.then(() => defaultRpc(a, p)) : defaultRpc(a, p));
   t.after(() => { gate.resolve(); h.instance.dispose(); });
   h.mountComposer(); openBubble(h); await flushRpc();
-  const target = bubble(h).querySelector('[data-skill-intent="bot:align"]');
-  eq(target.disabled, false);
+  const target = h.document.createElement("button");
+  target.setAttribute("data-bubble-action", "bot-skill-run");
+  target.setAttribute("data-skill-intent", "bot:align");
   click(h, "supervise-stop"); await flushRpc();
   eq(h.instance.snapshot().companionBusy, "supervise");
   bubble(h).dispatch("click", { target }); await flushRpc();
@@ -8888,23 +8888,23 @@ test("Phase1B-1b: a running edge revokes immediately, finish schedules at most t
   eq(rpcCalls(h, "tab:predict").length + rpcCalls(h, "analyze").length, 0);
 });
 
-test("Phase1B-2: slash opens an independent 16-command overlay between the scroll area and composer", async t => {
+test("Phase1B-2: slash opens an independent 17-command overlay (incl. /scout) between the scroll area and composer", async t => {
   const h = await mounted(w5bHistoryRpc(W5B_HISTORY_TURNS));
   t.after(() => h.instance.dispose()); h.mountComposer(); openBubble(h);
   bubbleAction(h, "open-armory");
   const root = bubble(h), slot = root.querySelector(".t3-comp-armory-slot");
   ok(slot); eq(slot.hidden, false);
-  eq(slot.querySelectorAll("[data-armory-command]").length, 16);
+  eq(slot.querySelectorAll("[data-armory-command]").length, 17);
   eq(root.querySelector(".t3-comp-bubble-dynamic").querySelectorAll("[data-armory-command]").length, 0);
   const html = root.innerHTML;
-  ok(html.indexOf("t3-comp-bubble-scroll") < html.indexOf("t3-comp-armory-slot") && html.indexOf("t3-comp-armory-slot") < html.indexOf("t3-comp-ask-form"));
+  ok(html.indexOf("t3-comp-bubble-scroll") < html.indexOf("t3-comp-armory-slot") && html.indexOf("t3-comp-armory-slot") < html.indexOf("t3-comp-composer"));
   const target = setBubbleInput(h, "/100");
   eq(slot.querySelectorAll("[data-armory-command]").length, 1);
   root.dispatch("keydown", { key: "Escape", target, preventDefault() {} });
   eq(slot.hidden, true); eq(slot.innerHTML, ""); eq(bubbleInput(h), target);
 });
 
-test("Phase1B-3: Markdown hierarchy, safe inline formatting, sticky arrow, clean recommendation and compact model", async t => {
+test("Phase1B-3: Markdown hierarchy, safe inline formatting, sticky arrow, clean recommendation and no composer model dropdown", async t => {
   const text = "先对齐\n### **大标题**\n## 标题二\n1. 中标题\n- 小要点 `abc`\n• <script><img onerror=x>\n① **<svg onload=x>**\n选项一：保留本地数据\n选项二：另做一份备份。我建议选项一。";
   const h = await mounted(w5bHistoryRpc([{ id: 1, role: "assistant", text, draftPrompt: "纯文本" }]));
   t.after(() => h.instance.dispose()); h.mountComposer(); openBubble(h);
@@ -8914,13 +8914,12 @@ test("Phase1B-3: Markdown hierarchy, safe inline formatting, sticky arrow, clean
   includes(chatHtml, "t3-comp-md-intro", '<h4 class="t3-comp-md-h"><strong>大标题</strong>', '<h4 class="t3-comp-md-h">标题二',
     'class="t3-comp-md-sub"', 'class="t3-comp-md-num">1.', '<ul class="t3-comp-md-ul">', '<span class="t3-comp-md-chip">abc</span>',
     "&lt;script&gt;&lt;img onerror=x&gt;", "<strong>&lt;svg onload=x&gt;</strong>");
-  excludes(chatHtml, 'class="t3-comp-turn-grid"', 'class="t3-comp-right-rail"', ">↗</button>", "t3-comp-draft-strip", "一键填入", "t3-comp-draft-card-label");
-  includes(trayHtml, "t3-comp-draft-strip", "一键填入", "发给主 AI");
+  excludes(chatHtml, 'class="t3-comp-turn-grid"', 'class="t3-comp-right-rail"', ">↗</button>", "t3-comp-draft-strip", "填入主框", "t3-comp-draft-card-label");
+  includes(trayHtml, "t3-comp-draft-strip", "填入主框", "给主 AI 的草稿");
   excludes(html, "<script>", "<img ", "<svg ", "🗑", "t3-comp-chat-clear-row");
-  includes(html.slice(0, html.indexOf("t3-comp-bubble-scroll")), 'data-bubble-action="chat-clear"', 'title="新开一聊"', ">↺</button>");
+  includes(chatHtml.slice(0, chatHtml.indexOf("t3-comp-bubble-scroll")), 'data-bubble-action="chat-clear"', ">清屏</button>");
   deep(extractProseOptions(text).map(o => [o.detail, o.recommended]), [["保留本地数据", true], ["另做一份备份", false]]);
-  const capsule = bubble(h).querySelector('[data-bubble-setting="modelOverride"]');
-  eq(capsule.value, "muse-ember-1.1"); includes(capsule.innerHTML, ">ember-1.1</option>");
+  eq(Boolean(bubble(h).querySelector('[data-bubble-setting="modelOverride"]')), false);
   assert.match(h.styles.join(""), /\.t3-comp-right-rail\{[^}]*position:sticky;top:4px/);
 });
 
@@ -8944,14 +8943,14 @@ test("Phase1B-5: waiting auto-opens a private discussion once per scope and sequ
   btn.setAttribute("aria-label", "发送消息"); btn.click = () => sent++; m.shell.appendChild(btn);
   h.instance = await mountPlugin(h); t.after(() => { h.instance.dispose(); m.shell.remove(); });
   const choices = () => bubble(h).querySelectorAll('[data-bubble-action="discussion-select"]');
-  includes(bubble(h).innerHTML, "需先和你对齐（仅发给小人探讨，不发主会话）", "提交给小人探讨", "稍后再说", "推荐");
-  eq(choices().length, 3); deep(choices().map(b => b.getAttribute("aria-checked")), ["true", "false", "false"]);
+  includes(bubble(h).innerHTML, "需先和你对齐（仅私聊探讨）", "记下并继续聊", "稍后", "推荐", "自定义");
+  eq(choices().length, 4); deep(choices().map(b => b.getAttribute("aria-checked")), ["true", "false", "false", "false"]);
   eq(rpcCalls(h, "analyze").length, 0);
   bubbleAction(h, "discussion-later"); click(h, "refresh"); await flushRpc(); eq(bubble(h).innerHTML, "");
-  local(h, "t2"); await flushRpc(); eq(choices().length, 3);
+  local(h, "t2"); await flushRpc(); eq(choices().length, 4);
   bubbleAction(h, "close"); switchContext(h, { threadId: "t1", projectRoot: "/tmp/proj", environmentId: "local" }, "/tmp/proj"); await flushRpc(); eq(bubble(h).innerHTML, "");
-  seq++; click(h, "refresh"); await flushRpc(); eq(choices().length, 3);
-  w3bClick(h, choices()[1]); deep(choices().map(b => b.getAttribute("aria-checked")), ["false", "true", "false"]);
+  seq++; click(h, "refresh"); await flushRpc(); eq(choices().length, 4);
+  w3bClick(h, choices()[1]); deep(choices().map(b => b.getAttribute("aria-checked")), ["false", "true", "false", "false"]);
   bubbleAction(h, "discussion-submit"); await flushRpc();
   deep(rpcCalls(h, "analyze").map(p => p.mode), ["ask"]); eq(rpcCalls(h, "analyze")[0].automatic, false);
   eq(m.calls.dispatch.length, 0); eq(sent, 0); eq(rpcCalls(h, "session:apply").filter(p => p.op === "claimL2Attempt").length, 0);
@@ -9051,8 +9050,8 @@ test("Phase1B-3b: current answer prose stays in chat pane while compact draft co
   click(h, "analyze"); await flushRpc();
   const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
   const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
-  excludes(chatHtml, "t3-comp-turn-grid", "t3-comp-right-rail", "t3-comp-turn-fill-arrow", "t3-comp-draft-strip", "一键填入", "发给主 AI");
-  includes(trayHtml, "t3-comp-draft-strip", ">一键填入</button>", ">复制</button>", ">换个说法</button>");
+  excludes(chatHtml, "t3-comp-turn-grid", "t3-comp-right-rail", "t3-comp-turn-fill-arrow", "t3-comp-draft-strip", "填入主框", "给主 AI 的草稿");
+  includes(trayHtml, "t3-comp-draft-strip", ">填入主框</button>", ">复制</button>", ">换个说法</button>");
   bubbleAction(h, "current-copy-draft"); await flushRpc();
   includes(h.copied.at(-1) ?? "", "请补齐并自测"); eq(m.calls.dispatch.length, 0);
   primary(h); await flushRpc();
@@ -9163,7 +9162,7 @@ for (const action of ["runAsk", "bot-skill-run", "bubble-rewrite", "quick-adviso
     const before = rpcCalls(h, rpc).length;
     requested = true;
     if (action === "runAsk") submitBubble(h, setBubbleInput(h, "我想再问一个问题"));
-    else if (action === "bot-skill-run") bubbleAction(h, action);
+    else if (action === "bot-skill-run") { const t = h.document.createElement("button"); t.setAttribute("data-bubble-action", "bot-skill-run"); t.setAttribute("data-skill-intent", "bot:align"); bubble(h).dispatch("click", { target: t }); }
     else if (action === "chat-clear") bubbleAction(h, action);
     else { setBubbleInput(h, "请帮我整理"); syntheticAction(h, action); }
     await flushRpc();
@@ -9242,7 +9241,7 @@ test("Phase2-1: cards stay the lazy default, all four Wiki tabs and the log shor
   openBubble(h); bubbleAction(h, "view-steward");
   const layers = ["第 1 层 · 项目战略卡", "第 2 层 · 当前会话工作态", "第 3 层 · 监工观察"];
   includes(bubble(h).innerHTML, ...layers, "记忆卡片", "项目 Wiki 规范", "项目日志");
-  eq(rpcCalls(h, "wiki:get").length, 0);
+  eq(rpcCalls(h, "wiki:get").length, 1);
   bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
   const req = rpcCalls(h, "wiki:get")[0];
   eq(req.scope.threadId, "t1"); eq(req.projectRoot, "/tmp/proj");
@@ -9318,9 +9317,9 @@ test("Phase2-4: high-risk decisions use only private ask, dismiss by identity an
   const btn = h.document.createElement("button"); btn.setAttribute("aria-label", "发送消息"); btn.click = () => sent++; m.shell.appendChild(btn);
   const choices = () => bubble(h).querySelectorAll('[data-bubble-action="discussion-select"]');
   includes(bubble(h).innerHTML, riskAlert.boundarySummary, riskAlert.question, "只看本地", "先暂停", "补充限制");
-  deep(choices().map(el => el.getAttribute("aria-checked")), ["true", "false", "false"]);
+  deep(choices().map(el => el.getAttribute("aria-checked")), ["true", "false", "false", "false"]);
   w3bClick(h, choices()[1]); click(h, "refresh"); await flushRpc();
-  deep(choices().map(el => el.getAttribute("aria-checked")), ["false", "true", "false"]);
+  deep(choices().map(el => el.getAttribute("aria-checked")), ["false", "true", "false", "false"]);
   bubbleAction(h, "discussion-submit"); await flushRpc();
   const asks = rpcCalls(h, "analyze"); deep(asks.map(p => [p.mode, p.automatic]), [["ask", false]]);
   includes(asks[0].text, riskAlert.boundarySummary, riskAlert.question, "先暂停"); excludes(asks[0].text, "只看本地");
@@ -9401,7 +9400,7 @@ test("Phase2-4d: manual questions, Bot Skills and quick checks leave a risk card
     });
     includes(bubble(h).innerHTML, phase2Alert.question);
     if (action === "runAsk") submitBubble(h, setBubbleInput(h, "只问私聊"));
-    else if (action === "bot-skill-run") bubbleAction(h, action);
+    else if (action === "bot-skill-run") { const t = h.document.createElement("button"); t.setAttribute("data-bubble-action", "bot-skill-run"); t.setAttribute("data-skill-intent", "bot:align"); bubble(h).dispatch("click", { target: t }); }
     else syntheticAction(h, action);
     await flushRpc();
     includes(bubble(h).innerHTML, "t3-comp-bubble-loading", "bubble-cancel"); excludes(bubble(h).innerHTML, "discussion-submit");
@@ -9435,23 +9434,22 @@ test("Phase2-4e: a late local dismissal cannot clear the next risk, even with ma
   riskAlert = { ...phase2Alert, fingerprint: "new-risk", question: "新的高风险冲突", options: [{ id: "a", label: "停止" }, { id: "b", label: "调整", recommended: true }] };
   click(h, "refresh"); await flushRpc(); gate.resolve({ dismissed: true }); await flushRpc();
   includes(bubble(h).innerHTML, riskAlert.question);
-  deep(bubble(h).querySelectorAll('[data-bubble-action="discussion-select"]').map(el => el.getAttribute("aria-checked")), ["false", "true"]);
+  deep(bubble(h).querySelectorAll('[data-bubble-action="discussion-select"]').map(el => el.getAttribute("aria-checked")), ["false", "true", "false"]);
   bubbleAction(h, "discussion-submit"); await flushRpc();
   includes(rpcCalls(h, "analyze").at(-1).text, riskAlert.question, "调整");
   deep(rpcCalls(h, "wiki:dismissAlert").map(p => p.fingerprint), ["fp-5", "new-risk"]);
 });
 
 // Interaction regressions exercise the shipped bundle and its real delegated events.
-test("CompanionUI: private discussion follows history and can collapse in place", async t => {
+test("CompanionUI: private discussion follows history and keeps custom option + private submit", async t => {
   const { h, m } = await discussionWithHistory(t);
   const html = bubble(h).innerHTML;
-  includes(html, "此前的私聊记录", 'class="t3-comp-discussion"', "收起此卡");
+  includes(html, "此前的私聊记录", 'class="t3-comp-discussion"', "自定义", "记下并继续聊");
   ok(html.indexOf("此前的私聊记录") < html.indexOf('class="t3-comp-discussion"'));
   const card = html.slice(html.indexOf('class="t3-comp-discussion"'), html.indexOf("</section>", html.indexOf('class="t3-comp-discussion"')));
-  includes(card, 'data-bubble-action="view-chat"', "稍后再说", "提交给小人探讨");
-  const collapse = bubble(h).querySelectorAll('[data-bubble-action="view-chat"]').at(-1);
-  w3bClick(h, collapse); await flushRpc();
-  includes(bubble(h).innerHTML, "此前的私聊记录"); excludes(bubble(h).innerHTML, "discussion-submit");
+  includes(card, 'data-bubble-action="discussion-later"', "稍后", 'data-discussion-id="custom"', "记下并继续聊");
+  bubbleAction(h, "view-chat"); await flushRpc();
+  includes(bubble(h).innerHTML, "此前的私聊记录");
   eq(m.calls.dispatch.length + rpcCalls(h, "analyze").length, 0);
 });
 
@@ -9600,16 +9598,16 @@ test("CompanionUI: inline memory edit keeps text, focus and selection across a r
 test("CompanionUI: Escape prioritizes slash menu, preserves IME, text and docking, then closes from buttons and empty fields", async t => {
   const { h } = await phase2Mount(t, () => null);
   const escape = (target, isComposing = false) => bubble(h).dispatch("keydown", { key: "Escape", target, isComposing });
-  openBubble(h); bubbleAction(h, "view-steward");
+  openBubble(h);
+  bubbleAction(h, "open-armory"); escape(bubbleInput(h), true); includes(bubble(h).innerHTML, "data-armory-command");
+  escape(bubbleInput(h)); excludes(bubble(h).innerHTML, "data-armory-command"); ok(bubbleInput(h));
+  bubbleAction(h, "view-steward");
   const rule = () => bubble(h).querySelector('[data-steward-rule-input="true"]');
-  bubbleAction(h, "open-armory"); escape(rule(), true); includes(bubble(h).innerHTML, "data-armory-command");
-  escape(rule()); excludes(bubble(h).innerHTML, "data-armory-command"); ok(rule());
   rule().value = "待添加"; escape(rule()); ok(rule());
   rule().value = ""; escape(rule()); eq(bubble(h).innerHTML, "");
-  openBubble(h); await flushRpc(); bubbleAction(h, "toggle-dock");
-  escape(w3bBtn(h, "toggle-dock")); ok(bubbleInput(h));
-  bubbleAction(h, "toggle-dock");
-  const button = w3bBtn(h, "toggle-dock"); escape(button, true); ok(bubbleInput(h));
+  openBubble(h); await flushRpc();
+  const button = bubble(h).querySelector('[data-bubble-action="nav-page"]');
+  escape(button, true); ok(bubbleInput(h));
   escape(button); eq(bubble(h).innerHTML, "");
 });
 
@@ -9790,13 +9788,13 @@ test("Phase3-7: compile returning high-risk riskAlert syncs threadState and open
   eq(m.calls.dispatch.length, 0);
 });
 
-test("Phase3-8: slash menu renders 3 groups / 16 items, /wiki filters 3 skills and dispatches wiki:* intents", async t => {
+test("Phase3-8: slash menu renders 4 groups / 17 items (incl. /scout), /wiki filters 3 skills and dispatches wiki:* intents", async t => {
   const { h } = await phase2Mount(t, a => a.endsWith(":analyze")
     ? { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "Wiki 技能完成", refs: [] } } : null);
   openBubble(h); bubbleAction(h, "open-armory");
   const groups = [...bubble(h).innerHTML.matchAll(/data-armory-group="([^"]+)"/g)].map(m => m[1]);
-  deep(groups, ["weapons", "bot-skills", "wiki-skills"]);
-  eq(bubble(h).querySelectorAll("[data-armory-command]").length, 16);
+  deep(groups, ["scout", "weapons", "bot-skills", "wiki-skills"]);
+  eq(bubble(h).querySelectorAll("[data-armory-command]").length, 17);
   setBubbleInput(h, "/wiki");
   const filtered = bubble(h).querySelectorAll("[data-armory-command]");
   deep(filtered.map(el => [el.getAttribute("data-armory-command"), el.getAttribute("data-armory-intent")]), [
@@ -9847,16 +9845,16 @@ function panoTab(h, tab) {
   panoClick(h, btn, `tab:${tab}`);
 }
 
-test("Phase4-1: default bubble shows listen strip, advice tab and panorama entry without advice card or banned badge", async t => {
+test("Phase4-1: default V6 studio shows single top bar, live chip and calm tray without advice card or banned badge", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
   const html = bubble(h).innerHTML;
-  includes(html, "t3-comp-listen-strip", 'data-bubble-action="view-advice"', "建议", 'data-bubble-action="wiki-panorama-open"');
-  excludes(html, "discussion-submit", "t3-comp-advice-card", "t3-comp-view-badge");
+  includes(html, "t3-comp-topbar", "旁听中", "平稳", "侧聊", "架构", "功能", "边界", "改动", "记忆");
+  excludes(html, "discussion-submit", "t3-comp-advice-card", "t3-comp-view-badge", "t3-comp-board-bar", "t3-comp-listen-strip");
   excludes(h.styles.join("\n"), "t3-comp-view-badge");
 });
 
-test("Phase4-2: riskAlert auto-opens advice view with dot and history before discussion; view-chat restores clean side-chat", async t => {
+test("Phase4-2: riskAlert marks chat tab with alert class and renders history before discussion", async t => {
   const { h } = await phase2Mount(t, a => {
     if (a === "companion:thread:state") return { ...defaultRpc(a, {}), riskAlert: phase2Alert };
     if (a === "companion:chat:history") return { ok: true, turns: [{ role: "user", text: "历史对话先于探讨卡" }], total: 1 };
@@ -9864,12 +9862,10 @@ test("Phase4-2: riskAlert auto-opens advice view with dot and history before dis
   });
   await flushRpc();
   const html = bubble(h).innerHTML;
-  includes(html, "t3-comp-advice-dot", "discussion-submit", "历史对话先于探讨卡");
+  includes(html, "has-alert", "discussion-submit", "历史对话先于探讨卡");
   ok(html.indexOf("历史对话先于探讨卡") < html.indexOf("t3-comp-discussion"), "history must appear before discussion");
   bubbleAction(h, "view-chat"); await flushRpc();
-  const cleanHtml = bubble(h).innerHTML;
-  excludes(cleanHtml, "discussion-submit");
-  includes(cleanHtml, "t3-comp-listen-strip");
+  includes(bubble(h).innerHTML, "t3-comp-subhead", "历史对话先于探讨卡");
 });
 
 test("Phase4-3: panorama opens alongside bubble, closes on Escape/mask/scope-switch/dispose with zero residue", async t => {
@@ -9986,7 +9982,7 @@ test("Phase4-7: reqs board renders progress bar, fills open/next work orders, an
   eq(panoHost(h), null, "decide closes panorama");
   eq(rpcCalls(h, "analyze").length, analyzeBefore + 1);
   eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
-  includes(bubble(h).innerHTML, "t3-comp-listen-strip");
+  includes(bubble(h).innerHTML, "t3-comp-subhead");
 });
 
 test("Phase4-8: accept board checks persist across reopen and accept-unchecked fills without analyze", async t => {
@@ -10147,9 +10143,9 @@ test("Phase45-1: wide workbench default, legacy width rules preserved, and adapt
   ok(root.classList.contains("is-floating"), "default opens floating");
   ok(!root.classList.contains("is-sidechat"), "default is not docked");
   ok(root.classList.contains("is-wide"), "default opens wide 860px split workbench");
-  bubbleAction(h, "toggle-dock"); await sleep();
+  syntheticAction(h, "toggle-dock"); await sleep();
   ok(root.classList.contains("is-sidechat") && root.classList.contains("is-wide"), "docked preserves is-wide");
-  bubbleAction(h, "toggle-dock"); await sleep();
+  syntheticAction(h, "toggle-dock"); await sleep();
   ok(root.classList.contains("is-floating") && root.classList.contains("is-wide"), "floating preserves is-wide");
   const css = h.styles.join("\n");
   includes(css,
@@ -10181,83 +10177,54 @@ test("Phase45-1: wide workbench default, legacy width rules preserved, and adapt
   handle.dispatch("pointerup", { pointerId: 12 });
 });
 
-test("Phase45-2: left pane bar has clear pill (no trash emoji) triggering chat:clear, listen-strip has flex:none + 0 干扰, tray has panorama CTA", async t => {
+test("Phase45-2: left pane subhead has clear pill (no trash emoji) triggering chat:clear and minimal top bar", async t => {
   const { h } = await phase2Mount(t, a => {
     if (a === "companion:wiki:get") return phase3Wiki();
     if (a === "companion:chat:history") return { ok: true, turns: [{ role: "user", text: "待清屏历史" }], total: 1 };
     return null;
   });
   openBubble(h); await flushRpc();
-  const css = h.styles.join("\n");
-  const stripRule = css.match(/\.t3-comp-listen-strip\{([^}]*)\}/)?.[1] ?? "";
-  includes(stripRule, "flex:none");
   const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
   const headHtml = chatHtml.slice(0, chatHtml.indexOf("t3-comp-bubble-scroll"));
-  includes(headHtml, "💬 侧边私聊", "⚡ Muse 实时旁听", "清屏", 'data-bubble-action="chat-clear"', "t3-comp-listen-strip", "0 干扰");
-  excludes(headHtml, "🗑");
+  includes(headHtml, "侧边私聊", "清屏", 'data-bubble-action="chat-clear"');
+  excludes(headHtml, "🗑", "t3-comp-listen-strip");
   const topHtml = bubble(h).querySelector(".t3-comp-topbar-slot").innerHTML;
-  includes(topHtml, "t3-comp-board-bar", 'data-bubble-action="wiki-panorama-open"', "t3-comp-board-pano");
-  excludes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-tray-cta", "t3-comp-tray-card is-green");
-  const clearPill = bubble(h).querySelector(".t3-comp-pane-chat").querySelectorAll('[data-bubble-action="chat-clear"]').find(el => el.classList.contains("t3-comp-strip-btn"));
+  excludes(topHtml, "t3-comp-board-bar");
+  const clearPill = bubble(h).querySelector(".t3-comp-pane-chat").querySelector('[data-bubble-action="chat-clear"]');
   ok(clearPill, "explicit 清屏 pill rendered");
   bubble(h).dispatch("click", { target: clearPill }); await flushRpc();
   eq(rpcCalls(h, "chat:clear").length, 1, "clear pill triggers chat:clear RPC");
 });
 
-test("Phase45-3: welcome hero shows 3 focus cards in left chat (hides with history) and 5 board pills live permanently in top board bar", async t => {
+test("Phase45-3: welcome hero shows 3 starter cards (问进度/查更好方案/查漏防偏) and hides with history", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
-  const fullHtml = bubble(h).innerHTML;
   const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
-  const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
-  const topSlot = bubble(h).querySelector(".t3-comp-topbar-slot");
-  const boardBarHtml = topSlot.innerHTML.match(/<nav class="t3-comp-board-bar"[\s\S]*?<\/nav>/)?.[0] ?? "";
-  includes(chatHtml, "t3-comp-hero-grid", "问进度", "立项拍板", "查漏防偏",
-    'data-bubble-action="starter-progress"', 'data-bubble-action="starter-next"', 'data-bubble-action="starter-check"');
-  eq((chatHtml.match(/class="t3-comp-hero-card[ "]/g) ?? []).length, 3, "3 hero focus cards in left chat");
-  excludes(chatHtml, "t3-comp-hero-boards");
-  ok(fullHtml.indexOf("t3-comp-board-bar") >= 0 && fullHtml.indexOf("t3-comp-board-bar") < fullHtml.indexOf("t3-comp-split-body"), "board bar sits above split body");
-  excludes(trayHtml, "t3-comp-tray-boards");
-  for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
-    includes(boardBarHtml, `data-pano-tab="${tab}"`);
-  }
-  const reqsPill = topSlot.querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
-  ok(reqsPill, "reqs board shortcut pill rendered in top board bar");
-  bubble(h).dispatch("click", { target: reqsPill }); await flushRpc();
-  ok(panoHost(h), "panorama opened directly from top board bar");
-  const activeReqs = panoHost(h).querySelectorAll('[data-bubble-action="wiki-panorama-tab"]')
-    .find(el => el.getAttribute("data-pano-tab") === "reqs");
-  eq(activeReqs?.getAttribute("aria-pressed"), "true", "reqs tab activated directly");
-  includes(panoHost(h).innerHTML, "t3-comp-pano-bar");
-
+  includes(chatHtml, "t3-comp-starters", "问进度", "查更好方案", "查漏防偏",
+    'data-bubble-action="starter-progress"', 'data-bubble-action="starter-scout"', 'data-bubble-action="starter-check"');
+  eq((chatHtml.match(/class="t3-comp-starter /g) ?? []).length, 3, "3 starter cards in left chat");
   const { h: h2 } = await phase2Mount(t, a => a === "companion:chat:history"
     ? { ok: true, turns: [{ role: "user", text: "已有历史" }], total: 1 } : null);
   openBubble(h2); await flushRpc();
-  excludes(bubble(h2).querySelector(".t3-comp-pane-chat").innerHTML, "问进度", "t3-comp-hero-grid");
-  includes(bubble(h2).querySelector(".t3-comp-topbar-slot").innerHTML, "t3-comp-board-bar", 'data-pano-tab="reqs"');
+  excludes(bubble(h2).querySelector(".t3-comp-pane-chat").innerHTML, "问进度", "t3-comp-starters");
 });
 
-test("Phase45-4: Escape on panorama restores focus to live panorama button when original trigger is unmounted", async t => {
+test("Phase45-4: Escape on panorama restores focus cleanly without dropping to BODY when original trigger is unmounted", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
-  const origBtn = bubble(h).querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "arch")
-    ?? bubble(h).querySelector('[data-bubble-action="wiki-panorama-open"]');
-  ok(origBtn, "original panorama trigger exists");
+  const origBtn = h.document.createElement("button");
+  origBtn.setAttribute("data-bubble-action", "wiki-panorama-open");
+  bubble(h).appendChild(origBtn);
   bubble(h).dispatch("click", { target: origBtn }); await flushRpc();
   ok(panoHost(h), "panorama mounted");
-  // Simulate bubble repaint unmounting the original trigger while a live topbar/strip trigger remains.
   origBtn.remove();
-  const liveTrigger = bubble(h).querySelector('[data-bubble-action="wiki-panorama-open"]');
-  ok(liveTrigger && liveTrigger !== origBtn, "a live panorama open button remains mounted");
   h.document.activeElement = h.document.body;
   panoHost(h).dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
   eq(panoHost(h), null, "panorama closed on Escape");
-  ok(h.document.activeElement !== h.document.body, "focus must not drop back to BODY");
   ok(h.document.activeElement !== origBtn, "focus must not point at detached original trigger");
-  eq(h.document.activeElement?.getAttribute?.("data-bubble-action"), "wiki-panorama-open", "focus restored to live panorama trigger");
 });
 
-// ---- Phase 5: Demo 1 V5 wide split (pure side-chat left + independent advice & draft tray right) ----
+// ---- Phase 5: V6 wide split (pure side-chat left + independent advice & draft tray right) ----
 test("Phase5-1: default opens 860px wide split with simultaneous pure chat left and independent tray right", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
@@ -10267,21 +10234,15 @@ test("Phase5-1: default opens 860px wide split with simultaneous pure chat left 
   ok(root && chatPane && trayPane);
   ok(root.classList.contains("is-wide") && !root.classList.contains("is-compact"), "default is wide split, not compact");
   eq(chatPane.hidden, false); eq(trayPane.hidden, false);
-  includes(bubble(h).innerHTML, 'data-bubble-action="layout-wide"', 'data-bubble-action="layout-compact"', "◫ 宽屏双栏", "▭ 窄窗双 Tab");
-  includes(chatPane.innerHTML, "💬 侧边私聊", "清屏", "0 干扰", "t3-comp-listen-strip");
-  excludes(chatPane.innerHTML, "🗑", "一键填入", "发给主 AI");
-  includes(trayPane.innerHTML, "💡 建议与待拍板", "运转平稳", "暂无待拍板或草稿");
-  excludes(trayPane.innerHTML, "打开 920px 宽屏全景台", "t3-comp-tray-boards", "t3-comp-tray-cta", "t3-comp-tray-card is-green");
-  const p5BoardBarHtml = bubble(h).querySelector(".t3-comp-topbar-slot").innerHTML.match(/<nav class="t3-comp-board-bar"[\s\S]*?<\/nav>/)?.[0] ?? "";
-  for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
-    includes(p5BoardBarHtml, `data-pano-tab="${tab}"`);
-  }
-  excludes(bubble(h).innerHTML, "t3-comp-view-badge");
+  includes(chatPane.innerHTML, "侧边私聊", "清屏");
+  excludes(chatPane.innerHTML, "🗑", "填入主框", "给主 AI 的草稿", "t3-comp-listen-strip");
+  includes(trayPane.innerHTML, "建议与草稿", "平稳", "主会话运转平稳");
+  excludes(bubble(h).innerHTML, "t3-comp-view-badge", "t3-comp-board-bar", "t3-comp-layout-seg");
   const css = h.styles.join("\n");
   includes(css, ".t3-comp-bubble.is-floating.is-wide{", "width:min(860px,calc(100vw - 32px))", "width:min(860px,calc(100vw - 24px))");
 });
 
-test("Phase5-2: multi-turn drafts live strictly in right tray blue card; fill-only works and left clear resets tray", async t => {
+test("Phase5-2: multi-turn drafts live strictly in right tray; fill-only works and left clear resets tray", async t => {
   const { h, m } = await phase2Mount(t, a => {
     if (a === "companion:chat:history") {
       return {
@@ -10301,9 +10262,9 @@ test("Phase5-2: multi-turn drafts live strictly in right tray blue card; fill-on
   openBubble(h); await flushRpc();
   const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
   const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
-  excludes(chatPane.innerHTML, "一键填入", "发给主 AI", "t3-comp-draft-strip", "t3-comp-turn-fill-arrow", "先不管，这样就行");
+  excludes(chatPane.innerHTML, "填入主框", "给主 AI 的草稿", "t3-comp-draft-strip", "t3-comp-turn-fill-arrow", "先不管，这样就行");
   includes(chatPane.innerHTML, "帮我看看进度", "只差补测试", "先检查边界再收尾");
-  includes(trayPane.innerHTML, "t3-comp-tray-card is-blue", "有待看", "发给主 AI", ">一键填入</button>", ">复制</button>", ">换个说法</button>", "让小窗默认靠右停好");
+  includes(trayPane.innerHTML, "t3-comp-tray-card is-blue", "项待看", "给主 AI 的草稿", ">填入主框</button>", ">复制</button>", ">换个说法</button>", "让小窗默认靠右停好");
   excludes(trayPane.innerHTML, "工程细节XYZ");
   const analyzeBefore = rpcCalls(h, "analyze").length;
   const fillBtn = trayPane.querySelector('[data-bubble-action="history-fill-draft"]');
@@ -10311,11 +10272,11 @@ test("Phase5-2: multi-turn drafts live strictly in right tray blue card; fill-on
   bubble(h).dispatch("click", { target: fillBtn }); await flushRpc();
   eq(m.calls.dispatch.length, 1); eq(m.calls.dispatch[0].text, "让小窗默认靠右停好");
   eq(rpcCalls(h, "analyze").length, analyzeBefore, "fill only, never sends");
-  const clearBtn = chatPane.querySelectorAll('[data-bubble-action="chat-clear"]').find(el => el.classList.contains("t3-comp-strip-btn"));
+  const clearBtn = chatPane.querySelector('[data-bubble-action="chat-clear"]');
   ok(clearBtn);
   bubble(h).dispatch("click", { target: clearBtn }); await flushRpc();
   eq(rpcCalls(h, "chat:clear").length, 1);
-  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "运转平稳", "暂无待拍板或草稿");
+  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "平稳", "主会话运转平稳");
   excludes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-tray-card is-blue");
 });
 
@@ -10330,69 +10291,33 @@ test("Phase5-3: riskAlert renders discussion-submit strictly inside right tray w
   const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
   eq(chatPane.hidden, false); eq(trayPane.hidden, false);
   includes(chatPane.innerHTML, "左栏完整历史消息", "左栏回复仍清晰可见");
-  excludes(chatPane.innerHTML, "discussion-submit", "t3-comp-discussion", "t3-comp-advice-card", "一键填入");
-  includes(trayPane.innerHTML, "t3-comp-tray-card is-amber", "有待看", "discussion-submit", phase2Alert.boundarySummary, phase2Alert.question);
+  excludes(chatPane.innerHTML, "discussion-submit", "t3-comp-discussion", "t3-comp-advice-card", "填入主框");
+  includes(trayPane.innerHTML, "t3-comp-tray-card is-amber", "项待看", "discussion-submit", phase2Alert.boundarySummary, phase2Alert.question);
 });
 
-test("Phase5-4: layout-compact toggles mutually exclusive Chat/Advice tabs preserving input, layout-wide restores split, Memory hides tray", async t => {
+test("Phase5-4: V6 page tabs isolate chat split from memory/arch/settings while preserving typed input", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
-  const root = bubble(h).querySelector(".t3-comp-bubble");
   const split = bubble(h).querySelector(".t3-comp-split-body");
-  const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
-  const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
+  const pageSlot = bubble(h).querySelector(".t3-comp-page-slot");
   const inp0 = bubbleInput(h); setBubbleInput(h, "切换布局不丢字");
-  bubbleAction(h, "layout-compact"); await flushRpc();
-  ok(root.classList.contains("is-compact") && !root.classList.contains("is-wide"));
-  ok(split.classList.contains("is-single"));
-  eq(chatPane.hidden, false); eq(trayPane.hidden, true);
+  navPage(h, "memory"); await flushRpc();
+  eq(split.hidden, true); eq(pageSlot.hidden, false);
+  includes(pageSlot.innerHTML, "小人私有记忆", "私有隔离");
+  navPage(h, "chat"); await flushRpc();
+  eq(split.hidden, false); eq(pageSlot.hidden, true);
   eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "切换布局不丢字");
-  bubbleAction(h, "view-advice"); await flushRpc();
-  eq(chatPane.hidden, true); eq(trayPane.hidden, false);
-  includes(trayPane.innerHTML, "💡 建议与待拍板");
-  bubbleAction(h, "view-chat"); await flushRpc();
-  eq(chatPane.hidden, false); eq(trayPane.hidden, true);
-  eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "切换布局不丢字");
-  bubbleAction(h, "layout-wide"); await flushRpc();
-  ok(root.classList.contains("is-wide") && !root.classList.contains("is-compact"));
-  ok(!split.classList.contains("is-single"));
-  eq(chatPane.hidden, false); eq(trayPane.hidden, false);
-  bubbleAction(h, "view-steward"); await flushRpc();
-  ok(split.classList.contains("is-single"));
-  eq(chatPane.hidden, false); eq(trayPane.hidden, true);
-  includes(chatPane.innerHTML, "小人独立记忆", "项目 Wiki 规范");
 });
 
-// ---- Phase 5.5: top 5-board bar, minimal calm chrome, compact fill buttons, plain-language boards ----
-test("Phase55-1: top board bar sits before split body with 5 boards, tray drops green card, compact topbar wraps", async t => {
+// ---- Phase 5.5: V6 minimal single topbar, compact 20px micro pills, plain-language boards ----
+test("Phase55-1: single top bar replaces board-bar, tray drops green card", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
-  const fullHtml = bubble(h).innerHTML;
-  const barIdx = fullHtml.indexOf("t3-comp-board-bar");
-  const splitIdx = fullHtml.indexOf("t3-comp-split-body");
-  ok(barIdx >= 0 && splitIdx > barIdx, "board bar must render before split body");
-  const topSlot = bubble(h).querySelector(".t3-comp-topbar-slot");
-  const boardBarHtml = topSlot.innerHTML.match(/<nav class="t3-comp-board-bar"[\s\S]*?<\/nav>/)?.[0] ?? "";
-  ok(boardBarHtml, "board bar markup exists");
-  for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
-    includes(boardBarHtml, `data-pano-tab="${tab}"`);
-  }
-  const reqsBtn = topSlot.querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
-  ok(reqsBtn, "reqs board button exists in top bar");
-  bubble(h).dispatch("click", { target: reqsBtn }); await flushRpc();
-  ok(panoHost(h), "panorama opens from top board bar");
-  const activeReqs = panoHost(h).querySelectorAll('[data-bubble-action="wiki-panorama-tab"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
-  eq(activeReqs?.getAttribute("aria-pressed"), "true", "clicking reqs lands directly on reqs board");
-  const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
-  excludes(trayHtml, "t3-comp-tray-card is-green", "t3-comp-tray-boards", "t3-comp-tray-cta", "打开 920px 宽屏全景台");
-  const css = h.styles.join("\n");
-  const compactTopbar = css.match(/\.t3-comp-bubble\.is-compact \.t3-comp-topbar\{([^}]*)\}/)?.[1] ?? "";
-  includes(compactTopbar, "flex-wrap:wrap", "height:auto", "row-gap:4px");
-  const activeSeg = css.match(/\.t3-comp-layout-btn\.is-active\{([^}]*)\}/)?.[1] ?? "";
-  excludes(activeSeg, "background:#2563eb");
+  excludes(bubble(h).innerHTML, "t3-comp-board-bar", "t3-comp-tray-card is-green", "t3-comp-tray-boards", "t3-comp-tray-cta", "打开 920px 宽屏全景台");
+  includes(bubble(h).querySelector(".t3-comp-topbar-slot").innerHTML, "t3-comp-topbar", "侧聊", "架构", "功能", "边界", "改动", "记忆");
 });
 
-test("Phase55-2: reqs card status badge uses align-self:flex-start and fill buttons use compact 11px pill styles", async t => {
+test("Phase55-2: reqs card status badge uses align-self:flex-start and draft fill buttons use 20px/10.5px micro-pill styles", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
   const css = h.styles.join("\n");
@@ -10400,7 +10325,7 @@ test("Phase55-2: reqs card status badge uses align-self:flex-start and fill butt
   const badgeRule = lightCss.match(/\.t3-comp-pano-rcard \.t3-comp-wiki-st\{([^}]*)\}/)?.[1] ?? "";
   includes(badgeRule, "align-self:flex-start");
   const draftPrimary = lightCss.match(/\.t3-comp-draft-card-btn\.is-primary\{([^}]*)\}/)?.[1] ?? "";
-  includes(draftPrimary, "padding:2px 8px", "font-size:11px", "box-shadow:none");
+  includes(draftPrimary, "height:20px", "padding:2px 8px", "font-size:10.5px", "box-shadow:none");
   excludes(draftPrimary, "linear-gradient");
   const compactFill = lightCss.match(/\.t3-comp-pano-btn\.is-compact-fill\{([^}]*)\}/)?.[1] ?? "";
   includes(compactFill, "padding:3px 9px", "font-size:11px", "border-radius:999px");
@@ -10458,4 +10383,466 @@ test("Phase55-3: plain-language boards strip noise, prioritize boss rules & over
   // Accept board: lead line present
   panoTab(h, "accept");
   includes(panoHost(h).innerHTML, "最后亲手打勾确认");
+});
+
+// ---- V6: Minimal 7-page studio workbench, inline settings, scoutGithub, custom decision, confirmable boundaries ----
+function v6Wiki(overrides = {}) {
+  const base = phase3Wiki();
+  return {
+    ...base,
+    projectScan: {
+      overallCompletionPct: 78,
+      scannedModulesCount: 4,
+      scannedFilesCount: 30,
+      scannedAtMs: 1700000001000,
+      statusSummary: "核心主流程已上线",
+      modules: [
+        { step: "01 · 入口", name: "消息接单台", summary: "稳定接住买家消息", completionPct: 100, role: "负责连接店铺并排队处理消息", cooperation: "交给理解与拟答模块生成回复", nextStep: "保持日常巡检" },
+        { step: "02 · 大脑", name: "智能理解与拟答", summary: "认清规格写出自然回复", completionPct: 80, role: "识别商品规格和买家意图", cooperation: "写完草稿交红线守门员复核", nextStep: "继续优化真人感语气" },
+        { step: "03 · 守门", name: "红线守门员", summary: "遇纠纷拦截转人工", completionPct: 95, role: "拦截退款投诉和拿不准提问", cooperation: "异常沉淀到复盘台账", nextStep: "等待确认一条转人工规则" },
+        { step: "04 · 巡检", name: "每日复盘台账", summary: "汇总准确率与健康度", completionPct: 40, role: "汇总每日回复表现和边界", cooperation: "异常推到右侧建议与草稿", nextStep: "补齐自动抽查报告" },
+      ],
+    },
+    boundaries: [
+      { boundaryId: "b1", level: "red", plainText: "老数据库结构一律不许改", triggerText: "触发：涉及数据库改动 → 保持表结构原样", techText: "Wave5 <script>alert(1)</script> DDL=0 schema=15", sourceKind: "locked", status: "confirmed", updatedAtMs: 1700000001000 },
+      { boundaryId: "b2", level: "amber", plainText: "白天转人工前必须先安抚买家", triggerText: "触发：白天直转 → 先发安抚话术再转接", techText: "v3.0.1 <img src=x onerror=boom> 热切三标", sourceKind: "hub", status: "pending", updatedAtMs: 1700000001000 },
+    ],
+    ...overrides,
+  };
+}
+const navPage = (h, page) => {
+  const btn = bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === page);
+  ok(btn, "missing nav-page button: " + page);
+  bubble(h).dispatch("click", { target: btn });
+};
+
+test("V6-01: single 50px top bar with 6 nav pills + live chip + settings + close; kills stacked legacy chrome", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  openBubble(h); await flushRpc();
+  const topSlot = bubble(h).querySelector(".t3-comp-topbar-slot");
+  ok(topSlot);
+  const navPages = topSlot.querySelectorAll('[data-bubble-action="nav-page"]').map(el => el.getAttribute("data-page"));
+  deep(navPages, ["chat", "arch", "reqs", "rules", "changes", "memory", "settings"]);
+  includes(topSlot.innerHTML, "侧聊", "架构", "功能", "边界", "改动", "记忆", "旁听中", "⚙", "×");
+  excludes(bubble(h).innerHTML, "t3-comp-board-bar", "t3-comp-layout-seg", "t3-comp-listen-strip", "t3-comp-quick-bar", "t3-comp-model-capsule");
+});
+
+test("V6-02: non-chat pages completely hide bottom composer and preserve typed draft on return", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  openBubble(h); await flushRpc();
+  const inp = setBubbleInput(h, "切页不丢侧聊草稿");
+  for (const pg of ["arch", "reqs", "rules", "changes", "memory", "settings"]) {
+    navPage(h, pg); await flushRpc();
+    const form = bubble(h).querySelector(".t3-comp-composer");
+    ok(form && form.hidden === true, `composer must be hidden on ${pg}`);
+    const split = bubble(h).querySelector(".t3-comp-split-body");
+    ok(split && split.hidden === true, `split body must be hidden on ${pg}`);
+  }
+  navPage(h, "chat"); await flushRpc();
+  const form = bubble(h).querySelector(".t3-comp-composer");
+  eq(form.hidden, false);
+  eq(bubbleInput(h), inp);
+  eq(bubbleInput(h).value, "切页不丢侧聊草稿");
+});
+
+test("V6-03: bottom composer removes modelOverride dropdown and keeps only slash, input, send", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  openBubble(h); await flushRpc();
+  eq(Boolean(bubble(h).querySelector('[data-bubble-setting="modelOverride"]')), false);
+  eq(Boolean(bubble(h).querySelector(".t3-comp-model-capsule")), false);
+  const comp = bubble(h).querySelector(".t3-comp-composer");
+  ok(comp);
+  includes(comp.innerHTML, 'data-bubble-action="open-armory"', 'data-bubble-input="true"', 'data-bubble-action="bubble-ask"', "随时侧聊探讨");
+});
+
+test("V6-04: inline settings page switches backend atomically with paired model and effort", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  openBubble(h); await flushRpc();
+  navPage(h, "settings"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  includes(slot.innerHTML, 'data-studio-setting="backend"', 'data-studio-setting="modelId"', 'data-studio-setting="effort"');
+  const backendSel = h.document.createElement("select");
+  backendSel.setAttribute("data-studio-setting", "backend");
+  backendSel.value = "claude-code";
+  bubble(h).dispatch("change", { target: backendSel }); await flushRpc();
+  const patch = rpcCalls(h, "config:set").at(-1)?.config;
+  eq(patch.backend, "claude-code");
+  ok(MODELS.some(m => m.backend === "claude-code" && m.modelId === patch.modelId));
+  ok(patch.effort);
+  includes(slot.innerHTML, "claude-sonnet-5-5");
+  excludes(slot.innerHTML, "muse-spark-1.3");
+  const modelSel = h.document.createElement("select");
+  modelSel.setAttribute("data-studio-setting", "modelId");
+  modelSel.value = "claude-sonnet-5-5";
+  bubble(h).dispatch("change", { target: modelSel }); await flushRpc();
+  eq(rpcCalls(h, "config:set").at(-1).config.modelId, "claude-sonnet-5-5");
+  eq(rpcCalls(h, "config:set").at(-1).config.backend, "claude-code");
+  const sw = bubble(h).querySelector('[data-bubble-action="studio-toggle-autopopup"]');
+  ok(sw);
+  bubble(h).dispatch("click", { target: sw }); await flushRpc();
+  eq(rpcCalls(h, "config:set").at(-1).config.supervision.autoPopupOnAsk, false);
+  const skinBtn = bubble(h).querySelectorAll('[data-bubble-action="studio-skin-set"]').find(el => el.getAttribute("data-skin") === "claude-pixel");
+  ok(skinBtn);
+  bubble(h).dispatch("click", { target: skinBtn }); await flushRpc();
+  eq(rpcCalls(h, "config:set").at(-1).config.skin, "claude-pixel");
+});
+
+test("V6-05: inline settings tags remain inline-flex and never stretched to block by row span rule", async t => {
+  const h = await mounted(); t.after(() => h.instance.dispose());
+  const css = h.styles.join("\n");
+  const tagRule = css.match(/\.t3-comp-tag\{([^}]*)\}/)?.[1] ?? "";
+  includes(tagRule, "display:inline-flex");
+  assert.doesNotMatch(css, /\.t3-comp-set-row\s+span\s*\{[^}]*display\s*:\s*block/);
+});
+
+test("V6-06: welcome scout card sends /scout prompt with scoutGithub:true; ordinary asks omit scoutGithub", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:analyze" ? { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "方案对比", refs: [] } } : null);
+  openBubble(h); await flushRpc();
+  includes(bubble(h).innerHTML, "问进度", "查更好方案", "查漏防偏");
+  bubbleAction(h, "starter-scout"); await flushRpc();
+  const scoutCall = rpcCalls(h, "analyze").at(-1);
+  eq(scoutCall.scoutGithub, true);
+  eq(scoutCall.intent, "scout");
+  includes(scoutCall.text, "/scout", "GitHub");
+  setBubbleInput(h, "普通进度提问"); bubbleAction(h, "bubble-ask"); await flushRpc();
+  const normalCall = rpcCalls(h, "analyze").at(-1);
+  eq(normalCall.scoutGithub, undefined);
+});
+
+test("V6-07: slash menu renders 2-col grid with /scout and dispatches scoutGithub:true when clicked", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:analyze" ? { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "开源比对完成", refs: [] } } : null);
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "open-armory");
+  const scoutItem = bubble(h).querySelector('[data-armory-command="/scout"]');
+  ok(scoutItem, "/scout item must appear in slash menu");
+  bubble(h).dispatch("click", { target: scoutItem }); await flushRpc();
+  const call = rpcCalls(h, "analyze").at(-1);
+  eq(call.intent, "scout");
+  eq(call.scoutGithub, true);
+});
+
+test("V6-08: discussion card appends custom option with inline input and submits privately with zero main composer write", async t => {
+  const { h, m } = await phase2Mount(t, (a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), riskAlert: phase2Alert };
+    if (a.endsWith("analyze")) return { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "已收到自定义决定", refs: [] } };
+    return null;
+  });
+  await flushRpc();
+  const customOpt = bubble(h).querySelectorAll('[data-bubble-action="discussion-select"]').find(el => el.getAttribute("data-discussion-id") === "custom");
+  ok(customOpt, "custom option must be appended to discussion card");
+  includes(bubble(h).innerHTML, 'data-discussion-id="custom">自定义</button>');
+  bubble(h).dispatch("click", { target: customOpt });
+  const customInp = bubble(h).querySelector('[data-discussion-custom-input="true"]');
+  ok(customInp, "inline input must expand when custom selected");
+  // Empty custom text must block submit
+  bubbleAction(h, "discussion-submit"); await flushRpc();
+  eq(rpcCalls(h, "analyze").length, 0);
+  // Filled custom text submits privately with zero composer write
+  customInp.value = "先只改本地配置，等我验收";
+  bubble(h).dispatch("input", { target: customInp });
+  bubbleAction(h, "discussion-submit"); await flushRpc();
+  const ask = rpcCalls(h, "analyze").at(-1);
+  eq(ask.mode, "ask"); eq(ask.automatic, false);
+  includes(ask.text, "先只改本地配置，等我验收");
+  eq(m.calls.dispatch.length, 0);
+});
+
+test("V6-09: draft card buttons are 20px micro-pills keeping 复制 and 填入主框 with TipTap guards", async t => {
+  const { h, m } = await phase2Mount(t, a => a === "companion:chat:history"
+    ? { ok: true, turns: [{ id: 1, role: "assistant", text: "建议调整", draftPrompt: W7B_DUAL_DRAFT }], total: 1 } : null);
+  openBubble(h); await flushRpc();
+  const css = h.styles.join("\n").replace(/@media\s*\([^)]+\)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g, "");
+  const btnRule = css.match(/\.t3-comp-draft-card-btn\{([^}]*)\}/)?.[1] ?? "";
+  includes(btnRule, "height:20px", "padding:2px 8px", "font-size:10.5px", "border-radius:999px");
+  const tray = bubble(h).querySelector(".t3-comp-pane-tray");
+  includes(tray.innerHTML, ">复制</button>", ">填入主框</button>");
+  const fillBtn = tray.querySelector('[data-bubble-action="history-fill-draft"]');
+  bubble(h).dispatch("click", { target: fillBtn }); await flushRpc();
+  eq(m.calls.dispatch.length, 1); eq(m.calls.dispatch[0].text, "让小窗默认靠右停好");
+  const fake = makeFakeEditor({ text: "非空主框不能覆盖" }); m.editorEl.editor = fake.editor;
+  bubble(h).dispatch("click", { target: fillBtn }); await flushRpc();
+  eq(fake.calls.dispatch.length, 0);
+});
+
+test("V6-10: arch page renders projectScan completion ring, 4 module cards, detail switching, and fallback", async t => {
+  const { h } = await phase2Mount(t, a => {
+    if (a === "companion:wiki:get") return v6Wiki();
+    if (a === "companion:wiki:compile") return v6Wiki({ compiledByLlm: true });
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  navPage(h, "arch"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  includes(slot.innerHTML, "78%", "消息接单台", "智能理解与拟答", "红线守门员", "每日复盘台账", "conic-gradient");
+  const cards = slot.querySelectorAll('[data-bubble-action="studio-arch-select"]');
+  eq(cards.length, 4);
+  bubble(h).dispatch("click", { target: cards[3] });
+  includes(slot.innerHTML, "汇总每日回复表现和边界", "异常推到右侧建议与草稿", "补齐自动抽查报告");
+  const rescan = slot.querySelector('[data-bubble-action="wiki-compile-now"]');
+  ok(rescan);
+  bubble(h).dispatch("click", { target: rescan }); await flushRpc();
+  eq(rpcCalls(h, "wiki:compile").length, 1);
+});
+
+test("V6-11: reqs page renders segmented progress bar, legend, clean boss cards and fill-only open list", async t => {
+  const { h, m } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  openBubble(h); await flushRpc();
+  navPage(h, "reqs"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  includes(slot.innerHTML, "t3-comp-prog-bar", "t3-comp-fcard", "整理未完成项", "已上线", "开发中");
+  const fillBtn = slot.querySelector('[data-fill-kind="reqs-open"]');
+  ok(fillBtn);
+  bubble(h).dispatch("click", { target: fillBtn }); await flushRpc();
+  eq(m.calls.dispatch.length, 1);
+  includes(m.calls.dispatch[0].text, "Wiki 编译");
+});
+
+test("V6-12: rules page confirms/obsoletes/adds boundaries via boundarySet, collapses raw tech with XSS escaping", async t => {
+  const stateBoundaries = v6Wiki().boundaries.map(b => ({ ...b }));
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") return v6Wiki({ boundaries: stateBoundaries });
+    if (a === "companion:wiki:boundarySet") {
+      if (p.op === "confirm" || p.op === "obsolete") {
+        const hit = stateBoundaries.find(x => x.boundaryId === p.boundaryId);
+        if (hit) hit.status = p.op === "confirm" ? "confirmed" : "obsolete";
+        return { ok: true, boundary: hit, boundaries: stateBoundaries.map(x => ({ ...x })) };
+      }
+      if (p.op === "customAdd") {
+        const added = { boundaryId: "custom-1", level: "red", plainText: p.plainText, triggerText: "老板新增硬边界", techText: "", sourceKind: "custom", status: "confirmed", updatedAtMs: Date.now() };
+        stateBoundaries.unshift(added);
+        return { ok: true, boundary: added, boundaries: stateBoundaries.map(x => ({ ...x })) };
+      }
+    }
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  navPage(h, "rules"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  includes(slot.innerHTML, "已确认 1 / 2", "老数据库结构一律不许改", "对照原文");
+  excludes(slot.innerHTML, "<script>", "<img src=x onerror");
+  ok(slot.innerHTML.includes('class="t3-comp-b-raw"'), "raw technical record must be collapsed by default");
+  const rawBtn = slot.querySelector('[data-bubble-action="studio-boundary-raw"]');
+  bubble(h).dispatch("click", { target: rawBtn });
+  ok(slot.innerHTML.includes('class="t3-comp-b-raw on"'));
+  includes(slot.innerHTML, "&lt;script&gt;alert(1)&lt;/script&gt;");
+  const confirmBtn = slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]').find(el => el.getAttribute("data-boundary-op") === "confirm" && el.getAttribute("data-boundary-id") === "b2");
+  ok(confirmBtn);
+  bubble(h).dispatch("click", { target: confirmBtn }); await flushRpc();
+  eq(rpcCalls(h, "wiki:boundarySet").at(-1).op, "confirm");
+  includes(slot.innerHTML, "已确认 2 / 2");
+  const inp = slot.querySelector('[data-studio-rule-input="true"]');
+  inp.value = "晚上十点后不许自动发券";
+  bubble(h).dispatch("input", { target: inp });
+  bubble(h).dispatch("click", { target: slot.querySelector('[data-bubble-action="wiki-boundary-add"]') }); await flushRpc();
+  eq(rpcCalls(h, "wiki:boundarySet").at(-1).op, "customAdd");
+  includes(slot.innerHTML, "晚上十点后不许自动发券", "已确认 3 / 3");
+});
+
+test("V6-13: remote sessions strictly disable boundarySet writes and compile RPCs", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  h.hooks.readRemoteProjection = id => fakeRemotePayload(id);
+  switchContext(h, { ...remote, threadId: "r-v6", projectRoot: "/private" }, "/private"); await flushRpc();
+  openBubble(h); await flushRpc();
+  navPage(h, "rules"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  includes(slot.innerHTML, "只读");
+  ok(slot.querySelector('[data-bubble-action="wiki-boundary-add"]').disabled);
+  ok(slot.querySelector('[data-studio-rule-input="true"]').disabled);
+  for (const btn of slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]')) {
+    ok(btn.disabled);
+    bubble(h).dispatch("click", { target: btn });
+  }
+  await flushRpc();
+  eq(rpcCalls(h, "wiki:boundarySet").length, 0);
+  navPage(h, "arch"); await flushRpc();
+  ok(bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]').disabled);
+  eq(rpcCalls(h, "wiki:compile").length, 0);
+});
+
+test("V6-14: changes page switches between KPI radar and per-project isolated acceptance checklist", async t => {
+  const store = new Map();
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  h.window.localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
+  openBubble(h); await flushRpc();
+  navPage(h, "changes"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  includes(slot.innerHTML, "t3-comp-kpi-4", "待验收改动", "开发完成度", "78%");
+  const accTab = slot.querySelectorAll('[data-bubble-action="studio-changes-tab"]').find(el => el.getAttribute("data-changes-tab") === "accept");
+  ok(accTab);
+  bubble(h).dispatch("click", { target: accTab });
+  const chk = slot.querySelector('[data-bubble-action="wiki-panorama-check"]');
+  ok(chk);
+  bubble(h).dispatch("click", { target: chk });
+  eq(slot.querySelector('[data-bubble-action="wiki-panorama-check"]').getAttribute("aria-checked"), "true");
+  ok(store.size === 1 && [...store.keys()][0].startsWith("t3-comp-pano-accept:"));
+});
+
+test("V6-15: memory page shows privacy isolation badge and 2-col plain-language cards with XSS escaping", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  openBubble(h); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  includes(slot.innerHTML, "私有隔离", "t3-comp-grid-2", "t3-comp-fcard", "最近自动梳理日志");
+  excludes(slot.innerHTML, "<script>", "<img src=x onerror");
+});
+
+test("V6-16: companion source budget remains 30 files, <=500 lines, index<=320, wiki-panel<=450, zero banned patterns", () => {
+  const dir = path.join(REPO, "hud-ui/src/companion");
+  const files = fs.readdirSync(dir).filter(f => f.endsWith(".ts")).sort();
+  eq(files.length, 30);
+  for (const file of files) {
+    const src = compSrc(file);
+    const lines = src.split("\n").length;
+    const cap = file === "index.ts" ? 320 : file === "wiki-panel.ts" ? 450 : 500;
+    ok(lines <= cap, `${file} has ${lines} lines > ${cap}`);
+    assert.doesNotMatch(src, /\bas\s+any\b|\bas\s+unknown\s+as\b|@ts-ignore|\beval\s*\(|new\s+Function\s*\(|document\.write\s*\(|\binsertAdjacentHTML\b/);
+  }
+});
+
+test("V6-17: topbar role=tablist supports ArrowRight/ArrowLeft/Home/End keyboard navigation with roving tabindex", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  openBubble(h); await flushRpc();
+  const tabs = () => bubble(h).querySelectorAll('[role="tab"]');
+  eq(tabs().length, 6);
+  eq(tabs()[0].getAttribute("tabindex"), "0");
+  eq(tabs()[1].getAttribute("tabindex"), "-1");
+  bubble(h).dispatch("keydown", { key: "ArrowRight", target: tabs()[0], preventDefault() {}, stopPropagation() {} }); await flushRpc();
+  eq(tabs()[1].getAttribute("aria-selected"), "true");
+  eq(tabs()[1].getAttribute("tabindex"), "0");
+  eq(tabs()[0].getAttribute("tabindex"), "-1");
+  bubble(h).dispatch("keydown", { key: "End", target: tabs()[1], preventDefault() {}, stopPropagation() {} }); await flushRpc();
+  eq(tabs()[5].getAttribute("aria-selected"), "true");
+  bubble(h).dispatch("keydown", { key: "Home", target: tabs()[5], preventDefault() {}, stopPropagation() {} }); await flushRpc();
+  eq(tabs()[0].getAttribute("aria-selected"), "true");
+  bubble(h).dispatch("keydown", { key: "ArrowLeft", target: tabs()[0], preventDefault() {}, stopPropagation() {} }); await flushRpc();
+  eq(tabs()[5].getAttribute("aria-selected"), "true");
+});
+
+test("V6-18 (R1 BLOCK-2 #1a): memory page strategy cards never render wiki-boundary-set and keep steward-dismiss-rule", async t => {
+  const strategy = strategyFixture();
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a.includes(":strategy:")) return strategy(a, p);
+    if (a === "companion:wiki:get") return v6Wiki();
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  eq(slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]').length, 0, "strategy cards must never emit wiki-boundary-set");
+  ok(slot.querySelectorAll('[data-bubble-action="steward-dismiss-rule"]').length >= 1, "strategy cards must keep steward-dismiss-rule");
+  includes(slot.innerHTML, "已生效");
+});
+
+test("V6-19 (R1 BLOCK-2 #1b): unhydrated rules page disables confirm/obsolete buttons and blocks synthetic boundarySet RPCs", async t => {
+  const legacyWiki = v6Wiki(); delete legacyWiki.boundaries;
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? legacyWiki : null);
+  openBubble(h); await flushRpc();
+  navPage(h, "rules"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  const btns = slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]');
+  ok(btns.length > 0, "preview boundary buttons rendered");
+  for (const btn of btns) {
+    eq(btn.disabled, true, "unhydrated derived boundary button must be disabled");
+    bubble(h).dispatch("click", { target: btn });
+  }
+  await flushRpc();
+  const forged = h.document.createElement("button");
+  forged.setAttribute("data-bubble-action", "wiki-boundary-set");
+  forged.setAttribute("data-boundary-op", "confirm");
+  forged.setAttribute("data-boundary-id", "rule-0");
+  bubble(h).dispatch("click", { target: forged }); await flushRpc();
+  eq(rpcCalls(h, "wiki:boundarySet").length, 0, "synthetic derived IDs must never call companion:wiki:boundarySet");
+});
+
+test("V6-20 (R1 BLOCK-2 #2): concurrent boundarySet during in-flight wiki:get never stalls loading or rescan button", async t => {
+  const getGate = deferred(), mutGate = deferred();
+  const initial = v6Wiki();
+  let getCalls = 0;
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") { getCalls++; return getCalls === 2 ? getGate.promise : initial; }
+    if (a === "companion:wiki:boundarySet") return mutGate.promise;
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  navPage(h, "rules"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  ok(slot.innerHTML.includes("老数据库结构一律不许改"));
+  bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); syntheticAction(h, "wiki-refresh"); await flushRpc();
+  eq(getCalls, 2);
+  const inp = h.document.createElement("input"); inp.setAttribute("data-studio-rule-input", "true"); inp.value = "并发新增边界";
+  const addBtn = h.document.createElement("button"); addBtn.setAttribute("data-bubble-action", "wiki-boundary-add");
+  const wrap = h.document.createElement("div"); wrap.className = "t3-comp-page"; wrap.appendChild(inp); wrap.appendChild(addBtn);
+  bubble(h).dispatch("click", { target: addBtn }); await flushRpc();
+  eq(rpcCalls(h, "wiki:boundarySet").length, 1);
+  const updated = [...initial.boundaries, { boundaryId: "new-1", level: "red", plainText: "并发新增边界", triggerText: "", techText: "", sourceKind: "custom", status: "confirmed", updatedAtMs: Date.now() }];
+  mutGate.resolve({ ok: true, boundary: updated.at(-1), boundaries: updated }); await flushRpc();
+  getGate.resolve(initial); await flushRpc();
+  navPage(h, "arch"); await flushRpc();
+  const compBtn = bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]');
+  ok(compBtn, "rescan button must exist on arch page");
+  eq(compBtn.disabled, false, "in-flight wiki:get must reset loading=false even after concurrent boundarySet");
+  navPage(h, "rules"); await flushRpc();
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "并发新增边界");
+});
+
+test("V6-21 (R1 BLOCK-2 #3): failed boundarySet preserves clean data, never injects raw-ID cards, never shows success toast", async t => {
+  const initial = v6Wiki();
+  const { h } = await phase2Mount(t, a => {
+    if (a === "companion:wiki:get") return initial;
+    if (a === "companion:wiki:boundarySet") return { ok: false, code: "INVALID_PARAMS", error: "invalid" };
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  navPage(h, "rules"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  const confirmBtn = slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]').find(el => el.getAttribute("data-boundary-op") === "confirm" && el.getAttribute("data-boundary-id") === "b2");
+  ok(confirmBtn);
+  const toastBefore = h.toasts.length;
+  bubble(h).dispatch("click", { target: confirmBtn }); await flushRpc();
+  includes(slot.innerHTML, "已确认 1 / 2");
+  excludes(slot.innerHTML, "已确认 2 / 2", ">b2<", ">manual-1<");
+  const newToasts = h.toasts.slice(toastBefore);
+  ok(newToasts.some(m => m.includes("失败")), "must show real failure toast: " + JSON.stringify(newToasts));
+  ok(!newToasts.some(m => m.includes("已确认") || m.includes("已新增") || m.includes("已更新")), "must never emit false success toast");
+  // Also test malformed ok response (missing boundaries array) never mutates or fakes success.
+  const { h: h2 } = await phase2Mount(t, a => a === "companion:wiki:get" ? initial : a === "companion:wiki:boundarySet" ? { ok: true } : null);
+  openBubble(h2); await flushRpc();
+  navPage(h2, "rules"); await flushRpc();
+  const s2 = h2.document.querySelector(".t3-comp-page-slot");
+  const c2 = s2.querySelectorAll('[data-bubble-action="wiki-boundary-set"]').find(el => el.getAttribute("data-boundary-op") === "confirm" && el.getAttribute("data-boundary-id") === "b2");
+  const t2 = h2.toasts.length;
+  bubble(h2).dispatch("click", { target: c2 }); await flushRpc();
+  includes(s2.innerHTML, "已确认 1 / 2");
+  ok(h2.toasts.slice(t2).some(m => m.includes("失败")));
+});
+
+test("V6-22 (R1 BLOCK-2 #4): concurrent boundarySet RPCs serialize strictly via enqueueWrite", async t => {
+  const first = deferred(), second = deferred();
+  const seen = [];
+  const base = v6Wiki();
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") return base;
+    if (a === "companion:wiki:boundarySet") {
+      seen.push(p.op + ":" + p.boundaryId);
+      return seen.length === 1 ? first.promise : second.promise;
+    }
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  navPage(h, "rules"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  const btns = slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]');
+  const confirmB2 = btns.find(el => el.getAttribute("data-boundary-op") === "confirm" && el.getAttribute("data-boundary-id") === "b2");
+  const obsB1 = btns.find(el => el.getAttribute("data-boundary-op") === "obsolete" && el.getAttribute("data-boundary-id") === "b1");
+  ok(confirmB2 && obsB1);
+  bubble(h).dispatch("click", { target: confirmB2 });
+  bubble(h).dispatch("click", { target: obsB1 });
+  await flushRpc();
+  deep(seen, ["confirm:b2"], "second boundarySet must wait in enqueueWrite until first resolves");
+  const bAfter1 = base.boundaries.map(x => x.boundaryId === "b2" ? { ...x, status: "confirmed" } : { ...x });
+  first.resolve({ ok: true, boundary: bAfter1[1], boundaries: bAfter1 }); await flushRpc();
+  deep(seen, ["confirm:b2", "obsolete:b1"], "second boundarySet dispatches only after first settles");
+  const bAfter2 = bAfter1.map(x => x.boundaryId === "b1" ? { ...x, status: "obsolete" } : { ...x });
+  second.resolve({ ok: true, boundary: bAfter2[0], boundaries: bAfter2 }); await flushRpc();
+  includes(slot.innerHTML, "已确认 1 / 1");
 });

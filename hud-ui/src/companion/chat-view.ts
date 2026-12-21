@@ -83,6 +83,8 @@ export function starterAskText(action: string, tr: (zh: string, en: string) => s
   switch (action) {
     case "starter-progress":
       return tr("团队现在忙到哪一步了？有没有跑偏", "What is the main session doing right now? Is it off track?");
+    case "starter-scout":
+      return tr("/scout 帮我自动去 GitHub 查找比对更先进、可吸收的开源技术方案", "/scout Search GitHub for better open-source solutions to compare and adopt");
     case "starter-check":
       return tr("帮我核对一下：刚才有没有漏掉什么", "Check for gaps: review current goals, completed items, and omissions, and tell me what is still missing.");
     case "starter-next":
@@ -136,48 +138,39 @@ export function optionsHtml(
 
 export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { tr, esc } = helpers;
-  const modeDisabled = Boolean(vm.loadingText || vm.busy || vm.remoteMode === true) ? " disabled" : "";
-  const modeLabel = vm.strategyMode === "active"
-    ? tr("🚀 积极", "🚀 Active")
-    : tr("🛡️ 稳定", "🛡️ Stable");
-  const compact = vm.compactLayout === true;
-  const adviceActive = !vm.memoryBookOpen && vm.adviceView === true;
-  const chatActive = !vm.memoryBookOpen && !adviceActive;
-  const adviceDot = (vm.adviceCount ?? 0) > 0
-    ? `<span class="t3-comp-advice-dot" aria-label="${esc(tr("有待看建议", "Pending advice"))}">•</span>` : "";
-  return `<div class="t3-comp-topbar">` +
-    `<button type="button" class="t3-comp-topbar-tab${chatActive ? " is-active" : ""}" data-bubble-action="view-chat" aria-pressed="${esc(String(chatActive))}">${esc(tr("对话", "Chat"))}</button>` +
-    `<button type="button" class="t3-comp-topbar-tab${adviceActive ? " is-active" : ""}" data-bubble-action="view-advice" aria-pressed="${esc(String(adviceActive))}">${esc(tr("建议", "Advice"))}${adviceDot}</button>` +
-    `<button type="button" class="t3-comp-topbar-tab${vm.memoryBookOpen ? " is-active" : ""}${vm.memoryAttention ? " is-attention" : ""}" data-bubble-action="view-steward" aria-pressed="${esc(String(Boolean(vm.memoryBookOpen)))}">${esc(tr("记忆", "Memory"))}</button>` +
-    `<button type="button" class="t3-comp-mode-capsule" data-bubble-action="strategy-mode-toggle"${modeDisabled}>${esc(modeLabel)}</button>` +
-    `<div class="t3-comp-layout-seg" role="group" aria-label="${esc(tr("布局模式切换", "Layout mode"))}">` +
-    `<button type="button" class="t3-comp-layout-btn${!compact ? " is-active" : ""}" data-bubble-action="layout-wide" aria-pressed="${esc(String(!compact))}">${esc(tr("◫ 宽屏双栏", "◫ Split"))}</button>` +
-    `<button type="button" class="t3-comp-layout-btn${compact ? " is-active" : ""}" data-bubble-action="layout-compact" aria-pressed="${esc(String(compact))}">${esc(tr("▭ 窄窗双 Tab", "▭ Tabs"))}</button></div>` +
-    `<span class="t3-comp-topbar-spacer"></span>` +
-    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="chat-clear" title="${esc(tr("新开一聊", "New chat"))}" aria-label="${esc(tr("新开一聊", "New chat"))}"${vm.busy ? " disabled" : ""}>↺</button>` +
-    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="toggle-dock" aria-label="${esc(tr("浮窗/通栏切换", "Toggle floating/docked"))}">◫</button>` +
-    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="wiki-panorama-open" title="${esc(tr("打开项目全景台", "Open project panorama"))}" aria-label="${esc(tr("打开项目全景台", "Open project panorama"))}">⛶</button>` +
-    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="open-settings" aria-label="${esc(tr("设置", "Settings"))}">⚙</button>` +
-    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="close" aria-label="${esc(tr("关闭", "Close"))}">×</button>` +
-    `</div>`;
+  const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
+  const hasAlert = Boolean(vm.adviceCount && vm.adviceCount > 0) || vm.memoryAttention === true;
+  const navItems: readonly (readonly [string, string, string])[] = [
+    ["chat", "侧聊", "Chat"], ["arch", "架构", "Arch"], ["reqs", "功能", "Features"],
+    ["rules", "边界", "Rules"], ["changes", "改动", "Changes"], ["memory", "记忆", "Memory"],
+  ];
+  const navHtml = navItems.map(([key, zh, en]) => {
+    const on = page === key;
+    const alertCls = key === "chat" && hasAlert ? " has-alert" : "";
+    return `<button type="button" class="t3-comp-nav-btn${on ? " on" : ""}${alertCls}" role="tab" tabindex="${on ? "0" : "-1"}" data-bubble-action="nav-page" data-page="${esc(key)}" aria-selected="${esc(String(on))}">${esc(tr(zh, en))}</button>`;
+  }).join("");
+  const liveLabel = vm.remoteMode === true ? tr("只读旁听", "Read-only") : tr("旁听中", "Listening");
+  const setOn = page === "settings";
+  return `<header class="t3-comp-topbar">` +
+    `<nav class="t3-comp-nav" role="tablist" aria-label="${esc(tr("工作台页面", "Studio pages"))}">${navHtml}</nav>` +
+    `<div class="t3-comp-top-right">` +
+    `<span class="t3-comp-live-chip"><span class="t3-comp-live-dot" aria-hidden="true"></span>${esc(liveLabel)}</span>` +
+    `<button type="button" class="t3-comp-icon-btn${setOn ? " on" : ""}" data-bubble-action="nav-page" data-page="settings" title="${esc(tr("设置（底座与模型）", "Settings (provider & model)"))}" aria-label="${esc(tr("设置", "Settings"))}" aria-pressed="${esc(String(setOn))}">⚙</button>` +
+    `<button type="button" class="t3-comp-icon-btn" data-bubble-action="close" title="${esc(tr("收起", "Close"))}" aria-label="${esc(tr("收起", "Close"))}">×</button>` +
+    `</div></header>`;
 }
 
 export function renderChatPaneHead(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   if (vm.memoryBookOpen) return "";
   const { tr, esc } = helpers;
   const clearDisabled = vm.busy ? " disabled" : "";
-  const listenText = vm.remoteMode === true
-    ? tr("远端会话只读旁听 · 不影响主会话", "Remote read-only listening · won't affect main chat")
-    : tr("已读取主会话最新进展 · 不影响主会话", "Reading main session updates · won't affect main chat");
-  return `<div class="t3-comp-pane-bar">` +
-    `<span class="t3-comp-pane-title">${esc(tr("💬 侧边私聊（仅聊天内容）", "💬 Side-chat (pure chat)"))}</span>` +
-    `<span class="t3-comp-pane-acts">` +
-    `<span class="t3-comp-pill is-blue">${esc(tr("⚡ Muse 实时旁听", "⚡ Muse live"))}</span>` +
-    `<button type="button" class="t3-comp-strip-btn" data-bubble-action="chat-clear"${clearDisabled}>${esc(tr("清屏", "Clear"))}</button>` +
-    `</span></div>` +
-    `<div class="t3-comp-listen-strip">` +
-    `<span class="t3-comp-listen-main"><span class="t3-comp-listen-dot" aria-hidden="true"></span><span>${esc(listenText)}</span></span>` +
-    `<span class="t3-comp-listen-tag">${esc(tr("0 干扰", "0 noise"))}</span></div>`;
+  const label = vm.remoteMode === true
+    ? tr("侧边私聊 · 远端只读旁听", "Side-chat · remote read-only")
+    : tr("侧边私聊 · 不影响主会话", "Side-chat · won't affect main chat");
+  return `<div class="t3-comp-subhead">` +
+    `<span class="t3-comp-eyebrow">${esc(label)}</span>` +
+    `<button type="button" class="t3-comp-ghost" data-bubble-action="chat-clear"${clearDisabled}>${esc(tr("清屏", "Clear"))}</button>` +
+    `</div>`;
 }
 
 export function renderL2PauseBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
@@ -200,41 +193,33 @@ export function renderQuickChips(vm: BubbleViewModel, helpers: BubbleEscHelpers)
   const busy = Boolean(vm.loadingText || vm.busy);
   const busyDisabled = busy ? " disabled" : "";
   const cards: readonly (readonly [string, string, string, string])[] = [
-    ["starter-progress", "is-green", tr("问进度", "Check progress"), tr("梳理当前做到哪一步、还差什么收尾", "Summarize progress and what remains")],
-    ["starter-next", "is-blue", tr("立项拍板", "Decide next"), tr("给出 3 选 1 推荐方案与边界取舍", "Compare 3 options with clear trade-offs")],
-    ["starter-check", "is-amber", tr("查漏防偏", "Spot gaps"), tr("核对有没有偏离需求、漏测或碰红线", "Check scope drift, missing tests, or redlines")],
+    ["starter-progress", "is-green", tr("问进度", "Check progress"), tr("看开发完成度与待收尾项", "See completion and remaining items")],
+    ["starter-scout", "is-blue", tr("查更好方案", "Scout better"), tr("自动去 GitHub 找更先进的开源方案比对，提炼可吸收亮点", "Search GitHub for better open-source solutions to adopt")],
+    ["starter-check", "is-amber", tr("查漏防偏", "Spot gaps"), tr("核对有没有漏测或碰红线", "Check missing tests or redlines")],
   ];
   const cardsHtml = cards.map(([action, tone, label, sub]) =>
-    `<div class="t3-comp-hero-card ${tone}${busy ? " is-disabled" : ""}">` +
-    `<div class="t3-comp-hero-card-top">` +
-    `<button type="button" class="t3-comp-hero-card-btn" data-bubble-action="${esc(action)}" aria-describedby="t3-comp-hero-sub-${esc(action)}"${busyDisabled}>${esc(label)}</button>` +
-    `<span class="t3-comp-hero-card-arrow" aria-hidden="true">→</span></div>` +
-    `<p class="t3-comp-hero-card-sub" id="t3-comp-hero-sub-${esc(action)}">${esc(sub)}</p></div>`).join("");
-  return `<div class="t3-comp-quick-chips">` +
-    `<div class="t3-comp-hero-head"><h3 class="t3-comp-hero-title">${esc(tr("侧聊只聊人话，建议与草稿在右侧独立箱", "Pure side-chat on the left; advice & drafts live on the right"))}</h3>` +
-    `<p class="t3-comp-hero-sub">${esc(tr("选一个焦点问句直接开聊，不会发给主会话", "Pick a focus card to chat privately without touching the main session"))}</p></div>` +
-    `<div class="t3-comp-hero-grid">${cardsHtml}</div></div>`;
+    `<div class="t3-comp-starter ${tone}${busy ? " is-disabled" : ""}">` +
+    `<button type="button" class="t3-comp-starter-btn" data-bubble-action="${esc(action)}"${busyDisabled}>${esc(label)}</button>` +
+    `<span class="t3-comp-starter-sub">${esc(sub)}</span></div>`).join("");
+  return `<div class="t3-comp-welcome"><div>` +
+    `<h2>${esc(tr("随时和我聊聊项目进展", "Chat about project progress anytime"))}</h2>` +
+    `<p>${esc(tr("我在旁听主会话，这里只留纯对话，不打扰主 AI 干活。", "Listening quietly — pure side-chat without disturbing the main AI."))}</p></div>` +
+    `<div class="t3-comp-starters">${cardsHtml}</div></div>`;
 }
 
-export function renderQuickSkillBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  const { tr, esc } = helpers;
-  const buttons = QUICK_BOT_ACTIONS.map((a) => {
-    const disabled = vm.loadingText || vm.busy || isBotSkillDisabled(vm.botSkills, a.intent);
-    return `<button type="button" class="t3-comp-quick-bar-btn" data-bubble-action="bot-skill-run" data-skill-intent="${esc(a.intent)}"${disabled ? " disabled" : ""}>${esc(tr(a.zh, a.en))}</button>`;
-  }).join("");
-  return `<div class="t3-comp-quick-bar" role="toolbar" aria-label="${esc(tr("对需求快捷行动", "Quick requirement actions"))}">${buttons}</div>`;
+export function renderQuickSkillBar(_vm: BubbleViewModel, _helpers: BubbleEscHelpers): string {
+  void QUICK_BOT_ACTIONS; void isBotSkillDisabled;
+  return "";
 }
 
 export function renderChatComposerMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { tr, esc } = helpers;
-  const busyDisabled = Boolean(vm.loadingText || vm.busy) ? " disabled" : "";
-  return `<div class="t3-comp-ask-form t3-comp-composer">` +
-    `<input class="t3-comp-bubble-input" type="text" data-bubble-input="true" value="${esc(vm.askDraft ?? "")}" placeholder="${esc(tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…"))}">` +
-    `<div class="t3-comp-composer-row">` +
-    `<button type="button" class="t3-comp-slash-btn" data-bubble-action="open-armory" aria-label="${esc(tr("/ 兵器库", "/ Armory"))}">/</button>` +
-    `<select class="t3-comp-model-capsule" data-bubble-setting="modelOverride" aria-label="${esc(tr("模型", "Model"))}">${optionsHtml(vm.modelOptions, vm.modelValue, esc)}</select>` +
+  const busyDisabled = (vm.loadingText || vm.busy) ? " disabled" : "";
+  return `<div class="t3-comp-composer">` +
+    `<button type="button" class="t3-comp-slash-btn" data-bubble-action="open-armory" aria-label="${esc(tr("/ 指令菜单", "/ Commands"))}">/</button>` +
+    `<input class="t3-comp-bubble-input" type="text" data-bubble-input="true" value="${esc(vm.askDraft ?? "")}" placeholder="${esc(tr("随时侧聊探讨，不会发给主会话…", "Chat privately here — never sent to main chat…"))}">` +
     `<button type="button" class="t3-comp-bubble-ask" data-bubble-action="bubble-ask"${busyDisabled} aria-label="${esc(tr("发送", "Send"))}">↑</button>` +
-    `</div></div>`;
+    `</div>`;
 }
 
 export function observationsOf(input: {
@@ -335,16 +320,20 @@ export function narrowDiscussionCard(final: unknown, tr: BubbleEscHelpers["tr"] 
   return { verdict, boundary, question, options: choices.map(({ label }, i) => ({ id: String(i + 1), label, recommended: i === picked })) };
 }
 
-export function renderDiscussionCardHtml(card: DiscussionCard, selectedId: string, esc: BubbleEscHelpers["esc"], tr: BubbleEscHelpers["tr"]): string {
+export function renderDiscussionCardHtml(card: DiscussionCard, selectedId: string, esc: BubbleEscHelpers["esc"], tr: BubbleEscHelpers["tr"], customText = ""): string {
   const options = card.options.map(o => {
     const badge = o.recommended ? `<span class="t3-comp-opt-badge">${esc(tr("推荐", "Recommended"))}</span>` : "";
     return `<div class="t3-comp-opt-item"><button type="button" class="t3-comp-discussion-choice" role="radio" aria-checked="${esc(String(o.id === selectedId))}" data-bubble-action="discussion-select" data-discussion-id="${esc(o.id)}">${esc(o.label)}</button>${badge}</div>`;
   }).join("");
-  return `<section class="t3-comp-discussion"><strong>${esc(tr("需先和你对齐（仅发给小人探讨，不发主会话）", "Decide together in private chat only"))}</strong>` +
-    `<p>${esc(card.boundary)}</p><b>${esc(card.question)}</b><div class="t3-comp-opt-cards" role="radiogroup" aria-label="${esc(card.question)}">${options}</div>` +
-    `<div class="t3-comp-bubble-actions"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="discussion-later">${esc(tr("稍后再说", "Later"))}</button>` +
-    `<button type="button" class="t3-comp-bubble-secondary" data-bubble-action="view-chat">${esc(tr("收起此卡", "Collapse card"))}</button>` +
-    `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="discussion-submit">${esc(tr("提交给小人探讨", "Discuss privately"))}</button></div></section>`;
+  const isCustom = selectedId === "custom";
+  const customOpt = `<div class="t3-comp-opt-item"><button type="button" class="t3-comp-discussion-choice" role="radio" aria-checked="${esc(String(isCustom))}" data-bubble-action="discussion-select" data-discussion-id="custom">${esc(tr("自定义", "Custom"))}</button></div>`;
+  const customBox = isCustom
+    ? `<input type="text" class="t3-comp-discussion-custom-input" data-discussion-custom-input="true" value="${esc(customText)}" placeholder="${esc(tr("输入你的决定…", "Type your decision…"))}">`
+    : "";
+  return `<section class="t3-comp-discussion"><strong>${esc(tr("需先和你对齐（仅私聊探讨）", "Decide together in private chat only"))}</strong>` +
+    `<p>${esc(card.boundary)}</p><b>${esc(card.question)}</b><div class="t3-comp-opt-cards" role="radiogroup" aria-label="${esc(card.question)}">${options}${customOpt}</div>${customBox}` +
+    `<div class="t3-comp-row-end"><button type="button" class="t3-comp-mbtn" data-bubble-action="discussion-later">${esc(tr("稍后", "Later"))}</button>` +
+    `<button type="button" class="t3-comp-mbtn soft" data-bubble-action="discussion-submit">${esc(tr("记下并继续聊", "Note & continue"))}</button></div></section>`;
 }
 
 export function discussionForSnapshot(state: CompanionViewState, tr: BubbleEscHelpers["tr"]): DiscussionCard | null {

@@ -33,7 +33,7 @@ impl HubRouter {
         }
         if matches!(
             action,
-            "companion:wiki:dismissAlert" | "companion:wiki:compile"
+            "companion:wiki:dismissAlert" | "companion:wiki:compile" | "companion:wiki:boundarySet"
         ) && p["remote"] == true
         {
             return Err(err_json("REMOTE_READONLY", "Remote wiki is read-only"));
@@ -62,6 +62,7 @@ impl HubRouter {
             | "companion:wiki:get"
             | "companion:wiki:dismissAlert"
             | "companion:wiki:compile"
+            | "companion:wiki:boundarySet"
             | "companion:thread:state"
             | "companion:thread:reportRemoteProjection"
             | "companion:analyze"
@@ -89,7 +90,9 @@ impl HubRouter {
             }
             if matches!(
                 action,
-                "companion:wiki:dismissAlert" | "companion:wiki:compile"
+                "companion:wiki:dismissAlert"
+                    | "companion:wiki:compile"
+                    | "companion:wiki:boundarySet"
             ) {
                 return Err(err_json("REMOTE_READONLY", "Remote wiki is read-only"));
             }
@@ -548,6 +551,87 @@ mod tests {
                 .prepare_companion("companion:wiki:compile", &mut remote)
                 .err()
                 .ok_or("expected remote readonly")?["code"],
+            "REMOTE_READONLY"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn companion_wiki_boundary_set_route_and_remote_readonly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("companion-wiki-boundary-set")?;
+        let builtin = dir.0.join("builtin");
+        std::fs::create_dir(&builtin)?;
+        let (router, _) = make_test_router(&dir.0, &builtin)?;
+        let id = "t3-hub-companion";
+
+        assert_eq!(
+            router.dispatch("companion:wiki:boundarySet", json!({}), false)["code"],
+            "PLUGIN_DISABLED"
+        );
+
+        router.plugin_host.install(InstallRequest {
+            id: Some(id.into()),
+            ..Default::default()
+        })?;
+        router.plugin_host.set_enabled(id, true)?;
+
+        assert_eq!(
+            router
+                .prepare_companion(
+                    "companion:wiki:boundarySet",
+                    &mut json!({"remote": true, "op": "customAdd", "plainText": "禁止越权写入"})
+                )
+                .err()
+                .ok_or("expected remote readonly")?["code"],
+            "REMOTE_READONLY"
+        );
+
+        let root = dir.0.join("proj");
+        std::fs::create_dir(&root)?;
+        std::fs::write(dir.0.join("environment-id"), "host")?;
+        let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY,workspace_root TEXT,title TEXT,deleted_at TEXT) STRICT;
+             CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,project_id TEXT,title TEXT,default_provider TEXT,updated_at TEXT,payload_json TEXT) STRICT;
+             INSERT INTO orchestration_v2_projection_threads VALUES('t','p','fixture','codex','2026-12-10','{}');",
+        )?;
+        db.execute(
+            "INSERT INTO projection_projects VALUES ('p',?1,'fixture',NULL)",
+            [root.to_string_lossy().as_ref()],
+        )?;
+
+        let mut local = json!({
+            "scope": {"threadId": "t"},
+            "op": "customAdd",
+            "plainText": "禁止绕过审批流",
+            "statePath": "/forged",
+            "vaultDir": "/forged"
+        });
+        router
+            .prepare_companion("companion:wiki:boundarySet", &mut local)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(local["environmentId"], "local");
+        assert_eq!(local["projectId"], "p");
+        assert_eq!(local["projectRoot"], json!(root));
+        assert_eq!(local["op"], "customAdd");
+        assert_eq!(local["plainText"], "禁止绕过审批流");
+        assert_eq!(local["statePath"], json!(dir.0.join("statev2.sqlite")));
+        assert!(local.get("vaultDir").is_none());
+
+        let mut remote_bound = json!({
+            "environmentId": "remote",
+            "threadId": "t",
+            "projectId": "p",
+            "worktreeId": "remote-w",
+            "op": "confirm",
+            "boundaryId": "b1"
+        });
+        assert_eq!(
+            router
+                .prepare_companion("companion:wiki:boundarySet", &mut remote_bound)
+                .err()
+                .ok_or("expected remote readonly on bound branch")?["code"],
             "REMOTE_READONLY"
         );
         Ok(())

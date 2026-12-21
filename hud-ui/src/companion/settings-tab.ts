@@ -269,3 +269,62 @@ export function updateSettingsControls(el: HTMLElement, vm: CompanionSettingsVie
   const route = el.querySelector("[data-companion-route]");
   if (routeChanged && route) route.outerHTML = renderRoute(vm, h);
 }
+
+/** Inline Page 7 Studio Settings — keeps badges inline-flex and never stretches them to block. */
+export function renderInlineStudioSettings(vm: CompanionSettingsViewState, h: SettingsHelpers): string {
+  const { tr, esc } = h;
+  const s = vm.settings;
+  const head = `<div class="t3-comp-phead"><div><h3>${esc(tr("小人设置", "Companion settings"))}</h3>` +
+    `<p>${esc(tr("底座、模型选择与偏好开关统一收在这里，平时侧聊和看板保持绝对清爽", "Provider, model, and preference controls live here so chat stays clean"))}</p></div></div>`;
+  if (!s) {
+    return `<div class="t3-comp-page">${head}<div class="t3-comp-set-box"><div class="t3-comp-set-row">` +
+      `<div><strong>${esc(tr("正在加载设置…", "Loading settings…"))}</strong>` +
+      `<span class="t3-comp-set-desc">${esc(vm.errorText || tr("稍等片刻", "Please wait"))}</span></div></div></div></div>`;
+  }
+  const opts = (pairs: ReadonlyArray<readonly [string, string]>, current: string): string =>
+    pairs.map(([v, label]) => `<option value="${esc(v)}"${v === current ? " selected" : ""}>${esc(label)}</option>`).join("");
+  const modelPairs: Array<readonly [string, string]> = vm.models
+    .filter((m) => m.backend === s.backend)
+    .map((m) => [m.modelId, `${m.modelId} · ${m.effort}${m.default ? " ★" : ""}`] as readonly [string, string]);
+  if (!modelPairs.some(([v]) => v === s.modelId)) modelPairs.unshift([s.modelId, s.modelId]);
+  const effortPairs: ReadonlyArray<readonly [string, string]> = (["low", "medium", "high", "xhigh", "max"] as const).map(
+    (e) => [e, e] as readonly [string, string],
+  );
+  const busyDis = vm.busyOp === "config" ? " disabled" : "";
+  const modeDis = vm.busyOp === "config" || vm.remoteMode === true ? " disabled" : "";
+  const mode = vm.strategyMode === "active" ? "active" : "stable";
+  const autoPopup = s.supervision.autoPopupOnAsk === true;
+  const skin = s.skin === "claude-pixel" ? "claude-pixel" : "muse-3d";
+  const remoteNote = vm.remoteMode === true
+    ? `<span class="t3-comp-set-desc">${esc(tr("远端会话只读：合作风格仅本机项目会话可改", "Remote read-only: change style in a local session"))}</span>`
+    : `<span class="t3-comp-set-desc">${esc(tr("稳定模式遇边界先问你；积极模式主动给更多优化建议", "Stable asks before boundaries; Active suggests more improvements"))}</span>`;
+  return `<div class="t3-comp-page">${head}` +
+    (vm.errorText ? `<p class="t3-comp-bubble-error" role="alert">${esc(vm.errorText)}</p>` : "") +
+    `<div class="t3-comp-set-box">` +
+    `<div class="t3-comp-set-row"><div><strong>${esc(tr("底座（Provider）", "Provider"))} <span class="t3-comp-tag is-blue">${esc(tr("已从底栏移入", "Moved here"))}</span></strong>` +
+    `<span class="t3-comp-set-desc">${esc(tr("切换后下方思考模型自动过滤并联动保存", "Switching updates and persists a paired model below"))}</span></div>` +
+    `<select class="t3-comp-sel" data-studio-setting="backend" aria-label="${esc(tr("底座", "Provider"))}"${busyDis}>${opts(BACKEND_OPTIONS, s.backend)}</select></div>` +
+    `<div class="t3-comp-set-row"><div><strong>${esc(tr("思考模型（Model）", "Model"))}</strong>` +
+    `<span class="t3-comp-set-desc">${esc(tr("用于侧聊、全仓大白话整理与后台提醒", "Used for side-chat, repo summaries, and background nudges"))}</span></div>` +
+    `<select class="t3-comp-sel" data-studio-setting="modelId" aria-label="${esc(tr("思考模型", "Model"))}"${busyDis}>${opts(modelPairs, s.modelId)}</select></div>` +
+    `<div class="t3-comp-set-row"><div><strong>${esc(tr("思考档位（Effort）", "Effort"))}</strong>` +
+    `<span class="t3-comp-set-desc">${esc(tr("按需调节推理深度与响应速度", "Balance reasoning depth and response speed"))}</span></div>` +
+    `<select class="t3-comp-sel" data-studio-setting="effort" aria-label="${esc(tr("思考档位", "Effort"))}"${busyDis}>${opts(effortPairs, s.effort)}</select></div>` +
+    `<div class="t3-comp-set-row"><div><strong>${esc(tr("合作风格", "Collaboration style"))}</strong>${remoteNote}</div>` +
+    `<div class="t3-comp-seg" role="group" aria-label="${esc(tr("合作风格", "Collaboration style"))}">` +
+    `<button type="button"${mode === "stable" ? ' class="on"' : ""} data-bubble-action="strategy-mode-set" data-mode="stable" aria-pressed="${esc(String(mode === "stable"))}"${modeDis}>${esc(tr("🛡️ 稳定", "🛡️ Stable"))}</button>` +
+    `<button type="button"${mode === "active" ? ' class="on"' : ""} data-bubble-action="strategy-mode-set" data-mode="active" aria-pressed="${esc(String(mode === "active"))}"${modeDis}>${esc(tr("🚀 积极", "🚀 Active"))}</button>` +
+    `</div></div>` +
+    `<div class="t3-comp-set-row"><div><strong>${esc(tr("高风险 / 待拍板自动提醒", "High-risk & decision alerts"))}</strong>` +
+    `<span class="t3-comp-set-desc">${esc(tr("只在右侧「建议与草稿」温和提示，绝不盖住历史聊天", "Appears gently in the right tray without covering chat history"))}</span></div>` +
+    `<button type="button" class="t3-comp-sw${autoPopup ? " on" : ""}" role="switch" aria-checked="${esc(String(autoPopup))}" aria-label="${esc(tr("高风险 / 待拍板自动提醒", "High-risk & decision alerts"))}" data-bubble-action="studio-toggle-autopopup"${busyDis}></button></div>` +
+    `<div class="t3-comp-set-row"><div><strong>${esc(tr("小人外观", "Companion skin"))}</strong>` +
+    `<span class="t3-comp-set-desc">${esc(tr("切换桌面右下角小人形象", "Choose the mascot appearance"))}</span></div>` +
+    `<div class="t3-comp-seg" role="group" aria-label="${esc(tr("小人外观", "Companion skin"))}">` +
+    `<button type="button"${skin === "muse-3d" ? ' class="on"' : ""} data-bubble-action="studio-skin-set" data-skin="muse-3d" aria-pressed="${esc(String(skin === "muse-3d"))}"${busyDis}>${esc(tr("Muse 团子", "Muse plush"))}</button>` +
+    `<button type="button"${skin === "claude-pixel" ? ' class="on"' : ""} data-bubble-action="studio-skin-set" data-skin="claude-pixel" aria-pressed="${esc(String(skin === "claude-pixel"))}"${busyDis}>${esc(tr("Claude 小橘人", "Claude pixel"))}</button>` +
+    `</div></div>` +
+    `</div>` +
+    `<div class="t3-comp-row-end"><button type="button" class="t3-comp-mbtn" data-bubble-action="open-drawer-settings">${esc(tr("更多高级脱敏与诊断 ↗", "More redaction & diagnostics ↗"))}</button></div>` +
+    `</div>`;
+}

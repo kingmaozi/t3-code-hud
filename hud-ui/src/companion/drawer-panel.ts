@@ -247,7 +247,7 @@ export interface ParsedWikiBoards {
 
 const stripBullet = (s: string): string => s.trim().replace(/^[-*•]\s*/, "").replace(/^#+\s*/, "").trim();
 export function cleanBossText(raw: string): string {
-  return raw.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/^(?:R\d+[a-z]?|#\d+)\s*[:：·.-]?\s+/i, "").replace(/\s+/g, " ").trim();
+  return raw.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/\[(?:小人锁定|T3 Memory 只读|已实现|进行中|待拍板|已推翻|superseded)\]/g, "").replace(/^(?:R\d+[a-z]?|#\d+)\s*[:：·.-]?\s+/i, "").replace(/\s+/g, " ").trim();
 }
 const ruleNormKey = (s: string): string => s.replace(/\[(?:小人锁定|T3 Memory 只读)\]/g, "").replace(/\s+/g, "").trim();
 const docBody = (input: PanoramaWikiInput, slug: string): string => input.wikiData?.docs?.find((d) => d.slug === slug)?.bodyMd ?? "";

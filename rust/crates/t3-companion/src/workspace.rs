@@ -3,10 +3,10 @@ use crate::{
     Error, Result, ScopeKey,
     sync::{columns, latest_run_order},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ffi::OsString,
     fs,
     io::Read,
@@ -17,7 +17,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
-use t3_core::SafePathGuard;
+use t3_core::{SafePathGuard, sha256_hex};
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,6 +157,126 @@ pub struct SiblingThread {
     pub status: Option<String>,
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScanModule {
+    pub path: String,
+    pub file_count: usize,
+    pub extensions: Vec<String>,
+}
+
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectScanSnapshot {
+    pub modules: Vec<ProjectScanModule>,
+    pub dirs: Vec<String>,
+    pub scanned_files_count: usize,
+    pub scanned_dirs_count: usize,
+    pub doc_headings: Vec<String>,
+    pub recent_commits: Vec<String>,
+    pub plan_completed: usize,
+    pub plan_total: usize,
+    pub truncated: bool,
+}
+
+impl ProjectScanSnapshot {
+    #[must_use]
+    pub fn overall_completion_pct(&self) -> u64 {
+        if self.plan_total > 0 {
+            ((self.plan_completed as u128 * 100) / (self.plan_total as u128)).min(100) as u64
+        } else {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn digest(&self) -> String {
+        let mut dirs = self.dirs.clone();
+        dirs.sort();
+        let mut modules = self.modules.clone();
+        for m in &mut modules {
+            m.extensions.sort();
+        }
+        modules.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.file_count.cmp(&b.file_count))
+                .then_with(|| a.extensions.cmp(&b.extensions))
+        });
+        let mut doc_headings = self.doc_headings.clone();
+        doc_headings.sort();
+        let mut recent_commits = self.recent_commits.clone();
+        recent_commits.sort();
+        let bytes = serde_json::to_vec(&(
+            dirs,
+            modules,
+            doc_headings,
+            recent_commits,
+            self.plan_completed,
+            self.plan_total,
+            self.scanned_files_count,
+        ))
+        .unwrap_or_default();
+        sha256_hex(&bytes)
+    }
+}
+
+fn is_binary_or_media_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "ico"
+            | "bmp"
+            | "tiff"
+            | "avif"
+            | "heic"
+            | "pdf"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "zst"
+            | "7z"
+            | "rar"
+            | "mp3"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "mkv"
+            | "wav"
+            | "flac"
+            | "ogg"
+            | "webm"
+            | "m4a"
+            | "wasm"
+            | "bin"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "a"
+            | "o"
+            | "lib"
+            | "class"
+            | "jar"
+            | "pyc"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "db"
+            | "sqlite"
+            | "sqlite3"
+    )
+}
+
 pub struct Workspace<'a> {
     guard: SafePathGuard,
     scope: &'a ScopeKey,
@@ -180,6 +300,202 @@ impl<'a> Workspace<'a> {
     }
     pub fn summary(&self) -> WorkspaceSummary {
         self.summary_inner(true)
+    }
+    pub fn project_scan_snapshot(
+        &self,
+        plan_completed: usize,
+        plan_total: usize,
+    ) -> ProjectScanSnapshot {
+        const MAX_VISITED_DIRS: usize = 200;
+        const MAX_COUNTED_FILES: usize = 800;
+        const MAX_SCAN_SNAPSHOT_BYTES: usize = 32 * 1024;
+
+        if !still_bound(&self.guard) {
+            return ProjectScanSnapshot {
+                plan_completed,
+                plan_total,
+                ..ProjectScanSnapshot::default()
+            };
+        }
+
+        let mut queue = VecDeque::new();
+        queue.push_back((String::new(), 0usize));
+
+        let mut scanned_dirs_count = 0usize;
+        let mut scanned_files_count = 0usize;
+        let mut truncated = false;
+        let mut dirs = Vec::new();
+        let mut module_map: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+        let mut readme_files = Vec::new();
+        let mut docs_files = Vec::new();
+
+        'bfs: while let Some((rel, depth)) = queue.pop_front() {
+            if !rel.is_empty() {
+                if scanned_dirs_count >= MAX_VISITED_DIRS {
+                    truncated = true;
+                    break;
+                }
+                scanned_dirs_count += 1;
+                dirs.push(clip(&rel, 200).to_owned());
+            }
+            let Ok(entries) = list(&self.guard, &rel, 1025) else {
+                continue;
+            };
+            if entries.len() > 1024 {
+                truncated = true;
+            }
+            for entry in entries.into_iter().take(1024) {
+                let is_dir = entry.ends_with('/');
+                let clean_rel = entry.strip_suffix('/').unwrap_or(&entry);
+                if clean_rel.is_empty()
+                    || is_denied_rel_path(clean_rel)
+                    || clean_rel.split('/').any(|part| part.starts_with('.'))
+                {
+                    continue;
+                }
+                if is_dir {
+                    if depth < 3 {
+                        queue.push_back((clean_rel.to_owned(), depth + 1));
+                    }
+                    continue;
+                }
+
+                let file_name = clean_rel.rsplit('/').next().unwrap_or(clean_rel);
+                let ext_lower = Path::new(file_name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                if let Some(ref ext) = ext_lower
+                    && is_binary_or_media_ext(ext)
+                {
+                    continue;
+                }
+
+                if scanned_files_count >= MAX_COUNTED_FILES {
+                    truncated = true;
+                    break 'bfs;
+                }
+                scanned_files_count += 1;
+
+                let parts: Vec<&str> = clean_rel.split('/').collect();
+                let dir_parts = &parts[..parts.len().saturating_sub(1)];
+                if let Some(&first) = dir_parts.first() {
+                    let entry1 = module_map.entry(clip(first, 200).to_owned()).or_default();
+                    entry1.0 += 1;
+                    if let Some(ref ext) = ext_lower
+                        && !ext.is_empty()
+                        && ext.len() <= 24
+                        && entry1.1.len() < 16
+                    {
+                        entry1.1.insert(ext.clone());
+                    }
+                    if let Some(&second) = dir_parts.get(1) {
+                        let two = clip(&format!("{first}/{second}"), 200).to_owned();
+                        let entry2 = module_map.entry(two).or_default();
+                        entry2.0 += 1;
+                        if let Some(ref ext) = ext_lower
+                            && !ext.is_empty()
+                            && ext.len() <= 24
+                            && entry2.1.len() < 16
+                        {
+                            entry2.1.insert(ext.clone());
+                        }
+                    }
+                }
+
+                if depth == 0
+                    && (clean_rel.eq_ignore_ascii_case("README.md")
+                        || clean_rel.eq_ignore_ascii_case("README.zh-CN.md"))
+                {
+                    readme_files.push(clean_rel.to_owned());
+                } else if depth <= 2
+                    && (rel == "docs" || rel.starts_with("docs/"))
+                    && clean_rel.to_ascii_lowercase().ends_with(".md")
+                    && docs_files.len() < 24
+                {
+                    docs_files.push(clean_rel.to_owned());
+                }
+            }
+        }
+
+        dirs.sort();
+        dirs.dedup();
+        dirs.truncate(100);
+
+        let modules: Vec<ProjectScanModule> = module_map
+            .into_iter()
+            .take(48)
+            .map(|(path, (file_count, exts))| ProjectScanModule {
+                path,
+                file_count,
+                extensions: exts.into_iter().collect(),
+            })
+            .collect();
+
+        readme_files.sort();
+        docs_files.sort();
+        let mut doc_headings = Vec::new();
+        'docs: for doc_path in readme_files.into_iter().chain(docs_files) {
+            if doc_headings.len() >= 20 {
+                break;
+            }
+            let Ok(text) = file_text(&self.guard, &doc_path) else {
+                continue;
+            };
+            for line in clip(&text, 32768).lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("# ") || trimmed.starts_with("## ") {
+                    doc_headings.push(clip(trimmed, 160).to_owned());
+                    if doc_headings.len() >= 20 {
+                        break 'docs;
+                    }
+                }
+            }
+        }
+
+        let recent_commits = if let Some(mut git) = git_status(&self.guard) {
+            git.read_log(&self.guard);
+            git.snapshot
+                .recent_commits
+                .into_iter()
+                .take(10)
+                .map(|s| clip(&s, 512).to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut snapshot = ProjectScanSnapshot {
+            modules,
+            dirs,
+            scanned_files_count,
+            scanned_dirs_count,
+            doc_headings,
+            recent_commits,
+            plan_completed,
+            plan_total,
+            truncated,
+        };
+
+        while serde_json::to_vec(&snapshot)
+            .map(|b| b.len() > MAX_SCAN_SNAPSHOT_BYTES)
+            .unwrap_or(false)
+        {
+            snapshot.truncated = true;
+            if !snapshot.dirs.is_empty() {
+                snapshot.dirs.pop();
+            } else if !snapshot.modules.is_empty() {
+                snapshot.modules.pop();
+            } else if !snapshot.doc_headings.is_empty() {
+                snapshot.doc_headings.pop();
+            } else if !snapshot.recent_commits.is_empty() {
+                snapshot.recent_commits.pop();
+            } else {
+                break;
+            }
+        }
+
+        snapshot
     }
     pub(crate) fn summary_fresh(&self) -> WorkspaceSummary {
         self.summary_inner(false)

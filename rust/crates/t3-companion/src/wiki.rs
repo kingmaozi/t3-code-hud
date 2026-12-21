@@ -18,6 +18,7 @@ pub(crate) const PAGES: [(&str, &str); 6] = [
     ("progress", "当前进度与待办"),
     ("log", "项目日志"),
 ];
+pub(crate) const CUSTOM_BOUNDARIES_HEADER: &str = "### [老板自定] 自定义业务边界";
 const MAX_INDEX_BYTES: usize = 2048;
 const MAX_REQUIREMENTS_BYTES: usize = 8192;
 const MAX_SECTION_BYTES: usize = 6144;
@@ -477,10 +478,834 @@ fn build_index(
 struct SyncView<'a> {
     project_key: &'a str,
     dir: &'a Path,
+    hub: &'a Path,
+    root: Option<&'a Path>,
+    state: Option<&'a Path>,
     available: bool,
     raw_refs: &'a [memory::HubBoundaryRef],
     fallback_compiled_by_llm: bool,
     fallback_mode: &'a str,
+}
+
+struct ProjectScanCtx<'a> {
+    project_key: &'a str,
+    hub: &'a Path,
+    root: Option<&'a Path>,
+    state: Option<&'a Path>,
+    overview_body: &'a str,
+}
+
+fn strip_heading_prefix(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some(inner) = s.strip_prefix('(')
+        && let Some((digits, rest)) = inner.split_once(')')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+    {
+        s = rest.trim();
+    } else if let Some(inner) = s.strip_prefix('（')
+        && let Some((digits, rest)) = inner.split_once('）')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+    {
+        s = rest.trim();
+    } else {
+        let after_digits = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        if after_digits.len() < s.len() {
+            s = after_digits.trim_start_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '.' | '、' | ')' | '）' | ':' | '：' | '-' | '—' | '·')
+            });
+        }
+    }
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        raw.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_overview_sections(
+    db: &mut Store,
+    s: &ScopeKey,
+    overview_body: &str,
+) -> Result<Vec<(String, String, String)>> {
+    let mut raw_sections: Vec<(String, Vec<String>)> = Vec::new();
+    for line in overview_body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## ")
+            && !rest.starts_with('#')
+        {
+            if raw_sections.len() >= 6 {
+                break;
+            }
+            raw_sections.push((strip_heading_prefix(rest).to_owned(), Vec::new()));
+            continue;
+        }
+        if trimmed.starts_with("# ") {
+            continue;
+        }
+        if let Some((_, body_lines)) = raw_sections.last_mut()
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+        {
+            let clean_line = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .unwrap_or(trimmed)
+                .trim();
+            if !clean_line.is_empty() {
+                body_lines.push(clean_line.to_owned());
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_sections.len());
+    for (raw_title, lines) in raw_sections {
+        let title = clip(&clean_text(db, s, &raw_title)?, 160).trim().to_owned();
+        if title.is_empty() {
+            continue;
+        }
+        let first_raw = lines.first().map_or("", String::as_str);
+        let joined_raw = lines.join(" ");
+        let summary = clip(&clean_text(db, s, first_raw)?, 160).trim().to_owned();
+        let role = clip(&clean_text(db, s, &joined_raw)?, 160)
+            .trim()
+            .to_owned();
+        out.push((title, summary, role));
+    }
+    Ok(out)
+}
+
+fn build_project_scan(db: &mut Store, s: &ScopeKey, ctx: ProjectScanCtx<'_>) -> Result<Value> {
+    let ws = ctx.root.and_then(|r| {
+        workspace::Workspace::local(s, r, ctx.hub, ctx.state.unwrap_or(Path::new("")))
+    });
+    let scan = ws
+        .as_ref()
+        .map(|w| {
+            let summary = w.summary();
+            w.project_scan_snapshot(summary.plan_completed, summary.plan_total)
+        })
+        .unwrap_or_default();
+    let overall = scan.overall_completion_pct();
+    let raw_status = if scan.plan_total > 0 {
+        format!("计划已完成 {}/{} 步", scan.plan_completed, scan.plan_total)
+    } else if scan.scanned_files_count > 0 {
+        "已扫描本地项目骨架，尚未记录计划步数".to_owned()
+    } else {
+        "暂无可扫描的本地项目文件".to_owned()
+    };
+    let status_summary = clip(&clean_text(db, s, &raw_status)?, 160).to_owned();
+
+    let llm_sections = parse_overview_sections(db, s, ctx.overview_body)?;
+    let mut scan_modules = Vec::new();
+    for m in &scan.modules {
+        let path_clean = clip(&clean_text(db, s, &m.path)?, 160).trim().to_owned();
+        if path_clean.is_empty() {
+            continue;
+        }
+        let mut exts = Vec::new();
+        for ext in &m.extensions {
+            let safe_ext = clip(&clean_text(db, s, ext)?, 24).trim().to_owned();
+            if !safe_ext.is_empty() {
+                exts.push(safe_ext);
+            }
+        }
+        let ext_label = if exts.is_empty() {
+            "无".to_owned()
+        } else {
+            exts.join("、")
+        };
+        let summary_raw = format!("该模块约 {} 个文件（扩展名 {}）", m.file_count, ext_label);
+        let role_raw = format!("扫描到的本地模块：{path_clean}");
+        let summary_clean = clip(&clean_text(db, s, &summary_raw)?, 160).to_owned();
+        let role_clean = clip(&clean_text(db, s, &role_raw)?, 160).to_owned();
+        scan_modules.push((path_clean, summary_clean, role_clean));
+    }
+
+    let count = llm_sections.len().max(scan_modules.len()).min(6);
+    let mut modules_out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let (name, summary, role) = match (llm_sections.get(idx), scan_modules.get(idx)) {
+            (Some((l_name, l_sum, l_role)), Some((_, s_sum, s_role))) => (
+                l_name.clone(),
+                if l_sum.is_empty() {
+                    s_sum.clone()
+                } else {
+                    l_sum.clone()
+                },
+                if l_role.is_empty() {
+                    s_role.clone()
+                } else {
+                    l_role.clone()
+                },
+            ),
+            (Some((l_name, l_sum, l_role)), None) => {
+                (l_name.clone(), l_sum.clone(), l_role.clone())
+            }
+            (None, Some((s_name, s_sum, s_role))) => {
+                (s_name.clone(), s_sum.clone(), s_role.clone())
+            }
+            (None, None) => continue,
+        };
+        modules_out.push(json!({
+            "step": format!("{:02}", modules_out.len() + 1),
+            "name": name,
+            "summary": summary,
+            "completionPct": overall,
+            "role": role,
+            "cooperation": "",
+            "nextStep": status_summary,
+        }));
+    }
+
+    let scanned_at_ms = db
+        .db
+        .query_row(
+            "SELECT updated_at_ms FROM companion_wiki_cursor WHERE project_key=?1",
+            [ctx.project_key],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .filter(|&ts| ts > 0)
+        .unwrap_or_else(now_epoch_ms);
+
+    Ok(json!({
+        "overallCompletionPct": overall,
+        "scannedModulesCount": modules_out.len(),
+        "scannedFilesCount": scan.scanned_files_count,
+        "scannedAtMs": scanned_at_ms,
+        "statusSummary": status_summary,
+        "modules": modules_out,
+    }))
+}
+
+pub(crate) fn boundary_id(source_kind: &str, canonical: &str) -> String {
+    let hex = sha256_hex(format!("{source_kind}\0{canonical}").as_bytes());
+    hex.get(..16).unwrap_or(&hex).to_owned()
+}
+
+struct BoundarySeed {
+    source_kind: &'static str,
+    level: &'static str,
+    canonical: String,
+    plain: String,
+    trigger: String,
+    tech: String,
+}
+
+struct BaseRule {
+    source_kind: &'static str,
+    level: &'static str,
+    canonical: String,
+    tech: String,
+}
+
+pub(crate) fn sync_boundaries(
+    db: &mut Store,
+    s: &ScopeKey,
+    k: &str,
+    safe_refs: &[memory::HubBoundaryRef],
+    boundaries_body: &str,
+) -> Result<()> {
+    let (_, locked_rules) = collect_goals_and_rules(db, s)?;
+    let mut base_rules = Vec::with_capacity(locked_rules.len() + safe_refs.len());
+    for rule in locked_rules {
+        base_rules.push(BaseRule {
+            source_kind: "locked",
+            level: "red",
+            canonical: rule.clone(),
+            tech: rule,
+        });
+    }
+    for r in safe_refs {
+        base_rules.push(BaseRule {
+            source_kind: "hub",
+            level: "amber",
+            canonical: format!("{}:{}", r.id, r.summary),
+            tech: r.summary.clone(),
+        });
+    }
+
+    let mut plain_lines: Vec<(String, String)> = Vec::new();
+    for line in boundaries_body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let item = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .unwrap_or(trimmed)
+            .trim();
+        if item.is_empty() || item.starts_with("老板自定：") {
+            continue;
+        }
+        let Some((before_arrow, _)) = item.split_once('→') else {
+            continue;
+        };
+        let trigger = clip(before_arrow.trim(), 240).to_owned();
+        let plain = clip(item, 320).to_owned();
+        if !plain.is_empty() {
+            plain_lines.push((plain, trigger));
+        }
+    }
+
+    let mut used_plain = vec![false; plain_lines.len()];
+    let mut matched_for_base: Vec<Option<usize>> = vec![None; base_rules.len()];
+
+    for (b_idx, base) in base_rules.iter().enumerate() {
+        let tech_trimmed = base.tech.trim();
+        if tech_trimmed.is_empty() {
+            continue;
+        }
+        let prefix12: String = tech_trimmed.chars().take(12).collect();
+        for (p_idx, (plain, _)) in plain_lines.iter().enumerate() {
+            if used_plain[p_idx] {
+                continue;
+            }
+            if plain.contains(tech_trimmed) || (!prefix12.is_empty() && plain.contains(&prefix12)) {
+                used_plain[p_idx] = true;
+                matched_for_base[b_idx] = Some(p_idx);
+                break;
+            }
+        }
+    }
+
+    let unmatched_bases: Vec<usize> = matched_for_base
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| m.is_none().then_some(idx))
+        .collect();
+    let unused_plains: Vec<usize> = used_plain
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &u)| (!u).then_some(idx))
+        .collect();
+
+    if !unmatched_bases.is_empty() && unmatched_bases.len() == unused_plains.len() {
+        for (b_idx, p_idx) in unmatched_bases.into_iter().zip(unused_plains) {
+            used_plain[p_idx] = true;
+            matched_for_base[b_idx] = Some(p_idx);
+        }
+    }
+
+    let mut seeds = Vec::new();
+    for (b_idx, base) in base_rules.into_iter().enumerate() {
+        let (plain, trigger) = if let Some(p_idx) = matched_for_base[b_idx] {
+            plain_lines[p_idx].clone()
+        } else {
+            (clip(&base.tech, 320).to_owned(), String::new())
+        };
+        seeds.push(BoundarySeed {
+            source_kind: base.source_kind,
+            level: base.level,
+            canonical: base.canonical,
+            plain,
+            trigger,
+            tech: base.tech,
+        });
+    }
+
+    for (p_idx, (plain, trigger)) in plain_lines.into_iter().enumerate() {
+        if !used_plain[p_idx] {
+            seeds.push(BoundarySeed {
+                source_kind: "hub",
+                level: "amber",
+                canonical: plain.clone(),
+                tech: plain.clone(),
+                plain,
+                trigger,
+            });
+        }
+    }
+
+    let mut prepared = Vec::with_capacity(seeds.len());
+    for seed in seeds {
+        if seed.plain.trim().is_empty() || seed.tech.trim().is_empty() {
+            continue;
+        }
+        if is_forgotten_for_wiki(db, s, &seed.plain)?
+            || is_forgotten_for_wiki(db, s, &seed.trigger)?
+            || is_forgotten_for_wiki(db, s, &seed.tech)?
+            || is_forgotten_for_wiki(db, s, &seed.canonical)?
+        {
+            continue;
+        }
+        let plain_clean = clip(&clean_text(db, s, seed.plain.trim())?, 320)
+            .trim()
+            .to_owned();
+        let tech_clean = clean_text(db, s, seed.tech.trim())?.trim().to_owned();
+        if plain_clean.is_empty() || tech_clean.is_empty() {
+            continue;
+        }
+        let trigger_clean = if seed.trigger.trim().is_empty() {
+            String::new()
+        } else {
+            clip(&clean_text(db, s, seed.trigger.trim())?, 240)
+                .trim()
+                .to_owned()
+        };
+        let bid = boundary_id(seed.source_kind, &seed.canonical);
+        prepared.push((
+            bid,
+            seed.level,
+            plain_clean,
+            trigger_clean,
+            tech_clean,
+            seed.source_kind,
+        ));
+    }
+
+    let now = db
+        .db
+        .query_row(
+            "SELECT updated_at_ms FROM companion_wiki_cursor WHERE project_key=?1",
+            [k],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .filter(|&ts| ts > 0)
+        .unwrap_or_else(now_epoch_ms);
+    let tx = db
+        .db
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let upsert_sql = "INSERT INTO companion_wiki_boundaries VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',1,?8,?9) \
+        ON CONFLICT(project_key,boundary_id) DO UPDATE SET \
+        level=excluded.level,plain_text=excluded.plain_text,trigger_text=excluded.trigger_text,\
+        tech_text=excluded.tech_text,source_kind=excluded.source_kind,revision=revision+1,\
+        updated_at_ms=excluded.updated_at_ms \
+        WHERE companion_wiki_boundaries.status='pending' \
+        AND (companion_wiki_boundaries.plain_text<>excluded.plain_text \
+          OR companion_wiki_boundaries.trigger_text<>excluded.trigger_text \
+          OR companion_wiki_boundaries.tech_text<>excluded.tech_text)";
+    for (bid, level, plain, trigger, tech, source_kind) in prepared {
+        if is_forgotten_for_wiki_conn(&tx, s, &plain)?
+            || is_forgotten_for_wiki_conn(&tx, s, &trigger)?
+            || is_forgotten_for_wiki_conn(&tx, s, &tech)?
+        {
+            continue;
+        }
+        tx.execute(
+            upsert_sql,
+            params![k, bid, level, plain, trigger, tech, source_kind, now, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+struct RawBoundaryRow {
+    boundary_id: String,
+    level: String,
+    plain_text: String,
+    trigger_text: String,
+    tech_text: String,
+    source_kind: String,
+    status: String,
+    updated_at_ms: i64,
+}
+
+pub(crate) fn list_boundaries(db: &mut Store, s: &ScopeKey, k: &str) -> Result<Vec<Value>> {
+    let rows: Vec<RawBoundaryRow> = {
+        let mut stmt = db.db.prepare(
+            "SELECT boundary_id, level, plain_text, trigger_text, tech_text, source_kind, status, updated_at_ms \
+             FROM companion_wiki_boundaries WHERE project_key=?1 \
+             ORDER BY updated_at_ms DESC, boundary_id ASC",
+        )?;
+        stmt.query_map([k], |r| {
+            Ok(RawBoundaryRow {
+                boundary_id: r.get(0)?,
+                level: r.get(1)?,
+                plain_text: r.get(2)?,
+                trigger_text: r.get(3)?,
+                tech_text: r.get(4)?,
+                source_kind: r.get(5)?,
+                status: r.get(6)?,
+                updated_at_ms: r.get(7)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if is_forgotten_for_wiki(db, s, &row.plain_text)?
+            || is_forgotten_for_wiki(db, s, &row.trigger_text)?
+            || is_forgotten_for_wiki(db, s, &row.tech_text)?
+        {
+            continue;
+        }
+        let plain_clean = clean_text(db, s, &row.plain_text)?;
+        if plain_clean.trim().is_empty() {
+            continue;
+        }
+        let trigger_clean = if row.trigger_text.is_empty() {
+            String::new()
+        } else {
+            clean_text(db, s, &row.trigger_text)?
+        };
+        let tech_clean = clean_text(db, s, &row.tech_text)?;
+        out.push(json!({
+            "boundaryId": row.boundary_id,
+            "level": row.level,
+            "plainText": plain_clean,
+            "triggerText": trigger_clean,
+            "techText": tech_clean,
+            "sourceKind": row.source_kind,
+            "status": row.status,
+            "updatedAtMs": row.updated_at_ms,
+        }));
+    }
+    Ok(out)
+}
+
+pub(crate) fn active_custom_boundary_items(
+    db: &mut Store,
+    s: &ScopeKey,
+    k: &str,
+) -> Result<Vec<String>> {
+    let raw_rows: Vec<(String, String)> = {
+        let mut stmt = db.db.prepare(
+            "SELECT plain_text, trigger_text FROM companion_wiki_boundaries \
+             WHERE project_key=?1 AND source_kind='custom' AND status<>'obsolete' \
+             ORDER BY created_at_ms ASC, boundary_id ASC",
+        )?;
+        stmt.query_map([k], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut items = Vec::new();
+    for (plain_raw, trigger_raw) in raw_rows {
+        if is_forgotten_for_wiki(db, s, &plain_raw)? || is_forgotten_for_wiki(db, s, &trigger_raw)?
+        {
+            continue;
+        }
+        let plain = clean_text(db, s, &plain_raw)?;
+        if plain.trim().is_empty() {
+            continue;
+        }
+        let trigger = if trigger_raw.trim().is_empty() {
+            String::new()
+        } else {
+            clean_text(db, s, &trigger_raw)?
+        };
+        let item = if trigger.trim().is_empty() {
+            format!("老板自定：{}", plain.trim())
+        } else {
+            format!("老板自定：{}（{}）", plain.trim(), trigger.trim())
+        };
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    Ok(items)
+}
+
+pub(crate) fn active_custom_boundary_lines(
+    db: &mut Store,
+    s: &ScopeKey,
+    k: &str,
+) -> Result<Vec<String>> {
+    Ok(active_custom_boundary_items(db, s, k)?
+        .into_iter()
+        .map(|item| format!("- {item}"))
+        .collect())
+}
+
+pub(crate) fn obsolete_custom_boundary_texts(db: &Store, k: &str) -> Result<Vec<String>> {
+    let mut stmt = db.db.prepare(
+        "SELECT plain_text FROM companion_wiki_boundaries \
+         WHERE project_key=?1 AND source_kind='custom' AND status='obsolete'",
+    )?;
+    let rows = stmt
+        .query_map([k], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn rewrite_custom_boundaries_section(
+    existing_body: &str,
+    active_lines: &[String],
+) -> String {
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut in_custom_section = false;
+    for line in existing_body.lines() {
+        let trimmed = line.trim();
+        if trimmed == CUSTOM_BOUNDARIES_HEADER {
+            in_custom_section = true;
+            continue;
+        }
+        if in_custom_section {
+            if trimmed.starts_with('#') {
+                in_custom_section = false;
+            } else {
+                continue;
+            }
+        }
+        let bullet_body = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .map(str::trim);
+        if bullet_body.is_some_and(|b| b.starts_with("老板自定：")) {
+            continue;
+        }
+        kept_lines.push(line);
+    }
+    while kept_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        kept_lines.pop();
+    }
+    let base = if kept_lines.is_empty() {
+        if active_lines.is_empty() {
+            String::new()
+        } else {
+            format!("# {}", PAGES[3].1)
+        }
+    } else {
+        kept_lines.join("\n")
+    };
+    if active_lines.is_empty() {
+        return if base.is_empty() {
+            String::new()
+        } else {
+            format!("{base}\n")
+        };
+    }
+    let suffix = format!(
+        "\n{CUSTOM_BOUNDARIES_HEADER}\n{}\n",
+        active_lines.join("\n")
+    );
+    let combined = format!("{base}{suffix}");
+    if combined.len() <= MAX_SECTION_BYTES {
+        return combined;
+    }
+    let bounded_suffix = clip(&suffix, MAX_SECTION_BYTES);
+    let prefix_budget = MAX_SECTION_BYTES.saturating_sub(bounded_suffix.len());
+    format!("{}{}", clip(&base, prefix_budget), bounded_suffix)
+}
+
+pub(crate) fn sync_custom_boundaries_section(
+    db: &mut Store,
+    s: &ScopeKey,
+    hub: &Path,
+) -> Result<()> {
+    let (k, dir) = export_location(hub, s)?;
+    let now = now_epoch_ms();
+    let active_lines = active_custom_boundary_lines(db, s, &k)?;
+    let boundaries_title = PAGES[3].1;
+
+    let wrote_docs = {
+        let tx = db
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = read_doc_body_conn(&tx, &k, "boundaries")?;
+        if existing.trim().is_empty() && active_lines.is_empty() {
+            false
+        } else {
+            let rebuilt = clip(
+                &rewrite_custom_boundaries_section(&existing, &active_lines),
+                MAX_SECTION_BYTES,
+            )
+            .to_owned();
+            let upsert = "INSERT INTO companion_wiki_docs VALUES(?1,?2,?3,?4,1,?5) \
+                ON CONFLICT(project_key,slug) DO UPDATE SET body_md=excluded.body_md, \
+                revision=revision+1, updated_at_ms=excluded.updated_at_ms \
+                WHERE body_md<>excluded.body_md";
+            tx.execute(
+                upsert,
+                params![k, "boundaries", boundaries_title, rebuilt, now],
+            )?;
+
+            if !read_doc_body_conn(&tx, &k, "index")?.is_empty() {
+                let req_body = read_doc_body_conn(&tx, &k, "requirements")?;
+                let ov_body = read_doc_body_conn(&tx, &k, "overview")?;
+                let prog_body = read_doc_body_conn(&tx, &k, "progress")?;
+                let log_body = read_doc_body_conn(&tx, &k, "log")?;
+                let doc_refs = [
+                    (PAGES[1].0, PAGES[1].1, req_body.as_str()),
+                    (PAGES[2].0, PAGES[2].1, ov_body.as_str()),
+                    (PAGES[3].0, PAGES[3].1, rebuilt.as_str()),
+                    (PAGES[4].0, PAGES[4].1, prog_body.as_str()),
+                    (PAGES[5].0, PAGES[5].1, log_body.as_str()),
+                ];
+                let index = build_index(&tx, &k, &doc_refs)?;
+                tx.execute(upsert, params![k, PAGES[0].0, PAGES[0].1, index, now])?;
+            }
+            tx.commit()?;
+            true
+        }
+    };
+
+    if wrote_docs && dir.is_dir() {
+        let _disk_guard = disk_sync_lock()?;
+        if let Ok(guard) = SafePathGuard::open_existing_dir_no_follow(&dir) {
+            for slug in ["boundaries", "index"] {
+                let raw = read_doc_body(db, &k, slug)?;
+                if slug == "index" && raw.is_empty() {
+                    continue;
+                }
+                let cleaned = clean_markdown_lines(db, s, &raw)?;
+                let path = format!("{slug}.md");
+                if !guard
+                    .read_regular_limited(&path, MAX_LOG_BYTES as u64)
+                    .is_ok_and(|b| b == cleaned.as_bytes())
+                {
+                    guard.atomic_write_0600(&path, cleaned.as_bytes())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn boundary_set(db: &mut Store, s: &ScopeKey, hub: &Path, p: &Value) -> Result<Value> {
+    let op = p["op"].as_str().ok_or(Error::Invalid)?;
+    let (k, _) = export_location(hub, s)?;
+    let now = now_epoch_ms();
+
+    let target_bid = match op {
+        "confirm" => {
+            let bid = p["boundaryId"]
+                .as_str()
+                .filter(|id| (1..=128).contains(&id.chars().count()))
+                .ok_or(Error::Invalid)?;
+            let tx = db
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE companion_wiki_boundaries \
+                 SET status='confirmed', revision=revision+1, updated_at_ms=?1 \
+                 WHERE project_key=?2 AND boundary_id=?3",
+                params![now, k, bid],
+            )?;
+            if changed == 0 {
+                return Err(Error::Invalid);
+            }
+            tx.commit()?;
+            bid.to_owned()
+        }
+        "obsolete" => {
+            let bid = p["boundaryId"]
+                .as_str()
+                .filter(|id| (1..=128).contains(&id.chars().count()))
+                .ok_or(Error::Invalid)?;
+            let tx = db
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM companion_wiki_boundaries WHERE project_key=?1 AND boundary_id=?2",
+                    params![k, bid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(cur_status) = current else {
+                return Err(Error::Invalid);
+            };
+            let next_status = if cur_status == "obsolete" {
+                "pending"
+            } else {
+                "obsolete"
+            };
+            tx.execute(
+                "UPDATE companion_wiki_boundaries \
+                 SET status=?1, revision=revision+1, updated_at_ms=?2 \
+                 WHERE project_key=?3 AND boundary_id=?4",
+                params![next_status, now, k, bid],
+            )?;
+            tx.commit()?;
+            bid.to_owned()
+        }
+        "customAdd" => {
+            let plain_raw = p["plainText"].as_str().ok_or(Error::Invalid)?.trim();
+            let plain_len = plain_raw.chars().count();
+            if !(1..=240).contains(&plain_len) {
+                return Err(Error::Invalid);
+            }
+            let trigger_raw = match p.get("triggerText") {
+                None | Some(Value::Null) => "",
+                Some(v) => v.as_str().ok_or(Error::Invalid)?.trim(),
+            };
+            if trigger_raw.chars().count() > 240 {
+                return Err(Error::Invalid);
+            }
+            let level = match p.get("level") {
+                None | Some(Value::Null) => "red",
+                Some(v) => match v.as_str() {
+                    Some("red") => "red",
+                    Some("amber") => "amber",
+                    _ => return Err(Error::Invalid),
+                },
+            };
+
+            let plain_masked = db.session(s)?.clean(plain_raw)?;
+            let plain_clean = clean_text(db, s, &plain_masked)?
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if plain_clean.is_empty() {
+                return Err(Error::Invalid);
+            }
+
+            let trigger_clean = if trigger_raw.is_empty() {
+                String::new()
+            } else {
+                let trig_masked = db.session(s)?.clean(trigger_raw)?;
+                let trig_cleaned = clean_text(db, s, &trig_masked)?
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if trig_cleaned.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                trig_cleaned
+            };
+
+            let canonical = format!("custom\0{plain_clean}\0{trigger_clean}");
+            let bid = boundary_id("custom", &canonical);
+
+            let tx = db
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if is_forgotten_for_wiki_conn(&tx, s, &plain_clean)?
+                || (!trigger_clean.is_empty()
+                    && is_forgotten_for_wiki_conn(&tx, s, &trigger_clean)?)
+            {
+                return Err(Error::Invalid);
+            }
+            tx.execute(
+                "INSERT INTO companion_wiki_boundaries \
+                 VALUES(?1,?2,?3,?4,?5,?6,'custom','confirmed',1,?7,?7) \
+                 ON CONFLICT(project_key,boundary_id) DO UPDATE SET \
+                 level=excluded.level, \
+                 plain_text=excluded.plain_text, \
+                 trigger_text=excluded.trigger_text, \
+                 tech_text=excluded.tech_text, \
+                 status='confirmed', \
+                 revision=revision+1, \
+                 updated_at_ms=excluded.updated_at_ms",
+                params![k, bid, level, plain_clean, trigger_clean, plain_clean, now],
+            )?;
+            tx.commit()?;
+            bid
+        }
+        _ => return Err(Error::Invalid),
+    };
+
+    sync_custom_boundaries_section(db, s, hub)?;
+
+    let boundaries = list_boundaries(db, s, &k)?;
+    let boundary = boundaries
+        .iter()
+        .find(|item| item["boundaryId"].as_str() == Some(&target_bid))
+        .cloned()
+        .ok_or(Error::Invalid)?;
+    Ok(json!({
+        "ok": true,
+        "boundary": boundary,
+        "boundaries": boundaries,
+    }))
 }
 
 /// Serializes disk export with `scrub_forgotten` and unconditionally filters
@@ -515,6 +1340,27 @@ fn sync_disk_and_payload(db: &mut Store, s: &ScopeKey, view: SyncView<'_>) -> Re
         }
         let safe_refs = filter_hub_refs(db, s, view.raw_refs)?;
         let risk_alert = alert(db, s)?;
+        let overview_body = rendered
+            .iter()
+            .find(|(slug, ..)| *slug == "overview")
+            .map_or("", |(_, _, body, ..)| body.as_str());
+        let boundaries_body = rendered
+            .iter()
+            .find(|(slug, ..)| *slug == "boundaries")
+            .map_or("", |(_, _, body, ..)| body.as_str());
+        sync_boundaries(db, s, view.project_key, &safe_refs, boundaries_body)?;
+        let boundaries = list_boundaries(db, s, view.project_key)?;
+        let project_scan = build_project_scan(
+            db,
+            s,
+            ProjectScanCtx {
+                project_key: view.project_key,
+                hub: view.hub,
+                root: view.root,
+                state: view.state,
+                overview_body,
+            },
+        )?;
         if wiki_compiler::forgotten_digest(&db.db, s)? != digest_before {
             if attempt == 0 {
                 continue;
@@ -552,6 +1398,8 @@ fn sync_disk_and_payload(db: &mut Store, s: &ScopeKey, view: SyncView<'_>) -> Re
                 "boundaries": safe_refs,
             },
             "riskAlert": risk_alert,
+            "projectScan": project_scan,
+            "boundaries": boundaries,
         }));
     }
     Err(Error::CasConflict)
@@ -683,6 +1531,9 @@ pub(crate) fn refresh(
                 SyncView {
                     project_key: &k,
                     dir: &dir,
+                    hub,
+                    root,
+                    state,
                     available,
                     raw_refs: &raw_refs,
                     fallback_compiled_by_llm: prev_llm,
@@ -730,6 +1581,9 @@ pub(crate) fn refresh(
                 SyncView {
                     project_key: &k,
                     dir: &dir,
+                    hub,
+                    root,
+                    state,
                     available,
                     raw_refs: &raw_refs,
                     fallback_compiled_by_llm: prev_llm,
@@ -775,10 +1629,16 @@ pub(crate) fn refresh(
         let overview = format!(
             "# 概览与目标\n### 项目结构\n1. 工作区\n   - 分支 {branch}\n   - 顶层 {layout}\n### 策略目标\n{goal_bullets}"
         );
-        let boundaries = format!(
+        let custom_lines = active_custom_boundary_lines(db, s, &k)?;
+        let base_boundaries = format!(
             "# 红线与边界\n### [小人锁定] 跨会话硬红线与约定\n{}\n### [T3 Memory 只读] 项目已核实边界\n{hub_bullets}",
             clip(&rule_bullets, 3000),
         );
+        let boundaries = if custom_lines.is_empty() {
+            base_boundaries
+        } else {
+            rewrite_custom_boundaries_section(&base_boundaries, &custom_lines)
+        };
         rules.extend(summaries);
         let (seq, message) = latest_seq_and_message(db, s, &scope)?;
         let progress = format!(
@@ -808,6 +1668,9 @@ pub(crate) fn refresh(
                 SyncView {
                     project_key: &k,
                     dir: &dir,
+                    hub,
+                    root,
+                    state,
                     available,
                     raw_refs: &raw_refs,
                     fallback_compiled_by_llm: prev_llm,
@@ -834,6 +1697,9 @@ pub(crate) fn refresh(
                 SyncView {
                     project_key: &k,
                     dir: &dir,
+                    hub,
+                    root,
+                    state,
                     available,
                     raw_refs: &raw_refs,
                     fallback_compiled_by_llm: true,
@@ -888,6 +1754,9 @@ pub(crate) fn refresh(
             SyncView {
                 project_key: &k,
                 dir: &dir,
+                hub,
+                root,
+                state,
                 available,
                 raw_refs: &raw_refs,
                 fallback_compiled_by_llm: false,
@@ -988,6 +1857,9 @@ pub(crate) fn commit_compiled(
         SyncView {
             project_key: &k,
             dir: &dir,
+            hub: input.hub,
+            root: input.root,
+            state: input.state,
             available,
             raw_refs: &raw_refs,
             fallback_compiled_by_llm: true,
@@ -1045,7 +1917,27 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
             }
         }
 
-        if docs_exist || !alerts_to_delete.is_empty() {
+        let boundary_rows: Vec<(String, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT boundary_id, plain_text, trigger_text, tech_text \
+                 FROM companion_wiki_boundaries WHERE project_key=?1",
+            )?;
+            stmt.query_map(params![&k], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut boundaries_to_delete = Vec::new();
+        for (bid, plain, trigger, tech) in boundary_rows {
+            if is_forgotten_for_wiki_conn(&tx, s, &plain)?
+                || is_forgotten_for_wiki_conn(&tx, s, &trigger)?
+                || is_forgotten_for_wiki_conn(&tx, s, &tech)?
+            {
+                boundaries_to_delete.push(bid);
+            }
+        }
+
+        if docs_exist || !alerts_to_delete.is_empty() || !boundaries_to_delete.is_empty() {
             for (slug, cleaned) in &updates {
                 tx.execute(
                     "UPDATE companion_wiki_docs SET body_md=?, revision=revision+1, updated_at_ms=? WHERE project_key=? AND slug=?",
@@ -1056,6 +1948,12 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
                 tx.execute(
                     "DELETE FROM companion_risk_alerts WHERE scope_key=?",
                     params![alert_scope],
+                )?;
+            }
+            for bid in &boundaries_to_delete {
+                tx.execute(
+                    "DELETE FROM companion_wiki_boundaries WHERE project_key=?1 AND boundary_id=?2",
+                    params![&k, bid],
                 )?;
             }
             if docs_exist {
@@ -1265,6 +2163,9 @@ mod tests {
             SyncView {
                 project_key: &k,
                 dir: &dir,
+                hub: &root,
+                root: None,
+                state: None,
                 available: false,
                 raw_refs: &[],
                 fallback_compiled_by_llm: true,

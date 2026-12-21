@@ -164,7 +164,10 @@ impl Service {
         cfg: &Settings,
     ) -> Result<Value> {
         if s.environment_id != "local" || p["remote"] == true {
-            if action.ends_with(":dismissAlert") || action.ends_with(":compile") {
+            if action.ends_with(":dismissAlert")
+                || action.ends_with(":compile")
+                || action.ends_with(":boundarySet")
+            {
                 return Ok(json!({"ok":false,"code":"REMOTE_READONLY"}));
             }
             // Remote projections are ephemeral. Never resolve a local project shard for them.
@@ -182,7 +185,14 @@ impl Service {
                     "boundaries": []
                 },
                 "riskAlert": null,
+                "projectScan": null,
+                "boundaries": [],
             }));
+        }
+        if action.ends_with(":boundarySet") {
+            let mut slot = None;
+            let db = self.store(s, cfg, &mut slot)?;
+            return wiki::boundary_set(db, s, &self.hub, p);
         }
         let state = p["statePath"]
             .as_str()

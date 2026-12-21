@@ -112,11 +112,11 @@ function bubbleInputOf(host: HTMLElement): HTMLInputElement | null {
 
 interface BubbleShell {
   readonly root: HTMLElement; readonly handle: HTMLElement;
-  readonly topbarSlot: HTMLElement; readonly splitBody: HTMLElement;
+  readonly topbarSlot: HTMLElement; readonly splitBody: HTMLElement; readonly pageSlot: HTMLElement;
   readonly paneChat: HTMLElement; readonly paneTray: HTMLElement;
   readonly dynamic: HTMLElement; readonly armorySlot: HTMLElement;
-  readonly input: HTMLInputElement; readonly slashBtn: HTMLButtonElement;
-  readonly modelSelect: HTMLSelectElement; readonly askBtn: HTMLButtonElement;
+  readonly form: HTMLElement; readonly input: HTMLInputElement; readonly slashBtn: HTMLButtonElement;
+  readonly askBtn: HTMLButtonElement;
 }
 
 function setHidden(el: HTMLElement, hidden: boolean): void {
@@ -135,48 +135,6 @@ function setBtnDisabled(btn: HTMLButtonElement, disabled: boolean): void {
   else btn.removeAttribute("disabled");
 }
 
-function setSelectDisabled(sel: HTMLSelectElement, disabled: boolean): void {
-  sel.disabled = disabled;
-  if (disabled) sel.setAttribute("disabled", "");
-  else sel.removeAttribute("disabled");
-}
-
-function syncSelect(
-  sel: HTMLSelectElement,
-  pairs: readonly (readonly [string, string])[] | undefined,
-  current: string | undefined,
-): void {
-  const list = pairs ?? [];
-  const sig = list.map(([v, l]) => `${v}\0${l}`).join("\x1f");
-  const curSig = sel.dataset?.["optsSig"] ?? sel.getAttribute?.("data-opts-sig") ?? "";
-  const doc = sel.ownerDocument;
-  let rebuilt = false;
-  if (curSig !== sig && doc && typeof doc.createElement === "function") {
-    sel.innerHTML = "";
-    for (const [v, label] of list) {
-      const opt = doc.createElement("option") as HTMLOptionElement;
-      opt.value = v;
-      opt.setAttribute?.("value", v);
-      opt.textContent = label;
-      sel.appendChild(opt);
-    }
-    if (sel.dataset) sel.dataset["optsSig"] = sig;
-    else sel.setAttribute?.("data-opts-sig", sig);
-    rebuilt = true;
-  }
-  const nextVal = current ?? "";
-  if (nextVal && (rebuilt || sel.value !== nextVal)) {
-    if (sel.value !== nextVal) sel.value = nextVal;
-    const opts = Array.from(sel.children ?? []) as HTMLOptionElement[];
-    for (const o of opts) {
-      const isSel = o.value === nextVal;
-      if (o.selected !== isSel) o.selected = isSel;
-      if (isSel) o.setAttribute?.("selected", "");
-      else o.removeAttribute?.("selected");
-    }
-  }
-}
-
 export function createBubbleController(opts: BubbleControllerOptions): BubbleController {
   const host = opts.host;
   let visible = false;
@@ -185,8 +143,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   let shell: BubbleShell | null = null;
   let dragCleanup: (() => void) | null = null;
   let outsideCleanup: (() => void) | null = null;
-  let lastTurnsCount = 0, lastTopbarHtml: string | null = null, lastDynamicHtml: string | null = null, lastTrayHtml: string | null = null, lastArmoryHtml = "";
-  let lastCompact: boolean | null = null;
+  let lastTurnsCount = 0, lastTopbarHtml: string | null = null, lastDynamicHtml: string | null = null, lastTrayHtml: string | null = null, lastPageHtml: string | null = null, lastArmoryHtml = "";
 
   const endDrag = (): void => {
     const fn = dragCleanup;
@@ -242,30 +199,28 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     });
     const topbarSlot = makeEl("div", "t3-comp-topbar-slot");
     const splitBody = makeEl("div", "t3-comp-split-body");
+    const pageSlot = makeEl("div", "t3-comp-page-slot");
     const paneChat = makeEl("div", "t3-comp-pane-chat", { role: "region", "aria-label": opts.tr("侧边私聊", "Side-chat") });
-    const paneTray = makeEl("div", "t3-comp-pane-tray", { role: "region", "aria-label": opts.tr("建议与待拍板", "Advice and decisions") });
+    const paneTray = makeEl("div", "t3-comp-pane-tray", { role: "region", "aria-label": opts.tr("建议与草稿", "Advice and drafts") });
     const dynamic = makeEl("div", "t3-comp-bubble-dynamic");
     const armorySlot = makeEl("div", "t3-comp-armory-slot");
-    const form = makeEl("div", "t3-comp-ask-form");
-    const input = makeEl("input", "t3-comp-bubble-input", { type: "text", "data-bubble-input": "true", placeholder: opts.tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…") }) as HTMLInputElement;
+    const form = makeEl("div", "t3-comp-composer");
+    const input = makeEl("input", "t3-comp-bubble-input", { type: "text", "data-bubble-input": "true", placeholder: opts.tr("随时侧聊探讨，不会发给主会话…", "Chat privately here — never sent to main chat…") }) as HTMLInputElement;
     input.value = vm.askDraft ?? "";
     const makeBtn = (cls: string, action: string, label: string, aria: string): HTMLButtonElement => {
       const b = makeEl("button", cls, { type: "button", "data-bubble-action": action, "aria-label": aria }) as HTMLButtonElement;
       b.textContent = label;
       return b;
     };
-    const slashBtn = makeBtn("t3-comp-slash-btn", "open-armory", "/", opts.tr("/ 兵器库", "/ Armory"));
-    const modelSelect = makeEl("select", "t3-comp-model-capsule", { "data-bubble-setting": "modelOverride", "aria-label": opts.tr("模型胶囊", "Model capsule") }) as HTMLSelectElement;
+    const slashBtn = makeBtn("t3-comp-slash-btn", "open-armory", "/", opts.tr("/ 指令菜单", "/ Commands"));
     const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", "↑", opts.tr("发送", "Send"));
-    const actions = makeEl("div", "t3-comp-ask-actions");
-    actions.appendChild(slashBtn); actions.appendChild(modelSelect); actions.appendChild(askBtn);
-    form.appendChild(input); form.appendChild(actions);
+    form.appendChild(slashBtn); form.appendChild(input); form.appendChild(askBtn);
     paneChat.appendChild(dynamic); paneChat.appendChild(armorySlot); paneChat.appendChild(form);
     splitBody.appendChild(paneChat); splitBody.appendChild(paneTray);
-    root.appendChild(handle); root.appendChild(topbarSlot); root.appendChild(splitBody);
+    root.appendChild(handle); root.appendChild(topbarSlot); root.appendChild(splitBody); root.appendChild(pageSlot);
     host.appendChild(root);
-    shell = { root, handle, topbarSlot, splitBody, paneChat, paneTray, dynamic, armorySlot, input, slashBtn, modelSelect, askBtn };
-    lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastArmoryHtml = ""; lastCompact = null;
+    shell = { root, handle, topbarSlot, splitBody, pageSlot, paneChat, paneTray, dynamic, armorySlot, form, input, slashBtn, askBtn };
+    lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
     return shell;
   };
 
@@ -302,13 +257,16 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   const onInput = (event: Event): void => {
     if (disposed) return;
     const target = event.target as HTMLElement | null;
-    if (target && ["data-bubble-input", "data-steward-rule-input", "data-memory-edit-input"].some(attr => target.getAttribute?.(attr) === "true")) opts.onBubbleInput?.(target);
+    if (!target) return;
+    if (target.getAttribute?.("data-discussion-custom-input") === "true") { opts.onBubbleAction?.("discussion-custom-input", target); return; }
+    if (target.getAttribute?.("data-studio-rule-input") === "true") { opts.onBubbleAction?.("studio-rule-input", target); return; }
+    if (["data-bubble-input", "data-steward-rule-input", "data-memory-edit-input"].some(attr => target.getAttribute?.(attr) === "true")) opts.onBubbleInput?.(target);
   };
 
   const onChange = (event: Event): void => {
     if (disposed) return;
     const target = event.target as HTMLElement | null;
-    const setting = target?.dataset?.["bubbleSetting"] ?? target?.getAttribute?.("data-bubble-setting") ?? "";
+    const setting = target?.dataset?.["bubbleSetting"] ?? target?.getAttribute?.("data-bubble-setting") ?? target?.dataset?.["studioSetting"] ?? target?.getAttribute?.("data-studio-setting") ?? "";
     if (setting) opts.onBubbleChange?.(target as HTMLElement);
   };
 
@@ -326,9 +284,24 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       else { hide(); opts.onDismiss?.(); }
       return;
     }
+    if (key === "ArrowLeft" || key === "ArrowRight" || key === "Home" || key === "End") {
+      if (target.getAttribute?.("role") !== "tab") return;
+      const tabs = Array.from(shell?.topbarSlot.querySelectorAll?.('[role="tab"]') ?? []) as HTMLElement[];
+      const idx = tabs.indexOf(target);
+      if (tabs.length < 2 || idx < 0) return;
+      const nextIdx = key === "Home" ? 0 : key === "End" ? tabs.length - 1 : (idx + (key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+      const nextTab = tabs[nextIdx]!, act = nextTab.getAttribute?.("data-bubble-action") ?? "";
+      event.preventDefault?.(); event.stopPropagation?.(); nextTab.focus?.();
+      if (act) opts.onBubbleAction?.(act, nextTab);
+      return;
+    }
     if (key !== "Enter") return;
     if (target.getAttribute?.("data-steward-rule-input") === "true") {
       event.preventDefault?.(); opts.onBubbleAction?.("steward-add-rule", target);
+    } else if (target.getAttribute?.("data-studio-rule-input") === "true") {
+      event.preventDefault?.(); opts.onBubbleAction?.("wiki-boundary-add", target);
+    } else if (target.getAttribute?.("data-discussion-custom-input") === "true") {
+      event.preventDefault?.(); opts.onBubbleAction?.("discussion-submit", target);
     } else if (target.getAttribute?.("data-bubble-input") === "true") {
       event.preventDefault?.(); opts.onBubbleSubmitInput?.(target);
     }
@@ -371,7 +344,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
 
   function hide(): void {
     endDrag(); visible = false; lastDocked = false; shell = null;
-    lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastArmoryHtml = ""; lastCompact = null; lastTurnsCount = 0;
+    lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = ""; lastTurnsCount = 0;
     host.innerHTML = "";
   }
 
@@ -393,19 +366,18 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.innerHTML = renderBubbleMarkup(vm, { tr: opts.tr, esc: opts.esc });
       return;
     }
-    const compact = vm.compactLayout === true, memOpen = vm.memoryBookOpen === true;
-    const showChat = memOpen || !compact || vm.adviceView !== true;
-    const showTray = !memOpen && (!compact || vm.adviceView === true);
+    const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
+    const isChat = page === "chat";
     s.root.classList?.toggle?.("is-sidechat", docked);
     s.root.classList?.toggle?.("is-floating", !docked);
-    s.root.classList?.toggle?.("is-wide", !compact);
-    s.root.classList?.toggle?.("is-compact", compact);
-    if (lastCompact !== null && lastCompact !== compact && s.root.style) { try { s.root.style.width = ""; } catch {} }
-    lastCompact = compact;
+    s.root.classList?.toggle?.("is-wide", true);
+    s.root.classList?.toggle?.("is-compact", false);
     s.root.setAttribute("aria-label", vm.title);
-    s.splitBody.classList?.toggle?.("is-single", !showChat || !showTray);
-    setHidden(s.paneChat, !showChat); setHidden(s.paneTray, !showTray);
-    s.paneTray.classList?.toggle?.("is-focused", !compact && showTray && vm.adviceView === true);
+    setHidden(s.splitBody, !isChat);
+    setHidden(s.form, !isChat);
+    setHidden(s.pageSlot, isChat);
+    setHidden(s.paneChat, !isChat);
+    setHidden(s.paneTray, !isChat);
     let prevScrollTop = 0;
     try {
       const prevSc = s.dynamic.querySelector?.(".t3-comp-bubble-scroll") as HTMLElement | null;
@@ -415,34 +387,46 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     const nextTopbarHtml = renderBubbleTopMarkup(vm, helpers);
     if (nextTopbarHtml !== lastTopbarHtml) { s.topbarSlot.innerHTML = nextTopbarHtml; lastTopbarHtml = nextTopbarHtml; }
     const nextTurnsCount = vm.turns?.length ?? 0;
-    const nextDynamicHtml = renderBubbleDynamicMarkup(vm, helpers);
-    if (nextDynamicHtml !== lastDynamicHtml) {
-      const active = host.ownerDocument.activeElement as HTMLInputElement | null;
-      const field = active && s.dynamic.contains(active)
-        ? ["data-steward-rule-input", "data-memory-edit-input"].find(attr => active.getAttribute(attr) === "true") : null;
-      const start = active?.selectionStart, end = active?.selectionEnd, direction = active?.selectionDirection;
-      s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml;
-      if (field) {
-        const next = s.dynamic.querySelector<HTMLInputElement>(`[${field}="true"]`);
-        next?.focus({ preventScroll: true });
-        if (next && start != null) {
-          if (next.setSelectionRange) next.setSelectionRange(start, end ?? start, direction ?? undefined);
-          else { next.selectionStart = start; next.selectionEnd = end ?? start; }
+    if (isChat) {
+      if (lastPageHtml !== null) { s.pageSlot.innerHTML = ""; lastPageHtml = null; }
+      const nextDynamicHtml = renderBubbleDynamicMarkup(vm, helpers);
+      if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
+      const nextTrayHtml = renderBubbleTrayMarkup(vm, helpers);
+      if (nextTrayHtml !== lastTrayHtml) {
+        const active = host.ownerDocument.activeElement as HTMLInputElement | null;
+        const customFocus = active && s.paneTray.contains(active) && active.getAttribute?.("data-discussion-custom-input") === "true";
+        const start = active?.selectionStart, end = active?.selectionEnd;
+        s.paneTray.innerHTML = nextTrayHtml; lastTrayHtml = nextTrayHtml;
+        if (customFocus) {
+          const next = s.paneTray.querySelector<HTMLInputElement>('[data-discussion-custom-input="true"]');
+          next?.focus?.({ preventScroll: true });
+          if (next && start != null) { if (typeof next.setSelectionRange === "function") next.setSelectionRange(start, end ?? start); else { next.selectionStart = start; next.selectionEnd = end ?? start; } }
+        }
+      }
+      const armoryHtml = vm.armoryHtml ?? "";
+      if (armoryHtml !== lastArmoryHtml) { s.armorySlot.innerHTML = armoryHtml; lastArmoryHtml = armoryHtml; }
+      s.armorySlot.hidden = !armoryHtml;
+      s.slashBtn.setAttribute("aria-expanded", String(!s.armorySlot.hidden));
+    } else {
+      s.armorySlot.hidden = true;
+      const nextPageHtml = vm.studioPageHtml ?? "";
+      if (nextPageHtml !== lastPageHtml) {
+        const active = host.ownerDocument.activeElement as HTMLInputElement | null;
+        const field = active && s.pageSlot.contains(active)
+          ? ["data-studio-rule-input", "data-steward-rule-input", "data-memory-edit-input"].find(attr => active.getAttribute?.(attr) === "true") : null;
+        const start = active?.selectionStart, end = active?.selectionEnd;
+        s.pageSlot.innerHTML = nextPageHtml; lastPageHtml = nextPageHtml;
+        if (field) {
+          const next = s.pageSlot.querySelector<HTMLInputElement>(`[${field}="true"]`);
+          next?.focus?.({ preventScroll: true });
+          if (next && start != null) { if (typeof next.setSelectionRange === "function") next.setSelectionRange(start, end ?? start); else { next.selectionStart = start; next.selectionEnd = end ?? start; } }
         }
       }
     }
-    const nextTrayHtml = showTray ? renderBubbleTrayMarkup(vm, helpers) : "";
-    if (nextTrayHtml !== lastTrayHtml) { s.paneTray.innerHTML = nextTrayHtml; lastTrayHtml = nextTrayHtml; }
-    const armoryHtml = vm.armoryHtml ?? "";
-    if (armoryHtml !== lastArmoryHtml) { s.armorySlot.innerHTML = armoryHtml; lastArmoryHtml = armoryHtml; }
-    s.armorySlot.hidden = !armoryHtml;
-    s.slashBtn.setAttribute("aria-expanded", String(!s.armorySlot.hidden));
     const busy = Boolean(vm.loadingText || vm.busy);
     setBtnDisabled(s.slashBtn, false);
     setBtnDisabled(s.askBtn, busy);
-    setSelectDisabled(s.modelSelect, busy);
-    syncSelect(s.modelSelect, vm.modelOptions, vm.modelValue);
-    const ph = opts.tr("输入你的目标，或随时问现在在干嘛…", "Type a goal, or ask what is happening…");
+    const ph = opts.tr("随时侧聊探讨，不会发给主会话…", "Chat privately here — never sent to main chat…");
     if (s.input.getAttribute("placeholder") !== ph) s.input.setAttribute("placeholder", ph);
     s.askBtn.textContent = "↑";
     try {
@@ -453,7 +437,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       }
     } catch {}
     lastTurnsCount = nextTurnsCount;
-    if (!wasVisible) { try { s.input.focus?.(); } catch {} }
+    if (!wasVisible && isChat) { try { s.input.focus?.(); } catch {} }
   };
 
   return {
@@ -477,7 +461,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.removeEventListener("input", onInput);
       host.removeEventListener("change", onChange);
       host.removeEventListener("keydown", onKeydown);
-      shell = null; lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastArmoryHtml = ""; lastCompact = null;
+      shell = null; lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
       lastDocked = false; lastTurnsCount = 0;
       host.innerHTML = "";
       visible = false;
