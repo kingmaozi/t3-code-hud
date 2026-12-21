@@ -1508,3 +1508,1245 @@ fn t14_gh_command_env_and_cancel_short_circuit() -> Result<()> {
     );
     Ok(())
 }
+
+struct HookRunner {
+    inner: MockRunner,
+    on_run: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl HookRunner {
+    fn new() -> Self {
+        Self {
+            inner: MockRunner::default(),
+            on_run: Mutex::new(None),
+        }
+    }
+
+    fn set_compile_response(&self, v: Value) -> Result<()> {
+        self.inner.set_compile_response(v)
+    }
+
+    fn set_analyze_response(&self, v: Option<Value>) -> Result<()> {
+        *self
+            .inner
+            .analyze_response
+            .lock()
+            .map_err(|_| Error::Unavailable)? = v;
+        Ok(())
+    }
+
+    fn set_on_run<F: FnOnce() + Send + 'static>(&self, hook: F) -> Result<()> {
+        *self.on_run.lock().map_err(|_| Error::Unavailable)? = Some(Box::new(hook));
+        Ok(())
+    }
+
+    fn last_analyze_prompt(&self) -> Result<String> {
+        self.inner.last_analyze_prompt()
+    }
+}
+
+impl CompanionRunner for HookRunner {
+    fn run(&self, cfg: &Settings, prompt: &str, cancel: &AtomicBool) -> Result<Output> {
+        if let Some(hook) = self.on_run.lock().map_err(|_| Error::Unavailable)?.take() {
+            hook();
+        }
+        self.inner.run(cfg, prompt, cancel)
+    }
+
+    fn run_with_schema(
+        &self,
+        cfg: &Settings,
+        prompt: &str,
+        schema: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<Output> {
+        self.inner.run_with_schema(cfg, prompt, schema, cancel)
+    }
+}
+
+#[test]
+fn t15_manual_analyze_survives_concurrent_sequence_card_and_session_advances() -> Result<()> {
+    let runner = Arc::new(HookRunner::new());
+    let f = Fixture::new_with_runner("v61-manual-survive", runner.clone())?;
+    f.add_dialogue("done")?;
+
+    let init_state = f.s.dispatch("companion:thread:state", &f.p);
+    assert_eq!(init_state["ok"], true, "{init_state}");
+    let base_session_rev = init_state["sessionRevision"]
+        .as_i64()
+        .ok_or(Error::Invalid)?;
+
+    // Seed a tab_suggestion before launching manual ask so we can concurrently mutate it.
+    let mut pred_req = f.p.clone();
+    pred_req["protocolVersion"] = json!(3);
+    pred_req["mode"] = json!("predict_next");
+    pred_req["requestId"] = json!("req-seed-tab");
+    pred_req["text"] = json!("预测下一步");
+    let pred_res = f.s.dispatch("companion:analyze", &pred_req);
+    assert_eq!(pred_res["ok"], true, "{pred_res}");
+    let after_pred_rev = pred_res["sessionRevision"].as_i64().ok_or(Error::Invalid)?;
+    assert!(after_pred_rev > base_session_rev);
+
+    let svc = Arc::clone(&f.s);
+    let state_path = f.state_path.clone();
+    let p_hook = f.p.clone();
+    runner.set_on_run(move || {
+        // 1) Advance main session sequence (2 -> 3) and sync via thread:state.
+        if let Ok(conn) = Connection::open(&state_path) {
+            let _ = conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO orchestration_events VALUES('thread','done',3);
+                 INSERT INTO orchestration_v2_projection_messages VALUES('done','m3','assistant',json_object('text','主会话在侧聊等待期间继续推进了新消息。'),3000,0);
+                 COMMIT;",
+            );
+        }
+        let _ = svc.dispatch("companion:thread:state", &p_hook);
+
+        // 2) Mutate strategy card (card_revision 0 -> 1).
+        let mut card_req = p_hook.clone();
+        card_req["op"] = json!("add");
+        card_req["baseRevision"] = json!(0);
+        card_req["item"] = json!({"kind": "goal", "text": "保持结算链路稳定可回放"});
+        let card_res = svc.dispatch("companion:strategy:apply", &card_req);
+        assert_eq!(card_res["ok"], true, "{card_res}");
+
+        // 3) Mutate same-session tab_suggestion / metadata (session.revision + 1).
+        let mut sess_req = p_hook;
+        sess_req["op"] = json!("dismissTabSuggestion");
+        sess_req["baseRevision"] = json!(after_pred_rev);
+        let sess_res = svc.dispatch("companion:session:apply", &sess_req);
+        assert_eq!(sess_res["ok"], true, "{sess_res}");
+    })?;
+
+    runner.set_analyze_response(Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "手动侧聊结论：主会话推进不影响本轮侧聊落地。",
+        "suggested_reply": "继续按既定节奏核对模块边界。",
+        "working_delta": {"nextStep": "核对收尾清单"},
+        "refs": []
+    })))?;
+
+    let mut ask_req = f.p.clone();
+    ask_req["protocolVersion"] = json!(3);
+    ask_req["mode"] = json!("ask");
+    ask_req["automatic"] = json!(false);
+    ask_req["requestId"] = json!("req-manual-survive");
+    ask_req["text"] = json!("现在主会话还在跑，帮我看下下一步重点是什么？");
+    let res = f.s.dispatch("companion:analyze", &ask_req);
+    assert_eq!(
+        res["ok"], true,
+        "manual ask must not REVISION_CONFLICT: {res}"
+    );
+    assert_eq!(
+        res["analysis"]["text"],
+        "手动侧聊结论：主会话推进不影响本轮侧聊落地。"
+    );
+
+    let history = f.s.dispatch("companion:chat:history", &f.p);
+    assert_eq!(history["ok"], true, "{history}");
+    let turns = history["turns"].as_array().ok_or(Error::Invalid)?;
+    assert!(
+        turns.iter().any(|t| t["role"] == "assistant"
+            && t["text"] == "手动侧聊结论：主会话推进不影响本轮侧聊落地。"),
+        "manual ask reply must persist in companion_exchanges: {history}"
+    );
+
+    let state_after = f.s.dispatch("companion:thread:state", &f.p);
+    assert_eq!(state_after["workingState"]["nextStep"], "核对收尾清单");
+    assert_eq!(state_after["tabSuggestion"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn t16_analyze_preserves_clear_forget_blocked_explicit_cas_and_auto_guards() -> Result<()> {
+    // (a) Concurrent project chat:clear (generation increments without cancelling Thread A's local token) -> REVISION_CONFLICT.
+    {
+        let runner = Arc::new(HookRunner::new());
+        let f = Fixture::new_with_runner("v61-guard-clear", runner.clone())?;
+        f.add_dialogue("done")?;
+        f.add_dialogue("sibling")?;
+        assert_eq!(f.s.dispatch("companion:thread:state", &f.p)["ok"], true);
+
+        let svc = Arc::clone(&f.s);
+        let mut clear_sibling = f.p.clone();
+        clear_sibling["threadId"] = json!("sibling");
+        clear_sibling["allThreads"] = json!(true);
+        runner.set_on_run(move || {
+            let cleared = svc.dispatch("companion:chat:clear", &clear_sibling);
+            assert_eq!(cleared["ok"], true, "{cleared}");
+        })?;
+
+        let mut req = f.p.clone();
+        req["protocolVersion"] = json!(3);
+        req["mode"] = json!("ask");
+        req["requestId"] = json!("req-guard-clear");
+        req["text"] = json!("清屏期间的在途提问");
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["code"], "REVISION_CONFLICT", "{res}");
+        assert_eq!(f.s.dispatch("companion:chat:history", &f.p)["total"], 0);
+    }
+
+    // (b) Concurrent ledger:forget (forgotten_digest changes) -> REVISION_CONFLICT.
+    {
+        let runner = Arc::new(HookRunner::new());
+        let f = Fixture::new_with_runner("v61-guard-forget", runner.clone())?;
+        f.add_dialogue("done")?;
+
+        let svc = Arc::clone(&f.s);
+        let mut forget_req = f.p.clone();
+        forget_req["term"] = json!("中途遗忘词戊");
+        runner.set_on_run(move || {
+            let forgot = svc.dispatch("companion:ledger:forget", &forget_req);
+            assert_eq!(forgot["ok"], true, "{forgot}");
+        })?;
+
+        let mut req = f.p.clone();
+        req["protocolVersion"] = json!(3);
+        req["mode"] = json!("ask");
+        req["requestId"] = json!("req-guard-forget");
+        req["text"] = json!("请总结当前进度");
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["code"], "REVISION_CONFLICT", "{res}");
+        assert_eq!(f.s.dispatch("companion:chat:history", &f.p)["total"], 0);
+    }
+
+    // (c) Concurrent blocked_count > 0 during manual ask -> REDACTION_BLOCKED.
+    {
+        let runner = Arc::new(HookRunner::new());
+        let f = Fixture::new_with_runner("v61-guard-blocked", runner.clone())?;
+        let cfg_res = f.s.dispatch(
+            "companion:config:set",
+            &json!({
+                "config": {
+                    "redaction": {
+                        "customRules": [{"Prefix": {"prefix": "FORBID_TOKEN_", "action": "Block"}}]
+                    }
+                }
+            }),
+        );
+        assert_eq!(cfg_res["ok"], true, "{cfg_res}");
+        f.add_dialogue("done")?;
+
+        let svc = Arc::clone(&f.s);
+        let state_path = f.state_path.clone();
+        let p_hook = f.p.clone();
+        runner.set_on_run(move || {
+            if let Ok(conn) = Connection::open(&state_path) {
+                let _ = conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO orchestration_events VALUES('thread','done',3);
+                     INSERT INTO orchestration_v2_projection_messages VALUES('done','m3','user',json_object('text','中途出现拦截串 FORBID_TOKEN_667788'),3000,0);
+                     COMMIT;",
+                );
+            }
+            let _ = svc.dispatch("companion:thread:state", &p_hook);
+        })?;
+
+        let mut req = f.p.clone();
+        req["protocolVersion"] = json!(3);
+        req["mode"] = json!("ask");
+        req["requestId"] = json!("req-guard-blocked");
+        req["text"] = json!("正常侧聊提问");
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["code"], "REDACTION_BLOCKED", "{res}");
+    }
+
+    // (d) Explicit baseRevision with concurrent revision change -> REVISION_CONFLICT.
+    {
+        let runner = Arc::new(HookRunner::new());
+        let f = Fixture::new_with_runner("v61-guard-baserev", runner.clone())?;
+        f.add_dialogue("done")?;
+        let st = f.s.dispatch("companion:thread:state", &f.p);
+        let rev = st["sessionRevision"].as_i64().ok_or(Error::Invalid)?;
+
+        let svc = Arc::clone(&f.s);
+        let p_hook = f.p.clone();
+        runner.set_on_run(move || {
+            let mut sess_req = p_hook;
+            sess_req["op"] = json!("dismissTabSuggestion");
+            sess_req["baseRevision"] = json!(rev);
+            let sres = svc.dispatch("companion:session:apply", &sess_req);
+            assert_eq!(sres["ok"], true, "{sres}");
+        })?;
+
+        let mut req = f.p.clone();
+        req["protocolVersion"] = json!(3);
+        req["mode"] = json!("ask");
+        req["baseRevision"] = json!(rev);
+        req["requestId"] = json!("req-guard-baserev");
+        req["text"] = json!("显式传了 baseRevision 的提问");
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["code"], "REVISION_CONFLICT", "{res}");
+    }
+
+    // (e) automatic: true with concurrent sequence advance -> REVISION_CONFLICT.
+    {
+        let runner = Arc::new(HookRunner::new());
+        let f = Fixture::new_with_runner("v61-guard-auto", runner.clone())?;
+        f.add_dialogue("done")?;
+        assert_eq!(f.s.dispatch("companion:supervise:start", &f.p)["ok"], true);
+
+        let svc = Arc::clone(&f.s);
+        let state_path = f.state_path.clone();
+        let p_hook = f.p.clone();
+        runner.set_on_run(move || {
+            if let Ok(conn) = Connection::open(&state_path) {
+                let _ = conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO orchestration_events VALUES('thread','done',3);
+                     INSERT INTO orchestration_v2_projection_messages VALUES('done','m3','assistant',json_object('text','自动监工期间主会话继续输出'),3000,0);
+                     COMMIT;",
+                );
+            }
+            let _ = svc.dispatch("companion:thread:state", &p_hook);
+        })?;
+
+        let mut req = f.p.clone();
+        req["protocolVersion"] = json!(3);
+        req["automatic"] = json!(true);
+        req["mode"] = json!("verdict");
+        req["requestId"] = json!("req-guard-auto");
+        req["text"] = json!("");
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(res["ok"], false, "{res}");
+        assert_eq!(res["code"], "REVISION_CONFLICT", "{res}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn t17_project_continuous_chat_context_and_clear_all_threads() -> Result<()> {
+    let runner = Arc::new(HookRunner::new());
+    let f = Fixture::new_with_runner("v61-project-chat", runner.clone())?;
+    f.add_dialogue("thread-a")?;
+    f.add_dialogue("thread-b")?;
+
+    let mut p_a = f.p.clone();
+    p_a["threadId"] = json!("thread-a");
+    let mut p_b = f.p.clone();
+    p_b["threadId"] = json!("thread-b");
+
+    // 1. Chat on Thread A.
+    runner.set_analyze_response(Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "会话A答复：已锁定首批灰度范围标记AlphaReply。",
+        "refs": []
+    })))?;
+    let mut ask_a = p_a.clone();
+    ask_a["protocolVersion"] = json!(3);
+    ask_a["mode"] = json!("ask");
+    ask_a["requestId"] = json!("req-proj-a");
+    ask_a["text"] = json!("会话A提问：首批灰度范围标记AlphaAsk怎么定？");
+    let res_a = f.s.dispatch("companion:analyze", &ask_a);
+    assert_eq!(res_a["ok"], true, "{res_a}");
+
+    // 2. Switch to Thread B in the same local project -> prompt MUST include Thread A's chat context.
+    runner.set_analyze_response(Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "会话B答复：延续会话A灰度结论继续推进标记BetaReply。",
+        "refs": []
+    })))?;
+    let mut ask_b = p_b.clone();
+    ask_b["protocolVersion"] = json!(3);
+    ask_b["mode"] = json!("ask");
+    ask_b["requestId"] = json!("req-proj-b");
+    ask_b["text"] = json!("会话B追问：刚才定的范围下一步做什么？");
+    let res_b = f.s.dispatch("companion:analyze", &ask_b);
+    assert_eq!(res_b["ok"], true, "{res_b}");
+
+    let prompt_b = runner.last_analyze_prompt()?;
+    assert!(
+        prompt_b.contains("AlphaAsk") && prompt_b.contains("AlphaReply"),
+        "Thread B prompt must carry Thread A side-chat history: {prompt_b}"
+    );
+
+    // Remote sessions must stay strictly isolated to single thread scope.
+    let mut remote_a = p_a.clone();
+    remote_a["environmentId"] = json!("remote");
+    remote_a["protocolVersion"] = json!(3);
+    remote_a["mode"] = json!("ask");
+    remote_a["requestId"] = json!("req-remote-a");
+    remote_a["text"] = json!("远端A独立提问RemoteOnlyAsk");
+    assert_eq!(f.s.dispatch("companion:analyze", &remote_a)["ok"], true);
+    let prompt_remote_a = runner.last_analyze_prompt()?;
+    assert!(
+        !prompt_remote_a.contains("AlphaAsk") && !prompt_remote_a.contains("BetaReply"),
+        "remote prompt must not read local project history: {prompt_remote_a}"
+    );
+
+    // 3. companion:chat:history { allThreads: true } returns A + B continuous turns.
+    let mut hist_all_req = p_b.clone();
+    hist_all_req["allThreads"] = json!(true);
+    let hist_all = f.s.dispatch("companion:chat:history", &hist_all_req);
+    assert_eq!(hist_all["ok"], true, "{hist_all}");
+    assert_eq!(hist_all["total"], 4, "{hist_all}");
+    let turns = hist_all["turns"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(turns[0]["threadId"], "thread-a");
+    assert_eq!(turns[1]["threadId"], "thread-a");
+    assert_eq!(turns[2]["threadId"], "thread-b");
+    assert_eq!(turns[3]["threadId"], "thread-b");
+
+    // 4. Remote companion:chat:clear { allThreads: true } and invalid non-bool allThreads are rejected.
+    let mut remote_clear = p_b.clone();
+    remote_clear["environmentId"] = json!("remote");
+    remote_clear["allThreads"] = json!(true);
+    let remote_clear_res = f.s.dispatch("companion:chat:clear", &remote_clear);
+    assert_eq!(remote_clear_res["ok"], false, "{remote_clear_res}");
+    assert_eq!(
+        remote_clear_res["code"], "INVALID_PARAMS",
+        "{remote_clear_res}"
+    );
+
+    let mut bad_clear = p_b.clone();
+    bad_clear["allThreads"] = json!("yes");
+    let bad_clear_res = f.s.dispatch("companion:chat:clear", &bad_clear);
+    assert_eq!(bad_clear_res["ok"], false, "{bad_clear_res}");
+    assert_eq!(bad_clear_res["code"], "INVALID_PARAMS", "{bad_clear_res}");
+
+    // 5. Local companion:chat:clear { allThreads: true } clears both Thread A and Thread B and bumps generation.
+    let gen_a_before = f.s.dispatch("companion:thread:state", &p_a)["generation"]
+        .as_i64()
+        .ok_or(Error::Invalid)?;
+    let gen_b_before = f.s.dispatch("companion:thread:state", &p_b)["generation"]
+        .as_i64()
+        .ok_or(Error::Invalid)?;
+
+    let mut clear_all = p_b.clone();
+    clear_all["allThreads"] = json!(true);
+    let cleared = f.s.dispatch("companion:chat:clear", &clear_all);
+    assert_eq!(cleared["ok"], true, "{cleared}");
+    assert_eq!(cleared["cleared"], 4, "{cleared}");
+
+    assert_eq!(f.s.dispatch("companion:chat:history", &p_a)["total"], 0);
+    assert_eq!(f.s.dispatch("companion:chat:history", &p_b)["total"], 0);
+    assert_eq!(
+        f.s.dispatch("companion:chat:history", &hist_all_req)["total"],
+        0
+    );
+
+    let gen_a_after = f.s.dispatch("companion:thread:state", &p_a)["generation"]
+        .as_i64()
+        .ok_or(Error::Invalid)?;
+    let gen_b_after = f.s.dispatch("companion:thread:state", &p_b)["generation"]
+        .as_i64()
+        .ok_or(Error::Invalid)?;
+    assert_eq!(gen_a_after, gen_a_before + 1);
+    assert_eq!(gen_b_after, gen_b_before + 1);
+    Ok(())
+}
+
+#[test]
+fn t18_all_threads_history_restores_live_l2_biz_terms_across_sibling_queues_without_leaking_privacy()
+-> Result<()> {
+    let runner = Arc::new(HookRunner::new());
+    let f = Fixture::new_with_runner("v61-allthreads-l2-restore", runner.clone())?;
+    f.add_dialogue("thread-a")?;
+    f.add_dialogue("thread-b")?;
+
+    let cfg_res = f.s.dispatch(
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customWords": ["星辰业务线"]
+                }
+            }
+        }),
+    );
+    assert_eq!(cfg_res["ok"], true, "{cfg_res}");
+
+    let mut p_a = f.p.clone();
+    p_a["threadId"] = json!("thread-a");
+    let mut p_b = f.p.clone();
+    p_b["threadId"] = json!("thread-b");
+
+    runner.set_analyze_response(Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "结论：星辰业务线巡检通过，告警通知邮箱 ops-alert@example.com 已按规则脱敏。",
+        "suggested_reply": "请继续推进星辰业务线首批灰度核对清单。",
+        "refs": []
+    })))?;
+
+    let mut ask_a = p_a.clone();
+    ask_a["protocolVersion"] = json!(3);
+    ask_a["mode"] = json!("ask");
+    ask_a["requestId"] = json!("req-t18-a");
+    ask_a["text"] = json!("请检查星辰业务线灰度状态，联系邮箱 ops-alert@example.com 勿外泄。");
+    let res_a = f.s.dispatch("companion:analyze", &ask_a);
+    assert_eq!(res_a["ok"], true, "{res_a}");
+
+    // Verify SQLite persists only placeholders, never raw business term or raw email.
+    let companion_db_path = f
+        .root
+        .join("companion")
+        .join(brief::project_brief_key("p")?)
+        .join("companion.sqlite");
+    let companion_conn = Connection::open(&companion_db_path)?;
+    let persisted: String = companion_conn.query_row(
+        "SELECT group_concat(user_text || '|' || assistant_text || '|' || coalesce(suggested_reply, '')) FROM companion_exchanges",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        persisted.contains("{{BIZ_TERM_") && persisted.contains("{{EMAIL_"),
+        "expected placeholders in SQLite: {persisted}"
+    );
+    assert!(
+        !persisted.contains("星辰业务线") && !persisted.contains("ops-alert@example.com"),
+        "raw business term or email must never persist in SQLite: {persisted}"
+    );
+
+    // 1) Thread A calling companion:chat:history { allThreads: true } restores L2 BIZ_TERM in text and draftPrompt.
+    let mut hist_req_a = p_a.clone();
+    hist_req_a["allThreads"] = json!(true);
+    let hist_a = f.s.dispatch("companion:chat:history", &hist_req_a);
+    assert_eq!(hist_a["ok"], true, "{hist_a}");
+    assert_eq!(hist_a["total"], 2, "{hist_a}");
+    let turns_a = hist_a["turns"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(turns_a.len(), 2);
+    let user_text_a = turns_a[0]["text"].as_str().ok_or(Error::Invalid)?;
+    let reply_text_a = turns_a[1]["text"].as_str().ok_or(Error::Invalid)?;
+    let draft_a = turns_a[1]["draftPrompt"].as_str().ok_or(Error::Invalid)?;
+    assert!(
+        user_text_a.contains("星辰业务线") && !user_text_a.contains("{{BIZ_TERM_"),
+        "Thread A user text must restore BIZ_TERM: {user_text_a}"
+    );
+    assert!(
+        reply_text_a.contains("星辰业务线") && !reply_text_a.contains("{{BIZ_TERM_"),
+        "Thread A assistant text must restore BIZ_TERM: {reply_text_a}"
+    );
+    assert_eq!(draft_a, "请继续推进星辰业务线首批灰度核对清单。");
+    assert!(
+        !draft_a.contains("{{BIZ_TERM_"),
+        "Thread A draftPrompt must not contain BIZ_TERM placeholder: {draft_a}"
+    );
+    assert!(
+        !hist_a.to_string().contains("ops-alert@example.com")
+            && user_text_a.contains("{{EMAIL_")
+            && reply_text_a.contains("{{EMAIL_"),
+        "non-restore_l2 email must stay masked in Thread A history: {hist_a}"
+    );
+
+    // 2) Same-project Thread B (independent Queue, different threadId) calling companion:chat:history { allThreads: true }
+    //    must also restore Thread A's live L2 BIZ_TERM across sibling Queues.
+    let mut hist_req_b = p_b.clone();
+    hist_req_b["allThreads"] = json!(true);
+    let hist_b = f.s.dispatch("companion:chat:history", &hist_req_b);
+    assert_eq!(hist_b["ok"], true, "{hist_b}");
+    assert_eq!(hist_b["total"], 2, "{hist_b}");
+    let turns_b = hist_b["turns"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(turns_b.len(), 2);
+    assert_eq!(turns_b[0]["threadId"], "thread-a");
+    assert_eq!(turns_b[1]["threadId"], "thread-a");
+    let user_text_b = turns_b[0]["text"].as_str().ok_or(Error::Invalid)?;
+    let reply_text_b = turns_b[1]["text"].as_str().ok_or(Error::Invalid)?;
+    let draft_b = turns_b[1]["draftPrompt"].as_str().ok_or(Error::Invalid)?;
+    assert!(
+        user_text_b.contains("星辰业务线") && !user_text_b.contains("{{BIZ_TERM_"),
+        "Thread B cross-queue user text must restore Thread A BIZ_TERM: {user_text_b}"
+    );
+    assert!(
+        reply_text_b.contains("星辰业务线") && !reply_text_b.contains("{{BIZ_TERM_"),
+        "Thread B cross-queue assistant text must restore Thread A BIZ_TERM: {reply_text_b}"
+    );
+    assert_eq!(draft_b, "请继续推进星辰业务线首批灰度核对清单。");
+    assert!(
+        !hist_b.to_string().contains("{{BIZ_TERM_"),
+        "Thread B cross-queue history must contain zero BIZ_TERM placeholders: {hist_b}"
+    );
+    assert!(
+        !hist_b.to_string().contains("ops-alert@example.com")
+            && user_text_b.contains("{{EMAIL_")
+            && reply_text_b.contains("{{EMAIL_"),
+        "non-restore_l2 email must stay masked in Thread B history: {hist_b}"
+    );
+
+    // 3) Cross-project params (different projectId / worktreeId, even with identical threadId) cannot read or restore Thread A's business term.
+    let mut other_proj = p_a.clone();
+    other_proj["projectId"] = json!("p-other");
+    other_proj["worktreeId"] = json!("w-other");
+    other_proj["allThreads"] = json!(true);
+    let hist_other = f.s.dispatch("companion:chat:history", &other_proj);
+    assert_eq!(hist_other["ok"], true, "{hist_other}");
+    assert_eq!(
+        hist_other["turns"].as_array().map(Vec::len),
+        Some(0),
+        "{hist_other}"
+    );
+    assert!(
+        !hist_other.to_string().contains("星辰业务线"),
+        "another project must never access Thread A business terms: {hist_other}"
+    );
+
+    // 4) Cross-queue sibling restoration enforces MAX_HISTORY_RESPONSE_BYTES (512 KiB) by trimming oldest turns without mutating total.
+    {
+        let runner_big = Arc::new(HookRunner::new());
+        let f_big = Fixture::new_with_runner("v61-allthreads-budget", runner_big)?;
+        f_big.add_dialogue("thread-a")?;
+        f_big.add_dialogue("thread-b")?;
+        let long_biz = "星辰业务线长词样本".repeat(16);
+        let cfg_big = f_big.s.dispatch(
+            "companion:config:set",
+            &json!({"config": {"redaction": {"customWords": [long_biz]}}}),
+        );
+        assert_eq!(cfg_big["ok"], true, "{cfg_big}");
+
+        let mut pa_big = f_big.p.clone();
+        pa_big["threadId"] = json!("thread-a");
+        pa_big["protocolVersion"] = json!(3);
+        pa_big["mode"] = json!("ask");
+        pa_big["requestId"] = json!("req-t18-budget-seed");
+        pa_big["text"] = json!(long_biz);
+        assert_eq!(f_big.s.dispatch("companion:analyze", &pa_big)["ok"], true);
+
+        let db_big_path = f_big
+            .root
+            .join("companion")
+            .join(brief::project_brief_key("p")?)
+            .join("companion.sqlite");
+        let conn_big = Connection::open(&db_big_path)?;
+        let (scope_a_key, biz_token): (String, String) = conn_big.query_row(
+            "SELECT scope_key, user_text FROM companion_exchanges LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert!(biz_token.starts_with("{{BIZ_TERM_"));
+        let repeated_draft = biz_token.repeat(100);
+        for i in 1..=25_i64 {
+            conn_big.execute(
+                "INSERT INTO companion_exchanges(scope_key,request_id,kind,user_text,assistant_text,suggested_reply,refs_json,model_id,created_at_ms) \
+                 VALUES(?1,?2,'complete:','','巡检答复',?3,'[]','mock',?4)",
+                rusqlite::params![scope_a_key, format!("seed-{i}"), repeated_draft, 10_000 + i],
+            )?;
+        }
+
+        let mut pb_big = f_big.p.clone();
+        pb_big["threadId"] = json!("thread-b");
+        pb_big["allThreads"] = json!(true);
+        pb_big["limit"] = json!(100);
+        let hist_big = f_big.s.dispatch("companion:chat:history", &pb_big);
+        assert_eq!(hist_big["ok"], true, "{hist_big}");
+        let encoded_len = serde_json::to_vec(&hist_big)?.len();
+        assert!(
+            encoded_len <= 512 * 1024,
+            "cross-queue restored history exceeded 512 KiB budget: {encoded_len}"
+        );
+        assert_eq!(hist_big["total"], 27);
+        let big_turns = hist_big["turns"].as_array().ok_or(Error::Invalid)?;
+        assert!(!big_turns.is_empty() && big_turns.len() < 27);
+        let newest = big_turns.last().ok_or(Error::Invalid)?;
+        assert_eq!(newest["id"], 26 * 2);
+        let newest_draft = newest["draftPrompt"].as_str().ok_or(Error::Invalid)?;
+        assert!(
+            newest_draft.starts_with(&long_biz) && !newest_draft.contains("{{BIZ_TERM_"),
+            "newest turn after budget trim must stay restored"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn t19_forgotten_terms_never_leak_across_threads_or_predict_rewrite() -> Result<()> {
+    let runner = Arc::new(HookRunner::new());
+    let f = Fixture::new_with_runner("v61-forget-cross-thread", runner.clone())?;
+    f.add_dialogue("thread-a")?;
+    f.add_dialogue("thread-b")?;
+
+    let mut p_a = f.p.clone();
+    p_a["threadId"] = json!("thread-a");
+    let mut p_b = f.p.clone();
+    p_b["threadId"] = json!("thread-b");
+
+    // Seed Thread A side-chat history and workingState containing the secret term.
+    let term = "禁提密语Z";
+    runner.set_analyze_response(Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": format!("结论：关于{term}的旧讨论已记录。"),
+        "suggested_reply": "按正常主线继续推进当前任务。",
+        "working_delta": {
+            "goal": format!("围绕{term}核对旧需求")
+        },
+        "refs": []
+    })))?;
+    let mut ask_a = p_a.clone();
+    ask_a["protocolVersion"] = json!(3);
+    ask_a["mode"] = json!("ask");
+    ask_a["requestId"] = json!("req-t19-seed-a");
+    ask_a["text"] = json!(format!("先私聊讨论一下{term}的处理方式"));
+    assert_eq!(f.s.dispatch("companion:analyze", &ask_a)["ok"], true);
+
+    // Thread A forgets the term.
+    let mut forget_a = p_a.clone();
+    forget_a["term"] = json!(term);
+    assert_eq!(
+        f.s.dispatch("companion:ledger:forget", &forget_a)["ok"],
+        true
+    );
+
+    runner.set_analyze_response(Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "结论：当前进度正常。",
+        "suggested_reply": "请继续推进剩余验收项并回报结果。",
+        "refs": []
+    })))?;
+
+    // (a) Sibling Thread B: ask, director, predict_next, rewrite must NEVER send forgotten term to Runner.
+    for (mode, req_id, text) in [
+        ("ask", "req-t19-b-ask", "看看当前进度"),
+        ("director", "req-t19-b-dir", "梳理下一步重点"),
+        ("predict_next", "req-t19-b-pred", "预测下一步"),
+    ] {
+        let mut req = p_b.clone();
+        req["protocolVersion"] = json!(3);
+        req["mode"] = json!(mode);
+        req["requestId"] = json!(req_id);
+        req["text"] = json!(text);
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(res["ok"], true, "thread-b {mode} failed: {res}");
+        let prompt = runner.last_analyze_prompt()?;
+        assert!(
+            !prompt.contains(term),
+            "thread-b {mode} leaked forgotten term into outbound prompt: {prompt}"
+        );
+    }
+
+    let mut rw_b = p_b.clone();
+    rw_b["protocolVersion"] = json!(3);
+    rw_b["requestId"] = json!("req-t19-b-rw");
+    rw_b["text"] = json!("帮我把验收清单说清楚");
+    let res_rw_b = f.s.dispatch("companion:rewrite", &rw_b);
+    assert_eq!(res_rw_b["ok"], true, "thread-b rewrite failed: {res_rw_b}");
+    let prompt_rw_b = runner.last_analyze_prompt()?;
+    assert!(
+        !prompt_rw_b.contains(term),
+        "thread-b rewrite leaked forgotten term into outbound prompt: {prompt_rw_b}"
+    );
+
+    // (b) Thread A itself: predict_next and rewrite must NEVER send forgotten term to Runner.
+    let mut pred_a = p_a.clone();
+    pred_a["protocolVersion"] = json!(3);
+    pred_a["mode"] = json!("predict_next");
+    pred_a["requestId"] = json!("req-t19-a-pred");
+    pred_a["text"] = json!("预测下一步");
+    let res_pred_a = f.s.dispatch("companion:analyze", &pred_a);
+    assert_eq!(
+        res_pred_a["ok"], true,
+        "thread-a predict_next failed: {res_pred_a}"
+    );
+    let prompt_pred_a = runner.last_analyze_prompt()?;
+    assert!(
+        !prompt_pred_a.contains(term),
+        "thread-a predict_next leaked forgotten term into outbound prompt: {prompt_pred_a}"
+    );
+
+    let mut rw_a = p_a.clone();
+    rw_a["protocolVersion"] = json!(3);
+    rw_a["requestId"] = json!("req-t19-a-rw");
+    rw_a["text"] = json!("帮我润色一下验收要求");
+    let res_rw_a = f.s.dispatch("companion:rewrite", &rw_a);
+    assert_eq!(res_rw_a["ok"], true, "thread-a rewrite failed: {res_rw_a}");
+    let prompt_rw_a = runner.last_analyze_prompt()?;
+    assert!(
+        !prompt_rw_a.contains(term),
+        "thread-a rewrite leaked forgotten term into outbound prompt: {prompt_rw_a}"
+    );
+
+    // (c) Masked custom business term (raw_len > 0) forgotten in Thread A must also be filtered out for Thread B.
+    let biz_term = "绝密代号Q";
+    assert_eq!(
+        f.s.dispatch(
+            "companion:config:set",
+            &json!({"config": {"redaction": {"customWords": [biz_term]}}}),
+        )["ok"],
+        true
+    );
+    runner.set_analyze_response(Some(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": format!("结论：关于{biz_term}的记录BIZ_MARK_99已保存。"),
+        "suggested_reply": "继续推进主线。",
+        "refs": []
+    })))?;
+    let mut ask_biz = p_a.clone();
+    ask_biz["protocolVersion"] = json!(3);
+    ask_biz["mode"] = json!("ask");
+    ask_biz["requestId"] = json!("req-t19-biz-seed");
+    ask_biz["text"] = json!(format!("私聊核对{biz_term}的BIZ_ASK_99细节"));
+    assert_eq!(f.s.dispatch("companion:analyze", &ask_biz)["ok"], true);
+
+    let mut forget_biz = p_a.clone();
+    forget_biz["term"] = json!(biz_term);
+    assert_eq!(
+        f.s.dispatch("companion:ledger:forget", &forget_biz)["ok"],
+        true
+    );
+
+    let mut pred_b_biz = p_b.clone();
+    pred_b_biz["protocolVersion"] = json!(3);
+    pred_b_biz["mode"] = json!("predict_next");
+    pred_b_biz["requestId"] = json!("req-t19-b-biz-pred");
+    pred_b_biz["text"] = json!("预测下一步");
+    assert_eq!(f.s.dispatch("companion:analyze", &pred_b_biz)["ok"], true);
+    let prompt_b_biz = runner.last_analyze_prompt()?;
+    assert!(
+        !prompt_b_biz.contains(biz_term)
+            && !prompt_b_biz.contains("BIZ_ASK_99")
+            && !prompt_b_biz.contains("BIZ_MARK_99"),
+        "thread-b predict_next leaked masked forgotten exchange: {prompt_b_biz}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn t20_manual_predict_next_does_not_overwrite_newer_tab_suggestion() -> Result<()> {
+    // (a) Stale manual PredictNext returning Set(seq=2) must NOT overwrite newer seq=3 tab_suggestion.
+    {
+        let runner = Arc::new(HookRunner::new());
+        let f = Fixture::new_with_runner("v61-stale-predict-set", runner.clone())?;
+        f.add_dialogue("done")?;
+        runner.set_compile_response(json!({"suggested_reply": "序列3最新Tab建议NEW_SEQ3"}))?;
+        runner.set_analyze_response(Some(json!({
+            "type": "Final",
+            "schema_version": 3,
+            "verdict": "complete",
+            "text": "结论：旧序号2预测已生成。",
+            "suggested_reply": "陈旧序列2建议OLD_SEQ2",
+            "refs": []
+        })))?;
+
+        let svc = Arc::clone(&f.s);
+        let state_path = f.state_path.clone();
+        let p_hook = f.p.clone();
+        runner.set_on_run(move || {
+            if let Ok(conn) = Connection::open(&state_path) {
+                let _ = conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO orchestration_events VALUES('thread','done',3);
+                     INSERT INTO orchestration_v2_projection_messages VALUES('done','m3','assistant',json_object('text','主会话推进至序号3并已准备好新建议。'),3000,0);
+                     COMMIT;",
+                );
+            }
+            let tab_res = svc.dispatch("companion:tab:predict", &p_hook);
+            assert_eq!(tab_res["ok"], true, "{tab_res}");
+            assert_eq!(tab_res["tabSuggestion"]["sequence"], 3, "{tab_res}");
+            assert_eq!(
+                tab_res["tabSuggestion"]["text"], "序列3最新Tab建议NEW_SEQ3",
+                "{tab_res}"
+            );
+        })?;
+
+        let mut req = f.p.clone();
+        req["protocolVersion"] = json!(3);
+        req["mode"] = json!("predict_next");
+        req["automatic"] = json!(false);
+        req["requestId"] = json!("req-t20-stale-set");
+        req["text"] = json!("预测下一步");
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(
+            res["ok"], true,
+            "stale manual PredictNext must not fail: {res}"
+        );
+
+        let state_after = f.s.dispatch("companion:thread:state", &f.p);
+        assert_eq!(state_after["ok"], true, "{state_after}");
+        assert_eq!(
+            state_after["tabSuggestion"]["sequence"], 3,
+            "seq=3 tabSuggestion must not be downgraded to seq=2: {state_after}"
+        );
+        assert_eq!(
+            state_after["tabSuggestion"]["text"], "序列3最新Tab建议NEW_SEQ3",
+            "seq=3 tabSuggestion text must remain intact: {state_after}"
+        );
+    }
+
+    // (b) Stale manual PredictNext returning Clear (insufficient_evidence) must NOT wipe newer seq=3 tab_suggestion.
+    {
+        let runner = Arc::new(HookRunner::new());
+        let f = Fixture::new_with_runner("v61-stale-predict-clear", runner.clone())?;
+        f.add_dialogue("done")?;
+        runner.set_compile_response(json!({"suggested_reply": "序列3保留Tab建议KEEP_SEQ3"}))?;
+        runner.set_analyze_response(Some(json!({
+            "type": "Final",
+            "schema_version": 3,
+            "verdict": "insufficient_evidence",
+            "text": "证据不足，暂不给出旧序号2建议。",
+            "suggested_reply": null,
+            "refs": []
+        })))?;
+
+        let svc = Arc::clone(&f.s);
+        let state_path = f.state_path.clone();
+        let p_hook = f.p.clone();
+        runner.set_on_run(move || {
+            if let Ok(conn) = Connection::open(&state_path) {
+                let _ = conn.execute_batch(
+                    "BEGIN IMMEDIATE;
+                     INSERT INTO orchestration_events VALUES('thread','done',3);
+                     INSERT INTO orchestration_v2_projection_messages VALUES('done','m3','assistant',json_object('text','主会话推进至序号3并落盘有效Tab建议。'),3000,0);
+                     COMMIT;",
+                );
+            }
+            let tab_res = svc.dispatch("companion:tab:predict", &p_hook);
+            assert_eq!(tab_res["ok"], true, "{tab_res}");
+            assert_eq!(tab_res["tabSuggestion"]["sequence"], 3, "{tab_res}");
+        })?;
+
+        let mut req = f.p.clone();
+        req["protocolVersion"] = json!(3);
+        req["mode"] = json!("predict_next");
+        req["automatic"] = json!(false);
+        req["requestId"] = json!("req-t20-stale-clear");
+        req["text"] = json!("预测下一步");
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(
+            res["ok"], true,
+            "stale manual PredictNext clear must not fail: {res}"
+        );
+
+        let state_after = f.s.dispatch("companion:thread:state", &f.p);
+        assert_eq!(state_after["ok"], true, "{state_after}");
+        assert_eq!(
+            state_after["tabSuggestion"]["sequence"], 3,
+            "seq=3 tabSuggestion must not be cleared by stale seq=2 PredictNext: {state_after}"
+        );
+        assert_eq!(
+            state_after["tabSuggestion"]["text"], "序列3保留Tab建议KEEP_SEQ3",
+            "{state_after}"
+        );
+    }
+
+    // (c) Transaction-layer guard inside store::chat::commit_analysis preserves existing_tab_seq > s even when sync_cursors is unchanged.
+    {
+        let runner = Arc::new(HookRunner::new());
+        let f = Fixture::new_with_runner("v61-stale-predict-tx-guard", runner.clone())?;
+        f.add_dialogue("done")?;
+        runner.set_analyze_response(Some(json!({
+            "type": "Final",
+            "schema_version": 3,
+            "verdict": "complete",
+            "text": "结论：旧序号2预测已生成。",
+            "suggested_reply": "事务层陈旧序列2建议TX_OLD_SEQ2",
+            "refs": []
+        })))?;
+
+        let scope: ScopeKey = serde_json::from_value(f.p.clone())?;
+        let scope_key = scope.canonical()?;
+        let companion_db_path = f
+            .root
+            .join("companion")
+            .join(brief::project_brief_key("p")?)
+            .join("companion.sqlite");
+        runner.set_on_run(move || {
+            if let Ok(conn) = Connection::open(&companion_db_path) {
+                let payload = json!({"text": "事务层新序号3建议TX_NEW_SEQ3"}).to_string();
+                let _ = conn.execute(
+                    "INSERT INTO companion_observations(\
+                        scope_key,kind,fingerprint,hit_count,first_sequence,last_sequence,\
+                        evidence_ids_json,shown_at_ms,suppressed_until_ms,status\
+                     ) VALUES(?1,'tab_suggestion','latest',1,3,3,?2,1000,0,'internal') \
+                     ON CONFLICT(scope_key,kind,fingerprint) DO UPDATE SET \
+                        first_sequence=3,last_sequence=3,evidence_ids_json=excluded.evidence_ids_json",
+                    rusqlite::params![scope_key, payload],
+                );
+            }
+        })?;
+
+        let mut req = f.p.clone();
+        req["protocolVersion"] = json!(3);
+        req["mode"] = json!("predict_next");
+        req["automatic"] = json!(false);
+        req["requestId"] = json!("req-t20-tx-guard");
+        req["text"] = json!("预测下一步");
+        let res = f.s.dispatch("companion:analyze", &req);
+        assert_eq!(res["ok"], true, "{res}");
+
+        let companion_db_path_after = f
+            .root
+            .join("companion")
+            .join(brief::project_brief_key("p")?)
+            .join("companion.sqlite");
+        let conn_after = Connection::open(&companion_db_path_after)?;
+        let (stored_seq, stored_json): (i64, String) = conn_after.query_row(
+            "SELECT last_sequence, evidence_ids_json FROM companion_observations \
+             WHERE scope_key=?1 AND kind='tab_suggestion' AND fingerprint='latest'",
+            [scope.canonical()?],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(stored_seq, 3, "commit_analysis tx guard must keep seq=3");
+        assert!(
+            stored_json.contains("TX_NEW_SEQ3") && !stored_json.contains("TX_OLD_SEQ2"),
+            "commit_analysis tx guard must preserve seq=3 text: {stored_json}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn t21_cross_session_and_reinit_forget_blocks_masked_biz_term_in_prompts_and_history() -> Result<()>
+{
+    let runner = Arc::new(HookRunner::new());
+    let f = Fixture::new_with_runner("t21-cross-forget", runner.clone())?;
+    let secret_word = "绝密代号Q";
+    let safe_word = "正常业务线K";
+    let cfg_res = f.s.dispatch(
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customWords": [secret_word, safe_word]
+                }
+            }
+        }),
+    );
+    assert_eq!(cfg_res["ok"], true, "{cfg_res}");
+
+    // Thread A records exchanges containing both secret_word and safe_word + shared strategy item.
+    let mut p_a = f.p.clone();
+    p_a["threadId"] = json!("t21-a");
+    f.add_dialogue("t21-a")?;
+
+    let mut strat = p_a.clone();
+    strat["op"] = json!("add");
+    strat["baseRevision"] = json!(0);
+    strat["item"] = json!({"kind": "goal", "text": format!("推进{secret_word}核心里程碑")});
+    assert_eq!(f.s.dispatch("companion:strategy:apply", &strat)["ok"], true);
+
+    runner.set_analyze_response(Some(json!({
+        "schema_version": 3,
+        "type": "Final",
+        "verdict": "complete",
+        "text": format!("已核对{secret_word}与{safe_word}进度"),
+        "suggested_reply": format!("继续核查{secret_word}与{safe_word}"),
+        "refs": []
+    })))?;
+    let mut ask_a = p_a.clone();
+    ask_a["protocolVersion"] = json!(3);
+    ask_a["mode"] = json!("ask");
+    ask_a["automatic"] = json!(false);
+    ask_a["requestId"] = json!("req-t21-a1");
+    ask_a["text"] = json!(format!("检查{secret_word}状态"));
+    assert_eq!(f.s.dispatch("companion:analyze", &ask_a)["ok"], true);
+
+    // Also add a clean turn containing only safe_word so we prove safe_word survives live forget.
+    runner.set_analyze_response(Some(json!({
+        "schema_version": 3,
+        "type": "Final",
+        "verdict": "complete",
+        "text": format!("单独确认{safe_word}运行稳定"),
+        "suggested_reply": format!("保持{safe_word}监控"),
+        "refs": []
+    })))?;
+    let mut ask_a2 = p_a.clone();
+    ask_a2["protocolVersion"] = json!(3);
+    ask_a2["mode"] = json!("ask");
+    ask_a2["automatic"] = json!(false);
+    ask_a2["requestId"] = json!("req-t21-a2");
+    ask_a2["text"] = json!(format!("看看{safe_word}情况"));
+    assert_eq!(f.s.dispatch("companion:analyze", &ask_a2)["ok"], true);
+
+    // Part A: Switch to Thread B and forget secret_word (different live SessionVault key!).
+    let mut p_b = f.p.clone();
+    p_b["threadId"] = json!("t21-b");
+    f.add_dialogue("t21-b")?;
+
+    let mut forget_b = p_b.clone();
+    forget_b["term"] = json!(secret_word);
+    assert_eq!(
+        f.s.dispatch("companion:ledger:forget", &forget_b)["ok"],
+        true
+    );
+
+    // 1) Cross-queue chat:history { allThreads: true } from Thread B must NOT expose secret_word
+    //    in plaintext OR raw placeholder, while preserving safe_word turn!
+    let mut hist_b = p_b.clone();
+    hist_b["allThreads"] = json!(true);
+    let hist_res = f.s.dispatch("companion:chat:history", &hist_b);
+    assert_eq!(hist_res["ok"], true, "{hist_res}");
+    let hist_str = hist_res.to_string();
+    assert!(
+        !hist_str.contains(secret_word) && !hist_str.contains("{{BIZ_TERM_"),
+        "cross-thread allThreads history must not leak forgotten biz term or raw token: {hist_str}"
+    );
+    assert!(
+        hist_str.contains(safe_word),
+        "non-forgotten live biz term should still be restored cleanly: {hist_str}"
+    );
+
+    // 2) Outbound LLM prompt from Thread B (ask) must NOT leak Thread A's secret_word
+    //    placeholder in chatHistory OR strategy!
+    let mut ask_b = p_b.clone();
+    ask_b["protocolVersion"] = json!(3);
+    ask_b["mode"] = json!("ask");
+    ask_b["automatic"] = json!(false);
+    ask_b["requestId"] = json!("req-t21-b-ask");
+    ask_b["text"] = json!("继续总结当前状态");
+    assert_eq!(f.s.dispatch("companion:analyze", &ask_b)["ok"], true);
+    let last_prompt = runner.last_analyze_prompt()?;
+    assert!(
+        !last_prompt.contains(secret_word) && !last_prompt.contains("核心里程碑"),
+        "Thread B outbound prompt must filter Thread A's forgotten masked biz term in chatHistory & strategy: {last_prompt}"
+    );
+
+    // Part B: Post-restart / new Service (old Thread A random key permanently gone!).
+    let secret_word2 = "重启密词W";
+    let cfg2 = f.s.dispatch(
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customWords": [secret_word, safe_word, secret_word2]
+                }
+            }
+        }),
+    );
+    assert_eq!(cfg2["ok"], true, "{cfg2}");
+    let mut strat2 = p_a.clone();
+    strat2["op"] = json!("add");
+    strat2["baseRevision"] = json!(1);
+    strat2["item"] = json!({"kind": "goal", "text": format!("部署{secret_word2}独立集群")});
+    assert_eq!(
+        f.s.dispatch("companion:strategy:apply", &strat2)["ok"],
+        true
+    );
+
+    // Fresh Service simulates process restart (ephemeral SessionVault keys discarded).
+    let runner_restarted = Arc::new(HookRunner::new());
+    runner_restarted.set_analyze_response(Some(json!({
+        "schema_version": 3,
+        "type": "Final",
+        "verdict": "complete",
+        "text": "重启后回答",
+        "suggested_reply": null,
+        "refs": []
+    })))?;
+    let s_restarted = Service::with_scout(
+        &f.root,
+        runner_restarted.clone(),
+        Arc::new(MockScout::ok(vec![])),
+    )?;
+    let mut forget_restarted = p_b.clone();
+    forget_restarted["term"] = json!(secret_word2);
+    assert_eq!(
+        s_restarted.dispatch("companion:ledger:forget", &forget_restarted)["ok"],
+        true
+    );
+
+    let mut ask_restarted = p_b.clone();
+    ask_restarted["protocolVersion"] = json!(3);
+    ask_restarted["mode"] = json!("ask");
+    ask_restarted["automatic"] = json!(false);
+    ask_restarted["requestId"] = json!("req-t21-restarted");
+    ask_restarted["text"] = json!("检查重启后目标");
+    assert_eq!(
+        s_restarted.dispatch("companion:analyze", &ask_restarted)["ok"],
+        true
+    );
+    let restarted_prompt = runner_restarted.last_analyze_prompt()?;
+    assert!(
+        !restarted_prompt.contains(secret_word2) && !restarted_prompt.contains("独立集群"),
+        "post-restart forget must fail-closed on orphaned BIZ_TERM placeholder in strategy/chatHistory: {restarted_prompt}"
+    );
+    Ok(())
+}
+
+#[test]
+fn t22_sibling_paths_enforce_project_level_forgotten_rules() -> Result<()> {
+    let tab_runner = Arc::new(MockRunner::default());
+    let f = Fixture::new_with_runner("t22-sibling-forget", tab_runner.clone())?;
+    let secret = "禁提密语TAB9";
+    let mut p_a = f.p.clone();
+    p_a["threadId"] = json!("t22-a");
+    let mut p_b = f.p.clone();
+    p_b["threadId"] = json!("t22-b");
+    f.add_dialogue("t22-a")?;
+    f.add_dialogue("t22-b")?;
+
+    // Shared strategy item contains secret.
+    let mut strat = p_a.clone();
+    strat["op"] = json!("add");
+    strat["baseRevision"] = json!(0);
+    strat["item"] = json!({"kind": "redline", "text": format!("不要泄露{secret}规则")});
+    assert_eq!(f.s.dispatch("companion:strategy:apply", &strat)["ok"], true);
+
+    // Seed a cached tab_suggestion on Thread B containing secret at current sequence.
+    let st_b = f.s.dispatch("companion:thread:state", &p_b);
+    let seq_b = st_b["sync"]["sequence"].as_i64().unwrap_or(1);
+    let scope_b: ScopeKey = serde_json::from_value(p_b.clone())?;
+    let db_path = f
+        .root
+        .join("companion")
+        .join(brief::project_brief_key("p")?)
+        .join("companion.sqlite");
+    {
+        let conn = Connection::open(&db_path)?;
+        let payload = json!({"text": format!("下一步验证{secret}")}).to_string();
+        conn.execute(
+            "INSERT INTO companion_observations(\
+                scope_key,kind,fingerprint,hit_count,first_sequence,last_sequence,\
+                evidence_ids_json,shown_at_ms,suppressed_until_ms,status\
+             ) VALUES(?1,'tab_suggestion','latest',1,?2,?2,?3,1000,0,'internal') \
+             ON CONFLICT(scope_key,kind,fingerprint) DO UPDATE SET \
+                first_sequence=excluded.first_sequence,last_sequence=excluded.last_sequence,evidence_ids_json=excluded.evidence_ids_json",
+            rusqlite::params![scope_b.canonical()?, seq_b, payload],
+        )?;
+    }
+
+    // Forget secret on Thread A!
+    let mut forget_a = p_a.clone();
+    forget_a["term"] = json!(secret);
+    assert_eq!(
+        f.s.dispatch("companion:ledger:forget", &forget_a)["ok"],
+        true
+    );
+
+    // 1) companion:thread:state on Thread B must NOT return the cached tabSuggestion containing secret.
+    let st_b_after = f.s.dispatch("companion:thread:state", &p_b);
+    assert_eq!(st_b_after["ok"], true, "{st_b_after}");
+    assert!(
+        st_b_after["tabSuggestion"].is_null(),
+        "thread:state on sibling Thread B must filter tabSuggestion forgotten on Thread A: {st_b_after}"
+    );
+
+    // 2) companion:tab:predict on Thread B must NOT include forgotten shared strategy item in prompt,
+    //    and must drop model output if it echoes secret!
+    tab_runner.set_compile_response(json!({"suggested_reply": format!("继续处理{secret}")}))?;
+    let before_tab = tab_runner.compile_count()?;
+    let tab_res = f.s.dispatch("companion:tab:predict", &p_b);
+    assert_eq!(tab_res["ok"], true, "{tab_res}");
+    assert!(
+        tab_res["tabSuggestion"].is_null(),
+        "tab:predict must suppress output echoing sibling-forgotten term: {tab_res}"
+    );
+    let tab_prompts = tab_runner
+        .compile_prompts
+        .lock()
+        .map_err(|_| Error::Unavailable)?;
+    assert!(tab_prompts.len() > before_tab);
+    let tab_prompt = &tab_prompts[before_tab];
+    assert!(
+        !tab_prompt.contains(secret),
+        "tab:predict outbound prompt on Thread B must omit strategy item forgotten on Thread A: {tab_prompt}"
+    );
+    Ok(())
+}

@@ -606,6 +606,7 @@ const bubbleAction=(h,action)=>{
 };
 const syntheticAction=(h,action)=>{const t=h.document.createElement("button"); t.setAttribute("data-bubble-action",action); bubble(h).dispatch("click",{target:t});};
 const openBubble=h=>{const host=h.document.getElementById("t3-comp-mascot-host"); if(h.hooks.findMainComposerShell(h.document)) host.hidden=false; const b=host.querySelector(".t3-comp-mascot-btn"); ok(b); b.dispatch("click",{target:b});};
+const ensureBubbleOpen=h=>{if(!bubble(h).innerHTML.includes("t3-comp-topbar")) openBubble(h);};
 const bubbleInput=h=>bubble(h).querySelector('[data-bubble-input="true"]');
 const setBubbleInput=(h,value)=>{const el=bubbleInput(h); ok(el,"missing bubble input"); el.value=value; bubble(h).dispatch("input",{target:el}); return el;};
 const submitBubble=(h,el,extra={})=>bubble(h).dispatch("keydown",{target:el,key:"Enter",isComposing:false,shiftKey:false,preventDefault(){},...extra});
@@ -686,7 +687,7 @@ test("M6 Ask multi-turn (0 history upload, server-owned context), IME guard, thr
   submitBubble(h,bubbleInput(h)); await sleep();
   call=rpcCalls(h,"analyze").at(-1);
   eq(Object.hasOwn(call,"history"),false); includes(bubble(h).innerHTML,"回复:第二问","第一问");
-  local(h,"t2"); await sleep(); openBubble(h); await sleep();
+  local(h,"t2"); await sleep(); ensureBubbleOpen(h); await sleep();
   el=setBubbleInput(h,"新线程问题"); submitBubble(h,el); await sleep();
   eq(Object.hasOwn(rpcCalls(h,"analyze").at(-1),"history"),false);
 });
@@ -3139,7 +3140,7 @@ test("Wave6B R2 Extra2: remote memory book is read-only — no add input, no str
   h.mountComposer(); openBubble(h); await sleep();
   h.hooks.readRemoteProjection = () => fakeRemotePayload();
   switchContext(h, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" }); await sleep(80);
-  openBubble(h); await sleep();
+  ensureBubbleOpen(h); await sleep();
   bubbleAction(h, "view-steward"); await sleep();
   includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见");
   eq(bubble(h).querySelector('[data-steward-rule-input="true"]'), null, "no add input on remote");
@@ -3379,11 +3380,11 @@ test("Wave7B-3: persisted thread history restores on open, fill + clear, silent 
   includes(bubble(h).innerHTML, "把报表导出来");
   excludes(bubble(h).innerHTML, "明细ABC", '<details class="t3-comp-details">');
   local(h, "t2"); await sleep(60);
-  openBubble(h); await sleep(60);
+  ensureBubbleOpen(h); await sleep(60);
   includes(bubble(h).innerHTML, "新线程历史问题", "新线程历史答复");
-  excludes(bubble(h).innerHTML, "第一句历史问题");
+  ok(rpcCalls(h, "chat:history").some(p => p.threadId === "t2" && p.allThreads === true), "local history requests project-wide allThreads");
   bubbleAction(h, "chat-clear"); await sleep(60);
-  eq(rpcCalls(h, "chat:clear").length, 1); eq(rpcCalls(h, "chat:clear")[0].threadId, "t2");
+  eq(rpcCalls(h, "chat:clear").length, 1); eq(rpcCalls(h, "chat:clear")[0].threadId, "t2"); eq(rpcCalls(h, "chat:clear")[0].allThreads, true);
   includes(bubble(h).innerHTML, "问进度");
   excludes(bubble(h).innerHTML, "新线程历史问题");
   ok(h.toasts.some(t => t.includes("已开启新话题")), "clear toast mentions project memory kept");
@@ -3402,21 +3403,25 @@ test("Wave7B-4: steward project history loads all threads locally; remote never 
   const h = await mounted(w7bChatRpc);
   h.mountComposer(); openBubble(h); await sleep(60);
   bubbleAction(h, "view-steward"); await sleep();
-  includes(bubble(h).innerHTML, "📜 项目近期沟通记录", 'data-bubble-action="steward-load-project-chat"', "查看历史沟通记录");
-  excludes(bubble(h).innerHTML, "新线程历史答复");
+  const pageSlot = bubble(h).querySelector(".t3-comp-page-slot");
+  ok(pageSlot, "pageSlot must exist");
+  includes(pageSlot.innerHTML, "t3-comp-memory-book", "📜 项目近期沟通记录", 'data-bubble-action="steward-load-project-chat"', "查看历史沟通记录");
+  excludes(pageSlot.innerHTML, "新线程历史答复");
   bubbleAction(h, "steward-load-project-chat"); await sleep(60);
   ok(rpcCalls(h, "chat:history").some(p => p.allThreads === true && p.limit === 30), "project load must request allThreads limit 30");
-  includes(bubble(h).innerHTML, "第一句历史问题", "新线程历史问题", "新线程历史答复");
+  includes(pageSlot.innerHTML, "第一句历史问题", "新线程历史问题", "新线程历史答复");
   h.instance.dispose();
 
   const hr = await mounted(w7bChatRpc);
   hr.hooks.readRemoteProjection = () => fakeRemotePayload();
+  const remoteHistBefore = rpcCalls(hr, "chat:history").length;
   switchContext(hr, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" }); await sleep(80);
   hr.mountComposer(); openBubble(hr); await sleep(60);
   bubbleAction(hr, "view-steward"); await sleep();
   excludes(bubble(hr).innerHTML, "查看历史沟通记录", "📜 项目近期沟通记录");
   eq(bubble(hr).querySelector('[data-bubble-action="steward-load-project-chat"]'), null);
-  ok(rpcCalls(hr, "chat:history").every(p => p.allThreads !== true), "remote must never call allThreads history");
+  const remoteHist = rpcCalls(hr, "chat:history").slice(remoteHistBefore);
+  ok(remoteHist.length >= 1 && remoteHist.every(p => p.allThreads !== true), "remote must never call allThreads history");
   hr.instance.dispose();
 });
 
@@ -3618,12 +3623,12 @@ test("Wave7B R3 P1-06: B restores history before A's pending analysis settles", 
   await w7bR3Ask(h, "旧线程待回答");
   eq(rpcCalls(h, "analyze")[0]?.threadId, "t1");
   local(h, "t2"); await w7bR3Flush();
-  openBubble(h); await w7bR3Flush();
-  ok(rpcCalls(h, "chat:history").some(p => p.threadId === "t2" && !p.allThreads));
+  ensureBubbleOpen(h); await w7bR3Flush();
+  ok(rpcCalls(h, "chat:history").some(p => p.threadId === "t2" && p.allThreads === true));
   includes(bubble(h).innerHTML, "新线程历史问题", "新线程历史答复");
   a.resolve(w7bR2Rpc("companion:analyze", {})); await w7bR3Flush();
   includes(bubble(h).innerHTML, "新线程历史答复");
-  excludes(bubble(h).innerHTML, "历史答复一", W7B_R2_B_FINAL.text);
+  excludes(bubble(h).innerHTML, W7B_R2_B_FINAL.text);
 });
 
 for (const switchThread of [true, false]) {
@@ -3649,7 +3654,7 @@ for (const switchThread of [true, false]) {
     eq(writes, 1);
     if (switchThread) {
       local(h, threadId); await w7bR3Flush();
-      openBubble(h); await w7bR3Flush();
+      ensureBubbleOpen(h); await w7bR3Flush();
     } else {
       bubbleAction(h, "bubble-cancel"); await w7bR3Flush();
     }
@@ -5841,7 +5846,7 @@ test("Wave3B-4: late strategy response after project switch is dropped and never
   eq(rpcCalls(h, "strategy:apply").length, 1); eq(rpcCalls(h, "strategy:apply")[0].threadId, "t1");
   local(h, "t-other"); await sleep(120);
   gate.resolve(); await sleep(150);
-  openBubble(h); await sleep(40);
+  ensureBubbleOpen(h); await sleep(40);
   bubbleAction(h, "view-steward"); await sleep(60);
   includes(bubble(h).innerHTML, "B项目红线");
   excludes(bubble(h).innerHTML, "A迟到红线", "A项目红线");
@@ -6089,7 +6094,7 @@ test("Wave3B R2-2 P1-5: late grill response from old session never unlocks new s
   w3bClick(h, btnA, "stale A answer triggers loadThread");
   await sleep(150);
   eq(rpcCalls(h, "grill:apply").length, 1, "stale DOM click must reload thread without sending grill:apply");
-  openBubble(h); await sleep(40);
+  ensureBubbleOpen(h); await sleep(40);
   const btnB = w3bBtn(h, "grill-answer", "data-choice-id", "o1");
   w3bClick(h, btnB, "B answer o1");
   await sleep(40);
@@ -6283,7 +6288,7 @@ test("Wave3B R2-6 item-8: remote memory book is read-only and hides all edit/del
   h.hooks.readRemoteProjection = () => fakeRemotePayload();
   switchContext(h, { remote: true, environmentId: "env-9", projectId: "p1", worktreeId: "w1", threadId: "t1" });
   await sleep(100);
-  openBubble(h); await sleep(40);
+  ensureBubbleOpen(h); await sleep(40);
   bubbleAction(h, "view-steward"); await sleep(60);
 
   includes(bubble(h).innerHTML, "绝不推main");
@@ -6487,7 +6492,7 @@ test("Wave3B R3 P1-1: late ledger:forget response from old session never unlocks
   await sleep(150);
   deep(rpcCalls(h, "ledger:forget").map(p => p.threadId), ["t1"], "stale A click must reload B without sending ledger:forget");
 
-  openBubble(h); await sleep(40);
+  ensureBubbleOpen(h); await sleep(40);
   bubbleAction(h, "view-steward"); await sleep(60);
   const btnB = w3bBtn(h, "memory-mute-observation", "data-observation-text", obs);
   ok(btnB, "session B observation mute button must exist");
@@ -6557,7 +6562,7 @@ test("Wave3B R3 P1-2: late memory-save-rule (strategy:apply update) from old ses
   await sleep(150);
   deep(updates().map(p => p.threadId), ["t1"], "stale A save must reload B without sending update");
 
-  openBubble(h); await sleep(40);
+  ensureBubbleOpen(h); await sleep(40);
   bubbleAction(h, "view-steward"); await sleep(60);
   w3bClick(h, w3bBtn(h, "memory-edit-rule", "data-rule-id", "s2"), "edit s2 in B");
   await sleep(40);
@@ -6622,7 +6627,7 @@ test("Wave3B R3 P1-3: late memory-pack-selected (strategy:apply packHandoff) fro
   await sleep(150);
   deep(packs().map(p => p.threadId), ["t1"], "stale A pack must reload B without sending packHandoff");
 
-  openBubble(h); await sleep(40);
+  ensureBubbleOpen(h); await sleep(40);
   bubbleAction(h, "view-steward"); await sleep(60);
   w3bClick(h, w3bBtn(h, "memory-pack-toggle", "data-rule-id", "s2"), "check s2 in B");
   await sleep(40);
@@ -9280,7 +9285,7 @@ test("Phase2-2: late Wiki reads cannot cross a thread change or overwrite a newe
     return ++reads === 1 ? slow.promise : phase2Wiki("新会话最新内容");
   });
   openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
-  local(h, "t2"); await flushRpc(); openBubble(h); bubbleAction(h, "view-steward");
+  local(h, "t2"); await flushRpc(); ensureBubbleOpen(h); bubbleAction(h, "view-steward");
   includes(bubble(h).innerHTML, "第 1 层 · 项目战略卡");
   bubbleAction(h, "wiki-mode-wiki"); await flushRpc(); bubbleAction(h, "wiki-refresh"); await flushRpc();
   phase2Tab(h, "overview");
@@ -9417,7 +9422,7 @@ test("Phase2-1c: reopening Memory starts with cards, leaving the current thread 
   includes(bubble(h).innerHTML, "目标项目 t1");
   bubbleAction(h, "view-chat"); bubbleAction(h, "view-steward");
   includes(bubble(h).innerHTML, "第 1 层 · 项目战略卡"); excludes(bubble(h).innerHTML, "目标项目 t1");
-  local(h, "t2"); await flushRpc(); openBubble(h); bubbleAction(h, "view-steward");
+  local(h, "t2"); await flushRpc(); ensureBubbleOpen(h); bubbleAction(h, "view-steward");
   excludes(bubble(h).innerHTML, "目标项目 t1", "只读 1");
   bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
   phase2Tab(h, "overview");
@@ -9753,7 +9758,7 @@ test("Phase3-6: out-of-order cross-session compile is discarded and remote sessi
   });
   openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
   bubbleAction(h, "wiki-compile-now"); await flushRpc();
-  local(h, "t2"); await flushRpc(); openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  local(h, "t2"); await flushRpc(); ensureBubbleOpen(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
   const toastsBefore = h.toasts.length;
   slow.resolve(phase3Wiki({ compiledByLlm: true, riskAlert: phase2Alert, docs: [{ slug: "requirements", title: "req", bodyMd: "旧会话污染", revision: 9, updatedAtMs: 9 }] }));
   await flushRpc();
@@ -9762,7 +9767,7 @@ test("Phase3-6: out-of-order cross-session compile is discarded and remote sessi
   eq(h.toasts.length, toastsBefore);
   h.hooks.readRemoteProjection = id => fakeRemotePayload(id);
   switchContext(h, { ...remote, threadId: "r-wiki", projectRoot: "/private" }, "/private"); await flushRpc();
-  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  ensureBubbleOpen(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
   eq(bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]')?.disabled, true);
   const compilesBefore = rpcCalls(h, "wiki:compile").length;
   bubbleAction(h, "wiki-compile-now"); await flushRpc();
@@ -10153,11 +10158,11 @@ test("Phase45-1: wide workbench default, legacy width rules preserved, and adapt
     ".t3-comp-bubble.is-sidechat{position:fixed;top:52px;right:12px;bottom:14px;width:416px",
     ".t3-comp-bubble.is-floating{position:fixed;right:16px;bottom:88px;width:400px",
     ".t3-comp-bubble.is-floating.is-wide{",
-    "width:min(860px,calc(100vw - 32px))",
+    "width:min(960px,calc(100vw - 32px))",
     "bottom:162px",
     "z-index:20",
     ".t3-comp-bubble.is-sidechat.is-wide{",
-    "width:min(860px,calc(100vw - 24px))",
+    "width:min(960px,calc(100vw - 24px))",
   );
   const wideSideRule = css.match(/\.t3-comp-bubble\.is-sidechat\.is-wide\{([^}]*)\}/)?.[1] ?? "";
   includes(wideSideRule, "z-index:20");
@@ -10239,7 +10244,7 @@ test("Phase5-1: default opens 860px wide split with simultaneous pure chat left 
   includes(trayPane.innerHTML, "建议与草稿", "平稳", "主会话运转平稳");
   excludes(bubble(h).innerHTML, "t3-comp-view-badge", "t3-comp-board-bar", "t3-comp-layout-seg");
   const css = h.styles.join("\n");
-  includes(css, ".t3-comp-bubble.is-floating.is-wide{", "width:min(860px,calc(100vw - 32px))", "width:min(860px,calc(100vw - 24px))");
+  includes(css, ".t3-comp-bubble.is-floating.is-wide{", "width:min(960px,calc(100vw - 32px))", "width:min(960px,calc(100vw - 24px))");
 });
 
 test("Phase5-2: multi-turn drafts live strictly in right tray; fill-only works and left clear resets tray", async t => {
@@ -10295,17 +10300,19 @@ test("Phase5-3: riskAlert renders discussion-submit strictly inside right tray w
   includes(trayPane.innerHTML, "t3-comp-tray-card is-amber", "项待看", "discussion-submit", phase2Alert.boundarySummary, phase2Alert.question);
 });
 
-test("Phase5-4: V6 page tabs isolate chat split from memory/arch/settings while preserving typed input", async t => {
+test("Phase5-4: V6.1 page tabs keep left chat persistent beside memory/arch/settings while preserving typed input", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
   const split = bubble(h).querySelector(".t3-comp-split-body");
+  const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
+  const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
   const pageSlot = bubble(h).querySelector(".t3-comp-page-slot");
   const inp0 = bubbleInput(h); setBubbleInput(h, "切换布局不丢字");
   navPage(h, "memory"); await flushRpc();
-  eq(split.hidden, true); eq(pageSlot.hidden, false);
+  eq(split.hidden, false); eq(chatPane.hidden, false); eq(trayPane.hidden, true); eq(pageSlot.hidden, false);
   includes(pageSlot.innerHTML, "小人私有记忆", "私有隔离");
   navPage(h, "chat"); await flushRpc();
-  eq(split.hidden, false); eq(pageSlot.hidden, true);
+  eq(split.hidden, false); eq(chatPane.hidden, false); eq(trayPane.hidden, false); eq(pageSlot.hidden, true);
   eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "切换布局不丢字");
 });
 
@@ -10427,16 +10434,20 @@ test("V6-01: single 50px top bar with 6 nav pills + live chip + settings + close
   excludes(bubble(h).innerHTML, "t3-comp-board-bar", "t3-comp-layout-seg", "t3-comp-listen-strip", "t3-comp-quick-bar", "t3-comp-model-capsule");
 });
 
-test("V6-02: non-chat pages completely hide bottom composer and preserve typed draft on return", async t => {
+test("V6-02: non-chat pages keep left chat and composer persistent with no modelOverride and preserve typed draft on return", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
   openBubble(h); await flushRpc();
   const inp = setBubbleInput(h, "切页不丢侧聊草稿");
   for (const pg of ["arch", "reqs", "rules", "changes", "memory", "settings"]) {
     navPage(h, pg); await flushRpc();
     const form = bubble(h).querySelector(".t3-comp-composer");
-    ok(form && form.hidden === true, `composer must be hidden on ${pg}`);
+    ok(form && form.hidden === false, `composer must stay visible on ${pg}`);
     const split = bubble(h).querySelector(".t3-comp-split-body");
-    ok(split && split.hidden === true, `split body must be hidden on ${pg}`);
+    ok(split && split.hidden === false, `split body must stay visible on ${pg}`);
+    const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
+    ok(chatPane && chatPane.hidden === false, `left chat pane must stay visible on ${pg}`);
+    eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false, `page slot must show on ${pg}`);
+    eq(bubble(h).querySelector('[data-bubble-setting="modelOverride"]'), null, `no modelOverride on ${pg}`);
   }
   navPage(h, "chat"); await flushRpc();
   const form = bubble(h).querySelector(".t3-comp-composer");
@@ -10845,4 +10856,461 @@ test("V6-22 (R1 BLOCK-2 #4): concurrent boundarySet RPCs serialize strictly via 
   const bAfter2 = bAfter1.map(x => x.boundaryId === "b1" ? { ...x, status: "obsolete" } : { ...x });
   second.resolve({ ok: true, boundary: bAfter2[0], boundaries: bAfter2 }); await flushRpc();
   includes(slot.innerHTML, "已确认 1 / 1");
+});
+
+// ---- V6.1B: dual-persistent workbench (always-on left side-chat + never auto-close across pages/threads + project-wide chat) ----
+const v61Local = (h, projectId, threadId, projectRoot = "/tmp/" + projectId) =>
+  switchContext(h, { threadId, environmentId: "local", projectId, projectRoot }, projectRoot);
+
+test("V61-01: left side-chat, composer and slash menu stay visible on all 6 non-chat board pages", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+  openBubble(h); await flushRpc();
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  const split = bubble(h).querySelector(".t3-comp-split-body");
+  const chatPane = bubble(h).querySelector(".t3-comp-pane-chat");
+  const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
+  const pageSlot = bubble(h).querySelector(".t3-comp-page-slot");
+  const inp = setBubbleInput(h, "切页常驻草稿");
+  const expectedBoard = { arch: "项目架构与完成度", reqs: "项目功能与开发进度", rules: "项目边界与规矩", changes: "最近改动与验收打勾", memory: "小人私有记忆", settings: "底座" };
+  for (const pg of ["arch", "reqs", "rules", "changes", "memory", "settings"]) {
+    navPage(h, pg); await flushRpc();
+    ok(root.classList.contains("is-board-open"), `is-board-open missing on ${pg}`);
+    eq(split.hidden, false, `splitBody must stay visible on ${pg}`);
+    eq(chatPane.hidden, false, `left chat pane must stay visible on ${pg}`);
+    eq(bubble(h).querySelector(".t3-comp-composer").hidden, false, `composer must stay visible on ${pg}`);
+    eq(trayPane.hidden, true, `tray must hide on ${pg}`);
+    eq(pageSlot.hidden, false, `pageSlot must show on ${pg}`);
+    includes(chatPane.innerHTML, "侧边私聊", 'data-bubble-action="chat-clear"');
+    excludes(chatPane.innerHTML, "t3-comp-memory-book");
+    includes(pageSlot.innerHTML, expectedBoard[pg]);
+    eq(bubbleInput(h), inp); eq(bubbleInput(h).value, "切页常驻草稿");
+  }
+  ok(split.contains(pageSlot), "pageSlot must live inside splitBody right column");
+  // Slash menu works directly on a non-chat board page.
+  navPage(h, "arch"); await flushRpc();
+  bubbleAction(h, "open-armory");
+  ok(bubble(h).querySelector('[data-armory-command="/scout"]'), "/ menu must open while on arch page");
+  navPage(h, "chat"); await flushRpc();
+  eq(root.classList.contains("is-board-open"), false);
+  eq(trayPane.hidden, false); eq(pageSlot.hidden, true);
+});
+
+test("V61-02: switching chat -> arch -> chat preserves pending discussion card, chat history and askDraft", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:thread:state") return { ...defaultRpc(a, p), riskAlert: phase2Alert };
+    if (a === "companion:chat:history") return { ok: true, turns: W7B_T1_TURNS, total: 2 };
+    if (a === "companion:wiki:get") return v6Wiki();
+    return null;
+  });
+  await flushRpc();
+  const inp = setBubbleInput(h, "保留这段未发草稿");
+  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "discussion-submit", phase2Alert.question);
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题", "历史答复一");
+  navPage(h, "arch"); await flushRpc();
+  eq(bubble(h).querySelector(".t3-comp-pane-chat").hidden, false);
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题");
+  navPage(h, "chat"); await flushRpc();
+  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "discussion-submit", phase2Alert.question);
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题", "历史答复一");
+  eq(bubbleInput(h), inp); eq(bubbleInput(h).value, "保留这段未发草稿");
+});
+
+test("V61-03: sending side-chat while viewing arch appends reply on left and keeps arch open on right", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") return v6Wiki();
+    if (a === "companion:analyze") return { ok: true, analysis: { schema_version: 3, verdict: "waiting_user", decision_kind: "ask_decision", text: "架构右侧不跳转答复XYZ", refs: [] } };
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  navPage(h, "arch"); await flushRpc();
+  setBubbleInput(h, "帮我看看这里");
+  bubbleAction(h, "bubble-ask"); await flushRpc();
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "帮我看看这里", "架构右侧不跳转答复XYZ");
+  eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false, "right board must stay visible");
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "项目架构与完成度");
+  eq(bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "arch").getAttribute("aria-selected"), "true");
+  includes(bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "chat").className, "has-alert");
+});
+
+test("V61-04: local history and clear send allThreads:true; remote sends neither", async t => {
+  const { h } = await phase2Mount(t, w7bChatRpc);
+  openBubble(h); await flushRpc();
+  const localHist = rpcCalls(h, "chat:history").find(p => p.limit === 40);
+  ok(localHist && localHist.allThreads === true, "local history must request allThreads:true");
+  bubbleAction(h, "chat-clear"); await flushRpc();
+  eq(rpcCalls(h, "chat:clear").at(-1)?.allThreads, true, "local clear must request allThreads:true");
+
+  const { h: hr } = await phase2Mount(t, w7bChatRpc);
+  hr.hooks.readRemoteProjection = id => fakeRemotePayload(id);
+  const remoteHistBefore = rpcCalls(hr, "chat:history").length;
+  switchContext(hr, { ...remote, threadId: "r-61" }, "/private"); await flushRpc();
+  ensureBubbleOpen(hr); await flushRpc();
+  const remoteHist = rpcCalls(hr, "chat:history").slice(remoteHistBefore);
+  ok(remoteHist.length >= 1, "remote history call expected");
+  ok(remoteHist.every(p => p.allThreads !== true), "remote history must omit allThreads");
+  bubbleAction(hr, "chat-clear"); await flushRpc();
+  eq(rpcCalls(hr, "chat:clear").length, 1);
+  ok(rpcCalls(hr, "chat:clear").every(p => p.allThreads !== true), "remote clear must omit allThreads");
+});
+
+test("V61-05: switching threads within same local project keeps window open, activePage, chatTurns and askDraft", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") return v6Wiki();
+    if (a === "companion:chat:history") return { ok: true, turns: W7B_T1_TURNS, total: 2 };
+    return null;
+  });
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  navPage(h, "arch"); await flushRpc();
+  const inp = setBubbleInput(h, "同项目切会话草稿");
+  const histBefore = rpcCalls(h, "chat:history").length;
+  v61Local(h, "proj-a", "thread-b");
+  // Synchronous check right after switching thread (before async reload settles): zero close, zero flash!
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "window must stay open on same-project thread switch");
+  eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false, "activePage must stay arch");
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "项目架构与完成度");
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题", "历史答复一");
+  eq(bubbleInput(h), inp); eq(bubbleInput(h).value, "同项目切会话草稿");
+  await flushRpc();
+  ok(rpcCalls(h, "chat:history").slice(histBefore).some(p => p.threadId === "thread-b" && p.allThreads === true));
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题");
+});
+
+test("V61-06: temporary non-session page keeps window open and chat intact while blocking writes", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") return v6Wiki();
+    if (a === "companion:chat:history") return { ok: true, turns: W7B_T1_TURNS, total: 2 };
+    return null;
+  });
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  navPage(h, "rules"); await flushRpc();
+  const inp = setBubbleInput(h, "设置页回来还在");
+  const writesBefore = rpcCalls(h, "analyze").length + rpcCalls(h, "wiki:boundarySet").length;
+  h.ctx.routeKey = () => "file:///app/index.html#/settings|||/settings";
+  switchContext(h, { threadId: null, environmentId: "local" }, null); await flushRpc();
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "window must NOT auto-close on non-session page");
+  eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false);
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题", "历史答复一");
+  eq(bubbleInput(h), inp); eq(bubbleInput(h).value, "设置页回来还在");
+  bubbleAction(h, "bubble-ask");
+  const btn = bubble(h).querySelector('[data-bubble-action="wiki-boundary-set"]');
+  if (btn) bubble(h).dispatch("click", { target: btn });
+  await flushRpc();
+  eq(rpcCalls(h, "analyze").length + rpcCalls(h, "wiki:boundarySet").length, writesBefore, "writes must fail-closed with no active scope");
+  h.ctx.routeKey = () => "http://127.0.0.1:3000/threads/thread-a|||/threads/thread-a";
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"));
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题");
+  eq(bubbleInput(h).value, "设置页回来还在");
+});
+
+test("V61-07: switching to different project or remote keeps window open but strictly isolates A data", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") {
+      if (p.scope?.threadId === "thread-a") return v6Wiki({ projectKey: "proj-a", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "项目A独有机密Wiki" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A独有状态" } });
+      if (p.scope?.threadId === "thread-b") return v6Wiki({ projectKey: "proj-b", projectScan: { ...v6Wiki().projectScan, statusSummary: "项目B全新状态" } });
+      return v6Wiki({ projectKey: "remote-r", projectScan: { ...v6Wiki().projectScan, statusSummary: "远端独立状态" } });
+    }
+    if (a === "companion:chat:history") {
+      if (p.threadId === "thread-a") return { ok: true, turns: [{ id: 1, role: "user", text: "项目A机密侧聊XYZ" }], total: 1 };
+      if (p.threadId === "thread-b") return { ok: true, turns: [{ id: 2, role: "user", text: "项目B独立侧聊123" }], total: 1 };
+      return { ok: true, turns: [{ id: 3, role: "user", text: "远端独立侧聊R9" }], total: 1 };
+    }
+    return null;
+  });
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  setBubbleInput(h, "项目A草稿");
+  navPage(h, "arch"); await flushRpc();
+  includes(bubble(h).innerHTML, "项目A独有状态", "项目A机密侧聊XYZ");
+  // Switch to different local project B.
+  v61Local(h, "proj-b", "thread-b");
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "window must stay open when switching projects");
+  excludes(bubble(h).innerHTML, "项目A机密侧聊XYZ", "项目A独有状态", "项目A独有机密Wiki");
+  eq(bubbleInput(h).value, "");
+  await flushRpc();
+  includes(bubble(h).innerHTML, "项目B独立侧聊123");
+  excludes(bubble(h).innerHTML, "项目A机密侧聊XYZ", "项目A独有状态");
+  // Switch to remote session.
+  h.hooks.readRemoteProjection = id => fakeRemotePayload(id);
+  switchContext(h, { ...remote, threadId: "r-iso" }, "/private");
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "window must stay open when switching to remote");
+  excludes(bubble(h).innerHTML, "项目B独立侧聊123", "项目B全新状态", "项目A机密侧聊XYZ");
+  await flushRpc();
+  includes(bubble(h).innerHTML, "远端独立侧聊R9");
+  excludes(bubble(h).innerHTML, "项目B独立侧聊123", "项目A机密侧聊XYZ");
+});
+
+test("V61-08 (BLOCK #2): same-project thread switch and /settings roundtrip preserve hydrated wiki, selectedArchIdx, ruleDraft, and auto-rebind wiki", async t => {
+  let wikiCalls = 0;
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:wiki:get") { wikiCalls++; return v6Wiki({ projectKey: "proj-a" }); }
+    if (a === "companion:wiki:boundarySet") {
+      const next = v6Wiki().boundaries.map(b => b.boundaryId === p.boundaryId ? { ...b, status: "confirmed" } : b);
+      return { ok: true, boundaries: next };
+    }
+    return null;
+  });
+  h.ctx.routeKey = () => "/threads/thread-a";
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  navPage(h, "arch"); await flushRpc();
+  const cards = bubble(h).querySelectorAll('[data-bubble-action="studio-arch-select"]');
+  eq(cards.length, 4);
+  bubble(h).dispatch("click", { target: cards[3] });
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "补齐自动抽查报告");
+  navPage(h, "rules"); await flushRpc();
+  const rInp = bubble(h).querySelector('[data-studio-rule-input="true"]');
+  ok(rInp); rInp.value = "未提交边界草稿X"; bubble(h).dispatch("input", { target: rInp });
+  const callsBeforeSwitch = wikiCalls;
+  // Same-project thread switch (triggers bumpEpoch).
+  h.ctx.routeKey = () => "/threads/thread-b";
+  v61Local(h, "proj-a", "thread-b");
+  // Synchronous check: data, ruleDraft, and selectedArchIdx must NOT self-reset.
+  const rulesSlot = bubble(h).querySelector(".t3-comp-page-slot");
+  includes(rulesSlot.innerHTML, "老数据库结构一律不许改", "已确认 1 / 2");
+  eq(rulesSlot.querySelector('[data-studio-rule-input="true"]')?.value, "未提交边界草稿X");
+  await flushRpc();
+  ok(wikiCalls > callsBeforeSwitch, "repaint after loadThread must auto-trigger wiki.ensureLoaded()");
+  const confirmBtn = rulesSlot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]').find(el => el.getAttribute("data-boundary-op") === "confirm" && el.getAttribute("data-boundary-id") === "b2");
+  ok(confirmBtn && confirmBtn.disabled === false, "boundary confirm button must stay enabled and rebound on thread-b");
+  bubble(h).dispatch("click", { target: confirmBtn }); await flushRpc();
+  eq(rpcCalls(h, "wiki:boundarySet").at(-1)?.scope?.threadId, "thread-b");
+  navPage(h, "arch"); await flushRpc();
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "补齐自动抽查报告");
+  // Global non-session page (/settings) roundtrip.
+  const callsBeforeSettings = wikiCalls;
+  h.ctx.routeKey = () => "/settings";
+  switchContext(h, { threadId: null, environmentId: "local", ok: true }, null); await flushRpc();
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "补齐自动抽查报告");
+  h.ctx.routeKey = () => "/threads/thread-b";
+  v61Local(h, "proj-a", "thread-b"); await flushRpc();
+  ok(wikiCalls > callsBeforeSettings, "returning from /settings must auto-rebind wiki");
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "补齐自动抽查报告");
+  navPage(h, "rules"); await flushRpc();
+  eq(bubble(h).querySelector('[data-studio-rule-input="true"]')?.value, "未提交边界草稿X");
+  const confirmBtn2 = bubble(h).querySelectorAll('[data-bubble-action="wiki-boundary-set"]').find(el => el.getAttribute("data-boundary-op") === "confirm");
+  ok(confirmBtn2 && confirmBtn2.disabled === false);
+});
+
+test("V61-09 (BLOCK #3): resolveSession preserves local fiber projectId/worktreeId during host context=null transition", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:chat:history") return { ok: true, turns: W7B_T1_TURNS, total: 2 };
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a" });
+    return null;
+  });
+  h.ctx.routeKey = () => "/threads/thread-a";
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  syntheticAction(h, "toggle-dock");
+  navPage(h, "arch"); await flushRpc();
+  const inp = setBubbleInput(h, "切线程Fiber过渡草稿");
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root.classList.contains("is-sidechat"), "docked before switch");
+  // Simulate real T3 checkRoute(): clear state.context = null, fire route while local fiber still knows projectId/worktreeId.
+  h.hooks.readRemoteProjection = id => id === "thread-b" ? { threadId: "thread-b", environmentId: "local", projectId: "proj-a", worktreeId: "wt-a", local: true, isLocal: true, remote: false } : null;
+  h.ctx.routeKey = () => "/threads/thread-b";
+  h.ctx.state.context = null; h.ctx.state.projectRoot = null;
+  h.ctx.state.threadId = "thread-b"; h.ctx.currentThreadId = () => "thread-b";
+  for (const fn of h.eventHandlers.route || []) fn({});
+  // Step 1: immediately after Fiber-only route event, nothing may be wiped!
+  ok(root.classList.contains("is-sidechat"), "docked must survive fiber route transition");
+  eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false, "activePage arch must survive");
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题");
+  eq(bubbleInput(h), inp); eq(bubbleInput(h).value, "切线程Fiber过渡草稿");
+  // Step 2: delayed hub:getContext arrives with matching proj-a.
+  v61Local(h, "proj-a", "thread-b"); await flushRpc();
+  ok(root.classList.contains("is-sidechat"), "docked must survive delayed context");
+  eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false, "activePage arch must survive delayed context");
+  includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题");
+  eq(bubbleInput(h).value, "切线程Fiber过渡草稿");
+});
+
+test("V61-10 (BLOCK #4a): switching from local project A to unsynced remote Connect session clears all A data immediately", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "项目A敏感侧聊A10" }], total: 1 };
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A机密看板" } });
+    if (a === "companion:brief:get") return { ok: true, brief: { projectKey: "proj-a", summary: "项目A简报机密", openGaps: [], advisorNotes: [] }, markdown: "项目A简报MD" };
+    return null;
+  });
+  h.ctx.routeKey = () => "/threads/thread-a";
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  setBubbleInput(h, "项目A敏感草稿");
+  navPage(h, "arch"); await flushRpc();
+  includes(bubble(h).innerHTML, "项目A敏感侧聊A10", "项目A机密看板");
+  // Switch to offline/unsynced remote Connect route (remote:true, ok:false).
+  h.hooks.readRemoteProjection = () => null;
+  h.ctx.routeKey = () => "/_t3_env_/env-r/thread-r";
+  switchContext(h, { remote: true, environmentId: "env-r", threadId: "thread-r" }, null);
+  ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "window stays open");
+  excludes(bubble(h).innerHTML, "项目A敏感侧聊A10", "项目A机密看板", "项目A简报机密");
+  eq(bubbleInput(h).value, "");
+  eq(h.instance.snapshot ? bubble(h).querySelector(".t3-comp-page-slot").hidden : false, true);
+  await flushRpc();
+  excludes(bubble(h).innerHTML, "项目A敏感侧聊A10", "项目A机密看板");
+});
+
+test("V61-11 (BLOCK #4b): switching from local project A to another project unpromoted draft clears all A data immediately", async t => {
+  for (const draftRoute of ["/draft/draft-b", "/projects/proj-b/new"]) {
+    const { h } = await phase2Mount(t, (a, p) => {
+      if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "项目A草稿隔离测试XYZ" }], total: 1 };
+      if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A看板绝不泄漏" } });
+      return null;
+    });
+    h.ctx.routeKey = () => "/threads/thread-a";
+    v61Local(h, "proj-a", "thread-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    setBubbleInput(h, "项目A未发草稿");
+    navPage(h, "arch"); await flushRpc();
+    includes(bubble(h).innerHTML, "项目A草稿隔离测试XYZ", "项目A看板绝不泄漏");
+    h.ctx.routeKey = () => draftRoute;
+    switchContext(h, null, null);
+    ok(bubble(h).innerHTML.includes("t3-comp-topbar"), `window stays open on ${draftRoute}`);
+    excludes(bubble(h).innerHTML, "项目A草稿隔离测试XYZ", "项目A看板绝不泄漏");
+    eq(bubbleInput(h).value, "", `askDraft must clear on ${draftRoute}`);
+    await flushRpc();
+    excludes(bubble(h).innerHTML, "项目A草稿隔离测试XYZ", "项目A看板绝不泄漏");
+  }
+});
+
+test("V61-12 (R2 BLOCK #1): real nav-page[chat] clears displayed/in-flight evidence without fake amber card while preserving pending discussion", async t => {
+  // Part 1: displayed evidence on memory page clears immediately on real nav-page[chat] click (no fake amber card).
+  {
+    const { h } = await phase2Mount(t, a => {
+      if (a === "companion:wiki:get") return v6Wiki();
+      if (a === "companion:evidence:read") return { ok: true, messages: [{ messageId: "m1", role: "user", redactedText: "记忆页原话EVID_SHOW" }], truncated: false };
+      return null;
+    });
+    openBubble(h); await flushRpc();
+    navPage(h, "memory"); await flushRpc();
+    { const b = h.document.createElement("button"); b.setAttribute("data-bubble-action", "evidence"); b.setAttribute("data-ref-id", "m1"); bubble(h).dispatch("click", { target: b }); }
+    await flushRpc();
+    includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "记忆页原话EVID_SHOW");
+    includes(pane(h).innerHTML, "证据原话", "记忆页原话EVID_SHOW");
+    const chatTab = bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "chat");
+    ok(chatTab, "missing real nav-page[data-page=chat] tab");
+    bubble(h).dispatch("click", { target: chatTab }); await flushRpc();
+    const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
+    excludes(trayHtml, "记忆页原话EVID_SHOW", "探讨与待拍板", "t3-comp-tray-card is-amber");
+    includes(trayHtml, "主会话运转平稳");
+    excludes(pane(h).innerHTML, "证据原话", "记忆页原话EVID_SHOW");
+  }
+  // Part 2: in-flight loadEvidence dropped after real nav-page[chat] click while pending discussion card stays intact.
+  {
+    const evidGate = deferred();
+    const { h } = await phase2Mount(t, (a, p) => {
+      if (a === "companion:thread:state") return { ...defaultRpc(a, p), riskAlert: phase2Alert };
+      if (a === "companion:wiki:get") return v6Wiki();
+      if (a === "companion:evidence:read") return evidGate.promise;
+      return null;
+    });
+    await flushRpc();
+    includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "discussion-submit", phase2Alert.question);
+    navPage(h, "memory"); await flushRpc();
+    { const b = h.document.createElement("button"); b.setAttribute("data-bubble-action", "evidence"); b.setAttribute("data-ref-id", "m1"); bubble(h).dispatch("click", { target: b }); }
+    await flushRpc();
+    eq(rpcCalls(h, "evidence:read").length, 1, "evidence:read must be in-flight");
+    const chatTab = bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "chat");
+    ok(chatTab, "missing real nav-page[data-page=chat] tab");
+    bubble(h).dispatch("click", { target: chatTab }); await flushRpc();
+    evidGate.resolve({ ok: true, messages: [{ messageId: "m1", role: "user", redactedText: "迟到原话EVID_LATE" }], truncated: false });
+    await flushRpc();
+    const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
+    includes(trayHtml, "discussion-submit", phase2Alert.question);
+    excludes(trayHtml, "迟到原话EVID_LATE");
+    excludes(pane(h).innerHTML, "证据原话", "迟到原话EVID_LATE");
+  }
+});
+
+test("V61-13 (R4 BLOCK #1): real host __NEW__/__ROUTE_* sentinels preserve /settings and fail-closed on /projects/<uuid>/new without illegal RPC", async t => {
+  const { h } = await phase2Mount(t, (a, p) => {
+    if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "设置页真实哨兵侧聊S13" }], total: 1 };
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "设置页真实哨兵看板W13" } });
+    return null;
+  });
+  h.ctx.routeKey = () => "http://127.0.0.1:3000/threads/thread-a|||/threads/thread-a";
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  openBubble(h); await flushRpc();
+  navPage(h, "arch"); await flushRpc();
+  setBubbleInput(h, "真实宿主哨兵草稿D13");
+  includes(bubble(h).innerHTML, "设置页真实哨兵侧聊S13", "设置页真实哨兵看板W13");
+
+  // 1) Real T3 router-context.ts on /settings: state.context=null, currentThreadId()="__NEW__", pipe-delimited routeKey.
+  const callsBeforeSettings = h.calls.length;
+  h.ctx.routeKey = () => "file:///app/index.html#/settings|||/settings";
+  h.ctx.state.context = null; h.ctx.state.projectRoot = null;
+  h.ctx.state.threadId = "__NEW__"; h.ctx.currentThreadId = () => "__NEW__";
+  for (const fn of h.eventHandlers.route || []) fn({});
+  await flushRpc();
+  includes(bubble(h).innerHTML, "设置页真实哨兵侧聊S13", "设置页真实哨兵看板W13");
+  excludes(bubble(h).innerHTML, hint);
+  excludes(pane(h).innerHTML, hint);
+  eq(bubbleInput(h).value, "真实宿主哨兵草稿D13");
+  eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false);
+  eq(scopedCallsAfter(h, callsBeforeSettings).length, 0, "/settings must not fire any scoped RPC with __NEW__");
+
+  // Return to thread-a before testing /projects/<uuid>/new.
+  h.ctx.routeKey = () => "http://127.0.0.1:3000/threads/thread-a|||/threads/thread-a";
+  v61Local(h, "proj-a", "thread-a"); await flushRpc();
+  includes(bubble(h).innerHTML, "设置页真实哨兵侧聊S13", "设置页真实哨兵看板W13");
+
+  // 2) Real T3 router-context.ts + t3-daemon on /projects/<uuid>/new: ok:true, threadId:"__NEW__".
+  const callsBeforeDraft = h.calls.length;
+  const projUuid = "11111111-2222-4333-8444-555555555555";
+  h.ctx.routeKey = () => `http://127.0.0.1:3000/projects/${projUuid}/new|||/projects/${projUuid}/new`;
+  h.ctx.state.context = { ok: true, environmentId: "local", projectId: projUuid, projectRoot: "/tmp/proj-b", threadId: "__NEW__" };
+  h.ctx.state.projectRoot = "/tmp/proj-b";
+  h.ctx.state.threadId = "__NEW__"; h.ctx.currentThreadId = () => "__NEW__";
+  for (const fn of h.eventHandlers.route || []) fn({});
+  await flushRpc();
+  eq(scopedCallsAfter(h, callsBeforeDraft).filter(c => c.payload?.threadId === "__NEW__").length, 0, "must never fire RPC with threadId=__NEW__");
+  excludes(bubble(h).innerHTML, "设置页真实哨兵侧聊S13", "设置页真实哨兵看板W13");
+  eq(bubbleInput(h).value, "");
+
+  // 3) Malformed /_t3_env_/ route returning __ROUTE_invalid__ must fail-closed with zero RPC.
+  const callsBeforeMalformed = h.calls.length;
+  h.ctx.routeKey = () => "http://127.0.0.1:3000/_t3_env_/|||/_t3_env_/";
+  h.ctx.state.context = null; h.ctx.state.projectRoot = null;
+  h.ctx.state.threadId = "__ROUTE_invalid__"; h.ctx.currentThreadId = () => "__ROUTE_invalid__";
+  for (const fn of h.eventHandlers.route || []) fn({});
+  await flushRpc();
+  eq(scopedCallsAfter(h, callsBeforeMalformed).length, 0, "malformed __ROUTE_invalid__ must not fire RPC");
+});
+
+test("V61-14 (R4 BLOCK #2): strict global non-session whitelist wipes Project A on /, /project/<B>, /workspace(s)/<B>, /_chat/new, and /<envUuid>", async t => {
+  const envUuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const leakRoutes = [
+    ["http://127.0.0.1:3000/|||__NEW__", "__NEW__"],
+    ["http://127.0.0.1:3000/|||__NEW__", ""],
+    ["http://127.0.0.1:3000/project/proj-b|||/project/proj-b", "__NEW__"],
+    ["http://127.0.0.1:3000/project/proj-b|||/project/proj-b", ""],
+    ["http://127.0.0.1:3000/workspace/ws-b|||/workspace/ws-b", "__NEW__"],
+    ["http://127.0.0.1:3000/workspaces/ws-b|||/workspaces/ws-b", ""],
+    ["http://127.0.0.1:3000/_chat/new|||/_chat/new", "__NEW__"],
+    [`http://127.0.0.1:3000/${envUuid}|||/${envUuid}`, "__NEW__"],
+    [`http://127.0.0.1:3000/${envUuid}|||/${envUuid}`, ""],
+  ];
+  for (const [rKey, sentinel] of leakRoutes) {
+    const { h } = await phase2Mount(t, a => {
+      if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "项目A隐私不许滞留L14" }], total: 1 };
+      if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A机密架构L14" } });
+      return null;
+    });
+    h.ctx.routeKey = () => "http://127.0.0.1:3000/threads/thread-a|||/threads/thread-a";
+    v61Local(h, "proj-a", "thread-a"); await flushRpc();
+    openBubble(h); await flushRpc();
+    navPage(h, "arch"); await flushRpc();
+    setBubbleInput(h, "项目A敏感草稿L14");
+    includes(bubble(h).innerHTML, "项目A隐私不许滞留L14", "项目A机密架构L14");
+    h.ctx.routeKey = () => rKey;
+    h.ctx.state.context = null; h.ctx.state.projectRoot = null;
+    h.ctx.state.threadId = sentinel; h.ctx.currentThreadId = () => sentinel;
+    for (const fn of h.eventHandlers.route || []) fn({});
+    excludes(bubble(h).innerHTML, "项目A隐私不许滞留L14", "项目A机密架构L14");
+    eq(bubbleInput(h).value, "", `askDraft must wipe on ${rKey}`);
+    await flushRpc();
+    excludes(bubble(h).innerHTML, "项目A隐私不许滞留L14", "项目A机密架构L14");
+  }
 });

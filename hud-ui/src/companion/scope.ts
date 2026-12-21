@@ -1,8 +1,8 @@
 import type { PluginContext } from "../drawer/types";
-import type { CompanionClient, LoadedScope } from "./companion-client";
+import type { CompanionClient, CompanionViewState, LoadedScope } from "./companion-client";
 import type { GhostSuggestController } from "./ghost-suggest";
 import { scopeSignatureOf, type CompanionSessionMeta } from "./protocol-v3";
-import { extractRouteEnvId, isRecord, sameEnvironment, type CompanionScopeInput, type CompanionScopeResult, type CompanionThreadState } from "./types";
+import { extractRouteEnvId, isRecord, normalizeThreadId, sameEnvironment, type CompanionScopeInput, type CompanionScopeResult, type CompanionThreadState } from "./types";
 import { projectionIdentity, type createRemoteProjectionReader } from "./remote-projection";
 
 type Rec = Record<string, unknown>;
@@ -13,22 +13,49 @@ export function routeKey(ctx: PluginContext): string {
   try { return ctx.routeKey() || ""; } catch { return ""; }
 }
 
+const GLOBAL_NON_SESSION_SEGMENTS: ReadonlySet<string> = new Set([
+  "settings", "preferences", "login", "auth", "onboarding", "usage", "pair",
+]);
+export interface ScopeRouteHint { readonly routeKey: string; readonly contextOk: boolean; }
+export function isGlobalNonSessionRoute(rKey: string, contextOk: boolean): boolean {
+  if (!contextOk) return false;
+  const raw = String(rKey || "").trim();
+  if (!raw) return false;
+  const hint = (raw.includes("|") ? (raw.split("|").at(-1) ?? "") : raw).trim();
+  if (!hint || hint === "__NEW__" || hint.startsWith("__ROUTE_")) return false;
+  const pathOnly = hint.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "").split(/[?#]/, 1)[0] || "";
+  const segs = pathOnly.split("/").filter(Boolean);
+  if (segs.length === 0 || segs.some(s => s === "..")) return false;
+  const head = (() => { try { return decodeURIComponent(segs[0]!).trim().toLowerCase(); } catch { return segs[0]!.trim().toLowerCase(); } })();
+  return GLOBAL_NON_SESSION_SEGMENTS.has(head);
+}
+export function scopeRouteHint(ctx: PluginContext): ScopeRouteHint {
+  return { routeKey: routeKey(ctx), contextOk: rec(ctx.state?.context)["ok"] !== false };
+}
+
 export function resolveSession(ctx: PluginContext, read: ReturnType<typeof createRemoteProjectionReader>) {
   const context = rec(ctx.state?.context);
   const env = rec(context["environment"]);
   const project = rec(context["project"]);
-  const routeEnvId = extractRouteEnvId(routeKey(ctx));
-  const threadId = id(ctx.currentThreadId()) || id(ctx.state?.threadId) || id(context["threadId"]);
+  const rKey = routeKey(ctx);
+  const routeEnvId = extractRouteEnvId(rKey);
+  const rawCurrentTid = id(ctx.currentThreadId());
+  const threadId = rawCurrentTid
+    ? normalizeThreadId(rawCurrentTid)
+    : (normalizeThreadId(ctx.state?.threadId) || normalizeThreadId(context["threadId"]));
   const hostEnv = id(context["environmentId"]) || id(env["id"]);
   const localEnv = id(context["localEnvironmentId"]);
-  const matching = (!context["threadId"] || context["threadId"] === threadId) &&
+  const matching = (!context["threadId"] || normalizeThreadId(context["threadId"]) === threadId) &&
     (!routeEnvId || !hostEnv || sameEnvironment(routeEnvId, hostEnv));
   const remote = [context, env].some(s => s["remote"] === true || s["isRemote"] === true);
   const hostLocal = matching && !remote && context["ok"] !== false && Object.keys(context).length > 0 &&
     (!routeEnvId || sameEnvironment(routeEnvId, localEnv || hostEnv));
   const base = { threadId, routeEnvId };
   const pending = { input: { ...base, remote: true }, source: null };
-  if (!threadId) return pending;
+  if (!threadId) {
+    return !remote && !routeEnvId
+      ? { input: { ...base, remote: false }, source: null } : pending;
+  }
   if (hostLocal) {
     const input: CompanionScopeInput = {
       ...base, remote: false, environmentId: hostEnv || localEnv,
@@ -47,7 +74,14 @@ export function resolveSession(ctx: PluginContext, read: ReturnType<typeof creat
   const fiber = source && projectionIdentity(source, expectedEnv);
   if (fiber?.local) {
     if (remote || (routeEnvId && !sameEnvironment(routeEnvId, localEnv))) return pending;
-    return { input: { ...base, remote: false, environmentId: fiber.environmentId }, source: null };
+    return {
+      input: {
+        ...base, remote: false, environmentId: fiber.environmentId,
+        ...(fiber.projectId ? { projectId: fiber.projectId } : {}),
+        ...(fiber.worktreeId ? { worktreeId: fiber.worktreeId } : {}),
+      },
+      source: null,
+    };
   }
   const host = projectionIdentity(trusted, expectedEnv);
   if (!host || (host.projectId && fiber?.projectId && host.projectId !== fiber.projectId) ||
@@ -386,4 +420,47 @@ export function createCancelBarrier(client: CompanionClient) {
     void pending.then(release, release);
   };
   return { start: startCancel, clear: clearCancel, wait: () => cancelBarrier };
+}
+
+export type ScopeTransitionKind = "same_scope" | "non_session" | "same_local_project" | "other_scope";
+export interface ScopeResetOpts { readonly keepOpen: boolean; readonly preserveChat: boolean; readonly preservePage: boolean; readonly preserveWiki: boolean; }
+export function isSameLocalProject(prev: Record<string, string> | null, prevRemote: boolean, next: CompanionScopeResult): boolean {
+  if (!prev || prevRemote || !next.ok || next.remote) return false;
+  const pId = prev["projectId"]?.trim() ?? "", nId = next.scope["projectId"]?.trim() ?? "";
+  if (!pId || !nId || pId !== nId) return false;
+  return (prev["environmentId"]?.trim() || "local") === (next.scope["environmentId"]?.trim() || "local");
+}
+export function createScopeTracker() {
+  let lastKey = "", lastPayload: Record<string, string> | null = null, lastRemote = false;
+  let lastValidPayload: Record<string, string> | null = null, lastValidRemote = false;
+  return {
+    sync(next: CompanionScopeResult, eventKey: string, hint?: ScopeRouteHint) {
+      if (eventKey === lastKey) return { kind: "same_scope" as const, changed: false, prevKey: lastKey, prevPayload: lastPayload, prevRemote: lastRemote };
+      const prevKey = lastKey, prevPayload = lastPayload, prevRemote = lastRemote;
+      lastKey = eventKey; lastPayload = next.ok ? next.scope : null; lastRemote = next.ok ? next.remote : false;
+      if (!next.ok) {
+        const isNonSession = !next.remote && next.reason === "thread_missing" && (!hint || isGlobalNonSessionRoute(hint.routeKey, hint.contextOk));
+        if (!isNonSession) { lastValidPayload = null; lastValidRemote = next.remote; }
+        return { kind: (isNonSession ? "non_session" : "other_scope") as ScopeTransitionKind, changed: true, prevKey, prevPayload, prevRemote };
+      }
+      const sameProject = isSameLocalProject(lastValidPayload, lastValidRemote, next);
+      if (next.remote || Boolean(next.scope["projectId"]?.trim())) { lastValidPayload = next.scope; lastValidRemote = next.remote; }
+      return { kind: (sameProject ? "same_local_project" : "other_scope") as ScopeTransitionKind, changed: true, prevKey, prevPayload, prevRemote };
+    },
+    lastPayload: () => lastPayload,
+    lastRemote: () => lastRemote,
+  };
+}
+export function scopeResetOpts(kind: ScopeTransitionKind, wasVisible: boolean): ScopeResetOpts {
+  if (kind === "non_session" && wasVisible) return { keepOpen: true, preserveChat: true, preservePage: true, preserveWiki: true };
+  if (kind === "same_local_project") return { keepOpen: wasVisible, preserveChat: wasVisible, preservePage: wasVisible, preserveWiki: true };
+  return { keepOpen: wasVisible, preserveChat: false, preservePage: false, preserveWiki: false };
+}
+export function resetScopedViewState(state: CompanionViewState, kind: ScopeTransitionKind, wasVisible: boolean): void {
+  const keepProject = kind === "same_local_project" || (kind === "non_session" && wasVisible);
+  if (kind === "non_session" && wasVisible) { state.evidencePreview = null; state.errorText = state.scopeHint = ""; state.busyOp = null; return; }
+  state.threadState = null; state.claims = []; state.ledgerRevision = 0; state.lastFinal = null; state.lastSupervision = null; state.lastExecutionDraft = null;
+  state.evidencePreview = null; state.redactionStats = null; state.rewriteText = ""; state.forgetTerm = "";
+  state.errorText = state.scopeHint = ""; state.busyOp = null; state.lastAdvice = null;
+  if (!keepProject) { state.brief = null; state.briefMarkdown = ""; state.briefRuleText = ""; state.chatTurns = []; state.projectChatTurns = []; state.projectChatLoaded = false; }
 }

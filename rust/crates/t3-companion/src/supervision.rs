@@ -448,8 +448,12 @@ pub fn adjudicate(
             dropped_count += 1;
             continue;
         }
-        if crate::store::v3::is_forgotten(&store.db, scope, raw_reason)?
-            || crate::store::v3::is_forgotten(&store.db, scope, candidate.kind.as_str())?
+        if crate::store::v3::is_forgotten_in_project_with_store(store, scope, raw_reason)?
+            || crate::store::v3::is_forgotten_in_project_with_store(
+                store,
+                scope,
+                candidate.kind.as_str(),
+            )?
         {
             dropped_count += 1;
             continue;
@@ -509,7 +513,7 @@ pub fn adjudicate(
             continue;
         }
 
-        if crate::store::v3::is_forgotten(&store.db, scope, reason)? {
+        if crate::store::v3::is_forgotten_in_project_with_store(store, scope, reason)? {
             dropped_count += 1;
             continue;
         }

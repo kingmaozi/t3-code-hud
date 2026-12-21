@@ -162,7 +162,7 @@ export function renderBubbleTopMarkup(vm: BubbleViewModel, helpers: BubbleEscHel
 export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { tr, esc } = helpers;
   const error = vm.errorText ? `<p class="t3-comp-bubble-error" role="alert">${esc(vm.errorText)}</p>` : "";
-  if (vm.memoryBookOpen && vm.memoryBookHtml) {
+  if (vm.activePage === undefined && vm.memoryBookOpen && vm.memoryBookHtml) {
     const cleanDraft = vm.draftPrompt ? (vm.isHandoff ? vm.draftPrompt : plainDraftText(vm.draftPrompt)) : "";
     const draft = cleanDraft && (vm.showDraftPreview || !vm.bodyInTurns)
       ? `<div class="t3-comp-draft-strip"><pre class="t3-comp-bubble-draft">${esc(cleanDraft)}</pre></div>` : "";
@@ -229,23 +229,22 @@ export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHe
 }
 
 export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  const isChat = (vm.activePage ?? "chat") === "chat";
-  return `<div class="t3-comp-armory-slot"${isChat && vm.armoryHtml ? "" : " hidden"}>${isChat ? (vm.armoryHtml ?? "") : ""}</div>` + (isChat ? renderChatComposerMarkup(vm, helpers) : "");
+  return `<div class="t3-comp-armory-slot"${vm.armoryHtml ? "" : " hidden"}>${vm.armoryHtml ?? ""}</div>` + renderChatComposerMarkup(vm, helpers);
 }
 
 export function renderBubbleMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { tr, esc } = helpers;
   const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
   const isChat = page === "chat";
-  const cls = `t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"} is-wide`;
+  const cls = `t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"} is-wide${isChat ? "" : " is-board-open"}`;
   return `<div class="${cls}" role="dialog" aria-label="${esc(vm.title)}">` +
     `<div class="t3-comp-topbar-slot">${renderBubbleTopMarkup(vm, helpers)}</div>` +
-    `<div class="t3-comp-split-body"${isChat ? "" : " hidden"}>` +
+    `<div class="t3-comp-split-body">` +
     `<div class="t3-comp-pane-chat" role="region" aria-label="${esc(tr("侧边私聊", "Side-chat"))}">` +
     `<div class="t3-comp-bubble-dynamic">${renderBubbleDynamicMarkup(vm, helpers)}</div>` +
     renderBubbleBottomMarkup(vm, helpers) + `</div>` +
-    `<div class="t3-comp-pane-tray" role="region" aria-label="${esc(tr("建议与草稿", "Advice and drafts"))}">${renderBubbleTrayMarkup(vm, helpers)}</div></div>` +
-    `<div class="t3-comp-page-slot"${isChat ? " hidden" : ""}>${isChat ? "" : (vm.studioPageHtml ?? "")}</div></div>`;
+    `<div class="t3-comp-pane-tray" role="region" aria-label="${esc(tr("建议与草稿", "Advice and drafts"))}"${isChat ? "" : " hidden"}>${renderBubbleTrayMarkup(vm, helpers)}</div>` +
+    `<div class="t3-comp-page-slot"${isChat ? " hidden" : ""}>${isChat ? "" : (vm.studioPageHtml ?? "")}</div></div></div>`;
 }
 
 export function deriveProjectScan(data: StudioViewData): CompanionProjectScan {

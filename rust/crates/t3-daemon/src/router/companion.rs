@@ -100,6 +100,7 @@ impl HubRouter {
             if action.starts_with("companion:brief:")
                 || action == "companion:advisor:run"
                 || (action == "companion:chat:history" && p["allThreads"] == true)
+                || (action == "companion:chat:clear" && p["allThreads"] == true)
             {
                 return Err(invalid());
             }
@@ -347,6 +348,13 @@ mod tests {
                 .prepare_companion("companion:chat:history", &mut remote)
                 .err()
                 .ok_or("remote project history accepted")?["code"],
+            "INVALID_PARAMS"
+        );
+        assert_eq!(
+            router
+                .prepare_companion("companion:chat:clear", &mut remote)
+                .err()
+                .ok_or("remote project clear accepted")?["code"],
             "INVALID_PARAMS"
         );
         for action in actions {

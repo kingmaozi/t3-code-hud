@@ -2,6 +2,7 @@
 //! its reference allowlist, immutable routing and a cancellation token.
 use super::*;
 use context::Purpose;
+use rusqlite::OptionalExtension;
 use store::Commit;
 
 fn remove_ascii_case_insensitive(haystack: &str, needle: &str) -> String {
@@ -35,14 +36,25 @@ fn read_project_forgotten_terms(
     scope: &ScopeKey,
 ) -> Result<Vec<String>> {
     let scope_key = scope.canonical()?;
-    let mut stmt = db.prepare(
-        "SELECT term FROM forgotten_rules \
-         WHERE (scope_key=?1 OR json_extract(scope_key,'$[1]')=?2) AND raw_len=0",
-    )?;
+    if scope.environment_id == "local" {
+        let mut stmt = db.prepare(
+            "SELECT term FROM forgotten_rules \
+             WHERE json_valid(scope_key)=1 \
+               AND json_extract(scope_key,'$[0]')='local' \
+               AND json_extract(scope_key,'$[1]')=?1 \
+               AND raw_len=0",
+        )?;
+        let terms = stmt
+            .query_map(rusqlite::params![scope.project_id], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return Ok(terms);
+    }
+    let mut stmt =
+        db.prepare("SELECT term FROM forgotten_rules WHERE scope_key=?1 AND raw_len=0")?;
     let terms = stmt
-        .query_map(rusqlite::params![scope_key, scope.project_id], |r| {
-            r.get::<_, String>(0)
-        })?
+        .query_map(rusqlite::params![scope_key], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(terms)
 }
@@ -62,7 +74,7 @@ fn scrub_scout_input(
     }
     let mut kept_words = Vec::new();
     for word in scrubbed.split_whitespace() {
-        if store::v3::is_forgotten(&db.db, scope, word)? {
+        if store::v3::is_forgotten_in_project_with_store(db, scope, word)? {
             continue;
         }
         kept_words.push(word);
@@ -71,11 +83,39 @@ fn scrub_scout_input(
         return Ok(String::new());
     }
     let joined = kept_words.join(" ");
+    if store::v3::is_forgotten_in_project_with_store(db, scope, &joined)? {
+        return Ok(String::new());
+    }
     match db.session(scope)?.clean(&joined) {
-        Ok(cleaned) => Ok(cleaned),
+        Ok(cleaned) => {
+            if store::v3::is_forgotten_in_project_with_store(db, scope, &cleaned)? {
+                Ok(String::new())
+            } else {
+                Ok(cleaned)
+            }
+        }
         Err(Error::Blocked) if !fail_on_block => Ok(String::new()),
         Err(e) => Err(e),
     }
+}
+
+fn has_blocked_cursor(db: &rusqlite::Connection, scope: &ScopeKey) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",
+        [scope.canonical()?],
+        |r| r.get::<_, bool>(0),
+    )?)
+}
+
+fn cursor_sequence(db: &rusqlite::Connection, scope: &ScopeKey) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT sequence FROM sync_cursors WHERE scope_key=?",
+            [scope.canonical()?],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or_default())
 }
 
 impl Service {
@@ -89,6 +129,7 @@ impl Service {
         cancel: &AtomicBool,
     ) -> Result<Value> {
         let auto = p["automatic"] == true;
+        let strict_cas = auto || p.get("baseRevision").is_some();
         let intent = match p.get("intent") {
             None | Some(Value::Null) => None,
             Some(v) => Some(
@@ -208,11 +249,7 @@ impl Service {
             {
                 return Err(Error::CasConflict);
             }
-            if db.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",
-                [scope.canonical()?],
-                |r| r.get::<_, bool>(0),
-            )? {
+            if has_blocked_cursor(&db.db, scope)? {
                 return Err(Error::Blocked);
             }
             session
@@ -226,17 +263,22 @@ impl Service {
             return Err(Error::Invalid);
         }
         session.apply_model(&mut cfg)?;
-        let strategy_revision = {
+        let initial_generation = session.generation;
+        let initial_grill = session.grill.clone();
+        let (strategy_revision, pre_forgotten_digest, initial_project_clear_gen) = {
             let db = state.store.as_ref().ok_or(Error::Unavailable)?;
-            store::v3::card_revision(&db.db, scope)?
+            (
+                store::v3::card_revision(&db.db, scope)?,
+                wiki_compiler::forgotten_digest(&db.db, scope)?,
+                Store::project_clear_generation(&db.db, scope)?,
+            )
         };
 
         let (scout_meta, effective_text) = if scout_triggered {
-            let (clean_hints, clean_user_hint, pre_scout_forgotten_digest) = {
+            let (clean_hints, clean_user_hint) = {
                 let db = state.store.as_mut().ok_or(Error::Unavailable)?;
                 // Verify input text passes redaction policy before any outbound scout request.
                 db.session(scope)?.clean(text)?;
-                let forgotten_digest = wiki_compiler::forgotten_digest(&db.db, scope)?;
                 let forgotten_terms = read_project_forgotten_terms(&db.db, scope)?;
                 let mut raw_hints = Vec::new();
                 if let Some(arr) = p["stackHints"].as_array() {
@@ -274,7 +316,7 @@ impl Service {
                     .trim();
                 let clean_user_hint =
                     scrub_scout_input(db, scope, raw_user_hint, &forgotten_terms, true)?;
-                (clean_hints, clean_user_hint, forgotten_digest)
+                (clean_hints, clean_user_hint)
             };
             let mut scout_vault = SessionVault::new(cfg.policy()?)?;
             // Release queue.state before any outbound network / CLI invocation.
@@ -322,24 +364,34 @@ impl Service {
             if cancel.load(Ordering::Acquire) {
                 return Ok(json!({"ok":false,"code":"CANCELLED"}));
             }
-            if state.report["sequence"].as_i64().unwrap_or_default() != sequence {
+            if strict_cas && state.report["sequence"].as_i64().unwrap_or_default() != sequence {
                 return Err(Error::CasConflict);
             }
             {
                 let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+                if !strict_cas && has_blocked_cursor(&db.db, scope)? {
+                    return Err(Error::Blocked);
+                }
                 let live = Session::read(&db.db, scope)?;
-                if (live.generation, live.revision) != (session.generation, session.revision)
-                    || store::v3::card_revision(&db.db, scope)? != strategy_revision
-                    || wiki_compiler::forgotten_digest(&db.db, scope)? != pre_scout_forgotten_digest
+                let clear_gen_changed =
+                    Store::project_clear_generation(&db.db, scope)? != initial_project_clear_gen;
+                if strict_cas {
+                    if clear_gen_changed
+                        || (live.generation, live.revision)
+                            != (session.generation, session.revision)
+                        || store::v3::card_revision(&db.db, scope)? != strategy_revision
+                        || wiki_compiler::forgotten_digest(&db.db, scope)? != pre_forgotten_digest
+                    {
+                        return Err(Error::CasConflict);
+                    }
+                    if has_blocked_cursor(&db.db, scope)? {
+                        return Err(Error::Blocked);
+                    }
+                } else if clear_gen_changed
+                    || live.generation != initial_generation
+                    || wiki_compiler::forgotten_digest(&db.db, scope)? != pre_forgotten_digest
                 {
                     return Err(Error::CasConflict);
-                }
-                if db.db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sync_cursors WHERE scope_key=? AND blocked_count>0)",
-                    [scope.canonical()?],
-                    |r| r.get::<_, bool>(0),
-                )? {
-                    return Err(Error::Blocked);
                 }
                 session = live;
             }
@@ -348,6 +400,7 @@ impl Service {
             (Value::Null, text.to_owned())
         };
 
+        let pre_live_seq = state.report["sequence"].as_i64().unwrap_or_default();
         let db = state.store.as_mut().ok_or(Error::Unavailable)?;
         let prepared = Analysis {
             store: db,
@@ -368,8 +421,12 @@ impl Service {
                     {
                         return Err(Error::Unavailable);
                     }
-                    db.clear_tab_suggestion_checked(scope, &session, strategy_revision)?;
-                    queue.cancel_tab_if_at_or_older(sequence)?;
+                    let current_seq = pre_live_seq.max(cursor_sequence(&db.db, scope)?);
+                    if !(!strict_cas && mode == AnalyzeMode::PredictNext && current_seq > sequence)
+                    {
+                        db.clear_tab_suggestion_checked(scope, &session, strategy_revision)?;
+                        queue.cancel_tab_if_at_or_older(sequence)?;
+                    }
                     *active = None;
                 }
                 let normalized_grill = grill::normalize_value(&session.grill)
@@ -391,19 +448,44 @@ impl Service {
         loop {
             let output = run.infer(self.runner.as_ref(), &cfg, cancel)?;
             let mut state = lock(&queue.state)?;
-            if cancel.load(Ordering::Acquire)
-                || state.report["sequence"].as_i64().unwrap_or_default() != sequence
-            {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(json!({"ok":false,"code":"CANCELLED"}));
+            }
+            let live_seq = state.report["sequence"].as_i64().unwrap_or_default();
+            if strict_cas && live_seq != sequence {
                 return Err(Error::CasConflict);
             }
             let live_l2_authorized =
                 state.l2_authorized() && cfg.supervision.l2_auto_send_experimental;
             let db = state.store.as_mut().ok_or(Error::Unavailable)?;
+            if !strict_cas && has_blocked_cursor(&db.db, scope)? {
+                return Err(Error::Blocked);
+            }
+            let current_seq = live_seq.max(cursor_sequence(&db.db, scope)?);
+            let stale_predict_next =
+                !strict_cas && mode == AnalyzeMode::PredictNext && current_seq > sequence;
             let live = Session::read(&db.db, scope)?;
-            if (live.generation, live.revision) != (session.generation, session.revision)
-                || store::v3::card_revision(&db.db, scope)? != strategy_revision
-            {
-                return Err(Error::CasConflict);
+            let clear_gen_changed =
+                Store::project_clear_generation(&db.db, scope)? != initial_project_clear_gen;
+            if strict_cas {
+                if clear_gen_changed
+                    || (live.generation, live.revision) != (session.generation, session.revision)
+                    || store::v3::card_revision(&db.db, scope)? != strategy_revision
+                    || wiki_compiler::forgotten_digest(&db.db, scope)? != pre_forgotten_digest
+                {
+                    return Err(Error::CasConflict);
+                }
+                if has_blocked_cursor(&db.db, scope)? {
+                    return Err(Error::Blocked);
+                }
+            } else {
+                if clear_gen_changed
+                    || live.generation != initial_generation
+                    || wiki_compiler::forgotten_digest(&db.db, scope)? != pre_forgotten_digest
+                {
+                    return Err(Error::CasConflict);
+                }
+                session = live;
             }
             let strategy_card = store::v3::card(&db.db, scope)?;
             let strategy_mode = strategy_card["mode"].as_str().unwrap_or("stable");
@@ -454,66 +536,75 @@ impl Service {
             {
                 return Err(Error::Unavailable);
             }
+            let mut grill_updated = false;
             if !auto
                 && purpose == Purpose::Manual
                 && mode == AnalyzeMode::Ask
                 && intent != Some("btw")
                 && !result["grill"].is_null()
             {
-                let mut candidate_grill = session.grill.clone();
-                let vault = db.session(scope)?;
-                match grill::apply_cleaned_model_output_with_intent(
-                    &mut candidate_grill,
-                    &result["grill"],
-                    intent,
-                    vault,
-                ) {
-                    Ok(true) => {
-                        session.grill = candidate_grill;
-                    }
-                    Ok(false) => {}
-                    Err(Error::Blocked) => return Err(Error::Blocked),
-                    Err(_) => {
-                        result["grill"] = Value::Null;
+                if !strict_cas && session.grill != initial_grill {
+                    result["grill"] = Value::Null;
+                } else {
+                    let mut candidate_grill = session.grill.clone();
+                    let vault = db.session(scope)?;
+                    match grill::apply_cleaned_model_output_with_intent(
+                        &mut candidate_grill,
+                        &result["grill"],
+                        intent,
+                        vault,
+                    ) {
+                        Ok(true) => {
+                            session.grill = candidate_grill;
+                            grill_updated = true;
+                        }
+                        Ok(false) => {}
+                        Err(Error::Blocked) => return Err(Error::Blocked),
+                        Err(_) => {
+                            result["grill"] = Value::Null;
+                        }
                     }
                 }
             }
-            session.tab_suggestion_write =
-                if purpose == Purpose::Supervision || (!auto && mode == AnalyzeMode::PredictNext) {
-                    let verdict = result["verdict"].as_str();
-                    let suggested = result["suggested_reply"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if sequence <= 0
-                        || matches!(verdict, Some("waiting_user" | "insufficient_evidence"))
-                    {
-                        store::v3::TabSuggestionWrite::Clear
-                    } else if let Some(raw_suggested) = suggested {
-                        match db.session(scope)?.clean(raw_suggested) {
-                            Ok(cleaned) if !cleaned.trim().is_empty() => {
-                                store::v3::TabSuggestionWrite::Set {
-                                    sequence,
-                                    text: cleaned,
-                                }
+            session.tab_suggestion_write = if stale_predict_next {
+                store::v3::TabSuggestionWrite::Keep
+            } else if purpose == Purpose::Supervision || (!auto && mode == AnalyzeMode::PredictNext)
+            {
+                let verdict = result["verdict"].as_str();
+                let suggested = result["suggested_reply"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if sequence <= 0
+                    || matches!(verdict, Some("waiting_user" | "insufficient_evidence"))
+                {
+                    store::v3::TabSuggestionWrite::Clear
+                } else if let Some(raw_suggested) = suggested {
+                    match db.session(scope)?.clean(raw_suggested) {
+                        Ok(cleaned) if !cleaned.trim().is_empty() => {
+                            store::v3::TabSuggestionWrite::Set {
+                                sequence,
+                                text: cleaned,
                             }
-                            Ok(_) | Err(Error::Blocked) => store::v3::TabSuggestionWrite::Clear,
-                            Err(e) => return Err(e),
                         }
-                    } else if purpose == Purpose::Supervision
-                        && matches!(verdict, Some("complete" | "missing_items"))
-                    {
-                        store::v3::TabSuggestionWrite::Keep
-                    } else {
-                        store::v3::TabSuggestionWrite::Clear
+                        Ok(_) | Err(Error::Blocked) => store::v3::TabSuggestionWrite::Clear,
+                        Err(e) => return Err(e),
                     }
-                } else {
+                } else if purpose == Purpose::Supervision
+                    && matches!(verdict, Some("complete" | "missing_items"))
+                {
                     store::v3::TabSuggestionWrite::Keep
-                };
+                } else {
+                    store::v3::TabSuggestionWrite::Clear
+                }
+            } else {
+                store::v3::TabSuggestionWrite::Keep
+            };
             let invalidate_fast_tab = matches!(
                 session.tab_suggestion_write,
                 store::v3::TabSuggestionWrite::Clear | store::v3::TabSuggestionWrite::Set { .. }
             );
+            let committed_grill = grill_updated.then(|| session.grill.clone());
             db.commit_analysis(
                 scope,
                 &mut session,
@@ -524,9 +615,18 @@ impl Service {
                     result: &result,
                     manual: !auto,
                     through,
+                    source_sequence: sequence,
                     strategy_revision,
+                    strict_cas,
+                    project_clear_generation: initial_project_clear_gen,
+                    expected_grill: grill_updated.then_some(&initial_grill),
                 },
             )?;
+            if let Some(expected_committed) = committed_grill
+                && session.grill != expected_committed
+            {
+                result["grill"] = Value::Null;
+            }
             if invalidate_fast_tab {
                 queue.cancel_tab_if_at_or_older(sequence)?;
             }
@@ -538,7 +638,11 @@ impl Service {
                     &supervision::AdjudicationInput {
                         mode: strategy_mode,
                         preferences: &strategy_card["preferences"],
-                        sequence,
+                        sequence: if !strict_cas {
+                            current_seq.max(sequence)
+                        } else {
+                            sequence
+                        },
                         now_ms: t3_memory::time::now_epoch_ms(),
                         verdict: result["verdict"].as_str(),
                         workspace: context.as_ref(),

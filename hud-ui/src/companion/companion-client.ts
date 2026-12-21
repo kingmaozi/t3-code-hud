@@ -413,7 +413,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     });
     const generation = ledgerGeneration, briefGen = briefGeneration, chatGen = chatGeneration;
     const briefPromise = firstForScope && !built.remote ? send("companion:brief:get", { ...built.scope }, true) : Promise.resolve(null);
-    const chatPromise = maybeSend("companion:chat:history", { ...built.scope, limit: 40 });
+    const chatPromise = maybeSend("companion:chat:history", { ...built.scope, ...(built.remote ? {} : { allThreads: true }), limit: 40 });
     const [threadRes, ledgerRes, statsRes, briefRes, chatRes, strategyRes] = await Promise.allSettled([
       threadPromise, maybeSend("companion:ledger:list", { ...built.scope }), maybeSend("companion:redaction:stats", { ...built.scope }),
       briefPromise, chatPromise, maybeSend("companion:strategy:get", { ...built.scope }),

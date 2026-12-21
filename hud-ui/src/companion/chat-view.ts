@@ -161,7 +161,7 @@ export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers)
 }
 
 export function renderChatPaneHead(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  if (vm.memoryBookOpen) return "";
+  if (vm.activePage === undefined && vm.memoryBookOpen) return "";
   const { tr, esc } = helpers;
   const clearDisabled = vm.busy ? " disabled" : "";
   const label = vm.remoteMode === true

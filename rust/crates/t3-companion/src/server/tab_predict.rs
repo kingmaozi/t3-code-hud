@@ -91,7 +91,7 @@ fn build_tab_prompt(db: &mut Store, scope: &ScopeKey, session: &Session) -> Resu
     let mut visible_prohibitions = Vec::new();
     for claim in claims {
         if (claim.kind == Kind::Prohibition || claim.polarity == Polarity::Forbid)
-            && !store::v3::is_forgotten(&db.db, scope, &claim.text)?
+            && !store::v3::is_forgotten_in_project_with_store(db, scope, &claim.text)?
         {
             visible_prohibitions.push(claim.text);
         }
@@ -106,7 +106,7 @@ fn build_tab_prompt(db: &mut Store, scope: &ScopeKey, session: &Session) -> Resu
             else {
                 continue;
             };
-            if !store::v3::is_forgotten(&db.db, scope, raw)? {
+            if !store::v3::is_forgotten_in_project_with_store(db, scope, raw)? {
                 visible_locked.push(raw);
             }
         }
@@ -120,7 +120,7 @@ fn build_tab_prompt(db: &mut Store, scope: &ScopeKey, session: &Session) -> Resu
             let Some(raw) = item["text"].as_str() else {
                 continue;
             };
-            if store::v3::is_forgotten(&db.db, scope, raw)? {
+            if store::v3::is_forgotten_in_project_with_store(db, scope, raw)? {
                 continue;
             }
             if kind == "redline" {
@@ -142,7 +142,7 @@ fn build_tab_prompt(db: &mut Store, scope: &ScopeKey, session: &Session) -> Resu
         let Some(raw) = session.working.get(field).and_then(Value::as_str) else {
             continue;
         };
-        if raw.trim().is_empty() || store::v3::is_forgotten(&db.db, scope, raw)? {
+        if raw.trim().is_empty() || store::v3::is_forgotten_in_project_with_store(db, scope, raw)? {
             continue;
         }
         visible_working.push((field, raw));
@@ -150,7 +150,7 @@ fn build_tab_prompt(db: &mut Store, scope: &ScopeKey, session: &Session) -> Resu
 
     let mut visible_messages = Vec::with_capacity(raw_messages.len());
     for (role, actor, text) in raw_messages {
-        if !store::v3::is_forgotten(&db.db, scope, &text)? {
+        if !store::v3::is_forgotten_in_project_with_store(db, scope, &text)? {
             visible_messages.push((role, actor, text));
         }
     }
@@ -293,7 +293,7 @@ impl Service {
 
         if let Some((cached_seq, raw_cached)) = store::v3::read_tab_suggestion(&db.db, scope)?
             && cached_seq == sequence
-            && !store::v3::is_forgotten(&db.db, scope, &raw_cached)?
+            && !store::v3::is_forgotten_in_project_with_store(db, scope, &raw_cached)?
         {
             if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch {
                 return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
@@ -390,7 +390,7 @@ impl Service {
         let Some(raw) = raw_reply else {
             return Ok(json!({"tabSuggestion": Value::Null}));
         };
-        if store::v3::is_forgotten(&db.db, scope, &raw)? {
+        if store::v3::is_forgotten_in_project_with_store(db, scope, &raw)? {
             return Ok(json!({"tabSuggestion": Value::Null}));
         }
         let cleaned = {
@@ -402,7 +402,8 @@ impl Service {
             }
         };
         let cleaned = cleaned.trim().to_owned();
-        if cleaned.is_empty() || store::v3::is_forgotten(&db.db, scope, &cleaned)? {
+        if cleaned.is_empty() || store::v3::is_forgotten_in_project_with_store(db, scope, &cleaned)?
+        {
             return Ok(json!({"tabSuggestion": Value::Null}));
         }
         // Re-check policy epoch / cancel token after the SQLite write lock is held so a

@@ -153,9 +153,9 @@ export interface CompanionScopeInput {
 export type CompanionScopeResult =
   | { readonly ok: true; readonly remote: boolean; readonly scope: Record<string, string> }
   | { readonly ok: false; readonly remote: boolean; readonly reason: string };
-
 function nonEmpty(v: unknown): string { return typeof v === "string" ? v.trim() : ""; }
-const NON_ENV_ROUTE_SEGMENTS: ReadonlySet<string> = new Set(["threads", "_chat", "chat", "projects", "project", "workspaces", "workspace", "draft", "new", "_t3_env_", "settings", "usage", "pair"]);
+export function normalizeThreadId(v: unknown): string { const s = nonEmpty(v); return !s || s === "__NEW__" || s.startsWith("__ROUTE_") ? "" : s; }
+const NON_ENV_ROUTE_SEGMENTS: ReadonlySet<string> = new Set(["threads", "_chat", "chat", "projects", "project", "workspaces", "workspace", "draft", "new", "_t3_env_", "settings", "preferences", "login", "auth", "onboarding", "usage", "pair"]);
 
 /** Environment ID from a /_t3_env_/<env>/... hint, else a native /<env>/<thread> hint. */
 export function extractRouteEnvId(raw: string): string {
@@ -195,7 +195,7 @@ export function isRemoteScopeInput(input: CompanionScopeInput): boolean {
  */
 export function buildCompanionScope(input: CompanionScopeInput): CompanionScopeResult {
   const remote = isRemoteScopeInput(input);
-  const threadId = nonEmpty(input.threadId);
+  const threadId = normalizeThreadId(input.threadId);
   if (remote) {
     const routeEnv = nonEmpty(input.routeEnvId);
     const explicitEnv = nonEmpty(input.environmentId);

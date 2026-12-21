@@ -42,12 +42,58 @@ pub(crate) fn clip(s: &str, max: usize, head: usize) -> String {
     format!("{}…{}", &s[..a], &s[b..])
 }
 fn history(db: &mut Store, scope: &ScopeKey) -> Result<Value> {
-    let pairs=db.db.prepare("SELECT user_text,assistant_text FROM companion_exchanges WHERE scope_key=? AND trim(user_text)<>'' AND trim(assistant_text)<>'' ORDER BY id DESC LIMIT 10")?.query_map([scope.canonical()?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let vault = db.session(scope)?;
-    let mut rows = vec![];
+    let pairs = if scope.environment_id == "local" {
+        db.db
+            .prepare(
+                "SELECT user_text,assistant_text FROM companion_exchanges \
+                 WHERE json_valid(scope_key)=1 \
+                   AND json_extract(scope_key,'$[0]')='local' \
+                   AND json_extract(scope_key,'$[1]')=?1 \
+                   AND trim(user_text)<>'' AND trim(assistant_text)<>'' \
+                 ORDER BY id DESC LIMIT 10",
+            )?
+            .query_map([&scope.project_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        db.db
+            .prepare(
+                "SELECT user_text,assistant_text FROM companion_exchanges \
+                 WHERE scope_key=?1 \
+                   AND trim(user_text)<>'' AND trim(assistant_text)<>'' \
+                 ORDER BY id DESC LIMIT 10",
+            )?
+            .query_map([scope.canonical()?], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut filtered = Vec::with_capacity(pairs.len());
     for (user, answer) in pairs.into_iter().rev() {
+        if store::v3::is_forgotten_in_project_with_store(db, scope, &user)?
+            || store::v3::is_forgotten_in_project_with_store(db, scope, &answer)?
+        {
+            continue;
+        }
+        filtered.push((user, answer));
+    }
+    let mut cleaned_pairs = Vec::with_capacity(filtered.len());
+    {
+        let vault = db.session(scope)?;
+        for (user, answer) in filtered {
+            cleaned_pairs.push((vault.clean(&user)?, vault.clean(&answer)?));
+        }
+    }
+    let mut rows = vec![];
+    for (user, answer) in cleaned_pairs {
+        if store::v3::is_forgotten_in_project_with_store(db, scope, &user)?
+            || store::v3::is_forgotten_in_project_with_store(db, scope, &answer)?
+        {
+            continue;
+        }
         for (role, text) in [("user", user), ("assistant", answer)] {
-            rows.push(json!({"role":role,"text":vault.clean(&text)?}));
+            rows.push(json!({"role":role,"text":text}));
         }
     }
     let mut limit = 32768;

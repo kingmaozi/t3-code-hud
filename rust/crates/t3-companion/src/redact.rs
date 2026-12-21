@@ -121,7 +121,49 @@ fn boundary(text: &str, r: &Range<usize>, check: fn(char) -> bool) -> bool {
     !text[..r.start].chars().next_back().is_some_and(check)
         && !text[r.end..].chars().next().is_some_and(check)
 }
+pub fn placeholder_kind(token: &str) -> Option<&str> {
+    let inner = token.strip_prefix("{{")?.strip_suffix("}}")?;
+    let (kind, hex) = inner.rsplit_once('_')?;
+    if !kind.is_empty()
+        && kind
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && hex.len() == 16
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Some(kind)
+    } else {
+        None
+    }
+}
+
+pub fn find_placeholders(text: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while let Some(rel_start) = text[offset..].find("{{") {
+        let start = offset + rel_start;
+        let search_from = start + 2;
+        if let Some(rel_end) = text[search_from..].find("}}") {
+            let end = search_from + rel_end + 2;
+            let candidate = &text[start..end];
+            if let Some(kind) = placeholder_kind(candidate) {
+                out.push((candidate, kind));
+                offset = end;
+                continue;
+            }
+        }
+        offset = search_from;
+    }
+    out
+}
+
 impl SessionVault {
+    pub fn known_token_plaintext(&self, token: &str) -> Option<&str> {
+        self.known
+            .iter()
+            .find(|(_, s)| s.token == token)
+            .map(|(raw, _)| raw.as_str())
+    }
     pub fn new(config: Config) -> Result<Self> {
         let mut key = [0; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut key)?;

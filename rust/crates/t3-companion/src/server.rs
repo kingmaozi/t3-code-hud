@@ -44,6 +44,23 @@ fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
         .ok_or(Error::Invalid)
 }
 const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(3);
+const MAX_HISTORY_RESPONSE_BYTES: usize = 512 * 1024;
+
+fn restore_turn_field(turn: &mut Value, field: &str, vault: &SessionVault) -> bool {
+    let next = turn[field]
+        .as_str()
+        .filter(|s| s.contains("{{"))
+        .and_then(|s| {
+            let restored = vault.restore_for_ui(s);
+            (restored != s).then_some(restored)
+        });
+    if let Some(restored) = next {
+        turn[field] = Value::String(restored);
+        true
+    } else {
+        false
+    }
+}
 
 struct CachedWorkspaceSummary {
     root: PathBuf,
@@ -580,7 +597,7 @@ impl Service {
         if cancel.load(Ordering::Acquire) {
             return cancelled();
         }
-        let response = self.scoped(action, p, &scope, &cfg, &mut state, &cancel);
+        let mut response = self.scoped(action, p, &scope, &cfg, &mut state, &cancel);
         if let Some(seq) = state.report["sequence"].as_i64().filter(|&s| s > 0) {
             queue.cancel_tab_if_older(seq)?;
         }
@@ -592,10 +609,50 @@ impl Service {
         }
         queue.sync_level(&state);
         drop(state);
+        if action == "companion:chat:clear"
+            && response.is_ok()
+            && scope.environment_id == "local"
+            && p["allThreads"] == true
+        {
+            for (s, q) in lock(&self.queues)?.iter() {
+                if s.environment_id == "local" && s.project_id == scope.project_id {
+                    q.cancel_tab()?;
+                }
+            }
+        }
+        if action == "companion:chat:history"
+            && p["allThreads"] == true
+            && scope.environment_id == "local"
+            && let Ok(body) = response.as_mut()
+        {
+            self.restore_sibling_history_turns(&scope, &cfg, body)?;
+        }
         if action == "companion:ledger:forget"
             && response.is_ok()
             && scope.environment_id == "local"
         {
+            let siblings: Vec<(ScopeKey, Arc<Queue>)> = {
+                let queues = lock(&self.queues)?;
+                queues
+                    .iter()
+                    .filter(|&(s, _)| {
+                        s.environment_id == "local" && s.project_id == scope.project_id
+                    })
+                    .map(|(s, q)| (s.clone(), Arc::clone(q)))
+                    .collect()
+            };
+            let raw_term = p["term"].as_str().filter(|s| !s.trim().is_empty());
+            for (sibling_scope, sibling_queue) in siblings {
+                sibling_queue.cancel_tab()?;
+                if sibling_scope != scope
+                    && let Some(term) = raw_term
+                {
+                    let mut sibling_state = lock(&sibling_queue.state)?;
+                    if let Some(sibling_db) = sibling_state.store.as_mut() {
+                        sibling_db.add_forgotten_rule(&sibling_scope, term)?;
+                    }
+                }
+            }
             let mut slot = None;
             let db = self.store(&scope, &cfg, &mut slot)?;
             wiki::scrub_forgotten(db, &scope, &self.hub)?;
@@ -604,6 +661,130 @@ impl Service {
             return cancelled();
         }
         response
+    }
+    fn restore_sibling_history_turns(
+        &self,
+        scope: &ScopeKey,
+        cfg: &Settings,
+        body: &mut Value,
+    ) -> Result<()> {
+        if scope.environment_id != "local"
+            || !body["turns"]
+                .as_array()
+                .is_some_and(|turns| !turns.is_empty())
+        {
+            return Ok(());
+        }
+        let siblings: Vec<(ScopeKey, Arc<Queue>)> = {
+            let queues = lock(&self.queues)?;
+            queues
+                .iter()
+                .filter(|&(s, _)| {
+                    s.environment_id == "local" && s.project_id == scope.project_id && s != scope
+                })
+                .map(|(s, q)| (s.clone(), Arc::clone(q)))
+                .collect()
+        };
+        let mut slot = None;
+        let db = self.store(scope, cfg, &mut slot)?;
+        let mut restored_any = false;
+        let mut checked_indices = std::collections::HashSet::new();
+        let mut drop_indices = std::collections::HashSet::new();
+        if let Some(turns) = body.get_mut("turns").and_then(Value::as_array_mut) {
+            for (sibling_scope, sibling_queue) in siblings {
+                let Ok(sibling_key) = sibling_scope.canonical() else {
+                    continue;
+                };
+                let has_candidate = turns.iter().any(|turn| {
+                    turn["threadId"].as_str() == Some(sibling_scope.thread_id.as_str())
+                });
+                if !has_candidate {
+                    continue;
+                }
+                let sibling_state = lock(&sibling_queue.state)?;
+                if let Some(vault) = sibling_state
+                    .store
+                    .as_ref()
+                    .and_then(|s_db| s_db.sessions.get(&sibling_key))
+                {
+                    let vaults = [vault];
+                    for (idx, turn) in turns.iter_mut().enumerate() {
+                        if turn["threadId"].as_str() != Some(sibling_scope.thread_id.as_str()) {
+                            continue;
+                        }
+                        checked_indices.insert(idx);
+                        if restore_turn_field(turn, "text", vault) {
+                            restored_any = true;
+                        }
+                        if restore_turn_field(turn, "draftPrompt", vault) {
+                            restored_any = true;
+                        }
+                        if let Some(t) = turn["text"].as_str()
+                            && store::v3::is_forgotten_in_project_with_vaults(
+                                &db.db, scope, t, &vaults,
+                            )?
+                        {
+                            drop_indices.insert(idx);
+                            continue;
+                        }
+                        if let Some(d) = turn["draftPrompt"].as_str()
+                            && store::v3::is_forgotten_in_project_with_vaults(
+                                &db.db, scope, d, &vaults,
+                            )?
+                        {
+                            turn["draftPrompt"] = Value::Null;
+                        }
+                    }
+                }
+            }
+            for (idx, turn) in turns.iter_mut().enumerate() {
+                if drop_indices.contains(&idx)
+                    || checked_indices.contains(&idx)
+                    || turn["threadId"].as_str() == Some(scope.thread_id.as_str())
+                {
+                    continue;
+                }
+                if let Some(t) = turn["text"].as_str()
+                    && store::v3::is_forgotten_in_project(&db.db, scope, t)?
+                {
+                    drop_indices.insert(idx);
+                    continue;
+                }
+                if let Some(d) = turn["draftPrompt"].as_str()
+                    && store::v3::is_forgotten_in_project(&db.db, scope, d)?
+                {
+                    turn["draftPrompt"] = Value::Null;
+                }
+            }
+            if !drop_indices.is_empty() {
+                let mut i = 0usize;
+                turns.retain(|_| {
+                    let keep = !drop_indices.contains(&i);
+                    i += 1;
+                    keep
+                });
+                if let Some(total) = body["total"].as_u64() {
+                    body["total"] = json!(total.saturating_sub(drop_indices.len() as u64));
+                }
+            }
+        }
+        if restored_any {
+            let extra_ok = if body.get("ok").is_none() {
+                br#""ok":true,"#.len()
+            } else {
+                0
+            };
+            while serde_json::to_vec(body)?.len() + extra_ok > MAX_HISTORY_RESPONSE_BYTES {
+                let Some(turns) = body.get_mut("turns").and_then(Value::as_array_mut) else {
+                    break;
+                };
+                if turns.is_empty() {
+                    break;
+                }
+                turns.remove(0);
+            }
+        }
+        Ok(())
     }
     fn store<'a>(
         &self,
@@ -769,7 +950,9 @@ impl Service {
                         match store::v3::read_tab_suggestion(&db.db, scope)? {
                             Some((seq, raw_text))
                                 if seq == sync_seq
-                                    && !store::v3::is_forgotten(&db.db, scope, &raw_text)? =>
+                                    && !store::v3::is_forgotten_in_project_with_store(
+                                        db, scope, &raw_text,
+                                    )? =>
                             {
                                 Some((seq, raw_text))
                             }
@@ -814,7 +997,17 @@ impl Service {
                 let (turns, total) = db.list_chat_turns(scope, limit, all_threads)?;
                 Ok(json!({"turns":turns,"total":total}))
             }
-            "companion:chat:clear" => Ok(json!({"cleared":db.clear_chat_turns(scope)?})),
+            "companion:chat:clear" => {
+                let all_threads = p
+                    .get("allThreads")
+                    .map(|v| v.as_bool().ok_or(Error::Invalid))
+                    .transpose()?
+                    .unwrap_or(false);
+                if all_threads && !local {
+                    return Err(Error::Invalid);
+                }
+                Ok(json!({"cleared":db.clear_chat_turns(scope, all_threads)?}))
+            }
             "companion:ledger:list" => {
                 Ok(json!({"revision":db.revision(scope)?,"claims":db.claims(scope)?}))
             }

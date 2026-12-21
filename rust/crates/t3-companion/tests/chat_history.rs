@@ -197,7 +197,9 @@ fn redaction_is_persistent_and_only_live_scope_restores_business_words() -> Resu
     assert_eq!(live["turns"][1]["draftPrompt"], "跟进 MoonCo");
     assert!(!live.to_string().contains(&token));
     p["allThreads"] = json!(true);
-    assert!(!call(&s, HISTORY, &p).to_string().contains("MoonCo"));
+    let all_live = call(&s, HISTORY, &p);
+    assert!(all_live.to_string().contains("MoonCo"));
+    assert!(!all_live.to_string().contains(&token));
     drop(s);
     p["allThreads"] = json!(false);
     assert!(
@@ -231,9 +233,9 @@ fn scope_clear_preserves_sibling_evidence_and_ledger() -> Result<()> {
     assert_eq!(all["total"], 4);
     assert_eq!(all["turns"][0]["threadId"], "t");
     assert_eq!(all["turns"][3]["threadId"], "b");
+    p["allThreads"] = json!(false);
     assert_eq!(call(&s, CLEAR, &p)["cleared"], 2);
     assert_eq!(call(&s, CLEAR, &p)["cleared"], 0);
-    p["allThreads"] = json!(false);
     assert_eq!(call(&s, HISTORY, &p)["total"], 0);
     assert_eq!(call(&s, HISTORY, &sibling)["total"], 2);
     assert_eq!(call(&s, "companion:ledger:list", &p), ledger);
@@ -243,6 +245,8 @@ fn scope_clear_preserves_sibling_evidence_and_ledger() -> Result<()> {
     assert_eq!(call(&s, HISTORY, &p)["total"], 2);
     p["allThreads"] = json!(true);
     assert_eq!(s.dispatch(HISTORY, &p)["code"], "INVALID_PARAMS");
+    assert_eq!(s.dispatch(CLEAR, &p)["code"], "INVALID_PARAMS");
+    p["allThreads"] = json!(false);
     assert_eq!(call(&s, CLEAR, &p)["cleared"], 2);
     Ok(())
 }
@@ -461,16 +465,7 @@ fn oversized_history_budgets_serialized_live_and_cross_thread_pages() -> Result<
             let total = 100;
             let latest = 101 + usize::from(legacy) + usize::from(!with_draft);
             assert_eq!(out["total"], total);
-            assert_eq!(
-                turns.len(),
-                if legacy {
-                    1
-                } else if all {
-                    6
-                } else {
-                    2
-                }
-            );
+            assert_eq!(turns.len(), if legacy { 1 } else { 2 });
             for (i, turn) in turns.iter().rev().enumerate() {
                 assert_eq!(turn["id"], (latest - i) * 2);
                 let text = turn["text"].as_str().ok_or(Error::Invalid)?;
@@ -481,11 +476,7 @@ fn oversized_history_budgets_serialized_live_and_cross_thread_pages() -> Result<
                     assert!(prompt.is_none_or(|p| p.starts_with("中\n")));
                 } else {
                     assert!(text == body);
-                    assert!(prompt.is_some_and(|p| p.starts_with(if all {
-                        &token
-                    } else {
-                        &word
-                    })));
+                    assert!(prompt.is_some_and(|p| p.starts_with(&word)));
                 }
             }
         }
@@ -531,11 +522,21 @@ fn clipping_preserves_ordinary_braces_in_text_drafts_and_oversized_pages() -> Re
     let text = out["turns"][0]["text"].as_str().ok_or(Error::Invalid)?;
     assert_eq!(text.len(), 16 * 1024);
     assert!(text == &input[..16 * 1024]);
+    let stored_draft: String = f.db()?.query_row(
+        "SELECT suggested_reply FROM companion_exchanges ORDER BY id DESC LIMIT 1",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(stored_draft.len(), 32 * 1024);
+    assert!(stored_draft.starts_with("{{BIZ_TERM_") && stored_draft.contains("}} ${{bbb"));
     let draft = out["turns"][1]["draftPrompt"]
         .as_str()
         .ok_or(Error::Invalid)?;
-    assert_eq!(draft.len(), 32 * 1024);
-    assert!(draft.starts_with("{{BIZ_TERM_") && draft.contains("}} ${{bbb"));
+    assert_eq!(
+        draft.len(),
+        32 * 1024 - ("{{BIZ_TERM_0123456789abcdef}}".len() - "MoonCo".len())
+    );
+    assert!(draft.starts_with("MoonCo ${{bbb"));
     p["history"] = out["turns"].take();
     p["text"] = json!("继续");
     call(&s, ANALYZE, &p);

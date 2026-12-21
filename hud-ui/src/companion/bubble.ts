@@ -216,8 +216,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     const askBtn = makeBtn("t3-comp-bubble-ask", "bubble-ask", "↑", opts.tr("发送", "Send"));
     form.appendChild(slashBtn); form.appendChild(input); form.appendChild(askBtn);
     paneChat.appendChild(dynamic); paneChat.appendChild(armorySlot); paneChat.appendChild(form);
-    splitBody.appendChild(paneChat); splitBody.appendChild(paneTray);
-    root.appendChild(handle); root.appendChild(topbarSlot); root.appendChild(splitBody); root.appendChild(pageSlot);
+    splitBody.appendChild(paneChat); splitBody.appendChild(paneTray); splitBody.appendChild(pageSlot);
+    root.appendChild(handle); root.appendChild(topbarSlot); root.appendChild(splitBody);
     host.appendChild(root);
     shell = { root, handle, topbarSlot, splitBody, pageSlot, paneChat, paneTray, dynamic, armorySlot, form, input, slashBtn, askBtn };
     lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
@@ -372,12 +372,13 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     s.root.classList?.toggle?.("is-floating", !docked);
     s.root.classList?.toggle?.("is-wide", true);
     s.root.classList?.toggle?.("is-compact", false);
+    s.root.classList?.toggle?.("is-board-open", !isChat);
     s.root.setAttribute("aria-label", vm.title);
-    setHidden(s.splitBody, !isChat);
-    setHidden(s.form, !isChat);
-    setHidden(s.pageSlot, isChat);
-    setHidden(s.paneChat, !isChat);
+    setHidden(s.splitBody, false);
+    setHidden(s.paneChat, false);
+    setHidden(s.form, false);
     setHidden(s.paneTray, !isChat);
+    setHidden(s.pageSlot, isChat);
     let prevScrollTop = 0;
     try {
       const prevSc = s.dynamic.querySelector?.(".t3-comp-bubble-scroll") as HTMLElement | null;
@@ -387,10 +388,14 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     const nextTopbarHtml = renderBubbleTopMarkup(vm, helpers);
     if (nextTopbarHtml !== lastTopbarHtml) { s.topbarSlot.innerHTML = nextTopbarHtml; lastTopbarHtml = nextTopbarHtml; }
     const nextTurnsCount = vm.turns?.length ?? 0;
+    const nextDynamicHtml = renderBubbleDynamicMarkup(vm, helpers);
+    if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
+    const armoryHtml = vm.armoryHtml ?? "";
+    if (armoryHtml !== lastArmoryHtml) { s.armorySlot.innerHTML = armoryHtml; lastArmoryHtml = armoryHtml; }
+    s.armorySlot.hidden = !armoryHtml;
+    s.slashBtn.setAttribute("aria-expanded", String(!s.armorySlot.hidden));
     if (isChat) {
       if (lastPageHtml !== null) { s.pageSlot.innerHTML = ""; lastPageHtml = null; }
-      const nextDynamicHtml = renderBubbleDynamicMarkup(vm, helpers);
-      if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
       const nextTrayHtml = renderBubbleTrayMarkup(vm, helpers);
       if (nextTrayHtml !== lastTrayHtml) {
         const active = host.ownerDocument.activeElement as HTMLInputElement | null;
@@ -403,12 +408,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
           if (next && start != null) { if (typeof next.setSelectionRange === "function") next.setSelectionRange(start, end ?? start); else { next.selectionStart = start; next.selectionEnd = end ?? start; } }
         }
       }
-      const armoryHtml = vm.armoryHtml ?? "";
-      if (armoryHtml !== lastArmoryHtml) { s.armorySlot.innerHTML = armoryHtml; lastArmoryHtml = armoryHtml; }
-      s.armorySlot.hidden = !armoryHtml;
-      s.slashBtn.setAttribute("aria-expanded", String(!s.armorySlot.hidden));
     } else {
-      s.armorySlot.hidden = true;
       const nextPageHtml = vm.studioPageHtml ?? "";
       if (nextPageHtml !== lastPageHtml) {
         const active = host.ownerDocument.activeElement as HTMLInputElement | null;

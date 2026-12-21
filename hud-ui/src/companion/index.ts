@@ -15,7 +15,7 @@ import {
 } from "./remote-projection";
 import { createGhostSuggestController, type GhostSuggestController } from "./ghost-suggest";
 import { createGhostCandidateStore } from "./ghost-candidate";
-import { computeAutopilotEffective, getCompanionScopeFlags, nextInitialBackendKey, resolveDisposeAutoStop, restoreTabSuggestion, createL2Trigger, createTabFollowups } from "./scope";
+import { computeAutopilotEffective, createScopeTracker, getCompanionScopeFlags, nextInitialBackendKey, resetScopedViewState, resolveDisposeAutoStop, restoreTabSuggestion, scopeResetOpts, scopeRouteHint, createL2Trigger, createTabFollowups } from "./scope";
 import { humanizeAdvisorTrigger } from "./types";
 import { buildAnalyzeExtra, narrowFinalV3, narrowSessionMeta, narrowStrategyCard } from "./protocol-v3";
 import { buildCompanionScope, companionErrorCode, extractRouteEnvId, narrowMessages, narrowSettings } from "./types";
@@ -30,7 +30,8 @@ export { fillBlockLabel };
 export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const tr = ctx.tr, esc = ctx.esc;
   const doc = typeof document !== "undefined" ? document : null;
-  let disposed = false, lastScopeKey = "", lastScopePayload: Record<string, string> | null = null, lastScopeRemote = false;
+  let disposed = false;
+  const scopeTracker = createScopeTracker();
   let sseTimer: ReturnType<typeof setTimeout> | null = null;
   const listenDisposers: Array<() => void> = [];
   const scopeFlags = getCompanionScopeFlags();
@@ -167,23 +168,18 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const { toggleMute, toggleSupervise, setAutopilot } = controls;
   const superviseIntentVersion = controls.intentVersion;
   const syncScope = (built: ReturnType<typeof client.scopeNow>): boolean => {
-    const key = scopeEventKey(built);
-    if (key === lastScopeKey) return false;
-    const prevKey = lastScopeKey, prev = lastScopePayload;
-    lastScopeKey = key; liveTaskRunning = false; cancelRefresh();
-    if (prevKey) refs.scopeSwitched = true;
+    const move = scopeTracker.sync(built, scopeEventKey(built), scopeRouteHint(ctx));
+    if (!move.changed) return false;
+    liveTaskRunning = false; cancelRefresh();
+    if (move.prevKey) refs.scopeSwitched = true;
     client.bumpEpoch(); client.clearInflight(); controls?.onScopeSwitch();
-    if (prev) client.cancelScope(prev);
+    if (move.prevPayload) client.cancelScope(move.prevPayload);
     if (built.ok && !built.remote && refs.autoArmedScopePayload && scopeSignatureOf(refs.autoArmedScopePayload) !== scopeSignatureOf(built.scope)) {
       client.stopScope(refs.autoArmedScopePayload); refs.autoArmedScopePayload = null; scopeFlags.ownedAutoPayload = null;
     }
-    lastScopePayload = built.ok ? built.scope : null;
-    lastScopeRemote = built.ok ? built.remote : false;
-    state.threadState = null; state.claims = []; state.ledgerRevision = 0; state.lastFinal = null; state.lastSupervision = null; state.lastExecutionDraft = null;
-    state.evidencePreview = null; state.redactionStats = null; state.rewriteText = ""; state.forgetTerm = "";
-    state.errorText = state.scopeHint = ""; state.busyOp = null; state.brief = null; state.briefMarkdown = "";
-    state.lastAdvice = null; state.briefRuleText = ""; state.chatTurns = []; state.projectChatTurns = []; state.projectChatLoaded = false;
-    flow?.reset(); ghostCtrl?.clear(); syncMascot(); renderPanes();
+    const wasVisible = bubble?.isVisible() === true;
+    resetScopedViewState(state, move.kind, wasVisible);
+    flow?.reset(scopeResetOpts(move.kind, wasVisible)); ghostCtrl?.clear(); syncMascot(); renderPanes();
     return true;
   };
   const onScopeEvent = (): void => {
@@ -251,6 +247,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     if (disposed) return;
     disposed = true;
     client.bumpEpoch(); client.clearInflight(); controls?.dispose();
+    const lastScopePayload = scopeTracker.lastPayload(), lastScopeRemote = scopeTracker.lastRemote();
     client.cancelScope(lastScopePayload);
     const autoStop = resolveDisposeAutoStop({ lastScopePayload, lastScopeRemote, autoArmedScopePayload: refs.autoArmedScopePayload, curKey: lastScopePayload ? stableThreadKeyOfPayload(lastScopePayload) : "", ts: state.threadState, l2Enabled: state.settings?.supervision.l2AutoSendExperimental === true, autopilotArmedThreads, manualStoppedThreads, scopeFlags });
     if (autoStop) { client.stopScope(autoStop); scopeFlags.ownedAutoPayload = null; }

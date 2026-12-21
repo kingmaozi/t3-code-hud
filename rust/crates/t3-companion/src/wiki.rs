@@ -1,6 +1,6 @@
 //! Private project snapshots. SQLite is authoritative; Markdown is a repairable export.
 use crate::{
-    store::v3::{Session, card, is_forgotten},
+    store::v3::{Session, card, is_forgotten_in_project, is_forgotten_in_project_with_store},
     wiki_compiler::CompiledWiki,
     *,
 };
@@ -36,18 +36,11 @@ pub(crate) fn is_forgotten_for_wiki_conn(
 ) -> Result<bool> {
     // The shard is shared by threads. A different thread must not republish
     // a strategy item or Hub reference forgotten by the original thread.
-    if is_forgotten(conn, s, text)? {
-        return Ok(true);
-    }
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM forgotten_rules WHERE json_extract(scope_key,'$[1]')=? AND instr(?,term)>0)",
-        params![s.project_id, text],
-        |r| r.get::<_, bool>(0),
-    )?)
+    is_forgotten_in_project(conn, s, text)
 }
 
 pub(crate) fn is_forgotten_for_wiki(db: &Store, s: &ScopeKey, text: &str) -> Result<bool> {
-    is_forgotten_for_wiki_conn(&db.db, s, text)
+    is_forgotten_in_project_with_store(db, s, text)
 }
 
 pub(crate) fn clean_text(db: &mut Store, s: &ScopeKey, text: &str) -> Result<String> {

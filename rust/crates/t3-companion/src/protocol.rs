@@ -65,14 +65,19 @@ impl Discussion {
                 .iter_mut()
                 .flat_map(|o| [&mut o.id, &mut o.label, &mut o.summary]),
         ) {
-            if field.trim().is_empty() || store::v3::is_forgotten(&store.db, scope, field)? {
+            if field.trim().is_empty()
+                || store::v3::is_forgotten_in_project_with_store(store, scope, field)?
+            {
                 return Ok(Value::Null);
             }
-            let vault = store.session(scope)?;
-            let cleaned = vault.clean(field)?;
-            *field = vault.restore_for_ui(&cleaned);
-            if store::v3::is_forgotten(&store.db, scope, &cleaned)?
-                || store::v3::is_forgotten(&store.db, scope, field)?
+            let cleaned = {
+                let vault = store.session(scope)?;
+                let cleaned = vault.clean(field)?;
+                *field = vault.restore_for_ui(&cleaned);
+                cleaned
+            };
+            if store::v3::is_forgotten_in_project_with_store(store, scope, &cleaned)?
+                || store::v3::is_forgotten_in_project_with_store(store, scope, field)?
             {
                 return Ok(Value::Null);
             }
@@ -468,7 +473,9 @@ pub(crate) fn fallback() -> Value {
 // Strategy and session data also enter the prompt outside the wiki layer.
 fn omit_forgotten(db: &Store, scope: &ScopeKey, value: &mut Value) -> Result<()> {
     match value {
-        Value::String(text) if store::v3::is_forgotten(&db.db, scope, text)? => text.clear(),
+        Value::String(text) if store::v3::is_forgotten_in_project_with_store(db, scope, text)? => {
+            text.clear()
+        }
         Value::Object(map) => {
             for v in map.values_mut() {
                 omit_forgotten(db, scope, v)?
@@ -638,7 +645,12 @@ impl<'a> Analysis<'a> {
         context::attach(&mut data, self.store, self.scope, purpose, intent)?;
         if matches!(
             mode,
-            AnalyzeMode::Ask | AnalyzeMode::Director | AnalyzeMode::Verdict
+            AnalyzeMode::Ask
+                | AnalyzeMode::Director
+                | AnalyzeMode::Verdict
+                | AnalyzeMode::PredictNext
+                | AnalyzeMode::RewritePrompt
+                | AnalyzeMode::TranslateQuestion
         ) {
             for field in [
                 "strategy",
@@ -651,6 +663,11 @@ impl<'a> Analysis<'a> {
                     omit_forgotten(self.store, self.scope, value)?;
                 }
             }
+        }
+        if matches!(
+            mode,
+            AnalyzeMode::Ask | AnalyzeMode::Director | AnalyzeMode::Verdict
+        ) {
             let hot = wiki::hot(self.store, self.scope)?;
             if !hot.is_empty() {
                 data["privateWiki"] = json!(hot);

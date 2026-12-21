@@ -799,6 +799,188 @@ pub(crate) fn is_forgotten(db: &Connection, scope: &ScopeKey, text: &str) -> Res
     Ok(forgotten(db, &key, text)? || forgotten_raw(db, &key, text)?)
 }
 
+fn raw_forgotten_rules_for_scope(
+    db: &Connection,
+    scope: &ScopeKey,
+) -> Result<Vec<(String, String, usize, String)>> {
+    let mut out = Vec::new();
+    if scope.environment_id == "local" {
+        let mut stmt = db.prepare(
+            "SELECT scope_key,term,raw_len,digest FROM forgotten_rules \
+             WHERE json_valid(scope_key)=1 \
+               AND json_extract(scope_key,'$[0]')='local' \
+               AND json_extract(scope_key,'$[1]')=?1 \
+               AND raw_len>0",
+        )?;
+        for row in stmt.query_map([&scope.project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (rule_key, term, len, digest) = row?;
+            let len = usize::try_from(len).map_err(|_| Error::Invalid)?;
+            out.push((rule_key, term, len, digest));
+        }
+    } else {
+        let key = scope.canonical()?;
+        let mut stmt = db.prepare(
+            "SELECT scope_key,term,raw_len,digest FROM forgotten_rules \
+             WHERE scope_key=?1 AND raw_len>0",
+        )?;
+        for row in stmt.query_map([&key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })? {
+            let (rule_key, term, len, digest) = row?;
+            let len = usize::try_from(len).map_err(|_| Error::Invalid)?;
+            out.push((rule_key, term, len, digest));
+        }
+    }
+    Ok(out)
+}
+
+fn matches_raw_rules(text: &str, rules: &[(String, String, usize, String)]) -> bool {
+    for (rule_key, _, len, digest) in rules {
+        for (start, _) in text.char_indices() {
+            let Some(end) = start.checked_add(*len).filter(|e| *e <= text.len()) else {
+                break;
+            };
+            if let Some(word) = text.get(start..end)
+                && scope_digest(rule_key, word) == *digest
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_forgotten_in_project_exact_and_raw(
+    db: &Connection,
+    scope: &ScopeKey,
+    text: &str,
+) -> Result<bool> {
+    if text.is_empty() {
+        return Ok(false);
+    }
+    if scope.environment_id != "local" {
+        return is_forgotten(db, scope, text);
+    }
+    if db.query_row(
+        "SELECT EXISTS(\
+             SELECT 1 FROM forgotten_rules \
+             WHERE json_valid(scope_key)=1 \
+               AND json_extract(scope_key,'$[0]')='local' \
+               AND json_extract(scope_key,'$[1]')=?1 \
+               AND term<>'' \
+               AND instr(?2,term)>0\
+         )",
+        params![&scope.project_id, text],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(true);
+    }
+    let raw_rules = raw_forgotten_rules_for_scope(db, scope)?;
+    Ok(matches_raw_rules(text, &raw_rules))
+}
+
+pub(crate) fn is_forgotten_in_project_with_vaults(
+    db: &Connection,
+    scope: &ScopeKey,
+    text: &str,
+    known_vaults: &[&SessionVault],
+) -> Result<bool> {
+    if text.is_empty() {
+        return Ok(false);
+    }
+    if scope.environment_id == "local" {
+        if db.query_row(
+            "SELECT EXISTS(\
+                 SELECT 1 FROM forgotten_rules \
+                 WHERE json_valid(scope_key)=1 \
+                   AND json_extract(scope_key,'$[0]')='local' \
+                   AND json_extract(scope_key,'$[1]')=?1 \
+                   AND term<>'' \
+                   AND instr(?2,term)>0\
+             )",
+            params![&scope.project_id, text],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(true);
+        }
+    } else {
+        let key = scope.canonical()?;
+        if forgotten(db, &key, text)? {
+            return Ok(true);
+        }
+    }
+    let raw_rules = raw_forgotten_rules_for_scope(db, scope)?;
+    if matches_raw_rules(text, &raw_rules) {
+        return Ok(true);
+    }
+    let placeholders = crate::redact::find_placeholders(text);
+    if placeholders.is_empty() || raw_rules.is_empty() {
+        return Ok(false);
+    }
+    let forgotten_kinds: std::collections::HashSet<&str> = raw_rules
+        .iter()
+        .flat_map(|(_, term, _, _)| {
+            crate::redact::find_placeholders(term)
+                .into_iter()
+                .map(|(_, kind)| kind)
+        })
+        .collect();
+    if forgotten_kinds.is_empty() {
+        return Ok(false);
+    }
+    let mut expanded = text.to_owned();
+    let mut expanded_any = false;
+    for (tok, kind) in placeholders {
+        if !forgotten_kinds.contains(kind) {
+            continue;
+        }
+        let resolved = known_vaults
+            .iter()
+            .find_map(|v| v.known_token_plaintext(tok));
+        match resolved {
+            Some(raw) => {
+                if matches_raw_rules(raw, &raw_rules) {
+                    return Ok(true);
+                }
+                expanded = expanded.replace(tok, raw);
+                expanded_any = true;
+            }
+            // Orphaned placeholder from another/restarted SessionVault of a forgotten kind: fail-closed.
+            None => return Ok(true),
+        }
+    }
+    Ok(expanded_any && matches_raw_rules(&expanded, &raw_rules))
+}
+
+pub(crate) fn is_forgotten_in_project_with_store(
+    store: &Store,
+    scope: &ScopeKey,
+    text: &str,
+) -> Result<bool> {
+    let vaults: Vec<&SessionVault> = store.sessions.values().collect();
+    is_forgotten_in_project_with_vaults(&store.db, scope, text, &vaults)
+}
+
+pub(crate) fn is_forgotten_in_project(
+    db: &Connection,
+    scope: &ScopeKey,
+    text: &str,
+) -> Result<bool> {
+    is_forgotten_in_project_with_vaults(db, scope, text, &[])
+}
+
 pub(crate) fn upsert_tab_suggestion_tx(
     tx: &Connection,
     scope: &ScopeKey,

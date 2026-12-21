@@ -115,7 +115,7 @@ export function createBubbleMemoryActions(deps: BubbleMemoryActionsDeps): Bubble
     const snap = snapshot();
     if (!snap) return;
     await runGuarded(snap, async () => {
-      await client.callRpc("companion:chat:clear", {}, { op: "steward-chat-clear", target: snap });
+      await client.callRpc("companion:chat:clear", snap.remote ? {} : { allThreads: true }, { op: "steward-chat-clear", target: snap });
       if (!sameTarget(snap)) return;
       client.state.chatTurns = []; client.state.projectChatTurns = [];
       client.state.projectChatLoaded = false; client.state.lastFinal = null;

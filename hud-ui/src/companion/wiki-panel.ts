@@ -186,7 +186,7 @@ const isRuleFilter = (v: unknown): v is "all" | PanoramaRuleLevel => v === "all"
 
 export function createWikiController({ client, tr, esc, repaint, isDisposed, fillDraft, copyText, toast, askSideChat }: WikiDeps) {
   let mode: MemoryMode = "cards", activeSlug: WikiTab = "requirements";
-  let data: CompanionWikiPayload | null = null, owner: LoadedScope | null = null;
+  let data: CompanionWikiPayload | null = null, owner: LoadedScope | null = null, ownerProjectId = "";
   let loading = false, compiling = false, error = "", reqSeq = 0, mutSeq = 0, mutResetSeq = 0;
   let panoHost: HTMLElement | null = null, panoDialog: HTMLElement | null = null, panoTrigger: HTMLElement | null = null;
   let panoDoc: Document | null = null;
@@ -194,6 +194,13 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
   let panoTab: PanoramaTab = "arch", archMode: "boss" | "ai" = "boss", selectedNodeId = "", ruleFilter: "all" | PanoramaRuleLevel = "all", checkedKey = "";
   let selectedArchIdx = 0, studioRuleFilter: "all" | "red" | "amber" = "all", changesSubTab: "radar" | "accept" = "radar", ruleDraft = "", rawMemoryOpen = false;
   const openRuleIds = new Set<string>(), openCorrectIds = new Set<string>(), checkedIds = new Set<string>(), expandedRawIds = new Set<string>();
+  const projectIdOf = (): string => { const cur = client.scopeNow(); return cur.ok && !cur.remote ? (cur.scope["projectId"]?.trim() ?? "") : ""; };
+  function staleOwner(): boolean {
+    if (!owner || isLiveTarget(client, owner)) return false;
+    if (owner.remote || !ownerProjectId) return true;
+    const cur = client.scopeNow();
+    return cur.ok ? (cur.remote || (cur.scope["projectId"]?.trim() ?? "") !== ownerProjectId) : cur.remote;
+  }
 
   const panoInput = (): PanoramaWikiInput => ({
     wikiData: data, threadState: client.state.threadState, strategyCard: client.state.strategyCard,
@@ -341,17 +348,20 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
     repaint();
   }
   function openCards(): void { mode = "cards"; activeSlug = "requirements"; }
-  function reset(): void { reqSeq++; mutResetSeq++; mutSeq++; closePanorama(false); openCards(); owner = null; data = null; loading = false; compiling = false; error = ""; checkedKey = ""; selectedArchIdx = 0; studioRuleFilter = "all"; changesSubTab = "radar"; ruleDraft = ""; rawMemoryOpen = false; checkedIds.clear(); openRuleIds.clear(); openCorrectIds.clear(); expandedRawIds.clear(); }
+  function reset(): void { reqSeq++; mutResetSeq++; mutSeq++; closePanorama(false); openCards(); owner = null; ownerProjectId = ""; data = null; loading = false; compiling = false; error = ""; checkedKey = ""; selectedArchIdx = 0; studioRuleFilter = "all"; changesSubTab = "radar"; ruleDraft = ""; rawMemoryOpen = false; checkedIds.clear(); openRuleIds.clear(); openCorrectIds.clear(); expandedRawIds.clear(); }
   function ensureLoaded(): void {
     const target = client.loadedScope();
-    if (!target || !isLiveTarget(client, target) || loading || error || (data && owner?.sig === target.sig)) return;
+    if (!target || !isLiveTarget(client, target)) return;
+    if (owner && (owner.sig !== target.sig || owner.atEpoch !== target.atEpoch)) { if (staleOwner()) reset(); else { loading = false; compiling = false; error = ""; } }
+    if (loading || error || (data && owner?.sig === target.sig && owner.atEpoch === target.atEpoch)) return;
     void load(target);
   }
   async function load(target: LoadedScope): Promise<void> {
-    const request = ++reqSeq, mutAtStart = mutSeq; owner = target; loading = true; compiling = false; error = ""; repaint();
+    const nextPid = projectIdOf(), keepData = !owner?.remote && Boolean(ownerProjectId) && ownerProjectId === nextPid ? data : null;
+    const request = ++reqSeq, mutAtStart = mutSeq; owner = target; ownerProjectId = nextPid; loading = true; compiling = false; error = ""; repaint();
     const result = await fetchCompanionWiki(client, target).catch(() => null);
     if (isDisposed() || request !== reqSeq || !isLiveTarget(client, target)) return;
-    data = result && mutSeq !== mutAtStart && data?.boundaries ? { ...result, boundaries: data.boundaries } : result;
+    data = result ? (mutSeq !== mutAtStart && data?.boundaries ? { ...result, boundaries: data.boundaries } : result) : keepData;
     loading = false;
     if (!result) error = tr("项目 Wiki 读取失败，请重试。", "Could not load the project Wiki. Try again.");
     repaint(); if (panoHost) renderPanorama();
@@ -359,7 +369,7 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
   async function compileNow(target: LoadedScope): Promise<void> {
     if (target.remote) { toast?.(tr("远端会话仅只读，编译仅本机可用。", "Compile is local-only for remote sessions.")); return; }
     if (compiling || loading) return;
-    const request = ++reqSeq, mutAtStart = mutSeq; owner = target; compiling = true; error = ""; repaint(); if (panoHost) renderPanorama();
+    const request = ++reqSeq, mutAtStart = mutSeq; owner = target; ownerProjectId = projectIdOf(); compiling = true; error = ""; repaint(); if (panoHost) renderPanorama();
     const result = await compileCompanionWiki(client, target, "compile").catch(() => null);
     if (isDisposed() || request !== reqSeq || !isLiveTarget(client, target)) return;
     compiling = false;
@@ -425,12 +435,12 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
   }
 
   function snapshot(): StudioWikiSnapshot {
-    if (owner && !isLiveTarget(client, owner)) reset();
+    if (staleOwner()) reset();
     syncChecked(data?.projectKey ?? "");
     return { data, loading, compiling, error, selectedArchIdx, ruleFilter: studioRuleFilter, expandedRawIds: [...expandedRawIds], changesSubTab, checkedIds: [...checkedIds], ruleDraft, rawMemoryOpen, activeSlug };
   }
   function render() {
-    if (owner && !isLiveTarget(client, owner)) reset();
+    if (staleOwner()) reset();
     const isRemote = Boolean(owner?.remote ?? client.loadedScope()?.remote);
     return { wikiSubNavHtml: renderMemorySubNavHtml(mode, activeSlug, data, tr, esc), wikiPanelHtml: mode === "wiki" ? renderWikiPanelHtml({ activeSlug, wikiData: data, wikiLoading: loading, wikiCompiling: compiling, wikiError: error, isRemote, tr, esc }) : undefined };
   }
