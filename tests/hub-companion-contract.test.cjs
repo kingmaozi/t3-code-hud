@@ -10195,30 +10195,36 @@ test("Phase45-2: left pane bar has clear pill (no trash emoji) triggering chat:c
   const headHtml = chatHtml.slice(0, chatHtml.indexOf("t3-comp-bubble-scroll"));
   includes(headHtml, "💬 侧边私聊", "⚡ Muse 实时旁听", "清屏", 'data-bubble-action="chat-clear"', "t3-comp-listen-strip", "0 干扰");
   excludes(headHtml, "🗑");
-  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, 'data-bubble-action="wiki-panorama-open"', "t3-comp-tray-cta");
+  const topHtml = bubble(h).querySelector(".t3-comp-topbar-slot").innerHTML;
+  includes(topHtml, "t3-comp-board-bar", 'data-bubble-action="wiki-panorama-open"', "t3-comp-board-pano");
+  excludes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-tray-cta", "t3-comp-tray-card is-green");
   const clearPill = bubble(h).querySelector(".t3-comp-pane-chat").querySelectorAll('[data-bubble-action="chat-clear"]').find(el => el.classList.contains("t3-comp-strip-btn"));
   ok(clearPill, "explicit 清屏 pill rendered");
   bubble(h).dispatch("click", { target: clearPill }); await flushRpc();
   eq(rpcCalls(h, "chat:clear").length, 1, "clear pill triggers chat:clear RPC");
 });
 
-test("Phase45-3: welcome hero shows 3 focus cards in left chat (hides with history) and 5 board pills live permanently in right tray", async t => {
+test("Phase45-3: welcome hero shows 3 focus cards in left chat (hides with history) and 5 board pills live permanently in top board bar", async t => {
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
+  const fullHtml = bubble(h).innerHTML;
   const chatHtml = bubble(h).querySelector(".t3-comp-pane-chat").innerHTML;
   const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
+  const topSlot = bubble(h).querySelector(".t3-comp-topbar-slot");
+  const boardBarHtml = topSlot.innerHTML.match(/<nav class="t3-comp-board-bar"[\s\S]*?<\/nav>/)?.[0] ?? "";
   includes(chatHtml, "t3-comp-hero-grid", "问进度", "立项拍板", "查漏防偏",
     'data-bubble-action="starter-progress"', 'data-bubble-action="starter-next"', 'data-bubble-action="starter-check"');
   eq((chatHtml.match(/class="t3-comp-hero-card[ "]/g) ?? []).length, 3, "3 hero focus cards in left chat");
   excludes(chatHtml, "t3-comp-hero-boards");
-  includes(trayHtml, "t3-comp-tray-boards");
+  ok(fullHtml.indexOf("t3-comp-board-bar") >= 0 && fullHtml.indexOf("t3-comp-board-bar") < fullHtml.indexOf("t3-comp-split-body"), "board bar sits above split body");
+  excludes(trayHtml, "t3-comp-tray-boards");
   for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
-    includes(trayHtml, `data-pano-tab="${tab}"`);
+    includes(boardBarHtml, `data-pano-tab="${tab}"`);
   }
-  const reqsPill = bubble(h).querySelector(".t3-comp-pane-tray").querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
-  ok(reqsPill, "reqs board shortcut pill rendered in right tray");
+  const reqsPill = topSlot.querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
+  ok(reqsPill, "reqs board shortcut pill rendered in top board bar");
   bubble(h).dispatch("click", { target: reqsPill }); await flushRpc();
-  ok(panoHost(h), "panorama opened directly from tray board pill");
+  ok(panoHost(h), "panorama opened directly from top board bar");
   const activeReqs = panoHost(h).querySelectorAll('[data-bubble-action="wiki-panorama-tab"]')
     .find(el => el.getAttribute("data-pano-tab") === "reqs");
   eq(activeReqs?.getAttribute("aria-pressed"), "true", "reqs tab activated directly");
@@ -10228,7 +10234,7 @@ test("Phase45-3: welcome hero shows 3 focus cards in left chat (hides with histo
     ? { ok: true, turns: [{ role: "user", text: "已有历史" }], total: 1 } : null);
   openBubble(h2); await flushRpc();
   excludes(bubble(h2).querySelector(".t3-comp-pane-chat").innerHTML, "问进度", "t3-comp-hero-grid");
-  includes(bubble(h2).querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-tray-boards", 'data-pano-tab="reqs"');
+  includes(bubble(h2).querySelector(".t3-comp-topbar-slot").innerHTML, "t3-comp-board-bar", 'data-pano-tab="reqs"');
 });
 
 test("Phase45-4: Escape on panorama restores focus to live panorama button when original trigger is unmounted", async t => {
@@ -10264,9 +10270,11 @@ test("Phase5-1: default opens 860px wide split with simultaneous pure chat left 
   includes(bubble(h).innerHTML, 'data-bubble-action="layout-wide"', 'data-bubble-action="layout-compact"', "◫ 宽屏双栏", "▭ 窄窗双 Tab");
   includes(chatPane.innerHTML, "💬 侧边私聊", "清屏", "0 干扰", "t3-comp-listen-strip");
   excludes(chatPane.innerHTML, "🗑", "一键填入", "发给主 AI");
-  includes(trayPane.innerHTML, "💡 建议与待拍板", "运转平稳", "主会话运转平稳", "打开 920px 宽屏全景台 →");
+  includes(trayPane.innerHTML, "💡 建议与待拍板", "运转平稳", "暂无待拍板或草稿");
+  excludes(trayPane.innerHTML, "打开 920px 宽屏全景台", "t3-comp-tray-boards", "t3-comp-tray-cta", "t3-comp-tray-card is-green");
+  const p5BoardBarHtml = bubble(h).querySelector(".t3-comp-topbar-slot").innerHTML.match(/<nav class="t3-comp-board-bar"[\s\S]*?<\/nav>/)?.[0] ?? "";
   for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
-    includes(trayPane.innerHTML, `data-pano-tab="${tab}"`);
+    includes(p5BoardBarHtml, `data-pano-tab="${tab}"`);
   }
   excludes(bubble(h).innerHTML, "t3-comp-view-badge");
   const css = h.styles.join("\n");
@@ -10307,7 +10315,7 @@ test("Phase5-2: multi-turn drafts live strictly in right tray blue card; fill-on
   ok(clearBtn);
   bubble(h).dispatch("click", { target: clearBtn }); await flushRpc();
   eq(rpcCalls(h, "chat:clear").length, 1);
-  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "运转平稳", "主会话运转平稳");
+  includes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "运转平稳", "暂无待拍板或草稿");
   excludes(bubble(h).querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-tray-card is-blue");
 });
 
@@ -10353,4 +10361,101 @@ test("Phase5-4: layout-compact toggles mutually exclusive Chat/Advice tabs prese
   ok(split.classList.contains("is-single"));
   eq(chatPane.hidden, false); eq(trayPane.hidden, true);
   includes(chatPane.innerHTML, "小人独立记忆", "项目 Wiki 规范");
+});
+
+// ---- Phase 5.5: top 5-board bar, minimal calm chrome, compact fill buttons, plain-language boards ----
+test("Phase55-1: top board bar sits before split body with 5 boards, tray drops green card, compact topbar wraps", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  const fullHtml = bubble(h).innerHTML;
+  const barIdx = fullHtml.indexOf("t3-comp-board-bar");
+  const splitIdx = fullHtml.indexOf("t3-comp-split-body");
+  ok(barIdx >= 0 && splitIdx > barIdx, "board bar must render before split body");
+  const topSlot = bubble(h).querySelector(".t3-comp-topbar-slot");
+  const boardBarHtml = topSlot.innerHTML.match(/<nav class="t3-comp-board-bar"[\s\S]*?<\/nav>/)?.[0] ?? "";
+  ok(boardBarHtml, "board bar markup exists");
+  for (const tab of ["arch", "radar", "rules", "reqs", "accept"]) {
+    includes(boardBarHtml, `data-pano-tab="${tab}"`);
+  }
+  const reqsBtn = topSlot.querySelectorAll('[data-bubble-action="wiki-panorama-open"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
+  ok(reqsBtn, "reqs board button exists in top bar");
+  bubble(h).dispatch("click", { target: reqsBtn }); await flushRpc();
+  ok(panoHost(h), "panorama opens from top board bar");
+  const activeReqs = panoHost(h).querySelectorAll('[data-bubble-action="wiki-panorama-tab"]').find(el => el.getAttribute("data-pano-tab") === "reqs");
+  eq(activeReqs?.getAttribute("aria-pressed"), "true", "clicking reqs lands directly on reqs board");
+  const trayHtml = bubble(h).querySelector(".t3-comp-pane-tray").innerHTML;
+  excludes(trayHtml, "t3-comp-tray-card is-green", "t3-comp-tray-boards", "t3-comp-tray-cta", "打开 920px 宽屏全景台");
+  const css = h.styles.join("\n");
+  const compactTopbar = css.match(/\.t3-comp-bubble\.is-compact \.t3-comp-topbar\{([^}]*)\}/)?.[1] ?? "";
+  includes(compactTopbar, "flex-wrap:wrap", "height:auto", "row-gap:4px");
+  const activeSeg = css.match(/\.t3-comp-layout-btn\.is-active\{([^}]*)\}/)?.[1] ?? "";
+  excludes(activeSeg, "background:#2563eb");
+});
+
+test("Phase55-2: reqs card status badge uses align-self:flex-start and fill buttons use compact 11px pill styles", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
+  openBubble(h); await flushRpc();
+  const css = h.styles.join("\n");
+  const lightCss = css.replace(/@media\s*\([^)]+\)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g, "");
+  const badgeRule = lightCss.match(/\.t3-comp-pano-rcard \.t3-comp-wiki-st\{([^}]*)\}/)?.[1] ?? "";
+  includes(badgeRule, "align-self:flex-start");
+  const draftPrimary = lightCss.match(/\.t3-comp-draft-card-btn\.is-primary\{([^}]*)\}/)?.[1] ?? "";
+  includes(draftPrimary, "padding:2px 8px", "font-size:11px", "box-shadow:none");
+  excludes(draftPrimary, "linear-gradient");
+  const compactFill = lightCss.match(/\.t3-comp-pano-btn\.is-compact-fill\{([^}]*)\}/)?.[1] ?? "";
+  includes(compactFill, "padding:3px 9px", "font-size:11px", "border-radius:999px");
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+  panoTab(h, "reqs");
+  includes(panoHost(h).querySelector('[data-fill-kind="reqs-open"]')?.className ?? "", "is-compact-fill");
+  includes(panoHost(h).querySelector('[data-fill-kind="req-next"]')?.className ?? "", "is-compact-fill");
+  panoTab(h, "rules");
+  const ruleFill = panoHost(h).querySelector('[data-fill-kind="rule"]');
+  if (ruleFill) includes(ruleFill.className, "is-compact-fill");
+  panoTab(h, "accept");
+  includes(panoHost(h).querySelector('[data-fill-kind="accept-unchecked"]')?.className ?? "", "is-compact-fill");
+});
+
+test("Phase55-3: plain-language boards strip noise, prioritize boss rules & overview modules, and keep AI source format", async t => {
+  const wiki = phase3Wiki();
+  wiki.docs.find(d => d.slug === "overview").bodyMd = "# 项目总览\n## 消息伴随区\n负责 **实时旁听** `companion` 与提醒\n## 可视化全景台\n让老板看懂进度";
+  wiki.docs.find(d => d.slug === "boundaries").bodyMd =
+    "### 老板大白话规则\n- 禁止直接覆盖主输入框 → 先检查空框再填入\n- 改动线上配置前先问老板拍板 → 等确认再执行\n- 展示中文大白话 → 默认隐藏工程缩写\n### 原始技术锁条款\n- [小人锁定] INTERNAL_MUTEX_LOCK_V9 不要在未持有 rwlock 时写 SQLite WAL";
+  wiki.docs.find(d => d.slug === "requirements").bodyMd =
+    "- [已实现] R1 支持 `wiki` **深度编译**\n- [进行中] #399 顶栏 `5` 大看板精简";
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? wiki : null);
+  openBubble(h); await flushRpc();
+  bubbleAction(h, "wiki-panorama-open"); await flushRpc();
+
+  // Arch board: shows only business modules from overview.md (no rust/ / hud-ui/ / 分支 / 边界 / 隔离)
+  const archBoss = panoHost(h).innerHTML;
+  includes(archBoss, "消息伴随区", "可视化全景台", "用大白话看懂项目分几块、怎么配合");
+  excludes(archBoss, "分支 / 边界 / 隔离", "rust/", "hud-ui/", "**实时旁听**", "`companion`");
+  const modeBtn = panoHost(h).querySelector('[data-bubble-action="wiki-panorama-arch-mode"]');
+  panoClick(h, modeBtn, "arch-ai-mode");
+  includes(panoHost(h).innerHTML, "mermaid", "flowchart", "消息伴随区", "可视化全景台");
+
+  // Radar board: plain-language KPI labels
+  panoTab(h, "radar");
+  const radarHtml = panoHost(h).innerHTML;
+  includes(radarHtml, "待验收改动", "并行窗口", "自动巡检", "最近改了哪里，不对点纠偏");
+  excludes(radarHtml, "脏文件数", "关联会话数", "监听观察数");
+
+  // Rules board: prioritizes ### 老板大白话规则, suppresses raw lock clauses, keeps AI JSON toggle
+  panoTab(h, "rules");
+  const rulesHtml = panoHost(h).innerHTML;
+  includes(rulesHtml, "禁止直接覆盖主输入框", "先检查空框再填入", "t3-comp-pano-rule is-red", "t3-comp-pano-rule is-yellow", "t3-comp-pano-rule is-green", "什么绝对不能碰、什么要先问你");
+  excludes(rulesHtml, "INTERNAL_MUTEX_LOCK_V9", "rwlock");
+  const ruleAiBtn = panoHost(h).querySelector('[data-bubble-action="wiki-panorama-rule-ai"]');
+  panoClick(h, ruleAiBtn, "rule-ai");
+  includes(panoHost(h).innerHTML, "trigger", "action", "禁止直接覆盖主输入框");
+
+  // Reqs board: strips backticks, bold, R1 / #399 prefixes
+  panoTab(h, "reqs");
+  const reqsHtml = panoHost(h).innerHTML;
+  includes(reqsHtml, "支持 wiki 深度编译", "顶栏 5 大看板精简", "看清实现了哪些功能、还差什么");
+  excludes(reqsHtml, "R1 支持", "#399 ", "`wiki`", "**深度编译**");
+
+  // Accept board: lead line present
+  panoTab(h, "accept");
+  includes(panoHost(h).innerHTML, "最后亲手打勾确认");
 });

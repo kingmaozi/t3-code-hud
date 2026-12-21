@@ -156,7 +156,7 @@ export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers)
     `<span class="t3-comp-topbar-spacer"></span>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="chat-clear" title="${esc(tr("新开一聊", "New chat"))}" aria-label="${esc(tr("新开一聊", "New chat"))}"${vm.busy ? " disabled" : ""}>↺</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="toggle-dock" aria-label="${esc(tr("浮窗/通栏切换", "Toggle floating/docked"))}">◫</button>` +
-    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="wiki-panorama-open" title="${esc(tr("打开 920px 宽屏项目全景台", "Open 920px project panorama"))}" aria-label="${esc(tr("打开 920px 宽屏项目全景台", "Open 920px project panorama"))}">⛶</button>` +
+    `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="wiki-panorama-open" title="${esc(tr("打开项目全景台", "Open project panorama"))}" aria-label="${esc(tr("打开项目全景台", "Open project panorama"))}">⛶</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="open-settings" aria-label="${esc(tr("设置", "Settings"))}">⚙</button>` +
     `<button type="button" class="t3-comp-topbar-icon" data-bubble-action="close" aria-label="${esc(tr("关闭", "Close"))}">×</button>` +
     `</div>`;

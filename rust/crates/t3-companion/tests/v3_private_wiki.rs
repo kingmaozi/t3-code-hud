@@ -1690,3 +1690,107 @@ fn log_entry_preserves_history_across_multiple_compiles_and_populates_index_summ
     assert!(log_disk.contains("首轮提炼核心需求") && log_disk.contains("二轮增补红线规则"));
     Ok(())
 }
+
+#[test]
+fn plain_boss_prompt_enforces_non_programmer_language_and_version_salt() -> Result<()> {
+    assert_eq!(wiki_compiler::PROMPT_VERSION, "plain-boss-v2");
+    let f = Fixture::new()?;
+    f.add_dialogue("done")?;
+    let _ = f.wiki();
+    let scope: ScopeKey = serde_json::from_value(f.p.clone())?;
+    let mut db = Store::open(&f.path()?, Config::default())?;
+    let ev = wiki_compiler::collect_evidence(
+        &mut db,
+        &scope,
+        Some(&f.root.join("project")),
+        &f.root,
+        None,
+        wiki_compiler::CompileMode::Compile,
+        None,
+    )?;
+    let prompt = wiki_compiler::build_prompt(&ev);
+    for required in [
+        "非程序员老板",
+        "严禁",
+        "端口号",
+        "命令行参数",
+        "### 老板大白话规则（触发 → 动作）",
+        "### 核心目标",
+        "### 需求清单",
+        "### 明确边界与禁区",
+        "### 待拍板与隐含缺口",
+        "### [小人锁定] 跨会话硬红线与约定",
+        "### [T3 Memory 只读] 项目已核实边界",
+    ] {
+        assert!(
+            prompt.contains(required),
+            "plain-boss prompt missing {required}: {prompt}"
+        );
+    }
+
+    let h1 = wiki_compiler::source_hash(
+        &mut db,
+        &scope,
+        Some(&f.root.join("project")),
+        &f.root,
+        None,
+        None,
+    )?;
+    let h2 = wiki_compiler::source_hash(
+        &mut db,
+        &scope,
+        Some(&f.root.join("project")),
+        &f.root,
+        None,
+        None,
+    )?;
+    assert_eq!(h1, h2, "source_hash must remain deterministic");
+    Ok(())
+}
+
+#[test]
+fn preserve_boundaries_keeps_plain_boss_rules_alongside_locked_and_hub_redlines() -> Result<()> {
+    let mock = Arc::new(CaptureCompiler::default());
+    let locked_rule = "严禁擅自改动线上库存金额";
+    let hub_title = "发布纪律";
+    let hub_content = "未验收完成禁止对外推送";
+    let hub_summary = format!("{hub_title} · {hub_content}");
+    let plain_line = "- 改动涉及线上库存或财务数字 → 必须先请老板拍板，禁止私自修改";
+
+    mock.set_response(json!({
+        "requirements_md": "### 核心目标\n让老板三秒看懂项目功能与边界\n### 需求清单\n- [已实现] 用大白话展示项目模块分工\n### 明确边界与禁区\n- 不修改历史账目\n### 待拍板与隐含缺口\n- 无",
+        "overview_md": "# 概览与目标\n## 1. 消息接收前台\n负责接收并整理来自各个店铺的客户提问。\n## 2. 智能回复大脑\n结合店铺规则给出准确友好的大白话答复。",
+        "boundaries_md": format!(
+            "# 红线与边界\n### 老板大白话规则（触发 → 动作）\n{plain_line}\n### [小人锁定] 跨会话硬红线与约定\n- {locked_rule}\n### [T3 Memory 只读] 项目已核实边界\n- {hub_summary}"
+        ),
+        "progress_md": "# 当前进度与待办\n- 已完成项目规则与需求大白话翻译，待老板最后确认。",
+        "log_summary": "升级为老板大白话视图并保留全部锁定红线",
+        "lint_alert": null
+    }))?;
+
+    let f = Fixture::new_with_runner(mock)?;
+    f.rule(locked_rule)?;
+    let vault = t3_memory::MemoryVault::open_offline(f.root.join("memory"))?;
+    vault.save(&serde_json::from_value(json!({
+        "projectRoot": f.root.join("project"),
+        "module": "constraints",
+        "kind": "constraint",
+        "title": hub_title,
+        "content": hub_content,
+        "agent": "user",
+        "evidenceState": "verified"
+    }))?)?;
+    f.add_dialogue("done")?;
+
+    let res = f.s.dispatch("companion:wiki:compile", &f.p);
+    assert_eq!(res["ok"], true, "{res}");
+    let boundaries = res["docs"][3]["bodyMd"].as_str().ok_or(Error::Invalid)?;
+    assert!(
+        boundaries.contains("### 老板大白话规则（触发 → 动作）"),
+        "{boundaries}"
+    );
+    assert!(boundaries.contains(plain_line), "{boundaries}");
+    assert!(boundaries.contains(locked_rule), "{boundaries}");
+    assert!(boundaries.contains(&hub_summary), "{boundaries}");
+    Ok(())
+}

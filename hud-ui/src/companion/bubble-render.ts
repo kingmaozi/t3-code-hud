@@ -121,15 +121,23 @@ export interface BubbleEscHelpers {
 }
 
 const PANO_BOARDS: readonly (readonly [string, string, string])[] = [
-  ["arch", "🏗️ 架构流程图", "🏗️ Architecture"],
-  ["radar", "🔍 改动纠偏", "🔍 Change radar"],
-  ["rules", "🚦 红绿灯规则", "🚦 Rules wall"],
-  ["reqs", "📋 需求看板", "📋 Requirements"],
-  ["accept", "✅ 验收打勾", "✅ Acceptance"],
+  ["arch", "🏗️ 架构", "🏗️ Arch"],
+  ["radar", "🔍 改动", "🔍 Changes"],
+  ["rules", "🚦 规则", "🚦 Rules"],
+  ["reqs", "📋 需求", "📋 Reqs"],
+  ["accept", "✅ 验收", "✅ Accept"],
 ];
 
+export function renderBubbleBoardBar(helpers: BubbleEscHelpers): string {
+  const { tr, esc } = helpers;
+  const btns = PANO_BOARDS.map(([tab, zh, en]) =>
+    `<button type="button" class="t3-comp-board-btn" data-bubble-action="wiki-panorama-open" data-pano-tab="${esc(tab)}">${esc(tr(zh, en))}</button>`).join("");
+  const panoBtn = `<button type="button" class="t3-comp-board-pano" data-bubble-action="wiki-panorama-open" aria-label="${esc(tr("打开项目全景台", "Open project panorama"))}">${esc(tr("⛶ 全景", "⛶ Panorama"))}</button>`;
+  return `<nav class="t3-comp-board-bar" aria-label="${esc(tr("项目 5 大看板", "Project 5 boards"))}"><div class="t3-comp-board-list">${btns}</div>${panoBtn}</nav>`;
+}
+
 export function renderBubbleTopMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers);
+  return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers) + renderBubbleBoardBar(helpers);
 }
 
 export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
@@ -195,18 +203,11 @@ export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHe
     ? `<section class="t3-comp-tray-card is-blue"><div class="t3-comp-tray-card-h"><span>${esc(tr("📋 可直接发给主 AI 的草稿", "📋 Drafts for main AI"))}</span><span class="t3-comp-tray-pill is-blue">${esc(tr("只填不发", "Fill only"))}</span></div>${blueBody}</section>`
     : "";
   const calmCard = !hasPending
-    ? `<section class="t3-comp-tray-card is-calm"><p class="t3-comp-tray-card-p">${esc(tr("✅ 主会话运转平稳 · 暂无红线冲突或待填草稿。在左侧随时和 Muse 探讨，生成的行动草稿会自动归集到这里。", "✅ Main session is running smoothly — no redline conflicts or pending drafts. Chat on the left and generated drafts will appear here."))}</p></section>`
+    ? `<p class="t3-comp-tray-calm">${esc(tr("运转平稳 · 暂无待拍板或草稿", "All calm · no pending decisions or drafts"))}</p>`
     : "";
-  const boardsHtml = PANO_BOARDS.map(([tab, zh, en]) =>
-    `<button type="button" class="t3-comp-tray-board-btn" data-bubble-action="wiki-panorama-open" data-pano-tab="${esc(tab)}">${esc(tr(zh, en))}</button>`).join("");
-  const greenCard = `<section class="t3-comp-tray-card is-green">` +
-    `<div class="t3-comp-tray-card-h"><span>${esc(tr("🗺️ 项目可视化全景台 · 5 大看板", "🗺️ Project Panorama · 5 Boards"))}</span><span class="t3-comp-tray-pill is-green">${esc(tr("宽屏", "Wide"))}</span></div>` +
-    `<p class="t3-comp-tray-card-p">${esc(tr("一次看清架构流程图、改动纠偏、红绿灯规则、需求进度与验收打勾。", "View architecture, change radar, rules, requirements and acceptance in one wide canvas."))}</p>` +
-    `<div class="t3-comp-tray-boards" role="group" aria-label="${esc(tr("直达 5 大可视化看板", "Jump to 5 visual boards"))}">${boardsHtml}</div>` +
-    `<button type="button" class="t3-comp-tray-cta" data-bubble-action="wiki-panorama-open">${esc(tr("⛶ 打开 920px 宽屏全景台 →", "⛶ Open 920px Panorama →"))}</button></section>`;
   return `<div class="t3-comp-pane-bar">` +
     `<span class="t3-comp-pane-title">${esc(tr("💡 建议与待拍板", "💡 Advice & Decisions"))}</span>${badge}</div>` +
-    `<div class="t3-comp-tray-body">${amberCard}${blueCard}${calmCard}${greenCard}</div>`;
+    `<div class="t3-comp-tray-body">${amberCard}${blueCard}${calmCard}</div>`;
 }
 
 export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {

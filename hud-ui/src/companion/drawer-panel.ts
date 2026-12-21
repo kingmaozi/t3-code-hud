@@ -246,6 +246,9 @@ export interface ParsedWikiBoards {
 }
 
 const stripBullet = (s: string): string => s.trim().replace(/^[-*•]\s*/, "").replace(/^#+\s*/, "").trim();
+export function cleanBossText(raw: string): string {
+  return raw.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1").replace(/^(?:R\d+[a-z]?|#\d+)\s*[:：·.-]?\s+/i, "").replace(/\s+/g, " ").trim();
+}
 const ruleNormKey = (s: string): string => s.replace(/\[(?:小人锁定|T3 Memory 只读)\]/g, "").replace(/\s+/g, "").trim();
 const docBody = (input: PanoramaWikiInput, slug: string): string => input.wikiData?.docs?.find((d) => d.slug === slug)?.bodyMd ?? "";
 
@@ -261,25 +264,31 @@ export function parseWikiBoards(input: PanoramaWikiInput): ParsedWikiBoards {
     seenTitle.add(t); nodes.push({ id: `n${nodes.length}`, title: t, desc: desc.trim().slice(0, 120) || "模块说明待补充" });
   };
   const ovLines = docBody(input, "overview").split(/\r?\n/);
-  for (let i = 0; i < ovLines.length; i++) {
-    const m = ovLines[i]?.trim().match(/^#{1,6}\s+(.+)$/); if (!m?.[1]) continue;
-    let desc = "";
-    for (let j = i + 1; j < ovLines.length; j++) {
-      const next = ovLines[j]?.trim() ?? ""; if (!next) continue;
-      if (/^#{1,6}\s+/.test(next)) break;
-      desc = stripBullet(next); break;
+  const collectHeadings = (re: RegExp): void => {
+    for (let i = 0; i < ovLines.length; i++) {
+      const m = ovLines[i]?.trim().match(re); if (!m?.[1]) continue;
+      let desc = "";
+      for (let j = i + 1; j < ovLines.length; j++) {
+        const next = ovLines[j]?.trim() ?? ""; if (!next) continue;
+        if (/^#{1,6}\s+/.test(next)) break;
+        desc = stripBullet(next); break;
+      }
+      addNode(m[1], desc);
     }
-    addNode(m[1], desc);
-  }
-  let treeAdded = 0;
-  for (const raw of snap?.tree ?? []) {
-    if (treeAdded >= 4) break;
-    const entry = raw.trim().replace(/\/+$/, ""); if (!entry || seenTitle.has(entry)) continue;
-    addNode(entry, "工作区顶层目录与代码入口"); treeAdded++;
-  }
-  const branch = ws?.branch ?? snap?.branch ?? "", bCount = input.wikiData?.hubMemory?.boundaryCount ?? 0;
-  if (branch || bCount > 0 || (input.wikiData?.docs?.length ?? 0) > 0) {
-    addNode("分支 / 边界 / 隔离", `分支 ${branch || "未检出"} · Hub 边界 ${bCount} 条 · ${input.wikiData?.isolated === false ? "隔离未确认" : "小人私有隔离"}`);
+  };
+  collectHeadings(/^##\s+(.+)$/);
+  if (!nodes.length) collectHeadings(/^#{1,6}\s+(.+)$/);
+  if (!nodes.length) {
+    let treeAdded = 0;
+    for (const raw of snap?.tree ?? []) {
+      if (treeAdded >= 4) break;
+      const entry = raw.trim().replace(/\/+$/, ""); if (!entry || seenTitle.has(entry)) continue;
+      addNode(entry, "工作区顶层目录与代码入口"); treeAdded++;
+    }
+    const branch = ws?.branch ?? snap?.branch ?? "", bCount = input.wikiData?.hubMemory?.boundaryCount ?? 0;
+    if (branch || bCount > 0 || (input.wikiData?.docs?.length ?? 0) > 0) {
+      addNode("分支 / 边界 / 隔离", `分支 ${branch || "未检出"} · Hub 边界 ${bCount} 条 · ${input.wikiData?.isolated === false ? "隔离未确认" : "小人私有隔离"}`);
+    }
   }
   const edges = nodes.slice(0, -1).map((n, i) => ({ from: n.id, to: nodes[i + 1]!.id }));
 
@@ -303,15 +312,28 @@ export function parseWikiBoards(input: PanoramaWikiInput): ParsedWikiBoards {
     const defAct = level === "red" ? "严格遵守，不得违反" : level === "yellow" ? "改动前先请老板拍板" : "按约定自动放行执行";
     rules.push({ id: `rule-${rules.length}`, level, trigger, action: arrow >= 0 ? (cleaned.slice(arrow + 1).trim() || defAct) : defAct, source, text: cleaned });
   };
-  const boundLines = docBody(input, "boundaries").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^#{1,6}\s+/.test(l));
-  for (const line of boundLines.slice(0, 12)) {
-    const level: PanoramaRuleLevel = /\[小人锁定\]|禁止|不要/.test(line) ? "red" : /待拍板|需确认/.test(line) ? "yellow" : "green";
-    addRule(level, line, line.includes("[T3 Memory 只读]") ? "T3 Memory 只读" : "小人锁定");
+  const boundRawLines = docBody(input, "boundaries").split(/\r?\n/);
+  const bossIdx = boundRawLines.findIndex((l) => /^#{2,4}\s*老板大白话规则(?:\s|$|[（(：:])/.test(l.trim()));
+  if (bossIdx >= 0) {
+    for (let i = bossIdx + 1; i < boundRawLines.length; i++) {
+      const line = boundRawLines[i]?.trim() ?? "";
+      if (!line) continue;
+      if (/^#{1,4}\s+/.test(line)) break;
+      const level: PanoramaRuleLevel = /禁止|不要|绝对/.test(line) ? "red" : /拍板|确认|先问/.test(line) ? "yellow" : "green";
+      addRule(level, line, "老板大白话");
+    }
   }
-  for (const lc of input.threadState?.lockedConstraints ?? []) addRule("red", lc, "小人锁定");
-  for (const part of (input.threadState?.workingState?.constraints ?? "").split(/[;；]/).map((s) => s.trim()).filter(Boolean).slice(0, 2)) addRule("yellow", part, "工作态");
-  for (const item of input.strategyCard?.items ?? []) addRule(item.kind === "redline" ? "red" : item.kind === "goal" ? "green" : "yellow", item.text, "战略卡");
-  for (const b of input.wikiData?.hubMemory?.boundaries ?? []) addRule("yellow", b.category ? `${b.category}：${b.summary}` : b.summary, "Hub 记忆");
+  if (!rules.length) {
+    const boundLines = boundRawLines.map((l) => l.trim()).filter((l) => l && !/^#{1,6}\s+/.test(l));
+    for (const line of boundLines.slice(0, 12)) {
+      const level: PanoramaRuleLevel = /\[小人锁定\]|禁止|不要/.test(line) ? "red" : /待拍板|需确认/.test(line) ? "yellow" : "green";
+      addRule(level, line, line.includes("[T3 Memory 只读]") ? "T3 Memory 只读" : "小人锁定");
+    }
+    for (const lc of input.threadState?.lockedConstraints ?? []) addRule("red", lc, "小人锁定");
+    for (const part of (input.threadState?.workingState?.constraints ?? "").split(/[;；]/).map((s) => s.trim()).filter(Boolean).slice(0, 2)) addRule("yellow", part, "工作态");
+    for (const item of input.strategyCard?.items ?? []) addRule(item.kind === "redline" ? "red" : item.kind === "goal" ? "green" : "yellow", item.text, "战略卡");
+    for (const b of input.wikiData?.hubMemory?.boundaries ?? []) addRule("yellow", b.category ? `${b.category}：${b.summary}` : b.summary, "Hub 记忆");
+  }
 
   const reqs: PanoReqItem[] = [];
   for (const raw of docBody(input, "requirements").split(/\r?\n/)) {
@@ -348,7 +370,8 @@ export function renderPanoramaBodyHtml(
   const b = parseWikiBoards(input);
   if (state.tab === "arch") {
     const modeLabel = state.archMode === "boss" ? tr("🤖 AI 读同源格式", "🤖 AI source format") : tr("👁 老板看流程图", "👁 Boss flow view");
-    const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("🏗️ 架构流程图", "🏗️ Architecture flow"))}</h3><button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-arch-mode">${esc(modeLabel)}</button></div>`;
+    const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("🏗️ 架构流程图", "🏗️ Architecture flow"))}</h3><button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-arch-mode">${esc(modeLabel)}</button></div>` +
+      `<p class="t3-comp-pano-lead">${esc(tr("用大白话看懂项目分几块、怎么配合", "Plain-language map of modules and how they fit together"))}</p>`;
     if (!b.arch.nodes.length) return head + `<p class="t3-comp-pano-empty">${esc(tr("暂无架构节点，随着项目梳理和编译会自动生成流程图。", "No architecture nodes yet — they will appear as the project compiles."))}</p>`;
     if (state.archMode === "ai") {
       const mLines = ["flowchart LR", ...b.arch.nodes.map((n) => `  ${n.id}["${n.title.replace(/"/g, "'")}"]`), ...b.arch.edges.map((e) => `  ${e.from} --> ${e.to}`)];
@@ -368,23 +391,23 @@ export function renderPanoramaBodyHtml(
       return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#64748b" stroke-width="1.6" marker-end="url(#t3-comp-pano-arrow)"/>`;
     }).join("");
     const nodeSvg = b.arch.nodes.map((n, i) => {
-      const p = pos(i);
-      const act = n.id === sel.id ? " is-active" : "";
-      const short = n.title.length > 16 ? n.title.slice(0, 16) + "…" : n.title;
+      const p = pos(i), act = n.id === sel.id ? " is-active" : "", label = cleanBossText(n.title);
+      const short = label.length > 16 ? label.slice(0, 16) + "…" : label;
       return `<g class="t3-comp-pano-node${act}" data-bubble-action="wiki-panorama-node" data-node-id="${esc(n.id)}"><rect x="${p.x}" y="${p.y}" width="200" height="54" rx="14"/><text x="${p.x + 100}" y="${p.y + 32}" text-anchor="middle">${esc(short)}</text></g>`;
     }).join("");
-    const btns = b.arch.nodes.map((n) => `<button type="button" class="t3-comp-pano-node-btn${n.id === sel.id ? " is-active" : ""}" data-bubble-action="wiki-panorama-node" data-node-id="${esc(n.id)}">${esc(n.title)}</button>`).join("");
+    const btns = b.arch.nodes.map((n) => `<button type="button" class="t3-comp-pano-node-btn${n.id === sel.id ? " is-active" : ""}" data-bubble-action="wiki-panorama-node" data-node-id="${esc(n.id)}">${esc(cleanBossText(n.title))}</button>`).join("");
     return head + `<svg class="t3-comp-pano-svg" viewBox="0 0 680 260" role="img" aria-label="${esc(tr("架构流程图", "Architecture flow"))}"><defs><marker id="t3-comp-pano-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#64748b"/></marker></defs>${edgeSvg}${nodeSvg}</svg>` +
-      `<div class="t3-comp-pano-node-strip">${btns}</div><div class="t3-comp-pano-detail"><strong>${esc(sel.title)}</strong><p>${esc(sel.desc)}</p></div>`;
+      `<div class="t3-comp-pano-node-strip">${btns}</div><div class="t3-comp-pano-detail"><strong>${esc(cleanBossText(sel.title))}</strong><p>${esc(cleanBossText(sel.desc))}</p></div>`;
   }
   if (state.tab === "radar") {
     const r = b.radar;
-    const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("🔍 改动纠偏", "🔍 Change radar"))}</h3></div>`;
+    const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("🔍 改动纠偏", "🔍 Change radar"))}</h3></div>` +
+      `<p class="t3-comp-pano-lead">${esc(tr("最近改了哪里，不对点纠偏", "See what changed recently and steer back anytime"))}</p>`;
     const kpi = `<div class="t3-comp-pano-kpi">` +
-      `<div class="t3-comp-pano-kcard"><span>${esc(tr("脏文件数", "Dirty files"))}</span><strong>${esc(String(r.dirtyFiles))}</strong></div>` +
+      `<div class="t3-comp-pano-kcard"><span>${esc(tr("待验收改动", "Pending changes"))}</span><strong>${esc(String(r.dirtyFiles))}</strong></div>` +
       `<div class="t3-comp-pano-kcard"><span>${esc(tr("计划进度", "Plan progress"))}</span><strong>${esc(`${r.planCompleted}/${r.planTotal}`)}</strong></div>` +
-      `<div class="t3-comp-pano-kcard"><span>${esc(tr("关联会话数", "Sibling threads"))}</span><strong>${esc(String(r.siblingThreads))}</strong></div>` +
-      `<div class="t3-comp-pano-kcard"><span>${esc(tr("监听观察数", "Observations"))}</span><strong>${esc(String(r.observationCount))}</strong></div></div>`;
+      `<div class="t3-comp-pano-kcard"><span>${esc(tr("并行窗口", "Parallel chats"))}</span><strong>${esc(String(r.siblingThreads))}</strong></div>` +
+      `<div class="t3-comp-pano-kcard"><span>${esc(tr("自动巡检", "Auto checks"))}</span><strong>${esc(String(r.observationCount))}</strong></div></div>`;
     if (!r.changes.length) return head + kpi + `<p class="t3-comp-pano-empty">${esc(tr("暂无近期改动与观察记录，主会话运转平稳。", "No recent changes or observations yet."))}</p>`;
     const reasons = ["改多范围了", "方向不对", "先别动这块"];
     const cards = r.changes.map((c) => {
@@ -392,7 +415,7 @@ export function renderPanoramaBodyHtml(
       const panel = open
         ? `<div class="t3-comp-pano-reasons">${reasons.map((rs) => `<button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-fill" data-fill-kind="correct" data-change-id="${esc(c.id)}" data-reason="${esc(rs)}">${esc(rs)}</button>`).join("")}` +
           `<button type="button" class="t3-comp-pano-btn is-link" data-bubble-action="wiki-panorama-fill" data-fill-kind="change-sidechat" data-change-id="${esc(c.id)}">${esc(tr("去侧聊细问", "Ask in side-chat"))}</button></div>` : "";
-      return `<div class="t3-comp-pano-card"><div class="t3-comp-pano-crow"><span class="t3-comp-pano-tag">${esc(c.status)}</span><span class="t3-comp-pano-text">${esc(c.text)}</span>` +
+      return `<div class="t3-comp-pano-card"><div class="t3-comp-pano-crow"><span class="t3-comp-pano-tag">${esc(c.status)}</span><span class="t3-comp-pano-text">${esc(cleanBossText(c.text))}</span>` +
         `<button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-correct-toggle" data-change-id="${esc(c.id)}">${esc(tr("👎 不是我要的 / 纠偏", "👎 Not what I want"))}</button></div>${panel}</div>`;
     }).join("");
     return head + kpi + `<div class="t3-comp-pano-list">${cards}</div>`;
@@ -400,21 +423,23 @@ export function renderPanoramaBodyHtml(
   if (state.tab === "rules") {
     const filters: readonly (readonly ["all" | PanoramaRuleLevel, string])[] = [["all", "全部"], ["red", "🔴 硬禁区"], ["yellow", "🟡 先拍板"], ["green", "🟢 自动放行"]];
     const chips = filters.map(([k, lbl]) => `<button type="button" class="t3-comp-pano-chip${state.ruleFilter === k ? " is-active" : ""}" data-bubble-action="wiki-panorama-rule-filter" data-rule-filter="${esc(k)}" aria-pressed="${esc(String(state.ruleFilter === k))}">${esc(lbl)}</button>`).join("");
-    const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("🚦 红绿灯规则墙", "🚦 Rules wall"))}</h3><div class="t3-comp-pano-chips">${chips}</div></div>`;
+    const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("🚦 红绿灯规则墙", "🚦 Rules wall"))}</h3><div class="t3-comp-pano-chips">${chips}</div></div>` +
+      `<p class="t3-comp-pano-lead">${esc(tr("什么绝对不能碰、什么要先问你", "What is strictly off-limits and what needs your approval"))}</p>`;
     const list = state.ruleFilter === "all" ? b.rules : b.rules.filter((x) => x.level === state.ruleFilter);
     if (!list.length) return head + `<p class="t3-comp-pano-empty">${esc(tr("当前筛选下暂无规则，可在边界文档或记忆卡中添加。", "No rules match this filter yet."))}</p>`;
     const cards = list.map((r) => {
       const openAi = state.openRuleIds.includes(r.id);
-      return `<div class="t3-comp-pano-rule is-${esc(r.level)}"><div class="t3-comp-pano-rcols"><div><span>${esc(tr("触发条件", "Trigger"))}</span><p>${esc(r.trigger)}</p></div><div><span>${esc(tr("必须动作", "Required action"))}</span><p>${esc(r.action)}</p></div></div>` +
+      return `<div class="t3-comp-pano-rule is-${esc(r.level)}"><div class="t3-comp-pano-rcols"><div><span>${esc(tr("触发条件", "Trigger"))}</span><p>${esc(cleanBossText(r.trigger))}</p></div><div><span>${esc(tr("必须动作", "Required action"))}</span><p>${esc(cleanBossText(r.action))}</p></div></div>` +
         `<div class="t3-comp-pano-rfoot"><span class="t3-comp-pano-tag">${esc(r.source)}</span>` +
         `<button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-rule-ai" data-rule-id="${esc(r.id)}">${esc(tr("🤖 看 AI 格式", "🤖 AI JSON"))}</button>` +
-        `<button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-fill" data-fill-kind="rule" data-rule-id="${esc(r.id)}">${esc(tr("↗ 填入提醒主 AI", "↗ Remind main AI"))}</button></div>` +
+        `<button type="button" class="t3-comp-pano-btn is-compact-fill" data-bubble-action="wiki-panorama-fill" data-fill-kind="rule" data-rule-id="${esc(r.id)}">${esc(tr("↗ 填入提醒主 AI", "↗ Remind main AI"))}</button></div>` +
         (openAi ? `<pre class="t3-comp-pano-pre">${esc(JSON.stringify(r, null, 2))}</pre>` : "") + `</div>`;
     }).join("");
     return head + `<div class="t3-comp-pano-list">${cards}</div>`;
   }
   if (state.tab === "reqs") {
-    const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("📋 需求看板", "📋 Requirements board"))}</h3><button type="button" class="t3-comp-pano-btn is-primary" data-bubble-action="wiki-panorama-fill" data-fill-kind="reqs-open">${esc(tr("🚀 一键生成未完成开工单", "🚀 Build open work order"))}</button></div>`;
+    const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("📋 需求看板", "📋 Requirements board"))}</h3><button type="button" class="t3-comp-pano-btn is-compact-fill" data-bubble-action="wiki-panorama-fill" data-fill-kind="reqs-open">${esc(tr("🚀 一键生成未完成开工单", "🚀 Build open work order"))}</button></div>` +
+      `<p class="t3-comp-pano-lead">${esc(tr("看清实现了哪些功能、还差什么", "See what features are done and what still remains"))}</p>`;
     if (!b.reqs.length) return head + `<p class="t3-comp-pano-empty">${esc(tr("暂无带状态标记的需求条目，编译项目 Wiki 后会在此展示。", "No status-tagged requirements yet."))}</p>`;
     const counts = { done: 0, wip: 0, open: 0, sup: 0 };
     for (const r of b.reqs) counts[r.status]++;
@@ -425,25 +450,26 @@ export function renderPanoramaBodyHtml(
     }).join("");
     const legend = `<div class="t3-comp-pano-legend"><span>${esc(`已实现 ${counts.done}`)}</span><span>${esc(`进行中 ${counts.wip}`)}</span><span>${esc(`待拍板 ${counts.open}`)}</span><span>${esc(`已推翻 ${counts.sup}`)}</span></div>`;
     const cards = b.reqs.map((r) => {
-      const acts = (r.status === "wip" || r.status === "open" ? `<button type="button" class="t3-comp-pano-btn" data-bubble-action="wiki-panorama-fill" data-fill-kind="req-next" data-req-id="${esc(r.id)}">${esc(tr("↗ 让主 AI 接着做", "↗ Continue in main AI"))}</button>` : "") +
+      const acts = (r.status === "wip" || r.status === "open" ? `<button type="button" class="t3-comp-pano-btn is-compact-fill" data-bubble-action="wiki-panorama-fill" data-fill-kind="req-next" data-req-id="${esc(r.id)}">${esc(tr("↗ 让主 AI 接着做", "↗ Continue in main AI"))}</button>` : "") +
         (r.status === "open" ? `<button type="button" class="t3-comp-pano-btn is-link" data-bubble-action="wiki-panorama-fill" data-fill-kind="decide" data-req-id="${esc(r.id)}">${esc(tr("⚖️ 去侧聊 3 选 1 拍板", "⚖️ Decide 1-of-3 in side-chat"))}</button>` : "");
-      return `<div class="t3-comp-pano-rcard"><span class="t3-comp-wiki-st t3-comp-wiki-st-${esc(r.status)}">${esc(r.badge)}</span><p>${esc(r.text)}</p>${acts ? `<div class="t3-comp-pano-rfoot">${acts}</div>` : ""}</div>`;
+      return `<div class="t3-comp-pano-rcard"><span class="t3-comp-wiki-st t3-comp-wiki-st-${esc(r.status)}">${esc(r.badge)}</span><p>${esc(cleanBossText(r.text))}</p>${acts ? `<div class="t3-comp-pano-rfoot">${acts}</div>` : ""}</div>`;
     }).join("");
     return head + `<div class="t3-comp-pano-bar">${segs}</div>${legend}<div class="t3-comp-pano-grid">${cards}</div>`;
   }
   const checkedSet = new Set(state.checkedIds);
   const doneCnt = b.accept.manual.filter((m) => checkedSet.has(m.id)).length;
-  const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("✅ 验收打勾", "✅ Acceptance checklist"))}</h3><span class="t3-comp-pano-prog">${esc(`已亲手点验 ${doneCnt} / ${b.accept.manual.length} 项`)}</span></div>`;
+  const head = `<div class="t3-comp-pano-bhead"><h3>${esc(tr("✅ 验收打勾", "✅ Acceptance checklist"))}</h3><span class="t3-comp-pano-prog">${esc(`已亲手点验 ${doneCnt} / ${b.accept.manual.length} 项`)}</span></div>` +
+    `<p class="t3-comp-pano-lead">${esc(tr("最后亲手打勾确认", "Final hands-on check before shipping"))}</p>`;
   if (!b.accept.verified.length && !b.accept.manual.length) {
     return head + `<p class="t3-comp-pano-empty">${esc(tr("当前没有待验收或已核实条目，项目保持干净。", "Nothing pending verification right now."))}</p>`;
   }
   const verHtml = b.accept.verified.length
-    ? `<div class="t3-comp-pano-sec"><h4>${esc(tr("自动已核实", "Auto-verified"))}</h4>${b.accept.verified.map((v) => `<div class="t3-comp-pano-ver">${esc("✓ " + v)}</div>`).join("")}</div>` : "";
+    ? `<div class="t3-comp-pano-sec"><h4>${esc(tr("自动已核实", "Auto-verified"))}</h4>${b.accept.verified.map((v) => `<div class="t3-comp-pano-ver">${esc("✓ " + cleanBossText(v))}</div>`).join("")}</div>` : "";
   const manHtml = b.accept.manual.length
     ? `<div class="t3-comp-pano-sec"><h4>${esc(tr("待老板亲手点验", "Manual boss check"))}</h4>${b.accept.manual.map((m) => {
         const on = checkedSet.has(m.id);
-        return `<button type="button" class="t3-comp-pano-check${on ? " is-checked" : ""}" role="checkbox" aria-checked="${esc(String(on))}" data-bubble-action="wiki-panorama-check" data-check-id="${esc(m.id)}">${esc((on ? "☑ " : "☐ ") + m.text)}</button>`;
+        return `<button type="button" class="t3-comp-pano-check${on ? " is-checked" : ""}" role="checkbox" aria-checked="${esc(String(on))}" data-bubble-action="wiki-panorama-check" data-check-id="${esc(m.id)}">${esc((on ? "☑ " : "☐ ") + cleanBossText(m.text))}</button>`;
       }).join("")}</div>` : "";
-  const foot = `<div class="t3-comp-pano-foot"><button type="button" class="t3-comp-pano-btn is-primary" data-bubble-action="wiki-panorama-fill" data-fill-kind="accept-unchecked">${esc(tr("↗ 把未勾选项发给主 AI 核实", "↗ Ask main AI to verify unchecked"))}</button></div>`;
+  const foot = `<div class="t3-comp-pano-foot"><button type="button" class="t3-comp-pano-btn is-compact-fill" data-bubble-action="wiki-panorama-fill" data-fill-kind="accept-unchecked">${esc(tr("↗ 把未勾选项发给主 AI 核实", "↗ Ask main AI to verify unchecked"))}</button></div>`;
   return head + verHtml + manHtml + foot;
 }
