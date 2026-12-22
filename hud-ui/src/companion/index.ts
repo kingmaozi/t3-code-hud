@@ -14,7 +14,7 @@ import {
   buildRemoteProjectionPayload, createRemoteProjectionReader, normalizeRemoteProjectionPayload, readFiberRemoteProjection,
 } from "./remote-projection";
 import { createGhostSuggestController, type GhostSuggestController } from "./ghost-suggest";
-import { createGhostCandidateStore } from "./ghost-candidate";
+import { createGhostCandidateStore, narrowTabDirections, type FanSuggestionsController } from "./ghost-candidate";
 import { computeAutopilotEffective, createScopeTracker, getCompanionScopeFlags, needsRemoteTabFollowup, nextInitialBackendKey, resetScopedViewState, resolveDisposeAutoStop, restoreTabSuggestion, scopeResetOpts, scopeRouteHint, createL2Trigger, createTabFollowups } from "./scope";
 import { humanizeAdvisorTrigger } from "./types";
 import { buildAnalyzeExtra, narrowFinalV3, narrowSessionMeta, narrowStrategyCard } from "./protocol-v3";
@@ -39,7 +39,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const panes: PaneRefs = { drawerEl: null, settingsEl: null };
   let anchor: MascotAnchorController | null = null, bubble: BubbleController | null = null, flow: BubbleFlow | null = null;
   let liveTaskRunning = false, autopilot: AutopilotController | null = null;
-  let ghostCtrl: GhostSuggestController | null = null, titleBtn: HTMLButtonElement | null = null;
+  let ghostCtrl: GhostSuggestController | null = null, fanCtrl: FanSuggestionsController | null = null, titleBtn: HTMLButtonElement | null = null;
   let controls: ReturnType<typeof createSupervisionControls> | null = null;
   const manualStoppedThreads = new Set<string>(), autopilotArmedThreads = new Set<string>();
   const isDisposed = (): boolean => disposed || ctx.isDisposed();
@@ -70,12 +70,13 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       if (current !== undefined && state.threadState?.tabSuggestion?.sequence === current) followups.cancel();
       if (state.threadState?.askFinal || state.threadState?.riskAlert) ghostCtrl?.clear();
       else { ghostCtrl?.revalidate(); restoreTab(); }
+      fanCtrl?.sync();
     },
     onSettingsLoaded: () => { void controls?.maybeAutoSupervise(); maybeRunL2(); },
     onThreadLoaded: () => {
       const built = client.scopeNow(), curKey = stableThreadKey(built), curSig = built.ok ? scopeSignatureOf(built.scope) : "";
       refs.initialBackendKey = nextInitialBackendKey({ prev: refs.initialBackendKey, curKey, curSig, hasLocalRef: Boolean(refs.autoArmedScopePayload && stableThreadKeyOfPayload(refs.autoArmedScopePayload) === curKey), scopeSwitched: refs.scopeSwitched, ts: state.threadState, l2Enabled: state.settings?.supervision.l2AutoSendExperimental, scopeFlags });
-      void controls?.maybeAutoSupervise(); maybeRunL2(); ghostCtrl?.revalidate(); restoreTab();
+      void controls?.maybeAutoSupervise(); maybeRunL2(); ghostCtrl?.revalidate(); restoreTab(); fanCtrl?.sync();
       const rKey = !doc?.hidden ? needsRemoteTabFollowup(client, ghostCtrl, isTaskRunning, isAutopilotEffective) : "";
       if (rKey && rKey !== lastRemoteFollowup) { lastRemoteFollowup = rKey; followups.schedule(true); }
     },
@@ -116,7 +117,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   /** Title button prefers the in-place bubble; drawer only without an anchored composer. */
   const toggleMenu = (): void => {
     if (!bubble || !flow || (anchor && anchor.host.hidden)) { ctx.openDrawer("companion"); return; }
-    flow.toggle();
+    flow.toggle(); fanCtrl?.sync();
   };
   const fillDraft = async (draft: string): Promise<void> => { await flow?.fillDraft(draft); };
   const runAnalyze = async (mode: "verdict" | "translate_question" | "director", text?: string, opts?: { readonly automatic?: boolean }): Promise<void> => {
@@ -182,7 +183,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     }
     const wasVisible = bubble?.isVisible() === true;
     resetScopedViewState(state, move.kind, wasVisible);
-    flow?.reset(scopeResetOpts(move.kind, wasVisible)); ghostCtrl?.clear(); syncMascot(); renderPanes();
+    flow?.reset(scopeResetOpts(move.kind, wasVisible)); ghostCtrl?.clear(); fanCtrl?.reset(); fanCtrl?.sync(); syncMascot(); renderPanes();
     return true;
   };
   const onScopeEvent = (): void => {
@@ -191,13 +192,13 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const runtime = mountCompanionRuntime({
     doc, tr, esc, ctx, isDisposed, client, fail, onToggleMenu: toggleMenu,
     loadEvidence: (ref) => loadEvidence(ref), toggleMute, toggleSupervise, superviseIntentVersion,
-    renderAll: () => renderAll(false), syncMascot, isAutopilotEffective, setAutopilot,
+    renderAll: () => renderAll(false), syncMascot, isAutopilotEffective, setAutopilot, isTaskRunning,
     scopeKeyForAutopilot: () => { const b = client.scopeNow(); return b.ok && !b.remote ? scopeEventKey(b) : null; },
     autopilotStillActive: () => doc?.hidden !== true && isAutopilotEffective() && !state.threadState?.riskAlert && !state.threadState?.askFinal && state.threadState?.sync?.state !== "waiting_user",
     toast: (msg) => ctx.toast(msg), copyText: (text) => ctx.copyText(text),
     openDrawer: () => ctx.openDrawer("companion"), openSettings: () => ctx.openSettings("companion"),
   });
-  anchor = runtime.anchor; bubble = runtime.bubble; autopilot = runtime.autopilot; ghostCtrl = runtime.ghostCtrl; flow = runtime.flow;
+  anchor = runtime.anchor; bubble = runtime.bubble; autopilot = runtime.autopilot; ghostCtrl = runtime.ghostCtrl; fanCtrl = runtime.fanCtrl; flow = runtime.flow;
   const onTitleClick = (): void => toggleMenu();
   titleBtn = mountTitleButton(ctx, doc, tr, onTitleClick);
   registerCompanionSurfaces(ctx, {
@@ -238,7 +239,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       const finished = (liveTaskRunning || (client.scopeNow().remote && state.threadState?.sync?.state === "running")) && !running;
       liveTaskRunning = running;
       if (running) { followups.cancel(); ghostCtrl?.confirmSending(); ghostCtrl?.revalidate(); }
-      if (!finished || doc?.hidden) return;
+      fanCtrl?.sync(); if (!finished || doc?.hidden) return;
       scheduleRefresh(400);
       followups.schedule(client.scopeNow().remote);
     },
@@ -257,8 +258,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     else scopeFlags.ownedAutoPayload = refs.autoArmedScopePayload;
     refs.autoArmedScopePayload = null;
     cancelRefresh();
-    autopilot?.dispose(); autopilot = null;
-    ghostCtrl?.dispose(); ghostCtrl = null;
+    autopilot?.dispose(); autopilot = null; fanCtrl?.dispose(); fanCtrl = null; ghostCtrl?.dispose(); ghostCtrl = null;
     for (const disposeListener of listenDisposers.splice(0)) {
       try { disposeListener(); } catch { /* already removed */ }
     }
@@ -286,7 +286,7 @@ export interface CompanionTestHooks {
   readonly deriveMicroPill: typeof deriveMicroPill; readonly buildBubbleFromFinal: typeof buildBubbleFromFinal;
   readonly detectHighRiskDraft: typeof detectHighRiskDraft; readonly findMainSendButton: typeof findMainSendButton;
   readonly safeSendComposer: typeof safeSendComposer; readonly createAutopilotController: typeof createAutopilotController;
-  readonly createGhostSuggestController: typeof createGhostSuggestController; readonly createGhostCandidateStore: typeof createGhostCandidateStore; readonly humanizeAdvisorTrigger: typeof humanizeAdvisorTrigger;
+  readonly createGhostSuggestController: typeof createGhostSuggestController; readonly createGhostCandidateStore: typeof createGhostCandidateStore; readonly narrowTabDirections: typeof narrowTabDirections; readonly humanizeAdvisorTrigger: typeof humanizeAdvisorTrigger;
   readonly narrowFinalV3: typeof narrowFinalV3; readonly narrowStrategyCard: typeof narrowStrategyCard;
   readonly narrowSessionMeta: typeof narrowSessionMeta; readonly buildAnalyzeExtra: typeof buildAnalyzeExtra;
   readonly stableThreadKeyOfPayload: typeof stableThreadKeyOfPayload;
@@ -305,7 +305,7 @@ if (typeof window !== "undefined") {
     renderClaudePixelSvg, findMainComposerShell, isComposerOccludedByModal, createCompanionPlugin,
     narrowSettings, clampMaxRounds, clampTimeoutSecs, deriveMicroPill, buildBubbleFromFinal,
     detectHighRiskDraft, findMainSendButton, safeSendComposer, createAutopilotController,
-    createGhostSuggestController, createGhostCandidateStore, humanizeAdvisorTrigger,
+    createGhostSuggestController, createGhostCandidateStore, narrowTabDirections, humanizeAdvisorTrigger,
     narrowFinalV3, narrowStrategyCard, narrowSessionMeta, buildAnalyzeExtra, stableThreadKeyOfPayload,
   };
   const host = window.__t3HubPluginHost;

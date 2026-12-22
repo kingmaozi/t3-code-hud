@@ -17,18 +17,33 @@ const MAX_WORKING_FIELD_BYTES: usize = 400;
 const MAX_TAB_REPLY_BYTES: usize = 4000;
 
 const TAB_PREDICT_SYSTEM_PROMPT: &str = "\
-你是极速 Tab 下一步预测器。只输出严格符合 Schema 的 JSON：{\"suggested_reply\": \"...\"} 或 {\"suggested_reply\": null}，禁止任何额外字段、解释或 Markdown。\
+你是极速 Tab 下一步预测器。只输出严格符合 Schema 的 JSON：{\"suggested_reply\": \"...\", \"directions\": [{\"tag\": \"推进\", \"tone\": \"green\", \"label\": \"...\", \"prompt\": \"...\"}]} 或 {\"suggested_reply\": null, \"directions\": []}，禁止输出 Schema 之外的字段、解释或 Markdown。\
 结合刚完成的结果、项目约束与硬禁止项，预测老板下一步最可能直接按 Tab 发送给主 AI 的一句中文大白话指令：\
 1) 长度 25–120 字，具体可落地，严禁“继续吧/好的/下一步”等敷衍短词；\
 2) 严禁出现文件路径、文件名、代码符号、行号、哈希或底层黑话；\
 3) 只写一段连贯指令，严禁分两段或列清单；\
 4) 严禁违背硬禁止项或已锁定约束；\
-5) 若主 AI 在回复结尾给出多个可选推进方向或询问「先看哪一块/选哪个」，不要留 null，直接挑选其中最稳妥或 AI 推荐的方案写成一句大白话指令供老板按 Tab 确认或修改；仅当现场证据为空、或主 AI 明确索要私密凭据/验证码/不可逆外部资金或删除确认无法代填时，才返回 {\"suggested_reply\": null}。\n证据=";
+5) 若主 AI 在回复结尾给出多个可选推进方向或询问「先看哪一块/选哪个」，不要留 null，直接挑选其中最稳妥或 AI 推荐的方案写成一句大白话指令供老板按 Tab 确认或修改；仅当现场证据为空、或主 AI 明确索要私密凭据/验证码/不可逆外部资金或删除确认无法代填时，才返回 {\"suggested_reply\": null}。\
+当 suggested_reply 非 null 时，同时输出 3 个互不重复的多方向后续需求 directions（依次为 green/推进 顺势落地、amber/优化 顺手查漏补边界、blue/探讨 换方向或先聊清细节；label 为 6–16 字大白话短标题便于右侧放射条一眼扫读，prompt 为 25–120 字大白话可直接回填主输入框，严禁路径/文件名/代码符号或违背硬禁止项）；当 suggested_reply 为 null 时 directions 为 []。\n证据=";
+
+#[derive(Default, Deserialize)]
+struct RawTabDirection {
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    tone: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TabReply {
     suggested_reply: Option<String>,
+    #[serde(default)]
+    directions: Vec<RawTabDirection>,
 }
 
 struct TabInflightGuard<'a> {
@@ -42,10 +57,10 @@ impl Drop for TabInflightGuard<'_> {
     }
 }
 
-pub(crate) fn tab_schema() -> Value {
+pub fn tab_schema() -> Value {
     json!({
         "type": "object",
-        "required": ["suggested_reply"],
+        "required": ["suggested_reply", "directions"],
         "additionalProperties": false,
         "properties": {
             "suggested_reply": {
@@ -53,9 +68,85 @@ pub(crate) fn tab_schema() -> Value {
                     { "type": "string" },
                     { "type": "null" }
                 ]
+            },
+            "directions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["tag", "tone", "label", "prompt"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "tag": { "type": "string" },
+                        "tone": { "type": "string", "enum": ["green", "amber", "blue"] },
+                        "label": { "type": "string" },
+                        "prompt": { "type": "string" }
+                    }
+                }
             }
         }
     })
+}
+
+pub(crate) fn contains_redaction_placeholder(s: &str) -> bool {
+    !crate::redact::find_placeholders(s).is_empty()
+}
+
+pub(crate) fn sanitize_tab_directions_for_store(
+    db: &mut Store,
+    scope: &ScopeKey,
+    raw: Vec<store::v3::TabDirection>,
+) -> Result<Vec<store::v3::TabDirection>> {
+    let mut cleaned_dirs = Vec::with_capacity(raw.len());
+    for dir in raw {
+        if dir.label.trim().is_empty() || dir.prompt.trim().is_empty() {
+            continue;
+        }
+        if store::v3::is_forgotten_in_project_with_store(db, scope, &dir.tag)?
+            || store::v3::is_forgotten_in_project_with_store(db, scope, &dir.label)?
+            || store::v3::is_forgotten_in_project_with_store(db, scope, &dir.prompt)?
+        {
+            continue;
+        }
+        let cleaned_fields = {
+            let vault = db.session(scope)?;
+            let tag = match vault.clean(&dir.tag) {
+                Ok(c) => c,
+                Err(Error::Blocked) => continue,
+                Err(e) => return Err(e),
+            };
+            let label = match vault.clean(&dir.label) {
+                Ok(c) => c,
+                Err(Error::Blocked) => continue,
+                Err(e) => return Err(e),
+            };
+            let prompt = match vault.clean(&dir.prompt) {
+                Ok(c) => c,
+                Err(Error::Blocked) => continue,
+                Err(e) => return Err(e),
+            };
+            (tag, label, prompt)
+        };
+        let (tag, label, prompt) = cleaned_fields;
+        if store::v3::is_forgotten_in_project_with_store(db, scope, &tag)?
+            || store::v3::is_forgotten_in_project_with_store(db, scope, &label)?
+            || store::v3::is_forgotten_in_project_with_store(db, scope, &prompt)?
+        {
+            continue;
+        }
+        if contains_redaction_placeholder(&tag)
+            || contains_redaction_placeholder(&label)
+            || contains_redaction_placeholder(&prompt)
+        {
+            continue;
+        }
+        cleaned_dirs.push(store::v3::TabDirection {
+            tag,
+            tone: dir.tone,
+            label,
+            prompt,
+        });
+    }
+    Ok(store::v3::normalize_tab_directions(cleaned_dirs))
 }
 
 fn has_blocked_messages(db: &Store, scope: &ScopeKey) -> Result<bool> {
@@ -302,36 +393,43 @@ impl Service {
             return Ok(json!({"tabSuggestion": Value::Null, "skipped": sync_state}));
         }
 
-        if let Some((cached_seq, raw_cached)) = store::v3::read_tab_suggestion(&db.db, scope)?
+        if let Some((cached_seq, raw_cached, raw_cached_dirs)) =
+            store::v3::read_tab_suggestion_full(&db.db, scope)?
             && cached_seq == sequence
             && !store::v3::is_forgotten_in_project_with_store(db, scope, &raw_cached)?
         {
             if self.tab_policy_epoch.load(Ordering::SeqCst) != start_policy_epoch {
                 return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
             }
-            let vault = db.session(scope)?;
-            match vault.clean(&raw_cached) {
-                Ok(cleaned) if !cleaned.trim().is_empty() => {
-                    let display = vault.restore_for_ui(&cleaned);
-                    drop(state);
-                    if local {
-                        self.queue_connect_mirror_with_cfg(
-                            scope,
-                            &cfg,
-                            mirror_root.as_deref(),
-                            mirror_state.as_deref(),
-                        );
-                    }
-                    return Ok(json!({
-                        "cached": true,
-                        "tabSuggestion": {
-                            "sequence": cached_seq,
-                            "text": display,
-                        }
-                    }));
+            let cleaned_main = {
+                let vault = db.session(scope)?;
+                match vault.clean(&raw_cached) {
+                    Ok(cleaned) if !cleaned.trim().is_empty() => Some(cleaned),
+                    Ok(_) | Err(Error::Blocked) => None,
+                    Err(e) => return Err(e),
                 }
-                Ok(_) | Err(Error::Blocked) => {}
-                Err(e) => return Err(e),
+            };
+            if let Some(cleaned) = cleaned_main
+                && !store::v3::is_forgotten_in_project_with_store(db, scope, &cleaned)?
+            {
+                let cleaned_dirs = sanitize_tab_directions_for_store(db, scope, raw_cached_dirs)?;
+                drop(state);
+                if local {
+                    self.queue_connect_mirror_with_cfg(
+                        scope,
+                        &cfg,
+                        mirror_root.as_deref(),
+                        mirror_state.as_deref(),
+                    );
+                }
+                return Ok(json!({
+                    "cached": true,
+                    "tabSuggestion": {
+                        "sequence": cached_seq,
+                        "text": cleaned,
+                        "directions": cleaned_dirs,
+                    }
+                }));
             }
         }
 
@@ -389,6 +487,16 @@ impl Service {
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= MAX_TAB_REPLY_BYTES)
             .map(str::to_owned);
+        let raw_directions: Vec<store::v3::TabDirection> = parsed
+            .directions
+            .into_iter()
+            .map(|d| store::v3::TabDirection {
+                tag: d.tag.unwrap_or_default(),
+                tone: d.tone.unwrap_or_default(),
+                label: d.label.unwrap_or_default(),
+                prompt: d.prompt.unwrap_or_default(),
+            })
+            .collect();
 
         // Stage 3: re-verify invariants (config -> drop -> queue.state) and persist atomically.
         let muted = lock(&self.config)?.muted_threads.contains(&scope.thread_id);
@@ -436,22 +544,34 @@ impl Service {
         {
             return Ok(json!({"tabSuggestion": Value::Null}));
         }
+        let cleaned_dirs = sanitize_tab_directions_for_store(db, scope, raw_directions)?;
         // Re-check policy epoch / cancel token after the SQLite write lock is held so a
         // mute or Block rule landing during the BEGIN IMMEDIATE wait cannot persist.
         let still_valid = || {
             self.tab_policy_epoch.load(Ordering::SeqCst) == start_policy_epoch
                 && !tab_token.load(Ordering::Acquire)
         };
-        if !db.upsert_tab_suggestion_checked(
-            scope,
-            start_generation,
-            sequence,
-            &cleaned,
-            still_valid,
-        )? {
+        let persisted = if cleaned_dirs.is_empty() {
+            db.upsert_tab_suggestion_checked(
+                scope,
+                start_generation,
+                sequence,
+                &cleaned,
+                still_valid,
+            )?
+        } else {
+            db.upsert_tab_suggestion_with_directions_checked(
+                scope,
+                start_generation,
+                sequence,
+                &cleaned,
+                &cleaned_dirs,
+                still_valid,
+            )?
+        };
+        if !persisted {
             return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
         }
-        let display = db.session(scope)?.restore_for_ui(&cleaned);
         drop(state);
         if local {
             self.queue_connect_mirror_with_cfg(
@@ -465,7 +585,8 @@ impl Service {
             "cached": false,
             "tabSuggestion": {
                 "sequence": sequence,
-                "text": display,
+                "text": cleaned,
+                "directions": cleaned_dirs,
             }
         }))
     }

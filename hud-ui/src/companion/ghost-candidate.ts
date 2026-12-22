@@ -1,5 +1,7 @@
-// Candidate store for inline ghost-text prompt suggestions.
+// Candidate store for inline ghost-text prompt suggestions and the 3-direction radial fan strip.
 // Tracks auto (sequence-scoped) vs manual (exchange-scoped) validity and suspend state.
+
+import type { CompanionThreadState } from "./types";
 
 export type SuggestionSource = "auto" | "manual";
 
@@ -93,4 +95,232 @@ export function createGhostCandidateStore(): GhostCandidateStore {
       return isCandidateCurrentFor(candidate, q);
     },
   };
+}
+
+// ---- Borderless 3-direction radial fan strip (coexists with inline Tab ghost) ----
+
+export type TabDirectionTone = "green" | "amber" | "blue";
+export interface TabDirection { readonly tag: string; readonly tone: TabDirectionTone; readonly label: string; readonly prompt: string; }
+export interface FanDirectionsBatch { readonly key: string; readonly items: readonly TabDirection[]; }
+
+const DEFAULT_FAN_TAGS: readonly [string, string, string] = ["推进", "优化", "探讨"];
+const RISK_FAN_TAGS: readonly [string, string, string] = ["推荐", "方案 B", "方案 C"];
+const DEFAULT_FAN_TONES: readonly [TabDirectionTone, TabDirectionTone, TabDirectionTone] = ["green", "amber", "blue"];
+const MAX_DISMISSED_FAN_KEYS = 64;
+const REDACTED_PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]*_[0-9a-f]{8,}\}\}/i;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> { return Boolean(v) && typeof v === "object" && !Array.isArray(v); }
+function isFanTone(v: unknown): v is TabDirectionTone { return v === "green" || v === "amber" || v === "blue"; }
+function defaultEscHtml(v: unknown): string {
+  return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function parseFanIdx(raw: string | null | undefined): number | null {
+  return raw === "0" ? 0 : raw === "1" ? 1 : raw === "2" ? 2 : null;
+}
+
+export function narrowTabDirections(raw: unknown): readonly TabDirection[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>(), out: TabDirection[] = [];
+  for (const entry of raw) {
+    if (out.length >= 3 || !isPlainObject(entry)) continue;
+    const label = typeof entry["label"] === "string" ? entry["label"].trim() : "";
+    const prompt = typeof entry["prompt"] === "string" ? entry["prompt"].trim() : "";
+    if (!label || !prompt || seen.has(prompt)) continue;
+    const tag = (typeof entry["tag"] === "string" ? entry["tag"].trim() : "") || DEFAULT_FAN_TAGS[out.length]!;
+    if (REDACTED_PLACEHOLDER_RE.test(tag) || REDACTED_PLACEHOLDER_RE.test(label) || REDACTED_PLACEHOLDER_RE.test(prompt)) continue;
+    seen.add(prompt);
+    const tone: TabDirectionTone = isFanTone(entry["tone"]) ? entry["tone"] : DEFAULT_FAN_TONES[out.length]!;
+    out.push({ tag, tone, label, prompt });
+  }
+  return out;
+}
+
+export function deriveFanDirections(state: { readonly threadState?: CompanionThreadState | null }): FanDirectionsBatch | null {
+  const ts = state.threadState;
+  if (!ts) return null;
+  const alert = ts.riskAlert;
+  if (alert && Array.isArray(alert.options) && alert.options.length >= 2) {
+    const rawRisk: Array<{ tag: string; tone: TabDirectionTone; label: string; prompt: string }> = [];
+    for (const opt of alert.options) {
+      if (rawRisk.length >= 3) break;
+      const label = typeof opt?.label === "string" ? opt.label.trim() : "";
+      if (!label) continue;
+      const summary = typeof opt?.summary === "string" ? opt.summary.trim() : "";
+      const idx = rawRisk.length;
+      rawRisk.push({ tag: RISK_FAN_TAGS[idx] ?? "方案", tone: DEFAULT_FAN_TONES[idx] ?? "blue", label, prompt: summary ? `${label}：${summary}` : label });
+    }
+    const items = narrowTabDirections(rawRisk);
+    if (items.length >= 2) return { key: `risk:${alert.sequence}:${alert.fingerprint}`, items };
+  }
+  const tab = ts.tabSuggestion, sync = ts.sync;
+  if (tab && sync && sync.sequence === tab.sequence && sync.state !== "running" && sync.state !== "waiting_user") {
+    const items = narrowTabDirections(tab.directions);
+    if (items.length >= 1) return { key: `tab:${tab.sequence}`, items };
+  }
+  return null;
+}
+
+export interface FanSuggestionsDeps {
+  readonly host: HTMLElement; readonly mascotHost: HTMLElement; readonly esc?: (value: unknown) => string;
+  readonly getThreadState: () => CompanionThreadState | null; readonly isBubbleVisible: () => boolean;
+  readonly isTaskRunning: () => boolean; readonly isAutopilotEffective: () => boolean; readonly isComposerEmpty: () => boolean;
+  readonly getRightAvail: () => number; readonly getViewportWidth?: () => number;
+  readonly onPick: (item: TabDirection) => boolean | Promise<boolean>; readonly setFanAim: (idx: number | null) => void;
+  readonly onFilled?: () => void; readonly onSuspendGhost?: () => void;
+}
+export interface FanSuggestionsController { sync(): void; reset(): void; isVisible(): boolean; currentItems(): readonly TabDirection[]; dispose(): void; }
+
+function setHostHidden(el: HTMLElement, hidden: boolean): void {
+  el.hidden = hidden; if (hidden) el.setAttribute?.("hidden", ""); else el.removeAttribute?.("hidden");
+}
+function setDataAttr(el: HTMLElement | null, attr: string, dsKey: string, value: string | null): void {
+  if (!el) return;
+  if (value === null) { if (el.dataset) delete el.dataset[dsKey]; el.removeAttribute?.(attr); }
+  else { if (el.dataset) el.dataset[dsKey] = value; el.setAttribute?.(attr, value); }
+}
+
+export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSuggestionsController {
+  const { host, mascotHost } = deps, escFn = deps.esc ?? defaultEscHtml;
+  const doc = host.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+  let disposed = false, visible = false, picking = false, pickToken = 0, currentKey: string | null = null, items: readonly TabDirection[] = [];
+  let filledKey: string | null = null, sawNonEmptyAfterFill = false, lastRenderSig = "", stackEl: HTMLElement | null = null;
+  const dismissedKeys = new Set<string>();
+  setHostHidden(host, true);
+
+  const setHover = (idx: number | null): void => {
+    const val = idx === 0 || idx === 1 || idx === 2 ? String(idx) : null;
+    setDataAttr(stackEl, "data-hover-idx", "hoverIdx", val); setDataAttr(host, "data-hover-idx", "hoverIdx", val);
+    deps.setFanAim(val === null ? null : idx);
+  };
+  const hide = (): void => { setHover(null); visible = false; setHostHidden(host, true); };
+  const recordDismiss = (key: string): void => {
+    dismissedKeys.delete(key); dismissedKeys.add(key);
+    while (dismissedKeys.size > MAX_DISMISSED_FAN_KEYS) {
+      const oldest = dismissedKeys.values().next().value; if (oldest === undefined) break; dismissedKeys.delete(oldest);
+    }
+  };
+  const pickItem = (idx: number): void => {
+    if (disposed || picking) return;
+    const item = items[idx], keyAtClick = currentKey;
+    if (!item || !keyAtClick) return;
+    picking = true; const token = ++pickToken;
+    let res: boolean | Promise<boolean>;
+    try { res = deps.onPick(item); } catch { picking = false; sync(); return; }
+    void Promise.resolve(res).then(
+      (filled) => {
+        if (token === pickToken) picking = false;
+        if (disposed || token !== pickToken) return;
+        if (filled === true && currentKey === keyAtClick) {
+          filledKey = keyAtClick; sawNonEmptyAfterFill = false;
+          hide(); deps.onSuspendGhost?.(); deps.onFilled?.();
+        } else { sync(); }
+      },
+      () => { if (token === pickToken) picking = false; if (!disposed && token === pickToken) sync(); },
+    );
+  };
+  const dismissCurrent = (): void => { if (disposed || !currentKey) return; recordDismiss(currentKey); hide(); };
+
+  const render = (nextItems: readonly TabDirection[]): void => {
+    if (!doc || typeof doc.createElement !== "function") return;
+    const svgH = Math.max(40, nextItems.length * 40), originY = Math.round(svgH * 0.62);
+    const svg = typeof doc.createElementNS === "function" ? doc.createElementNS("http://www.w3.org/2000/svg", "svg") : doc.createElement("svg");
+    svg.setAttribute("class", "t3-comp-fan-rays"); svg.setAttribute("viewBox", `0 0 28 ${svgH}`);
+    svg.setAttribute("width", "28"); svg.setAttribute("height", String(svgH));
+    svg.setAttribute("aria-hidden", "true"); svg.setAttribute("focusable", "false");
+    svg.innerHTML = nextItems.map((it, i) => {
+      const targetY = nextItems.length === 1 ? Math.round(svgH / 2) : 16 + Math.round((i * (svgH - 34)) / (nextItems.length - 1));
+      return `<path class="t3-comp-fan-ray is-tone-${it.tone}" data-ray-idx="${i}" d="M0 ${originY} Q 14 ${Math.round((originY + targetY) / 2)} 28 ${targetY}" stroke-dasharray="3 3" fill="none"/>`;
+    }).join("");
+    const stack = doc.createElement("div");
+    stack.className = "t3-comp-fan-stack"; stack.setAttribute("role", "group"); stack.setAttribute("aria-label", "下一步方向建议");
+    const dismissBtn = doc.createElement("button");
+    dismissBtn.className = "t3-comp-fan-dismiss"; dismissBtn.type = "button";
+    dismissBtn.setAttribute("data-fan-action", "dismiss"); dismissBtn.setAttribute("aria-label", "暂时收起方向建议");
+    dismissBtn.textContent = "×"; stack.appendChild(dismissBtn);
+    nextItems.forEach((item, i) => {
+      const btn = doc.createElement("button");
+      btn.className = `t3-comp-fan-item is-tone-${item.tone}`; btn.type = "button";
+      btn.setAttribute("data-fan-idx", String(i)); btn.setAttribute("data-fan-action", "fill"); btn.setAttribute("title", item.prompt);
+      const dot = doc.createElement("span"); dot.className = "t3-comp-fan-dot"; dot.setAttribute("aria-hidden", "true");
+      const tag = doc.createElement("span"); tag.className = "t3-comp-fan-tag"; tag.innerHTML = escFn(item.tag);
+      const label = doc.createElement("span"); label.className = "t3-comp-fan-label"; label.innerHTML = escFn(item.label);
+      const hint = doc.createElement("span"); hint.className = "t3-comp-fan-hint"; hint.setAttribute("aria-hidden", "true"); hint.textContent = "↵ 回填";
+      btn.appendChild(dot); btn.appendChild(tag); btn.appendChild(label); btn.appendChild(hint); stack.appendChild(btn);
+    });
+    host.innerHTML = ""; host.appendChild(svg); host.appendChild(stack); stackEl = stack;
+  };
+
+  const findFanItem = (target: unknown): HTMLElement | null => {
+    const el = target as Element | null;
+    return el && typeof el.closest === "function" ? (el.closest("[data-fan-idx]") as HTMLElement | null) : null;
+  };
+  const onPointerOver = (ev: Event): void => {
+    if (disposed || !visible) return;
+    const idx = parseFanIdx(findFanItem(ev.target)?.getAttribute?.("data-fan-idx"));
+    if (idx !== null) setHover(idx);
+  };
+  const onPointerLeave = (): void => { if (!disposed) setHover(null); };
+  const onFocusIn = (ev: Event): void => { onPointerOver(ev); };
+  const onFocusOut = (ev: Event): void => {
+    if (disposed) return;
+    const next = (ev as FocusEvent).relatedTarget as Node | null;
+    if (next && typeof host.contains === "function" && host.contains(next)) return;
+    setHover(null);
+  };
+  const onClick = (ev: Event): void => {
+    if (disposed) return;
+    const el = ev.target as Element | null;
+    const actionEl = el && typeof el.closest === "function" ? (el.closest("[data-fan-action]") as HTMLElement | null) : null;
+    if (!actionEl) return;
+    const action = actionEl.getAttribute?.("data-fan-action");
+    if (action === "dismiss") { ev.preventDefault?.(); ev.stopPropagation?.(); dismissCurrent(); return; }
+    if (action === "fill") {
+      const idx = parseFanIdx(actionEl.getAttribute?.("data-fan-idx"));
+      if (idx !== null) { ev.preventDefault?.(); ev.stopPropagation?.(); pickItem(idx); }
+    }
+  };
+  const onKeyDown = (ev: Event): void => {
+    if (disposed || !visible) return;
+    const ke = ev as KeyboardEvent; if (ke.isComposing) return;
+    if (ke.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); dismissCurrent(); return; }
+    if (ke.key !== "Enter" && ke.key !== " ") return;
+    const idx = parseFanIdx(findFanItem(ev.target)?.getAttribute?.("data-fan-idx"));
+    if (idx !== null) { ev.preventDefault?.(); ev.stopPropagation?.(); pickItem(idx); }
+  };
+
+  // All event listeners live strictly on .t3-comp-fan-host — zero window/document/editorEl listeners.
+  host.addEventListener("pointerover", onPointerOver); host.addEventListener("pointerleave", onPointerLeave);
+  host.addEventListener("focusin", onFocusIn); host.addEventListener("focusout", onFocusOut);
+  host.addEventListener("click", onClick); host.addEventListener("keydown", onKeyDown);
+
+  const sync = (): void => {
+    if (disposed) return;
+    const ts = deps.getThreadState(), derived = deriveFanDirections({ threadState: ts }), composerEmpty = deps.isComposerEmpty();
+    if (filledKey !== null && derived && filledKey !== derived.key) { filledKey = null; sawNonEmptyAfterFill = false; }
+    if (filledKey !== null && derived && filledKey === derived.key) {
+      if (!composerEmpty) sawNonEmptyAfterFill = true;
+      else if (sawNonEmptyAfterFill) { filledKey = null; sawNonEmptyAfterFill = false; }
+    }
+    const vw = deps.getViewportWidth ? deps.getViewportWidth() : 0, rightAvail = deps.getRightAvail();
+    if (!derived || deps.isBubbleVisible() || mascotHost.hidden === true || (vw > 0 && rightAvail < 220) || !ts || ts.muted === true || deps.isTaskRunning() || ts.sync?.state === "running" || deps.isAutopilotEffective() || !composerEmpty || dismissedKeys.has(derived.key) || filledKey === derived.key) {
+      if (!derived) { currentKey = null; items = []; }
+      hide(); return;
+    }
+    currentKey = derived.key; items = derived.items;
+    const sig = `${derived.key}|${JSON.stringify(derived.items)}`;
+    if (sig !== lastRenderSig) { render(derived.items); lastRenderSig = sig; }
+    visible = true; setHostHidden(host, false);
+  };
+  const reset = (): void => {
+    pickToken += 1; picking = false; dismissedKeys.clear(); filledKey = null; sawNonEmptyAfterFill = false;
+    currentKey = null; items = []; lastRenderSig = ""; stackEl = null; hide();
+  };
+  const dispose = (): void => {
+    if (disposed) return; disposed = true; pickToken += 1; picking = false; hide();
+    host.removeEventListener("pointerover", onPointerOver); host.removeEventListener("pointerleave", onPointerLeave);
+    host.removeEventListener("focusin", onFocusIn); host.removeEventListener("focusout", onFocusOut);
+    host.removeEventListener("click", onClick); host.removeEventListener("keydown", onKeyDown);
+    stackEl = null; lastRenderSig = ""; currentKey = null; items = []; host.innerHTML = "";
+  };
+  return { sync, reset, isVisible: (): boolean => visible, currentItems: (): readonly TabDirection[] => items, dispose };
 }

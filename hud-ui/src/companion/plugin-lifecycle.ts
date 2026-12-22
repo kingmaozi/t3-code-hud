@@ -8,6 +8,7 @@ import { createBubbleFlow, type BubbleFlow } from "./bubble-flow";
 import { createL2Permit } from "./l2-permit";
 import { createAutopilotController, type AutopilotController } from "./autopilot";
 import { createGhostSuggestController, type GhostSuggestController } from "./ghost-suggest";
+import { createFanSuggestionsController, type FanSuggestionsController } from "./ghost-candidate";
 import { createBubbleController, type BubbleController } from "./bubble";
 import { createMascotAnchor, type MascotAnchorController } from "./mascot-anchor";
 import { renderCompanionDrawer, type CompanionDrawerViewState } from "./drawer-panel";
@@ -221,46 +222,32 @@ export interface MountCompanionRuntimeDeps {
   readonly renderAll: () => void; readonly syncMascot: () => void; readonly isAutopilotEffective: () => boolean;
   readonly setAutopilot: (on: boolean, reason?: string) => Promise<boolean>; readonly scopeKeyForAutopilot: () => string | null;
   readonly autopilotStillActive: () => boolean; readonly toast: (msg: string) => void; readonly copyText: (t: string) => Promise<void>;
-  readonly openDrawer: () => void; readonly openSettings: () => void;
+  readonly openDrawer: () => void; readonly openSettings: () => void; readonly isTaskRunning?: () => boolean;
 }
-
 export interface CompanionRuntimeHandles {
-  readonly anchor: MascotAnchorController | null;
-  readonly bubble: BubbleController | null;
-  readonly autopilot: AutopilotController | null;
-  readonly ghostCtrl: GhostSuggestController | null;
-  readonly flow: BubbleFlow | null;
+  readonly anchor: MascotAnchorController | null; readonly bubble: BubbleController | null;
+  readonly autopilot: AutopilotController | null; readonly ghostCtrl: GhostSuggestController | null;
+  readonly fanCtrl: FanSuggestionsController | null; readonly flow: BubbleFlow | null;
 }
-
 export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): CompanionRuntimeHandles {
-  const { doc, tr, esc, ctx, isDisposed, client } = deps;
-  const state = client.state;
-  let anchor: MascotAnchorController | null = null;
-  let bubble: BubbleController | null = null;
-  let autopilot: AutopilotController | null = null;
-  let ghostCtrl: GhostSuggestController | null = null;
-  let flow: BubbleFlow | null = null;
-
+  const { doc, tr, esc, ctx, isDisposed, client } = deps, state = client.state;
+  let anchor: MascotAnchorController | null = null, bubble: BubbleController | null = null, autopilot: AutopilotController | null = null, ghostCtrl: GhostSuggestController | null = null, fanCtrl: FanSuggestionsController | null = null, flow: BubbleFlow | null = null;
+  const syncFan = (): void => { fanCtrl?.sync(); };
   try {
     if (doc && doc.body && typeof doc.createElement === "function") {
-      anchor = createMascotAnchor({ document: doc, onClick: () => deps.onToggleMenu(), initialSkin: "muse-3d", livelyMotion: true });
-      bubble = createBubbleController({
+      anchor = createMascotAnchor({ document: doc, onClick: () => deps.onToggleMenu(), initialSkin: "muse-3d", livelyMotion: true, onLayoutChange: syncFan });
+      const rawBubble = createBubbleController({
         host: anchor.bubbleHost, tr, esc,
         onPrimary: () => { void flow?.handlePrimary(); },
         onDismiss: () => {
           flow?.clearDiscussion();
-          if (autopilot?.isPending()) {
-            autopilot.cancel(tr("已关闭提示，自动托管倒计时已取消。", "Dismissed — autopilot countdown cancelled."));
-            flow?.syncMicroPill();
-          }
+          if (autopilot?.isPending()) { autopilot.cancel(tr("已关闭提示，自动托管倒计时已取消。", "Dismissed — autopilot countdown cancelled.")); flow?.syncMicroPill(); }
+          syncFan();
         },
         onToggleSkin: () => {
           void (async (): Promise<void> => {
-            const atEpoch = client.epoch();
-            const next = state.settings?.skin === "claude-pixel" ? "muse-3d" : "claude-pixel";
-            await client.saveSettings({ skin: next });
-            if (atEpoch !== client.epoch() || isDisposed()) return;
-            flow?.repaint();
+            const atEpoch = client.epoch(), next = state.settings?.skin === "claude-pixel" ? "muse-3d" : "claude-pixel";
+            await client.saveSettings({ skin: next }); if (atEpoch !== client.epoch() || isDisposed()) return; flow?.repaint();
           })();
         },
         onOpenEvidence: (refId) => { void deps.loadEvidence(refId); },
@@ -275,6 +262,7 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
         onBubbleChange: (target) => { flow?.handleQuickChange(target); },
         onBubbleSubmitInput: (target) => { flow?.submitBubbleInput(target); },
       });
+      bubble = { ...rawBubble, show: (vm) => { rawBubble.show(vm); syncFan(); }, showUnified: (vm) => { rawBubble.showUnified(vm); syncFan(); }, showMenu: (m) => { rawBubble.showMenu(m); syncFan(); }, hide: () => { rawBubble.hide(); syncFan(); }, dispose: () => { fanCtrl?.dispose(); rawBubble.dispose(); } };
       autopilot = createAutopilotController({
         document: doc, isDisposed, epoch: client.epoch,
         scopeKey: deps.scopeKeyForAutopilot,
@@ -287,21 +275,30 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
         }),
         later: (fn, delay) => ctx.later(fn, delay), cancelTimer: (tid) => ctx.cancelTimer(tid),
         onStateChange: () => { flow?.repaint(); },
-        onSent: ({ round, maxRounds }) => {
-          deps.toast(tr(`已自动发送给主 AI（第 ${round}/${maxRounds} 轮）`, `Auto-sent to main AI (round ${round}/${maxRounds})`));
-          flow?.repaint();
-        },
+        onSent: ({ round, maxRounds }) => { deps.toast(tr(`已自动发送给主 AI（第 ${round}/${maxRounds} 轮）`, `Auto-sent to main AI (round ${round}/${maxRounds})`)); flow?.repaint(); },
       });
-      ghostCtrl = createGhostSuggestController({
+      const rawGhost = createGhostSuggestController({
         document: doc,
         onAutoDismiss: (info: { readonly scopeSignature: string; readonly sequence: number }) => {
           const tsNow = deps.client.state.threadState, target = deps.client.loadedScope();
           if (!target || target.sig !== info.scopeSignature || tsNow?.sync?.sequence !== info.sequence || tsNow?.tabSuggestion?.sequence !== info.sequence) return;
-          void deps.client.callRpc("companion:session:apply", { op: "dismissTabSuggestion" }, {
-            liveBase: true, target,
-            livePatch: (next) => { if (deps.client.state.threadState?.sync?.sequence !== info.sequence) throw staleError(); return next; },
-          }).catch(() => undefined);
+          void deps.client.callRpc("companion:session:apply", { op: "dismissTabSuggestion" }, { liveBase: true, target, livePatch: (next) => { if (deps.client.state.threadState?.sync?.sequence !== info.sequence) throw staleError(); return next; } }).catch(() => undefined);
         },
+      });
+      ghostCtrl = { ...rawGhost, show: (t, o) => { const r = rawGhost.show(t, o); syncFan(); return r; }, showCandidate: (c) => { const r = rawGhost.showCandidate(c); syncFan(); return r; }, showLive: (d, c, a, o) => { const r = rawGhost.showLive(d, c, a, o); syncFan(); return r; }, suspend: () => { rawGhost.suspend(); syncFan(); }, invalidate: () => { rawGhost.invalidate(); syncFan(); }, dismiss: () => { rawGhost.dismiss(); syncFan(); }, clear: () => { rawGhost.clear(); syncFan(); }, reset: () => { rawGhost.reset(); syncFan(); } };
+      const aRef = anchor, bRef = bubble, gRef = ghostCtrl;
+      fanCtrl = createFanSuggestionsController({
+        host: aRef.fanHost, mascotHost: aRef.host, esc, getThreadState: () => state.threadState, isBubbleVisible: () => bRef.isVisible(),
+        isTaskRunning: deps.isTaskRunning ?? (() => false), isAutopilotEffective: deps.isAutopilotEffective, isComposerEmpty: () => gRef.isComposerEmpty(),
+        getRightAvail: () => aRef.getRightAvail(), getViewportWidth: () => doc.defaultView?.innerWidth || (typeof window !== "undefined" ? window.innerWidth : 0) || 0,
+        onPick: (item) => new Promise<boolean>((resolve) => {
+          if (!flow) { resolve(false); return; }
+          let settled = false;
+          const finish = (ok: boolean): void => { if (!settled) { settled = true; resolve(ok); } };
+          void flow.fillDraft(item.prompt, { raw: false, quietOnFill: true, onOutcome: finish })
+            .then(() => finish(false), () => finish(false));
+        }),
+        setFanAim: (idx) => aRef.setFanAim(idx), onFilled: () => aRef.triggerPoke?.(), onSuspendGhost: () => gRef.suspend(),
       });
       flow = createBubbleFlow({
         tr, esc, client, isDisposed, bubble: () => bubble, ghost: ghostCtrl,
@@ -313,13 +310,10 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
         fail: deps.fail, loadEvidence: deps.loadEvidence, autopilot,
         isAutopilotEffective: deps.isAutopilotEffective, setAutopilot: deps.setAutopilot,
       });
-      flow.syncMicroPill();
+      flow.syncMicroPill(); syncFan();
     }
-  } catch {
-    ghostCtrl?.dispose();
-    return { anchor: null, bubble: null, autopilot: null, ghostCtrl: null, flow: null };
-  }
-  return { anchor, bubble, autopilot, ghostCtrl, flow };
+  } catch { fanCtrl?.dispose(); ghostCtrl?.dispose(); return { anchor: null, bubble: null, autopilot: null, ghostCtrl: null, fanCtrl: null, flow: null }; }
+  return { anchor, bubble, autopilot, ghostCtrl, fanCtrl, flow };
 }
 
 export interface SupervisionControlsDeps {

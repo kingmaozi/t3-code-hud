@@ -37,7 +37,7 @@ export interface BubbleFlow {
   clearDiscussion(): void; setEditDraft(value: string): void; setAskDraft(value: string): void; setRuleDraft(value: string): void; setCustomDecision(value: string): void; submitBubbleInput(target: HTMLElement): void;
   handleAction(action: string, target: HTMLElement): void; handleMenuAction(action: string): void;
   handleQuickChange(target: HTMLElement): void; handlePrimary(): Promise<void>; setEvidenceText(text: string | null): void; evidenceViewToken(): number;
-  fillDraft(draft: string, opts?: { readonly handoff?: boolean; readonly raw?: boolean; readonly title?: string; readonly primaryLabel?: string; readonly fromHistory?: boolean; readonly target?: LoadedScope }): Promise<void>;
+  fillDraft(draft: string, opts?: { readonly handoff?: boolean; readonly raw?: boolean; readonly title?: string; readonly primaryLabel?: string; readonly fromHistory?: boolean; readonly target?: LoadedScope; readonly quietOnFill?: boolean; readonly onOutcome?: (filled: boolean) => void }): Promise<void>;
   runAnalyzeUnified(mode: "verdict" | "translate_question" | "ask" | "predict_next" | "director", opts?: { readonly automatic?: boolean; readonly text?: string; readonly source?: string; readonly intent?: string; readonly scoutGithub?: boolean }): Promise<void>;
   runRewriteBubble(text: string): Promise<void>; runBriefHandoff(): Promise<void>;
   runAdvisor(opts: { readonly automatic: boolean; readonly trigger?: string; readonly question?: string }): Promise<void>;
@@ -156,19 +156,21 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     if (shouldReload) void client.loadThread();
   };
   const fillDraft: BubbleFlow["fillDraft"] = async (draft, opts) => {
-    if (isManualBusy() && !opts?.handoff) { deps.toast(tr("正在处理中，请稍后再填入。", "Busy — try filling again shortly.")); return; }
-    const loaded = client.loadedScope(); if (!loaded || !isLiveTarget(client, loaded)) { void client.loadThread(); return; }
+    if (isManualBusy() && !opts?.handoff) { opts?.onOutcome?.(false); deps.toast(tr("正在处理中，请稍后再填入。", "Busy — try filling again shortly.")); return; }
+    const loaded = client.loadedScope(); if (!loaded || !isLiveTarget(client, loaded)) { opts?.onOutcome?.(false); void client.loadThread(); return; }
     const atEpoch = client.epoch(), myOp = opSeq, alive = makeAlive(atEpoch, myOp);
-    if (!alive() || (opts?.target && !isLiveTarget(client, opts.target))) return;
-    const textToFill = opts?.handoff === true || opts?.raw === true ? draft : plainDraftText(draft); if (!textToFill) return;
-    const result = safeFillComposer(textToFill, {}); if (!alive()) return;
+    if (!alive() || (opts?.target && !isLiveTarget(client, opts.target))) { opts?.onOutcome?.(false); return; }
+    const textToFill = opts?.handoff === true || opts?.raw === true ? draft : plainDraftText(draft); if (!textToFill) { opts?.onOutcome?.(false); return; }
+    const result = safeFillComposer(textToFill, {}); if (!alive()) { opts?.onOutcome?.(false); return; }
     let statusText: string;
     if (result.filled) {
+      opts?.onOutcome?.(true);
       if (deps.ghost?.suspend) deps.ghost.suspend(); else deps.ghost?.clear();
       deps.toast(tr("已填入输入框，未自动发送，确认后回车即可（填错按 Cmd+Z 撤销）", "Filled — not sent. Enter to send, Cmd+Z to undo."));
-      if (!vm && !opts?.handoff && !opts?.title) return;
+      if (opts?.quietOnFill === true || (!vm && !opts?.handoff && !opts?.title)) return;
       statusText = tr("已填入输入框，未自动发送，确认后回车即可。填错了按 Cmd+Z 撤销。", "Filled — not sent.");
     } else {
+      opts?.onOutcome?.(false);
       let copied = false; try { await deps.copyText(textToFill); copied = true; } catch {}
       if (!alive() || !isLiveTarget(client, opts?.target ?? loaded)) return;
       statusText = `${opts?.handoff ? tr("交接单已备好。", "Handoff brief ready. ") : ""}${fillBlockLabel(result.reason ?? "editor_unavailable", tr)} ${copied ? tr("已复制到剪贴板，草稿预览如下。", "Copied — preview below.") : tr("复制也失败了，草稿预览如下。", "Copy failed — preview below.")}`;

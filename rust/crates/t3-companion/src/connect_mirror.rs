@@ -1522,6 +1522,13 @@ fn fit_thread_snapshot(snap: MutableThreadSnapshot<'_>) -> Option<(String, Vec<u
             snap.claims.remove(0);
         } else if !snap.risk_alert.is_null() {
             *snap.risk_alert = Value::Null;
+        } else if snap
+            .tab_suggestion
+            .get("directions")
+            .and_then(Value::as_array)
+            .is_some_and(|dirs| !dirs.is_empty())
+        {
+            snap.tab_suggestion["directions"] = json!([]);
         } else if !snap.tab_suggestion.is_null() {
             *snap.tab_suggestion = Value::Null;
         } else {
@@ -1612,13 +1619,41 @@ fn build_thread_payload(
     let (anchor_opt, busy) = read_anchor_and_busy(job.state_path.as_deref(), &scope.thread_id);
     let anchor_val = anchor_opt.map_or(Value::Null, Value::String);
 
-    let mut tab_suggestion = match store::v3::read_tab_suggestion(&db.db, scope).ok()? {
-        Some((seq, raw_text)) if seq > 0 && !busy && cursor_seq.is_none_or(|cs| cs == seq) => {
+    let mut tab_suggestion = match store::v3::read_tab_suggestion_full(&db.db, scope).ok()? {
+        Some((seq, raw_text, raw_dirs))
+            if seq > 0 && !busy && cursor_seq.is_none_or(|cs| cs == seq) =>
+        {
             match sanitize_clean_non_empty(db, scope, &raw_text).ok()? {
-                Some(cleaned) => json!({
-                    "sequence": seq,
-                    "text": cleaned.trim(),
-                }),
+                Some(cleaned) => {
+                    let mut clean_dirs = Vec::with_capacity(raw_dirs.len());
+                    for dir in raw_dirs {
+                        let (Ok(Some(tag)), Ok(Some(label)), Ok(Some(prompt))) = (
+                            sanitize_clean_non_empty(db, scope, &dir.tag),
+                            sanitize_clean_non_empty(db, scope, &dir.label),
+                            sanitize_clean_non_empty(db, scope, &dir.prompt),
+                        ) else {
+                            continue;
+                        };
+                        if crate::server::tab_predict::contains_redaction_placeholder(&tag)
+                            || crate::server::tab_predict::contains_redaction_placeholder(&label)
+                            || crate::server::tab_predict::contains_redaction_placeholder(&prompt)
+                        {
+                            continue;
+                        }
+                        clean_dirs.push(store::v3::TabDirection {
+                            tag,
+                            tone: dir.tone,
+                            label,
+                            prompt,
+                        });
+                    }
+                    let clean_dirs = store::v3::normalize_tab_directions(clean_dirs);
+                    json!({
+                        "sequence": seq,
+                        "text": cleaned.trim(),
+                        "directions": clean_dirs,
+                    })
+                }
                 None => Value::Null,
             }
         }
@@ -2042,6 +2077,76 @@ mod tests {
             parsed["chatTurns"].as_array().map(Vec::len),
             Some(turns.len())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fit_thread_snapshot_strips_tab_directions_before_dropping_tab_suggestion()
+    -> crate::Result<()> {
+        let huge_dir_prompt = "多方向超限裁剪校验负载".repeat(2500);
+        let mut turns = Vec::new();
+        let mut claims = Vec::new();
+        let mut alert = Value::Null;
+        let anchor = json!("anchor-hash-dirs");
+        let mut tab = json!({
+            "sequence": 9,
+            "text": "保留主推荐文本不丢失",
+            "directions": [
+                { "tag": "推进", "tone": "green", "label": "方向一", "prompt": huge_dir_prompt },
+                { "tag": "优化", "tone": "amber", "label": "方向二", "prompt": huge_dir_prompt },
+                { "tag": "探讨", "tone": "blue", "label": "方向三", "prompt": huge_dir_prompt },
+            ],
+        });
+
+        let (_, fitted) = fit_thread_snapshot(MutableThreadSnapshot {
+            project_id: "p1",
+            thread_id: "t1",
+            now_ms: 300,
+            anchor_hash: &anchor,
+            tab_suggestion: &mut tab,
+            claims: &mut claims,
+            risk_alert: &mut alert,
+            chat_turns: &mut turns,
+        })
+        .ok_or(crate::Error::Invalid)?;
+
+        assert!(fitted.len() <= MAX_THREAD_BYTES as usize);
+        assert_eq!(tab["sequence"], 9);
+        assert_eq!(tab["text"], "保留主推荐文本不丢失");
+        assert_eq!(tab["directions"], json!([]));
+        let parsed: Value = serde_json::from_slice(&fitted)?;
+        assert_eq!(
+            parsed["tabSuggestion"],
+            json!({
+                "sequence": 9,
+                "text": "保留主推荐文本不丢失",
+                "directions": [],
+            })
+        );
+
+        // If main tabSuggestion.text itself exceeds MAX_THREAD_BYTES, stripping directions is not enough
+        // so the next step drops tabSuggestion to Null cleanly without infinite-looping.
+        let mut oversized_tab = json!({
+            "sequence": 10,
+            "text": "超长主建议".repeat(12000),
+            "directions": [
+                { "tag": "推进", "tone": "green", "label": "方向一", "prompt": "常规子建议" }
+            ],
+        });
+        let (_, fitted_null) = fit_thread_snapshot(MutableThreadSnapshot {
+            project_id: "p1",
+            thread_id: "t1",
+            now_ms: 301,
+            anchor_hash: &anchor,
+            tab_suggestion: &mut oversized_tab,
+            claims: &mut claims,
+            risk_alert: &mut alert,
+            chat_turns: &mut turns,
+        })
+        .ok_or(crate::Error::Invalid)?;
+        assert!(fitted_null.len() <= MAX_THREAD_BYTES as usize);
+        let parsed_null: Value = serde_json::from_slice(&fitted_null)?;
+        assert_eq!(parsed_null["tabSuggestion"], Value::Null);
         Ok(())
     }
 

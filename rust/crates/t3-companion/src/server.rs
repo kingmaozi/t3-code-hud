@@ -25,11 +25,12 @@ mod analysis;
 mod handoff;
 pub mod prewarm;
 mod socket;
-mod tab_predict;
+pub(crate) mod tab_predict;
 pub mod wiki_worker;
 use handoff::ProjectState;
 use socket::{admit_peer, current_euid as socket_current_euid};
 pub use socket::{bind, socket_dir};
+pub use tab_predict::tab_schema;
 
 pub(crate) fn current_euid() -> libc::uid_t {
     socket_current_euid()
@@ -1275,32 +1276,55 @@ impl Service {
                     (Some(sync_seq), state_str)
                         if !matches!(state_str, Some("running" | "waiting_user")) =>
                     {
-                        match store::v3::read_tab_suggestion(&db.db, scope)? {
-                            Some((seq, raw_text))
+                        match store::v3::read_tab_suggestion_full(&db.db, scope)? {
+                            Some((seq, raw_text, raw_dirs))
                                 if seq == sync_seq
                                     && !store::v3::is_forgotten_in_project_with_store(
                                         db, scope, &raw_text,
                                     )? =>
                             {
-                                Some((seq, raw_text))
+                                Some((seq, raw_text, raw_dirs))
                             }
                             _ => None,
                         }
                     }
                     _ => None,
                 };
-                let vault = db.session(scope)?;
-                let working_state = sanitize_working_state(&session.working, vault, local)?;
-                let locked_constraints =
-                    sanitize_locked_constraints(&session.locked, vault, local)?;
+                let (working_state, locked_constraints) = {
+                    let vault = db.session(scope)?;
+                    let working_state = sanitize_working_state(&session.working, vault, local)?;
+                    let locked_constraints =
+                        sanitize_locked_constraints(&session.locked, vault, local)?;
+                    (working_state, locked_constraints)
+                };
                 let tab_suggestion = match tab_suggestion_raw {
-                    Some((seq, raw_text)) => match vault.clean(&raw_text) {
-                        Ok(cleaned) if !cleaned.trim().is_empty() => {
-                            json!({"sequence": seq, "text": cleaned})
+                    Some((seq, raw_text, raw_dirs)) => {
+                        let cleaned_opt = {
+                            let vault = db.session(scope)?;
+                            match vault.clean(&raw_text) {
+                                Ok(cleaned) if !cleaned.trim().is_empty() => Some(cleaned),
+                                Ok(_) | Err(Error::Blocked) => None,
+                                Err(e) => return Err(e),
+                            }
+                        };
+                        match cleaned_opt {
+                            Some(cleaned)
+                                if !store::v3::is_forgotten_in_project_with_store(
+                                    db, scope, &cleaned,
+                                )? =>
+                            {
+                                let clean_dirs = tab_predict::sanitize_tab_directions_for_store(
+                                    db, scope, raw_dirs,
+                                )?;
+                                json!({
+                                    "sequence": seq,
+                                    "text": cleaned,
+                                    "directions": clean_dirs,
+                                })
+                            }
+                            _ => Value::Null,
                         }
-                        Ok(_) | Err(Error::Blocked) => Value::Null,
-                        Err(e) => return Err(e),
-                    },
+                    }
                     None => Value::Null,
                 };
                 if action == "companion:thread:reportRemoteProjection" && !local {

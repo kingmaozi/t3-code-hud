@@ -220,20 +220,13 @@ export interface MascotAnchorOptions {
   readonly onClick?: () => void;
   readonly onPillClick?: () => void;
   readonly initialSkin?: MascotSkin;
-  readonly initialState?: MascotVisualState;
-  readonly livelyMotion?: boolean;
+  readonly initialState?: MascotVisualState; readonly livelyMotion?: boolean; readonly onLayoutChange?: () => void;
 }
-
 export interface MascotAnchorController {
-  readonly host: HTMLElement;
-  readonly bubbleHost: HTMLElement;
-  readonly microPill: HTMLElement;
-  setState(state: MascotVisualState): void;
-  setSkin(skin: MascotSkin): void;
-  setLively(lively: boolean): void;
-  setMicroPill(pill: MascotMicroPill | null): void;
-  refresh(): void;
-  dispose(): void;
+  readonly host: HTMLElement; readonly bubbleHost: HTMLElement; readonly microPill: HTMLElement; readonly fanHost: HTMLElement;
+  setState(state: MascotVisualState): void; setSkin(skin: MascotSkin): void; setLively(lively: boolean): void;
+  setMicroPill(pill: MascotMicroPill | null): void; setFanAim(idx: number | null): void; getRightAvail(): number; triggerPoke?(): void;
+  refresh(): void; dispose(): void;
 }
 
 export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchorController {
@@ -244,7 +237,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   let skin: MascotSkin = opts.initialSkin ?? "muse-3d";
   let state: MascotVisualState = opts.initialState ?? "idle";
   let lively = opts.livelyMotion !== false;
-  let disposed = false, sawShell = false, claudeStreak = 0, claudeLastClick = 0;
+  let disposed = false, sawShell = false, claudeStreak = 0, claudeLastClick = 0, rightAvail = 0, lastClaudeHtml = "";
   let rafId = 0, pokeRafId = 0, timer: ReturnType<typeof setTimeout> | null = null;
   let claudeStreakTimer: ReturnType<typeof setTimeout> | null = null, claudeDanceTimer: ReturnType<typeof setTimeout> | null = null, claudePokeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -273,8 +266,8 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     if (disposed) return;
     (opts.onPillClick ?? opts.onClick)?.();
   };
-  microPillEl.addEventListener("click", onPillClick);
-  host.appendChild(microPillEl);
+  microPillEl.addEventListener("click", onPillClick); host.appendChild(microPillEl);
+  const fanHost = doc.createElement("div"); fanHost.className = "t3-comp-fan-host"; fanHost.hidden = true; host.appendChild(fanHost);
 
   let prevStateClass = "";
   let hybrid: MascotHybridController | null = null;
@@ -308,9 +301,10 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     host.classList.add(prevStateClass);
     if (skin === "claude-pixel") {
       hybrid?.setSuspended(true);
-      button.innerHTML = renderClaudePixelSvg(state, lively);
+      const nextHtml = renderClaudePixelSvg(state, lively);
+      if (nextHtml !== lastClaudeHtml || !button.innerHTML?.includes("t3-comp-claude-stage")) { button.innerHTML = nextHtml; lastClaudeHtml = nextHtml; }
     } else {
-      cancelClaudePoke();
+      lastClaudeHtml = ""; cancelClaudePoke();
       ensureHybrid();
       if (hybrid) {
         if (hybrid.root.parentElement !== button) {
@@ -329,34 +323,35 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     }
   };
 
+  const fireClaudePoke = (dance: boolean): void => {
+    if (pokeRafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pokeRafId);
+    pokeRafId = 0;
+    if (claudePokeTimer) { clearTimeout(claudePokeTimer); claudePokeTimer = null; }
+    if (dance) {
+      claudeStreak = 0; if (claudeStreakTimer) { clearTimeout(claudeStreakTimer); claudeStreakTimer = null; }
+      if (claudeDanceTimer) { clearTimeout(claudeDanceTimer); claudeDanceTimer = null; }
+      host.classList.remove("t3-comp-poke", "t3-comp-claude-dance");
+    } else { host.classList.remove("t3-comp-poke"); }
+    const restart = (): void => {
+      pokeRafId = 0; if (disposed || skin !== "claude-pixel" || !lively) return;
+      if (dance) {
+        host.classList.add("t3-comp-claude-dance");
+        claudeDanceTimer = setTimeout(() => { claudeDanceTimer = null; host.classList.remove("t3-comp-claude-dance"); }, 2400);
+      } else {
+        host.classList.add("t3-comp-poke");
+        claudePokeTimer = setTimeout(() => { claudePokeTimer = null; host.classList.remove("t3-comp-poke"); }, 700);
+      }
+    };
+    if (typeof requestAnimationFrame === "function") pokeRafId = requestAnimationFrame(restart); else restart();
+  };
   const onButtonClick = (): void => {
-    if (skin === "muse-3d" && hybrid) {
-      hybrid.notePoke();
-    } else if (skin === "claude-pixel" && lively) {
-      if (pokeRafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pokeRafId);
-      pokeRafId = 0;
-      if (claudePokeTimer) { clearTimeout(claudePokeTimer); claudePokeTimer = null; }
+    if (skin === "muse-3d" && hybrid) { hybrid.notePoke(); }
+    else if (skin === "claude-pixel" && lively) {
       const now = Date.now();
       claudeStreak = now - claudeLastClick <= 1800 ? claudeStreak + 1 : 1; claudeLastClick = now;
       if (claudeStreakTimer) clearTimeout(claudeStreakTimer);
       claudeStreakTimer = setTimeout(() => { claudeStreakTimer = null; claudeStreak = 0; }, 1800);
-      const dance = claudeStreak >= 3;
-      if (dance) {
-        claudeStreak = 0; if (claudeStreakTimer) { clearTimeout(claudeStreakTimer); claudeStreakTimer = null; }
-        if (claudeDanceTimer) { clearTimeout(claudeDanceTimer); claudeDanceTimer = null; }
-        host.classList.remove("t3-comp-poke", "t3-comp-claude-dance");
-      } else { host.classList.remove("t3-comp-poke"); }
-      const restart = (): void => {
-        pokeRafId = 0; if (disposed || skin !== "claude-pixel" || !lively) return;
-        if (dance) {
-          host.classList.add("t3-comp-claude-dance");
-          claudeDanceTimer = setTimeout(() => { claudeDanceTimer = null; host.classList.remove("t3-comp-claude-dance"); }, 2400);
-        } else {
-          host.classList.add("t3-comp-poke");
-          claudePokeTimer = setTimeout(() => { claudePokeTimer = null; host.classList.remove("t3-comp-poke"); }, 700);
-        }
-      };
-      if (typeof requestAnimationFrame === "function") pokeRafId = requestAnimationFrame(restart); else restart();
+      fireClaudePoke(claudeStreak >= 3);
     }
     opts.onClick?.();
   };
@@ -365,11 +360,11 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   const position = (): void => {
     if (disposed) return;
     const shell = findMainComposerShell(doc), rect = shell ? rectOf(shell) : null;
-    if (isComposerOccludedByModal(doc)) { host.hidden = true; hybrid?.syncVisibility(); return; }
+    if (isComposerOccludedByModal(doc)) { host.hidden = true; hybrid?.syncVisibility(); opts.onLayoutChange?.(); return; }
     if (!shell || !rect) {
       const keepBubble = sawShell && (bubbleHost.childElementCount ?? bubbleHost.children?.length ?? 0) > 0;
       host.hidden = !keepBubble; button.hidden = keepBubble; microPillEl.hidden = keepBubble || !microPillEl.textContent;
-      hybrid?.syncVisibility(); return;
+      hybrid?.syncVisibility(); opts.onLayoutChange?.(); return;
     }
     sawShell = true; host.hidden = false; button.hidden = false; microPillEl.hidden = !microPillEl.textContent;
     const hostLeft = skin === "muse-3d" ? Math.max(0, rect.right - 88) : Math.max(0, rect.right - 66);
@@ -378,7 +373,8 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     const vw = view?.innerWidth || 0, vh = view?.innerHeight || 0;
     if (vw > 0) {
       const mascotRight = Math.max(rect.right, hostLeft + (skin === "muse-3d" ? 80 : 64));
-      const rightAvail = Math.floor(vw - mascotRight - 24);
+      rightAvail = Math.floor(vw - mascotRight - 24);
+      host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(180, Math.min(276, rightAvail - 44))}px`);
       if (rightAvail >= 400) {
         host.dataset["bubblePlacement"] = "right";
         host.style.setProperty?.("--t3-comp-right-w", `${Math.min(920, rightAvail)}px`);
@@ -388,8 +384,8 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
         host.style.setProperty?.("--t3-comp-above-max-h", `${Math.max(280, Math.round(hostTop - 68))}px`);
       }
       syncBubblePlacementClasses(bubbleHost.querySelector?.(".t3-comp-bubble"), host);
-    }
-    hybrid?.syncVisibility();
+    } else { rightAvail = 0; }
+    hybrid?.syncVisibility(); opts.onLayoutChange?.();
     if (skin === "muse-3d" && hybrid) {
       let editorEl: Element | null = null;
       try {
@@ -435,64 +431,33 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   position();
 
   return {
-    host,
-    bubbleHost,
-    microPill: microPillEl,
+    host, bubbleHost, microPill: microPillEl, fanHost,
     setState(next: MascotVisualState): void {
-      if (disposed || next === state) {
-        if (!disposed && next === state) renderVisual();
-        return;
-      }
-      state = next;
-      renderVisual();
+      if (disposed) return; if (next === state) { renderVisual(); return; } state = next; renderVisual();
     },
-    setSkin(next: MascotSkin): void {
+    setSkin(next: MascotSkin): void { if (disposed) return; skin = next; renderVisual(); position(); },
+    setLively(next: boolean): void { if (disposed) return; lively = next; if (!next) cancelClaudePoke(); hybrid?.setLively(next); renderVisual(); },
+    setFanAim(idx: number | null): void {
       if (disposed) return;
-      skin = next;
-      renderVisual();
-      position();
+      if (idx === 0 || idx === 1 || idx === 2) { const v = String(idx); host.dataset["fanAim"] = v; host.setAttribute?.("data-fan-aim", v); }
+      else { delete host.dataset["fanAim"]; host.removeAttribute?.("data-fan-aim"); }
     },
-    setLively(next: boolean): void {
-      if (disposed) return;
-      lively = next;
-      if (!next) cancelClaudePoke();
-      hybrid?.setLively(next);
-      renderVisual();
-    },
+    getRightAvail: (): number => rightAvail,
+    triggerPoke(): void { if (!disposed && skin === "claude-pixel" && lively) fireClaudePoke(false); },
     setMicroPill(pill: MascotMicroPill | null): void {
       if (disposed) return;
-      if (!pill || !pill.text) {
-        microPillEl.textContent = "";
-        microPillEl.hidden = true;
-        return;
-      }
-      // textContent only — pill text is never parsed as HTML.
-      microPillEl.textContent = pill.text;
-      microPillEl.className = `t3-comp-micro-pill is-${pill.tone}`;
-      microPillEl.hidden = button.hidden;
+      if (!pill || !pill.text) { microPillEl.textContent = ""; microPillEl.hidden = true; return; }
+      microPillEl.textContent = pill.text; microPillEl.className = `t3-comp-micro-pill is-${pill.tone}`; microPillEl.hidden = button.hidden;
     },
-    refresh(): void {
-      if (disposed) return;
-      renderVisual();
-      schedule();
-    },
+    refresh(): void { if (disposed) return; renderVisual(); schedule(); },
     dispose(): void {
-      if (disposed) return;
-      disposed = true;
-      cancelClaudePoke();
-      hybrid?.dispose();
-      hybrid = null;
-      button.removeEventListener("click", onButtonClick);
-      microPillEl.removeEventListener("click", onPillClick);
-      view?.removeEventListener?.("resize", onViewportChange);
-      view?.removeEventListener?.("scroll", onViewportChange, true);
-      mutation?.disconnect();
-      mutation = null;
-      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
-      rafId = 0;
-      if (timer) clearTimeout(timer);
-      timer = null;
-      host.remove();
+      if (disposed) return; disposed = true; lastClaudeHtml = ""; delete host.dataset["fanAim"]; host.removeAttribute?.("data-fan-aim");
+      cancelClaudePoke(); hybrid?.dispose(); hybrid = null;
+      button.removeEventListener("click", onButtonClick); microPillEl.removeEventListener("click", onPillClick);
+      view?.removeEventListener?.("resize", onViewportChange); view?.removeEventListener?.("scroll", onViewportChange, true);
+      mutation?.disconnect(); mutation = null;
+      if (rafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId); rafId = 0;
+      if (timer) clearTimeout(timer); timer = null; host.remove();
     },
   };
 }

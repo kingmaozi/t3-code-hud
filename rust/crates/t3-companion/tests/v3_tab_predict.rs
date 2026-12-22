@@ -334,11 +334,11 @@ fn fast_path_uses_minimal_effort_custom_schema_no_supervising_and_persists() -> 
     assert_eq!(out["cached"], false);
     assert_eq!(
         out["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
     assert!(out.get("executionDraft").is_none());
 
-    // Verify fast-track runner settings & minimal 1-field schema.
+    // Verify fast-track runner settings & minimal backward-compatible schema.
     assert_eq!(f.runner.schema_calls.load(Ordering::Acquire), 1);
     {
         let calls = f.runner.calls.lock().map_err(|_| Error::Unavailable)?;
@@ -349,11 +349,13 @@ fn fast_path_uses_minimal_effort_custom_schema_no_supervising_and_persists() -> 
         assert_eq!(call.model_id, "muse-ember-1.1");
         let schema = call.schema.as_ref().ok_or(Error::Invalid)?;
         assert_eq!(schema["additionalProperties"], false);
-        assert_eq!(schema["required"], json!(["suggested_reply"]));
+        assert_eq!(schema["required"], json!(["suggested_reply", "directions"]));
         assert_eq!(
             schema["properties"]["suggested_reply"],
             json!({"anyOf": [{"type": "string"}, {"type": "null"}]})
         );
+        assert_eq!(schema["properties"]["directions"]["type"], "array");
+        assert!(schema["properties"]["directions"].get("maxItems").is_none());
         assert!(call.prompt.contains("订单导出"));
     }
 
@@ -362,7 +364,7 @@ fn fast_path_uses_minimal_effort_custom_schema_no_supervising_and_persists() -> 
     let st_after = call_ok(&f.service, "companion:thread:state", &p);
     assert_eq!(
         st_after["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
     assert_eq!(st_after["analyzedThrough"], 0);
     assert_eq!(st_after["observations"].as_array().map(Vec::len), Some(0));
@@ -371,7 +373,7 @@ fn fast_path_uses_minimal_effort_custom_schema_no_supervising_and_persists() -> 
     let st_reopened = call_ok(&reopened, "companion:thread:state", &p);
     assert_eq!(
         st_reopened["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
 
     // Remote without projection returns COMPANION_UNAVAILABLE.
@@ -385,7 +387,7 @@ fn fast_path_uses_minimal_effort_custom_schema_no_supervising_and_persists() -> 
     assert_eq!(cached["cached"], true);
     assert_eq!(
         cached["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
     assert_eq!(f.runner.call_count()?, 1);
     Ok(())
@@ -424,7 +426,7 @@ fn concurrent_same_sequence_single_flight_returns_pending_and_invokes_model_once
     assert_eq!(first["cached"], false);
     assert_eq!(
         first["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
     assert_eq!(f.runner.call_count()?, 1);
 
@@ -433,7 +435,7 @@ fn concurrent_same_sequence_single_flight_returns_pending_and_invokes_model_once
     assert_eq!(third["cached"], true);
     assert_eq!(
         third["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
     assert_eq!(f.runner.call_count()?, 1);
     Ok(())
@@ -476,14 +478,14 @@ fn cancel_and_supervise_stop_do_not_abort_inflight_tab_predict() -> Result<()> {
     assert_eq!(res["cached"], false);
     assert_eq!(
         res["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
 
     // Returning to the thread recovers the persisted suggestion at 0ms via thread:state.
     let st = call_ok(&f.service, "companion:thread:state", &p);
     assert_eq!(
         st["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
     Ok(())
 }
@@ -690,7 +692,7 @@ fn director_null_reply_preserves_fast_tab_cache_while_waiting_user_clears_it() -
     let fast = call_ok(&f.service, "companion:tab:predict", &p);
     assert_eq!(
         fast["tabSuggestion"],
-        json!({"sequence": 1, "text": fast_suggestion})
+        json!({"sequence": 1, "text": fast_suggestion, "directions": []})
     );
 
     // Enable L1 supervision and run slow-track director returning complete + suggested_reply: null.
@@ -714,7 +716,7 @@ fn director_null_reply_preserves_fast_tab_cache_while_waiting_user_clears_it() -
     let st_after_complete = call_ok(&f.service, "companion:thread:state", &p);
     assert_eq!(
         st_after_complete["tabSuggestion"],
-        json!({"sequence": 1, "text": fast_suggestion}),
+        json!({"sequence": 1, "text": fast_suggestion, "directions": []}),
         "director complete with suggested_reply=null must NOT wipe fast tabSuggestion"
     );
 
@@ -739,7 +741,7 @@ fn director_null_reply_preserves_fast_tab_cache_while_waiting_user_clears_it() -
     let reseeded = call_ok(&f.service, "companion:tab:predict", &p);
     assert_eq!(
         reseeded["tabSuggestion"],
-        json!({"sequence": 1, "text": fast_suggestion})
+        json!({"sequence": 1, "text": fast_suggestion, "directions": []})
     );
     f.runner.set_analyze_reply(json!({
         "type": "Final",
@@ -1325,7 +1327,7 @@ fn p1_6_slow_track_clear_and_set_invalidate_inflight_fast_tab_while_keep_persist
         assert_eq!(res["tabSuggestion"], Value::Null);
         assert_eq!(
             call_ok(&f.service, "companion:thread:state", &p)["tabSuggestion"],
-            json!({"sequence": 1, "text": slow_suggestion})
+            json!({"sequence": 1, "text": slow_suggestion, "directions": []})
         );
     }
 
@@ -1379,11 +1381,11 @@ fn p1_6_slow_track_clear_and_set_invalidate_inflight_fast_tab_while_keep_persist
         assert_eq!(res["cached"], false);
         assert_eq!(
             res["tabSuggestion"],
-            json!({"sequence": 1, "text": fast_suggestion})
+            json!({"sequence": 1, "text": fast_suggestion, "directions": []})
         );
         assert_eq!(
             call_ok(&f.service, "companion:thread:state", &p)["tabSuggestion"],
-            json!({"sequence": 1, "text": fast_suggestion})
+            json!({"sequence": 1, "text": fast_suggestion, "directions": []})
         );
     }
 
@@ -1419,7 +1421,7 @@ fn p1_6_dual_connection_stale_sequence_upsert_rejected_by_sync_cursors() -> Resu
         let res_b = call_ok(&service_b, "companion:tab:predict", &p);
         assert_eq!(
             res_b["tabSuggestion"],
-            json!({"sequence": 2, "text": seq2_suggestion})
+            json!({"sequence": 2, "text": seq2_suggestion, "directions": []})
         );
 
         // Release Service A (its in-memory report.sequence is still 1, tab_token is false, generation is 0).
@@ -1434,7 +1436,7 @@ fn p1_6_dual_connection_stale_sequence_upsert_rejected_by_sync_cursors() -> Resu
 
         assert_eq!(
             call_ok(&service_b, "companion:thread:state", &p)["tabSuggestion"],
-            json!({"sequence": 2, "text": seq2_suggestion}),
+            json!({"sequence": 2, "text": seq2_suggestion, "directions": []}),
             "seq=2 suggestion must not be overwritten by stale seq=1 connection"
         );
     }
@@ -1666,7 +1668,7 @@ fn remote_connect_prewarm_predicts_without_local_sqlite_and_caches_at_zero_ms() 
     let st = call_ok(&f.service, "companion:thread:state", &scope_params);
     assert_eq!(
         st["tabSuggestion"],
-        json!({ "sequence": 1, "text": suggestion })
+        json!({ "sequence": 1, "text": suggestion, "directions": [] })
     );
 
     // Repeating run_once and reportRemoteProjection at the same sequence must not re-invoke LLM.
@@ -1678,7 +1680,7 @@ fn remote_connect_prewarm_predicts_without_local_sqlite_and_caches_at_zero_ms() 
     );
     assert_eq!(
         repeat_report["tabSuggestion"],
-        json!({ "sequence": 1, "text": suggestion })
+        json!({ "sequence": 1, "text": suggestion, "directions": [] })
     );
     prewarm::run_once(&f.service, &mut inspector, &stop)?;
     assert_eq!(f.runner.call_count()?, 1);
@@ -1718,7 +1720,10 @@ fn remote_connect_dismiss_prevents_same_seq_resurrection_and_predicts_next_seq()
     assert_eq!(f.runner.call_count()?, 1);
 
     let st1 = call_ok(&f.service, "companion:thread:state", &scope_params);
-    assert_eq!(st1["tabSuggestion"], json!({ "sequence": 1, "text": s1 }));
+    assert_eq!(
+        st1["tabSuggestion"],
+        json!({ "sequence": 1, "text": s1, "directions": [] })
+    );
 
     let mut dismiss = scope_params.clone();
     dismiss["op"] = json!("dismissTabSuggestion");
@@ -1767,7 +1772,7 @@ fn remote_connect_dismiss_prevents_same_seq_resurrection_and_predicts_next_seq()
     assert_eq!(f.runner.call_count()?, 2);
     assert_eq!(
         call_ok(&f.service, "companion:thread:state", &scope_params)["tabSuggestion"],
-        json!({ "sequence": 2, "text": s2 })
+        json!({ "sequence": 2, "text": s2, "directions": [] })
     );
     Ok(())
 }
@@ -1967,7 +1972,7 @@ fn remote_connect_prewarm_spawn_wakes_immediately_without_5s_sleep() -> Result<(
 
     assert_eq!(
         got,
-        json!({ "sequence": 1, "text": suggestion }),
+        json!({ "sequence": 1, "text": suggestion, "directions": [] }),
         "expected Condvar wake-up well under 5s interval (elapsed={wake_elapsed:?})"
     );
     assert_eq!(f.runner.call_count()?, 1);
@@ -2179,7 +2184,7 @@ fn connect_mirror_end_to_end_generation_0600_and_zero_git_pollution() -> Result<
     assert_eq!(thr["blocked"], false);
     assert_eq!(
         thr["tabSuggestion"],
-        json!({ "sequence": 1, "text": suggestion })
+        json!({ "sequence": 1, "text": suggestion, "directions": [] })
     );
     assert_eq!(
         thr["anchorMessageIdHash"],
@@ -2476,7 +2481,7 @@ fn connect_mirror_clears_immediately_on_dismiss_forget_and_block_rule() -> Resul
     let thr_initial: Value = serde_json::from_str(&thr_initial_raw)?;
     assert_eq!(
         thr_initial["tabSuggestion"],
-        json!({ "sequence": 1, "text": s1 })
+        json!({ "sequence": 1, "text": s1, "directions": [] })
     );
     assert_eq!(thr_initial["claims"].as_array().map(Vec::len), Some(2));
     assert_eq!(thr_initial["chatTurns"].as_array().map(Vec::len), Some(4));
@@ -2932,5 +2937,872 @@ fn connect_mirror_cold_restart_sweeps_historical_threads_on_forget_clear_and_blo
     assert_eq!(t1_after_block["riskAlert"], Value::Null);
 
     let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn v3_directions_test1_schema_and_legacy_or_partial_reply_compat() -> Result<()> {
+    let f = Fixture::new("v3-dir-schema-compat")?;
+    f.init_projection(
+        1,
+        &[
+            ("m1", "user", "帮我梳理结算对账接口收尾事项", 1000),
+            ("m2", "assistant", "主链路对账校验已完成。", 2000),
+        ],
+    )?;
+    let p = f.local_params();
+
+    let legacy_text = "请继续跑通结算对账的集成回归用例，确认无差异后再汇报结论。";
+    f.runner
+        .set_tab_reply(json!({ "suggested_reply": legacy_text }))?;
+
+    let out = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(out["cached"], false);
+    assert_eq!(
+        out["tabSuggestion"],
+        json!({
+            "sequence": 1,
+            "text": legacy_text,
+            "directions": [],
+        })
+    );
+
+    {
+        let calls = f.runner.calls.lock().map_err(|_| Error::Unavailable)?;
+        let call = calls.last().ok_or(Error::Invalid)?;
+        let schema = call.schema.as_ref().ok_or(Error::Invalid)?;
+        assert_eq!(schema["required"], json!(["suggested_reply", "directions"]));
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["properties"]["directions"],
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["tag", "tone", "label", "prompt"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "tag": { "type": "string" },
+                        "tone": { "type": "string", "enum": ["green", "amber", "blue"] },
+                        "label": { "type": "string" },
+                        "prompt": { "type": "string" }
+                    }
+                }
+            })
+        );
+        assert!(call.prompt.contains("directions"));
+    }
+
+    // Advance to sequence 2 and verify partial/missing direction fields do not fail deserialization.
+    f.init_projection(2, &[("m3", "assistant", "已完成第二轮基础验证。", 3000)])?;
+    let text2 = "请直接推进并发账单核验并在完成后给出四行白话验收结论。";
+    f.runner.set_tab_reply(json!({
+        "suggested_reply": text2,
+        "directions": [
+            { "label": "缺提示词应被过滤" },
+            { "label": "顺势跑完并发验收", "prompt": "请直接跑完并发账单核验的回归测试并给出验收结论。" }
+        ]
+    }))?;
+    let out2 = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(
+        out2["tabSuggestion"],
+        json!({
+            "sequence": 2,
+            "text": text2,
+            "directions": [
+                {
+                    "tag": "推进",
+                    "tone": "green",
+                    "label": "顺势跑完并发验收",
+                    "prompt": "请直接跑完并发账单核验的回归测试并给出验收结论。"
+                }
+            ]
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn v3_directions_test2_three_directions_normalized_across_fresh_cache_and_thread_state()
+-> Result<()> {
+    let f = Fixture::new("v3-dir-three-e2e")?;
+    f.init_projection(
+        1,
+        &[
+            ("m1", "user", "把退款重试幂等逻辑落地", 1000),
+            (
+                "m2",
+                "assistant",
+                "退款重试幂等逻辑已经实现并通过基础检查。",
+                2000,
+            ),
+        ],
+    )?;
+    let p = f.local_params();
+
+    let main_text = "请把退款重试的并发与超时边界全部补跑一遍回归测试，确认零重复退款后汇报结论。";
+    let overlong_tag = "推进方向标签超长一二三四五六七八";
+    let expected_tag0: String = overlong_tag.chars().take(12).collect();
+    let p1 = "请直接执行全量退款回归测试，重点核对并发回调下不会出现双倍退费并输出简要验收结果。";
+    let p2 =
+        "请顺手检查极端超时与第三方网关半途断开的重试幂等边界，确认异常分支提示清晰且状态一致。";
+    let p3 = "先不要继续扩写功能，帮我对比当前幂等键粒度与按业务流水号锁定的优缺点后再决定。";
+
+    f.runner.set_tab_reply(json!({
+        "suggested_reply": main_text,
+        "directions": [
+            {
+                "tag": format!("  {overlong_tag}  "),
+                "tone": "green",
+                "label": "  跑全量退款回归  ",
+                "prompt": format!("  {p1}  ")
+            },
+            {
+                "tag": "重复项",
+                "tone": "amber",
+                "label": "同提示词重复",
+                "prompt": p1
+            },
+            {
+                "tag": "   ",
+                "tone": "unknown-tone",
+                "label": "  补查网关超时边界  ",
+                "prompt": format!(" {p2} ")
+            },
+            {
+                "tag": "探讨",
+                "tone": "blue",
+                "label": "  先聊清幂等键粒度  ",
+                "prompt": format!(" {p3} ")
+            },
+            {
+                "tag": "多余项",
+                "tone": "green",
+                "label": "超过三条上限",
+                "prompt": "第四条不重复方向应当被截断在最多三条以内。"
+            }
+        ]
+    }))?;
+
+    let expected_dirs = json!([
+        {
+            "tag": expected_tag0,
+            "tone": "green",
+            "label": "跑全量退款回归",
+            "prompt": p1,
+        },
+        {
+            "tag": "优化",
+            "tone": "amber",
+            "label": "补查网关超时边界",
+            "prompt": p2,
+        },
+        {
+            "tag": "探讨",
+            "tone": "blue",
+            "label": "先聊清幂等键粒度",
+            "prompt": p3,
+        }
+    ]);
+    let expected_suggestion = json!({
+        "sequence": 1,
+        "text": main_text,
+        "directions": expected_dirs,
+    });
+
+    // 1) Fresh predict_tab
+    let fresh = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(fresh["cached"], false);
+    assert_eq!(fresh["tabSuggestion"], expected_suggestion);
+    assert_eq!(f.runner.call_count()?, 1);
+
+    // 2) Cached predict_tab (0 extra LLM calls)
+    let cached = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(cached["cached"], true);
+    assert_eq!(cached["tabSuggestion"], expected_suggestion);
+    assert_eq!(f.runner.call_count()?, 1);
+
+    // 3) companion:thread:state (same Service & reopened Service)
+    let st = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(st["tabSuggestion"], expected_suggestion);
+    let reopened = Service::new(&f.root, f.runner.clone())?;
+    let st_reopened = call_ok(&reopened, "companion:thread:state", &p);
+    assert_eq!(st_reopened["tabSuggestion"], expected_suggestion);
+    Ok(())
+}
+
+#[test]
+fn v3_directions_test3_sensitive_and_forgotten_directions_never_persist_or_return() -> Result<()> {
+    let f = Fixture::new("v3-dir-sec-filter")?;
+    f.init_projection(
+        1,
+        &[
+            ("m1", "user", "检查订单清结算批次任务", 1000),
+            (
+                "m2",
+                "assistant",
+                "订单清结算批次任务已完成首轮验证。",
+                2000,
+            ),
+        ],
+    )?;
+    let p = f.local_params();
+
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customRules": [Rule::Regex {
+                        pattern: "DIR_HARD_SECRET_999".into(),
+                        action: Action::Block,
+                    }]
+                }
+            }
+        }),
+    );
+    let mut forget = p.clone();
+    forget["term"] = json!("已遗忘敏感模块");
+    call_ok(&f.service, "companion:ledger:forget", &forget);
+
+    let main_text = "请继续跑完清结算批次的跨日边界回归测试并输出简洁验收结论。";
+    let safe_prompt = "请顺手核对节假日顺延批次与空批次场景，确认不会产生异常告警后汇报结果。";
+    f.runner.set_tab_reply(json!({
+        "suggested_reply": main_text,
+        "directions": [
+            {
+                "tag": "推进",
+                "tone": "green",
+                "label": "含秘钥标题 DIR_HARD_SECRET_999",
+                "prompt": "这条在短标题里命中了硬阻断秘钥，绝不能落盘或返回。"
+            },
+            {
+                "tag": "优化",
+                "tone": "amber",
+                "label": "核对节假日空批次",
+                "prompt": safe_prompt
+            },
+            {
+                "tag": "探讨",
+                "tone": "blue",
+                "label": "评估历史模块处理",
+                "prompt": "先和我确认已遗忘敏感模块的后续替代方案再决定是否动手。"
+            }
+        ]
+    }))?;
+
+    let expected_only_safe = json!({
+        "sequence": 1,
+        "text": main_text,
+        "directions": [
+            {
+                "tag": "优化",
+                "tone": "amber",
+                "label": "核对节假日空批次",
+                "prompt": safe_prompt,
+            }
+        ]
+    });
+
+    let fresh = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(fresh["cached"], false);
+    assert_eq!(fresh["tabSuggestion"], expected_only_safe);
+
+    // Inspect raw SQLite row to guarantee neither blocked secret nor forgotten term ever touched disk!
+    let sqlite_path = find_companion_sqlite(&f.root)?;
+    let conn = rusqlite::Connection::open(&sqlite_path)?;
+    let raw_evidence: String = conn.query_row(
+        "SELECT evidence_ids_json FROM companion_observations WHERE kind='tab_suggestion'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(
+        !raw_evidence.contains("DIR_HARD_SECRET_999"),
+        "blocked secret leaked into SQLite evidence_ids_json: {raw_evidence}"
+    );
+    assert!(
+        !raw_evidence.contains("已遗忘敏感模块"),
+        "forgotten term leaked into SQLite evidence_ids_json: {raw_evidence}"
+    );
+
+    let cached = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(cached["cached"], true);
+    assert_eq!(cached["tabSuggestion"], expected_only_safe);
+    let st = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(st["tabSuggestion"], expected_only_safe);
+
+    // Now forget a term inside the remaining direction after persistence -> thread:state & cached predict_tab filter it out too!
+    let mut forget2 = p.clone();
+    forget2["term"] = json!("节假日顺延批次");
+    call_ok(&f.service, "companion:ledger:forget", &forget2);
+
+    let expected_empty_dirs = json!({
+        "sequence": 1,
+        "text": main_text,
+        "directions": [],
+    });
+    assert_eq!(
+        call_ok(&f.service, "companion:thread:state", &p)["tabSuggestion"],
+        expected_empty_dirs
+    );
+    let cached_after_forget = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(cached_after_forget["cached"], true);
+    assert_eq!(cached_after_forget["tabSuggestion"], expected_empty_dirs);
+    Ok(())
+}
+
+#[test]
+fn v3_directions_test4_legacy_sqlite_row_without_directions_is_seamlessly_compatible() -> Result<()>
+{
+    let f = Fixture::new("v3-dir-legacy-sqlite")?;
+    let project = f.root.join("project");
+    init_git_repo_for_mirror(&project, &f.root)?;
+    let state_path = f.root.join("projection.sqlite");
+    let tid = "12345678-1234-4234-8234-1234567890ab";
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        tid,
+        1,
+        &[("m1", "assistant", "已完成老库兼容性前置同步。", 1000, 0)],
+    )?;
+    let mut p = f.local_params();
+    p["threadId"] = json!(tid);
+
+    // Initialize sync_cursors & companion.sqlite without invoking tab:predict.
+    call_ok(&f.service, "companion:thread:state", &p);
+
+    let scope = ScopeKey::new("local", "proj-tab", "wt-tab", tid)?;
+    let sqlite_path = find_companion_sqlite(&f.root)?;
+    let conn = rusqlite::Connection::open(&sqlite_path)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO companion_observations(\
+            scope_key,kind,fingerprint,hit_count,first_sequence,last_sequence,\
+            evidence_ids_json,shown_at_ms,suppressed_until_ms,status\
+         ) VALUES(?1,'tab_suggestion','latest',1,1,1,?2,1000,0,'internal')",
+        rusqlite::params![scope.canonical()?, r#"{"text":"旧建议"}"#],
+    )?;
+    drop(conn);
+
+    let expected = json!({
+        "sequence": 1,
+        "text": "旧建议",
+        "directions": [],
+    });
+
+    let st = call_ok(&f.service, "companion:thread:state", &p);
+    assert_eq!(st["tabSuggestion"], expected);
+
+    let cached = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(cached["cached"], true);
+    assert_eq!(cached["tabSuggestion"], expected);
+    assert_eq!(f.runner.call_count()?, 0);
+
+    f.service.wait_for_connect_mirrors();
+    let thread_file = project.join(format!(".t3-hub/companion/threads/{tid}.json"));
+    let mirrored: Value = serde_json::from_str(&fs::read_to_string(&thread_file)?)?;
+    assert_eq!(mirrored["tabSuggestion"], expected);
+    Ok(())
+}
+
+#[test]
+fn v3_directions_test5_connect_mirror_persists_sanitized_directions_without_leaking_secrets()
+-> Result<()> {
+    let f = Fixture::new("v3-dir-mirror")?;
+    let project = f.root.join("project");
+    init_git_repo_for_mirror(&project, &f.root)?;
+    let state_path = f.root.join("projection.sqlite");
+    let tid = "87654321-4321-4321-8321-abcdef123456";
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        tid,
+        1,
+        &[
+            ("m1", "user", "把跨设备镜像三方向建议接通", 1000, 0),
+            ("m2", "assistant", "跨设备镜像多方向透传已就绪。", 2000, 0),
+        ],
+    )?;
+    let mut p = f.local_params();
+    p["threadId"] = json!(tid);
+
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customWords": ["星河内参词"],
+                    "customRules": [
+                        Rule::Regex {
+                            pattern: "MIRROR_DIR_BLOCK_777".into(),
+                            action: Action::Block,
+                        },
+                        Rule::Regex {
+                            pattern: "MIRROR_DIR_MASK_333".into(),
+                            action: Action::Mask,
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+
+    let raw_main_text = "请核对星河内参词相关跨设备多方向镜像的读写与异常兜底用例并汇报结论。";
+    let dir1_prompt = "请直接推进跨设备读取三方向建议的端到端回归测试并确认零回归。";
+    let dir2_prompt = "请顺手补跑并发写入与延迟刷盘场景，确认镜像原子落盘表现稳定。";
+    f.runner.set_tab_reply(json!({
+        "suggested_reply": raw_main_text,
+        "directions": [
+            {
+                "tag": "推进",
+                "tone": "green",
+                "label": "跑跨设备端到端回归",
+                "prompt": dir1_prompt
+            },
+            {
+                "tag": "优化",
+                "tone": "amber",
+                "label": "校验掩码规则过滤",
+                "prompt": "包含 MIRROR_DIR_MASK_333 的条目产生 {{CUSTOM_...}} 占位符后必须被过滤丢弃。"
+            },
+            {
+                "tag": "探讨",
+                "tone": "blue",
+                "label": "含业务词方向 星河内参词",
+                "prompt": "命中 customWords 产生 {{BIZ_TERM_...}} 占位符的条目同样绝不进入镜像 directions。"
+            },
+            {
+                "tag": "探讨",
+                "tone": "blue",
+                "label": "阻断秘钥方向",
+                "prompt": "包含硬阻断秘钥 MIRROR_DIR_BLOCK_777 的方向绝不能写入镜像文件。"
+            },
+            {
+                "tag": "优化",
+                "tone": "amber",
+                "label": "补跑并发延迟刷盘",
+                "prompt": dir2_prompt
+            }
+        ]
+    }))?;
+
+    let pred = call_ok(&f.service, "companion:tab:predict", &p);
+    f.service.wait_for_connect_mirrors();
+
+    let thread_file = project.join(format!(".t3-hub/companion/threads/{tid}.json"));
+    let raw_mirror = fs::read_to_string(&thread_file)?;
+    for forbidden in ["MIRROR_DIR_BLOCK_777", "MIRROR_DIR_MASK_333", "星河内参词"] {
+        assert!(
+            !raw_mirror.contains(forbidden),
+            "sensitive token {forbidden} leaked into mirror file: {raw_mirror}"
+        );
+    }
+
+    let expected_safe_dirs = json!([
+        {
+            "tag": "推进",
+            "tone": "green",
+            "label": "跑跨设备端到端回归",
+            "prompt": dir1_prompt,
+        },
+        {
+            "tag": "优化",
+            "tone": "amber",
+            "label": "补跑并发延迟刷盘",
+            "prompt": dir2_prompt,
+        }
+    ]);
+
+    let parsed: Value = serde_json::from_str(&raw_mirror)?;
+    assert_eq!(parsed["tabSuggestion"]["sequence"], 1);
+    assert!(
+        parsed["tabSuggestion"]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("{{BIZ_TERM_") && !s.contains("星河内参词")),
+        "expected main tabSuggestion.text to keep BIZ_TERM placeholder without plaintext: {parsed}"
+    );
+    assert_eq!(parsed["tabSuggestion"]["directions"], expected_safe_dirs);
+    assert_eq!(pred["tabSuggestion"]["directions"], expected_safe_dirs);
+    assert!(
+        !serde_json::to_string(&parsed["tabSuggestion"]["directions"])?.contains("{{"),
+        "mirrored directions must never contain raw redaction placeholders: {parsed}"
+    );
+
+    // Dynamically adding a customWord matching one already-persisted direction scrubs that direction
+    // from connect_mirror without leaking plaintext or {{BIZ_TERM_...}} placeholder!
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customWords": ["星河内参词", "延迟刷盘"]
+                }
+            }
+        }),
+    );
+    f.service.wait_for_connect_mirrors();
+
+    let after_word_raw = fs::read_to_string(&thread_file)?;
+    assert!(!after_word_raw.contains("延迟刷盘"));
+    assert!(!after_word_raw.contains("星河内参词"));
+    let after_word: Value = serde_json::from_str(&after_word_raw)?;
+    assert_eq!(
+        after_word["tabSuggestion"]["directions"],
+        json!([
+            {
+                "tag": "推进",
+                "tone": "green",
+                "label": "跑跨设备端到端回归",
+                "prompt": dir1_prompt,
+            }
+        ])
+    );
+    assert!(
+        !serde_json::to_string(&after_word["tabSuggestion"]["directions"])?.contains("{{"),
+        "mirrored directions after dynamic customWords must not contain placeholders: {after_word}"
+    );
+
+    // Forgetting a term in the remaining safe direction scrubs it from the mirror while preserving main text.
+    let mut forget = p.clone();
+    forget["term"] = json!("跑跨设备端到端回归");
+    call_ok(&f.service, "companion:ledger:forget", &forget);
+    f.service.wait_for_connect_mirrors();
+
+    let after_forget_raw = fs::read_to_string(&thread_file)?;
+    assert!(!after_forget_raw.contains("跑跨设备端到端回归"));
+    let after_forget: Value = serde_json::from_str(&after_forget_raw)?;
+    assert_eq!(after_forget["tabSuggestion"]["directions"], json!([]));
+    assert_eq!(after_forget["tabSuggestion"]["sequence"], 1);
+    Ok(())
+}
+
+#[test]
+fn v3_directions_strict_output_schema_tree_has_no_max_items_and_full_required_keys() -> Result<()> {
+    fn check_strict_node(node: &Value, closed_objects: &mut usize) -> Result<()> {
+        match node {
+            Value::Object(obj) => {
+                assert!(
+                    !obj.contains_key("maxItems"),
+                    "strict --output-schema forbids maxItems anywhere in tree: {node}"
+                );
+                if obj.get("additionalProperties") == Some(&Value::Bool(false)) {
+                    *closed_objects += 1;
+                    let props = obj
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .ok_or(Error::Invalid)?;
+                    let req = obj
+                        .get("required")
+                        .and_then(Value::as_array)
+                        .ok_or(Error::Invalid)?;
+                    assert_eq!(
+                        req.len(),
+                        props.len(),
+                        "every additionalProperties:false object must require all properties: {node}"
+                    );
+                    let mut uniq = std::collections::HashSet::new();
+                    for r in req {
+                        let key = r.as_str().ok_or(Error::Invalid)?;
+                        assert!(uniq.insert(key), "duplicate key in required: {key}");
+                        assert!(
+                            props.contains_key(key),
+                            "required key {key} missing from properties: {node}"
+                        );
+                    }
+                    for key in props.keys() {
+                        assert!(
+                            uniq.contains(key.as_str()),
+                            "property {key} missing from required: {node}"
+                        );
+                    }
+                }
+                if obj.contains_key("enum") {
+                    assert_eq!(
+                        node["type"], "string",
+                        "every enum in tab_schema must carry type=string: {node}"
+                    );
+                }
+                for child in obj.values() {
+                    check_strict_node(child, closed_objects)?;
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    check_strict_node(child, closed_objects)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let schema = t3_companion::server::tab_schema();
+    let mut closed_objects = 0usize;
+    check_strict_node(&schema, &mut closed_objects)?;
+    assert_eq!(
+        closed_objects, 2,
+        "expected both root object and directions.items object to be validated"
+    );
+    assert_eq!(schema["required"], json!(["suggested_reply", "directions"]));
+    assert_eq!(
+        schema["properties"]["directions"]["items"]["required"],
+        json!(["tag", "tone", "label", "prompt"])
+    );
+    assert_eq!(
+        schema["properties"]["directions"]["items"]["properties"]["tone"],
+        json!({ "type": "string", "enum": ["green", "amber", "blue"] })
+    );
+
+    // Legacy mock returning only {"suggested_reply": "..."} or {"suggested_reply": null} continues to succeed.
+    let f = Fixture::new("v3-strict-schema-legacy-mock")?;
+    f.init_projection(1, &[("m1", "assistant", "主链路改造已完成。", 1000)])?;
+    let p = f.local_params();
+    let legacy_reply = "请继续补跑核心接口回归测试，确认无异常后汇报四行验收结果。";
+    f.runner
+        .set_tab_reply(json!({ "suggested_reply": legacy_reply }))?;
+    let res = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(
+        res["tabSuggestion"],
+        json!({
+            "sequence": 1,
+            "text": legacy_reply,
+            "directions": [],
+        })
+    );
+
+    f.init_projection(2, &[("m2", "assistant", "等待外部凭据。", 2000)])?;
+    f.runner
+        .set_tab_reply(json!({ "suggested_reply": Value::Null }))?;
+    let null_res = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(null_res["tabSuggestion"], Value::Null);
+    Ok(())
+}
+
+#[test]
+fn v3_directions_dynamic_custom_words_and_non_local_never_restore_or_leak_placeholders()
+-> Result<()> {
+    // Part A: Local scope persists 1 business-word direction + 2 safe directions, then dynamically
+    // adds customWords via companion:config:set -> both cached tab:predict and thread:state must
+    // keep main text redacted (never restored) and drop the placeholder-bearing direction identically!
+    let f = Fixture::new("v3-biz-term-consistency")?;
+    f.init_projection(
+        1,
+        &[
+            ("m1", "user", "检查清结算批次改造进度", 1000),
+            ("m2", "assistant", "清结算批次核心改造已完成。", 2000),
+        ],
+    )?;
+    let p = f.local_params();
+
+    let biz_word = "天枢专案代号";
+    let main_with_biz =
+        format!("请把{biz_word}关联的清结算回归用例跑通，确认账实一致后再给出验收结论。");
+    let safe_p1 = "请直接执行清结算核心回归测试套件，确认并发扣款零差错后输出简要结果。";
+    let biz_dir_p = format!("请顺手核对{biz_word}在跨日批次切分时的边界表现并确认无遗漏。");
+    let safe_p2 = "先不要继续扩写逻辑，帮我对比按批次号幂等与按流水号幂等的取舍再拍板。";
+
+    f.runner.set_tab_reply(json!({
+        "suggested_reply": main_with_biz,
+        "directions": [
+            {
+                "tag": "推进",
+                "tone": "green",
+                "label": "跑清结算核心回归",
+                "prompt": safe_p1
+            },
+            {
+                "tag": "优化",
+                "tone": "amber",
+                "label": "核对专案跨日边界",
+                "prompt": biz_dir_p
+            },
+            {
+                "tag": "探讨",
+                "tone": "blue",
+                "label": "对比两种幂等粒度",
+                "prompt": safe_p2
+            }
+        ]
+    }))?;
+
+    // Seed SQLite before customWords is configured so plaintext exists in persisted row.
+    let seeded = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(seeded["cached"], false);
+    assert_eq!(
+        seeded["tabSuggestion"]["directions"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+
+    // Dynamically add biz_word to redaction.customWords.
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customWords": [biz_word]
+                }
+            }
+        }),
+    );
+
+    let expected_two_safe_dirs = json!([
+        {
+            "tag": "推进",
+            "tone": "green",
+            "label": "跑清结算核心回归",
+            "prompt": safe_p1,
+        },
+        {
+            "tag": "探讨",
+            "tone": "blue",
+            "label": "对比两种幂等粒度",
+            "prompt": safe_p2,
+        }
+    ]);
+
+    let cached_after = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(cached_after["cached"], true);
+    assert_eq!(f.runner.call_count()?, 1);
+    let state_after = call_ok(&f.service, "companion:thread:state", &p);
+
+    // 100% parity between companion:tab:predict and companion:thread:state!
+    assert_eq!(cached_after["tabSuggestion"], state_after["tabSuggestion"]);
+
+    let cached_text = cached_after["tabSuggestion"]["text"]
+        .as_str()
+        .ok_or(Error::Invalid)?;
+    assert!(
+        !cached_text.contains(biz_word),
+        "cached tab:predict must never restore plaintext customWords: {cached_text}"
+    );
+    assert!(
+        cached_text.contains("{{BIZ_TERM_"),
+        "main tabSuggestion.text must retain BIZ_TERM placeholder contract: {cached_text}"
+    );
+    assert_eq!(
+        cached_after["tabSuggestion"]["directions"],
+        expected_two_safe_dirs
+    );
+    let serialized_dirs = serde_json::to_string(&cached_after["tabSuggestion"]["directions"])?;
+    assert!(
+        !serialized_dirs.contains(biz_word) && !serialized_dirs.contains("{{"),
+        "directions must contain neither plaintext customWords nor raw placeholders: {serialized_dirs}"
+    );
+
+    // Part B: !local remote scope fresh & cached tab:predict + thread:state + reportRemoteProjection.
+    let remote_biz = "远端玄玑商业词";
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customWords": [biz_word, remote_biz],
+                    "customRules": [
+                        Rule::Regex {
+                            pattern: "REMOTE_CUSTOM_MASK_666".into(),
+                            action: Action::Mask,
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+
+    let remote_scope = connect_remote_params("thread-remote-biz-guard");
+    let mut report_req = remote_scope.clone();
+    report_req["projection"] = json!({
+        "threadId": "thread-remote-biz-guard",
+        "sequence": 1,
+        "running": false,
+        "messages": [
+            { "messageId": "rm1", "role": "user", "createdAt": 1000, "text": "检查远端同步链路" },
+            { "messageId": "rm2", "role": "assistant", "createdAt": 2000, "streaming": false, "text": "远端同步链路检查完毕。" }
+        ]
+    });
+    call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &report_req,
+    );
+
+    let remote_main = format!("请继续验证{remote_biz}在跨设备断线重连后的同步一致性并汇报结论。");
+    let remote_safe_p = "请顺手补测弱网重连与增量序号跳跃场景，确认状态恢复完全一致。";
+    f.runner.set_tab_reply(json!({
+        "suggested_reply": remote_main,
+        "directions": [
+            {
+                "tag": "推进",
+                "tone": "green",
+                "label": format!("验证{remote_biz}重连"),
+                "prompt": "短标题含业务词产生 {{BIZ_TERM_...}} 占位符，必须被直接丢弃。"
+            },
+            {
+                "tag": "优化",
+                "tone": "amber",
+                "label": "补测弱网序号跳跃",
+                "prompt": remote_safe_p
+            },
+            {
+                "tag": "探讨",
+                "tone": "blue",
+                "label": "评估掩码字段",
+                "prompt": "提示词含 REMOTE_CUSTOM_MASK_666 产生 {{CUSTOM_...}} 占位符，同样必须丢弃。"
+            }
+        ]
+    }))?;
+
+    let remote_fresh = call_ok(&f.service, "companion:tab:predict", &remote_scope);
+    assert_eq!(remote_fresh["cached"], false);
+    let remote_cached = call_ok(&f.service, "companion:tab:predict", &remote_scope);
+    assert_eq!(remote_cached["cached"], true);
+    let remote_state = call_ok(&f.service, "companion:thread:state", &remote_scope);
+    let remote_report = call_ok(
+        &f.service,
+        "companion:thread:reportRemoteProjection",
+        &report_req,
+    );
+
+    assert_eq!(
+        remote_fresh["tabSuggestion"],
+        remote_cached["tabSuggestion"]
+    );
+    assert_eq!(remote_fresh["tabSuggestion"], remote_state["tabSuggestion"]);
+    assert_eq!(
+        remote_fresh["tabSuggestion"],
+        remote_report["tabSuggestion"]
+    );
+
+    let remote_text = remote_fresh["tabSuggestion"]["text"]
+        .as_str()
+        .ok_or(Error::Invalid)?;
+    assert!(
+        !remote_text.contains(remote_biz) && remote_text.contains("{{BIZ_TERM_"),
+        "!local fresh tab:predict must never restore plaintext customWords: {remote_text}"
+    );
+    assert_eq!(
+        remote_fresh["tabSuggestion"]["directions"],
+        json!([
+            {
+                "tag": "优化",
+                "tone": "amber",
+                "label": "补测弱网序号跳跃",
+                "prompt": remote_safe_p,
+            }
+        ])
+    );
+    let remote_dirs_str = serde_json::to_string(&remote_fresh["tabSuggestion"]["directions"])?;
+    assert!(
+        !remote_dirs_str.contains(remote_biz)
+            && !remote_dirs_str.contains("REMOTE_CUSTOM_MASK_666")
+            && !remote_dirs_str.contains("{{"),
+        "!local directions must never leak plaintext or raw placeholders: {remote_dirs_str}"
+    );
     Ok(())
 }

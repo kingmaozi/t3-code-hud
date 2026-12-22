@@ -371,6 +371,77 @@ impl Store {
 pub(crate) const TAB_SUGGESTION_KIND: &str = "tab_suggestion";
 pub(crate) const TAB_SUGGESTION_FINGERPRINT: &str = "latest";
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TabDirection {
+    pub tag: String,
+    pub tone: String,
+    pub label: String,
+    pub prompt: String,
+}
+
+fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
+    let mut char_indices = s.char_indices();
+    let Some((mut cut_byte, _)) = char_indices.nth(max_chars) else {
+        return s.to_owned();
+    };
+    for (tok, _) in crate::redact::find_placeholders(s) {
+        let start = tok.as_ptr() as usize - s.as_ptr() as usize;
+        let end = start + tok.len();
+        if start < cut_byte && cut_byte < end {
+            cut_byte = start;
+            break;
+        }
+    }
+    s[..cut_byte].to_owned()
+}
+
+pub(crate) fn normalize_tab_directions(raw: Vec<TabDirection>) -> Vec<TabDirection> {
+    const DEFAULT_TAGS: [&str; 3] = ["推进", "优化", "探讨"];
+    const DEFAULT_TONES: [&str; 3] = ["green", "amber", "blue"];
+
+    let mut out = Vec::with_capacity(raw.len().min(3));
+    let mut seen_prompts = std::collections::HashSet::new();
+
+    for item in raw {
+        if out.len() >= 3 {
+            break;
+        }
+        let label_trimmed = item.label.trim();
+        let prompt_trimmed = item.prompt.trim();
+        if label_trimmed.is_empty() || prompt_trimmed.is_empty() {
+            continue;
+        }
+        let label = truncate_chars_clean(label_trimmed, 48);
+        let prompt = truncate_chars_clean(prompt_trimmed, 600);
+        if label.trim().is_empty() || prompt.trim().is_empty() {
+            continue;
+        }
+        if !seen_prompts.insert(prompt.clone()) {
+            continue;
+        }
+        let idx = out.len();
+        let tag_clipped = truncate_chars_clean(item.tag.trim(), 12);
+        let tag = if tag_clipped.trim().is_empty() {
+            DEFAULT_TAGS[idx].to_owned()
+        } else {
+            tag_clipped
+        };
+        let tone = match item.tone.trim() {
+            "green" => "green".to_owned(),
+            "amber" => "amber".to_owned(),
+            "blue" => "blue".to_owned(),
+            _ => DEFAULT_TONES[idx].to_owned(),
+        };
+        out.push(TabDirection {
+            tag,
+            tone,
+            label,
+            prompt,
+        });
+    }
+    out
+}
+
 #[derive(Debug, Default)]
 pub(crate) enum TabSuggestionWrite {
     #[default]
@@ -678,6 +749,25 @@ impl Store {
         cleaned_text: &str,
         still_valid: impl FnOnce() -> bool,
     ) -> Result<bool> {
+        self.upsert_tab_suggestion_with_directions_checked(
+            scope,
+            expected_generation,
+            sequence,
+            cleaned_text,
+            &[],
+            still_valid,
+        )
+    }
+
+    pub(crate) fn upsert_tab_suggestion_with_directions_checked(
+        &mut self,
+        scope: &ScopeKey,
+        expected_generation: i64,
+        sequence: i64,
+        cleaned_text: &str,
+        directions: &[TabDirection],
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -694,7 +784,7 @@ impl Store {
         if cursor_sequence != Some(sequence) {
             return Ok(false);
         }
-        upsert_tab_suggestion_tx(&tx, scope, sequence, cleaned_text)?;
+        upsert_tab_suggestion_with_directions_tx(&tx, scope, sequence, cleaned_text, directions)?;
         tx.commit()?;
         Ok(true)
     }
@@ -987,12 +1077,27 @@ pub(crate) fn upsert_tab_suggestion_tx(
     sequence: i64,
     cleaned_text: &str,
 ) -> Result<()> {
+    upsert_tab_suggestion_with_directions_tx(tx, scope, sequence, cleaned_text, &[])
+}
+
+pub(crate) fn upsert_tab_suggestion_with_directions_tx(
+    tx: &Connection,
+    scope: &ScopeKey,
+    sequence: i64,
+    cleaned_text: &str,
+    directions: &[TabDirection],
+) -> Result<()> {
     let trimmed = cleaned_text.trim();
     if sequence <= 0 || trimmed.is_empty() {
         return clear_tab_suggestion_tx(tx, scope);
     }
     let key = scope.canonical()?;
-    let payload = json!({ "text": trimmed }).to_string();
+    let norm_dirs = normalize_tab_directions(directions.to_vec());
+    let payload = if norm_dirs.is_empty() {
+        json!({ "text": trimmed }).to_string()
+    } else {
+        json!({ "text": trimmed, "directions": norm_dirs }).to_string()
+    };
     let now = now_epoch_ms();
     tx.execute(
         "INSERT INTO companion_observations(\
@@ -1034,6 +1139,13 @@ pub(crate) fn read_tab_suggestion(
     db: &Connection,
     scope: &ScopeKey,
 ) -> Result<Option<(i64, String)>> {
+    Ok(read_tab_suggestion_full(db, scope)?.map(|(seq, text, _)| (seq, text)))
+}
+
+pub(crate) fn read_tab_suggestion_full(
+    db: &Connection,
+    scope: &ScopeKey,
+) -> Result<Option<(i64, String, Vec<TabDirection>)>> {
     let row: Option<(i64, String)> = db
         .query_row(
             "SELECT last_sequence, evidence_ids_json \
@@ -1061,7 +1173,12 @@ pub(crate) fn read_tab_suggestion(
     else {
         return Ok(None);
     };
-    Ok(Some((seq, text.to_owned())))
+    let directions = parsed
+        .get("directions")
+        .and_then(|v| serde_json::from_value::<Vec<TabDirection>>(v.clone()).ok())
+        .map(normalize_tab_directions)
+        .unwrap_or_default();
+    Ok(Some((seq, text.to_owned(), directions)))
 }
 
 fn decode_observation_row(
@@ -1296,5 +1413,115 @@ impl Store {
         }
         tx.commit()?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tab_direction_unit_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_filters_truncates_dedups_and_fills_defaults_by_result_index() {
+        let long_tag = "标签超长一二三四五六七八九十";
+        let long_label = "短标题超长".repeat(12);
+        let long_prompt = "详细指令内容".repeat(120);
+        let raw = vec![
+            TabDirection {
+                tag: "   ".into(),
+                tone: "invalid".into(),
+                label: "   ".into(),
+                prompt: "被过滤掉的空标题项".into(),
+            },
+            TabDirection {
+                tag: "  ".into(),
+                tone: "purple".into(),
+                label: format!("  {long_label}  "),
+                prompt: format!("  {long_prompt}  "),
+            },
+            TabDirection {
+                tag: "重复项".into(),
+                tone: "blue".into(),
+                label: "同提示词重复项".into(),
+                prompt: long_prompt,
+            },
+            TabDirection {
+                tag: format!(" {long_tag} "),
+                tone: "  ".into(),
+                label: "  补测边界与异常分支  ".into(),
+                prompt: "  请顺手补齐边界与异常分支回归验证并汇报结论。  ".into(),
+            },
+            TabDirection {
+                tag: String::new(),
+                tone: "blue".into(),
+                label: "先对齐关键取舍".into(),
+                prompt: "在继续扩写之前先和我确认两个核心方案的权衡点。".into(),
+            },
+            TabDirection {
+                tag: "第四条".into(),
+                tone: "green".into(),
+                label: "超出三条上限".into(),
+                prompt: "第四条应当被最多保留三条的规则截断丢弃。".into(),
+            },
+        ];
+
+        let got = normalize_tab_directions(raw);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].tag, "推进");
+        assert_eq!(got[0].tone, "green");
+        assert_eq!(got[0].label.chars().count(), 48);
+        assert_eq!(got[0].prompt.chars().count(), 600);
+
+        assert_eq!(got[1].tag.chars().count(), 12);
+        assert_eq!(got[1].tone, "amber");
+        assert_eq!(got[1].label, "补测边界与异常分支");
+
+        assert_eq!(got[2].tag, "探讨");
+        assert_eq!(got[2].tone, "blue");
+        assert_eq!(got[2].label, "先对齐关键取舍");
+    }
+
+    #[test]
+    fn sqlite_tab_suggestion_full_reads_legacy_and_multi_direction_rows() -> Result<()> {
+        let store = Store::in_memory(Config::default())?;
+        let scope = ScopeKey::new("local", "p-unit", "w-unit", "t-unit")?;
+
+        upsert_tab_suggestion_tx(&store.db, &scope, 3, "  兼容旧版主建议  ")?;
+        let raw_json: String = store.db.query_row(
+            "SELECT evidence_ids_json FROM companion_observations WHERE kind='tab_suggestion'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(raw_json, json!({"text": "兼容旧版主建议"}).to_string());
+        assert_eq!(
+            read_tab_suggestion_full(&store.db, &scope)?,
+            Some((3, "兼容旧版主建议".into(), Vec::new()))
+        );
+
+        let dirs = vec![TabDirection {
+            tag: String::new(),
+            tone: "invalid".into(),
+            label: "跑完回归单测".into(),
+            prompt: "请把关联回归单测全部跑通后输出简洁验收结论。".into(),
+        }];
+        upsert_tab_suggestion_with_directions_tx(&store.db, &scope, 4, "主建议四", &dirs)?;
+        assert_eq!(
+            read_tab_suggestion(&store.db, &scope)?,
+            Some((4, "主建议四".into()))
+        );
+        let full = read_tab_suggestion_full(&store.db, &scope)?;
+        assert_eq!(
+            full,
+            Some((
+                4,
+                "主建议四".into(),
+                vec![TabDirection {
+                    tag: "推进".into(),
+                    tone: "green".into(),
+                    label: "跑完回归单测".into(),
+                    prompt: "请把关联回归单测全部跑通后输出简洁验收结论。".into(),
+                }]
+            ))
+        );
+        Ok(())
     }
 }

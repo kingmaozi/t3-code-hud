@@ -1840,7 +1840,7 @@ fn opt_a2_tab_suggestion_persists_for_same_sequence_and_expires_on_advance_or_di
     let st1 = call_ok(&f.service, "companion:thread:state", &p);
     assert_eq!(
         st1["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion_seq1}),
+        json!({"sequence": 1, "text": suggestion_seq1, "directions": []}),
         "expected persisted tabSuggestion: {st1}"
     );
     assert_eq!(st1["observations"].as_array().map(Vec::len), Some(0));
@@ -1850,7 +1850,7 @@ fn opt_a2_tab_suggestion_persists_for_same_sequence_and_expires_on_advance_or_di
     let st_reopened = call_ok(&reopened, "companion:thread:state", &p);
     assert_eq!(
         st_reopened["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion_seq1}),
+        json!({"sequence": 1, "text": suggestion_seq1, "directions": []}),
         "tabSuggestion must survive Service restart for same sequence: {st_reopened}"
     );
     assert_eq!(
@@ -1887,7 +1887,7 @@ fn opt_a2_tab_suggestion_persists_for_same_sequence_and_expires_on_advance_or_di
     let st_back = call_ok(&reopened, "companion:thread:state", &p);
     assert_eq!(
         st_back["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion_seq1})
+        json!({"sequence": 1, "text": suggestion_seq1, "directions": []})
     );
     drop(proj_db);
 
@@ -1920,7 +1920,7 @@ fn opt_a2_tab_suggestion_persists_for_same_sequence_and_expires_on_advance_or_di
     let st_before_dismiss = call_ok(&reopened, "companion:thread:state", &p);
     assert_eq!(
         st_before_dismiss["tabSuggestion"],
-        json!({"sequence": 2, "text": suggestion_seq2})
+        json!({"sequence": 2, "text": suggestion_seq2, "directions": []})
     );
 
     // Dismiss via companion:session:apply { op: "dismissTabSuggestion" } with CAS baseRevision.
@@ -1946,7 +1946,7 @@ fn opt_a2_tab_suggestion_persists_for_same_sequence_and_expires_on_advance_or_di
     let st_before_clear = call_ok(&reopened2, "companion:thread:state", &p);
     assert_eq!(
         st_before_clear["tabSuggestion"],
-        json!({"sequence": 2, "text": suggestion_seq2})
+        json!({"sequence": 2, "text": suggestion_seq2, "directions": []})
     );
     call_ok(&reopened2, "companion:chat:clear", &p);
     let st_after_clear = call_ok(&reopened2, "companion:thread:state", &p);
@@ -1961,7 +1961,7 @@ fn opt_a2_tab_suggestion_persists_for_same_sequence_and_expires_on_advance_or_di
     call_ok(&reopened2, "companion:analyze", &pred_req4);
     assert_eq!(
         call_ok(&reopened2, "companion:thread:state", &p)["tabSuggestion"],
-        json!({"sequence": 2, "text": suggestion_seq2})
+        json!({"sequence": 2, "text": suggestion_seq2, "directions": []})
     );
 
     *f.runner.reply.lock().map_err(|_| Error::Unavailable)? = Some(json!({
@@ -2137,7 +2137,7 @@ fn opt_a_r2_constraint_overflow_clears_stale_tab_suggestion() -> Result<()> {
     let st_before = call_ok(&f.service, "companion:thread:state", &p);
     assert_eq!(
         st_before["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion}),
+        json!({"sequence": 1, "text": suggestion, "directions": []}),
         "expected persisted tabSuggestion before overflow: {st_before}"
     );
 
@@ -2228,7 +2228,7 @@ fn opt_a_r2_chat_clear_and_updated_redaction_rules_apply_to_tab_suggestion() -> 
     let st_initial = call_ok(&f.service, "companion:thread:state", &p);
     assert_eq!(
         st_initial["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
 
     // 1) Add customRules(Block) matching codename => thread:state must return tabSuggestion: null.
@@ -2325,7 +2325,7 @@ fn opt_a_r2_chat_clear_and_updated_redaction_rules_apply_to_tab_suggestion() -> 
     call_ok(&f.service, "companion:analyze", &pred2);
     assert_eq!(
         call_ok(&f.service, "companion:thread:state", &p)["tabSuggestion"],
-        json!({"sequence": 1, "text": suggestion})
+        json!({"sequence": 1, "text": suggestion, "directions": []})
     );
 
     call_ok(&f.service, "companion:chat:clear", &p);
@@ -2436,7 +2436,7 @@ fn opt_a_r2_sibling_count_caps_at_8_and_dismiss_returns_null() -> Result<()> {
     let st_before = call_ok(&f.service, "companion:thread:state", &p);
     assert_eq!(
         st_before["tabSuggestion"],
-        json!({"sequence": 2, "text": suggestion})
+        json!({"sequence": 2, "text": suggestion, "directions": []})
     );
 
     let mut dismiss = p;

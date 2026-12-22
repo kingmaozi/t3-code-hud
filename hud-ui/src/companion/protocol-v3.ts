@@ -346,7 +346,7 @@ export interface CompanionThreadStateV3 {
   readonly ctoMode: CompanionCtoMode | null; readonly lastMessageAtMs: number | null; readonly protocolVersion: number;
   readonly sessionRevision: number; readonly generation: number; readonly modelOverride: CompanionModelOverride | null;
   readonly strategySummary: Record<string, unknown> | null; readonly grill: CompanionGrillState;
-  readonly workingState: CompanionWorkingState; readonly lockedConstraints: readonly string[]; readonly tabSuggestion: { readonly sequence: number; readonly text: string } | null;
+  readonly workingState: CompanionWorkingState; readonly lockedConstraints: readonly string[]; readonly tabSuggestion: { readonly sequence: number; readonly text: string; readonly directions?: readonly { readonly tag: string; readonly tone: "green" | "amber" | "blue"; readonly label: string; readonly prompt: string }[] } | null;
   readonly pendingL2: unknown | null; readonly authGeneration: number; readonly observations: readonly CompanionObservationRecord[];
 }
 export type CompanionThreadState = CompanionThreadStateV3;
@@ -367,7 +367,7 @@ export function narrowThreadState(value: unknown): CompanionThreadStateV3 | null
     strategySummary: isRecord(value["strategySummary"]) ? value["strategySummary"] : null,
     grill: narrowGrillState(value["grill"]), workingState: narrowWorkingState(value["workingState"]),
     lockedConstraints: narrowLockedConstraints(value["lockedConstraints"]),
-    tabSuggestion: ((r: unknown) => { if (!isRecord(r)) return null; const sequence = num(r["sequence"]), text = str(r["text"]); return sequence > 0 && text.trim() ? { sequence, text } : null; })(value["tabSuggestion"]),
+    tabSuggestion: ((r: unknown) => { if (!isRecord(r)) return null; const sequence = num(r["sequence"]), text = str(r["text"]), directions = Array.isArray(r["directions"]) ? (() => { const tags = ["推进", "优化", "探讨"] as const, tones = ["green", "amber", "blue"] as const, seen = new Set<string>(), out: { readonly tag: string; readonly tone: "green" | "amber" | "blue"; readonly label: string; readonly prompt: string }[] = []; for (const x of r["directions"]) { if (out.length >= 3 || !isRecord(x)) continue; const label = str(x["label"]).trim(), prompt = str(x["prompt"]).trim(); if (!label || !prompt || seen.has(prompt)) continue; seen.add(prompt); const tv = x["tone"], tone = tv === "green" || tv === "amber" || tv === "blue" ? tv : tones[out.length]!; out.push({ tag: str(x["tag"]).trim() || tags[out.length]!, tone, label, prompt }); } return out; })() : []; return sequence > 0 && (text.trim() || directions.length) ? { sequence, text, ...(directions.length ? { directions } : {}) } : null; })(value["tabSuggestion"]),
     pendingL2: value["pendingL2"] ?? null, authGeneration: num(value["authGeneration"]), observations: narrowObservations(value["observations"]),
   };
 }

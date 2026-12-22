@@ -4,6 +4,7 @@
 
 import { buildCompanionScope, isRecord, sameEnvironment, type CompanionScopeInput, type CompanionScopeResult } from "./types";
 import { type CompanionChatTurn } from "./chat-history";
+import { narrowTabDirections, type TabDirection } from "./ghost-candidate";
 
 export interface RemoteAttachmentMeta { readonly name: string; readonly mimeType: string; }
 
@@ -407,7 +408,7 @@ export function createRemoteProjectionReader(
 
 export interface RemoteCompanionMirror {
   readonly chatTurns: readonly unknown[]; readonly strategyCard: Rec | null; readonly wiki: Rec | null;
-  readonly claims: readonly unknown[]; readonly riskAlert: Rec | null; readonly tabSuggestionText: string;
+  readonly claims: readonly unknown[]; readonly riskAlert: Rec | null; readonly tabSuggestionText: string; readonly tabSuggestionDirections?: readonly TabDirection[];
 }
 const MIRROR_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export async function sha256Hex(text: string): Promise<string> {
@@ -472,14 +473,16 @@ export async function fetchRemoteCompanionMirror(input: { envId: string; threadI
   if (!proj && !thr) return null;
   const blocked = thr?.["blocked"] === true, tsObj = !blocked && isRecord(thr?.["tabSuggestion"]) ? thr["tabSuggestion"] : null;
   const tsText = str(tsObj?.["text"]).trim(), anchor = (str(thr?.["anchorMessageIdHash"]).trim() || str(tsObj?.["anchorMessageIdHash"]).trim()).toLowerCase();
-  const tabSuggestionText = tsText && anchor && lastAssistantMessageId && (await sha256Hex(lastAssistantMessageId)) === anchor ? tsText : "";
+  const anchorOk = Boolean(anchor && lastAssistantMessageId && (await sha256Hex(lastAssistantMessageId)) === anchor);
+  const tabSuggestionText = tsText && anchorOk ? tsText : "";
+  const tabSuggestionDirections = anchorOk ? narrowTabDirections(tsObj?.["directions"]) : [];
   const claims: unknown[] = [], seenClaim = new Set<string>();
   for (const src of [Array.isArray(proj?.["claims"]) ? proj["claims"] : [], !blocked && Array.isArray(thr?.["claims"]) ? thr["claims"] : []]) {
     for (const c of src) { const cid = str(rec(c)["id"]); if (!cid || !seenClaim.has(cid)) { if (cid) seenClaim.add(cid); claims.push(c); } }
   }
   const chatTurns = !blocked && Array.isArray(thr?.["chatTurns"]) ? thr["chatTurns"] : [], wiki = isRecord(proj?.["wiki"]) ? proj["wiki"] : null, riskAlert = !blocked && isRecord(thr?.["riskAlert"]) ? thr["riskAlert"] : null;
   const strategyCard = isRecord(proj?.["strategyCard"]) ? proj["strategyCard"] : (!blocked && isRecord(thr?.["strategyCard"]) ? thr["strategyCard"] : null);
-  return !chatTurns.length && !strategyCard && !wiki && !claims.length && !riskAlert && !tabSuggestionText ? null : { chatTurns, strategyCard, wiki, claims, riskAlert, tabSuggestionText };
+  return !chatTurns.length && !strategyCard && !wiki && !claims.length && !riskAlert && !tabSuggestionText && !tabSuggestionDirections.length ? null : { chatTurns, strategyCard, wiki, claims, riskAlert, tabSuggestionText, ...(tabSuggestionDirections.length ? { tabSuggestionDirections } : {}) };
 }
 export function mergeMirroredTurns(mirrored: readonly CompanionChatTurn[], local: readonly CompanionChatTurn[]): CompanionChatTurn[] {
   const seen = new Set<string>(), out: CompanionChatTurn[] = [];

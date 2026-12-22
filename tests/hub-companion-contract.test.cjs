@@ -13391,3 +13391,399 @@ test("V71-03: calm tray folds into compact 36px green bar in single mode, toggle
   const toggleRule = css.match(/\.t3-comp-tray-toggle\{([^}]*)\}/)?.[1] ?? "";
   includes(toggleRule, "display:none");
 });
+
+// ---- V72: Borderless 3-direction radial fan strip + smooth alternate Claude animations ----
+test("V72-01: narrowTabDirections hygiene, local+remote fan strip hydration, borderless 3-ray angles, XSS guard, and Tab ghost coexistence", async t => {
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: 5, state: "idle", changed: 1, blocked: 0 },
+        tabSuggestion: {
+          sequence: 5, text: "默认 Tab 灰字预测",
+          directions: [
+            { tag: "推进", tone: "green", label: "补全 <script>alert(1)</script> 单测", prompt: "补全单元测试并跑绿" },
+            { tag: "", tone: "bad-tone", label: "收口样式细节", prompt: "收口扇形条样式细节" },
+            { label: "重复项", prompt: "补全单元测试并跑绿" },
+            { label: "探讨下一步方案", prompt: "评估下一步演进方案" },
+            { label: "超出上限第四条", prompt: "第四条不应渲染" },
+            { label: "缺少 prompt", prompt: "   " },
+          ],
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 1920; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  const m = h.mountComposer();
+  m.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+
+  // Pure narrower checks.
+  ok(typeof h.hooks.narrowTabDirections === "function", "narrowTabDirections exported on hooks");
+  const norm = h.hooks.narrowTabDirections([
+    { label: "A", prompt: "pA", tone: "invalid" },
+    { label: "Dup", prompt: " pA " },
+    { label: "B", prompt: "pB", tag: "自定义", tone: "blue" },
+    { label: "C", prompt: "pC" },
+    { label: "D", prompt: "pD" },
+    { label: "", prompt: "pEmpty" },
+  ]);
+  eq(norm.length, 3, "capped at 3 unique valid directions");
+  deep(Array.from(norm, x => [x.tag, x.tone, x.prompt]), [["推进", "green", "pA"], ["自定义", "blue", "pB"], ["探讨", "blue", "pC"]]);
+
+  // Assertion C:脱敏占位符纵深防御过滤（tag/label/prompt 任一命中即丢弃）。
+  const filtered = h.hooks.narrowTabDirections([
+    { tag: "{{BIZ_TERM_0123456789abcdef}}", tone: "green", label: "正常标题", prompt: "正常提示" },
+    { tag: "推进", tone: "green", label: "包含 {{BIZ_TERM_0123456789abcdef}} 术语", prompt: "安全指令" },
+    { tag: "优化", tone: "amber", label: "安全标题", prompt: "请处理 {{CUSTOM_0123456789ABCDEF}} 参数" },
+    { tag: "探讨", tone: "blue", label: "保留安全项", prompt: "继续推进单元测试" },
+  ]);
+  deep(Array.from(filtered, x => [x.tag, x.label, x.prompt]), [["探讨", "保留安全项", "继续推进单元测试"]]);
+
+  h.fireWindow("resize", {});
+  await flushRpc(); await sleep(30);
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const fanHost = host.querySelector(".t3-comp-fan-host");
+  ok(fanHost, "fan host mounted inside mascot host");
+  eq(fanHost.hidden, false, "fan strip visible when bubble closed and right space >= 220px");
+  const items = fanHost.querySelectorAll(".t3-comp-fan-item");
+  eq(items.length, 3, "renders exactly 3 fan items");
+  ok(fanHost.querySelector(".t3-comp-fan-rays"), "dashed SVG rays rendered");
+  excludes(fanHost.innerHTML, "<script>", "XSS escaped in fan strip");
+  includes(fanHost.innerHTML, "&lt;script&gt;", "收口样式细节", "探讨下一步方案", "t3-comp-fan-dismiss");
+  const ghost = h.document.getElementById("t3-hud-prompt-ghost");
+  ok(ghost && ghost.textContent.includes("默认 Tab 灰字预测"), "main composer Tab ghost coexists");
+
+  const css = cssOf(h);
+  includes(css,
+    ".t3-comp-fan-item[data-fan-idx=\"0\"]{transform:rotate(-8.5deg)}",
+    ".t3-comp-fan-item[data-fan-idx=\"1\"]{transform:rotate(-3.2deg)}",
+    ".t3-comp-fan-item[data-fan-idx=\"2\"]{transform:rotate(0deg)}",
+    ".t3-comp-fan-rays", "stroke-dasharray:3 3",
+    "#t3-comp-mascot-host[data-fan-aim=\"0\"]", "#t3-comp-mascot-host[data-fan-aim=\"1\"]", "#t3-comp-mascot-host[data-fan-aim=\"2\"]",
+    ".t3-comp-motion-off .t3-comp-fan-item"
+  );
+  const reduced = css.match(/@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\}\}/)?.[0] ?? "";
+  includes(reduced, ".t3-comp-fan-item");
+
+  // Remote mirror hydration with matching vs stale anchorMessageIdHash.
+  const crypto = require("node:crypto");
+  const sha = s => crypto.createHash("sha256").update(s).digest("hex");
+  const pid = "proj-v72", tid = "t-v72", goodMsgId = "msg-v72-last";
+  let mirrorHash = sha(goodMsgId);
+  const makeRemoteFanHarness = (seqNum) => {
+    const rh = createHarness({
+      rpcHandler(a, p) {
+        if (a === "companion:thread:reportRemoteProjection" || a === "companion:thread:state") {
+          return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: seqNum, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null, riskAlert: null };
+        }
+        return defaultRpc(a, p);
+      },
+    });
+    const origCr = rh.document.createElement.bind(rh.document);
+    rh.document.createElement = tag => v70AttachCssVarStyle(origCr(tag));
+    rh.window.innerWidth = 1920; rh.window.innerHeight = 1024; rh.document.defaultView = rh.window;
+    rh.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+      environmentId === v63RemoteEnv && threadId === tid ? { environmentId, threadId, projectRoot: "/srv/proj-v72" } : null;
+    rh.window.__t3HudRemoteRpc = async (_e, tag, payload) => {
+      if (tag === "projects.readFile" && String(payload.relativePath || "").startsWith(".t3-hub/companion/threads/")) {
+        return { ok: true, value: { contents: JSON.stringify({
+          schemaVersion: 1, projectId: pid, threadId: tid, blocked: false, anchorMessageIdHash: mirrorHash,
+          tabSuggestion: { text: "远端默认 Tab", directions: [{ tag: "推荐", tone: "green", label: "远端方向一", prompt: "执行远端方向一" }, { tag: "优化", tone: "amber", label: "远端方向二", prompt: "执行远端方向二" }] },
+        }) } };
+      }
+      return { ok: true, value: { contents: "" } };
+    };
+    v63BindRoute(rh, tid);
+    v63MountFiber(rh, {
+      thread: { id: tid, projectId: pid, worktreePath: null },
+      messages: [{ id: goodMsgId, role: "assistant", text: "done", createdAt: { epochMilliseconds: 1700000002000 } }],
+      runs: [{ status: "completed" }], runtimeRequests: [], full: true,
+    });
+    const rm = rh.mountComposer();
+    rm.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+    return rh;
+  };
+  const hr = makeRemoteFanHarness(9);
+  hr.instance = await mountPlugin(hr); t.after(() => hr.instance.dispose());
+  await flushRpc(); await sleep(40);
+  const rFan = hr.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+  eq(rFan.hidden, false, "remote mirror valid anchor shows fan strip");
+  eq(rFan.querySelectorAll(".t3-comp-fan-item").length, 2, "remote mirror hydrates 2 directions");
+  includes(rFan.innerHTML, "远端方向一", "远端方向二");
+
+  // Stale anchor drops remote directions.
+  mirrorHash = sha("wrong-old-msg");
+  const hrStale = makeRemoteFanHarness(10);
+  hrStale.instance = await mountPlugin(hrStale); t.after(() => hrStale.instance.dispose());
+  await flushRpc(); await sleep(40);
+  const sFan = hrStale.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+  eq(sFan.hidden, true, "stale anchor drops remote fan directions");
+});
+
+test("V72-02: fan hover 3D aim linkage, 1-click fill without send, dismiss, bubble yield, narrow space hide, and riskAlert priority", async t => {
+  let seq = 5, riskAlert = null;
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: seq, state: "idle", changed: 1, blocked: 0 },
+        riskAlert,
+        tabSuggestion: {
+          sequence: seq, text: "默认 Tab",
+          directions: [
+            { tag: "推进", tone: "green", label: "继续写功能", prompt: "继续实现扇形条交互" },
+            { tag: "优化", tone: "amber", label: "打磨动效", prompt: "优化动画连贯性" },
+            { tag: "探讨", tone: "blue", label: "确认边界", prompt: "梳理边界和风险" },
+          ],
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 1920; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+
+  const m = h.mountComposer();
+  m.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  h.fireWindow("resize", {});
+  await flushRpc(); await sleep(30);
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const fanHost = host.querySelector(".t3-comp-fan-host");
+  const stack = fanHost.querySelector(".t3-comp-fan-stack");
+  const items = fanHost.querySelectorAll(".t3-comp-fan-item");
+  eq(fanHost.hidden, false);
+
+  // Hover 0, 1, 2 sets data-fan-aim & data-hover-idx; pointerleave clears both.
+  for (const idx of [0, 1, 2]) {
+    fanHost.dispatch("pointerover", { target: items[idx] });
+    eq(host.getAttribute("data-fan-aim"), String(idx), `hover sets data-fan-aim=${idx}`);
+    eq(stack.getAttribute("data-hover-idx"), String(idx), `hover sets data-hover-idx=${idx}`);
+  }
+  fanHost.dispatch("pointerleave", { target: fanHost });
+  eq(host.getAttribute("data-fan-aim"), null, "pointerleave clears data-fan-aim");
+  eq(stack.getAttribute("data-hover-idx"), null, "pointerleave clears data-hover-idx");
+
+  // Bubble open hides fan strip; closing restores immediately.
+  openBubble(h); await sleep(20);
+  eq(fanHost.hidden, true, "fan strip hides when bubble opens");
+  const closeBtn = bubble(h).querySelector('[data-bubble-action="close"]');
+  bubble(h).dispatch("click", { target: closeBtn }); await sleep(20);
+  eq(fanHost.hidden, false, "fan strip restores when bubble closes");
+
+  // Narrow right space (<220px) hides fan strip; widening restores.
+  h.window.innerWidth = 1400; // rightAvail = 1400 - 1200 - 24 = 176 < 220
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(fanHost.hidden, true, "fan strip hides when rightAvail < 220px");
+  h.window.innerWidth = 1920;
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(fanHost.hidden, false, "fan strip restores when rightAvail >= 220px");
+
+  // 1-click fill fills composer directly without auto-send, suspends ghost, hides fan.
+  fanHost.dispatch("click", { target: items[1] }); await sleep(20);
+  eq(m.calls.dispatch.length, 1, "single click fills composer once");
+  eq(m.calls.dispatch[0].text, "优化动画连贯性", "fills selected direction prompt");
+  eq(bubble(h).querySelector(".t3-comp-bubble"), null, "picking fan item while closed does not pop open bubble");
+  eq(fanHost.hidden, true, "fan strip hides after pick");
+  eq(host.getAttribute("data-fan-aim"), null, "data-fan-aim cleared after pick");
+  eq(h.document.getElementById("t3-hud-prompt-ghost"), null, "Tab ghost yields after fan pick");
+
+  // New sequence re-enables fan strip; dismiss button skips current sequence.
+  seq = 6;
+  h.fireWindow("t3-hub-sse-event", { event: "resync" });
+  await sleep(650); await flushRpc();
+  eq(fanHost.hidden, false, "new sequence restores fan strip");
+  const dismissBtn = fanHost.querySelector('[data-fan-action="dismiss"]');
+  ok(dismissBtn, "dismiss × button present");
+  fanHost.dispatch("click", { target: dismissBtn }); await sleep(20);
+  eq(fanHost.hidden, true, "dismiss hides fan strip for current sequence");
+
+  // Priority 1: riskAlert.options (>=2) overrides tabSuggestion.directions.
+  seq = 7;
+  riskAlert = {
+    sequence: 7, fingerprint: "fp-v72", boundarySummary: "测试红线", question: "选哪个方案？", createdAtMs: Date.now(),
+    options: [
+      { id: "a", label: "保守修复", summary: "最小改动", recommended: true },
+      { id: "b", label: "彻底重构", summary: "拆分模块", recommended: false },
+    ],
+  };
+  h.fireWindow("t3-hub-sse-event", { event: "resync" });
+  await sleep(650); await flushRpc();
+  // Ensure bubble is closed if autoPopupOnAsk opened it.
+  if (bubble(h).querySelector(".t3-comp-bubble")) {
+    bubble(h).dispatch("click", { target: bubble(h).querySelector('[data-bubble-action="close"]') }); await sleep(20);
+  }
+  eq(fanHost.hidden, false, "riskAlert options render in fan strip");
+  const rItems = fanHost.querySelectorAll(".t3-comp-fan-item");
+  eq(rItems.length, 2);
+  includes(fanHost.innerHTML, "推荐", "保守修复", "方案 B", "彻底重构");
+
+  // Assertion A: attachment-guarded fill must open fallback preview bubble, keep ghost intact, and NOT lock fan strip.
+  const hGuard = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: 11, state: "idle", changed: 1, blocked: 0 },
+        tabSuggestion: {
+          sequence: 11, text: "守卫场景 Tab 灰字",
+          directions: [{ tag: "推进", tone: "green", label: "补齐回归", prompt: "补齐附件守卫回归测试" }],
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCrG = hGuard.document.createElement.bind(hGuard.document);
+  hGuard.document.createElement = tag => v70AttachCssVarStyle(origCrG(tag));
+  hGuard.window.innerWidth = 1920; hGuard.window.innerHeight = 1024; hGuard.document.defaultView = hGuard.window;
+  const mg = hGuard.mountComposer();
+  mg.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  hGuard.instance = await mountPlugin(hGuard); t.after(() => hGuard.instance.dispose());
+  await flushRpc(); await sleep(30);
+  const gHost = hGuard.document.getElementById("t3-comp-mascot-host");
+  const gFan = gHost.querySelector(".t3-comp-fan-host");
+  eq(gFan.hidden, false, "fan strip visible before guarded click");
+  ok(hGuard.document.getElementById("t3-hud-prompt-ghost"), "Tab ghost visible before guarded click");
+  // Attach file right before clicking fan item so safeFillComposer blocks with has_attachments.
+  mg.shell.appendChild(hGuard.document.createElement("div")).setAttribute("data-attachment", "1");
+  gFan.dispatch("click", { target: gFan.querySelector(".t3-comp-fan-item") });
+  await flushRpc(); await sleep(30);
+  eq(mg.calls.dispatch.length, 0, "guarded composer must not receive paste transaction");
+  const fallbackBubble = bubble(hGuard).querySelector(".t3-comp-bubble");
+  ok(fallbackBubble, "guarded fan click must pop fallback draft preview bubble");
+  includes(fallbackBubble.innerHTML, "补齐附件守卫回归测试");
+  ok(hGuard.document.getElementById("t3-hud-prompt-ghost"), "Tab ghost must NOT be suspended when fill fails");
+  eq(gFan.hidden, true, "fan strip yields while fallback bubble is open");
+  bubble(hGuard).dispatch("click", { target: fallbackBubble.querySelector('[data-bubble-action="close"]') });
+  await sleep(20);
+  eq(gFan.hidden, false, "fan strip immediately restores after closing fallback bubble (not locked)");
+
+  // Assertion B: clicking fan strip during isManualBusy() must NOT lock current sequence or suspend ghost.
+  let releaseAsk;
+  const hBusy = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: 12, state: "idle", changed: 1, blocked: 0 },
+        tabSuggestion: {
+          sequence: 12, text: "忙碌场景 Tab 灰字",
+          directions: [{ tag: "推进", tone: "green", label: "继续推进", prompt: "忙碌后可再次点击" }],
+        },
+      };
+    }
+    if (a === "companion:analyze" && p?.automatic !== true) {
+      return new Promise(resolve => { releaseAsk = () => resolve({ ok: true, analysis: { schema_version: 3, verdict: "complete", text: "侧聊完成", refs: [] } }); });
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCrB = hBusy.document.createElement.bind(hBusy.document);
+  hBusy.document.createElement = tag => v70AttachCssVarStyle(origCrB(tag));
+  hBusy.window.innerWidth = 1920; hBusy.window.innerHeight = 1024; hBusy.document.defaultView = hBusy.window;
+  const mb = hBusy.mountComposer();
+  mb.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  hBusy.instance = await mountPlugin(hBusy); t.after(() => { releaseAsk?.(); hBusy.instance.dispose(); });
+  await flushRpc(); await sleep(30);
+  openBubble(hBusy); await sleep(20);
+  setBubbleInput(hBusy, "正在问侧聊");
+  bubbleAction(hBusy, "bubble-ask"); await sleep(20);
+  ok(typeof releaseAsk === "function", "manual side-chat ask is inflight");
+  bubble(hBusy).dispatch("click", { target: bubble(hBusy).querySelector('[data-bubble-action="close"]') });
+  await sleep(20);
+  const bFan = hBusy.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+  eq(bFan.hidden, false, "fan strip visible while side-chat runs in background");
+  ok(hBusy.document.getElementById("t3-hud-prompt-ghost"), "Tab ghost visible before busy click");
+  bFan.dispatch("click", { target: bFan.querySelector(".t3-comp-fan-item") });
+  await flushRpc(); await sleep(20);
+  eq(mb.calls.dispatch.length, 0, "busy click must not fill composer");
+  eq(bFan.hidden, false, "busy click must NOT lock fan strip for current sequence");
+  ok(hBusy.document.getElementById("t3-hud-prompt-ghost"), "busy click must NOT suspend Tab ghost");
+  releaseAsk?.(); await flushRpc();
+});
+
+test("V72-03: claude-pixel keeps Wave2A R2 listener counts, avoids innerHTML rebuild on unchanged running state, and uses smooth alternate harmonic animations", async t => {
+  const timers = trackTimerIds();
+  let h;
+  try {
+    h = createHarness({ rpcHandler(a, p) {
+      if (a === "companion:thread:state") {
+        return {
+          ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+          sync: { sequence: 8, state: "running", changed: 1, blocked: 0 },
+        };
+      }
+      return defaultRpc(a, p);
+    } });
+    const origCreate = h.document.createElement.bind(h.document);
+    h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+    h.window.innerWidth = 1920; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+    const docTrack = trackDocument(h.document);
+    const { editorEl, shell } = h.mountComposer();
+    shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+    h.instance = await mountPlugin(h);
+    await flushRpc(); await sleep(30);
+
+    await change(h, "Skin", "claude-pixel"); await sleep(30);
+    const host = h.document.getElementById("t3-comp-mascot-host");
+    const btn = host.querySelector(".t3-comp-mascot-btn");
+    ok(host.classList.contains("t3-comp-skin-claude"));
+    // Wave2A R2 listener counts remain exact with fan strip mounted.
+    eq(listenerCount(editorEl, "input"), 0, "editor input listener stays 0 under claude-pixel");
+    eq((h.winListeners.pointermove || []).length, 0, "window pointermove listener stays 0 under claude-pixel");
+    eq(docTrack.count("visibilitychange"), 1, "document visibilitychange listener stays 1 under claude-pixel");
+    const beforeTimers = new Set(timers.pending.keys());
+    editorEl.value = "typing"; editorEl.dispatch("input", { target: editorEl });
+    const fresh2400 = [...timers.pending.entries()].filter(([id, e]) => !beforeTimers.has(id) && e.ms === 2400);
+    eq(fresh2400.length, 0, "no new 2400ms timer under claude-pixel");
+
+    // Urgent fix #1: repeated syncMascot / setState / setSkin / setLively with unchanged running HTML must NOT rewrite button.innerHTML.
+    let innerWrites = 0;
+    let curHtml = btn.innerHTML;
+    Object.defineProperty(btn, "innerHTML", {
+      configurable: true,
+      get() { return curHtml; },
+      set(v) { innerWrites += 1; curHtml = String(v ?? ""); },
+    });
+    h.fireWindow("t3-hub-sse-event", { event: "resync" });
+    await sleep(650); await flushRpc();
+    await change(h, "Skin", "claude-pixel"); await sleep(30);
+    eq(innerWrites, 0, "unchanged claude-pixel running state must not rebuild innerHTML / reset CSS frame");
+
+    // Urgent fix #2: all reciprocal loops use alternate + harmonic durations, zero midpoint brakes.
+    const css = cssOf(h);
+    includes(css,
+      "t3-comp-claude-trot-3d .96s ease-in-out infinite alternate",
+      "t3-comp-claude-breathe .48s ease-in-out infinite alternate",
+      "t3-comp-claude-leg-a .48s ease-in-out infinite alternate",
+      "t3-comp-claude-leg-b .48s ease-in-out infinite alternate",
+      "t3-comp-claude-arm-l-sw .48s ease-in-out infinite alternate",
+      "t3-comp-claude-arm-r-sw .48s ease-in-out infinite alternate",
+      "t3-comp-scan-eyes .96s ease-in-out infinite alternate",
+      "t3-comp-claude-idle-3d 4.2s ease-in-out infinite alternate",
+      "t3-comp-claude-perch-idle 1.7s ease-in-out infinite alternate",
+      "t3-comp-claude-tiptoe 2.1s ease-in-out infinite alternate",
+      "t3-comp-claude-proud-3d 1.4s ease-in-out infinite alternate",
+      "t3-comp-claude-arm-wave .7s ease-in-out infinite alternate",
+      "t3-comp-claude-wait-3d 1.4s ease-in-out infinite alternate",
+      "t3-comp-claude-warn-3d .56s ease-in-out infinite alternate",
+      "t3-comp-claude-dance-3d .72s ease-in-out infinite alternate",
+      "t3-comp-claude-dance-sh .72s ease-in-out infinite alternate"
+    );
+    for (const kf of ["trot-3d", "proud-3d", "warn-3d", "idle-3d", "wait-3d", "dance-3d"]) {
+      const body = css.match(new RegExp(`@keyframes t3-comp-claude-${kf}\\{([^}]*(?:\\{[^}]*\\}[^}]*)*)\\}`))?.[1] ?? "";
+      ok(body.length > 0, `keyframe ${kf} exists`);
+      excludes(body, "25%", "75%");
+    }
+
+    h.instance.dispose();
+    eq(docTrack.count("visibilitychange"), 0, "all visibilitychange detached on dispose");
+  } finally {
+    try { h?.instance?.dispose(); } catch {}
+    timers.restore();
+  }
+});
