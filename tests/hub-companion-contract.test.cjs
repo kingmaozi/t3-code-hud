@@ -1066,7 +1066,7 @@ test("wide claude pixel badge dedup, DEADLINE_EXCEEDED copy, and Wave2 composer-
   const mascotBtnRule = css.match(/(?:^|\n)\.t3-comp-mascot-btn\{([^}]*)\}/)?.[1] ?? "";
   includes(mascotBtnRule, "display:flex", "align-items:flex-end", "justify-content:center");
   const claudeSvgRule = css.match(/\.t3-comp-claude-svg\{([^}]*)\}/)?.[1] ?? "";
-  includes(claudeSvgRule, "width:54px", "height:40px", "margin-bottom:12px", "overflow:visible");
+  includes(claudeSvgRule, "width:68px", "height:50px", "margin-bottom:10px", "overflow:visible");
   includes(css, ".t3-comp-mascot-badge{", "background:#b45309", ".t3-comp-mascot-badge.is-ask{background:#7c3aed}");
   const thinkDotRule = css.match(/\.t3-comp-lively \.t3-comp-think-dot\{([^}]*)\}/)?.[1] ?? "";
   includes(thinkDotRule, "transform-box:fill-box", "transform-origin:center");
@@ -12991,4 +12991,152 @@ test("V69-02: resolveRemoteProjectRoot falls back to providerSessions in reverse
   t.after(() => hBad.instance.dispose());
   await flushRpc();
   deep(badReadCwds, [], "malicious providerSessions paths must be rejected");
+});
+
+// ---- V70: Scheme A right-dock full-height wide window + 2.5D Claude mascot ----
+function v70AttachCssVarStyle(el) {
+  const vars = new Map();
+  el.style = {
+    width: "",
+    left: "",
+    top: "",
+    setProperty(k, v) { vars.set(String(k), String(v)); },
+    getPropertyValue(k) { return vars.get(String(k)) ?? ""; },
+    removeProperty(k) { vars.delete(String(k)); },
+  };
+  return el;
+}
+
+test("V70-01: right-dock full-height wide window, zero occlusion, adaptive stacked/dual switch, narrow above fallback, and /settings retention", async t => {
+  const h = createHarness();
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2081;
+  h.window.innerHeight = 1024;
+  h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h);
+  t.after(() => h.instance.dispose());
+
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.fireWindow("resize", {});
+  await sleep(30);
+
+  openBubble(h);
+  await sleep(30);
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(host && root, "host and bubble root mounted");
+  eq(host.dataset.bubblePlacement, "right");
+  eq(host.style.getPropertyValue("--t3-comp-right-w"), "516px");
+  ok(root.classList.contains("is-right-dock"), "wide desktop uses is-right-dock");
+  ok(root.classList.contains("is-stacked"), "516px right dock stacks vertically");
+  ok(!root.classList.contains("is-above-mascot"), "right dock does not use above fallback");
+
+  const css = cssOf(h);
+  const mascotBtnRule = css.match(/(?:^|\n)\.t3-comp-mascot-btn\{([^}]*)\}/)?.[1] ?? "";
+  includes(mascotBtnRule, "z-index:40", "display:flex", "align-items:flex-end", "justify-content:center");
+  includes(css, ".t3-comp-bubble.is-wide.is-right-dock{", ".t3-comp-bubble.is-wide.is-above-mascot{", ".t3-comp-bubble.is-right-dock.is-stacked");
+
+  // Mascot button stays clickable to close and reopen.
+  const mascotBtn = host.querySelector(".t3-comp-mascot-btn");
+  mascotBtn.dispatch("click", { target: mascotBtn });
+  await sleep(20);
+  eq(bubble(h).querySelector(".t3-comp-bubble"), null, "clicking mascot closes bubble");
+  mascotBtn.dispatch("click", { target: mascotBtn });
+  await sleep(30);
+  const reopened = bubble(h).querySelector(".t3-comp-bubble");
+  ok(reopened && reopened.classList.contains("is-right-dock") && reopened.classList.contains("is-stacked"), "reopening restores right-dock stacked classes");
+
+  // Dragging wider past 700px switches to dual-column layout.
+  const handle = reopened.querySelector(".t3-comp-resize-handle");
+  ok(handle, "resize handle present");
+  reopened._rect.width = 516;
+  handle.dispatch("pointerdown", { clientX: 600, pointerId: 70, preventDefault() {} });
+  handle.dispatch("pointermove", { clientX: 356 });
+  eq(reopened.style.width, "760px");
+  ok(!reopened.classList.contains("is-stacked"), "dragging >= 700px removes is-stacked");
+  handle.dispatch("pointerup", { pointerId: 70 });
+
+  // Reset inline width and simulate collapsing T3 right sidebar / wider viewport (>= 700px avail).
+  reopened.style.width = "";
+  h.window.innerWidth = 2400;
+  h.fireWindow("resize", {});
+  await sleep(30);
+  eq(host.dataset.bubblePlacement, "right");
+  eq(host.style.getPropertyValue("--t3-comp-right-w"), "835px");
+  ok(reopened.classList.contains("is-right-dock") && !reopened.classList.contains("is-stacked"), "rightAvail >= 700px restores dual-column");
+
+  // Navigate to /settings (no composer) -> keep open right-dock bubble steady.
+  h.window.location.pathname = "/settings";
+  m.shell.remove();
+  h.fireWindow("resize", {});
+  await sleep(30);
+  eq(host.hidden, false, "bubble host stays visible on /settings");
+  eq(host.dataset.bubblePlacement, "right", "placement preserved on /settings");
+  eq(host.style.getPropertyValue("--t3-comp-right-w"), "835px", "right width preserved on /settings");
+  ok(reopened.classList.contains("is-right-dock"), "is-right-dock preserved on /settings");
+
+  // Back to chat route with narrow viewport -> above-mascot fallback strictly above mascot head.
+  h.window.location.pathname = "/chat/thread-1";
+  const m2 = h.mountComposer();
+  m2.shell._rect = { width: 600, height: 80, top: 500, right: 900, bottom: 580, left: 300, x: 300, y: 500 };
+  h.window.innerWidth = 1100;
+  h.window.innerHeight = 900;
+  h.fireWindow("resize", {});
+  await sleep(30);
+  eq(host.dataset.bubblePlacement, "above");
+  ok(reopened.classList.contains("is-above-mascot"), "narrow viewport applies is-above-mascot");
+  ok(!reopened.classList.contains("is-right-dock"), "narrow viewport clears is-right-dock");
+  ok(!reopened.classList.contains("is-stacked"), "narrow viewport clears is-stacked");
+  const hostTop = Number.parseFloat(host.style.top);
+  const aboveBottom = Number.parseFloat(host.style.getPropertyValue("--t3-comp-above-bottom"));
+  ok(aboveBottom > 900 - hostTop, `above bottom ${aboveBottom} must exceed vh - hostTop ${900 - hostTop}`);
+});
+
+test("V70-02: 2.5D Claude mascot embeds webp body, removes crispEdges, keeps tokens/feet/badges and GPU motion guards", async () => {
+  const h = await mounted();
+  const svg = h.hooks.renderClaudePixelSvg("complete", true);
+  includes(svg, "data:image/webp", "t3-comp-claude-blink", "t3-comp-claude-body", "#d97757", "#e6896b", "#b85a3d", 'stroke="#18181b"');
+  excludes(svg, 'shape-rendering="crispEdges"', "#8a3f27", "<span");
+  eq(svg.match(/t3-comp-claude-foot/g)?.length, 4);
+  assert.doesNotMatch(svg, /https?:\/\//);
+  const vb = svg.match(/viewBox="(\d+)\s+(\d+)\s+(\d+)\s+(\d+)"/);
+  ok(vb && Number(vb[3]) > Number(vb[4]), "2.5D claude svg remains wide");
+  for (const [state, token] of [["missing_items", ">!</text>"], ["waiting_user", ">?</text>"], ["checking", "t3-comp-think-dot"], ["running", "t3-comp-think-dot"], ["verifying", "t3-comp-think-dot"]]) {
+    includes(h.hooks.renderClaudePixelSvg(state, true), token);
+  }
+  const css = cssOf(h);
+  includes(css, ".t3-comp-claude-blink", ".t3-comp-lively .t3-comp-claude-body", "t3-comp-claude-breathe", "t3-comp-claude-blink");
+  const motionOff = css.match(/\.t3-comp-motion-off[^{]*\{animation:none!important\}/g)?.join("\n") ?? "";
+  includes(motionOff, ".t3-comp-claude-body", ".t3-comp-claude-blink");
+  const reduced = css.match(/@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\}\}/)?.[0] ?? "";
+  includes(reduced, ".t3-comp-mascot-host *");
+});
+
+test("V70-03: right-dock stacked topbar exposes discoverable close button that closes the bubble", async t => {
+  const h = createHarness();
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2081;
+  h.window.innerHeight = 1024;
+  h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h);
+  t.after(() => h.instance.dispose());
+
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.fireWindow("resize", {});
+  await sleep(30);
+  openBubble(h);
+  await sleep(30);
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root && root.classList.contains("is-right-dock") && root.classList.contains("is-stacked"), "stacked right-dock active");
+  const closeBtn = root.querySelector('[data-bubble-action="close"]');
+  ok(closeBtn, "close button discoverable inside topbar");
+  const css = cssOf(h);
+  includes(css, '.t3-comp-icon-btn[data-bubble-action="close"]{');
+  bubble(h).dispatch("click", { target: closeBtn });
+  await sleep(20);
+  eq(bubble(h).querySelector(".t3-comp-bubble"), null, "clicking close button closes right-dock bubble");
 });

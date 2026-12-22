@@ -1,9 +1,9 @@
-// Mascot anchoring at the main composer top-right edge, dual skin.
-// Muse 3D plush PNGs are bundled as data URLs (esbuild png loader).
-// Claude skin is a classic pixel SVG drawn inline — no network assets.
+// Mascot anchoring at the main composer top-right edge, dual 2.5D skins.
+// Muse 3D plush PNGs and Claude 2.5D clay webp are bundled as data URLs.
 
 import type { CompanionSkin, CompanionVerdict } from "./types";
 import { createMascotHybrid, type MascotHybridController } from "./muse-hybrid";
+import claude25dBodyUrl from "../../../plugins/t3-hub-companion/assets/claude-25d-body.webp";
 import museAskUrl from "../../../plugins/t3-hub-companion/assets/muse-ask.png";
 import museCheckingUrl from "../../../plugins/t3-hub-companion/assets/muse-checking.png";
 import museOkUrl from "../../../plugins/t3-hub-companion/assets/muse-ok.png";
@@ -11,41 +11,18 @@ import museWarnUrl from "../../../plugins/t3-hub-companion/assets/muse-warn.png"
 
 export type MascotSkin = CompanionSkin;
 export type MascotVisualState =
-  | "idle"
-  | "rewrite"
-  | "complete"
-  | "checking"
-  | "running"
-  | "verifying"
-  | "missing_items"
-  | "waiting_user"
-  | "blocked"
-  | "insufficient_evidence";
+  | "idle" | "rewrite" | "complete" | "checking" | "running" | "verifying"
+  | "missing_items" | "waiting_user" | "blocked" | "insufficient_evidence";
 
-export const MUSE_ASSETS = {
-  ask: museAskUrl,
-  checking: museCheckingUrl,
-  ok: museOkUrl,
-  warn: museWarnUrl,
-} as const;
+export const MUSE_ASSETS = { ask: museAskUrl, checking: museCheckingUrl, ok: museOkUrl, warn: museWarnUrl } as const;
 
 /** complete -> ask (glasses); idle/rewrite -> ok; checking-family -> checking; warn-family -> warn. */
 export function selectMuseAsset(state: MascotVisualState): string {
   switch (state) {
-    case "complete":
-      return museAskUrl;
-    case "checking":
-    case "running":
-    case "verifying":
-      return museCheckingUrl;
-    case "missing_items":
-    case "waiting_user":
-    case "blocked":
-    case "insufficient_evidence":
-      return museWarnUrl;
-    case "idle":
-    case "rewrite":
-      return museOkUrl;
+    case "complete": return museAskUrl;
+    case "checking": case "running": case "verifying": return museCheckingUrl;
+    case "missing_items": case "waiting_user": case "blocked": case "insufficient_evidence": return museWarnUrl;
+    case "idle": case "rewrite": return museOkUrl;
   }
 }
 
@@ -87,7 +64,7 @@ function isCheckingState(state: MascotVisualState): boolean {
   return state === "checking" || state === "running" || state === "verifying";
 }
 
-/** Classic pixel Claude: #d97757 body, #e6896b top light, #b85a3d base shade, 4 feet on the border. */
+/** 2.5D matte-clay Claude: #d97757/#e6896b/#b85a3d tokens, transparent webp body, 4 foot shadows, crisp vector face. */
 export function renderClaudePixelSvg(state: MascotVisualState, lively = true): string {
   const checking = isCheckingState(state);
   const complete = state === "complete";
@@ -95,23 +72,45 @@ export function renderClaudePixelSvg(state: MascotVisualState, lively = true): s
   const badge = stateBadge(state);
   const badgeFill = state === "waiting_user" ? "#7c3aed" : "#b45309";
   const badgeText = badge
-    ? `<g class="t3-comp-mascot-badge-svg"><rect x="46" y="1" width="13" height="13" rx="3" fill="${badgeFill}"/><text x="52.5" y="11" text-anchor="middle" font-size="10" font-weight="700" fill="#ffffff" font-family="monospace">${badge}</text></g>`
+    ? `<g class="t3-comp-mascot-badge-svg"><rect x="59" y="1" width="16" height="16" rx="5" fill="${badgeFill}" filter="url(#t3c-shadow)"/><text x="67" y="12.6" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,sans-serif">${badge}</text></g>`
     : "";
   const glasses = complete
-    ? `<g fill="rgba(255,255,255,0.2)" stroke="#18181b" stroke-width="1.6"><rect x="15" y="12" width="10" height="12"/><rect x="33" y="12" width="10" height="12"/><path d="M25 17h8M10 17h5M43 17h5" stroke="#18181b"/></g>`
+    ? `<g fill="rgba(255,255,255,0.22)" stroke="#18181b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="20.6" y="17.8" width="12.2" height="13.6" rx="4.2"/><rect x="39.1" y="17.8" width="12.2" height="13.6" rx="4.2"/><path d="M32.8 23.6h6.3M14 23.2h6.6M51.3 23.2h7.2" fill="none"/></g>`
     : "";
-  const thinkDot = checking ? `<circle class="t3-comp-think-dot" cx="54" cy="7" r="3" fill="#60a5fa"/>` : "";
+  const thinkDot = checking
+    ? `<g class="t3-comp-think-dot"><circle cx="67" cy="9" r="5.2" fill="rgba(96,165,250,0.28)"/><circle cx="67" cy="9" r="3.1" fill="#60a5fa"/><circle cx="66" cy="8" r="1" fill="#eff6ff" opacity="0.9"/></g>`
+    : "";
   const livelyClass = lively ? " t3-comp-lively-svg" : "";
-  return `<svg class="t3-comp-claude-svg${livelyClass}" viewBox="0 0 60 44" shape-rendering="crispEdges" aria-hidden="true" focusable="false">` +
-    `<rect x="4" y="14" width="6" height="7" fill="#d97757"/><rect x="4" y="14" width="6" height="2" fill="#e6896b"/>` +
-    `<g class="t3-comp-claude-arm-r"><rect x="48" y="14" width="6" height="7" fill="#d97757"/><rect x="48" y="14" width="6" height="2" fill="#e6896b"/></g>` +
-    `<rect x="10" y="8" width="38" height="22" fill="#d97757"/>` +
-    `<rect x="10" y="8" width="38" height="3" fill="#e6896b"/>` +
-    `<rect x="10" y="27" width="38" height="3" fill="#b85a3d"/>` +
-    `<g class="t3-comp-claude-eyes" fill="#18181b"><rect x="${18 + eyeShift}" y="14" width="4" height="8"/><rect x="${36 + eyeShift}" y="14" width="4" height="8"/></g>` +
-    `${glasses}${thinkDot}` +
-    `<g fill="#d97757"><rect class="t3-comp-claude-foot" x="13" y="30" width="4" height="8"/><rect class="t3-comp-claude-foot" x="19" y="30" width="4" height="8"/><rect class="t3-comp-claude-foot" x="35" y="30" width="4" height="8"/><rect class="t3-comp-claude-foot" x="41" y="30" width="4" height="8"/></g>` +
-    `<g fill="#b85a3d"><rect x="13" y="36" width="4" height="2"/><rect x="19" y="36" width="4" height="2"/><rect x="35" y="36" width="4" height="2"/><rect x="41" y="36" width="4" height="2"/></g>${badgeText}</svg>`;
+  return `<svg class="t3-comp-claude-svg${livelyClass}" viewBox="0 0 80 58" aria-hidden="true" focusable="false">` +
+    `<defs><filter id="t3c-shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="1.4" stdDeviation="1.4" flood-color="#b85a3d" flood-opacity="0.28"/></filter>` +
+    `<linearGradient id="t3c-eye" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3d2217"/><stop offset="100%" stop-color="#18181b"/></linearGradient>` +
+    `<linearGradient id="t3c-clay" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#e6896b"/><stop offset="55%" stop-color="#d97757"/><stop offset="100%" stop-color="#b85a3d"/></linearGradient>` +
+    `<radialGradient id="t3c-perch" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#18181b" stop-opacity="0.24"/><stop offset="70%" stop-color="#b85a3d" stop-opacity="0.09"/><stop offset="100%" stop-color="#b85a3d" stop-opacity="0"/></radialGradient></defs>` +
+    `<ellipse cx="40" cy="51.2" rx="28" ry="4.4" fill="url(#t3c-perch)"/>` +
+    `<g fill="rgba(184,90,61,0.22)"><ellipse class="t3-comp-claude-foot" cx="20" cy="48.8" rx="4.4" ry="1.8"/><ellipse class="t3-comp-claude-foot" cx="30.1" cy="49" rx="4.4" ry="1.8"/><ellipse class="t3-comp-claude-foot" cx="49.6" cy="50" rx="4.6" ry="1.9"/><ellipse class="t3-comp-claude-foot" cx="59.7" cy="50.2" rx="4.6" ry="1.9"/></g>` +
+    `<g class="t3-comp-claude-body" filter="url(#t3c-shadow)"><image href="${claude25dBodyUrl}" x="3" y="4" width="74" height="47.5" preserveAspectRatio="xMidYMid meet"/>` +
+    `<g class="t3-comp-claude-arm-r"><circle cx="71.8" cy="31" r="4.2" fill="url(#t3c-clay)" opacity="0.01"/></g>` +
+    `<ellipse cx="21.5" cy="31.5" rx="4.2" ry="2.2" fill="#fb7185" opacity="0.34"/><ellipse cx="50.5" cy="31.5" rx="4.2" ry="2.2" fill="#fb7185" opacity="0.34"/>` +
+    `<g class="t3-comp-claude-eyes"><g class="t3-comp-claude-blink">` +
+    `<rect x="${24 + eyeShift}" y="19.5" width="5.4" height="10.2" rx="2.7" fill="url(#t3c-eye)"/><circle cx="${25.7 + eyeShift}" cy="22.1" r="1.2" fill="#ffffff" opacity="0.92"/><circle cx="${27.8 + eyeShift}" cy="26.5" r="0.55" fill="#ffffff" opacity="0.55"/>` +
+    `<rect x="${42.5 + eyeShift}" y="19.5" width="5.4" height="10.2" rx="2.7" fill="url(#t3c-eye)"/><circle cx="${44.2 + eyeShift}" cy="22.1" r="1.2" fill="#ffffff" opacity="0.92"/><circle cx="${46.3 + eyeShift}" cy="26.5" r="0.55" fill="#ffffff" opacity="0.55"/>` +
+    `</g></g>${glasses}</g>${thinkDot}${badgeText}</svg>`;
+}
+
+/** Sync right-dock / above-mascot / stacked classes onto the mounted bubble element. */
+export function syncBubblePlacementClasses(el: Element | null | undefined, host: HTMLElement | null | undefined): void {
+  if (!el || !host) return;
+  const placement = host.dataset?.["bubblePlacement"] ?? "";
+  const isRight = placement === "right";
+  const isAbove = placement === "above";
+  el.classList?.toggle?.("is-right-dock", isRight);
+  el.classList?.toggle?.("is-above-mascot", isAbove);
+  if (!isRight) { el.classList?.toggle?.("is-stacked", false); return; }
+  const h = el as HTMLElement;
+  const rawW = (h.style?.width || "").trim() || (host.style?.getPropertyValue?.("--t3-comp-right-w") ?? "").trim();
+  const parsed = Number.parseFloat(rawW);
+  const px = Number.isFinite(parsed) && parsed > 0 ? parsed : 516;
+  el.classList?.toggle?.("is-stacked", px < 700);
 }
 
 // ---- anchoring ------------------------------------------------------------
@@ -126,27 +125,16 @@ const EXCLUDE_SELECTORS: readonly string[] = [
 ];
 
 function safeClosest(el: Element, selector: string): Element | null {
-  try {
-    return el.closest?.(selector) ?? null;
-  } catch {
-    return null;
-  }
+  try { return el.closest?.(selector) ?? null; } catch { return null; }
 }
-
 function rectOf(el: Element): { width: number; height: number; top: number; right: number; bottom: number; left: number } | null {
   try {
     const r = el.getBoundingClientRect?.();
-    if (!r) return null;
-    return { width: r.width, height: r.height, top: r.top, right: r.right, bottom: r.bottom, left: r.left };
-  } catch {
-    return null;
-  }
+    return r ? { width: r.width, height: r.height, top: r.top, right: r.right, bottom: r.bottom, left: r.left } : null;
+  } catch { return null; }
 }
-
 export function isComposerExcluded(el: Element): boolean {
-  for (const sel of EXCLUDE_SELECTORS) {
-    if (safeClosest(el, sel)) return true;
-  }
+  for (const sel of EXCLUDE_SELECTORS) if (safeClosest(el, sel)) return true;
   return false;
 }
 
@@ -366,12 +354,22 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       hybrid?.syncVisibility(); return;
     }
     sawShell = true; host.hidden = false; button.hidden = false; microPillEl.hidden = !microPillEl.textContent;
-    if (skin === "muse-3d") {
-      host.style.left = `${Math.max(0, rect.right - 88)}px`;
-      host.style.top = `${Math.max(0, rect.top - 64)}px`;
-    } else {
-      host.style.left = `${Math.max(0, rect.right - 66)}px`;
-      host.style.top = `${Math.max(0, rect.top - 52)}px`;
+    const hostLeft = skin === "muse-3d" ? Math.max(0, rect.right - 88) : Math.max(0, rect.right - 66);
+    const hostTop = skin === "muse-3d" ? Math.max(0, rect.top - 64) : Math.max(0, rect.top - 52);
+    host.style.left = `${hostLeft}px`; host.style.top = `${hostTop}px`;
+    const vw = view?.innerWidth || 0, vh = view?.innerHeight || 0;
+    if (vw > 0) {
+      const mascotRight = Math.max(rect.right, hostLeft + (skin === "muse-3d" ? 80 : 64));
+      const rightAvail = Math.floor(vw - mascotRight - 24);
+      if (rightAvail >= 400) {
+        host.dataset["bubblePlacement"] = "right";
+        host.style.setProperty?.("--t3-comp-right-w", `${Math.min(920, rightAvail)}px`);
+      } else {
+        host.dataset["bubblePlacement"] = "above";
+        host.style.setProperty?.("--t3-comp-above-bottom", `${Math.max(162, Math.round(vh - hostTop + 14))}px`);
+        host.style.setProperty?.("--t3-comp-above-max-h", `${Math.max(280, Math.round(hostTop - 68))}px`);
+      }
+      syncBubblePlacementClasses(bubbleHost.querySelector?.(".t3-comp-bubble"), host);
     }
     hybrid?.syncVisibility();
     if (skin === "muse-3d" && hybrid) {
@@ -389,20 +387,10 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   const schedule = (): void => {
     if (disposed) return;
     if (typeof requestAnimationFrame === "function") {
-      if (!rafId) {
-        rafId = requestAnimationFrame(() => {
-          rafId = 0;
-          position();
-        });
-      }
+      if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; position(); });
       return;
     }
-    if (!timer) {
-      timer = setTimeout(() => {
-        timer = null;
-        position();
-      }, 50);
-    }
+    if (!timer) timer = setTimeout(() => { timer = null; position(); }, 50);
   };
 
   const view = doc.defaultView ?? (typeof window !== "undefined" ? window : null);

@@ -4,6 +4,7 @@
 import type { CompanionFinal, CompanionRoute } from "./types";
 import { draftLabel } from "./chat-view";
 import { plainDraftText } from "./chat-history";
+import { syncBubblePlacementClasses } from "./mascot-anchor";
 import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, renderBubbleTopMarkup, renderBubbleTrayMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel } from "./bubble-render";
 
 export type { BubbleEscHelpers, BubbleMenuModel, BubbleTone, BubbleViewModel };
@@ -176,11 +177,15 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       } catch {}
       const onMove = (me: Event): void => {
         const cx = typeof (me as PointerEvent).clientX === "number" ? (me as PointerEvent).clientX : startX;
-        const maxW = startW > 640 ? 1040 : 640;
+        const viewW = root.ownerDocument?.defaultView?.innerWidth || 0;
+        const maxW = root.classList?.contains?.("is-right-dock") && viewW > 0
+          ? Math.max(340, Math.min(1040, viewW - 24))
+          : (startW > 640 ? 1040 : 640);
         const w = Math.max(340, Math.min(maxW, Math.round(startW + (startX - cx))));
         try {
           if (root.style) root.style.width = `${w}px`;
         } catch {}
+        syncBubblePlacementClasses(root, host.parentElement);
       };
       const onEnd = (): void => { endDrag(); };
       handle.addEventListener?.("pointermove", onMove);
@@ -374,6 +379,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     s.root.classList?.toggle?.("is-wide", true);
     s.root.classList?.toggle?.("is-compact", false);
     s.root.classList?.toggle?.("is-board-open", !isChat);
+    syncBubblePlacementClasses(s.root, host.parentElement);
     s.root.setAttribute("aria-label", vm.title);
     setHidden(s.splitBody, false);
     setHidden(s.paneChat, false);
