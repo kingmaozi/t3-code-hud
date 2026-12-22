@@ -201,13 +201,18 @@ pub(crate) fn columns(db: &Connection, table: &str) -> Result<HashSet<String>> {
         .query_map([table], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
+const MAX_OMITTED_LIVE_IDS: usize = 65_536;
+
 struct Batch {
     sequence: i64,
     state: State,
-    rows: Vec<Incoming>,
+    rows: Vec<(Incoming, bool)>,
     full: bool,
+    windowed: bool,
+    omitted_streaming: bool,
+    omitted_live_ids: Option<Vec<String>>,
 }
-fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
+fn local_batch(db: &Connection, thread: &str, old: &Cursor, force_full: bool) -> Result<Batch> {
     // Digest IDs cannot be looked up in the source projection.
     let mut ids: HashSet<String> = old
         .pending
@@ -232,7 +237,10 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
         sequence: old.sequence,
         state: local_state(db, thread)?,
         rows: vec![],
-        full: ids.len() != old.pending.len(),
+        full: force_full || ids.len() != old.pending.len(),
+        windowed: false,
+        omitted_streaming: false,
+        omitted_live_ids: None,
     };
     for result in stmt.query_map(params![thread, old.sequence], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
@@ -287,7 +295,7 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
         if !value.is_object() {
             let mut bad = Incoming::human(&id, 0, "");
             bad.deleted = true;
-            batch.rows.push(bad);
+            batch.rows.push((bad, false));
             continue;
         }
         value["messageId"] = id.into();
@@ -305,12 +313,12 @@ fn local_batch(db: &Connection, thread: &str, old: &Cursor) -> Result<Batch> {
         if let Some(version) = row.get::<_, Option<i64>>(5)? {
             value["version"] = version.into();
         }
-        batch.rows.push(parse(&value, row.get(6)?)?);
+        batch.rows.push((parse(&value, row.get(6)?)?, false));
     }
     for id in ids {
         let mut gone = Incoming::human(&id, 0, "");
         gone.deleted = true;
-        batch.rows.push(gone);
+        batch.rows.push((gone, false));
     }
     Ok(batch)
 }
@@ -349,11 +357,18 @@ impl Store {
         if scope.environment_id != "local" {
             return Err(Error::Invalid);
         }
-        let old = cursor(&self.db, &scope.canonical()?)?;
+        let key = scope.canonical()?;
+        let old = cursor(&self.db, &key)?;
+        let force_full = old.blocked > 0
+            && !self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM active_blocked_messages WHERE scope_key=?)",
+                [&key],
+                |r| r.get::<_, bool>(0),
+            )?;
         let mut source =
             t3_telemetry::store::open_readonly_sqlite(path)?.ok_or(Error::Unavailable)?;
         let snapshot = source.transaction()?;
-        let batch = local_batch(&snapshot, &scope.thread_id, &old)?;
+        let batch = local_batch(&snapshot, &scope.thread_id, &old, force_full)?;
         snapshot.commit()?;
         self.apply_batch(scope, old, batch)
     }
@@ -386,7 +401,7 @@ impl Store {
             .as_array()
             .ok_or(Error::Invalid)?
             .iter()
-            .map(|v| parse(v, true))
+            .map(|v| Ok((parse(v, true)?, v["clipped"] == true)))
             .collect::<Result<Vec<_>>>()?;
         let state = if json["waitingUser"] == true {
             State::WaitingUser
@@ -397,6 +412,31 @@ impl Store {
         } else {
             State::CandidateDone
         };
+        let full = json["full"] == true;
+        let windowed = !full && json["windowed"] == true;
+        let omitted_streaming = json["omittedStreaming"] == true;
+        let omitted_live_ids = match json.get("omittedMessageIds") {
+            None => None,
+            Some(value) => {
+                let arr = value.as_array().ok_or(Error::Invalid)?;
+                if arr.len() > MAX_OMITTED_LIVE_IDS {
+                    return Err(Error::Invalid);
+                }
+                let mut ids = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let raw_id = item.as_str().ok_or(Error::Invalid)?;
+                    if raw_id.trim().is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    ids.push(raw_id.to_owned());
+                }
+                if windowed && json["omittedMessageIdsComplete"] == true {
+                    Some(ids)
+                } else {
+                    None
+                }
+            }
+        };
         self.apply_batch(
             scope,
             old,
@@ -404,7 +444,10 @@ impl Store {
                 sequence,
                 state,
                 rows,
-                full: json["full"] == true,
+                full,
+                windowed,
+                omitted_streaming,
+                omitted_live_ids,
             },
         )
     }
@@ -422,7 +465,13 @@ impl Store {
             changed: 0,
             observed_at: Instant::now(),
         };
-        if batch.sequence == old.sequence && old.pending.is_empty() {
+        let needs_legacy_backfill = old.blocked > 0
+            && !self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM active_blocked_messages WHERE scope_key=?)",
+                [&key],
+                |r| r.get::<_, bool>(0),
+            )?;
+        if batch.sequence == old.sequence && old.pending.is_empty() && !needs_legacy_backfill {
             report.blocked = old.blocked;
             return Ok(report);
         }
@@ -435,14 +484,57 @@ impl Store {
         if current.sequence != old.sequence || current.pending != old.pending {
             return Err(Error::CasConflict);
         }
+        let active_before: i64 = tx.query_row(
+            "SELECT count(*) FROM active_blocked_messages WHERE scope_key=?",
+            [&key],
+            |r| r.get(0),
+        )?;
+        let mut had_legacy_untracked_blocked = false;
+        if old.blocked > 0 && active_before == 0 {
+            let seeded = tx.execute(
+                "INSERT OR IGNORE INTO active_blocked_messages(scope_key,message_id) \
+                 SELECT DISTINCT b.scope_key,b.message_id FROM blocked_messages b \
+                 WHERE b.scope_key=? \
+                   AND NOT EXISTS(SELECT 1 FROM companion_messages m \
+                     WHERE m.scope_key=b.scope_key AND m.message_id=b.message_id AND m.deleted=0)",
+                [&key],
+            )?;
+            let has_blocked_history: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocked_messages WHERE scope_key=?)",
+                [&key],
+                |r| r.get(0),
+            )?;
+            had_legacy_untracked_blocked = seeded == 0 && !has_blocked_history;
+        }
         let mut pending_l2 = store::v3::read_l2_pending_attempt(&tx, scope)?;
         let mapped = batch
             .rows
             .iter()
-            .map(|r| store::normalize_message_id(&key, vault, &r.message_id))
+            .map(|(r, _)| store::normalize_message_id(&key, vault, &r.message_id))
             .collect::<Result<Vec<_>>>()?;
-        if batch.full {
-            let seen: HashSet<_> = mapped.iter().map(String::as_str).collect();
+        let omitted_mapped = batch
+            .omitted_live_ids
+            .as_ref()
+            .map(|ids| {
+                ids.iter()
+                    .map(|raw_id| store::normalize_message_id(&key, vault, raw_id))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let has_complete_live_ids = batch.full || omitted_mapped.is_some();
+        if has_complete_live_ids {
+            let mut live_ids: HashSet<&str> = batch
+                .rows
+                .iter()
+                .zip(&mapped)
+                .filter(|((row, _), _)| !row.deleted)
+                .map(|(_, id)| id.as_str())
+                .collect();
+            if !batch.full
+                && let Some(omitted) = omitted_mapped.as_ref()
+            {
+                live_ids.extend(omitted.iter().map(String::as_str));
+            }
             let ids = tx
                 .prepare(
                     "SELECT message_id FROM companion_messages WHERE scope_key=? AND deleted=0",
@@ -450,8 +542,21 @@ impl Store {
                 .query_map([&key], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
-                if !seen.contains(id.as_str()) {
+                if !live_ids.contains(id.as_str()) {
                     store::remove(&tx, &key, &id)?;
+                    report.changed += 1;
+                }
+            }
+            let blocked_ids = tx
+                .prepare("SELECT message_id FROM active_blocked_messages WHERE scope_key=?")?
+                .query_map([&key], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in blocked_ids {
+                if !live_ids.contains(id.as_str()) {
+                    tx.execute(
+                        "DELETE FROM active_blocked_messages WHERE scope_key=? AND message_id=?",
+                        params![&key, &id],
+                    )?;
                     report.changed += 1;
                 }
             }
@@ -461,7 +566,7 @@ impl Store {
             && pending.matched_message_id.is_none()
         {
             let mut best: Option<((bool, i64, usize), String)> = None;
-            for (idx, (row, id)) in batch.rows.iter().zip(&mapped).enumerate() {
+            for (idx, ((row, _), id)) in batch.rows.iter().zip(&mapped).enumerate() {
                 if row.deleted
                     || row.role != "user"
                     || !matches!(row.actor, Actor::Human | Actor::CompanionAuto)
@@ -486,13 +591,20 @@ impl Store {
         } else {
             None
         };
-        for (row, id) in batch.rows.iter_mut().zip(&mapped) {
+        for ((row, clipped), id) in batch.rows.iter_mut().zip(&mapped) {
             // The cursor orders projection removals, including those with no
             // message version. Preserve the last known version on the tombstone.
             if row.deleted {
                 if tx.query_row("SELECT EXISTS(SELECT 1 FROM companion_messages WHERE scope_key=? AND message_id=? AND deleted=0)",params![key,id],|r|r.get::<_,bool>(0))?{
                     store::remove(&tx,&key,id)?;
                     report.changed+=1;
+                }
+                if tx.execute(
+                    "DELETE FROM active_blocked_messages WHERE scope_key=? AND message_id=?",
+                    params![&key, id],
+                )? > 0
+                {
+                    report.changed += 1;
                 }
                 continue;
             }
@@ -516,7 +628,7 @@ impl Store {
                     bind_attempt_id = Some(pending.attempt_id.clone());
                 }
             }
-            match Store::apply_message(&tx, vault, &key, id, row) {
+            match Store::apply_message(&tx, vault, &key, id, row, *clipped) {
                 Ok(changed) => {
                     report.changed += usize::from(changed);
                     if let Some(attempt_id) = bind_attempt_id {
@@ -526,15 +638,47 @@ impl Store {
                         }
                     }
                 }
-                Err(Error::Blocked) => report.blocked += 1,
+                Err(Error::Blocked) => {}
                 Err(e) => return Err(e),
+            }
+        }
+        if batch.windowed && !batch.omitted_streaming {
+            let live_streaming_ids: HashSet<&str> = batch
+                .rows
+                .iter()
+                .zip(&mapped)
+                .filter(|((row, _), _)| !row.deleted && row.streaming)
+                .map(|(_, id)| id.as_str())
+                .collect();
+            let stale_streaming_ids = tx
+                .prepare(
+                    "SELECT message_id FROM companion_messages \
+                     WHERE scope_key=? AND deleted=0 AND streaming_state=1",
+                )?
+                .query_map([&key], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in stale_streaming_ids {
+                if !live_streaming_ids.contains(id.as_str()) {
+                    tx.execute(
+                        "UPDATE companion_messages SET streaming_state=0 \
+                         WHERE scope_key=? AND message_id=? AND deleted=0 AND streaming_state=1",
+                        params![&key, &id],
+                    )?;
+                    report.changed += 1;
+                }
             }
         }
         let pending=tx.prepare("SELECT message_id FROM companion_messages WHERE scope_key=? AND streaming_state=1 AND deleted=0 ORDER BY seq")?.query_map([&key],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         if !pending.is_empty() && report.state == State::CandidateDone {
             report.state = State::Running;
         }
-        if batch.sequence == old.sequence {
+        let active_blocked: i64 = tx.query_row(
+            "SELECT count(*) FROM active_blocked_messages WHERE scope_key=?",
+            [&key],
+            |r| r.get(0),
+        )?;
+        report.blocked = usize::try_from(active_blocked).map_err(|_| Error::Invalid)?;
+        if had_legacy_untracked_blocked && !has_complete_live_ids {
             report.blocked = report.blocked.max(old.blocked);
         }
         tx.execute(

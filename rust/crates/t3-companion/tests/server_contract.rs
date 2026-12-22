@@ -1,14 +1,23 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
-    path::PathBuf,
-    sync::{Arc, atomic::AtomicBool},
+    io::{BufRead, BufReader, Write},
+    os::unix::{
+        fs::{PermissionsExt, symlink},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 use t3_companion::{
     config::Settings,
     runner::{CompanionRunner, Output, Usage},
-    server::{Service, bind},
+    server::{Service, bind, serve},
     *,
 };
 
@@ -284,5 +293,176 @@ fn running_director_uses_local_brief_and_preserves_turn_end_review() -> Result<(
         service.dispatch("companion:brief:get", &p)["brief"]["ctoMode"],
         "milestone"
     );
+    Ok(())
+}
+
+fn uds_call_line(socket: &Path, req_line: &[u8]) -> Result<Value> {
+    let mut client = UnixStream::connect(socket)?;
+    client.set_read_timeout(Some(Duration::from_secs(15)))?;
+    client.set_write_timeout(Some(Duration::from_secs(15)))?;
+    let write_err = client
+        .write_all(req_line)
+        .and_then(|()| client.flush())
+        .err();
+    let mut raw = String::new();
+    let read_res = BufReader::new(&client).read_line(&mut raw);
+    assert!(
+        write_err.is_none(),
+        "uds write failed ({} bytes): write_err={write_err:?}, read_res={read_res:?}, raw_len={}",
+        req_line.len(),
+        raw.len()
+    );
+    let n = read_res?;
+    assert!(
+        n > 0 && !raw.trim().is_empty(),
+        "uds returned empty EOF response ({} bytes)",
+        req_line.len()
+    );
+    Ok(serde_json::from_str(&raw)?)
+}
+
+#[test]
+fn uds_serve_handles_large_remote_projection_and_rejects_oversized_line() -> Result<()> {
+    struct ServeGuard {
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<Result<()>>>,
+    }
+    impl ServeGuard {
+        fn shutdown(&mut self) -> Result<()> {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                handle.join().map_err(|_| Error::Unavailable)??;
+            }
+            Ok(())
+        }
+    }
+    impl Drop for ServeGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let dir = Fixture::new("uds-large")?;
+    let socket = dir.0.join("s");
+    let listener = bind(&socket)?;
+    let service = Arc::new(Service::new(&dir.0, Arc::new(Final))?);
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_service = Arc::clone(&service);
+    let server_stop = Arc::clone(&stop);
+    let mut guard = ServeGuard {
+        stop,
+        handle: Some(thread::spawn(move || {
+            serve(listener, server_service, server_stop, None)
+        })),
+    };
+
+    let msg_text = "跨设备同步会话投影样本。".repeat(60);
+    let messages: Vec<Value> = (0..120)
+        .map(|i| {
+            json!({
+                "messageId": format!("m{i}"),
+                "role": if i % 2 == 0 { "user" } else { "assistant" },
+                "createdAt": i64::from(i + 1),
+                "text": msg_text,
+            })
+        })
+        .collect();
+    let mut req_json = serde_json::to_string(&json!({
+        "id": 1,
+        "action": "companion:thread:reportRemoteProjection",
+        "payload": {
+            "environmentId": "remote",
+            "projectId": "p",
+            "worktreeId": "w",
+            "threadId": "t",
+            "projection": {
+                "sequence": 1,
+                "threadId": "t",
+                "messages": messages,
+            },
+        },
+    }))?;
+    req_json.push('\n');
+    assert!(
+        req_json.len() > 260 * 1024,
+        "expected >260 KiB request, got {}",
+        req_json.len()
+    );
+
+    let resp = uds_call_line(&socket, req_json.as_bytes())?;
+    assert_eq!(resp["id"], 1, "{resp}");
+    assert_eq!(resp["result"]["ok"], true, "{resp}");
+    assert_eq!(resp["result"]["sync"]["sequence"], 1, "{resp}");
+    assert_eq!(resp["result"]["sync"]["state"], "candidate_done", "{resp}");
+
+    let mut state_req = serde_json::to_string(&json!({
+        "id": 2,
+        "action": "companion:thread:state",
+        "payload": {
+            "environmentId": "remote",
+            "projectId": "p",
+            "worktreeId": "w",
+            "threadId": "t",
+        },
+    }))?;
+    state_req.push('\n');
+    let state_resp = uds_call_line(&socket, state_req.as_bytes())?;
+    assert_eq!(state_resp["id"], 2, "{state_resp}");
+    assert_eq!(state_resp["result"]["ok"], true, "{state_resp}");
+    assert_eq!(state_resp["result"]["sync"]["sequence"], 1, "{state_resp}");
+
+    let sample_body = "跨设备同步会话投影样本。".repeat(1366);
+    assert!(sample_body.len() > 48 * 1024);
+    let mut redact_req = serde_json::to_string(&json!({
+        "id": 3,
+        "action": "companion:redaction:test",
+        "payload": {
+            "text": sample_body,
+        },
+    }))?;
+    redact_req.push('\n');
+    let redact_resp = uds_call_line(&socket, redact_req.as_bytes())?;
+    assert_eq!(redact_resp["id"], 3, "{redact_resp}");
+    assert_eq!(redact_resp["result"]["ok"], true, "{redact_resp}");
+    let masked_text = redact_resp["result"]["outcome"]["Masked"]["text"]
+        .as_str()
+        .ok_or(Error::Invalid)?;
+    assert!(masked_text.len() > 32 * 1024);
+    assert_eq!(masked_text.len(), sample_body.len());
+    assert_eq!(masked_text, sample_body);
+
+    let mut oversized = Vec::with_capacity(4 * 1024 * 1024 + 256);
+    oversized.extend_from_slice(br#"{"id":4,"action":"companion:status","payload":{"pad":""#);
+    oversized.resize(4 * 1024 * 1024 + 200, b'a');
+    oversized.extend_from_slice(b"\"}}\n");
+    assert!(oversized.len() > 4 * 1024 * 1024 + 128);
+    {
+        let mut client = UnixStream::connect(&socket)?;
+        client.set_read_timeout(Some(Duration::from_secs(15)))?;
+        client.set_write_timeout(Some(Duration::from_secs(15)))?;
+        let _ = client.write_all(&oversized);
+        let _ = client.flush();
+        let mut rejected = String::new();
+        let read_res = BufReader::new(&client).read_line(&mut rejected);
+        assert!(
+            read_res.is_err() || rejected.is_empty(),
+            "expected oversized request to be rejected, got: {rejected}"
+        );
+    }
+
+    let mut status_req = serde_json::to_string(&json!({
+        "id": 5,
+        "action": "companion:status",
+        "payload": {},
+    }))?;
+    status_req.push('\n');
+    let status_resp = uds_call_line(&socket, status_req.as_bytes())?;
+    assert_eq!(status_resp["id"], 5, "{status_resp}");
+    assert_eq!(status_resp["result"]["ok"], true, "{status_resp}");
+
+    guard.shutdown()?;
     Ok(())
 }

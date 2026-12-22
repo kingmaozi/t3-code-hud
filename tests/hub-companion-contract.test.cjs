@@ -11865,7 +11865,7 @@ test("V63-03: real T3 0.1.17 Fiber parses Effect DateTime.Utc, opaque worktreePa
   excludes(JSON.stringify(wtReport), "/Users/remote", "repo-wt");
 });
 
-test("V63-04: idle remote thread schedules [1800, 4500, 8500] followups, cancels remaining on warm, fills on Tab, zero tab:predict", async t => {
+test("V63-04: idle remote thread schedules [2000, 5000, 10000, 18000, 28000] followups, cancels remaining on warm, fills on Tab, zero tab:predict", async t => {
   let warm = false, lastSeq = 0;
   const timers = new Map();
   const h = createHarness({ rpcHandler(a, p) {
@@ -11891,15 +11891,16 @@ test("V63-04: idle remote thread schedules [1800, 4500, 8500] followups, cancels
   h.instance = await mountPlugin(h);
   t.after(() => { h.instance.dispose(); m.shell.remove(); });
   await flushRpc();
-  const rDelays = () => [...timers.values()].filter(ms => [1800, 4500, 8500].includes(ms)).sort((a, b) => a - b);
-  deep(rDelays(), [1800, 4500, 8500], "idle remote thread must schedule [1800, 4500, 8500]");
+  const expectedDelays = [2000, 5000, 10000, 18000, 28000];
+  const rDelays = () => [...timers.values()].filter(ms => expectedDelays.includes(ms)).sort((a, b) => a - b);
+  deep(rDelays(), expectedDelays, "idle remote thread must schedule [2000, 5000, 10000, 18000, 28000]");
   warm = true;
-  const first = [...timers.entries()].find(([, ms]) => ms === 1800);
-  ok(first, "1800ms timer must exist");
+  const first = [...timers.entries()].find(([, ms]) => ms === 2000);
+  ok(first, "2000ms timer must exist");
   timers.delete(first[0]);
   first[0]();
   await flushRpc();
-  deep(rDelays(), [], "remaining remote followup timers must cancel once tabSuggestion arrives");
+  deep(rDelays(), [], "remaining 4 remote followup timers must cancel once tabSuggestion arrives");
   includes(ghostAt(h)?.textContent ?? "", "远端预热建议");
   pressTab(m);
   eq(m.calls.dispatch.length, 1);
@@ -12767,4 +12768,227 @@ test("V63-15: remote mirrored strategyCard overwrites authoritatively after host
   click(h, "refresh");
   await sleep(30);
   excludes(bubble(h).innerHTML, "临时镜像目标15C");
+});
+
+test("V69-01: buildRemoteProjectionPayload clips oversized remote payloads to <= 512 KiB, keeps latest & head/tail, preserves streaming/floor/sequence stability", async () => {
+  const { hooks } = await mounted();
+  const build = hooks.buildRemoteProjectionPayload;
+  const MAX_WIRE = 512 * 1024;
+  const utf8Len = (v) => Buffer.byteLength(JSON.stringify(v), "utf8");
+  const baseTs = 1797775200000;
+
+  // 1) Fast path: normal small projection passes through verbatim and strips forged clipped:true.
+  const smallRaw = {
+    thread: { id: "t-v69-small", projectId: "proj-v69", worktreePath: null },
+    messages: [
+      { id: "s1", role: "user", text: "你好", createdAt: baseTs + 1, clipped: true },
+      { id: "s2", role: "assistant", text: "收到，保持原样。", createdAt: baseTs + 2 },
+    ],
+    runs: [{ status: "completed" }],
+    full: true,
+  };
+  const smallPayload = build(smallRaw, "t-v69-small", "scope-v69-small");
+  eq(smallPayload.full, true, "fast path must keep full:true");
+  for (const field of ["windowed", "omittedStreaming", "omittedMessageIds", "omittedMessageIdsComplete"]) {
+    eq(Object.prototype.hasOwnProperty.call(smallPayload, field), false, `fast path must omit ${field}`);
+  }
+  eq(smallPayload.messages.every((m) => !Object.prototype.hasOwnProperty.call(m, "clipped")), true, "fast path must strip forged clipped flag");
+  eq(JSON.stringify(smallPayload.messages.map((m) => [m.messageId, m.text])), JSON.stringify([["s1", "你好"], ["s2", "收到，保持原样。"]]));
+
+  // 2) Oversized path: 60 long CJK messages + 1 giant 180 KB message (> 900 KB total).
+  const msgs = [];
+  for (let i = 0; i < 60; i++) {
+    msgs.push({
+      id: `m-${i}`,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: `第${i}条远端中文长消息-${"稳".repeat(4200)}`,
+      createdAt: baseTs + i * 10,
+      ...(i === 0 ? { streaming: true } : {}),
+    });
+  }
+  const headMark = "HEAD_GOAL_MARKER_V69";
+  const tailMark = "TAIL_CONCLUSION_MARKER_V69";
+  const giantBody = "A".repeat(16383) + "😀" + "B".repeat(140000) + "😀" + "C".repeat(49151);
+  msgs.push({
+    id: "m-giant",
+    role: "assistant",
+    text: headMark + giantBody.slice(headMark.length, giantBody.length - tailMark.length) + tailMark,
+    createdAt: baseTs + 700,
+  });
+  const bigRaw = {
+    thread: { id: "t-v69-big", projectId: "proj-v69", worktreePath: null },
+    messages: msgs,
+    runs: [{ status: "completed" }],
+    full: true,
+  };
+  ok(utf8Len(msgs) > 900 * 1024, `fixture must exceed 900 KB, got ${utf8Len(msgs)}`);
+  const p1 = build(bigRaw, "t-v69-big", "scope-v69-big");
+  const p2 = build(bigRaw, "t-v69-big", "scope-v69-big");
+  ok(p1, "oversized payload must still build");
+  ok(utf8Len(p1.messages) <= MAX_WIRE, `messages bytes ${utf8Len(p1.messages)} must be <= ${MAX_WIRE}`);
+  ok(utf8Len(p1) <= MAX_WIRE, `full payload bytes ${utf8Len(p1)} must be <= ${MAX_WIRE}`);
+  ok(p1.messages.length < msgs.length && p1.messages.length >= 2, "must drop old messages while keeping recent window");
+  eq(p1.messages.at(-1).messageId, "m-giant", "latest message must be preserved");
+  eq(p1.full, false, "sliding-window drop must emit full:false");
+  eq(p1.windowed, true, "sliding-window drop must emit windowed:true");
+  eq(p1.omittedStreaming, true, "streaming message outside window must set omittedStreaming:true");
+  eq(p1.omittedMessageIdsComplete, true, "sliding-window drop within 256 KiB ID cap must set omittedMessageIdsComplete:true");
+  const expectedOmitted = msgs.slice(0, msgs.length - p1.messages.length).map((m) => m.id);
+  ok(Array.isArray(p1.omittedMessageIds), "omittedMessageIds must be an array");
+  deep(Array.from(p1.omittedMessageIds), expectedOmitted, "omittedMessageIds must equal all omitted non-deleted message IDs");
+  eq(p1.messages.at(-1).clipped, true, "truncated giant message must set clipped:true");
+  eq(p1.messages.slice(0, -1).every((m) => !Object.prototype.hasOwnProperty.call(m, "clipped")), true, "unclipped retained messages must not set clipped");
+  eq(p1.messages[0].messageId, `m-${msgs.length - p1.messages.length}`, "kept window must stay in original chronological order");
+  ok(p1.messages.at(-1).text.startsWith(headMark), "clipped message must keep head goal");
+  ok(p1.messages.at(-1).text.endsWith(tailMark), "clipped message must keep tail conclusion");
+  includes(p1.messages.at(-1).text, "\n…\n");
+  ok(p1.messages.at(-1).text.length <= 65539, `clipped message length ${p1.messages.at(-1).text.length} out of bounds`);
+  eq(p1.running, true, "streaming flag on clipped-out older message must keep running:true");
+  ok(p1.sequence >= baseTs + 700 + msgs.length, "floor must use unclipped maxCreated + totalCount");
+  eq(p2.sequence, p1.sequence, "repeated calls must keep deterministic sequence");
+  deep(p2, p1, "repeated calls must produce identical payload");
+
+  // 2b) Omitted streaming message finishes -> omittedStreaming flips false, running flips false, sequence advances.
+  const msgsDone = msgs.map((m, idx) => (idx === 0 ? { ...m, streaming: false } : m));
+  const pDone = build({ ...bigRaw, messages: msgsDone }, "t-v69-big", "scope-v69-big");
+  eq(pDone.full, false);
+  eq(pDone.windowed, true);
+  eq(pDone.omittedStreaming, false, "settled omitted message must clear omittedStreaming");
+  eq(pDone.running, false, "settled omitted message must clear running");
+  eq(pDone.omittedMessageIdsComplete, true);
+  deep(Array.from(pDone.omittedMessageIds), expectedOmitted);
+  ok(pDone.sequence > p1.sequence, `sequence must advance when omittedStreaming flips (${pDone.sequence} > ${p1.sequence})`);
+
+  // 2c) Omitted message deleted (even with streaming:true) or rolled back -> excluded from omittedMessageIds and sequence advances.
+  const msgsMutated = msgsDone
+    .filter((m) => m.id !== "m-2")
+    .map((m) => (m.id === "m-1" ? { ...m, deleted: true, streaming: true } : m));
+  const pMut = build({ ...bigRaw, messages: msgsMutated }, "t-v69-big", "scope-v69-big");
+  eq(pMut.full, false);
+  eq(pMut.windowed, true);
+  eq(pMut.omittedStreaming, false, "deleted omitted message must not set omittedStreaming");
+  eq(pMut.omittedMessageIdsComplete, true);
+  const keptMutSet = new Set(pMut.messages.map((m) => m.messageId));
+  const expectedMutOmitted = msgsMutated.filter((m) => !m.deleted && !keptMutSet.has(m.id)).map((m) => m.id);
+  deep(Array.from(pMut.omittedMessageIds), expectedMutOmitted, "omittedMessageIds must exclude deleted, rolled-back, and kept messages");
+  eq(pMut.omittedMessageIds.includes("m-1"), false, "deleted omitted message must not appear in omittedMessageIds");
+  eq(pMut.omittedMessageIds.includes("m-2"), false, "rolled-back omitted message must not appear in omittedMessageIds");
+  ok(pMut.sequence > pDone.sequence, `sequence must advance when omittedMessageIds changes (${pMut.sequence} > ${pDone.sequence})`);
+
+  // 3) Single 800 KB giant message: never clipped to empty array, total <= 512 KiB, no lone surrogates.
+  const singleRaw = {
+    thread: { id: "t-v69-one", projectId: "proj-v69", worktreePath: null },
+    messages: [{
+      id: "m-one",
+      role: "assistant",
+      text: "START_" + "x".repeat(16377) + "🚀" + "y".repeat(760000) + "🚀" + "z".repeat(49147) + "_END",
+      createdAt: baseTs + 900,
+    }],
+    runs: [{ status: "completed" }],
+    full: true,
+  };
+  ok(utf8Len(singleRaw.messages) > 800 * 1024, "single message fixture must exceed 800 KB");
+  const single = build(singleRaw, "t-v69-one", "scope-v69-one");
+  eq(single.messages.length, 1, "single oversized message must never clip to []");
+  eq(single.full, true, "single clipped message with zero dropped messages must keep full:true");
+  for (const field of ["windowed", "omittedStreaming", "omittedMessageIds", "omittedMessageIdsComplete"]) {
+    eq(Object.prototype.hasOwnProperty.call(single, field), false, `untruncated single-message clip must omit ${field}`);
+  }
+  eq(single.messages[0].clipped, true, "single clipped message must set clipped:true");
+  ok(utf8Len(single.messages) <= MAX_WIRE && utf8Len(single) <= MAX_WIRE, "single clipped message must fit within 512 KiB");
+  ok(single.messages[0].text.startsWith("START_") && single.messages[0].text.endsWith("_END"));
+  includes(single.messages[0].text, "\n…\n");
+  assert.doesNotMatch(single.messages[0].text, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/, "clip must not split UTF-16 surrogate pairs");
+});
+
+test("V69-02: resolveRemoteProjectRoot falls back to providerSessions in reverse order, rejects invalid paths, and hydrates remote tabSuggestion", async t => {
+  const tid = "thread:v69:provider-sessions";
+  const pid = "proj-v69-ps";
+  const key = v63MirrorKeyRef(tid);
+  const anchorHash = v63MirrorSha256("msg-ps-a1");
+  const readCwds = [];
+  let sessions = [
+    { cwd: "/Users/mac/older-repo" },
+    { workspaceRoot: "/Users/mac/latest-ws" },
+    { cwd: "/Users/mac/../escape", workspaceRoot: "relative/path" },
+    { cwd: "/Users/mac/bad\nroot", workspaceRoot: "/Users/mac/ctrl\x7f" },
+  ];
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection") || a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 12, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null, riskAlert: null };
+    }
+    return defaultRpc(a, p);
+  } });
+  // Intentionally omit __t3HudRemoteProject AND mount no Fiber so propsScope is empty.
+  h.window.__t3HudRemoteRpc = async (_envId, tag, payload) => {
+    if (tag === "orchestration.getThreadProjection") {
+      return {
+        ok: true,
+        value: {
+          thread: { id: tid, projectId: pid, worktreePath: null },
+          messages: [{ id: "msg-ps-a1", role: "assistant", text: "远端完成", createdAt: { epochMilliseconds: 1797775204710 } }],
+          providerSessions: sessions,
+          runs: [{ status: "completed" }],
+          full: true,
+        },
+      };
+    }
+    if (tag === "projects.readFile") {
+      readCwds.push(payload.cwd);
+      if (payload.relativePath === `.t3-hub/companion/threads/${key}.json`) {
+        return v63MirrorRes({
+          schemaVersion: 1,
+          projectId: pid,
+          threadId: tid,
+          blocked: false,
+          anchorMessageIdHash: anchorHash,
+          tabSuggestion: { text: "providerSessions兜底建议69" },
+        });
+      }
+      return { ok: true, value: { contents: "" } };
+    }
+    return { ok: false };
+  };
+  v63BindRoute(h, tid);
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await flushRpc();
+  ok(readCwds.length >= 2 && readCwds.every((c) => c === "/Users/mac/latest-ws"), `expected reverse-scanned valid workspaceRoot, got ${JSON.stringify(readCwds)}`);
+  includes(ghostAt(h)?.textContent ?? "", "providerSessions兜底建议69");
+  eq(rpcCalls(h, "tab:predict").length, 0);
+
+  // All invalid providerSessions entries -> rejected, zero projects.readFile calls.
+  const hBad = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection") || a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 13, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null, riskAlert: null };
+    }
+    return defaultRpc(a, p);
+  } });
+  const badReadCwds = [];
+  hBad.window.__t3HudRemoteRpc = async (_envId, tag, payload) => {
+    if (tag === "orchestration.getThreadProjection") {
+      return {
+        ok: true,
+        value: {
+          thread: { id: "thread:v69:bad-ps", projectId: pid, worktreePath: null },
+          messages: [{ id: "msg-ps-bad", role: "assistant", text: "远端", createdAt: { epochMilliseconds: 1797775204711 } }],
+          providerSessions: [
+            { cwd: "../rel", workspaceRoot: "foo/bar" },
+            { cwd: "/Users/mac/../secret", workspaceRoot: "/Users/mac/bad\x00path" },
+            null,
+          ],
+          runs: [{ status: "completed" }],
+          full: true,
+        },
+      };
+    }
+    if (tag === "projects.readFile") { badReadCwds.push(payload.cwd); return { ok: true, value: { contents: "" } }; }
+    return { ok: false };
+  };
+  v63BindRoute(hBad, "thread:v69:bad-ps");
+  hBad.instance = await mountPlugin(hBad);
+  t.after(() => hBad.instance.dispose());
+  await flushRpc();
+  deep(badReadCwds, [], "malicious providerSessions paths must be rejected");
 });

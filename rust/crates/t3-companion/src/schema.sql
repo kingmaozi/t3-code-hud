@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS blocked_messages(
  scope_key TEXT NOT NULL,message_id TEXT NOT NULL,version INTEGER NOT NULL,
  PRIMARY KEY(scope_key,message_id,version)
 ) STRICT;
+CREATE TABLE IF NOT EXISTS active_blocked_messages(
+ scope_key TEXT NOT NULL,message_id TEXT NOT NULL,
+ PRIMARY KEY(scope_key,message_id)
+) STRICT;
 CREATE TABLE IF NOT EXISTS companion_chat_turns(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
  scope_key TEXT NOT NULL,

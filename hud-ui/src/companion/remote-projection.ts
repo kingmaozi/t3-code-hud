@@ -8,27 +8,20 @@ import { type CompanionChatTurn } from "./chat-history";
 export interface RemoteAttachmentMeta { readonly name: string; readonly mimeType: string; }
 
 export interface RemoteProjectionMessage {
-  readonly messageId: string;
-  readonly role: string;
-  readonly text: string;
-  readonly createdAt: string | number;
-  readonly version?: number;
-  readonly streaming?: boolean;
-  readonly createdBy?: string;
-  readonly delegatedCompletion?: boolean;
-  readonly deleted?: boolean;
+  readonly messageId: string; readonly role: string; readonly text: string;
+  readonly createdAt: string | number; readonly version?: number; readonly streaming?: boolean;
+  readonly createdBy?: string; readonly delegatedCompletion?: boolean;
+  readonly deleted?: boolean; readonly clipped?: boolean;
   readonly attachments?: readonly RemoteAttachmentMeta[];
 }
 
 export interface RemoteProjectionPayload {
-  readonly threadId: string;
-  readonly sequence: number;
-  readonly messages: readonly RemoteProjectionMessage[];
-  readonly full: true;
-  readonly waitingUser: boolean;
-  readonly interrupted: boolean;
-  readonly running: boolean;
-  readonly activeSubagent: boolean;
+  readonly threadId: string; readonly sequence: number;
+  readonly messages: readonly RemoteProjectionMessage[]; readonly full: boolean;
+  readonly waitingUser: boolean; readonly interrupted: boolean;
+  readonly running: boolean; readonly activeSubagent: boolean;
+  readonly windowed?: true; readonly omittedStreaming?: boolean;
+  readonly omittedMessageIds?: readonly string[]; readonly omittedMessageIdsComplete?: true;
 }
 
 type Rec = Record<string, unknown>;
@@ -158,7 +151,7 @@ function pickLatestRun(runs: readonly Rec[]): Rec | null {
   return best;
 }
 
-function payloadFrom(raw: Rec, threadId: string, messages: readonly RemoteProjectionMessage[], sequence: number): RemoteProjectionPayload {
+function payloadFrom(raw: Rec, threadId: string, messages: readonly RemoteProjectionMessage[], sequence: number, full = true): RemoteProjectionPayload {
   const thread = rec(raw["thread"]);
   const items = firstArray(raw["turnItems"], raw["items"], raw["visibleTurnItems"]);
   const execItems = items.filter((it) => !isDisplayOnlyItem(it));
@@ -173,7 +166,7 @@ function payloadFrom(raw: Rec, threadId: string, messages: readonly RemoteProjec
   const runtimeReqs = Array.isArray(raw["runtimeRequests"]) ? raw["runtimeRequests"].map((x) => rec(x)).filter((r) => Object.keys(r).length > 0) : [];
   const pendingRuntimeReq = runtimeReqs.some((r) => r["resolvedAt"] == null && !SETTLED_REQ_STATUSES.has(itemStatus(r)));
   return {
-    threadId, sequence, messages, full: true,
+    threadId, sequence, messages, full,
     waitingUser: raw["waitingUser"] === true || thread["waitingUser"] === true || pendingRuntimeReq || waitingRun || (hasRuns ? (runningRun && waitingItem) : waitingItem),
     interrupted: raw["interrupted"] === true || thread["interrupted"] === true || (hasRuns ? interruptedRun : interruptedItem),
     running: raw["running"] === true || raw["isRunning"] === true || thread["running"] === true || runningRun || streamingMsg || (!hasRuns && runningItem),
@@ -181,6 +174,29 @@ function payloadFrom(raw: Rec, threadId: string, messages: readonly RemoteProjec
   };
 }
 
+const MAX_REMOTE_WIRE_BYTES = 512 * 1024, MAX_CLIPPED_MSG_CHARS = 65536, MAX_OMITTED_IDS_BYTES = 256 * 1024, utf8Enc = typeof TextEncoder === "function" ? new TextEncoder() : null;
+const jsonBytes = (v: unknown): number => { const s = JSON.stringify(v); return utf8Enc ? utf8Enc.encode(s).length : s.length * 3; };
+const clipWireText = (t: string): string => { const h = 16384, b = t.length - 49152, hc = t.charCodeAt(h - 1), tc = t.charCodeAt(b); return `${t.slice(0, hc >= 0xd800 && hc <= 0xdbff ? h - 1 : h)}\n…\n${t.slice(tc >= 0xdc00 && tc <= 0xdfff ? b + 1 : b)}`; };
+function clipWireMessages(msgs: RemoteProjectionMessage[]): { readonly messages: RemoteProjectionMessage[]; readonly truncated: boolean } {
+  let total = 2, used = 2; for (let i = 0; i < msgs.length; i++) total += jsonBytes(msgs[i]) + (i ? 1 : 0);
+  if (total <= MAX_REMOTE_WIRE_BYTES) return { messages: msgs, truncated: false };
+  const kept: RemoteProjectionMessage[] = [], cap = MAX_REMOTE_WIRE_BYTES - 512;
+  for (let i = msgs.length - 1; i >= 0; i--) { const m = msgs[i]!, c = m.text.length > MAX_CLIPPED_MSG_CHARS ? { ...m, text: clipWireText(m.text), clipped: true } : m, cost = jsonBytes(c) + (kept.length ? 1 : 0); if (kept.length && used + cost > cap) break; kept.push(c); used += cost; }
+  return { messages: kept.reverse(), truncated: kept.length < msgs.length };
+}
+function windowMetaFor(messages: readonly RemoteProjectionMessage[], kept: readonly RemoteProjectionMessage[]): Pick<RemoteProjectionPayload, "windowed" | "omittedStreaming" | "omittedMessageIds" | "omittedMessageIdsComplete"> {
+  const keptIds = new Set(kept.map((m) => m.messageId)), omittedIds: string[] = [];
+  let omittedStreaming = false, omittedBytes = 2, omittedComplete = true;
+  for (const m of messages) {
+    if (keptIds.has(m.messageId) || m.deleted) continue;
+    if (m.streaming === true) omittedStreaming = true;
+    if (!omittedComplete) continue;
+    const cost = jsonBytes(m.messageId) + (omittedIds.length ? 1 : 0);
+    if (omittedBytes + cost > MAX_OMITTED_IDS_BYTES) { omittedComplete = false; omittedIds.length = 0; }
+    else { omittedIds.push(m.messageId); omittedBytes += cost; }
+  }
+  return omittedComplete ? { windowed: true, omittedStreaming, omittedMessageIds: omittedIds, omittedMessageIdsComplete: true } : { windowed: true, omittedStreaming };
+}
 // Only retain a digest, never raw thread content. Status-only transitions
 // also advance the synthetic cursor, while unchanged polls keep it stable.
 const cursors = new Map<string, { digest: number; sequence: number }>();
@@ -195,16 +211,10 @@ function sequenceFor(key: string, value: RemoteProjectionPayload, floor: number)
   return sequence;
 }
 
-/**
- * Build a sanitized remote-projection payload from a raw host projection
- * (fiber memoizedState.projection or an equivalent shape). Returns null when
- * the projection does not belong to threadId.
- */
 export function buildRemoteProjectionPayload(rawValue: unknown, threadId: string, scopeKey = threadId): RemoteProjectionPayload | null {
   if (!threadId || !isRecord(rawValue)) return null;
   const raw = rawValue;
-  if (!Array.isArray(raw["messages"]) || raw["full"] === false) return null;
-  if (!matchesThread(raw, threadId)) return null;
+  if (!Array.isArray(raw["messages"]) || raw["full"] === false || !matchesThread(raw, threadId)) return null;
   const messages = collectMergedMessages(raw, true);
   if (!messages) return null;
   let maxCreated = 0;
@@ -213,9 +223,11 @@ export function buildRemoteProjectionPayload(rawValue: unknown, threadId: string
     const c = typeof mapped.createdAt === "number" ? mapped.createdAt : Date.parse(mapped.createdAt);
     if (Number.isFinite(c) && c > maxCreated) maxCreated = c;
   }
+  const hasStreaming = messages.some((m) => !m.deleted && m.streaming === true), wire = clipWireMessages(messages);
   const seq = num(raw["sequence"]) || num(raw["syncSequence"]);
   if (seq && (!Number.isSafeInteger(seq) || seq < 0)) return null;
-  const payload = payloadFrom(raw, threadId, messages, seq);
+  const base = payloadFrom(raw, threadId, wire.messages, seq, !wire.truncated);
+  const payload: RemoteProjectionPayload = { ...base, ...(hasStreaming && !base.running ? { running: true } : {}), ...(wire.truncated ? windowMetaFor(messages, wire.messages) : {}) };
   if (seq) return payload;
   const floor = Math.round(maxCreated) + messages.length;
   return { ...payload, sequence: sequenceFor(scopeKey, payload, Number.isSafeInteger(floor) ? floor : 1) };
@@ -233,11 +245,8 @@ function matchesThread(raw: Rec, threadId: string): boolean {
 }
 
 export interface ProjectionIdentity {
-  environmentId: string;
-  projectId: string;
-  worktreeId: string;
-  local: boolean;
-  readonly remoteFlag: boolean;
+  environmentId: string; projectId: string; worktreeId: string;
+  local: boolean; readonly remoteFlag: boolean;
 }
 export function projectionIdentity(raw: Rec, expectedEnv: string): ProjectionIdentity | null {
   const thread = rec(raw["thread"]);
@@ -266,11 +275,8 @@ export function projectionIdentity(raw: Rec, expectedEnv: string): ProjectionIde
 }
 
 export interface RemoteFallbackEntry {
-  readonly epoch: number;
-  readonly envId: string;
-  readonly threadId: string;
-  readonly scope: Record<string, string>;
-  readonly source: Rec;
+  readonly epoch: number; readonly envId: string; readonly threadId: string;
+  readonly scope: Record<string, string>; readonly source: Rec;
 }
 
 export function applyRemoteFallback(
@@ -321,9 +327,7 @@ export async function fetchRemoteProjectionViaRpc(envId: string, threadId: strin
     const val = res.value;
     if (!matchesThread(val, tid) || !projectionIdentity(val, env)) return null;
     return { ...val, environmentId: env };
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 function fiberItemsOf(state: Rec, proj: Rec): Rec[] {
@@ -377,9 +381,7 @@ function readFiberSource(threadId: string, expectedEnv: string, doc?: Document |
       }
       if (f["child"]) stack.push(f["child"]);
     }
-  } catch {
-    return null;
-  }
+  } catch { return null; }
   return null;
 }
 
@@ -399,9 +401,7 @@ export function createRemoteProjectionReader(
       if (!injected || injected === readFiberRemoteProjection) return readFiberSource(threadId, environmentId, doc);
       const raw = injected(threadId);
       return isRecord(raw) && matchesThread(raw, threadId) && projectionIdentity(raw, environmentId) ? raw : null;
-    } catch {
-      return null;
-    }
+    } catch { return null; }
   };
 }
 
@@ -436,8 +436,11 @@ export function resolveRemoteProjectRoot(source: Rec | null, envId: string, thre
       const hit = validAbsRoot(info.projectRoot); if (hit) return hit;
     }
   } catch { /* fall through */ }
-  const props = rec(source?.["propsScope"]);
-  return validAbsRoot(props["gitCwd"]) || validAbsRoot(props["threadCwd"]);
+  const props = rec(source?.["propsScope"]), direct = validAbsRoot(props["gitCwd"]) || validAbsRoot(props["threadCwd"]);
+  if (direct) return direct;
+  const sessions = Array.isArray(source?.["providerSessions"]) ? source["providerSessions"] : [];
+  for (let i = sessions.length - 1; i >= 0; i--) { const s = rec(sessions[i]), hit = validAbsRoot(s["cwd"]) || validAbsRoot(s["workspaceRoot"]); if (hit) return hit; }
+  return "";
 }
 export function lastFinishedAssistantMessageId(source: Rec | null): string {
   const merged = source ? collectMergedMessages(source, false) : null;

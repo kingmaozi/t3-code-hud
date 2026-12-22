@@ -396,7 +396,7 @@ export function createTabFollowups(ctx: PluginContext, client: CompanionClient, 
   const schedule = (remote = false): void => {
     cancel();
     const epoch = client.epoch();
-    for (const delay of remote ? [1800, 4500, 8500] : [3000, 6500]) {
+    for (const delay of remote ? [2000, 5000, 10000, 18000, 28000] : [3000, 6500]) {
       const timer = ctx.later(() => {
         if (timers.delete(timer) && epoch === client.epoch() && active()) void client.loadThread({ steady: true });
       }, delay);

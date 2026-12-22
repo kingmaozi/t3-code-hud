@@ -173,6 +173,12 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("migrations/004_wiki.sql"))?;
         tx.execute_batch(include_str!("migrations/005_boundaries.sql"))?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS active_blocked_messages(\
+             scope_key TEXT NOT NULL,message_id TEXT NOT NULL,\
+             PRIMARY KEY(scope_key,message_id)\
+            ) STRICT;",
+        )?;
         tx.commit()?;
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_companion_messages_scope_created \
@@ -208,7 +214,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id = normalize_message_id(&key, vault, &input.message_id)?;
-        let result = Self::apply_message(&tx, vault, &key, &id, input);
+        let result = Self::apply_message(&tx, vault, &key, &id, input, false);
         if result.is_ok() || matches!(result, Err(Error::Blocked)) {
             tx.commit()?;
         }
@@ -220,6 +226,7 @@ impl Store {
         key: &str,
         id: &str,
         input: &Incoming,
+        clipped: bool,
     ) -> Result<bool> {
         // Both entry points supply the internal ID. A raw cid_ must be mapped exactly once.
         if input.version < 0
@@ -266,14 +273,43 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if prior.is_some_and(|(v, d, _, _)| v > input.version || (d && v == input.version)) {
-            return Ok(false);
+        if let Some((v, d, _, _)) = prior {
+            if v > input.version {
+                return Ok(false);
+            }
+            if d && v == input.version {
+                let active_blocked = !input.deleted
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM active_blocked_messages WHERE scope_key=? AND message_id=?)",
+                        params![key, id],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                if !active_blocked {
+                    return Ok(false);
+                }
+            }
         }
         let actor = if prior.is_some_and(|(_, _, _, is_auto)| is_auto) {
             Actor::CompanionAuto
         } else {
             actor
         };
+        if clipped
+            && !input.deleted
+            && !prior.is_some_and(|(v, d, _, _)| !d && v == input.version)
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocked_messages WHERE scope_key=? AND message_id=? AND version=?)",
+                params![key, id, input.version],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            remove(tx, key, id)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO active_blocked_messages(scope_key,message_id) VALUES(?,?)",
+                params![key, id],
+            )?;
+            return Err(Error::Blocked);
+        }
         let (text, meta) = match clean {
             Ok(v) => v,
             Err(Error::Blocked) => {
@@ -282,11 +318,25 @@ impl Store {
                     "INSERT OR IGNORE INTO blocked_messages VALUES(?,?,?)",
                     params![key, id, input.version],
                 )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO active_blocked_messages(scope_key,message_id) VALUES(?,?)",
+                    params![key, id],
+                )?;
 
                 return Err(Error::Blocked);
             }
             Err(e) => return Err(e),
         };
+        tx.execute(
+            "DELETE FROM active_blocked_messages WHERE scope_key=? AND message_id=?",
+            params![key, id],
+        )?;
+        if !clipped {
+            tx.execute(
+                "DELETE FROM blocked_messages WHERE scope_key=? AND message_id=? AND version=?",
+                params![key, id, input.version],
+            )?;
+        }
         let mut deleted = input.deleted
             || forgotten(tx, key, &text)?
             || forgotten(tx, key, &meta)?
@@ -296,6 +346,19 @@ impl Store {
         }
         let hash = sha256_hex(text.as_bytes());
         if let Some(prev) = message(tx, key, id)? {
+            if clipped
+                && !deleted
+                && prev.version == input.version
+                && !prev.streaming
+                && !input.streaming
+                && !matches!(prior, Some((_, _, true, _)))
+                && prev.actor == actor
+                && prev.role == input.role
+                && prev.attachments_meta_json == meta
+                && prev.created_at_ms == input.created_at_ms
+            {
+                return Ok(false);
+            }
             if !deleted
                 && prev.version == input.version
                 && prev.content_hash == hash

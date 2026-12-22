@@ -539,3 +539,1128 @@ fn mapped_full_snapshot_and_tombstone_preserve_then_revoke_claims() -> Result<()
     assert!(db.claims(&scope)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn partial_remote_snapshot_preserves_older_messages_summaries_and_claims() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-partial-preserve-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("test.sqlite");
+    let mut db = Store::open(&path, Config::default())?;
+    let scope = ScopeKey::new("remote", "p", "w", "t")?;
+    let key = scope.canonical()?;
+    let raw_long = format!(
+        "keep full anchor; {}",
+        "architecture_segment_01, verification_payload_02; ".repeat(20)
+    );
+    db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t",
+            "full": true,
+            "sequence": 1,
+            "messages": [
+                {"messageId": "m0", "role": "user", "createdAt": 100, "version": 1, "text": "early milestone ship"},
+                {"messageId": "m_long", "role": "user", "createdAt": 200, "version": 1, "text": raw_long}
+            ]
+        }),
+    )?;
+    let msg0 = db.message(&scope, "m0")?.ok_or(Error::Invalid)?;
+    let msg_long = db.message(&scope, "m_long")?.ok_or(Error::Invalid)?;
+    let full_text = msg_long.redacted_text.clone();
+
+    let conn = rusqlite::Connection::open(&path)?;
+    let digest = t3_core::sha256_hex(b"summary-fixture");
+    for (node_id, seq) in [("node-m0", msg0.seq), ("node-mlong", msg_long.seq)] {
+        conn.execute(
+            "INSERT INTO summary_nodes(scope_key,node_id,level,parent_id,msg_seq_start,msg_seq_end,turn_count,summary_text,verbatim_sha256,status)
+             VALUES(?,?,0,NULL,?,?,1,'summary',?,'active')",
+            rusqlite::params![&key, node_id, seq, seq, &digest],
+        )?;
+    }
+    assert_eq!(db.summary_roots(&scope)?.len(), 2);
+
+    let claim0 = Claim::anchor(
+        &scope,
+        &msg0,
+        "claim-m0",
+        Kind::Goal,
+        Polarity::Require,
+        "ship",
+    )?;
+    let claim_long = Claim::anchor(
+        &scope,
+        &msg_long,
+        "claim-mlong",
+        Kind::Goal,
+        Polarity::Require,
+        "keep full anchor",
+    )?;
+    db.append_ledger_delta_cas(&scope, 0, &[claim0, claim_long])?;
+    assert_eq!(db.claims(&scope)?.len(), 2);
+
+    let clipped_text = format!(
+        "{}...{}",
+        &full_text[..80],
+        &full_text[full_text.len() - 80..]
+    );
+    assert_ne!(clipped_text, full_text);
+
+    db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t",
+            "full": false,
+            "sequence": 2,
+            "messages": [
+                {"messageId": "m_long", "role": "user", "createdAt": 200, "version": 1, "clipped": true, "text": clipped_text},
+                {"messageId": "m_new", "role": "user", "createdAt": 300, "version": 1, "text": "latest window message"}
+            ]
+        }),
+    )?;
+
+    let m0_deleted: i64 = conn.query_row(
+        "SELECT deleted FROM companion_messages WHERE scope_key=? AND message_id='m0'",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(m0_deleted, 0);
+    assert_eq!(
+        db.message(&scope, "m0")?
+            .ok_or(Error::Invalid)?
+            .redacted_text,
+        msg0.redacted_text
+    );
+    assert_eq!(
+        db.message(&scope, "m_long")?
+            .ok_or(Error::Invalid)?
+            .redacted_text,
+        full_text
+    );
+    assert_eq!(db.summary_roots(&scope)?.len(), 2);
+    let invalidated: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM summary_nodes WHERE scope_key=? AND status='invalidated'",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(invalidated, 0);
+    let active_claims = db.claims(&scope)?;
+    assert_eq!(active_claims.len(), 2);
+    assert!(active_claims.iter().any(|c| c.source_message_id == "m0"));
+    assert!(
+        active_claims
+            .iter()
+            .any(|c| c.source_message_id == "m_long")
+    );
+    assert_eq!(
+        db.message(&scope, "m_new")?
+            .ok_or(Error::Invalid)?
+            .redacted_text,
+        "latest window message"
+    );
+
+    drop(conn);
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn partial_remote_snapshot_preserves_blocked_count_when_blocked_message_rolls_off() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-partial-blocked-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("test.sqlite");
+    let mut db = Store::open(&path, Config::default())?;
+    let scope = ScopeKey::new("remote", "p", "w", "t")?;
+    let key = scope.canonical()?;
+    let conn = rusqlite::Connection::open(&path)?;
+
+    let r1 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t",
+            "full": true,
+            "sequence": 1,
+            "messages": [
+                {"messageId": "m_secret", "role": "user", "createdAt": 100, "version": 1, "text": "PROD_ROOT_PASSWORD=rootExample"},
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "initial safe context"}
+            ]
+        }),
+    )?;
+    assert_eq!(r1.blocked, 1);
+    let b1: i64 = conn.query_row(
+        "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(b1, 1);
+
+    let r2 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t",
+            "full": false,
+            "sequence": 2,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "initial safe context"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 1, "text": "newer safe turn"}
+            ]
+        }),
+    )?;
+    assert!(r2.blocked >= 1);
+    let b2: i64 = conn.query_row(
+        "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert!(b2 >= 1);
+
+    let r3 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t",
+            "full": true,
+            "sequence": 3,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "initial safe context"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 1, "text": "newer safe turn"}
+            ]
+        }),
+    )?;
+    assert_eq!(r3.blocked, 0);
+    let b3: i64 = conn.query_row(
+        "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(b3, 0);
+
+    drop(conn);
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn clipped_previously_blocked_message_remains_blocked_even_in_full_snapshot() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-clipped-blocked-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("test.sqlite");
+    let mut db = Store::open(&path, Config::default())?;
+    let scope = ScopeKey::new("remote", "p", "w", "t")?;
+    let key = scope.canonical()?;
+    let conn = rusqlite::Connection::open(&path)?;
+
+    let r1 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t",
+            "full": true,
+            "sequence": 1,
+            "messages": [
+                {"messageId": "m_big", "role": "user", "createdAt": 100, "version": 1, "text": "safe prefix PROD_ROOT_PASSWORD=rootExample safe suffix"}
+            ]
+        }),
+    )?;
+    assert_eq!(r1.blocked, 1);
+    assert!(db.message(&scope, "m_big")?.is_none());
+
+    let r2 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t",
+            "full": true,
+            "sequence": 2,
+            "messages": [
+                {"messageId": "m_big", "role": "user", "createdAt": 100, "version": 1, "clipped": true, "text": "safe prefix ... safe suffix"}
+            ]
+        }),
+    )?;
+    assert_eq!(r2.blocked, 1);
+    let b2: i64 = conn.query_row(
+        "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(b2, 1);
+    assert!(db.message(&scope, "m_big")?.is_none());
+
+    drop(conn);
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn local_incremental_edit_or_delete_clears_blocked_count() -> Result<()> {
+    let dir =
+        std::env::temp_dir().join(format!("bunny-local-blocked-clear-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let src_path = dir.join("source.sqlite");
+    let mirror_path = dir.join("mirror.sqlite");
+    let src = rusqlite::Connection::open(&src_path)?;
+    src.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER,payload_json TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at TEXT,streaming INTEGER) STRICT;",
+    )?;
+    for table in ["runs", "runtime_requests", "turn_items", "subagents"] {
+        src.execute_batch(&format!(
+            "CREATE TABLE orchestration_v2_projection_{table}(thread_id TEXT,status TEXT) STRICT;"
+        ))?;
+    }
+    src.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m1','user',?,'2026-01-01T00:00:01Z',0)",
+        [json!({"text":"PROD_ROOT_PASSWORD=secretOne"}).to_string()],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m_other','user',?,'2026-01-01T00:00:02Z',0)",
+        [json!({"text":"PROD_ROOT_PASSWORD=secretTwo"}).to_string()],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m_safe','user',?,'2026-01-01T00:00:03Z',0)",
+        [json!({"text":"initial safe body"}).to_string()],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',1,NULL)",
+        [],
+    )?;
+
+    let mut db = Store::open(&mirror_path, Config::default())?;
+    let s = ScopeKey::new("local", "p", "w", "t")?;
+    let key = s.canonical()?;
+    let conn = rusqlite::Connection::open(&mirror_path)?;
+
+    let r1 = db.sync_local(&s, &src_path)?;
+    assert_eq!(r1.blocked, 2);
+    assert_eq!(
+        conn.query_row(
+            "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+            [&key],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
+
+    // Incremental event adding unrelated message m2 (batch.full == false) keeps blocked == 2.
+    src.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t','m2','user',?,'2026-01-01T00:00:04Z',0)",
+        [json!({"text":"unrelated safe turn"}).to_string()],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',2,?)",
+        [json!({"messageId":"m2"}).to_string()],
+    )?;
+    let r2 = db.sync_local(&s, &src_path)?;
+    assert_eq!(r2.blocked, 2);
+    assert!(db.message(&s, "m2")?.is_some());
+
+    // Incremental edit of m1 to safe body drops blocked from 2 -> 1 (m_other still active).
+    src.execute(
+        "UPDATE orchestration_v2_projection_messages SET payload_json=? WHERE message_id='m1'",
+        [json!({"text":"m1 cleaned safely"}).to_string()],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',3,?)",
+        [json!({"messageId":"m1"}).to_string()],
+    )?;
+    let r3 = db.sync_local(&s, &src_path)?;
+    assert_eq!(r3.blocked, 1);
+    assert_eq!(
+        db.message(&s, "m1")?.ok_or(Error::Invalid)?.redacted_text,
+        "m1 cleaned safely"
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+            [&key],
+            |r| r.get::<_, i64>(0)
+        )?,
+        1
+    );
+
+    // Incremental delete of m_other drops blocked from 1 -> 0.
+    src.execute(
+        "DELETE FROM orchestration_v2_projection_messages WHERE message_id='m_other'",
+        [],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',4,?)",
+        [json!({"messageId":"m_other"}).to_string()],
+    )?;
+    let r4 = db.sync_local(&s, &src_path)?;
+    assert_eq!(r4.blocked, 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+            [&key],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+
+    // Same-version safe -> secret -> safe edit on m_safe clears blocked_count cleanly.
+    src.execute(
+        "UPDATE orchestration_v2_projection_messages SET payload_json=? WHERE message_id='m_safe'",
+        [json!({"text":"PROD_ROOT_PASSWORD=temporaryLeak"}).to_string()],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',5,?)",
+        [json!({"messageId":"m_safe"}).to_string()],
+    )?;
+    let r5 = db.sync_local(&s, &src_path)?;
+    assert_eq!(r5.blocked, 1);
+    assert!(db.message(&s, "m_safe")?.is_none());
+
+    src.execute(
+        "UPDATE orchestration_v2_projection_messages SET payload_json=? WHERE message_id='m_safe'",
+        [json!({"text":"m_safe restored clean"}).to_string()],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t',6,?)",
+        [json!({"messageId":"m_safe"}).to_string()],
+    )?;
+    let r6 = db.sync_local(&s, &src_path)?;
+    assert_eq!(r6.blocked, 0);
+    assert_eq!(
+        db.message(&s, "m_safe")?
+            .ok_or(Error::Invalid)?
+            .redacted_text,
+        "m_safe restored clean"
+    );
+
+    drop(conn);
+    drop(db);
+    drop(src);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn remote_windowed_rollback_and_edit_clear_tail_blocked_count() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-remote-win-block-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("test.sqlite");
+    let mut db = Store::open(&path, Config::default())?;
+    let scope = ScopeKey::new("remote", "p", "w", "t-win-block")?;
+    let key = scope.canonical()?;
+    let conn = rusqlite::Connection::open(&path)?;
+
+    // Seq 1: full snapshot with blocked m0 and safe m_safe.
+    let r1 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-block",
+            "full": true,
+            "sequence": 1,
+            "messages": [
+                {"messageId": "m0", "role": "user", "createdAt": 100, "version": 1, "text": "PROD_ROOT_PASSWORD=earlySecret"},
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe anchor"}
+            ]
+        }),
+    )?;
+    assert_eq!(r1.blocked, 1);
+
+    // Seq 2: windowed > 512 KiB, m0 outside window (alive in omittedMessageIds), m_tail blocked inside window.
+    let r2 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-block",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m0"],
+            "omittedMessageIdsComplete": true,
+            "sequence": 2,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe anchor"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 1, "text": "PROD_ROOT_PASSWORD=tailSecret"}
+            ]
+        }),
+    )?;
+    assert_eq!(r2.blocked, 2);
+
+    // Seq 3: m_tail edited to safe body -> blocked drops from 2 -> 1 (m0 still active outside window).
+    let r3 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-block",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m0"],
+            "omittedMessageIdsComplete": true,
+            "sequence": 3,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe anchor"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 2, "text": "tail clean text"}
+            ]
+        }),
+    )?;
+    assert_eq!(r3.blocked, 1);
+    assert_eq!(
+        db.message(&scope, "m_tail")?
+            .ok_or(Error::Invalid)?
+            .redacted_text,
+        "tail clean text"
+    );
+
+    // Seq 4 & 5: m_tail2 blocked then explicitly deleted -> blocked returns to 1.
+    let r4 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-block",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m0"],
+            "omittedMessageIdsComplete": true,
+            "sequence": 4,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe anchor"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 2, "text": "tail clean text"},
+                {"messageId": "m_tail2", "role": "user", "createdAt": 400, "version": 1, "text": "PROD_ROOT_PASSWORD=tail2Secret"}
+            ]
+        }),
+    )?;
+    assert_eq!(r4.blocked, 2);
+
+    let r5 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-block",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m0"],
+            "omittedMessageIdsComplete": true,
+            "sequence": 5,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe anchor"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 2, "text": "tail clean text"},
+                {"messageId": "m_tail2", "deleted": true}
+            ]
+        }),
+    )?;
+    assert_eq!(r5.blocked, 1);
+
+    // Seq 6 & 7: m_tail3 blocked then rolled back / vanished (absent from messages and omittedMessageIds) -> blocked returns to 1.
+    let r6 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-block",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m0"],
+            "omittedMessageIdsComplete": true,
+            "sequence": 6,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe anchor"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 2, "text": "tail clean text"},
+                {"messageId": "m_tail3", "role": "user", "createdAt": 500, "version": 1, "text": "PROD_ROOT_PASSWORD=tail3Secret"}
+            ]
+        }),
+    )?;
+    assert_eq!(r6.blocked, 2);
+
+    let r7 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-block",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m0"],
+            "omittedMessageIdsComplete": true,
+            "sequence": 7,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe anchor"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 2, "text": "tail clean text"}
+            ]
+        }),
+    )?;
+    assert_eq!(r7.blocked, 1);
+
+    // Seq 8: m0 disappears from omittedMessageIds (deleted outside window) -> blocked clears to 0.
+    let r8 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-block",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": [],
+            "omittedMessageIdsComplete": true,
+            "sequence": 8,
+            "messages": [
+                {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe anchor"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 2, "text": "tail clean text"}
+            ]
+        }),
+    )?;
+    assert_eq!(r8.blocked, 0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+            [&key],
+            |r| r.get::<_, i64>(0)
+        )?,
+        0
+    );
+
+    // Malformed omittedMessageIds must be rejected as Invalid.
+    assert!(matches!(
+        db.ingest_remote_projection(
+            &scope,
+            &json!({
+                "threadId": "t-win-block",
+                "full": false,
+                "windowed": true,
+                "omittedMessageIds": ["ok", " "],
+                "omittedMessageIdsComplete": true,
+                "sequence": 9,
+                "messages": []
+            }),
+        ),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        db.ingest_remote_projection(
+            &scope,
+            &json!({
+                "threadId": "t-win-block",
+                "full": false,
+                "windowed": true,
+                "omittedMessageIds": "not-an-array",
+                "omittedMessageIdsComplete": true,
+                "sequence": 9,
+                "messages": []
+            }),
+        ),
+        Err(Error::Invalid)
+    ));
+
+    drop(conn);
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn remote_windowed_preserves_older_messages_summaries_claims_while_removing_rolled_back_tail()
+-> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-remote-win-keep-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("test.sqlite");
+    let mut db = Store::open(&path, Config::default())?;
+    let scope = ScopeKey::new("remote", "p", "w", "t-win-keep")?;
+    let key = scope.canonical()?;
+
+    db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-keep",
+            "full": true,
+            "sequence": 1,
+            "messages": [
+                {"messageId": "m0", "role": "user", "createdAt": 100, "version": 1, "text": "early milestone ship"},
+                {"messageId": "m_keep", "role": "user", "createdAt": 200, "version": 1, "text": "keep in window"},
+                {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 1, "text": "tentative tail goal"}
+            ]
+        }),
+    )?;
+    let msg0 = db.message(&scope, "m0")?.ok_or(Error::Invalid)?;
+    let msg_keep = db.message(&scope, "m_keep")?.ok_or(Error::Invalid)?;
+    let msg_tail = db.message(&scope, "m_tail")?.ok_or(Error::Invalid)?;
+
+    let conn = rusqlite::Connection::open(&path)?;
+    let digest = t3_core::sha256_hex(b"summary-win-keep");
+    for (node_id, seq) in [("node-m0", msg0.seq), ("node-mkeep", msg_keep.seq)] {
+        conn.execute(
+            "INSERT INTO summary_nodes(scope_key,node_id,level,parent_id,msg_seq_start,msg_seq_end,turn_count,summary_text,verbatim_sha256,status)
+             VALUES(?,?,0,NULL,?,?,1,'summary',?,'active')",
+            rusqlite::params![&key, node_id, seq, seq, &digest],
+        )?;
+    }
+    let claim0 = Claim::anchor(&scope, &msg0, "c-m0", Kind::Goal, Polarity::Require, "ship")?;
+    let claim_tail = Claim::anchor(
+        &scope,
+        &msg_tail,
+        "c-mtail",
+        Kind::Goal,
+        Polarity::Require,
+        "tentative",
+    )?;
+    db.append_ledger_delta_cas(&scope, 0, &[claim0, claim_tail])?;
+    assert_eq!(db.claims(&scope)?.len(), 2);
+
+    // Windowed snapshot: m0 is alive in omittedMessageIds; m_tail rolled back (absent everywhere).
+    db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-keep",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m0"],
+            "omittedMessageIdsComplete": true,
+            "sequence": 2,
+            "messages": [
+                {"messageId": "m_keep", "role": "user", "createdAt": 200, "version": 1, "text": "keep in window"}
+            ]
+        }),
+    )?;
+
+    // m0, its summary, and its claim remain 100% intact.
+    assert_eq!(
+        db.message(&scope, "m0")?
+            .ok_or(Error::Invalid)?
+            .redacted_text,
+        "early milestone ship"
+    );
+    assert_eq!(db.summary_roots(&scope)?.len(), 2);
+    let invalidated: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM summary_nodes WHERE scope_key=? AND status='invalidated'",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(invalidated, 0);
+
+    // Rolled-back m_tail and its claim are cleaned up.
+    assert!(db.message(&scope, "m_tail")?.is_none());
+    let claims = db.claims(&scope)?;
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].source_message_id, "m0");
+
+    drop(conn);
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn remote_windowed_converges_stale_streaming_state_outside_window() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-remote-win-stream-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("test.sqlite");
+    let mut db = Store::open(&path, Config::default())?;
+    let scope = ScopeKey::new("remote", "p", "w", "t-win-stream")?;
+    let key = scope.canonical()?;
+    let conn = rusqlite::Connection::open(&path)?;
+
+    // Seq 1: full snapshot stores streaming message m_s.
+    let r1 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-stream",
+            "full": true,
+            "running": true,
+            "sequence": 1,
+            "messages": [
+                {"messageId": "m_u", "role": "user", "createdAt": 100, "version": 1, "text": "please summarize"},
+                {"messageId": "m_s", "role": "assistant", "createdAt": 200, "version": 1, "text": "partial answer", "streaming": true}
+            ]
+        }),
+    )?;
+    assert_eq!(r1.state, TurnLifecycleState::Running);
+    assert!(db.message(&scope, "m_s")?.ok_or(Error::Invalid)?.streaming);
+
+    // Seq 2: m_s slides out of window while STILL streaming (omittedStreaming: true) -> must stay Running.
+    let r2 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-stream",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": true,
+            "omittedMessageIds": ["m_u", "m_s"],
+            "omittedMessageIdsComplete": true,
+            "running": true,
+            "sequence": 2,
+            "messages": [
+                {"messageId": "m_new", "role": "assistant", "createdAt": 300, "version": 1, "text": "later reply"}
+            ]
+        }),
+    )?;
+    assert_eq!(r2.state, TurnLifecycleState::Running);
+    assert!(db.message(&scope, "m_s")?.ok_or(Error::Invalid)?.streaming);
+    let pending2: String = conn.query_row(
+        "SELECT pending_finalize FROM sync_cursors WHERE scope_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(pending2, r#"["m_s"]"#);
+
+    // Seq 3: m_s finishes streaming outside window (omittedStreaming: false), while in-window m_live is streaming.
+    let r3 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-stream",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m_u", "m_s"],
+            "omittedMessageIdsComplete": true,
+            "running": true,
+            "sequence": 3,
+            "messages": [
+                {"messageId": "m_new", "role": "assistant", "createdAt": 300, "version": 1, "text": "later reply"},
+                {"messageId": "m_live", "role": "assistant", "createdAt": 400, "version": 1, "text": "in-window streaming", "streaming": true}
+            ]
+        }),
+    )?;
+    assert_eq!(r3.state, TurnLifecycleState::Running);
+    assert!(!db.message(&scope, "m_s")?.ok_or(Error::Invalid)?.streaming);
+    assert!(
+        db.message(&scope, "m_live")?
+            .ok_or(Error::Invalid)?
+            .streaming
+    );
+
+    // Seq 4: m_live finishes -> state enters CandidateDone and pending_finalize is "[]".
+    let r4 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-win-stream",
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": ["m_u", "m_s"],
+            "omittedMessageIdsComplete": true,
+            "running": false,
+            "sequence": 4,
+            "messages": [
+                {"messageId": "m_new", "role": "assistant", "createdAt": 300, "version": 1, "text": "later reply"},
+                {"messageId": "m_live", "role": "assistant", "createdAt": 400, "version": 1, "text": "in-window finished", "streaming": false}
+            ]
+        }),
+    )?;
+    assert_eq!(r4.state, TurnLifecycleState::CandidateDone);
+    assert!(!db.message(&scope, "m_s")?.ok_or(Error::Invalid)?.streaming);
+    let pending4: String = conn.query_row(
+        "SELECT pending_finalize FROM sync_cursors WHERE scope_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(pending4, "[]");
+
+    drop(conn);
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn legacy_v168_blocked_cursor_migrates_safely_on_upgrade() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-legacy-v168-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+
+    // Part A: Remote legacy v1.6.8 DB (user_version=3, blocked_count=1, blocked_messages populated, no active_blocked_messages table).
+    let remote_path = dir.join("remote_legacy.sqlite");
+    let remote_scope = ScopeKey::new("remote", "p", "w", "t-legacy-remote")?;
+    let remote_key = remote_scope.canonical()?;
+    {
+        let mut db = Store::open(&remote_path, Config::default())?;
+        let r1 = db.ingest_remote_projection(
+            &remote_scope,
+            &json!({
+                "threadId": "t-legacy-remote",
+                "full": true,
+                "sequence": 1,
+                "messages": [
+                    {"messageId": "m_secret", "role": "user", "createdAt": 100, "version": 1, "text": "PROD_ROOT_PASSWORD=legacySecret"},
+                    {"messageId": "m_safe", "role": "user", "createdAt": 200, "version": 1, "text": "safe"}
+                ]
+            }),
+        )?;
+        assert_eq!(r1.blocked, 1);
+    }
+    {
+        let raw = rusqlite::Connection::open(&remote_path)?;
+        raw.execute_batch("DROP TABLE IF EXISTS active_blocked_messages;")?;
+        assert_eq!(
+            raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            3
+        );
+    }
+    {
+        let mut db = Store::open(&remote_path, Config::default())?;
+        // First remote partial delta (full:false without omittedMessageIdsComplete) must NOT silently drop blocked_count to 0.
+        let r2 = db.ingest_remote_projection(
+            &remote_scope,
+            &json!({
+                "threadId": "t-legacy-remote",
+                "full": false,
+                "sequence": 2,
+                "messages": [
+                    {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 1, "text": "newer safe turn"}
+                ]
+            }),
+        )?;
+        assert_eq!(r2.blocked, 1);
+
+        // Once authoritative windowed snapshot proves m_secret is gone, blocked_count clears to 0.
+        let r3 = db.ingest_remote_projection(
+            &remote_scope,
+            &json!({
+                "threadId": "t-legacy-remote",
+                "full": false,
+                "windowed": true,
+                "omittedStreaming": false,
+                "omittedMessageIds": ["m_safe"],
+                "omittedMessageIdsComplete": true,
+                "sequence": 3,
+                "messages": [
+                    {"messageId": "m_tail", "role": "user", "createdAt": 300, "version": 1, "text": "newer safe turn"}
+                ]
+            }),
+        )?;
+        assert_eq!(r3.blocked, 0);
+        let raw = rusqlite::Connection::open(&remote_path)?;
+        assert_eq!(
+            raw.query_row(
+                "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+                [&remote_key],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+    }
+
+    // Part B: Local legacy v1.6.8 DB forces one full reconciliation on first sync_local after upgrade, then clears on incremental delete.
+    let src_path = dir.join("local_src.sqlite");
+    let mirror_path = dir.join("local_mirror.sqlite");
+    let local_scope = ScopeKey::new("local", "p", "w", "t-legacy-local")?;
+    let src = rusqlite::Connection::open(&src_path)?;
+    src.execute_batch(
+        "CREATE TABLE orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER,payload_json TEXT) STRICT;
+        CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at TEXT,streaming INTEGER) STRICT;",
+    )?;
+    for table in ["runs", "runtime_requests", "turn_items", "subagents"] {
+        src.execute_batch(&format!(
+            "CREATE TABLE orchestration_v2_projection_{table}(thread_id TEXT,status TEXT) STRICT;"
+        ))?;
+    }
+    src.execute(
+        "INSERT INTO orchestration_v2_projection_messages VALUES('t-legacy-local','m_secret','user',?,'2026-01-01T00:00:01Z',0)",
+        [json!({"text":"PROD_ROOT_PASSWORD=localLegacy"}).to_string()],
+    )?;
+    src.execute(
+        "INSERT INTO orchestration_events VALUES('thread','t-legacy-local',1,NULL)",
+        [],
+    )?;
+    {
+        let mut db = Store::open(&mirror_path, Config::default())?;
+        assert_eq!(db.sync_local(&local_scope, &src_path)?.blocked, 1);
+    }
+    {
+        let raw = rusqlite::Connection::open(&mirror_path)?;
+        raw.execute_batch("DROP TABLE IF EXISTS active_blocked_messages;")?;
+    }
+    {
+        let mut db = Store::open(&mirror_path, Config::default())?;
+        // Incremental event for unrelated m_ok triggers forced full reconcile because active_blocked_messages is empty while old.blocked > 0.
+        src.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES('t-legacy-local','m_ok','user',?,'2026-01-01T00:00:02Z',0)",
+            [json!({"text":"extra ok"}).to_string()],
+        )?;
+        src.execute(
+            "INSERT INTO orchestration_events VALUES('thread','t-legacy-local',2,?)",
+            [json!({"messageId":"m_ok"}).to_string()],
+        )?;
+        assert_eq!(db.sync_local(&local_scope, &src_path)?.blocked, 1);
+
+        // Subsequent incremental deletion of m_secret clears blocked_count to 0.
+        src.execute(
+            "DELETE FROM orchestration_v2_projection_messages WHERE message_id='m_secret'",
+            [],
+        )?;
+        src.execute(
+            "INSERT INTO orchestration_events VALUES('thread','t-legacy-local',3,?)",
+            [json!({"messageId":"m_secret"}).to_string()],
+        )?;
+        assert_eq!(db.sync_local(&local_scope, &src_path)?.blocked, 0);
+    }
+
+    drop(src);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn same_version_unblocked_message_does_not_reblock_when_later_clipped() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-sync-unblock-clip-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("test.sqlite");
+    let mut db = Store::open(&path, Config::default())?;
+    let scope = ScopeKey::new("connect", "p", "w", "t-unblock-clip")?;
+    let key = scope.canonical()?;
+
+    // 1. Same version=1 message initially contains a Block-level secret.
+    let r1 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-unblock-clip",
+            "sequence": 1,
+            "full": true,
+            "messages": [
+                {"messageId": "m1", "role": "user", "version": 1, "createdAt": 100, "text": "PROD_ROOT_PASSWORD=secretValue"}
+            ]
+        }),
+    )?;
+    assert_eq!(r1.blocked, 1);
+    assert!(db.message(&scope, "m1")?.is_none());
+
+    // 2. User edits m1 in place (same version=1, unclipped) to a clean long message (> 65536 chars).
+    let clean_long = format!("safe-head-{}-safe-tail", "a".repeat(70_000));
+    let r2 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-unblock-clip",
+            "sequence": 2,
+            "full": true,
+            "messages": [
+                {"messageId": "m1", "role": "user", "version": 1, "createdAt": 100, "text": clean_long}
+            ]
+        }),
+    )?;
+    assert_eq!(r2.blocked, 0);
+    assert_eq!(
+        db.message(&scope, "m1")?
+            .ok_or(Error::Invalid)?
+            .redacted_text,
+        clean_long
+    );
+
+    // 3. Thread later exceeds 512 KiB and m1 arrives marked clipped:true at version=1.
+    // Must NOT ghost-reblock, and must preserve the previously stored full clean text.
+    let r3 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-unblock-clip",
+            "sequence": 3,
+            "full": false,
+            "windowed": true,
+            "omittedStreaming": false,
+            "omittedMessageIds": [],
+            "omittedMessageIdsComplete": true,
+            "messages": [
+                {"messageId": "m1", "role": "user", "version": 1, "createdAt": 100, "text": "safe-head-\n…\n-safe-tail", "clipped": true},
+                {"messageId": "m2", "role": "assistant", "version": 1, "createdAt": 200, "text": "clean follow-up"}
+            ]
+        }),
+    )?;
+    assert_eq!(r3.blocked, 0);
+    assert_eq!(
+        db.message(&scope, "m1")?
+            .ok_or(Error::Invalid)?
+            .redacted_text,
+        clean_long
+    );
+    let conn = rusqlite::Connection::open(&path)?;
+    let cursor_blocked: i64 = conn.query_row(
+        "SELECT blocked_count FROM sync_cursors WHERE scope_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    let active_blocked: i64 = conn.query_row(
+        "SELECT count(*) FROM active_blocked_messages WHERE scope_key=?",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(cursor_blocked, 0);
+    assert_eq!(active_blocked, 0);
+    drop(conn);
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn clipped_reblock_removes_prior_live_message_and_maintains_db_invariant() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("bunny-sync-clip-remove-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir)?;
+    let path = dir.join("test.sqlite");
+    let mut db = Store::open(&path, Config::default())?;
+    let scope = ScopeKey::new("connect", "p", "w", "t-clip-remove")?;
+    let key = scope.canonical()?;
+
+    // 1. m1(version=1) lands clean with deleted=0 and an active claim anchored to it.
+    let r1 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-clip-remove",
+            "sequence": 1,
+            "full": true,
+            "messages": [
+                {"messageId": "m1", "role": "user", "version": 1, "createdAt": 100, "text": "keep desktop only"}
+            ]
+        }),
+    )?;
+    assert_eq!(r1.blocked, 0);
+    let msg1 = db.message(&scope, "m1")?.ok_or(Error::Invalid)?;
+    let claim = Claim::anchor(
+        &scope,
+        &msg1,
+        "claim-m1",
+        Kind::Goal,
+        Polarity::Require,
+        "keep desktop only",
+    )?;
+    db.append_ledger_delta_cas(&scope, 0, &[claim])?;
+    assert_eq!(db.claims(&scope)?.len(), 1);
+
+    // 2. Record version=2 as blocked in blocked_messages while version=1 is still live (deleted=0).
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute(
+        "INSERT INTO blocked_messages(scope_key,message_id,version) VALUES(?,?,2)",
+        rusqlite::params![&key, "m1"],
+    )?;
+
+    // 3. Incoming clipped version=2 hits the clipped blocked guard and MUST call remove(),
+    // so active_blocked_messages and companion_messages(deleted=0) never coexist.
+    let r2 = db.ingest_remote_projection(
+        &scope,
+        &json!({
+            "threadId": "t-clip-remove",
+            "sequence": 2,
+            "full": true,
+            "messages": [
+                {"messageId": "m1", "role": "user", "version": 2, "createdAt": 100, "text": "head\n…\ntail", "clipped": true}
+            ]
+        }),
+    )?;
+    assert_eq!(r2.blocked, 1);
+    assert!(db.message(&scope, "m1")?.is_none());
+    let live_rows: i64 = conn.query_row(
+        "SELECT count(*) FROM companion_messages WHERE scope_key=? AND message_id='m1' AND deleted=0",
+        [&key],
+        |r| r.get(0),
+    )?;
+    let active_rows: i64 = conn.query_row(
+        "SELECT count(*) FROM active_blocked_messages WHERE scope_key=? AND message_id='m1'",
+        [&key],
+        |r| r.get(0),
+    )?;
+    assert_eq!(live_rows, 0);
+    assert_eq!(active_rows, 1);
+    assert!(
+        db.claims(&scope)?
+            .iter()
+            .all(|c| c.status == ClaimStatus::Revoked),
+        "claims anchored to removed clipped-blocked message must be revoked"
+    );
+    drop(conn);
+    drop(db);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

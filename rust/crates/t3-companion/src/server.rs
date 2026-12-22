@@ -44,6 +44,8 @@ fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
         .ok_or(Error::Invalid)
 }
 const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(3);
+const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HISTORY_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_REMOTE_PREWARM_QUEUE: usize = 64;
 const MAX_DISMISSED_TAB_ENTRIES: usize = 256;
@@ -1490,13 +1492,16 @@ impl Service {
     }
 }
 fn connection(mut stream: UnixStream, service: &Service) -> Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(4)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(4)))?;
+    // On macOS/BSD, accept() inherits O_NONBLOCK from the non-blocking UnixListener;
+    // clear it so >8 KiB AF_UNIX reads and writes block instead of aborting with WouldBlock.
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(IPC_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IPC_IO_TIMEOUT))?;
     let mut bytes = vec![];
     BufReader::new(&stream)
-        .take(1_048_577)
+        .take((MAX_IPC_LINE_BYTES + 1) as u64)
         .read_until(b'\n', &mut bytes)?;
-    if bytes.len() > 1_048_576 || bytes.last() != Some(&b'\n') {
+    if bytes.len() > MAX_IPC_LINE_BYTES || bytes.last() != Some(&b'\n') {
         return Err(Error::Invalid);
     }
     let req: Value = serde_json::from_slice(&bytes)?;
@@ -1506,7 +1511,10 @@ fn connection(mut stream: UnixStream, service: &Service) -> Result<()> {
     } else {
         result
     };
-    writeln!(stream, "{response}")?;
+    let mut out = serde_json::to_vec(&response)?;
+    out.push(b'\n');
+    stream.write_all(&out)?;
+    stream.flush()?;
     Ok(())
 }
 pub fn serve(
