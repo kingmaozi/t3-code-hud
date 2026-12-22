@@ -5,10 +5,10 @@ import {
   type CompanionAction, type CompanionAdvisorAdvice, type CompanionAdvisorSettings, type CompanionAdvisorStatus, type CompanionBrief, type CompanionClaim, type CompanionFinal, type CompanionMessage, type CompanionModelPreset, type CompanionRoute,
   type CompanionSettings, type CompanionThreadState, type CompanionScopeInput, type CompanionScopeResult, type CompanionRedactionOutcome, type CompanionProbeResult, type CompanionStatus,
 } from "./types";
-import { applyRemoteFallback, buildRemoteProjectionPayload, fetchRemoteProjectionViaRpc, matchRemoteRpcFallback, type RemoteFallbackEntry, type createRemoteProjectionReader } from "./remote-projection";
+import { applyRemoteFallback, buildRemoteProjectionPayload, fetchRemoteCompanionMirror, fetchRemoteProjectionViaRpc, lastFinishedAssistantMessageId, matchRemoteRpcFallback, mergeMirroredTurns, resolveRemoteProjectRoot, type RemoteFallbackEntry, type createRemoteProjectionReader } from "./remote-projection";
 import { applySuperviseWriteResult, clearedChatThreadState, mergeStaleThreadMeta, resolveSession, verifiedLocalEnvId } from "./scope";
 import { narrowChatHistory, type CompanionChatTurn } from "./chat-history";
-import { normalizeRiskAlert, sameRisk, wikiRpcPayload } from "./wiki-panel";
+import { isRemoteRiskDismissed, normalizeRiskAlert, sameRisk, wikiRpcPayload } from "./wiki-panel";
 import { isProtocolV3, narrowExecutionDraft, narrowSessionMeta, narrowStrategyCard, narrowSupervisionOutcome, scopeSignatureOf, stableStringify, type CompanionSessionMeta, type CompanionStrategyCard, type CompanionSupervisionOutcome } from "./protocol-v3";
 export { scopeSignatureOf } from "./protocol-v3";
 
@@ -117,7 +117,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     return run;
   };
 
-  let lastReportedScopeKey = "", lastReportedSequence = -1, configVersion = 0, observedChangedSig = "", observedChangedSeq = -1, observedChanged = 0, steadySkipped = false, remoteFallback: RemoteFallbackEntry | null = null;
+  let lastReportedScopeKey = "", lastReportedSequence = -1, configVersion = 0, observedChangedSig = "", observedChangedSeq = -1, observedChanged = 0, steadySkipped = false, remoteFallback: RemoteFallbackEntry | null = null, remoteMirrorWiki: Record<string, unknown> | null = null, remoteMirrorPending: Promise<void> | null = null, remoteMirrorHadRisk = false, remoteMirrorHadCard = false;
   let ledgerGeneration = 0, briefGeneration = 0, briefWriteSeq = 0, chatGeneration = 0, chatWritesInflight = 0;
   const negotiated = () => isProtocolV3(state.statusProtocolVersion, state.threadProtocolVersion);
   const syncThreadMeta = (raw: Record<string, unknown>, sigNow: string, remote: boolean, prev = state.threadState): void => {
@@ -135,14 +135,16 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     state.ledgerRevision = Math.max(state.ledgerRevision, ts.revision);
     state.threadProtocolVersion = ts.protocolVersion;
     if (state.sessionMeta && ts.sessionRevision < state.sessionMeta.sessionRevision) ts = mergeStaleThreadMeta(ts, state.sessionMeta, prev);
-    state.threadState = { ...ts, riskAlert: normalizeRiskAlert(raw["riskAlert"]) };
+    const rawRisk = normalizeRiskAlert(raw["riskAlert"]), keepRisk = remote && !rawRisk && remoteMirrorHadRisk && prev?.riskAlert && loadedScope?.sig === sigNow && prev.sync && ts.sync && prev.sync.sequence > 0 && prev.sync.sequence === ts.sync.sequence && !isRemoteRiskDismissed(sigNow, prev.riskAlert) ? prev.riskAlert : null;
+    if (rawRisk) remoteMirrorHadRisk = false;
+    state.threadState = { ...ts, riskAlert: keepRisk ?? (remote && isRemoteRiskDismissed(sigNow, rawRisk) ? null : rawRisk) };
     state.sessionMeta = narrowSessionMeta(ts);
     // A confirmed decision must not wait for unrelated history or ledger reads.
     if (!sameRisk(state.threadState.riskAlert, prev?.riskAlert)) { loadedScope = { atEpoch: epoch, remote, sig: sigNow }; renderAll(); }
   };
-  const syncCard = (res: Record<string, unknown>): void => {
-    if (typeof res["revision"] !== "number" || res["revision"] < (state.strategyCard?.revision ?? 0)) return;
-    const card = narrowStrategyCard({ ...state.strategyCard, ...res });
+  const syncCard = (res: Record<string, unknown>, force = false): void => {
+    if (!force && (typeof res["revision"] !== "number" || res["revision"] < (state.strategyCard?.revision ?? 0))) return;
+    const card = narrowStrategyCard(force ? res : { ...state.strategyCard, ...res });
     state.strategyCard = card;
     const ts = state.threadState;
     if (ts) state.threadState = { ...ts, strategySummary: { ...ts.strategySummary, mode: card.mode, revision: card.revision, count: card.items.length } };
@@ -201,7 +203,9 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
       if (target && (epoch !== target.atEpoch || built.remote !== target.remote || scopeSignatureOf(built.scope) !== target.sig)) return Promise.reject(staleError());
       if (wiki) {
         if (!target || hooks.isDisposed() || (target.remote && action !== "companion:wiki:get")) return Promise.reject(target?.remote && action === "companion:wiki:boundarySet" ? codedError("REMOTE_READONLY", "remote_readonly") : staleError());
-        const wikiPayload = wikiRpcPayload(action, built.scope, built.remote, extra), atEpoch = epoch, scopeSig = scopeSignatureOf(built.scope); return action === "companion:wiki:boundarySet" ? enqueueWrite(`${action}|${scopeSig}`, () => { const cur = scopeNow(); return hooks.isDisposed() || epoch !== atEpoch || !cur.ok || cur.remote || scopeSignatureOf(cur.scope) !== scopeSig || cur.remote !== target.remote ? Promise.reject(staleError()) : rawRequest(action, wikiPayload); }) : rawRequest(action, wikiPayload);
+        const wikiPayload = wikiRpcPayload(action, built.scope, built.remote, extra), atEpoch = epoch, scopeSig = scopeSignatureOf(built.scope);
+        if (action === "companion:wiki:get" && built.remote) return (async () => { if (remoteMirrorPending) await remoteMirrorPending; const cur = scopeNow(); if (hooks.isDisposed() || epoch !== atEpoch || !cur.ok || !cur.remote || cur.remote !== target.remote || scopeSignatureOf(cur.scope) !== scopeSig) throw staleError(); return remoteMirrorWiki ?? rawRequest(action, wikiPayload); })();
+        return action === "companion:wiki:boundarySet" ? enqueueWrite(`${action}|${scopeSig}`, () => { const cur = scopeNow(); return hooks.isDisposed() || epoch !== atEpoch || !cur.ok || cur.remote || scopeSignatureOf(cur.scope) !== scopeSig || cur.remote !== target.remote ? Promise.reject(staleError()) : rawRequest(action, wikiPayload); }) : rawRequest(action, wikiPayload);
       }
       payload = sanitizeCompanionPayload({ ...built.scope, ...extra }, built.remote);
       surviveSameProject = opts.surviveSameProject === true && !built.remote && (action === "companion:analyze" || action === "companion:rewrite") && extra["automatic"] !== true;
@@ -409,10 +413,9 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     const generation = ledgerGeneration, briefGen = briefGeneration, chatGen = chatGeneration;
     const briefPromise = firstForScope && !built.remote ? send("companion:brief:get", { ...built.scope }, true) : Promise.resolve(null);
     const chatPromise = maybeSend("companion:chat:history", { ...built.scope, ...(built.remote ? {} : { allThreads: true }), limit: 40 });
-    const [threadRes, ledgerRes, statsRes, briefRes, chatRes, strategyRes] = await Promise.allSettled([
-      threadPromise, maybeSend("companion:ledger:list", { ...built.scope }), maybeSend("companion:redaction:stats", { ...built.scope }),
-      briefPromise, chatPromise, maybeSend("companion:strategy:get", { ...built.scope }),
-    ]);
+    const activeSrc = built.remote ? (session().source ?? resolved.source) : null, mirrorPromise = built.remote ? fetchRemoteCompanionMirror({ envId: built.scope["environmentId"] ?? "", threadId: built.scope["threadId"] ?? "", projectId: built.scope["projectId"] ?? "", projectRoot: resolveRemoteProjectRoot(activeSrc, built.scope["environmentId"] ?? "", built.scope["threadId"] ?? ""), lastAssistantMessageId: lastFinishedAssistantMessageId(activeSrc) }) : Promise.resolve(null);
+    if (built.remote) remoteMirrorPending = mirrorPromise.then((m) => { if (epoch === atEpoch && !hooks.isDisposed()) remoteMirrorWiki = isRecord(m?.wiki) ? m.wiki : null; }, () => undefined);
+    const [threadRes, ledgerRes, statsRes, briefRes, chatRes, strategyRes, mirrorRes] = await Promise.allSettled([threadPromise, maybeSend("companion:ledger:list", { ...built.scope }), maybeSend("companion:redaction:stats", { ...built.scope }), briefPromise, chatPromise, maybeSend("companion:strategy:get", { ...built.scope }), mirrorPromise]);
     // Epoch guard: a stale load must never write thread-scoped state back.
     if (epoch !== atEpoch || hooks.isDisposed()) return;
     if (skipThreadState || threadRes.status === "fulfilled" || (ledgerRes.status === "fulfilled" && ledgerRes.value) || (briefRes.status === "fulfilled" && briefRes.value)) loadedScope = { atEpoch, remote: built.remote, sig: sigNow };
@@ -429,6 +432,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     }
     if (chatGen === chatGeneration && chatWritesInflight === 0 && chatRes.status === "fulfilled" && chatRes.value) state.chatTurns = narrowChatHistory(chatRes.value["turns"], state.chatTurns);
     if (strategyRes.status === "fulfilled" && strategyRes.value) syncCard(strategyRes.value);
+    if (built.remote && mirrorRes.status === "fulfilled") { const m = mirrorRes.value, sc = m?.strategyCard, raCand = m?.riskAlert ? normalizeRiskAlert(m.riskAlert) : null, ra = raCand && !isRemoteRiskDismissed(sigNow, raCand) ? raCand : null; remoteMirrorWiki = isRecord(m?.wiki) ? m.wiki : null; if (m?.chatTurns.length) state.chatTurns = mergeMirroredTurns(narrowChatHistory(m.chatTurns), state.chatTurns); if (!state.claims.length && m?.claims.length) state.claims = narrowClaims({ claims: m.claims }); if (isRecord(sc)) { remoteMirrorHadCard = true; syncCard(sc, true); } else if (remoteMirrorHadCard) { remoteMirrorHadCard = false; if (strategyRes.status === "fulfilled" && strategyRes.value) syncCard(strategyRes.value, true); else state.strategyCard = null; } const curTs = state.threadState, sy = curTs?.sync; if (curTs && ra) { remoteMirrorHadRisk = true; if (!sameRisk(curTs.riskAlert, ra)) { state.threadState = { ...curTs, riskAlert: ra }; hooks.revalidate?.(); } } else if (curTs && remoteMirrorHadRisk) { remoteMirrorHadRisk = false; if (curTs.riskAlert) { state.threadState = { ...curTs, riskAlert: null }; hooks.revalidate?.(); } } if (state.threadState && !state.threadState.riskAlert && !state.threadState.tabSuggestion && m?.tabSuggestionText && sy && sy.sequence > 0 && !["running", "waiting_user"].includes(sy.state)) { state.threadState = { ...state.threadState, tabSuggestion: { sequence: sy.sequence, text: m.tabSuggestionText } }; hooks.revalidate?.(); } }
     if (!skipThreadState && threadRes.status === "rejected") hooks.fail(threadRes.reason);
     const nextTs = state.threadState;
     if (built.remote && !skipThreadState && !retried && nextTs && (!nextTs.sync || nextTs.sync.sequence <= 0)) { lastReportedScopeKey = ""; lastReportedSequence = -1; await loadThreadInner(true, true); return; }
@@ -486,7 +490,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
   return {
     state, scopeNow, currentScopeInput, callRpc, ensureRemoteProjection, cancelScope, stopScope, bumpCancelGeneration,
     loadedScope: () => loadedScope, briefWriteSeq: (): number => briefWriteSeq,
-    epoch: () => epoch, bumpEpoch: (): void => { epoch++; loadedScope = null; remoteFallback = null; state.threadProtocolVersion = 0; state.sessionMeta = null; state.strategyCard = null; briefGeneration++; chatGeneration++; chatWritesInflight = 0; superviseIntentGen++; superviseDesired = null; observedChangedSig = ""; observedChangedSeq = -1; observedChanged = 0; steadySkipped = false; },
+    epoch: () => epoch, bumpEpoch: (): void => { epoch++; loadedScope = null; remoteFallback = null; remoteMirrorWiki = null; remoteMirrorPending = null; remoteMirrorHadRisk = false; remoteMirrorHadCard = false; state.threadProtocolVersion = 0; state.sessionMeta = null; state.strategyCard = null; briefGeneration++; chatGeneration++; chatWritesInflight = 0; superviseIntentGen++; superviseDesired = null; observedChangedSig = ""; observedChangedSeq = -1; observedChanged = 0; steadySkipped = false; },
     clearInflight: () => inflight.clear(), loadSettings, loadModelsAndStatus, loadAdvisorStatus, loadThread: (opts) => loadThreadInner(opts?.steady !== true), needsFullRefresh: (): boolean => steadySkipped,
     isConfigSaving: (): boolean => pendingSettings > 0 || settingChange, saveSettings,
     protocolVersion: () => negotiated() ? 3 : 0, isProtocolV3: negotiated,

@@ -312,6 +312,7 @@ pub struct Service {
         std::sync::Condvar,
     ),
     dismissed_tab: Mutex<HashMap<ScopeKey, i64>>,
+    connect_mirror: Arc<connect_mirror::MirrorQueue>,
 }
 impl Service {
     pub fn new(hub: &Path, runner: Arc<dyn CompanionRunner>) -> Result<Self> {
@@ -370,7 +371,160 @@ impl Service {
             tab_policy_epoch: AtomicU64::new(0),
             remote_prewarm: Default::default(),
             dismissed_tab: Mutex::default(),
+            connect_mirror: Default::default(),
         })
+    }
+    pub fn wait_for_connect_mirrors(&self) {
+        self.connect_mirror.wait_idle();
+    }
+    pub(super) fn queue_connect_mirror_with_cfg(
+        &self,
+        scope: &ScopeKey,
+        cfg: &Settings,
+        root: Option<&Path>,
+        state_path: Option<&Path>,
+    ) {
+        let _ = self.queue_connect_mirror_inner(scope, cfg, root, state_path, false);
+    }
+    fn queue_connect_mirror_inner(
+        &self,
+        scope: &ScopeKey,
+        cfg: &Settings,
+        root: Option<&Path>,
+        state_path: Option<&Path>,
+        sweep_project_threads: bool,
+    ) -> Option<PathBuf> {
+        if scope.environment_id != "local" {
+            return None;
+        }
+        let shutdown = self.shutdown_token();
+        if shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut effective_state = state_path
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| self.state_path.get().cloned());
+        let resolved_root = if let Some(r) = root.filter(|p| !p.as_os_str().is_empty()) {
+            if effective_state.is_none() {
+                effective_state = self
+                    .connect_mirror
+                    .lookup_known_state_for_root(&scope.project_id, r)
+                    .or_else(|| {
+                        connect_mirror::persisted_lookup_state_for_root(
+                            &self.hub,
+                            &scope.project_id,
+                            r,
+                        )
+                    });
+            }
+            Some(r.to_path_buf())
+        } else if let Some((known_root, known_state)) = self.connect_mirror.lookup_known_root(scope)
+        {
+            if effective_state.is_none() {
+                effective_state = known_state;
+            }
+            Some(known_root)
+        } else if let Some((persisted_root, persisted_state)) =
+            connect_mirror::persisted_lookup_root(&self.hub, scope)
+        {
+            if effective_state.is_none() {
+                effective_state = persisted_state;
+            }
+            Some(persisted_root)
+        } else {
+            connect_mirror::resolve_root_from_state(scope, effective_state.as_deref())
+        };
+        let project_root = resolved_root?;
+        let policy = cfg.policy().ok()?;
+        self.connect_mirror.enqueue(
+            project_root.clone(),
+            scope.clone(),
+            connect_mirror::MirrorJob {
+                hub: self.hub.clone(),
+                policy,
+                state_path: effective_state,
+                sweep_project_threads,
+                shutdown,
+            },
+        );
+        Some(project_root)
+    }
+    fn queue_connect_mirror_project_siblings(
+        &self,
+        scope: &ScopeKey,
+        cfg: &Settings,
+        already_swept_root: Option<&Path>,
+    ) {
+        if scope.environment_id != "local" {
+            return;
+        }
+        let swept_key = already_swept_root
+            .map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
+        let mut by_root: HashMap<PathBuf, (ScopeKey, PathBuf, Option<PathBuf>)> = HashMap::new();
+        for (sib_scope, sib_root, sib_state) in self
+            .connect_mirror
+            .known_project_siblings(&scope.project_id)
+            .into_iter()
+            .chain(connect_mirror::persisted_project_siblings(
+                &self.hub,
+                &scope.project_id,
+            ))
+        {
+            let norm = std::fs::canonicalize(&sib_root).unwrap_or_else(|_| sib_root.clone());
+            if swept_key.as_ref().is_some_and(|s| *s == norm) {
+                continue;
+            }
+            match by_root.get_mut(&norm) {
+                Some((_, _, existing_state)) if existing_state.is_none() => {
+                    *existing_state = sib_state;
+                }
+                Some(_) => {}
+                None => {
+                    by_root.insert(norm, (sib_scope, sib_root, sib_state));
+                }
+            }
+        }
+        for (sib_scope, sib_root, sib_state) in by_root.into_values() {
+            let _ = self.queue_connect_mirror_inner(
+                &sib_scope,
+                cfg,
+                Some(&sib_root),
+                sib_state.as_deref(),
+                true,
+            );
+        }
+    }
+    fn queue_connect_mirror_all_known(&self, cfg: &Settings) {
+        let mut by_proj_root: HashMap<(String, PathBuf), (ScopeKey, PathBuf, Option<PathBuf>)> =
+            HashMap::new();
+        for (known_scope, known_root, known_state) in self
+            .connect_mirror
+            .all_known_local()
+            .into_iter()
+            .chain(connect_mirror::persisted_all_local(&self.hub))
+        {
+            let norm = std::fs::canonicalize(&known_root).unwrap_or_else(|_| known_root.clone());
+            let key = (known_scope.project_id.clone(), norm);
+            match by_proj_root.get_mut(&key) {
+                Some((_, _, existing_state)) if existing_state.is_none() => {
+                    *existing_state = known_state;
+                }
+                Some(_) => {}
+                None => {
+                    by_proj_root.insert(key, (known_scope, known_root, known_state));
+                }
+            }
+        }
+        for (known_scope, known_root, known_state) in by_proj_root.into_values() {
+            let _ = self.queue_connect_mirror_inner(
+                &known_scope,
+                cfg,
+                Some(&known_root),
+                known_state.as_deref(),
+                true,
+            );
+        }
     }
     pub fn set_shutdown(&self, stop: Arc<AtomicBool>) {
         if let Ok(mut guard) = self.shutdown.lock() {
@@ -479,6 +633,7 @@ impl Service {
         lock(&self.remote_prewarm.0)?.clear();
         self.remote_prewarm.1.notify_all();
         lock(&self.dismissed_tab)?.clear();
+        self.connect_mirror.clear_pending();
         Ok(())
     }
     pub fn dispatch(&self, action: &str, p: &Value) -> Value {
@@ -588,7 +743,13 @@ impl Service {
                     q.retain(|(s, _)| !next.muted_threads.contains(&s.thread_id));
                 }
                 *settings = next;
-                return Ok(json!({"config":*settings}));
+                let res = json!({"config":*settings});
+                let refresh_cfg = policy.then(|| settings.clone());
+                drop(settings);
+                if let Some(ref cfg) = refresh_cfg {
+                    self.queue_connect_mirror_all_known(cfg);
+                }
+                return Ok(res);
             }
             "companion:redaction:test" => {
                 return Ok(
@@ -796,6 +957,30 @@ impl Service {
                 let mut slot = None;
                 let db = self.store(&scope, &cfg, &mut slot)?;
                 wiki::scrub_forgotten(db, &scope, &self.hub)?;
+            }
+        }
+        if scope.environment_id == "local"
+            && response.is_ok()
+            && matches!(
+                action,
+                "companion:thread:state"
+                    | "companion:chat:clear"
+                    | "companion:session:apply"
+                    | "companion:ledger:confirm"
+                    | "companion:ledger:forget"
+                    | "companion:strategy:apply"
+                    | "companion:grill:apply"
+            )
+        {
+            let req_root = p["projectRoot"].as_str().map(Path::new);
+            let req_state = p["statePath"].as_str().map(Path::new);
+            let sweep = action == "companion:ledger:forget"
+                || action == "companion:strategy:apply"
+                || (action == "companion:chat:clear" && p["allThreads"] == true);
+            let enqueued_root =
+                self.queue_connect_mirror_inner(&scope, &cfg, req_root, req_state, sweep);
+            if sweep {
+                self.queue_connect_mirror_project_siblings(&scope, &cfg, enqueued_root.as_deref());
             }
         }
         if cancel.load(Ordering::Acquire) {
@@ -1405,6 +1590,7 @@ mod tests {
             tab_policy_epoch: AtomicU64::new(0),
             remote_prewarm: Default::default(),
             dismissed_tab: Mutex::default(),
+            connect_mirror: Default::default(),
         };
         let mut state = ThreadState {
             store: Some(db),

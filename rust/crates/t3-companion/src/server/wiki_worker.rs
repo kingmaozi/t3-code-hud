@@ -167,6 +167,8 @@ impl Service {
             false
         };
         if report_blocked || wiki::has_blocked_messages(&db.db, s)? {
+            drop(slot);
+            self.queue_connect_mirror_with_cfg(s, cfg, root, state);
             return Err(Error::Blocked);
         }
         let start_forgotten_digest = wiki_compiler::forgotten_digest(&db.db, s)?;
@@ -215,7 +217,9 @@ impl Service {
                 seq,
             },
         )?;
+        drop(slot);
         self.clear_wiki_failures(&project_key);
+        self.queue_connect_mirror_with_cfg(s, cfg, root, state);
         Ok(res)
     }
 
@@ -253,29 +257,40 @@ impl Service {
                 "boundaries": [],
             }));
         }
-        if action.ends_with(":boundarySet") {
-            let mut slot = None;
-            let db = self.store(s, cfg, &mut slot)?;
-            return wiki::boundary_set(db, s, &self.hub, p);
-        }
         let state = p["statePath"]
             .as_str()
             .map(Path::new)
             .or_else(|| self.state_path.get().map(PathBuf::as_path));
+        if action.ends_with(":boundarySet") {
+            let root = Self::resolve_root(p, s, state)?;
+            let res = {
+                let mut slot = None;
+                let db = self.store(s, cfg, &mut slot)?;
+                wiki::boundary_set(db, s, &self.hub, p)?
+            };
+            self.queue_connect_mirror_with_cfg(s, cfg, root.as_deref(), state);
+            return Ok(res);
+        }
         if action.ends_with(":compile") {
             let root = Self::resolve_root(p, s, state)?;
             return self.compile_manual(p, s, cfg, root.as_deref(), state, rpc_cancel);
         }
+        let root = Self::resolve_root(p, s, state)?;
         let mut slot = None;
         let db = self.store(s, cfg, &mut slot)?;
         if action.ends_with(":dismissAlert") {
-            return wiki::dismiss(db, s, p);
+            let res = wiki::dismiss(db, s, p)?;
+            drop(slot);
+            self.queue_connect_mirror_with_cfg(s, cfg, root.as_deref(), state);
+            return Ok(res);
         }
         if let Some(path) = state {
             db.sync_local(s, path)?;
         }
-        let root = Self::resolve_root(p, s, state)?;
-        wiki::refresh(db, s, &self.hub, root.as_deref(), state)
+        let res = wiki::refresh(db, s, &self.hub, root.as_deref(), state)?;
+        drop(slot);
+        self.queue_connect_mirror_with_cfg(s, cfg, root.as_deref(), state);
+        Ok(res)
     }
 }
 
@@ -308,9 +323,13 @@ fn process_candidate(
         let mut slot = None;
         let db = service.store(scope, cfg, &mut slot)?;
         if db.sync_local(scope, path)?.blocked > 0 || wiki::has_blocked_messages(&db.db, scope)? {
+            drop(slot);
+            service.queue_connect_mirror_with_cfg(scope, cfg, Some(root), Some(path));
             return Ok(());
         }
         wiki::refresh(db, scope, &service.hub, Some(root), Some(path))?;
+        drop(slot);
+        service.queue_connect_mirror_with_cfg(scope, cfg, Some(root), Some(path));
         return Ok(());
     }
 
@@ -337,6 +356,8 @@ fn process_candidate(
         false
     };
     if report_blocked || wiki::has_blocked_messages(&db.db, scope)? {
+        drop(slot);
+        service.queue_connect_mirror_with_cfg(scope, cfg, Some(root), Some(path));
         return Ok(());
     }
     let start_forgotten_digest = wiki_compiler::forgotten_digest(&db.db, scope)?;
@@ -378,7 +399,7 @@ fn process_candidate(
                 &output.text,
                 seq,
             )?;
-            match wiki::commit_compiled(
+            let commit_res = wiki::commit_compiled(
                 db,
                 scope,
                 wiki::CommitCompiled {
@@ -390,9 +411,18 @@ fn process_candidate(
                     expected_forgotten_digest: &start_forgotten_digest,
                     seq,
                 },
-            ) {
-                Ok(_) => service.clear_wiki_failures(&project_key),
-                Err(Error::Blocked | Error::CasConflict) => return Ok(()),
+            );
+            drop(slot);
+            match commit_res {
+                Ok(_) => {
+                    service.clear_wiki_failures(&project_key);
+                    service.queue_connect_mirror_with_cfg(scope, cfg, Some(root), Some(path));
+                }
+                Err(Error::Blocked) => {
+                    service.queue_connect_mirror_with_cfg(scope, cfg, Some(root), Some(path));
+                    return Ok(());
+                }
+                Err(Error::CasConflict) => return Ok(()),
                 Err(err) => return Err(err),
             }
         }
@@ -401,6 +431,8 @@ fn process_candidate(
             let mut slot = None;
             let db = service.store(scope, cfg, &mut slot)?;
             wiki::refresh(db, scope, &service.hub, Some(root), Some(path))?;
+            drop(slot);
+            service.queue_connect_mirror_with_cfg(scope, cfg, Some(root), Some(path));
             return Err(err);
         }
     }

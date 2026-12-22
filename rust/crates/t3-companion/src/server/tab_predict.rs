@@ -254,6 +254,8 @@ impl Service {
         start_policy_epoch: u64,
     ) -> Result<Value> {
         let local = scope.environment_id == "local";
+        let mirror_root = p["projectRoot"].as_str().map(PathBuf::from);
+        let mirror_state = p["statePath"].as_str().map(PathBuf::from);
 
         // Stage 1: sync, cache/dedup check, and build sanitized prompt under queue.state lock.
         let mut state = lock(&queue.state)?;
@@ -285,6 +287,15 @@ impl Service {
 
         let db = self.store(scope, &cfg, &mut state.store)?;
         if has_blocked_messages(db, scope)? {
+            drop(state);
+            if local {
+                self.queue_connect_mirror_with_cfg(
+                    scope,
+                    &cfg,
+                    mirror_root.as_deref(),
+                    mirror_state.as_deref(),
+                );
+            }
             return Err(Error::Blocked);
         }
         if sequence <= 0 || matches!(sync_state.as_str(), "running" | "waiting_user") {
@@ -301,11 +312,21 @@ impl Service {
             let vault = db.session(scope)?;
             match vault.clean(&raw_cached) {
                 Ok(cleaned) if !cleaned.trim().is_empty() => {
+                    let display = vault.restore_for_ui(&cleaned);
+                    drop(state);
+                    if local {
+                        self.queue_connect_mirror_with_cfg(
+                            scope,
+                            &cfg,
+                            mirror_root.as_deref(),
+                            mirror_state.as_deref(),
+                        );
+                    }
                     return Ok(json!({
                         "cached": true,
                         "tabSuggestion": {
                             "sequence": cached_seq,
-                            "text": vault.restore_for_ui(&cleaned),
+                            "text": display,
                         }
                     }));
                 }
@@ -384,6 +405,15 @@ impl Service {
             return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
         }
         if has_blocked_messages(db, scope)? {
+            drop(state);
+            if local {
+                self.queue_connect_mirror_with_cfg(
+                    scope,
+                    &cfg,
+                    mirror_root.as_deref(),
+                    mirror_state.as_deref(),
+                );
+            }
             return Err(Error::Blocked);
         }
 
@@ -422,6 +452,15 @@ impl Service {
             return Ok(json!({"tabSuggestion": Value::Null, "stale": true}));
         }
         let display = db.session(scope)?.restore_for_ui(&cleaned);
+        drop(state);
+        if local {
+            self.queue_connect_mirror_with_cfg(
+                scope,
+                &cfg,
+                mirror_root.as_deref(),
+                mirror_state.as_deref(),
+            );
+        }
         Ok(json!({
             "cached": false,
             "tabSuggestion": {

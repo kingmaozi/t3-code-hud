@@ -89,23 +89,34 @@ export function wikiRpcPayload(action: "companion:wiki:get" | "companion:wiki:di
   }
   return { scope, sequence: extra["sequence"], fingerprint: extra["fingerprint"] };
 }
+const MAX_DISMISSED_REMOTE_RISKS = 256;
+const dismissedRemoteRisks = new Set<string>();
+const remoteRiskKey = (sig: string, alert: CompanionRiskAlert): string => `${sig}|${alert.sequence}|${alert.fingerprint}`;
+export function isRemoteRiskDismissed(sig: string, alert?: CompanionRiskAlert | null): boolean {
+  return Boolean(sig && alert && dismissedRemoteRisks.has(remoteRiskKey(sig, alert)));
+}
 export async function fetchCompanionWiki(client: CompanionClient, target: LoadedScope): Promise<CompanionWikiPayload | null> {
-  return normalizeWikiPayload(await client.callRpc("companion:wiki:get", {}, { target }));
+  const parsed = normalizeWikiPayload(await client.callRpc("companion:wiki:get", {}, { target }));
+  return parsed && target.remote && isRemoteRiskDismissed(target.sig, parsed.riskAlert) ? { ...parsed, riskAlert: null } : parsed;
 }
 export async function compileCompanionWiki(client: CompanionClient, target: LoadedScope, mode = "compile"): Promise<CompanionWikiPayload | null> {
   return normalizeWikiPayload(await client.callRpc("companion:wiki:compile", { mode }, { target }));
 }
 
 export async function dismissCompanionWikiAlert(client: CompanionClient, alert?: CompanionRiskAlert): Promise<boolean> {
-  const target = client.loadedScope();
-  if (!alert || !target || target.remote || !isLiveTarget(client, target) || !sameRisk(client.state.threadState?.riskAlert, alert)) return false;
+  const target = client.loadedScope(), ts = client.state.threadState;
+  if (!alert || !target || !ts || !isLiveTarget(client, target) || !sameRisk(ts.riskAlert, alert)) return false;
+  if (target.remote) {
+    const key = remoteRiskKey(target.sig, alert);
+    if (!dismissedRemoteRisks.has(key) && dismissedRemoteRisks.size >= MAX_DISMISSED_REMOTE_RISKS) { const oldest = dismissedRemoteRisks.values().next().value; if (oldest !== undefined) dismissedRemoteRisks.delete(oldest); }
+    dismissedRemoteRisks.add(key); client.state.threadState = { ...ts, riskAlert: null }; return true;
+  }
   try {
     const { sequence, fingerprint } = alert;
     const result = await client.callRpc("companion:wiki:dismissAlert", { sequence, fingerprint }, { target });
-    const ts = client.state.threadState;
-    if (result["dismissed"] !== true || !isLiveTarget(client, target) || !ts || !sameRisk(ts.riskAlert, alert)) return false;
-    client.state.threadState = { ...ts, riskAlert: null };
-    return true;
+    const cur = client.state.threadState;
+    if (result["dismissed"] !== true || !isLiveTarget(client, target) || !cur || !sameRisk(cur.riskAlert, alert)) return false;
+    client.state.threadState = { ...cur, riskAlert: null }; return true;
   } catch { return false; } // Best effort, never block private chat on persistence.
 }
 
@@ -188,9 +199,7 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
   let mode: MemoryMode = "cards", activeSlug: WikiTab = "requirements";
   let data: CompanionWikiPayload | null = null, owner: LoadedScope | null = null, ownerProjectId = "";
   let loading = false, compiling = false, error = "", reqSeq = 0, mutSeq = 0, mutResetSeq = 0;
-  let panoHost: HTMLElement | null = null, panoDialog: HTMLElement | null = null, panoTrigger: HTMLElement | null = null;
-  let panoDoc: Document | null = null;
-  let panoDocCleanup: (() => void) | null = null;
+  let panoHost: HTMLElement | null = null, panoDialog: HTMLElement | null = null, panoTrigger: HTMLElement | null = null, panoDoc: Document | null = null, panoDocCleanup: (() => void) | null = null;
   let panoTab: PanoramaTab = "arch", archMode: "boss" | "ai" = "boss", selectedNodeId = "", ruleFilter: "all" | PanoramaRuleLevel = "all", checkedKey = "";
   let selectedArchIdx = 0, studioRuleFilter: "all" | "red" | "amber" = "all", changesSubTab: "radar" | "accept" = "radar", ruleDraft = "", rawMemoryOpen = false;
   const openRuleIds = new Set<string>(), openCorrectIds = new Set<string>(), checkedIds = new Set<string>(), expandedRawIds = new Set<string>();
@@ -229,16 +238,13 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
     if (btn && act) { ev.preventDefault?.(); ev.stopPropagation?.(); handle(act, btn); }
   }
   function onPanoKeydown(ev: Event): void {
-    if (isDisposed() || !panoHost) return;
-    if ((ev as KeyboardEvent).key !== "Escape") return;
+    if (isDisposed() || !panoHost || (ev as KeyboardEvent).key !== "Escape") return;
     ev.preventDefault?.(); ev.stopPropagation?.(); closePanorama(true);
   }
   function closePanorama(restoreFocus = false): void {
     const doc = panoDoc;
-    panoHost?.removeEventListener?.("click", onPanoClick);
-    panoHost?.removeEventListener?.("keydown", onPanoKeydown);
-    panoDocCleanup?.(); panoDocCleanup = null;
-    panoHost?.remove?.(); panoHost = null; panoDialog = null;
+    panoHost?.removeEventListener?.("click", onPanoClick); panoHost?.removeEventListener?.("keydown", onPanoKeydown);
+    panoDocCleanup?.(); panoDocCleanup = null; panoHost?.remove?.(); panoHost = null; panoDialog = null;
     if (restoreFocus) {
       const alive = panoTrigger && panoTrigger.isConnected !== false && panoTrigger.parentElement !== null;
       const target = alive ? panoTrigger : ((doc?.querySelector?.('[data-bubble-action="wiki-panorama-open"]') ?? doc?.querySelector?.('[data-bubble-input="true"]')) as HTMLElement | null);
@@ -263,33 +269,22 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
   }
   function openPanorama(trigger: HTMLElement, target: LoadedScope): void {
     if (isDisposed() || !isLiveTarget(client, target)) return;
-    const doc = trigger.ownerDocument ?? trigger.closest?.("body")?.ownerDocument ?? null;
-    const body = doc?.body ?? null;
+    const doc = trigger.ownerDocument ?? trigger.closest?.("body")?.ownerDocument ?? null, body = doc?.body ?? null;
     if (!doc || !body) return;
     closePanorama(false);
-    const reqTab = trigger.getAttribute?.("data-pano-tab");
-    if (isPanoTab(reqTab)) panoTab = reqTab;
-    panoTrigger = trigger;
-    panoDoc = doc;
-    const existing = doc.getElementById("t3-comp-panorama-host");
-    if (existing) existing.remove?.();
-    const host = doc.createElement("div"); host.id = "t3-comp-panorama-host";
-    const mask = doc.createElement("div"); mask.className = "t3-comp-pano-mask";
-    const dialog = doc.createElement("div"); dialog.className = "t3-comp-pano-dialog";
-    dialog.setAttribute("tabindex", "-1"); dialog.setAttribute("role", "dialog");
-    dialog.setAttribute("aria-label", tr("项目可视化全景台", "Project visual panorama"));
+    const reqTab = trigger.getAttribute?.("data-pano-tab"); if (isPanoTab(reqTab)) panoTab = reqTab;
+    panoTrigger = trigger; panoDoc = doc;
+    doc.getElementById("t3-comp-panorama-host")?.remove?.();
+    const host = doc.createElement("div"), mask = doc.createElement("div"), dialog = doc.createElement("div");
+    host.id = "t3-comp-panorama-host"; mask.className = "t3-comp-pano-mask"; dialog.className = "t3-comp-pano-dialog";
+    dialog.setAttribute("tabindex", "-1"); dialog.setAttribute("role", "dialog"); dialog.setAttribute("aria-label", tr("项目可视化全景台", "Project visual panorama"));
     host.appendChild(mask); host.appendChild(dialog); body.appendChild(host);
     host.addEventListener("click", onPanoClick); host.addEventListener("keydown", onPanoKeydown);
     const evDoc: DocWithKeyEvents = doc;
-    if (typeof evDoc.addEventListener === "function") {
-      evDoc.addEventListener("keydown", onPanoKeydown, true);
-      panoDocCleanup = () => evDoc.removeEventListener?.("keydown", onPanoKeydown, true);
-    }
+    if (typeof evDoc.addEventListener === "function") { evDoc.addEventListener("keydown", onPanoKeydown, true); panoDocCleanup = () => evDoc.removeEventListener?.("keydown", onPanoKeydown, true); }
     panoHost = host; panoDialog = dialog;
     try { dialog.focus?.({ preventScroll: true }); } catch {}
-    syncChecked(data?.projectKey ?? "");
-    renderPanorama();
-    if (!data && !loading) void load(target);
+    syncChecked(data?.projectKey ?? ""); renderPanorama(); if (!data && !loading) void load(target);
   }
   function handlePanoFill(button: HTMLElement, target: LoadedScope): void {
     const kind = button.getAttribute("data-fill-kind") ?? "";

@@ -1973,3 +1973,964 @@ fn remote_connect_prewarm_spawn_wakes_immediately_without_5s_sleep() -> Result<(
     assert_eq!(f.runner.call_count()?, 1);
     Ok(())
 }
+
+fn run_git_test(cwd: &std::path::Path, home: &std::path::Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git")
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", home)
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::Invalid);
+    }
+    String::from_utf8(out.stdout).map_err(|_| Error::Invalid)
+}
+
+fn init_git_repo_for_mirror(project: &std::path::Path, home: &std::path::Path) -> Result<()> {
+    fs::create_dir_all(project)?;
+    run_git_test(project, home, &["init", "-q"])?;
+    run_git_test(project, home, &["config", "user.email", "mirror@t3.local"])?;
+    run_git_test(project, home, &["config", "user.name", "T3MirrorTest"])?;
+    fs::write(project.join("README.md"), "# Mirror Fixture\n")?;
+    run_git_test(project, home, &["add", "README.md"])?;
+    run_git_test(project, home, &["commit", "-qm", "init"])?;
+    Ok(())
+}
+
+fn init_streaming_projection(
+    state_path: &std::path::Path,
+    project_id: &str,
+    thread_id: &str,
+    seq: i64,
+    messages: &[(&str, &str, &str, i64, i64)],
+) -> Result<()> {
+    let db = rusqlite::Connection::open(state_path)?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS orchestration_events(aggregate_kind TEXT,stream_id TEXT,sequence INTEGER) STRICT;
+         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_threads(thread_id TEXT,project_id TEXT) STRICT;
+         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_messages(thread_id TEXT,message_id TEXT,role TEXT,payload_json TEXT,created_at INTEGER,streaming INTEGER) STRICT;
+         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs(thread_id TEXT,status TEXT) STRICT;
+         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runtime_requests(thread_id TEXT,status TEXT) STRICT;
+         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_turn_items(thread_id TEXT,status TEXT) STRICT;
+         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_subagents(thread_id TEXT,status TEXT) STRICT;",
+    )?;
+    db.execute(
+        "INSERT OR IGNORE INTO orchestration_v2_projection_threads VALUES(?1,?2)",
+        rusqlite::params![thread_id, project_id],
+    )?;
+    db.execute(
+        "INSERT INTO orchestration_events VALUES('thread',?1,?2)",
+        rusqlite::params![thread_id, seq],
+    )?;
+    for (id, role, text, ts, streaming) in messages {
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES(?1,?2,?3,?4,?5,?6)",
+            rusqlite::params![
+                thread_id,
+                id,
+                role,
+                json!({ "text": text }).to_string(),
+                ts,
+                streaming
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn connect_mirror_end_to_end_generation_0600_and_zero_git_pollution() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new("connect-mirror-e2e")?;
+    let project = f.root.join("project");
+    init_git_repo_for_mirror(&project, &f.root)?;
+    let state_path = f.root.join("projection.sqlite");
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        "thread:project:bdd43d:e9e45c",
+        1,
+        &[
+            (
+                "msg-user-1",
+                "user",
+                "请帮我把跨设备伴随小人镜像同步落地并核对零 Git 污染",
+                1000,
+                0,
+            ),
+            (
+                "msg-asst-2",
+                "assistant",
+                "已完成宿主侧伴随小人镜像构建与排除策略校验。",
+                2000,
+                0,
+            ),
+        ],
+    )?;
+
+    let mut p = f.local_params();
+    p["threadId"] = json!("thread:project:bdd43d:e9e45c");
+
+    let mut strat = p.clone();
+    strat["op"] = json!("add");
+    strat["baseRevision"] = json!(0);
+    strat["item"] = json!({
+        "kind": "goal",
+        "text": "跨设备零端口直读小人全部状态"
+    });
+    call_ok(&f.service, "companion:strategy:apply", &strat);
+
+    let suggestion = "请继续补齐跨设备镜像的权限校验与遗忘词即时擦除集成测试，确认全部绿灯后汇报。";
+    f.runner
+        .set_tab_reply(json!({ "suggested_reply": suggestion }))?;
+    call_ok(&f.service, "companion:tab:predict", &p);
+
+    f.runner.set_analyze_reply(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "decision_kind": "verify_risk",
+        "text": "侧聊巡检结论：镜像结构与字段已对齐前端解析契约。",
+        "suggested_reply": "请顺手核对远端读取缺省文件时的容错行为。",
+        "refs": []
+    }))?;
+    let mut ask = p.clone();
+    ask["mode"] = json!("ask");
+    ask["text"] = json!("现在跨设备小人镜像还需要注意什么？");
+    call_ok(&f.service, "companion:analyze", &ask);
+
+    call_ok(&f.service, "companion:wiki:get", &p);
+    f.service.wait_for_connect_mirrors();
+
+    let proj_file = project.join(".t3-hub/companion/project.json");
+    let thread_file =
+        project.join(".t3-hub/companion/threads/2aab7518-a7f2-5a7f-969e-0400ea25b5a2.json");
+    assert!(
+        proj_file.is_file(),
+        "missing project mirror: {}",
+        proj_file.display()
+    );
+    assert!(
+        thread_file.is_file(),
+        "missing thread mirror: {}",
+        thread_file.display()
+    );
+
+    assert_eq!(
+        fs::symlink_metadata(&proj_file)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::symlink_metadata(&thread_file)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    let porcelain = run_git_test(&project, &f.root, &["status", "--porcelain"])?;
+    assert_eq!(
+        porcelain.trim(),
+        "",
+        "git status --porcelain must stay completely empty, got: {porcelain}"
+    );
+    let exclude_body = fs::read_to_string(project.join(".git/info/exclude"))?;
+    assert!(
+        exclude_body.lines().any(|l| l == "/.t3-hub/companion/"),
+        "expected /.t3-hub/companion/ in .git/info/exclude, got: {exclude_body}"
+    );
+
+    let proj_raw = fs::read_to_string(&proj_file)?;
+    let thr_raw = fs::read_to_string(&thread_file)?;
+    let root_str = f.root.to_string_lossy();
+    assert!(
+        !proj_raw.contains(root_str.as_ref()),
+        "project.json leaked host filesystem path: {proj_raw}"
+    );
+    assert!(
+        !thr_raw.contains(root_str.as_ref()),
+        "thread mirror leaked host filesystem path: {thr_raw}"
+    );
+
+    let proj: Value = serde_json::from_str(&proj_raw)?;
+    assert_eq!(proj["schemaVersion"], 1);
+    assert_eq!(proj["projectId"], "proj-tab");
+    assert_eq!(proj["contentHash"].as_str().map(str::len), Some(64));
+    assert!(proj["updatedAtMs"].as_i64().is_some_and(|ts| ts > 0));
+    assert!(
+        proj.get("chatTurns").is_none(),
+        "project.json must not carry chatTurns: {proj}"
+    );
+    assert_eq!(
+        proj["strategyCard"]["items"][0]["text"],
+        "跨设备零端口直读小人全部状态"
+    );
+    assert!(proj["wiki"].is_object());
+    assert_eq!(proj["wiki"]["isolated"], true);
+    assert_eq!(proj["wiki"]["wikiDir"], Value::Null);
+    assert_eq!(proj["wiki"]["riskAlert"], Value::Null);
+    assert_eq!(proj["wiki"]["docs"].as_array().map(Vec::len), Some(6));
+
+    let thr: Value = serde_json::from_str(&thr_raw)?;
+    assert_eq!(thr["schemaVersion"], 1);
+    assert_eq!(thr["projectId"], "proj-tab");
+    assert_eq!(thr["threadId"], "thread:project:bdd43d:e9e45c");
+    assert_eq!(thr["blocked"], false);
+    assert_eq!(
+        thr["tabSuggestion"],
+        json!({ "sequence": 1, "text": suggestion })
+    );
+    assert_eq!(
+        thr["anchorMessageIdHash"],
+        json!(t3_core::sha256_hex(b"msg-asst-2"))
+    );
+    assert!(thr["claims"].is_array());
+    let turns = thr["chatTurns"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(
+        turns.len(),
+        2,
+        "expected thread-scoped user + assistant chatTurns: {thr}"
+    );
+    assert_eq!(turns[0]["role"], "user");
+    assert_eq!(turns[0]["text"], "现在跨设备小人镜像还需要注意什么？");
+    assert_eq!(turns[1]["role"], "assistant");
+    assert_eq!(
+        turns[1]["text"],
+        "侧聊巡检结论：镜像结构与字段已对齐前端解析契约。"
+    );
+    assert_eq!(
+        turns[1]["draftPrompt"],
+        "请顺手核对远端读取缺省文件时的容错行为。"
+    );
+    assert_eq!(turns[1]["threadId"], "thread:project:bdd43d:e9e45c");
+    assert_eq!(turns[1]["mode"], "verify_risk");
+    Ok(())
+}
+
+#[test]
+fn connect_mirror_rejects_git_tracked_dir_and_symlink_escape() -> Result<()> {
+    let f = Fixture::new("connect-mirror-sec")?;
+    let state_path = f.root.join("projection.sqlite");
+
+    // (a) .t3-hub/companion already tracked by git add -> refuse to write mirror files.
+    let proj_tracked = f.root.join("project-tracked");
+    init_git_repo_for_mirror(&proj_tracked, &f.root)?;
+    fs::create_dir_all(proj_tracked.join(".t3-hub/companion"))?;
+    fs::write(
+        proj_tracked.join(".t3-hub/companion/tracked.txt"),
+        "tracked\n",
+    )?;
+    run_git_test(
+        &proj_tracked,
+        &f.root,
+        &["add", "-f", ".t3-hub/companion/tracked.txt"],
+    )?;
+
+    init_streaming_projection(
+        &state_path,
+        "proj-tracked",
+        "thread-tracked",
+        1,
+        &[("m-a1", "assistant", "已完成追踪目录拦截前置准备。", 1000, 0)],
+    )?;
+    let p_tracked = json!({
+        "environmentId": "local",
+        "projectId": "proj-tracked",
+        "worktreeId": "wt-tracked",
+        "threadId": "thread-tracked",
+        "projectRoot": proj_tracked,
+        "statePath": state_path,
+        "protocolVersion": 3
+    });
+    call_ok(&f.service, "companion:tab:predict", &p_tracked);
+    call_ok(&f.service, "companion:wiki:get", &p_tracked);
+    f.service.wait_for_connect_mirrors();
+    assert!(
+        !proj_tracked.join(".t3-hub/companion/project.json").exists(),
+        "must refuse writing project.json when .t3-hub/companion is tracked"
+    );
+    assert!(
+        !proj_tracked.join(".t3-hub/companion/threads").exists(),
+        "must refuse writing threads/ when .t3-hub/companion is tracked"
+    );
+
+    // (b) .t3-hub is a symlink pointing to an external directory -> refuse to write.
+    let proj_symlink = f.root.join("project-symlink");
+    init_git_repo_for_mirror(&proj_symlink, &f.root)?;
+    let outside = f.root.join("outside-escape");
+    fs::create_dir_all(&outside)?;
+    std::os::unix::fs::symlink(&outside, proj_symlink.join(".t3-hub"))?;
+
+    init_streaming_projection(
+        &state_path,
+        "proj-symlink",
+        "thread-symlink",
+        1,
+        &[(
+            "m-b1",
+            "assistant",
+            "已完成符号链接逃逸拦截前置准备。",
+            1000,
+            0,
+        )],
+    )?;
+    let p_symlink = json!({
+        "environmentId": "local",
+        "projectId": "proj-symlink",
+        "worktreeId": "wt-symlink",
+        "threadId": "thread-symlink",
+        "projectRoot": proj_symlink,
+        "statePath": state_path,
+        "protocolVersion": 3
+    });
+    call_ok(&f.service, "companion:tab:predict", &p_symlink);
+    call_ok(&f.service, "companion:wiki:get", &p_symlink);
+    f.service.wait_for_connect_mirrors();
+    assert!(
+        !outside.join("companion").exists(),
+        "must refuse writing through symlinked .t3-hub"
+    );
+    assert!(
+        fs::read_dir(&outside)?.next().is_none(),
+        "external target directory must remain completely empty"
+    );
+
+    // Control check: a clean Git repo in the same fixture writes project.json normally.
+    let proj_clean = f.root.join("project-clean");
+    init_git_repo_for_mirror(&proj_clean, &f.root)?;
+    init_streaming_projection(
+        &state_path,
+        "proj-clean",
+        "thread-clean",
+        1,
+        &[("m-c1", "assistant", "正常仓库对照写入成功。", 1000, 0)],
+    )?;
+    let p_clean = json!({
+        "environmentId": "local",
+        "projectId": "proj-clean",
+        "worktreeId": "wt-clean",
+        "threadId": "thread-clean",
+        "projectRoot": proj_clean,
+        "statePath": state_path,
+        "protocolVersion": 3
+    });
+    call_ok(&f.service, "companion:tab:predict", &p_clean);
+    f.service.wait_for_connect_mirrors();
+    assert!(proj_clean.join(".t3-hub/companion/project.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn connect_mirror_clears_immediately_on_dismiss_forget_and_block_rule() -> Result<()> {
+    let f = Fixture::new("connect-mirror-scrub")?;
+    let project = f.root.join("project");
+    init_git_repo_for_mirror(&project, &f.root)?;
+    let state_path = f.root.join("projection.sqlite");
+    let tid = "thread:project:bdd43d:e9e45c";
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        tid,
+        1,
+        &[
+            ("m0", "user", "守住常规质量底线", 900, 0),
+            ("m1", "user", "推进玄武绝密词条模块改造", 1000, 0),
+            (
+                "m2",
+                "assistant",
+                "已完成玄武绝密词条与常规质量检查首轮验证。",
+                2000,
+                0,
+            ),
+        ],
+    )?;
+    let mut p = f.local_params();
+    p["threadId"] = json!(tid);
+
+    // Seed strategy card with one normal item and one item containing the term to be forgotten.
+    for (rev, text) in [(0, "守住常规质量底线"), (1, "严控玄武绝密词条导出范围")]
+    {
+        let mut sreq = p.clone();
+        sreq["op"] = json!("add");
+        sreq["baseRevision"] = json!(rev);
+        sreq["item"] = json!({ "kind": "redline", "text": text });
+        call_ok(&f.service, "companion:strategy:apply", &sreq);
+    }
+
+    // Sync messages and anchor two claims (one normal on m0, one containing forgotten term on m1).
+    call_ok(&f.service, "companion:thread:state", &p);
+    let scope = ScopeKey::new("local", "proj-tab", "wt-tab", tid)?;
+    let shard = brief::project_brief_key("proj-tab")?;
+    let sqlite_path = f
+        .root
+        .join("companion")
+        .join(shard)
+        .join("companion.sqlite");
+    let ledger_rev = {
+        let mut store = Store::open(&sqlite_path, Config::default())?;
+        let m0 = store.message(&scope, "m0")?.ok_or(Error::Unavailable)?;
+        let m1 = store.message(&scope, "m1")?.ok_or(Error::Unavailable)?;
+        let c_keep = Claim::anchor(
+            &scope,
+            &m0,
+            "claim-keep",
+            Kind::Goal,
+            Polarity::Require,
+            "守住常规质量底线",
+        )?;
+        let c_forget = Claim::anchor(
+            &scope,
+            &m1,
+            "claim-forget",
+            Kind::Goal,
+            Polarity::Require,
+            "推进玄武绝密词条模块改造",
+        )?;
+        let r0 = store.revision(&scope)?;
+        store.append_ledger_delta_cas(&scope, r0, &[c_keep, c_forget])?
+    };
+    let mut confirm = p.clone();
+    confirm["baseRevision"] = json!(ledger_rev);
+    confirm["id"] = json!("claim-keep");
+    call_ok(&f.service, "companion:ledger:confirm", &confirm);
+
+    // Seed two side-chat exchanges (one containing forgotten term, one clean).
+    f.runner.set_analyze_reply(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "关于玄武绝密词条的侧聊分析结论。",
+        "suggested_reply": "请复核玄武绝密词条边界。",
+        "refs": []
+    }))?;
+    let mut ask1 = p.clone();
+    ask1["mode"] = json!("ask");
+    ask1["text"] = json!("帮我看下玄武绝密词条进度");
+    call_ok(&f.service, "companion:analyze", &ask1);
+
+    f.runner.set_analyze_reply(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "常规模块结构清晰且测试完备。",
+        "suggested_reply": "请保持常规模块单测覆盖。",
+        "refs": []
+    }))?;
+    let mut ask2 = p.clone();
+    ask2["mode"] = json!("ask");
+    ask2["text"] = json!("常规模块状态如何？");
+    call_ok(&f.service, "companion:analyze", &ask2);
+
+    let s1 = "请把常规模块与当前改动一起跑完回归测试，确认没有遗漏后再做收尾。";
+    f.runner.set_tab_reply(json!({ "suggested_reply": s1 }))?;
+    call_ok(&f.service, "companion:tab:predict", &p);
+
+    // Seed sibling thread `thread-sibling` in the same project to verify strict per-thread chatTurns isolation.
+    let sibling_tid = "11111111-2222-4333-8444-555555555555";
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        sibling_tid,
+        1,
+        &[(
+            "sib-m1",
+            "assistant",
+            "兄弟线程独立主会话回复已完成。",
+            2100,
+            0,
+        )],
+    )?;
+    let mut p_sibling = p.clone();
+    p_sibling["threadId"] = json!(sibling_tid);
+    f.runner.set_analyze_reply(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "兄弟线程专属侧聊结论，绝不能串入其他线程镜像。",
+        "suggested_reply": "请继续推进兄弟线程。",
+        "refs": []
+    }))?;
+    let mut ask_sib = p_sibling.clone();
+    ask_sib["mode"] = json!("ask");
+    ask_sib["text"] = json!("兄弟线程进展如何？");
+    call_ok(&f.service, "companion:analyze", &ask_sib);
+
+    call_ok(&f.service, "companion:wiki:get", &p);
+    f.service.wait_for_connect_mirrors();
+
+    let proj_file = project.join(".t3-hub/companion/project.json");
+    let thread_file =
+        project.join(".t3-hub/companion/threads/2aab7518-a7f2-5a7f-969e-0400ea25b5a2.json");
+    let sibling_file = project.join(format!(".t3-hub/companion/threads/{sibling_tid}.json"));
+    let thr_initial_raw = fs::read_to_string(&thread_file)?;
+    let sib_initial_raw = fs::read_to_string(&sibling_file)?;
+    assert!(
+        !thr_initial_raw.contains("兄弟线程专属侧聊结论"),
+        "main thread mirror leaked sibling chatTurns: {thr_initial_raw}"
+    );
+    assert!(
+        !sib_initial_raw.contains("常规模块结构清晰且测试完备"),
+        "sibling thread mirror leaked main thread chatTurns: {sib_initial_raw}"
+    );
+    let thr_initial: Value = serde_json::from_str(&thr_initial_raw)?;
+    assert_eq!(
+        thr_initial["tabSuggestion"],
+        json!({ "sequence": 1, "text": s1 })
+    );
+    assert_eq!(thr_initial["claims"].as_array().map(Vec::len), Some(2));
+    assert_eq!(thr_initial["chatTurns"].as_array().map(Vec::len), Some(4));
+    let sib_initial: Value = serde_json::from_str(&sib_initial_raw)?;
+    assert_eq!(sib_initial["chatTurns"].as_array().map(Vec::len), Some(2));
+    assert!(
+        sib_initial["chatTurns"]
+            .as_array()
+            .ok_or(Error::Invalid)?
+            .iter()
+            .all(|t| t["threadId"] == sibling_tid)
+    );
+    assert!(fs::read_to_string(&proj_file)?.contains("玄武绝密词条"));
+
+    // (a) dismissTabSuggestion -> wait_for_connect_mirrors() -> tabSuggestion becomes null.
+    let st_now = call_ok(&f.service, "companion:thread:state", &p);
+    let mut dismiss = p.clone();
+    dismiss["op"] = json!("dismissTabSuggestion");
+    dismiss["baseRevision"] = st_now["sessionRevision"].clone();
+    call_ok(&f.service, "companion:session:apply", &dismiss);
+    f.service.wait_for_connect_mirrors();
+
+    let thr_after_dismiss: Value = serde_json::from_str(&fs::read_to_string(&thread_file)?)?;
+    assert_eq!(thr_after_dismiss["tabSuggestion"], Value::Null);
+    assert_eq!(thr_after_dismiss["blocked"], false);
+
+    // Advance to seq=2 with a tabSuggestion mentioning the term, then (b) ledger:forget scrubs all mirrors!
+    {
+        let db = rusqlite::Connection::open(&state_path)?;
+        db.execute(
+            "INSERT INTO orchestration_events VALUES('thread',?1,2)",
+            [tid],
+        )?;
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES(?1,'m3','assistant',?2,3000,0)",
+            rusqlite::params![tid, json!({ "text": "第二轮常规推进已完成。" }).to_string()],
+        )?;
+    }
+    let s2 = "请核对玄武绝密词条在第二轮回归中的表现并确认无残留。";
+    f.runner.set_tab_reply(json!({ "suggested_reply": s2 }))?;
+    call_ok(&f.service, "companion:tab:predict", &p);
+    f.service.wait_for_connect_mirrors();
+    let thr_seq2: Value = serde_json::from_str(&fs::read_to_string(&thread_file)?)?;
+    assert_eq!(thr_seq2["tabSuggestion"]["sequence"], 2);
+
+    let mut forget = p.clone();
+    forget["term"] = json!("玄武绝密词条");
+    call_ok(&f.service, "companion:ledger:forget", &forget);
+    f.service.wait_for_connect_mirrors();
+
+    let proj_after_forget_raw = fs::read_to_string(&proj_file)?;
+    let thr_after_forget_raw = fs::read_to_string(&thread_file)?;
+    assert!(
+        !proj_after_forget_raw.contains("玄武绝密词条"),
+        "forgotten term remained in project.json: {proj_after_forget_raw}"
+    );
+    assert!(
+        !thr_after_forget_raw.contains("玄武绝密词条"),
+        "forgotten term remained in thread mirror: {thr_after_forget_raw}"
+    );
+    let thr_after_forget: Value = serde_json::from_str(&thr_after_forget_raw)?;
+    assert_eq!(thr_after_forget["tabSuggestion"], Value::Null);
+    assert_eq!(thr_after_forget["claims"].as_array().map(Vec::len), Some(1));
+    assert_eq!(thr_after_forget["claims"][0]["id"], "claim-keep");
+    assert_eq!(
+        thr_after_forget["chatTurns"].as_array().map(Vec::len),
+        Some(2)
+    );
+    let proj_after_forget: Value = serde_json::from_str(&proj_after_forget_raw)?;
+    assert!(proj_after_forget.get("chatTurns").is_none());
+    assert_eq!(
+        proj_after_forget["strategyCard"]["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    // (c) Hit a Block rule -> thread mirror immediately writes blocked: true, tabSuggestion: null, claims: [], chatTurns: [].
+    call_ok(
+        &f.service,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customRules": [
+                        Rule::Regex {
+                            pattern: "MIRROR_BLOCK_SENTINEL_888".into(),
+                            action: Action::Block,
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    {
+        let db = rusqlite::Connection::open(&state_path)?;
+        db.execute(
+            "INSERT INTO orchestration_events VALUES('thread',?1,3)",
+            [tid],
+        )?;
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES(?1,'m4','user',?2,4000,0)",
+            rusqlite::params![
+                tid,
+                json!({ "text": "输入包含敏感拦截词 MIRROR_BLOCK_SENTINEL_888" }).to_string()
+            ],
+        )?;
+    }
+    let blocked_res = f.service.dispatch("companion:tab:predict", &p);
+    assert_eq!(blocked_res["ok"], false);
+    assert_eq!(blocked_res["code"], "REDACTION_BLOCKED");
+    f.service.wait_for_connect_mirrors();
+
+    let thr_blocked_raw = fs::read_to_string(&thread_file)?;
+    assert!(!thr_blocked_raw.contains("MIRROR_BLOCK_SENTINEL_888"));
+    let thr_blocked: Value = serde_json::from_str(&thr_blocked_raw)?;
+    assert_eq!(thr_blocked["blocked"], true);
+    assert_eq!(thr_blocked["tabSuggestion"], Value::Null);
+    assert_eq!(thr_blocked["anchorMessageIdHash"], Value::Null);
+    assert_eq!(thr_blocked["claims"], json!([]));
+    assert_eq!(thr_blocked["chatTurns"], json!([]));
+    assert_eq!(thr_blocked["riskAlert"], Value::Null);
+
+    let proj_blocked_raw = fs::read_to_string(&proj_file)?;
+    let proj_blocked: Value = serde_json::from_str(&proj_blocked_raw)?;
+    assert!(proj_blocked.get("chatTurns").is_none());
+    assert!(
+        !proj_blocked_raw.contains("常规模块结构清晰且测试完备"),
+        "project.json must never leak side-chat turns of blocked threads: {proj_blocked_raw}"
+    );
+    Ok(())
+}
+
+#[test]
+fn connect_mirror_key_matches_cross_language_uuid_and_v5_vectors() -> Result<()> {
+    let f = Fixture::new("connect-mirror-keys")?;
+    let project = f.root.join("project");
+    init_git_repo_for_mirror(&project, &f.root)?;
+    let state_path = f.root.join("projection.sqlite");
+
+    let upper_uuid = "AABBCCDD-1122-4333-8444-5566778899AB";
+    let colon_tid = "thread:project:bdd43d:e9e45c";
+    for tid in [upper_uuid, colon_tid] {
+        init_streaming_projection(
+            &state_path,
+            "proj-tab",
+            tid,
+            1,
+            &[(
+                "m1",
+                "assistant",
+                "跨语言 mirror_key 向量校验完成。",
+                1000,
+                0,
+            )],
+        )?;
+        let mut p = f.local_params();
+        p["threadId"] = json!(tid);
+        call_ok(&f.service, "companion:thread:state", &p);
+    }
+    f.service.wait_for_connect_mirrors();
+
+    let uuid_file =
+        project.join(".t3-hub/companion/threads/aabbccdd-1122-4333-8444-5566778899ab.json");
+    let v5_file =
+        project.join(".t3-hub/companion/threads/2aab7518-a7f2-5a7f-969e-0400ea25b5a2.json");
+    assert!(
+        uuid_file.is_file(),
+        "UUID must map to lowercase verbatim filename: {}",
+        uuid_file.display()
+    );
+    assert!(
+        v5_file.is_file(),
+        "non-UUID must map to exact UUIDv5 SHA-256 filename: {}",
+        v5_file.display()
+    );
+    let uuid_json: Value = serde_json::from_str(&fs::read_to_string(&uuid_file)?)?;
+    let v5_json: Value = serde_json::from_str(&fs::read_to_string(&v5_file)?)?;
+    assert_eq!(uuid_json["threadId"], upper_uuid);
+    assert_eq!(v5_json["threadId"], colon_tid);
+    Ok(())
+}
+
+#[test]
+fn connect_mirror_hub_memory_boundaries_preserve_id_category_summary() -> Result<()> {
+    let f = Fixture::new("connect-mirror-hub-mem")?;
+    let project = f.root.join("project");
+    init_git_repo_for_mirror(&project, &f.root)?;
+    let state_path = f.root.join("projection.sqlite");
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        "thread-hub-mem",
+        1,
+        &[(
+            "m1",
+            "assistant",
+            "已完成 Hub Memory 边界读取前置同步。",
+            1000,
+            0,
+        )],
+    )?;
+
+    let vault = t3_memory::MemoryVault::open_offline(f.root.join("memory"))?;
+    let save_req = serde_json::from_value(json!({
+        "projectRoot": project,
+        "module": "constraints",
+        "kind": "redline",
+        "title": "跨设备路径隔离红线",
+        "content": "严禁将宿主绝对文件系统路径写入跨设备镜像快照",
+        "agent": "user",
+        "evidenceState": "verified"
+    }))?;
+    assert!(vault.save(&save_req)?.item.is_some());
+    drop(vault);
+
+    let mut p = f.local_params();
+    p["threadId"] = json!("thread-hub-mem");
+    call_ok(&f.service, "companion:wiki:get", &p);
+    f.service.wait_for_connect_mirrors();
+
+    let proj_file = project.join(".t3-hub/companion/project.json");
+    let proj: Value = serde_json::from_str(&fs::read_to_string(&proj_file)?)?;
+    assert!(proj.get("chatTurns").is_none());
+    let hub_mem = &proj["wiki"]["hubMemory"];
+    assert_eq!(
+        hub_mem["available"], true,
+        "hubMemory must be available: {proj}"
+    );
+    assert_eq!(hub_mem["readonly"], true);
+    let count = hub_mem["boundaryCount"].as_u64().unwrap_or(0);
+    assert!(
+        count >= 1,
+        "expected boundaryCount >= 1 in mirrored wiki.hubMemory, got: {hub_mem}"
+    );
+    let boundaries = hub_mem["boundaries"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(boundaries.len() as u64, count);
+    let b0 = &boundaries[0];
+    assert!(
+        b0["id"].as_str().is_some_and(|s| !s.trim().is_empty()),
+        "missing boundary id: {b0}"
+    );
+    assert_eq!(
+        b0["category"], "redline",
+        "expected category='redline': {b0}"
+    );
+    let summary = b0["summary"].as_str().ok_or(Error::Invalid)?;
+    assert!(
+        summary.contains("跨设备路径隔离红线")
+            && summary.contains("严禁将宿主绝对文件系统路径写入跨设备镜像快照"),
+        "unexpected boundary summary: {summary}"
+    );
+    assert!(
+        b0.get("module").is_none(),
+        "must not emit legacy module field: {b0}"
+    );
+    assert!(
+        b0.get("kind").is_none(),
+        "must not emit legacy kind field: {b0}"
+    );
+    Ok(())
+}
+
+#[test]
+fn connect_mirror_cold_restart_sweeps_historical_threads_on_forget_clear_and_block() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new("connect-mirror-cold-restart")?;
+    let project = f.root.join("project");
+    init_git_repo_for_mirror(&project, &f.root)?;
+    let state_path = f.root.join("projection.sqlite");
+
+    let t1 = "11111111-aaaa-4bbb-8ccc-111111111111";
+    let t2 = "22222222-aaaa-4bbb-8ccc-222222222222";
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        t1,
+        1,
+        &[
+            (
+                "m1-u",
+                "user",
+                "记录 COLD_BLOCK_SENTINEL_777 常规底线与冷重启遗忘词条",
+                1000,
+                0,
+            ),
+            ("m1-a", "assistant", "已完成历史线程首轮核验。", 2000, 0),
+        ],
+    )?;
+
+    let runner1 = Arc::new(FastTabMockRunner::default());
+    let service1 = Arc::new(Service::new(&f.root, runner1.clone())?);
+    let mut p1 = f.local_params();
+    p1["threadId"] = json!(t1);
+
+    // Seed strategy item, side-chat turns (one with forgotten term, one clean), and tabSuggestion on t1.
+    let mut sreq = p1.clone();
+    sreq["op"] = json!("add");
+    sreq["baseRevision"] = json!(0);
+    sreq["item"] = json!({ "kind": "redline", "text": "严控冷重启遗忘词条外泄" });
+    call_ok(&service1, "companion:strategy:apply", &sreq);
+
+    runner1.set_analyze_reply(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "关于冷重启遗忘词条的私聊分析记录。",
+        "suggested_reply": "请核查冷重启遗忘词条。",
+        "refs": []
+    }))?;
+    let mut ask1 = p1.clone();
+    ask1["mode"] = json!("ask");
+    ask1["text"] = json!("看下冷重启遗忘词条的状态");
+    call_ok(&service1, "companion:analyze", &ask1);
+
+    runner1.set_analyze_reply(json!({
+        "type": "Final",
+        "schema_version": 3,
+        "verdict": "complete",
+        "text": "常规健康检查一切正常。",
+        "suggested_reply": "请保持常规检查。",
+        "refs": []
+    }))?;
+    let mut ask2 = p1.clone();
+    ask2["mode"] = json!("ask");
+    ask2["text"] = json!("常规检查怎么样？");
+    call_ok(&service1, "companion:analyze", &ask2);
+
+    runner1.set_tab_reply(json!({
+        "suggested_reply": "请继续检查冷重启遗忘词条的镜像落盘状态并汇报。"
+    }))?;
+    call_ok(&service1, "companion:tab:predict", &p1);
+    call_ok(&service1, "companion:wiki:get", &p1);
+    service1.wait_for_connect_mirrors();
+
+    let proj_file = project.join(".t3-hub/companion/project.json");
+    let t1_file = project.join(format!(".t3-hub/companion/threads/{t1}.json"));
+    let registry_file = f.root.join("companion/mirror-roots.json");
+    assert!(proj_file.is_file());
+    assert!(t1_file.is_file());
+    assert!(
+        registry_file.is_file(),
+        "mirror-roots.json must be persisted under hub/companion"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&registry_file)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let t1_initial_raw = fs::read_to_string(&t1_file)?;
+    assert!(t1_initial_raw.contains("冷重启遗忘词条"));
+    assert!(t1_initial_raw.contains("常规健康检查一切正常"));
+    let t1_initial: Value = serde_json::from_str(&t1_initial_raw)?;
+    assert_eq!(t1_initial["blocked"], false);
+    assert!(t1_initial["tabSuggestion"].is_object());
+    assert_eq!(t1_initial["chatTurns"].as_array().map(Vec::len), Some(4));
+
+    // Simulate cold restart #1: drop service1 and create a brand-new Service (empty known_roots).
+    drop(service1);
+    let root = f.root.clone();
+
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        t2,
+        1,
+        &[("m2-a", "assistant", "新线程上下文已就绪。", 3000, 0)],
+    )?;
+    let runner2 = Arc::new(FastTabMockRunner::default());
+    let service2 = Arc::new(Service::new(&root, runner2)?);
+    let p2 = json!({
+        "environmentId": "local",
+        "projectId": "proj-tab",
+        "worktreeId": "wt-tab",
+        "threadId": t2,
+        "projectRoot": project,
+        "statePath": state_path,
+        "protocolVersion": 3
+    });
+
+    // (a) ledger:forget from t2 ONLY must sweep and scrub historical sibling t1 on disk.
+    let mut forget = p2.clone();
+    forget["term"] = json!("冷重启遗忘词条");
+    call_ok(&service2, "companion:ledger:forget", &forget);
+    service2.wait_for_connect_mirrors();
+
+    let proj_after_forget = fs::read_to_string(&proj_file)?;
+    let t1_after_forget_raw = fs::read_to_string(&t1_file)?;
+    assert!(
+        !proj_after_forget.contains("冷重启遗忘词条"),
+        "forgotten term remained in project.json after restart: {proj_after_forget}"
+    );
+    assert!(
+        !t1_after_forget_raw.contains("冷重启遗忘词条"),
+        "forgotten term remained in historical t1 mirror after restart: {t1_after_forget_raw}"
+    );
+    let t1_after_forget: Value = serde_json::from_str(&t1_after_forget_raw)?;
+    assert_eq!(t1_after_forget["tabSuggestion"], Value::Null);
+    assert_eq!(
+        t1_after_forget["chatTurns"].as_array().map(Vec::len),
+        Some(2),
+        "clean chatTurns on t1 should remain until chat:clear"
+    );
+
+    // (b) chat:clear(allThreads: true) from t2 ONLY must sweep and clear historical sibling t1 chatTurns.
+    let mut clear_all = p2;
+    clear_all["allThreads"] = json!(true);
+    call_ok(&service2, "companion:chat:clear", &clear_all);
+    service2.wait_for_connect_mirrors();
+
+    let t1_after_clear_raw = fs::read_to_string(&t1_file)?;
+    assert!(
+        !t1_after_clear_raw.contains("常规健康检查一切正常"),
+        "cleared chatTurns remained in historical t1 mirror: {t1_after_clear_raw}"
+    );
+    let t1_after_clear: Value = serde_json::from_str(&t1_after_clear_raw)?;
+    assert_eq!(t1_after_clear["chatTurns"], json!([]));
+    assert_eq!(t1_after_clear["blocked"], false);
+
+    // (c) Simulate cold restart #2: brand-new Service, ZERO thread calls, direct config:set adding Block rule!
+    drop(service2);
+    let runner3 = Arc::new(FastTabMockRunner::default());
+    let service3 = Arc::new(Service::new(&root, runner3)?);
+    call_ok(
+        &service3,
+        "companion:config:set",
+        &json!({
+            "config": {
+                "redaction": {
+                    "customRules": [
+                        Rule::Regex {
+                            pattern: "COLD_BLOCK_SENTINEL_777".into(),
+                            action: Action::Block,
+                        }
+                    ]
+                }
+            }
+        }),
+    );
+    service3.wait_for_connect_mirrors();
+
+    let t1_after_block_raw = fs::read_to_string(&t1_file)?;
+    assert!(!t1_after_block_raw.contains("COLD_BLOCK_SENTINEL_777"));
+    let t1_after_block: Value = serde_json::from_str(&t1_after_block_raw)?;
+    assert_eq!(
+        t1_after_block["blocked"], true,
+        "cold config:set Block rule must flip historical t1 mirror to blocked:true: {t1_after_block}"
+    );
+    assert_eq!(t1_after_block["chatTurns"], json!([]));
+    assert_eq!(t1_after_block["tabSuggestion"], Value::Null);
+    assert_eq!(t1_after_block["anchorMessageIdHash"], Value::Null);
+    assert_eq!(t1_after_block["claims"], json!([]));
+    assert_eq!(t1_after_block["riskAlert"], Value::Null);
+
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}

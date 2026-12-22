@@ -196,6 +196,10 @@ impl Service {
             None
         };
         let root = ws.as_ref().map(workspace::Workspace::root);
+        let mirror_root = root
+            .map(Path::to_path_buf)
+            .or_else(|| p["projectRoot"].as_str().map(PathBuf::from));
+        let mirror_state = p["statePath"].as_str().map(PathBuf::from);
         let context = ws.as_ref().map(workspace::Workspace::context).transpose()?;
         let scout_triggered = !auto
             && local
@@ -250,6 +254,15 @@ impl Service {
                 return Err(Error::CasConflict);
             }
             if has_blocked_cursor(&db.db, scope)? {
+                drop(state);
+                if local {
+                    self.queue_connect_mirror_with_cfg(
+                        scope,
+                        &cfg,
+                        mirror_root.as_deref(),
+                        mirror_state.as_deref(),
+                    );
+                }
                 return Err(Error::Blocked);
             }
             session
@@ -654,7 +667,7 @@ impl Service {
                 Value::Null
             };
             *active = None;
-            return Ok(json!({
+            let out = json!({
                 "analysis": result,
                 "executionDraft": execution_draft,
                 "supervision": supervision_outcome,
@@ -663,7 +676,18 @@ impl Service {
                 "rounds": session.rounds(),
                 "grill": session.grill,
                 "githubScout": scout_meta
-            }));
+            });
+            drop(active);
+            drop(state);
+            if local {
+                self.queue_connect_mirror_with_cfg(
+                    scope,
+                    &cfg,
+                    mirror_root.as_deref(),
+                    mirror_state.as_deref(),
+                );
+            }
+            return Ok(out);
         }
     }
 }

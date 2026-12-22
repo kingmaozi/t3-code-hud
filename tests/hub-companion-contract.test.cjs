@@ -12044,3 +12044,727 @@ test("V63-06: missing Fiber messages falls back to __t3HudRemoteRpc and rejects 
   eq(rpcCalls(hPart, "thread:reportRemoteProjection").length, 1);
   eq(rpcCalls(hPart, "tab:predict").length, 0);
 });
+
+const v63MirrorSha256 = (s) => require("node:crypto").createHash("sha256").update(s).digest("hex");
+const v63MirrorKeyRef = (tid) => {
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(tid)) return tid.toLowerCase();
+  const h = v63MirrorSha256("t3-hub-companion-mirror-v1\0" + tid).slice(0, 32).split("");
+  h[12] = "5";
+  h[16] = ((parseInt(h[16], 16) & 3) | 8).toString(16);
+  const c = h.join("");
+  return `${c.slice(0, 8)}-${c.slice(8, 12)}-${c.slice(12, 16)}-${c.slice(16, 20)}-${c.slice(20)}`;
+};
+const v63MirrorRes = (obj) => ({ ok: true, value: { contents: JSON.stringify(obj) } });
+
+test("V63-07: completed runs ignore stale todo_list/display-only running items while keeping active run, streaming, and legacy fallback", async () => {
+  const { hooks } = await mounted();
+  const build = hooks.buildRemoteProjectionPayload;
+  const base = {
+    thread: { id: "t-r7", projectId: "proj-r7", worktreePath: null },
+    messages: [{ id: "m1", role: "user", text: "问", createdAt: { epochMilliseconds: 1797775204675 } }],
+    full: true,
+  };
+  const staleTodo = build({
+    ...base,
+    runs: [{ status: "completed" }],
+    turnItems: [
+      { id: "td1", kind: "todo_list", status: "running" },
+      { id: "td2", kind: "todo_list", status: "running" },
+      { id: "td3", type: "todo_list", status: "running" },
+    ],
+  }, "t-r7");
+  eq(staleTodo.running, false, "completed run must not be locked running by stale todo_list turnItems");
+  eq(staleTodo.waitingUser, false);
+  eq(staleTodo.interrupted, false);
+
+  const staleExecOnCompleted = build({
+    ...base,
+    runs: [{ status: "completed" }],
+    turnItems: [
+      { id: "w1", kind: "tool_call", status: "waiting_user" },
+      { id: "i1", kind: "tool_call", status: "interrupted" },
+    ],
+  }, "t-r7");
+  eq(staleExecOnCompleted.waitingUser, false, "completed run must ignore stale waiting turnItem");
+  eq(staleExecOnCompleted.interrupted, false, "completed run must ignore stale interrupted turnItem");
+
+  eq(build({ ...base, runs: [{ status: "running" }], turnItems: [{ id: "td1", kind: "todo_list", status: "completed" }] }, "t-r7").running, true);
+  eq(build({ ...base, runs: [{ status: "running" }], turnItems: [{ id: "w2", kind: "tool_call", status: "waiting_user" }] }, "t-r7").waitingUser, true);
+  eq(build({
+    ...base,
+    runs: [{ status: "completed" }],
+    messages: [{ id: "m2", role: "assistant", text: "流式", createdAt: { epochMilliseconds: 1797775204680 }, streaming: true }],
+  }, "t-r7").running, true);
+
+  // Legacy fixture without runs: display-only items ignored, execution items still honored.
+  eq(build({
+    ...base,
+    turnItems: [
+      { id: "d1", kind: "todo_list", status: "running" },
+      { id: "d2", kind: "plan", status: "running" },
+      { id: "d3", kind: "checkpoint", status: "running" },
+      { id: "d4", type: "notification", status: "running" },
+    ],
+  }, "t-r7").running, false, "display-only items without runs must not report running");
+  eq(build({ ...base, turnItems: [{ id: "tc1", kind: "tool_call", status: "running" }] }, "t-r7").running, true, "legacy fixture tool_call running must stay running");
+});
+
+test("V63-08: cross-device mirror hydrates Tab ghost, chatTurns, wiki, claims, and strategyCard with remote readonly", async t => {
+  const tid = "thread:project:bdd43d:e9e45c";
+  const pid = "proj-r8";
+  const key = v63MirrorKeyRef(tid);
+  const anchorHash = v63MirrorSha256("msg-a1");
+  const mirrorWiki = v6Wiki({
+    projectKey: pid,
+    projectScan: { ...v6Wiki().projectScan, statusSummary: "Mac Studio 镜像总览状态8" },
+  });
+  const projectJson = {
+    schemaVersion: 1,
+    projectId: pid,
+    wiki: mirrorWiki,
+    strategyCard: {
+      revision: 1,
+      mode: "stable",
+      items: [{ id: "st-8", kind: "goal", text: "Mac Studio 战略目标8", source: "manual" }],
+      preferences: {},
+      ephemeral: false,
+    },
+    claims: [{ ...CLAIM_EVIL, id: "mc-8", kind: "prohibition", polarity: "forbid", actor: "human", status: "confirmed", text: "Mac Studio 镜像红线约定8" }],
+  };
+  const threadJson = {
+    schemaVersion: 1,
+    projectId: pid,
+    threadId: tid,
+    blocked: false,
+    anchorMessageIdHash: anchorHash,
+    tabSuggestion: { text: "Mac Studio 镜像 Tab 建议8" },
+    chatTurns: [
+      { id: 101, threadId: tid, role: "user", text: "Mac Studio 历史提问8", createdAtMs: 1700000001000 },
+      { id: 102, threadId: tid, role: "assistant", text: "Mac Studio 历史回答8", createdAtMs: 1700000002000 },
+    ],
+  };
+  const readPaths = [];
+  let wikiRpcCount = 0;
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 7, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null };
+    }
+    if (a.endsWith("chat:history")) return { ok: true, turns: [] };
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 1, claims: [] };
+    if (a.endsWith("strategy:get")) return { ok: true, revision: 2, mode: "stable", items: [], preferences: {}, ephemeral: false };
+    if (a === "companion:wiki:get") { wikiRpcCount++; return { ok: false, code: "REMOTE_UNAVAILABLE" }; }
+    return defaultRpc(a, p);
+  } });
+  h.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+    environmentId === v63RemoteEnv && threadId === tid ? { environmentId, threadId, projectRoot: "/Users/host/repo" } : null;
+  h.window.__t3HudRemoteRpc = async (envId, tag, payload, timeoutMs) => {
+    eq(envId, v63RemoteEnv);
+    eq(tag, "projects.readFile");
+    eq(payload.cwd, "/Users/host/repo");
+    eq(payload.allowMissing, true);
+    eq(timeoutMs, 4500);
+    readPaths.push(payload.relativePath);
+    if (payload.relativePath === ".t3-hub/companion/project.json") return v63MirrorRes(projectJson);
+    if (payload.relativePath === `.t3-hub/companion/threads/${key}.json`) return v63MirrorRes(threadJson);
+    return { ok: true, value: { contents: "" } };
+  };
+  v63BindRoute(h, tid);
+  v63MountFiber(h, {
+    thread: { id: tid, projectId: pid, worktreePath: null },
+    messages: [
+      { id: "msg-u1", role: "user", text: "开始", createdAt: { epochMilliseconds: 1797775204675 } },
+      { id: "msg-a1", role: "assistant", text: "已完成", createdAt: { epochMilliseconds: 1797775204690 } },
+    ],
+    runs: [{ status: "completed" }],
+    full: true,
+  });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await flushRpc();
+  ok(readPaths.includes(".t3-hub/companion/project.json"));
+  ok(readPaths.includes(`.t3-hub/companion/threads/${key}.json`));
+  includes(ghostAt(h)?.textContent ?? "", "Mac Studio 镜像 Tab 建议8");
+  eq(rpcCalls(h, "tab:predict").length, 0);
+  pressTab(m);
+  eq(m.calls.dispatch.length, 1);
+  includes(m.calls.dispatch[0].text, "Mac Studio 镜像 Tab 建议8");
+
+  openBubble(h); await flushRpc();
+  includes(bubble(h).innerHTML, "Mac Studio 历史提问8", "Mac Studio 历史回答8");
+  includes(pane(h).innerHTML, "Mac Studio 镜像红线约定8");
+
+  navPage(h, "memory"); await flushRpc();
+  includes(bubble(h).innerHTML, "Mac Studio 战略目标8");
+
+  navPage(h, "arch"); await flushRpc();
+  includes(bubble(h).innerHTML, "Mac Studio 镜像总览状态8", "消息接单台");
+  eq(wikiRpcCount, 0, "remote wiki:get must use mirrored project.json without hitting remote wiki RPC");
+  const compileBtn = bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]');
+  ok(compileBtn && compileBtn.disabled, "wiki-compile-now must stay disabled on remote");
+
+  navPage(h, "reqs"); await flushRpc();
+  includes(bubble(h).innerHTML, "顶栏记忆入口", "Wiki 编译");
+
+  navPage(h, "rules"); await flushRpc();
+  includes(bubble(h).innerHTML, "老数据库结构一律不许改");
+  const addRuleBtn = bubble(h).querySelector('[data-bubble-action="wiki-boundary-add"]');
+  ok(addRuleBtn && addRuleBtn.disabled, "wiki-boundary-add must stay disabled on remote");
+  for (const bBtn of bubble(h).querySelectorAll('[data-bubble-action="wiki-boundary-set"]')) {
+    eq(bBtn.disabled, true, "wiki-boundary-set must stay disabled on remote");
+  }
+});
+
+test("V63-09: stale anchorMessageIdHash drops tabSuggestion; mismatched projectId/threadId or blocked:true reject mirror", async t => {
+  const pid = "proj-r9";
+  const cases = [
+    {
+      name: "stale-anchor",
+      tid: "thread:r9:stale",
+      proj: { schemaVersion: 1, projectId: pid },
+      thr: {
+        schemaVersion: 1, projectId: pid, threadId: "thread:r9:stale", blocked: false,
+        anchorMessageIdHash: v63MirrorSha256("old-msg"),
+        tabSuggestion: { text: "过期镜像建议9" },
+        chatTurns: [{ id: 1, role: "assistant", text: "正常镜像侧聊9", createdAtMs: 100 }],
+      },
+      expectGhost: false,
+      expectChat: true,
+      expectClaim: false,
+    },
+    {
+      name: "wrong-project-id",
+      tid: "thread:r9:badproj",
+      proj: { schemaVersion: 1, projectId: "other-proj", claims: [{ ...CLAIM_EVIL, id: "x1", text: "跨项目伪造约定9" }], wiki: v6Wiki({ projectKey: "other-proj" }) },
+      thr: { schemaVersion: 1, projectId: "other-proj", threadId: "thread:r9:badproj", tabSuggestion: { text: "伪造Tab9" }, chatTurns: [{ id: 2, role: "assistant", text: "伪造侧聊9", createdAtMs: 100 }] },
+      expectGhost: false,
+      expectChat: false,
+      expectClaim: false,
+    },
+    {
+      name: "wrong-thread-id",
+      tid: "thread:r9:badtid",
+      proj: { schemaVersion: 1, projectId: pid },
+      thr: { schemaVersion: 1, projectId: pid, threadId: "other-thread", tabSuggestion: { text: "跨线程Tab9" }, chatTurns: [{ id: 3, role: "assistant", text: "跨线程侧聊9", createdAtMs: 100 }] },
+      expectGhost: false,
+      expectChat: false,
+      expectClaim: false,
+    },
+    {
+      name: "blocked-thread",
+      tid: "thread:r9:blocked",
+      proj: { schemaVersion: 1, projectId: pid },
+      thr: {
+        schemaVersion: 1, projectId: pid, threadId: "thread:r9:blocked", blocked: true,
+        anchorMessageIdHash: v63MirrorSha256("msg-a9"),
+        tabSuggestion: { text: "被拦截Tab9" },
+        claims: [{ ...CLAIM_EVIL, id: "xb", text: "被拦截约定9" }],
+        riskAlert: { sequence: 9, fingerprint: "fp-b", boundarySummary: "被拦截告警9", question: "被拦截?", createdAtMs: 10, options: [{ id: "o1", label: "ok" }] },
+        chatTurns: [{ id: 4, role: "assistant", text: "被拦截侧聊9", createdAtMs: 100 }],
+      },
+      expectGhost: false,
+      expectChat: false,
+      expectClaim: false,
+    },
+  ];
+  for (const c of cases) {
+    const key = v63MirrorKeyRef(c.tid);
+    const h = createHarness({ rpcHandler(a, p) {
+      if (a.endsWith("thread:reportRemoteProjection")) {
+        return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 7, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null };
+      }
+      if (a.endsWith("chat:history")) return { ok: true, turns: [] };
+      if (a.endsWith("ledger:list")) return { ok: true, revision: 1, claims: [] };
+      return defaultRpc(a, p);
+    } });
+    h.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+      environmentId === v63RemoteEnv && threadId === c.tid ? { environmentId, threadId, projectRoot: "/Users/host/repo" } : null;
+    h.window.__t3HudRemoteRpc = async (_envId, _tag, payload) => {
+      if (payload.relativePath === ".t3-hub/companion/project.json") return v63MirrorRes(c.proj);
+      if (payload.relativePath === `.t3-hub/companion/threads/${key}.json`) return v63MirrorRes(c.thr);
+      return { ok: true, value: { contents: "" } };
+    };
+    v63BindRoute(h, c.tid);
+    v63MountFiber(h, {
+      thread: { id: c.tid, projectId: pid, worktreePath: null },
+      messages: [{ id: "msg-a9", role: "assistant", text: "最新回复", createdAt: { epochMilliseconds: 1797775204690 } }],
+      runs: [{ status: "completed" }],
+      full: true,
+    });
+    const m = h.mountComposer();
+    h.instance = await mountPlugin(h);
+    t.after(() => { h.instance.dispose(); m.shell.remove(); });
+    await flushRpc();
+    eq(Boolean(ghostAt(h)?.textContent?.trim()), c.expectGhost, `${c.name}: ghost expectation`);
+    openBubble(h); await flushRpc();
+    if (c.expectChat) includes(bubble(h).innerHTML, "正常镜像侧聊9");
+    else excludes(bubble(h).innerHTML, "伪造侧聊9", "跨线程侧聊9", "被拦截侧聊9", "被拦截告警9");
+    if (!c.expectClaim) excludes(pane(h).innerHTML, "跨项目伪造约定9", "被拦截约定9");
+    eq(rpcCalls(h, "tab:predict").length, 0);
+  }
+});
+
+test("V63-10: companionMirrorKey returns deterministic UUIDv5 matching Rust SHA-256 formula and lowercases UUIDs", async t => {
+  const nonUuid = "thread:project:bdd43d:e9e45c";
+  const expectedNonUuid = "2aab7518-a7f2-5a7f-969e-0400ea25b5a2";
+  eq(v63MirrorKeyRef(nonUuid), expectedNonUuid);
+  const rawUuid = "AABBCCDD-1122-3344-5566-778899AABBCC";
+  const expectedUuid = rawUuid.toLowerCase();
+  for (const [tid, expectedPath] of [
+    [nonUuid, `.t3-hub/companion/threads/${expectedNonUuid}.json`],
+    [rawUuid, `.t3-hub/companion/threads/${expectedUuid}.json`],
+  ]) {
+    const paths = [];
+    const h = createHarness();
+    h.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+      environmentId === v63RemoteEnv && threadId === tid ? { environmentId, threadId, projectRoot: "/Users/host/repo" } : null;
+    h.window.__t3HudRemoteRpc = async (_envId, _tag, payload) => {
+      paths.push(payload.relativePath);
+      return { ok: true, value: { contents: "" } };
+    };
+    v63BindRoute(h, tid);
+    v63MountFiber(h, {
+      thread: { id: tid, projectId: "proj-r10", worktreePath: null },
+      messages: [{ id: "m1", role: "user", text: "u", createdAt: { epochMilliseconds: 1797775204675 } }],
+      runs: [{ status: "completed" }],
+      full: true,
+    });
+    h.instance = await mountPlugin(h);
+    t.after(() => h.instance.dispose());
+    await flushRpc();
+    ok(paths.includes(expectedPath), `expected mirror path ${expectedPath}, got ${JSON.stringify(paths)}`);
+  }
+});
+
+test("V63-11: remote mirror tabSuggestion is fail-closed without anchor and blocked by newer user/streaming messages", async t => {
+  const pid = "proj-r11";
+  const cases = [
+    {
+      name: "null-anchor",
+      tid: "thread:r11:null-anchor",
+      anchor: null,
+      fiber: {
+        thread: { id: "thread:r11:null-anchor", projectId: pid, worktreePath: null },
+        messages: [{ id: "msg-a1", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } }],
+        runs: [{ status: "completed" }],
+        full: true,
+      },
+      expectGhost: false,
+    },
+    {
+      name: "empty-anchor",
+      tid: "thread:r11:empty-anchor",
+      anchor: "",
+      fiber: {
+        thread: { id: "thread:r11:empty-anchor", projectId: pid, worktreePath: null },
+        messages: [{ id: "msg-a1", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } }],
+        runs: [{ status: "completed" }],
+        full: true,
+      },
+      expectGhost: false,
+    },
+    {
+      name: "missing-anchor",
+      tid: "thread:r11:missing-anchor",
+      anchor: undefined,
+      fiber: {
+        thread: { id: "thread:r11:missing-anchor", projectId: pid, worktreePath: null },
+        messages: [{ id: "msg-a1", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } }],
+        runs: [{ status: "completed" }],
+        full: true,
+      },
+      expectGhost: false,
+    },
+    {
+      name: "newer-user-after-assistant",
+      tid: "thread:r11:newer-user",
+      anchor: v63MirrorSha256("msg-a1"),
+      fiber: {
+        thread: { id: "thread:r11:newer-user", projectId: pid, worktreePath: null },
+        messages: [
+          { id: "msg-a1", role: "assistant", text: "旧回复", createdAt: { epochMilliseconds: 1797775204690 } },
+          { id: "msg-u2", role: "user", text: "老板追问新问题", createdAt: { epochMilliseconds: 1797775204700 } },
+        ],
+        runs: [{ status: "completed" }],
+        full: true,
+      },
+      expectGhost: false,
+    },
+    {
+      name: "newer-user-in-turnItems",
+      tid: "thread:r11:turnitem-user",
+      anchor: v63MirrorSha256("msg-a1"),
+      fiber: {
+        thread: { id: "thread:r11:turnitem-user", projectId: pid, worktreePath: null },
+        messages: [{ id: "msg-a1", role: "assistant", text: "旧回复", createdAt: { epochMilliseconds: 1797775204690 } }],
+        turnItems: [{ id: "msg-u2", kind: "user_message", text: "追问", createdAt: { epochMilliseconds: 1797775204700 } }],
+        runs: [{ status: "completed" }],
+        full: true,
+      },
+      expectGhost: false,
+    },
+    {
+      name: "matched-assistant-in-turnItems",
+      tid: "thread:r11:turnitem-asst",
+      anchor: v63MirrorSha256("msg-a2"),
+      fiber: {
+        thread: { id: "thread:r11:turnitem-asst", projectId: pid, worktreePath: null },
+        messages: [{ id: "msg-u1", role: "user", text: "开始", createdAt: { epochMilliseconds: 1797775204680 } }],
+        turnItems: [{ id: "msg-a2", kind: "assistant_message", text: "已完成", createdAt: { epochMilliseconds: 1797775204690 } }],
+        runs: [{ status: "completed" }],
+        full: true,
+      },
+      expectGhost: true,
+    },
+  ];
+  for (const c of cases) {
+    const key = v63MirrorKeyRef(c.tid);
+    const thr = {
+      schemaVersion: 1, projectId: pid, threadId: c.tid, blocked: false,
+      ...(c.anchor !== undefined ? { anchorMessageIdHash: c.anchor } : {}),
+      tabSuggestion: { text: "镜像建议11" },
+    };
+    const h = createHarness({ rpcHandler(a, p) {
+      if (a.endsWith("thread:reportRemoteProjection")) {
+        return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 7, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null };
+      }
+      if (a.endsWith("chat:history")) return { ok: true, turns: [] };
+      if (a.endsWith("ledger:list")) return { ok: true, revision: 1, claims: [] };
+      return defaultRpc(a, p);
+    } });
+    h.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+      environmentId === v63RemoteEnv && threadId === c.tid ? { environmentId, threadId, projectRoot: "/Users/host/repo" } : null;
+    h.window.__t3HudRemoteRpc = async (_envId, _tag, payload) => {
+      if (payload.relativePath === ".t3-hub/companion/project.json") return v63MirrorRes({ schemaVersion: 1, projectId: pid });
+      if (payload.relativePath === `.t3-hub/companion/threads/${key}.json`) return v63MirrorRes(thr);
+      return { ok: true, value: { contents: "" } };
+    };
+    v63BindRoute(h, c.tid);
+    v63MountFiber(h, c.fiber);
+    const m = h.mountComposer();
+    h.instance = await mountPlugin(h);
+    t.after(() => { h.instance.dispose(); m.shell.remove(); });
+    await flushRpc();
+    eq(Boolean(ghostAt(h)?.textContent?.trim()), c.expectGhost, `${c.name}: ghost expectation`);
+  }
+});
+
+test("V63-12: remote mirrored riskAlert can be dismissed locally without RPC, unlocks Tab ghost, and shows newer alerts", async t => {
+  const tid = "thread:r12:risk";
+  const pid = "proj-r12";
+  const key = v63MirrorKeyRef(tid);
+  const anchorHash = v63MirrorSha256("msg-a12");
+  let currentAlert = {
+    sequence: 7,
+    fingerprint: "fp-remote-1",
+    boundarySummary: "远端红线边界12",
+    question: "远端是否允许修改接口？",
+    options: [
+      { id: "o1", label: "先保留现状", recommended: true },
+      { id: "o2", label: "按新契约改" },
+    ],
+    createdAtMs: 1700000001000,
+  };
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection") || a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 7, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null, riskAlert: null };
+    }
+    if (a.endsWith("chat:history")) return { ok: true, turns: [] };
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 1, claims: [] };
+    return defaultRpc(a, p);
+  } });
+  h.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+    environmentId === v63RemoteEnv && threadId === tid ? { environmentId, threadId, projectRoot: "/Users/host/repo" } : null;
+  h.window.__t3HudRemoteRpc = async (_envId, _tag, payload) => {
+    if (payload.relativePath === ".t3-hub/companion/project.json") return v63MirrorRes({ schemaVersion: 1, projectId: pid });
+    if (payload.relativePath === `.t3-hub/companion/threads/${key}.json`) {
+      return v63MirrorRes({
+        schemaVersion: 1, projectId: pid, threadId: tid, blocked: false,
+        anchorMessageIdHash: anchorHash,
+        tabSuggestion: { text: "远端解锁后的Tab建议12" },
+        riskAlert: currentAlert,
+      });
+    }
+    return { ok: true, value: { contents: "" } };
+  };
+  v63BindRoute(h, tid);
+  v63MountFiber(h, {
+    thread: { id: tid, projectId: pid, worktreePath: null },
+    messages: [{ id: "msg-a12", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } }],
+    runs: [{ status: "completed" }],
+    full: true,
+  });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await flushRpc();
+
+  // Initial load: riskAlert opens discussion and blocks Tab ghost.
+  includes(bubble(h).innerHTML, "远端红线边界12", "远端是否允许修改接口？");
+  eq(ghostAt(h)?.textContent?.trim() ?? "", "", "active riskAlert must block Tab ghost");
+
+  // Dismiss locally via discussion-later: zero remote wiki:dismissAlert RPC.
+  bubbleAction(h, "discussion-later");
+  await flushRpc();
+  eq(rpcCalls(h, "wiki:dismissAlert").length, 0, "remote dismissal must never call wiki:dismissAlert");
+
+  // Reload reading the SAME mirror riskAlert: alert stays suppressed, Tab ghost unlocks!
+  click(h, "refresh");
+  await sleep(25);
+  excludes(bubble(h).innerHTML, "远端是否允许修改接口？");
+  includes(ghostAt(h)?.textContent ?? "", "远端解锁后的Tab建议12");
+  pressTab(m);
+  eq(m.calls.dispatch.length, 1);
+  includes(m.calls.dispatch[0].text, "远端解锁后的Tab建议12");
+  eq(rpcCalls(h, "wiki:dismissAlert").length, 0);
+
+  // Host produces a NEW (sequence, fingerprint) riskAlert -> pops up again and clears Tab ghost!
+  currentAlert = {
+    sequence: 8,
+    fingerprint: "fp-remote-2",
+    boundarySummary: "远端新告警边界12B",
+    question: "新的远端风险确认？",
+    options: [{ id: "n1", label: "暂停检查", recommended: true }],
+    createdAtMs: 1700000002000,
+  };
+  click(h, "refresh");
+  await sleep(25);
+  includes(bubble(h).innerHTML, "远端新告警边界12B", "新的远端风险确认？");
+  eq(ghostAt(h)?.textContent?.trim() ?? "", "", "new riskAlert must clear Tab ghost");
+
+  // Dismiss via discussion-submit: still zero wiki:dismissAlert RPC and stays suppressed on reload.
+  bubbleAction(h, "discussion-submit");
+  await flushRpc();
+  eq(rpcCalls(h, "wiki:dismissAlert").length, 0);
+  click(h, "refresh");
+  await sleep(25);
+  excludes(bubble(h).innerHTML, "新的远端风险确认？");
+});
+
+test("V63-13: remote projection recognizes preparing/waiting/waiting_user runs and picks latest run by timestamp", async () => {
+  const { hooks } = await mounted();
+  const build = hooks.buildRemoteProjectionPayload;
+  const base = {
+    thread: { id: "t-r13", projectId: "proj-r13", worktreePath: null },
+    messages: [{ id: "m1", role: "user", text: "问", createdAt: { epochMilliseconds: 1797775204675 } }],
+    full: true,
+  };
+  const preparing = build({ ...base, runs: [{ status: "preparing" }] }, "t-r13");
+  eq(preparing.running, true, "preparing run must report running:true");
+  eq(preparing.waitingUser, false);
+
+  const waiting = build({ ...base, runs: [{ status: "waiting" }] }, "t-r13");
+  eq(waiting.waitingUser, true, "waiting run must report waitingUser:true without runtimeRequests");
+  eq(waiting.running, false);
+
+  const waitingUser = build({ ...base, runs: [{ status: "waiting_user" }] }, "t-r13");
+  eq(waitingUser.waitingUser, true, "waiting_user run must report waitingUser:true");
+  eq(waitingUser.running, false);
+
+  // Reverse-ordered runs: latest timestamp is running -> running:true.
+  const revRunning = build({
+    ...base,
+    runs: [
+      { status: "running", updatedAt: 2000 },
+      { status: "completed", updatedAt: 1000 },
+    ],
+  }, "t-r13");
+  eq(revRunning.running, true, "latest timestamp run (running) must win over older trailing completed run");
+
+  // Reverse-ordered runs: latest timestamp is completed + stale todo_list running -> idle.
+  const revCompleted = build({
+    ...base,
+    runs: [
+      { status: "completed", updatedAt: 2000 },
+      { status: "running", updatedAt: 1000 },
+    ],
+    turnItems: [{ id: "td1", kind: "todo_list", status: "running" }],
+  }, "t-r13");
+  eq(revCompleted.running, false, "latest timestamp run (completed) must stay idle despite stale todo_list");
+  eq(revCompleted.waitingUser, false);
+
+  // Same timestamp tie-broken by ordinal.
+  const ordWin = build({
+    ...base,
+    runs: [
+      { status: "preparing", requestedAt: { epochMilliseconds: 3000 }, ordinal: 2 },
+      { status: "completed", requestedAt: { epochMilliseconds: 3000 }, ordinal: 1 },
+    ],
+  }, "t-r13");
+  eq(ordWin.running, true, "higher ordinal on same timestamp must win");
+});
+
+test("V63-14: remote same-sequence refresh preserves active riskAlert card without deadlock and clears when host clears", async t => {
+  const tid = "thread:r14:risk-refresh";
+  const pid = "proj-r14";
+  const key = v63MirrorKeyRef(tid);
+  const anchorHash = v63MirrorSha256("msg-a14");
+  let mirrorAlert = {
+    sequence: 9,
+    fingerprint: "fp-r14-active",
+    boundarySummary: "远端常驻边界14",
+    question: "刷新后拍板卡还活着吗？",
+    options: [
+      { id: "o1", label: "继续保底", recommended: true },
+      { id: "o2", label: "改走备选" },
+    ],
+    createdAtMs: 1700000014000,
+  };
+  let mirrorDelayMs = 15;
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection") || a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 9, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null, riskAlert: null };
+    }
+    if (a.endsWith("chat:history")) return { ok: true, turns: [] };
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 1, claims: [] };
+    return defaultRpc(a, p);
+  } });
+  h.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+    environmentId === v63RemoteEnv && threadId === tid ? { environmentId, threadId, projectRoot: "/Users/host/repo" } : null;
+  h.window.__t3HudRemoteRpc = async (_envId, _tag, payload) => {
+    if (mirrorDelayMs > 0) await sleep(mirrorDelayMs);
+    if (payload.relativePath === ".t3-hub/companion/project.json") return v63MirrorRes({ schemaVersion: 1, projectId: pid });
+    if (payload.relativePath === `.t3-hub/companion/threads/${key}.json`) {
+      return v63MirrorRes({
+        schemaVersion: 1, projectId: pid, threadId: tid, blocked: false,
+        anchorMessageIdHash: anchorHash,
+        tabSuggestion: { text: "宿主清空告警后的建议14" },
+        riskAlert: mirrorAlert,
+      });
+    }
+    return { ok: true, value: { contents: "" } };
+  };
+  v63BindRoute(h, tid);
+  v63MountFiber(h, {
+    thread: { id: tid, projectId: pid, worktreePath: null },
+    messages: [{ id: "msg-a14", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } }],
+    runs: [{ status: "completed" }],
+    full: true,
+  });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await sleep(40);
+
+  // Initial load opens discussion card for mirrored riskAlert and blocks Tab ghost.
+  includes(bubble(h).innerHTML, "远端常驻边界14", "刷新后拍板卡还活着吗？");
+  eq(ghostAt(h)?.textContent?.trim() ?? "", "", "active riskAlert blocks Tab ghost");
+
+  // Same-sequence refresh (thread:state resolves BEFORE delayed mirrorPromise!):
+  // Discussion card must survive intact (not wiped by thread:state riskAlert:null + autoPopupSeen deadlock).
+  click(h, "refresh");
+  await sleep(45);
+  includes(bubble(h).innerHTML, "远端常驻边界14", "刷新后拍板卡还活着吗？");
+  eq(ghostAt(h)?.textContent?.trim() ?? "", "", "riskAlert must still block Tab ghost after same-seq refresh");
+
+  // Now host clears riskAlert on disk (same sequence!) -> refresh must clear riskAlert & unlock Tab ghost!
+  mirrorAlert = null;
+  mirrorDelayMs = 5;
+  click(h, "refresh");
+  await sleep(35);
+  excludes(bubble(h).innerHTML, "刷新后拍板卡还活着吗？");
+  includes(ghostAt(h)?.textContent ?? "", "宿主清空告警后的建议14");
+});
+
+test("V63-15: remote mirrored strategyCard overwrites authoritatively after host forget/apply or mirror removal", async t => {
+  const tid = "thread:r15:strategy-forget";
+  const pid = "proj-r15";
+  const key = v63MirrorKeyRef(tid);
+  let projectMirror = {
+    schemaVersion: 1,
+    projectId: pid,
+    strategyCard: {
+      revision: 3,
+      mode: "stable",
+      items: [
+        { id: "s-keep", kind: "goal", text: "常规保留目标15", source: "manual" },
+        { id: "s-secret", kind: "redline", text: "待遗忘敏感红线15", source: "manual" },
+      ],
+      preferences: {},
+    },
+  };
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:reportRemoteProjection") || a.endsWith("thread:state")) {
+      return { ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false, sync: { sequence: 5, state: "idle", changed: 1, blocked: 0 }, tabSuggestion: null, riskAlert: null };
+    }
+    if (a.endsWith("strategy:get")) return { ok: true, revision: 0, mode: "stable", items: [], preferences: {} };
+    if (a.endsWith("chat:history")) return { ok: true, turns: [] };
+    if (a.endsWith("ledger:list")) return { ok: true, revision: 1, claims: [] };
+    return defaultRpc(a, p);
+  } });
+  h.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+    environmentId === v63RemoteEnv && threadId === tid ? { environmentId, threadId, projectRoot: "/Users/host/repo" } : null;
+  h.window.__t3HudRemoteRpc = async (_envId, _tag, payload) => {
+    if (payload.relativePath === ".t3-hub/companion/project.json") {
+      return projectMirror ? v63MirrorRes(projectMirror) : { ok: true, value: { contents: "" } };
+    }
+    if (payload.relativePath === `.t3-hub/companion/threads/${key}.json`) {
+      return v63MirrorRes({ schemaVersion: 1, projectId: pid, threadId: tid, blocked: false });
+    }
+    return { ok: true, value: { contents: "" } };
+  };
+  v63BindRoute(h, tid);
+  v63MountFiber(h, {
+    thread: { id: tid, projectId: pid, worktreePath: null },
+    messages: [{ id: "msg-a15", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } }],
+    runs: [{ status: "completed" }],
+    full: true,
+  });
+  const m = h.mountComposer();
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  await flushRpc();
+
+  // Open memory tab to inspect rendered strategyCard items.
+  openBubble(h);
+  await flushRpc();
+  bubbleAction(h, "view-steward");
+  await flushRpc();
+  includes(bubble(h).innerHTML, "常规保留目标15", "待遗忘敏感红线15");
+
+  // (a) Host executes ledger:forget -> same revision (3), secret item scrubbed, mode toggled to active!
+  projectMirror = {
+    schemaVersion: 1,
+    projectId: pid,
+    strategyCard: {
+      revision: 3,
+      mode: "active",
+      items: [{ id: "s-keep", kind: "goal", text: "常规保留目标15", source: "manual" }],
+      preferences: {},
+    },
+  };
+  click(h, "refresh");
+  await sleep(30);
+  includes(bubble(h).innerHTML, "常规保留目标15");
+  excludes(bubble(h).innerHTML, "待遗忘敏感红线15");
+
+  // (b) Host scrubs ALL items -> items: [] at same revision (3).
+  projectMirror = {
+    schemaVersion: 1,
+    projectId: pid,
+    strategyCard: { revision: 3, mode: "stable", items: [], preferences: {} },
+  };
+  click(h, "refresh");
+  await sleep(30);
+  excludes(bubble(h).innerHTML, "常规保留目标15", "待遗忘敏感红线15");
+
+  // (c) Host adds a new item, then mirror project.json disappears completely -> must clear stale card!
+  projectMirror = {
+    schemaVersion: 1,
+    projectId: pid,
+    strategyCard: {
+      revision: 4,
+      mode: "stable",
+      items: [{ id: "s-new", kind: "goal", text: "临时镜像目标15C", source: "manual" }],
+      preferences: {},
+    },
+  };
+  click(h, "refresh");
+  await sleep(30);
+  includes(bubble(h).innerHTML, "临时镜像目标15C");
+
+  projectMirror = null;
+  click(h, "refresh");
+  await sleep(30);
+  excludes(bubble(h).innerHTML, "临时镜像目标15C");
+});

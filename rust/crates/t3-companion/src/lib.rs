@@ -19,6 +19,7 @@ pub use types::*;
 pub mod advisor;
 pub mod brief;
 pub mod config;
+pub(crate) mod connect_mirror;
 pub mod github_scout;
 pub mod grill;
 pub mod prompts_v3;
