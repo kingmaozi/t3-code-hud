@@ -13143,3 +13143,251 @@ test("V70-03: right-dock stacked topbar exposes discoverable close button that c
   await sleep(20);
   eq(bubble(h).querySelector(".t3-comp-bubble"), null, "clicking close button closes right-dock bubble");
 });
+
+// ---- V71: HD 2.5D Claude 3D joints + 2-mode x 3-form companion layout ----
+test("V71-01: HD 2.5D Claude uses 4-layer 3D stage, 7 clipPath joints, 8 3D animations, motion guards, and 3-click dance cleanup", async t => {
+  const h = await mounted();
+  const idle = h.hooks.renderClaudePixelSvg("idle", true);
+  includes(idle,
+    "t3-comp-claude-stage", "t3-comp-claude-shadow", "t3-comp-claude-perch", "t3-comp-claude-actor",
+    "t3-comp-claude-svg", "t3-comp-claude-body", "t3-comp-claude-torso",
+    "t3-comp-claude-leg-a", "t3-comp-claude-leg-b", "t3-comp-claude-arm-l", "t3-comp-claude-arm-r",
+    "t3-comp-claude-eyes", "t3-comp-claude-blink", "t3-comp-claude-happy-eyes",
+    "t3c-cp-l1", "t3c-cp-l2", "t3c-cp-l3", "t3c-cp-l4", "t3c-cp-al", "t3c-cp-ar", "t3c-cp-torso",
+    'width="5.5" height="12.1" rx="1.2"', "data:image/webp", "#d97757", "#e6896b", "#b85a3d"
+  );
+  excludes(idle, "<span", "#fb7185", 'fill="#ffffff"', 'rx="2.7"', 'shape-rendering="crispEdges"', "#8a3f27");
+  eq(idle.match(/t3-comp-claude-foot/g)?.length, 4);
+  eq(idle.match(/<image /g)?.length, 7, "7 clipped raster layers (4 legs + 2 arms + torso)");
+  const shadowPart = idle.split("t3-comp-claude-actor")[0];
+  eq(shadowPart.match(/t3-comp-claude-foot/g)?.length, 4, "all 4 feet stay on ground shadow plane");
+  includes(h.hooks.renderClaudePixelSvg("complete", true), "t3-comp-claude-sheen", "rgba(255,255,255,0.42)");
+  includes(h.hooks.renderClaudePixelSvg("checking", true), "t3-comp-think-pulse");
+  includes(h.hooks.renderClaudePixelSvg("waiting_user", true), ">?</text>", "#7c3aed");
+  includes(h.hooks.renderClaudePixelSvg("missing_items", true), ">!</text>", "#b45309");
+
+  const css = cssOf(h);
+  const claudeSvgRule = css.match(/\.t3-comp-claude-svg\{([^}]*)\}/)?.[1] ?? "";
+  includes(claudeSvgRule, "width:68px", "height:50px", "margin-bottom:10px", "overflow:visible");
+  const claudeStageRule = css.match(/\.t3-comp-claude-stage\{([^}]*)\}/)?.[1] ?? "";
+  includes(claudeStageRule, "width:54px", "height:40px", "margin-bottom:11px");
+  const claudeActorRule = css.match(/\.t3-comp-claude-shadow,\.t3-comp-claude-actor\{([^}]*)\}/)?.[1] ?? "";
+  includes(claudeActorRule, "width:54px", "height:40px");
+  includes(css,
+    ".t3-comp-claude-stage .t3-comp-claude-svg,.t3-comp-claude-stage .t3-comp-claude-shadow{width:54px;height:40px;margin-bottom:0}",
+    "perspective:380px", "transform-style:preserve-3d", "transform-box:view-box",
+    "t3-comp-claude-idle-3d", ":hover .t3-comp-claude-actor", "t3-comp-claude-poke-3d",
+    "t3-comp-claude-dance", "t3-comp-claude-sheen", "t3-comp-think-pulse",
+    ".t3-comp-lively.t3-comp-state-waiting_user .t3-comp-claude-actor",
+    ".t3-comp-lively.t3-comp-state-warning .t3-comp-claude-actor",
+    ".t3-comp-lively.t3-comp-state-complete .t3-comp-claude-actor"
+  );
+  excludes(css, "fx-spark", "spark-pop");
+  const motionOff = css.match(/\.t3-comp-motion-off[^{]*\{animation:none!important\}/g)?.join("\n") ?? "";
+  for (const sel of [
+    ".t3-comp-claude-stage", ".t3-comp-claude-actor", ".t3-comp-claude-shadow",
+    ".t3-comp-claude-body", ".t3-comp-claude-blink", ".t3-comp-claude-arm-l",
+    ".t3-comp-claude-arm-r", ".t3-comp-claude-leg-a", ".t3-comp-claude-leg-b",
+    ".t3-comp-claude-eyes", ".t3-comp-claude-sheen", ".t3-comp-think-pulse",
+  ]) {
+    includes(motionOff, sel);
+  }
+  const reduced = css.match(/@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\}\}/)?.[0] ?? "";
+  includes(reduced, ".t3-comp-mascot-host *", ".t3-comp-claude-actor");
+  excludes(css, ".t3-comp-lively.t3-comp-state-warning .t3-comp-claude-arm-r{animation:t3-comp-wave-pulse");
+
+  // 3 rapid clicks trigger dance egg; switching back to muse-3d cancels timers and class cleanly.
+  h.mountComposer();
+  await change(h, "Skin", "claude-pixel"); await sleep(20);
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const btn = host.querySelector(".t3-comp-mascot-btn");
+  ok(btn && host.classList.contains("t3-comp-skin-claude"));
+  btn.dispatch("click", { target: btn });
+  btn.dispatch("click", { target: btn });
+  btn.dispatch("click", { target: btn });
+  await sleep(30);
+  ok(host.classList.contains("t3-comp-claude-dance"), "3 rapid clicks add dance class");
+  await change(h, "Skin", "muse-3d"); await sleep(30);
+  eq(host.classList.contains("t3-comp-claude-dance"), false, "skin switch clears dance class");
+  eq(host.classList.contains("t3-comp-poke"), false, "skin switch clears poke class");
+  t.after(() => { try { h.instance?.dispose(); } catch {} });
+});
+
+test("V71-02: layout form switcher (suggest/single/dual) persists in localStorage, survives reset, and auto-expands suggest on settings or ask", async t => {
+  const store = new Map();
+  const h = createHarness();
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.localStorage = {
+    getItem: k => store.has(k) ? store.get(k) : null,
+    setItem: (k, v) => { store.set(k, String(v)); },
+    removeItem: k => { store.delete(k); },
+  };
+  h.window.innerWidth = 2081;
+  h.window.innerHeight = 1024;
+  h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h);
+  t.after(() => h.instance.dispose());
+
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.fireWindow("resize", {});
+  await sleep(30);
+  openBubble(h); await sleep(30);
+
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root.classList.contains("is-right-dock") && root.classList.contains("is-stacked") && root.classList.contains("is-form-single"), "adaptive <700px defaults to single");
+  const topSlot = root.querySelector(".t3-comp-topbar-slot");
+  ok(topSlot && topSlot.innerHTML.includes('class="t3-comp-form-seg"'), "topbar layout form switcher present");
+  const formBtns = () => topSlot.querySelectorAll('[data-bubble-action="layout-form"]');
+  deep(formBtns().map(el => el.getAttribute("data-form")), ["suggest", "single", "dual"]);
+  eq(formBtns().find(el => el.getAttribute("data-form") === "single").getAttribute("aria-pressed"), "true");
+
+  // Switch to dual -> persists & removes is-stacked.
+  bubble(h).dispatch("click", { target: formBtns().find(el => el.getAttribute("data-form") === "dual") });
+  await sleep(20);
+  eq(store.get("t3-comp-layout-form-v1"), "dual");
+  ok(root.classList.contains("is-form-dual") && !root.classList.contains("is-stacked"));
+  eq(topSlot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "dual").getAttribute("aria-pressed"), "true");
+
+  // Thread switch reset preserves explicit user form preference.
+  local(h, "t2"); await flushRpc();
+  if (!bubble(h).querySelector(".t3-comp-bubble")) { openBubble(h); await sleep(30); }
+  const root2 = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root2.classList.contains("is-form-dual") && !root2.classList.contains("is-stacked"), "dual persists across thread reset");
+
+  // Switch to suggest -> compact box with expand button.
+  bubble(h).dispatch("click", { target: root2.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "suggest") });
+  await sleep(20);
+  eq(store.get("t3-comp-layout-form-v1"), "suggest");
+  ok(root2.classList.contains("is-form-suggest") && !root2.classList.contains("is-stacked") && !root2.classList.contains("is-form-single") && !root2.classList.contains("is-form-dual"));
+  ok(root2.querySelector(".t3-comp-suggest-expand"), "suggest box exposes expand button");
+
+  // Opening settings while in suggest auto-switches to single.
+  navPage(h, "settings"); await flushRpc();
+  ok(root2.classList.contains("is-form-single") && root2.classList.contains("is-board-open"), "settings auto-switches suggest -> single");
+
+  // Back to suggest + chat, sending a question auto-switches to single.
+  navPage(h, "chat"); await flushRpc();
+  bubble(h).dispatch("click", { target: root2.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "suggest") });
+  await sleep(20);
+  ok(root2.classList.contains("is-form-suggest"));
+  setBubbleInput(h, "帮我看看进度");
+  bubbleAction(h, "bubble-ask"); await flushRpc();
+  ok(root2.classList.contains("is-form-single"), "asking from suggest auto-switches to single");
+
+  // Adaptive dual on first open (no saved layoutForm, rightAvail >= 700) highlights 'dual' immediately.
+  store.clear();
+  const hDual = createHarness();
+  const origCreateDual = hDual.document.createElement.bind(hDual.document);
+  hDual.document.createElement = tag => v70AttachCssVarStyle(origCreateDual(tag));
+  hDual.window.localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => { store.set(k, String(v)); }, removeItem: k => { store.delete(k); } };
+  hDual.window.innerWidth = 2400; hDual.window.innerHeight = 1024; hDual.document.defaultView = hDual.window;
+  hDual.instance = await mountPlugin(hDual); t.after(() => hDual.instance.dispose());
+  const md = hDual.mountComposer();
+  md.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  hDual.fireWindow("resize", {}); await sleep(30);
+  openBubble(hDual); await sleep(30);
+  const dRoot = bubble(hDual).querySelector(".t3-comp-bubble");
+  ok(dRoot.classList.contains("is-form-dual") && !dRoot.classList.contains("is-stacked"), "adaptive >=700px uses dual");
+  eq(dRoot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "dual").getAttribute("aria-pressed"), "true", "dual button highlighted on first open");
+
+  // BLOCK #2: Switching layoutForm clears dragged inline root.style.width.
+  dRoot.style.width = "760px";
+  for (const nextForm of ["suggest", "single", "dual"]) {
+    dRoot.style.width = "760px";
+    bubble(hDual).dispatch("click", { target: dRoot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === nextForm) });
+    await sleep(20);
+    eq(dRoot.style.width, "", `switching to ${nextForm} clears inline width`);
+  }
+
+  // BLOCK #3: above-mascot adaptive default highlights 'dual' (matches rendered 2-col grid); explicit 'single' uses full stacked rules.
+  store.clear();
+  const hNarrow = createHarness();
+  const origCreateN = hNarrow.document.createElement.bind(hNarrow.document);
+  hNarrow.document.createElement = tag => v70AttachCssVarStyle(origCreateN(tag));
+  hNarrow.window.localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => { store.set(k, String(v)); }, removeItem: k => { store.delete(k); } };
+  hNarrow.window.innerWidth = 1100; hNarrow.window.innerHeight = 900; hNarrow.document.defaultView = hNarrow.window;
+  hNarrow.instance = await mountPlugin(hNarrow); t.after(() => hNarrow.instance.dispose());
+  const mn = hNarrow.mountComposer();
+  mn.shell._rect = { width: 600, height: 80, top: 500, right: 900, bottom: 580, left: 300, x: 300, y: 500 };
+  hNarrow.fireWindow("resize", {}); await sleep(30);
+  openBubble(hNarrow); await sleep(30);
+  const nRoot = bubble(hNarrow).querySelector(".t3-comp-bubble");
+  ok(nRoot.classList.contains("is-above-mascot") && nRoot.classList.contains("is-form-dual") && !nRoot.classList.contains("is-stacked"), "above-mascot adaptive defaults to dual");
+  eq(nRoot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "dual").getAttribute("aria-pressed"), "true", "above-mascot adaptive highlights dual");
+
+  // NOTE #3: rephrasing a draft while in suggest auto-switches to single so loading/error remain visible.
+  const hRew = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:analyze") return { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "给你一个建议草稿", suggested_reply: "先修这个小问题", refs: [] } };
+    if (a === "companion:rewrite") return { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "重写完成", suggested_reply: "改写后的草稿", refs: [] } };
+    return defaultRpc(a, p);
+  } });
+  const rewStore = new Map([["t3-comp-layout-form-v1", "suggest"]]);
+  const origCreateR = hRew.document.createElement.bind(hRew.document);
+  hRew.document.createElement = tag => v70AttachCssVarStyle(origCreateR(tag));
+  hRew.window.localStorage = { getItem: k => rewStore.has(k) ? rewStore.get(k) : null, setItem: (k, v) => { rewStore.set(k, String(v)); }, removeItem: k => { rewStore.delete(k); } };
+  hRew.window.innerWidth = 2081; hRew.window.innerHeight = 1024; hRew.document.defaultView = hRew.window;
+  hRew.instance = await mountPlugin(hRew); t.after(() => hRew.instance.dispose());
+  const mr = hRew.mountComposer();
+  mr.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  hRew.fireWindow("resize", {}); await sleep(30);
+  click(hRew, "analyze"); await flushRpc();
+  if (!bubble(hRew).querySelector(".t3-comp-bubble")) { openBubble(hRew); await sleep(30); }
+  const rRoot = bubble(hRew).querySelector(".t3-comp-bubble");
+  ok(rRoot.classList.contains("is-form-suggest"), "rew start in suggest");
+  const rephraseBtn = rRoot.querySelector('[data-bubble-action="current-rephrase-draft"]') ?? rRoot.querySelector('[data-bubble-action="history-rephrase-draft"]');
+  ok(rephraseBtn, "rephrase button rendered in suggest tray");
+  bubble(hRew).dispatch("click", { target: rephraseBtn }); await flushRpc();
+  ok(rRoot.classList.contains("is-form-single"), "rephrase from suggest auto-switches to single");
+  eq(rewStore.get("t3-comp-layout-form-v1"), "single");
+});
+
+test("V71-03: calm tray folds into compact 36px green bar in single mode, toggles cleanly, and keeps pane-chat unhidden", async t => {
+  const h = createHarness();
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2081;
+  h.window.innerHeight = 1024;
+  h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h);
+  t.after(() => h.instance.dispose());
+
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.fireWindow("resize", {});
+  await sleep(30);
+  openBubble(h); await sleep(30);
+
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  const tray = root.querySelector(".t3-comp-pane-tray");
+  const chat = root.querySelector(".t3-comp-pane-chat");
+  ok(root.classList.contains("is-tray-calm"), "calm single-column starts folded");
+  eq(chat.hidden, false, "pane-chat stays unhidden");
+  includes(tray.innerHTML, "建议与草稿", "平稳", "主会话运转平稳", "t3-comp-tray-calm-inline");
+  const toggleBtn = tray.querySelector('[data-bubble-action="tray-toggle"]');
+  ok(toggleBtn, "calm tray exposes toggle button");
+  eq(toggleBtn.getAttribute("aria-expanded"), "false");
+
+  bubble(h).dispatch("click", { target: toggleBtn }); await sleep(20);
+  eq(root.classList.contains("is-tray-calm"), false, "toggle expands calm tray");
+  eq(tray.querySelector('[data-bubble-action="tray-toggle"]').getAttribute("aria-expanded"), "true");
+
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="tray-toggle"]') }); await sleep(20);
+  ok(root.classList.contains("is-tray-calm"), "second toggle folds calm tray back");
+
+  navPage(h, "settings"); await flushRpc();
+  eq(chat.hidden, false, "pane-chat stays unhidden even when board open in single mode");
+  const css = cssOf(h);
+  includes(css,
+    "height:36px", "max-height:36px",
+    ".t3-comp-bubble.is-form-suggest", ".t3-comp-bubble.is-wide.is-form-single", ".t3-comp-bubble.is-wide.is-right-dock.is-form-dual",
+    ".t3-comp-bubble.is-right-dock.is-stacked.is-board-open .t3-comp-pane-chat,.t3-comp-bubble.is-form-single.is-board-open .t3-comp-pane-chat{flex:0 0 auto;min-height:0;border-right:0}",
+    ".t3-comp-bubble.is-form-single .t3-comp-tray-toggle,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-tray-toggle{display:inline-flex}",
+    ".t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-pane-tray{order:-1;flex:0 1 auto;max-height:42%;border-bottom:1px solid var(--t3-comp-border)}",
+    ".t3-comp-bubble.is-right-dock.is-stacked .t3-comp-nav{gap:2px;overflow-x:auto;scrollbar-width:none}"
+  );
+  excludes(css, "flex:1 1 44%", "min-height:210px", "flex:1 1 56%");
+  const toggleRule = css.match(/\.t3-comp-tray-toggle\{([^}]*)\}/)?.[1] ?? "";
+  includes(toggleRule, "display:none");
+});

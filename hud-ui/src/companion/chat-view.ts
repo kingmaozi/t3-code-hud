@@ -152,10 +152,17 @@ export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers)
   }).join("");
   const liveLabel = vm.remoteMode === true ? tr("只读旁听", "Read-only") : tr("旁听中", "Listening");
   const setOn = page === "settings";
+  const curForm = vm.layoutForm ?? "single";
+  const formSeg = `<div class="t3-comp-form-seg" role="group" aria-label="${esc(tr("展示形式", "Layout form"))}">` +
+    ([["suggest", "框", "Box", "轻量建议框", "Compact advice box"], ["single", "单", "1C", "单栏工作台（默认）", "Single-column workbench"], ["dual", "双", "2C", "双栏工作台", "Dual-column workbench"]] as const).map(([k, zh, en, tzh, ten]) =>
+      `<button type="button" class="t3-comp-form-btn${curForm === k ? " on" : ""}" data-bubble-action="layout-form" data-form="${k}" aria-pressed="${esc(String(curForm === k))}" title="${esc(tr(tzh, ten))}">${esc(tr(zh, en))}</button>`).join("") +
+    `</div>`;
   return `<header class="t3-comp-topbar">` +
+    `<span class="t3-comp-suggest-title">${esc(tr("建议框", "Advice"))}</span>` +
     `<nav class="t3-comp-nav" role="tablist" aria-label="${esc(tr("工作台页面", "Studio pages"))}">${navHtml}</nav>` +
     `<div class="t3-comp-top-right">` +
     `<span class="t3-comp-live-chip"><span class="t3-comp-live-dot" aria-hidden="true"></span>${esc(liveLabel)}</span>` +
+    formSeg +
     `<button type="button" class="t3-comp-icon-btn${setOn ? " on" : ""}" data-bubble-action="nav-page" data-page="settings" title="${esc(tr("设置（底座与模型）", "Settings (provider & model)"))}" aria-label="${esc(tr("设置", "Settings"))}" aria-pressed="${esc(String(setOn))}">⚙</button>` +
     `<button type="button" class="t3-comp-icon-btn" data-bubble-action="close" title="${esc(tr("收起", "Close"))}" aria-label="${esc(tr("收起", "Close"))}">×</button>` +
     `</div></header>`;

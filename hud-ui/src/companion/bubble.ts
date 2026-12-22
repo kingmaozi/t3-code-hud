@@ -5,7 +5,7 @@ import type { CompanionFinal, CompanionRoute } from "./types";
 import { draftLabel } from "./chat-view";
 import { plainDraftText } from "./chat-history";
 import { syncBubblePlacementClasses } from "./mascot-anchor";
-import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, renderBubbleTopMarkup, renderBubbleTrayMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel } from "./bubble-render";
+import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, renderBubbleTopMarkup, renderBubbleTrayMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel, type CompanionLayoutForm } from "./bubble-render";
 
 export type { BubbleEscHelpers, BubbleMenuModel, BubbleTone, BubbleViewModel };
 export { renderBubbleMarkup, renderBubbleMenuMarkup };
@@ -141,6 +141,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   let visible = false;
   let disposed = false;
   let lastDocked = false;
+  let lastLayoutForm: CompanionLayoutForm | null | undefined = undefined;
   let shell: BubbleShell | null = null;
   let dragCleanup: (() => void) | null = null;
   let outsideCleanup: (() => void) | null = null;
@@ -349,7 +350,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   } catch { outsideCleanup = null; }
 
   function hide(): void {
-    endDrag(); visible = false; lastDocked = false; shell = null;
+    endDrag(); visible = false; lastDocked = false; lastLayoutForm = undefined; shell = null;
     lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = ""; lastTurnsCount = 0;
     host.innerHTML = "";
   }
@@ -379,7 +380,6 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     s.root.classList?.toggle?.("is-wide", true);
     s.root.classList?.toggle?.("is-compact", false);
     s.root.classList?.toggle?.("is-board-open", !isChat);
-    syncBubblePlacementClasses(s.root, host.parentElement);
     s.root.setAttribute("aria-label", vm.title);
     setHidden(s.splitBody, false);
     setHidden(s.paneChat, false);
@@ -394,6 +394,9 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     const helpers = { tr: opts.tr, esc: opts.esc };
     const nextTopbarHtml = renderBubbleTopMarkup(vm, helpers);
     if (nextTopbarHtml !== lastTopbarHtml) { s.topbarSlot.innerHTML = nextTopbarHtml; lastTopbarHtml = nextTopbarHtml; }
+    if (vm.layoutForm !== undefined && lastLayoutForm !== undefined && vm.layoutForm !== lastLayoutForm && s.root.style) s.root.style.width = "";
+    if (vm.layoutForm !== undefined) lastLayoutForm = vm.layoutForm;
+    syncBubblePlacementClasses(s.root, host.parentElement, vm.layoutForm === undefined ? undefined : vm.layoutForm);
     const nextTurnsCount = vm.turns?.length ?? 0;
     const nextDynamicHtml = renderBubbleDynamicMarkup(vm, helpers);
     if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
@@ -415,7 +418,10 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
           if (next && start != null) { if (typeof next.setSelectionRange === "function") next.setSelectionRange(start, end ?? start); else { next.selectionStart = start; next.selectionEnd = end ?? start; } }
         }
       }
+      const isCalm = nextTrayHtml.includes('class="t3-comp-tray-calm"') && !nextTrayHtml.includes('class="t3-comp-tray-card ');
+      s.root.classList?.toggle?.("is-tray-calm", (vm.trayCalm ?? isCalm) && vm.trayExpanded !== true);
     } else {
+      s.root.classList?.toggle?.("is-tray-calm", false);
       const nextPageHtml = vm.studioPageHtml ?? "";
       if (nextPageHtml !== lastPageHtml) {
         const active = host.ownerDocument.activeElement as HTMLInputElement | null;
@@ -469,7 +475,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.removeEventListener("change", onChange);
       host.removeEventListener("keydown", onKeydown);
       shell = null; lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
-      lastDocked = false; lastTurnsCount = 0;
+      lastDocked = false; lastLayoutForm = undefined; lastTurnsCount = 0;
       host.innerHTML = "";
       visible = false;
     },

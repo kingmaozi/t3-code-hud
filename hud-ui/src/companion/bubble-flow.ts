@@ -12,15 +12,14 @@ import type { CompanionClient, LoadedScope } from "./companion-client";
 import type { GhostSuggestController } from "./ghost-suggest";
 import type { MascotMicroPill } from "./mascot-anchor";
 import type { AutopilotController } from "./autopilot";
-import { renderStudioPageHtml, type StudioPage } from "./bubble-render";
+import { readSavedLayoutForm, renderStudioPageHtml, writeSavedLayoutForm, type CompanionLayoutForm, type StudioPage } from "./bubble-render";
 import { buildBackendSwitchPatch, type CompanionSettingsViewState } from "./settings-tab";
 import { scopeSignatureOf } from "./protocol-v3";
 import { clearStewardRuleInput, bubblePresentation, createPendingManualStore, offTargetReplyMeta, narrowDiscussionCard, discussionForSnapshot, renderDiscussionCardHtml, turnsWithPendingUser, type DiscussionCard, type PendingManualOp, advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
 import { appendFinalChatTurns, followupPromptFromTarget, historyFillTextFromTarget, optionPromptFromTarget, plainDraftText, renderChatHistoryHtml, renderHistoryDraftTrayHtml } from "./chat-history";
 import { armoryCommandForIntent, armoryFilterForDraft, botSkillPrompt, isBotSkillDisabled, parseArmoryCommand, renderArmoryMenu, renderArmoryNudge, skillIntentFromTarget } from "./armory-menu";
 
-export { deriveMicroPill, fillBlockLabel, plainErrorText } from "./chat-view";
-export type { MicroPillSnapshot } from "./chat-view";
+export { deriveMicroPill, fillBlockLabel, plainErrorText } from "./chat-view"; export type { MicroPillSnapshot } from "./chat-view";
 
 export interface BubbleFlowDeps {
   readonly tr: (zh: string, en: string) => string; readonly esc: BubbleEscHelpers["esc"]; readonly client: CompanionClient;
@@ -51,7 +50,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   let discussion: { card: DiscussionCard; selected: string; customText?: string; seq?: number; generation: number; activeRiskAlert?: CompanionRiskAlert } | null = null;
   let renderedScopeSig: string | null = null, vm: BubbleViewModel | null = null, askDraft = "", lastGrillText = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
-  let activePage: StudioPage = "chat", quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, adviceView = false, manualBusy = false, docked = false, compactLayout = false, armoryOpen = false, hasOpenedBubble = false;
+  let activePage: StudioPage = "chat", layoutForm: CompanionLayoutForm | null = readSavedLayoutForm(), trayExpanded = false, quickSettingsOpen = false, memoryBookOpen = false, adviceVisible = false, adviceFresh = false, adviceView = false, manualBusy = false, docked = false, compactLayout = false, armoryOpen = false, hasOpenedBubble = false;
   let opSeq = 0, autoSeq = 0, activeAutoId = 0, historyRenderSeq = 0, evidenceViewSeq = 0, lastHistoryTurnsRef = state.chatTurns;
   const pendingStore = createPendingManualStore(() => client.scopeNow()), invalidateHistory = (): void => { lastHistoryTurnsRef = state.chatTurns; historyRenderSeq += 1; }, barrier = createCancelBarrier(client);
   const cancelPending = (p: PendingManualOp | null, allowBarrier: boolean): void => { const same = pendingStore.cancel(p, (s) => client.cancelScope(s), !allowBarrier); if (allowBarrier && (same || autoBusyOp !== null)) barrier.start(); };
@@ -91,7 +90,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       historyDraftsHtml: isChat ? (renderHistoryDraftTrayHtml(histTurns, { gen: historyRenderSeq, tr, esc: deps.esc }) || undefined) : undefined,
       grillHtml: isChat ? (grillController.render(state.threadState?.grill ?? state.sessionMeta?.grill ?? null, isAnyBusy()) || undefined) : undefined,
       strategyCandidateHtml: grillController.candidateHtml() || undefined,
-      askDraft, loadingText: pending?.loadingText ?? loadingText, busy: isAnyBusy(), errorText, quickSettingsOpen, compactLayout,
+      askDraft, loadingText: pending?.loadingText ?? loadingText, busy: isAnyBusy(), errorText, quickSettingsOpen, compactLayout, layoutForm, trayExpanded,
       advice: adviceVisible ? state.lastAdvice : null, adviceView, adviceCount: Number(Boolean(discussion)) + Number(Boolean(adviceVisible && state.lastAdvice)) + Number(hasDraft), memoryBookOpen, docked,
       memoryBookHtml: memHtml, strategyMode: strategyModeNow(), armoryHtml: armoryOpen ? renderArmoryMenu({ open: true, query: armoryFilterForDraft(askDraft).query, botSkills: state.settings?.botSkills, tr, esc: deps.esc }) : "", armoryNudgeHtml: renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }),
     };
@@ -260,7 +259,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   const runRewriteBubble = async (text: string): Promise<void> => {
     if (isConfigBusy() || isManualBusy()) return;
     if (!text.trim()) { deps.toast(tr("先写一句大白话，我再帮你说清楚。", "Write a plain sentence first.")); return; }
-    const atEpoch = client.epoch(), myOp = ++opSeq, alive = makeAlive(atEpoch, myOp); enterChat(); manualBusy = true; state.busyOp = "rewrite"; loadingText = tr("正在帮你说清楚…", "Rewriting clearly…"); errorText = null;
+    const atEpoch = client.epoch(), myOp = ++opSeq, alive = makeAlive(atEpoch, myOp); enterChat(); if (layoutForm === "suggest") { layoutForm = "single"; writeSavedLayoutForm("single"); } manualBusy = true; state.busyOp = "rewrite"; loadingText = tr("正在帮你说清楚…", "Rewriting clearly…"); errorText = null;
     const pending = pendingStore.start(myOp, text, loadingText ?? ""), pAlive = (): boolean => pending ? (!deps.isDisposed() && pendingStore.isAlive(pending)) : alive();
     if (deps.bubble()?.isVisible()) showCurrent(); deps.syncMascot(); syncMicroPill();
     try {
@@ -336,6 +335,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const intent = privateAsk ? undefined : parseArmoryCommand(trimmed)?.intent ?? (trimmed.startsWith("/btw") ? "btw" : undefined);
     if (intent?.startsWith("bot:") && isBotSkillDisabled(state.settings?.botSkills, intent)) { deps.toast(tr("该技能已关闭，可在设置中开启。", "This skill is off. Enable it in settings.")); return; }
     if (intent === "grill") lastGrillText = trimmed;
+    if (layoutForm === "suggest") { layoutForm = "single"; writeSavedLayoutForm("single"); }
     armoryOpen = false; if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); }
     const useAsk = privateAsk || intent !== undefined || state.threadState?.grill?.step === "reframe" || state.threadState?.grill?.step === "question";
     void runAnalyzeUnified(useAsk ? "ask" : "director", { automatic: false, text: trimmed, source: privateAsk ? "discussion" : "bubble", ...(intent ? { intent } : {}), ...(intent === "scout" ? { scoutGithub: true } : {}) });
@@ -351,8 +351,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     reset(opts?: Partial<ScopeResetOpts>): void {
       const keepOpen = opts?.keepOpen === true, preserveChat = opts?.preserveChat === true, preservePage = opts?.preservePage === true, preserveWiki = opts?.preserveWiki === true;
       if (!preserveChat) pendingStore.clearLast();
-      const p = pendingStore.active();
-      discussion = null; renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
+      const p = pendingStore.active(); discussion = null; renderedScopeSig = null; deps.autopilot?.reset(); deps.ghost?.reset();
       opSeq += 1; invalidateHistory(); evidenceViewSeq += 1; manualBusy = Boolean(p); autoBusyOp = null; activeAutoId = 0; barrier.clear();
       loadingText = p?.loadingText ?? null; errorText = null; adviceVisible = false; adviceFresh = false; adviceView = false; armoryOpen = false;
       if (preserveChat) { vm = vm ? { ...vm, body: "", bodyInTurns: true, draftPrompt: null, refs: [], primaryLabel: "", statusText: null, evidenceText: null, showDraftPreview: false } : baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); }
@@ -369,10 +368,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     setEvidenceText(text: string | null): void { if (!vm) return; vm = { ...vm, evidenceText: text }; if (deps.bubble()?.isVisible()) showCurrent(); }, evidenceViewToken(): number { return evidenceViewSeq; },
     fillDraft, runAnalyzeUnified, runRewriteBubble, runAdvisor, runBriefHandoff,
     handleAction(action: string, target: HTMLElement): void {
-      if (["mode-assist", "mode-autopilot", "toggle-autopilot"].includes(action) && !liveView()) {
-        if (action !== "mode-assist" && !isLocal()) startAutopilot();
-        return;
-      }
+      if (["mode-assist", "mode-autopilot", "toggle-autopilot"].includes(action) && !liveView()) { if (action !== "mode-assist" && !isLocal()) startAutopilot(); return; }
       if (["studio-arch-select", "studio-rule-filter", "studio-boundary-raw", "studio-changes-tab", "studio-raw-memory-toggle"].includes(action)) { wiki.handle(action, target); return; }
       if (action !== "studio-rule-input" && (action.startsWith("wiki-") || action.startsWith("studio-boundary-"))) {
         if ((activePage !== "chat" || memoryBookOpen || action.startsWith("wiki-panorama")) && liveView()) wiki.handle(action, target); return;
@@ -387,6 +383,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
           if (!pg || !["chat", "arch", "reqs", "rules", "changes", "memory", "settings"].includes(pg)) break;
           const wasChat = activePage === "chat";
           activePage = pg; memoryBookOpen = pg === "memory"; adviceView = false; armoryOpen = false;
+          if (pg !== "chat" && layoutForm === "suggest") { layoutForm = "single"; writeSavedLayoutForm("single"); }
           evidenceViewSeq += 1; state.evidencePreview = null;
           if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null };
           if (pg === "chat" && wasChat) clearDiscussion();
@@ -468,10 +465,10 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "bubble-cancel": cancelPending(pendingStore.active(), true); opSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; loadingText = null; state.busyOp = null; deps.syncMascot(); repaint(); break;
         case "bubble-handoff": void runBriefHandoff(); break;
         case "toggle-dock": docked = !docked; repaint(); break;
-        case "layout-wide": compactLayout = false; repaint(); break;
-        case "layout-compact": compactLayout = true; repaint(); break;
+        case "layout-wide": compactLayout = false; repaint(); break; case "layout-compact": compactLayout = true; repaint(); break; case "tray-toggle": trayExpanded = !trayExpanded; repaint(); break;
+        case "layout-form": { const f = target.getAttribute("data-form"); if (f === "suggest" || f === "single" || f === "dual") { layoutForm = f; writeSavedLayoutForm(f); if (f === "suggest" && activePage !== "chat") { activePage = "chat"; memoryBookOpen = false; } repaint(); } break; }
         case "starter-progress": case "starter-check": case "starter-next": case "starter-scout": { const t = starterAskText(action, tr); if (t) runAsk(t, false); break; }
-        case "open-settings": activePage = "settings"; memoryBookOpen = false; if (!state.settings) void client.loadSettings(); if (!state.models.length) void client.loadModelsAndStatus(); repaint(); break;
+        case "open-settings": activePage = "settings"; memoryBookOpen = false; if (layoutForm === "suggest") { layoutForm = "single"; writeSavedLayoutForm("single"); } if (!state.settings) void client.loadSettings(); if (!state.models.length) void client.loadModelsAndStatus(); repaint(); break;
         case "open-drawer-settings": deps.openSettings(); break;
         case "open-drawer": deps.openDrawer(); break;
         default: break;

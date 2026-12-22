@@ -11,6 +11,21 @@ import type { CompanionBoundaryRecord, CompanionProjectScan, CompanionProjectSca
 
 export type StudioPage = "chat" | "arch" | "reqs" | "rules" | "changes" | "memory" | "settings";
 export type BubbleTone = "ok" | "warn" | "info" | "ask" | "checking" | "advisor" | "rewrite";
+export type CompanionLayoutForm = "suggest" | "single" | "dual";
+
+export const LAYOUT_FORM_KEY = "t3-comp-layout-form-v1";
+function layoutStorage(): Storage | null {
+  try { return globalThis.window?.localStorage ?? globalThis.localStorage ?? null; } catch { return null; }
+}
+export function readSavedLayoutForm(): CompanionLayoutForm | null {
+  try {
+    const v = layoutStorage()?.getItem(LAYOUT_FORM_KEY);
+    return v === "suggest" || v === "single" || v === "dual" ? v : null;
+  } catch { return null; }
+}
+export function writeSavedLayoutForm(form: CompanionLayoutForm): void {
+  try { layoutStorage()?.setItem(LAYOUT_FORM_KEY, form); } catch {}
+}
 
 export interface StudioViewData {
   readonly wiki: StudioWikiSnapshot;
@@ -92,6 +107,9 @@ export interface BubbleViewModel {
   readonly historyDraftsHtml?: string;
   readonly activePage?: StudioPage;
   readonly studioPageHtml?: string;
+  readonly layoutForm?: CompanionLayoutForm | null;
+  readonly trayExpanded?: boolean;
+  readonly trayCalm?: boolean;
 }
 
 export interface BubbleMenuModel {
@@ -224,8 +242,15 @@ export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHe
   const calmCard = !hasPending
     ? `<div class="t3-comp-tray-calm"><strong>${esc(tr("主会话运转平稳", "Main session running smoothly"))}</strong>${esc(tr("暂无待拍板项或行动草稿。左侧随时探讨，需要发给主 AI 的草稿会自动归集到这里。", "No pending decisions or drafts yet. Chat freely on the left."))}</div>`
     : "";
-  return `<div class="t3-comp-subhead"><span class="t3-comp-eyebrow">${esc(tr("建议与草稿", "Advice & drafts"))}</span>${badge}</div>` +
-    `<div class="t3-comp-tray-body">${amberCard}${blueCard}${calmCard}</div>`;
+  const expandBtn = `<button type="button" class="t3-comp-mbtn soft t3-comp-suggest-expand" data-bubble-action="layout-form" data-form="single">${esc(tr("展开工作台", "Open workbench"))}</button>`;
+  const calmInline = !hasPending
+    ? `<span class="t3-comp-tray-calm-inline">${esc(tr("主会话运转平稳", "Main session running smoothly"))}</span>`
+    : "";
+  const toggleBtn = !hasPending
+    ? `<button type="button" class="t3-comp-tray-toggle" data-bubble-action="tray-toggle" aria-expanded="${esc(String(vm.trayExpanded === true))}">${esc(vm.trayExpanded ? tr("收起 ▴", "Hide ▴") : tr("展开 ▾", "Expand ▾"))}</button>`
+    : "";
+  return `<div class="t3-comp-subhead"><span class="t3-comp-eyebrow">${esc(tr("建议与草稿", "Advice & drafts"))}</span>${calmInline}${badge}${toggleBtn}</div>` +
+    `<div class="t3-comp-tray-body">${amberCard}${blueCard}${calmCard}${expandBtn}</div>`;
 }
 
 export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
@@ -236,7 +261,9 @@ export function renderBubbleMarkup(vm: BubbleViewModel, helpers: BubbleEscHelper
   const { tr, esc } = helpers;
   const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
   const isChat = page === "chat";
-  const cls = `t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"} is-wide${isChat ? "" : " is-board-open"}`;
+  const formCls = vm.layoutForm ? ` is-form-${vm.layoutForm}` : "";
+  const calmCls = isChat && vm.trayCalm === true && vm.trayExpanded !== true ? " is-tray-calm" : "";
+  const cls = `t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"} is-wide${isChat ? "" : " is-board-open"}${formCls}${calmCls}`;
   return `<div class="${cls}" role="dialog" aria-label="${esc(vm.title)}">` +
     `<div class="t3-comp-topbar-slot">${renderBubbleTopMarkup(vm, helpers)}</div>` +
     `<div class="t3-comp-split-body">` +

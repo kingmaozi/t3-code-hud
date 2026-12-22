@@ -2,6 +2,7 @@
 // Muse 3D plush PNGs and Claude 2.5D clay webp are bundled as data URLs.
 
 import type { CompanionSkin, CompanionVerdict } from "./types";
+import type { CompanionLayoutForm } from "./bubble-render";
 import { createMascotHybrid, type MascotHybridController } from "./muse-hybrid";
 import claude25dBodyUrl from "../../../plugins/t3-hub-companion/assets/claude-25d-body.webp";
 import museAskUrl from "../../../plugins/t3-hub-companion/assets/muse-ask.png";
@@ -64,53 +65,47 @@ function isCheckingState(state: MascotVisualState): boolean {
   return state === "checking" || state === "running" || state === "verifying";
 }
 
-/** 2.5D matte-clay Claude: #d97757/#e6896b/#b85a3d tokens, transparent webp body, 4 foot shadows, crisp vector face. */
+/** HD 2.5D matte-clay Claude: 4-layer 3D stage, 7 zero-seam clipPath joints, #d97757/#e6896b/#b85a3d tokens. */
 export function renderClaudePixelSvg(state: MascotVisualState, lively = true): string {
-  const checking = isCheckingState(state);
-  const complete = state === "complete";
-  const eyeShift = checking ? 2 : 0;
-  const badge = stateBadge(state);
-  const badgeFill = state === "waiting_user" ? "#7c3aed" : "#b45309";
-  const badgeText = badge
-    ? `<g class="t3-comp-mascot-badge-svg"><rect x="61.5" y="0.5" width="15.5" height="15.5" rx="4.8" fill="${badgeFill}" filter="url(#t3c-shadow)"/><text x="69.25" y="11.8" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,sans-serif">${badge}</text></g>`
-    : "";
-  const glasses = complete
-    ? `<g fill="rgba(255,255,255,0.2)" stroke="#18181b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="21" y="13" width="12.3" height="15.2" rx="3.2"/><rect x="46.4" y="13" width="12.3" height="15.2" rx="3.2"/><path d="M33.3 20h13.1M12.6 19.6h8.4M58.7 19.6h8.4" fill="none"/></g>`
-    : "";
-  const thinkDot = checking
-    ? `<g class="t3-comp-think-dot"><circle cx="70.5" cy="7.5" r="5.2" fill="rgba(96,165,250,0.28)"/><circle cx="70.5" cy="7.5" r="3.1" fill="#60a5fa"/><circle cx="69.6" cy="6.6" r="1" fill="#eff6ff" opacity="0.9"/></g>`
-    : "";
-  const livelyClass = lively ? " t3-comp-lively-svg" : "";
-  return `<svg class="t3-comp-claude-svg${livelyClass}" viewBox="0 0 80 58" aria-hidden="true" focusable="false">` +
-    `<defs><filter id="t3c-shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="1.4" stdDeviation="1.4" flood-color="#b85a3d" flood-opacity="0.28"/></filter>` +
-    `<filter id="t3c-eye-shadow" x="-30%" y="-20%" width="160%" height="160%"><feDropShadow dx="0" dy="0.8" stdDeviation="0.5" flood-color="#5c2411" flood-opacity="0.42"/></filter>` +
-    `<linearGradient id="t3c-eye" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2b2b30"/><stop offset="100%" stop-color="#141418"/></linearGradient>` +
-    `<linearGradient id="t3c-clay" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#e6896b"/><stop offset="55%" stop-color="#d97757"/><stop offset="100%" stop-color="#b85a3d"/></linearGradient>` +
-    `<radialGradient id="t3c-perch" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#18181b" stop-opacity="0.24"/><stop offset="70%" stop-color="#b85a3d" stop-opacity="0.09"/><stop offset="100%" stop-color="#b85a3d" stop-opacity="0"/></radialGradient></defs>` +
-    `<ellipse cx="39.9" cy="51.2" rx="26.5" ry="3.6" fill="url(#t3c-perch)"/>` +
-    `<g fill="rgba(184,90,61,0.2)"><ellipse class="t3-comp-claude-foot" cx="20" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="28.4" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="51.3" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="59.7" cy="49.5" rx="3.4" ry="1.3"/></g>` +
-    `<g class="t3-comp-claude-body" filter="url(#t3c-shadow)"><image href="${claude25dBodyUrl}" x="3" y="4" width="74" height="47.5" preserveAspectRatio="xMidYMid meet"/>` +
-    `<g class="t3-comp-claude-arm-r"><circle cx="72.2" cy="21" r="3.6" fill="url(#t3c-clay)" opacity="0.01"/></g>` +
-    `<g class="t3-comp-claude-eyes"><g class="t3-comp-claude-blink" filter="url(#t3c-eye-shadow)">` +
-    `<rect x="${24.4 + eyeShift}" y="14.6" width="5.5" height="12.1" rx="1.2" fill="url(#t3c-eye)" stroke="rgba(255,255,255,0.14)" stroke-width="0.45"/>` +
-    `<rect x="${49.8 + eyeShift}" y="14.6" width="5.5" height="12.1" rx="1.2" fill="url(#t3c-eye)" stroke="rgba(255,255,255,0.14)" stroke-width="0.45"/>` +
-    `</g></g>${glasses}</g>${thinkDot}${badgeText}</svg>`;
+  const checking = isCheckingState(state), complete = state === "complete", eyeShift = checking ? 2 : 0;
+  const badge = stateBadge(state), badgeFill = state === "waiting_user" ? "#7c3aed" : "#b45309";
+  const badgeText = badge ? `<g class="t3-comp-mascot-badge-svg"><rect x="61.5" y="0.5" width="15.5" height="15.5" rx="4.8" fill="${badgeFill}" filter="url(#t3c-shadow)"/><text x="69.25" y="11.8" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,sans-serif">${badge}</text></g>` : "";
+  const glasses = complete ? `<g fill="rgba(255,255,255,0.2)" stroke="#18181b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="21" y="13" width="12.3" height="15.2" rx="3.2"/><rect x="46.4" y="13" width="12.3" height="15.2" rx="3.2"/><path d="M33.3 20h13.1M12.6 19.6h8.4M58.7 19.6h8.4" fill="none"/></g><g clip-path="url(#t3c-cp-gl)"><rect class="t3-comp-claude-sheen" x="14" y="10" width="6" height="22" transform="skewX(-22)" fill="rgba(255,255,255,0.42)"/></g>` : "";
+  const thinkDot = checking ? `<g class="t3-comp-think-dot"><circle class="t3-comp-think-pulse" cx="70.5" cy="7.5" r="5.2" fill="none" stroke="rgba(96,165,250,0.65)" stroke-width="1.3"/><circle cx="70.5" cy="7.5" r="5.2" fill="rgba(96,165,250,0.28)"/><circle cx="70.5" cy="7.5" r="3.1" fill="#60a5fa"/><circle cx="69.6" cy="6.6" r="1" fill="#eff6ff" opacity="0.9"/></g>` : "";
+  const img = `<image href="${claude25dBodyUrl}" x="3" y="4" width="74" height="47.5" preserveAspectRatio="xMidYMid meet"/>`;
+  const cp = `<clipPath id="t3c-cp-l1"><rect x="16.4" y="35.2" width="7.8" height="16.5"/></clipPath><clipPath id="t3c-cp-l2"><rect x="24.8" y="35.2" width="7.8" height="16.5"/></clipPath><clipPath id="t3c-cp-l3"><rect x="47.5" y="35.2" width="7.8" height="16.5"/></clipPath><clipPath id="t3c-cp-l4"><rect x="56" y="35.2" width="7.8" height="16.5"/></clipPath><clipPath id="t3c-cp-al"><rect x="2" y="13.5" width="13.2" height="11.8"/></clipPath><clipPath id="t3c-cp-ar"><rect x="64.8" y="13.5" width="13.2" height="11.8"/></clipPath><clipPath id="t3c-cp-torso"><rect x="12.5" y="4" width="54.9" height="33.9" rx="3.2"/></clipPath>${complete ? '<clipPath id="t3c-cp-gl"><rect x="21" y="13" width="12.3" height="15.2" rx="3.2"/><rect x="46.4" y="13" width="12.3" height="15.2" rx="3.2"/></clipPath>' : ""}`;
+  const shadow = `<svg class="t3-comp-claude-shadow" viewBox="0 0 80 58" aria-hidden="true" focusable="false"><defs><radialGradient id="t3c-perch" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#18181b" stop-opacity="0.24"/><stop offset="70%" stop-color="#b85a3d" stop-opacity="0.09"/><stop offset="100%" stop-color="#b85a3d" stop-opacity="0"/></radialGradient></defs><ellipse class="t3-comp-claude-perch" cx="39.9" cy="51.2" rx="26.5" ry="3.6" fill="url(#t3c-perch)"/><g fill="rgba(184,90,61,0.2)"><ellipse class="t3-comp-claude-foot" cx="20.1" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="28.6" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="51.3" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="59.7" cy="49.5" rx="3.4" ry="1.3"/></g></svg>`;
+  const body = `<g class="t3-comp-claude-body" filter="url(#t3c-shadow)">` +
+    `<g class="t3-comp-claude-leg-a" style="transform-origin:20.1px 37.5px"><g clip-path="url(#t3c-cp-l1)">${img}</g></g><g class="t3-comp-claude-leg-b" style="transform-origin:28.6px 37.5px"><g clip-path="url(#t3c-cp-l2)">${img}</g></g>` +
+    `<g class="t3-comp-claude-leg-a" style="transform-origin:51.3px 37.5px"><g clip-path="url(#t3c-cp-l3)">${img}</g></g><g class="t3-comp-claude-leg-b" style="transform-origin:59.7px 37.5px"><g clip-path="url(#t3c-cp-l4)">${img}</g></g>` +
+    `<g class="t3-comp-claude-arm-l" style="transform-origin:13.8px 19.4px"><g clip-path="url(#t3c-cp-al)">${img}</g></g><g class="t3-comp-claude-arm-r" style="transform-origin:66.2px 19.4px"><g clip-path="url(#t3c-cp-ar)">${img}</g><circle cx="72.2" cy="21" r="3.6" fill="url(#t3c-clay)" opacity="0.01"/></g>` +
+    `<g class="t3-comp-claude-torso" clip-path="url(#t3c-cp-torso)">${img}</g>` +
+    `<g class="t3-comp-claude-eyes"><g class="t3-comp-claude-blink" filter="url(#t3c-eye-shadow)"><rect x="${24.4 + eyeShift}" y="14.6" width="5.5" height="12.1" rx="1.2" fill="url(#t3c-eye)" stroke="rgba(255,255,255,0.14)" stroke-width="0.45"/><rect x="${49.8 + eyeShift}" y="14.6" width="5.5" height="12.1" rx="1.2" fill="url(#t3c-eye)" stroke="rgba(255,255,255,0.14)" stroke-width="0.45"/></g></g>` +
+    `<g class="t3-comp-claude-happy-eyes" fill="none" stroke="#18181b" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M23.6 22.2Q27.15 16.4 30.7 22.2"/><path d="M49 22.2Q52.55 16.4 56.1 22.2"/></g>${glasses}</g>`;
+  const defs = `<defs><filter id="t3c-shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="1.4" stdDeviation="1.4" flood-color="#b85a3d" flood-opacity="0.28"/></filter><filter id="t3c-eye-shadow" x="-30%" y="-20%" width="160%" height="160%"><feDropShadow dx="0" dy="0.8" stdDeviation="0.5" flood-color="#5c2411" flood-opacity="0.42"/></filter><linearGradient id="t3c-eye" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2b2b30"/><stop offset="100%" stop-color="#141418"/></linearGradient><linearGradient id="t3c-clay" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#e6896b"/><stop offset="55%" stop-color="#d97757"/><stop offset="100%" stop-color="#b85a3d"/></linearGradient>${cp}</defs>`;
+  return `<div class="t3-comp-claude-stage">${shadow}<div class="t3-comp-claude-actor"><svg class="t3-comp-claude-svg${lively ? " t3-comp-lively-svg" : ""}" viewBox="0 0 80 58" aria-hidden="true" focusable="false">${defs}${body}${thinkDot}${badgeText}</svg></div></div>`;
 }
 
-/** Sync right-dock / above-mascot / stacked classes onto the mounted bubble element. */
-export function syncBubblePlacementClasses(el: Element | null | undefined, host: HTMLElement | null | undefined): void {
+/** Sync right-dock / above-mascot / stacked / form classes onto the mounted bubble element. */
+export function syncBubblePlacementClasses(el: Element | null | undefined, host: HTMLElement | null | undefined, explicitForm?: CompanionLayoutForm | null): void {
   if (!el || !host) return;
-  const placement = host.dataset?.["bubblePlacement"] ?? "";
-  const isRight = placement === "right";
-  const isAbove = placement === "above";
+  const placement = host.dataset?.["bubblePlacement"] ?? "", isRight = placement === "right", isAbove = placement === "above";
+  if (explicitForm !== undefined && host.dataset) { if (explicitForm) host.dataset["layoutForm"] = explicitForm; else delete host.dataset["layoutForm"]; }
+  const rawForm = explicitForm !== undefined ? explicitForm : (host.dataset?.["layoutForm"] ?? null);
+  const form: CompanionLayoutForm | null = rawForm === "suggest" || rawForm === "single" || rawForm === "dual" ? rawForm : null;
   el.classList?.toggle?.("is-right-dock", isRight);
   el.classList?.toggle?.("is-above-mascot", isAbove);
-  if (!isRight) { el.classList?.toggle?.("is-stacked", false); return; }
   const h = el as HTMLElement;
-  const rawW = (h.style?.width || "").trim() || (host.style?.getPropertyValue?.("--t3-comp-right-w") ?? "").trim();
-  const parsed = Number.parseFloat(rawW);
-  const px = Number.isFinite(parsed) && parsed > 0 ? parsed : 516;
-  el.classList?.toggle?.("is-stacked", px < 700);
+  const parsed = Number.parseFloat(((h.style?.width || "").trim() || (host.style?.getPropertyValue?.("--t3-comp-right-w") ?? "").trim()));
+  const adaptiveStacked = isRight && (Number.isFinite(parsed) && parsed > 0 ? parsed : 516) < 700;
+  const adaptiveDual = !isRight || !adaptiveStacked;
+  const stacked = form === "single" ? isRight : form === "suggest" || form === "dual" ? false : adaptiveStacked;
+  el.classList?.toggle?.("is-stacked", stacked);
+  el.classList?.toggle?.("is-form-suggest", form === "suggest");
+  el.classList?.toggle?.("is-form-single", form === "single" || (form === null && isRight && adaptiveStacked));
+  el.classList?.toggle?.("is-form-dual", form === "dual" || (form === null && adaptiveDual));
+  const activeForm: CompanionLayoutForm = form ?? (adaptiveDual ? "dual" : "single");
+  try { for (const b of Array.from(el.querySelectorAll?.('[data-bubble-action="layout-form"]') ?? [])) { const on = b.getAttribute?.("data-form") === activeForm; b.classList?.toggle?.("on", on); b.setAttribute?.("aria-pressed", String(on)); } } catch {}
 }
 
 // ---- anchoring ------------------------------------------------------------
@@ -249,9 +244,9 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   let skin: MascotSkin = opts.initialSkin ?? "muse-3d";
   let state: MascotVisualState = opts.initialState ?? "idle";
   let lively = opts.livelyMotion !== false;
-  let disposed = false, sawShell = false;
-  let rafId = 0, pokeRafId = 0;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false, sawShell = false, claudeStreak = 0, claudeLastClick = 0;
+  let rafId = 0, pokeRafId = 0, timer: ReturnType<typeof setTimeout> | null = null;
+  let claudeStreakTimer: ReturnType<typeof setTimeout> | null = null, claudeDanceTimer: ReturnType<typeof setTimeout> | null = null, claudePokeTimer: ReturnType<typeof setTimeout> | null = null;
 
   const host = doc.createElement("div");
   host.className = "t3-comp-mascot-host";
@@ -294,8 +289,11 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   };
   const cancelClaudePoke = (): void => {
     if (pokeRafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pokeRafId);
-    pokeRafId = 0;
-    host.classList.remove("t3-comp-poke");
+    pokeRafId = 0; claudeStreak = 0; claudeLastClick = 0;
+    if (claudePokeTimer) { clearTimeout(claudePokeTimer); claudePokeTimer = null; }
+    if (claudeDanceTimer) { clearTimeout(claudeDanceTimer); claudeDanceTimer = null; }
+    if (claudeStreakTimer) { clearTimeout(claudeStreakTimer); claudeStreakTimer = null; }
+    host.classList.remove("t3-comp-poke", "t3-comp-claude-dance");
   };
   const renderVisual = (): void => {
     const warn = isWarningState(state);
@@ -334,11 +332,31 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   const onButtonClick = (): void => {
     if (skin === "muse-3d" && hybrid) {
       hybrid.notePoke();
-    } else {
-      cancelClaudePoke();
-      const restart = (): void => { pokeRafId = 0; if (!disposed && skin === "claude-pixel") host.classList.add("t3-comp-poke"); };
-      if (typeof requestAnimationFrame === "function") pokeRafId = requestAnimationFrame(restart);
-      else restart();
+    } else if (skin === "claude-pixel" && lively) {
+      if (pokeRafId && typeof cancelAnimationFrame === "function") cancelAnimationFrame(pokeRafId);
+      pokeRafId = 0;
+      if (claudePokeTimer) { clearTimeout(claudePokeTimer); claudePokeTimer = null; }
+      const now = Date.now();
+      claudeStreak = now - claudeLastClick <= 1800 ? claudeStreak + 1 : 1; claudeLastClick = now;
+      if (claudeStreakTimer) clearTimeout(claudeStreakTimer);
+      claudeStreakTimer = setTimeout(() => { claudeStreakTimer = null; claudeStreak = 0; }, 1800);
+      const dance = claudeStreak >= 3;
+      if (dance) {
+        claudeStreak = 0; if (claudeStreakTimer) { clearTimeout(claudeStreakTimer); claudeStreakTimer = null; }
+        if (claudeDanceTimer) { clearTimeout(claudeDanceTimer); claudeDanceTimer = null; }
+        host.classList.remove("t3-comp-poke", "t3-comp-claude-dance");
+      } else { host.classList.remove("t3-comp-poke"); }
+      const restart = (): void => {
+        pokeRafId = 0; if (disposed || skin !== "claude-pixel" || !lively) return;
+        if (dance) {
+          host.classList.add("t3-comp-claude-dance");
+          claudeDanceTimer = setTimeout(() => { claudeDanceTimer = null; host.classList.remove("t3-comp-claude-dance"); }, 2400);
+        } else {
+          host.classList.add("t3-comp-poke");
+          claudePokeTimer = setTimeout(() => { claudePokeTimer = null; host.classList.remove("t3-comp-poke"); }, 700);
+        }
+      };
+      if (typeof requestAnimationFrame === "function") pokeRafId = requestAnimationFrame(restart); else restart();
     }
     opts.onClick?.();
   };
@@ -437,6 +455,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     setLively(next: boolean): void {
       if (disposed) return;
       lively = next;
+      if (!next) cancelClaudePoke();
       hybrid?.setLively(next);
       renderVisual();
     },
