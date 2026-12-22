@@ -72,28 +72,28 @@ export function renderClaudePixelSvg(state: MascotVisualState, lively = true): s
   const badge = stateBadge(state);
   const badgeFill = state === "waiting_user" ? "#7c3aed" : "#b45309";
   const badgeText = badge
-    ? `<g class="t3-comp-mascot-badge-svg"><rect x="59" y="1" width="16" height="16" rx="5" fill="${badgeFill}" filter="url(#t3c-shadow)"/><text x="67" y="12.6" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,sans-serif">${badge}</text></g>`
+    ? `<g class="t3-comp-mascot-badge-svg"><rect x="61.5" y="0.5" width="15.5" height="15.5" rx="4.8" fill="${badgeFill}" filter="url(#t3c-shadow)"/><text x="69.25" y="11.8" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff" font-family="-apple-system,BlinkMacSystemFont,sans-serif">${badge}</text></g>`
     : "";
   const glasses = complete
-    ? `<g fill="rgba(255,255,255,0.22)" stroke="#18181b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="20.6" y="17.8" width="12.2" height="13.6" rx="4.2"/><rect x="39.1" y="17.8" width="12.2" height="13.6" rx="4.2"/><path d="M32.8 23.6h6.3M14 23.2h6.6M51.3 23.2h7.2" fill="none"/></g>`
+    ? `<g fill="rgba(255,255,255,0.2)" stroke="#18181b" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="21" y="13" width="12.3" height="15.2" rx="3.2"/><rect x="46.4" y="13" width="12.3" height="15.2" rx="3.2"/><path d="M33.3 20h13.1M12.6 19.6h8.4M58.7 19.6h8.4" fill="none"/></g>`
     : "";
   const thinkDot = checking
-    ? `<g class="t3-comp-think-dot"><circle cx="67" cy="9" r="5.2" fill="rgba(96,165,250,0.28)"/><circle cx="67" cy="9" r="3.1" fill="#60a5fa"/><circle cx="66" cy="8" r="1" fill="#eff6ff" opacity="0.9"/></g>`
+    ? `<g class="t3-comp-think-dot"><circle cx="70.5" cy="7.5" r="5.2" fill="rgba(96,165,250,0.28)"/><circle cx="70.5" cy="7.5" r="3.1" fill="#60a5fa"/><circle cx="69.6" cy="6.6" r="1" fill="#eff6ff" opacity="0.9"/></g>`
     : "";
   const livelyClass = lively ? " t3-comp-lively-svg" : "";
   return `<svg class="t3-comp-claude-svg${livelyClass}" viewBox="0 0 80 58" aria-hidden="true" focusable="false">` +
     `<defs><filter id="t3c-shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="1.4" stdDeviation="1.4" flood-color="#b85a3d" flood-opacity="0.28"/></filter>` +
-    `<linearGradient id="t3c-eye" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3d2217"/><stop offset="100%" stop-color="#18181b"/></linearGradient>` +
+    `<filter id="t3c-eye-shadow" x="-30%" y="-20%" width="160%" height="160%"><feDropShadow dx="0" dy="0.8" stdDeviation="0.5" flood-color="#5c2411" flood-opacity="0.42"/></filter>` +
+    `<linearGradient id="t3c-eye" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2b2b30"/><stop offset="100%" stop-color="#141418"/></linearGradient>` +
     `<linearGradient id="t3c-clay" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#e6896b"/><stop offset="55%" stop-color="#d97757"/><stop offset="100%" stop-color="#b85a3d"/></linearGradient>` +
     `<radialGradient id="t3c-perch" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#18181b" stop-opacity="0.24"/><stop offset="70%" stop-color="#b85a3d" stop-opacity="0.09"/><stop offset="100%" stop-color="#b85a3d" stop-opacity="0"/></radialGradient></defs>` +
-    `<ellipse cx="40" cy="51.2" rx="28" ry="4.4" fill="url(#t3c-perch)"/>` +
-    `<g fill="rgba(184,90,61,0.22)"><ellipse class="t3-comp-claude-foot" cx="20" cy="48.8" rx="4.4" ry="1.8"/><ellipse class="t3-comp-claude-foot" cx="30.1" cy="49" rx="4.4" ry="1.8"/><ellipse class="t3-comp-claude-foot" cx="49.6" cy="50" rx="4.6" ry="1.9"/><ellipse class="t3-comp-claude-foot" cx="59.7" cy="50.2" rx="4.6" ry="1.9"/></g>` +
+    `<ellipse cx="39.9" cy="51.2" rx="26.5" ry="3.6" fill="url(#t3c-perch)"/>` +
+    `<g fill="rgba(184,90,61,0.2)"><ellipse class="t3-comp-claude-foot" cx="20" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="28.4" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="51.3" cy="49.5" rx="3.4" ry="1.3"/><ellipse class="t3-comp-claude-foot" cx="59.7" cy="49.5" rx="3.4" ry="1.3"/></g>` +
     `<g class="t3-comp-claude-body" filter="url(#t3c-shadow)"><image href="${claude25dBodyUrl}" x="3" y="4" width="74" height="47.5" preserveAspectRatio="xMidYMid meet"/>` +
-    `<g class="t3-comp-claude-arm-r"><circle cx="71.8" cy="31" r="4.2" fill="url(#t3c-clay)" opacity="0.01"/></g>` +
-    `<ellipse cx="21.5" cy="31.5" rx="4.2" ry="2.2" fill="#fb7185" opacity="0.34"/><ellipse cx="50.5" cy="31.5" rx="4.2" ry="2.2" fill="#fb7185" opacity="0.34"/>` +
-    `<g class="t3-comp-claude-eyes"><g class="t3-comp-claude-blink">` +
-    `<rect x="${24 + eyeShift}" y="19.5" width="5.4" height="10.2" rx="2.7" fill="url(#t3c-eye)"/><circle cx="${25.7 + eyeShift}" cy="22.1" r="1.2" fill="#ffffff" opacity="0.92"/><circle cx="${27.8 + eyeShift}" cy="26.5" r="0.55" fill="#ffffff" opacity="0.55"/>` +
-    `<rect x="${42.5 + eyeShift}" y="19.5" width="5.4" height="10.2" rx="2.7" fill="url(#t3c-eye)"/><circle cx="${44.2 + eyeShift}" cy="22.1" r="1.2" fill="#ffffff" opacity="0.92"/><circle cx="${46.3 + eyeShift}" cy="26.5" r="0.55" fill="#ffffff" opacity="0.55"/>` +
+    `<g class="t3-comp-claude-arm-r"><circle cx="72.2" cy="21" r="3.6" fill="url(#t3c-clay)" opacity="0.01"/></g>` +
+    `<g class="t3-comp-claude-eyes"><g class="t3-comp-claude-blink" filter="url(#t3c-eye-shadow)">` +
+    `<rect x="${24.4 + eyeShift}" y="14.6" width="5.5" height="12.1" rx="1.2" fill="url(#t3c-eye)" stroke="rgba(255,255,255,0.14)" stroke-width="0.45"/>` +
+    `<rect x="${49.8 + eyeShift}" y="14.6" width="5.5" height="12.1" rx="1.2" fill="url(#t3c-eye)" stroke="rgba(255,255,255,0.14)" stroke-width="0.45"/>` +
     `</g></g>${glasses}</g>${thinkDot}${badgeText}</svg>`;
 }
 

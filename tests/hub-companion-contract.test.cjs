@@ -13106,8 +13106,11 @@ test("V70-02: 2.5D Claude mascot embeds webp body, removes crispEdges, keeps tok
   for (const [state, token] of [["missing_items", ">!</text>"], ["waiting_user", ">?</text>"], ["checking", "t3-comp-think-dot"], ["running", "t3-comp-think-dot"], ["verifying", "t3-comp-think-dot"]]) {
     includes(h.hooks.renderClaudePixelSvg(state, true), token);
   }
+  const idleSvg = h.hooks.renderClaudePixelSvg("idle", true);
+  excludes(idleSvg, "#fb7185", 'fill="#ffffff"', 'rx="2.7"');
+  includes(idleSvg, 'width="5.5" height="12.1" rx="1.2"');
   const css = cssOf(h);
-  includes(css, ".t3-comp-claude-blink", ".t3-comp-lively .t3-comp-claude-body", "t3-comp-claude-breathe", "t3-comp-claude-blink");
+  includes(css, ".t3-comp-claude-blink", ".t3-comp-lively .t3-comp-claude-body", "t3-comp-claude-breathe", "t3-comp-claude-blink", ".t3-comp-bubble.is-right-dock.is-stacked .t3-comp-nav{gap:2px;overflow-x:auto;scrollbar-width:none}");
   const motionOff = css.match(/\.t3-comp-motion-off[^{]*\{animation:none!important\}/g)?.join("\n") ?? "";
   includes(motionOff, ".t3-comp-claude-body", ".t3-comp-claude-blink");
   const reduced = css.match(/@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\}\}/)?.[0] ?? "";
