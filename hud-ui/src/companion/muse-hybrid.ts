@@ -256,7 +256,8 @@ export function createMascotHybrid(doc: Document, opts?: { livelyMotion?: boolea
     if (disposed) return;
     if (suspended || doc.hidden || !lively || isReduced() || opts?.isVisible?.() === false) {
       cancelAllTimers();
-      if (suspended || doc.hidden) { clearTransient(); applyState(); }
+      clearTransient();
+      applyState();
       return;
     }
     if (!blinkTimer) scheduleBlink();

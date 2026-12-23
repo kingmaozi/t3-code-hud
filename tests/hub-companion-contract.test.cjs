@@ -14460,3 +14460,147 @@ test("V75-02: 6 shuffled idle mini-skits, no sleep timer reset, and full timer c
   eq(pendingIdleActTimers().length, 0, "dispose clears idleAct timer");
   eq(pendingSleepTimers().length, 0, "dispose clears sleep timer");
 });
+
+test("V75-03: occlusion (host.hidden=true) and prefers-reduced-motion clear transient peekaboo/typing/poke so state never deadlocks", async t => {
+  const makeFakeClock = () => {
+    let now = 0, nextId = 1;
+    const timers = new Map();
+    return {
+      get now() { return now; },
+      pendingIdleActTimers: () => [...timers.values()].filter(e => !e.cleared && e.delay >= 9000 && e.delay <= 13000),
+      setTimeout: (fn, delay = 0, ...args) => {
+        const id = nextId++, d = Math.max(0, Number(delay) || 0);
+        timers.set(id, { id, fn: () => fn(...args), delay: d, at: now + d, cleared: false });
+        return { id, unref() { return this; }, ref() { return this; } };
+      },
+      clearTimeout: h => {
+        const key = h && typeof h === "object" ? h.id : h;
+        const entry = timers.get(key);
+        if (entry) { entry.cleared = true; timers.delete(key); }
+      },
+      advance: ms => {
+        const target = now + ms;
+        while (true) {
+          let earliest = null;
+          for (const e of timers.values()) {
+            if (!e.cleared && e.at <= target && (!earliest || e.at < earliest.at || (e.at === earliest.at && e.id < earliest.id))) earliest = e;
+          }
+          if (!earliest) break;
+          now = earliest.at; earliest.cleared = true; timers.delete(earliest.id); earliest.fn();
+        }
+        now = target;
+      },
+    };
+  };
+
+  // Scenario A: peekaboo -> #t3-hub-settings-panel occlusion -> close -> idle + idleAct resumes + complete works.
+  {
+    const clock = makeFakeClock();
+    const h = makeHarness(dom, sandbox => {
+      sandbox.setTimeout = clock.setTimeout;
+      sandbox.clearTimeout = clock.clearTimeout;
+      vm.runInNewContext(uiSource, Object.assign(sandbox, { crypto: require("node:crypto").webcrypto, TextEncoder }), { filename: "ui.js" });
+    }, {
+      rpcHandler(a, p) {
+        if (a.endsWith(":analyze")) {
+          return { ok: true, analysis: { type: "Final", verdict: "complete", text: "都做完了", refs: [], primary_action: null }, revision: 3, rounds: 1 };
+        }
+        return defaultRpc(a, p);
+      },
+    });
+    h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+    h.mountComposer();
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    const host = h.document.getElementById("t3-comp-mascot-host");
+    const hybrid = host.querySelector(".t3-comp-hybrid");
+    const btn = host.querySelector(".t3-comp-mascot-btn");
+    btn.dispatch("click", { target: btn }); btn.dispatch("click", { target: btn }); btn.dispatch("click", { target: btn });
+    eq(hybrid.dataset.hybridState, "peekaboo", "3 clicks enter peekaboo");
+
+    const panel = h.document.createElement("div");
+    panel.id = "t3-hub-settings-panel";
+    panel.hidden = false;
+    h.document.body.appendChild(panel);
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    eq(host.hidden, true, "settings panel occludes mascot host");
+    eq(hybrid.dataset.hybridState, "idle", "occlusion clears peekaboo immediately");
+
+    panel.hidden = true;
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    eq(host.hidden, false, "closing settings panel restores mascot host");
+    eq(hybrid.dataset.hybridState, "idle", "restored mascot is idle, not stuck in peekaboo");
+    eq(clock.pendingIdleActTimers().length, 1, "idle mini-skit scheduler resumes after occlusion");
+    clock.advance(clock.pendingIdleActTimers()[0].at - clock.now);
+    ok(hybrid.dataset.idleAct, "idle mini-skit fires after un-occlusion");
+
+    if (!bubble(h)) btn.dispatch("click", { target: btn });
+    await sleep(10);
+    click(h, "analyze"); await flushRpc(); await sleep(20);
+    eq(hybrid.dataset.hybridState, "complete", "setBaseState('complete') transitions cleanly after un-occlusion");
+    eq(hybrid.dataset.idleAct, undefined, "complete clears active idle mini-skit");
+  }
+
+  // Scenario B: typing -> [role="dialog"] occlusion -> close (no further input) -> idle (not stuck in typing).
+  {
+    const h = createHarness();
+    h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+    const { editorEl } = h.mountComposer();
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    const host = h.document.getElementById("t3-comp-mascot-host");
+    const hybrid = host.querySelector(".t3-comp-hybrid");
+    editorEl.value = "typing before modal"; editorEl.dispatch("input", { target: editorEl });
+    eq(hybrid.dataset.hybridState, "typing", "input enters typing");
+
+    const dialog = h.document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    dialog._rect = { width: 420, height: 280, top: 120, left: 200, right: 620, bottom: 400 };
+    h.document.body.appendChild(dialog);
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    eq(host.hidden, true, "modal dialog occludes mascot host");
+
+    dialog.remove();
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    eq(host.hidden, false, "closing dialog restores mascot host");
+    eq(hybrid.dataset.hybridState, "idle", "restored mascot is idle, not stuck in typing");
+  }
+
+  // Scenario C: poke and peekaboo exit immediately to idle when prefers-reduced-motion flips true.
+  {
+    let reduced = false;
+    const h = makeHarness(dom, sandbox => {
+      vm.runInNewContext(uiSource, Object.assign(sandbox, { crypto: require("node:crypto").webcrypto, TextEncoder }), { filename: "ui.js" });
+    });
+    h.window.matchMedia = q => ({ matches: reduced && String(q).includes("prefers-reduced-motion") });
+    h.document.defaultView = h.window;
+    h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+    h.mountComposer();
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    const host = h.document.getElementById("t3-comp-mascot-host");
+    const hybrid = host.querySelector(".t3-comp-hybrid");
+    const btn = host.querySelector(".t3-comp-mascot-btn");
+
+    btn.dispatch("click", { target: btn });
+    eq(hybrid.dataset.hybridState, "poke", "single click enters poke");
+    reduced = true;
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    eq(hybrid.dataset.hybridState, "idle", "reduced-motion clears poke immediately");
+
+    reduced = false;
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    btn.dispatch("click", { target: btn }); btn.dispatch("click", { target: btn }); btn.dispatch("click", { target: btn });
+    eq(hybrid.dataset.hybridState, "peekaboo", "3 clicks enter peekaboo");
+    reduced = true;
+    for (const fn of h.eventHandlers.visible || []) fn({});
+    await sleep(20);
+    eq(hybrid.dataset.hybridState, "idle", "reduced-motion clears peekaboo immediately");
+  }
+});
