@@ -14043,9 +14043,12 @@ test("V73-04: overflow:clip, z-index:30, locked topbar-slot, clipped split-body/
   includes(ruleBody(".t3-comp-bubble.is-sidechat.is-wide"), "overflow:hidden", "overflow:clip");
   includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30", "overflow:hidden", "overflow:clip");
   includes(ruleBody(".t3-comp-bubble.is-wide.is-above-mascot"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30", "overflow:hidden", "overflow:clip", "height:min(620px,");
-  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock.is-form-dual"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30");
-  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock.is-form-suggest"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30", "height:auto");
-  includes(ruleBody(".t3-comp-bubble.is-wide.is-above-mascot.is-form-suggest"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30", "height:auto");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock.is-form-dual"), "top:52px", "bottom:14px", "right:12px", "max-width:calc(100vw - 24px)", "z-index:30");
+  includes(ruleBody(".t3-comp-bubble.is-form-suggest"), "width:min(560px,calc(100vw - 24px))", "max-height:min(620px,calc(100vh - 96px))");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock.is-form-suggest"), "left:var(--t3-comp-suggest-left,auto)", "right:auto", "width:min(580px,var(--t3-comp-right-w,560px))", "max-height:min(620px,calc(100vh - 96px))", "max-width:calc(100vw - 24px)", "z-index:30", "height:auto");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-above-mascot.is-form-suggest"), "right:12px", "width:min(560px,calc(100vw - 24px))", "max-height:min(580px,var(--t3-comp-above-max-h,calc(100vh - 180px)))", "max-width:calc(100vw - 24px)", "z-index:30", "height:auto");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock.is-form-single"), "top:auto", "bottom:14px", "width:min(480px,var(--t3-comp-right-w,480px))", "height:min(560px,calc((100vh - 66px) * 0.6))", "max-height:min(560px,calc((100vh - 66px) * 0.6))", "min-height:min(320px,calc(100vh - 120px))");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-above-mascot.is-form-single"), "width:min(480px,calc(100vw - 24px))", "height:min(372px,calc(var(--t3-comp-above-max-h,calc(100vh - 240px)) * 0.6))", "max-height:min(372px,calc(var(--t3-comp-above-max-h,calc(100vh - 240px)) * 0.6))", "min-height:min(260px,var(--t3-comp-above-max-h,calc(100vh - 240px)))");
   includes(ruleBody(".t3-comp-topbar-slot"), "flex:0 0 auto", "position:relative", "z-index:3", "background:var(--t3-comp-bg)");
   includes(ruleBody(".t3-comp-split-body"), "overflow:hidden", "min-height:0", "flex:1 1 0");
   includes(ruleBody(".t3-comp-bubble.is-form-single .t3-comp-split-body"), "overflow:hidden", "min-height:0");
@@ -14053,7 +14056,7 @@ test("V73-04: overflow:clip, z-index:30, locked topbar-slot, clipped split-body/
   includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-split-body"), "overflow:hidden", "min-height:0");
   includes(ruleBody(".t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-pane-tray"), "overflow:hidden", "max-height:min(42%,260px)");
   includes(ruleBody(".t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open) .t3-comp-pane-tray"), "overflow:hidden", "max-height:min(42%,260px)");
-  includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-pane-tray"), "overflow:hidden", "max-height:min(220px,calc(100vh - 260px))");
+  includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-pane-tray"), "overflow:hidden", "max-height:min(430px,calc(100vh - 210px))");
   includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-pane-chat"), "flex:0 1 auto", "min-height:0", "overflow:hidden");
   includes(ruleBody(".t3-comp-armory-slot[hidden]"), "display:none!important");
   includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-armory-slot"), "height:auto", "flex:0 1 auto", "min-height:0", "margin:6px 10px 0", "display:flex", "flex-direction:column");
@@ -15462,4 +15465,63 @@ test("V77-03: Muse anti-runaway redline (|translateX| <= 10px) and in-place 4-wa
   const spinRot = [...(m25Blocks.match(/@keyframes t3-comp-h-m25-ia-spin\{[^}]*\}/)?.[0] ?? "").matchAll(/rotateY\((-?\d+(?:\.\d+)?)deg\)/g)];
   for (const m of spinRot) ok(Math.abs(Number(m[1])) <= 18, `spin rotateY(${m[1]}deg) must stay <= 18deg`);
   eq((hybridSrc.match(/\.innerHTML =/g) || []).length, 1, "muse-hybrid keeps strictly 1 innerHTML assignment");
+});
+
+test("V77-04: suggest panel anchors 12px right of mascot with obstacle clamping and clears in above mode", async t => {
+  const h = createHarness();
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2400;
+  h.window.innerHeight = 1080;
+  h.document.defaultView = h.window;
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 900, right: 1541, bottom: 1044, left: 805, x: 805, y: 900 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  eq(host.dataset.bubblePlacement, "right");
+  eq(host.style.getPropertyValue("--t3-comp-right-w"), "835px");
+  eq(host.style.getPropertyValue("--t3-comp-suggest-left"), "1553px", "wide viewport places suggest 12px right of mascot instead of right edge");
+
+  const aside = h.document.createElement("aside");
+  aside.setAttribute("aria-label", "会话详情");
+  aside.setAttribute("role", "region");
+  aside._rect = { width: 320, height: 1080, top: 0, right: 2370, bottom: 1080, left: 2050, x: 2050, y: 0 };
+  h.document.body.appendChild(aside);
+  m.shell._rect = { width: 736, height: 144, top: 900, right: 1400, bottom: 1044, left: 664, x: 664, y: 900 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(host.style.getPropertyValue("--t3-comp-suggest-left"), "1412px", "obstacle with room keeps suggest 12px right of mascot and left of obstacle");
+  ok(1412 + 580 <= 2038, "suggest right edge clears obstacle gutter");
+
+  aside._rect = { width: 280, height: 1080, top: 0, right: 2069, bottom: 1080, left: 1789, x: 1789, y: 0 };
+  h.window.innerWidth = 2081;
+  m.shell._rect = { width: 736, height: 144, top: 900, right: 1541, bottom: 1044, left: 805, x: 805, y: 900 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(host.style.getPropertyValue("--t3-comp-right-w"), "516px");
+  eq(host.style.getPropertyValue("--t3-comp-suggest-left"), "1553px", "tight obstacle still avoids overlapping mascot and clamps within viewport");
+  ok(1553 + 516 === 2081 - 12, "tight obstacle clamps right edge to vw - 12");
+
+  aside.remove();
+  h.window.innerWidth = 1100;
+  m.shell._rect = { width: 600, height: 80, top: 500, right: 900, bottom: 580, left: 300, x: 300, y: 500 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(host.dataset.bubblePlacement, "above");
+  eq(host.style.getPropertyValue("--t3-comp-suggest-left"), "", "above-mascot clears --t3-comp-suggest-left");
+
+  const css = cssOf(h);
+  const ruleBody = sel => {
+    const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return css.match(new RegExp(`${escaped}\\{([^}]*)\\}`))?.[1] ?? "";
+  };
+  const aboveBase = ".t3-comp-bubble.is-wide.is-above-mascot:not(.is-form-suggest) .t3-comp-armory-menu";
+  const rightBase = ".t3-comp-bubble.is-wide.is-right-dock:not(.is-form-suggest) .t3-comp-armory-menu";
+  const aboveSingle = ".t3-comp-bubble.is-wide.is-above-mascot.is-form-single .t3-comp-armory-menu";
+  const rightSingle = ".t3-comp-bubble.is-wide.is-right-dock.is-form-single .t3-comp-armory-menu";
+  const suggestHandle = ".t3-comp-bubble.is-form-suggest .t3-comp-resize-handle";
+  includes(ruleBody(aboveSingle), "max-height:max(68px,min(180px,calc(min(372px,max(260px,calc(var(--t3-comp-above-max-h,calc(100vh - 240px)) * 0.6))) - 192px)))");
+  includes(ruleBody(rightSingle), "max-height:max(120px,min(320px,calc(min(560px,max(320px,calc((100vh - 66px) * 0.6))) - 192px)))");
+  includes(ruleBody(suggestHandle), "display:none");
+  ok(css.indexOf(aboveSingle) > css.indexOf(aboveBase) && css.indexOf(aboveBase) >= 0, "above single armory cap overrides :not(.is-form-suggest) by source order");
+  ok(css.indexOf(rightSingle) > css.indexOf(rightBase) && css.indexOf(rightBase) >= 0, "right single armory cap overrides :not(.is-form-suggest) by source order");
 });

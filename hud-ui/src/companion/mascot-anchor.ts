@@ -409,10 +409,11 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(120, Math.min(276, Math.floor(clearRightEdge - mascotRight) - 44))}px`);
       const panelRightAvail = Math.max(0, Math.floor(vw - mascotRight - 24));
       if (panelRightAvail >= 400) {
+        const rightW = Math.min(920, panelRightAvail), suggestW = Math.min(580, rightW), desiredLeft = Math.round(mascotRight + 12), maxLeft = clearRightEdge - suggestW >= desiredLeft ? clearRightEdge - suggestW : vw - suggestW - 12;
         host.dataset["bubblePlacement"] = "right";
-        host.style.setProperty?.("--t3-comp-right-w", `${Math.min(920, panelRightAvail)}px`);
+        host.style.setProperty?.("--t3-comp-right-w", `${rightW}px`); host.style.setProperty?.("--t3-comp-suggest-left", `${Math.max(12, Math.min(vw - suggestW - 12, maxLeft, desiredLeft))}px`);
       } else {
-        host.dataset["bubblePlacement"] = "above";
+        host.dataset["bubblePlacement"] = "above"; host.style.removeProperty?.("--t3-comp-suggest-left");
         host.style.setProperty?.("--t3-comp-above-bottom", `${Math.max(162, Math.round(vh - hostTop + 14))}px`);
         host.style.setProperty?.("--t3-comp-above-max-h", `${Math.max(280, Math.round(hostTop - 68))}px`);
       }
