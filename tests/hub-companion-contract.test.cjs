@@ -4720,7 +4720,7 @@ test("Wave2 files+lines: protocol-v3/plugin-lifecycle/ghost-candidate/chat-view/
   eq(fs.existsSync(path.join(REPO, "hud-ui/src/companion/handoff-types.ts")), false, "handoff-types.ts must be deleted (Wave3B retirement)");
   const files = fs.readdirSync(path.join(REPO, "hud-ui/src/companion")).filter(f => f.endsWith(".ts"));
   eq(files.includes("supervision.ts"), false, "the foreground prediction controller must stay retired");
-  ok(files.length <= 30, "companion ts files=" + files.length + " must stay <= 30 (Wave3B hard gate)");
+  ok(files.length <= 31, "companion ts files=" + files.length + " must stay <= 31 (v1.7.4 hard gate)");
   const over = files.filter(f => compLines(f) > 500).map(f => f + "=" + compLines(f));
   deep(over, [], "companion files over 500 lines");
   includes(compSrc("types.ts"), "protocol-v3");
@@ -9383,7 +9383,7 @@ test("Phase2-5: opt-out suppresses risk popups and remote decisions never write 
 
 test("Phase2-6: one new Wiki module fits the companion source budget", () => {
   const files = fs.readdirSync(path.join(REPO, "hud-ui/src/companion")).filter(f => f.endsWith(".ts"));
-  eq(files.length, 30); ok(files.includes("wiki-panel.ts"));
+  eq(files.length, 31); ok(files.includes("wiki-panel.ts"));
   for (const file of files) {
     const cap = file === "index.ts" ? 320 : file === "wiki-panel.ts" ? 450 : 500;
     ok(compLines(file) <= cap, file + " exceeds " + cap);
@@ -9842,10 +9842,10 @@ test("Phase3-9: legacy backend without compiledByLlm or requirements degrades gr
   includes(bubble(h).innerHTML, "旧后端概览正文");
 });
 
-test("Phase3-10: companion source budget remains 30 files, <=500 lines each and index.ts <=320", () => {
+test("Phase3-10: companion source budget remains 31 files, <=500 lines each and index.ts <=320", () => {
   const dir = path.join(REPO, "hud-ui/src/companion");
   const files = fs.readdirSync(dir).filter(f => f.endsWith(".ts")).sort();
-  eq(files.length, 30);
+  eq(files.length, 31);
   for (const file of files) {
     const lines = fs.readFileSync(path.join(dir, file), "utf8").split("\n").length;
     const cap = file === "index.ts" ? 320 : 500;
@@ -10063,10 +10063,10 @@ test("Phase4-9: empty Wiki renders safe fallbacks across all 5 boards and hostil
   }
 });
 
-test("Phase4-10: companion source budget stays 30 files, <=500 lines, index <=320, zero banned patterns and zero view-badge", () => {
+test("Phase4-10: companion source budget stays 31 files, <=500 lines, index <=320, zero banned patterns and zero view-badge", () => {
   const dir = path.join(REPO, "hud-ui/src/companion");
   const files = fs.readdirSync(dir).filter(f => f.endsWith(".ts")).sort();
-  eq(files.length, 30);
+  eq(files.length, 31);
   excludes(compSrc("styles.ts"), "t3-comp-view-badge");
   for (const file of files) {
     const src = compSrc(file);
@@ -10447,7 +10447,8 @@ test("V6-01: single 50px top bar with 6 nav pills + live chip + settings + close
   const topSlot = bubble(h).querySelector(".t3-comp-topbar-slot");
   ok(topSlot);
   const navPages = topSlot.querySelectorAll('[data-bubble-action="nav-page"]').map(el => el.getAttribute("data-page"));
-  deep(navPages, ["chat", "arch", "reqs", "rules", "changes", "memory", "settings"]);
+  // v1.7.4 two-tier Demo topbar places settings (⚙) in Row 1 and 6 context tabs in Row 2.
+  deep(navPages, ["settings", "chat", "arch", "reqs", "rules", "changes", "memory"]);
   includes(topSlot.innerHTML, "侧聊", "架构", "功能", "边界", "改动", "记忆", "旁听中", "⚙", "×");
   excludes(bubble(h).innerHTML, "t3-comp-board-bar", "t3-comp-layout-seg", "t3-comp-listen-strip", "t3-comp-quick-bar", "t3-comp-model-capsule");
 });
@@ -10715,10 +10716,10 @@ test("V6-15: memory page shows privacy isolation badge and 2-col plain-language 
   excludes(slot.innerHTML, "<script>", "<img src=x onerror");
 });
 
-test("V6-16: companion source budget remains 30 files, <=500 lines, index<=320, wiki-panel<=450, zero banned patterns", () => {
+test("V6-16: companion source budget remains 31 files, <=500 lines, index<=320, wiki-panel<=450, zero banned patterns", () => {
   const dir = path.join(REPO, "hud-ui/src/companion");
   const files = fs.readdirSync(dir).filter(f => f.endsWith(".ts")).sort();
-  eq(files.length, 30);
+  eq(files.length, 31);
   for (const file of files) {
     const src = compSrc(file);
     const lines = src.split("\n").length;
@@ -14181,7 +14182,7 @@ test("V74-02: m25 state animations, fan-aim, peekaboo butt-wiggle+cheer, and mot
   includes(css,
     "@keyframes t3-comp-h-m25-peek-idle{", "t3-comp-h-m25-peek-idle 4.2s ease-in-out infinite alternate",
     "@keyframes t3-comp-h-m25-typing{", "rotateY(-13deg) rotateX(5deg)",
-    "@keyframes t3-comp-h-m25-patrol{", "translate3d(-112px,0,0)", "t3-comp-h-m25-patrol 10.4s ease-in-out infinite",
+    "@keyframes t3-comp-h-m25-patrol{", "translate3d(-5px,0,0)", "t3-comp-h-m25-patrol 10.4s ease-in-out infinite",
     "@keyframes t3-comp-h-m25-turn{", "@keyframes t3-comp-h-m25-chk-sl{", "@keyframes t3-comp-h-m25-chk-st{", "@keyframes t3-comp-h-m25-chk-sr{", "@keyframes t3-comp-h-m25-bob{",
     "@keyframes t3-comp-h-m25-leg-a{", "@keyframes t3-comp-h-m25-leg-b{",
     "@keyframes t3-comp-h-m25-run-al{", "@keyframes t3-comp-h-m25-run-ar{",
@@ -14245,7 +14246,7 @@ test("V75-01: fullSide.webp inlined, 7 pose layers, default peek, zero card-flip
 
   const hybridSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/muse-hybrid.ts"), "utf8");
   const stylesSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/styles.ts"), "utf8");
-  eq(fs.readdirSync(path.join(REPO, "hud-ui/src/companion")).filter(f => f.endsWith(".ts")).length, 30, "companion/*.ts stays 30");
+  eq(fs.readdirSync(path.join(REPO, "hud-ui/src/companion")).filter(f => f.endsWith(".ts")).length, 31, "companion/*.ts stays 31");
   eq((hybridSrc.match(/\.innerHTML =/g) || []).length, 1, "strictly one innerHTML assignment");
   ok(hybridSrc.split("\n").length <= 500, "muse-hybrid.ts <= 500 lines");
   ok(stylesSrc.split("\n").length <= 500, "styles.ts <= 500 lines");
@@ -14353,7 +14354,7 @@ test("V75-02: 6 shuffled idle mini-skits, no sleep timer reset, and full timer c
 
   // CSS rules cover all 6 idle mini-skits.
   const css = cssOf(h);
-  for (const act of ["wave", "stand", "wiggle", "hop", "cheer", "stroll"]) {
+  for (const act of ["wave", "stand", "wiggle", "hop", "cheer", "spin"]) {
     includes(css, `[data-hybrid-state="idle"][data-idle-act="${act}"]`);
   }
   includes(css,
@@ -14364,7 +14365,7 @@ test("V75-02: 6 shuffled idle mini-skits, no sleep timer reset, and full timer c
     "@keyframes t3-comp-h-m25-wig-sl{",
     "@keyframes t3-comp-h-m25-ia-hop{",
     "@keyframes t3-comp-h-m25-ia-ch-ch{",
-    "translate3d(-56px,0,0)"
+    "@keyframes t3-comp-h-m25-ia-spin{"
   );
 
   // Verify initial sleep deadline & skit timer range (9000..13000ms).
@@ -14380,7 +14381,7 @@ test("V75-02: 6 shuffled idle mini-skits, no sleep timer reset, and full timer c
     const nextActTimer = pendingIdleActTimers()[0]; ok(nextActTimer);
     advance(nextActTimer.at - now);
     const act = hybrid.dataset.idleAct;
-    ok(["wave", "stand", "wiggle", "hop", "cheer", "stroll"].includes(act), `valid skit #${i}: ${act}`);
+    ok(["wave", "stand", "wiggle", "hop", "cheer", "spin"].includes(act), `valid skit #${i}: ${act}`);
     ok(act !== prevAct, `no consecutive repeat (${prevAct} -> ${act})`);
     eq(hybrid.dataset.hybridState, "idle", "hybridState remains idle during mini-skit");
     eq(pendingSleepTimers()[0]?.at, sleepDeadline, "idle mini-skit must NOT reset 45s sleep timer");
@@ -14411,7 +14412,7 @@ test("V75-02: 6 shuffled idle mini-skits, no sleep timer reset, and full timer c
     ok(nextActTimer, `skit timer armed #${i}`);
     advance(nextActTimer.at - now);
     const act = hybrid.dataset.idleAct;
-    ok(["wave", "stand", "wiggle", "hop", "cheer", "stroll"].includes(act), `valid skit #${i + 3}: ${act}`);
+    ok(["wave", "stand", "wiggle", "hop", "cheer", "spin"].includes(act), `valid skit #${i + 3}: ${act}`);
     ok(act !== prevAct, `no consecutive repeat across bag refill (${prevAct} -> ${act})`);
     seen.add(act); prevAct = act;
     advance(3300);
@@ -14785,7 +14786,7 @@ test("V76-02: single-column split tabs (role=group, no role=tab), is-single-advi
   includes(css,
     ".t3-comp-single-tabs{display:none",
     ".t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-single-tabs,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open) .t3-comp-single-tabs{display:flex}",
-    ".t3-comp-bubble.is-form-dual .t3-comp-single-tabs,.t3-comp-bubble.is-form-suggest .t3-comp-single-tabs,.t3-comp-bubble.is-board-open .t3-comp-single-tabs{display:none}",
+    ".t3-comp-bubble.is-form-suggest .t3-comp-single-tabs,.t3-comp-bubble.is-board-open .t3-comp-single-tabs{display:none}",
     ".t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-pane-tray,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-pane-tray{order:0;flex:1 1 0;height:auto;max-height:none;border-bottom:0;overflow:hidden}",
     ".t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-pane-chat,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-pane-chat{display:none}",
     ".t3-comp-bubble.is-form-single:not(.is-board-open).is-single-chat:not(.is-tray-calm):not(.is-tray-expanded) .t3-comp-pane-tray,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-chat:not(.is-tray-calm):not(.is-tray-expanded) .t3-comp-pane-tray{display:none}",
@@ -15232,4 +15233,233 @@ test("V76-07: single-column is-single-advice surfaces loading/cancel and role=al
   eq(countAlerts(tray.innerHTML), 0, "dual mode tray must NOT duplicate role=alert");
   eq(countAlerts(chat.innerHTML), 1, "dual mode chat renders the single role=alert");
   eq(countAlerts(root.innerHTML), 1, "dual mode total role=alert === 1");
+});
+
+// ---- V77: Demo 2-tier topbar + light cards, Prompt Enrich workspace, Muse anti-runaway spin ----
+test("V77-01: two-tier Demo topbar, 3 view pills (role=group), 6 nav tabs in subbar, suggest form-seg swap, and light-card CSS", async t => {
+  const histTurns = [
+    { id: 1, role: "user", text: "现在进度", createdAtMs: 1700000000000 },
+    { id: 2, role: "assistant", text: "结论：已完成核心\n1. 页面重构\n- 留白清爽\n## 风险与边界\n- 零嵌套", draftPrompt: "【大白话目标（可直接改）】确认收尾", createdAtMs: 1700000060000 },
+  ];
+  const h = createHarness({ rpcHandler: w5bHistoryRpc(histTurns) });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.fireWindow("resize", {}); await sleep(30);
+  openBubble(h); await flushRpc(); await sleep(40);
+
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  const topSlot = root.querySelector(".t3-comp-topbar-slot");
+  const topbar = topSlot.querySelector(".t3-comp-topbar");
+  const subbar = topSlot.querySelector(".t3-comp-subbar");
+  ok(topbar && subbar, "both .t3-comp-topbar and .t3-comp-subbar present inside topbar-slot");
+  ok(topSlot.innerHTML.indexOf("t3-comp-topbar") < topSlot.innerHTML.indexOf("t3-comp-subbar"), "topbar precedes subbar");
+
+  const splitBar = topbar.querySelector(".t3-comp-single-tabs");
+  ok(splitBar, "3-pill view switcher sits in Row 1 .t3-comp-topbar");
+  eq(splitBar.getAttribute("role"), "group", "single-tabs uses role=group");
+  eq(splitBar.querySelectorAll('[role="tab"]').length, 0, "no role=tab inside single-tabs");
+  deep(
+    splitBar.querySelectorAll("[data-bubble-action]").map(el => el.getAttribute("data-bubble-action")),
+    ["view-advice", "single-pane-chat", "view-enrich"],
+    "Row 1 exposes Advice / Side-chat / Enrich pills",
+  );
+  includes(splitBar.innerHTML, "建议与拍板", "侧边私聊", "补充提示词");
+  eq(topbar.querySelector(".t3-comp-form-seg"), null, "single mode puts form-seg in subbar, not Row 1");
+
+  includes(subbar.innerHTML, "只读上下文");
+  const navTabs = subbar.querySelectorAll('[role="tab"]');
+  eq(navTabs.length, 6, "subbar keeps exactly 6 role=tab nav items");
+  eq(topSlot.querySelectorAll('[role="tab"]').length, 6, "total role=tab stays exactly 6");
+  const formSeg = subbar.querySelector(".t3-comp-form-seg");
+  ok(formSeg, "form-seg lives in Row 2 subbar in single mode");
+  deep(formSeg.querySelectorAll('[data-bubble-action="layout-form"]').map(el => el.getAttribute("data-form")), ["suggest", "single", "dual"]);
+
+  // Dual mode keeps Row 1 enrich entry visible; suggest mode hides subbar and keeps form-seg in Row 1.
+  bubble(h).dispatch("click", { target: formSeg.querySelector('[data-form="dual"]') }); await sleep(20);
+  ok(root.classList.contains("is-form-dual"));
+  ok(topSlot.querySelector(".t3-comp-dual-title"), "dual mode renders companion split title");
+  ok(topSlot.querySelector(".t3-comp-single-tabs").querySelector('[data-bubble-action="view-enrich"]'), "dual mode keeps enrich button in Row 1");
+  bubble(h).dispatch("click", { target: topSlot.querySelector('[data-form="suggest"]') }); await sleep(20);
+  ok(root.classList.contains("is-form-suggest"));
+  ok(topSlot.querySelector(".t3-comp-topbar").querySelector(".t3-comp-form-seg"), "suggest mode moves form-seg to Row 1 so user is not trapped");
+  eq(topSlot.querySelectorAll(".t3-comp-form-seg").length, 1, "zero duplicate form-seg");
+
+  const css = cssOf(h);
+  includes(css,
+    ".t3-comp-bubble.is-form-suggest .t3-comp-subbar{display:none}",
+    ".t3-comp-subbar{height:32px",
+    ".t3-comp-md-sub{padding:3px 0;border:0;border-radius:0;background:transparent",
+  );
+  const lightCss = css.replace(/@media\s*\([^)]+\)\s*\{(?:[^{}]|\{[^{}]*\})*\}/g, "");
+  const draftPrimary = lightCss.match(/\.t3-comp-draft-card-btn\.is-primary\{([^}]*)\}/)?.[1] ?? "";
+  includes(draftPrimary, "height:20px", "font-size:10.5px", "box-shadow:none", "background:#2563eb", "color:#fff");
+  excludes(draftPrimary, "linear-gradient");
+
+  // String renderer (renderBubbleMarkup) stays in parity with DOM shell.
+  const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
+  ok(renderSrc.includes("renderBubbleTopMarkup") && !renderSrc.includes("renderSingleSplitBar(viewVm"), "string path avoids duplicate single-tabs bar");
+});
+
+test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-variant + XSS + fill-only/copy, legacy fallback, cancel/alert, 31-file budget)", async t => {
+  const dir = path.join(REPO, "hud-ui/src/companion");
+  const files = fs.readdirSync(dir).filter(f => f.endsWith(".ts")).sort();
+  eq(files.length, 31, "prompt-enrich.ts brings companion/*.ts to 31");
+  ok(files.includes("prompt-enrich.ts"), "prompt-enrich.ts exists");
+  for (const file of files) {
+    const cap = file === "index.ts" ? 320 : file === "wiki-panel.ts" ? 450 : 500;
+    const lines = compSrc(file).split("\n").length;
+    ok(lines <= cap, `${file} has ${lines} lines > ${cap}`);
+  }
+
+  let mode = "new"; // new | legacy | fail | hang
+  let pendingGate = null;
+  let lastRewritePayload = null;
+  const evilEnrich = {
+    summary: "已补全 3 个盲区 <script>alert(1)</script>",
+    gaps: [
+      { category: "回滚", text: "补齐旧版备份说明 <img src=x onerror=alert(2)>" },
+      { category: "边界", point: "明确不动存量数据" },
+    ],
+    variants: [
+      { id: "recommended", tone: "green", label: "稳妥落地", focus: "最小改动", prompt: "请稳妥完成目标，不碰无关模块。<script>x</script>" },
+      { id: "rigorous", tone: "amber", label: "严谨防漏", focus: "补齐反例", prompt: "请先列反例和验收单测，再改动。" },
+      { id: "quick", tone: "blue", label: "精简快验", focus: "快速闭环", prompt: "只做关键验证并汇报结果。" },
+    ],
+  };
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("status")) return { ...defaultRpc(a, p), protocolVersion: 3, schemaVersion: 3, features: { privateMemory: true, grill: true, executionPermit: true, promptEnrich: mode !== "legacy" } };
+    if (a.endsWith(":rewrite")) {
+      lastRewritePayload = p;
+      if (mode === "fail") return { ok: false, code: "CLI_NOT_FOUND", error: "missing" };
+      if (mode === "hang") return pendingGate.promise;
+      if (mode === "legacy") return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "旧版改写", suggested_reply: "旧版可用指令稿", refs: [] }, revision: 3 };
+      return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "已补全", refs: [] }, enrich: evilEnrich, revision: 3 };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.fireWindow("resize", {}); await sleep(30);
+  openBubble(h); await flushRpc(); await sleep(30);
+
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  const tray = root.querySelector(".t3-comp-pane-tray");
+  const chat = root.querySelector(".t3-comp-pane-chat");
+  // Calm tray still exposes the entry strip.
+  includes(tray.innerHTML, 'data-bubble-action="view-enrich"', "补充提示词");
+
+  // Open via Row 1 pill -> root gets .is-enrich-open, NOT .is-tray-calm, workspace strictly in tray.
+  const enrichTopBtn = root.querySelector(".t3-comp-topbar").querySelector('[data-bubble-action="view-enrich"]');
+  bubble(h).dispatch("click", { target: enrichTopBtn }); await sleep(20);
+  ok(root.classList.contains("is-enrich-open"), "is-enrich-open set on root");
+  eq(root.classList.contains("is-tray-calm"), false, "enrich view must never collapse under is-tray-calm");
+  eq(root.querySelector(".t3-comp-topbar").querySelector('[data-bubble-action="view-enrich"]').getAttribute("aria-pressed"), "true");
+  includes(tray.innerHTML, 'data-enrich-input="true"', 'data-bubble-action="enrich-run"', 'data-bubble-action="enrich-clear"', "加新功能防漏", "重构防回归", "复杂 Bug 排障");
+  excludes(chat.innerHTML, "t3-comp-enrich-input", "enrich-fill", "填入主框");
+
+  // Click preset -> populates textarea; run new daemon enrich.
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-preset"]') }); await sleep(20);
+  const ta = tray.querySelector('[data-enrich-input="true"]');
+  ok(ta && ta.value.length > 8, "preset fills textarea");
+  const customVal = "我想加一个导出报表按钮";
+  ta.value = customVal;
+  bubble(h).dispatch("input", { target: ta });
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-run"]') }); await flushRpc(); await sleep(40);
+  eq(lastRewritePayload?.mode, "enrich", "new daemon sends mode=enrich");
+  eq(lastRewritePayload?.text, customVal, "typed text sent to rewrite");
+  includes(tray.innerHTML, "已补全 3 个盲区 &lt;script&gt;alert(1)&lt;/script&gt;", "&lt;img src=x onerror=alert(2)&gt;", "明确不动存量数据", "稳妥落地", "严谨防漏", "精简快验", "回滚", "边界");
+  includes(cssOf(h),
+    ".t3-comp-bubble.is-enrich-open:not(.is-board-open) .t3-comp-split-body{display:flex;flex-direction:column}",
+    ".t3-comp-bubble.is-right-dock.is-stacked.is-enrich-open:not(.is-board-open) .t3-comp-pane-tray{display:flex;order:0;flex:1 1 0;height:auto;max-height:none;border-bottom:0;overflow:hidden}",
+    ".t3-comp-bubble.is-form-single .t3-comp-ctx-label,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-ctx-label{display:none}");
+  excludes(tray.innerHTML, "<script>", "<img src=x");
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 3, "3 variant cards rendered");
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-fold" open>/g) || []).length, 1, "only first variant expanded by default");
+
+  // Fill-only & Copy.
+  const dispBefore = m.calls.dispatch.length;
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-fill"]') }); await flushRpc(); await sleep(20);
+  eq(m.calls.dispatch.length, dispBefore + 1, "enrich-fill inserts into main composer");
+  includes(m.calls.dispatch.at(-1).text, "请稳妥完成目标");
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-copy"]') }); await flushRpc(); await sleep(20);
+  ok(h.copied.some(c => c.includes("请稳妥完成目标")), "enrich-copy copies variant prompt");
+
+  // Clear resets draft & result.
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-clear"]') }); await sleep(20);
+  eq(tray.querySelector('[data-enrich-input="true"]').value, "");
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 0);
+
+  // Inflight cancel renders single bubble-cancel inside tray.
+  mode = "hang"; pendingGate = deferred();
+  const ta2 = tray.querySelector('[data-enrich-input="true"]');
+  ta2.value = "测试取消"; bubble(h).dispatch("input", { target: ta2 });
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-run"]') }); await sleep(20);
+  eq(tray.querySelectorAll('[data-bubble-action="bubble-cancel"]').length, 1, "single cancel button in tray");
+  eq(chat.querySelectorAll('[data-bubble-action="bubble-cancel"]').length, 0, "no duplicate cancel in chat");
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="bubble-cancel"]') }); await sleep(20);
+  eq(tray.querySelector('[data-bubble-action="bubble-cancel"]'), null, "cancel clears loading");
+  pendingGate.resolve({ ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "late", refs: [] } });
+  await flushRpc(); await sleep(20);
+
+  // Error renders single role=alert in tray.
+  mode = "fail";
+  const ta3 = tray.querySelector('[data-enrich-input="true"]');
+  ta3.value = "测试报错"; bubble(h).dispatch("input", { target: ta3 });
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-run"]') }); await flushRpc(); await sleep(30);
+  eq((tray.innerHTML.match(/role="alert"/g) || []).length, 1, "single alert in tray");
+  eq((chat.innerHTML.match(/role="alert"/g) || []).length, 0, "zero duplicate alert in chat");
+
+  // Legacy daemon (promptEnrich=false): omits mode=enrich, wraps suggested_reply into 1 variant + notice.
+  mode = "legacy";
+  h.instance.dispose();
+  const hLeg = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("status")) return { ...defaultRpc(a, p), protocolVersion: 3, schemaVersion: 3, features: { privateMemory: true, grill: true, executionPermit: true, promptEnrich: false } };
+    if (a.endsWith(":rewrite")) { lastRewritePayload = p; return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "旧版改写", suggested_reply: "旧版可用指令稿", refs: [] }, revision: 3 }; }
+    return defaultRpc(a, p);
+  } });
+  const origLeg = hLeg.document.createElement.bind(hLeg.document);
+  hLeg.document.createElement = tag => v70AttachCssVarStyle(origLeg(tag));
+  hLeg.window.innerWidth = 2081; hLeg.window.innerHeight = 1024; hLeg.document.defaultView = hLeg.window;
+  const ml = hLeg.mountComposer();
+  ml.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  hLeg.instance = await mountPlugin(hLeg); t.after(() => hLeg.instance.dispose());
+  hLeg.fireWindow("resize", {}); await sleep(30);
+  openBubble(hLeg); await flushRpc(); await sleep(30);
+  bubbleAction(hLeg, "view-enrich"); await sleep(20);
+  const legTray = bubble(hLeg).querySelector(".t3-comp-pane-tray");
+  const lta = legTray.querySelector('[data-enrich-input="true"]');
+  lta.value = "帮我补全"; bubble(hLeg).dispatch("input", { target: lta });
+  bubble(hLeg).dispatch("click", { target: legTray.querySelector('[data-bubble-action="enrich-run"]') }); await flushRpc(); await sleep(30);
+  eq(lastRewritePayload?.mode, undefined, "legacy daemon must not receive mode=enrich");
+  includes(legTray.innerHTML, "当前后台为旧版，升级后自动开启 3 方向防漏分析", "旧版可用指令稿");
+  eq((legTray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 1, "legacy fallback produces 1 usable card");
+});
+
+test("V77-03: Muse anti-runaway redline (|translateX| <= 10px) and in-place 4-way spin replacing stroll", () => {
+  const stylesSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/styles.ts"), "utf8");
+  const hybridSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/muse-hybrid.ts"), "utf8");
+  const m25Blocks = stylesSrc.match(/const MASCOT_HYBRID_RULES[\s\S]*?\];/)?.[0] ?? "";
+  ok(m25Blocks.length > 0, "MASCOT_HYBRID_RULES found");
+  for (const m of m25Blocks.matchAll(/translate(?:3d|X)\(\s*(-?\d+(?:\.\d+)?)px/g)) {
+    ok(Math.abs(Number(m[1])) <= 10, `MASCOT_HYBRID_RULES horizontal shift ${m[0]} exceeds 10px redline`);
+  }
+  excludes(stylesSrc, "translate3d(-112px", "translate3d(-56px", "t3-comp-h-m25-ia-stroll", 'data-idle-act="stroll"');
+  excludes(hybridSrc, '"stroll"');
+  includes(hybridSrc, '"spin"');
+  includes(m25Blocks,
+    '[data-hybrid-state="idle"][data-idle-act="spin"]',
+    "@keyframes t3-comp-h-m25-ia-spin{",
+    "t3-comp-h-m25-sp-sr", "t3-comp-h-m25-sp-back", "t3-comp-h-m25-sp-sl",
+  );
+  const spinRot = [...(m25Blocks.match(/@keyframes t3-comp-h-m25-ia-spin\{[^}]*\}/)?.[0] ?? "").matchAll(/rotateY\((-?\d+(?:\.\d+)?)deg\)/g)];
+  for (const m of spinRot) ok(Math.abs(Number(m[1])) <= 18, `spin rotateY(${m[1]}deg) must stay <= 18deg`);
+  eq((hybridSrc.match(/\.innerHTML =/g) || []).length, 1, "muse-hybrid keeps strictly 1 innerHTML assignment");
 });

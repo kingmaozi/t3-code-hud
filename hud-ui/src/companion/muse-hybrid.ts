@@ -21,7 +21,7 @@ export const HYBRID_ASSETS = {
 
 const IDLE_ACTS = [
   ["wave", 2400], ["stand", 2800], ["wiggle", 3200],
-  ["hop", 2400], ["cheer", 2600], ["stroll", 3200],
+  ["hop", 2400], ["cheer", 2600], ["spin", 3200],
 ] as const;
 type IdleActName = (typeof IDLE_ACTS)[number][0];
 

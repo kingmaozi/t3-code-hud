@@ -116,7 +116,7 @@ export interface CompanionStatusV3 {
   readonly pid: number | null; readonly backend: string; readonly modelId: string;
   readonly route: CompanionRouteLike | null; readonly memoryEnabled: boolean;
   readonly protocolVersion: number; readonly schemaVersion: number;
-  readonly features: { readonly privateMemory: boolean; readonly grill: boolean; readonly executionPermit: boolean };
+  readonly features: { readonly privateMemory: boolean; readonly grill: boolean; readonly executionPermit: boolean; readonly promptEnrich?: boolean };
 }
 export type CompanionStatus = CompanionStatusV3;
 
@@ -127,7 +127,7 @@ export function narrowStatus(value: unknown): CompanionStatusV3 | null {
     pid: typeof value["pid"] === "number" ? value["pid"] : null,
     backend: str(value["backend"]), modelId: str(value["modelId"]), route: narrowRouteLike(value["route"]),
     memoryEnabled: value["memoryEnabled"] === true, protocolVersion: num(value["protocolVersion"]), schemaVersion: num(value["schemaVersion"]),
-    features: { privateMemory: feat["privateMemory"] === true, grill: feat["grill"] === true, executionPermit: feat["executionPermit"] === true },
+    features: { privateMemory: feat["privateMemory"] === true, grill: feat["grill"] === true, executionPermit: feat["executionPermit"] === true, promptEnrich: feat["promptEnrich"] === true },
   };
 }
 

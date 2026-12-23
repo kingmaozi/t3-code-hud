@@ -24,10 +24,12 @@ use t3_core::SafePathGuard;
 mod analysis;
 mod handoff;
 pub mod prewarm;
+pub(crate) mod prompt_enrich;
 mod socket;
 pub(crate) mod tab_predict;
 pub mod wiki_worker;
 use handoff::ProjectState;
+pub use prompt_enrich::prompt_enrich_schema;
 use socket::{admit_peer, current_euid as socket_current_euid};
 pub use socket::{bind, socket_dir};
 pub use tab_predict::tab_schema;
@@ -668,7 +670,7 @@ impl Service {
             "companion:status" => {
                 let available_backends = crate::runner::detect_available_backends();
                 return Ok(
-                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true,"promptEnrich":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
                 );
             }
             "companion:config:get" => return Ok(json!({"config":*settings})),
@@ -848,14 +850,23 @@ impl Service {
             };
         }
         if matches!(action, "companion:analyze" | "companion:rewrite") {
-            let auto = p
-                .get("automatic")
-                .map(|v| v.as_bool().ok_or(Error::Invalid))
-                .transpose()?
-                .unwrap_or(false);
+            let is_enrich = action == "companion:rewrite"
+                && p.get("mode").and_then(Value::as_str) == Some("enrich");
+            let auto = if is_enrich {
+                false
+            } else {
+                p.get("automatic")
+                    .map(|v| v.as_bool().ok_or(Error::Invalid))
+                    .transpose()?
+                    .unwrap_or(false)
+            };
             let token = queue.begin(auto)?;
             drop(settings);
-            let result = self.analyze(action, p, &scope, cfg, &queue, &token);
+            let result = if is_enrich {
+                prompt_enrich::run_prompt_enrich(self, p, &scope, cfg, &queue, &token)
+            } else {
+                self.analyze(action, p, &scope, cfg, &queue, &token)
+            };
             let mut active = lock(&queue.active)?;
             if active.as_ref().is_some_and(|(t, _)| Arc::ptr_eq(t, &token)) {
                 *active = None;

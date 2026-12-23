@@ -5,7 +5,8 @@ import type { CompanionAdvisorAdvice, CompanionAskTurn, CompanionBotSkillsSettin
 import type { CompanionStrategyCard } from "./protocol-v3";
 import { cleanBossText, parseWikiBoards } from "./drawer-panel";
 import { formatCompanionBodyHtml, plainDraftText, renderChatHistoryHtml, renderDraftStrip, renderOptionCardsHtml } from "./chat-history";
-import { renderChatComposerMarkup, renderChatPaneHead, renderChatTopBar, renderL2PauseBar, renderQuickChips, renderSingleSplitBar } from "./chat-view";
+import { renderChatComposerMarkup, renderChatPaneHead, renderChatTopBar, renderL2PauseBar, renderQuickChips } from "./chat-view";
+import { renderEnrichEntryStrip, renderEnrichWorkspaceHtml, type EnrichResult } from "./prompt-enrich";
 import { renderInlineStudioSettings, type CompanionSettingsViewState } from "./settings-tab";
 import type { CompanionBoundaryRecord, CompanionProjectScan, CompanionProjectScanModule, StudioWikiSnapshot } from "./wiki-panel";
 
@@ -43,73 +44,28 @@ export interface StudioViewData {
 }
 
 export interface BubbleViewModel {
-  readonly tone: BubbleTone;
-  readonly title: string;
-  readonly body: string;
-  readonly routeLabel: string;
-  readonly draftPrompt: string | null;
-  readonly isHandoff?: boolean;
-  readonly refs: readonly string[];
-  readonly primaryLabel: string;
-  readonly secondaryLabel: string;
-  readonly statusText: string | null;
-  readonly evidenceText: string | null;
-  readonly showDraftPreview: boolean;
-  readonly tagTone?: string;
-  readonly skinLabel?: string;
-  readonly loadingText?: string | null;
-  readonly busy?: boolean;
-  readonly errorText?: string | null;
-  readonly turns?: readonly CompanionAskTurn[];
-  readonly askDraft?: string;
-  readonly quickSettingsOpen?: boolean;
-  readonly livelyMotion?: boolean;
-  readonly muted?: boolean;
-  readonly supervising?: boolean;
-  readonly autopilotEnabled?: boolean;
-  readonly autopilotSecs?: number;
-  readonly autopilotRound?: number;
-  readonly autopilotMaxRounds?: number;
-  readonly rounds?: number;
-  readonly maxRounds?: number;
-  readonly advisorEnabled?: boolean;
-  readonly advisorCountsText?: string | null;
-  readonly advisorDisabled?: boolean;
-  readonly advisorDisabledText?: string | null;
-  readonly backendOptions?: readonly (readonly [string, string])[];
-  readonly backendValue?: string;
-  readonly modelOptions?: readonly (readonly [string, string])[];
-  readonly modelValue?: string;
-  readonly effortOptions?: readonly (readonly [string, string])[];
-  readonly effortValue?: string;
-  readonly advice?: CompanionAdvisorAdvice | null;
-  readonly memoryBookOpen?: boolean;
-  readonly memoryBookHtml?: string;
-  readonly anchoredCount?: number;
-  readonly inlineMemoryHtml?: string;
-  readonly ctoMode?: CompanionCtoMode | null;
-  readonly advisorBusy?: boolean;
-  readonly remoteMode?: boolean;
-  readonly docked?: boolean;
-  readonly bodyInTurns?: boolean;
-  readonly chatHistoryHtml?: string;
-  readonly grillHtml?: string;
-  readonly strategyCandidateHtml?: string;
-  readonly strategyMode?: "stable" | "active";
-  readonly memoryAttention?: boolean;
-  readonly botSkills?: CompanionBotSkillsSettings;
-  readonly armoryHtml?: string;
-  readonly discussionHtml?: string;
-  readonly armoryNudgeHtml?: string;
-  readonly adviceView?: boolean;
-  readonly adviceCount?: number;
-  readonly compactLayout?: boolean;
-  readonly historyDraftsHtml?: string;
-  readonly activePage?: StudioPage;
-  readonly studioPageHtml?: string;
-  readonly layoutForm?: CompanionLayoutForm | null;
-  readonly trayExpanded?: boolean;
-  readonly trayCalm?: boolean;
+  readonly tone: BubbleTone; readonly title: string; readonly body: string; readonly routeLabel: string;
+  readonly draftPrompt: string | null; readonly isHandoff?: boolean; readonly refs: readonly string[];
+  readonly primaryLabel: string; readonly secondaryLabel: string; readonly statusText: string | null;
+  readonly evidenceText: string | null; readonly showDraftPreview: boolean; readonly tagTone?: string;
+  readonly skinLabel?: string; readonly loadingText?: string | null; readonly busy?: boolean; readonly errorText?: string | null;
+  readonly turns?: readonly CompanionAskTurn[]; readonly askDraft?: string; readonly quickSettingsOpen?: boolean;
+  readonly livelyMotion?: boolean; readonly muted?: boolean; readonly supervising?: boolean;
+  readonly autopilotEnabled?: boolean; readonly autopilotSecs?: number; readonly autopilotRound?: number; readonly autopilotMaxRounds?: number;
+  readonly rounds?: number; readonly maxRounds?: number; readonly advisorEnabled?: boolean; readonly advisorCountsText?: string | null;
+  readonly advisorDisabled?: boolean; readonly advisorDisabledText?: string | null;
+  readonly backendOptions?: readonly (readonly [string, string])[]; readonly backendValue?: string;
+  readonly modelOptions?: readonly (readonly [string, string])[]; readonly modelValue?: string;
+  readonly effortOptions?: readonly (readonly [string, string])[]; readonly effortValue?: string;
+  readonly advice?: CompanionAdvisorAdvice | null; readonly memoryBookOpen?: boolean; readonly memoryBookHtml?: string;
+  readonly anchoredCount?: number; readonly inlineMemoryHtml?: string; readonly ctoMode?: CompanionCtoMode | null;
+  readonly advisorBusy?: boolean; readonly remoteMode?: boolean; readonly docked?: boolean; readonly bodyInTurns?: boolean;
+  readonly chatHistoryHtml?: string; readonly grillHtml?: string; readonly strategyCandidateHtml?: string;
+  readonly strategyMode?: "stable" | "active"; readonly memoryAttention?: boolean; readonly botSkills?: CompanionBotSkillsSettings;
+  readonly armoryHtml?: string; readonly discussionHtml?: string; readonly armoryNudgeHtml?: string;
+  readonly adviceView?: boolean; readonly adviceCount?: number; readonly enrichView?: boolean; readonly enrichDraft?: string; readonly enrichResult?: EnrichResult | null;
+  readonly compactLayout?: boolean; readonly historyDraftsHtml?: string; readonly activePage?: StudioPage;
+  readonly studioPageHtml?: string; readonly layoutForm?: CompanionLayoutForm | null; readonly trayExpanded?: boolean; readonly trayCalm?: boolean;
 }
 
 export interface BubbleMenuModel {
@@ -204,6 +160,7 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
 
 export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers, traySolo = false): string {
   if (vm.memoryBookOpen) return "";
+  if (vm.enrichView === true) return renderEnrichWorkspaceHtml(vm, helpers);
   const { tr, esc } = helpers;
   const refs = vm.refs.length
     ? `<div class="t3-comp-bubble-refs">${vm.refs.map((r) => `<button type="button" class="t3-comp-bubble-ref" data-bubble-action="evidence" data-ref-id="${esc(r)}">${esc(tr("看原话", "Evidence"))}</button>`).join("")}</div>`
@@ -250,9 +207,10 @@ export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHe
     ? `<button type="button" class="t3-comp-tray-toggle" data-bubble-action="tray-toggle" aria-expanded="${esc(String(vm.trayExpanded === true))}">${esc(vm.trayExpanded ? tr("收起 ▴", "Hide ▴") : tr("展开 ▾", "Expand ▾"))}</button>`
     : "";
   const trayFeedback = traySolo ? (vm.loadingText ? `<div class="t3-comp-bubble-loading"><span>${esc(vm.loadingText)}</span><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="bubble-cancel">${esc(tr("取消", "Cancel"))}</button></div>` : "") + (vm.errorText ? `<p class="t3-comp-bubble-error" role="alert">${esc(vm.errorText)}</p>` : "") : "";
+  const enrichEntry = renderEnrichEntryStrip(tr, esc);
   const askBuddyRow = `<div class="t3-comp-tray-to-chat"><span>${esc(tr("对状态细节有疑问？", "Questions about details?"))}</span><button type="button" class="t3-comp-mbtn soft" data-bubble-action="single-pane-chat">${esc(tr("问问小人 →", "Ask buddy →"))}</button></div>`;
   return `<div class="t3-comp-subhead"><span class="t3-comp-eyebrow">${esc(tr("建议与草稿", "Advice & drafts"))}</span>${calmInline}${badge}${toggleBtn}</div>` +
-    `<div class="t3-comp-tray-body">${trayFeedback}${amberCard}${blueCard}${calmCard}${askBuddyRow}${expandBtn}</div>`;
+    `<div class="t3-comp-tray-body">${trayFeedback}${amberCard}${blueCard}${calmCard}${enrichEntry}${askBuddyRow}${expandBtn}</div>`;
 }
 
 export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
@@ -262,15 +220,18 @@ export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEsc
 export function renderBubbleMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { tr, esc } = helpers;
   const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
-  const isChat = page === "chat", traySolo = isChat && vm.adviceView === true && vm.layoutForm === "single";
+  const isChat = page === "chat", isEnrichOpen = isChat && vm.enrichView === true;
+  const traySolo = isEnrichOpen || (isChat && vm.adviceView === true && vm.layoutForm === "single");
   const trayHtml = isChat ? renderBubbleTrayMarkup(vm, helpers, traySolo) : "";
   const trayCards = Number(trayHtml.includes('class="t3-comp-tray-card is-amber"')) + Number(trayHtml.includes('class="t3-comp-tray-card is-blue"'));
-  const effAdvice = isChat ? (trayCards > 0 ? Math.max(vm.adviceCount ?? 0, trayCards) : 0) : vm.adviceCount, viewVm = effAdvice === vm.adviceCount ? vm : { ...vm, adviceCount: effAdvice };
-  const formCls = vm.layoutForm ? ` is-form-${vm.layoutForm}` : "", calmNow = isChat && (vm.trayCalm ?? (trayHtml.includes('class="t3-comp-tray-calm"') && !trayHtml.includes('class="t3-comp-tray-card ')));
-  const calmCls = calmNow && vm.trayExpanded !== true ? " is-tray-calm" : calmNow && vm.trayExpanded === true ? " is-tray-expanded" : "", singleCls = vm.adviceView === true ? " is-single-advice" : " is-single-chat";
+  const effAdvice = isEnrichOpen ? vm.adviceCount : isChat ? (trayCards > 0 ? Math.max(vm.adviceCount ?? 0, trayCards) : 0) : vm.adviceCount;
+  const viewVm = effAdvice === vm.adviceCount ? vm : { ...vm, adviceCount: effAdvice };
+  const formCls = vm.layoutForm ? ` is-form-${vm.layoutForm}` : "", calmNow = isChat && !isEnrichOpen && (vm.trayCalm ?? (trayHtml.includes('class="t3-comp-tray-calm"') && !trayHtml.includes('class="t3-comp-tray-card ')));
+  const calmCls = calmNow && vm.trayExpanded !== true ? " is-tray-calm" : calmNow && vm.trayExpanded === true ? " is-tray-expanded" : "";
+  const singleCls = isEnrichOpen ? " is-enrich-open" : vm.adviceView === true ? " is-single-advice" : " is-single-chat";
   const cls = `t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"} is-wide${isChat ? "" : " is-board-open"}${formCls}${calmCls}${singleCls}`;
   return `<div class="${cls}" role="dialog" aria-label="${esc(viewVm.title)}">` +
-    `<div class="t3-comp-topbar-slot">${renderBubbleTopMarkup(viewVm, helpers)}${renderSingleSplitBar(viewVm, helpers)}</div>` +
+    `<div class="t3-comp-topbar-slot">${renderBubbleTopMarkup(viewVm, helpers)}</div>` +
     `<div class="t3-comp-split-body">` +
     `<div class="t3-comp-pane-chat" role="region" aria-label="${esc(tr("侧边私聊", "Side-chat"))}">` +
     `<div class="t3-comp-bubble-dynamic">${renderBubbleDynamicMarkup(viewVm, helpers, traySolo)}</div>` +

@@ -257,6 +257,7 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
           const v = (target as HTMLInputElement).value;
           if (target.getAttribute?.("data-memory-edit-input") === "true") flow?.setEditDraft(typeof v === "string" ? v : "");
           else if (target.getAttribute?.("data-steward-rule-input") === "true") flow?.setRuleDraft(typeof v === "string" ? v : "");
+          else if (target.getAttribute?.("data-enrich-input") === "true") flow?.setEnrichDraft(typeof v === "string" ? v : "");
           else flow?.setAskDraft(typeof v === "string" ? v : "");
         },
         onBubbleChange: (target) => { flow?.handleQuickChange(target); },

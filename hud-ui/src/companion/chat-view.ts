@@ -13,6 +13,7 @@ import {
 import type { MascotMicroPill } from "./mascot-anchor";
 import { extractProseOptions, plainDraftText, type CompanionChatTurn } from "./chat-history";
 import { isBotSkillDisabled, QUICK_BOT_ACTIONS } from "./armory-menu";
+import { renderPrimaryViewButtons, renderTwoTierTopBar } from "./prompt-enrich";
 
 export function fillBlockLabel(reason: FillBlockReason, tr: (zh: string, en: string) => string): string {
   switch (reason) {
@@ -138,41 +139,14 @@ export function optionsHtml(
 }
 
 export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  const { tr, esc } = helpers;
-  const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
-  const hasAlert = Boolean(vm.adviceCount && vm.adviceCount > 0) || vm.memoryAttention === true;
-  const navItems: readonly (readonly [string, string, string])[] = [
-    ["chat", "侧聊", "Chat"], ["arch", "架构", "Arch"], ["reqs", "功能", "Features"],
-    ["rules", "边界", "Rules"], ["changes", "改动", "Changes"], ["memory", "记忆", "Memory"],
-  ];
-  const navHtml = navItems.map(([key, zh, en]) => {
-    const on = page === key;
-    const alertCls = key === "chat" && hasAlert ? " has-alert" : "";
-    return `<button type="button" class="t3-comp-nav-btn${on ? " on" : ""}${alertCls}" role="tab" tabindex="${on ? "0" : "-1"}" data-bubble-action="nav-page" data-page="${esc(key)}" aria-selected="${esc(String(on))}">${esc(tr(zh, en))}</button>`;
-  }).join("");
-  const liveLabel = vm.remoteMode === true ? tr("只读旁听", "Read-only") : tr("旁听中", "Listening");
-  const setOn = page === "settings";
-  const curForm = vm.layoutForm ?? "single";
-  const formSeg = `<div class="t3-comp-form-seg" role="group" aria-label="${esc(tr("展示形式", "Layout form"))}">` +
-    ([["suggest", "框", "Box", "轻量建议框", "Compact advice box"], ["single", "单", "1C", "单栏工作台（默认）", "Single-column workbench"], ["dual", "双", "2C", "双栏工作台", "Dual-column workbench"]] as const).map(([k, zh, en, tzh, ten]) =>
-      `<button type="button" class="t3-comp-form-btn${curForm === k ? " on" : ""}" data-bubble-action="layout-form" data-form="${k}" aria-pressed="${esc(String(curForm === k))}" title="${esc(tr(tzh, ten))}">${esc(tr(zh, en))}</button>`).join("") +
-    `</div>`;
-  return `<header class="t3-comp-topbar">` +
-    `<span class="t3-comp-suggest-title">${esc(tr("建议框", "Advice"))}</span>` +
-    `<nav class="t3-comp-nav" role="tablist" aria-label="${esc(tr("工作台页面", "Studio pages"))}">${navHtml}</nav>` +
-    `<div class="t3-comp-top-right">` +
-    `<span class="t3-comp-live-chip"><span class="t3-comp-live-dot" aria-hidden="true"></span>${esc(liveLabel)}</span>` +
-    formSeg +
-    `<button type="button" class="t3-comp-icon-btn${setOn ? " on" : ""}" data-bubble-action="nav-page" data-page="settings" title="${esc(tr("设置（底座与模型）", "Settings (provider & model)"))}" aria-label="${esc(tr("设置", "Settings"))}" aria-pressed="${esc(String(setOn))}">⚙</button>` +
-    `<button type="button" class="t3-comp-icon-btn" data-bubble-action="close" title="${esc(tr("收起", "Close"))}" aria-label="${esc(tr("收起", "Close"))}">×</button>` +
-    `</div></header>`;
+  return renderTwoTierTopBar(vm, helpers);
 }
 
 export const SPLIT_VIZ_CSS: string = [
   `.t3-comp-topbar-inner{display:flex;flex-direction:column;min-width:0}`,
   `.t3-comp-single-tabs{display:none;flex:none;align-items:center;gap:4px;padding:6px 10px;border-bottom:1px solid var(--t3-comp-border);background:var(--t3-comp-bg)}`,
   `.t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-single-tabs,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open) .t3-comp-single-tabs{display:flex}`,
-  `.t3-comp-bubble.is-form-dual .t3-comp-single-tabs,.t3-comp-bubble.is-form-suggest .t3-comp-single-tabs,.t3-comp-bubble.is-board-open .t3-comp-single-tabs{display:none}`,
+  `.t3-comp-bubble.is-form-suggest .t3-comp-single-tabs,.t3-comp-bubble.is-board-open .t3-comp-single-tabs{display:none}`,
   `.t3-comp-stab{flex:1 1 0;min-width:0;height:28px;border:1px solid transparent;border-radius:999px;background:rgba(127,127,127,.07);color:var(--t3-comp-secondary);font:600 12px/1 inherit;display:inline-flex;align-items:center;justify-content:center;padding:0 10px;cursor:pointer;white-space:nowrap;transition:background .14s ease,color .14s ease,border-color .14s ease,box-shadow .14s ease}`,
   `.t3-comp-stab:hover{color:var(--t3-comp-ink);background:rgba(127,127,127,.12)}`,
   `.t3-comp-stab.on{background:var(--t3-comp-bg);color:var(--t3-comp-ink);border-color:var(--t3-comp-border);box-shadow:0 1px 3px rgba(15,23,42,.09)}`,
@@ -200,13 +174,7 @@ export const SPLIT_VIZ_CSS: string = [
 ].join("\n");
 
 export function renderSingleSplitButtons(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  const { tr, esc } = helpers;
-  const count = Number.isFinite(vm.adviceCount) && (vm.adviceCount ?? 0) > 0 ? Math.floor(vm.adviceCount!) : 0;
-  const adviceOn = vm.adviceView === true;
-  const adviceAria = count > 0 ? tr(`建议与拍板（${count} 项待看）`, `Advice & decisions (${count} pending)`) : tr("建议与拍板（平稳）", "Advice & decisions (calm)");
-  const adviceAttr = count > 0 ? ` data-advice-count="${esc(count)}"` : "";
-  return `<button type="button" class="t3-comp-stab${adviceOn ? " on" : ""}${count > 0 ? " is-has-advice" : " is-calm"}" data-bubble-action="view-advice"${adviceAttr} aria-pressed="${esc(String(adviceOn))}" aria-label="${esc(adviceAria)}">${esc(tr("建议与拍板", "Advice"))}</button>` +
-    `<button type="button" class="t3-comp-stab${adviceOn ? "" : " on"}" data-bubble-action="single-pane-chat" aria-pressed="${esc(String(!adviceOn))}">${esc(tr("侧边私聊", "Side-chat"))}</button>`;
+  return renderPrimaryViewButtons(vm, helpers);
 }
 
 export function renderSingleSplitBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {

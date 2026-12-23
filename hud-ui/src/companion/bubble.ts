@@ -2,10 +2,11 @@
 // automatic completes stay silent. Every dynamic string passes ctx.esc.
 
 import type { CompanionFinal, CompanionRoute } from "./types";
-import { draftLabel, renderSingleSplitButtons } from "./chat-view";
+import { draftLabel, renderL2PauseBar } from "./chat-view";
+import { createTwoTierTopBarShell, type TopBarShell } from "./prompt-enrich";
 import { plainDraftText } from "./chat-history";
 import { syncBubblePlacementClasses } from "./mascot-anchor";
-import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, renderBubbleTopMarkup, renderBubbleTrayMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel, type CompanionLayoutForm } from "./bubble-render";
+import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, renderBubbleTrayMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel, type CompanionLayoutForm } from "./bubble-render";
 
 export type { BubbleEscHelpers, BubbleMenuModel, BubbleTone, BubbleViewModel };
 export { renderBubbleMarkup, renderBubbleMenuMarkup };
@@ -113,7 +114,7 @@ function bubbleInputOf(host: HTMLElement): HTMLInputElement | null {
 
 interface BubbleShell {
   readonly root: HTMLElement; readonly handle: HTMLElement;
-  readonly topbarSlot: HTMLElement; readonly topbarInner: HTMLElement; readonly singleTabsSlot: HTMLElement; readonly splitBody: HTMLElement; readonly pageSlot: HTMLElement;
+  readonly topbarSlot: HTMLElement; readonly topbarShell: TopBarShell; readonly splitBody: HTMLElement; readonly pageSlot: HTMLElement;
   readonly paneChat: HTMLElement; readonly paneTray: HTMLElement;
   readonly dynamic: HTMLElement; readonly armorySlot: HTMLElement;
   readonly form: HTMLElement; readonly input: HTMLInputElement; readonly slashBtn: HTMLButtonElement;
@@ -145,7 +146,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   let shell: BubbleShell | null = null;
   let dragCleanup: (() => void) | null = null;
   let outsideCleanup: (() => void) | null = null;
-  let lastTurnsCount = 0, lastTopbarHtml: string | null = null, lastSingleTabsHtml: string | null = null, lastDynamicHtml: string | null = null, lastTrayHtml: string | null = null, lastPageHtml: string | null = null, lastArmoryHtml = "";
+  let lastTurnsCount = 0, lastDynamicHtml: string | null = null, lastTrayHtml: string | null = null, lastPageHtml: string | null = null, lastArmoryHtml = "";
 
   const endDrag = (): void => {
     const fn = dragCleanup;
@@ -204,9 +205,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       };
     });
     const topbarSlot = makeEl("div", "t3-comp-topbar-slot");
-    const topbarInner = makeEl("div", "t3-comp-topbar-inner");
-    const singleTabsSlot = makeEl("div", "t3-comp-single-tabs", { role: "group", "aria-label": opts.tr("单栏视图切换", "Single-column view") });
-    topbarSlot.appendChild(topbarInner); topbarSlot.appendChild(singleTabsSlot);
+    const topbarShell = createTwoTierTopBarShell(topbarSlot, renderL2PauseBar);
     const splitBody = makeEl("div", "t3-comp-split-body");
     const pageSlot = makeEl("div", "t3-comp-page-slot");
     const paneChat = makeEl("div", "t3-comp-pane-chat", { role: "region", "aria-label": opts.tr("侧边私聊", "Side-chat") });
@@ -228,8 +227,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     splitBody.appendChild(paneChat); splitBody.appendChild(paneTray); splitBody.appendChild(pageSlot);
     root.appendChild(handle); root.appendChild(topbarSlot); root.appendChild(splitBody);
     host.appendChild(root);
-    shell = { root, handle, topbarSlot, topbarInner, singleTabsSlot, splitBody, pageSlot, paneChat, paneTray, dynamic, armorySlot, form, input, slashBtn, askBtn };
-    lastTopbarHtml = null; lastSingleTabsHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
+    shell = { root, handle, topbarSlot, topbarShell, splitBody, pageSlot, paneChat, paneTray, dynamic, armorySlot, form, input, slashBtn, askBtn };
+    lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
     return shell;
   };
 
@@ -269,7 +268,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     if (!target) return;
     if (target.getAttribute?.("data-discussion-custom-input") === "true") { opts.onBubbleAction?.("discussion-custom-input", target); return; }
     if (target.getAttribute?.("data-studio-rule-input") === "true") { opts.onBubbleAction?.("studio-rule-input", target); return; }
-    if (["data-bubble-input", "data-steward-rule-input", "data-memory-edit-input"].some(attr => target.getAttribute?.(attr) === "true")) opts.onBubbleInput?.(target);
+    if (["data-bubble-input", "data-steward-rule-input", "data-memory-edit-input", "data-enrich-input"].some(attr => target.getAttribute?.(attr) === "true")) opts.onBubbleInput?.(target);
   };
 
   const onChange = (event: Event): void => {
@@ -303,6 +302,9 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       event.preventDefault?.(); event.stopPropagation?.(); nextTab.focus?.();
       if (act) opts.onBubbleAction?.(act, nextTab);
       return;
+    }
+    if (key === "Enter" && target.getAttribute?.("data-enrich-input") === "true" && ((event as KeyboardEvent).metaKey || (event as KeyboardEvent).ctrlKey)) {
+      event.preventDefault?.(); opts.onBubbleAction?.("enrich-run", target); return;
     }
     if (key !== "Enter") return;
     if (target.getAttribute?.("data-steward-rule-input") === "true") {
@@ -354,7 +356,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
 
   function hide(): void {
     endDrag(); visible = false; lastDocked = false; lastLayoutForm = undefined; shell = null;
-    lastTopbarHtml = null; lastSingleTabsHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = ""; lastTurnsCount = 0;
+    lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = ""; lastTurnsCount = 0;
     host.innerHTML = "";
   }
 
@@ -383,9 +385,11 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     s.root.classList?.toggle?.("is-wide", true);
     s.root.classList?.toggle?.("is-compact", false);
     s.root.classList?.toggle?.("is-board-open", !isChat);
-    const isAdviceView = vm.adviceView === true;
+    const isEnrichOpen = isChat && vm.enrichView === true;
+    const isAdviceView = !isEnrichOpen && vm.adviceView === true;
+    s.root.classList?.toggle?.("is-enrich-open", isEnrichOpen);
     s.root.classList?.toggle?.("is-single-advice", isAdviceView);
-    s.root.classList?.toggle?.("is-single-chat", !isAdviceView);
+    s.root.classList?.toggle?.("is-single-chat", !isEnrichOpen && !isAdviceView);
     s.root.setAttribute("aria-label", vm.title);
     setHidden(s.splitBody, false);
     setHidden(s.paneChat, false);
@@ -400,15 +404,12 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     if (vm.layoutForm !== undefined && lastLayoutForm !== undefined && vm.layoutForm !== lastLayoutForm && s.root.style) s.root.style.width = "";
     if (vm.layoutForm !== undefined) lastLayoutForm = vm.layoutForm;
     syncBubblePlacementClasses(s.root, host.parentElement, vm.layoutForm === undefined ? undefined : vm.layoutForm);
-    const traySolo = isChat && vm.adviceView === true && Boolean(s.root.classList?.contains?.("is-form-single") || s.root.classList?.contains?.("is-stacked"));
+    const traySolo = isEnrichOpen || (isChat && vm.adviceView === true && Boolean(s.root.classList?.contains?.("is-form-single") || s.root.classList?.contains?.("is-stacked")));
     const helpers = { tr: opts.tr, esc: opts.esc }, nextTrayHtml = isChat ? renderBubbleTrayMarkup(vm, helpers, traySolo) : "";
     const trayCards = Number(nextTrayHtml.includes('class="t3-comp-tray-card is-amber"')) + Number(nextTrayHtml.includes('class="t3-comp-tray-card is-blue"'));
-    const effAdvice = isChat ? (trayCards > 0 ? Math.max(vm.adviceCount ?? 0, trayCards) : 0) : vm.adviceCount, viewVm = effAdvice === vm.adviceCount ? vm : { ...vm, adviceCount: effAdvice };
-    const nextTopbarHtml = renderBubbleTopMarkup(viewVm, helpers);
-    if (nextTopbarHtml !== lastTopbarHtml) { s.topbarInner.innerHTML = nextTopbarHtml; lastTopbarHtml = nextTopbarHtml; syncBubblePlacementClasses(s.root, host.parentElement, vm.layoutForm === undefined ? undefined : vm.layoutForm); }
-    setHidden(s.singleTabsSlot, !isChat);
-    const nextSingleTabsHtml = isChat ? renderSingleSplitButtons(viewVm, helpers) : "";
-    if (nextSingleTabsHtml !== lastSingleTabsHtml) { s.singleTabsSlot.innerHTML = nextSingleTabsHtml; lastSingleTabsHtml = nextSingleTabsHtml; }
+    const effAdvice = isEnrichOpen ? vm.adviceCount : isChat ? (trayCards > 0 ? Math.max(vm.adviceCount ?? 0, trayCards) : 0) : vm.adviceCount, viewVm = effAdvice === vm.adviceCount ? vm : { ...vm, adviceCount: effAdvice };
+    s.topbarShell.update(viewVm, helpers);
+    syncBubblePlacementClasses(s.root, host.parentElement, vm.layoutForm === undefined ? undefined : vm.layoutForm);
     const nextTurnsCount = vm.turns?.length ?? 0;
     const nextDynamicHtml = renderBubbleDynamicMarkup(viewVm, helpers, traySolo);
     if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
@@ -420,17 +421,18 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       if (lastPageHtml !== null) { s.pageSlot.innerHTML = ""; lastPageHtml = null; }
       if (nextTrayHtml !== lastTrayHtml) {
         const active = host.ownerDocument.activeElement as HTMLInputElement | null;
-        const customFocus = active && s.paneTray.contains(active) && active.getAttribute?.("data-discussion-custom-input") === "true";
+        const focusAttr = active && s.paneTray.contains(active)
+          ? ["data-discussion-custom-input", "data-enrich-input"].find(attr => active.getAttribute?.(attr) === "true") : null;
         const start = active?.selectionStart, end = active?.selectionEnd;
         s.paneTray.innerHTML = nextTrayHtml; lastTrayHtml = nextTrayHtml;
-        if (customFocus) {
-          const next = s.paneTray.querySelector<HTMLInputElement>('[data-discussion-custom-input="true"]');
+        if (focusAttr) {
+          const next = s.paneTray.querySelector<HTMLInputElement>(`[${focusAttr}="true"]`);
           next?.focus?.({ preventScroll: true });
           if (next && start != null) { if (typeof next.setSelectionRange === "function") next.setSelectionRange(start, end ?? start); else { next.selectionStart = start; next.selectionEnd = end ?? start; } }
         }
       }
-      const isCalm = nextTrayHtml.includes('class="t3-comp-tray-calm"') && !nextTrayHtml.includes('class="t3-comp-tray-card ');
-      const calmNow = vm.trayCalm ?? isCalm;
+      const isCalm = !isEnrichOpen && nextTrayHtml.includes('class="t3-comp-tray-calm"') && !nextTrayHtml.includes('class="t3-comp-tray-card ');
+      const calmNow = !isEnrichOpen && (vm.trayCalm ?? isCalm);
       s.root.classList?.toggle?.("is-tray-calm", calmNow && vm.trayExpanded !== true);
       s.root.classList?.toggle?.("is-tray-expanded", calmNow && vm.trayExpanded === true);
     } else {
@@ -488,7 +490,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.removeEventListener("input", onInput);
       host.removeEventListener("change", onChange);
       host.removeEventListener("keydown", onKeydown);
-      shell = null; lastTopbarHtml = null; lastSingleTabsHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
+      shell = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
       lastDocked = false; lastLayoutForm = undefined; lastTurnsCount = 0;
       host.innerHTML = "";
       visible = false;
