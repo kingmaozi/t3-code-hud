@@ -405,13 +405,12 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       const mascotRight = Math.max(rect.right, hostLeft + (skin === "muse-3d" ? 40 : 64));
       const obstacleLeft = findRightObstacleLeft(doc, view, mascotRight, vw);
       const clearRightEdge = obstacleLeft < vw ? Math.floor(obstacleLeft - 12) : Math.floor(vw - 12);
-      const rightOffset = Math.max(12, Math.round(vw - clearRightEdge));
       rightAvail = Math.max(0, Math.floor(clearRightEdge - mascotRight - 12));
-      host.style.setProperty?.("--t3-comp-right-offset", `${rightOffset}px`);
       host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(120, Math.min(276, Math.floor(clearRightEdge - mascotRight) - 44))}px`);
-      if (rightAvail >= 400) {
+      const panelRightAvail = Math.max(0, Math.floor(vw - mascotRight - 24));
+      if (panelRightAvail >= 400) {
         host.dataset["bubblePlacement"] = "right";
-        host.style.setProperty?.("--t3-comp-right-w", `${Math.min(920, rightAvail)}px`);
+        host.style.setProperty?.("--t3-comp-right-w", `${Math.min(920, panelRightAvail)}px`);
       } else {
         host.dataset["bubblePlacement"] = "above";
         host.style.setProperty?.("--t3-comp-above-bottom", `${Math.max(162, Math.round(vh - hostTop + 14))}px`);

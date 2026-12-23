@@ -13384,7 +13384,7 @@ test("V71-03: calm tray folds into compact 36px green bar in single mode, toggle
     ".t3-comp-bubble.is-form-suggest", ".t3-comp-bubble.is-wide.is-form-single", ".t3-comp-bubble.is-wide.is-right-dock.is-form-dual",
     ".t3-comp-bubble.is-right-dock.is-stacked.is-board-open .t3-comp-pane-chat,.t3-comp-bubble.is-form-single.is-board-open .t3-comp-pane-chat{flex:0 0 auto;min-height:0;border-right:0}",
     ".t3-comp-bubble.is-form-single .t3-comp-tray-toggle,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-tray-toggle{display:inline-flex}",
-    ".t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-pane-tray{order:-1;flex:0 1 auto;max-height:42%;border-bottom:1px solid var(--t3-comp-border)}",
+    ".t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-pane-tray{order:-1;flex:0 1 auto;min-height:0;max-height:min(42%,260px);overflow:hidden;border-bottom:1px solid var(--t3-comp-border)}",
     ".t3-comp-bubble.is-right-dock.is-stacked .t3-comp-nav{gap:2px;overflow-x:auto;scrollbar-width:none}"
   );
   excludes(css, "flex:1 1 44%", "min-height:210px", "flex:1 1 56%");
@@ -13789,7 +13789,7 @@ test("V72-03: claude-pixel keeps Wave2A R2 listener counts, avoids innerHTML reb
 });
 
 // ---- V73: Right sidebar obstacle avoidance, 50% Muse 3D parity, and boss 4-card + full memory view ----
-test("V73-01: right sidebar avoidance sets right-offset, switches panel above-mascot, shrinks fan strip, restores when hidden, and prevents topbar clip", async t => {
+test("V73-01: panel always docks right over 会话详情 while fan strip shrinks to avoid it, restores when hidden, and prevents topbar clip", async t => {
   const h = createHarness({ rpcHandler(a, p) {
     if (a === "companion:thread:state") {
       return {
@@ -13824,40 +13824,46 @@ test("V73-01: right sidebar avoidance sets right-offset, switches panel above-ma
 
   const host = h.document.getElementById("t3-comp-mascot-host");
   const fanHost = host.querySelector(".t3-comp-fan-host");
-  eq(host.style.getPropertyValue("--t3-comp-right-offset"), "304px", "right offset avoids 会话详情 (left=1789)");
-  eq(host.dataset.bubblePlacement, "above", "rightAvail < 400 switches bubble to above-mascot");
+  eq(host.dataset.bubblePlacement, "right", "panel stays right-docked over 会话详情 when full window right space >= 400");
+  eq(host.style.getPropertyValue("--t3-comp-right-w"), "516px", "right dock width uses full viewport (2081 - 1541 - 24 = 516)");
+  eq(host.style.getPropertyValue("--t3-comp-right-offset"), "", "retired --t3-comp-right-offset is not set");
   eq(fanHost.hidden, false, "fan strip stays visible with 224px clearance (>=164px)");
+  eq(host.style.getPropertyValue("--t3-comp-fan-max-w"), "192px", "fan strip shrinks to avoid 会话详情 (1777 - 1541 - 44 = 192)");
   const fanMaxW = Number.parseFloat(host.style.getPropertyValue("--t3-comp-fan-max-w"));
   const hostLeft = Number.parseFloat(host.style.left);
   ok(fanMaxW >= 120 && hostLeft + 40 + 10 + 28 + fanMaxW < 1789, `fan right edge must stay left of 1789 (maxW=${fanMaxW}, hostLeft=${hostLeft})`);
 
   openBubble(h); await sleep(20);
   const root = bubble(h).querySelector(".t3-comp-bubble");
-  ok(root.classList.contains("is-above-mascot") && !root.classList.contains("is-right-dock"), "bubble avoids 会话详情 via is-above-mascot");
+  ok(root.classList.contains("is-right-dock") && !root.classList.contains("is-above-mascot"), "bubble stays is-right-dock over 会话详情");
   bubble(h).dispatch("click", { target: root.querySelector('[data-bubble-action="close"]') }); await sleep(20);
 
-  // Hiding 会话详情 restores right-dock and 12px offset.
+  // Hiding 会话详情 restores fan strip max-w to 276px while panel remains right-dock.
   aside.hidden = true;
   h.fireWindow("resize", {}); await sleep(30);
-  eq(host.style.getPropertyValue("--t3-comp-right-offset"), "12px", "hidden sidebar restores 12px offset");
-  eq(host.dataset.bubblePlacement, "right", "hidden sidebar restores right dock");
+  eq(host.style.getPropertyValue("--t3-comp-fan-max-w"), "276px", "hidden sidebar restores 276px fan width");
+  eq(host.dataset.bubblePlacement, "right", "hidden sidebar keeps right dock");
+  eq(host.style.getPropertyValue("--t3-comp-right-w"), "516px", "hidden sidebar keeps 516px right dock width");
   openBubble(h); await sleep(20);
   ok(bubble(h).querySelector(".t3-comp-bubble").classList.contains("is-right-dock"), "reopened bubble docks right");
 
-  // CSS guards for right-offset anchoring and unclipped topbar ⚙/×.
+  // CSS guards for fixed right:12px anchoring, z-index:30 overlay, and unclipped topbar ⚙/×.
   const css = cssOf(h);
   includes(css,
-    "right:var(--t3-comp-right-offset,12px)",
-    "max-width:calc(100vw - var(--t3-comp-right-offset,12px) - 12px)",
+    "right:12px",
+    "max-width:calc(100vw - 24px)",
+    "z-index:30",
     ".t3-comp-nav{display:flex;align-items:center;gap:3px;flex:1 1 auto;min-width:0;overflow-x:auto;scrollbar-width:none}",
     ".t3-comp-bubble.is-form-single .t3-comp-topbar,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-topbar{padding:0 10px;gap:6px;height:46px}",
     ".t3-comp-bubble.is-form-single .t3-comp-icon-btn,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-icon-btn{width:26px;height:26px}"
   );
+  excludes(css, "--t3-comp-right-offset");
   // Computed opacity:0 / display:none sidebar must also be ignored.
   aside.hidden = false;
   h.window.getComputedStyle = el => el === aside ? { display: "block", visibility: "visible", opacity: "0" } : { display: "block", visibility: "visible", opacity: "1" };
   h.fireWindow("resize", {}); await sleep(30);
-  eq(host.style.getPropertyValue("--t3-comp-right-offset"), "12px", "opacity:0 sidebar ignored");
+  eq(host.style.getPropertyValue("--t3-comp-fan-max-w"), "276px", "opacity:0 sidebar ignored");
+  eq(host.dataset.bubblePlacement, "right", "opacity:0 sidebar keeps right dock");
 });
 
 test("V73-02: Muse 3D scales to exact 50% (40x37) with fan strip, 3D aim CSS, and poke reaction on fill", async t => {
@@ -13975,4 +13981,88 @@ test("V73-03: memory tab shows 4 boss core cards, drops fake placeholders, and r
   excludes(slot.innerHTML, "t3-comp-memory-book");
   bubble(h).dispatch("click", { target: slot.querySelector('[data-bubble-action="studio-raw-memory-toggle"]') }); await sleep(20);
   includes(slot.innerHTML, "t3-comp-memory-book");
+});
+
+test("V73-04: overflow:clip, z-index:30, locked topbar-slot, clipped split-body/tray, explicit above-mascot height, and 3 long drafts keep all nav tabs intact", async t => {
+  const longLine = "请先核对全部边界条件、确认单文件行数未超上限、补齐先红后绿契约单测，再汇报实测哈希与结论。";
+  const threeDraftTurns = [
+    { id: 1, role: "user", text: "第一问", createdAtMs: 1700000000000 },
+    { id: 2, role: "assistant", text: "建议一正文", draftPrompt: `【大白话目标（可直接改）】${longLine}（草稿 1）\n【给执行 AI 的技术明细】明细 1`, createdAtMs: 1700000060000 },
+    { id: 3, role: "user", text: "第二问", createdAtMs: 1700000120000 },
+    { id: 4, role: "assistant", text: "建议二正文", draftPrompt: `【大白话目标（可直接改）】${longLine}（草稿 2）\n【给执行 AI 的技术明细】明细 2`, createdAtMs: 1700000180000 },
+    { id: 5, role: "user", text: "第三问", createdAtMs: 1700000240000 },
+    { id: 6, role: "assistant", text: "建议三正文", draftPrompt: `【大白话目标（可直接改）】${longLine}（草稿 3）\n【给执行 AI 的技术明细】明细 3`, createdAtMs: 1700000300000 },
+  ];
+  const h = createHarness({ rpcHandler: w5bHistoryRpc(threeDraftTurns) });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 1100;
+  h.window.innerHeight = 900;
+  h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+
+  const m = h.mountComposer();
+  m.shell._rect = { width: 600, height: 80, top: 500, right: 900, bottom: 580, left: 300, x: 300, y: 500 };
+  h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+
+  openBubble(h); await flushRpc(); await sleep(40);
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(host && root, "host and bubble root mounted");
+  eq(host.dataset.bubblePlacement, "above", "true narrow viewport (1100 - 900 - 24 < 400) uses above placement");
+  ok(root.classList.contains("is-above-mascot"), "bubble applies is-above-mascot");
+
+  const tray = root.querySelector(".t3-comp-pane-tray");
+  ok(tray, "tray pane present");
+  eq((tray.innerHTML.match(/class="t3-comp-draft-strip"/g) || []).length, 3, "all 3 long draft cards rendered in tray");
+
+  const topSlot = root.querySelector(".t3-comp-topbar-slot");
+  ok(topSlot, "topbar-slot present with 3 long drafts in above mode");
+  const topHtml = topSlot.innerHTML;
+  includes(topHtml, 'class="t3-comp-topbar"', "侧聊", "架构", "功能", "边界", "改动", "记忆", "⚙", "×");
+  for (const page of ["chat", "arch", "reqs", "rules", "changes", "memory", "settings"]) {
+    includes(topHtml, `data-bubble-action="nav-page" data-page="${page}"`);
+  }
+  includes(topHtml, 'data-bubble-action="close"');
+
+  const css = cssOf(h);
+  const ruleBody = sel => {
+    const escaped = sel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return css.match(new RegExp(`${escaped}\\{([^}]*)\\}`))?.[1] ?? "";
+  };
+  includes(ruleBody(".t3-comp-bubble.is-floating.is-wide"), "overflow:hidden", "overflow:clip");
+  includes(ruleBody(".t3-comp-bubble.is-sidechat.is-wide"), "overflow:hidden", "overflow:clip");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30", "overflow:hidden", "overflow:clip");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-above-mascot"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30", "overflow:hidden", "overflow:clip", "height:min(620px,");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock.is-form-dual"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock.is-form-suggest"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30", "height:auto");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-above-mascot.is-form-suggest"), "right:12px", "max-width:calc(100vw - 24px)", "z-index:30", "height:auto");
+  includes(ruleBody(".t3-comp-topbar-slot"), "flex:0 0 auto", "position:relative", "z-index:3", "background:var(--t3-comp-bg)");
+  includes(ruleBody(".t3-comp-split-body"), "overflow:hidden", "min-height:0", "flex:1 1 0");
+  includes(ruleBody(".t3-comp-bubble.is-form-single .t3-comp-split-body"), "overflow:hidden", "min-height:0");
+  includes(ruleBody(".t3-comp-bubble.is-right-dock.is-stacked .t3-comp-split-body"), "overflow:hidden", "min-height:0");
+  includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-split-body"), "overflow:hidden", "min-height:0");
+  includes(ruleBody(".t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-pane-tray"), "overflow:hidden", "max-height:min(42%,260px)");
+  includes(ruleBody(".t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open) .t3-comp-pane-tray"), "overflow:hidden", "max-height:min(42%,260px)");
+  includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-pane-tray"), "overflow:hidden", "max-height:min(220px,calc(100vh - 260px))");
+  includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-pane-chat"), "flex:0 1 auto", "min-height:0", "overflow:hidden");
+  includes(ruleBody(".t3-comp-armory-slot[hidden]"), "display:none!important");
+  includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-armory-slot"), "height:auto", "flex:0 1 auto", "min-height:0", "margin:6px 10px 0", "display:flex", "flex-direction:column");
+  includes(ruleBody(".t3-comp-bubble.is-form-suggest .t3-comp-armory-menu"), "position:static", "left:auto", "right:auto", "bottom:auto", "flex:0 1 auto", "min-height:0", "max-height:min(200px,calc(100vh - 260px))", "box-shadow:none");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-above-mascot:not(.is-form-suggest) .t3-comp-armory-menu"), "max-height:max(120px,min(320px,calc(var(--t3-comp-above-max-h,calc(100vh - 240px)) - 144px)))");
+  includes(ruleBody(".t3-comp-bubble.is-wide.is-right-dock:not(.is-form-suggest) .t3-comp-armory-menu"), "max-height:max(120px,min(320px,calc(100vh - 220px)))");
+
+  // In suggest mode, opening "/" reveals /scout and /grill in-flow and closing restores hidden.
+  const suggestBtn = topSlot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "suggest");
+  ok(suggestBtn, "suggest layout button present");
+  bubble(h).dispatch("click", { target: suggestBtn }); await sleep(20);
+  ok(root.classList.contains("is-form-suggest"), "switched to suggest mode");
+  const armorySlot = root.querySelector(".t3-comp-armory-slot");
+  ok(armorySlot, "armory slot present");
+  eq(armorySlot.hidden, true, "armory slot starts hidden in suggest mode");
+  bubbleAction(h, "open-armory"); await sleep(20);
+  eq(armorySlot.hidden, false, "open-armory shows armory slot in suggest mode");
+  includes(armorySlot.innerHTML, "/scout", "/grill");
+  bubbleAction(h, "open-armory"); await sleep(20);
+  eq(armorySlot.hidden, true, "second open-armory hides armory slot in suggest mode");
 });
