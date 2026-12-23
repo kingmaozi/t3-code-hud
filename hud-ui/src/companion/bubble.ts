@@ -2,7 +2,7 @@
 // automatic completes stay silent. Every dynamic string passes ctx.esc.
 
 import type { CompanionFinal, CompanionRoute } from "./types";
-import { draftLabel } from "./chat-view";
+import { draftLabel, renderSingleSplitButtons } from "./chat-view";
 import { plainDraftText } from "./chat-history";
 import { syncBubblePlacementClasses } from "./mascot-anchor";
 import { bubbleMenuToViewModel, renderBubbleDynamicMarkup, renderBubbleMarkup, renderBubbleMenuMarkup, renderBubbleTopMarkup, renderBubbleTrayMarkup, type BubbleEscHelpers, type BubbleMenuModel, type BubbleTone, type BubbleViewModel, type CompanionLayoutForm } from "./bubble-render";
@@ -113,7 +113,7 @@ function bubbleInputOf(host: HTMLElement): HTMLInputElement | null {
 
 interface BubbleShell {
   readonly root: HTMLElement; readonly handle: HTMLElement;
-  readonly topbarSlot: HTMLElement; readonly splitBody: HTMLElement; readonly pageSlot: HTMLElement;
+  readonly topbarSlot: HTMLElement; readonly topbarInner: HTMLElement; readonly singleTabsSlot: HTMLElement; readonly splitBody: HTMLElement; readonly pageSlot: HTMLElement;
   readonly paneChat: HTMLElement; readonly paneTray: HTMLElement;
   readonly dynamic: HTMLElement; readonly armorySlot: HTMLElement;
   readonly form: HTMLElement; readonly input: HTMLInputElement; readonly slashBtn: HTMLButtonElement;
@@ -145,7 +145,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
   let shell: BubbleShell | null = null;
   let dragCleanup: (() => void) | null = null;
   let outsideCleanup: (() => void) | null = null;
-  let lastTurnsCount = 0, lastTopbarHtml: string | null = null, lastDynamicHtml: string | null = null, lastTrayHtml: string | null = null, lastPageHtml: string | null = null, lastArmoryHtml = "";
+  let lastTurnsCount = 0, lastTopbarHtml: string | null = null, lastSingleTabsHtml: string | null = null, lastDynamicHtml: string | null = null, lastTrayHtml: string | null = null, lastPageHtml: string | null = null, lastArmoryHtml = "";
 
   const endDrag = (): void => {
     const fn = dragCleanup;
@@ -204,6 +204,9 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       };
     });
     const topbarSlot = makeEl("div", "t3-comp-topbar-slot");
+    const topbarInner = makeEl("div", "t3-comp-topbar-inner");
+    const singleTabsSlot = makeEl("div", "t3-comp-single-tabs", { role: "group", "aria-label": opts.tr("单栏视图切换", "Single-column view") });
+    topbarSlot.appendChild(topbarInner); topbarSlot.appendChild(singleTabsSlot);
     const splitBody = makeEl("div", "t3-comp-split-body");
     const pageSlot = makeEl("div", "t3-comp-page-slot");
     const paneChat = makeEl("div", "t3-comp-pane-chat", { role: "region", "aria-label": opts.tr("侧边私聊", "Side-chat") });
@@ -225,8 +228,8 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     splitBody.appendChild(paneChat); splitBody.appendChild(paneTray); splitBody.appendChild(pageSlot);
     root.appendChild(handle); root.appendChild(topbarSlot); root.appendChild(splitBody);
     host.appendChild(root);
-    shell = { root, handle, topbarSlot, splitBody, pageSlot, paneChat, paneTray, dynamic, armorySlot, form, input, slashBtn, askBtn };
-    lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
+    shell = { root, handle, topbarSlot, topbarInner, singleTabsSlot, splitBody, pageSlot, paneChat, paneTray, dynamic, armorySlot, form, input, slashBtn, askBtn };
+    lastTopbarHtml = null; lastSingleTabsHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
     return shell;
   };
 
@@ -351,7 +354,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
 
   function hide(): void {
     endDrag(); visible = false; lastDocked = false; lastLayoutForm = undefined; shell = null;
-    lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = ""; lastTurnsCount = 0;
+    lastTopbarHtml = null; lastSingleTabsHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = ""; lastTurnsCount = 0;
     host.innerHTML = "";
   }
 
@@ -380,6 +383,9 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     s.root.classList?.toggle?.("is-wide", true);
     s.root.classList?.toggle?.("is-compact", false);
     s.root.classList?.toggle?.("is-board-open", !isChat);
+    const isAdviceView = vm.adviceView === true;
+    s.root.classList?.toggle?.("is-single-advice", isAdviceView);
+    s.root.classList?.toggle?.("is-single-chat", !isAdviceView);
     s.root.setAttribute("aria-label", vm.title);
     setHidden(s.splitBody, false);
     setHidden(s.paneChat, false);
@@ -391,14 +397,20 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       const prevSc = s.dynamic.querySelector?.(".t3-comp-bubble-scroll") as HTMLElement | null;
       if (prevSc && typeof prevSc.scrollTop === "number") prevScrollTop = prevSc.scrollTop;
     } catch {}
-    const helpers = { tr: opts.tr, esc: opts.esc };
-    const nextTopbarHtml = renderBubbleTopMarkup(vm, helpers);
-    if (nextTopbarHtml !== lastTopbarHtml) { s.topbarSlot.innerHTML = nextTopbarHtml; lastTopbarHtml = nextTopbarHtml; }
     if (vm.layoutForm !== undefined && lastLayoutForm !== undefined && vm.layoutForm !== lastLayoutForm && s.root.style) s.root.style.width = "";
     if (vm.layoutForm !== undefined) lastLayoutForm = vm.layoutForm;
     syncBubblePlacementClasses(s.root, host.parentElement, vm.layoutForm === undefined ? undefined : vm.layoutForm);
+    const traySolo = isChat && vm.adviceView === true && Boolean(s.root.classList?.contains?.("is-form-single") || s.root.classList?.contains?.("is-stacked"));
+    const helpers = { tr: opts.tr, esc: opts.esc }, nextTrayHtml = isChat ? renderBubbleTrayMarkup(vm, helpers, traySolo) : "";
+    const trayCards = Number(nextTrayHtml.includes('class="t3-comp-tray-card is-amber"')) + Number(nextTrayHtml.includes('class="t3-comp-tray-card is-blue"'));
+    const effAdvice = isChat ? (trayCards > 0 ? Math.max(vm.adviceCount ?? 0, trayCards) : 0) : vm.adviceCount, viewVm = effAdvice === vm.adviceCount ? vm : { ...vm, adviceCount: effAdvice };
+    const nextTopbarHtml = renderBubbleTopMarkup(viewVm, helpers);
+    if (nextTopbarHtml !== lastTopbarHtml) { s.topbarInner.innerHTML = nextTopbarHtml; lastTopbarHtml = nextTopbarHtml; syncBubblePlacementClasses(s.root, host.parentElement, vm.layoutForm === undefined ? undefined : vm.layoutForm); }
+    setHidden(s.singleTabsSlot, !isChat);
+    const nextSingleTabsHtml = isChat ? renderSingleSplitButtons(viewVm, helpers) : "";
+    if (nextSingleTabsHtml !== lastSingleTabsHtml) { s.singleTabsSlot.innerHTML = nextSingleTabsHtml; lastSingleTabsHtml = nextSingleTabsHtml; }
     const nextTurnsCount = vm.turns?.length ?? 0;
-    const nextDynamicHtml = renderBubbleDynamicMarkup(vm, helpers);
+    const nextDynamicHtml = renderBubbleDynamicMarkup(viewVm, helpers, traySolo);
     if (nextDynamicHtml !== lastDynamicHtml) { s.dynamic.innerHTML = nextDynamicHtml; lastDynamicHtml = nextDynamicHtml; }
     const armoryHtml = vm.armoryHtml ?? "";
     if (armoryHtml !== lastArmoryHtml) { s.armorySlot.innerHTML = armoryHtml; lastArmoryHtml = armoryHtml; }
@@ -406,7 +418,6 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
     s.slashBtn.setAttribute("aria-expanded", String(!s.armorySlot.hidden));
     if (isChat) {
       if (lastPageHtml !== null) { s.pageSlot.innerHTML = ""; lastPageHtml = null; }
-      const nextTrayHtml = renderBubbleTrayMarkup(vm, helpers);
       if (nextTrayHtml !== lastTrayHtml) {
         const active = host.ownerDocument.activeElement as HTMLInputElement | null;
         const customFocus = active && s.paneTray.contains(active) && active.getAttribute?.("data-discussion-custom-input") === "true";
@@ -419,9 +430,12 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
         }
       }
       const isCalm = nextTrayHtml.includes('class="t3-comp-tray-calm"') && !nextTrayHtml.includes('class="t3-comp-tray-card ');
-      s.root.classList?.toggle?.("is-tray-calm", (vm.trayCalm ?? isCalm) && vm.trayExpanded !== true);
+      const calmNow = vm.trayCalm ?? isCalm;
+      s.root.classList?.toggle?.("is-tray-calm", calmNow && vm.trayExpanded !== true);
+      s.root.classList?.toggle?.("is-tray-expanded", calmNow && vm.trayExpanded === true);
     } else {
       s.root.classList?.toggle?.("is-tray-calm", false);
+      s.root.classList?.toggle?.("is-tray-expanded", false);
       const nextPageHtml = vm.studioPageHtml ?? "";
       if (nextPageHtml !== lastPageHtml) {
         const active = host.ownerDocument.activeElement as HTMLInputElement | null;
@@ -474,7 +488,7 @@ export function createBubbleController(opts: BubbleControllerOptions): BubbleCon
       host.removeEventListener("input", onInput);
       host.removeEventListener("change", onChange);
       host.removeEventListener("keydown", onKeydown);
-      shell = null; lastTopbarHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
+      shell = null; lastTopbarHtml = null; lastSingleTabsHtml = null; lastDynamicHtml = null; lastTrayHtml = null; lastPageHtml = null; lastArmoryHtml = "";
       lastDocked = false; lastLayoutForm = undefined; lastTurnsCount = 0;
       host.innerHTML = "";
       visible = false;

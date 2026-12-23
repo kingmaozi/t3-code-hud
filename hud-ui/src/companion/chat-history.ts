@@ -133,41 +133,68 @@ function inlineMarkup(escaped: string): string {
     chip ? `<span class="t3-comp-md-chip">${chip}</span>` : `<strong>${bold}</strong>`);
 }
 
+const FOLD_RISK_HEADING_RE = /(?:风险与边界|边界与风险|风险提示|注意事项|风险与注意)/;
+const PROGRESS_HEADING_RE = /(?:进展|完成|进度|已上线|已做好|结果|成果|收尾)/;
+const RISK_HEADING_RE = /(?:风险|边界|注意|问题|遗漏|隐患|卡点|坑)/;
+const DECIDE_HEADING_RE = /(?:拍板|决策|建议|方案|下一步|待确认|选项)/;
+function headingToneClass(raw: string): string {
+  const plain = raw.replace(/[*`]/g, "").trim();
+  if (RISK_HEADING_RE.test(plain)) return " is-risk";
+  if (DECIDE_HEADING_RE.test(plain)) return " is-decide";
+  if (PROGRESS_HEADING_RE.test(plain)) return " is-progress";
+  return "";
+}
+
 export function formatCompanionBodyHtml(rawText: string, esc: (value: unknown) => string): string {
   const src = typeof rawText === "string" ? rawText : "";
   if (!src.trim()) return "";
   const lines = splitBodyLines(src).map((line) => line.trim()).filter(Boolean);
   const out: string[] = [];
   let listItems: string[] | null = null;
+  let fold: { summary: string; parts: string[] } | null = null;
+  const target = (): string[] => (fold ? fold.parts : out);
   const flushList = (): void => {
     if (listItems && listItems.length) {
-      out.push(`<ul class="t3-comp-md-ul">${listItems.map((item) => `<li>${item}</li>`).join("")}</ul>`);
+      target().push(`<ul class="t3-comp-md-ul">${listItems.map((item) => `<li>${item}</li>`).join("")}</ul>`);
     }
     listItems = null;
+  };
+  const flushFold = (): void => {
+    if (!fold) return;
+    out.push(`<details class="t3-comp-fmt-fold"><summary class="t3-comp-fmt-fold-sum">${fold.summary}</summary><div class="t3-comp-fmt-fold-body">${fold.parts.join("")}</div></details>`);
+    fold = null;
   };
   for (const line of lines) {
     const heading = /^#{2,3}\s+(.+)$/.exec(line);
     const sub = /^(\d+\.)\s+(.{1,64})$/.exec(line);
     if (heading) {
       flushList();
-      out.push(`<h4 class="t3-comp-md-h">${inlineMarkup(esc(heading[1]))}</h4>`);
+      const rawTitle = heading[1]!, plainTitle = rawTitle.replace(/[*`]/g, "").trim();
+      const isRiskFold = FOLD_RISK_HEADING_RE.test(plainTitle);
+      if (fold && (!/^###\s/.test(line) || isRiskFold)) flushFold();
+      const hHtml = `<h4 class="t3-comp-md-h${headingToneClass(rawTitle)}">${inlineMarkup(esc(rawTitle))}</h4>`;
+      if (!fold && out.length > 0 && isRiskFold) {
+        fold = { summary: esc(plainTitle), parts: [hHtml] };
+      } else {
+        target().push(hHtml);
+      }
       continue;
     }
     if (sub && !/[。！？!?]$/.test(line)) {
       flushList();
-      out.push(`<div class="t3-comp-md-sub"><span class="t3-comp-md-num">${esc(sub[1])}</span>${inlineMarkup(esc(sub[2]))}</div>`);
+      target().push(`<div class="t3-comp-md-sub"><span class="t3-comp-md-num">${esc(sub[1])}</span>${inlineMarkup(esc(sub[2]))}</div>`);
       continue;
     }
     const lead = LEAD_LINE_RE.exec(line);
     if (lead) {
       flushList();
       const content = inlineMarkup(esc(line.slice(lead[0].length)));
-      out.push(`<div class="t3-comp-fmt-lead"><span class="t3-comp-fmt-tag">结论</span><span class="t3-comp-fmt-lead-text">${content}</span></div>`);
+      target().push(`<div class="t3-comp-fmt-lead"><span class="t3-comp-fmt-tag">结论</span><span class="t3-comp-fmt-lead-text">${content}</span></div>`);
       continue;
     }
     if (NOTE_LINE_RE.test(line)) {
       flushList();
-      out.push(`<div class="t3-comp-fmt-note">${inlineMarkup(esc(line))}</div>`);
+      target().push(`<div class="t3-comp-fmt-note">${inlineMarkup(esc(line))}</div>`);
       continue;
     }
     const bullet = BULLET_LINE_RE.exec(line);
@@ -177,9 +204,10 @@ export function formatCompanionBodyHtml(rawText: string, esc: (value: unknown) =
       continue;
     }
     flushList();
-    out.push(`<div class="${out.length ? "t3-comp-fmt-p" : "t3-comp-md-intro"}">${inlineMarkup(esc(line))}</div>`);
+    target().push(`<div class="${out.length || fold ? "t3-comp-fmt-p" : "t3-comp-md-intro"}">${inlineMarkup(esc(line))}</div>`);
   }
   flushList();
+  flushFold();
   return out.join("");
 }
 

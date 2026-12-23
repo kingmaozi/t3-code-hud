@@ -5,7 +5,7 @@ import type { CompanionAdvisorAdvice, CompanionAskTurn, CompanionBotSkillsSettin
 import type { CompanionStrategyCard } from "./protocol-v3";
 import { cleanBossText, parseWikiBoards } from "./drawer-panel";
 import { formatCompanionBodyHtml, plainDraftText, renderChatHistoryHtml, renderDraftStrip, renderOptionCardsHtml } from "./chat-history";
-import { renderChatComposerMarkup, renderChatPaneHead, renderChatTopBar, renderL2PauseBar, renderQuickChips } from "./chat-view";
+import { renderChatComposerMarkup, renderChatPaneHead, renderChatTopBar, renderL2PauseBar, renderQuickChips, renderSingleSplitBar } from "./chat-view";
 import { renderInlineStudioSettings, type CompanionSettingsViewState } from "./settings-tab";
 import type { CompanionBoundaryRecord, CompanionProjectScan, CompanionProjectScanModule, StudioWikiSnapshot } from "./wiki-panel";
 
@@ -177,9 +177,9 @@ export function renderBubbleTopMarkup(vm: BubbleViewModel, helpers: BubbleEscHel
   return renderChatTopBar(vm, helpers) + renderL2PauseBar(vm, helpers);
 }
 
-export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers, traySolo = false): string {
   const { tr, esc } = helpers;
-  const error = vm.errorText ? `<p class="t3-comp-bubble-error" role="alert">${esc(vm.errorText)}</p>` : "";
+  const error = !traySolo && vm.errorText ? `<p class="t3-comp-bubble-error" role="alert">${esc(vm.errorText)}</p>` : "";
   if (vm.activePage === undefined && vm.memoryBookOpen && vm.memoryBookHtml) {
     const cleanDraft = vm.draftPrompt ? (vm.isHandoff ? vm.draftPrompt : plainDraftText(vm.draftPrompt)) : "";
     const draft = cleanDraft && (vm.showDraftPreview || !vm.bodyInTurns)
@@ -188,7 +188,7 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
     const status = vm.statusText ? `<p class="t3-comp-bubble-status">${esc(vm.statusText)}</p>` : "";
     return `<div class="t3-comp-bubble-scroll">` + error + evidence + status + draft + vm.memoryBookHtml + `</div>`;
   }
-  const loading = vm.loadingText
+  const loading = !traySolo && vm.loadingText
     ? `<div class="t3-comp-bubble-loading"><span>${esc(vm.loadingText)}</span><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="bubble-cancel">${esc(tr("取消", "Cancel"))}</button></div>`
     : "";
   const turnList = vm.turns ?? [];
@@ -202,7 +202,7 @@ export function renderBubbleDynamicMarkup(vm: BubbleViewModel, helpers: BubbleEs
   return renderChatPaneHead(vm, helpers) + `<div class="t3-comp-bubble-scroll">` + scrollBody + `</div>`;
 }
 
-export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers, traySolo = false): string {
   if (vm.memoryBookOpen) return "";
   const { tr, esc } = helpers;
   const refs = vm.refs.length
@@ -224,14 +224,14 @@ export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHe
   const currentDraftStrip = compact && !dupHistory ? renderDraftStrip(cleanDraft, tr, esc) : "";
   const showRawDraft = Boolean(!compact && cleanDraft && (vm.isHandoff || vm.autopilotSecs || (!dupHistory && (vm.showDraftPreview || !vm.bodyInTurns))));
   const rawDraft = showRawDraft ? `<div class="t3-comp-draft-strip"><pre class="t3-comp-bubble-draft">${esc(cleanDraft)}</pre></div>` : "";
-  const primaryRow = !compact && (vm.primaryLabel || vm.autopilotSecs)
+  const primaryRow = !compact && !(dupHistory && !vm.autopilotSecs) && (vm.primaryLabel || vm.autopilotSecs)
     ? `<div class="t3-comp-bubble-actions"><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="dismiss">${esc(vm.secondaryLabel)}</button>` +
       (vm.primaryLabel ? `<button type="button" class="t3-comp-bubble-primary" data-bubble-action="primary">${esc(vm.primaryLabel)}</button>` : "") + `</div>`
     : "";
   const blueBody = historyDrafts + currentDraftStrip + rawDraft + primaryRow;
-  const hasPending = Boolean(amberBody || blueBody);
+  const hasPending = Boolean(amberBody || blueBody), trayCards = Number(Boolean(amberBody)) + Number(Boolean(blueBody)), trayCount = hasPending ? Math.max(vm.adviceCount ?? 0, trayCards) : 0;
   const badge = hasPending
-    ? `<span class="t3-comp-tag amber">${esc(tr(`${vm.adviceCount || 1} 项待看`, `${vm.adviceCount || 1} pending`))}</span>`
+    ? `<span class="t3-comp-tag amber">${esc(tr(`${trayCount} 项待看`, `${trayCount} pending`))}</span>`
     : `<span class="t3-comp-tag green">${esc(tr("平稳", "Calm"))}</span>`;
   const amberCard = amberBody
     ? `<section class="t3-comp-tray-card is-amber"><div class="t3-comp-tray-h"><strong>${esc(tr("⚖️ 探讨与待拍板", "⚖️ Decisions & alerts"))}</strong><span class="t3-comp-tag amber">${esc(tr("需确认", "Action"))}</span></div>${amberBody}</section>`
@@ -249,8 +249,10 @@ export function renderBubbleTrayMarkup(vm: BubbleViewModel, helpers: BubbleEscHe
   const toggleBtn = !hasPending
     ? `<button type="button" class="t3-comp-tray-toggle" data-bubble-action="tray-toggle" aria-expanded="${esc(String(vm.trayExpanded === true))}">${esc(vm.trayExpanded ? tr("收起 ▴", "Hide ▴") : tr("展开 ▾", "Expand ▾"))}</button>`
     : "";
+  const trayFeedback = traySolo ? (vm.loadingText ? `<div class="t3-comp-bubble-loading"><span>${esc(vm.loadingText)}</span><button type="button" class="t3-comp-bubble-secondary" data-bubble-action="bubble-cancel">${esc(tr("取消", "Cancel"))}</button></div>` : "") + (vm.errorText ? `<p class="t3-comp-bubble-error" role="alert">${esc(vm.errorText)}</p>` : "") : "";
+  const askBuddyRow = `<div class="t3-comp-tray-to-chat"><span>${esc(tr("对状态细节有疑问？", "Questions about details?"))}</span><button type="button" class="t3-comp-mbtn soft" data-bubble-action="single-pane-chat">${esc(tr("问问小人 →", "Ask buddy →"))}</button></div>`;
   return `<div class="t3-comp-subhead"><span class="t3-comp-eyebrow">${esc(tr("建议与草稿", "Advice & drafts"))}</span>${calmInline}${badge}${toggleBtn}</div>` +
-    `<div class="t3-comp-tray-body">${amberCard}${blueCard}${calmCard}${expandBtn}</div>`;
+    `<div class="t3-comp-tray-body">${trayFeedback}${amberCard}${blueCard}${calmCard}${askBuddyRow}${expandBtn}</div>`;
 }
 
 export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
@@ -260,17 +262,20 @@ export function renderBubbleBottomMarkup(vm: BubbleViewModel, helpers: BubbleEsc
 export function renderBubbleMarkup(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   const { tr, esc } = helpers;
   const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
-  const isChat = page === "chat";
-  const formCls = vm.layoutForm ? ` is-form-${vm.layoutForm}` : "";
-  const calmCls = isChat && vm.trayCalm === true && vm.trayExpanded !== true ? " is-tray-calm" : "";
-  const cls = `t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"} is-wide${isChat ? "" : " is-board-open"}${formCls}${calmCls}`;
-  return `<div class="${cls}" role="dialog" aria-label="${esc(vm.title)}">` +
-    `<div class="t3-comp-topbar-slot">${renderBubbleTopMarkup(vm, helpers)}</div>` +
+  const isChat = page === "chat", traySolo = isChat && vm.adviceView === true && vm.layoutForm === "single";
+  const trayHtml = isChat ? renderBubbleTrayMarkup(vm, helpers, traySolo) : "";
+  const trayCards = Number(trayHtml.includes('class="t3-comp-tray-card is-amber"')) + Number(trayHtml.includes('class="t3-comp-tray-card is-blue"'));
+  const effAdvice = isChat ? (trayCards > 0 ? Math.max(vm.adviceCount ?? 0, trayCards) : 0) : vm.adviceCount, viewVm = effAdvice === vm.adviceCount ? vm : { ...vm, adviceCount: effAdvice };
+  const formCls = vm.layoutForm ? ` is-form-${vm.layoutForm}` : "", calmNow = isChat && (vm.trayCalm ?? (trayHtml.includes('class="t3-comp-tray-calm"') && !trayHtml.includes('class="t3-comp-tray-card ')));
+  const calmCls = calmNow && vm.trayExpanded !== true ? " is-tray-calm" : calmNow && vm.trayExpanded === true ? " is-tray-expanded" : "", singleCls = vm.adviceView === true ? " is-single-advice" : " is-single-chat";
+  const cls = `t3-comp-bubble ${vm.docked === true ? "is-sidechat" : "is-floating"} is-wide${isChat ? "" : " is-board-open"}${formCls}${calmCls}${singleCls}`;
+  return `<div class="${cls}" role="dialog" aria-label="${esc(viewVm.title)}">` +
+    `<div class="t3-comp-topbar-slot">${renderBubbleTopMarkup(viewVm, helpers)}${renderSingleSplitBar(viewVm, helpers)}</div>` +
     `<div class="t3-comp-split-body">` +
     `<div class="t3-comp-pane-chat" role="region" aria-label="${esc(tr("侧边私聊", "Side-chat"))}">` +
-    `<div class="t3-comp-bubble-dynamic">${renderBubbleDynamicMarkup(vm, helpers)}</div>` +
-    renderBubbleBottomMarkup(vm, helpers) + `</div>` +
-    `<div class="t3-comp-pane-tray" role="region" aria-label="${esc(tr("建议与草稿", "Advice and drafts"))}"${isChat ? "" : " hidden"}>${renderBubbleTrayMarkup(vm, helpers)}</div>` +
+    `<div class="t3-comp-bubble-dynamic">${renderBubbleDynamicMarkup(viewVm, helpers, traySolo)}</div>` +
+    renderBubbleBottomMarkup(viewVm, helpers) + `</div>` +
+    `<div class="t3-comp-pane-tray" role="region" aria-label="${esc(tr("建议与草稿", "Advice and drafts"))}"${isChat ? "" : " hidden"}>${trayHtml}</div>` +
     `<div class="t3-comp-page-slot"${isChat ? " hidden" : ""}>${isChat ? "" : (vm.studioPageHtml ?? "")}</div></div></div>`;
 }
 

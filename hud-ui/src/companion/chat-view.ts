@@ -168,6 +168,53 @@ export function renderChatTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpers)
     `</div></header>`;
 }
 
+export const SPLIT_VIZ_CSS: string = [
+  `.t3-comp-topbar-inner{display:flex;flex-direction:column;min-width:0}`,
+  `.t3-comp-single-tabs{display:none;flex:none;align-items:center;gap:4px;padding:6px 10px;border-bottom:1px solid var(--t3-comp-border);background:var(--t3-comp-bg)}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-single-tabs,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open) .t3-comp-single-tabs{display:flex}`,
+  `.t3-comp-bubble.is-form-dual .t3-comp-single-tabs,.t3-comp-bubble.is-form-suggest .t3-comp-single-tabs,.t3-comp-bubble.is-board-open .t3-comp-single-tabs{display:none}`,
+  `.t3-comp-stab{flex:1 1 0;min-width:0;height:28px;border:1px solid transparent;border-radius:999px;background:rgba(127,127,127,.07);color:var(--t3-comp-secondary);font:600 12px/1 inherit;display:inline-flex;align-items:center;justify-content:center;padding:0 10px;cursor:pointer;white-space:nowrap;transition:background .14s ease,color .14s ease,border-color .14s ease,box-shadow .14s ease}`,
+  `.t3-comp-stab:hover{color:var(--t3-comp-ink);background:rgba(127,127,127,.12)}`,
+  `.t3-comp-stab.on{background:var(--t3-comp-bg);color:var(--t3-comp-ink);border-color:var(--t3-comp-border);box-shadow:0 1px 3px rgba(15,23,42,.09)}`,
+  `.t3-comp-stab[data-bubble-action="view-advice"].is-calm::after{content:"";width:6px;height:6px;margin-left:6px;border-radius:999px;background:#16a34a;flex:none}`,
+  `.t3-comp-stab[data-bubble-action="view-advice"][data-advice-count]::after{content:attr(data-advice-count);min-width:16px;height:16px;margin-left:6px;padding:0 5px;border-radius:999px;background:#d97706;color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center;flex:none}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-pane-tray,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-pane-tray{order:0;flex:1 1 0;height:auto;max-height:none;border-bottom:0;overflow:hidden}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-pane-tray .t3-comp-subhead,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-pane-tray .t3-comp-subhead{height:auto;padding:10px 16px 6px}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-tray-body,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-tray-body{display:flex}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-tray-calm-inline,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-tray-calm-inline,.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-tray-toggle,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-tray-toggle{display:none}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-pane-chat,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-pane-chat{display:none}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-chat:not(.is-tray-calm):not(.is-tray-expanded) .t3-comp-pane-tray,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-chat:not(.is-tray-calm):not(.is-tray-expanded) .t3-comp-pane-tray{display:none}`,
+  `.t3-comp-tray-to-chat{display:none;align-items:center;justify-content:space-between;gap:8px;margin-top:auto;padding:10px 12px;border:1px solid var(--t3-comp-border);border-radius:12px;background:rgba(127,127,127,.045);font-size:12px;color:var(--t3-comp-secondary)}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-tray-to-chat,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-tray-to-chat{display:flex}`,
+  `.t3-comp-subhead-acts{display:inline-flex;align-items:center;gap:6px;flex:none}`,
+  `.t3-comp-chat-advice-link{display:none;align-items:center;border:1px solid rgba(217,119,6,.32);border-radius:999px;padding:2px 8px;background:rgba(217,119,6,.1);color:#b45309;font:600 11px/1.4 inherit;cursor:pointer;white-space:nowrap}`,
+  `.t3-comp-chat-advice-link:hover{background:rgba(217,119,6,.18)}`,
+  `.t3-comp-bubble.is-form-single:not(.is-board-open).is-single-chat:not(.is-tray-calm):not(.is-tray-expanded) .t3-comp-chat-advice-link,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-chat:not(.is-tray-calm):not(.is-tray-expanded) .t3-comp-chat-advice-link{display:inline-flex}`,
+  `.t3-comp-bubble.is-form-dual .t3-comp-pane-tray{background:rgba(15,23,42,.028)}.t3-comp-bubble.is-form-dual .t3-comp-pane-chat{border-right:1px solid var(--t3-comp-border);background:var(--t3-comp-bg)}.t3-comp-bubble.is-form-dual .t3-comp-tray-card{box-shadow:0 2px 10px rgba(15,23,42,.05)}`,
+  `.t3-comp-pane-tray .t3-comp-draft-strip{border:1px solid rgba(37,99,235,.18);border-left:3px solid #2563eb;border-radius:12px;padding:10px 12px;background:rgba(37,99,235,.04)}.t3-comp-pane-tray .t3-comp-draft-card-head{gap:8px;margin-bottom:6px}.t3-comp-pane-tray .t3-comp-draft-card-actions{gap:5px}`,
+  `.t3-comp-md-h.is-progress,.t3-comp-md-h.is-risk,.t3-comp-md-h.is-decide{display:flex;align-items:center;gap:6px;padding:2px 0 2px 8px;border-left:3px solid currentColor;border-radius:2px}.t3-comp-md-h.is-progress{color:#15803d;border-left-color:#16a34a}.t3-comp-md-h.is-risk{color:#b45309;border-left-color:#d97706}.t3-comp-md-h.is-decide{color:#1d4ed8;border-left-color:#2563eb}`,
+  `.t3-comp-md-sub{display:flex;align-items:baseline;gap:7px;padding:6px 10px;border:1px solid var(--t3-comp-border);border-radius:10px;background:rgba(127,127,127,.045)}.t3-comp-md-num{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:19px;padding:0 5px;margin-right:0;border-radius:6px;background:rgba(37,99,235,.11);color:#1d4ed8;font-size:11px;font-weight:700;flex:none}`,
+  `.t3-comp-md-ul{list-style:none;padding-left:0;display:flex;flex-direction:column;gap:4px}.t3-comp-md-ul li{position:relative;padding-left:14px}.t3-comp-md-ul li::before{content:"";position:absolute;left:2px;top:.62em;width:5px;height:5px;border-radius:50%;background:#3b82f6}`,
+  `.t3-comp-fmt-fold{margin:10px 0 4px;border:1px solid rgba(217,119,6,.26);border-left:3px solid #d97706;border-radius:12px;background:rgba(245,158,11,.06);overflow:hidden}.t3-comp-fmt-fold-sum{list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;font-size:12px;font-weight:650;color:#b45309;cursor:pointer;user-select:none}.t3-comp-fmt-fold-sum::-webkit-details-marker{display:none}.t3-comp-fmt-fold-sum::after{content:"展开 ▾";font-size:10.5px;font-weight:600;opacity:.85;flex:none}.t3-comp-fmt-fold[open] .t3-comp-fmt-fold-sum::after{content:"收起 ▴"}.t3-comp-fmt-fold-body{padding:2px 11px 10px;border-top:1px dashed rgba(217,119,6,.22)}.t3-comp-fmt-fold-body .t3-comp-md-h{margin:6px 0;font-size:12.5px}.t3-comp-fmt-fold-body>.t3-comp-md-h:first-child{display:none}.t3-comp-fmt-fold-body .t3-comp-md-ul li::before{background:#d97706}`,
+  `@media (prefers-color-scheme:dark){.t3-comp-bubble.is-form-dual .t3-comp-pane-tray{background:rgba(255,255,255,.03)}.t3-comp-bubble.is-form-dual .t3-comp-tray-card{box-shadow:0 2px 12px rgba(0,0,0,.32)}.t3-comp-pane-tray .t3-comp-draft-strip{border-color:rgba(96,165,250,.28);border-left-color:#60a5fa;background:rgba(59,130,246,.1)}.t3-comp-chat-advice-link{border-color:rgba(251,191,36,.38);background:rgba(245,158,11,.16);color:#fbbf24}.t3-comp-md-h.is-progress{color:#4ade80;border-left-color:#4ade80}.t3-comp-md-h.is-risk{color:#fbbf24;border-left-color:#fbbf24}.t3-comp-md-h.is-decide{color:#60a5fa;border-left-color:#60a5fa}.t3-comp-md-sub{background:rgba(255,255,255,.04)}.t3-comp-md-num{background:rgba(96,165,250,.2);color:#bfdbfe}.t3-comp-fmt-fold{border-color:rgba(251,191,36,.28);border-left-color:#fbbf24;background:rgba(245,158,11,.09)}.t3-comp-fmt-fold-sum{color:#fbbf24}}`,
+].join("\n");
+
+export function renderSingleSplitButtons(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+  const { tr, esc } = helpers;
+  const count = Number.isFinite(vm.adviceCount) && (vm.adviceCount ?? 0) > 0 ? Math.floor(vm.adviceCount!) : 0;
+  const adviceOn = vm.adviceView === true;
+  const adviceAria = count > 0 ? tr(`建议与拍板（${count} 项待看）`, `Advice & decisions (${count} pending)`) : tr("建议与拍板（平稳）", "Advice & decisions (calm)");
+  const adviceAttr = count > 0 ? ` data-advice-count="${esc(count)}"` : "";
+  return `<button type="button" class="t3-comp-stab${adviceOn ? " on" : ""}${count > 0 ? " is-has-advice" : " is-calm"}" data-bubble-action="view-advice"${adviceAttr} aria-pressed="${esc(String(adviceOn))}" aria-label="${esc(adviceAria)}">${esc(tr("建议与拍板", "Advice"))}</button>` +
+    `<button type="button" class="t3-comp-stab${adviceOn ? "" : " on"}" data-bubble-action="single-pane-chat" aria-pressed="${esc(String(!adviceOn))}">${esc(tr("侧边私聊", "Side-chat"))}</button>`;
+}
+
+export function renderSingleSplitBar(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
+  const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
+  if (page !== "chat") return "";
+  return `<div class="t3-comp-single-tabs" role="group" aria-label="${helpers.esc(helpers.tr("单栏视图切换", "Single-column view"))}">${renderSingleSplitButtons(vm, helpers)}</div>`;
+}
+
 export function renderChatPaneHead(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
   if (vm.activePage === undefined && vm.memoryBookOpen) return "";
   const { tr, esc } = helpers;
@@ -175,9 +222,13 @@ export function renderChatPaneHead(vm: BubbleViewModel, helpers: BubbleEscHelper
   const label = vm.remoteMode === true
     ? tr("侧边私聊 · 远端只读旁听", "Side-chat · remote read-only")
     : tr("侧边私聊 · 不影响主会话", "Side-chat · won't affect main chat");
+  const count = Number.isFinite(vm.adviceCount) && (vm.adviceCount ?? 0) > 0 ? Math.floor(vm.adviceCount!) : 0;
+  const adviceLink = count > 0
+    ? `<button type="button" class="t3-comp-chat-advice-link" data-bubble-action="view-advice">${esc(tr(`待看建议 (${count}) →`, `Pending advice (${count}) →`))}</button>`
+    : "";
   return `<div class="t3-comp-subhead">` +
     `<span class="t3-comp-eyebrow">${esc(label)}</span>` +
-    `<button type="button" class="t3-comp-ghost" data-bubble-action="chat-clear"${clearDisabled}>${esc(tr("清屏", "Clear"))}</button>` +
+    `<div class="t3-comp-subhead-acts">${adviceLink}<button type="button" class="t3-comp-ghost" data-bubble-action="chat-clear"${clearDisabled}>${esc(tr("清屏", "Clear"))}</button></div>` +
     `</div>`;
 }
 

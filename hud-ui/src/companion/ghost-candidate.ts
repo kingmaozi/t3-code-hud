@@ -100,6 +100,48 @@ export function createGhostCandidateStore(): GhostCandidateStore {
 // ---- Borderless 3-direction radial fan strip (coexists with inline Tab ghost) ----
 
 export type TabDirectionTone = "green" | "amber" | "blue";
+export type FanStripStyle = "fan" | "step" | "ghost";
+export const FAN_STYLE_KEY = "t3-comp-fan-style-v1";
+export function narrowFanStyle(v: unknown): FanStripStyle { return v === "step" || v === "ghost" ? v : "fan"; }
+function fanStyleStorage(): Storage | null {
+  try { return globalThis.window?.localStorage ?? globalThis.localStorage ?? null; } catch { return null; }
+}
+export function readSavedFanStyle(): FanStripStyle {
+  try { return narrowFanStyle(fanStyleStorage()?.getItem(FAN_STYLE_KEY)); } catch { return "fan"; }
+}
+export function writeSavedFanStyle(style: FanStripStyle): void {
+  try { fanStyleStorage()?.setItem(FAN_STYLE_KEY, narrowFanStyle(style)); } catch {}
+}
+export function applyFanStyleToHost(host: HTMLElement | null | undefined, style?: FanStripStyle): FanStripStyle {
+  const resolved = style ? narrowFanStyle(style) : readSavedFanStyle();
+  if (host) {
+    if (host.dataset) host.dataset["fanStyle"] = resolved;
+    host.setAttribute?.("data-fan-style", resolved);
+  }
+  return resolved;
+}
+export const FAN_STYLE_MODE_CSS: string = [
+  `.t3-comp-fan-item.is-tone-green{--fan-tone:#10b981}.t3-comp-fan-item.is-tone-amber{--fan-tone:#f59e0b}.t3-comp-fan-item.is-tone-blue{--fan-tone:#3b82f6}`,
+  `.t3-comp-fan-host[data-fan-style][data-hover-idx="0"] .t3-comp-fan-ray[data-ray-idx="0"],.t3-comp-fan-host[data-fan-style][data-hover-idx="1"] .t3-comp-fan-ray[data-ray-idx="1"],.t3-comp-fan-host[data-fan-style][data-hover-idx="2"] .t3-comp-fan-ray[data-ray-idx="2"]{opacity:.9;stroke-width:1.7}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-ray{stroke-dasharray:2 5;opacity:.24}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item{position:relative;overflow:hidden;border-radius:9px;padding:6px 12px;border-color:color-mix(in srgb,var(--t3-comp-border) 82%,transparent);box-shadow:0 1px 2px rgba(15,23,42,.04),0 6px 16px -8px rgba(15,23,42,.11);--step-x:0px;transform:translateX(var(--step-x)) rotate(0deg)}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item::before{content:"";position:absolute;left:0;top:7px;bottom:7px;width:2.5px;border-radius:0 3px 3px 0;background:var(--fan-tone,#10b981);opacity:.72;transition:opacity .18s ease,width .18s ease}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="0"]{--step-x:0px}.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="1"]{--step-x:10px}.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="2"]{--step-x:20px}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible{transform:translateX(calc(var(--step-x) + 6px)) rotate(0deg);opacity:1;border-color:color-mix(in srgb,var(--fan-tone,#10b981) 52%,var(--t3-comp-border));box-shadow:0 0 0 1px color-mix(in srgb,var(--fan-tone,#10b981) 16%,transparent),0 4px 12px rgba(15,23,42,.08),0 14px 26px -12px rgba(15,23,42,.18)}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible::before{opacity:1;width:3.5px}`,
+  `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-ray{stroke-dasharray:2 6;opacity:.22}`,
+  `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item{position:relative;gap:6px;padding:6px 10px;background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none;border:0;border-bottom:1px solid rgba(24,24,27,.16);border-radius:8px 8px 0 0;box-shadow:none;transform:rotate(0deg)}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-dot{box-shadow:0 0 0 3px color-mix(in srgb,var(--fan-tone,#10b981) 16%,transparent);transition:transform .2s ease,box-shadow .2s ease}`,
+  `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-tag{font-size:10.5px;font-weight:600;letter-spacing:.01em;color:var(--fan-tone,#10b981)}`,
+  `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-tag::after{content:"·";margin-left:5px;opacity:.45;color:var(--t3-comp-secondary)}`,
+  `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-label{font-weight:500;color:var(--t3-comp-ink)}`,
+  `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{opacity:1;transform:translateX(6px) rotate(0deg);background:rgba(255,255,255,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:0;border-bottom:1.5px solid var(--fan-tone,#10b981);border-radius:9px 9px 2px 2px;box-shadow:0 1px 2px rgba(15,23,42,.04),0 6px 16px -8px rgba(15,23,42,.11)}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible .t3-comp-fan-dot{transform:scale(1.18);box-shadow:0 0 0 4px color-mix(in srgb,var(--fan-tone,#10b981) 24%,transparent)}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-hint,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-hint{color:var(--fan-tone,#10b981);padding:1px 6px;border-radius:999px;border:1px solid color-mix(in srgb,var(--fan-tone,#10b981) 32%,transparent);background:color-mix(in srgb,var(--t3-comp-bg) 94%,var(--fan-tone,#10b981) 6%)}`,
+  `@media (prefers-color-scheme:dark){.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item{box-shadow:0 2px 6px rgba(0,0,0,.28),0 8px 18px -10px rgba(0,0,0,.45)}.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item{border-bottom:1px solid rgba(255,255,255,.2)}.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{background:rgba(37,37,46,.74);box-shadow:0 2px 6px rgba(0,0,0,.28),0 8px 18px -10px rgba(0,0,0,.45)}}`,
+  `.t3-comp-motion-off .t3-comp-fan-item::before,.t3-comp-motion-off .t3-comp-fan-dot,.t3-comp-motion-off .t3-comp-fan-host[data-fan-style] .t3-comp-fan-item{transition:none!important;animation:none!important}`,
+  `@media (prefers-reduced-motion:reduce){.t3-comp-fan-item::before,.t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style] .t3-comp-fan-item{transition:none!important;animation:none!important}}`,
+].join("\n");
 export interface TabDirection { readonly tag: string; readonly tone: TabDirectionTone; readonly label: string; readonly prompt: string; }
 export interface FanDirectionsBatch { readonly key: string; readonly items: readonly TabDirection[]; }
 
@@ -185,7 +227,7 @@ export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSug
   let disposed = false, visible = false, picking = false, pickToken = 0, currentKey: string | null = null, items: readonly TabDirection[] = [];
   let filledKey: string | null = null, sawNonEmptyAfterFill = false, lastRenderSig = "", stackEl: HTMLElement | null = null;
   const dismissedKeys = new Set<string>();
-  setHostHidden(host, true);
+  setHostHidden(host, true); applyFanStyleToHost(host);
 
   const setHover = (idx: number | null): void => {
     const val = idx === 0 || idx === 1 || idx === 2 ? String(idx) : null;
@@ -247,7 +289,7 @@ export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSug
       const hint = doc.createElement("span"); hint.className = "t3-comp-fan-hint"; hint.setAttribute("aria-hidden", "true"); hint.textContent = "↵ 回填";
       btn.appendChild(dot); btn.appendChild(tag); btn.appendChild(label); btn.appendChild(hint); stack.appendChild(btn);
     });
-    host.innerHTML = ""; host.appendChild(svg); host.appendChild(stack); stackEl = stack;
+    host.innerHTML = ""; host.appendChild(svg); host.appendChild(stack); stackEl = stack; applyFanStyleToHost(host);
   };
 
   const findFanItem = (target: unknown): HTMLElement | null => {
@@ -294,7 +336,7 @@ export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSug
   host.addEventListener("click", onClick); host.addEventListener("keydown", onKeyDown);
 
   const sync = (): void => {
-    if (disposed) return;
+    if (disposed) return; applyFanStyleToHost(host);
     const ts = deps.getThreadState(), derived = deriveFanDirections({ threadState: ts }), composerEmpty = deps.isComposerEmpty();
     if (filledKey !== null && derived && filledKey !== derived.key) { filledKey = null; sawNonEmptyAfterFill = false; }
     if (filledKey !== null && derived && filledKey === derived.key) {

@@ -2281,7 +2281,8 @@ test("Wave4B: sidechat default, welcome quick chips, starter-next director ask, 
   ok(call); eq(call.mode, "director"); ok(call.text.includes("下一步"));
   const afterHtml = bubble(h).innerHTML;
   eq(afterHtml.split("还差自测").length - 1, 1);
-  includes(afterHtml, 'data-bubble-action="primary"', 'data-bubble-action="evidence"');
+  includes(afterHtml, 'data-bubble-action="history-fill-draft"', 'data-bubble-action="evidence"');
+  excludes(afterHtml, 'data-bubble-action="primary"');
   h.instance.dispose();
 
   const h2 = await mounted();
@@ -3361,7 +3362,8 @@ test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", a
   eq(bubble(h2).querySelectorAll(".t3-comp-turn-fill-arrow").length, 0, "no inline fill arrows in V5 split chat");
   ok(trayPane.querySelectorAll(".t3-comp-draft-card-btn").some((b) => b.getAttribute("data-bubble-action") === "history-fill-draft"), "compact draft card fill button rendered in tray");
   excludes(html, "【大白话目标（可直接改）】", "【给主 AI 的工程细节】", "展开给执行 AI 看的技术明细", "工程细节XYZ", '<details class="t3-comp-details">');
-  primary(h2); await sleep();
+  eq(trayPane.querySelector('[data-bubble-action="primary"]'), null, "no duplicate primary button when history draft strip matches");
+  bubble(h2).dispatch("click", { target: trayPane.querySelector('[data-bubble-action="history-fill-draft"]') }); await sleep();
   eq(comp.calls.dispatch.at(-1).text, "让小窗默认靠右停好", "fill must insert only the plain draft");
   excludes(h2.copied.join("\n"), "工程细节XYZ", "【给主 AI 的工程细节】");
   h2.instance.dispose();
@@ -3487,7 +3489,10 @@ test("Wave7B R2 P1-03: history fill A never hijacks the primary button (still fi
   ok(fillBtnA); eq(fillBtnA.getAttribute("data-turn-index"), "1", "first history fill button is draft A");
   bubble(h).dispatch("click", { target: fillBtnA }); await sleep(60);
   eq(comp.calls.dispatch.at(-1)?.text, "把报表导出来", "history fill A itself must fill only the plain draft A");
-  primary(h); await sleep(60);
+  eq(bubble(h).querySelector('[data-bubble-action="primary"]'), null, "no duplicate primary button when suggestion B is already in history draft tray");
+  const fillBtns = bubble(h).querySelectorAll('[data-bubble-action="history-fill-draft"]');
+  ok(fillBtns.length >= 2, "both draft A and draft B history fill buttons present");
+  bubble(h).dispatch("click", { target: fillBtns.at(-1) }); await sleep(60);
   const lastFill = comp.calls.dispatch.at(-1)?.text;
   ok(lastFill === W7B_R2_B_DRAFT || h.copied.includes(W7B_R2_B_DRAFT),
     "primary must still fill/copy suggestion B after history fill A, lastFill=" + JSON.stringify(lastFill) + " copied=" + JSON.stringify(h.copied));
@@ -4494,7 +4499,10 @@ test("Wave10 R2-1: handoff with legacy dual separators stays verbatim through pr
   excludes(html, "交接单后半段RAW_KEEP", "工程细节XYZ", "【给主 AI 的工程细节】");
   const copiedBefore = h.copied.length;
   comp.view.state.doc = makeDoc("", false);
-  primary(h); await sleep(80);
+  eq(bubble(h).querySelector('[data-bubble-action="primary"]'), null, "no duplicate primary button after normal draft enters history tray");
+  const plainFill = bubble(h).querySelectorAll('[data-bubble-action="history-fill-draft"]').at(-1);
+  ok(plainFill, "plain draft history fill button present");
+  bubble(h).dispatch("click", { target: plainFill }); await sleep(80);
   eq(comp.calls.dispatch.at(-1)?.text, "让小窗默认靠右停好", "after a normal draft, primary must strip the tech segment again (isHandoff reset)");
   eq(h.copied.length, copiedBefore, "successful plain fill must not copy");
   h.instance.dispose(); comp.shell.remove();
@@ -14603,4 +14611,625 @@ test("V75-03: occlusion (host.hidden=true) and prefers-reduced-motion clear tran
     await sleep(20);
     eq(hybrid.dataset.hybridState, "idle", "reduced-motion clears peekaboo immediately");
   }
+});
+
+// ---- V76: Single-column split tabs, draft dedup + risk fold Markdown cards, fan strip 3-style switcher ----
+test("V76-01: dupHistory suppresses redundant primaryRow when no autopilot, preserves non-dup/handoff/autopilot, and polishes draft strip CSS", async t => {
+  // Case A: history already has draft strip matching current suggested_reply -> no duplicate giant blue primary button.
+  const dupTurns = [
+    { id: 1, role: "user", text: "帮我导报表", createdAtMs: 1700000000000 },
+    { id: 2, role: "assistant", text: "继续导报表", draftPrompt: "【大白话目标（可直接改）】把报表导出来", verdict: "missing_items", refs: [], createdAtMs: 1700000060000 },
+  ];
+  const hDup = await mounted((a, p) => {
+    if (a.endsWith("chat:history")) return { ok: true, turns: dupTurns, total: dupTurns.length };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "继续导报表", refs: [], suggested_reply: "把报表导出来" }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  });
+  t.after(() => hDup.instance.dispose());
+  hDup.mountComposer(); openBubble(hDup); await sleep(40);
+  setBubbleInput(hDup, "帮我导报表"); bubbleAction(hDup, "bubble-ask"); await flushRpc(); await sleep(40);
+  const dupTray = bubble(hDup).querySelector(".t3-comp-pane-tray");
+  ok(dupTray, "tray pane present");
+  eq((dupTray.innerHTML.match(/class="t3-comp-draft-strip"/g) || []).length, 1, "exactly one compact draft strip in tray");
+  eq(dupTray.querySelector('[data-bubble-action="primary"]'), null, "duplicate giant primary button suppressed when dupHistory && !autopilotSecs");
+  excludes(dupTray.innerHTML, "t3-comp-bubble-primary");
+
+  // Case B: non-dup draft (empty text so compact=false, not appended to history) keeps primaryRow.
+  const hNonDup = await mounted((a, p) => {
+    if (a.endsWith("chat:history")) return { ok: true, turns: dupTurns, total: dupTurns.length };
+    if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", verdict: "missing_items", text: "", refs: [], suggested_reply: "先跑一次全量回归" }, revision: 3, rounds: 1 };
+    return defaultRpc(a, p);
+  });
+  t.after(() => hNonDup.instance.dispose());
+  hNonDup.mountComposer(); openBubble(hNonDup); await sleep(40);
+  click(hNonDup, "analyze"); await flushRpc(); await sleep(40);
+  const nonDupTray = bubble(hNonDup).querySelector(".t3-comp-pane-tray");
+  ok(nonDupTray?.querySelector('[data-bubble-action="primary"]'), "non-dup draft keeps primaryRow button");
+  includes(nonDupTray.innerHTML, "一键填入：先跑一次全量回归");
+
+  // Case B2: handoff draft matching history text still keeps primaryRow (dupHistory stays false when isHandoff).
+  const strat = strategyFixture();
+  const hOff = await mounted((a, p) => {
+    if (a.endsWith("chat:history")) return { ok: true, turns: [{ id: 1, role: "assistant", text: "交底", draftPrompt: BRIEF_MARKDOWN }], total: 1 };
+    if (a.endsWith("strategy:apply") && p.op === "packHandoff") return { ok: true, revision: 2, handoffPackage: BRIEF_MARKDOWN };
+    if (a.includes(":strategy:")) return strat(a, p);
+    return defaultRpc(a, p);
+  });
+  t.after(() => hOff.instance.dispose());
+  hOff.mountComposer({ editorOpts: { text: "主框已有字" } }); openBubble(hOff); await sleep(30);
+  bubbleAction(hOff, "view-steward"); await sleep(20);
+  w3bClick(hOff, w3bBtn(hOff, "memory-pack-toggle", "data-rule-id", "rule-1"), "check rule-1"); await sleep(20);
+  bubbleAction(hOff, "memory-pack-selected"); await sleep(50);
+  bubbleAction(hOff, "view-chat"); await sleep(20);
+  includes(bubble(hOff).querySelector(".t3-comp-pane-tray").innerHTML, 'data-bubble-action="primary"', "一键填入：战略卡交底包");
+
+  // Case C: CSS assertion for soft blue left border on tray draft strip.
+  const css = cssOf(hDup);
+  includes(css, ".t3-comp-pane-tray .t3-comp-draft-strip{border:1px solid rgba(37,99,235,.18);border-left:3px solid #2563eb");
+
+  // Case D: source-level guard ensuring exact condition !(dupHistory && !vm.autopilotSecs) protects handoff and autopilot.
+  const renderSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/bubble-render.ts"), "utf8");
+  includes(renderSrc, "!(dupHistory && !vm.autopilotSecs)");
+});
+
+test("V76-02: single-column split tabs (role=group, no role=tab), is-single-advice/chat isolation, calm compatibility, risk fold drawer, and XSS safety", async t => {
+  const histTurns = [
+    { id: 1, role: "user", text: "汇报进度", createdAtMs: 1700000000000 },
+    { id: 2, role: "assistant", text: "结论：主体已完成\n## 进展与完成\n- 页面已通\n## 风险与边界 <script>alert(1)</script>\n- <img src=x onerror=alert(1)>\n## 下一步建议\n1. 收口测试\n- 补一条单测", draftPrompt: "【大白话目标（可直接改）】补一条单测", createdAtMs: 1700000060000 },
+  ];
+  const h = createHarness({ rpcHandler: w5bHistoryRpc(histTurns) });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.fireWindow("resize", {}); await sleep(30);
+  openBubble(h); await flushRpc(); await sleep(40);
+
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  const topSlot = root.querySelector(".t3-comp-topbar-slot");
+  ok(root.classList.contains("is-form-single"), "single-column active");
+  ok(root.classList.contains("is-single-chat") && !root.classList.contains("is-single-advice"), "starts in is-single-chat");
+
+  const splitBar = topSlot.querySelector(".t3-comp-single-tabs");
+  ok(splitBar, "single-column split bar rendered inside topbar-slot");
+  eq(splitBar.getAttribute("role"), "group", "uses role=group, not role=tablist");
+  eq(splitBar.querySelectorAll('[role="tab"]').length, 0, "must not place role=tab inside single-tabs");
+  eq(topSlot.querySelectorAll('[role="tab"]').length, 6, "topbar preserves exactly 6 main tabs");
+
+  const adviceTab = splitBar.querySelector('[data-bubble-action="view-advice"]');
+  const chatTab = splitBar.querySelector('[data-bubble-action="single-pane-chat"]');
+  ok(adviceTab && chatTab, "both split buttons present");
+  eq(adviceTab.getAttribute("aria-pressed"), "false");
+  eq(chatTab.getAttribute("aria-pressed"), "true");
+  eq(adviceTab.getAttribute("data-advice-count"), "1", "amber count badge reflects pending advice");
+  ok(adviceTab.classList.contains("is-has-advice"));
+
+  const chatPane = root.querySelector(".t3-comp-pane-chat");
+  const trayPane = root.querySelector(".t3-comp-pane-tray");
+  eq(chatPane.hidden, false); eq(trayPane.hidden, false);
+  includes(chatPane.innerHTML, 'class="t3-comp-chat-advice-link"', 'data-bubble-action="view-advice"', "待看建议 (1) →");
+
+  // Markdown semantic headings, collapsible risk fold drawer, and strict XSS escaping.
+  const chatHtml = chatPane.innerHTML;
+  includes(chatHtml,
+    '<h4 class="t3-comp-md-h is-progress">进展与完成</h4>',
+    '<details class="t3-comp-fmt-fold"><summary class="t3-comp-fmt-fold-sum">',
+    '<h4 class="t3-comp-md-h is-risk">风险与边界 &lt;script&gt;alert(1)&lt;/script&gt;</h4>',
+    '&lt;img src=x onerror=alert(1)&gt;',
+    '<h4 class="t3-comp-md-h is-decide">下一步建议</h4>',
+    'class="t3-comp-md-sub"', 'class="t3-comp-md-num">1.'
+  );
+  excludes(chatHtml, "<script>", "<img src=x", "<details class=\"t3-comp-fmt-fold\" open");
+  ok(chatHtml.indexOf("</details>") < chatHtml.indexOf("下一步建议"), "next ## heading closes the risk fold");
+
+  // Leading risk heading (out.length === 0) must NOT fold, still gets is-risk tone.
+  const leadRisk = formatCompanionBodyHtml("## 风险与边界\n- <svg onload=alert(1)>", s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"));
+  excludes(leadRisk, "t3-comp-fmt-fold", "<svg ");
+  includes(leadRisk, '<h4 class="t3-comp-md-h is-risk">风险与边界</h4>', "&lt;svg onload=alert(1)&gt;");
+
+  // Switch to advice tab -> root flips to is-single-advice; tray has "问问小人 →" back link (single-pane-chat).
+  bubble(h).dispatch("click", { target: adviceTab }); await sleep(20);
+  ok(root.classList.contains("is-single-advice") && !root.classList.contains("is-single-chat"), "flips to is-single-advice");
+  eq(splitBar.querySelector('[data-bubble-action="view-advice"]').getAttribute("aria-pressed"), "true");
+  eq(splitBar.querySelector('[data-bubble-action="single-pane-chat"]').getAttribute("aria-pressed"), "false");
+  includes(trayPane.innerHTML, "对状态细节有疑问？", "问问小人 →", 'data-bubble-action="single-pane-chat"');
+  const backBtn = trayPane.querySelector('[data-bubble-action="single-pane-chat"]');
+  ok(backBtn, "tray exposes ask-buddy button");
+  bubble(h).dispatch("click", { target: backBtn }); await sleep(20);
+  ok(root.classList.contains("is-single-chat") && !root.classList.contains("is-single-advice"), "returns to is-single-chat");
+
+  // Active riskAlert/discussion must survive single-pane-chat <-> view-advice switching (unlike explicit view-chat).
+  const hRisk = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), riskAlert: phase2Alert };
+    return defaultRpc(a, p);
+  } });
+  const origR = hRisk.document.createElement.bind(hRisk.document);
+  hRisk.document.createElement = tag => v70AttachCssVarStyle(origR(tag));
+  hRisk.window.innerWidth = 2081; hRisk.window.innerHeight = 1024; hRisk.document.defaultView = hRisk.window;
+  hRisk.instance = await mountPlugin(hRisk); t.after(() => hRisk.instance.dispose());
+  const mr = hRisk.mountComposer();
+  mr.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  hRisk.fireWindow("resize", {}); await flushRpc(); await sleep(40);
+  const rRoot = bubble(hRisk).querySelector(".t3-comp-bubble");
+  ok(rRoot && rRoot.classList.contains("is-single-advice"), "riskAlert opens on advice pane");
+  includes(rRoot.querySelector(".t3-comp-pane-tray").innerHTML, "discussion-submit");
+  bubble(hRisk).dispatch("click", { target: rRoot.querySelector(".t3-comp-single-tabs").querySelector('[data-bubble-action="single-pane-chat"]') }); await sleep(20);
+  ok(rRoot.classList.contains("is-single-chat") && !rRoot.classList.contains("is-single-advice"), "single-pane-chat switches to chat pane");
+  bubble(hRisk).dispatch("click", { target: rRoot.querySelector(".t3-comp-single-tabs").querySelector('[data-bubble-action="view-advice"]') }); await sleep(20);
+  ok(rRoot.classList.contains("is-single-advice"), "returns to advice pane");
+  includes(rRoot.querySelector(".t3-comp-pane-tray").innerHTML, "discussion-submit");
+
+  // Calm single-column: green calm dot + V71-03 expand toggle keeps tray visible via is-tray-expanded.
+  const hCalm = createHarness();
+  const origC = hCalm.document.createElement.bind(hCalm.document);
+  hCalm.document.createElement = tag => v70AttachCssVarStyle(origC(tag));
+  hCalm.window.innerWidth = 2081; hCalm.window.innerHeight = 1024; hCalm.document.defaultView = hCalm.window;
+  hCalm.instance = await mountPlugin(hCalm); t.after(() => hCalm.instance.dispose());
+  const mc = hCalm.mountComposer();
+  mc.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  hCalm.fireWindow("resize", {}); await sleep(30);
+  openBubble(hCalm); await flushRpc(); await sleep(30);
+  const cRoot = bubble(hCalm).querySelector(".t3-comp-bubble");
+  const cAdvice = cRoot.querySelector(".t3-comp-single-tabs").querySelector('[data-bubble-action="view-advice"]');
+  ok(cAdvice.classList.contains("is-calm"), "calm state renders green dot modifier");
+  eq(cAdvice.getAttribute("data-advice-count"), null, "calm state omits numeric badge");
+  ok(cRoot.classList.contains("is-tray-calm"), "calm starts folded");
+  bubble(hCalm).dispatch("click", { target: cRoot.querySelector('[data-bubble-action="tray-toggle"]') }); await sleep(20);
+  eq(cRoot.classList.contains("is-tray-calm"), false);
+  ok(cRoot.classList.contains("is-tray-expanded"), "expanding calm tray sets is-tray-expanded so CSS does not hide it");
+
+  // CSS rules for single split tabs, exclusive height, calm toggle guard, dual/suggest hiding, and Markdown visuals.
+  const css = cssOf(h);
+  includes(css,
+    ".t3-comp-single-tabs{display:none",
+    ".t3-comp-bubble.is-form-single:not(.is-board-open) .t3-comp-single-tabs,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open) .t3-comp-single-tabs{display:flex}",
+    ".t3-comp-bubble.is-form-dual .t3-comp-single-tabs,.t3-comp-bubble.is-form-suggest .t3-comp-single-tabs,.t3-comp-bubble.is-board-open .t3-comp-single-tabs{display:none}",
+    ".t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-pane-tray,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-pane-tray{order:0;flex:1 1 0;height:auto;max-height:none;border-bottom:0;overflow:hidden}",
+    ".t3-comp-bubble.is-form-single:not(.is-board-open).is-single-advice .t3-comp-pane-chat,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-advice .t3-comp-pane-chat{display:none}",
+    ".t3-comp-bubble.is-form-single:not(.is-board-open).is-single-chat:not(.is-tray-calm):not(.is-tray-expanded) .t3-comp-pane-tray,.t3-comp-bubble.is-right-dock.is-stacked:not(.is-board-open).is-single-chat:not(.is-tray-calm):not(.is-tray-expanded) .t3-comp-pane-tray{display:none}",
+    ".t3-comp-fmt-fold", ".t3-comp-fmt-fold-body>.t3-comp-md-h:first-child{display:none}", ".t3-comp-md-h.is-progress", ".t3-comp-md-h.is-risk", ".t3-comp-md-h.is-decide"
+  );
+});
+
+test("V76-03: settings page switches fan strip style (fan/step/ghost) via localStorage, live-updates host, stays enabled in remote mode, and ships 3-style CSS", async t => {
+  const store = new Map();
+  const makeFanHarness = (remote = false) => {
+    const h = createHarness({ rpcHandler(a, p) {
+      if (a === "companion:thread:state") {
+        return {
+          ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+          sync: { sequence: 21, state: "idle", changed: 0, blocked: 0 },
+          tabSuggestion: {
+            sequence: 21, text: "默认",
+            directions: [
+              { tag: "推进", tone: "green", label: "继续推进", prompt: "P0" },
+              { tag: "优化", tone: "amber", label: "打磨细节", prompt: "P1" },
+              { tag: "探讨", tone: "blue", label: "讨论方案", prompt: "P2" },
+            ],
+          },
+        };
+      }
+      return defaultRpc(a, p);
+    } });
+    const origCreate = h.document.createElement.bind(h.document);
+    h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+    h.window.localStorage = {
+      getItem: k => store.has(k) ? store.get(k) : null,
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: k => { store.delete(k); },
+    };
+    h.window.innerWidth = 1920; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+    if (remote) switchContext(h, { remote: true, environmentId: "env-r", projectId: "p1", worktreeId: "w1", threadId: "t1" });
+    return h;
+  };
+
+  // Default invalid/empty storage narrows to "fan".
+  store.set("t3-comp-fan-style-v1", "bogus");
+  const h = makeFanHarness(false);
+  const m = h.mountComposer();
+  m.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+  const fanHost = h.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+  eq(fanHost.getAttribute("data-fan-style"), "fan", "invalid saved value narrows to fan");
+
+  // Open settings page and verify row order + 3 enabled buttons.
+  openBubble(h); await sleep(20);
+  navPage(h, "settings"); await flushRpc(); await sleep(20);
+  const pageHtml = bubble(h).querySelector(".t3-comp-page-slot").innerHTML;
+  ok(pageHtml.indexOf("小人外观") < pageHtml.indexOf("右侧建议条样式"), "row sits below 小人外观");
+  includes(pageHtml, "切换小人右侧 3 方向建议的展示形态，实时生效", "扇形条", "阶梯条", "幽灵条");
+  const btns = () => bubble(h).querySelectorAll('[data-bubble-action="studio-fan-style-set"]');
+  deep(btns().map(b => b.getAttribute("data-fan-style")), ["fan", "step", "ghost"]);
+  for (const b of btns()) eq(b.disabled, false, "fan style button never disabled");
+  eq(btns().find(b => b.getAttribute("data-fan-style") === "fan").getAttribute("aria-pressed"), "true");
+
+  const configBefore = rpcCalls(h, "config:set").length;
+  bubble(h).dispatch("click", { target: btns().find(b => b.getAttribute("data-fan-style") === "ghost") }); await sleep(20);
+  eq(store.get("t3-comp-fan-style-v1"), "ghost");
+  eq(fanHost.getAttribute("data-fan-style"), "ghost", "live updates .t3-comp-fan-host immediately");
+  eq(btns().find(b => b.getAttribute("data-fan-style") === "ghost").getAttribute("aria-pressed"), "true");
+  eq(rpcCalls(h, "config:set").length, configBefore, "pure frontend localStorage switch sends zero config:set RPC");
+
+  bubble(h).dispatch("click", { target: btns().find(b => b.getAttribute("data-fan-style") === "step") }); await sleep(20);
+  eq(store.get("t3-comp-fan-style-v1"), "step");
+  eq(fanHost.getAttribute("data-fan-style"), "step");
+
+  // Re-mount persists "step", and remote mode keeps buttons enabled & functional.
+  store.set("t3-comp-fan-style-v1", "ghost");
+  const hr = makeFanHarness(true);
+  const mr = hr.mountComposer();
+  mr.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  hr.instance = await mountPlugin(hr); t.after(() => hr.instance.dispose());
+  hr.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+  const rFanHost = hr.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+  eq(rFanHost.getAttribute("data-fan-style"), "ghost", "re-mount restores ghost from localStorage");
+  openBubble(hr); await sleep(20);
+  navPage(hr, "settings"); await flushRpc(); await sleep(20);
+  const rBtns = hr.document.querySelectorAll('[data-bubble-action="studio-fan-style-set"]');
+  for (const b of rBtns) eq(b.disabled, false, "remote mode keeps fan style buttons enabled");
+  bubble(hr).dispatch("click", { target: rBtns.find(b => b.getAttribute("data-fan-style") === "step") }); await sleep(20);
+  eq(store.get("t3-comp-fan-style-v1"), "step");
+  eq(rFanHost.getAttribute("data-fan-style"), "step");
+
+  // Exact CSS contract for step, ghost, dark mode, and motion guards (fan baseline untouched).
+  const css = cssOf(h);
+  includes(css,
+    '.t3-comp-fan-item[data-fan-idx="0"]{transform:rotate(-8.5deg)}',
+    '.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-ray{stroke-dasharray:2 5;opacity:.24}',
+    "border-radius:9px", "width:2.5px", "width:3.5px", "--step-x:0px", "--step-x:10px", "--step-x:20px",
+    '.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-ray{stroke-dasharray:2 6;opacity:.22}',
+    "background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none",
+    "border-bottom:1px solid rgba(24,24,27,.16)",
+    "border-bottom:1px solid rgba(255,255,255,.2)",
+    "box-shadow:none",
+    '.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-tag::after{content:"·";margin-left:5px;opacity:.45;color:var(--t3-comp-secondary)}',
+    "border-bottom:1.5px solid var(--fan-tone,#10b981)",
+    ".t3-comp-motion-off .t3-comp-fan-host[data-fan-style] .t3-comp-fan-item",
+    "@media (prefers-reduced-motion:reduce){.t3-comp-fan-item::before"
+  );
+});
+
+test("V76-04: single source of truth binds hasPending and adviceCount across auto L1, empty-body draft, L2 countdown, grill, evidence/status, and calm", async t => {
+  const mkSingle = async (rpcHandler, opts = {}) => {
+    const h = createHarness({ rpcHandler });
+    const origCreate = h.document.createElement.bind(h.document);
+    h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+    h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+    const m = h.mountComposer(opts.composerOpts);
+    m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+    h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+    h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+    return { h, m };
+  };
+  const assertNotCalm = (h, label) => {
+    const root = bubble(h).querySelector(".t3-comp-bubble");
+    const adviceBtn = root.querySelector(".t3-comp-single-tabs").querySelector('[data-bubble-action="view-advice"]');
+    const tray = root.querySelector(".t3-comp-pane-tray");
+    const chat = root.querySelector(".t3-comp-pane-chat");
+    const cnt = Number(adviceBtn.getAttribute("data-advice-count"));
+    ok(Number.isFinite(cnt) && cnt >= 1, `${label}: advice button has data-advice-count >= 1 (got ${adviceBtn.getAttribute("data-advice-count")})`);
+    eq(adviceBtn.classList.contains("is-calm"), false, `${label}: advice button must NOT have .is-calm`);
+    ok(adviceBtn.classList.contains("is-has-advice"), `${label}: advice button has .is-has-advice`);
+    includes(chat.innerHTML, 'class="t3-comp-chat-advice-link"', "待看建议");
+    excludes(tray.innerHTML, ">平稳</span>");
+    includes(tray.innerHTML, "项待看");
+  };
+
+  // (a) Automatic supervision missing_items draft (never appended to chatTurns).
+  {
+    const { h } = await mkSingle((a, p) => {
+      if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), protocolVersion: 3, authGeneration: 4, sessionRevision: 7, supervising: true, sync: { sequence: 9, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now(), rounds: 0, muted: false };
+      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "还差一条回归", refs: [], decision_kind: "fix_gap", suggested_reply: "补一条自动监工草稿" }, revision: 3, rounds: 1 };
+      return defaultRpc(a, p);
+    });
+    await flushRpc(); await sleep(120);
+    ok(rpcCalls(h, "analyze").length >= 1, "automatic supervision triggered companion:analyze");
+    if (!bubble(h).querySelector(".t3-comp-bubble")) { openBubble(h); await sleep(30); }
+    assertNotCalm(h, "auto-draft-not-in-turns");
+  }
+
+  // (b) Manual analyze returning empty text + draft (not in chatTurns).
+  {
+    const { h } = await mkSingle((a, p) => {
+      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "", refs: [], suggested_reply: "空正文手动草稿" }, revision: 3, rounds: 1 };
+      return defaultRpc(a, p);
+    });
+    openBubble(h); await sleep(20);
+    click(h, "analyze"); await flushRpc(); await sleep(30);
+    assertNotCalm(h, "empty-body-draft");
+  }
+
+  // (c) L2 autopilot countdown draft preview in single-column mode.
+  {
+    const { h } = await m8AutopilotHarness(v3Execution);
+    t.after(() => h.instance.dispose());
+    const origCreate = h.document.createElement.bind(h.document);
+    h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+    h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+    const sh = h.document.querySelector('[data-testid="composer"]') ?? h.mountComposer().shell;
+    sh._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+    h.fireWindow("resize", {}); await sleep(220);
+    const root = bubble(h).querySelector(".t3-comp-bubble");
+    if (root && !root.classList.contains("is-form-single")) {
+      const sBtn = root.querySelectorAll('[data-bubble-action="layout-form"]').find(b => b.getAttribute("data-form") === "single");
+      if (sBtn) { bubble(h).dispatch("click", { target: sBtn }); await sleep(20); }
+    }
+    assertNotCalm(h, "L2-countdown");
+  }
+
+  // (d) Active /grill card in tray without chatTurns draft.
+  {
+    const reframe = { summary: "先把登录收口", goal: "邮箱登录", terms: [] };
+    const { h } = await mkSingle((a, p) => {
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: w3bGrill({ step: "reframe", reframe }) };
+      return defaultRpc(a, p);
+    });
+    openBubble(h); await flushRpc(); await sleep(30);
+    assertNotCalm(h, "active-grill");
+  }
+
+  // (e) evidenceText / statusText in tray (no draft, no discussion, no grill).
+  {
+    const { h } = await mkSingle((a, p) => {
+      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "已核对完毕", refs: ["msg-1"], suggested_reply: null, primary_action: null }, revision: 3, rounds: 1 };
+      if (a.endsWith("evidence")) return { ok: true, messages: [{ role: "user", text: "原话证据内容" }] };
+      return defaultRpc(a, p);
+    });
+    openBubble(h); await sleep(20);
+    click(h, "analyze"); await flushRpc(); await sleep(30);
+    assertNotCalm(h, "refs-only");
+    const evBtn = bubble(h).querySelector('[data-bubble-action="evidence"]');
+    ok(evBtn, "evidence button present");
+    bubble(h).dispatch("click", { target: evBtn }); await flushRpc(); await sleep(30);
+    assertNotCalm(h, "evidence-text");
+  }
+
+  // (f) Truly calm state keeps .is-calm and omits data-advice-count and chat-head link.
+  {
+    const { h } = await mkSingle(defaultRpc);
+    openBubble(h); await flushRpc(); await sleep(30);
+    const root = bubble(h).querySelector(".t3-comp-bubble");
+    const adviceBtn = root.querySelector(".t3-comp-single-tabs").querySelector('[data-bubble-action="view-advice"]');
+    ok(adviceBtn.classList.contains("is-calm"), "truly calm keeps .is-calm");
+    eq(adviceBtn.getAttribute("data-advice-count"), null, "truly calm omits data-advice-count");
+    excludes(root.querySelector(".t3-comp-pane-chat").innerHTML, "t3-comp-chat-advice-link");
+    includes(root.querySelector(".t3-comp-pane-tray").innerHTML, ">平稳</span>");
+  }
+});
+
+test("V76-05: single-column /grill enters and stays on is-single-advice across suggest->single, grill-enter, grill-answer, grill-back, and grill-edit-decision", async t => {
+  const store = new Map([["t3-comp-layout-form-v1", "suggest"]]);
+  const reframe = { summary: "降噪三句：先把邮箱登录做成。", goal: "邮箱登录", terms: [{ raw: "用户体系", formal: "身份认证域" }] };
+  const dec2 = { questionId: "q2", question: W3B_Q.question, choiceId: "o1", label: "邮箱验证码", customText: null };
+  let sessionRev = 3, grillState = w3bGrill({ step: "idle" });
+  let pendingGate = null;
+  const h = createHarness({ rpcHandler: async (a, p) => {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), sessionRevision: sessionRev, grill: grillState };
+    if (a.endsWith("grill:apply")) {
+      if (pendingGate) await pendingGate.promise;
+      if (p.op === "answer") grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1, dec2], spec: null, grillRevision: 8 });
+      else if (p.op === "back") grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1], spec: null, grillRevision: 9 });
+      else if (p.op === "editDecision") grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [], spec: null, grillRevision: 10 });
+      return { ok: true, sessionRevision: ++sessionRev, grill: grillState };
+    }
+    if (a.endsWith(":analyze") && p.intent === "grill") {
+      if (pendingGate) await pendingGate.promise;
+      if (grillState.step === "idle") grillState = w3bGrill({ step: "reframe", reframe });
+      else if (grillState.step === "reframe") grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: [W3B_DEC1] });
+      else if (grillState.step === "question" && grillState.decisions.length >= 2) grillState = w3bGrill({ step: "review", currentQuestion: W3B_Q, decisions: [W3B_DEC1, dec2], spec: W3B_SPEC, grillRevision: 8 });
+      else grillState = w3bGrill({ step: "question", currentQuestion: W3B_Q, decisions: grillState.decisions, spec: null, grillRevision: grillState.grillRevision });
+      return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "拍板引导正文", refs: [], decision_kind: "ask_decision", suggested_reply: null, execution_intent: null, primary_action: null }, revision: 3, sessionRevision: ++sessionRev, rounds: 1, grill: grillState };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => { store.set(k, String(v)); }, removeItem: k => { store.delete(k); } };
+  h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.fireWindow("resize", {}); await sleep(30);
+  openBubble(h); await flushRpc(); await sleep(30);
+
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root.classList.contains("is-form-suggest"), "starts in suggest mode");
+  setBubbleInput(h, "/grill 帮我拍板登录");
+  bubbleAction(h, "bubble-ask"); await flushRpc(); await sleep(40);
+  ok(root.classList.contains("is-form-single"), "auto-switched suggest -> single");
+  ok(root.classList.contains("is-single-advice") && !root.classList.contains("is-single-chat"), "/grill reframe enters is-single-advice immediately");
+  includes(root.querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-grill-card", "进入逐题拍板");
+
+  const assertAdvice = label => {
+    ok(root.classList.contains("is-single-advice") && !root.classList.contains("is-single-chat"), `${label}: stays on is-single-advice`);
+    includes(root.querySelector(".t3-comp-pane-tray").innerHTML, "t3-comp-grill-card");
+  };
+
+  // grill-enter
+  pendingGate = deferred();
+  w3bClick(h, w3bBtn(h, "grill-enter"), "grill-enter"); await sleep(20);
+  assertAdvice("grill-enter (inflight)");
+  pendingGate.resolve(); pendingGate = null; await flushRpc(); await sleep(50);
+  assertAdvice("grill-enter (done)");
+
+  // grill-answer
+  pendingGate = deferred();
+  w3bClick(h, w3bBtn(h, "grill-answer", "data-choice-id", "o1"), "grill-answer"); await sleep(20);
+  assertAdvice("grill-answer (inflight)");
+  pendingGate.resolve(); pendingGate = null; await flushRpc(); await sleep(50);
+  assertAdvice("grill-answer (done)");
+  includes(root.querySelector(".t3-comp-pane-tray").innerHTML, "两周内上线邮箱登录");
+
+  // grill-back
+  pendingGate = deferred();
+  bubbleAction(h, "grill-back"); await sleep(20);
+  assertAdvice("grill-back (inflight)");
+  pendingGate.resolve(); pendingGate = null; await flushRpc(); await sleep(50);
+  assertAdvice("grill-back (done)");
+
+  // grill-edit-decision
+  pendingGate = deferred();
+  w3bClick(h, w3bBtn(h, "grill-edit-decision"), "grill-edit-decision"); await sleep(20);
+  assertAdvice("grill-edit-decision (inflight)");
+  pendingGate.resolve(); pendingGate = null; await flushRpc(); await sleep(50);
+  assertAdvice("grill-edit-decision (done)");
+});
+
+test("V76-06: persistent grill package_ready never hijacks single-column side-chat, board keepPage, or automatic supervision", async t => {
+  const pkgGrill = w3bGrill({ step: "package_ready", handoffPackage: "交底包内容", grillRevision: 5 });
+  // (a) Single-column normal side-chat & /btw stay on is-single-chat during and after request even with package_ready grill.
+  {
+    let gate = null;
+    const h = createHarness({ rpcHandler(a, p) {
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: pkgGrill };
+      if (a.endsWith(":analyze")) {
+        const done = () => ({ ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "普通侧聊回复正常展示", refs: [] }, revision: 3, rounds: 1, grill: pkgGrill });
+        return gate ? gate.promise.then(done) : done();
+      }
+      return defaultRpc(a, p);
+    } });
+    const origCreate = h.document.createElement.bind(h.document);
+    h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+    h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+    h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+    const m = h.mountComposer();
+    m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+    h.fireWindow("resize", {}); await sleep(30);
+    openBubble(h); await flushRpc(); await sleep(30);
+    const root = bubble(h).querySelector(".t3-comp-bubble");
+    ok(root.classList.contains("is-form-single"), "single-column active");
+    bubbleAction(h, "single-pane-chat"); await sleep(20);
+    ok(root.classList.contains("is-single-chat") && !root.classList.contains("is-single-advice"), "switched to side-chat");
+
+    gate = deferred();
+    setBubbleInput(h, "普通侧聊问题");
+    bubbleAction(h, "bubble-ask"); await sleep(20);
+    ok(root.classList.contains("is-single-chat") && !root.classList.contains("is-single-advice"), "normal side-chat inflight must stay on is-single-chat");
+    gate.resolve(); gate = null; await flushRpc(); await sleep(40);
+    ok(root.classList.contains("is-single-chat") && !root.classList.contains("is-single-advice"), "normal side-chat reply must stay on is-single-chat");
+    includes(root.querySelector(".t3-comp-pane-chat").innerHTML, "普通侧聊回复正常展示");
+
+    setBubbleInput(h, "/btw 顺便问一下");
+    bubbleAction(h, "bubble-ask"); await flushRpc(); await sleep(40);
+    ok(root.classList.contains("is-single-chat") && !root.classList.contains("is-single-advice"), "/btw must stay on is-single-chat");
+  }
+
+  // (b) Studio board page (arch) keeps board open (keepPage) when asking from bottom composer under package_ready grill.
+  {
+    const h = createHarness({ rpcHandler(a, p) {
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: pkgGrill };
+      if (a.endsWith("wiki:get")) return phase3Wiki();
+      if (a.endsWith(":analyze")) return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "看板下提问回复", refs: [] }, revision: 3, rounds: 1, grill: pkgGrill };
+      return defaultRpc(a, p);
+    } });
+    const origCreate = h.document.createElement.bind(h.document);
+    h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+    h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+    h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+    const m = h.mountComposer();
+    m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+    h.fireWindow("resize", {}); await sleep(30);
+    openBubble(h); await flushRpc(); await sleep(30);
+    navPage(h, "arch"); await flushRpc(); await sleep(20);
+    const root = bubble(h).querySelector(".t3-comp-bubble");
+    ok(root.classList.contains("is-board-open"), "arch board open before ask");
+    setBubbleInput(h, "架构页提问不该关看板");
+    bubbleAction(h, "bubble-ask"); await flushRpc(); await sleep(40);
+    ok(root.classList.contains("is-board-open"), "board page keepPage preserved under package_ready grill");
+  }
+
+  // (c) Background automatic supervision under package_ready grill never hijacks open board page or is-single-chat.
+  {
+    let autoGate = deferred();
+    const h = createHarness({ rpcHandler(a, p) {
+      if (a.endsWith("config:get")) return { ok: true, config: { ...SETTINGS, supervision: { l2AutoSendExperimental: true, maxRounds: 5 } } };
+      if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), protocolVersion: 3, authGeneration: 4, sessionRevision: 7, supervising: true, sync: { sequence: 9, state: "candidate_done", changed: 1, blocked: 0 }, analyzedThrough: 5, lastMessageAtMs: Date.now(), rounds: 0, muted: false, grill: pkgGrill };
+      if (a.endsWith("wiki:get")) return phase3Wiki();
+      if (a.endsWith(":analyze")) return autoGate.promise.then(() => ({ ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "后台监工提示", refs: [], decision_kind: "fix_gap", suggested_reply: "补一条测试" }, revision: 3, rounds: 1, grill: pkgGrill }));
+      return defaultRpc(a, p);
+    } });
+    const origCreate = h.document.createElement.bind(h.document);
+    h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+    h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+    const m = h.mountComposer();
+    m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+    h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+    h.fireWindow("resize", {}); await sleep(30);
+    openBubble(h); await sleep(20);
+    navPage(h, "arch"); await flushRpc(); await sleep(20);
+    const root = bubble(h).querySelector(".t3-comp-bubble");
+    ok(root.classList.contains("is-board-open"), "arch board open before auto supervision settles");
+    autoGate.resolve(); await flushRpc(); await sleep(80);
+    ok(rpcCalls(h, "analyze").length >= 1, "automatic supervision ran");
+    ok(root.classList.contains("is-board-open"), "automatic supervision must not hijack open Studio board page");
+  }
+});
+
+test("V76-07: single-column is-single-advice surfaces loading/cancel and role=alert error in tray without duplicating in dual mode", async t => {
+  const reframe = { summary: "先确认登录方案", goal: "邮箱登录", terms: [] };
+  const q1 = { id: "q1", index: 1, total: 2, prompt: "登录方式？", options: [{ id: "o1", label: "邮箱" }] };
+  let grillState = w3bGrill({ step: "reframe", reframe, grillRevision: 1 });
+  let pendingGate = null;
+  let failNext = false;
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a.endsWith("thread:state")) return { ...defaultRpc(a, p), grill: grillState };
+    if (a.endsWith("grill:apply")) return { ok: true, grill: grillState };
+    if (a.endsWith(":analyze")) {
+      if (failNext) return { ok: false, code: "CLI_NOT_FOUND", error: "raw-muse-missing" };
+      const finish = () => {
+        grillState = w3bGrill({ step: "question", reframe, currentQuestion: q1, grillRevision: 2 });
+        return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "missing_items", text: "进入逐题拍板", refs: [] }, revision: 3, rounds: 1, grill: grillState };
+      };
+      return pendingGate ? pendingGate.promise.then(finish) : finish();
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2081; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.fireWindow("resize", {}); await sleep(30);
+  openBubble(h); await flushRpc(); await sleep(30);
+
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  const tray = root.querySelector(".t3-comp-pane-tray");
+  const chat = root.querySelector(".t3-comp-pane-chat");
+  ok(root.classList.contains("is-form-single"), "single-column active");
+  bubbleAction(h, "view-advice"); await sleep(20);
+  ok(root.classList.contains("is-single-advice"), "on is-single-advice");
+
+  // (a) Inflight loading + cancel button render strictly inside tray (single copy), and clicking cancel aborts.
+  pendingGate = deferred();
+  w3bClick(h, w3bBtn(h, "grill-enter"), "grill-enter"); await sleep(20);
+  const cancelBtn = tray.querySelector('[data-bubble-action="bubble-cancel"]');
+  ok(cancelBtn, "tray renders bubble-cancel during inflight grill in is-single-advice");
+  includes(tray.innerHTML, "t3-comp-bubble-loading");
+  eq(root.querySelectorAll('[data-bubble-action="bubble-cancel"]').length, 1, "exactly one bubble-cancel button (no duplicate)");
+  eq(chat.querySelectorAll('[data-bubble-action="bubble-cancel"]').length, 0, "hidden chat omits duplicate bubble-cancel");
+  bubble(h).dispatch("click", { target: cancelBtn }); await sleep(30);
+  eq(tray.querySelector('[data-bubble-action="bubble-cancel"]'), null, "clicking tray bubble-cancel clears loading");
+  pendingGate.resolve(); pendingGate = null; await flushRpc(); await sleep(30);
+
+  // (b) Error during /grill renders role="alert" strictly inside tray (single copy).
+  failNext = true;
+  w3bClick(h, w3bBtn(h, "grill-enter"), "grill-enter-fail"); await flushRpc(); await sleep(40);
+  const countAlerts = html => (html.match(/role="alert"/g) || []).length;
+  eq(countAlerts(tray.innerHTML), 1, "tray renders role=alert error banner in is-single-advice");
+  includes(tray.innerHTML, 'class="t3-comp-bubble-error" role="alert"');
+  eq(countAlerts(chat.innerHTML), 0, "hidden chat omits duplicate role=alert");
+  eq(countAlerts(root.innerHTML), 1, "exactly one role=alert in single-advice");
+
+  // (c) Switching to dual moves role="alert" back to chat pane with ZERO duplicate in tray.
+  const dualBtn = root.querySelectorAll('[data-bubble-action="layout-form"]').find(b => b.getAttribute("data-form") === "dual");
+  bubble(h).dispatch("click", { target: dualBtn }); await sleep(20);
+  ok(root.classList.contains("is-form-dual"), "switched to dual mode");
+  eq(countAlerts(tray.innerHTML), 0, "dual mode tray must NOT duplicate role=alert");
+  eq(countAlerts(chat.innerHTML), 1, "dual mode chat renders the single role=alert");
+  eq(countAlerts(root.innerHTML), 1, "dual mode total role=alert === 1");
 });

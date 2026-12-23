@@ -17,6 +17,7 @@ import type {
 } from "./types";
 import { BACKEND_OPTIONS, clampAdvisorInt, narrowSupervisionPreferences, REDACTION_KINDS, SYMPTOM_KINDS } from "./types";
 import { BOT_SKILL_COMMANDS, isBotSkillDisabled, type BotSkillId } from "./armory-menu";
+import { readSavedFanStyle } from "./ghost-candidate";
 export { clampAdvisorInt };
 
 const SYMPTOM_LABELS: Readonly<Record<CompanionSymptomKind, readonly [string, string]>> = {
@@ -295,6 +296,7 @@ export function renderInlineStudioSettings(vm: CompanionSettingsViewState, h: Se
   const mode = vm.strategyMode === "active" ? "active" : "stable";
   const autoPopup = s.supervision.autoPopupOnAsk === true;
   const skin = s.skin === "claude-pixel" ? "claude-pixel" : "muse-3d";
+  const fanStyle = readSavedFanStyle();
   const remoteNote = vm.remoteMode === true
     ? `<span class="t3-comp-set-desc">${esc(tr("远端会话只读：合作风格仅本机项目会话可改", "Remote read-only: change style in a local session"))}</span>`
     : `<span class="t3-comp-set-desc">${esc(tr("稳定模式遇边界先问你；积极模式主动给更多优化建议", "Stable asks before boundaries; Active suggests more improvements"))}</span>`;
@@ -323,6 +325,13 @@ export function renderInlineStudioSettings(vm: CompanionSettingsViewState, h: Se
     `<div class="t3-comp-seg" role="group" aria-label="${esc(tr("小人外观", "Companion skin"))}">` +
     `<button type="button"${skin === "muse-3d" ? ' class="on"' : ""} data-bubble-action="studio-skin-set" data-skin="muse-3d" aria-pressed="${esc(String(skin === "muse-3d"))}"${busyDis}>${esc(tr("Muse 团子", "Muse plush"))}</button>` +
     `<button type="button"${skin === "claude-pixel" ? ' class="on"' : ""} data-bubble-action="studio-skin-set" data-skin="claude-pixel" aria-pressed="${esc(String(skin === "claude-pixel"))}"${busyDis}>${esc(tr("Claude 小橘人", "Claude pixel"))}</button>` +
+    `</div></div>` +
+    `<div class="t3-comp-set-row"><div><strong>${esc(tr("右侧建议条样式", "Right suggestion strip style"))}</strong>` +
+    `<span class="t3-comp-set-desc">${esc(tr("切换小人右侧 3 方向建议的展示形态，实时生效", "Switch how the 3 right-side suggestion strips appear, live"))}</span></div>` +
+    `<div class="t3-comp-seg" role="group" aria-label="${esc(tr("右侧建议条样式", "Right suggestion strip style"))}">` +
+    `<button type="button"${fanStyle === "fan" ? ' class="on"' : ""} data-bubble-action="studio-fan-style-set" data-fan-style="fan" aria-pressed="${esc(String(fanStyle === "fan"))}">${esc(tr("扇形条", "Fan"))}</button>` +
+    `<button type="button"${fanStyle === "step" ? ' class="on"' : ""} data-bubble-action="studio-fan-style-set" data-fan-style="step" aria-pressed="${esc(String(fanStyle === "step"))}">${esc(tr("阶梯条", "Step"))}</button>` +
+    `<button type="button"${fanStyle === "ghost" ? ' class="on"' : ""} data-bubble-action="studio-fan-style-set" data-fan-style="ghost" aria-pressed="${esc(String(fanStyle === "ghost"))}">${esc(tr("幽灵条", "Ghost"))}</button>` +
     `</div></div>` +
     `</div>` +
     `<div class="t3-comp-row-end"><button type="button" class="t3-comp-mbtn" data-bubble-action="open-drawer-settings">${esc(tr("更多高级脱敏与诊断 ↗", "More redaction & diagnostics ↗"))}</button></div>` +
