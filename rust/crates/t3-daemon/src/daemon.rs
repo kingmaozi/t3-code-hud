@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use t3_control::{
     AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, CurlStdinTransport, DEFAULT_POLICY_PATH,
     DevinQuotaConfig, DevinQuotaReader, ExternalQuotaAggregator, GuardianConfig, GuardianManager,
@@ -448,6 +448,7 @@ impl HubDaemon {
         let observer_thread = start_state_observer(
             t3_userdata,
             config.hub_dir.join("task-plans"),
+            config.hub_dir.join("companion"),
             Arc::clone(&router.event_bus),
             Arc::clone(&shutdown),
         )
@@ -504,9 +505,68 @@ impl HubDaemon {
     }
 }
 
+type FileMetaStamp = Option<(Option<SystemTime>, u64)>;
+
+fn snapshot_companion_stores(companion_dir: &Path) -> Vec<(String, FileMetaStamp, FileMetaStamp)> {
+    const MAX_SCANNED_ENTRIES: usize = 256;
+    const MAX_WATCHED_PROJECTS: usize = 64;
+
+    let Ok(root_meta) = fs::symlink_metadata(companion_dir) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(companion_dir) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<String> = entries
+        .flatten()
+        .take(MAX_SCANNED_ENTRIES)
+        .filter(|entry| {
+            entry
+                .file_type()
+                .ok()
+                .is_some_and(|ft| ft.is_dir() && !ft.is_symlink())
+        })
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    subdirs.sort();
+    subdirs.truncate(MAX_WATCHED_PROJECTS);
+
+    let file_stamp = |path: PathBuf| -> FileMetaStamp {
+        fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| (m.modified().ok(), m.len()))
+    };
+
+    subdirs
+        .into_iter()
+        .map(|name| {
+            let proj = companion_dir.join(&name);
+            let db_stamp = file_stamp(proj.join("companion.sqlite"));
+            let wal_stamp = file_stamp(proj.join("companion.sqlite-wal"));
+            (name, db_stamp, wal_stamp)
+        })
+        .collect()
+}
+
+fn snapshot_fleet_global(companion_dir: &Path) -> FileMetaStamp {
+    let root_meta = fs::symlink_metadata(companion_dir).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return None;
+    }
+    fs::symlink_metadata(companion_dir.join("fleet-global.json"))
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| (m.modified().ok(), m.len()))
+}
+
 fn start_state_observer(
     userdata: PathBuf,
     plans: PathBuf,
+    companion_dir: PathBuf,
     bus: Arc<crate::event_bus::EventBus>,
     shutdown: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
@@ -519,7 +579,11 @@ fn start_state_observer(
             .each_ref()
             .map(|p| fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len())));
         let plan = fs::metadata(&plans).and_then(|m| m.modified()).ok();
-        (db, plan)
+        let companion = (
+            snapshot_fleet_global(&companion_dir),
+            snapshot_companion_stores(&companion_dir),
+        );
+        (db, plan, companion)
     };
     let mut previous = snapshot();
     thread::Builder::new()
@@ -532,6 +596,9 @@ fn start_state_observer(
                 }
                 if previous.1 != current.1 {
                     bus.publish("plan:changed", json!({}));
+                }
+                if previous.2 != current.2 {
+                    bus.publish("companion:fleet-changed", json!({}));
                 }
                 previous = current;
             }
@@ -1552,17 +1619,21 @@ mod tests {
         let dir = ShortTempDir::new("watch-meta")?;
         let bus = Arc::new(EventBus::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let companion_proj = dir.0.join("companion").join("proj-a");
         let worker = start_state_observer(
             dir.0.clone(),
             dir.0.join("task-plans"),
+            dir.0.join("companion"),
             Arc::clone(&bus),
             Arc::clone(&stop),
         )?;
         fs::write(dir.0.join("statev2.sqlite-wal"), b"fixture")?;
         fs::create_dir(dir.0.join("task-plans"))?;
+        fs::create_dir_all(&companion_proj)?;
+        fs::write(companion_proj.join("companion.sqlite-wal"), b"fleet-wal")?;
         let mut names = Vec::new();
         let mut cursor = 0;
-        while names.len() < 2 {
+        while names.len() < 3 {
             let WaitResult::Events(events) = bus.wait_after(cursor, &stop, Duration::from_secs(4))
             else {
                 break;
@@ -1577,7 +1648,50 @@ mod tests {
         bus.notify_shutdown();
         assert!(worker.join().is_ok());
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(names, ["telemetry:changed", "plan:changed"]);
+        assert_eq!(
+            names,
+            [
+                "telemetry:changed",
+                "plan:changed",
+                "companion:fleet-changed"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn observer_detects_fleet_global_json_changes() -> T3Result<()> {
+        use crate::event_bus::{EventBus, WaitResult};
+        let dir = ShortTempDir::new("watch-fleet-global")?;
+        let companion_dir = dir.0.join("companion");
+        fs::create_dir_all(&companion_dir)?;
+        let bus = Arc::new(EventBus::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = start_state_observer(
+            dir.0.clone(),
+            dir.0.join("task-plans"),
+            companion_dir.clone(),
+            Arc::clone(&bus),
+            Arc::clone(&stop),
+        )?;
+
+        fs::write(
+            companion_dir.join("fleet-global.json"),
+            br#"{"globalPaused":true,"updatedAtMs":1735000000000}"#,
+        )?;
+        let WaitResult::Events(events) = bus.wait_after(0, &stop, Duration::from_secs(4)) else {
+            stop.store(true, Ordering::Release);
+            bus.notify_shutdown();
+            let _ = worker.join();
+            return Err(T3Error::Protocol(
+                "missing companion:fleet-changed for fleet-global.json".to_owned(),
+            ));
+        };
+        stop.store(true, Ordering::Release);
+        bus.notify_shutdown();
+        assert!(worker.join().is_ok());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event, "companion:fleet-changed");
         Ok(())
     }
 

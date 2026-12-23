@@ -1,7 +1,9 @@
 mod chat;
+pub mod fleet;
 pub(crate) mod v3;
 pub use chat::ChatTurn;
 pub(crate) use chat::Commit;
+pub use fleet::*;
 mod ledger;
 mod summaries;
 use crate::*;
@@ -173,6 +175,7 @@ impl Store {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(include_str!("migrations/004_wiki.sql"))?;
         tx.execute_batch(include_str!("migrations/005_boundaries.sql"))?;
+        tx.execute_batch(include_str!("migrations/006_fleet_work_items.sql"))?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS active_blocked_messages(\
              scope_key TEXT NOT NULL,message_id TEXT NOT NULL,\

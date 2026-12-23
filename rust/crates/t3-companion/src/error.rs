@@ -4,6 +4,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("invalid companion input or stale evidence")]
     Invalid,
+    #[error("resource not found")]
+    NotFound,
     #[error("ledger revision conflict")]
     CasConflict,
     #[error("hard constraints exceed budget")]

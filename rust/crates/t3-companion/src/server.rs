@@ -22,6 +22,7 @@ use std::{
 use store::v3::{Session, card};
 use t3_core::SafePathGuard;
 mod analysis;
+pub mod fleet;
 mod handoff;
 pub mod prewarm;
 pub(crate) mod prompt_enrich;
@@ -318,6 +319,8 @@ pub struct Service {
     ),
     dismissed_tab: Mutex<HashMap<ScopeKey, i64>>,
     connect_mirror: Arc<connect_mirror::MirrorQueue>,
+    fleet_paused: Arc<AtomicBool>,
+    fleet_global_lock: Mutex<()>,
 }
 impl Service {
     pub fn new(hub: &Path, runner: Arc<dyn CompanionRunner>) -> Result<Self> {
@@ -360,6 +363,7 @@ impl Service {
         if config.backend == config::Backend::ClaudeCode {
             let _ = route(&config);
         }
+        let initial_fleet_paused = fleet::load_initial_global_paused(hub);
         Ok(Self {
             state_path: Default::default(),
             shutdown: Mutex::default(),
@@ -377,6 +381,8 @@ impl Service {
             remote_prewarm: Default::default(),
             dismissed_tab: Mutex::default(),
             connect_mirror: Default::default(),
+            fleet_paused: Arc::new(AtomicBool::new(initial_fleet_paused)),
+            fleet_global_lock: Mutex::default(),
         })
     }
     pub fn wait_for_connect_mirrors(&self) {
@@ -650,7 +656,7 @@ impl Service {
                 v
             }
             Err(e) => {
-                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::AdvisorNeedsInteraction=>"ADVISOR_NEEDS_INTERACTION",Error::Deadline=>"DEADLINE_EXCEEDED",Error::ConstraintOverflow=>"SIZE_LIMIT_EXCEEDED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::SocketPathTooLong{..}|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",Error::CliNotFound(_)=>"CLI_NOT_FOUND",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
+                json!({"ok":false,"code":match e{Error::Blocked=>"REDACTION_BLOCKED",Error::NotFound=>"NOT_FOUND",Error::AdvisorNeedsInteraction=>"ADVISOR_NEEDS_INTERACTION",Error::Deadline=>"DEADLINE_EXCEEDED",Error::ConstraintOverflow=>"SIZE_LIMIT_EXCEEDED",Error::CasConflict=>"REVISION_CONFLICT",Error::Invalid|Error::SocketPathTooLong{..}|Error::Rule|Error::Json(_)=>"INVALID_PARAMS",Error::CliNotFound(_)=>"CLI_NOT_FOUND",_=>"COMPANION_UNAVAILABLE"},"error":e.to_string()})
             }
         }
     }
@@ -670,7 +676,7 @@ impl Service {
             "companion:status" => {
                 let available_backends = crate::runner::detect_available_backends();
                 return Ok(
-                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true,"promptEnrich":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true,"promptEnrich":true,"fleet":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
                 );
             }
             "companion:config:get" => return Ok(json!({"config":*settings})),
@@ -763,8 +769,21 @@ impl Service {
             }
             _ => {}
         }
+        if matches!(
+            action,
+            "companion:fleet:watched" | "companion:fleet:resolveCard" | "companion:fleet:setMode"
+        ) && p["remote"] == true
+        {
+            return Ok(json!({
+                "ok": false,
+                "code": "REMOTE_READONLY",
+                "error": "Remote fleet is read-only"
+            }));
+        }
         let expanded;
-        let p = if action.starts_with("companion:wiki:") && p["scope"].is_object() {
+        let p = if (action.starts_with("companion:wiki:") || action.starts_with("companion:fleet:"))
+            && p["scope"].is_object()
+        {
             expanded = wiki::expand_scope(p)?;
             &expanded
         } else {
@@ -789,6 +808,17 @@ impl Service {
                 .filter(|p| p.is_file())
         {
             self.state_path.get_or_init(|| path.to_owned());
+        }
+        if matches!(
+            action,
+            "companion:fleet:snapshot"
+                | "companion:fleet:watched"
+                | "companion:fleet:resolveCard"
+                | "companion:fleet:setMode"
+        ) {
+            let cfg = settings.clone();
+            drop(settings);
+            return self.fleet_request(action, p, &scope, &cfg);
         }
         if matches!(
             action,
@@ -1634,6 +1664,8 @@ mod tests {
             remote_prewarm: Default::default(),
             dismissed_tab: Mutex::default(),
             connect_mirror: Default::default(),
+            fleet_paused: Default::default(),
+            fleet_global_lock: Mutex::default(),
         };
         let mut state = ThreadState {
             store: Some(db),

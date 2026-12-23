@@ -278,6 +278,15 @@ impl Supervisor {
         &self.socket
     }
 
+    #[cfg(test)]
+    pub(crate) fn attach_test_child(&self, child: std::process::Child) -> T3Result<()> {
+        let mut s = self.state.lock().map_err(|_| unavailable())?;
+        s.child = Some(child);
+        s.failures = 0;
+        s.closed = false;
+        Ok(())
+    }
+
     fn start(&self, s: &mut State, timeout: Duration, userdata: &Path) -> T3Result<()> {
         let exe = std::env::current_exe()?;
         self.start_with_program(

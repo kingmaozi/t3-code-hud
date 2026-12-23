@@ -19,7 +19,9 @@ impl HubRouter {
     fn prepare_companion(&self, action: &str, p: &mut Value) -> Result<(), Value> {
         self.check_companion_plugin_gate()?;
         let invalid = || err_json("INVALID_PARAMS", "Missing or conflicting companion scope");
-        if action.starts_with("companion:wiki:") && p["scope"].is_object() {
+        if (action.starts_with("companion:wiki:") || action.starts_with("companion:fleet:"))
+            && p["scope"].is_object()
+        {
             for field in ["environmentId", "projectId", "worktreeId", "threadId"] {
                 if p["scope"][field].is_null() {
                     continue;
@@ -33,10 +35,22 @@ impl HubRouter {
         }
         if matches!(
             action,
-            "companion:wiki:dismissAlert" | "companion:wiki:compile" | "companion:wiki:boundarySet"
+            "companion:wiki:dismissAlert"
+                | "companion:wiki:compile"
+                | "companion:wiki:boundarySet"
+                | "companion:fleet:watched"
+                | "companion:fleet:resolveCard"
+                | "companion:fleet:setMode"
         ) && p["remote"] == true
         {
-            return Err(err_json("REMOTE_READONLY", "Remote wiki is read-only"));
+            return Err(err_json(
+                "REMOTE_READONLY",
+                if action.starts_with("companion:fleet:") {
+                    "Remote fleet is read-only"
+                } else {
+                    "Remote wiki is read-only"
+                },
+            ));
         }
         let map = p.as_object_mut().ok_or_else(invalid)?;
         map.remove("statePath");
@@ -63,6 +77,10 @@ impl HubRouter {
             | "companion:wiki:dismissAlert"
             | "companion:wiki:compile"
             | "companion:wiki:boundarySet"
+            | "companion:fleet:snapshot"
+            | "companion:fleet:watched"
+            | "companion:fleet:resolveCard"
+            | "companion:fleet:setMode"
             | "companion:thread:state"
             | "companion:thread:reportRemoteProjection"
             | "companion:analyze"
@@ -93,8 +111,18 @@ impl HubRouter {
                 "companion:wiki:dismissAlert"
                     | "companion:wiki:compile"
                     | "companion:wiki:boundarySet"
+                    | "companion:fleet:watched"
+                    | "companion:fleet:resolveCard"
+                    | "companion:fleet:setMode"
             ) {
-                return Err(err_json("REMOTE_READONLY", "Remote wiki is read-only"));
+                return Err(err_json(
+                    "REMOTE_READONLY",
+                    if action.starts_with("companion:fleet:") {
+                        "Remote fleet is read-only"
+                    } else {
+                        "Remote wiki is read-only"
+                    },
+                ));
             }
             let env = non_empty_str(p, "environmentId").ok_or_else(invalid)?;
             if action.starts_with("companion:brief:")
@@ -181,9 +209,19 @@ impl HubRouter {
         if timeout.is_zero() {
             return super::deadline_error();
         }
-        self.companion
+        let response = self
+            .companion
             .request(action, &payload, timeout, &self.t3_userdata_dir())
-            .unwrap_or_else(|_| err_json("COMPANION_UNAVAILABLE", "Companion did not respond"))
+            .unwrap_or_else(|_| err_json("COMPANION_UNAVAILABLE", "Companion did not respond"));
+        if matches!(
+            action,
+            "companion:fleet:watched" | "companion:fleet:resolveCard" | "companion:fleet:setMode"
+        ) && response["ok"] == true
+        {
+            self.event_bus
+                .publish("companion:fleet-changed", json!({ "action": action }));
+        }
+        response
     }
 }
 #[cfg(test)]
@@ -642,6 +680,218 @@ mod tests {
                 .ok_or("expected remote readonly on bound branch")?["code"],
             "REMOTE_READONLY"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_fleet_allowlist_dual_remote_readonly_non_heavy_and_sse_publish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::event_bus::WaitResult;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let dir = TestDir::new("companion-fleet")?;
+        let builtin = dir.0.join("builtin");
+        std::fs::create_dir(&builtin)?;
+        let (router, _) = make_test_router(&dir.0, &builtin)?;
+        let id = "t3-hub-companion";
+
+        let all_fleet_actions = [
+            "companion:fleet:snapshot",
+            "companion:fleet:watched",
+            "companion:fleet:resolveCard",
+            "companion:fleet:setMode",
+        ];
+        let write_fleet_actions = [
+            "companion:fleet:watched",
+            "companion:fleet:resolveCard",
+            "companion:fleet:setMode",
+        ];
+
+        for action in all_fleet_actions {
+            assert!(
+                !super::super::is_heavy(action),
+                "{action} must never consume the heavy RPC pool"
+            );
+            assert_eq!(
+                router.dispatch(action, json!({}), false)["code"],
+                "PLUGIN_DISABLED",
+                "{action} must respect companion plugin gate"
+            );
+        }
+
+        router.plugin_host.install(InstallRequest {
+            id: Some(id.into()),
+            ..Default::default()
+        })?;
+        router.plugin_host.set_enabled(id, true)?;
+
+        // Guard 1: pre-check rejects explicit `remote: true` for all 3 write actions.
+        for action in write_fleet_actions {
+            assert_eq!(
+                router
+                    .prepare_companion(action, &mut json!({ "remote": true }))
+                    .err()
+                    .ok_or("expected pre-check REMOTE_READONLY")?["code"],
+                "REMOTE_READONLY",
+                "pre-check guard failed for {action}"
+            );
+        }
+
+        let root = dir.0.join("proj");
+        std::fs::create_dir(&root)?;
+        std::fs::write(dir.0.join("environment-id"), "host")?;
+        let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY,workspace_root TEXT,title TEXT,deleted_at TEXT) STRICT;
+             CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,project_id TEXT,title TEXT,default_provider TEXT,updated_at TEXT,payload_json TEXT) STRICT;
+             INSERT INTO orchestration_v2_projection_threads VALUES('t','p','fixture','codex','2026-12-10','{}');",
+        )?;
+        db.execute(
+            "INSERT INTO projection_projects VALUES ('p',?1,'fixture',NULL)",
+            [root.to_string_lossy().as_ref()],
+        )?;
+
+        // Local allowlist + scope binding for all 4 fleet actions.
+        for action in all_fleet_actions {
+            let mut local = json!({
+                "scope": { "threadId": "t" },
+                "statePath": "/forged",
+                "vaultDir": "/forged"
+            });
+            router
+                .prepare_companion(action, &mut local)
+                .map_err(|e| e.to_string())?;
+            assert_eq!(local["environmentId"], "local");
+            assert_eq!(local["projectId"], "p");
+            assert_eq!(local["projectRoot"], json!(root));
+            assert_eq!(local["statePath"], json!(dir.0.join("statev2.sqlite")));
+            assert!(local.get("vaultDir").is_none());
+        }
+
+        // Guard 2: remote bound environment allows snapshot (stripping local paths)
+        // and rejects all 3 write actions with REMOTE_READONLY.
+        let mut remote_snap = json!({
+            "environmentId": "remote",
+            "threadId": "t",
+            "projectId": "p",
+            "worktreeId": "remote-w",
+            "statePath": "/forged",
+            "vaultDir": "/forged"
+        });
+        router
+            .prepare_companion("companion:fleet:snapshot", &mut remote_snap)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(remote_snap["environmentId"], "remote");
+        assert!(remote_snap.get("statePath").is_none());
+        assert!(remote_snap.get("vaultDir").is_none());
+
+        for action in write_fleet_actions {
+            let mut remote_write = json!({
+                "environmentId": "remote",
+                "threadId": "t",
+                "projectId": "p",
+                "worktreeId": "remote-w"
+            });
+            assert_eq!(
+                router
+                    .prepare_companion(action, &mut remote_write)
+                    .err()
+                    .ok_or("expected bound-remote REMOTE_READONLY")?["code"],
+                "REMOTE_READONLY",
+                "remote branch guard failed for {action}"
+            );
+        }
+
+        // End-to-end dispatch_companion -> EventBus SSE bridge verification.
+        let sock_path = router.companion.socket_path().to_path_buf();
+        if let Some(parent) = sock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)?;
+        let mock_server = std::thread::spawn(move || -> std::io::Result<()> {
+            // Serve 5 requests: snapshot (ok), watched (ok), resolveCard (ok),
+            // setMode (ok), resolveCard (ok=false).
+            for idx in 0..5 {
+                let (mut stream, _) = listener.accept()?;
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line)?;
+                let req: serde_json::Value = serde_json::from_str(&line)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let action = req["action"].as_str().unwrap_or_default();
+                let body = if idx == 4 {
+                    json!({ "ok": false, "code": "NOT_FOUND", "action": action })
+                } else {
+                    json!({ "ok": true, "action": action })
+                };
+                let mut out = serde_json::to_vec(&body)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                out.push(b'\n');
+                stream.write_all(&out)?;
+                stream.flush()?;
+            }
+            Ok(())
+        });
+
+        let dummy_child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        router.companion.attach_test_child(dummy_child)?;
+
+        let stop = AtomicBool::new(false);
+        let initial_cursor = router.event_bus.latest_id();
+
+        let snap_res = router.dispatch(
+            "companion:fleet:snapshot",
+            json!({ "threadId": "t" }),
+            false,
+        );
+        assert_eq!(snap_res["ok"], true, "{snap_res}");
+        assert_eq!(
+            router.event_bus.latest_id(),
+            initial_cursor,
+            "read-only snapshot must not emit companion:fleet-changed"
+        );
+
+        for action in write_fleet_actions {
+            let before = router.event_bus.latest_id();
+            let res = router.dispatch(action, json!({ "threadId": "t" }), false);
+            assert_eq!(res["ok"], true, "{action} -> {res}");
+            let WaitResult::Events(events) =
+                router
+                    .event_bus
+                    .wait_after(before, &stop, Duration::from_millis(250))
+            else {
+                return Err(format!("missing SSE event for {action}").into());
+            };
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event, "companion:fleet-changed");
+            assert_eq!(events[0].data["action"], action);
+        }
+
+        let before_fail = router.event_bus.latest_id();
+        let fail_res = router.dispatch(
+            "companion:fleet:resolveCard",
+            json!({ "threadId": "t", "cardId": "missing", "action": "dismiss" }),
+            false,
+        );
+        assert_eq!(fail_res["ok"], false);
+        assert_eq!(
+            router.event_bus.latest_id(),
+            before_fail,
+            "failed mutating fleet RPC must not emit companion:fleet-changed"
+        );
+
+        router.companion.shutdown();
+        let _ = mock_server.join();
         Ok(())
     }
 }

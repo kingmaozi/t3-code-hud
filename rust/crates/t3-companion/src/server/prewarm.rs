@@ -9,7 +9,7 @@ impl Service {
     pub fn set_userdata_dir(&self, dir: &Path) {
         self.state_path.get_or_init(|| dir.join("statev2.sqlite"));
     }
-    fn projection_path(&self) -> Option<&Path> {
+    pub(super) fn projection_path(&self) -> Option<&Path> {
         if self.state_path.get().is_none() {
             let home = |key| {
                 std::env::var_os(key)
@@ -35,7 +35,7 @@ fn stamp(path: &Path) -> Stamp {
 }
 
 // Match t3-daemon/context.rs validate_direct_dir, including its final-component link check.
-fn validate_direct_dir(raw: &str, home: &Path) -> Option<PathBuf> {
+pub(super) fn validate_direct_dir(raw: &str, home: &Path) -> Option<PathBuf> {
     let raw = raw.trim();
     let path = Path::new(raw);
     if raw.contains('\0')

@@ -13,7 +13,10 @@ pub use memory::Pointer;
 pub use redact::{
     Action, Config, RedactionOutcome, Rule, SessionVault, Word, strip_media_payloads,
 };
-pub use store::Store;
+pub use store::{
+    FleetAuditEntry, FleetSnapshot, FleetStats, FleetThreadRow, NeedsYouCard, NeedsYouCardInput,
+    Store,
+};
 pub use sync::SyncReport;
 pub use types::*;
 pub mod advisor;

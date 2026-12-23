@@ -301,6 +301,21 @@ impl<'a> Workspace<'a> {
     pub fn summary(&self) -> WorkspaceSummary {
         self.summary_inner(true)
     }
+    pub(crate) fn fleet_diff_hash(&self) -> String {
+        if !still_bound(&self.guard) || resolve_git_dir(&self.guard).is_none() {
+            return String::new();
+        }
+        let Some(git) = git_status(&self.guard) else {
+            return String::new();
+        };
+        let bytes = serde_json::to_vec(&(
+            git.snapshot.head_short,
+            git.snapshot.branch,
+            git.snapshot.status,
+        ))
+        .unwrap_or_default();
+        sha256_hex(&bytes)
+    }
     pub fn project_scan_snapshot(
         &self,
         plan_completed: usize,

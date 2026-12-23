@@ -24,7 +24,7 @@ import {
   createPaneRenderer, createSupervisionControls, mountCompanionRuntime, mountHostListeners,
   mountTitleButton, registerCompanionSurfaces, scopeEventKeyOf, stableThreadKeyOfPayload,
   type PaneRefs, type SupervisionRefs,
-} from "./plugin-lifecycle";
+} from "./plugin-lifecycle"; import { mountFleetTower, observeFleetStatus } from "../fleet";
 export const PLUGIN_ID = "t3-hub-companion";
 export { fillBlockLabel };
 export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
@@ -39,7 +39,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   const panes: PaneRefs = { drawerEl: null, settingsEl: null };
   let anchor: MascotAnchorController | null = null, bubble: BubbleController | null = null, flow: BubbleFlow | null = null;
   let liveTaskRunning = false, autopilot: AutopilotController | null = null;
-  let ghostCtrl: GhostSuggestController | null = null, fanCtrl: FanSuggestionsController | null = null, titleBtn: HTMLButtonElement | null = null;
+  let ghostCtrl: GhostSuggestController | null = null, fanCtrl: FanSuggestionsController | null = null, titleBtn: HTMLButtonElement | null = null, fleet: ReturnType<typeof mountFleetTower> | null = null, fleetEnabled = false;
   let controls: ReturnType<typeof createSupervisionControls> | null = null;
   const manualStoppedThreads = new Set<string>(), autopilotArmedThreads = new Set<string>();
   const isDisposed = (): boolean => disposed || ctx.isDisposed();
@@ -49,7 +49,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   };
   const readRemoteProjection = createRemoteProjectionReader(
     () => (typeof window !== "undefined" ? window.__t3HubCompanionHooks : undefined), doc);
-  const client: CompanionClient = createCompanionClient(ctx, {
+  const client: CompanionClient = createCompanionClient(observeFleetStatus(ctx, (on) => { fleetEnabled = on; fleet?.syncScope(); }), {
     isDisposed,
     onScopeIncomplete: (reason) => {
       if (reason === "local_context_pending") return;
@@ -78,7 +78,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
       refs.initialBackendKey = nextInitialBackendKey({ prev: refs.initialBackendKey, curKey, curSig, hasLocalRef: Boolean(refs.autoArmedScopePayload && stableThreadKeyOfPayload(refs.autoArmedScopePayload) === curKey), scopeSwitched: refs.scopeSwitched, ts: state.threadState, l2Enabled: state.settings?.supervision.l2AutoSendExperimental, scopeFlags });
       void controls?.maybeAutoSupervise(); maybeRunL2(); ghostCtrl?.revalidate(); restoreTab(); fanCtrl?.sync();
       const rKey = !doc?.hidden ? needsRemoteTabFollowup(client, ghostCtrl, isTaskRunning, isAutopilotEffective) : "";
-      if (rKey && rKey !== lastRemoteFollowup) { lastRemoteFollowup = rKey; followups.schedule(true); }
+      if (rKey && rKey !== lastRemoteFollowup) { lastRemoteFollowup = rKey; followups.schedule(true); } fleet?.syncScope();
     },
     isPanelsClosed: () => bubble?.isVisible() !== true,
     readRemoteProjection,
@@ -187,7 +187,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     return true;
   };
   const onScopeEvent = (): void => {
-    if (!isDisposed() && syncScope(client.scopeNow())) void client.loadThread();
+    if (!isDisposed() && syncScope(client.scopeNow())) void client.loadThread(); fleet?.syncScope();
   };
   const runtime = mountCompanionRuntime({
     doc, tr, esc, ctx, isDisposed, client, fail, onToggleMenu: toggleMenu,
@@ -200,7 +200,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
   });
   anchor = runtime.anchor; bubble = runtime.bubble; autopilot = runtime.autopilot; ghostCtrl = runtime.ghostCtrl; fanCtrl = runtime.fanCtrl; flow = runtime.flow;
   const onTitleClick = (): void => toggleMenu();
-  titleBtn = mountTitleButton(ctx, doc, tr, onTitleClick);
+  titleBtn = mountTitleButton(ctx, doc, tr, onTitleClick); fleet = mountFleetTower({ ctx, doc, isDisposed, getScope: () => client.scopeNow(), isEnabled: () => fleetEnabled });
   registerCompanionSurfaces(ctx, {
     pluginId: PLUGIN_ID, tr, esc, panes,
     drawerVm: paneRenderer.drawerVm, settingsVm: paneRenderer.settingsVm,
@@ -265,7 +265,7 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     flow?.reset();
     bubble?.dispose(); bubble = null;
     anchor?.dispose(); anchor = null;
-    if (titleBtn) { titleBtn.removeEventListener("click", onTitleClick); titleBtn.remove(); titleBtn = null; }
+    if (titleBtn) { titleBtn.removeEventListener("click", onTitleClick); titleBtn.remove(); titleBtn = null; } fleet?.dispose(); fleet = null;
     panes.drawerEl = null; panes.settingsEl = null;
   }
   return {
