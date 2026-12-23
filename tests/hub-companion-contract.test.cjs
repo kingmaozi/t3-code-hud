@@ -14171,10 +14171,10 @@ test("V74-02: m25 state animations, fan-aim, peekaboo butt-wiggle+cheer, and mot
 
   const css = cssOf(h);
   includes(css,
-    "@keyframes t3-comp-h-m25-idle{", "rotateY(-15deg)", "rotateY(15deg)", "t3-comp-h-m25-idle 4.2s ease-in-out infinite alternate",
+    "@keyframes t3-comp-h-m25-peek-idle{", "t3-comp-h-m25-peek-idle 4.2s ease-in-out infinite alternate",
     "@keyframes t3-comp-h-m25-typing{", "rotateY(-13deg) rotateX(5deg)",
-    "@keyframes t3-comp-h-m25-patrol{", "translate3d(-112px,0,0)", "t3-comp-h-m25-patrol 5.2s ease-in-out infinite alternate",
-    "@keyframes t3-comp-h-m25-turn{", "@keyframes t3-comp-h-m25-bob{",
+    "@keyframes t3-comp-h-m25-patrol{", "translate3d(-112px,0,0)", "t3-comp-h-m25-patrol 10.4s ease-in-out infinite",
+    "@keyframes t3-comp-h-m25-turn{", "@keyframes t3-comp-h-m25-chk-sl{", "@keyframes t3-comp-h-m25-chk-st{", "@keyframes t3-comp-h-m25-chk-sr{", "@keyframes t3-comp-h-m25-bob{",
     "@keyframes t3-comp-h-m25-leg-a{", "@keyframes t3-comp-h-m25-leg-b{",
     "@keyframes t3-comp-h-m25-run-al{", "@keyframes t3-comp-h-m25-run-ar{",
     "@keyframes t3-comp-h-m25-cheer{", "translate3d(0,-22px,0)", "@keyframes t3-comp-h-star-rise{",
@@ -14186,8 +14186,8 @@ test("V74-02: m25 state animations, fan-aim, peekaboo butt-wiggle+cheer, and mot
     "@keyframes t3-comp-h-m25-nap{", "scale3d(.985,1.045,1)",
     '.t3-comp-hybrid.is-m25[data-hybrid-state="sleep"] .t3-comp-m25-pose-nap',
     "@keyframes t3-comp-h-m25-poke{",
-    "@keyframes t3-comp-h-m25-peek{", "rotateY(180deg)", "rotateZ(-10deg)", "rotateZ(10deg)", "rotateY(720deg)",
-    "@keyframes t3-comp-h-m25-pk-stand{", "@keyframes t3-comp-h-m25-pk-back{", "@keyframes t3-comp-h-m25-pk-cheer{",
+    "@keyframes t3-comp-h-m25-peek{", "rotateY(18deg)", "rotateY(-14deg)", "rotateZ(-10deg)", "rotateZ(10deg)",
+    "@keyframes t3-comp-h-m25-pk-peek{", "@keyframes t3-comp-h-m25-pk-stand{", "@keyframes t3-comp-h-m25-pk-sr{", "@keyframes t3-comp-h-m25-pk-back{", "@keyframes t3-comp-h-m25-pk-sl{", "@keyframes t3-comp-h-m25-pk-cheer{",
     "t3-comp-h-heart-rise 1s ease-out 1.8s both",
     '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim] .t3-comp-m25-track{animation-play-state:paused}',
     '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="0"] .t3-comp-m25-actor',
@@ -14226,4 +14226,237 @@ test("V74-02: m25 state animations, fan-aim, peekaboo butt-wiggle+cheer, and mot
   eq(hybrid.dataset.hybridState, "peekaboo");
   await change(h, "Skin", "claude-pixel"); await sleep(30);
   eq(hybrid.dataset.hybridState, "idle", "switching away clears peekaboo cleanly");
+});
+
+// ---- V75: Full-volume 4-way side turns (zero card-flip) + default peek + 6 idle mini-skits ----
+test("V75-01: fullSide.webp inlined, 7 pose layers, default peek, zero card-flip rotateY (>24deg), and motion guards", async t => {
+  const assetDir = path.join(REPO, "plugins/t3-hub-companion/assets/hybrid");
+  ok(fs.existsSync(path.join(assetDir, "fullSide.webp")), "fullSide.webp exists");
+  const sideB64Prefix = fs.readFileSync(path.join(assetDir, "fullSide.webp")).toString("base64").slice(0, 48);
+  includes(uiSource, `data:image/webp;base64,${sideB64Prefix}`);
+
+  const hybridSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/muse-hybrid.ts"), "utf8");
+  const stylesSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/styles.ts"), "utf8");
+  eq(fs.readdirSync(path.join(REPO, "hud-ui/src/companion")).filter(f => f.endsWith(".ts")).length, 30, "companion/*.ts stays 30");
+  eq((hybridSrc.match(/\.innerHTML =/g) || []).length, 1, "strictly one innerHTML assignment");
+  ok(hybridSrc.split("\n").length <= 500, "muse-hybrid.ts <= 500 lines");
+  ok(stylesSrc.split("\n").length <= 500, "styles.ts <= 500 lines");
+  includes(hybridSrc, "fullSide", "fullSide.webp", "t3m25-side", "pose-side-r", "pose-side-l", "pk-body", "pk-pl", "pk-pr", "translate(100 0) scale(-1 1)");
+  excludes(hybridSrc, "fx-spark", "spark-pop", "t3-comp-fx-think", "t3-comp-td1", "t3-comp-td2", "t3-comp-td3", "preserve-3d");
+  excludes(stylesSrc, "fx-spark", "spark-pop", "t3-comp-fx-think", "t3-comp-td1", "t3-comp-td2", "t3-comp-td3");
+
+  const h = createHarness();
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.mountComposer();
+  for (const fn of h.eventHandlers.visible || []) fn({});
+  await sleep(30);
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const html = host.innerHTML;
+  for (const cls of [
+    "t3-comp-m25-pose-peek", "t3-comp-m25-pose-stand", "t3-comp-m25-pose-side-r",
+    "t3-comp-m25-pose-side-l", "t3-comp-m25-pose-back", "t3-comp-m25-pose-cheer", "t3-comp-m25-pose-nap",
+    "t3-comp-m25-pk-body", "t3-comp-m25-pk-pl", "t3-comp-m25-pk-pr",
+  ]) includes(html, cls);
+  eq((html.match(/id="t3m25-side"/g) || []).length, 1, "single #t3m25-side def reused by both sides");
+  includes(html, 'transform="translate(100 0) scale(-1 1)"><use href="#t3m25-side"/>', 'preserveAspectRatio="xMidYMax meet"');
+
+  const css = cssOf(h);
+  // Anti-card-flip guard: forbid 90/180/270/450/630/720deg and verify EVERY rotateY in m25 rules has |deg| <= 24.
+  for (const bad of ["rotateY(90deg)", "rotateY(180deg)", "rotateY(270deg)", "rotateY(450deg)", "rotateY(630deg)", "rotateY(720deg)"]) {
+    excludes(stylesSrc, bad);
+    excludes(css, bad);
+  }
+  const m25Blocks = stylesSrc.match(/const MASCOT_HYBRID_RULES[\s\S]*?\];/)?.[0] ?? "";
+  const rotMatches = [...m25Blocks.matchAll(/rotateY\((-?\d+(?:\.\d+)?)deg\)/g)];
+  ok(rotMatches.length >= 10, "m25 keyframes contain bounded rotateY tilt angles");
+  for (const m of rotMatches) {
+    ok(Math.abs(Number(m[1])) <= 24, `m25 rotateY(${m[1]}deg) must stay <= 24deg`);
+  }
+  // Default peek pose, paw wave origin, side-facing patrol, fan-aim peek paw, and reduced-motion freezes.
+  includes(css,
+    ".t3-comp-m25-pose-peek{opacity:1}",
+    ".t3-comp-m25-pk-pr{transform-origin:65px 89px}",
+    '.t3-comp-hybrid.is-m25[data-hybrid-state="checking"] .t3-comp-m25-pose-peek',
+    '.t3-comp-lively .t3-comp-hybrid.is-m25[data-hybrid-state="checking"] .t3-comp-m25-pose-side-l',
+    '.t3-comp-lively .t3-comp-hybrid.is-m25[data-hybrid-state="checking"] .t3-comp-m25-pose-side-r',
+    '.t3-comp-lively .t3-comp-hybrid.is-m25[data-hybrid-state="typing"] .t3-comp-m25-pk-pl',
+    '.t3-comp-lively .t3-comp-hybrid.is-m25[data-hybrid-state="typing"] .t3-comp-m25-pk-pr',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="0"] .t3-comp-m25-pk-pr',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="1"] .t3-comp-m25-pk-pr',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="2"] .t3-comp-m25-pk-pr',
+    ".t3-comp-motion-off .t3-comp-m25-pk-pr",
+    ".t3-comp-motion-off.t3-comp-skin-muse-3d[data-fan-aim] .t3-comp-m25-pk-pr"
+  );
+  excludes(css, ".t3-comp-m25-pose-stand{opacity:1}");
+  const reducedHybrid = css.match(/@media \(prefers-reduced-motion: reduce\)\{\.t3-comp-m25-stage[\s\S]*?\}\}/)?.[0] ?? "";
+  includes(reducedHybrid, ".t3-comp-m25-pk-body", ".t3-comp-m25-pk-pl", ".t3-comp-m25-pk-pr", "t3-comp-m25-pk-pr{animation:none!important;transition:none!important}");
+});
+
+test("V75-02: 6 shuffled idle mini-skits, no sleep timer reset, and full timer cleanup on typing/suspend/hidden/lively-off/dispose", async t => {
+  // Deterministic fake timer clock scoped strictly to the plugin VM sandbox.
+  let now = 0, nextId = 1;
+  const timers = new Map();
+  const fakeSetTimeout = (fn, delay = 0, ...args) => {
+    const id = nextId++, d = Math.max(0, Number(delay) || 0);
+    const entry = { id, fn: () => fn(...args), delay: d, at: now + d, cleared: false };
+    timers.set(id, entry);
+    return { id, unref() { return this; }, ref() { return this; } };
+  };
+  const fakeClearTimeout = h => {
+    const key = h && typeof h === "object" ? h.id : h;
+    const entry = timers.get(key);
+    if (entry) { entry.cleared = true; timers.delete(key); }
+  };
+  const advance = ms => {
+    const target = now + ms;
+    while (true) {
+      let earliest = null;
+      for (const e of timers.values()) {
+        if (!e.cleared && e.at <= target && (!earliest || e.at < earliest.at || (e.at === earliest.at && e.id < earliest.id))) earliest = e;
+      }
+      if (!earliest) break;
+      now = earliest.at;
+      earliest.cleared = true;
+      timers.delete(earliest.id);
+      earliest.fn();
+    }
+    now = target;
+  };
+  const pendingIdleActTimers = () => [...timers.values()].filter(e => !e.cleared && e.delay >= 9000 && e.delay <= 13000);
+  const pendingSleepTimers = () => [...timers.values()].filter(e => !e.cleared && e.delay === 45000);
+
+  const h = makeHarness(dom, sandbox => {
+    sandbox.setTimeout = fakeSetTimeout;
+    sandbox.clearTimeout = fakeClearTimeout;
+    vm.runInNewContext(uiSource, Object.assign(sandbox, { crypto: require("node:crypto").webcrypto, TextEncoder }), { filename: "ui.js" });
+  });
+  const docTrack = trackDocument(h.document);
+  h.instance = await mountPlugin(h);
+  const { editorEl } = h.mountComposer();
+  for (const fn of h.eventHandlers.visible || []) fn({});
+  await sleep(20);
+  t.after(() => h.instance.dispose());
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const hybrid = host.querySelector(".t3-comp-hybrid");
+  ok(hybrid);
+  eq(hybrid.dataset.hybridState, "idle");
+  eq(hybrid.dataset.idleAct, undefined, "no idleAct at t=0");
+
+  // CSS rules cover all 6 idle mini-skits.
+  const css = cssOf(h);
+  for (const act of ["wave", "stand", "wiggle", "hop", "cheer", "stroll"]) {
+    includes(css, `[data-hybrid-state="idle"][data-idle-act="${act}"]`);
+  }
+  includes(css,
+    "@keyframes t3-comp-h-m25-wave-paw{",
+    "@keyframes t3-comp-h-m25-ia-stand{",
+    "@keyframes t3-comp-h-m25-wig-sr{",
+    "@keyframes t3-comp-h-m25-wig-back{",
+    "@keyframes t3-comp-h-m25-wig-sl{",
+    "@keyframes t3-comp-h-m25-ia-hop{",
+    "@keyframes t3-comp-h-m25-ia-ch-ch{",
+    "translate3d(-56px,0,0)"
+  );
+
+  // Verify initial sleep deadline & skit timer range (9000..13000ms).
+  const initialSleep = pendingSleepTimers();
+  eq(initialSleep.length, 1, "one 45s sleep timer armed");
+  const sleepDeadline = initialSleep[0].at;
+  eq(pendingIdleActTimers().length, 1, "one idleAct timer armed");
+
+  // Run 3 skits while confirming sleep deadline NEVER resets, then hit sleep at 45s!
+  const seen = new Set();
+  let prevAct = null;
+  for (let i = 0; i < 3; i++) {
+    const nextActTimer = pendingIdleActTimers()[0]; ok(nextActTimer);
+    advance(nextActTimer.at - now);
+    const act = hybrid.dataset.idleAct;
+    ok(["wave", "stand", "wiggle", "hop", "cheer", "stroll"].includes(act), `valid skit #${i}: ${act}`);
+    ok(act !== prevAct, `no consecutive repeat (${prevAct} -> ${act})`);
+    eq(hybrid.dataset.hybridState, "idle", "hybridState remains idle during mini-skit");
+    eq(pendingSleepTimers()[0]?.at, sleepDeadline, "idle mini-skit must NOT reset 45s sleep timer");
+    seen.add(act); prevAct = act;
+    advance(3300);
+    eq(hybrid.dataset.idleAct, undefined, "mini-skit clears data-idle-act after completion");
+  }
+  advance(sleepDeadline - now);
+  eq(hybrid.dataset.hybridState, "sleep", "45s sleep still fires right on schedule");
+  eq(hybrid.dataset.idleAct, undefined, "sleep clears data-idle-act");
+  eq(pendingIdleActTimers().length, 0, "no idleAct timer runs during sleep");
+
+  // Wake via input, let 9 more skits play across bag refills to verify all 6 distinct skits appear without repeats.
+  editorEl.value = "a"; editorEl.dispatch("input", { target: editorEl });
+  eq(hybrid.dataset.hybridState, "typing");
+  eq(hybrid.dataset.idleAct, undefined);
+  eq(pendingIdleActTimers().length, 0, "typing prevents idleAct timer");
+  advance(2500);
+  eq(hybrid.dataset.hybridState, "idle");
+  for (let i = 0; i < 9; i++) {
+    const sleepT = pendingSleepTimers()[0];
+    let nextActTimer = pendingIdleActTimers()[0];
+    if (!nextActTimer || (sleepT && sleepT.at <= nextActTimer.at + 3300)) {
+      editorEl.value = ""; editorEl.dispatch("input", { target: editorEl });
+      advance(10);
+      nextActTimer = pendingIdleActTimers()[0];
+    }
+    ok(nextActTimer, `skit timer armed #${i}`);
+    advance(nextActTimer.at - now);
+    const act = hybrid.dataset.idleAct;
+    ok(["wave", "stand", "wiggle", "hop", "cheer", "stroll"].includes(act), `valid skit #${i + 3}: ${act}`);
+    ok(act !== prevAct, `no consecutive repeat across bag refill (${prevAct} -> ${act})`);
+    seen.add(act); prevAct = act;
+    advance(3300);
+  }
+  eq(seen.size, 6, `all 6 distinct idle skits played: ${[...seen].join(",")}`);
+  editorEl.value = ""; editorEl.dispatch("input", { target: editorEl }); advance(10);
+
+  // Typing mid-skit cancels active skit & timers immediately.
+  advance(pendingIdleActTimers()[0].at - now);
+  ok(hybrid.dataset.idleAct, "skit active before typing");
+  editorEl.value = "hi"; editorEl.dispatch("input", { target: editorEl });
+  eq(hybrid.dataset.hybridState, "typing");
+  eq(hybrid.dataset.idleAct, undefined, "typing clears active idleAct");
+  eq(pendingIdleActTimers().length, 0, "typing clears idleAct timer");
+  advance(2500);
+  eq(hybrid.dataset.hybridState, "idle");
+
+  // Skin switch (suspend) mid-skit clears active skit & timers.
+  advance(pendingIdleActTimers()[0].at - now);
+  ok(hybrid.dataset.idleAct, "skit active before skin switch");
+  await change(h, "Skin", "claude-pixel"); await sleep(20);
+  eq(hybrid.dataset.idleAct, undefined, "suspend clears active idleAct");
+  eq(pendingIdleActTimers().length, 0, "suspend clears idleAct timer");
+  await change(h, "Skin", "muse-3d"); await sleep(20);
+  eq(pendingIdleActTimers().length, 1, "returning to muse-3d resumes idleAct scheduler");
+
+  // document.hidden mid-skit clears active skit & timers.
+  advance(pendingIdleActTimers()[0].at - now);
+  ok(hybrid.dataset.idleAct, "skit active before doc.hidden");
+  h.document.hidden = true;
+  docTrack.fire("visibilitychange");
+  advance(10);
+  eq(hybrid.dataset.idleAct, undefined, "doc.hidden clears active idleAct");
+  eq(pendingIdleActTimers().length, 0, "doc.hidden clears idleAct timer");
+  h.document.hidden = false;
+  docTrack.fire("visibilitychange");
+  advance(10);
+  eq(pendingIdleActTimers().length, 1, "visible again resumes idleAct scheduler");
+
+  // livelyMotion=false mid-skit clears active skit & timers.
+  advance(pendingIdleActTimers()[0].at - now);
+  ok(hybrid.dataset.idleAct, "skit active before lively-off");
+  await change(h, "Lively", "", false); await sleep(20);
+  eq(hybrid.dataset.idleAct, undefined, "livelyMotion=false clears active idleAct");
+  eq(pendingIdleActTimers().length, 0, "livelyMotion=false clears idleAct timer");
+  await change(h, "Lively", "", true); await sleep(20);
+  eq(pendingIdleActTimers().length, 1, "livelyMotion=true resumes idleAct scheduler");
+
+  // dispose() mid-skit clears active skit & ALL idleAct timers.
+  advance(pendingIdleActTimers()[0].at - now);
+  ok(hybrid.dataset.idleAct, "skit active before dispose");
+  h.instance.dispose();
+  eq(hybrid.dataset.idleAct, undefined, "dispose clears active idleAct");
+  eq(pendingIdleActTimers().length, 0, "dispose clears idleAct timer");
+  eq(pendingSleepTimers().length, 0, "dispose clears sleep timer");
 });
