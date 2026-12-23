@@ -128,6 +128,36 @@ function rectOf(el: Element): { width: number; height: number; top: number; righ
     return r ? { width: r.width, height: r.height, top: r.top, right: r.right, bottom: r.bottom, left: r.left } : null;
   } catch { return null; }
 }
+const SKIP_OBSTACLE_IDS: ReadonlySet<string> = new Set(["t3-comp-mascot-host", "t3-comp-panorama-host", "t3-hud-root"]);
+function isSkippedObstacle(el: Element): boolean {
+  const he = el as HTMLElement;
+  if (he.hidden === true || el.getAttribute?.("aria-hidden") === "true" || el.classList?.contains?.("closed")) return true;
+  if (typeof el.getAttribute === "function" && el.getAttribute("hidden") !== null) return true;
+  for (let cur: Element | null = el; cur; cur = cur.parentElement) {
+    if (SKIP_OBSTACLE_IDS.has(cur.id)) return true;
+    const cl = cur.classList;
+    if (cl && (cl.contains("t3-comp-bubble") || cl.contains("t3-comp-fan-host"))) return true;
+  }
+  return false;
+}
+function findRightObstacleLeft(doc: Document, view: Window | null, mascotRight: number, vw: number): number {
+  let minLeft = vw, nodes: Element[] = [];
+  if (typeof doc.querySelectorAll !== "function") return minLeft;
+  try { nodes = Array.from(doc.querySelectorAll('aside, [role="complementary"], [role="region"]')); } catch { return minLeft; }
+  for (const el of nodes) {
+    if (isSkippedObstacle(el)) continue;
+    const r = rectOf(el);
+    if (!r || r.width < 100 || r.height < 160 || r.left < mascotRight - 8 || r.left >= vw - 16 || r.right > vw + 8) continue;
+    if (typeof view?.getComputedStyle === "function") {
+      try {
+        const cs = view.getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden" || Number.parseFloat(String(cs.opacity ?? "1")) <= 0.05) continue;
+      } catch { /* ignore style probe errors */ }
+    }
+    if (r.left < minLeft) minLeft = r.left;
+  }
+  return minLeft;
+}
 export function isComposerExcluded(el: Element): boolean {
   for (const sel of EXCLUDE_SELECTORS) if (safeClosest(el, sel)) return true;
   return false;
@@ -367,14 +397,18 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       hybrid?.syncVisibility(); opts.onLayoutChange?.(); return;
     }
     sawShell = true; host.hidden = false; button.hidden = false; microPillEl.hidden = !microPillEl.textContent;
-    const hostLeft = skin === "muse-3d" ? Math.max(0, rect.right - 88) : Math.max(0, rect.right - 66);
-    const hostTop = skin === "muse-3d" ? Math.max(0, rect.top - 64) : Math.max(0, rect.top - 52);
+    const hostLeft = skin === "muse-3d" ? Math.max(0, rect.right - 52) : Math.max(0, rect.right - 66);
+    const hostTop = skin === "muse-3d" ? Math.max(0, rect.top - 32) : Math.max(0, rect.top - 52);
     host.style.left = `${hostLeft}px`; host.style.top = `${hostTop}px`;
     const vw = view?.innerWidth || 0, vh = view?.innerHeight || 0;
     if (vw > 0) {
-      const mascotRight = Math.max(rect.right, hostLeft + (skin === "muse-3d" ? 80 : 64));
-      rightAvail = Math.floor(vw - mascotRight - 24);
-      host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(180, Math.min(276, rightAvail - 44))}px`);
+      const mascotRight = Math.max(rect.right, hostLeft + (skin === "muse-3d" ? 40 : 64));
+      const obstacleLeft = findRightObstacleLeft(doc, view, mascotRight, vw);
+      const clearRightEdge = obstacleLeft < vw ? Math.floor(obstacleLeft - 12) : Math.floor(vw - 12);
+      const rightOffset = Math.max(12, Math.round(vw - clearRightEdge));
+      rightAvail = Math.max(0, Math.floor(clearRightEdge - mascotRight - 12));
+      host.style.setProperty?.("--t3-comp-right-offset", `${rightOffset}px`);
+      host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(120, Math.min(276, Math.floor(clearRightEdge - mascotRight) - 44))}px`);
       if (rightAvail >= 400) {
         host.dataset["bubblePlacement"] = "right";
         host.style.setProperty?.("--t3-comp-right-w", `${Math.min(920, rightAvail)}px`);
@@ -443,7 +477,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       else { delete host.dataset["fanAim"]; host.removeAttribute?.("data-fan-aim"); }
     },
     getRightAvail: (): number => rightAvail,
-    triggerPoke(): void { if (!disposed && skin === "claude-pixel" && lively) fireClaudePoke(false); },
+    triggerPoke(): void { if (disposed) return; if (skin === "claude-pixel") { if (lively) fireClaudePoke(false); } else if (skin === "muse-3d") { hybrid?.notePoke(); } },
     setMicroPill(pill: MascotMicroPill | null): void {
       if (disposed) return;
       if (!pill || !pill.text) { microPillEl.textContent = ""; microPillEl.hidden = true; return; }

@@ -1537,7 +1537,7 @@ test("Wave2A: hybrid border geometry, typing/poke/peekaboo states", async () => 
   await fireVisible();
   const host = document.getElementById("t3-comp-mascot-host"); ok(host); eq(host.hidden, false);
   ok(host.classList.contains("t3-comp-skin-muse-3d"));
-  eq(host.style.left, "812px"); eq(host.style.top, "436px");
+  eq(host.style.left, "848px"); eq(host.style.top, "468px");
   const hybrid = host.querySelector(".t3-comp-hybrid"); ok(hybrid);
   eq(hybrid.dataset.hybridState, "idle");
   includes(host.innerHTML, "t3-comp-hybrid-face-svg", "t3-comp-perch-shadow", "t3-comp-upper-stage", "t3-comp-fg-paw");
@@ -1552,7 +1552,7 @@ test("Wave2A: hybrid border geometry, typing/poke/peekaboo states", async () => 
 test("Wave2A: claude-pixel skin zero-regression geometry and hybrid CSS contract", async () => {
   const h = await mounted(), { document } = h, css = h.styles.join("\n");
   const museRule = css.match(/\.t3-comp-skin-muse-3d\{([^}]*)\}/)?.[1] ?? "";
-  includes(museRule, "width:80px", "height:74px");
+  includes(museRule, "width:40px", "height:37px");
   const stageRule = css.match(/\.t3-comp-upper-stage\{([^}]*)\}/)?.[1] ?? "";
   includes(stageRule, "height:64px", "overflow:hidden");
   const shadowRule = css.match(/\.t3-comp-perch-shadow\{([^}]*)\}/)?.[1] ?? "";
@@ -1573,7 +1573,7 @@ test("Wave2A: claude-pixel skin zero-regression geometry and hybrid CSS contract
   includes(hybridSrc, "passive: true", "translate3d(", "45000", "3200", "2400");
   eq((hybridSrc.match(/\.innerHTML =/g) || []).length, 1);
   const anchorSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/mascot-anchor.ts"), "utf8");
-  includes(anchorSrc, "rect.right - 88", "rect.top - 64", "rect.right - 66", "rect.top - 52");
+  includes(anchorSrc, "rect.right - 52", "rect.top - 32", "rect.right - 66", "rect.top - 52");
   includes(uiSource, "data:image/webp");
 });
 
@@ -13449,7 +13449,7 @@ test("V72-01: narrowTabDirections hygiene, local+remote fan strip hydration, bor
   const host = h.document.getElementById("t3-comp-mascot-host");
   const fanHost = host.querySelector(".t3-comp-fan-host");
   ok(fanHost, "fan host mounted inside mascot host");
-  eq(fanHost.hidden, false, "fan strip visible when bubble closed and right space >= 220px");
+  eq(fanHost.hidden, false, "fan strip visible when bubble closed and right space >= 164px");
   const items = fanHost.querySelectorAll(".t3-comp-fan-item");
   eq(items.length, 3, "renders exactly 3 fan items");
   ok(fanHost.querySelector(".t3-comp-fan-rays"), "dashed SVG rays rendered");
@@ -13578,13 +13578,13 @@ test("V72-02: fan hover 3D aim linkage, 1-click fill without send, dismiss, bubb
   bubble(h).dispatch("click", { target: closeBtn }); await sleep(20);
   eq(fanHost.hidden, false, "fan strip restores when bubble closes");
 
-  // Narrow right space (<220px) hides fan strip; widening restores.
-  h.window.innerWidth = 1400; // rightAvail = 1400 - 1200 - 24 = 176 < 220
+  // Narrow right space (<164px) hides fan strip; widening restores.
+  h.window.innerWidth = 1380; // rightAvail = 1380 - 1200 - 24 = 156 < 164
   h.fireWindow("resize", {}); await sleep(30);
-  eq(fanHost.hidden, true, "fan strip hides when rightAvail < 220px");
+  eq(fanHost.hidden, true, "fan strip hides when rightAvail < 164px");
   h.window.innerWidth = 1920;
   h.fireWindow("resize", {}); await sleep(30);
-  eq(fanHost.hidden, false, "fan strip restores when rightAvail >= 220px");
+  eq(fanHost.hidden, false, "fan strip restores when rightAvail >= 164px");
 
   // 1-click fill fills composer directly without auto-send, suspends ghost, hides fan.
   fanHost.dispatch("click", { target: items[1] }); await sleep(20);
@@ -13786,4 +13786,193 @@ test("V72-03: claude-pixel keeps Wave2A R2 listener counts, avoids innerHTML reb
     try { h?.instance?.dispose(); } catch {}
     timers.restore();
   }
+});
+
+// ---- V73: Right sidebar obstacle avoidance, 50% Muse 3D parity, and boss 4-card + full memory view ----
+test("V73-01: right sidebar avoidance sets right-offset, switches panel above-mascot, shrinks fan strip, restores when hidden, and prevents topbar clip", async t => {
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: 21, state: "idle", changed: 1, blocked: 0 },
+        tabSuggestion: {
+          sequence: 21, text: "默认 Tab",
+          directions: [
+            { tag: "推进", tone: "green", label: "继续开发并验证", prompt: "继续开发" },
+            { tag: "优化", tone: "amber", label: "优化页面布局细节", prompt: "优化布局" },
+            { tag: "探讨", tone: "blue", label: "梳理后续计划", prompt: "梳理计划" },
+          ],
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 2081;
+  h.window.innerHeight = 1024;
+  h.document.defaultView = h.window;
+  const aside = h.document.createElement("aside");
+  aside.setAttribute("aria-label", "会话详情");
+  aside.setAttribute("role", "region");
+  aside._rect = { width: 280, height: 1024, top: 0, right: 2069, bottom: 1024, left: 1789, x: 1789, y: 0 };
+  h.document.body.appendChild(aside);
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const fanHost = host.querySelector(".t3-comp-fan-host");
+  eq(host.style.getPropertyValue("--t3-comp-right-offset"), "304px", "right offset avoids 会话详情 (left=1789)");
+  eq(host.dataset.bubblePlacement, "above", "rightAvail < 400 switches bubble to above-mascot");
+  eq(fanHost.hidden, false, "fan strip stays visible with 224px clearance (>=164px)");
+  const fanMaxW = Number.parseFloat(host.style.getPropertyValue("--t3-comp-fan-max-w"));
+  const hostLeft = Number.parseFloat(host.style.left);
+  ok(fanMaxW >= 120 && hostLeft + 40 + 10 + 28 + fanMaxW < 1789, `fan right edge must stay left of 1789 (maxW=${fanMaxW}, hostLeft=${hostLeft})`);
+
+  openBubble(h); await sleep(20);
+  const root = bubble(h).querySelector(".t3-comp-bubble");
+  ok(root.classList.contains("is-above-mascot") && !root.classList.contains("is-right-dock"), "bubble avoids 会话详情 via is-above-mascot");
+  bubble(h).dispatch("click", { target: root.querySelector('[data-bubble-action="close"]') }); await sleep(20);
+
+  // Hiding 会话详情 restores right-dock and 12px offset.
+  aside.hidden = true;
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(host.style.getPropertyValue("--t3-comp-right-offset"), "12px", "hidden sidebar restores 12px offset");
+  eq(host.dataset.bubblePlacement, "right", "hidden sidebar restores right dock");
+  openBubble(h); await sleep(20);
+  ok(bubble(h).querySelector(".t3-comp-bubble").classList.contains("is-right-dock"), "reopened bubble docks right");
+
+  // CSS guards for right-offset anchoring and unclipped topbar ⚙/×.
+  const css = cssOf(h);
+  includes(css,
+    "right:var(--t3-comp-right-offset,12px)",
+    "max-width:calc(100vw - var(--t3-comp-right-offset,12px) - 12px)",
+    ".t3-comp-nav{display:flex;align-items:center;gap:3px;flex:1 1 auto;min-width:0;overflow-x:auto;scrollbar-width:none}",
+    ".t3-comp-bubble.is-form-single .t3-comp-topbar,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-topbar{padding:0 10px;gap:6px;height:46px}",
+    ".t3-comp-bubble.is-form-single .t3-comp-icon-btn,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-icon-btn{width:26px;height:26px}"
+  );
+  // Computed opacity:0 / display:none sidebar must also be ignored.
+  aside.hidden = false;
+  h.window.getComputedStyle = el => el === aside ? { display: "block", visibility: "visible", opacity: "0" } : { display: "block", visibility: "visible", opacity: "1" };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(host.style.getPropertyValue("--t3-comp-right-offset"), "12px", "opacity:0 sidebar ignored");
+});
+
+test("V73-02: Muse 3D scales to exact 50% (40x37) with fan strip, 3D aim CSS, and poke reaction on fill", async t => {
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: 22, state: "idle", changed: 1, blocked: 0 },
+        tabSuggestion: {
+          sequence: 22, text: "默认 Tab",
+          directions: [
+            { tag: "推进", tone: "green", label: "继续写功能", prompt: "Muse 方向一" },
+            { tag: "优化", tone: "amber", label: "打磨动效", prompt: "Muse 方向二" },
+            { tag: "探讨", tone: "blue", label: "确认边界", prompt: "Muse 方向三" },
+          ],
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 1920; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  const m = h.mountComposer();
+  m.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  ok(host.classList.contains("t3-comp-skin-muse-3d"), "default skin is muse-3d");
+  eq(host.style.left, "1148px", "muse hostLeft = rect.right - 52");
+  eq(host.style.top, "788px", "muse hostTop = rect.top - 32");
+  const css = cssOf(h);
+  includes(css,
+    ".t3-comp-skin-muse-3d{width:40px;height:37px}",
+    ".t3-comp-skin-muse-3d .t3-comp-mascot-btn{width:40px;height:37px;overflow:visible}",
+    "transform:scale(.5);transform-origin:50% 100%",
+    ".t3-comp-skin-muse-3d .t3-comp-avatar{width:30px;height:34px}",
+    ".t3-comp-skin-muse-3d .t3-comp-fan-host{bottom:6px}",
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="0"]',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="1"]',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="2"]',
+    ".t3-comp-motion-off.t3-comp-skin-muse-3d[data-fan-aim]"
+  );
+  const reduced = css.match(/@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\}\}/)?.[0] ?? "";
+  includes(reduced, "#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim]");
+  const anchorSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/mascot-anchor.ts"), "utf8");
+  includes(anchorSrc, "rect.right - 52", "rect.top - 32");
+
+  const fanHost = host.querySelector(".t3-comp-fan-host");
+  const items = fanHost.querySelectorAll(".t3-comp-fan-item");
+  eq(fanHost.hidden, false, "Muse fan strip visible");
+  for (const idx of [0, 1, 2]) {
+    fanHost.dispatch("pointerover", { target: items[idx] });
+    eq(host.getAttribute("data-fan-aim"), String(idx), `Muse hover sets data-fan-aim=${idx}`);
+  }
+  const hybrid = host.querySelector(".t3-comp-hybrid"); ok(hybrid);
+  fanHost.dispatch("click", { target: items[1] }); await sleep(20);
+  eq(m.calls.dispatch.length, 1, "Muse fan click fills once");
+  eq(m.calls.dispatch[0].text, "Muse 方向二");
+  eq(hybrid.dataset.hybridState, "poke", "Muse bounces with poke after fan fill");
+});
+
+test("V73-03: memory tab shows 4 boss core cards, drops fake placeholders, and renders all independent memory cards directly", async t => {
+  const reqDoc = [
+    "## 项目规格",
+    "### 核心目标",
+    "- 让老板随时掌握全仓真实进展",
+    "### 做什么与有什么用",
+    "- 自动提炼架构、边界和验收单，避免反复问 AI",
+    "### 替代什么与提效什么",
+    "- 替代手工翻文档，沟通效率提升 3 倍",
+    "### 怎么深度开发",
+    "- 接入自动梳理增量编译与回归基线",
+    "- [已实现] 顶栏记忆入口",
+  ].join("\n");
+  const strategyItems = [
+    { id: "m1", kind: "redline", text: "独立记忆一：禁止重启主应用", source: "manual" },
+    { id: "m2", kind: "goal", text: "独立记忆二：只交付桌面端体验", source: "manual" },
+    { id: "m3", kind: "preference", text: "独立记忆三：汇报先讲结论", source: "manual" },
+    { id: "m4", kind: "spec", text: "独立记忆四：单文件不超过 500 行", source: "manual" },
+  ];
+  const { h } = await phase2Mount(t, a => {
+    if (a === "companion:strategy:get") return { ok: true, revision: 5, mode: "stable", items: strategyItems, preferences: {}, ephemeral: false };
+    if (a === "companion:wiki:get") return phase3Wiki({
+      docs: [
+        { slug: "index", title: "index", bodyMd: "内部目录", revision: 2, updatedAtMs: 200 },
+        { slug: "requirements", title: "requirements", bodyMd: reqDoc, revision: 2, updatedAtMs: 200 },
+        { slug: "overview", title: "overview", bodyMd: "## 概览\n核心概览说明", revision: 2, updatedAtMs: 200 },
+        { slug: "boundaries", title: "boundaries", bodyMd: "## 边界\n禁止外发", revision: 2, updatedAtMs: 200 },
+        { slug: "progress", title: "progress", bodyMd: "## 进度\n已上线", revision: 2, updatedAtMs: 200 },
+        { slug: "log", title: "log", bodyMd: "## 日志\n完成了全仓梳理", revision: 2, updatedAtMs: 200 },
+      ],
+    });
+    return null;
+  });
+  openBubble(h); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
+  const slot = bubble(h).querySelector(".t3-comp-page-slot");
+  ok(slot, "memory page slot present");
+  includes(slot.innerHTML,
+    "老板要实现什么", "让老板随时掌握全仓真实进展",
+    "做什么 / 有什么用", "自动提炼架构、边界和验收单，避免反复问 AI",
+    "替代什么 / 提效什么", "替代手工翻文档，沟通效率提升 3 倍",
+    "怎么深度开发", "接入自动梳理增量编译与回归基线",
+    "↻ 整理项目记忆", "🔒 私有隔离",
+    "t3-comp-memory-book",
+    "独立记忆一：禁止重启主应用", "独立记忆二：只交付桌面端体验", "独立记忆三：汇报先讲结论", "独立记忆四：单文件不超过 500 行"
+  );
+  excludes(slot.innerHTML, "把 6 行菜单条", "沟通偏好 · 已锁死", "已推翻老方案");
+  // Toggle collapses and re-expands memory book cleanly.
+  const toggleBtn = slot.querySelector('[data-bubble-action="studio-raw-memory-toggle"]');
+  ok(toggleBtn, "raw memory toggle present");
+  bubble(h).dispatch("click", { target: toggleBtn }); await sleep(20);
+  excludes(slot.innerHTML, "t3-comp-memory-book");
+  bubble(h).dispatch("click", { target: slot.querySelector('[data-bubble-action="studio-raw-memory-toggle"]') }); await sleep(20);
+  includes(slot.innerHTML, "t3-comp-memory-book");
 });

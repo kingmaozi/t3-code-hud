@@ -327,7 +327,7 @@ fn populate_scan_fixture(project: &Path) -> Result<()> {
 
 #[test]
 fn t1_fullscan_is_bounded_and_renders_project_scan() -> Result<()> {
-    assert_eq!(wiki_compiler::PROMPT_VERSION, "plain-boss-v3-fullscan");
+    assert_eq!(wiki_compiler::PROMPT_VERSION, "plain-boss-v4-boss-memory");
     let runner = Arc::new(MockRunner::default());
     let f = Fixture::new_with_runner("scan", runner)?;
     populate_scan_fixture(&f.project)?;

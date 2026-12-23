@@ -301,6 +301,21 @@ export function deriveBoundaries(data: StudioViewData): readonly CompanionBounda
   }));
 }
 
+function extractMdSection(md: string, headingRe: RegExp): string {
+  const out: string[] = [];
+  let inside = false;
+  for (const raw of md.split(/\r?\n/)) {
+    const t = raw.trim();
+    if (!inside) { if (headingRe.test(t)) inside = true; continue; }
+    if (/^#{2,3}\s+/.test(t)) break;
+    if (!t || /^#{1,6}\s+/.test(t)) continue;
+    const cleaned = cleanBossText(t.replace(/^[-*•]\s*/, ""));
+    if (cleaned) out.push(cleaned);
+    if (out.length >= 4) break;
+  }
+  return out.join("；");
+}
+
 export function renderStudioPageHtml(page: StudioPage, data: StudioViewData, h: BubbleEscHelpers): string {
   const { tr, esc } = h;
   if (page === "settings") return renderInlineStudioSettings(data.settingsVm, h);
@@ -407,25 +422,50 @@ export function renderStudioPageHtml(page: StudioPage, data: StudioViewData, h: 
       (isRadar ? `${kpi}${chgCards}` : `${chkList}<div class="t3-comp-row-end"><button type="button" class="t3-comp-mbtn soft" data-bubble-action="wiki-panorama-fill" data-fill-kind="accept-unchecked">${esc(tr("核实未勾项", "Verify unchecked"))}</button></div>`) + `</div>`;
   }
   const items = data.strategyCard?.items ?? [];
+  const compDis = w.compiling || w.loading || remote ? " disabled" : "";
+  const reqDoc = w.data?.docs.find((d) => d.slug === "requirements")?.bodyMd ?? "";
+  const ovLines = reqDoc.trim() ? (w.data?.docs.find((d) => d.slug === "overview")?.bodyMd ?? "")
+    .split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !/^#{1,6}\s+/.test(l))
+    .map((l) => cleanBossText(l.replace(/^[-*•]\s*/, ""))).filter(Boolean) : [];
+  const ws = data.threadState?.workingState;
+  const supReqs = boards.reqs.filter((r) => r.status === "sup");
+  const activeReqs = boards.reqs.filter((r) => r.status !== "sup");
+  const pendingReqs = boards.reqs.filter((r) => r.status === "wip" || r.status === "open");
+  const emptyHint = tr("待点击「↻ 整理项目记忆」自动提炼", "Click Refresh memory to extract");
+  const bossCards: readonly (readonly [string, string, string, string])[] = [
+    [tr("🎯 老板要实现什么", "🎯 Core goal"), tr("项目目标", "Goal"), "blue",
+      extractMdSection(reqDoc, /^###\s*核心目标(?:\s|$|[:：·])/) || cleanBossText(ws?.goal ?? "") || ovLines[0] || emptyHint],
+    [tr("🧩 做什么 / 有什么用", "🧩 What it does & value"), tr("业务价值", "Value"), "green",
+      extractMdSection(reqDoc, /^###\s*做什么与有什么用(?:\s|$|[:：·])/) || activeReqs.slice(0, 3).map((r) => cleanBossText(r.text)).join("；") || ovLines.slice(0, 2).join("；") || emptyHint],
+    [tr("⚡ 替代什么 / 提效什么", "⚡ Replaces & speeds up"), tr("降本提效", "Efficiency"), "amber",
+      extractMdSection(reqDoc, /^###\s*替代什么与提效什么(?:\s|$|[:：·])/) || (supReqs.length ? tr("替代老做法：", "Replaced: ") + supReqs.slice(0, 2).map((r) => cleanBossText(r.text)).join("；") : "") || cleanBossText(ws?.decisions ?? "") || emptyHint],
+    [tr("🚀 怎么深度开发", "🚀 Deep development"), tr("深度演进", "Roadmap"), "blue",
+      extractMdSection(reqDoc, /^###\s*怎么深度开发(?:\s|$|[:：·])/) || extractMdSection(reqDoc, /^###\s*待拍板与隐含缺口(?:\s|$|[:：·])/) || cleanBossText(ws?.nextStep ?? "") || pendingReqs.slice(0, 3).map((r) => cleanBossText(r.text)).join("；") || emptyHint],
+  ];
+  const bossCardsHtml = bossCards.map(([title, badge, tone, body]) =>
+    `<div class="t3-comp-fcard"><div class="t3-comp-fcard-top"><strong>${esc(title)}</strong><span class="t3-comp-tag ${tone}">${esc(badge)}</span></div><p>${esc(body)}</p></div>`).join("");
+  const activeTag = items.length ? `<span class="t3-comp-tag green">${esc(tr(`✓ 已生效 ${items.length} 条`, `✓ ${items.length} active`))}</span>` : "";
   const logDoc = w.data?.docs.find((d) => d.slug === "log")?.bodyMd?.trim() ?? "";
   const note = data.brief?.advisorNotes[0]?.summary?.trim() ?? "";
-  const memCards = items.slice(0, 2).map((it) =>
-    `<div class="t3-comp-fcard"><div class="t3-comp-fcard-top"><strong>${esc(cleanBossText(it.text))}</strong><span class="t3-comp-tag ${it.kind === "redline" ? "green" : "blue"}">${esc(it.kind === "redline" ? tr("✓ 已生效 · 长期约束", "✓ Active · constraint") : tr("✓ 已生效 · 老板习惯", "✓ Active · preference"))}</span></div>` +
-    (data.localProject ? `<div class="t3-comp-b-acts"><button type="button" class="t3-comp-mbtn" data-bubble-action="steward-dismiss-rule" data-rule-id="${esc(it.id)}">${esc(tr("忘掉", "Forget"))}</button></div>` : "") + `</div>`).join("");
-  const supText = boards.reqs.find((r) => r.status === "sup")?.text ?? tr("把 6 行菜单条、模型下拉框和原始 AI 技术长文全塞在界面里。", "Crowding 6 stacked menus, bottom model dropdown, and raw AI text.");
-  const logText = note || cleanBossText(logDoc.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("#")) ?? "") || tr("已通读全仓整理架构与边界，静止空闲时 0 额度消耗。", "Repo scanned cleanly; zero idle spend.");
+  const logText = note || cleanBossText(logDoc.split(/\r?\n/).find((l) => l.trim() && !l.trim().startsWith("#")) ?? "") || tr("暂无自动梳理日志，点击「↻ 整理项目记忆」生成。", "No summary log yet — click Refresh memory.");
+  const supCard = supReqs.length
+    ? `<div class="t3-comp-fcard"><div class="t3-comp-fcard-top"><strong>${esc(tr("已推翻老方案", "Superseded plan"))}</strong><span class="t3-comp-tag amber">${esc(tr("防回头路", "Avoid"))}</span></div><p style="text-decoration:line-through">${esc(supReqs.map((r) => cleanBossText(r.text)).join("；"))}</p></div>` : "";
+  const logCard = `<div class="t3-comp-fcard"><div class="t3-comp-fcard-top"><strong>${esc(tr("最近自动梳理日志", "Latest summary log"))}</strong><span class="t3-comp-tag gray">${esc(tr("自动整理", "Auto log"))}</span></div><p>${esc(logText)}</p></div>`;
   const memBanner = errBanner +
     (data.evidenceText ? `<pre class="t3-comp-bubble-draft">${esc(data.evidenceText)}</pre>` : "") +
     (data.statusText ? `<p class="t3-comp-bubble-status">${esc(data.statusText)}</p>` : "") +
     (data.draftText ? `<div class="t3-comp-draft-strip"><pre class="t3-comp-bubble-draft">${esc(data.draftText)}</pre></div>` : "");
-  const rawToggle = `<div class="t3-comp-row-end"><button type="button" class="t3-comp-mbtn" data-bubble-action="studio-raw-memory-toggle">${esc(w.rawMemoryOpen ? tr("收起详细记忆与 Wiki 原文 ▴", "Hide full memory & Wiki ▴") : tr("展开详细记忆与 Wiki 原文 ▾", "Manage memory & Wiki ▾"))}</button></div>`;
+  const bookExpanded = !w.rawMemoryOpen;
+  const fallbackCards = !data.memoryBookHtml && items.length
+    ? `<div class="t3-comp-grid-2">${items.map((it) => `<div class="t3-comp-fcard"><div class="t3-comp-fcard-top"><strong>${esc(cleanBossText(it.text))}</strong><span class="t3-comp-tag ${it.kind === "redline" ? "green" : "blue"}">${esc(it.kind === "redline" ? tr("✓ 已生效 · 长期约束", "✓ Active · constraint") : tr("✓ 已生效 · 老板习惯", "✓ Active · preference"))}</span></div>${data.localProject ? `<div class="t3-comp-b-acts"><button type="button" class="t3-comp-mbtn" data-bubble-action="steward-dismiss-rule" data-rule-id="${esc(it.id)}">${esc(tr("忘掉", "Forget"))}</button></div>` : ""}</div>`).join("")}</div>` : "";
+  const rawToggle = `<div class="t3-comp-row-end"><button type="button" class="t3-comp-mbtn" data-bubble-action="studio-raw-memory-toggle">${esc(bookExpanded ? tr("收起详细记忆与 Wiki 原文 ▴", "Hide full memory & Wiki ▴") : tr("展开详细记忆与 Wiki 原文 ▾", "Manage memory & Wiki ▾"))}</button></div>`;
   return `<div class="t3-comp-page">${memBanner}<div class="t3-comp-phead"><div><h3>${esc(tr("小人私有记忆", "Companion private memory"))}</h3>` +
-    `<p>${esc(tr("小人自己维护的项目习惯与演进记录，默认仅自己可见、绝不污染主会话", "Private habits and evolution log isolated from main chat"))}</p></div>` +
-    `<span class="t3-comp-tag gray">${esc(tr("🔒 私有隔离", "🔒 Isolated"))}</span></div>` +
-    `<div class="t3-comp-grid-2">${memCards || `<div class="t3-comp-fcard"><div class="t3-comp-fcard-top"><strong>${esc(tr("沟通偏好 · 已锁死", "Plain language · locked"))}</strong><span class="t3-comp-tag blue">${esc(tr("老板习惯", "Preference"))}</span></div><p>${esc(tr("界面清爽极简，所有架构、功能、边界都用非程序员大白话讲清。", "Keep the UI minimal and explain architecture, features, and boundaries in plain language."))}</p></div>`}` +
-    `<div class="t3-comp-fcard"><div class="t3-comp-fcard-top"><strong>${esc(tr("已推翻老方案", "Superseded plan"))}</strong><span class="t3-comp-tag amber">${esc(tr("防回头路", "Avoid"))}</span></div><p style="text-decoration:line-through">${esc(cleanBossText(supText))}</p></div>` +
-    `<div class="t3-comp-fcard"><div class="t3-comp-fcard-top"><strong>${esc(tr("最近自动梳理日志", "Latest summary log"))}</strong><span class="t3-comp-tag gray">${esc(tr("自动整理", "Auto log"))}</span></div><p>${esc(logText)}</p></div></div>` +
-    `${rawToggle}${w.rawMemoryOpen && data.memoryBookHtml ? data.memoryBookHtml : ""}</div>`;
+    `<p>${esc(tr("老板项目全景与全部独立记忆卡片直出，默认仅小人可见、绝不污染主会话", "Project overview and full private memory cards isolated from main chat"))}</p></div>` +
+    `<div class="t3-comp-b-acts">${activeTag}<span class="t3-comp-tag gray">${esc(tr("🔒 私有隔离", "🔒 Isolated"))}</span>` +
+    `<button type="button" class="t3-comp-mbtn soft" data-bubble-action="wiki-compile-now"${compDis}>${esc(w.compiling ? tr("整理记忆中…", "Compiling…") : tr("↻ 整理项目记忆", "↻ Refresh memory"))}</button></div></div>` +
+    `<div class="t3-comp-grid-2">${bossCardsHtml}</div>` +
+    `<div class="t3-comp-grid-2">${supCard}${logCard}</div>` +
+    `${rawToggle}${bookExpanded ? (data.memoryBookHtml || fallbackCards) : ""}</div>`;
 }
 
 export function bubbleMenuToViewModel(model: BubbleMenuModel, tr: BubbleEscHelpers["tr"]): BubbleViewModel {

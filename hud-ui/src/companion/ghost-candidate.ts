@@ -302,7 +302,7 @@ export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSug
       else if (sawNonEmptyAfterFill) { filledKey = null; sawNonEmptyAfterFill = false; }
     }
     const vw = deps.getViewportWidth ? deps.getViewportWidth() : 0, rightAvail = deps.getRightAvail();
-    if (!derived || deps.isBubbleVisible() || mascotHost.hidden === true || (vw > 0 && rightAvail < 220) || !ts || ts.muted === true || deps.isTaskRunning() || ts.sync?.state === "running" || deps.isAutopilotEffective() || !composerEmpty || dismissedKeys.has(derived.key) || filledKey === derived.key) {
+    if (!derived || deps.isBubbleVisible() || mascotHost.hidden === true || (vw > 0 && rightAvail < 164) || !ts || ts.muted === true || deps.isTaskRunning() || ts.sync?.state === "running" || deps.isAutopilotEffective() || !composerEmpty || dismissedKeys.has(derived.key) || filledKey === derived.key) {
       if (!derived) { currentKey = null; items = []; }
       hide(); return;
     }

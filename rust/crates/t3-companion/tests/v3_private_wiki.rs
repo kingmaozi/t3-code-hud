@@ -253,7 +253,12 @@ fn forgotten_and_secret() -> Result<()> {
     let mut p = f.p.clone();
     p["term"] = json!("蓝色河流");
     assert_eq!(f.s.dispatch("companion:ledger:forget", &p)["ok"], true);
-    let secret = "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890123456789";
+    let secret = [
+        "sk",
+        "proj",
+        "abcdefghijklmnopqrstuvwxyz1234567890123456789",
+    ]
+    .join("-");
     f.db.execute(
         "UPDATE orchestration_v2_projection_messages SET payload_json=json_object('text',?)",
         [format!("已删除蓝色河流，API_KEY={secret}")],
@@ -266,7 +271,7 @@ fn forgotten_and_secret() -> Result<()> {
         prompt.contains("总目录地图") && prompt.chars().count() <= 2400,
         "{prompt}"
     );
-    for needle in ["蓝色河流", secret] {
+    for needle in ["蓝色河流", &secret] {
         assert!(!prompt.contains(needle));
         assert!(!a.to_string().contains(needle));
         for file in fs::read_dir(a["wikiDir"].as_str().ok_or(Error::Invalid)?)? {
@@ -1693,7 +1698,7 @@ fn log_entry_preserves_history_across_multiple_compiles_and_populates_index_summ
 
 #[test]
 fn plain_boss_prompt_enforces_non_programmer_language_and_version_salt() -> Result<()> {
-    assert_eq!(wiki_compiler::PROMPT_VERSION, "plain-boss-v3-fullscan");
+    assert_eq!(wiki_compiler::PROMPT_VERSION, "plain-boss-v4-boss-memory");
     let f = Fixture::new()?;
     f.add_dialogue("done")?;
     let _ = f.wiki();
@@ -1792,5 +1797,160 @@ fn preserve_boundaries_keeps_plain_boss_rules_alongside_locked_and_hub_redlines(
     assert!(boundaries.contains(plain_line), "{boundaries}");
     assert!(boundaries.contains(locked_rule), "{boundaries}");
     assert!(boundaries.contains(&hub_summary), "{boundaries}");
+    Ok(())
+}
+
+#[test]
+fn boss_four_dimension_memory_prompt_and_compile_scrubbing() -> Result<()> {
+    assert_eq!(wiki_compiler::PROMPT_VERSION, "plain-boss-v4-boss-memory");
+
+    let mock = Arc::new(CaptureCompiler::default());
+    let f = Fixture::new_with_runner(mock.clone())?;
+    f.add_dialogue("整理老板四维核心记忆")?;
+    let _ = f.wiki();
+
+    let scope: ScopeKey = serde_json::from_value(f.p.clone())?;
+    let mut db = Store::open(&f.path()?, Config::default())?;
+    let ev = wiki_compiler::collect_evidence(
+        &mut db,
+        &scope,
+        Some(&f.root.join("project")),
+        &f.root,
+        None,
+        wiki_compiler::CompileMode::Compile,
+        None,
+    )?;
+    let prompt = wiki_compiler::build_prompt(&ev);
+    assert!(
+        prompt.contains("七个精确小标题") && !prompt.contains("四个精确小标题"),
+        "prompt heading summary not updated: {prompt}"
+    );
+
+    let ordered_headings = [
+        "### 核心目标",
+        "### 做什么与有什么用",
+        "### 替代什么与提效什么",
+        "### 怎么深度开发",
+        "### 需求清单",
+        "### 明确边界与禁区",
+        "### 待拍板与隐含缺口",
+    ];
+    let mut last_pos = 0usize;
+    for heading in ordered_headings {
+        assert!(
+            prompt[last_pos..].contains(heading),
+            "prompt missing `{heading}` in expected order: {prompt}"
+        );
+        let rel = prompt[last_pos..].find(heading).ok_or(Error::Invalid)?;
+        last_pos += rel + heading.len();
+    }
+
+    let forgotten_term = "绝密代号白泽";
+    let mut forget_req = f.p.clone();
+    forget_req["term"] = json!(forgotten_term);
+    assert_eq!(
+        f.s.dispatch("companion:ledger:forget", &forget_req)["ok"],
+        true
+    );
+
+    let secret = [
+        "sk",
+        "proj",
+        "abcdefghijklmnopqrstuvwxyz1234567890123456789",
+    ]
+    .join("-");
+
+    let raw_requirements = format!(
+        "老板四维核心记忆总览\n\
+         ### 核心目标\n\
+         - 让老板三秒掌控全店客户接待与账单核对最终结果\n\
+         - 旧版涉及{forgotten_term}的废弃方向\n\
+         ### 做什么与有什么用\n\
+         - 给店长和客服提供自动答疑与对账助手，解决漏回与错账业务痛点\n\
+         - 调试临时密钥 {secret}\n\
+         ### 替代什么与提效什么\n\
+         - 替代人工翻查三套表格和手工抄单旧流程，每天省下两小时核对成本\n\
+         ### 怎么深度开发\n\
+         - 下一阶段打通多店铺月度经营复盘与高风险退单预警可复用抓手\n\
+         ### 需求清单\n\
+         - [已实现] 自动汇总每日店铺咨询与订单异常\n\
+         ### 明确边界与禁区\n\
+         - 严禁擅自改动历史结算流水\n\
+         ### 待拍板与隐含缺口\n\
+         - 待老板确认节假日夜间值守策略"
+    );
+
+    mock.set_response(json!({
+        "requirements_md": raw_requirements,
+        "overview_md": "# 概览与目标\n## 1. 客户接待前台\n负责接待客户并整理常见业务诉求。",
+        "boundaries_md": "# 红线与边界\n### [小人锁定] 跨会话硬红线与约定\n- 暂无记录\n### [T3 Memory 只读] 项目已核实边界\n- 暂无记录",
+        "progress_md": "# 当前进度与待办\n- 已完成老板四维项目记忆梳理。",
+        "log_summary": "完成老板四维记忆编译与脱敏核验",
+        "lint_alert": null
+    }))?;
+
+    let compiled = f.s.dispatch("companion:wiki:compile", &f.p);
+    assert_eq!(compiled["ok"], true, "{compiled}");
+
+    let got = f.s.dispatch("companion:wiki:get", &f.p);
+    let docs = got["docs"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(docs[1]["slug"], "requirements");
+    let req_md = docs[1]["bodyMd"].as_str().ok_or(Error::Invalid)?;
+
+    assert!(req_md.starts_with("# 需求规格\n"), "{req_md}");
+    let mut doc_pos = 0usize;
+    for heading in ordered_headings {
+        assert!(
+            req_md[doc_pos..].contains(heading),
+            "compiled requirements missing `{heading}` in order: {req_md}"
+        );
+        let rel = req_md[doc_pos..].find(heading).ok_or(Error::Invalid)?;
+        doc_pos += rel + heading.len();
+    }
+    for expected in [
+        "让老板三秒掌控全店客户接待与账单核对最终结果",
+        "给店长和客服提供自动答疑与对账助手，解决漏回与错账业务痛点",
+        "替代人工翻查三套表格和手工抄单旧流程，每天省下两小时核对成本",
+        "下一阶段打通多店铺月度经营复盘与高风险退单预警可复用抓手",
+    ] {
+        assert!(req_md.contains(expected), "{req_md}");
+    }
+
+    assert!(!req_md.contains(forgotten_term), "{req_md}");
+    assert!(!req_md.contains(&secret), "{req_md}");
+    assert!(!got.to_string().contains(forgotten_term), "{got}");
+    assert!(!got.to_string().contains(&secret), "{got}");
+
+    let dir = PathBuf::from(got["wikiDir"].as_str().ok_or(Error::Invalid)?);
+    let disk_req = fs::read_to_string(dir.join("requirements.md"))?;
+    assert_eq!(disk_req, req_md);
+    assert!(!disk_req.contains(forgotten_term));
+    assert!(!disk_req.contains(&secret));
+
+    let max_req = wiki_compiler::MAX_REQUIREMENTS_BYTES;
+    let filler = "补充多店协同扩展说明。\n".repeat(400);
+    let oversized_req = format!("{raw_requirements}\n{filler}");
+    assert!(oversized_req.len() > max_req);
+    let oversized_json = json!({
+        "requirements_md": oversized_req,
+        "overview_md": "# 概览与目标\n## 1. 客户接待前台\n负责接待客户。",
+        "boundaries_md": "# 红线与边界\n- 暂无记录",
+        "progress_md": "# 当前进度与待办\n- 推进中。",
+        "log_summary": "测试超长四维记忆安全截断",
+        "lint_alert": null
+    })
+    .to_string();
+    let verified = wiki_compiler::verify_and_finalize(
+        &mut db,
+        &scope,
+        wiki_compiler::CompileMode::Compile,
+        &ev,
+        &oversized_json,
+        ev.seq,
+    )?;
+    assert!(verified.requirements_md.len() <= max_req);
+    assert!(verified.requirements_md.starts_with("# 需求规格\n"));
+    assert!(!verified.requirements_md.contains(forgotten_term));
+    assert!(!verified.requirements_md.contains(&secret));
     Ok(())
 }
