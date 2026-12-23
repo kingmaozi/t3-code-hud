@@ -14066,3 +14066,164 @@ test("V73-04: overflow:clip, z-index:30, locked topbar-slot, clipped split-body/
   bubbleAction(h, "open-armory"); await sleep(20);
   eq(armorySlot.hidden, true, "second open-armory hides armory slot in suggest mode");
 });
+
+// ---- V74: 2.5D full-body Muse mascot (02 standing look-around core, zero glasses) ----
+test("V74-01: 4 full-body WebP assets, 4-layer orthogonal m25 stage, zero glasses/fx-spark, and legacy contract parity", async t => {
+  const assetDir = path.join(REPO, "plugins/t3-hub-companion/assets/hybrid");
+  for (const name of [
+    "bodyBlank.webp", "bodyChecking.webp", "bodyHappy.webp", "bodyWarn.webp",
+    "fullComplete.webp", "pawL.webp", "pawR.webp",
+    "fullStand.webp", "fullCheer.webp", "fullNap.webp", "fullBack.webp",
+  ]) {
+    ok(fs.existsSync(path.join(assetDir, name)), `hybrid asset exists: ${name}`);
+  }
+  const hybridSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/muse-hybrid.ts"), "utf8");
+  const stylesSrc = fs.readFileSync(path.join(REPO, "hud-ui/src/companion/styles.ts"), "utf8");
+  eq((hybridSrc.match(/\.innerHTML =/g) || []).length, 1, "muse-hybrid keeps strictly one innerHTML assignment");
+  includes(hybridSrc,
+    "fullStand", "fullCheer", "fullNap", "fullBack",
+    "fullStand.webp", "fullCheer.webp", "fullNap.webp", "fullBack.webp",
+    "HYBRID_ASSETS", "passive: true", "translate3d(", "45000", "3200", "2400",
+    "t3-comp-hybrid is-m25", "t3-comp-m25-stage", "t3-comp-fx-star",
+    "t3-comp-fx-zzz", "t3-comp-fx-heart"
+  );
+  excludes(hybridSrc, "fx-spark", "spark-pop", "t3-comp-fx-think", "t3-comp-td1", "t3-comp-td2", "t3-comp-td3", "preserve-3d");
+  excludes(stylesSrc, "fx-spark", "spark-pop", "t3-comp-fx-think", "t3-comp-td1", "t3-comp-td2", "t3-comp-td3");
+  ok(hybridSrc.split("\n").length <= 500, "muse-hybrid.ts <= 500 lines");
+  ok(stylesSrc.split("\n").length <= 500, "styles.ts <= 500 lines");
+
+  const h = createHarness();
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.mountComposer();
+  for (const fn of h.eventHandlers.visible || []) fn({});
+  await sleep(30);
+  const host = h.document.getElementById("t3-comp-mascot-host"); ok(host);
+  const hybrid = host.querySelector(".t3-comp-hybrid"); ok(hybrid);
+  ok(hybrid.classList.contains("is-m25"), "muse-hybrid root carries is-m25");
+  eq(hybrid.dataset.hybridState, "idle");
+
+  const html = host.innerHTML;
+  includes(html,
+    "t3-comp-m25-stage", "t3-comp-m25-track", "t3-comp-m25-ground", "t3-comp-m25-persp",
+    "t3-comp-m25-actor", "t3-comp-m25-svg",
+    'id="t3m25-stand"', 'id="t3m-al"', 'id="t3m-ar"', 'id="t3m-ll"', 'id="t3m-lr"', 'id="t3m-torso"',
+    "t3-comp-m25-pose-stand", "t3-comp-m25-pose-peek", "t3-comp-m25-pose-cheer",
+    "t3-comp-m25-pose-nap", "t3-comp-m25-pose-back",
+    "t3-comp-fx-star", "t3-comp-s1", "t3-comp-s2",
+    "t3-comp-perch-shadow", "t3-comp-upper-stage", "t3-comp-body-mover",
+    "t3-comp-hybrid-face-svg", "t3-comp-fg-paw", "t3-comp-paw-l", "t3-comp-paw-r",
+    "t3-comp-full-complete", "t3-comp-fx-zzz", "t3-comp-fx-heart",
+    "t3-comp-gaze-pupils", "t3-comp-blink-lid", "t3-comp-mascot-badge"
+  );
+  // Single embedded stand definition and flat SVG (no preserve-3d on svg).
+  eq((html.match(/id="t3m25-stand"/g) || []).length, 1, "single #t3m25-stand def");
+  excludes(html.match(/<svg class="t3-comp-m25-svg"[^>]*>/)?.[0] ?? "", "preserve-3d");
+  // Ground shadow lives outside .t3-comp-m25-persp so 3D tilt never clips feet.
+  ok(html.indexOf("t3-comp-m25-ground") > html.indexOf("t3-comp-m25-track"), "ground inside track");
+  ok(html.indexOf("t3-comp-m25-ground") < html.indexOf("t3-comp-m25-persp"), "ground before persp wrapper");
+
+  const css = cssOf(h);
+  includes(css,
+    ".t3-comp-hybrid.is-m25 .t3-comp-upper-stage,.t3-comp-hybrid.is-m25 .t3-comp-fg-paw,.t3-comp-hybrid.is-m25 .t3-comp-full-complete,.t3-comp-hybrid.is-m25 .t3-comp-perch-shadow{opacity:0;visibility:hidden}",
+    ".t3-comp-m25-stage{position:absolute;left:-12px;bottom:6px;width:104px;height:104px;pointer-events:none;z-index:5;overflow:visible}",
+    "perspective:380px",
+    ".t3-comp-m25-al{transform-origin:27px 45px}",
+    ".t3-comp-m25-ar{transform-origin:73px 45px}",
+    ".t3-comp-m25-ll{transform-origin:38px 79px}",
+    ".t3-comp-m25-lr{transform-origin:62px 79px}",
+    ".t3-comp-skin-muse-3d{width:40px;height:37px}",
+    ".t3-comp-skin-muse-3d .t3-comp-mascot-btn{width:40px;height:37px;overflow:visible}",
+    "transform:scale(.5);transform-origin:50% 100%",
+    '.t3-comp-hybrid[data-hybrid-state="waiting"] .t3-comp-body-mover{transform:translateY(3px) rotate(-8deg)}'
+  );
+  // Each of the 4 new 256x256 WebP assets is inlined as a base64 data URL in compiled ui.js.
+  for (const name of ["fullStand.webp", "fullCheer.webp", "fullNap.webp", "fullBack.webp"]) {
+    const b64Prefix = fs.readFileSync(path.join(assetDir, name)).toString("base64").slice(0, 48);
+    includes(uiSource, `data:image/webp;base64,${b64Prefix}`);
+  }
+});
+
+test("V74-02: m25 state animations, fan-aim, peekaboo butt-wiggle+cheer, and motion-off/reduced-motion guards", async t => {
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: 31, state: "idle", changed: 0, blocked: 0 },
+        tabSuggestion: {
+          sequence: 31, text: "默认",
+          directions: [
+            { tag: "推进", tone: "green", label: "继续", prompt: "P0" },
+            { tag: "优化", tone: "amber", label: "打磨", prompt: "P1" },
+            { tag: "探讨", tone: "blue", label: "确认", prompt: "P2" },
+          ],
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 1920; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  const m = h.mountComposer();
+  m.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+
+  const css = cssOf(h);
+  includes(css,
+    "@keyframes t3-comp-h-m25-idle{", "rotateY(-15deg)", "rotateY(15deg)", "t3-comp-h-m25-idle 4.2s ease-in-out infinite alternate",
+    "@keyframes t3-comp-h-m25-typing{", "rotateY(-13deg) rotateX(5deg)",
+    "@keyframes t3-comp-h-m25-patrol{", "translate3d(-112px,0,0)", "t3-comp-h-m25-patrol 5.2s ease-in-out infinite alternate",
+    "@keyframes t3-comp-h-m25-turn{", "@keyframes t3-comp-h-m25-bob{",
+    "@keyframes t3-comp-h-m25-leg-a{", "@keyframes t3-comp-h-m25-leg-b{",
+    "@keyframes t3-comp-h-m25-run-al{", "@keyframes t3-comp-h-m25-run-ar{",
+    "@keyframes t3-comp-h-m25-cheer{", "translate3d(0,-22px,0)", "@keyframes t3-comp-h-star-rise{",
+    '.t3-comp-hybrid.is-m25[data-hybrid-state="complete"] .t3-comp-m25-pose-cheer',
+    '.t3-comp-hybrid[data-hybrid-state="complete"] .t3-comp-fx-star{opacity:1}',
+    "@keyframes t3-comp-h-m25-hop{", "translate3d(0,-18px,0)",
+    '.t3-comp-lively .t3-comp-hybrid.is-m25[data-hybrid-state="warn"] .t3-comp-m25-actor{animation:t3-comp-h-m25-hop 1.05s',
+    '.t3-comp-lively .t3-comp-hybrid.is-m25[data-hybrid-state="waiting"] .t3-comp-m25-actor{animation:t3-comp-h-m25-hop 1.6s',
+    "@keyframes t3-comp-h-m25-nap{", "scale3d(.985,1.045,1)",
+    '.t3-comp-hybrid.is-m25[data-hybrid-state="sleep"] .t3-comp-m25-pose-nap',
+    "@keyframes t3-comp-h-m25-poke{",
+    "@keyframes t3-comp-h-m25-peek{", "rotateY(180deg)", "rotateZ(-10deg)", "rotateZ(10deg)", "rotateY(720deg)",
+    "@keyframes t3-comp-h-m25-pk-stand{", "@keyframes t3-comp-h-m25-pk-back{", "@keyframes t3-comp-h-m25-pk-cheer{",
+    "t3-comp-h-heart-rise 1s ease-out 1.8s both",
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim] .t3-comp-m25-track{animation-play-state:paused}',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="0"] .t3-comp-m25-actor',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="0"] .t3-comp-m25-ar{transform:rotate(-42deg)}',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="1"] .t3-comp-m25-actor',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="1"] .t3-comp-m25-ar{transform:rotate(-26deg)}',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="2"] .t3-comp-m25-actor',
+    '#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim="2"] .t3-comp-m25-ar{transform:rotate(-10deg)}',
+    ".t3-comp-motion-off .t3-comp-m25-stage",
+    ".t3-comp-motion-off .t3-comp-fx-star",
+    ".t3-comp-motion-off.t3-comp-skin-muse-3d[data-fan-aim] .t3-comp-m25-actor",
+    ".t3-comp-motion-off.t3-comp-skin-muse-3d[data-fan-aim] .t3-comp-m25-ar",
+    ".t3-comp-motion-off.t3-comp-skin-muse-3d[data-fan-aim] .t3-comp-m25-track"
+  );
+  const reducedHybrid = css.match(/@media \(prefers-reduced-motion: reduce\)\{\.t3-comp-m25-stage[\s\S]*?\}\}/)?.[0] ?? "";
+  includes(reducedHybrid, ".t3-comp-m25-actor", ".t3-comp-fx-star", "animation:none!important;transition:none!important");
+  const reducedMain = css.match(/@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\}\}/)?.[0] ?? "";
+  includes(reducedMain, "#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim] .t3-comp-m25-actor", ".t3-comp-fx-star");
+
+  // Runtime state mapping + badge check + fan aim hover + 3-click peekaboo egg.
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const hybrid = host.querySelector(".t3-comp-hybrid");
+  const fanHost = host.querySelector(".t3-comp-fan-host");
+  const items = fanHost.querySelectorAll(".t3-comp-fan-item");
+  for (const idx of [0, 1, 2]) {
+    fanHost.dispatch("pointerover", { target: items[idx] });
+    eq(host.getAttribute("data-fan-aim"), String(idx), `m25 fan-aim=${idx}`);
+  }
+  fanHost.dispatch("pointerleave", { target: fanHost });
+  eq(host.getAttribute("data-fan-aim"), null, "m25 fan-aim cleared on leave");
+
+  const btn = host.querySelector(".t3-comp-mascot-btn");
+  btn.dispatch("click", { target: btn }); await sleep(10);
+  eq(hybrid.dataset.hybridState, "poke");
+  btn.dispatch("click", { target: btn }); btn.dispatch("click", { target: btn }); await sleep(10);
+  eq(hybrid.dataset.hybridState, "peekaboo");
+  await change(h, "Skin", "claude-pixel"); await sleep(30);
+  eq(hybrid.dataset.hybridState, "idle", "switching away clears peekaboo cleanly");
+});
