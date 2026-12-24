@@ -194,8 +194,13 @@ pub fn open_readonly_offline(db_path: &Path) -> T3Result<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn =
         Connection::open_with_flags_and_vfs(&uri, flags, STRICT_RO_VFS_NAME).map_err(sqlite_err)?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 500;")
-        .map_err(sqlite_err)?;
+    conn.execute_batch(
+        "PRAGMA query_only = ON;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -64000;
+         PRAGMA busy_timeout = 500;",
+    )
+    .map_err(sqlite_err)?;
     let _schema_version: i64 = conn
         .query_row("PRAGMA schema_version;", [], |r| r.get(0))
         .map_err(sqlite_err)?;

@@ -633,3 +633,42 @@ fn readonly_offline_stays_consistent_across_concurrent_writer_commit_and_close()
     assert!(ro.search("sym_v1", None, None, 5)?.is_empty());
     Ok(())
 }
+
+#[test]
+fn readonly_offline_project_skeleton_succeeds_when_group_by_spills_temp_btree() -> T3Result<()> {
+    let ws = TempWorkspace::new("ro-temp-btree")?;
+    // Generate enough distinct `cg_symbols` + `cg_edges` rows (with realistic long
+    // signatures) that SQLite's `USE TEMP B-TREE FOR GROUP BY / ORDER BY` exceeds the
+    // default 2 MiB page cache and would spill a temp file via `t3_strict_ro` unless
+    // `open_readonly_offline` configures `PRAGMA temp_store = MEMORY`.
+    let pad = "_".repeat(180);
+    for file_idx in 0..16 {
+        let mut src = String::new();
+        for i in 0..150 {
+            src.push_str(&format!(
+                "pub fn f_{file_idx}_{i}(arg_{pad}: i32) -> i32 {{ f_{file_idx}_0(arg_{pad}) + {i} }}\n"
+            ));
+        }
+        ws.write(&format!("src/m_{file_idx}.rs"), &src)?;
+    }
+    let identity = VerifiedProjectIdentity::bind(&ws.root)?;
+    {
+        let (_rw, _) = CodeGraph::open_or_sync(&ws.hub, &identity)?;
+    }
+
+    let ro = CodeGraph::open_readonly_offline(&ws.hub, &identity)?
+        .ok_or_else(|| t3_core::T3Error::Other("expected readonly graph".to_owned()))?;
+    let temp_store: i64 = ro
+        .conn
+        .query_row("PRAGMA temp_store;", [], |r| r.get(0))
+        .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    assert_eq!(
+        temp_store, 2,
+        "readonly_offline must keep PRAGMA temp_store = MEMORY (2) so large GROUP BY/ORDER BY never spills to t3_strict_ro"
+    );
+    let skel = ro.project_skeleton(8, 6)?;
+    assert_eq!(skel.total_files, 16);
+    assert!(skel.total_symbols >= 2400);
+    assert!(!skel.hub_symbols.is_empty());
+    Ok(())
+}
