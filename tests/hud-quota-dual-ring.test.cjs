@@ -1397,8 +1397,9 @@ test("pace ratio preserves Muse reported windowDurationMins (180m not hardcoded 
 
   const w2 = h.computeWindow({ id: "session", kind: "session", label: "Session", windowDurationMins: 180, usedPercent: 65, resetsAt }, "muse", "muse");
   assert.equal(w2.remainingPct, 35);
-  assert.equal(w2.tone, "plenty");
-  assert.match(h.card({ instanceId: "muse", driver: "muse", name: "Muse", weekly: null, fiveHour: w2 }), /t3-qcard-fill plenty/);
+  assert.equal(w2.tone, "ok", "short session window caps at ok (regular green), never plenty emerald");
+  assert.match(h.card({ instanceId: "muse", driver: "muse", name: "Muse", weekly: null, fiveHour: w2 }), /t3-qcard-fill ok/);
+  assert.doesNotMatch(h.card({ instanceId: "muse", driver: "muse", name: "Muse", weekly: null, fiveHour: w2 }), /t3-qcard-fill plenty/);
 
   // Numeric epoch seconds (<1e12) and epoch ms (>=1e12) with 5h default 300m: 60m left -> 20% time
   for (const numReset of [Math.floor((now + 3_600_000) / 1000), now + 3_600_000]) {
@@ -1425,11 +1426,39 @@ test("pace ratio fallback for relative resetsAt, pace tick rendering, imminent-r
     assert.doesNotMatch(h.card(p), /t3-qcard-pace-tick/, "relative resetsAt renders no pace tick");
   }
 
-  // Imminent reset (rawTimePct <= 0.5%) with remaining > 0 -> plenty emerald, but 0% remaining must stay err red
+  // Imminent reset (rawTimePct <= 0.5%) with remaining > 0 -> plenty emerald ONLY for weekly/monthly, ok green for 5h/short windows; 0% stays err red
   const soonIso = new Date(Date.now() + 30_000).toISOString();
   const soon = h.computeOne({ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 92, resetsAt: soonIso });
-  assert.equal(soon.fiveHour.tone, "plenty");
+  assert.equal(soon.fiveHour.tone, "ok", "5-hour window never uses plenty emerald even when reset is imminent");
   assert.equal(soon.fiveHour.remainingTimePct, 0);
+  assert.match(circleTagWithClass(h.markup(soon), "quota-five-arc"), /stroke="#16a34a"/);
+  assert.doesNotMatch(h.markup(soon), /#00c896/);
+
+  const soonWeekly = h.computeOne({ id: "wk", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 92, resetsAt: soonIso });
+  assert.equal(soonWeekly.weekly.tone, "plenty", "weekly window still gets plenty emerald when reset is imminent");
+  assert.match(circleTagWithClass(h.markup(soonWeekly), "quota-week-arc"), /stroke="#00c896"/);
+
+  const highFive = h.computeOne({ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 10, resetsAt: new Date(Date.now() + 30 * 60_000).toISOString() });
+  assert.equal(highFive.fiveHour.tone, "ok", "5-hour window with high pace ratio (90% rem / 10% time) caps at regular green ok");
+  assert.match(circleTagWithClass(h.markup(highFive), "quota-five-arc"), /stroke="#16a34a"/);
+  assert.doesNotMatch(h.card(highFive), /plenty/);
+
+  const highDaily = h.computeWindow({ id: "daily", kind: "daily", label: "Daily", windowDurationMins: 1440, usedPercent: 10, resetsAt: new Date(Date.now() + 2 * 3600_000).toISOString() }, "devin", "devin");
+  assert.equal(highDaily.tone, "ok", "daily window also caps at regular green ok (only weekly/monthly get plenty)");
+
+  const chineseCycle5h = h.computeOne({
+    id: "5h",
+    kind: "fiveHour",
+    label: "5小时周期",
+    windowDurationMins: 300,
+    usedPercent: 10,
+    resetsAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+  });
+  assert.equal(chineseCycle5h.weekly, null, "5小时周期 must not be misclassified as weekly");
+  assert.ok(chineseCycle5h.fiveHour, "5小时周期 stays in fiveHour slot");
+  assert.equal(chineseCycle5h.fiveHour.tone, "ok", "5小时周期 caps at regular green ok, never plenty");
+  assert.match(circleTagWithClass(h.markup(chineseCycle5h), "quota-five-arc"), /stroke="#16a34a"/);
+  assert.doesNotMatch(h.markup(chineseCycle5h), /#00c896/);
 
   const zero = h.computeOne({ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 100, resetsAt: new Date(Date.now() + 60_000).toISOString() });
   assert.equal(zero.fiveHour.remainingPct, 0);

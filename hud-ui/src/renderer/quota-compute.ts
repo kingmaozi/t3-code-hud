@@ -807,6 +807,23 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
     mergedProviders.find((p) => p.driver?.toLowerCase() === activeProviderRaw && p.usageLimits?.windows?.length) ||
     null;
 
+  const isWeeklyQuotaWindow = (
+    w: { id?: string | null; kind?: string | null; label?: string | null; windowDurationMins?: number | null } | null | undefined,
+  ): boolean => {
+    if (!w || isMonthlyWindow(w)) return false;
+    const kind = String(w.kind || "").trim().toLowerCase();
+    if (kind === "weekly") return true;
+    if (kind === "fivehour" || kind === "five_hour" || kind === "5h" || kind === "daily" || kind === "session") {
+      return false;
+    }
+    if (typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0) {
+      return w.windowDurationMins >= 7 * 1440;
+    }
+    return /(?:^|[\s_-])(?:weekly|week)(?:$|[\s_-])|每周|周额度|周限额|(?:^|[\s·(（])周(?!期)/i.test(
+      `${w.id || ""} ${w.label || ""}`,
+    );
+  };
+
   const toWinItem = (w: RendererQuotaWindow | null | undefined, prefix = "", burnScope = ""): QuotaWindowItem | null => {
     if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100) return null;
     const rem = Math.round(100 - w.usedPercent);
@@ -822,13 +839,14 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
       const rawTimePct = Math.max(0, Math.min(100, ((resetsAtMs - nowMs) / (durationMins * 60_000)) * 100));
       remainingTimePct = Math.round(rawTimePct);
       paceRatio = rawTimePct > 0 ? Math.round((rem / rawTimePct) * 100) / 100 : 0;
+      const allowPlenty = isMonthlyWindow(w) || isWeeklyQuotaWindow(w);
       if (rem <= 0) {
         tone = "err";
       } else if (rawTimePct <= 0.5) {
-        tone = "plenty";
+        tone = allowPlenty ? "plenty" : "ok";
       } else {
         const ratio = rem / rawTimePct;
-        tone = ratio >= 1.5 ? "plenty" : ratio >= 0.85 ? "ok" : ratio >= 0.5 ? "mid" : "err";
+        tone = ratio >= 1.5 ? (allowPlenty ? "plenty" : "ok") : ratio >= 0.85 ? "ok" : ratio >= 0.5 ? "mid" : "err";
       }
     }
     const reset = formatResetShort(w.resetsAt);
@@ -859,8 +877,7 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
     .map((w) => toWinItem(w, "", activeScopeKey))
     .filter((w): w is QuotaWindowItem => Boolean(w));
 
-  const isWeeklyWindow = (w: QuotaWindowItem): boolean =>
-    !isMonthlyWindow(w) && (w.kind === "weekly" || /weekly|周/i.test(String(w.label || "")));
+  const isWeeklyWindow = (w: QuotaWindowItem): boolean => isWeeklyQuotaWindow(w);
   const isAgyClaudeWindow = (w: QuotaWindowItem): boolean =>
     /claude|gpt|3p/i.test(String(w.label || "")) || /claude|gpt|3p/i.test(String(w.id || ""));
   const isAgyGeminiWindow = (w: QuotaWindowItem): boolean => /gemini/i.test(String(w.label || "")) || /gemini/i.test(String(w.id || ""));

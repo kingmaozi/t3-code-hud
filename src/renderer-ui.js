@@ -7681,6 +7681,20 @@
       };
     }
     const activeProv = mergedProviders.find((p) => p.instanceId?.toLowerCase() === activeProviderRaw && p.usageLimits?.windows?.length) || mergedProviders.find((p) => p.driver?.toLowerCase() === activeProviderRaw && p.usageLimits?.windows?.length) || null;
+    const isWeeklyQuotaWindow = (w) => {
+      if (!w || isMonthlyWindow(w)) return false;
+      const kind = String(w.kind || "").trim().toLowerCase();
+      if (kind === "weekly") return true;
+      if (kind === "fivehour" || kind === "five_hour" || kind === "5h" || kind === "daily" || kind === "session") {
+        return false;
+      }
+      if (typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0) {
+        return w.windowDurationMins >= 7 * 1440;
+      }
+      return /(?:^|[\s_-])(?:weekly|week)(?:$|[\s_-])|每周|周额度|周限额|(?:^|[\s·(（])周(?!期)/i.test(
+        `${w.id || ""} ${w.label || ""}`
+      );
+    };
     const toWinItem = (w, prefix = "", burnScope = "") => {
       if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100) return null;
       const rem = Math.round(100 - w.usedPercent);
@@ -7695,13 +7709,14 @@
         const rawTimePct = Math.max(0, Math.min(100, (resetsAtMs - nowMs) / (durationMins * 6e4) * 100));
         remainingTimePct = Math.round(rawTimePct);
         paceRatio = rawTimePct > 0 ? Math.round(rem / rawTimePct * 100) / 100 : 0;
+        const allowPlenty = isMonthlyWindow(w) || isWeeklyQuotaWindow(w);
         if (rem <= 0) {
           tone = "err";
         } else if (rawTimePct <= 0.5) {
-          tone = "plenty";
+          tone = allowPlenty ? "plenty" : "ok";
         } else {
           const ratio = rem / rawTimePct;
-          tone = ratio >= 1.5 ? "plenty" : ratio >= 0.85 ? "ok" : ratio >= 0.5 ? "mid" : "err";
+          tone = ratio >= 1.5 ? allowPlenty ? "plenty" : "ok" : ratio >= 0.85 ? "ok" : ratio >= 0.5 ? "mid" : "err";
         }
       }
       const reset = formatResetShort(w.resetsAt);
@@ -7725,7 +7740,7 @@
     const quotaEnvironment = environmentId || localEnvironmentId;
     const activeScopeKey = activeProv ? `${quotaEnvironment}:${String(activeProv.instanceId || activeProv.driver || "active").toLowerCase()}` : "";
     const currentWindows = (activeProv?.usageLimits?.windows || []).map((w) => toWinItem(w, "", activeScopeKey)).filter((w) => Boolean(w));
-    const isWeeklyWindow = (w) => !isMonthlyWindow(w) && (w.kind === "weekly" || /weekly|周/i.test(String(w.label || "")));
+    const isWeeklyWindow = (w) => isWeeklyQuotaWindow(w);
     const isAgyClaudeWindow = (w) => /claude|gpt|3p/i.test(String(w.label || "")) || /claude|gpt|3p/i.test(String(w.id || ""));
     const isAgyGeminiWindow = (w) => /gemini/i.test(String(w.label || "")) || /gemini/i.test(String(w.id || ""));
     const isThirdPartyModel = /opus|sonnet|haiku|claude|gpt|o1\b|o3\b|o4\b/i.test(activeModelRaw);
