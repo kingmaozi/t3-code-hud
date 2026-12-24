@@ -406,7 +406,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       const obstacleLeft = findRightObstacleLeft(doc, view, mascotRight, vw);
       const clearRightEdge = obstacleLeft < vw ? Math.floor(obstacleLeft - 12) : Math.floor(vw - 12);
       rightAvail = Math.max(0, Math.floor(clearRightEdge - mascotRight - 12));
-      host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(120, Math.min(276, Math.floor(clearRightEdge - mascotRight) - 44))}px`);
+      host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(120, Math.min(276, Math.floor(clearRightEdge - mascotRight) - 44))}px`); host.style.setProperty?.("--t3-comp-above-fan-w", `${Math.max(160, Math.min(300, Math.floor(mascotRight - 16)))}px`);
       const panelRightAvail = Math.max(0, Math.floor(vw - mascotRight - 24));
       if (panelRightAvail >= 400) {
         const rightW = Math.min(920, panelRightAvail), suggestW = Math.min(580, rightW), desiredLeft = Math.round(mascotRight + 12), maxLeft = clearRightEdge - suggestW >= desiredLeft ? clearRightEdge - suggestW : vw - suggestW - 12;

@@ -410,7 +410,7 @@ export function needsRemoteTabFollowup(
   client: CompanionClient, ghost: GhostSuggestController | null, isTaskRunning: () => boolean, isAutopilotEffective: () => boolean,
 ): string {
   const built = client.scopeNow(), ts = client.state.threadState, sync = ts?.sync;
-  if (!built.ok || !built.remote || !ts || ts.muted || ts.askFinal || ts.riskAlert || ts.tabSuggestion || !sync || sync.sequence <= 0 || sync.state === "running" || sync.state === "waiting_user") return "";
+  if (!built.ok || !built.remote || !ts || ts.muted || ts.askFinal || ts.riskAlert || !sync || sync.sequence <= 0 || sync.state === "running" || sync.state === "waiting_user" || (ts.tabSuggestion && ts.tabSuggestion.sequence === sync.sequence)) return "";
   const sig = scopeSignatureOf(built.scope);
   return client.isProtocolV3() && !isTaskRunning() && !isAutopilotEffective() && !ghost?.currentCandidate() && !ghost?.wasDismissed(sync.sequence, sig) ? `${sig}:${sync.sequence}` : "";
 }

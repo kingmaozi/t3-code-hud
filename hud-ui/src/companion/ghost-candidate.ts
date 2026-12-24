@@ -141,6 +141,14 @@ export const FAN_STYLE_MODE_CSS: string = [
   `@media (prefers-color-scheme:dark){.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item{box-shadow:0 2px 6px rgba(0,0,0,.28),0 8px 18px -10px rgba(0,0,0,.45)}.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item{border-bottom:1px solid rgba(255,255,255,.2)}.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{background:rgba(37,37,46,.74);box-shadow:0 2px 6px rgba(0,0,0,.28),0 8px 18px -10px rgba(0,0,0,.45)}}`,
   `.t3-comp-motion-off .t3-comp-fan-item::before,.t3-comp-motion-off .t3-comp-fan-dot,.t3-comp-motion-off .t3-comp-fan-host[data-fan-style] .t3-comp-fan-item{transition:none!important;animation:none!important}`,
   `@media (prefers-reduced-motion:reduce){.t3-comp-fan-item::before,.t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style] .t3-comp-fan-item{transition:none!important;animation:none!important}}`,
+  `.t3-comp-fan-host[data-fan-placement="above"]{left:auto;right:0;bottom:calc(100% + 6px);align-items:flex-end;justify-content:flex-end}`,
+  `.t3-comp-skin-muse-3d .t3-comp-fan-host[data-fan-placement="above"]{bottom:calc(100% + 8px)}`,
+  `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-rays{display:none}`,
+  `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack{align-items:flex-end;gap:5px;padding-top:16px}`,
+  `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-dismiss{left:auto;right:0}`,
+  `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-item,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-item,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-item{max-width:min(280px,var(--t3-comp-above-fan-w,260px));padding:5px 10px;transform-origin:right center;--step-x:0px;transform:translateX(0px) rotate(0deg)}`,
+  `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-item[data-fan-idx],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-item[data-fan-idx],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-item[data-fan-idx]{--step-x:0px;transform:translateX(0px) rotate(0deg)}`,
+  `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{transform:translateX(-4px) rotate(0deg)}`,
 ].join("\n");
 export interface TabDirection { readonly tag: string; readonly tone: TabDirectionTone; readonly label: string; readonly prompt: string; }
 export interface FanDirectionsBatch { readonly key: string; readonly items: readonly TabDirection[]; }
@@ -344,10 +352,13 @@ export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSug
       else if (sawNonEmptyAfterFill) { filledKey = null; sawNonEmptyAfterFill = false; }
     }
     const vw = deps.getViewportWidth ? deps.getViewportWidth() : 0, rightAvail = deps.getRightAvail();
-    if (!derived || deps.isBubbleVisible() || mascotHost.hidden === true || (vw > 0 && rightAvail < 164) || !ts || ts.muted === true || deps.isTaskRunning() || ts.sync?.state === "running" || deps.isAutopilotEffective() || !composerEmpty || dismissedKeys.has(derived.key) || filledKey === derived.key) {
+    const rawTop = String(mascotHost.style?.top ?? "").trim(), parsedTop = rawTop ? Number.parseFloat(rawTop) : Number.NaN;
+    const placement: "right" | "above" | null = vw === 0 || rightAvail >= 164 ? "right" : vw >= 520 && (!Number.isFinite(parsedTop) || parsedTop >= 112) ? "above" : null;
+    if (!derived || deps.isBubbleVisible() || mascotHost.hidden === true || placement === null || !ts || ts.muted === true || deps.isTaskRunning() || ts.sync?.state === "running" || deps.isAutopilotEffective() || !composerEmpty || dismissedKeys.has(derived.key) || filledKey === derived.key) {
       if (!derived) { currentKey = null; items = []; }
       hide(); return;
     }
+    setDataAttr(host, "data-fan-placement", "fanPlacement", placement);
     currentKey = derived.key; items = derived.items;
     const sig = `${derived.key}|${JSON.stringify(derived.items)}`;
     if (sig !== lastRenderSig) { render(derived.items); lastRenderSig = sig; }
