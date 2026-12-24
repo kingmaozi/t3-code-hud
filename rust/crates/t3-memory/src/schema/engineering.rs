@@ -111,18 +111,32 @@ fn link(c: &Connection, r: &MemoryRecord, target: &str, kind: EdgeType) -> T3Res
 /// Hydrate winners only, under the same WAL snapshot as ranking. Scope changes
 /// cannot expose private dependency identifiers through the shared record.
 pub(crate) fn hydrate(c: &Connection, rows: &mut [MemoryRecord]) -> T3Result<()> {
-    let mut stmt = c
-        .prepare_cached(
-            "SELECT json_object('subsystem',subsystem,'recordType',record_type,
+    let has_v4 = c
+        .column_exists(None, "records", "source_origin")
+        .map_err(sqlite_err)?;
+    let sql = if has_v4 {
+        "SELECT json_object('subsystem',subsystem,'recordType',record_type,
+        'lifecycleState',lifecycle_state,'evidenceState',evidence_state,'vaultTier',vault_tier,
+        'anchors',json(anchors_json),'payload',json(payload_json),
+        'sourceOrigin',source_origin,'defectState',defect_state,'severity',severity,
+        'releaseBlocker',CASE WHEN release_blocker=1 THEN json('true') ELSE json('false') END,
+        'evidenceRef',evidence_ref,
+        'edges',json((SELECT json_group_array(json_object('dstId',e.dst_id,'relType',e.rel_type))
+          FROM edges e JOIN records dest ON dest.id=e.dst_id
+          WHERE e.src_id=r.id AND e.valid_until IS NULL AND dest.scope_key=r.scope_key
+          AND dest.vault_tier='verified' AND dest.lifecycle_state='active')))
+        FROM records r WHERE id=?1"
+    } else {
+        "SELECT json_object('subsystem',subsystem,'recordType',record_type,
         'lifecycleState',lifecycle_state,'evidenceState',evidence_state,'vaultTier',vault_tier,
         'anchors',json(anchors_json),'payload',json(payload_json),
         'edges',json((SELECT json_group_array(json_object('dstId',e.dst_id,'relType',e.rel_type))
           FROM edges e JOIN records dest ON dest.id=e.dst_id
           WHERE e.src_id=r.id AND e.valid_until IS NULL AND dest.scope_key=r.scope_key
           AND dest.vault_tier='verified' AND dest.lifecycle_state='active')))
-        FROM records r WHERE id=?1",
-        )
-        .map_err(sqlite_err)?;
+        FROM records r WHERE id=?1"
+    };
+    let mut stmt = c.prepare_cached(sql).map_err(sqlite_err)?;
     for row in rows {
         let data = stmt
             .query_row([&row.id], |r| r.get::<_, String>(0))

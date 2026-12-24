@@ -600,6 +600,12 @@ test("04. t3-hub mcp --memory-only & scripts/t3-mcp-router expose 10 tools and f
     "memory_export_spec",
     "memory_candidate_review",
     "memory_transcript_search",
+    "context_search",
+    "codegraph_search",
+    "codegraph_callers",
+    "codegraph_callees",
+    "codegraph_impact",
+    "codegraph_status",
     "plan_update",
   ];
 

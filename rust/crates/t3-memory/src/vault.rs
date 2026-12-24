@@ -4,6 +4,7 @@
 
 mod binding;
 mod consolidate;
+mod dream;
 mod helpers;
 mod mutate;
 #[path = "vault_ops.rs"]
@@ -30,6 +31,7 @@ mod tests_runtime;
 mod tests_security;
 
 pub use crate::schema::BackupReceipt;
+pub use dream::{DEFAULT_DREAM_COOLDOWN_SECS, DreamPassResult, DreamRunOptions};
 pub use ops::{
     PinToAgentsMdRequest, PinToAgentsMdResponse, ProjectMemoryDirResponse, PromoteRequest,
     PromoteResponse, WorktreeInfoResponse,

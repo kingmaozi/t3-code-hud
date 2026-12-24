@@ -3,7 +3,9 @@
 use serde_json::{Value, json};
 use t3_core::{T3Error, T3Result};
 use t3_protocol::mcp::{
-    CallToolResult, TOOL_MEMORY_CANDIDATE_REVIEW, TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC,
+    CallToolResult, TOOL_CODEGRAPH_CALLEES, TOOL_CODEGRAPH_CALLERS, TOOL_CODEGRAPH_IMPACT,
+    TOOL_CODEGRAPH_SEARCH, TOOL_CODEGRAPH_STATUS, TOOL_CONTEXT_SEARCH,
+    TOOL_MEMORY_CANDIDATE_REVIEW, TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC,
     TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK, TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS,
     TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
     ToolContent, ToolDefinition,
@@ -36,6 +38,12 @@ pub fn is_allowed_in_memory_only(name: &str) -> bool {
             | TOOL_MEMORY_EXPORT_SPEC
             | TOOL_MEMORY_CANDIDATE_REVIEW
             | TOOL_MEMORY_TRANSCRIPT_SEARCH
+            | TOOL_CONTEXT_SEARCH
+            | TOOL_CODEGRAPH_SEARCH
+            | TOOL_CODEGRAPH_CALLERS
+            | TOOL_CODEGRAPH_CALLEES
+            | TOOL_CODEGRAPH_IMPACT
+            | TOOL_CODEGRAPH_STATUS
             | TOOL_PLAN_UPDATE
     )
 }
@@ -194,6 +202,94 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             name:TOOL_MEMORY_TRANSCRIPT_SEARCH.into(),description:"Search locally authorized project transcript excerpts. Disabled by default.".into(),
             input_schema:json!({"type":"object","additionalProperties":false,"required":["projectRoot","query"],"properties":{
                 "projectRoot":{"type":"string"},"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20}}}),
+        },
+        ToolDefinition {
+            name: TOOL_CONTEXT_SEARCH.to_owned(),
+            description: "Fused fast search across project Memory Vault (protected constraints/pitfalls/architecture) and local CodeGraph symbols + direct callers in ONE call. Call first before grepping files (projectRoot from memory_status).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "projectRoot": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "default": 8 },
+                    "includeMemory": { "type": "boolean", "default": true },
+                    "includeCode": { "type": "boolean", "default": true },
+                    "includeCallers": { "type": "boolean", "default": true },
+                    "kind": { "type": "string" },
+                    "pathPrefix": { "type": "string" },
+                    "scopeFilter": { "type": "string", "enum": ["auto", "shared", "worktree", "all"] }
+                },
+                "required": ["query", "projectRoot"]
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_CODEGRAPH_SEARCH.to_owned(),
+            description: "Search symbols (functions, methods, structs, classes, traits, tables) in the bound project's local Rust+Tree-sitter CodeGraph (incremental auto-sync, 0 LLM tokens).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "projectRoot": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "pathPrefix": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 12 }
+                },
+                "required": ["query", "projectRoot"]
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_CODEGRAPH_CALLERS.to_owned(),
+            description: "Find incoming callers and references to a symbol in the bound project's local CodeGraph.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "projectRoot": { "type": "string" },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+                },
+                "required": ["symbol", "projectRoot"]
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_CODEGRAPH_CALLEES.to_owned(),
+            description: "Find outgoing callees, imports, RPC endpoints, routes, and SQL tables referenced by a symbol in local CodeGraph.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "projectRoot": { "type": "string" },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+                },
+                "required": ["symbol", "projectRoot"]
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_CODEGRAPH_IMPACT.to_owned(),
+            description: "Compute multi-hop reverse blast-radius impact analysis (affected callers, files, and modules) for changing a symbol.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "symbol": { "type": "string" },
+                    "projectRoot": { "type": "string" },
+                    "depth": { "type": "integer", "minimum": 1, "maximum": 4, "default": 3 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 25 }
+                },
+                "required": ["symbol", "projectRoot"]
+            }),
+        },
+        ToolDefinition {
+            name: TOOL_CODEGRAPH_STATUS.to_owned(),
+            description: "Report local CodeGraph index status, module skeleton, dependency cycles, and bloat summary for the bound project.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "projectRoot": { "type": "string" },
+                    "refresh": { "type": "boolean", "default": false }
+                },
+                "required": ["projectRoot"]
+            }),
         },
         ToolDefinition {
             name: TOOL_PLAN_UPDATE.to_owned(),

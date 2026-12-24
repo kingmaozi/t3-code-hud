@@ -109,6 +109,70 @@ pub trait SkillBackend {
     ) -> T3Result<Value>;
 }
 
+/// Strictly read-only, zero-write CodeGraph projection for `<5ms` silent recall hooks.
+pub trait CodeGraphHookBackend {
+    /// Returns a concise project skeleton block (top modules, key hubs, cycle warning)
+    /// strictly read-only from an already-built CodeGraph database (`None` if absent).
+    fn readonly_skeleton_summary(&self, identity: &VerifiedProjectIdentity) -> Option<String>;
+
+    /// Looks up high-signal code symbols mentioned in a user prompt strictly read-only
+    /// (`None` if DB absent or no symbol matches).
+    fn readonly_prompt_hits(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        prompt: &str,
+        max_hits: usize,
+    ) -> Option<String>;
+}
+
+/// Project-scoped CodeGraph operations exposed to `context_search` and `codegraph_*` MCP tools.
+pub trait CodeGraphBackend {
+    /// Returns CodeGraph index status, module skeleton, and structural health counts.
+    fn status(&self, identity: &VerifiedProjectIdentity, refresh: bool) -> T3Result<Value>;
+
+    /// Searches symbols in the bound project (running incremental Lazy Sync first).
+    fn search(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        query: &str,
+        kind: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> T3Result<Value>;
+
+    /// Finds incoming callers/references for a symbol (by ID, qualified name, or name).
+    fn callers(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        limit: usize,
+    ) -> T3Result<Value>;
+
+    /// Finds outgoing callees/imports/RPC/SQL targets from a symbol.
+    fn callees(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        limit: usize,
+    ) -> T3Result<Value>;
+
+    /// Computes multi-hop blast-radius impact analysis for a symbol.
+    fn impact(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        limit: usize,
+    ) -> T3Result<Value>;
+
+    /// Returns a compact read-only skeleton string for `initialize` `micro_index` (zero writes).
+    fn readonly_skeleton_summary(&self, _identity: &VerifiedProjectIdentity) -> Option<String> {
+        None
+    }
+}
+
 /// Validate a portable skill-relative file name before any directory traversal.
 pub fn validate_skill_path(path: &str) -> T3Result<()> {
     if path.is_empty()

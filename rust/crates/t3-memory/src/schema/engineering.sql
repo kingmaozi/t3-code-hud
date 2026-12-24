@@ -38,7 +38,12 @@ CREATE TABLE IF NOT EXISTS records (
     current_rev_id   TEXT NOT NULL,
     version          INTEGER NOT NULL DEFAULT 1,
     created_at       TEXT NOT NULL,
-    updated_at       TEXT NOT NULL
+    updated_at       TEXT NOT NULL,
+    source_origin    TEXT NOT NULL DEFAULT 'agent' CHECK (source_origin IN ('agent','companion_boss','dream','migrated')),
+    defect_state     TEXT CHECK (defect_state IS NULL OR defect_state IN ('open','deferred','fixed','wontfix')),
+    severity         TEXT CHECK (severity IS NULL OR severity IN ('critical','high','medium','low')),
+    release_blocker  INTEGER NOT NULL DEFAULT 0 CHECK (release_blocker IN (0,1)),
+    evidence_ref     TEXT
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS revisions (
@@ -93,3 +98,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS scopes_owner ON scopes(project_slug,worktree_i
 CREATE INDEX IF NOT EXISTS records_updated ON records(scope_key,updated_at DESC,id);
 CREATE INDEX IF NOT EXISTS records_module ON records(scope_key,legacy_module,updated_at DESC,id);
 CREATE INDEX IF NOT EXISTS records_hash ON records(scope_key,legacy_module,norm_hash);
+
+CREATE TABLE IF NOT EXISTS dream_state (
+    scope_key        TEXT PRIMARY KEY,
+    last_run_at_ms   INTEGER NOT NULL DEFAULT 0,
+    last_source_hash TEXT NOT NULL DEFAULT '',
+    last_record_gen  INTEGER NOT NULL DEFAULT 0,
+    auto_enabled     INTEGER NOT NULL DEFAULT 1 CHECK (auto_enabled IN (0,1)),
+    cooldown_secs    INTEGER NOT NULL DEFAULT 600 CHECK (cooldown_secs >= 0),
+    updated_at       TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS conflict_queue (
+    id                 TEXT PRIMARY KEY,
+    scope_key          TEXT NOT NULL,
+    existing_record_id TEXT NOT NULL REFERENCES records(id),
+    proposed_record_id TEXT NOT NULL REFERENCES records(id),
+    conflict_reason    TEXT NOT NULL,
+    summary            TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open','resolved_keep_old','resolved_accept_new','resolved_merged','dismissed')),
+    created_at         TEXT NOT NULL,
+    resolved_at        TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_conflict_queue_scope_status ON conflict_queue(scope_key,status);

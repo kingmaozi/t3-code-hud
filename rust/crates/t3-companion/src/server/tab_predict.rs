@@ -325,13 +325,19 @@ fn build_tab_prompt(db: &mut Store, scope: &ScopeKey, session: &Session) -> Resu
         }
     }
 
-    let evidence = json!({
-        "prohibitions": prohibitions,
-        "lockedConstraints": locked_constraints,
-        "strategyItems": strategy_items,
-        "workingState": Value::Object(working_state),
-        "recentMessages": messages,
-    });
+    // 3-zone KV-cache ordering: stable constraints/strategy FIRST, volatile workingState/recentMessages LAST.
+    let v_prohibitions = json!(prohibitions);
+    let v_locked = json!(locked_constraints);
+    let v_strategy = json!(strategy_items);
+    let v_working = Value::Object(working_state);
+    let v_messages = json!(messages);
+    let evidence = crate::prompt_cache::format_ordered_json_object(&[
+        ("prohibitions", &v_prohibitions),
+        ("lockedConstraints", &v_locked),
+        ("strategyItems", &v_strategy),
+        ("workingState", &v_working),
+        ("recentMessages", &v_messages),
+    ]);
     Ok(format!("{TAB_PREDICT_SYSTEM_PROMPT}{evidence}"))
 }
 

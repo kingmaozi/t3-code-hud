@@ -8,7 +8,7 @@
 //!   via a bounded 500-entry `0600` atomic JSON file protected by [`SafePathGuard`]
 //!   and serialized across concurrent hook invocations with [`FlockGuard`].
 
-use crate::backend::MemoryBackend;
+use crate::backend::{CodeGraphHookBackend, MemoryBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io;
@@ -21,11 +21,17 @@ use t3_core::project::{VerifiedProjectIdentity, normalize_space, sha256_hex};
 use t3_protocol::hook::{HookInjectOutput, PreInvocationPayload, SessionStartPayload};
 use t3_protocol::memory::{MemoryRecord, ScopeFilter, SearchRequest};
 
-/// Hard character budget for `SessionStart` context injection.
-pub const SESSION_START_CHAR_BUDGET: usize = 1600;
+/// Hard character budget for `SessionStart` context injection (Memory + CodeGraph skeleton).
+pub const SESSION_START_CHAR_BUDGET: usize = 2200;
 
-/// Hard character budget for `PreInvocation` (`UserPromptSubmit`) context injection.
-pub const PRE_INVOCATION_CHAR_BUDGET: usize = 900;
+/// Hard character budget for `PreInvocation` (`UserPromptSubmit`) context injection (Memory + CodeGraph hits).
+pub const PRE_INVOCATION_CHAR_BUDGET: usize = 1200;
+
+/// Maximum character reservation for the CodeGraph skeleton block on `SessionStart`.
+const CODEGRAPH_SESSION_START_MAX_CHARS: usize = 550;
+
+/// Maximum character reservation for the CodeGraph symbol hit block on `PreInvocation`.
+const CODEGRAPH_PRE_INVOCATION_MAX_CHARS: usize = 360;
 
 /// Minimum trimmed prompt length (in Unicode scalar values) required before querying.
 pub const MIN_PRE_INVOCATION_PROMPT_CHARS: usize = 4;
@@ -135,12 +141,24 @@ pub fn session_dedup_filename(session_id: &str) -> String {
 ///
 /// Fetches pinned/core and recent project memories using a verified project
 /// identity, deduplicates under an exclusive `flock` keyed by
-/// `(host, project_slug, worktree_id, session_id)`, enforces the 1600-character
+/// `(host, project_slug, worktree_id, session_id)`, enforces the character
 /// budget, and fails open to [`HookInjectOutput::silent_noop`] on any error.
 #[must_use]
 pub fn run_session_start(
     payload: &SessionStartPayload,
     backend: &dyn MemoryBackend,
+    state_dir: &Path,
+) -> HookInjectOutput {
+    run_session_start_with_codegraph(payload, backend, None, state_dir)
+}
+
+/// Executes the read-only `SessionStart` recall hook with optional zero-write
+/// CodeGraph project skeleton injection (`<5ms`).
+#[must_use]
+pub fn run_session_start_with_codegraph(
+    payload: &SessionStartPayload,
+    backend: &dyn MemoryBackend,
+    codegraph: Option<&dyn CodeGraphHookBackend>,
     state_dir: &Path,
 ) -> HookInjectOutput {
     let Some(identity) =
@@ -167,11 +185,20 @@ pub fn run_session_start(
     };
 
     let resp = backend.session_start(&identity, &req);
-    if !resp.ok || resp.items.is_empty() {
+    let cg_block = codegraph
+        .and_then(|cg| cg.readonly_skeleton_summary(&identity))
+        .map(|s| truncate_chars(s.trim(), CODEGRAPH_SESSION_START_MAX_CHARS))
+        .filter(|s| !s.is_empty());
+
+    if (!resp.ok || resp.items.is_empty()) && cg_block.is_none() {
         return HookInjectOutput::silent_noop();
     }
 
-    let mut ordered: Vec<_> = resp.items.iter().collect();
+    let mut ordered: Vec<_> = if resp.ok {
+        resp.items.iter().collect()
+    } else {
+        Vec::new()
+    };
     ordered.sort_by_key(|record| {
         if is_pinned_or_core(record) {
             0
@@ -199,6 +226,7 @@ pub fn run_session_start(
         &payload.session_id,
         &header,
         &ordered,
+        cg_block.as_deref(),
         SESSION_START_CHAR_BUDGET,
         DEDUP_LOCK_TIMEOUT,
     ) else {
@@ -218,7 +246,7 @@ pub fn run_pre_invocation(
     backend: &dyn MemoryBackend,
     state_dir: &Path,
 ) -> HookInjectOutput {
-    run_pre_invocation_with_host(payload, None, backend, state_dir)
+    run_pre_invocation_with_codegraph(payload, None, backend, None, state_dir)
 }
 
 /// Executes the read-only `PreInvocation` recall hook with an explicit optional `host`
@@ -228,6 +256,19 @@ pub fn run_pre_invocation_with_host(
     payload: &PreInvocationPayload,
     host: Option<&str>,
     backend: &dyn MemoryBackend,
+    state_dir: &Path,
+) -> HookInjectOutput {
+    run_pre_invocation_with_codegraph(payload, host, backend, None, state_dir)
+}
+
+/// Executes the read-only `PreInvocation` recall hook with optional zero-write
+/// CodeGraph symbol hit injection for identifiers referenced in `prompt`.
+#[must_use]
+pub fn run_pre_invocation_with_codegraph(
+    payload: &PreInvocationPayload,
+    host: Option<&str>,
+    backend: &dyn MemoryBackend,
+    codegraph: Option<&dyn CodeGraphHookBackend>,
     state_dir: &Path,
 ) -> HookInjectOutput {
     let Some(prompt) = payload.prompt.as_deref().map(str::trim) else {
@@ -261,11 +302,20 @@ pub fn run_pre_invocation_with_host(
     };
 
     let resp = backend.search(&identity, &req);
-    if !resp.ok || resp.items.is_empty() {
+    let cg_block = codegraph
+        .and_then(|cg| cg.readonly_prompt_hits(&identity, prompt, 3))
+        .map(|s| truncate_chars(s.trim(), CODEGRAPH_PRE_INVOCATION_MAX_CHARS))
+        .filter(|s| !s.is_empty());
+
+    if (!resp.ok || resp.items.is_empty()) && cg_block.is_none() {
         return HookInjectOutput::silent_noop();
     }
 
-    let ordered: Vec<&MemoryRecord> = resp.items.iter().collect();
+    let ordered: Vec<&MemoryRecord> = if resp.ok {
+        resp.items.iter().collect()
+    } else {
+        Vec::new()
+    };
     let effective_host = host.unwrap_or("");
     let Some((context, recalled_ids)) = dedup_and_render_locked(
         state_dir,
@@ -275,6 +325,7 @@ pub fn run_pre_invocation_with_host(
         &payload.session_id,
         "[T3 Memory Recall]",
         &ordered,
+        cg_block.as_deref(),
         PRE_INVOCATION_CHAR_BUDGET,
         DEDUP_LOCK_TIMEOUT,
     ) else {
@@ -289,6 +340,13 @@ pub fn run_pre_invocation_with_host(
         .unwrap_or("UserPromptSubmit");
 
     HookInjectOutput::inject_context(event_name, context, recalled_ids)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().take(max_chars).collect()
 }
 
 fn resolve_verified_project_identity(
@@ -481,12 +539,14 @@ fn dedup_and_render_locked(
     session_id: &str,
     header: &str,
     ordered: &[&MemoryRecord],
+    extra_block: Option<&str>,
     char_budget: usize,
     lock_timeout: Duration,
 ) -> Option<(String, Vec<String>)> {
     if session_id.trim().is_empty() {
         let empty = HashSet::new();
-        let (ctx, ids, _) = render_recall_context(header, ordered, &empty, char_budget)?;
+        let (ctx, ids, _) =
+            render_with_extra_block(header, ordered, extra_block, &empty, char_budget)?;
         return Some((ctx, ids));
     }
 
@@ -497,7 +557,7 @@ fn dedup_and_render_locked(
     let filename = session_dedup_filename_for(host, project_slug, worktree_id, session_id);
     let mut dedup_state = load_session_dedup_in_guard(&guard, &filename);
     let (context, recalled_ids, new_hashes) =
-        render_recall_context(header, ordered, &dedup_state.seen, char_budget)?;
+        render_with_extra_block(header, ordered, extra_block, &dedup_state.seen, char_budget)?;
 
     if !new_hashes.is_empty() {
         dedup_state.record_hashes(&new_hashes);
@@ -505,6 +565,58 @@ fn dedup_and_render_locked(
     }
 
     Some((context, recalled_ids))
+}
+
+fn render_with_extra_block(
+    header: &str,
+    records: &[&MemoryRecord],
+    extra_block: Option<&str>,
+    already_seen: &HashSet<String>,
+    char_budget: usize,
+) -> Option<(String, Vec<String>, Vec<String>)> {
+    let extra_unseen = extra_block
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .and_then(|block| {
+            let key = format!("cg:{}", fact_hash(block));
+            if already_seen.contains(&key) {
+                None
+            } else {
+                Some((block, key))
+            }
+        });
+
+    let extra_reserve = extra_unseen
+        .as_ref()
+        .map_or(0, |(b, _)| b.chars().count() + 1);
+    let mem_budget = char_budget.saturating_sub(extra_reserve);
+
+    let mem_part = if records.is_empty() {
+        None
+    } else {
+        render_recall_context(header, records, already_seen, mem_budget)
+    };
+
+    match (mem_part, extra_unseen) {
+        (Some((mut out, ids, mut hashes)), Some((block, cg_key))) => {
+            if out.chars().count() + block.chars().count() < char_budget {
+                out.push('\n');
+                out.push_str(block);
+                hashes.push(cg_key);
+            }
+            Some((out, ids, hashes))
+        }
+        (Some(res), None) => Some(res),
+        (None, Some((block, cg_key))) => {
+            let trimmed = truncate_chars(block, char_budget);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some((trimmed, Vec::new(), vec![cg_key]))
+            }
+        }
+        (None, None) => None,
+    }
 }
 
 fn load_session_dedup_in_guard(guard: &SafePathGuard, filename: &str) -> LoadedDedup {
@@ -746,7 +858,7 @@ mod tests {
                 "[2026-11-01] Never   restart T3 app",
                 &[],
             ),
-            make_rec("mem_long", "Long memory", &"中".repeat(2000), &[]),
+            make_rec("mem_long", "Long memory", &"中".repeat(2500), &[]),
         ];
 
         let backend = HookMockBackend::new(items);
@@ -935,7 +1047,7 @@ mod tests {
 
         let backend = HookMockBackend::new(vec![
             make_rec("mem_a", "Rule A", "Use WAL mode for SQLite", &["core"]),
-            make_rec("mem_b", "Rule B", &"B".repeat(1200), &[]),
+            make_rec("mem_b", "Rule B", &"B".repeat(1400), &[]),
         ]);
 
         let short_payload = PreInvocationPayload {
@@ -1131,6 +1243,107 @@ mod tests {
         );
         assert_eq!(out.recalled_ids, vec!["m1".to_owned()]);
         assert_eq!(fs::read(&victim)?, b"DO-NOT-TOUCH");
+        Ok(())
+    }
+
+    struct MockCodeGraphHook {
+        skeleton: Option<String>,
+        hits: Option<String>,
+    }
+
+    impl CodeGraphHookBackend for MockCodeGraphHook {
+        fn readonly_skeleton_summary(&self, _identity: &VerifiedProjectIdentity) -> Option<String> {
+            self.skeleton.clone()
+        }
+
+        fn readonly_prompt_hits(
+            &self,
+            _identity: &VerifiedProjectIdentity,
+            _prompt: &str,
+            _max_hits: usize,
+        ) -> Option<String> {
+            self.hits.clone()
+        }
+    }
+
+    #[test]
+    fn hooks_inject_and_dedup_codegraph_skeleton_and_prompt_hits_within_budget()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let project = TempDir::new("cg-hook-proj")?;
+        let state = TempDir::new("cg-hook-state")?;
+        let root = project.0.to_string_lossy().into_owned();
+
+        let empty_mem = HookMockBackend::new(Vec::new());
+        let cg = MockCodeGraphHook {
+            skeleton: Some(
+                "[CodeGraph Skeleton] 12 files, 80 symbols; hubs: src/core.rs".to_owned(),
+            ),
+            hits: Some(
+                "[CodeGraph Hits]\n- fn verify_and_finalize (src/verify.rs:42, callers=3)"
+                    .to_owned(),
+            ),
+        };
+
+        // SessionStart works even with empty memory vault when CodeGraph skeleton exists.
+        let ss_payload = SessionStartPayload {
+            session_id: "sess-cg".to_owned(),
+            cwd: None,
+            project_root: Some(root.clone()),
+            source: Some("startup".to_owned()),
+            host: Some("claude".to_owned()),
+            hook_event_name: Some("SessionStart".to_owned()),
+        };
+        let out1 = run_session_start_with_codegraph(&ss_payload, &empty_mem, Some(&cg), &state.0);
+        let ctx1 = out1
+            .additional_context
+            .as_deref()
+            .ok_or("expected skeleton context")?;
+        assert!(ctx1.contains("[CodeGraph Skeleton]"));
+        assert!(ctx1.chars().count() <= SESSION_START_CHAR_BUDGET);
+
+        // Second identical SessionStart dedups cleanly to noop.
+        let out2 = run_session_start_with_codegraph(&ss_payload, &empty_mem, Some(&cg), &state.0);
+        assert_eq!(out2, HookInjectOutput::silent_noop());
+
+        // PreInvocation injects symbol hits alongside memory recall and enforces 1200 budget.
+        let mem = HookMockBackend::new(vec![make_rec(
+            "m1",
+            "Rule",
+            "Always validate root",
+            &["pinned"],
+        )]);
+        let pre_payload = PreInvocationPayload {
+            session_id: "sess-cg".to_owned(),
+            cwd: Some(root),
+            project_root: None,
+            prompt: Some("refactor verify_and_finalize".to_owned()),
+            tool_name: None,
+            tool_input: None,
+            hook_event_name: Some("UserPromptSubmit".to_owned()),
+        };
+        let pre1 = run_pre_invocation_with_codegraph(
+            &pre_payload,
+            Some("claude"),
+            &mem,
+            Some(&cg),
+            &state.0,
+        );
+        let pre_ctx = pre1
+            .additional_context
+            .as_deref()
+            .ok_or("expected pre context")?;
+        assert!(pre_ctx.contains("Always validate root"));
+        assert!(pre_ctx.contains("verify_and_finalize"));
+        assert!(pre_ctx.chars().count() <= PRE_INVOCATION_CHAR_BUDGET);
+
+        let pre2 = run_pre_invocation_with_codegraph(
+            &pre_payload,
+            Some("claude"),
+            &mem,
+            Some(&cg),
+            &state.0,
+        );
+        assert_eq!(pre2, HookInjectOutput::silent_noop());
         Ok(())
     }
 }

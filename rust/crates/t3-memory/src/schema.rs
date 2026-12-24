@@ -1044,13 +1044,14 @@ fn store_record(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|e| T3Error::Protocol(e.to_string()))?;
-    let lifecycle_only = spec.lifecycle_state.is_some()
-        && spec.evidence_state.is_none()
-        && spec.vault_tier.is_none()
-        && spec.anchors.is_none()
-        && spec.payload.is_none()
-        && spec.edges.is_none();
-    let tier = if *spec == RecordSpec::default() || lifecycle_only {
+    let has_v2_structured = spec.record_type.is_some()
+        || spec.subsystem.is_some()
+        || spec.evidence_state.is_some()
+        || spec.vault_tier.is_some()
+        || spec.payload.is_some()
+        || spec.anchors.is_some()
+        || spec.edges.is_some();
+    let tier = if !has_v2_structured {
         None
     } else if matches!(spec.evidence_state, None | Some(EvidenceState::Unverified)) {
         Some("candidate")
@@ -1143,7 +1144,12 @@ fn store_record(
             spec.evidence_state.map(|x| x.as_str()),
             tier,
             payload,
-            anchors
+            anchors,
+            spec.source_origin.map(|x| x.as_str()),
+            spec.defect_state.map(|x| x.as_str()),
+            spec.severity.map(|x| x.as_str()),
+            spec.release_blocker.map(i64::from),
+            spec.evidence_ref.as_deref()
         ])
         .map_err(sqlite_err)?;
     if changed != 1 {

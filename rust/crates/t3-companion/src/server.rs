@@ -842,6 +842,19 @@ impl Service {
         }
         if matches!(
             action,
+            "companion:dream:status"
+                | "companion:dream:toggle"
+                | "companion:dream:run"
+                | "companion:dream:conflicts"
+                | "companion:dream:resolve"
+                | "companion:memory:migrateCompanion"
+        ) {
+            let cfg = settings.clone();
+            drop(settings);
+            return self.dream_request(action, p, &scope, &cfg);
+        }
+        if matches!(
+            action,
             "companion:wiki:get"
                 | "companion:wiki:dismissAlert"
                 | "companion:wiki:compile"

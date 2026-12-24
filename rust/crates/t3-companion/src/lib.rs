@@ -25,6 +25,7 @@ pub mod config;
 pub(crate) mod connect_mirror;
 pub mod github_scout;
 pub mod grill;
+pub mod prompt_cache;
 pub mod prompts_v3;
 pub mod protocol;
 pub mod runner;

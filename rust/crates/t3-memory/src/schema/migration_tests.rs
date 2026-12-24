@@ -57,7 +57,7 @@ fn upgrades_v1_and_v2_with_receipt_exact_projection_and_scoped_search() -> Resul
         let db = VaultDb::open(&path)?;
         let c = db.conn();
         let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
-        assert_eq!(get_meta(c, "engineering_version")?.as_deref(), Some("3"));
+        assert_eq!(get_meta(c, "engineering_version")?.as_deref(), Some("4"));
         assert_eq!(
             get_meta(c, "legacy_unmigrated_count")?.as_deref(),
             Some("2")
@@ -289,7 +289,7 @@ fn in_memory_migration_needs_no_disk_receipt() -> Result {
     migration::ensure_schema(&db, &guard, Path::new("."))?;
     assert_eq!(
         get_meta(db.conn(), "engineering_version")?.as_deref(),
-        Some("3")
+        Some("4")
     );
     assert_eq!(get_meta(db.conn(), "records_migration_backup_id")?, None);
     assert!(db.conn().table_exists(None, "memories_pre_records")?);
@@ -310,7 +310,7 @@ fn v2_shared_stale_and_null_worktree_ids_normalize_without_changing_archive() ->
     )?;
     let db = VaultDb::open(&path)?;
     let c = db.conn();
-    assert_eq!(get_meta(c, "engineering_version")?.as_deref(), Some("3"));
+    assert_eq!(get_meta(c, "engineering_version")?.as_deref(), Some("4"));
     assert_eq!(
         c.query_row(
             "SELECT count(*) FROM scopes WHERE scope_key LIKE '%::shared' AND worktree_id=''",
@@ -377,5 +377,67 @@ fn v2_existing_id_cannot_move_between_projects() -> Result {
         |r| r.get(0),
     )?;
     assert_eq!(owner, "alpha::shared");
+    Ok(())
+}
+
+#[test]
+fn v3_to_v4_additive_upgrade_backs_up_and_adds_governance_tables() -> Result {
+    let dir = TestDir::new("migration-v3-v4");
+    let path = dir.0.join("index.sqlite");
+    // Start from a v2 fixture, upgrade to v4, then simulate a pure v3 file DB by
+    // creating a genuine v3 schema without v4 columns/tables.
+    let c = Connection::open(&path)?;
+    c.execute_batch(SCHEMA_BASE_SQL)?;
+    c.execute_batch(backup::VAULT_BACKUPS_STRICT_MIGRATION_SQL)?;
+    c.execute_batch(
+        "CREATE TABLE scopes (
+            scope_key TEXT PRIMARY KEY, project_slug TEXT NOT NULL,
+            canonical_root TEXT NOT NULL, worktree_id TEXT NOT NULL DEFAULT '',
+            record_gen INTEGER NOT NULL DEFAULT 0, vector_gen INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE records (
+            id TEXT PRIMARY KEY, scope_key TEXT NOT NULL REFERENCES scopes(scope_key),
+            subsystem TEXT NOT NULL DEFAULT 'core',
+            record_type TEXT NOT NULL CHECK (record_type IN ('contract','regression','decision')),
+            vault_tier TEXT NOT NULL DEFAULT 'verified',
+            lifecycle_state TEXT NOT NULL DEFAULT 'active',
+            evidence_state TEXT NOT NULL DEFAULT 'unverified',
+            protected INTEGER NOT NULL DEFAULT 0, redirect_to TEXT,
+            kind TEXT NOT NULL DEFAULT 'fact', agent TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]', hit_count INTEGER NOT NULL DEFAULT 0,
+            last_recalled_at TEXT, branch_name TEXT NOT NULL DEFAULT '',
+            supersedes_id TEXT, history_json TEXT NOT NULL DEFAULT '[]',
+            deleted INTEGER NOT NULL DEFAULT 0, legacy_content_hash TEXT,
+            legacy_module TEXT NOT NULL DEFAULT 'constraints',
+            title TEXT NOT NULL, statement TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}', anchors_json TEXT NOT NULL DEFAULT '[]',
+            raw_hash TEXT NOT NULL, norm_hash TEXT NOT NULL,
+            current_rev_id TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE legacy_unmigrated(id TEXT PRIMARY KEY) STRICT;
+        INSERT INTO scopes VALUES('alpha::shared','alpha','/alpha','',1,0,'2026-01-01T00:00:00Z');
+        INSERT INTO records(id,scope_key,record_type,title,statement,raw_hash,norm_hash,current_rev_id,created_at,updated_at)
+        VALUES('r1','alpha::shared','contract','Keep WAL','Always keep WAL','rh','nh','rev1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+    )?;
+    put_meta(&c, "engineering_version", "3")?;
+    put_meta(&c, "lexical_version", LEXICAL_VERSION)?;
+    drop(c);
+
+    let db = VaultDb::open(&path)?;
+    let conn = db.conn();
+    assert_eq!(get_meta(conn, "engineering_version")?.as_deref(), Some("4"));
+    assert!(get_meta(conn, "v4_migration_backup_id")?.is_some());
+    assert!(conn.table_exists(None, "dream_state")?);
+    assert!(conn.table_exists(None, "conflict_queue")?);
+    assert!(conn.column_exists(None, "records", "source_origin")?);
+    assert!(conn.column_exists(None, "records", "defect_state")?);
+    assert!(conn.column_exists(None, "records", "release_blocker")?);
+    let preserved: String =
+        conn.query_row("SELECT source_origin FROM records WHERE id='r1'", [], |r| {
+            r.get(0)
+        })?;
+    assert_eq!(preserved, "agent");
     Ok(())
 }

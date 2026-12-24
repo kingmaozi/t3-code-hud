@@ -500,6 +500,12 @@ fn memory_only_mode_filters_tools_list_and_fails_closed_on_disallowed_calls()
             "memory_export_spec",
             "memory_candidate_review",
             "memory_transcript_search",
+            "context_search",
+            "codegraph_search",
+            "codegraph_callers",
+            "codegraph_callees",
+            "codegraph_impact",
+            "codegraph_status",
             TOOL_PLAN_UPDATE,
         ]
     );
@@ -700,5 +706,136 @@ fn companion_private_tool_retired() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn context_search_enforces_20pct_guardrail_quota_and_fuses_codegraph_with_callers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("ctx-search")?;
+    let other_dir = TempDir::new("ctx-other")?;
+    let identity = VerifiedProjectIdentity::bind(&dir.0)?;
+    let root_str = identity.canonical_root().to_string_lossy().into_owned();
+    let other_str = fs::canonicalize(&other_dir.0)?
+        .to_string_lossy()
+        .into_owned();
+
+    let mock = MockBackend::default();
+    {
+        let mut st = mock.state.borrow_mut();
+        for i in 1..=6 {
+            let mut rec = sample_record(&format!("arch_{i}"), &format!("Architecture detail {i}"));
+            rec.module = t3_protocol::memory::MemoryModule::Architecture;
+            rec.kind = "architecture".to_owned();
+            st.search_items.push(rec);
+        }
+        let mut pinned = sample_record("rule_pin", "Never restart T3 app");
+        pinned.module = t3_protocol::memory::MemoryModule::Constraints;
+        pinned.tags = vec!["pinned".to_owned()];
+        let mut pitfall = sample_record("pit_1", "Avoid nested WAL writes in read-only hooks");
+        pitfall.module = t3_protocol::memory::MemoryModule::Pitfalls;
+        st.session_start_items = vec![pitfall, pinned];
+
+        st.codegraph_skeleton = Some("[CodeGraph] 12 files, 88 symbols".to_owned());
+        st.codegraph_symbols = vec![json!({
+            "id": "sym_1",
+            "name": "verify_and_finalize",
+            "qualifiedName": "verify_and_finalize",
+            "kind": "function",
+            "relPath": "src/verify.rs",
+            "lineStart": 40,
+            "signature": "pub fn verify_and_finalize()"
+        })];
+    }
+
+    let mut server = McpServer::new(Some(identity), Box::new(mock.clone()))
+        .with_codegraph_backend(Box::new(mock))
+        .with_memory_only(true);
+
+    // 1. initialize appends CodeGraph skeleton + context_search hint
+    let init = server.handle_request(&JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: JsonRpcId::Number(1),
+        method: "initialize".to_owned(),
+        params: Some(json!({ "protocolVersion": "2024-11-05" })),
+    });
+    let instructions = init
+        .result
+        .as_ref()
+        .and_then(|v| v.get("instructions"))
+        .and_then(Value::as_str)
+        .ok_or("expected initialize instructions")?;
+    assert!(instructions.contains("[CodeGraph] 12 files, 88 symbols"));
+    assert!(instructions.contains("context_search"));
+
+    // 2. context_search with limit=8 reserves >= 2 slots (20% of 8 rounded up) for guardrails
+    let resp = server.handle_request(&call_tool_req(
+        2,
+        "context_search",
+        json!({ "query": "verify_and_finalize", "projectRoot": root_str, "limit": 8 }),
+    ));
+    let res = decode_tool_result(&resp)?;
+    assert_eq!(res.is_error, None);
+    let ToolContent::Text { text } = &res.content[0];
+    let body: Value = serde_json::from_str(text)?;
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["guardrailQuota"], 2);
+    let guardrails = body["guardrails"].as_array().ok_or("guardrails array")?;
+    assert_eq!(
+        guardrails.len(),
+        2,
+        "must enforce 20% hard-protected redline quota"
+    );
+    assert_eq!(
+        guardrails[0]["id"], "rule_pin",
+        "pinned constraint must sort first"
+    );
+    assert_eq!(guardrails[1]["id"], "pit_1");
+    assert_eq!(body["codegraphAvailable"], true);
+    assert_eq!(body["codeSymbols"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["topCallers"].as_array().map(Vec::len), Some(1));
+
+    // 3. codegraph_* tools enforce bound projectRoot and reject cross-project escape
+    for (id, tool, args) in [
+        (
+            3,
+            "codegraph_search",
+            json!({ "query": "verify", "projectRoot": root_str }),
+        ),
+        (
+            4,
+            "codegraph_callers",
+            json!({ "symbol": "sym_1", "projectRoot": root_str }),
+        ),
+        (
+            5,
+            "codegraph_callees",
+            json!({ "symbol": "sym_1", "projectRoot": root_str }),
+        ),
+        (
+            6,
+            "codegraph_impact",
+            json!({ "symbol": "sym_1", "projectRoot": root_str }),
+        ),
+        (
+            7,
+            "codegraph_status",
+            json!({ "projectRoot": root_str, "refresh": true }),
+        ),
+    ] {
+        let r = server.handle_request(&call_tool_req(id, tool, args));
+        assert_eq!(
+            decode_tool_result(&r)?.is_error,
+            None,
+            "{tool} should succeed"
+        );
+    }
+
+    let escape = server.handle_request(&call_tool_req(
+        8,
+        "codegraph_search",
+        json!({ "query": "verify", "projectRoot": other_str }),
+    ));
+    assert_eq!(decode_tool_result(&escape)?.is_error, Some(true));
     Ok(())
 }

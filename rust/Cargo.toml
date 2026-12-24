@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/t3-core",
+    "crates/t3-codegraph",
     "crates/t3-companion",
     "crates/t3-protocol",
     "crates/t3-memory",
@@ -35,6 +36,7 @@ thiserror = "2"
 toml_edit = "0.25"
 
 t3-core = { version = "0.1.0", path = "crates/t3-core" }
+t3-codegraph = { version = "0.1.0", path = "crates/t3-codegraph" }
 t3-companion = { version = "0.1.0", path = "crates/t3-companion" }
 t3-protocol = { version = "0.1.0", path = "crates/t3-protocol" }
 t3-memory = { version = "0.1.0", path = "crates/t3-memory" }

@@ -10,12 +10,13 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use t3_codegraph::{CodeGraph, ProjectSkeleton};
 use t3_control::{MAX_PLAN_BYTES, acquire_task_board_lock};
 use t3_core::{
     SafePathGuard, T3Error, T3Result, VerifiedProjectIdentity, canonical_project_path,
     normalize_project_root, resolve_worktree_context, sha256_hex,
 };
-use t3_mcp::{MemoryBackend, PlanBackend, SkillBackend};
+use t3_mcp::{CodeGraphBackend, CodeGraphHookBackend, MemoryBackend, PlanBackend, SkillBackend};
 use t3_memory::{
     ConsolidateRequest, DEFAULT_EMBED_URL, EmbedProvider, LoopbackHttpEmbedClient, MemoryVault,
     MicroIndexRequest, NoopEmbedProvider, SaveOptions, VaultConfig,
@@ -994,7 +995,7 @@ impl MemoryBackend for VaultMemoryAdapter {
                 &MicroIndexRequest {
                     project_root: Some(identity.canonical_root().to_string_lossy().into_owned()),
                     project_slug: None,
-                    max_chars: Some(450),
+                    max_chars: Some(1400),
                     limit: None,
                     shared_only: false,
                 },
@@ -1479,6 +1480,246 @@ impl SkillBackend for LocalSkillBackend {
             }));
         }
         Err(T3Error::Other(format!("skill not found: {slug}")))
+    }
+}
+
+/// Local Rust + SQLite + Tree-sitter CodeGraph backend wiring [`t3_codegraph::CodeGraph`]
+/// into `t3-mcp`'s [`CodeGraphBackend`] and [`CodeGraphHookBackend`] traits.
+pub struct LocalCodeGraphBackend {
+    hub_dir: PathBuf,
+}
+
+impl LocalCodeGraphBackend {
+    /// Creates a new CodeGraph backend rooted at `hub_dir`.
+    #[must_use]
+    pub const fn new(hub_dir: PathBuf) -> Self {
+        Self { hub_dir }
+    }
+
+    fn format_skeleton_block(skel: &ProjectSkeleton) -> Option<String> {
+        if skel.total_files == 0 && skel.total_symbols == 0 {
+            return None;
+        }
+        let mut out = format!(
+            "[CodeGraph Skeleton] {} files, {} symbols, {} edges",
+            skel.total_files, skel.total_symbols, skel.total_edges
+        );
+        if skel.cycle_count > 0 {
+            out.push_str(&format!(", WARNING: {} module cycle(s)", skel.cycle_count));
+        }
+        if !skel.top_modules.is_empty() {
+            let mods: Vec<String> = skel
+                .top_modules
+                .iter()
+                .take(6)
+                .map(|m| format!("{}({}f/{}s)", m.module, m.file_count, m.symbol_count))
+                .collect();
+            out.push_str("\n- Modules: ");
+            out.push_str(&mods.join(", "));
+        }
+        if !skel.hub_symbols.is_empty() {
+            let hubs: Vec<&str> = skel
+                .hub_symbols
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect();
+            out.push_str("\n- Hubs: ");
+            out.push_str(&hubs.join("; "));
+        }
+        Some(out)
+    }
+
+    fn readonly_skeleton_inner(&self, identity: &VerifiedProjectIdentity) -> Option<String> {
+        let cg = CodeGraph::open_readonly_offline(&self.hub_dir, identity).ok()??;
+        let skel = cg.project_skeleton(6, 5).ok()?;
+        Self::format_skeleton_block(&skel)
+    }
+}
+
+impl CodeGraphHookBackend for LocalCodeGraphBackend {
+    fn readonly_skeleton_summary(&self, identity: &VerifiedProjectIdentity) -> Option<String> {
+        self.readonly_skeleton_inner(identity)
+    }
+
+    fn readonly_prompt_hits(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        prompt: &str,
+        max_hits: usize,
+    ) -> Option<String> {
+        let tokens = t3_codegraph::query::extract_prompt_code_tokens(prompt);
+        if tokens.is_empty() {
+            return None;
+        }
+        let cg = CodeGraph::open_readonly_offline(&self.hub_dir, identity).ok()??;
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut lines: Vec<String> = Vec::new();
+        let cap = max_hits.clamp(1, 5);
+
+        for token in tokens.iter().take(4) {
+            if lines.len() >= cap {
+                break;
+            }
+            let Ok(hits) = cg.search(token, None, None, 3) else {
+                continue;
+            };
+            for hit in hits {
+                if lines.len() >= cap {
+                    break;
+                }
+                if !seen_ids.insert(hit.id.clone()) {
+                    continue;
+                }
+                let sig: String = hit.signature.chars().take(72).collect();
+                lines.push(format!(
+                    "- {} {} ({}:{}, callers={}): {}",
+                    hit.kind,
+                    hit.qualified_name,
+                    hit.rel_path,
+                    hit.line_start,
+                    hit.caller_count,
+                    sig
+                ));
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        Some(format!("[CodeGraph Hits]\n{}", lines.join("\n")))
+    }
+}
+
+impl CodeGraphBackend for LocalCodeGraphBackend {
+    fn status(&self, identity: &VerifiedProjectIdentity, refresh: bool) -> T3Result<Value> {
+        if !refresh && let Some(ro) = CodeGraph::open_readonly_offline(&self.hub_dir, identity)? {
+            let status = ro.status()?;
+            let skeleton = ro.project_skeleton(8, 6)?;
+            let bloat = ro.bloat_signals()?;
+            return Ok(json!({
+                "ok": true,
+                "refreshed": false,
+                "status": status,
+                "skeleton": skeleton,
+                "bloatSummary": {
+                    "oversizedFiles": bloat.oversized_files.len(),
+                    "oversizedFunctions": bloat.oversized_functions.len(),
+                    "highParamFunctions": bloat.high_param_functions.len(),
+                    "duplicateWheels": bloat.duplicate_wheels.len(),
+                    "moduleCycles": bloat.module_cycles.len(),
+                }
+            }));
+        }
+
+        let (cg, sync) = CodeGraph::open_or_sync(&self.hub_dir, identity)?;
+        let status = cg.status()?;
+        let skeleton = cg.project_skeleton(8, 6)?;
+        let bloat = cg.bloat_signals()?;
+        Ok(json!({
+            "ok": true,
+            "refreshed": true,
+            "sync": sync,
+            "status": status,
+            "skeleton": skeleton,
+            "bloatSummary": {
+                "oversizedFiles": bloat.oversized_files.len(),
+                "oversizedFunctions": bloat.oversized_functions.len(),
+                "highParamFunctions": bloat.high_param_functions.len(),
+                "duplicateWheels": bloat.duplicate_wheels.len(),
+                "moduleCycles": bloat.module_cycles.len(),
+            }
+        }))
+    }
+
+    fn search(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        query: &str,
+        kind: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> T3Result<Value> {
+        let (cg, sync) = CodeGraph::open_or_sync(&self.hub_dir, identity)?;
+        let fetch_limit = if path_prefix.is_some() {
+            limit.saturating_mul(3).clamp(1, 50)
+        } else {
+            limit.clamp(1, 50)
+        };
+        let mut hits = cg.search(query, None, kind, fetch_limit)?;
+        if let Some(prefix) = path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = prefix.trim_start_matches("./");
+            hits.retain(|h| h.rel_path.starts_with(norm));
+        }
+        hits.truncate(limit.clamp(1, 50));
+        Ok(json!({
+            "ok": true,
+            "query": query,
+            "stale": sync.skipped_lock_busy,
+            "count": hits.len(),
+            "items": hits,
+        }))
+    }
+
+    fn callers(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        limit: usize,
+    ) -> T3Result<Value> {
+        let (cg, sync) = CodeGraph::open_or_sync(&self.hub_dir, identity)?;
+        let d = u32::try_from(depth.clamp(1, 4)).unwrap_or(2);
+        let items = cg.callers(symbol, d, limit.clamp(1, 50))?;
+        Ok(json!({
+            "ok": true,
+            "symbol": symbol,
+            "depth": d,
+            "stale": sync.skipped_lock_busy,
+            "count": items.len(),
+            "items": items,
+        }))
+    }
+
+    fn callees(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        limit: usize,
+    ) -> T3Result<Value> {
+        let (cg, sync) = CodeGraph::open_or_sync(&self.hub_dir, identity)?;
+        let d = u32::try_from(depth.clamp(1, 4)).unwrap_or(2);
+        let items = cg.callees(symbol, d, limit.clamp(1, 50))?;
+        Ok(json!({
+            "ok": true,
+            "symbol": symbol,
+            "depth": d,
+            "stale": sync.skipped_lock_busy,
+            "count": items.len(),
+            "items": items,
+        }))
+    }
+
+    fn impact(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        limit: usize,
+    ) -> T3Result<Value> {
+        let (cg, sync) = CodeGraph::open_or_sync(&self.hub_dir, identity)?;
+        let d = u32::try_from(depth.clamp(1, 4)).unwrap_or(3);
+        let mut report = cg.impact(symbol, d)?;
+        report.affected_symbols.truncate(limit.clamp(1, 50));
+        Ok(json!({
+            "ok": true,
+            "stale": sync.skipped_lock_busy,
+            "report": report,
+        }))
+    }
+
+    fn readonly_skeleton_summary(&self, identity: &VerifiedProjectIdentity) -> Option<String> {
+        self.readonly_skeleton_inner(identity)
     }
 }
 

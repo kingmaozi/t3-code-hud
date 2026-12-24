@@ -38,8 +38,20 @@ pub const TOOL_SKILL_READ: &str = "skill_read";
 pub const TOOL_MEMORY_EXPORT_SPEC: &str = "memory_export_spec";
 pub const TOOL_MEMORY_CANDIDATE_REVIEW: &str = "memory_candidate_review";
 pub const TOOL_MEMORY_TRANSCRIPT_SEARCH: &str = "memory_transcript_search";
+/// Unified fused search across project Memory Vault and local CodeGraph.
+pub const TOOL_CONTEXT_SEARCH: &str = "context_search";
+/// Search code symbols (functions, structs, classes, traits, tables) in local CodeGraph.
+pub const TOOL_CODEGRAPH_SEARCH: &str = "codegraph_search";
+/// Find incoming callers/references for a symbol in local CodeGraph.
+pub const TOOL_CODEGRAPH_CALLERS: &str = "codegraph_callers";
+/// Find outgoing callees/imports/RPC/SQL targets from a symbol in local CodeGraph.
+pub const TOOL_CODEGRAPH_CALLEES: &str = "codegraph_callees";
+/// Compute multi-hop blast-radius impact analysis for a symbol in local CodeGraph.
+pub const TOOL_CODEGRAPH_IMPACT: &str = "codegraph_impact";
+/// Report local CodeGraph index status, module skeleton, and structural health signals.
+pub const TOOL_CODEGRAPH_STATUS: &str = "codegraph_status";
 /// Complete list of active T3 Hub MCP tool names.
-pub const ACTIVE_TOOL_NAMES: [&str; 11] = [
+pub const ACTIVE_TOOL_NAMES: [&str; 17] = [
     TOOL_MEMORY_STATUS,
     TOOL_MEMORY_SEARCH,
     TOOL_MEMORY_READ,
@@ -49,6 +61,12 @@ pub const ACTIVE_TOOL_NAMES: [&str; 11] = [
     TOOL_MEMORY_EXPORT_SPEC,
     TOOL_MEMORY_CANDIDATE_REVIEW,
     TOOL_MEMORY_TRANSCRIPT_SEARCH,
+    TOOL_CONTEXT_SEARCH,
+    TOOL_CODEGRAPH_SEARCH,
+    TOOL_CODEGRAPH_CALLERS,
+    TOOL_CODEGRAPH_CALLEES,
+    TOOL_CODEGRAPH_IMPACT,
+    TOOL_CODEGRAPH_STATUS,
     TOOL_PLAN_UPDATE,
     TOOL_SKILL_READ,
 ];
@@ -277,6 +295,12 @@ mod tests {
                 "memory_export_spec",
                 "memory_candidate_review",
                 "memory_transcript_search",
+                "context_search",
+                "codegraph_search",
+                "codegraph_callers",
+                "codegraph_callees",
+                "codegraph_impact",
+                "codegraph_status",
                 "plan_update",
                 "skill_read",
             ]

@@ -21,8 +21,10 @@
 
 mod adapter;
 mod bench;
+mod codegraph_cmd;
 mod companion_cmd;
 mod council;
+mod dream_cmd;
 mod gate;
 mod hook_cmd;
 mod ops_cmd;
@@ -33,8 +35,8 @@ mod sync_cmd;
 mod system_cmd;
 
 use adapter::{
-    LocalPlanBackend, LocalSkillBackend, VaultMemoryAdapter, default_hub_dir, default_vault_dir,
-    open_vault, resolve_mcp_binding,
+    LocalCodeGraphBackend, LocalPlanBackend, LocalSkillBackend, VaultMemoryAdapter,
+    default_hub_dir, default_vault_dir, open_vault, resolve_mcp_binding,
 };
 use hook_cmd::{HookKind, run_hook_cli, run_stop_hook_cli};
 use serde::Deserialize;
@@ -78,6 +80,10 @@ fn main() -> ExitCode {
         Some("relay") => relay::run_relay_cmd(&args[1..]),
         Some("council") => council::run_council_cmd(&args[1..]),
         Some("hook") => run_hook_dispatch(&args[1..]),
+        Some("codegraph") => codegraph_cmd::run_codegraph_cmd(&args[1..]),
+        Some("context-pack") => codegraph_cmd::run_context_pack_cmd(&args[1..]),
+        Some("dream") => dream_cmd::run_dream_cmd(&args[1..]),
+        Some("defect") => dream_cmd::run_defect_cmd(&args[1..]),
         Some("memory") => run_memory_cmd(&args[1..]),
         Some("config") => ops_cmd::run_config_cmd(&args[1..]),
         Some("telemetry") => system_cmd::run_telemetry_cmd(&args[1..]),
@@ -129,6 +135,16 @@ fn print_help() {
     println!(
         "  t3-hub hook stop [--vault <dir> | --vault-dir <dir>] [--hub-dir <dir>] [--run-dir <dir>] [--home-dir <dir>]"
     );
+    println!(
+        "  t3-hub codegraph <index|status|search|callers|callees|impact|bloat> [--project-root <dir>] [--hub-dir <dir>] [--json]"
+    );
+    println!(
+        "  t3-hub context-pack [--project-root <dir>] [--query <q>] [--files a.rs,b.ts] [--budget 4000] [--out <file>] [--vault-dir <dir>] [--hub-dir <dir>] [--json]"
+    );
+    println!(
+        "  t3-hub dream <status|toggle|run|conflicts|resolve> [--project-root <dir>] [--vault-dir <dir>] [--json]"
+    );
+    println!("  t3-hub defect <list|mark> [--project-root <dir>] [--vault-dir <dir>] [--json]");
     println!("  t3-hub memory rpc [--vault <dir> | --vault-dir <dir>] [--embed-url <url>]");
     println!(
         "  t3-hub memory <search|save|consolidate|export-spec|candidate-review|overview|health|vector-stats|delete|rollback> [--vault <dir> | --vault-dir <dir>] [--embed-url <url>] [options]"
@@ -192,6 +208,10 @@ fn build_version_payload() -> serde_json::Value {
             "council": true,
             "hookStop": true,
             "mcpMemoryOnly": true,
+            "codegraph": true,
+            "contextPack": true,
+            "singleSourceDream": true,
+            "releaseDefectGate": true,
             "protocolExport": true,
             "retentionMaintenance": true,
         },
@@ -694,10 +714,12 @@ fn run_mcp_cmd(args: &[String]) -> ExitCode {
         .map(|id| id.canonical_root().to_string_lossy().into_owned());
     let plan_backend = LocalPlanBackend::new(hub_dir.join("task-plans"), bound_root_str);
     let skill_backend = LocalSkillBackend::new(hub_dir.clone());
+    let codegraph_backend = LocalCodeGraphBackend::new(hub_dir.clone());
 
     let mut server = McpServer::new(resolution.identity, Box::new(adapter))
         .with_binding_meta(resolution.source, resolution.reason)
         .with_hub_dir(hub_dir)
+        .with_codegraph_backend(Box::new(codegraph_backend))
         .with_plan_backend(Box::new(plan_backend))
         .with_skill_backend(Box::new(skill_backend))
         .with_memory_only(memory_only)

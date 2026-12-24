@@ -24,6 +24,57 @@ const RECORD_COLUMNS: &[(&str, &str)] = &[
     ("legacy_content_hash", "TEXT"),
 ];
 
+const V4_RECORD_COLUMNS: &[(&str, &str)] = &[
+    (
+        "source_origin",
+        "TEXT NOT NULL DEFAULT 'agent' CHECK (source_origin IN ('agent','companion_boss','dream','migrated'))",
+    ),
+    (
+        "defect_state",
+        "TEXT CHECK (defect_state IS NULL OR defect_state IN ('open','deferred','fixed','wontfix'))",
+    ),
+    (
+        "severity",
+        "TEXT CHECK (severity IS NULL OR severity IN ('critical','high','medium','low'))",
+    ),
+    (
+        "release_blocker",
+        "INTEGER NOT NULL DEFAULT 0 CHECK (release_blocker IN (0,1))",
+    ),
+    ("evidence_ref", "TEXT"),
+];
+
+const V4_TABLES_SQL: &str = "
+CREATE INDEX IF NOT EXISTS records_release_blockers
+    ON records(scope_key,lifecycle_state,defect_state,release_blocker);
+
+CREATE TABLE IF NOT EXISTS dream_state (
+    scope_key        TEXT PRIMARY KEY,
+    last_run_at_ms   INTEGER NOT NULL DEFAULT 0,
+    last_source_hash TEXT NOT NULL DEFAULT '',
+    last_record_gen  INTEGER NOT NULL DEFAULT 0,
+    auto_enabled     INTEGER NOT NULL DEFAULT 1 CHECK (auto_enabled IN (0,1)),
+    cooldown_secs    INTEGER NOT NULL DEFAULT 600 CHECK (cooldown_secs >= 0),
+    updated_at       TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS conflict_queue (
+    id                 TEXT PRIMARY KEY,
+    scope_key          TEXT NOT NULL,
+    existing_record_id TEXT NOT NULL REFERENCES records(id),
+    proposed_record_id TEXT NOT NULL REFERENCES records(id),
+    conflict_reason    TEXT NOT NULL,
+    summary            TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'open'
+        CHECK (status IN ('open','resolved_keep_old','resolved_accept_new','resolved_merged','dismissed')),
+    created_at         TEXT NOT NULL,
+    resolved_at        TEXT
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_conflict_queue_scope_status
+    ON conflict_queue(scope_key,status);
+";
+
 fn add_columns(c: &Connection, table: &str, columns: &[(&str, &str)]) -> T3Result<()> {
     let present = table_columns(c, table)?;
     for (name, ddl) in columns {
@@ -45,7 +96,7 @@ fn version(c: &Connection) -> T3Result<Option<String>> {
 
 pub(super) fn ensure_schema(db: &VaultDb, guard: &SafePathGuard, parent: &Path) -> T3Result<()> {
     let c = &db.conn;
-    if version(c)?.as_deref() == Some("3") {
+    if version(c)?.as_deref() == Some("4") {
         return backfill_fts_map_idempotent(c);
     }
     let state = if parent == Path::new(".") {
@@ -62,7 +113,36 @@ pub(super) fn ensure_schema(db: &VaultDb, guard: &SafePathGuard, parent: &Path) 
     run_in_immediate_tx(c, |c| {
         let v = version(c)?;
         match v.as_deref() {
-            Some("3") => return Ok(()),
+            Some("4") => return Ok(()),
+            Some("3") => {
+                // Additive v3 -> v4 upgrade: back up file-backed DB before DDL.
+                c.execute_batch(backup::VAULT_BACKUPS_STRICT_MIGRATION_SQL)
+                    .map_err(sqlite_err)?;
+                if c.path() != Some("") {
+                    let source = Connection::open_with_flags(
+                        &db.db_path,
+                        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                    )
+                    .map_err(sqlite_err)?;
+                    let dest = db.db_path.with_file_name(format!(
+                        "pre-v4-{}.sqlite",
+                        crate::time::generate_backup_id()
+                    ));
+                    let (receipt, file) = backup::backup_vacuum_into(&source, c, &dest)?;
+                    published = Some(file);
+                    put_meta(c, "v4_migration_backup_id", &receipt.id)?;
+                }
+                add_columns(c, "records", V4_RECORD_COLUMNS)?;
+                c.execute_batch(V4_TABLES_SQL).map_err(sqlite_err)?;
+                put_meta(c, "engineering_version", "4")?;
+                if version(c)?.as_deref() != Some("4") {
+                    return Err(T3Error::Sqlite(
+                        "failed to publish engineering version 4".into(),
+                    ));
+                }
+                backfill_fts_map_idempotent(c)?;
+                return Ok(());
+            }
             None | Some("0" | "1" | "2") => (),
             _ => return Err(T3Error::Sqlite("unsupported engineering version".into())),
         }
@@ -103,6 +183,8 @@ pub(super) fn ensure_schema(db: &VaultDb, guard: &SafePathGuard, parent: &Path) 
         c.execute_batch(include_str!("engineering.sql"))
             .map_err(sqlite_err)?;
         add_columns(c, "records", RECORD_COLUMNS)?;
+        add_columns(c, "records", V4_RECORD_COLUMNS)?;
+        c.execute_batch(V4_TABLES_SQL).map_err(sqlite_err)?;
         if legacy {
             add_columns(c, "memories", &MIGRATION_COLUMNS)?;
             c.execute_batch(include_str!("retire.sql"))
@@ -127,8 +209,8 @@ pub(super) fn ensure_schema(db: &VaultDb, guard: &SafePathGuard, parent: &Path) 
             "CREATE VIEW memories AS SELECT {MEMORY_SELECT_COLS} FROM {RECORD_SOURCE}"
         ))
         .map_err(sqlite_err)?;
-        put_meta(c, "engineering_version", "3")?;
-        if version(c)?.as_deref() != Some("3") {
+        put_meta(c, "engineering_version", "4")?;
+        if version(c)?.as_deref() != Some("4") {
             return Err(T3Error::Sqlite(
                 "failed to publish engineering version".into(),
             ));

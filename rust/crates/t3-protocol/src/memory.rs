@@ -1014,6 +1014,10 @@ memory_enum!(EvidenceState { Verified=>"verified", Drifted=>"drifted", Unverifie
 memory_enum!(VaultTier { Verified=>"verified", Candidate=>"candidate" });
 memory_enum!(EdgeType { DependsOn=>"depends_on", Supersedes=>"supersedes", Contradicts=>"contradicts", References=>"references", SubsystemLink=>"subsystem_link" });
 memory_enum!(ReviewAction { List=>"list", Approve=>"approve", Reject=>"reject", Audit=>"audit" });
+memory_enum!(SourceOrigin { Agent=>"agent", CompanionBoss=>"companion_boss", Dream=>"dream", Migrated=>"migrated" });
+memory_enum!(DefectState { Open=>"open", Deferred=>"deferred", Fixed=>"fixed", Wontfix=>"wontfix" });
+memory_enum!(DefectSeverity { Critical=>"critical", High=>"high", Medium=>"medium", Low=>"low" });
+memory_enum!(ConflictStatus { Open=>"open", ResolvedKeepOld=>"resolved_keep_old", ResolvedAcceptNew=>"resolved_accept_new", ResolvedMerged=>"resolved_merged", Dismissed=>"dismissed" });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1057,6 +1061,66 @@ pub struct RecordSpec {
     pub anchors: Option<Vec<CodeAnchor>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edges: Option<Vec<RecordEdge>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_origin: Option<SourceOrigin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defect_state: Option<DefectState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<DefectSeverity>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_blocker: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+}
+
+/// Single-source Dreaming state persisted per project scope in Vault A.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamState {
+    pub scope_key: String,
+    pub auto_enabled: bool,
+    pub cooldown_secs: u64,
+    pub last_run_at_ms: i64,
+    pub last_source_hash: String,
+    pub last_record_gen: i64,
+    pub current_record_gen: i64,
+    pub open_conflict_count: u64,
+    pub updated_at: String,
+}
+
+/// A conflict surfaced by single-source Dreaming for explicit boss decision
+/// (never silently overwritten).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictEntry {
+    pub id: String,
+    pub scope_key: String,
+    pub existing_record_id: String,
+    pub proposed_record_id: String,
+    pub existing_title: String,
+    pub proposed_title: String,
+    pub conflict_reason: String,
+    pub summary: String,
+    pub status: ConflictStatus,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+}
+
+/// High-risk or explicitly release-blocking skipped/open defect tracked in Vault A.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseBlockerDefect {
+    pub id: String,
+    pub title: String,
+    pub content: String,
+    pub defect_state: DefectState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<DefectSeverity>,
+    pub release_blocker: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    pub updated_at: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

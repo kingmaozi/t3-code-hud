@@ -29,6 +29,12 @@ pub struct Usage {
     pub output_tokens: u64,
 }
 impl Usage {
+    /// Returns prompt KV-cache hit rate (`cached_tokens / input_tokens`) when `input_tokens > 0`.
+    #[must_use]
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        crate::prompt_cache::cache_hit_ratio(self)
+    }
+
     fn from_json(u: &Value) -> Self {
         let count = |key: &str| u[key].as_u64().unwrap_or_default();
         Self {

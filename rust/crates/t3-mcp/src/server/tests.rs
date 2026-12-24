@@ -1,5 +1,5 @@
 use super::*;
-use crate::backend::{MemoryBackend, PlanBackend, SkillBackend};
+use crate::backend::{CodeGraphBackend, MemoryBackend, PlanBackend, SkillBackend};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fs;
@@ -50,7 +50,11 @@ pub(super) struct MockState {
     pub(super) last_skill: Option<(String, Option<PathBuf>)>,
     pub(super) micro_index: Option<String>,
     pub(super) search_items: Vec<MemoryRecord>,
+    pub(super) session_start_items: Vec<MemoryRecord>,
     pub(super) write_response: Option<Value>,
+    pub(super) codegraph_skeleton: Option<String>,
+    pub(super) codegraph_symbols: Vec<Value>,
+    pub(super) last_codegraph_query: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -74,6 +78,25 @@ impl MemoryBackend for MockBackend {
             ok: true,
             project_slug: Some("demo".to_owned()),
             items: st.search_items.clone(),
+            error: None,
+        }
+    }
+
+    fn session_start(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        _req: &SearchRequest,
+    ) -> SearchResponse {
+        let st = self.state.borrow();
+        let items = if st.session_start_items.is_empty() {
+            st.search_items.clone()
+        } else {
+            st.session_start_items.clone()
+        };
+        SearchResponse {
+            ok: true,
+            project_slug: Some("demo".to_owned()),
+            items,
             error: None,
         }
     }
@@ -173,6 +196,92 @@ impl SkillBackend for MockBackend {
             identity.map(|i| i.canonical_root().to_path_buf()),
         ));
         Ok(json!({ "slug": slug, "content": "# Skill", "relativePath": relative_path }))
+    }
+}
+
+impl CodeGraphBackend for MockBackend {
+    fn status(&self, identity: &VerifiedProjectIdentity, refresh: bool) -> T3Result<Value> {
+        Ok(json!({
+            "ok": true,
+            "projectSlug": identity.canonical_slug(),
+            "refreshed": refresh,
+            "fileCount": 12,
+            "symbolCount": 88,
+            "edgeCount": 140,
+        }))
+    }
+
+    fn search(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        query: &str,
+        _kind: Option<&str>,
+        _path_prefix: Option<&str>,
+        limit: usize,
+    ) -> T3Result<Value> {
+        let mut st = self.state.borrow_mut();
+        st.last_codegraph_query = Some(query.to_owned());
+        let mut items = st.codegraph_symbols.clone();
+        items.truncate(limit);
+        Ok(json!({
+            "ok": true,
+            "query": query,
+            "items": items,
+        }))
+    }
+
+    fn callers(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        _limit: usize,
+    ) -> T3Result<Value> {
+        Ok(json!({
+            "ok": true,
+            "symbol": symbol,
+            "depth": depth,
+            "items": [
+                { "srcName": "handle_rpc", "srcRelPath": "src/rpc.rs", "edgeKind": "calls", "line": 42 }
+            ]
+        }))
+    }
+
+    fn callees(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        _limit: usize,
+    ) -> T3Result<Value> {
+        Ok(json!({
+            "ok": true,
+            "symbol": symbol,
+            "depth": depth,
+            "items": [
+                { "dstName": "persist_state", "dstRelPath": "src/store.rs", "edgeKind": "calls", "line": 77 }
+            ]
+        }))
+    }
+
+    fn impact(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        symbol: &str,
+        depth: usize,
+        _limit: usize,
+    ) -> T3Result<Value> {
+        Ok(json!({
+            "ok": true,
+            "target": symbol,
+            "depth": depth,
+            "affectedFiles": ["src/rpc.rs", "src/main.rs"],
+            "affectedModules": ["src"],
+        }))
+    }
+
+    fn readonly_skeleton_summary(&self, _identity: &VerifiedProjectIdentity) -> Option<String> {
+        self.state.borrow().codegraph_skeleton.clone()
     }
 }
 

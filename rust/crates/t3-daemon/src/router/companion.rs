@@ -20,6 +20,8 @@ impl HubRouter {
         self.check_companion_plugin_gate()?;
         let invalid = || err_json("INVALID_PARAMS", "Missing or conflicting companion scope");
         if (action.starts_with("companion:wiki:")
+            || action.starts_with("companion:dream:")
+            || action.starts_with("companion:memory:")
             || action.starts_with("companion:fleet:")
             || action.starts_with("companion:bus:"))
             && p["scope"].is_object()
@@ -40,6 +42,12 @@ impl HubRouter {
             "companion:wiki:dismissAlert"
                 | "companion:wiki:compile"
                 | "companion:wiki:boundarySet"
+                | "companion:dream:status"
+                | "companion:dream:toggle"
+                | "companion:dream:run"
+                | "companion:dream:conflicts"
+                | "companion:dream:resolve"
+                | "companion:memory:migrateCompanion"
                 | "companion:fleet:watched"
                 | "companion:fleet:resolveCard"
                 | "companion:fleet:setMode"
@@ -85,6 +93,12 @@ impl HubRouter {
             | "companion:wiki:dismissAlert"
             | "companion:wiki:compile"
             | "companion:wiki:boundarySet"
+            | "companion:dream:status"
+            | "companion:dream:toggle"
+            | "companion:dream:run"
+            | "companion:dream:conflicts"
+            | "companion:dream:resolve"
+            | "companion:memory:migrateCompanion"
             | "companion:fleet:snapshot"
             | "companion:fleet:watched"
             | "companion:fleet:resolveCard"
@@ -126,6 +140,12 @@ impl HubRouter {
                 "companion:wiki:dismissAlert"
                     | "companion:wiki:compile"
                     | "companion:wiki:boundarySet"
+                    | "companion:dream:status"
+                    | "companion:dream:toggle"
+                    | "companion:dream:run"
+                    | "companion:dream:conflicts"
+                    | "companion:dream:resolve"
+                    | "companion:memory:migrateCompanion"
                     | "companion:fleet:watched"
                     | "companion:fleet:resolveCard"
                     | "companion:fleet:setMode"

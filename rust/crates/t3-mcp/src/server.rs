@@ -22,7 +22,7 @@ pub use tool_defs::{
     bounded_memory_limit, is_allowed_in_memory_only, tool_definitions,
 };
 
-use crate::backend::{MemoryBackend, PlanBackend, SkillBackend};
+use crate::backend::{CodeGraphBackend, MemoryBackend, PlanBackend, SkillBackend};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -31,9 +31,11 @@ use t3_core::{T3Result, VerifiedProjectIdentity};
 use t3_protocol::mcp::{
     CallToolParams, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE,
     JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
-    TOOL_MEMORY_CANDIDATE_REVIEW, TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC,
-    TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK, TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS,
-    TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE, TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
+    TOOL_CODEGRAPH_CALLEES, TOOL_CODEGRAPH_CALLERS, TOOL_CODEGRAPH_IMPACT, TOOL_CODEGRAPH_SEARCH,
+    TOOL_CODEGRAPH_STATUS, TOOL_CONTEXT_SEARCH, TOOL_MEMORY_CANDIDATE_REVIEW,
+    TOOL_MEMORY_CONSOLIDATE, TOOL_MEMORY_EXPORT_SPEC, TOOL_MEMORY_READ, TOOL_MEMORY_ROLLBACK,
+    TOOL_MEMORY_SEARCH, TOOL_MEMORY_STATUS, TOOL_MEMORY_TRANSCRIPT_SEARCH, TOOL_MEMORY_WRITE,
+    TOOL_PLAN_UPDATE, TOOL_SKILL_READ,
 };
 
 #[cfg(unix)]
@@ -55,6 +57,7 @@ pub struct McpServer {
     binding_source: Option<String>,
     binding_reason: String,
     memory: Box<dyn MemoryBackend>,
+    codegraph: Option<Box<dyn CodeGraphBackend>>,
     plan: Option<Box<dyn PlanBackend>>,
     skill: Option<Box<dyn SkillBackend>>,
     hub_dir: Option<PathBuf>,
@@ -81,6 +84,7 @@ impl McpServer {
             binding_source: None,
             binding_reason,
             memory,
+            codegraph: None,
             plan: None,
             skill: None,
             hub_dir: None,
@@ -111,6 +115,13 @@ impl McpServer {
     #[must_use]
     pub fn with_hub_dir(mut self, hub_dir: impl Into<PathBuf>) -> Self {
         self.hub_dir = Some(hub_dir.into());
+        self
+    }
+
+    /// Attaches a [`CodeGraphBackend`] to handle `context_search` and `codegraph_*` tools.
+    #[must_use]
+    pub fn with_codegraph_backend(mut self, codegraph: Box<dyn CodeGraphBackend>) -> Self {
+        self.codegraph = Some(codegraph);
         self
     }
 
@@ -388,14 +399,36 @@ impl McpServer {
         );
 
         let access = self.current_memory_access();
-        if access.enabled
-            && access.state == "enabled"
-            && let Some(identity) = &self.identity
+        if let Some(identity) = &self.identity
             && identity.verify_unchanged().is_ok()
-            && let Some(instructions) = self.memory.micro_index(identity)
-            && !instructions.trim().is_empty()
         {
-            result.insert("instructions".to_owned(), Value::String(instructions));
+            let mut blocks: Vec<String> = Vec::new();
+            if access.enabled
+                && access.state == "enabled"
+                && let Some(mem_idx) = self.memory.micro_index(identity)
+                && !mem_idx.trim().is_empty()
+            {
+                blocks.push(mem_idx);
+            }
+            if let Some(cg) = &self.codegraph
+                && let Some(skel) = cg.readonly_skeleton_summary(identity)
+                && !skel.trim().is_empty()
+            {
+                blocks.push(skel);
+                blocks.push(
+                    "Tip: Call context_search(query, projectRoot) first for fused rules/pitfalls + symbol/caller lookup."
+                        .to_owned(),
+                );
+            }
+            if !blocks.is_empty() {
+                let mut combined = blocks.join("\n\n");
+                if let Some((end, _)) = combined.char_indices().nth(1800) {
+                    combined.truncate(end);
+                }
+                if !combined.trim().is_empty() {
+                    result.insert("instructions".to_owned(), Value::String(combined));
+                }
+            }
         }
 
         JsonRpcResponse::ok(req.id.clone(), Value::Object(result))
@@ -453,6 +486,12 @@ impl McpServer {
             TOOL_MEMORY_EXPORT_SPEC
             | TOOL_MEMORY_CANDIDATE_REVIEW
             | TOOL_MEMORY_TRANSCRIPT_SEARCH => self.call_engineering(&call_params.name, &args),
+            TOOL_CONTEXT_SEARCH => self.call_context_search(&args),
+            TOOL_CODEGRAPH_SEARCH => self.call_codegraph_search(&args),
+            TOOL_CODEGRAPH_CALLERS => self.call_codegraph_callers(&args),
+            TOOL_CODEGRAPH_CALLEES => self.call_codegraph_callees(&args),
+            TOOL_CODEGRAPH_IMPACT => self.call_codegraph_impact(&args),
+            TOOL_CODEGRAPH_STATUS => self.call_codegraph_status(&args),
             TOOL_PLAN_UPDATE => self.call_plan_update(&args),
             TOOL_SKILL_READ => self.call_skill_read(&args),
             unknown => {

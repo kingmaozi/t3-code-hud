@@ -12,6 +12,7 @@ name = "t3-hub"
 path = "src/main.rs"
 
 [dependencies]
+t3-codegraph.workspace = true
 t3-companion.workspace = true
 regex.workspace = true
 rusqlite.workspace = true

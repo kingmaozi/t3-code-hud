@@ -5,18 +5,19 @@ use super::access_hints::{
     attach_runtime_hints, is_t3_code_runtime, read_t3_runtime_hints_payload,
 };
 use super::tool_defs::{
-    compact_search_response, json_error_result, json_text_result, optional_bool_arg,
-    optional_string_arg, parse_limit_value, parse_scope_options, parse_tags_arg,
+    SEARCH_CONTENT_MAX_CHARS, compact_search_response, json_error_result, json_text_result,
+    optional_bool_arg, optional_string_arg, parse_limit_value, parse_scope_options, parse_tags_arg,
     resolve_query_scope_filter,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use t3_core::{T3Error, T3Result, VerifiedProjectIdentity};
 use t3_protocol::mcp::CallToolResult;
 use t3_protocol::memory::{
-    ConsolidateRequest, MemoryModule, MemoryScope, RollbackRequest, SaveRequest, ScopeFilter,
-    SearchRequest,
+    ConsolidateRequest, MemoryModule, MemoryRecord, MemoryScope, RollbackRequest, SaveRequest,
+    ScopeFilter, SearchRequest, is_pinned_or_core,
 };
 
 impl McpServer {
@@ -590,5 +591,383 @@ impl McpServer {
             Ok(val) => json_text_result(&val),
             Err(err) => CallToolResult::error(err.to_string()),
         }
+    }
+
+    pub(super) fn call_context_search(&self, args: &Value) -> CallToolResult {
+        let identity = match self.resolve_bound_identity(args) {
+            Ok(id) => id,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let (explicit_scope, explicit_filter) = match parse_scope_options(args) {
+            Ok(s) => s,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let query = match args.get("query") {
+            Some(Value::String(q)) if !q.trim().is_empty() => q.trim().to_owned(),
+            Some(Value::String(_)) | None | Some(Value::Null) => {
+                return CallToolResult::error("query required");
+            }
+            Some(_) => return CallToolResult::error("query must be a string"),
+        };
+
+        let include_memory = match optional_bool_arg(args, "includeMemory") {
+            Ok(v) => v.unwrap_or(true),
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let include_code = match optional_bool_arg(args, "includeCode") {
+            Ok(v) => v.unwrap_or(true),
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let include_callers = match optional_bool_arg(args, "includeCallers") {
+            Ok(v) => v.unwrap_or(true),
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let kind = match optional_string_arg(args, "kind") {
+            Ok(v) => v,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let path_prefix = match optional_string_arg(args, "pathPrefix") {
+            Ok(v) => v,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+
+        let limit = match args.get("limit") {
+            None | Some(Value::Null) => 8_usize,
+            Some(v) => parse_limit_value(Some(v)) as usize,
+        };
+        // Hard-protect >= 20% of memory slots (minimum 1) for constraints/pinned/pitfalls.
+        let min_guard_slots = limit.div_ceil(5).max(1);
+        let canonical_root = identity.canonical_root().to_string_lossy().into_owned();
+        let scope_filter = resolve_query_scope_filter(explicit_scope, explicit_filter);
+
+        let memory_access = self.current_memory_access();
+        let memory_enabled =
+            include_memory && memory_access.enabled && memory_access.state == "enabled";
+
+        let mut guardrails: Vec<Value> = Vec::new();
+        let mut memories: Vec<Value> = Vec::new();
+        let mut drift_warnings: Value = Value::Array(Vec::new());
+
+        if memory_enabled {
+            let mem_req = SearchRequest {
+                project_root: Some(canonical_root.clone()),
+                project_slug: None,
+                query: Some(query.clone()),
+                module: None,
+                scope: None,
+                scope_filter: Some(scope_filter),
+                id: None,
+                limit: Some(u32::try_from(limit).unwrap_or(20)),
+                min_cosine: Some(0.35),
+                check_code_anchors: Some(true),
+                track_hits: Some(false),
+                include_history: false,
+                include_candidates: false,
+                track_read: None,
+            };
+            let detailed = self.memory.search_detailed(identity, &mem_req);
+            if let Ok(dw) = serde_json::to_value(&detailed.drift_warnings) {
+                drift_warnings = dw;
+            }
+
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            let mut raw_guardrails: Vec<MemoryRecord> = Vec::new();
+            let mut raw_regular: Vec<MemoryRecord> = Vec::new();
+
+            if detailed.response.ok {
+                for item in detailed.response.items {
+                    if !seen_ids.insert(item.id.clone()) {
+                        continue;
+                    }
+                    if is_guardrail_record(&item) {
+                        raw_guardrails.push(item);
+                    } else {
+                        raw_regular.push(item);
+                    }
+                }
+            }
+
+            // Guarantee >= 20% redline/pitfall quota even when query hits are mostly architecture/topics.
+            if raw_guardrails.len() < min_guard_slots {
+                let guard_req = SearchRequest {
+                    project_root: Some(canonical_root.clone()),
+                    project_slug: None,
+                    query: None,
+                    module: None,
+                    scope: None,
+                    scope_filter: Some(scope_filter),
+                    id: None,
+                    limit: Some(12),
+                    min_cosine: None,
+                    check_code_anchors: Some(false),
+                    track_hits: Some(false),
+                    include_history: false,
+                    include_candidates: false,
+                    track_read: None,
+                };
+                let ss = self.memory.session_start(identity, &guard_req);
+                if ss.ok {
+                    let mut extra: Vec<MemoryRecord> = ss
+                        .items
+                        .into_iter()
+                        .filter(|r| is_guardrail_record(r) && !seen_ids.contains(&r.id))
+                        .collect();
+                    extra.sort_by_key(guardrail_priority);
+                    for rec in extra {
+                        if raw_guardrails.len() >= min_guard_slots {
+                            break;
+                        }
+                        if seen_ids.insert(rec.id.clone()) {
+                            raw_guardrails.push(rec);
+                        }
+                    }
+                }
+            }
+
+            raw_guardrails.truncate(limit);
+            let regular_cap = limit.saturating_sub(raw_guardrails.len());
+            raw_regular.truncate(regular_cap);
+
+            guardrails = raw_guardrails
+                .into_iter()
+                .map(compact_record_value)
+                .collect();
+            memories = raw_regular.into_iter().map(compact_record_value).collect();
+        }
+
+        let mut codegraph_available = false;
+        let mut code_symbols: Value = Value::Array(Vec::new());
+        let mut top_callers: Vec<Value> = Vec::new();
+        let mut codegraph_error: Option<String> = None;
+
+        if include_code && let Some(cg) = &self.codegraph {
+            match cg.search(
+                identity,
+                &query,
+                kind.as_deref(),
+                path_prefix.as_deref(),
+                limit,
+            ) {
+                Ok(val) => {
+                    codegraph_available = true;
+                    let items = val
+                        .get("items")
+                        .cloned()
+                        .or_else(|| val.as_array().map(|a| Value::Array(a.clone())))
+                        .unwrap_or_else(|| Value::Array(Vec::new()));
+
+                    if include_callers && let Some(arr) = items.as_array() {
+                        for sym in arr.iter().take(2) {
+                            let sym_key = sym
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .or_else(|| sym.get("qualifiedName").and_then(Value::as_str))
+                                .or_else(|| sym.get("name").and_then(Value::as_str));
+                            if let Some(key) = sym_key
+                                && !key.is_empty()
+                                && let Ok(callers_val) = cg.callers(identity, key, 1, 6)
+                            {
+                                top_callers.push(json!({
+                                    "symbol": sym.get("qualifiedName").or_else(|| sym.get("name")).cloned().unwrap_or(Value::String(key.to_owned())),
+                                    "relPath": sym.get("relPath").cloned().unwrap_or(Value::Null),
+                                    "lineStart": sym.get("lineStart").cloned().unwrap_or(Value::Null),
+                                    "callers": callers_val.get("items").cloned().unwrap_or(callers_val),
+                                }));
+                            }
+                        }
+                    }
+                    code_symbols = items;
+                }
+                Err(err) => {
+                    codegraph_error = Some(err.to_string());
+                }
+            }
+        }
+
+        let mut payload = json!({
+            "ok": true,
+            "query": query,
+            "projectRoot": canonical_root,
+            "memoryEnabled": memory_enabled,
+            "guardrailQuota": min_guard_slots,
+            "guardrails": guardrails,
+            "memories": memories,
+            "driftWarnings": drift_warnings,
+            "codegraphAvailable": codegraph_available,
+            "codeSymbols": code_symbols,
+            "topCallers": top_callers,
+        });
+        if let Some(err) = codegraph_error {
+            payload["codegraphError"] = Value::String(err);
+        }
+        json_text_result(&payload)
+    }
+
+    pub(super) fn call_codegraph_search(&self, args: &Value) -> CallToolResult {
+        let Some(cg) = &self.codegraph else {
+            return CallToolResult::error("CodeGraph backend is unavailable");
+        };
+        let identity = match self.resolve_bound_identity(args) {
+            Ok(id) => id,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let query = match args.get("query") {
+            Some(Value::String(q)) if !q.trim().is_empty() => q.trim(),
+            Some(Value::String(_)) | None | Some(Value::Null) => {
+                return CallToolResult::error("query required");
+            }
+            Some(_) => return CallToolResult::error("query must be a string"),
+        };
+        let kind = match optional_string_arg(args, "kind") {
+            Ok(v) => v,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let path_prefix = match optional_string_arg(args, "pathPrefix") {
+            Ok(v) => v,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let limit = parse_bounded_usize(args.get("limit"), 12, 1, 50);
+
+        match cg.search(
+            identity,
+            query,
+            kind.as_deref(),
+            path_prefix.as_deref(),
+            limit,
+        ) {
+            Ok(val) => json_text_result(&val),
+            Err(err) => CallToolResult::error(err.to_string()),
+        }
+    }
+
+    pub(super) fn call_codegraph_callers(&self, args: &Value) -> CallToolResult {
+        let Some(cg) = &self.codegraph else {
+            return CallToolResult::error("CodeGraph backend is unavailable");
+        };
+        let identity = match self.resolve_bound_identity(args) {
+            Ok(id) => id,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let symbol = match args.get("symbol") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+            _ => return CallToolResult::error("symbol required"),
+        };
+        let depth = parse_bounded_usize(args.get("depth"), 2, 1, 4);
+        let limit = parse_bounded_usize(args.get("limit"), 20, 1, 50);
+        match cg.callers(identity, symbol, depth, limit) {
+            Ok(val) => json_text_result(&val),
+            Err(err) => CallToolResult::error(err.to_string()),
+        }
+    }
+
+    pub(super) fn call_codegraph_callees(&self, args: &Value) -> CallToolResult {
+        let Some(cg) = &self.codegraph else {
+            return CallToolResult::error("CodeGraph backend is unavailable");
+        };
+        let identity = match self.resolve_bound_identity(args) {
+            Ok(id) => id,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let symbol = match args.get("symbol") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+            _ => return CallToolResult::error("symbol required"),
+        };
+        let depth = parse_bounded_usize(args.get("depth"), 2, 1, 4);
+        let limit = parse_bounded_usize(args.get("limit"), 20, 1, 50);
+        match cg.callees(identity, symbol, depth, limit) {
+            Ok(val) => json_text_result(&val),
+            Err(err) => CallToolResult::error(err.to_string()),
+        }
+    }
+
+    pub(super) fn call_codegraph_impact(&self, args: &Value) -> CallToolResult {
+        let Some(cg) = &self.codegraph else {
+            return CallToolResult::error("CodeGraph backend is unavailable");
+        };
+        let identity = match self.resolve_bound_identity(args) {
+            Ok(id) => id,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let symbol = match args.get("symbol") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+            _ => return CallToolResult::error("symbol required"),
+        };
+        let depth = parse_bounded_usize(args.get("depth"), 3, 1, 4);
+        let limit = parse_bounded_usize(args.get("limit"), 25, 1, 50);
+        match cg.impact(identity, symbol, depth, limit) {
+            Ok(val) => json_text_result(&val),
+            Err(err) => CallToolResult::error(err.to_string()),
+        }
+    }
+
+    pub(super) fn call_codegraph_status(&self, args: &Value) -> CallToolResult {
+        let Some(cg) = &self.codegraph else {
+            return CallToolResult::error("CodeGraph backend is unavailable");
+        };
+        let identity = match self.resolve_bound_identity(args) {
+            Ok(id) => id,
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        let refresh = match optional_bool_arg(args, "refresh") {
+            Ok(v) => v.unwrap_or(false),
+            Err(err) => return CallToolResult::error(err.to_string()),
+        };
+        match cg.status(identity, refresh) {
+            Ok(val) => json_text_result(&val),
+            Err(err) => CallToolResult::error(err.to_string()),
+        }
+    }
+}
+
+fn is_guardrail_record(record: &MemoryRecord) -> bool {
+    is_pinned_or_core(record)
+        || matches!(
+            record.module,
+            MemoryModule::Constraints | MemoryModule::Pitfalls
+        )
+}
+
+fn guardrail_priority(record: &MemoryRecord) -> u8 {
+    if is_pinned_or_core(record) {
+        0
+    } else if record.module == MemoryModule::Constraints {
+        1
+    } else if record.module == MemoryModule::Pitfalls {
+        2
+    } else {
+        3
+    }
+}
+
+fn compact_record_value(mut item: MemoryRecord) -> Value {
+    item.history.clear();
+    let mut truncated = false;
+    if let Some((end, _)) = item.content.char_indices().nth(SEARCH_CONTENT_MAX_CHARS) {
+        item.content.truncate(end);
+        truncated = true;
+    }
+    let mut val = json!(item);
+    if truncated {
+        val["truncated"] = Value::Bool(true);
+    }
+    val
+}
+
+fn parse_bounded_usize(raw: Option<&Value>, default: usize, min: usize, max: usize) -> usize {
+    match raw {
+        Some(Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                usize::try_from(u).unwrap_or(max).clamp(min, max)
+            } else if let Some(i) = n.as_i64() {
+                if i <= 0 {
+                    default
+                } else {
+                    usize::try_from(i).unwrap_or(max).clamp(min, max)
+                }
+            } else {
+                default
+            }
+        }
+        _ => default,
     }
 }

@@ -739,6 +739,32 @@ impl<'a> Analysis<'a> {
         } else {
             ""
         };
+        let ordered_evidence = match &data {
+            Value::Object(map) => crate::prompt_cache::format_map_three_zone(
+                map,
+                &[
+                    "lockedConstraints",
+                    "strategy",
+                    "privateWiki",
+                    "workspace",
+                    "subagentSummaries",
+                    "grillState",
+                    "chatHistory",
+                ],
+                &[
+                    "mode",
+                    "workingState",
+                    "summaries",
+                    "pointers",
+                    "humanTimeline",
+                    "mainReplies",
+                    "liveStreamingPreview",
+                    "diff",
+                    "text",
+                ],
+            ),
+            other => other.to_string(),
+        };
         Ok(format!(
             "{policy}{CTO_SPEAK_RULE}{anti_bloat}{mode_rule}{symptoms_rule}{armory_rule}{wiki_rule}{bot_rules}{tab_rule}{supervision_tab_rule}{grill_rule}text 是面向老板的正文。只读核查，可通过 NeedRead 核实代码、diff 和文件。严守禁止项，绝不猜测、改写或展开占位符。只输出一个 JSON。schema_version 必须为 3。suggested_reply 仅供人工采纳，40～160 字。{DRAFT_FORMAT}
 mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗漏、跑偏、未实测项和职责膨胀；不凭行数下结论。完结无需继续督促时返回 complete、ready_to_close，只要不是 waiting_user、非 insufficient_evidence（证据充足）且非执行核验模式，仍必须输出一条有上下文依据的 40～160 字大白话 suggested_reply，严禁偷懒留 null（insufficient_evidence 保持 suggested_reply 为 null）。输入非空时结合 liveActivity、liveStreamingPreview 和现场证据回答进度，讨论范围、权限、异常和验收。strategy.mode 为 active 时主动讨论未定边界，stable 时只提示关键问题。
@@ -746,7 +772,7 @@ mode=director 时，输入为空做轮末巡检，结合 bloatSignals 检查遗�
             prompts_v3::DISCUSSION_RULE,
             schema(),
             json!(self.clean(&ledger)?),
-            self.clean(&data.to_string())?
+            self.clean(&ordered_evidence)?
         ))
     }
     fn read(&mut self, req: Request, refs: &mut HashSet<String>) -> Result<(String, bool)> {

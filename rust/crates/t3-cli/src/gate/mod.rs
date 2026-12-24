@@ -59,6 +59,8 @@ struct GateOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     review_prompt_hints: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    release_blockers: Option<Vec<t3_protocol::memory::ReleaseBlockerDefect>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fusion: Option<FusionOutput>,
     file_count: usize,
     lines: usize,
@@ -151,6 +153,93 @@ fn home_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot resolve HOME directory for --log".to_owned())
 }
 
+fn configured_vault_dir() -> Option<PathBuf> {
+    if let Some(dir) = ["T3_MEMORY_VAULT_DIR", "T3_HUB_MEMORY_DIR"]
+        .into_iter()
+        .filter_map(env::var_os)
+        .find(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(dir);
+    }
+    home_dir()
+        .ok()
+        .map(|h| h.join(".t3").join("hub").join("memory"))
+}
+
+fn configured_hub_dir() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("T3_HUB_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        return Some(dir);
+    }
+    home_dir().ok().map(|h| h.join(".t3").join("hub"))
+}
+
+/// Strictly read-only query against Vault A for active open/deferred high-risk or
+/// release-blocking skipped defects bound to `project_root`.
+fn query_release_blockers_readonly(
+    project_root: &std::path::Path,
+) -> Vec<t3_protocol::memory::ReleaseBlockerDefect> {
+    let Some(vault_dir) = configured_vault_dir() else {
+        return Vec::new();
+    };
+    let db_path = vault_dir.join("index.sqlite");
+    if !fs::symlink_metadata(&db_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+    {
+        return Vec::new();
+    }
+    let Ok(identity) = t3_core::VerifiedProjectIdentity::bind(project_root) else {
+        return Vec::new();
+    };
+    let Ok(vault) = t3_memory::MemoryVault::open_readonly_offline(&vault_dir) else {
+        return Vec::new();
+    };
+    vault
+        .list_release_blockers_with_identity(&identity)
+        .unwrap_or_default()
+}
+
+/// Strictly read-only CodeGraph advisory hint for reviewers (cycles / oversized touched files).
+fn query_codegraph_bloat_hint(
+    project_root: &std::path::Path,
+    touched_files: &[String],
+) -> Option<String> {
+    let hub_dir = configured_hub_dir()?;
+    let identity = t3_core::VerifiedProjectIdentity::bind(project_root).ok()?;
+    let cg = t3_codegraph::CodeGraph::open_readonly_offline(&hub_dir, &identity)
+        .ok()
+        .flatten()?;
+    let bloat = cg.bloat_signals().ok()?;
+    let oversized_touched: Vec<String> = bloat
+        .oversized_files
+        .iter()
+        .filter(|f| touched_files.iter().any(|t| t == &f.rel_path))
+        .take(4)
+        .map(|f| format!("{}({}行)", f.rel_path, f.line_count))
+        .collect();
+    let mut parts = Vec::new();
+    if !bloat.module_cycles.is_empty() {
+        parts.push(format!("模块循环依赖={}组", bloat.module_cycles.len()));
+    }
+    if !oversized_touched.is_empty() {
+        parts.push(format!(
+            "本次改到超大文件=[{}]",
+            oversized_touched.join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "【CodeGraph 防臃肿雷达】{} — 审查时重点核查是否继续堆叠职责或引入新耦合",
+            parts.join("；")
+        ))
+    }
+}
+
 fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
     let parsed = args::parse_args(raw_args)?;
     let policy = fusion::load_validated_fusion_policy(parsed.no_fusion);
@@ -186,7 +275,19 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
         .as_deref()
         .map(|s| s.chars().take(12).collect());
 
-    let review_prompt_hints = verdict.review_prompt_hints.filter(|h| !h.is_empty());
+    let mut review_prompt_hints = verdict.review_prompt_hints.filter(|h| !h.is_empty());
+    if let Some(hints) = review_prompt_hints.as_mut()
+        && let Some(cg_hint) = query_codegraph_bloat_hint(&info.root, &info.files)
+    {
+        hints.push(cg_hint);
+    }
+
+    let release_blockers_found = if parsed.release {
+        query_release_blockers_readonly(&info.root)
+    } else {
+        Vec::new()
+    };
+    let hard_blocked_release = !release_blockers_found.is_empty();
 
     let fusion_out = if fusion_ctx.active {
         let is_gpt_or_frontend = parsed
@@ -222,16 +323,40 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
         author: parsed.author,
         round: parsed.round,
         release: if parsed.release { Some(true) } else { None },
-        lane: verdict.lane,
+        lane: if hard_blocked_release {
+            "BLOCKED_RELEASE_DEFECT"
+        } else {
+            verdict.lane
+        },
         review_stance: verdict.review_stance,
-        reviewer: verdict.reviewer,
-        fallback_reviewer: verdict.fallback_reviewer,
-        reason: verdict.reason,
+        reviewer: if hard_blocked_release {
+            None
+        } else {
+            verdict.reviewer
+        },
+        fallback_reviewer: if hard_blocked_release {
+            None
+        } else {
+            verdict.fallback_reviewer
+        },
+        reason: if hard_blocked_release {
+            format!(
+                "发版硬拦截：存在 {} 项未闭环的高危/发版阻断跳过问题，禁止发版；请先修复并用 `t3-hub defect mark --id <id> --state fixed` 闭环后再发版",
+                release_blockers_found.len()
+            )
+        } else {
+            verdict.reason
+        },
         regression_scope: verdict.regression_scope,
         fail_fast_rule: verdict.fail_fast_rule,
         re_review_note: verdict.re_review_note,
         consultant_trigger: verdict.consultant_trigger,
         review_prompt_hints,
+        release_blockers: if hard_blocked_release {
+            Some(release_blockers_found)
+        } else {
+            None
+        },
         fusion: fusion_out,
         file_count: info.files.len(),
         lines: info.total_lines,
@@ -289,6 +414,21 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
         .map_err(|err| format!("failed to serialize gate output: {err}"))?;
     println!("{json}");
 
+    if let Some(blockers) = out.release_blockers.as_ref()
+        && !blockers.is_empty()
+    {
+        for b in blockers {
+            eprintln!(
+                "RELEASE_BLOCKED: id={} state={} severity={} title={}",
+                b.id,
+                b.defect_state.as_str(),
+                b.severity.map_or("unspecified", |s| s.as_str()),
+                b.title
+            );
+        }
+        return Ok(ExitCode::from(3));
+    }
+
     if let (Some(expected), Some(true)) = (out.expected_hash.as_deref(), out.drift) {
         eprintln!(
             "DRIFT_DETECTED: expected={expected} actual={}",
@@ -328,5 +468,103 @@ mod tests {
         assert_eq!(js_number_value(Some(-0.0)), Value::Number(Number::from(0)));
         assert_eq!(js_number_value(Some(12.5)).to_string(), "12.5");
         assert_eq!(js_number_value(None), Value::Null);
+    }
+
+    #[test]
+    fn release_gate_hard_blocks_on_deferred_high_risk_defect_and_unblocks_after_fix()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::process::Command;
+        use t3_core::VerifiedProjectIdentity;
+        use t3_memory::MemoryVault;
+        use t3_protocol::memory::{
+            DefectSeverity, DefectState, MemoryModule, RecordSpec, SaveRequest, SourceOrigin,
+        };
+
+        let base = env::temp_dir().join(format!("t3-gate-release-block-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let vault_dir = base.join("vault");
+        fs::create_dir_all(&repo)?;
+        fs::create_dir_all(&vault_dir)?;
+
+        let run_git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()?;
+            assert!(st.success(), "git {args:?} failed");
+            Ok(())
+        };
+        run_git(&["init", "-q"])?;
+        run_git(&["config", "user.email", "test@local.invalid"])?;
+        run_git(&["config", "user.name", "Test User"])?;
+        fs::write(repo.join("app.rs"), "pub fn init() {}\n")?;
+        run_git(&["add", "."])?;
+        run_git(&["commit", "-q", "-m", "init"])?;
+        fs::write(repo.join("app.rs"), "pub fn init() { let _ = 1; }\n")?;
+
+        let identity = VerifiedProjectIdentity::bind(&repo)?;
+        let vault = MemoryVault::open_offline(&vault_dir)?;
+        let saved = vault.save_with_identity(
+            &identity,
+            &SaveRequest {
+                project_root: Some(identity.canonical_root().to_string_lossy().into_owned()),
+                project_slug: None,
+                id: None,
+                module: Some(MemoryModule::Pitfalls),
+                kind: Some("pitfall".to_owned()),
+                title: "高危跳过缺陷：并发扣款缺锁".to_owned(),
+                content: "并发扣款路径未加行锁，开发阶段临时跳过，上线前必须修复。".to_owned(),
+                agent: Some("claude".to_owned()),
+                tags: vec!["skipped-bug".to_owned()],
+                scope: None,
+                worktree_id: None,
+                branch_name: None,
+                supersedes_id: None,
+                conflict_guard: None,
+                auto_evolve: None,
+                record_history: None,
+                reject_protected_supersedes: None,
+                spec: RecordSpec {
+                    source_origin: Some(SourceOrigin::Agent),
+                    defect_state: Some(DefectState::Deferred),
+                    severity: Some(DefectSeverity::Critical),
+                    release_blocker: Some(true),
+                    evidence_ref: Some("app.rs:1".to_owned()),
+                    ..RecordSpec::default()
+                },
+            },
+        )?;
+        let defect_id = saved
+            .item
+            .as_ref()
+            .map(|i| i.id.clone())
+            .ok_or("missing saved defect")?;
+
+        // Direct read-only helper detects the blocker without creating/writing anything.
+        let ro_vault = MemoryVault::open_readonly_offline(&vault_dir)?;
+        let blockers = ro_vault.list_release_blockers_with_identity(&identity)?;
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].id, defect_id);
+
+        // Mark fixed -> unblocked.
+        vault.update_defect_state_with_identity(
+            &identity,
+            &defect_id,
+            DefectState::Fixed,
+            None,
+            Some(false),
+            Some("fixed-in-test"),
+        )?;
+        let ro_vault2 = MemoryVault::open_readonly_offline(&vault_dir)?;
+        assert!(
+            ro_vault2
+                .list_release_blockers_with_identity(&identity)?
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }

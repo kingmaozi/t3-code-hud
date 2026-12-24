@@ -270,6 +270,45 @@ impl Service {
                 let db = self.store(s, cfg, &mut slot)?;
                 wiki::boundary_set(db, s, &self.hub, p)?
             };
+            // Vault-A-First SSOT mirror: persist boss-confirmed/custom boundaries directly
+            // into Vault A, and retire them when obsoleted so Vault A never resurrects them.
+            if let Some(project_root) = root.as_deref()
+                && let Some(boundary) = res.get("boundary")
+            {
+                let boundary_id = boundary["boundaryId"].as_str().unwrap_or("");
+                match p["op"].as_str() {
+                    Some("customAdd" | "confirm") => {
+                        if let Some(plain) = boundary["plainText"].as_str()
+                            && !plain.trim().is_empty()
+                        {
+                            let trigger = boundary["triggerText"].as_str().unwrap_or("");
+                            let level = boundary["level"].as_str().unwrap_or("red");
+                            let content = if trigger.trim().is_empty() {
+                                plain.trim().to_owned()
+                            } else {
+                                format!("{} → {}", trigger.trim(), plain.trim())
+                            };
+                            let title: String = plain.trim().chars().take(60).collect();
+                            let _ = crate::memory::write_boss_boundary_to_vault(
+                                project_root,
+                                &self.hub,
+                                boundary_id,
+                                &title,
+                                &content,
+                                level,
+                            );
+                        }
+                    }
+                    Some("obsolete") => {
+                        let _ = crate::memory::retire_boss_boundary_in_vault(
+                            project_root,
+                            &self.hub,
+                            boundary_id,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             self.queue_connect_mirror_with_cfg(s, cfg, root.as_deref(), state);
             return Ok(res);
         }
@@ -293,6 +332,110 @@ impl Service {
         drop(slot);
         self.queue_connect_mirror_with_cfg(s, cfg, root.as_deref(), state);
         Ok(res)
+    }
+
+    /// Single-source Vault A Dreaming & Boss Conflict Queue RPC handlers.
+    pub(super) fn dream_request(
+        &self,
+        action: &str,
+        p: &Value,
+        s: &ScopeKey,
+        cfg: &Settings,
+    ) -> Result<Value> {
+        if s.environment_id != "local" || p["remote"] == true {
+            return Ok(json!({"ok": false, "code": "REMOTE_READONLY"}));
+        }
+        let state = p["statePath"]
+            .as_str()
+            .map(Path::new)
+            .or_else(|| self.state_path.get().map(PathBuf::as_path));
+        let Some(root) = Self::resolve_root(p, s, state)? else {
+            return Err(Error::Invalid);
+        };
+        let identity = t3_core::ProjectBinding::bind(&root).and_then(|b| b.resolve_identity())?;
+        let vault_dir = ["T3_MEMORY_VAULT_DIR", "T3_HUB_MEMORY_DIR"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.hub.join("memory"));
+
+        match action {
+            "companion:dream:status" => {
+                if !vault_dir.join("index.sqlite").is_file() {
+                    return Ok(json!({
+                        "ok": true,
+                        "available": false,
+                        "autoEnabled": true,
+                        "cooldownSecs": t3_memory::DEFAULT_DREAM_COOLDOWN_SECS,
+                        "openConflictCount": 0,
+                    }));
+                }
+                let vault = t3_memory::MemoryVault::open_readonly_offline(&vault_dir)?;
+                let st = vault.dream_status_with_identity(&identity)?;
+                Ok(json!({"ok": true, "available": true, "state": st}))
+            }
+            "companion:dream:toggle" => {
+                let auto_enabled = p.get("autoEnabled").and_then(Value::as_bool);
+                let cooldown_secs = p.get("cooldownSecs").and_then(Value::as_u64);
+                let vault = t3_memory::MemoryVault::open_offline(&vault_dir)?;
+                let st =
+                    vault.set_dream_config_with_identity(&identity, auto_enabled, cooldown_secs)?;
+                Ok(json!({"ok": true, "state": st}))
+            }
+            "companion:dream:run" => {
+                let force = p.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let vault = t3_memory::MemoryVault::open_offline(&vault_dir)?;
+                let res = vault.run_dream_pass_a_with_identity(
+                    &identity,
+                    t3_memory::DreamRunOptions {
+                        force,
+                        now_ms: None,
+                        extra_source_hash: None,
+                    },
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "companion:dream:conflicts" => {
+                if !vault_dir.join("index.sqlite").is_file() {
+                    return Ok(json!({"ok": true, "conflicts": []}));
+                }
+                let open_only = p.get("openOnly").and_then(Value::as_bool).unwrap_or(true);
+                let vault = t3_memory::MemoryVault::open_readonly_offline(&vault_dir)?;
+                let conflicts = vault.list_conflicts_with_identity(&identity, open_only)?;
+                Ok(json!({"ok": true, "conflicts": conflicts}))
+            }
+            "companion:dream:resolve" => {
+                let cid = string(p, "conflictId")?;
+                let res_str = string(p, "resolution")?;
+                let resolution = match res_str {
+                    "keep_old" | "resolved_keep_old" => {
+                        t3_protocol::memory::ConflictStatus::ResolvedKeepOld
+                    }
+                    "accept_new" | "resolved_accept_new" => {
+                        t3_protocol::memory::ConflictStatus::ResolvedAcceptNew
+                    }
+                    "merge" | "resolved_merged" => {
+                        t3_protocol::memory::ConflictStatus::ResolvedMerged
+                    }
+                    "dismiss" | "dismissed" => t3_protocol::memory::ConflictStatus::Dismissed,
+                    _ => return Err(Error::Invalid),
+                };
+                let merged = p.get("mergedContent").and_then(Value::as_str);
+                let vault = t3_memory::MemoryVault::open_offline(&vault_dir)?;
+                let entry =
+                    vault.resolve_conflict_with_identity(&identity, cid, resolution, merged)?;
+                Ok(json!({"ok": true, "conflict": entry}))
+            }
+            "companion:memory:migrateCompanion" => {
+                let mut slot = None;
+                let db = self.store(s, cfg, &mut slot)?;
+                let imported =
+                    crate::memory::import_companion_boundaries_to_vault(db, s, &root, &self.hub)?;
+                Ok(json!({"ok": true, "importedCount": imported}))
+            }
+            _ => Err(Error::Invalid),
+        }
     }
 }
 
@@ -521,6 +664,105 @@ pub fn run_once(service: &Service, stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// Single-Source Dreaming Pass A background tick across recently active local projects.
+///
+/// Pre-checks Vault A via `open_readonly_offline` first so disabled / cooldown /
+/// no-delta ticks perform zero writable opens or WAL mutations. When due, opens
+/// Vault A and runs deterministic Pass A (0 LLM tokens, never auto-overwrites conflicts).
+pub fn run_dream_once(service: &Service, stop: &AtomicBool) -> Result<()> {
+    let Some(path) = service.state_path.get() else {
+        return Ok(());
+    };
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let vault_dir = ["T3_MEMORY_VAULT_DIR", "T3_HUB_MEMORY_DIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| service.hub.join("memory"));
+    if !vault_dir.join("index.sqlite").is_file() {
+        return Ok(());
+    }
+    let Some(source) = open_readonly_sqlite(path)? else {
+        return Ok(());
+    };
+    let deleted = if sync::columns(&source, "projection_projects")?.contains("deleted_at") {
+        "AND p.deleted_at IS NULL"
+    } else {
+        ""
+    };
+    let rows = source
+        .prepare(&format!(
+            "SELECT DISTINCT coalesce(nullif(json_extract(t.payload_json,'$.worktreePath'),''),p.workspace_root)
+             FROM orchestration_v2_projection_threads t JOIN projection_projects p ON p.project_id=t.project_id
+             WHERE t.deleted_at IS NULL AND t.archived_at IS NULL {deleted} AND json_valid(t.payload_json)
+             AND t.updated_at>=strftime('%Y-%m-%dT%H:%M:%S.000Z','now','-30 minutes')
+             LIMIT 32"
+        ))?
+        .query_map([], |r| r.get::<_, Option<String>>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let mut seen_scopes = HashSet::new();
+    for root_opt in rows {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(root_str) = root_opt else {
+            continue;
+        };
+        let root = Path::new(&root_str);
+        if !root.is_absolute()
+            || root.parent().is_none()
+            || SafePathGuard::open_existing_dir_no_follow(root).is_err()
+        {
+            continue;
+        }
+        let Ok(identity) = t3_core::ProjectBinding::bind(root).and_then(|b| b.resolve_identity())
+        else {
+            continue;
+        };
+        let scope_dedup = format!(
+            "{}::{}",
+            identity.canonical_root().display(),
+            identity.worktree().worktree_id
+        );
+        if !seen_scopes.insert(scope_dedup) {
+            continue;
+        }
+        // Fast strictly-readonly pre-check before taking any RW handle.
+        let due = match t3_memory::MemoryVault::open_readonly_offline(&vault_dir)
+            .and_then(|v| v.dream_status_with_identity(&identity))
+        {
+            Ok(st) => {
+                if !st.auto_enabled {
+                    false
+                } else {
+                    let cooldown_ms = st.cooldown_secs.saturating_mul(1000) as i64;
+                    let cooldown_ok = st.last_run_at_ms <= 0
+                        || now_ms.saturating_sub(st.last_run_at_ms) >= cooldown_ms;
+                    let delta_ok =
+                        st.last_run_at_ms <= 0 || st.current_record_gen != st.last_record_gen;
+                    cooldown_ok && delta_ok
+                }
+            }
+            Err(_) => false,
+        };
+        if !due {
+            continue;
+        }
+        if let Ok(vault) = t3_memory::MemoryVault::open_offline(&vault_dir) {
+            let _ = vault
+                .run_dream_pass_a_with_identity(&identity, t3_memory::DreamRunOptions::default());
+        }
+    }
+    Ok(())
+}
+
 pub fn spawn(service: Arc<Service>, stop: Arc<AtomicBool>) -> Result<thread::JoinHandle<()>> {
     Ok(thread::Builder::new()
         .name("companion-wiki".into())
@@ -531,6 +773,9 @@ pub fn spawn(service: Arc<Service>, stop: Arc<AtomicBool>) -> Result<thread::Joi
                         return;
                     }
                     thread::sleep(Duration::from_millis(100));
+                }
+                if let Err(e) = run_dream_once(&service, &stop) {
+                    eprintln!("companion dream: {e}")
                 }
                 if let Err(e) = run_once(&service, &stop) {
                     eprintln!("companion wiki: {e}")

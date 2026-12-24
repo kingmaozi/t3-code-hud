@@ -91,7 +91,13 @@ impl MemoryVault {
     ) -> T3Result<SaveDetailedResponse> {
         self.require_writable()?;
         crate::schema::engineering::validate(&req.spec)?;
-        let structured = req.spec != Default::default();
+        let structured = req.spec.record_type.is_some()
+            || req.spec.subsystem.is_some()
+            || req.spec.evidence_state.is_some()
+            || req.spec.vault_tier.is_some()
+            || req.spec.payload.is_some()
+            || req.spec.anchors.is_some()
+            || req.spec.edges.is_some();
         let title = req.title.trim().to_owned();
         let content = req.content.clone();
         if title.is_empty() {

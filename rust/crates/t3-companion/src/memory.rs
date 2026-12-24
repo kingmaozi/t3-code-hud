@@ -191,16 +191,38 @@ fn boundaries(root: &Path, dir: &Path) -> Result<Vec<HubBoundaryRef>> {
     let identity = t3_core::ProjectBinding::bind(root).and_then(|b| b.resolve_identity())?;
     let vault = t3_memory::MemoryVault::open_readonly_offline(dir)?;
     // Default filters require active lifecycle and verified tier. Never include candidates or history.
-    let req = serde_json::from_value(serde_json::json!({"limit":100,"trackRead":false}))?;
+    let req = serde_json::from_value(serde_json::json!({"limit":120,"trackRead":false}))?;
     let mut guard = SessionVault::new(Config::default())?;
-    let mut out = vec![];
+
+    // Prioritize: 0 = release-blocking / high-risk defect, 1 = pinned / boss constraint,
+    // 2 = constraints, 3 = pitfalls, 4 = architecture / decision.
+    let mut ranked: Vec<(u8, String, HubBoundaryRef)> = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
     for m in vault.search_readonly_with_identity(&identity, &req)?.items {
         let module = serde_json::to_value(m.module)?;
-        if !(matches!(module.as_str(), Some("constraints" | "architecture"))
+        let is_blocker_defect = matches!(
+            m.spec.defect_state,
+            Some(
+                t3_protocol::memory::DefectState::Open | t3_protocol::memory::DefectState::Deferred
+            )
+        ) && (m.spec.release_blocker == Some(true)
             || matches!(
-                m.kind.as_str(),
-                "constraint" | "redline" | "boundary" | "architecture" | "decision"
-            ))
+                m.spec.severity,
+                Some(
+                    t3_protocol::memory::DefectSeverity::Critical
+                        | t3_protocol::memory::DefectSeverity::High
+                )
+            ));
+        let is_relevant_module = matches!(
+            module.as_str(),
+            Some("constraints" | "architecture" | "pitfalls")
+        ) || matches!(
+            m.kind.as_str(),
+            "constraint" | "redline" | "boundary" | "architecture" | "decision" | "pitfall"
+        ) || is_blocker_defect;
+
+        if !is_relevant_module
             || m.tags.iter().any(|s| {
                 matches!(
                     s.to_lowercase().as_str(),
@@ -213,25 +235,217 @@ fn boundaries(root: &Path, dir: &Path) -> Result<Vec<HubBoundaryRef>> {
                         | "已归档"
                 )
             })
-            || m.spec
-                .evidence_state
-                .is_some_and(|s| serde_json::to_value(s).is_ok_and(|v| v != "verified"))
+            || (!is_blocker_defect
+                && m.spec.source_origin != Some(t3_protocol::memory::SourceOrigin::CompanionBoss)
+                && m.spec
+                    .evidence_state
+                    .is_some_and(|s| serde_json::to_value(s).is_ok_and(|v| v != "verified")))
         {
             continue;
         }
+
+        // Fix L3 over-blocking: redact sensitive spans cleanly via `guard.clean` instead of
+        // silently dropping the entire legitimate rule when an L2 mask triggers. Only skip
+        // on hard L1 secret block (`Error::Blocked`).
         let raw = format!("{} · {}", m.title, m.content);
-        if !matches!(guard.redact(&format!("{} {} {}",m.id,m.kind,raw)),RedactionOutcome::Masked{kinds,..} if kinds.is_empty())
-        {
+        let safe_summary = match guard.clean(&raw) {
+            Ok(cleaned) => cleaned,
+            Err(Error::Blocked) => continue,
+            Err(err) => return Err(err),
+        };
+        if !seen_ids.insert(m.id.clone()) {
             continue;
         }
-        out.push(HubBoundaryRef {
-            id: m.id,
-            category: m.kind,
-            summary: raw.chars().take(180).collect(),
-        });
-        if out.len() == 12 {
+
+        let is_pinned_or_boss = t3_protocol::memory::is_pinned_or_core(&m)
+            || m.spec.source_origin == Some(t3_protocol::memory::SourceOrigin::CompanionBoss);
+        let priority = if is_blocker_defect {
+            0
+        } else if is_pinned_or_boss {
+            1
+        } else if module.as_str() == Some("constraints") {
+            2
+        } else if module.as_str() == Some("pitfalls") {
+            3
+        } else {
+            4
+        };
+        let category = if is_blocker_defect {
+            "release_blocker".to_owned()
+        } else {
+            m.kind.clone()
+        };
+        ranked.push((
+            priority,
+            m.id.clone(),
+            HubBoundaryRef {
+                id: m.id,
+                category,
+                summary: safe_summary.chars().take(180).collect(),
+            },
+        ));
+    }
+
+    // Deterministic sort (priority, id) keeps Zone 2 byte-identical for KV prompt cache!
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    const MAX_BOUNDARY_ITEMS: usize = 48;
+    const MAX_BOUNDARY_TOTAL_CHARS: usize = 8_000;
+    let mut out = Vec::with_capacity(ranked.len().min(MAX_BOUNDARY_ITEMS));
+    let mut total_chars = 0usize;
+    for (_, _, item) in ranked {
+        if out.len() >= MAX_BOUNDARY_ITEMS {
             break;
         }
+        let item_chars = item.summary.chars().count() + item.id.len() + item.category.len() + 16;
+        if !out.is_empty() && total_chars + item_chars > MAX_BOUNDARY_TOTAL_CHARS {
+            break;
+        }
+        total_chars += item_chars;
+        out.push(item);
     }
     Ok(out)
+}
+
+/// Vault-A-First write bridge: mirrors a boss-confirmed or custom boundary from
+/// Companion directly into Vault A (`source_origin = companion_boss`, `protected = 1`
+/// via `pinned` + `core` tags) so Vault A remains the Single Source of Truth.
+pub fn write_boss_boundary_to_vault(
+    root: &Path,
+    hub: &Path,
+    boundary_id: &str,
+    title: &str,
+    content: &str,
+    level: &str,
+) -> Result<Option<String>> {
+    let dir = configured_vault().unwrap_or_else(|| hub.join("memory"));
+    let identity = t3_core::ProjectBinding::bind(root).and_then(|b| b.resolve_identity())?;
+    let vault = t3_memory::MemoryVault::open_offline(&dir)?;
+    let mut tags = vec![
+        "pinned".to_owned(),
+        "core".to_owned(),
+        "companion-boss".to_owned(),
+    ];
+    if matches!(level, "red" | "amber") {
+        tags.push(format!("level:{level}"));
+    }
+    let evidence_ref = (!boundary_id.trim().is_empty())
+        .then(|| format!("companion-boundary:{}", boundary_id.trim()));
+    let req = t3_protocol::memory::SaveRequest {
+        project_root: Some(identity.canonical_root().to_string_lossy().into_owned()),
+        project_slug: None,
+        id: None,
+        module: Some(t3_protocol::memory::MemoryModule::Constraints),
+        kind: Some("boundary".to_owned()),
+        title: title.trim().to_owned(),
+        content: content.trim().to_owned(),
+        agent: Some("companion-boss".to_owned()),
+        tags,
+        scope: Some(t3_protocol::memory::MemoryScope::Shared),
+        worktree_id: None,
+        branch_name: None,
+        supersedes_id: None,
+        conflict_guard: None,
+        auto_evolve: None,
+        record_history: None,
+        reject_protected_supersedes: None,
+        spec: t3_protocol::memory::RecordSpec {
+            source_origin: Some(t3_protocol::memory::SourceOrigin::CompanionBoss),
+            evidence_ref,
+            ..t3_protocol::memory::RecordSpec::default()
+        },
+    };
+    let resp = vault.save_with_identity(&identity, &req)?;
+    Ok(resp.item.map(|i| i.id))
+}
+
+/// Retires the Vault A mirror corresponding to an obsoleted Companion boss boundary
+/// so Vault A never resurrects a boundary the boss explicitly retired.
+pub fn retire_boss_boundary_in_vault(root: &Path, hub: &Path, boundary_id: &str) -> Result<usize> {
+    if boundary_id.trim().is_empty() {
+        return Ok(0);
+    }
+    let dir = configured_vault().unwrap_or_else(|| hub.join("memory"));
+    if !dir.join("index.sqlite").is_file() {
+        return Ok(0);
+    }
+    let identity = t3_core::ProjectBinding::bind(root).and_then(|b| b.resolve_identity())?;
+    let vault = t3_memory::MemoryVault::open_offline(&dir)?;
+    let evidence_ref = format!("companion-boundary:{}", boundary_id.trim());
+    Ok(vault.retire_companion_boundary_with_identity(&identity, &evidence_ref)?)
+}
+
+/// Idempotently migrates confirmed Companion boundaries (`companion_wiki_boundaries`)
+/// into Vault A tagged with `source_origin = migrated` (deduplicated by `norm_hash`).
+pub fn import_companion_boundaries_to_vault(
+    db: &Store,
+    scope: &ScopeKey,
+    root: &Path,
+    hub: &Path,
+) -> Result<usize> {
+    let dir = configured_vault().unwrap_or_else(|| hub.join("memory"));
+    let identity = t3_core::ProjectBinding::bind(root).and_then(|b| b.resolve_identity())?;
+    let vault = t3_memory::MemoryVault::open_offline(&dir)?;
+    let project_key = crate::wiki::key(scope)?;
+    let mut stmt = db.db.prepare(
+        "SELECT level, plain_text, trigger_text FROM companion_wiki_boundaries \
+         WHERE project_key = ?1 AND status = 'confirmed' ORDER BY boundary_id ASC",
+    )?;
+    let rows = stmt
+        .query_map([project_key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut imported = 0usize;
+    for (level, plain, trigger) in rows {
+        let content = if trigger.trim().is_empty() {
+            plain.clone()
+        } else {
+            format!("{} → {}", trigger.trim(), plain.trim())
+        };
+        let title: String = plain.chars().take(60).collect();
+        if title.trim().is_empty() || content.trim().is_empty() {
+            continue;
+        }
+        let req = t3_protocol::memory::SaveRequest {
+            project_root: Some(identity.canonical_root().to_string_lossy().into_owned()),
+            project_slug: None,
+            id: None,
+            module: Some(t3_protocol::memory::MemoryModule::Constraints),
+            kind: Some("boundary".to_owned()),
+            title,
+            content,
+            agent: Some("companion-migrator".to_owned()),
+            tags: vec![
+                "pinned".to_owned(),
+                "core".to_owned(),
+                "migrated-from-companion".to_owned(),
+                format!("level:{level}"),
+            ],
+            scope: Some(t3_protocol::memory::MemoryScope::Shared),
+            worktree_id: None,
+            branch_name: None,
+            supersedes_id: None,
+            conflict_guard: None,
+            auto_evolve: None,
+            record_history: None,
+            reject_protected_supersedes: None,
+            spec: t3_protocol::memory::RecordSpec {
+                source_origin: Some(t3_protocol::memory::SourceOrigin::Migrated),
+                ..t3_protocol::memory::RecordSpec::default()
+            },
+        };
+        if let Ok(resp) = vault.save_with_identity(&identity, &req)
+            && resp.ok
+            && resp.deduplicated != Some(true)
+        {
+            imported += 1;
+        }
+    }
+    Ok(imported)
 }

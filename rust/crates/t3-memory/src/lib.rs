@@ -39,8 +39,9 @@ pub use markdown::{
 };
 pub use schema::{BackupReceipt, HistoryUnknownFields, RecordOwnership, VaultDb, VaultSyncRow};
 pub use vault::{
-    ConflictCandidate, ConsolidatePair, ConsolidateRequest, ConsolidateResponse, HealthRequest,
-    MemoryVault, MicroIndexCounts, MicroIndexRequest, MicroIndexResponse, PinToAgentsMdRequest,
+    ConflictCandidate, ConsolidatePair, ConsolidateRequest, ConsolidateResponse,
+    DEFAULT_DREAM_COOLDOWN_SECS, DreamPassResult, DreamRunOptions, HealthRequest, MemoryVault,
+    MicroIndexCounts, MicroIndexRequest, MicroIndexResponse, PinToAgentsMdRequest,
     PinToAgentsMdResponse, ProjectMemoryDirResponse, PromoteRequest, PromoteResponse,
     ReindexRequest, ReindexResponse, RollbackResponse, SaveDetailedResponse, SaveOptions,
     SearchDetailedResponse, SyncResult, VaultConfig, WorktreeInfoResponse,

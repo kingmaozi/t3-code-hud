@@ -12,12 +12,14 @@ pub mod server;
 pub mod stop_hook;
 mod transcript_search;
 
-pub use backend::{MemoryBackend, PlanBackend, SkillBackend};
+pub use backend::{
+    CodeGraphBackend, CodeGraphHookBackend, MemoryBackend, PlanBackend, SkillBackend,
+};
 pub use hook::{
     DEDUP_LOCK_TIMEOUT, MAX_SESSION_DEDUP_HASHES, MIN_PRE_INVOCATION_PROMPT_CHARS,
     PRE_INVOCATION_CHAR_BUDGET, SESSION_START_CHAR_BUDGET, fact_hash, run_pre_invocation,
-    run_pre_invocation_with_host, run_session_start, session_dedup_filename,
-    session_dedup_filename_for,
+    run_pre_invocation_with_codegraph, run_pre_invocation_with_host, run_session_start,
+    run_session_start_with_codegraph, session_dedup_filename, session_dedup_filename_for,
 };
 pub use host_sync::{
     DEFAULT_SERVER_NAME as DEFAULT_SYNC_SERVER_NAME, HostConfigFormat, MAX_HOST_CONFIG_BYTES,

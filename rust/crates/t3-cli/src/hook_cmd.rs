@@ -6,7 +6,9 @@
 //! keeps stop-hook recent-memory checks vector-free (SQLite indexed query +
 //! project Markdown mtime check) with bounded non-blocking stdin reads.
 
-use crate::adapter::{VaultMemoryAdapter, default_hub_dir, default_vault_dir};
+use crate::adapter::{
+    LocalCodeGraphBackend, VaultMemoryAdapter, default_hub_dir, default_vault_dir,
+};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -19,17 +21,24 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use t3_codegraph::codegraph_dir_for;
 use t3_core::{
-    SafePathGuard, VerifiedProjectIdentity, canonical_project_path, normalize_project_root,
-    scope_hash_for, slug_from_project_root,
+    SafePathGuard, T3Error, T3Result, VerifiedProjectIdentity, canonical_project_path,
+    normalize_project_root, scope_hash_for, slug_from_project_root,
 };
 use t3_mcp::stop_hook::{StopHookConfig, StopHookOutput, run_stop_hook};
-use t3_mcp::{MIN_PRE_INVOCATION_PROMPT_CHARS, run_pre_invocation_with_host, run_session_start};
+use t3_mcp::{
+    MIN_PRE_INVOCATION_PROMPT_CHARS, MemoryBackend, run_pre_invocation_with_codegraph,
+    run_session_start_with_codegraph,
+};
 use t3_memory::MemoryVault;
 use t3_memory::schema::{VaultDb, is_global_identifier, parse_scope_strict};
 use t3_memory::time::{format_epoch_ms_iso, parse_iso_to_epoch_ms};
 use t3_protocol::hook::{HookInjectOutput, PreInvocationPayload, SessionStartPayload};
-use t3_protocol::memory::MemoryScope;
+use t3_protocol::memory::{
+    ConsolidateRequest, MemoryScope, RollbackRequest, RollbackResponse, SaveRequest, SearchRequest,
+    SearchResponse,
+};
 
 const MAX_HOOK_STDIN_BYTES: usize = 1024 * 1024;
 const MAX_STOP_HOOK_STDIN_BYTES: usize = 4 * 1024 * 1024;
@@ -50,10 +59,14 @@ pub enum HookKind {
 }
 
 enum ParsedHookInput {
-    SessionStart(SessionStartPayload),
+    SessionStart {
+        payload: SessionStartPayload,
+        identity: VerifiedProjectIdentity,
+    },
     PreInvocation {
         payload: PreInvocationPayload,
         host: Option<String>,
+        identity: VerifiedProjectIdentity,
     },
 }
 
@@ -66,8 +79,11 @@ fn parse_and_validate_hook_input(kind: HookKind, stdin_bytes: &[u8]) -> Option<P
     match kind {
         HookKind::SessionStart => {
             let payload: SessionStartPayload = serde_json::from_str(json_str).ok()?;
-            verify_hook_project_candidate(payload.project_root.as_deref(), payload.cwd.as_deref())?;
-            Some(ParsedHookInput::SessionStart(payload))
+            let identity = verify_hook_project_candidate(
+                payload.project_root.as_deref(),
+                payload.cwd.as_deref(),
+            )?;
+            Some(ParsedHookInput::SessionStart { payload, identity })
         }
         HookKind::PreInvocation => {
             let raw: Value = serde_json::from_str(json_str).ok()?;
@@ -82,11 +98,81 @@ fn parse_and_validate_hook_input(kind: HookKind, stdin_bytes: &[u8]) -> Option<P
             if prompt.chars().count() < MIN_PRE_INVOCATION_PROMPT_CHARS {
                 return None;
             }
-            verify_hook_project_candidate(payload.project_root.as_deref(), payload.cwd.as_deref())?;
-            Some(ParsedHookInput::PreInvocation { payload, host })
+            let identity = verify_hook_project_candidate(
+                payload.project_root.as_deref(),
+                payload.cwd.as_deref(),
+            )?;
+            Some(ParsedHookInput::PreInvocation {
+                payload,
+                host,
+                identity,
+            })
         }
         HookKind::Stop => None,
     }
+}
+
+struct EmptyReadonlyMemoryBackend;
+
+impl MemoryBackend for EmptyReadonlyMemoryBackend {
+    fn status(&self, _identity: &VerifiedProjectIdentity) -> T3Result<Value> {
+        Ok(serde_json::json!({ "ok": true, "vaultAvailable": false }))
+    }
+
+    fn search(&self, _identity: &VerifiedProjectIdentity, _req: &SearchRequest) -> SearchResponse {
+        SearchResponse {
+            ok: true,
+            project_slug: None,
+            items: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn read(&self, _identity: &VerifiedProjectIdentity, _req: &SearchRequest) -> SearchResponse {
+        SearchResponse {
+            ok: false,
+            project_slug: None,
+            items: Vec::new(),
+            error: Some("vault absent".to_owned()),
+        }
+    }
+
+    fn write(&self, _identity: &VerifiedProjectIdentity, _req: &SaveRequest) -> T3Result<Value> {
+        Err(T3Error::Other("read-only hook backend".to_owned()))
+    }
+
+    fn consolidate(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        _req: &ConsolidateRequest,
+    ) -> T3Result<Value> {
+        Err(T3Error::Other("read-only hook backend".to_owned()))
+    }
+
+    fn rollback(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        _req: &RollbackRequest,
+    ) -> RollbackResponse {
+        RollbackResponse {
+            ok: false,
+            action: None,
+            restored_from_version: None,
+            restored_from_revision_id: None,
+            item: None,
+            error: Some("read-only hook backend".to_owned()),
+        }
+    }
+
+    fn micro_index(&self, _identity: &VerifiedProjectIdentity) -> Option<String> {
+        None
+    }
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        .unwrap_or(false)
 }
 
 fn verify_hook_project_candidate(
@@ -130,20 +216,32 @@ pub fn execute_hook_bytes(
         return HookInjectOutput::silent_noop();
     }
 
-    // 2. Strictly read-only fast path: if vault DB does not exist (or is a symlink),
+    let identity = match &parsed {
+        ParsedHookInput::SessionStart { identity, .. }
+        | ParsedHookInput::PreInvocation { identity, .. } => identity,
+    };
+
+    // 2. Strictly read-only fast path: if NEITHER vault DB nor codegraph DB exists,
     //    return silent_noop immediately without creating any directories or files.
     let db_path = resolved_vault.join("index.sqlite");
-    let Ok(db_meta) = fs::symlink_metadata(&db_path) else {
-        return HookInjectOutput::silent_noop();
-    };
-    if db_meta.file_type().is_symlink() || !db_meta.file_type().is_file() {
+    let has_vault = is_regular_non_symlink(&db_path);
+    let cg_db_path = codegraph_dir_for(&cfg.hub_dir, identity).join("graph.sqlite");
+    let has_codegraph = is_regular_non_symlink(&cg_db_path);
+    if !has_vault && !has_codegraph {
         return HookInjectOutput::silent_noop();
     }
 
-    // 3. Open vault strictly read-only offline (SQLITE_OPEN_READ_ONLY, 0 DDL, 0 migrations).
-    let Ok(vault) = MemoryVault::open_readonly_offline(&resolved_vault) else {
-        return HookInjectOutput::silent_noop();
+    // 3. Open vault strictly read-only offline when present (SQLITE_OPEN_READ_ONLY, 0 DDL, 0 migrations).
+    let vault_adapter = if has_vault {
+        MemoryVault::open_readonly_offline(&resolved_vault)
+            .ok()
+            .map(|v| VaultMemoryAdapter::new(Arc::new(v)))
+    } else {
+        None
     };
+    if vault_adapter.is_none() && !has_codegraph {
+        return HookInjectOutput::silent_noop();
+    }
 
     let resolved_state: PathBuf = state_dir
         .map(Path::to_path_buf)
@@ -152,16 +250,25 @@ pub fn execute_hook_bytes(
         return HookInjectOutput::silent_noop();
     }
 
-    // The vault enforces read-only search and session queries never update hits.
-    let adapter = VaultMemoryAdapter::new(Arc::new(vault));
+    let empty_backend = EmptyReadonlyMemoryBackend;
+    let mem_backend: &dyn MemoryBackend = match &vault_adapter {
+        Some(adapter) => adapter,
+        None => &empty_backend,
+    };
+    let cg_adapter = LocalCodeGraphBackend::new(cfg.hub_dir);
+    let cg_opt = has_codegraph.then_some(&cg_adapter as &dyn t3_mcp::CodeGraphHookBackend);
 
     match parsed {
-        ParsedHookInput::SessionStart(payload) => {
-            run_session_start(&payload, &adapter, &resolved_state)
+        ParsedHookInput::SessionStart { payload, .. } => {
+            run_session_start_with_codegraph(&payload, mem_backend, cg_opt, &resolved_state)
         }
-        ParsedHookInput::PreInvocation { payload, host } => {
-            run_pre_invocation_with_host(&payload, host.as_deref(), &adapter, &resolved_state)
-        }
+        ParsedHookInput::PreInvocation { payload, host, .. } => run_pre_invocation_with_codegraph(
+            &payload,
+            host.as_deref(),
+            mem_backend,
+            cg_opt,
+            &resolved_state,
+        ),
     }
 }
 

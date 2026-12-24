@@ -531,18 +531,29 @@ fn build_prompt_enrich_prompt(
     }
 
     let user_clipped = context::clip(cleaned_user_text.trim(), MAX_USER_INPUT_BYTES, 70);
-    let evidence = json!({
-        "userRawPrompt": user_clipped,
-        "strategyMode": strategy_mode,
-        "prohibitions": prohibitions,
-        "lockedConstraints": locked_constraints,
-        "strategyItems": strategy_items,
-        "workingState": Value::Object(working_state),
-        "privateWiki": hot_wiki,
-        "workspaceOverview": workspace_overview,
-        "sessionSummaries": session_summaries,
-        "recentMessages": messages,
-    });
+    // 3-zone KV-cache ordering: stable project context FIRST, volatile messages & userRawPrompt LAST.
+    let v_mode = json!(strategy_mode);
+    let v_prohibitions = json!(prohibitions);
+    let v_locked = json!(locked_constraints);
+    let v_strategy = json!(strategy_items);
+    let v_wiki = json!(hot_wiki);
+    let v_workspace = json!(workspace_overview);
+    let v_working = Value::Object(working_state);
+    let v_summaries = json!(session_summaries);
+    let v_messages = json!(messages);
+    let v_user = json!(user_clipped);
+    let evidence = crate::prompt_cache::format_ordered_json_object(&[
+        ("strategyMode", &v_mode),
+        ("prohibitions", &v_prohibitions),
+        ("lockedConstraints", &v_locked),
+        ("strategyItems", &v_strategy),
+        ("privateWiki", &v_wiki),
+        ("workspaceOverview", &v_workspace),
+        ("workingState", &v_working),
+        ("sessionSummaries", &v_summaries),
+        ("recentMessages", &v_messages),
+        ("userRawPrompt", &v_user),
+    ]);
 
     Ok(format!(
         "{PROMPT_ENRICH_SYSTEM_PROMPT}\nSchema={schema}\n项目上下文与待补充原始需求={evidence}"

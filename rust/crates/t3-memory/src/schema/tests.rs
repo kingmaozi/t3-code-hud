@@ -39,7 +39,7 @@ fn opens_wal_mode_creates_all_tables_and_composite_indexes() {
         get_meta(db.conn(), "engineering_version")
             .unwrap()
             .as_deref(),
-        Some("3")
+        Some("4")
     );
     assert_eq!(
         db.conn()
