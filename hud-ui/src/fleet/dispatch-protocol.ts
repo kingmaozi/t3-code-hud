@@ -136,22 +136,6 @@ export function hasProjectionMessage(raw: unknown, messageId: string): boolean {
   return false;
 }
 
-function readSingleWsEnvironmentId(): string {
-  if (typeof window === "undefined") return "";
-  const wsState: unknown = Reflect.get(window, "__t3HudWsRpcState");
-  if (!isRecord(wsState) || typeof wsState["snapshot"] !== "function") return "";
-  try {
-    const snap: unknown = wsState["snapshot"].call(wsState);
-    if (!isRecord(snap) || !Array.isArray(snap["environments"])) return "";
-    const envs = snap["environments"].filter(
-      (e): e is string => typeof e === "string" && e.trim().length > 0 && e.trim() !== "local",
-    );
-    return envs.length === 1 ? envs[0]!.trim() : "";
-  } catch {
-    return "";
-  }
-}
-
 export function resolveDispatchEnvId(
   scope: FleetScope,
   customResolver?: (scope: FleetScope) => string,
@@ -162,7 +146,7 @@ export function resolveDispatchEnvId(
     const trimmed = candidate?.trim() ?? "";
     if (trimmed && trimmed !== "local") return trimmed;
   }
-  return readSingleWsEnvironmentId();
+  return "";
 }
 
 export function buildMessageDispatchPayload(permit: FleetDispatchPermit): Record<string, unknown> {

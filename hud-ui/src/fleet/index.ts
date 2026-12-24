@@ -3,6 +3,7 @@
 // sidebar receding annotator, and headless dispatch + short RPC fleet client.
 
 import type { CompanionScopeResult } from "../companion/types";
+import { verifiedLocalEnvId } from "../companion/scope";
 import type { PluginContext } from "../drawer/types";
 import { resolveFleetFeatures, type FleetFeatures, type WorkBusSnapshot } from "./bus-types";
 import { createFleetClient } from "./fleet-client";
@@ -68,13 +69,6 @@ function detectDark(ctx: PluginContext, doc: Document | null): boolean {
   if (doc?.documentElement?.classList?.contains("dark")) return true;
   if (doc?.body?.classList?.contains("dark")) return true;
   return false;
-}
-
-function readContextEnvId(ctx: PluginContext): string {
-  const rawCtx: unknown = ctx.state?.context;
-  if (!isRecord(rawCtx) || rawCtx["remote"] === true) return "";
-  const env = rawCtx["environmentId"];
-  return typeof env === "string" ? env.trim() : "";
 }
 
 export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle {
@@ -149,7 +143,7 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
     isEnabled: opts.isEnabled,
     isWhipEngineEnabled,
     isWorkBusEnabled,
-    getContextEnvId: () => readContextEnvId(ctx),
+    getContextEnvId: () => verifiedLocalEnvId(ctx),
     onSnapshot: (nextSnap, nextScope) => {
       if (!alive()) return;
       if (nextSnap || nextScope?.threadId !== scope?.threadId) errorText = "";

@@ -33,6 +33,7 @@ const busTypes = loadTs("hud-ui/src/fleet/bus-types.ts");
 const { createHeadlessDispatcher, isExplicitPreSendRejection, hasProjectionMessage, resolveDispatchEnvId } = loadTs("hud-ui/src/fleet/headless-dispatch.ts");
 const { createFleetClient } = loadTs("hud-ui/src/fleet/fleet-client.ts");
 const { renderFleetDrawerHtml } = loadTs("hud-ui/src/fleet/drawer-render.ts");
+const { mountFleetTower } = loadTs("hud-ui/src/fleet/index.ts");
 
 const uiSource = fs.readFileSync(UI_PATH, "utf8");
 const sleep = (ms = 25) => new Promise((r) => setTimeout(r, ms));
@@ -1081,4 +1082,151 @@ test("R3 NOTE: isInflight returns true during targeted attemptId drain for both 
   eq(d.isInflight(fgScope), false, "isInflight(fgScope) resets to false after completion");
   eq(d.isInflight(bgScope), false, "isInflight(bgScope) resets to false after completion");
   d.dispose();
+});
+
+test("v1.7.5 P1 BLOCK: resolveDispatchEnvId and drain never fall back to single remote WS environment", async (t) => {
+  const hadWindow = Object.hasOwn(globalThis, "window");
+  const prevWindow = globalThis.window;
+  const mockWindow = hadWindow && prevWindow && typeof prevWindow === "object" ? prevWindow : {};
+  const hadWsState = Object.hasOwn(mockWindow, "__t3HudWsRpcState");
+  const prevWsStateDesc = hadWsState ? Object.getOwnPropertyDescriptor(mockWindow, "__t3HudWsRpcState") : undefined;
+
+  if (!hadWindow || !prevWindow || typeof prevWindow !== "object") {
+    globalThis.window = mockWindow;
+  }
+  mockWindow.__t3HudWsRpcState = {
+    snapshot: () => ({ environments: ["remote-only-env-uuid-9999"] }),
+  };
+
+  t.after(() => {
+    if (hadWsState && prevWsStateDesc) {
+      Object.defineProperty(mockWindow, "__t3HudWsRpcState", prevWsStateDesc);
+    } else {
+      delete mockWindow.__t3HudWsRpcState;
+    }
+    if (!hadWindow) {
+      delete globalThis.window;
+    } else if (globalThis.window !== prevWindow) {
+      globalThis.window = prevWindow;
+    }
+  });
+
+  eq(resolveDispatchEnvId(makeScope({ environmentId: "" }), () => "", () => ""), "");
+  eq(resolveDispatchEnvId(makeScope({ environmentId: "local" }), () => "", () => ""), "");
+
+  let claimCalls = 0;
+  let rpcCalls = 0;
+  const d = createHeadlessDispatcher({
+    claimDispatch: async () => {
+      claimCalls += 1;
+      return { claimed: true, permit: makePermit({ attemptId: "att_remote_leak" }), authGeneration: 2 };
+    },
+    reportDispatch: async () => true,
+    isGlobalPaused: () => false,
+    getRemoteRpc: () => async () => {
+      rpcCalls += 1;
+      return { ok: true, value: { sequence: 1 } };
+    },
+    resolveEnvId: () => "",
+    getContextEnvId: () => "",
+    storage: makeMemStorage(),
+    pollDelayMs: 0,
+  });
+  t.after(() => d.dispose());
+
+  const outcome = await d.drain(makeScope({ environmentId: "" }));
+  deep(outcome, { state: "unavailable" });
+  eq(claimCalls, 0, "must not claim dispatch when only a remote WS environment is connected");
+  eq(rpcCalls, 0, "must not send orchestration.dispatchCommand to remote-only WS environment");
+});
+
+test("v1.7.5 R2 P1 BLOCK: mountFleetTower getContextEnvId uses verifiedLocalEnvId and rejects stale/remote context variants", async (t) => {
+  const REMOTE_UUID = "99999999-8888-7777-6666-555555555555";
+  const hadWindow = Object.hasOwn(globalThis, "window");
+  const prevWindow = globalThis.window;
+  const mockWindow = hadWindow && prevWindow && typeof prevWindow === "object" ? prevWindow : {};
+  const hadRemoteRpc = Object.hasOwn(mockWindow, "__t3HudRemoteRpc");
+  const prevRemoteRpcDesc = hadRemoteRpc ? Object.getOwnPropertyDescriptor(mockWindow, "__t3HudRemoteRpc") : undefined;
+  if (!hadWindow || !prevWindow || typeof prevWindow !== "object") globalThis.window = mockWindow;
+
+  const wsCalls = [];
+  mockWindow.__t3HudRemoteRpc = async (envId, tag, payload) => {
+    wsCalls.push({ envId, tag, payload });
+    if (tag === "orchestration.dispatchCommand") return { ok: true, value: { sequence: 11 } };
+    if (tag === "orchestration.getThreadProjection") return { ok: true, value: { runs: [{ userMessageId: payload?.messageId || "msg_xyz_1" }] } };
+    return { ok: true, value: {} };
+  };
+  t.after(() => {
+    if (hadRemoteRpc && prevRemoteRpcDesc) Object.defineProperty(mockWindow, "__t3HudRemoteRpc", prevRemoteRpcDesc);
+    else delete mockWindow.__t3HudRemoteRpc;
+    if (!hadWindow) delete globalThis.window;
+    else if (globalThis.window !== prevWindow) globalThis.window = prevWindow;
+  });
+
+  const runVariant = async ({ context, routeKey = `/${HOST_UUID}/t1`, currentTid = "t1" }) => {
+    wsCalls.length = 0;
+    let claimCalls = 0;
+    const timers = new Set();
+    const doc = null;
+    const ctx = {
+      state: { dark: false, threadId: currentTid, context },
+      currentThreadId: () => currentTid,
+      routeKey: () => routeKey,
+      later: (fn, ms) => { const id = setTimeout(fn, ms); timers.add(id); return id; },
+      cancelTimer: (id) => { clearTimeout(id); timers.delete(id); },
+      listen: () => () => {},
+      on: () => () => {},
+      isDisposed: () => false,
+      toast: () => {},
+      mountTitleSlot: () => () => {},
+      request: async (action, payload) => {
+        if (action === "companion:fleet:snapshot") return makeSnapshot();
+        if (action === "companion:fleet:watched") return { ok: true, watched: payload.watched };
+        if (action === "companion:fleet:claimDispatch") {
+          claimCalls += 1;
+          return { ok: true, claimed: true, permit: makePermit({ attemptId: `att_${claimCalls}` }), authGeneration: 2 };
+        }
+        if (action === "companion:fleet:reportDispatch") return { ok: true, permit: makePermit({ status: payload.status }) };
+        if (action === "companion:bus:list") return makeWorkBus();
+        return { ok: true };
+      },
+    };
+    const tower = mountFleetTower({
+      ctx,
+      doc,
+      win: null,
+      getScope: () => ({ ok: true, remote: false, scope: { environmentId: "", projectId: "proj-1", worktreeId: "wt-1", threadId: "t1", projectRoot: "/tmp/proj" } }),
+      isDisposed: () => false,
+      isEnabled: () => true,
+      isWhipEngineEnabled: () => true,
+      isWorkBusEnabled: () => true,
+    });
+    tower.syncScope();
+    await sleep(220);
+    tower.dispose();
+    for (const id of timers) clearTimeout(id);
+    return { claimCalls, wsCalls: [...wsCalls] };
+  };
+
+  const blockedCases = [
+    ["isRemote=true", { context: { ok: true, threadId: "t1", environmentId: REMOTE_UUID, isRemote: true }, routeKey: `/${REMOTE_UUID}/t1` }],
+    ["nested environment.remote=true", { context: { ok: true, threadId: "t1", environmentId: REMOTE_UUID, environment: { id: REMOTE_UUID, remote: true } }, routeKey: `/${REMOTE_UUID}/t1` }],
+    ["nested environment.isRemote=true", { context: { ok: true, threadId: "t1", environmentId: REMOTE_UUID, environment: { id: REMOTE_UUID, isRemote: true } }, routeKey: `/${REMOTE_UUID}/t1` }],
+    ["stale threadId context", { context: { ok: true, threadId: "other-thread-99", environmentId: REMOTE_UUID }, routeKey: "" }],
+    ["invalid context ok=false", { context: { ok: false, threadId: "t1", environmentId: REMOTE_UUID }, routeKey: "" }],
+    ["route mismatch", { context: { ok: true, threadId: "t1", environmentId: HOST_UUID }, routeKey: `/${REMOTE_UUID}/t1` }],
+  ];
+  for (const [label, opts] of blockedCases) {
+    const res = await runVariant(opts);
+    eq(res.claimCalls, 0, `${label}: must not claimDispatch`);
+    eq(res.wsCalls.length, 0, `${label}: must not dispatch over WS`);
+  }
+
+  // Positive control: verified local context with matching thread and route dispatches to HOST_UUID.
+  const okRes = await runVariant({
+    context: { ok: true, threadId: "t1", environmentId: HOST_UUID, localEnvironmentId: HOST_UUID, remote: false },
+    routeKey: `/${HOST_UUID}/t1`,
+  });
+  ok(okRes.claimCalls >= 1, "verified local context must allow claimDispatch");
+  ok(okRes.wsCalls.some((c) => c.envId === HOST_UUID && c.tag === "orchestration.dispatchCommand"), "verified local context must dispatch to HOST_UUID");
 });
