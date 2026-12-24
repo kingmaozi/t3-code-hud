@@ -1,4 +1,6 @@
 // UI interaction state and action dispatcher for wiki-viz (arch / handoff / loop).
+import { graphReport, healthMutation, healthRequest, loadHealth } from "./health-client";
+import { emptyHealth, healthTabs, type HealthDeps } from "./health-types";
 import type { FleetLoopMode, WikiArchitectureGraph, WikiHandoffBrief, WikiVizSnapshot } from "./types";
 
 const ALLOWED_WEAPONS: ReadonlySet<string> = new Set(["/grill", "/scout", "/redteam"]);
@@ -35,7 +37,7 @@ function resolveFocusNode(graph: WikiArchitectureGraph, selectedNodeId: string |
   return graph.nodes.find((n) => n.layerId === "L2") ?? graph.nodes[0] ?? null;
 }
 
-export function createWikiVizState() {
+export function createWikiVizState(deps?: HealthDeps) {
   let archView: "flow" | "layers" = "flow";
   let activeFlow = "all";
   let layerFilter = "all";
@@ -96,6 +98,7 @@ export function createWikiVizState() {
   };
 
   const snapshot = (): WikiVizSnapshot => ({
+    health,
     archView,
     activeFlow,
     layerFilter,
@@ -108,6 +111,8 @@ export function createWikiVizState() {
 
   const resetForScope = (): void => {
     scopeGen += 1;
+    health = emptyHealth();
+    healthKey = "";
     archView = "flow";
     activeFlow = "all";
     layerFilter = "all";
@@ -118,8 +123,89 @@ export function createWikiVizState() {
     ackRedlines.clear();
   };
 
+  let health = emptyHealth(), healthKey = "";
+  function syncBinding() {
+    const binding = deps?.getHealthScope() ?? null;
+    const key = JSON.stringify(binding);
+    if (key !== healthKey) {
+      healthKey = key;
+      scopeGen++;
+      health = emptyHealth();
+    }
+    return binding;
+  }
+
+  async function updateHealth(mutation?: [string, Record<string, unknown>], cb?: WikiVizActionCallbacks) {
+    const binding = syncBinding();
+    if (!deps || deps.isDisposed() || health.busy || !binding || binding.remote || !binding.projectRoot) return;
+    const gen = scopeGen, key = healthKey;
+    const current = () => !deps.isDisposed() && gen === scopeGen && key === JSON.stringify(deps.getHealthScope());
+    health.busy = true;
+    health.error = "";
+    if (cb) cb.repaint();
+    try {
+      if (mutation) {
+        const result = await healthRequest(deps.hubRpc, ...mutation);
+        if (!current()) return;
+        if (mutation[0] === "companion:memory:promoteRule") {
+          health.loaded = false;
+          cb?.toast("已作为待审候选晋升至项目记忆，可在体检面板审核入库");
+          return;
+        }
+        if (mutation[0] === "codegraph:refresh") {
+          health.graph = graphReport(result);
+          return;
+        }
+      }
+      const data = await loadHealth(deps.hubRpc, binding, mutation ? health.graph : undefined);
+      if (!current()) return;
+      health = { ...emptyHealth(), tab: health.tab, ...data, loaded: true };
+    } catch (e) {
+      if (!current()) return;
+      health.error = e instanceof Error ? e.message : "体检操作失败";
+      cb?.toast(health.error);
+    } finally {
+      if (current()) {
+        health.busy = false;
+        deps.repaint();
+      }
+    }
+  }
+
+  function ensureHealthLoaded() {
+    syncBinding();
+    if (!health.loaded && !health.busy) void updateHealth();
+  }
+
+  function handleHealth(action: string, target: HTMLElement, cb: WikiVizActionCallbacks) {
+    const binding = syncBinding();
+    if (action === "wv-health-tab") {
+      const tab = healthTabs.find(key => key === target.getAttribute("data-tab"));
+      if (tab) { health.tab = tab; cb.repaint(); }
+      return;
+    }
+    if (!binding || binding.remote || !binding.projectRoot || health.busy || target.getAttribute("disabled") != null) return;
+    if (action === "wv-health-deslop-fill") {
+      if (!health.graph?.indexed) return;
+      const focus = health.graph.hotspots.slice(0, 3).join("；");
+      applyFill(`/deslop 检查${focus || "当前项目"}，优先拆分大文件、解开循环依赖，保持行为不变并补回归测试。`, "已填入瘦身草稿（只填不发）", cb);
+    } else if (action === "wv-health-defect-fill") {
+      const row = health.defects?.find(d => d.id === target.getAttribute("data-id"));
+      if (row) applyFill(`修复上线欠债「${row.title}」(${row.id})，先复现，再修复并验证回归。`, "已填入修复草稿（只填不发）", cb);
+    } else if (action === "wv-health-reload" || action === "wv-health-drift-scan") {
+      void updateHealth(undefined, cb);
+    } else {
+      const mutation = healthMutation(action, target, health, binding);
+      if (mutation) void updateHealth(mutation, cb);
+    }
+  }
+
   const handleAction = (action: string, target: HTMLElement, cb: WikiVizActionCallbacks): boolean => {
     if (!action.startsWith("wv-")) return false;
+    if (action.startsWith("wv-health-") || action === "wv-promote-rule") {
+      handleHealth(action, target, cb);
+      return true;
+    }
     switch (action) {
       case "wv-arch-view": {
         const view = target.getAttribute("data-view");
@@ -284,5 +370,5 @@ export function createWikiVizState() {
     }
   };
 
-  return { snapshot, resetForScope, handleAction };
+  return { snapshot, resetForScope, handleAction, ensureHealthLoaded, healthBusy: () => health.busy };
 }

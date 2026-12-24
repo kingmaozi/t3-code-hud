@@ -302,6 +302,7 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
         setFanAim: (idx) => aRef.setFanAim(idx), onFilled: () => aRef.triggerPoke?.(), onSuspendGhost: () => gRef.suspend(),
       });
       flow = createBubbleFlow({
+        hubRpc: (a, p) => ctx.hubRpc(a, p),
         tr, esc, client, isDisposed, bubble: () => bubble, ghost: ghostCtrl,
         setMicroPill: (pill) => { anchor?.setMicroPill(pill); },
         toast: deps.toast, copyText: deps.copyText,

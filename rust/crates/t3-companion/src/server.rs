@@ -793,6 +793,8 @@ impl Service {
         }
         let expanded;
         let p = if (action.starts_with("companion:wiki:")
+            || action.starts_with("companion:dream:")
+            || action.starts_with("companion:memory:")
             || action.starts_with("companion:fleet:")
             || action.starts_with("companion:bus:"))
             && p["scope"].is_object()
@@ -848,6 +850,7 @@ impl Service {
                 | "companion:dream:conflicts"
                 | "companion:dream:resolve"
                 | "companion:memory:migrateCompanion"
+                | "companion:memory:promoteRule"
         ) {
             let cfg = settings.clone();
             drop(settings);

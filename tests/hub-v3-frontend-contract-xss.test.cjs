@@ -4367,3 +4367,101 @@ test("pollBoard preserves cached plan on ws-rpc 'not connected' and daemon 'DEAD
   assert.equal(uiLocal.planHandle.hidden, false);
   uiLocal.destroy();
 });
+
+test("Phase 1 Memory governance escapes rows and delegates review actions", async () => {
+  const calls = [];
+  const ui = harness(async (action, payload) => {
+    calls.push({ action, payload });
+    if (action === "memory:passA:status") return { ok: true, state: { lastMergedCount: 2, lastConflictsQueued: 3 } };
+    if (action === "memory:defects") return { ok: true, defects: [{ id: attacks[1], title: attacks[0], severity: attacks[2] }] };
+    if (action === "memory:passA:conflicts") return { ok: true, conflicts: [{ id: "c", existingTitle: attacks[0], proposedTitle: attacks[1], conflictReason: attacks[2] }] };
+    return { ok: true, items: [{ id: "candidate", title: attacks[0], module: attacks[1], missingPaths: attacks, staleSymbols: attacks }] };
+  });
+  confirmMemoryProject(ui); ui.renderMemory();
+  const html = () => ui.nodes.get("#t3-hub-memory-health").innerHTML;
+  const click = (op, data) => clickSettingsAction(ui, { action: "memory-health", op, ...data });
+  assert.match(html(), /记忆健康与治理/);
+  click("expand"); await new Promise(setImmediate);
+  assert.match(html(), /上次合并 2 · 冲突 3/);
+  for (const tab of ["defects", "conflicts", "drift", "candidates"]) {
+    click("tab", { tab });
+    assertInert(html()); assert.match(html(), /&lt;img/);
+  }
+  click("approve", { id: "candidate" }); await new Promise(setImmediate);
+  assert.ok(calls.some(c => c.action === "memory:candidateReview" && c.payload.action === "approve" && c.payload.id === "candidate" && c.payload.projectRoot === "/fixture"));
+  click("tab", { tab: "conflicts" });
+  click("keep_old", { id: "c" }); await new Promise(setImmediate);
+  click("run"); await new Promise(setImmediate);
+  const passA = op => calls.filter(c => c.action === "memory:passA:" + op).map(c => ({ ...c.payload }));
+  assert.deepEqual(passA("status")[0], { projectRoot: "/fixture" });
+  assert.deepEqual(passA("conflicts")[0], { projectRoot: "/fixture", openOnly: true });
+  assert.deepEqual(passA("resolve"), [{ projectRoot: "/fixture", conflictId: "c", resolution: "keep_old" }]);
+  assert.deepEqual(passA("run"), [{ projectRoot: "/fixture", force: true }]);
+  assert.equal(calls.filter(c => c.action.startsWith("companion:")).length, 0);
+  click("tab", { tab: "candidates" });
+  click("expand"); assert.doesNotMatch(html(), /批准入库/);
+  ui.destroy();
+});
+
+test("Phase 1 Memory governance rejects remote, unconfirmed and stale contexts", async () => {
+  const calls = [], pending = Promise.withResolvers();
+  const ui = harness(async action => { calls.push(action); return pending.promise; });
+  const click = op => clickSettingsAction(ui, { action: "memory-health", op });
+  ui.renderMemory(); click("expand"); click("run"); assert.equal(calls.length, 0);
+  confirmMemoryProject(ui); ui.renderMemory(); click("expand");
+  assert.ok(calls.includes("memory:driftScan"));
+  ui.state.context.remote = true; ui.renderMemory();
+  const before = calls.length;
+  click("run"); click("reload");
+  pending.resolve({ ok: true, defects: [{ title: "late-private-title" }] });
+  await new Promise(setImmediate);
+  assert.equal(calls.length, before);
+  const html = ui.nodes.get("#t3-hub-memory-health").innerHTML;
+  assert.match(html, /远端只读/); assert.match(html, /disabled/); assert.doesNotMatch(html, /late-private-title/);
+  ui.destroy();
+});
+
+test("Memory Pass A accepts a host-confirmed project without a chat or companion plugin", async () => {
+  const window = {}, events = {}, panel = node(), calls = [];
+  vm.runInNewContext(memoryPluginSource, { window });
+  const state = { projectRoot: "/project-only", context: { projectRoot: "/project-only", threadId: "__NEW__" }, open: true, tab: "memory" };
+  const rpc = async (action, payload) => {
+    calls.push({ action, payload });
+    return {
+      ok: true,
+      state: { lastMergedCount: 7 },
+      conflicts: [{ id: "c1", existingTitle: "old", proposedTitle: "new", conflictReason: "flip" }],
+      defects: [{ id: "d1", title: "bug", severity: "high", releaseBlocker: true }],
+      items: [{ id: "p1", title: "cand", module: "constraints" }],
+      driftedCount: 1,
+    };
+  };
+  const draftRejectedRequest = async (action) => {
+    throw new Error(`INVALID_ROUTE: draft route must not wrap ${action}`);
+  };
+  let click;
+  window.__t3HubPendingPlugins["t3-hub-memory"]({
+    state, cache: {}, errors: {}, drafts: {}, isTestHarness: true,
+    root: { querySelector: sel => sel === "#t3-hub-memory-health" ? panel : null },
+    tr: zh => zh, esc: String, button: (_, label) => label, hubRpc: rpc, request: draftRejectedRequest,
+    storageGet() {}, storageSet() {}, refreshTitleControls() {}, injectStyle() {}, registerDrawerApp() {}, registerSettingsTab() {},
+    registerActions: actions => { click = actions.click["memory-health"]; },
+    on: (event, fn) => { events[event] = fn; }, isDisposed: () => false,
+    projectContextReady: () => true, contextIdentityToken: () => "project-only", getContextVersion: () => 1,
+  });
+  events.context();
+  await click({ dataset: { op: "expand" } });
+  assert.match(panel.innerHTML, /上次合并 7/);
+  assert.doesNotMatch(panel.innerHTML, /加载失败/);
+  assert.deepEqual(
+    calls.map(c => [c.action, c.payload.projectRoot]),
+    [
+      ["memory:passA:status", "/project-only"],
+      ["memory:defects", "/project-only"],
+      ["memory:passA:conflicts", "/project-only"],
+      ["memory:candidateReview", "/project-only"],
+      ["memory:driftScan", "/project-only"],
+    ],
+  );
+  assert.equal(calls.filter(c => c.action.startsWith("companion:")).length, 0);
+});

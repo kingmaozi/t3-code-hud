@@ -44,6 +44,14 @@ const V4_RECORD_COLUMNS: &[(&str, &str)] = &[
     ("evidence_ref", "TEXT"),
 ];
 
+/// Pass A war-report columns appended to `dream_state`; added idempotently on
+/// every writable open so pre-existing v4 databases keep their rows intact.
+const DREAM_STATE_COLUMNS: &[(&str, &str)] = &[
+    ("last_merged_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_conflicts_queued", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_outcome", "TEXT NOT NULL DEFAULT ''"),
+];
+
 const V4_TABLES_SQL: &str = "
 CREATE INDEX IF NOT EXISTS records_release_blockers
     ON records(scope_key,lifecycle_state,defect_state,release_blocker);
@@ -55,6 +63,9 @@ CREATE TABLE IF NOT EXISTS dream_state (
     last_record_gen  INTEGER NOT NULL DEFAULT 0,
     auto_enabled     INTEGER NOT NULL DEFAULT 1 CHECK (auto_enabled IN (0,1)),
     cooldown_secs    INTEGER NOT NULL DEFAULT 600 CHECK (cooldown_secs >= 0),
+    last_merged_count INTEGER NOT NULL DEFAULT 0,
+    last_conflicts_queued INTEGER NOT NULL DEFAULT 0,
+    last_outcome     TEXT NOT NULL DEFAULT '',
     updated_at       TEXT NOT NULL
 ) STRICT;
 
@@ -97,6 +108,11 @@ fn version(c: &Connection) -> T3Result<Option<String>> {
 pub(super) fn ensure_schema(db: &VaultDb, guard: &SafePathGuard, parent: &Path) -> T3Result<()> {
     let c = &db.conn;
     if version(c)?.as_deref() == Some("4") {
+        // Existing v4 databases predate the Pass A war-report columns; append
+        // them idempotently (defaults leave prior rows and counts untouched).
+        if c.table_exists(None, "dream_state").map_err(sqlite_err)? {
+            run_in_immediate_tx(c, |tx| add_columns(tx, "dream_state", DREAM_STATE_COLUMNS))?;
+        }
         return backfill_fts_map_idempotent(c);
     }
     let state = if parent == Path::new(".") {
@@ -134,6 +150,7 @@ pub(super) fn ensure_schema(db: &VaultDb, guard: &SafePathGuard, parent: &Path) 
                 }
                 add_columns(c, "records", V4_RECORD_COLUMNS)?;
                 c.execute_batch(V4_TABLES_SQL).map_err(sqlite_err)?;
+                add_columns(c, "dream_state", DREAM_STATE_COLUMNS)?;
                 put_meta(c, "engineering_version", "4")?;
                 if version(c)?.as_deref() != Some("4") {
                     return Err(T3Error::Sqlite(
@@ -185,6 +202,7 @@ pub(super) fn ensure_schema(db: &VaultDb, guard: &SafePathGuard, parent: &Path) 
         add_columns(c, "records", RECORD_COLUMNS)?;
         add_columns(c, "records", V4_RECORD_COLUMNS)?;
         c.execute_batch(V4_TABLES_SQL).map_err(sqlite_err)?;
+        add_columns(c, "dream_state", DREAM_STATE_COLUMNS)?;
         if legacy {
             add_columns(c, "memories", &MIGRATION_COLUMNS)?;
             c.execute_batch(include_str!("retire.sql"))

@@ -623,6 +623,8 @@ fn scoped_rpc_matches_only_the_bound_thread_and_project() -> T3Result<()> {
         "board:get",
         "embed:status",
         "git:graph",
+        "codegraph:health",
+        "codegraph:refresh",
     ] {
         let result = router.dispatch(action, wrong_project.clone(), false);
         assert_eq!(result["code"], "PROJECT_MISMATCH", "{action} {result}");

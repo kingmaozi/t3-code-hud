@@ -342,6 +342,15 @@ impl Service {
         s: &ScopeKey,
         cfg: &Settings,
     ) -> Result<Value> {
+        // Defense in depth: the daemon gates Vault A access on the memory
+        // plugin and stamps `memoryEnabled`; never touch Vault A without it.
+        if p.get("memoryEnabled").and_then(Value::as_bool) == Some(false) {
+            return Ok(json!({
+                "ok": false,
+                "code": "PLUGIN_DISABLED",
+                "error": "Memory plugin is disabled"
+            }));
+        }
         if s.environment_id != "local" || p["remote"] == true {
             return Ok(json!({"ok": false, "code": "REMOTE_READONLY"}));
         }
@@ -426,6 +435,116 @@ impl Service {
                 let entry =
                     vault.resolve_conflict_with_identity(&identity, cid, resolution, merged)?;
                 Ok(json!({"ok": true, "conflict": entry}))
+            }
+            "companion:memory:promoteRule" => {
+                // Private strategy rule -> Vault A Candidate quarantine. The
+                // payload may carry explicit {title, content, module}, or a
+                // `ruleId` resolving to a `companion_strategy` item whose
+                // text fills any missing fields. Validation, redaction, and
+                // the candidate-tier write live in `crate::memory`.
+                let module = p
+                    .get("module")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("constraints")
+                    .to_owned();
+                let mut title = p
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let mut content = p
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let rule_id = p
+                    .get("ruleId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let mut evidence_ref = rule_id
+                    .as_ref()
+                    .map(|id| format!("companion-strategy:{id}"));
+                if (title.is_none() || content.is_none())
+                    && let Some(rule_id) = rule_id.as_deref()
+                {
+                    let mut slot = None;
+                    let db = self.store(s, cfg, &mut slot)?;
+                    let project_key = crate::brief::project_brief_key(&s.project_id)?;
+                    let items_json: Option<String> = db
+                        .db
+                        .query_row(
+                            "SELECT items_json FROM companion_strategy WHERE project_key = ?1",
+                            [&project_key],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let items: Value = items_json
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()?
+                        .unwrap_or(Value::Null);
+                    let item = items
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|i| i["id"] == rule_id))
+                        .ok_or(Error::Invalid)?;
+                    let text = item["text"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or(Error::Invalid)?
+                        .to_owned();
+                    if content.is_none() {
+                        content = Some(text.clone());
+                    }
+                    if title.is_none() {
+                        title = Some(text.chars().take(60).collect());
+                    }
+                }
+                let title = title.ok_or(Error::Invalid)?;
+                let content = content.ok_or(Error::Invalid)?;
+                if evidence_ref.is_none() {
+                    evidence_ref = p
+                        .get("evidenceRef")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                // Redact under the operator's configured policy — never a
+                // hardcoded default. Block hits reject the write entirely.
+                let policy = cfg.policy()?;
+                let promoted = match crate::memory::promote_private_rule_to_vault(
+                    &root,
+                    &self.hub,
+                    policy,
+                    &title,
+                    &content,
+                    &module,
+                    evidence_ref.as_deref(),
+                ) {
+                    Ok(promoted) => promoted,
+                    Err(Error::Blocked) => {
+                        return Ok(json!({
+                            "ok": false,
+                            "code": "REDACTED_BLOCKED",
+                            "error": "Rule blocked by redaction policy"
+                        }));
+                    }
+                    Err(err) => return Err(err),
+                };
+                Ok(json!({
+                    "ok": true,
+                    "recordId": promoted.record_id,
+                    "vaultTier": "candidate",
+                    "title": promoted.title,
+                    "module": promoted.module,
+                }))
             }
             "companion:memory:migrateCompanion" => {
                 let mut slot = None;

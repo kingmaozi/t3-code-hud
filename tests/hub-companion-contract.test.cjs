@@ -16465,3 +16465,117 @@ test("V77-07: stale riskAlert from older turn auto-unlocks new-turn Tab ghost an
   excludes(bubble(f.rh).innerHTML, "第N轮有效边界", "第N轮风险拍板？", "discussion-submit");
   assertNoAskBadge(fHost);
 });
+
+test("Phase 1 health keeps 31 companion files, line budgets and safe rendering", () => {
+  for (const [dir, cap] of [["companion", 500], ["wiki-viz", 450]]) {
+    const root = path.join(REPO, "hud-ui/src", dir);
+    const files = fs.readdirSync(root).filter(f => f.endsWith(".ts"));
+    if (dir === "companion") eq(files.length, 31);
+    else for (const f of ["health-client.ts", "health-panel.ts", "health-types.ts"]) ok(files.includes(f));
+    for (const f of files) {
+      const src = fs.readFileSync(path.join(root, f), "utf8");
+      ok(src.split("\n").length <= cap, f);
+      assert.doesNotMatch(src, /\bas\s+any\b|\bas\s+unknown\s+as\b|@ts-ignore|\beval\s*\(|new\s+Function\s*\(|document\.write\s*\(|\binsertAdjacentHTML\b|<[^>]*\sonclick\s*=/i);
+    }
+  }
+});
+
+async function healthHarness(t, override) {
+  const h = createHarness({ rpcHandler(a, p) {
+    const result = override?.(a, p);
+    if (result !== undefined) return result;
+    switch (a) {
+      case "companion:strategy:get": return { ...defaultRpc(a,p), items: [{ id: "rule1", text: "独立规则", kind: "redline", source: "legacy_confirmed" }] };
+      case "companion:memory:promoteRule": return { ok: true, recordId: "r", vaultTier: "candidate" };
+      case "codegraph:refresh":
+      case "codegraph:health": return { ok: true, indexed: true, status: { fileCount: 77, symbolCount: 333 }, bloat: {
+        oversizedFiles: [{ relPath: "big<img>.ts", lineCount: 710 }], moduleCycles: [{ modules: ["A", "B"] }],
+        oversizedFunctions: [{ relPath: "f.ts", qualifiedName: "fn", lineStart: 3, lineSpan: 400 }] } };
+      case "companion:dream:status": return { ok: true, state: { autoEnabled: false, lastMergedCount: 4, lastConflictsQueued: 1 } };
+      case "companion:dream:conflicts": return { ok: true, conflicts: [{ id: "c", existingTitle: "<old>", proposedTitle: "<new>", conflictReason: "<reason>" }] };
+      case "memory:defects": return { ok: true, defects: [{ id: "d", title: "<script>bad</script>", releaseBlocker: true, severity: "P0" }] };
+      case "memory:candidateReview": return { ok: true, items: [{ id: "p", title: "<proposal>", subsystem: "candidate-scope" }] };
+      case "memory:driftScan": return { ok: true, driftedCount: 9, items: [{ title: "漂移", missingPaths: ["<path>"], staleSymbols: ["<symbol>"] }] };
+      default: return a.startsWith("companion:dream:") ? { ok: true } : defaultRpc(a, p);
+    }
+  }});
+  const m = h.mountComposer();
+  h.window.innerWidth = 1440; h.window.innerHeight = 900;
+  h.instance = await mountPlugin(h);
+  t.after(() => h.instance.dispose());
+  openBubble(h);
+  const click = (action, attr, value) => {
+    const target = bubble(h).querySelectorAll(`[data-bubble-action="${action}"]`).find(el => !attr || el.getAttribute(attr) === value);
+    ok(target, action);
+    bubble(h).dispatch("click", { target });
+  };
+  const nav = page => click("nav-page", "data-page", page);
+  const html = () => bubble(h).querySelector(".t3-comp-page-slot").innerHTML;
+  return { h, m, click, nav, html };
+}
+
+test("Phase 1 loop escapes all health tabs and dispatches scoped decisions", async t => {
+  const { h, click, nav, html } = await healthHarness(t);
+  nav("loop"); await sleep();
+  includes(html(), "已同步", "big&lt;img&gt;.ts", "上次合并 4 · 冲突 1", "&lt;script&gt;bad", "锚点漂移 (9)");
+  excludes(html(), "<script>bad", "big<img>");
+  click("wv-health-defect-mark", "data-value", "fixed"); await sleep();
+  ok(h.calls.some(c => c.action === "memory:defects" && c.payload.id === "d" && c.payload.defectState === "fixed" && c.payload.projectRoot === "/tmp/proj"));
+  click("wv-health-tab", "data-tab", "conflicts");
+  includes(html(), "&lt;old&gt;", "&lt;new&gt;", "&lt;reason&gt;");
+  click("wv-health-conflict-resolve", "data-value", "keep_old"); await sleep();
+  ok(h.calls.some(c => c.action === "companion:dream:resolve" && c.payload.scope.threadId === "t1" && c.payload.resolution === "keep_old"));
+  click("wv-health-tab", "data-tab", "candidates");
+  includes(html(), "&lt;proposal&gt;", "candidate-scope");
+  click("wv-health-candidate-act", "data-value", "approve"); await sleep();
+  ok(h.calls.some(c => c.action === "memory:candidateReview" && c.payload.action === "approve" && c.payload.id === "p"));
+  click("wv-health-tab", "data-tab", "drift");
+  includes(html(), "&lt;path&gt;", "&lt;symbol&gt;");
+  click("wv-health-dream-toggle"); await sleep();
+  ok(h.calls.some(c => c.action === "companion:dream:toggle" && c.payload.autoEnabled === true));
+  click("wv-health-cg-refresh"); await sleep();
+  ok(h.calls.some(c => c.action === "codegraph:health" && c.payload.projectRoot === "/tmp/proj" && c.payload.threadId === "t1" && c.payload.environmentId === "local"));
+  ok(h.calls.some(c => c.action === "codegraph:refresh" && c.payload.projectRoot === "/tmp/proj" && c.payload.threadId === "t1" && c.payload.environmentId === "local"));
+});
+
+test("Phase 1 remote blocks health RPCs and ignores late local results", async t => {
+  const delayed = deferred();
+  const { h, nav, html } = await healthHarness(t, a => a === "codegraph:health" ? delayed.promise : undefined);
+  nav("loop"); await sleep();
+  h.hooks.readRemoteProjection = id => fakeRemotePayload(id);
+  h.ctx.routeKey = () => "/_t3_env_/env-9/r-loop";
+  switchContext(h, { ...remote, threadId: "r-loop" }, null);
+  await sleep(35); ensureBubbleOpen(h);
+  const start = h.calls.length;
+  nav("loop");
+  delayed.resolve({ ok: true, indexed: true, bloat: { oversizedFiles: [{ relPath: "private-path" }] } });
+  await sleep();
+  includes(html(), "远端只读"); excludes(html(), "private-path", "上次合并 4");
+  for (const action of ["wv-health-cg-refresh", "wv-health-dream-run", "wv-health-dream-toggle"]) {
+    eq(bubble(h).querySelector(`[data-bubble-action="${action}"]`).disabled, true);
+    syntheticAction(h, action);
+  }
+  syntheticAction(h, "wv-health-drift-scan"); syntheticAction(h, "wv-promote-rule"); await sleep();
+  eq(h.calls.slice(start).filter(c => /^(codegraph:|memory:|companion:(dream|memory):)/.test(c.action)).length, 0);
+});
+
+test("Phase 1 private rules promote only to project candidates", async t => {
+  const { h, nav, click } = await healthHarness(t);
+  nav("memory"); await sleep();
+  click("studio-raw-memory-toggle"); await sleep();
+  click("wv-promote-rule"); await sleep();
+  const call = h.calls.find(c => c.action === "companion:memory:promoteRule");
+  ok(call); eq(call.payload.ruleId, "rule1"); eq(call.payload.module, "constraints");
+  eq(call.payload.content, "独立规则"); eq(call.payload.scope.threadId, "t1");
+});
+
+test("Phase 1 deslop and defect drafts only fill the composer", async t => {
+  const { h, m, nav, click } = await healthHarness(t);
+  nav("loop"); await sleep();
+  const start = h.calls.length;
+  click("wv-health-deslop-fill"); await sleep();
+  includes(m.calls.dispatch.at(-1).text, "/deslop", "big<img>.ts", "A → B");
+  click("wv-health-defect-fill"); await sleep();
+  includes(m.calls.dispatch.at(-1).text, "修复上线欠债", "(d)");
+  eq(h.calls.slice(start).filter(c => /:ask|:send|:analyze/.test(c.action)).length, 0);
+});

@@ -151,7 +151,9 @@ impl HubRouter {
             payload["projectRoot"] = json!(root.anchor());
             return Ok(());
         }
-        let memory = action.starts_with("memory:") || action == "embed:status";
+        let memory = action.starts_with("memory:")
+            || action == "embed:status"
+            || action.starts_with("codegraph:");
         if memory || scoped && (action == "board:get" || action.starts_with("git:")) {
             let context = resolve_verified_context(
                 payload,

@@ -25,6 +25,9 @@ fn engineering_params(params: &Value) -> Value {
         for key in [
             "threadId",
             "environmentId",
+            "projectId",
+            "worktreeId",
+            "projectSlug",
             "routeHint",
             "route",
             "pathname",
@@ -32,6 +35,8 @@ fn engineering_params(params: &Value) -> Value {
             "fallbackCwd",
             "repoPath",
             "cwd",
+            "remote",
+            "isRemote",
         ] {
             fields.remove(key);
         }
@@ -333,6 +338,15 @@ impl HubRouter {
         rpc::rpc_export_spec(&self.memory_vault, &engineering_params(params))
     }
     pub(super) fn handle_memory_candidate_review(&self, params: &Value) -> Value {
+        let is_write = params["action"].as_str().is_some_and(|a| {
+            matches!(
+                a.trim().to_ascii_lowercase().as_str(),
+                "approve" | "reject" | "audit"
+            )
+        });
+        if is_write && (params["remote"] == true || params["isRemote"] == true) {
+            return err_json("REMOTE_READONLY", "Remote memory is read-only");
+        }
         rpc::rpc_candidate_review(&self.memory_vault, &engineering_params(params))
     }
     pub(super) fn handle_memory_micro_index(&self, params: &Value) -> Value {
@@ -340,6 +354,67 @@ impl HubRouter {
     }
     pub(super) fn handle_memory_readonly_search(&self, params: &Value) -> Value {
         rpc::rpc_list_memories(&self.memory_vault, params, "memory:readonly_search", true)
+    }
+    pub(super) fn handle_memory_defects(&self, params: &Value) -> Value {
+        // Listing is read-only and may run remotely; `mark` is a write and is
+        // rejected for remote payloads. Route-level `bind_local_request` plus
+        // `check_memory_plugin_gate` in `router.rs` already ran.
+        let is_mark = params
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.trim().eq_ignore_ascii_case("mark"));
+        if is_mark && (params["remote"] == true || params["isRemote"] == true) {
+            return err_json("REMOTE_READONLY", "Remote memory defects are read-only");
+        }
+        rpc::rpc_defects(&self.memory_vault, params)
+    }
+    // Pass A governance RPCs (`memory:passA:*`): thin daemon routes onto the
+    // same Vault A Dreaming functions the companion dream actions use, so the
+    // Memory panel works with only t3-hub-memory enabled (no companion
+    // plugin, no thread identity). Route-level gate + binding already ran in
+    // `router.rs`; write actions additionally reject remote payloads here.
+    fn pass_a_remote_write_rejected(&self, params: &Value) -> Option<Value> {
+        if params["remote"] == true || params["isRemote"] == true {
+            Some(err_json(
+                "REMOTE_READONLY",
+                "Remote memory Pass A writes are read-only",
+            ))
+        } else {
+            None
+        }
+    }
+    pub(super) fn handle_memory_pass_a_status(&self, params: &Value) -> Value {
+        rpc::rpc_pass_a_status(&self.memory_vault, params)
+    }
+    pub(super) fn handle_memory_pass_a_toggle(&self, params: &Value) -> Value {
+        if let Some(err) = self.pass_a_remote_write_rejected(params) {
+            return err;
+        }
+        rpc::rpc_pass_a_toggle(&self.memory_vault, params)
+    }
+    pub(super) fn handle_memory_pass_a_run(&self, params: &Value) -> Value {
+        if let Some(err) = self.pass_a_remote_write_rejected(params) {
+            return err;
+        }
+        rpc::rpc_pass_a_run(&self.memory_vault, params)
+    }
+    pub(super) fn handle_memory_pass_a_conflicts(&self, params: &Value) -> Value {
+        rpc::rpc_pass_a_conflicts(&self.memory_vault, params)
+    }
+    pub(super) fn handle_memory_pass_a_resolve(&self, params: &Value) -> Value {
+        if let Some(err) = self.pass_a_remote_write_rejected(params) {
+            return err;
+        }
+        rpc::rpc_pass_a_resolve(&self.memory_vault, params)
+    }
+    pub(super) fn handle_memory_drift_scan(&self, params: &Value) -> Value {
+        // Anchor verification reads the local project tree, so remote callers
+        // are always rejected (bound remote routes are converted to
+        // REMOTE_READONLY in `router.rs` before dispatch reaches this handler).
+        if params["remote"] == true || params["isRemote"] == true {
+            return err_json("REMOTE_READONLY", "Remote memory drift scan is read-only");
+        }
+        rpc::rpc_drift_scan(&self.memory_vault, params)
     }
 }
 

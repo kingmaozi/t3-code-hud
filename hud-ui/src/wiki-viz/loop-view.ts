@@ -1,10 +1,12 @@
 // Monitor & Loop view: live supervision + 3 core weapons + Fleet loop & 5 circuit breakers.
+import { renderHealthPanel } from "./health-panel";
 import type { FleetLoopMode, FleetLoopViewState } from "./types";
 
 type Tr = (zh: string, en: string) => string;
 type Esc = (value: unknown) => string;
 
 export interface LoopControlInput {
+  readonly health?: import("./health-types").HealthState;
   readonly supervising: boolean;
   readonly remote: boolean;
   readonly fleetState: FleetLoopViewState | null;
@@ -130,5 +132,5 @@ export function renderLoopControlPageHtml(input: LoopControlInput, tr: Tr, esc: 
     `<p>${esc(modeHint(mode, paused, tr))}</p></div><div class="t3-wv-head-acts">${pauseBtn}</div></div>` +
     `${statusBanner}${fleetErr}<div class="t3-wv-loop-bar">${modeSeg}</div>${pipeline}${breakerHtml}${kpiHtml}</section>`;
 
-  return `<div class="t3-comp-page t3-wv-page">${errBanner}${toastHtml}${monitorSection}${loopSection}</div>`;
+  return `<div class="t3-comp-page t3-wv-page">${errBanner}${toastHtml}${monitorSection}${renderHealthPanel(input, esc)}${loopSection}</div>`;
 }

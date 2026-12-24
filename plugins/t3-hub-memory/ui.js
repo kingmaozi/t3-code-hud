@@ -4,6 +4,7 @@
   const PLUGIN_ID = "t3-hub-memory";
 
   const MEMORY_PLUGIN_CSS = [
+    `#t3-hub-memory-health{padding:10px 12px;margin:10px 0;font-size:12px;overflow-wrap:anywhere}#t3-hub-memory-health .hub-row{flex-wrap:wrap;gap:6px}#t3-hub-memory-health .hub-row+.hub-row{margin-top:8px}#t3-hub-memory-health [aria-pressed=true]{color:var(--hub-active);border-color:currentColor}`,
     `.hub-memory-combo{display:inline-flex;align-items:center;height:27px;border:1px solid var(--hub-border);border-radius:999px;background:var(--hub-bg);color:var(--hub-ink);overflow:hidden;pointer-events:auto;-webkit-app-region:no-drag;box-shadow:0 1px 2px rgba(0,0,0,.04);transition:border-color .12s}.hub-memory-combo:hover{border-color:var(--hub-border-hover,var(--hub-border))}.hub-memory-combo>button{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-width:0;height:100%;padding:0 9px;border:0;border-radius:0;background:transparent;color:var(--hub-ink);font:550 10.5px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;white-space:nowrap;cursor:pointer;pointer-events:auto;-webkit-app-region:no-drag;transition:background-color .12s,color .12s}.hub-memory-combo>button:hover,.hub-memory-combo>button:focus-visible{background:var(--hud-hover)}.hub-memory-combo>#t3-hub-memory-toggle{order:-1;border-left:0;padding:0 4px 0 9px;background:transparent}.hub-memory-combo>#t3-hub-memory-handle{padding:0 10px 0 4px}#t3-hub-memory-toggle:disabled{opacity:.55;cursor:wait}.hub-memory-dot{display:inline-block;width:7px;height:7px;border-radius:50%;flex:none;background:var(--hub-muted);transition:background-color .18s,box-shadow .18s}#t3-hub-memory-toggle[aria-checked="true"] .hub-memory-dot{background:#10b981;box-shadow:0 0 0 0 rgba(16,185,129,.52),0 0 6px rgba(16,185,129,.42);animation:hub-mem-breath 2.2s ease-in-out infinite}#t3-hub-memory-toggle[aria-checked="true"][data-state="pending"] .hub-memory-dot{background:#f59e0b;box-shadow:0 0 0 0 rgba(245,158,11,.48),0 0 6px rgba(245,158,11,.36);animation:hub-mem-breath-amber 2.2s ease-in-out infinite}#t3-hub-memory-toggle[aria-checked="false"] .hub-memory-dot{background:transparent;border:1.5px solid var(--hub-muted);box-shadow:none;animation:none}#t3-hub-memory-toggle[aria-checked="mixed"] .hub-memory-dot{background:var(--hub-border-hover,var(--hub-muted));opacity:.7;box-shadow:none;animation:none}.hub-sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}@keyframes hub-mem-breath{0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.52),0 0 6px rgba(16,185,129,.42);transform:scale(1);opacity:1}50%{box-shadow:0 0 0 4px rgba(16,185,129,0),0 0 10px rgba(16,185,129,.22);transform:scale(1.08);opacity:.82}}@keyframes hub-mem-breath-amber{0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,.48),0 0 6px rgba(245,158,11,.36);transform:scale(1);opacity:1}50%{box-shadow:0 0 0 4px rgba(245,158,11,0),0 0 10px rgba(245,158,11,.18);transform:scale(1.08);opacity:.82}}@media(prefers-reduced-motion:reduce){#t3-hub-memory-toggle .hub-memory-dot{animation:none!important}}`,
     `.hub-new-memory{padding:16px;background:var(--hub-bg-subtle);border:1px solid var(--hub-border);border-radius:12px;margin:14px 0}.hub-editor-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:12px}.hub-confirm-delete{border:1px solid var(--hub-border);padding:10px 12px;border-radius:9px;background:var(--hub-bg-subtle);font-size:10.5px;margin-top:10px}.hub-confirm-delete .hub-row{margin-top:8px}`,
     `.hub-engine{background:var(--hub-bg);border:1px solid var(--hub-border);border-radius:12px;padding:16px 18px;margin:0 0 12px}.hub-engine-label{font-size:9.5px;letter-spacing:.08em;font-weight:600;color:var(--hub-muted)}.hub-engine-status{display:flex;gap:6px;align-items:center;font-size:11.5px;font-weight:560;margin:11px 0 6px;flex-wrap:wrap;color:var(--hub-ink)}.hub-engine-model{font-size:10.5px;color:var(--hub-secondary);overflow-wrap:anywhere;margin-bottom:14px}.hub-engine-controls{display:flex;align-items:stretch;gap:7px}.hub-engine-controls>.hub-select{flex:1}.hub-engine-controls>.hub-btn{font-size:10.5px!important}#t3-hub-drawer.is-compact .hub-engine-controls{flex-wrap:wrap}#t3-hub-drawer.is-compact .hub-engine-controls .hub-select{flex-basis:100%}.hub-engine-memory{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin:11px 0 7px;padding-top:10px;border-top:1px solid var(--hub-border)}.hub-engine-memory-values{min-width:0;flex:1 1 200px;font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.hub-engine-memory-values>span{display:block;font-weight:560}.hub-engine-memory-values>small{display:block;margin-top:2px;font-size:9.5px;color:var(--hub-secondary)}.hub-progress-label{display:flex;justify-content:space-between;font-size:10px;color:var(--hub-secondary);margin:12px 0 6px}.hub-progress-track{height:4px;background:var(--hub-border);border-radius:5px;overflow:hidden}.hub-progress-fill{height:100%;background:var(--hub-active);border-radius:5px;transition:width .3s}.indeterminate .hub-progress-fill{animation:hub-pulse 1.4s ease infinite}`,
@@ -518,10 +519,131 @@
     }
 
     // --- Memory Drawer Workbench ---
+    const governanceLabels = { defects: "欠债", conflicts: "冲突", candidates: "待审候选", drift: "锚点漂移" };
+    let governance = null;
+    function governanceContext() {
+      const c = state.context || {};
+      const remote = c.remote || c.isRemote || c.environment?.remote || state.remote || state.isRemote;
+      const locked = remote || c.readOnly || state.readOnly || c.environment?.readOnly || !memoryProjectReady();
+      const key = JSON.stringify([memorySelection(), c.environmentId || c.environment?.id, c.projectId, c.worktreeId, !!locked]);
+      return { key, projectRoot: state.projectRoot, locked, remote };
+    }
+    async function governanceRequest(action, payload) {
+      const projectScoped =
+        action.startsWith("memory:passA:") ||
+        action === "memory:defects" ||
+        action === "memory:candidateReview" ||
+        action === "memory:driftScan";
+      if (!projectScoped) return request(action, payload);
+      // Project-level governance RPCs bypass drawer chat-route threadId injection (e.g. draft "__NEW__").
+      const raw = await hubRpc(action, payload);
+      const value = raw?.data ?? raw?.result ?? raw;
+      if (!value || raw.ok === false || raw.success === false || value.ok === false || value.success === false) {
+        const error = raw?.error || value?.error;
+        throw new Error(error?.message || error || raw?.message || value?.message || "治理请求失败");
+      }
+      return value;
+    }
+    function renderGovernance() {
+      const node = findNode("#t3-hub-memory-health");
+      if (!node || isDisposed()) return;
+      const { key, locked, remote } = governanceContext();
+      if (governance?.key !== key) governance = { key, open: false, busy: false, tab: "defects", lists: {} };
+      const g = governance;
+      const control = (op, label, attrs = "", disabled = false) =>
+        button("memory-health", label, { small: true, disabled: !!(locked || g.busy || disabled), attrs: `data-op="${esc(op)}" ${attrs}` });
+      const summary = remote ? "远端只读" : locked ? "项目未确认或只读" : g.busy ? "读取中…" :
+        g.dream ? `Pass A · 上次合并 ${g.dream.lastMergedCount ?? 0} · 冲突 ${g.dream.lastConflictsQueued ?? 0}` : "Pass A";
+      const header = `<div class="hub-row">${control("expand", (g.open ? "▾ " : "▸ ") + "记忆健康与治理", `aria-expanded="${g.open}"`)}
+        <span class="hub-card-meta" role="status">${esc(summary)}</span><span class="hub-grow"></span>
+        ${control("run", "立即整理")}${g.open ? control("reload", "刷新") : ""}</div>`;
+      if (!g.open) { node.innerHTML = header; return; }
+      const tabs = Object.entries(governanceLabels).map(([tab, name]) => {
+        const n = tab === "drift" ? g.driftCount : g.lists[tab]?.length;
+        return control("tab", `${name} (${n ?? "—"})`, `data-tab="${esc(tab)}" aria-pressed="${g.tab === tab}"`);
+      }).join("");
+      const entries = g.lists[g.tab];
+      const rows = entries?.map(item => {
+        const act = (op, label) => control(op, label, `data-id="${esc(item.id)}"`, !item.id);
+        let title = item.title, detail = item.module ?? item.subsystem, actions = "";
+        if (g.tab === "defects") {
+          detail = [item.releaseBlocker ? "阻断" : "", item.severity].filter(Boolean).join(" · ");
+          actions = act("fixed", "标记已修") + act("wontfix", "豁免");
+        } else if (g.tab === "conflicts") {
+          title = `旧 · ${item.existingTitle} → 新 · ${item.proposedTitle}`;
+          detail = item.conflictReason;
+          actions = act("keep_old", "保留旧版") + act("accept_new", "采纳新版") + act("dismiss", "忽略");
+        } else if (g.tab === "candidates") {
+          actions = act("approve", "批准入库") + act("reject", "驳回");
+        } else {
+          detail = [item.missingPaths, item.staleSymbols].flat().filter(Boolean).join(" · ");
+        }
+        return `<div class="hub-row"><div class="hub-grow"><strong>${esc(title)}</strong><div class="hub-card-meta">${esc(detail || "")}</div></div>${actions}</div>`;
+      }).join("");
+      node.innerHTML = header + `<div class="hub-row" role="group" aria-label="治理分类">${tabs}</div>
+        ${g.error ? `<p role="alert">${esc(g.error)}</p>` : ""}
+        ${g.tab === "drift" ? control("reload", "重新扫描") : ""}
+        ${rows || `<p class="hub-card-meta">${g.busy ? "读取中…" : entries ? "暂无待处理项" : "暂无数据"}</p>`}`;
+    }
+    async function handleGovernance(target) {
+      const { key, projectRoot, locked } = governanceContext(), g = governance;
+      if (locked || !g || g.key !== key || g.busy || isDisposed()) return;
+      const current = () => !isDisposed() && governance === g && governanceContext().key === key;
+      const { op, tab, id } = target.dataset;
+      if (op === "tab") {
+        if (Object.hasOwn(governanceLabels, tab)) g.tab = tab;
+        renderGovernance();
+        return;
+      }
+      if (op === "expand" && g.open) { g.open = false; renderGovernance(); return; }
+      let write;
+      if (op === "run") write = ["memory:passA:run", { projectRoot, force: true }];
+      else if (op !== "expand" && op !== "reload") {
+        if (!id || !g.lists[g.tab]?.some(item => item.id === id)) return;
+        if (g.tab === "defects" && ["fixed", "wontfix"].includes(op)) write = ["memory:defects", { projectRoot, action: "mark", id, defectState: op }];
+        else if (g.tab === "conflicts" && ["keep_old", "accept_new", "dismiss"].includes(op)) write = ["memory:passA:resolve", { projectRoot, conflictId: id, resolution: op }];
+        else if (g.tab === "candidates" && ["approve", "reject"].includes(op)) write = ["memory:candidateReview", { projectRoot, action: op, id }];
+        else return;
+      }
+      g.open = g.busy = true;
+      g.error = "";
+      renderGovernance();
+      try {
+        if (write) {
+          await governanceRequest(...write);
+          if (!current()) return;
+          void loadMemories();
+        }
+        const failed = [], lists = {};
+        async function read(label, action, payload) {
+          try { return await governanceRequest(action, payload); }
+          catch { failed.push(label); return null; }
+        }
+        const [dream, defects, conflicts, candidates, drift] = await Promise.all([
+          read("Pass A", "memory:passA:status", { projectRoot }),
+          read("欠债", "memory:defects", { projectRoot, action: "list", includeResolved: false }),
+          read("冲突", "memory:passA:conflicts", { projectRoot, openOnly: true }),
+          read("待审候选", "memory:candidateReview", { projectRoot, action: "list" }),
+          read("锚点漂移", "memory:driftScan", { projectRoot }),
+        ]);
+        if (!current()) return;
+        for (const [name, data] of Object.entries({ defects: defects?.defects, conflicts: conflicts?.conflicts, candidates: candidates?.items, drift: drift?.items })) {
+          if (Array.isArray(data)) lists[name] = data.filter(item => item && typeof item === "object");
+        }
+        g.lists = lists;
+        g.dream = dream?.state;
+        g.driftCount = drift?.driftedCount ?? lists.drift?.length;
+        if (failed.length) g.error = failed.join("、") + " 加载失败，请刷新";
+      } catch (e) {
+        if (current()) g.error = errorText(e);
+      } finally {
+        if (current()) { g.busy = false; renderGovernance(); }
+      }
+    }
     function renderMemory() {
       const contentEl = ctx.content; if (!contentEl || isDisposed()) return;
-      contentEl.innerHTML = `<div class="hub-section-heading"><span>${esc(tr("记忆工作台", "Memory workspace"))}</span><span style="display:inline-flex;align-items:center;gap:8px;flex:none"><span class="hub-count" id="t3-hub-memory-total"></span><button type="button" class="hub-btn hub-small" data-action="open-hub-memory-settings" style="white-space:nowrap">${icon("settings", 12)}<span>${esc(tr("记忆设置", "Memory settings"))}</span></button></span></div><p class="hub-description">${esc(tr("只读取和维护当前确认项目的共享经验与工作树便签；本机记忆接入与向量模型配置已整合至「设置」。", "Read and maintain shared knowledge and worktree notes for the confirmed project. Local access and vector model settings live under Settings."))}</p><div id="t3-hub-worktree"></div><div id="t3-hub-memory-nav"></div><div id="t3-hub-new-memory"></div><div class="hub-search">${icon("search", 14)}<input class="hub-input" name="memoryQuery" aria-label="${esc(tr("搜索记忆", "Search memories"))}" placeholder="${esc(tr("搜索记忆", "Search memories"))}" value="${esc(state.memoryQuery)}" ${memoryProjectReady() ? "" : "disabled"}></div><div id="t3-hub-memory-filters" class="hub-filters hub-memory-filters"></div><div id="t3-hub-memory-list"></div>`;
-      renderMemoryAgentAccess(); renderMemoryRuntimeHints(); renderMemoryRuntime(); renderEngine(); renderMemoryConnections(); renderWorktreeScopes(); renderMemoryNav(); renderMemoryList(); renderNewMemory();
+      contentEl.innerHTML = `<div class="hub-section-heading"><span>${esc(tr("记忆工作台", "Memory workspace"))}</span><span style="display:inline-flex;align-items:center;gap:8px;flex:none"><span class="hub-count" id="t3-hub-memory-total"></span><button type="button" class="hub-btn hub-small" data-action="open-hub-memory-settings" style="white-space:nowrap">${icon("settings", 12)}<span>${esc(tr("记忆设置", "Memory settings"))}</span></button></span></div><p class="hub-description">${esc(tr("只读取和维护当前确认项目的共享经验与工作树便签；本机记忆接入与向量模型配置已整合至「设置」。", "Read and maintain shared knowledge and worktree notes for the confirmed project. Local access and vector model settings live under Settings."))}</p><div id="t3-hub-worktree"></div><div id="t3-hub-memory-nav"></div><section id="t3-hub-memory-health" class="hub-card"></section><div id="t3-hub-new-memory"></div><div class="hub-search">${icon("search", 14)}<input class="hub-input" name="memoryQuery" aria-label="${esc(tr("搜索记忆", "Search memories"))}" placeholder="${esc(tr("搜索记忆", "Search memories"))}" value="${esc(state.memoryQuery)}" ${memoryProjectReady() ? "" : "disabled"}></div><div id="t3-hub-memory-filters" class="hub-filters hub-memory-filters"></div><div id="t3-hub-memory-list"></div>`;
+      renderGovernance(); renderMemoryAgentAccess(); renderMemoryRuntimeHints(); renderMemoryRuntime(); renderEngine(); renderMemoryConnections(); renderWorktreeScopes(); renderMemoryNav(); renderMemoryList(); renderNewMemory();
     }
     function renderWorktreeScopes() {
       const node = findNode("#t3-hub-worktree"); if (!node) return;
@@ -749,6 +871,7 @@
         "open-memory-from-settings": () => { closeSettings(); openMemoryFromTitle(); },
         "copy-provider-memory-prompt": (t) => copyProviderMemorySetupPrompt(t.dataset.providerId, t.dataset.providerName, { host: t.dataset.providerHost || "", status: t.dataset.providerStatus || "", reason: t.dataset.providerReason || "", customConfigDir: t.dataset.providerCustomDir === "true" }),
         "close-provider-memory-prompt": () => { state.providerMemoryPrompt = null; renderMemoryAgentAccess(); },
+        "memory-health": handleGovernance,
         "memory-scope-filter": (t) => setMemoryScope(t.dataset.scope),
         "open-memory-folder": (t) => { if (memoryWriteReady()) busy("memory-folder", t, () => request("memory:openFolder", { projectRoot: selectedMemoryRoot() })); },
         "promote-memory": (t, id) => promoteMemory(id, t),
@@ -814,6 +937,7 @@
     });
 
     on("project-reset", () => {
+      governance = null;
       memoryVersion++; embedVersion++; embedProjectKey = "";
       for (const k of ["connections", "overview", "memory", "worktree"]) { cache[k] = null; delete errors[k]; }
       state.scope = "project"; state.memoryProject = "current";
@@ -823,6 +947,7 @@
       if (state.open && state.tab === "memory" && ctx.content) renderMemory();
     });
     on("context", () => {
+      if (state.open && state.tab === "memory") renderGovernance();
       if (!state.projectRoot) { state.scope = "project"; state.memoryProject = "current"; }
       renderMemoryTitleControls();
     });

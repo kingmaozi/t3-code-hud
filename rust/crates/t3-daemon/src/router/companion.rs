@@ -48,6 +48,7 @@ impl HubRouter {
                 | "companion:dream:conflicts"
                 | "companion:dream:resolve"
                 | "companion:memory:migrateCompanion"
+                | "companion:memory:promoteRule"
                 | "companion:fleet:watched"
                 | "companion:fleet:resolveCard"
                 | "companion:fleet:setMode"
@@ -99,6 +100,7 @@ impl HubRouter {
             | "companion:dream:conflicts"
             | "companion:dream:resolve"
             | "companion:memory:migrateCompanion"
+            | "companion:memory:promoteRule"
             | "companion:fleet:snapshot"
             | "companion:fleet:watched"
             | "companion:fleet:resolveCard"
@@ -128,6 +130,23 @@ impl HubRouter {
             | "companion:supervise:stop" => {}
             _ => return Err(err_json("UNKNOWN_ACTION", "Unknown companion action")),
         }
+        // Vault A actions additionally require t3-hub-memory (fail-closed):
+        // dream governance, boundary migration, and rule promotion all read
+        // or write Vault A, so a disabled/corrupt memory plugin blocks them
+        // even when the companion plugin itself is enabled.
+        if matches!(
+            action,
+            "companion:dream:status"
+                | "companion:dream:toggle"
+                | "companion:dream:run"
+                | "companion:dream:conflicts"
+                | "companion:dream:resolve"
+                | "companion:memory:migrateCompanion"
+                | "companion:memory:promoteRule"
+        ) && let Some(gate_err) = self.check_memory_plugin_gate()
+        {
+            return Err(gate_err);
+        }
         let userdata = self.t3_userdata_dir();
         let local = local_environment_id(&userdata);
         // Use the strict context branch, including the projection root consistency checks.
@@ -146,6 +165,7 @@ impl HubRouter {
                     | "companion:dream:conflicts"
                     | "companion:dream:resolve"
                     | "companion:memory:migrateCompanion"
+                    | "companion:memory:promoteRule"
                     | "companion:fleet:watched"
                     | "companion:fleet:resolveCard"
                     | "companion:fleet:setMode"
@@ -1156,6 +1176,66 @@ mod tests {
 
         router.companion.shutdown();
         let _ = mock_server.join();
+        Ok(())
+    }
+
+    #[test]
+    fn companion_memory_promote_rule_remote_readonly_and_allowlisted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("promote-rule")?;
+        let builtin = dir.0.join("builtin");
+        std::fs::create_dir(&builtin)?;
+        let (router, _) = make_test_router(&dir.0, &builtin)?;
+        let id = "t3-hub-companion";
+        router.plugin_host.install(InstallRequest {
+            id: Some(id.into()),
+            ..Default::default()
+        })?;
+        router.plugin_host.set_enabled(id, true)?;
+        // promoteRule is a Vault A action: enable t3-hub-memory so the
+        // scope-binding assertions below pass the memory plugin gate.
+        super::super::tests::write_official_memory_plugin(&builtin)?;
+        router.plugin_host.install(InstallRequest {
+            id: Some("t3-hub-memory".into()),
+            ..Default::default()
+        })?;
+        router.plugin_host.set_enabled("t3-hub-memory", true)?;
+
+        // Guard 1: explicit `remote: true` pre-check rejects the write.
+        assert_eq!(
+            router
+                .prepare_companion(
+                    "companion:memory:promoteRule",
+                    &mut json!({"remote": true, "title": "规则", "content": "正文"})
+                )
+                .err()
+                .ok_or("expected pre-check REMOTE_READONLY")?["code"],
+            "REMOTE_READONLY"
+        );
+
+        // Allowlist: a local (unscoped) payload must not fail as
+        // UNKNOWN_ACTION; it proceeds to scope binding and fails there.
+        let local_err = router
+            .prepare_companion("companion:memory:promoteRule", &mut json!({}))
+            .err()
+            .ok_or("local promoteRule unexpectedly accepted")?;
+        assert_ne!(local_err["code"], "UNKNOWN_ACTION", "{local_err}");
+        assert_eq!(local_err["code"], "INVALID_PARAMS", "{local_err}");
+
+        // Guard 2: bound remote environment rejects the write as read-only.
+        let mut remote = json!({
+            "environmentId": "remote",
+            "threadId": "t",
+            "projectId": "p",
+            "worktreeId": "remote-w"
+        });
+        assert_eq!(
+            router
+                .prepare_companion("companion:memory:promoteRule", &mut remote)
+                .err()
+                .ok_or("expected bound-remote REMOTE_READONLY")?["code"],
+            "REMOTE_READONLY"
+        );
         Ok(())
     }
 }

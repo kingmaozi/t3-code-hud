@@ -578,7 +578,7 @@ fn backfill_fts_map_idempotent(conn: &Connection) -> T3Result<()> {
     })
 }
 
-fn index_document(
+pub(crate) fn index_document(
     conn: &Connection,
     id: &str,
     slug: &str,

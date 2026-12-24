@@ -288,7 +288,7 @@ export function renderStudioPageHtml(page: StudioPage, data: StudioViewData, h: 
     return renderLoopControlPageHtml({
       supervising: data.threadState?.supervising === true, remote,
       fleetState: data.fleetState ?? null, errorText: data.errorText ?? "",
-      busy: data.busy, toastText: viz.toastText,
+      busy: data.busy, toastText: viz.toastText, health: viz.health,
     }, tr, esc);
   }
   const scan = deriveProjectScan(data);

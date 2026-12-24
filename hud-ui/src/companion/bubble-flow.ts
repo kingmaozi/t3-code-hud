@@ -19,10 +19,9 @@ import { clearStewardRuleInput, bubblePresentation, createPendingManualStore, of
 import { appendFinalChatTurns, followupPromptFromTarget, historyFillTextFromTarget, optionPromptFromTarget, plainDraftText, renderChatHistoryHtml, renderHistoryDraftTrayHtml } from "./chat-history";
 import { armoryCommandForIntent, armoryFilterForDraft, botSkillPrompt, isBotSkillDisabled, isPotetoSkillIntent, parseArmoryCommand, potetoSkillSeedText, renderArmoryMenu, renderArmoryNudge, skillIntentFromTarget } from "./armory-menu";
 import { executePromptEnrich, resolveEnrichPreset, resolveEnrichVariantPrompt, type EnrichResult } from "./prompt-enrich";
-
 export { deriveMicroPill, fillBlockLabel, plainErrorText } from "./chat-view"; export type { MicroPillSnapshot } from "./chat-view";
-
 export interface BubbleFlowDeps {
+  readonly hubRpc?: import("../wiki-viz/health-types").HealthRpc;
   readonly tr: (zh: string, en: string) => string; readonly esc: BubbleEscHelpers["esc"]; readonly client: CompanionClient;
   readonly isDisposed: () => boolean; readonly bubble: () => BubbleController | null; readonly setMicroPill: (pill: MascotMicroPill | null) => void;
   readonly toast: (msg: string) => void; readonly copyText: (text: string) => Promise<void>; readonly openDrawer: () => void; readonly openSettings: () => void;
@@ -31,7 +30,6 @@ export interface BubbleFlowDeps {
   readonly autopilot?: AutopilotController | null; readonly ghost?: (Pick<GhostSuggestController, "show" | "clear" | "reset" | "suspend"> & Partial<Pick<GhostSuggestController, "showLive">>) | null;
   readonly isAutopilotEffective?: () => boolean; readonly setAutopilot: (on: boolean, reason?: string) => Promise<boolean>; readonly getFleet?: () => ({ getViewState(): FleetLoopViewState; setMode(m: "off" | "bounded" | "red_hunter" | "blue_solver"): Promise<boolean>; toggleGlobalPause(p?: boolean): Promise<boolean> } | null);
 }
-
 export interface BubbleFlow {
   toggle(): void; showMenuBubble(): void; repaint(): void; reset(opts?: Partial<ScopeResetOpts>): void; syncMicroPill(): void;
   clearDiscussion(): void; setEditDraft(value: string): void; setAskDraft(value: string): void; setRuleDraft(value: string): void; setEnrichDraft(value: string): void; setCustomDecision(value: string): void; submitBubbleInput(target: HTMLElement): void;
@@ -43,10 +41,12 @@ export interface BubbleFlow {
   runAdvisor(opts: { readonly automatic: boolean; readonly trigger?: string; readonly question?: string }): Promise<void>;
   hasManualInflight(prevPayload?: Record<string, string> | null): boolean;
 }
-
 export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   const { tr, client, ghost } = deps, { state } = client;
-  const autoPopupSeen = new Set<string>(), wikiViz = createWikiVizState();
+  const autoPopupSeen = new Set<string>(), wikiViz = createWikiVizState({
+    hubRpc: deps.hubRpc, isDisposed: deps.isDisposed, repaint: () => repaint(),
+    getHealthScope: () => { const b = client.scopeNow(), inp = client.currentScopeInput(); return b.ok ? { scope: b.scope, remote: b.remote, projectRoot: inp.projectRoot ?? "" } : null; },
+  });
   let discussion: { card: DiscussionCard; selected: string; customText?: string; seq?: number; generation: number; activeRiskAlert?: CompanionRiskAlert } | null = null;
   let renderedScopeSig: string | null = null, vm: BubbleViewModel | null = null, askDraft = "", lastGrillText = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
@@ -79,7 +79,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const lastChat = state.chatTurns[state.chatTurns.length - 1], histTurns = vm.body && !vm.bodyInTurns && lastChat?.role === "assistant" && lastChat.text === vm.body ? state.chatTurns.slice(0, -1) : state.chatTurns;
     const pending = pendingStore.active(), displayTurns = pending?.userText ? turnsWithPendingUser(histTurns, pending) : histTurns;
     const isChat = activePage === "chat", wikiSnap = wiki.snapshot();
-    const memHtml = activePage === "memory" ? renderMemoryBookHtml({ ...wiki.render(), strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined;
+    if (activePage === "loop") wikiViz.ensureHealthLoaded();
+    const memHtml = activePage === "memory" ? renderMemoryBookHtml({ ...wiki.render(), strategyCard: state.strategyCard, brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, workingState: state.threadState?.workingState ?? null, lockedConstraints: state.threadState?.lockedConstraints ?? [], observations: observationsOf({ brief: state.brief, threadState: state.threadState, lastFinal: state.lastFinal, advice: adviceVisible ? state.lastAdvice : null, tr }), selectedIds: memoryBookController.selectedIds(), editingRuleId: memoryBookController.editingRuleId(), mutedObservations: memoryBookController.mutedObservations(), editDraft: memoryBookController.editDraft(), busy: isAnyBusy() || wikiViz.healthBusy(), localProject: isLocal(), ruleDraft, projectChatTurns: state.projectChatTurns, projectChatLoaded: state.projectChatLoaded, tr, esc: deps.esc }) : undefined;
     const ap = deps.autopilot?.getState() ?? null, armoryNudgeHtml = renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }), hasDraft = Boolean(!discussion && (state.chatTurns.some(t => t.role === "assistant" && t.draftPrompt) || (vm.draftPrompt && (vm.showDraftPreview || !vm.bodyInTurns)) || (ap?.active && ap.draft)));
     return {
       ...bubblePresentation(vm, state, ap, isLocal(), isAutopilotEffective(), adviceFresh, tr),

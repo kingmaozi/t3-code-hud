@@ -42,6 +42,7 @@ export interface FleetLoopViewState {
   readonly busyGlobal: boolean; readonly busyMode: boolean; readonly errorText: string;
 }
 export interface WikiVizSnapshot {
+  readonly health?: import("./health-types").HealthState;
   readonly archView: "flow" | "layers"; readonly activeFlow: string; readonly layerFilter: string;
   readonly selectedNodeId: string | null; readonly mermaidOpen: boolean;
   readonly handoffAudience: "human" | "ai"; readonly ackRedlines: ReadonlySet<string>; readonly toastText: string;

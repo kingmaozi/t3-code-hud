@@ -106,6 +106,9 @@ CREATE TABLE IF NOT EXISTS dream_state (
     last_record_gen  INTEGER NOT NULL DEFAULT 0,
     auto_enabled     INTEGER NOT NULL DEFAULT 1 CHECK (auto_enabled IN (0,1)),
     cooldown_secs    INTEGER NOT NULL DEFAULT 600 CHECK (cooldown_secs >= 0),
+    last_merged_count INTEGER NOT NULL DEFAULT 0,
+    last_conflicts_queued INTEGER NOT NULL DEFAULT 0,
+    last_outcome     TEXT NOT NULL DEFAULT '',
     updated_at       TEXT NOT NULL
 ) STRICT;
 

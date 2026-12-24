@@ -359,6 +359,117 @@ pub fn write_boss_boundary_to_vault(
     Ok(resp.item.map(|i| i.id))
 }
 
+/// Record created by a private-rule promotion into Vault A.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedRuleRecord {
+    pub record_id: String,
+    pub title: String,
+    pub module: String,
+}
+
+/// Promotes a private Companion strategy rule into Vault A as a quarantined
+/// `Candidate` (`source_origin = companion_boss`) awaiting explicit
+/// `candidate_review` approval. Title/content are redaction-cleaned first
+/// (hard secrets block the promotion); the write is a structured save, so it
+/// can never deduplicate into, evolve, or overwrite an existing active record.
+pub fn promote_private_rule_to_vault(
+    root: &Path,
+    hub: &Path,
+    policy: Config,
+    title: &str,
+    content: &str,
+    module: &str,
+    evidence_ref: Option<&str>,
+) -> Result<PromotedRuleRecord> {
+    let dir = configured_vault().unwrap_or_else(|| hub.join("memory"));
+    promote_private_rule_to_vault_in(root, &dir, policy, title, content, module, evidence_ref)
+}
+
+/// Vault-dir-explicit variant of [`promote_private_rule_to_vault`] (unit tests
+/// and callers that already resolved the Vault A directory).
+pub fn promote_private_rule_to_vault_in(
+    root: &Path,
+    vault_dir: &Path,
+    policy: Config,
+    title: &str,
+    content: &str,
+    module: &str,
+    evidence_ref: Option<&str>,
+) -> Result<PromotedRuleRecord> {
+    use t3_protocol::memory::{EvidenceState, MemoryModule, VaultTier};
+    let title = title.trim();
+    let content = content.trim();
+    if title.is_empty() || content.is_empty() {
+        return Err(Error::Invalid);
+    }
+    if title.chars().count() > 120 || content.chars().count() > 2000 {
+        return Err(Error::Invalid);
+    }
+    let module_enum = match module.trim() {
+        "constraints" => MemoryModule::Constraints,
+        "topics" => MemoryModule::Topics,
+        "architecture" => MemoryModule::Architecture,
+        "pitfalls" => MemoryModule::Pitfalls,
+        _ => return Err(Error::Invalid),
+    };
+
+    // Companion redaction gate under the caller's configured policy (never a
+    // hardcoded default): Mask rules/words become placeholders, while Block
+    // rules and block_kinds surface as Error::Blocked and reject the write.
+    let mut guard = SessionVault::new(policy)?;
+    let title = guard.clean(title)?;
+    let content = guard.clean(content)?;
+    if title.trim().is_empty() || content.trim().is_empty() {
+        return Err(Error::Invalid);
+    }
+
+    let identity = t3_core::ProjectBinding::bind(root).and_then(|b| b.resolve_identity())?;
+    let vault = t3_memory::MemoryVault::open_offline(vault_dir)?;
+    let req = t3_protocol::memory::SaveRequest {
+        project_root: Some(identity.canonical_root().to_string_lossy().into_owned()),
+        project_slug: None,
+        id: None,
+        module: Some(module_enum),
+        kind: None,
+        title,
+        content,
+        agent: Some("companion-boss".to_owned()),
+        tags: vec!["companion-promoted".to_owned(), "private-rule".to_owned()],
+        scope: Some(t3_protocol::memory::MemoryScope::Shared),
+        worktree_id: None,
+        branch_name: None,
+        supersedes_id: None,
+        conflict_guard: Some(false),
+        auto_evolve: Some(false),
+        record_history: None,
+        reject_protected_supersedes: None,
+        spec: t3_protocol::memory::RecordSpec {
+            vault_tier: Some(VaultTier::Candidate),
+            evidence_state: Some(EvidenceState::Unverified),
+            source_origin: Some(t3_protocol::memory::SourceOrigin::CompanionBoss),
+            evidence_ref: evidence_ref
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            ..t3_protocol::memory::RecordSpec::default()
+        },
+    };
+    let resp = vault.save_with_identity(&identity, &req)?;
+    if !resp.ok {
+        return Err(t3_core::T3Error::Other(
+            resp.error
+                .unwrap_or_else(|| "promoted rule was not saved".to_owned()),
+        )
+        .into());
+    }
+    let item = resp.item.ok_or(Error::Unavailable)?;
+    Ok(PromotedRuleRecord {
+        record_id: item.id,
+        title: item.title,
+        module: module_enum.as_str().to_owned(),
+    })
+}
+
 /// Retires the Vault A mirror corresponding to an obsoleted Companion boss boundary
 /// so Vault A never resurrects a boundary the boss explicitly retired.
 pub fn retire_boss_boundary_in_vault(root: &Path, hub: &Path, boundary_id: &str) -> Result<usize> {
@@ -448,4 +559,266 @@ pub fn import_companion_boundaries_to_vault(
         }
     }
     Ok(imported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Fixture {
+        root: PathBuf,
+        project: PathBuf,
+        vault_dir: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(label: &str) -> Result<Self> {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "t3-promote-rule-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let project = root.join("project");
+            std::fs::create_dir_all(project.join(".git"))?;
+            std::fs::write(project.join(".git").join("HEAD"), "ref: refs/heads/main\n")?;
+            Ok(Self {
+                vault_dir: root.join("vault"),
+                root,
+                project,
+            })
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn promote_private_rule_writes_candidate_redacts_and_never_overwrites_active() -> Result<()> {
+        let fx = Fixture::new("candidate")?;
+        let identity =
+            t3_core::ProjectBinding::bind(&fx.project).and_then(|b| b.resolve_identity())?;
+
+        // Pre-existing active record that promotion must never overwrite.
+        let active_id = {
+            let vault = t3_memory::MemoryVault::open_offline(&fx.vault_dir)?;
+            let req: t3_protocol::memory::SaveRequest =
+                serde_json::from_value(serde_json::json!({
+                    "projectRoot": fx.project.to_string_lossy(),
+                    "title": "既有规则标题",
+                    "content": "既有正文保持不变，禁止覆盖。",
+                    "module": "constraints"
+                }))?;
+            let resp = vault.save_with_identity(&identity, &req)?;
+            assert!(resp.ok, "{:?}", resp.error);
+            resp.item.ok_or(Error::Unavailable)?.id
+        };
+
+        let promoted = promote_private_rule_to_vault_in(
+            &fx.project,
+            &fx.vault_dir,
+            Config::default(),
+            "晋升规则标题",
+            "部署前联系 alice@example.com 确认窗口",
+            "constraints",
+            Some("companion-strategy:r1"),
+        )?;
+        assert_eq!(promoted.module, "constraints");
+        assert!(!promoted.record_id.is_empty());
+        assert_ne!(promoted.record_id, active_id);
+
+        // Candidate quarantine: visible only with includeCandidates, tier and
+        // origin pinned, and the raw email redacted to a placeholder.
+        let ro = t3_memory::MemoryVault::open_readonly_offline(&fx.vault_dir)?;
+        let req: t3_protocol::memory::SearchRequest = serde_json::from_value(
+            serde_json::json!({"query": "晋升规则标题", "includeCandidates": true, "trackHits": false}),
+        )?;
+        let found = ro.search_readonly_with_identity(&identity, &req)?;
+        let cand = found
+            .items
+            .iter()
+            .find(|i| i.id == promoted.record_id)
+            .ok_or(Error::Invalid)?;
+        assert_eq!(
+            cand.spec.vault_tier,
+            Some(t3_protocol::memory::VaultTier::Candidate)
+        );
+        assert_eq!(
+            cand.spec.source_origin,
+            Some(t3_protocol::memory::SourceOrigin::CompanionBoss)
+        );
+        assert!(
+            !cand.content.contains("alice@example.com"),
+            "redaction leaked raw email: {}",
+            cand.content
+        );
+        assert!(
+            cand.content.contains("{{EMAIL"),
+            "expected EMAIL placeholder: {}",
+            cand.content
+        );
+        drop(ro);
+
+        // Default (verified-only) search hides the candidate but still
+        // returns the untouched active record.
+        let ro = t3_memory::MemoryVault::open_readonly_offline(&fx.vault_dir)?;
+        let req: t3_protocol::memory::SearchRequest = serde_json::from_value(
+            serde_json::json!({"query": "既有规则标题", "trackHits": false}),
+        )?;
+        let visible = ro.search_readonly_with_identity(&identity, &req)?;
+        let active = visible
+            .items
+            .iter()
+            .find(|i| i.id == active_id)
+            .ok_or(Error::Invalid)?;
+        assert_eq!(active.content, "既有正文保持不变，禁止覆盖。");
+        assert!(
+            !visible.items.iter().any(|i| i.id == promoted.record_id),
+            "candidate leaked into verified search"
+        );
+        drop(ro);
+
+        // Re-promoting the same text creates a fresh candidate; the active
+        // record is still never silently overwritten or merged away.
+        let promoted2 = promote_private_rule_to_vault_in(
+            &fx.project,
+            &fx.vault_dir,
+            Config::default(),
+            "既有规则标题",
+            "既有正文保持不变，禁止覆盖。",
+            "constraints",
+            None,
+        )?;
+        assert_ne!(promoted2.record_id, active_id);
+        assert_ne!(promoted2.record_id, promoted.record_id);
+
+        // Illegal inputs are rejected before any write.
+        for (title, content, module) in [
+            ("", "正文内容", "constraints"),
+            ("标题", "", "constraints"),
+            ("标题", "正文内容", "bogus-module"),
+        ] {
+            assert!(matches!(
+                promote_private_rule_to_vault_in(
+                    &fx.project,
+                    &fx.vault_dir,
+                    Config::default(),
+                    title,
+                    content,
+                    module,
+                    None,
+                ),
+                Err(Error::Invalid)
+            ));
+        }
+        assert!(matches!(
+            promote_private_rule_to_vault_in(
+                &fx.project,
+                &fx.vault_dir,
+                Config::default(),
+                &"题".repeat(121),
+                "正文内容",
+                "constraints",
+                None,
+            ),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            promote_private_rule_to_vault_in(
+                &fx.project,
+                &fx.vault_dir,
+                Config::default(),
+                "标题",
+                &"文".repeat(2001),
+                "constraints",
+                None,
+            ),
+            Err(Error::Invalid)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn promote_private_rule_uses_caller_policy_mask_and_block() -> Result<()> {
+        let fx = Fixture::new("policy")?;
+        let identity =
+            t3_core::ProjectBinding::bind(&fx.project).and_then(|b| b.resolve_identity())?;
+
+        // Mask: a caller-configured custom word is masked before Vault A write.
+        let mask_policy = Config {
+            words: vec![Word {
+                text: "部署窗口".to_owned(),
+                any_case: false,
+                whole_word: false,
+            }],
+            ..Config::default()
+        };
+        let promoted = promote_private_rule_to_vault_in(
+            &fx.project,
+            &fx.vault_dir,
+            mask_policy,
+            "策略标题",
+            "冻结部署窗口期间禁止发版",
+            "constraints",
+            None,
+        )?;
+        let ro = t3_memory::MemoryVault::open_readonly_offline(&fx.vault_dir)?;
+        let req: t3_protocol::memory::SearchRequest = serde_json::from_value(
+            serde_json::json!({"query": "策略标题", "includeCandidates": true, "trackHits": false}),
+        )?;
+        let found = ro.search_readonly_with_identity(&identity, &req)?;
+        let cand = found
+            .items
+            .iter()
+            .find(|i| i.id == promoted.record_id)
+            .ok_or(Error::Invalid)?;
+        assert!(
+            !cand.content.contains("部署窗口"),
+            "custom word leaked into Vault A: {}",
+            cand.content
+        );
+        assert!(
+            cand.content.contains("{{BIZ_TERM"),
+            "expected BIZ_TERM mask placeholder: {}",
+            cand.content
+        );
+        drop(ro);
+
+        // Block: a caller Block rule rejects the promotion and writes nothing.
+        let block_policy = Config {
+            rules: vec![Rule::Regex {
+                pattern: "绝密口令".to_owned(),
+                action: Action::Block,
+            }],
+            ..Config::default()
+        };
+        assert!(matches!(
+            promote_private_rule_to_vault_in(
+                &fx.project,
+                &fx.vault_dir,
+                block_policy,
+                "阻断标题",
+                "内容含绝密口令不得落库",
+                "constraints",
+                None,
+            ),
+            Err(Error::Blocked)
+        ));
+        let ro = t3_memory::MemoryVault::open_readonly_offline(&fx.vault_dir)?;
+        let req: t3_protocol::memory::SearchRequest = serde_json::from_value(
+            serde_json::json!({"query": "阻断标题", "includeCandidates": true, "trackHits": false}),
+        )?;
+        let after = ro.search_readonly_with_identity(&identity, &req)?;
+        assert!(
+            !after.items.iter().any(|i| i.title == "阻断标题"),
+            "blocked rule was written to Vault A: {:?}",
+            after.items
+        );
+        Ok(())
+    }
 }

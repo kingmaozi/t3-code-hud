@@ -113,8 +113,9 @@ function renderStrategyLayer(input: MemoryBookInput, busy: boolean): string {
           .map((item) => {
             const badge = strategyItemBadge(item, tr);
             const badgeHtml = `<span class="t3-comp-mem-badge ${badge.cls}">${esc(badge.label)}</span>`;
+            const promote = `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="wv-promote-rule" data-rule-id="${esc(item.id)}" data-rule-title="${esc(item.text.slice(0, 80))}" data-rule-content="${esc(item.text)}"${!writable || busy || input.editingRuleId === item.id ? " disabled" : ""}>${esc(tr("↑ 晋升项目记忆", "↑ Promote to project"))}</button>`;
             if (!writable) {
-              return `<div class="t3-comp-mem-card t3-comp-rule-card">${badgeHtml}<span class="t3-comp-mem-text">${esc(item.text)}</span></div>`;
+              return `<div class="t3-comp-mem-card t3-comp-rule-card">${badgeHtml}<span class="t3-comp-mem-text">${esc(item.text)}</span>${promote}</div>`;
             }
             const checkedAttr = selected.has(item.id) ? " checked" : "";
             const checkboxHtml =
@@ -130,7 +131,7 @@ function renderStrategyLayer(input: MemoryBookInput, busy: boolean): string {
                 : `<span class="t3-comp-mem-text">${esc(item.text)}</span>` +
                   `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="memory-edit-rule" data-rule-id="${esc(item.id)}"${dis}>${esc(tr("编辑", "Edit"))}</button>`;
             const deleteHtml = `<button type="button" class="t3-comp-mem-strip-btn" data-bubble-action="steward-dismiss-rule" data-rule-id="${esc(item.id)}"${dis}>×</button>`;
-            return `<div class="t3-comp-mem-card t3-comp-rule-card">${checkboxHtml}${badgeHtml}${contentHtml}${deleteHtml}</div>`;
+            return `<div class="t3-comp-mem-card t3-comp-rule-card">${checkboxHtml}${badgeHtml}${contentHtml}${promote}${deleteHtml}</div>`;
           })
           .join("");
 

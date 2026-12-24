@@ -3,6 +3,7 @@
 //! `settings:officialTelemetry`, `guardian`, `hub:update`, `daemon`) and explicitly
 //! rejecting retired legacy management modules.
 
+mod codegraph;
 mod companion;
 mod control;
 mod git_telemetry;
@@ -290,6 +291,31 @@ impl HubRouter {
             {
                 err["remoteOnly"] = json!(true);
             }
+            // Bound-remote writes surface the canonical REMOTE_READONLY code
+            // (drift scan always; defects only for the `mark` write —
+            // remote `list` stays a plain read).
+            let defects_mark = payload["action"]
+                .as_str()
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("mark"));
+            let candidate_write = payload["action"].as_str().is_some_and(|a| {
+                matches!(
+                    a.trim().to_ascii_lowercase().as_str(),
+                    "approve" | "reject" | "audit"
+                )
+            });
+            if err["isRemote"] == true
+                && (action == "memory:driftScan"
+                    || (action == "memory:defects" && defects_mark)
+                    || ((action == "memory:candidateReview"
+                        || action == "memory:candidate_review")
+                        && candidate_write)
+                    || matches!(
+                        action,
+                        "memory:passA:toggle" | "memory:passA:run" | "memory:passA:resolve"
+                    ))
+            {
+                err["code"] = json!("REMOTE_READONLY");
+            }
             return err;
         }
 
@@ -321,6 +347,10 @@ impl HubRouter {
             "git:commitDetail" => self.handle_git_commit_detail(&payload),
             "git:remoteGraph" => build_remote_git_graph(&payload),
             "git:remoteCommitDetail" => build_remote_commit_detail(&payload),
+
+            // CodeGraph (health is zero-write read-only; refresh syncs locally)
+            "codegraph:health" => self.handle_codegraph_health(&payload),
+            "codegraph:refresh" => self.handle_codegraph_refresh(&payload),
 
             // Plugin Host
             "hubPlugins:list" => self.handle_plugins_list(),
@@ -430,6 +460,13 @@ impl HubRouter {
             "memory:candidateReview" | "memory:candidate_review" => {
                 self.handle_memory_candidate_review(payload)
             }
+            "memory:defects" => self.handle_memory_defects(payload),
+            "memory:driftScan" => self.handle_memory_drift_scan(payload),
+            "memory:passA:status" => self.handle_memory_pass_a_status(payload),
+            "memory:passA:toggle" => self.handle_memory_pass_a_toggle(payload),
+            "memory:passA:run" => self.handle_memory_pass_a_run(payload),
+            "memory:passA:conflicts" => self.handle_memory_pass_a_conflicts(payload),
+            "memory:passA:resolve" => self.handle_memory_pass_a_resolve(payload),
             "memory:microIndex" => self.handle_memory_micro_index(payload),
             "memory:worktreeInfo" => self.handle_memory_worktree_info(payload),
             "memory:promote" => self.handle_memory_promote(payload),

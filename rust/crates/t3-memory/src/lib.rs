@@ -54,6 +54,8 @@ use std::path::Path;
 use t3_core::{ProjectBinding, T3Result};
 use t3_protocol::memory::{CeilingStatus, HealthResponse};
 
+pub use t3_protocol::memory::{CodeAnchorDriftItem, DriftScanReport};
+
 /// Crate version exported for CLI diagnostics.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 

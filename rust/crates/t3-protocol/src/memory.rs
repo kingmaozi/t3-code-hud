@@ -995,6 +995,41 @@ mod tests {
             del
         );
     }
+
+    #[test]
+    fn dream_state_new_fields_default_for_legacy_payloads_and_drift_report_camel_case() {
+        let legacy = r#"{
+            "scopeKey":"repo::shared","autoEnabled":true,"cooldownSecs":600,
+            "lastRunAtMs":1,"lastSourceHash":"abc","lastRecordGen":2,
+            "currentRecordGen":3,"openConflictCount":4,"updatedAt":"2026-12-01T00:00:00Z"
+        }"#;
+        let state: DreamState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(state.last_merged_count, 0);
+        assert_eq!(state.last_conflicts_queued, 0);
+        assert_eq!(state.last_outcome, "");
+
+        let report = DriftScanReport {
+            total_checked: 3,
+            drifted_count: 1,
+            items: vec![CodeAnchorDriftItem {
+                record_id: "mem_1".to_owned(),
+                title: "Anchor".to_owned(),
+                module: "topics".to_owned(),
+                missing_paths: vec!["src/gone.rs".to_owned()],
+                stale_symbols: vec!["old_fn".to_owned()],
+            }],
+        };
+        let val = serde_json::to_value(&report).unwrap();
+        assert_eq!(val["totalChecked"], 3);
+        assert_eq!(val["driftedCount"], 1);
+        assert_eq!(val["items"][0]["recordId"], "mem_1");
+        assert_eq!(val["items"][0]["missingPaths"][0], "src/gone.rs");
+        assert_eq!(val["items"][0]["staleSymbols"][0], "old_fn");
+        assert_eq!(
+            serde_json::from_value::<DriftScanReport>(val).unwrap(),
+            report
+        );
+    }
 }
 
 macro_rules! memory_enum {
@@ -1086,6 +1121,36 @@ pub struct DreamState {
     pub current_record_gen: i64,
     pub open_conflict_count: u64,
     pub updated_at: String,
+    /// Exact duplicates merged by the last completed Pass A run.
+    #[serde(default)]
+    pub last_merged_count: u64,
+    /// Conflicts queued by the last completed Pass A run.
+    #[serde(default)]
+    pub last_conflicts_queued: u64,
+    /// Outcome of the most recent Pass A attempt (`"ran"`,
+    /// `"skipped_cooldown"`, `"skipped_no_delta"`, `"skipped_disabled"`, or `""`).
+    #[serde(default)]
+    pub last_outcome: String,
+}
+
+/// One record whose structured or inline code anchors no longer resolve.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeAnchorDriftItem {
+    pub record_id: String,
+    pub title: String,
+    pub module: String,
+    pub missing_paths: Vec<String>,
+    pub stale_symbols: Vec<String>,
+}
+
+/// Aggregate result of a read-only code-anchor drift scan over active records.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriftScanReport {
+    pub total_checked: u64,
+    pub drifted_count: u64,
+    pub items: Vec<CodeAnchorDriftItem>,
 }
 
 /// A conflict surfaced by single-source Dreaming for explicit boss decision
