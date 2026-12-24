@@ -1,4 +1,5 @@
-//! Three-direction anti-leak prompt enrichment (`companion:rewrite` + `mode == "enrich"`).
+//! Five-direction (3 classic + 2 `@poteto` adaptive) anti-leak prompt enrichment
+//! (`companion:rewrite` + `mode == "enrich"`), plus the armory `poteto2` two-variant mode.
 //!
 //! Reuses the cancellable manual `companion:rewrite` queue slot without writing side-chat
 //! history (`companion_exchanges`), injecting sanitized project context and enforcing strict
@@ -30,15 +31,75 @@ const MAX_GAPS: usize = 6;
 const MAX_VARIANT_LABEL_CHARS: usize = 28;
 const MAX_VARIANT_FOCUS_CHARS: usize = 80;
 const MAX_VARIANT_PROMPT_CHARS: usize = 1800;
-const MAX_VARIANTS: usize = 3;
-
 const DEFAULT_SAFE_SUMMARY: &str = "已结合当前项目补齐关键边界与验收要点。";
 
-const VARIANT_SLOTS: [(&str, &str); MAX_VARIANTS] = [
+/// Which slot set a prompt-enrich request wants: the classic 3+2 five-variant
+/// set, or the armory `@poteto` two-variant set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnrichVariantMode {
+    Enrich5,
+    Poteto2,
+}
+
+pub const ENRICH5_SLOTS: [(&str, &str); 5] = [
     ("recommended", "green"),
     ("rigorous", "amber"),
     ("quick", "blue"),
+    ("poteto_a", "purple"),
+    ("poteto_b", "violet"),
 ];
+
+pub const POTETO2_SLOTS: [(&str, &str); 2] = [("poteto_a", "purple"), ("poteto_b", "violet")];
+
+impl EnrichVariantMode {
+    pub(crate) fn slots(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Enrich5 => &ENRICH5_SLOTS,
+            Self::Poteto2 => &POTETO2_SLOTS,
+        }
+    }
+}
+
+/// Strictly parse `variantMode`: absent/`"enrich5"` → `Enrich5`,
+/// `"poteto2"` → `Poteto2`, anything else is `Error::Invalid`.
+fn parse_variant_mode(p: &Value) -> Result<EnrichVariantMode> {
+    match p.get("variantMode") {
+        None => Ok(EnrichVariantMode::Enrich5),
+        Some(Value::String(raw)) => match raw.trim() {
+            "enrich5" => Ok(EnrichVariantMode::Enrich5),
+            "poteto2" => Ok(EnrichVariantMode::Poteto2),
+            _ => Err(Error::Invalid),
+        },
+        Some(_) => Err(Error::Invalid),
+    }
+}
+
+/// For `Poteto2`, `skillIntent` is mandatory and must be a `@poteto` skill.
+/// For `Enrich5` a passed `skillIntent` is ignored (loose backward compat).
+fn parse_poteto_skill_intent(p: &Value, mode: EnrichVariantMode) -> Result<Option<String>> {
+    if mode != EnrichVariantMode::Poteto2 {
+        return Ok(None);
+    }
+    let Some(Value::String(raw)) = p.get("skillIntent") else {
+        return Err(Error::Invalid);
+    };
+    let intent = raw.trim();
+    if intent.is_empty() || !crate::prompts_v3::is_poteto_skill_intent(intent) {
+        return Err(Error::Invalid);
+    }
+    Ok(Some(intent.to_owned()))
+}
+
+fn default_variant_label(id: &str) -> &'static str {
+    match id {
+        "recommended" => "稳妥落地版（推荐）",
+        "rigorous" => "严谨防漏版",
+        "quick" => "精简快验版",
+        "poteto_a" => "土豆姐自适应变种一",
+        "poteto_b" => "土豆姐自适应变种二",
+        _ => "土豆姐自适应变种",
+    }
+}
 
 const PROMPT_ENRICH_SYSTEM_PROMPT: &str = "\
 你是当前项目的资深技术参谋，负责帮用户把原始需求补充为可直接交给主 AI 执行的完整中文提示词。\
@@ -48,13 +109,31 @@ const PROMPT_ENRICH_SYSTEM_PROMPT: &str = "\
 \"variants\": [\
 {\"id\": \"recommended\", \"tone\": \"green\", \"label\": \"稳妥落地版（推荐）\", \"focus\": \"贴合当前项目架构、守住红线边界、补齐关键验证\", \"prompt\": \"完整可执行中文提示词\"}, \
 {\"id\": \"rigorous\", \"tone\": \"amber\", \"label\": \"严谨防漏版\", \"focus\": \"强化极端边界、并发/状态机异常、安全校验与回归单测门槛\", \"prompt\": \"完整可执行中文提示词\"}, \
-{\"id\": \"quick\", \"tone\": \"blue\", \"label\": \"精简快验版\", \"focus\": \"最小可运行闭环、严防过度设计与范围蔓延、快速验证出效果\", \"prompt\": \"完整可执行中文提示词\"}\
+{\"id\": \"quick\", \"tone\": \"blue\", \"label\": \"精简快验版\", \"focus\": \"最小可运行闭环、严防过度设计与范围蔓延、快速验证出效果\", \"prompt\": \"完整可执行中文提示词\"}, \
+{\"id\": \"poteto_a\", \"tone\": \"purple\", \"label\": \"你针对当前现场自起的短标题（不要照抄本行示例文字）\", \"focus\": \"土豆姐自适应变种：从左移根治/删繁就简/影响面实证中最贴合现场的一个视角切入\", \"prompt\": \"完整可执行中文提示词\"}, \
+{\"id\": \"poteto_b\", \"tone\": \"violet\", \"label\": \"你针对当前现场自起的另一个短标题（不要照抄本行示例文字）\", \"focus\": \"土豆姐自适应变种：从升维破框/多原型对比/许愿式极限打磨中最贴合现场的另一个视角切入\", \"prompt\": \"完整可执行中文提示词\"}\
 ]}\n\
 补充要求：\
 1) 深度结合下方提供的当前项目上下文（战略目标与偏好、锁定红线与禁止项、项目概览/Wiki 热上下文、最近会话摘要与消息），严禁泛泛而谈，严禁违背任何锁定红线或禁止项；\
 2) 围绕用户原始需求重点排查并补齐：边界条件（空值/超长/异常输入）、防 Bug 与逻辑漏洞（竞态/幂等/空分支/错误吞没）、防实现偏离（复用既有架构与约定、不改无关范围）、验收门槛与回滚安全；\
 3) gaps 列出最关键的 3-6 条查缺补漏项；\
-4) variants 按顺序给出 3 个不同侧重的完整可执行提示词（recommended/green 稳妥落地版、rigorous/amber 严谨防漏版、quick/blue 精简快验版），每条 prompt 必须是自包含、可直接发送的正文（不超过1800字，不要在 prompt 外层包裹 Markdown 代码块围栏），绝不输出或编造任何形如 {{...}} 的脱敏占位符。";
+4) variants 按顺序给出 5 个不同侧重的完整可执行提示词（recommended/green 稳妥落地版、rigorous/amber 严谨防漏版、quick/blue 精简快验版、poteto_a/purple 与 poteto_b/violet 两版土豆姐自适应动态变种），每条 prompt 必须是自包含、可直接发送的正文（不超过1800字，不要在 prompt 外层包裹 Markdown 代码块围栏），绝不输出或编造任何形如 {{...}} 的脱敏占位符；\
+5) 第 4、5 版（poteto_a/purple 与 poteto_b/violet）必须是土豆姐（@poteto）环境自适应动态变种：必须深度结合下方真实项目架构、锁定红线、Wiki 热上下文与最近对话现场，分别从两个差异化顶级工程视角（可从「左移根治/删繁就简/影响面实证」与「升维破框/多原型对比/许愿式极限打磨」中挑最贴合当下现场的两个切入点）自己起全新贴合业务的短标题（label）与完整可执行中文提示词（prompt）；严禁照抄模板套话或机械复读固定话术，严禁与前 3 版同质，两版之间切入角度必须明显不同。";
+
+const PROMPT_ENRICH_POTETO2_SYSTEM_PROMPT: &str = "\
+你是当前项目的资深技术参谋，专责基于土豆姐（@poteto）视角种子为当前需求生成 2 版可直接填入主框执行的中文变种方案。\
+必须全部使用中文输出，且只输出一个严格符合下述 JSON Schema 的 JSON 对象，严禁输出任何 JSON 之外的解释或额外字段：\n\
+{\"summary\": \"1句大白话总结帮用户补齐了哪些关键坑（不超过160字）\", \
+\"gaps\": [{\"category\": \"分类短词（不超过16字）\", \"point\": \"具体缺口与防漏要点（不超过140字）\"}], \
+\"variants\": [\
+{\"id\": \"poteto_a\", \"tone\": \"purple\", \"label\": \"你针对当前现场自起的短标题（不要照抄本行示例文字）\", \"focus\": \"一个差异化顶级工程视角的切入点（须贴合当前现场）\", \"prompt\": \"完整可执行中文提示词\"}, \
+{\"id\": \"poteto_b\", \"tone\": \"violet\", \"label\": \"你针对当前现场自起的另一个短标题（不要照抄本行示例文字）\", \"focus\": \"另一个差异化顶级工程视角的切入点（须与上一版明显不同）\", \"prompt\": \"完整可执行中文提示词\"}\
+]}\n\
+补充要求：\
+1) 下方项目上下文末尾的 potetoSeed 是所选土豆姐技能精髓的「视角种子」，仅作思路启发：严禁照抄种子原文或输出固定模板话术；必须紧扣当前项目架构、锁定红线、Wiki 热上下文与最近对话现场，结合用户补充意图，自己起全新贴合业务的短标题（label）与完整可执行中文提示词（prompt），严禁照抄模板套话或机械复读固定话术；\
+2) 生成 2 版切入角度明显不同、各自独立自起标题且可直接填入主框执行的中文变种方案（poteto_a/purple 与 poteto_b/violet）：两版须分别从两个差异化顶级工程视角切入（可从「左移根治/删繁就简/影响面实证」与「升维破框/多原型对比/许愿式极限打磨」中挑最贴合当下现场的两个切入点），严禁两版同质，严禁与彼此照抄改写；\
+3) 每版都须守住下方锁定红线与禁止项，深度结合真实项目现场补齐边界条件、防 Bug 与逻辑漏洞、防实现偏离与验收门槛，严禁违背任何红线或禁止项；\
+4) gaps 列出最关键的 3-6 条查缺补漏项；每条 prompt 必须是自包含、可直接发送的正文（不超过1800字，不要在 prompt 外层包裹 Markdown 代码块围栏），绝不输出或编造任何形如 {{...}} 的脱敏占位符。";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +185,13 @@ struct EnrichVariant {
 }
 
 pub fn prompt_enrich_schema() -> Value {
+    prompt_enrich_schema_for_mode(EnrichVariantMode::Enrich5)
+}
+
+pub fn prompt_enrich_schema_for_mode(mode: EnrichVariantMode) -> Value {
+    let slots = mode.slots();
+    let ids: Vec<Value> = slots.iter().map(|(id, _)| json!(id)).collect();
+    let tones: Vec<Value> = slots.iter().map(|(_, tone)| json!(tone)).collect();
     json!({
         "type": "object",
         "required": ["summary", "gaps", "variants"],
@@ -135,11 +221,11 @@ pub fn prompt_enrich_schema() -> Value {
                     "properties": {
                         "id": {
                             "type": "string",
-                            "enum": ["recommended", "rigorous", "quick"]
+                            "enum": ids
                         },
                         "tone": {
                             "type": "string",
-                            "enum": ["green", "amber", "blue"]
+                            "enum": tones
                         },
                         "label": { "type": "string" },
                         "focus": { "type": "string" },
@@ -324,11 +410,12 @@ fn truncate_chars_no_partial_placeholder(s: &str, max_chars: usize) -> String {
 }
 
 fn resolve_variant_slot(
+    slots: &[(&str, &str)],
     idx: usize,
     raw_id: Option<&str>,
     raw_tone: Option<&str>,
-) -> (String, String) {
-    let (expected_id, expected_tone) = VARIANT_SLOTS[idx];
+) -> Option<(String, String)> {
+    let &(expected_id, expected_tone) = slots.get(idx)?;
     let id = match raw_id.map(str::trim) {
         Some(candidate) if candidate == expected_id => candidate,
         _ => expected_id,
@@ -337,7 +424,7 @@ fn resolve_variant_slot(
         Some(candidate) if candidate == expected_tone => candidate,
         _ => expected_tone,
     };
-    (id.to_owned(), tone.to_owned())
+    Some((id.to_owned(), tone.to_owned()))
 }
 
 fn clean_context_str(db: &mut Store, scope: &ScopeKey, raw: &str) -> Result<Option<String>> {
@@ -355,6 +442,10 @@ fn clean_context_str(db: &mut Store, scope: &ScopeKey, raw: &str) -> Result<Opti
     Ok(Some(cleaned_trimmed.to_owned()))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "context assembly needs db, scope, session, workspace, user text, schema, mode and seed"
+)]
 fn build_prompt_enrich_prompt(
     db: &mut Store,
     scope: &ScopeKey,
@@ -362,6 +453,8 @@ fn build_prompt_enrich_prompt(
     workspace: Option<&workspace::WorkspaceContext>,
     cleaned_user_text: &str,
     schema: &Value,
+    mode: EnrichVariantMode,
+    poteto_seed: Option<&str>,
 ) -> Result<String> {
     let key = scope.canonical()?;
     let claims = db.claims(scope)?;
@@ -542,7 +635,13 @@ fn build_prompt_enrich_prompt(
     let v_summaries = json!(session_summaries);
     let v_messages = json!(messages);
     let v_user = json!(user_clipped);
-    let evidence = crate::prompt_cache::format_ordered_json_object(&[
+    // The @poteto seed lives in the dynamic tail (after userRawPrompt) so the
+    // stable KV-cache prefix ordering above stays untouched.
+    let v_seed = match poteto_seed {
+        Some(seed) => json!(seed),
+        None => Value::Null,
+    };
+    let mut evidence_entries: Vec<(&str, &Value)> = vec![
         ("strategyMode", &v_mode),
         ("prohibitions", &v_prohibitions),
         ("lockedConstraints", &v_locked),
@@ -553,10 +652,18 @@ fn build_prompt_enrich_prompt(
         ("sessionSummaries", &v_summaries),
         ("recentMessages", &v_messages),
         ("userRawPrompt", &v_user),
-    ]);
+    ];
+    if poteto_seed.is_some() {
+        evidence_entries.push(("potetoSeed", &v_seed));
+    }
+    let evidence = crate::prompt_cache::format_ordered_json_object(&evidence_entries);
+    let system_prompt = match mode {
+        EnrichVariantMode::Enrich5 => PROMPT_ENRICH_SYSTEM_PROMPT,
+        EnrichVariantMode::Poteto2 => PROMPT_ENRICH_POTETO2_SYSTEM_PROMPT,
+    };
 
     Ok(format!(
-        "{PROMPT_ENRICH_SYSTEM_PROMPT}\nSchema={schema}\n项目上下文与待补充原始需求={evidence}"
+        "{system_prompt}\nSchema={schema}\n项目上下文与待补充原始需求={evidence}"
     ))
 }
 
@@ -618,10 +725,13 @@ fn sanitize_required_text_field(
 }
 
 fn sanitize_enrich_reply(
+    mode: EnrichVariantMode,
     db: &mut Store,
     scope: &ScopeKey,
     parsed: RawPromptEnrichReply,
 ) -> Result<Value> {
+    let slots = mode.slots();
+    let max_variants = slots.len();
     let summary = match parsed.summary.as_deref() {
         Some(raw) => sanitize_required_text_field(db, scope, raw, MAX_SUMMARY_CHARS)?
             .unwrap_or_else(|| DEFAULT_SAFE_SUMMARY.to_owned()),
@@ -658,26 +768,36 @@ fn sanitize_enrich_reply(
         gaps.push(EnrichGap { category, point });
     }
 
-    let mut variants = Vec::with_capacity(parsed.variants.len().min(MAX_VARIANTS));
+    let mut variants = Vec::with_capacity(parsed.variants.len().min(max_variants));
     let mut seen_prompts = HashSet::new();
     for raw_variant in parsed.variants {
-        if variants.len() >= MAX_VARIANTS {
+        if variants.len() >= max_variants {
             break;
         }
-        let Some(raw_label) = raw_variant.label.as_deref() else {
-            continue;
-        };
         let Some(raw_prompt) = raw_variant.prompt.as_deref() else {
             continue;
         };
         let unfenced_prompt = strip_outer_code_fence(raw_prompt).trim();
-        if raw_label.trim().is_empty() || unfenced_prompt.is_empty() {
+        if unfenced_prompt.is_empty() {
             continue;
         }
-        let Some(label) =
-            sanitize_required_text_field(db, scope, raw_label, MAX_VARIANT_LABEL_CHARS)?
-        else {
+        let idx = variants.len();
+        let Some(&(slot_id, _slot_tone)) = slots.get(idx) else {
             continue;
+        };
+        // Prefer the model's own non-empty label (proof it is not canned
+        // boilerplate); only fall back to the slot default when missing.
+        let label = match raw_variant.label.as_deref().map(str::trim) {
+            Some(candidate) if !candidate.is_empty() => {
+                let raw_label = raw_variant.label.as_deref().unwrap_or_default();
+                let Some(cleaned) =
+                    sanitize_required_text_field(db, scope, raw_label, MAX_VARIANT_LABEL_CHARS)?
+                else {
+                    continue;
+                };
+                cleaned
+            }
+            _ => default_variant_label(slot_id).to_owned(),
         };
         let raw_focus = raw_variant.focus.as_deref().unwrap_or_default();
         let Some(focus) =
@@ -701,9 +821,14 @@ fn sanitize_enrich_reply(
         if !seen_prompts.insert(final_prompt.clone()) {
             continue;
         }
-        let idx = variants.len();
-        let (id, tone) =
-            resolve_variant_slot(idx, raw_variant.id.as_deref(), raw_variant.tone.as_deref());
+        let Some((id, tone)) = resolve_variant_slot(
+            slots,
+            idx,
+            raw_variant.id.as_deref(),
+            raw_variant.tone.as_deref(),
+        ) else {
+            continue;
+        };
         variants.push(EnrichVariant {
             id,
             tone,
@@ -738,6 +863,9 @@ pub(super) fn run_prompt_enrich(
     if p.get("protocolVersion").is_some_and(|v| v != 3) {
         return Err(Error::Invalid);
     }
+    // Fail fast on illegal variantMode / poteto2 skillIntent, before any LLM call.
+    let variant_mode = parse_variant_mode(p)?;
+    let skill_intent = parse_poteto_skill_intent(p, variant_mode)?;
     let text = match p.get("text").and_then(Value::as_str) {
         Some(s) if !s.trim().is_empty() => s,
         _ => return Err(Error::Invalid),
@@ -796,11 +924,24 @@ pub(super) fn run_prompt_enrich(
             return Err(Error::Blocked);
         }
         session.apply_model(&mut cfg)?;
+        // Poteto2 seed: a disabled/missing skill fails closed before any LLM call.
+        let poteto_seed: Option<&'static str> = if variant_mode == EnrichVariantMode::Poteto2 {
+            let Some(intent) = skill_intent.as_deref() else {
+                return Err(Error::Invalid);
+            };
+            match crate::prompts_v3::bot_skill_prompt_for_intent(intent, &cfg.bot_skills) {
+                Some(seed) => Some(seed),
+                // Skill disabled (or bot skills off): fail closed, no LLM call.
+                None => return Err(Error::Invalid),
+            }
+        } else {
+            None
+        };
         let cleaned_user_text = db.session(scope)?.clean(text)?;
         if cleaned_user_text.trim().is_empty() {
             return Err(Error::Invalid);
         }
-        let schema = prompt_enrich_schema();
+        let schema = prompt_enrich_schema_for_mode(variant_mode);
         let prompt = build_prompt_enrich_prompt(
             db,
             scope,
@@ -808,6 +949,8 @@ pub(super) fn run_prompt_enrich(
             ws_context.as_ref(),
             &cleaned_user_text,
             &schema,
+            variant_mode,
+            poteto_seed,
         )?;
         (prompt, schema)
     };
@@ -844,7 +987,7 @@ pub(super) fn run_prompt_enrich(
         return Err(Error::Blocked);
     }
 
-    let response = sanitize_enrich_reply(db, scope, parsed)?;
+    let response = sanitize_enrich_reply(variant_mode, db, scope, parsed)?;
     drop(state);
     if local {
         service.queue_connect_mirror_with_cfg(
@@ -855,4 +998,120 @@ pub(super) fn run_prompt_enrich(
         );
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_modes_have_expected_slot_enums() {
+        let enrich5 = prompt_enrich_schema();
+        assert_eq!(
+            enrich5["properties"]["variants"]["items"]["properties"]["id"]["enum"],
+            json!(["recommended", "rigorous", "quick", "poteto_a", "poteto_b"])
+        );
+        assert_eq!(
+            enrich5["properties"]["variants"]["items"]["properties"]["tone"]["enum"],
+            json!(["green", "amber", "blue", "purple", "violet"])
+        );
+        assert_eq!(
+            enrich5,
+            prompt_enrich_schema_for_mode(EnrichVariantMode::Enrich5)
+        );
+
+        let poteto2 = prompt_enrich_schema_for_mode(EnrichVariantMode::Poteto2);
+        assert_eq!(
+            poteto2["properties"]["variants"]["items"]["properties"]["id"]["enum"],
+            json!(["poteto_a", "poteto_b"])
+        );
+        assert_eq!(
+            poteto2["properties"]["variants"]["items"]["properties"]["tone"]["enum"],
+            json!(["purple", "violet"])
+        );
+    }
+
+    #[test]
+    fn variant_mode_and_poteto_intent_parsing_is_strict() {
+        assert_eq!(
+            parse_variant_mode(&json!({})).ok(),
+            Some(EnrichVariantMode::Enrich5)
+        );
+        assert_eq!(
+            parse_variant_mode(&json!({"variantMode": "enrich5"})).ok(),
+            Some(EnrichVariantMode::Enrich5)
+        );
+        assert_eq!(
+            parse_variant_mode(&json!({"variantMode": "poteto2"})).ok(),
+            Some(EnrichVariantMode::Poteto2)
+        );
+        assert!(matches!(
+            parse_variant_mode(&json!({"variantMode": "poteto9"})),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            parse_variant_mode(&json!({"variantMode": 2})),
+            Err(Error::Invalid)
+        ));
+
+        assert_eq!(
+            parse_poteto_skill_intent(
+                &json!({"skillIntent": "bot:wish"}),
+                EnrichVariantMode::Poteto2
+            )
+            .ok(),
+            Some(Some("bot:wish".to_owned()))
+        );
+        assert!(matches!(
+            parse_poteto_skill_intent(&json!({}), EnrichVariantMode::Poteto2),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            parse_poteto_skill_intent(
+                &json!({"skillIntent": "bot:align"}),
+                EnrichVariantMode::Poteto2
+            ),
+            Err(Error::Invalid)
+        ));
+        // Enrich5 loosely ignores any skillIntent for backward compatibility.
+        assert_eq!(
+            parse_poteto_skill_intent(
+                &json!({"skillIntent": "bot:align"}),
+                EnrichVariantMode::Enrich5
+            )
+            .ok(),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn resolve_variant_slot_never_indexes_out_of_range() {
+        assert_eq!(
+            resolve_variant_slot(
+                POTETO2_SLOTS.as_slice(),
+                0,
+                Some("poteto_a"),
+                Some("purple")
+            ),
+            Some(("poteto_a".to_owned(), "purple".to_owned()))
+        );
+        assert_eq!(
+            resolve_variant_slot(POTETO2_SLOTS.as_slice(), 1, Some("bogus"), Some("bogus")),
+            Some(("poteto_b".to_owned(), "violet".to_owned()))
+        );
+        assert_eq!(
+            resolve_variant_slot(
+                POTETO2_SLOTS.as_slice(),
+                2,
+                Some("poteto_a"),
+                Some("purple")
+            ),
+            None
+        );
+        assert_eq!(default_variant_label("recommended"), "稳妥落地版（推荐）");
+        assert_eq!(default_variant_label("rigorous"), "严谨防漏版");
+        assert_eq!(default_variant_label("quick"), "精简快验版");
+        assert!(!default_variant_label("poteto_a").is_empty());
+        assert!(!default_variant_label("poteto_b").is_empty());
+    }
 }

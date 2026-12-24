@@ -17,7 +17,7 @@ import { buildBackendSwitchPatch, type CompanionSettingsViewState } from "./sett
 import { scopeSignatureOf } from "./protocol-v3";
 import { clearStewardRuleInput, bubblePresentation, createPendingManualStore, offTargetReplyMeta, narrowDiscussionCard, discussionForSnapshot, renderDiscussionCardHtml, turnsWithPendingUser, type DiscussionCard, type PendingManualOp, advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
 import { appendFinalChatTurns, followupPromptFromTarget, historyFillTextFromTarget, optionPromptFromTarget, plainDraftText, renderChatHistoryHtml, renderHistoryDraftTrayHtml } from "./chat-history";
-import { armoryCommandForIntent, armoryFilterForDraft, botSkillPrompt, isBotSkillDisabled, parseArmoryCommand, renderArmoryMenu, renderArmoryNudge, skillIntentFromTarget } from "./armory-menu";
+import { armoryCommandForIntent, armoryFilterForDraft, botSkillPrompt, isBotSkillDisabled, isPotetoSkillIntent, parseArmoryCommand, potetoSkillSeedText, renderArmoryMenu, renderArmoryNudge, skillIntentFromTarget } from "./armory-menu";
 import { executePromptEnrich, resolveEnrichPreset, resolveEnrichVariantPrompt, type EnrichResult } from "./prompt-enrich";
 
 export { deriveMicroPill, fillBlockLabel, plainErrorText } from "./chat-view"; export type { MicroPillSnapshot } from "./chat-view";
@@ -245,16 +245,17 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       applyFinal(final, res, "rewrite", false, text, undefined, undefined, undefined, false, sameTarget);
     } catch (e) { if (pending ? (pAlive() && pendingStore.isViewing(pending.projectKey) && companionErrorCode(e) !== "CANCELLED") : alive()) failBubble(e); } finally { finishPending(pending, atEpoch, myOp); }
   };
-  const runEnrich = async (): Promise<void> => {
+  const runEnrich = async (opts?: { readonly text?: string; readonly skillIntent?: string }): Promise<void> => {
     if (isConfigBusy() || isManualBusy()) return;
-    const text = enrichDraft.trim(); if (!text) { errorText = tr("先写一句你的需求，我再帮你补全和防漏。", "Write a rough request first."); repaint(); return; }
+    const skillIntent = opts?.skillIntent, isPoteto = Boolean(skillIntent), text = (opts?.text ?? enrichDraft).trim(); if (!text) { errorText = tr("先写一句你的需求，我再帮你补全和防漏。", "Write a rough request first."); repaint(); return; }
+    if (isPoteto) enrichDraft = text;
     const atEpoch = client.epoch(), myOp = ++opSeq, alive = makeAlive(atEpoch, myOp);
     activePage = "chat"; memoryBookOpen = adviceView = armoryOpen = false; enrichView = true; if (layoutForm === "suggest") { layoutForm = "single"; writeSavedLayoutForm("single"); }
-    manualBusy = true; state.busyOp = "rewrite"; loadingText = tr("正在拓展易漏点并生成 3 份方案…", "Analyzing gaps and drafting 3 variants…"); errorText = null;
+    manualBusy = true; state.busyOp = "rewrite"; enrichResult = null; loadingText = isPoteto ? tr("土豆姐正在结合当前现场变种 2 版方案…", "Generating 2 @poteto variants for this context…") : tr("正在拓展易漏点并生成 5 份方案…", "Analyzing gaps and drafting 5 variants…"); errorText = null;
     if (!vm) vm = baseVm(tr("补充提示词", "Prompt Enrich"), "ok"); showCurrent(); deps.syncMascot(); syncMicroPill();
     try {
       if (!(await preemptAuto(alive))) return; const target = liveTargetSnapshot(client, renderedScopeSig, state.chatTurns.length > 0); if (!target) return;
-      const next = await executePromptEnrich({ text, supported: state.status?.features.promptEnrich === true, callRpc: (a, e, o) => client.callRpc(a, e, { ...o, target }), target, surviveSameProject: !target.remote, buildExtra: buildAnalyzeExtra });
+      const next = await executePromptEnrich({ text, supported: state.status?.features.promptEnrich === true, variantMode: isPoteto ? "poteto2" : "enrich5", ...(skillIntent ? { skillIntent } : {}), callRpc: (a, e, o) => client.callRpc(a, e, { ...o, target }), target, surviveSameProject: !target.remote, buildExtra: buildAnalyzeExtra });
       if (!alive()) return; if (!next) { errorText = plainErrorText("COMPANION_UNAVAILABLE", tr); showCurrent(); return; } enrichResult = next; showCurrent();
     } catch (e) { if (alive() && companionErrorCode(e) !== "CANCELLED") failBubble(e); } finally { finishBusy(atEpoch, myOp); }
   };
@@ -319,8 +320,9 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const trimmed = text.trim();
     if (!trimmed) { deps.toast(tr("先写一句，我再帮你看。", "Type something first.")); return; }
     if (!client.scopeNow().ok) { deps.toast(tr("当前页面暂无会话，草稿已保留。", "No active session here — draft kept.")); return; }
-    const intent = privateAsk ? undefined : parseArmoryCommand(trimmed)?.intent ?? (trimmed.startsWith("/btw") ? "btw" : undefined);
+    const parsed = privateAsk ? null : parseArmoryCommand(trimmed), intent = parsed?.intent ?? (!privateAsk && trimmed.startsWith("/btw") ? "btw" : undefined);
     if (intent?.startsWith("bot:") && isBotSkillDisabled(state.settings?.botSkills, intent)) { deps.toast(tr("该技能已关闭，可在设置中开启。", "This skill is off. Enable it in settings.")); return; }
+    if (parsed && isPotetoSkillIntent(parsed.intent)) { armoryOpen = false; if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); } void runEnrich({ text: potetoSkillSeedText(parsed.intent, parsed.rest, "", tr), skillIntent: parsed.intent }); return; }
     if (intent === "grill") lastGrillText = trimmed;
     if (layoutForm === "suggest") { layoutForm = "single"; writeSavedLayoutForm("single"); }
     armoryOpen = false; if (clearInput) { askDraft = ""; deps.bubble()?.clearInput(); }
@@ -441,8 +443,8 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "view-enrich": activePage = "chat"; enrichView = true; adviceView = memoryBookOpen = armoryOpen = false; if (layoutForm === "suggest") { layoutForm = "single"; writeSavedLayoutForm("single"); } errorText = null; repaint(); break;
         case "enrich-preset": { const tpl = resolveEnrichPreset(target); if (tpl) { enrichDraft = tpl; errorText = null; repaint(); } break; }
         case "enrich-run": deps.autopilot?.cancel(); void runEnrich(); break; case "enrich-clear": enrichDraft = ""; enrichResult = null; errorText = null; repaint(); break;
-        case "enrich-fill": { const p = resolveEnrichVariantPrompt(enrichResult, target); if (p) { deps.autopilot?.cancel(); void fillDraft(p, { quietOnFill: true, raw: true }); } break; }
-        case "enrich-copy": { const p = resolveEnrichVariantPrompt(enrichResult, target); if (p) void deps.copyText(p).then(() => deps.toast(tr("方案已复制。", "Variant copied.")), () => deps.toast(tr("复制失败，请手动复制。", "Copy failed."))); break; }
+        case "enrich-fill": { if (isAnyBusy()) break; const p = resolveEnrichVariantPrompt(enrichResult, target); if (p) { deps.autopilot?.cancel(); void fillDraft(p, { quietOnFill: true, raw: true }); } break; }
+        case "enrich-copy": { if (isAnyBusy()) break; const p = resolveEnrichVariantPrompt(enrichResult, target); if (p) void deps.copyText(p).then(() => deps.toast(tr("方案已复制。", "Variant copied.")), () => deps.toast(tr("复制失败，请手动复制。", "Copy failed."))); break; }
         case "view-chat": evidenceViewSeq += 1; enterChat(true); state.evidencePreview = null; if (vm && vm.evidenceText !== null) vm = { ...vm, evidenceText: null }; repaint(); break;
         case "chat-clear": { const p = pendingStore.active(); if (p && !isConfigBusy() && !memIsBusy()) { cancelPending(p, false); opSeq += 1; manualBusy = false; loadingText = null; if (state.busyOp !== autoBusyOp) state.busyOp = null; } enterChat(); void memoryActions.clearChatHistory(); break; }
         case "steward-load-project-chat": void memoryActions.loadProjectChatHistory(); break;
@@ -458,14 +460,15 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
           break;
         }
         case "history-pick-option": case "followup-ask": { const prompt = action === "history-pick-option" ? optionPromptFromTarget(target) : followupPromptFromTarget(target); if (prompt) runAsk(prompt, false); break; }
-        case "bot-skill-run": { if (isAnyBusy()) break;
-          const intent = skillIntentFromTarget(target), prompt = botSkillPrompt(intent, tr, state.settings?.botSkills); if (prompt) { deps.autopilot?.cancel(); void runAnalyzeUnified("ask", { automatic: false, text: prompt, source: "bubble", intent }); } break; }
+        case "bot-skill-run": { if (isAnyBusy()) break; const intent = skillIntentFromTarget(target); if (isBotSkillDisabled(state.settings?.botSkills, intent)) break;
+          if (isPotetoSkillIntent(intent)) { deps.autopilot?.cancel(); void runEnrich({ text: potetoSkillSeedText(intent, "", askDraft, tr), skillIntent: intent }); break; }
+          const prompt = botSkillPrompt(intent, tr, state.settings?.botSkills); if (prompt) { deps.autopilot?.cancel(); void runAnalyzeUnified("ask", { automatic: false, text: prompt, source: "bubble", intent }); } break; }
         case "strategy-mode-toggle": { if (!isLocal()) { liveView(); errorText = tr("远端会话只读：项目模式请在本机项目会话中修改。", "Remote sessions are read-only — change project mode in a local session."); if (!vm) vm = baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); showCurrent(); break; } if (!liveView() || isAnyBusy()) break; const snap = client.loadedScope(); const atEpoch = client.epoch(); const next = strategyModeNow() === "active" ? "stable" : "active"; void client.setProjectMode(next).then(() => repaint(), (e) => { if (snap && atEpoch === client.epoch() && isLiveTarget(client, snap)) failBubble(e); repaint(); }); break; }
         case "bubble-ask": deps.autopilot?.cancel(); runAsk(askDraft); break;
         case "open-armory": armoryOpen = !armoryOpen; repaint(); break;
         case "armory-close": armoryOpen = false; repaint(); break;
         case "armory-pick": { const cmd = target?.getAttribute?.("data-armory-command") ?? target?.dataset?.["armoryCommand"] ?? "", t = askDraft.trim(), first = t.split(/\s+/)[0] ?? "", suffix = t.startsWith("/") ? t.slice(first.length) : ""; armoryOpen = false; if (cmd) runAsk(cmd + suffix); else repaint(); break; }
-        case "armory-nudge": { const intent = target?.getAttribute?.("data-armory-intent") ?? target?.dataset?.["armoryIntent"] ?? "", cmd = armoryCommandForIntent(intent); armoryOpen = false; if (cmd) runAsk(cmd); else repaint(); break; }
+        case "armory-nudge": { const intent = target?.getAttribute?.("data-armory-intent") ?? target?.dataset?.["armoryIntent"] ?? "", cmd = armoryCommandForIntent(intent), draft = askDraft.trim(), tail = draft && !draft.startsWith("/") ? ` ${draft}` : ""; armoryOpen = false; if (cmd) runAsk(cmd + tail); else repaint(); break; }
         case "bubble-rewrite": deps.autopilot?.cancel(); void runRewriteBubble(askDraft); break;
         case "bubble-cancel": cancelPending(pendingStore.active(), true); opSeq += 1; manualBusy = false; autoBusyOp = null; activeAutoId = 0; loadingText = null; state.busyOp = null; deps.syncMascot(); repaint(); break;
         case "bubble-handoff": void runBriefHandoff(); break;

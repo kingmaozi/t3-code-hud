@@ -60,6 +60,23 @@ export const BOT_SKILL_COMMANDS = [
 
 export type BotSkillId = typeof BOT_SKILL_COMMANDS[number]["id"];
 
+export const POTETO_SKILL_INTENTS: readonly string[] = [
+  "bot:shift-left", "bot:blast", "bot:reframe", "bot:chaos", "bot:wish", "bot:deslop",
+];
+
+export function isPotetoSkillIntent(intent: string): boolean {
+  return POTETO_SKILL_INTENTS.includes(intent);
+}
+
+export function potetoSkillSeedText(intent: string, rest: string, draft: string, tr: ArmoryHelpers["tr"]): string {
+  const fromRest = rest.trim();
+  if (fromRest) return fromRest;
+  const fromDraft = draft.trim().replace(/^\/\S+(?:\s+|$)/, "").trim();
+  if (fromDraft) return fromDraft;
+  const hit = BOT_SKILL_COMMANDS.find((c) => c.intent === intent);
+  return hit ? tr(hit.zh, hit.en) : tr("土豆姐变种方案", "@poteto variants");
+}
+
 // Settings store short IDs. Only analyze requests carry the bot: intent.
 export function botSkillIdOf(intentOrId: string): string {
   return BOT_SKILL_COMMANDS.find(c => c.id === intentOrId || c.intent === intentOrId)?.id ?? "";

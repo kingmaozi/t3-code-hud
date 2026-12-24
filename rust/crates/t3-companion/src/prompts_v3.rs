@@ -435,6 +435,13 @@ pub fn bot_skills_catalog_json() -> Value {
 pub fn is_bot_skill_intent(intent: &str) -> bool {
     BOT_SKILLS.iter().any(|s| s.intent == intent)
 }
+/// Returns `true` if `intent` is one of the 6 `@poteto`-distilled bot skills.
+pub fn is_poteto_skill_intent(intent: &str) -> bool {
+    matches!(
+        intent,
+        "bot:shift-left" | "bot:blast" | "bot:reframe" | "bot:chaos" | "bot:wish" | "bot:deslop"
+    )
+}
 pub fn is_wiki_skill_intent(intent: &str) -> bool {
     WIKI_SKILLS.iter().any(|s| s.intent == intent)
 }

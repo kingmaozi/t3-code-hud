@@ -8665,7 +8665,24 @@ test("Wave5B-3: option cards and persistent 5-dim quick bar send real companion:
 });
 
 test("Wave5B-4: bot skills settings master/single toggles persist and disable / menu items", async () => {
-  const h = await mounted();
+  const h = await mounted((a, p) => {
+    if (a.endsWith(":rewrite") && p?.mode === "enrich") {
+      return {
+        ok: true,
+        analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "变种完成", refs: [] },
+        enrich: {
+          summary: `土豆姐 2 变种：${p.skillIntent ?? ""}`,
+          gaps: [],
+          variants: [
+            { tone: "purple", title: "土豆姐变种一", focus: "结构破框", prompt: `变种一：${p.text}` },
+            { tone: "violet", title: "土豆姐变种二", focus: "极端剪裁", prompt: `变种二：${p.text}` },
+          ],
+        },
+        revision: 3,
+      };
+    }
+    return defaultRpc(a, p);
+  });
   await sleep(60);
   let html = pane(h, true).innerHTML;
   includes(html, "监工驯服技能（Bot Skills）", 'name="companionBotSkillsEnabled"', "需求与边界 5 维对齐", "防跑偏防偷懒监工", "架构与先删后加", "证据审查与搜索", "真实验收防假完成", "大白话结构化翻译");
@@ -8691,7 +8708,7 @@ test("Wave5B-4: bot skills settings master/single toggles persist and disable / 
   ok(!/name="companionBotSkill-watch"[^>]* checked/.test(html), "watch skill unchecked");
   ok(/name="companionBotSkill-align"[^>]* checked/.test(html), "align skill remains checked");
 
-  h.mountComposer(); openBubble(h); await sleep(60);
+  const comp = h.mountComposer(); openBubble(h); await sleep(60);
   // V11 menu shows 3 core weapons; verify settings still toggle watch and disabled /watch stays blocked when typed.
   bubbleAction(h, "open-armory"); await sleep(40);
   eq(bubble(h).querySelectorAll("[data-armory-command]").length, 3);
@@ -8699,17 +8716,77 @@ test("Wave5B-4: bot skills settings master/single toggles persist and disable / 
   submitBubble(h, setBubbleInput(h, "/watch 核查")); await flushRpc();
   eq(rpcCalls(h, "analyze").length, 0, "typed disabled /watch cannot bypass settings");
 
-  // Distilled @poteto skills: typing prefix surfaces autocomplete and sends exact bot:* intent; disabling blocks it.
+  // Core skill /align and bot:align button keep going through companion:analyze.
+  submitBubble(h, setBubbleInput(h, "/align 对齐边界")); await flushRpc();
+  eq(rpcCalls(h, "analyze").at(-1).intent, "bot:align", "core /align stays on analyze");
+  const alignBtn = h.document.createElement("button");
+  alignBtn.setAttribute("data-bubble-action", "bot-skill-run");
+  alignBtn.setAttribute("data-skill-intent", "bot:align");
+  bubble(h).dispatch("click", { target: alignBtn }); await flushRpc();
+  eq(rpcCalls(h, "analyze").at(-1).intent, "bot:align", "core bot:align button stays on analyze");
+  const analyzeBeforePoteto = rpcCalls(h, "analyze").length;
+
+  // @poteto skills route through companion:rewrite (variantMode=poteto2) into 2 purple/violet fill-only cards.
   setBubbleInput(h, "/wi"); await sleep(40);
   ok(bubble(h).querySelector('[data-armory-command="/wish"]'), "/wi autocompletes /wish");
-  submitBubble(h, setBubbleInput(h, "/wish 用 5 维打磨审视当前架构")); await flushRpc();
-  eq(rpcCalls(h, "analyze").at(-1).intent, "bot:wish", "/wish dispatches bot:wish intent");
-  submitBubble(h, setBubbleInput(h, "/shift-left 把反复犯错焊成 lint")); await flushRpc();
-  eq(rpcCalls(h, "analyze").at(-1).intent, "bot:shift-left", "/shift-left dispatches bot:shift-left intent");
+  submitBubble(h, setBubbleInput(h, "/wish 用 5 维打磨审视当前架构")); await flushRpc(); await sleep(30);
+  eq(rpcCalls(h, "analyze").length, analyzeBeforePoteto, "typed /wish never calls companion:analyze");
+  const wishRw = rpcCalls(h, "rewrite").at(-1);
+  eq(wishRw.mode, "enrich", "typed /wish uses enrich mode");
+  eq(wishRw.variantMode, "poteto2", "typed /wish uses poteto2 variantMode");
+  eq(wishRw.skillIntent, "bot:wish", "typed /wish passes skillIntent");
+  eq(wishRw.text, "用 5 维打磨审视当前架构", "typed /wish passes rest text");
+  eq(bubbleInput(h).value, "", "typed /wish clears askDraft");
+  const wishTray = bubble(h).querySelector(".t3-comp-pane-tray");
+  eq((wishTray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 2, "poteto2 renders 2 cards");
+  includes(wishTray.innerHTML, "t3-comp-enrich-card is-purple", "t3-comp-enrich-card is-violet", "变种一：用 5 维打磨审视当前架构");
+  const dispBefore = comp.calls.dispatch.length;
+  bubble(h).dispatch("click", { target: wishTray.querySelector('[data-bubble-action="enrich-fill"]') }); await flushRpc(); await sleep(20);
+  eq(comp.calls.dispatch.length, dispBefore + 1, "enrich-fill inserts into main composer only");
+  eq(comp.calls.dispatch.at(-1).metas.composerClipboardEdit, "paste", "fill-only uses paste metadata");
+  includes(comp.calls.dispatch.at(-1).text, "变种一：用 5 维打磨审视当前架构");
+  bubble(h).dispatch("click", { target: wishTray.querySelector('[data-bubble-action="enrich-copy"]') }); await flushRpc(); await sleep(20);
+  ok(h.copied.some(c => c.includes("变种一：用 5 维打磨审视当前架构")), "enrich-copy copies variant only");
+
+  // Button bot:wish uses poteto2 with draft text (never fixed BOT_SKILL_PROMPTS) and zero analyze.
+  bubbleAction(h, "single-pane-chat"); await sleep(20);
+  setBubbleInput(h, "精简导出链路");
+  const wishBtn = h.document.createElement("button");
+  wishBtn.setAttribute("data-bubble-action", "bot-skill-run");
+  wishBtn.setAttribute("data-skill-intent", "bot:wish");
+  bubble(h).dispatch("click", { target: wishBtn }); await flushRpc(); await sleep(30);
+  eq(rpcCalls(h, "analyze").length, analyzeBeforePoteto, "bot:wish button never calls companion:analyze");
+  const wishBtnRw = rpcCalls(h, "rewrite").at(-1);
+  eq(wishBtnRw.mode, "enrich"); eq(wishBtnRw.variantMode, "poteto2"); eq(wishBtnRw.skillIntent, "bot:wish");
+  eq(wishBtnRw.text, "精简导出链路", "bot:wish button seeds from draft instead of fixed prompt");
+  excludes(wishBtnRw.text, "启动许愿式编程");
+
+  // Typed /shift-left routes to poteto2 too.
+  bubbleAction(h, "single-pane-chat"); await sleep(20);
+  submitBubble(h, setBubbleInput(h, "/shift-left 把反复犯错焊成 lint")); await flushRpc(); await sleep(30);
+  eq(rpcCalls(h, "analyze").length, analyzeBeforePoteto, "typed /shift-left never calls companion:analyze");
+  eq(rpcCalls(h, "rewrite").at(-1).variantMode, "poteto2");
+  eq(rpcCalls(h, "rewrite").at(-1).skillIntent, "bot:shift-left");
+
+  // armory-pick /deslop falls back to non-empty localized seed text and uses poteto2.
+  bubbleAction(h, "single-pane-chat"); await sleep(20);
+  setBubbleInput(h, "/des"); await sleep(40);
+  const deslopItem = bubble(h).querySelector('[data-armory-command="/deslop"]');
+  ok(deslopItem, "/des autocompletes /deslop");
+  bubble(h).dispatch("click", { target: deslopItem }); await flushRpc(); await sleep(30);
+  eq(rpcCalls(h, "analyze").length, analyzeBeforePoteto, "armory-pick /deslop never calls companion:analyze");
+  const deslopRw = rpcCalls(h, "rewrite").at(-1);
+  eq(deslopRw.mode, "enrich"); eq(deslopRw.variantMode, "poteto2"); eq(deslopRw.skillIntent, "bot:deslop");
+  eq(deslopRw.text, "去屎山注释与规则瘦身", "empty /deslop falls back to localized skill name");
+
+  // Disabling wish blocks both keyboard and button paths with zero RPC.
   change(h, "BotSkill-wish", "", false); await flushRpc();
-  const beforeDisabledWish = rpcCalls(h, "analyze").length;
+  const analyzeBeforeDisabled = rpcCalls(h, "analyze").length;
+  const rewriteBeforeDisabled = rpcCalls(h, "rewrite").length;
   submitBubble(h, setBubbleInput(h, "/wish 再次尝试")); await flushRpc();
-  eq(rpcCalls(h, "analyze").length, beforeDisabledWish, "disabled /wish cannot bypass settings");
+  bubble(h).dispatch("click", { target: wishBtn }); await flushRpc();
+  eq(rpcCalls(h, "analyze").length, analyzeBeforeDisabled, "disabled wish blocks analyze on both paths");
+  eq(rpcCalls(h, "rewrite").length, rewriteBeforeDisabled, "disabled wish blocks rewrite on both paths");
   h.instance.dispose();
 });
 
@@ -15425,7 +15502,7 @@ test("V77-01: two-tier Demo topbar, 3 view pills (role=group), 6 nav tabs in sub
   ok(renderSrc.includes("renderBubbleTopMarkup") && !renderSrc.includes("renderSingleSplitBar(viewVm"), "string path avoids duplicate single-tabs bar");
 });
 
-test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-variant + XSS + fill-only/copy, legacy fallback, cancel/alert, 31-file budget)", async t => {
+test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, 3+2 5-variant + purple CSS + XSS + fill-only/copy, 3-variant compat, legacy fallback, cancel/alert, 31-file budget)", async t => {
   const dir = path.join(REPO, "hud-ui/src/companion");
   const files = fs.readdirSync(dir).filter(f => f.endsWith(".ts")).sort();
   eq(files.length, 31, "prompt-enrich.ts brings companion/*.ts to 31");
@@ -15436,7 +15513,7 @@ test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-varia
     ok(lines <= cap, `${file} has ${lines} lines > ${cap}`);
   }
 
-  let mode = "new"; // new | legacy | fail | hang
+  let mode = "new"; // new | old3 | legacy | fail | hang
   let pendingGate = null;
   let lastRewritePayload = null;
   const evilEnrich = {
@@ -15449,7 +15526,15 @@ test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-varia
       { id: "recommended", tone: "green", label: "稳妥落地", focus: "最小改动", prompt: "请稳妥完成目标，不碰无关模块。<script>x</script>" },
       { id: "rigorous", tone: "amber", label: "严谨防漏", focus: "补齐反例", prompt: "请先列反例和验收单测，再改动。" },
       { id: "quick", tone: "blue", label: "精简快验", focus: "快速闭环", prompt: "只做关键验证并汇报结果。" },
+      { id: "poteto1", tone: "purple", label: "土豆姐变种一 <b>x</b>", focus: "先删后加", prompt: "先删多余状态，再完成需求。<svg onload=1>" },
+      { id: "poteto2", tone: "violet", focus: "极端边界", prompt: "列齐隐性雷区并实跑证伪。" },
+      { id: "extra6", tone: "green", label: "超额第 6 稿", prompt: "应被截断到 5 张卡片。" },
     ],
+  };
+  const old3Enrich = {
+    summary: "旧版 3 稿兼容",
+    gaps: [{ category: "边界", text: "保持接口稳定" }],
+    variants: evilEnrich.variants.slice(0, 3),
   };
   const h = createHarness({ rpcHandler(a, p) {
     if (a.endsWith("status")) return { ...defaultRpc(a, p), protocolVersion: 3, schemaVersion: 3, features: { privateMemory: true, grill: true, executionPermit: true, promptEnrich: mode !== "legacy" } };
@@ -15458,6 +15543,7 @@ test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-varia
       if (mode === "fail") return { ok: false, code: "CLI_NOT_FOUND", error: "missing" };
       if (mode === "hang") return pendingGate.promise;
       if (mode === "legacy") return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "旧版改写", suggested_reply: "旧版可用指令稿", refs: [] }, revision: 3 };
+      if (mode === "old3") return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "旧 3 稿", refs: [] }, enrich: old3Enrich, revision: 3 };
       return { ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "已补全", refs: [] }, enrich: evilEnrich, revision: 3 };
     }
     return defaultRpc(a, p);
@@ -15483,7 +15569,8 @@ test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-varia
   ok(root.classList.contains("is-enrich-open"), "is-enrich-open set on root");
   eq(root.classList.contains("is-tray-calm"), false, "enrich view must never collapse under is-tray-calm");
   eq(root.querySelector(".t3-comp-topbar").querySelector('[data-bubble-action="view-enrich"]').getAttribute("aria-pressed"), "true");
-  includes(tray.innerHTML, 'data-enrich-input="true"', 'data-bubble-action="enrich-run"', 'data-bubble-action="enrich-clear"', "加新功能防漏", "重构防回归", "复杂 Bug 排障");
+  includes(tray.innerHTML, 'data-enrich-input="true"', 'data-bubble-action="enrich-run"', 'data-bubble-action="enrich-clear"', "加新功能防漏", "重构防回归", "复杂 Bug 排障", "补全出稿（含土豆姐 2 变种）");
+  excludes(tray.innerHTML, "出 3 稿");
   excludes(chat.innerHTML, "t3-comp-enrich-input", "enrich-fill", "填入主框");
 
   // Click preset -> populates textarea; run new daemon enrich.
@@ -15495,14 +15582,22 @@ test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-varia
   bubble(h).dispatch("input", { target: ta });
   bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-run"]') }); await flushRpc(); await sleep(40);
   eq(lastRewritePayload?.mode, "enrich", "new daemon sends mode=enrich");
+  eq(lastRewritePayload?.variantMode, "enrich5", "default enrich sends variantMode=enrich5");
+  eq(lastRewritePayload?.skillIntent, undefined, "default enrich omits skillIntent");
   eq(lastRewritePayload?.text, customVal, "typed text sent to rewrite");
-  includes(tray.innerHTML, "已补全 3 个盲区 &lt;script&gt;alert(1)&lt;/script&gt;", "&lt;img src=x onerror=alert(2)&gt;", "明确不动存量数据", "稳妥落地", "严谨防漏", "精简快验", "回滚", "边界");
+  includes(tray.innerHTML, "已补全 3 个盲区 &lt;script&gt;alert(1)&lt;/script&gt;", "&lt;img src=x onerror=alert(2)&gt;", "明确不动存量数据", "稳妥落地", "严谨防漏", "精简快验", "土豆姐变种一 &lt;b&gt;x&lt;/b&gt;", "土豆姐变种二", "&lt;svg onload=1&gt;", "回滚", "边界", "t3-comp-enrich-card is-green", "t3-comp-enrich-card is-amber", "t3-comp-enrich-card is-blue", "t3-comp-enrich-card is-purple", "t3-comp-enrich-card is-violet", "t3-comp-tag purple", "t3-comp-tag violet");
   includes(cssOf(h),
     ".t3-comp-bubble.is-enrich-open:not(.is-board-open) .t3-comp-split-body{display:flex;flex-direction:column}",
     ".t3-comp-bubble.is-right-dock.is-stacked.is-enrich-open:not(.is-board-open) .t3-comp-pane-tray{display:flex;order:0;flex:1 1 0;height:auto;max-height:none;border-bottom:0;overflow:hidden}",
-    ".t3-comp-bubble.is-form-single .t3-comp-ctx-label,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-ctx-label{display:none}");
-  excludes(tray.innerHTML, "<script>", "<img src=x");
-  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 3, "3 variant cards rendered");
+    ".t3-comp-bubble.is-form-single .t3-comp-ctx-label,.t3-comp-bubble.is-right-dock.is-stacked .t3-comp-ctx-label{display:none}",
+    ".t3-comp-enrich-card.is-purple{border-left-color:#a855f7}",
+    ".t3-comp-enrich-card.is-violet{border-left-color:#7c3aed}",
+    ".t3-comp-tag.purple{background:rgba(168,85,247,.12);color:#7e22ce}",
+    ".t3-comp-tag.violet{background:rgba(124,58,237,.12);color:#6d28d9}",
+    ".t3-comp-tag.purple{background:rgba(192,132,252,.18);color:#d8b4fe}",
+    ".t3-comp-tag.violet{background:rgba(167,139,250,.2);color:#c4b5fd}");
+  excludes(tray.innerHTML, "<script>", "<img src=x", "<b>x</b>", "<svg onload", "超额第 6 稿");
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 5, "5 variant cards rendered (6th truncated)");
   eq((tray.innerHTML.match(/class="t3-comp-enrich-fold" open>/g) || []).length, 1, "only first variant expanded by default");
 
   // Fill-only & Copy.
@@ -15512,6 +15607,60 @@ test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-varia
   includes(m.calls.dispatch.at(-1).text, "请稳妥完成目标");
   bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-copy"]') }); await flushRpc(); await sleep(20);
   ok(h.copied.some(c => c.includes("请稳妥完成目标")), "enrich-copy copies variant prompt");
+
+  // Direct render check: busy state disables enrich-fill and enrich-copy buttons even if enrichResult is passed.
+  const { renderEnrichWorkspaceHtml } = require("../hud-ui/src/companion/prompt-enrich.ts");
+  const busyHtml = renderEnrichWorkspaceHtml({
+    tone: "ok", title: "x", body: "", routeLabel: "", draftPrompt: null, refs: [], primaryLabel: "", secondaryLabel: "", statusText: null, evidenceText: null, showDraftPreview: false,
+    busy: true, loadingText: "生成中…", enrichDraft: "x", enrichResult: { summary: "s", gaps: [], variants: [{ tone: "purple", title: "t", focus: "f", prompt: "p" }] },
+  }, { tr: zh => zh, esc: v => String(v) });
+  ok(/data-bubble-action="enrich-fill"[^>]* disabled/.test(busyHtml), "enrich-fill disabled while busy");
+  ok(/data-bubble-action="enrich-copy"[^>]* disabled/.test(busyHtml), "enrich-copy disabled while busy");
+
+  // Cross-mode regression (P1): 5 normal cards -> /wish hang clears old cards immediately; cancel & fail leave zero stale cards.
+  const oldFillBtn = tray.querySelector('[data-bubble-action="enrich-fill"]');
+  const oldCopyBtn = tray.querySelector('[data-bubble-action="enrich-copy"]');
+  const dispBeforeSwitch = m.calls.dispatch.length, copiedBeforeSwitch = h.copied.length;
+  mode = "hang"; pendingGate = deferred();
+  submitBubble(h, setBubbleInput(h, "/wish 新需求")); await sleep(20);
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 0, "switching to /wish clears old 5 cards immediately while loading");
+  eq(tray.querySelectorAll('[data-bubble-action="bubble-cancel"]').length, 1, "single cancel button in tray during /wish hang");
+  bubble(h).dispatch("click", { target: oldFillBtn }); await flushRpc();
+  bubble(h).dispatch("click", { target: oldCopyBtn }); await flushRpc();
+  eq(m.calls.dispatch.length, dispBeforeSwitch, "stale enrich-fill cannot fill old card during loading");
+  eq(h.copied.length, copiedBeforeSwitch, "stale enrich-copy cannot copy old card during loading");
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="bubble-cancel"]') }); await sleep(20);
+  eq(tray.querySelector('[data-bubble-action="bubble-cancel"]'), null, "cancel clears /wish loading");
+  pendingGate.resolve({ ok: true, analysis: { type: "Final", schema_version: 3, verdict: "complete", text: "late", refs: [] }, enrich: evilEnrich });
+  await flushRpc(); await sleep(20);
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 0, "cancelled /wish leaves zero stale cards");
+
+  // Re-populate 5 cards, then /wish failure leaves zero stale cards next to new enrichDraft.
+  mode = "new";
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-run"]') }); await flushRpc(); await sleep(30);
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 5, "re-populated 5 cards before failure test");
+  mode = "fail";
+  submitBubble(h, setBubbleInput(h, "/wish 失败切换")); await flushRpc(); await sleep(30);
+  eq((tray.innerHTML.match(/role="alert"/g) || []).length, 1, "single alert in tray after /wish fail");
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 0, "failed /wish leaves zero stale cards");
+  eq(tray.querySelector('[data-enrich-input="true"]').value, "失败切换", "new enrichDraft retained after failure");
+
+  // armory-nudge carries non-slash askDraft into /wish poteto2.
+  mode = "new";
+  setBubbleInput(h, "优化导出速度");
+  const nudgeBtn = h.document.createElement("button");
+  nudgeBtn.setAttribute("data-bubble-action", "armory-nudge");
+  nudgeBtn.setAttribute("data-armory-intent", "bot:wish");
+  bubble(h).dispatch("click", { target: nudgeBtn }); await flushRpc(); await sleep(30);
+  eq(lastRewritePayload?.variantMode, "poteto2", "armory-nudge bot:wish uses poteto2");
+  eq(lastRewritePayload?.skillIntent, "bot:wish", "armory-nudge passes bot:wish");
+  eq(lastRewritePayload?.text, "优化导出速度", "armory-nudge carries non-slash askDraft");
+
+  // Backward compatibility: daemon returning 3 variants still renders cleanly.
+  mode = "old3";
+  bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-run"]') }); await flushRpc(); await sleep(30);
+  eq((tray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 3, "3-variant daemon response renders 3 cards");
+  includes(tray.innerHTML, "旧版 3 稿兼容", "稳妥落地", "严谨防漏", "精简快验");
 
   // Clear resets draft & result.
   bubble(h).dispatch("click", { target: tray.querySelector('[data-bubble-action="enrich-clear"]') }); await sleep(20);
@@ -15538,7 +15687,7 @@ test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-varia
   eq((tray.innerHTML.match(/role="alert"/g) || []).length, 1, "single alert in tray");
   eq((chat.innerHTML.match(/role="alert"/g) || []).length, 0, "zero duplicate alert in chat");
 
-  // Legacy daemon (promptEnrich=false): omits mode=enrich, wraps suggested_reply into 1 variant + notice.
+  // Legacy daemon (promptEnrich=false): omits mode=enrich/variantMode/skillIntent, wraps suggested_reply into 1 variant + notice.
   mode = "legacy";
   h.instance.dispose();
   const hLeg = createHarness({ rpcHandler(a, p) {
@@ -15560,7 +15709,9 @@ test("V77-02: Prompt Enrich workspace (dual entry, 3 presets, new daemon 3-varia
   lta.value = "帮我补全"; bubble(hLeg).dispatch("input", { target: lta });
   bubble(hLeg).dispatch("click", { target: legTray.querySelector('[data-bubble-action="enrich-run"]') }); await flushRpc(); await sleep(30);
   eq(lastRewritePayload?.mode, undefined, "legacy daemon must not receive mode=enrich");
-  includes(legTray.innerHTML, "当前后台为旧版，升级后自动开启 3 方向防漏分析", "旧版可用指令稿");
+  eq(lastRewritePayload?.variantMode, undefined, "legacy daemon must not receive variantMode");
+  eq(lastRewritePayload?.skillIntent, undefined, "legacy daemon must not receive skillIntent");
+  includes(legTray.innerHTML, "当前后台为旧版，升级后自动开启多方向（含土豆姐 2 变种）防漏分析", "旧版可用指令稿");
   eq((legTray.innerHTML.match(/class="t3-comp-enrich-card is-/g) || []).length, 1, "legacy fallback produces 1 usable card");
 });
 

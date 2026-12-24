@@ -392,11 +392,11 @@ fn schema_redlines_and_status_feature_probe() -> Result<()> {
     assert_eq!(schema["required"], json!(["summary", "gaps", "variants"]));
     assert_eq!(
         schema["properties"]["variants"]["items"]["properties"]["id"]["enum"],
-        json!(["recommended", "rigorous", "quick"])
+        json!(["recommended", "rigorous", "quick", "poteto_a", "poteto_b"])
     );
     assert_eq!(
         schema["properties"]["variants"]["items"]["properties"]["tone"]["enum"],
-        json!(["green", "amber", "blue"])
+        json!(["green", "amber", "blue", "purple", "violet"])
     );
 
     let f = Fixture::new("status-probe")?;
@@ -496,7 +496,7 @@ fn enrich_rejects_empty_or_blocked_input_with_zero_runner_calls() -> Result<()> 
 }
 
 #[test]
-fn enrich_injects_context_normalizes_three_directions_never_writes_chat_history_and_cancels()
+fn enrich_injects_context_normalizes_five_directions_never_writes_chat_history_and_cancels()
 -> Result<()> {
     let f = Fixture::new("enrich-full")?;
     fs::write(
@@ -578,8 +578,8 @@ fn enrich_injects_context_normalizes_three_directions_never_writes_chat_history_
                     "id": "invalid_id",
                     "tone": "purple",
                     "label": "   ",
-                    "focus": "空标题过滤",
-                    "prompt": "这条因为标题为空应被过滤"
+                    "focus": "占位符过滤",
+                    "prompt": "请使用 {{API_KEY_0123456789abcdef}} 完成筛选校验，这条应被占位符过滤丢弃并顺位补槽"
                 },
                 {
                     "id": "quick",
@@ -592,7 +592,7 @@ fn enrich_injects_context_normalizes_three_directions_never_writes_chat_history_
                     "id": "rigorous",
                     "tone": "amber",
                     "label": "重复提示词应去重",
-                    "focus": "与第一条截断后文本一致",
+                    "focus": "与第一条有效条目截断后文本一致",
                     "prompt": dup_prompt_1
                 },
                 {
@@ -610,11 +610,25 @@ fn enrich_injects_context_normalizes_three_directions_never_writes_chat_history_
                     "prompt": "请仅在现有导出查询上增加时间起止参数校验，不引入任何新组件，跑通核心单测。"
                 },
                 {
+                    "id": "poteto_a",
+                    "tone": "purple",
+                    "label": "自起标题甲：左移焊死防复发",
+                    "focus": "把时间筛选校验左移进类型与回归单测根治复发",
+                    "prompt": "请先用最小回归单测焊死时间筛选边界，再把校验下沉到现有游标分页入口，删掉重复的参数兜底分支并跑通全量回归。"
+                },
+                {
+                    "id": "poteto_b",
+                    "tone": "violet",
+                    "label": "自起标题乙：升维重塑筛选闭环",
+                    "focus": "从升维视角对比多原型后重塑导出筛选闭环",
+                    "prompt": "请平行对比三种时间筛选原型，用同一标尺选出主干，再把落选原型中最稳的边界处理嫁接进主干并实测验证。"
+                },
+                {
                     "id": "quick",
                     "tone": "blue",
-                    "label": "第四条超出封顶",
-                    "focus": "应被封顶3条忽略",
-                    "prompt": "第四条提示词不应出现。"
+                    "label": "第六条超出封顶",
+                    "focus": "应被封顶5条忽略",
+                    "prompt": "第六条提示词不应出现。"
                 }
             ]
         })
@@ -623,6 +637,7 @@ fn enrich_injects_context_normalizes_three_directions_never_writes_chat_history_
 
     let mut req = p.clone();
     req["mode"] = json!("enrich");
+    req["variantMode"] = json!("enrich5");
     req["text"] = json!("帮我给订单导出加上时间筛选");
     let res = call_ok(&f.service, "companion:rewrite", &req);
 
@@ -639,6 +654,13 @@ fn enrich_injects_context_normalizes_three_directions_never_writes_chat_history_
         assert!(call.prompt.contains("严禁引入外部付费队列组件"));
         assert!(call.prompt.contains("严禁改动旧版账单表字段命名"));
         assert!(call.prompt.contains("流式游标分页"));
+        // Enrich5 system prompt must demand two adaptive @poteto variants.
+        assert!(call.prompt.contains("poteto_a"));
+        assert!(call.prompt.contains("poteto_b"));
+        assert!(call.prompt.contains("purple"));
+        assert!(call.prompt.contains("violet"));
+        assert!(call.prompt.contains("土豆姐"));
+        assert!(call.prompt.contains("严禁照抄"));
     }
 
     // Verify envelope & truncation / dedup / fence-strip / ordinal fallback / caps.
@@ -660,7 +682,7 @@ fn enrich_injects_context_normalizes_three_directions_never_writes_chat_history_
     assert_eq!(gaps[5]["category"], "回滚六");
 
     let variants = enrich["variants"].as_array().ok_or(Error::Invalid)?;
-    assert_eq!(variants.len(), 3);
+    assert_eq!(variants.len(), 5);
 
     assert_eq!(variants[0]["id"], "recommended");
     assert_eq!(variants[0]["tone"], "green");
@@ -694,6 +716,23 @@ fn enrich_injects_context_normalizes_three_directions_never_writes_chat_history_
     assert_eq!(variants[2]["id"], "quick");
     assert_eq!(variants[2]["tone"], "blue");
     assert_eq!(variants[2]["label"], "精简快验版");
+
+    // Slot 4/5: adaptive @poteto variants keep the model's own custom labels.
+    assert_eq!(variants[3]["id"], "poteto_a");
+    assert_eq!(variants[3]["tone"], "purple");
+    assert_eq!(variants[3]["label"], "自起标题甲：左移焊死防复发");
+    assert_eq!(
+        variants[3]["prompt"],
+        "请先用最小回归单测焊死时间筛选边界，再把校验下沉到现有游标分页入口，删掉重复的参数兜底分支并跑通全量回归。"
+    );
+
+    assert_eq!(variants[4]["id"], "poteto_b");
+    assert_eq!(variants[4]["tone"], "violet");
+    assert_eq!(variants[4]["label"], "自起标题乙：升维重塑筛选闭环");
+    assert_eq!(
+        variants[4]["prompt"],
+        "请平行对比三种时间筛选原型，用同一标尺选出主干，再把落选原型中最稳的边界处理嫁接进主干并实测验证。"
+    );
 
     // Zero side-chat writes before/after enrich!
     assert_eq!(count_exchanges()?, 0);
@@ -931,5 +970,245 @@ fn enrich_filters_forgotten_memory_terms_from_context_and_outputs() -> Result<()
     assert_eq!(variants[0]["id"], "recommended");
     assert_eq!(variants[0]["tone"], "green");
     assert_eq!(variants[0]["label"], "严谨防漏版");
+    Ok(())
+}
+
+#[test]
+fn poteto2_generates_two_adaptive_variants_with_seed_and_custom_labels() -> Result<()> {
+    let f = Fixture::new("poteto2-wish")?;
+    f.init_projection(1, &[("m1", "user", "给订单导出加上时间筛选", 1000)])?;
+    let p = f.local_params();
+
+    f.runner.set_enrich_reply(json!({
+        "summary": "已从土豆姐视角补齐筛选边界与回归要点。",
+        "gaps": [
+            { "category": "边界条件", "point": "补齐起止时间为空与跨月边界校验" }
+        ],
+        "variants": [
+            {
+                "id": "poteto_a",
+                "tone": "purple",
+                "label": "现场自起甲：左移根治筛选复发",
+                "focus": "把筛选校验左移焊进回归单测根治同类复发",
+                "prompt": "请用最小回归单测焊死订单导出时间筛选边界，再把校验下沉到现有查询入口。"
+            },
+            {
+                "id": "poteto_b",
+                "tone": "violet",
+                "label": "现场自起乙：升维重塑导出闭环",
+                "focus": "多原型对比后升维重塑筛选闭环",
+                "prompt": "请平行对比两种筛选原型，用同一标尺选主干并把胜出原型的边界处理嫁接进现有实现。"
+            }
+        ]
+    }))?;
+
+    let mut req = p;
+    req["mode"] = json!("enrich");
+    req["variantMode"] = json!("poteto2");
+    req["skillIntent"] = json!("bot:wish");
+    req["text"] = json!("帮我给订单导出加上时间筛选并严守旧表字段");
+    let res = call_ok(&f.service, "companion:rewrite", &req);
+
+    assert_eq!(f.runner.schema_calls.load(Ordering::Acquire), 1);
+    assert_eq!(f.runner.run_calls.load(Ordering::Acquire), 0);
+    {
+        let calls = f.runner.calls.lock().map_err(|_| Error::Unavailable)?;
+        let call = &calls[0];
+        // Seed essence (bot:wish prompt) + anti-copy constraint reach the model,
+        // with the seed in the dynamic evidence tail (potetoSeed).
+        assert!(
+            call.prompt.contains("许愿式编程"),
+            "poteto seed missing from prompt: {}",
+            call.prompt
+        );
+        assert!(call.prompt.contains("potetoSeed"));
+        assert!(call.prompt.contains("严禁照抄"));
+        assert!(call.prompt.contains("poteto_a"));
+        assert!(call.prompt.contains("poteto_b"));
+        let passed_schema = call.schema.as_ref().ok_or(Error::Invalid)?;
+        assert_strict_runner_schema(passed_schema, "$")?;
+        assert_eq!(
+            passed_schema["properties"]["variants"]["items"]["properties"]["id"]["enum"],
+            json!(["poteto_a", "poteto_b"])
+        );
+        assert_eq!(
+            passed_schema["properties"]["variants"]["items"]["properties"]["tone"]["enum"],
+            json!(["purple", "violet"])
+        );
+    }
+
+    let variants = res["enrich"]["variants"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0]["id"], "poteto_a");
+    assert_eq!(variants[0]["tone"], "purple");
+    assert_eq!(variants[0]["label"], "现场自起甲：左移根治筛选复发");
+    assert_eq!(
+        variants[0]["prompt"],
+        "请用最小回归单测焊死订单导出时间筛选边界，再把校验下沉到现有查询入口。"
+    );
+    assert_eq!(variants[1]["id"], "poteto_b");
+    assert_eq!(variants[1]["tone"], "violet");
+    assert_eq!(variants[1]["label"], "现场自起乙：升维重塑导出闭环");
+    assert_eq!(
+        variants[1]["prompt"],
+        "请平行对比两种筛选原型，用同一标尺选主干并把胜出原型的边界处理嫁接进现有实现。"
+    );
+    Ok(())
+}
+
+#[test]
+fn poteto2_rejects_invalid_mode_and_intents_without_llm_calls() -> Result<()> {
+    // Illegal variantMode.
+    {
+        let f = Fixture::new("poteto2-bad-mode")?;
+        f.init_projection(1, &[("m1", "user", "初始化项目", 1000)])?;
+        let mut req = f.local_params();
+        req["mode"] = json!("enrich");
+        req["variantMode"] = json!("poteto9");
+        req["skillIntent"] = json!("bot:wish");
+        req["text"] = json!("帮我给订单导出加上时间筛选");
+        let err = f.service.dispatch("companion:rewrite", &req);
+        assert_eq!(err["ok"], false, "bad variantMode must fail: {err}");
+        assert_eq!(err["code"], "INVALID_PARAMS", "unexpected code: {err}");
+        assert_eq!(f.runner.total_calls()?, 0);
+    }
+
+    // poteto2 without skillIntent.
+    {
+        let f = Fixture::new("poteto2-missing-intent")?;
+        f.init_projection(1, &[("m1", "user", "初始化项目", 1000)])?;
+        let mut req = f.local_params();
+        req["mode"] = json!("enrich");
+        req["variantMode"] = json!("poteto2");
+        req["text"] = json!("帮我给订单导出加上时间筛选");
+        let err = f.service.dispatch("companion:rewrite", &req);
+        assert_eq!(err["ok"], false, "missing skillIntent must fail: {err}");
+        assert_eq!(err["code"], "INVALID_PARAMS", "unexpected code: {err}");
+        assert_eq!(f.runner.total_calls()?, 0);
+    }
+
+    // poteto2 with a non-poteto skill intent.
+    {
+        let f = Fixture::new("poteto2-non-poteto-intent")?;
+        f.init_projection(1, &[("m1", "user", "初始化项目", 1000)])?;
+        let mut req = f.local_params();
+        req["mode"] = json!("enrich");
+        req["variantMode"] = json!("poteto2");
+        req["skillIntent"] = json!("bot:align");
+        req["text"] = json!("帮我给订单导出加上时间筛选");
+        let err = f.service.dispatch("companion:rewrite", &req);
+        assert_eq!(err["ok"], false, "non-poteto intent must fail: {err}");
+        assert_eq!(err["code"], "INVALID_PARAMS", "unexpected code: {err}");
+        assert_eq!(f.runner.total_calls()?, 0);
+    }
+
+    // poteto2 with the wish skill disabled in settings.
+    {
+        let f = Fixture::new("poteto2-disabled-wish")?;
+        f.init_projection(1, &[("m1", "user", "初始化项目", 1000)])?;
+        call_ok(
+            &f.service,
+            "companion:config:set",
+            &json!({"config": {"botSkills": {"disabled": ["wish"]}}}),
+        );
+        let mut req = f.local_params();
+        req["mode"] = json!("enrich");
+        req["variantMode"] = json!("poteto2");
+        req["skillIntent"] = json!("bot:wish");
+        req["text"] = json!("帮我给订单导出加上时间筛选");
+        let err = f.service.dispatch("companion:rewrite", &req);
+        assert_eq!(err["ok"], false, "disabled wish must fail: {err}");
+        assert_eq!(err["code"], "INVALID_PARAMS", "unexpected code: {err}");
+        assert_eq!(f.runner.total_calls()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn poteto2_dedupes_identical_prompts_without_fabrication() -> Result<()> {
+    let f = Fixture::new("poteto2-dedup")?;
+    f.init_projection(1, &[("m1", "user", "给订单导出加上时间筛选", 1000)])?;
+    let p = f.local_params();
+
+    f.runner.set_enrich_reply(json!({
+        "summary": "已补齐筛选边界要点。",
+        "gaps": [],
+        "variants": [
+            {
+                "id": "poteto_a",
+                "tone": "purple",
+                "label": "第一版自起标题",
+                "focus": "第一版视角",
+                "prompt": "请为订单导出补齐时间筛选校验并跑通回归单测。"
+            },
+            {
+                "id": "poteto_b",
+                "tone": "violet",
+                "label": "第二版自起标题",
+                "focus": "与第一版正文完全相同应去重",
+                "prompt": "请为订单导出补齐时间筛选校验并跑通回归单测。"
+            }
+        ]
+    }))?;
+
+    let mut req = p;
+    req["mode"] = json!("enrich");
+    req["variantMode"] = json!("poteto2");
+    req["skillIntent"] = json!("bot:reframe");
+    req["text"] = json!("帮我给订单导出加上时间筛选");
+    let res = call_ok(&f.service, "companion:rewrite", &req);
+
+    let variants = res["enrich"]["variants"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(
+        variants.len(),
+        1,
+        "identical prompts must dedupe to one: {res}"
+    );
+    assert_eq!(variants[0]["id"], "poteto_a");
+    assert_eq!(variants[0]["tone"], "purple");
+    assert_eq!(variants[0]["label"], "第一版自起标题");
+    Ok(())
+}
+
+#[test]
+fn enrich_falls_back_to_default_label_only_when_model_omits_it() -> Result<()> {
+    let f = Fixture::new("label-fallback")?;
+    f.init_projection(1, &[("m1", "user", "给订单导出加上时间筛选", 1000)])?;
+    let p = f.local_params();
+
+    // First variant omits label entirely -> slot default; second keeps its own.
+    f.runner.set_enrich_reply(json!({
+        "summary": "已补齐筛选边界要点。",
+        "gaps": [],
+        "variants": [
+            {
+                "id": "poteto_a",
+                "tone": "purple",
+                "focus": "模型漏给标题",
+                "prompt": "请为订单导出补齐时间筛选校验并跑通回归单测。"
+            },
+            {
+                "id": "poteto_b",
+                "tone": "violet",
+                "label": "模型自起的第二版标题",
+                "focus": "模型自给标题应原样透传",
+                "prompt": "请对比两种筛选方案后给订单导出选定最稳的时间筛选实现并验证。"
+            }
+        ]
+    }))?;
+
+    let mut req = p;
+    req["mode"] = json!("enrich");
+    req["variantMode"] = json!("poteto2");
+    req["skillIntent"] = json!("bot:chaos");
+    req["text"] = json!("帮我给订单导出加上时间筛选");
+    let res = call_ok(&f.service, "companion:rewrite", &req);
+
+    let variants = res["enrich"]["variants"].as_array().ok_or(Error::Invalid)?;
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0]["id"], "poteto_a");
+    assert_eq!(variants[0]["label"], "土豆姐自适应变种一");
+    assert_eq!(variants[1]["id"], "poteto_b");
+    assert_eq!(variants[1]["label"], "模型自起的第二版标题");
     Ok(())
 }

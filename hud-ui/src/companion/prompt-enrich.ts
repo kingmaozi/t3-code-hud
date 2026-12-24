@@ -9,7 +9,7 @@ export interface EnrichGap {
 }
 
 export interface EnrichVariant {
-  readonly tone: "green" | "amber" | "blue";
+  readonly tone: "green" | "amber" | "blue" | "purple" | "violet";
   readonly title: string;
   readonly focus: string;
   readonly prompt: string;
@@ -66,18 +66,18 @@ export function narrowEnrichResult(res: Record<string, unknown>, opts?: { legacy
         gaps.push({ category, text });
       }
     }
-    const defaultTones = ["green", "amber", "blue"] as const;
-    const defaultTitles = ["稳妥落地", "严谨防漏", "精简快验"] as const;
+    const defaultTones = ["green", "amber", "blue", "purple", "violet"] as const;
+    const defaultTitles = ["稳妥落地", "严谨防漏", "精简快验", "土豆姐变种一", "土豆姐变种二"] as const;
     const variants: EnrichVariant[] = [];
     if (Array.isArray(raw["variants"])) {
       for (const item of raw["variants"]) {
-        if (variants.length >= 3 || !isRec(item)) continue;
+        if (variants.length >= 5 || !isRec(item)) continue;
         const prompt = str(item["prompt"]) || str(item["text"]);
         if (!prompt) continue;
         const tRaw = item["tone"];
         const idx = variants.length;
-        const tone = tRaw === "green" || tRaw === "amber" || tRaw === "blue" ? tRaw : defaultTones[idx]!;
-        const title = str(item["title"]) || str(item["label"]) || defaultTitles[idx]!;
+        const tone = tRaw === "green" || tRaw === "amber" || tRaw === "blue" || tRaw === "purple" || tRaw === "violet" ? tRaw : (defaultTones[idx] ?? "purple");
+        const title = str(item["title"]) || str(item["label"]) || defaultTitles[idx] || "方案稿";
         const focus = str(item["focus"]) || str(item["summary"]) || "";
         variants.push({ tone, title, focus, prompt });
       }
@@ -103,13 +103,18 @@ export function narrowEnrichResult(res: Record<string, unknown>, opts?: { legacy
 export interface EnrichRunnerInput {
   readonly text: string;
   readonly supported: boolean;
+  readonly variantMode?: "enrich5" | "poteto2";
+  readonly skillIntent?: string;
   readonly callRpc: (action: "companion:rewrite", extra: Record<string, unknown>, opts: { op: string; target: unknown; surviveSameProject: boolean }) => Promise<Record<string, unknown>>;
   readonly target: unknown;
   readonly surviveSameProject: boolean;
   readonly buildExtra: (input: { readonly text: string; readonly automatic: boolean; readonly protocolVersion: number }) => Record<string, unknown>;
 }
 export async function executePromptEnrich(input: EnrichRunnerInput): Promise<EnrichResult | null> {
-  const extra = { ...input.buildExtra({ text: input.text, automatic: false, protocolVersion: 3 }), ...(input.supported ? { mode: "enrich" } : {}) };
+  const enrichExtra = input.supported
+    ? { mode: "enrich", variantMode: input.variantMode ?? "enrich5", ...(input.skillIntent ? { skillIntent: input.skillIntent } : {}) }
+    : {};
+  const extra = { ...input.buildExtra({ text: input.text, automatic: false, protocolVersion: 3 }), ...enrichExtra };
   const res = await input.callRpc("companion:rewrite", extra, { op: "prompt-enrich", target: input.target, surviveSameProject: input.surviveSameProject });
   return narrowEnrichResult(res, { legacyFallback: !input.supported });
 }
@@ -283,14 +288,14 @@ export function renderEnrichWorkspaceHtml(vm: BubbleViewModel, helpers: BubbleEs
     `<textarea class="t3-comp-enrich-input" data-enrich-input="true" rows="3" placeholder="${esc(tr("把你想发给主 AI 的粗略需求写在这里…", "Write your rough request for the main AI here…"))}">${esc(vm.enrichDraft ?? "")}</textarea>` +
     `<div class="t3-comp-enrich-presets">${presets}</div>` +
     `<div class="t3-comp-enrich-actions">` +
-    `<button type="button" class="t3-comp-enrich-run" data-bubble-action="enrich-run"${dis}>${esc(tr("✨ 帮我补全并出 3 稿", "✨ Enrich & draft 3 variants"))}</button>` +
+    `<button type="button" class="t3-comp-enrich-run" data-bubble-action="enrich-run"${dis}>${esc(tr("✨ 补全出稿（含土豆姐 2 变种）", "✨ Enrich & draft (incl. 2 @poteto)"))}</button>` +
     `<button type="button" class="t3-comp-mbtn" data-bubble-action="enrich-clear"${dis}>${esc(tr("清空", "Clear"))}</button>` +
     `</div></section>`;
   let resultHtml = "";
   const res = vm.enrichResult;
   if (res) {
     const legacyBanner = res.legacyFallback
-      ? `<div class="t3-comp-enrich-legacy">${esc(tr("当前后台为旧版，升级后自动开启 3 方向防漏分析", "Legacy backend detected — upgrade to unlock 3-direction gap analysis"))}</div>`
+      ? `<div class="t3-comp-enrich-legacy">${esc(tr("当前后台为旧版，升级后自动开启多方向（含土豆姐 2 变种）防漏分析", "Legacy backend detected — upgrade to unlock multi-direction gap analysis (incl. 2 @poteto variants)"))}</div>`
       : "";
     const summaryStrip = `<div class="t3-comp-fmt-lead"><span class="t3-comp-fmt-tag">${esc(tr("结论", "Summary"))}</span><span class="t3-comp-fmt-lead-text">${esc(res.summary)}</span></div>`;
     const gapsHtml = res.gaps.length
@@ -304,8 +309,8 @@ export function renderEnrichWorkspaceHtml(vm: BubbleViewModel, helpers: BubbleEs
       `<details class="t3-comp-enrich-fold"${i === 0 ? " open" : ""}><summary class="t3-comp-enrich-sum">${esc(tr("预览完整提示词", "Preview prompt"))}</summary>` +
       `<pre class="t3-comp-enrich-pre">${esc(v.prompt)}</pre></details>` +
       `<div class="t3-comp-enrich-card-acts">` +
-      `<button type="button" class="t3-comp-enrich-fill-btn" data-bubble-action="enrich-fill" data-enrich-idx="${esc(i)}">${esc(tr("› 填入主框（只填不发）", "› Fill composer (don't send)"))}</button>` +
-      `<button type="button" class="t3-comp-mbtn" data-bubble-action="enrich-copy" data-enrich-idx="${esc(i)}">${esc(tr("复制", "Copy"))}</button>` +
+      `<button type="button" class="t3-comp-enrich-fill-btn" data-bubble-action="enrich-fill" data-enrich-idx="${esc(i)}"${dis}>${esc(tr("› 填入主框（只填不发）", "› Fill composer (don't send)"))}</button>` +
+      `<button type="button" class="t3-comp-mbtn" data-bubble-action="enrich-copy" data-enrich-idx="${esc(i)}"${dis}>${esc(tr("复制", "Copy"))}</button>` +
       `</div></article>`).join("");
     resultHtml = legacyBanner + summaryStrip + gapsHtml + `<div class="t3-comp-enrich-variants">${cardsHtml}</div>`;
   }
@@ -365,7 +370,7 @@ export const V77_UI_CSS: string = [
   `.t3-comp-enrich-actions{display:flex;align-items:center;gap:6px}`,
   `.t3-comp-enrich-run{height:28px;padding:0 12px;border:0;border-radius:8px;background:#2563eb;color:#fff;font:600 11.5px/1 inherit;cursor:pointer;box-shadow:none}`,
   `.t3-comp-enrich-run:hover:not(:disabled){background:#1d4ed8}`,
-  `.t3-comp-enrich-run:disabled,.t3-comp-enrich-preset:disabled{opacity:.5;cursor:not-allowed}`,
+  `.t3-comp-enrich-run:disabled,.t3-comp-enrich-preset:disabled,.t3-comp-enrich-fill-btn:disabled{opacity:.5;cursor:not-allowed}`,
   `.t3-comp-enrich-legacy{padding:7px 10px;border:1px solid rgba(217,119,6,.25);border-radius:9px;background:#fffbeb;color:#b45309;font-size:11.5px;font-weight:500}`,
   `.t3-comp-enrich-gaps{display:flex;flex-direction:column;gap:5px;padding:10px 12px;border:1px solid var(--t3-comp-border);border-radius:12px;background:var(--t3-comp-bg)}`,
   `.t3-comp-enrich-sec-t{font-size:11.5px;font-weight:650;color:var(--t3-comp-ink)}`,
@@ -374,6 +379,10 @@ export const V77_UI_CSS: string = [
   `.t3-comp-enrich-card{display:flex;flex-direction:column;gap:7px;padding:10px 12px;border:1px solid var(--t3-comp-border);border-left:3px solid #2563eb;border-radius:12px;background:var(--t3-comp-bg)}`,
   `.t3-comp-enrich-card.is-green{border-left-color:#10b981}`,
   `.t3-comp-enrich-card.is-amber{border-left-color:#f59e0b}`,
+  `.t3-comp-enrich-card.is-purple{border-left-color:#a855f7}`,
+  `.t3-comp-enrich-card.is-violet{border-left-color:#7c3aed}`,
+  `.t3-comp-tag.purple{background:rgba(168,85,247,.12);color:#7e22ce}`,
+  `.t3-comp-tag.violet{background:rgba(124,58,237,.12);color:#6d28d9}`,
   `.t3-comp-enrich-card-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap}`,
   `.t3-comp-enrich-focus{font-size:11px;color:var(--t3-comp-secondary)}`,
   `.t3-comp-enrich-fold{border:1px solid rgba(15,23,42,.06);border-radius:8px;background:rgba(15,23,42,.025);overflow:hidden}`,
@@ -382,5 +391,5 @@ export const V77_UI_CSS: string = [
   `.t3-comp-enrich-card-acts{display:flex;align-items:center;gap:6px}`,
   `.t3-comp-enrich-fill-btn{height:24px;padding:0 10px;border:1px solid #2563eb;border-radius:7px;background:#2563eb;color:#fff;font:600 11px/1 inherit;cursor:pointer;box-shadow:none}`,
   `.t3-comp-enrich-fill-btn:hover{background:#1d4ed8;border-color:#1d4ed8}`,
-  `@media (prefers-color-scheme:dark){.t3-comp-topbar .t3-comp-single-tabs{background:rgba(255,255,255,.065);border-color:rgba(255,255,255,.08)}.t3-comp-topbar .t3-comp-stab.on{background:#232834;box-shadow:0 1px 2px rgba(0,0,0,.45)}.t3-comp-subbar{background:rgba(255,255,255,.02);border-top-color:rgba(255,255,255,.06)}.t3-comp-subbar .t3-comp-nav-btn.on{background:rgba(255,255,255,.09)}.t3-comp-fmt-lead{background:rgba(79,134,255,.13);border-color:rgba(96,146,255,.3)}.t3-comp-enrich-entry,.t3-comp-bubble.is-form-dual:not(.is-board-open) .t3-comp-single-tabs .t3-comp-stab.is-enrich-pill{background:rgba(79,134,255,.14);border-color:rgba(96,146,255,.32);color:#93c5fd}.t3-comp-enrich-legacy{background:rgba(245,158,11,.12);border-color:rgba(251,191,36,.28);color:#fbbf24}.t3-comp-enrich-input,.t3-comp-enrich-fold{background:rgba(255,255,255,.04)}.t3-comp-draft-card-btn.is-primary{background:#2563eb;border-color:#4f86ff;color:#fff;box-shadow:none}}`,
+  `@media (prefers-color-scheme:dark){.t3-comp-topbar .t3-comp-single-tabs{background:rgba(255,255,255,.065);border-color:rgba(255,255,255,.08)}.t3-comp-topbar .t3-comp-stab.on{background:#232834;box-shadow:0 1px 2px rgba(0,0,0,.45)}.t3-comp-subbar{background:rgba(255,255,255,.02);border-top-color:rgba(255,255,255,.06)}.t3-comp-subbar .t3-comp-nav-btn.on{background:rgba(255,255,255,.09)}.t3-comp-fmt-lead{background:rgba(79,134,255,.13);border-color:rgba(96,146,255,.3)}.t3-comp-enrich-entry,.t3-comp-bubble.is-form-dual:not(.is-board-open) .t3-comp-single-tabs .t3-comp-stab.is-enrich-pill{background:rgba(79,134,255,.14);border-color:rgba(96,146,255,.32);color:#93c5fd}.t3-comp-enrich-legacy{background:rgba(245,158,11,.12);border-color:rgba(251,191,36,.28);color:#fbbf24}.t3-comp-enrich-input,.t3-comp-enrich-fold{background:rgba(255,255,255,.04)}.t3-comp-draft-card-btn.is-primary{background:#2563eb;border-color:#4f86ff;color:#fff;box-shadow:none}.t3-comp-tag.purple{background:rgba(192,132,252,.18);color:#d8b4fe}.t3-comp-tag.violet{background:rgba(167,139,250,.2);color:#c4b5fd}}`,
 ].join("\n");
