@@ -140,7 +140,7 @@ function isSkippedObstacle(el: Element): boolean {
   }
   return false;
 }
-function findRightObstacleLeft(doc: Document, view: Window | null, mascotRight: number, vw: number): number {
+function findRightObstacleLeft(doc: Document, view: Window | null, mascotRight: number, vw: number, bandTop?: number, bandBottom?: number): number {
   let minLeft = vw, nodes: Element[] = [];
   if (typeof doc.querySelectorAll !== "function") return minLeft;
   try { nodes = Array.from(doc.querySelectorAll('aside, [role="complementary"], [role="region"]')); } catch { return minLeft; }
@@ -148,6 +148,7 @@ function findRightObstacleLeft(doc: Document, view: Window | null, mascotRight: 
     if (isSkippedObstacle(el)) continue;
     const r = rectOf(el);
     if (!r || r.width < 100 || r.height < 160 || r.left < mascotRight - 8 || r.left >= vw - 16 || r.right > vw + 8) continue;
+    if (bandTop !== undefined && bandBottom !== undefined && Number.isFinite(bandTop) && Number.isFinite(bandBottom) && Number.isFinite(r.top) && Number.isFinite(r.bottom) && (r.bottom <= bandTop || r.top >= bandBottom)) continue;
     if (typeof view?.getComputedStyle === "function") {
       try {
         const cs = view.getComputedStyle(el);
@@ -403,10 +404,16 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     const vw = view?.innerWidth || 0, vh = view?.innerHeight || 0;
     if (vw > 0) {
       const mascotRight = Math.max(rect.right, hostLeft + (skin === "muse-3d" ? 40 : 64));
-      const obstacleLeft = findRightObstacleLeft(doc, view, mascotRight, vw);
-      const clearRightEdge = obstacleLeft < vw ? Math.floor(obstacleLeft - 12) : Math.floor(vw - 12);
-      rightAvail = Math.max(0, Math.floor(clearRightEdge - mascotRight - 12));
-      host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(120, Math.min(276, Math.floor(clearRightEdge - mascotRight) - 44))}px`); host.style.setProperty?.("--t3-comp-above-fan-w", `${Math.max(160, Math.min(300, Math.floor(mascotRight - 16)))}px`);
+      const edgeOf = (top?: number, bottom?: number): number => { const l = findRightObstacleLeft(doc, view, mascotRight, vw, top, bottom); return Math.floor((l < vw ? l : vw) - 12); };
+      const clearRightEdge = edgeOf(), fanBottom = hostTop + (skin === "muse-3d" ? 31 : 60), fanClearRightEdge = edgeOf(Math.max(0, fanBottom - 132), fanBottom);
+      const lowTop = Math.max(hostTop + (skin === "muse-3d" ? 24 : 44), rect.top - 4), lowBottom = lowTop + 116;
+      rightAvail = Math.max(0, Math.floor(fanClearRightEdge - mascotRight - 12));
+      const lowClear = rightAvail < 164 && vh > 0 && lowBottom <= vh - 8 ? edgeOf(lowTop, lowBottom) : -1;
+      const useLow = lowClear >= 0 && Math.max(0, Math.floor(lowClear - mascotRight - 12)) >= 164;
+      if (useLow) { host.dataset["fanRightLow"] = "1"; host.style.setProperty?.("--t3-comp-fan-low-top", `${Math.max(20, Math.round(lowTop - hostTop))}px`); }
+      else { delete host.dataset["fanRightLow"]; host.style.removeProperty?.("--t3-comp-fan-low-top"); }
+      host.style.setProperty?.("--t3-comp-fan-max-w", `${Math.max(120, Math.min(276, Math.floor((useLow ? lowClear : fanClearRightEdge) - mascotRight) - (useLow ? 24 : 44)))}px`);
+      host.style.setProperty?.("--t3-comp-above-fan-w", `${Math.max(160, Math.min(300, Math.floor(mascotRight - 16)))}px`);
       const panelRightAvail = Math.max(0, Math.floor(vw - mascotRight - 24));
       if (panelRightAvail >= 400) {
         const rightW = Math.min(920, panelRightAvail), suggestW = Math.min(580, rightW), desiredLeft = Math.round(mascotRight + 12), maxLeft = clearRightEdge - suggestW >= desiredLeft ? clearRightEdge - suggestW : vw - suggestW - 12;
@@ -418,16 +425,11 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
         host.style.setProperty?.("--t3-comp-above-max-h", `${Math.max(280, Math.round(hostTop - 68))}px`);
       }
       syncBubblePlacementClasses(bubbleHost.querySelector?.(".t3-comp-bubble"), host);
-    } else { rightAvail = 0; }
+    } else { rightAvail = 0; delete host.dataset["fanRightLow"]; host.style.removeProperty?.("--t3-comp-fan-low-top"); }
     hybrid?.syncVisibility(); opts.onLayoutChange?.();
     if (skin === "muse-3d" && hybrid) {
       let editorEl: Element | null = null;
-      try {
-        editorEl = shell.querySelector?.('[data-testid="composer-editor"]')
-          ?? shell.querySelector?.("textarea")
-          ?? shell.querySelector?.("input")
-          ?? null;
-      } catch { editorEl = null; }
+      try { editorEl = shell.querySelector?.('[data-testid="composer-editor"]') ?? shell.querySelector?.("textarea") ?? shell.querySelector?.("input") ?? null; } catch { editorEl = null; }
       hybrid.attachInputTarget(editorEl);
     }
   };

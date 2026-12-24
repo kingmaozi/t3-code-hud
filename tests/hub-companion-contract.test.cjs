@@ -15745,3 +15745,102 @@ test("V77-05: narrow desktop above-mascot fan fallback (all 3 styles + click fil
   eq(rkFan.querySelectorAll(".t3-comp-fan-item").length, 3, "does not downgrade 3->2 from mirror");
   includes(rkFan.innerHTML, "保留一", "保留二", "保留三");
 });
+
+test("V77-06: vertical-band obstacle detection keeps fan right/right-low around partial 工作状态 aside and falls back above on true occlusion", async t => {
+  let seq = 31;
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: seq, state: "idle", changed: 1, blocked: 0 },
+        tabSuggestion: {
+          sequence: seq, text: "默认 Tab 提示",
+          directions: [
+            { tag: "推进", tone: "green", label: "继续实现", prompt: "继续实现垂直避让" },
+            { tag: "优化", tone: "amber", label: "靠右贴底", prompt: "贴近输入框右侧展开" },
+            { tag: "探讨", tone: "blue", label: "验证边界", prompt: "验证低位视口退回" },
+          ],
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 1512; h.window.innerHeight = 982; h.document.defaultView = h.window;
+  const aside = h.document.createElement("aside");
+  aside.setAttribute("data-thread-details-panel", "inline");
+  aside.setAttribute("aria-label", "工作状态");
+  // 1) MacBook Pro short top-right 工作状态 card (bottom 520 < fanTop 677) leaves full right room.
+  aside._rect = { width: 272, height: 464, top: 56, right: 1500, bottom: 520, left: 1228, x: 1228, y: 56 };
+  h.document.body.appendChild(aside);
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 130, top: 810, right: 1116, bottom: 940, left: 380, x: 380, y: 810 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const fanHost = host.querySelector(".t3-comp-fan-host");
+  eq(fanHost.hidden, false, "short top-right card keeps fan visible");
+  eq(fanHost.getAttribute("data-fan-placement"), "right", "short top-right card keeps standard right placement");
+  eq(host.style.getPropertyValue("--t3-comp-fan-max-w"), "276px", "standard right gets full 276px cap");
+  eq(host.dataset.fanRightLow, undefined, "fanRightLow unset in standard right placement");
+  eq(fanHost.querySelectorAll(".t3-comp-fan-item").length, 3, "renders all 3 directions");
+
+  // 2) Taller 工作状态 card (bottom 795 overlaps [fanTop 677, fanBottom 809] but <= lowTop 806) -> right-low.
+  aside._rect = { width: 272, height: 739, top: 56, right: 1500, bottom: 795, left: 1228, x: 1228, y: 56 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(fanHost.hidden, false, "partial card above composer keeps fan visible in right-low");
+  eq(fanHost.getAttribute("data-fan-placement"), "right-low", "switches to right-low when low band is clear");
+  eq(host.dataset.fanRightLow, "1", "sets host.dataset.fanRightLow = 1");
+  eq(host.style.getPropertyValue("--t3-comp-fan-low-top"), "28px", "sets --t3-comp-fan-low-top = 28px (806 - 778)");
+  eq(host.style.getPropertyValue("--t3-comp-fan-max-w"), "276px", "right-low keeps 276px max-w");
+  fanHost.dispatch("click", { target: fanHost.querySelectorAll(".t3-comp-fan-item")[1] }); await sleep(20);
+  eq(m.calls.dispatch.length, 1, "right-low click fills composer once without send");
+  eq(m.calls.dispatch[0].text, "贴近输入框右侧展开");
+  eq(bubble(h).querySelector(".t3-comp-bubble"), null, "right-low fill does not open bubble");
+  eq(fanHost.hidden, true, "hides after fill");
+
+  // Re-show fan on new sequence for occlusion and low-viewport checks.
+  seq = 32;
+  h.fireWindow("t3-hub-sse-event", { event: "resync" });
+  await sleep(650); await flushRpc();
+  eq(fanHost.hidden, false, "fan restores on new sequence");
+  eq(fanHost.getAttribute("data-fan-placement"), "right-low");
+
+  // 3) Full-height card reaching bottom 950 occludes low band -> clears right-low and falls back above.
+  aside._rect = { width: 272, height: 894, top: 56, right: 1500, bottom: 950, left: 1228, x: 1228, y: 56 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(host.dataset.fanRightLow, undefined, "true occlusion clears fanRightLow");
+  eq(host.style.getPropertyValue("--t3-comp-fan-low-top"), "", "true occlusion clears --t3-comp-fan-low-top");
+  eq(fanHost.getAttribute("data-fan-placement"), "above", "true occlusion falls back above");
+  eq(fanHost.hidden, false, "above fallback stays visible when room above exists");
+
+  // 4) Low viewport height (vh=880 -> lowBottom 922 > 872) refuses right-low and falls back above.
+  aside._rect = { width: 272, height: 739, top: 56, right: 1500, bottom: 795, left: 1228, x: 1228, y: 56 };
+  h.window.innerHeight = 880;
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(host.dataset.fanRightLow, undefined, "insufficient bottom viewport clears fanRightLow");
+  eq(host.style.getPropertyValue("--t3-comp-fan-low-top"), "", "insufficient bottom viewport clears --t3-comp-fan-low-top");
+  eq(fanHost.getAttribute("data-fan-placement"), "above", "insufficient bottom viewport falls back above");
+
+  // 5) CSS contract: right-low container (incl. muse-3d), hidden rays, compact stack, all 3 styles after base rules, right hover slide.
+  const css = cssOf(h);
+  const stepBaseIdx = css.indexOf('.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="1"]');
+  const ghostBaseIdx = css.indexOf('.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item{');
+  const lowStepIdx = css.indexOf('.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"]');
+  const lowGhostIdx = css.indexOf('.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"]');
+  includes(css,
+    '.t3-comp-fan-host[data-fan-placement="right-low"]{left:calc(100% + 12px);right:auto;top:var(--t3-comp-fan-low-top,48px);bottom:auto;align-items:flex-start}',
+    '.t3-comp-skin-muse-3d .t3-comp-fan-host[data-fan-placement="right-low"]{left:calc(100% + 22px);top:var(--t3-comp-fan-low-top,28px);bottom:auto}',
+    '.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-rays{display:none}',
+    '.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-stack{align-items:flex-start;gap:6px;padding-top:14px}',
+    '.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-dismiss{left:0;right:auto}',
+    'padding:5px 10px;transform-origin:left center;--step-x:0px;transform:translateX(0px) rotate(0deg)',
+    'transform:translateX(6px) rotate(0deg)',
+    '.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-item',
+    '.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-item',
+  );
+  ok(lowStepIdx > stepBaseIdx && stepBaseIdx >= 0, "right-low step override follows base step rule");
+  ok(lowGhostIdx > ghostBaseIdx && ghostBaseIdx >= 0, "right-low ghost override follows base ghost rule");
+});
