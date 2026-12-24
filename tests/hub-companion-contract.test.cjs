@@ -8669,9 +8669,10 @@ test("Wave5B-4: bot skills settings master/single toggles persist and disable / 
   await sleep(60);
   let html = pane(h, true).innerHTML;
   includes(html, "监工驯服技能（Bot Skills）", 'name="companionBotSkillsEnabled"', "需求与边界 5 维对齐", "防跑偏防偷懒监工", "架构与先删后加", "证据审查与搜索", "真实验收防假完成", "大白话结构化翻译");
-  for (const id of ["align", "watch", "arch", "audit", "verify", "plain"]) {
+  for (const id of ["align", "watch", "arch", "audit", "verify", "plain", "shift-left", "blast", "reframe", "chaos", "wish", "deslop"]) {
     includes(html, "/" + id, `name="companionBotSkill-${id}"`);
   }
+  includes(html, "土豆姐·监工", "土豆姐·创意", "土豆姐·优化", "许愿式编程 5 维打磨", "左移焊死防复发", "混沌速写多原型赛马");
   ok(/name="companionBotSkillsEnabled"[^>]* checked/.test(html), "master toggle defaults on");
   ok(/name="companionBotSkill-align"[^>]* checked/.test(html), "skills default on");
   const defaults = h.hooks.narrowSettings({});
@@ -8697,6 +8698,18 @@ test("Wave5B-4: bot skills settings master/single toggles persist and disable / 
   eq(bubble(h).querySelector('[data-armory-command="/watch"]'), null, "/watch hidden from consolidated 3-weapon menu");
   submitBubble(h, setBubbleInput(h, "/watch 核查")); await flushRpc();
   eq(rpcCalls(h, "analyze").length, 0, "typed disabled /watch cannot bypass settings");
+
+  // Distilled @poteto skills: typing prefix surfaces autocomplete and sends exact bot:* intent; disabling blocks it.
+  setBubbleInput(h, "/wi"); await sleep(40);
+  ok(bubble(h).querySelector('[data-armory-command="/wish"]'), "/wi autocompletes /wish");
+  submitBubble(h, setBubbleInput(h, "/wish 用 5 维打磨审视当前架构")); await flushRpc();
+  eq(rpcCalls(h, "analyze").at(-1).intent, "bot:wish", "/wish dispatches bot:wish intent");
+  submitBubble(h, setBubbleInput(h, "/shift-left 把反复犯错焊成 lint")); await flushRpc();
+  eq(rpcCalls(h, "analyze").at(-1).intent, "bot:shift-left", "/shift-left dispatches bot:shift-left intent");
+  change(h, "BotSkill-wish", "", false); await flushRpc();
+  const beforeDisabledWish = rpcCalls(h, "analyze").length;
+  submitBubble(h, setBubbleInput(h, "/wish 再次尝试")); await flushRpc();
+  eq(rpcCalls(h, "analyze").length, beforeDisabledWish, "disabled /wish cannot bypass settings");
   h.instance.dispose();
 });
 

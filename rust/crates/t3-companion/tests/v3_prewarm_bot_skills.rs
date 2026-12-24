@@ -159,7 +159,7 @@ fn skills_status_and_prompt() -> Result<()> {
         f.s.dispatch("companion:status", &json!({}))["botSkills"]
             .as_array()
             .map(Vec::len),
-        Some(6)
+        Some(12)
     );
     let old: Settings = serde_json::from_str("{}")?;
     assert!(old.bot_skills.enabled);
@@ -186,6 +186,21 @@ fn skills_status_and_prompt() -> Result<()> {
             .len()
                 <= 2
         );
+    }
+    // Verify all 6 distilled @poteto monitoring skills (supervise / creative / optimize)
+    // wire cleanly into prompt assembly and obey disable toggles.
+    for (intent, needle) in [
+        ("bot:shift-left", "左移防复发"),
+        ("bot:blast", "爆炸半径 5 级实证"),
+        ("bot:reframe", "升维破框与磨深"),
+        ("bot:chaos", "混沌速写多原型赛马"),
+        ("bot:wish", "许愿式编程 5 维打磨"),
+        ("bot:deslop", "去屎山注释与规则瘦身"),
+    ] {
+        let selected =
+            select_bot_skills(Purpose::Manual, AnalyzeMode::Ask, Some(intent), false, &cfg);
+        assert_eq!(selected.len(), 2, "{intent}");
+        assert!(selected[0].contains(needle), "{intent}: {}", selected[0]);
     }
     let mut p = f.p.clone();
     p["mode"] = json!("ask");

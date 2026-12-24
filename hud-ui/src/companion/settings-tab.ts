@@ -16,7 +16,7 @@ import type {
   CompanionSymptomKind,
 } from "./types";
 import { BACKEND_OPTIONS, clampAdvisorInt, narrowSupervisionPreferences, REDACTION_KINDS, SYMPTOM_KINDS } from "./types";
-import { BOT_SKILL_COMMANDS, isBotSkillDisabled, type BotSkillId } from "./armory-menu";
+import { BOT_SKILL_COMMANDS, BOT_SKILL_MODE_GROUPS, isBotSkillDisabled, type BotSkillId } from "./armory-menu";
 import { readSavedFanStyle } from "./ghost-candidate";
 export { clampAdvisorInt };
 
@@ -175,9 +175,12 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
     return `<label class="t3-comp-check"><input type="checkbox" name="companionSymptom-${esc(k)}"${scopeAttr}${checked(prefs.enabledSymptoms[k])}${dis}><span>${esc(tr(zh, en))}</span></label>`;
   }).join("");
   const botSkills = s.botSkills;
-  const botSkillChips = BOT_SKILL_COMMANDS.map((c) => {
-    const on = !isBotSkillDisabled(botSkills, c.id);
-    return `<label class="t3-comp-botskill-chip${on ? " is-on" : ""}"><input type="checkbox" name="companionBotSkill-${esc(c.id)}"${checked(on)}${botSkills.enabled ? "" : " disabled"}><span>${esc(`${c.command} ${tr(c.zh, c.en)}`)}</span></label>`;
+  const botSkillGroupsHtml = BOT_SKILL_MODE_GROUPS.map((g) => {
+    const chips = BOT_SKILL_COMMANDS.filter((c) => c.mode === g.mode).map((c) => {
+      const on = !isBotSkillDisabled(botSkills, c.id);
+      return `<label class="t3-comp-botskill-chip${on ? " is-on" : ""}"><input type="checkbox" name="companionBotSkill-${esc(c.id)}"${checked(on)}${botSkills.enabled ? "" : " disabled"}><span>${esc(`${c.command} ${tr(c.zh, c.en)}`)}</span></label>`;
+    }).join("");
+    return `<div class="t3-comp-botskill-group" data-botskill-mode="${esc(g.mode)}"><div class="t3-comp-botskill-group-title">${esc(tr(g.zh, g.en))}</div><div class="t3-comp-botskill-chips">${chips}</div></div>`;
   }).join("");
 
   return `<div class="t3-comp-panel">` +
@@ -201,8 +204,8 @@ export function renderCompanionSettings(vm: CompanionSettingsViewState, h: Setti
     `</section>` +
     `<section class="t3-comp-card" data-bot-skills="true"><h4>${esc(tr("监工驯服技能（Bot Skills）", "Supervisor bot skills"))}</h4>` +
     `<label class="t3-comp-check"><input type="checkbox" name="companionBotSkillsEnabled"${checked(botSkills.enabled)}><span>${esc(tr("开启内置驯服技能总开关", "Enable built-in taming skills"))}</span></label>` +
-    `<div class="t3-comp-botskill-chips">${botSkillChips}</div>` +
-    `<p class="t3-comp-meta">${esc(tr("6 大内置监工技能也可在气泡 / 菜单直接调用；关闭的技能在菜单里灰显不可点。", "The 6 built-in supervisor skills are also available from the / menu; disabled skills are greyed out there."))}</p>` +
+    botSkillGroupsHtml +
+    `<p class="t3-comp-meta">${esc(tr("12 大内置监工技能（含土豆姐 @poteto 监工/创意/优化 6 技）可在气泡输入 /命令 直接调用；关闭的技能不可触发。", "All 12 built-in supervisor skills (including 6 @poteto supervise/creative/optimize skills) can be invoked via /commands in the bubble; disabled skills are blocked."))}</p>` +
     `</section>` +
     `<section class="t3-comp-card" data-ceo-block="3"><h4>${esc(tr("Tab 预测与托管上限", "Tab suggestions & autopilot cap"))}</h4>` +
     `<label class="t3-comp-field"><span>${esc(tr("Tab 预测长度", "Tab suggestion length"))}</span><select class="t3-comp-select" name="companionTabLength"${scopeAttr}${dis}>${opts(tabLengthPairs, prefs.tabLength)}</select></label>` +

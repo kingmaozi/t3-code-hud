@@ -28,17 +28,34 @@ export const ARMORY_COMMANDS: readonly ArmoryCommand[] = [
   { command: "/immune", intent: "armory:immune", zh: "#8 同类 Bug 永久免疫", en: "#8 Permanent immunity" },
 ];
 
+export type BotSkillMode = "core" | "supervise" | "creative" | "optimize";
+
 interface BotSkillCommand extends ArmoryCommand {
   readonly id: string;
+  readonly mode: BotSkillMode;
 }
 
+export const BOT_SKILL_MODE_GROUPS: ReadonlyArray<{ readonly mode: BotSkillMode; readonly zh: string; readonly en: string }> = [
+  { mode: "core", zh: "基础核心", en: "Core" },
+  { mode: "supervise", zh: "🛡️ 土豆姐·监工", en: "🛡️ @poteto · Supervise" },
+  { mode: "creative", zh: "💡 土豆姐·创意", en: "💡 @poteto · Creative" },
+  { mode: "optimize", zh: "⚡ 土豆姐·优化", en: "⚡ @poteto · Optimize" },
+];
+
 export const BOT_SKILL_COMMANDS = [
-  { id: "align", command: "/align", intent: "bot:align", zh: "需求与边界 5 维对齐", en: "Align scope & boundaries" },
-  { id: "watch", command: "/watch", intent: "bot:watch", zh: "防跑偏防偷懒监工", en: "Watch for drift & laziness" },
-  { id: "arch", command: "/arch", intent: "bot:arch", zh: "架构与先删后加", en: "Architecture: cut before add" },
-  { id: "audit", command: "/audit", intent: "bot:audit", zh: "证据审查与搜索", en: "Evidence audit & search" },
-  { id: "verify", command: "/verify", intent: "bot:verify", zh: "真实验收防假完成", en: "Real verification" },
-  { id: "plain", command: "/plain", intent: "bot:plain", zh: "大白话结构化翻译", en: "Plain-language structure" },
+  { id: "align", command: "/align", intent: "bot:align", mode: "core", zh: "需求与边界 5 维对齐", en: "Align scope & boundaries" },
+  { id: "watch", command: "/watch", intent: "bot:watch", mode: "core", zh: "防跑偏防偷懒监工", en: "Watch for drift & laziness" },
+  { id: "arch", command: "/arch", intent: "bot:arch", mode: "core", zh: "架构与先删后加", en: "Architecture: cut before add" },
+  { id: "audit", command: "/audit", intent: "bot:audit", mode: "core", zh: "证据审查与搜索", en: "Evidence audit & search" },
+  { id: "verify", command: "/verify", intent: "bot:verify", mode: "core", zh: "真实验收防假完成", en: "Real verification" },
+  { id: "plain", command: "/plain", intent: "bot:plain", mode: "core", zh: "大白话结构化翻译", en: "Plain-language structure" },
+  // Distilled from @poteto (Lauren Tan) X posts & pstack
+  { id: "shift-left", command: "/shift-left", intent: "bot:shift-left", mode: "supervise", zh: "左移焊死防复发", en: "Shift-left guardrails" },
+  { id: "blast", command: "/blast", intent: "bot:blast", mode: "supervise", zh: "爆炸半径 5 级实证", en: "Blast-radius proof" },
+  { id: "reframe", command: "/reframe", intent: "bot:reframe", mode: "creative", zh: "升维破框与磨深需求", en: "Reframe & sharpen" },
+  { id: "chaos", command: "/chaos", intent: "bot:chaos", mode: "creative", zh: "混沌速写多原型赛马", en: "Chaos speedpaint & arena" },
+  { id: "wish", command: "/wish", intent: "bot:wish", mode: "optimize", zh: "许愿式编程 5 维打磨", en: "Wish-driven 5-lens polish" },
+  { id: "deslop", command: "/deslop", intent: "bot:deslop", mode: "optimize", zh: "去屎山注释与规则瘦身", en: "Deslop comments & rules" },
 ] as const satisfies readonly BotSkillCommand[];
 
 export type BotSkillId = typeof BOT_SKILL_COMMANDS[number]["id"];
@@ -91,6 +108,12 @@ const BOT_SKILL_PROMPTS: Readonly<Record<string, readonly [string, string]>> = {
   "bot:audit": ["请审查当前结论的证据来源和搜索依据，标出没有证据支撑的部分。", "Audit the evidence and search basis behind the current conclusions; flag unsupported parts."],
   "bot:verify": ["请做一次真实验收，确认不是假完成，给出可复现的验收步骤和结果。", "Run real verification instead of trusting claims; give reproducible steps and results."],
   "bot:plain": ["请把当前结论翻译成大白话，并按结论、分点、风险与建议结构化输出。", "Translate the current conclusion into plain language structured by conclusion, bullets, risks and advice."],
+  "bot:shift-left": ["请按土豆姐 Shift Left 原则排查反复出现的同类错，把规则左移焊死到架构、强类型、Lint 或必红单测里，并清理多余文档禁令。", "Apply @poteto's Shift-Left principle to recurring mistakes: encode guardrails into architecture, types, lints, or failing tests first, and trim redundant text rules."],
+  "bot:blast": ["请按爆炸半径 5 级实证审查本次改动：找出安全核心前提与 grep 看不见的隐性雷区，至少实跑证伪到第 4 级。", "Run a 5-level blast-radius proof on this change: find the core safety premise and hidden failure paths beyond grep, proving at least level 4 by running code."],
+  "bot:reframe": ["请先用大白话复述我的真实目标，再用专家概念与跨领域类比升维破框，按四问把任务磨深并改写可执行提示词。", "Restate my real goal plainly, reframe it with expert terms and cross-domain analogies, sharpen it via the four pro questions, and rewrite an actionable prompt."],
+  "bot:chaos": ["请不要只给第一版方案：按混沌速写多原型赛马思路，平行给出 3 条差异化架构/体验方案并横向对比，把落选方案亮点嫁接到胜出主干。", "Skip the first-draft instinct: propose 3 distinct prototype directions, compare them on one rubric, and graft the strongest parts of losers onto the winning base."],
+  "bot:wish": ["请启动许愿式编程 5 维打磨（100 倍性能 / 删一半代码保全部功能 / 找齐极端边界与逻辑漏洞 / 无限 Token 重审技术方案 / 顶级工程师标准打磨），附实测基准、先删清单与老板拍板项。", "Run Wish-Driven 5-lens polish (100x perf, cut 50% code keeping all features, edge-case & logic hunt, infinite-token architecture rethink, top-engineer polish) with benchmarks and deletion list."],
+  "bot:deslop": ["请按 Comment Sicko 与规则瘦身审计当前代码和文档：清掉废话注释与借口补丁，把能代码化的 AGENTS.md/规则文档下沉成类型、Lint 或测试。", "Audit comments and agent-facing text with Comment Sicko & Unslop: remove tautology/excuse comments, convert enforceable rules into types/lints/tests, and cut AI filler."],
 };
 
 export function parseArmoryCommand(text: string): { readonly command: string; readonly intent: string; readonly rest: string } | null {
@@ -142,15 +165,28 @@ export function renderArmoryMenu(
 ): string {
   if (!input.open) return "";
   const q = input.query.toLowerCase();
-  const matches = (c: ArmoryCommand): boolean => !q || q === "/" || c.command.toLowerCase().startsWith(q);
+  const bareSlash = !q || q === "/";
+  const matches = (c: ArmoryCommand): boolean => bareSlash || c.command.toLowerCase().startsWith(q);
   const core = CORE_WEAPON_COMMANDS.filter(matches);
-  if (!core.length) return "";
+  const typedBotSkills = bareSlash
+    ? []
+    : BOT_SKILL_COMMANDS.filter((c) => matches(c) && !isBotSkillDisabled(input.botSkills, c.id));
+  if (!core.length && !typedBotSkills.length) return "";
   const { tr, esc } = input;
   const item = (c: ArmoryCommand): string =>
     `<button type="button" class="t3-comp-armory-item" data-bubble-action="armory-pick" data-armory-command="${esc(c.command)}" data-armory-intent="${esc(c.intent)}">${esc(c.command)} ${esc(tr(c.zh, c.en))}</button>`;
-  return `<div class="t3-comp-armory-menu" data-armory-menu="true" role="menu">` +
-    `<div class="t3-comp-armory-group" data-armory-group="weapons"><div class="t3-comp-armory-group-title">${esc(tr("核心重武器", "Core weapons"))}</div>${core.map(item).join("")}</div>` +
-    `</div>`;
+  const groups: string[] = [];
+  if (core.length) {
+    groups.push(
+      `<div class="t3-comp-armory-group" data-armory-group="weapons"><div class="t3-comp-armory-group-title">${esc(tr("核心重武器", "Core weapons"))}</div>${core.map(item).join("")}</div>`,
+    );
+  }
+  if (typedBotSkills.length) {
+    groups.push(
+      `<div class="t3-comp-armory-group" data-armory-group="poteto-skills"><div class="t3-comp-armory-group-title">${esc(tr("监工技能（含土豆姐三模式）", "Supervisor & @poteto skills"))}</div>${typedBotSkills.map(item).join("")}</div>`,
+    );
+  }
+  return `<div class="t3-comp-armory-menu" data-armory-menu="true" role="menu">${groups.join("")}</div>`;
 }
 
 export function renderArmoryNudge(
