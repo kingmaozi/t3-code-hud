@@ -128,8 +128,9 @@ export function sanitizeProviderCatalog(rawArr: unknown): RendererSingleProvider
       };
       if (typeof w.resetsAt === "string" && w.resetsAt.trim()) {
         win.resetsAt = w.resetsAt.trim();
-      } else if (typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt)) {
-        const resetDate = new Date(w.resetsAt);
+      } else if (typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt) && w.resetsAt > 0) {
+        const resetMs = w.resetsAt < 1e12 ? w.resetsAt * 1000 : w.resetsAt;
+        const resetDate = new Date(resetMs);
         if (Number.isFinite(resetDate.getTime())) win.resetsAt = resetDate.toISOString();
       }
       if (typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0) {

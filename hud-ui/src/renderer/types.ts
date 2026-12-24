@@ -376,7 +376,10 @@ export interface QuotaWindowItem {
   windowDurationMins?: number | null;
   label: string;
   remainingPct: number;
-  tone: "ok" | "mid" | "err";
+  tone: "plenty" | "ok" | "mid" | "err";
+  resetsAtMs: number | null;
+  remainingTimePct: number | null;
+  paceRatio: number | null;
   reset: string;
   burnShort: string | null;
   justReset: boolean;

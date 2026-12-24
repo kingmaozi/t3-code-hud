@@ -2488,13 +2488,16 @@
     .t3-qcard-lbl { color: var(--hud-fg); font-weight: 500; }
     .t3-qcard-pct { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 12.5px; }
     .t3-qcard-pct.ok { color: #10a37f; }
+    .t3-qcard-pct.plenty { color: rgb(37, 99, 235); }
     .t3-qcard-pct.mid { color: #d97706; }
     .t3-qcard-pct.err { color: #dc2626; }
-    .t3-qcard-track { height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--hud-fg) 10%, transparent); overflow: hidden; }
+    .t3-qcard-track { position: relative; height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--hud-fg) 10%, transparent); overflow: visible; }
     .t3-qcard-fill { height: 100%; border-radius: 999px; transition: width .22s ease; }
     .t3-qcard-fill.ok { background: #10a37f; }
+    .t3-qcard-fill.plenty { background: rgb(37, 99, 235); }
     .t3-qcard-fill.mid { background: #d97706; }
     .t3-qcard-fill.err { background: #dc2626; }
+    .t3-qcard-pace-tick { position: absolute; top: -2px; width: 2px; height: 9px; margin-left: -1px; border-radius: 1px; background: var(--hud-fg, #111827); opacity: .65; pointer-events: none; z-index: 2; }
     .t3-qcard-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 11px; color: var(--hud-muted); font-variant-numeric: tabular-nums; }
     .t3-qcard-manual-empty { display: flex; flex-direction: column; gap: 10px; }
     .t3-qcard-manual-hint { font-size: 11.5px; line-height: 1.45; color: var(--hud-muted); }
@@ -2828,6 +2831,7 @@
       background: var(--hud-emerald-fill);
       transition: width 0.25s ease, background 0.2s ease;
     }
+    .t3-quota-fill.plenty, #t3-hud-quota-bar.plenty { background: rgb(37, 99, 235); }
     .t3-quota-fill.mid, #t3-hud-quota-bar.mid { background: var(--hud-amber-fill); }
     .t3-quota-fill.warn, #t3-hud-quota-bar.warn { background: var(--hud-orange-fill); }
     .t3-quota-fill.err, #t3-hud-quota-bar.err { background: var(--hud-red-fill); }
@@ -2838,6 +2842,7 @@
       min-width: 32px;
     }
     .t3-quota-val, #t3-hud-quota { color: var(--hud-emerald); }
+    .t3-quota-val.plenty, #t3-hud-quota.plenty { color: rgb(37, 99, 235); }
     .t3-quota-val.mid, #t3-hud-quota.mid { color: var(--hud-amber); }
     .t3-quota-val.warn, #t3-hud-quota.warn { color: var(--hud-orange); }
     .t3-quota-val.err, #t3-hud-quota.err { color: var(--hud-red); }
@@ -3890,6 +3895,7 @@
     #t3-hud-topbar{height:27px;padding:0 7px;border-radius:8px;background:var(--hud-bg-solid);backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:0 1px 3px #00000005;font-size:10px}
     #t3-hud-git-btn{font-size:10px}.t3-hud-sub-badge{background:var(--hud-surface);color:var(--hud-muted)}#t3-hud-git-btn.active{background:var(--hud-fg);color:var(--hud-bg-solid)}#t3-hud-git-btn.active .t3-git-symbol{color:inherit}
     #t3-hud-root .t3-quota-fill,#t3-hud-root #t3-hud-quota-bar{background:#10a37f}#t3-hud-root .t3-quota-val,#t3-hud-root #t3-hud-quota{color:#10a37f}
+    #t3-hud-root .t3-quota-fill.plenty,#t3-hud-root #t3-hud-quota-bar.plenty{background:#2563eb}#t3-hud-root .t3-quota-val.plenty,#t3-hud-root #t3-hud-quota.plenty{color:#2563eb}
     #t3-hud-root .t3-quota-fill.mid,#t3-hud-root .t3-quota-fill.warn,#t3-hud-root #t3-hud-quota-bar.mid,#t3-hud-root #t3-hud-quota-bar.warn{background:#d97706}#t3-hud-root .t3-quota-val.mid,#t3-hud-root .t3-quota-val.warn,#t3-hud-root #t3-hud-quota.mid,#t3-hud-root #t3-hud-quota.warn{color:#d97706}
     #t3-hud-root .t3-quota-fill.err,#t3-hud-root #t3-hud-quota-bar.err{background:#dc2626}#t3-hud-root .t3-quota-val.err,#t3-hud-root #t3-hud-quota.err{color:#dc2626}
     #t3-hud-root :is(.t3-diff-add,.t3-diff-del,.t3-patch-hunk){color:var(--hud-fg)}#t3-hud-root .t3-diff-add{font-weight:600}#t3-hud-root .t3-diff-del{opacity:.65}
@@ -6800,8 +6806,9 @@
         };
         if (typeof w.resetsAt === "string" && w.resetsAt.trim()) {
           win.resetsAt = w.resetsAt.trim();
-        } else if (typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt)) {
-          const resetDate = new Date(w.resetsAt);
+        } else if (typeof w.resetsAt === "number" && Number.isFinite(w.resetsAt) && w.resetsAt > 0) {
+          const resetMs = w.resetsAt < 1e12 ? w.resetsAt * 1e3 : w.resetsAt;
+          const resetDate = new Date(resetMs);
           if (Number.isFinite(resetDate.getTime())) win.resetsAt = resetDate.toISOString();
         }
         if (typeof w.windowDurationMins === "number" && Number.isFinite(w.windowDurationMins) && w.windowDurationMins > 0) {
@@ -7100,6 +7107,26 @@
       return w.windowDurationMins >= 28 * 1440;
     }
     return /monthly|month|月/i.test(`${w.id || ""} ${w.label || ""}`);
+  }
+  function parseQuotaResetMs(raw) {
+    if (typeof raw === "number") {
+      if (!Number.isFinite(raw) || raw <= 0) return null;
+      return raw < 1e12 ? raw * 1e3 : raw;
+    }
+    if (typeof raw === "string" && raw.trim()) {
+      const parsed = Date.parse(raw.trim());
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    return null;
+  }
+  function quotaWindowDurationMins(w) {
+    const reported = w.windowDurationMins;
+    if (typeof reported === "number" && Number.isFinite(reported) && reported > 0) return reported;
+    if (isMonthlyWindow(w)) return 43200;
+    const kind = String(w.kind || "").toLowerCase();
+    if (kind === "weekly" || /weekly|周/i.test(`${w.id || ""} ${w.label || ""}`)) return 10080;
+    if (kind === "daily") return 1440;
+    return 300;
   }
   function resolveQuotaRingIdsForProvider(rawProvider, rawModel, providerQuotas) {
     const quotas = Array.isArray(providerQuotas) ? providerQuotas : [];
@@ -7585,7 +7612,26 @@
     const toWinItem = (w, prefix = "", burnScope = "") => {
       if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100) return null;
       const rem = Math.round(100 - w.usedPercent);
-      const tone = rem >= 50 ? "ok" : rem >= 20 ? "mid" : "err";
+      const resetsAtMs = parseQuotaResetMs(w.resetsAt);
+      const durationMins = quotaWindowDurationMins(w);
+      let remainingTimePct = null;
+      let paceRatio = null;
+      let tone = rem >= 50 ? "ok" : rem >= 20 ? "mid" : "err";
+      const nowMs = Date.now();
+      const hasFreshResetTime = resetsAtMs != null && resetsAtMs > nowMs - 6e4;
+      if (resetsAtMs != null && hasFreshResetTime && Number.isFinite(durationMins) && durationMins > 0) {
+        const rawTimePct = Math.max(0, Math.min(100, (resetsAtMs - nowMs) / (durationMins * 6e4) * 100));
+        remainingTimePct = Math.round(rawTimePct);
+        paceRatio = rawTimePct > 0 ? Math.round(rem / rawTimePct * 100) / 100 : 0;
+        if (rem <= 0) {
+          tone = "err";
+        } else if (rawTimePct <= 0.5) {
+          tone = "plenty";
+        } else {
+          const ratio = rem / rawTimePct;
+          tone = ratio >= 1.5 ? "plenty" : ratio >= 0.85 ? "ok" : ratio >= 0.5 ? "mid" : "err";
+        }
+      }
       const reset = formatResetShort(w.resetsAt);
       const rawLbl = String(w.label || w.id || "Quota").replace(" (shared)", "");
       const burnInfo = typeof recordQuotaBurnEstimate === "function" && burnScope ? recordQuotaBurnEstimate(`${burnScope}:${w.id || ""}:${rawLbl}`, w.usedPercent) : { burnShort: null, justReset: false };
@@ -7596,6 +7642,9 @@
         label: prefix ? `${prefix} · ${rawLbl}` : rawLbl,
         remainingPct: rem,
         tone,
+        resetsAtMs,
+        remainingTimePct,
+        paceRatio,
         reset,
         burnShort: burnInfo.burnShort,
         justReset: burnInfo.justReset
@@ -8280,7 +8329,7 @@
     };
     const renderWin = (q, label) => {
       const pct = Math.max(0, Math.min(100, Math.round(Number(q.remainingPct) || 0)));
-      const tone = q.tone === "err" ? "err" : q.tone === "mid" ? "mid" : "ok";
+      const tone = q.tone === "err" ? "err" : q.tone === "mid" ? "mid" : q.tone === "plenty" ? "plenty" : "ok";
       let leftMeta = "";
       if (q.justReset) {
         leftMeta = hudLang === "zh" ? "已重置" : "Just reset";
@@ -8290,13 +8339,17 @@
       }
       const rightMeta = q.reset ? hudLang === "zh" ? `${q.reset} 重置` : `Resets in ${q.reset}` : "";
       const metaRow = leftMeta || rightMeta ? `<div class="t3-qcard-meta"><span>${escapeHtml(leftMeta)}</span><span>${escapeHtml(rightMeta)}</span></div>` : "";
+      const timePct = typeof q.remainingTimePct === "number" && Number.isFinite(q.remainingTimePct) ? Math.max(0, Math.min(100, Math.round(q.remainingTimePct))) : null;
+      const paceTip = timePct != null ? hudLang === "zh" ? `剩余时间 ${timePct}% · 进度条超过刻度线代表额度充裕` : `Time remaining ${timePct}% · bar past tick means quota is ahead` : "";
+      const paceTick = timePct != null ? `<span class="t3-qcard-pace-tick" style="left:${timePct}%" title="${escapeHtml(paceTip)}"></span>` : "";
+      const trackTitle = timePct != null ? ` title="${escapeHtml(paceTip)}"` : "";
       return `
         <div class="t3-qcard-win">
           <div class="t3-qcard-row">
             <span class="t3-qcard-lbl">${escapeHtml(label)}</span>
             <span class="t3-qcard-pct ${tone}">${pct}%</span>
           </div>
-          <div class="t3-qcard-track"><div class="t3-qcard-fill ${tone}" style="width:${pct}%"></div></div>
+          <div class="t3-qcard-track"${trackTitle}><div class="t3-qcard-fill ${tone}" style="width:${pct}%"></div>${paceTick}</div>
           ${metaRow}
         </div>
       `;
@@ -8538,7 +8591,7 @@
       const isOuter = index === 0;
       const circumference = 2 * Math.PI * radius;
       const offset = circumference * (1 - Math.max(0, Math.min(100, quota.remainingPct)) / 100);
-      const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : "#10a37f";
+      const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : quota.tone === "plenty" ? "#2563eb" : "#10a37f";
       const trackClass = isOuter ? "quota-track quota-outer-track" : "quota-track";
       const arcClass = isOuter ? `quota-arc quota-${entry.kind}-arc quota-outer-arc` : `quota-arc quota-${entry.kind}-arc`;
       return `<circle class="${trackClass}" cx="${center}" cy="${center}" r="${radius}" fill="none" stroke="color-mix(in srgb, var(--hud-fg) 14%, transparent)" stroke-width="${strokeWidth}"/><circle class="${arcClass}" cx="${center}" cy="${center}" r="${radius}" fill="none" stroke="${color}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-dasharray="${circumference.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"/>`;
@@ -8561,7 +8614,18 @@
       } catch {
       }
     }
-    const signature = JSON.stringify([hudLang, providers, [...runningSet].sort()]);
+    const signatureWindow = (w) => {
+      if (!w) return null;
+      const { paceRatio: _paceRatio, resetsAtMs: _resetsAtMs, ...rendered } = w;
+      return rendered;
+    };
+    const signatureProviders = providers.map((provider) => ({
+      ...provider,
+      monthly: signatureWindow(provider.monthly),
+      weekly: signatureWindow(provider.weekly),
+      fiveHour: signatureWindow(provider.fiveHour)
+    }));
+    const signature = JSON.stringify([hudLang, signatureProviders, [...runningSet].sort()]);
     if (signature !== lastQuotaRingsSig) {
       lastQuotaRingsSig = signature;
       const activeButton = document.activeElement?.closest?.(".t3-hud-quota-ring");

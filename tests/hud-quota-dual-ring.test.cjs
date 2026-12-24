@@ -1260,3 +1260,318 @@ test("empty-window T3 0.1.17 catalog neither overrides usage nor drops a 30-minu
   const afterTtl = JSON.parse(JSON.stringify(ctx.readProviders(live.usage, env, env, [], t0 + 31 * 60_000)));
   assert.deepEqual(afterTtl, [], "snapshot expires after 30 minutes");
 });
+
+function createPaceQuotaHarness() {
+  const ctx = vm.createContext({
+    readLiveT3State: () => ctx.live,
+    toEpochMs: (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null),
+    formatResetShort: (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? "iso" : v || ""),
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+  });
+  vm.runInContext(
+    `${sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair(")}\n` +
+    `${sliceBetween("  function renderQuotaRingCardHtml(", "  function renderQuotaRingPopover(")}\n` +
+    `${sliceBetween("  const HUD_PROVIDER_LOGOS = ", "  let lastQuotaRingsSig = ")}\n` +
+    `this.compute = computeQuotaAndContext; this.markup = hudQuotaRingMarkup; this.card = renderQuotaRingCardHtml; this.rows = renderQuotaRowsHtml;`,
+    ctx
+  );
+  return {
+    computeWindow(win, driver = "codex", providerInstanceId = driver) {
+      ctx.live = {
+        selectedProvider: providerInstanceId,
+        selectedModel: "gpt-5-codex",
+        usage: { providers: [{ instanceId: providerInstanceId, driver, usageLimits: { windows: [win] } }] },
+      };
+      const out = JSON.parse(JSON.stringify(ctx.compute({ ok: true, provider: providerInstanceId, tokens: {}, cache: {} })));
+      assert.equal(out.currentWindows.length, 1, `expected single computed window for ${providerInstanceId}`);
+      return out.currentWindows[0];
+    },
+    computeOne(win, driver = "codex", providerInstanceId = driver) {
+      ctx.live = {
+        selectedProvider: providerInstanceId,
+        selectedModel: "gpt-5-codex",
+        usage: { providers: [{ instanceId: providerInstanceId, driver, usageLimits: { windows: [win] } }] },
+      };
+      const out = JSON.parse(JSON.stringify(ctx.compute({ ok: true, provider: providerInstanceId, tokens: {}, cache: {} })));
+      assert.equal(out.providerQuotas.length, 1, `expected single ring for ${providerInstanceId}`);
+      return out.providerQuotas[0];
+    },
+    markup: (p) => ctx.markup(p),
+    card: (p) => ctx.card(p),
+    rows: (items) => ctx.rows(items),
+  };
+}
+
+test("pace ratio 4-tier: weekly 1d/7d time left classifies 30/15/10/5% remaining into plenty/ok/mid/err across SVG and card", () => {
+  const h = createPaceQuotaHarness();
+  const now = Date.now();
+  const resetsAt = new Date(now + 1 * 86_400_000).toISOString();
+  const cases = [
+    { rem: 30, tone: "plenty", hex: "#2563eb" },
+    { rem: 15, tone: "ok", hex: "#10a37f" },
+    { rem: 10, tone: "mid", hex: "#d97706" },
+    { rem: 5, tone: "err", hex: "#dc2626" },
+  ];
+  for (const c of cases) {
+    const p = h.computeOne({ id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 100 - c.rem, resetsAt });
+    assert.equal(p.weekly.remainingPct, c.rem);
+    assert.equal(p.weekly.tone, c.tone, `weekly ${c.rem}% remaining with 1/7d time left -> ${c.tone}`);
+    assert.equal(p.weekly.remainingTimePct, 14);
+    assert.ok(p.weekly.resetsAtMs >= now + 86_399_000, "resetsAtMs resolves absolute timestamp");
+
+    const ringHtml = h.markup(p);
+    const weekArc = circleTagWithClass(ringHtml, "quota-week-arc");
+    assert.match(weekArc, new RegExp(`stroke="${c.hex}"`), `topbar SVG arc stroke uses ${c.hex}`);
+
+    const cardHtml = h.card(p);
+    assert.match(cardHtml, new RegExp(`t3-qcard-pct ${c.tone}`), `card pct uses ${c.tone} class`);
+    assert.match(cardHtml, new RegExp(`t3-qcard-fill ${c.tone}`), `card bar fill uses ${c.tone} class`);
+    assert.match(cardHtml, /class="t3-qcard-pace-tick" style="left:14%"/);
+
+    const rowHtml = h.rows([p.weekly]);
+    assert.ok(rowHtml.includes(`t3-quota-fill ${c.tone}`), `stats row fill uses ${c.tone}`);
+    assert.ok(rowHtml.includes(`t3-quota-val ${c.tone}`), `stats row value uses ${c.tone}`);
+  }
+  const stylesCore = fs.readFileSync(path.join(__dirname, "../hud-ui/src/renderer/styles-core.ts"), "utf8");
+  assert.match(stylesCore, /\.t3-qcard-pct\.plenty\s*\{[^}]*rgb\(37,\s*99,\s*235\)/);
+  assert.match(stylesCore, /\.t3-qcard-fill\.plenty\s*\{[^}]*rgb\(37,\s*99,\s*235\)/);
+  assert.match(stylesCore, /\.t3-quota-fill\.plenty[^{]*\{[^}]*rgb\(37,\s*99,\s*235\)/);
+  assert.match(stylesCore, /\.t3-quota-val\.plenty[^{]*\{[^}]*rgb\(37,\s*99,\s*235\)/);
+  assert.match(stylesCore, /\.t3-qcard-pace-tick\s*\{[^}]*position:\s*absolute/);
+});
+
+test("pace ratio screenshot case: Antigravity Gemini 37% remaining with 2.4d/7d time left is ok (green) with 34% time tick", () => {
+  const h = createPaceQuotaHarness();
+  const resetsAt = new Date(Date.now() + 2.4 * 86_400_000).toISOString();
+  const p = h.computeOne({ id: "gem-wk", kind: "weekly", label: "Gemini · Weekly", windowDurationMins: 10080, usedPercent: 63, resetsAt }, "antigravity", "antigravity");
+  const w = p.weekly.remainingPct === 37 ? p.weekly : null;
+  assert.ok(w, "Gemini weekly pool exposed");
+  assert.equal(w.tone, "ok");
+  assert.equal(w.remainingTimePct, 34);
+  assert.match(circleTagWithClass(h.markup(p), "quota-week-arc"), /stroke="#10a37f"/);
+  assert.match(h.card(p), /t3-qcard-fill ok/);
+});
+
+test("pace ratio monthly baseline: 43200min window (and default monthly fallback) 3d time left -> 20/10/6/3% map to plenty/ok/mid/err", () => {
+  const h = createPaceQuotaHarness();
+  const resetsAt = new Date(Date.now() + 3 * 86_400_000).toISOString();
+  const cases = [
+    { rem: 20, tone: "plenty" },
+    { rem: 10, tone: "ok" },
+    { rem: 6, tone: "mid" },
+    { rem: 3, tone: "err" },
+  ];
+  for (const explicit of [43200, undefined]) {
+    for (const c of cases) {
+      const p = h.computeOne({ id: "mo", kind: "monthly", label: "Monthly", ...(explicit ? { windowDurationMins: explicit } : {}), usedPercent: 100 - c.rem, resetsAt });
+      assert.equal(p.monthly.remainingPct, c.rem);
+      assert.equal(p.monthly.tone, c.tone, `monthly (${explicit || "default"}) ${c.rem}% remaining -> ${c.tone}`);
+      assert.equal(p.monthly.remainingTimePct, 10);
+    }
+  }
+});
+
+test("pace ratio preserves Muse reported windowDurationMins (180m not hardcoded 300m) and supports numeric epoch seconds/ms", () => {
+  const h = createPaceQuotaHarness();
+  const now = Date.now();
+  const resetsAt = new Date(now + 36 * 60_000).toISOString();
+  // 36m / 180m = 20% time (vs 12% if 300m was wrongly assumed); 25% remaining -> ratio 1.25 -> ok
+  const w1 = h.computeWindow({ id: "session", kind: "session", label: "Session", windowDurationMins: 180, usedPercent: 75, resetsAt }, "muse", "muse");
+  assert.equal(w1.windowDurationMins, 180);
+  assert.equal(w1.remainingTimePct, 20, "Muse session uses reported 180m denominator");
+  assert.equal(w1.tone, "ok");
+  const card1 = h.card({ instanceId: "muse", driver: "muse", name: "Muse", weekly: null, fiveHour: w1 });
+  assert.match(card1, /t3-qcard-fill ok/);
+  assert.match(card1, /t3-qcard-lbl">3 小时</, "Muse card labels reported 180m duration");
+  assert.match(card1, /class="t3-qcard-pace-tick" style="left:20%"/);
+
+  const w2 = h.computeWindow({ id: "session", kind: "session", label: "Session", windowDurationMins: 180, usedPercent: 65, resetsAt }, "muse", "muse");
+  assert.equal(w2.remainingPct, 35);
+  assert.equal(w2.tone, "plenty");
+  assert.match(h.card({ instanceId: "muse", driver: "muse", name: "Muse", weekly: null, fiveHour: w2 }), /t3-qcard-fill plenty/);
+
+  // Numeric epoch seconds (<1e12) and epoch ms (>=1e12) with 5h default 300m: 60m left -> 20% time
+  for (const numReset of [Math.floor((now + 3_600_000) / 1000), now + 3_600_000]) {
+    const pn = h.computeOne({ id: "5h", kind: "fiveHour", label: "5-hour", usedPercent: 75, resetsAt: numReset });
+    assert.ok(Math.abs(pn.fiveHour.resetsAtMs - (now + 3_600_000)) <= 1000, "numeric reset parsed to ms");
+    assert.equal(pn.fiveHour.remainingTimePct, 20, "default 300m session denominator applies when windowDurationMins omitted");
+    assert.equal(pn.fiveHour.tone, "ok");
+  }
+});
+
+test("pace ratio fallback for relative resetsAt, pace tick rendering, imminent-reset plenty and zero-remaining err invariant", () => {
+  const h = createPaceQuotaHarness();
+  const relativeCases = [
+    { rem: 80, tone: "ok" },
+    { rem: 30, tone: "mid" },
+    { rem: 10, tone: "err" },
+  ];
+  for (const c of relativeCases) {
+    const p = h.computeOne({ id: "wk", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 100 - c.rem, resetsAt: "5d" });
+    assert.equal(p.weekly.tone, c.tone, "relative resetsAt falls back to legacy 3-tier tone");
+    assert.equal(p.weekly.resetsAtMs, null);
+    assert.equal(p.weekly.remainingTimePct, null);
+    assert.equal(p.weekly.paceRatio, null);
+    assert.doesNotMatch(h.card(p), /t3-qcard-pace-tick/, "relative resetsAt renders no pace tick");
+  }
+
+  // Imminent reset (rawTimePct <= 0.5%) with remaining > 0 -> plenty blue, but 0% remaining must stay err red
+  const soonIso = new Date(Date.now() + 30_000).toISOString();
+  const soon = h.computeOne({ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 92, resetsAt: soonIso });
+  assert.equal(soon.fiveHour.tone, "plenty");
+  assert.equal(soon.fiveHour.remainingTimePct, 0);
+
+  const zero = h.computeOne({ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 100, resetsAt: new Date(Date.now() + 60_000).toISOString() });
+  assert.equal(zero.fiveHour.remainingPct, 0);
+  assert.equal(zero.fiveHour.tone, "err", "0% remaining is err even when reset is imminent");
+  assert.match(circleTagWithClass(h.markup(zero), "quota-five-arc"), /stroke="#dc2626"/);
+  assert.match(h.card(zero), /t3-qcard-pct err/);
+  assert.match(h.card(zero), /class="t3-qcard-pace-tick" style="left:0%"/);
+});
+
+function createCatalogPipelineHarness() {
+  const ctx = vm.createContext({
+    readLiveT3State: () => ctx.live,
+    providerCatalogCache: new WeakMap(),
+    toEpochMs: (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null),
+    formatResetShort: (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? "iso" : v || ""),
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+    quotaRings: { children: [], contains: () => false, innerHTML: "" },
+    document: { activeElement: null },
+  });
+  vm.runInContext(
+    `${source.match(/  function sanitizeProviderCatalog\([^]*?\n  \}/)?.[0] || (() => { throw new Error("sanitizeProviderCatalog missing"); })()}\n` +
+    `${sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair(")}\n` +
+    `${sliceBetween("  function renderQuotaRingCardHtml(", "  function renderQuotaRingPopover(")}\n` +
+    `${sliceBetween("  const HUD_PROVIDER_LOGOS = ", "  // src/renderer/stats-render.ts")}\n` +
+    `this.sanitize = sanitizeProviderCatalog; this.compute = computeQuotaAndContext; this.markup = hudQuotaRingMarkup; this.card = renderQuotaRingCardHtml; this.renderRings = renderQuotaRing;`,
+    ctx
+  );
+  return {
+    ctx,
+    computeSanitized(rawProviders, selectedProvider = "codex", selectedModel = "gpt-5-codex") {
+      const sanitized = JSON.parse(JSON.stringify(ctx.sanitize(rawProviders)));
+      ctx.live = { selectedProvider, selectedModel, usage: { providers: sanitized } };
+      const out = JSON.parse(JSON.stringify(ctx.compute({ ok: true, provider: selectedProvider, tokens: {}, cache: {} })));
+      return { sanitized, out };
+    },
+    markup: (p) => ctx.markup(p),
+    card: (p) => ctx.card(p),
+  };
+}
+
+test("R1 P1 pipeline: Unix epoch-seconds resetsAt flows through real sanitizeProviderCatalog -> computeQuotaAndContext without 1970 plenty misclassification", () => {
+  const h = createCatalogPipelineHarness();
+  const now = Date.now();
+  const epochSec = Math.floor((now + 3_600_000) / 1000); // 1 hour in the future, seconds unit
+  const { sanitized, out } = h.computeSanitized([
+    {
+      instanceId: "codex",
+      driver: "codex",
+      usageLimits: {
+        windows: [{ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 75, resetsAt: epochSec }],
+      },
+    },
+  ]);
+  const normReset = sanitized[0].usageLimits.windows[0].resetsAt;
+  assert.equal(typeof normReset, "string", "sanitizeProviderCatalog normalizes numeric resetsAt to ISO string");
+  const normMs = Date.parse(normReset);
+  assert.ok(Number.isFinite(normMs) && normMs > now + 3_590_000, `epoch seconds converted to ms (not 1970): got ${normReset}`);
+  assert.equal(out.providerQuotas.length, 1);
+  const five = out.providerQuotas[0].fiveHour;
+  assert.ok(five, "300m window maps to fiveHour ring");
+  assert.equal(five.remainingPct, 25);
+  assert.equal(five.remainingTimePct, 20, "1h remaining / 300m window = 20% time left");
+  assert.equal(five.tone, "ok", "25% quota vs 20% time is ratio 1.25 -> ok (green), never plenty from 1970");
+  assert.match(circleTagWithClass(h.markup(out.providerQuotas[0]), "quota-five-arc"), /stroke="#10a37f"/);
+  assert.doesNotMatch(h.markup(out.providerQuotas[0]), /#2563eb/);
+  assert.match(h.card(out.providerQuotas[0]), /t3-qcard-fill ok/);
+  assert.doesNotMatch(h.card(out.providerQuotas[0]), /t3-qcard-pace-tick"[^>]*left:0%/);
+});
+
+test("R1 P2 stale resetsAt (>60s past) falls back to static 3-tier tone with null remainingTimePct and no pace tick", () => {
+  const h = createCatalogPipelineHarness();
+  const now = Date.now();
+  const staleCases = [
+    { resetsAt: new Date(now - 10 * 60_000).toISOString(), label: "10m-old ISO" },
+    { resetsAt: Math.floor((now - 10 * 60_000) / 1000), label: "10m-old epoch seconds" },
+    { resetsAt: "1970-01-21T12:00:00.000Z", label: "1970 ISO" },
+  ];
+  for (const c of staleCases) {
+    const { out } = h.computeSanitized([
+      {
+        instanceId: "codex",
+        driver: "codex",
+        usageLimits: {
+          windows: [{ id: "wk", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 70, resetsAt: c.resetsAt }],
+        },
+      },
+    ]);
+    const wk = out.providerQuotas[0].weekly;
+    assert.equal(wk.remainingPct, 30, c.label);
+    assert.equal(wk.tone, "mid", `${c.label}: stale reset must use static 3-tier mid, not plenty`);
+    assert.equal(wk.remainingTimePct, null, `${c.label}: stale reset has null remainingTimePct`);
+    assert.equal(wk.paceRatio, null, `${c.label}: stale reset has null paceRatio`);
+    assert.doesNotMatch(circleTagWithClass(h.markup(out.providerQuotas[0]), "quota-week-arc"), /#2563eb/);
+    assert.match(circleTagWithClass(h.markup(out.providerQuotas[0]), "quota-week-arc"), /stroke="#d97706"/);
+    assert.doesNotMatch(h.card(out.providerQuotas[0]), /t3-qcard-pace-tick/);
+  }
+
+  // 0% remaining stays err even for stale reset
+  const { out: zeroOut } = h.computeSanitized([
+    {
+      instanceId: "codex",
+      driver: "codex",
+      usageLimits: {
+        windows: [{ id: "wk", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 100, resetsAt: new Date(now - 5 * 60_000).toISOString() }],
+      },
+    },
+  ]);
+  assert.equal(zeroOut.providerQuotas[0].weekly.tone, "err");
+});
+
+test("renderQuotaRing signature ignores unrendered paceRatio changes but updates on tone/remainingTimePct changes", () => {
+  const buttons = [0, 1].map(() => ({
+    attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; },
+    removeAttribute(k) { this.attrs.delete(k); },
+    toggleAttribute(k, on) { if (on) this.attrs.set(k, ""); else this.attrs.delete(k); },
+    focus() {},
+  }));
+  const quotaRingsMock = {
+    children: buttons,
+    contains: () => false,
+    _html: "",
+    writes: 0,
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = v; this.writes += 1; },
+  };
+  const ctx = vm.createContext({
+    document: { activeElement: null },
+    quotaRings: quotaRingsMock,
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+  });
+  vm.runInContext(
+    `${sliceBetween("  const HUD_PROVIDER_LOGOS = ", "  // src/renderer/stats-render.ts")}\n` +
+    `this.render = renderQuotaRing;`,
+    ctx
+  );
+  const makeProviders = (paceRatio, tone = "plenty", remainingTimePct = 1) => [{
+    instanceId: "codex", driver: "codex", logoKey: "codex", name: "Codex",
+    weekly: { kind: "weekly", label: "Weekly", windowDurationMins: 10080, remainingPct: 30, tone, remainingTimePct, paceRatio, resetsAtMs: 9999999999999, reset: "2h", burnShort: "~3h", justReset: false },
+    fiveHour: null,
+  }];
+  ctx.render(makeProviders(1.25));
+  assert.equal(quotaRingsMock.writes, 1);
+  ctx.render(makeProviders(1.18));
+  ctx.render(makeProviders(1.09));
+  assert.equal(quotaRingsMock.writes, 1, "paceRatio-only changes must not rebuild header rings DOM");
+  ctx.render(makeProviders(1.09, "ok", 1));
+  assert.equal(quotaRingsMock.writes, 2, "tone change still rebuilds header rings DOM");
+  ctx.render(makeProviders(1.09, "ok", 5));
+  assert.equal(quotaRingsMock.writes, 3, "remainingTimePct change still rebuilds header rings DOM (cache tick tooltip freshness)");
+});

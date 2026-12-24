@@ -157,7 +157,7 @@ export function renderQuotaRingCardHtml(provider: QuotaRingProviderItem | null |
 
   const renderWin = (q: QuotaWindowItem, label: string): string => {
     const pct = Math.max(0, Math.min(100, Math.round(Number(q.remainingPct) || 0)));
-    const tone = q.tone === "err" ? "err" : q.tone === "mid" ? "mid" : "ok";
+    const tone = q.tone === "err" ? "err" : q.tone === "mid" ? "mid" : q.tone === "plenty" ? "plenty" : "ok";
     let leftMeta = "";
     if (q.justReset) {
       leftMeta = hudLang === "zh" ? "已重置" : "Just reset";
@@ -175,13 +175,17 @@ export function renderQuotaRingCardHtml(provider: QuotaRingProviderItem | null |
     const rightMeta = q.reset ? (hudLang === "zh" ? `${q.reset} 重置` : `Resets in ${q.reset}`) : "";
     const metaRow =
       leftMeta || rightMeta ? `<div class="t3-qcard-meta"><span>${escapeHtml(leftMeta)}</span><span>${escapeHtml(rightMeta)}</span></div>` : "";
+    const timePct = typeof q.remainingTimePct === "number" && Number.isFinite(q.remainingTimePct) ? Math.max(0, Math.min(100, Math.round(q.remainingTimePct))) : null;
+    const paceTip = timePct != null ? (hudLang === "zh" ? `剩余时间 ${timePct}% · 进度条超过刻度线代表额度充裕` : `Time remaining ${timePct}% · bar past tick means quota is ahead`) : "";
+    const paceTick = timePct != null ? `<span class="t3-qcard-pace-tick" style="left:${timePct}%" title="${escapeHtml(paceTip)}"></span>` : "";
+    const trackTitle = timePct != null ? ` title="${escapeHtml(paceTip)}"` : "";
     return `
         <div class="t3-qcard-win">
           <div class="t3-qcard-row">
             <span class="t3-qcard-lbl">${escapeHtml(label)}</span>
             <span class="t3-qcard-pct ${tone}">${pct}%</span>
           </div>
-          <div class="t3-qcard-track"><div class="t3-qcard-fill ${tone}" style="width:${pct}%"></div></div>
+          <div class="t3-qcard-track"${trackTitle}><div class="t3-qcard-fill ${tone}" style="width:${pct}%"></div>${paceTick}</div>
           ${metaRow}
         </div>
       `;
@@ -467,7 +471,7 @@ export function hudQuotaRingMarkup(provider: QuotaRingProviderItem, running?: bo
     const isOuter = index === 0;
     const circumference = 2 * Math.PI * radius;
     const offset = circumference * (1 - Math.max(0, Math.min(100, quota.remainingPct)) / 100);
-    const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : "#10a37f";
+    const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : quota.tone === "plenty" ? "#2563eb" : "#10a37f";
     const trackClass = isOuter ? "quota-track quota-outer-track" : "quota-track";
     const arcClass = isOuter
       ? `quota-arc quota-${entry.kind}-arc quota-outer-arc`
@@ -498,7 +502,20 @@ export function renderQuotaRing(
       // Non-iterable running ids degrade to idle.
     }
   }
-  const signature = JSON.stringify([hudLang, providers, [...runningSet].sort()]);
+  const signatureWindow = (w: QuotaWindowItem | null | undefined): Omit<QuotaWindowItem, "paceRatio" | "resetsAtMs"> | null => {
+    if (!w) return null;
+    const { paceRatio: _paceRatio, resetsAtMs: _resetsAtMs, ...rendered } = w;
+    return rendered;
+  };
+  // Exclude unrendered fields (paceRatio, resetsAtMs) so continuous time drift never replaces
+  // the header rings DOM; tone/remainingPct/remainingTimePct/reset stay tracked.
+  const signatureProviders = providers.map((provider) => ({
+    ...provider,
+    monthly: signatureWindow(provider.monthly),
+    weekly: signatureWindow(provider.weekly),
+    fiveHour: signatureWindow(provider.fiveHour),
+  }));
+  const signature = JSON.stringify([hudLang, signatureProviders, [...runningSet].sort()]);
   if (signature !== lastQuotaRingsSig) {
     lastQuotaRingsSig = signature;
     const activeButton = document.activeElement?.closest?.(".t3-hud-quota-ring");

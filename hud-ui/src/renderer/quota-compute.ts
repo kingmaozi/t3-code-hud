@@ -86,6 +86,33 @@ export function isMonthlyWindow(
   return /monthly|month|月/i.test(`${w.id || ""} ${w.label || ""}`);
 }
 
+function parseQuotaResetMs(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return raw < 1e12 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw.trim());
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function quotaWindowDurationMins(w: {
+  id?: string | null;
+  kind?: string | null;
+  label?: string | null;
+  windowDurationMins?: number | null;
+}): number {
+  const reported = w.windowDurationMins;
+  if (typeof reported === "number" && Number.isFinite(reported) && reported > 0) return reported;
+  if (isMonthlyWindow(w)) return 43200;
+  const kind = String(w.kind || "").toLowerCase();
+  if (kind === "weekly" || /weekly|周/i.test(`${w.id || ""} ${w.label || ""}`)) return 10080;
+  if (kind === "daily") return 1440;
+  return 300;
+}
+
 export function resolveQuotaRingIdsForProvider(
   rawProvider: string | null | undefined,
   rawModel: string | null | undefined,
@@ -699,7 +726,27 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
   const toWinItem = (w: RendererQuotaWindow | null | undefined, prefix = "", burnScope = ""): QuotaWindowItem | null => {
     if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent) || w.usedPercent < 0 || w.usedPercent > 100) return null;
     const rem = Math.round(100 - w.usedPercent);
-    const tone: "ok" | "mid" | "err" = rem >= 50 ? "ok" : rem >= 20 ? "mid" : "err";
+    const resetsAtMs = parseQuotaResetMs(w.resetsAt);
+    const durationMins = quotaWindowDurationMins(w);
+    let remainingTimePct: number | null = null;
+    let paceRatio: number | null = null;
+    let tone: QuotaWindowItem["tone"] = rem >= 50 ? "ok" : rem >= 20 ? "mid" : "err";
+    const nowMs = Date.now();
+    // Stale reset timestamp (>60s in the past, e.g. epoch-seconds misread as 1970) degrades to static 3-tier tone.
+    const hasFreshResetTime = resetsAtMs != null && resetsAtMs > nowMs - 60_000;
+    if (resetsAtMs != null && hasFreshResetTime && Number.isFinite(durationMins) && durationMins > 0) {
+      const rawTimePct = Math.max(0, Math.min(100, ((resetsAtMs - nowMs) / (durationMins * 60_000)) * 100));
+      remainingTimePct = Math.round(rawTimePct);
+      paceRatio = rawTimePct > 0 ? Math.round((rem / rawTimePct) * 100) / 100 : 0;
+      if (rem <= 0) {
+        tone = "err";
+      } else if (rawTimePct <= 0.5) {
+        tone = "plenty";
+      } else {
+        const ratio = rem / rawTimePct;
+        tone = ratio >= 1.5 ? "plenty" : ratio >= 0.85 ? "ok" : ratio >= 0.5 ? "mid" : "err";
+      }
+    }
     const reset = formatResetShort(w.resetsAt);
     const rawLbl = String(w.label || w.id || "Quota").replace(" (shared)", "");
     const burnInfo =
@@ -713,6 +760,9 @@ export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined):
       label: prefix ? `${prefix} · ${rawLbl}` : rawLbl,
       remainingPct: rem,
       tone,
+      resetsAtMs,
+      remainingTimePct,
+      paceRatio,
       reset,
       burnShort: burnInfo.burnShort,
       justReset: burnInfo.justReset,
