@@ -1019,7 +1019,7 @@ fn wiki_compile_rpc_modes_validation_and_skills() -> Result<()> {
         "REMOTE_READONLY"
     );
 
-    assert_eq!(prompts_v3::BOT_SKILLS.len(), 6);
+    assert_eq!(prompts_v3::BOT_SKILLS.len(), 12);
     assert_eq!(prompts_v3::WIKI_SKILLS.len(), 3);
     for (idx, intent) in ["wiki:ingest", "wiki:lint", "wiki:compile"]
         .iter()

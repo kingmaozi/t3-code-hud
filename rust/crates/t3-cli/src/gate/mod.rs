@@ -61,6 +61,8 @@ struct GateOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     release_blockers: Option<Vec<t3_protocol::memory::ReleaseBlockerDefect>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    release_check_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     fusion: Option<FusionOutput>,
     file_count: usize,
     lines: usize,
@@ -153,53 +155,88 @@ fn home_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "cannot resolve HOME directory for --log".to_owned())
 }
 
-fn configured_vault_dir() -> Option<PathBuf> {
-    if let Some(dir) = ["T3_MEMORY_VAULT_DIR", "T3_HUB_MEMORY_DIR"]
-        .into_iter()
-        .filter_map(env::var_os)
-        .find(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return Some(dir);
-    }
-    home_dir()
-        .ok()
-        .map(|h| h.join(".t3").join("hub").join("memory"))
+enum ReleaseDefectCheck {
+    Clear,
+    Blocked(Vec<t3_protocol::memory::ReleaseBlockerDefect>),
+    CheckFailed(String),
 }
 
-fn configured_hub_dir() -> Option<PathBuf> {
-    if let Some(dir) = env::var_os("T3_HUB_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        return Some(dir);
+/// Strictly read-only, fail-closed query against Vault A for active open/deferred
+/// high-risk or release-blocking skipped defects bound to `project_root`.
+///
+/// Uses `crate::adapter::default_vault_dir()` so `$T3_MEMORY_VAULT_DIR`,
+/// `$T3_HUB_MEMORY_DIR`, `$T3_HUB_DIR/memory`, and `$HOME/.t3/hub/memory` stay
+/// 100% aligned with `t3-hub memory`, `t3-hub dream`, and `t3-hub defect`.
+/// Only a cleanly absent vault returns `Clear`; symlinks, corrupt DBs, bind errors,
+/// or SQL failures return `CheckFailed` so `--release` fails closed.
+fn check_release_blockers_readonly(project_root: &std::path::Path) -> ReleaseDefectCheck {
+    let vault_dir = crate::adapter::default_vault_dir();
+    match fs::symlink_metadata(&vault_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ReleaseDefectCheck::Clear;
+        }
+        Err(err) => {
+            return ReleaseDefectCheck::CheckFailed(format!(
+                "无法检查记忆库目录 {}: {err}",
+                vault_dir.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return ReleaseDefectCheck::CheckFailed(format!(
+                    "记忆库目录异常（非普通目录或为符号链接）: {}",
+                    vault_dir.display()
+                ));
+            }
+        }
     }
-    home_dir().ok().map(|h| h.join(".t3").join("hub"))
-}
 
-/// Strictly read-only query against Vault A for active open/deferred high-risk or
-/// release-blocking skipped defects bound to `project_root`.
-fn query_release_blockers_readonly(
-    project_root: &std::path::Path,
-) -> Vec<t3_protocol::memory::ReleaseBlockerDefect> {
-    let Some(vault_dir) = configured_vault_dir() else {
-        return Vec::new();
-    };
     let db_path = vault_dir.join("index.sqlite");
-    if !fs::symlink_metadata(&db_path)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-    {
-        return Vec::new();
+    match fs::symlink_metadata(&db_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return ReleaseDefectCheck::Clear;
+        }
+        Err(err) => {
+            return ReleaseDefectCheck::CheckFailed(format!(
+                "无法检查记忆库文件 {}: {err}",
+                db_path.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return ReleaseDefectCheck::CheckFailed(format!(
+                    "记忆库文件异常（非普通文件或为符号链接）: {}",
+                    db_path.display()
+                ));
+            }
+        }
     }
-    let Ok(identity) = t3_core::VerifiedProjectIdentity::bind(project_root) else {
-        return Vec::new();
+
+    let identity = match t3_core::VerifiedProjectIdentity::bind(project_root) {
+        Ok(id) => id,
+        Err(err) => {
+            return ReleaseDefectCheck::CheckFailed(format!(
+                "发版缺陷核查项目绑定失败 ({}): {err}",
+                project_root.display()
+            ));
+        }
     };
-    let Ok(vault) = t3_memory::MemoryVault::open_readonly_offline(&vault_dir) else {
-        return Vec::new();
+
+    let vault = match t3_memory::MemoryVault::open_readonly_offline(&vault_dir) {
+        Ok(v) => v,
+        Err(err) => {
+            return ReleaseDefectCheck::CheckFailed(format!(
+                "发版缺陷只读打开记忆库失败 ({}): {err}",
+                db_path.display()
+            ));
+        }
     };
-    vault
-        .list_release_blockers_with_identity(&identity)
-        .unwrap_or_default()
+
+    match vault.list_release_blockers_with_identity(&identity) {
+        Ok(blockers) if blockers.is_empty() => ReleaseDefectCheck::Clear,
+        Ok(blockers) => ReleaseDefectCheck::Blocked(blockers),
+        Err(err) => ReleaseDefectCheck::CheckFailed(format!("发版缺陷查询失败: {err}")),
+    }
 }
 
 /// Strictly read-only CodeGraph advisory hint for reviewers (cycles / oversized touched files).
@@ -207,7 +244,7 @@ fn query_codegraph_bloat_hint(
     project_root: &std::path::Path,
     touched_files: &[String],
 ) -> Option<String> {
-    let hub_dir = configured_hub_dir()?;
+    let hub_dir = crate::adapter::default_hub_dir();
     let identity = t3_core::VerifiedProjectIdentity::bind(project_root).ok()?;
     let cg = t3_codegraph::CodeGraph::open_readonly_offline(&hub_dir, &identity)
         .ok()
@@ -282,12 +319,19 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
         hints.push(cg_hint);
     }
 
-    let release_blockers_found = if parsed.release {
-        query_release_blockers_readonly(&info.root)
+    let release_defect_check = if parsed.release {
+        check_release_blockers_readonly(&info.root)
     } else {
-        Vec::new()
+        ReleaseDefectCheck::Clear
+    };
+    let (release_blockers_found, release_check_error) = match release_defect_check {
+        ReleaseDefectCheck::Clear => (Vec::new(), None),
+        ReleaseDefectCheck::Blocked(blockers) => (blockers, None),
+        ReleaseDefectCheck::CheckFailed(err) => (Vec::new(), Some(err)),
     };
     let hard_blocked_release = !release_blockers_found.is_empty();
+    let failed_release_check = release_check_error.is_some();
+    let release_denied = hard_blocked_release || failed_release_check;
 
     let fusion_out = if fusion_ctx.active {
         let is_gpt_or_frontend = parsed
@@ -325,16 +369,18 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
         release: if parsed.release { Some(true) } else { None },
         lane: if hard_blocked_release {
             "BLOCKED_RELEASE_DEFECT"
+        } else if failed_release_check {
+            "BLOCKED_RELEASE_DEFECT_CHECK_FAILED"
         } else {
             verdict.lane
         },
         review_stance: verdict.review_stance,
-        reviewer: if hard_blocked_release {
+        reviewer: if release_denied {
             None
         } else {
             verdict.reviewer
         },
-        fallback_reviewer: if hard_blocked_release {
+        fallback_reviewer: if release_denied {
             None
         } else {
             verdict.fallback_reviewer
@@ -344,6 +390,8 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
                 "发版硬拦截：存在 {} 项未闭环的高危/发版阻断跳过问题，禁止发版；请先修复并用 `t3-hub defect mark --id <id> --state fixed` 闭环后再发版",
                 release_blockers_found.len()
             )
+        } else if let Some(err) = release_check_error.as_deref() {
+            format!("发版硬拦截（Fail-Closed）：无法完成高危缺陷核查，禁止静默放行：{err}")
         } else {
             verdict.reason
         },
@@ -357,6 +405,7 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
         } else {
             None
         },
+        release_check_error,
         fusion: fusion_out,
         file_count: info.files.len(),
         lines: info.total_lines,
@@ -426,6 +475,11 @@ fn run_gate_inner(raw_args: &[String]) -> Result<ExitCode, String> {
                 b.title
             );
         }
+        return Ok(ExitCode::from(3));
+    }
+
+    if let Some(err) = out.release_check_error.as_deref() {
+        eprintln!("RELEASE_BLOCKED_CHECK_FAILED: {err}");
         return Ok(ExitCode::from(3));
     }
 

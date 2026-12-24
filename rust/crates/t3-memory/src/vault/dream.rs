@@ -239,6 +239,19 @@ fn is_boss_or_protected(r: &MemoryRecord) -> bool {
     is_auto_evolve_protected(r) || r.spec.source_origin == Some(SourceOrigin::CompanionBoss)
 }
 
+/// Returns `true` for any record carrying active/unresolved defect or high-risk
+/// release-gate governance metadata. Pass A exact dedup must NEVER auto-retire these.
+fn is_defect_or_release_governed(r: &MemoryRecord) -> bool {
+    matches!(
+        r.spec.defect_state,
+        Some(DefectState::Open | DefectState::Deferred)
+    ) || r.spec.release_blocker == Some(true)
+        || matches!(
+            r.spec.severity,
+            Some(DefectSeverity::Critical | DefectSeverity::High)
+        )
+}
+
 fn same_topic_conflict(older: &MemoryRecord, newer: &MemoryRecord) -> Option<String> {
     if older.module != newer.module {
         return None;
@@ -438,20 +451,70 @@ impl MemoryVault {
         }
 
         // Stage 0 deterministic analysis:
-        // 1) Identify exact non-protected duplicate pairs (same scope/module/norm_hash)
+        // 1) Identify exact non-protected, non-defect duplicate pairs matching scope, module,
+        //    normalized title, normalized body hash, evidence_ref, and code_anchors.
+        //    Unresolved defects / release blockers / distinct metadata are NEVER auto-retired.
         // 2) Identify polarity/protected-rule conflicts -> NEVER auto-overwrite, enqueue for boss!
+        #[derive(PartialEq, Eq, Hash)]
+        struct ExactDedupKey {
+            scope: String,
+            worktree_id: String,
+            module: String,
+            norm_title: String,
+            content_hash: String,
+            governance_tag: String,
+            anchors: Vec<String>,
+        }
+
         let mut exact_retire_pairs: Vec<(String, String)> = Vec::new(); // (keeper_id, dup_id)
         let mut retired_set: HashSet<String> = HashSet::new();
-        let mut seen_exact: HashMap<(String, String, String, String), String> = HashMap::new();
+        let mut seen_exact: HashMap<ExactDedupKey, String> = HashMap::new();
 
         for rec in &all_visible {
+            if is_defect_or_release_governed(rec) {
+                continue;
+            }
             let hash = content_hash_for(&rec.content);
-            let key = (
-                rec.scope.as_str().to_owned(),
-                rec.worktree_id.clone(),
-                rec.module.as_str().to_owned(),
-                hash,
-            );
+            let norm_title = t3_core::normalize_space(&rec.title);
+            let evidence = rec
+                .spec
+                .evidence_ref
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let mut anchors: Vec<String> = rec
+                .spec
+                .anchors
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|a| {
+                    format!(
+                        "{}::{}::{}",
+                        a.path.trim(),
+                        a.symbol.as_deref().unwrap_or("").trim(),
+                        a.test_ref.as_deref().unwrap_or("").trim()
+                    )
+                })
+                .filter(|a| a != "::::")
+                .collect();
+            anchors.sort();
+            anchors.dedup();
+            let key = ExactDedupKey {
+                scope: rec.scope.as_str().to_owned(),
+                worktree_id: rec.worktree_id.clone(),
+                module: rec.module.as_str().to_owned(),
+                norm_title,
+                content_hash: hash,
+                governance_tag: format!(
+                    "{}|{}|{}",
+                    evidence,
+                    rec.spec.subsystem.as_deref().unwrap_or("").trim(),
+                    rec.spec.defect_state.map_or("", DefectState::as_str)
+                ),
+                anchors,
+            };
             if let Some(keeper_id) = seen_exact.get(&key) {
                 if !is_boss_or_protected(rec) {
                     exact_retire_pairs.push((keeper_id.clone(), rec.id.clone()));
@@ -483,12 +546,19 @@ impl MemoryVault {
         let mut conflicts_queued = 0usize;
 
         run_in_immediate_tx(db.conn(), |tx| {
-            // 1. Retire exact non-protected duplicates cleanly with supersedes edge.
+            // 1. Retire exact non-protected, non-defect duplicates cleanly with supersedes edge.
+            //    SQL guard duplicates the Rust invariant as defense in depth so an open/deferred
+            //    or high-risk/release-blocking defect can never be retired by exact dedup.
             for (keeper_id, dup_id) in &exact_retire_pairs {
                 let changed = tx
                     .execute(
                         "UPDATE records SET lifecycle_state = 'superseded', redirect_to = ?1, updated_at = ?2 \
-                         WHERE id = ?3 AND protected = 0 AND lifecycle_state = 'active'",
+                         WHERE id = ?3 \
+                           AND protected = 0 \
+                           AND lifecycle_state = 'active' \
+                           AND COALESCE(defect_state, '') NOT IN ('open', 'deferred') \
+                           AND COALESCE(release_blocker, 0) = 0 \
+                           AND COALESCE(severity, '') NOT IN ('critical', 'high')",
                         params![keeper_id, now, dup_id],
                     )
                     .map_err(sqlite_err)?;
@@ -1161,6 +1231,127 @@ mod tests {
             ro_vault2
                 .list_release_blockers_with_identity(&id)?
                 .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dream_exact_dedup_never_swallows_open_or_deferred_defects_or_distinct_metadata()
+    -> T3Result<()> {
+        let env = TestEnv::new("dream-no-swallow-defect");
+        let vault = MemoryVault::open_offline(&env.vault_dir)?;
+        let id = VerifiedProjectIdentity::bind(&env.primary_repo)?;
+
+        // 1. Older ordinary pitfall note with identical body text to a later critical defect.
+        let mut old_note = base_save(
+            &env.primary_repo,
+            "历史排查笔记",
+            "支付回调未做幂等去重，重复通知会导致重复扣款。",
+        );
+        old_note.module = Some(MemoryModule::Pitfalls);
+        vault.save_with_identity(&id, &old_note)?;
+
+        // 2. Newer high-risk deferred release-blocking defect sharing the same body text.
+        let mut defect = base_save(
+            &env.primary_repo,
+            "高危跳过 Bug：支付回调重入",
+            "支付回调未做幂等去重，重复通知会导致重复扣款。",
+        );
+        defect.module = Some(MemoryModule::Pitfalls);
+        defect.spec = RecordSpec {
+            source_origin: Some(SourceOrigin::Agent),
+            defect_state: Some(DefectState::Deferred),
+            severity: Some(DefectSeverity::Critical),
+            release_blocker: Some(true),
+            evidence_ref: Some("src/pay.rs:42".to_owned()),
+            ..RecordSpec::default()
+        };
+        let saved_defect = vault.save_with_identity(&id, &defect)?;
+        let defect_id = saved_defect
+            .item
+            .as_ref()
+            .map(|i| i.id.clone())
+            .unwrap_or_default();
+
+        // 3. Two ordinary notes with identical body but distinct titles / evidence refs -> must NOT merge.
+        let mut meta_a = base_save(
+            &env.primary_repo,
+            "超时规则 A",
+            "网关默认超时上限保持 30 秒不变。",
+        );
+        meta_a.module = Some(MemoryModule::Topics);
+        meta_a.spec.evidence_ref = Some("src/gateway.rs:10".to_owned());
+        vault.save_with_identity(&id, &meta_a)?;
+
+        let mut meta_b = base_save(
+            &env.primary_repo,
+            "超时规则 B",
+            "网关默认超时上限保持 30 秒不变。",
+        );
+        meta_b.module = Some(MemoryModule::Topics);
+        meta_b.spec.evidence_ref = Some("src/worker.rs:88".to_owned());
+        vault.save_with_identity(&id, &meta_b)?;
+
+        // 4. Two genuinely identical non-protected, non-defect ordinary notes -> SHOULD deduplicate.
+        // Slight whitespace difference bypasses write-time exact dedup while producing the same
+        // normalized content hash, exercising Pass A exact dedup directly.
+        let mut dup_1 = base_save(
+            &env.primary_repo,
+            "普通构建设定",
+            "发布前先跑完 clippy 检查。",
+        );
+        dup_1.module = Some(MemoryModule::Topics);
+        vault.save_with_identity(&id, &dup_1)?;
+
+        let mut dup_2 = base_save(
+            &env.primary_repo,
+            "普通构建设定",
+            "发布前先跑完  clippy  检查。",
+        );
+        dup_2.module = Some(MemoryModule::Topics);
+        vault.save_with_identity(&id, &dup_2)?;
+
+        let blockers_before = vault.list_release_blockers_with_identity(&id)?;
+        assert_eq!(blockers_before.len(), 1);
+        assert_eq!(blockers_before[0].id, defect_id);
+
+        let res = vault.run_dream_pass_a_with_identity(
+            &id,
+            DreamRunOptions {
+                force: true,
+                now_ms: Some(1_700_000_000_000),
+                extra_source_hash: None,
+            },
+        )?;
+        assert!(res.ran);
+        assert_eq!(
+            res.merged_exact_duplicates, 1,
+            "only the truly identical non-defect duplicate should be merged: {res:?}"
+        );
+
+        // Critical invariant: release blockers MUST NEVER decrease after Dream Pass A!
+        let blockers_after = vault.list_release_blockers_with_identity(&id)?;
+        assert_eq!(
+            blockers_after.len(),
+            blockers_before.len(),
+            "Dream Pass A swallowed a release-blocking defect!"
+        );
+        assert_eq!(blockers_after[0].id, defect_id);
+
+        // Both distinct-title / distinct-evidence ordinary notes must remain active.
+        let search_meta = vault.search_with_identity(
+            &id,
+            &serde_json::from_value(serde_json::json!({
+                "query": "超时上限保持 30 秒",
+                "limit": 10
+            }))
+            .map_err(|e| T3Error::Other(e.to_string()))?,
+        )?;
+        assert_eq!(
+            search_meta.items.len(),
+            2,
+            "distinct title/evidence records must not be collapsed: {:?}",
+            search_meta.items
         );
         Ok(())
     }
