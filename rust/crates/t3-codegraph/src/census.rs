@@ -55,6 +55,7 @@ pub struct DiscoveredFile {
     pub rel_path: String,
     pub lang: Language,
     pub size_bytes: u64,
+    pub mtime_ns: i64,
 }
 
 /// Returns `true` if a relative path should be skipped by the census filter.
@@ -250,10 +251,16 @@ pub fn inspect_candidate(guard: &SafePathGuard, rel_path: &str) -> Option<Discov
     if guard.open_regular_nofollow(Path::new(rel_path)).is_err() {
         return None;
     }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(0));
     Some(DiscoveredFile {
         rel_path: rel_path.to_owned(),
         lang,
         size_bytes,
+        mtime_ns,
     })
 }
 

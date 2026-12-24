@@ -400,3 +400,160 @@ fn ambiguous_common_names_and_cross_language_calls_do_not_fabricate_cycles() -> 
     );
     Ok(())
 }
+
+#[test]
+fn external_crate_same_type_name_does_not_create_false_rust_crate_cycle() -> T3Result<()> {
+    let ws = TempWorkspace::new("rust-external-thiserror")?;
+    // Mirrors the real workspace case: `t3-core` imports `thiserror::Error` while
+    // downstream `t3-companion` defines `pub enum Error` and imports `t3_core`.
+    ws.write("rust/crates/crate-core/src/lib.rs", "pub mod error;\n")?;
+    ws.write(
+        "rust/crates/crate-core/src/error.rs",
+        "use thiserror::Error;\npub enum CoreErr { Io }\n",
+    )?;
+    ws.write("rust/crates/crate-app/src/lib.rs", "pub mod error;\n")?;
+    ws.write(
+        "rust/crates/crate-app/src/error.rs",
+        "use crate_core::error::CoreErr;\npub enum Error { Core(CoreErr) }\n",
+    )?;
+
+    let identity = VerifiedProjectIdentity::bind(&ws.root)?;
+    let (graph, _) = CodeGraph::open_or_sync(&ws.hub, &identity)?;
+    let cycles = graph.detect_cycles()?;
+    assert!(
+        cycles.is_empty(),
+        "external crate `use thiserror::Error` must never resolve to downstream `crate-app::Error` and form a fake cycle: {cycles:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn racy_same_second_equal_length_rewrite_is_not_skipped_by_fast_path() -> T3Result<()> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let ws = TempWorkspace::new("racy-same-sec")?;
+    let body_v1 = "pub fn alpha_one() -> i32 { 1 }\n";
+    let body_v2 = "pub fn beta_two_() -> i32 { 2 }\n";
+    assert_eq!(body_v1.len(), body_v2.len());
+
+    ws.write("src/racy.rs", body_v1)?;
+    let racy_path = ws.root.join("src/racy.rs");
+    let t0 = SystemTime::now()
+        .checked_sub(Duration::from_secs(5))
+        .unwrap_or(UNIX_EPOCH);
+    let t0_ms =
+        i64::try_from(t0.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())).unwrap_or(0);
+    fs::File::options()
+        .write(true)
+        .open(&racy_path)?
+        .set_modified(t0)?;
+
+    let identity = VerifiedProjectIdentity::bind(&ws.root)?;
+    let (graph, _) = CodeGraph::open_or_sync(&ws.hub, &identity)?;
+    assert_eq!(graph.search("alpha_one", None, None, 5)?.len(), 1);
+    let db_path = graph.db_path().to_path_buf();
+    drop(graph);
+
+    // Simulate the row having been indexed at `t0 + 100ms` (inside the same-second racy window),
+    // while `now` is 5 seconds later (`now - indexed_at_ms > 4s`).
+    {
+        let conn = crate::schema::open_rw(&db_path)?;
+        conn.execute(
+            "UPDATE cg_files SET indexed_at_ms = ?1 WHERE rel_path = 'src/racy.rs'",
+            [t0_ms + 100],
+        )
+        .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    }
+
+    // Overwrite with equal-length content while keeping exact same mtime `t0`.
+    ws.write("src/racy.rs", body_v2)?;
+    fs::File::options()
+        .write(true)
+        .open(&racy_path)?
+        .set_modified(t0)?;
+
+    let (graph2, report2) = CodeGraph::open_or_sync(&ws.hub, &identity)?;
+    assert_eq!(
+        report2.indexed_files, 1,
+        "racy index row must re-verify SHA-256 and detect same-mtime equal-length rewrite"
+    );
+    assert_eq!(graph2.search("beta_two_", None, None, 5)?.len(), 1);
+    assert!(graph2.search("alpha_one", None, None, 5)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn linked_worktree_same_mtime_and_size_different_content_is_not_skipped_against_base()
+-> T3Result<()> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let ws = TempWorkspace::new("wt-same-meta")?;
+    let base_body = "pub fn base_only_fn() -> i32 { 1 }\n";
+    let wt_body = "pub fn wt_diff_fn__() -> i32 { 2 }\n";
+    assert_eq!(base_body.len(), wt_body.len());
+
+    ws.write("src/lib.rs", base_body)?;
+    ws.git(&["init", "-q"])?;
+    ws.git(&["config", "user.email", "test@example.com"])?;
+    ws.git(&["config", "user.name", "Tester"])?;
+    ws.git(&["add", "."])?;
+    ws.git(&["commit", "-q", "-m", "init"])?;
+
+    let t0 = SystemTime::now()
+        .checked_sub(Duration::from_secs(10))
+        .unwrap_or(UNIX_EPOCH);
+    fs::File::options()
+        .write(true)
+        .open(ws.root.join("src/lib.rs"))?
+        .set_modified(t0)?;
+
+    let base_id = VerifiedProjectIdentity::bind(&ws.root)?;
+    let (base_graph, _) = CodeGraph::open_or_sync(&ws.hub, &base_id)?;
+    let db_path = base_graph.db_path().to_path_buf();
+    drop(base_graph);
+
+    // Ensure base row is strictly outside any grace window (`indexed_at_ms` 5s ago, `mtime` 10s ago).
+    let five_s_ago_ms = i64::try_from(
+        SystemTime::now()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or(UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis()),
+    )
+    .unwrap_or(0);
+    {
+        let conn = crate::schema::open_rw(&db_path)?;
+        conn.execute(
+            "UPDATE cg_files SET indexed_at_ms = ?1 WHERE worktree_id = '' AND rel_path = 'src/lib.rs'",
+            [five_s_ago_ms],
+        )
+        .map_err(|e| t3_core::T3Error::Sqlite(e.to_string()))?;
+    }
+
+    let wt_dir = ws
+        .root
+        .parent()
+        .ok_or_else(|| t3_core::T3Error::Other("missing parent dir".to_owned()))?
+        .join(format!("wt-same-meta-linked-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&wt_dir);
+    let wt_str = wt_dir.to_string_lossy().into_owned();
+    ws.git(&["worktree", "add", "-q", "-b", "feat-meta", &wt_str])?;
+
+    // Write different content of identical length and stamp identical `t0` mtime in linked worktree.
+    fs::write(wt_dir.join("src/lib.rs"), wt_body)?;
+    fs::File::options()
+        .write(true)
+        .open(wt_dir.join("src/lib.rs"))?
+        .set_modified(t0)?;
+
+    let wt_id = VerifiedProjectIdentity::bind(&wt_dir)?;
+    let (wt_graph, _) = CodeGraph::open_or_sync(&ws.hub, &wt_id)?;
+    let found_wt = wt_graph.search("wt_diff_fn__", None, None, 5)?;
+    let _ = ws.git(&["worktree", "remove", "--force", &wt_str]);
+    assert_eq!(
+        found_wt.len(),
+        1,
+        "linked worktree must never skip SHA-256 verification solely because (mtime, size) matches base"
+    );
+    Ok(())
+}

@@ -918,8 +918,17 @@ impl MemoryBackend for VaultMemoryAdapter {
         identity: &VerifiedProjectIdentity,
         req: &SearchRequest,
     ) -> SearchResponse {
+        let scope_filter = req
+            .scope_filter
+            .unwrap_or(t3_protocol::memory::ScopeFilter::Auto);
         self.vault()
-            .and_then(|v| v.session_start_with_identity(identity, req.limit.unwrap_or(20) as usize))
+            .and_then(|v| {
+                v.session_start_scoped_with_identity(
+                    identity,
+                    scope_filter,
+                    req.limit.unwrap_or(20) as usize,
+                )
+            })
             .unwrap_or_else(Self::search_error)
     }
 
@@ -1535,6 +1544,31 @@ impl LocalCodeGraphBackend {
         let skel = cg.project_skeleton(6, 5).ok()?;
         Self::format_skeleton_block(&skel)
     }
+
+    fn search_on_graph(
+        cg: &CodeGraph,
+        query: &str,
+        kind: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+    ) -> T3Result<Vec<t3_codegraph::SymbolHit>> {
+        let cap = limit.clamp(1, 50);
+        let norm_prefix = path_prefix
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.trim_start_matches("./"));
+        let fetch_limit = if norm_prefix.is_some() {
+            cap.saturating_mul(3).clamp(1, 50)
+        } else {
+            cap
+        };
+        let mut hits = cg.search(query, None, kind, fetch_limit)?;
+        if let Some(norm) = norm_prefix {
+            hits.retain(|h| h.rel_path.starts_with(norm));
+        }
+        hits.truncate(cap);
+        Ok(hits)
+    }
 }
 
 impl CodeGraphHookBackend for LocalCodeGraphBackend {
@@ -1640,17 +1674,7 @@ impl CodeGraphBackend for LocalCodeGraphBackend {
         limit: usize,
     ) -> T3Result<Value> {
         let (cg, sync) = CodeGraph::open_or_sync(&self.hub_dir, identity)?;
-        let fetch_limit = if path_prefix.is_some() {
-            limit.saturating_mul(3).clamp(1, 50)
-        } else {
-            limit.clamp(1, 50)
-        };
-        let mut hits = cg.search(query, None, kind, fetch_limit)?;
-        if let Some(prefix) = path_prefix.map(str::trim).filter(|s| !s.is_empty()) {
-            let norm = prefix.trim_start_matches("./");
-            hits.retain(|h| h.rel_path.starts_with(norm));
-        }
-        hits.truncate(limit.clamp(1, 50));
+        let hits = Self::search_on_graph(&cg, query, kind, path_prefix, limit)?;
         Ok(json!({
             "ok": true,
             "query": query,
@@ -1658,6 +1682,38 @@ impl CodeGraphBackend for LocalCodeGraphBackend {
             "count": hits.len(),
             "items": hits,
         }))
+    }
+
+    fn search_with_callers(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        query: &str,
+        kind: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+        include_callers: bool,
+        max_caller_symbols: usize,
+        callers_per_symbol: usize,
+    ) -> T3Result<(Value, Vec<Value>)> {
+        // Single CodeGraph sync snapshot for both symbol search and caller fan-out!
+        let (cg, _sync) = CodeGraph::open_or_sync(&self.hub_dir, identity)?;
+        let hits = Self::search_on_graph(&cg, query, kind, path_prefix, limit)?;
+        let mut top_callers = Vec::new();
+        if include_callers {
+            let c_limit = callers_per_symbol.clamp(1, 50);
+            for hit in hits.iter().take(max_caller_symbols) {
+                if let Ok(callers) = cg.callers(&hit.id, 1, c_limit) {
+                    top_callers.push(json!({
+                        "symbol": hit.qualified_name,
+                        "relPath": hit.rel_path,
+                        "lineStart": hit.line_start,
+                        "callers": callers,
+                    }));
+                }
+            }
+        }
+        let items = serde_json::to_value(&hits).unwrap_or_else(|_| Value::Array(Vec::new()));
+        Ok((items, top_callers))
     }
 
     fn callers(
@@ -1871,6 +1927,82 @@ mod tests {
             serde_json::from_slice(&fs::read(plans_dir.join(format!("{key}.json")))?)
                 .map_err(|e| T3Error::Protocol(e.to_string()))?;
         assert_eq!(stored["title"], "Shared Lock Plan");
+        Ok(())
+    }
+
+    #[test]
+    fn local_codegraph_backend_filters_by_kind_and_normalized_path_prefix() -> T3Result<()> {
+        let dir = TempDir::new("cg-filter")?;
+        let hub_dir = dir.0.join("hub");
+        let proj = dir.0.join("proj");
+        fs::create_dir_all(proj.join("src/alpha"))?;
+        fs::create_dir_all(proj.join("src/beta"))?;
+        fs::write(
+            proj.join("src/alpha/mod.rs"),
+            "pub struct AlphaTarget;\npub fn alpha_target() -> i32 { 1 }\n",
+        )?;
+        fs::write(
+            proj.join("src/beta/mod.rs"),
+            "pub fn alpha_target() -> i32 { 2 }\n",
+        )?;
+        fs::write(
+            proj.join("src/caller.rs"),
+            "pub fn invoke_alpha() -> i32 { crate::alpha::alpha_target() }\n",
+        )?;
+
+        let identity = VerifiedProjectIdentity::bind(&proj)?;
+        let backend = LocalCodeGraphBackend::new(hub_dir);
+
+        // 1. kind="function" only (must not be passed as lang!)
+        let fn_only = backend.search(&identity, "alpha_target", Some("function"), None, 10)?;
+        let fn_items = fn_only["items"]
+            .as_array()
+            .ok_or_else(|| T3Error::Protocol("missing items array".to_owned()))?;
+        assert_eq!(fn_items.len(), 2, "expected both alpha_target functions");
+        assert!(
+            fn_items.iter().all(|item| item["kind"] == "function"),
+            "kind filter must return functions only: {fn_items:?}"
+        );
+
+        // 2. path_prefix="./src/alpha/" normalizes leading "./"
+        let prefix_only =
+            backend.search(&identity, "alpha_target", None, Some("./src/alpha/"), 10)?;
+        let prefix_items = prefix_only["items"]
+            .as_array()
+            .ok_or_else(|| T3Error::Protocol("missing items array".to_owned()))?;
+        assert!(
+            !prefix_items.is_empty(),
+            "normalized ./src/alpha/ prefix must match src/alpha/mod.rs"
+        );
+        assert!(
+            prefix_items
+                .iter()
+                .all(|item| item["relPath"] == "src/alpha/mod.rs"),
+            "pathPrefix must filter to src/alpha/: {prefix_items:?}"
+        );
+
+        // 3. Combined kind + normalized pathPrefix through search_with_callers
+        let (items_val, callers) = backend.search_with_callers(
+            &identity,
+            "alpha_target",
+            Some("function"),
+            Some("./src/alpha/"),
+            10,
+            true,
+            2,
+            5,
+        )?;
+        let combined = items_val
+            .as_array()
+            .ok_or_else(|| T3Error::Protocol("missing combined items".to_owned()))?;
+        assert_eq!(combined.len(), 1, "expected exactly 1 filtered function");
+        assert_eq!(combined[0]["kind"], "function");
+        assert_eq!(combined[0]["relPath"], "src/alpha/mod.rs");
+        assert_eq!(
+            callers.len(),
+            1,
+            "caller fan-out must run on the filtered symbol"
+        );
         Ok(())
     }
 }

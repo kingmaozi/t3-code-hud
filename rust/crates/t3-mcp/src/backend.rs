@@ -140,6 +140,53 @@ pub trait CodeGraphBackend {
         limit: usize,
     ) -> T3Result<Value>;
 
+    /// Searches symbols and optionally fetches direct callers for top matches using a
+    /// single CodeGraph sync snapshot (avoiding redundant full-project scans per call).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors CodeGraph search + caller fan-out parameters cleanly"
+    )]
+    fn search_with_callers(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        query: &str,
+        kind: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+        include_callers: bool,
+        max_caller_symbols: usize,
+        callers_per_symbol: usize,
+    ) -> T3Result<(Value, Vec<Value>)> {
+        let val = self.search(identity, query, kind, path_prefix, limit)?;
+        let items = val
+            .get("items")
+            .cloned()
+            .or_else(|| val.as_array().map(|a| Value::Array(a.clone())))
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let mut top_callers = Vec::new();
+        if include_callers && let Some(arr) = items.as_array() {
+            for sym in arr.iter().take(max_caller_symbols) {
+                let sym_key = sym
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| sym.get("qualifiedName").and_then(Value::as_str))
+                    .or_else(|| sym.get("name").and_then(Value::as_str));
+                if let Some(key) = sym_key
+                    && !key.is_empty()
+                    && let Ok(callers_val) = self.callers(identity, key, 1, callers_per_symbol)
+                {
+                    top_callers.push(serde_json::json!({
+                        "symbol": sym.get("qualifiedName").or_else(|| sym.get("name")).cloned().unwrap_or(Value::String(key.to_owned())),
+                        "relPath": sym.get("relPath").cloned().unwrap_or(Value::Null),
+                        "lineStart": sym.get("lineStart").cloned().unwrap_or(Value::Null),
+                        "callers": callers_val.get("items").cloned().unwrap_or(callers_val),
+                    }));
+                }
+            }
+        }
+        Ok((items, top_callers))
+    }
+
     /// Finds incoming callers/references for a symbol (by ID, qualified name, or name).
     fn callers(
         &self,

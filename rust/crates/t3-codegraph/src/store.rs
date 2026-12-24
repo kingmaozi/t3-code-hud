@@ -203,6 +203,16 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
     if base_count == 0 {
         return Ok(true);
     }
+    let stored_resolver: Option<String> = conn
+        .query_row(
+            "SELECT value FROM cg_meta WHERE key = 'edge_resolver_version'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if stored_resolver.as_deref() != Some(EDGE_RESOLVER_VERSION) {
+        return Ok(true);
+    }
     let stored_head: Option<String> = conn
         .query_row(
             "SELECT value FROM cg_meta WHERE key = 'base_git_head'",
@@ -214,26 +224,68 @@ fn base_needs_sync(conn: &Connection, base_root: &Path) -> T3Result<bool> {
     Ok(stored_head.as_deref() != Some(live_head.as_str()))
 }
 
+/// Bumped whenever cross-file edge resolution rules change so existing `graph.sqlite`
+/// databases re-resolve edges in place on the next sync without re-parsing unchanged files.
+const EDGE_RESOLVER_VERSION: &str = "2";
+
+#[derive(Debug, Clone)]
+struct StoredFileMeta {
+    content_sha: String,
+    size_bytes: u64,
+    mtime_ns: i64,
+    indexed_at_ms: i64,
+    deleted: bool,
+}
+
+/// Racy-git guard window (ms): a file's mtime must be strictly older than its
+/// index timestamp by at least 2 seconds before `(mtime_ns, size_bytes)` fast-skip
+/// is permitted (covers 1s coarse-mtime filesystems plus 1s safety margin).
+const METADATA_FAST_SKIP_GRACE_MS: i64 = 2_000;
+
+fn meta_was_stable_at_index(stored: &StoredFileMeta) -> bool {
+    if stored.deleted || stored.mtime_ns <= 0 {
+        return false;
+    }
+    let mtime_ms = stored.mtime_ns / 1_000_000;
+    stored.indexed_at_ms >= mtime_ms
+        && stored.indexed_at_ms - mtime_ms >= METADATA_FAST_SKIP_GRACE_MS
+}
+
+fn meta_fast_matches(stored: &StoredFileMeta, live: &DiscoveredFile) -> bool {
+    meta_was_stable_at_index(stored)
+        && live.mtime_ns > 0
+        && stored.mtime_ns == live.mtime_ns
+        && stored.size_bytes == live.size_bytes
+}
+
 fn load_scope_shas(
     conn: &Connection,
     worktree_id: &str,
-) -> T3Result<HashMap<String, (String, bool)>> {
+) -> T3Result<HashMap<String, StoredFileMeta>> {
     let mut stmt = conn
-        .prepare("SELECT rel_path, content_sha, deleted FROM cg_files WHERE worktree_id = ?1")
+        .prepare(
+            "SELECT rel_path, content_sha, size_bytes, mtime_ns, indexed_at_ms, deleted \
+             FROM cg_files WHERE worktree_id = ?1",
+        )
         .map_err(sqlite_err)?;
     let rows = stmt
         .query_map([worktree_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)? != 0,
+                StoredFileMeta {
+                    content_sha: r.get(1)?,
+                    size_bytes: u64::try_from(r.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+                    mtime_ns: r.get(3)?,
+                    indexed_at_ms: r.get(4)?,
+                    deleted: r.get::<_, i64>(5)? != 0,
+                },
             ))
         })
         .map_err(sqlite_err)?;
     let mut map = HashMap::new();
     for row in rows {
-        let (path, sha, deleted) = row.map_err(sqlite_err)?;
-        map.insert(path, (sha, deleted));
+        let (path, meta) = row.map_err(sqlite_err)?;
+        map.insert(path, meta);
     }
     Ok(map)
 }
@@ -242,7 +294,7 @@ fn sync_tree_scope(
     conn: &mut Connection,
     root: &Path,
     worktree_id: &str,
-    base_shas: Option<&HashMap<String, (String, bool)>>,
+    base_shas: Option<&HashMap<String, StoredFileMeta>>,
 ) -> T3Result<SyncReport> {
     let guard = SafePathGuard::open_existing_dir_no_follow(root)?;
     let discovered: BTreeMap<String, DiscoveredFile> = discover_source_files(root)?;
@@ -258,6 +310,17 @@ fn sync_tree_scope(
 
     // 1. Upsert new or modified files (or drop redundant overlay rows that match base).
     for (rel_path, file_info) in &discovered {
+        // Fast-path metadata skip (0 file reads, 0 SHA-256) ONLY against this worktree's own
+        // previously verified row when it was already outside the racy-git window at index time.
+        // Never fast-skip a linked worktree file against `base_shas` by metadata alone because
+        // distinct files in separate worktrees can share identical `(mtime_ns, size_bytes)`.
+        if let Some(prev) = existing.get(rel_path)
+            && meta_fast_matches(prev, file_info)
+        {
+            unchanged_files += 1;
+            continue;
+        }
+
         let Ok(raw_bytes) = guard.read_regular_limited(Path::new(rel_path), MAX_READ_BYTES) else {
             continue;
         };
@@ -267,9 +330,9 @@ fn sync_tree_scope(
         let content_sha = sha256_hex(&raw_bytes);
 
         if let Some(base_map) = base_shas
-            && let Some((base_sha, base_deleted)) = base_map.get(rel_path)
-            && !*base_deleted
-            && *base_sha == content_sha
+            && let Some(base_meta) = base_map.get(rel_path)
+            && !base_meta.deleted
+            && base_meta.content_sha == content_sha
         {
             // Identical to base checkout: ensure no stale overlay row remains.
             if existing.contains_key(rel_path) {
@@ -280,10 +343,34 @@ fn sync_tree_scope(
             continue;
         }
 
-        if let Some((prev_sha, prev_deleted)) = existing.get(rel_path)
-            && !*prev_deleted
-            && *prev_sha == content_sha
+        if let Some(prev) = existing.get(rel_path)
+            && !prev.deleted
+            && prev.content_sha == content_sha
         {
+            // Refresh stored `(mtime_ns, size_bytes, indexed_at_ms)` when metadata drifted
+            // OR when a previously-racy row has now been re-verified clean outside the grace window.
+            let was_racy = !meta_was_stable_at_index(prev);
+            let live_mtime_ms = file_info.mtime_ns / 1_000_000;
+            let now_stable = file_info.mtime_ns > 0
+                && now_ms >= live_mtime_ms
+                && now_ms - live_mtime_ms >= METADATA_FAST_SKIP_GRACE_MS;
+            if prev.mtime_ns != file_info.mtime_ns
+                || prev.size_bytes != file_info.size_bytes
+                || (was_racy && now_stable)
+            {
+                tx.execute(
+                    "UPDATE cg_files SET mtime_ns = ?1, size_bytes = ?2, indexed_at_ms = ?3 \
+                     WHERE worktree_id = ?4 AND rel_path = ?5",
+                    params![
+                        file_info.mtime_ns,
+                        i64::try_from(file_info.size_bytes).unwrap_or(i64::MAX),
+                        now_ms,
+                        worktree_id,
+                        rel_path
+                    ],
+                )
+                .map_err(sqlite_err)?;
+            }
             unchanged_files += 1;
             continue;
         }
@@ -292,14 +379,15 @@ fn sync_tree_scope(
         delete_file_rows(&tx, worktree_id, rel_path)?;
         tx.execute(
             "INSERT INTO cg_files \
-             (worktree_id, rel_path, lang, content_sha, size_bytes, line_count, deleted, indexed_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+             (worktree_id, rel_path, lang, content_sha, size_bytes, mtime_ns, line_count, deleted, indexed_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
             params![
                 worktree_id,
                 rel_path,
                 file_info.lang.as_str(),
                 content_sha,
                 i64::try_from(file_info.size_bytes).unwrap_or(i64::MAX),
+                file_info.mtime_ns,
                 i64::from(extracted.line_count),
                 now_ms
             ],
@@ -370,18 +458,18 @@ fn sync_tree_scope(
     // 2. Handle deleted files: remove in base mode, or record tombstone in worktree overlay.
     if let Some(base_map) = base_shas {
         // Any file in base that is no longer present in this linked worktree gets a tombstone.
-        for (base_path, (_, base_deleted)) in base_map {
-            if *base_deleted {
+        for (base_path, base_meta) in base_map {
+            if base_meta.deleted {
                 continue;
             }
             if !discovered.contains_key(base_path) {
-                let already_tombstoned = existing.get(base_path).is_some_and(|(_, del)| *del);
+                let already_tombstoned = existing.get(base_path).is_some_and(|m| m.deleted);
                 if !already_tombstoned {
                     delete_file_rows(&tx, worktree_id, base_path)?;
                     tx.execute(
                         "INSERT INTO cg_files \
-                         (worktree_id, rel_path, lang, content_sha, size_bytes, line_count, deleted, indexed_at_ms) \
-                         VALUES (?1, ?2, '', '', 0, 0, 1, ?3)",
+                         (worktree_id, rel_path, lang, content_sha, size_bytes, mtime_ns, line_count, deleted, indexed_at_ms) \
+                         VALUES (?1, ?2, '', '', 0, 0, 0, 1, ?3)",
                         params![worktree_id, base_path, now_ms],
                     )
                     .map_err(sqlite_err)?;
@@ -408,9 +496,28 @@ fn sync_tree_scope(
         }
     }
 
-    if any_mutation {
+    let resolver_key = if worktree_id.is_empty() {
+        "edge_resolver_version".to_owned()
+    } else {
+        format!("edge_resolver_version:{worktree_id}")
+    };
+    let stored_resolver: Option<String> = tx
+        .query_row(
+            "SELECT value FROM cg_meta WHERE key = ?1",
+            [&resolver_key],
+            |r| r.get(0),
+        )
+        .ok();
+    let needs_edge_reresolve = stored_resolver.as_deref() != Some(EDGE_RESOLVER_VERSION);
+
+    if any_mutation || needs_edge_reresolve {
         resolve_edges(&tx, worktree_id)?;
         rebuild_module_deps(&tx, worktree_id)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO cg_meta (key, value) VALUES (?1, ?2)",
+            params![resolver_key, EDGE_RESOLVER_VERSION],
+        )
+        .map_err(sqlite_err)?;
     }
 
     let head = read_git_head(root);
@@ -466,19 +573,29 @@ fn delete_file_rows(tx: &Connection, worktree_id: &str, rel_path: &str) -> T3Res
     Ok(())
 }
 
-fn lang_family(rel_path: &str) -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LangFamily {
+    Rust,
+    JsTs,
+    Python,
+    Go,
+    Sql,
+    Other,
+}
+
+fn lang_family(rel_path: &str) -> LangFamily {
     let ext = Path::new(rel_path)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "rs" => "rs",
-        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => "js_ts",
-        "py" | "pyi" => "py",
-        "go" => "go",
-        "sql" => "sql",
-        _ => "",
+        "rs" => LangFamily::Rust,
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => LangFamily::JsTs,
+        "py" | "pyi" => LangFamily::Python,
+        "go" => LangFamily::Go,
+        "sql" => LangFamily::Sql,
+        _ => LangFamily::Other,
     }
 }
 
@@ -574,12 +691,12 @@ fn resolve_edges(tx: &Connection, worktree_id: &str) -> T3Result<()> {
     .map_err(sqlite_err)?;
 
     // Tuple: (id, rel_path, lang_family, module_bucket, is_exported)
-    type Cand = (String, String, &'static str, String, bool);
+    type Cand = (String, String, LangFamily, String, bool);
     let mut by_name: HashMap<String, Vec<Cand>> = HashMap::new();
     let mut by_qualified: HashMap<String, Vec<Cand>> = HashMap::new();
     let mut file_set: HashSet<String> = HashSet::new();
     // Keyed by (lang_family, stem) -> Some(rel) if unique, None if ambiguous
-    let mut by_unique_stem: HashMap<(&'static str, String), Option<String>> = HashMap::new();
+    let mut by_unique_stem: HashMap<(LangFamily, String), Option<String>> = HashMap::new();
 
     {
         let mut stmt = tx
@@ -691,10 +808,10 @@ fn resolve_edges(tx: &Connection, worktree_id: &str) -> T3Result<()> {
         }
 
         // Scope Rust `use` statements strictly by crate qualifier so `use std::...`,
-        // third-party crates (`serde::...`, `rusqlite::...`), and intra-crate `use crate::...`
+        // third-party crates (`serde::...`, `thiserror::...`), and intra-crate `use crate::...`
         // never resolve to symbols in unrelated workspace crates.
         let mut required_path_prefix: Option<String> = None;
-        if edge_kind == "imports" && src_lang == "rust" {
+        if edge_kind == "imports" && src_lang == LangFamily::Rust {
             let trimmed = dst_name.trim_start_matches("::");
             let first_seg = trimmed.split("::").next().unwrap_or("");
             if matches!(first_seg, "std" | "core" | "alloc" | "proc_macro" | "test") {
@@ -714,7 +831,7 @@ fn resolve_edges(tx: &Connection, worktree_id: &str) -> T3Result<()> {
         }
 
         let target_lang = if edge_kind == "sql_table" {
-            "sql"
+            LangFamily::Sql
         } else {
             src_lang
         };
@@ -728,7 +845,9 @@ fn resolve_edges(tx: &Connection, worktree_id: &str) -> T3Result<()> {
         if let Some(cands) = by_qualified.get(&dst_name) {
             let compatible: Vec<&Cand> = cands
                 .iter()
-                .filter(|c| (target_lang.is_empty() || c.2 == target_lang) && path_allowed(&c.1))
+                .filter(|c| {
+                    (target_lang == LangFamily::Other || c.2 == target_lang) && path_allowed(&c.1)
+                })
                 .collect();
             let chosen = compatible
                 .iter()
@@ -751,7 +870,9 @@ fn resolve_edges(tx: &Connection, worktree_id: &str) -> T3Result<()> {
         if let Some(cands) = by_name.get(lookup_name) {
             let compatible: Vec<&Cand> = cands
                 .iter()
-                .filter(|c| (target_lang.is_empty() || c.2 == target_lang) && path_allowed(&c.1))
+                .filter(|c| {
+                    (target_lang == LangFamily::Other || c.2 == target_lang) && path_allowed(&c.1)
+                })
                 .collect();
             let chosen = compatible
                 .iter()
@@ -791,7 +912,7 @@ fn resolve_edges(tx: &Connection, worktree_id: &str) -> T3Result<()> {
                     .execute(params![Option::<String>::None, dst_rel, edge_id])
                     .map_err(sqlite_err)?;
             } else if let Some(prefix) = required_path_prefix.as_deref()
-                && src_lang == "rust"
+                && src_lang == LangFamily::Rust
                 && !src_rel.starts_with(prefix)
             {
                 // Workspace crate import (`use t3_memory::...`) resolved at crate level

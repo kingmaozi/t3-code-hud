@@ -741,42 +741,20 @@ impl McpServer {
         let mut codegraph_error: Option<String> = None;
 
         if include_code && let Some(cg) = &self.codegraph {
-            match cg.search(
+            match cg.search_with_callers(
                 identity,
                 &query,
                 kind.as_deref(),
                 path_prefix.as_deref(),
                 limit,
+                include_callers,
+                2,
+                6,
             ) {
-                Ok(val) => {
+                Ok((items, callers)) => {
                     codegraph_available = true;
-                    let items = val
-                        .get("items")
-                        .cloned()
-                        .or_else(|| val.as_array().map(|a| Value::Array(a.clone())))
-                        .unwrap_or_else(|| Value::Array(Vec::new()));
-
-                    if include_callers && let Some(arr) = items.as_array() {
-                        for sym in arr.iter().take(2) {
-                            let sym_key = sym
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .or_else(|| sym.get("qualifiedName").and_then(Value::as_str))
-                                .or_else(|| sym.get("name").and_then(Value::as_str));
-                            if let Some(key) = sym_key
-                                && !key.is_empty()
-                                && let Ok(callers_val) = cg.callers(identity, key, 1, 6)
-                            {
-                                top_callers.push(json!({
-                                    "symbol": sym.get("qualifiedName").or_else(|| sym.get("name")).cloned().unwrap_or(Value::String(key.to_owned())),
-                                    "relPath": sym.get("relPath").cloned().unwrap_or(Value::Null),
-                                    "lineStart": sym.get("lineStart").cloned().unwrap_or(Value::Null),
-                                    "callers": callers_val.get("items").cloned().unwrap_or(callers_val),
-                                }));
-                            }
-                        }
-                    }
                     code_symbols = items;
+                    top_callers = callers;
                 }
                 Err(err) => {
                     codegraph_error = Some(err.to_string());

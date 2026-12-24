@@ -344,3 +344,92 @@ fn companion_private_state_unavailable_to_mcp() -> Result<()> {
     assert!(!box_dir.0.join("memory").exists());
     Ok(())
 }
+
+#[test]
+fn context_search_guardrail_backfill_strictly_honors_scope_filter() -> Result<()> {
+    let sb = Sandbox::new()?;
+    let root = sb.0.join("project");
+
+    let vault = MemoryVault::open_offline(sb.0.join("memory"))?;
+    // 1. Shared topic matching query "alpha" (hits 1 regular memory, triggering guardrail backfill).
+    vault.save(&serde_json::from_value(json!({
+        "projectRoot": root,
+        "module": "topics",
+        "kind": "note",
+        "scope": "shared",
+        "title": "alpha architecture overview",
+        "content": "alpha service handles shared routing",
+        "agent": "user",
+        "autoEvolve": false
+    }))?)?;
+    // 2. Worktree-private pinned constraint (does NOT match "alpha", ONLY reachable via backfill).
+    vault.save(&serde_json::from_value(json!({
+        "projectRoot": root,
+        "module": "constraints",
+        "kind": "constraint",
+        "scope": "worktree",
+        "title": "worktree-only secret rule",
+        "content": "PRIVATE_WT_GUARDRAIL_NEVER_IN_SHARED",
+        "tags": ["pinned"],
+        "agent": "user",
+        "autoEvolve": false
+    }))?)?;
+    // 3. Shared pinned constraint (does NOT match "alpha").
+    vault.save(&serde_json::from_value(json!({
+        "projectRoot": root,
+        "module": "constraints",
+        "kind": "constraint",
+        "scope": "shared",
+        "title": "shared global redline",
+        "content": "SHARED_GUARDRAIL_VISIBLE_IN_SHARED",
+        "tags": ["pinned"],
+        "agent": "user",
+        "autoEvolve": false
+    }))?)?;
+    drop(vault);
+
+    // Query with explicit scope="shared" -> MUST NOT leak PRIVATE_WT_GUARDRAIL_NEVER_IN_SHARED!
+    let shared_res = sb.mcp(
+        &root,
+        "context_search",
+        json!({
+            "projectRoot": root,
+            "query": "alpha",
+            "scope": "shared",
+            "limit": 6,
+            "includeCode": false
+        }),
+    )?;
+    let shared_dump = shared_res.to_string();
+    assert!(
+        shared_dump.contains("SHARED_GUARDRAIL_VISIBLE_IN_SHARED"),
+        "expected shared guardrail in {shared_dump}"
+    );
+    assert!(
+        !shared_dump.contains("PRIVATE_WT_GUARDRAIL_NEVER_IN_SHARED"),
+        "scope=shared leaked worktree-private guardrail: {shared_dump}"
+    );
+
+    // Query with explicit scope="worktree" -> MUST NOT include SHARED_GUARDRAIL_VISIBLE_IN_SHARED!
+    let wt_res = sb.mcp(
+        &root,
+        "context_search",
+        json!({
+            "projectRoot": root,
+            "query": "alpha",
+            "scope": "worktree",
+            "limit": 6,
+            "includeCode": false
+        }),
+    )?;
+    let wt_dump = wt_res.to_string();
+    assert!(
+        wt_dump.contains("PRIVATE_WT_GUARDRAIL_NEVER_IN_SHARED"),
+        "expected worktree guardrail in {wt_dump}"
+    );
+    assert!(
+        !wt_dump.contains("SHARED_GUARDRAIL_VISIBLE_IN_SHARED"),
+        "scope=worktree leaked shared guardrail: {wt_dump}"
+    );
+    Ok(())
+}

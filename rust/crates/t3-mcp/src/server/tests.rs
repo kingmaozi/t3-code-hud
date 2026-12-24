@@ -55,6 +55,9 @@ pub(super) struct MockState {
     pub(super) codegraph_skeleton: Option<String>,
     pub(super) codegraph_symbols: Vec<Value>,
     pub(super) last_codegraph_query: Option<String>,
+    pub(super) codegraph_search_calls: usize,
+    pub(super) codegraph_callers_calls: usize,
+    pub(super) codegraph_search_with_callers_calls: usize,
 }
 
 #[derive(Clone, Default)]
@@ -220,6 +223,7 @@ impl CodeGraphBackend for MockBackend {
         limit: usize,
     ) -> T3Result<Value> {
         let mut st = self.state.borrow_mut();
+        st.codegraph_search_calls += 1;
         st.last_codegraph_query = Some(query.to_owned());
         let mut items = st.codegraph_symbols.clone();
         items.truncate(limit);
@@ -230,6 +234,43 @@ impl CodeGraphBackend for MockBackend {
         }))
     }
 
+    fn search_with_callers(
+        &self,
+        _identity: &VerifiedProjectIdentity,
+        query: &str,
+        _kind: Option<&str>,
+        _path_prefix: Option<&str>,
+        limit: usize,
+        include_callers: bool,
+        max_caller_symbols: usize,
+        _callers_per_symbol: usize,
+    ) -> T3Result<(Value, Vec<Value>)> {
+        let mut st = self.state.borrow_mut();
+        st.codegraph_search_with_callers_calls += 1;
+        st.last_codegraph_query = Some(query.to_owned());
+        let mut items = st.codegraph_symbols.clone();
+        items.truncate(limit);
+        let mut top_callers = Vec::new();
+        if include_callers {
+            for sym in items.iter().take(max_caller_symbols) {
+                let name = sym
+                    .get("qualifiedName")
+                    .or_else(|| sym.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                top_callers.push(json!({
+                    "symbol": name,
+                    "relPath": sym.get("relPath").cloned().unwrap_or(Value::Null),
+                    "lineStart": sym.get("lineStart").cloned().unwrap_or(Value::Null),
+                    "callers": [
+                        { "srcName": "handle_rpc", "srcRelPath": "src/rpc.rs", "edgeKind": "calls", "line": 42 }
+                    ],
+                }));
+            }
+        }
+        Ok((Value::Array(items), top_callers))
+    }
+
     fn callers(
         &self,
         _identity: &VerifiedProjectIdentity,
@@ -237,6 +278,7 @@ impl CodeGraphBackend for MockBackend {
         depth: usize,
         _limit: usize,
     ) -> T3Result<Value> {
+        self.state.borrow_mut().codegraph_callers_calls += 1;
         Ok(json!({
             "ok": true,
             "symbol": symbol,

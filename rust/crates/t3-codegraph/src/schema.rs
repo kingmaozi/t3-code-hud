@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS cg_files (
     lang TEXT NOT NULL,
     content_sha TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
     line_count INTEGER NOT NULL,
     deleted INTEGER NOT NULL DEFAULT 0,
     indexed_at_ms INTEGER NOT NULL,
@@ -119,6 +120,22 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     )
     .map_err(sqlite_err)?;
     conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
+    let has_mtime: bool = conn
+        .prepare("PRAGMA table_info(cg_files)")
+        .and_then(|mut stmt| {
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(cols.iter().any(|c| c == "mtime_ns"))
+        })
+        .map_err(sqlite_err)?;
+    if !has_mtime {
+        conn.execute(
+            "ALTER TABLE cg_files ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(sqlite_err)?;
+    }
     conn.execute(
         "INSERT OR REPLACE INTO cg_meta (key, value) VALUES ('schema_version', ?1)",
         [SCHEMA_VERSION.to_string()],

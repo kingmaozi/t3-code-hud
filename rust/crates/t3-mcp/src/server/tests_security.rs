@@ -749,7 +749,7 @@ fn context_search_enforces_20pct_guardrail_quota_and_fuses_codegraph_with_caller
     }
 
     let mut server = McpServer::new(Some(identity), Box::new(mock.clone()))
-        .with_codegraph_backend(Box::new(mock))
+        .with_codegraph_backend(Box::new(mock.clone()))
         .with_memory_only(true);
 
     // 1. initialize appends CodeGraph skeleton + context_search hint
@@ -794,6 +794,21 @@ fn context_search_enforces_20pct_guardrail_quota_and_fuses_codegraph_with_caller
     assert_eq!(body["codegraphAvailable"], true);
     assert_eq!(body["codeSymbols"].as_array().map(Vec::len), Some(1));
     assert_eq!(body["topCallers"].as_array().map(Vec::len), Some(1));
+    {
+        let st = mock.state.borrow();
+        assert_eq!(
+            st.codegraph_search_with_callers_calls, 1,
+            "context_search must use single-snapshot search_with_callers once"
+        );
+        assert_eq!(
+            st.codegraph_search_calls, 0,
+            "context_search must not make separate search + callers sync roundtrips"
+        );
+        assert_eq!(
+            st.codegraph_callers_calls, 0,
+            "context_search must not make separate callers sync roundtrips"
+        );
+    }
 
     // 3. codegraph_* tools enforce bound projectRoot and reject cross-project escape
     for (id, tool, args) in [

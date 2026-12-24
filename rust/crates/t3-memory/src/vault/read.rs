@@ -29,6 +29,17 @@ impl MemoryVault {
         identity: &VerifiedProjectIdentity,
         recent_limit: usize,
     ) -> T3Result<t3_protocol::memory::SearchResponse> {
+        self.session_start_scoped_with_identity(identity, ScopeFilter::Auto, recent_limit)
+    }
+
+    /// Loads active verified project memories for session-start / guardrail backfill
+    /// while strictly honoring the caller's [`ScopeFilter`].
+    pub fn session_start_scoped_with_identity(
+        &self,
+        identity: &VerifiedProjectIdentity,
+        scope_filter: ScopeFilter,
+        recent_limit: usize,
+    ) -> T3Result<t3_protocol::memory::SearchResponse> {
         let bound = self.bind_from_verified_identity(identity, None)?;
         let db = self.lock_db()?;
         let owners = assert_project_rows_bound(
@@ -45,7 +56,7 @@ impl MemoryVault {
                 "",
                 &bound,
                 &owners,
-                ScopeFilter::Auto,
+                scope_filter,
                 None,
                 None,
             );
