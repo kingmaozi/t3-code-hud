@@ -432,6 +432,7 @@ export function mergeUsageLimitProviders(
   providers: RendererSingleProviderQuota[],
   sources: unknown[],
   externalProviders: RendererSingleProviderQuota[] = [],
+  now: number = Date.now(),
 ): RendererSingleProviderQuota[] {
   const providerKey = (provider: Partial<RendererSingleProviderQuota> | null | undefined): string =>
     String(provider?.instanceId || provider?.providerInstanceId || provider?.driver || "").toLowerCase();
@@ -529,10 +530,93 @@ export function mergeUsageLimitProviders(
   }
   for (const provider of externalProviders) {
     const key = providerKey(provider);
-    if (!key || [...byInstance].some(([id, entry]) => entry.windows.size && (id === key || (key.includes("devin") && id.includes("devin"))))) {
+    const isMuse = driverKey(provider) === "muse" || key === "muse";
+    if (!isMuse) {
+      if (!key || [...byInstance].some(([id, entry]) => entry.windows.size && (id === key || (key.includes("devin") && id.includes("devin"))))) {
+        continue;
+      }
+      add(provider);
       continue;
     }
-    add(provider);
+    if (!key) continue;
+    const isSessionLike = (w: RendererQuotaWindow): boolean => {
+      const kindLow = String(w.kind || "").trim().toLowerCase();
+      const labelId = String(w.label || w.id || "");
+      return (
+        !isMonthlyWindow(w) &&
+        kindLow !== "weekly" &&
+        kindLow !== "daily" &&
+        w.windowDurationMins !== 1440 &&
+        !/weekly|周|daily|日额度/i.test(labelId)
+      );
+    };
+    const extWindows = (Array.isArray(provider.usageLimits?.windows) ? provider.usageLimits.windows : []).filter(
+      (win) => Number.isFinite(win?.usedPercent) && win.usedPercent >= 0 && win.usedPercent <= 100,
+    );
+    if (!extWindows.length) continue;
+    const extCheckedAt = timestamp(provider.usageLimits?.checkedAt ?? provider.checkedAt) ?? 0;
+    const existingEntry =
+      byInstance.get(key) || [...byInstance.values()].find((entry) => driverKey(entry.provider) === "muse") || null;
+    if (!existingEntry || !existingEntry.windows.size) {
+      add(provider);
+      continue;
+    }
+    let changed = false;
+    for (const extWin of extWindows) {
+      const extSampleTime = timestamp(extWin.checkedAt) ?? extCheckedAt;
+      let match: [string, { window: RendererQuotaWindow; checkedAt: number }] | undefined;
+      let sessionMatches: Array<[string, { window: RendererQuotaWindow; checkedAt: number }]> = [];
+      if (isSessionLike(extWin)) {
+        sessionMatches = [...existingEntry.windows.entries()]
+          .filter(([, sample]) => isSessionLike(sample.window))
+          .sort((a, b) => {
+            if (b[1].checkedAt !== a[1].checkedAt) return b[1].checkedAt - a[1].checkedAt;
+            return (b[1].window.windowDurationMins != null ? 1 : 0) - (a[1].window.windowDurationMins != null ? 1 : 0);
+          });
+        match = sessionMatches[0];
+      } else {
+        const targetKey = windowKey(extWin, "");
+        const prevSample = existingEntry.windows.get(targetKey);
+        if (prevSample) match = [targetKey, prevSample];
+      }
+      if (!match) {
+        existingEntry.windows.set(windowKey(extWin, ""), { window: extWin, checkedAt: extSampleTime });
+        changed = true;
+        continue;
+      }
+      const [prevKey, prevSample] = match;
+      const prevResetMs = parseQuotaResetMs(prevSample.window.resetsAt);
+      const extResetMs = parseQuotaResetMs(extWin.resetsAt);
+      const prevExpiredAndExtFresh = prevResetMs != null && prevResetMs < now - 60_000 && extResetMs != null && extResetMs > now;
+      const isFresher = extSampleTime > prevSample.checkedAt || prevExpiredAndExtFresh;
+      if (!isFresher) continue;
+      const nativeDuration =
+        prevSample.window.windowDurationMins != null
+          ? prevSample.window.windowDurationMins
+          : sessionMatches.find(([, sample]) => sample.window.windowDurationMins != null)?.[1].window.windowDurationMins;
+      const mergedWin: RendererQuotaWindow =
+        nativeDuration != null ? { ...extWin, windowDurationMins: nativeDuration } : extWin;
+      const nextKey = windowKey(mergedWin, "");
+      if (sessionMatches.length) {
+        for (const [k] of sessionMatches) existingEntry.windows.delete(k);
+      }
+      if (prevKey !== nextKey) existingEntry.windows.delete(prevKey);
+      existingEntry.windows.set(nextKey, { window: mergedWin, checkedAt: Math.max(extSampleTime, prevSample.checkedAt) });
+      changed = true;
+    }
+    if (changed && existingEntry.provider) {
+      if (extCheckedAt > existingEntry.checkedAt) existingEntry.checkedAt = extCheckedAt;
+      const prevCheckedAt = existingEntry.provider.usageLimits?.checkedAt;
+      existingEntry.provider = {
+        ...existingEntry.provider,
+        planName: existingEntry.provider.planName || provider.planName,
+        usageLimits: {
+          ...existingEntry.provider.usageLimits,
+          checkedAt: timestamp(prevCheckedAt) != null && timestamp(prevCheckedAt)! >= extCheckedAt ? prevCheckedAt : extCheckedAt || prevCheckedAt,
+          windows: existingEntry.provider.usageLimits.windows,
+        },
+      };
+    }
   }
   return [...byInstance.values()]
     .filter((entry): entry is Required<MergedProviderBucket> => Boolean(entry.provider) && entry.windows.size > 0)
@@ -592,7 +676,7 @@ export function readHudQuotaProviders(
   const eligible = environmentId
     ? externalProviders
     : externalProviders.filter((provider) => String(provider?.driver || "").toLowerCase() !== "antigravity");
-  return mergeUsageLimitProviders(current, [], eligible);
+  return mergeUsageLimitProviders(current, [], eligible, now);
 }
 
 export function computeQuotaAndContext(stats: StatsSnapshot | null | undefined): ComputedQuotaAndContext {

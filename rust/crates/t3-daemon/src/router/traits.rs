@@ -9,8 +9,8 @@ use std::time::Instant;
 use t3_control::{
     AgyCommandRunner, ArtifactAccessService, ExternalQuotaAggregator, ExternalQuotaRequest,
     ExternalQuotaResponse, GuardianManager, GuardianStatus, HttpTransport, HudUpdater,
-    LaunchdBackend, ProcessEnvInspector, TaskBoard, TelemetryGuardService, TelemetryGuardStatus,
-    UpdateApplyResult, UpdateCheckResult, UpdaterRuntime,
+    LaunchdBackend, MuseCommandRunner, ProcessEnvInspector, TaskBoard, TelemetryGuardService,
+    TelemetryGuardStatus, UpdateApplyResult, UpdateCheckResult, UpdaterRuntime,
 };
 use t3_core::{T3Error, T3Result};
 use t3_memory::{EmbedProvider, MemoryVault};
@@ -50,11 +50,12 @@ pub trait QuotaDispatch: Send + Sync {
     }
 }
 
-impl<R, TD, TO> QuotaDispatch for ExternalQuotaAggregator<R, TD, TO>
+impl<R, TD, TO, TM> QuotaDispatch for ExternalQuotaAggregator<R, TD, TO, TM>
 where
     R: AgyCommandRunner + 'static,
     TD: HttpTransport + 'static,
     TO: HttpTransport + 'static,
+    TM: MuseCommandRunner + 'static,
 {
     fn read_external_quotas(&self, req: &ExternalQuotaRequest) -> ExternalQuotaResponse {
         ExternalQuotaAggregator::read_external_quotas(self, req)

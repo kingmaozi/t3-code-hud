@@ -1036,9 +1036,10 @@ mod tests {
     use t3_control::{
         AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, DevinQuotaConfig, DevinQuotaReader,
         ExternalQuotaAggregator, GuardianConfig, GuardianManager, HudUpdater, HudUpdaterConfig,
-        MockAgyCommandRunner, MockHttpTransport, MockLaunchd, MockProcessEnvInspector,
-        OpencodeGoQuotaConfig, OpencodeGoQuotaReader, TaskBoard, TaskBoardConfig,
-        TelemetryGuardConfig, TelemetryGuardService, UnavailableUpdaterRuntime,
+        MockAgyCommandRunner, MockHttpTransport, MockLaunchd, MockMuseCommandRunner,
+        MockProcessEnvInspector, MuseQuotaConfig, MuseQuotaReader, OpencodeGoQuotaConfig,
+        OpencodeGoQuotaReader, TaskBoard, TaskBoardConfig, TelemetryGuardConfig,
+        TelemetryGuardService, UnavailableUpdaterRuntime,
     };
     use t3_memory::{EmbedProvider, MemoryVault, NoopEmbedProvider};
     use t3_plugin_host::PluginHost;
@@ -1105,6 +1106,13 @@ mod tests {
             OpencodeGoQuotaReader::new(
                 OpencodeGoQuotaConfig::with_home_dir(root),
                 MockHttpTransport::new(),
+            ),
+            MuseQuotaReader::new(
+                MuseQuotaConfig {
+                    bin_path_override: Some(root.join("__no_muse_bin__")),
+                    ..MuseQuotaConfig::with_home_dir(root)
+                },
+                MockMuseCommandRunner::default(),
             ),
         ));
         let telemetry_guard: Arc<dyn TelemetryGuardDispatch> =

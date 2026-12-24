@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -9,6 +10,12 @@ use crate::http_transport::{HttpRequest, HttpResponse, HttpTransport, MockHttpTr
 
 use super::tests_agy::{TempDir, setup_fake_agy_fixture};
 use super::*;
+
+fn no_muse_reader(home: &Path) -> MuseQuotaReader<MockMuseCommandRunner> {
+    let mut cfg = MuseQuotaConfig::with_home_dir(home);
+    cfg.bin_path_override = Some(home.join("__no_muse_bin__"));
+    MuseQuotaReader::new(cfg, MockMuseCommandRunner::default())
+}
 
 #[test]
 fn devin_opencode_and_external_quota_aggregator_respect_native_and_remote_skips() -> T3Result<()> {
@@ -76,6 +83,7 @@ fn devin_opencode_and_external_quota_aggregator_respect_native_and_remote_skips(
         AgyQuotaReader::new(agy_cfg, MockAgyCommandRunner::new()),
         DevinQuotaReader::new(devin_cfg, devin_http),
         OpencodeGoQuotaReader::new(oc_cfg, oc_http),
+        no_muse_reader(&dir.0),
     );
 
     // 1. Local with native AGY present -> skips AGY, returns Devin + OpenCode Go.
@@ -402,6 +410,7 @@ fn agy_cooldown_skips_manual_and_forced_probe_with_zero_wait() -> T3Result<()> {
             OpencodeGoQuotaConfig::with_home_dir(&dir.0),
             MockHttpTransport::new(),
         ),
+        no_muse_reader(&dir.0),
     );
     let manual = ExternalQuotaRequest {
         manual_agy_probe: true,
@@ -480,6 +489,7 @@ fn manual_probe_timeout_returns_pending_until_background_cache_is_persisted() ->
             OpencodeGoQuotaConfig::with_home_dir(&dir.0),
             MockHttpTransport::new(),
         ),
+        no_muse_reader(&dir.0),
     );
     let force_only = ExternalQuotaRequest {
         force: true,
@@ -601,6 +611,7 @@ fn agy_latch_failure_keeps_other_provider_quotas() -> T3Result<()> {
         agy,
         DevinQuotaReader::new(d, devin),
         OpencodeGoQuotaReader::new(o, opencode),
+        no_muse_reader(&dir.0),
     );
     for manual_agy_probe in [true, false] {
         let res = agg.read_external_quotas(&ExternalQuotaRequest {
@@ -649,6 +660,7 @@ fn short_leader_does_not_truncate_shared_quota_requests() -> T3Result<()> {
         AgyQuotaReader::new(agy, MockAgyCommandRunner::new()),
         DevinQuotaReader::new(d, TimedTransport(devin_tx)),
         OpencodeGoQuotaReader::new(o, TimedTransport(opencode_tx)),
+        no_muse_reader(&dir.0),
     );
     thread::scope(|s| -> T3Result<()> {
         let leader = s.spawn(|| {
@@ -713,6 +725,7 @@ fn expired_provider_fails_the_aggregate_even_before_caller_deadline() -> T3Resul
             AgyQuotaReader::new(agy, MockAgyCommandRunner::new()),
             DevinQuotaReader::new(d, devin),
             OpencodeGoQuotaReader::new(o, opencode),
+            no_muse_reader(&dir.0),
         );
         let result = agg.read_external_quotas(&ExternalQuotaRequest {
             timeout_ms: Some(2000),
@@ -759,6 +772,7 @@ fn ordinary_quota_parallel_singleflight_with_independent_deadlines() -> T3Result
         AgyQuotaReader::new(agy, MockAgyCommandRunner::new()),
         DevinQuotaReader::new(d, http.clone()),
         OpencodeGoQuotaReader::new(o, http),
+        no_muse_reader(&dir.0),
     );
     let req = ExternalQuotaRequest {
         timeout_ms: Some(900),
@@ -821,5 +835,642 @@ fn ordinary_quota_parallel_singleflight_with_independent_deadlines() -> T3Result
     assert!(late.ok);
     assert_eq!(late.providers.len(), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 4);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Muse (`muse usage --json`) reader
+// ---------------------------------------------------------------------------
+
+fn write_fake_muse_bin(dir: &Path) -> T3Result<PathBuf> {
+    let bin = dir.join("muse");
+    fs::write(&bin, b"#!/bin/sh\nexit 0\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(bin)
+}
+
+fn muse_cfg_with_bin(dir: &Path, bin: PathBuf, clock: Arc<AtomicU64>) -> MuseQuotaConfig {
+    let mut cfg = MuseQuotaConfig::with_home_dir(dir);
+    cfg.bin_path_override = Some(bin);
+    cfg.check_t3_enabled = false;
+    cfg.clock = Arc::new(move || clock.load(Ordering::SeqCst));
+    cfg
+}
+
+fn muse_ok(stdout: String) -> MuseCliOutput {
+    MuseCliOutput {
+        exit_code: Some(0),
+        stdout,
+        stderr: String::new(),
+        timed_out: false,
+        overflowed: false,
+    }
+}
+
+fn muse_usage_json(used: u32, weekly: u32) -> String {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "allowance": {
+            "tier": "Muse Code Power Usage",
+            "window": { "usedPercent": used, "resetsAtMs": 1798123587000u64 },
+            "weekly": { "usedPercent": weekly, "resetsAtMs": 1798416000000u64 },
+            "asOfMs": 1798123420173u64,
+            "source": "mint"
+        },
+        "reason": null,
+        "hint": null
+    })
+    .to_string()
+}
+
+#[test]
+fn muse_normalize_usage_json_defaults_and_explicit_duration() {
+    let data: serde_json::Value =
+        serde_json::from_str(&muse_usage_json(8, 29)).unwrap_or(serde_json::Value::Null);
+    let provider_opt = normalize_muse_usage_response(&data, 111);
+    assert!(provider_opt.is_some());
+    let Some(provider) = provider_opt else {
+        return;
+    };
+    assert_eq!(provider.instance_id, "muse");
+    assert_eq!(provider.driver, "muse");
+    assert_eq!(provider.display_name, "Muse");
+    assert_eq!(provider.plan_name.as_deref(), Some("Muse Code Power Usage"));
+    assert_eq!(provider.usage_limits.source.as_deref(), Some("muse-cli"));
+    assert_eq!(
+        provider.usage_limits.checked_at.as_deref(),
+        Some(crate::format_iso_utc(1798123420173).as_str())
+    );
+    let windows = &provider.usage_limits.windows;
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].id, "session");
+    assert_eq!(windows[0].kind, "session");
+    assert_eq!(windows[0].label, "Session");
+    assert_eq!(windows[0].used_percent, 8.0);
+    assert_eq!(windows[0].window_duration_mins, Some(300));
+    assert_eq!(
+        windows[0].resets_at.as_deref(),
+        Some(crate::format_iso_utc(1798123587000).as_str())
+    );
+    assert_eq!(windows[1].id, "weekly");
+    assert_eq!(windows[1].kind, "weekly");
+    assert_eq!(windows[1].used_percent, 29.0);
+    assert_eq!(windows[1].window_duration_mins, Some(10080));
+
+    // Explicit durations are preserved; remainingPercent converts to used.
+    let explicit = serde_json::json!({
+        "allowance": {
+            "tier": "  ",
+            "window": { "remainingPercent": 75, "windowDurationMins": 240 },
+            "weekly": { "used_percent": 10.5, "durationMins": 20160 },
+            "asOfMs": 1798123420173u64
+        }
+    });
+    let p2_opt = normalize_muse_usage_response(&explicit, 222);
+    assert!(p2_opt.is_some());
+    let Some(p2) = p2_opt else {
+        return;
+    };
+    assert_eq!(p2.plan_name, None);
+    assert_eq!(p2.usage_limits.windows[0].used_percent, 25.0);
+    assert_eq!(p2.usage_limits.windows[0].window_duration_mins, Some(240));
+    assert_eq!(p2.usage_limits.windows[1].used_percent, 10.5);
+    assert_eq!(p2.usage_limits.windows[1].window_duration_mins, Some(20160));
+
+    // allowance null / missing yields no provider.
+    assert!(normalize_muse_usage_response(&serde_json::json!({"allowance": null}), 1).is_none());
+    assert!(normalize_muse_usage_response(&serde_json::json!({"schemaVersion": 1}), 1).is_none());
+}
+
+#[test]
+fn muse_parse_usage_json_skips_upgrade_notice_line() {
+    let body = format!(
+        "A new version of muse is available (run `muse upgrade`).\n{}\n",
+        muse_usage_json(8, 29)
+    );
+    let parsed = parse_muse_usage_json(&body).unwrap_or(serde_json::Value::Null);
+    assert!(
+        parsed
+            .get("allowance")
+            .is_some_and(serde_json::Value::is_object)
+    );
+    let provider_opt = normalize_muse_usage_response(&parsed, 1);
+    assert!(provider_opt.is_some());
+    let Some(provider) = provider_opt else {
+        return;
+    };
+    assert_eq!(provider.usage_limits.windows[0].used_percent, 8.0);
+
+    // Plain whole-document JSON also parses.
+    let plain = parse_muse_usage_json(&muse_usage_json(1, 2)).unwrap_or(serde_json::Value::Null);
+    assert!(plain.get("allowance").is_some());
+    assert!(parse_muse_usage_json("no json here").is_none());
+}
+
+#[test]
+fn muse_reader_ttl_cache_and_force_bypass() -> T3Result<()> {
+    let dir = TempDir::new("muse-ttl")?;
+    let bin = write_fake_muse_bin(&dir.0)?;
+    let clock = Arc::new(AtomicU64::new(1_760_000_000_000));
+    let runner = MockMuseCommandRunner::new();
+    runner.push_output(muse_ok(muse_usage_json(8, 29)));
+    runner.push_output(muse_ok(
+        "upgrade notice line\n".to_owned() + &muse_usage_json(20, 40),
+    ));
+    let reader = MuseQuotaReader::new(
+        muse_cfg_with_bin(&dir.0, bin.clone(), Arc::clone(&clock)),
+        runner,
+    );
+
+    let r1 = reader.read_muse_quota(false);
+    assert!(r1.ok && r1.available && !r1.cached && !r1.stale);
+    assert_eq!(
+        r1.provider
+            .as_ref()
+            .map(|p| p.usage_limits.windows[0].used_percent),
+        Some(8.0)
+    );
+    assert_eq!(reader.runner().call_count(), 1);
+    let calls = reader.runner().calls();
+    assert_eq!(calls[0].args, vec!["usage", "--json"]);
+    assert!(calls[0].stdin_closed);
+    assert_eq!(calls[0].bin_path, bin);
+    assert_eq!(
+        calls[0].env.get("HOME").map(String::as_str),
+        Some(dir.0.to_string_lossy().as_ref())
+    );
+    assert_eq!(calls[0].env.get("NO_COLOR").map(String::as_str), Some("1"));
+    assert_eq!(calls[0].env.get("CI").map(String::as_str), Some("1"));
+
+    // Within the 90s TTL the runner is not invoked again.
+    clock.fetch_add(MUSE_CACHE_TTL_MS - 1, Ordering::SeqCst);
+    let r2 = reader.read_muse_quota(false);
+    assert!(r2.cached && !r2.stale && r2.available);
+    assert_eq!(reader.runner().call_count(), 1);
+
+    // force=true bypasses the TTL (and tolerates the upgrade-notice line).
+    let r3 = reader.read_muse_quota(true);
+    assert!(!r3.cached && r3.available);
+    assert_eq!(
+        r3.provider
+            .as_ref()
+            .map(|p| p.usage_limits.windows[0].used_percent),
+        Some(20.0)
+    );
+    assert_eq!(reader.runner().call_count(), 2);
+    Ok(())
+}
+
+#[test]
+fn muse_reader_backoff_stale_allowance_null_and_force() -> T3Result<()> {
+    let dir = TempDir::new("muse-backoff")?;
+    let bin = write_fake_muse_bin(&dir.0)?;
+    let clock = Arc::new(AtomicU64::new(1_760_000_000_000));
+    let start = clock.load(Ordering::SeqCst);
+    let runner = MockMuseCommandRunner::new();
+    runner.push_output(muse_ok(muse_usage_json(8, 29)));
+    runner.push_output(MuseCliOutput {
+        exit_code: Some(1),
+        stdout: String::new(),
+        stderr: "boom".to_owned(),
+        timed_out: false,
+        overflowed: false,
+    });
+    runner.push_output(muse_ok(muse_usage_json(33, 50)));
+    runner.push_output(muse_ok(
+        serde_json::json!({"schemaVersion": 1, "allowance": null, "reason": "signed_out"})
+            .to_string(),
+    ));
+    runner.push_output(MuseCliOutput {
+        exit_code: Some(1),
+        ..Default::default()
+    });
+    let reader = MuseQuotaReader::new(muse_cfg_with_bin(&dir.0, bin, Arc::clone(&clock)), runner);
+
+    let r1 = reader.read_muse_quota(false);
+    assert!(r1.available);
+    assert_eq!(reader.runner().call_count(), 1);
+
+    // Past TTL, transient failure keeps the old provider as stale.
+    clock.store(start + MUSE_CACHE_TTL_MS + 1, Ordering::SeqCst);
+    let r2 = reader.read_muse_quota(false);
+    assert!(r2.ok && r2.cached && r2.stale && r2.available);
+    assert_eq!(
+        r2.provider
+            .as_ref()
+            .map(|p| p.usage_limits.windows[0].used_percent),
+        Some(8.0)
+    );
+    assert_eq!(reader.runner().call_count(), 2);
+
+    // Inside the 300s error backoff the runner is suppressed, stale served.
+    let r3 = reader.read_muse_quota(false);
+    assert!(r3.cached && r3.stale && r3.available);
+    assert_eq!(reader.runner().call_count(), 2);
+
+    // force=true bypasses the backoff.
+    let r4 = reader.read_muse_quota(true);
+    assert!(r4.available && !r4.cached && !r4.stale);
+    assert_eq!(
+        r4.provider
+            .as_ref()
+            .map(|p| p.usage_limits.windows[0].used_percent),
+        Some(33.0)
+    );
+    assert_eq!(reader.runner().call_count(), 3);
+
+    // Explicit allowance:null clears the cached provider.
+    clock.fetch_add(MUSE_CACHE_TTL_MS + 1, Ordering::SeqCst);
+    let r5 = reader.read_muse_quota(false);
+    assert!(r5.ok && !r5.available && r5.provider.is_none() && !r5.stale);
+    assert_eq!(reader.runner().call_count(), 4);
+
+    // After the cleared cache a further failure has no stale fallback.
+    clock.fetch_add(MUSE_ERROR_BACKOFF_MS + 1, Ordering::SeqCst);
+    let r6 = reader.read_muse_quota(false);
+    assert!(r6.ok && !r6.available && r6.provider.is_none() && !r6.stale);
+    assert_eq!(reader.runner().call_count(), 5);
+    Ok(())
+}
+
+#[test]
+fn muse_reader_cli_missing_and_t3_disabled_fail_open() -> T3Result<()> {
+    let dir = TempDir::new("muse-missing")?;
+    let bin = write_fake_muse_bin(&dir.0)?;
+    let clock = Arc::new(AtomicU64::new(1_760_000_000_000));
+
+    // Override pointing at a nonexistent binary: fail-open, runner untouched.
+    let mut missing_cfg =
+        muse_cfg_with_bin(&dir.0, dir.0.join("__no_muse_bin__"), Arc::clone(&clock));
+    missing_cfg.check_t3_enabled = false;
+    let missing = MuseQuotaReader::new(missing_cfg, MockMuseCommandRunner::default());
+    let r = missing.read_muse_quota(false);
+    assert!(r.ok && !r.available && !r.cached && !r.stale);
+    assert_eq!(r.reason.as_deref(), Some("muse_cli_not_found"));
+    assert_eq!(missing.runner().call_count(), 0);
+
+    // Disabled in T3 settings (both providers and providerInstances maps).
+    let ud = dir.0.join(".t3").join("userdata");
+    fs::create_dir_all(&ud)?;
+    for settings in [
+        r#"{"providers":{"muse":{"enabled":false}}}"#,
+        r#"{"providerInstances":{"muse":{"enabled":false}}}"#,
+    ] {
+        fs::write(ud.join("settings.json"), settings)?;
+        let mut cfg = muse_cfg_with_bin(&dir.0, bin.clone(), Arc::clone(&clock));
+        cfg.check_t3_enabled = true;
+        cfg.user_data_dir = Some(ud.clone());
+        let runner = MockMuseCommandRunner::new();
+        runner.push_output(muse_ok(muse_usage_json(8, 29)));
+        let reader = MuseQuotaReader::new(cfg, runner);
+        let r = reader.read_muse_quota(false);
+        assert!(r.ok && !r.available);
+        assert_eq!(r.reason.as_deref(), Some("disabled"));
+        assert_eq!(reader.runner().call_count(), 0);
+    }
+
+    // Enabled in settings: probes normally.
+    fs::write(
+        ud.join("settings.json"),
+        r#"{"providers":{"muse":{"enabled":true}}}"#,
+    )?;
+    let mut cfg = muse_cfg_with_bin(&dir.0, bin, Arc::clone(&clock));
+    cfg.check_t3_enabled = true;
+    cfg.user_data_dir = Some(ud);
+    let runner = MockMuseCommandRunner::new();
+    runner.push_output(muse_ok(muse_usage_json(8, 29)));
+    let reader = MuseQuotaReader::new(cfg, runner);
+    let r = reader.read_muse_quota(false);
+    assert!(r.available);
+    assert_eq!(reader.runner().call_count(), 1);
+    Ok(())
+}
+
+#[test]
+fn muse_aggregator_local_coexists_and_remote_skips() -> T3Result<()> {
+    let dir = TempDir::new("muse-agg")?;
+    let clock = Arc::new(AtomicU64::new(1_760_000_000_000));
+    let agy_cfg = setup_fake_agy_fixture(&dir.0, Arc::clone(&clock))?;
+
+    let devin_dir = dir.0.join(".local").join("share").join("devin");
+    fs::create_dir_all(&devin_dir)?;
+    fs::write(
+        devin_dir.join("credentials.toml"),
+        "windsurf_api_key = \"devin-key-1\"\n",
+    )?;
+    let oc_dir = dir.0.join(".local").join("share").join("opencode");
+    fs::create_dir_all(&oc_dir)?;
+    fs::write(
+        oc_dir.join("auth.json"),
+        r#"{"opencode-go":{"key":"oc-1"}}"#,
+    )?;
+
+    let devin_http = MockHttpTransport::new();
+    devin_http.push_json(
+        200,
+        &serde_json::json!({
+            "userStatus": { "planStatus": {
+                "planInfo": { "planName": "Team" },
+                "weeklyQuotaRemainingPercent": 60
+            }}
+        }),
+    );
+    let oc_http = MockHttpTransport::new();
+    oc_http.push_json(
+        200,
+        &serde_json::json!({"usage": {"weekly": {"percent": 10}}}),
+    );
+
+    let mut devin_cfg = DevinQuotaConfig::with_home_dir(&dir.0);
+    devin_cfg.check_t3_enabled = false;
+    devin_cfg.clock = Arc::new({
+        let c = Arc::clone(&clock);
+        move || c.load(Ordering::SeqCst)
+    });
+    let mut oc_cfg = OpencodeGoQuotaConfig::with_home_dir(&dir.0);
+    oc_cfg.check_t3_enabled = false;
+    oc_cfg.clock = Arc::new({
+        let c = Arc::clone(&clock);
+        move || c.load(Ordering::SeqCst)
+    });
+
+    let bin = write_fake_muse_bin(&dir.0)?;
+    let muse_runner = MockMuseCommandRunner::new();
+    muse_runner.push_output(muse_ok(muse_usage_json(8, 29)));
+    let muse_handle = muse_runner.clone();
+    let muse_reader = MuseQuotaReader::new(
+        muse_cfg_with_bin(&dir.0, bin, Arc::clone(&clock)),
+        muse_runner,
+    );
+
+    let local_env = "11111111-2222-4333-8444-555555555555";
+    let agg = ExternalQuotaAggregator::new(
+        local_env,
+        AgyQuotaReader::new(agy_cfg, MockAgyCommandRunner::new()),
+        DevinQuotaReader::new(devin_cfg, devin_http),
+        OpencodeGoQuotaReader::new(oc_cfg, oc_http),
+        muse_reader,
+    );
+
+    let local = agg.read_external_quotas(&ExternalQuotaRequest {
+        timeout_ms: None,
+        force: false,
+        manual_agy_probe: false,
+        environment_id: Some(local_env.to_owned()),
+        observed_env_id: Some(local_env.to_owned()),
+        skip_local_agy: false,
+        has_native_agy_quota: false,
+    });
+    assert!(local.ok, "{local:?}");
+    let drivers: Vec<&str> = local.providers.iter().map(|p| p.driver.as_str()).collect();
+    assert_eq!(drivers, vec!["devin", "opencode", "muse"]);
+    assert_eq!(local.providers[2].instance_id, "muse");
+    assert_eq!(local.providers[2].usage_limits.windows[0].used_percent, 8.0);
+    assert_eq!(muse_handle.call_count(), 1);
+
+    // Remote environment: local Muse CLI is strictly skipped.
+    let remote = agg.read_external_quotas(&ExternalQuotaRequest {
+        timeout_ms: None,
+        force: false,
+        manual_agy_probe: false,
+        environment_id: Some("99999999-2222-4333-8444-555555555555".to_owned()),
+        observed_env_id: None,
+        skip_local_agy: false,
+        has_native_agy_quota: false,
+    });
+    assert!(remote.ok, "{remote:?}");
+    assert!(remote.providers.iter().all(|p| p.driver != "muse"));
+    assert_eq!(muse_handle.call_count(), 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn muse_system_runner_kills_pipe_holding_grandchild_after_leader_exit() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    // Leader spawns a background grandchild inheriting stdout, prints, exits.
+    // The reader threads must not block forever on the still-open pipe.
+    let invocation = MuseCliInvocation {
+        bin_path: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_owned(),
+            "(sleep 30) & printf \"{}\" ; exit 0".to_owned(),
+        ],
+        env: std::collections::BTreeMap::new(),
+        timeout: Duration::from_millis(200),
+        max_bytes: 64 * 1024,
+        stdin_closed: true,
+    };
+    let (tx, rx) = mpsc::channel();
+    let start = Instant::now();
+    thread::spawn(move || {
+        let out = SystemMuseCommandRunner.run(&invocation);
+        let _ = tx.send(out);
+    });
+    let result = rx.recv_timeout(Duration::from_secs(2));
+    assert!(
+        result.is_ok(),
+        "SystemMuseCommandRunner blocked past deadline on pipe-holding grandchild"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "runner took {:?}",
+        start.elapsed()
+    );
+    let mut runner_error: Option<String> = None;
+    let out = match result {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            runner_error = Some(e.to_string());
+            MuseCliOutput::default()
+        }
+        Err(_) => MuseCliOutput::default(),
+    };
+    assert!(runner_error.is_none(), "runner errored: {runner_error:?}");
+    assert!(out.timed_out);
+    assert_eq!(out.exit_code, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn muse_system_runner_unblocks_detached_setsid_pipe_holder_at_deadline() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    // Grandchild calls setsid() to leave the child's process group while keeping
+    // stdout open for 2s. A blocking reader join() hangs for the full 2s; a
+    // poll()-bounded runner must return near the 150ms deadline without hanging.
+    let invocation = MuseCliInvocation {
+        bin_path: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_owned(),
+            "(/usr/bin/perl -MPOSIX -e 'POSIX::setsid(); sleep 2') & printf \"{}\" ; exit 0"
+                .to_owned(),
+        ],
+        env: std::collections::BTreeMap::new(),
+        timeout: Duration::from_millis(150),
+        max_bytes: 64 * 1024,
+        stdin_closed: true,
+    };
+    let (tx, rx) = mpsc::channel();
+    let start = Instant::now();
+    thread::spawn(move || {
+        let out = SystemMuseCommandRunner.run(&invocation);
+        let _ = tx.send(out);
+    });
+    let result = rx.recv_timeout(Duration::from_millis(900));
+    assert!(
+        result.is_ok(),
+        "SystemMuseCommandRunner blocked past deadline on detached setsid() pipe holder"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(900),
+        "runner took {:?}",
+        start.elapsed()
+    );
+    let mut runner_error: Option<String> = None;
+    let out = match result {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            runner_error = Some(e.to_string());
+            MuseCliOutput::default()
+        }
+        Err(_) => MuseCliOutput::default(),
+    };
+    assert!(runner_error.is_none(), "runner errored: {runner_error:?}");
+    assert!(out.timed_out);
+    assert_eq!(out.exit_code, None);
+}
+
+#[cfg(unix)]
+#[test]
+fn muse_system_runner_overflow_after_leader_exit_returns_overflowed() {
+    use std::time::{Duration, Instant};
+
+    // Leader exits immediately while a grandchild in the same process group
+    // floods stdout past max_bytes after 50ms. The main thread owns Child and
+    // must detect overflow, kill only surviving PGID members, and return cleanly.
+    let invocation = MuseCliInvocation {
+        bin_path: PathBuf::from("/bin/sh"),
+        args: vec![
+            "-c".to_owned(),
+            "(sleep 0.05; head -c 4096 /dev/zero | tr '\\0' 'a'; sleep 30) & exit 0".to_owned(),
+        ],
+        env: std::collections::BTreeMap::new(),
+        timeout: Duration::from_millis(1500),
+        max_bytes: 256,
+        stdin_closed: true,
+    };
+    let start = Instant::now();
+    let out = match SystemMuseCommandRunner.run(&invocation) {
+        Ok(out) => out,
+        Err(e) => {
+            assert_eq!(e.to_string(), "", "runner errored unexpectedly");
+            MuseCliOutput::default()
+        }
+    };
+    assert!(
+        start.elapsed() < Duration::from_millis(1200),
+        "runner took {:?}",
+        start.elapsed()
+    );
+    assert!(out.overflowed, "{out:?}");
+    assert!(!out.timed_out, "{out:?}");
+    assert_eq!(out.exit_code, None);
+    assert!(out.stdout.len() <= 256);
+}
+
+#[test]
+fn muse_reader_out_of_order_completion_does_not_overwrite_allowance_null() -> T3Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct GatedMuseRunner {
+        calls: Arc<AtomicU64>,
+        warmed: AtomicBool,
+        started_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl MuseCommandRunner for GatedMuseRunner {
+        fn run(&self, _invocation: &MuseCliInvocation) -> T3Result<MuseCliOutput> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.warmed.swap(false, Ordering::SeqCst) {
+                return Ok(muse_ok(muse_usage_json(8, 29)));
+            }
+            if n == 2 {
+                if let Ok(mut tx) = self.started_tx.lock()
+                    && let Some(sender) = tx.take()
+                {
+                    let _ = sender.send(());
+                }
+                if let Ok(mut rx) = self.release_rx.lock()
+                    && let Some(receiver) = rx.take()
+                {
+                    let _ = receiver.recv_timeout(Duration::from_secs(5));
+                }
+                return Ok(muse_ok(muse_usage_json(8, 29)));
+            }
+            Ok(muse_ok(
+                serde_json::json!({"schemaVersion": 1, "allowance": null}).to_string(),
+            ))
+        }
+    }
+
+    let dir = TempDir::new("muse-supersede")?;
+    let bin = write_fake_muse_bin(&dir.0)?;
+    let clock = Arc::new(AtomicU64::new(1_760_000_000_000));
+    let start_ms = clock.load(Ordering::SeqCst);
+    let calls = Arc::new(AtomicU64::new(0));
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let reader = Arc::new(MuseQuotaReader::new(
+        muse_cfg_with_bin(&dir.0, bin, Arc::clone(&clock)),
+        GatedMuseRunner {
+            calls: Arc::clone(&calls),
+            warmed: AtomicBool::new(true),
+            started_tx: Mutex::new(Some(started_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+        },
+    ));
+
+    // Warm the cache, then move past the TTL so thread A must actually run.
+    let warm = reader.read_muse_quota(false);
+    assert!(warm.available);
+    clock.store(start_ms + MUSE_CACHE_TTL_MS + 1, Ordering::SeqCst);
+
+    // Thread A (force=false) blocks inside the runner.
+    let reader_a = Arc::clone(&reader);
+    let thread_a = thread::spawn(move || reader_a.read_muse_quota(false));
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|e| T3Error::Other(e.to_string()))?;
+
+    // Thread B (force=true) completes first with allowance:null: clears the
+    // cache and installs the 300s error backoff.
+    let b = reader.read_muse_quota(true);
+    assert!(b.ok && !b.available && b.provider.is_none());
+
+    // Release the stale thread A: its older success must NOT be committed.
+    release_tx
+        .send(())
+        .map_err(|e| T3Error::Other(e.to_string()))?;
+    let a = thread_a
+        .join()
+        .map_err(|_| T3Error::Other("thread A panicked".to_owned()))?;
+    assert_eq!(a.reason.as_deref(), Some("superseded"), "{a:?}");
+    assert!(!a.available && a.provider.is_none());
+
+    // Cache stays cleared and backoff stays installed: no new runner call.
+    let after = reader.read_muse_quota(false);
+    assert!(!after.available && after.provider.is_none(), "{after:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     Ok(())
 }

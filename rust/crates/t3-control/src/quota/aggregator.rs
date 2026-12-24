@@ -11,8 +11,9 @@ use crate::http_transport::HttpTransport;
 
 use super::agy::AgyQuotaReader;
 use super::devin::DevinQuotaReader;
+use super::muse::MuseQuotaReader;
 use super::opencode::OpencodeGoQuotaReader;
-use super::types::{AgyCommandRunner, QuotaProvider};
+use super::types::{AgyCommandRunner, MuseCommandRunner, QuotaProvider};
 
 /// Request payload aligned with `quota:external` in `src/backend.cjs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -80,6 +81,7 @@ struct FlightKey {
     manual: bool,
     skip_agy: bool,
     skip_opencode: bool,
+    skip_muse: bool,
     remote: bool,
     native: bool,
 }
@@ -111,17 +113,27 @@ impl Drop for Leader {
     }
 }
 
-/// Unified external quota aggregator coordinating Devin, AGY, and OpenCode Go.
-pub struct ExternalQuotaAggregator<R: AgyCommandRunner, TD: HttpTransport, TO: HttpTransport> {
+/// Unified external quota aggregator coordinating Devin, AGY, OpenCode Go, and Muse.
+pub struct ExternalQuotaAggregator<
+    R: AgyCommandRunner,
+    TD: HttpTransport,
+    TO: HttpTransport,
+    TM: MuseCommandRunner,
+> {
     local_env_id: String,
     agy: Arc<AgyQuotaReader<R>>,
     devin: Arc<DevinQuotaReader<TD>>,
     opencode_go: Arc<OpencodeGoQuotaReader<TO>>,
+    muse: Arc<MuseQuotaReader<TM>>,
     flights: Flights,
 }
 
-impl<R: AgyCommandRunner + 'static, TD: HttpTransport + 'static, TO: HttpTransport + 'static>
-    ExternalQuotaAggregator<R, TD, TO>
+impl<
+    R: AgyCommandRunner + 'static,
+    TD: HttpTransport + 'static,
+    TO: HttpTransport + 'static,
+    TM: MuseCommandRunner + 'static,
+> ExternalQuotaAggregator<R, TD, TO, TM>
 {
     /// Creates an aggregator with explicit local environment ID and sub-readers.
     #[must_use]
@@ -130,12 +142,14 @@ impl<R: AgyCommandRunner + 'static, TD: HttpTransport + 'static, TO: HttpTranspo
         agy: AgyQuotaReader<R>,
         devin: DevinQuotaReader<TD>,
         opencode_go: OpencodeGoQuotaReader<TO>,
+        muse: MuseQuotaReader<TM>,
     ) -> Self {
         Self {
             local_env_id: local_env_id.into(),
             agy: Arc::new(agy),
             devin: Arc::new(devin),
             opencode_go: Arc::new(opencode_go),
+            muse: Arc::new(muse),
             flights: Arc::default(),
         }
     }
@@ -188,6 +202,9 @@ impl<R: AgyCommandRunner + 'static, TD: HttpTransport + 'static, TO: HttpTranspo
             manual: req.manual_agy_probe,
             skip_agy,
             skip_opencode: skip_opencode_go,
+            // Same remote isolation as OpenCode Go: never spawn the local
+            // Muse CLI when the target/observed environment is not local.
+            skip_muse: skip_opencode_go,
             remote: is_remote_observed,
             native: skip_agy_for_native,
         };
@@ -232,18 +249,26 @@ impl<R: AgyCommandRunner + 'static, TD: HttpTransport + 'static, TO: HttpTranspo
         let devin = Arc::clone(&self.devin);
         let opencode = Arc::clone(&self.opencode_go);
         let agy = Arc::clone(&self.agy);
+        let muse = Arc::clone(&self.muse);
         let key = leader.key;
         let _worker = std::thread::Builder::new()
             .name("quota-flight".into())
             .spawn(move || {
-                let (devin, agy, opencode) = std::thread::scope(|scope| {
+                let (devin, agy, opencode, muse) = std::thread::scope(|scope| {
                     let d = scope.spawn(|| devin.read_devin_quota(key.force));
                     let o = scope.spawn(|| {
                         (!key.skip_opencode).then(|| opencode.read_opencode_go_quota(key.force))
                     });
+                    let m =
+                        scope.spawn(|| (!key.skip_muse).then(|| muse.read_muse_quota(key.force)));
                     let a = (!key.skip_agy)
                         .then(|| agy.read_for_rpc(key.manual, None, Arc::clone(&on_refresh)));
-                    (d.join().ok(), a, o.join().ok().flatten())
+                    (
+                        d.join().ok(),
+                        a,
+                        o.join().ok().flatten(),
+                        m.join().ok().flatten(),
+                    )
                 });
                 let response = &mut leader.response;
                 let ok = devin.as_ref().is_some_and(|d| d.ok)
@@ -271,6 +296,14 @@ impl<R: AgyCommandRunner + 'static, TD: HttpTransport + 'static, TO: HttpTranspo
                     && let Some(p) = o.provider
                 {
                     fresh |= !o.cached && !o.stale;
+                    response.providers.push(p);
+                }
+                // Muse is fail-open like AGY: its failure never lowers `ok`.
+                if let Some(m) = muse
+                    && m.available
+                    && let Some(p) = m.provider
+                {
+                    fresh |= !m.cached && !m.stale;
                     response.providers.push(p);
                 }
                 response.ok = ok;

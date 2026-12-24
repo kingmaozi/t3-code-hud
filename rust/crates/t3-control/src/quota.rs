@@ -10,6 +10,8 @@ mod agy_parse;
 mod agy_runner;
 mod agy_state;
 mod devin;
+mod muse;
+mod muse_runner;
 mod opencode;
 mod types;
 
@@ -32,6 +34,9 @@ pub use devin::{
     DevinCredentials, DevinQuotaConfig, DevinQuotaReader, normalize_devin_status_response,
     parse_devin_credentials_toml,
 };
+pub use muse::parse_muse_usage_json;
+pub use muse::{MuseQuotaConfig, MuseQuotaReader, normalize_muse_usage_response};
+pub use muse_runner::{MockMuseCommandRunner, SystemMuseCommandRunner};
 pub use opencode::{
     OpencodeGoQuotaConfig, OpencodeGoQuotaReader, normalize_opencode_go_usage_response,
 };
@@ -39,7 +44,8 @@ pub use types::{
     AGY_CACHE_TTL_MS, AGY_ERROR_BACKOFF_MS, AGY_LATCH_FILE, AGY_LOCK_FILE,
     AGY_SIGNED_OUT_BACKOFF_MS, AGY_STATE_FILE, AgyCliInvocation, AgyCliOutput, AgyCommandRunner,
     AgyProbeOptions, AgyQuotaResponse, DEVIN_CACHE_TTL_MS, DEVIN_DEFAULT_SERVER_URL,
-    DEVIN_ERROR_BACKOFF_MS, MIN_USAGE_CLI_VERSION, OPENCODE_GO_CACHE_TTL_MS,
+    DEVIN_ERROR_BACKOFF_MS, MIN_USAGE_CLI_VERSION, MUSE_CACHE_TTL_MS, MUSE_ERROR_BACKOFF_MS,
+    MuseCliInvocation, MuseCliOutput, MuseCommandRunner, OPENCODE_GO_CACHE_TTL_MS,
     OPENCODE_GO_ERROR_BACKOFF_MS, OPENCODE_GO_USAGE_URL, QuotaProvider, QuotaWindow,
     SUPPORTS_MANUAL_PROBE_GATE, SingleProviderQuotaResponse, UsageLimits,
 };

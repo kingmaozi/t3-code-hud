@@ -37,6 +37,12 @@ pub const OPENCODE_GO_CACHE_TTL_MS: u64 = 120_000;
 /// Default OpenCode Go error backoff (300s).
 pub const OPENCODE_GO_ERROR_BACKOFF_MS: u64 = 300_000;
 
+/// Default Muse (`muse usage --json`) cache TTL (90s).
+pub const MUSE_CACHE_TTL_MS: u64 = 90_000;
+/// Default Muse error backoff (300s).
+pub const MUSE_ERROR_BACKOFF_MS: u64 = 300_000;
+pub(super) const MUSE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
 pub(super) const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 pub(super) const AGY_STREAM_MAX_BYTES: usize = 256 * 1024;
 pub(super) const MAX_VERSION_OUTPUT_BYTES: usize = 64 * 1024;
@@ -217,6 +223,47 @@ impl SingleProviderQuotaResponse {
             provider: None,
         }
     }
+}
+
+/// Command invocation specification passed to [`MuseCommandRunner`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuseCliInvocation {
+    /// Verified Muse executable path.
+    pub bin_path: PathBuf,
+    /// Exact CLI arguments (`["usage", "--json"]`, no model turn).
+    pub args: Vec<String>,
+    /// Minimal allowlist non-interactive environment.
+    pub env: BTreeMap<String, String>,
+    /// Execution timeout.
+    pub timeout: Duration,
+    /// Maximum combined output bytes.
+    pub max_bytes: usize,
+    /// Must always be `true` (closed stdin).
+    pub stdin_closed: bool,
+}
+
+/// Captured result of running a Muse CLI command.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MuseCliOutput {
+    /// Process exit code if terminated normally.
+    pub exit_code: Option<i32>,
+    /// Captured stdout text.
+    pub stdout: String,
+    /// Captured stderr text.
+    pub stderr: String,
+    /// Whether the process timed out and was killed.
+    pub timed_out: bool,
+    /// Whether output exceeded `max_bytes`.
+    pub overflowed: bool,
+}
+
+/// Injectable command runner trait for Muse CLI probes.
+///
+/// Unit tests inject [`MockMuseCommandRunner`](super::MockMuseCommandRunner)
+/// and NEVER spawn a real `muse` binary.
+pub trait MuseCommandRunner: Send + Sync {
+    /// Runs a single bounded Muse CLI invocation (`usage --json`, no model turn).
+    fn run(&self, invocation: &MuseCliInvocation) -> T3Result<MuseCliOutput>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

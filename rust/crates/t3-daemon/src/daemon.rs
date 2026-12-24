@@ -19,11 +19,11 @@ use std::time::{Duration, Instant, SystemTime};
 use t3_control::{
     AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, CurlStdinTransport, DEFAULT_POLICY_PATH,
     DevinQuotaConfig, DevinQuotaReader, ExternalQuotaAggregator, GuardianConfig, GuardianManager,
-    HttpRequest, HttpResponse, HttpTransport, HudUpdater, HudUpdaterConfig,
-    NativeProcessEnvInspector, OpencodeGoQuotaConfig, OpencodeGoQuotaReader, RetentionPolicy,
-    SystemAgyCommandRunner, SystemLaunchd, TaskBoard, TaskBoardConfig, TelemetryGuardConfig,
-    TelemetryGuardService, UpdateCheckStatus, UpdateErrorCode, UpdaterRuntime,
-    read_t3_environment_id, run_retention_prune_with_cancel,
+    HttpRequest, HttpResponse, HttpTransport, HudUpdater, HudUpdaterConfig, MuseQuotaConfig,
+    MuseQuotaReader, NativeProcessEnvInspector, OpencodeGoQuotaConfig, OpencodeGoQuotaReader,
+    RetentionPolicy, SystemAgyCommandRunner, SystemLaunchd, SystemMuseCommandRunner, TaskBoard,
+    TaskBoardConfig, TelemetryGuardConfig, TelemetryGuardService, UpdateCheckStatus,
+    UpdateErrorCode, UpdaterRuntime, read_t3_environment_id, run_retention_prune_with_cancel,
 };
 use t3_core::{FlockGuard, SafePathGuard, T3Error, T3Result, normalize_project_root};
 use t3_memory::{
@@ -241,11 +241,15 @@ impl HubDaemon {
         let devin_reader = DevinQuotaReader::new(devin_cfg, CurlStdinTransport::default());
         let opencode_reader =
             OpencodeGoQuotaReader::new(opencode_cfg, CurlStdinTransport::default());
+        let mut muse_cfg = MuseQuotaConfig::with_home_dir(&config.home_dir);
+        muse_cfg.user_data_dir = Some(t3_userdata.clone());
+        let muse_reader = MuseQuotaReader::new(muse_cfg, SystemMuseCommandRunner);
         let quota_aggregator = Arc::new(ExternalQuotaAggregator::new(
             local_env_id,
             agy_reader,
             devin_reader,
             opencode_reader,
+            muse_reader,
         ));
 
         let telemetry_guard = Arc::new(TelemetryGuardService::new(

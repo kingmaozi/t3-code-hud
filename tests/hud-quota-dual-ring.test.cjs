@@ -1308,8 +1308,8 @@ test("pace ratio 4-tier: weekly 1d/7d time left classifies 30/15/10/5% remaining
   const now = Date.now();
   const resetsAt = new Date(now + 1 * 86_400_000).toISOString();
   const cases = [
-    { rem: 30, tone: "plenty", hex: "#2563eb" },
-    { rem: 15, tone: "ok", hex: "#10a37f" },
+    { rem: 30, tone: "plenty", hex: "#00c896" },
+    { rem: 15, tone: "ok", hex: "#16a34a" },
     { rem: 10, tone: "mid", hex: "#d97706" },
     { rem: 5, tone: "err", hex: "#dc2626" },
   ];
@@ -1334,10 +1334,19 @@ test("pace ratio 4-tier: weekly 1d/7d time left classifies 30/15/10/5% remaining
     assert.ok(rowHtml.includes(`t3-quota-val ${c.tone}`), `stats row value uses ${c.tone}`);
   }
   const stylesCore = fs.readFileSync(path.join(__dirname, "../hud-ui/src/renderer/styles-core.ts"), "utf8");
-  assert.match(stylesCore, /\.t3-qcard-pct\.plenty\s*\{[^}]*rgb\(37,\s*99,\s*235\)/);
-  assert.match(stylesCore, /\.t3-qcard-fill\.plenty\s*\{[^}]*rgb\(37,\s*99,\s*235\)/);
-  assert.match(stylesCore, /\.t3-quota-fill\.plenty[^{]*\{[^}]*rgb\(37,\s*99,\s*235\)/);
-  assert.match(stylesCore, /\.t3-quota-val\.plenty[^{]*\{[^}]*rgb\(37,\s*99,\s*235\)/);
+  assert.match(stylesCore, /\.t3-qcard-pct\.plenty\s*\{[^}]*#00c896/);
+  assert.match(stylesCore, /\.t3-qcard-fill\.plenty\s*\{[^}]*#00c896/);
+  assert.match(stylesCore, /\.t3-quota-fill\.plenty[^{]*\{[^}]*#00c896/);
+  assert.match(stylesCore, /\.t3-quota-val\.plenty[^{]*\{[^}]*#00c896/);
+  assert.match(stylesCore, /\.t3-qcard-pct\.ok\s*\{[^}]*#16a34a/);
+  assert.match(stylesCore, /\.t3-qcard-fill\.ok\s*\{[^}]*#16a34a/);
+  assert.match(stylesCore, /\.t3-quota-fill\.ok[^{]*\{[^}]*#16a34a/);
+  assert.match(stylesCore, /\.t3-quota-val\.ok[^{]*\{[^}]*#16a34a/);
+  assert.doesNotMatch(stylesCore, /#2563eb|rgb\(37,\s*99,\s*235\)|#10a37f/i, "quota styles drop blue and legacy teal");
+  const stylesGit = fs.readFileSync(path.join(__dirname, "../hud-ui/src/renderer/styles-git.ts"), "utf8");
+  assert.match(stylesGit, /\.t3-quota-fill\.plenty[^{]*\{[^}]*#00c896/);
+  assert.match(stylesGit, /\.t3-quota-val\.plenty[^{]*\{[^}]*#00c896/);
+  assert.doesNotMatch(stylesGit, /\.t3-quota-(?:fill|val)[^{]*\{[^}]*(?:#2563eb|#10a37f)/i);
   assert.match(stylesCore, /\.t3-qcard-pace-tick\s*\{[^}]*position:\s*absolute/);
 });
 
@@ -1349,7 +1358,7 @@ test("pace ratio screenshot case: Antigravity Gemini 37% remaining with 2.4d/7d 
   assert.ok(w, "Gemini weekly pool exposed");
   assert.equal(w.tone, "ok");
   assert.equal(w.remainingTimePct, 34);
-  assert.match(circleTagWithClass(h.markup(p), "quota-week-arc"), /stroke="#10a37f"/);
+  assert.match(circleTagWithClass(h.markup(p), "quota-week-arc"), /stroke="#16a34a"/);
   assert.match(h.card(p), /t3-qcard-fill ok/);
 });
 
@@ -1416,7 +1425,7 @@ test("pace ratio fallback for relative resetsAt, pace tick rendering, imminent-r
     assert.doesNotMatch(h.card(p), /t3-qcard-pace-tick/, "relative resetsAt renders no pace tick");
   }
 
-  // Imminent reset (rawTimePct <= 0.5%) with remaining > 0 -> plenty blue, but 0% remaining must stay err red
+  // Imminent reset (rawTimePct <= 0.5%) with remaining > 0 -> plenty emerald, but 0% remaining must stay err red
   const soonIso = new Date(Date.now() + 30_000).toISOString();
   const soon = h.computeOne({ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 92, resetsAt: soonIso });
   assert.equal(soon.fiveHour.tone, "plenty");
@@ -1485,8 +1494,8 @@ test("R1 P1 pipeline: Unix epoch-seconds resetsAt flows through real sanitizePro
   assert.equal(five.remainingPct, 25);
   assert.equal(five.remainingTimePct, 20, "1h remaining / 300m window = 20% time left");
   assert.equal(five.tone, "ok", "25% quota vs 20% time is ratio 1.25 -> ok (green), never plenty from 1970");
-  assert.match(circleTagWithClass(h.markup(out.providerQuotas[0]), "quota-five-arc"), /stroke="#10a37f"/);
-  assert.doesNotMatch(h.markup(out.providerQuotas[0]), /#2563eb/);
+  assert.match(circleTagWithClass(h.markup(out.providerQuotas[0]), "quota-five-arc"), /stroke="#16a34a"/);
+  assert.doesNotMatch(h.markup(out.providerQuotas[0]), /#00c896|#2563eb/);
   assert.match(h.card(out.providerQuotas[0]), /t3-qcard-fill ok/);
   assert.doesNotMatch(h.card(out.providerQuotas[0]), /t3-qcard-pace-tick"[^>]*left:0%/);
 });
@@ -1514,7 +1523,7 @@ test("R1 P2 stale resetsAt (>60s past) falls back to static 3-tier tone with nul
     assert.equal(wk.tone, "mid", `${c.label}: stale reset must use static 3-tier mid, not plenty`);
     assert.equal(wk.remainingTimePct, null, `${c.label}: stale reset has null remainingTimePct`);
     assert.equal(wk.paceRatio, null, `${c.label}: stale reset has null paceRatio`);
-    assert.doesNotMatch(circleTagWithClass(h.markup(out.providerQuotas[0]), "quota-week-arc"), /#2563eb/);
+    assert.doesNotMatch(circleTagWithClass(h.markup(out.providerQuotas[0]), "quota-week-arc"), /#00c896|#2563eb/);
     assert.match(circleTagWithClass(h.markup(out.providerQuotas[0]), "quota-week-arc"), /stroke="#d97706"/);
     assert.doesNotMatch(h.card(out.providerQuotas[0]), /t3-qcard-pace-tick/);
   }
@@ -1662,7 +1671,7 @@ test("outer-window-exhausted: non-exhausted outer weekly 37% (ok green) stays gr
     fiveHour: { kind: "fiveHour", label: "Gemini · 5-hour", remainingPct: 82, tone: "ok", reset: "2h" },
   };
   const ring = h.markup(provider);
-  assert.match(circleTagWithClass(ring, "quota-week-arc"), /stroke="#10a37f"/);
+  assert.match(circleTagWithClass(ring, "quota-week-arc"), /stroke="#16a34a"/);
   assert.doesNotMatch(circleTagWithClass(ring, "quota-week-arc"), /stroke-opacity="0"/);
   assert.ok(circleTagWithClass(ring, "quota-five-arc"), "inner five-hour arc rendered when weekly > 0%");
   assert.match(ring, /5 小时/);
@@ -1717,3 +1726,291 @@ test("quota card badge counts visible rings: monthly 60% + fiveHour 80% (no week
   h.setLang("en");
   assert.match(h.card(provider), /Dual Ring/);
 });
+
+// ---------- External muse-cli freshness merge over native Fiber Muse ----------
+
+const museMergeToEpochMs = (v) => {
+  if (v == null) return null;
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  const n = Number(v);
+  if (Number.isFinite(n) && String(v).trim() !== "" && /^\d+(\.\d+)?$/.test(String(v).trim())) return n < 1e12 && n > 1e6 ? n * 1000 : n;
+  const t = Date.parse(String(v));
+  return Number.isFinite(t) ? t : null;
+};
+
+function createMuseMergeHarness(extra = {}) {
+  const ctx = vm.createContext({
+    toEpochMs: museMergeToEpochMs,
+    formatResetShort: (v) => (v == null ? "" : String(v)),
+    hudLang: "en",
+    hudLocalQuotaEnvironmentId: "local-env",
+    externalQuotaProviders: [],
+    agyManualState: { canProbe: true },
+    getValidRemoteExternalQuotas: () => [],
+    escapeHtml: (v) => String(v),
+    formatCompactTokens: (v) => String(v),
+    formatWanTokens: (v) => String(v),
+    ...extra,
+  });
+  vm.runInContext(
+    sliceBetween("  function toEpochMs(", "  // src/renderer/backend-rpc.ts") + "\n" +
+      sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair(") + "\n" +
+      "this.merge = mergeUsageLimitProviders; this.readProviders = readHudQuotaProviders;",
+    ctx,
+  );
+  return ctx;
+}
+
+function museProvider({ instanceId = "muse", checkedAt, windows }) {
+  return {
+    instanceId,
+    providerInstanceId: instanceId,
+    driver: "muse",
+    displayName: "Muse",
+    ...(checkedAt != null ? { checkedAt } : {}),
+    usageLimits: { ...(checkedAt != null ? { checkedAt } : {}), windows },
+  };
+}
+
+test("external muse-cli merge 1: fresher external muse overwrites stale native Muse without duplicate windows", () => {
+  const c = createMuseMergeHarness();
+  const now = Date.now();
+  const native = museProvider({
+    instanceId: "muse-native",
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 40, resetsAt: new Date(now + 5 * 86_400_000).toISOString() },
+      { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 80, resetsAt: new Date(now + 3600_000).toISOString() },
+    ],
+  });
+  const ext = museProvider({
+    instanceId: "muse-cli",
+    checkedAt: now - 10_000,
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 25, resetsAt: new Date(now + 5 * 86_400_000).toISOString() },
+      { id: "5h", kind: "session", label: "Session", windowDurationMins: 300, usedPercent: 12, checkedAt: now - 5_000, resetsAt: new Date(now + 4 * 3600_000).toISOString() },
+    ],
+  });
+  const out = JSON.parse(JSON.stringify(c.merge([native], [], [ext], now)));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].instanceId, "muse-native", "keeps native instanceId/driver identity");
+  assert.equal(out[0].driver, "muse");
+  assert.equal(out[0].usageLimits.windows.length, 2, "exactly 1 weekly + 1 session window");
+  const wk = out[0].usageLimits.windows.find((w) => w.kind === "weekly");
+  const ses = out[0].usageLimits.windows.filter((w) => w.kind !== "weekly");
+  assert.equal(wk.usedPercent, 25);
+  assert.equal(ses.length, 1);
+  assert.equal(ses[0].usedPercent, 12);
+  assert.equal(100 - ses[0].usedPercent, 88);
+});
+
+test("external muse-cli merge 2: newer native Muse never regresses, but expired native reset (>60s) is replaced by fresh external", () => {
+  const c = createMuseMergeHarness();
+  const now = Date.now();
+  const native = museProvider({
+    checkedAt: now - 5_000,
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 33, checkedAt: now - 5_000, resetsAt: new Date(now + 3 * 86_400_000).toISOString() },
+      { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 44, checkedAt: now - 5_000, resetsAt: new Date(now + 3600_000).toISOString() },
+    ],
+  });
+  const olderExt = museProvider({
+    instanceId: "muse-cli",
+    checkedAt: now - 60_000,
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 10, resetsAt: new Date(now + 3 * 86_400_000).toISOString() },
+      { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 5, resetsAt: new Date(now + 3600_000).toISOString() },
+    ],
+  });
+  const out1 = JSON.parse(JSON.stringify(c.merge([native], [], [olderExt], now)));
+  assert.equal(out1[0].usageLimits.windows.find((w) => w.kind === "weekly").usedPercent, 33);
+  assert.equal(out1[0].usageLimits.windows.find((w) => w.kind !== "weekly").usedPercent, 44);
+
+  const expiredNative = museProvider({
+    checkedAt: now - 5_000,
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 33, resetsAt: new Date(now + 3 * 86_400_000).toISOString() },
+      { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 99, checkedAt: now, resetsAt: new Date(now - 120_000).toISOString() },
+    ],
+  });
+  const freshWindowExt = museProvider({
+    instanceId: "muse-cli",
+    checkedAt: now - 10_000,
+    windows: [
+      { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 7, resetsAt: new Date(now + 2 * 3600_000).toISOString() },
+    ],
+  });
+  const out2 = JSON.parse(JSON.stringify(c.merge([expiredNative], [], [freshWindowExt], now)));
+  const sessions = out2[0].usageLimits.windows.filter((w) => w.kind !== "weekly");
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].usedPercent, 7, "expired native session window (>60s past reset) replaced by fresh external");
+});
+
+test("external muse-cli merge 3 (red line): native windowDurationMins 180 is strictly preserved over external 300 without duplicating session", () => {
+  const c = createMuseMergeHarness();
+  const now = Date.now();
+  const nextReset = new Date(now + 2 * 3600_000).toISOString();
+  const native = museProvider({
+    checkedAt: now - 300_000,
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 30, resetsAt: new Date(now + 5 * 86_400_000).toISOString() },
+      { id: "session", kind: "session", label: "Session", windowDurationMins: 180, usedPercent: 75, resetsAt: new Date(now - 1000).toISOString() },
+    ],
+  });
+  const ext = museProvider({
+    instanceId: "muse-cli",
+    checkedAt: now,
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 20, resetsAt: new Date(now + 5 * 86_400_000).toISOString() },
+      { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 15, resetsAt: nextReset },
+    ],
+  });
+  const out = JSON.parse(JSON.stringify(c.merge([native], [], [ext], now)));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].usageLimits.windows.length, 2, "only 1 weekly + 1 session window");
+  const sessions = out[0].usageLimits.windows.filter((w) => w.kind !== "weekly" && w.id !== "weekly");
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].usedPercent, 15, "usedPercent comes from fresher external");
+  assert.equal(sessions[0].resetsAt, nextReset, "resetsAt comes from fresher external");
+  assert.equal(sessions[0].windowDurationMins, 180, "native windowDurationMins 180 strictly preserved, never rewritten to 300");
+});
+
+test("external muse-cli merge 4: external-only muse-cli (300m + weekly) produces full Muse dual rings", () => {
+  const c = createMuseMergeHarness();
+  const now = Date.now();
+  const ext = museProvider({
+    instanceId: "muse-cli",
+    checkedAt: now,
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 18, resetsAt: new Date(now + 4 * 86_400_000).toISOString() },
+      { id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 22, resetsAt: new Date(now + 2 * 3600_000).toISOString() },
+    ],
+  });
+  const out = JSON.parse(JSON.stringify(c.merge([], [], [ext], now)));
+  assert.equal(out.length, 1);
+  assert.equal(out[0].usageLimits.windows.length, 2);
+  assert.ok(out[0].usageLimits.windows.some((w) => w.kind === "weekly" && w.usedPercent === 18));
+  assert.ok(out[0].usageLimits.windows.some((w) => w.kind !== "weekly" && w.windowDurationMins === 300 && w.usedPercent === 22));
+
+  // Real computeQuotaAndContext -> providerQuotas -> hudQuotaRingMarkup dual-ring rendering (local environment, no native Muse)
+  const ctx = vm.createContext({
+    readLiveT3State: () => ({
+      environmentId: "local-env",
+      selectedProvider: "muse-cli",
+      selectedModel: "muse-ember",
+      usage: { providers: [], sources: [] },
+    }),
+    toEpochMs: museMergeToEpochMs,
+    formatResetShort: (v) => (v ? "2h" : ""),
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+    hudLocalQuotaEnvironmentId: "local-env",
+    externalQuotaProviders: [ext],
+    agyManualState: { canProbe: true },
+    getValidRemoteExternalQuotas: () => [],
+    formatCompactTokens: (v) => String(v),
+    formatWanTokens: (v) => String(v),
+  });
+  vm.runInContext(
+    sliceBetween("  function toEpochMs(", "  // src/renderer/backend-rpc.ts") + "\n" +
+      sliceBetween("  const quotaBurnSamples = new Map();", "  function formatContextPair(") + "\n" +
+      sliceBetween("  const HUD_PROVIDER_LOGOS = ", "  let lastQuotaRingsSig = ") + "\n" +
+      "this.compute = computeQuotaAndContext; this.markup = hudQuotaRingMarkup;",
+    ctx,
+  );
+  const computed = JSON.parse(JSON.stringify(ctx.compute({ ok: true, provider: "muse-cli", tokens: {}, cache: {} })));
+  const museRing = computed.providerQuotas.find((p) => p.driver === "muse");
+  assert.ok(museRing, "providerQuotas contains Muse ring from external-only muse-cli");
+  assert.ok(museRing.weekly && museRing.fiveHour, "both weekly and fiveHour rings are non-null");
+  assert.equal(museRing.weekly.remainingPct, 82);
+  assert.equal(museRing.fiveHour.remainingPct, 78);
+  const ringSvg = ctx.markup(museRing);
+  assert.ok(circleTagWithClass(ringSvg, "quota-week-arc"), "hudQuotaRingMarkup renders outer weekly arc");
+  assert.ok(circleTagWithClass(ringSvg, "quota-five-arc"), "hudQuotaRingMarkup renders inner five-hour arc");
+});
+
+
+test("external muse-cli merge 5: non-Muse external providers still skipped with native buckets, and remote env never mixes local Muse", () => {
+  const c = createMuseMergeHarness({ hudLocalQuotaEnvironmentId: "local-env" });
+  const now = Date.now();
+  const nativeCodex = {
+    instanceId: "codex",
+    driver: "codex",
+    displayName: "Codex",
+    usageLimits: { windows: [{ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 41 }] },
+  };
+  const extDevin = { instanceId: "devin-ext", driver: "devin", displayName: "Devin", usageLimits: { windows: [{ id: "daily", kind: "daily", label: "Daily", usedPercent: 99 }] } };
+  const extCodex = { instanceId: "codex", driver: "codex", displayName: "Codex Ext", usageLimits: { windows: [{ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 99 }] } };
+  const nativeDevinSameId = {
+    instanceId: "devin-team",
+    driver: "devin",
+    displayName: "Devin Native",
+    usageLimits: { windows: [{ id: "daily", kind: "daily", label: "Daily", usedPercent: 12 }] },
+  };
+  const devinBySameId = { instanceId: "devin-cloud", driver: "devin", displayName: "Devin Cloud", usageLimits: { windows: [{ id: "daily", kind: "daily", label: "Daily", usedPercent: 88 }] } };
+  const outNonMuse = JSON.parse(JSON.stringify(c.merge([nativeCodex, nativeDevinSameId], [], [extDevin, extCodex, devinBySameId], now)));
+  assert.equal(outNonMuse.length, 2, "Devin external skipped by fuzzy devin id match; codex external skipped by exact id match");
+  assert.equal(outNonMuse.find((p) => p.instanceId === "codex").usageLimits.windows[0].usedPercent, 41);
+  assert.equal(outNonMuse.find((p) => p.instanceId === "devin-team").usageLimits.windows[0].usedPercent, 12);
+
+  // AGY / OpenCode external providers skipped when same-key native bucket has windows
+  const agyNative = { instanceId: "antigravity", driver: "antigravity", displayName: "AGY", usageLimits: { windows: [{ id: "g", kind: "weekly", label: "Gemini Weekly", usedPercent: 11 }] } };
+  const agyExt = { instanceId: "antigravity", driver: "antigravity", displayName: "AGY Ext", usageLimits: { windows: [{ id: "g", kind: "weekly", label: "Gemini Weekly", usedPercent: 99 }] } };
+  const ocNative = { instanceId: "opencode", driver: "opencode", displayName: "OC", usageLimits: { windows: [{ id: "m", kind: "monthly", label: "Monthly", usedPercent: 22 }] } };
+  const ocExt = { instanceId: "opencode", driver: "opencode", displayName: "OC Ext", usageLimits: { windows: [{ id: "m", kind: "monthly", label: "Monthly", usedPercent: 99 }] } };
+  const outAgyOc = JSON.parse(JSON.stringify(c.merge([agyNative, ocNative], [], [agyExt, ocExt], now)));
+  assert.equal(outAgyOc.find((p) => p.instanceId === "antigravity").usageLimits.windows[0].usedPercent, 11);
+  assert.equal(outAgyOc.find((p) => p.instanceId === "opencode").usageLimits.windows[0].usedPercent, 22);
+
+  // Remote Connect environment must never receive local externalProviders (including external Muse)
+  const localMuseExt = museProvider({
+    instanceId: "muse-cli",
+    checkedAt: now,
+    windows: [{ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 5 }],
+  });
+  const remoteUsage = { providers: [museProvider({ instanceId: "muse", checkedAt: now - 60_000, windows: [{ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 66 }] })] };
+  const remoteOut = JSON.parse(JSON.stringify(c.readProviders(remoteUsage, "remote-env", "local-env", [localMuseExt], now)));
+  const remoteMuse = remoteOut.find((p) => String(p.driver || "").toLowerCase() === "muse");
+  assert.ok(remoteMuse);
+  assert.equal(remoteMuse.usageLimits.windows.length, 1);
+  assert.equal(remoteMuse.usageLimits.windows[0].usedPercent, 66, "remote Muse untouched by local external muse-cli");
+
+  // Local environment DOES pass now and merges external muse-cli over stale native Muse
+  const localUsage = { providers: [museProvider({ checkedAt: now - 600_000, windows: [{ id: "5h", kind: "fiveHour", label: "5-hour", windowDurationMins: 300, usedPercent: 80, resetsAt: new Date(now - 10_000).toISOString() }] })] };
+  const localOut = JSON.parse(JSON.stringify(c.readProviders(localUsage, "local-env", "local-env", [localMuseExt], now)));
+  assert.equal(localOut[0].usageLimits.windows[0].usedPercent, 5, "local branch passes now into mergeUsageLimitProviders");
+});
+
+test("external muse-cli merge 6: multiple stale native session windows dedupe to one and keep native explicit duration 180", () => {
+  const c = createMuseMergeHarness();
+  const now = Date.now();
+  const nextReset = new Date(now + 90 * 60_000).toISOString();
+  const native = museProvider({
+    checkedAt: now - 900_000,
+    windows: [
+      { id: "weekly", kind: "weekly", label: "Weekly", windowDurationMins: 10080, usedPercent: 30, checkedAt: now - 900_000, resetsAt: new Date(now + 5 * 86_400_000).toISOString() },
+      { id: "daily", kind: "daily", label: "Daily", windowDurationMins: 1440, usedPercent: 40, checkedAt: now - 900_000, resetsAt: new Date(now + 12 * 3600_000).toISOString() },
+      { id: "5h", kind: "fiveHour", label: "5-hour", usedPercent: 55, checkedAt: now - 300_000, resetsAt: new Date(now - 600_000).toISOString() },
+      { id: "session-180", kind: "session", label: "Session 180m", windowDurationMins: 180, usedPercent: 70, checkedAt: now - 200_000, resetsAt: new Date(now - 500_000).toISOString() },
+    ],
+  });
+  const ext = museProvider({
+    instanceId: "muse-cli",
+    checkedAt: now,
+    windows: [
+      { id: "session", kind: "session", label: "Session", windowDurationMins: 300, usedPercent: 9, checkedAt: now, resetsAt: nextReset },
+    ],
+  });
+  const out = JSON.parse(JSON.stringify(c.merge([native], [], [ext], now)));
+  assert.equal(out.length, 1);
+  const isSessionOnly = (w) =>
+    w.kind !== "weekly" && w.kind !== "daily" && w.windowDurationMins !== 1440 && !/weekly|周|daily|日额度/i.test(String(w.label || w.id || "")) && w.kind !== "monthly";
+  const sessions = out[0].usageLimits.windows.filter(isSessionOnly);
+  const daily = out[0].usageLimits.windows.find((w) => w.kind === "daily");
+  assert.equal(out[0].usageLimits.windows.length, 3, "weekly + preserved daily + 1 deduped session window remain");
+  assert.ok(daily && daily.usedPercent === 40, "native daily window is not deleted by session dedup");
+  assert.equal(sessions.length, 1, "all stale native isSessionLike entries replaced by a single session window");
+  assert.equal(sessions[0].usedPercent, 9, "usedPercent from fresher external");
+  assert.equal(sessions[0].resetsAt, nextReset, "resetsAt from fresher external");
+  assert.equal(sessions[0].windowDurationMins, 180, "native explicit windowDurationMins 180 preserved");
+});
+

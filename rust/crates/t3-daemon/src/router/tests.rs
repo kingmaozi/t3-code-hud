@@ -7,9 +7,10 @@ use std::time::Instant;
 use t3_control::{
     AgyCommandRunner, AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, DevinQuotaConfig,
     DevinQuotaReader, ExternalQuotaAggregator, GuardianConfig, GuardianManager, HudUpdater,
-    HudUpdaterConfig, MockAgyCommandRunner, MockHttpTransport, MockLaunchd,
-    MockProcessEnvInspector, OpencodeGoQuotaConfig, OpencodeGoQuotaReader, TaskBoard,
-    TaskBoardConfig, TelemetryGuardConfig, TelemetryGuardService, UnavailableUpdaterRuntime,
+    HudUpdaterConfig, MockAgyCommandRunner, MockHttpTransport, MockLaunchd, MockMuseCommandRunner,
+    MockProcessEnvInspector, MuseQuotaConfig, MuseQuotaReader, OpencodeGoQuotaConfig,
+    OpencodeGoQuotaReader, TaskBoard, TaskBoardConfig, TelemetryGuardConfig, TelemetryGuardService,
+    UnavailableUpdaterRuntime,
 };
 use t3_core::T3Result;
 use t3_memory::{EmbedProvider, MemoryVault, NoopEmbedProvider};
@@ -90,6 +91,13 @@ pub(super) fn make_test_router(
         agy_reader,
         devin_reader,
         oc_reader,
+        MuseQuotaReader::new(
+            MuseQuotaConfig {
+                bin_path_override: Some(root.join("__no_muse_bin__")),
+                ..MuseQuotaConfig::with_home_dir(root)
+            },
+            MockMuseCommandRunner::default(),
+        ),
     ));
     let telemetry_guard: Arc<dyn TelemetryGuardDispatch> = Arc::new(TelemetryGuardService::new(
         TelemetryGuardConfig {
@@ -1214,6 +1222,13 @@ fn agy_latch_failure_does_not_become_a_quota_deadline() -> T3Result<()> {
         agy,
         DevinQuotaReader::new(DevinQuotaConfig::with_home_dir(&dir.0), devin),
         OpencodeGoQuotaReader::new(OpencodeGoQuotaConfig::with_home_dir(&dir.0), opencode),
+        MuseQuotaReader::new(
+            MuseQuotaConfig {
+                bin_path_override: Some(dir.0.join("__no_muse_bin__")),
+                ..MuseQuotaConfig::with_home_dir(&dir.0)
+            },
+            MockMuseCommandRunner::default(),
+        ),
     ));
     let out = router.dispatch("quota:external", json!({}), false);
     assert_eq!(out["ok"], true, "{out}");
@@ -1278,6 +1293,13 @@ fn quota_deadline_bounds_caller_without_truncating_worker_and_only_fresh_notifie
         OpencodeGoQuotaReader::new(
             config,
             BudgetTransport(Arc::clone(&seen), Duration::from_millis(80)),
+        ),
+        MuseQuotaReader::new(
+            MuseQuotaConfig {
+                bin_path_override: Some(dir.0.join("__no_muse_bin__")),
+                ..MuseQuotaConfig::with_home_dir(&dir.0)
+            },
+            MockMuseCommandRunner::default(),
         ),
     ));
     let timed_out = router.dispatch_with_deadline(

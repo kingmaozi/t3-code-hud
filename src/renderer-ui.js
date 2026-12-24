@@ -2487,14 +2487,14 @@
     .t3-qcard-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; }
     .t3-qcard-lbl { color: var(--hud-fg); font-weight: 500; }
     .t3-qcard-pct { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 12.5px; }
-    .t3-qcard-pct.ok { color: #10a37f; }
-    .t3-qcard-pct.plenty { color: rgb(37, 99, 235); }
+    .t3-qcard-pct.ok { color: #16a34a; }
+    .t3-qcard-pct.plenty { color: #00c896; }
     .t3-qcard-pct.mid { color: #d97706; }
     .t3-qcard-pct.err { color: #dc2626; }
     .t3-qcard-track { position: relative; height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--hud-fg) 10%, transparent); overflow: visible; }
     .t3-qcard-fill { height: 100%; border-radius: 999px; transition: width .22s ease; }
-    .t3-qcard-fill.ok { background: #10a37f; }
-    .t3-qcard-fill.plenty { background: rgb(37, 99, 235); }
+    .t3-qcard-fill.ok { background: #16a34a; }
+    .t3-qcard-fill.plenty { background: #00c896; }
     .t3-qcard-fill.mid { background: #d97706; }
     .t3-qcard-fill.err { background: #dc2626; }
     .t3-qcard-pace-tick { position: absolute; top: -2px; width: 2px; height: 9px; margin-left: -1px; border-radius: 1px; background: var(--hud-fg, #111827); opacity: .65; pointer-events: none; z-index: 2; }
@@ -2831,7 +2831,8 @@
       background: var(--hud-emerald-fill);
       transition: width 0.25s ease, background 0.2s ease;
     }
-    .t3-quota-fill.plenty, #t3-hud-quota-bar.plenty { background: rgb(37, 99, 235); }
+    .t3-quota-fill.ok, #t3-hud-quota-bar.ok { background: #16a34a; }
+    .t3-quota-fill.plenty, #t3-hud-quota-bar.plenty { background: #00c896; }
     .t3-quota-fill.mid, #t3-hud-quota-bar.mid { background: var(--hud-amber-fill); }
     .t3-quota-fill.warn, #t3-hud-quota-bar.warn { background: var(--hud-orange-fill); }
     .t3-quota-fill.err, #t3-hud-quota-bar.err { background: var(--hud-red-fill); }
@@ -2842,7 +2843,8 @@
       min-width: 32px;
     }
     .t3-quota-val, #t3-hud-quota { color: var(--hud-emerald); }
-    .t3-quota-val.plenty, #t3-hud-quota.plenty { color: rgb(37, 99, 235); }
+    .t3-quota-val.ok, #t3-hud-quota.ok { color: #16a34a; }
+    .t3-quota-val.plenty, #t3-hud-quota.plenty { color: #00c896; }
     .t3-quota-val.mid, #t3-hud-quota.mid { color: var(--hud-amber); }
     .t3-quota-val.warn, #t3-hud-quota.warn { color: var(--hud-orange); }
     .t3-quota-val.err, #t3-hud-quota.err { color: var(--hud-red); }
@@ -3894,8 +3896,8 @@
     .t3-hud-composer-spaced{padding-top:var(--t3-hud-composer-space,29px)!important}
     #t3-hud-topbar{height:27px;padding:0 7px;border-radius:8px;background:var(--hud-bg-solid);backdrop-filter:none;-webkit-backdrop-filter:none;box-shadow:0 1px 3px #00000005;font-size:10px}
     #t3-hud-git-btn{font-size:10px}.t3-hud-sub-badge{background:var(--hud-surface);color:var(--hud-muted)}#t3-hud-git-btn.active{background:var(--hud-fg);color:var(--hud-bg-solid)}#t3-hud-git-btn.active .t3-git-symbol{color:inherit}
-    #t3-hud-root .t3-quota-fill,#t3-hud-root #t3-hud-quota-bar{background:#10a37f}#t3-hud-root .t3-quota-val,#t3-hud-root #t3-hud-quota{color:#10a37f}
-    #t3-hud-root .t3-quota-fill.plenty,#t3-hud-root #t3-hud-quota-bar.plenty{background:#2563eb}#t3-hud-root .t3-quota-val.plenty,#t3-hud-root #t3-hud-quota.plenty{color:#2563eb}
+    #t3-hud-root .t3-quota-fill,#t3-hud-root #t3-hud-quota-bar{background:#16a34a}#t3-hud-root .t3-quota-val,#t3-hud-root #t3-hud-quota{color:#16a34a}
+    #t3-hud-root .t3-quota-fill.plenty,#t3-hud-root #t3-hud-quota-bar.plenty{background:#00c896}#t3-hud-root .t3-quota-val.plenty,#t3-hud-root #t3-hud-quota.plenty{color:#00c896}
     #t3-hud-root .t3-quota-fill.mid,#t3-hud-root .t3-quota-fill.warn,#t3-hud-root #t3-hud-quota-bar.mid,#t3-hud-root #t3-hud-quota-bar.warn{background:#d97706}#t3-hud-root .t3-quota-val.mid,#t3-hud-root .t3-quota-val.warn,#t3-hud-root #t3-hud-quota.mid,#t3-hud-root #t3-hud-quota.warn{color:#d97706}
     #t3-hud-root .t3-quota-fill.err,#t3-hud-root #t3-hud-quota-bar.err{background:#dc2626}#t3-hud-root .t3-quota-val.err,#t3-hud-root #t3-hud-quota.err{color:#dc2626}
     #t3-hud-root :is(.t3-diff-add,.t3-diff-del,.t3-patch-hunk){color:var(--hud-fg)}#t3-hud-root .t3-diff-add{font-weight:600}#t3-hud-root .t3-diff-del{opacity:.65}
@@ -7384,7 +7386,7 @@
     for (const t2 of readRunningFiberProviders(targetEnvironmentId)) addFor(t2.provider, t2.model);
     return [...ids];
   }
-  function mergeUsageLimitProviders(providers, sources, externalProviders = []) {
+  function mergeUsageLimitProviders(providers, sources, externalProviders = [], now = Date.now()) {
     const providerKey = (provider) => String(provider?.instanceId || provider?.providerInstanceId || provider?.driver || "").toLowerCase();
     const driverKey = (provider) => String(provider?.driver || "").toLowerCase();
     const timestamp = (value) => value == null ? null : toEpochMs(value);
@@ -7470,10 +7472,80 @@
     }
     for (const provider of externalProviders) {
       const key = providerKey(provider);
-      if (!key || [...byInstance].some(([id, entry]) => entry.windows.size && (id === key || key.includes("devin") && id.includes("devin")))) {
+      const isMuse = driverKey(provider) === "muse" || key === "muse";
+      if (!isMuse) {
+        if (!key || [...byInstance].some(([id, entry]) => entry.windows.size && (id === key || key.includes("devin") && id.includes("devin")))) {
+          continue;
+        }
+        add(provider);
         continue;
       }
-      add(provider);
+      if (!key) continue;
+      const isSessionLike = (w) => {
+        const kindLow = String(w.kind || "").trim().toLowerCase();
+        const labelId = String(w.label || w.id || "");
+        return !isMonthlyWindow(w) && kindLow !== "weekly" && kindLow !== "daily" && w.windowDurationMins !== 1440 && !/weekly|周|daily|日额度/i.test(labelId);
+      };
+      const extWindows = (Array.isArray(provider.usageLimits?.windows) ? provider.usageLimits.windows : []).filter(
+        (win) => Number.isFinite(win?.usedPercent) && win.usedPercent >= 0 && win.usedPercent <= 100
+      );
+      if (!extWindows.length) continue;
+      const extCheckedAt = timestamp(provider.usageLimits?.checkedAt ?? provider.checkedAt) ?? 0;
+      const existingEntry = byInstance.get(key) || [...byInstance.values()].find((entry) => driverKey(entry.provider) === "muse") || null;
+      if (!existingEntry || !existingEntry.windows.size) {
+        add(provider);
+        continue;
+      }
+      let changed = false;
+      for (const extWin of extWindows) {
+        const extSampleTime = timestamp(extWin.checkedAt) ?? extCheckedAt;
+        let match;
+        let sessionMatches = [];
+        if (isSessionLike(extWin)) {
+          sessionMatches = [...existingEntry.windows.entries()].filter(([, sample]) => isSessionLike(sample.window)).sort((a, b) => {
+            if (b[1].checkedAt !== a[1].checkedAt) return b[1].checkedAt - a[1].checkedAt;
+            return (b[1].window.windowDurationMins != null ? 1 : 0) - (a[1].window.windowDurationMins != null ? 1 : 0);
+          });
+          match = sessionMatches[0];
+        } else {
+          const targetKey = windowKey(extWin, "");
+          const prevSample2 = existingEntry.windows.get(targetKey);
+          if (prevSample2) match = [targetKey, prevSample2];
+        }
+        if (!match) {
+          existingEntry.windows.set(windowKey(extWin, ""), { window: extWin, checkedAt: extSampleTime });
+          changed = true;
+          continue;
+        }
+        const [prevKey, prevSample] = match;
+        const prevResetMs = parseQuotaResetMs(prevSample.window.resetsAt);
+        const extResetMs = parseQuotaResetMs(extWin.resetsAt);
+        const prevExpiredAndExtFresh = prevResetMs != null && prevResetMs < now - 6e4 && extResetMs != null && extResetMs > now;
+        const isFresher = extSampleTime > prevSample.checkedAt || prevExpiredAndExtFresh;
+        if (!isFresher) continue;
+        const nativeDuration = prevSample.window.windowDurationMins != null ? prevSample.window.windowDurationMins : sessionMatches.find(([, sample]) => sample.window.windowDurationMins != null)?.[1].window.windowDurationMins;
+        const mergedWin = nativeDuration != null ? { ...extWin, windowDurationMins: nativeDuration } : extWin;
+        const nextKey = windowKey(mergedWin, "");
+        if (sessionMatches.length) {
+          for (const [k] of sessionMatches) existingEntry.windows.delete(k);
+        }
+        if (prevKey !== nextKey) existingEntry.windows.delete(prevKey);
+        existingEntry.windows.set(nextKey, { window: mergedWin, checkedAt: Math.max(extSampleTime, prevSample.checkedAt) });
+        changed = true;
+      }
+      if (changed && existingEntry.provider) {
+        if (extCheckedAt > existingEntry.checkedAt) existingEntry.checkedAt = extCheckedAt;
+        const prevCheckedAt = existingEntry.provider.usageLimits?.checkedAt;
+        existingEntry.provider = {
+          ...existingEntry.provider,
+          planName: existingEntry.provider.planName || provider.planName,
+          usageLimits: {
+            ...existingEntry.provider.usageLimits,
+            checkedAt: timestamp(prevCheckedAt) != null && timestamp(prevCheckedAt) >= extCheckedAt ? prevCheckedAt : extCheckedAt || prevCheckedAt,
+            windows: existingEntry.provider.usageLimits.windows
+          }
+        };
+      }
     }
     return [...byInstance.values()].filter((entry) => Boolean(entry.provider) && entry.windows.size > 0).map(({ provider, windows }) => ({
       ...provider,
@@ -7515,7 +7587,7 @@
     }
     if (!Array.isArray(externalProviders) || !externalProviders.length) return current;
     const eligible = environmentId ? externalProviders : externalProviders.filter((provider) => String(provider?.driver || "").toLowerCase() !== "antigravity");
-    return mergeUsageLimitProviders(current, [], eligible);
+    return mergeUsageLimitProviders(current, [], eligible, now);
   }
   function computeQuotaAndContext(stats) {
     const { usage: live, contextWindow: liveCtx, selectedModel, selectedProvider, environmentId } = readLiveT3State();
@@ -8604,7 +8676,7 @@
       const circumference = 2 * Math.PI * radius;
       const clampedPct = roundedPctFor(quota);
       const offset = circumference * (1 - clampedPct / 100);
-      const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : quota.tone === "plenty" ? "#2563eb" : "#10a37f";
+      const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : quota.tone === "plenty" ? "#00c896" : "#16a34a";
       const trackClass = isOuter ? "quota-track quota-outer-track" : "quota-track";
       const arcClass = isOuter ? `quota-arc quota-${entry.kind}-arc quota-outer-arc` : `quota-arc quota-${entry.kind}-arc`;
       const zeroAttrs = clampedPct <= 0 ? ' stroke-opacity="0" stroke-linecap="butt"' : ' stroke-linecap="round"';

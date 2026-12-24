@@ -488,7 +488,7 @@ export function hudQuotaRingMarkup(provider: QuotaRingProviderItem, running?: bo
     const circumference = 2 * Math.PI * radius;
     const clampedPct = roundedPctFor(quota);
     const offset = circumference * (1 - clampedPct / 100);
-    const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : quota.tone === "plenty" ? "#2563eb" : "#10a37f";
+    const color = quota.tone === "err" ? "#dc2626" : quota.tone === "mid" ? "#d97706" : quota.tone === "plenty" ? "#00c896" : "#16a34a";
     const trackClass = isOuter ? "quota-track quota-outer-track" : "quota-track";
     const arcClass = isOuter
       ? `quota-arc quota-${entry.kind}-arc quota-outer-arc`

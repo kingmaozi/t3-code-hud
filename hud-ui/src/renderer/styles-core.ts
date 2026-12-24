@@ -147,14 +147,14 @@ export const HUD_CSS_CORE = `
     .t3-qcard-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; font-size: 12px; }
     .t3-qcard-lbl { color: var(--hud-fg); font-weight: 500; }
     .t3-qcard-pct { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 12.5px; }
-    .t3-qcard-pct.ok { color: #10a37f; }
-    .t3-qcard-pct.plenty { color: rgb(37, 99, 235); }
+    .t3-qcard-pct.ok { color: #16a34a; }
+    .t3-qcard-pct.plenty { color: #00c896; }
     .t3-qcard-pct.mid { color: #d97706; }
     .t3-qcard-pct.err { color: #dc2626; }
     .t3-qcard-track { position: relative; height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--hud-fg) 10%, transparent); overflow: visible; }
     .t3-qcard-fill { height: 100%; border-radius: 999px; transition: width .22s ease; }
-    .t3-qcard-fill.ok { background: #10a37f; }
-    .t3-qcard-fill.plenty { background: rgb(37, 99, 235); }
+    .t3-qcard-fill.ok { background: #16a34a; }
+    .t3-qcard-fill.plenty { background: #00c896; }
     .t3-qcard-fill.mid { background: #d97706; }
     .t3-qcard-fill.err { background: #dc2626; }
     .t3-qcard-pace-tick { position: absolute; top: -2px; width: 2px; height: 9px; margin-left: -1px; border-radius: 1px; background: var(--hud-fg, #111827); opacity: .65; pointer-events: none; z-index: 2; }
@@ -491,7 +491,8 @@ export const HUD_CSS_CORE = `
       background: var(--hud-emerald-fill);
       transition: width 0.25s ease, background 0.2s ease;
     }
-    .t3-quota-fill.plenty, #t3-hud-quota-bar.plenty { background: rgb(37, 99, 235); }
+    .t3-quota-fill.ok, #t3-hud-quota-bar.ok { background: #16a34a; }
+    .t3-quota-fill.plenty, #t3-hud-quota-bar.plenty { background: #00c896; }
     .t3-quota-fill.mid, #t3-hud-quota-bar.mid { background: var(--hud-amber-fill); }
     .t3-quota-fill.warn, #t3-hud-quota-bar.warn { background: var(--hud-orange-fill); }
     .t3-quota-fill.err, #t3-hud-quota-bar.err { background: var(--hud-red-fill); }
@@ -502,7 +503,8 @@ export const HUD_CSS_CORE = `
       min-width: 32px;
     }
     .t3-quota-val, #t3-hud-quota { color: var(--hud-emerald); }
-    .t3-quota-val.plenty, #t3-hud-quota.plenty { color: rgb(37, 99, 235); }
+    .t3-quota-val.ok, #t3-hud-quota.ok { color: #16a34a; }
+    .t3-quota-val.plenty, #t3-hud-quota.plenty { color: #00c896; }
     .t3-quota-val.mid, #t3-hud-quota.mid { color: var(--hud-amber); }
     .t3-quota-val.warn, #t3-hud-quota.warn { color: var(--hud-orange); }
     .t3-quota-val.err, #t3-hud-quota.err { color: var(--hud-red); }

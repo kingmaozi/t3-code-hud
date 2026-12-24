@@ -9,8 +9,9 @@ use t3_control::{
     AgyQuotaConfig, AgyQuotaReader, ArtifactAccessService, ArtifactAppInfo, DevinQuotaConfig,
     DevinQuotaReader, ExternalQuotaAggregator, GuardianConfig, GuardianManager, HudUpdater,
     HudUpdaterConfig, MockAgyCommandRunner, MockArtifactOpener, MockHttpTransport, MockLaunchd,
-    MockProcessEnvInspector, OpencodeGoQuotaConfig, OpencodeGoQuotaReader, TaskBoard,
-    TaskBoardConfig, TelemetryGuardConfig, TelemetryGuardService, UnavailableUpdaterRuntime,
+    MockMuseCommandRunner, MockProcessEnvInspector, MuseQuotaConfig, MuseQuotaReader,
+    OpencodeGoQuotaConfig, OpencodeGoQuotaReader, TaskBoard, TaskBoardConfig, TelemetryGuardConfig,
+    TelemetryGuardService, UnavailableUpdaterRuntime,
 };
 use t3_core::T3Result;
 use t3_memory::{MemoryVault, NoopEmbedProvider};
@@ -139,6 +140,13 @@ fn router_dispatches_phase2_context_memory_setup_config_git_and_artifact_rpcs() 
             OpencodeGoQuotaReader::new(
                 OpencodeGoQuotaConfig::with_home_dir(&dir.0),
                 MockHttpTransport::new(),
+            ),
+            MuseQuotaReader::new(
+                MuseQuotaConfig {
+                    bin_path_override: Some(dir.0.join("__no_muse_bin__")),
+                    ..MuseQuotaConfig::with_home_dir(&dir.0)
+                },
+                MockMuseCommandRunner::default(),
             ),
         )),
         telemetry_guard: Arc::new(TelemetryGuardService::new(
