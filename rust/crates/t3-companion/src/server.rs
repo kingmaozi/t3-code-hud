@@ -679,7 +679,7 @@ impl Service {
             "companion:status" => {
                 let available_backends = crate::runner::detect_available_backends();
                 return Ok(
-                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true,"promptEnrich":true,"fleet":true,"whipEngine":true,"workBus":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true,"promptEnrich":true,"fleet":true,"whipEngine":true,"workBus":true,"wikiGraph":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
                 );
             }
             "companion:config:get" => return Ok(json!({"config":*settings})),

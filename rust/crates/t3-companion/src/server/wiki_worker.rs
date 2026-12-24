@@ -255,6 +255,8 @@ impl Service {
                 "riskAlert": null,
                 "projectScan": null,
                 "boundaries": [],
+                "architectureGraph": null,
+                "handoffBrief": null,
             }));
         }
         let state = p["statePath"]

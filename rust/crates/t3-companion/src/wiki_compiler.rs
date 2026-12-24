@@ -11,7 +11,7 @@ use crate::{
     context, memory,
     runner::{self, CompanionRunner},
     store::v3::{Session, card},
-    wiki, workspace,
+    wiki, wiki_graph, workspace,
 };
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -91,6 +91,8 @@ pub struct CompiledWiki {
     pub progress_md: String,
     pub log_summary: String,
     pub lint_alert: Option<VerifiedLintAlert>,
+    pub architecture_graph_json: Option<String>,
+    pub handoff_brief_json: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +124,10 @@ struct RawCompileOutput {
     progress_md: String,
     log_summary: String,
     lint_alert: Option<RawLintAlert>,
+    #[serde(default)]
+    architecture_graph: Option<Value>,
+    #[serde(default)]
+    handoff_brief: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -144,7 +150,9 @@ pub fn wiki_compile_schema() -> Value {
             "boundaries_md",
             "progress_md",
             "log_summary",
-            "lint_alert"
+            "lint_alert",
+            "architecture_graph",
+            "handoff_brief"
         ],
         "properties": {
             "requirements_md": { "type": "string" },
@@ -181,7 +189,9 @@ pub fn wiki_compile_schema() -> Value {
                         }
                     }
                 ]
-            }
+            },
+            "architecture_graph": wiki_graph::architecture_graph_schema(),
+            "handoff_brief": wiki_graph::handoff_brief_schema()
         }
     })
 }
@@ -694,6 +704,8 @@ pub fn build_prompt(evidence: &CompileEvidence) -> String {
 4. progress_md（<=6144 字节）：以 `# 当前进度与待办` 开头，用大白话写清「刚才做成了什么业务效果」「还剩哪几步」，严禁贴提交哈希或源码路径。\n\
 5. log_summary（<=120 字，单行）：用 1 句大白话概括本次业务进展、规则变化或冲突发现。\n\
 6. lint_alert：仅当发现语义冲突或疑似触碰 lockedRules / hubMemoryBoundaries 时填写，字段为 `boundary_summary`、`question`、`options`（固定 3 个不同 id 的选项，各含 `id/label/summary/recommended`，恰好 1 项 `recommended: true`），全部用老板大白话表述；无冲突填 `null`。冲突只标不默改。\n\
+7. architecture_graph（对象或 null）：基于全仓骨架、需求、进度与红线输出结构化分层与业务动线图谱，必须严格包含全部字段：`summary`（<=160 字）、`layers`（1–4 层，每项含 `{{id, label, order}}`）、`nodes`（1–9 个，每项含 `{{id, title, subtitle, layerId, column(0..=2), status(done|wip|risk), completionPct(0..=100), idea, redlines[], anchors[{{path, role}}]}}`，每节点写清设计思路与真实相对路径锚点，严禁绝对路径、`~`、`\\`、`.`/`..` 或 `.env`/`.git`/密钥文件）、`edges`（<=16 条，每项含 `{{id, from, to, verb, flowIds[], feedback}}`，体现真实分叉与状态回流而非纯直线）与 `flows`（1–3 条，每项含 `{{id, label, summary}}`）。\n\
+8. handoff_brief（对象或 null）：输出新接手人 1 分钟上手的一页纸交接包，必须严格包含全部字段：`oneLiner`、`branch`、`overallCompletionPct`（0..=100）、`mainFlows[]`（<=3）、`doneSummary[]`（<=4）、`nextSteps[]`（<=4）、`redlines[]`（<=6）与脱敏可直接粘贴给新 AI 会话的 `aiHandoffMd`（<=4096 字节）。\n\
 证据={payload}"
     )
 }
@@ -1058,6 +1070,10 @@ pub fn verify_and_finalize(
     };
 
     let lint_alert = verify_lint_alert(db, scope, parsed.lint_alert, seq)?;
+    let architecture_graph_json =
+        wiki_graph::sanitize_llm_graph(db, scope, parsed.architecture_graph.as_ref())?;
+    let handoff_brief_json =
+        wiki_graph::sanitize_llm_handoff(db, scope, parsed.handoff_brief.as_ref())?;
 
     Ok(CompiledWiki {
         mode,
@@ -1067,5 +1083,7 @@ pub fn verify_and_finalize(
         progress_md,
         log_summary,
         lint_alert,
+        architecture_graph_json,
+        handoff_brief_json,
     })
 }

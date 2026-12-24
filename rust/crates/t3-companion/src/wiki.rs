@@ -56,7 +56,7 @@ pub(crate) fn clean_text(db: &mut Store, s: &ScopeKey, text: &str) -> Result<Str
     }
 }
 
-fn clean_markdown_lines_conn(
+pub(crate) fn clean_markdown_lines_conn(
     conn: &rusqlite::Connection,
     vault: &mut SessionVault,
     s: &ScopeKey,
@@ -1532,6 +1532,10 @@ fn sync_disk_and_payload(db: &mut Store, s: &ScopeKey, view: SyncView<'_>) -> Re
         }
         let safe_refs = filter_hub_refs(db, s, view.raw_refs)?;
         let risk_alert = alert(db, s)?;
+        let requirements_body = rendered
+            .iter()
+            .find(|(slug, ..)| *slug == "requirements")
+            .map_or("", |(_, _, body, ..)| body.as_str());
         let overview_body = rendered
             .iter()
             .find(|(slug, ..)| *slug == "overview")
@@ -1539,6 +1543,10 @@ fn sync_disk_and_payload(db: &mut Store, s: &ScopeKey, view: SyncView<'_>) -> Re
         let boundaries_body = rendered
             .iter()
             .find(|(slug, ..)| *slug == "boundaries")
+            .map_or("", |(_, _, body, ..)| body.as_str());
+        let progress_body = rendered
+            .iter()
+            .find(|(slug, ..)| *slug == "progress")
             .map_or("", |(_, _, body, ..)| body.as_str());
         sync_boundaries(db, s, view.project_key, &safe_refs, boundaries_body)?;
         let boundaries = list_boundaries(db, s, view.project_key)?;
@@ -1553,6 +1561,40 @@ fn sync_disk_and_payload(db: &mut Store, s: &ScopeKey, view: SyncView<'_>) -> Re
                 overview_body,
             },
         )?;
+        let raw_branch = view
+            .root
+            .and_then(|r| {
+                workspace::Workspace::local(s, r, view.hub, view.state.unwrap_or(Path::new("")))
+            })
+            .and_then(|w| w.summary().branch)
+            .unwrap_or_else(|| "未知".to_owned());
+        let branch = clean_text(db, s, &raw_branch)?;
+        let stored_graph = read_doc_body(db, view.project_key, wiki_graph::GRAPH_SLUG)?;
+        let architecture_graph = match wiki_graph::sanitize_stored_graph(db, s, &stored_graph)? {
+            Some(graph) => graph,
+            None => wiki_graph::derive_architecture_graph(
+                db,
+                s,
+                &project_scan,
+                &boundaries,
+                overview_body,
+                requirements_body,
+            )?,
+        };
+        let stored_handoff = read_doc_body(db, view.project_key, wiki_graph::HANDOFF_SLUG)?;
+        let handoff_brief = match wiki_graph::sanitize_stored_handoff(db, s, &stored_handoff)? {
+            Some(brief) => brief,
+            None => wiki_graph::derive_handoff_brief(
+                db,
+                s,
+                &project_scan,
+                &boundaries,
+                &architecture_graph,
+                requirements_body,
+                progress_body,
+                &branch,
+            )?,
+        };
         if wiki_compiler::forgotten_digest(&db.db, s)? != digest_before {
             if attempt == 0 {
                 continue;
@@ -1592,6 +1634,8 @@ fn sync_disk_and_payload(db: &mut Store, s: &ScopeKey, view: SyncView<'_>) -> Re
             "riskAlert": risk_alert,
             "projectScan": project_scan,
             "boundaries": boundaries,
+            "architectureGraph": architecture_graph,
+            "handoffBrief": handoff_brief,
         }));
     }
     Err(Error::CasConflict)
@@ -2036,6 +2080,40 @@ pub(crate) fn commit_compiled(
     }
     let index = build_index(&tx, &k, &doc_refs)?;
     tx.execute(upsert, params![k, PAGES[0].0, PAGES[0].1, index, now])?;
+    if let Some(ref graph_json) = input.compiled.architecture_graph_json {
+        tx.execute(
+            upsert,
+            params![
+                k,
+                wiki_graph::GRAPH_SLUG,
+                wiki_graph::GRAPH_TITLE,
+                graph_json,
+                now
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM companion_wiki_docs WHERE project_key=?1 AND slug=?2",
+            params![k, wiki_graph::GRAPH_SLUG],
+        )?;
+    }
+    if let Some(ref handoff_json) = input.compiled.handoff_brief_json {
+        tx.execute(
+            upsert,
+            params![
+                k,
+                wiki_graph::HANDOFF_SLUG,
+                wiki_graph::HANDOFF_TITLE,
+                handoff_json,
+                now
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM companion_wiki_docs WHERE project_key=?1 AND slug=?2",
+            params![k, wiki_graph::HANDOFF_SLUG],
+        )?;
+    }
     tx.execute(
         "INSERT INTO companion_wiki_cursor VALUES(?,?,?,?,?) ON CONFLICT(project_key) DO UPDATE SET last_thread_id=excluded.last_thread_id,last_sequence=excluded.last_sequence,content_hash=excluded.content_hash,updated_at_ms=excluded.updated_at_ms WHERE last_thread_id<>excluded.last_thread_id OR last_sequence<>excluded.last_sequence OR content_hash<>excluded.content_hash",
         params![k, s.thread_id, input.seq, cursor_hash, now],
@@ -2079,6 +2157,7 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
         let docs_exist = has_docs_conn(&tx, &k)?;
 
         let mut updates = Vec::new();
+        let mut private_deletes = Vec::new();
         for (slug, _title) in PAGES {
             let raw = read_doc_body_conn(&tx, &k, slug)?;
             if raw.is_empty() {
@@ -2087,6 +2166,26 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
             let cleaned = clean_markdown_lines_conn(&tx, vault, s, &raw)?;
             if cleaned != raw {
                 updates.push((slug, cleaned));
+            }
+        }
+        let raw_graph = read_doc_body_conn(&tx, &k, wiki_graph::GRAPH_SLUG)?;
+        if !raw_graph.is_empty() {
+            match wiki_graph::scrub_stored_graph_conn(&tx, vault, s, &raw_graph)? {
+                Some(cleaned) if cleaned != raw_graph => {
+                    updates.push((wiki_graph::GRAPH_SLUG, cleaned));
+                }
+                Some(_) => {}
+                None => private_deletes.push(wiki_graph::GRAPH_SLUG),
+            }
+        }
+        let raw_handoff = read_doc_body_conn(&tx, &k, wiki_graph::HANDOFF_SLUG)?;
+        if !raw_handoff.is_empty() {
+            match wiki_graph::scrub_stored_handoff_conn(&tx, vault, s, &raw_handoff)? {
+                Some(cleaned) if cleaned != raw_handoff => {
+                    updates.push((wiki_graph::HANDOFF_SLUG, cleaned));
+                }
+                Some(_) => {}
+                None => private_deletes.push(wiki_graph::HANDOFF_SLUG),
             }
         }
 
@@ -2129,11 +2228,21 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
             }
         }
 
-        if docs_exist || !alerts_to_delete.is_empty() || !boundaries_to_delete.is_empty() {
+        if docs_exist
+            || !alerts_to_delete.is_empty()
+            || !boundaries_to_delete.is_empty()
+            || !private_deletes.is_empty()
+        {
             for (slug, cleaned) in &updates {
                 tx.execute(
                     "UPDATE companion_wiki_docs SET body_md=?, revision=revision+1, updated_at_ms=? WHERE project_key=? AND slug=?",
                     params![cleaned, now, k, slug],
+                )?;
+            }
+            for slug in &private_deletes {
+                tx.execute(
+                    "DELETE FROM companion_wiki_docs WHERE project_key=?1 AND slug=?2",
+                    params![&k, slug],
                 )?;
             }
             for alert_scope in &alerts_to_delete {

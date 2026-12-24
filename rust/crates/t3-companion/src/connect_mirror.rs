@@ -1143,6 +1143,25 @@ fn sanitize_wiki_snapshot(
         );
     }
 
+    let clean_graph = match obj.get("architectureGraph") {
+        Some(v) if !v.is_null() => {
+            match crate::wiki_graph::sanitize_value_graph(db, scope, v).ok()? {
+                Some(graph) => serde_json::to_value(graph).ok()?,
+                None => Value::Null,
+            }
+        }
+        _ => Value::Null,
+    };
+    let clean_handoff = match obj.get("handoffBrief") {
+        Some(v) if !v.is_null() => {
+            match crate::wiki_graph::sanitize_value_handoff(db, scope, v).ok()? {
+                Some(brief) => serde_json::to_value(brief).ok()?,
+                None => Value::Null,
+            }
+        }
+        _ => Value::Null,
+    };
+
     Some(json!({
         "projectKey": obj.get("projectKey").cloned().unwrap_or(Value::Null),
         "isolated": true,
@@ -1159,6 +1178,8 @@ fn sanitize_wiki_snapshot(
         "riskAlert": Value::Null,
         "projectScan": obj.get("projectScan").cloned().unwrap_or(Value::Null),
         "boundaries": obj.get("boundaries").cloned().unwrap_or_else(|| json!([])),
+        "architectureGraph": clean_graph,
+        "handoffBrief": clean_handoff,
     }))
 }
 
@@ -1271,6 +1292,52 @@ fn fit_project_snapshot(
 ) -> Option<(String, Vec<u8>)> {
     let (mut hash, mut bytes) =
         encode_project_snapshot(project_id, now_ms, strategy_card, wiki_val)?;
+    if bytes.len() > MAX_PROJECT_BYTES as usize
+        && let Some(md) = wiki_val
+            .get("handoffBrief")
+            .and_then(|h| h.get("aiHandoffMd"))
+            .and_then(Value::as_str)
+    {
+        let mut clipped = md.to_owned();
+        clip_preserving_placeholder(&mut clipped, 512);
+        wiki_val["handoffBrief"]["aiHandoffMd"] = Value::String(clipped);
+        (hash, bytes) = encode_project_snapshot(project_id, now_ms, strategy_card, wiki_val)?;
+    }
+    while bytes.len() > MAX_PROJECT_BYTES as usize {
+        let Some(nodes) = wiki_val
+            .get_mut("architectureGraph")
+            .and_then(|g| g.get_mut("nodes"))
+            .and_then(Value::as_array_mut)
+        else {
+            break;
+        };
+        if nodes.len() <= 3 {
+            break;
+        }
+        let removed_id = nodes
+            .pop()
+            .and_then(|n| n.get("id").and_then(Value::as_str).map(str::to_owned));
+        if let (Some(rid), Some(edges)) = (
+            removed_id,
+            wiki_val
+                .get_mut("architectureGraph")
+                .and_then(|g| g.get_mut("edges"))
+                .and_then(Value::as_array_mut),
+        ) {
+            edges.retain(|e| {
+                e.get("from").and_then(Value::as_str) != Some(rid.as_str())
+                    && e.get("to").and_then(Value::as_str) != Some(rid.as_str())
+            });
+        }
+        (hash, bytes) = encode_project_snapshot(project_id, now_ms, strategy_card, wiki_val)?;
+    }
+    if bytes.len() > MAX_PROJECT_BYTES as usize
+        && (!wiki_val["handoffBrief"].is_null() || !wiki_val["architectureGraph"].is_null())
+    {
+        wiki_val["handoffBrief"] = Value::Null;
+        wiki_val["architectureGraph"] = Value::Null;
+        (hash, bytes) = encode_project_snapshot(project_id, now_ms, strategy_card, wiki_val)?;
+    }
     if bytes.len() > MAX_PROJECT_BYTES as usize {
         if let Some(docs) = wiki_val.get_mut("docs").and_then(Value::as_array_mut) {
             for doc in docs {
@@ -2030,6 +2097,76 @@ mod tests {
         );
 
         fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fit_project_snapshot_progressively_trims_graph_and_handoff_preserving_core_wiki()
+    -> crate::Result<()> {
+        let mut card = json!({
+            "revision": 1,
+            "mode": "stable",
+            "items": [{ "id": "c1", "kind": "goal", "text": "核心目标保留", "source": "manual" }],
+            "preferences": {},
+        });
+        let huge_md = "交接正文超长内容".repeat(40_000);
+        let huge_nodes: Vec<Value> = (1..=9)
+            .map(|i| {
+                json!({
+                    "id": format!("n{i}"),
+                    "title": format!("节点{i}"),
+                    "subtitle": "sub",
+                    "layerId": "L2",
+                    "column": 0,
+                    "status": "wip",
+                    "completionPct": 50,
+                    "idea": "超长节点描述".repeat(12_000),
+                    "redlines": [],
+                    "anchors": [],
+                })
+            })
+            .collect();
+        let mut wiki_val = json!({
+            "projectKey": "k",
+            "isolated": true,
+            "wikiDir": null,
+            "docs": [{ "slug": "overview", "title": "总览", "bodyMd": "核心总览保留" }],
+            "boundaries": [{ "boundaryId": "b1", "plainText": "核心红线保留" }],
+            "hubMemory": {
+                "available": true,
+                "readonly": true,
+                "boundaryCount": 1,
+                "boundaries": [{ "id": "m1", "category": "redline", "summary": "s" }],
+            },
+            "projectScan": { "overallCompletionPct": 60, "modules": [] },
+            "architectureGraph": {
+                "source": "llm",
+                "summary": "超大图谱",
+                "layers": [{ "id": "L2", "label": "核心", "order": 0 }],
+                "nodes": huge_nodes,
+                "edges": [],
+                "flows": [],
+            },
+            "handoffBrief": {
+                "source": "llm",
+                "oneLiner": "超长交接",
+                "branch": "main",
+                "overallCompletionPct": 60,
+                "mainFlows": [],
+                "doneSummary": [],
+                "nextSteps": [],
+                "redlines": [],
+                "aiHandoffMd": huge_md,
+            },
+        });
+        let (_, fitted) = fit_project_snapshot("p1", 100, &mut card, &mut wiki_val)
+            .ok_or(crate::Error::Invalid)?;
+        assert!(fitted.len() <= MAX_PROJECT_BYTES as usize);
+        assert_eq!(wiki_val["architectureGraph"], Value::Null);
+        assert_eq!(wiki_val["handoffBrief"], Value::Null);
+        assert_eq!(wiki_val["docs"][0]["bodyMd"], "核心总览保留");
+        assert_eq!(wiki_val["boundaries"][0]["plainText"], "核心红线保留");
+        assert_eq!(wiki_val["projectScan"]["overallCompletionPct"], 60);
         Ok(())
     }
 

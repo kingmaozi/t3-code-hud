@@ -33,5 +33,6 @@ pub mod supervision;
 pub mod whip_engine;
 pub mod wiki;
 pub mod wiki_compiler;
+pub(crate) mod wiki_graph;
 pub mod work_bus;
 pub mod workspace;
