@@ -14,7 +14,7 @@ import { createMascotAnchor, type MascotAnchorController } from "./mascot-anchor
 import { renderCompanionDrawer, type CompanionDrawerViewState } from "./drawer-panel";
 import { renderCompanionSettings, updateSettingsControls, type CompanionSettingsViewState } from "./settings-tab";
 import { isLiveTarget, routeKey, type ScopeFlagStore } from "./scope";
-import { isProtocolV3, narrowSupervisionPreferences, scopeSignatureOf } from "./protocol-v3";
+import { isProtocolV3, narrowSupervisionPreferences, scopeSignatureOf } from "./protocol-v3"; import type { FleetTowerHandle } from "../fleet";
 
 export function stableThreadKeyOfPayload(p: Record<string, unknown>): string {
   const s = (k: string, d = "") => (typeof p[k] === "string" ? p[k] : d);
@@ -222,7 +222,7 @@ export interface MountCompanionRuntimeDeps {
   readonly renderAll: () => void; readonly syncMascot: () => void; readonly isAutopilotEffective: () => boolean;
   readonly setAutopilot: (on: boolean, reason?: string) => Promise<boolean>; readonly scopeKeyForAutopilot: () => string | null;
   readonly autopilotStillActive: () => boolean; readonly toast: (msg: string) => void; readonly copyText: (t: string) => Promise<void>;
-  readonly openDrawer: () => void; readonly openSettings: () => void; readonly isTaskRunning?: () => boolean;
+  readonly openDrawer: () => void; readonly openSettings: () => void; readonly isTaskRunning?: () => boolean; readonly getFleet?: () => FleetTowerHandle | null;
 }
 export interface CompanionRuntimeHandles {
   readonly anchor: MascotAnchorController | null; readonly bubble: BubbleController | null;
@@ -309,7 +309,7 @@ export function mountCompanionRuntime(deps: MountCompanionRuntimeDeps): Companio
         toggleMute: deps.toggleMute, toggleSupervise: deps.toggleSupervise,
         superviseIntentVersion: deps.superviseIntentVersion, renderPanes: deps.renderAll, syncMascot: deps.syncMascot,
         fail: deps.fail, loadEvidence: deps.loadEvidence, autopilot,
-        isAutopilotEffective: deps.isAutopilotEffective, setAutopilot: deps.setAutopilot,
+        isAutopilotEffective: deps.isAutopilotEffective, setAutopilot: deps.setAutopilot, getFleet: deps.getFleet,
       });
       flow.syncMicroPill(); syncFan();
     }

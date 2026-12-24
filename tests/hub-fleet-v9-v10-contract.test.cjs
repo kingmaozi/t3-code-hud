@@ -552,10 +552,10 @@ test("drawer renders mode bar & Work Bus micro-bar with XSS escaping and 0 role=
   eq(modeCalls[0].payload.environmentId, HOST_UUID);
   eq(Object.hasOwn(modeCalls[0].payload, "remote"), false);
 
-  // Open companion bubble and verify global role="tab" stays strictly 6.
+  // Open companion bubble and verify global role="tab" stays strictly 4.
   h.ctx.titleSlot.querySelector(".t3-comp-title-btn").dispatch("click", { target: h.ctx.titleSlot.querySelector(".t3-comp-title-btn"), stopPropagation() {} });
   await sleep(20);
-  eq(h.document.querySelectorAll('[role="tab"]').length, 6, "global role=tab count remains 6");
+  eq(h.document.querySelectorAll('[role="tab"]').length, 4, "global role=tab count remains 4");
 });
 
 test("mode buttons disable under remote read-only, unbound scope, and globalPaused", () => {

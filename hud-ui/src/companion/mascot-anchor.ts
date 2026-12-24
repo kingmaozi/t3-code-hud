@@ -104,8 +104,8 @@ export function syncBubblePlacementClasses(el: Element | null | undefined, host:
   el.classList?.toggle?.("is-form-suggest", form === "suggest");
   el.classList?.toggle?.("is-form-single", form === "single" || (form === null && isRight && adaptiveStacked));
   el.classList?.toggle?.("is-form-dual", form === "dual" || (form === null && adaptiveDual));
-  const activeForm: CompanionLayoutForm = form ?? (adaptiveDual ? "dual" : "single");
-  try { for (const b of Array.from(el.querySelectorAll?.('[data-bubble-action="layout-form"]') ?? [])) { const on = b.getAttribute?.("data-form") === activeForm; b.classList?.toggle?.("on", on); b.setAttribute?.("aria-pressed", String(on)); } } catch {}
+  const activeForm: CompanionLayoutForm = form ?? (adaptiveDual ? "dual" : "single"), btnForm = activeForm === "dual" ? "single" : activeForm;
+  try { for (const b of Array.from(el.querySelectorAll?.('[data-bubble-action="layout-form"]') ?? [])) { const on = b.getAttribute?.("data-form") === btnForm; b.classList?.toggle?.("on", on); b.setAttribute?.("aria-pressed", String(on)); } } catch {}
 }
 
 // ---- anchoring ------------------------------------------------------------

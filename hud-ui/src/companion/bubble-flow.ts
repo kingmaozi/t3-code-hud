@@ -12,7 +12,7 @@ import type { CompanionClient, LoadedScope } from "./companion-client";
 import { applyFanStyleToHost, writeSavedFanStyle } from "./ghost-candidate"; import type { GhostSuggestController } from "./ghost-suggest";
 import type { MascotMicroPill } from "./mascot-anchor";
 import type { AutopilotController } from "./autopilot";
-import { readSavedLayoutForm, renderStudioPageHtml, writeSavedLayoutForm, type CompanionLayoutForm, type StudioPage } from "./bubble-render";
+import { deriveBoundaries, deriveProjectScan, readSavedLayoutForm, renderStudioPageHtml, writeSavedLayoutForm, type CompanionLayoutForm, type StudioPage } from "./bubble-render"; import { buildNodeMermaid } from "../wiki-viz/arch-svg"; import { createWikiVizState } from "../wiki-viz/controller"; import { resolveArchitectureGraph, resolveHandoffBrief, type FleetLoopViewState } from "../wiki-viz/types";
 import { buildBackendSwitchPatch, type CompanionSettingsViewState } from "./settings-tab";
 import { scopeSignatureOf } from "./protocol-v3";
 import { clearStewardRuleInput, bubblePresentation, createPendingManualStore, offTargetReplyMeta, narrowDiscussionCard, discussionForSnapshot, renderDiscussionCardHtml, turnsWithPendingUser, type DiscussionCard, type PendingManualOp, advisorGate, deriveMicroPill, draftLabel, fillBlockLabel, observationsOf, plainErrorText, settingOf, starterAskText, type MicroPillSnapshot } from "./chat-view";
@@ -29,7 +29,7 @@ export interface BubbleFlowDeps {
   readonly toggleMute: () => Promise<void>; readonly toggleSupervise: (next: boolean) => Promise<void>; readonly superviseIntentVersion?: () => number;
   readonly renderPanes: () => void; readonly syncMascot: () => void; readonly fail: (error: unknown) => void; readonly loadEvidence: (ref: string) => Promise<void>;
   readonly autopilot?: AutopilotController | null; readonly ghost?: (Pick<GhostSuggestController, "show" | "clear" | "reset" | "suspend"> & Partial<Pick<GhostSuggestController, "showLive">>) | null;
-  readonly isAutopilotEffective?: () => boolean; readonly setAutopilot: (on: boolean, reason?: string) => Promise<boolean>;
+  readonly isAutopilotEffective?: () => boolean; readonly setAutopilot: (on: boolean, reason?: string) => Promise<boolean>; readonly getFleet?: () => ({ getViewState(): FleetLoopViewState; setMode(m: "off" | "bounded" | "red_hunter" | "blue_solver"): Promise<boolean>; toggleGlobalPause(p?: boolean): Promise<boolean> } | null);
 }
 
 export interface BubbleFlow {
@@ -46,7 +46,7 @@ export interface BubbleFlow {
 
 export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
   const { tr, client, ghost } = deps, { state } = client;
-  const autoPopupSeen = new Set<string>();
+  const autoPopupSeen = new Set<string>(), wikiViz = createWikiVizState();
   let discussion: { card: DiscussionCard; selected: string; customText?: string; seq?: number; generation: number; activeRiskAlert?: CompanionRiskAlert } | null = null;
   let renderedScopeSig: string | null = null, vm: BubbleViewModel | null = null, askDraft = "", lastGrillText = "";
   let loadingText: string | null = null, errorText: string | null = null, autoBusyOp: "analyze" | "advisor" | null = null, ruleDraft = "";
@@ -83,7 +83,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     const ap = deps.autopilot?.getState() ?? null, armoryNudgeHtml = renderArmoryNudge(state.lastSupervision?.armoryNudge ?? null, { tr, esc: deps.esc }), hasDraft = Boolean(!discussion && (state.chatTurns.some(t => t.role === "assistant" && t.draftPrompt) || (vm.draftPrompt && (vm.showDraftPreview || !vm.bodyInTurns)) || (ap?.active && ap.draft)));
     return {
       ...bubblePresentation(vm, state, ap, isLocal(), isAutopilotEffective(), adviceFresh, tr),
-      activePage, studioPageHtml: isChat ? undefined : renderStudioPageHtml(activePage, { wiki: wikiSnap, settingsVm: studioSettingsVm(), threadState: state.threadState, strategyCard: state.strategyCard, brief: state.brief, localProject: isLocal(), busy: isAnyBusy(), memoryBookHtml: memHtml, errorText, evidenceText: vm.evidenceText ?? null, statusText: vm.statusText ?? null, draftText: vm.draftPrompt && (vm.showDraftPreview || !vm.bodyInTurns) ? (vm.isHandoff ? vm.draftPrompt : plainDraftText(vm.draftPrompt)) : null }, { tr, esc: deps.esc }),
+      activePage, studioPageHtml: isChat ? undefined : renderStudioPageHtml(activePage, { wiki: wikiSnap, settingsVm: studioSettingsVm(), threadState: state.threadState, strategyCard: state.strategyCard, brief: state.brief, localProject: isLocal(), busy: isAnyBusy(), memoryBookHtml: memHtml, errorText, evidenceText: vm.evidenceText ?? null, statusText: vm.statusText ?? null, draftText: vm.draftPrompt && (vm.showDraftPreview || !vm.bodyInTurns) ? (vm.isHandoff ? vm.draftPrompt : plainDraftText(vm.draftPrompt)) : null, wikiViz: wikiViz.snapshot(), fleetState: deps.getFleet?.()?.getViewState() ?? null }, { tr, esc: deps.esc }),
       discussionHtml: discussion ? renderDiscussionCardHtml(discussion.card, discussion.selected, deps.esc, tr, discussion.customText ?? "") : undefined,
       turns: displayTurns.length ? displayTurns.map((t) => ({ role: t.role, text: t.text })) : [],
       chatHistoryHtml: renderChatHistoryHtml(displayTurns, { busy: isAnyBusy(), gen: historyRenderSeq, tr, esc: deps.esc }) || undefined,
@@ -344,7 +344,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
       if (preserveChat) { vm = vm ? { ...vm, body: "", bodyInTurns: true, draftPrompt: null, refs: [], primaryLabel: "", statusText: null, evidenceText: null, showDraftPreview: false } : baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok"); }
       else { vm = keepOpen ? baseVm(tr("技术总监 · 随时汇报", "Director · ask me anything"), "ok") : null; askDraft = ""; lastGrillText = ""; enrichDraft = ""; enrichResult = null; quickSettingsOpen = false; docked = false; compactLayout = false; hasOpenedBubble = false; deps.bubble()?.clearInput(); }
       if (!preservePage) { activePage = "chat"; memoryBookOpen = false; ruleDraft = ""; }
-      if (!preserveWiki) { wiki.closePanorama(); wiki.reset(); memoryBookController.reset(); }
+      if (!preserveWiki) { wiki.closePanorama(); wiki.reset(); wikiViz.resetForScope(); memoryBookController.reset(); }
       grillController.reset();
       if (keepOpen) showCurrent(); else { hasOpenedBubble = false; deps.bubble()?.hide(); }
     },
@@ -356,6 +356,18 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
     fillDraft, runAnalyzeUnified, runRewriteBubble, runAdvisor, runBriefHandoff,
     handleAction(action: string, target: HTMLElement): void {
       if (["mode-assist", "mode-autopilot", "toggle-autopilot"].includes(action) && !liveView()) { if (action !== "mode-assist" && !isLocal()) startAutopilot(); return; }
+      if (action.startsWith("wv-")) {
+        const wData = wiki.snapshot().data, baseStudio = { wiki: wiki.snapshot(), settingsVm: studioSettingsVm(), threadState: state.threadState, strategyCard: state.strategyCard, brief: state.brief, localProject: isLocal(), busy: isAnyBusy() };
+        const scan = deriveProjectScan(baseStudio), bounds = deriveBoundaries(baseStudio), graph = resolveArchitectureGraph(wData, scan, bounds), branch = state.threadState?.workspaceSummary?.branch ?? state.brief?.workspaceSnapshot?.branch ?? "";
+        wikiViz.handleAction(action, target, {
+          getGraph: () => graph, getHandoff: () => resolveHandoffBrief(wData, scan, bounds, graph, branch), getMermaidForNode: (id) => buildNodeMermaid(graph, id), repaint, copyText: deps.copyText, toast: deps.toast,
+          askSideChat: (txt) => { if (isAnyBusy()) return "busy"; if (!client.scopeNow().ok) return "no_scope"; activePage = "chat"; adviceView = memoryBookOpen = enrichView = false; runAsk(txt, false, true); return "sent"; },
+          fillDraft: (d, onOutcome) => { if (isManualBusy()) { onOutcome("busy"); return; } if (!liveView()) { onOutcome("no_scope"); return; } deps.autopilot?.cancel(); void fillDraft(d, { raw: true, quietOnFill: false, onOutcome: (ok) => onOutcome(ok ? "filled" : "fallback") }); },
+          navigatePage: (pg) => { activePage = pg; memoryBookOpen = pg === "memory"; adviceView = enrichView = armoryOpen = false; if (pg === "arch" || pg === "memory") wiki.ensureLoaded(); repaint(); },
+          runWeapon: (cmd) => { if (isAnyBusy()) return "busy"; if (!client.scopeNow().ok) return "no_scope"; activePage = "chat"; adviceView = memoryBookOpen = enrichView = false; runAsk(cmd, false, false); return "sent"; },
+          setFleetMode: (m) => { void deps.getFleet?.()?.setMode(m); }, toggleFleetPause: () => { void deps.getFleet?.()?.toggleGlobalPause(); },
+        }); return;
+      }
       if (["studio-arch-select", "studio-rule-filter", "studio-boundary-raw", "studio-changes-tab", "studio-raw-memory-toggle"].includes(action)) { wiki.handle(action, target); return; }
       if (action !== "studio-rule-input" && (action.startsWith("wiki-") || action.startsWith("studio-boundary-"))) {
         if ((activePage !== "chat" || memoryBookOpen || action.startsWith("wiki-panorama")) && liveView()) wiki.handle(action, target); return;
@@ -367,7 +379,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
         case "studio-rule-input": { const rv = (target as HTMLInputElement).value ?? ""; ruleDraft = rv; wiki.setRuleDraft(rv); break; }
         case "nav-page": {
           const pg = target.getAttribute("data-page") as StudioPage | null;
-          if (!pg || !["chat", "arch", "reqs", "rules", "changes", "memory", "settings"].includes(pg)) break;
+          if (!pg || !["chat", "arch", "reqs", "rules", "changes", "memory", "loop", "settings"].includes(pg)) break;
           const wasChat = activePage === "chat";
           activePage = pg; memoryBookOpen = pg === "memory"; adviceView = false; enrichView = false; armoryOpen = false;
           if (pg !== "chat" && layoutForm === "suggest") { layoutForm = "single"; writeSavedLayoutForm("single"); }
@@ -376,7 +388,7 @@ export function createBubbleFlow(deps: BubbleFlowDeps): BubbleFlow {
           if (pg === "chat" && wasChat) clearDiscussion();
           if (pg === "settings") { if (!state.settings) void client.loadSettings(); if (!state.models.length) void client.loadModelsAndStatus(); }
           else if (pg === "memory") { wiki.openCards(); wiki.ensureLoaded(); }
-          else if (pg !== "chat") wiki.ensureLoaded();
+          else if (pg !== "chat" && pg !== "loop") wiki.ensureLoaded();
           repaint(); break;
         }
         case "strategy-mode-set": {

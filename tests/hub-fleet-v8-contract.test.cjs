@@ -284,12 +284,12 @@ test("badge mounts after title button, caps count at 99, preserves 6 role=tab in
   eq(h.drawerEl().hidden, false);
   eq(h.drawerEl().querySelectorAll('[role="tab"]').length, 0, "fleet drawer must not declare role=tab");
 
-  // Open companion bubble and assert total role="tab" stays strictly 6.
+  // Open companion bubble and assert total role="tab" stays strictly 4.
   h.ctx.titleSlot.querySelector(".t3-comp-title-btn").dispatch("click", { target: titleBtn, stopPropagation() {} });
   await sleep(20);
   const bubbleHost = h.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-bubble-host");
-  eq(bubbleHost.querySelectorAll('[role="tab"]').length, 6, "companion bubble keeps exactly 6 role=tab");
-  eq(h.document.querySelectorAll('[role="tab"]').length, 6, "global document role=tab count remains 6");
+  eq(bubbleHost.querySelectorAll('[role="tab"]').length, 4, "companion bubble keeps exactly 4 role=tab");
+  eq(h.document.querySelectorAll('[role="tab"]').length, 4, "global document role=tab count remains 4");
 
   // Calm dot when 0 pending cards.
   h.fireWindow("t3-hub-sse-event", { event: "companion:fleet-changed" });

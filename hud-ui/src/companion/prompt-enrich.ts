@@ -129,13 +129,14 @@ export function resolveEnrichVariantPrompt(result: EnrichResult | null, target: 
 
 function boardTitleOf(page: StudioPage, tr: BubbleEscHelpers["tr"]): string {
   switch (page) {
-    case "arch": return tr("项目架构", "Architecture");
-    case "reqs": return tr("功能进度", "Features");
-    case "rules": return tr("边界规则", "Boundaries");
+    case "arch": return tr("架构动线", "Architecture");
+    case "memory":
+    case "reqs":
+    case "rules": return tr("接手与规矩", "Handoff & rules");
     case "changes": return tr("改动与验收", "Changes");
-    case "memory": return tr("私有记忆", "Private memory");
+    case "loop": return tr("监工循环", "Monitor & loop");
     case "settings": return tr("设置", "Settings");
-    default: return tr("伴读工作台", "Companion");
+    default: return tr("侧聊", "Side-chat");
   }
 }
 
@@ -163,9 +164,9 @@ function mkEl(doc: Document, tag: string, cls: string, attrs?: Record<string, st
   return el;
 }
 export function renderFormSegButtons(vm: BubbleViewModel, helpers: BubbleEscHelpers): string {
-  const { tr, esc } = helpers, curForm = vm.layoutForm ?? "single";
-  return ([["suggest", "框", "Box", "轻量建议框", "Compact advice box"], ["single", "单", "1C", "单栏工作台（默认）", "Single-column workbench"], ["dual", "双", "2C", "双栏工作台", "Dual-column workbench"]] as const).map(([k, zh, en, tzh, ten]) =>
-    `<button type="button" class="t3-comp-form-btn${curForm === k ? " on" : ""}" data-bubble-action="layout-form" data-form="${k}" aria-pressed="${esc(String(curForm === k))}" title="${esc(tr(tzh, ten))}">${esc(tr(zh, en))}</button>`).join("");
+  const { tr, esc } = helpers, rawForm = vm.layoutForm ?? "single", activeForm = rawForm === "dual" ? "single" : rawForm;
+  return ([["suggest", "框", "Box", "轻量建议框", "Compact advice box"], ["single", "宽", "Wide", "宽工作台", "Wide workbench"]] as const).map(([k, zh, en, tzh, ten]) =>
+    `<button type="button" class="t3-comp-form-btn${activeForm === k ? " on" : ""}" data-bubble-action="layout-form" data-form="${k}" aria-pressed="${esc(String(activeForm === k))}" title="${esc(tr(tzh, ten))}">${esc(tr(zh, en))}</button>`).join("");
 }
 export function createTwoTierTopBarShell(slot: HTMLElement, l2Fn: (vm: BubbleViewModel, h: BubbleEscHelpers) => string): TopBarShell {
   const doc = slot.ownerDocument;
@@ -215,7 +216,7 @@ export function createTwoTierTopBarShell(slot: HTMLElement, l2Fn: (vm: BubbleVie
       if (isSuggest) { if (formSeg.parentElement !== topRight) { topRight.appendChild(formSeg); topRight.appendChild(settingsBtn); topRight.appendChild(closeBtn); } }
       else if (formSeg.parentElement !== subbar) subbar.appendChild(formSeg);
       ctxLabel.textContent = tr("只读上下文", "Context"); nav.setAttribute("aria-label", tr("工作台页面", "Studio pages"));
-      const navItems: readonly (readonly [string, string, string])[] = [["chat", "侧聊", "Chat"], ["arch", "架构", "Arch"], ["reqs", "功能", "Features"], ["rules", "边界", "Rules"], ["changes", "改动", "Changes"], ["memory", "记忆", "Memory"]];
+      const navItems: readonly (readonly [string, string, string])[] = [["chat", "侧聊", "Chat"], ["arch", "架构动线", "Arch"], ["memory", "接手与规矩", "Handoff"], ["loop", "监工循环", "Loop"]];
       const nextNav = navItems.map(([key, zh, en]) => {
         const on = page === key;
         return `<button type="button" class="t3-comp-nav-btn${on ? " on" : ""}${key === "chat" && hasAlert ? " has-alert" : ""}" role="tab" tabindex="${on ? "0" : "-1"}" data-bubble-action="nav-page" data-page="${esc(key)}" aria-selected="${esc(String(on))}">${esc(tr(zh, en))}</button>`;
@@ -234,8 +235,7 @@ export function renderTwoTierTopBar(vm: BubbleViewModel, helpers: BubbleEscHelpe
   const page = vm.activePage ?? (vm.memoryBookOpen ? "memory" : "chat");
   const hasAlert = Boolean(vm.adviceCount && vm.adviceCount > 0) || vm.memoryAttention === true;
   const navItems: readonly (readonly [string, string, string])[] = [
-    ["chat", "侧聊", "Chat"], ["arch", "架构", "Arch"], ["reqs", "功能", "Features"],
-    ["rules", "边界", "Rules"], ["changes", "改动", "Changes"], ["memory", "记忆", "Memory"],
+    ["chat", "侧聊", "Chat"], ["arch", "架构动线", "Arch"], ["memory", "接手与规矩", "Handoff"], ["loop", "监工循环", "Loop"],
   ];
   const navHtml = navItems.map(([key, zh, en]) => {
     const on = page === key;

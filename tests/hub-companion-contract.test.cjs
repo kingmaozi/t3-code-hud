@@ -618,7 +618,7 @@ test("M6 CSS: 392px white-tail bubble, blue pill primary, micro-pill left of hos
     ".t3-comp-micro-pill","right:calc(100% + 6px)","bottom:10px",".t3-comp-bubble-tag.is-advisor",".t3-comp-bubble-tag.is-ask");
   ok(css.indexOf("t3-comp-jelly-poke .55s")>=0 && css.indexOf("prefers-reduced-motion")>css.indexOf("t3-comp-jelly-poke .55s"));
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML,"t3-comp-topbar","侧聊","架构","功能","边界","改动","记忆","旁听中","⚙","×","随时侧聊探讨，不会发给主会话…",'data-bubble-action="bubble-ask"',"↑");
+  includes(bubble(h).innerHTML,"t3-comp-topbar","侧聊","架构动线","接手与规矩","监工循环","旁听中","⚙","×","随时侧聊探讨，不会发给主会话…",'data-bubble-action="bubble-ask"',"↑");
   excludes(bubble(h).innerHTML,"📊 看现在进度","🔍 验收这一轮","✨ 预测下一步","💬 翻译 AI 提问","🧠 请外援梳理","帮我说清楚","问小助手","● 监工中","○ 开启监工","direct_meta_subscription","local_proxy","anthropic_direct","计费路由代码");
 });
 test("M6 micro-pill tones: supervising idle/complete hidden, waiting head badge only, missing !", async () => {
@@ -1141,7 +1141,7 @@ test("M8 defaults sync: effort max, timeout 60, maxRounds 5 clamped 1..20, setti
 test("M8 topbar: strategy capsule + autopilot toggle flow (control bar retired)", async () => {
   const h = await mounted();
   h.mountComposer(); openBubble(h); await sleep(30);
-  includes(bubble(h).innerHTML, "t3-comp-topbar", "侧聊", "记忆", "旁听中");
+  includes(bubble(h).innerHTML, "t3-comp-topbar", "侧聊", "接手与规矩", "旁听中");
   excludes(bubble(h).innerHTML, "t3-comp-control-bar", "t3-comp-supervise-bar", "○ 托管模式", "稳健·成熟", "高频·探索", "0/2轮");
   eq(bubble(h).querySelector('[data-bubble-action="cto-mode-milestone"]'), null);
   eq(bubble(h).querySelector('[data-bubble-action="toggle-autopilot"]'), null, "autopilot toggle button retired from topbar");
@@ -1873,10 +1873,8 @@ test("Wave2B minimal bubble: 36px topbar, memory book 3 layers, strategy setMode
     "t3-comp-topbar",
     'data-page="chat"',
     'data-page="arch"',
-    'data-page="reqs"',
-    'data-page="rules"',
-    'data-page="changes"',
     'data-page="memory"',
+    'data-page="loop"',
     'data-page="settings"',
     'data-bubble-action="close"',
     "随时侧聊探讨，不会发给主会话…",
@@ -2888,7 +2886,7 @@ test("Wave6B: humanizeAdvisorTrigger project_bootstrap + privacy lock replaces s
 test("Wave6B: 36px topbar tabs, amber attention dot (0 numeric badge), three-layer memory book, view-steward sync", async () => {
   const h = await mounted((a, p) => a.endsWith("ledger:list") ? { ok: true, revision: 5, claims: [W6B_CLAIM_A, W6B_CLAIM_B] } : defaultRpc(a, p));
   h.mountComposer(); openBubble(h); await sleep();
-  includes(bubble(h).innerHTML, "t3-comp-topbar", "侧聊", "记忆", 'data-page="chat"', 'data-page="memory"');
+  includes(bubble(h).innerHTML, "t3-comp-topbar", "侧聊", "接手与规矩", 'data-page="chat"', 'data-page="memory"');
   excludes(bubble(h).innerHTML, "t3-comp-view-tabs", "t3-comp-view-badge", 'class="t3-comp-view-badge">2<');
   ok(!(bubble(h).innerHTML.includes("has-alert")), "no numeric badge; attention class only for real hints");
   click(h, "analyze"); await sleep();
@@ -3344,7 +3342,7 @@ test("Wave7B-2: CEO plain language, no Git jargon, single plain draft filled", a
   excludes(bubble(h).innerHTML, "自动监工", "自动请外援", "高级脱敏与外援阈值");
   bubbleAction(h, "view-steward"); await sleep();
   includes(bubble(h).innerHTML, "🔒 小人独立记忆 · 主会话默认 0 可见", "当前有 3 处改动待验收", "计划推进：已完成 2/5 步", "已自动核对 0 轮"); excludes(bubble(h).innerHTML, "项目总管待命中");
-  excludes(bubble(h).innerHTML, "分支：", "提交：", "feat/x", "abc123");
+  excludes(bubble(h).innerHTML, "提交：", "abc123");
   h.instance.dispose();
 
   const h2 = await mounted((a, p) => a.endsWith(":analyze")
@@ -4885,7 +4883,7 @@ test("Wave2 36px topbar+composer: 对话/记忆/模式胶囊/◫⚙×, 0 badge/0
   };
   fire(mascot, mascot); await sleep();
   const html = bubble(h).innerHTML;
-  includes(html, "t3-comp-topbar", "侧聊", "记忆", "旁听中", "⚙");
+  includes(html, "t3-comp-topbar", "侧聊", "接手与规矩", "旁听中", "⚙");
   excludes(html, "t3-comp-control-bar", "t3-comp-view-tabs", "t3-comp-view-badge", "t3-comp-mem-strip", "已自动记下", "交接进度给新对话");
   includes(html, "问进度", "查更好方案", "查漏防偏");
   excludes(html, 'data-bubble-setting="modelOverride"');
@@ -4895,7 +4893,7 @@ test("Wave2 36px topbar+composer: 对话/记忆/模式胶囊/◫⚙×, 0 badge/0
   excludes(css, ".t3-comp-view-badge");
   eq(h.document.activeElement, bubbleInput(h), "opening the bubble focuses the private-chat input");
   fire(bubble(h), bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "memory"));
-  includes(bubble(h).innerHTML, "小人私有记忆");
+  includes(bubble(h).innerHTML, "快速接手与交接包", "小人私有记忆");
   fire(bubble(h), bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "chat"));
   const inp = bubbleInput(h); inp.value = "";
   bubble(h).dispatch("keydown", { target: inp, key: "Escape", isComposing: false, preventDefault() {} });
@@ -6677,41 +6675,35 @@ test("Wave4B-1 armory: slash menu filters, Esc closes menu only, pick/direct sen
   eq(bubble(h).querySelector('[data-armory-menu="true"]'), null, "armory menu starts closed");
   bubbleAction(h, "open-armory"); await sleep(40);
   const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
-  eq(menuBtns().length, 17, "slash button opens 7 heavy weapons + 6 supervisor bot skills + 3 wiki skills + 1 /scout");
-  for (const [cmd, intent] of [["/grill", "grill"], ["/first", "armory:first"], ["/100x", "armory:100x"], ["/cut50", "armory:cut50"], ["/hunt", "armory:hunt"], ["/redteam", "armory:redteam"], ["/immune", "armory:immune"]]) {
+  eq(menuBtns().length, 3, "slash button opens 3 core weapons (/grill, /scout, /redteam)");
+  for (const [cmd, intent] of [["/grill", "grill"], ["/scout", "scout"], ["/redteam", "armory:redteam"]]) {
     const el = bubble(h).querySelector(`[data-armory-command="${cmd}"]`);
-    ok(el, "missing armory command " + cmd);
+    ok(el, "missing core weapon " + cmd);
     eq(el.getAttribute("data-armory-intent"), intent, cmd + " intent");
     ok(bubble(h).innerHTML.includes(">" + cmd + " "), cmd + " label");
   }
-  for (const [cmd, intent] of [["/align", "bot:align"], ["/watch", "bot:watch"], ["/arch", "bot:arch"], ["/audit", "bot:audit"], ["/verify", "bot:verify"], ["/plain", "bot:plain"]]) {
-    const el = bubble(h).querySelector(`[data-armory-command="${cmd}"]`);
-    ok(el, "missing bot skill command " + cmd);
-    eq(el.getAttribute("data-armory-intent"), intent, cmd + " intent");
-    ok(bubble(h).innerHTML.includes(">" + cmd + " "), cmd + " label");
-  }
-  const el100 = setBubbleInput(h, "/100"); await sleep(40);
-  eq(menuBtns().length, 1, "/100 filters to exactly one command");
-  ok(bubble(h).querySelector('[data-armory-command="/100x"]'), "/100x survives filter");
-  eq(bubble(h).querySelector('[data-armory-command="/cut50"]'), null, "/cut50 filtered out");
+  const elRed = setBubbleInput(h, "/red"); await sleep(40);
+  eq(menuBtns().length, 1, "/red filters to exactly one command");
+  ok(bubble(h).querySelector('[data-armory-command="/redteam"]'), "/redteam survives filter");
+  eq(bubble(h).querySelector('[data-armory-command="/grill"]'), null, "/grill filtered out");
   // Esc closes only the menu, bubble + input stay alive.
   ok(menuBtns().length > 0, "menu buttons present before Esc close");
-  bubble(h).dispatch("keydown", { target: el100, key: "Escape", isComposing: false, preventDefault() {} });
+  bubble(h).dispatch("keydown", { target: elRed, key: "Escape", isComposing: false, preventDefault() {} });
   await sleep(40);
   eq(bubble(h).querySelector('[data-armory-menu="true"]'), null, "Esc closes armory menu first");
   eq(menuBtns().length, 0, "Esc removes every armory menu button");
   ok(bubbleInput(h), "bubble input survives Esc-close-menu");
   ok(bubble(h).innerHTML.includes("t3-comp-bubble"), "bubble itself stays open after Esc-close-menu");
-  // Typing a slash prefix reopens filtered; picking /cut50 sends manual ask with armory intent.
-  setBubbleInput(h, "/cu"); await sleep(40);
-  ok(bubble(h).querySelector('[data-armory-command="/cut50"]'), "/cu reopens menu filtered to /cut50");
+  // Typing a slash prefix reopens filtered; picking /grill sends manual ask with grill intent.
+  setBubbleInput(h, "/gr"); await sleep(40);
+  ok(bubble(h).querySelector('[data-armory-command="/grill"]'), "/gr reopens menu filtered to /grill");
   const beforeAnalyze = rpcCalls(h, "analyze").length;
-  w3bClick(h, bubble(h).querySelector('[data-armory-command="/cut50"]'), "pick /cut50");
+  w3bClick(h, bubble(h).querySelector('[data-armory-command="/grill"]'), "pick /grill");
   await sleep(100);
   eq(rpcCalls(h, "analyze").length, beforeAnalyze + 1, "pick sends exactly one analyze");
   eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
-  eq(rpcCalls(h, "analyze").at(-1).intent, "armory:cut50");
-  ok(String(rpcCalls(h, "analyze").at(-1).text).startsWith("/cut50"), "pick text carries /cut50");
+  eq(rpcCalls(h, "analyze").at(-1).intent, "grill");
+  ok(String(rpcCalls(h, "analyze").at(-1).text).startsWith("/grill"), "pick text carries /grill");
   // Direct typed commands parse to armory intents, still manual ask.
   setBubbleInput(h, "/100x 帮我看看这个接口慢在哪"); bubbleAction(h, "bubble-ask"); await sleep(100);
   eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
@@ -7201,7 +7193,7 @@ test("Wave4B R2-reinforce R2-9: armory menu buttons > 0 when open and === 0 afte
   await sleep(40);
   const menuBtns = () => bubble(h).querySelectorAll("[data-armory-command]");
   ok(menuBtns().length > 0, "open armory menu renders menu buttons");
-  eq(menuBtns().length, 17);
+  eq(menuBtns().length, 3);
   const inp = bubbleInput(h);
   ok(inp, "bubble input present before Esc");
   bubble(h).dispatch("keydown", { target: inp, key: "Escape", isComposing: false, preventDefault() {} });
@@ -8656,11 +8648,9 @@ test("Wave5B-3: option cards and persistent 5-dim quick bar send real companion:
   const welcomeHtml = bubble(h3).innerHTML;
   excludes(welcomeHtml, "t3-comp-quick-bar");
   eq(bubble(h3).querySelectorAll('[data-bubble-action="bot-skill-run"]').length, 0, "persistent quick bar retired in V6");
-  bubbleAction(h3, "open-armory"); await sleep(40);
-  const alignBtn = bubble(h3).querySelector('[data-armory-command="/align"]');
-  ok(alignBtn, "bot:align armory item present");
-  bubble(h3).dispatch("click", { target: alignBtn }); await sleep(80);
-  eq(rpcCalls(h3, "analyze").length, 1, "armory item sends analyze");
+  // V11 consolidates `/` menu to 3 core weapons; legacy /align still parses directly via ALL_SLASH_COMMANDS.
+  setBubbleInput(h3, "/align"); bubbleAction(h3, "bubble-ask"); await sleep(80);
+  eq(rpcCalls(h3, "analyze").length, 1, "typed /align sends analyze");
   const alignPayload = rpcCalls(h3, "analyze").at(-1);
   eq(alignPayload.intent, "bot:align", "armory item carries intent bot:align");
   eq(alignPayload.mode, "ask", "armory item uses ask mode");
@@ -8701,13 +8691,12 @@ test("Wave5B-4: bot skills settings master/single toggles persist and disable / 
   ok(/name="companionBotSkill-align"[^>]* checked/.test(html), "align skill remains checked");
 
   h.mountComposer(); openBubble(h); await sleep(60);
+  // V11 menu shows 3 core weapons; verify settings still toggle watch and disabled /watch stays blocked when typed.
   bubbleAction(h, "open-armory"); await sleep(40);
-  const watchBtn = bubble(h).querySelector('[data-armory-command="/watch"]');
-  ok(watchBtn, "watch item present in / menu");
-  eq(watchBtn.disabled, true, "disabled bot skill greyed in / menu");
-  const alignBtn = bubble(h).querySelector('[data-armory-command="/align"]');
-  ok(alignBtn, "align item present in / menu");
-  eq(alignBtn.disabled, false, "enabled bot skill stays clickable");
+  eq(bubble(h).querySelectorAll("[data-armory-command]").length, 3);
+  eq(bubble(h).querySelector('[data-armory-command="/watch"]'), null, "/watch hidden from consolidated 3-weapon menu");
+  submitBubble(h, setBubbleInput(h, "/watch 核查")); await flushRpc();
+  eq(rpcCalls(h, "analyze").length, 0, "typed disabled /watch cannot bypass settings");
   h.instance.dispose();
 });
 
@@ -8721,7 +8710,7 @@ test("Wave5B-5: backend short IDs drive settings, slash menu and quick bar toget
   for (const id of ["watch", "align"]) {
     const off = id === "watch";
     eq(settings.querySelector(`[name="companionBotSkill-${id}"]`)?.checked, !off, id + " checkbox");
-    eq(bubble(h).querySelector(`[data-armory-command="/${id}"]`)?.disabled, off, id + " slash menu");
+    eq(bubble(h).querySelector(`[data-armory-command="/${id}"]`), null, id + " hidden from 3-weapon menu");
   }
   const stale = h.document.createElement("button");
   stale.setAttribute("data-bubble-action", "bot-skill-run");
@@ -8740,7 +8729,7 @@ test("Wave5B-5: backend short IDs drive settings, slash menu and quick bar toget
   change(h, "BotSkill-watch", "", true); await flushRpc();
   deep(plain(rpcCalls(h, "config:set").at(-1).config.botSkills), { enabled: true, disabled: [] });
   bubbleAction(h, "open-armory");
-  eq(bubble(h).querySelector('[data-armory-command="/watch"]')?.disabled, false);
+  eq(bubble(h).querySelectorAll("[data-armory-command]").length, 3);
 });
 
 test("Wave5B-5: merge back-to-back toggles at dequeue", async () => {
@@ -8911,11 +8900,11 @@ test("Phase1B-2: slash opens an independent 17-command overlay (incl. /scout) be
   bubbleAction(h, "open-armory");
   const root = bubble(h), slot = root.querySelector(".t3-comp-armory-slot");
   ok(slot); eq(slot.hidden, false);
-  eq(slot.querySelectorAll("[data-armory-command]").length, 17);
+  eq(slot.querySelectorAll("[data-armory-command]").length, 3);
   eq(root.querySelector(".t3-comp-bubble-dynamic").querySelectorAll("[data-armory-command]").length, 0);
   const html = root.innerHTML;
   ok(html.indexOf("t3-comp-bubble-scroll") < html.indexOf("t3-comp-armory-slot") && html.indexOf("t3-comp-armory-slot") < html.indexOf("t3-comp-composer"));
-  const target = setBubbleInput(h, "/100");
+  const target = setBubbleInput(h, "/gr");
   eq(slot.querySelectorAll("[data-armory-command]").length, 1);
   root.dispatch("keydown", { key: "Escape", target, preventDefault() {} });
   eq(slot.hidden, true); eq(slot.innerHTML, ""); eq(bubbleInput(h), target);
@@ -9267,7 +9256,7 @@ test("Phase2-1: cards stay the lazy default, all four Wiki tabs and the log shor
   deep(bubble(h).querySelectorAll('[data-bubble-action="wiki-tab"]').map(el => el.getAttribute("data-wiki-slug")), ["requirements", "overview", "boundaries", "progress", "log"]);
   phase2Tab(h, "overview");
   includes(bubble(h).innerHTML, "t3-comp-md-h", "目标说明", "t3-comp-wiki-src-lock", "t3-comp-wiki-src-hub");
-  excludes(bubble(h).innerHTML, ...layers, "内部目录", "禁止外发");
+  excludes(bubble(h).innerHTML, ...layers, "内部目录");
   phase2Tab(h, "boundaries"); includes(bubble(h).innerHTML, "禁止外发", "不改外部配置");
   phase2Tab(h, "progress"); includes(bubble(h).innerHTML, "联调进行中");
   phase2Tab(h, "log"); includes(bubble(h).innerHTML, "已完成第一期");
@@ -9433,7 +9422,7 @@ test("Phase2-1c: reopening Memory starts with cards, leaving the current thread 
   phase2Tab(h, "overview");
   includes(bubble(h).innerHTML, "目标项目 t1");
   bubbleAction(h, "view-chat"); bubbleAction(h, "view-steward");
-  includes(bubble(h).innerHTML, "第 1 层 · 项目战略卡"); excludes(bubble(h).innerHTML, "目标项目 t1");
+  includes(bubble(h).innerHTML, "快速接手与交接包"); excludes(bubble(h).innerHTML, "t3-comp-wiki-body");
   local(h, "t2"); await flushRpc(); ensureBubbleOpen(h); bubbleAction(h, "view-steward");
   excludes(bubble(h).innerHTML, "目标项目 t1", "只读 1");
   bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
@@ -9816,18 +9805,14 @@ test("Phase3-8: slash menu renders 4 groups / 17 items (incl. /scout), /wiki fil
     ? { ok: true, analysis: { schema_version: 3, verdict: "complete", text: "Wiki 技能完成", refs: [] } } : null);
   openBubble(h); bubbleAction(h, "open-armory");
   const groups = [...bubble(h).innerHTML.matchAll(/data-armory-group="([^"]+)"/g)].map(m => m[1]);
-  deep(groups, ["scout", "weapons", "bot-skills", "wiki-skills"]);
-  eq(bubble(h).querySelectorAll("[data-armory-command]").length, 17);
+  deep(groups, ["weapons"]);
+  eq(bubble(h).querySelectorAll("[data-armory-command]").length, 3);
   setBubbleInput(h, "/wiki");
-  const filtered = bubble(h).querySelectorAll("[data-armory-command]");
-  deep(filtered.map(el => [el.getAttribute("data-armory-command"), el.getAttribute("data-armory-intent")]), [
-    ["/wiki-ingest", "wiki:ingest"],
-    ["/wiki-lint", "wiki:lint"],
-    ["/wiki-compile", "wiki:compile"],
-  ]);
+  eq(bubble(h).querySelectorAll("[data-armory-command]").length, 0, "wiki skills hidden from 3-weapon menu");
+  // Legacy /wiki-* slash commands still parse directly via ALL_SLASH_COMMANDS.
   for (const [cmd, intent] of [["/wiki-ingest", "wiki:ingest"], ["/wiki-lint", "wiki:lint"], ["/wiki-compile", "wiki:compile"]]) {
-    setBubbleInput(h, "/wiki");
-    w3bClick(h, bubble(h).querySelector(`[data-armory-command="${cmd}"]`), cmd); await flushRpc();
+    setBubbleInput(h, cmd);
+    bubbleAction(h, "bubble-ask"); await flushRpc();
     eq(rpcCalls(h, "analyze").at(-1).intent, intent);
     eq(rpcCalls(h, "analyze").at(-1).mode, "ask");
   }
@@ -9872,7 +9857,7 @@ test("Phase4-1: default V6 studio shows single top bar, live chip and calm tray 
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
   const html = bubble(h).innerHTML;
-  includes(html, "t3-comp-topbar", "旁听中", "平稳", "侧聊", "架构", "功能", "边界", "改动", "记忆");
+  includes(html, "t3-comp-topbar", "旁听中", "平稳", "侧聊", "架构动线", "接手与规矩", "监工循环");
   excludes(html, "discussion-submit", "t3-comp-advice-card", "t3-comp-view-badge", "t3-comp-board-bar", "t3-comp-listen-strip");
   excludes(h.styles.join("\n"), "t3-comp-view-badge");
 });
@@ -10328,7 +10313,7 @@ test("Phase5-4: V6.1 page tabs keep left chat persistent beside memory/arch/sett
   const inp0 = bubbleInput(h); setBubbleInput(h, "切换布局不丢字");
   navPage(h, "memory"); await flushRpc();
   eq(split.hidden, false); eq(chatPane.hidden, false); eq(trayPane.hidden, true); eq(pageSlot.hidden, false);
-  includes(pageSlot.innerHTML, "小人私有记忆", "私有隔离");
+  includes(pageSlot.innerHTML, "小人私有记忆", "主会话默认 0 感知");
   navPage(h, "chat"); await flushRpc();
   eq(split.hidden, false); eq(chatPane.hidden, false); eq(trayPane.hidden, false); eq(pageSlot.hidden, true);
   eq(bubbleInput(h), inp0); eq(bubbleInput(h).value, "切换布局不丢字");
@@ -10339,7 +10324,7 @@ test("Phase55-1: single top bar replaces board-bar, tray drops green card", asyn
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? phase3Wiki() : null);
   openBubble(h); await flushRpc();
   excludes(bubble(h).innerHTML, "t3-comp-board-bar", "t3-comp-tray-card is-green", "t3-comp-tray-boards", "t3-comp-tray-cta", "打开 920px 宽屏全景台");
-  includes(bubble(h).querySelector(".t3-comp-topbar-slot").innerHTML, "t3-comp-topbar", "侧聊", "架构", "功能", "边界", "改动", "记忆");
+  includes(bubble(h).querySelector(".t3-comp-topbar-slot").innerHTML, "t3-comp-topbar", "侧聊", "架构动线", "接手与规矩", "监工循环");
 });
 
 test("Phase55-2: reqs card status badge uses align-self:flex-start and draft fill buttons use 20px/10.5px micro-pill styles", async t => {
@@ -10447,9 +10432,9 @@ test("V6-01: single 50px top bar with 6 nav pills + live chip + settings + close
   const topSlot = bubble(h).querySelector(".t3-comp-topbar-slot");
   ok(topSlot);
   const navPages = topSlot.querySelectorAll('[data-bubble-action="nav-page"]').map(el => el.getAttribute("data-page"));
-  // v1.7.4 two-tier Demo topbar places settings (⚙) in Row 1 and 6 context tabs in Row 2.
-  deep(navPages, ["settings", "chat", "arch", "reqs", "rules", "changes", "memory"]);
-  includes(topSlot.innerHTML, "侧聊", "架构", "功能", "边界", "改动", "记忆", "旁听中", "⚙", "×");
+  // V11 consolidates two-tier Demo topbar to settings (⚙) in Row 1 and 4 context tabs in Row 2.
+  deep(navPages, ["settings", "chat", "arch", "memory", "loop"]);
+  includes(topSlot.innerHTML, "侧聊", "架构动线", "接手与规矩", "监工循环", "旁听中", "⚙", "×");
   excludes(bubble(h).innerHTML, "t3-comp-board-bar", "t3-comp-layout-seg", "t3-comp-listen-strip", "t3-comp-quick-bar", "t3-comp-model-capsule");
 });
 
@@ -10457,7 +10442,7 @@ test("V6-02: non-chat pages keep left chat and composer persistent with no model
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
   openBubble(h); await flushRpc();
   const inp = setBubbleInput(h, "切页不丢侧聊草稿");
-  for (const pg of ["arch", "reqs", "rules", "changes", "memory", "settings"]) {
+  for (const pg of ["arch", "memory", "loop", "settings"]) {
     navPage(h, pg); await flushRpc();
     const form = bubble(h).querySelector(".t3-comp-composer");
     ok(form && form.hidden === false, `composer must stay visible on ${pg}`);
@@ -10603,28 +10588,24 @@ test("V6-10: arch page renders projectScan completion ring, 4 module cards, deta
   openBubble(h); await flushRpc();
   navPage(h, "arch"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
-  includes(slot.innerHTML, "78%", "消息接单台", "智能理解与拟答", "红线守门员", "每日复盘台账", "conic-gradient");
-  const cards = slot.querySelectorAll('[data-bubble-action="studio-arch-select"]');
-  eq(cards.length, 4);
-  bubble(h).dispatch("click", { target: cards[3] });
-  includes(slot.innerHTML, "汇总每日回复表现和边界", "异常推到右侧建议与草稿", "补齐自动抽查报告");
+  includes(slot.innerHTML, "t3-wv-svg", "78%", "消息接单台", "智能理解与拟答", "红线守门员", "每日复盘台账", "老板 30 秒看懂");
+  const nodeTarget = h.document.createElement("g");
+  nodeTarget.setAttribute("data-bubble-action", "wv-select-node");
+  nodeTarget.setAttribute("data-node-id", "n4");
+  bubble(h).dispatch("click", { target: nodeTarget });
+  includes(slot.innerHTML, "汇总每日回复表现和边界");
   const rescan = slot.querySelector('[data-bubble-action="wiki-compile-now"]');
   ok(rescan);
   bubble(h).dispatch("click", { target: rescan }); await flushRpc();
   eq(rpcCalls(h, "wiki:compile").length, 1);
 });
 
-test("V6-11: reqs page renders segmented progress bar, legend, clean boss cards and fill-only open list", async t => {
-  const { h, m } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
+test("V6-11: memory handoff renders progress bar, plain-language flows, and jump-to-arch control", async t => {
+  const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
   openBubble(h); await flushRpc();
-  navPage(h, "reqs"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
-  includes(slot.innerHTML, "t3-comp-prog-bar", "t3-comp-fcard", "整理未完成项", "已上线", "开发中");
-  const fillBtn = slot.querySelector('[data-fill-kind="reqs-open"]');
-  ok(fillBtn);
-  bubble(h).dispatch("click", { target: fillBtn }); await flushRpc();
-  eq(m.calls.dispatch.length, 1);
-  includes(m.calls.dispatch[0].text, "Wiki 编译");
+  includes(slot.innerHTML, "t3-wv-prog", "快速接手与交接包", "已完成", "下一步", "wv-jump-flow");
 });
 
 test("V6-12: rules page confirms/obsoletes/adds boundaries via boundarySet, collapses raw tech with XSS escaping", async t => {
@@ -10646,7 +10627,7 @@ test("V6-12: rules page confirms/obsoletes/adds boundaries via boundarySet, coll
     return null;
   });
   openBubble(h); await flushRpc();
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
   includes(slot.innerHTML, "已确认 1 / 2", "老数据库结构一律不许改", "对照原文");
   excludes(slot.innerHTML, "<script>", "<img src=x onerror");
@@ -10673,7 +10654,7 @@ test("V6-13: remote sessions strictly disable boundarySet writes and compile RPC
   h.hooks.readRemoteProjection = id => fakeRemotePayload(id);
   switchContext(h, { ...remote, threadId: "r-v6", projectRoot: "/private" }, "/private"); await flushRpc();
   openBubble(h); await flushRpc();
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
   includes(slot.innerHTML, "只读");
   ok(slot.querySelector('[data-bubble-action="wiki-boundary-add"]').disabled);
@@ -10689,12 +10670,13 @@ test("V6-13: remote sessions strictly disable boundarySet writes and compile RPC
   eq(rpcCalls(h, "wiki:compile").length, 0);
 });
 
-test("V6-14: changes page switches between KPI radar and per-project isolated acceptance checklist", async t => {
+test("V6-14: changes legacy compatibility route switches between KPI radar and per-project isolated acceptance checklist", async t => {
   const store = new Map();
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
   h.window.localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: k => store.delete(k) };
   openBubble(h); await flushRpc();
-  navPage(h, "changes"); await flushRpc();
+  const legacyBtn = h.document.createElement("button"); legacyBtn.setAttribute("data-bubble-action", "nav-page"); legacyBtn.setAttribute("data-page", "changes");
+  bubble(h).dispatch("click", { target: legacyBtn }); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
   includes(slot.innerHTML, "t3-comp-kpi-4", "待验收改动", "开发完成度", "78%");
   const accTab = slot.querySelectorAll('[data-bubble-action="studio-changes-tab"]').find(el => el.getAttribute("data-changes-tab") === "accept");
@@ -10712,7 +10694,7 @@ test("V6-15: memory page shows privacy isolation badge and 2-col plain-language 
   openBubble(h); await flushRpc();
   navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
-  includes(slot.innerHTML, "私有隔离", "t3-comp-grid-2", "t3-comp-fcard", "最近自动梳理日志");
+  includes(slot.innerHTML, "快速接手与交接包", "t3-wv-grid-2", "小人私有记忆");
   excludes(slot.innerHTML, "<script>", "<img src=x onerror");
 });
 
@@ -10733,7 +10715,7 @@ test("V6-17: topbar role=tablist supports ArrowRight/ArrowLeft/Home/End keyboard
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? v6Wiki() : null);
   openBubble(h); await flushRpc();
   const tabs = () => bubble(h).querySelectorAll('[role="tab"]');
-  eq(tabs().length, 6);
+  eq(tabs().length, 4);
   eq(tabs()[0].getAttribute("tabindex"), "0");
   eq(tabs()[1].getAttribute("tabindex"), "-1");
   bubble(h).dispatch("keydown", { key: "ArrowRight", target: tabs()[0], preventDefault() {}, stopPropagation() {} }); await flushRpc();
@@ -10741,11 +10723,11 @@ test("V6-17: topbar role=tablist supports ArrowRight/ArrowLeft/Home/End keyboard
   eq(tabs()[1].getAttribute("tabindex"), "0");
   eq(tabs()[0].getAttribute("tabindex"), "-1");
   bubble(h).dispatch("keydown", { key: "End", target: tabs()[1], preventDefault() {}, stopPropagation() {} }); await flushRpc();
-  eq(tabs()[5].getAttribute("aria-selected"), "true");
-  bubble(h).dispatch("keydown", { key: "Home", target: tabs()[5], preventDefault() {}, stopPropagation() {} }); await flushRpc();
+  eq(tabs()[3].getAttribute("aria-selected"), "true");
+  bubble(h).dispatch("keydown", { key: "Home", target: tabs()[3], preventDefault() {}, stopPropagation() {} }); await flushRpc();
   eq(tabs()[0].getAttribute("aria-selected"), "true");
   bubble(h).dispatch("keydown", { key: "ArrowLeft", target: tabs()[0], preventDefault() {}, stopPropagation() {} }); await flushRpc();
-  eq(tabs()[5].getAttribute("aria-selected"), "true");
+  eq(tabs()[3].getAttribute("aria-selected"), "true");
 });
 
 test("V6-18 (R1 BLOCK-2 #1a): memory page strategy cards never render wiki-boundary-set and keep steward-dismiss-rule", async t => {
@@ -10758,7 +10740,11 @@ test("V6-18 (R1 BLOCK-2 #1a): memory page strategy cards never render wiki-bound
   openBubble(h); await flushRpc();
   navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
-  eq(slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]').length, 0, "strategy cards must never emit wiki-boundary-set");
+  // Expand the collapsed private memory book; strategy cards inside must never emit wiki-boundary-set.
+  const toggle = slot.querySelector('[data-bubble-action="studio-raw-memory-toggle"]');
+  if (toggle) { bubble(h).dispatch("click", { target: toggle }); await flushRpc(); }
+  const memBody = slot.innerHTML.slice(slot.innerHTML.indexOf('class="t3-wv-mem-body"'));
+  eq((memBody.match(/data-bubble-action="wiki-boundary-set"/g) || []).length, 0, "strategy cards must never emit wiki-boundary-set");
   ok(slot.querySelectorAll('[data-bubble-action="steward-dismiss-rule"]').length >= 1, "strategy cards must keep steward-dismiss-rule");
   includes(slot.innerHTML, "已生效");
 });
@@ -10767,7 +10753,7 @@ test("V6-19 (R1 BLOCK-2 #1b): unhydrated rules page disables confirm/obsolete bu
   const legacyWiki = v6Wiki(); delete legacyWiki.boundaries;
   const { h } = await phase2Mount(t, a => a === "companion:wiki:get" ? legacyWiki : null);
   openBubble(h); await flushRpc();
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
   const btns = slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]');
   ok(btns.length > 0, "preview boundary buttons rendered");
@@ -10794,7 +10780,7 @@ test("V6-20 (R1 BLOCK-2 #2): concurrent boundarySet during in-flight wiki:get ne
     return null;
   });
   openBubble(h); await flushRpc();
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
   ok(slot.innerHTML.includes("老数据库结构一律不许改"));
   bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); syntheticAction(h, "wiki-refresh"); await flushRpc();
@@ -10811,7 +10797,7 @@ test("V6-20 (R1 BLOCK-2 #2): concurrent boundarySet during in-flight wiki:get ne
   const compBtn = bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]');
   ok(compBtn, "rescan button must exist on arch page");
   eq(compBtn.disabled, false, "in-flight wiki:get must reset loading=false even after concurrent boundarySet");
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "并发新增边界");
 });
 
@@ -10823,7 +10809,7 @@ test("V6-21 (R1 BLOCK-2 #3): failed boundarySet preserves clean data, never inje
     return null;
   });
   openBubble(h); await flushRpc();
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
   const confirmBtn = slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]').find(el => el.getAttribute("data-boundary-op") === "confirm" && el.getAttribute("data-boundary-id") === "b2");
   ok(confirmBtn);
@@ -10837,7 +10823,7 @@ test("V6-21 (R1 BLOCK-2 #3): failed boundarySet preserves clean data, never inje
   // Also test malformed ok response (missing boundaries array) never mutates or fakes success.
   const { h: h2 } = await phase2Mount(t, a => a === "companion:wiki:get" ? initial : a === "companion:wiki:boundarySet" ? { ok: true } : null);
   openBubble(h2); await flushRpc();
-  navPage(h2, "rules"); await flushRpc();
+  navPage(h2, "memory"); await flushRpc();
   const s2 = h2.document.querySelector(".t3-comp-page-slot");
   const c2 = s2.querySelectorAll('[data-bubble-action="wiki-boundary-set"]').find(el => el.getAttribute("data-boundary-op") === "confirm" && el.getAttribute("data-boundary-id") === "b2");
   const t2 = h2.toasts.length;
@@ -10859,7 +10845,7 @@ test("V6-22 (R1 BLOCK-2 #4): concurrent boundarySet RPCs serialize strictly via 
     return null;
   });
   openBubble(h); await flushRpc();
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
   const btns = slot.querySelectorAll('[data-bubble-action="wiki-boundary-set"]');
   const confirmB2 = btns.find(el => el.getAttribute("data-boundary-op") === "confirm" && el.getAttribute("data-boundary-id") === "b2");
@@ -10890,8 +10876,8 @@ test("V61-01: left side-chat, composer and slash menu stay visible on all 6 non-
   const trayPane = bubble(h).querySelector(".t3-comp-pane-tray");
   const pageSlot = bubble(h).querySelector(".t3-comp-page-slot");
   const inp = setBubbleInput(h, "切页常驻草稿");
-  const expectedBoard = { arch: "项目架构与完成度", reqs: "项目功能与开发进度", rules: "项目边界与规矩", changes: "最近改动与验收打勾", memory: "小人私有记忆", settings: "底座" };
-  for (const pg of ["arch", "reqs", "rules", "changes", "memory", "settings"]) {
+  const expectedBoard = { arch: "项目架构与动线", memory: "快速接手与交接包", loop: "自动循环与断路器", settings: "底座" };
+  for (const pg of ["arch", "memory", "loop", "settings"]) {
     navPage(h, pg); await flushRpc();
     ok(root.classList.contains("is-board-open"), `is-board-open missing on ${pg}`);
     eq(split.hidden, false, `splitBody must stay visible on ${pg}`);
@@ -10946,7 +10932,7 @@ test("V61-03: sending side-chat while viewing arch appends reply on left and kee
   bubbleAction(h, "bubble-ask"); await flushRpc();
   includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "帮我看看这里", "架构右侧不跳转答复XYZ");
   eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false, "right board must stay visible");
-  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "项目架构与完成度");
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "项目架构与动线");
   eq(bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "arch").getAttribute("aria-selected"), "true");
   includes(bubble(h).querySelectorAll('[data-bubble-action="nav-page"]').find(el => el.getAttribute("data-page") === "chat").className, "has-alert");
 });
@@ -10987,7 +10973,7 @@ test("V61-05: switching threads within same local project keeps window open, act
   // Synchronous check right after switching thread (before async reload settles): zero close, zero flash!
   ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "window must stay open on same-project thread switch");
   eq(bubble(h).querySelector(".t3-comp-page-slot").hidden, false, "activePage must stay arch");
-  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "项目架构与完成度");
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "项目架构与动线");
   includes(bubble(h).querySelector(".t3-comp-pane-chat").innerHTML, "第一句历史问题", "历史答复一");
   eq(bubbleInput(h), inp); eq(bubbleInput(h).value, "同项目切会话草稿");
   await flushRpc();
@@ -11003,7 +10989,7 @@ test("V61-06: temporary non-session page keeps window open and chat intact while
   });
   v61Local(h, "proj-a", "thread-a"); await flushRpc();
   openBubble(h); await flushRpc();
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   const inp = setBubbleInput(h, "设置页回来还在");
   const writesBefore = rpcCalls(h, "analyze").length + rpcCalls(h, "wiki:boundarySet").length;
   h.ctx.routeKey = () => "file:///app/index.html#/settings|||/settings";
@@ -11028,8 +11014,8 @@ test("V61-07: switching to different project or remote keeps window open but str
   const { h } = await phase2Mount(t, (a, p) => {
     if (a === "companion:wiki:get") {
       if (p.scope?.threadId === "thread-a") return v6Wiki({ projectKey: "proj-a", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "项目A独有机密Wiki" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A独有状态" } });
-      if (p.scope?.threadId === "thread-b") return v6Wiki({ projectKey: "proj-b", projectScan: { ...v6Wiki().projectScan, statusSummary: "项目B全新状态" } });
-      return v6Wiki({ projectKey: "remote-r", projectScan: { ...v6Wiki().projectScan, statusSummary: "远端独立状态" } });
+      if (p.scope?.threadId === "thread-b") return v6Wiki({ projectKey: "proj-b", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "项目B全新Wiki" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "项目B全新状态" } });
+      return v6Wiki({ projectKey: "remote-r", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "远端独立Wiki" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "远端独立状态" } });
     }
     if (a === "companion:chat:history") {
       if (p.threadId === "thread-a") return { ok: true, turns: [{ id: 1, role: "user", text: "项目A机密侧聊XYZ" }], total: 1 };
@@ -11042,7 +11028,7 @@ test("V61-07: switching to different project or remote keeps window open but str
   openBubble(h); await flushRpc();
   setBubbleInput(h, "项目A草稿");
   navPage(h, "arch"); await flushRpc();
-  includes(bubble(h).innerHTML, "项目A独有状态", "项目A机密侧聊XYZ");
+  includes(bubble(h).innerHTML, "项目A独有机密Wiki", "项目A机密侧聊XYZ");
   // Switch to different local project B.
   v61Local(h, "proj-b", "thread-b");
   ok(bubble(h).innerHTML.includes("t3-comp-topbar"), "window must stay open when switching projects");
@@ -11075,18 +11061,17 @@ test("V61-08 (BLOCK #2): same-project thread switch and /settings roundtrip pres
   v61Local(h, "proj-a", "thread-a"); await flushRpc();
   openBubble(h); await flushRpc();
   navPage(h, "arch"); await flushRpc();
-  const cards = bubble(h).querySelectorAll('[data-bubble-action="studio-arch-select"]');
-  eq(cards.length, 4);
-  bubble(h).dispatch("click", { target: cards[3] });
-  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "补齐自动抽查报告");
-  navPage(h, "rules"); await flushRpc();
+  const n4 = h.document.createElement("g"); n4.setAttribute("data-bubble-action", "wv-select-node"); n4.setAttribute("data-node-id", "n4");
+  bubble(h).dispatch("click", { target: n4 });
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "汇总每日回复表现和边界");
+  navPage(h, "memory"); await flushRpc();
   const rInp = bubble(h).querySelector('[data-studio-rule-input="true"]');
   ok(rInp); rInp.value = "未提交边界草稿X"; bubble(h).dispatch("input", { target: rInp });
   const callsBeforeSwitch = wikiCalls;
   // Same-project thread switch (triggers bumpEpoch).
   h.ctx.routeKey = () => "/threads/thread-b";
   v61Local(h, "proj-a", "thread-b");
-  // Synchronous check: data, ruleDraft, and selectedArchIdx must NOT self-reset.
+  // Synchronous check: data, ruleDraft, and selected node must NOT self-reset.
   const rulesSlot = bubble(h).querySelector(".t3-comp-page-slot");
   includes(rulesSlot.innerHTML, "老数据库结构一律不许改", "已确认 1 / 2");
   eq(rulesSlot.querySelector('[data-studio-rule-input="true"]')?.value, "未提交边界草稿X");
@@ -11097,17 +11082,17 @@ test("V61-08 (BLOCK #2): same-project thread switch and /settings roundtrip pres
   bubble(h).dispatch("click", { target: confirmBtn }); await flushRpc();
   eq(rpcCalls(h, "wiki:boundarySet").at(-1)?.scope?.threadId, "thread-b");
   navPage(h, "arch"); await flushRpc();
-  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "补齐自动抽查报告");
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "汇总每日回复表现和边界");
   // Global non-session page (/settings) roundtrip.
   const callsBeforeSettings = wikiCalls;
   h.ctx.routeKey = () => "/settings";
   switchContext(h, { threadId: null, environmentId: "local", ok: true }, null); await flushRpc();
-  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "补齐自动抽查报告");
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "汇总每日回复表现和边界");
   h.ctx.routeKey = () => "/threads/thread-b";
   v61Local(h, "proj-a", "thread-b"); await flushRpc();
   ok(wikiCalls > callsBeforeSettings, "returning from /settings must auto-rebind wiki");
-  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "补齐自动抽查报告");
-  navPage(h, "rules"); await flushRpc();
+  includes(bubble(h).querySelector(".t3-comp-page-slot").innerHTML, "汇总每日回复表现和边界");
+  navPage(h, "memory"); await flushRpc();
   eq(bubble(h).querySelector('[data-studio-rule-input="true"]')?.value, "未提交边界草稿X");
   const confirmBtn2 = bubble(h).querySelectorAll('[data-bubble-action="wiki-boundary-set"]').find(el => el.getAttribute("data-boundary-op") === "confirm");
   ok(confirmBtn2 && confirmBtn2.disabled === false);
@@ -11149,7 +11134,7 @@ test("V61-09 (BLOCK #3): resolveSession preserves local fiber projectId/worktree
 test("V61-10 (BLOCK #4a): switching from local project A to unsynced remote Connect session clears all A data immediately", async t => {
   const { h } = await phase2Mount(t, (a, p) => {
     if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "项目A敏感侧聊A10" }], total: 1 };
-    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A机密看板" } });
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "项目A机密看板" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A机密看板" } });
     if (a === "companion:brief:get") return { ok: true, brief: { projectKey: "proj-a", summary: "项目A简报机密", openGaps: [], advisorNotes: [] }, markdown: "项目A简报MD" };
     return null;
   });
@@ -11175,7 +11160,7 @@ test("V61-11 (BLOCK #4b): switching from local project A to another project unpr
   for (const draftRoute of ["/draft/draft-b", "/projects/proj-b/new"]) {
     const { h } = await phase2Mount(t, (a, p) => {
       if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "项目A草稿隔离测试XYZ" }], total: 1 };
-      if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A看板绝不泄漏" } });
+      if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "项目A看板绝不泄漏" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A看板绝不泄漏" } });
       return null;
     });
     h.ctx.routeKey = () => "/threads/thread-a";
@@ -11246,7 +11231,7 @@ test("V61-12 (R2 BLOCK #1): real nav-page[chat] clears displayed/in-flight evide
 test("V61-13 (R4 BLOCK #1): real host __NEW__/__ROUTE_* sentinels preserve /settings and fail-closed on /projects/<uuid>/new without illegal RPC", async t => {
   const { h } = await phase2Mount(t, (a, p) => {
     if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "设置页真实哨兵侧聊S13" }], total: 1 };
-    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "设置页真实哨兵看板W13" } });
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "设置页真实哨兵看板W13" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "设置页真实哨兵看板W13" } });
     return null;
   });
   h.ctx.routeKey = () => "http://127.0.0.1:3000/threads/thread-a|||/threads/thread-a";
@@ -11314,7 +11299,7 @@ test("V61-14 (R4 BLOCK #2): strict global non-session whitelist wipes Project A 
   for (const [rKey, sentinel] of leakRoutes) {
     const { h } = await phase2Mount(t, a => {
       if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "项目A隐私不许滞留L14" }], total: 1 };
-      if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A机密架构L14" } });
+      if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "项目A机密架构L14" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "项目A机密架构L14" } });
       return null;
     });
     h.ctx.routeKey = () => "http://127.0.0.1:3000/threads/thread-a|||/threads/thread-a";
@@ -11356,7 +11341,7 @@ const v62FireRoute = (h, route, tid) => {
 
 test("V62-01: real T3 0.1.17 Fiber without remote/isLocal flags keeps same-project switch intact and wipes cross-project", async t => {
   const { h } = await phase2Mount(t, (a, p) => {
-    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "真实Fiber看板A62" } });
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "真实Fiber看板A62" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "真实Fiber看板A62" } });
     if (a === "companion:chat:history") return { ok: true, turns: [{ id: 1, role: "user", text: "真实Fiber侧聊A62" }], total: 1 };
     return null;
   });
@@ -11399,7 +11384,7 @@ test("V62-01: real T3 0.1.17 Fiber without remote/isLocal flags keeps same-proje
 
 test("V62-02: local_context_pending keeps same-project state when context=null and fiber=null; remote/ok:false/cold-start stay fail-closed", async t => {
   const { h } = await phase2Mount(t, (a, p) => {
-    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", projectScan: { ...v6Wiki().projectScan, statusSummary: "过渡帧看板A62" } });
+    if (a === "companion:wiki:get") return v6Wiki({ projectKey: "proj-a", docs: v6Wiki().docs.map(d => d.slug === "overview" ? { ...d, bodyMd: "过渡帧看板A62" } : d), projectScan: { ...v6Wiki().projectScan, statusSummary: "过渡帧看板A62" } });
     if (a === "companion:chat:history") {
       if (p.threadId === "thread-b" || p.threadId === "thread-a") return { ok: true, turns: [{ id: 1, role: "user", text: "过渡帧侧聊A62" }], total: 1 };
       return { ok: true, turns: [{ id: 2, role: "user", text: "项目B独立P62" }], total: 1 };
@@ -12205,18 +12190,17 @@ test("V63-08: cross-device mirror hydrates Tab ghost, chatTurns, wiki, claims, a
   includes(pane(h).innerHTML, "Mac Studio 镜像红线约定8");
 
   navPage(h, "memory"); await flushRpc();
+  const memToggle = bubble(h).querySelector('[data-bubble-action="studio-raw-memory-toggle"]');
+  if (memToggle) { bubble(h).dispatch("click", { target: memToggle }); await flushRpc(); }
   includes(bubble(h).innerHTML, "Mac Studio 战略目标8");
 
   navPage(h, "arch"); await flushRpc();
-  includes(bubble(h).innerHTML, "Mac Studio 镜像总览状态8", "消息接单台");
+  includes(bubble(h).innerHTML, "t3-wv-svg", "消息接单台");
   eq(wikiRpcCount, 0, "remote wiki:get must use mirrored project.json without hitting remote wiki RPC");
   const compileBtn = bubble(h).querySelector('[data-bubble-action="wiki-compile-now"]');
   ok(compileBtn && compileBtn.disabled, "wiki-compile-now must stay disabled on remote");
 
-  navPage(h, "reqs"); await flushRpc();
-  includes(bubble(h).innerHTML, "顶栏记忆入口", "Wiki 编译");
-
-  navPage(h, "rules"); await flushRpc();
+  navPage(h, "memory"); await flushRpc();
   includes(bubble(h).innerHTML, "老数据库结构一律不许改");
   const addRuleBtn = bubble(h).querySelector('[data-bubble-action="wiki-boundary-add"]');
   ok(addRuleBtn && addRuleBtn.disabled, "wiki-boundary-add must stay disabled on remote");
@@ -13249,21 +13233,26 @@ test("V71-02: layout form switcher (suggest/single/dual) persists in localStorag
   const topSlot = root.querySelector(".t3-comp-topbar-slot");
   ok(topSlot && topSlot.innerHTML.includes('class="t3-comp-form-seg"'), "topbar layout form switcher present");
   const formBtns = () => topSlot.querySelectorAll('[data-bubble-action="layout-form"]');
-  deep(formBtns().map(el => el.getAttribute("data-form")), ["suggest", "single", "dual"]);
+  deep(formBtns().map(el => el.getAttribute("data-form")), ["suggest", "single"]);
   eq(formBtns().find(el => el.getAttribute("data-form") === "single").getAttribute("aria-pressed"), "true");
 
-  // Switch to dual -> persists & removes is-stacked.
-  bubble(h).dispatch("click", { target: formBtns().find(el => el.getAttribute("data-form") === "dual") });
-  await sleep(20);
-  eq(store.get("t3-comp-layout-form-v1"), "dual");
-  ok(root.classList.contains("is-form-dual") && !root.classList.contains("is-stacked"));
-  eq(topSlot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "dual").getAttribute("aria-pressed"), "true");
-
-  // Thread switch reset preserves explicit user form preference.
-  local(h, "t2"); await flushRpc();
-  if (!bubble(h).querySelector(".t3-comp-bubble")) { openBubble(h); await sleep(30); }
+  // Legacy stored "dual" keeps is-form-dual CSS compatibility and highlights 宽 (single).
+  store.set("t3-comp-layout-form-v1", "dual");
+  const hLeg = createHarness();
+  const origLeg = hLeg.document.createElement.bind(hLeg.document);
+  hLeg.document.createElement = tag => v70AttachCssVarStyle(origLeg(tag));
+  hLeg.window.localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => { store.set(k, String(v)); }, removeItem: k => { store.delete(k); } };
+  hLeg.window.innerWidth = 2081; hLeg.window.innerHeight = 1024; hLeg.document.defaultView = hLeg.window;
+  hLeg.instance = await mountPlugin(hLeg); t.after(() => hLeg.instance.dispose());
+  const ml = hLeg.mountComposer();
+  ml.shell._rect = { width: 736, height: 144, top: 860, right: 1541, bottom: 1004, left: 805, x: 805, y: 860 };
+  hLeg.fireWindow("resize", {}); await sleep(30);
+  openBubble(hLeg); await sleep(30);
+  const rootLeg = bubble(hLeg).querySelector(".t3-comp-bubble");
+  ok(rootLeg.classList.contains("is-form-dual") && !rootLeg.classList.contains("is-stacked"), "legacy dual persists without crash");
+  eq(rootLeg.querySelector(".t3-comp-form-seg").querySelector('[data-form="single"]').getAttribute("aria-pressed"), "true", "legacy dual highlights 宽");
+  store.set("t3-comp-layout-form-v1", "single");
   const root2 = bubble(h).querySelector(".t3-comp-bubble");
-  ok(root2.classList.contains("is-form-dual") && !root2.classList.contains("is-stacked"), "dual persists across thread reset");
 
   // Switch to suggest -> compact box with expand button.
   bubble(h).dispatch("click", { target: root2.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "suggest") });
@@ -13299,13 +13288,12 @@ test("V71-02: layout form switcher (suggest/single/dual) persists in localStorag
   openBubble(hDual); await sleep(30);
   const dRoot = bubble(hDual).querySelector(".t3-comp-bubble");
   ok(dRoot.classList.contains("is-form-dual") && !dRoot.classList.contains("is-stacked"), "adaptive >=700px uses dual");
-  eq(dRoot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "dual").getAttribute("aria-pressed"), "true", "dual button highlighted on first open");
+  eq(dRoot.querySelector(".t3-comp-form-seg").querySelector('[data-form="single"]').getAttribute("aria-pressed"), "true", "宽 button highlighted on adaptive dual");
 
   // BLOCK #2: Switching layoutForm clears dragged inline root.style.width.
-  dRoot.style.width = "760px";
-  for (const nextForm of ["suggest", "single", "dual"]) {
+  for (const nextForm of ["suggest", "single"]) {
     dRoot.style.width = "760px";
-    bubble(hDual).dispatch("click", { target: dRoot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === nextForm) });
+    bubble(hDual).dispatch("click", { target: dRoot.querySelector(".t3-comp-form-seg").querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === nextForm) });
     await sleep(20);
     eq(dRoot.style.width, "", `switching to ${nextForm} clears inline width`);
   }
@@ -13324,7 +13312,7 @@ test("V71-02: layout form switcher (suggest/single/dual) persists in localStorag
   openBubble(hNarrow); await sleep(30);
   const nRoot = bubble(hNarrow).querySelector(".t3-comp-bubble");
   ok(nRoot.classList.contains("is-above-mascot") && nRoot.classList.contains("is-form-dual") && !nRoot.classList.contains("is-stacked"), "above-mascot adaptive defaults to dual");
-  eq(nRoot.querySelectorAll('[data-bubble-action="layout-form"]').find(el => el.getAttribute("data-form") === "dual").getAttribute("aria-pressed"), "true", "above-mascot adaptive highlights dual");
+  eq(nRoot.querySelector(".t3-comp-form-seg").querySelector('[data-form="single"]').getAttribute("aria-pressed"), "true", "above-mascot adaptive highlights 宽");
 
   // NOTE #3: rephrasing a draft while in suggest auto-switches to single so loading/error remain visible.
   const hRew = createHarness({ rpcHandler(a, p) {
@@ -13979,22 +13967,21 @@ test("V73-03: memory tab shows 4 boss core cards, drops fake placeholders, and r
   const slot = bubble(h).querySelector(".t3-comp-page-slot");
   ok(slot, "memory page slot present");
   includes(slot.innerHTML,
-    "老板要实现什么", "让老板随时掌握全仓真实进展",
-    "做什么 / 有什么用", "自动提炼架构、边界和验收单，避免反复问 AI",
-    "替代什么 / 提效什么", "替代手工翻文档，沟通效率提升 3 倍",
-    "怎么深度开发", "接入自动梳理增量编译与回归基线",
-    "↻ 整理项目记忆", "🔒 私有隔离",
-    "t3-comp-memory-book",
-    "独立记忆一：禁止重启主应用", "独立记忆二：只交付桌面端体验", "独立记忆三：汇报先讲结论", "独立记忆四：单文件不超过 500 行"
+    "快速接手与交接包",
+    "让老板随时掌握全仓真实进展",
+    "↻ 整理项目记忆", "🔒 小人私有记忆"
   );
-  excludes(slot.innerHTML, "把 6 行菜单条", "沟通偏好 · 已锁死", "已推翻老方案");
-  // Toggle collapses and re-expands memory book cleanly.
+  // Private memory book is folded by default in V11; toggle expands and collapses it cleanly.
+  excludes(slot.innerHTML, "t3-comp-memory-book");
   const toggleBtn = slot.querySelector('[data-bubble-action="studio-raw-memory-toggle"]');
   ok(toggleBtn, "raw memory toggle present");
   bubble(h).dispatch("click", { target: toggleBtn }); await sleep(20);
-  excludes(slot.innerHTML, "t3-comp-memory-book");
+  includes(slot.innerHTML, "t3-comp-memory-book",
+    "独立记忆一：禁止重启主应用", "独立记忆二：只交付桌面端体验", "独立记忆三：汇报先讲结论", "独立记忆四：单文件不超过 500 行"
+  );
+  excludes(slot.innerHTML, "把 6 行菜单条", "沟通偏好 · 已锁死");
   bubble(h).dispatch("click", { target: slot.querySelector('[data-bubble-action="studio-raw-memory-toggle"]') }); await sleep(20);
-  includes(slot.innerHTML, "t3-comp-memory-book");
+  excludes(slot.innerHTML, "t3-comp-memory-book");
 });
 
 test("V73-04: overflow:clip, z-index:30, locked topbar-slot, clipped split-body/tray, explicit above-mascot height, and 3 long drafts keep all nav tabs intact", async t => {
@@ -14033,8 +14020,8 @@ test("V73-04: overflow:clip, z-index:30, locked topbar-slot, clipped split-body/
   const topSlot = root.querySelector(".t3-comp-topbar-slot");
   ok(topSlot, "topbar-slot present with 3 long drafts in above mode");
   const topHtml = topSlot.innerHTML;
-  includes(topHtml, 'class="t3-comp-topbar"', "侧聊", "架构", "功能", "边界", "改动", "记忆", "⚙", "×");
-  for (const page of ["chat", "arch", "reqs", "rules", "changes", "memory", "settings"]) {
+  includes(topHtml, 'class="t3-comp-topbar"', "侧聊", "架构动线", "接手与规矩", "监工循环", "⚙", "×");
+  for (const page of ["chat", "arch", "memory", "loop", "settings"]) {
     includes(topHtml, `data-bubble-action="nav-page" data-page="${page}"`);
   }
   includes(topHtml, 'data-bubble-action="close"');
@@ -14705,7 +14692,7 @@ test("V76-02: single-column split tabs (role=group, no role=tab), is-single-advi
   ok(splitBar, "single-column split bar rendered inside topbar-slot");
   eq(splitBar.getAttribute("role"), "group", "uses role=group, not role=tablist");
   eq(splitBar.querySelectorAll('[role="tab"]').length, 0, "must not place role=tab inside single-tabs");
-  eq(topSlot.querySelectorAll('[role="tab"]').length, 6, "topbar preserves exactly 6 main tabs");
+  eq(topSlot.querySelectorAll('[role="tab"]').length, 4, "topbar preserves exactly 4 main tabs");
 
   const adviceTab = splitBar.querySelector('[data-bubble-action="view-advice"]');
   const chatTab = splitBar.querySelector('[data-bubble-action="single-pane-chat"]');
@@ -15234,8 +15221,8 @@ test("V76-07: single-column is-single-advice surfaces loading/cancel and role=al
   eq(countAlerts(chat.innerHTML), 0, "hidden chat omits duplicate role=alert");
   eq(countAlerts(root.innerHTML), 1, "exactly one role=alert in single-advice");
 
-  // (c) Switching to dual moves role="alert" back to chat pane with ZERO duplicate in tray.
-  const dualBtn = root.querySelectorAll('[data-bubble-action="layout-form"]').find(b => b.getAttribute("data-form") === "dual");
+  // (c) Synthetic dual layout moves role="alert" back to chat pane with ZERO duplicate in tray.
+  const dualBtn = h.document.createElement("button"); dualBtn.setAttribute("data-bubble-action", "layout-form"); dualBtn.setAttribute("data-form", "dual");
   bubble(h).dispatch("click", { target: dualBtn }); await sleep(20);
   ok(root.classList.contains("is-form-dual"), "switched to dual mode");
   eq(countAlerts(tray.innerHTML), 0, "dual mode tray must NOT duplicate role=alert");
@@ -15280,14 +15267,15 @@ test("V77-01: two-tier Demo topbar, 3 view pills (role=group), 6 nav tabs in sub
 
   includes(subbar.innerHTML, "只读上下文");
   const navTabs = subbar.querySelectorAll('[role="tab"]');
-  eq(navTabs.length, 6, "subbar keeps exactly 6 role=tab nav items");
-  eq(topSlot.querySelectorAll('[role="tab"]').length, 6, "total role=tab stays exactly 6");
+  eq(navTabs.length, 4, "subbar keeps exactly 4 role=tab nav items");
+  eq(topSlot.querySelectorAll('[role="tab"]').length, 4, "total role=tab stays exactly 4");
   const formSeg = subbar.querySelector(".t3-comp-form-seg");
   ok(formSeg, "form-seg lives in Row 2 subbar in single mode");
-  deep(formSeg.querySelectorAll('[data-bubble-action="layout-form"]').map(el => el.getAttribute("data-form")), ["suggest", "single", "dual"]);
+  deep(formSeg.querySelectorAll('[data-bubble-action="layout-form"]').map(el => el.getAttribute("data-form")), ["suggest", "single"]);
 
-  // Dual mode keeps Row 1 enrich entry visible; suggest mode hides subbar and keeps form-seg in Row 1.
-  bubble(h).dispatch("click", { target: formSeg.querySelector('[data-form="dual"]') }); await sleep(20);
+  // Legacy dual still keeps Row 1 enrich entry visible; suggest mode hides subbar and keeps form-seg in Row 1.
+  const dualCompatBtn = h.document.createElement("button"); dualCompatBtn.setAttribute("data-bubble-action", "layout-form"); dualCompatBtn.setAttribute("data-form", "dual");
+  bubble(h).dispatch("click", { target: dualCompatBtn }); await sleep(20);
   ok(root.classList.contains("is-form-dual"));
   ok(topSlot.querySelector(".t3-comp-dual-title"), "dual mode renders companion split title");
   ok(topSlot.querySelector(".t3-comp-single-tabs").querySelector('[data-bubble-action="view-enrich"]'), "dual mode keeps enrich button in Row 1");

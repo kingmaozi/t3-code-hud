@@ -6,7 +6,8 @@ import type { CompanionScopeResult } from "../companion/types";
 import type { PluginContext } from "../drawer/types";
 import { resolveFleetFeatures, type FleetFeatures, type WorkBusSnapshot } from "./bus-types";
 import { createFleetClient } from "./fleet-client";
-import { isRecord, type FleetScope, type FleetSnapshot } from "./fleet-types";
+import type { FleetLoopViewState } from "../wiki-viz/types";
+import { isFleetScopeRemote, isRecord, type FleetAutopilotMode, type FleetScope, type FleetSnapshot } from "./fleet-types";
 import { createNeedsYouDrawer } from "./needs-you-drawer";
 import { createSidebarRecedeController } from "./sidebar-recede";
 
@@ -24,6 +25,10 @@ export interface MountFleetTowerOptions {
 export interface FleetTowerHandle {
   readonly syncScope: () => void;
   readonly refresh: () => Promise<void>;
+  readonly getViewState: () => FleetLoopViewState;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly setMode: (mode: FleetAutopilotMode) => Promise<boolean>;
+  readonly toggleGlobalPause: (nextPaused?: boolean) => Promise<boolean>;
   readonly dispose: () => void;
 }
 
@@ -81,6 +86,33 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
   let busyKeys: ReadonlySet<string> = new Set();
   let errorText = "";
   const offList: Array<() => void> = [];
+  const listeners = new Set<() => void>();
+  const notifyListeners = (): void => {
+    for (const fn of [...listeners]) {
+      try { fn(); } catch { /* listener isolated */ }
+    }
+  };
+  const getViewState = (): FleetLoopViewState => {
+    const row = snapshot && scope ? snapshot.threads.find((r) => r.threadId === scope!.threadId) ?? null : null;
+    return {
+      enabled: opts.isEnabled(),
+      scopeReady: Boolean(scope),
+      remoteReadonly: isFleetScopeRemote(scope),
+      globalPaused: snapshot?.globalPaused === true,
+      threadMode: row?.autopilotMode ?? "off",
+      fleetState: row?.fleetState ?? "quiet",
+      holdReason: row?.holdReason ?? null,
+      idleStallCount: row?.idleStallCount ?? 0,
+      boostReworkCount: row?.boostReworkCount ?? 0,
+      needsYouCount: snapshot?.needsYouCount ?? 0,
+      stats: snapshot?.stats ?? { total: 0, quiet: 0, cruising: 0, needsYou: 0, heldQuota: 0, pausedCircuit: 0 },
+      workBusEnabled: isWorkBusEnabled(),
+      workBusStats: workBus?.stats ?? { open: 0, leased: 0, prReady: 0, deferredHuman: 0, closed: 0 },
+      busyGlobal: busyKeys.has("setMode:global"),
+      busyMode: busyKeys.has("setMode:thread"),
+      errorText,
+    };
+  };
 
   const alive = (): boolean => !disposed && !opts.isDisposed() && !ctx.isDisposed();
   const isWhipEngineEnabled = (): boolean =>
@@ -105,6 +137,7 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
       workBus,
       workBusEnabled: isWorkBusEnabled(),
     });
+    notifyListeners();
   };
 
   const client = createFleetClient({
@@ -170,6 +203,7 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
       drawer.unmount();
       recede.update(null, "");
       client.syncScope();
+      notifyListeners();
       return;
     }
     drawer.mount();
@@ -182,9 +216,24 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
     await client.refresh();
   };
 
+  const subscribe = (listener: () => void): (() => void) => {
+    if (disposed) return () => {};
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  };
+  const setMode = (mode: FleetAutopilotMode): Promise<boolean> => {
+    if (!alive() || !opts.isEnabled() || !scope || isFleetScopeRemote(scope)) return Promise.resolve(false);
+    return client.setThreadMode(mode);
+  };
+  const toggleGlobalPause = (nextPaused?: boolean): Promise<boolean> => {
+    if (!alive() || !opts.isEnabled() || !scope || isFleetScopeRemote(scope)) return Promise.resolve(false);
+    return client.setMode({ globalPaused: nextPaused ?? !(snapshot?.globalPaused === true) });
+  };
+
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    listeners.clear();
     for (const off of offList.splice(0)) {
       try { off(); } catch { /* already removed */ }
     }
@@ -214,5 +263,5 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
   offList.push(ctx.on("dispose", dispose));
 
   syncScope();
-  return { syncScope, refresh, dispose };
+  return { syncScope, refresh, getViewState, subscribe, setMode, toggleGlobalPause, dispose };
 }

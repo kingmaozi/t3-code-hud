@@ -4,7 +4,7 @@ import type { DiscussionCard } from "./chat-view";
 import { formatCompanionBodyHtml } from "./chat-history";
 import { parseWikiBoards, renderPanoramaBodyHtml, type PanoramaRuleLevel, type PanoramaTab, type PanoramaWikiInput } from "./drawer-panel";
 import { isLiveTarget } from "./scope";
-import { isRecord } from "./types";
+import { isRecord } from "./types"; import { narrowArchitectureGraph, narrowHandoffBrief, type WikiArchitectureGraph, type WikiHandoffBrief } from "../wiki-viz/types";
 
 export type CompanionWikiSlug = "index" | "requirements" | "overview" | "boundaries" | "progress" | "log";
 type WikiTab = Exclude<CompanionWikiSlug, "index">;
@@ -25,7 +25,7 @@ export type CompanionBoundaryLevel = "red" | "amber" | "green";
 export type CompanionBoundaryStatus = "pending" | "confirmed" | "obsolete";
 export type CompanionBoundaryOp = "confirm" | "obsolete" | "customAdd";
 export interface CompanionBoundaryRecord { readonly boundaryId: string; readonly level: CompanionBoundaryLevel; readonly plainText: string; readonly triggerText: string; readonly techText: string; readonly sourceKind: "locked" | "hub" | "custom"; readonly status: CompanionBoundaryStatus; readonly updatedAtMs: number; }
-export interface CompanionWikiPayload { readonly projectKey: string; readonly isolated: boolean; readonly wikiDir: string | null; readonly docs: readonly CompanionWikiDoc[]; readonly hubMemory: { readonly available: boolean; readonly readonly: boolean; readonly boundaryCount: number; readonly boundaries: readonly CompanionHubBoundaryRef[]; }; readonly riskAlert: CompanionRiskAlert | null; readonly compiledByLlm?: boolean; readonly lastMode?: string; readonly projectScan?: CompanionProjectScan; readonly boundaries?: readonly CompanionBoundaryRecord[]; }
+export interface CompanionWikiPayload { readonly projectKey: string; readonly isolated: boolean; readonly wikiDir: string | null; readonly docs: readonly CompanionWikiDoc[]; readonly hubMemory: { readonly available: boolean; readonly readonly: boolean; readonly boundaryCount: number; readonly boundaries: readonly CompanionHubBoundaryRef[]; }; readonly riskAlert: CompanionRiskAlert | null; readonly compiledByLlm?: boolean; readonly lastMode?: string; readonly projectScan?: CompanionProjectScan; readonly boundaries?: readonly CompanionBoundaryRecord[]; readonly architectureGraph?: WikiArchitectureGraph | null; readonly handoffBrief?: WikiHandoffBrief | null; }
 export interface StudioWikiSnapshot { readonly data: CompanionWikiPayload | null; readonly loading: boolean; readonly compiling: boolean; readonly error: string; readonly selectedArchIdx: number; readonly ruleFilter: "all" | "red" | "amber"; readonly expandedRawIds: readonly string[]; readonly changesSubTab: "radar" | "accept"; readonly checkedIds: readonly string[]; readonly ruleDraft: string; readonly rawMemoryOpen: boolean; readonly activeSlug: WikiTab; }
 const tabs: readonly [WikiTab, string, string][] = [
   ["requirements", "需求规格", "Requirements"], ["overview", "概览架构", "Overview"], ["boundaries", "红线边界", "Boundaries"], ["progress", "当前进度", "Progress"], ["log", "项目日志", "Project log"],
@@ -60,14 +60,14 @@ export function normalizeBoundary(item: unknown): CompanionBoundaryRecord | null
 export const normalizeBoundaries = (raw: unknown): CompanionBoundaryRecord[] | undefined => Array.isArray(raw) ? raw.map(normalizeBoundary).filter((b): b is CompanionBoundaryRecord => b !== null) : undefined;
 export function normalizeWikiPayload(raw: unknown): CompanionWikiPayload | null {
   if (!isRecord(raw)) return null;
-  const { projectKey, isolated, wikiDir, docs, hubMemory, riskAlert, compiledByLlm, lastMode, projectScan, boundaries } = raw;
+  const { projectKey, isolated, wikiDir, docs, hubMemory, riskAlert, compiledByLlm, lastMode, projectScan, boundaries, architectureGraph, handoffBrief } = raw;
   if (!nonempty(projectKey) || typeof isolated !== "boolean" || !(wikiDir === null || typeof wikiDir === "string") || !Array.isArray(docs) || !isRecord(hubMemory)) return null;
   const { available, readonly, boundaryCount, boundaries: hubBounds = [] } = hubMemory;
   if (typeof available !== "boolean" || typeof readonly !== "boolean" || !Array.isArray(hubBounds) || (boundaryCount !== undefined && !isCount(boundaryCount))) return null;
   const pages = docs.filter(isRecord).filter(d => (d["slug"] === "index" || isTab(d["slug"])) && typeof d["title"] === "string" && typeof d["bodyMd"] === "string" && isCount(d["revision"] ?? 1) && isCount(d["updatedAtMs"] ?? 0)).map(d => ({ slug: d["slug"] as CompanionWikiSlug, title: d["title"] as string, bodyMd: d["bodyMd"] as string, revision: (d["revision"] ?? 1) as number, updatedAtMs: (d["updatedAtMs"] ?? 0) as number }));
   const refs = hubBounds.filter(isRecord).filter(r => nonempty(r["id"]) && typeof r["category"] === "string" && nonempty(r["summary"])).map(r => ({ id: r["id"] as string, category: r["category"] as string, summary: r["summary"] as string }));
-  const scan = normalizeProjectScan(projectScan), normBounds = normalizeBoundaries(boundaries);
-  return { projectKey, isolated, wikiDir, docs: pages, hubMemory: { available, readonly, boundaryCount: boundaryCount ?? refs.length, boundaries: refs }, riskAlert: normalizeRiskAlert(riskAlert), ...(typeof compiledByLlm === "boolean" ? { compiledByLlm } : {}), ...(typeof lastMode === "string" && lastMode.trim() ? { lastMode: lastMode.trim() } : {}), ...(scan ? { projectScan: scan } : {}), ...(normBounds ? { boundaries: normBounds } : {}) };
+  const scan = normalizeProjectScan(projectScan), normBounds = normalizeBoundaries(boundaries), normGraph = narrowArchitectureGraph(architectureGraph), normHandoff = narrowHandoffBrief(handoffBrief);
+  return { projectKey, isolated, wikiDir, docs: pages, hubMemory: { available, readonly, boundaryCount: boundaryCount ?? refs.length, boundaries: refs }, riskAlert: normalizeRiskAlert(riskAlert), ...(typeof compiledByLlm === "boolean" ? { compiledByLlm } : {}), ...(typeof lastMode === "string" && lastMode.trim() ? { lastMode: lastMode.trim() } : {}), ...(scan ? { projectScan: scan } : {}), ...(normBounds ? { boundaries: normBounds } : {}), ...(normGraph ? { architectureGraph: normGraph } : {}), ...(normHandoff ? { handoffBrief: normHandoff } : {}) };
 }
 
 export function riskAlertToDiscussionCard(alert: CompanionRiskAlert): DiscussionCard {

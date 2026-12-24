@@ -196,11 +196,11 @@ export function createCompanionPlugin(ctx: PluginContext): PluginInstance {
     scopeKeyForAutopilot: () => { const b = client.scopeNow(); return b.ok && !b.remote ? scopeEventKey(b) : null; },
     autopilotStillActive: () => doc?.hidden !== true && isAutopilotEffective() && !state.threadState?.riskAlert && !state.threadState?.askFinal && state.threadState?.sync?.state !== "waiting_user",
     toast: (msg) => ctx.toast(msg), copyText: (text) => ctx.copyText(text),
-    openDrawer: () => ctx.openDrawer("companion"), openSettings: () => ctx.openSettings("companion"),
+    openDrawer: () => ctx.openDrawer("companion"), openSettings: () => ctx.openSettings("companion"), getFleet: () => fleet,
   });
   anchor = runtime.anchor; bubble = runtime.bubble; autopilot = runtime.autopilot; ghostCtrl = runtime.ghostCtrl; fanCtrl = runtime.fanCtrl; flow = runtime.flow;
   const onTitleClick = (): void => toggleMenu();
-  titleBtn = mountTitleButton(ctx, doc, tr, onTitleClick); fleet = mountFleetTower({ ctx, doc, isDisposed, getScope: () => client.scopeNow(), isEnabled: () => fleetEnabled });
+  titleBtn = mountTitleButton(ctx, doc, tr, onTitleClick); fleet = mountFleetTower({ ctx, doc, isDisposed, getScope: () => client.scopeNow(), isEnabled: () => fleetEnabled }); listenDisposers.push(fleet.subscribe(() => { if (bubble?.isVisible()) flow?.repaint(); }));
   registerCompanionSurfaces(ctx, {
     pluginId: PLUGIN_ID, tr, esc, panes,
     drawerVm: paneRenderer.drawerVm, settingsVm: paneRenderer.settingsVm,

@@ -57,6 +57,12 @@ export const SCOUT_COMMANDS: readonly ArmoryCommand[] = [
   { command: "/scout", intent: "scout", zh: "查更好方案 · GitHub 对比吸收", en: "Scout better open-source solutions" },
 ];
 
+export const CORE_WEAPON_COMMANDS: readonly ArmoryCommand[] = [
+  { command: "/grill", intent: "grill", zh: "需求互搏 · 逐题拍板", en: "Grill me · decide item by item" },
+  { command: "/scout", intent: "scout", zh: "GitHub 找更优方案", en: "Scout better open-source solutions" },
+  { command: "/redteam", intent: "armory:redteam", zh: "上线前红队审查", en: "Red-team review" },
+];
+
 export const WIKI_SKILL_COMMANDS: readonly ArmoryCommand[] = [
   { command: "/wiki-ingest", intent: "wiki:ingest", zh: "吸收对话与记忆更新需求与 Wiki", en: "Ingest chat & memory into Wiki" },
   { command: "/wiki-lint", intent: "wiki:lint", zh: "语义体检红线冲突与过时规范", en: "Lint redline conflicts & stale docs" },
@@ -137,18 +143,13 @@ export function renderArmoryMenu(
   if (!input.open) return "";
   const q = input.query.toLowerCase();
   const matches = (c: ArmoryCommand): boolean => !q || q === "/" || c.command.toLowerCase().startsWith(q);
-  const scouts = SCOUT_COMMANDS.filter(matches), weapons = ARMORY_COMMANDS.filter(matches), skills = BOT_SKILL_COMMANDS.filter(matches), wikiSkills = WIKI_SKILL_COMMANDS.filter(matches);
-  if (!scouts.length && !weapons.length && !skills.length && !wikiSkills.length) return "";
-  const { tr, esc, botSkills } = input;
-  const item = (c: ArmoryCommand, off = false): string =>
-    `<button type="button" class="t3-comp-armory-item${off ? " is-disabled" : ""}" data-bubble-action="armory-pick" data-armory-command="${esc(c.command)}" data-armory-intent="${esc(c.intent)}"${off ? " disabled" : ""}>${esc(c.command)} ${esc(tr(c.zh, c.en))}</button>`;
-  const group = (key: string, label: string, body: string): string =>
-    body ? `<div class="t3-comp-armory-group" data-armory-group="${esc(key)}"><div class="t3-comp-armory-group-title">${esc(label)}</div>${body}</div>` : "";
+  const core = CORE_WEAPON_COMMANDS.filter(matches);
+  if (!core.length) return "";
+  const { tr, esc } = input;
+  const item = (c: ArmoryCommand): string =>
+    `<button type="button" class="t3-comp-armory-item" data-bubble-action="armory-pick" data-armory-command="${esc(c.command)}" data-armory-intent="${esc(c.intent)}">${esc(c.command)} ${esc(tr(c.zh, c.en))}</button>`;
   return `<div class="t3-comp-armory-menu" data-armory-menu="true" role="menu">` +
-    group("scout", tr("方案比对", "Solution scout"), scouts.map((c) => item(c)).join("")) +
-    group("weapons", tr("重武器", "Heavy weapons"), weapons.map((c) => item(c)).join("")) +
-    group("bot-skills", tr("监工驯服技能", "Supervisor bot skills"), skills.map((c) => item(c, isBotSkillDisabled(botSkills, c.id))).join("")) +
-    group("wiki-skills", tr("私有 Wiki 治理", "Private Wiki skills"), wikiSkills.map((c) => item(c)).join("")) +
+    `<div class="t3-comp-armory-group" data-armory-group="weapons"><div class="t3-comp-armory-group-title">${esc(tr("核心重武器", "Core weapons"))}</div>${core.map(item).join("")}</div>` +
     `</div>`;
 }
 
