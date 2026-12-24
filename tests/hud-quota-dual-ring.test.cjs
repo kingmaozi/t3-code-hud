@@ -1575,3 +1575,145 @@ test("renderQuotaRing signature ignores unrendered paceRatio changes but updates
   ctx.render(makeProviders(1.09, "ok", 5));
   assert.equal(quotaRingsMock.writes, 3, "remainingTimePct change still rebuilds header rings DOM (cache tick tooltip freshness)");
 });
+
+function createOuterExhaustedHarness() {
+  const ctx = vm.createContext({
+    escapeHtml: (v) => String(v).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;"),
+    hudLang: "zh",
+  });
+  vm.runInContext(
+    `${sliceBetween("  function renderQuotaRingCardHtml(", "  function renderQuotaRingPopover(")}\n` +
+    `${sliceBetween("  const HUD_PROVIDER_LOGOS = ", "  let lastQuotaRingsSig = ")}\n` +
+    `this.markup = hudQuotaRingMarkup; this.card = renderQuotaRingCardHtml;`,
+    ctx
+  );
+  return {
+    markup: (p) => ctx.markup(p),
+    card: (p) => ctx.card(p),
+    setLang: (l) => { ctx.hudLang = l; },
+  };
+}
+
+test("outer-window-exhausted: weekly 0% hides inner 5-hour ring, tooltip and card while clearing 12-o'clock dot (zh & en)", () => {
+  const h = createOuterExhaustedHarness();
+  const provider = {
+    instanceId: "codex",
+    driver: "codex",
+    name: "Codex",
+    monthly: null,
+    weekly: { kind: "weekly", label: "Weekly", remainingPct: 0, tone: "err", reset: "3d" },
+    fiveHour: { kind: "fiveHour", label: "5-hour", remainingPct: 100, tone: "ok", reset: "2h" },
+  };
+  for (const lang of ["zh", "en"]) {
+    h.setLang(lang);
+    const ring = h.markup(provider);
+    const weekArc = circleTagWithClass(ring, "quota-week-arc");
+    assert.ok(weekArc, "weekly outer arc still rendered");
+    assert.match(weekArc, /stroke-opacity="0"/, "0% outer arc has no residual stroke dot");
+    assert.match(weekArc, /stroke="#dc2626"/, "arc stroke attribute kept for contract compatibility");
+    assert.equal(circleTagWithClass(ring, "quota-five-arc"), "", "no inner five-hour arc when weekly is exhausted");
+    assert.doesNotMatch(ring, /5 小时|5-hour/, `tooltip omits 5-hour (${lang})`);
+
+    const card = h.card(provider);
+    assert.match(card, /额度|Quota/, `badge reflects remaining visible outer window (${lang})`);
+    assert.doesNotMatch(card, /双环额度|三环额度|Dual Ring|Triple Ring/);
+    assert.match(card, /周额度（外圈）|Weekly \(outer\)/);
+    assert.match(card, /0%/);
+    assert.doesNotMatch(card, /5 小时|5-hour/, `card omits 5-hour window (${lang})`);
+    assert.equal((card.match(/class="t3-qcard-win"/g) || []).length, 1, "only one card section rendered");
+    assert.equal((card.match(/class="t3-qcard-fill/g) || []).length, 1, "only one progress bar rendered");
+  }
+});
+
+test("outer-window-exhausted: monthly 0% hides weekly and 5-hour everywhere while keeping monthly outer ring", () => {
+  const h = createOuterExhaustedHarness();
+  const provider = {
+    instanceId: "opencode-go",
+    driver: "opencode",
+    name: "OpenCode Go",
+    monthly: { kind: "monthly", label: "Monthly", remainingPct: 0, tone: "err", reset: "12d" },
+    weekly: { kind: "weekly", label: "Weekly", remainingPct: 50, tone: "ok", reset: "3d" },
+    fiveHour: { kind: "fiveHour", label: "5-hour", remainingPct: 80, tone: "ok", reset: "2h" },
+  };
+  for (const lang of ["zh", "en"]) {
+    h.setLang(lang);
+    const ring = h.markup(provider);
+    assert.match(circleTagWithClass(ring, "quota-month-arc"), /stroke-opacity="0"/);
+    assert.equal(circleTagWithClass(ring, "quota-week-arc"), "", "weekly arc hidden when monthly exhausted");
+    assert.equal(circleTagWithClass(ring, "quota-five-arc"), "", "five-hour arc hidden when monthly exhausted");
+    assert.doesNotMatch(ring, /周额度|Weekly|5 小时|5-hour|is-triple/);
+
+    const card = h.card(provider);
+    assert.match(card, /月额度（外圈）|Monthly \(outer\)/);
+    assert.match(card, />0%</);
+    assert.doesNotMatch(card, /周额度|Weekly|5 小时|5-hour|三环额度|Triple Ring|双环额度|Dual Ring/);
+    assert.equal((card.match(/class="t3-qcard-win"/g) || []).length, 1);
+  }
+});
+
+test("outer-window-exhausted: non-exhausted outer weekly 37% (ok green) stays green and keeps inner five-hour ring", () => {
+  const h = createOuterExhaustedHarness();
+  const provider = {
+    instanceId: "antigravity:gemini",
+    driver: "antigravity",
+    name: "Antigravity · Gemini",
+    monthly: null,
+    weekly: { kind: "weekly", label: "Gemini · Weekly", remainingPct: 37, tone: "ok", remainingTimePct: 34, reset: "2.4d" },
+    fiveHour: { kind: "fiveHour", label: "Gemini · 5-hour", remainingPct: 82, tone: "ok", reset: "2h" },
+  };
+  const ring = h.markup(provider);
+  assert.match(circleTagWithClass(ring, "quota-week-arc"), /stroke="#10a37f"/);
+  assert.doesNotMatch(circleTagWithClass(ring, "quota-week-arc"), /stroke-opacity="0"/);
+  assert.ok(circleTagWithClass(ring, "quota-five-arc"), "inner five-hour arc rendered when weekly > 0%");
+  assert.match(ring, /5 小时/);
+
+  const card = h.card(provider);
+  assert.match(card, /Gemini 独立池/);
+  assert.match(card, /37%/);
+  assert.match(card, /5 小时（内圈）/);
+  assert.match(card, /82%/);
+  assert.equal((card.match(/class="t3-qcard-win"/g) || []).length, 2);
+});
+
+test("outer-window-exhausted rounding parity: weekly 0.4% + fiveHour 100% rounds to 0% across card, tooltip and SVG arc", () => {
+  const h = createOuterExhaustedHarness();
+  const provider = {
+    instanceId: "codex",
+    driver: "codex",
+    name: "Codex",
+    monthly: null,
+    weekly: { kind: "weekly", label: "Weekly", remainingPct: 0.4, tone: "err", reset: "3d" },
+    fiveHour: { kind: "fiveHour", label: "5-hour", remainingPct: 100, tone: "ok", reset: "2h" },
+  };
+  const ring = h.markup(provider);
+  assert.match(ring, /周额度（外圈）: 0% 剩余/);
+  assert.doesNotMatch(ring, /0\.4%/, "tooltip must not show unrounded 0.4%");
+  const weekArc = circleTagWithClass(ring, "quota-week-arc");
+  assert.match(weekArc, /stroke-opacity="0"/);
+  assert.match(weekArc, /stroke-dashoffset="84\.82"/, "0.4% rounded to 0 -> full dashoffset (empty arc)");
+  assert.equal(circleTagWithClass(ring, "quota-five-arc"), "", "five-hour arc hidden when rounded weekly is 0%");
+
+  const card = h.card(provider);
+  assert.match(card, /周额度（外圈）/);
+  assert.match(card, />0%</);
+  assert.doesNotMatch(card, /0\.4%|5 小时/);
+});
+
+test("quota card badge counts visible rings: monthly 60% + fiveHour 80% (no weekly) shows Dual Ring", () => {
+  const h = createOuterExhaustedHarness();
+  const provider = {
+    instanceId: "opencode-go",
+    driver: "opencode",
+    name: "OpenCode Go",
+    monthly: { kind: "monthly", label: "Monthly", remainingPct: 60, tone: "ok", reset: "12d" },
+    weekly: null,
+    fiveHour: { kind: "fiveHour", label: "5-hour", remainingPct: 80, tone: "ok", reset: "2h" },
+  };
+  h.setLang("zh");
+  const zhCard = h.card(provider);
+  assert.match(zhCard, /双环额度/);
+  assert.match(zhCard, /60%/);
+  assert.match(zhCard, /80%/);
+  h.setLang("en");
+  assert.match(h.card(provider), /Dual Ring/);
+});
