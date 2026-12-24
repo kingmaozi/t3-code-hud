@@ -13,7 +13,7 @@ use t3_core::sha256_hex;
 
 pub struct Store {
     pub(crate) db: Connection,
-    config: Config,
+    pub(crate) config: Config,
     pub(crate) sessions: HashMap<String, SessionVault>,
 }
 fn valid_slug(s: &str) -> bool {
@@ -176,6 +176,7 @@ impl Store {
         tx.execute_batch(include_str!("migrations/004_wiki.sql"))?;
         tx.execute_batch(include_str!("migrations/005_boundaries.sql"))?;
         tx.execute_batch(include_str!("migrations/006_fleet_work_items.sql"))?;
+        tx.execute_batch(include_str!("migrations/007_fleet_dispatches.sql"))?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS active_blocked_messages(\
              scope_key TEXT NOT NULL,message_id TEXT NOT NULL,\

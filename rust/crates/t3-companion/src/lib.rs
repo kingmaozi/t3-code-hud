@@ -14,8 +14,8 @@ pub use redact::{
     Action, Config, RedactionOutcome, Rule, SessionVault, Word, strip_media_payloads,
 };
 pub use store::{
-    FleetAuditEntry, FleetSnapshot, FleetStats, FleetThreadRow, NeedsYouCard, NeedsYouCardInput,
-    Store,
+    FleetAuditEntry, FleetDispatchPermit, FleetSnapshot, FleetStats, FleetThreadRow, NeedsYouCard,
+    NeedsYouCardInput, NewFleetDispatchInput, ResolvedNeedsYouOutcome, Store,
 };
 pub use sync::SyncReport;
 pub use types::*;
@@ -30,6 +30,8 @@ pub mod protocol;
 pub mod runner;
 pub mod server;
 pub mod supervision;
+pub mod whip_engine;
 pub mod wiki;
 pub mod wiki_compiler;
+pub mod work_bus;
 pub mod workspace;

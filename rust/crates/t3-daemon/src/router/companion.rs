@@ -19,7 +19,9 @@ impl HubRouter {
     fn prepare_companion(&self, action: &str, p: &mut Value) -> Result<(), Value> {
         self.check_companion_plugin_gate()?;
         let invalid = || err_json("INVALID_PARAMS", "Missing or conflicting companion scope");
-        if (action.starts_with("companion:wiki:") || action.starts_with("companion:fleet:"))
+        if (action.starts_with("companion:wiki:")
+            || action.starts_with("companion:fleet:")
+            || action.starts_with("companion:bus:"))
             && p["scope"].is_object()
         {
             for field in ["environmentId", "projectId", "worktreeId", "threadId"] {
@@ -41,11 +43,17 @@ impl HubRouter {
                 | "companion:fleet:watched"
                 | "companion:fleet:resolveCard"
                 | "companion:fleet:setMode"
+                | "companion:fleet:evaluate"
+                | "companion:fleet:claimDispatch"
+                | "companion:fleet:reportDispatch"
+                | "companion:bus:enqueue"
+                | "companion:bus:claim"
+                | "companion:bus:complete"
         ) && p["remote"] == true
         {
             return Err(err_json(
                 "REMOTE_READONLY",
-                if action.starts_with("companion:fleet:") {
+                if action.starts_with("companion:fleet:") || action.starts_with("companion:bus:") {
                     "Remote fleet is read-only"
                 } else {
                     "Remote wiki is read-only"
@@ -81,6 +89,13 @@ impl HubRouter {
             | "companion:fleet:watched"
             | "companion:fleet:resolveCard"
             | "companion:fleet:setMode"
+            | "companion:fleet:evaluate"
+            | "companion:fleet:claimDispatch"
+            | "companion:fleet:reportDispatch"
+            | "companion:bus:list"
+            | "companion:bus:enqueue"
+            | "companion:bus:claim"
+            | "companion:bus:complete"
             | "companion:thread:state"
             | "companion:thread:reportRemoteProjection"
             | "companion:analyze"
@@ -114,10 +129,18 @@ impl HubRouter {
                     | "companion:fleet:watched"
                     | "companion:fleet:resolveCard"
                     | "companion:fleet:setMode"
+                    | "companion:fleet:evaluate"
+                    | "companion:fleet:claimDispatch"
+                    | "companion:fleet:reportDispatch"
+                    | "companion:bus:enqueue"
+                    | "companion:bus:claim"
+                    | "companion:bus:complete"
             ) {
                 return Err(err_json(
                     "REMOTE_READONLY",
-                    if action.starts_with("companion:fleet:") {
+                    if action.starts_with("companion:fleet:")
+                        || action.starts_with("companion:bus:")
+                    {
                         "Remote fleet is read-only"
                     } else {
                         "Remote wiki is read-only"
@@ -215,7 +238,15 @@ impl HubRouter {
             .unwrap_or_else(|_| err_json("COMPANION_UNAVAILABLE", "Companion did not respond"));
         if matches!(
             action,
-            "companion:fleet:watched" | "companion:fleet:resolveCard" | "companion:fleet:setMode"
+            "companion:fleet:watched"
+                | "companion:fleet:resolveCard"
+                | "companion:fleet:setMode"
+                | "companion:fleet:evaluate"
+                | "companion:fleet:claimDispatch"
+                | "companion:fleet:reportDispatch"
+                | "companion:bus:enqueue"
+                | "companion:bus:claim"
+                | "companion:bus:complete"
         ) && response["ok"] == true
         {
             self.event_bus
@@ -888,6 +919,219 @@ mod tests {
             router.event_bus.latest_id(),
             before_fail,
             "failed mutating fleet RPC must not emit companion:fleet-changed"
+        );
+
+        router.companion.shutdown();
+        let _ = mock_server.join();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_v9_v10_whip_and_work_bus_allowlist_dual_remote_readonly_non_heavy_and_sse_publish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::event_bus::WaitResult;
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let dir = TestDir::new("companion-v9-v10")?;
+        let builtin = dir.0.join("builtin");
+        std::fs::create_dir(&builtin)?;
+        let (router, _) = make_test_router(&dir.0, &builtin)?;
+        let id = "t3-hub-companion";
+
+        let all_new_actions = [
+            "companion:fleet:evaluate",
+            "companion:fleet:claimDispatch",
+            "companion:fleet:reportDispatch",
+            "companion:bus:list",
+            "companion:bus:enqueue",
+            "companion:bus:claim",
+            "companion:bus:complete",
+        ];
+        let write_new_actions = [
+            "companion:fleet:evaluate",
+            "companion:fleet:claimDispatch",
+            "companion:fleet:reportDispatch",
+            "companion:bus:enqueue",
+            "companion:bus:claim",
+            "companion:bus:complete",
+        ];
+
+        for action in all_new_actions {
+            assert!(
+                !super::super::is_heavy(action),
+                "{action} must never be classified as heavy"
+            );
+            assert_eq!(
+                router.dispatch(action, json!({}), false)["code"],
+                "PLUGIN_DISABLED",
+                "{action} must respect companion plugin gate"
+            );
+        }
+
+        router.plugin_host.install(InstallRequest {
+            id: Some(id.into()),
+            ..Default::default()
+        })?;
+        router.plugin_host.set_enabled(id, true)?;
+
+        // Guard 1: pre-check rejects explicit `remote: true` for all 6 new write actions.
+        for action in write_new_actions {
+            assert_eq!(
+                router
+                    .prepare_companion(action, &mut json!({ "remote": true }))
+                    .err()
+                    .ok_or("expected pre-check REMOTE_READONLY")?["code"],
+                "REMOTE_READONLY",
+                "pre-check guard failed for {action}"
+            );
+        }
+
+        let root = dir.0.join("proj");
+        std::fs::create_dir(&root)?;
+        std::fs::write(dir.0.join("environment-id"), "host")?;
+        let db = rusqlite::Connection::open(dir.0.join("statev2.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY,workspace_root TEXT,title TEXT,deleted_at TEXT) STRICT;
+             CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY,project_id TEXT,title TEXT,default_provider TEXT,updated_at TEXT,payload_json TEXT) STRICT;
+             INSERT INTO orchestration_v2_projection_threads VALUES('t','p','fixture','codex','2026-12-10','{}');",
+        )?;
+        db.execute(
+            "INSERT INTO projection_projects VALUES ('p',?1,'fixture',NULL)",
+            [root.to_string_lossy().as_ref()],
+        )?;
+
+        // Local allowlist + `scope` object unwrapping for all 7 new actions.
+        for action in all_new_actions {
+            let mut local = json!({
+                "scope": { "threadId": "t" },
+                "statePath": "/forged",
+                "vaultDir": "/forged"
+            });
+            router
+                .prepare_companion(action, &mut local)
+                .map_err(|e| format!("{action}: {e}"))?;
+            assert_eq!(local["environmentId"], "local");
+            assert_eq!(local["projectId"], "p");
+            assert_eq!(local["projectRoot"], json!(root));
+            assert_eq!(local["statePath"], json!(dir.0.join("statev2.sqlite")));
+            assert!(local.get("vaultDir").is_none());
+        }
+
+        // Guard 2: remote bound environment allows `companion:bus:list` read-only
+        // (stripping local paths) and blocks all 6 write actions with REMOTE_READONLY.
+        let mut remote_list = json!({
+            "environmentId": "remote",
+            "threadId": "t",
+            "projectId": "p",
+            "worktreeId": "remote-w",
+            "statePath": "/forged",
+            "vaultDir": "/forged"
+        });
+        router
+            .prepare_companion("companion:bus:list", &mut remote_list)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(remote_list["environmentId"], "remote");
+        assert!(remote_list.get("statePath").is_none());
+        assert!(remote_list.get("vaultDir").is_none());
+
+        for action in write_new_actions {
+            let mut remote_write = json!({
+                "environmentId": "remote",
+                "threadId": "t",
+                "projectId": "p",
+                "worktreeId": "remote-w"
+            });
+            assert_eq!(
+                router
+                    .prepare_companion(action, &mut remote_write)
+                    .err()
+                    .ok_or("expected bound-remote REMOTE_READONLY")?["code"],
+                "REMOTE_READONLY",
+                "remote branch guard failed for {action}"
+            );
+        }
+
+        // End-to-end dispatch_companion -> EventBus SSE bridge for bus:list + 6 writes + 1 failed write.
+        let sock_path = router.companion.socket_path().to_path_buf();
+        if let Some(parent) = sock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)?;
+        let mock_server = std::thread::spawn(move || -> std::io::Result<()> {
+            // Serve 8 requests: bus:list (ok), 6 writes (ok), 1 failed claimDispatch (ok=false).
+            for idx in 0..8 {
+                let (mut stream, _) = listener.accept()?;
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line)?;
+                let req: serde_json::Value = serde_json::from_str(&line)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                let action = req["action"].as_str().unwrap_or_default();
+                let body = if idx == 7 {
+                    json!({ "ok": false, "code": "REVISION_CONFLICT", "action": action })
+                } else {
+                    json!({ "ok": true, "action": action })
+                };
+                let mut out = serde_json::to_vec(&body)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                out.push(b'\n');
+                stream.write_all(&out)?;
+                stream.flush()?;
+            }
+            Ok(())
+        });
+
+        let dummy_child = Command::new("/bin/sleep")
+            .arg("5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        router.companion.attach_test_child(dummy_child)?;
+
+        let stop = AtomicBool::new(false);
+        let initial_cursor = router.event_bus.latest_id();
+
+        let list_res = router.dispatch("companion:bus:list", json!({ "threadId": "t" }), false);
+        assert_eq!(list_res["ok"], true, "{list_res}");
+        assert_eq!(
+            router.event_bus.latest_id(),
+            initial_cursor,
+            "read-only companion:bus:list must not emit companion:fleet-changed"
+        );
+
+        for action in write_new_actions {
+            let before = router.event_bus.latest_id();
+            let res = router.dispatch(action, json!({ "threadId": "t" }), false);
+            assert_eq!(res["ok"], true, "{action} -> {res}");
+            let WaitResult::Events(events) =
+                router
+                    .event_bus
+                    .wait_after(before, &stop, Duration::from_millis(250))
+            else {
+                return Err(format!("missing SSE event for {action}").into());
+            };
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].event, "companion:fleet-changed");
+            assert_eq!(events[0].data["action"], action);
+        }
+
+        let before_fail = router.event_bus.latest_id();
+        let fail_res = router.dispatch(
+            "companion:fleet:claimDispatch",
+            json!({ "threadId": "t", "authGeneration": 999 }),
+            false,
+        );
+        assert_eq!(fail_res["ok"], false);
+        assert_eq!(
+            router.event_bus.latest_id(),
+            before_fail,
+            "failed write RPC must not emit companion:fleet-changed"
         );
 
         router.companion.shutdown();

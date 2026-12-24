@@ -1,6 +1,9 @@
 //! Private project snapshots. SQLite is authoritative; Markdown is a repairable export.
 use crate::{
-    store::v3::{Session, card, is_forgotten_in_project, is_forgotten_in_project_with_store},
+    store::v3::{
+        Session, card, is_forgotten_in_project, is_forgotten_in_project_with_store,
+        is_forgotten_in_project_with_vaults,
+    },
     wiki_compiler::CompiledWiki,
     *,
 };
@@ -1299,6 +1302,202 @@ pub(crate) fn boundary_set(db: &mut Store, s: &ScopeKey, hub: &Path, p: &Value) 
         "boundary": boundary,
         "boundaries": boundaries,
     }))
+}
+
+fn clean_text_in_tx(
+    tx: &rusqlite::Connection,
+    sessions: &mut std::collections::HashMap<String, SessionVault>,
+    canon: &str,
+    s: &ScopeKey,
+    text: &str,
+) -> Result<String> {
+    {
+        let vaults: Vec<&SessionVault> = sessions.values().collect();
+        if is_forgotten_in_project_with_vaults(tx, s, text, &vaults)? {
+            return Ok(String::new());
+        }
+    }
+    let vault = sessions.get_mut(canon).ok_or(Error::Invalid)?;
+    match vault.redact(text) {
+        RedactionOutcome::Masked { text, kinds } if kinds.is_empty() => Ok(text),
+        _ => Ok(String::new()),
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "single-tx atomic boundary write")]
+pub(crate) fn boundary_custom_add_in_tx(
+    tx: &rusqlite::Connection,
+    config: &Config,
+    sessions: &mut std::collections::HashMap<String, SessionVault>,
+    s: &ScopeKey,
+    plain_raw: &str,
+    trigger_raw: Option<&str>,
+    level_raw: Option<&str>,
+    now: i64,
+) -> Result<Value> {
+    let k = key(s)?;
+    let canon = s.canonical()?;
+    let plain_trimmed = plain_raw.trim();
+    let plain_len = plain_trimmed.chars().count();
+    if !(1..=240).contains(&plain_len) {
+        return Err(Error::Invalid);
+    }
+    let trig_trimmed = trigger_raw.unwrap_or("").trim();
+    if trig_trimmed.chars().count() > 240 {
+        return Err(Error::Invalid);
+    }
+    let level = match level_raw {
+        None => "red",
+        Some("red") => "red",
+        Some("amber") => "amber",
+        Some(_) => return Err(Error::Invalid),
+    };
+
+    if !sessions.contains_key(&canon) {
+        sessions.insert(canon.clone(), SessionVault::new(config.clone())?);
+    }
+    if sessions.get(&canon).is_some_and(|v| {
+        v.sensitive_id(plain_trimmed) || (!trig_trimmed.is_empty() && v.sensitive_id(trig_trimmed))
+    }) {
+        return Err(Error::Blocked);
+    }
+    {
+        let vaults: Vec<&SessionVault> = sessions.values().collect();
+        if is_forgotten_in_project_with_vaults(tx, s, plain_trimmed, &vaults)?
+            || (!trig_trimmed.is_empty()
+                && is_forgotten_in_project_with_vaults(tx, s, trig_trimmed, &vaults)?)
+        {
+            return Err(Error::Invalid);
+        }
+    }
+
+    let plain_masked = sessions
+        .get_mut(&canon)
+        .ok_or(Error::Invalid)?
+        .clean(plain_trimmed)?;
+    let plain_clean = clean_text_in_tx(tx, sessions, &canon, s, &plain_masked)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if plain_clean.is_empty() {
+        return Err(Error::Invalid);
+    }
+
+    let trigger_clean = if trig_trimmed.is_empty() {
+        String::new()
+    } else {
+        let trig_masked = sessions
+            .get_mut(&canon)
+            .ok_or(Error::Invalid)?
+            .clean(trig_trimmed)?;
+        let trig_cleaned = clean_text_in_tx(tx, sessions, &canon, s, &trig_masked)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if trig_cleaned.is_empty() {
+            return Err(Error::Invalid);
+        }
+        trig_cleaned
+    };
+
+    {
+        let vaults: Vec<&SessionVault> = sessions.values().collect();
+        if is_forgotten_in_project_with_vaults(tx, s, &plain_clean, &vaults)?
+            || (!trigger_clean.is_empty()
+                && is_forgotten_in_project_with_vaults(tx, s, &trigger_clean, &vaults)?)
+        {
+            return Err(Error::Invalid);
+        }
+    }
+
+    let canonical = format!("custom\0{plain_clean}\0{trigger_clean}");
+    let bid = boundary_id("custom", &canonical);
+
+    tx.execute(
+        "INSERT INTO companion_wiki_boundaries \
+         VALUES(?1,?2,?3,?4,?5,?6,'custom','confirmed',1,?7,?7) \
+         ON CONFLICT(project_key,boundary_id) DO UPDATE SET \
+         level=excluded.level, \
+         plain_text=excluded.plain_text, \
+         trigger_text=excluded.trigger_text, \
+         tech_text=excluded.tech_text, \
+         status='confirmed', \
+         revision=revision+1, \
+         updated_at_ms=excluded.updated_at_ms",
+        params![k, bid, level, plain_clean, trigger_clean, plain_clean, now],
+    )?;
+
+    Ok(json!({
+        "boundaryId": bid,
+        "level": level,
+        "plainText": plain_clean,
+        "triggerText": trigger_clean,
+        "techText": plain_clean,
+        "sourceKind": "custom",
+        "status": "confirmed",
+        "updatedAtMs": now,
+    }))
+}
+
+pub(crate) fn insert_custom_boundary(
+    db: &mut Store,
+    s: &ScopeKey,
+    hub: Option<&Path>,
+    plain_raw: &str,
+    trigger_raw: Option<&str>,
+    level_raw: Option<&str>,
+) -> Result<Value> {
+    let k = key(s)?;
+    let now = now_epoch_ms();
+    let inserted = {
+        let tx = db
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let val = boundary_custom_add_in_tx(
+            &tx,
+            &db.config,
+            &mut db.sessions,
+            s,
+            plain_raw,
+            trigger_raw,
+            level_raw,
+            now,
+        )?;
+        tx.commit()?;
+        val
+    };
+    let bid = inserted["boundaryId"]
+        .as_str()
+        .ok_or(Error::Invalid)?
+        .to_owned();
+
+    if let Some(hub_path) = hub {
+        sync_custom_boundaries_section(db, s, hub_path)?;
+    }
+
+    let boundaries = list_boundaries(db, s, &k)?;
+    boundaries
+        .into_iter()
+        .find(|item| item["boundaryId"].as_str() == Some(&bid))
+        .ok_or(Error::Invalid)
+}
+
+impl Store {
+    pub fn boundary_custom_add(
+        &mut self,
+        scope: &ScopeKey,
+        hub: Option<&Path>,
+        plain_text: &str,
+        trigger_text: Option<&str>,
+        level: Option<&str>,
+    ) -> Result<Value> {
+        insert_custom_boundary(self, scope, hub, plain_text, trigger_text, level)
+    }
+
+    pub fn list_wiki_boundaries(&mut self, scope: &ScopeKey) -> Result<Vec<Value>> {
+        let k = key(scope)?;
+        list_boundaries(self, scope, &k)
+    }
 }
 
 /// Serializes disk export with `scrub_forgotten` and unconditionally filters

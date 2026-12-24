@@ -1,9 +1,10 @@
-// V8 Fleet Attention Tower entry point.
-// Mounts the title-slot Needs You badge, docked 4-row decision drawer,
-// sidebar receding annotator, and short non-heavy fleet RPC client.
+// V8/V9/V10 Fleet Attention Tower entry point.
+// Mounts the title-slot Needs You badge, docked decision drawer with mode bar & Work Bus strip,
+// sidebar receding annotator, and headless dispatch + short RPC fleet client.
 
 import type { CompanionScopeResult } from "../companion/types";
 import type { PluginContext } from "../drawer/types";
+import { resolveFleetFeatures, type FleetFeatures, type WorkBusSnapshot } from "./bus-types";
 import { createFleetClient } from "./fleet-client";
 import { isRecord, type FleetScope, type FleetSnapshot } from "./fleet-types";
 import { createNeedsYouDrawer } from "./needs-you-drawer";
@@ -16,6 +17,8 @@ export interface MountFleetTowerOptions {
   readonly getScope: () => CompanionScopeResult;
   readonly isDisposed: () => boolean;
   readonly isEnabled: () => boolean;
+  readonly isWhipEngineEnabled?: () => boolean;
+  readonly isWorkBusEnabled?: () => boolean;
 }
 
 export interface FleetTowerHandle {
@@ -24,15 +27,19 @@ export interface FleetTowerHandle {
   readonly dispose: () => void;
 }
 
-/** Passively taps companion:status to detect features.fleet without adding an extra RPC. */
+const observedFeaturesByCtx = new WeakMap<PluginContext, FleetFeatures>();
+
+/** Passively taps companion:status to detect features.{fleet, whipEngine, workBus} without extra RPCs. */
 export function observeFleetStatus(
   ctx: PluginContext,
-  onFleetFlag: (enabled: boolean) => void,
+  onFleetFlag: (enabled: boolean, features?: FleetFeatures) => void,
 ): PluginContext {
   const tap = <T>(promise: Promise<T>): Promise<T> =>
     promise.then((res) => {
-      if (isRecord(res) && res["ok"] !== false && isRecord(res["features"])) {
-        onFleetFlag(res["features"]["fleet"] === true);
+      const features = resolveFleetFeatures(res);
+      if (features) {
+        observedFeaturesByCtx.set(ctx, features);
+        onFleetFlag(features.fleet, features);
       }
       return res;
     });
@@ -58,16 +65,28 @@ function detectDark(ctx: PluginContext, doc: Document | null): boolean {
   return false;
 }
 
+function readContextEnvId(ctx: PluginContext): string {
+  const rawCtx: unknown = ctx.state?.context;
+  if (!isRecord(rawCtx) || rawCtx["remote"] === true) return "";
+  const env = rawCtx["environmentId"];
+  return typeof env === "string" ? env.trim() : "";
+}
+
 export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle {
   const { ctx, doc } = opts;
   let disposed = false;
   let snapshot: FleetSnapshot | null = null;
+  let workBus: WorkBusSnapshot | null = null;
   let scope: FleetScope | null = null;
   let busyKeys: ReadonlySet<string> = new Set();
   let errorText = "";
   const offList: Array<() => void> = [];
 
   const alive = (): boolean => !disposed && !opts.isDisposed() && !ctx.isDisposed();
+  const isWhipEngineEnabled = (): boolean =>
+    opts.isWhipEngineEnabled?.() ?? (opts.isEnabled() && observedFeaturesByCtx.get(ctx)?.whipEngine === true);
+  const isWorkBusEnabled = (): boolean =>
+    opts.isWorkBusEnabled?.() ?? (opts.isEnabled() && observedFeaturesByCtx.get(ctx)?.workBus === true);
 
   const recede = createSidebarRecedeController({
     doc,
@@ -83,6 +102,8 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
       recedeEnabled: recede.isEnabled(),
       busyKeys,
       errorText,
+      workBus,
+      workBusEnabled: isWorkBusEnabled(),
     });
   };
 
@@ -93,12 +114,20 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
     getScope: opts.getScope,
     isDisposed: () => disposed || opts.isDisposed(),
     isEnabled: opts.isEnabled,
+    isWhipEngineEnabled,
+    isWorkBusEnabled,
+    getContextEnvId: () => readContextEnvId(ctx),
     onSnapshot: (nextSnap, nextScope) => {
       if (!alive()) return;
       if (nextSnap || nextScope?.threadId !== scope?.threadId) errorText = "";
       snapshot = nextSnap;
       scope = nextScope;
       recede.update(opts.isEnabled() ? nextSnap : null, nextScope?.threadId ?? "");
+      render();
+    },
+    onWorkBus: (nextBus) => {
+      if (!alive()) return;
+      workBus = nextBus;
       render();
     },
     onBusyChange: (nextBusy) => {
@@ -121,6 +150,9 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
     onToggleGlobalPause: (nextPaused) => {
       void client.setMode({ globalPaused: nextPaused });
     },
+    onSetThreadMode: (mode) => {
+      void client.setThreadMode(mode);
+    },
     onToggleRecede: () => {
       recede.setEnabled(!recede.isEnabled());
       render();
@@ -134,6 +166,7 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
   const syncScope = (): void => {
     if (!alive()) return;
     if (!opts.isEnabled()) {
+      workBus = null;
       drawer.unmount();
       recede.update(null, "");
       client.syncScope();
@@ -158,7 +191,9 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
     client.dispose();
     recede.dispose();
     drawer.dispose();
+    observedFeaturesByCtx.delete(ctx);
     snapshot = null;
+    workBus = null;
     scope = null;
     busyKeys = new Set();
     errorText = "";

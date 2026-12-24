@@ -1,6 +1,16 @@
 //! Zero-delta FleetScheduler, bounded concurrency semaphore, and short fleet RPCs.
 use super::*;
-use crate::store::fleet::{FLEET_GLOBAL_PAUSED_KEY, FleetSnapshot, FleetStats, FleetThreadRow};
+use crate::{
+    store::fleet::{
+        CLAIMED_DISPATCH_TIMEOUT_MS, FLEET_AUTH_GENERATION_KEY, FLEET_GLOBAL_PAUSED_KEY,
+        FleetSnapshot, FleetStats, FleetThreadRow,
+    },
+    whip_engine::{GrillOptionSpec, PeriodicSkillInput, WhipEvalInput},
+    work_bus::{
+        ClaimWorkItemOptions, CompleteWorkItemInput, EnqueueWorkItemInput, WorkBusSnapshot,
+        WorkBusStats,
+    },
+};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -205,12 +215,19 @@ struct FleetCandidate {
 #[serde(rename_all = "camelCase")]
 struct FleetGlobalState {
     global_paused: bool,
+    auth_generation: i64,
     updated_at_ms: i64,
 }
 
-fn persist_fleet_global_paused(hub: &Path, paused: bool, now_ms: i64) -> Result<()> {
+fn persist_fleet_global_state(
+    hub: &Path,
+    paused: bool,
+    auth_generation: i64,
+    now_ms: i64,
+) -> Result<()> {
     let payload = FleetGlobalState {
         global_paused: paused,
+        auth_generation: auth_generation.max(1),
         updated_at_ms: now_ms,
     };
     let bytes = serde_json::to_vec(&payload)?;
@@ -219,24 +236,29 @@ fn persist_fleet_global_paused(hub: &Path, paused: bool, now_ms: i64) -> Result<
     Ok(())
 }
 
-pub(super) fn load_initial_global_paused(hub: &Path) -> bool {
+pub(super) fn load_initial_global_fleet_state(hub: &Path) -> (bool, i64) {
     let comp_dir = hub.join("companion");
     let Ok(comp_guard) = SafePathGuard::open_existing_dir_no_follow(&comp_dir) else {
-        return false;
+        return (false, 1);
     };
     match comp_guard.read_regular_limited(FLEET_GLOBAL_FILE, MAX_FLEET_GLOBAL_BYTES) {
         Ok(bytes) => {
             if let Ok(val) = serde_json::from_slice::<Value>(&bytes)
                 && let Some(paused) = val.get("globalPaused").and_then(Value::as_bool)
             {
-                return paused;
+                let auth_gen = val
+                    .get("authGeneration")
+                    .and_then(Value::as_i64)
+                    .filter(|&g| g >= 1)
+                    .unwrap_or(1);
+                return (paused, auth_gen);
             }
         }
         Err(t3_core::T3Error::Io(ref e)) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return false,
+        Err(_) => return (false, 1),
     }
     let Ok(entries) = fs::read_dir(comp_guard.anchor()) else {
-        return false;
+        return (false, 1);
     };
     let mut subdirs: Vec<PathBuf> = entries
         .flatten()
@@ -251,6 +273,7 @@ pub(super) fn load_initial_global_paused(hub: &Path) -> bool {
     subdirs.sort();
 
     let mut latest: Option<(i64, bool)> = None;
+    let mut max_auth_gen: i64 = 1;
     for subdir in subdirs {
         let db_path = subdir.join("companion.sqlite");
         let Ok(db_meta) = fs::symlink_metadata(&db_path) else {
@@ -277,8 +300,23 @@ pub(super) fn load_initial_global_paused(hub: &Path) -> bool {
                 latest = Some((updated_at_ms, paused));
             }
         }
+        let gen_raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM companion_fleet_meta WHERE key = ?1",
+                [FLEET_AUTH_GENERATION_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(parsed) = gen_raw
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&g| g >= 1)
+        {
+            max_auth_gen = max_auth_gen.max(parsed);
+        }
     }
-    latest.is_some_and(|(_, paused)| paused)
+    (latest.is_some_and(|(_, paused)| paused), max_auth_gen)
 }
 
 fn read_projection_test_sig(db: &Connection, thread_id: &str) -> Result<String> {
@@ -411,6 +449,7 @@ impl FleetWorker {
                 ..FleetTickReport::default()
             });
         }
+        self.sweep_expired_work_bus_leases(&stop)?;
         let Some(path) = self.service.projection_path() else {
             return Ok(FleetTickReport::default());
         };
@@ -497,10 +536,12 @@ impl FleetWorker {
             }
 
             let existing = db.fleet_thread(&candidate.canon)?;
-            if existing
-                .as_ref()
-                .is_some_and(|r| matches!(r.fleet_state.as_str(), "paused_circuit" | "held_quota"))
-            {
+            if existing.as_ref().is_some_and(|r| {
+                matches!(
+                    r.fleet_state.as_str(),
+                    "paused_circuit" | "held_quota" | "done"
+                )
+            }) {
                 continue;
             }
 
@@ -663,7 +704,10 @@ impl FleetWorker {
                 let store = self.service.store(&scope, cfg, &mut slot)?;
                 let existing = store.fleet_thread(&canon)?;
                 if existing.as_ref().is_some_and(|r| {
-                    matches!(r.fleet_state.as_str(), "paused_circuit" | "held_quota")
+                    matches!(
+                        r.fleet_state.as_str(),
+                        "paused_circuit" | "held_quota" | "done"
+                    )
                 }) {
                     continue;
                 }
@@ -707,6 +751,89 @@ impl FleetWorker {
                 }
             })
     }
+
+    fn sweep_expired_work_bus_leases(&self, stop: &AtomicBool) -> Result<()> {
+        let comp_dir = self.service.hub.join("companion");
+        let Ok(comp_guard) = SafePathGuard::open_existing_dir_no_follow(&comp_dir) else {
+            return Ok(());
+        };
+        let Ok(entries) = fs::read_dir(comp_guard.anchor()) else {
+            return Ok(());
+        };
+        let now_ms = now_epoch_ms();
+        let mut policy_opt: Option<Config> = None;
+
+        for entry in entries.flatten() {
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let db_path = entry.path().join("companion.sqlite");
+            let Ok(meta) = fs::symlink_metadata(&db_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            // Read-only pre-probe: zero writes and zero file mutations when no expired lease or stale claimed dispatch exists.
+            let Ok(Some(ro)) = open_readonly_sqlite(&db_path) else {
+                continue;
+            };
+            let expired_projects: Vec<String> = match ro.prepare(
+                "SELECT DISTINCT project_id
+                 FROM companion_work_items
+                 WHERE status = 'leased'
+                   AND lease_expires_at_ms IS NOT NULL
+                   AND lease_expires_at_ms <= ?1",
+            ) {
+                Ok(mut stmt) => stmt
+                    .query_map([now_ms], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                    .unwrap_or_default(),
+                Err(_) => continue,
+            };
+            let cutoff_ms = now_ms.saturating_sub(CLAIMED_DISPATCH_TIMEOUT_MS);
+            let stale_dispatch_projects: Vec<String> = match ro.prepare(
+                "SELECT DISTINCT project_id
+                 FROM companion_fleet_dispatches
+                 WHERE status = 'claimed'
+                   AND updated_at_ms <= ?1",
+            ) {
+                Ok(mut stmt) => stmt
+                    .query_map([cutoff_ms], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            drop(ro);
+            if expired_projects.is_empty() && stale_dispatch_projects.is_empty() {
+                continue;
+            }
+            let policy = match &policy_opt {
+                Some(p) => p.clone(),
+                None => {
+                    let p = lock(&self.service.config)?.policy()?;
+                    policy_opt = Some(p.clone());
+                    p
+                }
+            };
+            let mut store = Store::open(&db_path, policy)?;
+            for pid in expired_projects {
+                let _ = work_bus::recover_expired_leases(&mut store, &pid, now_ms)?;
+            }
+            for pid in stale_dispatch_projects {
+                let _ = store.recover_stale_claimed_dispatches(&pid, now_ms)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn spawn(service: Arc<Service>, stop: Arc<AtomicBool>) -> io::Result<thread::JoinHandle<()>> {
@@ -723,6 +850,11 @@ impl Service {
         self.fleet_paused.store(paused, Ordering::Release);
     }
 
+    #[must_use]
+    pub fn fleet_auth_generation(&self) -> i64 {
+        self.fleet_auth_generation.load(Ordering::Acquire).max(1)
+    }
+
     pub(super) fn fleet_request(
         &self,
         action: &str,
@@ -736,12 +868,25 @@ impl Service {
                 "companion:fleet:watched"
                     | "companion:fleet:resolveCard"
                     | "companion:fleet:setMode"
+                    | "companion:fleet:evaluate"
+                    | "companion:fleet:claimDispatch"
+                    | "companion:fleet:reportDispatch"
+                    | "companion:bus:enqueue"
+                    | "companion:bus:claim"
+                    | "companion:bus:complete"
             ) {
                 return Ok(json!({
                     "ok": false,
                     "code": "REMOTE_READONLY",
                     "error": "Remote fleet is read-only"
                 }));
+            }
+            if action == "companion:bus:list" {
+                let snap = WorkBusSnapshot {
+                    items: Vec::new(),
+                    stats: WorkBusStats::default(),
+                };
+                return Ok(serde_json::to_value(snap)?);
             }
             let snap = FleetSnapshot {
                 global_paused: self.is_fleet_paused(),
@@ -756,6 +901,12 @@ impl Service {
         let canon = scope.canonical()?;
         let mut slot = None;
         let db = self.store(scope, cfg, &mut slot)?;
+        let authoritative_paused = self.is_fleet_paused();
+        let _ = db.sync_min_fleet_auth_generation(self.fleet_auth_generation())?;
+        if action != "companion:fleet:setMode" {
+            db.sync_fleet_global_paused(authoritative_paused)?;
+        }
+
         match action {
             "companion:fleet:snapshot" => {
                 let mut snap = db.fleet_snapshot(&scope.project_id)?;
@@ -789,13 +940,18 @@ impl Service {
                     None | Some(Value::Null) => "",
                     Some(v) => v.as_str().ok_or(Error::Invalid)?,
                 };
-                let card = db.resolve_needs_you_card(
+                let outcome = db.resolve_needs_you_card_with_effects(
                     &scope.project_id,
                     card_id,
                     option_id,
                     resolve_action,
+                    Some(&self.hub),
                 )?;
-                Ok(json!({ "card": card }))
+                Ok(json!({
+                    "card": outcome.card,
+                    "dispatchPermit": outcome.dispatch_permit,
+                    "boundary": outcome.boundary,
+                }))
             }
             "companion:fleet:setMode" => {
                 let autopilot_mode = match (p.get("autopilotMode"), p.get("mode")) {
@@ -819,7 +975,20 @@ impl Service {
                 }
                 let (row, effective_paused) = if let Some(paused) = global_paused {
                     let _global_guard = lock(&self.fleet_global_lock)?;
-                    persist_fleet_global_paused(&self.hub, paused, now_epoch_ms())?;
+                    let was_paused = self.is_fleet_paused();
+                    db.sync_fleet_global_paused(was_paused)?;
+                    let next_gen = if paused && !was_paused {
+                        let bumped = self
+                            .fleet_auth_generation()
+                            .max(db.fleet_auth_generation()?)
+                            .saturating_add(1);
+                        self.fleet_auth_generation.store(bumped, Ordering::Release);
+                        bumped
+                    } else {
+                        self.fleet_auth_generation()
+                            .max(db.fleet_auth_generation()?)
+                    };
+                    persist_fleet_global_state(&self.hub, paused, next_gen, now_epoch_ms())?;
                     self.set_fleet_paused(paused);
                     let (row, _) = db.set_fleet_mode(
                         &scope.project_id,
@@ -828,8 +997,13 @@ impl Service {
                         autopilot_mode,
                         Some(paused),
                     )?;
+                    let synced_gen = db.sync_min_fleet_auth_generation(next_gen)?;
+                    self.fleet_auth_generation
+                        .fetch_max(synced_gen, Ordering::AcqRel);
                     (row, paused)
                 } else {
+                    let cur_paused = self.is_fleet_paused();
+                    db.sync_fleet_global_paused(cur_paused)?;
                     let (row, _) = db.set_fleet_mode(
                         &scope.project_id,
                         &canon,
@@ -837,13 +1011,351 @@ impl Service {
                         autopilot_mode,
                         None,
                     )?;
-                    (row, self.is_fleet_paused())
+                    (row, cur_paused)
                 };
                 Ok(json!({
                     "thread": row,
                     "autopilotMode": row.autopilot_mode,
                     "globalPaused": effective_paused,
+                    "authGeneration": db.fleet_auth_generation()?,
                 }))
+            }
+            "companion:fleet:evaluate" => {
+                let stored = db.fleet_thread(&canon)?;
+                let watched = match p.get("watched") {
+                    Some(v) if !v.is_null() => v.as_bool().ok_or(Error::Invalid)?,
+                    _ => stored.as_ref().is_some_and(|r| r.watched),
+                };
+                let model_tier = match p.get("modelTier") {
+                    Some(v) if !v.is_null() => v.as_str().ok_or(Error::Invalid)?.to_owned(),
+                    _ => stored
+                        .as_ref()
+                        .map_or_else(|| "unknown".to_owned(), |r| r.model_tier.clone()),
+                };
+                let autopilot_mode = match (p.get("autopilotMode"), p.get("mode")) {
+                    (Some(a), Some(b)) if !a.is_null() && !b.is_null() && a != b => {
+                        return Err(Error::Invalid);
+                    }
+                    (Some(v), _) if !v.is_null() => v.as_str().ok_or(Error::Invalid)?.to_owned(),
+                    (_, Some(v)) if !v.is_null() => v.as_str().ok_or(Error::Invalid)?.to_owned(),
+                    _ => stored
+                        .as_ref()
+                        .map_or_else(|| "bounded".to_owned(), |r| r.autopilot_mode.clone()),
+                };
+                let seq = match p.get("seq") {
+                    Some(v) if !v.is_null() => v.as_i64().ok_or(Error::Invalid)?,
+                    _ => stored.as_ref().map_or(0, |r| r.last_seq),
+                };
+                let diff_hash = match p.get("diffHash") {
+                    Some(v) if !v.is_null() => v.as_str().ok_or(Error::Invalid)?.to_owned(),
+                    _ => String::new(),
+                };
+                let test_sig = match p.get("testSig") {
+                    Some(v) if !v.is_null() => v.as_str().ok_or(Error::Invalid)?.to_owned(),
+                    _ => String::new(),
+                };
+                let open_gaps_hash = match p.get("openGapsHash") {
+                    Some(v) if !v.is_null() => v.as_str().ok_or(Error::Invalid)?.to_owned(),
+                    _ => String::new(),
+                };
+                let plan_pending_steps = match p.get("planPendingSteps") {
+                    Some(v) if !v.is_null() => usize::try_from(v.as_u64().ok_or(Error::Invalid)?)
+                        .map_err(|_| Error::Invalid)?,
+                    _ => 0,
+                };
+                let has_verified_test_pass = match p.get("hasVerifiedTestPass") {
+                    Some(v) if !v.is_null() => v.as_bool().ok_or(Error::Invalid)?,
+                    _ => false,
+                };
+                let quota_remaining_pct = match p.get("quotaRemainingPct") {
+                    Some(v) if !v.is_null() => Some(v.as_f64().ok_or(Error::Invalid)?),
+                    _ => None,
+                };
+                let candidate_prompt = match p.get("candidatePrompt") {
+                    Some(v) if !v.is_null() => Some(v.as_str().ok_or(Error::Invalid)?.to_owned()),
+                    _ => None,
+                };
+                let work_item_id = match p.get("workItemId") {
+                    Some(v) if !v.is_null() => Some(v.as_str().ok_or(Error::Invalid)?.to_owned()),
+                    _ => None,
+                };
+                let grill_commit_delta = match p.get("grillCommitDelta") {
+                    Some(v) if !v.is_null() => Some(v.as_i64().ok_or(Error::Invalid)?),
+                    _ => None,
+                };
+                let touches_sensitive_boundary = match p.get("touchesSensitiveBoundary") {
+                    Some(v) if !v.is_null() => v.as_bool().ok_or(Error::Invalid)?,
+                    _ => false,
+                };
+                let boost_rework_count = match p.get("boostReworkCount") {
+                    Some(v) if !v.is_null() => Some(v.as_i64().ok_or(Error::Invalid)?),
+                    _ => None,
+                };
+                let has_bloat_signal = match p.get("hasBloatSignal") {
+                    Some(v) if !v.is_null() => v.as_bool().ok_or(Error::Invalid)?,
+                    _ => false,
+                };
+
+                let eval_input = WhipEvalInput {
+                    project_id: scope.project_id.clone(),
+                    scope_key: canon.clone(),
+                    thread_id: scope.thread_id.clone(),
+                    watched,
+                    model_tier,
+                    autopilot_mode,
+                    seq,
+                    diff_hash,
+                    test_sig,
+                    open_gaps_hash,
+                    plan_pending_steps,
+                    has_verified_test_pass,
+                    quota_remaining_pct,
+                    candidate_prompt,
+                    work_item_id,
+                    grill_commit_delta,
+                    touches_sensitive_boundary,
+                    boost_rework_count,
+                    has_bloat_signal,
+                };
+                let decision = whip_engine::evaluate_whip_step_with_pause(
+                    db,
+                    &eval_input,
+                    Some(authoritative_paused),
+                )?;
+
+                let wants_periodic = p
+                    .get("evaluatePeriodic")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || grill_commit_delta.is_some()
+                    || touches_sensitive_boundary
+                    || boost_rework_count.is_some()
+                    || has_bloat_signal;
+                let periodic = if wants_periodic {
+                    let has_delta = !matches!(
+                        decision,
+                        whip_engine::WhipDecision::SkippedZeroDelta
+                            | whip_engine::WhipDecision::SkippedPaused
+                    );
+                    let grill_options = match p.get("grillOptions") {
+                        Some(v) if !v.is_null() => {
+                            serde_json::from_value::<Vec<GrillOptionSpec>>(v.clone())?
+                        }
+                        _ => Vec::new(),
+                    };
+                    let open_boundary_gap_count = match p.get("openBoundaryGapCount") {
+                        Some(v) if !v.is_null() => Some(
+                            usize::try_from(v.as_u64().ok_or(Error::Invalid)?)
+                                .map_err(|_| Error::Invalid)?,
+                        ),
+                        _ => None,
+                    };
+                    let grill_topic = p
+                        .get("grillTopic")
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_str().ok_or(Error::Invalid).map(str::to_owned))
+                        .transpose()?;
+                    let boost_target = p
+                        .get("boostTarget")
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_str().ok_or(Error::Invalid).map(str::to_owned))
+                        .transpose()?;
+                    let dedupe_tag = p
+                        .get("dedupeTag")
+                        .filter(|v| !v.is_null())
+                        .map(|v| v.as_str().ok_or(Error::Invalid).map(str::to_owned))
+                        .transpose()?;
+                    Some(whip_engine::evaluate_periodic_skills_with_pause(
+                        db,
+                        &PeriodicSkillInput {
+                            scope: scope.clone(),
+                            has_delta,
+                            grill_commit_delta: grill_commit_delta.unwrap_or(0),
+                            touches_sensitive_boundary,
+                            open_boundary_gap_count,
+                            grill_topic,
+                            grill_options,
+                            boost_rework_count: boost_rework_count.unwrap_or(0),
+                            has_bloat_signal,
+                            boost_target,
+                            dedupe_tag,
+                        },
+                        Some(authoritative_paused),
+                    )?)
+                } else {
+                    None
+                };
+
+                let permit = decision.permit().cloned();
+                let kind = decision.kind_str();
+                let thread = db.fleet_thread(&canon)?;
+                Ok(json!({
+                    "kind": kind,
+                    "decision": decision,
+                    "permit": permit,
+                    "thread": thread,
+                    "periodic": periodic,
+                }))
+            }
+            "companion:fleet:claimDispatch" => {
+                let attempt_id = p
+                    .get("attemptId")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_str().ok_or(Error::Invalid))
+                    .transpose()?;
+                let expected_auth_gen = p
+                    .get("authGeneration")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_i64().ok_or(Error::Invalid))
+                    .transpose()?;
+                let project_wide = match p.get("projectWide") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().ok_or(Error::Invalid)?,
+                };
+                let claimed = db.claim_fleet_dispatch_with_options(
+                    &scope.project_id,
+                    &canon,
+                    attempt_id,
+                    expected_auth_gen,
+                    Some(authoritative_paused),
+                    project_wide,
+                )?;
+                let auth_gen = db.fleet_auth_generation()?;
+                Ok(json!({
+                    "claimed": claimed.is_some(),
+                    "permit": claimed,
+                    "authGeneration": auth_gen,
+                }))
+            }
+            "companion:fleet:reportDispatch" => {
+                let attempt_id = string(p, "attemptId")?;
+                let status = string(p, "status")?;
+                let ws_sequence = p
+                    .get("wsSequence")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_i64().ok_or(Error::Invalid))
+                    .transpose()?;
+                let error_text = p
+                    .get("errorText")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_str().ok_or(Error::Invalid))
+                    .transpose()?;
+                let permit = db.report_fleet_dispatch(
+                    &scope.project_id,
+                    &canon,
+                    attempt_id,
+                    status,
+                    ws_sequence,
+                    error_text,
+                )?;
+                let thread = db.fleet_thread(&permit.scope_key)?;
+                Ok(json!({
+                    "permit": permit,
+                    "thread": thread,
+                }))
+            }
+            "companion:bus:list" => {
+                let limit = match p.get("limit") {
+                    None | Some(Value::Null) => 100,
+                    Some(v) => usize::try_from(v.as_u64().ok_or(Error::Invalid)?)
+                        .map_err(|_| Error::Invalid)?,
+                };
+                let snap = work_bus::list_work_items(db, &scope.project_id, limit)?;
+                Ok(serde_json::to_value(snap)?)
+            }
+            "companion:bus:enqueue" => {
+                let kind = string(p, "kind")?.to_owned();
+                let dedupe_key = string(p, "dedupeKey")?.to_owned();
+                let priority = match p.get("priority") {
+                    None | Some(Value::Null) => 50,
+                    Some(v) => v.as_i64().ok_or(Error::Invalid)?,
+                };
+                let hop_depth = match p.get("hopDepth") {
+                    None | Some(Value::Null) => 0,
+                    Some(v) => v.as_i64().ok_or(Error::Invalid)?,
+                };
+                let payload = match p.get("payload") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => return Err(Error::Invalid),
+                };
+                let item = work_bus::enqueue_work_item(
+                    db,
+                    scope,
+                    EnqueueWorkItemInput {
+                        kind,
+                        dedupe_key,
+                        priority,
+                        hop_depth,
+                        payload,
+                    },
+                )?;
+                Ok(json!({ "item": item }))
+            }
+            "companion:bus:claim" => {
+                let lease_ms = p
+                    .get("leaseMs")
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_i64().ok_or(Error::Invalid))
+                    .transpose()?;
+                let kinds_vec: Option<Vec<String>> = match p.get("kinds") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let arr = v.as_array().ok_or(Error::Invalid)?;
+                        let mut ks = Vec::with_capacity(arr.len());
+                        for elem in arr {
+                            ks.push(elem.as_str().ok_or(Error::Invalid)?.to_owned());
+                        }
+                        Some(ks)
+                    }
+                };
+                let allow_self = match p.get("allowSelf") {
+                    None | Some(Value::Null) => false,
+                    Some(v) => v.as_bool().ok_or(Error::Invalid)?,
+                };
+                let queue_dispatch = match p.get("queueDispatch") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v.as_bool().ok_or(Error::Invalid)?,
+                };
+                let claimed = work_bus::claim_next_work_item_with_options(
+                    db,
+                    scope,
+                    ClaimWorkItemOptions {
+                        lease_ms,
+                        kinds: kinds_vec.as_deref(),
+                        allow_self,
+                        queue_dispatch,
+                        external_paused: authoritative_paused,
+                        authoritative_paused: Some(authoritative_paused),
+                    },
+                )?;
+                Ok(json!({
+                    "claimed": claimed.is_some(),
+                    "item": claimed.as_ref().map(|(item, _)| item),
+                    "permit": claimed.as_ref().and_then(|(_, permit)| permit.as_ref()),
+                }))
+            }
+            "companion:bus:complete" => {
+                let work_item_id = match p.get("workItemId").or_else(|| p.get("id")) {
+                    Some(v) => v.as_str().ok_or(Error::Invalid)?.to_owned(),
+                    None => return Err(Error::Invalid),
+                };
+                let outcome = string(p, "outcome")?.to_owned();
+                let result = match p.get("result") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => return Err(Error::Invalid),
+                };
+                let item = work_bus::complete_work_item(
+                    db,
+                    scope,
+                    CompleteWorkItemInput {
+                        work_item_id,
+                        outcome,
+                        result,
+                    },
+                )?;
+                Ok(json!({ "item": item }))
             }
             _ => Err(Error::Invalid),
         }

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -320,6 +320,7 @@ pub struct Service {
     dismissed_tab: Mutex<HashMap<ScopeKey, i64>>,
     connect_mirror: Arc<connect_mirror::MirrorQueue>,
     fleet_paused: Arc<AtomicBool>,
+    fleet_auth_generation: Arc<AtomicI64>,
     fleet_global_lock: Mutex<()>,
 }
 impl Service {
@@ -363,7 +364,8 @@ impl Service {
         if config.backend == config::Backend::ClaudeCode {
             let _ = route(&config);
         }
-        let initial_fleet_paused = fleet::load_initial_global_paused(hub);
+        let (initial_fleet_paused, initial_auth_generation) =
+            fleet::load_initial_global_fleet_state(hub);
         Ok(Self {
             state_path: Default::default(),
             shutdown: Mutex::default(),
@@ -382,6 +384,7 @@ impl Service {
             dismissed_tab: Mutex::default(),
             connect_mirror: Default::default(),
             fleet_paused: Arc::new(AtomicBool::new(initial_fleet_paused)),
+            fleet_auth_generation: Arc::new(AtomicI64::new(initial_auth_generation)),
             fleet_global_lock: Mutex::default(),
         })
     }
@@ -676,7 +679,7 @@ impl Service {
             "companion:status" => {
                 let available_backends = crate::runner::detect_available_backends();
                 return Ok(
-                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true,"promptEnrich":true,"fleet":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
+                    json!({"protocolVersion":3,"schemaVersion":3,"botSkills":prompts_v3::bot_skills_catalog_json(),"features":{"privateWiki":true,"privateMemory":true,"grill":true,"executionPermit":true,"promptEnrich":true,"fleet":true,"whipEngine":true,"workBus":true},"pid":std::process::id(),"backend":settings.backend,"availableBackends":available_backends,"modelId":settings.model_id,"route":route(&settings)?,"memoryEnabled":p["memoryEnabled"]==true}),
                 );
             }
             "companion:config:get" => return Ok(json!({"config":*settings})),
@@ -771,7 +774,15 @@ impl Service {
         }
         if matches!(
             action,
-            "companion:fleet:watched" | "companion:fleet:resolveCard" | "companion:fleet:setMode"
+            "companion:fleet:watched"
+                | "companion:fleet:resolveCard"
+                | "companion:fleet:setMode"
+                | "companion:fleet:evaluate"
+                | "companion:fleet:claimDispatch"
+                | "companion:fleet:reportDispatch"
+                | "companion:bus:enqueue"
+                | "companion:bus:claim"
+                | "companion:bus:complete"
         ) && p["remote"] == true
         {
             return Ok(json!({
@@ -781,7 +792,9 @@ impl Service {
             }));
         }
         let expanded;
-        let p = if (action.starts_with("companion:wiki:") || action.starts_with("companion:fleet:"))
+        let p = if (action.starts_with("companion:wiki:")
+            || action.starts_with("companion:fleet:")
+            || action.starts_with("companion:bus:"))
             && p["scope"].is_object()
         {
             expanded = wiki::expand_scope(p)?;
@@ -815,6 +828,13 @@ impl Service {
                 | "companion:fleet:watched"
                 | "companion:fleet:resolveCard"
                 | "companion:fleet:setMode"
+                | "companion:fleet:evaluate"
+                | "companion:fleet:claimDispatch"
+                | "companion:fleet:reportDispatch"
+                | "companion:bus:list"
+                | "companion:bus:enqueue"
+                | "companion:bus:claim"
+                | "companion:bus:complete"
         ) {
             let cfg = settings.clone();
             drop(settings);
@@ -1665,6 +1685,7 @@ mod tests {
             dismissed_tab: Mutex::default(),
             connect_mirror: Default::default(),
             fleet_paused: Default::default(),
+            fleet_auth_generation: Arc::new(AtomicI64::new(1)),
             fleet_global_lock: Mutex::default(),
         };
         let mut state = ThreadState {

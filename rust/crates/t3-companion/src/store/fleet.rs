@@ -1,11 +1,26 @@
-use crate::{Error, Result, Store};
+use crate::{Error, Result, ScopeKey, Store};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::path::Path;
 use t3_core::sha256_hex;
-use t3_memory::time::now_epoch_ms;
+use t3_memory::time::{generate_mem_id, generate_revision_id, now_epoch_ms};
 
 pub const FLEET_GLOBAL_PAUSED_KEY: &str = "global_paused";
+pub const FLEET_AUTH_GENERATION_KEY: &str = "auth_generation";
+pub const FATIGUE_FAILURE_THRESHOLD: usize = 5;
+pub const CLAIMED_DISPATCH_TIMEOUT_MS: i64 = 90_000;
+
+pub(crate) fn generate_uuid_v4() -> String {
+    let rev = generate_revision_id();
+    rev.strip_prefix("rev_").unwrap_or(&rev).to_owned()
+}
+
+pub(crate) fn generate_prefixed_hex_id(prefix: &str) -> String {
+    let mem = generate_mem_id();
+    let hex = mem.strip_prefix("mem_").unwrap_or(&mem);
+    format!("{prefix}_{hex}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,7 +141,47 @@ pub struct FleetAuditEntry {
     pub detail_json: String,
 }
 
-fn require_non_empty(raw: &str) -> Result<&str> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetDispatchPermit {
+    pub attempt_id: String,
+    pub project_id: String,
+    pub scope_key: String,
+    pub thread_id: String,
+    pub command_id: String,
+    pub message_id: String,
+    pub auth_generation: i64,
+    pub draft_digest: String,
+    pub prompt_text: String,
+    pub work_item_id: Option<String>,
+    pub initiator_kind: String,
+    pub status: String,
+    pub ws_sequence: Option<i64>,
+    pub error_text: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewFleetDispatchInput {
+    pub project_id: String,
+    pub scope_key: String,
+    pub thread_id: String,
+    pub prompt_text: String,
+    pub work_item_id: Option<String>,
+    pub initiator_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedNeedsYouOutcome {
+    pub card: NeedsYouCard,
+    pub dispatch_permit: Option<FleetDispatchPermit>,
+    pub boundary: Option<Value>,
+}
+
+pub(crate) fn require_non_empty(raw: &str) -> Result<&str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         Err(Error::Invalid)
@@ -165,9 +220,16 @@ fn validate_card_kind(kind: &str) -> Result<&str> {
     }
 }
 
-fn validate_initiator_kind(kind: &str) -> Result<&str> {
+pub(crate) fn validate_initiator_kind(kind: &str) -> Result<&str> {
     match kind {
         "person" | "fleet_scheduler" | "work_bus" | "grill_periodic" | "boost_periodic" => Ok(kind),
+        _ => Err(Error::Invalid),
+    }
+}
+
+pub(crate) fn validate_report_dispatch_status(status: &str) -> Result<&str> {
+    match status {
+        "sent" | "outcome_unknown" | "failed" | "cancelled" => Ok(status),
         _ => Err(Error::Invalid),
     }
 }
@@ -242,7 +304,7 @@ fn decode_card_row(row: &Row<'_>) -> Result<NeedsYouCard> {
     })
 }
 
-fn read_thread_conn(db: &Connection, scope_key: &str) -> Result<Option<FleetThreadRow>> {
+pub(crate) fn read_thread_conn(db: &Connection, scope_key: &str) -> Result<Option<FleetThreadRow>> {
     Ok(db
         .query_row(
             &format!("SELECT {THREAD_COLS} FROM companion_fleet_threads WHERE scope_key = ?1"),
@@ -252,7 +314,7 @@ fn read_thread_conn(db: &Connection, scope_key: &str) -> Result<Option<FleetThre
         .optional()?)
 }
 
-fn write_thread_conn(db: &Connection, row: &FleetThreadRow) -> Result<()> {
+pub(crate) fn write_thread_conn(db: &Connection, row: &FleetThreadRow) -> Result<()> {
     db.execute(
         "INSERT INTO companion_fleet_threads (
             scope_key, project_id, thread_id, watched, autopilot_mode, model_tier,
@@ -295,7 +357,7 @@ fn write_thread_conn(db: &Connection, row: &FleetThreadRow) -> Result<()> {
     Ok(())
 }
 
-fn read_global_paused_opt_conn(db: &Connection) -> Result<Option<bool>> {
+pub(crate) fn read_global_paused_opt_conn(db: &Connection) -> Result<Option<bool>> {
     let raw: Option<String> = db
         .query_row(
             "SELECT value FROM companion_fleet_meta WHERE key = ?1",
@@ -306,7 +368,59 @@ fn read_global_paused_opt_conn(db: &Connection) -> Result<Option<bool>> {
     Ok(raw.map(|v| matches!(v.as_str(), "true" | "1")))
 }
 
+pub(crate) fn read_auth_generation_conn(db: &Connection) -> Result<i64> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM companion_fleet_meta WHERE key = ?1",
+            [FLEET_AUTH_GENERATION_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&g| g >= 1)
+        .unwrap_or(1))
+}
+
+pub(crate) fn write_auth_generation_conn(
+    db: &Connection,
+    generation: i64,
+    now_ms: i64,
+) -> Result<()> {
+    let clamped = generation.max(1);
+    db.execute(
+        "INSERT INTO companion_fleet_meta (key, value, updated_at_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at_ms = excluded.updated_at_ms",
+        params![FLEET_AUTH_GENERATION_KEY, clamped.to_string(), now_ms],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn bump_auth_generation_conn(db: &Connection, now_ms: i64) -> Result<i64> {
+    let next = read_auth_generation_conn(db)?.saturating_add(1);
+    write_auth_generation_conn(db, next, now_ms)?;
+    Ok(next)
+}
+
+pub(crate) fn sync_min_auth_generation_conn(
+    db: &Connection,
+    min_gen: i64,
+    now_ms: i64,
+) -> Result<i64> {
+    let cur = read_auth_generation_conn(db)?;
+    if min_gen > cur {
+        write_auth_generation_conn(db, min_gen, now_ms)?;
+        Ok(min_gen)
+    } else {
+        Ok(cur)
+    }
+}
+
 fn write_global_paused_conn(db: &Connection, paused: bool, now_ms: i64) -> Result<()> {
+    let was_paused = read_global_paused_opt_conn(db)?.unwrap_or(false);
     let value = if paused { "true" } else { "false" };
     db.execute(
         "INSERT INTO companion_fleet_meta (key, value, updated_at_ms)
@@ -316,10 +430,420 @@ fn write_global_paused_conn(db: &Connection, paused: bool, now_ms: i64) -> Resul
             updated_at_ms = excluded.updated_at_ms",
         params![FLEET_GLOBAL_PAUSED_KEY, value, now_ms],
     )?;
+    if paused && !was_paused {
+        let _ = bump_auth_generation_conn(db, now_ms)?;
+    }
     Ok(())
 }
 
-fn insert_audit_conn(db: &Connection, entry: &FleetAuditEntry) -> Result<i64> {
+const DISPATCH_COLS: &str = "attempt_id, project_id, scope_key, thread_id, command_id, message_id, \
+    auth_generation, draft_digest, prompt_text, work_item_id, initiator_kind, status, \
+    ws_sequence, error_text, created_at_ms, updated_at_ms";
+
+pub(crate) fn decode_dispatch_row(row: &Row<'_>) -> rusqlite::Result<FleetDispatchPermit> {
+    Ok(FleetDispatchPermit {
+        attempt_id: row.get(0)?,
+        project_id: row.get(1)?,
+        scope_key: row.get(2)?,
+        thread_id: row.get(3)?,
+        command_id: row.get(4)?,
+        message_id: row.get(5)?,
+        auth_generation: row.get(6)?,
+        draft_digest: row.get(7)?,
+        prompt_text: row.get(8)?,
+        work_item_id: row.get(9)?,
+        initiator_kind: row.get(10)?,
+        status: row.get(11)?,
+        ws_sequence: row.get(12)?,
+        error_text: row.get(13)?,
+        created_at_ms: row.get(14)?,
+        updated_at_ms: row.get(15)?,
+    })
+}
+
+pub(crate) fn insert_dispatch_conn(
+    db: &Connection,
+    input: &NewFleetDispatchInput,
+    now_ms: i64,
+) -> Result<FleetDispatchPermit> {
+    let project_id = require_non_empty(&input.project_id)?;
+    let scope_key = require_non_empty(&input.scope_key)?;
+    let thread_id = require_non_empty(&input.thread_id)?;
+    let prompt_text = require_non_empty(&input.prompt_text)?;
+    if crate::whip_engine::detect_whip_redline(prompt_text).is_some() {
+        return Err(Error::Invalid);
+    }
+    let initiator_kind = validate_initiator_kind(&input.initiator_kind)?;
+    let auth_generation = read_auth_generation_conn(db)?;
+    let attempt_id = generate_prefixed_hex_id("fd");
+    let command_id = generate_uuid_v4();
+    let message_id = generate_uuid_v4();
+    let draft_digest = sha256_hex(prompt_text.as_bytes());
+    let work_item_id = input
+        .work_item_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    db.execute(
+        "INSERT INTO companion_fleet_dispatches (
+            attempt_id, project_id, scope_key, thread_id, command_id, message_id,
+            auth_generation, draft_digest, prompt_text, work_item_id, initiator_kind,
+            status, ws_sequence, error_text, created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', NULL, NULL, ?12, ?13)",
+        params![
+            attempt_id,
+            project_id,
+            scope_key,
+            thread_id,
+            command_id,
+            message_id,
+            auth_generation,
+            draft_digest,
+            prompt_text,
+            work_item_id,
+            initiator_kind,
+            now_ms,
+            now_ms,
+        ],
+    )?;
+
+    Ok(FleetDispatchPermit {
+        attempt_id,
+        project_id: project_id.to_owned(),
+        scope_key: scope_key.to_owned(),
+        thread_id: thread_id.to_owned(),
+        command_id,
+        message_id,
+        auth_generation,
+        draft_digest,
+        prompt_text: prompt_text.to_owned(),
+        work_item_id,
+        initiator_kind: initiator_kind.to_owned(),
+        status: "pending".to_owned(),
+        ws_sequence: None,
+        error_text: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    })
+}
+
+pub(crate) fn active_outcome_unknown_conn(
+    db: &Connection,
+    project_id: &str,
+    scope_key: &str,
+) -> Result<Option<FleetDispatchPermit>> {
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT {DISPATCH_COLS}
+                 FROM companion_fleet_dispatches
+                 WHERE project_id = ?1 AND scope_key = ?2 AND status = 'outcome_unknown'
+                 ORDER BY updated_at_ms DESC, rowid DESC
+                 LIMIT 1"
+            ),
+            params![project_id, scope_key],
+            decode_dispatch_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn active_inflight_or_unknown_conn(
+    db: &Connection,
+    project_id: &str,
+    scope_key: &str,
+) -> Result<Option<FleetDispatchPermit>> {
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT {DISPATCH_COLS}
+                 FROM companion_fleet_dispatches
+                 WHERE project_id = ?1
+                   AND scope_key = ?2
+                   AND status IN ('claimed', 'outcome_unknown')
+                 ORDER BY CASE WHEN status = 'outcome_unknown' THEN 0 ELSE 1 END ASC,
+                          updated_at_ms DESC,
+                          rowid DESC
+                 LIMIT 1"
+            ),
+            params![project_id, scope_key],
+            decode_dispatch_row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn recover_stale_claimed_dispatches_conn(
+    tx: &Connection,
+    project_id: &str,
+    now_ms: i64,
+) -> Result<Vec<FleetDispatchPermit>> {
+    let cutoff_ms = now_ms.saturating_sub(CLAIMED_DISPATCH_TIMEOUT_MS);
+    let stale_rows: Vec<FleetDispatchPermit> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {DISPATCH_COLS}
+             FROM companion_fleet_dispatches
+             WHERE project_id = ?1
+               AND status = 'claimed'
+               AND updated_at_ms <= ?2
+             ORDER BY updated_at_ms ASC, rowid ASC"
+        ))?;
+        stmt.query_map(params![project_id, cutoff_ms], decode_dispatch_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let mut escalated = Vec::with_capacity(stale_rows.len());
+    for mut permit in stale_rows {
+        let changed = tx.execute(
+            "UPDATE companion_fleet_dispatches
+             SET status = 'outcome_unknown',
+                 error_text = 'claimed_dispatch_ack_timeout',
+                 updated_at_ms = ?1
+             WHERE attempt_id = ?2 AND status = 'claimed'",
+            params![now_ms, permit.attempt_id],
+        )?;
+        if changed != 1 {
+            continue;
+        }
+        permit.status = "outcome_unknown".to_owned();
+        permit.error_text = Some("claimed_dispatch_ack_timeout".to_owned());
+        permit.updated_at_ms = now_ms;
+
+        let mut thread_row = read_thread_conn(tx, &permit.scope_key)?.unwrap_or_else(|| {
+            FleetThreadRow::new(project_id, &permit.scope_key, &permit.thread_id)
+        });
+        thread_row.project_id = project_id.to_owned();
+        thread_row.thread_id.clone_from(&permit.thread_id);
+        thread_row.fleet_state = "paused_circuit".to_owned();
+        thread_row.hold_reason = Some("outcome_unknown".to_owned());
+        thread_row.updated_at_ms = now_ms;
+        write_thread_conn(tx, &thread_row)?;
+
+        let _ = upsert_needs_you_card_conn(
+            tx,
+            &NeedsYouCardInput {
+                card_id: String::new(),
+                project_id: project_id.to_owned(),
+                scope_key: permit.scope_key.clone(),
+                thread_id: permit.thread_id.clone(),
+                priority: 0,
+                card_kind: "circuit_break".to_owned(),
+                dedupe_key: format!("outcome_unknown:{}:{}", permit.scope_key, permit.attempt_id),
+                line1_state: "OUTCOME_UNKNOWN · 投递回执超时，已锁定新指令派发".to_owned(),
+                line2_blocker: format!(
+                    "已认领指令 {} (消息 {}) 超过 90s 未回报投递结果，已自动升级为 outcome_unknown 并锁定新 command_id。",
+                    permit.command_id, permit.message_id
+                ),
+                line3_options: json!([
+                    {"id": "confirm_delivered", "label": "已送达（解除锁定）"},
+                    {"id": "confirm_not_delivered", "label": "未送达（作废并允许重试）"},
+                    {"id": "pause_thread", "label": "保持熔断暂停"}
+                ]),
+                evidence: json!({
+                    "attemptId": permit.attempt_id,
+                    "commandId": permit.command_id,
+                    "messageId": permit.message_id,
+                    "wsSequence": permit.ws_sequence,
+                    "errorText": permit.error_text,
+                }),
+            },
+            now_ms,
+            true,
+        )?;
+
+        insert_audit_conn(
+            tx,
+            &FleetAuditEntry {
+                id: 0,
+                ts_ms: now_ms,
+                project_id: project_id.to_owned(),
+                scope_key: permit.scope_key.clone(),
+                initiator_kind: permit.initiator_kind.clone(),
+                actor_kind: "companion_ember".to_owned(),
+                watched: thread_row.watched,
+                action_kind: "recover_dispatch:claimed_timeout".to_owned(),
+                decision: "circuit_tripped".to_owned(),
+                detail_json: json!({
+                    "attemptId": permit.attempt_id,
+                    "commandId": permit.command_id,
+                    "messageId": permit.message_id,
+                    "errorText": permit.error_text,
+                })
+                .to_string(),
+            },
+        )?;
+        escalated.push(permit);
+    }
+
+    Ok(escalated)
+}
+
+pub(crate) fn consecutive_failed_dispatches_conn(
+    db: &Connection,
+    project_id: &str,
+    scope_key: &str,
+) -> Result<usize> {
+    let mut stmt = db.prepare(
+        "SELECT status
+         FROM companion_fleet_dispatches
+         WHERE project_id = ?1
+           AND scope_key = ?2
+         ORDER BY updated_at_ms DESC, rowid DESC
+         LIMIT 32",
+    )?;
+    let mut rows = stmt.query(params![project_id, scope_key])?;
+    let mut streak = 0usize;
+    while let Some(row) = rows.next()? {
+        let status: String = row.get(0)?;
+        if status == "failed" {
+            streak += 1;
+        } else {
+            break;
+        }
+    }
+    Ok(streak)
+}
+
+pub(crate) fn upsert_needs_you_card_conn(
+    tx: &Connection,
+    card: &NeedsYouCardInput,
+    now: i64,
+    preserve_terminal_hold: bool,
+) -> Result<NeedsYouCard> {
+    let project_id = require_non_empty(&card.project_id)?;
+    let scope_key = require_non_empty(&card.scope_key)?;
+    let thread_id = require_non_empty(&card.thread_id)?;
+    let dedupe_key = require_non_empty(&card.dedupe_key)?;
+    let line1_state = require_non_empty(&card.line1_state)?;
+    let line2_blocker = require_non_empty(&card.line2_blocker)?;
+    if !(0..=2).contains(&card.priority) {
+        return Err(Error::Invalid);
+    }
+    let card_kind = validate_card_kind(&card.card_kind)?;
+    let card_id = if card.card_id.trim().is_empty() {
+        format!("ny_{}", &sha256_hex(dedupe_key.as_bytes())[..24])
+    } else {
+        card.card_id.trim().to_owned()
+    };
+    let options_json = serde_json::to_string(&card.line3_options)?;
+    let evidence_json = serde_json::to_string(&card.evidence)?;
+
+    let existing = tx
+        .query_row(
+            &format!("SELECT {CARD_COLS} FROM companion_needs_you WHERE dedupe_key = ?1"),
+            [dedupe_key],
+            |r| Ok(decode_card_row(r)),
+        )
+        .optional()?
+        .transpose()?;
+
+    let stored = if let Some(mut prev) = existing {
+        if prev.project_id != project_id {
+            return Err(Error::Invalid);
+        }
+        tx.execute(
+            "UPDATE companion_needs_you
+             SET scope_key = ?1,
+                 thread_id = ?2,
+                 priority = ?3,
+                 card_kind = ?4,
+                 status = 'open',
+                 line1_state = ?5,
+                 line2_blocker = ?6,
+                 line3_options_json = ?7,
+                 evidence_json = ?8,
+                 resolution_json = NULL,
+                 updated_at_ms = ?9
+             WHERE card_id = ?10",
+            params![
+                scope_key,
+                thread_id,
+                card.priority,
+                card_kind,
+                line1_state,
+                line2_blocker,
+                options_json,
+                evidence_json,
+                now,
+                prev.card_id,
+            ],
+        )?;
+        prev.scope_key = scope_key.to_owned();
+        prev.thread_id = thread_id.to_owned();
+        prev.priority = card.priority;
+        prev.card_kind = card_kind.to_owned();
+        prev.status = "open".to_owned();
+        prev.line1_state = line1_state.to_owned();
+        prev.line2_blocker = line2_blocker.to_owned();
+        prev.line3_options = card.line3_options.clone();
+        prev.evidence = card.evidence.clone();
+        prev.resolution = None;
+        prev.updated_at_ms = now;
+        prev
+    } else {
+        tx.execute(
+            "INSERT INTO companion_needs_you (
+                card_id, project_id, scope_key, thread_id, priority, card_kind,
+                dedupe_key, status, line1_state, line2_blocker, line3_options_json,
+                evidence_json, resolution_json, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, NULL, ?12, ?13)",
+            params![
+                card_id,
+                project_id,
+                scope_key,
+                thread_id,
+                card.priority,
+                card_kind,
+                dedupe_key,
+                line1_state,
+                line2_blocker,
+                options_json,
+                evidence_json,
+                now,
+                now,
+            ],
+        )?;
+        NeedsYouCard {
+            card_id,
+            project_id: project_id.to_owned(),
+            scope_key: scope_key.to_owned(),
+            thread_id: thread_id.to_owned(),
+            priority: card.priority,
+            card_kind: card_kind.to_owned(),
+            dedupe_key: dedupe_key.to_owned(),
+            status: "open".to_owned(),
+            line1_state: line1_state.to_owned(),
+            line2_blocker: line2_blocker.to_owned(),
+            line3_options: card.line3_options.clone(),
+            evidence: card.evidence.clone(),
+            resolution: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }
+    };
+
+    if stored.status == "open" {
+        let mut thread_row = read_thread_conn(tx, &stored.scope_key)?.unwrap_or_else(|| {
+            FleetThreadRow::new(project_id, &stored.scope_key, &stored.thread_id)
+        });
+        thread_row.project_id = project_id.to_owned();
+        thread_row.thread_id.clone_from(&stored.thread_id);
+        let keep_hold = preserve_terminal_hold
+            && matches!(
+                thread_row.fleet_state.as_str(),
+                "paused_circuit" | "held_quota"
+            );
+        if !keep_hold {
+            thread_row.fleet_state = "needs_you".to_owned();
+        }
+        thread_row.updated_at_ms = now;
+        write_thread_conn(tx, &thread_row)?;
+    }
+
+    Ok(stored)
+}
+
+pub(crate) fn insert_audit_conn(db: &Connection, entry: &FleetAuditEntry) -> Result<i64> {
     let project_id = require_non_empty(&entry.project_id)?;
     let scope_key = require_non_empty(&entry.scope_key)?;
     let initiator_kind = validate_initiator_kind(&entry.initiator_kind)?;
@@ -373,6 +897,51 @@ impl Store {
         write_global_paused_conn(&tx, paused, now_epoch_ms())?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn sync_fleet_global_paused(&mut self, paused: bool) -> Result<()> {
+        if self.fleet_global_paused_opt()? == Some(paused) {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = if paused { "true" } else { "false" };
+        tx.execute(
+            "INSERT INTO companion_fleet_meta (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at_ms = excluded.updated_at_ms",
+            params![FLEET_GLOBAL_PAUSED_KEY, value, now_epoch_ms()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn fleet_auth_generation(&self) -> Result<i64> {
+        read_auth_generation_conn(&self.db)
+    }
+
+    pub fn bump_fleet_auth_generation(&mut self) -> Result<i64> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next = bump_auth_generation_conn(&tx, now_epoch_ms())?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn sync_min_fleet_auth_generation(&mut self, min_gen: i64) -> Result<i64> {
+        if min_gen <= 1 && self.fleet_auth_generation()? >= 1 {
+            return self.fleet_auth_generation();
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let synced = sync_min_auth_generation_conn(&tx, min_gen, now_epoch_ms())?;
+        tx.commit()?;
+        Ok(synced)
     }
 
     pub fn fleet_thread(&self, scope_key: &str) -> Result<Option<FleetThreadRow>> {
@@ -502,7 +1071,45 @@ impl Store {
         row.thread_id = thread_id.to_owned();
         if let Some(next_mode) = validated_mode {
             row.autopilot_mode = next_mode.to_owned();
-            if next_mode != "off" && row.fleet_state == "quiet" {
+            if row.fleet_state == "paused_circuit"
+                && active_outcome_unknown_conn(&tx, project_id, scope_key)?.is_none()
+            {
+                let remaining_open_circuit: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM companion_needs_you
+                     WHERE project_id = ?1 AND scope_key = ?2 AND status = 'open' AND card_kind = 'circuit_break'",
+                    params![project_id, scope_key],
+                    |r| r.get(0),
+                )?;
+                if remaining_open_circuit == 0 {
+                    if next_mode != "off" {
+                        tx.execute(
+                            "UPDATE companion_fleet_dispatches
+                             SET status = 'cancelled',
+                                 error_text = COALESCE(error_text, '') || ' [reset_on_resume]',
+                                 updated_at_ms = ?1
+                             WHERE project_id = ?2 AND scope_key = ?3 AND status = 'failed'",
+                            params![now, project_id, scope_key],
+                        )?;
+                    }
+                    row.hold_reason = None;
+                    row.idle_stall_count = 0;
+                    let has_open: bool = tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM companion_needs_you
+                            WHERE project_id = ?1 AND scope_key = ?2 AND status = 'open'
+                        )",
+                        params![project_id, scope_key],
+                        |r| r.get(0),
+                    )?;
+                    row.fleet_state = if has_open {
+                        "needs_you".to_owned()
+                    } else if next_mode != "off" {
+                        "cruising".to_owned()
+                    } else {
+                        "quiet".to_owned()
+                    };
+                }
+            } else if next_mode != "off" && row.fleet_state == "quiet" {
                 row.fleet_state = "cruising".to_owned();
             } else if next_mode == "off" && row.fleet_state == "cruising" {
                 row.fleet_state = "quiet".to_owned();
@@ -537,125 +1144,11 @@ impl Store {
     }
 
     pub fn upsert_needs_you_card(&mut self, card: &NeedsYouCardInput) -> Result<NeedsYouCard> {
-        let project_id = require_non_empty(&card.project_id)?;
-        let scope_key = require_non_empty(&card.scope_key)?;
-        let thread_id = require_non_empty(&card.thread_id)?;
-        let dedupe_key = require_non_empty(&card.dedupe_key)?;
-        let line1_state = require_non_empty(&card.line1_state)?;
-        let line2_blocker = require_non_empty(&card.line2_blocker)?;
-        if !(0..=2).contains(&card.priority) {
-            return Err(Error::Invalid);
-        }
-        let card_kind = validate_card_kind(&card.card_kind)?;
-        let card_id = if card.card_id.trim().is_empty() {
-            format!("ny_{}", &sha256_hex(dedupe_key.as_bytes())[..24])
-        } else {
-            card.card_id.trim().to_owned()
-        };
-        let options_json = serde_json::to_string(&card.line3_options)?;
-        let evidence_json = serde_json::to_string(&card.evidence)?;
         let now = now_epoch_ms();
-
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing = tx
-            .query_row(
-                &format!("SELECT {CARD_COLS} FROM companion_needs_you WHERE dedupe_key = ?1"),
-                [dedupe_key],
-                |r| Ok(decode_card_row(r)),
-            )
-            .optional()?
-            .transpose()?;
-
-        let stored = if let Some(mut prev) = existing {
-            if prev.project_id != project_id {
-                return Err(Error::Invalid);
-            }
-            if prev.status == "open" {
-                tx.execute(
-                    "UPDATE companion_needs_you
-                     SET priority = ?1,
-                         card_kind = ?2,
-                         line1_state = ?3,
-                         line2_blocker = ?4,
-                         line3_options_json = ?5,
-                         evidence_json = ?6,
-                         updated_at_ms = ?7
-                     WHERE card_id = ?8",
-                    params![
-                        card.priority,
-                        card_kind,
-                        line1_state,
-                        line2_blocker,
-                        options_json,
-                        evidence_json,
-                        now,
-                        prev.card_id,
-                    ],
-                )?;
-                prev.priority = card.priority;
-                prev.card_kind = card_kind.to_owned();
-                prev.line1_state = line1_state.to_owned();
-                prev.line2_blocker = line2_blocker.to_owned();
-                prev.line3_options = card.line3_options.clone();
-                prev.evidence = card.evidence.clone();
-                prev.updated_at_ms = now;
-            }
-            prev
-        } else {
-            tx.execute(
-                "INSERT INTO companion_needs_you (
-                    card_id, project_id, scope_key, thread_id, priority, card_kind,
-                    dedupe_key, status, line1_state, line2_blocker, line3_options_json,
-                    evidence_json, resolution_json, created_at_ms, updated_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', ?8, ?9, ?10, ?11, NULL, ?12, ?13)",
-                params![
-                    card_id,
-                    project_id,
-                    scope_key,
-                    thread_id,
-                    card.priority,
-                    card_kind,
-                    dedupe_key,
-                    line1_state,
-                    line2_blocker,
-                    options_json,
-                    evidence_json,
-                    now,
-                    now,
-                ],
-            )?;
-            NeedsYouCard {
-                card_id,
-                project_id: project_id.to_owned(),
-                scope_key: scope_key.to_owned(),
-                thread_id: thread_id.to_owned(),
-                priority: card.priority,
-                card_kind: card_kind.to_owned(),
-                dedupe_key: dedupe_key.to_owned(),
-                status: "open".to_owned(),
-                line1_state: line1_state.to_owned(),
-                line2_blocker: line2_blocker.to_owned(),
-                line3_options: card.line3_options.clone(),
-                evidence: card.evidence.clone(),
-                resolution: None,
-                created_at_ms: now,
-                updated_at_ms: now,
-            }
-        };
-
-        if stored.status == "open" {
-            let mut thread_row = read_thread_conn(&tx, &stored.scope_key)?.unwrap_or_else(|| {
-                FleetThreadRow::new(project_id, &stored.scope_key, &stored.thread_id)
-            });
-            thread_row.project_id = project_id.to_owned();
-            thread_row.thread_id.clone_from(&stored.thread_id);
-            thread_row.fleet_state = "needs_you".to_owned();
-            thread_row.updated_at_ms = now;
-            write_thread_conn(&tx, &thread_row)?;
-        }
-
+        let stored = upsert_needs_you_card_conn(&tx, card, now, false)?;
         tx.commit()?;
         Ok(stored)
     }
@@ -667,6 +1160,19 @@ impl Store {
         option_id: &str,
         action: &str,
     ) -> Result<NeedsYouCard> {
+        Ok(self
+            .resolve_needs_you_card_with_effects(project_id, card_id, option_id, action, None)?
+            .card)
+    }
+
+    pub fn resolve_needs_you_card_with_effects(
+        &mut self,
+        project_id: &str,
+        card_id: &str,
+        option_id: &str,
+        action: &str,
+        hub: Option<&Path>,
+    ) -> Result<ResolvedNeedsYouOutcome> {
         let project_id = require_non_empty(project_id)?;
         let card_id = require_non_empty(card_id)?;
         let (next_status, audit_decision) = match action {
@@ -698,6 +1204,26 @@ impl Store {
             return Err(Error::NotFound);
         }
 
+        let mut post_commit_grill_scope: Option<ScopeKey> = None;
+        let mut boundary = None;
+        if card.card_kind == "grill_mini" && action == "resolve" {
+            let card_scope = recover_card_scope(&card)?;
+            let (rule_text, trigger_opt, level_opt) =
+                extract_grill_boundary_choice(&card, option_id);
+            let saved_boundary = crate::wiki::boundary_custom_add_in_tx(
+                &tx,
+                &self.config,
+                &mut self.sessions,
+                &card_scope,
+                &rule_text,
+                trigger_opt.as_deref(),
+                level_opt.as_deref(),
+                now,
+            )?;
+            boundary = Some(saved_boundary);
+            post_commit_grill_scope = Some(card_scope);
+        }
+
         let resolution = json!({
             "action": action,
             "optionId": option_id,
@@ -714,9 +1240,46 @@ impl Store {
         card.resolution = Some(resolution);
         card.updated_at_ms = now;
 
+        if card.card_kind == "circuit_break" && action == "resolve" {
+            if option_id == "resume" {
+                tx.execute(
+                    "UPDATE companion_fleet_dispatches
+                     SET status = 'cancelled',
+                         error_text = COALESCE(error_text, '') || ' [reset_on_resume]',
+                         updated_at_ms = ?1
+                     WHERE project_id = ?2 AND scope_key = ?3 AND status = 'failed'",
+                    params![now, project_id, card.scope_key],
+                )?;
+            }
+            if let Some(aid) = card.evidence.get("attemptId").and_then(Value::as_str) {
+                let next_dispatch_status = match option_id {
+                    "confirm_delivered" => Some("sent"),
+                    "confirm_not_delivered" | "retry" => Some("cancelled"),
+                    _ => None,
+                };
+                if let Some(ds) = next_dispatch_status {
+                    tx.execute(
+                        "UPDATE companion_fleet_dispatches
+                         SET status = ?1, updated_at_ms = ?2
+                         WHERE attempt_id = ?3 AND project_id = ?4 AND status = 'outcome_unknown'",
+                        params![ds, now, aid, project_id],
+                    )?;
+                }
+            }
+        }
+
         let remaining_open: i64 = tx.query_row(
             "SELECT COUNT(*) FROM companion_needs_you
              WHERE project_id = ?1 AND scope_key = ?2 AND status = 'open'",
+            params![project_id, card.scope_key],
+            |r| r.get(0),
+        )?;
+        let remaining_open_circuit: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM companion_needs_you
+             WHERE project_id = ?1
+               AND scope_key = ?2
+               AND status = 'open'
+               AND card_kind = 'circuit_break'",
             params![project_id, card.scope_key],
             |r| r.get(0),
         )?;
@@ -725,16 +1288,50 @@ impl Store {
             .unwrap_or_else(|| FleetThreadRow::new(project_id, &card.scope_key, &card.thread_id));
         thread_row.project_id = project_id.to_owned();
         thread_row.thread_id.clone_from(&card.thread_id);
-        if remaining_open == 0 {
-            if thread_row.fleet_state == "needs_you" {
-                thread_row.fleet_state = if thread_row.autopilot_mode != "off" {
-                    "cruising".to_owned()
-                } else {
-                    "quiet".to_owned()
-                };
+        if card.card_kind == "grill_mini" && action == "resolve" {
+            thread_row.grill_commit_delta = 0;
+        }
+        if card.card_kind == "boost_proposal" && action == "resolve" && option_id == "approve" {
+            thread_row.boost_rework_count = 0;
+        }
+
+        if action == "resolve" && option_id == "pause_thread" {
+            thread_row.fleet_state = "paused_circuit".to_owned();
+            if thread_row.hold_reason.is_none() {
+                thread_row.hold_reason = Some("paused_circuit".to_owned());
             }
         } else {
-            thread_row.fleet_state = "needs_you".to_owned();
+            let resume_circuit = card.card_kind == "circuit_break"
+                && action == "resolve"
+                && !matches!(option_id, "abort" | "pause_thread");
+            if resume_circuit {
+                thread_row.idle_stall_count = 0;
+                let has_other_unknown =
+                    active_outcome_unknown_conn(&tx, project_id, &card.scope_key)?.is_some();
+                if !has_other_unknown && remaining_open_circuit == 0 {
+                    thread_row.hold_reason = None;
+                    thread_row.fleet_state = if remaining_open > 0 {
+                        "needs_you".to_owned()
+                    } else if thread_row.autopilot_mode != "off" {
+                        "cruising".to_owned()
+                    } else {
+                        "quiet".to_owned()
+                    };
+                }
+            } else if remaining_open == 0 {
+                if thread_row.fleet_state == "needs_you" {
+                    thread_row.fleet_state = if thread_row.autopilot_mode != "off" {
+                        "cruising".to_owned()
+                    } else {
+                        "quiet".to_owned()
+                    };
+                }
+            } else if !matches!(
+                thread_row.fleet_state.as_str(),
+                "paused_circuit" | "held_quota"
+            ) {
+                thread_row.fleet_state = "needs_you".to_owned();
+            }
         }
         thread_row.updated_at_ms = now;
         write_thread_conn(&tx, &thread_row)?;
@@ -763,8 +1360,224 @@ impl Store {
             },
         )?;
 
+        let mut dispatch_permit = None;
+        if card.card_kind == "boost_proposal" && action == "resolve" && option_id == "approve" {
+            let prompt_text = format!(
+                "[Companion Boost Approved] 性能优化提案已由人工批准（{}）。请在隔离 worktree 中先建立可复现基准测试（benchmark），实施优化并复测；仅当实测性能提升 >= 15% 且全部测试全绿时保留变更。",
+                card.line2_blocker
+            );
+            if let Some(rule) = crate::whip_engine::detect_whip_redline(&prompt_text) {
+                if !matches!(
+                    thread_row.fleet_state.as_str(),
+                    "paused_circuit" | "held_quota"
+                ) {
+                    thread_row.fleet_state = "needs_you".to_owned();
+                    thread_row.updated_at_ms = now;
+                    write_thread_conn(&tx, &thread_row)?;
+                }
+                let _ = upsert_needs_you_card_conn(
+                    &tx,
+                    &NeedsYouCardInput {
+                        card_id: String::new(),
+                        project_id: project_id.to_owned(),
+                        scope_key: card.scope_key.clone(),
+                        thread_id: card.thread_id.clone(),
+                        priority: 0,
+                        card_kind: "defer_redline".to_owned(),
+                        dedupe_key: format!("card_dispatch_redline:{}:{}", card.card_id, rule),
+                        line1_state: format!(
+                            "SKIPPED_FOR_PERSON · 性能提案派发命中高危红线 ({rule})"
+                        ),
+                        line2_blocker: format!(
+                            "提案自动派发文案命中不可豁免红线 `{rule}`，已禁止无头自动投递并转交人工确认。"
+                        ),
+                        line3_options: json!([
+                            {"id": "ack_skip", "label": "保持跳过（由人工处理）"},
+                            {"id": "dismiss", "label": "忽略该项"}
+                        ]),
+                        evidence: json!({
+                            "status": "SKIPPED_FOR_PERSON",
+                            "rule": rule,
+                            "sourceCardId": card.card_id,
+                            "cardKind": card.card_kind,
+                            "blockedPrompt": prompt_text,
+                        }),
+                    },
+                    now,
+                    false,
+                )?;
+                insert_audit_conn(
+                    &tx,
+                    &FleetAuditEntry {
+                        id: 0,
+                        ts_ms: now,
+                        project_id: project_id.to_owned(),
+                        scope_key: card.scope_key.clone(),
+                        initiator_kind: "boost_periodic".to_owned(),
+                        actor_kind: "human_card_action".to_owned(),
+                        watched: thread_row.watched,
+                        action_kind: "boost_dispatch:redline_blocked".to_owned(),
+                        decision: "blocked_redline".to_owned(),
+                        detail_json: json!({
+                            "cardId": card.card_id,
+                            "rule": rule,
+                            "status": "SKIPPED_FOR_PERSON",
+                        })
+                        .to_string(),
+                    },
+                )?;
+            } else {
+                let permit = insert_dispatch_conn(
+                    &tx,
+                    &NewFleetDispatchInput {
+                        project_id: project_id.to_owned(),
+                        scope_key: card.scope_key.clone(),
+                        thread_id: card.thread_id.clone(),
+                        prompt_text,
+                        work_item_id: None,
+                        initiator_kind: "boost_periodic".to_owned(),
+                    },
+                    now,
+                )?;
+                insert_audit_conn(
+                    &tx,
+                    &FleetAuditEntry {
+                        id: 0,
+                        ts_ms: now,
+                        project_id: project_id.to_owned(),
+                        scope_key: card.scope_key.clone(),
+                        initiator_kind: "boost_periodic".to_owned(),
+                        actor_kind: "human_card_action".to_owned(),
+                        watched: thread_row.watched,
+                        action_kind: "boost_dispatch_queued".to_owned(),
+                        decision: "allowed".to_owned(),
+                        detail_json: json!({
+                            "cardId": card.card_id,
+                            "attemptId": permit.attempt_id,
+                            "commandId": permit.command_id,
+                        })
+                        .to_string(),
+                    },
+                )?;
+                dispatch_permit = Some(permit);
+            }
+        }
+
+        if let Some(ref saved_boundary) = boundary {
+            let clean_rule_text = saved_boundary["plainText"].as_str().ok_or(Error::Invalid)?;
+            let prompt_text = format!(
+                "[Companion Boundary Regression Test] 新确认的项目边界规则已写入边界台账：{clean_rule_text}。请为该边界规则补充对应的回归测试并运行验证门禁确保全绿。"
+            );
+            if let Some(rule) = crate::whip_engine::detect_whip_redline(&prompt_text) {
+                if !matches!(
+                    thread_row.fleet_state.as_str(),
+                    "paused_circuit" | "held_quota"
+                ) {
+                    thread_row.fleet_state = "needs_you".to_owned();
+                    thread_row.updated_at_ms = now;
+                    write_thread_conn(&tx, &thread_row)?;
+                }
+                let _ = upsert_needs_you_card_conn(
+                    &tx,
+                    &NeedsYouCardInput {
+                        card_id: String::new(),
+                        project_id: card.project_id.clone(),
+                        scope_key: card.scope_key.clone(),
+                        thread_id: card.thread_id.clone(),
+                        priority: 0,
+                        card_kind: "defer_redline".to_owned(),
+                        dedupe_key: format!("card_dispatch_redline:{}:{}", card.card_id, rule),
+                        line1_state: format!(
+                            "SKIPPED_FOR_PERSON · 边界规则回归派发命中高危红线 ({rule})"
+                        ),
+                        line2_blocker: format!(
+                            "边界规则已入库，但回归派发文案命中不可豁免红线 `{rule}`，已禁止无头自动投递。"
+                        ),
+                        line3_options: json!([
+                            {"id": "ack_skip", "label": "保持跳过（由人工处理）"},
+                            {"id": "dismiss", "label": "忽略该项"}
+                        ]),
+                        evidence: json!({
+                            "status": "SKIPPED_FOR_PERSON",
+                            "rule": rule,
+                            "sourceCardId": card.card_id,
+                            "boundaryId": saved_boundary["boundaryId"],
+                            "blockedPrompt": prompt_text,
+                        }),
+                    },
+                    now,
+                    false,
+                )?;
+                insert_audit_conn(
+                    &tx,
+                    &FleetAuditEntry {
+                        id: 0,
+                        ts_ms: now,
+                        project_id: card.project_id.clone(),
+                        scope_key: card.scope_key.clone(),
+                        initiator_kind: "grill_periodic".to_owned(),
+                        actor_kind: "human_card_action".to_owned(),
+                        watched: thread_row.watched,
+                        action_kind: "grill_boundary_dispatch:redline_blocked".to_owned(),
+                        decision: "blocked_redline".to_owned(),
+                        detail_json: json!({
+                            "cardId": card.card_id,
+                            "boundaryId": saved_boundary["boundaryId"],
+                            "rule": rule,
+                            "status": "SKIPPED_FOR_PERSON",
+                        })
+                        .to_string(),
+                    },
+                )?;
+            } else {
+                let permit = insert_dispatch_conn(
+                    &tx,
+                    &NewFleetDispatchInput {
+                        project_id: card.project_id.clone(),
+                        scope_key: card.scope_key.clone(),
+                        thread_id: card.thread_id.clone(),
+                        prompt_text,
+                        work_item_id: None,
+                        initiator_kind: "grill_periodic".to_owned(),
+                    },
+                    now,
+                )?;
+                insert_audit_conn(
+                    &tx,
+                    &FleetAuditEntry {
+                        id: 0,
+                        ts_ms: now,
+                        project_id: card.project_id.clone(),
+                        scope_key: card.scope_key.clone(),
+                        initiator_kind: "grill_periodic".to_owned(),
+                        actor_kind: "human_card_action".to_owned(),
+                        watched: thread_row.watched,
+                        action_kind: "grill_boundary_dispatch_queued".to_owned(),
+                        decision: "allowed".to_owned(),
+                        detail_json: json!({
+                            "cardId": card.card_id,
+                            "boundaryId": saved_boundary["boundaryId"],
+                            "attemptId": permit.attempt_id,
+                            "commandId": permit.command_id,
+                        })
+                        .to_string(),
+                    },
+                )?;
+                dispatch_permit = Some(permit);
+            }
+        }
+
         tx.commit()?;
-        Ok(card)
+
+        if let (Some(card_scope), Some(hub_path)) = (post_commit_grill_scope.as_ref(), hub) {
+            let _ = crate::wiki::sync_custom_boundaries_section(self, card_scope, hub_path);
+        }
+
+        Ok(ResolvedNeedsYouOutcome {
+            card,
+            dispatch_permit,
+            boundary,
+        })
     }
 
     pub fn fleet_snapshot(&self, project_id: &str) -> Result<FleetSnapshot> {
@@ -902,4 +1715,859 @@ impl Store {
             |r| r.get(0),
         )?)
     }
+
+    pub fn queue_fleet_dispatch(
+        &mut self,
+        input: &NewFleetDispatchInput,
+    ) -> Result<FleetDispatchPermit> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let permit = insert_dispatch_conn(&tx, input, now_epoch_ms())?;
+        tx.commit()?;
+        Ok(permit)
+    }
+
+    pub fn fleet_dispatch(&self, attempt_id: &str) -> Result<Option<FleetDispatchPermit>> {
+        let attempt_id = require_non_empty(attempt_id)?;
+        Ok(self
+            .db
+            .query_row(
+                &format!(
+                    "SELECT {DISPATCH_COLS}
+                     FROM companion_fleet_dispatches
+                     WHERE attempt_id = ?1"
+                ),
+                [attempt_id],
+                decode_dispatch_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_fleet_dispatches(
+        &self,
+        project_id: &str,
+        scope_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FleetDispatchPermit>> {
+        let project_id = require_non_empty(project_id)?;
+        let capped = i64::try_from(limit.min(500)).map_err(|_| Error::Invalid)?;
+        if let Some(sk) = scope_key {
+            let sk = require_non_empty(sk)?;
+            let mut stmt = self.db.prepare(&format!(
+                "SELECT {DISPATCH_COLS}
+                 FROM companion_fleet_dispatches
+                 WHERE project_id = ?1 AND scope_key = ?2
+                 ORDER BY created_at_ms DESC, rowid DESC
+                 LIMIT ?3"
+            ))?;
+            let rows = stmt
+                .query_map(params![project_id, sk, capped], decode_dispatch_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        } else {
+            let mut stmt = self.db.prepare(&format!(
+                "SELECT {DISPATCH_COLS}
+                 FROM companion_fleet_dispatches
+                 WHERE project_id = ?1
+                 ORDER BY created_at_ms DESC, rowid DESC
+                 LIMIT ?2"
+            ))?;
+            let rows = stmt
+                .query_map(params![project_id, capped], decode_dispatch_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        }
+    }
+
+    pub fn active_outcome_unknown_dispatch(
+        &self,
+        project_id: &str,
+        scope_key: &str,
+    ) -> Result<Option<FleetDispatchPermit>> {
+        let project_id = require_non_empty(project_id)?;
+        let scope_key = require_non_empty(scope_key)?;
+        active_outcome_unknown_conn(&self.db, project_id, scope_key)
+    }
+
+    pub fn active_inflight_or_unknown_dispatch(
+        &self,
+        project_id: &str,
+        scope_key: &str,
+    ) -> Result<Option<FleetDispatchPermit>> {
+        let project_id = require_non_empty(project_id)?;
+        let scope_key = require_non_empty(scope_key)?;
+        active_inflight_or_unknown_conn(&self.db, project_id, scope_key)
+    }
+
+    pub fn recover_stale_claimed_dispatches(
+        &mut self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<Vec<FleetDispatchPermit>> {
+        let project_id = require_non_empty(project_id)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let escalated = recover_stale_claimed_dispatches_conn(&tx, project_id, now_ms)?;
+        tx.commit()?;
+        Ok(escalated)
+    }
+
+    pub fn consecutive_failed_dispatches(
+        &self,
+        project_id: &str,
+        scope_key: &str,
+    ) -> Result<usize> {
+        let project_id = require_non_empty(project_id)?;
+        let scope_key = require_non_empty(scope_key)?;
+        consecutive_failed_dispatches_conn(&self.db, project_id, scope_key)
+    }
+
+    pub fn claim_fleet_dispatch(
+        &mut self,
+        project_id: &str,
+        scope_key: &str,
+        attempt_id: Option<&str>,
+        expected_auth_generation: Option<i64>,
+    ) -> Result<Option<FleetDispatchPermit>> {
+        self.claim_fleet_dispatch_with_options(
+            project_id,
+            scope_key,
+            attempt_id,
+            expected_auth_generation,
+            None,
+            false,
+        )
+    }
+
+    pub fn claim_fleet_dispatch_with_pause(
+        &mut self,
+        project_id: &str,
+        scope_key: &str,
+        attempt_id: Option<&str>,
+        expected_auth_generation: Option<i64>,
+        external_paused: bool,
+    ) -> Result<Option<FleetDispatchPermit>> {
+        self.claim_fleet_dispatch_with_options(
+            project_id,
+            scope_key,
+            attempt_id,
+            expected_auth_generation,
+            if external_paused { Some(true) } else { None },
+            false,
+        )
+    }
+
+    pub fn claim_fleet_dispatch_with_options(
+        &mut self,
+        project_id: &str,
+        scope_key: &str,
+        attempt_id: Option<&str>,
+        expected_auth_generation: Option<i64>,
+        authoritative_paused: Option<bool>,
+        project_wide: bool,
+    ) -> Result<Option<FleetDispatchPermit>> {
+        let project_id = require_non_empty(project_id)?;
+        let scope_key = require_non_empty(scope_key)?;
+        let now = now_epoch_ms();
+
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let paused = match authoritative_paused {
+            Some(p) => p,
+            None => read_global_paused_opt_conn(&tx)?.unwrap_or(false),
+        };
+        if paused {
+            return Err(Error::CasConflict);
+        }
+        let recovered = recover_stale_claimed_dispatches_conn(&tx, project_id, now)?;
+        let current_gen = read_auth_generation_conn(&tx)?;
+        if expected_auth_generation.is_some_and(|expected| expected != current_gen) {
+            if !recovered.is_empty() {
+                tx.commit()?;
+            }
+            return Err(Error::CasConflict);
+        }
+
+        let target = if let Some(raw_aid) = attempt_id.filter(|s| !s.trim().is_empty()) {
+            let aid = raw_aid.trim();
+            let Some(row) = tx
+                .query_row(
+                    &format!(
+                        "SELECT {DISPATCH_COLS}
+                         FROM companion_fleet_dispatches
+                         WHERE attempt_id = ?1 AND project_id = ?2"
+                    ),
+                    params![aid, project_id],
+                    decode_dispatch_row,
+                )
+                .optional()?
+            else {
+                if !recovered.is_empty() {
+                    tx.commit()?;
+                }
+                return Err(Error::NotFound);
+            };
+            if row.status != "pending" {
+                if !recovered.is_empty() {
+                    tx.commit()?;
+                }
+                return Err(Error::CasConflict);
+            }
+            if row.auth_generation != current_gen {
+                tx.execute(
+                    "UPDATE companion_fleet_dispatches
+                     SET status = 'cancelled',
+                         error_text = 'stale_auth_generation',
+                         updated_at_ms = ?1
+                     WHERE attempt_id = ?2 AND status = 'pending'",
+                    params![now, row.attempt_id],
+                )?;
+                tx.commit()?;
+                return Err(Error::CasConflict);
+            }
+            if let Some(ref wid) = row.work_item_id {
+                let lease_valid: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM companion_work_items
+                        WHERE id = ?1
+                          AND project_id = ?2
+                          AND status = 'leased'
+                          AND lease_owner = ?3
+                          AND lease_expires_at_ms IS NOT NULL
+                          AND lease_expires_at_ms > ?4
+                    )",
+                    params![wid, project_id, row.scope_key, now],
+                    |r| r.get(0),
+                )?;
+                if !lease_valid {
+                    tx.execute(
+                        "UPDATE companion_fleet_dispatches
+                         SET status = 'cancelled',
+                             error_text = 'work_item_lease_inactive',
+                             updated_at_ms = ?1
+                         WHERE attempt_id = ?2 AND status = 'pending'",
+                        params![now, row.attempt_id],
+                    )?;
+                    tx.commit()?;
+                    return Err(Error::CasConflict);
+                }
+            }
+            if active_inflight_or_unknown_conn(&tx, project_id, &row.scope_key)?.is_some()
+                || read_thread_conn(&tx, &row.scope_key)?
+                    .is_some_and(|t| t.fleet_state == "paused_circuit")
+            {
+                if !recovered.is_empty() {
+                    tx.commit()?;
+                }
+                return Err(Error::CasConflict);
+            }
+            Some(row)
+        } else if project_wide {
+            let cancelled_stale = tx.execute(
+                "UPDATE companion_fleet_dispatches
+                 SET status = 'cancelled',
+                     error_text = 'stale_auth_generation',
+                     updated_at_ms = ?1
+                 WHERE project_id = ?2
+                   AND status = 'pending'
+                   AND auth_generation != ?3",
+                params![now, project_id, current_gen],
+            )?;
+            let _ = tx.execute(
+                "UPDATE companion_fleet_dispatches
+                 SET status = 'cancelled',
+                     error_text = 'work_item_lease_inactive',
+                     updated_at_ms = ?1
+                 WHERE project_id = ?2
+                   AND status = 'pending'
+                   AND work_item_id IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM companion_work_items w
+                       WHERE w.id = companion_fleet_dispatches.work_item_id
+                         AND w.project_id = companion_fleet_dispatches.project_id
+                         AND w.status = 'leased'
+                         AND w.lease_owner = companion_fleet_dispatches.scope_key
+                         AND w.lease_expires_at_ms IS NOT NULL
+                         AND w.lease_expires_at_ms > ?1
+                   )",
+                params![now, project_id],
+            )?;
+            let oldest = tx
+                .query_row(
+                    &format!(
+                        "SELECT {DISPATCH_COLS}
+                         FROM companion_fleet_dispatches d
+                         WHERE d.project_id = ?1
+                           AND d.status = 'pending'
+                           AND d.auth_generation = ?2
+                           AND (
+                               d.work_item_id IS NULL
+                               OR EXISTS (
+                                   SELECT 1 FROM companion_work_items w
+                                   WHERE w.id = d.work_item_id
+                                     AND w.project_id = d.project_id
+                                     AND w.status = 'leased'
+                                     AND w.lease_owner = d.scope_key
+                                     AND w.lease_expires_at_ms IS NOT NULL
+                                     AND w.lease_expires_at_ms > ?3
+                               )
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM companion_fleet_dispatches d2
+                               WHERE d2.project_id = d.project_id
+                                 AND d2.scope_key = d.scope_key
+                                 AND d2.status IN ('claimed', 'outcome_unknown')
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM companion_fleet_threads t
+                               WHERE t.scope_key = d.scope_key
+                                 AND t.fleet_state = 'paused_circuit'
+                           )
+                         ORDER BY d.created_at_ms ASC, d.rowid ASC
+                         LIMIT 1"
+                    ),
+                    params![project_id, current_gen, now],
+                    decode_dispatch_row,
+                )
+                .optional()?;
+            if oldest.is_none() && cancelled_stale > 0 {
+                tx.commit()?;
+                return Err(Error::CasConflict);
+            }
+            oldest
+        } else {
+            if active_inflight_or_unknown_conn(&tx, project_id, scope_key)?.is_some()
+                || read_thread_conn(&tx, scope_key)?
+                    .is_some_and(|t| t.fleet_state == "paused_circuit")
+            {
+                if !recovered.is_empty() {
+                    tx.commit()?;
+                }
+                return Err(Error::CasConflict);
+            }
+            let cancelled_stale = tx.execute(
+                "UPDATE companion_fleet_dispatches
+                 SET status = 'cancelled',
+                     error_text = 'stale_auth_generation',
+                     updated_at_ms = ?1
+                 WHERE project_id = ?2
+                   AND scope_key = ?3
+                   AND status = 'pending'
+                   AND auth_generation != ?4",
+                params![now, project_id, scope_key, current_gen],
+            )?;
+            let _ = tx.execute(
+                "UPDATE companion_fleet_dispatches
+                 SET status = 'cancelled',
+                     error_text = 'work_item_lease_inactive',
+                     updated_at_ms = ?1
+                 WHERE project_id = ?2
+                   AND scope_key = ?3
+                   AND status = 'pending'
+                   AND work_item_id IS NOT NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM companion_work_items w
+                       WHERE w.id = companion_fleet_dispatches.work_item_id
+                         AND w.project_id = companion_fleet_dispatches.project_id
+                         AND w.status = 'leased'
+                         AND w.lease_owner = companion_fleet_dispatches.scope_key
+                         AND w.lease_expires_at_ms IS NOT NULL
+                         AND w.lease_expires_at_ms > ?1
+                   )",
+                params![now, project_id, scope_key],
+            )?;
+            let oldest = tx
+                .query_row(
+                    &format!(
+                        "SELECT {DISPATCH_COLS}
+                         FROM companion_fleet_dispatches d
+                         WHERE d.project_id = ?1
+                           AND d.scope_key = ?2
+                           AND d.status = 'pending'
+                           AND d.auth_generation = ?3
+                           AND (
+                               d.work_item_id IS NULL
+                               OR EXISTS (
+                                   SELECT 1 FROM companion_work_items w
+                                   WHERE w.id = d.work_item_id
+                                     AND w.project_id = d.project_id
+                                     AND w.status = 'leased'
+                                     AND w.lease_owner = d.scope_key
+                                     AND w.lease_expires_at_ms IS NOT NULL
+                                     AND w.lease_expires_at_ms > ?4
+                               )
+                           )
+                         ORDER BY d.created_at_ms ASC, d.rowid ASC
+                         LIMIT 1"
+                    ),
+                    params![project_id, scope_key, current_gen, now],
+                    decode_dispatch_row,
+                )
+                .optional()?;
+            if oldest.is_none() && cancelled_stale > 0 {
+                tx.commit()?;
+                return Err(Error::CasConflict);
+            }
+            oldest
+        };
+
+        let Some(mut permit) = target else {
+            tx.commit()?;
+            return Ok(None);
+        };
+
+        let changed = tx.execute(
+            "UPDATE companion_fleet_dispatches
+             SET status = 'claimed', updated_at_ms = ?1
+             WHERE attempt_id = ?2
+               AND project_id = ?3
+               AND scope_key = ?4
+               AND status = 'pending'
+               AND auth_generation = ?5",
+            params![
+                now,
+                permit.attempt_id,
+                project_id,
+                permit.scope_key,
+                current_gen,
+            ],
+        )?;
+        if changed != 1 {
+            if !recovered.is_empty() {
+                tx.commit()?;
+            }
+            return Err(Error::CasConflict);
+        }
+        permit.status = "claimed".to_owned();
+        permit.updated_at_ms = now;
+
+        let watched = read_thread_conn(&tx, &permit.scope_key)?.is_some_and(|r| r.watched);
+        insert_audit_conn(
+            &tx,
+            &FleetAuditEntry {
+                id: 0,
+                ts_ms: now,
+                project_id: project_id.to_owned(),
+                scope_key: permit.scope_key.clone(),
+                initiator_kind: permit.initiator_kind.clone(),
+                actor_kind: "companion_ember".to_owned(),
+                watched,
+                action_kind: "claim_dispatch".to_owned(),
+                decision: "allowed".to_owned(),
+                detail_json: json!({
+                    "attemptId": permit.attempt_id,
+                    "commandId": permit.command_id,
+                    "messageId": permit.message_id,
+                    "authGeneration": permit.auth_generation,
+                    "claimedByScopeKey": scope_key,
+                    "projectWide": project_wide,
+                })
+                .to_string(),
+            },
+        )?;
+
+        tx.commit()?;
+        Ok(Some(permit))
+    }
+
+    pub fn report_fleet_dispatch(
+        &mut self,
+        project_id: &str,
+        scope_key: &str,
+        attempt_id: &str,
+        status: &str,
+        ws_sequence: Option<i64>,
+        error_text: Option<&str>,
+    ) -> Result<FleetDispatchPermit> {
+        let project_id = require_non_empty(project_id)?;
+        let _caller_scope_key = require_non_empty(scope_key)?;
+        let attempt_id = require_non_empty(attempt_id)?;
+        let status = validate_report_dispatch_status(status)?;
+        let now = now_epoch_ms();
+
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut permit) = tx
+            .query_row(
+                &format!(
+                    "SELECT {DISPATCH_COLS}
+                     FROM companion_fleet_dispatches
+                     WHERE attempt_id = ?1 AND project_id = ?2"
+                ),
+                params![attempt_id, project_id],
+                decode_dispatch_row,
+            )
+            .optional()?
+        else {
+            return Err(Error::NotFound);
+        };
+
+        let prev_status = permit.status.clone();
+        if matches!(prev_status.as_str(), "sent" | "cancelled") {
+            if prev_status == status {
+                return Ok(permit);
+            }
+            return Err(Error::CasConflict);
+        }
+        if prev_status == "outcome_unknown" {
+            match status {
+                "sent" => {
+                    if !ws_sequence.is_some_and(|seq| seq >= 0) {
+                        return Err(Error::Invalid);
+                    }
+                }
+                "outcome_unknown" => {}
+                _ => return Err(Error::CasConflict),
+            }
+        }
+
+        let target_scope_key = permit.scope_key.clone();
+        let cleaned_err = error_text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let next_ws_seq = ws_sequence.or(permit.ws_sequence);
+        tx.execute(
+            "UPDATE companion_fleet_dispatches
+             SET status = ?1,
+                 ws_sequence = ?2,
+                 error_text = ?3,
+                 updated_at_ms = ?4
+             WHERE attempt_id = ?5",
+            params![status, next_ws_seq, cleaned_err, now, attempt_id],
+        )?;
+        permit.status = status.to_owned();
+        permit.ws_sequence = next_ws_seq;
+        permit.error_text.clone_from(&cleaned_err);
+        permit.updated_at_ms = now;
+
+        let mut thread_row = read_thread_conn(&tx, &target_scope_key)?.unwrap_or_else(|| {
+            FleetThreadRow::new(project_id, &target_scope_key, &permit.thread_id)
+        });
+        thread_row.project_id = project_id.to_owned();
+        thread_row.thread_id.clone_from(&permit.thread_id);
+
+        match status {
+            "outcome_unknown" => {
+                thread_row.fleet_state = "paused_circuit".to_owned();
+                thread_row.hold_reason = Some("outcome_unknown".to_owned());
+                thread_row.updated_at_ms = now;
+                write_thread_conn(&tx, &thread_row)?;
+                let _ = upsert_needs_you_card_conn(
+                    &tx,
+                    &NeedsYouCardInput {
+                        card_id: String::new(),
+                        project_id: project_id.to_owned(),
+                        scope_key: target_scope_key.clone(),
+                        thread_id: permit.thread_id.clone(),
+                        priority: 0,
+                        card_kind: "circuit_break".to_owned(),
+                        dedupe_key: format!("outcome_unknown:{target_scope_key}:{attempt_id}"),
+                        line1_state: "OUTCOME_UNKNOWN · 投递状态未明，已锁定新指令派发".to_owned(),
+                        line2_blocker: format!(
+                            "指令 {} (消息 {}) 未收到确切投递回执，严禁生成新 command_id，请先人工核实。",
+                            permit.command_id, permit.message_id
+                        ),
+                        line3_options: json!([
+                            {"id": "confirm_delivered", "label": "已送达（解除锁定）"},
+                            {"id": "confirm_not_delivered", "label": "未送达（作废并允许重试）"},
+                            {"id": "pause_thread", "label": "保持熔断暂停"}
+                        ]),
+                        evidence: json!({
+                            "attemptId": permit.attempt_id,
+                            "commandId": permit.command_id,
+                            "messageId": permit.message_id,
+                            "wsSequence": permit.ws_sequence,
+                            "errorText": permit.error_text,
+                        }),
+                    },
+                    now,
+                    true,
+                )?;
+                insert_audit_conn(
+                    &tx,
+                    &FleetAuditEntry {
+                        id: 0,
+                        ts_ms: now,
+                        project_id: project_id.to_owned(),
+                        scope_key: target_scope_key,
+                        initiator_kind: permit.initiator_kind.clone(),
+                        actor_kind: "companion_ember".to_owned(),
+                        watched: thread_row.watched,
+                        action_kind: "report_dispatch:outcome_unknown".to_owned(),
+                        decision: "circuit_tripped".to_owned(),
+                        detail_json: json!({
+                            "attemptId": permit.attempt_id,
+                            "commandId": permit.command_id,
+                            "messageId": permit.message_id,
+                            "wsSequence": permit.ws_sequence,
+                        })
+                        .to_string(),
+                    },
+                )?;
+            }
+            "failed" => {
+                let streak =
+                    consecutive_failed_dispatches_conn(&tx, project_id, &target_scope_key)?;
+                if streak >= FATIGUE_FAILURE_THRESHOLD {
+                    thread_row.fleet_state = "paused_circuit".to_owned();
+                    thread_row.hold_reason = Some("fatigue_limit".to_owned());
+                    thread_row.updated_at_ms = now;
+                    write_thread_conn(&tx, &thread_row)?;
+                    let _ = upsert_needs_you_card_conn(
+                        &tx,
+                        &NeedsYouCardInput {
+                            card_id: String::new(),
+                            project_id: project_id.to_owned(),
+                            scope_key: target_scope_key.clone(),
+                            thread_id: permit.thread_id.clone(),
+                            priority: 0,
+                            card_kind: "circuit_break".to_owned(),
+                            dedupe_key: format!("fatigue_limit:{target_scope_key}"),
+                            line1_state: format!("疲劳熔断 · 连续 {streak} 次派发失败已自动休眠"),
+                            line2_blocker: format!(
+                                "线程 {} 连续派发失败达上限 ({FATIGUE_FAILURE_THRESHOLD} 次)，请检查运行环境后恢复。",
+                                permit.thread_id
+                            ),
+                            line3_options: json!([
+                                {"id": "resume", "label": "已排查，解除熔断"},
+                                {"id": "pause_thread", "label": "保持暂停"}
+                            ]),
+                            evidence: json!({
+                                "attemptId": permit.attempt_id,
+                                "consecutiveFailures": streak,
+                                "errorText": permit.error_text,
+                            }),
+                        },
+                        now,
+                        true,
+                    )?;
+                    insert_audit_conn(
+                        &tx,
+                        &FleetAuditEntry {
+                            id: 0,
+                            ts_ms: now,
+                            project_id: project_id.to_owned(),
+                            scope_key: target_scope_key,
+                            initiator_kind: permit.initiator_kind.clone(),
+                            actor_kind: "companion_ember".to_owned(),
+                            watched: thread_row.watched,
+                            action_kind: "report_dispatch:fatigue_limit".to_owned(),
+                            decision: "circuit_tripped".to_owned(),
+                            detail_json: json!({
+                                "attemptId": permit.attempt_id,
+                                "consecutiveFailures": streak,
+                                "errorText": permit.error_text,
+                            })
+                            .to_string(),
+                        },
+                    )?;
+                } else {
+                    insert_audit_conn(
+                        &tx,
+                        &FleetAuditEntry {
+                            id: 0,
+                            ts_ms: now,
+                            project_id: project_id.to_owned(),
+                            scope_key: target_scope_key,
+                            initiator_kind: permit.initiator_kind.clone(),
+                            actor_kind: "companion_ember".to_owned(),
+                            watched: thread_row.watched,
+                            action_kind: "report_dispatch:failed".to_owned(),
+                            decision: "deferred".to_owned(),
+                            detail_json: json!({
+                                "attemptId": permit.attempt_id,
+                                "consecutiveFailures": streak,
+                                "errorText": permit.error_text,
+                            })
+                            .to_string(),
+                        },
+                    )?;
+                }
+            }
+            "sent" => {
+                if prev_status == "outcome_unknown" {
+                    let resolution = json!({
+                        "action": "auto_reconciled_sent",
+                        "optionId": "confirm_delivered",
+                        "wsSequence": permit.ws_sequence,
+                        "resolvedAtMs": now,
+                    });
+                    let resolution_json = serde_json::to_string(&resolution)?;
+                    tx.execute(
+                        "UPDATE companion_needs_you
+                         SET status = 'resolved',
+                             resolution_json = ?1,
+                             updated_at_ms = ?2
+                         WHERE project_id = ?3
+                           AND dedupe_key = ?4
+                           AND status = 'open'",
+                        params![
+                            resolution_json,
+                            now,
+                            project_id,
+                            format!("outcome_unknown:{target_scope_key}:{attempt_id}"),
+                        ],
+                    )?;
+                    let still_unknown =
+                        active_outcome_unknown_conn(&tx, project_id, &target_scope_key)?.is_some();
+                    if !still_unknown {
+                        let remaining_open: i64 = tx.query_row(
+                            "SELECT COUNT(*) FROM companion_needs_you
+                             WHERE project_id = ?1 AND scope_key = ?2 AND status = 'open'",
+                            params![project_id, target_scope_key],
+                            |r| r.get(0),
+                        )?;
+                        let remaining_open_circuit: i64 = tx.query_row(
+                            "SELECT COUNT(*) FROM companion_needs_you
+                             WHERE project_id = ?1
+                               AND scope_key = ?2
+                               AND status = 'open'
+                               AND card_kind = 'circuit_break'",
+                            params![project_id, target_scope_key],
+                            |r| r.get(0),
+                        )?;
+                        if remaining_open_circuit == 0
+                            && (thread_row.fleet_state == "needs_you"
+                                || (thread_row.fleet_state == "paused_circuit"
+                                    && thread_row.hold_reason.as_deref()
+                                        == Some("outcome_unknown")))
+                        {
+                            thread_row.hold_reason = None;
+                            thread_row.fleet_state = if remaining_open > 0 {
+                                "needs_you".to_owned()
+                            } else if thread_row.autopilot_mode != "off" {
+                                "cruising".to_owned()
+                            } else {
+                                "quiet".to_owned()
+                            };
+                            thread_row.updated_at_ms = now;
+                            write_thread_conn(&tx, &thread_row)?;
+                        }
+                    }
+                }
+                insert_audit_conn(
+                    &tx,
+                    &FleetAuditEntry {
+                        id: 0,
+                        ts_ms: now,
+                        project_id: project_id.to_owned(),
+                        scope_key: target_scope_key,
+                        initiator_kind: permit.initiator_kind.clone(),
+                        actor_kind: "companion_ember".to_owned(),
+                        watched: thread_row.watched,
+                        action_kind: "report_dispatch:sent".to_owned(),
+                        decision: "allowed".to_owned(),
+                        detail_json: json!({
+                            "attemptId": permit.attempt_id,
+                            "commandId": permit.command_id,
+                            "messageId": permit.message_id,
+                            "wsSequence": permit.ws_sequence,
+                            "reconciledFromOutcomeUnknown": prev_status == "outcome_unknown",
+                        })
+                        .to_string(),
+                    },
+                )?;
+            }
+            _ => {
+                insert_audit_conn(
+                    &tx,
+                    &FleetAuditEntry {
+                        id: 0,
+                        ts_ms: now,
+                        project_id: project_id.to_owned(),
+                        scope_key: target_scope_key,
+                        initiator_kind: permit.initiator_kind.clone(),
+                        actor_kind: "companion_ember".to_owned(),
+                        watched: thread_row.watched,
+                        action_kind: format!("report_dispatch:{status}"),
+                        decision: "allowed".to_owned(),
+                        detail_json: json!({
+                            "attemptId": permit.attempt_id,
+                            "commandId": permit.command_id,
+                            "messageId": permit.message_id,
+                            "wsSequence": permit.ws_sequence,
+                        })
+                        .to_string(),
+                    },
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(permit)
+    }
+}
+
+fn recover_card_scope(card: &NeedsYouCard) -> Result<ScopeKey> {
+    if let Some(scope_val) = card.evidence.get("scope")
+        && let Ok(parsed) = serde_json::from_value::<ScopeKey>(scope_val.clone())
+    {
+        return Ok(parsed);
+    }
+    if let Ok([env, proj, wt, tid]) = serde_json::from_str::<[String; 4]>(&card.scope_key)
+        && let Ok(parsed) = ScopeKey::new(&env, &proj, &wt, &tid)
+    {
+        return Ok(parsed);
+    }
+    ScopeKey::new("local", &card.project_id, "default", &card.thread_id)
+}
+
+fn truncate_chars_limit(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn extract_grill_boundary_choice(
+    card: &NeedsYouCard,
+    option_id: &str,
+) -> (String, Option<String>, Option<String>) {
+    let matched = card.line3_options.as_array().and_then(|arr| {
+        arr.iter()
+            .find(|item| item["id"].as_str() == Some(option_id))
+    });
+
+    let explicit_rule = matched.and_then(|opt| {
+        opt.get("boundaryRule")
+            .or_else(|| opt.get("plainText"))
+            .or_else(|| opt.get("rule"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+
+    let rule_text = if let Some(explicit) = explicit_rule {
+        explicit
+    } else if let Some(label_rule) = matched.and_then(|opt| {
+        opt.get("label")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|label| {
+                truncate_chars_limit(
+                    &format!("{}：{}", card.line2_blocker.trim(), label.trim()),
+                    200,
+                )
+            })
+    }) {
+        label_rule
+    } else {
+        format!("{} ({})", card.line2_blocker.trim(), option_id.trim())
+    };
+
+    let trigger = matched
+        .and_then(|opt| opt.get("triggerText").and_then(Value::as_str))
+        .or_else(|| card.evidence.get("triggerText").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let level = matched
+        .and_then(|opt| opt.get("level").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    (rule_text, trigger, level)
 }
