@@ -402,32 +402,59 @@ impl McpServer {
         if let Some(identity) = &self.identity
             && identity.verify_unchanged().is_ok()
         {
-            let mut blocks: Vec<String> = Vec::new();
-            if access.enabled
-                && access.state == "enabled"
-                && let Some(mem_idx) = self.memory.micro_index(identity)
-                && !mem_idx.trim().is_empty()
-            {
-                blocks.push(mem_idx);
-            }
-            if let Some(cg) = &self.codegraph
-                && let Some(skel) = cg.readonly_skeleton_summary(identity)
-                && !skel.trim().is_empty()
-            {
-                blocks.push(skel);
-                blocks.push(
-                    "Tip: Call context_search(query, projectRoot) first for fused rules/pitfalls + symbol/caller lookup."
-                        .to_owned(),
-                );
-            }
-            if !blocks.is_empty() {
-                let mut combined = blocks.join("\n\n");
-                if let Some((end, _)) = combined.char_indices().nth(1800) {
-                    combined.truncate(end);
+            const MAX_INIT_CHARS: usize = 1800;
+            const MAX_CG_BLOCK_CHARS: usize = 550;
+            const CG_TIP: &str = "Tip: Call context_search(query, projectRoot) first for fused rules/pitfalls + symbol/caller lookup.";
+
+            let truncate_chars = |s: &str, max_chars: usize| -> String {
+                if let Some((end, _)) = s.char_indices().nth(max_chars) {
+                    let slice = &s[..end];
+                    slice
+                        .rsplit_once('\n')
+                        .map_or(slice, |(head, _)| head)
+                        .to_owned()
+                } else {
+                    s.to_owned()
                 }
-                if !combined.trim().is_empty() {
-                    result.insert("instructions".to_owned(), Value::String(combined));
-                }
+            };
+
+            let cg_block = self
+                .codegraph
+                .as_ref()
+                .and_then(|cg| cg.readonly_skeleton_summary(identity))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|skel| {
+                    let skel_budget = MAX_CG_BLOCK_CHARS.saturating_sub(CG_TIP.chars().count() + 1);
+                    let clipped = truncate_chars(&skel, skel_budget);
+                    format!("{clipped}\n{CG_TIP}")
+                });
+
+            let mem_block = if access.enabled && access.state == "enabled" {
+                self.memory
+                    .micro_index(identity)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(|mem_idx| {
+                        let mem_budget = match &cg_block {
+                            Some(cg) => MAX_INIT_CHARS.saturating_sub(cg.chars().count() + 2),
+                            None => MAX_INIT_CHARS,
+                        };
+                        truncate_chars(&mem_idx, mem_budget)
+                    })
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+
+            let combined = match (mem_block, cg_block) {
+                (Some(mem), Some(cg)) => format!("{mem}\n\n{cg}"),
+                (Some(mem), None) => mem,
+                (None, Some(cg)) => cg,
+                (None, None) => String::new(),
+            };
+            if !combined.trim().is_empty() {
+                result.insert("instructions".to_owned(), Value::String(combined));
             }
         }
 

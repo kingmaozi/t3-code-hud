@@ -1,4 +1,4 @@
-//! `STRICT` SQLite schema, WAL initialization, and zero-write `t3_strict_ro` opening.
+//! `STRICT` SQLite schema, `DELETE`-journal initialization, and zero-write `t3_strict_ro` opening.
 
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
@@ -105,18 +105,22 @@ pub(crate) fn sqlite_err(err: rusqlite::Error) -> T3Error {
     T3Error::Sqlite(err.to_string())
 }
 
-/// Opens or initializes `graph.sqlite` in read-write WAL mode and applies schema DDL.
+/// Opens or initializes `graph.sqlite` in read-write `DELETE` journal mode (writers are
+/// already serialized by `_state/codegraph.lock`, and `DELETE` mode lets offline readers
+/// use real SQLite `SHARED` locks via `t3_strict_ro` with zero `-wal`/`-shm` sidecars and
+/// without `immutable=1`) and applies schema DDL.
 pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(db_path, flags).map_err(sqlite_err)?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA journal_mode = DELETE;
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -64000;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 1500;",
+         PRAGMA busy_timeout = 5000;",
     )
     .map_err(sqlite_err)?;
     conn.execute_batch(SCHEMA_SQL).map_err(sqlite_err)?;
@@ -144,9 +148,45 @@ pub fn open_rw(db_path: &Path) -> T3Result<Connection> {
     Ok(conn)
 }
 
-/// Opens an existing `graph.sqlite` strictly read-only with zero writes, zero DDL,
-/// zero SHM creation, and zero WAL recovery via `t3_strict_ro`.
+fn sidecar_path(db_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    std::path::PathBuf::from(os)
+}
+
+fn inspect_sidecar(path: &Path, label: &str) -> T3Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(T3Error::Sqlite(format!(
+                    "refusing read-only open with unsafe {label} sidecar: {}",
+                    path.display()
+                )));
+            }
+            Ok(Some(meta))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(T3Error::Io(err)),
+    }
+}
+
+/// Opens an existing `graph.sqlite` strictly read-only via `t3_strict_ro` with zero
+/// writes, zero DDL, zero sidecar creation, and full SQLite `SHARED` locking (never
+/// `immutable=1`, so concurrent writer commits remain ACID-consistent).
 pub fn open_readonly_offline(db_path: &Path) -> T3Result<Connection> {
+    let wal_meta = inspect_sidecar(&sidecar_path(db_path, "-wal"), "-wal")?;
+    let shm_meta = inspect_sidecar(&sidecar_path(db_path, "-shm"), "-shm")?;
+    let _journal_meta = inspect_sidecar(&sidecar_path(db_path, "-journal"), "-journal")?;
+    let has_nonempty_wal = wal_meta.is_some_and(|m| m.len() > 0);
+    let has_shm = shm_meta.is_some();
+
+    if has_nonempty_wal && !has_shm {
+        return Err(T3Error::Sqlite(format!(
+            "refusing read-only open with non-empty -wal and missing -shm sidecar: {}",
+            db_path.display()
+        )));
+    }
+
     ensure_strict_ro_vfs_registered()?;
     let uri = encode_sqlite_uri_with_query(db_path, "mode=ro&readonly_shm=1");
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -154,7 +194,10 @@ pub fn open_readonly_offline(db_path: &Path) -> T3Result<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn =
         Connection::open_with_flags_and_vfs(&uri, flags, STRICT_RO_VFS_NAME).map_err(sqlite_err)?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 200;")
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 500;")
+        .map_err(sqlite_err)?;
+    let _schema_version: i64 = conn
+        .query_row("PRAGMA schema_version;", [], |r| r.get(0))
         .map_err(sqlite_err)?;
     Ok(conn)
 }

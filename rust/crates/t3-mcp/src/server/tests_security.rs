@@ -854,3 +854,52 @@ fn context_search_enforces_20pct_guardrail_quota_and_fuses_codegraph_with_caller
     assert_eq!(decode_tool_result(&escape)?.is_error, Some(true));
     Ok(())
 }
+
+#[test]
+fn initialize_preserves_codegraph_skeleton_when_map_md_exceeds_1800_chars()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TempDir::new("ctx-init-budget")?;
+    let identity = VerifiedProjectIdentity::bind(&dir.0)?;
+
+    let mock = MockBackend::default();
+    {
+        let mut st = mock.state.borrow_mut();
+        st.micro_index = Some(format!("# MAP.md\n## L0\n{}", "- rule line\n".repeat(220)));
+        st.codegraph_skeleton =
+            Some("[CodeGraph Skeleton] 491 files, 11030 symbols, 47383 edges".to_owned());
+    }
+
+    let mut server = McpServer::new(Some(identity), Box::new(mock.clone()))
+        .with_codegraph_backend(Box::new(mock))
+        .with_memory_only(true);
+
+    let init = server.handle_request(&JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: JsonRpcId::Number(1),
+        method: "initialize".to_owned(),
+        params: Some(json!({ "protocolVersion": "2024-11-05" })),
+    });
+    let instructions = init
+        .result
+        .as_ref()
+        .and_then(|v| v.get("instructions"))
+        .and_then(Value::as_str)
+        .ok_or("expected initialize instructions")?;
+    assert!(
+        instructions.chars().count() <= 1800,
+        "instructions must remain within 1800-char budget"
+    );
+    assert!(
+        instructions.contains("# MAP.md"),
+        "MAP.md L0 prefix must remain preserved"
+    );
+    assert!(
+        instructions.contains("[CodeGraph Skeleton] 491 files"),
+        "long MAP.md must never truncate away the CodeGraph skeleton"
+    );
+    assert!(
+        instructions.contains("context_search"),
+        "long MAP.md must never truncate away the context_search hint"
+    );
+    Ok(())
+}

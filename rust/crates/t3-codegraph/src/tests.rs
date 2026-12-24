@@ -557,3 +557,79 @@ fn linked_worktree_same_mtime_and_size_different_content_is_not_skipped_against_
     );
     Ok(())
 }
+
+#[test]
+fn readonly_offline_succeeds_after_writer_closes_and_removes_wal_shm() -> T3Result<()> {
+    let ws = TempWorkspace::new("ro-closed-wal")?;
+    ws.write(
+        "src/lib.rs",
+        "pub fn closed_wal_symbol() -> bool { true }\n",
+    )?;
+    let identity = VerifiedProjectIdentity::bind(&ws.root)?;
+
+    let db_path = {
+        let (rw, _) = CodeGraph::open_or_sync(&ws.hub, &identity)?;
+        rw.db_path().to_path_buf()
+    };
+    // Writer handle is now dropped: SQLite has checkpointed and deleted `-wal` / `-shm`.
+    let wal_path = std::ffi::OsString::from(format!("{}-wal", db_path.display()));
+    let shm_path = std::ffi::OsString::from(format!("{}-shm", db_path.display()));
+    assert!(
+        !Path::new(&wal_path).exists() && !Path::new(&shm_path).exists(),
+        "cleanly closed writer should leave no -wal/-shm sidecars"
+    );
+
+    let ro = CodeGraph::open_readonly_offline(&ws.hub, &identity)?;
+    assert!(
+        ro.is_some(),
+        "open_readonly_offline must succeed on cleanly closed graph.sqlite with no -wal/-shm"
+    );
+    if let Some(ro_graph) = ro {
+        let skel = ro_graph.project_skeleton(6, 5)?;
+        assert_eq!(skel.total_files, 1);
+        assert_eq!(
+            ro_graph.search("closed_wal_symbol", None, None, 5)?.len(),
+            1
+        );
+    }
+    assert!(
+        !Path::new(&wal_path).exists() && !Path::new(&shm_path).exists(),
+        "open_readonly_offline must create zero -wal/-shm sidecar files"
+    );
+    Ok(())
+}
+
+#[test]
+fn readonly_offline_stays_consistent_across_concurrent_writer_commit_and_close() -> T3Result<()> {
+    let ws = TempWorkspace::new("ro-live-commit")?;
+    ws.write("src/v1.rs", "pub fn sym_v1() -> i32 { 1 }\n")?;
+    let identity = VerifiedProjectIdentity::bind(&ws.root)?;
+
+    // Initial index, then close writer completely.
+    {
+        let (_rw1, _) = CodeGraph::open_or_sync(&ws.hub, &identity)?;
+    }
+
+    // Open long-lived read-only handle BEFORE the writer modifies, commits, and closes.
+    let ro = CodeGraph::open_readonly_offline(&ws.hub, &identity)?
+        .ok_or_else(|| t3_core::T3Error::Other("expected readonly graph".to_owned()))?;
+    assert_eq!(ro.search("sym_v1", None, None, 5)?.len(), 1);
+    assert!(ro.search("sym_v2", None, None, 5)?.is_empty());
+
+    // Writer updates existing file + adds a new file, commits, and closes while `ro` stays open.
+    ws.write("src/v1.rs", "pub fn sym_renamed_v3() -> i32 { 3 }\n")?;
+    ws.write("src/v2.rs", "pub fn sym_v2() -> i32 { 2 }\n")?;
+    {
+        let (_rw2, _) = CodeGraph::open_or_sync(&ws.hub, &identity)?;
+    }
+
+    // Existing `ro` handle must NOT serve stale/corrupt pages (which `immutable=1` would do).
+    assert_eq!(
+        ro.search("sym_v2", None, None, 5)?.len(),
+        1,
+        "open readonly handle must observe freshly committed writer pages without immutable=1 staleness"
+    );
+    assert_eq!(ro.search("sym_renamed_v3", None, None, 5)?.len(), 1);
+    assert!(ro.search("sym_v1", None, None, 5)?.is_empty());
+    Ok(())
+}
