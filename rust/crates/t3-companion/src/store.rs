@@ -177,6 +177,20 @@ impl Store {
         tx.execute_batch(include_str!("migrations/005_boundaries.sql"))?;
         tx.execute_batch(include_str!("migrations/006_fleet_work_items.sql"))?;
         tx.execute_batch(include_str!("migrations/007_fleet_dispatches.sql"))?;
+        // 008 uses ALTER TABLE ADD COLUMN, which is not idempotent on its own;
+        // guard on the first stall column so fresh databases, 007-era
+        // databases, and repeat opens all converge exactly once. The whole
+        // batch runs inside this IMMEDIATE transaction, so a partial apply
+        // rolls back instead of leaving a half-migrated table.
+        let has_stall_columns: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('companion_fleet_threads') \
+             WHERE name = 'repeat_tool_count')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_stall_columns {
+            tx.execute_batch(include_str!("migrations/008_stall_and_autoloop_budget.sql"))?;
+        }
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS active_blocked_messages(\
              scope_key TEXT NOT NULL,message_id TEXT NOT NULL,\

@@ -38,6 +38,37 @@ function modeHint(mode: FleetLoopMode, paused: boolean, tr: Tr): string {
   }
 }
 
+function renderDiagnostics(state: FleetLoopViewState | null, disabled: boolean, tr: Tr, esc: Esc): string {
+  const stall = state?.stall, budget = state?.autoloop;
+  if (!stall && !budget) return "";
+  let diagnosis = "", inspection = "";
+  if (stall) {
+    const stuck = stall.severity === "stuck", warn = stall.severity === "warn";
+    const label = stuck ? tr("疑似打转", "Possible stall") : warn ? tr("预警", "Warning") : tr("正常", "Normal");
+    const advice = {
+      continue: tr("继续推进", "Continue"),
+      watch: tr("观察下一回合", "Watch next turn"),
+      surface_needs_you: tr("请你拍板", "Ask for a decision"),
+      switch_approach: tr("换一种方法", "Switch approach"),
+    }[stall.suggestedAction];
+    const fill = stuck || warn
+      ? `<button type="button" class="t3-wv-btn is-soft" data-bubble-action="wv-stall-fill" data-stall-thread="${esc(state?.stallThreadId ?? "")}"` +
+        ` data-stall-summary="${esc(stall.spinningOn)}" data-stall-action="${esc(stall.suggestedAction)}"${disabled ? " disabled" : ""}>${esc(tr("填入纠偏草稿", "Fill correction draft"))}</button>` : "";
+    diagnosis = `<div class="t3-wv-signals"><span class="t3-wv-badge ${stuck ? "is-red" : warn ? "is-amber" : "is-green"}">${esc(label)}</span>` +
+      `<span>${esc(tr("重复工具", "Repeated tools"))} ${esc(stall.repeatToolCount)}</span><span>${esc(tr("重复报错", "Repeated errors"))} ${esc(stall.repeatErrorCount)}</span>` +
+      `<span>${esc(tr("零变更回合", "No-change turns"))} ${esc(stall.zeroDiffTurns)}</span><strong>${esc(advice)}</strong>${fill}</div>` +
+      (stall.spinningOn ? `<p class="t3-wv-summary">${esc(stall.spinningOn)}</p>` : "");
+  }
+  if (budget) {
+    const full = budget.globalDispatchUsed >= budget.globalDispatchCap;
+    inspection = `<div class="t3-wv-signals"><strong>${esc(tr("24h 全局派发预算", "24h global dispatch budget"))} ${esc(budget.globalDispatchUsed)} / ${esc(budget.globalDispatchCap)}</strong>` +
+      (full ? `<span class="t3-wv-badge is-red">${esc(tr("24h 预算已达上限", "24h budget exhausted"))}</span>` : "") +
+      `<span>${esc(tr("阻断缺陷：", "Blocking defects: "))}${esc(budget.openBlockerDefects ?? "—")}</span>` +
+      `<span>${esc(tr("依赖环：", "Dependency cycles: "))}${esc(budget.codegraphCycles ?? "—")}</span></div>`;
+  }
+  return `<section class="t3-wv-card"><div class="t3-wv-phead"><h3>${esc(tr("防打转诊断 & Autoloop 预算", "Stall diagnostics & Autoloop budget"))}</h3></div>${diagnosis}${inspection}</section>`;
+}
+
 export function renderLoopControlPageHtml(input: LoopControlInput, tr: Tr, esc: Esc): string {
   const { supervising, remote, fleetState } = input;
   const supDis = remote ? " disabled" : "";
@@ -132,5 +163,5 @@ export function renderLoopControlPageHtml(input: LoopControlInput, tr: Tr, esc: 
     `<p>${esc(modeHint(mode, paused, tr))}</p></div><div class="t3-wv-head-acts">${pauseBtn}</div></div>` +
     `${statusBanner}${fleetErr}<div class="t3-wv-loop-bar">${modeSeg}</div>${pipeline}${breakerHtml}${kpiHtml}</section>`;
 
-  return `<div class="t3-comp-page t3-wv-page">${errBanner}${toastHtml}${monitorSection}${renderHealthPanel(input, esc)}${loopSection}</div>`;
+  return `<div class="t3-comp-page t3-wv-page">${errBanner}${toastHtml}${monitorSection}${renderDiagnostics(fleetState, ctrlDisabled || input.busy === true, tr, esc)}${renderHealthPanel(input, esc)}${loopSection}</div>`;
 }

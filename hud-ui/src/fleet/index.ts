@@ -7,6 +7,7 @@ import { verifiedLocalEnvId } from "../companion/scope";
 import type { PluginContext } from "../drawer/types";
 import { resolveFleetFeatures, type FleetFeatures, type WorkBusSnapshot } from "./bus-types";
 import { createFleetClient } from "./fleet-client";
+import { loopDiagnostics } from "../wiki-viz/controller";
 import type { FleetLoopViewState } from "../wiki-viz/types";
 import { isFleetScopeRemote, isRecord, type FleetAutopilotMode, type FleetScope, type FleetSnapshot } from "./fleet-types";
 import { createNeedsYouDrawer } from "./needs-you-drawer";
@@ -89,6 +90,7 @@ export function mountFleetTower(opts: MountFleetTowerOptions): FleetTowerHandle 
   const getViewState = (): FleetLoopViewState => {
     const row = snapshot && scope ? snapshot.threads.find((r) => r.threadId === scope!.threadId) ?? null : null;
     return {
+      ...loopDiagnostics(snapshot, scope),
       enabled: opts.isEnabled(),
       scopeReady: Boolean(scope),
       remoteReadonly: isFleetScopeRemote(scope),

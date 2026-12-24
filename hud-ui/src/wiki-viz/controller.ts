@@ -1,7 +1,19 @@
 // UI interaction state and action dispatcher for wiki-viz (arch / handoff / loop).
 import { graphReport, healthMutation, healthRequest, loadHealth } from "./health-client";
 import { emptyHealth, healthTabs, type HealthDeps } from "./health-types";
+import type { FleetScope, FleetSnapshot } from "../fleet/fleet-types";
+import { narrowStallReport } from "./types";
 import type { FleetLoopMode, WikiArchitectureGraph, WikiHandoffBrief, WikiVizSnapshot } from "./types";
+
+export function loopDiagnostics(snapshot: FleetSnapshot | null, scope: FleetScope | null) {
+  if (!scope || !snapshot) return { stall: null, autoloop: null };
+  const row = snapshot.threads.find(r => r.threadId === scope.threadId && (!scope.projectId || r.projectId === scope.projectId));
+  return {
+    stall: row ? narrowStallReport({ ...row, severity: row.stallSeverity }) : null,
+    stallThreadId: scope.threadId,
+    autoloop: snapshot.autoloop ?? null,
+  };
+}
 
 const ALLOWED_WEAPONS: ReadonlySet<string> = new Set(["/grill", "/scout", "/redteam"]);
 const ALLOWED_MODES: ReadonlySet<string> = new Set(["off", "bounded", "red_hunter", "blue_solver"]);
@@ -349,6 +361,25 @@ export function createWikiVizState(deps?: HealthDeps) {
         if (ALLOWED_WEAPONS.has(cmd)) {
           applyAsk(cb.runWeapon(cmd as "/grill" | "/scout" | "/redteam"), cb);
         }
+        return true;
+      }
+      case "wv-stall-fill": {
+        const binding = deps?.getHealthScope();
+        if (!binding || binding.remote || deps?.isDisposed() || ("disabled" in target && target.disabled)) return true;
+        if (!("threadId" in binding.scope) || binding.scope.threadId !== target.getAttribute("data-stall-thread")) return true;
+        const report = narrowStallReport({
+          spinningOn: target.getAttribute("data-stall-summary"),
+          suggestedAction: target.getAttribute("data-stall-action"),
+        });
+        if (!report) return true;
+        const step = {
+          watch: "先核对最近一次操作是否产生新证据，再决定下一步。",
+          surface_needs_you: "列出阻塞点、可选方案和需要我拍板的问题。",
+          switch_approach: "换一种方法验证根因，并说明如何判断是否有效。",
+          continue: "根据已有证据继续推进，给出一个可验证的下一步。",
+        }[report.suggestedAction];
+        const context = report.spinningOn ? `（诊断摘要：${report.spinningOn}）` : "";
+        applyFill(`请暂停重复尝试${context}，总结已排除的原因。${step}`, "纠偏草稿已填入，未发送。", cb);
         return true;
       }
       case "wv-fleet-mode": {

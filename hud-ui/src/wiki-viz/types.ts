@@ -31,7 +31,57 @@ export interface WikiHandoffBrief {
 
 export type FleetLoopMode = "off" | "bounded" | "red_hunter" | "blue_solver";
 export type FleetLoopState = "quiet" | "cruising" | "needs_you" | "held_quota" | "paused_circuit" | "done";
+export type StallSeverity = "ok" | "warn" | "stuck";
+export type StallSuggestedAction = "continue" | "watch" | "surface_needs_you" | "switch_approach";
+export interface StallReport {
+  repeatToolCount: number;
+  repeatErrorCount: number;
+  zeroDiffTurns: number;
+  spinningOn: string;
+  severity: StallSeverity;
+  suggestedAction: StallSuggestedAction;
+}
+export interface AutoloopBudgetState {
+  globalDispatchUsed: number;
+  globalDispatchCap: number;
+  windowStartMs: number;
+  openBlockerDefects: number | null;
+  codegraphCycles: number | null;
+}
+
+function boundedCount(value: unknown, cap: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(cap, Math.max(0, Math.trunc(value))) : 0;
+}
+
+export function narrowStallReport(raw: unknown): StallReport | null {
+  if (!isRec(raw)) return null;
+  const severity = raw["severity"], action = raw["suggestedAction"], summary = raw["spinningOn"];
+  return {
+    repeatToolCount: boundedCount(raw["repeatToolCount"], 999),
+    repeatErrorCount: boundedCount(raw["repeatErrorCount"], 999),
+    zeroDiffTurns: boundedCount(raw["zeroDiffTurns"], 999),
+    spinningOn: typeof summary === "string" ? summary.replace(/\p{Cc}/gu, "").trim().slice(0, 64) : "",
+    severity: severity === "warn" || severity === "stuck" ? severity : "ok",
+    suggestedAction: action === "watch" || action === "surface_needs_you" || action === "switch_approach" ? action : "continue",
+  };
+}
+
+export function narrowAutoloopBudget(raw: unknown): AutoloopBudgetState | null {
+  if (!isRec(raw)) return null;
+  const signal = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
+  return {
+    globalDispatchUsed: boundedCount(raw["globalDispatchUsed"], 9999),
+    globalDispatchCap: boundedCount(raw["globalDispatchCap"], 9999),
+    windowStartMs: boundedCount(raw["windowStartMs"], Number.MAX_SAFE_INTEGER),
+    openBlockerDefects: signal(raw["openBlockerDefects"]),
+    codegraphCycles: signal(raw["codegraphCycles"]),
+  };
+}
+
 export interface FleetLoopViewState {
+  readonly stall?: StallReport | null;
+  readonly stallThreadId?: string;
+  readonly autoloop?: AutoloopBudgetState | null;
   readonly enabled: boolean; readonly scopeReady: boolean; readonly remoteReadonly: boolean;
   readonly globalPaused: boolean; readonly threadMode: FleetLoopMode; readonly fleetState: FleetLoopState;
   readonly holdReason: string | null; readonly idleStallCount: number; readonly boostReworkCount: number;

@@ -1,5 +1,6 @@
 //! V10 Red-Blue Shared SQLite Work Bus + `BootRecovery`.
 
+use crate::autoloop_budget::HubAutoloopBudget;
 use crate::{
     Error, FleetAuditEntry, FleetDispatchPermit, NeedsYouCardInput, NewFleetDispatchInput, Result,
     ScopeKey, Store,
@@ -13,6 +14,7 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use t3_memory::time::now_epoch_ms;
 
 pub const DEFAULT_LEASE_MS: i64 = 30 * 60 * 1000;
@@ -102,6 +104,7 @@ pub struct ClaimWorkItemOptions<'a> {
     pub queue_dispatch: bool,
     pub external_paused: bool,
     pub authoritative_paused: Option<bool>,
+    pub autoloop_budget: Option<Arc<HubAutoloopBudget>>,
 }
 
 impl Default for ClaimWorkItemOptions<'_> {
@@ -113,6 +116,7 @@ impl Default for ClaimWorkItemOptions<'_> {
             queue_dispatch: true,
             external_paused: false,
             authoritative_paused: None,
+            autoloop_budget: None,
         }
     }
 }
@@ -515,10 +519,91 @@ pub fn claim_next_work_item_with_options(
         return Ok(Some((item, None)));
     }
 
+    // Same dispatch policy as whip evaluate: only red_hunter/blue_solver
+    // claimer threads may mint a dispatch, and we check all suppression gates
+    // (paused, inflight_locked, circuit_paused) BEFORE leasing or consuming
+    // the hub-level 24h budget so suppressed claims never burn quota or emit
+    // false budget_exhausted cards.
+    let claimer_row = read_thread_conn(&tx, &canon)?;
+    let claimer_watched = claimer_row.as_ref().is_some_and(|r| r.watched);
+    let mode_allows_dispatch = claimer_row
+        .as_ref()
+        .is_some_and(|r| matches!(r.autopilot_mode.as_str(), "red_hunter" | "blue_solver"));
     let inflight_locked = active_inflight_or_unknown_conn(&tx, project_id, &canon)?.is_some();
-    let circuit_paused =
-        read_thread_conn(&tx, &canon)?.is_some_and(|r| r.fleet_state == "paused_circuit");
-    let permit = if opts.queue_dispatch && !paused && !inflight_locked && !circuit_paused {
+    let circuit_paused = claimer_row
+        .as_ref()
+        .is_some_and(|r| r.fleet_state == "paused_circuit");
+    let can_mint_dispatch = opts.queue_dispatch
+        && mode_allows_dispatch
+        && !paused
+        && !inflight_locked
+        && !circuit_paused;
+    let mut budget_lease = None;
+    let mut budget_exhausted: Option<(i64, i64, i64)> = None;
+    if can_mint_dispatch && let Some(budget) = opts.autoloop_budget.as_ref() {
+        let lease = budget.lease();
+        if lease.allowed() {
+            budget_lease = Some(lease);
+        } else {
+            budget_exhausted = Some((lease.used(), lease.cap(), lease.window_start_ms()));
+        }
+    }
+    if let Some((used, cap, window_start_ms)) = budget_exhausted {
+        let stored = upsert_needs_you_card_conn(
+            &tx,
+            &NeedsYouCardInput {
+                card_id: String::new(),
+                project_id: project_id.to_owned(),
+                scope_key: canon.clone(),
+                thread_id: claimer_thread_id.to_owned(),
+                priority: 0,
+                card_kind: "circuit_break".to_owned(),
+                dedupe_key: format!("budget_exhausted:{canon}"),
+                line1_state: "全局派发预算耗尽 · 24h 自动派发上限已达".to_owned(),
+                line2_blocker: format!(
+                    "自动巡检派发已达 24h 上限 ({used}/{cap}), 本轮工单已认领但未派发; 窗口重置后自动恢复。"
+                ),
+                line3_options: json!([
+                    {"id": "resume", "label": "已知晓，窗口重置后继续"},
+                    {"id": "pause_thread", "label": "保持暂停"}
+                ]),
+                evidence: json!({
+                    "reason": "budget_exhausted",
+                    "globalDispatchUsed": used,
+                    "globalDispatchCap": cap,
+                    "windowStartMs": window_start_ms,
+                    "workItemId": item.id,
+                }),
+            },
+            now,
+            true,
+        )?;
+        insert_audit_conn(
+            &tx,
+            &FleetAuditEntry {
+                id: 0,
+                ts_ms: now,
+                project_id: project_id.to_owned(),
+                scope_key: canon.clone(),
+                initiator_kind: "work_bus".to_owned(),
+                actor_kind: "companion_ember".to_owned(),
+                watched: claimer_watched,
+                action_kind: "work_bus:claim:budget_exhausted".to_owned(),
+                decision: "deferred".to_owned(),
+                detail_json: json!({
+                    "reason": "budget_exhausted",
+                    "globalDispatchUsed": used,
+                    "globalDispatchCap": cap,
+                    "windowStartMs": window_start_ms,
+                    "workItemId": item.id,
+                    "cardId": stored.card_id,
+                })
+                .to_string(),
+            },
+        )?;
+    }
+
+    let permit = if can_mint_dispatch && budget_exhausted.is_none() {
         Some(insert_dispatch_conn(
             &tx,
             &NewFleetDispatchInput {
@@ -535,7 +620,7 @@ pub fn claim_next_work_item_with_options(
         None
     };
 
-    let watched = read_thread_conn(&tx, &canon)?.is_some_and(|r| r.watched);
+    let watched = claimer_watched;
     insert_audit_conn(
         &tx,
         &FleetAuditEntry {
@@ -561,6 +646,11 @@ pub fn claim_next_work_item_with_options(
     )?;
 
     tx.commit()?;
+    if permit.is_some()
+        && let Some(lease) = budget_lease
+    {
+        lease.commit_consume()?;
+    }
     Ok(Some((item, permit)))
 }
 

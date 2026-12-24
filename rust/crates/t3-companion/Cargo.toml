@@ -13,6 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+t3-codegraph.workspace = true
 t3-core.workspace = true
 t3-memory.workspace = true
 t3-protocol.workspace = true

@@ -47,6 +47,30 @@ fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|v| !v.trim().is_empty())
         .ok_or(Error::Invalid)
 }
+/// Deterministic stall projection for `companion:thread:state`: assembled
+/// from the fleet thread row for this exact scope (never another scope's),
+/// or `null` when no fleet row exists. Only the free-text `spinningOn`
+/// field passes through the vault sanitizer; protocol enums (`severity`,
+/// `suggestedAction`) are emitted verbatim so a custom block word can never
+/// rewrite them or fail the whole state response with REDACTION_BLOCKED.
+fn stall_value_for(db: &mut Store, scope: &ScopeKey) -> Result<Value> {
+    let canon = scope.canonical()?;
+    let Some(row) = db.fleet_thread(&canon)? else {
+        return Ok(Value::Null);
+    };
+    let spinning_on = match db.session(scope) {
+        Ok(session) => sanitize_stall_text(session, &row.spinning_on),
+        Err(_) => stall_text_fallback(&row.spinning_on),
+    };
+    Ok(json!({
+        "repeatToolCount": row.repeat_tool_count,
+        "repeatErrorCount": row.repeat_error_count,
+        "zeroDiffTurns": row.zero_diff_turns,
+        "spinningOn": spinning_on,
+        "severity": StallSeverity::from_stored(&row.stall_severity).as_str(),
+        "suggestedAction": row.suggested_action,
+    }))
+}
 const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(3);
 const MAX_IPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -140,6 +164,29 @@ impl ThreadState {
     }
     pub(super) fn l2_authorized(&self) -> bool {
         self.supervision_level == SupervisionLevel::L2
+    }
+}
+
+/// Defense-in-depth sanitizer for the free-text stall projection
+/// (`spinning_on`): strip control characters, then run the scope vault.
+/// Blocked (or any vault) errors degrade to `"[redacted]"` — this helper
+/// never propagates an error and never leaks plaintext, so callers can use
+/// it on both the write path and every outbound RPC path. Output is capped
+/// at 64 characters on a char boundary.
+fn sanitize_stall_text(session: &mut SessionVault, raw: &str) -> String {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    match session.clean(stripped.trim()) {
+        Ok(clean) => clean.chars().take(64).collect(),
+        Err(_) => "[redacted]".to_owned(),
+    }
+}
+
+fn stall_text_fallback(raw: &str) -> String {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    if stripped.trim().is_empty() {
+        String::new()
+    } else {
+        "[redacted]".to_owned()
     }
 }
 
@@ -322,6 +369,7 @@ pub struct Service {
     fleet_paused: Arc<AtomicBool>,
     fleet_auth_generation: Arc<AtomicI64>,
     fleet_global_lock: Mutex<()>,
+    autoloop_budget: Arc<HubAutoloopBudget>,
 }
 impl Service {
     pub fn new(hub: &Path, runner: Arc<dyn CompanionRunner>) -> Result<Self> {
@@ -386,6 +434,7 @@ impl Service {
             fleet_paused: Arc::new(AtomicBool::new(initial_fleet_paused)),
             fleet_auth_generation: Arc::new(AtomicI64::new(initial_auth_generation)),
             fleet_global_lock: Mutex::default(),
+            autoloop_budget: Arc::new(HubAutoloopBudget::load(hub)),
         })
     }
     pub fn wait_for_connect_mirrors(&self) {
@@ -1436,8 +1485,9 @@ impl Service {
                         self.remove_remote_prewarm(scope);
                     }
                 }
+                let stall = stall_value_for(db, scope)?;
                 Ok(
-                    json!({"protocolVersion":3,"riskAlert":wiki::alert(db,scope)?,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"workingState":working_state,"lockedConstraints":locked_constraints,"tabSuggestion":tab_suggestion,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising(),"supervisionLevel":state.supervision_level.as_str(),"manualStopped":session.manual_stopped(),"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id)}),
+                    json!({"protocolVersion":3,"riskAlert":wiki::alert(db,scope)?,"sessionRevision":session.revision,"generation":session.generation,"modelOverride":session.model,"workingState":working_state,"lockedConstraints":locked_constraints,"tabSuggestion":tab_suggestion,"grill":grill_state,"pendingL2":session.l2["pendingAttempt"],"authGeneration":session.l2["authGeneration"],"strategySummary":{"mode":c["mode"],"revision":c["revision"],"count":c["items"].as_array().map(Vec::len),"ephemeral":!local},"ctoMode":local.then(||if c["mode"]=="active"{"explore"}else{"milestone"}),"lastMessageAtMs":last_message_at_ms,"advisorHint":hint,"observations":observations,"workspaceSummary":summary,"sync":state.report,"analyzedThrough":session.analyzed,"revision":db.revision(scope)?,"supervising":state.supervising(),"supervisionLevel":state.supervision_level.as_str(),"manualStopped":session.manual_stopped(),"rounds":session.rounds(),"muted":cfg.muted_threads.contains(&scope.thread_id),"stall":stall}),
                 )
             }
             "companion:chat:history" => {
@@ -1702,6 +1752,7 @@ mod tests {
             connect_mirror: Default::default(),
             fleet_paused: Default::default(),
             fleet_auth_generation: Arc::new(AtomicI64::new(1)),
+            autoloop_budget: Arc::new(HubAutoloopBudget::in_memory(20)),
             fleet_global_lock: Mutex::default(),
         };
         let mut state = ThreadState {
@@ -1724,6 +1775,101 @@ mod tests {
             assert_eq!(rows.len() < 16, truncated);
             assert_eq!(out["truncated"], truncated);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn thread_state_stall_value_mirrors_scope_row_or_null() -> Result<()> {
+        let scope = ScopeKey::new("local", "proj-a", "wt-1", "thread-1")?;
+        let other = ScopeKey::new("local", "proj-a", "wt-1", "thread-2")?;
+        let mut db = Store::in_memory(Config::default())?;
+        // No fleet row for this scope: stall projects as null.
+        assert_eq!(stall_value_for(&mut db, &scope)?, Value::Null);
+
+        let canon = scope.canonical()?;
+        db.upsert_fleet_thread(&FleetThreadRow::new("proj-a", &canon, "thread-1"))?;
+        let report = StallReport {
+            repeat_tool_count: 4,
+            repeat_error_count: 2,
+            zero_diff_turns: 2,
+            spinning_on: "cargo test".to_owned(),
+            severity: StallSeverity::Warn,
+            suggested_action: "surface_needs_you".to_owned(),
+        };
+        assert!(db.write_stall_report(&canon, &report, 1234)?);
+        let value = stall_value_for(&mut db, &scope)?;
+        assert_eq!(value["repeatToolCount"], 4);
+        assert_eq!(value["repeatErrorCount"], 2);
+        assert_eq!(value["zeroDiffTurns"], 2);
+        assert_eq!(value["spinningOn"], "cargo test");
+        assert_eq!(value["severity"], "warn");
+        assert_eq!(value["suggestedAction"], "surface_needs_you");
+        // A different scope never inherits this scope's stall projection.
+        assert_eq!(stall_value_for(&mut db, &other)?, Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_stall_text_masks_blocks_and_truncates_without_error() -> Result<()> {
+        use crate::redact::{Action, Rule, Word};
+        let masked_term = "proj-internal-codename-7742";
+        let cfg = Config {
+            words: vec![Word {
+                text: masked_term.to_owned(),
+                any_case: false,
+                whole_word: false,
+            }],
+            rules: vec![Rule::Regex {
+                pattern: "FORBIDDEN_TAG_\\S+".to_owned(),
+                action: Action::Block,
+            }],
+            ..Config::default()
+        };
+        let mut vault = SessionVault::new(cfg)?;
+        // Masked custom word never survives in plaintext.
+        let masked = sanitize_stall_text(&mut vault, &format!("cmd {masked_term} end"));
+        assert!(!masked.contains(masked_term), "{masked}");
+        // Blocked content degrades to the safe placeholder, never an error.
+        let blocked = sanitize_stall_text(&mut vault, "FORBIDDEN_TAG_9901_alpha");
+        assert_eq!(blocked, "[redacted]");
+        // Control characters are stripped before cleaning.
+        assert_eq!(sanitize_stall_text(&mut vault, "a\u{0007}b\tc"), "abc");
+        // Truncation is by chars, not bytes.
+        let long = sanitize_stall_text(&mut vault, &"界".repeat(100));
+        assert_eq!(long.chars().count(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn stall_value_preserves_protocol_enums_when_block_word_matches() -> Result<()> {
+        use crate::redact::{Action, Rule};
+        let cfg = Config {
+            rules: vec![Rule::Regex {
+                pattern: "watch".to_owned(),
+                action: Action::Block,
+            }],
+            ..Config::default()
+        };
+        let scope = ScopeKey::new("local", "proj-a", "wt-1", "thread-1")?;
+        let mut db = Store::in_memory(cfg)?;
+        let canon = scope.canonical()?;
+        db.upsert_fleet_thread(&FleetThreadRow::new("proj-a", &canon, "thread-1"))?;
+        let report = StallReport {
+            repeat_tool_count: 3,
+            repeat_error_count: 0,
+            zero_diff_turns: 0,
+            spinning_on: "watch cargo test".to_owned(),
+            severity: StallSeverity::Warn,
+            suggested_action: "watch".to_owned(),
+        };
+        assert!(db.write_stall_report(&canon, &report, 5)?);
+        // Must succeed (no REDACTION_BLOCKED propagation) and keep enums raw,
+        // even though the custom block word matches both spinning text and
+        // the suggested action literal.
+        let value = stall_value_for(&mut db, &scope)?;
+        assert_eq!(value["severity"], "warn");
+        assert_eq!(value["suggestedAction"], "watch");
+        assert_eq!(value["spinningOn"], "[redacted]");
         Ok(())
     }
 }

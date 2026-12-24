@@ -243,6 +243,15 @@ export function renderFleetDrawerHtml(model: FleetDrawerRenderModel): string {
   });
   const busBarHtml = workBusEnabled === true ? renderWorkBusBarHtml(workBus) : "";
 
+  const budget = snapshot?.autoloop;
+  const stuck = snapshot?.threads.filter(row => row.stallSeverity === "stuck") ?? [];
+  const statusHtml = budget || stuck.length
+    ? `<div class="t3-fleet-stats" role="status">` +
+      (budget ? `<span>${escapeFleetHtml(`24h 预算 ${budget.globalDispatchUsed}/${budget.globalDispatchCap}`)}</span>` +
+        (budget.globalDispatchUsed >= budget.globalDispatchCap ? `<strong>${escapeFleetHtml("24h 预算已达上限")}</strong>` : "") : "") +
+      (stuck.length ? `<span class="t3-fleet-count is-alert" title="${escapeFleetHtml(stuck.map(row => shortThread(row.threadId)).join("、"))}">${escapeFleetHtml(`打转 ${stuck.length}`)}</span>` : "") +
+      `</div>` : "";
+
   const statsHtml = stats
     ? `<div class="t3-fleet-stats">` +
       `<span>总 ${stats.total}</span><span>安静 ${stats.quiet}</span><span>巡航 ${stats.cruising}</span>` +
@@ -274,6 +283,7 @@ export function renderFleetDrawerHtml(model: FleetDrawerRenderModel): string {
     `</div>` +
     `</header>` +
     banners.join("") +
+    statusHtml +
     modeBarHtml +
     busBarHtml +
     statsHtml +

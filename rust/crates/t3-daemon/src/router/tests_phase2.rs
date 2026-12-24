@@ -954,3 +954,27 @@ fn memory_candidate_review_strips_companion_scope_fields_and_blocks_remote_write
     }
     Ok(())
 }
+
+#[test]
+fn remote_fleet_evaluate_and_set_mode_stay_readonly() -> T3Result<()> {
+    use t3_plugin_host::InstallRequest;
+    let dir = TestDir::new("fleet-remote")?;
+    let router = phase1_router(&dir)?;
+    router
+        .plugin_host
+        .install(InstallRequest {
+            id: Some("t3-hub-companion".into()),
+            ..Default::default()
+        })
+        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+    router
+        .plugin_host
+        .set_enabled("t3-hub-companion", true)
+        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+
+    for op in ["companion:fleet:evaluate", "companion:fleet:setMode"] {
+        let remote = router.dispatch(op, json!({"remote": true}), false);
+        assert_eq!(remote["code"], "REMOTE_READONLY", "{op} {remote}");
+    }
+    Ok(())
+}

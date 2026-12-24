@@ -699,3 +699,64 @@ test("V11-08: BLOCK #2 askSideChat / runWeapon / fillDraft never hijack activePa
     eq(rpcCalls(h, "companion:analyze").length, 0);
   }
 });
+
+test("Phase 2 narrows diagnostic enums, counters, summary and nullable inspection signals", () => {
+  const { narrowStallReport, narrowAutoloopBudget } = require("../hud-ui/src/wiki-viz/types.ts");
+  for (const bad of [null, undefined, 1, [], "bad"]) {
+    eq(narrowStallReport(bad), null);
+    eq(narrowAutoloopBudget(bad), null);
+  }
+  deep(narrowStallReport({ repeatToolCount: 5000, repeatErrorCount: -1, zeroDiffTurns: 7.7,
+    spinningOn: "\x00A\n\x7f\x85" + "字".repeat(100), severity: "danger", suggestedAction: "<img src=x onerror=1>" }),
+    { repeatToolCount: 999, repeatErrorCount: 0, zeroDiffTurns: 7, spinningOn: "A" + "字".repeat(63),
+      severity: "ok", suggestedAction: "continue" });
+  for (const bad of [null, undefined, -1, 2.5, Infinity, NaN, "0", false]) {
+    deep(narrowAutoloopBudget({ globalDispatchUsed: 10000, globalDispatchCap: -1, openBlockerDefects: bad, codegraphCycles: bad }),
+      { globalDispatchUsed: 9999, globalDispatchCap: 0, windowStartMs: 0, openBlockerDefects: null, codegraphCycles: null });
+  }
+  const budget = { globalDispatchUsed: 2, globalDispatchCap: 8, windowStartMs: 1234567890123, openBlockerDefects: 0, codegraphCycles: 3 };
+  deep(narrowAutoloopBudget(budget), budget);
+});
+
+for (const severity of ["warn", "stuck"]) {
+  test(`Phase 2 ${severity} uses current thread, escapes summaries and fills only, without RPC`, async (t) => {
+    const snap = sampleFleetSnapshot({ autoloop: { globalDispatchUsed: 8, globalDispatchCap: 8, openBlockerDefects: null } });
+    Object.assign(snap.threads[0], { stallSeverity: severity, repeatToolCount: 4, repeatErrorCount: 3, zeroDiffTurns: 2,
+      spinningOn: "测试 <img src=x onerror=1>", suggestedAction: severity === "warn" ? "<img src=x onerror=2>" : "switch_approach" });
+    snap.threads.unshift({ ...snap.threads[0], threadId: "other", spinningOn: "其他线程" });
+    const { h, m } = await mountWithWiki(t, a => a === "companion:fleet:snapshot" ? snap : null, { fleet: true, whipEngine: true });
+    openBubble(h);
+    await sleep(30);
+    navTo(h, "loop");
+    await sleep(20);
+    const slot = bubble(h).querySelector(".t3-comp-page-slot");
+    includes(slot.innerHTML, severity === "warn" ? "预警" : "疑似打转", "重复工具 4", "重复报错 3", "零变更回合 2",
+      "&lt;img src=x onerror=1&gt;", "8 / 8", "24h 预算已达上限", "阻断缺陷：—", "依赖环：—", "填入纠偏草稿");
+    excludes(slot.innerHTML, "<img src=x", "onerror=2", "其他线程", "阻断缺陷：0", "依赖环：0");
+    const before = h.calls.length, edits = m.calls.dispatch.length;
+    clickAction(h, slot, "wv-stall-fill");
+    await flushRpc();
+    eq(m.calls.dispatch.length, edits + 1);
+    includes(m.calls.dispatch.at(-1).text, "测试", severity === "stuck" ? "换一种" : "继续");
+    eq(h.calls.length, before);
+  });
+}
+
+test("Phase 2 disabled or remote correction clicks cannot fill or send, including a stale local button", () => {
+  const { buildSync } = require("../hud-ui/node_modules/esbuild");
+  const bundle = buildSync({ stdin: { contents: 'export * from "./loop-view"; export * from "./controller";',
+    resolveDir: WIKI_VIZ_DIR }, bundle: true, write: false, format: "cjs" });
+  const mod = { exports: {} };
+  vm.runInNewContext(bundle.outputFiles[0].text, { module: mod });
+  const { createWikiVizState, renderLoopControlPageHtml } = mod.exports;
+  for (const remote of [true, false]) {
+    const fleetState = { enabled: remote, scopeReady: true, stall: { severity: "warn", spinningOn: "test", suggestedAction: "watch" } };
+    const html = renderLoopControlPageHtml({ remote, fleetState }, zh => zh, String);
+    assert.match(html, /data-bubble-action="wv-stall-fill"[^>]* disabled/);
+    assert.match(html, /<button type="button"[^>]*data-bubble-action="wv-stall-fill"[^>]* disabled>填入纠偏草稿<\/button>/);
+    assert.match(html, /<h3>防打转诊断 & Autoloop 预算<\/h3>/);
+    const ctrl = createWikiVizState({ getHealthScope: () => ({ remote, scope: { threadId: "t1" } }), isDisposed: () => false });
+    const target = { disabled: !remote, getAttribute: key => key === "data-stall-thread" ? "t1" : "watch" };
+    eq(ctrl.handleAction("wv-stall-fill", target, {}), true);
+  }
+});

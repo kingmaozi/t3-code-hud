@@ -16579,3 +16579,27 @@ test("Phase 1 deslop and defect drafts only fill the composer", async t => {
   includes(m.calls.dispatch.at(-1).text, "修复上线欠债", "(d)");
   eq(h.calls.slice(start).filter(c => /:ask|:send|:analyze/.test(c.action)).length, 0);
 });
+
+test("Phase 2 Fleet drawer escapes untrusted thread data, handles legacy rows and exhausted budget", () => {
+  const { buildSync } = require("../hud-ui/node_modules/esbuild");
+  const bundle = buildSync({ stdin: { contents: 'export * from "./fleet-types"; export * from "./drawer-render";',
+    resolveDir: path.join(REPO, "hud-ui/src/fleet") }, bundle: true, write: false, format: "cjs" });
+  const mod = { exports: {} };
+  vm.runInNewContext(bundle.outputFiles[0].text, { module: mod });
+  const { narrowFleetSnapshot, renderFleetDrawerHtml } = mod.exports;
+  const row = { scopeKey: "s", projectId: "p", threadId: "t", autopilotMode: "off", modelTier: "unknown", fleetState: "quiet" };
+  const evil = '<img src=x onerror="boom">';
+  const snapshot = narrowFleetSnapshot({ globalPaused: false, cards: [], threads: [row,
+    { ...row, threadId: evil, spinningOn: evil, suggestedAction: evil, stallSeverity: "stuck" }],
+    autoloop: { globalDispatchUsed: 9, globalDispatchCap: 8 } });
+  const legacy = snapshot.threads[0];
+  assert.deepEqual([legacy.stallSeverity, legacy.suggestedAction, legacy.spinningOn, legacy.repeatToolCount,
+    legacy.repeatErrorCount, legacy.zeroDiffTurns, legacy.stallUpdatedAtMs], ["ok", "continue", "", 0, 0, 0, 0]);
+  assert.equal(snapshot.threads[1].suggestedAction, "continue");
+  const html = renderFleetDrawerHtml({ snapshot, scope: null, busyKeys: new Set() });
+  assert.match(html, /24h 预算 9\/8/);
+  assert.match(html, /role="status"><span>24h 预算 9\/8<\/span>/);
+  assert.match(html, /24h 预算已达上限/);
+  assert.match(html, /打转/);
+  assert.doesNotMatch(html, /<img|onerror="boom"/);
+});

@@ -1,6 +1,7 @@
 //! V9 Whip Engine: Non-exempt redline guard, 5 deterministic circuit breakers,
 //! verified headless dispatch permit issuance, and zero-delta periodic `/grill-me` & `/boost`.
 
+use crate::autoloop_budget::HubAutoloopBudget;
 use crate::{
     FleetAuditEntry, FleetDispatchPermit, FleetThreadRow, NeedsYouCard, NeedsYouCardInput,
     NewFleetDispatchInput, Result, ScopeKey, Store,
@@ -32,6 +33,10 @@ fn default_model_tier() -> String {
 
 fn default_autopilot_mode() -> String {
     "off".to_owned()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Deterministic, case-insensitive redline detector blocking high-risk whip instructions
@@ -309,6 +314,11 @@ pub struct WhipEvalInput {
     pub boost_rework_count: Option<i64>,
     #[serde(default)]
     pub has_bloat_signal: bool,
+    /// Server-enforced dispatch permission. The fleet RPC handler derives it
+    /// from the stored autopilot mode (`red_hunter`/`blue_solver` only) and
+    /// ignores any client-supplied value; `bounded` stays read-only.
+    #[serde(default = "default_true")]
+    pub allow_dispatch: bool,
 }
 
 #[allow(clippy::large_enum_variant, reason = "permit inline per API contract")]
@@ -337,6 +347,10 @@ pub enum WhipDecision {
     DispatchQueued {
         permit: FleetDispatchPermit,
     },
+    BudgetExhausted {
+        used: i64,
+        cap: i64,
+    },
 }
 
 impl WhipDecision {
@@ -351,6 +365,7 @@ impl WhipDecision {
             Self::Completed => "completed",
             Self::DeferredRedline { .. } => "deferred_redline",
             Self::DispatchQueued { .. } => "dispatch_queued",
+            Self::BudgetExhausted { .. } => "budget_exhausted",
         }
     }
 
@@ -415,13 +430,14 @@ fn write_whip_baseline_conn(
 }
 
 pub fn evaluate_whip_step(store: &mut Store, input: &WhipEvalInput) -> Result<WhipDecision> {
-    evaluate_whip_step_with_pause(store, input, None)
+    evaluate_whip_step_with_pause(store, input, None, None)
 }
 
 pub fn evaluate_whip_step_with_pause(
     store: &mut Store,
     input: &WhipEvalInput,
     authoritative_paused: Option<bool>,
+    hub_budget: Option<&HubAutoloopBudget>,
 ) -> Result<WhipDecision> {
     let project_id = require_non_empty(&input.project_id)?;
     let scope_key = require_non_empty(&input.scope_key)?;
@@ -728,6 +744,7 @@ pub fn evaluate_whip_step_with_pause(
         row.last_diff_hash.clone_from(&input.diff_hash);
         row.last_test_sig.clone_from(&input.test_sig);
         row.idle_stall_count = 0;
+        row.sync_stall_from_idle();
         row.hold_reason = None;
         row.fleet_state = "done".to_owned();
         row.updated_at_ms = now;
@@ -764,8 +781,104 @@ pub fn evaluate_whip_step_with_pause(
         return Ok(WhipDecision::Completed);
     }
 
-    // Breaker 1: Progress Fingerprint Stall — NO arbitrary total step cap!
     let progressed = input.diff_hash != prev_diff_hash || input.test_sig != prev_test_sig;
+    let base_prompt = match clean_candidate {
+        Some(p) => p.to_owned(),
+        None => format!(
+            "请继续推进剩余 {} 个待完成步骤，并运行定向验收测试确认进展。",
+            input.plan_pending_steps.max(1)
+        ),
+    };
+
+    // Hub-level 24h dispatch budget gate (checked BEFORE Breaker 1 stall increment):
+    // When global budget is exhausted, this thread receives no dispatch/steer, so
+    // non-progressed turns MUST NOT increment `idle_stall_count` or trip
+    // `paused_circuit` (`stall_limit`) — preserving automatic recovery once the
+    // 24h window resets. Redline hits on `base_prompt` still take precedence.
+    // `None` (direct legacy callers) means unlimited.
+    let budget_lease = if input.allow_dispatch {
+        hub_budget.map(|budget| budget.lease())
+    } else {
+        None
+    };
+    if let Some(lease) = &budget_lease
+        && !lease.allowed()
+        && detect_whip_redline(&base_prompt).is_none()
+    {
+        let used = lease.used();
+        let cap = lease.cap();
+        let window_start_ms = lease.window_start_ms();
+        if progressed {
+            row.idle_stall_count = 0;
+            row.sync_stall_from_idle();
+        }
+        row.last_seq = input.seq;
+        row.last_diff_hash.clone_from(&input.diff_hash);
+        row.last_test_sig.clone_from(&input.test_sig);
+        row.updated_at_ms = now;
+        write_thread_conn(&tx, &row)?;
+        write_whip_baseline_conn(
+            &tx,
+            scope_key,
+            input.seq,
+            &input.diff_hash,
+            &input.test_sig,
+            now,
+        )?;
+        let stored = upsert_needs_you_card_conn(
+            &tx,
+            &NeedsYouCardInput {
+                card_id: String::new(),
+                project_id: project_id.to_owned(),
+                scope_key: scope_key.to_owned(),
+                thread_id: thread_id.to_owned(),
+                priority: 0,
+                card_kind: "circuit_break".to_owned(),
+                dedupe_key: format!("budget_exhausted:{scope_key}"),
+                line1_state: "全局派发预算耗尽 · 24h 自动派发上限已达".to_owned(),
+                line2_blocker: format!(
+                    "自动巡检派发已达 24h 上限 ({used}/{cap}), 本轮未派发; 窗口重置后自动恢复。"
+                ),
+                line3_options: json!([
+                    {"id": "resume", "label": "已知晓，窗口重置后继续"},
+                    {"id": "pause_thread", "label": "保持暂停"}
+                ]),
+                evidence: json!({
+                    "reason": "budget_exhausted",
+                    "globalDispatchUsed": used,
+                    "globalDispatchCap": cap,
+                    "windowStartMs": window_start_ms,
+                }),
+            },
+            now,
+            true,
+        )?;
+        insert_audit_conn(
+            &tx,
+            &FleetAuditEntry {
+                id: 0,
+                ts_ms: now,
+                project_id: project_id.to_owned(),
+                scope_key: scope_key.to_owned(),
+                initiator_kind: "fleet_scheduler".to_owned(),
+                actor_kind: "companion_ember".to_owned(),
+                watched: input.watched,
+                action_kind: "whip_eval:budget_exhausted".to_owned(),
+                decision: "deferred".to_owned(),
+                detail_json: json!({
+                    "globalDispatchUsed": used,
+                    "globalDispatchCap": cap,
+                    "windowStartMs": window_start_ms,
+                    "cardId": stored.card_id,
+                })
+                .to_string(),
+            },
+        )?;
+        tx.commit()?;
+        return Ok(WhipDecision::BudgetExhausted { used, cap });
+    }
+
+    // Breaker 1: Progress Fingerprint Stall — NO arbitrary total step cap!
     if progressed {
         row.idle_stall_count = 0;
     } else {
@@ -774,6 +887,9 @@ pub fn evaluate_whip_step_with_pause(
     row.last_seq = input.seq;
     row.last_diff_hash.clone_from(&input.diff_hash);
     row.last_test_sig.clone_from(&input.test_sig);
+    // Keep the stall projection in the same transaction as the idle-counter
+    // update (Breaker 1 below flips severity to stuck/switch_approach).
+    row.sync_stall_from_idle();
 
     if row.idle_stall_count >= CIRCUIT_STALL_THRESHOLD {
         row.fleet_state = "paused_circuit".to_owned();
@@ -848,14 +964,6 @@ pub fn evaluate_whip_step_with_pause(
         });
     }
 
-    let base_prompt = match clean_candidate {
-        Some(p) => p.to_owned(),
-        None => format!(
-            "请继续推进剩余 {} 个待完成步骤，并运行定向验收测试确认进展。",
-            input.plan_pending_steps.max(1)
-        ),
-    };
-
     let effective_prompt = if row.idle_stall_count == STEER_STALL_THRESHOLD {
         format!(
             "[Companion Steer] [Companion Steer · 连续 2 轮无实质进展，禁止重复原思路] 请立即停止重复前两轮未产生 diff/测试进展的方案，先重新定位根因并切换实现策略：{base_prompt}"
@@ -928,6 +1036,90 @@ pub fn evaluate_whip_step_with_pause(
         return Ok(WhipDecision::DeferredRedline { rule });
     }
 
+    // Bounded read-only gate: the server maps `bounded` to
+    // allow_dispatch=false (client-supplied values are ignored). Never mint a
+    // permit and never insert a dispatch row; at the stall==2 steer point,
+    // surface a read-only NeedsYou card instead of dispatching.
+    if !input.allow_dispatch {
+        row.updated_at_ms = now;
+        write_thread_conn(&tx, &row)?;
+        write_whip_baseline_conn(
+            &tx,
+            scope_key,
+            input.seq,
+            &input.diff_hash,
+            &input.test_sig,
+            now,
+        )?;
+        let steer_card_id = if row.idle_stall_count == STEER_STALL_THRESHOLD {
+            let stored = upsert_needs_you_card_conn(
+                &tx,
+                &NeedsYouCardInput {
+                    card_id: String::new(),
+                    project_id: project_id.to_owned(),
+                    scope_key: scope_key.to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    priority: 0,
+                    card_kind: "circuit_break".to_owned(),
+                    dedupe_key: format!("stall_limit:{scope_key}"),
+                    line1_state: format!(
+                        "空转提醒 · 连续 {} 轮无实质进展（bounded 只读，未派发）",
+                        row.idle_stall_count
+                    ),
+                    line2_blocker: format!(
+                        "线程 {thread_id} 已连续 {} 轮未推进代码或测试指纹，当前 bounded 模式仅提醒不自动派发，请手动调整方向。",
+                        row.idle_stall_count
+                    ),
+                    line3_options: json!([
+                        {"id": "resume", "label": "我已调整方向，继续观察"},
+                        {"id": "pause_thread", "label": "保持暂停"}
+                    ]),
+                    evidence: json!({
+                        "reason": "stall_limit",
+                        "boundedReadonly": true,
+                        "idleStallCount": row.idle_stall_count,
+                        "seq": input.seq,
+                        "diffHash": input.diff_hash,
+                        "testSig": input.test_sig,
+                        "openGapsHash": input.open_gaps_hash,
+                    }),
+                },
+                now,
+                true,
+            )?;
+            stored.card_id
+        } else {
+            String::new()
+        };
+        insert_audit_conn(
+            &tx,
+            &FleetAuditEntry {
+                id: 0,
+                ts_ms: now,
+                project_id: project_id.to_owned(),
+                scope_key: scope_key.to_owned(),
+                initiator_kind: "fleet_scheduler".to_owned(),
+                actor_kind: "companion_ember".to_owned(),
+                watched: input.watched,
+                action_kind: "whip_eval:bounded_no_dispatch".to_owned(),
+                decision: "skipped_zero_delta".to_owned(),
+                detail_json: json!({
+                    "idleStallCount": row.idle_stall_count,
+                    "seq": input.seq,
+                    "cardId": steer_card_id,
+                })
+                .to_string(),
+            },
+        )?;
+        tx.commit()?;
+        return Ok(WhipDecision::SkippedZeroDelta);
+    }
+
+    // Budget lease was acquired and checked BEFORE Breaker 1 above; if we reach
+    // here, `budget_lease` is either `None` (unlimited legacy caller) or
+    // `Some(lease)` with `lease.allowed() == true`, and will be committed ONLY
+    // after the SQLite transaction below succeeds.
+
     // Issue Verified Headless Dispatch Permit.
     let permit = insert_dispatch_conn(
         &tx,
@@ -983,6 +1175,9 @@ pub fn evaluate_whip_step_with_pause(
     )?;
 
     tx.commit()?;
+    if let Some(lease) = budget_lease {
+        lease.commit_consume()?;
+    }
     Ok(WhipDecision::DispatchQueued { permit })
 }
 
@@ -1256,4 +1451,269 @@ pub fn evaluate_periodic_skills_with_pause(
 
     tx.commit()?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Error};
+    use t3_memory::time::now_epoch_ms;
+
+    const SCOPE: &str = "local:proj-a::wt-1:thread-1";
+
+    fn eval_input(seq: i64, diff_hash: &str, mode: &str, allow_dispatch: bool) -> WhipEvalInput {
+        WhipEvalInput {
+            project_id: "proj-a".to_owned(),
+            scope_key: SCOPE.to_owned(),
+            thread_id: "thread-1".to_owned(),
+            watched: false,
+            model_tier: "unlimited".to_owned(),
+            autopilot_mode: mode.to_owned(),
+            seq,
+            diff_hash: diff_hash.to_owned(),
+            test_sig: "test-1".to_owned(),
+            open_gaps_hash: String::new(),
+            plan_pending_steps: 2,
+            has_verified_test_pass: false,
+            quota_remaining_pct: None,
+            candidate_prompt: Some(
+                "Continue the implementation and run the targeted tests.".to_owned(),
+            ),
+            work_item_id: None,
+            grill_commit_delta: None,
+            touches_sensitive_boundary: false,
+            boost_rework_count: None,
+            has_bloat_signal: false,
+            allow_dispatch,
+        }
+    }
+
+    fn dispatch_count(store: &Store) -> Result<i64> {
+        Ok(store
+            .db
+            .query_row("SELECT COUNT(*) FROM companion_fleet_dispatches", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    fn card_count(store: &Store, dedupe_key: &str) -> Result<i64> {
+        Ok(store.db.query_row(
+            "SELECT COUNT(*) FROM companion_needs_you WHERE dedupe_key = ?1 AND status = 'open'",
+            [dedupe_key],
+            |r| r.get(0),
+        )?)
+    }
+
+    #[test]
+    fn allow_dispatch_defaults_true_for_legacy_payloads() -> Result<()> {
+        let parsed: WhipEvalInput = serde_json::from_value(serde_json::json!({
+            "projectId": "proj-a",
+            "scopeKey": SCOPE,
+            "threadId": "thread-1"
+        }))
+        .map_err(|_| Error::Invalid)?;
+        assert!(parsed.allow_dispatch);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_never_dispatches_and_steer_surfaces_readonly_card() -> Result<()> {
+        let mut store = Store::in_memory(Config::default())?;
+        // Progressed first turn: still zero dispatch in bounded/read-only.
+        let first = evaluate_whip_step(&mut store, &eval_input(1, "diff-a", "bounded", false))?;
+        assert_eq!(first, WhipDecision::SkippedZeroDelta);
+        let second = evaluate_whip_step(&mut store, &eval_input(2, "diff-a", "bounded", false))?;
+        assert_eq!(second, WhipDecision::SkippedZeroDelta);
+        // Third turn hits the stall==2 steer point: card only, no dispatch.
+        let third = evaluate_whip_step(&mut store, &eval_input(3, "diff-a", "bounded", false))?;
+        assert_eq!(third, WhipDecision::SkippedZeroDelta);
+        assert_eq!(dispatch_count(&store)?, 0);
+        assert_eq!(card_count(&store, &format!("stall_limit:{SCOPE}"))?, 1);
+        let row = store.fleet_thread(SCOPE)?.ok_or(Error::Invalid)?;
+        assert_eq!(row.idle_stall_count, 2);
+        assert_ne!(row.fleet_state, "paused_circuit");
+        assert_eq!(row.fleet_state, "needs_you");
+        Ok(())
+    }
+
+    #[test]
+    fn budget_exhaustion_blocks_dispatch_without_circuit_trip() -> Result<()> {
+        let mut store = Store::in_memory(Config::default())?;
+        let budget = HubAutoloopBudget::in_memory(1);
+        let eval = |store: &mut Store, seq: i64, diff: &str, mode: &str| {
+            evaluate_whip_step_with_pause(
+                store,
+                &eval_input(seq, diff, mode, true),
+                None,
+                Some(&budget),
+            )
+        };
+        let queued = eval(&mut store, 1, "diff-a", "red_hunter")?;
+        assert!(
+            matches!(queued, WhipDecision::DispatchQueued { .. }),
+            "{queued:?}"
+        );
+        assert_eq!(dispatch_count(&store)?, 1);
+        assert_eq!(budget.snapshot().used, 1);
+
+        // 4 consecutive non-progressed evaluations while exhausted MUST keep
+        // returning BudgetExhausted without incrementing idle_stall_count or
+        // tripping paused_circuit (stall_limit).
+        for seq in 2..=5 {
+            let blocked = eval(&mut store, seq, "diff-a", "red_hunter")?;
+            assert_eq!(blocked, WhipDecision::BudgetExhausted { used: 1, cap: 1 });
+            assert_eq!(blocked.kind_str(), "budget_exhausted");
+            assert_eq!(dispatch_count(&store)?, 1);
+            let row = store.fleet_thread(SCOPE)?.ok_or(Error::Invalid)?;
+            assert_ne!(row.fleet_state, "paused_circuit");
+            assert_eq!(
+                row.idle_stall_count, 0,
+                "budget-throttled turn seq={seq} must not increment idle_stall_count"
+            );
+            assert_eq!(row.stall_severity, "ok");
+        }
+        assert_eq!(card_count(&store, &format!("budget_exhausted:{SCOPE}"))?, 1);
+
+        // A progressed turn still cannot dispatch past the exhausted cap,
+        // and the failed attempts never burn quota.
+        let still = eval(&mut store, 6, "diff-b", "blue_solver")?;
+        assert_eq!(still.kind_str(), "budget_exhausted");
+        assert_eq!(dispatch_count(&store)?, 1);
+        assert_eq!(budget.snapshot().used, 1);
+        assert_eq!(budget.snapshot().cap, 1);
+
+        // Once a fresh (or window-reset) budget allows dispatch again, the
+        // thread resumes automatically without manual circuit unlock.
+        let reset_budget = HubAutoloopBudget::in_memory(2);
+        let recovered = evaluate_whip_step_with_pause(
+            &mut store,
+            &eval_input(7, "diff-b", "red_hunter", true),
+            None,
+            Some(&reset_budget),
+        )?;
+        assert!(
+            matches!(recovered, WhipDecision::DispatchQueued { .. }),
+            "expected auto-recovery after budget window reset: {recovered:?}"
+        );
+        assert_eq!(dispatch_count(&store)?, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn budget_window_expiry_resets_and_dispatch_resumes() -> Result<()> {
+        let mut store = Store::in_memory(Config::default())?;
+        let hub = std::env::temp_dir().join(format!(
+            "t3-whip-budget-window-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let comp_dir = hub.join("companion");
+        std::fs::create_dir_all(&comp_dir)?;
+        let expired_start = now_epoch_ms() - 86_400_001;
+        std::fs::write(
+            comp_dir.join("autoloop-budget.json"),
+            serde_json::json!({
+                "globalDispatchUsed": 1,
+                "globalDispatchCap": 1,
+                "windowStartMs": expired_start,
+            })
+            .to_string(),
+        )?;
+        let budget = HubAutoloopBudget::load(&hub);
+        let resumed = evaluate_whip_step_with_pause(
+            &mut store,
+            &eval_input(1, "diff-a", "red_hunter", true),
+            None,
+            Some(&budget),
+        )?;
+        assert!(
+            matches!(resumed, WhipDecision::DispatchQueued { .. }),
+            "{resumed:?}"
+        );
+        assert_eq!(dispatch_count(&store)?, 1);
+        let snap = budget.snapshot();
+        assert_eq!(snap.used, 1);
+        assert!(snap.window_start_ms > expired_start);
+        if let Err(e) = std::fs::remove_dir_all(&hub)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("whip budget window cleanup {}: {e}", hub.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn breaker1_trip_syncs_stall_projection_atomically() -> Result<()> {
+        let mut store = Store::in_memory(Config::default())?;
+        let first = evaluate_whip_step(&mut store, &eval_input(1, "diff-a", "red_hunter", true))?;
+        assert!(
+            matches!(first, WhipDecision::DispatchQueued { .. }),
+            "{first:?}"
+        );
+        let _ = evaluate_whip_step(&mut store, &eval_input(2, "diff-a", "red_hunter", true))?;
+        let _ = evaluate_whip_step(&mut store, &eval_input(3, "diff-a", "red_hunter", true))?;
+        let tripped = evaluate_whip_step(&mut store, &eval_input(4, "diff-a", "red_hunter", true))?;
+        assert_eq!(
+            tripped,
+            WhipDecision::CircuitTripped {
+                reason: "stall_limit".to_owned()
+            }
+        );
+        let row = store.fleet_thread(SCOPE)?.ok_or(Error::Invalid)?;
+        assert_eq!(row.fleet_state, "paused_circuit");
+        assert_eq!(row.idle_stall_count, 3);
+        assert_eq!(row.zero_diff_turns, 3);
+        assert_eq!(row.stall_severity, "stuck");
+        assert_eq!(row.suggested_action, "switch_approach");
+
+        // Resuming via resolveCard resets idle_stall_count -> 0 and MUST drop
+        // idle-driven stuck back to ok when repeat counts are 0.
+        let snap = store.fleet_snapshot("proj-a")?;
+        let circuit_card = snap
+            .cards
+            .iter()
+            .find(|c| c.card_kind == "circuit_break")
+            .ok_or(Error::Invalid)?;
+        let _ = store.resolve_needs_you_card_with_effects(
+            "proj-a",
+            &circuit_card.card_id,
+            "resume",
+            "resolve",
+            None,
+        )?;
+        let resumed_row = store.fleet_thread(SCOPE)?.ok_or(Error::Invalid)?;
+        assert_eq!(resumed_row.idle_stall_count, 0);
+        assert_eq!(resumed_row.zero_diff_turns, 0);
+        assert_eq!(resumed_row.stall_severity, "ok");
+        assert_eq!(resumed_row.suggested_action, "continue");
+
+        // Reaching warn (idle=2) then producing new diff progress MUST drop back to ok.
+        let _ = evaluate_whip_step(&mut store, &eval_input(5, "diff-b", "red_hunter", true))?;
+        let _ = evaluate_whip_step(&mut store, &eval_input(6, "diff-b", "red_hunter", true))?;
+        let _ = evaluate_whip_step(&mut store, &eval_input(7, "diff-b", "red_hunter", true))?;
+        let warn_row = store.fleet_thread(SCOPE)?.ok_or(Error::Invalid)?;
+        assert_eq!(warn_row.stall_severity, "warn");
+        let _ = evaluate_whip_step(&mut store, &eval_input(8, "diff-c", "red_hunter", true))?;
+        let ok_row = store.fleet_thread(SCOPE)?.ok_or(Error::Invalid)?;
+        assert_eq!(ok_row.zero_diff_turns, 0);
+        assert_eq!(ok_row.stall_severity, "ok");
+        assert_eq!(ok_row.suggested_action, "continue");
+
+        // Repeat-tool/error driven severity is preserved when idle resets to 0.
+        let repeat_report = crate::StallReport {
+            repeat_tool_count: 5,
+            repeat_error_count: 0,
+            zero_diff_turns: 0,
+            spinning_on: "cargo test".to_owned(),
+            severity: crate::StallSeverity::Stuck,
+            suggested_action: "switch_approach".to_owned(),
+        };
+        assert!(store.write_stall_report(SCOPE, &repeat_report, 99)?);
+        let _ = evaluate_whip_step(&mut store, &eval_input(9, "diff-d", "red_hunter", true))?;
+        let repeat_row = store.fleet_thread(SCOPE)?.ok_or(Error::Invalid)?;
+        assert_eq!(repeat_row.zero_diff_turns, 0);
+        assert_eq!(repeat_row.stall_severity, "stuck");
+        assert_eq!(repeat_row.suggested_action, "switch_approach");
+        Ok(())
+    }
 }

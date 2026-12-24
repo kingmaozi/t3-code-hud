@@ -1,6 +1,7 @@
 // V8 Fleet Attention Tower wire DTOs and strict runtime narrowers.
 // Mirrors rust/crates/t3-companion/src/store/fleet.rs & server/fleet.rs (camelCase).
 
+import { narrowAutoloopBudget, narrowStallReport, type AutoloopBudgetState, type StallSeverity } from "../wiki-viz/types";
 import type { CompanionScopeResult } from "../companion/types";
 
 export type FleetPriority = 0 | 1 | 2;
@@ -38,6 +39,13 @@ export interface NeedsYouCard {
 }
 
 export interface FleetThreadRow {
+  readonly repeatToolCount: number;
+  readonly repeatErrorCount: number;
+  readonly zeroDiffTurns: number;
+  readonly spinningOn: string;
+  readonly stallSeverity: StallSeverity;
+  readonly suggestedAction: string;
+  readonly stallUpdatedAtMs: number;
   readonly scopeKey: string;
   readonly projectId: string;
   readonly threadId: string;
@@ -65,6 +73,7 @@ export interface FleetStats {
 }
 
 export interface FleetSnapshot {
+  readonly autoloop?: AutoloopBudgetState | null;
   readonly globalPaused: boolean;
   readonly needsYouCount: number;
   readonly cards: readonly NeedsYouCard[];
@@ -235,12 +244,21 @@ export function narrowFleetThreadRow(raw: unknown): FleetThreadRow | null {
   if (!scopeKey || !projectId || !threadId || !autopilotMode || !modelTier || !fleetState) {
     return null;
   }
+  const stall = narrowStallReport({ ...raw, severity: raw["stallSeverity"] });
+  if (!stall) return null;
   const holdRaw = raw["holdReason"];
   const holdReason = typeof holdRaw === "string" && holdRaw.trim() ? holdRaw.trim() : null;
   return {
     scopeKey,
     projectId,
     threadId,
+    repeatToolCount: stall.repeatToolCount,
+    repeatErrorCount: stall.repeatErrorCount,
+    zeroDiffTurns: stall.zeroDiffTurns,
+    spinningOn: stall.spinningOn,
+    stallSeverity: stall.severity,
+    suggestedAction: stall.suggestedAction,
+    stallUpdatedAtMs: nonNegInt(raw["stallUpdatedAtMs"]),
     watched: raw["watched"] === true,
     autopilotMode,
     modelTier,
@@ -299,6 +317,7 @@ export function narrowFleetSnapshot(raw: unknown): FleetSnapshot | null {
   }
   const openCount = cards.filter((c) => c.status === "open").length;
   return {
+    autoloop: narrowAutoloopBudget(raw["autoloop"]),
     globalPaused: raw["globalPaused"],
     needsYouCount: nonNegInt(raw["needsYouCount"], openCount),
     cards,

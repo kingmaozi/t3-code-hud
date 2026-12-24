@@ -1,9 +1,10 @@
 //! Zero-delta FleetScheduler, bounded concurrency semaphore, and short fleet RPCs.
 use super::*;
 use crate::{
+    stall_detector::{StallInput, StallReport, detect_stall_with_raw_spinning},
     store::fleet::{
-        CLAIMED_DISPATCH_TIMEOUT_MS, FLEET_AUTH_GENERATION_KEY, FLEET_GLOBAL_PAUSED_KEY,
-        FleetSnapshot, FleetStats, FleetThreadRow,
+        AutoloopBudget, CLAIMED_DISPATCH_TIMEOUT_MS, FLEET_AUTH_GENERATION_KEY,
+        FLEET_GLOBAL_PAUSED_KEY, FleetSnapshot, FleetStats, FleetThreadRow,
     },
     whip_engine::{GrillOptionSpec, PeriodicSkillInput, WhipEvalInput},
     work_bus::{
@@ -201,6 +202,8 @@ pub struct FleetTickReport {
     pub delta_candidates: usize,
     pub skipped_zero_delta: usize,
     pub paused: bool,
+    pub stall_written: usize,
+    pub codegraph_checked: bool,
 }
 
 struct FleetCandidate {
@@ -209,6 +212,102 @@ struct FleetCandidate {
     root: PathBuf,
     seq: i64,
     watched: bool,
+}
+
+/// Per-candidate stall/inspection inputs captured before the lifecycle
+/// upsert consumes the existing thread row.
+struct StallProbe<'a> {
+    idle_stall_count: i64,
+    diff_changed: bool,
+    test_changed: bool,
+    mode: Option<&'a str>,
+}
+
+fn parse_canon_scope(canon: &str) -> Option<ScopeKey> {
+    let parts: Vec<String> = serde_json::from_str(canon).ok()?;
+    if parts.len() != 4 {
+        return None;
+    }
+    Some(ScopeKey {
+        environment_id: parts[0].clone(),
+        project_id: parts[1].clone(),
+        worktree_id: parts[2].clone(),
+        thread_id: parts[3].clone(),
+    })
+}
+
+/// Sanitize a stall report's free-text field through the scope vault before
+/// it is persisted, so secrets/custom words never reach `companion.sqlite`.
+fn sanitize_stall_report(db: &mut Store, scope: &ScopeKey, report: &mut StallReport) {
+    let raw = report.spinning_on.clone();
+    report.spinning_on = match db.session(scope) {
+        Ok(session) => sanitize_stall_text(session, &raw),
+        Err(_) => stall_text_fallback(&raw),
+    };
+}
+
+/// Outbound defense-in-depth: re-sanitize a thread row's `spinning_on`
+/// through its own scope vault before any fleet RPC returns it, covering
+/// legacy rows written before write-path sanitization existed.
+fn sanitize_thread_row_spinning(db: &mut Store, row: &mut FleetThreadRow) {
+    if row.spinning_on.is_empty() {
+        return;
+    }
+    let raw = row.spinning_on.clone();
+    row.spinning_on = match parse_canon_scope(&row.scope_key) {
+        Some(scope) => match db.session(&scope) {
+            Ok(session) => sanitize_stall_text(session, &raw),
+            Err(_) => stall_text_fallback(&raw),
+        },
+        None => "[redacted]".to_owned(),
+    };
+}
+
+/// Server-side dispatch permission for `companion:fleet:evaluate`. Derived
+/// solely from the effective autopilot mode; any client-supplied
+/// `allowDispatch` value is ignored, so `bounded` can never dispatch.
+fn server_allow_dispatch(autopilot_mode: &str) -> bool {
+    matches!(autopilot_mode, "red_hunter" | "blue_solver")
+}
+
+/// Vault directory resolution mirroring `memory::configured_vault`
+/// (env override, else `<hub>/memory`); the file is never created here.
+fn autoloop_vault_dir(hub: &Path) -> PathBuf {
+    ["T3_MEMORY_VAULT_DIR", "T3_HUB_MEMORY_DIR"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .find(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| hub.join("memory"))
+}
+
+/// Read-only autoloop inspection for one project root. Returns
+/// `(codegraph_cycles, open_blocker_defects)`; `None` means "unknown"
+/// (unindexed graph, missing vault, or any read error) and must clear the
+/// stored signal rather than masquerade as a healthy zero. Neither branch
+/// writes: CodeGraph uses the offline read-only opener (never
+/// `open_or_sync`), and the vault is opened strictly read-only only when its
+/// `index.sqlite` already exists.
+fn autoloop_inspection(hub: &Path, root: &Path) -> (Option<i64>, Option<i64>) {
+    let identity = ProjectBinding::bind(root).and_then(|b| b.resolve_identity());
+    let codegraph_cycles = identity.as_ref().ok().and_then(|identity| {
+        let graph = t3_codegraph::CodeGraph::open_readonly_offline(hub, identity)
+            .ok()
+            .flatten()?;
+        let status = graph.status().ok()?;
+        i64::try_from(status.cycle_count).ok()
+    });
+    let open_blocker_defects = identity.as_ref().ok().and_then(|identity| {
+        let vault_dir = autoloop_vault_dir(hub);
+        let index = vault_dir.join("index.sqlite");
+        if !index.is_file() || index.is_symlink() {
+            return None;
+        }
+        let vault = t3_memory::MemoryVault::open_readonly_offline(&vault_dir).ok()?;
+        let defects = vault.list_defects_with_identity(identity, false).ok()?;
+        i64::try_from(defects.iter().filter(|d| d.release_blocker).count()).ok()
+    });
+    (codegraph_cycles, open_blocker_defects)
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -420,6 +519,102 @@ impl FleetWorker {
         self.stamps = None;
     }
 
+    /// Zero-LLM stall projection for one candidate: fetch live turn items
+    /// through the lightweight per-scope reader (never the heavyweight
+    /// git-aware `context()`), run the pure detector, and persist only the
+    /// stall columns. Runs under the caller's semaphore permit + inflight
+    /// scope guard, at most once per candidate per tick. Returns whether a
+    /// thread row was updated.
+    fn write_candidate_stall(
+        &self,
+        db: &mut Store,
+        candidate: &FleetCandidate,
+        projection_path: &Path,
+        idle_stall_count: i64,
+        diff_changed: bool,
+        test_changed: bool,
+    ) -> Result<bool> {
+        let live = workspace::Workspace::local(
+            &candidate.scope,
+            &candidate.root,
+            &self.service.hub,
+            projection_path,
+        )
+        .and_then(|ws| ws.live_activity());
+        let recent_items: &[crate::workspace::LiveTurnItem] = live
+            .as_ref()
+            .map_or(&[], |activity| activity.recent_items.as_slice());
+        let (mut report, raw_spinning) = detect_stall_with_raw_spinning(&StallInput {
+            scope_key: &candidate.canon,
+            seq: candidate.seq,
+            diff_changed,
+            test_changed,
+            idle_stall_count,
+            recent_items,
+        });
+        // Sanitize the full untruncated label BEFORE 64-char truncation so
+        // credentials or custom words straddling char 64 never evade SessionVault.
+        report.spinning_on = raw_spinning;
+        sanitize_stall_report(db, &candidate.scope, &mut report);
+        db.write_stall_report(&candidate.canon, &report, now_epoch_ms())
+    }
+
+    /// Run the read-only CodeGraph/Vault inspection at most once per
+    /// (project, root) per tick and persist the per-project signals.
+    fn inspect_autoloop_once(
+        &self,
+        db: &mut Store,
+        inspected: &mut HashSet<(String, PathBuf)>,
+        project_id: &str,
+        root: &Path,
+    ) -> Result<bool> {
+        if !inspected.insert((project_id.to_owned(), root.to_path_buf())) {
+            return Ok(false);
+        }
+        let (codegraph_cycles, open_blocker_defects) = autoloop_inspection(&self.service.hub, root);
+        db.record_autoloop_signals(
+            project_id,
+            codegraph_cycles,
+            open_blocker_defects,
+            now_epoch_ms(),
+        )?;
+        Ok(true)
+    }
+
+    /// Combined per-candidate projection: stall write plus the once-per-tick
+    /// autoloop inspection for mode-enabled candidates.
+    fn project_stall_and_inspect(
+        &self,
+        db: &mut Store,
+        candidate: &FleetCandidate,
+        projection_path: &Path,
+        probe: StallProbe<'_>,
+        inspected: &mut HashSet<(String, PathBuf)>,
+        report: &mut FleetTickReport,
+    ) -> Result<()> {
+        if self.write_candidate_stall(
+            db,
+            candidate,
+            projection_path,
+            probe.idle_stall_count,
+            probe.diff_changed,
+            probe.test_changed,
+        )? {
+            report.stall_written += 1;
+        }
+        if probe.mode.is_some_and(|mode| mode != "off")
+            && self.inspect_autoloop_once(
+                db,
+                inspected,
+                &candidate.scope.project_id,
+                &candidate.root,
+            )?
+        {
+            report.codegraph_checked = true;
+        }
+        Ok(())
+    }
+
     fn effective_stop(&self) -> Arc<AtomicBool> {
         self.stop
             .as_ref()
@@ -490,6 +685,7 @@ impl FleetWorker {
         };
 
         let mut diff_hash_by_root: HashMap<PathBuf, String> = HashMap::new();
+        let mut inspected_autoloop: HashSet<(String, PathBuf)> = HashSet::new();
         for candidate in candidates {
             if stop.load(Ordering::Acquire) {
                 return Ok(report);
@@ -504,6 +700,35 @@ impl FleetWorker {
             let Some(_permit) = self.semaphore.acquire(&stop) else {
                 return Ok(report);
             };
+
+            let mut slot = None;
+            let db = self.service.store(&candidate.scope, &cfg, &mut slot)?;
+            // Terminal rows (paused_circuit/held_quota/done) skip all git
+            // diff and lifecycle projection, but still refresh the read-only
+            // stall mirror and may trigger the project autoloop inspection.
+            let preexisting = db.fleet_thread(&candidate.canon)?;
+            if preexisting.as_ref().is_some_and(|r| {
+                matches!(
+                    r.fleet_state.as_str(),
+                    "paused_circuit" | "held_quota" | "done"
+                )
+            }) {
+                let probe = StallProbe {
+                    idle_stall_count: preexisting.as_ref().map_or(0, |r| r.idle_stall_count),
+                    diff_changed: false,
+                    test_changed: false,
+                    mode: preexisting.as_ref().map(|r| r.autopilot_mode.as_str()),
+                };
+                self.project_stall_and_inspect(
+                    db,
+                    &candidate,
+                    path,
+                    probe,
+                    &mut inspected_autoloop,
+                    &mut report,
+                )?;
+                continue;
+            }
 
             let diff_hash = if let Some(cached) = diff_hash_by_root.get(&candidate.root) {
                 cached.clone()
@@ -522,8 +747,6 @@ impl FleetWorker {
             };
             let test_sig = read_projection_test_sig(&snapshot, &candidate.scope.thread_id)?;
 
-            let mut slot = None;
-            let db = self.service.store(&candidate.scope, &cfg, &mut slot)?;
             // Tier 3: Compare (seq, diff_hash, test_sig) against project store.
             if db.fleet_fingerprint_matches(
                 &candidate.canon,
@@ -532,43 +755,70 @@ impl FleetWorker {
                 &test_sig,
             )? {
                 report.skipped_zero_delta += 1;
+                // Tier-3 unchanged: still refresh the read-only stall
+                // projection (idle counter mirrored, never incremented).
+                let existing = db.fleet_thread(&candidate.canon)?;
+                let idle_stall_count = existing.as_ref().map_or(0, |r| r.idle_stall_count);
+                let candidate_mode = existing.as_ref().map(|r| r.autopilot_mode.clone());
+                self.project_stall_and_inspect(
+                    db,
+                    &candidate,
+                    path,
+                    StallProbe {
+                        idle_stall_count,
+                        diff_changed: false,
+                        test_changed: false,
+                        mode: candidate_mode.as_deref(),
+                    },
+                    &mut inspected_autoloop,
+                    &mut report,
+                )?;
                 continue;
             }
 
-            let existing = db.fleet_thread(&candidate.canon)?;
-            if existing.as_ref().is_some_and(|r| {
-                matches!(
-                    r.fleet_state.as_str(),
-                    "paused_circuit" | "held_quota" | "done"
-                )
-            }) {
-                continue;
-            }
-
-            report.delta_candidates += 1;
-            let has_open_cards =
-                db.has_open_needs_you_cards(&candidate.scope.project_id, &candidate.canon)?;
-            let mut next = existing.unwrap_or_else(|| {
-                FleetThreadRow::new(
-                    &candidate.scope.project_id,
-                    &candidate.canon,
-                    &candidate.scope.thread_id,
-                )
-            });
-            next.project_id.clone_from(&candidate.scope.project_id);
-            next.thread_id.clone_from(&candidate.scope.thread_id);
-            next.last_seq = candidate.seq;
-            next.last_diff_hash = diff_hash;
-            next.last_test_sig = test_sig;
-            next.fleet_state = if has_open_cards {
-                "needs_you".to_owned()
-            } else if next.autopilot_mode != "off" {
-                "cruising".to_owned()
-            } else {
-                "quiet".to_owned()
-            };
-            next.updated_at_ms = now_epoch_ms();
-            db.upsert_fleet_thread(&next)?;
+            // Atomically project lifecycle delta inside a single BEGIN IMMEDIATE
+            // transaction: if a concurrent evaluate/resolveCard moved this thread
+            // into paused_circuit / held_quota / done while `fleet_diff_hash()`
+            // was running, `project_worker_delta_if_non_terminal` returns `None`
+            // without overwriting the terminal state, and we fall through to the
+            // read-only stall mirror only.
+            let projected = db.project_worker_delta_if_non_terminal(
+                &candidate.scope.project_id,
+                &candidate.canon,
+                &candidate.scope.thread_id,
+                candidate.seq,
+                &diff_hash,
+                &test_sig,
+                now_epoch_ms(),
+            )?;
+            let (idle_stall_count, diff_changed, test_changed, candidate_mode) =
+                if let Some((next, dc, tc)) = projected {
+                    report.delta_candidates += 1;
+                    (next.idle_stall_count, dc, tc, Some(next.autopilot_mode))
+                } else {
+                    let current = db.fleet_thread(&candidate.canon)?;
+                    (
+                        current.as_ref().map_or(0, |r| r.idle_stall_count),
+                        false,
+                        false,
+                        current.map(|r| r.autopilot_mode),
+                    )
+                };
+            // Stall projection after the lifecycle upsert so the full-row
+            // write cannot clobber fresh stall columns with stale values.
+            self.project_stall_and_inspect(
+                db,
+                &candidate,
+                path,
+                StallProbe {
+                    idle_stall_count,
+                    diff_changed,
+                    test_changed,
+                    mode: candidate_mode.as_deref(),
+                },
+                &mut inspected_autoloop,
+                &mut report,
+            )?;
         }
         snapshot.commit()?;
         self.stamps = Some(stamps);
@@ -703,14 +953,9 @@ impl FleetWorker {
                 let mut slot = None;
                 let store = self.service.store(&scope, cfg, &mut slot)?;
                 let existing = store.fleet_thread(&canon)?;
-                if existing.as_ref().is_some_and(|r| {
-                    matches!(
-                        r.fleet_state.as_str(),
-                        "paused_circuit" | "held_quota" | "done"
-                    )
-                }) {
-                    continue;
-                }
+                // Terminal rows stay candidates: the tick loop refreshes
+                // their read-only stall projection (and may run the project
+                // autoloop inspection) without git-diff/whip work.
                 let watched = existing.as_ref().is_some_and(|r| r.watched);
                 out.push(FleetCandidate {
                     scope,
@@ -888,12 +1133,20 @@ impl Service {
                 };
                 return Ok(serde_json::to_value(snap)?);
             }
+            let hub_budget = self.autoloop_budget.snapshot();
             let snap = FleetSnapshot {
                 global_paused: self.is_fleet_paused(),
                 needs_you_count: 0,
                 cards: Vec::new(),
                 threads: Vec::new(),
                 stats: FleetStats::default(),
+                autoloop: AutoloopBudget {
+                    global_dispatch_used: hub_budget.used,
+                    global_dispatch_cap: hub_budget.cap,
+                    window_start_ms: hub_budget.window_start_ms,
+                    open_blocker_defects: None,
+                    codegraph_cycles: None,
+                },
             };
             return Ok(serde_json::to_value(snap)?);
         }
@@ -911,6 +1164,13 @@ impl Service {
             "companion:fleet:snapshot" => {
                 let mut snap = db.fleet_snapshot(&scope.project_id)?;
                 snap.global_paused = self.is_fleet_paused();
+                let hub_budget = self.autoloop_budget.snapshot();
+                snap.autoloop.global_dispatch_used = hub_budget.used;
+                snap.autoloop.global_dispatch_cap = hub_budget.cap;
+                snap.autoloop.window_start_ms = hub_budget.window_start_ms;
+                for thread in &mut snap.threads {
+                    sanitize_thread_row_spinning(db, thread);
+                }
                 Ok(serde_json::to_value(snap)?)
             }
             "companion:fleet:watched" => {
@@ -920,13 +1180,14 @@ impl Service {
                     .filter(|v| !v.is_null())
                     .map(|v| v.as_str().ok_or(Error::Invalid))
                     .transpose()?;
-                let row = db.set_fleet_watched(
+                let mut row = db.set_fleet_watched(
                     &scope.project_id,
                     &canon,
                     &scope.thread_id,
                     watched,
                     model_tier,
                 )?;
+                sanitize_thread_row_spinning(db, &mut row);
                 Ok(json!({
                     "thread": row,
                     "watched": row.watched,
@@ -973,7 +1234,7 @@ impl Service {
                 if let Some(mode) = autopilot_mode {
                     crate::store::fleet::validate_autopilot_mode(mode)?;
                 }
-                let (row, effective_paused) = if let Some(paused) = global_paused {
+                let (mut row, effective_paused) = if let Some(paused) = global_paused {
                     let _global_guard = lock(&self.fleet_global_lock)?;
                     let was_paused = self.is_fleet_paused();
                     db.sync_fleet_global_paused(was_paused)?;
@@ -1013,6 +1274,7 @@ impl Service {
                     )?;
                     (row, cur_paused)
                 };
+                sanitize_thread_row_spinning(db, &mut row);
                 Ok(json!({
                     "thread": row,
                     "autopilotMode": row.autopilot_mode,
@@ -1096,6 +1358,10 @@ impl Service {
                     _ => false,
                 };
 
+                // Server-enforced dispatch permission: derived from the
+                // effective mode only; a client-supplied `allowDispatch`
+                // (even forged `true` in bounded mode) is never read.
+                let allow_dispatch = server_allow_dispatch(&autopilot_mode);
                 let eval_input = WhipEvalInput {
                     project_id: scope.project_id.clone(),
                     scope_key: canon.clone(),
@@ -1116,11 +1382,13 @@ impl Service {
                     touches_sensitive_boundary,
                     boost_rework_count,
                     has_bloat_signal,
+                    allow_dispatch,
                 };
                 let decision = whip_engine::evaluate_whip_step_with_pause(
                     db,
                     &eval_input,
                     Some(authoritative_paused),
+                    Some(self.autoloop_budget.as_ref()),
                 )?;
 
                 let wants_periodic = p
@@ -1188,7 +1456,10 @@ impl Service {
 
                 let permit = decision.permit().cloned();
                 let kind = decision.kind_str();
-                let thread = db.fleet_thread(&canon)?;
+                let mut thread = db.fleet_thread(&canon)?;
+                if let Some(thread_row) = thread.as_mut() {
+                    sanitize_thread_row_spinning(db, thread_row);
+                }
                 Ok(json!({
                     "kind": kind,
                     "decision": decision,
@@ -1248,7 +1519,10 @@ impl Service {
                     ws_sequence,
                     error_text,
                 )?;
-                let thread = db.fleet_thread(&permit.scope_key)?;
+                let mut thread = db.fleet_thread(&permit.scope_key)?;
+                if let Some(thread_row) = thread.as_mut() {
+                    sanitize_thread_row_spinning(db, thread_row);
+                }
                 Ok(json!({
                     "permit": permit,
                     "thread": thread,
@@ -1327,6 +1601,7 @@ impl Service {
                         queue_dispatch,
                         external_paused: authoritative_paused,
                         authoritative_paused: Some(authoritative_paused),
+                        autoloop_budget: Some(Arc::clone(&self.autoloop_budget)),
                     },
                 )?;
                 Ok(json!({
@@ -1358,6 +1633,169 @@ impl Service {
                 Ok(json!({ "item": item }))
             }
             _ => Err(Error::Invalid),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn server_allow_dispatch_ignores_client_forgery_by_construction() {
+        // The evaluate handler never reads `allowDispatch` from the payload;
+        // permission derives only from the effective mode resolved there.
+        assert!(!server_allow_dispatch("bounded"));
+        assert!(!server_allow_dispatch("off"));
+        assert!(!server_allow_dispatch(""));
+        assert!(server_allow_dispatch("red_hunter"));
+        assert!(server_allow_dispatch("blue_solver"));
+    }
+
+    #[test]
+    fn tick_report_serializes_stall_fields_camel_case() {
+        let report = FleetTickReport {
+            scanned: 2,
+            delta_candidates: 1,
+            skipped_zero_delta: 1,
+            paused: false,
+            stall_written: 2,
+            codegraph_checked: true,
+        };
+        let value = serde_json::to_value(report).unwrap_or(serde_json::Value::Null);
+        assert_eq!(value["stallWritten"], 2);
+        assert_eq!(value["codegraphChecked"], true);
+        assert_eq!(value["skippedZeroDelta"], 1);
+    }
+
+    #[test]
+    fn stall_write_path_sanitizes_spinning_on_before_persistence() -> Result<()> {
+        use crate::redact::Word;
+        let masked_term = "proj-internal-codename-7742";
+        let cfg = Config {
+            words: vec![Word {
+                text: masked_term.to_owned(),
+                any_case: false,
+                whole_word: false,
+            }],
+            ..Config::default()
+        };
+        let scope = ScopeKey::new("local", "proj-a", "wt-1", "thread-1")?;
+        let canon = scope.canonical()?;
+        let mut db = Store::in_memory(cfg)?;
+        db.upsert_fleet_thread(&FleetThreadRow::new("proj-a", &canon, "thread-1"))?;
+        let mut report = StallReport {
+            repeat_tool_count: 5,
+            repeat_error_count: 0,
+            zero_diff_turns: 0,
+            spinning_on: format!("run {masked_term} retries"),
+            severity: crate::StallSeverity::Stuck,
+            suggested_action: "switch_approach".to_owned(),
+        };
+        sanitize_stall_report(&mut db, &scope, &mut report);
+        assert!(
+            !report.spinning_on.contains(masked_term),
+            "{}",
+            report.spinning_on
+        );
+        assert!(db.write_stall_report(&canon, &report, 7)?);
+        let row = db.fleet_thread(&canon)?.ok_or(Error::Invalid)?;
+        assert!(
+            !row.spinning_on.contains(masked_term),
+            "{}",
+            row.spinning_on
+        );
+        // Outbound defense: even a legacy plaintext row is masked on read.
+        let mut legacy = row;
+        legacy.spinning_on = format!("run {masked_term} retries");
+        sanitize_thread_row_spinning(&mut db, &mut legacy);
+        assert!(
+            !legacy.spinning_on.contains(masked_term),
+            "{}",
+            legacy.spinning_on
+        );
+
+        // Cross-64-char boundary: a label whose sensitive token straddles char 64
+        // MUST be redacted BEFORE 64-char truncation so the leading fragment never leaks.
+        let prefix = "x".repeat(56);
+        let long_mask_label = format!("{prefix}{masked_term}_tail_extra");
+        let items = vec![crate::workspace::LiveTurnItem {
+            item_type: "command".to_owned(),
+            status: "completed".to_owned(),
+            label: long_mask_label,
+        }];
+        let (mut cross_report, raw_spinning) = detect_stall_with_raw_spinning(&StallInput {
+            scope_key: &canon,
+            seq: 1,
+            diff_changed: false,
+            test_changed: false,
+            idle_stall_count: 0,
+            recent_items: &items,
+        });
+        cross_report.spinning_on = raw_spinning;
+        sanitize_stall_report(&mut db, &scope, &mut cross_report);
+        assert!(
+            !cross_report.spinning_on.contains("proj-internal"),
+            "cross-64 masked fragment leaked: {}",
+            cross_report.spinning_on
+        );
+        assert!(cross_report.spinning_on.chars().count() <= 64);
+
+        // Same cross-64-char boundary with an Action::Block regex rule.
+        let block_cfg = Config {
+            rules: vec![crate::redact::Rule::Regex {
+                pattern: "RESTRICTED_BOUNDARY_\\S+_END".to_owned(),
+                action: crate::redact::Action::Block,
+            }],
+            ..Config::default()
+        };
+        let mut block_db = Store::in_memory(block_cfg)?;
+        let long_block_label = format!("{prefix}RESTRICTED_BOUNDARY_9912_END");
+        let block_items = vec![crate::workspace::LiveTurnItem {
+            item_type: "command".to_owned(),
+            status: "completed".to_owned(),
+            label: long_block_label,
+        }];
+        let (mut block_report, block_raw) = detect_stall_with_raw_spinning(&StallInput {
+            scope_key: &canon,
+            seq: 2,
+            diff_changed: false,
+            test_changed: false,
+            idle_stall_count: 0,
+            recent_items: &block_items,
+        });
+        block_report.spinning_on = block_raw;
+        sanitize_stall_report(&mut block_db, &scope, &mut block_report);
+        assert_eq!(block_report.spinning_on, "[redacted]");
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_is_unknown_none_without_index_or_vault_and_creates_nothing() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "t3-phase2-inspect-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let hub = base.join("hub");
+        let root = base.join("project");
+        if let Err(e) = std::fs::create_dir_all(&root) {
+            eprintln!("phase2 inspect test root {}: {e}", root.display());
+        }
+        if let Err(e) = std::fs::create_dir_all(&hub) {
+            eprintln!("phase2 inspect test hub {}: {e}", hub.display());
+        }
+        let (cycles, defects) = autoloop_inspection(&hub, &root);
+        assert_eq!(cycles, None);
+        assert_eq!(defects, None);
+        assert!(!hub.join("codegraph").exists());
+        assert!(!hub.join("memory").exists());
+        if let Err(e) = std::fs::remove_dir_all(&base)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("phase2 inspect cleanup {}: {e}", base.display());
         }
     }
 }

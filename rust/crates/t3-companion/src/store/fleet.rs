@@ -1,3 +1,4 @@
+use crate::stall_detector::StallReport;
 use crate::{Error, Result, ScopeKey, Store};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,20 @@ pub struct FleetThreadRow {
     pub grill_commit_delta: i64,
     pub boost_rework_count: i64,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub repeat_tool_count: i64,
+    #[serde(default)]
+    pub repeat_error_count: i64,
+    #[serde(default)]
+    pub zero_diff_turns: i64,
+    #[serde(default)]
+    pub spinning_on: String,
+    #[serde(default)]
+    pub stall_severity: String,
+    #[serde(default)]
+    pub suggested_action: String,
+    #[serde(default)]
+    pub stall_updated_at_ms: i64,
 }
 
 impl FleetThreadRow {
@@ -65,7 +80,30 @@ impl FleetThreadRow {
             grill_commit_delta: 0,
             boost_rework_count: 0,
             updated_at_ms: now_epoch_ms(),
+            repeat_tool_count: 0,
+            repeat_error_count: 0,
+            zero_diff_turns: 0,
+            spinning_on: String::new(),
+            stall_severity: "ok".to_owned(),
+            suggested_action: "continue".to_owned(),
+            stall_updated_at_ms: 0,
         }
+    }
+
+    /// Recompute `zero_diff_turns`, `stall_severity`, and `suggested_action`
+    /// directly from persisted `(repeat_tool_count, repeat_error_count,
+    /// idle_stall_count)` using the single `classify_stall` table so idle-only
+    /// `warn`/`stuck` cleanly returns to `ok` after progress, completion,
+    /// mode change, or card resume while preserving repeat-tool/error severity.
+    pub fn sync_stall_from_idle(&mut self) {
+        self.zero_diff_turns = self.idle_stall_count.max(0);
+        let (severity, suggested_action) = crate::stall_detector::classify_stall(
+            self.repeat_tool_count,
+            self.repeat_error_count,
+            self.zero_diff_turns,
+        );
+        self.stall_severity = severity.as_str().to_owned();
+        self.suggested_action = suggested_action.to_owned();
     }
 }
 
@@ -116,6 +154,30 @@ pub struct FleetStats {
     pub paused_circuit: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoloopBudget {
+    pub global_dispatch_used: i64,
+    pub global_dispatch_cap: i64,
+    pub window_start_ms: i64,
+    #[serde(default)]
+    pub open_blocker_defects: Option<i64>,
+    #[serde(default)]
+    pub codegraph_cycles: Option<i64>,
+}
+
+impl Default for AutoloopBudget {
+    fn default() -> Self {
+        Self {
+            global_dispatch_used: 0,
+            global_dispatch_cap: crate::autoloop_budget::AUTOLOOP_GLOBAL_DISPATCH_CAP_DEFAULT,
+            window_start_ms: 0,
+            open_blocker_defects: None,
+            codegraph_cycles: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetSnapshot {
@@ -124,6 +186,8 @@ pub struct FleetSnapshot {
     pub cards: Vec<NeedsYouCard>,
     pub threads: Vec<FleetThreadRow>,
     pub stats: FleetStats,
+    #[serde(default)]
+    pub autoloop: AutoloopBudget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +316,9 @@ fn validate_audit_decision(decision: &str) -> Result<&str> {
 
 const THREAD_COLS: &str = "scope_key, project_id, thread_id, watched, autopilot_mode, model_tier, \
     fleet_state, hold_reason, last_seq, last_diff_hash, last_test_sig, idle_stall_count, \
-    grill_commit_delta, boost_rework_count, updated_at_ms";
+    grill_commit_delta, boost_rework_count, updated_at_ms, repeat_tool_count, \
+    repeat_error_count, zero_diff_turns, spinning_on, stall_severity, suggested_action, \
+    stall_updated_at_ms";
 
 fn decode_thread_row(row: &Row<'_>) -> rusqlite::Result<FleetThreadRow> {
     Ok(FleetThreadRow {
@@ -271,6 +337,13 @@ fn decode_thread_row(row: &Row<'_>) -> rusqlite::Result<FleetThreadRow> {
         grill_commit_delta: row.get(12)?,
         boost_rework_count: row.get(13)?,
         updated_at_ms: row.get(14)?,
+        repeat_tool_count: row.get(15)?,
+        repeat_error_count: row.get(16)?,
+        zero_diff_turns: row.get(17)?,
+        spinning_on: row.get(18)?,
+        stall_severity: row.get(19)?,
+        suggested_action: row.get(20)?,
+        stall_updated_at_ms: row.get(21)?,
     })
 }
 
@@ -319,8 +392,11 @@ pub(crate) fn write_thread_conn(db: &Connection, row: &FleetThreadRow) -> Result
         "INSERT INTO companion_fleet_threads (
             scope_key, project_id, thread_id, watched, autopilot_mode, model_tier,
             fleet_state, hold_reason, last_seq, last_diff_hash, last_test_sig,
-            idle_stall_count, grill_commit_delta, boost_rework_count, updated_at_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            idle_stall_count, grill_commit_delta, boost_rework_count, updated_at_ms,
+            repeat_tool_count, repeat_error_count, zero_diff_turns, spinning_on,
+            stall_severity, suggested_action, stall_updated_at_ms
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                  ?16, ?17, ?18, ?19, ?20, ?21, ?22)
         ON CONFLICT(scope_key) DO UPDATE SET
             project_id = excluded.project_id,
             thread_id = excluded.thread_id,
@@ -335,7 +411,14 @@ pub(crate) fn write_thread_conn(db: &Connection, row: &FleetThreadRow) -> Result
             idle_stall_count = excluded.idle_stall_count,
             grill_commit_delta = excluded.grill_commit_delta,
             boost_rework_count = excluded.boost_rework_count,
-            updated_at_ms = excluded.updated_at_ms",
+            updated_at_ms = excluded.updated_at_ms,
+            repeat_tool_count = excluded.repeat_tool_count,
+            repeat_error_count = excluded.repeat_error_count,
+            zero_diff_turns = excluded.zero_diff_turns,
+            spinning_on = excluded.spinning_on,
+            stall_severity = excluded.stall_severity,
+            suggested_action = excluded.suggested_action,
+            stall_updated_at_ms = excluded.stall_updated_at_ms",
         params![
             row.scope_key,
             row.project_id,
@@ -352,6 +435,13 @@ pub(crate) fn write_thread_conn(db: &Connection, row: &FleetThreadRow) -> Result
             row.grill_commit_delta,
             row.boost_rework_count,
             row.updated_at_ms,
+            row.repeat_tool_count,
+            row.repeat_error_count,
+            row.zero_diff_turns,
+            row.spinning_on,
+            row.stall_severity,
+            row.suggested_action,
+            row.stall_updated_at_ms,
         ],
     )?;
     Ok(())
@@ -434,6 +524,89 @@ fn write_global_paused_conn(db: &Connection, paused: bool, now_ms: i64) -> Resul
         let _ = bump_auth_generation_conn(db, now_ms)?;
     }
     Ok(())
+}
+
+fn autoloop_cycles_key(project_id: &str) -> String {
+    format!("autoloop_codegraph_cycles:{project_id}")
+}
+
+fn autoloop_defects_key(project_id: &str) -> String {
+    format!("autoloop_open_blocker_defects:{project_id}")
+}
+
+fn read_meta_i64_conn(db: &Connection, key: &str) -> Result<Option<i64>> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT value FROM companion_fleet_meta WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn write_meta_i64_conn(db: &Connection, key: &str, value: i64, now_ms: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO companion_fleet_meta (key, value, updated_at_ms)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at_ms = excluded.updated_at_ms",
+        params![key, value.to_string(), now_ms],
+    )?;
+    Ok(())
+}
+
+fn delete_meta_key_conn(db: &Connection, key: &str) -> Result<()> {
+    db.execute("DELETE FROM companion_fleet_meta WHERE key = ?1", [key])?;
+    Ok(())
+}
+
+/// Per-project inspection signals for snapshots: `(codegraph_cycles,
+/// open_blocker_defects)`. The 24h dispatch counters live in the hub-level
+/// budget (`HubAutoloopBudget`), not in this per-project meta table; the
+/// service layer overlays them onto the snapshot.
+pub(crate) fn read_autoloop_signals_conn(
+    db: &Connection,
+    project_id: &str,
+) -> Result<(Option<i64>, Option<i64>)> {
+    let codegraph_cycles = read_meta_i64_conn(db, &autoloop_cycles_key(project_id))?;
+    let open_blocker_defects = read_meta_i64_conn(db, &autoloop_defects_key(project_id))?;
+    Ok((codegraph_cycles, open_blocker_defects))
+}
+
+/// Update only the seven stall projection columns. Deliberately touches no
+/// lifecycle columns (`fleet_state`, `hold_reason`, `idle_stall_count`, ...)
+/// so a background stall write can never clobber a whip-owned circuit state.
+/// Returns whether a thread row existed and was updated.
+pub(crate) fn write_stall_conn(
+    db: &Connection,
+    scope_key: &str,
+    report: &StallReport,
+    now_ms: i64,
+) -> Result<bool> {
+    let updated = db.execute(
+        "UPDATE companion_fleet_threads SET
+            repeat_tool_count = ?2,
+            repeat_error_count = ?3,
+            zero_diff_turns = ?4,
+            spinning_on = ?5,
+            stall_severity = ?6,
+            suggested_action = ?7,
+            stall_updated_at_ms = ?8
+         WHERE scope_key = ?1",
+        params![
+            scope_key,
+            report.repeat_tool_count,
+            report.repeat_error_count,
+            report.zero_diff_turns,
+            report.spinning_on,
+            report.severity.as_str(),
+            report.suggested_action,
+            now_ms,
+        ],
+    )?;
+    Ok(updated > 0)
 }
 
 const DISPATCH_COLS: &str = "attempt_id, project_id, scope_key, thread_id, command_id, message_id, \
@@ -948,19 +1121,54 @@ impl Store {
         read_thread_conn(&self.db, scope_key)
     }
 
-    pub(crate) fn has_open_needs_you_cards(
-        &self,
-        project_id: &str,
+    /// Persist a deterministic stall projection for one scope. Only the seven
+    /// stall columns are written; lifecycle state stays whip-owned.
+    pub fn write_stall_report(
+        &mut self,
         scope_key: &str,
+        report: &StallReport,
+        now_ms: i64,
     ) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM companion_needs_you
-                WHERE project_id = ?1 AND scope_key = ?2 AND status = 'open'
-            )",
-            params![project_id, scope_key],
-            |r| r.get(0),
-        )?)
+        let scope_key = require_non_empty(scope_key)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = write_stall_conn(&tx, scope_key, report, now_ms)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Persist per-project autoloop inspection signals. `None` clears the
+    /// project key (unknown must never masquerade as a healthy zero).
+    pub fn record_autoloop_signals(
+        &mut self,
+        project_id: &str,
+        codegraph_cycles: Option<i64>,
+        open_blocker_defects: Option<i64>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let project_id = require_non_empty(project_id)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        match codegraph_cycles {
+            Some(cycles) => {
+                write_meta_i64_conn(&tx, &autoloop_cycles_key(project_id), cycles, now_ms)?;
+            }
+            None => {
+                delete_meta_key_conn(&tx, &autoloop_cycles_key(project_id))?;
+            }
+        }
+        match open_blocker_defects {
+            Some(defects) => {
+                write_meta_i64_conn(&tx, &autoloop_defects_key(project_id), defects, now_ms)?;
+            }
+            None => {
+                delete_meta_key_conn(&tx, &autoloop_defects_key(project_id))?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn upsert_fleet_thread(&mut self, row: &FleetThreadRow) -> Result<()> {
@@ -976,6 +1184,76 @@ impl Store {
         write_thread_conn(&tx, row)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Atomically project a background `FleetWorker` delta inside a single
+    /// `BEGIN IMMEDIATE` transaction. If a concurrent connection (`evaluate`,
+    /// `resolveCard`, etc.) has already moved the row into a terminal or
+    /// protected lifecycle state (`paused_circuit`, `held_quota`, `done`),
+    /// this method performs ZERO writes and returns `Ok(None)` so the worker
+    /// can never clobber a circuit lock via cross-connection TOCTOU.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "atomic worker delta projection binds all scope coordinates and fingerprint fields"
+    )]
+    pub fn project_worker_delta_if_non_terminal(
+        &mut self,
+        project_id: &str,
+        scope_key: &str,
+        thread_id: &str,
+        seq: i64,
+        diff_hash: &str,
+        test_sig: &str,
+        now_ms: i64,
+    ) -> Result<Option<(FleetThreadRow, bool, bool)>> {
+        require_non_empty(project_id)?;
+        require_non_empty(scope_key)?;
+        require_non_empty(thread_id)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = read_thread_conn(&tx, scope_key)?;
+        if existing.as_ref().is_some_and(|r| {
+            matches!(
+                r.fleet_state.as_str(),
+                "paused_circuit" | "held_quota" | "done"
+            )
+        }) {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let diff_changed = existing
+            .as_ref()
+            .is_none_or(|r| r.last_diff_hash != diff_hash);
+        let test_changed = existing
+            .as_ref()
+            .is_none_or(|r| r.last_test_sig != test_sig);
+        let has_open_cards: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM companion_needs_you
+                WHERE project_id = ?1 AND scope_key = ?2 AND status = 'open'
+            )",
+            params![project_id, scope_key],
+            |r| r.get(0),
+        )?;
+        let mut next =
+            existing.unwrap_or_else(|| FleetThreadRow::new(project_id, scope_key, thread_id));
+        next.project_id = project_id.to_owned();
+        next.thread_id = thread_id.to_owned();
+        next.last_seq = seq;
+        next.last_diff_hash = diff_hash.to_owned();
+        next.last_test_sig = test_sig.to_owned();
+        next.fleet_state = if has_open_cards {
+            "needs_you".to_owned()
+        } else if next.autopilot_mode != "off" {
+            "cruising".to_owned()
+        } else {
+            "quiet".to_owned()
+        };
+        next.updated_at_ms = now_ms;
+        write_thread_conn(&tx, &next)?;
+        tx.commit()?;
+        Ok(Some((next, diff_changed, test_changed)))
     }
 
     pub fn set_fleet_watched(
@@ -1093,6 +1371,7 @@ impl Store {
                     }
                     row.hold_reason = None;
                     row.idle_stall_count = 0;
+                    row.sync_stall_from_idle();
                     let has_open: bool = tx.query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM companion_needs_you
@@ -1306,6 +1585,7 @@ impl Store {
                 && !matches!(option_id, "abort" | "pause_thread");
             if resume_circuit {
                 thread_row.idle_stall_count = 0;
+                thread_row.sync_stall_from_idle();
                 let has_other_unknown =
                     active_outcome_unknown_conn(&tx, project_id, &card.scope_key)?.is_some();
                 if !has_other_unknown && remaining_open_circuit == 0 {
@@ -1642,6 +1922,13 @@ impl Store {
         }
         drop(stat_rows);
         drop(stat_stmt);
+        let (codegraph_cycles, open_blocker_defects) =
+            read_autoloop_signals_conn(&snapshot_tx, project_id)?;
+        let autoloop = AutoloopBudget {
+            codegraph_cycles,
+            open_blocker_defects,
+            ..AutoloopBudget::default()
+        };
         snapshot_tx.commit()?;
 
         Ok(FleetSnapshot {
@@ -1650,6 +1937,7 @@ impl Store {
             cards,
             threads,
             stats,
+            autoloop,
         })
     }
 
@@ -2570,4 +2858,241 @@ fn extract_grill_boundary_choice(
         .map(str::to_owned);
 
     (rule_text, trigger, level)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+    use crate::stall_detector::{StallReport, StallSeverity};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "t3-phase2-fleet-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("phase2 fleet test dir {}: {e}", dir.display());
+        }
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        if let Err(e) = std::fs::remove_dir_all(dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("phase2 fleet cleanup {}: {e}", dir.display());
+        }
+    }
+
+    fn paused_row(project: &str, scope: &str, thread: &str) -> FleetThreadRow {
+        let mut row = FleetThreadRow::new(project, scope, thread);
+        row.fleet_state = "paused_circuit".to_owned();
+        row.hold_reason = Some("stall_limit".to_owned());
+        row.idle_stall_count = 2;
+        row
+    }
+
+    fn stuck_report() -> StallReport {
+        StallReport {
+            repeat_tool_count: 5,
+            repeat_error_count: 3,
+            zero_diff_turns: 2,
+            spinning_on: "cargo test".to_owned(),
+            severity: StallSeverity::Stuck,
+            suggested_action: "switch_approach".to_owned(),
+        }
+    }
+
+    #[test]
+    fn migration_008_reopen_and_old_columns_upgrade_are_idempotent() -> Result<()> {
+        let dir = temp_dir("migrate");
+        let path = dir.join("companion.sqlite");
+        let scope = "local:proj-a::wt-1:thread-1";
+        {
+            let mut store = Store::open(&path, Config::default())?;
+            store.upsert_fleet_thread(&paused_row("proj-a", scope, "thread-1"))?;
+        }
+        // Simulate a pre-008 (007-era) library: drop every stall column.
+        {
+            let conn = Connection::open(&path)?;
+            for col in [
+                "repeat_tool_count",
+                "repeat_error_count",
+                "zero_diff_turns",
+                "spinning_on",
+                "stall_severity",
+                "suggested_action",
+                "stall_updated_at_ms",
+            ] {
+                conn.execute(
+                    &format!("ALTER TABLE companion_fleet_threads DROP COLUMN {col}"),
+                    [],
+                )?;
+            }
+        }
+        {
+            let store = Store::open(&path, Config::default())?;
+            let row = store.fleet_thread(scope)?.ok_or(Error::Invalid)?;
+            assert_eq!(row.fleet_state, "paused_circuit");
+            assert_eq!(row.hold_reason.as_deref(), Some("stall_limit"));
+            assert_eq!(row.idle_stall_count, 2);
+            assert_eq!(row.repeat_tool_count, 0);
+            assert_eq!(row.stall_severity, "ok");
+            assert_eq!(row.suggested_action, "continue");
+            assert_eq!(row.stall_updated_at_ms, 0);
+        }
+        // Repeat open must not error (008 guard) and must preserve data.
+        {
+            let mut store = Store::open(&path, Config::default())?;
+            assert!(store.write_stall_report(scope, &stuck_report(), 42)?);
+            let row = store.fleet_thread(scope)?.ok_or(Error::Invalid)?;
+            assert_eq!(row.stall_severity, "stuck");
+            assert_eq!(row.suggested_action, "switch_approach");
+            assert_eq!(row.spinning_on, "cargo test");
+            assert_eq!(row.stall_updated_at_ms, 42);
+        }
+        cleanup(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn write_stall_never_clobbers_lifecycle_columns() -> Result<()> {
+        let mut store = Store::in_memory(Config::default())?;
+        let scope = "local:proj-a::wt-1:thread-1";
+        let mut row = paused_row("proj-a", scope, "thread-1");
+        row.updated_at_ms = 777;
+        store.upsert_fleet_thread(&row)?;
+        assert!(store.write_stall_report(scope, &stuck_report(), 999)?);
+        let after = store.fleet_thread(scope)?.ok_or(Error::Invalid)?;
+        assert_eq!(after.fleet_state, "paused_circuit");
+        assert_eq!(after.hold_reason.as_deref(), Some("stall_limit"));
+        assert_eq!(after.idle_stall_count, 2);
+        assert_eq!(after.updated_at_ms, 777);
+        assert_eq!(after.repeat_tool_count, 5);
+        assert_eq!(after.repeat_error_count, 3);
+        assert_eq!(after.zero_diff_turns, 2);
+        assert_eq!(after.stall_updated_at_ms, 999);
+        // Missing scope is a no-op, never an insert.
+        assert!(!store.write_stall_report("local:proj-a::wt-1:ghost", &stuck_report(), 1)?);
+        assert!(store.fleet_thread("local:proj-a::wt-1:ghost")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn autoloop_snapshot_defaults_until_hub_budget_overlays() -> Result<()> {
+        // Store-level snapshots carry default budget trio + meta signals;
+        // the Service layer overlays the hub-level counters. Budget
+        // consume/expiry/persistence semantics live in autoloop_budget.rs.
+        let store = Store::in_memory(Config::default())?;
+        let snap = store.fleet_snapshot("proj-a")?;
+        assert_eq!(snap.autoloop.global_dispatch_used, 0);
+        assert_eq!(snap.autoloop.global_dispatch_cap, 20);
+        assert_eq!(snap.autoloop.window_start_ms, 0);
+        assert_eq!(snap.autoloop.codegraph_cycles, None);
+        assert_eq!(snap.autoloop.open_blocker_defects, None);
+        Ok(())
+    }
+
+    #[test]
+    fn autoloop_signals_and_threads_stay_project_scoped() -> Result<()> {
+        let mut store = Store::in_memory(Config::default())?;
+        let scope_a = "local:proj-a::wt-1:thread-1";
+        let scope_b = "local:proj-b::wt-1:thread-2";
+        store.upsert_fleet_thread(&FleetThreadRow::new("proj-a", scope_a, "thread-1"))?;
+        store.upsert_fleet_thread(&FleetThreadRow::new("proj-b", scope_b, "thread-2"))?;
+        assert!(store.write_stall_report(scope_a, &stuck_report(), 10)?);
+        store.record_autoloop_signals("proj-a", Some(3), Some(2), 10)?;
+        store.record_autoloop_signals("proj-b", Some(9), None, 10)?;
+
+        let snap_a = store.fleet_snapshot("proj-a")?;
+        assert_eq!(snap_a.autoloop.codegraph_cycles, Some(3));
+        assert_eq!(snap_a.autoloop.open_blocker_defects, Some(2));
+        assert_eq!(snap_a.threads.len(), 1);
+        assert_eq!(snap_a.threads[0].scope_key, scope_a);
+        assert_eq!(snap_a.threads[0].stall_severity, "stuck");
+
+        let snap_b = store.fleet_snapshot("proj-b")?;
+        assert_eq!(snap_b.autoloop.codegraph_cycles, Some(9));
+        // proj-b defects were recorded as None (cleared), never proj-a's 2.
+        assert_eq!(snap_b.autoloop.open_blocker_defects, None);
+        assert_eq!(snap_b.threads.len(), 1);
+        assert_eq!(snap_b.threads[0].scope_key, scope_b);
+        assert_eq!(snap_b.threads[0].stall_severity, "ok");
+
+        // Clearing proj-a signals must not disturb proj-b.
+        store.record_autoloop_signals("proj-a", None, None, 11)?;
+        let snap_a2 = store.fleet_snapshot("proj-a")?;
+        assert_eq!(snap_a2.autoloop.codegraph_cycles, None);
+        assert_eq!(snap_a2.autoloop.open_blocker_defects, None);
+        let snap_b2 = store.fleet_snapshot("proj-b")?;
+        assert_eq!(snap_b2.autoloop.codegraph_cycles, Some(9));
+
+        // CamelCase snapshot contract.
+        let value = serde_json::to_value(&snap_b2).unwrap_or(serde_json::Value::Null);
+        assert_eq!(value["autoloop"]["globalDispatchCap"], 20);
+        assert_eq!(value["autoloop"]["globalDispatchUsed"], 0);
+        assert_eq!(value["autoloop"]["windowStartMs"], 0);
+        assert_eq!(value["autoloop"]["codegraphCycles"], 9);
+        assert!(value["autoloop"]["openBlockerDefects"].is_null());
+        assert_eq!(value["threads"][0]["repeatToolCount"], 0);
+        assert_eq!(value["threads"][0]["stallSeverity"], "ok");
+        assert_eq!(value["threads"][0]["stallUpdatedAtMs"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn project_worker_delta_never_clobbers_terminal_states() -> Result<()> {
+        let mut store = Store::in_memory(Config::default())?;
+        for (idx, state) in ["paused_circuit", "held_quota", "done"].iter().enumerate() {
+            let scope = format!("local:proj-a::wt:term-{idx}");
+            let mut row = FleetThreadRow::new("proj-a", &scope, format!("term-{idx}"));
+            row.autopilot_mode = "red_hunter".to_owned();
+            row.fleet_state = (*state).to_owned();
+            row.hold_reason = Some((*state).to_owned());
+            row.last_seq = 5;
+            row.idle_stall_count = 3;
+            store.upsert_fleet_thread(&row)?;
+
+            let projected = store.project_worker_delta_if_non_terminal(
+                "proj-a",
+                &scope,
+                &format!("term-{idx}"),
+                99,
+                "new-diff",
+                "new-test",
+                9_999,
+            )?;
+            assert!(
+                projected.is_none(),
+                "terminal state {state} must reject worker lifecycle overwrite"
+            );
+            let after = store.fleet_thread(&scope)?.ok_or(Error::Invalid)?;
+            assert_eq!(after.fleet_state, *state);
+            assert_eq!(after.hold_reason.as_deref(), Some(*state));
+            assert_eq!(after.last_seq, 5);
+            assert_eq!(after.idle_stall_count, 3);
+        }
+
+        let ok_scope = "local:proj-a::wt:active-1";
+        let mut active = FleetThreadRow::new("proj-a", ok_scope, "active-1");
+        active.autopilot_mode = "red_hunter".to_owned();
+        active.fleet_state = "cruising".to_owned();
+        active.last_diff_hash = "d1".to_owned();
+        active.last_test_sig = "t1".to_owned();
+        store.upsert_fleet_thread(&active)?;
+        let projected = store.project_worker_delta_if_non_terminal(
+            "proj-a", ok_scope, "active-1", 12, "d2", "t1", 12_345,
+        )?;
+        let (next, diff_changed, test_changed) = projected.ok_or(Error::Invalid)?;
+        assert!(diff_changed);
+        assert!(!test_changed);
+        assert_eq!(next.fleet_state, "cruising");
+        assert_eq!(next.last_seq, 12);
+        Ok(())
+    }
 }

@@ -1,6 +1,9 @@
 // Desktop-only styles for wiki-viz (arch SVG, handoff & rules, monitor & loop).
 // Prefix .t3-wv- exclusively; dark mode and reduced-motion respected; no mobile layout.
 export const WIKI_VIZ_CSS: string = [
+  `.t3-wv-signals{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;color:var(--t3-comp-secondary);font-size:12px;font-variant-numeric:tabular-nums}`,
+  `.t3-wv-signals strong{color:var(--t3-comp-ink);font-weight:600}`,
+  `.t3-wv-summary{margin:0;overflow-wrap:anywhere;color:var(--t3-comp-secondary);font-size:12px}`,
   `.t3-wv-page{gap:11px;padding:12px 14px 16px}`,
   `.t3-wv-card{background:var(--t3-comp-bg);border:1px solid var(--t3-comp-border);border-radius:12px;padding:13px 14px;display:flex;flex-direction:column;gap:10px;box-shadow:0 1px 2px rgba(15,23,42,.04)}`,
   `.t3-wv-phead{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}`,

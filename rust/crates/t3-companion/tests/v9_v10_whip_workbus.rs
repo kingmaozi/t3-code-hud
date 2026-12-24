@@ -221,6 +221,7 @@ impl WhipFixture {
             touches_sensitive_boundary: false,
             boost_rework_count: None,
             has_bloat_signal: false,
+            allow_dispatch: true,
         })
     }
 }
@@ -634,7 +635,7 @@ fn dispatch_cas_invalidated_on_global_pause_and_outcome_unknown_blocks_new_comma
 
     // 1. Issue initial permit via `companion:fleet:evaluate` at auth_generation == 1.
     let mut eval_p1 = f.local_params("t_cas");
-    eval_p1["autopilotMode"] = json!("bounded");
+    eval_p1["autopilotMode"] = json!("red_hunter");
     eval_p1["seq"] = json!(1);
     eval_p1["diffHash"] = json!("d1");
     eval_p1["testSig"] = json!("t1");
@@ -771,7 +772,7 @@ fn dispatch_cas_invalidated_on_global_pause_and_outcome_unknown_blocks_new_comma
     // 4. Breaker 5: 5 consecutive `failed` dispatches on `t_fatigue` trip `fatigue_limit` circuit breaker!
     for round in 1..=5_i64 {
         let mut ev = f.local_params("t_fatigue");
-        ev["autopilotMode"] = json!("bounded");
+        ev["autopilotMode"] = json!("red_hunter");
         ev["seq"] = json!(round);
         ev["diffHash"] = json!(format!("df_{round}"));
         ev["planPendingSteps"] = json!(1);
@@ -1094,6 +1095,15 @@ fn work_bus_enforces_red_repro_dedupe_hop_cap_and_boot_recovery() -> Result<()> 
     assert_eq!(self_claim["ok"], true);
     assert_eq!(self_claim["claimed"], false);
 
+    // Claim-dispatch now requires a dispatch-capable thread mode.
+    {
+        let mut mode_p = f.local_params("t_blue_solver");
+        mode_p["autopilotMode"] = json!("blue_solver");
+        assert_eq!(
+            f.service.dispatch("companion:fleet:setMode", &mode_p)["ok"],
+            true
+        );
+    }
     let blue_claim = f
         .service
         .dispatch("companion:bus:claim", &f.local_params("t_blue_solver"));
@@ -1316,7 +1326,7 @@ fn fatigue_resume_resets_failure_streak_and_reopens_closed_dedupe_cards() -> Res
     // 1. Trip `fatigue_limit` (5 consecutive failed dispatches).
     for round in 1..=5_i64 {
         let mut ev = f.local_params("t_fatigue_b1");
-        ev["autopilotMode"] = json!("bounded");
+        ev["autopilotMode"] = json!("red_hunter");
         ev["seq"] = json!(round);
         ev["diffHash"] = json!(format!("df_b1_{round}"));
         ev["planPendingSteps"] = json!(2);
@@ -1386,7 +1396,7 @@ fn fatigue_resume_resets_failure_streak_and_reopens_closed_dedupe_cards() -> Res
 
     // 3. Next `evaluate` succeeds and queues a new dispatch (NOT re-locked!).
     let mut ev_after = f.local_params("t_fatigue_b1");
-    ev_after["autopilotMode"] = json!("bounded");
+    ev_after["autopilotMode"] = json!("red_hunter");
     ev_after["seq"] = json!(6);
     ev_after["diffHash"] = json!("df_b1_6");
     ev_after["planPendingSteps"] = json!(1);
@@ -1414,7 +1424,7 @@ fn fatigue_resume_resets_failure_streak_and_reopens_closed_dedupe_cards() -> Res
     // 4. Trigger a 2nd `fatigue_limit` with the SAME `dedupe_key` -> card MUST reopen (`status = "open"`, `needsYouCount >= 1`)!
     for round in 7..=11_i64 {
         let mut ev = f.local_params("t_fatigue_b1");
-        ev["autopilotMode"] = json!("bounded");
+        ev["autopilotMode"] = json!("red_hunter");
         ev["seq"] = json!(round);
         ev["diffHash"] = json!(format!("df_b1_{round}"));
         ev["planPendingSteps"] = json!(1);
@@ -1599,7 +1609,7 @@ fn claimed_dispatch_blocks_new_command_id_and_escalates_on_timeout() -> Result<(
 
     // 1. Evaluate & claim initial permit.
     let mut ev1 = f.local_params("t_claim_timeout");
-    ev1["autopilotMode"] = json!("bounded");
+    ev1["autopilotMode"] = json!("red_hunter");
     ev1["seq"] = json!(1);
     ev1["diffHash"] = json!("d_init");
     ev1["planPendingSteps"] = json!(2);
@@ -1726,7 +1736,7 @@ fn cross_thread_project_wide_claim_allows_fg_to_claim_bg_permit() -> Result<()> 
 
     // 1. Queue a pending permit on background thread `T_bg` via `companion:fleet:evaluate`.
     let mut bg_eval = f.local_params("T_bg");
-    bg_eval["autopilotMode"] = json!("bounded");
+    bg_eval["autopilotMode"] = json!("red_hunter");
     bg_eval["seq"] = json!(1);
     bg_eval["diffHash"] = json!("bg_d1");
     bg_eval["planPendingSteps"] = json!(2);
@@ -2147,6 +2157,7 @@ fn redline_guard_blocks_work_bus_claim_queue_dispatch_and_card_effects() -> Resu
             queue_dispatch: true,
             external_paused: false,
             authoritative_paused: None,
+            autoloop_budget: None,
         },
     )?
     .ok_or(Error::NotFound)?;
@@ -2305,7 +2316,7 @@ fn multi_project_global_pause_and_resume_unblocks_original_project_v9_v10() -> R
     // 3. Switch BACK to Project A without calling setMode on Project A:
     //    a) `companion:fleet:evaluate` + periodic `/grill-me` MUST work (NOT skipped_paused!).
     let mut eval_a = f.local_params("t_a_main");
-    eval_a["autopilotMode"] = json!("bounded");
+    eval_a["autopilotMode"] = json!("red_hunter");
     eval_a["seq"] = json!(10);
     eval_a["diffHash"] = json!("diff_after_b_resume");
     eval_a["testSig"] = json!("sig_after_b_resume");
@@ -2336,6 +2347,14 @@ fn multi_project_global_pause_and_resume_unblocks_original_project_v9_v10() -> R
     assert!(r_claim_a["permit"].is_object());
 
     //    c) `companion:bus:claim` on Project A solver MUST lease the ticket AND mint a dispatch permit!
+    {
+        let mut mode_p = f.local_params("t_a_solver");
+        mode_p["autopilotMode"] = json!("red_hunter");
+        assert_eq!(
+            f.service.dispatch("companion:fleet:setMode", &mode_p)["ok"],
+            true
+        );
+    }
     let r_bus_a = f
         .service
         .dispatch("companion:bus:claim", &f.local_params("t_a_solver"));
@@ -2356,7 +2375,7 @@ fn multi_project_global_pause_and_resume_unblocks_original_project_v9_v10() -> R
         true
     );
     let mut eval_a2 = f.local_params("t_a_main");
-    eval_a2["autopilotMode"] = json!("bounded");
+    eval_a2["autopilotMode"] = json!("red_hunter");
     eval_a2["seq"] = json!(11);
     eval_a2["diffHash"] = json!("diff_while_b_paused");
     eval_a2["testSig"] = json!("sig_while_b_paused");
@@ -2497,7 +2516,7 @@ fn fleet_worker_5s_poll_does_not_clobber_whip_evaluate_baseline_or_done_state() 
         prev_obs_diff = obs_diff.clone();
 
         let mut eval_p = git_params("t_live");
-        eval_p["autopilotMode"] = json!("bounded");
+        eval_p["autopilotMode"] = json!("red_hunter");
         eval_p["seq"] = json!(obs_seq);
         eval_p["diffHash"] = json!(obs_diff);
         eval_p["testSig"] = json!(obs_test);
@@ -2628,6 +2647,13 @@ fn work_bus_lease_expiry_obituary_and_complete_cancel_pending_dispatches() -> Re
     let solver_a = f.local_scope("t_solver_a")?;
     let solver_b = f.local_scope("t_solver_b")?;
     let mut store = Store::in_memory(Config::default())?;
+    // Claim-dispatch requires a dispatch-capable thread mode (red/blue).
+    for (thread, mode) in [("t_solver_a", "red_hunter"), ("t_solver_b", "blue_solver")] {
+        let s = f.local_scope(thread)?;
+        let mut row = t3_companion::FleetThreadRow::new("p_v9", &s.canonical()?, thread);
+        row.autopilot_mode = mode.to_owned();
+        store.upsert_fleet_thread(&row)?;
+    }
 
     // Scenario 1: Lease expires -> recover_expired_leases cancels P1 & reopens W1 -> Thread B gets P2 ->
     // projectWide claimDispatch MUST claim ONLY P2 (never double-dispatch P1!).
@@ -2705,6 +2731,12 @@ fn work_bus_lease_expiry_obituary_and_complete_cancel_pending_dispatches() -> Re
     let db_path = f.companion_sqlite_path()?;
     fs::create_dir_all(db_path.parent().ok_or(Error::Invalid)?)?;
     let mut fstore = Store::open(&db_path, Config::default())?;
+    {
+        let mut row =
+            t3_companion::FleetThreadRow::new("p_v9", &solver_a.canonical()?, "t_solver_a");
+        row.autopilot_mode = "red_hunter".to_owned();
+        fstore.upsert_fleet_thread(&row)?;
+    }
     let w2_file = enqueue_work_item(
         &mut fstore,
         &hunter,
@@ -2893,5 +2925,321 @@ fn work_bus_lease_expiry_obituary_and_complete_cancel_pending_dispatches() -> Re
             )?;
         }
     }
+    Ok(())
+}
+
+fn service_with_preset_budget(
+    f: &WhipFixture,
+    cap: i64,
+    used: i64,
+    window_start_ms: i64,
+) -> Result<Arc<Service>> {
+    let dir = f.hub.join("companion");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("autoloop-budget.json"),
+        json!({
+            "globalDispatchUsed": used,
+            "globalDispatchCap": cap,
+            "windowStartMs": window_start_ms,
+        })
+        .to_string(),
+    )?;
+    let service = Arc::new(Service::new(&f.hub, f.runner.clone())?);
+    service.set_userdata_dir(&f.root.join("userdata"));
+    Ok(service)
+}
+
+#[test]
+fn fleet_worker_refreshes_terminal_thread_stall_projection() -> Result<()> {
+    let f = WhipFixture::new("terminal-stall-refresh")?;
+    let scope = f.local_scope("t_term")?;
+    let canon = scope.canonical()?;
+    {
+        let db_path = f.companion_sqlite_path()?;
+        if let Some(parent) = db_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut store = Store::open(&db_path, Config::default())?;
+        let mut row = t3_companion::FleetThreadRow::new("p_v9", &canon, "t_term");
+        row.autopilot_mode = "red_hunter".to_owned();
+        row.fleet_state = "done".to_owned();
+        row.idle_stall_count = 3;
+        store.upsert_fleet_thread(&row)?;
+    }
+    {
+        let db = Connection::open(&f.state_path)?;
+        db.execute_batch("BEGIN IMMEDIATE")?;
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_threads
+             VALUES ('t_term', 'p_v9', '{}', strftime('%Y-%m-%dT%H:%M:%fZ','now'), NULL, NULL)
+             ON CONFLICT(thread_id) DO UPDATE SET updated_at = excluded.updated_at",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO orchestration_events VALUES ('thread', 't_term', 1)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO orchestration_v2_projection_messages
+             VALUES ('t_term', 'm_1', 'assistant', json_object('text', 'turn done'), 1000, 0)",
+            [],
+        )?;
+        db.execute_batch("COMMIT")?;
+    }
+
+    let mut worker = FleetWorker::new(Arc::clone(&f.service));
+    let report = worker.run_once();
+    assert!(
+        report.codegraph_checked,
+        "terminal candidate with mode!=off must still trigger project inspection: {report:?}"
+    );
+    assert_eq!(report.stall_written, 1);
+
+    let store = Store::open(&f.companion_sqlite_path()?, Config::default())?;
+    let row = store.fleet_thread(&canon)?.ok_or(Error::NotFound)?;
+    assert_eq!(row.fleet_state, "done");
+    assert_eq!(row.zero_diff_turns, 3);
+    assert_eq!(row.stall_severity, "stuck");
+    assert_eq!(row.suggested_action, "switch_approach");
+    Ok(())
+}
+
+#[test]
+fn hub_budget_shared_across_projects_and_survives_restart() -> Result<()> {
+    let f = WhipFixture::new("hub-budget-xproj")?;
+    let proj_b_root = f.root.join("project_b");
+    fs::create_dir_all(&proj_b_root)?;
+    {
+        let db = Connection::open(&f.state_path)?;
+        db.execute(
+            "INSERT INTO projection_projects VALUES ('p_other', ?1, NULL)",
+            [proj_b_root.to_string_lossy().as_ref()],
+        )?;
+    }
+    let proj_b_wt = ProjectBinding::bind(&proj_b_root)?
+        .resolve_identity()?
+        .worktree()
+        .worktree_id
+        .clone();
+    let proj_b_params = |thread_id: &str| {
+        json!({
+            "environmentId": "local",
+            "projectId": "p_other",
+            "worktreeId": proj_b_wt,
+            "threadId": thread_id,
+            "projectRoot": proj_b_root,
+            "statePath": f.state_path,
+        })
+    };
+    let service = service_with_preset_budget(&f, 2, 0, now_epoch_ms())?;
+    let evaluate = |params: &Value, seq: i64, diff: &str| {
+        let mut p = params.clone();
+        p["autopilotMode"] = json!("red_hunter");
+        p["seq"] = json!(seq);
+        p["diffHash"] = json!(diff);
+        p["planPendingSteps"] = json!(2);
+        p["candidatePrompt"] = json!("Continue implementation step.");
+        service.dispatch("companion:fleet:evaluate", &p)
+    };
+
+    let ra = evaluate(&f.local_params("t_budget_a"), 1, "da1");
+    assert_eq!(ra["kind"], "dispatch_queued", "{ra}");
+    let rb = evaluate(&proj_b_params("t_budget_b"), 1, "db1");
+    assert_eq!(rb["kind"], "dispatch_queued", "{rb}");
+    let ra2 = evaluate(&f.local_params("t_budget_a"), 2, "da2");
+    assert_eq!(ra2["kind"], "budget_exhausted", "{ra2}");
+    assert!(ra2["permit"].is_null(), "{ra2}");
+
+    let snap_a = service.dispatch("companion:fleet:snapshot", &f.local_params("t_budget_a"));
+    let snap_b = service.dispatch("companion:fleet:snapshot", &proj_b_params("t_budget_b"));
+    assert_eq!(snap_a["autoloop"]["globalDispatchUsed"], 2, "{snap_a}");
+    assert_eq!(snap_a["autoloop"]["globalDispatchCap"], 2, "{snap_a}");
+    assert_eq!(snap_b["autoloop"]["globalDispatchUsed"], 2, "{snap_b}");
+    assert_eq!(snap_b["autoloop"]["globalDispatchCap"], 2, "{snap_b}");
+
+    // Restart: a fresh Service on the same hub must reload the same counts.
+    drop(service);
+    let restarted = Arc::new(Service::new(&f.hub, f.runner.clone())?);
+    restarted.set_userdata_dir(&f.root.join("userdata"));
+    let snap_restart =
+        restarted.dispatch("companion:fleet:snapshot", &f.local_params("t_budget_a"));
+    assert_eq!(
+        snap_restart["autoloop"]["globalDispatchUsed"], 2,
+        "{snap_restart}"
+    );
+    assert_eq!(snap_restart["autoloop"]["globalDispatchCap"], 2);
+    Ok(())
+}
+
+#[test]
+fn bus_claim_dispatch_gated_by_mode_and_hub_budget() -> Result<()> {
+    let f = WhipFixture::new("bus-claim-gates")?;
+    let enqueue = |service: &Arc<Service>, dedupe: &str| -> Result<String> {
+        let mut p = f.local_params("t_src");
+        p["kind"] = json!("boundary_gap");
+        p["dedupeKey"] = json!(dedupe);
+        p["payload"] = json!({ "title": "gate probe ticket" });
+        let r = service.dispatch("companion:bus:enqueue", &p);
+        assert_eq!(r["ok"], true, "{r}");
+        r["item"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Error::Invalid)
+    };
+    let set_mode = |service: &Arc<Service>, thread: &str, mode: &str| {
+        let mut p = f.local_params(thread);
+        p["autopilotMode"] = json!(mode);
+        let r = service.dispatch("companion:fleet:setMode", &p);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let claim = |service: &Arc<Service>, thread: &str| {
+        let mut p = f.local_params(thread);
+        p["queueDispatch"] = json!(true);
+        service.dispatch("companion:bus:claim", &p)
+    };
+
+    set_mode(&f.service, "t_claim_bounded", "bounded");
+    let _id1 = enqueue(&f.service, "gate-bounded")?;
+    let r_bounded = claim(&f.service, "t_claim_bounded");
+    assert_eq!(r_bounded["claimed"], true, "{r_bounded}");
+    assert!(
+        r_bounded["permit"].is_null(),
+        "bounded must not mint: {r_bounded}"
+    );
+
+    set_mode(&f.service, "t_claim_off", "off");
+    let _id2 = enqueue(&f.service, "gate-off")?;
+    let r_off = claim(&f.service, "t_claim_off");
+    assert!(r_off["permit"].is_null(), "off must not mint: {r_off}");
+
+    set_mode(&f.service, "t_claim_red", "red_hunter");
+    let _id3 = enqueue(&f.service, "gate-red")?;
+    let r_red = claim(&f.service, "t_claim_red");
+    assert!(r_red["permit"].is_object(), "red_hunter must mint: {r_red}");
+    let snap = f
+        .service
+        .dispatch("companion:fleet:snapshot", &f.local_params("t_claim_red"));
+    assert_eq!(snap["autoloop"]["globalDispatchUsed"], 1, "{snap}");
+
+    // Exhaustion on a cap=1 hub: second red claim mints nothing and cards.
+    let service = service_with_preset_budget(&f, 1, 0, now_epoch_ms())?;
+    set_mode(&service, "t_claim_red2", "red_hunter");
+    let _id4 = enqueue(&service, "gate-exhaust-1")?;
+    let r_first = claim(&service, "t_claim_red2");
+    assert!(r_first["permit"].is_object(), "{r_first}");
+    let _id5 = enqueue(&service, "gate-exhaust-2")?;
+    let r_exhausted = claim(&service, "t_claim_red2");
+    assert_eq!(r_exhausted["claimed"], true, "{r_exhausted}");
+    assert!(
+        r_exhausted["permit"].is_null(),
+        "exhausted budget must not mint: {r_exhausted}"
+    );
+    let snap2 = service.dispatch("companion:fleet:snapshot", &f.local_params("t_claim_red2"));
+    assert_eq!(snap2["autoloop"]["globalDispatchUsed"], 1, "{snap2}");
+    let canon2 = f.local_scope("t_claim_red2")?.canonical()?;
+    let dedupe = format!("budget_exhausted:{canon2}");
+    assert!(
+        snap2["cards"]
+            .as_array()
+            .is_some_and(|cards| cards.iter().any(|c| c["dedupeKey"] == dedupe)),
+        "budget_exhausted card missing: {snap2}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bus_claim_suppressed_by_circuit_or_inflight_burns_zero_budget_and_no_false_card() -> Result<()> {
+    let f = WhipFixture::new("bus-claim-suppressed-budget")?;
+    let service = service_with_preset_budget(&f, 1, 0, now_epoch_ms())?;
+
+    let enqueue = |svc: &Arc<Service>, dedupe: &str| -> Result<()> {
+        let mut p = f.local_params("t_src");
+        p["kind"] = json!("boundary_gap");
+        p["dedupeKey"] = json!(dedupe);
+        p["payload"] = json!({ "title": "suppressed claim probe" });
+        let r = svc.dispatch("companion:bus:enqueue", &p);
+        assert_eq!(r["ok"], true, "{r}");
+        Ok(())
+    };
+    let set_mode = |svc: &Arc<Service>, thread: &str, mode: &str| {
+        let mut p = f.local_params(thread);
+        p["autopilotMode"] = json!(mode);
+        let r = svc.dispatch("companion:fleet:setMode", &p);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    let claim = |svc: &Arc<Service>, thread: &str| {
+        let mut p = f.local_params(thread);
+        p["queueDispatch"] = json!(true);
+        svc.dispatch("companion:bus:claim", &p)
+    };
+
+    // Case 1: paused_circuit thread claims work item -> permit=None and budget MUST stay 0/1.
+    set_mode(&service, "t_paused_claim", "red_hunter");
+    let canon_paused = f.local_scope("t_paused_claim")?.canonical()?;
+    {
+        let mut store = Store::open(&f.companion_sqlite_path()?, Config::default())?;
+        let mut row = store.fleet_thread(&canon_paused)?.ok_or(Error::Invalid)?;
+        row.fleet_state = "paused_circuit".to_owned();
+        store.upsert_fleet_thread(&row)?;
+    }
+    enqueue(&service, "suppressed-circuit")?;
+    let r_paused = claim(&service, "t_paused_claim");
+    assert_eq!(r_paused["claimed"], true, "{r_paused}");
+    assert!(r_paused["permit"].is_null(), "{r_paused}");
+    let snap_paused = service.dispatch(
+        "companion:fleet:snapshot",
+        &f.local_params("t_paused_claim"),
+    );
+    assert_eq!(
+        snap_paused["autoloop"]["globalDispatchUsed"], 0,
+        "{snap_paused}"
+    );
+
+    // Case 2: active claimed inflight dispatch lock -> permit=None and budget MUST stay 0/1.
+    set_mode(&service, "t_inflight_claim", "red_hunter");
+    let canon_inflight = f.local_scope("t_inflight_claim")?.canonical()?;
+    {
+        let mut store = Store::open(&f.companion_sqlite_path()?, Config::default())?;
+        let d = store.queue_fleet_dispatch(&t3_companion::NewFleetDispatchInput {
+            project_id: "p_v9".to_owned(),
+            scope_key: canon_inflight.clone(),
+            thread_id: "t_inflight_claim".to_owned(),
+            prompt_text: "existing inflight".to_owned(),
+            work_item_id: None,
+            initiator_kind: "work_bus".to_owned(),
+        })?;
+        let _ = store.claim_fleet_dispatch("p_v9", &canon_inflight, Some(&d.attempt_id), None)?;
+    }
+    enqueue(&service, "suppressed-inflight")?;
+    let r_inflight = claim(&service, "t_inflight_claim");
+    assert_eq!(r_inflight["claimed"], true, "{r_inflight}");
+    assert!(r_inflight["permit"].is_null(), "{r_inflight}");
+    let snap_inflight = service.dispatch(
+        "companion:fleet:snapshot",
+        &f.local_params("t_inflight_claim"),
+    );
+    assert_eq!(
+        snap_inflight["autoloop"]["globalDispatchUsed"], 0,
+        "{snap_inflight}"
+    );
+
+    // Case 3: exhausted hub (cap=0) + paused_circuit thread MUST NOT create false budget_exhausted card.
+    let exhausted_svc = service_with_preset_budget(&f, 0, 0, now_epoch_ms())?;
+    enqueue(&exhausted_svc, "suppressed-zero-cap")?;
+    let r_zero = claim(&exhausted_svc, "t_paused_claim");
+    assert_eq!(r_zero["claimed"], true, "{r_zero}");
+    assert!(r_zero["permit"].is_null(), "{r_zero}");
+    let snap_zero = exhausted_svc.dispatch(
+        "companion:fleet:snapshot",
+        &f.local_params("t_paused_claim"),
+    );
+    let false_dedupe = format!("budget_exhausted:{canon_paused}");
+    assert!(
+        !snap_zero["cards"]
+            .as_array()
+            .is_some_and(|cards| cards.iter().any(|c| c["dedupeKey"] == false_dedupe)),
+        "suppressed paused_circuit claim must not emit budget_exhausted card: {snap_zero}"
+    );
     Ok(())
 }

@@ -808,7 +808,7 @@ impl<'a> Workspace<'a> {
                 .collect(),
         })
     }
-    fn live_activity(&self) -> Option<LiveActivity> {
+    pub(crate) fn live_activity(&self) -> Option<LiveActivity> {
         let db = t3_telemetry::store::open_readonly_sqlite(self.state).ok()??;
         let thread = &self.scope.thread_id;
         let active_run_status = latest_run_order(&db).ok().flatten().and_then(|order| {
