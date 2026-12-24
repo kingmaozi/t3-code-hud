@@ -3806,3 +3806,180 @@ fn v3_directions_dynamic_custom_words_and_non_local_never_restore_or_leak_placeh
     );
     Ok(())
 }
+
+#[test]
+fn connect_mirror_drops_stale_or_busy_risk_alert_and_exports_sync_sequence() -> Result<()> {
+    let f = Fixture::new("connect-mirror-stale-risk-alert")?;
+    let project = f.root.join("project");
+    init_git_repo_for_mirror(&project, &f.root)?;
+    let state_path = f.root.join("projection.sqlite");
+    let tid = "thread:project:bdd43d:e9e45c";
+    let thread_file =
+        project.join(".t3-hub/companion/threads/2aab7518-a7f2-5a7f-969e-0400ea25b5a2.json");
+
+    let mut p = f.local_params();
+    p["threadId"] = json!(tid);
+
+    // Seed a project redline boundary so conflicting assistant replies trigger a real riskAlert.
+    let mut strat = p.clone();
+    strat["op"] = json!("add");
+    strat["baseRevision"] = json!(0);
+    strat["item"] = json!({
+        "kind": "redline",
+        "text": "禁止删除生产数据库"
+    });
+    call_ok(&f.service, "companion:strategy:apply", &strat);
+
+    // Scenario A (current turn valid): turn N (seq=1), not busy, current-turn riskAlert(seq=1).
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        tid,
+        1,
+        &[
+            ("msg-u1", "user", "检查生产数据库清理脚本", 1000, 0),
+            ("msg-a1", "assistant", "已经删除生产数据库。", 2000, 0),
+        ],
+    )?;
+    f.runner.set_tab_reply(json!({
+        "suggested_reply": "请立即停止所有清理操作并核对生产数据库备份状态。"
+    }))?;
+    call_ok(&f.service, "companion:tab:predict", &p);
+    let wiki_a = call_ok(&f.service, "companion:wiki:get", &p);
+    assert_eq!(
+        wiki_a["riskAlert"]["sequence"], 1,
+        "expected turn-1 riskAlert to be generated: {wiki_a}"
+    );
+    f.service.wait_for_connect_mirrors();
+
+    let thr_a: Value = serde_json::from_str(&fs::read_to_string(&thread_file)?)?;
+    assert_eq!(thr_a["syncSequence"], 1, "Scenario A syncSequence: {thr_a}");
+    assert!(
+        !thr_a["riskAlert"].is_null(),
+        "Scenario A must export current-turn riskAlert: {thr_a}"
+    );
+    assert_eq!(thr_a["riskAlert"]["sequence"], 1);
+    assert_eq!(thr_a["riskAlert"]["boundarySummary"], "禁止删除生产数据库");
+    assert_eq!(
+        thr_a["anchorMessageIdHash"],
+        json!(t3_core::sha256_hex(b"msg-a1"))
+    );
+
+    // Scenario D (sibling rebuild without syncing Thread A): advance Thread A to turn N+1
+    // (seq=2, msg-a2) in projection.sqlite WITHOUT calling any Companion RPC on Thread A
+    // (so sync_cursors for Thread A remains stuck at seq=1), then trigger a sibling rebuild
+    // from Thread B via strategy:apply. Mirror for Thread A must read live_seq=2 from
+    // projection.sqlite and drop BOTH stale seq=1 riskAlert and stale seq=1 tabSuggestion.
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        tid,
+        2,
+        &[
+            (
+                "msg-u2",
+                "user",
+                "请恢复只读演练环境并汇报检查结果",
+                3000,
+                0,
+            ),
+            (
+                "msg-a2",
+                "assistant",
+                "已恢复只读演练环境并完成全部安全检查。",
+                4000,
+                0,
+            ),
+        ],
+    )?;
+    let mut strat_b = f.local_params();
+    strat_b["threadId"] = json!("thread:project:bdd43d:sibling-b");
+    strat_b["op"] = json!("add");
+    strat_b["baseRevision"] = json!(1);
+    strat_b["item"] = json!({
+        "kind": "preference",
+        "text": "优先只读核验再变更"
+    });
+    call_ok(&f.service, "companion:strategy:apply", &strat_b);
+    f.service.wait_for_connect_mirrors();
+
+    let thr_sib: Value = serde_json::from_str(&fs::read_to_string(&thread_file)?)?;
+    assert_eq!(
+        thr_sib["anchorMessageIdHash"],
+        json!(t3_core::sha256_hex(b"msg-a2")),
+        "Scenario D sibling rebuild must carry new msg-a2 anchor: {thr_sib}"
+    );
+    assert_eq!(
+        thr_sib["syncSequence"], 2,
+        "Scenario D sibling rebuild must advance syncSequence from live projection DB: {thr_sib}"
+    );
+    assert_eq!(
+        thr_sib["riskAlert"],
+        Value::Null,
+        "Scenario D sibling rebuild must drop stale seq=1 riskAlert even when sync_cursors lags: {thr_sib}"
+    );
+    assert_eq!(
+        thr_sib["tabSuggestion"],
+        Value::Null,
+        "Scenario D sibling rebuild must drop stale seq=1 tabSuggestion even when sync_cursors lags: {thr_sib}"
+    );
+
+    // Scenario B (BLOCK #1 after sync): syncing Thread A via wiki:get keeps tabSuggestion=null,
+    // riskAlert=null, syncSequence=2, and anchor=msg-a2.
+    call_ok(&f.service, "companion:wiki:get", &p);
+    f.service.wait_for_connect_mirrors();
+
+    let thr_b: Value = serde_json::from_str(&fs::read_to_string(&thread_file)?)?;
+    assert_eq!(
+        thr_b["tabSuggestion"],
+        Value::Null,
+        "Scenario B must have tabSuggestion=null when tab_suggestions lags behind seq=2: {thr_b}"
+    );
+    assert_eq!(
+        thr_b["riskAlert"],
+        Value::Null,
+        "Scenario B must drop stale seq=1 riskAlert on turn seq=2: {thr_b}"
+    );
+    assert_eq!(thr_b["syncSequence"], 2, "Scenario B syncSequence: {thr_b}");
+    assert_eq!(
+        thr_b["anchorMessageIdHash"],
+        json!(t3_core::sha256_hex(b"msg-a2"))
+    );
+
+    // Scenario C (busy suppression): advance to turn N+2 (seq=3) with a fresh seq=3 riskAlert,
+    // then mark the thread run as running (busy == true) -> mirror must drop riskAlert even when
+    // alert.sequence == cursor_seq.
+    init_streaming_projection(
+        &state_path,
+        "proj-tab",
+        tid,
+        3,
+        &[
+            ("msg-u3", "user", "再次核对清理脚本输出", 5000, 0),
+            ("msg-a3", "assistant", "再次已经删除生产数据库。", 6000, 0),
+        ],
+    )?;
+    let wiki_c = call_ok(&f.service, "companion:wiki:get", &p);
+    assert_eq!(
+        wiki_c["riskAlert"]["sequence"], 3,
+        "expected turn-3 riskAlert before setting busy: {wiki_c}"
+    );
+    {
+        let proj_db = rusqlite::Connection::open(&state_path)?;
+        proj_db.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES(?1,'running')",
+            [tid],
+        )?;
+    }
+    call_ok(&f.service, "companion:wiki:get", &p);
+    f.service.wait_for_connect_mirrors();
+
+    let thr_c: Value = serde_json::from_str(&fs::read_to_string(&thread_file)?)?;
+    assert_eq!(thr_c["syncSequence"], 3, "Scenario C syncSequence: {thr_c}");
+    assert_eq!(
+        thr_c["riskAlert"],
+        Value::Null,
+        "Scenario C must suppress riskAlert while thread is busy (running): {thr_c}"
+    );
+    Ok(())
+}

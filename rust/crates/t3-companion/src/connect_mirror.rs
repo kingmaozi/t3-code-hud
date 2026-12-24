@@ -1392,17 +1392,52 @@ fn scope_has_live_block(db: &mut Store, scope: &ScopeKey) -> Option<bool> {
     Some(false)
 }
 
-fn read_anchor_and_busy(state_path: Option<&Path>, thread_id: &str) -> (Option<String>, bool) {
+fn read_anchor_and_busy(
+    state_path: Option<&Path>,
+    thread_id: &str,
+) -> (Option<String>, bool, Option<i64>) {
     let Some(path) = state_path else {
-        return (None, false);
+        return (None, false, None);
     };
     let Ok(Some(proj_db)) = open_readonly_sqlite(path) else {
-        return (None, false);
+        return (None, false, None);
     };
-    let busy = sync::columns(&proj_db, "orchestration_v2_projection_runs")
+    let snapshot = proj_db.unchecked_transaction().ok();
+    let conn: &rusqlite::Connection = snapshot.as_deref().unwrap_or(&proj_db);
+
+    let anchor_hash = sync::columns(conn, "orchestration_v2_projection_messages")
+        .ok()
+        .filter(|cols| {
+            cols.contains("thread_id")
+                && cols.contains("message_id")
+                && cols.contains("role")
+                && cols.contains("created_at")
+        })
+        .and_then(|cols| {
+            let sql = if cols.contains("streaming") {
+                "SELECT message_id FROM orchestration_v2_projection_messages
+                 WHERE thread_id=?1 AND role='assistant' AND streaming=0
+                 ORDER BY created_at DESC, message_id DESC LIMIT 1"
+            } else if cols.contains("payload_json") {
+                "SELECT message_id FROM orchestration_v2_projection_messages
+                 WHERE thread_id=?1 AND role='assistant'
+                   AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.streaming') END, 0)=0
+                 ORDER BY created_at DESC, message_id DESC LIMIT 1"
+            } else {
+                return None;
+            };
+            conn.query_row(sql, [thread_id], |r| r.get::<_, String>(0))
+                .optional()
+                .ok()
+                .flatten()
+                .filter(|id| !id.trim().is_empty())
+                .map(|id| sha256_hex(id.as_bytes()))
+        });
+
+    let busy = sync::columns(conn, "orchestration_v2_projection_runs")
         .ok()
         .filter(|c| !c.is_empty())
-        .and_then(|_| sync::local_state(&proj_db, thread_id).ok())
+        .and_then(|_| sync::local_state(conn, thread_id).ok())
         .is_some_and(|st| {
             matches!(
                 st,
@@ -1410,36 +1445,24 @@ fn read_anchor_and_busy(state_path: Option<&Path>, thread_id: &str) -> (Option<S
             )
         });
 
-    let Ok(cols) = sync::columns(&proj_db, "orchestration_v2_projection_messages") else {
-        return (None, busy);
-    };
-    if !cols.contains("thread_id")
-        || !cols.contains("message_id")
-        || !cols.contains("role")
-        || !cols.contains("created_at")
-    {
-        return (None, busy);
-    }
-    let sql = if cols.contains("streaming") {
-        "SELECT message_id FROM orchestration_v2_projection_messages
-         WHERE thread_id=?1 AND role='assistant' AND streaming=0
-         ORDER BY created_at DESC, message_id DESC LIMIT 1"
-    } else if cols.contains("payload_json") {
-        "SELECT message_id FROM orchestration_v2_projection_messages
-         WHERE thread_id=?1 AND role='assistant'
-           AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.streaming') END, 0)=0
-         ORDER BY created_at DESC, message_id DESC LIMIT 1"
-    } else {
-        return (None, busy);
-    };
-    let msg_id = proj_db
-        .query_row(sql, [thread_id], |r| r.get::<_, String>(0))
-        .optional()
+    let live_seq = sync::columns(conn, "orchestration_events")
         .ok()
-        .flatten()
-        .filter(|id| !id.trim().is_empty());
-    let anchor_hash = msg_id.map(|id| sha256_hex(id.as_bytes()));
-    (anchor_hash, busy)
+        .filter(|c| {
+            c.contains("sequence") && c.contains("aggregate_kind") && c.contains("stream_id")
+        })
+        .and_then(|event_cols| {
+            let event_filter = sync::message_event_filter(&event_cols);
+            let sql = format!(
+                "SELECT MAX(sequence) FROM orchestration_events \
+                 WHERE aggregate_kind='thread' AND stream_id=?1 {event_filter}"
+            );
+            conn.query_row(&sql, [thread_id], |r| r.get::<_, Option<i64>>(0))
+                .ok()
+                .flatten()
+                .filter(|&s| s > 0)
+        });
+
+    (anchor_hash, busy, live_seq)
 }
 
 fn sanitize_risk_alert(db: &mut Store, scope: &ScopeKey, raw: Value) -> Option<Value> {
@@ -1513,6 +1536,7 @@ struct ThreadSnapshot<'a> {
     thread_id: &'a str,
     now_ms: i64,
     blocked: bool,
+    sync_sequence: Option<i64>,
     tab_suggestion: &'a Value,
     anchor_hash: &'a Value,
     claims: &'a [Value],
@@ -1524,6 +1548,7 @@ struct MutableThreadSnapshot<'a> {
     project_id: &'a str,
     thread_id: &'a str,
     now_ms: i64,
+    sync_sequence: Option<i64>,
     anchor_hash: &'a Value,
     tab_suggestion: &'a mut Value,
     claims: &'a mut Vec<Value>,
@@ -1546,6 +1571,7 @@ fn encode_thread_snapshot(snap: &ThreadSnapshot<'_>) -> Option<(String, Vec<u8>)
         "projectId": snap.project_id,
         "threadId": snap.thread_id,
         "blocked": snap.blocked,
+        "syncSequence": snap.sync_sequence,
         "tabSuggestion": snap.tab_suggestion,
         "anchorMessageIdHash": snap.anchor_hash,
         "claims": snap.claims,
@@ -1560,6 +1586,7 @@ fn encode_thread_snapshot(snap: &ThreadSnapshot<'_>) -> Option<(String, Vec<u8>)
         "contentHash": hash,
         "updatedAtMs": snap.now_ms,
         "blocked": snap.blocked,
+        "syncSequence": snap.sync_sequence,
         "tabSuggestion": snap.tab_suggestion,
         "anchorMessageIdHash": snap.anchor_hash,
         "claims": snap.claims,
@@ -1576,6 +1603,7 @@ fn fit_thread_snapshot(snap: MutableThreadSnapshot<'_>) -> Option<(String, Vec<u
         thread_id: snap.thread_id,
         now_ms: snap.now_ms,
         blocked: false,
+        sync_sequence: snap.sync_sequence,
         tab_suggestion: snap.tab_suggestion,
         anchor_hash: snap.anchor_hash,
         claims: snap.claims,
@@ -1606,6 +1634,7 @@ fn fit_thread_snapshot(snap: MutableThreadSnapshot<'_>) -> Option<(String, Vec<u
             thread_id: snap.thread_id,
             now_ms: snap.now_ms,
             blocked: false,
+            sync_sequence: snap.sync_sequence,
             tab_suggestion: snap.tab_suggestion,
             anchor_hash: snap.anchor_hash,
             claims: snap.claims,
@@ -1629,6 +1658,7 @@ fn build_thread_payload(
             thread_id: &scope.thread_id,
             now_ms,
             blocked: true,
+            sync_sequence: None,
             tab_suggestion: &Value::Null,
             anchor_hash: &Value::Null,
             claims: &[],
@@ -1683,12 +1713,14 @@ fn build_thread_payload(
         .ok()?
         .filter(|&s| s > 0);
 
-    let (anchor_opt, busy) = read_anchor_and_busy(job.state_path.as_deref(), &scope.thread_id);
+    let (anchor_opt, busy, live_seq) =
+        read_anchor_and_busy(job.state_path.as_deref(), &scope.thread_id);
     let anchor_val = anchor_opt.map_or(Value::Null, Value::String);
+    let effective_seq: Option<i64> = cursor_seq.into_iter().chain(live_seq).max();
 
     let mut tab_suggestion = match store::v3::read_tab_suggestion_full(&db.db, scope).ok()? {
         Some((seq, raw_text, raw_dirs))
-            if seq > 0 && !busy && cursor_seq.is_none_or(|cs| cs == seq) =>
+            if seq > 0 && !busy && effective_seq.is_none_or(|cs| cs == seq) =>
         {
             match sanitize_clean_non_empty(db, scope, &raw_text).ok()? {
                 Some(cleaned) => {
@@ -1742,13 +1774,37 @@ fn build_thread_payload(
         claims.push(serde_json::to_value(&claim).ok()?);
     }
 
-    let raw_alert = wiki::alert(db, scope).ok()?;
+    let tab_seq = tab_suggestion
+        .get("sequence")
+        .and_then(Value::as_i64)
+        .filter(|&s| s > 0);
+    let host_seq: Option<i64> = effective_seq.into_iter().chain(tab_seq).max();
+
+    let raw_alert = if busy {
+        Value::Null
+    } else {
+        let candidate = wiki::alert(db, scope).ok()?;
+        if candidate.is_null() {
+            Value::Null
+        } else {
+            let alert_seq = candidate
+                .get("sequence")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if host_seq.is_some_and(|hs| alert_seq <= 0 || alert_seq < hs) {
+                Value::Null
+            } else {
+                candidate
+            }
+        }
+    };
     let mut risk_alert = sanitize_risk_alert(db, scope, raw_alert)?;
 
     fit_thread_snapshot(MutableThreadSnapshot {
         project_id: &scope.project_id,
         thread_id: &scope.thread_id,
         now_ms,
+        sync_sequence: host_seq,
         anchor_hash: &anchor_val,
         tab_suggestion: &mut tab_suggestion,
         claims: &mut claims,
@@ -2195,6 +2251,7 @@ mod tests {
             project_id: "p1",
             thread_id: "t1",
             now_ms: 200,
+            sync_sequence: Some(7),
             anchor_hash: &anchor,
             tab_suggestion: &mut tab,
             claims: &mut claims,
@@ -2239,6 +2296,7 @@ mod tests {
             project_id: "p1",
             thread_id: "t1",
             now_ms: 300,
+            sync_sequence: Some(9),
             anchor_hash: &anchor,
             tab_suggestion: &mut tab,
             claims: &mut claims,
@@ -2274,6 +2332,7 @@ mod tests {
             project_id: "p1",
             thread_id: "t1",
             now_ms: 301,
+            sync_sequence: Some(10),
             anchor_hash: &anchor,
             tab_suggestion: &mut oversized_tab,
             claims: &mut claims,

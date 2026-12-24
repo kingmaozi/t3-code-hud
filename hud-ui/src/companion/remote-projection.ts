@@ -480,7 +480,11 @@ export async function fetchRemoteCompanionMirror(input: { envId: string; threadI
   for (const src of [Array.isArray(proj?.["claims"]) ? proj["claims"] : [], !blocked && Array.isArray(thr?.["claims"]) ? thr["claims"] : []]) {
     for (const c of src) { const cid = str(rec(c)["id"]); if (!cid || !seenClaim.has(cid)) { if (cid) seenClaim.add(cid); claims.push(c); } }
   }
-  const chatTurns = !blocked && Array.isArray(thr?.["chatTurns"]) ? thr["chatTurns"] : [], wiki = isRecord(proj?.["wiki"]) ? proj["wiki"] : null, riskAlert = !blocked && isRecord(thr?.["riskAlert"]) ? thr["riskAlert"] : null;
+  const chatTurns = !blocked && Array.isArray(thr?.["chatTurns"]) ? thr["chatTurns"] : [], wiki = isRecord(proj?.["wiki"]) ? proj["wiki"] : null;
+  const rawRisk = !blocked && isRecord(thr?.["riskAlert"]) ? thr["riskAlert"] : null;
+  const posSeq = (v: unknown): number => typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
+  const hostSeq = Math.max(posSeq(thr?.["syncSequence"]), posSeq(tsObj?.["sequence"])), riskSeq = posSeq(rawRisk?.["sequence"]);
+  const riskAlert = rawRisk && anchorOk && !(hostSeq > 0 && (riskSeq <= 0 || riskSeq < hostSeq)) ? rawRisk : null;
   const strategyCard = isRecord(proj?.["strategyCard"]) ? proj["strategyCard"] : (!blocked && isRecord(thr?.["strategyCard"]) ? thr["strategyCard"] : null);
   return !chatTurns.length && !strategyCard && !wiki && !claims.length && !riskAlert && !tabSuggestionText && !tabSuggestionDirections.length ? null : { chatTurns, strategyCard, wiki, claims, riskAlert, tabSuggestionText, ...(tabSuggestionDirections.length ? { tabSuggestionDirections } : {}) };
 }

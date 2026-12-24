@@ -15832,3 +15832,238 @@ test("V77-06: vertical-band obstacle detection keeps fan right/right-low around 
   ok(lowStepIdx > stepBaseIdx && stepBaseIdx >= 0, "right-low step override follows base step rule");
   ok(lowGhostIdx > ghostBaseIdx && ghostBaseIdx >= 0, "right-low ghost override follows base ghost rule");
 });
+
+test("V77-07: stale riskAlert from older turn auto-unlocks new-turn Tab ghost and 3 directions locally and cross-tunnel while preserving current-turn guard", async t => {
+  const dirs = prefix => [
+    { tag: "推进", tone: "green", label: `${prefix}一`, prompt: `${prefix}提示一` },
+    { tag: "优化", tone: "amber", label: `${prefix}二`, prompt: `${prefix}提示二` },
+    { tag: "探讨", tone: "blue", label: `${prefix}三`, prompt: `${prefix}提示三` },
+  ];
+  const makeAlert = (sequence, fingerprint, boundarySummary, question, optB = "方案 B") => ({
+    sequence, fingerprint, boundarySummary, question, createdAtMs: 1700000000000 + sequence,
+    options: [
+      { id: "opt-a", label: "继续处理", recommended: true },
+      { id: "opt-b", label: optB },
+    ],
+  });
+  const assertNoAskBadge = host => {
+    const askBadge = host.querySelector(".t3-comp-mascot-badge.is-ask");
+    ok(!askBadge || askBadge.hidden === true, "no visible purple ? badge for stale riskAlert");
+    excludes(host.innerHTML, "#7c3aed");
+  };
+
+  // 1) Local stale riskAlert (7368092 < 7375281) must auto-unlock current turn Tab ghost & 3 directions.
+  let localSeq = 7375281;
+  let localTab = { sequence: 7375281, text: "本轮全新 Tab 建议", directions: dirs("本轮方向") };
+  let localRisk = makeAlert(7368092, "fp-stale-7368092", "旧轮次遗留边界", "旧轮次遗留拍板？");
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: localSeq, state: "idle", changed: 1, blocked: 0 },
+        tabSuggestion: localTab, riskAlert: localRisk,
+      };
+    }
+    if (a === "companion:wiki:get") return phase2Wiki();
+    if (a === "companion:wiki:compile") {
+      return { ...phase2Wiki(), compiledByLlm: true, riskAlert: makeAlert(5, "fp-compile-stale-5", "编译慢回旧边界", "第五轮风险拍板？", "旧方案 B") };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 1920; h.window.innerHeight = 1024; h.document.defaultView = h.window;
+  const m = h.mountComposer();
+  m.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+  h.instance = await mountPlugin(h);
+  t.after(() => { h.instance.dispose(); m.shell.remove(); });
+  h.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const fanHost = host.querySelector(".t3-comp-fan-host");
+  includes(ghostAt(h)?.textContent ?? "", "本轮全新 Tab 建议");
+  eq(fanHost.hidden, false, "new-turn fan directions visible despite stale riskAlert");
+  eq(fanHost.querySelectorAll(".t3-comp-fan-item").length, 3);
+  includes(fanHost.innerHTML, "本轮方向一", "本轮方向二", "本轮方向三");
+  excludes(fanHost.innerHTML, "推荐", "方案 B");
+  excludes(bubble(h).innerHTML, "旧轮次遗留边界", "旧轮次遗留拍板？", "discussion-submit");
+  assertNoAskBadge(host);
+
+  // 2) Same session switches to current-turn riskAlert (seq 5 == 5) -> guard still fires;
+  //    advancing to seq 6 with lingering riskAlert seq 5 auto-unlocks round 6 (and stale compile alert is ignored).
+  localSeq = 5;
+  localTab = { sequence: 5, text: "第五轮被屏蔽建议", directions: dirs("第五轮方向") };
+  localRisk = makeAlert(5, "fp-turn-5", "第五轮当轮边界", "第五轮风险拍板？", "旧方案 B");
+  click(h, "refresh"); await sleep(35);
+  includes(bubble(h).innerHTML, "第五轮当轮边界", "第五轮风险拍板？", "discussion-submit");
+  eq(ghostAt(h)?.textContent?.trim() ?? "", "", "current-turn riskAlert still blocks Tab ghost");
+
+  localSeq = 6;
+  localTab = { sequence: 6, text: "第六轮全新 Tab 建议", directions: dirs("第六轮方向") };
+  // Intentionally leave localRisk at sequence 5.
+  click(h, "refresh"); await sleep(35);
+  excludes(bubble(h).innerHTML, "第五轮当轮边界", "第五轮风险拍板？", "discussion-submit");
+  includes(ghostAt(h)?.textContent ?? "", "第六轮全新 Tab 建议");
+  assertNoAskBadge(host);
+  // bubble-flow leaves an already-open bubble visible until closed; fan yields while visible (per V72-02).
+  bubbleAction(h, "close"); await sleep(20);
+  eq(fanHost.hidden, false, "round 6 unlocks fan directions over lingering round 5 riskAlert");
+  includes(fanHost.innerHTML, "第六轮方向一", "第六轮方向二", "第六轮方向三");
+  excludes(fanHost.innerHTML, "方案 B", "旧方案 B");
+  assertNoAskBadge(host);
+
+  // Slow compile returning round 5 riskAlert during round 6 must not reinstate the stale risk popup.
+  openBubble(h); bubbleAction(h, "view-steward"); bubbleAction(h, "wiki-mode-wiki"); await flushRpc();
+  bubbleAction(h, "wiki-compile-now"); await flushRpc();
+  excludes(bubble(h).innerHTML, "编译慢回旧边界", "第五轮风险拍板？", "discussion-submit");
+  bubbleAction(h, "close"); await sleep(20);
+  includes(ghostAt(h)?.textContent ?? "", "第六轮全新 Tab 建议");
+  assertNoAskBadge(host);
+
+  // 3) Cross-tunnel mirror: host tabSuggestion seq 7375281 beats host riskAlert seq 7368092 despite different remote sync seq domain.
+  const makeMirrorHarness = ({ tid, pid, msgId, anchorId, remoteSyncSeq, mirrorTab, mirrorRisk, mirrorSyncSeq, remoteTab = null, remoteSyncState = "idle", messages, runs, mirrorGate }) => {
+    const key = v63MirrorKeyRef(tid);
+    const stateRef = { syncSeq: remoteSyncSeq, syncState: remoteSyncState, tab: remoteTab, mirrorTab, mirrorRisk, mirrorSyncSeq, anchorId, gate: mirrorGate };
+    const rh = createHarness({ rpcHandler(a, p) {
+      if (a.endsWith("thread:reportRemoteProjection") || a.endsWith("thread:state")) {
+        return {
+          ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+          sync: { sequence: stateRef.syncSeq, state: stateRef.syncState, changed: 1, blocked: 0 },
+          tabSuggestion: stateRef.tab, riskAlert: null,
+        };
+      }
+      if (a.endsWith("chat:history")) return { ok: true, turns: [] };
+      if (a.endsWith("ledger:list")) return { ok: true, revision: 1, claims: [] };
+      return defaultRpc(a, p);
+    } });
+    const rc = rh.document.createElement.bind(rh.document);
+    rh.document.createElement = tag => v70AttachCssVarStyle(rc(tag));
+    rh.window.innerWidth = 1920; rh.window.innerHeight = 1024; rh.document.defaultView = rh.window;
+    rh.window.__t3HudRemoteProject = ({ environmentId, threadId }) =>
+      environmentId === v63RemoteEnv && threadId === tid ? { environmentId, threadId, projectRoot: "/Users/host/repo" } : null;
+    rh.window.__t3HudRemoteRpc = async (_envId, _tag, payload) => {
+      if (stateRef.gate) await stateRef.gate.promise;
+      if (payload.relativePath === ".t3-hub/companion/project.json") return v63MirrorRes({ schemaVersion: 1, projectId: pid });
+      if (payload.relativePath === `.t3-hub/companion/threads/${key}.json`) {
+        return v63MirrorRes({
+          schemaVersion: 1, projectId: pid, threadId: tid, blocked: false,
+          ...(stateRef.mirrorSyncSeq !== undefined ? { syncSequence: stateRef.mirrorSyncSeq } : {}),
+          anchorMessageIdHash: stateRef.anchorId ? v63MirrorSha256(stateRef.anchorId) : "",
+          tabSuggestion: stateRef.mirrorTab, riskAlert: stateRef.mirrorRisk,
+        });
+      }
+      return { ok: true, value: { contents: "" } };
+    };
+    const setFiber = (nextMessages, nextRuns = [{ status: "completed" }]) => {
+      v63MountFiber(rh, { thread: { id: tid, projectId: pid, worktreePath: null }, messages: nextMessages, runs: nextRuns, full: true });
+    };
+    v63BindRoute(rh, tid);
+    setFiber(messages ?? [{ id: msgId, role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } }], runs);
+    const rm = rh.mountComposer();
+    rm.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+    return { rh, rm, stateRef, setFiber };
+  };
+
+  const c = makeMirrorHarness({
+    tid: "thread:v7707:mirror-stale", pid: "proj-v7707-c", msgId: "msg-v7707-c", anchorId: "msg-v7707-c",
+    remoteSyncSeq: 10,
+    mirrorTab: { sequence: 7375281, text: "跨隧道新 Tab", directions: dirs("跨隧道方向") },
+    mirrorRisk: makeAlert(7368092, "fp-remote-stale", "跨隧道旧边界", "跨隧道旧风险问题？", "旧选项B"),
+  });
+  c.rh.instance = await mountPlugin(c.rh);
+  t.after(() => { c.rh.instance.dispose(); c.rm.shell.remove(); });
+  c.rh.fireWindow("resize", {}); await flushRpc(); await sleep(40);
+  const cHost = c.rh.document.getElementById("t3-comp-mascot-host");
+  const cFan = cHost.querySelector(".t3-comp-fan-host");
+  excludes(bubble(c.rh).innerHTML, "跨隧道旧边界", "跨隧道旧风险问题？", "discussion-submit");
+  includes(ghostAt(c.rh)?.textContent ?? "", "跨隧道新 Tab");
+  eq(cFan.hidden, false, "remote mirror stale riskAlert unlocks 3 fan directions");
+  eq(cFan.querySelectorAll(".t3-comp-fan-item").length, 3);
+  includes(cFan.innerHTML, "跨隧道方向一", "跨隧道方向二", "跨隧道方向三");
+  excludes(cFan.innerHTML, "旧选项B", "推荐");
+  assertNoAskBadge(cHost);
+
+  // 4) Cross-tunnel mirror whose anchor hash does not match latest assistant message drops stale riskAlert.
+  const d = makeMirrorHarness({
+    tid: "thread:v7707:mirror-anchor", pid: "proj-v7707-d", msgId: "msg-new-reply", anchorId: "msg-old-reply",
+    remoteSyncSeq: 12,
+    mirrorTab: { text: "锚点过期 Tab", directions: dirs("过期方向") },
+    mirrorRisk: makeAlert(99, "fp-anchor-stale", "锚点过期边界", "锚点过期风险？", "旧选项B"),
+  });
+  d.rh.instance = await mountPlugin(d.rh);
+  t.after(() => { d.rh.instance.dispose(); d.rm.shell.remove(); });
+  d.rh.fireWindow("resize", {}); await flushRpc(); await sleep(40);
+  const dHost = d.rh.document.getElementById("t3-comp-mascot-host");
+  excludes(bubble(d.rh).innerHTML, "锚点过期边界", "锚点过期风险？", "discussion-submit");
+  eq(ghostAt(d.rh)?.textContent?.trim() ?? "", "", "mismatched anchor also keeps stale Tab suggestion hidden");
+  assertNoAskBadge(dHost);
+
+  // 5) BLOCK #1: mirror with tabSuggestion:null + syncSequence:90 filters stale riskAlert seq 80, keeping remote Tab & 3 dirs.
+  const e = makeMirrorHarness({
+    tid: "thread:v7707:mirror-syncseq", pid: "proj-v7707-e", msgId: "msg-a-n1", anchorId: "msg-a-n1",
+    remoteSyncSeq: 14,
+    remoteTab: { sequence: 14, text: "远端预热 Tab", directions: dirs("远端方向") },
+    mirrorSyncSeq: 90,
+    mirrorTab: null,
+    mirrorRisk: makeAlert(80, "fp-syncseq-stale", "syncSeq旧边界", "syncSeq旧风险？", "旧选项B"),
+  });
+  e.rh.instance = await mountPlugin(e.rh);
+  t.after(() => { e.rh.instance.dispose(); e.rm.shell.remove(); });
+  e.rh.fireWindow("resize", {}); await flushRpc(); await sleep(40);
+  const eHost = e.rh.document.getElementById("t3-comp-mascot-host");
+  const eFan = eHost.querySelector(".t3-comp-fan-host");
+  excludes(bubble(e.rh).innerHTML, "syncSeq旧边界", "syncSeq旧风险？", "discussion-submit");
+  includes(ghostAt(e.rh)?.textContent ?? "", "远端预热 Tab");
+  eq(eFan.hidden, false, "remote prewarmed 3 directions stay visible when mirror syncSequence > riskAlert.sequence");
+  includes(eFan.innerHTML, "远端方向一", "远端方向二", "远端方向三");
+  excludes(eFan.innerHTML, "旧选项B", "推荐");
+  assertNoAskBadge(eHost);
+
+  // 6) BLOCK #2: new user message / streaming assistant / interrupted turn (lastFinishedAssistantMessageId === "") clears old riskAlert immediately.
+  const f = makeMirrorHarness({
+    tid: "thread:v7707:mirror-empty-anchor", pid: "proj-v7707-f", msgId: "msg-a-n", anchorId: "msg-a-n",
+    remoteSyncSeq: 20,
+    mirrorSyncSeq: 20,
+    mirrorTab: null,
+    mirrorRisk: makeAlert(20, "fp-active-20", "第N轮有效边界", "第N轮风险拍板？", "暂缓"),
+  });
+  f.rh.instance = await mountPlugin(f.rh);
+  t.after(() => { f.rh.instance.dispose(); f.rm.shell.remove(); });
+  f.rh.fireWindow("resize", {}); await flushRpc(); await sleep(40);
+  const fHost = f.rh.document.getElementById("t3-comp-mascot-host");
+  includes(bubble(f.rh).innerHTML, "第N轮有效边界", "第N轮风险拍板？", "discussion-submit");
+
+  // 6a) Same remoteSyncSeq transitions to running with delayed mirror -> keepRisk must drop old riskAlert immediately before mirror settles.
+  const gate = deferred();
+  f.stateRef.gate = gate;
+  f.stateRef.syncState = "running";
+  f.setFiber([
+    { id: "msg-a-n", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } },
+    { id: "msg-u-n1", role: "user", text: "继续下一步", createdAt: { epochMilliseconds: 1797775205000 } },
+  ], [{ status: "running" }]);
+  click(f.rh, "refresh"); await sleep(25);
+  excludes(bubble(f.rh).innerHTML, "第N轮有效边界", "第N轮风险拍板？", "discussion-submit");
+  assertNoAskBadge(fHost);
+  f.stateRef.gate = null; gate.resolve(); await sleep(35);
+  excludes(bubble(f.rh).innerHTML, "第N轮有效边界", "第N轮风险拍板？", "discussion-submit");
+  assertNoAskBadge(fHost);
+
+  // 6b) Streaming assistant message (lastFinishedAssistantMessageId === "") -> stale mirror riskAlert stays blocked.
+  f.stateRef.syncState = "idle";
+  f.setFiber([
+    { id: "msg-a-n", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } },
+    { id: "msg-a-n1-stream", role: "assistant", text: "生成中", streaming: true, createdAt: { epochMilliseconds: 1797775206000 } },
+  ], [{ status: "running" }]);
+  click(f.rh, "refresh"); await sleep(35);
+  excludes(bubble(f.rh).innerHTML, "第N轮有效边界", "第N轮风险拍板？", "discussion-submit");
+  assertNoAskBadge(fHost);
+
+  // 6c) Interrupted turn ending on user message with idle sync state -> stale mirror riskAlert stays blocked.
+  f.setFiber([
+    { id: "msg-a-n", role: "assistant", text: "完成", createdAt: { epochMilliseconds: 1797775204690 } },
+    { id: "msg-u-n2", role: "user", text: "已中断的新问题", createdAt: { epochMilliseconds: 1797775207000 } },
+  ], [{ status: "interrupted" }]);
+  click(f.rh, "refresh"); await sleep(35);
+  excludes(bubble(f.rh).innerHTML, "第N轮有效边界", "第N轮风险拍板？", "discussion-submit");
+  assertNoAskBadge(fHost);
+});

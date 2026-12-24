@@ -75,6 +75,9 @@ export function riskAlertToDiscussionCard(alert: CompanionRiskAlert): Discussion
   return { verdict: "discussion", boundary: alert.boundarySummary, question: alert.question, options: alert.options.map(({ id, label }, index) => ({ id, label, recommended: index === selected })) };
 }
 export function sameRisk(a?: CompanionRiskAlert | null, b?: CompanionRiskAlert | null): boolean { return a?.sequence === b?.sequence && a?.fingerprint === b?.fingerprint; }
+export function currentTurnRiskAlert(alert: CompanionRiskAlert | null, syncSeq?: number | null, tabSeq?: number | null): CompanionRiskAlert | null {
+  return !alert || (typeof syncSeq === "number" && syncSeq > 0 && alert.sequence < syncSeq) || (typeof tabSeq === "number" && tabSeq > 0 && alert.sequence < tabSeq) ? null : alert;
+}
 // Unlike ordinary Companion requests, Wiki RPCs carry a nested scope.
 export function wikiRpcPayload(action: "companion:wiki:get" | "companion:wiki:dismissAlert" | "companion:wiki:compile" | "companion:wiki:boundarySet", fields: Record<string, string>, remote: boolean, extra: Record<string, unknown>): Record<string, unknown> {
   const scope: Record<string, string> = {};
@@ -370,7 +373,8 @@ export function createWikiController({ client, tr, esc, repaint, isDisposed, fil
     compiling = false;
     if (!result) { error = tr("项目 Wiki 编译失败，请重试。", "Could not compile the project Wiki. Try again."); toast?.(error); repaint(); if (panoHost) renderPanorama(); return; }
     data = mutSeq !== mutAtStart && data?.boundaries ? { ...result, boundaries: data.boundaries } : result; const ts = client.state.threadState;
-    if (result.riskAlert && ts) client.state.threadState = { ...ts, riskAlert: result.riskAlert };
+    const nextRisk = !target.remote ? currentTurnRiskAlert(result.riskAlert, ts?.sync?.sequence, ts?.tabSuggestion?.sequence) : result.riskAlert;
+    if (nextRisk && ts) client.state.threadState = { ...ts, riskAlert: nextRisk };
     toast?.(tr("项目 Wiki 已完成编译整理。", "Project Wiki compiled."));
     repaint(); if (panoHost) renderPanorama();
   }

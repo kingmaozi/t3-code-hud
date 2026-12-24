@@ -8,7 +8,7 @@ import {
 import { applyRemoteFallback, buildRemoteProjectionPayload, fetchRemoteCompanionMirror, fetchRemoteProjectionViaRpc, lastFinishedAssistantMessageId, matchRemoteRpcFallback, mergeMirroredTurns, resolveRemoteProjectRoot, type RemoteFallbackEntry, type createRemoteProjectionReader } from "./remote-projection";
 import { applySuperviseWriteResult, clearedChatThreadState, mergeStaleThreadMeta, resolveSession, verifiedLocalEnvId } from "./scope";
 import { narrowChatHistory, type CompanionChatTurn } from "./chat-history";
-import { isRemoteRiskDismissed, normalizeRiskAlert, sameRisk, wikiRpcPayload } from "./wiki-panel";
+import { currentTurnRiskAlert, isRemoteRiskDismissed, normalizeRiskAlert, sameRisk, wikiRpcPayload } from "./wiki-panel";
 import { isProtocolV3, narrowExecutionDraft, narrowSessionMeta, narrowStrategyCard, narrowSupervisionOutcome, scopeSignatureOf, stableStringify, type CompanionSessionMeta, type CompanionStrategyCard, type CompanionSupervisionOutcome } from "./protocol-v3";
 export { scopeSignatureOf } from "./protocol-v3";
 
@@ -135,7 +135,7 @@ export function createCompanionClient(ctx: PluginContext, hooks: CompanionClient
     state.ledgerRevision = Math.max(state.ledgerRevision, ts.revision);
     state.threadProtocolVersion = ts.protocolVersion;
     if (state.sessionMeta && ts.sessionRevision < state.sessionMeta.sessionRevision) ts = mergeStaleThreadMeta(ts, state.sessionMeta, prev);
-    const rawRisk = normalizeRiskAlert(raw["riskAlert"]), keepRisk = remote && !rawRisk && remoteMirrorHadRisk && prev?.riskAlert && loadedScope?.sig === sigNow && prev.sync && ts.sync && prev.sync.sequence > 0 && prev.sync.sequence === ts.sync.sequence && !isRemoteRiskDismissed(sigNow, prev.riskAlert) ? prev.riskAlert : null;
+    const rawRisk = remote ? normalizeRiskAlert(raw["riskAlert"]) : currentTurnRiskAlert(normalizeRiskAlert(raw["riskAlert"]), ts.sync?.sequence, ts.tabSuggestion?.sequence), keepRisk = remote && !rawRisk && remoteMirrorHadRisk && prev?.riskAlert && loadedScope?.sig === sigNow && prev.sync && ts.sync && prev.sync.sequence > 0 && prev.sync.sequence === ts.sync.sequence && !["running", "waiting_user"].includes(ts.sync.state) && !isRemoteRiskDismissed(sigNow, prev.riskAlert) ? prev.riskAlert : null;
     if (rawRisk) remoteMirrorHadRisk = false;
     state.threadState = { ...ts, riskAlert: keepRisk ?? (remote && isRemoteRiskDismissed(sigNow, rawRisk) ? null : rawRisk) };
     state.sessionMeta = narrowSessionMeta(ts);
