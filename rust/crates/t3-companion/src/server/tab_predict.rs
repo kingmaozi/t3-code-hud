@@ -24,7 +24,7 @@ const TAB_PREDICT_SYSTEM_PROMPT: &str = "\
 3) 只写一段连贯指令，严禁分两段或列清单；\
 4) 严禁违背硬禁止项或已锁定约束；\
 5) 若主 AI 在回复结尾给出多个可选推进方向或询问「先看哪一块/选哪个」，不要留 null，直接挑选其中最稳妥或 AI 推荐的方案写成一句大白话指令供老板按 Tab 确认或修改；仅当现场证据为空、或主 AI 明确索要私密凭据/验证码/不可逆外部资金或删除确认无法代填时，才返回 {\"suggested_reply\": null}。\
-当 suggested_reply 非 null 时，同时输出 3 个互不重复的多方向后续需求 directions（依次为 green/推进 顺势落地、amber/优化 顺手查漏补边界、blue/探讨 换方向或先聊清细节；label 为 6–16 字大白话短标题便于右侧放射条一眼扫读，prompt 为 25–120 字大白话可直接回填主输入框，严禁路径/文件名/代码符号或违背硬禁止项）；当 suggested_reply 为 null 时 directions 为 []。\n证据=";
+当 suggested_reply 非 null 时，同时输出 4 个互不重复的多方向后续需求 directions（依次为 green/推进 顺势落地、amber/优化 顺手查漏补边界、blue/探讨 换方向或先聊清细节、purple/土豆姐 借顶级工程师视角挑一条最应景的硬核建议——开工/重构前先定红线与查清影响面，卡方案时跳出原假设平行给 3 版对比，收尾时许愿式狠提性能或删掉一半冗余代码保留全部功能；label 为 6–16 字大白话短标题便于右侧放射条一眼扫读，prompt 为 25–120 字大白话可直接回填主输入框，严禁路径/文件名/代码符号或违背硬禁止项）；当 suggested_reply 为 null 时 directions 为 []。\n证据=";
 
 #[derive(Default, Deserialize)]
 struct RawTabDirection {
@@ -77,7 +77,7 @@ pub fn tab_schema() -> Value {
                     "additionalProperties": false,
                     "properties": {
                         "tag": { "type": "string" },
-                        "tone": { "type": "string", "enum": ["green", "amber", "blue"] },
+                        "tone": { "type": "string", "enum": ["green", "amber", "blue", "purple"] },
                         "label": { "type": "string" },
                         "prompt": { "type": "string" }
                     }

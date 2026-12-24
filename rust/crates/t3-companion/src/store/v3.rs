@@ -396,14 +396,14 @@ fn truncate_chars_clean(s: &str, max_chars: usize) -> String {
 }
 
 pub(crate) fn normalize_tab_directions(raw: Vec<TabDirection>) -> Vec<TabDirection> {
-    const DEFAULT_TAGS: [&str; 3] = ["推进", "优化", "探讨"];
-    const DEFAULT_TONES: [&str; 3] = ["green", "amber", "blue"];
+    const DEFAULT_TAGS: [&str; 4] = ["推进", "优化", "探讨", "土豆姐"];
+    const DEFAULT_TONES: [&str; 4] = ["green", "amber", "blue", "purple"];
 
-    let mut out = Vec::with_capacity(raw.len().min(3));
+    let mut out = Vec::with_capacity(raw.len().min(4));
     let mut seen_prompts = std::collections::HashSet::new();
 
     for item in raw {
-        if out.len() >= 3 {
+        if out.len() >= 4 {
             break;
         }
         let label_trimmed = item.label.trim();
@@ -430,6 +430,7 @@ pub(crate) fn normalize_tab_directions(raw: Vec<TabDirection>) -> Vec<TabDirecti
             "green" => "green".to_owned(),
             "amber" => "amber".to_owned(),
             "blue" => "blue".to_owned(),
+            "purple" => "purple".to_owned(),
             _ => DEFAULT_TONES[idx].to_owned(),
         };
         out.push(TabDirection {
@@ -1446,7 +1447,7 @@ mod tab_direction_unit_tests {
             },
             TabDirection {
                 tag: format!(" {long_tag} "),
-                tone: "  ".into(),
+                tone: "magenta".into(),
                 label: "  补测边界与异常分支  ".into(),
                 prompt: "  请顺手补齐边界与异常分支回归验证并汇报结论。  ".into(),
             },
@@ -1457,17 +1458,23 @@ mod tab_direction_unit_tests {
                 prompt: "在继续扩写之前先和我确认两个核心方案的权衡点。".into(),
             },
             TabDirection {
-                tag: "第四条".into(),
+                tag: String::new(),
+                tone: String::new(),
+                label: "借土豆姐视角挑红线".into(),
+                prompt: "第四条缺省标签与语调时应回落为土豆姐与 purple 并保留这条硬核建议。".into(),
+            },
+            TabDirection {
+                tag: "第五条".into(),
                 tone: "green".into(),
-                label: "超出三条上限".into(),
-                prompt: "第四条应当被最多保留三条的规则截断丢弃。".into(),
+                label: "超出四条上限".into(),
+                prompt: "第五条应当被最多保留四条的规则截断丢弃。".into(),
             },
         ];
 
         let got = normalize_tab_directions(raw);
-        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), 4);
         assert_eq!(got[0].tag, "推进");
-        assert_eq!(got[0].tone, "green");
+        assert_eq!(got[0].tone, "purple");
         assert_eq!(got[0].label.chars().count(), 48);
         assert_eq!(got[0].prompt.chars().count(), 600);
 
@@ -1478,6 +1485,10 @@ mod tab_direction_unit_tests {
         assert_eq!(got[2].tag, "探讨");
         assert_eq!(got[2].tone, "blue");
         assert_eq!(got[2].label, "先对齐关键取舍");
+
+        assert_eq!(got[3].tag, "土豆姐");
+        assert_eq!(got[3].tone, "purple");
+        assert_eq!(got[3].label, "借土豆姐视角挑红线");
     }
 
     #[test]

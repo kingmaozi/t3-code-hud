@@ -1,7 +1,41 @@
-// Candidate store for inline ghost-text prompt suggestions and the 3-direction radial fan strip.
+// Candidate store for inline ghost-text prompt suggestions and the 4-direction radial fan strip.
 // Tracks auto (sequence-scoped) vs manual (exchange-scoped) validity and suspend state.
 
 import type { CompanionThreadState } from "./types";
+
+export interface FanLayoutHeights {
+  readonly rightBandH: number;
+  readonly rightBottomPad: number;
+  readonly rightLowH: number;
+  readonly aboveMinTop: number;
+}
+/** Dynamic obstacle/clearance heights derived from fan CSS; <=3 items preserves legacy 132/116/112 thresholds. */
+export function fanLayoutHeights(itemCount: number): FanLayoutHeights {
+  const extra = Math.max(0, Math.floor(itemCount) - 3);
+  return {
+    // 4 items: 144.8px stack + 55.0px upward reach from idx=0 rotate(-11.5deg) at 276px max-w ≈ 200px (+4px margin = 204px).
+    rightBandH: 132 + extra * 72,
+    rightBottomPad: extra > 0 ? 22 : 0,
+    rightLowH: 116 + extra * 34,
+    aboveMinTop: 112 + extra * 40,
+  };
+}
+const mascotRelayoutFns = new WeakMap<HTMLElement, () => void>();
+export function registerMascotFanRelayout(mascotHost: HTMLElement, fn: (() => void) | null): void {
+  if (fn) mascotRelayoutFns.set(mascotHost, fn);
+  else mascotRelayoutFns.delete(mascotHost);
+}
+export function relayoutMascotForFan(mascotHost: HTMLElement | null | undefined): boolean {
+  const fn = mascotHost ? mascotRelayoutFns.get(mascotHost) : undefined;
+  if (!fn) return false;
+  fn();
+  return true;
+}
+export function readFanItemCount(host: HTMLElement): number {
+  const raw = host.dataset?.["fanItemCount"] || host.getAttribute?.("data-fan-item-count") || "";
+  const n = Number.parseInt(String(raw), 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
 
 export type SuggestionSource = "auto" | "manual";
 
@@ -97,9 +131,9 @@ export function createGhostCandidateStore(): GhostCandidateStore {
   };
 }
 
-// ---- Borderless 3-direction radial fan strip (coexists with inline Tab ghost) ----
+// ---- Borderless 4-direction radial fan strip (coexists with inline Tab ghost) ----
 
-export type TabDirectionTone = "green" | "amber" | "blue";
+export type TabDirectionTone = "green" | "amber" | "blue" | "purple";
 export type FanStripStyle = "fan" | "step" | "ghost";
 export const FAN_STYLE_KEY = "t3-comp-fan-style-v1";
 export function narrowFanStyle(v: unknown): FanStripStyle { return v === "step" || v === "ghost" ? v : "fan"; }
@@ -121,24 +155,24 @@ export function applyFanStyleToHost(host: HTMLElement | null | undefined, style?
   return resolved;
 }
 export const FAN_STYLE_MODE_CSS: string = [
-  `.t3-comp-fan-item.is-tone-green{--fan-tone:#10b981}.t3-comp-fan-item.is-tone-amber{--fan-tone:#f59e0b}.t3-comp-fan-item.is-tone-blue{--fan-tone:#3b82f6}`,
-  `.t3-comp-fan-host[data-fan-style][data-hover-idx="0"] .t3-comp-fan-ray[data-ray-idx="0"],.t3-comp-fan-host[data-fan-style][data-hover-idx="1"] .t3-comp-fan-ray[data-ray-idx="1"],.t3-comp-fan-host[data-fan-style][data-hover-idx="2"] .t3-comp-fan-ray[data-ray-idx="2"]{opacity:.9;stroke-width:1.7}`,
+  `.t3-comp-fan-item.is-tone-green{--fan-tone:#10b981}.t3-comp-fan-item.is-tone-amber{--fan-tone:#f59e0b}.t3-comp-fan-item.is-tone-blue{--fan-tone:#3b82f6}.t3-comp-fan-item.is-tone-purple{--fan-tone:#a855f7}`,
+  `.t3-comp-fan-host[data-fan-style][data-hover-idx="0"] .t3-comp-fan-ray[data-ray-idx="0"],.t3-comp-fan-host[data-fan-style][data-hover-idx="1"] .t3-comp-fan-ray[data-ray-idx="1"],.t3-comp-fan-host[data-fan-style][data-hover-idx="2"] .t3-comp-fan-ray[data-ray-idx="2"],.t3-comp-fan-host[data-fan-style][data-hover-idx="3"] .t3-comp-fan-ray[data-ray-idx="3"]{opacity:.9;stroke-width:1.7}`,
   `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-ray{stroke-dasharray:2 5;opacity:.24}`,
   `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item{position:relative;overflow:hidden;border-radius:9px;padding:6px 12px;border-color:color-mix(in srgb,var(--t3-comp-border) 82%,transparent);box-shadow:0 1px 2px rgba(15,23,42,.04),0 6px 16px -8px rgba(15,23,42,.11);--step-x:0px;transform:translateX(var(--step-x)) rotate(0deg)}`,
   `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item::before{content:"";position:absolute;left:0;top:7px;bottom:7px;width:2.5px;border-radius:0 3px 3px 0;background:var(--fan-tone,#10b981);opacity:.72;transition:opacity .18s ease,width .18s ease}`,
-  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="0"]{--step-x:0px}.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="1"]{--step-x:10px}.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="2"]{--step-x:20px}`,
-  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible{transform:translateX(calc(var(--step-x) + 6px)) rotate(0deg);opacity:1;border-color:color-mix(in srgb,var(--fan-tone,#10b981) 52%,var(--t3-comp-border));box-shadow:0 0 0 1px color-mix(in srgb,var(--fan-tone,#10b981) 16%,transparent),0 4px 12px rgba(15,23,42,.08),0 14px 26px -12px rgba(15,23,42,.18)}`,
-  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible::before{opacity:1;width:3.5px}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="0"]{--step-x:0px}.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="1"]{--step-x:10px}.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="2"]{--step-x:20px}.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item[data-fan-idx="3"]{--step-x:30px}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible{transform:translateX(calc(var(--step-x) + 6px)) rotate(0deg);opacity:1;border-color:color-mix(in srgb,var(--fan-tone,#10b981) 52%,var(--t3-comp-border));box-shadow:0 0 0 1px color-mix(in srgb,var(--fan-tone,#10b981) 16%,transparent),0 4px 12px rgba(15,23,42,.08),0 14px 26px -12px rgba(15,23,42,.18)}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"]::before,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible::before{opacity:1;width:3.5px}`,
   `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-ray{stroke-dasharray:2 6;opacity:.22}`,
   `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item{position:relative;gap:6px;padding:6px 10px;background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none;border:0;border-bottom:1px solid rgba(24,24,27,.16);border-radius:8px 8px 0 0;box-shadow:none;transform:rotate(0deg)}`,
   `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-dot{box-shadow:0 0 0 3px color-mix(in srgb,var(--fan-tone,#10b981) 16%,transparent);transition:transform .2s ease,box-shadow .2s ease}`,
   `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-tag{font-size:10.5px;font-weight:600;letter-spacing:.01em;color:var(--fan-tone,#10b981)}`,
   `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-tag::after{content:"·";margin-left:5px;opacity:.45;color:var(--t3-comp-secondary)}`,
   `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-label{font-weight:500;color:var(--t3-comp-ink)}`,
-  `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{opacity:1;transform:translateX(6px) rotate(0deg);background:rgba(255,255,255,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:0;border-bottom:1.5px solid var(--fan-tone,#10b981);border-radius:9px 9px 2px 2px;box-shadow:0 1px 2px rgba(15,23,42,.04),0 6px 16px -8px rgba(15,23,42,.11)}`,
-  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible .t3-comp-fan-dot{transform:scale(1.18);box-shadow:0 0 0 4px color-mix(in srgb,var(--fan-tone,#10b981) 24%,transparent)}`,
+  `.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{opacity:1;transform:translateX(6px) rotate(0deg);background:rgba(255,255,255,.84);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:0;border-bottom:1.5px solid var(--fan-tone,#10b981);border-radius:9px 9px 2px 2px;box-shadow:0 1px 2px rgba(15,23,42,.04),0 6px 16px -8px rgba(15,23,42,.11)}`,
+  `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item:focus-visible .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"] .t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible .t3-comp-fan-dot{transform:scale(1.18);box-shadow:0 0 0 4px color-mix(in srgb,var(--fan-tone,#10b981) 24%,transparent)}`,
   `.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-hint,.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-hint{color:var(--fan-tone,#10b981);padding:1px 6px;border-radius:999px;border:1px solid color-mix(in srgb,var(--fan-tone,#10b981) 32%,transparent);background:color-mix(in srgb,var(--t3-comp-bg) 94%,var(--fan-tone,#10b981) 6%)}`,
-  `@media (prefers-color-scheme:dark){.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item{box-shadow:0 2px 6px rgba(0,0,0,.28),0 8px 18px -10px rgba(0,0,0,.45)}.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item{border-bottom:1px solid rgba(255,255,255,.2)}.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{background:rgba(37,37,46,.74);box-shadow:0 2px 6px rgba(0,0,0,.28),0 8px 18px -10px rgba(0,0,0,.45)}}`,
+  `@media (prefers-color-scheme:dark){.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-item{box-shadow:0 2px 6px rgba(0,0,0,.28),0 8px 18px -10px rgba(0,0,0,.45)}.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item{border-bottom:1px solid rgba(255,255,255,.2)}.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{background:rgba(37,37,46,.74);box-shadow:0 2px 6px rgba(0,0,0,.28),0 8px 18px -10px rgba(0,0,0,.45)}}`,
   `.t3-comp-motion-off .t3-comp-fan-item::before,.t3-comp-motion-off .t3-comp-fan-dot,.t3-comp-motion-off .t3-comp-fan-host[data-fan-style] .t3-comp-fan-item{transition:none!important;animation:none!important}`,
   `@media (prefers-reduced-motion:reduce){.t3-comp-fan-item::before,.t3-comp-fan-dot,.t3-comp-fan-host[data-fan-style] .t3-comp-fan-item{transition:none!important;animation:none!important}}`,
   `.t3-comp-fan-host[data-fan-placement="above"]{left:auto;right:0;bottom:calc(100% + 6px);align-items:flex-end;justify-content:flex-end}`,
@@ -148,7 +182,7 @@ export const FAN_STYLE_MODE_CSS: string = [
   `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-dismiss{left:auto;right:0}`,
   `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-item,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-item,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-item{max-width:min(280px,var(--t3-comp-above-fan-w,260px));padding:5px 10px;transform-origin:right center;--step-x:0px;transform:translateX(0px) rotate(0deg)}`,
   `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-item[data-fan-idx],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-item[data-fan-idx],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-item[data-fan-idx]{--step-x:0px;transform:translateX(0px) rotate(0deg)}`,
-  `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{transform:translateX(-4px) rotate(0deg)}`,
+  `.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-placement="above"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="step"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-placement="above"][data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{transform:translateX(-4px) rotate(0deg)}`,
   `.t3-comp-fan-host[data-fan-placement="right-low"]{left:calc(100% + 12px);right:auto;top:var(--t3-comp-fan-low-top,48px);bottom:auto;align-items:flex-start}`,
   `.t3-comp-skin-muse-3d .t3-comp-fan-host[data-fan-placement="right-low"]{left:calc(100% + 22px);top:var(--t3-comp-fan-low-top,28px);bottom:auto}`,
   `.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-rays{display:none}`,
@@ -156,31 +190,31 @@ export const FAN_STYLE_MODE_CSS: string = [
   `.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-dismiss{left:0;right:auto}`,
   `.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-item,.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-item,.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-item{padding:5px 10px;transform-origin:left center;--step-x:0px;transform:translateX(0px) rotate(0deg)}`,
   `.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-item[data-fan-idx],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-item[data-fan-idx],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-item[data-fan-idx]{--step-x:0px;transform:translateX(0px) rotate(0deg)}`,
-  `.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{transform:translateX(6px) rotate(0deg)}`,
+  `.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-placement="right-low"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="step"] .t3-comp-fan-item:focus-visible,.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="0"] .t3-comp-fan-item[data-fan-idx="0"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="1"] .t3-comp-fan-item[data-fan-idx="1"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="2"] .t3-comp-fan-item[data-fan-idx="2"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-stack[data-hover-idx="3"] .t3-comp-fan-item[data-fan-idx="3"],.t3-comp-fan-host[data-fan-placement="right-low"][data-fan-style="ghost"] .t3-comp-fan-item:focus-visible{transform:translateX(6px) rotate(0deg)}`,
 ].join("\n");
 export interface TabDirection { readonly tag: string; readonly tone: TabDirectionTone; readonly label: string; readonly prompt: string; }
 export interface FanDirectionsBatch { readonly key: string; readonly items: readonly TabDirection[]; }
 
-const DEFAULT_FAN_TAGS: readonly [string, string, string] = ["推进", "优化", "探讨"];
+const DEFAULT_FAN_TAGS: readonly [string, string, string, string] = ["推进", "优化", "探讨", "土豆姐"];
 const RISK_FAN_TAGS: readonly [string, string, string] = ["推荐", "方案 B", "方案 C"];
-const DEFAULT_FAN_TONES: readonly [TabDirectionTone, TabDirectionTone, TabDirectionTone] = ["green", "amber", "blue"];
+const DEFAULT_FAN_TONES: readonly [TabDirectionTone, TabDirectionTone, TabDirectionTone, TabDirectionTone] = ["green", "amber", "blue", "purple"];
 const MAX_DISMISSED_FAN_KEYS = 64;
 const REDACTED_PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]*_[0-9a-f]{8,}\}\}/i;
 
 function isPlainObject(v: unknown): v is Record<string, unknown> { return Boolean(v) && typeof v === "object" && !Array.isArray(v); }
-function isFanTone(v: unknown): v is TabDirectionTone { return v === "green" || v === "amber" || v === "blue"; }
+function isFanTone(v: unknown): v is TabDirectionTone { return v === "green" || v === "amber" || v === "blue" || v === "purple"; }
 function defaultEscHtml(v: unknown): string {
   return String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function parseFanIdx(raw: string | null | undefined): number | null {
-  return raw === "0" ? 0 : raw === "1" ? 1 : raw === "2" ? 2 : null;
+  return raw === "0" ? 0 : raw === "1" ? 1 : raw === "2" ? 2 : raw === "3" ? 3 : null;
 }
 
 export function narrowTabDirections(raw: unknown): readonly TabDirection[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>(), out: TabDirection[] = [];
   for (const entry of raw) {
-    if (out.length >= 3 || !isPlainObject(entry)) continue;
+    if (out.length >= 4 || !isPlainObject(entry)) continue;
     const label = typeof entry["label"] === "string" ? entry["label"].trim() : "";
     const prompt = typeof entry["prompt"] === "string" ? entry["prompt"].trim() : "";
     if (!label || !prompt || seen.has(prompt)) continue;
@@ -246,7 +280,7 @@ export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSug
   setHostHidden(host, true); applyFanStyleToHost(host);
 
   const setHover = (idx: number | null): void => {
-    const val = idx === 0 || idx === 1 || idx === 2 ? String(idx) : null;
+    const val = idx === 0 || idx === 1 || idx === 2 || idx === 3 ? String(idx) : null;
     setDataAttr(stackEl, "data-hover-idx", "hoverIdx", val); setDataAttr(host, "data-hover-idx", "hoverIdx", val);
     deps.setFanAim(val === null ? null : idx);
   };
@@ -359,10 +393,18 @@ export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSug
       if (!composerEmpty) sawNonEmptyAfterFill = true;
       else if (sawNonEmptyAfterFill) { filledKey = null; sawNonEmptyAfterFill = false; }
     }
+    const nextCount = derived ? derived.items.length : 0;
+    const prevCountAttr = mascotHost.dataset?.["fanItemCount"] || mascotHost.getAttribute?.("data-fan-item-count") || null;
+    const nextCountAttr = nextCount > 0 ? String(nextCount) : null;
+    if (prevCountAttr !== nextCountAttr) {
+      setDataAttr(mascotHost, "data-fan-item-count", "fanItemCount", nextCountAttr);
+      relayoutMascotForFan(mascotHost);
+    }
+    const fanH = fanLayoutHeights(nextCount);
     const vw = deps.getViewportWidth ? deps.getViewportWidth() : 0, rightAvail = deps.getRightAvail();
     const rawTop = String(mascotHost.style?.top ?? "").trim(), parsedTop = rawTop ? Number.parseFloat(rawTop) : Number.NaN;
     const rightLow = mascotHost.dataset?.["fanRightLow"] === "1" || mascotHost.getAttribute?.("data-fan-right-low") === "1";
-    const placement: "right" | "right-low" | "above" | null = vw === 0 || rightAvail >= 164 ? "right" : rightLow ? "right-low" : vw >= 520 && (!Number.isFinite(parsedTop) || parsedTop >= 112) ? "above" : null;
+    const placement: "right" | "right-low" | "above" | null = vw === 0 || rightAvail >= 164 ? "right" : rightLow ? "right-low" : vw >= 520 && (!Number.isFinite(parsedTop) || parsedTop >= fanH.aboveMinTop) ? "above" : null;
     if (!derived || deps.isBubbleVisible() || mascotHost.hidden === true || placement === null || !ts || ts.muted === true || deps.isTaskRunning() || ts.sync?.state === "running" || deps.isAutopilotEffective() || !composerEmpty || dismissedKeys.has(derived.key) || filledKey === derived.key) {
       if (!derived) { currentKey = null; items = []; }
       hide(); return;
@@ -373,12 +415,18 @@ export function createFanSuggestionsController(deps: FanSuggestionsDeps): FanSug
     if (sig !== lastRenderSig) { render(derived.items); lastRenderSig = sig; }
     visible = true; setHostHidden(host, false);
   };
+  const syncFanItemCountClear = (): void => {
+    if (mascotHost.dataset?.["fanItemCount"] || mascotHost.getAttribute?.("data-fan-item-count")) {
+      setDataAttr(mascotHost, "data-fan-item-count", "fanItemCount", null);
+      relayoutMascotForFan(mascotHost);
+    }
+  };
   const reset = (): void => {
     pickToken += 1; picking = false; dismissedKeys.clear(); filledKey = null; sawNonEmptyAfterFill = false;
-    currentKey = null; items = []; lastRenderSig = ""; stackEl = null; hide();
+    currentKey = null; items = []; lastRenderSig = ""; stackEl = null; syncFanItemCountClear(); hide();
   };
   const dispose = (): void => {
-    if (disposed) return; disposed = true; pickToken += 1; picking = false; hide();
+    if (disposed) return; disposed = true; pickToken += 1; picking = false; syncFanItemCountClear(); hide();
     host.removeEventListener("pointerover", onPointerOver); host.removeEventListener("pointerleave", onPointerLeave);
     host.removeEventListener("focusin", onFocusIn); host.removeEventListener("focusout", onFocusOut);
     host.removeEventListener("click", onClick); host.removeEventListener("keydown", onKeyDown);

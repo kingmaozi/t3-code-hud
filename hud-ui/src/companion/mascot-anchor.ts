@@ -4,6 +4,7 @@
 import type { CompanionSkin, CompanionVerdict } from "./types";
 import type { CompanionLayoutForm } from "./bubble-render";
 import { createMascotHybrid, type MascotHybridController } from "./muse-hybrid";
+import { fanLayoutHeights, readFanItemCount, registerMascotFanRelayout } from "./ghost-candidate";
 import claude25dBodyUrl from "../../../plugins/t3-hub-companion/assets/claude-25d-body.webp";
 import museAskUrl from "../../../plugins/t3-hub-companion/assets/muse-ask.png";
 import museCheckingUrl from "../../../plugins/t3-hub-companion/assets/muse-checking.png";
@@ -388,26 +389,17 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
   };
   button.addEventListener("click", onButtonClick);
 
-  const position = (): void => {
-    if (disposed) return;
-    const shell = findMainComposerShell(doc), rect = shell ? rectOf(shell) : null;
-    if (isComposerOccludedByModal(doc)) { host.hidden = true; hybrid?.syncVisibility(); opts.onLayoutChange?.(); return; }
-    if (!shell || !rect) {
-      const keepBubble = sawShell && (bubbleHost.childElementCount ?? bubbleHost.children?.length ?? 0) > 0;
-      host.hidden = !keepBubble; button.hidden = keepBubble; microPillEl.hidden = keepBubble || !microPillEl.textContent;
-      hybrid?.syncVisibility(); opts.onLayoutChange?.(); return;
-    }
-    sawShell = true; host.hidden = false; button.hidden = false; microPillEl.hidden = !microPillEl.textContent;
+  const applyLayout = (rect: NonNullable<ReturnType<typeof rectOf>>): void => {
     const hostLeft = skin === "muse-3d" ? Math.max(0, rect.right - 52) : Math.max(0, rect.right - 66);
     const hostTop = skin === "muse-3d" ? Math.max(0, rect.top - 32) : Math.max(0, rect.top - 52);
     host.style.left = `${hostLeft}px`; host.style.top = `${hostTop}px`;
     const vw = view?.innerWidth || 0, vh = view?.innerHeight || 0;
     if (vw > 0) {
-      const mascotRight = Math.max(rect.right, hostLeft + (skin === "muse-3d" ? 40 : 64));
+      const fanH = fanLayoutHeights(readFanItemCount(host)), mascotRight = Math.max(rect.right, hostLeft + (skin === "muse-3d" ? 40 : 64));
       const edgeOf = (top?: number, bottom?: number): number => { const l = findRightObstacleLeft(doc, view, mascotRight, vw, top, bottom); return Math.floor((l < vw ? l : vw) - 12); };
-      const clearRightEdge = edgeOf(), fanBottom = hostTop + (skin === "muse-3d" ? 31 : 60), fanClearRightEdge = edgeOf(Math.max(0, fanBottom - 132), fanBottom);
-      const lowTop = Math.max(hostTop + (skin === "muse-3d" ? 24 : 44), rect.top - 4), lowBottom = lowTop + 116;
-      rightAvail = Math.max(0, Math.floor(fanClearRightEdge - mascotRight - 12));
+      const clearRightEdge = edgeOf(), fanBottom = hostTop + (skin === "muse-3d" ? 31 : 60), fanClearRightEdge = edgeOf(Math.max(0, fanBottom - fanH.rightBandH), fanBottom + fanH.rightBottomPad);
+      const lowTop = Math.max(hostTop + (skin === "muse-3d" ? 24 : 44), rect.top - 4), lowBottom = lowTop + fanH.rightLowH;
+      rightAvail = fanH.rightBottomPad === 0 || fanBottom >= fanH.rightBandH ? Math.max(0, Math.floor(fanClearRightEdge - mascotRight - 12)) : 0;
       const lowClear = rightAvail < 164 && vh > 0 && lowBottom <= vh - 8 ? edgeOf(lowTop, lowBottom) : -1;
       const useLow = lowClear >= 0 && Math.max(0, Math.floor(lowClear - mascotRight - 12)) >= 164;
       if (useLow) { host.dataset["fanRightLow"] = "1"; host.style.setProperty?.("--t3-comp-fan-low-top", `${Math.max(20, Math.round(lowTop - hostTop))}px`); }
@@ -426,28 +418,37 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
       }
       syncBubblePlacementClasses(bubbleHost.querySelector?.(".t3-comp-bubble"), host);
     } else { rightAvail = 0; delete host.dataset["fanRightLow"]; host.style.removeProperty?.("--t3-comp-fan-low-top"); }
-    hybrid?.syncVisibility(); opts.onLayoutChange?.();
+  };
+  registerMascotFanRelayout(host, () => {
+    if (disposed || isComposerOccludedByModal(doc)) return;
+    const shell = findMainComposerShell(doc), rect = shell ? rectOf(shell) : null;
+    if (shell && rect) applyLayout(rect);
+  });
+  const position = (): void => {
+    if (disposed) return;
+    const shell = findMainComposerShell(doc), rect = shell ? rectOf(shell) : null;
+    if (isComposerOccludedByModal(doc)) { host.hidden = true; hybrid?.syncVisibility(); opts.onLayoutChange?.(); return; }
+    if (!shell || !rect) {
+      const keepBubble = sawShell && (bubbleHost.childElementCount ?? bubbleHost.children?.length ?? 0) > 0;
+      host.hidden = !keepBubble; button.hidden = keepBubble; microPillEl.hidden = keepBubble || !microPillEl.textContent;
+      hybrid?.syncVisibility(); opts.onLayoutChange?.(); return;
+    }
+    sawShell = true; host.hidden = false; button.hidden = false; microPillEl.hidden = !microPillEl.textContent;
+    applyLayout(rect); hybrid?.syncVisibility(); opts.onLayoutChange?.();
     if (skin === "muse-3d" && hybrid) {
       let editorEl: Element | null = null;
       try { editorEl = shell.querySelector?.('[data-testid="composer-editor"]') ?? shell.querySelector?.("textarea") ?? shell.querySelector?.("input") ?? null; } catch { editorEl = null; }
       hybrid.attachInputTarget(editorEl);
     }
   };
-
   const schedule = (): void => {
     if (disposed) return;
-    if (typeof requestAnimationFrame === "function") {
-      if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; position(); });
-      return;
-    }
+    if (typeof requestAnimationFrame === "function") { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; position(); }); return; }
     if (!timer) timer = setTimeout(() => { timer = null; position(); }, 50);
   };
-
   const view = doc.defaultView ?? (typeof window !== "undefined" ? window : null);
   const onViewportChange = (): void => schedule();
-  view?.addEventListener?.("resize", onViewportChange);
-  view?.addEventListener?.("scroll", onViewportChange, true);
-
+  view?.addEventListener?.("resize", onViewportChange); view?.addEventListener?.("scroll", onViewportChange, true);
   let mutation: MutationObserver | null = null;
   if (typeof MutationObserver === "function") {
     try {
@@ -457,25 +458,17 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
         const panel = doc.getElementById?.(id);
         if (panel) mutation.observe(panel, { attributes: true, attributeFilter: ["class", "hidden"] });
       }
-    } catch {
-      mutation = null;
-    }
+    } catch { mutation = null; }
   }
-
-  doc.body.appendChild(host);
-  renderVisual();
-  position();
-
+  doc.body.appendChild(host); renderVisual(); position();
   return {
     host, bubbleHost, microPill: microPillEl, fanHost,
-    setState(next: MascotVisualState): void {
-      if (disposed) return; if (next === state) { renderVisual(); return; } state = next; renderVisual();
-    },
+    setState(next: MascotVisualState): void { if (disposed) return; if (next === state) { renderVisual(); return; } state = next; renderVisual(); },
     setSkin(next: MascotSkin): void { if (disposed) return; skin = next; renderVisual(); position(); },
     setLively(next: boolean): void { if (disposed) return; lively = next; if (!next) cancelClaudePoke(); hybrid?.setLively(next); renderVisual(); },
     setFanAim(idx: number | null): void {
       if (disposed) return;
-      if (idx === 0 || idx === 1 || idx === 2) { const v = String(idx); host.dataset["fanAim"] = v; host.setAttribute?.("data-fan-aim", v); }
+      if (idx === 0 || idx === 1 || idx === 2 || idx === 3) { const v = String(idx); host.dataset["fanAim"] = v; host.setAttribute?.("data-fan-aim", v); }
       else { delete host.dataset["fanAim"]; host.removeAttribute?.("data-fan-aim"); }
     },
     getRightAvail: (): number => rightAvail,
@@ -487,7 +480,7 @@ export function createMascotAnchor(opts: MascotAnchorOptions = {}): MascotAnchor
     },
     refresh(): void { if (disposed) return; renderVisual(); schedule(); },
     dispose(): void {
-      if (disposed) return; disposed = true; lastClaudeHtml = ""; delete host.dataset["fanAim"]; host.removeAttribute?.("data-fan-aim");
+      if (disposed) return; disposed = true; registerMascotFanRelayout(host, null); lastClaudeHtml = ""; delete host.dataset["fanAim"]; host.removeAttribute?.("data-fan-aim");
       cancelClaudePoke(); hybrid?.dispose(); hybrid = null;
       button.removeEventListener("click", onButtonClick); microPillEl.removeEventListener("click", onPillClick);
       view?.removeEventListener?.("resize", onViewportChange); view?.removeEventListener?.("scroll", onViewportChange, true);

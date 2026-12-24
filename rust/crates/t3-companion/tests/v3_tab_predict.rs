@@ -2983,7 +2983,7 @@ fn v3_directions_test1_schema_and_legacy_or_partial_reply_compat() -> Result<()>
                     "additionalProperties": false,
                     "properties": {
                         "tag": { "type": "string" },
-                        "tone": { "type": "string", "enum": ["green", "amber", "blue"] },
+                        "tone": { "type": "string", "enum": ["green", "amber", "blue", "purple"] },
                         "label": { "type": "string" },
                         "prompt": { "type": "string" }
                     }
@@ -3047,6 +3047,7 @@ fn v3_directions_test2_three_directions_normalized_across_fresh_cache_and_thread
     let p2 =
         "请顺手检查极端超时与第三方网关半途断开的重试幂等边界，确认异常分支提示清晰且状态一致。";
     let p3 = "先不要继续扩写功能，帮我对比当前幂等键粒度与按业务流水号锁定的优缺点后再决定。";
+    let p4 = "请土豆姐先定下重试幂等的红线并查清并发超时的影响面，再挑一条最硬核的边界建议落地。";
 
     f.runner.set_tab_reply(json!({
         "suggested_reply": main_text,
@@ -3076,10 +3077,16 @@ fn v3_directions_test2_three_directions_normalized_across_fresh_cache_and_thread
                 "prompt": format!(" {p3} ")
             },
             {
+                "tag": "土豆姐",
+                "tone": "purple",
+                "label": "  土豆姐定红线查影响面  ",
+                "prompt": format!(" {p4} ")
+            },
+            {
                 "tag": "多余项",
                 "tone": "green",
-                "label": "超过三条上限",
-                "prompt": "第四条不重复方向应当被截断在最多三条以内。"
+                "label": "超过四条上限",
+                "prompt": "第五条不重复方向应当被截断在最多四条以内。"
             }
         ]
     }))?;
@@ -3102,6 +3109,12 @@ fn v3_directions_test2_three_directions_normalized_across_fresh_cache_and_thread
             "tone": "blue",
             "label": "先聊清幂等键粒度",
             "prompt": p3,
+        },
+        {
+            "tag": "土豆姐",
+            "tone": "purple",
+            "label": "土豆姐定红线查影响面",
+            "prompt": p4,
         }
     ]);
     let expected_suggestion = json!({
@@ -3553,7 +3566,7 @@ fn v3_directions_strict_output_schema_tree_has_no_max_items_and_full_required_ke
     );
     assert_eq!(
         schema["properties"]["directions"]["items"]["properties"]["tone"],
-        json!({ "type": "string", "enum": ["green", "amber", "blue"] })
+        json!({ "type": "string", "enum": ["green", "amber", "blue", "purple"] })
     );
 
     // Legacy mock returning only {"suggested_reply": "..."} or {"suggested_reply": null} continues to succeed.
@@ -3578,6 +3591,13 @@ fn v3_directions_strict_output_schema_tree_has_no_max_items_and_full_required_ke
         .set_tab_reply(json!({ "suggested_reply": Value::Null }))?;
     let null_res = call_ok(&f.service, "companion:tab:predict", &p);
     assert_eq!(null_res["tabSuggestion"], Value::Null);
+
+    // Explicit null reply with empty directions also yields no suggestion (directions stays []).
+    f.init_projection(3, &[("m3", "assistant", "仍在等待外部凭据。", 3000)])?;
+    f.runner
+        .set_tab_reply(json!({ "suggested_reply": Value::Null, "directions": [] }))?;
+    let null_empty_dirs_res = call_ok(&f.service, "companion:tab:predict", &p);
+    assert_eq!(null_empty_dirs_res["tabSuggestion"], Value::Null);
     Ok(())
 }
 

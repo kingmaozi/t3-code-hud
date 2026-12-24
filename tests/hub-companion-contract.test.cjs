@@ -13402,8 +13402,8 @@ test("V71-03: calm tray folds into compact 36px green bar in single mode, toggle
   includes(toggleRule, "display:none");
 });
 
-// ---- V72: Borderless 3-direction radial fan strip + smooth alternate Claude animations ----
-test("V72-01: narrowTabDirections hygiene, local+remote fan strip hydration, borderless 3-ray angles, XSS guard, and Tab ghost coexistence", async t => {
+// ---- V72: Borderless 4-direction radial fan strip + smooth alternate Claude animations ----
+test("V72-01: narrowTabDirections hygiene, local+remote fan strip hydration, borderless 4-ray angles, XSS guard, and Tab ghost coexistence", async t => {
   const h = createHarness({ rpcHandler(a, p) {
     if (a === "companion:thread:state") {
       return {
@@ -13416,7 +13416,8 @@ test("V72-01: narrowTabDirections hygiene, local+remote fan strip hydration, bor
             { tag: "", tone: "bad-tone", label: "收口样式细节", prompt: "收口扇形条样式细节" },
             { label: "重复项", prompt: "补全单元测试并跑绿" },
             { label: "探讨下一步方案", prompt: "评估下一步演进方案" },
-            { label: "超出上限第四条", prompt: "第四条不应渲染" },
+            { label: "土豆姐视角复核", prompt: "请土豆姐复核边界" },
+            { label: "超出上限第五条", prompt: "第五条不应渲染" },
             { label: "缺少 prompt", prompt: "   " },
           ],
         },
@@ -13439,10 +13440,13 @@ test("V72-01: narrowTabDirections hygiene, local+remote fan strip hydration, bor
     { label: "B", prompt: "pB", tag: "自定义", tone: "blue" },
     { label: "C", prompt: "pC" },
     { label: "D", prompt: "pD" },
+    { label: "E", prompt: "pE" },
     { label: "", prompt: "pEmpty" },
   ]);
-  eq(norm.length, 3, "capped at 3 unique valid directions");
-  deep(Array.from(norm, x => [x.tag, x.tone, x.prompt]), [["推进", "green", "pA"], ["自定义", "blue", "pB"], ["探讨", "blue", "pC"]]);
+  eq(norm.length, 4, "capped at 4 unique valid directions");
+  deep(Array.from(norm, x => [x.tag, x.tone, x.prompt]), [["推进", "green", "pA"], ["自定义", "blue", "pB"], ["探讨", "blue", "pC"], ["土豆姐", "purple", "pD"]]);
+  const explicitPurple = h.hooks.narrowTabDirections([{ tag: "专席", tone: "purple", label: "P", prompt: "pPurple" }]);
+  deep(Array.from(explicitPurple, x => [x.tag, x.tone, x.prompt]), [["专席", "purple", "pPurple"]]);
 
   // Assertion C:脱敏占位符纵深防御过滤（tag/label/prompt 任一命中即丢弃）。
   const filtered = h.hooks.narrowTabDirections([
@@ -13461,20 +13465,128 @@ test("V72-01: narrowTabDirections hygiene, local+remote fan strip hydration, bor
   ok(fanHost, "fan host mounted inside mascot host");
   eq(fanHost.hidden, false, "fan strip visible when bubble closed and right space >= 164px");
   const items = fanHost.querySelectorAll(".t3-comp-fan-item");
-  eq(items.length, 3, "renders exactly 3 fan items");
-  ok(fanHost.querySelector(".t3-comp-fan-rays"), "dashed SVG rays rendered");
+  eq(items.length, 4, "renders exactly 4 fan items");
+  const raysEl = fanHost.querySelector(".t3-comp-fan-rays");
+  ok(raysEl, "dashed SVG rays rendered");
+  eq((raysEl.innerHTML.match(/class="t3-comp-fan-ray\s/g) || []).length, 4, "renders exactly 4 SVG rays");
+  ok(items[3].classList.contains("is-tone-purple"), "4th item defaults to is-tone-purple");
+  eq(items[3].getAttribute("data-fan-idx"), "3", "4th item has data-fan-idx=3");
+  includes(items[3].innerHTML, "土豆姐", "土豆姐视角复核");
+  includes(raysEl.innerHTML, 'class="t3-comp-fan-ray is-tone-purple"', 'data-ray-idx="3"');
+  excludes(fanHost.innerHTML, "第五条不应渲染", "超出上限第五条");
   excludes(fanHost.innerHTML, "<script>", "XSS escaped in fan strip");
-  includes(fanHost.innerHTML, "&lt;script&gt;", "收口样式细节", "探讨下一步方案", "t3-comp-fan-dismiss");
+  includes(fanHost.innerHTML, "&lt;script&gt;", "收口样式细节", "探讨下一步方案", "土豆姐", "t3-comp-fan-dismiss");
   const ghost = h.document.getElementById("t3-hud-prompt-ghost");
   ok(ghost && ghost.textContent.includes("默认 Tab 灰字预测"), "main composer Tab ghost coexists");
 
+  // idx=3 hover / focus / pointerleave / focusout linkage with data-fan-aim="3" and data-hover-idx="3".
+  const stack = fanHost.querySelector(".t3-comp-fan-stack");
+  fanHost.dispatch("pointerover", { target: items[3] });
+  eq(host.getAttribute("data-fan-aim"), "3", "hover idx=3 sets data-fan-aim=3");
+  eq(stack.getAttribute("data-hover-idx"), "3", "hover idx=3 sets stack data-hover-idx=3");
+  eq(fanHost.getAttribute("data-hover-idx"), "3", "hover idx=3 sets host data-hover-idx=3");
+  fanHost.dispatch("pointerleave", { target: fanHost });
+  eq(host.getAttribute("data-fan-aim"), null, "pointerleave clears data-fan-aim");
+  eq(stack.getAttribute("data-hover-idx"), null, "pointerleave clears stack data-hover-idx");
+  fanHost.dispatch("focusin", { target: items[3] });
+  eq(host.getAttribute("data-fan-aim"), "3", "focusin idx=3 sets data-fan-aim=3");
+  eq(stack.getAttribute("data-hover-idx"), "3", "focusin idx=3 sets stack data-hover-idx=3");
+  fanHost.dispatch("focusout", { target: items[3], relatedTarget: null });
+  eq(host.getAttribute("data-fan-aim"), null, "focusout clears data-fan-aim");
+
+  // idx=3 click, Enter, and Space fill composer without sending.
+  fanHost.dispatch("click", { target: items[3] }); await sleep(20);
+  eq(m.calls.dispatch.length, 1, "idx=3 click fills composer once");
+  eq(m.calls.dispatch[0].text, "请土豆姐复核边界");
+  eq(fanHost.hidden, true, "fan hides after idx=3 click fill");
+
+  const makeIdx3Harness = (seqNum, dirs, riskAlert = null) => {
+    const ih = createHarness({ rpcHandler(a, p) {
+      if (a === "companion:thread:state") {
+        return {
+          ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+          sync: { sequence: seqNum, state: "idle", changed: 1, blocked: 0 },
+          riskAlert,
+          tabSuggestion: { sequence: seqNum, text: "默认 Tab", ...(dirs !== undefined ? { directions: dirs } : {}) },
+        };
+      }
+      return defaultRpc(a, p);
+    } });
+    const origCr = ih.document.createElement.bind(ih.document);
+    ih.document.createElement = tag => v70AttachCssVarStyle(origCr(tag));
+    ih.window.innerWidth = 1920; ih.window.innerHeight = 1024; ih.document.defaultView = ih.window;
+    const im = ih.mountComposer();
+    im.shell._rect = { width: 700, height: 120, top: 820, right: 1200, bottom: 940, left: 500, x: 500, y: 820 };
+    return { ih, im };
+  };
+  const fourDirs = [
+    { tag: "推进", tone: "green", label: "一", prompt: "p1" },
+    { tag: "优化", tone: "amber", label: "二", prompt: "p2" },
+    { tag: "探讨", tone: "blue", label: "三", prompt: "p3" },
+    { label: "四", prompt: "p4-potato" },
+  ];
+  for (const key of ["Enter", " "]) {
+    const { ih, im } = makeIdx3Harness(20, fourDirs);
+    ih.instance = await mountPlugin(ih); t.after(() => ih.instance.dispose());
+    ih.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+    const f = ih.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+    const fourth = f.querySelectorAll(".t3-comp-fan-item")[3];
+    ok(fourth && fourth.classList.contains("is-tone-purple"), "4th item ready for keyboard fill");
+    f.dispatch("keydown", { key, target: fourth, isComposing: false }); await sleep(20);
+    eq(im.calls.dispatch.length, 1, `idx=3 keydown ${JSON.stringify(key)} fills once`);
+    eq(im.calls.dispatch[0].text, "p4-potato");
+    eq(f.hidden, true, `fan hides after idx=3 ${JSON.stringify(key)} fill`);
+  }
+
+  // Backward compatibility: no directions -> fan hidden; 1/2/3 directions keep exact count.
+  for (const count of [0, 1, 2, 3]) {
+    const { ih } = makeIdx3Harness(30 + count, count === 0 ? undefined : fourDirs.slice(0, count));
+    ih.instance = await mountPlugin(ih); t.after(() => ih.instance.dispose());
+    ih.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+    const f = ih.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+    eq(f.hidden, count === 0, `compat count=${count} hidden=${count === 0}`);
+    if (count > 0) {
+      eq(f.querySelectorAll(".t3-comp-fan-item").length, count, `compat renders ${count} items`);
+      const cRays = f.querySelector(".t3-comp-fan-rays");
+      eq((cRays.innerHTML.match(/class="t3-comp-fan-ray\s/g) || []).length, count, `compat renders ${count} rays`);
+    }
+  }
+
+  // riskAlert.options >= 2 remains capped at 3 even when 4 options are present.
+  const risk4 = {
+    sequence: 40, fingerprint: "fp-risk-cap-3", boundarySummary: "测试4选3上限", question: "选哪个方案？", createdAtMs: Date.now(),
+    options: [
+      { id: "a", label: "选项一", summary: "s1", recommended: true },
+      { id: "b", label: "选项二", summary: "s2" },
+      { id: "c", label: "选项三", summary: "s3" },
+      { id: "d", label: "选项四", summary: "s4" },
+    ],
+  };
+  const { ih: rhRisk } = makeIdx3Harness(40, fourDirs, risk4);
+  rhRisk.instance = await mountPlugin(rhRisk); t.after(() => rhRisk.instance.dispose());
+  rhRisk.fireWindow("resize", {}); await flushRpc(); await sleep(30);
+  if (bubble(rhRisk).querySelector(".t3-comp-bubble")) {
+    bubble(rhRisk).dispatch("click", { target: bubble(rhRisk).querySelector('[data-bubble-action="close"]') }); await sleep(20);
+  }
+  const riskFan = rhRisk.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+  eq(riskFan.hidden, false, "riskAlert fan visible");
+  eq(riskFan.querySelectorAll(".t3-comp-fan-item").length, 3, "riskAlert remains capped at 3 items");
+  excludes(riskFan.innerHTML, "选项四", "土豆姐");
+
   const css = cssOf(h);
   includes(css,
-    ".t3-comp-fan-item[data-fan-idx=\"0\"]{transform:rotate(-8.5deg)}",
-    ".t3-comp-fan-item[data-fan-idx=\"1\"]{transform:rotate(-3.2deg)}",
-    ".t3-comp-fan-item[data-fan-idx=\"2\"]{transform:rotate(0deg)}",
+    ".t3-comp-fan-item[data-fan-idx=\"0\"]{transform:rotate(-11.5deg)}",
+    ".t3-comp-fan-item[data-fan-idx=\"1\"]{transform:rotate(-5.5deg)}",
+    ".t3-comp-fan-item[data-fan-idx=\"2\"]{transform:rotate(-0.5deg)}",
+    ".t3-comp-fan-item[data-fan-idx=\"3\"]{transform:rotate(4.5deg)}",
+    ".t3-comp-fan-item.is-tone-purple{--fan-tone:#a855f7}",
+    ".t3-comp-fan-ray.is-tone-purple{stroke:#a855f7}",
+    ".t3-comp-fan-item.is-tone-purple .t3-comp-fan-dot{background:#a855f7}",
+    ".t3-comp-fan-item.is-tone-purple:hover,.t3-comp-fan-item.is-tone-purple:focus-visible{border-color:rgba(168,85,247,.55)}",
+    "--step-x:30px",
     ".t3-comp-fan-rays", "stroke-dasharray:3 3",
-    "#t3-comp-mascot-host[data-fan-aim=\"0\"]", "#t3-comp-mascot-host[data-fan-aim=\"1\"]", "#t3-comp-mascot-host[data-fan-aim=\"2\"]",
+    "#t3-comp-mascot-host[data-fan-aim=\"0\"]", "#t3-comp-mascot-host[data-fan-aim=\"1\"]", "#t3-comp-mascot-host[data-fan-aim=\"2\"]", "#t3-comp-mascot-host[data-fan-aim=\"3\"]",
+    "#t3-comp-mascot-host.t3-comp-skin-muse-3d[data-fan-aim=\"3\"]",
     ".t3-comp-motion-off .t3-comp-fan-item"
   );
   const reduced = css.match(/@media \(prefers-reduced-motion:reduce\)\{[\s\S]*?\}\}/)?.[0] ?? "";
@@ -14886,9 +14998,9 @@ test("V76-03: settings page switches fan strip style (fan/step/ghost) via localS
   // Exact CSS contract for step, ghost, dark mode, and motion guards (fan baseline untouched).
   const css = cssOf(h);
   includes(css,
-    '.t3-comp-fan-item[data-fan-idx="0"]{transform:rotate(-8.5deg)}',
+    '.t3-comp-fan-item[data-fan-idx="0"]{transform:rotate(-11.5deg)}',
     '.t3-comp-fan-host[data-fan-style="step"] .t3-comp-fan-ray{stroke-dasharray:2 5;opacity:.24}',
-    "border-radius:9px", "width:2.5px", "width:3.5px", "--step-x:0px", "--step-x:10px", "--step-x:20px",
+    "border-radius:9px", "width:2.5px", "width:3.5px", "--step-x:0px", "--step-x:10px", "--step-x:20px", "--step-x:30px",
     '.t3-comp-fan-host[data-fan-style="ghost"] .t3-comp-fan-ray{stroke-dasharray:2 6;opacity:.22}',
     "background:transparent;backdrop-filter:none;-webkit-backdrop-filter:none",
     "border-bottom:1px solid rgba(24,24,27,.16)",
@@ -15745,6 +15857,49 @@ test("V77-05: narrow desktop above-mascot fan fallback (all 3 styles + click fil
   const rkFan = rKeep.rh.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
   eq(rkFan.querySelectorAll(".t3-comp-fan-item").length, 3, "does not downgrade 3->2 from mirror");
   includes(rkFan.innerHTML, "保留一", "保留二", "保留三");
+
+  // 2e) Same sequence with 3 directions upgrades to mirror's 4 directions (4th defaults to 土豆姐/purple).
+  const rUp4 = makeRemote({
+    seq: 8,
+    threadTab: { sequence: 8, text: "已有Tab", directions: [
+      { tag: "推进", tone: "green", label: "原一", prompt: "原一" },
+      { tag: "优化", tone: "amber", label: "原二", prompt: "原二" },
+      { tag: "探讨", tone: "blue", label: "原三", prompt: "原三" },
+    ] },
+    mirrorTab: { text: "远端补齐四条", directions: [
+      { tag: "推进", tone: "green", label: "补一", prompt: "补一" },
+      { tag: "优化", tone: "amber", label: "补二", prompt: "补二" },
+      { tag: "探讨", tone: "blue", label: "补三", prompt: "补三" },
+      { label: "补四", prompt: "补四" },
+    ] },
+  });
+  rUp4.rh.instance = await mountPlugin(rUp4.rh); t.after(() => rUp4.rh.instance.dispose());
+  await flushRpc(); await sleep(40);
+  const ru4Fan = rUp4.rh.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+  const ru4Items = ru4Fan.querySelectorAll(".t3-comp-fan-item");
+  eq(ru4Items.length, 4, "partial directions upgraded 3->4 from mirror");
+  ok(ru4Items[3].classList.contains("is-tone-purple"), "upgraded 4th item uses is-tone-purple");
+  includes(ru4Items[3].innerHTML, "土豆姐", "补四");
+
+  // 2f) Same sequence already holding 4 directions is not downgraded by mirror's 2 directions.
+  const rKeep4 = makeRemote({
+    seq: 9,
+    threadTab: { sequence: 9, text: "已有四条Tab", directions: [
+      { tag: "推进", tone: "green", label: "四一", prompt: "四一" },
+      { tag: "优化", tone: "amber", label: "四二", prompt: "四二" },
+      { tag: "探讨", tone: "blue", label: "四三", prompt: "四三" },
+      { tag: "土豆姐", tone: "purple", label: "四四", prompt: "四四" },
+    ] },
+    mirrorTab: { text: "较短镜像", directions: [
+      { tag: "推进", tone: "green", label: "短一", prompt: "短一" },
+      { tag: "优化", tone: "amber", label: "短二", prompt: "短二" },
+    ] },
+  });
+  rKeep4.rh.instance = await mountPlugin(rKeep4.rh); t.after(() => rKeep4.rh.instance.dispose());
+  await flushRpc(); await sleep(40);
+  const rk4Fan = rKeep4.rh.document.getElementById("t3-comp-mascot-host").querySelector(".t3-comp-fan-host");
+  eq(rk4Fan.querySelectorAll(".t3-comp-fan-item").length, 4, "does not downgrade 4->2 from mirror");
+  includes(rk4Fan.innerHTML, "四一", "四二", "四三", "四四", "土豆姐");
 });
 
 test("V77-06: vertical-band obstacle detection keeps fan right/right-low around partial 工作状态 aside and falls back above on true occlusion", async t => {
@@ -15846,6 +16001,83 @@ test("V77-06: vertical-band obstacle detection keeps fan right/right-low around 
   ok(lowGhostIdx > ghostBaseIdx && ghostBaseIdx >= 0, "right-low ghost override follows base ghost rule");
 });
 
+test("V77-06b: 4-item fan dynamically expands right obstacle band, right-low height (rejecting 124px), and above minTop (rejecting 120px)", async t => {
+  const h = createHarness({ rpcHandler(a, p) {
+    if (a === "companion:thread:state") {
+      return {
+        ...defaultRpc(a, p), supervising: true, supervisionLevel: "l1", muted: false,
+        sync: { sequence: 41, state: "idle", changed: 1, blocked: 0 },
+        tabSuggestion: {
+          sequence: 41, text: "默认 Tab 提示",
+          directions: [
+            { tag: "推进", tone: "green", label: "推进一", prompt: "推进提示一" },
+            { tag: "优化", tone: "amber", label: "优化二", prompt: "优化提示二" },
+            { tag: "探讨", tone: "blue", label: "探讨三", prompt: "探讨提示三" },
+            { label: "土豆姐四", prompt: "土豆姐提示四" },
+          ],
+        },
+      };
+    }
+    return defaultRpc(a, p);
+  } });
+  const origCreate = h.document.createElement.bind(h.document);
+  h.document.createElement = tag => v70AttachCssVarStyle(origCreate(tag));
+  h.window.innerWidth = 1512; h.window.innerHeight = 982; h.document.defaultView = h.window;
+  const aside = h.document.createElement("aside");
+  aside.setAttribute("data-thread-details-panel", "inline");
+  aside.setAttribute("aria-label", "工作状态");
+  // 1) Aside bottom 636 is outside both 3-item [677, 809] and unrotated 4-item [637, 831] bands,
+  //    but overlaps idx=0's rotated (-11.5deg, 276px max-w) top tip at ~609.5 inside [605, 831] (204px).
+  aside._rect = { width: 272, height: 580, top: 56, right: 1500, bottom: 636, left: 1228, x: 1228, y: 56 };
+  h.document.body.appendChild(aside);
+  const m = h.mountComposer();
+  m.shell._rect = { width: 736, height: 130, top: 810, right: 1116, bottom: 940, left: 380, x: 380, y: 810 };
+  h.instance = await mountPlugin(h); t.after(() => h.instance.dispose());
+  await flushRpc(); await sleep(30);
+
+  const host = h.document.getElementById("t3-comp-mascot-host");
+  const fanHost = host.querySelector(".t3-comp-fan-host");
+  eq(fanHost.querySelectorAll(".t3-comp-fan-item").length, 4, "renders all 4 directions incl. 土豆姐");
+  eq(fanHost.hidden, false, "4-item fan avoids upper obstacle via right-low without waiting for resize");
+  eq(fanHost.getAttribute("data-fan-placement"), "right-low", "detects obstacle overlapping rotated idx=0 top tip (bottom=636 inside 204px band)");
+  eq(host.dataset.fanRightLow, "1", "sets fanRightLow=1 for 4-item avoidance");
+
+  // 2) right-low has only 124px left (vh=938 -> vh-8=930, lowTop=806 -> 124px < 150px) -> refuse right-low and fall back above.
+  aside._rect = { width: 272, height: 739, top: 56, right: 1500, bottom: 795, left: 1228, x: 1228, y: 56 };
+  h.window.innerHeight = 938;
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(host.dataset.fanRightLow, undefined, "refuses right-low when only 124px remains for 4 items");
+  eq(host.style.getPropertyValue("--t3-comp-fan-low-top"), "", "clears --t3-comp-fan-low-top when 124px < 150px");
+  eq(fanHost.getAttribute("data-fan-placement"), "above", "falls back above instead of clipping 4th item in right-low");
+  eq(fanHost.hidden, false, "above fallback stays visible when hostTop=778 >= 152");
+
+  // 3) above has only 120px left (shell top=152 -> muse-3d hostTop=120 < 152) -> must not expand above.
+  h.window.innerHeight = 982;
+  aside._rect = { width: 272, height: 894, top: 56, right: 1500, bottom: 950, left: 1228, x: 1228, y: 56 };
+  m.shell._rect = { width: 736, height: 130, top: 152, right: 1116, bottom: 282, left: 380, x: 380, y: 152 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(fanHost.hidden, true, "hides 4-item fan when above room is only 120px (< 152px)");
+
+  // Exact boundary check: shell top=184 -> hostTop=152 -> visible above.
+  m.shell._rect = { width: 736, height: 130, top: 184, right: 1116, bottom: 314, left: 380, x: 380, y: 184 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(fanHost.hidden, false, "shows 4-item fan above at exact hostTop=152 boundary");
+  eq(fanHost.getAttribute("data-fan-placement"), "above");
+
+  // 4) No right obstacle, but composer near viewport top (shell top=184 -> fanBottom=183 < 204):
+  //    must not open "right" (would clip rotated idx=0 above viewport top), falls back to "right-low".
+  aside._rect = { width: 0, height: 0, top: 0, right: 0, bottom: 0, left: 2000, x: 2000, y: 0 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(fanHost.hidden, false, "4-item fan stays visible via right-low when top viewport room < 204px");
+  eq(fanHost.getAttribute("data-fan-placement"), "right-low", "refuses right placement when fanBottom=183 < 204px");
+
+  // Exact top-clearance boundary: shell top=205 -> hostTop=173, fanBottom=204 >= 204 -> opens "right".
+  m.shell._rect = { width: 736, height: 130, top: 205, right: 1116, bottom: 335, left: 380, x: 380, y: 205 };
+  h.fireWindow("resize", {}); await sleep(30);
+  eq(fanHost.hidden, false);
+  eq(fanHost.getAttribute("data-fan-placement"), "right", "opens right once fanBottom reaches 204px top clearance");
+});
+
 test("V77-07: stale riskAlert from older turn auto-unlocks new-turn Tab ghost and 3 directions locally and cross-tunnel while preserving current-turn guard", async t => {
   const dirs = prefix => [
     { tag: "推进", tone: "green", label: `${prefix}一`, prompt: `${prefix}提示一` },
@@ -15865,9 +16097,9 @@ test("V77-07: stale riskAlert from older turn auto-unlocks new-turn Tab ghost an
     excludes(host.innerHTML, "#7c3aed");
   };
 
-  // 1) Local stale riskAlert (7368092 < 7375281) must auto-unlock current turn Tab ghost & 3 directions.
+  // 1) Local stale riskAlert (7368092 < 7375281) must auto-unlock current turn Tab ghost & 4 directions (incl. 土豆姐/purple).
   let localSeq = 7375281;
-  let localTab = { sequence: 7375281, text: "本轮全新 Tab 建议", directions: dirs("本轮方向") };
+  let localTab = { sequence: 7375281, text: "本轮全新 Tab 建议", directions: [...dirs("本轮方向"), { label: "本轮土豆姐", prompt: "本轮土豆姐提示" }] };
   let localRisk = makeAlert(7368092, "fp-stale-7368092", "旧轮次遗留边界", "旧轮次遗留拍板？");
   const h = createHarness({ rpcHandler(a, p) {
     if (a === "companion:thread:state") {
@@ -15896,8 +16128,10 @@ test("V77-07: stale riskAlert from older turn auto-unlocks new-turn Tab ghost an
   const fanHost = host.querySelector(".t3-comp-fan-host");
   includes(ghostAt(h)?.textContent ?? "", "本轮全新 Tab 建议");
   eq(fanHost.hidden, false, "new-turn fan directions visible despite stale riskAlert");
-  eq(fanHost.querySelectorAll(".t3-comp-fan-item").length, 3);
-  includes(fanHost.innerHTML, "本轮方向一", "本轮方向二", "本轮方向三");
+  const localItems = fanHost.querySelectorAll(".t3-comp-fan-item");
+  eq(localItems.length, 4, "stale riskAlert unlocks all 4 directions incl. 土豆姐");
+  ok(localItems[3].classList.contains("is-tone-purple"), "4th unlocked item has is-tone-purple");
+  includes(fanHost.innerHTML, "本轮方向一", "本轮方向二", "本轮方向三", "土豆姐", "本轮土豆姐");
   excludes(fanHost.innerHTML, "推荐", "方案 B");
   excludes(bubble(h).innerHTML, "旧轮次遗留边界", "旧轮次遗留拍板？", "discussion-submit");
   assertNoAskBadge(host);
