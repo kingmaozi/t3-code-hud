@@ -117,7 +117,11 @@ impl Service {
             .unwrap_or(0)
     }
 
-    fn resolve_root(p: &Value, s: &ScopeKey, state: Option<&Path>) -> Result<Option<PathBuf>> {
+    pub(super) fn resolve_root(
+        p: &Value,
+        s: &ScopeKey,
+        state: Option<&Path>,
+    ) -> Result<Option<PathBuf>> {
         let mut root = p["projectRoot"].as_str().map(PathBuf::from);
         if root.is_none()
             && let Some(path) = state
@@ -265,11 +269,12 @@ impl Service {
             .or_else(|| self.state_path.get().map(PathBuf::as_path));
         if action.ends_with(":boundarySet") {
             let root = Self::resolve_root(p, s, state)?;
-            let res = {
+            let mut res = {
                 let mut slot = None;
                 let db = self.store(s, cfg, &mut slot)?;
                 wiki::boundary_set(db, s, &self.hub, p)?
             };
+            let mut vault_mirror_error: Option<String> = None;
             // Vault-A-First SSOT mirror: persist boss-confirmed/custom boundaries directly
             // into Vault A, and retire them when obsoleted so Vault A never resurrects them.
             if let Some(project_root) = root.as_deref()
@@ -289,27 +294,56 @@ impl Service {
                                 format!("{} → {}", trigger.trim(), plain.trim())
                             };
                             let title: String = plain.trim().chars().take(60).collect();
-                            let _ = crate::memory::write_boss_boundary_to_vault(
-                                project_root,
-                                &self.hub,
-                                boundary_id,
-                                &title,
-                                &content,
-                                level,
-                            );
+                            let mirror_result = t3_core::ProjectBinding::bind(project_root)
+                                .and_then(|b| b.resolve_identity())
+                                .map_err(Error::Core)
+                                .and_then(|id| {
+                                    // Anchor sanitizer key to the project-level shared repo path
+                                    // so main checkout and linked worktrees produce identical
+                                    // deterministic placeholders for shared Vault A mirrors.
+                                    let canonical = id.canonical_project_path().to_string_lossy();
+                                    let mut guard = super::pass_b::boundary_vault_sanitizer(
+                                        cfg.policy()?,
+                                        &canonical,
+                                    )?;
+                                    let clean_title = guard.clean(&title)?;
+                                    let clean_content = guard.clean(&content)?;
+                                    crate::memory::write_boss_boundary_to_vault(
+                                        project_root,
+                                        &self.hub,
+                                        boundary_id,
+                                        clean_title.trim(),
+                                        clean_content.trim(),
+                                        level,
+                                    )
+                                });
+                            if let Err(e) = mirror_result {
+                                eprintln!(
+                                    "companion boundary vault mirror failed ({boundary_id}): {e}"
+                                );
+                                vault_mirror_error = Some(e.to_string());
+                            }
                         }
                     }
                     Some("obsolete") => {
-                        let _ = crate::memory::retire_boss_boundary_in_vault(
+                        if let Err(e) = crate::memory::retire_boss_boundary_in_vault(
                             project_root,
                             &self.hub,
                             boundary_id,
-                        );
+                        ) {
+                            eprintln!(
+                                "companion boundary vault mirror retire failed ({boundary_id}): {e}"
+                            );
+                            vault_mirror_error = Some(e.to_string());
+                        }
                     }
                     _ => {}
                 }
             }
             self.queue_connect_mirror_with_cfg(s, cfg, root.as_deref(), state);
+            if let Some(error) = vault_mirror_error {
+                res["vaultMirrorError"] = json!(error);
+            }
             return Ok(res);
         }
         if action.ends_with(":compile") {
@@ -341,6 +375,8 @@ impl Service {
         p: &Value,
         s: &ScopeKey,
         cfg: &Settings,
+        pre_policy_epoch: u64,
+        preview_cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Value> {
         // Defense in depth: the daemon gates Vault A access on the memory
         // plugin and stamps `memoryEnabled`; never touch Vault A without it.
@@ -362,12 +398,8 @@ impl Service {
             return Err(Error::Invalid);
         };
         let identity = t3_core::ProjectBinding::bind(&root).and_then(|b| b.resolve_identity())?;
-        let vault_dir = ["T3_MEMORY_VAULT_DIR", "T3_HUB_MEMORY_DIR"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .find(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.hub.join("memory"));
+        let vault_dir =
+            crate::memory::configured_vault().unwrap_or_else(|| self.hub.join("memory"));
 
         match action {
             "companion:dream:status" => {
@@ -435,6 +467,25 @@ impl Service {
                 let entry =
                     vault.resolve_conflict_with_identity(&identity, cid, resolution, merged)?;
                 Ok(json!({"ok": true, "conflict": entry}))
+            }
+            "companion:dream:passBPreview" => {
+                let cancel = preview_cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                self.pass_b_preview(
+                    p,
+                    s,
+                    cfg,
+                    &root,
+                    &identity,
+                    &vault_dir,
+                    pre_policy_epoch,
+                    &cancel,
+                )
+            }
+            "companion:dream:passBApply" => {
+                self.pass_b_apply(p, s, cfg, &root, &identity, &vault_dir)
+            }
+            "companion:memory:reconcile" => {
+                self.memory_reconcile(p, s, cfg, &root, &identity, &vault_dir)
             }
             "companion:memory:promoteRule" => {
                 // Private strategy rule -> Vault A Candidate quarantine. The

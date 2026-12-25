@@ -760,3 +760,66 @@ test("Phase 2 disabled or remote correction clicks cannot fill or send, includin
     eq(ctrl.handleAction("wv-stall-fill", target, {}), true);
   }
 });
+
+test("Phase 3 narrowers reject malformed permissions, unknown actions and injected selection", () => {
+  const { narrowPassBPreview, narrowBoundaryReconcile } = require("../hud-ui/src/wiki-viz/health-types.ts");
+  const p = { proposalId:"a", kind:"retire", protected:false, summary:"a", reason:"b", targetIds:["x"] };
+  const raw = { previewId:"pv", scopeKey:"scope", expiresAtMs:10, recordGenSnapshot:1, skippedBlocked:0,
+    proposals:[p,{...p,proposalId:"b",protected:true},{...p,proposalId:"c",protected:"false"},{...p,proposalId:"d",kind:"delete"}], selectedIds:["b"] };
+  const preview = narrowPassBPreview(raw);
+  deep(preview.selectedIds,["a"]); eq(preview.proposals.length,2);
+  eq(narrowPassBPreview({...raw,previewId:""}),null);
+  eq(narrowBoundaryReconcile({dryRun:"true"}),null);
+  deep(narrowBoundaryReconcile({dryRun:true,missing:[null,"x",5],stale:[],orphan:[],blocked:[],repaired:0}).missing,["x"]);
+  excludes(fs.readFileSync(path.join(REPO,"plugins/t3-hub-memory/ui.js"),"utf8"),"companion:");
+});
+test("Phase 3 scope changes invalidate previews and reconciliation, including late and remote actions", async () => {
+  const { buildSync } = require("../hud-ui/node_modules/esbuild");
+  const bundle = buildSync({ stdin:{contents:'export * from "./controller"; export * from "./loop-view";',resolveDir:WIKI_VIZ_DIR},bundle:true,write:false,format:"cjs" });
+  const mod = {exports:{}};
+  vm.runInNewContext(bundle.outputFiles[0].text,{module:mod});
+  let binding = {projectRoot:"/a",scope:{threadId:"t1"},remote:false};
+  const calls = [], late = Promise.withResolvers();
+  const result = {ok:true,previewId:"old",scopeKey:"s",expiresAtMs:Date.now()+50000,recordGenSnapshot:1,proposals:[],skippedBlocked:0};
+  const ctrl = mod.exports.createWikiVizState({getHealthScope:()=>binding,isDisposed:()=>false,repaint(){},hubRpc:async a=>{
+    if (a.endsWith("passBPreview")) return calls.push(a)===1 ? result : late.promise;
+    if (a.endsWith("reconcile")) {calls.push(a);return {ok:true,dryRun:true,missing:["x"],stale:[],orphan:[],blocked:[],repaired:0};}
+    return {ok:true};
+  }});
+  const act = a => ctrl.handleAction("wv-"+a,{getAttribute:()=>null},{repaint(){}});
+  ctrl.ensureHealthLoaded(); await flushRpc();
+  act("passb-preview"); await flushRpc(); act("reconcile-dry"); await flushRpc();
+  eq(ctrl.snapshot().health.passBPreview.previewId,"old"); ok(ctrl.snapshot().health.reconcileState);
+  act("passb-preview"); eq(calls.length,3);
+  binding = {...binding,scope:{threadId:"t2"}};
+  ctrl.ensureHealthLoaded(); await flushRpc();
+  late.resolve(result); await flushRpc();
+  ok(!ctrl.snapshot().health.passBPreview); ok(!ctrl.snapshot().health.reconcileState);
+  for (binding of [{...binding,remote:true},{...binding,projectRoot:""},null]) {
+    ctrl.ensureHealthLoaded();
+    const html = mod.exports.renderLoopControlPageHtml({...ctrl.snapshot(),remote:!!binding?.remote},zh=>zh,String);
+    for (const action of ["passb-preview","reconcile-dry"]) assert.match(html,new RegExp('data-bubble-action="wv-'+action+'"[^>]* disabled'));
+    for (const action of ["passb-preview","passb-apply","passb-toggle","reconcile-dry","reconcile-fix"]) act(action);
+    await flushRpc(); eq(calls.length,3);
+  }
+});
+
+test("Phase 3 empty_preview accepts an empty ID only without proposals and never applies", async t => {
+  const raw = { ok: true, previewId: "", expiresAtMs: 0, recordGenSnapshot: 0, scopeKey: "local", proposals: [], skippedBlocked: 2 };
+  const { h } = await mountWithWiki(t, a => a === "companion:dream:passBPreview" ? raw : undefined);
+  openBubble(h);
+  navTo(h, "loop"); await flushRpc();
+  const slot = () => bubble(h).querySelector(".t3-comp-page-slot");
+  clickAction(h, slot(), "wv-passb-preview"); await flushRpc();
+  includes(slot().innerHTML, "当前记忆库无需语义整合。", "跳过 2 条记录");
+  excludes(slot().innerHTML, "预览数据无效", "wv-passb-apply");
+  const fake = h.document.createElement("button");
+  fake.setAttribute("data-bubble-action", "wv-passb-apply");
+  bubble(h).dispatch("click", { target: fake }); await flushRpc();
+  eq(rpcCalls(h, "companion:dream:passBApply").length, 0);
+  const { narrowPassBPreview } = require("../hud-ui/src/wiki-viz/health-types.ts");
+  const { ok: _ok, ...fields } = raw;
+  deep(narrowPassBPreview(raw), { ...fields, selectedIds: [], lastApplied: null });
+  const proposal = { proposalId: "p", kind: "merge", targetIds: ["a","b"], summary: "s", reason: "r", protected: false };
+  for (const previewId of ["", undefined, " "]) eq(narrowPassBPreview({ ...raw, previewId, proposals: [proposal] }), null);
+});

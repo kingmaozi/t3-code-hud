@@ -978,3 +978,53 @@ fn remote_fleet_evaluate_and_set_mode_stay_readonly() -> T3Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn pass_b_routes_remote_readonly_and_memory_plugin_gate() -> T3Result<()> {
+    use t3_plugin_host::InstallRequest;
+    let dir = TestDir::new("passb-routes")?;
+    let router = phase1_router(&dir)?;
+    router
+        .plugin_host
+        .install(InstallRequest {
+            id: Some("t3-hub-companion".into()),
+            ..Default::default()
+        })
+        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+    router
+        .plugin_host
+        .set_enabled("t3-hub-companion", true)
+        .map_err(|e| t3_core::T3Error::Other(e.to_string()))?;
+
+    let actions = [
+        "companion:dream:passBPreview",
+        "companion:dream:passBApply",
+        "companion:memory:reconcile",
+    ];
+    // Remote callers are refused before any Vault A or LLM access, including
+    // the read-only-looking preview route.
+    for action in actions {
+        let remote = router.dispatch(action, json!({"remote": true}), false);
+        assert_eq!(remote["code"], "REMOTE_READONLY", "{action} {remote}");
+    }
+    // With the memory plugin disabled, local Vault A routes fail closed at
+    // the daemon memory-plugin gate.
+    phase1_enable_memory(&router);
+    let disabled = router.dispatch(
+        "hubPlugins:setEnabled",
+        json!({"id": "t3-hub-memory", "enabled": false}),
+        false,
+    );
+    assert_eq!(disabled["ok"], true, "{disabled}");
+    for action in actions {
+        let local = router.dispatch(action, json!({}), false);
+        assert_eq!(local["code"], "PLUGIN_DISABLED", "{action} {local}");
+    }
+
+    phase1_enable_memory(&router);
+    for action in actions {
+        let remote = router.dispatch(action, json!({"remote": true}), false);
+        assert_eq!(remote["code"], "REMOTE_READONLY", "{action} {remote}");
+    }
+    Ok(())
+}

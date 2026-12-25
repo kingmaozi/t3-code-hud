@@ -155,7 +155,36 @@ pub struct HubBoundaryRef {
     pub category: String,
     pub summary: String,
 }
-fn configured_vault() -> Option<PathBuf> {
+#[cfg(test)]
+std::thread_local! {
+    static TEST_VAULT_OVERRIDE: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestVaultGuard(Option<PathBuf>);
+
+#[cfg(test)]
+impl TestVaultGuard {
+    pub(crate) fn set(dir: PathBuf) -> Self {
+        let prev = TEST_VAULT_OVERRIDE.with(|cell| cell.borrow_mut().replace(dir));
+        Self(prev)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestVaultGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        TEST_VAULT_OVERRIDE.with(|cell| *cell.borrow_mut() = prev);
+    }
+}
+
+pub(crate) fn configured_vault() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_VAULT_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return Some(dir);
+    }
     ["T3_MEMORY_VAULT_DIR", "T3_HUB_MEMORY_DIR"]
         .into_iter()
         .filter_map(std::env::var_os)
@@ -321,6 +350,16 @@ pub fn write_boss_boundary_to_vault(
     let dir = configured_vault().unwrap_or_else(|| hub.join("memory"));
     let identity = t3_core::ProjectBinding::bind(root).and_then(|b| b.resolve_identity())?;
     let vault = t3_memory::MemoryVault::open_offline(&dir)?;
+    if !boundary_id.trim().is_empty() {
+        let id = vault.upsert_companion_boundary_mirror_with_identity(
+            &identity,
+            boundary_id,
+            title,
+            content,
+            level,
+        )?;
+        return Ok(Some(id));
+    }
     let mut tags = vec![
         "pinned".to_owned(),
         "core".to_owned(),
@@ -329,8 +368,6 @@ pub fn write_boss_boundary_to_vault(
     if matches!(level, "red" | "amber") {
         tags.push(format!("level:{level}"));
     }
-    let evidence_ref = (!boundary_id.trim().is_empty())
-        .then(|| format!("companion-boundary:{}", boundary_id.trim()));
     let req = t3_protocol::memory::SaveRequest {
         project_root: Some(identity.canonical_root().to_string_lossy().into_owned()),
         project_slug: None,
@@ -351,7 +388,7 @@ pub fn write_boss_boundary_to_vault(
         reject_protected_supersedes: None,
         spec: t3_protocol::memory::RecordSpec {
             source_origin: Some(t3_protocol::memory::SourceOrigin::CompanionBoss),
-            evidence_ref,
+            evidence_ref: None,
             ..t3_protocol::memory::RecordSpec::default()
         },
     };

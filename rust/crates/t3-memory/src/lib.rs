@@ -41,10 +41,11 @@ pub use schema::{BackupReceipt, HistoryUnknownFields, RecordOwnership, VaultDb, 
 pub use vault::{
     ConflictCandidate, ConsolidatePair, ConsolidateRequest, ConsolidateResponse,
     DEFAULT_DREAM_COOLDOWN_SECS, DreamPassResult, DreamRunOptions, HealthRequest, MemoryVault,
-    MicroIndexCounts, MicroIndexRequest, MicroIndexResponse, PinToAgentsMdRequest,
-    PinToAgentsMdResponse, ProjectMemoryDirResponse, PromoteRequest, PromoteResponse,
-    ReindexRequest, ReindexResponse, RollbackResponse, SaveDetailedResponse, SaveOptions,
-    SearchDetailedResponse, SyncResult, VaultConfig, WorktreeInfoResponse,
+    MicroIndexCounts, MicroIndexRequest, MicroIndexResponse, PassBApplyRequest, PassBApplyResult,
+    PassBKind, PassBProposal, PinToAgentsMdRequest, PinToAgentsMdResponse,
+    ProjectMemoryDirResponse, PromoteRequest, PromoteResponse, ReindexRequest, ReindexResponse,
+    RollbackResponse, SaveDetailedResponse, SaveOptions, SearchDetailedResponse, SyncResult,
+    VaultConfig, WorktreeInfoResponse,
 };
 pub use vector_index::{
     BucketKey, VectorHit, VectorIndex, cosine_similarity, dot_product_f32_8wide, normalize_f32,

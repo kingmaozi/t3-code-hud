@@ -57,7 +57,7 @@ pub struct DreamPassResult {
     pub state: DreamState,
 }
 
-fn scope_key_for_project(slug: &str, worktree_id: &str) -> String {
+pub(super) fn scope_key_for_project(slug: &str, worktree_id: &str) -> String {
     if worktree_id.is_empty() {
         format!("{slug}::shared")
     } else {
@@ -65,7 +65,7 @@ fn scope_key_for_project(slug: &str, worktree_id: &str) -> String {
     }
 }
 
-fn visible_scope_keys(slug: &str, worktree_id: &str) -> Vec<String> {
+pub(super) fn visible_scope_keys(slug: &str, worktree_id: &str) -> Vec<String> {
     let mut keys = vec![format!("{slug}::shared")];
     if !worktree_id.is_empty() {
         keys.push(format!("{slug}::wt::{worktree_id}"));
@@ -73,7 +73,11 @@ fn visible_scope_keys(slug: &str, worktree_id: &str) -> Vec<String> {
     keys
 }
 
-fn sum_scope_record_gen(conn: &Connection, slug: &str, worktree_id: &str) -> T3Result<i64> {
+pub(super) fn sum_scope_record_gen(
+    conn: &Connection,
+    slug: &str,
+    worktree_id: &str,
+) -> T3Result<i64> {
     if !conn.table_exists(None, "scopes").map_err(sqlite_err)? {
         return Ok(0);
     }
@@ -331,13 +335,13 @@ fn parse_defect_severity(raw: &str) -> Option<DefectSeverity> {
     }
 }
 
-fn is_boss_or_protected(r: &MemoryRecord) -> bool {
+pub(super) fn is_boss_or_protected(r: &MemoryRecord) -> bool {
     is_auto_evolve_protected(r) || r.spec.source_origin == Some(SourceOrigin::CompanionBoss)
 }
 
 /// Returns `true` for any record carrying active/unresolved defect or high-risk
 /// release-gate governance metadata. Pass A exact dedup must NEVER auto-retire these.
-fn is_defect_or_release_governed(r: &MemoryRecord) -> bool {
+pub(super) fn is_defect_or_release_governed(r: &MemoryRecord) -> bool {
     matches!(
         r.spec.defect_state,
         Some(DefectState::Open | DefectState::Deferred)
@@ -1711,7 +1715,7 @@ impl MemoryVault {
         Ok(changed)
     }
 
-    fn evict_vector_index(&self, ids: &[String]) {
+    pub(super) fn evict_vector_index(&self, ids: &[String]) {
         if ids.is_empty() {
             return;
         }
@@ -1723,7 +1727,7 @@ impl MemoryVault {
     }
 }
 
-fn bump_scopes_record_gen(
+pub(super) fn bump_scopes_record_gen(
     tx: &Connection,
     scope_keys: &HashSet<String>,
     now: &str,

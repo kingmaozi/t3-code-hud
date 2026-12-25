@@ -2143,13 +2143,13 @@ pub(crate) fn commit_compiled(
 /// Reads and scrubs rows atomically inside `BEGIN IMMEDIATE`, then serializes
 /// disk writes under `disk_sync_lock()` so concurrent `refresh`/`commit_compiled`
 /// calls can never overwrite freshly scrubbed `.md` files with stale bytes.
-pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Result<()> {
+pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Result<Vec<String>> {
     let (k, dir) = export_location(hub, s)?;
     let scope_key = s.canonical()?;
     let now = now_epoch_ms();
     db.session(s)?;
 
-    let had_docs = {
+    let (had_docs, scrubbed_boundary_ids) = {
         let vault = db.sessions.get_mut(&scope_key).ok_or(Error::Invalid)?;
         let tx = db
             .db
@@ -2208,23 +2208,30 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
             }
         }
 
-        let boundary_rows: Vec<(String, String, String, String)> = {
+        // Scan ALL worktrees in this project's companion.sqlite so forgetting a
+        // project-level term removes matching boundaries across every worktree
+        // and reports their IDs for Vault A mirror retirement.
+        let boundary_rows: Vec<(String, String, String, String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT boundary_id, plain_text, trigger_text, tech_text \
-                 FROM companion_wiki_boundaries WHERE project_key=?1",
+                "SELECT project_key, boundary_id, plain_text, trigger_text, tech_text \
+                 FROM companion_wiki_boundaries",
             )?;
-            stmt.query_map(params![&k], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut boundaries_to_delete = Vec::new();
-        for (bid, plain, trigger, tech) in boundary_rows {
+        let mut boundaries_to_delete: Vec<(String, String)> = Vec::new();
+        let mut scrubbed_ids: Vec<String> = Vec::new();
+        for (pk, bid, plain, trigger, tech) in boundary_rows {
             if is_forgotten_for_wiki_conn(&tx, s, &plain)?
                 || is_forgotten_for_wiki_conn(&tx, s, &trigger)?
                 || is_forgotten_for_wiki_conn(&tx, s, &tech)?
             {
-                boundaries_to_delete.push(bid);
+                if !scrubbed_ids.contains(&bid) {
+                    scrubbed_ids.push(bid.clone());
+                }
+                boundaries_to_delete.push((pk, bid));
             }
         }
 
@@ -2251,10 +2258,10 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
                     params![alert_scope],
                 )?;
             }
-            for bid in &boundaries_to_delete {
+            for (pk, bid) in &boundaries_to_delete {
                 tx.execute(
                     "DELETE FROM companion_wiki_boundaries WHERE project_key=?1 AND boundary_id=?2",
-                    params![&k, bid],
+                    params![pk, bid],
                 )?;
             }
             if docs_exist {
@@ -2275,7 +2282,7 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
             }
             tx.commit()?;
         }
-        docs_exist
+        (docs_exist, scrubbed_ids)
     };
 
     if had_docs && dir.is_dir() {
@@ -2294,7 +2301,7 @@ pub(crate) fn scrub_forgotten(db: &mut Store, s: &ScopeKey, hub: &Path) -> Resul
             }
         }
     }
-    Ok(())
+    Ok(scrubbed_boundary_ids)
 }
 
 pub(crate) fn expand_scope(p: &Value) -> Result<Value> {

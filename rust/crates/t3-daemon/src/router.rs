@@ -69,6 +69,7 @@ fn is_heavy(action: &str) -> bool {
             | "companion:probe"
             | "companion:tab:predict"
             | "companion:wiki:compile"
+            | "companion:dream:passBPreview"
             | "memory:reindex"
     )
 }
@@ -77,6 +78,7 @@ pub(crate) fn rpc_deadline(action: &str) -> Instant {
     Instant::now()
         + Duration::from_secs(match action {
             "companion:advisor:run" => 1920,
+            "companion:dream:passBPreview" => 300,
             "companion:analyze" | "companion:rewrite" | "companion:probe" => 185,
             "companion:wiki:compile" => 65,
             "companion:tab:predict" => 45,

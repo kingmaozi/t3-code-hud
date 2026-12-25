@@ -1,5 +1,5 @@
 // UI interaction state and action dispatcher for wiki-viz (arch / handoff / loop).
-import { graphReport, healthMutation, healthRequest, loadHealth } from "./health-client";
+import { graphReport, handleManualHealth, healthMutation, healthRequest, loadHealth } from "./health-client";
 import { emptyHealth, healthTabs, type HealthDeps } from "./health-types";
 import type { FleetScope, FleetSnapshot } from "../fleet/fleet-types";
 import { narrowStallReport } from "./types";
@@ -149,7 +149,7 @@ export function createWikiVizState(deps?: HealthDeps) {
 
   async function updateHealth(mutation?: [string, Record<string, unknown>], cb?: WikiVizActionCallbacks) {
     const binding = syncBinding();
-    if (!deps || deps.isDisposed() || health.busy || !binding || binding.remote || !binding.projectRoot) return;
+    if (!deps || deps.isDisposed() || health.busy || !binding || binding.remote || !binding.projectRoot.trim()) return;
     const gen = scopeGen, key = healthKey;
     const current = () => !deps.isDisposed() && gen === scopeGen && key === JSON.stringify(deps.getHealthScope());
     health.busy = true;
@@ -214,6 +214,14 @@ export function createWikiVizState(deps?: HealthDeps) {
 
   const handleAction = (action: string, target: HTMLElement, cb: WikiVizActionCallbacks): boolean => {
     if (!action.startsWith("wv-")) return false;
+    if (action.startsWith("wv-passb-") || action.startsWith("wv-reconcile-")) {
+      const binding = syncBinding(), gen = scopeGen, scopeKey = healthKey;
+      if (deps && binding && !deps.isDisposed() && !binding.remote && binding.projectRoot.trim() && health.loaded) {
+        const current = () => !deps.isDisposed() && gen === scopeGen && scopeKey === JSON.stringify(deps.getHealthScope());
+        void handleManualHealth(action, target, health, binding, deps.hubRpc, current, cb.repaint);
+      }
+      return true;
+    }
     if (action.startsWith("wv-health-") || action === "wv-promote-rule") {
       handleHealth(action, target, cb);
       return true;

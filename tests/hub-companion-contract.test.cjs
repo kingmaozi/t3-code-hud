@@ -16603,3 +16603,75 @@ test("Phase 2 Fleet drawer escapes untrusted thread data, handles legacy rows an
   assert.match(html, /打转/);
   assert.doesNotMatch(html, /<img|onerror="boom"/);
 });
+
+const passPreview = "companion:dream:passBPreview", passApply = "companion:dream:passBApply", reconcile = "companion:memory:reconcile";
+const phase3Attack = '<img src=x onerror=1>" onclick="attack';
+function passFixture() {
+  return { ok: true, previewId: "pv1", scopeKey: "local", expiresAtMs: Date.now()+60000, recordGenSnapshot: 4, skippedBlocked: 2,
+    proposals: ["first", "second", phase3Attack].map((proposalId, i) => ({
+      proposalId, protected: i === 2, kind: "merge", targetIds: ["a","b"], summary: "summary"+phase3Attack,
+      reason: "reason"+phase3Attack, mergedContent: "merged"+phase3Attack,
+    })) };
+}
+test("Phase 3 manual preview escapes proposal fields, applies only checked IDs and drops stale previews", async t => {
+  const { h, click, nav, html } = await healthHarness(t, a => a === passPreview ? passFixture() :
+    a === passApply ? { ok:false, code:"STALE_PREVIEW", error:"revision changed" } : undefined);
+  nav("loop"); await sleep();
+  eq(h.calls.filter(c => [passPreview,passApply,reconcile].includes(c.action)).length,0);
+  click("wv-passb-preview"); await sleep();
+  includes(html(), "受保护", "应用已选 (2)", "跳过 2", 'data-id="&lt;img src=x onerror=1&gt;&quot; onclick=&quot;attack"');
+  for (const field of ["summary","reason","merged"]) includes(html(), field+"&lt;img src=x onerror=1&gt;&quot; onclick=&quot;attack");
+  excludes(html(), "<img src=x", '" onclick="attack');
+  const boxes = html().match(/<input[^>]+wv-passb-toggle[^>]*>/g);
+  assert.deepEqual(boxes.map(x => /\schecked\b/.test(x)), [true,true,false]);
+  click("wv-passb-clear");
+  eq(bubble(h).querySelector('[data-bubble-action="wv-passb-apply"]').disabled,true);
+  syntheticAction(h,"wv-passb-apply");
+  click("wv-passb-all"); click("wv-passb-toggle","data-id","first");
+  includes(html(),"应用已选 (1)");
+  click("wv-passb-apply"); await sleep();
+  const calls = h.calls.filter(c => c.action === passApply);
+  eq(calls.length,1);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0].payload)),{...h.calls.find(c=>c.action===passPreview).payload,previewId:"pv1",proposalIds:["second"]});
+  includes(html(),"预览已失效"); excludes(html(),"wv-passb-apply","summary&lt;");
+});
+test("Phase 3 checks boundary before repair, escapes each ID and suppresses repeated repair", async t => {
+  const { h, click, nav, html } = await healthHarness(t, (a,p) => a === reconcile ? {
+    ok:true,dryRun:p.dryRun,missing:["m"+phase3Attack],stale:["s"+phase3Attack],orphan:["o"+phase3Attack],blocked:["b"+phase3Attack],repaired:p.dryRun?0:3,
+  } : undefined);
+  nav("loop"); await sleep();
+  syntheticAction(h,"wv-reconcile-fix");
+  click("wv-reconcile-dry"); await sleep();
+  for (const prefix of "msob") includes(html(),prefix+"&lt;img src=x onerror=1&gt;&quot; onclick=&quot;attack");
+  excludes(html(),"<img src=x",'" onclick="attack');
+  click("wv-reconcile-fix"); await sleep();
+  includes(html(),"已修复 3"); excludes(html(),"wv-reconcile-fix");
+  const calls = h.calls.filter(c => c.action===reconcile);
+  assert.deepEqual(calls.map(c=>c.payload.dryRun),[true,false]);
+  for (const {payload} of calls) { ok(payload.projectRoot); ok(payload.threadId); }
+});
+
+test("Phase 3 invalid preview codes, discard, atomic apply and error escaping", async t => {
+  const pending = deferred();
+  let result;
+  const { h, click, nav, html } = await healthHarness(t, a => a === passPreview ? passFixture() :
+    a === passApply ? result : a === reconcile ? {ok:false,error:phase3Attack} : undefined);
+  nav("loop"); await sleep();
+  click("wv-passb-preview"); await sleep(); click("wv-passb-discard");
+  excludes(html(),"wv-passb-apply");
+  syntheticAction(h,"wv-passb-apply");
+  eq(h.calls.filter(c=>c.action===passApply).length,0);
+  for (const [code, message] of [["PREVIEW_NOT_FOUND","预览已失效"],["PREVIEW_EXPIRED","预览已过期"],["PROTECTED_RECORD_REJECTED","受保护记录"]]) {
+    result = {ok:false,error:{code,message:"failed"}};
+    click("wv-passb-preview"); await sleep(); click("wv-passb-apply"); await sleep();
+    includes(html(),message); excludes(html(),"wv-passb-apply");
+  }
+  result = pending.promise;
+  click("wv-passb-preview"); await sleep(); click("wv-passb-apply"); syntheticAction(h,"wv-passb-apply");
+  pending.resolve({ok:true,applied:2,newRecordGen:5}); await sleep();
+  includes(html(),"已应用 2"); excludes(html(),"wv-passb-apply");
+  syntheticAction(h,"wv-passb-apply");
+  eq(h.calls.filter(c=>c.action===passApply).length,4);
+  click("wv-reconcile-dry"); await sleep();
+  includes(html(),"&lt;img src=x onerror=1&gt;&quot; onclick=&quot;attack"); excludes(html(),"<img src=x",'" onclick="attack');
+});

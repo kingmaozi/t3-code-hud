@@ -1,3 +1,4 @@
+import { canRepair, narrowBoundaryReconcile, narrowPassBPreview } from "./health-types";
 import type { GraphReport, HealthRpc, HealthScope, HealthState, HealthTab } from "./health-types";
 
 type RecordData = Record<string, unknown>;
@@ -21,7 +22,9 @@ export async function healthRequest(rpc: HealthRpc | undefined, action: string, 
   const raw = record(await call(action, payload));
   const result = raw.ok === false || raw.success === false ? raw : record(raw.data ?? raw.result ?? raw);
   if (result.ok === false || result.success === false || (!result.ok && !result.state && raw.ok !== true)) {
-    throw new Error(String(result.error || result.message || "请求失败"));
+    const error = record(result.error);
+    throw Object.assign(new Error(String(error.message || result.error || result.message || "请求失败")),
+      { code: result.code ?? error.code });
   }
   return result;
 }
@@ -118,4 +121,96 @@ export function healthMutation(action: string, target: HTMLElement, state: Healt
     }
   }
   return null;
+}
+
+function invalidPreviewMessage(error: unknown): string | undefined {
+  const e = record(error);
+  const description = [e.code, e.message, typeof error === "string" ? error : ""].join(" ");
+  if (/PROTECTED_RECORD_REJECTED/.test(description)) return "受保护记录不可更改，请重新预览并取消勾选受保护项。";
+  if (/PREVIEW_EXPIRED/.test(description)) return "预览已过期，请重新预览。";
+  if (/STALE_PREVIEW|PREVIEW_NOT_FOUND/.test(description)) return "记忆已变更，预览已失效，请重新预览。";
+}
+
+export async function handleManualHealth(
+  action: string, target: HTMLElement, state: HealthState, binding: HealthScope,
+  rpc: HealthRpc | undefined, current: () => boolean, repaint: () => void,
+): Promise<void> {
+  if (binding.remote || !binding.projectRoot.trim() || !current() || !state.loaded || state.busy ||
+      target.getAttribute("disabled") != null) return;
+  const preview = state.passBPreview;
+  const check = action === "wv-reconcile-dry", repair = action === "wv-reconcile-fix";
+  const reconcile = check || repair;
+  const apply = action === "wv-passb-apply";
+  if (repair && !canRepair(state.reconcileState)) return;
+  if (!reconcile && action !== "wv-passb-preview") {
+    if (!preview) return;
+    const id = target.getAttribute("data-id");
+    const selected = new Set(preview.selectedIds);
+    switch (action) {
+      case "wv-passb-discard":
+        state.passBPreview = undefined;
+        state.passBError = "";
+        repaint();
+        return;
+      case "wv-passb-toggle":
+        if (!id || !preview.proposals.some(p => p.proposalId === id)) return;
+        if (selected.has(id)) selected.delete(id); else selected.add(id);
+        preview.selectedIds = [...selected];
+        break;
+      case "wv-passb-all":
+        preview.selectedIds = preview.proposals.filter(p => !p.protected).map(p => p.proposalId);
+        break;
+      case "wv-passb-clear": preview.selectedIds = []; break;
+      case "wv-passb-apply":
+        if (!preview.previewId || !preview.proposals.length || !selected.size || preview.lastApplied) return;
+        break;
+      default: return;
+    }
+    if (!apply) { repaint(); return; }
+  }
+  state.busy = true;
+  if (reconcile) {
+    state.reconcileState = undefined;
+    state.reconcileError = "";
+  } else {
+    state.passBError = "";
+    if (!apply) state.passBPreview = undefined;
+  }
+  repaint();
+  try {
+    if (reconcile) {
+      const result = await healthRequest(rpc, "companion:memory:reconcile", scopedProjectPayload(binding, { dryRun: check }));
+      if (!current()) return;
+      const report = narrowBoundaryReconcile(result);
+      if (!report || report.dryRun !== check) throw new Error("对账结果无效，请重新检查。");
+      state.reconcileState = report;
+      if (repair) state.passBPreview = undefined;
+    } else if (apply && preview) {
+      const result = await healthRequest(rpc, "companion:dream:passBApply",
+        scopedProjectPayload(binding, { previewId: preview.previewId, proposalIds: [...preview.selectedIds] }));
+      if (!current()) return;
+      state.passBPreview = undefined;
+      state.reconcileState = undefined;
+      const { applied, newRecordGen } = result;
+      if (typeof applied !== "number" || count(applied) !== applied ||
+          typeof newRecordGen !== "number" || count(newRecordGen) !== newRecordGen) {
+        throw new Error("无法确认应用结果，请重新预览。");
+      }
+      state.passBPreview = { ...preview, proposals: [], selectedIds: [], lastApplied: { applied, newRecordGen } };
+    } else {
+      const result = await healthRequest(rpc, "companion:dream:passBPreview", scopedProjectPayload(binding));
+      if (!current()) return;
+      const next = narrowPassBPreview(result);
+      if (!next) throw new Error("预览数据无效，请重新预览。");
+      state.passBPreview = next;
+    }
+  } catch (error) {
+    if (!current()) return;
+    const invalid = apply && invalidPreviewMessage(error);
+    if (invalid) state.passBPreview = undefined;
+    const message = invalid || (error instanceof Error ? error.message : "操作失败，请重试。");
+    if (reconcile) state.reconcileError = message; else state.passBError = message;
+  } finally {
+    if (current()) { state.busy = false; repaint(); }
+  }
 }

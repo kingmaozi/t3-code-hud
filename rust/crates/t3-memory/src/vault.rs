@@ -9,6 +9,7 @@ mod helpers;
 mod mutate;
 #[path = "vault_ops.rs"]
 mod ops;
+mod pass_b;
 mod queries;
 mod read;
 mod reindex;
@@ -36,6 +37,7 @@ pub use ops::{
     PinToAgentsMdRequest, PinToAgentsMdResponse, ProjectMemoryDirResponse, PromoteRequest,
     PromoteResponse, WorktreeInfoResponse,
 };
+pub use pass_b::{PassBApplyRequest, PassBApplyResult, PassBKind, PassBProposal};
 pub use t3_protocol::memory::ConsolidateRequest;
 pub use types::{
     ConflictCandidate, ConsolidatePair, ConsolidateResponse, HealthRequest, MicroIndexCounts,

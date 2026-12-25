@@ -47,6 +47,9 @@ impl HubRouter {
                 | "companion:dream:run"
                 | "companion:dream:conflicts"
                 | "companion:dream:resolve"
+                | "companion:dream:passBPreview"
+                | "companion:dream:passBApply"
+                | "companion:memory:reconcile"
                 | "companion:memory:migrateCompanion"
                 | "companion:memory:promoteRule"
                 | "companion:fleet:watched"
@@ -99,6 +102,9 @@ impl HubRouter {
             | "companion:dream:run"
             | "companion:dream:conflicts"
             | "companion:dream:resolve"
+            | "companion:dream:passBPreview"
+            | "companion:dream:passBApply"
+            | "companion:memory:reconcile"
             | "companion:memory:migrateCompanion"
             | "companion:memory:promoteRule"
             | "companion:fleet:snapshot"
@@ -141,6 +147,9 @@ impl HubRouter {
                 | "companion:dream:run"
                 | "companion:dream:conflicts"
                 | "companion:dream:resolve"
+                | "companion:dream:passBPreview"
+                | "companion:dream:passBApply"
+                | "companion:memory:reconcile"
                 | "companion:memory:migrateCompanion"
                 | "companion:memory:promoteRule"
         ) && let Some(gate_err) = self.check_memory_plugin_gate()
@@ -164,6 +173,9 @@ impl HubRouter {
                     | "companion:dream:run"
                     | "companion:dream:conflicts"
                     | "companion:dream:resolve"
+                    | "companion:dream:passBPreview"
+                    | "companion:dream:passBApply"
+                    | "companion:memory:reconcile"
                     | "companion:memory:migrateCompanion"
                     | "companion:memory:promoteRule"
                     | "companion:fleet:watched"
@@ -263,6 +275,7 @@ impl HubRouter {
         let timeout = deadline.map_or_else(
             || match action {
                 "companion:advisor:run" => Duration::from_secs(1920),
+                "companion:dream:passBPreview" => Duration::from_secs(300),
                 "companion:wiki:compile" => Duration::from_secs(65),
                 "companion:tab:predict" => Duration::from_secs(45),
                 _ => Duration::from_secs(185),

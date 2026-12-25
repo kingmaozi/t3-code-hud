@@ -24,6 +24,7 @@ use t3_core::SafePathGuard;
 mod analysis;
 pub mod fleet;
 mod handoff;
+mod pass_b;
 pub mod prewarm;
 pub(crate) mod prompt_enrich;
 mod socket;
@@ -370,6 +371,7 @@ pub struct Service {
     fleet_auth_generation: Arc<AtomicI64>,
     fleet_global_lock: Mutex<()>,
     autoloop_budget: Arc<HubAutoloopBudget>,
+    passb_previews: Mutex<HashMap<String, pass_b::PassBPreview>>,
 }
 impl Service {
     pub fn new(hub: &Path, runner: Arc<dyn CompanionRunner>) -> Result<Self> {
@@ -435,6 +437,7 @@ impl Service {
             fleet_auth_generation: Arc::new(AtomicI64::new(initial_auth_generation)),
             fleet_global_lock: Mutex::default(),
             autoloop_budget: Arc::new(HubAutoloopBudget::load(hub)),
+            passb_previews: Mutex::default(),
         })
     }
     pub fn wait_for_connect_mirrors(&self) {
@@ -696,6 +699,7 @@ impl Service {
         lock(&self.remote_prewarm.0)?.clear();
         self.remote_prewarm.1.notify_all();
         lock(&self.dismissed_tab)?.clear();
+        lock(&self.passb_previews)?.clear();
         self.connect_mirror.clear_pending();
         Ok(())
     }
@@ -799,6 +803,7 @@ impl Service {
                     }
                 }
                 if security {
+                    lock(&self.passb_previews)?.clear();
                     if let Ok(mut q) = self.remote_prewarm.0.lock() {
                         q.clear();
                     }
@@ -898,12 +903,26 @@ impl Service {
                 | "companion:dream:run"
                 | "companion:dream:conflicts"
                 | "companion:dream:resolve"
+                | "companion:dream:passBPreview"
+                | "companion:dream:passBApply"
                 | "companion:memory:migrateCompanion"
                 | "companion:memory:promoteRule"
+                | "companion:memory:reconcile"
         ) {
+            let pre_policy_epoch = self.tab_policy_epoch.load(Ordering::SeqCst);
+            let preview_cancel = if action == "companion:dream:passBPreview" {
+                let queue = self.queue_for_scope(&scope)?;
+                let cancel = lock(&queue.generation)?.clone();
+                if cancel.load(Ordering::Acquire) {
+                    return Ok(json!({"ok":false,"code":"CANCELLED"}));
+                }
+                Some(cancel)
+            } else {
+                None
+            };
             let cfg = settings.clone();
             drop(settings);
-            return self.dream_request(action, p, &scope, &cfg);
+            return self.dream_request(action, p, &scope, &cfg, pre_policy_epoch, preview_cancel);
         }
         if matches!(
             action,
@@ -1083,9 +1102,28 @@ impl Service {
                         }
                     }
                 }
-                let mut slot = None;
-                let db = self.store(&scope, &cfg, &mut slot)?;
-                wiki::scrub_forgotten(db, &scope, &self.hub)?;
+                let scrubbed_boundary_ids = {
+                    let mut slot = None;
+                    let db = self.store(&scope, &cfg, &mut slot)?;
+                    wiki::scrub_forgotten(db, &scope, &self.hub)?
+                };
+                if !scrubbed_boundary_ids.is_empty() {
+                    let state_path = p["statePath"]
+                        .as_str()
+                        .map(Path::new)
+                        .or_else(|| self.state_path.get().map(PathBuf::as_path));
+                    if let Ok(Some(root)) = Self::resolve_root(p, &scope, state_path) {
+                        for bid in &scrubbed_boundary_ids {
+                            if let Err(e) =
+                                crate::memory::retire_boss_boundary_in_vault(&root, &self.hub, bid)
+                            {
+                                eprintln!(
+                                    "companion forget vault boundary retire failed ({bid}): {e}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         if scope.environment_id == "local"
@@ -1753,6 +1791,7 @@ mod tests {
             fleet_paused: Default::default(),
             fleet_auth_generation: Arc::new(AtomicI64::new(1)),
             autoloop_budget: Arc::new(HubAutoloopBudget::in_memory(20)),
+            passb_previews: Mutex::default(),
             fleet_global_lock: Mutex::default(),
         };
         let mut state = ThreadState {
